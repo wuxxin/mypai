@@ -10,8 +10,8 @@
  * No I/O for transcript reading - that's done by VoiceCompletion.hook.ts.
  */
 
-import { existsSync, appendFileSync, mkdirSync } from 'fs';
-import { join } from 'path';
+import { existsSync, appendFileSync, mkdirSync, readFileSync, writeFileSync, renameSync } from 'fs';
+import { join, dirname } from 'path';
 import { lifeosPath } from '../lib/paths';
 import { getIdentity, type VoicePersonality } from '../lib/identity';
 import { getISOTimestamp } from '../lib/time';
@@ -89,6 +89,35 @@ function logVoiceEvent(event: VoiceEvent): void {
   }
 }
 
+// Speak-path idempotency (2026-11-30 voice-repeat incident): an identical (session, message)
+// arriving twice inside the window must not replay the same audio. The bridge fired Claude Code's
+// Stop per agent-loop round-trip and each re-read of the mirror re-spoke the last closer; the
+// mapping is fixed at the source, this guard is the defense-in-depth half — Claude Code itself can
+// re-fire Stop across resumes, so every caller of this handler needs it. A genuine reply carries a
+// new 🗣️ line and never collides; repeated generic fallback lines dedup too, which is fine for audio.
+// The state lives in a file because the hook runs as a fresh process per dispatch: an in-memory Map
+// would be empty on every call. Read-modify-write with atomic rename; concurrent writers losing one
+// update can only let one repeat through, never invent one.
+const SPEAK_DEDUP_WINDOW_MS = 120_000;
+const DEDUP_PATH = lifeosPath('MEMORY', 'STATE', 'voice-speak-dedup.json');
+
+function isDuplicateSpeak(sessionId: string, message: string): boolean {
+  const now = Date.now();
+  const key = `${sessionId}\u0000${message}`;
+  let last: Record<string, number> = {};
+  try { last = JSON.parse(readFileSync(DEDUP_PATH, 'utf8')) as Record<string, number>; } catch { /* first call */ }
+  for (const k of Object.keys(last)) if (!(typeof last[k] === 'number') || now - last[k] > SPEAK_DEDUP_WINDOW_MS) delete last[k];
+  const prev = last[key];
+  last[key] = now;
+  try {
+    mkdirSync(dirname(DEDUP_PATH), { recursive: true });
+    const tmp = `${DEDUP_PATH}.tmp-${process.pid}`;
+    writeFileSync(tmp, JSON.stringify(last));
+    renameSync(tmp, DEDUP_PATH);
+  } catch { /* dedup is best-effort; a failed write only loses the guard for one window */ }
+  return prev !== undefined && now - prev < SPEAK_DEDUP_WINDOW_MS;
+}
+
 async function sendNotification(payload: NotificationPayload, sessionId: string): Promise<void> {
   const voiceId = payload.voice_id || DA_IDENTITY.mainDAVoiceID;
 
@@ -158,6 +187,22 @@ export async function handleVoice(parsed: ParsedTranscript, sessionId: string, o
   // Skip empty or too-short messages
   if (!voiceCompletion || voiceCompletion.length < 5) {
     console.error('[Voice] Skipping - message too short or empty');
+    return;
+  }
+
+  // Idempotency: a repeated (session, message) inside the window is a re-fired Stop, not new
+  // speech — record it and stay silent. See isDuplicateSpeak above.
+  if (isDuplicateSpeak(sessionId, voiceCompletion)) {
+    console.error('[Voice] Skipping - identical speak already sent this session');
+    logVoiceEvent({
+      timestamp: getISOTimestamp(),
+      session_id: sessionId,
+      event_type: 'skipped',
+      message: voiceCompletion,
+      character_count: voiceCompletion.length,
+      voice_engine: 'pulse',
+      voice_id: DA_IDENTITY.mainDAVoiceID,
+    });
     return;
   }
 

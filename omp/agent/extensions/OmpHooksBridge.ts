@@ -484,7 +484,7 @@ async function dispatch(cc: string, regs: HookReg[], payload: Record<string, unk
 // message fires Claude Code's contract once per submission, not once per model call.
 let lastUserPrompt = "";
 
-// Per-turn counters for the in-session stats row; reset on every flush (turn_end).
+// Per-prompt counters for the in-session stats row; reset on every flush (agent_end).
 let turnSeq = 0;
 let tTools = 0, tBlocked = 0, tCtxChars = 0, tVoice = "-";
 
@@ -762,11 +762,21 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
         }, { tool: info.name });
   });
 
-  pi.on("turn_end", async (event: { message?: unknown }, ctx: unknown) => {
-    captureCtx(ctx);
+  pi.on("turn_end", async () => {
     log({ event: "turn_end" });
+  });
+
+  pi.on("agent_end", async (_event: unknown, ctx: unknown) => {
+    captureCtx(ctx);
+    log({ event: "agent_end" });
     const sid = resolveSessionId(ctx);
     const mirror = transcriptPathFor(ctx);
+    // Stop maps to agent_end, NOT turn_end (2026-11-30 voice-repeat incident): the agent loop
+    // emits a turn_end per tool round-trip (agent-loop.ts: emitTurnEnd at five sites), so the
+    // old mapping fired every Stop consumer — VoiceCompletion foremost — N+1 times per prompt,
+    // and each re-read of the mirror re-spoke the last closer. Claude Code fires Stop once per
+    // completed response; agent_end is emitted exactly once per prompt run (agent.ts), aborted
+    // runs included. The stats-row flush rides along so the voice column stays honest.
     // Voice is owned by the stock chain: this Stop dispatch hands the session's transcript mirror
     // to VoiceCompletion.hook.ts, which speaks the closer. The omp-built-in speak block that
     // worked around the pre-mirror global-log bug (2026-08-22) is retired — with a per-session
