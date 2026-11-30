@@ -1,24 +1,32 @@
 # omp-lifeos-overlay — local divergence record
 
-**Generated:** 2026-11-16 · **Against stock:** danielmiessler/LifeOS v8.761.0 (GitHub API tarball, commit fb9aef4) · **Live tree:** `~/.claude` (= `~/.omp`)
+**Generated:** 2026-11-16 · **Updated by hand:** 2026-11-30 (voice.ts speed knob, pulse.ts voice merge; mood-tracking signed roster: State.ts + today.ts + page.tsx + StateRow.ts + HookBridge.ts; StateLog evening-review skill; VoiceNotification speak-path idempotency guard) · **Against stock:** danielmiessler/LifeOS v8.761.0 (GitHub API tarball, commit fb9aef4) · **Live tree:** `~/.claude` (= `~/.omp`)
 
 Shadow copy of the source-level divergences this host owns — nothing generated, rendered, merged, or duplicated from a canonical in-repo file. Regenerate with `tools/lifeos-diff.ts` + `tools/lifeos-overlay.ts` (stock at `/tmp/lifeos-stock/`); the classifier detects both placeholder shapes (`{{PRINCIPAL_NAME}}`, `{DA_IDENTITY.NAME}`).
 
-## Categories (copied: 10 files)
+## Categories (copied: 18 files)
+
+Behavior suites for copied code live in `tests/` (outside the extension loader's reach, like the bridge suite): `make overlay-test` runs `tests/State.signed.test.ts` against the **live tree** via `LIFEOS_DIR`.
 
 ### hooks (behavior fixes)
 
 - `hooks/BlockerText.hook.ts`
 - `hooks/lib/blocker-text.ts`
 - `hooks/StopGates.hook.ts`
-- `hooks/handlers/VoiceNotification.ts` — record honesty (2026-11-20): the hardcoded `voice_engine:'fish'` literal becomes `'pulse'` (the bus; the server picks Fish vs local endpoint), docstrings updated. Voice is now the single stock chain: OmpHooksBridge's built-in speak block was retired and `OMP_VOICE=0` filters this hook out of the session's Stop set instead.
+- `hooks/handlers/VoiceNotification.ts` — record honesty (2026-11-20): the hardcoded `voice_engine:'fish'` literal becomes `'pulse'` (the bus; the server picks Fish vs local endpoint), docstrings updated. Voice is now the single stock chain: OmpHooksBridge's built-in speak block was retired and `OMP_VOICE=0` filters this hook out of the session's Stop set instead. Speak-path idempotency (2026-11-30, voice-repeat incident): identical `(session, message)` speaks within 120 s are recorded as `skipped` in voice-events and stay silent; state is file-backed at `MEMORY/STATE/voice-speak-dedup.json` because the hook runs fresh per dispatch. Root cause fixed upstream (bridge Stop → `agent_end`); this guard covers re-fired Stops on any harness.
 
 ### LifeOS tool code
 
 - `LIFEOS/TOOLS/AgentJob.ts`
 - `LIFEOS/TOOLS/HarvestExecutor.ts`
 - `LIFEOS/TOOLS/MemoryReviewer.ts`
-- `LIFEOS/PULSE/VoiceServer/voice.ts` — local speech provider (2026-11-20): OpenAI-compatible `/audio/speech` engine behind the Fish branch (agents-shared router :21080, WAV-only, tag-strip + pronunciations preprocessing), player list settled by listening tests to pw-play → paplay → ffplay (mpg123/aplay stall on PipeWire; all three decode WAV and MP3), honest `/voice/health` (`local-speech`, `speech_endpoint`). Moved from Appendix A: it is now source-diverged, not rendered-only. Personal-name comment mentions are generalized ("Noben" → "the DA") in BOTH trees (copied to live 2026-11-20), so overlay and live are byte-identical.
+- `LIFEOS/PULSE/VoiceServer/voice.ts` — local speech provider (2026-11-20): OpenAI-compatible `/audio/speech` engine behind the Fish branch (agents-shared router :21080, WAV-only, tag-strip + pronunciations preprocessing), player list settled by listening tests to pw-play → paplay → ffplay (mpg123/aplay stall on PipeWire; all three decode WAV and MP3), honest `/voice/health` (`local-speech`, `speech_endpoint`). Moved from Appendix A: it is now source-diverged, not rendered-only. Personal-name comment mentions are generalized ("Noben" → "the DA") in BOTH trees (copied to live 2026-11-20), so overlay and live are byte-identical. Speed knob (2026-11-30): `VoiceConfig.speech_speed` passes kokoro's native pitch-preserving rate multiplier through in the request body; host sets it via `[voice] speech_speed` in PULSE.user.toml.
+- `LIFEOS/PULSE/pulse.ts` — user-tier voice merge (2026-11-30): `loadPulseConfig()` layers the `[voice]` section of `PULSE.user.toml` over `PULSE.toml` exactly like `[syslog]`, so machine-specific speech settings (`speech_voice`, `speech_model`) live in the release-stripped user tier and the shipped template stays stock. Motivated by the German-voice need: code default is an English Kokoro voice; this host sets its own via `USER/CONFIG/PULSE.user.toml`.
+- `LIFEOS/TOOLS/State.ts` — mood-tracking signed roster (2026-11-30, P10): per-dimension `scale:"signed"` (-3…+3 with zero refused) alongside the stock 1–5 classic scale, both monotonic higher-is-better; the principal's twelve questions join the journal (E and M reused for the two overlapping dimensions, ten new codes), signed parser + multi-entry grammar, per-dim scales mirrored into `current.json`, and a `mood-md` verb that regenerates the protocol's own Markdown table from the journal.
+- `LIFEOS/PULSE/modules/today.ts` — mood probe follows the roster: MOOD_ORDER in protocol order, `MoodDim.scale` passthrough, check-in validation per scale (signed integers −3…−1/+1…+3).
+- `LIFEOS/PULSE/Observability/src/app/today/page.tsx` — Mind-panel buttons and value labels are scale-driven: signed dimensions render as −3 −2 −1 +1 +2 +3, classic stays 1–5. The static export must be regenerated after this change (`bun run export`).
+- `LIFEOS/STATUSLINE/sections/StateRow.ts` — reads the mirrored per-dim scale from `current.json`; signed values map onto the same five rating colors (−3 red … −1 yellow … +2/+3 green), classic mapping untouched.
+- `LIFEOS/TOOLS/HookBridge.ts` — signed mood dimensions are excluded from mid-session "Log …" nudges: the twelve-question catalog belongs to the evening review, not to a hotkey prompt; classic nudge behavior unchanged.
 
 ### local doctrine (rules)
 
@@ -27,6 +35,8 @@ Shadow copy of the source-level divergences this host owns — nothing generated
 ### skill content
 
 - `skills/LifeOS/SKILL.md`
+- `skills/StateLog/SKILL.md` — signed-roster grammar + evening-review routing (2026-11-30, v1.3.0): the twelve protocol dimensions with their −3…+3 anchors table, zero-refusal gotcha, `mood-md` in the tool contract; frontmatter description and triggers extended.
+- `skills/StateLog/Intents/EveningReview.md` — new intent: the block-wise evening ritual (three blocks of four, full list visible while answering one), per-dimension logging with `--source interview`, verbatim notes, close on the generated table row; questions/anchors stay owned by `USER/KNOWLEDGE/mood_tracking.md`.
 
 Each was diffed against stock and reviewed 2026-11-16; all eight kept by the principal (2026-11-16): the TOOLS trio sets `LIFEOS_BRIDGE=1` for durable-work runs (claude-shim § Hook Bridge Opt-In); BlockerText/lib is v1.1.0 clear-on-resolve; StopGates v1.3.2 retires IsaCodeSyncGate + VerificationGate for this host (bridge discards `decision:"block"`); Verification.md adds the Linux host-translation paragraph — probe class updated 2026-11-16 to **omp's internal browser** (`screenshot()`, `diffScreenshot()` proven live on Pulse) after the `openadapt` skill was deleted; SKILL.md adds the installed-copy header pointing at `Intents/Update.md`.
 
