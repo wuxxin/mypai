@@ -4,7 +4,7 @@
 
 Shadow copy of the source-level divergences this host owns — nothing generated, rendered, merged, or duplicated from a canonical in-repo file. Regenerate with `tools/lifeos-diff.ts` + `tools/lifeos-overlay.ts` (stock at `/tmp/lifeos-stock/`); the classifier detects both placeholder shapes (`{{PRINCIPAL_NAME}}`, `{DA_IDENTITY.NAME}`).
 
-## Categories (copied: 21 files)
+## Categories (copied: 22 files)
 
 Behavior suites for copied code live in `tests/` (outside the extension loader's reach, like the bridge suite): `make overlay-test` runs `tests/State.signed.test.ts` against the **live tree** via `LIFEOS_DIR`.
 
@@ -29,6 +29,7 @@ Behavior suites for copied code live in `tests/` (outside the extension loader's
 - `LIFEOS/TOOLS/HookBridge.ts` — signed mood dimensions are excluded from mid-session "Log …" nudges: the twelve-question catalog belongs to the evening review, not to a hotkey prompt; classic nudge behavior unchanged.
 - `LIFEOS/TOOLS/InterviewScan.ts` — honor the work-pipeline opt-out (2026-11-30): when `[modules] work = false` is set in `PULSE.user.toml` (the flag pulse.ts gates the work-module import on), the Phase 0 `WORK/work_repo` target is dropped from the scan. Stock scores it on file existence alone, so an install that skipped the repo re-asked a question the principal had already answered by disabling; the interview's Phase 0 gate (`> 0` targets below 80) never cleared.
 - `LIFEOS/TOOLS/GenerateTelosSummary.ts` — U1 (2026-11-30, v1.6.6): the summary's "full text in …" / Depth Files pointers resolve per layout via a new `sourceLabel()` helper — legacy `TELOS/<FILE>.md` labels only when those files exist, `TELOS.md § <section>` on unified installs (single-file TELOS since 2026-05-01). Content generation was never broken (the tool is section-aware); the dead pointers sent readers to paths that do not exist. Proven by regeneration: labels now read `TELOS.md § goals/traumas/wrong/wisdom`. Moved from Appendix A: source-diverged, not rendered-only.
+- `LIFEOS/PULSE/Observability/observability.ts` — /life home (2026-11-30): `parseCurrentDomains()` grew the unified-TELOS fallback for domain lists. It split only on `### <Name>` blocks, a shape nothing produces since the June 2026 unified-TELOS migration, so a Current State section written as `- **Domain:** text` bullets rendered "No Current State yet" on `/life` while the same section's fields parsed fine for every other consumer. The fallback mirrors `parseGoals()`'s ID-less prose contract (public issue #1609): H3 blocks win, bold-labelled bullets follow, and the section's intro paragraph is surfaced as Overview. Proven live: 8 domains + Overview on `/api/life/home`. Moved from Appendix A: source-diverged, not rendered-only.
 
 ### local doctrine (rules)
 
@@ -47,7 +48,7 @@ Each was diffed against stock and reviewed 2026-11-16; all eight kept by the pri
 
 |class|count|why not copied|
 |---|---|---|
-|rendered|75|placeholder personalization (`{{...}}` and `{DA_IDENTITY.*}` filled), byte-identical to stock after substitution — Appendix A lists paths. Includes `skills/Prompting/Templates/Data/Agents.yaml`: a **wrong-place edit** (agent naming hand-filled into the distribution template). **Fixed 2026-11-16:** live file reverted byte-identical to stock; the name is canonical in `USER/DIGITAL_ASSISTANT/DA_IDENTITY.md` (`name: "Noben"`), which RenderIdentity fills from — no move needed. `LIFEOS/PULSE/VoiceServer/voice.ts` moved out of this class 2026-11-20 (source-diverged, copied).|
+|rendered|74|placeholder personalization (`{{...}}` and `{DA_IDENTITY.*}` filled), byte-identical to stock after substitution — Appendix A lists paths. Includes `skills/Prompting/Templates/Data/Agents.yaml`: a **wrong-place edit** (agent naming hand-filled into the distribution template). **Fixed 2026-11-16:** live file reverted byte-identical to stock; the name is canonical in `USER/DIGITAL_ASSISTANT/DA_IDENTITY.md` (`name: "Noben"`), which RenderIdentity fills from — no move needed. `LIFEOS/PULSE/VoiceServer/voice.ts` moved out of this class 2026-11-20 (source-diverged, copied).|
 |bridge duplicates|2|`LIFEOS/TOOLS|DOCUMENTATION/OmpHooksBridge.*` deployed payloads; canonical advanced version is this repo's `omp/agent/extensions/OmpHooksBridge.ts`, byte-identical to the live extension.|
 |generated / merge output|4|`LIFEOS/VERSION` newline artifact, `settings.system.json` + rendered `CLAUDE.md` (installer outputs), one local lockfile.|
 |noise locks & state|~15|worker `bun.lock`s, Pulse runtime state.|
@@ -68,7 +69,7 @@ Each was diffed against stock and reviewed 2026-11-16; all eight kept by the pri
 
 Copied tree: **no principal name, no absolute user paths, no secrets** (hook comments genericized to "the user"; rendered docs not copied). Push-safe at file content level; P7 judgment still applies before publishing.
 
-## Appendix A — rendered-only paths (75), record, not copied
+## Appendix A — rendered-only paths (74), record, not copied
 
 - `LIFEOS/ASSAY/Report.ts`
 - `LIFEOS/ASSAY/ReviewEntry.ts`
@@ -82,7 +83,6 @@ Copied tree: **no principal name, no absolute user paths, no secrets** (hook com
 - `LIFEOS/DOCUMENTATION/SystemUserBoundary.md`
 - `LIFEOS/HERMES/Policy.ts`
 - `LIFEOS/LIFEOS_SYSTEM_PROMPT.md`
-- `LIFEOS/PULSE/Observability/observability.ts`
 - `LIFEOS/PULSE/Observability/src/app/telos/_v7/styles.css`
 - `LIFEOS/PULSE/modules/content.ts`
 - `LIFEOS/PULSE/modules/siri.ts`
