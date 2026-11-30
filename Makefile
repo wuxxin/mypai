@@ -12,7 +12,7 @@ PYTEST = $(if $(wildcard $(VENV_BIN)/pytest),$(VENV_BIN)/pytest,pytest)
 RUFF = $(if $(wildcard $(VENV_BIN)/ruff),$(VENV_BIN)/ruff,ruff)
 MYPY = $(if $(wildcard $(VENV_BIN)/mypy),$(VENV_BIN)/mypy,mypy)
 
-.PHONY: help buildenv test test-unit test-e2e bridge-test bridge-smoke coverage lint format typecheck docs docs-online-build docs-serve docs-clean clean cleanenv all
+.PHONY: help buildenv test test-unit test-e2e bridge-test overlay-test bridge-smoke coverage lint format typecheck docs docs-online-build docs-serve docs-clean clean cleanenv all
 
 ## Help & Target Reconstruction
 help: ## Show this help message and reconstruct all primary targets
@@ -54,6 +54,10 @@ test-e2e: ## Run end-to-end multi-session and protocol integration tests
 bridge-test: ## Run the OmpHooksBridge behavior suite (bun test, hermetic fixtures only)
 	@echo "==> Running OmpHooksBridge behavior tests..."
 	@bun test omp/agent/extensions/tests/OmpHooksBridge.test.ts
+
+overlay-test: ## Run the LifeOS overlay suites (State signed roster; runs against the live tree)
+	@echo "==> Running overlay tests..."
+	@bun test src/omp-lifeos-overlay/tests/
 
 bridge-smoke: ## Probe the live LifeOS hooks bridge end-to-end via its audit log (needs omp + registry)
 	@echo "==> Running OmpHooksBridge headless probe..."
