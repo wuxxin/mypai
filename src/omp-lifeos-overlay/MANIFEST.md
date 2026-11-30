@@ -1,10 +1,10 @@
 # omp-lifeos-overlay — local divergence record
 
-**Generated:** 2026-11-16 · **Updated by hand:** 2026-11-30 (voice.ts speed knob, pulse.ts voice merge; mood-tracking signed roster: State.ts + today.ts + page.tsx + StateRow.ts + HookBridge.ts; StateLog evening-review skill; VoiceNotification speak-path idempotency guard) · **Against stock:** danielmiessler/LifeOS v8.761.0 (GitHub API tarball, commit fb9aef4) · **Live tree:** `~/.claude` (= `~/.omp`)
+**Generated:** 2026-11-16 · **Updated by hand:** 2026-11-30 (voice.ts speed knob, pulse.ts voice merge; mood-tracking signed roster: State.ts + today.ts + page.tsx + StateRow.ts + HookBridge.ts; StateLog evening-review skill; VoiceNotification speak-path idempotency guard; Prioritize vendor routing) · **Against stock:** danielmiessler/LifeOS v8.761.0 (GitHub API tarball, commit fb9aef4) · **Live tree:** `~/.claude` (= `~/.omp`)
 
 Shadow copy of the source-level divergences this host owns — nothing generated, rendered, merged, or duplicated from a canonical in-repo file. Regenerate with `tools/lifeos-diff.ts` + `tools/lifeos-overlay.ts` (stock at `/tmp/lifeos-stock/`); the classifier detects both placeholder shapes (`{{PRINCIPAL_NAME}}`, `{DA_IDENTITY.NAME}`).
 
-## Categories (copied: 18 files)
+## Categories (copied: 19 files)
 
 Behavior suites for copied code live in `tests/` (outside the extension loader's reach, like the bridge suite): `make overlay-test` runs `tests/State.signed.test.ts` against the **live tree** via `LIFEOS_DIR`.
 
@@ -37,6 +37,7 @@ Behavior suites for copied code live in `tests/` (outside the extension loader's
 - `skills/LifeOS/SKILL.md`
 - `skills/StateLog/SKILL.md` — signed-roster grammar + evening-review routing (2026-11-30, v1.3.0): the twelve protocol dimensions with their −3…+3 anchors table, zero-refusal gotcha, `mood-md` in the tool contract; frontmatter description and triggers extended.
 - `skills/StateLog/Intents/EveningReview.md` — new intent: the block-wise evening ritual (three blocks of four, full list visible while answering one), per-dimension logging with `--source interview`, verbatim notes, close on the generated table row; questions/anchors stay owned by `USER/KNOWLEDGE/mood_tracking.md`.
+- `skills/Prioritize/Tools/Prioritize.ts` — vendor routing (2026-11-30): drops the hardcoded `vendor:"openai"` + `allowVendorFallback:false`; the recommendation call resolves through Inference.ts's chain (`LIFEOS_INFERENCE_VENDOR` → `USER/CONFIG/inference-vendor.json`) and Config.json gains an optional `vendor` pin; the recorded model label names the resolved vendor. On a host without a codex CLI the engine died with "codex CLI not found" and /prioritize stayed empty; it now runs on the host's default lane (verified: 9 grounded recommendations generated).
 
 Each was diffed against stock and reviewed 2026-11-16; all eight kept by the principal (2026-11-16): the TOOLS trio sets `LIFEOS_BRIDGE=1` for durable-work runs (claude-shim § Hook Bridge Opt-In); BlockerText/lib is v1.1.0 clear-on-resolve; StopGates v1.3.2 retires IsaCodeSyncGate + VerificationGate for this host (bridge discards `decision:"block"`); Verification.md adds the Linux host-translation paragraph — probe class updated 2026-11-16 to **omp's internal browser** (`screenshot()`, `diffScreenshot()` proven live on Pulse) after the `openadapt` skill was deleted; SKILL.md adds the installed-copy header pointing at `Intents/Update.md`.
 
