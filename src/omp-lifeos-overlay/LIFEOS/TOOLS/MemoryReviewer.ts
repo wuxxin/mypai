@@ -138,6 +138,19 @@ export function loadConfidenceThreshold(config: Record<string, unknown> = readRe
   return Number.POSITIVE_INFINITY;
 }
 
+/**
+ * `review_model` in memory-review.json: a concrete local provider id (e.g.
+ * `llama.cpp/qwen3.8-moe`) the curation pass runs on. Hot-layer consolidation is a merge-heavy,
+ * schema-bound task — 41 entries re-emitted under a 256-char cap — and the host's default chat
+ * model is chosen for conversational latency, not for that shape. Absent reads as "" (no pin): the
+ * call keeps the host lane. A non-string reads as no pin too; this key can only change which local
+ * model answers, never add a network call (claude-shim drops cloud prefixes).
+ */
+export function loadReviewModel(config: Record<string, unknown> = readReviewConfig()): string {
+  const v = config.review_model;
+  return typeof v === "string" && v.trim() ? v.trim() : "";
+}
+
 /** Key a malformed `confidence_threshold_by_kind` maps to null, so no kind auto-applies. */
 const EVERY_KIND = "*";
 
@@ -1118,11 +1131,13 @@ export async function review(opts: ReviewOptions = {}): Promise<ReviewResult> {
     inferenceDuration = 0;
   } else {
     const startedAt = Date.now();
+    const reviewModel = loadReviewModel();
     // One retry on timeout only (public issue #1907, @xmasyx).
     const { result, attempts: made } = await inferWithTimeoutRetry(() => inferenceCall({
       systemPrompt,
       userPrompt,
       level: "medium",
+      ...(reviewModel ? { model: reviewModel } : {}),
       expectJson: false,         // we parse ourselves for tolerance
       timeout: opts.timeoutMs ?? DEFAULT_TIMEOUT_MS,
     }));
@@ -1150,6 +1165,7 @@ export async function review(opts: ReviewOptions = {}): Promise<ReviewResult> {
       systemPrompt,
       userPrompt: `${userPrompt}\n\n---\nYOUR PREVIOUS ATTEMPT WAS REJECTED by the validator with this exact error:\n\n  ${parsed.error}\n\nRe-emit the FULL corrected JSON envelope. Fix ONLY what the error names (e.g. shorten the offending entry below 256 characters including its prefix and provenance tag). Change nothing else.`,
       level: "medium",
+      ...(reviewModel ? { model: reviewModel } : {}),
       expectJson: false,
       timeout: opts.timeoutMs ?? DEFAULT_TIMEOUT_MS,
     });

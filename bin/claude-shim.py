@@ -22,6 +22,10 @@ from typing import Any
 VERSION = "1.0.0"
 VERSION_BANNER = f"{VERSION} (claude-shim omp backend)"
 DEFAULT_MODEL = "llama.cpp/qwen3.8-flash-next"
+# Provider prefixes that must never reach a call: LifeOS names tiers ("sonnet", "haiku"), it does not
+# pick providers. An explicit id is honoured ONLY when its prefix is local, so a tier name can never
+# turn into a network call (the data-safety invariant this shim exists for).
+CLOUD_PROVIDERS: frozenset[str] = frozenset({"anthropic", "openai", "google", "gemini", "deepseek"})
 DEFAULT_EFFORT = "medium"
 MINIMAL_SYSTEM_PROMPT = "Follow the user prompt."
 MAX_INLINE_PROMPT_BYTES = 65_536
@@ -221,7 +225,8 @@ Usage:
 
 Options:
   -p, --print                               Non-interactive print mode
-  --model <model>                           Requested model (overridden by $LIFEOS_TOOLS_MODEL_NAME)
+  --model <model>                           Requested model; a local provider id (e.g. llama.cpp/x) is honoured,
+                                            tier names are not — $LIFEOS_TOOLS_MODEL_NAME then wins
   --effort <effort>                         Thinking effort (overridden by $LIFEOS_TOOLS_MODEL_EFFORT)
   --output-format <json|text|stream-json>   Output format (default: json)
   --input-format <text|stream-json>         Input format (default: text)
@@ -318,8 +323,20 @@ def parse_args(argv: list[str], *, stdin_is_tty: bool = True) -> CliConfig:
     return config
 
 
-def resolve_model(environ: dict[str, str] | os._Environ[str] | None = None) -> str:
+def resolve_model(cli_model: str = "", environ: dict[str, str] | os._Environ[str] | None = None) -> str:
+    """The model this run answers on.
+
+    Order: an explicit LOCAL provider id from --model (a caller that deliberately pinned one —
+    e.g. MemoryReviewer's `review_model`), then $LIFEOS_TOOLS_MODEL_NAME, then DEFAULT_MODEL.
+    Tier names and cloud prefixes never win: they stay role labels, so no LifeOS call can reach
+    a network lane from here.
+    """
     env = os.environ if environ is None else environ
+    requested = (cli_model or "").strip()
+    if "/" in requested:
+        provider = requested.split("/", 1)[0].lower()
+        if provider not in CLOUD_PROVIDERS:
+            return requested
     model = env.get("LIFEOS_TOOLS_MODEL_NAME", "").strip()
     return model or DEFAULT_MODEL
 
@@ -898,6 +915,11 @@ def build_omp_command(
         # omp honors an explicit -e with --no-extensions, so a caller's opt-in restores hook
         # dispatch for this run alone; skills, rules, context files and session state stay off.
         args += ["-e", bridge_extension]
+        if tool_args == ["--no-tools"]:
+            # omp refuses --no-tools together with -e: a --no-tools session loads no extensions,
+            # so an explicit one would be silently ignored (cli/args.ts). `--tools=` is the same
+            # empty built-in surface and pairs with -e; the bridge registers hooks only, no tools.
+            tool_args = ["--tools="]
     return [*args, *tool_args, *prompt_flags, *attachment_args]
 
 
@@ -926,7 +948,7 @@ def main(argv: list[str] | None = None) -> int:
             f"Unsupported --input-format: {config.input_format}",
         )
 
-    target_model = resolve_model()
+    target_model = resolve_model(config.cli_model)
     target_effort = resolve_effort(config.cli_effort)
     tool_args = resolve_tool_args(config.tools_flag, config.allowed_tools, config.disallowed_tools)
 
