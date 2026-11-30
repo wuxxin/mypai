@@ -1,10 +1,10 @@
 # omp-lifeos-overlay — local divergence record
 
-**Generated:** 2026-11-16 · **Updated by hand:** 2026-11-30 (voice.ts speed knob, pulse.ts voice merge; mood-tracking signed roster: State.ts + today.ts + page.tsx + StateRow.ts + HookBridge.ts; StateLog evening-review skill; VoiceNotification speak-path idempotency guard; Prioritize vendor routing) · **Against stock:** danielmiessler/LifeOS v8.761.0 (GitHub API tarball, commit fb9aef4) · **Live tree:** `~/.claude` (= `~/.omp`)
+**Generated:** 2026-11-16 · **Updated by hand:** 2026-11-30 (voice.ts speed knob, pulse.ts voice merge; mood-tracking signed roster: State.ts + today.ts + page.tsx + StateRow.ts + HookBridge.ts; StateLog evening-review skill; VoiceNotification speak-path idempotency guard; Prioritize vendor routing; InterviewScan work-pipeline opt-out) · **Against stock:** danielmiessler/LifeOS v8.761.0 (GitHub API tarball, commit fb9aef4) · **Live tree:** `~/.claude` (= `~/.omp`)
 
 Shadow copy of the source-level divergences this host owns — nothing generated, rendered, merged, or duplicated from a canonical in-repo file. Regenerate with `tools/lifeos-diff.ts` + `tools/lifeos-overlay.ts` (stock at `/tmp/lifeos-stock/`); the classifier detects both placeholder shapes (`{{PRINCIPAL_NAME}}`, `{DA_IDENTITY.NAME}`).
 
-## Categories (copied: 19 files)
+## Categories (copied: 20 files)
 
 Behavior suites for copied code live in `tests/` (outside the extension loader's reach, like the bridge suite): `make overlay-test` runs `tests/State.signed.test.ts` against the **live tree** via `LIFEOS_DIR`.
 
@@ -27,6 +27,7 @@ Behavior suites for copied code live in `tests/` (outside the extension loader's
 - `LIFEOS/PULSE/Observability/src/app/today/page.tsx` — Mind-panel buttons and value labels are scale-driven: signed dimensions render as −3 −2 −1 +1 +2 +3, classic stays 1–5. The static export must be regenerated after this change (`bun run export`).
 - `LIFEOS/STATUSLINE/sections/StateRow.ts` — reads the mirrored per-dim scale from `current.json`; signed values map onto the same five rating colors (−3 red … −1 yellow … +2/+3 green), classic mapping untouched.
 - `LIFEOS/TOOLS/HookBridge.ts` — signed mood dimensions are excluded from mid-session "Log …" nudges: the twelve-question catalog belongs to the evening review, not to a hotkey prompt; classic nudge behavior unchanged.
+- `LIFEOS/TOOLS/InterviewScan.ts` — honor the work-pipeline opt-out (2026-11-30): when `[modules] work = false` is set in `PULSE.user.toml` (the flag pulse.ts gates the work-module import on), the Phase 0 `WORK/work_repo` target is dropped from the scan. Stock scores it on file existence alone, so an install that skipped the repo re-asked a question the principal had already answered by disabling; the interview's Phase 0 gate (`> 0` targets below 80) never cleared.
 
 ### local doctrine (rules)
 
