@@ -7,7 +7,7 @@ providers:
       x-client-id: oh-my-pi
     models:
       - id: qwen3.8-flash-next
-        name: qwen3.8-flash-next
+        name: qw3.8fn
         reasoning: true
         input: ["text", "image"]
         cost:
@@ -21,7 +21,7 @@ providers:
           mode: effort
           efforts: ["low", "medium", "xhigh"]
       - id: qwen3.6-35B-A3B
-        name: qwen3.6-35B-A3B
+        name: qw3.6moe
         reasoning: true
         input: ["text", "image"]
         cost:
