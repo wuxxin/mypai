@@ -55,6 +55,8 @@ export interface VoiceConfig {
   speech_model?: string
   /** Default voice name for the local endpoint (e.g. kokoro's af_heart). Per-voice override: VoiceEntry.openaiVoice. */
   speech_voice?: string
+  /** Speech-rate multiplier sent to the local endpoint (kokoro `speed`, pitch-preserving). Omit/1 = native pace. */
+  speech_speed?: number
 }
 
 // ── Internal Types ──
@@ -445,6 +447,8 @@ async function generateLocalSpeech(text: string, entry: VoiceEntry | undefined):
       input: plain,
       voice: entry?.openaiVoice || moduleConfig.speech_voice || DEFAULT_SPEECH_VOICE,
       response_format: "wav",
+      // kokoro's native speed multiplier (pitch-preserving); sent only when configured ≠ 1.
+      ...(moduleConfig.speech_speed && moduleConfig.speech_speed !== 1 ? { speed: moduleConfig.speech_speed } : {}),
     }),
     signal: AbortSignal.timeout(SPEECH_TIMEOUT_MS),
   })
