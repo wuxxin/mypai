@@ -2,42 +2,38 @@ providers:
   webKeyless: true   # paid/keyless aux fallbacks; localhost-router policy (omp >=18.22)
   maxInFlightRequests:
     llama.cpp: 2
-    antigravity-cli: 2   # one agy child serves a session; ACP tool turns cap at 180s
     deepseek: 4
     anthropic: 2
   webSearchOrder:
     []
   imageOrder:
     []
-# Subscription access to Google runs through `antigravity-cli` (omp drives Google's own `agy acp` over ACP, auth stays inside agy)
-# NOT the paused direct-OAuth `google-antigravity`: Antigravity ToS clause 6 bans third-party product sign-in
-# Deliberately left empty — unpausing re-arms the prohibited access path, and a second flag is permanent.
-# No `auth.accountPolicies` rows: the quota-reserve layer is bound to providers that report windows,
-# which is only google-antigravity; ACP reports context occupancy alone (no /usage rows for it).
+# Google/Antigravity access removed 2026-11-28 (principal's call): both credential rows were deleted —
+# the `antigravity-cli` ACP entries and the direct-OAuth `google-antigravity` one. Every model role below
+# now runs on the local llama.cpp server; deepseek stays only for `review`.
+# Antigravity ToS clause 6 bans third-party product sign-in, so google-antigravity must stay unpaused-off if re-added.
 auth:
   unpausedProviders: []
-# Model ids verified against the installed catalog (oh-my-pi-git 19.1.1.r184.g0aefd54,
-# packages/catalog/src/compat/rules/providers/antigravity-cli.kdl; agy 1.5.12 roster).
-# ACP has no flash-lite tier: the smol roles now cost real subscription quota — watch them.
+# Model ids live in omp/agent/models.yml (llama.cpp at http://localhost:21080/v1); qwen3.8-flash-next efforts: low|medium|xhigh.
 modelRoles:
-  default: antigravity-cli/gemini-4-carbon
-  smol: antigravity-cli/gemini-3.8-flash
-  task: antigravity-cli/gemini-4-carbon
-  slow: antigravity-cli/claude-opus-5-5:high
-  plan: antigravity-cli/gemini-4-neon:xhigh
+  default: llama.cpp/qwen3.8-flash-next
+  smol: llama.cpp/qwen3.8-flash-next:low
+  task: llama.cpp/qwen3.8-flash-next
+  slow: llama.cpp/qwen3.8-flash-next:xhigh
+  plan: llama.cpp/qwen3.8-flash-next:xhigh
   review: deepseek/deepseek-v4-pro:low
-  scout: antigravity-cli/gemini-3.8-flash
-  patcher: antigravity-cli/gemini-3.8-flash
-  debugger: antigravity-cli/claude-opus-5-5:high
-  security-reviewer: antigravity-cli/claude-opus-5-5:high
-  orchestrator: antigravity-cli/gemini-4-carbon
-  advisor: antigravity-cli/gemini-3.8-flash:low
-  vision: antigravity-cli/gemini-4-carbon
-  tiny: antigravity-cli/gemini-3.8-flash
+  scout: llama.cpp/qwen3.8-flash-next:low
+  patcher: llama.cpp/qwen3.8-flash-next:low
+  debugger: llama.cpp/qwen3.8-flash-next:xhigh
+  security-reviewer: llama.cpp/qwen3.8-flash-next:xhigh
+  orchestrator: llama.cpp/qwen3.8-flash-next
+  advisor: llama.cpp/qwen3.8-flash-next:medium
+  vision: llama.cpp/qwen3.8-flash-next
+  tiny: llama.cpp/qwen3.8-flash-next:low
   image: llama.cpp/z-image-turbo
   speech: llama.cpp/kokoro
   dictation: llama.cpp/whisper-1
-  judge: antigravity-cli/gemini-4-carbon
+  judge: llama.cpp/qwen3.8-flash-next:medium
 symbolPreset: unicode
 theme:
   dark: titanium
@@ -45,19 +41,20 @@ setupVersion: 3
 statusLine:
   preset: custom
   separator: powerline-thin
+  segmentOptions:
+    path:
+      maxLength: 16   # keep last 16 chars, leading … (ui/status/format.ts clampStart)
   leftSegments:
-    - vim
-    - model
+    - pi
     - mode
+    - model
     - path
     - git
-    - pr
-    - tree
   rightSegments:
-    - session_name
-    - token_total
-    - cost
+    - subagents
+    - status
     - context_pct
+    - session_name
 stt:
   enabled: true
   language: auto
@@ -192,6 +189,7 @@ secrets:
 composer:
   shape: borderless
   predictions: true   # principal's call 2026-11-19: accept one ghost request/turn for typing speed
+  tokenRate: true   # principal's call 2026-11-28: show live output token rate (local llama.cpp runs need the visible signal)
 update:
   auto: false
 spotlight:
@@ -200,9 +198,6 @@ spotlight:
 tools:
   intentTracing: false
   commandDocs: inline
-  speculativeExecution:
-    enabled: true
-    maxInFlight: 2
   artifactSpillThreshold: 25
   artifactHeadBytes: 8
   artifactTailBytes: 12
@@ -219,7 +214,7 @@ speechgen:
   enabled: true
 defaultThinkingLevel: auto
 display:
-  hideToolActivity: false
+  toolActivity: detailed   # principal's call 2026-11-28: keep per-tool detail in the transcript
 steeringMode: all
 followUpMode: all
 error:
@@ -227,6 +222,8 @@ error:
 power:
   sleepPrevention: idle
 eval:
+  tools:
+    enabled: true   # @tool/tool(fn) eval-defined tools; default flipped off upstream in 19.2.0 (omp_rpc bridge uses them)
   autoBackground:
     enabled: true
 security:
