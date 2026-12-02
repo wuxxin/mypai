@@ -82,9 +82,11 @@ mnemopi:
   # Recommended default scoping: project-local writes + global recall visibility
   scoping: per-project-tagged
 
-  # Normal operation stays free of automatic memory activity
-  autoRetain: false
-  autoRecall: false          # set true later once you want turn-1 <memories> injection
+  # Automatic memory capture & turn-1 recall for normal omp coding sessions
+  # (omp >=19.4.1 adds a 10 s keyword fallback if local-embedding is busy).
+  # LifeOS sessions override both to false via --config ~/.omp/agent/lifeos-config.yml.
+  autoRetain: true
+  autoRecall: true
 
   # Richer retrieval using the entity/triple graph + facts
   polyphonicRecall: true
@@ -148,6 +150,8 @@ bashInterceptor:
     - pattern: '^\s*(?:(?:bun|npm|pnpm|yarn)\s+(?:run\s+)?\S+|cargo\s+watch|watchexec|pytest|vitest|jest|tsc)(?:.|\n)*(?:--watch|-w)(?:\s|$)'
       tool: bash
       message: "Use `bash` with `name` for watch mode so its output, input, and lifecycle stay managed."
+toolInterceptor:
+  enabled: true              # pre-approval regex + judge-backed steering (omp >=19.4.1; uses modelRoles.judge)
 shellMinimizer:
   sourceOutlineLevel: aggressive
 read:
@@ -214,6 +218,8 @@ speechgen:
 defaultThinkingLevel: auto
 display:
   toolActivity: detailed   # principal's call 2026-11-28: keep per-tool detail in the transcript
+tui:
+  screen: fullscreen   # app-owned alternate-screen transcript; required for Alt+/ (app.transcript.search)
 steeringMode: all
 followUpMode: all
 error:

@@ -1,6 +1,6 @@
 # MyPAI Operational Guide & Repository Layout
 
-Operational guide for **MyPAI** — running **Oh-My-Pi (`omp` 19.1.1+)** as the execution harness layered with **LifeOS** on a local-first Linux host.
+Operational guide for **MyPAI** — running **Oh-My-Pi (`omp` 19.4.1+)** as the execution harness layered with **LifeOS** on a local-first Linux host.
 
 ---
 
@@ -26,7 +26,7 @@ Operational guide for **MyPAI** — running **Oh-My-Pi (`omp` 19.1.1+)** as the 
 lifeos
 ```
 
-`bin/lifeos` exports `OMP_VOICE=0`, `LIFEOS_DIR`, `LIFEOS_CWD`, and `LIFEOS_CONFIG_DIR`, then execs `omp --cwd "$LIFEOS_CWD"` with the concatenated LifeOS system prompt + `~/.omp/agent/LIFEOS_OMP_APPEND_SYSTEM.md`. Standard `omp` flags pass through (`--offline`, `--no-judge`, `--resume`, etc.).
+`bin/lifeos` exports `OMP_VOICE=1` (override with `OMP_VOICE=0`), `LIFEOS_DIR`, `LIFEOS_CWD`, and `LIFEOS_CONFIG_DIR`, passes `--config ~/.omp/agent/lifeos-config.yml` (disabling Mnemopi `autoRecall`/`autoRetain` inside LifeOS), then execs `omp --cwd "$LIFEOS_CWD"` with the concatenated LifeOS system prompt + `~/.omp/agent/LIFEOS_OMP_APPEND_SYSTEM.md`. Standard `omp` flags pass through (`--offline`, `--no-judge`, `--resume`, etc.).
 
 ### Ephemeral Sessions (Zero History & Transcripts)
 `bin/ephemeral-omp` and `bin/ephemeral-lifeos` run with `HISTFILE=/dev/null`, a disposable `/tmp` `PI_CODING_AGENT_DIR`, `--no-session`, `--no-title`, `--no-judge`, `--no-spotlight`, and `OMP_EPHEMERAL=1` (rendering the `⚡ EPHEMERAL` badge), cleaning up `/tmp` on exit:

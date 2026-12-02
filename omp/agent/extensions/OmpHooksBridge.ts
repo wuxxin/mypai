@@ -12,12 +12,14 @@
  *                                              prompt is read from the user message)
  *   tool_call              → PreToolUse         (permissionDecision → block/allow)
  *   tool_result            → PostToolUse        (isError → PostToolUseFailure)
- *   turn_end               → Stop
+ *   agent_end              → Stop
  *   session_shutdown       → SessionEnd
- *   tool_approval_requested→ PermissionRequest  + Notification (notification_type
- *                                              "permission_prompt" — Claude Code fires both for
- *                                              one approval prompt; TabState stamps ⏳ and
- *                                              BlockerText keys on that type)
+ *   tool_approval_requested→ PermissionRequest  (TabState stamps ⏳; Notification suppressed since
+ *                                              omp TUI dialogs natively report blocked state)
+ *   tool_approval_resolved → (on approved=false) PostToolUseFailure + BlockerText PostToolUse clear
+ *                                              (immediately clears TabState ⏳ and BlockerText
+ *                                              permission keys on deny/Esc without waiting for a
+ *                                              later tool call or Stop)
  *   (synthesized)          → StopFailure        (emitted when a mapped Stop hook exits non-zero;
  *                                              omp has no such event, and the v8 registry's
  *                                              consumers — EventLogger, TabState ❌ stamp — want
@@ -858,6 +860,55 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
       tool_input: {},
       tool_use_id: typeof e?.toolCallId === "string" ? e.toolCallId : undefined,
     }, { tool: toolName });
+  });
+
+  // Immediate clear-on-resolve for denied/cancelled (Esc) approvals (omp >= 19.1.1):
+  // Approved calls proceed to execute and fire tool_result → PostToolUse normally, so we only
+  // log those to avoid double-dispatch. Denied/cancelled calls never emit tool_result, which
+  // would leave TabState's ⏳ stamp and BlockerText's permission seen-keys stuck until a later
+  // tool call or Stop. Dispatch PostToolUseFailure (clears TabState, logs refusal) and fire
+  // BlockerText.hook.ts's PostToolUse clear path without triggering other PostToolUse hooks.
+  pi.on("tool_approval_resolved", async (event: unknown, ctx?: unknown) => {
+    captureCtx(ctx);
+    const e = event as Record<string, unknown> | undefined;
+    const toolName = typeof e?.toolName === "string" ? toolCcName(e.toolName) : "tool";
+    const approved = e?.approved === true;
+    const reason = typeof e?.reason === "string" && e.reason.trim() ? e.reason.trim() : "approval denied";
+    const toolUseId = typeof e?.toolCallId === "string" ? e.toolCallId : undefined;
+    log({ event: "tool_approval_resolved", tool: toolName, approved });
+    if (approved) return;
+
+    const sid = resolveSessionId(ctx);
+    const mirror = transcriptPathFor(ctx);
+    await dispatch("PostToolUseFailure", forTool("PostToolUseFailure", toolName), {
+      tool_name: toolName,
+      tool_input: {},
+      tool_response_error: reason,
+      session_id: sid,
+      transcript_path: mirror,
+      cwd: process.cwd(),
+      hook_event_name: "PostToolUseFailure",
+      tool_use_id: toolUseId,
+    }, { tool: toolName });
+
+    const blockerClearRegs = forTool("PostToolUse", toolName).filter(
+      (r) => hookName(r.command) === "BlockerText.hook.ts",
+    );
+    if (blockerClearRegs.length > 0) {
+      await dispatch("PostToolUse", blockerClearRegs, {
+        tool_name: toolName,
+        tool_input: {},
+        tool_response: "",
+        tool_response_error: null,
+        session_id: sid,
+        transcript_path: mirror,
+        cwd: process.cwd(),
+        hook_event_name: "PostToolUse",
+        permission_mode: "default",
+        source: "omp",
+        tool_use_id: toolUseId,
+      }, { tool: toolName });
+    }
   });
 
   // Inject queued additionalContext (delta blocks, rules) as a system message

@@ -1,6 +1,6 @@
-# Oh-My-Pi (`omp` 19.1.1+) Runtime Configuration, `eval` & `omp_rpc`
+# Oh-My-Pi (`omp` 19.4.1+) Runtime Configuration, `eval` & `omp_rpc`
 
-Reference for `omp`'s runtime configuration layering, prompt assembly, `eval` persistent kernel / loopback bridge, the `omp_rpc` Python SDK and the configured longterm memory configuration. Grounded against the local `submodules/aur-packages/oh-my-pi-git/src/oh-my-pi/` checkout (`19.1.1.r184`).
+Reference for `omp`'s runtime configuration layering, prompt assembly, `eval` persistent kernel / loopback bridge, the `omp_rpc` Python SDK and the configured longterm memory configuration. Grounded against the local `submodules/aur-packages/oh-my-pi-git/src/oh-my-pi/` checkout (`19.4.1.r122.gb90846d`).
 
 ---
 
@@ -11,8 +11,12 @@ Project `<repo>/.omp/config.yml` deep-merges over `~/.omp/agent/config.yml` (arr
 
 - **`tools.commands` / `tools.commandDocs: inline`** (`19.1.0+`, replaced `tools.xdev*`): mounts discoverable tools as bash commands (`<tool> --help`, `<tool> <args>`, docs via `help://<tool>/<topic>`).
 - **`computer.takeover: fallback`** (`19.1.1+`, replaced `computer.backgroundFallback`).
-- **`mcp.shared: true` / `mcp.idleStopMinutes: 5`** (`19.1.0+` defaults): per-user `omp` daemon hosts MCP servers with lazy startup and cached discovery; `/mcp list` and `omp ps` inspect live state.
-- **`task.crossInstance: true`**: same-folder `omp` instances list via `agent://peers` and message each other via `agent://<pid>`.
+- **`mcp.shared: true` / `mcp.idleStopMinutes: 5`** (`19.1.0+` defaults): per-user `omp` daemon hosts MCP servers with lazy startup and cached discovery; `/mcp list`, `o2ctl mcp` (`19.4.0+` runtime mount/reconnect/unmount), and `omp ps` inspect and manage live state.
+- **`toolInterceptor.enabled: true`** (`19.4.1+`): pre-approval regex + `judge`-model tool steering (runs after extension `tool_call` hooks and before `tool_approval_requested`); uses `modelRoles.judge` (`llama.cpp/qwen3.8-flash-next:medium`).
+- **`task.crossInstance: true`** (`19.4.1+` includes `--mode rpc`): same-folder `omp` instances list via `agent://peers` and message each other via `agent://<pid>`.
+- **`task.maxRecursionDepth: 2`**: explicitly pinned in `omp/agent/config.yml` (upstream default changed to `1` in `19.4.0`).
+- **`eval.tools.enabled: true`**: explicitly enabled for the `omp_rpc` loopback bridge (upstream default flipped to `false` in `19.2.0`).
+- **`/schedule`** (`19.4.0+`): interactive session-scoped deferred prompts (`duration`, clock time, or `reset`), stored in the session JSONL and fired via in-process `setTimeout` only while the TUI is open or on resume (no daemon / no RPC firing).
 - **`statusLine`**: `preset: custom` with `leftSegments: [vim, model, mode, path, git, pr, tree]` and `rightSegments: [session_name, token_total, cost, context_pct]`.
 - **`compaction`**: `methodOrder: [snapcompact, remote, soft]`, `thresholdPercent: 85`, `handoffSaveToDisk: true`.
 
@@ -76,7 +80,7 @@ async with RpcClient(cwd="/path/to/repo") as client:
 Primary long-term memory is `omp`'s built-in **Mnemopi** store (`memory.backend: mnemopi` in [`omp/agent/config.yml`](../omp/agent/config.yml)):
 
 - **Scoping:** `per-project-tagged` (project-local writes + global recall visibility).
-- **Automatic hooks:** `autoRetain: false`, `autoRecall: false` (normal turns stay free of automatic memory traffic; invoke `recall`, `retain`, `reflect`, or `/learn` explicitly).
+- **Automatic hooks:** `autoRetain: true`, `autoRecall: true` in [`omp/agent/config.yml`](../omp/agent/config.yml) for normal `omp` coding sessions (`omp >=19.4.1` adds a 10 s keyword-recall fallback if `local-embedding` is busy). **Disabled on LifeOS** (`bin/lifeos` and `bin/ephemeral-lifeos` pass `--config ~/.omp/agent/lifeos-config.yml` from [`omp/agent/lifeos-config.yml`](../omp/agent/lifeos-config.yml), since LifeOS owns its own `USER/MEMORY` + Harvest/Pulse pipeline).
 - **Graph & linking:** `polyphonicRecall: true`, `proactiveLinking: true`.
 - **Embeddings:** Local `qwen3-embedding` via `http://127.0.0.1:21080/v1` (no local ONNX daemon spawned), with `embeddingQueryPrefix` configured for Qwen3-Embedding's asymmetric instruct format.
 - **Extraction/consolidation LLM:** `llmMode: smol` (uses configured `smol` role).
@@ -98,3 +102,27 @@ If re-enabled (`memory.backend: hindsight`), manage memory banks and mental mode
 ./bin/membank-ctl export http://localhost:28888 oh-my-pi --yaml --out oh-my-pi.yaml
 ```
 *(In `omp 19.1.1+`, Hindsight `/tan` forks retain only turns added by the fork, not the inherited parent transcript.)*
+
+---
+
+## 5. Linux `seccomp` File-Change Tracking & Sandbox Requirements
+
+Since `omp` `19.4.1.r122` (`crates/shell/src/sys/spawn/unix/seccomp.rs`), `bash` and `eval` `sh()` track files modified by arbitrary external programs (`sed -i`, `rustfmt`, `cargo fix`, etc.) via a Linux `SECCOMP_RET_USER_NOTIF` listener, rendering each modified file as its own Edit/Write card and preselecting it in `/commit` / `commit.draft()`.
+
+### Requirements
+- **Kernel ≥ 5.8:** Required for `SECCOMP_RET_USER_NOTIF`, `SECCOMP_USER_NOTIF_FLAG_CONTINUE`, and listener hangup on process-tree exit.
+- **Unblocked syscalls:** `prctl(PR_SET_NO_NEW_PRIVS, 1)`, `seccomp(SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_NEW_LISTENER, ...)`, `ioctl` (`SECCOMP_IOCTL_NOTIF_RECV`/`SEND`), and `process_vm_readv(2)` (used by `omp` to read path pointers from child memory).
+- **No nested `USER_NOTIF` listener:** Regular BPF seccomp filters (such as `LockPersonality=yes` or `RestrictRealtime=yes`) stack cleanly, but Linux allows only one `SECCOMP_RET_USER_NOTIF` listener per process tree (nested installs fail with `EBUSY`).
+- **Child `/proc` visibility:** `omp` resolves relative paths and `dirfd`s via `/proc/<child_pid>/cwd` and `/proc/<child_pid>/fd/<n>` (works inside isolated PID namespaces as long as `/proc` is mounted for that namespace).
+- **Yama `ptrace_scope <= 1`:** Standard `ptrace_scope=1` permits `process_vm_readv` on direct descendants without `CAP_SYS_PTRACE`.
+
+### Current `sandbox-ctl` Compatibility & Hardening Guardrails
+Both `sandbox-ctl` engines (`systemd` and `bwrap`) **satisfy all requirements out of the box** (`NoNewPrivileges=yes`, `RestrictSUIDSGID=no`, no `SystemCallFilter=`, matching `--proc /proc`, no `ProtectProc=noaccess`/`ProcSubset=pid`).
+
+Avoid introducing the following if tightening `sandbox-ctl` or host sysctls (any of these silently disables kernel tracking and falls back to `PI_TOUCH_SOCK`, which tracks only Python/Node/Bun):
+- Adding a `SystemCallFilter=` that blocks `seccomp`, `process_vm_readv`, or `ioctl`.
+- Wrapping `omp` inside an outer `SECCOMP_RET_USER_NOTIF` supervisor.
+- Adding `ProtectProc=noaccess` or `ProcSubset=pid`.
+- Raising host `kernel.yama.ptrace_scope` to `2` or `3` (without granting `CAP_SYS_PTRACE`).
+
+*(Inherent Linux limits that no sandbox change removes: setuid/setgid binaries, 32-bit x86 compat-ABI calls, writes to FDs opened before `exec`, and orphaned/daemonized children reparented to PID 1 under `ptrace_scope=1`.)*

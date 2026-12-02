@@ -475,4 +475,46 @@ describe("per-session session_id resolution", () => {
       expect(ev.session_id).toBe("omp-live-uuid-42");
     }
   });
+
+  test("tool_approval_resolved: approved is a no-op; denied dispatches PostToolUseFailure + BlockerText clear only", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "bridge-test-"));
+    const eventsPath = join(dir, "events.jsonl");
+    const rec = `{ cat; echo; } >> ${eventsPath}`;
+    const blockerPath = join(dir, "BlockerText.hook.ts");
+    const otherPath = join(dir, "OtherPost.hook.ts");
+    writeFileSync(blockerPath, `import { appendFileSync } from "fs";
+const d = JSON.parse(await Bun.stdin.text());
+appendFileSync(${JSON.stringify(eventsPath)}, JSON.stringify({ ...d, _hook: "BlockerText" }) + "\\n");
+`);
+    writeFileSync(otherPath, `import { appendFileSync } from "fs";
+const d = JSON.parse(await Bun.stdin.text());
+appendFileSync(${JSON.stringify(eventsPath)}, JSON.stringify({ ...d, _hook: "OtherPost" }) + "\\n");
+`);
+    const s = scenarioIn(dir, {
+      hooks: {
+        PostToolUseFailure: [{ matcher: "Bash", hooks: [{ type: "command", command: rec }] }],
+        PostToolUse: [{ matcher: "Bash", hooks: [
+          { type: "command", command: `bun ${blockerPath}` },
+          { type: "command", command: `bun ${otherPath}` },
+        ] }],
+      },
+    });
+    const pi = await bootAndLoad(s);
+    const ctx = { sessionManager: { getSessionId: () => "sid-approve-test", getBranch: () => [] } };
+
+    // Approved: must not double-dispatch (tool_result will handle PostToolUse)
+    await fire(pi, "tool_approval_resolved", { toolName: "bash", toolCallId: "c1", approved: true }, ctx);
+    expect(s.events()).toHaveLength(0);
+
+    // Denied/Esc: must fire PostToolUseFailure + BlockerText PostToolUse clear, NOT OtherPost
+    await fire(pi, "tool_approval_resolved", { toolName: "bash", toolCallId: "c2", approved: false, reason: "user cancelled" }, ctx);
+    const evs = s.events();
+    expect(evs).toHaveLength(2);
+    expect(evs[0]!.hook_event_name).toBe("PostToolUseFailure");
+    expect(evs[0]!.tool_response_error).toBe("user cancelled");
+    expect(evs[0]!.tool_use_id).toBe("c2");
+    expect(evs[1]!.hook_event_name).toBe("PostToolUse");
+    expect(evs[1]!._hook).toBe("BlockerText");
+    expect(evs[1]!.tool_use_id).toBe("c2");
+  });
 });

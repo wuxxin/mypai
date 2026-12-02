@@ -31,6 +31,7 @@ $HOME/agent-private/lifeos   private data repo of record (USER/, MEMORY/, TELOS.
 - **Systemd user bus boundary:** `sandbox-ctl` mounts a private `TemporaryFileSystem=/run/user/1000` exposing only named sockets (PipeWire, PulseAudio, Podman) — `/run/user/1000/bus` is absent *inside* interactive sessions, so `systemctl --user` fails there by design.
 - **Two process-visibility domains:** Every interactive `omp` session runs in its own bwrap sandbox; Pulse (`omp.service`) runs in a separate one. They share files, logs, and localhost ports, but `/proc/<pid>/environ` returns `EACCES` across sandboxes. Anything keyed on `PI_SESSION_ID` env tags therefore runs **in-process** inside `OmpHooksBridge.ts` (the 120 s `SessionTree.ts` reaper loop).
 - **Secrets:** macOS Keychain is replaced by `<configRoot>/.env` + `omp` native `secrets.enabled` SIMD value redaction.
+- **Linux `seccomp` file-change tracking (`omp >=19.4.1.r122`):** Works out of the box under both `sandbox-ctl` engines (`systemd` and `bwrap`); keep `seccomp`/`process_vm_readv`/`ioctl` unblocked, avoid `ProtectProc=noaccess`/`ProcSubset=pid`, and keep host `kernel.yama.ptrace_scope <= 1`. See [`docs/OMP_RUNTIME.md`](OMP_RUNTIME.md#5-linux-seccomp-file-change-tracking--sandbox-requirements) for the full contract.
 
 ---
 
