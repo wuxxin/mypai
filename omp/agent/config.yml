@@ -7,17 +7,12 @@ providers:
     []
   imageOrder:
     []
-# Google/Antigravity access removed 2026-11-28 (principal's call): both credential rows were deleted —
-# the `antigravity-cli` ACP entries and the direct-OAuth `google-antigravity` one. Every model role below
-# now runs on the local llama.cpp server (qwen3.8 family, router :21080); no cloud provider row remains.
-# Antigravity ToS clause 6 bans third-party product sign-in, so google-antigravity must stay unpaused-off if re-added.
-auth:
-  unpausedProviders: []
-# Model ids live in omp/agent/models.yml (llama.cpp at http://localhost:21080/v1); qwen3.8-flash-next efforts: low|medium|xhigh.
+
+# Model ids live in omp/agent/models.yml (strata-engine routed via http://localhost:21080/v1); qwen3.8-flash-next efforts: low|medium|xhigh.
 modelRoles:
-  default: llama.cpp/qwen3.8-flash-next
+  default: llama.cpp/qwen3.8-flash-next:medium
   smol: llama.cpp/qwen3.8-flash-next:low
-  task: llama.cpp/qwen3.8-flash-next
+  task: llama.cpp/qwen3.8-flash-next:medium
   slow: llama.cpp/qwen3.8-flash-next:xhigh
   plan: llama.cpp/qwen3.8-flash-next:xhigh
   review: llama.cpp/qwen3.8-flash-next:xhigh
@@ -25,14 +20,57 @@ modelRoles:
   patcher: llama.cpp/qwen3.8-flash-next:low
   debugger: llama.cpp/qwen3.8-flash-next:xhigh
   security-reviewer: llama.cpp/qwen3.8-flash-next:xhigh
-  orchestrator: llama.cpp/qwen3.8-flash-next
+  orchestrator: llama.cpp/qwen3.8-flash-next:xhigh
   advisor: llama.cpp/qwen3.8-flash-next:medium
   vision: llama.cpp/qwen3.8-flash-next
-  tiny: llama.cpp/qwen3.8-flash-next:low
-  image: llama.cpp/z-image-turbo
-  speech: llama.cpp/kokoro
-  dictation: llama.cpp/whisper-1
   judge: llama.cpp/qwen3.8-flash-next:medium
+  tiny: llama.cpp/qwen3.8-flash-next:low
+  memory: llama.cpp/qwen3.8-flash-next:low
+  commit: llama.cpp/qwen3.8-flash-next:low
+  widget: llama.cpp/qwen3.8-flash-next:low
+
+  image: llama.cpp/z-image-turbo
+  speech: llama.cpp/llama.cpp/kokoro
+  dictation: llama.cpp/whisper-1
+
+retry:
+  enabled: true
+  modelFallback: true
+  usageReservePolicy: confirm   # explicit intent: ask at reserve, then fall back (upstream default)
+  fallbackChains:
+    default:
+      - llama.cpp/qwen3.8-flash-next:medium
+    task:
+      - llama.cpp/qwen3.8-flash-next:medium
+    slow:
+      - llama.cpp/qwen3.8-flash-next:xhigh
+    plan:
+      - llama.cpp/qwen3.8-flash-next:xhigh
+    review:
+      - llama.cpp/qwen3.8-flash-next:medium
+    scout:
+      - llama.cpp/qwen3.8-flash-next:low
+
+task:
+  eager: default
+  maxConcurrency: 6
+  maxRecursionDepth: 2
+  maxEffort: max
+  agentIdleTtlMs: 420000
+  prewalk: false
+  enableLsp: true
+  crossInstance: true   # agent mesh: interactive instances in this folder list via agent://peers and can message each other (omp >=19.0.0)
+  agentModelOverrides:
+    scout: "@smol"
+    patcher: "@smol"
+    task: "@task"
+    reviewer: "@review"
+    debugger: "@slow"
+    security-reviewer: "@slow"
+    librarian: "@smol"
+    designer: "@task"
+    writer: "@task"
+
 symbolPreset: unicode
 theme:
   dark: titanium
@@ -67,8 +105,12 @@ compaction:
     - remote
     - soft
   experimentalContextManagement: true
+
 memory:
   backend: mnemopi
+autolearn:
+  enabled: true              # exposes `learn` when you explicitly want to save lessons/skills
+  autoContinue: false        # no automatic post-turn capture runs
 hindsight:
   apiUrl: http://localhost:28888
   bankId: oh-my-pi
@@ -117,9 +159,6 @@ extensions:
   - ~/.omp/agent/plugins/diagram-design-plugin
   - ~/.omp/agent/plugins/modern-web-guidance-plugin
 
-autolearn:
-  enabled: true              # exposes `learn` when you explicitly want to save lessons/skills
-  autoContinue: false        # no automatic post-turn capture runs
 bash:
   autoBackground:
     enabled: true
@@ -168,25 +207,7 @@ todo:
 computer:
   display: all
   takeover: fallback
-task:
-  eager: default
-  maxConcurrency: 6
-  maxRecursionDepth: 2
-  maxEffort: max
-  agentIdleTtlMs: 420000
-  prewalk: false
-  enableLsp: true
-  crossInstance: true   # agent mesh: interactive instances in this folder list via agent://peers and can message each other (omp >=19.0.0)
-  agentModelOverrides:
-    scout: "@smol"
-    patcher: "@smol"
-    task: "@task"
-    reviewer: "@review"
-    debugger: "@slow"
-    security-reviewer: "@slow"
-    librarian: "@smol"
-    designer: "@task"
-    writer: "@task"
+
 secrets:
   enabled: true
 composer:
@@ -237,26 +258,3 @@ plan:
   autosave: true
 disabledExtensions:
   []
-retry:
-  enabled: true
-  modelFallback: true
-  usageReservePolicy: confirm   # explicit intent: ask at reserve, then fall back (upstream default)
-  fallbackChains:
-    default:
-      - llama.cpp/qwen3.8-flash-next:medium
-      - llama.cpp/qwen3.6-35B-A3B:medium
-    task:
-      - llama.cpp/qwen3.8-flash-next:medium
-      - llama.cpp/qwen3.6-35B-A3B:medium
-    slow:
-      - llama.cpp/qwen3.8-flash-next:xhigh
-      - llama.cpp/qwen3.6-35B-A3B:high
-    plan:
-      - llama.cpp/qwen3.8-flash-next:xhigh
-      - llama.cpp/qwen3.6-35B-A3B:high
-    review:
-      - llama.cpp/qwen3.8-flash-next:medium
-      - llama.cpp/qwen3.6-35B-A3B:medium
-    scout:
-      - llama.cpp/qwen3.8-flash-next:low
-      - llama.cpp/qwen3.6-35B-A3B:low

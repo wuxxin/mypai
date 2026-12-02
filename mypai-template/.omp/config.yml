@@ -1,43 +1,63 @@
 # LifeOS CWD Local Configuration (~/agent-private/lifeos/.omp/config.yml)
-# This file deep-merges on top of ~/.omp/agent/config.yml when running inside the LifeOS workspace.
-# Data Safety Invariant: Enforces 100% local model execution for LifeOS personal context and limits concurrency.
+# Deep-merges on top of ~/.omp/agent/config.yml when running inside the LifeOS workspace.
+# Data Safety Invariant: Enforces 100% local model execution for LifeOS personal context,
+# independent of any cloud/remote defaults configured in the base ~/.omp/agent/config.yml.
+# Note: providers.webKeyless is intentionally NOT overridden here so web search stays available.
 
+# Cap local router concurrency to 2 in-flight requests so LifeOS turns do not saturate :21080.
 providers:
   maxInFlightRequests:
     llama.cpp: 2
-    google-antigravity: 4
-    deepseek: 2
-    anthropic: 1
 
-# Force all model roles to local inference by default
-modelRoles:
-  default: llama.cpp/qwen3.8-flash-next:medium
-  smol: llama.cpp/qwen3.8-flash-next:low
-  task: llama.cpp/qwen3.8-flash-next:medium
-  slow: llama.cpp/qwen3.8-flash-next:xhigh
-  plan: llama.cpp/qwen3.8-flash-next:xhigh
-  review: llama.cpp/qwen3.8-flash-next:medium
-  scout: llama.cpp/qwen3.8-flash-next:low
-  patcher: llama.cpp/qwen3.8-flash-next:low
-  debugger: llama.cpp/qwen3.8-flash-next:xhigh
-  security-reviewer: llama.cpp/qwen3.8-flash-next:xhigh
-  orchestrator: llama.cpp/qwen3.8-flash-next:xhigh
-  advisor: llama.cpp/qwen3.8-flash-next:medium
-  vision: llama.cpp/qwen3.8-flash-next
-  tiny: llama.cpp/qwen3.8-flash-next:minimal
-  judge: llama.cpp/qwen3.8-flash-next:medium
-  memory: llama.cpp/qwen3.8-flash-next:low
-  commit: llama.cpp/qwen3.8-flash-next:low
-  widget: llama.cpp/qwen3.8-flash-next:low
-  image: llama.cpp/z-image-turbo
-  speech: llama.cpp/qwen3-tts
-  dictation: llama.cpp/whisper-1
+# LifeOS owns its own memory system (USER/MEMORY + Harvest/Pulse); disable omp's memory backend here.
+memory:
+  backend: off
 
-# subagent concurrency and local model overrides
+# Belt-and-suspenders: explicitly disable automatic Mnemopi recall/retain (enabled in base config.yml).
+mnemopi:
+  autoRecall: false
+  autoRetain: false
+
+# Disable omp's built-in learn/skill auto-capture so it does not overlap with LifeOS's Harvest/Pulse learning loop.
+autolearn:
+  enabled: false
+
+# Keep voice output strictly on the local router (:21080) even if base config enables cloud TTS later.
+speech:
+  cloud: false
+
+# Keep dictation strictly on the local whisper endpoint (:21080) even if base config changes STT provider.
+stt:
+  provider: local
+
+# Keep LifeOS transcripts clean and lightweight: skip inline SVG rendering and emoji reaction calls.
+tui:
+  renderSvg: false
+  reactions: false
+
+# Disable async UI widgets to avoid extra background LLM calls against the local router.
+async:
+  widgets: false
+
+# Compact earlier (70% vs. 85% in base) to preserve headroom and speed on local KV-cache windows.
+compaction:
+  thresholdPercent: 70
+
+# Bound subagent concurrency, recursion, effort, request count, and runtime for a 2-slot local router.
 task:
+  # Match local router's 2-slot budget (base config allows 6).
   maxConcurrency: 2
+  # Allow orchestrator -> specialist delegation (matches base; overrides upstream 19.4.0 default of 1).
   maxRecursionDepth: 2
-  maxEffort: high
+  # Permit xhigh reasoning effort on heavy local roles (debugger, plan, review, orchestrator).
+  maxEffort: xhigh
+  # Skip periodic /btw completion-estimate side requests so local router slots stay free for real work.
+  completionProbe: false
+  # Steer subagents to wrap up at 80 requests and force-stop at 1.5x (120) instead of upstream's 200.
+  softRequestBudget: 80
+  # Hard 10-minute wall-clock cap per subagent to guard against stalled local streams or hung tools.
+  maxRuntimeMs: 600000
+  # Pin every specialist agent to local inference so base config model changes can never leak LifeOS context.
   agentModelOverrides:
     scout: llama.cpp/qwen3.8-flash-next:low
     patcher: llama.cpp/qwen3.8-flash-next:low
@@ -47,80 +67,47 @@ task:
     security-reviewer: llama.cpp/qwen3.8-flash-next:xhigh
     designer: llama.cpp/qwen3.8-flash-next:medium
     writer: llama.cpp/qwen3.8-flash-next:low
-    # Librarian is dedicated to external web and API documentation research (explicit cloud model)
-    librarian: "google-antigravity/gemini-3.1-flash-lite"
+    librarian: llama.cpp/qwen3.8-flash-next:low
 
+# Pin every model role to local inference on :21080 so base config changes cannot route LifeOS to cloud models.
+modelRoles:
+  default: llama.cpp/qwen3.8-flash-next:medium
+  smol: llama.cpp/qwen3.8-flash-next:low
+  task: llama.cpp/qwen3.8-flash-next:medium
+  slow: llama.cpp/qwen3.8-flash-next:xhigh
+  plan: llama.cpp/qwen3.8-flash-next:xhigh
+  review: llama.cpp/qwen3.8-flash-next:xhigh
+  scout: llama.cpp/qwen3.8-flash-next:low
+  patcher: llama.cpp/qwen3.8-flash-next:low
+  debugger: llama.cpp/qwen3.8-flash-next:xhigh
+  security-reviewer: llama.cpp/qwen3.8-flash-next:xhigh
+  orchestrator: llama.cpp/qwen3.8-flash-next:xhigh
+  advisor: llama.cpp/qwen3.8-flash-next:medium
+  vision: llama.cpp/qwen3.8-flash-next
+  judge: llama.cpp/qwen3.8-flash-next:medium
+  tiny: llama.cpp/qwen3.8-flash-next:low
+  memory: llama.cpp/qwen3.8-flash-next:low
+  commit: llama.cpp/qwen3.8-flash-next:low
+  widget: llama.cpp/qwen3.8-flash-next:low
+
+  image: llama.cpp/z-image-turbo
+  speech: llama.cpp/kokoro
+  dictation: llama.cpp/whisper-1
+
+# Override any cloud fallback chains from base config; stay strictly on local qwen3.8 (no old qwen3.6 MoE fallback).
 retry:
   enabled: true
   modelFallback: true
   fallbackChains:
     default:
       - llama.cpp/qwen3.8-flash-next:medium
-      - llama.cpp/qwen3.6-35B-A3B:medium
     task:
       - llama.cpp/qwen3.8-flash-next:medium
-      - llama.cpp/qwen3.6-35B-A3B:medium
     slow:
       - llama.cpp/qwen3.8-flash-next:xhigh
-      - llama.cpp/qwen3.6-35B-A3B:high
     plan:
       - llama.cpp/qwen3.8-flash-next:xhigh
-      - llama.cpp/qwen3.6-35B-A3B:high
     review:
       - llama.cpp/qwen3.8-flash-next:medium
-      - llama.cpp/qwen3.6-35B-A3B:medium
     scout:
       - llama.cpp/qwen3.8-flash-next:low
-      - llama.cpp/qwen3.6-35B-A3B:low
-    patcher:
-      - llama.cpp/qwen3.8-flash-next:low
-      - llama.cpp/qwen3.6-35B-A3B:low
-    debugger:
-      - llama.cpp/qwen3.8-flash-next:xhigh
-      - llama.cpp/qwen3.6-35B-A3B:high
-    security-reviewer:
-      - llama.cpp/qwen3.8-flash-next:xhigh
-      - llama.cpp/qwen3.6-35B-A3B:high
-    orchestrator:
-      - llama.cpp/qwen3.8-flash-next:xhigh
-      - llama.cpp/qwen3.6-35B-A3B:high
-    advisor:
-      - llama.cpp/qwen3.8-flash-next:medium
-      - llama.cpp/qwen3.6-35B-A3B:medium
-    vision:
-      - llama.cpp/qwen3.8-flash-next
-      - llama.cpp/qwen3.6-35B-A3B
-    tiny:
-      - llama.cpp/qwen3.8-flash-next:minimal
-      - llama.cpp/qwen3.6-35B-A3B:minimal
-    judge:
-      - llama.cpp/qwen3.8-flash-next:medium
-      - llama.cpp/qwen3.6-35B-A3B:medium
-    memory:
-      - llama.cpp/qwen3.8-flash-next:low
-      - llama.cpp/qwen3.6-35B-A3B:low
-    commit:
-      - llama.cpp/qwen3.8-flash-next:low
-      - llama.cpp/qwen3.6-35B-A3B:low
-    widget:
-      - llama.cpp/qwen3.8-flash-next:low
-      - llama.cpp/qwen3.6-35B-A3B:low
-    smol:
-      - llama.cpp/qwen3.8-flash-next:low
-      - llama.cpp/qwen3.6-35B-A3B:low
-    "llama.cpp/qwen3.8-flash-next":
-      - llama.cpp/qwen3.6-35B-A3B
-
-# Scoped Hindsight memory configuration for LifeOS
-hindsight:
-  apiUrl: http://localhost:28888
-  bankId: lifeos
-  scoping: global
-  retainMode: concise
-  autoRecall: false
-  autoRetain: false
-  mentalModelsEnabled: true
-  mentalModelAutoSeed: true
-
-autolearn:
-  enabled: false
