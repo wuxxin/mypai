@@ -26,6 +26,7 @@ Two keystrokes to a durable journal entry. The user sends `M2` on any channel; i
 | Intent | Trigger | File |
 |--------|---------|------|
 | **Log** | A shorthand entry, "log my state/mood", "just worked out", "went for a walk" | `Intents/Log.md` |
+| **Morning Review** | "morgen-review", "wie war der schlaf", "mach das morgen-Review", ein Start vor dem ersten Arbeitsblock | `Intents/MorningReview.md` |
 | **Evening Review** | "evening review", "ask me my mood questions", the 22:00 job (P1) opening it, "mach das Abendreview" | `Intents/EveningReview.md` |
 | **Status** | "current state", "state check-in", "how am I tracking" | `Intents/Status.md` |
 
@@ -52,7 +53,7 @@ Classic rating (1–5): 1 really bad · 2 bad · 3 fine (shown yellow, never tre
 | K | walk | freshness (days-since) |
 | A | affirmation | freshness (days-since) |
 
-Signed mood-tracking rating (−3 −2 −1 +1 +2 +3, **zero refused** — a directed choice, never a midpoint): the principal's protocol, questions and anchor descriptions in `LIFEOS/USER/KNOWLEDGE/mood_tracking.md`. Mild ±1 · moderate ±2 · extreme ±3.
+Signed mood-tracking rating (−3 −2 −1 +1 +2 +3, **zero refused** — a directed choice, never a midpoint): the principal's protocol, questions and anchor descriptions in `LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Interview/MoodProtocol.md` (`LIFEOS/USER/KNOWLEDGE/mood_tracking.md` is a pointer). Mild ±1 · moderate ±2 · extreme ±3.
 
 | Letter | Dimension (protocol #) |
 |--------|------------------------|

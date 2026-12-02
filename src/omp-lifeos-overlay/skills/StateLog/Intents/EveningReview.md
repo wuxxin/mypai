@@ -1,6 +1,6 @@
 # Evening Review
 
-Ask the principal's own mood-tracking catalog and log the answers as signed journal entries. The questions, anchors, and scale are owned by `LIFEOS/USER/KNOWLEDGE/mood_tracking.md` — read it before the first question; this file owns only the ritual shape.
+Ask the principal's own mood-tracking catalog and log the answers as signed journal entries. The questions, anchors, and scale are owned by `LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Interview/MoodProtocol.md` (pointer: `LIFEOS/USER/KNOWLEDGE/mood_tracking.md`) — read it before the first question; this file owns only the ritual shape.
 
 ## Ideal State
 
