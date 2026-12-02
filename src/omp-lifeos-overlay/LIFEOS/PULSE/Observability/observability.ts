@@ -2917,7 +2917,9 @@ function readHealthJournal(): HealthJournalDay[] {
     const row = byDay.get(day) ?? { day, H: null, M: null, E: null, S: null, C: null, CF: null, W: false, K: false }
     if (RATING.has(e.dim)) {
       const v = numOrNull(e.value)
-      if (v !== null && v >= 1 && v <= 5) (row as any)[e.dim] = v
+      // One signed scale (±3, zero refused) since 2026-12-02: a `v >= 1 && v <= 5` gate here read the
+      // retired range and silently dropped every negative day, so the board showed "not logged" for -3.
+      if (v !== null && v >= -3 && v <= 3) (row as any)[e.dim] = v
     } else if (e.dim === "W") row.W = true
     else if (e.dim === "K") row.K = true
     byDay.set(day, row)
