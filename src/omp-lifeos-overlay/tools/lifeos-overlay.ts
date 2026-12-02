@@ -3,7 +3,8 @@
 import { readFileSync, existsSync, mkdirSync, copyFileSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 
-const STOCK_ROOT = "/tmp/lifeos-stock/danielmiessler-LifeOS-fb9aef4/LifeOS";
+// Stock lives as a pinned git checkout in mypai/scratch (fb9aef4 = v8.761.0, matching the live install).
+const STOCK_ROOT = process.env.HOME + "/agent-shared/code/mypai/scratch/LifeOS/LifeOS";
 const LIVE = process.env.HOME + "/.claude";
 const OUT = process.env.HOME + "/agent-shared/code/mypai/src/omp-lifeos-overlay";
 type Row = { label: string; status: string; bytes?: number };

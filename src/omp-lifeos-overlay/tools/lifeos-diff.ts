@@ -3,7 +3,8 @@ import { createHash } from "node:crypto";
 import { readFileSync, readdirSync, existsSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 
-const STOCK = "/tmp/lifeos-stock/danielmiessler-LifeOS-fb9aef4/LifeOS";
+// Stock lives as a pinned git checkout in mypai/scratch (fb9aef4 = v8.761.0, matching the live install).
+const STOCK = process.env.HOME + "/agent-shared/code/mypai/scratch/LifeOS/LifeOS";
 const LIVE = process.env.HOME + "/.claude"; // symlink -> ~/.omp
 const SKILLROOT = join(LIVE, "skills", "LifeOS");
 
