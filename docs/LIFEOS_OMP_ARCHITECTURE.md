@@ -1,6 +1,8 @@
-# LifeOS on Oh-My-Pi (`omp`) — Architecture, Hooks Bridge & `claude-shim`
+# LifeOS on Oh-My-Pi (`omp`) on Linux — Architecture, Hooks Bridge & `claude-shim`
 
-Authoritative reference on how **LifeOS** runs on **Oh-My-Pi (`omp` 19.1.1+)** instead of Claude Code: what `OmpHooksBridge.ts` shims, how `bin/claude-shim.py` keeps headless inference local, guard enforcement, web verification, and the complete `18.20 → 19.1.1` harness-delta record.
+Authoritative reference on how **LifeOS** runs on **Oh-My-Pi (`omp`)** instead of Claude Code.
+
+What `OmpHooksBridge.ts` shims, how `bin/claude-shim.py` keeps headless inference local, guard enforcement, web verification and the harness-delta record.
 
 ---
 
@@ -20,14 +22,14 @@ Authoritative reference on how **LifeOS** runs on **Oh-My-Pi (`omp` 19.1.1+)** i
 | `UserPromptSubmit` | `message_start` (`role=user`) | Full; real submitted prompt text, identical-text re-emissions deduped, `session_clear` resets dedup + mirror state, live `transcript_path`. |
 | `PreToolUse` | `tool_call` | Full; concurrent dispatch, `deny` wins over `ask`, `ask` → UI confirm (fail-closed headless), live `transcript_path`. |
 | `PostToolUse` / `PostToolUseFailure` | `tool_result` (`isError`) | Full; live `transcript_path`. |
-| `Stop` | `agent_end` | Full; live `transcript_path` for transcript-evidence gates & `VoiceCompletion.hook.ts` (`OMP_VOICE=0` drops voice hook). Mapped to `agent_end`, not `turn_end`: the agent loop emits a `turn_end` per tool round-trip, which re-fired every Stop consumer mid-run (2026-11-30 voice-repeat incident — each re-read of the mirror re-spoke the last closer). `agent_end` fires exactly once per prompt run, aborted runs included. |
+| `Stop` | `session_stop` | Full; live `transcript_path`, real `stop_hook_active` forwarding, and blocking continuation support (`{ decision: "block", reason }` / `{ continue: true, additionalContext }` in `omp >= 19.4.x`). Fires once when a main-agent turn settles (replacing the earlier `agent_end` mapping which could not block turns). `OMP_VOICE=0` drops `VoiceCompletion.hook.ts`. |
 | `SessionEnd` | `session_shutdown` | Full; final `transcript_path`. |
 | `PermissionRequest` | `tool_approval_requested` | Tab stamp (`TabState`). `tool_input` has no field in `ToolApprovalRequestedEvent` (falls back to tool name). |
 | `Notification(permission_prompt)` | **Suppressed (Fix A)** | `omp >= 18.20` natively reports dialogs as `blocked`; suppressing avoids double-stamping. |
 | `StopFailure` | Synthesized on non-zero `Stop` exit | Extra vs. upstream; drives `EventLogger` and `TabState` ❌ stamp. |
 | `ConfigChange` | **None (accepted gap)** | `omp` has no settings-change extension event (`mode_changed` is harness mode only). |
 
-### Key Bridge Features (Updated 2026-11-23)
+### Key Bridge Features
 - **Incremental append-only transcript mirror:** `syncTranscriptMirror()` converts `ctx.sessionManager.getBranch()` into Claude Code JSONL (`toolCall` → `tool_use` with `TOOL_UP` PascalCase mapping; `toolResult` → `user` `tool_result` paired by `tool_use_id`) under `~/.claude/lifeos-bridge-transcripts/<sid>.jsonl` (shared across sandboxes via `~/.claude → ~/.omp`, overridable with `OMP_BRIDGE_TRANSCRIPT_DIR`; never `/tmp`, which is sandbox-private). Growing branches append only new entries in O(delta); `/rewind`, `/clear`, or branch switches trigger a clean rewrite. Every event (`UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Stop`, `SessionEnd`) now receives a valid `transcript_path`.
 - **Per-session `session_id` resolution:** Headless `claude-shim.py` runs export a fresh uuid4 via `OMP_SESSION_ID`. Interactive `omp` sessions resolve their live `ctx.sessionManager.getSessionId()` (isolating parallel interactive terminals while preserving state across `omp --resume`), falling back to `"omp"` only when neither is available.
 - **Context injection:** Hook `additionalContext` is queued and injected as a system message via `pi.on("context")` before the next model call.
@@ -53,11 +55,14 @@ Installed to `~/.local/bin/claude` by `omp.env`. Intercepts every headless `clau
 
 ## 4. Guard Enforcement & Web Verification
 
-### Guard Enforcement Map
-- **Enforced:** `omp` built-in critical-command refusals (`CRITICAL_BASH_PATTERNS`), `bashInterceptor.patterns` (8 tool-redirect regexes in `omp/agent/config.yml`), `toolInterceptor.enabled: true` (`19.4.1+` pre-approval regex + `judge`-model steering), `edit.enforceSeenLines`, `secrets.enabled` SIMD redaction, `PreToolUse` hooks via `OmpHooksBridge`, and [`omp/agent/extensions/LoopGuard.ts`](../omp/agent/extensions/LoopGuard.ts) (a-b-a-b oscillation, failure hammering ≥5/8 with ≥3 failed, non-consecutive exact repeats; `wait` exempt).
+### Guard Enforcement Map (3-Layer Native `omp` Stack)
+- **Layer 1 — Pre-Tool (blocking before mutation):**
+  - `omp` built-in critical-command refusals (`CRITICAL_BASH_PATTERNS`), `bashInterceptor.patterns` (8 bash redirect regexes in `omp/agent/config.yml`), `edit.enforceSeenLines`, `secrets.enabled` SIMD redaction, and `PreToolUse` hooks via `OmpHooksBridge`.
+  - **`toolInterceptor.enabled: true`** (`19.4.1+`, hybrid 0 ms regex prefilter → local `modelRoles.judge` LLM only on match): 6 explicit global `eval` steering rules in `omp/agent/config.yml`, plus 3 LifeOS-specific rules prepended in `mypai-template/.omp/config.yml` (`SubagentGitSandbox` Linux replacement covering `bash`/`write`/`edit`/`eval`/`github`, pre-write `ISAGate` for `phase: complete`, and pre-write `KnowledgeWriteGuard` for `MEMORY/KNOWLEDGE/<Type>/<slug>.md`).
+- **Layer 2 — Mid-Turn (stateful loop detection):** [`omp/agent/extensions/LoopGuard.ts`](../omp/agent/extensions/LoopGuard.ts) (a-b-a-b oscillation, failure hammering ≥5/8 with ≥3 failed, non-consecutive exact repeats; `wait` exempt) + built-in `toolCallLoopGuard`.
+- **Layer 3 — Post-Turn (whole-turn verification):** `advisor.enabled: true` in `mypai-template/.omp/config.yml` activates `.omp/WATCHDOG.md` + `.omp/WATCHDOG.yml` (`IsaCodeSync` + `EvidenceClaims`) on local `modelRoles.advisor` (zero cloud calls; wakes the agent for a recovery turn on `concern`).
 - **Intentionally absent:** Claude Code's 167 allow / 86 deny rules in `settings.json` are decorative; `bash.patterns` approval globs were deliberately removed (2026-11-16, too many false positives); `tools.restrictedFolders` stays unset by decision.
-- **Rule-only (no Stop block):** `omp`'s end-of-run boundary (`agent_end`) cannot block completion, so `IsaCodeSyncGate` and `VerificationGate` stay retired from `StopGates.hook.ts` v1.3.2 (parked native alternative: advisor + `.omp/WATCHDOG.md`).
-- **Bypass to remember:** Pushes via the `github` tool command use `omp`'s VCS layer, not `bash`.
+- **StopGates (`StopGates.hook.ts` v1.3.3):** `omp`'s `agent_end` cannot block completion, so `IsaCodeSyncGate` & `VerificationGate` (replaced by `WATCHDOG` advisor), `ISAGate` (replaced pre-write by `toolInterceptor`), and `DeployRegistrationGate` & `IsaDeployMarkerGate` (Cloudflare Workers-only) are retired from `GATES`; only `FormatGate` and `ISAFoldGate` remain for telemetry.
 
 ### Web Verification (Interceptor Replacement)
 Stock LifeOS's macOS-only **Interceptor** is replaced by:
@@ -68,10 +73,9 @@ Stock LifeOS's macOS-only **Interceptor** is replaced by:
 
 ## 5. Remaining Accepted Gaps & Future Opportunities
 
-- **Accepted gaps:** (1) `ConfigChange` has no `omp` event; (2) `Stop` cannot block turns; (3) `PermissionRequest` lacks `tool_input` (`ToolApprovalRequestedEvent` omits it).
+- **Accepted gaps:** (1) `ConfigChange` has no `omp` event; (2) `PermissionRequest` lacks `tool_input` (`ToolApprovalRequestedEvent` omits it).
 - **Closed on 2026-11-23:** Mid-turn `transcript_path` (now incremental append-only in `OmpHooksBridge.ts`) and interactive `"omp"` session-key collisions (now resolved from `ctx.sessionManager.getSessionId()`).
-- **Closed on 2026-12-02:** `OmpHooksBridge` now subscribes to `tool_approval_resolved` — denied/cancelled (`Esc`) approvals immediately dispatch `PostToolUseFailure` + `BlockerText.hook.ts` `PostToolUse` clear (approved calls stay no-ops so `tool_result` doesn't double-fire).
-- **Low-effort future wins:** Optionally register a Pulse live-checklist mirror via `pi.registerTodoBackend()`; migrate deterministic LifeOS `PreToolUse` / skipped HTTP Pulse guards into `toolInterceptor.rules`.
+- **Closed on 2026-12-02:** (1) `OmpHooksBridge` now maps `Stop` to `session_stop` (honoring `{ decision: "block", reason }` / `{ continue: true, additionalContext }` and real `stop_hook_active`), closing the old non-blocking Stop gap; (2) `OmpHooksBridge` now subscribes to `tool_approval_resolved` — denied/cancelled (`Esc`) approvals immediately dispatch `PostToolUseFailure` + `BlockerText.hook.ts` `PostToolUse` clear.
 
 ---
 

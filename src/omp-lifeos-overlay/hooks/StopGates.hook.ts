@@ -1,9 +1,9 @@
 #!/usr/bin/env bun
 /**
- * @version 1.3.2
+ * @version 1.3.3
  * StopGates.hook.ts — the ONE Stop-event gate hook.
  *
- * Consolidation (2026-07-11, hooks BLE pass): merges the three per-turn gate
+ * Consolidation (2026-07-11, hooks BLE pass): merges the per-turn gate
  * spawns into one process, reading stdin ONCE. Each gate file remains the
  * owner of its logic (and stays runnable standalone via its own shim); this
  * hook imports their exported run() and evaluates in the old registration
@@ -11,19 +11,17 @@
  *
  *   0. FormatGate.run()
  *   1. ISAFoldGate.run()
- *   2. ISAGate.run()
- *   3. DeployRegistrationGate.run()
- *   4. IsaDeployMarkerGate.run()
  *
- * Retired for this host (2026-11-12, principal's call): IsaCodeSyncGate and
- * VerificationGate. On the omp harness OmpHooksBridge discards a Stop hook's
- * `decision:"block"` verdict — there is no stop-block mechanism to act on it —
- * so both ran every turn, decided correctly, and their decision landed nowhere
- * (only latency was real). Their logic files stay untouched and runnable
- * standalone; restore by re-adding the entries under a harness that honors
- * Stop blocks. The functional replacement path is omp's advisor subsystem
- * (`reviewMode: agent-end` + WATCHDOG roster), which CAN wake the agent after
- * a final answer. See AGENTS.md § guard audit.
+ * Retired for this host:
+ *   - 2026-11-12: IsaCodeSyncGate and VerificationGate — replaced by omp's
+ *     advisor subsystem (`advisor.enabled: true` + `.omp/WATCHDOG.md`/`WATCHDOG.yml`).
+ *   - 2026-12-02: ISAGate — replaced with real pre-write blocking teeth by
+ *     omp's hybrid `toolInterceptor` rule in `.omp/config.yml`; DeployRegistrationGate
+ *     and IsaDeployMarkerGate — Cloudflare Workers-only and non-blocking on omp.
+ *
+ * On the omp harness OmpHooksBridge discards a Stop hook's `decision:"block"`
+ * verdict, so retired gates ran every turn for latency only. Their logic files
+ * stay untouched and runnable standalone. See docs/LIFEOS_OMP_ARCHITECTURE.md.
  *
  * Decision semantics: the FIRST gate returning a `decision:"block"` wins and
  * is emitted; later gates are still evaluated for their telemetry EXCEPT after
@@ -45,9 +43,6 @@ import { readHookInputResult, gateInputFailureDecision, type HookInput } from ".
 import { runGate, type GateDeps } from "./lib/gate-run";
 import { run as formatGate } from "./FormatGate.hook";
 import { run as isaFoldGate } from "./ISAFoldGate.hook";
-import { run as isaStructureGate } from "./ISAGate.hook";
-import { run as deployRegistrationGate } from "./DeployRegistrationGate.hook";
-import { run as isaDeployMarkerGate } from "./IsaDeployMarkerGate.hook";
 import { existsSync } from "fs";
 import { join } from "path";
 import { recordGateRun } from "../LIFEOS/TOOLS/GateReach";
@@ -68,27 +63,13 @@ export type StopGateDeps = GateDeps & { record?: (gate: string, meta: { result: 
 // which VerificationGate self-exempts (stop_hook_active) — evidence gaps must
 // outrank cosmetics, so the evidence gate gets first claim on the block slot.
 const GATES: Array<[string, GateFn]> = [
-  // IsaCodeSyncGate + VerificationGate retired for this host 2026-11-12 (see header):
-  // their decision:"block" verdicts are discarded by OmpHooksBridge on omp. The ORDER
-  // comment above predates the retirement; FormatGate now holds the block slot.
+  // Retired for this host: IsaCodeSyncGate & VerificationGate (2026-11-12, replaced by
+  // omp WATCHDOG advisor), ISAGate (2026-12-02, replaced pre-write by omp toolInterceptor),
+  // DeployRegistrationGate & IsaDeployMarkerGate (2026-12-02, Cloudflare Workers-only).
   ["FormatGate", formatGate],
   // ISAFoldGate (2026-07-29, D-50 enforcement): prod mutated this turn + active run +
-  // ISA untouched + reply silent on ISA state → block. Phrase-independent — the gap
+  // ISA untouched + reply silent on ISA state → telemetry/advisory.
   ["ISAFoldGate", isaFoldGate],
-  // ISAGate (2026-07-24, granularity/testability upgrade F3): blocks a close
-  // (phase: complete written this turn) on un-gameable STRUCTURAL violations —
-  // non-M/N progress, fog-at-complete, missing anchors_to. Scoped to ISAs
-  // touched this turn (legacy files never retroactively gated). Complements
-  // This has a different, structural tooth.
-  ["ISAGate", isaStructureGate],
-  // DeployRegistrationGate (OPERATIONAL_PREFERENCES § Bunker registration): a custom-domain
-  // wrangler/cf deploy this session must be registered in PROJECTS.md + the Workflows fleet
-  // curated inventory before the turn ends. A workers.dev-only deploy also needs Bunker
-  // adoption, or a reasoned exemption (2026-10-06). Fires once per host per session.
-  ["DeployRegistrationGate", deployRegistrationGate],
-  // IsaDeployMarkerGate (2026-08-17): an ISA's `Latest deploy:` pointer must match
-  // the session's last deploy — closes the "edited early, deployed after" staleness
-  ["IsaDeployMarkerGate", isaDeployMarkerGate],
   // ArtQualityGate retired 2026-10-16 by principal decision.
 ];
 

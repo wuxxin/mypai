@@ -12,7 +12,9 @@
  *                                              prompt is read from the user message)
  *   tool_call              → PreToolUse         (permissionDecision → block/allow)
  *   tool_result            → PostToolUse        (isError → PostToolUseFailure)
- *   agent_end              → Stop
+ *   session_stop           → Stop               (honors decision:"block" / continue:true to
+ *                                              request a continuation turn; passes real
+ *                                              stop_hook_active from omp)
  *   session_shutdown       → SessionEnd
  *   tool_approval_requested→ PermissionRequest  (TabState stamps ⏳; Notification suppressed since
  *                                              omp TUI dialogs natively report blocked state)
@@ -140,6 +142,9 @@ interface HookOutput {
   reason?: string;
   context?: string;
   block?: boolean;
+  stopDecision?: "block";
+  stopReason?: string;
+  cont?: boolean;
 }
 
 /** omp tool name → Claude Code tool name (known map; unknown pass through). */
@@ -284,6 +289,9 @@ function parseOutput(raw: string): HookOutput {
         reason: "permissionDecisionReason" in out && typeof out.permissionDecisionReason === "string" ? out.permissionDecisionReason : undefined,
         context,
         block: "shouldBlockFurtherMessages" in out && out.shouldBlockFurtherMessages === true,
+        stopDecision: "decision" in out && out.decision === "block" ? "block" : undefined,
+        stopReason: "reason" in out && typeof out.reason === "string" ? out.reason : undefined,
+        cont: "continue" in out && out.continue === true,
       };
     } catch { /* keep scanning */ }
   }
@@ -768,27 +776,30 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
     log({ event: "turn_end" });
   });
 
-  pi.on("agent_end", async (_event: unknown, ctx: unknown) => {
-    captureCtx(ctx);
+  pi.on("agent_end", async () => {
     log({ event: "agent_end" });
+  });
+
+  // Stop maps to session_stop (omp >= 19.4.x), fired once when a main-agent turn is about to
+  // settle (after wakeSources/todo-reminders/compaction) and supporting Claude Code's blocking
+  // continuation contract ({ decision: "block", reason } / { continue: true, additionalContext })
+  // plus real stop_hook_active propagation. Replaces the earlier agent_end mapping which could
+  // not block turns and hardcoded stop_hook_active: true.
+  pi.on("session_stop", async (event: unknown, ctx: unknown) => {
+    captureCtx(ctx);
+    const e = event as Record<string, unknown> | undefined;
+    const stopHookActive = e?.stop_hook_active === true;
+    log({ event: "session_stop", stop_hook_active: stopHookActive });
     const sid = resolveSessionId(ctx);
     const mirror = transcriptPathFor(ctx);
-    // Stop maps to agent_end, NOT turn_end (2026-11-30 voice-repeat incident): the agent loop
-    // emits a turn_end per tool round-trip (agent-loop.ts: emitTurnEnd at five sites), so the
-    // old mapping fired every Stop consumer — VoiceCompletion foremost — N+1 times per prompt,
-    // and each re-read of the mirror re-spoke the last closer. Claude Code fires Stop once per
-    // completed response; agent_end is emitted exactly once per prompt run (agent.ts), aborted
-    // runs included. The stats-row flush rides along so the voice column stays honest.
     // Voice is owned by the stock chain: this Stop dispatch hands the session's transcript mirror
-    // to VoiceCompletion.hook.ts, which speaks the closer. The omp-built-in speak block that
-    // worked around the pre-mirror global-log bug (2026-08-22) is retired — with a per-session
-    // mirror it double-speaks and hardcodes one voice id. OMP_VOICE=0 keeps its per-launch
+    // to VoiceCompletion.hook.ts, which speaks the closer. OMP_VOICE=0 keeps its per-launch
     // meaning: drop the voice hook from this session's Stop set. Stats stay honest by reading
     // the dispatch result. (2026-11-20)
     const voiceOn = process.env.OMP_VOICE !== "0";
     const stopRegs = forEvent("Stop").filter((r) => voiceOn || hookName(r.command) !== VOICE_HOOK);
     const results = await dispatch("Stop", stopRegs, {
-      stop_hook_active: true,
+      stop_hook_active: stopHookActive,
       transcript_path: mirror,
       cwd: process.cwd(),
       hook_event_name: "Stop",
@@ -812,6 +823,22 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
     // Report the voice outcome from what actually ran, keeping the stats row honest.
     for (const d of results) {
       if (hookName(d.reg.command) === VOICE_HOOK) tVoice = d.res.ok ? "sent" : "failed";
+    }
+    // Honor Claude Code Stop block/continue decisions so Stop gates can trigger a continuation turn.
+    const blocker = results.find((d) => d.parsed.stopDecision === "block");
+    if (blocker) {
+      const reason = blocker.parsed.stopReason ?? blocker.parsed.context ?? "Blocked by Stop hook";
+      log({ event: "session_stop_block", hook: hookName(blocker.reg.command), reason });
+      tBlocked += 1;
+      flushTurnRow();
+      return { decision: "block" as const, reason };
+    }
+    const continuer = results.find((d) => d.parsed.cont && (d.parsed.context || d.parsed.stopReason));
+    if (continuer) {
+      const additionalContext = continuer.parsed.context ?? continuer.parsed.stopReason;
+      log({ event: "session_stop_continue", hook: hookName(continuer.reg.command) });
+      flushTurnRow();
+      return { continue: true, additionalContext };
     }
     flushTurnRow();
   });

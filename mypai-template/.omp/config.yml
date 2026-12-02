@@ -43,6 +43,35 @@ async:
 compaction:
   thresholdPercent: 70
 
+# Activate post-turn WATCHDOG advisor (.omp/WATCHDOG.md + .omp/WATCHDOG.yml) using local modelRoles.advisor
+# to enforce retired LifeOS StopGates (IsaCodeSync + EvidenceClaims) with zero cloud calls.
+advisor:
+  enabled: true
+
+# LifeOS-specific hybrid pre-tool guards (0 ms regex prefilter -> local judge LLM only on match).
+# Prepends ahead of the 6 global eval rules in ~/.omp/agent/config.yml.
+toolInterceptor:
+  enabled: true
+  rules:
+    # 1. SubagentGitSandbox replacement (stock LifeOS hook uses macOS-only sandbox-exec):
+    #    protect private repo .git internals and guard against unapproved remote pushes/history rewrites.
+    - tools: ["bash", "write", "edit", "eval", "github"]
+      pattern: '(?:^|[/\s"''`])\.git/(?:config|hooks|refs|HEAD)\b|\bgit\s+(?:config|remote|push|filter-branch|update-ref)\b|pr_merge|branch_delete'
+      question: "Is this call modifying `.git/config`, `.git/hooks`, `.git/refs`, `.git/HEAD`, or pushing/merging/rewriting git history without explicit user approval in the current request?"
+      message: "Blocked by LifeOS git-integrity guard: do not modify `.git` internals or push/rewrite history without explicit user approval."
+    # 2. ISAGate pre-write enforcement (StopGates.hook.ts cannot block on omp's agent_end):
+    #    catch premature `phase: complete` writes before they hit disk.
+    - tools: ["write", "edit"]
+      pattern: 'phase:\s*complete'
+      question: "Is this edit marking a LifeOS ISA `phase: complete` while leaving `M/N` progress incomplete, unresolved fog/open items, or missing `anchors_to`?"
+      message: "Blocked by LifeOS ISA gate: resolve incomplete `M/N` criteria, open fog items, and `anchors_to` before marking `phase: complete`."
+    # 3. KnowledgeWriteGuard pre-write enforcement (stock hook is PostToolUse advisory-only):
+    #    catch off-schema writes under MEMORY/KNOWLEDGE/<Type>/<slug>.md before disk mutation.
+    - tools: ["write", "edit"]
+      pattern: 'MEMORY/KNOWLEDGE/[^/\s]+/[^_][^/\s]*\.md'
+      question: "Is this writing a LifeOS Knowledge note with off-schema frontmatter instead of using `MemorySystem.renderInitialNote` or preserving canonical KnowledgeSchema fields?"
+      message: "Blocked by LifeOS Knowledge schema guard: use `MemorySystem.renderInitialNote` or preserve the canonical `KnowledgeSchema` frontmatter fields."
+
 # Bound subagent concurrency, recursion, effort, request count, and runtime for a 2-slot local router.
 task:
   # Match local router's 2-slot budget (base config allows 6).

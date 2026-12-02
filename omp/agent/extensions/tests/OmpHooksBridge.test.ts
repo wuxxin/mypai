@@ -288,7 +288,7 @@ describe("context injection and failure synthesis", () => {
       StopFailure: [{ matcher: "", hooks: [{ type: "command", command: ev }] }],
     }));
     const pi = await bootAndLoad(s);
-    await fire(pi, "agent_end", { messages: [] }, {});
+    await fire(pi, "session_stop", { messages: [], stop_hook_active: false }, {});
     const evs = s.events();
     expect(evs.length).toBe(1);
     expect(String(evs[0].error)).toContain("exit 2");
@@ -301,23 +301,32 @@ describe("context injection and failure synthesis", () => {
       StopFailure: [{ matcher: "", hooks: [{ type: "command", command: ev }] }],
     }));
     const pi = await bootAndLoad(s);
-    await fire(pi, "agent_end", { messages: [] }, {});
+    await fire(pi, "session_stop", { messages: [], stop_hook_active: false }, {});
     expect(s.events().length).toBe(0);
   });
 
-  test("Stop fires once per prompt run: turn_end round-trips dispatch nothing (2026-11-30 voice-repeat)", async () => {
-    const s = fixture((ev) => ({ Stop: [{ matcher: "", hooks: [{ type: "command", command: ev }] }] }));
+  test("Stop fires once per prompt run: turn_end and agent_end dispatch nothing; session_stop honors decision:block + stop_hook_active", async () => {
+    const s = fixture((ev) => ({
+      Stop: [{ matcher: "", hooks: [{ type: "command", command: `${ev} && echo '{"decision":"block","reason":"missing closer"}'` }] }],
+    }));
     const pi = await bootAndLoad(s);
     // One prompt with two tool round-trips: the loop emits a turn_end per iteration.
     for (const [tool, id] of [["bash", "t1"], ["read", "t2"]] as const) {
       await fire(pi, "tool_call", { toolName: tool, input: {}, toolCallId: id }, {});
       await fire(pi, "turn_end", { message: { role: "assistant", content: [] } }, {});
     }
-    expect(s.events().length).toBe(0); // no Stop on mid-loop boundaries
     await fire(pi, "agent_end", { messages: [] }, {});
+    expect(s.events().length).toBe(0); // no Stop on mid-loop or agent_end boundaries
+    const res1 = await fire(pi, "session_stop", { messages: [], stop_hook_active: false }, {});
+    expect(res1).toEqual({ decision: "block", reason: "missing closer" });
     const evs = s.events();
     expect(evs.length).toBe(1); // exactly one Claude-shaped Stop for the whole run
     expect(evs[0].hook_event_name).toBe("Stop");
+    expect(evs[0].stop_hook_active).toBe(false);
+
+    // Continuation turn passes stop_hook_active: true through to the hook
+    await fire(pi, "session_stop", { messages: [], stop_hook_active: true }, {});
+    expect(s.events()[1]!.stop_hook_active).toBe(true);
   });
 });
 
@@ -341,8 +350,8 @@ describe("session stats rows (pi.sendMessage + excludeFromContext)", () => {
     const pi = await bootAndLoad(s);
     expect(await fire(pi, "tool_call", { toolName: "bash", input: {}, toolCallId: "t9" }, {})).toMatchObject({ block: true });
     await fire(pi, "turn_end", { message: { role: "assistant", content: [{ type: "text", text: "done" }] } }, {});
-    expect(pi.sent.length).toBe(0); // rows flush per prompt (agent_end), not per round-trip
-    await fire(pi, "agent_end", { messages: [] }, {});
+    expect(pi.sent.length).toBe(0); // rows flush per prompt (session_stop), not per round-trip
+    await fire(pi, "session_stop", { messages: [], stop_hook_active: false }, {});
     const row = pi.sent[pi.sent.length - 1];
     expect(row.customType).toBe("lifeos-bridge-stats");
     expect(row.excludeFromContext).toBe(true);
@@ -441,7 +450,7 @@ describe("transcript mirror (exported pure function)", () => {
 
     // Shrink branch (rewind) and verify Stop rewrites instead of appending stale lines
     branch.length = 1;
-    await fire(pi, "agent_end", { messages: [] }, ctx);
+    await fire(pi, "session_stop", { messages: [], stop_hook_active: false }, ctx);
     const ev3 = s.events()[2]!;
     expect(readFileSync(ev3.transcript_path as string, "utf8").trim().split("\n")).toHaveLength(1);
   });
