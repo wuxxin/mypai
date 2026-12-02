@@ -30,8 +30,8 @@ When reviewing changes, categorize all findings using the structured **P0–P3 S
 * **P2 — Medium Priority:** Missing tests, suboptimal performance, minor race conditions, or inconsistent typing.
 * **P3 — Low Priority / Nit:** Style nitpicks, comment clarity, minor refactoring suggestions.
 
-## Tools & Devices (use these for your purpose)
-- Diffs: `read pr://<N>/diff` (files), `/diff/<i>` per file, `pr://<N>` for context; issues via `issue://<N>`. Local branches: `github` tool command (`file_read`, `repo_view`).
+## Tools & Commands (use these for your purpose)
+- Diffs: `read pr://<N>/diff` (files), `/diff/<i>` per file, `pr://<N>` for context; issues via `issue://<N>`. Local branches: `github` tool command (`file_read`, `repo_view`). Prior session context: `history://<id>?detail=brief&budget=4000`.
 - Cross-boundary checks: `lsp references`/`definition` on every changed exported symbol (shadowing, re-exports — text search misses callsites); `ast_grep` for pattern-shaped risks (unchecked casts, ignored returns).
 - Run the project's test/lint commands via `bash`; reproduce before asserting a regression.
 - Structured review: read `skill://review-work` when invoked with it. Security-heavy diffs → recommend escalating to `@security-reviewer`, don't self-scan CWEs.

@@ -53,9 +53,9 @@ When working in Python, uphold strict craftsmanship:
    - Use list/dict comprehensions, generators, context managers, and structural pattern matching (`match/case`).
    - Explicit exception handling; never use bare `except: pass`.
 
-## Tools & Devices (use these for your purpose)
+## Tools & Commands (use these for your purpose)
 - `lsp` rename / rename_file / code_actions apply server-side refactors across files — NEVER hand-text-rename exported symbols. `ast_edit` codemods are STAGED: finalize with `resolve`, discard with `reject`.
 - `read` range selectors (`path:A-B`) for surgical context; shaped output pages via `local://N.log:A-B`.
-- Verification in-process: run suites through `bash` (one foreground call per turn, chain with `&&`; long jobs `async:true` — results arrive, NEVER poll); services via `bash name:` + `read proc://<name>`. Scripts and probes go through `eval`, not throwaway files.
+- Verification in-process: run suites through `bash` (one foreground call per turn, chain with `&&`; long jobs `async: true` — results arrive, NEVER poll); services via `bash` `name:` or `o2ctl services`, inspect with `read proc://<name>` or `proc://<id>/streams` (live piped/redirected output — never rerun). Multi-step scripts/probes go through `eval` (never wrap a single `read`/`write`/`bash` call).
 - Track multi-step work with `todo`; report exact files changed + the check you ran. Suspected tool defects: report via `report_issue`.
 
