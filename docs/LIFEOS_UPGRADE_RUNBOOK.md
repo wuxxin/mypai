@@ -58,6 +58,7 @@ Repeatable procedure for upgrading the **LifeOS payload** (`~/.claude/LIFEOS`) o
 
 7. **Diff local overlay against the new release tarball:**
    Regenerate `src/omp-lifeos-overlay/` + `MANIFEST.md` using `src/omp-lifeos-overlay/tools/lifeos-diff.ts` and `lifeos-overlay.ts`, and re-apply any host-owned patches (e.g. `BlockerText` v1.1.0, `StopGates` v1.3.2, `VoiceServer/voice.ts`, `LIFEOS_BRIDGE=1` in `AgentJob`/`HarvestExecutor`/`MemoryReviewer`, `SessionTree` v2.1.0).
+   *Both tools read stock from the pinned checkout at `mypai/scratch/LifeOS` (no /tmp tarball): on an upgrade, `git -C ~/agent-shared/code/mypai/scratch/LifeOS fetch --all && git checkout <new-tag>` and bump the pinned commit in the two tool constants + this runbook's overlay record before running them. Expect ~228 MODs (rendered personalization + generated statics are NOT drift — see MANIFEST baseline note); the overlay tree stays curated, so copy only genuine source divergences.*
 
 8. **Verify end-to-end:**
    - `bun ~/.claude/LIFEOS/TOOLS/Doctor.ts` (confirm `DetectEnv` reports `claude-code / detected` through `~/.claude → ~/.omp`).
