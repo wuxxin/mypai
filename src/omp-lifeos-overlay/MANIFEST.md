@@ -1,10 +1,10 @@
 # omp-lifeos-overlay — local divergence record
 
-**Generated:** 2026-11-16 · **Updated by hand:** 2026-11-30 (voice.ts speed knob, pulse.ts voice merge; mood-tracking signed roster: State.ts + today.ts + page.tsx + StateRow.ts + HookBridge.ts; StateLog evening-review skill; VoiceNotification speak-path idempotency guard; Prioritize vendor routing; InterviewScan work-pipeline opt-out; GenerateTelosSummary U1 label fix) · **Against stock:** danielmiessler/LifeOS v8.761.0 (GitHub API tarball, commit fb9aef4) · **Live tree:** `~/.claude` (= `~/.omp`)
+**Generated:** 2026-11-16 · **Updated by hand:** 2026-11-30 (voice.ts speed knob, pulse.ts voice merge; mood-tracking signed roster: State.ts + today.ts + page.tsx + StateRow.ts + HookBridge.ts; StateLog evening-review skill; VoiceNotification speak-path idempotency guard; Prioritize vendor routing; InterviewScan work-pipeline opt-out; GenerateTelosSummary U1 label fix; StateEvidence.ts v8 work-registry path, 2026-12-02) · **Against stock:** danielmiessler/LifeOS v8.761.0 (GitHub API tarball, commit fb9aef4) · **Live tree:** `~/.claude` (= `~/.omp`)
 
 Shadow copy of the source-level divergences this host owns — nothing generated, rendered, merged, or duplicated from a canonical in-repo file. Regenerate with `tools/lifeos-diff.ts` + `tools/lifeos-overlay.ts` (stock at `/tmp/lifeos-stock/`); the classifier detects both placeholder shapes (`{{PRINCIPAL_NAME}}`, `{DA_IDENTITY.NAME}`).
 
-## Categories (copied: 22 files)
+## Categories (copied: 23 files)
 
 Behavior suites for copied code live in `tests/` (outside the extension loader's reach, like the bridge suite): `make overlay-test` runs `tests/State.signed.test.ts` against the **live tree** via `LIFEOS_DIR`.
 
@@ -31,6 +31,8 @@ Behavior suites for copied code live in `tests/` (outside the extension loader's
 - `LIFEOS/TOOLS/InterviewScan.ts` — honor the work-pipeline opt-out (2026-11-30): when `[modules] work = false` is set in `PULSE.user.toml` (the flag pulse.ts gates the work-module import on), the Phase 0 `WORK/work_repo` target is dropped from the scan. Stock scores it on file existence alone, so an install that skipped the repo re-asked a question the principal had already answered by disabling; the interview's Phase 0 gate (`> 0` targets below 80) never cleared.
 - `LIFEOS/TOOLS/GenerateTelosSummary.ts` — U1 (2026-11-30, v1.6.6): the summary's "full text in …" / Depth Files pointers resolve per layout via a new `sourceLabel()` helper — legacy `TELOS/<FILE>.md` labels only when those files exist, `TELOS.md § <section>` on unified installs (single-file TELOS since 2026-05-01). Content generation was never broken (the tool is section-aware); the dead pointers sent readers to paths that do not exist. Proven by regeneration: labels now read `TELOS.md § goals/traumas/wrong/wisdom`. Moved from Appendix A: source-diverged, not rendered-only.
 - `LIFEOS/PULSE/Observability/observability.ts` — /life home (2026-11-30): `parseCurrentDomains()` grew the unified-TELOS fallback for domain lists. It split only on `### <Name>` blocks, a shape nothing produces since the June 2026 unified-TELOS migration, so a Current State section written as `- **Domain:** text` bullets rendered "No Current State yet" on `/life` while the same section's fields parsed fine for every other consumer. The fallback mirrors `parseGoals()`'s ID-less prose contract (public issue #1609): H3 blocks win, bold-labelled bullets follow, and the section's intro paragraph is surfaced as Overview. Proven live: 8 domains + Overview on `/api/life/home`. Moved from Appendix A: source-diverged, not rendered-only.
+
+- `LIFEOS/TOOLS/StateEvidence.ts` — v8 layout for the work registry (2026-12-02, against stock v8.761.0/fb9aef4): `WORK_STATE` resolved `<root>/MEMORY/STATE/work.json`; since the v8 relocation MEMORY lives under USER/, and every sibling constant in that block already carries the `USER/` segment. The reader reported "work.json missing or unreadable" forever, so the evidence panel's work domain stayed dead while the registry itself was live (733 sessions). One-line path fix; proven by the panel (`work-registry: live @ 2026-12-02`) and by `tools/lifeos-diff.ts`: the live-vs-stock delta for this file is exactly that one line.
 
 ### local doctrine (rules)
 
