@@ -44,7 +44,7 @@ What `OmpHooksBridge.ts` shims, how `bin/claude-shim.py` keeps headless inferenc
 
 ## 3. `claude-shim` (`bin/claude-shim.py`)
 
-Installed to `~/.local/bin/claude` by `omp.env`. Intercepts every headless `claude` subprocess spawned by LifeOS (`Inference.ts`, `PULSE/lib.ts`, `AgentJob.ts`, `HarvestExecutor.ts`, `MemoryReviewer.ts`, `RELAY/bridge/session.ts`) and routes it to `omp -p --mode=json --profile=isolated --no-session`:
+Installed to `~/.local/bin/claude` by [`mypai.yml`](../mypai.yml). Intercepts every headless `claude` subprocess spawned by LifeOS (`Inference.ts`, `PULSE/lib.ts`, `AgentJob.ts`, `HarvestExecutor.ts`, `MemoryReviewer.ts`, `RELAY/bridge/session.ts`) and routes it to `omp -p --mode=json --profile=isolated --no-session`:
 
 - **Data-safety invariant:** Ignores `--model`/`-m` tier names (`haiku`, `sonnet`, `opus`, `fable`, `claude-*`) and forces `$LIFEOS_TOOLS_MODEL_NAME` (`llama.cpp/qwen3.8-flash-next` via `local-router` `:21080`). Compatible with LifeOS's Anthropic credential scrubbing — zero cloud billing or personal-context leakage.
 - **Contracts supported:** `--output-format <json|text|stream-json>`, `--input-format <text|stream-json>` (including inline base64 image blocks), `--version` (`1.0.0 (claude-shim omp backend)`), `SIGTERM`/`SIGINT` forwarding with 2 s `SIGKILL` fallback.

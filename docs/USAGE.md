@@ -9,7 +9,7 @@ Operational guide for **MyPAI** — running **Oh-My-Pi (`omp` 19.4.1+)** as the 
 | Path | Role |
 | :--- | :--- |
 | `omp/agent/` | **Canonical source of truth** for the host `omp` profile (`config.yml`, `models.yml`, `lsp.json`, `agents/`, `commands/`, `skills/`, `extensions/`, `plugins/`, `memorybanks/`). Live `~/.omp` is a derived copy synced via `sandbox-ctl install omp --new-config-from .`. |
-| `omp.env` | Sandbox launcher configuration: mounts, exported env vars (`LIFEOS_DIR`, `LIFEOS_CWD`, `LIFEOS_CONFIG_DIR`, `LIFEOS_TOOLS_MODEL_NAME`, `OPENAI_BASE_URL`), `omp.service` Pulse primary service, and install/uninstall hooks. |
+| `mypai.yml` | Sandbox launcher configuration: capabilities, mounts, exported env vars (`LIFEOS_DIR`, `LIFEOS_CWD`, `LIFEOS_CONFIG_DIR`, `LIFEOS_TOOLS_MODEL_NAME`, `OPENAI_BASE_URL`), KeePassXC secrets, `mypai.service` Pulse primary service, wrappers, desktop entries, and install/uninstall hooks. |
 | `bin/` | Host & sandbox launchers: `lifeos`, `ephemeral-omp`, `ephemeral-lifeos`, `sandboxed-omp`, `claude-shim.py` (installed as `~/.local/bin/claude`), `lifeos-workflows-tick.ts` (Pulse-hosted WORKFLOWS clock bridge), and `membank-ctl` (retired Hindsight fallback). |
 | `src/omp-lifeos-overlay/` | Shadow copy + `MANIFEST.md` of host-owned (non-stock) LifeOS source modifications, regenerated via its `tools/` against each upstream LifeOS release tarball. |
 | `submodules/agents-shared` | Local inference service wrappers (`local-router` on `:21080`, chat, embedding, rerank, STT, TTS, imagegen) and `sandbox-ctl` container/systemd isolation. |
@@ -41,12 +41,12 @@ lifeos
 Install `bin/sandboxed-omp` to `~/.local/bin/sandboxed-omp` and symlink `lifeos`, `ephemeral-omp`, and `ephemeral-lifeos` to it so host terminals, scripts, and desktop launchers transparently enter the `omp` sandbox.
 
 ### Managing Pulse (`:31337`)
-Pulse runs supervised as the **primary service** of the systemd user unit `~/.config/systemd/user/omp.service` (`Restart=always`, configured via `LAUNCHER_SERVICE_CMD` in `omp.env`). 
+Pulse runs supervised as the **primary service** of the systemd user unit `~/.config/systemd/user/mypai.service` (`Restart=always`, configured via `service.cmd` in `mypai.yml`). 
 
 Periodic jobs run as `[[job]]` entries in `USER/CONFIG/PULSE.user.toml` (or via the single `workflows-clock` job calling `lifeos-workflows-tick`):
 
 ```bash
-systemctl --user status omp.service
+systemctl --user status mypai.service
 # Dashboard: http://localhost:31337
 ```
 > **Caveat:** `pulse.ts` ignores `SIGTERM`/`SIGINT` (manual stop requires `SIGKILL`) and refuses a second instance on `:31337` — confirm the old PID is gone before restarting.
@@ -54,7 +54,7 @@ systemctl --user status omp.service
 ### Syncing Profile & Verifying Hooks
 From the `mypai` repository root:
 ```bash
-./submodules/agents-shared/scripts/sandbox-ctl install omp --new-config-from .
+./submodules/agents-shared/scripts/sandbox-ctl install mypai --new-config-from .
 make bridge-test    # hermetic Bun behavior suite
 make bridge-smoke   # end-to-end headless hook audit probe
 ```

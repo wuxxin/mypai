@@ -20,7 +20,7 @@
 - **LifeOS Integration (`~/.omp/LIFEOS` via `~/.claude` symlink)**:
     - Primary immediate engineering effort: layering LifeOS into OMP (basically working, actively undergoing adjustments).
     - Private data repo of record in `~/agent-private/lifeos` (v8 layout: `USER/` with `MEMORY/` under it, single-file `TELOS.md`; `LIFEOS_CONFIG_DIR` exported by the launcher).
-    - Pulse dashboard on port `:31337`, supervised as the primary service of the systemd user unit `~/.config/systemd/user/omp.service` (`LAUNCHER_SERVICE_CMD` in `omp.env`; periodic jobs run as `[[job]]` entries in `USER/CONFIG/PULSE.user.toml` or via `bin/lifeos-workflows-tick.ts`).
+    - Pulse dashboard on port `:31337`, supervised as the primary service of the systemd user unit `~/.config/systemd/user/mypai.service` (`service.cmd` in [`mypai.yml`](mypai.yml); periodic jobs run as `[[job]]` entries in `USER/CONFIG/PULSE.user.toml` or via `bin/lifeos-workflows-tick.ts`).
     - `OmpHooksBridge.ts` translating Claude Code hook events (`SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`/`PostToolUseFailure`, `Stop`, `SessionEnd`, `PermissionRequest`) for OMP, with incremental transcript mirroring under `~/.claude/lifeos-bridge-transcripts/` and live per-session `session_id` isolation.
     - Utility inference compatibility via [`bin/claude-shim.py`](bin/claude-shim.py) (documented in [`docs/LIFEOS_OMP_ARCHITECTURE.md`](docs/LIFEOS_OMP_ARCHITECTURE.md)).
 
@@ -97,7 +97,7 @@ To perform research or execute tasks without recording shell command history, in
 
 ### 1. Dedicated Wrappers (`bin/ephemeral-omp` & `bin/ephemeral-lifeos`)
 
-`bin/ephemeral-omp` and `bin/ephemeral-lifeos` (copied to `~/.local/bin/` by `omp.env`) automate ephemeral containment:
+`bin/ephemeral-omp` and `bin/ephemeral-lifeos` (installed to `~/.local/bin/` by [`mypai.yml`](mypai.yml)) automate ephemeral containment:
 
 - Sets `HISTFILE=/dev/null`
 - Allocates an isolated scratch directory in `/tmp` for `PI_CODING_AGENT_DIR`

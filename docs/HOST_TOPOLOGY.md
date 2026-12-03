@@ -18,10 +18,10 @@ $HOME/.claude ──symlink──► $HOME/.omp          (config root inside omp
 $HOME/agent-private/lifeos   private data repo of record (USER/, MEMORY/, TELOS.md, AGENTS.md; local git, NO remote)
 ```
 
-- **`LIFEOS_CONFIG_DIR=$HOME/agent-private/lifeos`** is exported by `omp.env` (`LAUNCHER_EXPORTS`) and `bin/lifeos`. Without it, LifeOS tools (`LinkUser`, `ScaffoldUser`, `Migrate`, `Doctor`) default to `~/.config/LIFEOS` and report the real mounts as broken.
+- **`LIFEOS_CONFIG_DIR=$HOME/agent-private/lifeos`** is exported by [`mypai.yml`](../mypai.yml) (`general.env`) and `bin/lifeos`. Without it, LifeOS tools (`LinkUser`, `ScaffoldUser`, `Migrate`, `Doctor`) default to `~/.config/LIFEOS` and report the real mounts as broken.
 - The `env` block inside `~/.claude/settings.json` is **not** applied to `omp` tool shells; treat it as decorative.
 - **Git reality of `~/.claude`:** tracks only `.gitignore`. Never commit vendor payload files there; source-owned divergences live in `src/omp-lifeos-overlay/` (`MANIFEST.md`).
-- **Root `node_modules`:** `<configRoot>/package.json` is the shared dependency root for `hooks/` and `LIFEOS/`. `omp.env` runs `cd "$HOME/.claude" && bun install` on every apply so `yaml` and other shared deps never go missing.
+- **Root `node_modules`:** `<configRoot>/package.json` is the shared dependency root for `hooks/` and `LIFEOS/`. `mypai.yml` runs `bun install` inside `$HOME/.claude` on every apply (when `package.json` exists) so `yaml` and other shared deps never go missing.
 
 ---
 
@@ -102,7 +102,7 @@ All periodic LifeOS clocks run inside the supervised `omp.service` Pulse daemon 
 ### Adopting Native LifeOS `WORKFLOWS` Without Modifying Host `systemd`
 To run upstream declarative `LIFEOS/WORKFLOWS` definitions with **zero** host `systemd` unit generation and minimal upstream diff:
 
-1. `omp.env` installs [`bin/lifeos-workflows-tick.ts`](../bin/lifeos-workflows-tick.ts) to `~/.local/bin/lifeos-workflows-tick`.
+1. `mypai.yml` installs [`bin/lifeos-workflows-tick.ts`](../bin/lifeos-workflows-tick.ts) to `~/.local/bin/lifeos-workflows-tick`.
 2. Add **one** 1-minute clock job to `USER/CONFIG/PULSE.user.toml`:
    ```toml
    [[job]]
