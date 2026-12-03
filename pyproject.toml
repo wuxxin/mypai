@@ -3,16 +3,12 @@ requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "mypai_runtime"
-version = "0.2.0"
-description = "MyPAI in-kernel runtime and amux mesh client"
+name = "mypai"
+version = "0.3.0"
+description = "MyPAI — private, local-first Personal AI Assistant"
 readme = "README.md"
 requires-python = ">=3.10"
-dependencies = [
-    "httpx>=0.28.0",
-    "pydantic>=2.0.0",
-    "pyyaml>=6.0",
-]
+dependencies = []
 
 [project.optional-dependencies]
 test = [
@@ -37,7 +33,7 @@ docs = [
 
 [tool.setuptools.packages.find]
 where = ["src"]
-include = ["mypai_runtime*"]
+include = ["mypai*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

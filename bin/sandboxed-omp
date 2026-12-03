@@ -7,9 +7,11 @@ set -euo pipefail
 
 cmd="$(basename "$0")"
 
+sandbox="${SANDBOX_TARGET:-mypai}"
+
 if [[ "$cmd" == "sandboxed-omp" ]]; then
     if [[ $# -eq 0 ]]; then
-        exec sandbox-ctl run omp omp
+        exec sandbox-ctl exec --sandbox "$sandbox" omp
     fi
     cmd="$1"
     shift
@@ -17,7 +19,7 @@ fi
 
 target_bin="$HOME/.local/bin/$cmd"
 if [[ "$cmd" == "omp" ]]; then
-    target_bin="omp"
+    exec sandbox-ctl exec --sandbox "$sandbox" omp "$@"
 fi
 
-exec sandbox-ctl run omp "$target_bin" "$@"
+exec sandbox-ctl run "$sandbox" "$target_bin" "$@"

@@ -31,6 +31,8 @@ Layering and stabilizing **LifeOS** (https://github.com/danielmiessler/LifeOS) i
 - Launch command: `lifeos`. Headless bridge checks: `make bridge-test` / `make bridge-smoke`.
 
 
+- **Architectural & Dependency Decisions (Ask First):** Escalate architectural choices — including component boundaries, where to source/store data or dependencies (Arch/AUR system packages vs. `uv` venvs), and library selection — to the principal **before** implementing. Prefer clean implementations over quick workarounds.
+
 ## Code Style & Verification Commands
 
 - **Comments:** Do not use long visual separator lines (e.g. avoid `-----------` or "==========").
@@ -39,5 +41,5 @@ Layering and stabilizing **LifeOS** (https://github.com/danielmiessler/LifeOS) i
 - **CI Commands:**
   - `make help` (target overview) | `make buildenv` (provision venv) | `make all` (full CI gate)
   - `make test` / `make test-unit` / `make test-e2e` | `make coverage` (97%+ line coverage)
-  - `make lint` / `make format` (ruff) | `make typecheck` (mypy) | `make clean`
+  - `make lint` / `make format` (ruff) | `make typecheck` (ty) | `make clean`
 

@@ -12,7 +12,6 @@ Operational guide for **MyPAI** — running **Oh-My-Pi (`omp` 19.4.1+)** as the 
 | `omp.env` | Sandbox launcher configuration: mounts, exported env vars (`LIFEOS_DIR`, `LIFEOS_CWD`, `LIFEOS_CONFIG_DIR`, `LIFEOS_TOOLS_MODEL_NAME`, `OPENAI_BASE_URL`), `omp.service` Pulse primary service, and install/uninstall hooks. |
 | `bin/` | Host & sandbox launchers: `lifeos`, `ephemeral-omp`, `ephemeral-lifeos`, `sandboxed-omp`, `claude-shim.py` (installed as `~/.local/bin/claude`), `lifeos-workflows-tick.ts` (Pulse-hosted WORKFLOWS clock bridge), and `membank-ctl` (retired Hindsight fallback). |
 | `src/omp-lifeos-overlay/` | Shadow copy + `MANIFEST.md` of host-owned (non-stock) LifeOS source modifications, regenerated via its `tools/` against each upstream LifeOS release tarball. |
-| `src/mypai_runtime/`, `tests/` | Legacy Python runtime package (currently unused; removal/refactoring deferred until LifeOS integration settles). |
 | `submodules/agents-shared` | Local inference service wrappers (`local-router` on `:21080`, chat, embedding, rerank, STT, TTS, imagegen) and `sandbox-ctl` container/systemd isolation. |
 | `submodules/aur-packages` | Custom Arch Linux PKGBUILDs (notably `oh-my-pi-git` — its `src/oh-my-pi/` checkout is the ground truth for installed `omp` behavior). |
 | `docs/` | Consolidated system documentation (this directory). |

@@ -11,7 +11,7 @@
 
 - **Local Inference & Sandboxing (`submodules/agents-shared/`)**:
     - `local-router` on port `:21080` (OpenAI-compatible unified router for chat, embedding, rerank, vision, stt, tts, imagegen).
-    - `sandbox-ctl` script for bubblewrap / systemd cgroup sandboxing and harness launcher for generation using `omp.env`.
+    - Python `sandbox-ctl` (`submodules/agents-shared/scripts/sandbox-ctl`) with declarative [`mypai.yml`](mypai.yml) (`profiles`, `wrapper`, `desktop`, `isolated_helper`, `SANDBOX_CAPS`, and in-memory KeePassXC secret injection) unifying **`omp`**, **`agy`**, **`antigravity`**, **`lifeos`**, and **`ephemeral-*`** in one `mypai` sandbox.
 - **Agent Harness (`omp/agent/`)**:
     - Base configuration (`config.yml`, `models.yml`, `lsp.json`).
     - Specialist agent roster (`agents/orchestrator.md`, `scout.md`, `debugger.md`, `reviewer.md`, `security-reviewer.md`, `task.md`, `writer.md`, `patcher.md`, `librarian.md`, `designer.md`).
@@ -55,18 +55,21 @@ cd mypai
 ./submodules/agents-shared/assistants/local-inference.sh install --new-config
 ```
 
-### 4. Provision OMP Sandbox Environment
+### 4. Provision Unified `mypai` Sandbox & Secrets
 
 ```bash
-./submodules/agents-shared/scripts/sandbox-ctl install omp --no-start --new-config-from ./
+./submodules/agents-shared/scripts/sandbox-ctl scriptcopy
+./submodules/agents-shared/scripts/sandbox-ctl secret install
+./submodules/agents-shared/scripts/sandbox-ctl install mypai --new-config-from . --no-start
 ```
+*(If migrating from separate `omp` and `antigravity` sandboxes, follow [`docs/migrate-guide.md`](docs/migrate-guide.md).)*
 
 ### 5. Install & Layer LifeOS into OMP
 
 Deploy the LifeOS distribution payload per [`docs/LIFEOS_UPGRADE_RUNBOOK.md`](docs/LIFEOS_UPGRADE_RUNBOOK.md) (staged release tarball → `install/install.sh` bootstrap → `bun Tools/InstallAll.ts --yes ...` overlay → data-home re-link via `LinkUser.ts`/`ScaffoldUser.ts`/`Migrate.ts`). The omp profile + hooks bridge (`OmpHooksBridge.ts`) deploy through the sandboxed install hooks:
 
 ```bash
-./submodules/agents-shared/scripts/sandbox-ctl install --new-config-from .   # run from this repo root
+./submodules/agents-shared/scripts/sandbox-ctl install mypai --new-config-from .   # run from this repo root
 ```
 
 Headless bridge verification afterwards: `make bridge-test` / `make bridge-smoke`.
@@ -157,11 +160,31 @@ When any of `lifeos`, `ephemeral-omp`, or `ephemeral-lifeos` is called on the ho
 
 ---
 
+## Upcoming Architecture & Roadmap (Phases 0–4)
+
+Full blueprint in [**`docs/mypai-architecture.md`**](docs/mypai-architecture.md) and step-by-step plan in [**`docs/mypai-implementation-plan.md`**](docs/mypai-implementation-plan.md):
+
+- **Phase 0 (Core Implemented):** Unified Python `sandbox-ctl` + [`mypai.yml`](mypai.yml) (`profiles`, `wrapper`, `desktop`, `isolated_helper`, `SANDBOX_CAPS`, KeePassXC in-memory secrets) consolidating `omp`, `agy`, `antigravity`, `lifeos`, and `ephemeral-*`.
+- **Phase 1 — Shared Capability Spine & Paseo Cockpit:**
+  - `local-media-mcp` (`:21080` STT, TTS, embeddings, imagegen) + privacy-gated `lifeos-mcp` (`--scope=local` for `omp`, `--scope=sanitized` for cloud `agy`).
+  - **Paseo** (Web-only, no Electron) driving `omp --mode rpc` (preserving `agent://peers` mesh visibility with terminal `lifeos`) and `agy` via `paseo-agy-acp`.
+- **Phase 2 — `mypai-principal-gateway` (`:22085`) & PostgreSQL (`:5432`):**
+  - Deterministic, 0-LLM principal I/O router backed by existing PostgreSQL (`pgvector` + `pgroonga`) and `signal-cli` (`:20888` SSE / `:20889` REST): one-way notifications, atomic approvals (👍/👎 reactions, quote-replies, `/approve`, TTL fail-closed), Whisper `:20090` voice transcription, shared attachment staging, and `lifeos-principal-mcp` replacing macOS iMessage/Tex.
+- **Phase 3 — `Dagu` Workflow Engine (`:22080`):**
+  - Lightweight single-binary Go DAG engine with built-in MCP server, multimodal `:21080` pipelines (`concurrency = 1` for Strata), human approval gates via `:22085`, and `/workflow` (`/run`) Signal triggers.
+- **Phase 4 — Continuous LifeOS Principal Chat & Syncthing I/O:**
+  - On-demand `lifeos` (`omp --mode rpc`) wake with single-query `pgvector` + `pgroonga` hybrid RRF recall, `steer`-by-default in-flight handling (`/queue` for `follow_up`, `/abort` to cancel), 60-minute idle retain & close (0 MiB `omp` RAM when idle), and Syncthing principal folder watching.
+
+---
+
 ## Documentation Index
 
 Build locally with `make docs` (MkDocs Material, `mkdocs.yml`) or browse directly in `docs/`:
 
 - [**`AGENTS.md`**](AGENTS.md) — System realities, agent operating guidelines, and code style.
+- [**`docs/mypai-architecture.md`**](docs/mypai-architecture.md) — Target architecture for unified `mypai` sandbox, Paseo cockpit, `mypai-principal-gateway`, and Dagu workflows.
+- [**`docs/mypai-implementation-plan.md`**](docs/mypai-implementation-plan.md) — Phased implementation & test-battery plan (Phases 0–4).
+- [**`docs/migrate-guide.md`**](docs/migrate-guide.md) — Host migration guide from `omp.env` + `antigravity-launcher.sh` to `mypai.yml`.
 - [**`docs/USAGE.md`**](docs/USAGE.md) — Operational guide, repo layout, agent roster, skills, and slash commands.
 - [**`docs/HOST_TOPOLOGY.md`**](docs/HOST_TOPOLOGY.md) — Linux host topology, data-home contract, canonical port map, VRAM allocation map, Pulse jobs & `lifeos-workflows-tick`.
 - [**`docs/LIFEOS_OMP_ARCHITECTURE.md`**](docs/LIFEOS_OMP_ARCHITECTURE.md) — LifeOS-on-OMP architecture, `OmpHooksBridge.ts`, `claude-shim.py`, guard enforcement, web verification, and upgrade history.

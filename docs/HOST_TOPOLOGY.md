@@ -52,6 +52,7 @@ All local services use unprivileged ports in **`20000`–`29000`** (below Linux'
 | `28888` / `28889` | Hindsight / Worker | Inactive | Retired memory plane fallback |
 | `8384` / `22000` | Syncthing UI / Sync | Active | Peer-to-peer file sync |
 | `20887`–`20889` | `signal-cli` (TCP / HTTP / REST) | Active | Signal RPC & REST wrapper |
+| `5432` | PostgreSQL (`pgvector` + `pgroonga`) | Active | Local DB dependency (provisioned for Hindsight; available to control/approval/workflow services) |
 
 *(Retired Gen-2 ports: `28080`/`28081` `aoe`, `28823`/`28824` `amux-server`, `9810` `cc-connect`.)*
 

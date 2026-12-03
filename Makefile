@@ -12,7 +12,7 @@ PYTEST = $(if $(wildcard $(VENV_BIN)/pytest),$(VENV_BIN)/pytest,pytest)
 RUFF = $(if $(wildcard $(VENV_BIN)/ruff),$(VENV_BIN)/ruff,ruff)
 MYPY = $(if $(wildcard $(VENV_BIN)/mypy),$(VENV_BIN)/mypy,mypy)
 
-.PHONY: help buildenv test test-unit test-e2e bridge-test overlay-test bridge-smoke coverage lint format typecheck docs docs-online-build docs-serve docs-clean clean cleanenv all
+.PHONY: help buildenv test bridge-test overlay-test bridge-smoke lint format docs docs-online-build docs-serve docs-clean clean cleanenv all
 
 ## Help & Target Reconstruction
 help: ## Show this help message and reconstruct all primary targets
@@ -31,25 +31,17 @@ help: ## Show this help message and reconstruct all primary targets
 	@echo "========================================================================"
 
 ## Environment Provisioning
-buildenv: ## Provision local virtual environment with uv and install test dependencies
+buildenv: ## Provision local virtual environment with uv and install test and docs dependencies
 	@echo "==> Creating virtual environment in $(VENV)..."
 	@if [ ! -d "$(VENV)" ]; then uv venv $(VENV); fi
-	@echo "==> Installing mypai_runtime in editable mode with test and docs dependencies..."
+	@echo "==> Installing test and docs dependencies..."
 	@uv pip install --python $(VENV_BIN)/python -e ".[test,docs]"
 	@echo "==> Environment ready: $(VENV_BIN)/python"
 
 ## Testing Targets
-test: ## Run complete test suite (unit + e2e)
-	@echo "==> Running complete test suite..."
-	@PYTHONPATH="src:.:$${PYTHONPATH:-}" $(PYTEST) tests -v
-
-test-unit: ## Run fast unit tests only
-	@echo "==> Running unit tests..."
-	@PYTHONPATH="src:.:$${PYTHONPATH:-}" $(PYTEST) tests/unit -v
-
-test-e2e: ## Run end-to-end multi-session and protocol integration tests
-	@echo "==> Running end-to-end integration tests..."
-	@PYTHONPATH="src:.:$${PYTHONPATH:-}" $(PYTEST) tests/e2e -v
+test: ## Run Python unit test suite
+	@echo "==> Running Python unit test suite..."
+	@$(PYTEST) tests -v
 
 bridge-test: ## Run the OmpHooksBridge behavior suite (bun test, hermetic fixtures only)
 	@echo "==> Running OmpHooksBridge behavior tests..."
@@ -61,7 +53,8 @@ overlay-test: ## Run the LifeOS overlay suites (State signed roster; runs agains
 
 bridge-smoke: ## Probe the live LifeOS hooks bridge end-to-end via its audit log (needs omp + registry)
 	@echo "==> Running OmpHooksBridge headless probe..."
-	@log=$$(mktemp /tmp/bridge-smoke.XXXXXX.jsonl); \
+	@mkdir -p scratch; \
+	log=$$(mktemp "$$PWD/scratch/bridge-smoke.XXXXXX.jsonl"); \
 	trap 'rm -f $$log' EXIT; \
 	OMP_BRIDGE_LOG=$$log timeout 120 omp --cwd $${LIFEOS_CWD:-$$HOME/agent-private/lifeos} -p --auto-approve "run: echo bridge-test" >/dev/null 2>&1 || true; \
 	jq -r '.event // .cc' $$log | sort | uniq -c; \
@@ -72,26 +65,18 @@ bridge-smoke: ## Probe the live LifeOS hooks bridge end-to-end via its audit log
 	jq -e 'select((.err == "timeout") or (.ok == false))' $$log >/dev/null && { echo "==> FAIL: hook timeout/failure in audit log"; exit 1; }; \
 	echo "==> PASS: full event sequence, non-zero registry, zero hook failures"
 
-coverage: ## Run test suite with line-level code coverage report
-	@echo "==> Running test suite with coverage..."
-	@PYTHONPATH="src:.:$${PYTHONPATH:-}" $(PYTEST) tests --cov=mypai_runtime --cov-report=term-missing --cov-report=xml
-
 ## Linting & Formatting Targets
 lint: ## Run ruff linter and format checking across codebase
 	@echo "==> Running ruff code quality checks..."
-	@$(RUFF) check src/ tests/ bin/
+	@$(RUFF) check bin/
 	@echo "==> Running ruff format verification..."
-	@$(RUFF) format --check src/ tests/ bin/
+	@$(RUFF) format --check bin/
 
 format: ## Automatically fix and format all Python code
 	@echo "==> Auto-fixing linter findings with ruff..."
-	@$(RUFF) check --fix src/ tests/ bin/
+	@$(RUFF) check --fix bin/
 	@echo "==> Formatting code with ruff..."
-	@$(RUFF) format src/ tests/ bin/
-
-typecheck: ## Run static type analysis with mypy
-	@echo "==> Running mypy static type analysis..."
-	@PYTHONPATH="src:$${PYTHONPATH:-}" $(MYPY) src/
+	@$(RUFF) format bin/
 
 ## Documentation Targets (MkDocs)
 docs: buildenv ## Build docs for local file:// browsing
@@ -113,7 +98,7 @@ docs-clean: ## Remove generated MkDocs output
 	@rm -rf build/docs build/docs-online
 
 ## Pipeline Target
-all: format lint typecheck test coverage ## Run complete CI pipeline (format, lint, typecheck, test, coverage)
+all: format lint test bridge-test ## Run complete CI pipeline (format, lint, test, bridge-test)
 	@echo "==> All CI checks and tests passed successfully!"
 
 ## Cleanup Targets
