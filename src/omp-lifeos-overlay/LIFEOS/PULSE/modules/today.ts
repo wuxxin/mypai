@@ -147,7 +147,6 @@ export interface MoodDim {
   name: string;
   label: string;
   kind: "rating" | "freshness";
-  scale: "signed" | "classic";
   value: number | null;
   ts: string | null;
   ageHours: number | null;
@@ -578,7 +577,6 @@ export function buildMood(dims: Record<string, { value: number | null; ts: strin
       name: spec.name,
       label: spec.label,
       kind: spec.kind,
-      scale: spec.scale ?? "classic",
       value: cur?.value ?? null,
       ts: cur?.ts ?? null,
       ageHours,
@@ -795,12 +793,9 @@ export function checkinEntry(body: unknown): { entry: string } | { error: string
     if (b.value !== undefined && b.value !== null) return { error: `${dim} is a freshness reset and takes no value` };
     return { entry: dim };
   }
-  const signed = spec.scale === "signed";
-  if (
-    typeof b.value !== "number" || !Number.isInteger(b.value) ||
-    (signed ? !((b.value >= -3 && b.value <= -1) || (b.value >= 1 && b.value <= 3)) : b.value < 1 || b.value > 5)
-  ) {
-    return { error: `${dim} needs an integer value ${signed ? "-3..-1 or +1..+3" : "1-5"}` };
+  // One scale everywhere: signed ±3 with zero refused (State.ts roster).
+  if (typeof b.value !== "number" || !Number.isInteger(b.value) || !((b.value >= -3 && b.value <= -1) || (b.value >= 1 && b.value <= 3))) {
+    return { error: `${dim} needs an integer value -3..-1 or +1..+3` };
   }
   const note = typeof b.note === "string" ? b.note.replace(/[\r\n]+/g, " ").trim().slice(0, 200) : "";
   return { entry: note ? `${dim}${b.value} ${note}` : `${dim}${b.value}` };

@@ -63,7 +63,7 @@ interface Health {
   sources: Array<{ name: string; status: string; lastError: string | null }>;
 }
 interface MoodDim {
-  dim: string; name: string; label: string; kind: "rating" | "freshness"; scale: "signed" | "classic"; value: number | null;
+  dim: string; name: string; label: string; kind: "rating" | "freshness"; value: number | null;
   ts: string | null; ageHours: number | null; tier: "fresh" | "aging" | "stale" | "never"; note: string | null;
 }
 interface TodayPayload {
@@ -558,11 +558,11 @@ function Mind({ mood, error, onCheckin, busy }: {
                   <div className="flex items-center justify-between mb-2">
                     <span className="text-[13px] text-ink-1">{d.name[0].toUpperCase() + d.name.slice(1)} right now?</span>
                     <span className="mono text-[11px]" style={{ color: TIER_COLOR[d.tier] }}>
-                      {d.value !== null ? `${d.value}/${d.scale === "signed" ? "±3" : "5"} · ` : ""}{ageLabel(d.ageHours)}
+                      {d.value !== null ? `${d.value}/±3 · ` : ""}{ageLabel(d.ageHours)}
                     </span>
                   </div>
                   <div className="flex gap-1.5">
-                    {(d.scale === "signed" ? [-3, -2, -1, 1, 2, 3] : [1, 2, 3, 4, 5]).map((v) => {
+                    {[-3, -2, -1, 1, 2, 3].map((v) => {
                       const current = d.tier === "fresh" && d.value === v;
                       return (
                         <button
@@ -576,7 +576,7 @@ function Mind({ mood, error, onCheckin, busy }: {
                             border: `1px solid ${current ? "var(--accent-soft)" : "var(--line-2)"}`,
                             color: "var(--ink-1)",
                           }}
-                          aria-label={`log ${d.name} ${v} of ${d.scale === "signed" ? "±3" : "5"}`}
+                          aria-label={`log ${d.name} ${v} of ±3`}
                         >
                           {busy === `${dim}${v}` ? "…" : v}
                         </button>

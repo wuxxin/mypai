@@ -28,7 +28,8 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
  */
 
 import { readFileSync, readdirSync, existsSync, writeFileSync, renameSync, mkdirSync } from "fs";
-import { join } from "path";
+import type { Dirent } from "fs";
+import { join, basename } from "path";
 import { homedir } from "node:os";
 import { execFileSync } from "node:child_process";
 import { getClaudeDir, getLifeosDir } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
@@ -51,7 +52,48 @@ const WORK_STATE = join(LIFEOS_DIR, "USER", "MEMORY", "STATE", "work.json");
 const EXPENSES = join(LIFEOS_DIR, "USER", "FINANCES", "expenses.json");
 const STRIPE_MRR = join(LIFEOS_DIR, "USER", "FINANCES", "stripe-mrr.json");
 const CASHFLOW = join(LIFEOS_DIR, "USER", "FINANCES", "cashflow.json");
-const REPO_DIR = getClaudeDir();
+// Commit cadence is measured where project work lands. Stock behaviour measures `getClaudeDir()`
+// (`~/.claude`), which on this host tracks only .gitignore — zero commits by design, so the source
+// reads "stale" forever. The host config (mypai/omp.env: LIFEOS_EVIDENCE_ROOTS) points this at real
+// work trees; keeping that out of the code is deliberate, so an upstream re-shadow carries no
+// personal paths. Entries are roots, not repo lists: each root is walked (depth ≤ 3) and every
+// directory containing a `.git` is measured, so new repos need no config edit. Copies and vendored
+// history (`old-*`, `*archive*`, `submodules/`, `node_modules/`) are skipped — they double-count
+// work already counted in its own repo. The USER/ data tree is never a root: its commits are this
+// machinery's own writes, which would let the interview grade itself.
+const EVIDENCE_ROOTS: string[] = (process.env.LIFEOS_EVIDENCE_ROOTS ?? getClaudeDir())
+  .split(":")
+  .map((p) => p.trim())
+  .filter(Boolean);
+
+const SKIP_DIR = /^(?:\.git|node_modules|submodules|venv|__marimo__)$/;
+const isCopyDir = (name: string) => name.startsWith("old-") || name.includes("archive");
+
+/** Directories that are git repos, discovered under the configured roots. */
+export function discoverRepos(roots: string[] = EVIDENCE_ROOTS, maxDepth = 3): string[] {
+  const found: string[] = [];
+  const walk = (dir: string, depth: number) => {
+    let entries: Dirent[];
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return; // unreadable root: contributes nothing
+    }
+    if (existsSync(join(dir, ".git"))) found.push(dir);
+    else if (depth < maxDepth) {
+      for (const e of entries) {
+        if (!e.isDirectory() || SKIP_DIR.test(e.name) || isCopyDir(e.name)) continue;
+        walk(join(dir, e.name), depth + 1);
+      }
+    }
+  };
+  for (const root of roots) {
+    const name = basename(root).replace(/\/$/, "");
+    if (SKIP_DIR.test(name) || isCopyDir(name)) continue;
+    walk(root, 0);
+  }
+  return found.sort();
+}
 
 // ---------- types ----------
 
@@ -416,31 +458,40 @@ export function gatherWork(now: Date = new Date()): DomainEvidence {
   }
 
   // Local repo history. execFile with an argument array — never shell interpolation.
-  let commits: string[] | null = null;
-  try {
-    const out = execFileSync(
-      "git",
-      ["-C", REPO_DIR, "log", "--since=14 days ago", "--format=%ad", "--date=short"],
-      { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
-    );
-    commits = out.split("\n").map((l) => l.trim()).filter(Boolean);
-  } catch {
-    commits = null;
+  const repos = discoverRepos();
+  const perRepo = new Map<string, string[] | null>();
+  for (const dir of repos) {
+    try {
+      const out = execFileSync(
+        "git",
+        ["-C", dir, "log", "--since=14 days ago", "--format=%ad", "--date=short"],
+        { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+      );
+      perRepo.set(dir, out.split("\n").map((l) => l.trim()).filter(Boolean));
+    } catch {
+      perRepo.set(dir, null);
+    }
   }
 
-  if (commits === null) {
+  const commits = [...perRepo.values()].flatMap((v) => v ?? []);
+  if (repos.length === 0) {
     metrics.commits_14d = null;
     metrics.commit_days_14d = null;
-    sources.push(unavailable("git", "git log unavailable"));
+    sources.push(unavailable("git", `no repo under ${EVIDENCE_ROOTS.join(", ")}`));
   } else {
+    // Where the work landed, not just how much: an aggregate alone hides a single-repo spike.
+    const byRepo = [...perRepo.entries()]
+      .filter(([, days]) => (days?.length ?? 0) > 0)
+      .map(([dir, days]) => `${basename(dir)}=${days!.length}`);
     metrics.commits_14d = commits.length;
     metrics.commit_days_14d = new Set(commits).size;
+    if (byRepo.length > 1) metrics.commits_14d_by_repo = byRepo;
     const newestCommitDay = commits.length ? commits.slice().sort()[commits.length - 1] : null;
     sources.push({
       id: "git",
       status: commits.length > 0 ? "live" : "stale",
       last_observation: newestCommitDay,
-      ...(commits.length === 0 ? { reason: "no commits in 14d" } : {}),
+      ...(commits.length === 0 ? { reason: `no commits in 14d across ${repos.length} repos` } : {}),
     });
   }
 

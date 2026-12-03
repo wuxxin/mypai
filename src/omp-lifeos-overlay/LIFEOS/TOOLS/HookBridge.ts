@@ -98,15 +98,16 @@ function bandNudges(now: number): Nudge[] {
   const st = readJsonFile<{ dims?: Record<string, { value?: number | null; ts?: string }>; scales?: Record<string, "signed" | "classic"> }>(join(getLifeosDir(), "USER", "STATE", "current.json"), {});
   const stale: string[] = []; let workout = false, walk = false;
   const NAMES: Record<string, string> = { H: "overall", M: "mood", E: "energy", S: "sleep", R: "relationships", F: "finances", C: "creativity", CF: "creative freedom", A: "affirmation" };
+  // The twelve mood-tracking questions belong to the evening review, asked as a full catalog — never a mid-session nudge.
+  const EVENING_REVIEW: Record<string, true> = { E: true, MT: true, UR: true, TP: true, AN: true, FK: true, M: true, AU: true, SE: true, ST: true, SZ: true, PR: true };
   for (const [k, d] of Object.entries(st.dims ?? {})) {
     const age = d?.ts ? now - Date.parse(d.ts) : Infinity;
     if (k === "W") { if (age > 7 * 86_400_000) workout = true; continue; }
     if (k === "K") { if (age > 7 * 86_400_000) walk = true; continue; }
-    // Signed mood-tracking dims are asked by the evening review as a full catalog, never nudged mid-session.
-    if (st.scales?.[k] === "signed") continue;
+    if (k in EVENING_REVIEW) continue;
     if (d?.value == null || age > 72 * 3_600_000) stale.push(NAMES[k] ?? k);
   }
-  if (stale.length) out.push({ text: `Log ${stale.slice(0, 4).join(", ")}${stale.length > 4 ? "…" : ""}`, severity: "info", prompt: `Let's log my state for ${stale.join(", ")}: ask me one at a time on the 1-5 scale.` });
+  if (stale.length) out.push({ text: `Log ${stale.slice(0, 4).join(", ")}${stale.length > 4 ? "…" : ""}`, severity: "info", prompt: `Let's log my state for ${stale.join(", ")}: ask me one at a time on the signed scale (-3..-1, +1..+3; zero is not an answer).` });
   if (workout) out.push({ text: "Workout due", severity: "info", prompt: "Log my workout" });
   if (walk) out.push({ text: "Walk due", severity: "info", prompt: "Log my walk" });
   return out.slice(0, 9); // nine hotkeys

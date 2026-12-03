@@ -1,19 +1,18 @@
 #!/usr/bin/env bun
 /**
- * @version 1.1.7
- * State.ts — short-form current-state journal (H2/M3-style entries).
+ * @version 1.2.0
+ * State.ts — short-form current-state journal (M+2 / MT-1 style entries).
  *
  * The grammar: <Letter(s)><Value> with an optional free-text note.
- * Two scales, one direction: higher is better on every dimension.
- *   classic (default): 1 really bad · 2 bad · 3 fine, never a crisis · 4 and 5 the preferred range
- *     (star-rating semantics — scale rationale: OPERATIONAL_PREFERENCES / the state-logging skill).
- *   signed (`scale:"signed"` in the roster): -3 -2 -1 +1 +2 +3, zero excluded to force a directed
- *     choice. This is the principal's mood-tracking protocol (USER/KNOWLEDGE/mood_tracking.md);
- *     its 12 questions are the rated signed roster: E energy · MT motivation · UR inner calm ·
- *     TP temperament · AN fearlessness · FK focus · M gluecklichkeit · AU outlook · SE self-worth ·
- *     ST stability · SZ social drive · PR productivity. Zero is a refused value, never a midpoint.
- *   H overall · S sleep · R relationships · F financial
- *   C creativity · CF creative freedom
+ * ONE rating scale, one direction: higher is better on every dimension.
+ *   signed: -3 -2 -1 +1 +2 +3, zero excluded to force a directed choice — it is a refused value,
+ *     never a midpoint (protocol: USER/KNOWLEDGE/mood_tracking.md, kept 2026-12-02). The scale
+ *     replaced the classic 1-5 journal on 2026-12-02; legacy entries carry `scale:"signed"` once
+ *     converted (see migrateScale) — a bare number in an unmarked entry predates that change.
+ *   Rated roster: E energy · MT motivation · UR inner calm · TP temperament · AN fearlessness ·
+ *     FK focus · M gluecklichkeit · AU outlook · SE self-worth · ST stability · SZ social drive ·
+ *     PR productivity (the 12 mood-tracking questions), plus H overall · S sleep ·
+ *     R relationships · F financial · C creativity · CF creative freedom.
  *   W workout · K walk  (W/K are freshness counters — a bare `W` resets them)
  * Freshness is per-dimension, three tiers (fresh/aging/stale) from windows
  * declared in DIMENSIONS; current.json mirrors the windows for jq consumers.
@@ -26,14 +25,15 @@
  * the state-logging skill, the Interview skill, Hermes.
  *
  * Usage:
- *   bun State.ts log "M2"                  # rate gluecklichkeit +2 (signed scale)
- *   bun State.ts log "MT-2 low drive"      # signed rating + note
- *   bun State.ts log "H1 slept badly"      # classic rating + note
- *   bun State.ts log "W"                   # reset workout freshness
- *   bun State.ts log "H3" --source interview
- *   bun State.ts reset W|K                 # same as bare-letter log
- *   bun State.ts current [--json]          # snapshot, human or JSON
- *   bun State.ts statusline                # compact plain-text segment
+ *   bun State.ts log "M+2"                  # rate gluecklichkeit +2 (signed scale)
+ *   bun State.ts log "MT-2 low drive"       # signed rating + note
+ *   bun State.ts log "H-1 slept badly"      # same scale on the core dimensions
+ *   bun State.ts log "W"                    # reset workout freshness
+ *   bun State.ts log "H+1" --source interview
+ *   bun State.ts migrate-scale              # one-time 1-5 → signed conversion of stored data
+ *   bun State.ts reset W|K                  # same as bare-letter log
+ *   bun State.ts current [--json]           # snapshot, human or JSON
+ *   bun State.ts statusline                 # compact plain-text segment
  */
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
@@ -48,7 +48,8 @@ const stateDir = (): string => process.env.LIFEOS_STATE_DIR || join(SCRIPT_DIR, 
 const logPath = (): string => join(stateDir(), "log.jsonl");
 const currentPath = (): string => join(stateDir(), "current.json");
 
-// Every dimension reads the same direction: higher is better, 1-5. Nothing on
+// Every dimension reads the same direction: higher is better, on the one signed scale (−3…+3, zero
+// refused). Nothing on
 // the roster is inverted, so the statusline ramp never flips. Any dimension that
 // would rate a pressure's INTENSITY is expressed through CF instead, which reads
 // the same axis from the good end. Roster and its history:
@@ -80,13 +81,13 @@ export const DIMENSIONS: Record<
     name: string;
     label: string;
     kind: "rating" | "freshness";
-    scale?: "signed"; // absent = classic 1-5; signed = -3..-1 +1..+3 (mood_tracking.md protocol)
+    scale?: "signed"; // -3..-1 +1..+3, zero excluded; the only rating scale since 2026-12-02
     freshH?: number;
     staleH?: number;
     targetDays?: number;
   }
 > = {
-  H: { name: "overall", label: "OVR", kind: "rating", freshH: 24, staleH: 72 },
+  H: { name: "overall", label: "OVR", kind: "rating", scale: "signed", freshH: 24, staleH: 72 },
   // The signed mood-tracking roster (USER/KNOWLEDGE/mood_tracking.md), in the protocol's question order.
   E: { name: "energy", label: "ENRG", kind: "rating", scale: "signed", freshH: 12, staleH: 36 },
   MT: { name: "motivation", label: "MOTIV", kind: "rating", scale: "signed", freshH: 24, staleH: 72 },
@@ -100,11 +101,11 @@ export const DIMENSIONS: Record<
   ST: { name: "stability", label: "STAB", kind: "rating", scale: "signed", freshH: 24, staleH: 72 },
   SZ: { name: "social drive", label: "SOZ", kind: "rating", scale: "signed", freshH: 24, staleH: 72 },
   PR: { name: "productivity", label: "PROD", kind: "rating", scale: "signed", freshH: 24, staleH: 72 },
-  S: { name: "sleep", label: "SLEEP", kind: "rating", freshH: 18, staleH: 36 },
-  R: { name: "relationships", label: "RELS", kind: "rating", freshH: 72, staleH: 168 },
-  F: { name: "financial", label: "FIN", kind: "rating", freshH: 72, staleH: 168 },
-  C: { name: "overall creativity", label: "CREAT", kind: "rating", freshH: 24, staleH: 72 },
-  CF: { name: "creative freedom", label: "FREE", kind: "rating", freshH: 24, staleH: 72 },
+  S: { name: "sleep", label: "SLEEP", kind: "rating", scale: "signed", freshH: 18, staleH: 36 },
+  R: { name: "relationships", label: "RELS", kind: "rating", scale: "signed", freshH: 72, staleH: 168 },
+  F: { name: "financial", label: "FIN", kind: "rating", scale: "signed", freshH: 72, staleH: 168 },
+  C: { name: "overall creativity", label: "CREAT", kind: "rating", scale: "signed", freshH: 24, staleH: 72 },
+  CF: { name: "creative freedom", label: "FREE", kind: "rating", scale: "signed", freshH: 24, staleH: 72 },
   W: { name: "workout", label: "WKOUT", kind: "freshness", targetDays: 2 },
   K: { name: "walk", label: "WALK", kind: "freshness", targetDays: 1 },
   A: { name: "affirmation", label: "AFFIRM", kind: "freshness", targetDays: 1 },
@@ -115,8 +116,9 @@ export type FreshnessTier = "fresh" | "aging" | "stale";
 export interface StateEntry {
   ts: string; // ISO 8601
   dim: string; // roster letter
-  value: number | null; // 1-5 clamped; null = freshness reset with no rating
+  value: number | null; // signed ±3 (zero refused); null = freshness reset with no rating
   raw?: number; // pre-clamp value when it differed
+  scale?: "signed"; // present once migrateScale converted this entry from the retired 1-5 journal
   note?: string;
   source: string; // manual | interview | signal | import
 }
@@ -128,7 +130,8 @@ export interface ParsedEntry {
   note?: string;
 }
 
-/** Parse one shorthand entry: "M2", "m-1 slept badly", "MT+3", "CF4", bare "W". */
+/** Parse one shorthand entry: "M+2", "m-1 slept badly", "MT+3", bare "W". A bare positive reads as
+ *  positive; a magnitude beyond ±3 clamps with `raw` kept (the retired scale's 4/5 land on +2/+3). */
 export function parseEntry(input: string): ParsedEntry | { error: string } {
   const trimmed = input.trim();
   const m = trimmed.match(/^([A-Za-z]{1,2})\s*([+-]?\d{1,2})?\s*(.*)$/s);
@@ -142,22 +145,17 @@ export function parseEntry(input: string): ParsedEntry | { error: string } {
   const note = m[3]?.trim() || undefined;
   if (m[2] === undefined) {
     if (spec.kind === "freshness") return { dim, value: null, note };
-    return { error: `${dim} (${spec.name}) needs a value${spec.scale === "signed" ? " -3..-1 or +1..+3, e.g. ${dim}-2" : ` 1-5, e.g. ${dim}4`}` };
+    return { error: `${dim} (${spec.name}) needs a value -3..-1 or +1..+3, e.g. ${dim}-2` };
   }
   const raw = parseInt(m[2], 10);
-  if (spec.scale === "signed") {
-    // Zero is refused by the protocol — a directed choice, never a midpoint (mood_tracking.md).
-    if (raw === 0) return { error: `${dim} (${spec.name}): 0 ist ausgeschlossen — waehle -3..-1 oder +1..+3` };
-    const value = Math.min(3, Math.max(-3, raw));
-    return { dim, value, ...(value !== raw ? { raw } : {}), note };
-  }
-  // Canonical scale is 1-5; tolerate 0/6-9 by clamping, preserve raw.
-  const value = Math.min(5, Math.max(1, raw));
+  // Zero is refused by the protocol — a directed choice, never a midpoint (mood_tracking.md).
+  if (raw === 0) return { error: `${dim} (${spec.name}): 0 ist ausgeschlossen — waehle -3..-1 oder +1..+3` };
+  const value = Math.min(3, Math.max(-3, raw));
   return { dim, value, ...(value !== raw ? { raw } : {}), note };
 }
 
 /**
- * Parse a whole message, which may carry several entries: "m2 e2 sick", "e4 cf3", "W K".
+ * Parse a whole message, which may carry several entries: "m-2 e-1 sick", "e2 cf1", "W K".
  * A message made only of shorthand tokens is one entry per token. Otherwise the leading run
  * of letter+digit tokens are the entries and the rest is a note shared by all of them; a bare
  * freshness letter mid-message stays note text ("M2 a rough day" is never an affirmation).
@@ -216,7 +214,9 @@ export interface CurrentState {
   windows?: Record<string, { fresh?: number; stale?: number; target?: number }>;
   /** Display labels mirrored from DIMENSIONS so render paths never show bare letters. */
   labels?: Record<string, string>;
-  /** Per-dim rating scale mirrored ("signed" | "classic") so renderers pick the right ramp and buttons. */
+  /** Roster mirror for external renderers: rated dims report "signed", counters "classic". In-tree
+   *  consumers read the roster in this file, not this field — since the 2026-12-02 unification it
+   *  carries no information the roster doesn't. */
   scales?: Record<string, "signed" | "classic">;
 }
 
@@ -274,10 +274,9 @@ export function logEntry(parsed: ParsedEntry, source: string): StateEntry {
   invariant(spec, `dim ${parsed.dim} not in roster`);
   invariant(
     parsed.value === null ||
-      (spec.scale === "signed"
-        ? (parsed.value >= -3 && parsed.value <= -1) || (parsed.value >= 1 && parsed.value <= 3)
-        : parsed.value >= 1 && parsed.value <= 5),
-    `value ${parsed.value} outside the declared scale for ${parsed.dim}`,
+      (parsed.value >= -3 && parsed.value <= -1) ||
+      (parsed.value >= 1 && parsed.value <= 3),
+    `value ${parsed.value} outside the signed scale for ${parsed.dim}`,
   );
   invariant(source.length > 0, "source must be non-empty");
   ensureDir();
@@ -285,6 +284,7 @@ export function logEntry(parsed: ParsedEntry, source: string): StateEntry {
     ts: new Date().toISOString(),
     dim: parsed.dim,
     value: parsed.value,
+    ...(spec.kind === "rating" ? { scale: "signed" as const } : {}), // the journal's scale, stated per entry
     ...(parsed.raw !== undefined ? { raw: parsed.raw } : {}),
     ...(parsed.note ? { note: parsed.note } : {}),
     source,
@@ -310,7 +310,8 @@ export function ageLabel(iso: string, now: Date = new Date()): string {
 }
 
 /** The principal's mood-tracker table (USER/HEALTH/mood-tracker-log.md format), generated from the journal.
- *  Signed dimensions only, newest day last, columns in the protocol's order; a day with no signed entry is absent. */
+ *  The twelve protocol columns only — core dims (H/S/R/F/C/CF) are rated on the same scale but are not
+ *  part of this table. Newest day last, columns in the protocol's order; a day with no entry is absent. */
 const MOOD_COLUMNS: Record<string, string> = {
   E: "Ene", MT: "Mot", UR: "Unr", TP: "Tem", AN: "Ang", FK: "Fok", M: "Glü", AU: "Aus", SE: "Sel", ST: "Sta", SZ: "Soz", PR: "Pro",
 };
@@ -318,7 +319,7 @@ const MOOD_COLUMNS: Record<string, string> = {
 export function moodTableMarkdown(entries: StateEntry[]): string {
   const byDay = new Map<string, Record<string, number>>();
   for (const e of entries) {
-    if (e.value === null || !DIMENSIONS[e.dim]?.scale) continue; // signed dimensions only
+    if (e.value === null || !(e.dim in MOOD_COLUMNS)) continue; // the twelve protocol columns only
     const day = new Date(e.ts).toLocaleDateString("sv"); // local-time ISO date, as the protocol logs it
     const row = byDay.get(day) ?? {};
     row[e.dim] = e.value; // chronological log — last write per day wins
@@ -391,6 +392,74 @@ function humanCurrent(current: CurrentState | null): string {
   return lines.join("\n");
 }
 
+// ── scale migration (one-time, 2026-12-02) ──────────────────────────────────
+
+/** The ratified conversion table: the classic 1–5 journal became the signed scale. Monotone and
+ *  zero-free — old "3 fine" lands on +1, old 5 is +3; nothing maps to the refused 0. */
+export const CLASSIC_TO_SIGNED: Record<number, number> = { 1: -2, 2: -1, 3: 1, 4: 2, 5: 3 };
+
+/** The twelve mood-tracking dimensions are signed from this date on (protocol adoption); their
+ *  earlier entries were recorded on 1–5 and convert too. Core dims (H/S/R/F/C/CF) stayed classic
+ *  until the unification itself, so every core entry converts regardless of date. */
+const SIGNED_PROTOCOL_SINCE = "2026-11-30";
+
+/** The stable definition of "protocol dimension" is the mood-tracker column set. */
+const isProtocolDim = (dim: string) => dim in MOOD_COLUMNS;
+
+export interface ScaleMigrationReport {
+  converted: number;
+  kept: number; // already signed, or outside the classic range — left byte-identical
+  counters: number; // freshness entries carry no rating
+  by_dim: Record<string, number>;
+}
+
+/** Convert stored journal entries to the signed scale in place. Each converted entry is marked
+ *  `scale:"signed"`, and that marker is what makes this idempotent — a converted +1 is textually an
+ *  old 1, so values alone cannot tell the two apart. Untouched lines are rewritten byte-for-byte;
+ *  timestamps never change. current.json is derived: run `rebuild` after migrating. */
+export function migrateScale(): ScaleMigrationReport {
+  const report: ScaleMigrationReport = { converted: 0, kept: 0, counters: 0, by_dim: {} };
+  if (!existsSync(logPath())) return report;
+
+  const lines = readFileSync(logPath(), "utf8").split("\n");
+  const out = lines.map((line) => {
+    if (!line.trim()) return line;
+    let entry: StateEntry;
+    try {
+      entry = JSON.parse(line) as StateEntry;
+    } catch {
+      report.kept++;
+      return line; // unparseable: not ours to rewrite
+    }
+    if (DIMENSIONS[entry.dim]?.kind !== "rating" || entry.value === null) {
+      report.counters++;
+      return line;
+    }
+    if (entry.scale === "signed") {
+      report.kept++;
+      return line;
+    }
+    const legacy = CLASSIC_TO_SIGNED[entry.value];
+    const inScope = isProtocolDim(entry.dim) ? entry.ts.slice(0, 10) < SIGNED_PROTOCOL_SINCE : true;
+    if (legacy === undefined || !inScope) {
+      report.kept++;
+      return line;
+    }
+    const migrated: StateEntry = { ...entry, value: legacy, scale: "signed" };
+    report.converted++;
+    report.by_dim[entry.dim] = (report.by_dim[entry.dim] ?? 0) + 1;
+    return JSON.stringify(migrated);
+  });
+
+  writeFileSync(logPath(), out.join("\n"));
+  const stamp = new Date().toISOString();
+  writeFileSync(
+    join(stateDir(), "scale-migration.json"),
+    JSON.stringify({ stamped: stamp, scale: "-3 -2 -1 +1 +2 +3 (zero refused)", table: CLASSIC_TO_SIGNED, signed_protocol_since: SIGNED_PROTOCOL_SINCE, report }, null, 2) + "\n",
+  );
+  return report;
+}
+
 // ── CLI ──────────────────────────────────────────────────────────────────────
 
 if (import.meta.main) {
@@ -413,7 +482,8 @@ if (import.meta.main) {
         if (spec.kind === "freshness" && entry.value === null) {
           console.log(`${entry.dim} (${spec.name}) reset`);
         } else {
-          console.log(`${entry.dim}${entry.value} logged (${spec.name})`);
+          const shown = entry.value !== null && entry.value > 0 ? `+${entry.value}` : `${entry.value}`; // signed echo: a bare number reads as the retired scale
+          console.log(`${entry.dim}${shown} logged (${spec.name})`);
         }
       }
       break;
@@ -450,8 +520,15 @@ if (import.meta.main) {
       console.log(`current.json rebuilt (${Object.keys(readLog().reduce((a, e) => ({ ...a, [e.dim]: 1 }), {})).length} dims)`);
       break;
     }
+    case "migrate-scale": {
+      const report = migrateScale();
+      const perDim = Object.entries(report.by_dim).map(([d, n]) => `${d}:${n}`).join(" ") || "none";
+      console.log(`converted ${report.converted} entries (${perDim}); left as-is ${report.kept}; freshness ${report.counters}`);
+      if (report.converted) console.log("next: `bun State.ts rebuild` re-derives current.json from the migrated log");
+      break;
+    }
     default:
-      console.log("usage: State.ts log <entry> [--source s] | reset W|K | current [--json] | statusline | mood-md | rebuild");
+      console.log("usage: State.ts log <entry> [--source s] | reset W|K | current [--json] | statusline | mood-md | rebuild | migrate-scale");
       process.exit(cmd ? 1 : 0);
   }
 }

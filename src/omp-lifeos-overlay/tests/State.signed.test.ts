@@ -1,10 +1,12 @@
-// Overlay behavior suite for the signed mood-tracking roster in LIFEOS/TOOLS/State.ts (P10, 2026-11-30):
-// the principal's -3..+3 protocol (zero refused), parser and multi-entry grammar safety, journal round-trip,
-// scale mirroring into current.json, and the mood-tracker table generator. Hermetic: a temp LIFEOS_STATE_DIR only.
+// Overlay behavior suite for the rating scale in LIFEOS/TOOLS/State.ts — the signed mood-tracking roster (P10,
+// 2026-11-30) and its unification to one scale on 2026-12-02 (-3 -2 -1 +1 +2 +3, zero refused; the classic
+// 1–5 journal retired). Covers parser and multi-entry grammar safety, the single scale on every rating dimension,
+// journal round-trip with a per-entry scale marker, the mood-tracker table generator, and migrateScale's
+// conversion + idempotency. Hermetic: a temp LIFEOS_STATE_DIR only.
 // Run from the mypai root:  bun test src/omp-lifeos-overlay/tests/State.signed.test.ts   (make overlay-test)
 
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { homedir, tmpdir } from "os";
 import { join } from "path";
 
@@ -14,20 +16,18 @@ const lifeos = process.env.LIFEOS_DIR || join(homedir(), ".claude", "LIFEOS");
 const STATE = mkdtempSync(join(tmpdir(), "lifeos-state-overlay-test-"));
 process.env.LIFEOS_STATE_DIR = STATE; // State.ts resolves stateDir() per call — this isolates the journal.
 
-const { DIMENSIONS, deriveCurrent, logEntry, moodTableMarkdown, parseEntries, parseEntry, readLog } =
+const { CLASSIC_TO_SIGNED, DIMENSIONS, deriveCurrent, logEntry, migrateScale, moodTableMarkdown, parseEntries, parseEntry, readLog } =
   await import(join(lifeos, "TOOLS", "State.ts"));
 
 const SIGNED_PROTOCOL = ["E", "MT", "UR", "TP", "AN", "FK", "M", "AU", "SE", "ST", "SZ", "PR"];
+const CORE = ["H", "S", "R", "F", "C", "CF"];
 
 describe("roster", () => {
-  test("the twelve mood-tracking dimensions are present and signed", () => {
-    for (const d of SIGNED_PROTOCOL) {
-      expect(DIMENSIONS[d]?.kind).toBe("rating");
-      expect(DIMENSIONS[d]?.scale).toBe("signed");
-    }
+  test("the twelve mood-tracking dimensions are present and rated", () => {
+    for (const d of SIGNED_PROTOCOL) expect(DIMENSIONS[d]?.kind).toBe("rating");
   });
-  test("classic dimensions keep their scale (absent = classic); counters stay counters", () => {
-    for (const d of ["H", "S", "R", "F", "C", "CF"]) expect(DIMENSIONS[d]?.scale).toBeUndefined();
+  test("one scale: every rating dimension declares signed; counters stay counters", () => {
+    for (const d of [...SIGNED_PROTOCOL, ...CORE]) expect(DIMENSIONS[d]?.scale).toBe("signed");
     for (const d of ["W", "K", "A"]) expect(DIMENSIONS[d]?.kind).toBe("freshness");
   });
 });
@@ -41,22 +41,23 @@ describe("parseEntry", () => {
   test("signed entry with a note keeps the note out of the value", () => {
     expect(parseEntry("E -1 tired after the night")).toEqual({ dim: "E", value: -1, note: "tired after the night" });
   });
-  test("zero is refused on signed dimensions (protocol: a directed choice)", () => {
-    const r = parseEntry("FK0");
-    expect("error" in r && r.error).toContain("ausgeschlossen");
+  test("zero is refused on every rating dimension (protocol: a directed choice)", () => {
+    for (const d of ["FK", "H", "S"]) {
+      const r = parseEntry(`${d}0`);
+      expect("error" in r && r.error).toContain("ausgeschlossen");
+    }
   });
-  test("signed values clamp beyond ±3 and preserve raw", () => {
+  test("values clamp beyond ±3 and preserve raw — on core dims too (the retired scale's 4/5 land on +3)", () => {
     expect(parseEntry("PR9")).toEqual({ dim: "PR", value: 3, raw: 9 });
     expect(parseEntry("UR-5")).toEqual({ dim: "UR", value: -3, raw: -5 });
+    expect(parseEntry("CF4")).toEqual({ dim: "CF", value: 3, raw: 4 });
   });
-  test("classic scale is unchanged: parse and clamp-to-1..5 with raw preserved", () => {
-    expect(parseEntry("CF4")).toEqual({ dim: "CF", value: 4 });
-    expect(parseEntry("H0")).toEqual({ dim: "H", value: 1, raw: 0 });
-  });
-  test("bare freshness letters stay resets; bare signed ratings are refused with the scale in the hint", () => {
+  test("bare freshness letters stay resets; bare ratings are refused with the scale in the hint", () => {
     expect(parseEntry("W")).toEqual({ dim: "W", value: null });
-    const r = parseEntry("MT");
-    expect("error" in r && r.error).toContain("-3..-1 or +1..+3");
+    for (const d of ["MT", "H"]) {
+      const r = parseEntry(d);
+      expect("error" in r && r.error).toContain("-3..-1 or +1..+3");
+    }
   });
 });
 
@@ -69,36 +70,42 @@ describe("parseEntries (multi-entry messages)", () => {
     ]);
   });
   test("note words never become dimensions (SZ/PR word safety)", () => {
-    const r = parseEntries("H2 so produktiv");
+    const r = parseEntries("H+2 so produktiv");
     expect(r).toEqual([{ dim: "H", value: 2, note: "so produktiv" }]);
   });
 });
 
 describe("journal round-trip", () => {
-  test("a signed entry lands in the log; the derived snapshot mirrors scales per dimension", () => {
+  test("a signed entry lands in the log carrying its scale; the derived snapshot mirrors it", () => {
     const e = logEntry(parseEntry("MT-2") as never, "manual");
     expect(e.value).toBe(-2);
+    expect(e.scale).toBe("signed"); // every stored rating states the scale it was written on
     const entries = readLog();
     expect(entries.some((x) => x.dim === "MT" && x.value === -2)).toBe(true);
     const cur = deriveCurrent(entries);
     expect(cur.scales?.MT).toBe("signed");
-    expect(cur.scales?.CF).toBe("classic");
     expect(cur.dims.MT?.value).toBe(-2);
   });
-  test("logEntry refuses out-of-scale values (0 on signed, 6 on classic)", () => {
+  test("a freshness reset carries no scale and no value", () => {
+    const e = logEntry(parseEntry("W") as never, "manual");
+    expect(e.value).toBeNull();
+    expect(e.scale).toBeUndefined();
+  });
+  test("logEntry refuses out-of-scale values on any dimension (0 refused, ±4+ clamped upstream)", () => {
     expect(() => logEntry({ dim: "M", value: 0 }, "manual")).toThrow();
     expect(() => logEntry({ dim: "H", value: 6 }, "manual")).toThrow();
+    expect(() => logEntry({ dim: "H", value: -4 }, "manual")).toThrow();
   });
 });
 
 describe("moodTableMarkdown (the principal's table format)", () => {
   const day = (d: string, t: string) => `2026-11-${d}T${t}:00:00.000Z`;
-  test("groups by local date in order, protocol column layout, signed formatting; classic excluded", () => {
+  test("groups by local date in order, protocol column layout, signed formatting; core dims excluded", () => {
     const md = moodTableMarkdown([
       { ts: day("02", "18"), dim: "E", value: -1, source: "manual" },
       { ts: day("01", "19"), dim: "M", value: 3, source: "manual" },
       { ts: day("01", "20"), dim: "PR", value: -2, source: "manual" },
-      { ts: day("01", "21"), dim: "H", value: 4, source: "manual" }, // classic — must not appear
+      { ts: day("01", "21"), dim: "H", value: 4, source: "manual" }, // same scale, not a protocol column
     ]);
     const lines = md.split("\n");
     expect(lines[0].split("|").map((c) => c.trim())).toEqual([
@@ -109,7 +116,69 @@ describe("moodTableMarkdown (the principal's table format)", () => {
       "", "2026-11-01", "", "", "", "", "", "", "+3", "", "", "", "", "-2", "",
     ]);
     expect(lines[3]).toContain("-1");
-    expect(md).not.toContain("| 4 |"); // the classic H value never enters the table
+    expect(md).not.toContain("| 4 |"); // the core H value never enters the table
+  });
+});
+
+describe("migrateScale (the retired 1–5 journal)", () => {
+  const LOG = join(STATE, "log.jsonl");
+  const line = (o: Record<string, unknown>) => JSON.stringify(o);
+  const legacy = [
+    line({ ts: "2026-10-05T20:00:00.000Z", dim: "H", value: 3, note: "fine", source: "manual" }), // core → +1
+    line({ ts: "2026-10-06T20:00:00.000Z", dim: "S", value: 5, source: "import" }), // core → +3
+    line({ ts: "2026-11-25T21:00:00.000Z", dim: "E", value: 3, source: "manual" }), // protocol before adoption → +1
+    line({ ts: "2026-11-30T21:00:00.000Z", dim: "M", value: -2, scale: "signed", source: "interview" }), // already signed
+    line({ ts: "2026-12-01T21:00:00.000Z", dim: "PR", value: 2, source: "manual" }), // protocol after adoption: left alone
+    line({ ts: "2026-12-01T21:30:00.000Z", dim: "W", value: null, source: "manual" }), // freshness
+  ];
+
+  test("converts the ratified table, marks each converted entry, leaves the rest byte-identical", () => {
+    writeFileSync(LOG, legacy.join("\n") + "\n");
+    const report = migrateScale();
+    expect(report.converted).toBe(3);
+    expect(report.by_dim).toEqual({ H: 1, S: 1, E: 1 });
+    expect(report.counters).toBe(1);
+
+    const after = readFileSync(LOG, "utf8").split("\n");
+    expect(JSON.parse(after[0])).toMatchObject({ ts: "2026-10-05T20:00:00.000Z", dim: "H", value: 1, scale: "signed", note: "fine" });
+    expect(JSON.parse(after[1]).value).toBe(3);
+    expect(JSON.parse(after[2])).toMatchObject({ dim: "E", value: 1, scale: "signed" });
+    expect(after[3]).toBe(legacy[3]); // untouched lines are byte-for-byte the same, timestamps included
+    expect(after[4]).toBe(legacy[4]);
+    expect(after[5]).toBe(legacy[5]);
+
+    const migrated = readLog().filter((e) => e.value !== null);
+    for (const e of migrated) {
+      // every stored rating, converted or left alone, sits inside the signed domain — never 0, never beyond ±3
+      expect((e.value >= 1 && e.value <= 3) || (e.value >= -3 && e.value <= -1)).toBe(true);
+    }
+    expect(migrated.some((e) => e.value === 0)).toBe(false);
+    expect(existsSync(join(STATE, "scale-migration.json"))).toBe(true);
+  });
+
+  test("idempotent: a second run converts nothing and leaves the file unchanged (the marker is what makes it safe)", () => {
+    const first = readFileSync(LOG, "utf8");
+    const second = migrateScale();
+    expect(second.converted).toBe(0);
+    expect(readFileSync(LOG, "utf8")).toBe(first);
+    expect(readLog().filter((e) => e.scale === "signed").length).toBeGreaterThanOrEqual(4);
+  });
+
+  test("the table is monotone and zero-free", () => {
+    const mapped = [1, 2, 3, 4, 5].map((v) => CLASSIC_TO_SIGNED[v]);
+    expect(mapped).toEqual([-2, -1, 1, 2, 3]);
+    expect(mapped.includes(0)).toBe(false);
+  });
+
+  test("a migrated entry renders in the protocol table with signed formatting", () => {
+    const md = moodTableMarkdown(readLog());
+    expect(md).toContain("+1"); // the old "3 fine" reads as +1, never as a bare 3
+    expect(md).not.toContain("| 5 |");
+  });
+
+  test("an empty journal migrates cleanly", () => {
+    rmSync(LOG, { force: true });
+    expect(migrateScale().converted).toBe(0);
   });
 });
 
