@@ -16,8 +16,8 @@ Switchable privacy boundary:
   * Shows metadata for all harnesses (including live `lifeos` status/PID/uptime),
     never private file contents.
   * By default (`allow_lifeos_delegate=False`), blocks `run_omp` against
-    `~/agent-private` (e.g. `~/agent-private/lifeos`), allowing only coding
-    workspaces under `~/agent-shared/code` (or configured allowlist).
+    `~/agent-private` (e.g. `~/agent-private/lifeos`), allowing only shared
+    workspaces under `~/agent-shared` (or configured allowlist).
   * Flip on via `--allow-lifeos-delegate`, `HARNESS_ALLOW_LIFEOS_DELEGATE=1`, or
     `~/.config/mypai/harness-mcp.yml` (`allow_lifeos_delegate: true`).
 """
@@ -102,7 +102,7 @@ class HarnessPolicy:
         if isinstance(raw_allowed, list) and raw_allowed:
             allowed_cwds = tuple(Path(str(p)).expanduser().resolve() for p in raw_allowed)
         else:
-            allowed_cwds = ((home / "agent-shared" / "code").resolve(),)
+            allowed_cwds = ((home / "agent-shared").resolve(),)
 
         return cls(
             scope=scope,
@@ -445,12 +445,19 @@ def create_server(
             raise ToolError("omp executable not found on PATH")
 
         sid = session_id.strip() or str(uuid.uuid4())
+        # Never expose harness-mcp to delegated omp children (prevents recursive delegation).
+        child_mcp = (
+            "local-media-mcp,lifeos-mcp"
+            if (policy.scope == "local" or policy.allow_lifeos_delegate)
+            else "local-media-mcp"
+        )
         cmd = [
             omp_bin,
             "-p",
             "--no-session",
             "--no-title",
             "--mode=json",
+            f"--only-mcp={child_mcp}",
             f"--session-id={sid}",
             "--cwd",
             str(target_cwd),

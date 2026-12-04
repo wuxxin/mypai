@@ -14,9 +14,10 @@ from mypai.mcp.harness import HarnessPolicy, _parse_omp_json_stdout, create_serv
 def test_sanitized_policy_blocks_agent_private_by_default(tmp_path: Path) -> None:
     home = tmp_path / "home"
     code_dir = home / "agent-shared" / "code" / "mypai"
+    research_dir = home / "agent-shared" / "research"
     lifeos_dir = home / "agent-private" / "lifeos"
     other_dir = home / "other"
-    for d in (code_dir, lifeos_dir, other_dir):
+    for d in (code_dir, research_dir, lifeos_dir, other_dir):
         d.mkdir(parents=True)
 
     policy = HarnessPolicy.load(
@@ -28,6 +29,7 @@ def test_sanitized_policy_blocks_agent_private_by_default(tmp_path: Path) -> Non
     )
     assert policy.allow_lifeos_delegate is False
     assert policy.check_omp_cwd(str(code_dir)) == code_dir.resolve()
+    assert policy.check_omp_cwd(str(research_dir)) == research_dir.resolve()
 
     with pytest.raises(ToolError, match="allow_lifeos_delegate"):
         policy.check_omp_cwd(str(lifeos_dir))
