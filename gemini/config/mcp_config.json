@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "local-media-mcp": {
+      "command": "/home/wuxxin/.local/bin/local-media-mcp",
+      "args": []
+    },
+    "lifeos-mcp": {
+      "command": "/home/wuxxin/.local/bin/lifeos-mcp",
+      "args": [
+        "--scope=sanitized"
+      ]
+    }
+  }
+}

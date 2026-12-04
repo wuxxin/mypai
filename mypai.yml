@@ -62,20 +62,30 @@ profiles:
 hooks:
   run_uninstall_before_install: true
   uninstall:
-    - 'rm -f "$HOME/.local/bin/"{arbor,coordinator,executor,openadapt,review-research,run-research,membank-ctl,claude,ephemeral-omp,lifeos,ephemeral-lifeos,lifeos-workflows-tick}'
+    - 'rm -f "$HOME/.local/bin/"{arbor,coordinator,executor,openadapt,review-research,run-research,membank-ctl,claude,ephemeral-omp,lifeos,ephemeral-lifeos,lifeos-workflows-tick,local-media-mcp,lifeos-mcp}'
     - 'rm -rf "$OMP_PYTHON_VENV"'
   install:
-    - 'mkdir -p "$HOME/.local/bin" "$HOME/.omp/agent"'
+    - 'mkdir -p "$HOME/.local/bin" "$HOME/.omp/agent" "$HOME/.gemini/config" "$HOME/.gemini/antigravity" "$HOME/.paseo" "$HOME/agent-private/lifeos/.omp"'
     - '[ ! -L "$HOME/.claude" ] && [ ! -e "$HOME/.claude" ] && ln -sfn .omp "$HOME/.claude" || true'
-    - 'for f in config.yml keybindings.yml mcp.json models.yml lsp.json LIFEOS_OMP_APPEND_SYSTEM.md; do src="${LAUNCHER_INSTALL_SOURCE:-.}/omp/agent/$f"; dst="$HOME/.omp/agent/$f"; if [ -f "$src" ]; then [ -f "$dst" ] && mv -f "$dst" "$dst.bak"; cp -f "$src" "$dst"; fi; done'
-    - 'for d in agents commands extensions prompts skills rules plugins; do src="${LAUNCHER_INSTALL_SOURCE:-.}/omp/agent/$d"; dst="$HOME/.omp/agent/$d"; if [ -d "$src" ]; then mkdir -p "$dst"; cp -rf "$src/." "$dst/"; fi; done'
+    - '[ -e "$HOME/.claude/.env" ] || printf "# no keys on disk: secrets via kpxc (mypai.yml general.secrets), inference/TTS local\n" > "$HOME/.claude/.env"'
+    - 'if [ -f "${LAUNCHER_INSTALL_SOURCE:-.}/.zshrc" ]; then [ -f "$HOME/.zshrc" ] && mv -f "$HOME/.zshrc" "$HOME/.zshrc.bak"; cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/.zshrc" "$HOME/.zshrc"; fi'
+    - 'for f in "${LAUNCHER_INSTALL_SOURCE:-.}/omp/agent/"*; do [ -f "$f" ] && [ ! -L "$f" ] || continue; dst="$HOME/.omp/agent/$(basename "$f")"; [ -f "$dst" ] && mv -f "$dst" "$dst.bak"; cp -f "$f" "$dst"; done'
+    - 'for d in agents commands extensions memorybanks prompts rules; do src="${LAUNCHER_INSTALL_SOURCE:-.}/omp/agent/$d"; dst="$HOME/.omp/agent/$d"; if [ -d "$src" ]; then mkdir -p "$dst"; cp -rf "$src/." "$dst/"; rm -f "$dst/.gitkeep"; fi; done'
+    - 'for f in "${LAUNCHER_INSTALL_SOURCE:-.}/gemini/"*; do [ -f "$f" ] && [ ! -L "$f" ] || continue; dst="$HOME/.gemini/$(basename "$f")"; [ -f "$dst" ] && mv -f "$dst" "$dst.bak"; cp -f "$f" "$dst"; done'
+    - 'for f in "${LAUNCHER_INSTALL_SOURCE:-.}/gemini/config/"*; do [ -f "$f" ] && [ ! -L "$f" ] || continue; dst="$HOME/.gemini/config/$(basename "$f")"; [ -f "$dst" ] && mv -f "$dst" "$dst.bak"; cp -f "$f" "$dst"; done'
+    - 'for d in skills plugins; do src="${LAUNCHER_INSTALL_SOURCE:-.}/$d"; if [ -d "$src" ]; then for base in "$HOME/.omp/agent" "$HOME/.gemini/config"; do mkdir -p "$base/$d"; cp -rf "$src/." "$base/$d/"; done; fi; done'
+    - 'for d in skills plugins; do src="${LAUNCHER_INSTALL_SOURCE:-.}/omp/agent/$d"; dst="$HOME/.omp/agent/$d"; if [ -d "$src" ]; then mkdir -p "$dst"; cp -rf "$src/." "$dst/"; rm -f "$dst/.gitkeep"; fi; done'
+    - 'for d in skills plugins; do src="${LAUNCHER_INSTALL_SOURCE:-.}/gemini/config/$d"; dst="$HOME/.gemini/config/$d"; if [ -d "$src" ]; then mkdir -p "$dst"; cp -rf "$src/." "$dst/"; rm -f "$dst/.gitkeep"; fi; done'
+    - 'ln -sfn "$HOME/.gemini/config/mcp_config.json" "$HOME/.gemini/antigravity/mcp_config.json"'
+    - 'if [ -f "${LAUNCHER_INSTALL_SOURCE:-.}/paseo/config.json" ]; then [ -f "$HOME/.paseo/config.json" ] && mv -f "$HOME/.paseo/config.json" "$HOME/.paseo/config.json.bak"; cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/paseo/config.json" "$HOME/.paseo/config.json"; fi'
+    - 'for f in "${LAUNCHER_INSTALL_SOURCE:-.}/lifeos/omp/"*; do [ -f "$f" ] && [ ! -L "$f" ] || continue; dst="$HOME/agent-private/lifeos/.omp/$(basename "$f")"; [ -f "$dst" ] && mv -f "$dst" "$dst.bak"; cp -f "$f" "$dst"; done'
     - '[ -f "$HOME/.omp/agent/agents/orchestrator.md" ] && ln -sfn agents/orchestrator.md "$HOME/.omp/agent/APPEND_SYSTEM.md" || true'
     - 'uv venv --no-managed-python --system-site-packages "$OMP_PYTHON_VENV"'
     - 'uv pip install --python "$OMP_PYTHON_VENV/bin/python" /usr/share/oh-my-pi/python/omp-rpc/dist/*.whl 2>/dev/null || true'
     - 'uv pip install --python "$OMP_PYTHON_VENV/bin/python" "openadapt[browser,capture]" "arbor-agent[mcp]"'
     - 'cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/membank-ctl" "$HOME/.local/bin/membank-ctl" && chmod +x "$HOME/.local/bin/membank-ctl"'
     - 'cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/claude-shim.py" "$HOME/.local/bin/claude" && chmod +x "$HOME/.local/bin/claude"'
-    - 'for s in lifeos ephemeral-omp ephemeral-lifeos; do cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/$s" "$HOME/.local/bin/$s" && chmod +x "$HOME/.local/bin/$s"; done'
+    - 'for s in lifeos ephemeral-omp ephemeral-lifeos local-media-mcp lifeos-mcp; do cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/$s" "$HOME/.local/bin/$s" && chmod +x "$HOME/.local/bin/$s"; done'
     - 'cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/lifeos-workflows-tick.ts" "$HOME/.local/bin/lifeos-workflows-tick" && chmod +x "$HOME/.local/bin/lifeos-workflows-tick"'
     - 'if [ -f "$HOME/.claude/package.json" ]; then cd "$HOME/.claude" && bun install; fi'
 
@@ -88,7 +98,12 @@ service:
   mounts: {}
   env: {}
   secrets: {}
-  sidecars: []
+  sidecars:
+    - name: paseo
+      cmd: $HOME/.local/share/pnpm/bin/paseo
+      args: ["daemon", "run", "--home", "$HOME/.paseo"]
+      env: {}
+      secrets: {}
 
 isolated_helper:
   enabled: false
@@ -105,6 +120,7 @@ isolated_helper:
 wrapper:
   - omp
   - agy
+  - paseo
   - lifeos
   - ephemeral-omp
   - ephemeral-lifeos

@@ -1,0 +1,21 @@
+{
+  "$schema": "https://raw.githubusercontent.com/can1357/oh-my-pi/main/packages/coding-agent/src/config/mcp-schema.json",
+  "mcpServers": {
+    "local-media-mcp": {
+      "type": "stdio",
+      "command": "local-media-mcp",
+      "args": []
+    },
+    "lifeos-mcp": {
+      "type": "stdio",
+      "command": "lifeos-mcp",
+      "args": [
+        "--scope=local"
+      ]
+    },
+    "paseo": {
+      "type": "http",
+      "url": "http://127.0.0.1:6767/mcp/agents"
+    }
+  }
+}
