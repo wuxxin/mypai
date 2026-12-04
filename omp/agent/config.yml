@@ -30,7 +30,7 @@ modelRoles:
   widget: llama.cpp/qwen3.8-flash-next:low
 
   image: llama.cpp/z-image-turbo
-  speech: llama.cpp/llama.cpp/kokoro
+  speech: llama.cpp/kokoro
   dictation: llama.cpp/whisper-1
 
 retry:
@@ -290,3 +290,5 @@ mcp:
   idleStopMinutes: 15
 disabledExtensions:
   []
+dev:
+  autoqaConsent: denied
