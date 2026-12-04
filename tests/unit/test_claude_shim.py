@@ -140,11 +140,21 @@ def test_parse_args_unknown_flag_heuristic() -> None:
 
 
 def test_model_and_effort_precedence() -> None:
-    assert shim.resolve_model({}) == "llama.cpp/qwen3.8-flash-next"
+    assert shim.resolve_model("", {}) == "llama.cpp/qwen3.8-flash-next"
     assert (
-        shim.resolve_model({"LIFEOS_TOOLS_MODEL_NAME": "llama.cpp/qwen3.6-35B-A3B"})
+        shim.resolve_model("", {"LIFEOS_TOOLS_MODEL_NAME": "llama.cpp/qwen3.6-35B-A3B"})
         == "llama.cpp/qwen3.6-35B-A3B"
     )
+    # Explicit local provider overrides env/default; cloud providers and bare tiers do not
+    assert (
+        shim.resolve_model(
+            "llama.cpp/qwen3.6-35B-A3B",
+            {"LIFEOS_TOOLS_MODEL_NAME": "llama.cpp/qwen3.8-flash-next"},
+        )
+        == "llama.cpp/qwen3.6-35B-A3B"
+    )
+    assert shim.resolve_model("anthropic/claude-opus-4", {}) == "llama.cpp/qwen3.8-flash-next"
+    assert shim.resolve_model("opus", {}) == "llama.cpp/qwen3.8-flash-next"
 
     assert shim.resolve_effort("", {}) == "medium"
     assert shim.resolve_effort("min", {}) == "low"
@@ -546,15 +556,29 @@ def test_bridge_gate_units(tmp_path: Path) -> None:
     # Gate off by default; only truthy spellings opt in.
     assert shim.resolve_bridge_extension({}) is None
     for value in ("0", "", "false", "off"):
-        assert shim.resolve_bridge_extension({"LIFEOS_BRIDGE": value, "LIFEOS_BRIDGE_EXTENSION": str(ext)}) is None
+        assert (
+            shim.resolve_bridge_extension(
+                {"LIFEOS_BRIDGE": value, "LIFEOS_BRIDGE_EXTENSION": str(ext)}
+            )
+            is None
+        )
 
     # Opted in: the explicit path wins.
-    assert shim.resolve_bridge_extension({"LIFEOS_BRIDGE": "1", "LIFEOS_BRIDGE_EXTENSION": str(ext)}) == str(ext)
-    assert shim.resolve_bridge_extension({"LIFEOS_BRIDGE": "TRUE", "LIFEOS_BRIDGE_EXTENSION": str(ext)}) == str(ext)
+    assert shim.resolve_bridge_extension(
+        {"LIFEOS_BRIDGE": "1", "LIFEOS_BRIDGE_EXTENSION": str(ext)}
+    ) == str(ext)
+    assert shim.resolve_bridge_extension(
+        {"LIFEOS_BRIDGE": "TRUE", "LIFEOS_BRIDGE_EXTENSION": str(ext)}
+    ) == str(ext)
 
     # A missing bridge degrades to isolated, never to a failed inference call.
     missing = tmp_path / "absent.ts"
-    assert shim.resolve_bridge_extension({"LIFEOS_BRIDGE": "yes", "LIFEOS_BRIDGE_EXTENSION": str(missing)}) is None
+    assert (
+        shim.resolve_bridge_extension(
+            {"LIFEOS_BRIDGE": "yes", "LIFEOS_BRIDGE_EXTENSION": str(missing)}
+        )
+        is None
+    )
 
     # The gate is never inherited: an inference hook spawns `claude` again, and an inherited
     # gate loads the bridge in every nested child (measured 85 SessionStart + 72 Stop
@@ -574,7 +598,9 @@ def test_build_omp_command_appends_bridge_flag() -> None:
     base = shim.build_omp_command("omp", "llama.cpp/x", "high", [], [], [])
     assert "-e" not in base
 
-    gated = shim.build_omp_command("omp", "llama.cpp/x", "high", [], [], [], "/ext/OmpHooksBridge.ts")
+    gated = shim.build_omp_command(
+        "omp", "llama.cpp/x", "high", [], [], [], "/ext/OmpHooksBridge.ts"
+    )
     idx = gated.index("-e")
     assert gated[idx + 1] == "/ext/OmpHooksBridge.ts"
     # Isolation is untouched: the opt-in adds one extension, not discovery.

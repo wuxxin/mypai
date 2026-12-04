@@ -323,7 +323,9 @@ def parse_args(argv: list[str], *, stdin_is_tty: bool = True) -> CliConfig:
     return config
 
 
-def resolve_model(cli_model: str = "", environ: dict[str, str] | os._Environ[str] | None = None) -> str:
+def resolve_model(
+    cli_model: str = "", environ: dict[str, str] | os._Environ[str] | None = None
+) -> str:
     """The model this run answers on.
 
     Order: an explicit LOCAL provider id from --model (a caller that deliberately pinned one —
