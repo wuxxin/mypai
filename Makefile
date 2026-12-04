@@ -10,9 +10,9 @@ VENV_BIN = $(VENV)/bin
 PYTHON = $(if $(wildcard $(VENV_BIN)/python),$(VENV_BIN)/python,python3)
 PYTEST = $(if $(wildcard $(VENV_BIN)/pytest),$(VENV_BIN)/pytest,pytest)
 RUFF = $(if $(wildcard $(VENV_BIN)/ruff),$(VENV_BIN)/ruff,ruff)
-MYPY = $(if $(wildcard $(VENV_BIN)/mypy),$(VENV_BIN)/mypy,mypy)
+TY = $(if $(wildcard $(VENV_BIN)/ty),$(VENV_BIN)/ty,ty)
 
-.PHONY: help buildenv test bridge-test overlay-test bridge-smoke lint format docs docs-online-build docs-serve docs-clean clean cleanenv all
+.PHONY: help buildenv test bridge-test overlay-test bridge-smoke lint format typecheck docs docs-online-build docs-serve docs-clean clean cleanenv all
 
 ## Help & Target Reconstruction
 help: ## Show this help message and reconstruct all primary targets
@@ -33,7 +33,7 @@ help: ## Show this help message and reconstruct all primary targets
 ## Environment Provisioning
 buildenv: ## Provision local virtual environment with uv and install test and docs dependencies
 	@echo "==> Creating virtual environment in $(VENV)..."
-	@if [ ! -d "$(VENV)" ]; then uv venv $(VENV); fi
+	@if [ ! -d "$(VENV)" ]; then uv venv --system-site-packages $(VENV); fi
 	@echo "==> Installing test and docs dependencies..."
 	@uv pip install --python $(VENV_BIN)/python -e ".[test,docs]"
 	@echo "==> Environment ready: $(VENV_BIN)/python"
@@ -68,15 +68,19 @@ bridge-smoke: ## Probe the live LifeOS hooks bridge end-to-end via its audit log
 ## Linting & Formatting Targets
 lint: ## Run ruff linter and format checking across codebase
 	@echo "==> Running ruff code quality checks..."
-	@$(RUFF) check bin/
+	@$(RUFF) check bin/ src/mypai/ tests/
 	@echo "==> Running ruff format verification..."
-	@$(RUFF) format --check bin/
+	@$(RUFF) format --check bin/ src/mypai/ tests/
 
 format: ## Automatically fix and format all Python code
 	@echo "==> Auto-fixing linter findings with ruff..."
-	@$(RUFF) check --fix bin/
+	@$(RUFF) check --fix bin/ src/mypai/ tests/
 	@echo "==> Formatting code with ruff..."
-	@$(RUFF) format bin/
+	@$(RUFF) format bin/ src/mypai/ tests/
+
+typecheck: ## Run ty type checker across codebase
+	@echo "==> Running ty type checks..."
+	@$(TY) check bin/ src/mypai/ tests/
 
 ## Documentation Targets (MkDocs)
 docs: buildenv ## Build docs for local file:// browsing
@@ -98,7 +102,7 @@ docs-clean: ## Remove generated MkDocs output
 	@rm -rf build/docs build/docs-online
 
 ## Pipeline Target
-all: format lint test bridge-test ## Run complete CI pipeline (format, lint, test, bridge-test)
+all: format lint typecheck test bridge-test ## Run complete CI pipeline (format, lint, typecheck, test, bridge-test)
 	@echo "==> All CI checks and tests passed successfully!"
 
 ## Cleanup Targets
@@ -106,7 +110,7 @@ clean: ## Remove temporary caches, coverage reports, and Python bytecode
 	@echo "==> Cleaning caches, build output, and bytecode (project tree only)..."
 	@find . \( -name .git -o -path ./submodules -o -path ./scratch \) -prune -o \
 	    -type d \( -name __pycache__ -o -name .pytest_cache -o -name .ruff_cache \
-	               -o -name .mypy_cache -o -name '*.egg-info' -o -name build -o -name dist \) \
+	               -o -name '*.egg-info' -o -name build -o -name dist \) \
 	        -exec rm -rf {} + \
 	    -o -type f \( -name '*.py[cod]' -o -name '*$$py.class' \) -print0 2>/dev/null \
 	    | xargs -0 -r rm -f
