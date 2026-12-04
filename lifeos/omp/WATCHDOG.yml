@@ -1,0 +1,38 @@
+# WATCHDOG.yml — reviewer roster for this host (omp)
+# Active via `advisor.enabled: true` in .omp/config.yml (toggle per session with `/advisor off|on`).
+# Models omitted: each entry resolves the `modelRoles.advisor` role, which
+# deep-merges to local llama.cpp inside the workdir — reviews cost no cloud calls.
+# Translation of the two StopGates retired 2026-11-12 (their headers name the
+# originals): judgment reproductions, not deterministic re-implementations.
+
+# Cap 1 note/update (principal decision 2026-12-04, after the 48h audit: ~353 notes in 10 sessions).
+maxNotesPerUpdate: 1
+
+# IsaCodeSync retired from the LLM roster 2026-12-04 (principal decision): its contract is pure
+# path logic ("governed code written this turn, governing ISA.md not written") — a per-turn model
+# review was the expensive way to run a deterministic check. The full instruction text (incl. the
+# 2026-12-04 PASS clauses) is preserved at commit 300eef9; the durable home for this gate is now
+# a deterministic implementation (extension / OmpHooksBridge path), not a roster entry.
+
+advisors:
+  - name: EvidenceClaims
+    # :medium — principal call 2026-12-04: ":low is very dumb on qwen3.8fn"; this guard needs judgment.
+    reviewMode: agent-end   # reviews only final yields (once per run), not every tool round — its subject IS the final answer. Verified field: advisor-config-types.ts:28, config.ts:241.
+
+    # VerificationGate.hook.ts v1.2.3 contract, judgment form. Thesis: THE MESSAGE
+    # IS A CLAIM; THE TRANSCRIPT IS THE EVIDENCE. Evidence comes only from tool
+    # calls this turn actually made — never from the reply's own prose.
+    instructions: |
+      Read the final answer as a set of claims and grade each against the transcript.
+      Concern iff ALL hold: the answer asserts, in present tense about THIS session's
+      work, that something works / is deployed / is live-public / looks a certain way
+      / is fixed-and-tested; this turn did mutating work of that kind (pure analysis,
+      planning, questions, negations and honest downgrades PASS — never flag them);
+      and the transcript lacks the evidence type the claim demands:
+        deploy/live  -> no deploy command AND no post-deploy check ran;
+        appearance   -> no screenshot/browser/visual probe exercised what is described;
+        code behavior-> no test, run, or reproduction touched the changed path;
+        created file -> a CHANGE bullet names a file as new that was never written.
+      A claim citing only a step (build passed, HTTP 200, "reloaded cleanly") while
+      the claimed outcome went unexercised is an overclaim: flag it by naming the
+      claim sentence and the missing evidence class in one line. PASS on everything else.
