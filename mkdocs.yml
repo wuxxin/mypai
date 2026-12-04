@@ -24,7 +24,6 @@ markdown_extensions:
 
 nav:
   - Overview: index.md
-  - Operational Guide: USAGE.md
   - Host Topology & Ports: HOST_TOPOLOGY.md
   - LifeOS on OMP Architecture: LIFEOS_OMP_ARCHITECTURE.md
   - LifeOS Upgrade Runbook: LIFEOS_UPGRADE_RUNBOOK.md

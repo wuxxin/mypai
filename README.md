@@ -3,20 +3,23 @@
 - **LifeOS** — Intent engineering platform and DA (Digital Assistant) system that articulates done, hill-climbs from current state to ideal state, and verifies claims via tool evidence.
 - **Oh-My-Pi (`omp`)** — High-performance agent execution harness with native tool orchestration, subagents, and extensibility.
 - **Local inference service wrappers** `submodules/agents-shared` (local-router, chat, embeddings, reranking, STT, TTS, image generation) and `sandbox-ctl` environment isolation.
-- **Arch Linux PKGBUILDs** for customized local inference and agents `submodules/aur-packages` binaries
+- **Arch Linux PKGBUILDs** for customized local inference and agents `submodules/aur-packages` binaries.
 
 ---
 
 ## Core System Components
 
-- **Local Inference & Sandboxing (`submodules/agents-shared/`)**:
-    - `local-router` on port `:21080` (OpenAI-compatible unified router for chat, embedding, rerank, vision, stt, tts, imagegen).
-    - Python `sandbox-ctl` (`submodules/agents-shared/scripts/sandbox-ctl`) with declarative [`mypai.yml`](mypai.yml) (`profiles`, `wrapper`, `desktop`, `isolated_helper`, `SANDBOX_CAPS`, and in-memory KeePassXC secret injection) unifying **`omp`**, **`agy`**, **`antigravity`**, **`lifeos`**, and **`ephemeral-*`** in one `mypai` sandbox.
-- **Agent Harness (`omp/agent/`)**:
-    - Base configuration (`config.yml`, `models.yml`, `lsp.json`).
+- **Local Inference (`submodules/agents-shared/`)**:
+    - `local-router` on port `:21080` (OpenAI-compatible unified router for chat, embedding, rerank, vision, STT, TTS, imagegen).
+- **Sandboxing (`submodules/agents-shared/`)**:
+    - Python `sandbox-ctl` (`submodules/agents-shared/scripts/sandbox-ctl`) with declarative [`mypai.yml`](mypai.yml) (`profiles`, `wrapper`, `desktop`, `isolated_helper`, `SANDBOX_CAPS`, and in-memory **KeePassXC secret injection**) unifying **`omp`**, **`agy`**, **`antigravity`**, **`paseo`**, **`lifeos`**, and **`ephemeral-*`** in one `mypai` sandbox.
+- **Agent Harnesses (`omp/agent/`, `gemini/`, `skills/`, `plugins/`)**:
+    - Base `omp` configuration (`config.yml`, `models.yml`, `lsp.json`, `mcp.json`) and Antigravity/Gemini configuration (`gemini/config/`).
     - Specialist agent roster (`agents/orchestrator.md`, `scout.md`, `debugger.md`, `reviewer.md`, `security-reviewer.md`, `task.md`, `writer.md`, `patcher.md`, `librarian.md`, `designer.md`).
-    - Engineering skills (`systematic-debugging`, `review-work`, `lilac`, `archlinux-pkgbuild`, `system-prompts`), MCP-backed tool-command skills (`arbor` code-graph intelligence, `openadapt` browser verification), the `german` language-style skill, and plugin bundles (`diagram-design-plugin`, `modern-web-guidance-plugin`).
+    - Shared engineering skills (`skills/`) and plugin bundles (`plugins/`) rolled out to both `omp` and `gemini`, with per-harness overrides in `omp/agent/{skills,plugins}` and `gemini/config/{skills,plugins}`.
     - Claude Code hooks bridge extension (`extensions/OmpHooksBridge.ts`).
+- **Shared MCP Spine (`src/mypai/mcp/`, `bin/local-media-mcp`, `bin/lifeos-mcp`)**:
+    - `local-media-mcp` (`:21080` STT, TTS, embeddings, imagegen) and privacy-gated `lifeos-mcp` (`--scope=local` for `omp`, `--scope=sanitized` for cloud `agy`).
 - **LifeOS Integration (`~/.omp/LIFEOS` via `~/.claude` symlink)**:
     - Primary immediate engineering effort: layering LifeOS into OMP (basically working, actively undergoing adjustments).
     - Private data repo of record in `~/agent-private/lifeos` (v8 layout: `USER/` with `MEMORY/` under it, single-file `TELOS.md`; `LIFEOS_CONFIG_DIR` exported by the launcher).
@@ -34,7 +37,7 @@
 - **Hardware**: AMD GPU with ROCm/HIP support (or CUDA / CPU fallback).
 - **Tooling**: `git`, `python3`, `uv` package manager, `bun`, `curl`, GNU `make`.
 
-### 1. Clone Repository & Initialize Submodules
+### Clone Repository & Initialize Submodules
 
 ```bash
 git clone --recursive https://github.com/wuxxin/mypai.git
@@ -43,51 +46,76 @@ cd mypai
 
 + install arch and aur packages, build local packages
 
-### 2. Download Local AI Models
+### Download Local AI Models
 
 ```bash
 ./submodules/agents-shared/scripts/local-download.sh /data/public/machine-learning/models --all
 ```
 
-### 3. Provision Local Inference Services
+### Provision Local Inference Services
 
 ```bash
 ./submodules/agents-shared/assistants/local-inference.sh install --new-config
+
+# Verify unified local router (:21080)
+curl http://localhost:21080/v1/models
 ```
 
-### 4. Provision Unified `mypai` Sandbox & Secrets
+### Provision Unified `mypai` Sandbox, Configure Secrets & Sudo Access
 
 ```bash
 ./submodules/agents-shared/scripts/sandbox-ctl scriptcopy
+./submodules/agents-shared/scripts/sandbox-ctl system sandbox-sudo.rules install
 ./submodules/agents-shared/scripts/sandbox-ctl secret install
 ./submodules/agents-shared/scripts/sandbox-ctl install mypai --new-config-from . --no-start
 ```
-*(If migrating from separate `omp` and `antigravity` sandboxes, follow [`docs/migrate-guide.md`](docs/migrate-guide.md).)*
 
-### 5. Install & Layer LifeOS into OMP
+### Install & Layer LifeOS into OMP
 
-Deploy the LifeOS distribution payload per [`docs/LIFEOS_UPGRADE_RUNBOOK.md`](docs/LIFEOS_UPGRADE_RUNBOOK.md) (staged release tarball → `install/install.sh` bootstrap → `bun Tools/InstallAll.ts --yes ...` overlay → data-home re-link via `LinkUser.ts`/`ScaffoldUser.ts`/`Migrate.ts`). The omp profile + hooks bridge (`OmpHooksBridge.ts`) deploy through the sandboxed install hooks:
-
-```bash
-./submodules/agents-shared/scripts/sandbox-ctl install mypai --new-config-from .   # run from this repo root
-```
-
-Headless bridge verification afterwards: `make bridge-test` / `make bridge-smoke`.
-
-### 6. Launch LifeOS under OMP
-
-```bash
-lifeos        # bin/lifeos: exports OMP_VOICE/LIFEOS_DIR/LIFEOS_CWD/LIFEOS_CONFIG_DIR, execs omp --cwd ~/agent-private/lifeos
-              # with the concatenated LifeOS system prompt + LIFEOS_OMP_APPEND_SYSTEM.md contract (when present)
-```
+Currently not available, must be reconstructed and redescribed. For upgrading an existing LifeOS payload, follow [`docs/LIFEOS_UPGRADE_RUNBOOK.md`](docs/LIFEOS_UPGRADE_RUNBOOK.md).
 
 ---
 
-## Ephemeral Execution (Zero Keyboard History & Session Data)
+## Operating LifeOS & `omp`
+
+### Interactive Launch
+
+```bash
+lifeos
+```
+
+`bin/lifeos` exports `OMP_VOICE=1` (override with `OMP_VOICE=0`), `LIFEOS_DIR`, `LIFEOS_CWD`, and `LIFEOS_CONFIG_DIR`, passes `--config ~/.omp/agent/lifeos-config.yml` (disabling Mnemopi `autoRecall`/`autoRetain` inside LifeOS), then execs `omp --cwd "$LIFEOS_CWD"` with the concatenated LifeOS system prompt + `~/.omp/agent/LIFEOS_OMP_APPEND_SYSTEM.md`. Standard `omp` flags pass through (`--offline`, `--no-judge`, `--resume`, etc.).
+
+### Managing Pulse (`:31337`)
+
+Pulse runs supervised as the primary service of `~/.config/systemd/user/mypai.service` (`Restart=always`, configured via `service.cmd` in [`mypai.yml`](mypai.yml)). Periodic jobs run as `[[job]]` entries in `USER/CONFIG/PULSE.user.toml` (or via the `workflows-clock` job calling `lifeos-workflows-tick`):
+
+```bash
+systemctl --user status mypai.service
+# Dashboard: http://localhost:31337
+```
+
+> **Caveat:** `pulse.ts` ignores `SIGTERM`/`SIGINT` (manual stop requires `SIGKILL`) and refuses a second instance on `:31337` — confirm the old PID is gone before restarting.
+
+### Syncing Profile & Verifying Hooks
+
+From the `mypai` repository root (outside the sandbox):
+
+```bash
+./submodules/agents-shared/scripts/sandbox-ctl install mypai --new-config-from .
+make bridge-test    # hermetic Bun behavior suite
+make bridge-smoke   # end-to-end headless hook audit probe
+```
+
+### Long-Term Memory
+
+Primary long-term memory is `omp`'s internal **Mnemopi** store (`qwen3-embedding` via `:21080`). Hindsight (`:28888`, `bin/membank-ctl`) is retired and kept only as an inactive fallback — see [`docs/OMP_RUNTIME.md`](docs/OMP_RUNTIME.md#4-active-long-term-memory-mnemopi).
+
+---
+
+## Ephemeral Execution
 
 To perform research or execute tasks without recording shell command history, interactive prompt history, or session transcripts:
-
-### Persistence Vectors & Countermeasures
 
 | Layer | Persistent Location | Countermeasure |
 | :--- | :--- | :--- |
@@ -95,7 +123,7 @@ To perform research or execute tasks without recording shell command history, in
 | **Interactive Prompt History** | `~/.omp/agent/history.db` & `cache/composer.db` | Point `PI_CODING_AGENT_DIR` to ramdisk / temp directory |
 | **Session Transcripts** | `~/.omp/agent/sessions/` (`session.jsonl`) | `--no-session` CLI flag |
 
-### 1. Dedicated Wrappers (`bin/ephemeral-omp` & `bin/ephemeral-lifeos`)
+### Dedicated Wrappers (`bin/ephemeral-omp` & `bin/ephemeral-lifeos`)
 
 `bin/ephemeral-omp` and `bin/ephemeral-lifeos` (installed to `~/.local/bin/` by [`mypai.yml`](mypai.yml)) automate ephemeral containment:
 
@@ -118,77 +146,62 @@ To perform research or execute tasks without recording shell command history, in
 ```
 *(Note: The leading space prevents the invocation command from being recorded in shell history).*
 
-### 2. Host Dispatcher Wrapper (`sandboxed-omp`)
+---
 
-To invoke sandboxed utilities seamlessly from the host outside the sandbox without relying on shell aliases (ensuring they work in scripts, subshells, desktop launchers, and terminal multiplexers):
+## Specialist Agent Roster
 
-#### 1. Install the `sandboxed-omp` host dispatcher
-```bash
-cat << 'EOF' > ~/.local/bin/sandboxed-omp
-#!/usr/bin/env bash
-set -euo pipefail
+Delegate isolated subtasks via `task(agent: "...")` or `@<role>`:
 
-cmd="$(basename "$0")"
-
-if [[ "$cmd" == "sandboxed-omp" ]]; then
-    if [[ $# -eq 0 ]]; then
-        exec sandbox-ctl run omp omp
-    fi
-    cmd="$1"
-    shift
-fi
-
-target_bin="$HOME/.local/bin/$cmd"
-if [[ "$cmd" == "omp" ]]; then
-    target_bin="omp"
-fi
-
-exec sandbox-ctl run omp "$target_bin" "$@"
-EOF
-chmod +x ~/.local/bin/sandboxed-omp
-```
-*(Also available directly in the repository at `bin/sandboxed-omp`)*.
-
-#### 2. Create host symlinks for each command
-```bash
-ln -sf ~/.local/bin/sandboxed-omp ~/.local/bin/lifeos
-ln -sf ~/.local/bin/sandboxed-omp ~/.local/bin/ephemeral-omp
-ln -sf ~/.local/bin/sandboxed-omp ~/.local/bin/ephemeral-lifeos
-```
-
-When any of `lifeos`, `ephemeral-omp`, or `ephemeral-lifeos` is called on the host, the symlink dispatches to `sandboxed-omp`, which dynamically routes to `$HOME/.local/bin/<cmd>` inside the sandbox with full environment isolation.
+| Agent | Role | Primary Scope |
+| :--- | :--- | :--- |
+| **`@orchestrator`** | Main Coordinator | Epic planning (`propose`), subagent delegation, diff verification (symlinked to `APPEND_SYSTEM.md`). |
+| **`@scout`** | Codebase Mapper | Fast read-only symbol discovery, AST queries (`ast_grep`), dependency mapping. |
+| **`@debugger`** | Root-Cause Forensic | 4-phase systematic debugging, DAP (`debug`), crash/log forensics. |
+| **`@reviewer`** | Code & Safety Reviewer | Multi-perspective review, `pr://` / `github` diff inspection, P0–P3 findings. |
+| **`@security-reviewer`** | Security Auditor | Tainted data-flow checks, authorization invariants, `security_scan`. |
+| **`@task`** | Implementation Worker | Multi-file implementation, `lsp` refactors, `ast_edit` (`resolve`/`reject`), tests. |
+| **`@writer`** | Docs & Memory | Technical docs, OpenAPI schemas, changelogs, Mnemopi `recall`/`retain`/`reflect`. |
+| **`@librarian`** | External Source Researcher | Upstream API/source verification via `github` and `issue://`/`pr://`. |
+| **`@designer`** | UI/UX Specialist | Token-first styling, accessibility, real-surface `browser` verification, `generate_image`. |
+| **`@patcher`** | Mechanical Patcher | Fast single-file edits, typos, narrow `ast_edit` codemods. |
 
 ---
 
-## Upcoming Architecture & Roadmap (Phases 0–4)
+## Skills, Plugins & Slash Commands
 
-Full blueprint in [**`docs/mypai-architecture.md`**](docs/mypai-architecture.md) and step-by-step plan in [**`docs/mypai-implementation-plan.md`**](docs/mypai-implementation-plan.md):
+### Shared Skills (`skills/`, deployed to both `omp` & `gemini`)
+- `arbor` — Graph-native code intelligence (`arbor --help` / `mcp__arbor__*`).
+- `archlinux-pkgbuild`, `lilac` — Arch Linux packaging and Lilac build automation.
+- `german` — Natural German prose style.
+- `openadapt` — Headless browser DOM inspection & automation (`openadapt --help` / `mcp__openadapt__*`).
+- `review-work` — Multi-pass review rubric (P0–P3).
+- `sandbox-ctl` — Sandbox isolation conventions and operations.
+- `systematic-debugging` — Reproduce → Isolate → Hypothesize → Fix & Verify.
+- `system-prompts` — Prompt and agent-spec authoring.
 
-- **Phase 0 (Core Implemented):** Unified Python `sandbox-ctl` + [`mypai.yml`](mypai.yml) (`profiles`, `wrapper`, `desktop`, `isolated_helper`, `SANDBOX_CAPS`, KeePassXC in-memory secrets) consolidating `omp`, `agy`, `antigravity`, `lifeos`, and `ephemeral-*`.
-- **Phase 1 — Shared Capability Spine & Paseo Cockpit:**
-  - `local-media-mcp` (`:21080` STT, TTS, embeddings, imagegen) + privacy-gated `lifeos-mcp` (`--scope=local` for `omp`, `--scope=sanitized` for cloud `agy`).
-  - **Paseo** (Web-only, no Electron) driving `omp --mode rpc` (preserving `agent://peers` mesh visibility with terminal `lifeos`) and `agy` via `paseo-agy-acp`.
-- **Phase 2 — `mypai-principal-gateway` (`:22085`) & PostgreSQL (`:5432`):**
-  - Deterministic, 0-LLM principal I/O router backed by existing PostgreSQL (`pgvector` + `pgroonga`) and `signal-cli` (`:20888` SSE / `:20889` REST): one-way notifications, atomic approvals (👍/👎 reactions, quote-replies, `/approve`, TTL fail-closed), Whisper `:20090` voice transcription, shared attachment staging, and `lifeos-principal-mcp` replacing macOS iMessage/Tex.
-- **Phase 3 — `Dagu` Workflow Engine (`:22080`):**
-  - Lightweight single-binary Go DAG engine with built-in MCP server, multimodal `:21080` pipelines (`concurrency = 1` for Strata), human approval gates via `:22085`, and `/workflow` (`/run`) Signal triggers.
-- **Phase 4 — Continuous LifeOS Principal Chat & Syncthing I/O:**
-  - On-demand `lifeos` (`omp --mode rpc`) wake with single-query `pgvector` + `pgroonga` hybrid RRF recall, `steer`-by-default in-flight handling (`/queue` for `follow_up`, `/abort` to cancel), 60-minute idle retain & close (0 MiB `omp` RAM when idle), and Syncthing principal folder watching.
+### Shared Plugin Bundles (`plugins/`, deployed to both `omp` & `gemini`)
+- `android-cli-plugin`
+- `diagram-design-plugin`
+- `modern-web-guidance-plugin`
+
+Per-harness overrides/additions live in `omp/agent/{skills,plugins}` and `gemini/config/{skills,plugins}` and are layered on top during install.
+
+### Slash Commands (`omp/agent/commands/` & Built-ins)
+- `/debug`, `/patch`, `/scout`, `/security-review`, `/source-review`, `/writer` — Custom specialist workflow commands.
+- `/plan` — Native plan mode (submits via `propose`).
+- `/learn` — Distill turn insights into Mnemopi long-term memory.
+- `/bridge-stats on|off` — Toggle `OmpHooksBridge` per-turn stats rows (hidden by default; set `OMP_BRIDGE_STATS=1` to start visible).
 
 ---
 
-## Documentation Index
+## Documentation
 
-Build locally with `make docs` (MkDocs Material, `mkdocs.yml`) or browse directly in `docs/`:
+Build locally with `make docs` (MkDocs Material, `mkdocs.yml`) or browse `docs/`:
 
-- [**`AGENTS.md`**](AGENTS.md) — System realities, agent operating guidelines, and code style.
-- [**`docs/mypai-architecture.md`**](docs/mypai-architecture.md) — Target architecture for unified `mypai` sandbox, Paseo cockpit, `mypai-principal-gateway`, and Dagu workflows.
-- [**`docs/mypai-implementation-plan.md`**](docs/mypai-implementation-plan.md) — Phased implementation & test-battery plan (Phases 0–4).
-- [**`docs/migrate-guide.md`**](docs/migrate-guide.md) — Host migration guide from `omp.env` + `antigravity-launcher.sh` to `mypai.yml`.
-- [**`docs/USAGE.md`**](docs/USAGE.md) — Operational guide, repo layout, agent roster, skills, and slash commands.
-- [**`docs/HOST_TOPOLOGY.md`**](docs/HOST_TOPOLOGY.md) — Linux host topology, data-home contract, canonical port map, VRAM allocation map, Pulse jobs & `lifeos-workflows-tick`.
-- [**`docs/LIFEOS_OMP_ARCHITECTURE.md`**](docs/LIFEOS_OMP_ARCHITECTURE.md) — LifeOS-on-OMP architecture, `OmpHooksBridge.ts`, `claude-shim.py`, guard enforcement, web verification, and upgrade history.
-- [**`docs/LIFEOS_UPGRADE_RUNBOOK.md`**](docs/LIFEOS_UPGRADE_RUNBOOK.md) — Step-by-step LifeOS payload upgrade procedure and overlay diffing.
-- [**`docs/OMP_RUNTIME.md`**](docs/OMP_RUNTIME.md) — `omp` 19.1.1+ runtime configuration, prompt assembly, `eval` loopback bridge, `omp_rpc` Python SDK, Mnemopi memory, and retired Hindsight fallback.
-- [**`docs/TODO.md`**](docs/TODO.md) — Research backlog, candidate models, MCP servers, and skills.
-
+- [`docs/mypai-architecture.md`](docs/mypai-architecture.md) — Target architecture (Phases 0–4).
+- [`docs/mypai-implementation-plan.md`](docs/mypai-implementation-plan.md) — Phased implementation & test-battery plan.
+- [`docs/HOST_TOPOLOGY.md`](docs/HOST_TOPOLOGY.md) — Host topology, data-home contract, ports, VRAM map, Pulse jobs.
+- [`docs/LIFEOS_OMP_ARCHITECTURE.md`](docs/LIFEOS_OMP_ARCHITECTURE.md) — LifeOS-on-OMP architecture, `OmpHooksBridge.ts`, `claude-shim.py`, guards.
+- [`docs/LIFEOS_UPGRADE_RUNBOOK.md`](docs/LIFEOS_UPGRADE_RUNBOOK.md) — LifeOS payload upgrade & overlay diffing runbook.
+- [`docs/OMP_RUNTIME.md`](docs/OMP_RUNTIME.md) — `omp` runtime config, `eval` bridge, `omp_rpc` SDK, Mnemopi memory.
+- [`docs/TODO.md`](docs/TODO.md) — Research backlog.

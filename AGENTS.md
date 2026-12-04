@@ -1,45 +1,51 @@
-# AGENTS.md
+# AGENTS.md — mypai
 
-## mypai — a private, local-first **Personal AI Assistant**
+Private, local-first **Personal AI Assistant**: **LifeOS** (intent/DA system) + **Oh-My-Pi (`omp`)** + **Antigravity (`agy`)** + local inference & `sandbox-ctl` (`submodules/agents-shared`) + custom Arch PKGBUILDs (`submodules/aur-packages`).
 
-- **LifeOS** — Intent engineering platform and DA (Digital Assistant) system that articulates done, hill-climbs from current state to ideal state, and verifies claims via tool evidence.
-- **Oh-My-Pi (`omp`)** — High-performance agent execution harness with native tool orchestration, subagents, and extensibility.
-- **Local inference service wrappers** `submodules/agents-shared` (local-router, chat, embeddings, reranking, STT, TTS, image generation) and `sandbox-ctl` environment isolation.
-- **Arch Linux PKGBUILDs** for customized local inference and agent/harness `submodules/aur-packages` binaries
+## Repository Layout
 
-### Repository Areas, Submodules and Sandboxing Discipline
+| Path | Role |
+| :--- | :--- |
+| `mypai.yml` | Declarative sandbox config: capabilities, mounts, env (`LIFEOS_*`, `OPENAI_BASE_URL`), KeePassXC secrets, `mypai.service` (Pulse + `paseo` sidecar), wrappers, desktop entries, install/uninstall hooks. |
+| `omp/agent/` | Canonical `omp` profile (`config.yml`, `models.yml`, `lsp.json`, `mcp.json`, `agents/`, `commands/`, `extensions/`, `memorybanks/`, `prompts/`, per-harness `skills/` & `plugins/`). Live `~/.omp` is a derived copy. |
+| `gemini/` | Canonical Antigravity/Gemini config (`config/config.json`, `config/mcp_config.json`, per-harness `skills/` & `plugins/`). Live `~/.gemini` is a derived copy. |
+| `skills/`, `plugins/` | Shared skills & plugin bundles deployed to both `~/.omp/agent/` and `~/.gemini/config/` (overlaid by per-harness dirs). |
+| `paseo/`, `lifeos/omp/` | Paseo daemon config (`~/.paseo/config.json`) and LifeOS workspace `.omp/` (`config.yml`, `WATCHDOG.{yml,md}`). |
+| `bin/`, `src/mypai/` | Launchers (`lifeos`, `ephemeral-*`, `claude-shim.py`, `lifeos-workflows-tick.ts`, `local-media-mcp`, `lifeos-mcp`, `membank-ctl`) and Python MCP servers. |
+| `src/omp-lifeos-overlay/` | Shadow copies + `MANIFEST.md` of host-owned LifeOS source edits (regenerated via `tools/`). |
+| `submodules/agents-shared` | Local inference (`local-router` `:21080`, chat/embed/rerank/STT/TTS/imagegen) + `sandbox-ctl`. |
+| `submodules/aur-packages` | Custom Arch PKGBUILDs (`oh-my-pi-git/src/oh-my-pi/` = installed `omp` source ground truth). |
+| `docs/` | Architecture, topology, runtime, runbooks. |
 
-- **Workspace:** `mypai` and `submodules/*` form a single workspace. Temporary files go in `scratch/`. 
-- **Source of truth:** this repo's `omp/agent/*` profile, `bin/` launchers and `mypai.yml` are canonical for omp + LifeOS host config; the live files under `~/.omp` are derived copies. Make config changes here, then apply/sync — never hand-edit only in `~/.omp`. **The sanctioned sync is `sandbox-ctl install mypai --new-config-from .` run from this repo root executed by the user outside the sandbox** (this picks up `./mypai.yml`, sets `install_source`, runs the sandboxed install hooks that deploy the profile); in-session, apply changes to repo + live trees together interactively with the principal and diff them after.
-- **Sandbox (`sandbox-ctl`) Check:** if env `SANDBOX_NAME` or `SANDBOX` is set read `submodules/agents-shared/docs/tools/sandbox-ctl.md` how to behave and use.
-- **Submodule Boundaries:**
-  - any agent or subagent assigned work in a submodule or subdirectory (`submodules/aur-packages`, `submodules/agents-shared`, etc.) **MUST read that subdirectory's `AGENTS.md`** (e.g. `read submodules/aur-packages/AGENTS.md` or `read submodules/agents-shared/AGENTS.md`) and any domain skills it mandates (e.g. `skill://archlinux-pkgbuild`) before running commands.
-- **Layout map**: **`docs/USAGE.md`**. 
-- **Source-of-truth for built packages:** Questions about the sources of packages we build on this system (many in `submodules/aur-packages/*`) MUST be answered from the makepkg source checkouts under `submodules/aur-packages/<pkg>/src/` — they match exactly what is installed (e.g. `oh-my-pi-git/src/oh-my-pi/`). Never fetch upstream GitHub trees, raw files, or release pages for these questions when the local src checkout covers them.
-- **setup chain for oh-my-pi**: upstream project `github.com/can1357/oh-my-pi`. We build it ourselves via the AUR package dir `submodules/aur-packages/oh-my-pi-git` (its PKGBUILD + local patches define what runs here); its `src/oh-my-pi/` checkout **is** the installed binary's source — pin every harness-behavior claim to that checkout's commit, never to a GitHub fetch. Layer map: `can1357/oh-my-pi` (upstream) → `aur-packages/oh-my-pi-git` (our build+patches) → `mypai omp/ + mypai.yml` (host profile; `~/.omp` is the derived copy). 
+## Discipline & Hard Rules
 
-### Current Architectural Focus: LifeOS Integration
+- **Workspace:** `mypai` + `submodules/*` = one workspace. Temp files → `scratch/`.
+- **Source of truth & sync:** Edit repo files, never only `~/.omp`/`~/.gemini`. Sanctioned sync (host, outside sandbox): `sandbox-ctl install mypai --new-config-from .`. In-session, mirror edits to live trees interactively with the principal and diff after.
+- **Sandbox check:** If `SANDBOX_NAME` or `SANDBOX` is set, read `submodules/agents-shared/docs/tools/sandbox-ctl.md`.
+- **Submodules:** Before working in a submodule, read its `AGENTS.md` and mandated skills (e.g. `skill://archlinux-pkgbuild`).
+- **Built-package ground truth:** Answer installed-package source questions from `submodules/aur-packages/<pkg>/src/` (e.g. `oh-my-pi-git/src/oh-my-pi/`), never upstream GitHub fetches. Chain: `can1357/oh-my-pi` → `aur-packages/oh-my-pi-git` → `mypai`.
+- **Ask first:** Escalate architectural/dependency choices (component boundaries, Arch/AUR vs. `uv` venvs, library selection) before implementing; prefer clean implementations over quick workarounds.
 
-Layering and stabilizing **LifeOS** (https://github.com/danielmiessler/LifeOS) into the OMP sandbox: basically working, under active adjustment. This file is an index — the consolidated documentation lives in `docs/` (built with `make docs`):
+## Roadmap (Phases 0–4)
 
-- Topology, mounts, data-home contract, port map, VRAM map, OS translation, scheduling & `lifeos-workflows-tick`, model & voice plumbing: `docs/HOST_TOPOLOGY.md`
-- Claude Code vs. omp harness deltas, `OmpHooksBridge.ts` (incremental transcript mirror under `~/.claude/lifeos-bridge-transcripts/`, live `session_id`, 120 s `SessionTree` reaper), `claude-shim.py`, guard enforcement, web verification, accepted gaps: `docs/LIFEOS_OMP_ARCHITECTURE.md`
-- `src/omp-lifeos-overlay/` — shadow copies + `MANIFEST.md` of the host-owned (non-stock) LifeOS source modifications; regenerate via its `tools/`
-- LifeOS distro upgrade procedure & version semantics: `docs/LIFEOS_UPGRADE_RUNBOOK.md`
-- Operational guide, repo layout, agent roster, skills & commands: `docs/USAGE.md`
-- `omp` 19.1.1+ runtime config, `eval` loopback bridge, `omp_rpc` SDK, Mnemopi memory: `docs/OMP_RUNTIME.md`
-- Launch command: `lifeos`. Headless bridge checks: `make bridge-test` / `make bridge-smoke`.
+- **Phase 0 (done):** Unified `sandbox-ctl` + `mypai.yml` (`omp`, `agy`, `antigravity`, `paseo`, `lifeos`, `ephemeral-*`).
+- **Phase 1 (testing):** `local-media-mcp` (`:21080`), privacy-gated `lifeos-mcp` (`--scope=local|sanitized`), Web-only Paseo cockpit (`omp --mode rpc`, `paseo-agy-acp`).
+- **Phase 2:** `mypai-principal-gateway` (`:22085`) + PostgreSQL (`:5432`, `pgvector`+`pgroonga`) + `signal-cli` (`:20888`/`:20889`) + `lifeos-principal-mcp`.
+- **Phase 3:** `Dagu` (`:22080`) DAG engine + MCP, `:21080` multimodal pipelines, `:22085` approval gates.
+- **Phase 4:** On-demand `lifeos` RPC chat with hybrid RRF recall, `steer`/queue/abort, 60m idle close, Syncthing watch.
 
+## Docs
 
-- **Architectural & Dependency Decisions (Ask First):** Escalate architectural choices — including component boundaries, where to source/store data or dependencies (Arch/AUR system packages vs. `uv` venvs), and library selection — to the principal **before** implementing. Prefer clean implementations over quick workarounds.
+- [`README.md`](README.md) — Setup, daily ops, Pulse, ephemeral mode, agent roster, skills/plugins/commands.
+- [`docs/mypai-architecture.md`](docs/mypai-architecture.md) / [`docs/mypai-implementation-plan.md`](docs/mypai-implementation-plan.md) — Phases 0–4 blueprint & test plan.
+- [`docs/HOST_TOPOLOGY.md`](docs/HOST_TOPOLOGY.md) — Ports, data-home, VRAM map, Pulse & `lifeos-workflows-tick`.
+- [`docs/LIFEOS_OMP_ARCHITECTURE.md`](docs/LIFEOS_OMP_ARCHITECTURE.md) / [`docs/LIFEOS_UPGRADE_RUNBOOK.md`](docs/LIFEOS_UPGRADE_RUNBOOK.md) — `OmpHooksBridge.ts`, `claude-shim.py`, guards, upgrades.
+- [`docs/OMP_RUNTIME.md`](docs/OMP_RUNTIME.md) — `omp` runtime, `eval` bridge, `omp_rpc`, Mnemopi memory.
+- [`docs/TODO.md`](docs/TODO.md) — Backlog.
 
-## Code Style & Verification Commands
+## Code Style & CI
 
-- **Comments:** Do not use long visual separator lines (e.g. avoid `-----------` or "==========").
-- **Shell (`bin/*`):** `set -euo pipefail`, 4-space indent, quoted variables. Lint: `shellcheck bin/* && shfmt -i 4 -w bin/*`.
-- **Python (`src/`, `tests/`):** 4-space indent, type hints, `snake_case` functions/vars, `PascalCase` classes.
-- **CI Commands:**
-  - `make help` (target overview) | `make buildenv` (provision venv) | `make all` (full CI gate)
-  - `make test` / `make test-unit` / `make test-e2e` | `make coverage` (97%+ line coverage)
-  - `make lint` / `make format` (ruff) | `make typecheck` (ty) | `make clean`
-
+- **Comments:** No long visual separator lines (`----`, `====`).
+- **Shell (`bin/*`):** `set -euo pipefail`, 4-space indent, quoted vars; `shellcheck bin/* && shfmt -i 4 -w bin/*`.
+- **Python (`src/`, `tests/`):** 4-space indent, type hints, `snake_case`/`PascalCase`; `ruff` + `ty` only.
+- **CI:** `make all` (`format`, `lint`, `typecheck`, `test`, `bridge-test`) | `make buildenv` | `make bridge-smoke` | `make docs` | `make clean`.
