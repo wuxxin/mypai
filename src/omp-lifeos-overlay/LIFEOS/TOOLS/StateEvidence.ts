@@ -54,7 +54,7 @@ const STRIPE_MRR = join(LIFEOS_DIR, "USER", "FINANCES", "stripe-mrr.json");
 const CASHFLOW = join(LIFEOS_DIR, "USER", "FINANCES", "cashflow.json");
 // Commit cadence is measured where project work lands. Stock behaviour measures `getClaudeDir()`
 // (`~/.claude`), which on this host tracks only .gitignore — zero commits by design, so the source
-// reads "stale" forever. The host config (mypai/omp.env: LIFEOS_EVIDENCE_ROOTS) points this at real
+// reads "stale" forever. The host config (mypai.yml general.env: LIFEOS_EVIDENCE_ROOTS) points this at real
 // work trees; keeping that out of the code is deliberate, so an upstream re-shadow carries no
 // personal paths. Entries are roots, not repo lists: each root is walked (depth ≤ 3) and every
 // directory containing a `.git` is measured, so new repos need no config edit. Copies and vendored
