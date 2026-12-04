@@ -10,8 +10,11 @@
         "--scope=sanitized"
       ]
     },
-    "paseo": {
-      "url": "http://127.0.0.1:6767/mcp/agents"
+    "harness-mcp": {
+      "command": "/home/wuxxin/.local/bin/harness-mcp",
+      "args": [
+        "--scope=sanitized"
+      ]
     }
   }
 }

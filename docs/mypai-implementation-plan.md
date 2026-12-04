@@ -39,24 +39,24 @@ Step-by-step execution plan for [docs/mypai-architecture.md](mypai-architecture.
 
 ---
 
-## Phase 1 — Shared Capability Spine & Paseo Web Cockpit *(Done & Verified on `omp 19.4.3`)*
+## Phase 1 — Shared Capability Spine & `harness-mcp` *(Done & Verified on `omp 19.4.3`; Paseo Dropped)*
 
-**Goal:** Give `omp` and `agy` shared local media + privacy-gated LifeOS tools, and stand up **Paseo** (Web-only) so both harnesses are visible and steerable in one browser cockpit with intact `omp` `agent://peers` mesh visibility.
+**Goal:** Give `omp` and `agy` shared local media, privacy-gated LifeOS tools, and lightweight cross-harness visibility & delegation (`harness-mcp`) without Paseo's ~350–525 MiB Node overhead.
 
 ### Deliverables
-1. **Architecture & Library Sign-off** for `local-media-mcp` and `lifeos-mcp` (Arch/AUR vs. `uv` venv). *(Done)*
+1. **Architecture & Library Sign-off** for `local-media-mcp`, `lifeos-mcp`, and `harness-mcp` (Arch system Python 3.14 packages: `python-mcp`, `python-httpx`, `python-pydantic`, `python-starlette`, `python-asyncpg` — zero new venvs). *(Done)*
 2. **`local-media-mcp`:** Wraps `local-router` (`:21080`) for `transcribe_audio` (`:20090`), `speak_text` (`:20095`), `embed_text` (`:20082`), `generate_image` (`:20100`); registered in both `omp/agent/mcp.json` and `gemini/config/mcp_config.json`. *(Done & verified live from `agy`)*
 3. **`lifeos-mcp` (Privacy Firewall):** *(Done & verified live)*
    - `--scope=local` (for `omp`, plus `--only-mcp lifeos-mcp` in `bin/ephemeral-lifeos`): full read/search over `~/agent-private/lifeos/USER/MEMORY`, `TELOS.md`, Pulse `:31337`, and read-only Postgres `:5432`.
    - `--scope=sanitized` (for `agy`): read-only access to explicitly allowed project specs/tasks and workflow status; hard-blocks `USER/` secrets and personal journals.
-4. **Paseo Daemon (Web-only, no Electron):** *(Done — running as `mypai.service` sidecar, `paseo 0.18.2`)*
-   - Configured in `paseo/config.json` (`127.0.0.1:6767`, Web UI + MCP enabled, relay disabled), `omp` + `antigravity` providers enabled.
-   - Paseo MCP server registered in `omp/agent/mcp.json` (`http://127.0.0.1:6767/mcp/agents`).
+4. **`harness-mcp` (Cross-Harness Visibility & Delegation — Replaces Paseo):** *(Done)*
+   - Real-time visibility across ALL running harnesses (`lifeos-omp`, `omp-session`, `omp-rpc`, `omp-daemon` mesh, `antigravity-gui`, `agy-cli`, `lifeos-pulse`, plus Antigravity `ConversationService`).
+   - Direct `omp` ↔ `agy` delegation (`run_omp`, `run_agy`, `antigravity_conversations`) with a **switchable** `allow_lifeos_delegate` privacy boundary (`--scope=sanitized` blocks `~/agent-private` by default; toggleable via `--allow-lifeos-delegate`, `HARNESS_ALLOW_LIFEOS_DELEGATE=1`, or `~/.config/mypai/harness-mcp.yml`).
+   - Registered in both `omp/agent/mcp.json` (`--scope=local`) and `gemini/config/mcp_config.json` (`--scope=sanitized`). Paseo removed cleanly from `mypai.yml` and MCP configs.
 
 ### Phase 1 Test Battery *(Passing)*
-- **Unit / Contract:** `make all` (`28/28` Python unit tests incl. `test_lifeos_mcp.py` ACL/traversal suite + `test_local_media_mcp.py` + `test_claude_shim.py`; `24/24` `OmpHooksBridge` tests incl. parallel tool-call regression for `omp >= 19.4.2`).
-- **Integration:** Verified live `local-media-mcp` (`list_media_models`, 15 models) and `lifeos-mcp --scope=sanitized` (`lifeos_policy`) from `agy`; verified `omp 19.4.3` daemon (`agent mesh`, `mcp paseo`, `provider-slots` ready) and `make bridge-smoke`.
-- **Resource Check:** Observed Paseo `0.18.2` RSS: ~201 MiB for Paseo Daemon (~348 MiB total across daemon + supervisor + CLI wrapper + terminal worker; higher than the original 150 MiB target, within host headroom).
+- **Unit / Contract:** `make all` (`32/32` Python unit tests incl. `test_lifeos_mcp.py`, `test_local_media_mcp.py`, `test_harness_mcp.py`, `test_claude_shim.py`; `24/24` `OmpHooksBridge` tests incl. parallel tool-call regression for `omp >= 19.4.2`).
+- **Integration:** Verified live `local-media-mcp`, `lifeos-mcp --scope=sanitized`, `harness-mcp` (`list_active_harnesses` discovering live terminal `lifeos`, `omp` daemon, Pulse, and Antigravity GUI), and `make bridge-smoke`.
 
 ---
 
@@ -65,7 +65,7 @@ Step-by-step execution plan for [docs/mypai-architecture.md](mypai-architecture.
 **Goal:** Build the deterministic, 0-LLM **Principal Gateway** backed by PostgreSQL (`:5432`, `pgvector` + `pgroonga`) covering notifications, atomic approvals, proactive LifeOS conversation seeds, shared attachment staging, and Whisper voice transcription — and evaluate migrating `signal-ctl` and `syncthing` into standard `sandbox-ctl` YAML configs (or `isolated_helper`).
 
 ### Deliverables
-1. **Architecture & Library Sign-off** for `mypai-principal-gateway` (language/libraries, Arch/AUR vs. `uv` venv).
+1. **Architecture & Library Sign-off** for `mypai-principal-gateway`: **Python 3.14** using Arch system packages (`python-starlette`, `python-asyncpg`, `python-httpx`, `python-pydantic`, + `uvicorn` from Arch repos; zero new `uv` venvs). *(Approved 2026-12-04)*
 2. **Signal & Syncthing Sandbox Alignment:**
    - Ensure `signal-cli` / `signal-cli-rest-api` and `mypai-principal-gateway` share a dedicated attachment mount path (e.g. `~/agent-shared/inbox/signal`).
    - Evaluate migrating `signal-ctl` and `syncthing` systemd setups to declarative `sandbox-ctl` YAML configs (or `isolated_helper`) for uniform management and shared mounts.
@@ -98,7 +98,7 @@ Step-by-step execution plan for [docs/mypai-architecture.md](mypai-architecture.
    - Enable Dagu's built-in MCP server (`dagu_read`, `dagu_change`, `dagu_execute`) in both `omp` and `agy`.
 2. **Starter Production DAGs:**
    - **Multimodal `:21080` pipeline:** Audio/document ingest → Whisper `:20090` → Strata `:20080` (`queue` overlap policy, `concurrency = 1`) → TTS `:20095` / Principal notify.
-   - **Hybrid `omp` + `agy` coding pipeline:** `paseo run` local `omp` scout/spec → **Dagu Human Approval Gate** (webhook → `:22085/v1/approvals`) → `paseo run` cloud `agy` implementation → local `omp` `@reviewer` + `make all` verification → Principal completion notice.
+   - **Hybrid `omp` + `agy` coding pipeline:** direct local `omp` scout/spec → **Dagu Human Approval Gate** (webhook → `:22085/v1/approvals`) → direct cloud `agy` implementation → local `omp` `@reviewer` + `make all` verification → Principal completion notice.
    - **Scheduled digest:** Feeds LifeOS `USER/MEMORY` and optionally triggers `POST :22085/v1/conversations/start`.
 3. **Wire `/workflow <name>` (alias `/run <name>`)** in `mypai-principal-gateway` to Dagu's HTTP API.
 
@@ -117,7 +117,7 @@ Step-by-step execution plan for [docs/mypai-architecture.md](mypai-architecture.
 1. **Chat Lifecycle Manager inside `mypai-principal-gateway`:**
    - State machine (`IDLE → WAKING → ACTIVE → RETAINING → IDLE`) with startup crash-recovery reconciliation.
    - **Wake + Recall:** Single-query Postgres CTE fusing `pgvector` HNSW + `pgroonga` over `principal_chat_summaries` + last 8–10 `principal_chat_turns` + optional `principal_conversation_seeds.context_ref`.
-   - **Live Session:** Launches/drives `lifeos` (`omp --mode rpc` via Paseo) inside `mypai` sandbox with caller-chosen `--session-id` / RPC `open_session(sessionId)` (`omp >= 19.4.2`) and RPC backpressure delta-merging (`#16139`), streams verbatim reply back to Signal, embeds (`:20082`) and persists turns in Postgres. Use `agent://peers?json` (`#21567`) for structured peer discovery and `--agent-name` (`#21415`) for rule scoping.
+   - **Live Session:** Launches/drives `lifeos` (`omp --mode rpc` directly — no Paseo hop) inside `mypai` sandbox with caller-chosen `--session-id` / RPC `open_session(sessionId)` (`omp >= 19.4.2`) and RPC backpressure delta-merging (`#16139`), streams verbatim reply back to Signal, embeds (`:20082`) and persists turns in Postgres. Use `agent://peers?json` (`#21567`) for structured peer discovery and `--agent-name` (`#21415`) for rule scoping.
    - **In-Flight Handling:** `👀` reaction + RPC **`steer`** by default for extra messages or late-arriving attachments while Strata is busy (so the principal redirects immediately without waiting for a long turn); `/queue <msg>` → RPC `follow_up`; `/abort` → RPC `abort`.
    - **1h Sliding Idle Timer (or `/close` / `/new`):** Distills 5–8 bullet summary → embeds (`:20082`) → saves to `principal_chat_summaries` → cleanly shuts down `omp --mode rpc` so `OmpHooksBridge.ts` fires `SessionEnd` into native LifeOS `USER/MEMORY`.
 2. **Optional Syncthing Principal Folder Channel:** Watch synced principal inbox/outbox folders in `mypai-principal-gateway` using the same dedup/staging pipeline.

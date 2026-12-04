@@ -13,9 +13,12 @@
         "--scope=local"
       ]
     },
-    "paseo": {
-      "type": "http",
-      "url": "http://127.0.0.1:6767/mcp/agents"
+    "harness-mcp": {
+      "type": "stdio",
+      "command": "harness-mcp",
+      "args": [
+        "--scope=local"
+      ]
     }
   }
 }

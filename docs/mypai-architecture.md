@@ -14,10 +14,10 @@ Authoritative architecture reference for **MyPAI** on bare-metal Linux (Manjaro/
    - **Syncthing** (`:8384` / `:22000`) — syncs principal phone folders (future additional principal I/O channel)
    - **LifeOS Pulse** (`:31337`)
 3. **Unified Sandbox (`mypai`, Phase 0):** All three interactive harnesses — **`omp` (19.4.3)**, **`agy` (1.5.13)**, and **`antigravity` (GUI/Electron)** — share a single unified `sandbox-ctl` sandbox (`mypai`, `~/.local/sandbox/mypai`) configured declaratively via `mypai.yml`, with KeePassXC in-memory secret injection (`kpxc-secret`) and an optional host-side `isolated_helper` (auto-started with the main service) for host-only capabilities (e.g., AFK/idle state over a narrow Unix socket).
-4. **Cross-Session Visibility (`omp` Mesh + Paseo):**
+4. **Cross-Session Visibility (`omp` Mesh + `harness-mcp` — Paseo Dropped):**
    - `omp 19.4.3`'s per-user daemon socket lives in `~/.omp/run/daemon` (shared across sandboxes); exposes `agent://peers?json` (`#21567`) for structured peer discovery.
    - `omp` joins `agent://peers` / `agent://<pid>` in **interactive** and **`--mode rpc`** modes (not `--mode acp` or `-p`), supports caller-chosen `--session-id` / RPC `open_session(sessionId)` (`19.4.2`), and merges lagged RPC streaming deltas (`#16139`).
-   - **Paseo** (Web-only, no Electron; `mypai.service` sidecar) drives `omp` via **`--mode rpc`** (preserving two-way `agent://peers` visibility with terminal `lifeos`) and `agy` via **`paseo-agy-acp`** (ToS-clean cloud quota), exposing a unified Web/Mobile cockpit and MCP server.
+   - **`harness-mcp`** (Arch Python 3.14 stdio MCP, ~20 MiB, replacing Paseo's ~350–525 MiB Node tree) gives both `omp` and `agy` live visibility across **all** running sessions (`lifeos-omp`, `omp` daemon, Antigravity GUI `ConversationService`, Pulse) plus direct `omp` ↔ `agy` delegation with a switchable `allow_lifeos_delegate` privacy boundary.
 5. **Privacy Firewall:** `~/agent-private/lifeos/USER` and `MEMORY` stay local (`qwen3.8-flash-next` via `:21080`). Cloud `agy` sessions receive only explicitly permitted/sanitized project specs via `lifeos-mcp --scope=sanitized`.
 6. **Python App Governance Rule:** Before implementing any Python component (`sandbox-ctl`, `mypai-principal-gateway`, MCP servers, `isolated_helper`), confirm architecture and libraries with the principal and check whether dependencies are available in **Arch official repos / AUR** vs. requiring a `uv` venv.
 
@@ -288,16 +288,16 @@ gui_entries:
 
 ---
 
-## 4. Phase 1 — Shared Capability Spine & Paseo Cockpit
+## 4. Phase 1 — Shared Capability Spine & `harness-mcp`
 
-Three local MCP servers connect `omp`, `agy`, `LifeOS`, and `Dagu`:
+Three local Arch-Python stdio MCP servers connect `omp`, `agy`, `LifeOS`, and `Dagu` (zero new venvs, zero Node daemons):
 1. **`local-media-mcp`** (`:21080` wrapper): exposes `transcribe_audio` (Whisper `:20090`), `speak_text` (Kokoro `:20095`), `embed_text` (`:20082`), and `generate_image` (`:20100`) to both `omp` and `agy`.
 2. **`lifeos-mcp` (Privacy-Gated)**:
-   - `--scope=local` (registered in `omp`): full read/search over `~/agent-private/lifeos/USER/MEMORY`, `TELOS.md`, Pulse `:31337`, and Postgres `:5432`.
+   - `--scope=local` (registered in `omp`): full read/search over `~/agent-private/lifeos/USER/MEMORY`, `TELOS.md`, Pulse `:31337`, and read-only Postgres `:5432`.
    - `--scope=sanitized` (registered in `agy`): only explicitly shared project specs, task states, and non-private workflow status.
-3. **Paseo (Web-only, no Electron, ~120 MiB):**
-   - Drives `omp` via `--mode rpc` (preserving two-way `agent://peers` mesh visibility with terminal `lifeos`) and `agy` via `paseo-agy-acp`.
-   - Built-in Paseo MCP server lets `omp` list/message `agy` sessions and vice versa.
+3. **`harness-mcp` (Cross-Harness Visibility & Delegation — Replaces Paseo):**
+   - Inspects live `lifeos`/`omp` sessions, `omp` daemon mesh (`omp ps --json`), Antigravity GUI `ConversationService`, and Pulse (`:31337`) regardless of how sessions were launched.
+   - Bridges `omp` ↔ `agy` directly (`run_omp`, `run_agy`, `antigravity_conversations`) with a switchable `allow_lifeos_delegate` gate in `--scope=sanitized`.
 
 ---
 
@@ -356,10 +356,10 @@ The **Principal Gateway** is the single deterministic I/O router between the pri
 ## 6. Phase 3 — `Dagu` Workflow Engine (`:22080`)
 - Single Go binary (~30 MiB RSS), systemd user unit (`dagu.service`), canonical DAGs in `mypai/workflows/dagu/`.
 - Built-in MCP server (`dagu_read`, `dagu_change`, `dagu_execute`) registered in both `omp` and `agy`.
-- Human approval steps webhook into `POST :22085/v1/approvals` (`mode: "async"`); agent steps invoke `paseo run` (visible live in Paseo's Web cockpit); multimodal `:21080` steps enforce queue/overlap policies (`concurrency = 1` for Strata).
+- Human approval steps webhook into `POST :22085/v1/approvals` (`mode: "async"`); agent steps invoke `omp` and `agy` directly; multimodal `:21080` steps enforce queue/overlap policies (`concurrency = 1` for Strata).
 
 ---
 
 ## 7. Phase 4 (Last Milestone) — Continuous LifeOS Principal Chat
-- **`IDLE` (0 MiB `omp` RAM)** → principal message/voice/seed reply → **single-query Postgres hybrid RRF recall** (`pgvector` + `pgroonga` over summaries + last 8–10 raw turns + optional seed `context_ref`) → wake `lifeos` (`omp --mode rpc` via Paseo) → **`ACTIVE`** (60-min sliding idle timer, `steer` by default / `/queue` `follow_up` / `/abort` in-flight).
+- **`IDLE` (0 MiB `omp` RAM)** → principal message/voice/seed reply → **single-query Postgres hybrid RRF recall** (`pgvector` + `pgroonga` over summaries + last 8–10 raw turns + optional seed `context_ref`) → wake `lifeos` (`omp --mode rpc` directly with `--session-id` / `open_session` and RPC delta-merging `#16139`) → **`ACTIVE`** (60-min sliding idle timer, `steer` by default / `/queue` `follow_up` / `/abort` in-flight).
 - **60-min silence or `/close`** → **`RETAINING`**: summarize conversation → save + embed (`:20082`) to Postgres → cleanly shut down `omp --mode rpc` → `OmpHooksBridge.ts` fires **`SessionEnd`** into native LifeOS `USER/MEMORY` → back to **`IDLE` (0 MiB)**.
