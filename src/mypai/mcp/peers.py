@@ -79,6 +79,17 @@ class PeersPolicy:
     allowed_cwds: tuple[Path, ...]
     private_root: Path
     home_dir: Path
+    config_path: Path | None = None
+
+    def is_lifeos_allowed(self) -> bool:
+        """Return whether LifeOS delegation/messaging is permitted, hot-reading config_path."""
+        if self.scope == "local" or self.allow_lifeos_delegate:
+            return True
+        if self.config_path is not None and self.config_path.is_file():
+            cfg = _load_yaml_config(self.config_path)
+            if bool(cfg.get("allow_lifeos_delegate", False)):
+                return True
+        return False
 
     @classmethod
     def load(
@@ -115,6 +126,7 @@ class PeersPolicy:
             allowed_cwds=allowed_cwds,
             private_root=private_root,
             home_dir=home,
+            config_path=cfg_path,
         )
 
     def check_cwd(self, raw_cwd: str, *, require_exists: bool = True) -> Path:
@@ -129,7 +141,7 @@ class PeersPolicy:
             return resolved
 
         if _is_relative_to(resolved, self.private_root):
-            if self.allow_lifeos_delegate:
+            if self.is_lifeos_allowed():
                 return resolved
             raise ToolError(
                 f"Access denied in sanitized scope: {resolved} is under {self.private_root}. "
@@ -147,7 +159,7 @@ class PeersPolicy:
 
     def check_peer_target_cwd(self, peer_cwd: str | None) -> None:
         """Gate messaging an external mesh peer whose cwd is under ~/agent-private."""
-        if self.scope == "local" or self.allow_lifeos_delegate or not peer_cwd:
+        if self.is_lifeos_allowed() or not peer_cwd:
             return
         resolved = Path(peer_cwd).expanduser().resolve()
         if _is_relative_to(resolved, self.private_root):
@@ -1028,7 +1040,7 @@ def create_server(
         mesh_ok = await mesh.ensure_connected()
         return {
             "scope": policy.scope,
-            "allow_lifeos_delegate": policy.allow_lifeos_delegate,
+            "allow_lifeos_delegate": policy.is_lifeos_allowed(),
             "allowed_cwds": [str(p) for p in policy.allowed_cwds],
             "private_root": str(policy.private_root),
             "mesh_connected": mesh_ok,
@@ -1049,7 +1061,7 @@ def create_server(
         mesh_peers = [p for pid, p in sorted(mesh.peers.items()) if pid != mesh.my_pid]
         return {
             "scope": policy.scope,
-            "allow_lifeos_delegate": policy.allow_lifeos_delegate,
+            "allow_lifeos_delegate": policy.is_lifeos_allowed(),
             "mesh_connected": mesh_ok,
             "mesh_peers": mesh_peers,
             "managed_workers": [w.snapshot() for w in manager.workers.values()],
