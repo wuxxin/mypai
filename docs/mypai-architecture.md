@@ -290,14 +290,16 @@ gui_entries:
 
 ## 4. Phase 1 — Shared Capability Spine & `harness-mcp`
 
-Three local Arch-Python stdio MCP servers connect `omp`, `agy`, `LifeOS`, and `Dagu` (zero new venvs, zero Node daemons):
-1. **`local-media-mcp`** (`:21080` wrapper): exposes `transcribe_audio` (Whisper `:20090`), `speak_text` (Kokoro `:20095`), `embed_text` (`:20082`), and `generate_image` (`:20100`) to both `omp` and `agy`.
-2. **`lifeos-mcp` (Privacy-Gated)**:
-   - `--scope=local` (registered in `omp`): full read/search over `~/agent-private/lifeos/USER/MEMORY`, `TELOS.md`, Pulse `:31337`, and read-only Postgres `:5432`.
-   - `--scope=sanitized` (registered in `agy`): only explicitly shared project specs, task states, and non-private workflow status.
-3. **`harness-mcp` (Cross-Harness Visibility & Delegation — Replaces Paseo):**
-   - Inspects live `lifeos`/`omp` sessions, `omp` daemon mesh (`omp ps --json`), Antigravity GUI `ConversationService`, and Pulse (`:31337`) regardless of how sessions were launched.
-   - Bridges `omp` ↔ `agy` directly (`run_omp`, `run_agy`, `antigravity_conversations`) with a switchable `allow_lifeos_delegate` gate in `--scope=sanitized`.
+Three local Arch-Python stdio MCP servers connect `omp`, `agy`, `LifeOS`, and `Dagu` over stdin/stdout pipes (zero new venvs, zero Node daemons, zero extra ports):
+
+1. **`local-media-mcp`** (`src/mypai/mcp/local_media.py`, `bin/local-media-mcp`) — wraps `local-router` (`:21080`):
+   - Tools: `list_media_models`, `transcribe_audio` (Whisper `:20090`), `speak_text` (Kokoro `:20095`), `embed_text` (`qwen3-embedding` `:20082`), `generate_image` (`z-image-turbo` `:20100`).
+2. **`lifeos-mcp`** (`src/mypai/mcp/lifeos.py`, `bin/lifeos-mcp`) — Privacy Firewall:
+   - `--scope=sanitized` (registered in `agy`): `lifeos_policy`, `list_allowed_files`, `read_allowed_file`, `search_allowed_files`, `pulse_health`. Default allowlist: `~/agent-shared` + sandbox shadow dotfiles (`~/.omp`, `~/.gemini`, `~/.ssh`, `~/.gnupg`); hard-blocks `~/agent-private`, `~/.config/sandbox-ctl`, `USER/`, `MEMORY/`, `TELOS.md`, secret/key files, and Postgres. Optional `--restrict-self-modify` (or `LIFEOS_RESTRICT_SELF_MODIFY=1`) also blocks `~/.omp`, `~/.claude`, and `~/.gemini`.
+   - `--scope=local` (registered in `omp` & `ephemeral-lifeos`): adds `read_telos`, `read_lifeos_file`, `search_lifeos_memory`, `pulse_status` (`/healthz` + `/api/menubar`), and read-only `query_postgres` (`:5432`).
+3. **`harness-mcp`** (`src/mypai/mcp/harness.py`, `bin/harness-mcp`) — Cross-Harness Visibility & Delegation (Replaces Paseo):
+   - Tools: `harness_policy`, `list_active_harnesses` (scans `/proc` + `omp ps --json` over `daemon.sock` + Pulse `:31337/healthz` + Antigravity `ConversationService`), `run_omp` (`omp -p --mode=json --session-id=...`), `run_agy` (`/usr/bin/agy -p --output-format stream-json`), `antigravity_conversations`.
+   - Switchable privacy boundary: in `--scope=sanitized`, `run_omp` allows `~/agent-shared` and blocks `~/agent-private` unless `--allow-lifeos-delegate` / `HARNESS_ALLOW_LIFEOS_DELEGATE=1` / `~/.config/mypai/harness-mcp.yml` is enabled. Excluded from headless/ephemeral runners (`ephemeral-omp`, `ephemeral-lifeos`, `claude-shim.py`, and delegated `run_omp` children).
 
 ---
 

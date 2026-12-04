@@ -29,11 +29,11 @@
   - **`local-media-mcp`** (`src/mypai/mcp/local_media.py`, `bin/local-media-mcp`): wraps `local-router` (`:21080`) for `list_media_models`, `transcribe_audio`, `speak_text`, `embed_text`, and `generate_image`; registered in both `omp` and `agy`.
   - **`lifeos-mcp`** (`src/mypai/mcp/lifeos.py`, `bin/lifeos-mcp`):
     - `--scope=local` (in `omp/agent/mcp.json` and `bin/ephemeral-lifeos --only-mcp lifeos-mcp`): full read/search over `~/agent-private/lifeos`, Pulse `:31337`, and read-only Postgres `:5432`.
-    - `--scope=sanitized` (in `gemini/config/mcp_config.json`): fail-closed allowlist (`~/agent-shared/code`), hard-blocks `agent-private`, `USER/`, `MEMORY/`, `.omp`, `.gemini`, `.ssh`, `.gnupg`, `postgres_access: false`.
+    - `--scope=sanitized` (in `gemini/config/mcp_config.json`): fail-closed allowlist (`~/agent-shared` + sandbox shadow dotfiles `~/.omp`/`~/.gemini`/`~/.ssh`/`~/.gnupg`), hard-blocks `agent-private`, `~/.config/sandbox-ctl`, `USER/`, `MEMORY/`, `TELOS.md`, secret/key files, and Postgres (`postgres_access: false`). Optional `--restrict-self-modify` (or `LIFEOS_RESTRICT_SELF_MODIFY=1` / `restrict_self_modify: true`) also denies `~/.omp`, `~/.claude`, and `~/.gemini`.
   - **`harness-mcp`** (`src/mypai/mcp/harness.py`, `bin/harness-mcp`):
     - Real-time cross-harness visibility (`list_active_harnesses`: live `lifeos-omp`, `omp-session`, `omp-rpc`, `omp-daemon` mesh leases, `antigravity-gui`, `agy-cli`, `lifeos-pulse`, plus Antigravity `ConversationService`).
     - Cross-harness delegation (`run_omp`, `run_agy`, `antigravity_conversations`).
-    - **Switchable privacy boundary:** `--scope=sanitized` (for `agy`) shows metadata for `lifeos` and blocks `run_omp` into `~/agent-private` by default; toggleable via `--allow-lifeos-delegate`, `HARNESS_ALLOW_LIFEOS_DELEGATE=1`, or `~/.config/mypai/harness-mcp.yml` (`allow_lifeos_delegate: true`).
+    - **Switchable privacy boundary:** `--scope=sanitized` (for `agy`) shows metadata for `lifeos`, allows `run_omp` under `~/agent-shared`, and blocks `~/agent-private` by default; toggleable via `--allow-lifeos-delegate`, `HARNESS_ALLOW_LIFEOS_DELEGATE=1`, or `~/.config/mypai/harness-mcp.yml` (`allow_lifeos_delegate: true`). Excluded from headless/ephemeral runners (`ephemeral-omp`, `ephemeral-lifeos`, `claude-shim.py`, and delegated `run_omp` children).
 - **`omp 19.4.3` Profile & Bridge Hardening:**
   - `omp/agent/models.yml`: explicit `type: llama.cpp`.
   - `omp/agent/config.yml`: `tools.approvalKeys: strict`, `input.confirmExit: double`, `input.confirmInterrupt: true`, `lsp.projectConfig: false`, `lsp.localBinaries: false`, `dev.autoqaConsent: denied`.

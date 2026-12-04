@@ -6,12 +6,12 @@ Private, local-first **Personal AI Assistant**: **LifeOS** (intent/DA system) + 
 
 | Path | Role |
 | :--- | :--- |
-| `mypai.yml` | Declarative sandbox config: capabilities, mounts, env (`LIFEOS_*`, `OPENAI_BASE_URL`), KeePassXC secrets, `mypai.service` (Pulse + `paseo` sidecar), wrappers, desktop entries, install/uninstall hooks. |
+| `mypai.yml` | Declarative sandbox config: capabilities, mounts, env (`LIFEOS_*`, `OPENAI_BASE_URL`), KeePassXC secrets, `mypai.service` (Pulse), wrappers, desktop entries, install/uninstall hooks. |
 | `omp/agent/` | Canonical `omp` profile (`config.yml`, `models.yml`, `lsp.json`, `mcp.json`, `agents/`, `commands/`, `extensions/`, `memorybanks/`, `prompts/`, per-harness `skills/` & `plugins/`). Live `~/.omp` is a derived copy. |
 | `gemini/` | Canonical Antigravity/Gemini config (`config/config.json`, `config/mcp_config.json`, per-harness `skills/` & `plugins/`). Live `~/.gemini` is a derived copy. |
 | `skills/`, `plugins/` | Shared skills & plugin bundles deployed to both `~/.omp/agent/` and `~/.gemini/config/` (overlaid by per-harness dirs). |
-| `paseo/`, `lifeos/omp/` | Paseo daemon config (`~/.paseo/config.json`) and LifeOS workspace `.omp/` (`config.yml`, `WATCHDOG.{yml,md}`). |
-| `bin/`, `src/mypai/` | Launchers (`lifeos`, `ephemeral-*`, `claude-shim.py`, `lifeos-workflows-tick.ts`, `local-media-mcp`, `lifeos-mcp`, `membank-ctl`) and Python MCP servers. |
+| `lifeos/omp/` | LifeOS workspace `.omp/` (`config.yml`, `WATCHDOG.{yml,md}`). |
+| `bin/`, `src/mypai/` | Launchers (`lifeos`, `ephemeral-*`, `claude-shim.py`, `lifeos-workflows-tick.ts`, `local-media-mcp`, `lifeos-mcp`, `harness-mcp`, `membank-ctl`) and Python MCP servers. |
 | `src/omp-lifeos-overlay/` | Shadow copies + `MANIFEST.md` of host-owned LifeOS source edits (regenerated via `tools/`). |
 | `submodules/agents-shared` | Local inference (`local-router` `:21080`, chat/embed/rerank/STT/TTS/imagegen) + `sandbox-ctl`. |
 | `submodules/aur-packages` | Custom Arch PKGBUILDs (`oh-my-pi-git/src/oh-my-pi/` = installed `omp` source ground truth). |
@@ -28,8 +28,8 @@ Private, local-first **Personal AI Assistant**: **LifeOS** (intent/DA system) + 
 
 ## Roadmap (Phases 0–4)
 
-- **Phase 0 (done):** Unified `sandbox-ctl` + `mypai.yml` (`omp`, `agy`, `antigravity`, `paseo`, `lifeos`, `ephemeral-*`).
-- **Phase 1 (testing):** `local-media-mcp` (`:21080`), privacy-gated `lifeos-mcp` (`--scope=local|sanitized`), Web-only Paseo cockpit (`omp --mode rpc`, `paseo-agy-acp`).
+- **Phase 0 (done):** Unified `sandbox-ctl` + `mypai.yml` (`omp`, `agy`, `antigravity`, `lifeos`, `ephemeral-*`).
+- **Phase 1 (done):** Arch-Python stdio MCP spine — `local-media-mcp` (`:21080`), privacy-gated `lifeos-mcp` (`--scope=local|sanitized`, `--restrict-self-modify`), and `harness-mcp` (`omp` ↔ `agy` visibility & delegation, switchable `--allow-lifeos-delegate`; Paseo dropped).
 - **Phase 2:** `mypai-principal-gateway` (`:22085`) + PostgreSQL (`:5432`, `pgvector`+`pgroonga`) + `signal-cli` (`:20888`/`:20889`) + `lifeos-principal-mcp`.
 - **Phase 3:** `Dagu` (`:22080`) DAG engine + MCP, `:21080` multimodal pipelines, `:22085` approval gates.
 - **Phase 4:** On-demand `lifeos` RPC chat with hybrid RRF recall, `steer`/queue/abort, 60m idle close, Syncthing watch.
