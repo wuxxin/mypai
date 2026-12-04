@@ -14,11 +14,11 @@ Authoritative architecture reference for **MyPAI** on bare-metal Linux (Manjaro/
    - **Syncthing** (`:8384` / `:22000`) — syncs principal phone folders (future additional principal I/O channel)
    - **LifeOS Pulse** (`:31337`)
 3. **Unified Sandbox (`mypai`, Phase 0):** All three interactive harnesses — **`omp` (19.4.3)**, **`agy` (1.5.13)**, and **`antigravity` (GUI/Electron)** — share a single unified `sandbox-ctl` sandbox (`mypai`, `~/.local/sandbox/mypai`) configured declaratively via `mypai.yml`, with KeePassXC in-memory secret injection (`kpxc-secret`) and an optional host-side `isolated_helper` (auto-started with the main service) for host-only capabilities (e.g., AFK/idle state over a narrow Unix socket).
-4. **Cross-Session Visibility (`omp` Mesh + `harness-mcp` — Paseo Dropped):**
-   - `omp 19.4.3`'s per-user daemon socket lives in `~/.omp/run/daemon` (shared across sandboxes); exposes `agent://peers?json` (`#21567`) for structured peer discovery.
+4. **Cross-Session Visibility (`omp` Mesh + `peers-mcp` — Paseo & `lifeos-mcp` Dropped):**
+   - `omp 19.4.3`'s per-user daemon socket lives in `~/.omp/run/daemon/daemon.sock` (shared across sandboxes); runs the global `agents/room` v3 switchboard and exposes `agent://peers?json` (`#21567`).
    - `omp` joins `agent://peers` / `agent://<pid>` in **interactive** and **`--mode rpc`** modes (not `--mode acp` or `-p`), supports caller-chosen `--session-id` / RPC `open_session(sessionId)` (`19.4.2`), and merges lagged RPC streaming deltas (`#16139`).
-   - **`harness-mcp`** (Arch Python 3.14 stdio MCP, ~20 MiB, replacing Paseo's ~350–525 MiB Node tree) gives both `omp` and `agy` live visibility across **all** running sessions (`lifeos-omp`, `omp` daemon, Antigravity GUI `ConversationService`, Pulse) plus direct `omp` ↔ `agy` delegation with a switchable `allow_lifeos_delegate` privacy boundary.
-5. **Privacy Firewall:** `~/agent-private/lifeos/USER` and `MEMORY` stay local (`qwen3.8-flash-next` via `:21080`). Cloud `agy` sessions receive only explicitly permitted/sanitized project specs via `lifeos-mcp --scope=sanitized`.
+   - **`peers-mcp`** (Arch Python 3.14 stdio MCP, ~20 MiB, replacing Paseo's ~350–525 MiB Node tree) attaches directly to `daemon.sock` for real-time visibility and live steering into running `omp`/`lifeos` terminals, spawns persistent `omp --mode rpc` & `agy acp` workers (with strict ownership-gated `abort_peer`/`stop_peer`), and runs clean JSON `run_once` tasks with a hot-reloaded `allow_lifeos_delegate` gate.
+5. **Privacy Firewall:** `~/agent-private/lifeos/USER` and `MEMORY` stay local (`qwen3.8-flash-next` via `:21080`). Cloud `agy` sessions run with `peers-mcp --scope=sanitized` (which hides local paths/content and gates `lifeos` delegation behind `~/.config/mypai/peers-mcp.yml`).
 6. **Python App Governance Rule:** Before implementing any Python component (`sandbox-ctl`, `mypai-principal-gateway`, MCP servers, `isolated_helper`), confirm architecture and libraries with the principal and check whether dependencies are available in **Arch official repos / AUR** vs. requiring a `uv` venv.
 
 ---
@@ -40,14 +40,14 @@ flowchart TB
         IsoHelper["mypai-helper.service (isolated_helper)\nHost-side AFK/Idle Monitor -> narrow Unix socket"]
     end
 
-    subgraph Phase1["Phase 1: Shared Capability Spine & Paseo Cockpit"]
-        Paseo["Paseo Daemon (Web-only, ~120 MiB)\nWeb/Mobile Cockpit + paseo run + MCP"]
+    subgraph Phase1["Phase 1: Shared Capability Spine & Native Mesh (Zero Node Daemons)"]
         MediaMCP["local-media-mcp\nSTT :20090 | TTS :20095 | Embed :20082 | Img :20100"]
-        LifeOSMCP["lifeos-mcp (Privacy Firewall)\n--scope=local -> omp (full USER/MEMORY)\n--scope=sanitized -> agy (project specs only)"]
+        PeersMCP["peers-mcp (daemon.sock + RPC/ACP)\n--scope=local -> omp | --scope=sanitized -> agy\nLive steering + owned workers + JSON run_once"]
     end
 
     subgraph Phase2["Phase 2: Deterministic Principal Gateway (~15 MiB, 0 LLM)"]
         PGW["mypai-principal-gateway (:22085)\nNotifications | Approvals | Files/Attachments | Voice STT | Chat\nChannels: Signal (:20888/:20889) + Future Syncthing Folders"]
+        PrincipalMCP["lifeos-principal-mcp\nNotify | Approvals | Conversations | Signal I/O"]
     end
 
     subgraph Phase3["Phase 3: Slim Workflow Engine (~30 MiB)"]
@@ -62,11 +62,11 @@ flowchart TB
         Router["local-router (:21080)\nStrata :20080 (concurrency=1) + Media"]
     end
 
-    User <--> Paseo
     User --> Dagu
     User <--> Signal
     User <--> Syncthing
     User --> AGYGUI
+    User --> OMP
 
     IsoHelper -- "Narrow Unix socket" --> Sandbox
     KPXC -- "In-memory env at launch" --> Sandbox
@@ -76,24 +76,25 @@ flowchart TB
     PGW <--> PG
     PGW --> Router
     PGW <--> Dagu
-    PGW <--> Paseo
+    PGW -- "omp --mode rpc (Phase 4 chat)" --> OMP
 
-    Dagu -- "paseo run (live in cockpit)" --> Paseo
     Dagu --> Router
-    Paseo -- "omp --mode rpc (agent://peers)" --> OMP
-    Paseo -- "paseo-agy-acp" --> AGY
+    Dagu -- "direct omp / agy runs" --> Sandbox
 
     OMP <--> MediaMCP
-    OMP <-- "--scope=local" --> LifeOSMCP
+    OMP <-- "--scope=local" --> PeersMCP
     OMP <--> Dagu
-    OMP <--> PGW
+    OMP <--> PrincipalMCP
     AGY <--> MediaMCP
-    AGY <-- "--scope=sanitized" --> LifeOSMCP
+    AGY <-- "--scope=sanitized" --> PeersMCP
     AGY <--> Dagu
+    AGY <--> PrincipalMCP
 
+    PeersMCP -- "daemon.sock (agents/room) + RPC/ACP" --> OMP
+    PeersMCP -- "agy acp" --> AGY
+    PeersMCP --> Pulse
     MediaMCP --> Router
-    LifeOSMCP --> Pulse
-    LifeOSMCP --> PG
+    PrincipalMCP --> PGW
 ```
 
 ---
@@ -288,18 +289,15 @@ gui_entries:
 
 ---
 
-## 4. Phase 1 — Shared Capability Spine & `harness-mcp`
+## 4. Phase 1 — Shared Capability Spine (`local-media-mcp` & `peers-mcp`)
 
-Three local Arch-Python stdio MCP servers connect `omp`, `agy`, `LifeOS`, and `Dagu` over stdin/stdout pipes (zero new venvs, zero Node daemons, zero extra ports):
+Two local Arch-Python stdio MCP servers connect `omp`, `agy`, `LifeOS`, and `Dagu` over stdin/stdout pipes (zero new venvs, zero Node daemons, zero extra ports; Paseo and redundant `lifeos-mcp` dropped):
 
 1. **`local-media-mcp`** (`src/mypai/mcp/local_media.py`, `bin/local-media-mcp`) — wraps `local-router` (`:21080`):
    - Tools: `list_media_models`, `transcribe_audio` (Whisper `:20090`), `speak_text` (Kokoro `:20095`), `embed_text` (`qwen3-embedding` `:20082`), `generate_image` (`z-image-turbo` `:20100`).
-2. **`lifeos-mcp`** (`src/mypai/mcp/lifeos.py`, `bin/lifeos-mcp`) — Privacy Firewall:
-   - `--scope=sanitized` (registered in `agy`): `lifeos_policy`, `list_allowed_files`, `read_allowed_file`, `search_allowed_files`, `pulse_health`. Default allowlist: `~/agent-shared` + sandbox shadow dotfiles (`~/.omp`, `~/.gemini`, `~/.ssh`, `~/.gnupg`); hard-blocks `~/agent-private`, `~/.config/sandbox-ctl`, `USER/`, `MEMORY/`, `TELOS.md`, secret/key files, and Postgres. Optional `--restrict-self-modify` (or `LIFEOS_RESTRICT_SELF_MODIFY=1`) also blocks `~/.omp`, `~/.claude`, and `~/.gemini`.
-   - `--scope=local` (registered in `omp` & `ephemeral-lifeos`): adds `read_telos`, `read_lifeos_file`, `search_lifeos_memory`, `pulse_status` (`/healthz` + `/api/menubar`), and read-only `query_postgres` (`:5432`).
-3. **`harness-mcp`** (`src/mypai/mcp/harness.py`, `bin/harness-mcp`) — Cross-Harness Visibility & Delegation (Replaces Paseo):
-   - Tools: `harness_policy`, `list_active_harnesses` (scans `/proc` + `omp ps --json` over `daemon.sock` + Pulse `:31337/healthz` + Antigravity `ConversationService`), `run_omp` (`omp -p --mode=json --session-id=...`), `run_agy` (`/usr/bin/agy -p --output-format stream-json`), `antigravity_conversations`.
-   - Switchable privacy boundary: in `--scope=sanitized`, `run_omp` allows `~/agent-shared` and blocks `~/agent-private` unless `--allow-lifeos-delegate` / `HARNESS_ALLOW_LIFEOS_DELEGATE=1` / `~/.config/mypai/harness-mcp.yml` is enabled. Excluded from headless/ephemeral runners (`ephemeral-omp`, `ephemeral-lifeos`, `claude-shim.py`, and delegated `run_omp` children).
+2. **`peers-mcp`** (`src/mypai/mcp/peers.py`, `bin/peers-mcp`) — Unified Cross-Harness Visibility, Live Steering & Workers:
+   - Tools: `peers_policy`, `list_peers` (live `daemon.sock` `agents/room` v3 roster + managed workers + `antigravity-gui` + Pulse `:31337/healthz`), `send_peer` (steers live `omp`/`lifeos` terminals over `daemon.sock` addressing `"Main"` or managed `omp-rpc`/`agy-acp` workers, `wait_reply=True`), `read_inbox`, `spawn_peer` (`omp-rpc` | `agy-acp`), `abort_peer` / `stop_peer` (ownership-gated to managed workers only), `run_once` (`omp -p --mode=json` | `agy -p --output-format stream-json`).
+   - Switchable privacy boundary: in `--scope=sanitized`, `~/agent-shared` is allowed and `~/agent-private` is gated by hot-reloaded `allow_lifeos_delegate` in `~/.config/mypai/peers-mcp.yml` (or `--allow-lifeos-delegate` / `PEERS_ALLOW_LIFEOS_DELEGATE=1`). Excluded from headless/ephemeral runners (`ephemeral-omp`, `ephemeral-lifeos`, `claude-shim.py`, and spawned `omp` children).
 
 ---
 

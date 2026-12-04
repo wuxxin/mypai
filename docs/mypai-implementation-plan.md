@@ -39,24 +39,22 @@ Step-by-step execution plan for [docs/mypai-architecture.md](mypai-architecture.
 
 ---
 
-## Phase 1 — Shared Capability Spine & `harness-mcp` *(Done & Verified on `omp 19.4.3`; Paseo Dropped)*
+## Phase 1 — Shared Capability Spine & `peers-mcp` *(Done & Verified on `omp 19.4.3`; Paseo & `lifeos-mcp` Dropped)*
 
-**Goal:** Give `omp` and `agy` shared local media, privacy-gated LifeOS tools, and lightweight cross-harness visibility & delegation (`harness-mcp`) without Paseo's ~350–525 MiB Node overhead.
+**Goal:** Give `omp` and `agy` shared local media (`local-media-mcp`) and unified native cross-harness visibility, live steering, and worker spawning (`peers-mcp`) without Paseo's ~350–525 MiB Node overhead or redundant file-wrapper MCPs.
 
 ### Deliverables
-1. **Architecture & Library Sign-off** for `local-media-mcp`, `lifeos-mcp`, and `harness-mcp` (Arch system Python 3.14 packages: `python-mcp`, `python-httpx`, `python-pydantic`, `python-starlette`, `python-asyncpg` — zero new venvs). *(Done)*
+1. **Architecture & Library Sign-off** for `local-media-mcp` and `peers-mcp` (Arch system Python 3.14 packages: `python-mcp`, `python-httpx`, `python-pydantic`, `python-starlette`, `python-asyncpg` — zero new venvs). *(Done)*
 2. **`local-media-mcp`:** Wraps `local-router` (`:21080`) for `transcribe_audio` (`:20090`), `speak_text` (`:20095`), `embed_text` (`:20082`), `generate_image` (`:20100`); registered in both `omp/agent/mcp.json` and `gemini/config/mcp_config.json`. *(Done & verified live from `agy`)*
-3. **`lifeos-mcp` (Privacy Firewall):** *(Done & verified live)*
-   - `--scope=local` (for `omp`, plus `--only-mcp lifeos-mcp` in `bin/ephemeral-lifeos`): full read/search over `~/agent-private/lifeos/USER/MEMORY`, `TELOS.md`, Pulse `:31337`, and read-only Postgres `:5432`.
-   - `--scope=sanitized` (for `agy`): read-only access to explicitly allowed project specs/tasks and workflow status; hard-blocks `USER/` secrets and personal journals.
-4. **`harness-mcp` (Cross-Harness Visibility & Delegation — Replaces Paseo):** *(Done)*
-   - Real-time visibility across ALL running harnesses (`lifeos-omp`, `omp-session`, `omp-rpc`, `omp-daemon` mesh, `antigravity-gui`, `agy-cli`, `lifeos-pulse`, plus Antigravity `ConversationService`).
-   - Direct `omp` ↔ `agy` delegation (`run_omp`, `run_agy`, `antigravity_conversations`) with a **switchable** `allow_lifeos_delegate` privacy boundary (`--scope=sanitized` blocks `~/agent-private` by default; toggleable via `--allow-lifeos-delegate`, `HARNESS_ALLOW_LIFEOS_DELEGATE=1`, or `~/.config/mypai/harness-mcp.yml`).
-   - Registered in both `omp/agent/mcp.json` (`--scope=local`) and `gemini/config/mcp_config.json` (`--scope=sanitized`). Paseo removed cleanly from `mypai.yml` and MCP configs.
+3. **`peers-mcp` (Unified Cross-Harness Mesh, Steering & Workers — Replaces Paseo):** *(Done & verified live)*
+   - Native `~/.omp/run/daemon/daemon.sock` v3 `agents/room` client (live `roster` + `peer` pushes, mid-turn steering addressing remote main agent as `"Main"`, delivery receipts, `wait_reply` + `read_inbox`).
+   - Persistent steerable workers (`spawn_peer`: `omp --mode rpc` & `agy acp`) + ownership-gated `abort_peer` / `stop_peer` (external terminals protected) + clean uniform JSON `run_once` (`omp -p --mode=json` & `agy -p --output-format stream-json`).
+   - Switchable hot-reloaded `allow_lifeos_delegate` privacy boundary (`~/.config/mypai/peers-mcp.yml`, default `~/agent-shared` allowed / `~/agent-private` blocked in `--scope=sanitized`). Excluded from headless/ephemeral runners (`ephemeral-omp`, `ephemeral-lifeos`, `claude-shim.py`, and spawned `omp` children).
+   - Paseo and redundant `lifeos-mcp` cleanly removed from `mypai.yml`, MCP configs, and repo.
 
 ### Phase 1 Test Battery *(Passing)*
-- **Unit / Contract:** `make all` (`32/32` Python unit tests incl. `test_lifeos_mcp.py`, `test_local_media_mcp.py`, `test_harness_mcp.py`, `test_claude_shim.py`; `24/24` `OmpHooksBridge` tests incl. parallel tool-call regression for `omp >= 19.4.2`).
-- **Integration:** Verified live `local-media-mcp`, `lifeos-mcp --scope=sanitized`, `harness-mcp` (`list_active_harnesses` discovering live terminal `lifeos`, `omp` daemon, Pulse, and Antigravity GUI), and `make bridge-smoke`.
+- **Unit / Contract:** `make all` (`29/29` Python unit tests incl. multi-perspective `test_peers_mcp.py` over real mock Unix socket `daemon.sock` + `omp-rpc` + `agy-acp` + `run_once` + ownership gate, `test_local_media_mcp.py`, `test_claude_shim.py`; `24/24` `OmpHooksBridge` tests incl. parallel tool-call regression for `omp >= 19.4.2`).
+- **Live Integration:** Verified `local-media-mcp` (`list_media_models`, 15 models), `peers-mcp` (`list_peers` live mesh discovery + two-way `daemon.sock` delivery to terminal `lifeos` returning `outcome: "woken"`), and `make bridge-smoke`.
 
 ---
 
@@ -90,7 +88,7 @@ Step-by-step execution plan for [docs/mypai-architecture.md](mypai-architecture.
 
 ## Phase 3 — `Dagu` Workflow Engine (`:22080`)
 
-**Goal:** Deploy `Dagu` as the slim Kestra replacement wired into Paseo, `local-router` (`:21080`), and `mypai-principal-gateway` (`:22085`).
+**Goal:** Deploy `Dagu` as the slim Kestra replacement wired into `local-router` (`:21080`), `mypai-principal-gateway` (`:22085`), and direct `omp`/`agy` runs.
 
 ### Deliverables
 1. **Install & Supervise `dagu` (`dagu.service`, port `22080`):**
@@ -105,7 +103,7 @@ Step-by-step execution plan for [docs/mypai-architecture.md](mypai-architecture.
 ### Phase 3 Test Battery
 - **YAML Schema & Dry-Run Validation:** Lint/validate all DAGs in `mypai/workflows/dagu/`.
 - **Concurrency Test:** Trigger 2 overlapping Strata DAG runs and verify strict `queue` serialization (zero concurrent `:20080` calls).
-- **End-to-End Smoke:** Trigger hybrid DAG from Signal `/workflow`, approve human gate via Signal 👍, verify Paseo Web UI shows the spawned `omp`/`agy` runs live, and confirm Dagu RSS ≤ 50 MiB.
+- **End-to-End Smoke:** Trigger hybrid DAG from Signal `/workflow`, approve human gate via Signal 👍, verify Dagu Web UI + `peers-mcp:list_peers` show the spawned `omp`/`agy` runs live, and confirm Dagu RSS ≤ 50 MiB.
 
 ---
 
