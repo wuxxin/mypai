@@ -140,6 +140,27 @@ def test_sanitized_config_yaml_still_hard_blocks_agent_private(tmp_path: Path) -
     assert shared_code.resolve() in policy.allowed_roots
 
 
+def test_sanitized_restrict_self_modify_blocks_omp_claude_gemini(tmp_path: Path) -> None:
+    home, _, private_lifeos = _build_fixture_tree(tmp_path)
+    (home / ".gemini").mkdir(parents=True)
+    (home / ".gemini" / "config.json").write_text("{}\n", encoding="utf-8")
+
+    policy = SanitizedPolicy.load(home_dir=home, restrict_self_modify=True)
+    assert policy.restrict_self_modify is True
+    assert (home / ".omp").resolve() not in policy.allowed_roots
+    assert (home / ".gemini").resolve() not in policy.allowed_roots
+    assert (home / ".omp").resolve() in policy.denied_roots
+    assert (home / ".gemini").resolve() in policy.denied_roots
+
+    svc = LifeOSService(scope="sanitized", lifeos_dir=private_lifeos, sanitized_policy=policy)
+    with pytest.raises(PermissionError):
+        svc.read_allowed_file(str(home / ".omp" / "agent" / "config.yml"))
+    with pytest.raises(PermissionError):
+        svc.read_allowed_file(str(home / ".gemini" / "config.json"))
+    # .ssh/config remains allowed
+    assert "Host example" in svc.read_allowed_file(str(home / ".ssh" / "config"))["content"]
+
+
 def test_local_scope_reads_telos_memory_and_blocks_escape_and_env(tmp_path: Path) -> None:
     home, shared_code, private_lifeos = _build_fixture_tree(tmp_path)
     policy = SanitizedPolicy.load(home_dir=home)

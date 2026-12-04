@@ -91,6 +91,7 @@ class SanitizedPolicy:
     denied_roots: tuple[Path, ...] = field(default_factory=tuple)
     denied_dir_names: frozenset[str] = SANITIZED_DENIED_DIR_NAMES
     denied_file_patterns: tuple[str, ...] = SECRET_FILENAME_PATTERNS + SANITIZED_EXTRA_DENY_PATTERNS
+    restrict_self_modify: bool = False
 
     @classmethod
     def load(
@@ -98,51 +99,78 @@ class SanitizedPolicy:
         config_path: Path | None = None,
         home_dir: Path | None = None,
         explicit_roots: list[Path] | None = None,
+        restrict_self_modify: bool = False,
     ) -> SanitizedPolicy:
         home = (home_dir or Path.home()).resolve()
-        # Only truly private roots are hard-denied; sandbox shadow dotfiles
-        # (.omp/.claude, .gemini, .ssh, .gnupg) hold config/known_hosts without
-        # private keys, and SECRET_FILENAME_PATTERNS still blocks any key/secret files.
-        hard_denied = (
+        cfg_file = config_path
+        if cfg_file is None:
+            env_cfg = os.environ.get("LIFEOS_MCP_SANITIZED_CONFIG")
+            cfg_file = (
+                Path(env_cfg).expanduser()
+                if env_cfg
+                else Path(DEFAULT_SANITIZED_CONFIG_PATH).expanduser()
+            )
+
+        loaded_cfg: dict[str, Any] = {}
+        if explicit_roots is None and cfg_file.is_file():
+            loaded = yaml.safe_load(cfg_file.read_text(encoding="utf-8")) or {}
+            if not isinstance(loaded, dict):
+                raise ValueError(
+                    f"Invalid sanitized allowlist config (expected mapping): {cfg_file}"
+                )
+            loaded_cfg = loaded
+
+        env_restrict = os.environ.get("LIFEOS_RESTRICT_SELF_MODIFY", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
+        effective_restrict = (
+            restrict_self_modify or env_restrict or bool(loaded_cfg.get("restrict_self_modify"))
+        )
+
+        # Only truly private roots are hard-denied by default; sandbox shadow dotfiles
+        # (.omp/.claude, .gemini, .ssh, .gnupg) hold config/known_hosts without private
+        # keys, and SECRET_FILENAME_PATTERNS still blocks any key/secret files.
+        # --restrict-self-modify adds .omp/.claude/.gemini to the deny list.
+        hard_denied_list: list[Path] = [
             (home / "agent-private").resolve(),
             (home / ".config" / "sandbox-ctl").resolve(),
-        )
+        ]
+        denied_dir_names = set(SANITIZED_DENIED_DIR_NAMES)
+        if effective_restrict:
+            hard_denied_list.extend(
+                [
+                    (home / ".omp").resolve(),
+                    (home / ".claude").resolve(),
+                    (home / ".gemini").resolve(),
+                ]
+            )
+            denied_dir_names.update({".omp", ".claude", ".gemini"})
+        hard_denied = tuple(hard_denied_list)
 
         if explicit_roots is not None:
             raw_roots = explicit_roots
-        else:
-            cfg_file = config_path
-            if cfg_file is None:
-                env_cfg = os.environ.get("LIFEOS_MCP_SANITIZED_CONFIG")
-                cfg_file = (
-                    Path(env_cfg).expanduser()
-                    if env_cfg
-                    else Path(DEFAULT_SANITIZED_CONFIG_PATH).expanduser()
-                )
-
+        elif loaded_cfg:
             raw_roots = []
-            if cfg_file.is_file():
-                loaded = yaml.safe_load(cfg_file.read_text(encoding="utf-8")) or {}
-                if not isinstance(loaded, dict):
-                    raise ValueError(
-                        f"Invalid sanitized allowlist config (expected mapping): {cfg_file}"
-                    )
-                entries = loaded.get("allowed_roots", [])
-                if not isinstance(entries, list):
-                    raise ValueError(f"allowed_roots must be a list in {cfg_file}")
-                for entry in entries:
-                    if isinstance(entry, str) and entry.strip():
-                        raw_roots.append(Path(os.path.expandvars(entry)).expanduser())
-            else:
-                for candidate in (
-                    home / "agent-shared",
-                    home / ".omp",
-                    home / ".gemini",
-                    home / ".ssh",
-                    home / ".gnupg",
-                ):
-                    if candidate.is_dir():
-                        raw_roots.append(candidate)
+            entries = loaded_cfg.get("allowed_roots", [])
+            if not isinstance(entries, list):
+                raise ValueError(f"allowed_roots must be a list in {cfg_file}")
+            for entry in entries:
+                if isinstance(entry, str) and entry.strip():
+                    raw_roots.append(Path(os.path.expandvars(entry)).expanduser())
+        else:
+            raw_roots = []
+            for candidate in (
+                home / "agent-shared",
+                home / ".omp",
+                home / ".gemini",
+                home / ".ssh",
+                home / ".gnupg",
+            ):
+                if candidate.is_dir():
+                    raw_roots.append(candidate)
 
         # Filter out any root that overlaps with hard-denied roots
         safe_roots: list[Path] = []
@@ -159,6 +187,8 @@ class SanitizedPolicy:
         return cls(
             allowed_roots=tuple(safe_roots),
             denied_roots=hard_denied,
+            denied_dir_names=frozenset(denied_dir_names),
+            restrict_self_modify=effective_restrict,
         )
 
     def validate_path(self, raw_path: str) -> Path:
@@ -245,6 +275,7 @@ class LifeOSService:
         if self.scope == "sanitized":
             return {
                 "scope": "sanitized",
+                "restrict_self_modify": self.policy.restrict_self_modify,
                 "allowed_roots": [str(r) for r in self.policy.allowed_roots],
                 "denied_roots": [str(r) for r in self.policy.denied_roots],
                 "denied_dir_names": sorted(self.policy.denied_dir_names),
@@ -658,10 +689,19 @@ def main(argv: list[str] | None = None) -> None:
         default=None,
         help=f"Pulse base URL (default: {DEFAULT_PULSE_BASE_URL})",
     )
+    parser.add_argument(
+        "--restrict-self-modify",
+        action="store_true",
+        default=False,
+        help="Also deny ~/.omp, ~/.claude, and ~/.gemini in sanitized scope",
+    )
     args = parser.parse_args(argv)
 
     cfg_path = Path(args.sanitized_config).expanduser() if args.sanitized_config else None
-    policy = SanitizedPolicy.load(config_path=cfg_path)
+    policy = SanitizedPolicy.load(
+        config_path=cfg_path,
+        restrict_self_modify=args.restrict_self_modify,
+    )
     lifeos_dir = Path(args.lifeos_dir).expanduser() if args.lifeos_dir else None
 
     server = create_server(
