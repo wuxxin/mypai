@@ -13,11 +13,11 @@ Authoritative architecture reference for **MyPAI** on bare-metal Linux (Manjaro/
    - **`signal-cli`** (`:20887` TCP / `:20888` HTTP SSE & JSON-RPC / `:20889` Go REST API)
    - **Syncthing** (`:8384` / `:22000`) — syncs principal phone folders (future additional principal I/O channel)
    - **LifeOS Pulse** (`:31337`)
-3. **Unified Sandbox (`mypai`, Phase 0):** All three interactive harnesses — **`omp` (19.4.1)**, **`agy` (1.5.13)**, and **`antigravity` (GUI/Electron)** — share a single unified `sandbox-ctl` sandbox (`mypai`, `~/.local/sandbox/mypai`) configured declaratively via `mypai.yml`, with KeePassXC in-memory secret injection (`kpxc-secret`) and an optional host-side `isolated_helper` (auto-started with the main service) for host-only capabilities (e.g., AFK/idle state over a narrow Unix socket).
+3. **Unified Sandbox (`mypai`, Phase 0):** All three interactive harnesses — **`omp` (19.4.3)**, **`agy` (1.5.13)**, and **`antigravity` (GUI/Electron)** — share a single unified `sandbox-ctl` sandbox (`mypai`, `~/.local/sandbox/mypai`) configured declaratively via `mypai.yml`, with KeePassXC in-memory secret injection (`kpxc-secret`) and an optional host-side `isolated_helper` (auto-started with the main service) for host-only capabilities (e.g., AFK/idle state over a narrow Unix socket).
 4. **Cross-Session Visibility (`omp` Mesh + Paseo):**
-   - `omp 19.4.1`'s per-user daemon socket lives in `~/.omp/run/daemon` (shared across sandboxes).
-   - `omp` joins `agent://peers` / `agent://<pid>` in **interactive** and **`--mode rpc`** modes (not `--mode acp` or `-p`).
-   - **Paseo** (Web-only, no Electron) drives `omp` via **`--mode rpc`** (preserving two-way `agent://peers` visibility with terminal `lifeos`) and `agy` via **`paseo-agy-acp`** (ToS-clean cloud quota), exposing a unified Web/Mobile cockpit and MCP server.
+   - `omp 19.4.3`'s per-user daemon socket lives in `~/.omp/run/daemon` (shared across sandboxes); exposes `agent://peers?json` (`#21567`) for structured peer discovery.
+   - `omp` joins `agent://peers` / `agent://<pid>` in **interactive** and **`--mode rpc`** modes (not `--mode acp` or `-p`), supports caller-chosen `--session-id` / RPC `open_session(sessionId)` (`19.4.2`), and merges lagged RPC streaming deltas (`#16139`).
+   - **Paseo** (Web-only, no Electron; `mypai.service` sidecar) drives `omp` via **`--mode rpc`** (preserving two-way `agent://peers` visibility with terminal `lifeos`) and `agy` via **`paseo-agy-acp`** (ToS-clean cloud quota), exposing a unified Web/Mobile cockpit and MCP server.
 5. **Privacy Firewall:** `~/agent-private/lifeos/USER` and `MEMORY` stay local (`qwen3.8-flash-next` via `:21080`). Cloud `agy` sessions receive only explicitly permitted/sanitized project specs via `lifeos-mcp --scope=sanitized`.
 6. **Python App Governance Rule:** Before implementing any Python component (`sandbox-ctl`, `mypai-principal-gateway`, MCP servers, `isolated_helper`), confirm architecture and libraries with the principal and check whether dependencies are available in **Arch official repos / AUR** vs. requiring a `uv` venv.
 
@@ -30,7 +30,7 @@ flowchart TB
     User["Principal (Browser / Terminal / Antigravity GUI / Signal Phone / Syncthing)"]
 
     subgraph Sandbox["Phase 0: Unified mypai Sandbox (sandbox-ctl Python + mypai.yml)"]
-        OMP["omp 19.4.1 (--mode rpc / TUI)\nLifeOS + OmpHooksBridge + agent://peers"]
+        OMP["omp 19.4.3 (--mode rpc / TUI)\nLifeOS + OmpHooksBridge + agent://peers"]
         AGY["agy 1.5.13 (CLI / ACP)\nAntigravity Abo (ToS-Clean)"]
         AGYGUI["antigravity (GUI / Electron)\nShared sandbox + GUI capabilities"]
         Pulse["LifeOS Pulse (:31337, mypai.service)"]
@@ -336,6 +336,7 @@ The **Principal Gateway** is the single deterministic I/O router between the pri
 - **Modes:** `async` (`POST callback_url` with 3× backoff) and `wait` (long-poll unblocked via Postgres `LISTEN principal_approval_resolved`, fail-closed on TTL).
 - **TTL Reaper (every 10 s):** Expires overdue `pending` rows, unblocks waiters, notifies principal `"⏱️ Expired [AP-XX]"`.
 - **Questions on a pending approval:** Swipe-replying with a question (not `y/n/approve/deny`) keeps `[AP-XX]` pending and forwards the question to LifeOS Chat with `[AP-XX]`'s summary injected.
+- **Bidirectional Terminal ↔ Signal Approvals (`omp >= 19.4.3`, `#21356`):** Extensions can answer tool approvals programmatically on the user's behalf (first answer wins and closes the terminal dialog with a notice), enabling `OmpHooksBridge.ts` to mirror interactive `tool_approval_requested` prompts to `:22085/v1/approvals` without blocking keyboard resolution.
 
 ### 5.5 PostgreSQL (`:5432`) Schema (`mypai_gateway`)
 - `principal_inbound_dedup (channel, sender_id, envelope_ts, event_kind)` — PK dedup for SSE reconnects & future Syncthing file events.

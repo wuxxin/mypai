@@ -526,4 +526,66 @@ appendFileSync(${JSON.stringify(eventsPath)}, JSON.stringify({ ...d, _hook: "Oth
     expect(evs[1]!._hook).toBe("BlockerText");
     expect(evs[1]!.tool_use_id).toBe("c2");
   });
+
+  test("parallel tool_call / tool_result batch (omp >= 19.4.2): all hooks dispatch cleanly and mirror stays valid JSONL", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "bridge-parallel-"));
+    const eventsPath = join(dir, "events.jsonl");
+    const recScript = join(dir, "rec.ts");
+    writeFileSync(recScript, `import { appendFileSync } from "fs";
+const txt = (await Bun.stdin.text()).trim();
+appendFileSync(${JSON.stringify(eventsPath)}, txt + "\\n");
+`);
+    const rec = `bun ${recScript}`;
+    const s = scenarioIn(dir, {
+      hooks: {
+        PreToolUse: [{ matcher: "Read|Bash", hooks: [{ type: "command", command: rec }] }],
+        PostToolUse: [{ matcher: "Read|Bash", hooks: [{ type: "command", command: rec }] }],
+      },
+    });
+    const pi = await bootAndLoad(s);
+    const branch: unknown[] = [
+      {
+        type: "message",
+        timestamp: "2026-12-04T12:00:00.000Z",
+        message: {
+          role: "assistant",
+          content: [
+            { type: "toolCall", id: "p1", name: "read", arguments: { path: "a.ts" } },
+            { type: "toolCall", id: "p2", name: "read", arguments: { path: "b.ts" } },
+            { type: "toolCall", id: "p3", name: "bash", arguments: { command: "echo ok" } },
+          ],
+        },
+      },
+    ];
+    const ctx = { sessionManager: { getSessionId: () => "sid-parallel-1", getBranch: () => branch } };
+
+    // Fire 3 concurrent PreToolUse calls
+    await Promise.all([
+      fire(pi, "tool_call", { toolName: "read", toolCallId: "p1", input: { path: "a.ts" } }, ctx),
+      fire(pi, "tool_call", { toolName: "read", toolCallId: "p2", input: { path: "b.ts" } }, ctx),
+      fire(pi, "tool_call", { toolName: "bash", toolCallId: "p3", input: { command: "echo ok" } }, ctx),
+    ]);
+
+    // Append results and fire 3 concurrent PostToolUse calls
+    branch.push(
+      { type: "message", timestamp: "2026-12-04T12:00:01.000Z", message: { role: "toolResult", toolCallId: "p1", content: "A", isError: false } },
+      { type: "message", timestamp: "2026-12-04T12:00:01.000Z", message: { role: "toolResult", toolCallId: "p2", content: "B", isError: false } },
+      { type: "message", timestamp: "2026-12-04T12:00:01.000Z", message: { role: "toolResult", toolCallId: "p3", content: "ok", isError: false } },
+    );
+    await Promise.all([
+      fire(pi, "tool_result", { toolName: "read", toolCallId: "p1", input: { path: "a.ts" }, content: "A", isError: false }, ctx),
+      fire(pi, "tool_result", { toolName: "read", toolCallId: "p2", input: { path: "b.ts" }, content: "B", isError: false }, ctx),
+      fire(pi, "tool_result", { toolName: "bash", toolCallId: "p3", input: { command: "echo ok" }, content: "ok", isError: false }, ctx),
+    ]);
+
+    const evs = s.events();
+    expect(evs).toHaveLength(6);
+    const mirrorPath = String(evs[0]!.transcript_path);
+    const lines = readFileSync(mirrorPath, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    // 1 assistant message with 3 tool_use blocks + 3 user tool_result entries
+    expect(lines).toHaveLength(4);
+    expect(lines[0].message.content).toHaveLength(3);
+    const resultIds = lines.slice(1).map((l) => l.message.content[0].tool_use_id);
+    expect(resultIds).toEqual(["p1", "p2", "p3"]);
+  });
 });

@@ -32,6 +32,7 @@ stt:
 
 # Keep LifeOS transcripts clean and lightweight: skip inline SVG rendering and emoji reaction calls.
 tui:
+  titlePrefix: "[LifeOS] "
   renderSvg: false
   reactions: false
 

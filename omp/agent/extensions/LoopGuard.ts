@@ -40,11 +40,11 @@ export interface Detection { episodeKey: string; message: string }
 
 /** Pure detector core — exported for tests. */
 export const detectors = {
-  detectExactRepeat(window: WindowEntry[], sig: string): Detection | null {
+  detectExactRepeat(window: WindowEntry[], sig: string, input?: unknown): Detection | null {
     const matches = window.filter((e) => e.sig === sig);
     if (matches.length < 3) return null;
     const tool = matches[matches.length - 1]?.tool ?? "unknown";
-    return { episodeKey: `exact:${sig}`, message: `[LOOP DETECTED] You've called ${tool} ${matches.length} times with the same input this session without progress. Last input: ${summarizeInput(undefined)}.` };
+    return { episodeKey: `exact:${sig}`, message: `[LOOP DETECTED] You've called ${tool} ${matches.length} times with the same input this session without progress. Last input: ${summarizeInput(input)}.` };
   },
   detectOscillation(window: WindowEntry[]): Detection | null {
     if (window.length < 4) return null;
@@ -96,7 +96,7 @@ export default function loopGuard(pi: ExtensionAPI): void {
 
     const sig = signatureFor(name, input);
     let detection: Detection | null = null;
-    for (const d of [detectors.detectOscillation(window), detectors.detectExactRepeat(window, sig), detectors.detectHammering(window)]) {
+    for (const d of [detectors.detectOscillation(window), detectors.detectExactRepeat(window, sig, input), detectors.detectHammering(window)]) {
       if (d && !alerted.has(d.episodeKey)) { detection = d; break; }
     }
     if (detection && lastAlert > 0 && seq - lastAlert < COOLDOWN) detection = null;

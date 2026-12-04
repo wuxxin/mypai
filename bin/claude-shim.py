@@ -186,6 +186,8 @@ class CliConfig:
     tools_flag: str | None = None
     allowed_tools: list[str] = field(default_factory=list)
     disallowed_tools: list[str] = field(default_factory=list)
+    session_id: str = ""
+    agent_name: str = ""
     positional_args: list[str] = field(default_factory=list)
     show_help: bool = False
     show_version: bool = False
@@ -275,6 +277,10 @@ def _apply_value_flag(config: CliConfig, flag: str, value: str) -> None:
         config.allowed_tools.append(value)
     elif flag in ("--disallowedTools", "--disallowed-tools"):
         config.disallowed_tools.append(value)
+    elif flag == "--session-id":
+        config.session_id = value.strip()
+    elif flag in ("--agent", "--agent-type"):
+        config.agent_name = value.strip()
 
 
 def parse_args(argv: list[str], *, stdin_is_tty: bool = True) -> CliConfig:
@@ -898,6 +904,9 @@ def build_omp_command(
     prompt_flags: list[str],
     attachment_args: list[str],
     bridge_extension: str | None = None,
+    *,
+    session_id: str | None = None,
+    agent_name: str | None = None,
 ) -> list[str]:
     args = [
         omp_bin,
@@ -913,6 +922,10 @@ def build_omp_command(
         f"--model={target_model}",
         f"--thinking={target_effort}",
     ]
+    if session_id:
+        args.append(f"--session-id={session_id}")
+    if agent_name:
+        args.append(f"--agent-name={agent_name}")
     if bridge_extension:
         # omp honors an explicit -e with --no-extensions, so a caller's opt-in restores hook
         # dispatch for this run alone; skills, rules, context files and session state stay off.
@@ -968,9 +981,10 @@ def main(argv: list[str] | None = None) -> int:
                     "omp executable not found on PATH",
                     model_name=target_model,
                 )
-            # Opt-in hook bridge + a session id the bridge can attribute state to.
+            # Opt-in hook bridge + a session id unified across omp (--session-id) and bridge env.
             bridge_extension = resolve_bridge_extension()
-            child_env = child_environment(new_session_id())
+            sid = config.session_id or new_session_id()
+            child_env = child_environment(sid)
             cmd = build_omp_command(
                 omp_bin,
                 target_model,
@@ -979,6 +993,8 @@ def main(argv: list[str] | None = None) -> int:
                 prompt_flags,
                 attachment_args,
                 bridge_extension,
+                session_id=sid,
+                agent_name=config.agent_name or None,
             )
             run_res = run_omp(cmd, prompt_text, child_env)
     except ShimError as exc:

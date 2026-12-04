@@ -664,3 +664,25 @@ print(json.dumps({{
     # Missing bridge file: call succeeds, no -e appended.
     absent = run({"LIFEOS_BRIDGE": "1", "LIFEOS_BRIDGE_EXTENSION": str(tmp_path / "gone.ts")})
     assert "-e" not in absent["args"]
+    # Session id is unified across --session-id flag and OMP_SESSION_ID env.
+    assert f"--session-id={plain['session_id']}" in plain["args"]
+    assert f"--session-id={gated['session_id']}" in gated["args"]
+
+
+def test_session_id_and_agent_name_forwarded() -> None:
+    cfg = shim.parse_args(["--print", "--session-id", "custom-sid-123", "--agent", "reviewer"])
+    assert cfg.session_id == "custom-sid-123"
+    assert cfg.agent_name == "reviewer"
+
+    cmd = shim.build_omp_command(
+        "omp",
+        "llama.cpp/x",
+        "medium",
+        [],
+        [],
+        [],
+        session_id=cfg.session_id,
+        agent_name=cfg.agent_name,
+    )
+    assert "--session-id=custom-sid-123" in cmd
+    assert "--agent-name=reviewer" in cmd

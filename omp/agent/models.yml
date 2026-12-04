@@ -1,5 +1,6 @@
 providers:
   llama.cpp:
+    type: llama.cpp
     baseUrl: http://localhost:21080/v1
     auth: none
     api: openai-completions

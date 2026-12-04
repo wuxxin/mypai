@@ -115,7 +115,6 @@ hindsight:
   apiUrl: http://localhost:28888
   bankId: oh-my-pi
   scoping: per-project-tagged
-  retainMode: concise
   autoRecall: false
   autoRetain: false
   mentalModelsEnabled: true
@@ -249,6 +248,7 @@ spotlight:
   experiment:
     enabled: true
 tools:
+  approvalKeys: strict   # require click / Ctrl+Enter / Esc on approval prompts (omp >=19.4.3)
   intentTracing: false
   commandDocs: inline
   artifactSpillThreshold: 25
@@ -270,6 +270,12 @@ display:
   toolActivity: detailed   # principal's call 2026-11-28: keep per-tool detail in the transcript
 tui:
   screen: fullscreen   # app-owned alternate-screen transcript; required for Alt+/ (app.transcript.search)
+input:
+  confirmExit: double      # require double Ctrl+D on empty editor before quitting (omp >=19.4.2)
+  confirmInterrupt: true   # ask before Esc aborts a running main-agent turn (omp >=19.4.3)
+lsp:
+  projectConfig: false     # ignore repo-supplied LSP definitions; use ~/.omp/agent/lsp.json only (omp >=19.4.3)
+  localBinaries: false     # resolve LSP servers from PATH only; ignore repo-local .venv/node_modules bins (omp >=19.4.3)
 steeringMode: all
 followUpMode: all
 error:
