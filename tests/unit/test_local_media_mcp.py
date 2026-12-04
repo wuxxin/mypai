@@ -1,0 +1,168 @@
+"""Unit and contract tests for local-media-mcp."""
+
+from __future__ import annotations
+
+import base64
+import json
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from mypai.mcp.local_media import (
+    QWEN3_EMBED_QUERY_PREFIX,
+    LocalMediaClient,
+    create_server,
+)
+
+
+def _mock_client(handler: Any) -> httpx.AsyncClient:
+    return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+
+@pytest.mark.asyncio
+async def test_list_tools_contract() -> None:
+    server = create_server(base_url="http://mock:21080/v1")
+    tools = await server.list_tools()
+    names = {tool.name for tool in tools}
+    assert names == {
+        "list_media_models",
+        "transcribe_audio",
+        "speak_text",
+        "embed_text",
+        "generate_image",
+    }
+
+
+@pytest.mark.asyncio
+async def test_list_media_models() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        assert str(request.url) == "http://mock:21080/v1/models"
+        return httpx.Response(
+            200,
+            json={"data": [{"id": "whisper-1"}, {"id": "kokoro"}, {"id": "qwen3-embedding"}]},
+        )
+
+    client = LocalMediaClient(base_url="http://mock:21080/v1", http_client=_mock_client(handler))
+    res = await client.list_models()
+    assert res["models"] == ["whisper-1", "kokoro", "qwen3-embedding"]
+
+
+@pytest.mark.asyncio
+async def test_transcribe_audio_success_and_validation(tmp_path: Path) -> None:
+    sample = tmp_path / "note.wav"
+    sample.write_bytes(b"RIFF....WAVEfmt ")
+
+    captured: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["url"] = str(request.url)
+        captured["content_type"] = request.headers.get("content-type", "")
+        return httpx.Response(200, json={"text": "hello world", "language": "en", "duration": 1.2})
+
+    client = LocalMediaClient(base_url="http://mock:21080/v1", http_client=_mock_client(handler))
+    res = await client.transcribe_audio(str(sample), language="en")
+    assert res["text"] == "hello world"
+    assert res["language"] == "en"
+    assert captured["url"] == "http://mock:21080/v1/audio/transcriptions"
+    assert "multipart/form-data" in captured["content_type"]
+
+    with pytest.raises(ValueError, match="not found"):
+        await client.transcribe_audio(str(tmp_path / "missing.wav"))
+
+    empty = tmp_path / "empty.wav"
+    empty.write_bytes(b"")
+    with pytest.raises(ValueError, match="empty"):
+        await client.transcribe_audio(str(empty))
+
+
+@pytest.mark.asyncio
+async def test_speak_text_writes_file(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        assert body["model"] == "kokoro"
+        assert body["voice"] == "df_victoria"
+        assert body["input"] == "Hallo Welt"
+        return httpx.Response(200, content=b"FAKE_WAV_BYTES")
+
+    client = LocalMediaClient(
+        base_url="http://mock:21080/v1",
+        output_dir=tmp_path,
+        http_client=_mock_client(handler),
+    )
+    res = await client.speak_text("Hallo Welt", voice="df_victoria", response_format="wav")
+    out = Path(res["output_path"])
+    assert out.exists()
+    assert out.read_bytes() == b"FAKE_WAV_BYTES"
+    assert res["bytes"] == len(b"FAKE_WAV_BYTES")
+
+    with pytest.raises(ValueError, match="Unsupported response_format"):
+        await client.speak_text("test", response_format="exe")
+
+
+@pytest.mark.asyncio
+async def test_embed_text_with_query_prefix() -> None:
+    seen_input: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_input.extend(body["input"])
+        return httpx.Response(
+            200,
+            json={
+                "model": "qwen3-embedding",
+                "data": [
+                    {"index": 1, "embedding": [0.3, 0.4]},
+                    {"index": 0, "embedding": [0.1, 0.2]},
+                ],
+                "usage": {"total_tokens": 12},
+            },
+        )
+
+    client = LocalMediaClient(base_url="http://mock:21080/v1", http_client=_mock_client(handler))
+    res = await client.embed_text(["first", "second"], query_prefix=True)
+    assert res["count"] == 2
+    assert res["dimensions"] == 2
+    assert res["embeddings"] == [[0.1, 0.2], [0.3, 0.4]]
+    assert seen_input == [f"{QWEN3_EMBED_QUERY_PREFIX}first", f"{QWEN3_EMBED_QUERY_PREFIX}second"]
+
+
+@pytest.mark.asyncio
+async def test_generate_image_decodes_b64_and_saves(tmp_path: Path) -> None:
+    png_bytes = b"\x89PNG\r\n\x1a\nFAKE"
+    encoded = base64.b64encode(png_bytes).decode("ascii")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        assert body["model"] == "z-image-turbo"
+        assert body["response_format"] == "b64_json"
+        return httpx.Response(200, json={"data": [{"b64_json": encoded}]})
+
+    client = LocalMediaClient(
+        base_url="http://mock:21080/v1",
+        output_dir=tmp_path,
+        http_client=_mock_client(handler),
+    )
+    explicit = tmp_path / "out" / "hero.png"
+    res = await client.generate_image("minimalist diagram", output_path=str(explicit))
+    assert res["files"] == [str(explicit.resolve())]
+    assert explicit.read_bytes() == png_bytes
+
+
+@pytest.mark.asyncio
+async def test_server_call_tool_roundtrip(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"model": "qwen3-embedding", "data": [{"index": 0, "embedding": [1.0, 2.0, 3.0]}]},
+        )
+
+    server = create_server(
+        base_url="http://mock:21080/v1",
+        output_dir=tmp_path,
+        http_client=_mock_client(handler),
+    )
+    result = await server.call_tool("embed_text", {"texts": "hello"})
+    assert result is not None
