@@ -446,18 +446,13 @@ def create_server(
 
         sid = session_id.strip() or str(uuid.uuid4())
         # Never expose harness-mcp to delegated omp children (prevents recursive delegation).
-        child_mcp = (
-            "local-media-mcp,lifeos-mcp"
-            if (policy.scope == "local" or policy.allow_lifeos_delegate)
-            else "local-media-mcp"
-        )
         cmd = [
             omp_bin,
             "-p",
             "--no-session",
             "--no-title",
             "--mode=json",
-            f"--only-mcp={child_mcp}",
+            "--only-mcp=local-media-mcp",
             f"--session-id={sid}",
             "--cwd",
             str(target_cwd),

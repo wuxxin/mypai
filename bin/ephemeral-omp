@@ -82,5 +82,5 @@ exit_code=0
 # --no-judge: unattended one-shot runs; judge calls would steal router slots (maxInFlight=2) with no consumer.
 # --no-spotlight: output-shaping aux service (default endpoint is remote, cloud.stencil.so); nothing consumes shaped results in a one-shot run.
 # --only-mcp: exclude harness-mcp from one-shot/headless ephemeral runs so they cannot spawn cross-harness delegations.
-omp --no-session --no-title --no-judge --no-spotlight --only-mcp=local-media-mcp,lifeos-mcp "$@" || exit_code=$?
+omp --no-session --no-title --no-judge --no-spotlight --only-mcp=local-media-mcp "$@" || exit_code=$?
 exit "$exit_code"

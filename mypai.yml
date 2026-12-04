@@ -84,7 +84,7 @@ hooks:
     - 'uv pip install --python "$OMP_PYTHON_VENV/bin/python" "openadapt[browser,capture]" "arbor-agent[mcp]"'
     - 'cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/membank-ctl" "$HOME/.local/bin/membank-ctl" && chmod +x "$HOME/.local/bin/membank-ctl"'
     - 'cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/claude-shim.py" "$HOME/.local/bin/claude" && chmod +x "$HOME/.local/bin/claude"'
-    - 'for s in lifeos ephemeral-omp ephemeral-lifeos local-media-mcp lifeos-mcp harness-mcp; do cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/$s" "$HOME/.local/bin/$s" && chmod +x "$HOME/.local/bin/$s"; done'
+    - 'for s in lifeos ephemeral-omp ephemeral-lifeos local-media-mcp harness-mcp; do cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/$s" "$HOME/.local/bin/$s" && chmod +x "$HOME/.local/bin/$s"; done'
     - 'cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/lifeos-workflows-tick.ts" "$HOME/.local/bin/lifeos-workflows-tick" && chmod +x "$HOME/.local/bin/lifeos-workflows-tick"'
     - 'if [ -f "$HOME/.claude/package.json" ]; then cd "$HOME/.claude" && bun install; fi'
 

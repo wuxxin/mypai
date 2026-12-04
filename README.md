@@ -18,10 +18,9 @@
     - Specialist agent roster (`agents/orchestrator.md`, `scout.md`, `debugger.md`, `reviewer.md`, `security-reviewer.md`, `task.md`, `writer.md`, `patcher.md`, `librarian.md`, `designer.md`).
     - Shared engineering skills (`skills/`) and plugin bundles (`plugins/`) rolled out to both `omp` and `gemini`, with per-harness overrides in `omp/agent/{skills,plugins}` and `gemini/config/{skills,plugins}`.
     - Claude Code hooks bridge extension (`extensions/OmpHooksBridge.ts`).
-- **Shared MCP Spine (`src/mypai/mcp/`, `bin/{local-media-mcp,lifeos-mcp,harness-mcp}`)**:
-    - Three Arch-Python stdio MCP servers (zero new `uv` venvs, zero Node daemons):
+- **Shared MCP Spine (`src/mypai/mcp/`, `bin/{local-media-mcp,harness-mcp}`)**:
+    - Two Arch-Python stdio MCP servers (zero new `uv` venvs, zero Node daemons):
       - **`local-media-mcp`** (`:21080`): `list_media_models`, `transcribe_audio` (`whisper-1`), `speak_text` (`kokoro`), `embed_text` (`qwen3-embedding`), `generate_image` (`z-image-turbo`).
-      - **`lifeos-mcp`** (privacy firewall): `--scope=sanitized` (default for cloud `agy`: `lifeos_policy`, `list_allowed_files`, `read_allowed_file`, `search_allowed_files`, `pulse_health`; allows `~/agent-shared` and sandbox shadow dotfiles `~/.omp`/`~/.gemini`/`~/.ssh`/`~/.gnupg` while blocking `~/agent-private`, `USER/`, `MEMORY/`, `TELOS.md`, and secret/key files; optional `--restrict-self-modify` also blocks `~/.omp`/`~/.claude`/`~/.gemini`); `--scope=local` (for `omp`: adds `read_telos`, `read_lifeos_file`, `search_lifeos_memory`, `pulse_status`, and read-only `query_postgres`).
       - **`harness-mcp`** (cross-harness visibility & delegation): `harness_policy`, `list_active_harnesses` (live `lifeos-omp`, `omp-daemon` mesh, `antigravity-gui`, `lifeos-pulse`), `run_omp`, `run_agy`, `antigravity_conversations`. In `--scope=sanitized`, `run_omp` allows `~/agent-shared` and blocks `~/agent-private` by default; toggleable via `--allow-lifeos-delegate`, `HARNESS_ALLOW_LIFEOS_DELEGATE=1`, or `~/.config/mypai/harness-mcp.yml`. Headless/ephemeral runners (`ephemeral-omp`, `ephemeral-lifeos`, `claude-shim.py`, and delegated `run_omp` children) never receive `harness-mcp`.
 - **LifeOS Integration (`~/.omp/LIFEOS` via `~/.claude` symlink)**:
     - Primary immediate engineering effort: layering LifeOS into OMP (basically working, actively undergoing adjustments).

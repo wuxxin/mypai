@@ -6,13 +6,6 @@
       "command": "local-media-mcp",
       "args": []
     },
-    "lifeos-mcp": {
-      "type": "stdio",
-      "command": "lifeos-mcp",
-      "args": [
-        "--scope=local"
-      ]
-    },
     "harness-mcp": {
       "type": "stdio",
       "command": "harness-mcp",

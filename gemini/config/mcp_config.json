@@ -4,12 +4,6 @@
       "command": "/home/wuxxin/.local/bin/local-media-mcp",
       "args": []
     },
-    "lifeos-mcp": {
-      "command": "/home/wuxxin/.local/bin/lifeos-mcp",
-      "args": [
-        "--scope=sanitized"
-      ]
-    },
     "harness-mcp": {
       "command": "/home/wuxxin/.local/bin/harness-mcp",
       "args": [

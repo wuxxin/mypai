@@ -11,7 +11,7 @@ Private, local-first **Personal AI Assistant**: **LifeOS** (intent/DA system) + 
 | `gemini/` | Canonical Antigravity/Gemini config (`config/config.json`, `config/mcp_config.json`, per-harness `skills/` & `plugins/`). Live `~/.gemini` is a derived copy. |
 | `skills/`, `plugins/` | Shared skills & plugin bundles deployed to both `~/.omp/agent/` and `~/.gemini/config/` (overlaid by per-harness dirs). |
 | `lifeos/omp/` | LifeOS workspace `.omp/` (`config.yml`, `WATCHDOG.{yml,md}`). |
-| `bin/`, `src/mypai/` | Launchers (`lifeos`, `ephemeral-*`, `claude-shim.py`, `lifeos-workflows-tick.ts`, `local-media-mcp`, `lifeos-mcp`, `harness-mcp`, `membank-ctl`) and Python MCP servers. |
+| `bin/`, `src/mypai/` | Launchers (`lifeos`, `ephemeral-*`, `claude-shim.py`, `lifeos-workflows-tick.ts`, `local-media-mcp`, `harness-mcp`, `membank-ctl`) and Python MCP servers. |
 | `src/omp-lifeos-overlay/` | Shadow copies + `MANIFEST.md` of host-owned LifeOS source edits (regenerated via `tools/`). |
 | `submodules/agents-shared` | Local inference (`local-router` `:21080`, chat/embed/rerank/STT/TTS/imagegen) + `sandbox-ctl`. |
 | `submodules/aur-packages` | Custom Arch PKGBUILDs (`oh-my-pi-git/src/oh-my-pi/` = installed `omp` source ground truth). |
@@ -29,7 +29,7 @@ Private, local-first **Personal AI Assistant**: **LifeOS** (intent/DA system) + 
 ## Roadmap (Phases 0–4)
 
 - **Phase 0 (done):** Unified `sandbox-ctl` + `mypai.yml` (`omp`, `agy`, `antigravity`, `lifeos`, `ephemeral-*`).
-- **Phase 1 (done):** Arch-Python stdio MCP spine — `local-media-mcp` (`:21080`), privacy-gated `lifeos-mcp` (`--scope=local|sanitized`, `--restrict-self-modify`), and `harness-mcp` (`omp` ↔ `agy` visibility & delegation, switchable `--allow-lifeos-delegate`; Paseo dropped).
+- **Phase 1 (done):** Arch-Python stdio MCP spine — `local-media-mcp` (`:21080`) and `harness-mcp` (`omp` ↔ `agy` visibility & delegation, switchable `--allow-lifeos-delegate`; Paseo & redundant `lifeos-mcp` dropped).
 - **Phase 2:** `mypai-principal-gateway` (`:22085`) + PostgreSQL (`:5432`, `pgvector`+`pgroonga`) + `signal-cli` (`:20888`/`:20889`) + `lifeos-principal-mcp`.
 - **Phase 3:** `Dagu` (`:22080`) DAG engine + MCP, `:21080` multimodal pipelines, `:22085` approval gates.
 - **Phase 4:** On-demand `lifeos` RPC chat with hybrid RRF recall, `steer`/queue/abort, 60m idle close, Syncthing watch.
