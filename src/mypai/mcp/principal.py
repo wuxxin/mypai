@@ -1,0 +1,243 @@
+"""lifeos-principal-mcp: stdio MCP server for principal notifications, approvals, and seeds."""
+
+from __future__ import annotations
+
+import argparse
+import os
+from typing import Any, Literal
+
+import httpx
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+
+DEFAULT_GATEWAY_URL = "http://127.0.0.1:22085"
+
+
+class PrincipalGatewayClient:
+    """Thin async HTTP client for mypai-principal-gateway (:22085)."""
+
+    def __init__(
+        self,
+        *,
+        base_url: str | None = None,
+        bearer_token: str | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        self.base_url = (
+            base_url or os.environ.get("PRINCIPAL_GATEWAY_URL") or DEFAULT_GATEWAY_URL
+        ).rstrip("/")
+        self.bearer_token = (
+            bearer_token
+            if bearer_token is not None
+            else os.environ.get("PRINCIPAL_GATEWAY_TOKEN", "")
+        )
+        self._transport = transport
+
+    def _headers(self, idempotency_key: str | None = None) -> dict[str, str]:
+        headers = {"Content-Type": "application/json"}
+        if self.bearer_token:
+            headers["Authorization"] = f"Bearer {self.bearer_token}"
+        if idempotency_key:
+            headers["Idempotency-Key"] = idempotency_key
+        return headers
+
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        json_body: dict[str, Any] | None = None,
+        params: dict[str, str] | None = None,
+        idempotency_key: str | None = None,
+        timeout: float = 30.0,
+    ) -> dict[str, Any]:
+        url = f"{self.base_url}{path}"
+        async with httpx.AsyncClient(transport=self._transport, timeout=timeout) as client:
+            try:
+                resp = await client.request(
+                    method,
+                    url,
+                    json=json_body,
+                    params=params,
+                    headers=self._headers(idempotency_key),
+                )
+            except httpx.HTTPError as exc:
+                raise ToolError(f"Principal gateway unreachable at {url}: {exc}") from exc
+
+        if resp.status_code >= 400:
+            detail = resp.text[:400]
+            raise ToolError(f"Principal gateway HTTP {resp.status_code}: {detail}")
+        return resp.json() if resp.content else {"ok": True}
+
+    async def health(self) -> dict[str, Any]:
+        return await self._request("GET", "/health", timeout=5.0)
+
+    async def notify(
+        self,
+        text: str,
+        *,
+        attachments: list[str] | None = None,
+        idempotency_key: str | None = None,
+        source: str = "lifeos-principal-mcp",
+    ) -> dict[str, Any]:
+        return await self._request(
+            "POST",
+            "/v1/notify",
+            json_body={
+                "text": text,
+                "attachments": attachments or [],
+                "idempotency_key": idempotency_key,
+                "source": source,
+            },
+            idempotency_key=idempotency_key,
+            timeout=30.0,
+        )
+
+    async def ask_approval(
+        self,
+        *,
+        title: str,
+        summary: str,
+        risk: Literal["normal", "high"] = "normal",
+        mode: Literal["wait", "async"] = "wait",
+        ttl_seconds: int = 300,
+        callback_url: str | None = None,
+        idempotency_key: str | None = None,
+        source: str = "lifeos-principal-mcp",
+    ) -> dict[str, Any]:
+        timeout = float(ttl_seconds) + 15.0 if mode == "wait" else 30.0
+        return await self._request(
+            "POST",
+            "/v1/approvals",
+            json_body={
+                "source": source,
+                "title": title,
+                "summary": summary,
+                "risk": risk,
+                "mode": mode,
+                "ttl_seconds": ttl_seconds,
+                "callback_url": callback_url,
+                "idempotency_key": idempotency_key,
+            },
+            idempotency_key=idempotency_key,
+            timeout=timeout,
+        )
+
+    async def list_approvals(self, *, status: str | None = None) -> dict[str, Any]:
+        params = {"status": status} if status else None
+        return await self._request("GET", "/v1/approvals", params=params, timeout=10.0)
+
+    async def start_conversation(
+        self,
+        *,
+        topic: str,
+        message: str,
+        context_ref: dict[str, Any] | None = None,
+        ttl_seconds: int | None = None,
+        idempotency_key: str | None = None,
+        source: str = "lifeos-principal-mcp",
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "source": source,
+            "topic": topic,
+            "message": message,
+            "context_ref": context_ref or {},
+            "idempotency_key": idempotency_key,
+        }
+        if ttl_seconds is not None:
+            payload["ttl_seconds"] = ttl_seconds
+        return await self._request(
+            "POST",
+            "/v1/conversations/start",
+            json_body=payload,
+            idempotency_key=idempotency_key,
+            timeout=30.0,
+        )
+
+
+def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
+    """Create the lifeos-principal-mcp MCPServer instance."""
+    gw = client or PrincipalGatewayClient()
+    mcp = MCPServer("lifeos-principal-mcp")
+
+    @mcp.tool()
+    async def principal_notify(
+        text: str,
+        attachments: list[str] | None = None,
+        idempotency_key: str | None = None,
+        source: str = "lifeos-principal-mcp",
+    ) -> dict[str, Any]:
+        """Send a one-way notification (with optional file attachments) to the principal via Signal."""
+        return await gw.notify(
+            text,
+            attachments=attachments,
+            idempotency_key=idempotency_key,
+            source=source,
+        )
+
+    @mcp.tool()
+    async def principal_ask_approval(
+        title: str,
+        summary: str,
+        risk: Literal["normal", "high"] = "normal",
+        mode: Literal["wait", "async"] = "wait",
+        ttl_seconds: int = 300,
+        callback_url: str | None = None,
+        idempotency_key: str | None = None,
+        source: str = "lifeos-principal-mcp",
+    ) -> dict[str, Any]:
+        """Request explicit principal approval via Signal; supports blocking wait or async webhook."""
+        return await gw.ask_approval(
+            title=title,
+            summary=summary,
+            risk=risk,
+            mode=mode,
+            ttl_seconds=ttl_seconds,
+            callback_url=callback_url,
+            idempotency_key=idempotency_key,
+            source=source,
+        )
+
+    @mcp.tool()
+    async def principal_list_approvals(status: str | None = None) -> dict[str, Any]:
+        """List principal approval requests (optionally filtered by status: pending|approved|denied|expired)."""
+        return await gw.list_approvals(status=status)
+
+    @mcp.tool()
+    async def principal_start_conversation(
+        topic: str,
+        message: str,
+        context_ref: dict[str, Any] | None = None,
+        ttl_seconds: int | None = None,
+        idempotency_key: str | None = None,
+        source: str = "lifeos-principal-mcp",
+    ) -> dict[str, Any]:
+        """Send a proactive opener to the principal and persist its conversation seed (0 omp RAM until reply)."""
+        return await gw.start_conversation(
+            topic=topic,
+            message=message,
+            context_ref=context_ref,
+            ttl_seconds=ttl_seconds,
+            idempotency_key=idempotency_key,
+            source=source,
+        )
+
+    @mcp.tool()
+    async def principal_gateway_health() -> dict[str, Any]:
+        """Check health of mypai-principal-gateway (:22085), Postgres, and Signal SSE connection."""
+        return await gw.health()
+
+    return mcp
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="lifeos-principal-mcp stdio MCP server")
+    parser.add_argument("--gateway-url", default=None)
+    args = parser.parse_args(argv)
+    client = PrincipalGatewayClient(base_url=args.gateway_url)
+    server = build_server(client)
+    server.run(transport="stdio")
+
+
+if __name__ == "__main__":
+    main()

@@ -9,6 +9,10 @@
       "args": [
         "--scope=sanitized"
       ]
+    },
+    "lifeos-principal-mcp": {
+      "command": "/home/wuxxin/.local/bin/lifeos-principal-mcp",
+      "args": []
     }
   }
 }

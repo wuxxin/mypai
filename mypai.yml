@@ -45,6 +45,7 @@ general:
   secrets:
     GH_TOKEN: "kpxc://browser/important/github.com:GH_PUBLIC_READONLY"
     HF_TOKEN: "kpxc://browser/huggingface.co:HF_TOKEN_READONLY"
+    PRINCIPAL_GATEWAY_TOKEN: "kpxc://mypai/principal-gateway.local"
 
 profiles:
   antigravity-gui:
@@ -62,7 +63,7 @@ profiles:
 hooks:
   run_uninstall_before_install: true
   uninstall:
-    - 'rm -f "$HOME/.local/bin/"{arbor,coordinator,executor,openadapt,review-research,run-research,membank-ctl,claude,ephemeral-omp,lifeos,ephemeral-lifeos,lifeos-workflows-tick,local-media-mcp,lifeos-mcp,harness-mcp,peers-mcp}'
+    - 'rm -f "$HOME/.local/bin/"{arbor,coordinator,executor,openadapt,review-research,run-research,membank-ctl,claude,ephemeral-omp,lifeos,ephemeral-lifeos,lifeos-workflows-tick,local-media-mcp,lifeos-mcp,harness-mcp,peers-mcp,mypai-principal-gateway,lifeos-principal-mcp,principal-notify}'
     - 'rm -rf "$OMP_PYTHON_VENV"'
   install:
     - 'mkdir -p "$HOME/.local/bin" "$HOME/.omp/agent" "$HOME/.gemini/config" "$HOME/.gemini/antigravity" "$HOME/agent-private/lifeos/.omp"'
@@ -84,7 +85,7 @@ hooks:
     - 'uv pip install --python "$OMP_PYTHON_VENV/bin/python" "openadapt[browser,capture]" "arbor-agent[mcp]"'
     - 'cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/membank-ctl" "$HOME/.local/bin/membank-ctl" && chmod +x "$HOME/.local/bin/membank-ctl"'
     - 'cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/claude-shim.py" "$HOME/.local/bin/claude" && chmod +x "$HOME/.local/bin/claude"'
-    - 'for s in lifeos ephemeral-omp ephemeral-lifeos local-media-mcp peers-mcp; do cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/$s" "$HOME/.local/bin/$s" && chmod +x "$HOME/.local/bin/$s"; done'
+    - 'for s in lifeos ephemeral-omp ephemeral-lifeos local-media-mcp peers-mcp mypai-principal-gateway lifeos-principal-mcp principal-notify; do cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/$s" "$HOME/.local/bin/$s" && chmod +x "$HOME/.local/bin/$s"; done'
     - 'cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/lifeos-workflows-tick.ts" "$HOME/.local/bin/lifeos-workflows-tick" && chmod +x "$HOME/.local/bin/lifeos-workflows-tick"'
     - 'if [ -f "$HOME/.claude/package.json" ]; then cd "$HOME/.claude" && bun install; fi'
 
@@ -96,8 +97,15 @@ service:
   capabilities: {}
   mounts: {}
   env: {}
-  secrets: {}
-  sidecars: []
+  secrets:
+    SIGNAL_OWNER_UUID: "kpxc://mypai/signal-owner.local"
+  sidecars:
+    - name: mypai-principal-gateway
+      cmd: $HOME/.local/bin/mypai-principal-gateway
+      args: []
+      env:
+        GH_TOKEN:
+        HF_TOKEN:
 
 isolated_helper:
   enabled: false

@@ -1,0 +1,6 @@
+# MyPAI Global Harness Contract (`agy` / Antigravity)
+
+- **Inter-harness communication (`peers-mcp`):** use `peers-mcp` (`peers_policy`, `list_peers`, `send_peer`, `read_inbox`, `spawn_peer`, `abort_peer`, `stop_peer`, `run_once`) to inspect, message, or delegate tasks to live `omp` / `lifeos` terminals over `daemon.sock` (this bridge identifies as `<pid>/antigravity-bridge`) or managed `omp-rpc` / `agy-acp` workers.
+- **Privacy boundary:** this harness runs `peers-mcp --scope=sanitized`. Work under `~/agent-shared` is open; `~/agent-private/lifeos` (`USER`/`MEMORY`) stays on local GPU models unless `allow_lifeos_delegate` is explicitly enabled in `~/.config/mypai/peers-mcp.yml`. Never exfiltrate private LifeOS data or secrets to cloud prompts.
+- **Local media (`local-media-mcp`):** prefer local `:21080` backends (`transcribe_audio`, `speak_text`, `embed_text`, `generate_image`, `list_media_models`) for audio, embeddings, and image tasks.
+- **Principal I/O (`lifeos-principal-mcp`):** use `principal_notify`, `principal_ask_approval`, `principal_list_approvals`, `principal_start_conversation`, and `principal_gateway_health` (`:22085`) to notify or request explicit approval from the principal on Signal.

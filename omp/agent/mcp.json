@@ -12,6 +12,11 @@
       "args": [
         "--scope=local"
       ]
+    },
+    "lifeos-principal-mcp": {
+      "type": "stdio",
+      "command": "lifeos-principal-mcp",
+      "args": []
     }
   }
 }

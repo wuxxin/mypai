@@ -58,7 +58,7 @@ Step-by-step execution plan for [docs/mypai-architecture.md](mypai-architecture.
 
 ---
 
-## Phase 2 — `mypai-principal-gateway` (`:22085`), Postgres `:5432` & Signal/Syncthing Alignment
+## Phase 2 — `mypai-principal-gateway` (`:22085`), Postgres `:5432` & Signal/Syncthing Alignment *(Done & Verified Live)*
 
 **Goal:** Build the deterministic, 0-LLM **Principal Gateway** backed by PostgreSQL (`:5432`, `pgvector` + `pgroonga`) covering notifications, atomic approvals, proactive LifeOS conversation seeds, shared attachment staging, and Whisper voice transcription — and evaluate migrating `signal-ctl` and `syncthing` into standard `sandbox-ctl` YAML configs (or `isolated_helper`).
 

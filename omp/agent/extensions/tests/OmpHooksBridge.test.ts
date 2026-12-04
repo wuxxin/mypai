@@ -92,6 +92,7 @@ function scenarioIn(dir: string, settings?: unknown): Scenario {
       process.env.OMP_BRIDGE_LOG = logPath;
       process.env.OMP_SESSION_ID = "test-session";
       process.env.OMP_VOICE = "0";
+      process.env.OMP_PRINCIPAL_APPROVALS = "0";
       const mod = await import(`${EXT}?instance=${++instance}`);
       return mod.default as (pi: MockPi) => void;
     },
@@ -587,5 +588,57 @@ appendFileSync(${JSON.stringify(eventsPath)}, txt + "\\n");
     expect(lines[0].message.content).toHaveLength(3);
     const resultIds = lines.slice(1).map((l) => l.message.content[0].tool_use_id);
     expect(resultIds).toEqual(["p1", "p2", "p3"]);
+  });
+
+  test("bidirectional tool_approval_requested mirrors to principal gateway and calls resolveToolApproval", async () => {
+    const s = fixture(() => ({}));
+    const received: unknown[] = [];
+    const srv = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        received.push(await req.json());
+        return Response.json({ id: "AP-99", status: "approved" });
+      },
+    });
+    const prevUrl = process.env.PRINCIPAL_GATEWAY_URL;
+    const prevTok = process.env.PRINCIPAL_GATEWAY_TOKEN;
+    const prevFlag = process.env.OMP_PRINCIPAL_APPROVALS;
+    try {
+      const pi = await bootAndLoad(s);
+      process.env.PRINCIPAL_GATEWAY_URL = `http://127.0.0.1:${srv.port}`;
+      process.env.PRINCIPAL_GATEWAY_TOKEN = "test-bridge-token";
+      process.env.OMP_PRINCIPAL_APPROVALS = "1";
+      const resolved: Array<[string, string]> = [];
+      const ctx = {
+        resolveToolApproval: (id: string, answer: string) => {
+          resolved.push([id, answer]);
+          return true;
+        },
+      };
+      await fire(
+        pi,
+        "tool_approval_requested",
+        {
+          approvalId: "ap-local-1",
+          toolCallId: "tc-99",
+          toolName: "bash",
+          answerable: true,
+          reason: "Run deploy script?",
+          prompt: { full: "Run deploy script?" },
+        },
+        ctx,
+      );
+      await Bun.sleep(50);
+      expect(received).toHaveLength(1);
+      expect(resolved).toEqual([["ap-local-1", "once"]]);
+    } finally {
+      srv.stop(true);
+      if (prevUrl === undefined) delete process.env.PRINCIPAL_GATEWAY_URL;
+      else process.env.PRINCIPAL_GATEWAY_URL = prevUrl;
+      if (prevTok === undefined) delete process.env.PRINCIPAL_GATEWAY_TOKEN;
+      else process.env.PRINCIPAL_GATEWAY_TOKEN = prevTok;
+      if (prevFlag === undefined) delete process.env.OMP_PRINCIPAL_APPROVALS;
+      else process.env.OMP_PRINCIPAL_APPROVALS = prevFlag;
+    }
   });
 });

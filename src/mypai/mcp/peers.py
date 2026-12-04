@@ -408,7 +408,7 @@ class OmpMeshClient:
             "id": req_id,
             "toPid": to_pid,
             "to": to_agent,
-            "from": str(self.my_pid),
+            "from": self.title,
             "body": body,
         }
         self._writer.write((json.dumps(payload) + "\n").encode("utf-8"))
@@ -1048,6 +1048,7 @@ def create_server(
             "private_root": str(policy.private_root),
             "mesh_connected": mesh_ok,
             "mesh_pid": mesh.my_pid,
+            "mesh_name": mesh.title,
             "mesh_error": mesh.last_error,
             "managed_workers": len(manager.workers),
         }

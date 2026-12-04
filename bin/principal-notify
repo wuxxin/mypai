@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+"""CLI helper to send one-way notifications via mypai-principal-gateway (:22085).
+
+Intended for LifeOS Pulse, Vigil (VIGIL_SEND=principal), Dagu steps, and scripts.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+
+import httpx
+
+DEFAULT_GATEWAY_URL = "http://127.0.0.1:22085"
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Send a notification via mypai-principal-gateway")
+    parser.add_argument("message", nargs="*", help="Message text (or read from stdin if omitted)")
+    parser.add_argument("-a", "--attachment", action="append", default=[], help="Attachment file path")
+    parser.add_argument("-k", "--idempotency-key", default=None, help="Idempotency key (10m dedup)")
+    parser.add_argument("--source", default="principal-notify", help="Origin tag")
+    parser.add_argument(
+        "--gateway-url",
+        default=os.environ.get("PRINCIPAL_GATEWAY_URL", DEFAULT_GATEWAY_URL),
+    )
+    parser.add_argument("--json", action="store_true", dest="as_json", help="Print raw JSON response")
+    args = parser.parse_args(argv)
+
+    text = " ".join(args.message).strip()
+    if not text and not sys.stdin.isatty():
+        text = sys.stdin.read().strip()
+    if not text:
+        print("Error: message text is required (positional arg or stdin)", file=sys.stderr)
+        return 2
+
+    token = os.environ.get("PRINCIPAL_GATEWAY_TOKEN", "")
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    if args.idempotency_key:
+        headers["Idempotency-Key"] = args.idempotency_key
+
+    url = f"{args.gateway_url.rstrip('/')}/v1/notify"
+    payload = {
+        "text": text,
+        "attachments": args.attachment,
+        "idempotency_key": args.idempotency_key,
+        "source": args.source,
+    }
+    try:
+        resp = httpx.post(url, json=payload, headers=headers, timeout=30.0)
+        resp.raise_for_status()
+    except Exception as exc:
+        print(f"Error sending notification to {url}: {exc}", file=sys.stderr)
+        return 1
+
+    if args.as_json:
+        print(resp.text)
+    else:
+        data = resp.json() if resp.content else {}
+        print(json.dumps(data))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

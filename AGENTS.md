@@ -30,7 +30,7 @@ Private, local-first **Personal AI Assistant**: **LifeOS** (intent/DA system) + 
 
 - **Phase 0 (done):** Unified `sandbox-ctl` + `mypai.yml` (`omp`, `agy`, `antigravity`, `lifeos`, `ephemeral-*`).
 - **Phase 1 (done):** Arch-Python stdio MCP spine — `local-media-mcp` (`:21080`) and `peers-mcp` (native `daemon.sock` mesh visibility/steering + `omp --mode rpc` + `agy acp` + JSON `run_once`, switchable `--allow-lifeos-delegate`; Paseo & `lifeos-mcp` dropped).
-- **Phase 2:** `mypai-principal-gateway` (`:22085`) + PostgreSQL (`:5432`, `pgvector`+`pgroonga`) + `signal-cli` (`:20888`/`:20889`) + `lifeos-principal-mcp`.
+- **Phase 2 (done):** `mypai-principal-gateway` (`:22085`) + PostgreSQL (`:5432`, `pgvector`+`pgroonga`) + `signal-cli` (`:20888`/`:20889`) + `lifeos-principal-mcp` + bidirectional `OmpHooksBridge` approvals (`docs/phase2-handoff.md`).
 - **Phase 3:** `Dagu` (`:22080`) DAG engine + MCP, `:21080` multimodal pipelines, `:22085` approval gates.
 - **Phase 4:** On-demand `lifeos` RPC chat with hybrid RRF recall, `steer`/queue/abort, 60m idle close, Syncthing watch.
 

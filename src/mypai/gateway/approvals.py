@@ -1,0 +1,376 @@
+"""Atomic SQL approval state machine, LISTEN/NOTIFY waiters, async callbacks, and TTL reaper."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from datetime import datetime, timezone
+from typing import Any
+
+import httpx
+
+from mypai.gateway.channels.base import ChannelAdapter
+from mypai.gateway.config import GatewayConfig
+from mypai.gateway.db import GatewayDatabase
+
+log = logging.getLogger(__name__)
+
+CALLBACK_BACKOFFS = (1.0, 3.0, 9.0)
+
+
+def _row_to_dict(row: Any) -> dict[str, Any]:
+    out = dict(row)
+    for key in ("created_at", "expires_at", "resolved_at"):
+        val = out.get(key)
+        if isinstance(val, datetime):
+            out[key] = val.astimezone(timezone.utc).isoformat()
+    return out
+
+
+def format_approval_message(approval: dict[str, Any]) -> str:
+    """Format a clear Signal prompt for a pending approval."""
+    risk_badge = "🔴 HIGH RISK" if approval["risk"] == "high" else "🟡 Approval"
+    lines = [
+        f"{risk_badge} [{approval['id']}]: {approval['title']}",
+        "",
+        approval["summary"],
+        "",
+        f"Source: {approval['source']}",
+    ]
+    if approval["risk"] == "high":
+        lines.append("Reply with 👍/👎 reaction, swipe-reply yes/no, or /approve " + approval["id"])
+    else:
+        lines.append("React 👍/👎, swipe-reply yes/no, or reply /approve " + approval["id"])
+    return "\n".join(lines)
+
+
+class ApprovalService:
+    """Manages approval creation, atomic resolution, wait/async delivery, and TTL reaping."""
+
+    def __init__(
+        self,
+        config: GatewayConfig,
+        db: GatewayDatabase,
+        channel: ChannelAdapter,
+        *,
+        http_client: httpx.AsyncClient | None = None,
+    ) -> None:
+        self._cfg = config
+        self._db = db
+        self._channel = channel
+        self._owns_client = http_client is None
+        self._client = http_client or httpx.AsyncClient(timeout=15.0)
+        self._reaper_task: asyncio.Task[None] | None = None
+        self._stop_event = asyncio.Event()
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
+
+    async def start(self) -> None:
+        self._stop_event.clear()
+        self._reaper_task = asyncio.create_task(self._reaper_loop(), name="approval-reaper")
+
+    async def stop(self) -> None:
+        self._stop_event.set()
+        if self._reaper_task is not None:
+            self._reaper_task.cancel()
+            try:
+                await self._reaper_task
+            except asyncio.CancelledError:
+                pass
+        for task in list(self._bg_tasks):
+            task.cancel()
+        if self._owns_client:
+            await self._client.aclose()
+
+    def _spawn_bg(self, coro: Any) -> None:
+        task = asyncio.create_task(coro)
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
+    async def create_approval(
+        self,
+        *,
+        source: str,
+        title: str,
+        summary: str,
+        risk: str = "normal",
+        mode: str = "wait",
+        ttl_seconds: int | None = None,
+        callback_url: str | None = None,
+        action_hash: str | None = None,
+        idempotency_key: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Insert a pending approval and notify the principal via the active channel."""
+        if idempotency_key:
+            existing = await self._db.pool.fetchrow(
+                "SELECT * FROM principal_approvals WHERE idempotency_key = $1",
+                idempotency_key,
+            )
+            if existing is not None:
+                return _row_to_dict(existing)
+
+        ttl = ttl_seconds if ttl_seconds is not None else self._cfg.approval_default_ttl_seconds
+        seq_val = await self._db.pool.fetchval("SELECT nextval('principal_approval_seq')")
+        approval_id = f"AP-{int(seq_val):02d}"
+
+        row = await self._db.pool.fetchrow(
+            """
+            INSERT INTO principal_approvals (
+                id, idempotency_key, channel, source, risk, title, summary,
+                action_hash, mode, callback_url, metadata, expires_at
+            )
+            VALUES (
+                $1, $2, $3, $4, $5, $6, $7,
+                $8, $9, $10, $11, now() + make_interval(secs => $12)
+            )
+            RETURNING *
+            """,
+            approval_id,
+            idempotency_key,
+            self._channel.name,
+            source,
+            risk,
+            title,
+            summary,
+            action_hash,
+            mode,
+            callback_url,
+            metadata or {},
+            float(ttl),
+        )
+        approval = _row_to_dict(row)
+
+        try:
+            send_res = await self._channel.send_message(
+                format_approval_message(approval),
+                idempotency_key=f"approval:{approval_id}",
+            )
+            if send_res.sent_ts is not None:
+                await self._db.pool.execute(
+                    "UPDATE principal_approvals SET sent_ts = $2 WHERE id = $1",
+                    approval_id,
+                    send_res.sent_ts,
+                )
+                approval["sent_ts"] = send_res.sent_ts
+        except Exception:
+            log.warning("Failed to push approval %s to channel", approval_id, exc_info=True)
+
+        return approval
+
+    async def get_approval(self, approval_id: str) -> dict[str, Any] | None:
+        row = await self._db.pool.fetchrow(
+            "SELECT * FROM principal_approvals WHERE id = $1",
+            approval_id,
+        )
+        return _row_to_dict(row) if row is not None else None
+
+    async def get_pending_by_sent_ts(self, sent_ts: int) -> dict[str, Any] | None:
+        row = await self._db.pool.fetchrow(
+            """
+            SELECT * FROM principal_approvals
+            WHERE sent_ts = $1 AND status = 'pending' AND expires_at > now()
+            """,
+            sent_ts,
+        )
+        return _row_to_dict(row) if row is not None else None
+
+    async def list_approvals(
+        self, *, status: str | None = None, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        if status:
+            rows = await self._db.pool.fetch(
+                """
+                SELECT * FROM principal_approvals
+                WHERE status = $1
+                ORDER BY created_at DESC
+                LIMIT $2
+                """,
+                status,
+                limit,
+            )
+        else:
+            rows = await self._db.pool.fetch(
+                "SELECT * FROM principal_approvals ORDER BY created_at DESC LIMIT $1",
+                limit,
+            )
+        return [_row_to_dict(r) for r in rows]
+
+    async def list_active_pending(self) -> list[dict[str, Any]]:
+        rows = await self._db.pool.fetch(
+            """
+            SELECT * FROM principal_approvals
+            WHERE status = 'pending' AND expires_at > now()
+            ORDER BY created_at ASC
+            """
+        )
+        return [_row_to_dict(r) for r in rows]
+
+    async def resolve_approval(
+        self,
+        approval_id: str,
+        *,
+        decision: str,
+        resolved_by: str,
+        note: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Atomically transition pending -> approved|denied|cancelled. Returns None if already resolved/expired."""
+        if decision not in ("approved", "denied", "cancelled"):
+            raise ValueError(f"Unsupported approval decision: {decision}")
+
+        row = await self._db.pool.fetchrow(
+            """
+            UPDATE principal_approvals
+            SET status = $2,
+                note = $3,
+                resolved_by = $4,
+                resolved_at = now()
+            WHERE id = $1
+              AND status = 'pending'
+              AND expires_at > now()
+            RETURNING *
+            """,
+            approval_id,
+            decision,
+            note,
+            resolved_by,
+        )
+        if row is None:
+            return None
+
+        resolved = _row_to_dict(row)
+        await self._db.notify_approval_resolved(approval_id)
+
+        if resolved.get("mode") == "async" and resolved.get("callback_url"):
+            self._spawn_bg(self._deliver_callback(resolved))
+
+        return resolved
+
+    async def wait_for_resolution(
+        self,
+        approval_id: str,
+        *,
+        timeout_seconds: float,
+    ) -> dict[str, Any]:
+        """Block until approval leaves 'pending' (via Postgres LISTEN) or expires fail-closed."""
+        event = self._db.register_approval_waiter(approval_id)
+        try:
+            deadline = asyncio.get_running_loop().time() + max(0.1, timeout_seconds)
+            while True:
+                current = await self.get_approval(approval_id)
+                if current is None:
+                    raise KeyError(f"Approval {approval_id} not found")
+                if current["status"] != "pending":
+                    return current
+
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    # Force expire on timeout (fail-closed)
+                    expired = await self._expire_single(approval_id)
+                    return expired or current
+
+                event.clear()
+                try:
+                    await asyncio.wait_for(event.wait(), timeout=min(remaining, 1.0))
+                except TimeoutError:
+                    continue
+        finally:
+            self._db.unregister_approval_waiter(approval_id, event)
+
+    async def _expire_single(self, approval_id: str) -> dict[str, Any] | None:
+        row = await self._db.pool.fetchrow(
+            """
+            UPDATE principal_approvals
+            SET status = 'expired',
+                resolved_by = 'reaper',
+                resolved_at = now()
+            WHERE id = $1 AND status = 'pending'
+            RETURNING *
+            """,
+            approval_id,
+        )
+        if row is None:
+            return await self.get_approval(approval_id)
+        resolved = _row_to_dict(row)
+        await self._db.notify_approval_resolved(approval_id)
+        if resolved.get("mode") == "async" and resolved.get("callback_url"):
+            self._spawn_bg(self._deliver_callback(resolved))
+        return resolved
+
+    async def reap_expired(self) -> list[dict[str, Any]]:
+        """Expire all overdue pending approvals, wake waiters, and notify principal."""
+        rows = await self._db.pool.fetch(
+            """
+            UPDATE principal_approvals
+            SET status = 'expired',
+                resolved_by = 'reaper',
+                resolved_at = now()
+            WHERE status = 'pending' AND expires_at <= now()
+            RETURNING *
+            """
+        )
+        expired = [_row_to_dict(r) for r in rows]
+        for item in expired:
+            await self._db.notify_approval_resolved(item["id"])
+            if item.get("mode") == "async" and item.get("callback_url"):
+                self._spawn_bg(self._deliver_callback(item))
+            try:
+                await self._channel.send_message(
+                    f"⏱️ Expired [{item['id']}]: {item['title']}",
+                    idempotency_key=f"expired:{item['id']}",
+                )
+            except Exception:
+                log.warning("Failed to send expiry notice for %s", item["id"], exc_info=True)
+        return expired
+
+    async def _reaper_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                await self.reap_expired()
+            except Exception:
+                log.warning("Approval reaper tick failed", exc_info=True)
+            try:
+                await asyncio.wait_for(
+                    self._stop_event.wait(),
+                    timeout=self._cfg.approval_reaper_interval_seconds,
+                )
+            except TimeoutError:
+                continue
+
+    async def _deliver_callback(self, approval: dict[str, Any]) -> None:
+        url = approval.get("callback_url")
+        if not url:
+            return
+        payload = {
+            "id": approval["id"],
+            "status": approval["status"],
+            "note": approval.get("note"),
+            "resolved_by": approval.get("resolved_by"),
+            "resolved_at": approval.get("resolved_at"),
+            "action_hash": approval.get("action_hash"),
+            "metadata": approval.get("metadata", {}),
+        }
+        delivered = False
+        for attempt, delay in enumerate((0.0, *CALLBACK_BACKOFFS)):
+            if delay > 0:
+                await asyncio.sleep(delay)
+            try:
+                resp = await self._client.post(url, json=payload)
+                resp.raise_for_status()
+                delivered = True
+                break
+            except Exception as exc:
+                log.warning(
+                    "Approval callback %s attempt %d failed: %s",
+                    approval["id"],
+                    attempt + 1,
+                    exc,
+                )
+        status = "delivered" if delivered else "failed"
+        try:
+            await self._db.pool.execute(
+                "UPDATE principal_approvals SET callback_status = $2 WHERE id = $1",
+                approval["id"],
+                status,
+            )
+        except Exception:
+            log.debug("Failed to record callback_status for %s", approval["id"], exc_info=True)

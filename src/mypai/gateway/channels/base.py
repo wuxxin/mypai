@@ -1,0 +1,68 @@
+"""ChannelAdapter protocol and normalized event/message types."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Protocol
+
+
+@dataclass(slots=True)
+class InboundAttachment:
+    """Normalized attachment descriptor from an inbound channel event."""
+
+    attachment_id: str
+    content_type: str
+    filename: str | None = None
+    size_bytes: int | None = None
+    local_path: Path | None = None
+
+
+@dataclass(slots=True)
+class InboundEvent:
+    """Normalized inbound principal event (channel-agnostic)."""
+
+    channel: str  # 'signal' | 'syncthing'
+    sender_id: str
+    envelope_ts: int
+    event_kind: str  # 'message' | 'reaction' | 'attachment' | 'file'
+    text: str = ""
+    reaction_emoji: str | None = None
+    reaction_target_ts: int | None = None
+    reaction_is_remove: bool = False
+    quote_target_ts: int | None = None
+    quote_text: str | None = None
+    attachments: list[InboundAttachment] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class OutboundResult:
+    """Result of sending an outbound message to the principal."""
+
+    channel: str
+    sent_ts: int | None
+    chunks: int = 1
+    deduplicated: bool = False
+
+
+class ChannelAdapter(Protocol):
+    """Transport contract implemented by SignalChannel and future SyncthingChannel."""
+
+    name: str
+
+    async def start(self) -> None: ...
+
+    async def stop(self) -> None: ...
+
+    async def send_message(
+        self,
+        text: str,
+        *,
+        attachments: list[str] | None = None,
+        quote_ts: int | None = None,
+        idempotency_key: str | None = None,
+    ) -> OutboundResult: ...
+
+    async def send_reaction(self, emoji: str, target_ts: int) -> None: ...
+
+    async def download_attachment(self, attachment: InboundAttachment) -> bytes: ...
