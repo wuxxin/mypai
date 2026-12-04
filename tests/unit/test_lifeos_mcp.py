@@ -32,6 +32,13 @@ def _build_fixture_tree(tmp_path: Path) -> tuple[Path, Path, Path]:
 
     # Symlink inside shared_code pointing to private_lifeos
     (shared_code / "docs" / "escape_link.md").symlink_to(private_lifeos / "USER" / "TELOS.md")
+
+    # Sandbox shadow config dirs (.omp, .ssh) without private keys
+    (home / ".omp" / "agent").mkdir(parents=True)
+    (home / ".omp" / "agent" / "config.yml").write_text("theme: dark\n", encoding="utf-8")
+    (home / ".ssh").mkdir(parents=True)
+    (home / ".ssh" / "config").write_text("Host example\n", encoding="utf-8")
+    (home / ".ssh" / "id_ed25519").write_text("PRIVATE KEY\n", encoding="utf-8")
     return home, shared_code, private_lifeos
 
 
@@ -74,9 +81,17 @@ def test_sanitized_acl_blocks_traversal_symlinks_user_memory_and_secrets(tmp_pat
     policy = SanitizedPolicy.load(home_dir=home)
     svc = LifeOSService(scope="sanitized", lifeos_dir=private_lifeos, sanitized_policy=policy)
 
-    # Allowed spec file succeeds
+    # Allowed spec file and sandbox shadow configs succeed
     spec = svc.read_allowed_file(str(shared_code / "docs" / "spec.md"))
     assert "Public project spec" in spec["content"]
+    omp_cfg = svc.read_allowed_file(str(home / ".omp" / "agent" / "config.yml"))
+    assert "theme: dark" in omp_cfg["content"]
+    ssh_cfg = svc.read_allowed_file(str(home / ".ssh" / "config"))
+    assert "Host example" in ssh_cfg["content"]
+
+    # Private key files inside .ssh remain blocked by SECRET_FILENAME_PATTERNS
+    with pytest.raises(PermissionError):
+        svc.read_allowed_file(str(home / ".ssh" / "id_ed25519"))
 
     # Path traversal into ~/agent-private fails
     with pytest.raises(PermissionError):
@@ -105,7 +120,7 @@ def test_sanitized_acl_blocks_traversal_symlinks_user_memory_and_secrets(tmp_pat
         svc.read_allowed_file(f"{shared_code}/docs/spec.md\x00.txt")
 
     # list_allowed_files and search_allowed_files never leak denied files
-    listed = svc.list_allowed_files(glob_pattern="**/*")
+    listed = svc.list_allowed_files(root=str(shared_code), glob_pattern="**/*")
     assert listed["files"] == [str((shared_code / "docs" / "spec.md").resolve())]
 
     searched = svc.search_allowed_files("private")

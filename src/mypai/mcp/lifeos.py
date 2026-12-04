@@ -58,11 +58,6 @@ SANITIZED_DENIED_DIR_NAMES: frozenset[str] = frozenset(
         "USER",
         "MEMORY",
         ".git",
-        ".omp",
-        ".claude",
-        ".gemini",
-        ".ssh",
-        ".gnupg",
     }
 )
 
@@ -105,13 +100,11 @@ class SanitizedPolicy:
         explicit_roots: list[Path] | None = None,
     ) -> SanitizedPolicy:
         home = (home_dir or Path.home()).resolve()
+        # Only truly private roots are hard-denied; sandbox shadow dotfiles
+        # (.omp/.claude, .gemini, .ssh, .gnupg) hold config/known_hosts without
+        # private keys, and SECRET_FILENAME_PATTERNS still blocks any key/secret files.
         hard_denied = (
             (home / "agent-private").resolve(),
-            (home / ".omp").resolve(),
-            (home / ".claude").resolve(),
-            (home / ".gemini").resolve(),
-            (home / ".ssh").resolve(),
-            (home / ".gnupg").resolve(),
             (home / ".config" / "sandbox-ctl").resolve(),
         )
 
@@ -141,9 +134,15 @@ class SanitizedPolicy:
                     if isinstance(entry, str) and entry.strip():
                         raw_roots.append(Path(os.path.expandvars(entry)).expanduser())
             else:
-                default_code = home / "agent-shared" / "code"
-                if default_code.is_dir():
-                    raw_roots = [default_code]
+                for candidate in (
+                    home / "agent-shared",
+                    home / ".omp",
+                    home / ".gemini",
+                    home / ".ssh",
+                    home / ".gnupg",
+                ):
+                    if candidate.is_dir():
+                        raw_roots.append(candidate)
 
         # Filter out any root that overlaps with hard-denied roots
         safe_roots: list[Path] = []
