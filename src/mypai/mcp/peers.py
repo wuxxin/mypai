@@ -389,7 +389,10 @@ class OmpMeshClient:
         assert self._writer is not None
 
         req_id = str(uuid.uuid4())
-        to_addr = f"{to_pid}/{subagent}" if subagent else str(to_pid)
+        # omp's mesh-link.ts addresses the target instance's main agent as "Main"
+        # (`to: to.id ?? MAIN_AGENT_ID`), not the PID string.
+        to_agent = subagent or "Main"
+        display_target = f"{to_pid}/{to_agent}"
         loop = asyncio.get_running_loop()
 
         receipt_fut: asyncio.Future[dict[str, Any]] = loop.create_future()
@@ -404,7 +407,7 @@ class OmpMeshClient:
             "t": "send",
             "id": req_id,
             "toPid": to_pid,
-            "to": to_addr,
+            "to": to_agent,
             "from": str(self.my_pid),
             "body": body,
         }
@@ -425,7 +428,7 @@ class OmpMeshClient:
 
         result: dict[str, Any] = {
             "transport": "omp-daemon-mesh",
-            "target": to_addr,
+            "target": display_target,
             "receipt": receipt,
         }
         if receipt.get("outcome") == "failed":
