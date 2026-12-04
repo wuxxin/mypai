@@ -4,8 +4,8 @@
       "command": "/home/wuxxin/.local/bin/local-media-mcp",
       "args": []
     },
-    "harness-mcp": {
-      "command": "/home/wuxxin/.local/bin/harness-mcp",
+    "peers-mcp": {
+      "command": "/home/wuxxin/.local/bin/peers-mcp",
       "args": [
         "--scope=sanitized"
       ]

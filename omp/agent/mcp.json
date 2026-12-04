@@ -6,9 +6,9 @@
       "command": "local-media-mcp",
       "args": []
     },
-    "harness-mcp": {
+    "peers-mcp": {
       "type": "stdio",
-      "command": "harness-mcp",
+      "command": "peers-mcp",
       "args": [
         "--scope=local"
       ]
