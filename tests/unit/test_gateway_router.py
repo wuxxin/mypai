@@ -41,6 +41,7 @@ class _FakeChannel:
         attachments: list[str] | None = None,
         quote_ts: int | None = None,
         idempotency_key: str | None = None,
+        text_mode: str = "normal",
     ) -> OutboundResult:
         self._ts += 1
         self.sent.append(text)

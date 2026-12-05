@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """CLI helper to send one-way notifications via mypai-principal-gateway (:22085).
 
-Intended for LifeOS Pulse, Vigil (VIGIL_SEND=principal), Dagu steps, and scripts.
+Supports 3 outbound modes:
+  1. Plain text (default): ``principal-notify "hello"``
+  2. Markdown -> Signal styled: ``principal-notify --markdown "## Done\\n- **OK**"``
+  3. Structured card: ``principal-notify --title "Build" --icon "✅" --description "..." --field "Run=123"``
 """
 
 from __future__ import annotations
@@ -10,15 +13,42 @@ import argparse
 import json
 import os
 import sys
+from typing import Any
 
 import httpx
 
 DEFAULT_GATEWAY_URL = "http://127.0.0.1:22085"
 
 
+def _parse_fields(raw_fields: list[str]) -> dict[str, str]:
+    parsed: dict[str, str] = {}
+    for item in raw_fields:
+        if "=" not in item:
+            raise ValueError(f"Invalid --field '{item}' (expected KEY=VALUE)")
+        k, v = item.split("=", 1)
+        parsed[k.strip()] = v.strip()
+    return parsed
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Send a notification via mypai-principal-gateway")
     parser.add_argument("message", nargs="*", help="Message text (or read from stdin if omitted)")
+    parser.add_argument(
+        "--markdown",
+        action="store_true",
+        help="Render Markdown into Signal native styled text (bold, italic, code, bullets)",
+    )
+    parser.add_argument("--title", default=None, help="Structured card title (enables structured mode)")
+    parser.add_argument("--description", default="", help="Structured card body/description")
+    parser.add_argument("--icon", default="", help="Structured card leading emoji/icon")
+    parser.add_argument(
+        "--field",
+        action="append",
+        default=[],
+        metavar="KEY=VALUE",
+        help="Structured card key/value metadata field (repeatable)",
+    )
+    parser.add_argument("--footer", default="", help="Structured card italic footer")
     parser.add_argument("-a", "--attachment", action="append", default=[], help="Attachment file path")
     parser.add_argument("-k", "--idempotency-key", default=None, help="Idempotency key (10m dedup)")
     parser.add_argument("--source", default="principal-notify", help="Origin tag")
@@ -30,9 +60,23 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     text = " ".join(args.message).strip()
-    if not text and not sys.stdin.isatty():
+    if not text and not args.description and not sys.stdin.isatty():
         text = sys.stdin.read().strip()
-    if not text:
+
+    try:
+        fields = _parse_fields(args.field)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    if args.title:
+        mode = "structured"
+    elif args.markdown:
+        mode = "markdown"
+    else:
+        mode = "text"
+
+    if mode in ("text", "markdown") and not text:
         print("Error: message text is required (positional arg or stdin)", file=sys.stderr)
         return 2
 
@@ -44,12 +88,21 @@ def main(argv: list[str] | None = None) -> int:
         headers["Idempotency-Key"] = args.idempotency_key
 
     url = f"{args.gateway_url.rstrip('/')}/v1/notify"
-    payload = {
+    payload: dict[str, Any] = {
+        "mode": mode,
         "text": text,
+        "markdown": bool(args.markdown),
         "attachments": args.attachment,
         "idempotency_key": args.idempotency_key,
         "source": args.source,
     }
+    if mode == "structured":
+        payload["title"] = args.title
+        payload["description"] = args.description or text
+        payload["icon"] = args.icon
+        payload["fields"] = fields
+        payload["footer"] = args.footer
+
     try:
         resp = httpx.post(url, json=payload, headers=headers, timeout=30.0)
         resp.raise_for_status()

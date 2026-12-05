@@ -128,5 +128,10 @@ steps:
       set -euo pipefail
       principal-notify \
         --source "dagu:hybrid-coding" \
+        --icon "🚀" \
+        --title "Hybrid Coding Complete" \
+        --markdown \
+        --field "Task=${TASK}" \
+        --field "Run=${DAG_RUN_ID}" \
         --idempotency-key "dagu:${DAG_RUN_ID}:notify_done" \
-        "Hybrid Coding Complete — Task: ${TASK}"$'\n\n'"${REVIEW_SUMMARY}"
+        --description "${REVIEW_SUMMARY}"

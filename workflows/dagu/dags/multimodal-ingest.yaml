@@ -101,6 +101,10 @@ steps:
       fi
       principal-notify \
         --source "dagu:multimodal-ingest" \
+        --icon "📄" \
+        --title "Multimodal Ingest (${MODE})" \
+        --markdown \
+        --field "Run=${DAG_RUN_ID}" \
         --idempotency-key "dagu:${DAG_RUN_ID}:deliver" \
         "${attach_args[@]}" \
-        "Multimodal Ingest (${MODE}):"$'\n\n'"${SUMMARY}"
+        --description "${SUMMARY}"

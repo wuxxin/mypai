@@ -74,21 +74,37 @@ class PrincipalGatewayClient:
 
     async def notify(
         self,
-        text: str,
+        text: str = "",
         *,
+        mode: Literal["text", "markdown", "structured"] = "text",
+        title: str | None = None,
+        description: str = "",
+        icon: str = "",
+        fields: dict[str, str] | None = None,
+        footer: str = "",
+        markdown: bool = False,
         attachments: list[str] | None = None,
         idempotency_key: str | None = None,
         source: str = "lifeos-principal-mcp",
     ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "mode": mode,
+            "text": text,
+            "markdown": markdown,
+            "attachments": attachments or [],
+            "idempotency_key": idempotency_key,
+            "source": source,
+        }
+        if title is not None:
+            payload["title"] = title
+            payload["description"] = description or text
+            payload["icon"] = icon
+            payload["fields"] = fields or {}
+            payload["footer"] = footer
         return await self._request(
             "POST",
             "/v1/notify",
-            json_body={
-                "text": text,
-                "attachments": attachments or [],
-                "idempotency_key": idempotency_key,
-                "source": source,
-            },
+            json_body=payload,
             idempotency_key=idempotency_key,
             timeout=30.0,
         )
@@ -162,14 +178,28 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
 
     @mcp.tool()
     async def principal_notify(
-        text: str,
+        text: str = "",
+        mode: Literal["text", "markdown", "structured"] = "text",
+        title: str | None = None,
+        description: str = "",
+        icon: str = "",
+        fields: dict[str, str] | None = None,
+        footer: str = "",
+        markdown: bool = False,
         attachments: list[str] | None = None,
         idempotency_key: str | None = None,
         source: str = "lifeos-principal-mcp",
     ) -> dict[str, Any]:
-        """Send a one-way notification (with optional file attachments) to the principal via Signal."""
+        """Send a Signal notification in plain text, Markdown->styled, or structured card mode."""
         return await gw.notify(
             text,
+            mode=mode,
+            title=title,
+            description=description,
+            icon=icon,
+            fields=fields,
+            footer=footer,
+            markdown=markdown,
             attachments=attachments,
             idempotency_key=idempotency_key,
             source=source,

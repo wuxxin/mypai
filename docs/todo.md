@@ -5,7 +5,6 @@
 
 ## Signal / Principal Gateway
 - Investigate missing cookie handling in our current Signal (`signal-cli` / `signal-cli-rest-api`) implementation.
-- Add 3 clean outbound notification modes to `mypai-principal-gateway` (`POST /v1/notify`), `bin/principal-notify`, and `lifeos-principal-mcp`: (1) plain text (default), (2) `--markdown` (`format: "markdown"` rendering Markdown to Signal native styled text / `text_mode: "styled"`), and (3) structured card input (`--title`, `--description`, `--icon`, optional key/value fields) for Dagu/Pulse/Vigil callers.
 
 ## Submodules / Strata
 - Review and incorporate uncommitted `strata-engine-git-hip` updates (and `research/strata-status*`, `scripts/update-strata-status.py`) in `submodules/aur-packages` in a dedicated follow-up.

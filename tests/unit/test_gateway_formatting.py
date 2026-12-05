@@ -1,0 +1,134 @@
+"""Unit tests for 3-mode Signal outbound notification formatting (plain, markdown, structured)."""
+
+from __future__ import annotations
+
+from typing import Any, cast
+
+from starlette.testclient import TestClient
+
+from mypai.gateway.api import create_http_app
+from mypai.gateway.backends import StubChatController
+from mypai.gateway.channels.base import InboundAttachment, OutboundResult
+from mypai.gateway.config import GatewayConfig
+from mypai.gateway.formatting import format_markdown_for_signal, format_structured_card
+
+
+def test_format_markdown_for_signal() -> None:
+    md = (
+        "## Build Summary\n"
+        "- **Status**: ~~failed~~ passed\n"
+        "- See [Dagu UI](http://localhost:22080) and `__keep__` in code vs __bold__\n"
+        "---\n"
+        "```bash\n"
+        "echo hi\n"
+        "```"
+    )
+    out = format_markdown_for_signal(md)
+    assert out.splitlines()[0] == "**Build Summary**"
+    assert "• **Status**: ~failed~ passed" in out
+    assert "Dagu UI (http://localhost:22080)" in out
+    assert "`__keep__`" in out
+    assert "**bold**" in out
+    assert "───" in out
+    assert "`echo hi`" in out
+
+
+def test_format_structured_card() -> None:
+    card = format_structured_card(
+        title="Hybrid Coding Complete",
+        icon="🚀",
+        description="- **Tests:** passed",
+        fields={"Task": "Add farewell", "Run": "run-42"},
+        footer="dagu:hybrid-coding",
+        render_markdown=True,
+    )
+    assert card.startswith("🚀 **Hybrid Coding Complete**")
+    assert "• **Tests:** passed" in card
+    assert "• **Task:** Add farewell" in card
+    assert "• **Run:** run-42" in card
+    assert card.endswith("*dagu:hybrid-coding*")
+
+
+class _RecordingChannel:
+    name = "signal"
+    sse_connected = True
+
+    def __init__(self) -> None:
+        self.sent: list[tuple[str, str]] = []
+
+    async def start(self) -> None:
+        return None
+
+    async def stop(self) -> None:
+        return None
+
+    async def send_message(
+        self,
+        text: str,
+        *,
+        attachments: list[str] | None = None,
+        quote_ts: int | None = None,
+        idempotency_key: str | None = None,
+        text_mode: str = "normal",
+    ) -> OutboundResult:
+        self.sent.append((text, text_mode))
+        return OutboundResult(channel="signal", sent_ts=12345, chunks=1)
+
+    async def send_reaction(self, emoji: str, target_ts: int) -> None:
+        return None
+
+    async def download_attachment(self, attachment: InboundAttachment) -> bytes:
+        return b""
+
+
+class _DummyDB:
+    async def ping(self) -> bool:
+        return True
+
+
+def test_http_notify_three_modes() -> None:
+    cfg = GatewayConfig(bearer_token="tok-123")
+    chan = _RecordingChannel()
+    app = create_http_app(
+        config=cfg,
+        db=cast(Any, _DummyDB()),
+        channel=chan,
+        approvals=cast(Any, None),
+        chat=StubChatController(),
+    )
+    client = TestClient(app)
+    headers = {"Authorization": "Bearer tok-123"}
+
+    # 1. Plain text
+    r1 = client.post("/v1/notify", headers=headers, json={"text": "plain **verbatim**"})
+    assert r1.status_code == 200
+    assert r1.json()["mode"] == "text"
+    assert chan.sent[-1] == ("plain **verbatim**", "normal")
+
+    # 2. Markdown mode
+    r2 = client.post(
+        "/v1/notify",
+        headers=headers,
+        json={"mode": "markdown", "text": "# Heading\n- item"},
+    )
+    assert r2.status_code == 200
+    assert r2.json()["mode"] == "markdown"
+    assert chan.sent[-1] == ("**Heading**\n• item", "styled")
+
+    # 3. Structured card (auto-inferred from title)
+    r3 = client.post(
+        "/v1/notify",
+        headers=headers,
+        json={
+            "title": "Deploy OK",
+            "icon": "✅",
+            "description": "All checks green",
+            "fields": {"Env": "local"},
+        },
+    )
+    assert r3.status_code == 200
+    assert r3.json()["mode"] == "structured"
+    text3, mode3 = chan.sent[-1]
+    assert mode3 == "styled"
+    assert "✅ **Deploy OK**" in text3
+    assert "• **Env:** local" in text3

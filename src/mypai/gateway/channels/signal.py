@@ -203,6 +203,7 @@ class _OutboundItem:
     attachments: list[str]
     quote_ts: int | None
     idempotency_key: str | None
+    text_mode: str
     future: asyncio.Future[OutboundResult]
 
 
@@ -283,6 +284,7 @@ class SignalChannel:
         attachments: list[str] | None = None,
         quote_ts: int | None = None,
         idempotency_key: str | None = None,
+        text_mode: str = "normal",
     ) -> OutboundResult:
         if idempotency_key and self._db is not None:
             existing = await self._db.check_outbound_idempotency(idempotency_key)
@@ -302,6 +304,7 @@ class SignalChannel:
                 attachments=list(attachments or []),
                 quote_ts=quote_ts,
                 idempotency_key=idempotency_key,
+                text_mode=text_mode,
                 future=future,
             )
         )
@@ -368,6 +371,8 @@ class SignalChannel:
                 "number": account,
                 "recipients": [self._cfg.signal_owner_uuid],
             }
+            if item.text_mode == "styled":
+                payload["text_mode"] = "styled"
             if idx == 0 and encoded_attachments:
                 payload["base64_attachments"] = encoded_attachments
             if idx == 0 and item.quote_ts is not None:

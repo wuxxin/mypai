@@ -61,6 +61,7 @@ class ChannelAdapter(Protocol):
         attachments: list[str] | None = None,
         quote_ts: int | None = None,
         idempotency_key: str | None = None,
+        text_mode: str = "normal",
     ) -> OutboundResult: ...
 
     async def send_reaction(self, emoji: str, target_ts: int) -> None: ...

@@ -18,10 +18,18 @@ from mypai.gateway.backends import ChatController
 from mypai.gateway.channels.base import ChannelAdapter
 from mypai.gateway.config import GatewayConfig
 from mypai.gateway.db import GatewayDatabase
+from mypai.gateway.formatting import format_markdown_for_signal, format_structured_card
 
 
 class NotifyRequest(BaseModel):
-    text: str = Field(min_length=1)
+    text: str = ""
+    mode: Literal["text", "markdown", "structured"] = "text"
+    title: str | None = None
+    description: str = ""
+    icon: str = ""
+    fields: dict[str, str] = Field(default_factory=dict)
+    footer: str = ""
+    markdown: bool = False
     attachments: list[str] = Field(default_factory=list)
     idempotency_key: str | None = None
     source: str = "api"
@@ -111,15 +119,50 @@ def create_http_app(
         except (ValidationError, ValueError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=422)
 
+        effective_mode = body.mode
+        if effective_mode == "text" and body.title:
+            effective_mode = "structured"
+        elif effective_mode == "text" and body.markdown:
+            effective_mode = "markdown"
+
+        if effective_mode == "structured":
+            if not body.title or not body.title.strip():
+                return JSONResponse(
+                    {"error": "title is required when mode='structured'"}, status_code=422
+                )
+            rendered = format_structured_card(
+                title=body.title,
+                description=body.description or body.text,
+                icon=body.icon,
+                fields=body.fields,
+                footer=body.footer,
+                render_markdown=body.markdown,
+            )
+            text_mode = "styled"
+        elif effective_mode == "markdown":
+            if not body.text.strip():
+                return JSONResponse(
+                    {"error": "text is required when mode='markdown'"}, status_code=422
+                )
+            rendered = format_markdown_for_signal(body.text)
+            text_mode = "styled"
+        else:
+            if not body.text.strip():
+                return JSONResponse({"error": "text is required"}, status_code=422)
+            rendered = body.text
+            text_mode = "normal"
+
         idem = body.idempotency_key or request.headers.get("idempotency-key")
         res = await channel.send_message(
-            body.text,
+            rendered,
             attachments=body.attachments,
             idempotency_key=idem,
+            text_mode=text_mode,
         )
         return JSONResponse(
             {
                 "ok": True,
+                "mode": effective_mode,
                 "channel": res.channel,
                 "sent_ts": res.sent_ts,
                 "chunks": res.chunks,
