@@ -60,25 +60,25 @@ All local services use unprivileged ports in **`20000`–`29000`** (below Linux'
 
 | Port | Service | Status | Role |
 | ---: | :--- | :--- | :--- |
-| `31337` | Pulse Dashboard (`bun`, `mypai.service`) | Active | LifeOS dashboard, observability, job runner |
-| `22085` | `mypai-principal-gateway` (`mypai.service` sidecar) | Active | Deterministic Signal I/O, atomic approvals, voice STT, attachment staging, `/workflow` |
-| `22080` | `Dagu` v2.28.1 (`mypai.service` sidecar) | Active | Workflow engine, Web UI, scheduler (`local`/`cloud` queues), built-in `/mcp` |
-| `5432` | PostgreSQL 18 (`pgvector` + `pgroonga`) | Active | `mypai_gateway` state, approvals, dedup, hybrid RRF chat recall |
+| [`31337`](http://localhost:31337) | Pulse Dashboard (`bun`, `mypai.service`) | Active | LifeOS dashboard, observability, job runner |
+| [`22085`](http://localhost:22085/health) | `mypai-principal-gateway` (`mypai.service` sidecar) | Active | Deterministic Signal I/O, atomic approvals, voice STT, attachment staging, `/workflow` |
+| [`22080`](http://localhost:22080) | `Dagu` v2.28.1 (`mypai.service` sidecar) | Active | Workflow engine, Web UI, scheduler (`local`/`cloud` queues), built-in `/mcp` |
+| `5432` | PostgreSQL 18 (`pgvector` + `pgroonga`) | Active | `mypai_gateway` state, approvals, dedup, hybrid RRF chat recall (TCP wire protocol) |
 
 ### Host Inference & Integration Plane (`submodules/agents-shared`)
 
 | Port | Service | Status | Role |
 | ---: | :--- | :--- | :--- |
-| `21080` | `local-router` | Active | Unified OpenAI-compatible gateway |
-| `20080` | `local-chat-strata` (`strata-engine`) | Active | Chat & vision MoE (`qwen3.8-flash-next` via Strata HIP, strict `concurrency=1`; `qwen3.6-35B-A3B` fallback) |
-| `20082` | `local-embedding` (`llama-server`) | Active | `Qwen3-Embedding-0.6B` (`Q8_0`, 8K ctx, `parallel=1`, iGPU `vulkan0`) |
-| `20086` | `local-rerank` (`llama-server`/TEI) | Disabled | `Qwen3-Reranker-0.6B` / `ettin-reranker-400m-v1` |
-| `20090` | `local-speech-to-text` (`whisper-server`) | Active | `ggml-large-v3-turbo-q5_0` (iGPU `vulkan0`) |
-| `20095` | `local-text-to-speech` (`kokoro-onnx`) | Active | Kokoro-82M default (`CPU`; `af_heart`, `df_victoria`); `qwen3-tts` switchable via `TTS_ENGINE` |
-| `20100` | `local-image` (`sd-server`) | Disabled | `z_image_turbo-Q8_0` + `ae.safetensors` + `Qwen3-4B` (on-demand `vulkan0,te=cpu`) |
-| `20887`–`20889` | `signal-cli` (TCP / HTTP SSE / Go REST) | Active | Signal daemon & REST API (`:20888` SSE, `:20889` REST) |
-| `8384` / `22000` | Syncthing UI / Sync | Active | Peer-to-peer phone/host file sync |
-| `28888` / `28889` | Hindsight / Worker | Inactive | Retired memory plane fallback |
+| [`21080`](http://localhost:21080) | `local-router` | Active | Unified OpenAI-compatible gateway |
+| [`20080`](http://localhost:20080) | `local-chat-strata` (`strata-engine`) | Active | Chat & vision MoE (`qwen3.8-flash-next` via Strata HIP, strict `concurrency=1`; `qwen3.6-35B-A3B` fallback) |
+| [`20082`](http://localhost:20082) | `local-embedding` (`llama-server`) | Active | `Qwen3-Embedding-0.6B` (`Q8_0`, 8K ctx, `parallel=1`, iGPU `vulkan0`) |
+| [`20086`](http://localhost:20086) | `local-rerank` (`llama-server`/TEI) | Disabled | `Qwen3-Reranker-0.6B` / `ettin-reranker-400m-v1` |
+| [`20090`](http://localhost:20090) | `local-speech-to-text` (`whisper-server`) | Active | `ggml-large-v3-turbo-q5_0` (iGPU `vulkan0`) |
+| [`20095`](http://localhost:20095) | `local-text-to-speech` (`kokoro-onnx`) | Active | Kokoro-82M default (`CPU`; `af_heart`, `df_victoria`); `qwen3-tts` switchable via `TTS_ENGINE` |
+| [`20100`](http://localhost:20100) | `local-image` (`sd-server`) | Disabled | `z_image_turbo-Q8_0` + `ae.safetensors` + `Qwen3-4B` (on-demand `vulkan0,te=cpu`) |
+| `20887` / [`20888`](http://localhost:20888) / [`20889`](http://localhost:20889) | `signal-cli` (TCP / HTTP SSE / Go REST) | Active | Signal daemon & REST API (`20887` TCP, `:20888` SSE, `:20889` REST) |
+| [`8384`](http://localhost:8384) / `22000` | Syncthing UI / Sync | Active | Peer-to-peer phone/host file sync (`:8384` Web UI, `22000` sync) |
+| [`28888`](http://localhost:28888) / [`28889`](http://localhost:28889) | Hindsight / Worker | Inactive | Retired memory plane fallback |
 
 *(Retired Gen-2 ports: `28080`/`28081` `aoe`, `28823`/`28824` `amux-server`, `9810` `cc-connect`.)*
 
