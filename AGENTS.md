@@ -22,6 +22,7 @@ Private, local-first **Personal AI Assistant**: **LifeOS** (intent/DA system) + 
 
 - **Workspace:** `mypai` + `submodules/*` = one workspace. Temp files → `scratch/`.
 - **Source of truth & sync:** Edit repo files, never only `~/.omp`/`~/.gemini`. Sanctioned sync (host, outside sandbox): `sandbox-ctl install mypai --new-config-from .`. In-session, mirror edits to live trees interactively with the principal and diff after.
+- **Harness-specific rules:** Keep repo `AGENTS.md` files harness-neutral. Put harness-only rules in their dedicated global config: `gemini/GEMINI.md` (`~/.gemini/GEMINI.md`) for cloud Antigravity/`agy` (e.g., Abo quota delegation, `peers-mcp --scope=sanitized`), and `omp/agent/rules/` or `omp/agent/APPEND_SYSTEM.md` for local `omp`.
 - **Sandbox check:** If `SANDBOX_NAME` or `SANDBOX` is set, read `submodules/agents-shared/docs/tools/sandbox-ctl.md`.
 - **Submodules:** Before working in a submodule, read its `AGENTS.md` and mandated skills (e.g. `skill://archlinux-pkgbuild`).
 - **Built-package ground truth:** Answer installed-package source questions from `submodules/aur-packages/<pkg>/src/` (e.g. `oh-my-pi-git/src/oh-my-pi/`), never upstream GitHub fetches. Chain: `can1357/oh-my-pi` → `aur-packages/oh-my-pi-git` → `mypai`.
