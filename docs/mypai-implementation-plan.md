@@ -1,4 +1,4 @@
-# MyPAI Implementation Plan (Phases 0–4)
+# MyPAI Implementation Plan (Phases 0–5)
 
 Step-by-step execution plan for [docs/mypai-architecture.md](mypai-architecture.md). Every phase leaves the system runnable, reversible, and backed by a **comprehensive automated test battery** (unit + hermetic integration + live smoke).
 
@@ -107,7 +107,7 @@ Step-by-step execution plan for [docs/mypai-architecture.md](mypai-architecture.
 
 ---
 
-## Phase 4 (Last Milestone) — Continuous LifeOS Principal Chat & Syncthing Extension
+## Phase 4 — Continuous LifeOS Principal Chat & Syncthing Extension
 
 **Goal:** Enable seamless, continuous Signal chat with LifeOS (Scenario 4) with 60-minute idle teardown (0 MiB `omp` RAM when idle), Postgres `pgvector` + `pgroonga` hybrid RRF recall on wake, in-flight `steer`-by-default (`/queue` `follow_up` / `/abort`) handling, and optional Syncthing principal folder watcher integration.
 
@@ -123,3 +123,31 @@ Step-by-step execution plan for [docs/mypai-architecture.md](mypai-architecture.
 ### Phase 4 Test Battery
 - **Unit & Integration:** State machine transitions (`IDLE → WAKING → ACTIVE → RETAINING → IDLE`), crash recovery on gateway restart, Postgres hybrid RRF recall accuracy (German compound words via `pgroonga` + semantic similarity via `pgvector`), in-flight `steer`-by-default / `/queue` `follow_up` / `/abort` without spawning a second `omp`.
 - **Live End-to-End Smoke:** Send voice note + mid-turn redirect text + late image attachment → verify single `omp` session & immediate `steer` → trigger `/close` (and verify 1h idle timer) → confirm 0 MiB `omp` RAM + Postgres summary + `SessionEnd` hook → send follow-up referencing earlier topic and verify seamless continuity.
+
+---
+
+## Phase 5 — LifeOS Recanonicalization, User-Repo Cleanup, TS/Node Migration, Reintegration & Service/Secrets Hardening
+
+**Goal:** Rebuild a clean, hash-verified canonical LifeOS installation and overlay system, declutter the private user git repository, establish a clean TypeScript + `node_modules` dependency structure, reintegrate LifeOS & Pulse onto all Phase 1–4 capabilities (`Dagu`, `:22085`, `:21080`, `peers-mcp`), and refine service splits and login-delayed KeePassXC secret startup.
+
+### Deliverables
+1. **Fresh Canonical LifeOS Install & Hash-Based Overlay Detection:**
+   - Generate and maintain a canonical SHA-256 hash manifest of the upstream LifeOS repository (`tools/` script) so drift/overlay checks run in milliseconds against the manifest instead of full tree diffs.
+   - Perform a clean canonical LifeOS install and interactively decide with the principal how to reintegrate each detected non-canonical file (`src/omp-lifeos-overlay/` vs. upstream vs. retire).
+2. **Interactive User Files & Private Git Repo Cleanup (`~/agent-private/lifeos`):**
+   - Interactively audit `~/agent-private/lifeos` with the principal to separate durable files (TELOS, curated memory, user config, active projects) from noisy history/logs/caches/ephemeral state.
+   - Tighten `.gitignore` and clean tracked noise so `~/agent-private/lifeos` git history stays signal-rich and low-noise.
+3. **Runtime Dependency Audit & Clean TS / `node_modules` Structure:**
+   - Build automated detection mapping which LifeOS modules, hooks, and scripts require which `node_modules`, Bun APIs, or external runtimes.
+   - Migrate `mypai` to a clean, reproducible TypeScript + `node_modules` layout (clear package/workspace boundaries, pinned lockfile, deterministic install hook).
+4. **Full Reintegration with Phases 1–4:**
+   - Rewire LifeOS & Pulse channels (Vigil, notifications, approvals, scheduled workflows, voice/media) onto `mypai-principal-gateway` (`:22085`), `Dagu` (`:22080`), `local-router` (`:21080`), and `peers-mcp` (`daemon.sock`), removing legacy/redundant glue.
+5. **Service Split Rethink & Login-Delayed Secret Service:**
+   - Re-evaluate `mypai.service` vs. dedicated systemd user units (who owns Pulse, `mypai-principal-gateway`, `Dagu`, and helpers; least-privilege secret & mount scopes per unit).
+   - Extend `sandbox-ctl`'s host secret service (`*-secrets.service`) and boot startup so `mypai` and related services start with a **~1-minute post-login delay** (e.g., systemd user timer / delayed startup target + graceful KeePassXC unlock wait/backoff) instead of aborting or failing when KeePassXC is not yet unlocked at login.
+
+### Phase 5 Test Battery
+- **Canonical Hash & Overlay Verification:** Verify SHA-256 manifest generation and low-cost drift detection catch modified/added/deleted files accurately; verify `make overlay-test`, `make bridge-test`, and `make bridge-smoke` after recanonicalization.
+- **TS / Dependency Audit:** Verify dependency scanner reports exact `node_modules` / runtime usage per LifeOS module and clean-room `bun install` / typecheck succeeds with zero missing packages.
+- **User Repo Hygiene:** Verify `git status` in `~/agent-private/lifeos` stays clean across normal LifeOS/Pulse runs (no ephemeral history/log churn).
+- **Delayed Login & Secret Startup Test:** Simulate locked KeePassXC at login + 1-minute delayed startup timer; verify `*-secrets.service` waits/delays cleanly and brings up all split services cleanly once KeePassXC is unlocked.

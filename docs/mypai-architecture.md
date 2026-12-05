@@ -360,6 +360,24 @@ The **Principal Gateway** is the single deterministic I/O router between the pri
 
 ---
 
-## 7. Phase 4 (Last Milestone) — Continuous LifeOS Principal Chat
+## 7. Phase 4 — Continuous LifeOS Principal Chat
 - **`IDLE` (0 MiB `omp` RAM)** → principal message/voice/seed reply → **single-query Postgres hybrid RRF recall** (`pgvector` + `pgroonga` over summaries + last 8–10 raw turns + optional seed `context_ref`) → wake `lifeos` (`omp --mode rpc` directly with `--session-id` / `open_session` and RPC delta-merging `#16139`) → **`ACTIVE`** (60-min sliding idle timer, `steer` by default / `/queue` `follow_up` / `/abort` in-flight).
 - **60-min silence or `/close`** → **`RETAINING`**: summarize conversation → save + embed (`:20082`) to Postgres → cleanly shut down `omp --mode rpc` → `OmpHooksBridge.ts` fires **`SessionEnd`** into native LifeOS `USER/MEMORY` → back to **`IDLE` (0 MiB)**.
+
+---
+
+## 8. Phase 5 — LifeOS Recanonicalization, TS/Node Structure, Service Splits & Login-Delayed Secrets
+
+1. **Canonical LifeOS Install & Hash-Based Overlay Detection:**
+   - Perform a clean canonical LifeOS install and generate/maintain a deterministic **SHA-256 hash manifest** of the canonical upstream LifeOS repository so local drift and custom overlays are detected at near-zero cost (replacing full tree diffs).
+   - Interactively review every non-canonical divergence with the principal before deciding whether to keep as a tracked overlay, upstream, or drop.
+2. **Interactive User-Repo (`~/agent-private/lifeos`) Cleanup:**
+   - Audit and interactively reintegrate user files (`USER/`, `MEMORY/`, `TELOS.md`, configs) while trimming git noise: exclude ephemeral history, session logs, runtime state, and caches via `.gitignore` so the private git repo tracks only durable, meaningful user artifacts.
+3. **Runtime Dependency Audit & Clean TS / `node_modules` Architecture:**
+   - Map which LifeOS modules, hooks, and Pulse jobs depend on which `node_modules` / Bun / system runtimes.
+   - Migrate `mypai` to a clean, reproducible TypeScript + `node_modules` layout (explicit workspace/package boundaries and lockfile hygiene, eliminating ad-hoc installs).
+4. **Full Reintegration Across Phases 1–4:**
+   - Reintegrate LifeOS and Pulse notification/approval/workflow channels onto the full Phase 1–4 stack: `mypai-principal-gateway` (`:22085`), `Dagu` (`:22080`), `local-router` (`:21080`), and `peers-mcp` (`daemon.sock`).
+5. **Service Split Rethink & Login-Delayed Secret Service:**
+   - Re-evaluate `mypai.service` process boundaries (which daemons belong together vs. dedicated units, minimal per-service secret & mount exposure).
+   - Extend `sandbox-ctl`'s host secret service (`*-secrets.service`) and startup orchestration with a **~1-minute post-login start delay** (e.g., delayed user timer/target + graceful KeePassXC unlock wait/backoff) so `mypai` and dependent services do not abort or stall on desktop login before KeePassXC is unlocked.

@@ -26,18 +26,19 @@ Private, local-first **Personal AI Assistant**: **LifeOS** (intent/DA system) + 
 - **Built-package ground truth:** Answer installed-package source questions from `submodules/aur-packages/<pkg>/src/` (e.g. `oh-my-pi-git/src/oh-my-pi/`), never upstream GitHub fetches. Chain: `can1357/oh-my-pi` → `aur-packages/oh-my-pi-git` → `mypai`.
 - **Ask first:** Escalate architectural/dependency choices (component boundaries, Arch/AUR vs. `uv` venvs, library selection) before implementing; prefer clean implementations over quick workarounds.
 
-## Roadmap (Phases 0–4)
+## Roadmap (Phases 0–5)
 
 - **Phase 0 (done):** Unified `sandbox-ctl` + `mypai.yml` (`omp`, `agy`, `antigravity`, `lifeos`, `ephemeral-*`).
 - **Phase 1 (done):** Arch-Python stdio MCP spine — `local-media-mcp` (`:21080`) and `peers-mcp` (native `daemon.sock` mesh visibility/steering + `omp --mode rpc` + `agy acp` + JSON `run_once`, switchable `--allow-lifeos-delegate`; Paseo & `lifeos-mcp` dropped).
 - **Phase 2 (done):** `mypai-principal-gateway` (`:22085`) + PostgreSQL (`:5432`, `pgvector`+`pgroonga`) + `signal-cli` (`:20888`/`:20889`) + `lifeos-principal-mcp` + bidirectional `OmpHooksBridge` approvals (`docs/phase2-handoff.md`).
 - **Phase 3:** `Dagu` (`:22080`) DAG engine + MCP, `:21080` multimodal pipelines, `:22085` approval gates.
 - **Phase 4:** On-demand `lifeos` RPC chat with hybrid RRF recall, `steer`/queue/abort, 60m idle close, Syncthing watch.
+- **Phase 5:** LifeOS recanonicalization (fresh install + SHA-256 canonical hash manifest for low-cost overlay/drift detection), interactive user-repo cleanup (exclude noisy history/state from git), LifeOS TS/`node_modules` dependency audit & clean `mypai` TS workspace structure, full LifeOS/Pulse reintegration onto Phases 1–4 (`Dagu`, `:22085`, `:21080`, `peers-mcp`), service-split rethink, and extended secret service with ~1-minute post-login start delay so KeePassXC is unlocked before services start.
 
 ## Docs
 
 - [`README.md`](README.md) — Setup, daily ops, Pulse, ephemeral mode, agent roster, skills/plugins/commands.
-- [`docs/mypai-architecture.md`](docs/mypai-architecture.md) / [`docs/mypai-implementation-plan.md`](docs/mypai-implementation-plan.md) — Phases 0–4 blueprint & test plan.
+- [`docs/mypai-architecture.md`](docs/mypai-architecture.md) / [`docs/mypai-implementation-plan.md`](docs/mypai-implementation-plan.md) — Phases 0–5 blueprint & test plan.
 - [`docs/HOST_TOPOLOGY.md`](docs/HOST_TOPOLOGY.md) — Ports, data-home, VRAM map, Pulse & `lifeos-workflows-tick`.
 - [`docs/LIFEOS_OMP_ARCHITECTURE.md`](docs/LIFEOS_OMP_ARCHITECTURE.md) / [`docs/LIFEOS_UPGRADE_RUNBOOK.md`](docs/LIFEOS_UPGRADE_RUNBOOK.md) — `OmpHooksBridge.ts`, `claude-shim.py`, guards, upgrades.
 - [`docs/OMP_RUNTIME.md`](docs/OMP_RUNTIME.md) — `omp` runtime, `eval` bridge, `omp_rpc`, Mnemopi memory.
