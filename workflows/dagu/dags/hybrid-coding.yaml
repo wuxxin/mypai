@@ -1,5 +1,9 @@
 description: "Hybrid omp + agy coding pipeline with bidirectional Signal/Web UI human approval gate"
 queue: local
+secrets:
+  - name: PRINCIPAL_GATEWAY_TOKEN
+    provider: env
+    key: PRINCIPAL_GATEWAY_TOKEN
 params:
   - REPO: "/home/wuxxin/agent-shared/code/mypai"
   - TASK: ""
@@ -123,6 +127,5 @@ steps:
       set -euo pipefail
       principal-notify \
         --source "dagu:hybrid-coding" \
-        --title "Hybrid Coding Complete" \
         --idempotency-key "dagu:${DAG_RUN_ID}:notify_done" \
-        "Task: ${TASK}\n\n${REVIEW_SUMMARY}"
+        "Hybrid Coding Complete — Task: ${TASK}"$'\n\n'"${REVIEW_SUMMARY}"

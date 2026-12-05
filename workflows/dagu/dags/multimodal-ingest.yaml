@@ -1,5 +1,9 @@
 description: "Multimodal :21080 pipeline: Whisper STT -> Strata (concurrency=1) -> optional Kokoro TTS + Signal notify"
 queue: local
+secrets:
+  - name: PRINCIPAL_GATEWAY_TOKEN
+    provider: env
+    key: PRINCIPAL_GATEWAY_TOKEN
 params:
   - INPUT_FILE: ""
   - MODE: "summary"
@@ -97,7 +101,6 @@ steps:
       fi
       principal-notify \
         --source "dagu:multimodal-ingest" \
-        --title "Multimodal Ingest (${MODE})" \
         --idempotency-key "dagu:${DAG_RUN_ID}:deliver" \
         "${attach_args[@]}" \
-        "${SUMMARY}"
+        "Multimodal Ingest (${MODE}):"$'\n\n'"${SUMMARY}"

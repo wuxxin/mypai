@@ -23,3 +23,12 @@ queues:
       max_concurrency: 1
     - name: cloud
       max_concurrency: 2
+
+env_passthrough:
+  - OPENAI_BASE_URL
+  - LLAMA_CPP_BASE_URL
+  - PI_AGY_PATH
+  - OMP_PYTHON_VENV
+
+env_passthrough_prefixes:
+  - LIFEOS_

@@ -1,6 +1,10 @@
 description: "Scheduled LifeOS daily digest via ephemeral-lifeos + proactive Signal conversation seed"
 schedule: "0 8 * * *"
 queue: local
+secrets:
+  - name: PRINCIPAL_GATEWAY_TOKEN
+    provider: env
+    key: PRINCIPAL_GATEWAY_TOKEN
 
 steps:
   - name: synthesize_digest
