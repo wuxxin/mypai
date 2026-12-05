@@ -43,9 +43,9 @@ general:
     LIFEOS_TOOLS_MODEL_NAME: llama.cpp/qwen3.8-flash-next
     LIFEOS_TOOLS_MODEL_EFFORT: medium
   secrets:
-    GH_TOKEN: "kpxc://mypai/github-readonly@harness.local"
-    HF_TOKEN: "kpxc://mypai/huggingface-readonly@harness.local"
-    PRINCIPAL_GATEWAY_TOKEN: "kpxc://mypai/principal-gateway.local"
+    GH_TOKEN: "kpxc://mypai/mypai@github.com"
+    HF_TOKEN: "kpxc://mypai/mypai@huggingface.co"
+    PRINCIPAL_GATEWAY_TOKEN: "kpxc://mypai/mypai@principal-gateway.localhost"
 
 profiles:
   antigravity-gui:
@@ -98,7 +98,7 @@ service:
   mounts: {}
   env: {}
   secrets:
-    SIGNAL_OWNER_UUID: "kpxc://mypai/signal-owner.local"
+    SIGNAL_OWNER_UUID: "kpxc://mypai/mypai@principal-signal-owner.localhost"
   sidecars:
     - name: mypai-principal-gateway
       cmd: $HOME/.local/bin/mypai-principal-gateway
