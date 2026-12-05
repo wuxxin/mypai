@@ -85,10 +85,11 @@ steps:
     working_dir: "${REPO}"
     run: |
       set -euo pipefail
-      ephemeral-agy -p \
+      prompt=$(printf 'Implement the following approved spec cleanly and run targeted checks:\n\nTask: %s\n\nApproved Spec:\n%s\n' "${TASK}" "${SPEC}")
+      ephemeral-agy \
         --output-format stream-json \
         --mode accept-edits \
-        "Implement the following approved spec cleanly and run targeted checks:\n\nTask: ${TASK}\n\nApproved Spec:\n${SPEC}"
+        -p "${prompt}"
     output: AGY_RESULT
 
   - name: review_and_verify
