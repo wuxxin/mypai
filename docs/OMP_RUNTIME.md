@@ -126,3 +126,23 @@ Avoid introducing the following if tightening `sandbox-ctl` or host sysctls (any
 - Raising host `kernel.yama.ptrace_scope` to `2` or `3` (without granting `CAP_SYS_PTRACE`).
 
 *(Inherent Linux limits that no sandbox change removes: setuid/setgid binaries, 32-bit x86 compat-ABI calls, writes to FDs opened before `exec`, and orphaned/daemonized children reparented to PID 1 under `ptrace_scope=1`.)*
+
+---
+
+## 6. Agent Mesh (`daemon.sock`) Throughput, Injection & Sender Attribution
+
+Verified live on `omp 19.4.3` (`~/.omp/run/daemon/daemon.sock` v3 `agents/room`) between `antigravity-gui` (`peers-mcp`) and a live `lifeos` terminal backed by local Strata (`qwen3.8-flash-next`, `concurrency=1`):
+
+### Measured Throughput & Latency (Fixed `OK <ID>` Replies)
+- **Sync (3 sequential `wait_reply=true` calls):** `4.3 s`, `4.5 s`, `8.8 s` → **~5.9 s/msg** (**0.17 msg/s**, 17.6 s total active time).
+- **Async (3-message `wait_reply=false` burst):**
+  - **Dispatch (all 3):** `< 1.0 s` total (`outcome: "injected"`).
+  - **Replies arrived (`read_inbox`):** all 3 returned within **146 ms** of each other (`+72 ms`, `+74 ms` inter-message spacing), **~18.5 s** end-to-end (**~6.2 s/msg**, **0.16 msg/s**).
+- **Takeaway:** `daemon.sock` transport overhead is **~70 ms/msg**; virtually 100% of latency is local Strata generation. Async calls return immediately and inject queued messages into the peer's active turn so bursts can be answered in one batched turn.
+
+### Sender Attribution & Anti-Spoofing on Batched Injections
+Even when multiple peers send messages while an agent is busy and all are injected together, the receiving agent can reliably identify who sent each message (verified in `omp` source: `mesh-link.ts`, `irc-bridge.ts`, `irc-incoming.md`):
+- **Daemon-stamped PID:** `daemon.sock` stamps `fromPid` from the actual Unix socket connection; `mesh-link.ts` formats each sender as `<fromPid>` or `<fromPid>/<senderId>` (e.g. `2886230/antigravity-bridge`).
+- **Separate per-message envelopes:** `irc-bridge.ts` wraps every incoming message in its own `CustomMessage` (`customType: "irc:incoming"`) rendered as `<irc>Incoming IRC message from agent \`{{from}}\`: ... reply via write (path: "agent://{{from}}")</irc>`.
+- **Tag escaping:** `escapeHarnessTags` escapes any `<irc>` tags inside the payload body so a peer cannot spoof another sender's envelope.
+- **Per-peer wake budget:** `mesh-link.ts` enforces a per-`fromPid` wake budget (`#wakes.spend(message.fromPid)`) so a single unattended peer cannot flood an idle instance indefinitely without user input.
