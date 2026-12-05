@@ -13,6 +13,10 @@
     "lifeos-principal-mcp": {
       "command": "/home/wuxxin/.local/bin/lifeos-principal-mcp",
       "args": []
+    },
+    "dagu-mcp": {
+      "command": "/home/wuxxin/.local/bin/dagu-mcp",
+      "args": []
     }
   }
 }

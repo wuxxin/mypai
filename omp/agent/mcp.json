@@ -17,6 +17,11 @@
       "type": "stdio",
       "command": "lifeos-principal-mcp",
       "args": []
+    },
+    "dagu-mcp": {
+      "type": "stdio",
+      "command": "dagu-mcp",
+      "args": []
     }
   }
 }

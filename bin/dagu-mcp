@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# dagu-mcp - Stdio MCP bridge to Dagu's built-in /mcp endpoint (:22080)
+
+repo_src="${HOME}/agent-shared/code/mypai/src"
+export PYTHONPATH="${repo_src}${PYTHONPATH:+:${PYTHONPATH}}"
+exec /usr/bin/python3 -m mypai.mcp.dagu_proxy "$@"

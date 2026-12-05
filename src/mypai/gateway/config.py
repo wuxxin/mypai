@@ -52,6 +52,12 @@ class GatewayConfig(BaseSettings):
         default_factory=lambda: os.environ.get("OPENAI_BASE_URL", "http://127.0.0.1:21080/v1"),
     )
     dagu_base_url: str = "http://127.0.0.1:22080"
+    dagu_auth_user: str = Field(
+        default_factory=lambda: os.environ.get("DAGU_AUTH_BASIC_USERNAME", "mypai"),
+    )
+    dagu_auth_password: str = Field(
+        default_factory=lambda: os.environ.get("DAGU_AUTH_BASIC_PASSWORD", ""),
+    )
 
     # Media & attachment staging
     inbox_dir: Path = Field(default_factory=_default_inbox_dir)

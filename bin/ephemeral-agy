@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ephemeral-agy - Ephemeral Antigravity CLI (agy) session without persistent history or MCP recursion
+
+export HISTFILE=/dev/null
+export AGY_EPHEMERAL="1"
+
+agy_bin="${PI_AGY_PATH:-/usr/bin/agy}"
+if [[ ! -x "$agy_bin" ]]; then
+    agy_bin="$(command -v agy || true)"
+fi
+if [[ -z "$agy_bin" ]]; then
+    echo "Error: agy executable not found" >&2
+    exit 1
+fi
+
+# Strip MCP servers for ephemeral/headless runs so workers cannot recursively spawn peers/dagu.
+exec "$agy_bin" --settings '{"mcpServers":{}}' "$@"

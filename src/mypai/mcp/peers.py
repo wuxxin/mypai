@@ -530,10 +530,24 @@ class ManagedPeerManager:
             raise ToolError("omp executable not found on PATH")
         return path
 
+    def _resolve_ephemeral_omp(self) -> str:
+        """Return executable for Tier B one-shot omp runs (canonical ephemeral-omp wrapper)."""
+        path = self._omp_bin or shutil.which("ephemeral-omp")
+        if not path:
+            raise ToolError("ephemeral-omp executable not found on PATH")
+        return path
+
     def _resolve_agy(self) -> str:
         path = self._agy_bin or shutil.which("agy") or os.environ.get("PI_AGY_PATH", "/usr/bin/agy")
         if not path or not Path(path).exists():
             raise ToolError(f"agy executable not found: {path}")
+        return path
+
+    def _resolve_ephemeral_agy(self) -> str:
+        """Return executable for Tier B one-shot agy runs (canonical ephemeral-agy wrapper)."""
+        path = self._agy_bin or shutil.which("ephemeral-agy")
+        if not path:
+            raise ToolError("ephemeral-agy executable not found on PATH")
         return path
 
     async def spawn(
@@ -558,6 +572,8 @@ class ManagedPeerManager:
                 "rpc",
                 "--no-session",
                 "--no-title",
+                "--no-judge",
+                "--no-spotlight",
                 "--only-mcp=local-media-mcp",
                 f"--session-id={sid}",
                 "--cwd",
@@ -1195,12 +1211,9 @@ def create_server(
 
         if harness == "omp":
             cmd = [
-                manager._resolve_omp(),
+                manager._resolve_ephemeral_omp(),
                 "-p",
-                "--no-session",
-                "--no-title",
                 "--mode=json",
-                "--only-mcp=local-media-mcp",
                 f"--session-id={sid}",
                 "--cwd",
                 str(target_cwd),
@@ -1241,7 +1254,7 @@ def create_server(
             }
 
         # harness == "agy"
-        cmd = [manager._resolve_agy(), "-p", prompt, "--output-format", "stream-json"]
+        cmd = [manager._resolve_ephemeral_agy(), "-p", prompt, "--output-format", "stream-json"]
         if model.strip():
             cmd += ["--model", model.strip()]
         proc = await asyncio.create_subprocess_exec(

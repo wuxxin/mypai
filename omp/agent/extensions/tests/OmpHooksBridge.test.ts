@@ -65,7 +65,7 @@ async function fire(pi: MockPi, event: string, payload: unknown, ctx?: unknown):
 }
 
 let instance = 0;
-const envKeys = ["OMP_BRIDGE_SETTINGS", "LIFEOS_CONFIG_ROOT", "OMP_BRIDGE_LOG", "OMP_SESSION_ID", "OMP_VOICE", "OMP_BRIDGE_STDERR", "OMP_BRIDGE_STATS"];
+const envKeys = ["OMP_BRIDGE_SETTINGS", "LIFEOS_CONFIG_ROOT", "OMP_BRIDGE_LOG", "OMP_SESSION_ID", "OMP_VOICE", "OMP_EPHEMERAL", "OMP_BRIDGE_STDERR", "OMP_BRIDGE_STATS"];
 
 interface Scenario {
   dir: string;
@@ -639,6 +639,30 @@ appendFileSync(${JSON.stringify(eventsPath)}, txt + "\\n");
       else process.env.PRINCIPAL_GATEWAY_TOKEN = prevTok;
       if (prevFlag === undefined) delete process.env.OMP_PRINCIPAL_APPROVALS;
       else process.env.OMP_PRINCIPAL_APPROVALS = prevFlag;
+    }
+  });
+
+  test("OMP_EPHEMERAL=1 automatically silences VoiceCompletion.hook.ts even when OMP_VOICE is unset", async () => {
+    const s = scenario("ephemeral-voice-silent");
+    const marker = join(s.dir, "voice-hook-ran.txt");
+    const fakeVoiceHook = join(s.dir, "VoiceCompletion.hook.ts");
+    writeFileSync(fakeVoiceHook, `import { writeFileSync } from "fs"; writeFileSync(${JSON.stringify(marker)}, "ran");`);
+    writeFileSync(
+      join(s.dir, "settings.json"),
+      JSON.stringify({
+        hooks: {
+          Stop: [{ matcher: "*", hooks: [{ type: "command", command: `bun ${fakeVoiceHook}` }] }],
+        },
+      }),
+    );
+    const pi = await bootAndLoad(s);
+    delete process.env.OMP_VOICE;
+    process.env.OMP_EPHEMERAL = "1";
+    try {
+      await fire(pi, "session_stop", { messages: [], stop_hook_active: false }, {});
+      expect(existsSync(marker)).toBe(false);
+    } finally {
+      delete process.env.OMP_EPHEMERAL;
     }
   });
 });

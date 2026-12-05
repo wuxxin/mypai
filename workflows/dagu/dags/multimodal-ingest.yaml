@@ -1,0 +1,103 @@
+description: "Multimodal :21080 pipeline: Whisper STT -> Strata (concurrency=1) -> optional Kokoro TTS + Signal notify"
+queue: local
+params:
+  - INPUT_FILE: ""
+  - MODE: "summary"
+  - SPEAK: "false"
+
+steps:
+  - name: extract
+    description: "Transcribe audio via Whisper (:20090) or read text document"
+    run: |
+      set -euo pipefail
+      if [ -z "${INPUT_FILE}" ] || [ ! -f "${INPUT_FILE}" ]; then
+        echo "Error: INPUT_FILE must point to an existing file (got: '${INPUT_FILE}')" >&2
+        exit 1
+      fi
+      case "${INPUT_FILE,,}" in
+        *.ogg|*.opus|*.mp3|*.wav|*.m4a|*.flac|*.webm)
+          curl -fsS -X POST "http://127.0.0.1:21080/v1/audio/transcriptions" \
+            -F "model=whisper-1" \
+            -F "file=@${INPUT_FILE}" \
+            | python3 -c "import json,sys; print(json.load(sys.stdin).get('text','').strip())"
+          ;;
+        *)
+          head -c 65536 "${INPUT_FILE}"
+          ;;
+      esac
+    output: EXTRACTED_TEXT
+
+  - name: summarize
+    depends:
+      - extract
+    description: "Summarize extracted content on local Strata (:20080 via :21080)"
+    run: |
+      set -euo pipefail
+      python3 - "${MODE}" <<'PY'
+      import json, os, sys, urllib.request
+
+      mode = sys.argv[1]
+      text = os.environ.get("EXTRACTED_TEXT", "").strip()
+      if not text:
+          print("No text extracted from input.")
+          sys.exit(0)
+
+      payload = {
+          "model": "qwen3.8-flash-next",
+          "messages": [
+              {
+                  "role": "system",
+                  "content": f"Produce a concise, structured {mode} in bullet points. Keep it under 1200 characters.",
+              },
+              {"role": "user", "content": text[:24000]},
+          ],
+          "temperature": 0.2,
+      }
+      req = urllib.request.Request(
+          "http://127.0.0.1:21080/v1/chat/completions",
+          data=json.dumps(payload).encode("utf-8"),
+          headers={"Content-Type": "application/json"},
+          method="POST",
+      )
+      with urllib.request.urlopen(req, timeout=180) as resp:
+          data = json.loads(resp.read().decode("utf-8"))
+      content = data["choices"][0]["message"]["content"].strip()
+      print(content)
+      PY
+    output: SUMMARY
+
+  - name: deliver
+    depends:
+      - summarize
+    description: "Optional Kokoro TTS (:20095) and Principal Gateway notification (:22085)"
+    run: |
+      set -euo pipefail
+      attach_args=()
+      if [ "${SPEAK}" = "true" ]; then
+        audio_out="/tmp/dagu-tts-${DAG_RUN_ID}.mp3"
+        python3 - "${audio_out}" <<'PY'
+      import json, os, sys, urllib.request
+      out_path = sys.argv[1]
+      payload = {
+          "model": "kokoro",
+          "voice": "af_heart",
+          "input": os.environ.get("SUMMARY", "")[:1500],
+      }
+      req = urllib.request.Request(
+          "http://127.0.0.1:21080/v1/audio/speech",
+          data=json.dumps(payload).encode("utf-8"),
+          headers={"Content-Type": "application/json"},
+          method="POST",
+      )
+      with urllib.request.urlopen(req, timeout=120) as resp:
+          with open(out_path, "wb") as fh:
+              fh.write(resp.read())
+      PY
+        attach_args+=(--attachment "${audio_out}")
+      fi
+      principal-notify \
+        --source "dagu:multimodal-ingest" \
+        --title "Multimodal Ingest (${MODE})" \
+        --idempotency-key "dagu:${DAG_RUN_ID}:deliver" \
+        "${attach_args[@]}" \
+        "${SUMMARY}"

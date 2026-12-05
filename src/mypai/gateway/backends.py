@@ -20,9 +20,30 @@ class ChatTurnInput:
 
 
 class WorkflowTrigger(Protocol):
-    """Protocol for /workflow <name> (Phase 3 Dagu integration)."""
+    """Protocol for /workflow <name> and bidirectional approval gates (Phase 3 Dagu)."""
 
-    async def trigger(self, name: str, params: str = "") -> str: ...
+    async def list_workflows(self) -> str: ...
+
+    async def trigger(
+        self,
+        name: str,
+        params: str = "",
+        attachments: list[StagedAttachment] | None = None,
+    ) -> str: ...
+
+    async def active_runs(self) -> list[dict[str, Any]]: ...
+
+    async def resolve_step(
+        self,
+        dag_name: str,
+        dag_run_id: str,
+        step_name: str,
+        *,
+        decision: str,
+        note: str | None = None,
+    ) -> bool: ...
+
+    async def close(self) -> None: ...
 
 
 class ChatController(Protocol):
@@ -55,11 +76,36 @@ class ChatController(Protocol):
 
 
 class StubWorkflowTrigger:
-    """Phase 2 placeholder until Phase 3 wires Dagu (:22080)."""
+    """Placeholder workflow backend for hermetic tests or when Dagu is disabled."""
 
-    async def trigger(self, name: str, params: str = "") -> str:
+    async def list_workflows(self) -> str:
+        return "⚙️ Workflow engine (Dagu) is not enabled in this instance."
+
+    async def trigger(
+        self,
+        name: str,
+        params: str = "",
+        attachments: list[StagedAttachment] | None = None,
+    ) -> str:
         suffix = f" ({params})" if params else ""
-        return f"⚙️ Workflow engine (Dagu, Phase 3) is not enabled yet; cannot run '{name}'{suffix}."
+        return f"⚙️ Workflow engine (Dagu) is not enabled; cannot run '{name}'{suffix}."
+
+    async def active_runs(self) -> list[dict[str, Any]]:
+        return []
+
+    async def resolve_step(
+        self,
+        dag_name: str,
+        dag_run_id: str,
+        step_name: str,
+        *,
+        decision: str,
+        note: str | None = None,
+    ) -> bool:
+        return False
+
+    async def close(self) -> None:
+        return None
 
 
 class StubChatController:

@@ -4,6 +4,8 @@ Step-by-step execution plan for [docs/mypai-architecture.md](mypai-architecture.
 
 > [!IMPORTANT]
 > **Pre-Implementation Gate for Every Python App:** Before writing code for any Python component (`sandbox-ctl`, `mypai-host-helper`, MCP servers, `mypai-principal-gateway`), present the proposed architecture and library choices to the principal and verify whether each dependency is available in **Arch official repos / AUR** vs. requiring a `uv` venv.
+>
+> **Cumulative Regression Gate for Every Phase:** Before signing off any phase $N$, re-run **all earlier phase checks (Phases $0 \to N$)** — unit tests, lint/typecheck, live MCP health, sandbox/secret checks, and service probes — to guarantee zero regressions before committing and writing the handoff document.
 
 ---
 
@@ -86,24 +88,27 @@ Step-by-step execution plan for [docs/mypai-architecture.md](mypai-architecture.
 
 ---
 
-## Phase 3 — `Dagu` Workflow Engine (`:22080`)
+## Phase 3 — `Dagu` Workflow Engine (`:22080`) *(Done & Verified Live)*
 
-**Goal:** Deploy `Dagu` as the slim Kestra replacement wired into `local-router` (`:21080`), `mypai-principal-gateway` (`:22085`), and direct `omp`/`agy` runs.
+**Goal:** Deploy `Dagu` v2.28.1 as the slim Kestra replacement wired into `local-router` (`:21080`), `mypai-principal-gateway` (`:22085`), and unified Tier B `ephemeral-{omp,lifeos,agy}` runs.
 
 ### Deliverables
-1. **Install & Supervise `dagu` (`dagu.service`, port `22080`):**
-   - Canonical DAGs in `mypai/workflows/dagu/` synced to `~/.config/dagu/dags/`.
-   - Enable Dagu's built-in MCP server (`dagu_read`, `dagu_change`, `dagu_execute`) in both `omp` and `agy`.
-2. **Starter Production DAGs:**
-   - **Multimodal `:21080` pipeline:** Audio/document ingest → Whisper `:20090` → Strata `:20080` (`queue` overlap policy, `concurrency = 1`) → TTS `:20095` / Principal notify.
-   - **Hybrid `omp` + `agy` coding pipeline:** direct local `omp` scout/spec → **Dagu Human Approval Gate** (webhook → `:22085/v1/approvals`) → direct cloud `agy` implementation → local `omp` `@reviewer` + `make all` verification → Principal completion notice.
-   - **Scheduled digest:** Feeds LifeOS `USER/MEMORY` and optionally triggers `POST :22085/v1/conversations/start`.
-3. **Wire `/workflow <name>` (alias `/run <name>`)** in `mypai-principal-gateway` to Dagu's HTTP API.
+1. **Install & Supervise `dagu` (`mypai.service` sidecar, port `22080`):**
+   - Source-built `dagu` v2.28.1 Arch PKGBUILD in `submodules/aur-packages/dagu/` (with `/usr/share/doc/dagu/` docs & skills).
+   - Canonical config & DAGs in `workflows/dagu/` synced to `~/.config/dagu/` (`local` `max_concurrency: 1` and `cloud` `max_concurrency: 2` queues; KeePassXC Basic Auth via `kpxc://mypai/mypai@dagu.localhost`).
+   - Registered Dagu's built-in MCP server (`dagu_read`, `dagu_change`, `dagu_execute`) via uniform `dagu-mcp` stdio bridge in both `omp/agent/mcp.json` and `gemini/config/mcp_config.json`.
+2. **Unified Tier B Ephemeral Wrappers & `OMP_VOICE` Hygiene:**
+   - Added `bin/ephemeral-agy`; aligned `bin/ephemeral-lifeos` (`memory.backend: off`); routed `peers-mcp:run_once` through canonical `ephemeral-omp`/`ephemeral-agy`; silenced `VoiceCompletion.hook.ts` automatically on `OMP_EPHEMERAL=1`.
+3. **Starter Production DAGs (`workflows/dagu/dags/`):**
+   - **`multimodal-ingest.yaml`** (`queue: local`): Audio/document ingest → Whisper `:20090` → Strata `:20080` (`max_concurrency: 1`) → optional Kokoro TTS `:20095` / `principal-notify`.
+   - **`hybrid-coding.yaml`** (`queue: local`): `ephemeral-omp` scout/spec → **bidirectional native Dagu `approval:` gate** (`dagu://` async callback ↔ `:22085/v1/approvals`) → `ephemeral-agy` implementation → `ephemeral-omp` review + `make all` → `principal-notify`.
+   - **`daily-digest.yaml`** (`queue: local`, daily `0 8 * * *` cron): Silent `ephemeral-lifeos` synthesis → `POST :22085/v1/conversations/start`.
+4. **Wired `/workflow` (alias `/run`), `/workflow list`, `/status` active runs, and bidirectional `dagu://` approval callbacks** in `mypai-principal-gateway` (`src/mypai/gateway/dagu.py`).
 
 ### Phase 3 Test Battery
 - **YAML Schema & Dry-Run Validation:** Lint/validate all DAGs in `mypai/workflows/dagu/`.
 - **Concurrency Test:** Trigger 2 overlapping Strata DAG runs and verify strict `queue` serialization (zero concurrent `:20080` calls).
-- **End-to-End Smoke:** Trigger hybrid DAG from Signal `/workflow`, approve human gate via Signal 👍, verify Dagu Web UI + `peers-mcp:list_peers` show the spawned `omp`/`agy` runs live, and confirm Dagu RSS ≤ 50 MiB.
+- **End-to-End Smoke:** Trigger hybrid DAG from Signal `/workflow`, approve human gate via Signal 👍 (or Dagu Web UI), verify Dagu Web UI + `dagu-mcp` (`dagu_read`) show the spawned Tier B `ephemeral-omp`/`ephemeral-agy` runs live, and confirm Dagu RSS ≤ 50 MiB.
 
 ---
 

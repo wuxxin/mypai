@@ -248,20 +248,24 @@ class InboundRouter:
         if cmd == "/status":
             pending = await self._approvals.list_active_pending()
             chat_st = self._chat.status()
+            active_wf = await self._workflows.active_runs()
             lines = [
                 f"📊 Gateway OK | Chat: {chat_st.get('state', 'IDLE')}",
                 f"Pending approvals: {len(pending)}",
             ]
             for ap in pending[:5]:
                 lines.append(f"  - [{ap['id']}] ({ap['risk']}) {ap['title']}")
+            lines.append(f"Active workflows: {len(active_wf)}")
+            for run in active_wf[:5]:
+                lines.append(f"  - {run['name']} ({run['status']}) [{run['dagRunId'][:12]}]")
             await self._channel.send_message("\n".join(lines))
             return
 
         if cmd in ("/workflow", "/run"):
-            if not arg1:
-                await self._channel.send_message("Usage: /workflow <name> [params]")
-                return
-            reply = await self._workflows.trigger(arg1, rest)
+            if not arg1 or arg1.lower() == "list":
+                reply = await self._workflows.list_workflows()
+            else:
+                reply = await self._workflows.trigger(arg1, rest, attachments=attachments or None)
             await self._channel.send_message(reply)
             return
 

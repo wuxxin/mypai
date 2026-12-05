@@ -1,0 +1,128 @@
+description: "Hybrid omp + agy coding pipeline with bidirectional Signal/Web UI human approval gate"
+queue: local
+params:
+  - REPO: "/home/wuxxin/agent-shared/code/mypai"
+  - TASK: ""
+
+steps:
+  - name: scout_spec
+    description: "Local Strata omp scout and implementation spec (Tier B ephemeral-omp)"
+    run: |
+      set -euo pipefail
+      if [ -z "${TASK}" ]; then
+        echo "Error: TASK parameter is required" >&2
+        exit 1
+      fi
+      ephemeral-omp -p --mode=json --cwd "${REPO}" \
+        "Scout the repository and write a concise, concrete implementation spec (files to change, risks, verification) for: ${TASK}. Do not edit files yet." \
+        | python3 -c "
+      import json, sys
+      text = ''
+      for line in sys.stdin:
+          line = line.strip()
+          if not line.startswith('{'): continue
+          try: ev = json.loads(line)
+          except Exception: continue
+          if ev.get('type') == 'message_end':
+              msg = ev.get('message', {})
+              if msg.get('role') == 'assistant':
+                  c = msg.get('content', '')
+                  if isinstance(c, list):
+                      text = ''.join(p.get('text','') for p in c if isinstance(p, dict) and p.get('type') == 'text')
+                  elif isinstance(c, str):
+                      text = c
+      print(text.strip() or 'Spec generation produced no text.')
+      "
+    output: SPEC
+
+  - name: request_approval
+    depends:
+      - scout_spec
+    description: "Send Signal approval prompt (:22085 async) and pause at native Dagu approval gate"
+    run: |
+      set -euo pipefail
+      python3 - <<'PY'
+      import json, os, urllib.request
+
+      token = os.environ.get("PRINCIPAL_GATEWAY_TOKEN", "")
+      dag_name = os.environ.get("DAG_NAME", "hybrid-coding")
+      run_id = os.environ.get("DAG_RUN_ID", "unknown")
+      task = os.environ.get("TASK", "")
+      spec = os.environ.get("SPEC", "")[:1200]
+      payload = {
+          "source": f"dagu:{dag_name}",
+          "risk": "normal",
+          "title": f"Approve cloud agy implementation: {task[:80]}",
+          "summary": f"Run: {run_id}\n\n{spec}",
+          "mode": "async",
+          "ttl_seconds": 3600,
+          "idempotency_key": f"dagu:{dag_name}:{run_id}:request_approval",
+          "callback_url": f"dagu://{dag_name}/{run_id}/request_approval",
+      }
+      req = urllib.request.Request(
+          "http://127.0.0.1:22085/v1/approvals",
+          data=json.dumps(payload).encode("utf-8"),
+          headers={
+              "Content-Type": "application/json",
+              "Authorization": f"Bearer {token}",
+          },
+          method="POST",
+      )
+      with urllib.request.urlopen(req, timeout=15) as resp:
+          print(resp.read().decode("utf-8"))
+      PY
+    approval:
+      prompt: "Approve the local omp spec to proceed with cloud agy implementation? (Approve here or via Signal 👍)"
+
+  - name: implement_agy
+    depends:
+      - request_approval
+    description: "Cloud agy implementation (Tier B ephemeral-agy)"
+    working_dir: "${REPO}"
+    run: |
+      set -euo pipefail
+      ephemeral-agy -p \
+        --output-format stream-json \
+        --mode accept-edits \
+        "Implement the following approved spec cleanly and run targeted checks:\n\nTask: ${TASK}\n\nApproved Spec:\n${SPEC}"
+    output: AGY_RESULT
+
+  - name: review_and_verify
+    depends:
+      - implement_agy
+    description: "Local omp review and test verification (Tier B ephemeral-omp)"
+    run: |
+      set -euo pipefail
+      ephemeral-omp -p --mode=json --cwd "${REPO}" \
+        "Review git diff for correctness, style, and regressions for task '${TASK}', then run the repository test suite (e.g. make all if Makefile exists) and summarize the result." \
+        | python3 -c "
+      import json, sys
+      text = ''
+      for line in sys.stdin:
+          line = line.strip()
+          if not line.startswith('{'): continue
+          try: ev = json.loads(line)
+          except Exception: continue
+          if ev.get('type') == 'message_end':
+              msg = ev.get('message', {})
+              if msg.get('role') == 'assistant':
+                  c = msg.get('content', '')
+                  if isinstance(c, list):
+                      text = ''.join(p.get('text','') for p in c if isinstance(p, dict) and p.get('type') == 'text')
+                  elif isinstance(c, str):
+                      text = c
+      print(text.strip() or 'Verification completed.')
+      "
+    output: REVIEW_SUMMARY
+
+  - name: notify_done
+    depends:
+      - review_and_verify
+    description: "Notify principal on Signal upon completion"
+    run: |
+      set -euo pipefail
+      principal-notify \
+        --source "dagu:hybrid-coding" \
+        --title "Hybrid Coding Complete" \
+        --idempotency-key "dagu:${DAG_RUN_ID}:notify_done" \
+        "Task: ${TASK}\n\n${REVIEW_SUMMARY}"

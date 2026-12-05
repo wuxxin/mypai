@@ -42,10 +42,12 @@ general:
     LIFEOS_EVIDENCE_ROOTS: $HOME/agent-shared/code:$HOME/agent-shared/health:$HOME/agent-shared/research
     LIFEOS_TOOLS_MODEL_NAME: llama.cpp/qwen3.8-flash-next
     LIFEOS_TOOLS_MODEL_EFFORT: medium
+    DAGU_AUTH_BASIC_USERNAME: mypai
   secrets:
     GH_TOKEN: "kpxc://mypai/mypai@github.com"
     HF_TOKEN: "kpxc://mypai/mypai@huggingface.co"
     PRINCIPAL_GATEWAY_TOKEN: "kpxc://mypai/mypai@principal-gateway.localhost"
+    DAGU_AUTH_BASIC_PASSWORD: "kpxc://mypai/mypai@dagu.localhost"
 
 profiles:
   antigravity-gui:
@@ -63,10 +65,10 @@ profiles:
 hooks:
   run_uninstall_before_install: true
   uninstall:
-    - 'rm -f "$HOME/.local/bin/"{arbor,coordinator,executor,openadapt,review-research,run-research,membank-ctl,claude,ephemeral-omp,lifeos,ephemeral-lifeos,lifeos-workflows-tick,local-media-mcp,lifeos-mcp,harness-mcp,peers-mcp,mypai-principal-gateway,lifeos-principal-mcp,principal-notify}'
+    - 'rm -f "$HOME/.local/bin/"{arbor,coordinator,executor,openadapt,review-research,run-research,membank-ctl,claude,ephemeral-omp,ephemeral-agy,lifeos,ephemeral-lifeos,lifeos-workflows-tick,local-media-mcp,lifeos-mcp,harness-mcp,peers-mcp,mypai-principal-gateway,lifeos-principal-mcp,principal-notify,dagu-mcp}'
     - 'rm -rf "$OMP_PYTHON_VENV"'
   install:
-    - 'mkdir -p "$HOME/.local/bin" "$HOME/.omp/agent" "$HOME/.gemini/config" "$HOME/.gemini/antigravity" "$HOME/agent-private/lifeos/.omp"'
+    - 'mkdir -p "$HOME/.local/bin" "$HOME/.omp/agent" "$HOME/.gemini/config" "$HOME/.gemini/antigravity" "$HOME/agent-private/lifeos/.omp" "$HOME/.config/dagu/dags"'
     - '[ ! -L "$HOME/.claude" ] && [ ! -e "$HOME/.claude" ] && ln -sfn .omp "$HOME/.claude" || true'
     - '[ -e "$HOME/.claude/.env" ] || printf "# no keys on disk: secrets via kpxc (mypai.yml general.secrets), inference/TTS local\n" > "$HOME/.claude/.env"'
     - 'if [ -f "${LAUNCHER_INSTALL_SOURCE:-.}/.zshrc" ]; then [ -f "$HOME/.zshrc" ] && mv -f "$HOME/.zshrc" "$HOME/.zshrc.bak"; cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/.zshrc" "$HOME/.zshrc"; fi'
@@ -85,7 +87,9 @@ hooks:
     - 'uv pip install --python "$OMP_PYTHON_VENV/bin/python" "openadapt[browser,capture]" "arbor-agent[mcp]"'
     - 'cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/membank-ctl" "$HOME/.local/bin/membank-ctl" && chmod +x "$HOME/.local/bin/membank-ctl"'
     - 'cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/claude-shim.py" "$HOME/.local/bin/claude" && chmod +x "$HOME/.local/bin/claude"'
-    - 'for s in lifeos ephemeral-omp ephemeral-lifeos local-media-mcp peers-mcp mypai-principal-gateway lifeos-principal-mcp principal-notify; do cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/$s" "$HOME/.local/bin/$s" && chmod +x "$HOME/.local/bin/$s"; done'
+    - 'for s in lifeos ephemeral-omp ephemeral-agy ephemeral-lifeos local-media-mcp peers-mcp mypai-principal-gateway lifeos-principal-mcp principal-notify dagu-mcp; do cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/$s" "$HOME/.local/bin/$s" && chmod +x "$HOME/.local/bin/$s"; done'
+    - 'if [ -f "${LAUNCHER_INSTALL_SOURCE:-.}/workflows/dagu/config.yaml" ]; then cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/workflows/dagu/config.yaml" "$HOME/.config/dagu/config.yaml"; fi'
+    - 'if [ -d "${LAUNCHER_INSTALL_SOURCE:-.}/workflows/dagu/dags" ]; then cp -rf "${LAUNCHER_INSTALL_SOURCE:-.}/workflows/dagu/dags/." "$HOME/.config/dagu/dags/"; fi'
     - 'cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/lifeos-workflows-tick.ts" "$HOME/.local/bin/lifeos-workflows-tick" && chmod +x "$HOME/.local/bin/lifeos-workflows-tick"'
     - 'if [ -f "$HOME/.claude/package.json" ]; then cd "$HOME/.claude" && bun install; fi'
 
@@ -106,6 +110,11 @@ service:
       env:
         GH_TOKEN:
         HF_TOKEN:
+    - name: dagu
+      cmd: /usr/bin/dagu
+      args: ["start-all", "--config", "$HOME/.config/dagu/config.yaml"]
+      env:
+        HF_TOKEN:
 
 isolated_helper:
   enabled: false
@@ -124,6 +133,7 @@ wrapper:
   - agy
   - lifeos
   - ephemeral-omp
+  - ephemeral-agy
   - ephemeral-lifeos
   - antigravity:
       profile: antigravity-gui

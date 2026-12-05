@@ -9,8 +9,10 @@ from typing import Any
 
 import httpx
 
+from mypai.gateway.backends import WorkflowTrigger
 from mypai.gateway.channels.base import ChannelAdapter
 from mypai.gateway.config import GatewayConfig
+from mypai.gateway.dagu import parse_dagu_callback_url
 from mypai.gateway.db import GatewayDatabase
 
 log = logging.getLogger(__name__)
@@ -54,10 +56,12 @@ class ApprovalService:
         channel: ChannelAdapter,
         *,
         http_client: httpx.AsyncClient | None = None,
+        workflows: WorkflowTrigger | None = None,
     ) -> None:
         self._cfg = config
         self._db = db
         self._channel = channel
+        self._workflows = workflows
         self._owns_client = http_client is None
         self._client = http_client or httpx.AsyncClient(timeout=15.0)
         self._reaper_task: asyncio.Task[None] | None = None
@@ -349,13 +353,28 @@ class ApprovalService:
             "action_hash": approval.get("action_hash"),
             "metadata": approval.get("metadata", {}),
         }
+        dagu_target = parse_dagu_callback_url(url)
         delivered = False
         for attempt, delay in enumerate((0.0, *CALLBACK_BACKOFFS)):
             if delay > 0:
                 await asyncio.sleep(delay)
             try:
-                resp = await self._client.post(url, json=payload)
-                resp.raise_for_status()
+                if dagu_target is not None:
+                    if self._workflows is None:
+                        raise RuntimeError(
+                            "Dagu workflow backend not configured for dagu:// callback"
+                        )
+                    dag_name, dag_run_id, step_name = dagu_target
+                    await self._workflows.resolve_step(
+                        dag_name,
+                        dag_run_id,
+                        step_name,
+                        decision=str(approval["status"]),
+                        note=approval.get("note"),
+                    )
+                else:
+                    resp = await self._client.post(url, json=payload)
+                    resp.raise_for_status()
                 delivered = True
                 break
             except Exception as exc:

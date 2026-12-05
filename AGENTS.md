@@ -11,7 +11,8 @@ Private, local-first **Personal AI Assistant**: **LifeOS** (intent/DA system) + 
 | `gemini/` | Canonical Antigravity/Gemini config (`config/config.json`, `config/mcp_config.json`, per-harness `skills/` & `plugins/`). Live `~/.gemini` is a derived copy. |
 | `skills/`, `plugins/` | Shared skills & plugin bundles deployed to both `~/.omp/agent/` and `~/.gemini/config/` (overlaid by per-harness dirs). |
 | `lifeos/omp/` | LifeOS workspace `.omp/` (`config.yml`, `WATCHDOG.{yml,md}`). |
-| `bin/`, `src/mypai/` | Launchers (`lifeos`, `ephemeral-*`, `claude-shim.py`, `lifeos-workflows-tick.ts`, `local-media-mcp`, `peers-mcp`, `membank-ctl`) and Python MCP servers. |
+| `bin/`, `src/mypai/` | Launchers (`lifeos`, `ephemeral-{omp,agy,lifeos}`, `claude-shim.py`, `lifeos-workflows-tick.ts`, `local-media-mcp`, `peers-mcp`, `lifeos-principal-mcp`, `dagu-mcp`, `principal-notify`, `mypai-principal-gateway`, `membank-ctl`) and Python MCP/gateway packages. |
+| `workflows/dagu/` | Canonical Dagu v2.28.1 server config (`config.yaml`, `local`/`cloud` queues) and production DAGs (`dags/*.yaml`) synced to `~/.config/dagu/`. |
 | `src/omp-lifeos-overlay/` | Shadow copies + `MANIFEST.md` of host-owned LifeOS source edits (regenerated via `tools/`). |
 | `submodules/agents-shared` | Local inference (`local-router` `:21080`, chat/embed/rerank/STT/TTS/imagegen) + `sandbox-ctl`. |
 | `submodules/aur-packages` | Custom Arch PKGBUILDs (`oh-my-pi-git/src/oh-my-pi/` = installed `omp` source ground truth). |
@@ -25,13 +26,14 @@ Private, local-first **Personal AI Assistant**: **LifeOS** (intent/DA system) + 
 - **Submodules:** Before working in a submodule, read its `AGENTS.md` and mandated skills (e.g. `skill://archlinux-pkgbuild`).
 - **Built-package ground truth:** Answer installed-package source questions from `submodules/aur-packages/<pkg>/src/` (e.g. `oh-my-pi-git/src/oh-my-pi/`), never upstream GitHub fetches. Chain: `can1357/oh-my-pi` → `aur-packages/oh-my-pi-git` → `mypai`.
 - **Clean architecture & consistency first:** Strongly prefer clean, explicit, uniform architectural solutions over quick workarounds, hacks, or implicit magic. Avoid one-offs that mix feature sets or create subtle behavioral differences across peer items (e.g. mixing a `KPH:` custom attribute into an all-`password` KeePassXC scheme); always check sibling entries/configs for consistency after any modification, allowing exceptions only for genuinely different responsibilities or security intentions. Escalate architectural/dependency choices (component boundaries, Arch/AUR vs. `uv` venvs, library selection, secret/service design) before implementing.
+- **Cumulative phase regression gate:** Before signing off any roadmap phase, re-run all earlier phase checks (Phases 0 → N: `sandbox-ctl`, `local-media-mcp`, `peers-mcp`, `mypai-principal-gateway` + `lifeos-principal-mcp`, `Dagu` + `dagu-mcp`, and `make all`) to guarantee zero regressions.
 
 ## Roadmap (Phases 0–5)
 
-- **Phase 0 (done):** Unified `sandbox-ctl` + `mypai.yml` (`omp`, `agy`, `antigravity`, `lifeos`, `ephemeral-*`).
+- **Phase 0 (done):** Unified `sandbox-ctl` (incl. native `sandbox-ctl secret`) + `mypai.yml` (`omp`, `agy`, `antigravity`, `lifeos`, `ephemeral-*`).
 - **Phase 1 (done):** Arch-Python stdio MCP spine — `local-media-mcp` (`:21080`) and `peers-mcp` (native `daemon.sock` mesh visibility/steering + `omp --mode rpc` + `agy acp` + JSON `run_once`, switchable `--allow-lifeos-delegate`; Paseo & `lifeos-mcp` dropped).
 - **Phase 2 (done):** `mypai-principal-gateway` (`:22085`) + PostgreSQL (`:5432`, `pgvector`+`pgroonga`) + `signal-cli` (`:20888`/`:20889`) + `lifeos-principal-mcp` + bidirectional `OmpHooksBridge` approvals (`docs/phase2-handoff.md`).
-- **Phase 3:** `Dagu` (`:22080`) DAG engine + MCP, `:21080` multimodal pipelines, `:22085` approval gates.
+- **Phase 3 (done):** `Dagu` v2.28.1 (`:22080`, source-built PKGBUILD, `local`/`cloud` queues, Web UI, `dagu-mcp`), bidirectional Signal/Web UI `approval:` gates, `/workflow` + `/status` gateway UX, unified Tier B `ephemeral-{omp,lifeos,agy}` wrappers, and 3 starter DAGs (`docs/phase3-handoff.md`).
 - **Phase 4:** On-demand `lifeos` RPC chat with hybrid RRF recall, `steer`/queue/abort, 60m idle close, Syncthing watch.
 - **Phase 5:** LifeOS recanonicalization (fresh install + SHA-256 canonical hash manifest for low-cost overlay/drift detection), interactive user-repo cleanup (exclude noisy history/state from git), LifeOS TS/`node_modules` dependency audit & clean `mypai` TS workspace structure, full LifeOS/Pulse reintegration onto Phases 1–4 (`Dagu`, `:22085`, `:21080`, `peers-mcp`), service-split rethink, and extended secret service with ~1-minute post-login start delay so KeePassXC is unlocked before services start.
 

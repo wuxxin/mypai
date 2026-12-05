@@ -1,0 +1,63 @@
+description: "Scheduled LifeOS daily digest via ephemeral-lifeos + proactive Signal conversation seed"
+schedule: "0 8 * * *"
+queue: local
+
+steps:
+  - name: synthesize_digest
+    description: "Run silent ephemeral-lifeos synthesis on local Strata (queue: local)"
+    run: |
+      set -euo pipefail
+      ephemeral-lifeos -p --mode=json \
+        "Synthesize a concise morning digest from USER/ and recent MEMORY/ (priorities, open threads, reminders). Keep it under 1200 characters and end with one clear question or next step." \
+        | python3 -c "
+      import json, sys
+      text = ''
+      for line in sys.stdin:
+          line = line.strip()
+          if not line.startswith('{'): continue
+          try: ev = json.loads(line)
+          except Exception: continue
+          if ev.get('type') == 'message_end':
+              msg = ev.get('message', {})
+              if msg.get('role') == 'assistant':
+                  c = msg.get('content', '')
+                  if isinstance(c, list):
+                      text = ''.join(p.get('text','') for p in c if isinstance(p, dict) and p.get('type') == 'text')
+                  elif isinstance(c, str):
+                      text = c
+      print(text.strip() or 'Daily digest ready.')
+      "
+    output: DIGEST
+
+  - name: seed_conversation
+    depends:
+      - synthesize_digest
+    description: "Post proactive conversation seed to Principal Gateway (:22085)"
+    run: |
+      set -euo pipefail
+      python3 - <<'PY'
+      import json, os, urllib.request
+
+      token = os.environ.get("PRINCIPAL_GATEWAY_TOKEN", "")
+      run_id = os.environ.get("DAG_RUN_ID", "manual")
+      digest = os.environ.get("DIGEST", "").strip()
+      payload = {
+          "source": "dagu:daily-digest",
+          "topic": "Daily LifeOS Digest",
+          "message": digest,
+          "ttl_seconds": 86400,
+          "idempotency_key": f"dagu:daily-digest:{run_id}",
+          "context_ref": {"dag": "daily-digest", "run_id": run_id},
+      }
+      req = urllib.request.Request(
+          "http://127.0.0.1:22085/v1/conversations/start",
+          data=json.dumps(payload).encode("utf-8"),
+          headers={
+              "Content-Type": "application/json",
+              "Authorization": f"Bearer {token}",
+          },
+          method="POST",
+      )
+      with urllib.request.urlopen(req, timeout=15) as resp:
+          print(resp.read().decode("utf-8"))
+      PY

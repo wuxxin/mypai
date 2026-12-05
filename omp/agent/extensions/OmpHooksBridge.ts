@@ -813,9 +813,8 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
     const mirror = transcriptPathFor(ctx);
     // Voice is owned by the stock chain: this Stop dispatch hands the session's transcript mirror
     // to VoiceCompletion.hook.ts, which speaks the closer. OMP_VOICE=0 keeps its per-launch
-    // meaning: drop the voice hook from this session's Stop set. Stats stay honest by reading
-    // the dispatch result. (2026-11-20)
-    const voiceOn = process.env.OMP_VOICE !== "0";
+    // opt-out, and OMP_EPHEMERAL=1 automatically silences unattended ephemeral/Dagu/Pulse runs.
+    const voiceOn = process.env.OMP_VOICE !== "0" && process.env.OMP_EPHEMERAL !== "1";
     const stopRegs = forEvent("Stop").filter((r) => voiceOn || hookName(r.command) !== VOICE_HOOK);
     const results = await dispatch("Stop", stopRegs, {
       stop_hook_active: stopHookActive,

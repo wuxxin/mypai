@@ -12,10 +12,11 @@ from starlette.applications import Starlette
 
 from mypai.gateway.api import create_http_app
 from mypai.gateway.approvals import ApprovalService
-from mypai.gateway.backends import StubChatController, StubWorkflowTrigger
+from mypai.gateway.backends import StubChatController
 from mypai.gateway.channels.base import InboundEvent
 from mypai.gateway.channels.signal import SignalChannel
 from mypai.gateway.config import GatewayConfig
+from mypai.gateway.dagu import DaguWorkflowTrigger
 from mypai.gateway.db import GatewayDatabase
 from mypai.gateway.media import MediaPipeline
 from mypai.gateway.router import InboundRouter
@@ -28,7 +29,7 @@ def build_app(config: GatewayConfig | None = None) -> Starlette:
     cfg = config or GatewayConfig()
     db = GatewayDatabase(cfg.postgres_dsn)
     media = MediaPipeline(cfg, db)
-    workflows = StubWorkflowTrigger()
+    workflows = DaguWorkflowTrigger(cfg)
     chat = StubChatController()
 
     router_holder: list[InboundRouter] = []
@@ -38,7 +39,7 @@ def build_app(config: GatewayConfig | None = None) -> Starlette:
             await router_holder[0].handle_event(event)
 
     channel = SignalChannel(cfg, db, _dispatch_event)
-    approvals = ApprovalService(cfg, db, channel)
+    approvals = ApprovalService(cfg, db, channel, workflows=workflows)
     router = InboundRouter(cfg, db, channel, approvals, media, workflows, chat)
     router_holder.append(router)
 
@@ -55,6 +56,7 @@ def build_app(config: GatewayConfig | None = None) -> Starlette:
             await router.stop()
             await approvals.stop()
             await channel.stop()
+            await workflows.close()
             await media.close()
             await db.close()
 

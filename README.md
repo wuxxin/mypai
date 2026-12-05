@@ -18,10 +18,16 @@
     - Specialist agent roster (`agents/orchestrator.md`, `scout.md`, `debugger.md`, `reviewer.md`, `security-reviewer.md`, `task.md`, `writer.md`, `patcher.md`, `librarian.md`, `designer.md`).
     - Shared engineering skills (`skills/`) and plugin bundles (`plugins/`) rolled out to both `omp` and `gemini`, with per-harness overrides in `omp/agent/{skills,plugins}` and `gemini/config/{skills,plugins}`.
     - Claude Code hooks bridge extension (`extensions/OmpHooksBridge.ts`).
-- **Shared MCP Spine (`src/mypai/mcp/`, `bin/{local-media-mcp,peers-mcp}`)**:
-    - Two Arch-Python stdio MCP servers (zero new `uv` venvs, zero Node daemons):
+- **Shared MCP Spine (`src/mypai/mcp/`, `bin/{local-media-mcp,peers-mcp,lifeos-principal-mcp,dagu-mcp}`)**:
+    - Four Arch-Python stdio MCP servers (zero new `uv` venvs, zero Node daemons):
       - **`local-media-mcp`** (`:21080`): `list_media_models`, `transcribe_audio` (`whisper-1`), `speak_text` (`kokoro`), `embed_text` (`qwen3-embedding`), `generate_image` (`z-image-turbo`).
-      - **`peers-mcp`** (unified cross-harness visibility, live steering & workers): `peers_policy`, `list_peers` (live `daemon.sock` `agents/room` roster + managed workers + `antigravity-gui` + Pulse `/healthz`), `send_peer` (steers live `omp`/`lifeos` over `daemon.sock` or managed `omp-rpc`/`agy-acp` workers, `wait_reply=True`), `read_inbox`, `spawn_peer` (`omp-rpc` / `agy-acp`), `abort_peer` / `stop_peer` (ownership-gated to managed workers only), `run_once` (`omp -p --mode=json` / `agy -p --output-format stream-json`). Switchable `--allow-lifeos-delegate` / `~/.config/mypai/peers-mcp.yml` gates `~/agent-private` in `--scope=sanitized`. Excluded from headless/ephemeral runners (`ephemeral-omp`, `ephemeral-lifeos`, `claude-shim.py`, and spawned `omp` children).
+      - **`peers-mcp`** (unified cross-harness visibility, live steering & workers): `peers_policy`, `list_peers` (live `daemon.sock` `agents/room` roster + managed workers + `antigravity-gui` + Pulse `/healthz`), `send_peer` (steers live `omp`/`lifeos` over `daemon.sock` or managed `omp-rpc`/`agy-acp` workers, `wait_reply=True`), `read_inbox`, `spawn_peer` (`omp-rpc` / `agy-acp`), `abort_peer` / `stop_peer` (ownership-gated to managed workers only), `run_once` (delegating to canonical Tier B `ephemeral-omp` / `ephemeral-agy` wrappers). Switchable `--allow-lifeos-delegate` / `~/.config/mypai/peers-mcp.yml` gates `~/agent-private` in `--scope=sanitized`. Excluded from headless/ephemeral runners (`ephemeral-omp`, `ephemeral-agy`, `ephemeral-lifeos`, `claude-shim.py`, and spawned `omp` children).
+      - **`lifeos-principal-mcp`** (`:22085`): `principal_gateway_health`, `principal_notify`, `principal_ask_approval`, `principal_list_approvals`, `principal_start_conversation` (backed by `mypai-principal-gateway` + PostgreSQL `:5432` + Signal `:20888`/`:20889`).
+      - **`dagu-mcp`** (`:22080/mcp`): stdio-to-Streamable-HTTP bridge to Dagu's built-in MCP server (`dagu_read`, `dagu_change`, `dagu_execute`) authenticated via KeePassXC (`kpxc://mypai/mypai@dagu.localhost`).
+- **Principal Gateway (`:22085`) & Workflow Engine (`Dagu` `:22080`)**:
+    - Supervised as sidecars inside `mypai.service` alongside Pulse (`:31337`).
+    - `mypai-principal-gateway` handles deterministic Signal I/O, atomic approvals, voice STT, attachment staging, `/workflow` / `/status`, and bidirectional `dagu://` approval callbacks.
+    - `Dagu` v2.28.1 runs canonical DAGs from `workflows/dagu/dags/` (`multimodal-ingest`, `hybrid-coding`, `daily-digest`) with global `local` (`max_concurrency: 1`) and `cloud` (`max_concurrency: 2`) queues and native `approval:` gates.
 - **LifeOS Integration (`~/.omp/LIFEOS` via `~/.claude` symlink)**:
     - Primary immediate engineering effort: layering LifeOS into OMP (basically working, actively undergoing adjustments).
     - Private data repo of record in `~/agent-private/lifeos` (v8 layout: `USER/` with `MEMORY/` under it, single-file `TELOS.md`; `LIFEOS_CONFIG_DIR` exported by the launcher).
@@ -86,7 +92,7 @@ Currently not available, must be reconstructed and redescribed. For upgrading an
 lifeos
 ```
 
-`bin/lifeos` exports `OMP_VOICE=1` (override with `OMP_VOICE=0`), `LIFEOS_DIR`, `LIFEOS_CWD`, and `LIFEOS_CONFIG_DIR`, passes `--config ~/.omp/agent/lifeos-config.yml` (disabling Mnemopi `autoRecall`/`autoRetain` inside LifeOS), then execs `omp --cwd "$LIFEOS_CWD"` with the concatenated LifeOS system prompt + `~/.omp/agent/LIFEOS_OMP_APPEND_SYSTEM.md`. Standard `omp` flags pass through (`--offline`, `--no-judge`, `--resume`, etc.).
+`bin/lifeos` exports `LIFEOS_DIR`, `LIFEOS_CWD`, and `LIFEOS_CONFIG_DIR`, then execs `omp --cwd "$LIFEOS_CWD"` with the concatenated LifeOS system prompt + `~/.omp/agent/LIFEOS_OMP_APPEND_SYSTEM.md` (interactive voice is active by default via `OmpHooksBridge.ts`; pass `OMP_VOICE=0` to mute, while `OMP_EPHEMERAL=1` automatically silences `ephemeral-lifeos` runs). Standard `omp` flags pass through (`--offline`, `--no-judge`, `--resume`, etc.).
 
 ### Managing Pulse (`:31337`)
 

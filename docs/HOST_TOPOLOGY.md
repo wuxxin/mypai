@@ -29,30 +29,39 @@ $HOME/agent-private/lifeos   private data repo of record (USER/, MEMORY/, TELOS.
 
 - **No `launchd`, no `cron` daemon, no macOS APIs** (`osascript`, `pbcopy`, Keychain, Seatbelt, iMessage, HealthKit, menubar).
 - **Systemd user bus boundary:** `sandbox-ctl` mounts a private `TemporaryFileSystem=/run/user/1000` exposing only named sockets (PipeWire, PulseAudio, Podman) — `/run/user/1000/bus` is absent *inside* interactive sessions, so `systemctl --user` fails there by design.
-- **Two process-visibility domains:** Every interactive `omp` session runs in its own bwrap sandbox; Pulse (`omp.service`) runs in a separate one. They share files, logs, and localhost ports, but `/proc/<pid>/environ` returns `EACCES` across sandboxes. Anything keyed on `PI_SESSION_ID` env tags therefore runs **in-process** inside `OmpHooksBridge.ts` (the 120 s `SessionTree.ts` reaper loop).
-- **Secrets:** macOS Keychain is replaced by `<configRoot>/.env` + `omp` native `secrets.enabled` SIMD value redaction.
+- **Two process-visibility domains:** Every interactive `omp`/`agy` session runs in its own sandboxed transient unit; `mypai.service` (Pulse `:31337` + `mypai-principal-gateway` `:22085` + `Dagu` `:22080`) runs in the persistent service sandbox. They share files, logs, and localhost ports, but `/proc/<pid>/environ` returns `EACCES` across sandboxes. Anything keyed on `PI_SESSION_ID` env tags therefore runs **in-process** inside `OmpHooksBridge.ts` (the 120 s `SessionTree.ts` reaper loop).
+- **Secrets:** macOS Keychain is replaced by host-side KeePassXC injection (`sandbox-ctl secret` + `mypai-secrets.service` → RAM-only `0600` `%t/sandbox-ctl/mypai.env`, never touching disk and never exposing KeePassXC inside the sandbox) + `omp` native `secrets.enabled` SIMD value redaction. Zero raw keys sit in `<configRoot>/.env`.
 - **Linux `seccomp` file-change tracking (`omp >=19.4.1.r122`):** Works out of the box under both `sandbox-ctl` engines (`systemd` and `bwrap`); keep `seccomp`/`process_vm_readv`/`ioctl` unblocked, avoid `ProtectProc=noaccess`/`ProcSubset=pid`, and keep host `kernel.yama.ptrace_scope <= 1`. See [`docs/OMP_RUNTIME.md`](OMP_RUNTIME.md#5-linux-seccomp-file-change-tracking--sandbox-requirements) for the full contract.
 
 ---
 
-## 3. Canonical Port Map
+## 3. Canonical Port Map (Unified Host + MyPAI Plane)
 
-All local services use unprivileged ports in **`20000`–`29000`** (below Linux's `32768–60999` ephemeral socket range) plus Pulse on `31337`:
+All local services use unprivileged ports in **`20000`–`29000`** (below Linux's `32768–60999` ephemeral socket range) plus Pulse on `31337` and PostgreSQL on `5432`. Host inference & integration ports are owned by [`submodules/agents-shared/README.md`](../submodules/agents-shared/README.md#services); this table is the **complete unified map** including MyPAI's own control & workflow plane.
+
+### MyPAI Control, Gateway & Workflow Plane (`mypai.service` + PostgreSQL)
 
 | Port | Service | Status | Role |
 | ---: | :--- | :--- | :--- |
-| `31337` | Pulse Dashboard (`bun`, `omp.service`) | Active | LifeOS dashboard, observability, job runner |
+| `31337` | Pulse Dashboard (`bun`, `mypai.service`) | Active | LifeOS dashboard, observability, job runner |
+| `22085` | `mypai-principal-gateway` (`mypai.service` sidecar) | Active | Deterministic Signal I/O, atomic approvals, voice STT, attachment staging, `/workflow` |
+| `22080` | `Dagu` v2.28.1 (`mypai.service` sidecar) | Active | Workflow engine, Web UI, scheduler (`local`/`cloud` queues), built-in `/mcp` |
+| `5432` | PostgreSQL 18 (`pgvector` + `pgroonga`) | Active | `mypai_gateway` state, approvals, dedup, hybrid RRF chat recall |
+
+### Host Inference & Integration Plane (`submodules/agents-shared`)
+
+| Port | Service | Status | Role |
+| ---: | :--- | :--- | :--- |
 | `21080` | `local-router` | Active | Unified OpenAI-compatible gateway |
-| `20080` | `local-chat-strata` (`strata-engine`) | Active | Chat & vision MoE (`qwen3.8-flash-next` via Strata HIP; `qwen3.6-35B-A3B` fallback) |
+| `20080` | `local-chat-strata` (`strata-engine`) | Active | Chat & vision MoE (`qwen3.8-flash-next` via Strata HIP, strict `concurrency=1`; `qwen3.6-35B-A3B` fallback) |
 | `20082` | `local-embedding` (`llama-server`) | Active | `Qwen3-Embedding-0.6B` (32K ctx, 6×8K parallel) |
 | `20086` | `local-rerank` (`llama-server`/TEI) | Disabled | `Qwen3-Reranker-0.6B` / `ettin-reranker-400m-v1` |
 | `20090` | `local-speech-to-text` (`whisper-server`) | Active | `ggml-large-v3-turbo-q5_0` |
 | `20095` | `local-text-to-speech` (`kokoro-onnx`) | Active | Kokoro-82M default (`af_heart`, `df_victoria`); `qwen3-tts` switchable via `TTS_ENGINE` |
 | `20100` | `local-image` (`sd-server`) | Disabled | `z_image_turbo-Q8_0` + `ae.safetensors` + `Qwen3-4B` |
+| `20887`–`20889` | `signal-cli` (TCP / HTTP SSE / Go REST) | Active | Signal daemon & REST API (`:20888` SSE, `:20889` REST) |
+| `8384` / `22000` | Syncthing UI / Sync | Active | Peer-to-peer phone/host file sync |
 | `28888` / `28889` | Hindsight / Worker | Inactive | Retired memory plane fallback |
-| `8384` / `22000` | Syncthing UI / Sync | Active | Peer-to-peer file sync |
-| `20887`–`20889` | `signal-cli` (TCP / HTTP / REST) | Active | Signal RPC & REST wrapper |
-| `5432` | PostgreSQL (`pgvector` + `pgroonga`) | Active | Local DB dependency (provisioned for Hindsight; available to control/approval/workflow services) |
 
 *(Retired Gen-2 ports: `28080`/`28081` `aoe`, `28823`/`28824` `amux-server`, `9810` `cc-connect`.)*
 
@@ -81,13 +90,13 @@ Hardware: AMD Radeon RX 7900 XTX (**24,576 MiB** dGPU VRAM, `vulkan1`) + integra
 - **TTS (live):**
   - `tts` tool command → `modelRoles.speech: llama.cpp/kokoro` → `:21080/v1/audio/speech` → `:20095` (`kokoro-onnx`, en `af_heart`, de `df_victoria`; pass `voice_id` explicitly).
   - `say` builtin v2 (`omp >= 19.0.0`) resolves the `speech` role chain (with bundled Phonon 31M as fallback), though `say -v` is not plumbed for `openai-speech` — use the `tts` tool command when selecting German voices.
-  - `LIFEOS/PULSE/VoiceServer/voice.ts` (overlay) routes local speech via `:21080` and plays via `pw-play → paplay → ffplay` (`VoiceCompletion.hook.ts` reads the bridge transcript mirror; `OMP_VOICE=0` disables it per launch).
+  - `LIFEOS/PULSE/VoiceServer/voice.ts` (overlay) routes local speech via `:21080` and plays via `pw-play → paplay → ffplay` (`VoiceCompletion.hook.ts` reads the bridge transcript mirror; `OMP_VOICE=0` disables it per launch, and `OMP_EPHEMERAL=1` automatically silences unattended ephemeral/Dagu/Pulse runs).
 
 ---
 
-## 6. Scheduling: Pulse `[[job]]`s & Native LifeOS `WORKFLOWS` Bridge
+## 6. Scheduling: Pulse `[[job]]`s, Dagu (`:22080`) & Native LifeOS `WORKFLOWS` Bridge
 
-All periodic LifeOS clocks run inside the supervised `omp.service` Pulse daemon (never `launchd`, `cron`, or per-job `systemd --user` timers).
+Periodic LifeOS clocks currently run inside `mypai.service` Pulse, while new multimodal, hybrid coding, and scheduled digest pipelines run on **Dagu (`:22080`)** (sidecar in `mypai.service`, canonical DAGs in `workflows/dagu/dags/`). Full Pulse/Vigil consolidation onto Dagu is scheduled for Phase 5.
 
 ### Current Pulse `[[job]]` Roster (`USER/CONFIG/PULSE.user.toml`)
 

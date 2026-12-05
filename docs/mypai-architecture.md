@@ -353,10 +353,11 @@ The **Principal Gateway** is the single deterministic I/O router between the pri
 
 ---
 
-## 6. Phase 3 — `Dagu` Workflow Engine (`:22080`)
-- Single Go binary (~30 MiB RSS), systemd user unit (`dagu.service`), canonical DAGs in `mypai/workflows/dagu/`.
-- Built-in MCP server (`dagu_read`, `dagu_change`, `dagu_execute`) registered in both `omp` and `agy`.
-- Human approval steps webhook into `POST :22085/v1/approvals` (`mode: "async"`); agent steps invoke `omp` and `agy` directly; multimodal `:21080` steps enforce queue/overlap policies (`concurrency = 1` for Strata).
+## 6. Phase 3 — `Dagu` Workflow Engine (`:22080`) *(Done)*
+- Source-built `dagu` v2.28.1 Arch package (`submodules/aur-packages/dagu/`), running as a sidecar inside `mypai.service` on `127.0.0.1:22080` with KeePassXC Basic Auth (`kpxc://mypai/mypai@dagu.localhost`).
+- Canonical config & DAGs in `workflows/dagu/` synced to `~/.config/dagu/`, with global queues `local` (`max_concurrency: 1` for Strata) and `cloud` (`max_concurrency: 2` for `agy`).
+- Built-in `/mcp` server (`dagu_read`, `dagu_change`, `dagu_execute`) exposed uniformly via `dagu-mcp` stdio bridge in both `omp` and `agy`.
+- Native Dagu `approval:` gates mirror bidirectionally to `POST :22085/v1/approvals` (`mode: "async"`, `callback_url: "dagu://<dag>/<run_id>/<step>"`) so Signal 👍/👎 and Dagu Web UI work in parallel; agent steps use canonical Tier B `ephemeral-{omp,lifeos,agy}` wrappers.
 
 ---
 

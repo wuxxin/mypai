@@ -1,0 +1,25 @@
+# Canonical Dagu v2.x server & scheduler configuration for MyPAI (:22080)
+# Synced to ~/.config/dagu/config.yaml by `sandbox-ctl install mypai --new-config-from .`
+# Password injected in-memory via DAGU_AUTH_BASIC_PASSWORD (kpxc://mypai/mypai@dagu.localhost).
+
+host: 127.0.0.1
+port: 22080
+base_path: ""
+
+paths:
+  dags_dir: ~/.config/dagu/dags
+  log_dir: ~/.local/share/dagu/logs
+  data_dir: ~/.local/share/dagu/data
+
+auth:
+  mode: basic
+  basic:
+    username: mypai
+
+queues:
+  enabled: true
+  config:
+    - name: local
+      max_concurrency: 1
+    - name: cloud
+      max_concurrency: 2
