@@ -24,7 +24,7 @@ Private, local-first **Personal AI Assistant**: **LifeOS** (intent/DA system) + 
 - **Sandbox check:** If `SANDBOX_NAME` or `SANDBOX` is set, read `submodules/agents-shared/docs/tools/sandbox-ctl.md`.
 - **Submodules:** Before working in a submodule, read its `AGENTS.md` and mandated skills (e.g. `skill://archlinux-pkgbuild`).
 - **Built-package ground truth:** Answer installed-package source questions from `submodules/aur-packages/<pkg>/src/` (e.g. `oh-my-pi-git/src/oh-my-pi/`), never upstream GitHub fetches. Chain: `can1357/oh-my-pi` → `aur-packages/oh-my-pi-git` → `mypai`.
-- **Clean architecture first & ask first:** Strongly prefer clean, explicit, maintainable architectural solutions over quick workarounds, hacks, or implicit magic. Escalate architectural/dependency choices (component boundaries, Arch/AUR vs. `uv` venvs, library selection, secret/service design) before implementing.
+- **Clean architecture & consistency first:** Strongly prefer clean, explicit, uniform architectural solutions over quick workarounds, hacks, or implicit magic. Avoid one-offs that mix feature sets or create subtle behavioral differences across peer items (e.g. mixing a `KPH:` custom attribute into an all-`password` KeePassXC scheme); always check sibling entries/configs for consistency after any modification, allowing exceptions only for genuinely different responsibilities or security intentions. Escalate architectural/dependency choices (component boundaries, Arch/AUR vs. `uv` venvs, library selection, secret/service design) before implementing.
 
 ## Roadmap (Phases 0–5)
 
