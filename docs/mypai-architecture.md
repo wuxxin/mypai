@@ -359,6 +359,52 @@ The **Principal Gateway** is the single deterministic I/O router between the pri
 - Built-in `/mcp` server (`dagu_read`, `dagu_change`, `dagu_execute`) exposed uniformly via `dagu-mcp` stdio bridge in both `omp` and `agy`.
 - Native Dagu `approval:` gates mirror bidirectionally to `POST :22085/v1/approvals` (`mode: "async"`, `callback_url: "dagu://<dag>/<run_id>/<step>"`) so Signal 👍/👎 and Dagu Web UI work in parallel; agent steps use canonical Tier B `ephemeral-{omp,lifeos,agy}` wrappers.
 
+### 6.1 Unified 3-Tier Execution Separation (What Calls What)
+
+All agent invocations across MyPAI follow a strict **3-tier calling separation** so flags, memory isolation, Strata slot hygiene, and visibility/steering rules have a single canonical owner per tier (zero duplicated switches across callers):
+
+```mermaid
+flowchart LR
+    subgraph Callers["Callers"]
+        U["User Terminal"]
+        H["LifeOS Hooks / Pulse Judges"]
+        P["Pulse / lifeos-workflows-tick"]
+        D["Dagu (:22080)"]
+        PM["peers-mcp"]
+        GW["Gateway (:22085, Phase 4)"]
+    end
+
+    subgraph TierA["Tier A: Stateless Micro-Call"]
+        CS["bin/claude-shim.py\n(omp -p --no-extensions --no-tools, local-only)"]
+    end
+
+    subgraph TierB["Tier B: Canonical Ephemeral Wrappers (One-Shot)"]
+        EO["bin/ephemeral-omp\n(memory:off, --no-judge/--no-spotlight, local-media-mcp)"]
+        EL["bin/ephemeral-lifeos\n(LifeOS prompt, memory:off, OMP_EPHEMERAL=1 silent)"]
+        EA["bin/ephemeral-agy\n(agy --settings mcpServers:{}, AGY_EPHEMERAL=1)"]
+    end
+
+    subgraph TierC["Tier C: Steerable Multi-Turn Sessions"]
+        OR["omp --mode rpc (joins daemon.sock)"]
+        AA["agy acp (mcpServers: [])"]
+        TUI["bin/lifeos / omp / agy (Interactive TUI)"]
+    end
+
+    H --> CS
+    P --> EL
+    D --> EO & EL & EA
+    PM -- "run_once" --> EO & EL & EA
+    PM -- "spawn_peer" --> OR & AA
+    GW -- "Phase 4 chat" --> OR
+    U --> TUI
+```
+
+| Tier | Entrypoints & Callers | Context | Isolation & Hygiene | Visibility & Steering |
+| :--- | :--- | :--- | :--- | :--- |
+| **Tier A — Stateless Micro-Calls** | `bin/claude-shim.py` (called by LifeOS hooks, `Inference.ts`, Pulse judges) | Minimal (`Follow the user prompt.` or caller prompt) | `--no-session --no-extensions` (opt-in `LIFEOS_BRIDGE=1`), `--no-tools` unless requested, **local-only** (`CLOUD_PROVIDERS` blocked), fresh UUID | None needed (stateless seconds-long function call) |
+| **Tier B — Batch / One-Shot Jobs** | `bin/ephemeral-omp`, `bin/ephemeral-lifeos`, `bin/ephemeral-agy` (called by **Dagu** steps, **`peers-mcp:run_once`**, and Pulse jobs) | Coding: `~/.omp/agent` + repo `cwd`<br>LifeOS: `LIFEOS_SYSTEM_PROMPT.md` + `~/agent-private/lifeos` | `--no-session --no-title --no-judge --no-spotlight`, `memory.backend: off`, `--only-mcp=local-media-mcp` / `mcpServers: {}` (zero MCP recursion), `OMP_EPHEMERAL=1` (auto-silences `VoiceCompletion.hook.ts`). Callers **never** duplicate these switches. | **Orchestrator-owned:** Dagu Web UI + `dagu-mcp` (`dagu_read`/`dagu_execute`) + Signal `/status` & bidirectional `approval:` gates (no `daemon.sock` steering) |
+| **Tier C — Long-Lived Steerable Sessions** | `omp --mode rpc` & `agy acp` (called by **`peers-mcp:spawn_peer`** and **Phase 4 Signal LifeOS Chat**); interactive `bin/lifeos` / `omp` / `agy` | Full harness or persistent LifeOS session (Phase 4 fires `SessionEnd` into `USER/MEMORY` on idle close) | `spawn_peer` sets `--no-judge --no-spotlight --only-mcp=local-media-mcp` (`omp-rpc`) and `mcpServers: []` (`agy-acp`); interactive `lifeos` speaks by default (`OMP_VOICE=0` opts out) | **Mesh-visible & mid-turn steerable:** `omp --mode rpc` and interactive `omp`/`lifeos` join `daemon.sock` (`list_peers`, `send_peer`, `steer`, `follow_up`, `abort`) |
+
 ---
 
 ## 7. Phase 4 — Continuous LifeOS Principal Chat

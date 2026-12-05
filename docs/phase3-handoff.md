@@ -32,7 +32,7 @@
   2. `peers-mcp` (8 tools, `daemon.sock` + `omp-rpc`/`agy-acp` + Tier B `run_once`)
   3. `lifeos-principal-mcp` (5 tools, `:22085`)
   4. `dagu-mcp` (`src/mypai/mcp/dagu_proxy.py` + `bin/dagu-mcp` → `:22080/mcp`: `dagu_read`, `dagu_change`, `dagu_execute`, uniform stdio in both `omp/agent/mcp.json` and `gemini/config/mcp_config.json`)
-- **Unified 3-Tier Headless Execution:**
+- **Unified 3-Tier Headless Execution** (full call graph & invariants in [docs/mypai-architecture.md §6.1](mypai-architecture.md#61-unified-3-tier-execution-separation-what-calls-what)):
   - **Tier A (`bin/claude-shim.py`):** Stateless local micro-calls (LifeOS hooks / Pulse judges).
   - **Tier B (`bin/ephemeral-omp`, `bin/ephemeral-lifeos`, `bin/ephemeral-agy`):** Canonical one-shot batch wrappers (`memory.backend: off`, `--no-judge --no-spotlight`, `--only-mcp=local-media-mcp` / `--settings '{"mcpServers":{}}'`). Both Dagu steps and `peers-mcp:run_once` call these directly with zero duplicated flags.
   - **Tier C (`omp --mode rpc`, `agy acp`):** Long-lived steerable sessions (`peers-mcp:spawn_peer` with `--no-judge --no-spotlight`, and Phase 4 Signal LifeOS Chat).
