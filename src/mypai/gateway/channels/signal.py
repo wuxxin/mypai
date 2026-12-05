@@ -25,6 +25,15 @@ log = logging.getLogger(__name__)
 RETRY_BACKOFFS = (1.0, 3.0, 9.0)
 
 
+def sanitize_signal_text(text: str) -> str:
+    """Replace leading U+25C6 Black Diamond (LifeOS prefix, tofu on some Signal fonts) with 🔹."""
+    stripped = text.lstrip()
+    if stripped.startswith("◆"):
+        prefix_ws = text[: len(text) - len(stripped)]
+        return prefix_ws + "🔹" + stripped[1:]
+    return text
+
+
 def chunk_message(text: str, max_chars: int = 3500) -> list[str]:
     """Split text > max_chars on paragraph or code-fence boundaries with [i/n] prefix."""
     if len(text) <= max_chars:
@@ -289,7 +298,7 @@ class SignalChannel:
         future: asyncio.Future[OutboundResult] = loop.create_future()
         await self._queue.put(
             _OutboundItem(
-                text=text,
+                text=sanitize_signal_text(text),
                 attachments=list(attachments or []),
                 quote_ts=quote_ts,
                 idempotency_key=idempotency_key,

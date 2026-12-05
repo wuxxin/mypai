@@ -9,7 +9,12 @@ import httpx
 import pytest
 
 from mypai.gateway.channels.base import InboundEvent
-from mypai.gateway.channels.signal import SignalChannel, chunk_message, parse_signal_envelope
+from mypai.gateway.channels.signal import (
+    SignalChannel,
+    chunk_message,
+    parse_signal_envelope,
+    sanitize_signal_text,
+)
 from mypai.gateway.config import GatewayConfig
 
 OWNER = "11111111-2222-3333-4444-555555555555"
@@ -119,6 +124,9 @@ def test_parse_envelope_reaction_and_quote() -> None:
 def test_chunk_message_preserves_code_fences() -> None:
     short = "hello world"
     assert chunk_message(short, 3500) == [short]
+    assert sanitize_signal_text("◆\n\nHello") == "🔹\n\nHello"
+    assert sanitize_signal_text("  ◆ Hello") == "  🔹 Hello"
+    assert sanitize_signal_text("Hello ◆ mid-text") == "Hello ◆ mid-text"
 
     long_code = "Intro\n\n```python\n" + ("print('hello world')\n" * 250) + "```\n\nOutro"
     chunks = chunk_message(long_code, 1000)
