@@ -150,9 +150,13 @@ Step-by-step execution plan for [docs/mypai-architecture.md](mypai-architecture.
 5. **Service Split Rethink & Login-Delayed Secret Service:**
    - Re-evaluate `mypai.service` vs. dedicated systemd user units (who owns Pulse, `mypai-principal-gateway`, `Dagu`, and helpers; least-privilege secret & mount scopes per unit).
    - Extend `sandbox-ctl`'s host secret service (`*-secrets.service`) and boot startup so `mypai` and related services start with a **~1-minute post-login delay** (e.g., systemd user timer / delayed startup target + graceful KeePassXC unlock wait/backoff) instead of aborting or failing when KeePassXC is not yet unlocked at login.
+6. **Slim Host-Helper Piping (`isolated_helper` — Principal AFK/Presence & GNOME GUI Notifications):**
+   - Implement `bin/mypai-host-helper.py` (`mypai-helper.service`, enabled in `mypai.yml`) exposing a narrow Unix socket (`$XDG_RUNTIME_DIR/mypai-helper/helper.sock`) into the sandbox without exposing full host D-Bus.
+   - Provide **principal active/away/AFK presence** queries and opt-in **GNOME desktop notifications** (`org.freedesktop.Notifications`) so `mypai-principal-gateway` (`:22085`) can route notifications based on presence (desktop GUI toast vs. Signal phone) while keeping the sandbox boundary minimal.
 
 ### Phase 5 Test Battery
 - **Canonical Hash & Overlay Verification:** Verify SHA-256 manifest generation and low-cost drift detection catch modified/added/deleted files accurately; verify `make overlay-test`, `make bridge-test`, and `make bridge-smoke` after recanonicalization.
 - **TS / Dependency Audit:** Verify dependency scanner reports exact `node_modules` / runtime usage per LifeOS module and clean-room `bun install` / typecheck succeeds with zero missing packages.
 - **User Repo Hygiene:** Verify `git status` in `~/agent-private/lifeos` stays clean across normal LifeOS/Pulse runs (no ephemeral history/log churn).
 - **Delayed Login & Secret Startup Test:** Simulate locked KeePassXC at login + 1-minute delayed startup timer; verify `*-secrets.service` waits/delays cleanly and brings up all split services cleanly once KeePassXC is unlocked.
+- **Host-Helper AFK & GNOME Notification Test:** Verify `helper.sock` reports `active`/`away` presence cleanly inside the sandbox, delivers an opt-in GNOME desktop notification, and routes to Signal when AFK.

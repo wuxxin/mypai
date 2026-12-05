@@ -392,3 +392,6 @@ flowchart LR
 5. **Service Split Rethink & Login-Delayed Secret Service:**
    - Re-evaluate `mypai.service` process boundaries (which daemons belong together vs. dedicated units, minimal per-service secret & mount exposure).
    - Extend `sandbox-ctl`'s host secret service (`*-secrets.service`) and startup orchestration with a **~1-minute post-login start delay** (e.g., delayed user timer/target + graceful KeePassXC unlock wait/backoff) so `mypai` and dependent services do not abort or stall on desktop login before KeePassXC is unlocked.
+6. **Slim Host-Helper Piping (`mypai-helper.service` — AFK Presence & GNOME GUI Notifications):**
+   - Activate `isolated_helper` (`mypai-helper.service`) over its narrow Unix socket (`$XDG_RUNTIME_DIR/mypai-helper/helper.sock`) so the sandbox interface stays slim (zero full host D-Bus exposure).
+   - Expose **principal presence / AFK state** (`active` / `away` / `locked` / `idle_seconds`) and optional **GNOME desktop notifications** (`org.freedesktop.Notifications`) to `mypai-principal-gateway` (`:22085`), enabling presence-aware routing (e.g., GNOME desktop toast when active at desk vs. Signal phone when AFK/away).
