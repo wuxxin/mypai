@@ -11,7 +11,7 @@
 1. [AGENTS.md](../AGENTS.md) — Repo layout, discipline, and governance rules.
 2. [docs/mypai-architecture.md](mypai-architecture.md) — Full Phases 0–5 architecture.
 3. [docs/mypai-implementation-plan.md](mypai-implementation-plan.md) — Phases 0–5 deliverables & test batteries.
-4. [docs/diagrams/01-mypai-overview.svg](diagrams/01-mypai-overview.svg) · [02-mypai-sandbox-mesh.svg](diagrams/02-mypai-sandbox-mesh.svg) · [03-mypai-gateway-flow.svg](diagrams/03-mypai-gateway-flow.svg) — Visual overview & detail schematics (paired with standalone `.html` views).
+4. [docs/diagrams/README.md](diagrams/README.md) — Mermaid architecture diagrams (system overview & 5 focused detail views).
 
 ---
 

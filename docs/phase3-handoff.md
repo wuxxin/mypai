@@ -13,6 +13,7 @@
 2. [docs/mypai-architecture.md](mypai-architecture.md) — Full Phases 0–5 architecture.
 3. [docs/mypai-implementation-plan.md](mypai-implementation-plan.md) — Phases 0–5 deliverables, test batteries & cumulative regression rule.
 4. [docs/HOST_TOPOLOGY.md](HOST_TOPOLOGY.md) — Complete unified port map (MyPAI Plane + Host Inference/Integration Plane from `submodules/agents-shared/README.md`).
+5. [docs/diagrams/README.md](diagrams/README.md) — Mermaid architecture diagrams (system overview & 5 focused detail views).
 
 ---
 
