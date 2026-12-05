@@ -1,9 +1,9 @@
 # Phase 3 Wrap-Up & Phase 4 Handoff — `Dagu` Workflow Engine (`:22080`), `dagu-mcp`, Unified Tier B Wrappers & Cumulative Regression Suite
 
-**Status of Phase 0:** **COMPLETE & VERIFIED** (`sandbox-ctl` Python + `mypai.yml`, native `sandbox-ctl secret` replacing retired `kpxc-secret`, `mypai-secrets.service` host oneshot KeePassXC loader; `9/9` tests + `make docs` passing).
-**Status of Phase 1:** **COMPLETE & VERIFIED** (`local-media-mcp` 15 models on `:21080` + `peers-mcp` `daemon.sock` live mesh & Pulse health; 3-part live `antigravity-gui` ↔ terminal `lifeos` sync/async/5 s-delayed peer-initiated send verified).
-**Status of Phase 2:** **COMPLETE & VERIFIED** (`mypai-principal-gateway` `:22085`, PostgreSQL 18 `:5432` `pgvector`+`pgroonga`, Signal SSE/REST, `lifeos-principal-mcp`, bidirectional `OmpHooksBridge` approvals).
-**Status of Phase 3:** **COMPLETE & VERIFIED LIVE** (`dagu` v2.28.1 source-built Arch PKGBUILD, `mypai.service` sidecar on `:22080`, KeePassXC fail-closed Basic Auth, `dagu-mcp` live in both `omp` & `agy`, global `local`/`cloud` queues verified strictly serialized, bidirectional `dagu://` Signal ↔ Web UI `approval:` gates verified live, Signal `/workflow list` verified live on phone; `make all`: `44/44` Python tests + `26/26` `OmpHooksBridge` tests + `make docs` clean).
+- **Status of Phase 0:** **COMPLETE & VERIFIED** (`sandbox-ctl` Python + `mypai.yml`, native `sandbox-ctl secret` replacing retired `kpxc-secret`, `mypai-secrets.service` host oneshot KeePassXC loader; `9/9` tests + `make docs` passing).
+- **Status of Phase 1:** **COMPLETE & VERIFIED** (`local-media-mcp` 15 models on `:21080` + `peers-mcp` `daemon.sock` live mesh & Pulse health; 3-part live `antigravity-gui` ↔ terminal `lifeos` sync/async/5 s-delayed peer-initiated send verified).
+- **Status of Phase 2:** **COMPLETE & VERIFIED** (`mypai-principal-gateway` `:22085`, PostgreSQL 18 `:5432` `pgvector`+`pgroonga`, Signal SSE/REST, `lifeos-principal-mcp`, bidirectional `OmpHooksBridge` approvals).
+- **Status of Phase 3:** **COMPLETE & VERIFIED LIVE** (`dagu` v2.28.1 source-built Arch PKGBUILD, `mypai.service` sidecar on `:22080`, KeePassXC fail-closed Basic Auth, `dagu-mcp` live in both `omp` & `agy`, global `local`/`cloud` queues verified strictly serialized, bidirectional `dagu://` Signal ↔ Web UI `approval:` gates verified live, Signal `/workflow list` verified live on phone; `make all`: `44/44` Python tests + `26/26` `OmpHooksBridge` tests + `make docs` clean).
 
 ---
 

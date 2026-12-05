@@ -1,13 +1,15 @@
 # TODO & Research Backlog
 
-## Voice / Audio
-- Use Parakeet with Phonon multilingual.
 
 ## Signal / Principal Gateway
 - Investigate missing cookie handling in our current Signal (`signal-cli` / `signal-cli-rest-api`) implementation.
 
 ## Submodules / Strata
 - Review and incorporate uncommitted `strata-engine-git-hip` updates (and `research/strata-status*`, `scripts/update-strata-status.py`) in `submodules/aur-packages` in a dedicated follow-up.
+
+## Voice / Audio
+- Use Parakeet with Phonon multilingual.
+
 
 ## Candidate Models & Chat Templates
 - https://huggingface.co/froggeric/Qwen-Fixed-Chat-Templates
