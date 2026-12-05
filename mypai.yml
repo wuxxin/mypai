@@ -43,8 +43,8 @@ general:
     LIFEOS_TOOLS_MODEL_NAME: llama.cpp/qwen3.8-flash-next
     LIFEOS_TOOLS_MODEL_EFFORT: medium
   secrets:
-    GH_TOKEN: "kpxc://browser/important/github.com:GH_PUBLIC_READONLY"
-    HF_TOKEN: "kpxc://browser/huggingface.co:HF_TOKEN_READONLY"
+    GH_TOKEN: "kpxc://mypai/github-readonly@harness.local"
+    HF_TOKEN: "kpxc://mypai/huggingface-readonly@harness.local"
     PRINCIPAL_GATEWAY_TOKEN: "kpxc://mypai/principal-gateway.local"
 
 profiles:
@@ -132,8 +132,8 @@ wrapper:
         - "--disable-chromium-sandbox"
 
 desktop:
-  - id: mypai-antigravity
-    name: "Antigravity (mypai)"
+  - id: antigravity
+    name: "Antigravity-mypai"
     comment: "Sandboxed Antigravity IDE"
     exec: "~/.local/bin/antigravity %F"
     try_exec: "~/.local/bin/antigravity"
@@ -141,7 +141,7 @@ desktop:
     categories: "Development;IDE;"
     terminal: false
     startup_notify: true
-  - id: mypai-antigravity-url-handler
+  - id: antigravity-url-handler
     name: "Antigravity URL Handler (mypai)"
     exec: "~/.local/bin/antigravity --open-url %U"
     mime_types: ["x-scheme-handler/antigravity"]
