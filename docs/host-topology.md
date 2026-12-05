@@ -6,17 +6,34 @@ Live host reference for running **MyPAI** (`omp` + LifeOS + `agents-shared` loca
 
 ## 1. Filesystem Topology & Data-Home Contract (LifeOS v8)
 
-```text
-$HOME/.claude ──symlink──► $HOME/.omp          (config root inside omp sandbox)
-  ├─ LIFEOS/            framework payload (vendor tree, untracked in git)
-  │   ├─ PULSE/  TOOLS/  WORKFLOWS/  hooks/  ALGORITHM/ …
-  │   ├─ USER    ──symlink──► $HOME/agent-private/lifeos/USER
-  │   └─ MEMORY  ──symlink──► $HOME/agent-private/lifeos/USER/MEMORY   (v8 layout)
-  ├─ settings.json      merged hook registry (settings.system.json ⊕ settings.user.json)
-  └─ skills/            shared: workdir .omp/skills → ~/.omp/skills ≡ ~/.claude/skills
+```mermaid
+flowchart LR
+    Claude["$HOME/.claude\n(symlink → $HOME/.omp)"]
+    Omp["$HOME/.omp\n(config root · settings.json)"]
+    LifeOS["$HOME/.omp/LIFEOS\n(PULSE · TOOLS · WORKFLOWS · hooks · ALGORITHM)"]
+    Skills["$HOME/.omp/skills\n(≡ ~/.claude/skills)"]
+    Private["$HOME/agent-private/lifeos\n(TELOS.md · AGENTS.md · local git, NO remote)"]
+    UserDir["$HOME/agent-private/lifeos/USER"]
+    MemDir["$HOME/agent-private/lifeos/USER/MEMORY\n(v8 layout)"]
 
-$HOME/agent-private/lifeos   private data repo of record (USER/, MEMORY/, TELOS.md, AGENTS.md; local git, NO remote)
+    Claude -- "symlink" --> Omp
+    Omp --> LifeOS
+    Omp --> Skills
+    LifeOS -- "USER symlink" --> UserDir
+    LifeOS -- "MEMORY symlink" --> MemDir
+    Private --> UserDir
+    UserDir --> MemDir
 ```
+
+| Path | Target / Type | Role |
+| :--- | :--- | :--- |
+| `$HOME/.claude` | Symlink → `$HOME/.omp` | Config root inside `omp` sandbox |
+| `$HOME/.omp/LIFEOS/` | Directory (vendor tree, untracked in git) | Framework payload (`PULSE/`, `TOOLS/`, `WORKFLOWS/`, `hooks/`, `ALGORITHM/`, …) |
+| `$HOME/.omp/LIFEOS/USER` | Symlink → `$HOME/agent-private/lifeos/USER` | Private user state & configuration |
+| `$HOME/.omp/LIFEOS/MEMORY` | Symlink → `$HOME/agent-private/lifeos/USER/MEMORY` | LifeOS v8 memory layout |
+| `$HOME/.omp/settings.json` | Merged file | Hook registry (`settings.system.json ⊕ settings.user.json`) |
+| `$HOME/.omp/skills/` | Directory | Shared skills (`workdir .omp/skills → ~/.omp/skills ≡ ~/.claude/skills`) |
+| `$HOME/agent-private/lifeos` | Local git repo (no remote) | Private data repo of record (`USER/`, `MEMORY/`, `TELOS.md`, `AGENTS.md`) |
 
 - **`LIFEOS_CONFIG_DIR=$HOME/agent-private/lifeos`** is exported by [`mypai.yml`](../mypai.yml) (`general.env`) and `bin/lifeos`. Without it, LifeOS tools (`LinkUser`, `ScaffoldUser`, `Migrate`, `Doctor`) default to `~/.config/LIFEOS` and report the real mounts as broken.
 - The `env` block inside `~/.claude/settings.json` is **not** applied to `omp` tool shells; treat it as decorative.
@@ -31,7 +48,7 @@ $HOME/agent-private/lifeos   private data repo of record (USER/, MEMORY/, TELOS.
 - **Systemd user bus boundary:** `sandbox-ctl` mounts a private `TemporaryFileSystem=/run/user/1000` exposing only named sockets (PipeWire, PulseAudio, Podman) — `/run/user/1000/bus` is absent *inside* interactive sessions, so `systemctl --user` fails there by design.
 - **Two process-visibility domains:** Every interactive `omp`/`agy` session runs in its own sandboxed transient unit; `mypai.service` (Pulse `:31337` + `mypai-principal-gateway` `:22085` + `Dagu` `:22080`) runs in the persistent service sandbox. They share files, logs, and localhost ports, but `/proc/<pid>/environ` returns `EACCES` across sandboxes. Anything keyed on `PI_SESSION_ID` env tags therefore runs **in-process** inside `OmpHooksBridge.ts` (the 120 s `SessionTree.ts` reaper loop).
 - **Secrets:** macOS Keychain is replaced by host-side KeePassXC injection (`sandbox-ctl secret` + `mypai-secrets.service` → RAM-only `0600` `%t/sandbox-ctl/mypai.env`, never touching disk and never exposing KeePassXC inside the sandbox) + `omp` native `secrets.enabled` SIMD value redaction. Zero raw keys sit in `<configRoot>/.env`.
-- **Linux `seccomp` file-change tracking (`omp >=19.4.1.r122`):** Works out of the box under both `sandbox-ctl` engines (`systemd` and `bwrap`); keep `seccomp`/`process_vm_readv`/`ioctl` unblocked, avoid `ProtectProc=noaccess`/`ProcSubset=pid`, and keep host `kernel.yama.ptrace_scope <= 1`. See [`docs/OMP_RUNTIME.md`](OMP_RUNTIME.md#5-linux-seccomp-file-change-tracking--sandbox-requirements) for the full contract.
+- **Linux `seccomp` file-change tracking (`omp >=19.4.1.r122`):** Works out of the box under both `sandbox-ctl` engines (`systemd` and `bwrap`); keep `seccomp`/`process_vm_readv`/`ioctl` unblocked, avoid `ProtectProc=noaccess`/`ProcSubset=pid`, and keep host `kernel.yama.ptrace_scope <= 1`. See [`docs/omp-runtime.md`](omp-runtime.md#5-linux-seccomp-file-change-tracking-sandbox-requirements) for the full contract.
 
 ---
 
@@ -54,11 +71,11 @@ All local services use unprivileged ports in **`20000`–`29000`** (below Linux'
 | ---: | :--- | :--- | :--- |
 | `21080` | `local-router` | Active | Unified OpenAI-compatible gateway |
 | `20080` | `local-chat-strata` (`strata-engine`) | Active | Chat & vision MoE (`qwen3.8-flash-next` via Strata HIP, strict `concurrency=1`; `qwen3.6-35B-A3B` fallback) |
-| `20082` | `local-embedding` (`llama-server`) | Active | `Qwen3-Embedding-0.6B` (32K ctx, 6×8K parallel) |
+| `20082` | `local-embedding` (`llama-server`) | Active | `Qwen3-Embedding-0.6B` (`Q8_0`, 8K ctx, `parallel=1`, iGPU `vulkan0`) |
 | `20086` | `local-rerank` (`llama-server`/TEI) | Disabled | `Qwen3-Reranker-0.6B` / `ettin-reranker-400m-v1` |
-| `20090` | `local-speech-to-text` (`whisper-server`) | Active | `ggml-large-v3-turbo-q5_0` |
-| `20095` | `local-text-to-speech` (`kokoro-onnx`) | Active | Kokoro-82M default (`af_heart`, `df_victoria`); `qwen3-tts` switchable via `TTS_ENGINE` |
-| `20100` | `local-image` (`sd-server`) | Disabled | `z_image_turbo-Q8_0` + `ae.safetensors` + `Qwen3-4B` |
+| `20090` | `local-speech-to-text` (`whisper-server`) | Active | `ggml-large-v3-turbo-q5_0` (iGPU `vulkan0`) |
+| `20095` | `local-text-to-speech` (`kokoro-onnx`) | Active | Kokoro-82M default (`CPU`; `af_heart`, `df_victoria`); `qwen3-tts` switchable via `TTS_ENGINE` |
+| `20100` | `local-image` (`sd-server`) | Disabled | `z_image_turbo-Q8_0` + `ae.safetensors` + `Qwen3-4B` (on-demand `vulkan0,te=cpu`) |
 | `20887`–`20889` | `signal-cli` (TCP / HTTP SSE / Go REST) | Active | Signal daemon & REST API (`:20888` SSE, `:20889` REST) |
 | `8384` / `22000` | Syncthing UI / Sync | Active | Peer-to-peer phone/host file sync |
 | `28888` / `28889` | Hindsight / Worker | Inactive | Retired memory plane fallback |
@@ -69,17 +86,19 @@ All local services use unprivileged ports in **`20000`–`29000`** (below Linux'
 
 ## 4. VRAM & RAM Co-Running Allocation Map
 
-Hardware: AMD Radeon RX 7900 XTX (**24,576 MiB** dGPU VRAM, `vulkan1`) + integrated Radeon GPU (**16 GiB** shared RAM, `vulkan0`) + host CPU.
+Hardware: AMD Radeon RX 7900 XTX (**24,560 MiB / 24 GiB** dGPU VRAM, `gfx1100` / `hip0` / `vulkan1`) + integrated AMD Radeon Graphics (**8,192 MiB / 8 GiB** UMA iGPU VRAM + GTT shared RAM, `CEZANNE` / `vulkan0`) + **117.76 GiB** DDR4-2666 ECC host RAM.
 
-| Service | Backend / Device | dGPU VRAM (`vulkan1`) | iGPU (`vulkan0`) | System RAM |
+| Service | Backend / Device | dGPU VRAM (`hip0`/`vulkan1`) | iGPU (`vulkan0`) | System RAM (RSS) |
 | :--- | :--- | ---: | ---: | ---: |
-| **Chat** (`llama-server`) | `vulkan1` (dGPU, `GGML_VK_DISABLE_MMVQ=1`) | 19,142 MiB | 0 MiB | ~851 MiB |
-| **Embedding** (`Qwen3-Embedding-0.6B`) | `vulkan1` (dGPU) | ~2,940 MiB | 0 MiB | ~400 MiB |
-| **Rerank** (`Qwen3-Reranker-0.6B`) | `vulkan1` (dGPU) | ~1,308 MiB | 0 MiB | ~200 MiB |
-| **Speech-to-Text** (`whisper-server`) | `vulkan0` (iGPU) | 0 MiB | 809 MiB | ~126 MiB |
-| **Text-to-Speech** (`kokoro-onnx`) | CPU (`LTTS_MODE="cpu"`) | 0 MiB | 0 MiB | ~350 MiB |
-| **Image** (`sd-server`, TE on CPU) | `vulkan0,te=cpu` | 0 MiB | 6,368 MiB | ~3,812 MiB |
-| **Total** | | **23,390 MiB** (~1,186 MiB free) | **7,177 MiB** (~9,207 MiB free) | **~8,324 MiB** |
+| **Chat + Vision** (`local-chat-strata`, `:20080`) | `strata` (`qwen3.8-flash-next` Swift 1.5 `IQ3_S`) + `strata-vision-hip` (`BF16`) on `hip0` (`concurrency=1`, `k8v4` `--kv-grow`, 240K ctx) | ~23,978 MiB *(22,734 engine + 1,244 vision)* | 0 MiB | ~89.0 GiB *(42,000 MiB expert arena + `mlock`ed PLE + up to 16 GiB conv cache)* |
+| **Embedding** (`local-embedding`, `:20082`) | `llama-server` (`Qwen3-Embedding-0.6B-Q8_0`, 8K ctx, `parallel=1`) on `vulkan0` (iGPU) | 0 MiB | ~2,010 MiB | ~37 MiB |
+| **Speech-to-Text** (`local-speech-to-text`, `:20090`) | `whisper-server` (`ggml-large-v3-turbo-q5_0`) on `vulkan0` (iGPU, `--device 0`) | 0 MiB | ~809 MiB | ~14 MiB |
+| **Text-to-Speech** (`local-text-to-speech`, `:20095`) | `kokoro-ctl.py` (`kokoro-onnx` 82M) on CPU (`LTTS_MODE="cpu"`) | 0 MiB | 0 MiB | ~84 MiB |
+| **Router** (`local-router`, `:21080`) | `uvicorn local-router:app` on CPU | 0 MiB | 0 MiB | ~39 MiB |
+| **Desktop Compositor & GUI** | GNOME / Mutter Wayland + Xwayland + Electron on `vulkan0` | 0 MiB | ~1,120 MiB | — |
+| **Rerank** (`local-rerank`, `:20086`, *Disabled*) | `Qwen3-Reranker-0.6B` (inactive by default) | 0 MiB *(~1.0–1.3 GiB if enabled)* | 0 MiB | 0 MiB |
+| **Image** (`local-image`, `:20100`, *Disabled*) | `sd-server` (`z_image_turbo-Q8_0`, `vulkan0,te=cpu`, on-demand only) | 0 MiB | 0 MiB *(~6,368 MiB if enabled)* | 0 MiB *(~3,812 MiB if enabled)* |
+| **Live Total (Active)** | Measured via `rocm-smi` / `sysfs` | **~24,116 MiB** *(23.55 GiB, 98%; ~444 MiB free, `--vram-reserve-mib 576`)* | **~3.8 GiB used** *(~3,937–3,970 MiB of 8,192 MiB UMA: compositor + active iGPU inference)* | **~89.2 GiB inference RSS** *(~113 GiB host used / ~4–4.6 GiB headroom + 24 GiB NVMe spill)* |
 
 ---
 
@@ -113,12 +132,14 @@ To run upstream declarative `LIFEOS/WORKFLOWS` definitions with **zero** host `s
 
 1. `mypai.yml` installs [`bin/lifeos-workflows-tick.ts`](../bin/lifeos-workflows-tick.ts) to `~/.local/bin/lifeos-workflows-tick`.
 2. Add **one** 1-minute clock job to `USER/CONFIG/PULSE.user.toml`:
-   ```toml
-   [[job]]
-   name = "workflows-clock"
-   schedule = "* * * * *"
-   command = "lifeos-workflows-tick"
-   ```
+
+    ```toml
+    [[job]]
+    name = "workflows-clock"
+    schedule = "* * * * *"
+    command = "lifeos-workflows-tick"
+    ```
+
 3. Place stock workflow definitions in `USER/WORKFLOWS/` (or `LIFEOS/WORKFLOWS/definitions/`). `lifeos-workflows-tick` evaluates 5-field cron schedules idempotently per minute (state in `USER/MEMORY/STATE/workflows-clock.json`), delegates to `LIFEOS/WORKFLOWS/clock/tick.ts` if upstream adds one, and runs due workflows via `LIFEOS/WORKFLOWS/cli.ts` or the definition's `command` inside Pulse's environment.
 4. Remove any duplicate `[[job]]` entry from `PULSE.user.toml` once its workflow definition is active — keep **exactly one** clock per job.
 

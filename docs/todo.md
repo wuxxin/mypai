@@ -56,8 +56,7 @@
 - **Why staying on MkDocs Material for now:** Zensical `0.1.3`'s built-in `include-markdown` adapter translates tags to `pymdownx.snippets` and ignores `rewrite-relative-urls`, leaving `docs/...` links inside `../README.md` (included by `docs/index.md`) as `href="docs/..."` (404 on the generated homepage). Revisit once Zensical supports relative URL rewriting or if `docs/index.md` is decoupled from `README.md`.
 
 ## Plugin Marketplace Notes
-```text
-/plugin marketplace add anthropics/claude-plugins-official
-/plugin marketplace add cathrynlavery/diagram-design
-/plugin install diagram-design@diagram-design
-```
+
+- `/plugin marketplace add anthropics/claude-plugins-official`
+- `/plugin marketplace add cathrynlavery/diagram-design`
+- `/plugin install diagram-design@diagram-design`

@@ -33,7 +33,7 @@
     - Private data repo of record in `~/agent-private/lifeos` (v8 layout: `USER/` with `MEMORY/` under it, single-file `TELOS.md`; `LIFEOS_CONFIG_DIR` exported by the launcher).
     - Pulse dashboard on port `:31337`, supervised as the primary service of the systemd user unit `~/.config/systemd/user/mypai.service` (`service.cmd` in [`mypai.yml`](mypai.yml); periodic jobs run as `[[job]]` entries in `USER/CONFIG/PULSE.user.toml` or via `bin/lifeos-workflows-tick.ts`).
     - `OmpHooksBridge.ts` translating Claude Code hook events (`SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`/`PostToolUseFailure`, `Stop`, `SessionEnd`, `PermissionRequest`) for OMP, with incremental transcript mirroring under `~/.claude/lifeos-bridge-transcripts/` and live per-session `session_id` isolation.
-    - Utility inference compatibility via [`bin/claude-shim.py`](bin/claude-shim.py) (documented in [`docs/LIFEOS_OMP_ARCHITECTURE.md`](docs/LIFEOS_OMP_ARCHITECTURE.md)).
+    - Utility inference compatibility via [`bin/claude-shim.py`](bin/claude-shim.py) (documented in [`docs/lifeos-omp-architecture.md`](docs/lifeos-omp-architecture.md)).
 
 ---
 
@@ -80,7 +80,7 @@ curl http://localhost:21080/v1/models
 
 ### Install & Layer LifeOS into OMP
 
-Currently not available, must be reconstructed and redescribed. For upgrading an existing LifeOS payload, follow [`docs/LIFEOS_UPGRADE_RUNBOOK.md`](docs/LIFEOS_UPGRADE_RUNBOOK.md).
+Currently not available, must be reconstructed and redescribed (Phase 5 LifeOS recanonicalization will establish the clean install and overlay manifest workflow).
 
 ---
 
@@ -117,7 +117,7 @@ make bridge-smoke   # end-to-end headless hook audit probe
 
 ### Long-Term Memory
 
-Primary long-term memory is `omp`'s internal **Mnemopi** store (`qwen3-embedding` via `:21080`). Hindsight (`:28888`, `bin/membank-ctl`) is retired and kept only as an inactive fallback — see [`docs/OMP_RUNTIME.md`](docs/OMP_RUNTIME.md#4-active-long-term-memory-mnemopi).
+Primary long-term memory is `omp`'s internal **Mnemopi** store (`qwen3-embedding` via `:21080`). Hindsight (`:28888`, `bin/membank-ctl`) is retired and kept only as an inactive fallback — see [`docs/omp-runtime.md`](docs/omp-runtime.md#4-active-long-term-memory-mnemopi).
 
 ---
 
@@ -206,10 +206,10 @@ Per-harness overrides/additions live in `omp/agent/{skills,plugins}` and `gemini
 
 Build locally with `make docs` (MkDocs Material, `mkdocs.yml`) or browse `docs/`:
 
-- [`docs/mypai-architecture.md`](docs/mypai-architecture.md) — Target architecture (Phases 0–4).
+- [`docs/mypai-architecture.md`](docs/mypai-architecture.md) — Target architecture (Phases 0–5).
 - [`docs/mypai-implementation-plan.md`](docs/mypai-implementation-plan.md) — Phased implementation & test-battery plan.
-- [`docs/HOST_TOPOLOGY.md`](docs/HOST_TOPOLOGY.md) — Host topology, data-home contract, ports, VRAM map, Pulse jobs.
-- [`docs/LIFEOS_OMP_ARCHITECTURE.md`](docs/LIFEOS_OMP_ARCHITECTURE.md) — LifeOS-on-OMP architecture, `OmpHooksBridge.ts`, `claude-shim.py`, guards.
-- [`docs/LIFEOS_UPGRADE_RUNBOOK.md`](docs/LIFEOS_UPGRADE_RUNBOOK.md) — LifeOS payload upgrade & overlay diffing runbook.
-- [`docs/OMP_RUNTIME.md`](docs/OMP_RUNTIME.md) — `omp` runtime config, `eval` bridge, `omp_rpc` SDK, Mnemopi memory.
-- [`docs/TODO.md`](docs/TODO.md) — Research backlog.
+- [`docs/diagrams.md`](docs/diagrams.md) — Mermaid architecture diagrams (system overview & 5 focused detail views).
+- [`docs/host-topology.md`](docs/host-topology.md) — Host topology, data-home contract, ports, VRAM map, Pulse jobs.
+- [`docs/lifeos-omp-architecture.md`](docs/lifeos-omp-architecture.md) — LifeOS-on-OMP architecture, `OmpHooksBridge.ts`, `claude-shim.py`, guards.
+- [`docs/omp-runtime.md`](docs/omp-runtime.md) — `omp` runtime config, `eval` bridge, `omp_rpc` SDK, Mnemopi memory.
+- [`docs/todo.md`](docs/todo.md) — Research backlog.

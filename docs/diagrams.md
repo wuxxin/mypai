@@ -2,7 +2,7 @@
 
 Visual overview and focused detail schematics of the MyPAI stack (Phases 0–4). Each diagram is kept strictly to ≤ 9 boxes for clarity.
 
-See [HOST_TOPOLOGY.md](../HOST_TOPOLOGY.md), [mypai-architecture.md](../mypai-architecture.md), and [phase3-handoff.md](../phase3-handoff.md) for full port maps, queue configuration, and implementation details.
+See [host-topology.md](host-topology.md), [mypai-architecture.md](mypai-architecture.md), and [phase3-handoff.md](phase3-handoff.md) for full port maps, queue configuration, and implementation details.
 
 ---
 
@@ -174,7 +174,7 @@ flowchart LR
     MyPAI["MyPAI Plane\n(Harnesses · Gateway :22085 · Dagu :22080)"]
     Router["local-router (:21080)\n(Unified OpenAI-compatible gateway)"]
     Strata["local-chat-strata (:20080)\n(qwen3.8-flash-next · dGPU · conc=1)"]
-    Embed["local-embedding (:20082)\n(Qwen3-Embedding-0.6B · dGPU)"]
+    Embed["local-embedding (:20082)\n(Qwen3-Embedding-0.6B · iGPU vulkan0)"]
     STT["local-speech-to-text (:20090)\n(whisper-server · iGPU vulkan0)"]
     TTS["local-text-to-speech (:20095)\n(kokoro-onnx · CPU · qwen3-tts opt)"]
     Image["local-image (:20100)\n(sd-server · iGPU vulkan0 · disabled)"]

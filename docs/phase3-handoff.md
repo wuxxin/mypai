@@ -12,8 +12,8 @@
 1. [AGENTS.md](../AGENTS.md) — Repo layout, discipline, and cumulative phase regression gate.
 2. [docs/mypai-architecture.md](mypai-architecture.md) — Full Phases 0–5 architecture.
 3. [docs/mypai-implementation-plan.md](mypai-implementation-plan.md) — Phases 0–5 deliverables, test batteries & cumulative regression rule.
-4. [docs/HOST_TOPOLOGY.md](HOST_TOPOLOGY.md) — Complete unified port map (MyPAI Plane + Host Inference/Integration Plane from `submodules/agents-shared/README.md`).
-5. [docs/diagrams/README.md](diagrams/README.md) — Mermaid architecture diagrams (system overview & 5 focused detail views).
+4. [docs/host-topology.md](host-topology.md) — Complete unified port map (MyPAI Plane + Host Inference/Integration Plane from `submodules/agents-shared/README.md`).
+5. [docs/diagrams.md](diagrams.md) — Mermaid architecture diagrams (system overview & 5 focused detail views).
 
 ---
 
@@ -64,7 +64,7 @@ Now that Dagu v2.28.1, `dagu-mcp`, bidirectional Signal/Web UI approvals, unifie
 
 ## 4. Starting Phase 4 (Continuous LifeOS Principal Chat & Syncthing Extension) in a Fresh Session
 
-See [docs/mypai-implementation-plan.md](mypai-implementation-plan.md#phase-4--continuous-lifeos-principal-chat--syncthing-extension) and [docs/mypai-architecture.md §7](mypai-architecture.md#7-phase-4--continuous-lifeos-principal-chat):
+See [docs/mypai-implementation-plan.md](mypai-implementation-plan.md#phase-4-continuous-lifeos-principal-chat-syncthing-extension) and [docs/mypai-architecture.md §7](mypai-architecture.md#7-phase-4-continuous-lifeos-principal-chat):
 
 1. **Implement `LifeOSChatController`** replacing `StubChatController` in [src/mypai/gateway/backends.py](../src/mypai/gateway/backends.py) & [app.py](../src/mypai/gateway/app.py):
    - State machine (`IDLE → WAKING → ACTIVE → RETAINING → IDLE`) with startup crash-recovery reconciliation.

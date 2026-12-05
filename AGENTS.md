@@ -40,15 +40,16 @@ Private, local-first **Personal AI Assistant**: **LifeOS** (intent/DA system) + 
 ## Docs
 
 - [`README.md`](README.md) — Setup, daily ops, Pulse, ephemeral mode, agent roster, skills/plugins/commands.
-- [`docs/mypai-architecture.md`](docs/mypai-architecture.md) / [`docs/mypai-implementation-plan.md`](docs/mypai-implementation-plan.md) — Phases 0–5 blueprint & test plan.
-- [`docs/HOST_TOPOLOGY.md`](docs/HOST_TOPOLOGY.md) — Ports, data-home, VRAM map, Pulse & `lifeos-workflows-tick`.
-- [`docs/LIFEOS_OMP_ARCHITECTURE.md`](docs/LIFEOS_OMP_ARCHITECTURE.md) / [`docs/LIFEOS_UPGRADE_RUNBOOK.md`](docs/LIFEOS_UPGRADE_RUNBOOK.md) — `OmpHooksBridge.ts`, `claude-shim.py`, guards, upgrades.
-- [`docs/OMP_RUNTIME.md`](docs/OMP_RUNTIME.md) — `omp` runtime, `eval` bridge, `omp_rpc`, Mnemopi memory.
-- [`docs/TODO.md`](docs/TODO.md) — Backlog.
+- [`docs/mypai-architecture.md`](docs/mypai-architecture.md) / [`docs/mypai-implementation-plan.md`](docs/mypai-implementation-plan.md) / [`docs/diagrams.md`](docs/diagrams.md) — Phases 0–5 blueprint, test plan & Mermaid schematics.
+- [`docs/host-topology.md`](docs/host-topology.md) — Ports, data-home, VRAM map, Pulse & `lifeos-workflows-tick`.
+- [`docs/lifeos-omp-architecture.md`](docs/lifeos-omp-architecture.md) — `OmpHooksBridge.ts`, `claude-shim.py`, guards.
+- [`docs/omp-runtime.md`](docs/omp-runtime.md) — `omp` runtime, `eval` bridge, `omp_rpc`, Mnemopi memory.
+- [`docs/todo.md`](docs/todo.md) — Backlog.
 
 ## Code Style & CI
 
 - **Comments:** No long visual separator lines (`----`, `====`).
+- **Markdown (MkDocs):** Always place a blank line between a sentence ending with `:` and a following bulleted or numbered list (Python-Markdown/MkDocs merges them into a single paragraph without a blank line).
 - **Shell (`bin/*`):** `set -euo pipefail`, 4-space indent, quoted vars; `shellcheck bin/* && shfmt -i 4 -w bin/*`.
 - **Python (`src/`, `tests/`):** 4-space indent, type hints, `snake_case`/`PascalCase`; `ruff` + `ty` only.
 - **CI:** `make all` (`format`, `lint`, `typecheck`, `test`, `bridge-test`) | `make buildenv` | `make bridge-smoke` | `make docs` | `make clean`.

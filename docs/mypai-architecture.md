@@ -13,7 +13,7 @@ Authoritative architecture reference for **MyPAI** on bare-metal Linux (Manjaro/
    - **`signal-cli`** (`:20887` TCP / `:20888` HTTP SSE & JSON-RPC / `:20889` Go REST API)
    - **Syncthing** (`:8384` / `:22000`) — syncs principal phone folders (future additional principal I/O channel)
    - **LifeOS Pulse** (`:31337`)
-3. **Unified Sandbox (`mypai`, Phase 0):** All three interactive harnesses — **`omp` (19.4.3)**, **`agy` (1.5.13)**, and **`antigravity` (GUI/Electron)** — share a single unified `sandbox-ctl` sandbox (`mypai`, `~/.local/sandbox/mypai`) configured declaratively via `mypai.yml`, with KeePassXC in-memory secret injection (`kpxc-secret`) and an optional host-side `isolated_helper` (auto-started with the main service) for host-only capabilities (e.g., AFK/idle state over a narrow Unix socket).
+3. **Unified Sandbox (`mypai`, Phase 0):** All three interactive harnesses — **`omp` (19.4.3)**, **`agy` (1.5.13)**, and **`antigravity` (GUI/Electron)** — share a single unified `sandbox-ctl` sandbox (`mypai`, `~/.local/sandbox/mypai`) configured declaratively via `mypai.yml`, with KeePassXC in-memory secret injection (`sandbox-ctl secret` + `mypai-secrets.service`) and an optional host-side `isolated_helper` (auto-started with the main service) for host-only capabilities (e.g., AFK/idle state over a narrow Unix socket).
 4. **Cross-Session Visibility (`omp` Mesh + `peers-mcp` — Paseo & `lifeos-mcp` Dropped):**
    - `omp 19.4.3`'s per-user daemon socket lives in `~/.omp/run/daemon/daemon.sock` (shared across sandboxes); runs the global `agents/room` v3 switchboard and exposes `agent://peers?json` (`#21567`).
    - `omp` joins `agent://peers` / `agent://<pid>` in **interactive** and **`--mode rpc`** modes (not `--mode acp` or `-p`), supports caller-chosen `--session-id` / RPC `open_session(sessionId)` (`19.4.2`), and merges lagged RPC streaming deltas (`#16139`).
@@ -25,76 +25,36 @@ Authoritative architecture reference for **MyPAI** on bare-metal Linux (Manjaro/
 
 ## 2. System Topology
 
+High-level overview of the MyPAI control, workflow, gateway, and local inference stack (see [diagrams.md](diagrams.md) for the 5 focused detail schematics covering sandbox/secrets, MCP spine, gateway approvals, Dagu 3-tier execution, and host inference).
+
 ```mermaid
-flowchart TB
-    User["Principal (Browser / Terminal / Antigravity GUI / Signal Phone / Syncthing)"]
+flowchart TD
+    Principal["Principal\n(Terminal · Desktop · Signal Phone)"]
+    Harnesses["Harnesses & Pulse\n(omp · lifeos · agy · antigravity · :31337)"]
+    MCP["4-Server MCP Spine\n(local-media · peers · principal · dagu)"]
+    Gateway["mypai-principal-gateway (:22085)\n(0-LLM router · approvals · voice STT)"]
+    Dagu["Dagu Workflow Engine (:22080)\n(YAML DAGs · local/cloud queues · Web UI)"]
+    Channels["Signal & Syncthing\n(:20888 SSE / :20889 REST · :8384)"]
+    PG["PostgreSQL 18 (:5432)\n(pgvector + pgroonga + LISTEN/NOTIFY)"]
+    Router["local-router (:21080)\n(Strata :20080 · Embed :20082 · STT/TTS)"]
+    Secrets["KeePassXC & sandbox-ctl\n(mypai-secrets.service → RAM-only env)"]
 
-    subgraph Sandbox["Phase 0: Unified mypai Sandbox (sandbox-ctl Python + mypai.yml)"]
-        OMP["omp 19.4.3 (--mode rpc / TUI)\nLifeOS + OmpHooksBridge + agent://peers"]
-        AGY["agy 1.5.13 (CLI / ACP)\nAntigravity Abo (ToS-Clean)"]
-        AGYGUI["antigravity (GUI / Electron)\nShared sandbox + GUI capabilities"]
-        Pulse["LifeOS Pulse (:31337, mypai.service)"]
-    end
-
-    subgraph Helper["Host Companion (Auto-Started with Main Service)"]
-        IsoHelper["mypai-helper.service (isolated_helper)\nHost-side AFK/Idle Monitor -> narrow Unix socket"]
-    end
-
-    subgraph Phase1["Phase 1: Shared Capability Spine & Native Mesh (Zero Node Daemons)"]
-        MediaMCP["local-media-mcp\nSTT :20090 | TTS :20095 | Embed :20082 | Img :20100"]
-        PeersMCP["peers-mcp (daemon.sock + RPC/ACP)\n--scope=local -> omp | --scope=sanitized -> agy\nLive steering + owned workers + JSON run_once"]
-    end
-
-    subgraph Phase2["Phase 2: Deterministic Principal Gateway (~15 MiB, 0 LLM)"]
-        PGW["mypai-principal-gateway (:22085)\nNotifications | Approvals | Files/Attachments | Voice STT | Chat\nChannels: Signal (:20888/:20889) + Future Syncthing Folders"]
-        PrincipalMCP["lifeos-principal-mcp\nNotify | Approvals | Conversations | Signal I/O"]
-    end
-
-    subgraph Phase3["Phase 3: Slim Workflow Engine (~30 MiB)"]
-        Dagu["Dagu (:22080, Go Single Binary)\nYAML DAGs + Web UI + Built-in MCP + Human Gates"]
-    end
-
-    subgraph HostInfra["Existing Host Infrastructure"]
-        PG["PostgreSQL (:5432)\npgvector + pgroonga + LISTEN/NOTIFY"]
-        Signal["signal-cli (:20888 SSE / :20889 Go REST)\n+ Shared Attachment Mount"]
-        Syncthing["Syncthing (:8384 / :22000)\nPrincipal Phone Folder Sync"]
-        KPXC["KeePassXC BrowserServer Socket\n(kpxc-secret in-memory injection)"]
-        Router["local-router (:21080)\nStrata :20080 (concurrency=1) + Media"]
-    end
-
-    User --> Dagu
-    User <--> Signal
-    User <--> Syncthing
-    User --> AGYGUI
-    User --> OMP
-
-    IsoHelper -- "Narrow Unix socket" --> Sandbox
-    KPXC -- "In-memory env at launch" --> Sandbox
-
-    Signal <--> PGW
-    Syncthing <-. "Future folder I/O" .-> PGW
-    PGW <--> PG
-    PGW --> Router
-    PGW <--> Dagu
-    PGW -- "omp --mode rpc (Phase 4 chat)" --> OMP
-
+    Principal --> Harnesses
+    Principal --> Dagu
+    Principal <--> Channels
+    Harnesses <--> MCP
+    MCP --> Router
+    MCP --> Gateway
+    MCP --> Dagu
+    Channels <--> Gateway
+    Gateway <--> PG
+    Gateway --> Router
+    Gateway <--> Dagu
     Dagu --> Router
-    Dagu -- "direct omp / agy runs" --> Sandbox
-
-    OMP <--> MediaMCP
-    OMP <-- "--scope=local" --> PeersMCP
-    OMP <--> Dagu
-    OMP <--> PrincipalMCP
-    AGY <--> MediaMCP
-    AGY <-- "--scope=sanitized" --> PeersMCP
-    AGY <--> Dagu
-    AGY <--> PrincipalMCP
-
-    PeersMCP -- "daemon.sock (agents/room) + RPC/ACP" --> OMP
-    PeersMCP -- "agy acp" --> AGY
-    PeersMCP --> Pulse
-    MediaMCP --> Router
-    PrincipalMCP --> PGW
+    Dagu -- "Tier B ephemeral-*" --> Harnesses
+    Secrets -. "0600 RAM env" .-> Harnesses
+    Secrets -. "tokens & Basic Auth" .-> Gateway
+    Secrets -. "Basic Auth" .-> Dagu
 ```
 
 ---
@@ -158,7 +118,7 @@ general:
     LIFEOS_EVIDENCE_ROOTS: $HOME/agent-shared/code:$HOME/agent-shared/health:$HOME/agent-shared/research
     LIFEOS_TOOLS_MODEL_NAME: llama.cpp/qwen3.8-flash-next
     LIFEOS_TOOLS_MODEL_EFFORT: medium
-  # Global KeePassXC -> env secrets (resolved in-memory via kpxc-secret; never written to disk)
+  # Global KeePassXC -> env secrets (resolved in-memory via sandbox-ctl secret / mypai-secrets.service; never written to disk)
   # Entry attributes in KeePassXC use the "KPH: <FIELD>" convention; referenced via ":<FIELD>".
   # Supported URIs: "kpxc://[Group/]Target[:FIELD]" | "env://VAR" | "cmd://..."
   secrets:
@@ -270,17 +230,21 @@ gui_entries:
 
 ### 3.2 CLI Extensions
 - **Ad-hoc mounts** on `exec`, `run`, `shell`, `hotshell`, `guishell`:
-  ```bash
-  sandbox-ctl run mypai --mount /data/tmp/sample:sample:ro -- python3 analyze.py
-  sandbox-ctl hotshell --gui --mount ~/Documents/tax:tax:ro mypai
-  ```
+
+    ```bash
+    sandbox-ctl run mypai --mount /data/tmp/sample:sample:ro -- python3 analyze.py
+    sandbox-ctl hotshell --gui --mount ~/Documents/tax:tax:ro mypai
+    ```
+
 - **Ad-hoc KeePassXC secrets** on `exec`, `run`, `shell`, `hotshell`, `guishell`:
-  ```bash
-  sandbox-ctl shell mypai --secret "HF_TOKEN=kpxc://browser/huggingface.co:HF_TOKEN_READWRITE"
-  sandbox-ctl exec omp --secret "GH_TOKEN=kpxc://browser/important/github.com:GH_PUBLIC_READONLY"
-  ```
-  - Secrets are resolved in-memory via `kpxc-secret` before launching the transient unit / `bwrap` and injected via `systemd-run --setenv` / `bwrap --setenv` — never written to unit files or `.env` on disk.
-  - For static `service` / `isolated_helper` units: `ExecStart` wraps with `kpxc-secret run --secret ... -- <cmd>` so secrets never sit on disk in `~/.config/systemd/user/*.service`.
+
+    ```bash
+    sandbox-ctl shell mypai --secret "HF_TOKEN=kpxc://browser/huggingface.co:HF_TOKEN_READWRITE"
+    sandbox-ctl exec omp --secret "GH_TOKEN=kpxc://browser/important/github.com:GH_PUBLIC_READONLY"
+    ```
+
+  - Secrets are resolved in-memory via `sandbox-ctl secret` before launching the transient unit / `bwrap` and injected via `systemd-run --setenv` / `bwrap --setenv` — never written to unit files or `.env` on disk.
+  - For static `service` / `isolated_helper` units: `mypai-secrets.service` (host `Type=oneshot`) writes RAM-only `0600` `%t/sandbox-ctl/mypai.env` loaded via `EnvironmentFile=` so secrets never sit on disk in `~/.config/systemd/user/*.service`.
 
 ### 3.3 Audit of `system sandbox-sudo.rules` & `--sudo`
 - **Current mechanism (`cmd_sudo()`):** `$HOME/.local/bin/{sudo,pkexec}` inside the sandbox symlink to `sandbox-ctl`, fail closed unless `hotshell --sudo` sets `SANDBOX_SUDO_ENABLED="true"`, and invoke host PID 1 via `systemd-run --unit="sandbox-sudo-<ns>.service" --slice="sandbox-sudo.slice"` over `/run/dbus/system_bus_socket`.
@@ -306,7 +270,7 @@ Two local Arch-Python stdio MCP servers connect `omp`, `agy`, `LifeOS`, and `Dag
 The **Principal Gateway** is the single deterministic I/O router between the principal (human) and the `mypai` system — serving **notifications, approvals, file/attachment inbound & outbound, and LifeOS chat** across Signal now and extensible to **Syncthing** principal phone folders later.
 
 ### 5.1 Transport, Shared Attachment Path, Auth & Delivery Guarantees
-- **Bind & Auth:** `127.0.0.1:22085` only; `Authorization: Bearer $PRINCIPAL_GATEWAY_TOKEN` (injected via `kpxc-secret`).
+- **Bind & Auth:** `127.0.0.1:22085` only; `Authorization: Bearer $PRINCIPAL_GATEWAY_TOKEN` (injected via `sandbox-ctl secret` / `mypai-secrets.service`).
 - **Hard Sender Allowlist:** Accept only `SIGNAL_OWNER_UUID`. Silently drop unknown senders, all group messages, typing/receipt/story envelopes, and gateway self-echoes.
 - **Shared Attachment Mount (`signal-cli` ↔ `mypai-principal-gateway` ↔ `mypai`):**
   - Because `signal-cli` / `signal-cli-rest-api` run in their own sandbox (`~/.local/sandbox/signal-cli`), configure an explicit shared bind mount (e.g., `~/agent-shared/inbox/signal`) readable by `mypai-principal-gateway` and `mypai` (`omp`/`agy`), and consider migrating `signal-ctl` and `syncthing` into standard `sandbox-ctl` YAML configs (or `isolated_helper`) so shared mounts are declared uniformly.

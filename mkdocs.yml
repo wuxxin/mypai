@@ -24,8 +24,10 @@ markdown_extensions:
 
 nav:
   - Overview: index.md
-  - Host Topology & Ports: HOST_TOPOLOGY.md
-  - LifeOS on OMP Architecture: LIFEOS_OMP_ARCHITECTURE.md
-  - LifeOS Upgrade Runbook: LIFEOS_UPGRADE_RUNBOOK.md
-  - OMP Runtime, SDK & Memory: OMP_RUNTIME.md
-  - Backlog & TODO: TODO.md
+  - Host Topology & Ports: host-topology.md
+  - Architecture Diagrams: diagrams.md
+  - MyPAI Architecture: mypai-architecture.md
+  - Implementation Plan: mypai-implementation-plan.md
+  - LifeOS on OMP Architecture: lifeos-omp-architecture.md
+  - OMP Runtime, SDK & Memory: omp-runtime.md
+  - Backlog & TODO: todo.md

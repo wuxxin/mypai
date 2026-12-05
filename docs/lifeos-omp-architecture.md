@@ -66,6 +66,7 @@ Installed to `~/.local/bin/claude` by [`mypai.yml`](../mypai.yml). Intercepts ev
 
 ### Web Verification (Interceptor Replacement)
 Stock LifeOS's macOS-only **Interceptor** is replaced by:
+
 1. **`omp` internal `browser` tool** (`eval` `browser` namespace / `browser` tool command) — full DOM, interaction, console/network, `screenshot()`, `diffScreenshot()`, `pdf()`, and device emulation.
 2. **Chrome Native Messaging Host (`omp 19.1.0+`)** — `omp browser-relay install` writes `~/.omp/browser-relay/extension/` + Chrome `NativeMessagingHosts` manifests and auto-syncs in place on upgrades, giving turnkey logged-in real-Chrome tab control on Linux. Our Arch package (`oh-my-pi-git`) externalizes the zstd extension bundle to `/usr/share/oh-my-pi/browser-relay-extension.json.zst` (out of the `omp` binary) via `external-relay-extension-for-aur.patch`.
 

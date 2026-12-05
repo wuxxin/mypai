@@ -21,24 +21,25 @@ Project `<repo>/.omp/config.yml` deep-merges over `~/.omp/agent/config.yml` (arr
 - **`compaction`**: `methodOrder: [snapcompact, remote, soft]`, `thresholdPercent: 85`, `handoffSaveToDisk: true`.
 
 ### System Prompt Assembly
-```text
-Block 0: Core Harness Template (system-prompt.md, or custom-system-prompt.md if SYSTEM.md is set)
-  ├── 1. System conventions (RFC 2119, XML tags)
-  ├── 2. Core engineering principles
-  ├── 3. Internal URI schemes (skill://, rule://, memory://root, agent://, help://, local://, proc://, pr://, issue://, mcp://)
-  ├── 4. Tool inventory & bash tool commands (`<tool> --help`, `help://<tool>/<topic>`)
-  ├── 5. Discovered skills (~/.omp/agent/skills/ and <repo>/.omp/skills/)
-  ├── 6. Sticky rules (RULES.md, alwaysApply: true)
-  └── 7. Personality block
 
-Block 1: Project Prompt Footer (project-prompt.md)
-  ├── <workstation>, <repo-rules> (AGENTS.md / CLAUDE.md), <dir-context>, <workspace-tree>
-  └── appendPrompt:
-        ├── Memory backend instructions (Mnemopi)
-        ├── Auto-learn instructions (learn / manage_skill)
-        ├── Connected MCP server & tool-command routing guidance
-        └── APPEND_SYSTEM.md (plain text — YAML frontmatter is NOT parsed here)
+```mermaid
+flowchart TD
+    B0["Block 0: Core Harness Template\n(system-prompt.md or custom-system-prompt.md)"]
+    B0Core["1. System conventions (RFC 2119, XML tags)\n2. Core engineering principles\n3. Internal URI schemes · 4. Tool inventory & bash commands"]
+    B0Env["5. Discovered skills (~/.omp/agent/skills · repo/.omp/skills)\n6. Sticky rules (RULES.md, alwaysApply: true)\n7. Personality block"]
+    B1["Block 1: Project Prompt Footer\n(project-prompt.md)"]
+    B1Ctx["workstation · repo-rules (AGENTS.md / CLAUDE.md)\ndir-context · workspace-tree"]
+    B1App["appendPrompt: Mnemopi · Auto-learn (learn / manage_skill)\nMCP & tool-command routing · APPEND_SYSTEM.md (plain text)"]
+
+    B0 --> B0Core --> B0Env --> B1
+    B1 --> B1Ctx --> B1App
 ```
+
+| Block | Component | Contents |
+| :--- | :--- | :--- |
+| **Block 0** | Core Harness Template (`system-prompt.md`, or `custom-system-prompt.md` if `SYSTEM.md` is set) | 1. System conventions (RFC 2119, XML tags)<br>2. Core engineering principles<br>3. Internal URI schemes (`skill://`, `rule://`, `memory://root`, `agent://`, `help://`, `local://`, `proc://`, `pr://`, `issue://`, `mcp://`)<br>4. Tool inventory & bash tool commands (`<tool> --help`, `help://<tool>/<topic>`)<br>5. Discovered skills (`~/.omp/agent/skills/` and `<repo>/.omp/skills/`)<br>6. Sticky rules (`RULES.md`, `alwaysApply: true`)<br>7. Personality block |
+| **Block 1** | Project Prompt Footer (`project-prompt.md`) | `<workstation>`, `<repo-rules>` (`AGENTS.md` / `CLAUDE.md`), `<dir-context>`, `<workspace-tree>` |
+| **Block 1** | `appendPrompt` (inside `project-prompt.md`) | Memory backend instructions (Mnemopi), auto-learn instructions (`learn` / `manage_skill`), connected MCP server & tool-command routing guidance, and `APPEND_SYSTEM.md` (plain text — YAML frontmatter is **not** parsed here) |
 
 | File | Scope | Effect |
 | :--- | :--- | :--- |
@@ -120,6 +121,7 @@ Since `omp` `19.4.1.r122` (`crates/shell/src/sys/spawn/unix/seccomp.rs`), `bash`
 Both `sandbox-ctl` engines (`systemd` and `bwrap`) **satisfy all requirements out of the box** (`NoNewPrivileges=yes`, `RestrictSUIDSGID=no`, no `SystemCallFilter=`, matching `--proc /proc`, no `ProtectProc=noaccess`/`ProcSubset=pid`).
 
 Avoid introducing the following if tightening `sandbox-ctl` or host sysctls (any of these silently disables kernel tracking and falls back to `PI_TOUCH_SOCK`, which tracks only Python/Node/Bun):
+
 - Adding a `SystemCallFilter=` that blocks `seccomp`, `process_vm_readv`, or `ioctl`.
 - Wrapping `omp` inside an outer `SECCOMP_RET_USER_NOTIF` supervisor.
 - Adding `ProtectProc=noaccess` or `ProcSubset=pid`.
@@ -142,6 +144,7 @@ Verified live on `omp 19.4.3` (`~/.omp/run/daemon/daemon.sock` v3 `agents/room`)
 
 ### Sender Attribution & Anti-Spoofing on Batched Injections
 Even when multiple peers send messages while an agent is busy and all are injected together, the receiving agent can reliably identify who sent each message (verified in `omp` source: `mesh-link.ts`, `irc-bridge.ts`, `irc-incoming.md`):
+
 - **Daemon-stamped PID:** `daemon.sock` stamps `fromPid` from the actual Unix socket connection; `mesh-link.ts` formats each sender as `<fromPid>` or `<fromPid>/<senderId>` (e.g. `2886230/antigravity-bridge`).
 - **Separate per-message envelopes:** `irc-bridge.ts` wraps every incoming message in its own `CustomMessage` (`customType: "irc:incoming"`) rendered as `<irc>Incoming IRC message from agent \`{{from}}\`: ... reply via write (path: "agent://{{from}}")</irc>`.
 - **Tag escaping:** `escapeHarnessTags` escapes any `<irc>` tags inside the payload body so a peer cannot spoof another sender's envelope.
