@@ -23,9 +23,11 @@
 - **`mypai-principal-gateway` (`127.0.0.1:22085`, ~65 MiB RSS, zero new venvs):**
   - Runs as a sandboxed sidecar inside `mypai.service` alongside Pulse (`:31337`).
   - Secrets injected cleanly via host-side `mypai-secrets.service` (`Type=oneshot` → `0600` RAM-only `%t/sandbox-ctl/mypai.env` → `EnvironmentFile=`, never touching disk and never exposing KeePassXC inside the sandbox). Gateway strips `-u GH_TOKEN -u HF_TOKEN`.
-  - KeePassXC entries (zero raw secrets in git):
-    - `general.secrets.PRINCIPAL_GATEWAY_TOKEN`: `kpxc://mypai/principal-gateway.local`
-    - `service.secrets.SIGNAL_OWNER_UUID`: `kpxc://mypai/signal-owner.local`
+  - KeePassXC entries (uniform all-`password` scheme under group `mypai`, user `mypai`; zero raw secrets in git):
+    - `general.secrets.GH_TOKEN`: `kpxc://mypai/mypai@github.com`
+    - `general.secrets.HF_TOKEN`: `kpxc://mypai/mypai@huggingface.co`
+    - `general.secrets.PRINCIPAL_GATEWAY_TOKEN`: `kpxc://mypai/mypai@principal-gateway.localhost`
+    - `service.secrets.SIGNAL_OWNER_UUID`: `kpxc://mypai/mypai@principal-signal-owner.localhost`
   - Signal account (`+436701950714`) auto-discovered from `GET :20889/v1/accounts` (multi-account `signal-cli.service`, no hardcoded phone number).
   - Full 7-level deterministic inbound router (Reactions → Quotes/Questions → Slash commands → Optional bare single-approval with `risk='high'` guard → Whisper `:20090` voice STT → 5 s attachment grace + `~/agent-shared/inbox/signal/` staging → 2.5 s/8 s coalescer + in-flight `👀` `steer`), atomic SQL single-winner approvals (`LISTEN principal_approval_resolved` + 3× async webhook + 10 s TTL reaper), fail-closed Bearer auth.
 - **MCP Spine (3 Arch-Python Stdio Servers, 18 Tools Total — Verified Live):**
