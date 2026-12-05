@@ -56,7 +56,7 @@ Step-by-step execution plan for [docs/mypai-architecture.md](mypai-architecture.
 
 ### Phase 1 Test Battery *(Passing)*
 - **Unit / Contract:** `make all` (`29/29` Python unit tests incl. multi-perspective `test_peers_mcp.py` over real mock Unix socket `daemon.sock` + `omp-rpc` + `agy-acp` + `run_once` + ownership gate, `test_local_media_mcp.py`, `test_claude_shim.py`; `24/24` `OmpHooksBridge` tests incl. parallel tool-call regression for `omp >= 19.4.2`).
-- **Live Integration:** Verified `local-media-mcp` (`list_media_models`, 15 models), `peers-mcp` (`list_peers` live mesh discovery + two-way `daemon.sock` delivery to terminal `lifeos` returning `outcome: "woken"`), and `make bridge-smoke`.
+- **Live Integration:** Verified `local-media-mcp` (`list_media_models`, 15 models), `peers-mcp` (`list_peers` live mesh discovery + 3-part live `antigravity-gui` ↔ terminal `lifeos` protocol: if no `lifeos` terminal is running, ask the user to start one, then verify (1) sync `send_peer(wait_reply=true)` reply, (2) async `send_peer(wait_reply=false)` reply via `read_inbox`, and (3) async instruction for the `lifeos` agent to sleep 5 s and initiate a fresh peer send back to `antigravity-bridge` on its own behalf), and `make bridge-smoke`.
 
 ---
 

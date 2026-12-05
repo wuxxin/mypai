@@ -1,7 +1,7 @@
 # Phase 3 Wrap-Up & Phase 4 Handoff — `Dagu` Workflow Engine (`:22080`), `dagu-mcp`, Unified Tier B Wrappers & Cumulative Regression Suite
 
 **Status of Phase 0:** **COMPLETE & VERIFIED** (`sandbox-ctl` Python + `mypai.yml`, native `sandbox-ctl secret` replacing retired `kpxc-secret`, `mypai-secrets.service` host oneshot KeePassXC loader; `9/9` tests + `make docs` passing).
-**Status of Phase 1:** **COMPLETE & VERIFIED** (`local-media-mcp` 15 models on `:21080` + `peers-mcp` `daemon.sock` live mesh & Pulse health).
+**Status of Phase 1:** **COMPLETE & VERIFIED** (`local-media-mcp` 15 models on `:21080` + `peers-mcp` `daemon.sock` live mesh & Pulse health; 3-part live `antigravity-gui` ↔ terminal `lifeos` sync/async/5 s-delayed peer-initiated send verified).
 **Status of Phase 2:** **COMPLETE & VERIFIED** (`mypai-principal-gateway` `:22085`, PostgreSQL 18 `:5432` `pgvector`+`pgroonga`, Signal SSE/REST, `lifeos-principal-mcp`, bidirectional `OmpHooksBridge` approvals).
 **Status of Phase 3:** **COMPLETE & VERIFIED LIVE** (`dagu` v2.28.1 source-built Arch PKGBUILD, `mypai.service` sidecar on `:22080`, KeePassXC fail-closed Basic Auth, `dagu-mcp` live in both `omp` & `agy`, global `local`/`cloud` queues verified strictly serialized, bidirectional `dagu://` Signal ↔ Web UI `approval:` gates verified live, Signal `/workflow list` verified live on phone; `make all`: `44/44` Python tests + `26/26` `OmpHooksBridge` tests + `make docs` clean).
 
@@ -71,4 +71,4 @@ See [docs/mypai-implementation-plan.md](mypai-implementation-plan.md#phase-4--co
    - Drive `lifeos` (`omp --mode rpc` with `--session-id` / `open_session`, RPC delta-merging `#16139`, `--agent-name` `#21415`), stream replies back to Signal, embed (`:20082`) and persist turns in Postgres.
    - In-flight `👀` + `steer` by default, `/queue` → `follow_up`, `/abort` → `abort`, and 60-min sliding idle timer (or `/close` / `/new`) summarizing + embedding + clean `SessionEnd` shutdown back to `IDLE` (0 MiB `omp` RAM).
 2. **Optional Syncthing Principal Folder Channel:** Watch synced principal inbox/outbox folders (or wire via Dagu `wait.file`).
-3. **Cumulative Regression Gate:** Before signing off Phase 4, re-run Phases 0 → 4 checks (`sandbox-ctl` tests, `local-media-mcp`, `peers-mcp`, `lifeos-principal-mcp`, `dagu-mcp` + `dagu validate`, `make all`, `make docs`).
+3. **Cumulative Regression Gate:** Before signing off Phase 4, re-run Phases 0 → 4 checks (`sandbox-ctl` tests, `local-media-mcp`, `peers-mcp` incl. the 3-part live `antigravity-gui` ↔ terminal `lifeos` sync/async/5 s-delayed peer-initiated send test — asking the user to start a `lifeos` terminal if none is running, `lifeos-principal-mcp`, `dagu-mcp` + `dagu validate`, `make all`, `make docs`).
