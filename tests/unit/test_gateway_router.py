@@ -486,5 +486,34 @@ async def test_priority_6_grace_and_priority_7_coalescer_and_steer(tmp_path: Pat
             )
         )
         assert any("`idle`" in m and "`idle` (idle)" not in m for m in ch.sent)
+
+        # Case F: principal-chat async poll vote auto-continues straight into chat
+        class _FakePolls:
+            async def handle_vote(self, **_kw: Any) -> dict[str, Any]:
+                return {
+                    "id": "PL-AUTO1",
+                    "source": "principal-chat",
+                    "mode": "async",
+                    "status": "answered",
+                    "question": "Next step?",
+                    "selected_options": ["Alpha"],
+                }
+
+        router._polls = cast(Any, _FakePolls())
+        turns_before = len(chat.turns)
+        await router.handle_event(
+            InboundEvent(
+                channel="signal",
+                sender_id=OWNER,
+                envelope_ts=507,
+                event_kind="poll_vote",
+                poll_target_ts=500,
+                poll_option_indexes=[0],
+            )
+        )
+        await asyncio.sleep(0.08)
+        assert len(chat.turns) == turns_before + 1
+        assert "PL-AUTO1" in chat.turns[-1].text
+        assert "Alpha" in chat.turns[-1].text
     finally:
         await router.stop()

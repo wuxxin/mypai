@@ -219,11 +219,27 @@ class InboundRouter:
                     option_indexes=event.poll_option_indexes,
                 )
                 if voted is not None:
-                    await self._channel.send_reaction("✅", event.poll_target_ts)
+                    selected = voted.get("selected_options") or []
                     await self._log_system_event(
-                        f"Principal voted on poll {voted['id']} ({voted['question']}): "
-                        f"{voted.get('selected_options', [])}"
+                        f"Principal voted on poll {voted['id']} ({voted['question']}): {selected}"
                     )
+                    source = str(voted.get("source") or "")
+                    chat_name = str(self._chat.status().get("name") or "principal-chat")
+                    is_chat_poll = source == chat_name or source.startswith(
+                        (f"{chat_name}:", f"{chat_name} ", f"{chat_name}-")
+                    )
+                    if (
+                        is_chat_poll
+                        and voted.get("status") == "answered"
+                        and voted.get("mode") == "async"
+                    ):
+                        choice_str = ", ".join(str(x) for x in selected)
+                        await self._route_chat_text(
+                            event.channel,
+                            f'[Poll vote on {voted["id"]}: "{voted["question"]}"] '
+                            f"Principal selected: {choice_str}",
+                            envelope_ts=event.envelope_ts,
+                        )
             return
 
         # Priority 5: Voice note (audio/*) -> Whisper -> re-enter router
