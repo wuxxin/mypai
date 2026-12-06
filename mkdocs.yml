@@ -1,4 +1,7 @@
 site_name: MyPAI Infrastructure
+site_url: https://wuxxin.github.io/mypai/
+repo_url: https://github.com/wuxxin/mypai
+repo_name: wuxxin/mypai
 
 theme:
   name: material
