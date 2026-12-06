@@ -25,6 +25,7 @@ markdown_extensions:
 nav:
   - Overview: index.md
   - Host Topology & Ports: host-topology.md
+  - Principal Gateway: principal-gateway.md
   - Architecture Diagrams: diagrams.md
   - MyPAI Architecture: mypai-architecture.md
   - Implementation Plan: mypai-implementation-plan.md

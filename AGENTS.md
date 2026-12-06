@@ -43,6 +43,7 @@ Private, local-first **Personal AI Assistant**: **LifeOS** (intent/DA system) + 
 - [`README.md`](README.md) — Setup, daily ops, Pulse, ephemeral mode, agent roster, skills/plugins/commands.
 - [`docs/mypai-architecture.md`](docs/mypai-architecture.md) / [`docs/mypai-implementation-plan.md`](docs/mypai-implementation-plan.md) / [`docs/diagrams.md`](docs/diagrams.md) — Phases 0–5 blueprint, test plan & Mermaid schematics.
 - [`docs/host-topology.md`](docs/host-topology.md) — Ports, data-home, VRAM map, Pulse & `lifeos-workflows-tick`.
+- [`docs/principal-gateway.md`](docs/principal-gateway.md) — `mypai-principal-gateway` (`:22085`), Signal UX, `principal-mcp`, CLI & HTTP API.
 - [`docs/lifeos-omp-architecture.md`](docs/lifeos-omp-architecture.md) — `OmpHooksBridge.ts`, `claude-shim.py`, guards.
 - [`docs/omp-runtime.md`](docs/omp-runtime.md) — `omp` runtime, `eval` bridge, `omp_rpc`, Mnemopi memory.
 - [`docs/todo.md`](docs/todo.md) — Backlog.

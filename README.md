@@ -210,6 +210,7 @@ Build locally with `make docs` (MkDocs Material, `mkdocs.yml`) or browse `docs/`
 - [`docs/mypai-implementation-plan.md`](docs/mypai-implementation-plan.md) — Phased implementation & test-battery plan.
 - [`docs/diagrams.md`](docs/diagrams.md) — Mermaid architecture diagrams (system overview & 5 focused detail views).
 - [`docs/host-topology.md`](docs/host-topology.md) — Host topology, data-home contract, ports, VRAM map, Pulse jobs.
+- [`docs/principal-gateway.md`](docs/principal-gateway.md) — `mypai-principal-gateway` (`:22085`), Signal UX contract, `principal-mcp`, CLI & HTTP API.
 - [`docs/lifeos-omp-architecture.md`](docs/lifeos-omp-architecture.md) — LifeOS-on-OMP architecture, `OmpHooksBridge.ts`, `claude-shim.py`, guards.
 - [`docs/omp-runtime.md`](docs/omp-runtime.md) — `omp` runtime config, `eval` bridge, `omp_rpc` SDK, Mnemopi memory.
 - [`docs/todo.md`](docs/todo.md) — Research backlog.
