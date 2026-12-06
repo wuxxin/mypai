@@ -168,6 +168,7 @@ Step-by-step execution plan for [docs/phase-plan-architecture.md](phase-plan-arc
    - Migrate `mypai` to a clean, reproducible TypeScript + `node_modules` layout (clear package/workspace boundaries, pinned lockfile, deterministic install hook).
 4. **Full Reintegration with Phases 1–4 & Finer `PEERS_ROLE` Split:**
    - Rewire LifeOS & Pulse channels (Vigil, notifications, approvals, scheduled workflows, voice/media) onto `mypai-principal-gateway` (`:22085`), `Dagu` (`:22080`), `local-router` (`:21080`), and `peers-mcp` (`daemon.sock`), removing legacy/redundant glue.
+   - Disable noisy/macOS-only Pulse cron jobs and pagers: disable per-minute `statusline-refresh` and audit/disable macOS-only pagers (`SchedulerWatch.ts`, `CloudPager.ts`).
    - Replace `principal-chat`'s temporary `PEERS_ROLE=admin` with a finer coordinator/role split.
 5. **Syncthing Principal Drop-Folder Watcher (Option A, Deferred from Phase 4):**
    - Watch synced principal drop folders via Linux `inotify` inside `mypai-principal-gateway`, reusing `ChannelAdapter`, `MediaPipeline`, and `principal_inbound_dedup`.
