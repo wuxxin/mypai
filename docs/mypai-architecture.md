@@ -327,7 +327,7 @@ The **Principal Gateway** is the single deterministic I/O router between the pri
 
 ### 6.1 Unified 3-Tier Execution Separation (What Calls What)
 
-All agent invocations across MyPAI follow a strict **3-tier calling separation** so flags, memory isolation, Strata slot hygiene, and visibility/steering rules have a single canonical owner per tier (zero duplicated switches across callers):
+All agent invocations across MyPAI follow a strict **3-tier calling separation** (plus the interactive TUI/GUI baseline) so flags, memory isolation, Strata slot hygiene, MCP recursion prevention, and visibility/steering rules have a single canonical owner per tier (zero duplicated switches across callers):
 
 ```mermaid
 flowchart LR
@@ -341,19 +341,19 @@ flowchart LR
     end
 
     subgraph TierA["Tier A: Stateless Micro-Call"]
-        CS["bin/claude-shim.py\n(omp -p --no-extensions --no-tools, local-only)"]
+        CS["bin/claude-shim.py\n(omp -p --no-extensions --profile=isolated, local-only)"]
     end
 
     subgraph TierB["Tier B: Canonical Ephemeral Wrappers (One-Shot)"]
         EO["bin/ephemeral-omp\n(memory:off, --no-judge/--no-spotlight, local-tools)"]
         EL["bin/ephemeral-lifeos\n(LifeOS prompt, memory:off, OMP_EPHEMERAL=1 silent)"]
-        EA["bin/ephemeral-agy\n(agy --settings mcpServers:{}, AGY_EPHEMERAL=1)"]
+        EA["bin/ephemeral-agy\n(agy --disable-slash-commands, AGY_EPHEMERAL=1)"]
     end
 
     subgraph TierC["Tier C: Steerable Multi-Turn Sessions"]
         OR["omp --mode rpc (joins daemon.sock)"]
         AA["agy acp (mcpServers: [])"]
-        TUI["bin/lifeos / omp / agy (Interactive TUI)"]
+        TUI["bin/lifeos / omp / agy (Interactive TUI/GUI)"]
     end
 
     H --> CS
@@ -365,11 +365,31 @@ flowchart LR
     U --> TUI
 ```
 
-| Tier | Entrypoints & Callers | Context | Isolation & Hygiene | Visibility & Steering |
+#### Caller-Perspective Matrix
+
+| Perspective / Tier | Entrypoints & Callers | Context & Prompting | Exact Flags, Env & Isolation | MCP Spine, Voice & Steering |
 | :--- | :--- | :--- | :--- | :--- |
-| **Tier A — Stateless Micro-Calls** | `bin/claude-shim.py` (called by LifeOS hooks, `Inference.ts`, Pulse judges) | Minimal (`Follow the user prompt.` or caller prompt) | `--no-session --no-extensions` (opt-in `LIFEOS_BRIDGE=1`), `--no-tools` unless requested, **local-only** (`CLOUD_PROVIDERS` blocked), fresh UUID | None needed (stateless seconds-long function call) |
-| **Tier B — Batch / One-Shot Jobs** | `bin/ephemeral-omp`, `bin/ephemeral-lifeos`, `bin/ephemeral-agy` (called by **Dagu** steps, **`peers-mcp:run_once`**, and Pulse jobs) | Coding: `~/.omp/agent` + repo `cwd`<br>LifeOS: `LIFEOS_SYSTEM_PROMPT.md` + `~/agent-private/lifeos` | `--no-session --no-title --no-judge --no-spotlight`, `memory.backend: off`, `--only-mcp=local-tools` / `mcpServers: {}` (zero MCP recursion), `OMP_EPHEMERAL=1` (auto-silences `VoiceCompletion.hook.ts`). Callers **never** duplicate these switches. | **Orchestrator-owned:** Dagu Web UI + `workflow-mcp` (`dagu_read`/`dagu_execute`) + `peers-mcp:list_peers` (`<run_id>/workflow:<dag>:<step>`, `actable: false`) + Signal `/status` & bidirectional `approval:` gates (no `daemon.sock` steering) |
-| **Tier C — Long-Lived Steerable Sessions** | `omp --mode rpc` & `agy acp` (called by **`peers-mcp:spawn_peer`** and **Phase 4 Signal LifeOS Chat**); interactive `bin/lifeos` / `omp` / `agy` | Full harness or persistent LifeOS session (Phase 4 fires `SessionEnd` into `USER/MEMORY` on idle close) | `spawn_peer` sets `--no-judge --no-spotlight --only-mcp=local-tools` (`omp-rpc`) and `mcpServers: []` (`agy-acp`); interactive `lifeos` speaks by default (`OMP_VOICE=0` opts out) | **Mesh-visible & mid-turn steerable:** `omp --mode rpc` and interactive `omp`/`lifeos` join `daemon.sock` (`list_peers`, `send_peer`, `steer`, `follow_up`, `abort`) |
+| **Interactive TUI / GUI** | `omp`, `bin/lifeos`, `antigravity` / `agy` (user terminal & IDE) | Persistent session, repo/LifeOS `cwd`, Mnemopi active on `omp` (disabled on `lifeos` via `lifeos-config.yml` / LifeOS `USER/MEMORY`) | Normal config (`~/.omp/agent` or `~/.gemini`); `bin/lifeos` passes `--cwd "$LIFEOS_CWD" --append-system-prompt <(cat LIFEOS_SYSTEM_PROMPT.md LIFEOS_OMP_APPEND_SYSTEM.md)` | Full MCP spine (`local-tools`, `peers-mcp --role=resident\|peer`, `principal-mcp`, `workflow-mcp`); `OmpHooksBridge.ts` & voice active on `lifeos` (`OMP_VOICE=0` opts out); `omp`/`lifeos` join `daemon.sock` |
+| **Tier A — Single-Shot Shim** | `bin/claude-shim.py` (`claude`), called by LifeOS Pulse / judges / hooks (`Inference.ts`) | Minimal (`Follow the user prompt.` or caller `--system-prompt` / `--append-system-prompt`), `--input-format` / `--output-format` (`json\|text\|stream-json`, inline base64 images) | `omp -p --no-session --no-skills --no-rules --no-title --no-judge --no-spotlight --only-mcp=local-tools --no-extensions --no-context-files --profile=isolated --mode=json`; `OMP_EPHEMERAL=1`; fresh `OMP_SESSION_ID` UUID; **local-only** (`CLOUD_PROVIDERS` blocked); default `--no-tools` unless requested; opt-in non-inheriting `-e OmpHooksBridge.ts` via `LIFEOS_BRIDGE=1` (stripped from child env) | `local-tools` only when tools enabled (`--no-tools` disables all MCPs; when `LIFEOS_BRIDGE=1` with no tools, shim swaps `--no-tools` for `--tools=`); silenced automatically via `OMP_EPHEMERAL=1`; stateless (no `daemon.sock`) |
+| **Tier B — Ephemeral Full-Agent (`ephemeral-omp`)** | `bin/ephemeral-omp`, called by **Dagu** steps & **`peers-mcp:run_once`** | Coding: `~/.omp/agent` + caller `--cwd` | Copies `config.yml` into temp `PI_CODING_AGENT_DIR` with `memory.backend: off`; `HISTFILE=/dev/null`; `OMP_EPHEMERAL=1`; runs `omp --no-session --no-title --no-judge --no-spotlight --only-mcp=local-tools` | `local-tools` only (zero MCP recursion); voice silenced by `OMP_EPHEMERAL=1`; orchestrator-owned visibility (`peers-mcp:list_peers` `<run_id>/workflow:<dag>:<step>`, `actable: false`, Dagu Web UI, no `daemon.sock` steering) |
+| **Tier B — Ephemeral Full-Agent (`ephemeral-lifeos`)** | `bin/ephemeral-lifeos`, called by **Dagu** steps & Pulse jobs | LifeOS: `LIFEOS_SYSTEM_PROMPT.md` + `LIFEOS_OMP_APPEND_SYSTEM.md` + `--cwd "$LIFEOS_CWD"` (`~/agent-private/lifeos`) | Copies `config.yml` into temp `PI_CODING_AGENT_DIR` with `memory.backend: off`; `HISTFILE=/dev/null`; `OMP_EPHEMERAL=1`; runs `omp --no-session --no-title --no-judge --no-spotlight --only-mcp=local-tools --cwd "$LIFEOS_CWD" --append-system-prompt ...` | Same as `ephemeral-omp` (`local-tools` only, `OmpHooksBridge.ts` voice silenced automatically by `OMP_EPHEMERAL=1`) |
+| **Tier B — Ephemeral Full-Agent (`ephemeral-agy`)** | `bin/ephemeral-agy`, called by **Dagu** cloud steps & **`peers-mcp:run_once`** | Cloud coding / review in target `working_dir` | `AGY_EPHEMERAL=1`, `HISTFILE=/dev/null`, `agy --disable-slash-commands`. Dagu passes `--output-format stream-json --dangerously-skip-permissions --print-timeout 5m -p "${prompt}"` (only after an explicit `approval:` gate); `peers-mcp:run_once` passes `--output-format stream-json [-m <model>] -p <prompt>` | `local-tools` stays available while `AGY_EPHEMERAL=1` makes `bin/{workflow-mcp,peers-mcp,principal-mcp}` fail fast (`exit 1`); orchestrator-owned visibility (Dagu Web UI / `peers-mcp:list_peers`) |
+| **Tier C — Persistent Steerable Workers** | `peers-mcp:spawn_peer` (`omp-rpc` & `agy-acp`) and Phase 4 Signal LifeOS Chat (`omp --mode rpc`) | `omp-rpc`: `~/.omp/agent` + `cwd` (Phase 4 LifeOS Chat loads LifeOS prompt + Postgres RRF recall and fires `SessionEnd` on idle close); `agy-acp`: ACP `session/new` in `cwd` | `omp-rpc`: `omp --mode rpc --no-session --no-title --no-judge --no-spotlight --only-mcp=local-tools --session-id=<uuid> --cwd <cwd>`; `agy-acp`: `agy acp` with ACP `session/new` `{"cwd": ..., "mcpServers": []}` | Governed by caller's `peers-mcp --role=peer\|resident\|admin` (`--scope=sanitized\|local`); `omp-rpc` joins `daemon.sock` (`list_peers`, `send_peer`, `steer`, `follow_up`, `abort`); `agy-acp` steered via JSON-RPC 2.0 `session/prompt` / `session/cancel` |
+
+#### Hard-Won Invariants & Gotchas (Verified Live)
+
+- **No MCP recursion (and the `--only-mcp=` trap):**
+
+  `omp` workers pin `--only-mcp=local-tools` so they keep local media/embed tools without spawning recursive `peers-mcp`/`workflow-mcp`/`principal-mcp` delegations. Note that passing an empty `--only-mcp=` resolves to `[]`, which **disables the allow-list and loads all MCP servers** (`cfgMcpAllowedServers`); to disable all MCPs completely on `omp`, pass `--no-tools`. On `agy`, `--settings` rejects `mcpServers`, so `bin/ephemeral-agy` exports `AGY_EPHEMERAL=1`, causing `bin/workflow-mcp`, `bin/peers-mcp`, and `bin/principal-mcp` to exit `1` immediately — preventing 90 s MCP connect hangs and cross-harness recursion while keeping `local-tools` usable.
+- **Slash commands, voice silence, and non-inheriting bridges:**
+
+  `bin/ephemeral-agy` passes `--disable-slash-commands` so prompts with `/...` tokens do not trigger slash/skill expansion in headless runs. On `omp`, `OMP_EPHEMERAL=1` makes `OmpHooksBridge.ts` automatically silence `VoiceCompletion.hook.ts` even when `OMP_VOICE` is unset. In `bin/claude-shim.py`, `LIFEOS_BRIDGE=1` injects `-e OmpHooksBridge.ts` (and swaps `--no-tools` for `--tools=`, because `omp` ignores `-e` under `--no-tools`), then **strips `LIFEOS_BRIDGE*` from the child environment** so nested `Inference.ts` calls never self-amplify into recursive hook storms.
+- **Flag ordering (`agy -p`):**
+
+  `agy -p` consumes the immediately following token as the prompt string. Callers (Dagu, `peers-mcp:run_once`) **must** place all options (`--output-format stream-json`, `--mode`, `--dangerously-skip-permissions`, `--print-timeout 5m`, `--model`) *before* `-p "${prompt}"`.
+- **Sandbox auth boundary (`agy` inside `mypai.service`):**
+
+  `agy` stores its JSON OAuth token in GNOME Keyring over D-Bus (`org.freedesktop.secrets`), with a `composite_token_storage.go` file-based fallback when logged in without D-Bus. `mypai.service` intentionally remains `dbus: false`; headless cloud `agy` auth under `mypai.service` will be finalized in Phase 5 alongside the service-split and `isolated_helper` design (see [`docs/todo.md`](todo.md)).
 
 ---
 
