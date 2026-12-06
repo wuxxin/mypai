@@ -68,9 +68,9 @@
 
    Passing an empty `--only-mcp=` resolves to `[]`, which **disables the allow-list and loads all MCP servers**. Always pass `--only-mcp=local-tools` (or `--no-tools` to disable all MCPs).
 
-6. **Signal Mobile "Weiterlesen" (~2,000 chars) & `||spoiler||` folding:**
+6. **Signal "Weiterlesen" (≈750–800 chars), URL clickability, badges, & `||spoiler||` folding:**
 
-   Keep outbound 3,500-char chunking intact, place a concise executive abstract at the top of notifications (above Signal Mobile's ~2,000-char "Weiterlesen" fold), and wrap verbose logs/diffs/details in Signal `||spoiler||` blocks via `--spoiler` or `<details>` → `||...||`.
+   Keep outbound 3,500-char chunking intact, place a concise executive abstract at the top (above Signal's observed ≈750–800-char / ~18-line "Weiterlesen" fold), and wrap verbose logs/diffs/details in Signal `||spoiler||` blocks via `--spoiler` or `<details>` → `||...||`. Prefer `http://127.0.0.1:<port>/...` over `localhost` so links are clickable on both Signal Desktop and Signal Mobile (Mobile linkifies all tested URLs including `localhost`; Desktop skips `localhost`; Signal intentionally disallows hidden hyperlink labels). Internal gateway messages use styled Markdown, compact `AP-75<emoji>` badges (`💎` LifeOS / `◆ → 💎`, `🏠` `omp`, `☁️` `agy`, `⚡` workflow), queue-grouped `/workflow list`, clickable Dagu run links, and `/approve <number>` shorthand.
 
 ---
 

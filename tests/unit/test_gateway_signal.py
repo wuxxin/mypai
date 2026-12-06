@@ -124,8 +124,8 @@ def test_parse_envelope_reaction_and_quote() -> None:
 def test_chunk_message_preserves_code_fences() -> None:
     short = "hello world"
     assert chunk_message(short, 3500) == [short]
-    assert sanitize_signal_text("◆\n\nHello") == "🔹\n\nHello"
-    assert sanitize_signal_text("  ◆ Hello") == "  🔹 Hello"
+    assert sanitize_signal_text("◆\n\nHello") == "💎\n\nHello"
+    assert sanitize_signal_text("  ◆ Hello") == "  💎 Hello"
     assert sanitize_signal_text("Hello ◆ mid-text") == "Hello ◆ mid-text"
 
     long_code = "Intro\n\n```python\n" + ("print('hello world')\n" * 250) + "```\n\nOutro"

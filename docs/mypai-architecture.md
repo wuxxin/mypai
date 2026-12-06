@@ -275,7 +275,7 @@ The **Principal Gateway** is the single deterministic I/O router between the pri
 - **Shared Attachment Mount (`signal-cli` ↔ `mypai-principal-gateway` ↔ `mypai`):**
   - Because `signal-cli` / `signal-cli-rest-api` run in their own sandbox (`~/.local/sandbox/signal-cli`), configure an explicit shared bind mount (e.g., `~/agent-shared/inbox/signal`) readable by `mypai-principal-gateway` and `mypai` (`omp`/`agy`), and consider migrating `signal-ctl` and `syncthing` into standard `sandbox-ctl` YAML configs (or `isolated_helper`) so shared mounts are declared uniformly.
 - **Inbound (`:20888` SSE):** Single persistent connection to `GET http://127.0.0.1:20888/api/v1/events`, jittered exponential reconnect (`1s → 30s`), deduplicated in Postgres on `(channel, sender_id, envelope_ts, event_kind)`.
-- **Outbound (`:20889` Go REST):** Serialized queue (`concurrency = 1`, 250 ms pacing), auto-chunking > 3,500 chars on paragraph/code-fence boundaries (`[1/2]`), `Idempotency-Key` dedup (10 min), 3× retry (`1s, 3s, 9s`). Because Signal Mobile collapses messages past ~2,000 chars behind a "Weiterlesen" fold, notifications keep a short executive abstract up top and move verbose details into `||spoiler||` (`--spoiler` / `<details>` → `||...||`).
+- **Outbound (`:20889` Go REST):** Serialized queue (`concurrency = 1`, 250 ms pacing), auto-chunking > 3,500 chars on paragraph/code-fence boundaries (`[1/2]`), `Idempotency-Key` dedup (10 min), 3× retry (`1s, 3s, 9s`). Signal collapses long messages behind a "Weiterlesen" fold at ≈750–800 chars (~18 lines on Desktop/Mobile), does not support hidden hyperlink labels (`[label](url)` renders as `label (url)`), and only linkifies `http://127.0.0.1:<port>/...` (not `http://localhost:<port>/...`) on Signal Desktop (all 8 tested URL forms are clickable on Signal Mobile). Notifications therefore prefer `127.0.0.1:<port>`, put compact lockscreen-friendly badges first (`🟡 **AP-75⚡**`, `🔴 **AP-76🏠**`, `🟢 **AP-78☁️**`, `💎` LifeOS `◆ → 💎`, `/approve <number>` shorthand), and tuck verbose details into `||spoiler||` (`--spoiler` / `<details>` → `||...||`).
 
 ### 5.2 Inbound Event Priority Ladder (Deterministic, 0 LLM in Steps 1–5)
 
@@ -391,9 +391,9 @@ flowchart LR
 - **Dagu REST `status` filter is numeric (`status=1` for running):**
 
   Passing `status=running` to `/api/v1/dag-runs` returns HTTP `400`. Both `peers-mcp` (`list_peers`) and `src/mypai/gateway/workflow.py` query `/api/v1/dag-runs?status=1`.
-- **Signal Mobile "Weiterlesen" (~2,000 chars) & `||spoiler||` folding:**
+- **Signal "Weiterlesen" (≈750–800 chars), URLs, & `||spoiler||` folding:**
 
-  Keep outbound 3,500-char chunking while placing a short executive abstract at the top (above Signal Mobile's ~2,000-char "Weiterlesen" fold) and verbose details in `||spoiler||` (`--spoiler` or `<details>` → `||...||`).
+  Keep outbound 3,500-char chunking while placing a short executive abstract above the ≈750–800-char (~18-line) "Weiterlesen" fold and verbose details in `||spoiler||` (`--spoiler` or `<details>` → `||...||`). Prefer `http://127.0.0.1:<port>/...` over `localhost` so links are clickable on both Signal Desktop and Signal Mobile (Mobile linkifies both; Desktop skips `localhost`; Signal intentionally disallows hidden hyperlink labels). Gateway badges use `AP-75<emoji>` (`💎` LifeOS, `🏠` `omp`, `☁️` `agy`, `⚡` workflow) with `/approve <number>` shorthand.
 - **Sandbox auth boundary (`agy` inside `mypai.service`):**
 
   `agy` stores its JSON OAuth token in GNOME Keyring over D-Bus (`org.freedesktop.secrets`), with a `composite_token_storage.go` file-based fallback when logged in without D-Bus. `mypai.service` intentionally remains `dbus: false`; clean headless `agy` credential/keyring handling will be finalized in Phase 5 alongside the service-split and `isolated_helper` design (see [`docs/todo.md`](todo.md)).

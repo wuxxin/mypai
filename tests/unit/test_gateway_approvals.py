@@ -176,7 +176,7 @@ async def test_wait_mode_unblocks_via_listen_and_reaper_expires(live_db: Gateway
         )
         expired = await svc.reap_expired()
         assert any(item["id"] == ap2["id"] for item in expired)
-        assert any(f"⏱️ Expired [{ap2['id']}]" in m["text"] for m in ch.sent)
+        assert any(f"⏱️ **{ap2['id']}** expired" in m["text"] for m in ch.sent)
     finally:
         await svc.stop()
 

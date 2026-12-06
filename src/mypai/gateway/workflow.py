@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import shlex
 from typing import Any
@@ -69,38 +70,79 @@ class DaguWorkflowTrigger:
         if self._owns_client:
             await self._client.aclose()
 
+    async def _fetch_dag_queue(self, name: str) -> str:
+        try:
+            resp = await self._client.get(f"/api/v1/dags/{quote(name, safe='')}")
+            if resp.status_code == 200:
+                detail = resp.json()
+                dag_obj = detail.get("dag") if isinstance(detail, dict) else None
+                if isinstance(dag_obj, dict) and dag_obj.get("queue"):
+                    return str(dag_obj["queue"]).strip()
+        except Exception:
+            pass
+        return "default"
+
     async def list_workflows(self) -> str:
-        """List available Dagu DAG definitions formatted for Signal."""
+        """List available Dagu DAG definitions grouped by queue, formatted for Signal styled mode."""
         try:
             resp = await self._client.get("/api/v1/dags", params={"perPage": 50})
             resp.raise_for_status()
             data = resp.json()
         except httpx.HTTPError as exc:
             log.warning("Dagu list_workflows failed: %s", exc)
-            return f"⚠️ Dagu ({self._base}) is unreachable or returned an error: {exc}"
+            return f"⚠️ **Dagu unreachable** · {self._base}: {exc}"
 
         dags = data.get("dags") if isinstance(data, dict) else None
         if not isinstance(dags, list) or not dags:
-            return "⚙️ No workflows found in Dagu."
+            return "⚡ **Workflows** · none found"
 
-        lines = [f"⚙️ Available workflows ({len(dags)}):"]
-        for item in dags[:20]:
+        parsed: list[dict[str, str]] = []
+        missing_queue_idxs: list[int] = []
+        for item in dags[:25]:
             if not isinstance(item, dict):
                 continue
             file_name = str(item.get("fileName") or "")
             dag_meta = item.get("dag") if isinstance(item.get("dag"), dict) else {}
             name = str(dag_meta.get("name") or file_name)
             desc = str(dag_meta.get("description") or "").strip()
+            queue = str(dag_meta.get("queue") or "").strip()
             latest = item.get("latestDAGRun")
             status_str = ""
             if isinstance(latest, dict) and latest.get("statusLabel"):
                 status_str = f" [{latest['statusLabel']}]"
             if item.get("suspended"):
                 status_str += " (suspended)"
-            suffix = f" — {desc[:70]}" if desc else ""
-            lines.append(f"  • {name}{status_str}{suffix}")
-        lines.append("Run with: /workflow <name> [KEY=VAL ...]")
-        return "\n".join(lines)
+            if not queue:
+                missing_queue_idxs.append(len(parsed))
+            parsed.append({"name": name, "desc": desc, "queue": queue, "status": status_str})
+
+        if missing_queue_idxs:
+            queues = await asyncio.gather(
+                *(self._fetch_dag_queue(parsed[i]["name"]) for i in missing_queue_idxs)
+            )
+            for idx, q in zip(missing_queue_idxs, queues, strict=True):
+                parsed[idx]["queue"] = q
+
+        grouped: dict[str, list[dict[str, str]]] = {}
+        for entry in parsed:
+            grouped.setdefault(entry["queue"] or "default", []).append(entry)
+
+        ordered_queues = sorted(
+            grouped.keys(),
+            key=lambda q: (0 if q == "local" else 1 if q == "cloud" else 2, q),
+        )
+        breakdown = ", ".join(f"{len(grouped[q])} {q}" for q in ordered_queues)
+        sections = [f"⚡ **Workflows** · {len(parsed)} ({breakdown})"]
+
+        for q in ordered_queues:
+            q_lines = [f"**{q}**"]
+            for entry in grouped[q]:
+                suffix = f" — {entry['desc'][:65]}" if entry["desc"] else ""
+                q_lines.append(f"• `{entry['name']}`{entry['status']}{suffix}")
+            sections.append("\n".join(q_lines))
+
+        sections.append(f"*Run `/workflow <name>` · {self._base}/*")
+        return "\n\n".join(sections)
 
     async def trigger(
         self,
@@ -122,20 +164,18 @@ class DaguWorkflowTrigger:
         try:
             resp = await self._client.post(f"/api/v1/dags/{encoded}/enqueue", json=body)
             if resp.status_code == 404:
-                return f"❌ Workflow '{clean_name}' not found in Dagu. Use /workflow list."
+                return f"⛔ **Not found** · workflow `{clean_name}` (use `/workflow list`)"
             resp.raise_for_status()
             payload = resp.json()
         except httpx.HTTPError as exc:
             log.warning("Dagu trigger '%s' failed: %s", clean_name, exc)
-            return f"⚠️ Failed to trigger workflow '{clean_name}': {exc}"
+            return f"⚠️ **Trigger failed** · `{clean_name}`: {exc}"
 
         run_id = str(payload.get("dagRunId") or "unknown")
-        param_note = f"\nParams: {param_str}" if param_str else ""
-        return (
-            f"🚀 Enqueued workflow '{clean_name}'\n"
-            f"Run ID: {run_id}{param_note}\n"
-            f"UI: {self._base}/dag-runs/{encoded}/{quote(run_id, safe='')}"
-        )
+        short_id = run_id[:8]
+        run_url = f"{self._base}/dag-runs/{encoded}/{quote(run_id, safe='')}"
+        param_note = f"\n• **Params:** `{param_str}`" if param_str else ""
+        return f"⚡ **Started** `{clean_name}` · `{short_id}` ({run_url}){param_note}"
 
     async def active_runs(self) -> list[dict[str, Any]]:
         """Return currently running, waiting, or queued DAG runs for /status."""

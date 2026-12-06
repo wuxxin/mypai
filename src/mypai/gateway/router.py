@@ -8,7 +8,12 @@ import re
 from datetime import datetime, timezone
 from typing import Any
 
-from mypai.gateway.approvals import ApprovalService
+from mypai.gateway.approvals import (
+    ApprovalService,
+    dagu_run_url,
+    format_approval_badge,
+    format_approval_outcome,
+)
 from mypai.gateway.backends import ChatController, ChatTurnInput, WorkflowTrigger
 from mypai.gateway.channels.base import ChannelAdapter, InboundAttachment, InboundEvent
 from mypai.gateway.config import GatewayConfig
@@ -157,9 +162,11 @@ class InboundRouter:
                         note=note,
                     )
                     if resolved is not None:
-                        icon = "✅" if decision == "approved" else "❌"
                         await self._channel.send_message(
-                            f"{icon} [{resolved['id']}] {decision}: {resolved['title']}"
+                            format_approval_outcome(
+                                resolved, decision, dagu_base_url=self._cfg.dagu_base_url
+                            ),
+                            text_mode="styled",
                         )
                     return
                 # Question on a pending approval -> keep pending, route to chat with context
@@ -220,9 +227,9 @@ class InboundRouter:
             resolved_by="signal:reaction",
         )
         if resolved is not None:
-            icon = "✅" if decision == "approved" else "❌"
             await self._channel.send_message(
-                f"{icon} [{resolved['id']}] {decision}: {resolved['title']}"
+                format_approval_outcome(resolved, decision, dagu_base_url=self._cfg.dagu_base_url),
+                text_mode="styled",
             )
 
     async def _handle_slash_command(
@@ -237,23 +244,40 @@ class InboundRouter:
 
         if cmd in ("/approve", "/deny"):
             if not arg1:
-                await self._channel.send_message(f"Usage: {cmd} <AP-ID> [note]")
+                await self._channel.send_message(
+                    f"⚠️ **Usage** · `{cmd} <number|AP-ID> [note]`",
+                    text_mode="styled",
+                )
                 return
+            ap_id = f"AP-{arg1}" if arg1.isdigit() else arg1.upper()
             decision = "approved" if cmd == "/approve" else "denied"
             resolved = await self._approvals.resolve_approval(
-                arg1.upper(),
+                ap_id,
                 decision=decision,
                 resolved_by="signal:cmd",
                 note=rest or None,
             )
             if resolved is None:
-                await self._channel.send_message(
-                    f"⚠️ [{arg1.upper()}] is not pending or has expired."
+                existing = (
+                    await self._approvals.get_approval(ap_id)
+                    if hasattr(self._approvals, "get_approval")
+                    else None
                 )
+                if existing is not None:
+                    badge = format_approval_badge(existing)
+                    msg = f"⚠️ **Not pending** · `{badge}` ({existing.get('status', 'closed')})"
+                    run_url = dagu_run_url(existing.get("callback_url"), self._cfg.dagu_base_url)
+                    if run_url:
+                        msg = f"{msg}\n{run_url}"
+                else:
+                    msg = f"⚠️ **Not pending** · `{ap_id}` is not pending or has expired."
+                await self._channel.send_message(msg, text_mode="styled")
             else:
-                icon = "✅" if decision == "approved" else "❌"
                 await self._channel.send_message(
-                    f"{icon} [{resolved['id']}] {decision}: {resolved['title']}"
+                    format_approval_outcome(
+                        resolved, decision, dagu_base_url=self._cfg.dagu_base_url
+                    ),
+                    text_mode="styled",
                 )
             return
 
@@ -261,16 +285,20 @@ class InboundRouter:
             pending = await self._approvals.list_active_pending()
             chat_st = self._chat.status()
             active_wf = await self._workflows.active_runs()
-            lines = [
-                f"📊 Gateway OK | Chat: {chat_st.get('state', 'IDLE')}",
-                f"Pending approvals: {len(pending)}",
+            state_str = str(chat_st.get("state", "IDLE")).lower()
+            sections = [f"⚙️ **Status** · Chat {state_str} · {len(pending)} pending"]
+            bullets = [
+                f"• **Chat:** `{state_str}` ({chat_st.get('phase', 'ready')})",
+                f"• **Pending:** {len(pending)}",
             ]
             for ap in pending[:5]:
-                lines.append(f"  - [{ap['id']}] ({ap['risk']}) {ap['title']}")
-            lines.append(f"Active workflows: {len(active_wf)}")
+                bullets.append(f"  • `{format_approval_badge(ap)}` {ap['title']}")
+            bullets.append(f"• **Active workflows:** {len(active_wf)}")
             for run in active_wf[:5]:
-                lines.append(f"  - {run['name']} ({run['status']}) [{run['dagRunId'][:12]}]")
-            await self._channel.send_message("\n".join(lines))
+                bullets.append(f"  • `{run['name']}` ({run['status']}) `{run['dagRunId'][:8]}`")
+            bullets.append(f"• **Dagu UI:** {self._cfg.dagu_base_url.rstrip('/')}/")
+            sections.append("\n".join(bullets))
+            await self._channel.send_message("\n\n".join(sections), text_mode="styled")
             return
 
         if cmd in ("/workflow", "/run"):
@@ -278,38 +306,48 @@ class InboundRouter:
                 reply = await self._workflows.list_workflows()
             else:
                 reply = await self._workflows.trigger(arg1, rest, attachments=attachments or None)
-            await self._channel.send_message(reply)
+            await self._channel.send_message(reply, text_mode="styled")
             return
 
         if cmd in ("/abort", "/stop"):
             aborted = await self._chat.abort()
             msg = (
-                "🛑 Aborted active LifeOS turn." if aborted else "ℹ️ No active LifeOS turn to abort."
+                "🛑 **Aborted** active LifeOS turn."
+                if aborted
+                else "ℹ️ **Idle** · no active LifeOS turn to abort."
             )
-            await self._channel.send_message(msg)
+            await self._channel.send_message(msg, text_mode="styled")
             return
 
         if cmd == "/close":
             res = await self._chat.close_session(reason="slash-close")
             msg = (
-                "💤 LifeOS session closed." if res.get("closed") else "ℹ️ No active LifeOS session."
+                "💤 **Closed** LifeOS session."
+                if res.get("closed")
+                else "ℹ️ **Idle** · no active LifeOS session."
             )
-            await self._channel.send_message(msg)
+            await self._channel.send_message(msg, text_mode="styled")
             return
 
         if cmd == "/new":
             await self._chat.reset_session()
-            await self._channel.send_message("✨ Ready for a fresh LifeOS session.")
+            await self._channel.send_message(
+                "💎 **Ready** for a fresh LifeOS session.", text_mode="styled"
+            )
             return
 
         if cmd == "/queue":
             queued_text = text[len(parts[0]) :].strip()
             if not queued_text and not attachments:
-                await self._channel.send_message("Usage: /queue <message>")
+                await self._channel.send_message(
+                    "⚠️ **Usage** · `/queue <message>`", text_mode="styled"
+                )
                 return
             if self._chat.is_active:
                 await self._chat.follow_up(queued_text, attachments or None)
-                await self._channel.send_message("📥 Queued follow-up message.")
+                await self._channel.send_message(
+                    "📥 **Queued** follow-up message.", text_mode="styled"
+                )
             else:
                 await self._route_chat_text(
                     self._channel.name,
@@ -319,7 +357,8 @@ class InboundRouter:
             return
 
         await self._channel.send_message(
-            f"❓ Unknown command '{cmd}'. Supported: /approve, /deny, /status, /workflow, /abort, /close, /new, /queue."
+            f"⚠️ **Unknown command** `{cmd}` · try `/approve`, `/deny`, `/status`, `/workflow`, `/abort`, `/close`, `/new`, `/queue`.",
+            text_mode="styled",
         )
 
     async def _try_bare_approval(self, bare_word: str) -> bool:
@@ -357,9 +396,9 @@ class InboundRouter:
             resolved_by="signal:bare",
         )
         if resolved is not None:
-            icon = "✅" if decision == "approved" else "❌"
             await self._channel.send_message(
-                f"{icon} [{resolved['id']}] {decision}: {resolved['title']}"
+                format_approval_outcome(resolved, decision, dagu_base_url=self._cfg.dagu_base_url),
+                text_mode="styled",
             )
         return True
 

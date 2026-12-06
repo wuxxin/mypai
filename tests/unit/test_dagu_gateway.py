@@ -124,9 +124,9 @@ async def test_dagu_list_trigger_status_and_resolve_step() -> None:
 
     try:
         listed = await dagu.list_workflows()
-        assert "Available workflows (2)" in listed
-        assert "hybrid-coding [succeeded]" in listed
-        assert "daily-digest (suspended)" in listed
+        assert "⚡ **Workflows** · 2" in listed
+        assert "`hybrid-coding` [succeeded]" in listed
+        assert "`daily-digest` (suspended)" in listed
 
         att = StagedAttachment(
             id=1,
@@ -142,7 +142,7 @@ async def test_dagu_list_trigger_status_and_resolve_step() -> None:
         assert "MODE=summary" in triggered
 
         not_found = await dagu.trigger("missing")
-        assert "not found" in not_found
+        assert "Not found" in not_found
 
         active = await dagu.active_runs()
         assert len(active) == 2

@@ -6,6 +6,7 @@ import asyncio
 import logging
 from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -13,6 +14,7 @@ from mypai.gateway.backends import WorkflowTrigger
 from mypai.gateway.channels.base import ChannelAdapter
 from mypai.gateway.config import GatewayConfig
 from mypai.gateway.db import GatewayDatabase
+from mypai.gateway.formatting import format_markdown_for_signal
 from mypai.gateway.workflow import parse_dagu_callback_url
 
 log = logging.getLogger(__name__)
@@ -29,21 +31,88 @@ def _row_to_dict(row: Any) -> dict[str, Any]:
     return out
 
 
-def format_approval_message(approval: dict[str, Any]) -> str:
-    """Format a clear Signal prompt for a pending approval."""
-    risk_badge = "🔴 HIGH RISK" if approval["risk"] == "high" else "🟡 Approval"
-    lines = [
-        f"{risk_badge} [{approval['id']}]: {approval['title']}",
-        "",
-        approval["summary"],
-        "",
-        f"Source: {approval['source']}",
-    ]
-    if approval["risk"] == "high":
-        lines.append("Reply with 👍/👎 reaction, swipe-reply yes/no, or /approve " + approval["id"])
+def source_badge_emoji(source: str) -> str:
+    """Map an approval source tag to its compact Signal type emoji."""
+    lower = source.strip().lower()
+    if lower.startswith(("dagu", "workflow")):
+        return "⚡"
+    if lower.startswith("lifeos"):
+        return "💎"
+    if lower.startswith(("agy", "antigravity")):
+        return "☁️"
+    if lower.startswith(("omp", "claude-shim", "pulse")):
+        return "🏠"
+    return ""
+
+
+def format_approval_badge(approval: dict[str, Any]) -> str:
+    """Format an approval ID badge as ``AP-75⚡`` (keeping AP-75 unbroken)."""
+    emoji = source_badge_emoji(str(approval.get("source") or ""))
+    return f"{approval['id']}{emoji}"
+
+
+def dagu_run_url(
+    callback_url: str | None, dagu_base_url: str = "http://127.0.0.1:22080"
+) -> str | None:
+    """Build a clickable Dagu Web UI run URL when callback_url is a dagu:// target."""
+    if not callback_url:
+        return None
+    parsed = parse_dagu_callback_url(callback_url)
+    if parsed is None:
+        return None
+    dag_name, run_id, _step = parsed
+    return (
+        f"{dagu_base_url.rstrip('/')}/dag-runs/{quote(dag_name, safe='')}/{quote(run_id, safe='')}"
+    )
+
+
+def format_approval_message(
+    approval: dict[str, Any],
+    *,
+    dagu_base_url: str = "http://127.0.0.1:22080",
+) -> str:
+    """Format a compact, Signal-styled prompt for a pending approval."""
+    is_high = approval["risk"] == "high"
+    dot = "🔴" if is_high else "🟡"
+    badge = format_approval_badge(approval)
+    title_prefix = "High risk: " if is_high else ""
+    header = f"{dot} **{badge}** {title_prefix}{approval['title']}"
+
+    body = format_markdown_for_signal(str(approval["summary"]))
+    meta_lines = [f"• **Source:** `{approval['source']}`"]
+    run_url = dagu_run_url(approval.get("callback_url"), dagu_base_url)
+    if run_url:
+        meta_lines.append(f"• **Run:** {run_url}")
+
+    num_hint = str(approval["id"]).removeprefix("AP-")
+    if is_high:
+        footer = f"*React 👍/👎, swipe-reply yes/no, or `/approve {num_hint}`*"
     else:
-        lines.append("React 👍/👎, swipe-reply yes/no, or reply /approve " + approval["id"])
-    return "\n".join(lines)
+        footer = f"*React 👍/👎, swipe-reply, or `/approve {num_hint}`*"
+
+    return "\n\n".join([header, body, "\n".join(meta_lines), footer])
+
+
+def format_approval_outcome(
+    approval: dict[str, Any],
+    decision: str,
+    *,
+    dagu_base_url: str = "http://127.0.0.1:22080",
+) -> str:
+    """Format a compact 1-line outcome notice (approved/denied/expired/cancelled)."""
+    icon_map = {
+        "approved": "🟢",
+        "denied": "⛔",
+        "expired": "⏱️",
+        "cancelled": "⛔",
+    }
+    icon = icon_map.get(decision, "ℹ️")
+    badge = format_approval_badge(approval)
+    line = f"{icon} **{badge}** {decision} · {approval['title']}"
+    run_url = dagu_run_url(approval.get("callback_url"), dagu_base_url)
+    if run_url:
+        return f"{line}\n{run_url}"
+    return line
 
 
 class ApprovalService:
@@ -146,8 +215,9 @@ class ApprovalService:
 
         try:
             send_res = await self._channel.send_message(
-                format_approval_message(approval),
+                format_approval_message(approval, dagu_base_url=self._cfg.dagu_base_url),
                 idempotency_key=f"approval:{approval_id}",
+                text_mode="styled",
             )
             if send_res.sent_ts is not None:
                 await self._db.pool.execute(
@@ -319,8 +389,9 @@ class ApprovalService:
                 self._spawn_bg(self._deliver_callback(item))
             try:
                 await self._channel.send_message(
-                    f"⏱️ Expired [{item['id']}]: {item['title']}",
+                    format_approval_outcome(item, "expired", dagu_base_url=self._cfg.dagu_base_url),
                     idempotency_key=f"expired:{item['id']}",
+                    text_mode="styled",
                 )
             except Exception:
                 log.warning("Failed to send expiry notice for %s", item["id"], exc_info=True)
