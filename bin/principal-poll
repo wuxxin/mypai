@@ -19,7 +19,12 @@ DEFAULT_GATEWAY_URL = "http://127.0.0.1:22085"
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Send a native Signal poll to the principal")
-    parser.add_argument("-q", "--question", required=True, help="Poll question")
+    parser.add_argument(
+        "-q",
+        "--question",
+        default="",
+        help="Poll question (use '-' or omit with piped stdin to read from stdin)",
+    )
     parser.add_argument(
         "-o",
         "--option",
@@ -32,12 +37,23 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--mode", choices=("wait", "async"), default="wait")
     parser.add_argument("--ttl", type=int, default=300, help="TTL in seconds (default: 300)")
     parser.add_argument("-k", "--idempotency-key", default=None, help="Idempotency key")
-    parser.add_argument("--source", default="principal-poll", help="Origin tag")
+    parser.add_argument(
+        "--source",
+        default=os.environ.get("MYPAI_PRINCIPAL_SOURCE", "principal-poll"),
+        help="Origin tag (defaults to $MYPAI_PRINCIPAL_SOURCE or 'principal-poll')",
+    )
     parser.add_argument(
         "--gateway-url",
         default=os.environ.get("PRINCIPAL_GATEWAY_URL", DEFAULT_GATEWAY_URL),
     )
     args = parser.parse_args(argv)
+
+    question = args.question.strip()
+    if question == "-" or (not question and not sys.stdin.isatty()):
+        question = sys.stdin.read().strip()
+    if not question:
+        print("Error: --question or stdin text is required", file=sys.stderr)
+        return 2
 
     if len(args.option) < 2:
         print("Error: at least 2 --option flags are required", file=sys.stderr)
@@ -53,7 +69,7 @@ def main(argv: list[str] | None = None) -> int:
     url = f"{args.gateway_url.rstrip('/')}/v1/polls"
     payload: dict[str, Any] = {
         "source": args.source,
-        "question": args.question,
+        "question": question,
         "options": args.option,
         "allow_multiple": bool(args.multi),
         "default_option": args.default_option,

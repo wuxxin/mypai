@@ -32,14 +32,29 @@ def _parse_fields(raw_fields: list[str]) -> dict[str, str]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Send a notification via mypai-principal-gateway")
-    parser.add_argument("message", nargs="*", help="Message text (or read from stdin if omitted)")
+    parser.add_argument(
+        "message",
+        nargs="*",
+        help="Message text (use '-' or omit with piped stdin to read from stdin)",
+    )
+    parser.add_argument(
+        "-f",
+        "--file",
+        dest="body_file",
+        default=None,
+        help="Read message/description text from UTF-8 file (avoids shell quoting issues)",
+    )
     parser.add_argument(
         "--markdown",
         action="store_true",
         help="Render Markdown into Signal native styled text (bold, italic, code, bullets)",
     )
     parser.add_argument("--title", default=None, help="Structured card title (enables structured mode)")
-    parser.add_argument("--description", default="", help="Structured card body/description")
+    parser.add_argument(
+        "--description",
+        default="",
+        help="Structured card body/description (use '-' to read from stdin)",
+    )
     parser.add_argument("--icon", default="", help="Structured card leading emoji/icon")
     parser.add_argument(
         "--field",
@@ -56,7 +71,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("-a", "--attachment", action="append", default=[], help="Attachment file path")
     parser.add_argument("-k", "--idempotency-key", default=None, help="Idempotency key (10m dedup)")
-    parser.add_argument("--source", default="principal-notify", help="Origin tag")
+    parser.add_argument(
+        "--source",
+        default=os.environ.get("MYPAI_PRINCIPAL_SOURCE", "principal-notify"),
+        help="Origin tag (defaults to $MYPAI_PRINCIPAL_SOURCE or 'principal-notify')",
+    )
     parser.add_argument(
         "--gateway-url",
         default=os.environ.get("PRINCIPAL_GATEWAY_URL", DEFAULT_GATEWAY_URL),
@@ -65,7 +84,23 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     text = " ".join(args.message).strip()
-    if not text and not args.description and not sys.stdin.isatty():
+    description = args.description.strip()
+    if args.body_file:
+        try:
+            with open(args.body_file, encoding="utf-8") as fh:
+                file_text = fh.read().strip()
+        except OSError as exc:
+            print(f"Error reading --file '{args.body_file}': {exc}", file=sys.stderr)
+            return 2
+        if args.title and not description:
+            description = file_text
+        elif not text:
+            text = file_text
+    if text == "-":
+        text = sys.stdin.read().strip()
+    if description == "-":
+        description = sys.stdin.read().strip()
+    if not text and not description and not sys.stdin.isatty():
         text = sys.stdin.read().strip()
 
     try:
@@ -104,7 +139,7 @@ def main(argv: list[str] | None = None) -> int:
     }
     if mode == "structured":
         payload["title"] = args.title
-        payload["description"] = args.description or text
+        payload["description"] = description or text
         payload["icon"] = args.icon
         payload["fields"] = fields
         payload["footer"] = args.footer

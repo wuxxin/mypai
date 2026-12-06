@@ -72,7 +72,7 @@ hooks:
     - 'rm -f "$HOME/.local/bin/"{arbor,coordinator,executor,openadapt,review-research,run-research,membank-ctl,claude,ephemeral-omp,ephemeral-agy,lifeos,ephemeral-lifeos,lifeos-workflows-tick,local-media-mcp,local-tools,lifeos-mcp,harness-mcp,peers-mcp,mypai-principal-gateway,lifeos-principal-mcp,principal-mcp,principal-notify,principal-approval,principal-poll,dagu-mcp,workflow-mcp}'
     - 'rm -rf "$OMP_PYTHON_VENV"'
   install:
-    - 'mkdir -p "$HOME/.local/bin" "$HOME/.omp/agent" "$HOME/.gemini/config" "$HOME/.gemini/antigravity" "$HOME/agent-private/lifeos/.omp" "$HOME/.config/dagu/dags"'
+    - 'mkdir -p "$HOME/.local/bin" "$HOME/.omp/agent" "$HOME/.gemini/config" "$HOME/.gemini/antigravity" "$HOME/agent-private/lifeos/.omp" "$HOME/.config/dagu/dags" "$HOME/.config/mypai"'
     - '[ ! -L "$HOME/.claude" ] && [ ! -e "$HOME/.claude" ] && ln -sfn .omp "$HOME/.claude" || true'
     - '[ -e "$HOME/.claude/.env" ] || printf "# no keys on disk: secrets via kpxc (mypai.yml general.secrets), inference/TTS local\n" > "$HOME/.claude/.env"'
     - 'if [ -f "${LAUNCHER_INSTALL_SOURCE:-.}/.zshrc" ]; then [ -f "$HOME/.zshrc" ] && mv -f "$HOME/.zshrc" "$HOME/.zshrc.bak"; cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/.zshrc" "$HOME/.zshrc"; fi'
@@ -93,6 +93,7 @@ hooks:
     - 'cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/claude-shim.py" "$HOME/.local/bin/claude" && chmod +x "$HOME/.local/bin/claude"'
     - 'rm -f "$HOME/.local/bin/"{local-media-mcp,lifeos-principal-mcp,dagu-mcp}'
     - 'for s in lifeos ephemeral-omp ephemeral-agy ephemeral-lifeos local-tools peers-mcp mypai-principal-gateway principal-mcp principal-notify principal-approval principal-poll workflow-mcp; do cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/$s" "$HOME/.local/bin/$s" && chmod +x "$HOME/.local/bin/$s"; done'
+    - 'if [ -f "${LAUNCHER_INSTALL_SOURCE:-.}/mypai.yml" ]; then cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/mypai.yml" "$HOME/.config/mypai/mypai.yml"; fi'
     - 'if [ -f "${LAUNCHER_INSTALL_SOURCE:-.}/workflows/dagu/config.yaml" ]; then cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/workflows/dagu/config.yaml" "$HOME/.config/dagu/config.yaml"; fi'
     - 'if [ -f "${LAUNCHER_INSTALL_SOURCE:-.}/workflows/dagu/base.yaml" ]; then cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/workflows/dagu/base.yaml" "$HOME/.config/dagu/base.yaml"; fi'
     - 'if [ -d "${LAUNCHER_INSTALL_SOURCE:-.}/workflows/dagu/dags" ]; then cp -rf "${LAUNCHER_INSTALL_SOURCE:-.}/workflows/dagu/dags/." "$HOME/.config/dagu/dags/"; fi'
@@ -112,7 +113,7 @@ service:
   sidecars:
     - name: mypai-principal-gateway
       cmd: $HOME/.local/bin/mypai-principal-gateway
-      args: []
+      args: ["--config", "$HOME/.config/mypai/mypai.yml"]
       env:
         GH_TOKEN:
         HF_TOKEN:
@@ -121,6 +122,33 @@ service:
       args: ["start-all", "--config", "$HOME/.config/dagu/config.yaml"]
       env:
         HF_TOKEN:
+
+# Principal gateway named RPC sessions (read by mypai-principal-gateway; ignored by sandbox-ctl).
+# start:          on_demand | always
+# unload_on_idle: never (or null / 0) | duration in seconds (e.g. 3600 = 60m, or "60m" / "1h")
+gateway:
+  sessions:
+    - name: principal-chat
+      kind: chat
+      enabled: true
+      start: on_demand
+      unload_on_idle: 3600
+      bin: lifeos
+      cwd: $LIFEOS_CWD
+      peers_role: admin
+      quiet: true
+      restart_on_crash: false
+    # Phase 5: always-on coordinator / admin controller session (uncomment & enable when ready)
+    # - name: principal-controller
+    #   kind: agent
+    #   enabled: false
+    #   start: always
+    #   unload_on_idle: never
+    #   bin: lifeos
+    #   cwd: $LIFEOS_CWD
+    #   peers_role: admin
+    #   quiet: true
+    #   restart_on_crash: true
 
 isolated_helper:
   enabled: false

@@ -10,7 +10,6 @@
       "type": "stdio",
       "command": "peers-mcp",
       "args": [
-        "--role=resident",
         "--scope=local"
       ]
     },

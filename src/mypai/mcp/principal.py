@@ -13,6 +13,10 @@ from mcp.server.mcpserver.exceptions import ToolError
 DEFAULT_GATEWAY_URL = "http://127.0.0.1:22085"
 
 
+def _default_principal_source() -> str:
+    return os.environ.get("MYPAI_PRINCIPAL_SOURCE", "").strip() or "principal-mcp"
+
+
 class PrincipalGatewayClient:
     """Thin async HTTP client for mypai-principal-gateway (:22085)."""
 
@@ -72,6 +76,12 @@ class PrincipalGatewayClient:
     async def health(self) -> dict[str, Any]:
         return await self._request("GET", "/health", timeout=5.0)
 
+    async def react(self, emoji: str, *, target_ts: int | None = None) -> dict[str, Any]:
+        payload: dict[str, Any] = {"emoji": emoji}
+        if target_ts is not None:
+            payload["target_ts"] = target_ts
+        return await self._request("POST", "/v1/reactions", json_body=payload, timeout=10.0)
+
     async def notify(
         self,
         text: str = "",
@@ -86,7 +96,7 @@ class PrincipalGatewayClient:
         markdown: bool = False,
         attachments: list[str] | None = None,
         idempotency_key: str | None = None,
-        source: str = "principal-mcp",
+        source: str | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "mode": mode,
@@ -95,7 +105,7 @@ class PrincipalGatewayClient:
             "markdown": markdown,
             "attachments": attachments or [],
             "idempotency_key": idempotency_key,
-            "source": source,
+            "source": source or _default_principal_source(),
         }
         if title is not None:
             payload["title"] = title
@@ -121,14 +131,14 @@ class PrincipalGatewayClient:
         mode: Literal["wait", "async"] = "wait",
         ttl_seconds: int = 300,
         idempotency_key: str | None = None,
-        source: str = "principal-mcp",
+        source: str | None = None,
     ) -> dict[str, Any]:
         timeout = float(ttl_seconds) + 15.0 if mode == "wait" else 30.0
         return await self._request(
             "POST",
             "/v1/polls",
             json_body={
-                "source": source,
+                "source": source or _default_principal_source(),
                 "question": question,
                 "options": options,
                 "allow_multiple": allow_multiple,
@@ -151,14 +161,14 @@ class PrincipalGatewayClient:
         ttl_seconds: int = 300,
         callback_url: str | None = None,
         idempotency_key: str | None = None,
-        source: str = "lifeos-principal-mcp",
+        source: str | None = None,
     ) -> dict[str, Any]:
         timeout = float(ttl_seconds) + 15.0 if mode == "wait" else 30.0
         return await self._request(
             "POST",
             "/v1/approvals",
             json_body={
-                "source": source,
+                "source": source or _default_principal_source(),
                 "title": title,
                 "summary": summary,
                 "risk": risk,
@@ -183,10 +193,10 @@ class PrincipalGatewayClient:
         context_ref: dict[str, Any] | None = None,
         ttl_seconds: int | None = None,
         idempotency_key: str | None = None,
-        source: str = "lifeos-principal-mcp",
+        source: str | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
-            "source": source,
+            "source": source or _default_principal_source(),
             "topic": topic,
             "message": message,
             "context_ref": context_ref or {},
@@ -221,9 +231,14 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
         markdown: bool = False,
         attachments: list[str] | None = None,
         idempotency_key: str | None = None,
-        source: str = "principal-mcp",
+        source: str | None = None,
     ) -> dict[str, Any]:
-        """Send a Signal notification in plain text, Markdown->styled, or structured card mode (optional spoiler)."""
+        """Send a Signal notification in plain text, Markdown->styled, or structured card mode (optional spoiler).
+
+        For mode='structured', pass `fields` as a flat string->string object (e.g.
+        {"Router": "15 models", "Dagu": "3 DAGs"}), never a list of {name, value} items.
+        Leave `source` unset to inherit $MYPAI_PRINCIPAL_SOURCE cleanly.
+        """
         return await gw.notify(
             text,
             mode=mode,
@@ -248,7 +263,7 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
         mode: Literal["wait", "async"] = "wait",
         ttl_seconds: int = 300,
         idempotency_key: str | None = None,
-        source: str = "principal-mcp",
+        source: str | None = None,
     ) -> dict[str, Any]:
         """Send a native Signal poll; closes automatically on vote (single-choice) or timeout with default_option."""
         return await gw.ask_poll(
@@ -271,7 +286,7 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
         ttl_seconds: int = 300,
         callback_url: str | None = None,
         idempotency_key: str | None = None,
-        source: str = "lifeos-principal-mcp",
+        source: str | None = None,
     ) -> dict[str, Any]:
         """Request explicit principal approval via Signal; supports blocking wait or async webhook."""
         return await gw.ask_approval(
@@ -297,7 +312,7 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
         context_ref: dict[str, Any] | None = None,
         ttl_seconds: int | None = None,
         idempotency_key: str | None = None,
-        source: str = "lifeos-principal-mcp",
+        source: str | None = None,
     ) -> dict[str, Any]:
         """Send a proactive opener to the principal and persist its conversation seed (0 omp RAM until reply)."""
         return await gw.start_conversation(
@@ -310,6 +325,18 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
         )
 
     @mcp.tool()
+    async def principal_react(
+        emoji: str,
+        target_ts: int | None = None,
+    ) -> dict[str, Any]:
+        """React with an emoji to a principal Signal message (defaults to latest inbound message).
+
+        Use sparsely: reactions trigger the same notification sound as a new message on Signal
+        Mobile. Best reserved for signaling that a complex/long-running task is underway (e.g. ⏳).
+        """
+        return await gw.react(emoji, target_ts=target_ts)
+
+    @mcp.tool()
     async def principal_gateway_health() -> dict[str, Any]:
         """Check health of mypai-principal-gateway (:22085), Postgres, and Signal SSE connection."""
         return await gw.health()
@@ -318,7 +345,7 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="lifeos-principal-mcp stdio MCP server")
+    parser = argparse.ArgumentParser(description="principal-mcp stdio MCP server")
     parser.add_argument("--gateway-url", default=None)
     args = parser.parse_args(argv)
     client = PrincipalGatewayClient(base_url=args.gateway_url)

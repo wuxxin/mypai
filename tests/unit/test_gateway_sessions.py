@@ -1,0 +1,475 @@
+"""Unit tests for mypai.yml gateway.sessions config, NamedSessionManager, API, and peers-mcp."""
+
+from __future__ import annotations
+
+import asyncio
+import sys
+from pathlib import Path
+from typing import Any, cast
+
+import httpx
+import pytest
+from starlette.testclient import TestClient
+
+from mypai.gateway.api import create_http_app
+from mypai.gateway.channels.base import OutboundResult
+from mypai.gateway.config import (
+    GatewayConfig,
+    NamedSessionConfig,
+    load_named_sessions,
+    parse_idle_duration,
+)
+from mypai.gateway.sessions import NamedSessionManager, SessionDisabledError
+from mypai.mcp.peers import _query_gateway_sessions
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+class _FakeChannel:
+    name = "signal"
+    sse_connected = True
+
+    def __init__(self) -> None:
+        self.sent: list[dict[str, Any]] = []
+
+    async def send_message(self, text: str, **kwargs: Any) -> OutboundResult:
+        self.sent.append({"text": text, **kwargs})
+        return OutboundResult(sent_ts=1700000001000, channel="signal")
+
+    async def send_reaction(self, emoji: str, target_ts: int) -> bool:
+        return True
+
+    async def send_typing(self, active: bool = True) -> bool:
+        return True
+
+    async def send_poll(self, question: str, options: list[str], **kwargs: Any) -> OutboundResult:
+        return OutboundResult(sent_ts=1700000002000, channel="signal")
+
+    async def terminate_poll(self, poll_sent_ts: int) -> bool:
+        return True
+
+
+class _FakeDb:
+    async def ping(self) -> bool:
+        return True
+
+
+class _FakeApprovals:
+    async def list_active_pending(self) -> list[dict[str, Any]]:
+        return []
+
+
+def _write_mock_agent_script(tmp_path: Path) -> Path:
+    script = tmp_path / "mock_agent_rpc.py"
+    script.write_text(
+        """#!/usr/bin/env python3
+import json, sys
+
+print(json.dumps({"type": "ready", "protocolVersion": 1}), flush=True)
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    req = json.loads(line)
+    if req.get("type") == "prompt":
+        print(json.dumps({"type": "prompt_result", "id": req.get("id"), "status": "completed"}), flush=True)
+""",
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    return script
+
+
+def test_parse_idle_duration() -> None:
+    assert parse_idle_duration(None) is None
+    assert parse_idle_duration("never") is None
+    assert parse_idle_duration("NONE") is None
+    assert parse_idle_duration(0) is None
+    assert parse_idle_duration(-5) is None
+    assert parse_idle_duration(3600) == 3600.0
+    assert parse_idle_duration("60m") == 3600.0
+    assert parse_idle_duration("1.5h") == 5400.0
+    assert parse_idle_duration("30s") == 30.0
+    with pytest.raises(ValueError):
+        parse_idle_duration("forever-ish")
+    with pytest.raises(ValueError):
+        parse_idle_duration(True)
+
+
+def test_load_named_sessions_from_repo_mypai_yml(tmp_path: Path) -> None:
+    # Explicit no-magic behavior: None -> [], missing file -> FileNotFoundError
+    assert load_named_sessions(None) == []
+    with pytest.raises(FileNotFoundError):
+        load_named_sessions(tmp_path / "nonexistent.yml")
+
+    sessions = load_named_sessions(REPO_ROOT / "mypai.yml")
+    assert len(sessions) >= 1
+    chat = next(s for s in sessions if s.name == "principal-chat")
+    assert chat.kind == "chat"
+    assert chat.enabled is True
+    assert chat.start == "on_demand"
+    assert chat.unload_on_idle == 3600.0
+    assert chat.peers_role == "admin"
+    assert chat.should_restart_on_crash is False
+
+
+def test_load_named_sessions_custom_multi_session_yaml(tmp_path: Path) -> None:
+    yml = tmp_path / "mypai.yml"
+    yml.write_text(
+        """
+schema_version: 1
+name: mypai
+gateway:
+  sessions:
+    - name: principal-chat
+      kind: chat
+      enabled: true
+      start: on_demand
+      unload_on_idle: 45m
+      peers_role: peer
+    - name: principal-controller
+      kind: agent
+      enabled: true
+      start: always
+      unload_on_idle: never
+      peers_role: admin
+    - name: experimental-worker
+      kind: agent
+      enabled: false
+      start: on_demand
+      unload_on_idle: 10m
+""",
+        encoding="utf-8",
+    )
+    sessions = load_named_sessions(yml)
+    assert [s.name for s in sessions] == [
+        "principal-chat",
+        "principal-controller",
+        "experimental-worker",
+    ]
+    assert sessions[0].unload_on_idle == 2700.0
+    assert sessions[0].peers_role == "peer"
+    assert sessions[0].should_restart_on_crash is False
+
+    assert sessions[1].kind == "agent"
+    assert sessions[1].start == "always"
+    assert sessions[1].unload_on_idle is None
+    assert sessions[1].should_restart_on_crash is True
+
+    assert sessions[2].enabled is False
+
+
+def test_load_named_sessions_rejects_duplicates(tmp_path: Path) -> None:
+    yml = tmp_path / "dup.yml"
+    yml.write_text(
+        """
+gateway:
+  sessions:
+    - name: principal-chat
+      kind: chat
+    - name: principal-chat
+      kind: agent
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="duplicate"):
+        load_named_sessions(yml)
+
+
+@pytest.mark.asyncio
+async def test_named_session_manager_always_on_on_demand_and_crash_restart(
+    tmp_path: Path,
+) -> None:
+    mock_script = _write_mock_agent_script(tmp_path)
+    cfg = GatewayConfig(session_supervisor_interval_seconds=0.1)
+    specs = [
+        NamedSessionConfig(
+            name="principal-chat",
+            kind="chat",
+            enabled=True,
+            start="on_demand",
+            unload_on_idle=0.25,
+            cwd=tmp_path,
+        ),
+        NamedSessionConfig(
+            name="principal-controller",
+            kind="agent",
+            enabled=True,
+            start="always",
+            unload_on_idle=None,
+            cwd=tmp_path,
+            restart_on_crash=True,
+        ),
+        NamedSessionConfig(
+            name="disabled-agent",
+            kind="agent",
+            enabled=False,
+            start="always",
+            cwd=tmp_path,
+        ),
+    ]
+    cmd = [sys.executable, "-u", str(mock_script)]
+    mgr = NamedSessionManager(
+        cfg,
+        None,
+        cast(Any, _FakeChannel()),
+        specs,
+        cmd_overrides={"principal-chat": cmd, "principal-controller": cmd},
+    )
+
+    await mgr.start()
+    try:
+        # principal-controller (start=always) is immediately ACTIVE; principal-chat stays IDLE
+        st_ctrl = mgr.get_status("principal-controller")
+        st_chat = mgr.get_status("principal-chat")
+        st_dis = mgr.get_status("disabled-agent")
+        assert st_ctrl is not None and st_ctrl["active"] is True
+        assert st_ctrl["unload_on_idle"] is None
+        assert st_ctrl["idle_remaining_s"] is None
+        assert st_chat is not None and st_chat["active"] is False and st_chat["state"] == "IDLE"
+        assert st_dis is not None and st_dis["state"] == "DISABLED"
+
+        # Disabled session refuses start with typed SessionDisabledError
+        with pytest.raises(SessionDisabledError):
+            await mgr.start_session("disabled-agent")
+
+        # Simulate unexpected crash of principal-controller -> supervisor restarts it
+        ctrl_sess = mgr.get("principal-controller")
+        assert ctrl_sess is not None
+        first_pid = st_ctrl["pid"]
+        proc = getattr(ctrl_sess, "_proc", None)
+        assert proc is not None
+        proc.kill()
+        await proc.wait()
+
+        # Wait briefly for supervisor tick to detect crash and restart
+        for _ in range(30):
+            await asyncio.sleep(0.05)
+            cur = mgr.get_status("principal-controller")
+            if cur is not None and cur["active"] and cur["pid"] != first_pid:
+                break
+        restarted = mgr.get_status("principal-controller")
+        assert restarted is not None
+        assert restarted["active"] is True
+        assert restarted["pid"] != first_pid
+        assert restarted["restart_count"] >= 1
+
+        # Explicit API stop suppresses supervisor auto-restart
+        stop_res = await mgr.stop_session("principal-controller", reason="api")
+        assert stop_res["closed"] is True
+        await asyncio.sleep(0.25)
+        after_stop = mgr.get_status("principal-controller")
+        assert after_stop is not None and after_stop["active"] is False
+
+        # On-demand session wakes on explicit start_session and auto-unloads after idle timeout
+        woke = await mgr.start_session("principal-chat")
+        assert woke["active"] is True
+        assert woke["idle_remaining_s"] is not None
+        await asyncio.sleep(0.45)
+        after_idle = mgr.get_status("principal-chat")
+        assert after_idle is not None and after_idle["active"] is False
+    finally:
+        await mgr.stop()
+
+
+def test_gateway_sessions_http_endpoints_and_peers_mcp_visibility(tmp_path: Path) -> None:
+    mock_script = _write_mock_agent_script(tmp_path)
+    cfg = GatewayConfig(bearer_token="secret-tok")
+    specs = [
+        NamedSessionConfig(
+            name="principal-chat",
+            kind="chat",
+            enabled=True,
+            start="on_demand",
+            unload_on_idle=3600,
+            cwd=tmp_path,
+        ),
+        NamedSessionConfig(
+            name="principal-controller",
+            kind="agent",
+            enabled=True,
+            start="on_demand",
+            unload_on_idle=None,
+            cwd=tmp_path,
+        ),
+    ]
+    cmd = [sys.executable, "-u", str(mock_script)]
+    mgr = NamedSessionManager(
+        cfg,
+        None,
+        cast(Any, _FakeChannel()),
+        specs,
+        cmd_overrides={"principal-chat": cmd, "principal-controller": cmd},
+    )
+    app = create_http_app(
+        config=cfg,
+        db=cast(Any, _FakeDb()),
+        channel=cast(Any, _FakeChannel()),
+        approvals=cast(Any, _FakeApprovals()),
+        chat=mgr.primary_chat,
+        sessions=mgr,
+    )
+    headers = {"Authorization": "Bearer secret-tok"}
+
+    with TestClient(app) as client:
+        # /health is unauthenticated and minimal (no PIDs/session UUIDs/roles leaked)
+        health = client.get("/health").json()
+        assert health["ok"] is True
+        assert health["chat_state"] == "IDLE"
+        assert "sessions" not in health
+        assert "chat" not in health
+
+        # /v1/sessions requires Bearer auth and exposes full session status
+        assert client.get("/v1/sessions").status_code == 401
+        listed = client.get("/v1/sessions", headers=headers).json()
+        assert len(listed["sessions"]) == 2
+        assert {s["name"] for s in listed["sessions"]} == {
+            "principal-chat",
+            "principal-controller",
+        }
+
+        one = client.get("/v1/sessions/principal-controller", headers=headers).json()
+        assert one["name"] == "principal-controller"
+        assert one["active"] is False
+
+        assert client.get("/v1/sessions/unknown", headers=headers).status_code == 404
+
+        started = client.post("/v1/sessions/principal-controller/start", headers=headers)
+        assert started.status_code == 200
+        assert started.json()["active"] is True
+
+        stopped = client.post("/v1/sessions/principal-controller/stop", headers=headers)
+        assert stopped.status_code == 200
+        assert stopped.json()["closed"] is True
+
+    # Verify peers-mcp _query_gateway_sessions authenticates to GET /v1/sessions
+    def _handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/sessions"
+        assert request.headers.get("authorization") == "Bearer secret-tok"
+        return httpx.Response(
+            200,
+            json={
+                "sessions": [
+                    {
+                        "name": "principal-chat",
+                        "kind": "chat",
+                        "state": "IDLE",
+                        "start": "on_demand",
+                    },
+                    {
+                        "name": "principal-controller",
+                        "kind": "agent",
+                        "state": "ACTIVE",
+                        "active": True,
+                        "start": "always",
+                        "unload_on_idle": None,
+                        "pid": 4242,
+                    },
+                ],
+            },
+        )
+
+    chat_entry, named = _query_gateway_sessions(
+        "http://127.0.0.1:22085",
+        gateway_token="secret-tok",
+        transport=httpx.MockTransport(_handler),
+    )
+    assert chat_entry is not None
+    assert chat_entry["name"] == "principal-chat"
+    assert len(named) == 2
+    assert named[1]["name"] == "principal-controller"
+    assert named[1]["active"] is True
+    assert named[1]["start"] == "always"
+    assert named[1]["unload_on_idle"] is None
+
+
+@pytest.mark.asyncio
+async def test_rpc_process_drains_large_stderr_without_deadlock(tmp_path: Path) -> None:
+    """Regression test: >128 KiB on child stderr must not fill pipe buffer or deadlock."""
+    noisy = tmp_path / "noisy_stderr_rpc.py"
+    noisy.write_text(
+        """#!/usr/bin/env python3
+import json, sys
+
+# Emit >128 KiB to stderr (exceeds 64 KiB Linux pipe buffer) before ready frame
+for i in range(256):
+    sys.stderr.write(f"stderr-noise-line-{i:04d} " + ("x" * 512) + "\\n")
+sys.stderr.flush()
+print(json.dumps({"type": "ready", "protocolVersion": 1}), flush=True)
+for line in sys.stdin:
+    if not line.strip():
+        continue
+""",
+        encoding="utf-8",
+    )
+    noisy.chmod(0o755)
+    cfg = GatewayConfig()
+    spec = NamedSessionConfig(
+        name="noisy-agent",
+        kind="agent",
+        enabled=True,
+        start="on_demand",
+        unload_on_idle=None,
+        cwd=tmp_path,
+    )
+    mgr = NamedSessionManager(
+        cfg,
+        None,
+        cast(Any, _FakeChannel()),
+        [spec],
+        cmd_overrides={"noisy-agent": [sys.executable, "-u", str(noisy)]},
+    )
+    try:
+        st = await asyncio.wait_for(mgr.start_session("noisy-agent"), timeout=5.0)
+        assert st["active"] is True
+    finally:
+        await mgr.stop()
+
+
+@pytest.mark.asyncio
+async def test_named_session_edge_cases_multiple_chat_and_missing_bin(tmp_path: Path) -> None:
+    cfg = GatewayConfig(bearer_token="secret-tok")
+
+    # Multiple enabled kind='chat' entries must fail clearly
+    with pytest.raises(ValueError, match="Multiple enabled"):
+        NamedSessionManager(
+            cfg,
+            None,
+            cast(Any, _FakeChannel()),
+            [
+                NamedSessionConfig(name="chat-1", kind="chat", cwd=tmp_path),
+                NamedSessionConfig(name="chat-2", kind="chat", cwd=tmp_path),
+            ],
+        )
+
+    # Zero sessions -> StubChatController
+    empty_mgr = NamedSessionManager(cfg, None, cast(Any, _FakeChannel()), [])
+    assert empty_mgr.primary_chat.status()["phase"] == "phase2-stub"
+
+    # Nonexistent binary -> RuntimeError (HTTP 502) and state resets cleanly to IDLE (never stuck WAKING)
+    bad_spec = NamedSessionConfig(
+        name="bad-agent",
+        kind="agent",
+        enabled=True,
+        start="on_demand",
+        bin=str(tmp_path / "does-not-exist-bin"),
+        cwd=tmp_path,
+    )
+    bad_mgr = NamedSessionManager(cfg, None, cast(Any, _FakeChannel()), [bad_spec])
+    app = create_http_app(
+        config=cfg,
+        db=cast(Any, _FakeDb()),
+        channel=cast(Any, _FakeChannel()),
+        approvals=cast(Any, _FakeApprovals()),
+        chat=bad_mgr.primary_chat,
+        sessions=bad_mgr,
+    )
+    with TestClient(app) as client:
+        resp = client.post(
+            "/v1/sessions/bad-agent/start",
+            headers={"Authorization": "Bearer secret-tok"},
+        )
+        assert resp.status_code == 502
+        st = bad_mgr.get_status("bad-agent")
+        assert st is not None
+        assert st["state"] == "IDLE"
+        assert st["lifecycle"] == "crashed"

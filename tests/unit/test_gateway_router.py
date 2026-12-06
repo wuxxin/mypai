@@ -50,6 +50,9 @@ class _FakeChannel:
     async def send_reaction(self, emoji: str, target_ts: int) -> None:
         self.reactions.append((emoji, target_ts))
 
+    async def send_typing(self, *, active: bool = True) -> None:
+        return None
+
     async def send_poll(
         self,
         question: str,
@@ -140,18 +143,33 @@ class _RecordingChat:
     def is_busy(self) -> bool:
         return self._busy
 
+    @property
+    def last_inbound_envelope_ts(self) -> int | None:
+        return None
+
     def status(self) -> dict[str, Any]:
         return {"state": self.state, "active": self._active, "busy": self._busy}
+
+    async def start(self) -> None:
+        return None
+
+    async def stop(self) -> None:
+        return None
+
+    def note_outbound_reply(self, text: str, *, source: str = "principal-mcp") -> bool:
+        return False
 
     async def handle_turn(self, turn: ChatTurnInput) -> str | None:
         self.turns.append(turn)
         return f"ACK:{turn.text}"
 
-    async def steer(self, text: str, attachments: list[StagedAttachment] | None = None) -> None:
+    async def steer(self, text: str, attachments: list[StagedAttachment] | None = None) -> bool:
         self.steers.append((text, attachments))
+        return self._active and self._busy
 
-    async def follow_up(self, text: str, attachments: list[StagedAttachment] | None = None) -> None:
+    async def follow_up(self, text: str, attachments: list[StagedAttachment] | None = None) -> bool:
         self.follow_ups.append((text, attachments))
+        return self._active and self._busy
 
     async def abort(self) -> bool:
         self.aborted = True
@@ -439,5 +457,34 @@ async def test_priority_6_grace_and_priority_7_coalescer_and_steer(tmp_path: Pat
         assert ("👀", 504) in ch.reactions
         assert len(chat.steers) == 1
         assert chat.steers[0][0] == "Actually focus on net total"
+
+        # Case D: /close & /new when active react ⏳ immediately and run in background
+        chat._busy = False
+        await router.handle_event(
+            InboundEvent(
+                channel="signal",
+                sender_id=OWNER,
+                envelope_ts=505,
+                event_kind="message",
+                text="/close",
+            )
+        )
+        assert ("⏳", 505) in ch.reactions
+        await asyncio.sleep(0.05)
+        assert any("Closed" in m for m in ch.sent)
+
+        # Case E: /status does not repeat idle (idle) when lifecycle == state
+        chat._active = False
+        ch.sent.clear()
+        await router.handle_event(
+            InboundEvent(
+                channel="signal",
+                sender_id=OWNER,
+                envelope_ts=506,
+                event_kind="message",
+                text="/status",
+            )
+        )
+        assert any("`idle`" in m and "`idle` (idle)" not in m for m in ch.sent)
     finally:
         await router.stop()

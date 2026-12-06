@@ -10,8 +10,8 @@
 ## 1. Authoritative References (Read First in New Session)
 
 1. [AGENTS.md](../AGENTS.md) — Repo layout, discipline, and cumulative phase regression gate.
-2. [docs/mypai-architecture.md](mypai-architecture.md) — Full Phases 0–5 architecture.
-3. [docs/mypai-implementation-plan.md](mypai-implementation-plan.md) — Phases 0–5 deliverables, test batteries & cumulative regression rule.
+2. [docs/phase-plan-architecture.md](phase-plan-architecture.md) — Full Phases 0–5 architecture.
+3. [docs/phase-plan-implementation.md](phase-plan-implementation.md) — Phases 0–5 deliverables, test batteries & cumulative regression rule.
 4. [docs/host-topology.md](host-topology.md) — Complete unified port map (MyPAI Plane + Host Inference/Integration Plane from `submodules/agents-shared/README.md`).
 5. [docs/diagrams.md](diagrams.md) — Mermaid architecture diagrams (system overview & 5 focused detail views).
 
@@ -36,7 +36,7 @@
   2. `peers-mcp` (`src/mypai/mcp/peers.py` + `bin/peers-mcp`: 8 tools, explicit `--role=peer|resident|admin` with `gemini`=`peer`, `omp`/`lifeos`=`resident`, `admin`=unrestricted opt-in; `daemon.sock` + `omp-rpc`/`agy-acp` + Tier B `run_once` + `list_peers` running Dagu LLM step visibility `<run_id>/workflow:<dag>:<step>`, `actable: false`, querying `/api/v1/dag-runs?status=1`)
   3. `principal-mcp` (`src/mypai/mcp/principal.py` + `bin/principal-mcp`: 6 tools incl. `principal_ask_poll` native Signal polls via `002_polls.sql` + `/v1/polls` + `signal-cli 0.14.10` JSON-RPC `sendPollCreate`/`sendPollTerminate` on `:20888/api/v1/rpc` with `no-multi`/`poll-timestamp` — verified live for vote auto-close `PL-19E8614B` and TTL default auto-close `PL-12FBC46B` + immediate `reap_expired()` on `wait_for_resolution` timeout; alongside CLI helpers `bin/principal-notify` with `--markdown` + `--spoiler` / `<details>` → `||...||`, `bin/principal-approval`, and `bin/principal-poll`; `POST /v1/conversations/start` defaults to `--markdown` / `text_mode="styled"`)
   4. `workflow-mcp` (`src/mypai/mcp/workflow.py` + `bin/workflow-mcp` → `:22080/mcp`: `dagu_read`, `dagu_change`, `dagu_execute`, uniform stdio in both `omp/agent/mcp.json` and `gemini/config/mcp_config.json`)
-- **Unified 3-Tier Headless Execution** (full call graph & invariants in [docs/mypai-architecture.md §6.1](mypai-architecture.md#61-unified-3-tier-execution-separation-what-calls-what)):
+- **Unified 3-Tier Headless Execution** (full call graph & invariants in [docs/phase-plan-architecture.md §6.1](phase-plan-architecture.md#61-unified-3-tier-execution-separation-what-calls-what)):
   - **Tier A (`bin/claude-shim.py`):** Stateless local micro-calls (LifeOS hooks / Pulse judges), hardened with `--no-judge --no-spotlight --only-mcp=local-tools` and `OMP_EPHEMERAL=1`.
   - **Tier B (`bin/ephemeral-omp`, `bin/ephemeral-lifeos`, `bin/ephemeral-agy`):** Canonical one-shot batch wrappers (`memory.backend: off`, `--no-judge --no-spotlight`, `--only-mcp=local-tools` on `omp`; `AGY_EPHEMERAL=1` on `agy` so `bin/{workflow-mcp,peers-mcp,principal-mcp}` fail fast while keeping `local-tools`). Both Dagu steps and `peers-mcp:run_once` call these directly with zero duplicated flags.
   - **Tier C (`omp --mode rpc`, `agy acp`):** Long-lived steerable sessions (`peers-mcp:spawn_peer` with `--no-judge --no-spotlight`, and Phase 4 Signal LifeOS Chat).
@@ -95,7 +95,7 @@ Now that Dagu v2.28.1, `workflow-mcp`, bidirectional Signal/Web UI approvals, un
 
 ## 5. Starting Phase 4 (Continuous LifeOS Principal Chat & Syncthing Extension) in a Fresh Session
 
-See [docs/mypai-implementation-plan.md](mypai-implementation-plan.md#phase-4-continuous-lifeos-principal-chat-syncthing-extension) and [docs/mypai-architecture.md §7](mypai-architecture.md#7-phase-4-continuous-lifeos-principal-chat):
+See [docs/phase-plan-implementation.md](phase-plan-implementation.md#phase-4-continuous-lifeos-principal-chat-done) and [docs/phase-plan-architecture.md §7](phase-plan-architecture.md#7-phase-4-continuous-lifeos-principal-chat-done):
 
 1. **Implement `LifeOSChatController`** replacing `StubChatController` in [src/mypai/gateway/backends.py](../src/mypai/gateway/backends.py) & [app.py](../src/mypai/gateway/app.py):
    - State machine (`IDLE → WAKING → ACTIVE → RETAINING → IDLE`) with startup crash-recovery reconciliation.

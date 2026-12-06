@@ -2,7 +2,7 @@
 
 Reference for `omp`'s runtime configuration layering, prompt assembly, `eval` persistent kernel / loopback bridge, the `omp_rpc` Python SDK and the configured longterm memory configuration. Grounded against the local `submodules/aur-packages/oh-my-pi-git/src/oh-my-pi/` checkout (`19.4.1.r122.gb90846d`).
 
-> For the full cross-harness calling contract across Interactive TUI/GUI, Tier A (`bin/claude-shim.py`), Tier B (`bin/ephemeral-{omp,lifeos,agy}`), Tier C (`omp --mode rpc` / `agy acp`), and verified CLI/MCP invariants, see [`mypai-architecture.md` §6.1](mypai-architecture.md#61-unified-3-tier-execution-separation-what-calls-what).
+> For the full cross-harness calling contract across Interactive TUI/GUI, Tier A (`bin/claude-shim.py`), Tier B (`bin/ephemeral-{omp,lifeos,agy}`), Tier C (`omp --mode rpc` / `agy acp`), and verified CLI/MCP invariants, see [`phase-plan-architecture.md` §6.1](phase-plan-architecture.md#61-unified-3-tier-execution-separation-what-calls-what).
 
 ---
 
@@ -83,7 +83,7 @@ async with RpcClient(cwd="/path/to/repo") as client:
 Primary long-term memory is `omp`'s built-in **Mnemopi** store (`memory.backend: mnemopi` in [`omp/agent/config.yml`](../omp/agent/config.yml)):
 
 - **Scoping:** `per-project-tagged` (project-local writes + global recall visibility).
-- **Automatic hooks:** `autoRetain: true`, `autoRecall: true` in [`omp/agent/config.yml`](../omp/agent/config.yml) for normal `omp` coding sessions (`omp >=19.4.1` adds a 10 s keyword-recall fallback if `local-embedding` is busy). **Disabled on LifeOS** (`bin/lifeos` and `bin/ephemeral-lifeos` pass `--config ~/.omp/agent/lifeos-config.yml` from [`omp/agent/lifeos-config.yml`](../omp/agent/lifeos-config.yml), since LifeOS owns its own `USER/MEMORY` + Harvest/Pulse pipeline).
+- **Automatic hooks:** `autoRetain: true`, `autoRecall: true` in [`omp/agent/config.yml`](../omp/agent/config.yml) for normal `omp` coding sessions (`omp >=19.4.1` adds a 10 s keyword-recall fallback if `local-embedding` is busy). **Disabled on LifeOS** via [`lifeos/omp/config.yml`](../lifeos/omp/config.yml) (deployed to `~/agent-private/lifeos/.omp/config.yml`, and additionally forced `memory.backend: off` in `bin/ephemeral-lifeos`, since LifeOS owns its own `USER/MEMORY` + Harvest/Pulse pipeline).
 - **Graph & linking:** `polyphonicRecall: true`, `proactiveLinking: true`.
 - **Embeddings:** Local `qwen3-embedding` via `http://127.0.0.1:21080/v1` (no local ONNX daemon spawned), with `embeddingQueryPrefix` configured for Qwen3-Embedding's asymmetric instruct format.
 - **Extraction/consolidation LLM:** `llmMode: smol` (uses configured `smol` role).

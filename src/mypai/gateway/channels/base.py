@@ -68,6 +68,8 @@ class ChannelAdapter(Protocol):
 
     async def send_reaction(self, emoji: str, target_ts: int) -> None: ...
 
+    async def send_typing(self, *, active: bool = True) -> None: ...
+
     async def send_poll(
         self,
         question: str,

@@ -17,6 +17,7 @@ class ChatTurnInput:
     attachments: list[StagedAttachment] = field(default_factory=list)
     seed: dict[str, Any] | None = None
     approval_context: dict[str, Any] | None = None
+    envelope_ts: int | None = None
 
 
 class WorkflowTrigger(Protocol):
@@ -58,15 +59,24 @@ class ChatController(Protocol):
     @property
     def is_busy(self) -> bool: ...
 
+    @property
+    def last_inbound_envelope_ts(self) -> int | None: ...
+
     def status(self) -> dict[str, Any]: ...
+
+    async def start(self) -> None: ...
+
+    async def stop(self) -> None: ...
+
+    def note_outbound_reply(self, text: str, *, source: str = "principal-mcp") -> bool: ...
 
     async def handle_turn(self, turn: ChatTurnInput) -> str | None: ...
 
-    async def steer(self, text: str, attachments: list[StagedAttachment] | None = None) -> None: ...
+    async def steer(self, text: str, attachments: list[StagedAttachment] | None = None) -> bool: ...
 
     async def follow_up(
         self, text: str, attachments: list[StagedAttachment] | None = None
-    ) -> None: ...
+    ) -> bool: ...
 
     async def abort(self) -> bool: ...
 
@@ -126,6 +136,10 @@ class StubChatController:
     def is_busy(self) -> bool:
         return False
 
+    @property
+    def last_inbound_envelope_ts(self) -> int | None:
+        return None
+
     def status(self) -> dict[str, Any]:
         return {
             "state": self._state,
@@ -133,6 +147,15 @@ class StubChatController:
             "busy": False,
             "phase": "phase2-stub",
         }
+
+    async def start(self) -> None:
+        return None
+
+    async def stop(self) -> None:
+        return None
+
+    def note_outbound_reply(self, text: str, *, source: str = "principal-mcp") -> bool:
+        return False
 
     async def handle_turn(self, turn: ChatTurnInput) -> str | None:
         if turn.approval_context:
@@ -146,11 +169,11 @@ class StubChatController:
             "continuous LifeOS chat wakes in Phase 4). Use /status or /approve."
         )
 
-    async def steer(self, text: str, attachments: list[StagedAttachment] | None = None) -> None:
-        return None
+    async def steer(self, text: str, attachments: list[StagedAttachment] | None = None) -> bool:
+        return False
 
-    async def follow_up(self, text: str, attachments: list[StagedAttachment] | None = None) -> None:
-        return None
+    async def follow_up(self, text: str, attachments: list[StagedAttachment] | None = None) -> bool:
+        return False
 
     async def abort(self) -> bool:
         return False

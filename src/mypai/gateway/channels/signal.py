@@ -284,6 +284,15 @@ class SignalChannel:
                     await task
                 except asyncio.CancelledError:
                     pass
+        # Fail any remaining queued outbound callers so shutdown never hangs
+        while not self._queue.empty():
+            try:
+                item = self._queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if not item.future.done():
+                item.future.set_exception(RuntimeError("SignalChannel stopped"))
+            self._queue.task_done()
         if self._owns_client:
             await self._client.aclose()
 
@@ -345,6 +354,25 @@ class SignalChannel:
             log.warning(
                 "Failed to send Signal reaction %s for ts=%s", emoji, target_ts, exc_info=True
             )
+
+    async def send_typing(self, *, active: bool = True) -> None:
+        account = await self._resolve_account_if_unset()
+        if not account or not self._cfg.signal_owner_uuid:
+            return
+        url = f"{self._cfg.signal_rest_url.rstrip('/')}/v1/typing-indicator/{account}"
+        body = {"recipient": self._cfg.signal_owner_uuid}
+        method = "PUT" if active else "DELETE"
+        try:
+            resp = await self._client.request(
+                method,
+                url,
+                json=body,
+                headers=self._rest_headers(),
+                timeout=5.0,
+            )
+            resp.raise_for_status()
+        except Exception:
+            log.debug("Signal typing indicator (%s) failed (non-fatal)", method, exc_info=True)
 
     async def send_poll(
         self,
@@ -420,6 +448,10 @@ class SignalChannel:
                 result = await self._deliver_item(item)
                 if not item.future.done():
                     item.future.set_result(result)
+            except asyncio.CancelledError:
+                if not item.future.done():
+                    item.future.set_exception(RuntimeError("SignalChannel stopped"))
+                raise
             except Exception as exc:
                 if not item.future.done():
                     item.future.set_exception(exc)
@@ -486,6 +518,18 @@ class SignalChannel:
             try:
                 resp = await self._client.post(url, json=payload, headers=self._rest_headers())
                 resp.raise_for_status()
+            except httpx.HTTPStatusError as exc:
+                last_exc = exc
+                status = exc.response.status_code
+                log.warning(
+                    "Signal outbound attempt %d failed (HTTP %d): %s",
+                    attempt + 1,
+                    status,
+                    exc,
+                )
+                if 400 <= status < 500 and status != 429:
+                    raise
+                continue
             except Exception as exc:
                 last_exc = exc
                 log.warning(
@@ -531,7 +575,12 @@ class SignalChannel:
                         except json.JSONDecodeError:
                             log.debug("Ignoring non-JSON SSE event: %s", sse.data[:120])
                             continue
-                        await self.handle_raw_envelope(raw)
+                        try:
+                            await self.handle_raw_envelope(raw)
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception:
+                            log.warning("Error handling inbound Signal SSE event", exc_info=True)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

@@ -22,6 +22,8 @@ async def test_principal_mcp_tools_contract() -> None:
             return httpx.Response(200, json={"ok": True, "db": True})
         if req.url.path == "/v1/notify":
             return httpx.Response(200, json={"ok": True, "sent_ts": 1234, "chunks": 1})
+        if req.url.path == "/v1/reactions":
+            return httpx.Response(200, json={"ok": True, "emoji": "⏳", "target_ts": 999})
         if req.url.path == "/v1/approvals" and req.method == "POST":
             return httpx.Response(200, json={"id": "AP-01", "status": "approved"})
         if req.url.path == "/v1/approvals" and req.method == "GET":
@@ -41,6 +43,7 @@ async def test_principal_mcp_tools_contract() -> None:
     tool_names = {t.name for t in tools}
     assert tool_names == {
         "principal_notify",
+        "principal_react",
         "principal_ask_approval",
         "principal_list_approvals",
         "principal_ask_poll",
@@ -50,6 +53,7 @@ async def test_principal_mcp_tools_contract() -> None:
 
     assert (await client.health())["ok"] is True
     assert (await client.notify("hello", idempotency_key="k1"))["sent_ts"] == 1234
+    assert (await client.react("⏳", target_ts=999))["ok"] is True
     assert (await client.ask_approval(title="T", summary="S", mode="wait", ttl_seconds=60))[
         "status"
     ] == "approved"
@@ -60,3 +64,99 @@ async def test_principal_mcp_tools_contract() -> None:
 
     for _, _, _, auth in seen:
         assert auth == "Bearer tok-123"
+
+
+@pytest.mark.asyncio
+async def test_principal_mcp_source_env_and_optional_react_target(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("MYPAI_PRINCIPAL_SOURCE", "principal-chat")
+    captured: list[tuple[str, dict[str, Any]]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode()) if req.content else {}
+        captured.append((req.url.path, body))
+        return httpx.Response(200, json={"ok": True})
+
+    client = PrincipalGatewayClient(
+        base_url="http://127.0.0.1:22085",
+        bearer_token="tok-123",
+        transport=httpx.MockTransport(handler),
+    )
+    await client.notify("Hi from chat")
+    await client.react("⏳")
+    await client.ask_approval(title="Check", summary="Ok?", mode="async")
+    await client.start_conversation(topic="T", message="M")
+
+    by_path = {path: body for path, body in captured}
+    assert by_path["/v1/notify"]["source"] == "principal-chat"
+    assert by_path["/v1/approvals"]["source"] == "principal-chat"
+    assert by_path["/v1/conversations/start"]["source"] == "principal-chat"
+    assert by_path["/v1/reactions"] == {"emoji": "⏳"}
+
+
+def test_principal_cli_stdin_file_and_source_env(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """principal-{notify,approval,poll} accept '-' stdin, --file, and MYPAI_PRINCIPAL_SOURCE."""
+    import importlib.machinery
+    import importlib.util
+    import io
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[2]
+    captured: list[tuple[str, dict[str, Any]]] = []
+
+    class _DummyResp:
+        content = b'{"status":"approved","id":"ok"}'
+        text = '{"status":"approved","id":"ok"}'
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return {"status": "approved", "id": "ok"}
+
+    def _fake_post(url: str, *, json: dict[str, Any], **_kw: Any) -> _DummyResp:
+        captured.append((url, json))
+        return _DummyResp()
+
+    def _load_cli(name: str) -> Any:
+        path = repo_root / "bin" / name
+        loader = importlib.machinery.SourceFileLoader(f"cli_{name.replace('-', '_')}", str(path))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        assert spec is not None
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        return mod
+
+    monkeypatch.setenv("MYPAI_PRINCIPAL_SOURCE", "principal-chat")
+    monkeypatch.setattr(httpx, "post", _fake_post)
+
+    # 1. principal-notify: '-' stdin sentinel preserves backticks verbatim
+    notify_mod = _load_cli("principal-notify")
+    monkeypatch.setattr("sys.stdin", io.StringIO("Checked `mypai.yml` ok"))
+    assert notify_mod.main(["--markdown", "-"]) == 0
+    assert captured[-1][1]["text"] == "Checked `mypai.yml` ok"
+    assert captured[-1][1]["source"] == "principal-chat"
+
+    # 2. principal-notify: --file reads UTF-8 body cleanly
+    body_file = tmp_path / "msg.md"
+    body_file.write_text("From file `docs/todo.md`", encoding="utf-8")
+    assert notify_mod.main(["--title", "Report", "--file", str(body_file)]) == 0
+    assert captured[-1][1]["description"] == "From file `docs/todo.md`"
+    assert captured[-1][1]["source"] == "principal-chat"
+
+    # 3. principal-approval: '-' stdin sentinel + --summary-file
+    approval_mod = _load_cli("principal-approval")
+    monkeypatch.setattr("sys.stdin", io.StringIO("Approve `deploy.sh`"))
+    assert approval_mod.main(["--title", "Deploy", "--summary", "-", "--mode", "async"]) == 0
+    assert captured[-1][1]["summary"] == "Approve `deploy.sh`"
+    assert captured[-1][1]["source"] == "principal-chat"
+
+    # 4. principal-poll: '-' stdin sentinel for question
+    poll_mod = _load_cli("principal-poll")
+    monkeypatch.setattr("sys.stdin", io.StringIO("Pick `mode`?"))
+    assert poll_mod.main(["-q", "-", "-o", "A", "-o", "B", "--mode", "async"]) == 0
+    assert captured[-1][1]["question"] == "Pick `mode`?"
+    assert captured[-1][1]["source"] == "principal-chat"

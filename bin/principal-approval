@@ -20,14 +20,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--summary",
         default="",
-        help="Approval summary (or read from stdin if omitted)",
+        help="Approval summary (use '-' or omit with piped stdin to read from stdin)",
+    )
+    parser.add_argument(
+        "-f",
+        "--summary-file",
+        default=None,
+        help="Read approval summary from UTF-8 file (avoids shell quoting issues)",
     )
     parser.add_argument("--risk", choices=("normal", "high"), default="normal")
     parser.add_argument("--mode", choices=("wait", "async"), default="wait")
     parser.add_argument("--ttl", type=int, default=300, help="TTL in seconds (default: 300)")
     parser.add_argument("--callback-url", default=None, help="Async callback URL (e.g. dagu://...)")
     parser.add_argument("-k", "--idempotency-key", default=None, help="Idempotency key")
-    parser.add_argument("--source", default="principal-approval", help="Origin tag")
+    parser.add_argument(
+        "--source",
+        default=os.environ.get("MYPAI_PRINCIPAL_SOURCE", "principal-approval"),
+        help="Origin tag (defaults to $MYPAI_PRINCIPAL_SOURCE or 'principal-approval')",
+    )
     parser.add_argument(
         "--gateway-url",
         default=os.environ.get("PRINCIPAL_GATEWAY_URL", DEFAULT_GATEWAY_URL),
@@ -35,7 +45,14 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     summary = args.summary.strip()
-    if not summary and not sys.stdin.isatty():
+    if args.summary_file:
+        try:
+            with open(args.summary_file, encoding="utf-8") as fh:
+                summary = fh.read().strip()
+        except OSError as exc:
+            print(f"Error reading --summary-file '{args.summary_file}': {exc}", file=sys.stderr)
+            return 2
+    if summary == "-" or (not summary and not sys.stdin.isatty()):
         summary = sys.stdin.read().strip()
     if not summary:
         print("Error: --summary or stdin text is required", file=sys.stderr)

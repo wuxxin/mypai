@@ -14,8 +14,8 @@
 ## 1. Authoritative References (Read First in New Session)
 
 1. [AGENTS.md](../AGENTS.md) — **Mandatory Governance Rule:** escalate architectural & dependency decisions (Arch/AUR system packages vs. `uv` venvs, component boundaries, library selection) to the principal **before** implementing. Prefer clean implementations over workarounds.
-2. [docs/mypai-architecture.md](mypai-architecture.md) — Full post-Paseo architecture (`local-media-mcp` + `peers-mcp` + `mypai-principal-gateway` + `Dagu` + PostgreSQL `:5432`).
-3. [docs/mypai-implementation-plan.md](mypai-implementation-plan.md) — Phases 0–4 deliverables and test batteries.
+2. [docs/phase-plan-architecture.md](phase-plan-architecture.md) — Full post-Paseo architecture (`local-media-mcp` + `peers-mcp` + `mypai-principal-gateway` + `Dagu` + PostgreSQL `:5432`).
+3. [docs/phase-plan-implementation.md](phase-plan-implementation.md) — Phases 0–4 deliverables and test batteries.
 4. [docs/host-topology.md](host-topology.md) — Canonical ports (`:21080` `local-router`, `:20080` Strata `concurrency=1`, `:20082` embeddings, `:20090` Whisper, `:20095` Kokoro, `:20100` imagegen, `:5432` Postgres `pgvector`+`pgroonga`, `:20887–20889` `signal-cli`, `:31337` Pulse).
 5. [skills/sandbox-ctl/SKILL.md](../skills/sandbox-ctl/SKILL.md) — `SANDBOX_CAPS` rules inside the unified `mypai` sandbox.
 
@@ -47,7 +47,7 @@
 
 ## 3. Starting Phase 2 in a Fresh Session
 
-See [docs/mypai-implementation-plan.md](mypai-implementation-plan.md#phase-2-mypai-principal-gateway-22085-postgres-5432-signalsyncthing-alignment-done-verified-live) and [docs/mypai-architecture.md §5](mypai-architecture.md#5-phase-2-airtight-mypai-principal-gateway-specification-12700122085):
+See [docs/phase-plan-implementation.md](phase-plan-implementation.md#phase-2-mypai-principal-gateway-22085-postgres-5432-signalsyncthing-alignment-done-verified-live) and [docs/phase-plan-architecture.md §5](phase-plan-architecture.md#5-phase-2-airtight-mypai-principal-gateway-specification-12700122085):
 
 1. **Approved Stack (`mypai-principal-gateway` `:22085`):** **Python 3.14** using Arch system packages (`python-starlette`, `python-asyncpg`, `python-httpx`, `python-pydantic`, `python-mcp` — already installed; check `uvicorn` in Arch repos; zero new `uv` venvs, ~15–25 MiB RSS).
 2. **Signal & Syncthing Sandbox Alignment:** Configure shared attachment mount (`~/agent-shared/inbox/signal`) between `signal-cli` and `mypai`; evaluate declarative `sandbox-ctl` YAML configs for `signal-ctl` / `syncthing`.

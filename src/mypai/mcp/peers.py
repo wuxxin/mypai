@@ -49,6 +49,7 @@ Role = Literal["peer", "resident", "admin"]
 
 DEFAULT_PULSE_BASE_URL = "http://127.0.0.1:31337"
 DEFAULT_DAGU_BASE_URL = "http://127.0.0.1:22080"
+DEFAULT_GATEWAY_BASE_URL = "http://127.0.0.1:22085"
 DEFAULT_OMP_DAEMON_DIR = "~/.omp/run/daemon"
 TRUTHY_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 PEER_ADDR_RE = re.compile(r"^(?:pid:)?(\d+)(?:/([A-Za-z0-9_.-]+))?$")
@@ -590,7 +591,7 @@ class ManagedPeerManager:
             cwd=str(cwd),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
         )
         worker = ManagedWorker(
             peer_id=peer_id,
@@ -1109,6 +1110,108 @@ def _query_running_dagu_llm_calls(
         return []
 
 
+def _normalize_gateway_session(raw: dict[str, Any]) -> dict[str, Any]:
+    state = str(raw.get("state") or "IDLE")
+    lifecycle = str(raw.get("lifecycle") or state.lower())
+    return {
+        "name": str(raw.get("name") or "principal-chat"),
+        "kind": str(raw.get("kind") or "chat"),
+        "enabled": bool(raw.get("enabled", True)),
+        "start": str(raw.get("start") or "on_demand"),
+        "unload_on_idle": raw.get("unload_on_idle"),
+        "peers_role": str(raw.get("peers_role") or "admin"),
+        "source": "principal-gateway",
+        "gateway_reachable": True,
+        "state": state,
+        "lifecycle": lifecycle,
+        "active": bool(raw.get("active", False)),
+        "busy": bool(raw.get("busy", False)),
+        "pid": raw.get("pid"),
+        "session_id": raw.get("session_id"),
+        "turn_count": int(raw.get("turn_count") or 0),
+        "idle_remaining_s": raw.get("idle_remaining_s"),
+    }
+
+
+def _query_gateway_sessions(
+    gateway_url: str,
+    *,
+    gateway_token: str = "",
+    transport: httpx.BaseTransport | None = None,
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    """Query authenticated mypai-principal-gateway GET /v1/sessions for named sessions."""
+    base = gateway_url.rstrip("/")
+    unreachable_entry: dict[str, Any] = {
+        "name": "principal-chat",
+        "kind": "chat",
+        "enabled": True,
+        "start": "on_demand",
+        "unload_on_idle": None,
+        "peers_role": "admin",
+        "source": "principal-gateway",
+        "gateway_reachable": False,
+        "state": "IDLE",
+        "lifecycle": "stopped",
+        "active": False,
+        "busy": False,
+        "pid": None,
+        "session_id": None,
+        "turn_count": 0,
+        "idle_remaining_s": None,
+    }
+    headers: dict[str, str] = {}
+    if gateway_token:
+        headers["Authorization"] = f"Bearer {gateway_token}"
+    try:
+        with httpx.Client(timeout=1.5, transport=transport) as client:
+            resp = client.get(f"{base}/v1/sessions", headers=headers)
+            if resp.status_code in (401, 403, 503):
+                return {
+                    **unreachable_entry,
+                    "gateway_reachable": True,
+                    "auth_error": resp.status_code,
+                }, []
+            if resp.status_code != 200:
+                return unreachable_entry, []
+            payload = resp.json()
+            if not isinstance(payload, dict):
+                return None, []
+            raw_sessions = payload.get("sessions")
+            named = (
+                [
+                    _normalize_gateway_session(item)
+                    for item in raw_sessions
+                    if isinstance(item, dict)
+                ]
+                if isinstance(raw_sessions, list)
+                else []
+            )
+            if not named:
+                return None, []
+            chat_entry = next(
+                (s for s in named if s.get("kind") == "chat"),
+                None,
+            )
+            return chat_entry, named
+    except Exception:
+        return unreachable_entry, []
+
+
+def _query_principal_chat_status(
+    gateway_url: str,
+    *,
+    gateway_token: str = "",
+    transport: httpx.BaseTransport | None = None,
+) -> dict[str, Any] | None:
+    """Query mypai-principal-gateway /v1/sessions for the configured chat session status."""
+    chat_entry, _ = _query_gateway_sessions(
+        gateway_url,
+        gateway_token=gateway_token,
+        transport=transport,
+    )
+    return chat_entry
+
+
 def create_server(
     *,
     policy: PeersPolicy,
@@ -1119,6 +1222,9 @@ def create_server(
     dagu_username: str = "",
     dagu_password: str = "",
     dagu_transport: httpx.BaseTransport | None = None,
+    gateway_url: str = DEFAULT_GATEWAY_BASE_URL,
+    gateway_token: str = "",
+    gateway_transport: httpx.BaseTransport | None = None,
 ) -> MCPServer:
     server = MCPServer(
         name="peers-mcp",
@@ -1165,6 +1271,11 @@ def create_server(
             password=dagu_password,
             transport=dagu_transport,
         )
+        principal_chat, named_sessions = _query_gateway_sessions(
+            gateway_url,
+            gateway_token=gateway_token,
+            transport=gateway_transport,
+        )
         return {
             "role": policy.role,
             "scope": policy.scope,
@@ -1172,6 +1283,8 @@ def create_server(
             "mesh_connected": mesh_ok,
             "mesh_peers": mesh_peers,
             "managed_workers": [w.snapshot() for w in manager.workers.values()],
+            "principal_chat": principal_chat,
+            "named_sessions": named_sessions,
             "workflow_llm_calls": workflow_llm_calls,
             "host_processes": _scan_host_processes(),
             "pulse": _query_pulse_health(pulse_url),
@@ -1421,8 +1534,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--role",
         choices=("peer", "resident", "admin"),
-        default=os.environ.get("PEERS_ROLE", "peer"),
-        help="Trust role: peer (default), resident (local private access), or admin (full control).",
+        default=None,
+        help="Trust role: peer, resident, or admin (default: PEERS_ROLE env, else resident for --scope=local / peer for sanitized).",
     )
     parser.add_argument(
         "--scope",
@@ -1456,14 +1569,25 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=os.environ.get("DAGU_BASE_URL", DEFAULT_DAGU_BASE_URL),
         help="Dagu REST API base URL for running workflow LLM visibility (default: http://127.0.0.1:22080).",
     )
+    parser.add_argument(
+        "--gateway-url",
+        default=os.environ.get("PRINCIPAL_GATEWAY_URL", DEFAULT_GATEWAY_BASE_URL),
+        help="Principal gateway base URL for principal-chat visibility (default: http://127.0.0.1:22085).",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
+    env_role = os.environ.get("PEERS_ROLE", "").strip().lower()
+    resolved_role = (
+        args.role
+        or (env_role if env_role in ("peer", "resident", "admin") else None)
+        or ("resident" if args.scope == "local" else "peer")
+    )
     policy = PeersPolicy.load(
         scope=args.scope,
-        role=args.role,
+        role=resolved_role,
         cli_allow_lifeos=args.allow_lifeos_delegate,
     )
     title = args.title or ("antigravity-bridge" if args.scope == "sanitized" else "omp-peers")
@@ -1480,6 +1604,8 @@ def main(argv: list[str] | None = None) -> None:
         dagu_url=args.dagu_url,
         dagu_username=os.environ.get("DAGU_AUTH_BASIC_USERNAME", "mypai"),
         dagu_password=os.environ.get("DAGU_AUTH_BASIC_PASSWORD", ""),
+        gateway_url=args.gateway_url,
+        gateway_token=os.environ.get("PRINCIPAL_GATEWAY_TOKEN", ""),
     )
     server.run(transport="stdio")
 

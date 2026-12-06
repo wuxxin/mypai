@@ -1,6 +1,6 @@
 # MyPAI Implementation Plan (Phases 0–5)
 
-Step-by-step execution plan for [docs/mypai-architecture.md](mypai-architecture.md). Every phase leaves the system runnable, reversible, and backed by a **comprehensive automated test battery** (unit + hermetic integration + live smoke).
+Step-by-step execution plan for [docs/phase-plan-architecture.md](phase-plan-architecture.md). Every phase leaves the system runnable, reversible, and backed by a **comprehensive automated test battery** (unit + hermetic integration + live smoke).
 
 > [!IMPORTANT]
 > **Pre-Implementation Gate for Every Python App:** Before writing code for any Python component (`sandbox-ctl`, `mypai-host-helper`, MCP servers, `mypai-principal-gateway`), present the proposed architecture and library choices to the principal and verify whether each dependency is available in **Arch official repos / AUR** vs. requiring a `uv` venv.
@@ -24,6 +24,7 @@ Step-by-step execution plan for [docs/mypai-architecture.md](mypai-architecture.
    - Positive `capabilities:` schema (drop all inverted `disable_*` flags).
    - Uniform extendable keys (`capabilities`, `mounts`, `env`, `secrets`) across `general`, `service`, `isolated_helper`, and `binaries[*]`, with clean deep-merge (`defaults → general → (service | binary) → CLI flags`).
    - **CLI extensions** on `exec`, `run`, `shell`, `hotshell`, `guishell`:
+
      - `--mount <host>:<sandbox>[:ro|rw]` (repeatable)
      - `--secret "VAR=<kpxc-spec>"` (repeatable, resolved in-memory via `kpxc-secret`)
    - **KeePassXC Secret Injection:** Supports `GH_TOKEN=github.com/KPH: ReadOnlyToken` and `kpxc://...` across `general`, `service`, `isolated_helper`, `binaries[*]`, and CLI `--secret` — strictly in-memory, never written to `.service` files on disk.
@@ -72,10 +73,10 @@ Step-by-step execution plan for [docs/mypai-architecture.md](mypai-architecture.
 3. **PostgreSQL Provisioning (`mypai_gateway` on `:5432`):**
    - Enable `vector` + `pgroonga`, apply migrations (`001_initial.sql`: `principal_inbound_dedup`, `principal_approvals`, `principal_conversation_seeds`, `principal_pending_attachments`, `principal_chat_turns`, `principal_chat_summaries`; `002_polls.sql`: `principal_polls`).
 4. **`mypai-principal-gateway` Daemon (`:22085`, `mypai-principal-gateway.service`):**
-   - Full implementation of [docs/mypai-architecture.md §5](mypai-architecture.md#5-phase-2-airtight-mypai-principal-gateway-specification-12700122085): SSE `:20888` reconnect + dedup, serialized REST `:20889` outbound + 3,500-char chunking + `Idempotency-Key`, strict `SIGNAL_OWNER_UUID` allowlist, deterministic priority ladder (Reactions → Quotes → Slash commands incl. `/workflow` [alias `/run`] → Optional Bare Single-Approval → Voice `🎙️` + Whisper `:20090` + dictated header → Attachment-Only 5 s grace + staging → 2.5 s/8 s Coalescer), atomic SQL approvals, `async` 3× retry + `wait` Postgres `LISTEN`, 10 s TTL reaper.
-   - Signal UX & Polls (`002_polls.sql`, `/v1/polls`): native Signal polls via `signal-cli 0.14.10` JSON-RPC (`sendPollCreate` / `sendPollTerminate` on `:20888/api/v1/rpc` with `no-multi` / `poll-timestamp`, single-choice vote auto-close + TTL default auto-close with immediate `reap_expired()` on `wait_for_resolution` timeout); Signal `||spoiler||` (`--spoiler` + `<details>` → `||...||`) keeping executive abstracts above Signal Mobile's ~2,000-char "Weiterlesen" fold; `POST /v1/conversations/start` defaulting to `--markdown` (`text_mode="styled"`).
+   - Full implementation of [docs/phase-plan-architecture.md §5](phase-plan-architecture.md#5-phase-2-airtight-mypai-principal-gateway-specification-12700122085): SSE `:20888` reconnect + dedup, serialized REST `:20889` outbound + 3,500-char chunking + `Idempotency-Key`, strict `SIGNAL_OWNER_UUID` allowlist, deterministic priority ladder (Reactions → Quotes → Slash commands incl. `/workflow` [alias `/run`] → Optional Bare Single-Approval → Voice `🎙️` + Whisper `:20090` + dictated header → Attachment-Only 5 s grace + staging → 2.5 s/8 s Coalescer), atomic SQL approvals, `async` 3× retry + `wait` Postgres `LISTEN`, 10 s TTL reaper.
+   - Signal UX & Polls (`002_polls.sql`, `/v1/polls`): native Signal polls via `signal-cli 0.14.10` JSON-RPC (`sendPollCreate` / `sendPollTerminate` on `:20888/api/v1/rpc` with `no-multi` / `poll-timestamp`, single-choice vote auto-close + TTL default auto-close with immediate `reap_expired()` on `wait_for_resolution` timeout); Signal `||spoiler||` (`--spoiler` + `<details>` → `||...||`) keeping executive abstracts above Signal's observed ≈750–800-char (~18-line) "Weiterlesen" fold; `POST /v1/conversations/start` defaulting to `--markdown` (`text_mode="styled"`).
 5. **LifeOS Principal Tools (Replacing Stock macOS iMessage / Tex):**
-   - `principal-mcp` (`src/mypai/mcp/principal.py`, `bin/principal-mcp`: `principal_notify`, `principal_ask_approval`, `principal_ask_poll`, `principal_list_approvals`, `principal_start_conversation`, `principal_gateway_health`) + `bin/principal-{notify,approval,poll}` CLIs for Pulse/Vigil (`VIGIL_SEND=principal`) and Dagu steps.
+   - `principal-mcp` (`src/mypai/mcp/principal.py`, `bin/principal-mcp`: `principal_notify`, `principal_ask_approval`, `principal_ask_poll`, `principal_list_approvals`, `principal_start_conversation`, `principal_react`, `principal_gateway_health`) + `bin/principal-{notify,approval,poll}` CLIs for Pulse/Vigil (`VIGIL_SEND=principal`) and Dagu steps.
    - Optional `OmpHooksBridge.ts` approval escalation to `POST :22085/v1/approvals` (`mode: "wait"`): covers both headless `PreToolUse` `ask` and interactive `tool_approval_requested` via `omp >= 19.4.3`'s programmatic approval-answering API (`#21356`, first answer — terminal or Signal — wins and closes the terminal dialog).
 
 ### Phase 2 Test Battery
@@ -118,33 +119,42 @@ Step-by-step execution plan for [docs/mypai-architecture.md](mypai-architecture.
 - **`agy` CLI flags & `--mode auto`:** all flags (`--output-format stream-json`, `--dangerously-skip-permissions`, `--print-timeout 5m`) must precede `-p "<prompt>"`; `--mode auto` is unavailable on this account, so post-approval headless coding uses `--dangerously-skip-permissions`.
 - **`agy` OAuth & `dbus: false` boundary:** `agy` stores its JSON OAuth token in GNOME Keyring over D-Bus (`org.freedesktop.secrets`), with `composite_token_storage.go` file fallback when logged in without D-Bus; `mypai.service` stays `dbus: false`, and clean headless `agy` credential/keyring handling is deferred to Phase 5 (`service-split` / `isolated_helper`).
 - **`omp --only-mcp=` trap:** empty `--only-mcp=` disables the allow-list (loads all MCPs); always pass `--only-mcp=local-tools` (or `--no-tools`).
-- **Signal Mobile "Weiterlesen" (~2,000 chars) & spoilers:** keep 3,500-char chunking while placing a short executive abstract up top and verbose details in `||spoiler||` (`--spoiler` / `<details>` → `||...||`).
+- **Signal "Weiterlesen" (≈750–800 chars / ~18 lines) & spoilers:** keep 3,500-char chunking while placing a short executive abstract up top and verbose details in `||spoiler||` (`--spoiler` / `<details>` → `||...||`).
 
 ---
 
-## Phase 4 — Continuous LifeOS Principal Chat & Syncthing Extension
+## Phase 4 — Continuous LifeOS Principal Chat *(Done)*
 
-**Goal:** Enable seamless, continuous Signal chat with LifeOS (Scenario 4) with 60-minute idle teardown (0 MiB `omp` RAM when idle), Postgres `pgvector` + `pgroonga` hybrid RRF recall on wake, in-flight `steer`-by-default (`/queue` `follow_up` / `/abort`) handling, and optional Syncthing principal folder watcher integration.
+**Goal:** Enable seamless, continuous Signal chat with LifeOS (Scenario 4) backed by declarative `gateway.sessions` in `mypai.yml`, `NamedSessionManager`, shared `OmpRpcProcess` (`16 MiB` stream buffer), 60-minute idle teardown (`0 MiB` `omp` RAM when idle), Postgres `pgvector` + `pgroonga` hybrid RRF recall on wake, `role='system'` gateway event continuity, and in-flight `steer`-by-default (`/queue` `follow_up` / `/abort`) handling. *(Syncthing principal folder watching is deferred to Phase 5.)*
 
 ### Deliverables
-1. **Chat Lifecycle Manager inside `mypai-principal-gateway`:**
-   - State machine (`IDLE → WAKING → ACTIVE → RETAINING → IDLE`) with startup crash-recovery reconciliation.
-   - **Wake + Recall:** Single-query Postgres CTE fusing `pgvector` HNSW + `pgroonga` over `principal_chat_summaries` + last 8–10 `principal_chat_turns` + optional `principal_conversation_seeds.context_ref`.
-   - also make sure that agent gets not only the chat but also the other send system messages from inside and gateway commands and gateway answers (eg. aproval or workflow start or any other / command so agent knows whats going on, and not blind to it)
-   - **Live Session:** Launches/drives `lifeos` (`omp --mode rpc` directly — no Paseo hop) inside `mypai` sandbox with caller-chosen `--session-id` / RPC `open_session(sessionId)` (`omp >= 19.4.2`) and RPC backpressure delta-merging (`#16139`), streams verbatim reply back to Signal, embeds (`:20082`) and persists turns in Postgres. Use `agent://peers?json` (`#21567`) for structured peer discovery and `--agent-name` (`#21415`) for rule scoping.
-   - **In-Flight Handling:** `👀` reaction + RPC **`steer`** by default for extra messages or late-arriving attachments while Strata is busy (so the principal redirects immediately without waiting for a long turn); `/queue <msg>` → RPC `follow_up`; `/abort` → RPC `abort`.
-   - **1h Sliding Idle Timer (or `/close` / `/new`):** Distills 5–8 bullet summary → embeds (`:20082`) → saves to `principal_chat_summaries` → cleanly shuts down `omp --mode rpc` so `OmpHooksBridge.ts` fires `SessionEnd` into native LifeOS `USER/MEMORY`.
-2. **Optional Syncthing Principal Folder Channel:** Watch synced principal inbox/outbox folders in `mypai-principal-gateway` using the same dedup/staging pipeline.
+1. **Declarative `gateway.sessions`, `NamedSessionManager` & Shared `OmpRpcProcess`:**
+   - `mypai.yml` (`hooks.install` → `~/.config/mypai/mypai.yml`) declares `gateway.sessions` (including `unload_on_idle`, `turn_timeout_seconds`, `peers_role`, `start: on_demand|always`, `restart_on_crash`) as the single explicit source of truth (no silent fallback to hidden defaults).
+   - `NamedSessionManager` (`src/mypai/gateway/sessions.py`) manages `kind: chat` (`LifeOSChatController`) and `kind: agent` (`ManagedAgentSession`) entries, runs the 30 s supervisor crash-backoff loop, exposes Bearer-authenticated `/v1/sessions` / `/v1/sessions/{name}` / `/v1/sessions/{name}/start` / `/v1/sessions/{name}/stop` routes (contrasting with minimal unauthenticated `GET /health`), and populates `peers-mcp:list_peers` via `PRINCIPAL_GATEWAY_TOKEN`.
+   - `OmpRpcProcess` (`src/mypai/gateway/rpc_process.py`) provides shared `--rpc` subprocess lifecycle, `16 MiB` (`RPC_STREAM_LIMIT_BYTES`) stream buffering, continuous async `stderr` draining, sliding idle timers, `MYPAI_PRINCIPAL_SOURCE` child env attribution, and graceful `stdin` EOF shutdown.
+   - `omp/agent/mcp.json` passes `["--scope=local"]` without hardcoded `--role=resident`, letting `PEERS_ROLE` (e.g., `bin/lifeos --peers-role admin`) take effect cleanly.
+2. **`LifeOSChatController` & Single Entrypoint (`bin/lifeos`):**
+   - Lifecycle state machine (`IDLE → WAKING → ACTIVE → RETAINING → IDLE`) in `src/mypai/gateway/chat.py`, launching `bin/lifeos --rpc --name principal-chat --session-id <uuid> --quiet --peers-role admin --append-prompt-text <SIGNAL_CHAT_PREAMBLE> --no-title --no-judge --no-spotlight` (`PEERS_ROLE=admin`; finer coordinator/role split deferred to Phase 5).
+   - Named session `principal-chat` joins `daemon.sock` so it is always visible in `peers-mcp:list_peers` and 0-LLM `/status` live mesh probes (`_read_live_mesh_peers()`).
+   - **Startup crash recovery (`reconcile_orphaned_sessions()`):** Automatically summarizes any unsummarized past sessions via `:21080/v1/chat/completions` (`router_base_url`).
+3. **Wake, Hybrid RRF Recall & Gateway Event Ledger:**
+   - Single-query Postgres CTE (`GatewayDatabase.hybrid_rrf_recall()`) fusing `pgvector` HNSW + `pgroonga` (using `pgroonga_query_escape()`) over `principal_chat_summaries` + `principal_chat_turns` (with automatic `pgroonga`-only fallback when `:20082` embeddings are unavailable), plus recent turns and optional `principal_conversation_seeds.context_ref` / pending approval context.
+   - **Gateway `role='system'` ledger:** Slash commands, Signal approval/poll resolutions, `POST /v1/notify`, `POST /v1/approvals`, `POST /v1/polls`, and `POST /v1/conversations/start` record `role='system'` rows in `principal_chat_turns` tracked via `last_seen_turn_id` watermark and injected as `[Gateway activity since last message]` so `principal-chat` never runs blind to gateway-handled actions.
+4. **Output Contract, Reactions, Typing & Idle Teardown:**
+   - **`principal_notify`-first output contract:** `principal-chat` replies via `principal_notify` (or `principal_ask_poll`, attributed strictly when `source == chat.name` via `MYPAI_PRINCIPAL_SOURCE`) and uses `principal_react` (`POST /v1/reactions`, 7th `principal-mcp` tool) sparsely (`⏳`/`🔍` for slow turns, since Signal Mobile buzzes on reactions). Regular assistant text stays internal unless `principal_notify` was skipped, in which case the controller delivers `format_markdown_for_signal(raw_text)` as a fallback safety net.
+   - **Live typing indicators:** Pulses `PUT :20889/v1/typing-indicator/{account}` every `10 s` while generating and clears with `DELETE` on completion/shutdown.
+   - **In-flight handling:** `👀` reaction + RPC **`steer`** by default for extra messages or late-arriving attachments while busy; `/queue <msg>` → RPC `follow_up`; `/abort` → RPC `abort`.
+   - **60m Sliding Idle Timer (or `/close` / `/new`):** Requests 5–8 bullet JSON `SUMMARY_PROMPT` → embeds (`:20082`) → saves to `principal_chat_summaries` → closes `stdin` cleanly so `OmpHooksBridge.ts` fires `SessionEnd` into native LifeOS `USER/MEMORY`.
 
-### Phase 4 Test Battery
-- **Unit & Integration:** State machine transitions (`IDLE → WAKING → ACTIVE → RETAINING → IDLE`), crash recovery on gateway restart, Postgres hybrid RRF recall accuracy (German compound words via `pgroonga` + semantic similarity via `pgvector`), in-flight `steer`-by-default / `/queue` `follow_up` / `/abort` without spawning a second `omp`.
-- **Live End-to-End Smoke:** Send voice note + mid-turn redirect text + late image attachment → verify single `omp` session & immediate `steer` → trigger `/close` (and verify 1h idle timer) → confirm 0 MiB `omp` RAM + Postgres summary + `SessionEnd` hook → send follow-up referencing earlier topic and verify seamless continuity.
+### Phase 4 Test Battery *(Passing)*
+- **Unit & Integration:** `NamedSessionManager` & `/v1/sessions*` lifecycle (`start: always` supervisor, `/stop` manual pause, disabled `409`, minimal `/health` vs authenticated `/v1/sessions`), `OmpRpcProcess`, `MYPAI_PRINCIPAL_SOURCE` turn attribution, `PEERS_ROLE` precedence in `peers-mcp`, `IDLE → WAKING → ACTIVE → RETAINING → IDLE` transitions, startup crash recovery via `:21080/v1/chat/completions`, Postgres hybrid RRF recall (with `pgroonga_query_escape()` and `pgroonga`-only fallback), `role='system'` event ledger watermark, `principal_notify`-first + fallback delivery, `POST /v1/reactions` / `principal_react`, typing indicator `PUT`/`DELETE`, 0-LLM `/status` `daemon.sock` probe, and in-flight `steer` / `follow_up` / `abort`.
+- **Live End-to-End Smoke:** Voice note + mid-turn redirect + late image attachment → single `principal-chat` session (`list_peers`) & immediate `steer` → `/close` / 60m idle teardown → `0 MiB` `omp` RAM + Postgres summary + `SessionEnd` hook → follow-up wake recalling prior context.
 
 ---
 
-## Phase 5 — LifeOS Recanonicalization, User-Repo Cleanup, TS/Node Migration, Reintegration & Service/Secrets Hardening
+## Phase 5 — LifeOS Recanonicalization, User-Repo Cleanup, TS/Node Migration, Syncthing Watcher, Reintegration & Service/Secrets Hardening
 
-**Goal:** Rebuild a clean, hash-verified canonical LifeOS installation and overlay system, declutter the private user git repository, establish a clean TypeScript + `node_modules` dependency structure, reintegrate LifeOS & Pulse onto all Phase 1–4 capabilities (`Dagu`, `:22085`, `:21080`, `peers-mcp`), and refine service splits and login-delayed KeePassXC secret startup.
+**Goal:** Rebuild a clean, hash-verified canonical LifeOS installation and overlay system, declutter the private user git repository, establish a clean TypeScript + `node_modules` dependency structure, add the Syncthing drop-folder watcher (deferred from Phase 4), reintegrate LifeOS & Pulse onto all Phase 1–4 capabilities (`Dagu`, `:22085`, `:21080`, `peers-mcp`), refine the `PEERS_ROLE` split, and harden service splits and login-delayed KeePassXC secret startup.
 
 ### Deliverables
 1. **Fresh Canonical LifeOS Install & Hash-Based Overlay Detection:**
@@ -156,12 +166,16 @@ Step-by-step execution plan for [docs/mypai-architecture.md](mypai-architecture.
 3. **Runtime Dependency Audit & Clean TS / `node_modules` Structure:**
    - Build automated detection mapping which LifeOS modules, hooks, and scripts require which `node_modules`, Bun APIs, or external runtimes.
    - Migrate `mypai` to a clean, reproducible TypeScript + `node_modules` layout (clear package/workspace boundaries, pinned lockfile, deterministic install hook).
-4. **Full Reintegration with Phases 1–4:**
+4. **Full Reintegration with Phases 1–4 & Finer `PEERS_ROLE` Split:**
    - Rewire LifeOS & Pulse channels (Vigil, notifications, approvals, scheduled workflows, voice/media) onto `mypai-principal-gateway` (`:22085`), `Dagu` (`:22080`), `local-router` (`:21080`), and `peers-mcp` (`daemon.sock`), removing legacy/redundant glue.
-5. **Service Split Rethink & Login-Delayed Secret Service:**
+   - Replace `principal-chat`'s temporary `PEERS_ROLE=admin` with a finer coordinator/role split.
+5. **Syncthing Principal Drop-Folder Watcher (Option A, Deferred from Phase 4):**
+   - Watch synced principal drop folders via Linux `inotify` inside `mypai-principal-gateway`, reusing `ChannelAdapter`, `MediaPipeline`, and `principal_inbound_dedup`.
+   - Guard explicitly against **resync storms** (startup watermark, event coalescing/batching, and rate-limited summary notifications instead of 1-notify-per-file when a phone reconnects or Syncthing re-indexes).
+6. **Service Split Rethink & Login-Delayed Secret Service:**
    - Re-evaluate `mypai.service` vs. dedicated systemd user units (who owns Pulse, `mypai-principal-gateway`, `Dagu`, and helpers; least-privilege secret & mount scopes per unit), including clean headless `agy` credential/keyring handling (`org.freedesktop.secrets` vs. `composite_token_storage.go` file fallback while keeping `mypai.service` `dbus: false`) via the service-split and `isolated_helper` design.
    - Extend `sandbox-ctl`'s host secret service (`*-secrets.service`) and boot startup so `mypai` and related services start with a **~1-minute post-login delay** (e.g., systemd user timer / delayed startup target + graceful KeePassXC unlock wait/backoff) instead of aborting or failing when KeePassXC is not yet unlocked at login.
-6. **Slim Host-Helper Piping (`isolated_helper` — Principal AFK/Presence & GNOME GUI Notifications):**
+7. **Slim Host-Helper Piping (`isolated_helper` — Principal AFK/Presence & GNOME GUI Notifications):**
    - Implement `bin/mypai-host-helper.py` (`mypai-helper.service`, enabled in `mypai.yml`) exposing a narrow Unix socket (`$XDG_RUNTIME_DIR/mypai-helper/helper.sock`) into the sandbox without exposing full host D-Bus.
    - Provide **principal active/away/AFK presence** queries and opt-in **GNOME desktop notifications** (`org.freedesktop.Notifications`) so `mypai-principal-gateway` (`:22085`) can route notifications based on presence (desktop GUI toast vs. Signal phone) while keeping the sandbox boundary minimal.
 

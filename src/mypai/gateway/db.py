@@ -217,3 +217,386 @@ class GatewayDatabase:
             return val == 1
         except Exception:
             return False
+
+    async def has_pgroonga(self) -> bool:
+        try:
+            val = await self.pool.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pgroonga')"
+            )
+            return bool(val)
+        except Exception:
+            return False
+
+    async def insert_conversation_seed(
+        self,
+        *,
+        sent_ts: int,
+        channel: str,
+        source: str,
+        topic: str,
+        message: str,
+        context_ref: dict[str, Any],
+        ttl_seconds: float,
+    ) -> int | None:
+        val = await self.pool.fetchval(
+            """
+            INSERT INTO principal_conversation_seeds
+                (sent_ts, channel, source, topic, message, context_ref, expires_at)
+            VALUES ($1, $2, $3, $4, $5, $6, now() + make_interval(secs => $7))
+            ON CONFLICT (sent_ts) DO NOTHING
+            RETURNING id
+            """,
+            sent_ts,
+            channel,
+            source,
+            topic,
+            message,
+            context_ref,
+            ttl_seconds,
+        )
+        return int(val) if val is not None else None
+
+    async def insert_chat_turn(
+        self,
+        *,
+        session_id: str,
+        channel: str,
+        role: str,
+        content: str,
+        attachments: list[dict[str, Any]] | None = None,
+        embedding: list[float] | None = None,
+    ) -> int:
+        row_id = await self.pool.fetchval(
+            """
+            INSERT INTO principal_chat_turns
+                (session_id, channel, role, content, attachments, embedding)
+            VALUES ($1, $2, $3, $4, $5::jsonb, $6)
+            RETURNING id
+            """,
+            session_id,
+            channel,
+            role,
+            content,
+            attachments or [],
+            embedding,
+        )
+        return int(row_id)
+
+    async def update_chat_turn_embedding(self, turn_id: int, embedding: list[float]) -> None:
+        await self.pool.execute(
+            "UPDATE principal_chat_turns SET embedding = $2 WHERE id = $1",
+            turn_id,
+            embedding,
+        )
+
+    async def latest_chat_turn_id(self) -> int:
+        val = await self.pool.fetchval("SELECT COALESCE(MAX(id), 0) FROM principal_chat_turns")
+        return int(val or 0)
+
+    async def fetch_system_events_since(
+        self, after_id: int, *, limit: int = 30
+    ) -> list[dict[str, Any]]:
+        rows = await self.pool.fetch(
+            """
+            SELECT id, session_id, channel, role, content, attachments, created_at
+            FROM principal_chat_turns
+            WHERE role = 'system' AND id > $1
+            ORDER BY id ASC
+            LIMIT $2
+            """,
+            after_id,
+            limit,
+        )
+        return [dict(r) for r in rows]
+
+    async def fetch_recent_chat_turns(self, *, limit: int = 10) -> list[dict[str, Any]]:
+        rows = await self.pool.fetch(
+            """
+            SELECT id, session_id, channel, role, content, attachments, created_at
+            FROM (
+                SELECT id, session_id, channel, role, content, attachments, created_at
+                FROM principal_chat_turns
+                WHERE role <> 'system'
+                ORDER BY id DESC
+                LIMIT $1
+            ) recent
+            ORDER BY id ASC
+            """,
+            limit,
+        )
+        return [dict(r) for r in rows]
+
+    async def hybrid_rrf_recall(
+        self,
+        query_text: str,
+        query_embedding: list[float] | None,
+        *,
+        summary_limit: int = 4,
+        turn_limit: int = 4,
+        exclude_session_id: str | None = None,
+        rrf_k: int = 60,
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Single-query Postgres hybrid RRF recall (pgvector HNSW + pgroonga FTS)."""
+        use_pgroonga = await self.has_pgroonga()
+        clean_query = query_text.strip()
+
+        summaries = await self._rrf_query_summaries(
+            clean_query,
+            query_embedding,
+            limit=summary_limit,
+            use_pgroonga=use_pgroonga,
+            rrf_k=rrf_k,
+        )
+        turns = await self._rrf_query_turns(
+            clean_query,
+            query_embedding,
+            limit=turn_limit,
+            exclude_session_id=exclude_session_id,
+            use_pgroonga=use_pgroonga,
+            rrf_k=rrf_k,
+        )
+        return {"summaries": summaries, "turns": turns}
+
+    async def _rrf_query_summaries(
+        self,
+        query_text: str,
+        query_embedding: list[float] | None,
+        *,
+        limit: int,
+        use_pgroonga: bool,
+        rrf_k: int,
+    ) -> list[dict[str, Any]]:
+        if limit <= 0:
+            return []
+        if query_embedding is not None and use_pgroonga and query_text:
+            rows = await self.pool.fetch(
+                """
+                WITH vec AS (
+                    SELECT id, ROW_NUMBER() OVER (ORDER BY embedding <=> $1) AS r
+                    FROM principal_chat_summaries
+                    WHERE embedding IS NOT NULL
+                    ORDER BY embedding <=> $1
+                    LIMIT 20
+                ),
+                fts AS (
+                    SELECT id, ROW_NUMBER() OVER (ORDER BY pgroonga_score(tableoid, ctid) DESC) AS r
+                    FROM principal_chat_summaries
+                    WHERE summary_text &@~ pgroonga_query_escape($2)
+                    ORDER BY pgroonga_score(tableoid, ctid) DESC
+                    LIMIT 20
+                ),
+                fused AS (
+                    SELECT
+                        COALESCE(vec.id, fts.id) AS id,
+                        COALESCE(1.0 / ($3 + vec.r), 0.0) + COALESCE(1.0 / ($3 + fts.r), 0.0) AS rrf_score
+                    FROM vec
+                    FULL OUTER JOIN fts ON vec.id = fts.id
+                )
+                SELECT s.id, s.session_id, s.summary_text, s.topics, s.turn_count,
+                       s.started_at, s.ended_at, fused.rrf_score
+                FROM fused
+                JOIN principal_chat_summaries s ON s.id = fused.id
+                ORDER BY fused.rrf_score DESC, s.ended_at DESC
+                LIMIT $4
+                """,
+                query_embedding,
+                query_text,
+                float(rrf_k),
+                limit,
+            )
+            return [dict(r) for r in rows]
+
+        if query_embedding is not None:
+            rows = await self.pool.fetch(
+                """
+                SELECT id, session_id, summary_text, topics, turn_count, started_at, ended_at,
+                       1.0 - (embedding <=> $1) AS rrf_score
+                FROM principal_chat_summaries
+                WHERE embedding IS NOT NULL
+                ORDER BY embedding <=> $1
+                LIMIT $2
+                """,
+                query_embedding,
+                limit,
+            )
+            return [dict(r) for r in rows]
+
+        if use_pgroonga and query_text:
+            rows = await self.pool.fetch(
+                """
+                SELECT id, session_id, summary_text, topics, turn_count, started_at, ended_at,
+                       pgroonga_score(tableoid, ctid) AS rrf_score
+                FROM principal_chat_summaries
+                WHERE summary_text &@~ pgroonga_query_escape($1)
+                ORDER BY pgroonga_score(tableoid, ctid) DESC, ended_at DESC
+                LIMIT $2
+                """,
+                query_text,
+                limit,
+            )
+            if rows:
+                return [dict(r) for r in rows]
+
+        # Graceful recency fallback when neither embedding nor FTS matched
+        rows = await self.pool.fetch(
+            """
+            SELECT id, session_id, summary_text, topics, turn_count, started_at, ended_at,
+                   0.0 AS rrf_score
+            FROM principal_chat_summaries
+            ORDER BY ended_at DESC
+            LIMIT $1
+            """,
+            limit,
+        )
+        return [dict(r) for r in rows]
+
+    async def _rrf_query_turns(
+        self,
+        query_text: str,
+        query_embedding: list[float] | None,
+        *,
+        limit: int,
+        exclude_session_id: str | None,
+        use_pgroonga: bool,
+        rrf_k: int,
+    ) -> list[dict[str, Any]]:
+        if limit <= 0:
+            return []
+        excl = exclude_session_id or ""
+        if query_embedding is not None and use_pgroonga and query_text:
+            rows = await self.pool.fetch(
+                """
+                WITH vec AS (
+                    SELECT id, ROW_NUMBER() OVER (ORDER BY embedding <=> $1) AS r
+                    FROM principal_chat_turns
+                    WHERE embedding IS NOT NULL AND role <> 'system' AND session_id <> $5
+                    ORDER BY embedding <=> $1
+                    LIMIT 20
+                ),
+                fts AS (
+                    SELECT id, ROW_NUMBER() OVER (ORDER BY pgroonga_score(tableoid, ctid) DESC) AS r
+                    FROM principal_chat_turns
+                    WHERE content &@~ pgroonga_query_escape($2) AND role <> 'system' AND session_id <> $5
+                    ORDER BY pgroonga_score(tableoid, ctid) DESC
+                    LIMIT 20
+                ),
+                fused AS (
+                    SELECT
+                        COALESCE(vec.id, fts.id) AS id,
+                        COALESCE(1.0 / ($3 + vec.r), 0.0) + COALESCE(1.0 / ($3 + fts.r), 0.0) AS rrf_score
+                    FROM vec
+                    FULL OUTER JOIN fts ON vec.id = fts.id
+                )
+                SELECT t.id, t.session_id, t.channel, t.role, t.content, t.created_at, fused.rrf_score
+                FROM fused
+                JOIN principal_chat_turns t ON t.id = fused.id
+                ORDER BY fused.rrf_score DESC, t.created_at DESC
+                LIMIT $4
+                """,
+                query_embedding,
+                query_text,
+                float(rrf_k),
+                limit,
+                excl,
+            )
+            return [dict(r) for r in rows]
+
+        if query_embedding is not None:
+            rows = await self.pool.fetch(
+                """
+                SELECT id, session_id, channel, role, content, created_at,
+                       1.0 - (embedding <=> $1) AS rrf_score
+                FROM principal_chat_turns
+                WHERE embedding IS NOT NULL AND role <> 'system' AND session_id <> $3
+                ORDER BY embedding <=> $1
+                LIMIT $2
+                """,
+                query_embedding,
+                limit,
+                excl,
+            )
+            return [dict(r) for r in rows]
+
+        if use_pgroonga and query_text:
+            rows = await self.pool.fetch(
+                """
+                SELECT id, session_id, channel, role, content, created_at,
+                       pgroonga_score(tableoid, ctid) AS rrf_score
+                FROM principal_chat_turns
+                WHERE content &@~ pgroonga_query_escape($1) AND role <> 'system' AND session_id <> $3
+                ORDER BY pgroonga_score(tableoid, ctid) DESC, created_at DESC
+                LIMIT $2
+                """,
+                query_text,
+                limit,
+                excl,
+            )
+            return [dict(r) for r in rows]
+
+        return []
+
+    async def upsert_chat_summary(
+        self,
+        *,
+        session_id: str,
+        summary_text: str,
+        topics: list[str],
+        turn_count: int,
+        started_at: Any,
+        ended_at: Any,
+        embedding: list[float] | None = None,
+    ) -> None:
+        await self.pool.execute(
+            """
+            INSERT INTO principal_chat_summaries
+                (session_id, summary_text, topics, turn_count, started_at, ended_at, embedding)
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
+            ON CONFLICT (session_id) DO UPDATE
+                SET summary_text = EXCLUDED.summary_text,
+                    topics = EXCLUDED.topics,
+                    turn_count = EXCLUDED.turn_count,
+                    ended_at = EXCLUDED.ended_at,
+                    embedding = COALESCE(EXCLUDED.embedding, principal_chat_summaries.embedding)
+            """,
+            session_id,
+            summary_text,
+            topics,
+            turn_count,
+            started_at,
+            ended_at,
+            embedding,
+        )
+
+    async def fetch_orphaned_sessions(self) -> list[dict[str, Any]]:
+        """Find sessions with principal/assistant turns that lack a persisted summary."""
+        rows = await self.pool.fetch(
+            """
+            SELECT
+                t.session_id,
+                COUNT(*) AS turn_count,
+                MIN(t.created_at) AS started_at,
+                MAX(t.created_at) AS ended_at
+            FROM principal_chat_turns t
+            WHERE t.session_id <> 'gateway'
+              AND t.role IN ('principal', 'assistant')
+              AND NOT EXISTS (
+                  SELECT 1 FROM principal_chat_summaries s
+                  WHERE s.session_id = t.session_id
+              )
+            GROUP BY t.session_id
+            ORDER BY MAX(t.created_at) ASC
+            """
+        )
+        return [dict(r) for r in rows]
+
+    async def fetch_session_turns(self, session_id: str) -> list[dict[str, Any]]:
+        rows = await self.pool.fetch(
+            """
+            SELECT id, session_id, channel, role, content, attachments, created_at
+            FROM principal_chat_turns
+            WHERE session_id = $1
+            ORDER BY id ASC
+            """,
+            session_id,
+        )
+        return [dict(r) for r in rows]

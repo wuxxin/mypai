@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import os
 import re
 from datetime import datetime, timezone
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from mypai.gateway.sessions import NamedSessionManager
 
 from mypai.gateway.approvals import (
     ApprovalService,
@@ -68,6 +73,7 @@ class InboundRouter:
         workflows: WorkflowTrigger,
         chat: ChatController,
         polls: PollService | None = None,
+        sessions: NamedSessionManager | None = None,
     ) -> None:
         self._cfg = config
         self._db = db
@@ -77,6 +83,7 @@ class InboundRouter:
         self._workflows = workflows
         self._chat = chat
         self._polls = polls
+        self._sessions = sessions
 
         # 5s attachment-only grace state
         self._grace_task: asyncio.Task[None] | None = None
@@ -89,16 +96,113 @@ class InboundRouter:
         self._coalesce_attachments: list[StagedAttachment] = []
         self._coalesce_seed: dict[str, Any] | None = None
         self._coalesce_approval_ctx: dict[str, Any] | None = None
+        self._coalesce_envelope_ts: int | None = None
         self._coalesce_channel: str = channel.name
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
+
+    async def _log_system_event(self, content: str) -> None:
+        """Persist a gateway-handled event as role='system' so principal-chat never loses context."""
+        if self._db is None or not hasattr(self._db, "insert_chat_turn"):
+            return
+        try:
+            await self._db.insert_chat_turn(
+                session_id="gateway",
+                channel=self._channel.name,
+                role="system",
+                content=content[:600],
+            )
+        except Exception:
+            log.debug("Could not log gateway system event", exc_info=True)
+
+    async def _read_live_mesh_peers(self) -> list[dict[str, Any]]:
+        """Deterministic 0-LLM probe of omp daemon.sock roster for /status (never wakes an LLM)."""
+        daemon_dir = self._cfg.omp_daemon_dir
+        sock_path = daemon_dir / "daemon.sock"
+        token_path = daemon_dir / "token"
+        if not sock_path.exists() or not token_path.is_file():
+            return []
+        writer: asyncio.StreamWriter | None = None
+        try:
+            token = token_path.read_text(encoding="utf-8").strip()
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_unix_connection(str(sock_path)),
+                timeout=0.5,
+            )
+            hello = {
+                "v": 1,
+                "token": token,
+                "client": {
+                    "pid": os.getpid(),
+                    "build": "gateway-status",
+                    "exe": [],
+                    "project": os.getcwd(),
+                },
+            }
+            writer.write((json.dumps(hello) + "\n").encode("utf-8"))
+            await writer.drain()
+            await asyncio.wait_for(reader.readline(), timeout=0.5)
+
+            attach = {
+                "id": "1",
+                "op": "attach",
+                "unit": {"kind": "agents", "scope": {"kind": "global"}, "key": "room"},
+            }
+            writer.write((json.dumps(attach) + "\n").encode("utf-8"))
+            await writer.drain()
+            ack_raw = await asyncio.wait_for(reader.readline(), timeout=0.5)
+            ack = json.loads(ack_raw.decode("utf-8", errors="replace"))
+            if not ack.get("ok"):
+                return []
+
+            # Read initial roster push if pushed within 150ms
+            try:
+                roster_raw = await asyncio.wait_for(reader.readline(), timeout=0.15)
+                msg = json.loads(roster_raw.decode("utf-8", errors="replace"))
+                if isinstance(msg, dict) and msg.get("t") == "roster":
+                    peers = msg.get("peers")
+                    if isinstance(peers, list):
+                        return [
+                            p for p in peers if isinstance(p, dict) and p.get("pid") != os.getpid()
+                        ]
+            except TimeoutError:
+                pass
+            return []
+        except Exception:
+            return []
+        finally:
+            if writer is not None:
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except Exception:
+                    pass
+
+    def _spawn_bg(self, coro: Any, *, name: str) -> asyncio.Task[Any]:
+        task = asyncio.create_task(coro, name=name)
+        self._bg_tasks.add(task)
+
+        def _done(t: asyncio.Task[Any]) -> None:
+            self._bg_tasks.discard(t)
+            if not t.cancelled():
+                exc = t.exception()
+                if exc is not None:
+                    log.warning("Router background task %s failed: %s", name, exc)
+
+        task.add_done_callback(_done)
+        return task
 
     async def stop(self) -> None:
-        for task in (self._grace_task, self._coalesce_task, self._coalesce_cap_task):
-            if task is not None and not task.done():
-                task.cancel()
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    pass
+        tasks: list[asyncio.Task[Any]] = [
+            t
+            for t in (self._grace_task, self._coalesce_task, self._coalesce_cap_task)
+            if t is not None and not t.done()
+        ]
+        tasks.extend(t for t in list(self._bg_tasks) if not t.done())
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._bg_tasks.clear()
 
     async def handle_event(self, event: InboundEvent) -> None:
         """Main entrypoint for all allowlisted, deduplicated inbound events."""
@@ -110,10 +214,16 @@ class InboundRouter:
         # Priority 1b: Native Signal poll vote (0 ms)
         if event.event_kind == "poll_vote":
             if self._polls is not None and event.poll_target_ts is not None:
-                await self._polls.handle_vote(
+                voted = await self._polls.handle_vote(
                     poll_target_ts=event.poll_target_ts,
                     option_indexes=event.poll_option_indexes,
                 )
+                if voted is not None:
+                    await self._channel.send_reaction("✅", event.poll_target_ts)
+                    await self._log_system_event(
+                        f"Principal voted on poll {voted['id']} ({voted['question']}): "
+                        f"{voted.get('selected_options', [])}"
+                    )
             return
 
         # Priority 5: Voice note (audio/*) -> Whisper -> re-enter router
@@ -162,11 +272,14 @@ class InboundRouter:
                         note=note,
                     )
                     if resolved is not None:
-                        await self._channel.send_message(
-                            format_approval_outcome(
-                                resolved, decision, dagu_base_url=self._cfg.dagu_base_url
-                            ),
-                            text_mode="styled",
+                        outcome_msg = format_approval_outcome(
+                            resolved, decision, dagu_base_url=self._cfg.dagu_base_url
+                        )
+                        await self._channel.send_message(outcome_msg, text_mode="styled")
+                        note_part = f" (note: {note})" if note else ""
+                        await self._log_system_event(
+                            f"Principal swipe-replied {decision} on {resolved['id']} "
+                            f"({resolved['title']}){note_part}"
                         )
                     return
                 # Question on a pending approval -> keep pending, route to chat with context
@@ -181,7 +294,7 @@ class InboundRouter:
 
         # Priority 3: Slash command (0 ms, deterministic)
         if text.startswith("/"):
-            await self._handle_slash_command(text, all_attachments)
+            await self._handle_slash_command(text, all_attachments, envelope_ts=event.envelope_ts)
             return
 
         # Priority 4: Optional bare single-approval shortcut (normal risk, <5m old)
@@ -227,15 +340,20 @@ class InboundRouter:
             resolved_by="signal:reaction",
         )
         if resolved is not None:
-            await self._channel.send_message(
-                format_approval_outcome(resolved, decision, dagu_base_url=self._cfg.dagu_base_url),
-                text_mode="styled",
+            outcome_msg = format_approval_outcome(
+                resolved, decision, dagu_base_url=self._cfg.dagu_base_url
+            )
+            await self._channel.send_message(outcome_msg, text_mode="styled")
+            await self._log_system_event(
+                f"Principal reacted {emoji} -> {decision} on {resolved['id']} ({resolved['title']})"
             )
 
     async def _handle_slash_command(
         self,
         text: str,
         attachments: list[StagedAttachment],
+        *,
+        envelope_ts: int | None = None,
     ) -> None:
         parts = text.split(maxsplit=2)
         cmd = parts[0].lower()
@@ -273,32 +391,67 @@ class InboundRouter:
                     msg = f"⚠️ **Not pending** · `{ap_id}` is not pending or has expired."
                 await self._channel.send_message(msg, text_mode="styled")
             else:
-                await self._channel.send_message(
-                    format_approval_outcome(
-                        resolved, decision, dagu_base_url=self._cfg.dagu_base_url
-                    ),
-                    text_mode="styled",
+                outcome_msg = format_approval_outcome(
+                    resolved, decision, dagu_base_url=self._cfg.dagu_base_url
                 )
+                await self._channel.send_message(outcome_msg, text_mode="styled")
+                await self._log_system_event(f"Principal ran `{text}` -> {outcome_msg}")
             return
 
         if cmd == "/status":
             pending = await self._approvals.list_active_pending()
             chat_st = self._chat.status()
             active_wf = await self._workflows.active_runs()
+            mesh_peers = await self._read_live_mesh_peers()
             state_str = str(chat_st.get("state", "IDLE")).lower()
+            lifecycle_str = str(chat_st.get("lifecycle") or chat_st.get("phase") or "ready")
+            chat_detail = (
+                f"`{state_str}`"
+                if lifecycle_str.lower() == state_str
+                else f"`{state_str}` ({lifecycle_str})"
+            )
+            if chat_st.get("active"):
+                turns = chat_st.get("turn_count", 0)
+                idle_rem = chat_st.get("idle_remaining_s")
+                idle_min = (
+                    f", {int(round(float(idle_rem) / 60.0))}m idle left"
+                    if idle_rem is not None
+                    else ""
+                )
+                chat_detail = f"`{state_str}` · {turns} turns{idle_min}"
             sections = [f"⚙️ **Status** · Chat {state_str} · {len(pending)} pending"]
             bullets = [
-                f"• **Chat:** `{state_str}` ({chat_st.get('phase', 'ready')})",
-                f"• **Pending:** {len(pending)}",
+                f"• **Chat:** {chat_detail}",
             ]
+            if self._sessions is not None:
+                extra_sessions = [
+                    s for s in self._sessions.status() if s.get("name") != chat_st.get("name")
+                ]
+                if extra_sessions:
+                    summary_parts = [
+                        f"`{s['name']}` ({str(s.get('state', 'IDLE')).lower()}, {s.get('start', 'on_demand')})"
+                        for s in extra_sessions[:6]
+                    ]
+                    bullets.append(f"• **Sessions:** {', '.join(summary_parts)}")
+            bullets.append(f"• **Pending:** {len(pending)}")
             for ap in pending[:5]:
                 bullets.append(f"  • `{format_approval_badge(ap)}` {ap['title']}")
             bullets.append(f"• **Active workflows:** {len(active_wf)}")
             for run in active_wf[:5]:
                 bullets.append(f"  • `{run['name']}` ({run['status']}) `{run['dagRunId'][:8]}`")
+            if mesh_peers:
+                peer_names = ", ".join(
+                    str(p.get("title") or p.get("pid") or "?") for p in mesh_peers[:5]
+                )
+                bullets.append(f"• **Mesh peers:** {len(mesh_peers)} ({peer_names})")
             bullets.append(f"• **Dagu UI:** {self._cfg.dagu_base_url.rstrip('/')}/")
             sections.append("\n".join(bullets))
-            await self._channel.send_message("\n\n".join(sections), text_mode="styled")
+            status_msg = "\n\n".join(sections)
+            await self._channel.send_message(status_msg, text_mode="styled")
+            await self._log_system_event(
+                f"Principal ran `/status` -> Chat {state_str}, {len(pending)} pending approvals, "
+                f"{len(active_wf)} active workflows"
+            )
             return
 
         if cmd in ("/workflow", "/run"):
@@ -307,6 +460,7 @@ class InboundRouter:
             else:
                 reply = await self._workflows.trigger(arg1, rest, attachments=attachments or None)
             await self._channel.send_message(reply, text_mode="styled")
+            await self._log_system_event(f"Principal ran `{text}` -> {reply[:240]}")
             return
 
         if cmd in ("/abort", "/stop"):
@@ -317,23 +471,49 @@ class InboundRouter:
                 else "ℹ️ **Idle** · no active LifeOS turn to abort."
             )
             await self._channel.send_message(msg, text_mode="styled")
+            await self._log_system_event(f"Principal ran `{cmd}` -> {msg}")
             return
 
         if cmd == "/close":
-            res = await self._chat.close_session(reason="slash-close")
-            msg = (
-                "💤 **Closed** LifeOS session."
-                if res.get("closed")
-                else "ℹ️ **Idle** · no active LifeOS session."
-            )
-            await self._channel.send_message(msg, text_mode="styled")
+
+            async def _run_close() -> None:
+                if self._chat.is_busy:
+                    await self._chat.abort()
+                res = await self._chat.close_session(reason="slash-close")
+                msg = (
+                    "💤 **Closed** LifeOS session."
+                    if res.get("closed")
+                    else "ℹ️ **Idle** · no active LifeOS session."
+                )
+                await self._channel.send_message(msg, text_mode="styled")
+                await self._log_system_event(f"Principal ran `/close` -> {msg}")
+
+            if self._chat.is_active or self._chat.is_busy:
+                if envelope_ts is not None:
+                    await self._channel.send_reaction("⏳", envelope_ts)
+                self._spawn_bg(_run_close(), name="slash-close")
+            else:
+                await _run_close()
             return
 
         if cmd == "/new":
-            await self._chat.reset_session()
-            await self._channel.send_message(
-                "💎 **Ready** for a fresh LifeOS session.", text_mode="styled"
-            )
+
+            async def _run_new() -> None:
+                if self._chat.is_busy:
+                    await self._chat.abort()
+                await self._chat.reset_session()
+                msg = "💎 **Ready** for a fresh LifeOS session."
+                await self._channel.send_message(msg, text_mode="styled")
+                await self._log_system_event(
+                    "Principal ran `/new` -> started fresh LifeOS session."
+                )
+
+            if self._chat.is_active or self._chat.is_busy:
+                if envelope_ts is not None:
+                    await self._channel.send_reaction("⏳", envelope_ts)
+                self._spawn_bg(_run_new(), name="slash-new")
+            else:
+                await _run_new()
             return
 
         if cmd == "/queue":
@@ -343,17 +523,17 @@ class InboundRouter:
                     "⚠️ **Usage** · `/queue <message>`", text_mode="styled"
                 )
                 return
-            if self._chat.is_active:
-                await self._chat.follow_up(queued_text, attachments or None)
-                await self._channel.send_message(
-                    "📥 **Queued** follow-up message.", text_mode="styled"
-                )
-            else:
-                await self._route_chat_text(
-                    self._channel.name,
-                    queued_text,
-                    attachments=attachments,
-                )
+            if self._chat.is_active and self._chat.is_busy:
+                if await self._chat.follow_up(queued_text, attachments or None):
+                    await self._channel.send_message(
+                        "📥 **Queued** follow-up message.", text_mode="styled"
+                    )
+                    return
+            await self._route_chat_text(
+                self._channel.name,
+                queued_text,
+                attachments=attachments,
+            )
             return
 
         await self._channel.send_message(
@@ -396,9 +576,13 @@ class InboundRouter:
             resolved_by="signal:bare",
         )
         if resolved is not None:
-            await self._channel.send_message(
-                format_approval_outcome(resolved, decision, dagu_base_url=self._cfg.dagu_base_url),
-                text_mode="styled",
+            outcome_msg = format_approval_outcome(
+                resolved, decision, dagu_base_url=self._cfg.dagu_base_url
+            )
+            await self._channel.send_message(outcome_msg, text_mode="styled")
+            await self._log_system_event(
+                f"Principal bare-replied '{bare_word}' -> {decision} on {resolved['id']} "
+                f"({resolved['title']})"
             )
         return True
 
@@ -455,11 +639,11 @@ class InboundRouter:
         if not staged_list:
             return
 
-        # If LifeOS is actively generating, late attachment -> react 👀 + steer immediately
+        # If LifeOS is actively generating, late attachment -> steer first, then react 👀
         if self._chat.is_active and self._chat.is_busy:
-            await self._channel.send_reaction("👀", event.envelope_ts)
-            await self._chat.steer("", attachments=staged_list)
-            return
+            if await self._chat.steer("", attachments=staged_list):
+                await self._channel.send_reaction("👀", event.envelope_ts)
+                return
 
         self._grace_attachments.extend(staged_list)
         if self._grace_task is not None and not self._grace_task.done():
@@ -490,15 +674,35 @@ class InboundRouter:
             return
 
         if self._chat.is_active and all(_is_image_attachment(a) for a in items):
-            reply = await self._chat.handle_turn(
-                ChatTurnInput(channel=channel_name, text="", attachments=items)
+            await self._run_turn_safe(
+                ChatTurnInput(
+                    channel=channel_name,
+                    text="",
+                    attachments=items,
+                    envelope_ts=items[-1].envelope_ts,
+                )
             )
-            if reply:
-                await self._channel.send_message(reply)
             return
 
         names = ", ".join(a.file_path.name for a in items)
         await self._channel.send_message(f"📎 Saved {names}. Reply with instructions.")
+
+    async def _run_turn_safe(self, turn: ChatTurnInput) -> None:
+        try:
+            reply = await self._chat.handle_turn(turn)
+            if reply:
+                await self._channel.send_message(reply, text_mode="styled")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.warning("Chat turn execution failed", exc_info=True)
+            try:
+                await self._channel.send_message(
+                    f"⚠️ **LifeOS error** · {exc}",
+                    text_mode="styled",
+                )
+            except Exception:
+                pass
 
     async def _route_chat_text(
         self,
@@ -510,12 +714,21 @@ class InboundRouter:
         approval_ctx: dict[str, Any] | None = None,
         envelope_ts: int | None = None,
     ) -> None:
-        # In-flight message while LifeOS is actively generating -> default steer immediately
+        # In-flight message while LifeOS is actively generating -> steer first, react 👀 on success
         if self._chat.is_active and self._chat.is_busy:
-            if envelope_ts is not None:
-                await self._channel.send_reaction("👀", envelope_ts)
-            await self._chat.steer(text, attachments=attachments)
-            return
+            steer_text = text
+            steer_atts = list(attachments) if attachments else []
+            # Preserve chronological ordering if bubbles buffered during WAKING
+            if self._coalesce_texts or self._coalesce_attachments:
+                buffered_text = "\n\n".join(self._coalesce_texts)
+                steer_text = "\n\n".join(p for p in (buffered_text, steer_text) if p)
+                steer_atts = list(self._coalesce_attachments) + steer_atts
+                self._coalesce_texts.clear()
+                self._coalesce_attachments.clear()
+            if await self._chat.steer(steer_text, attachments=steer_atts or None):
+                if envelope_ts is not None:
+                    await self._channel.send_reaction("👀", envelope_ts)
+                return
 
         # Sliding 2.5s coalescer with 8s hard cap
         self._coalesce_channel = channel_name
@@ -526,6 +739,8 @@ class InboundRouter:
             self._coalesce_seed = seed
         if approval_ctx is not None:
             self._coalesce_approval_ctx = approval_ctx
+        if envelope_ts is not None:
+            self._coalesce_envelope_ts = envelope_ts
 
         if self._coalesce_task is not None and not self._coalesce_task.done():
             self._coalesce_task.cancel()
@@ -569,28 +784,33 @@ class InboundRouter:
         in_mem_atts = list(self._coalesce_attachments)
         seed = self._coalesce_seed
         approval_ctx = self._coalesce_approval_ctx
+        envelope_ts = self._coalesce_envelope_ts
         channel_name = self._coalesce_channel
 
         self._coalesce_texts.clear()
         self._coalesce_attachments.clear()
         self._coalesce_seed = None
         self._coalesce_approval_ctx = None
+        self._coalesce_envelope_ts = None
 
         db_atts = await self._media.consume_pending_attachments(channel_name)
         seen_paths = {a.file_path for a in in_mem_atts}
         merged_atts = in_mem_atts + [a for a in db_atts if a.file_path not in seen_paths]
 
-        reply = await self._chat.handle_turn(
-            ChatTurnInput(
-                channel=channel_name,
-                text=combined_text,
-                attachments=merged_atts,
-                seed=seed,
-                approval_context=approval_ctx,
-            )
+        task = self._spawn_bg(
+            self._run_turn_safe(
+                ChatTurnInput(
+                    channel=channel_name,
+                    text=combined_text,
+                    attachments=merged_atts,
+                    seed=seed,
+                    approval_context=approval_ctx,
+                    envelope_ts=envelope_ts,
+                )
+            ),
+            name="chat-turn",
         )
-        if reply:
-            await self._channel.send_message(reply)
+        await task
 
     async def _consume_seed(self, sent_ts: int) -> dict[str, Any] | None:
         row = await self._db.pool.fetchrow(

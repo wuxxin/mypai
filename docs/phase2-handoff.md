@@ -9,8 +9,8 @@
 ## 1. Authoritative References (Read First in New Session)
 
 1. [AGENTS.md](../AGENTS.md) — Repo layout, discipline, and governance rules.
-2. [docs/mypai-architecture.md](mypai-architecture.md) — Full Phases 0–5 architecture.
-3. [docs/mypai-implementation-plan.md](mypai-implementation-plan.md) — Phases 0–5 deliverables & test batteries.
+2. [docs/phase-plan-architecture.md](phase-plan-architecture.md) — Full Phases 0–5 architecture.
+3. [docs/phase-plan-implementation.md](phase-plan-implementation.md) — Phases 0–5 deliverables & test batteries.
 4. [docs/diagrams.md](diagrams.md) — Mermaid architecture diagrams (system overview & 5 focused detail views).
 
 ---
@@ -45,7 +45,7 @@
 
 ## 3. Starting Phase 3 (`Dagu` Workflow Engine `:22080`) in a Fresh Session
 
-See [docs/mypai-implementation-plan.md](mypai-implementation-plan.md#phase-3-dagu-workflow-engine-22080-done-verified-live) and [docs/mypai-architecture.md §6](mypai-architecture.md#6-phase-3-dagu-workflow-engine-22080-done):
+See [docs/phase-plan-implementation.md](phase-plan-implementation.md#phase-3-dagu-workflow-engine-22080-done-verified-live) and [docs/phase-plan-architecture.md §6](phase-plan-architecture.md#6-phase-3-dagu-workflow-engine-22080-done):
 
 1. **Install & supervise `dagu`** (~30 MiB Go single binary, `dagu.service` on `127.0.0.1:22080`, canonical DAGs in `workflows/dagu/` synced to `~/.config/dagu/dags/`).
 2. **Register Dagu's built-in MCP server** (`dagu_read`, `dagu_change`, `dagu_execute`) in both `omp/agent/mcp.json` and `gemini/config/mcp_config.json`.

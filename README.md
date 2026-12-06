@@ -1,164 +1,133 @@
-# mypai — a private, local-first **Personal AI Assistant**
+# mypai — Private, Local-First Personal AI Assistant
 
-- **LifeOS** — Intent engineering platform and DA (Digital Assistant) system that articulates done, hill-climbs from current state to ideal state, and verifies claims via tool evidence.
-- **Oh-My-Pi (`omp`)** — High-performance agent execution harness with native tool orchestration, subagents, and extensibility.
-- **Local inference service wrappers** `submodules/agents-shared` (local-router, chat, embeddings, reranking, STT, TTS, image generation) and `sandbox-ctl` environment isolation.
-- **Arch Linux PKGBUILDs** for customized local inference and agents `submodules/aur-packages` binaries.
+**MyPAI** unifies **LifeOS** (intent engineering & Digital Assistant), **Oh-My-Pi (`omp`)** (local-first agent harness), **Antigravity (`agy` / GUI)** (cloud coding harness), local GPU/iGPU inference (`local-router` `:21080`), declarative sandboxing (`sandbox-ctl`), a deterministic **Principal Gateway** (`:22085` + PostgreSQL `:5432` + Signal), and the **Dagu** workflow engine (`:22080`) on bare-metal Arch/Manjaro Linux.
 
 ---
 
-## Core System Components
+## Architecture Overview (Phases 0–4 Live, Phase 5 Target)
 
-- **Local Inference (`submodules/agents-shared/`)**:
-    - `local-router` on port `:21080` (OpenAI-compatible unified router for chat, embedding, rerank, vision, STT, TTS, imagegen).
-- **Sandboxing (`submodules/agents-shared/`)**:
-    - Python `sandbox-ctl` (`submodules/agents-shared/scripts/sandbox-ctl`) with declarative [`mypai.yml`](mypai.yml) (`profiles`, `wrapper`, `desktop`, `isolated_helper`, `SANDBOX_CAPS`, and in-memory **KeePassXC secret injection**) unifying **`omp`**, **`agy`**, **`antigravity`**, **`lifeos`**, and **`ephemeral-*`** in one `mypai` sandbox.
-- **Agent Harnesses (`omp/agent/`, `gemini/`, `skills/`, `plugins/`)**:
-    - Base `omp` configuration (`config.yml`, `models.yml`, `lsp.json`, `mcp.json`) and Antigravity/Gemini configuration (`gemini/config/`).
-    - Specialist agent roster (`agents/orchestrator.md`, `scout.md`, `debugger.md`, `reviewer.md`, `security-reviewer.md`, `task.md`, `writer.md`, `patcher.md`, `librarian.md`, `designer.md`).
-    - Shared engineering skills (`skills/`) and plugin bundles (`plugins/`) rolled out to both `omp` and `gemini`, with per-harness overrides in `omp/agent/{skills,plugins}` and `gemini/config/{skills,plugins}`.
-    - Claude Code hooks bridge extension (`extensions/OmpHooksBridge.ts`).
-- **Shared MCP Spine (`src/mypai/mcp/`, `bin/{local-tools,peers-mcp,principal-mcp,workflow-mcp}`)**:
-    - Four Arch-Python stdio MCP servers (zero new `uv` venvs, zero Node daemons):
-      - **`local-tools`** (`:21080`, `src/mypai/mcp/local_tools.py`): `list_media_models`, `transcribe_audio` (`whisper-1`), `speak_text` (`kokoro`), `embed_text` (`qwen3-embedding`), `generate_image` (`z-image-turbo`).
-      - **`peers-mcp`** (unified cross-harness visibility, live steering & workers): `peers_policy`, `list_peers` (live `daemon.sock` `agents/room` roster + managed workers + `antigravity-gui` + Pulse `/healthz` + running Dagu LLM steps as `<run_id>/workflow:<dag>:<step>` with `actable: false`), `send_peer` (steers live `omp`/`lifeos` over `daemon.sock` or managed `omp-rpc`/`agy-acp` workers, `wait_reply=True`), `read_inbox`, `spawn_peer` (`omp-rpc` / `agy-acp`), `abort_peer` / `stop_peer`, `run_once` (delegating to canonical Tier B `ephemeral-omp` / `ephemeral-agy` wrappers). Explicit `--role=peer|resident|admin` policy (`gemini` = `peer`, `omp`/`lifeos` = `resident`, `admin` = unrestricted opt-in): `peer` respects `--scope=sanitized` (gating `~/agent-private` behind `--allow-lifeos-delegate` / `PEERS_ALLOW_LIFEOS_DELEGATE=1`) and only aborts/stops its own managed workers; `resident` accesses `~/agent-private` without controlling external peers; `admin` permits full control. Excluded from headless/ephemeral runners (`ephemeral-omp`, `ephemeral-agy`, `ephemeral-lifeos`, `claude-shim.py`, and spawned `omp` children which receive `--only-mcp=local-tools`).
-      - **`principal-mcp`** (`:22085`, `src/mypai/mcp/principal.py`): `principal_gateway_health`, `principal_notify` (text, `--markdown`, `--spoiler`, structured cards), `principal_ask_approval`, `principal_ask_poll` (native Signal polls with auto-close on vote & TTL default), `principal_list_approvals`, `principal_start_conversation` (backed by `mypai-principal-gateway` + PostgreSQL `:5432` + Signal `:20888`/`:20889`, alongside CLI helpers `bin/principal-notify`, `bin/principal-approval`, and `bin/principal-poll`).
-      - **`workflow-mcp`** (`:22080/mcp`, `src/mypai/mcp/workflow.py`): stdio-to-Streamable-HTTP bridge to Dagu's built-in MCP server (`dagu_read`, `dagu_change`, `dagu_execute`) authenticated via KeePassXC (`kpxc://mypai/mypai@dagu.localhost`).
-- **Principal Gateway (`:22085`) & Workflow Engine (`Dagu` `:22080`)**:
-    - Supervised as sidecars inside `mypai.service` alongside Pulse (`:31337`).
-    - `mypai-principal-gateway` handles deterministic Signal I/O (including Markdown styling, structured cards, spoilers, and native polls), atomic approvals, voice STT, attachment staging, `/workflow` / `/status`, and bidirectional `dagu://` approval callbacks (`src/mypai/gateway/workflow.py`).
-    - `Dagu` v2.28.1 runs canonical DAGs from `workflows/dagu/dags/` (`multimodal-ingest`, `hybrid-coding`, `daily-digest`) inheriting `workflows/dagu/base.yaml` consts (`${consts.PRINCIPAL_GATEWAY}`, `${consts.LOCAL_ROUTER}`, `${consts.DAGU_URL}`) with global `local` (`max_concurrency: 1`) and `cloud` (`max_concurrency: 2`) queues and native `approval:` gates.
-- **LifeOS Integration (`~/.omp/LIFEOS` via `~/.claude` symlink)**:
-    - Primary immediate engineering effort: layering LifeOS into OMP (basically working, actively undergoing adjustments).
-    - Private data repo of record in `~/agent-private/lifeos` (v8 layout: `USER/` with `MEMORY/` under it, single-file `TELOS.md`; `LIFEOS_CONFIG_DIR` exported by the launcher).
-    - Pulse dashboard on port `:31337`, supervised as the primary service of the systemd user unit `~/.config/systemd/user/mypai.service` (`service.cmd` in [`mypai.yml`](mypai.yml); periodic jobs run as `[[job]]` entries in `USER/CONFIG/PULSE.user.toml` or via `bin/lifeos-workflows-tick.ts`).
-    - `OmpHooksBridge.ts` translating Claude Code hook events (`SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`/`PostToolUseFailure`, `Stop`, `SessionEnd`, `PermissionRequest`) for OMP, with incremental transcript mirroring under `~/.claude/lifeos-bridge-transcripts/` and live per-session `session_id` isolation.
-    - Utility inference compatibility via [`bin/claude-shim.py`](bin/claude-shim.py) (documented in [`docs/lifeos-omp-architecture.md`](docs/lifeos-omp-architecture.md)).
+- **Local Inference (`submodules/agents-shared`, `:21080`):** OpenAI-compatible `local-router` frontending Strata chat/vision (`:20080`, `qwen3.8-flash-next`, strict `concurrency=1`), `Qwen3-Embedding-0.6B` (`:20082`), `whisper-server` STT (`:20090`), `kokoro-onnx` TTS (`:20095`), and on-demand `sd-server` imagegen (`:20100`).
+- **Unified Sandbox & Secrets (`mypai.yml` + `sandbox-ctl`):** One declarative `mypai` sandbox (`~/.local/sandbox/mypai`) hosting `omp`, `agy`, `antigravity`, `lifeos`, and `ephemeral-*`, with host-side KeePassXC injection (`mypai-secrets.service` → RAM-only `0600` `%t/sandbox-ctl/mypai.env`).
+- **4-Server Arch-Python Stdio MCP Spine (`src/mypai/mcp/`, `bin/`):**
+  - **`local-tools`** (`:21080`): `list_media_models`, `transcribe_audio`, `speak_text`, `embed_text`, `generate_image`.
+  - **`peers-mcp`** (`daemon.sock` + `:22085` + `:22080`): `peers_policy`, `list_peers` (live `omp` `agents/room` v3 mesh + Pulse `/healthz` + Dagu running steps `status=1` + authenticated `GET /v1/sessions` `named_sessions`), `send_peer`, `read_inbox`, `spawn_peer` (`omp-rpc` / `agy-acp`), `abort_peer`, `stop_peer`, and `run_once`. Enforces `--role=peer|resident|admin` / `PEERS_ROLE` and `--scope=sanitized|local` (`~/agent-shared` open; `~/agent-private/lifeos` gated).
+  - **`principal-mcp`** (`:22085`, 7 tools): `principal_gateway_health`, `principal_notify`, `principal_ask_approval`, `principal_ask_poll`, `principal_list_approvals`, `principal_start_conversation`, and `principal_react` (defaulting `source` from `MYPAI_PRINCIPAL_SOURCE`).
+  - **`workflow-mcp`** (`:22080/mcp`): stdio-to-Streamable-HTTP bridge to Dagu's built-in MCP server (`dagu_read`, `dagu_change`, `dagu_execute`).
+- **Principal Gateway (`mypai-principal-gateway`, `:22085`) & PostgreSQL 18 (`:5432`):** Supervised inside `mypai.service` alongside Pulse (`:31337`). Handles Signal SSE (`:20888`) / serialized REST (`:20889`), strict `SIGNAL_OWNER_UUID` allowlist, 7-level zero-LLM routing, atomic SQL single-winner approvals + native Signal polls, Whisper STT, shared attachment staging (`~/agent-shared/inbox/signal/`), declarative `gateway.sessions` (`NamedSessionManager` + shared `OmpRpcProcess`), and Phase 4 on-demand `principal-chat` (`0 MiB` `omp` RAM when `IDLE`, `pgvector` + `pgroonga` hybrid RRF recall, `role='system'` ledger, `steer`/`follow_up`/`abort`, 60m idle teardown).
+- **Workflow Engine (`Dagu` v2.28.1, `:22080`):** Source-built Arch package supervised inside `mypai.service`. Runs canonical DAGs from `workflows/dagu/dags/` (`multimodal-ingest`, `hybrid-coding`, `daily-digest`) with shared `workflows/dagu/base.yaml` consts, `local` (`max_concurrency: 1`) and `cloud` (`max_concurrency: 2`) queues, bidirectional Signal/Web UI `approval:` gates, and Tier B `ephemeral-*` step runners.
+- **LifeOS Integration (`~/.omp/LIFEOS` via `~/.claude` symlink):** Private data repo in `~/agent-private/lifeos` (`USER/`, `MEMORY/`, `TELOS.md`), `OmpHooksBridge.ts` translating Claude Code hook events for `omp` (with incremental transcripts and bidirectional tool approvals), and `bin/claude-shim.py` keeping headless LifeOS micro-calls strictly local.
+- **Phase 5 Target Architecture:** Canonical LifeOS reinstall + SHA-256 hash manifest for low-cost overlay/drift detection, interactive `~/agent-private/lifeos` git cleanup, reproducible TypeScript / `node_modules` workspace layout, full LifeOS/Pulse reintegration onto Phases 1–4 (`Dagu`, `:22085`, `:21080`, `peers-mcp`) with finer `PEERS_ROLE` splits, Syncthing `inotify` drop-folder watcher, service-split rethink with ~1-minute post-login KeePassXC startup delay, and `isolated_helper` (`mypai-helper.service` `helper.sock`) for host AFK/presence routing & opt-in GNOME desktop notifications.
 
 ---
 
-## Setup & Installation
+## Repository Layout
+
+| Path | Role |
+| :--- | :--- |
+| [`mypai.yml`](mypai.yml) | Declarative `sandbox-ctl` config (`general`, `profiles`, `hooks`, `service` + sidecars, `gateway.sessions`, `isolated_helper`, `wrapper`, `desktop`). |
+| `omp/agent/` | Canonical `omp` profile (`config.yml`, `models.yml`, `lsp.json`, `mcp.json`, `agents/`, `commands/`, `extensions/`, `memorybanks/`, `prompts/`, per-harness `skills/` & `plugins/`). |
+| `gemini/` | Canonical Antigravity/Gemini profile (`config/config.json`, `config/mcp_config.json`, `GEMINI.md`, per-harness `skills/` & `plugins/`). |
+| `skills/`, `plugins/` | Shared skills and plugin bundles deployed to both `~/.omp/agent/` and `~/.gemini/config/`. |
+| `lifeos/omp/` | LifeOS workspace `.omp/` (`config.yml` pinning all roles/agents to local `qwen3.8-flash-next`, `WATCHDOG.{yml,md}`). |
+| `bin/`, `src/mypai/` | Entrypoints (`lifeos`, `ephemeral-{omp,agy,lifeos}`, `claude-shim.py`, `lifeos-workflows-tick.ts`, `local-tools`, `peers-mcp`, `principal-mcp`, `workflow-mcp`, `principal-{notify,approval,poll}`, `mypai-principal-gateway`, `membank-ctl`) and Python gateway/MCP packages. |
+| `workflows/dagu/` | Canonical Dagu server config (`config.yaml`, `base.yaml`, `local`/`cloud` queues) and starter DAGs (`dags/*.yaml`) synced to `~/.config/dagu/`. |
+| `src/omp-lifeos-overlay/` | Shadow copies + `MANIFEST.md` of host-owned LifeOS source edits. |
+| `submodules/agents-shared` | Local inference stack (`local-router` `:21080`) and Python `sandbox-ctl`. |
+| `submodules/aur-packages` | Custom Arch PKGBUILDs (`oh-my-pi-git`, `dagu`, etc.). |
+| `docs/` | Reference architecture, phase plans, topology, gateway spec, runtime docs, handoffs, and Mermaid schematics. |
+
+---
+
+## Setup & Profile Sync
 
 ### Prerequisites
 
-- **OS**: Arch Linux (or Arch-based distribution like Manjaro / CachyOS).
-- **Hardware**: AMD GPU with ROCm/HIP support (or CUDA / CPU fallback).
-- **Tooling**: `git`, `python3`, `uv` package manager, `bun`, `curl`, GNU `make`.
+- **OS:** Arch Linux / Manjaro / CachyOS (`git`, `python3`, `uv`, `bun`, `curl`, `jq`, `httpie`, GNU `make`, PostgreSQL 18 with `pgvector` + `pgroonga`, `signal-cli`).
+- **Hardware:** AMD RX 7900 XTX 24 GiB dGPU + Radeon iGPU (or supported ROCm/Vulkan/CPU inference host).
 
-### Clone Repository & Initialize Submodules
+### Clone, Provision Inference & Install Sandbox
 
 ```bash
 git clone --recursive https://github.com/wuxxin/mypai.git
 cd mypai
-```
 
-+ install arch and aur packages, build local packages
-
-### Download Local AI Models
-
-```bash
+# Download local models and install local-inference services (:21080)
 ./submodules/agents-shared/scripts/local-download.sh /data/public/machine-learning/models --all
-```
-
-### Provision Local Inference Services
-
-```bash
 ./submodules/agents-shared/assistants/local-inference.sh install --new-config
+curl http://127.0.0.1:21080/v1/models
 
-# Verify unified local router (:21080)
-curl http://localhost:21080/v1/models
-```
-
-### Provision Unified `mypai` Sandbox, Configure Secrets & Sudo Access
-
-```bash
+# Install sandbox-ctl, KeePassXC secrets, and unified mypai sandbox
 ./submodules/agents-shared/scripts/sandbox-ctl scriptcopy
 ./submodules/agents-shared/scripts/sandbox-ctl system sandbox-sudo.rules install
 ./submodules/agents-shared/scripts/sandbox-ctl secret install
-./submodules/agents-shared/scripts/sandbox-ctl install mypai --new-config-from . --no-start
+./submodules/agents-shared/scripts/sandbox-ctl install mypai --new-config-from .
 ```
 
-### Install & Layer LifeOS into OMP
+`sandbox-ctl install mypai --new-config-from .` runs `mypai.yml`'s `hooks.install` inside the sandbox to sync:
 
-Currently not available, must be reconstructed and redescribed (Phase 5 LifeOS recanonicalization will establish the clean install and overlay manifest workflow).
+- `~/.omp/agent/` and `~/.gemini/config/` (plus shared `skills/` and `plugins/`),
+- `~/agent-private/lifeos/.omp/` (`lifeos/omp/`),
+- `~/.config/dagu/` (`workflows/dagu/`) and `~/.config/mypai/mypai.yml`,
+- `~/.local/bin/` wrappers, CLIs, and MCP servers.
+
+*(Note: Phase 5 LifeOS recanonicalization will establish a fresh canonical LifeOS install and SHA-256 hash manifest workflow for `~/.omp/LIFEOS`.)*
 
 ---
 
-## Operating LifeOS & `omp`
+## Daily Operations
 
-### Interactive Launch
+### Interactive Harnesses & Persistent Services
 
-```bash
-lifeos
-```
-
-`bin/lifeos` exports `LIFEOS_DIR`, `LIFEOS_CWD`, and `LIFEOS_CONFIG_DIR`, then execs `omp --cwd "$LIFEOS_CWD"` with the concatenated LifeOS system prompt + `~/.omp/agent/LIFEOS_OMP_APPEND_SYSTEM.md` (interactive voice is active by default via `OmpHooksBridge.ts`; pass `OMP_VOICE=0` to mute, while `OMP_EPHEMERAL=1` automatically silences `ephemeral-lifeos` runs). Standard `omp` flags pass through (`--offline`, `--no-judge`, `--resume`, etc.).
-
-### Managing Pulse (`:31337`)
-
-Pulse runs supervised as the primary service of `~/.config/systemd/user/mypai.service` (`Restart=always`, configured via `service.cmd` in [`mypai.yml`](mypai.yml)). Periodic jobs run as `[[job]]` entries in `USER/CONFIG/PULSE.user.toml` (or via the `workflows-clock` job calling `lifeos-workflows-tick`):
+- **`lifeos` (`bin/lifeos`):** Exports `LIFEOS_DIR`, `LIFEOS_CWD`, `LIFEOS_CONFIG_DIR`, and runs `omp --cwd "$LIFEOS_CWD"` with LifeOS prompts, `OmpHooksBridge.ts`, and interactive voice (`OMP_VOICE=0` disables voice; supports `--rpc`, `--name`, `--session-id`, `--quiet`, `--peers-role`).
+- **`omp`, `agy`, `antigravity`:** Launched transparently inside the `mypai` sandbox via `~/.local/bin/` wrappers.
+- **`mypai.service` (Pulse `:31337` + Gateway `:22085` + Dagu `:22080`):**
 
 ```bash
 systemctl --user status mypai.service
-# Dashboard: http://localhost:31337
+curl http://127.0.0.1:22085/health
 ```
 
-> **Caveat:** `pulse.ts` ignores `SIGTERM`/`SIGINT` (manual stop requires `SIGKILL`) and refuses a second instance on `:31337` — confirm the old PID is gone before restarting.
+> **Pulse caveat:** `pulse.ts` ignores `SIGTERM`/`SIGINT` (manual restart requires confirming the old PID on `:31337` is gone).
 
-### Syncing Profile & Verifying Hooks
+### Principal Gateway & Signal Chat (`:22085`)
 
-From the `mypai` repository root (outside the sandbox):
+- **Declarative sessions (`mypai.yml` → `~/.config/mypai/mypai.yml`):** `gateway.sessions` is the single explicit source of truth for `NamedSessionManager` (declaring `principal-chat` with `start: on_demand`, `unload_on_idle: 3600`, `peers_role: admin`).
+- **Authenticated vs. minimal probes:** `GET /health` is unauthenticated and minimal (`{ok, db, channel, sse_connected, chat_state}`); `/v1/notify`, `/v1/reactions`, `/v1/approvals*`, `/v1/polls*`, `/v1/conversations/start`, `/v1/chat/*`, and `/v1/sessions*` require `Authorization: Bearer $PRINCIPAL_GATEWAY_TOKEN`.
+- **Signal commands (0-LLM fast paths):** `/approve <n|AP-ID> [note]`, `/deny <n|AP-ID> [note]`, `/status`, `/workflow [list|<name> [params]]` (alias `/run`), `/abort` (`/stop`), `/close`, `/new`, `/queue <msg>`.
+- **Signal UX conventions:** Keep executive summaries above Signal's ≈750–800-char (~18-line) "Weiterlesen" fold, wrap verbose logs in `||spoiler||` (`--spoiler` or `<details>`), and use `http://127.0.0.1:<port>/...` links (Signal Desktop skips `localhost` linkification).
+
+### Dagu Workflows (`:22080`) & MCP Spine
+
+- **Starter DAGs (`workflows/dagu/dags/`):** `multimodal-ingest` (`queue: local`), `hybrid-coding` (`queue: local` + bidirectional `approval:` gate + `ephemeral-agy` + `ephemeral-omp`), and `daily-digest` (`0 8 * * *` cron → `POST /v1/conversations/start`).
+- **Cross-harness MCPs:** `omp/agent/mcp.json` passes `["--scope=local"]` (without hardcoding `--role=resident`, so `PEERS_ROLE` takes effect cleanly); `gemini/config/mcp_config.json` passes `["--role=peer", "--scope=sanitized"]`.
+
+### Ephemeral Execution (Tier B Wrappers)
+
+Use `bin/ephemeral-omp`, `bin/ephemeral-lifeos`, and `bin/ephemeral-agy` for one-shot tasks and Dagu steps without shell history, prompt history, session transcripts, or recursive MCP calls:
 
 ```bash
-./submodules/agents-shared/scripts/sandbox-ctl install mypai --new-config-from .
-make bridge-test    # hermetic Bun behavior suite
-make bridge-smoke   # end-to-end headless hook audit probe
+# Ephemeral coding / research query (memory off, --only-mcp=local-tools)
+ ephemeral-omp -p "Analyze kernel seccomp filters for bwrap nesting"
+
+# Ephemeral LifeOS query (voice automatically silenced via OMP_EPHEMERAL=1)
+ ephemeral-lifeos -p "Summarize today's open commitments"
+
+# Ephemeral cloud agy run (AGY_EPHEMERAL=1 blocks workflow/peers/principal MCPs)
+ ephemeral-agy --output-format stream-json -p "Review this diff"
 ```
+
+*(Leading space avoids recording the command in shell history when `HISTCONTROL=ignorespace` is active; wrappers also export `HISTFILE=/dev/null`.)*
 
 ### Long-Term Memory
 
-Primary long-term memory is `omp`'s internal **Mnemopi** store (`qwen3-embedding` via `:21080`). Hindsight (`:28888`, `bin/membank-ctl`) is retired and kept only as an inactive fallback — see [`docs/omp-runtime.md`](docs/omp-runtime.md#4-active-long-term-memory-mnemopi).
+- **Coding `omp` sessions:** Built-in **Mnemopi** (`memory.backend: mnemopi` in `omp/agent/config.yml`, backed by `qwen3-embedding` via `:21080`). Hindsight (`:28888`, `bin/membank-ctl`) is retired as an inactive fallback.
+- **LifeOS sessions:** Uses `~/agent-private/lifeos/USER/MEMORY` (`lifeos/omp/config.yml` disables Mnemopi auto-recall/retain), while Signal `principal-chat` layers PostgreSQL `pgvector` + `pgroonga` hybrid RRF recall and warm-session summaries on top.
 
 ---
 
-## Ephemeral Execution
+## Specialist Roster, Skills, Plugins & Commands
 
-To perform research or execute tasks without recording shell command history, interactive prompt history, or session transcripts:
-
-| Layer | Persistent Location | Countermeasure |
-| :--- | :--- | :--- |
-| **Shell Command History** | `~/.bash_history` / `~/.zsh_history` | Leading space + `HISTFILE=/dev/null` |
-| **Interactive Prompt History** | `~/.omp/agent/history.db` & `cache/composer.db` | Point `PI_CODING_AGENT_DIR` to ramdisk / temp directory |
-| **Session Transcripts** | `~/.omp/agent/sessions/` (`session.jsonl`) | `--no-session` CLI flag |
-
-### Dedicated Wrappers (`bin/ephemeral-omp` & `bin/ephemeral-lifeos`)
-
-`bin/ephemeral-omp` and `bin/ephemeral-lifeos` (installed to `~/.local/bin/` by [`mypai.yml`](mypai.yml)) automate ephemeral containment:
-
-- Sets `HISTFILE=/dev/null`
-- Allocates an isolated scratch directory in `/tmp` for `PI_CODING_AGENT_DIR`
-- Symlinks static configs (`config.yml`, `models.yml`, `lsp.json`, `mcp.json`, `extensions/`, `skills/`, `tools/`, `commands/`, `prompts/`, `APPEND_SYSTEM.md`, `RULES.md`) so existing models, tools, and append instructions remain fully active
-- Passes `--no-session`, `--no-title`, `--no-judge` (judge calls would steal router slots from the main loop), and `--no-spotlight` (remote output-shaping aux service; nothing consumes shaped results in a one-shot run)
-- Displays the `⚡ EPHEMERAL` statusline badge and `ephemeral` session tag via `OMP_EPHEMERAL=1`
-- Unlinks and removes all traces from `/tmp` on exit (even in hotshell or real host `/tmp`)
-
-```bash
-# General ephemeral research session:
- ephemeral-omp
-
-# One-shot non-interactive research query:
- ephemeral-omp -p "Analyze kernel seccomp filters for bwrap nesting"
-
-# Ephemeral LifeOS session:
- ephemeral-lifeos
-```
-*(Note: The leading space prevents the invocation command from being recorded in shell history).*
-
----
-
-## Specialist Agent Roster
-
-Delegate isolated subtasks via `task(agent: "...")` or `@<role>`:
+### Specialist Subagents (`omp/agent/agents/`)
 
 | Agent | Role | Primary Scope |
 | :--- | :--- | :--- |
@@ -173,44 +142,38 @@ Delegate isolated subtasks via `task(agent: "...")` or `@<role>`:
 | **`@designer`** | UI/UX Specialist | Token-first styling, accessibility, real-surface `browser` verification, `generate_image`. |
 | **`@patcher`** | Mechanical Patcher | Fast single-file edits, typos, narrow `ast_edit` codemods. |
 
+### Shared Skills & Plugins (`skills/`, `plugins/`)
+
+Deployed to both `~/.omp/agent/` and `~/.gemini/config/` (with per-harness overrides in `omp/agent/{skills,plugins}` and `gemini/config/{skills,plugins}`):
+
+- **Skills:** `arbor`, `archlinux-pkgbuild`, `german`, `lilac`, `openadapt`, `review-work`, `sandbox-ctl`, `system-prompts`, `systematic-debugging`.
+- **Plugins:** `android-cli-plugin`, `diagram-design-plugin`, `modern-web-guidance-plugin`.
+- **Slash commands (`omp/agent/commands/` & built-ins):** `/debug`, `/patch`, `/scout`, `/security-review`, `/source-review`, `/writer`, `/plan`, `/learn`, `/bridge-stats on|off`.
+
 ---
 
-## Skills, Plugins & Slash Commands
+## Testing & CI
 
-### Shared Skills (`skills/`, deployed to both `omp` & `gemini`)
-- `arbor` — Graph-native code intelligence (`arbor --help` / `mcp__arbor__*`).
-- `archlinux-pkgbuild`, `lilac` — Arch Linux packaging and Lilac build automation.
-- `german` — Natural German prose style.
-- `openadapt` — Headless browser DOM inspection & automation (`openadapt --help` / `mcp__openadapt__*`).
-- `review-work` — Multi-pass review rubric (P0–P3).
-- `sandbox-ctl` — Sandbox isolation conventions and operations.
-- `systematic-debugging` — Reproduce → Isolate → Hypothesize → Fix & Verify.
-- `system-prompts` — Prompt and agent-spec authoring.
-
-### Shared Plugin Bundles (`plugins/`, deployed to both `omp` & `gemini`)
-- `android-cli-plugin`
-- `diagram-design-plugin`
-- `modern-web-guidance-plugin`
-
-Per-harness overrides/additions live in `omp/agent/{skills,plugins}` and `gemini/config/{skills,plugins}` and are layered on top during install.
-
-### Slash Commands (`omp/agent/commands/` & Built-ins)
-- `/debug`, `/patch`, `/scout`, `/security-review`, `/source-review`, `/writer` — Custom specialist workflow commands.
-- `/plan` — Native plan mode (submits via `propose`).
-- `/learn` — Distill turn insights into Mnemopi long-term memory.
-- `/bridge-stats on|off` — Toggle `OmpHooksBridge` per-turn stats rows (hidden by default; set `OMP_BRIDGE_STATS=1` to start visible).
+```bash
+make all           # ruff format + ruff check + ty check + pytest + OmpHooksBridge bun tests
+make bridge-test   # hermetic OmpHooksBridge behavior suite
+make bridge-smoke  # live headless hook audit probe
+make overlay-test  # LifeOS overlay suite against live tree
+make docs          # build MkDocs Material site (build/docs/)
+```
 
 ---
 
 ## Documentation
 
-Build locally with `make docs` (MkDocs Material, `mkdocs.yml`) or browse `docs/`:
+Build locally with `make docs` (MkDocs Material, [`mkdocs.yml`](mkdocs.yml)) or read directly under `docs/`:
 
-- [`docs/mypai-architecture.md`](docs/mypai-architecture.md) — Target architecture (Phases 0–5).
-- [`docs/mypai-implementation-plan.md`](docs/mypai-implementation-plan.md) — Phased implementation & test-battery plan.
-- [`docs/diagrams.md`](docs/diagrams.md) — Mermaid architecture diagrams (system overview & 5 focused detail views).
-- [`docs/host-topology.md`](docs/host-topology.md) — Host topology, data-home contract, ports, VRAM map, Pulse jobs.
-- [`docs/principal-gateway.md`](docs/principal-gateway.md) — `mypai-principal-gateway` (`:22085`), Signal UX contract, `principal-mcp`, CLI & HTTP API.
-- [`docs/lifeos-omp-architecture.md`](docs/lifeos-omp-architecture.md) — LifeOS-on-OMP architecture, `OmpHooksBridge.ts`, `claude-shim.py`, guards.
-- [`docs/omp-runtime.md`](docs/omp-runtime.md) — `omp` runtime config, `eval` bridge, `omp_rpc` SDK, Mnemopi memory.
-- [`docs/todo.md`](docs/todo.md) — Research backlog.
+- [`docs/host-topology.md`](docs/host-topology.md) — Filesystem data-home contract, unified port map, VRAM allocation, and Pulse/Dagu scheduling.
+- [`docs/principal-gateway.md`](docs/principal-gateway.md) — `mypai-principal-gateway` (`:22085`), Signal UX contract, 7-level router, `NamedSessionManager`, `principal-mcp`, CLI & HTTP API.
+- [`docs/diagrams.md`](docs/diagrams.md) — Detailed Mermaid schematics (topology, gateway routing, `OmpRpcProcess` lifecycle, hybrid RRF & crash recovery, MCP roles & approvals).
+- [`docs/phase-plan-architecture.md`](docs/phase-plan-architecture.md) — Phases 0–5 architecture blueprint and 3-tier execution contract.
+- [`docs/phase-plan-implementation.md`](docs/phase-plan-implementation.md) — Phased implementation deliverables, test batteries, and Phase 5 plan.
+- [`docs/lifeos-omp-architecture.md`](docs/lifeos-omp-architecture.md) — `OmpHooksBridge.ts`, `claude-shim.py`, guards, and harness upgrade record.
+- [`docs/omp-runtime.md`](docs/omp-runtime.md) — `omp` runtime layering, `eval` loopback bridge, `omp_rpc` SDK, Mnemopi, `seccomp`, and `daemon.sock` throughput.
+- [`docs/phase1-handoff.md`](docs/phase1-handoff.md) / [`docs/phase2-handoff.md`](docs/phase2-handoff.md) / [`docs/phase3-handoff.md`](docs/phase3-handoff.md) — Phase wrap-up & handoff records.
+- [`docs/todo.md`](docs/todo.md) — Research & Phase 5 backlog.
