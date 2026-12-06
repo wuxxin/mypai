@@ -3,6 +3,9 @@ name: mypai
 engine: auto
 private_basepath: ~/agent-private
 init_default_project: true
+host_seeds:
+  - .gitconfig
+  - { path: .config/mimeapps.list, overwrite: true }
 
 general:
   capabilities:
@@ -59,7 +62,8 @@ profiles:
       ipc_share: true
       dbus: true
     mounts: {}
-    env: {}
+    env:
+      BROWSER: librewolf
     secrets: {}
 
 hooks:
