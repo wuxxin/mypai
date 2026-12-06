@@ -234,10 +234,16 @@ class InboundRouter:
                         and voted.get("mode") == "async"
                     ):
                         choice_str = ", ".join(str(x) for x in selected)
+                        vote_msg = (
+                            f'[Poll vote on {voted["id"]}: "{voted["question"]}"] '
+                            f"Principal selected: {choice_str}"
+                        )
+                        if self._chat.is_active and self._chat.is_busy:
+                            if await self._chat.follow_up(vote_msg):
+                                return
                         await self._route_chat_text(
                             event.channel,
-                            f'[Poll vote on {voted["id"]}: "{voted["question"]}"] '
-                            f"Principal selected: {choice_str}",
+                            vote_msg,
                             envelope_ts=event.envelope_ts,
                         )
             return

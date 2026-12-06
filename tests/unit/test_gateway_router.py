@@ -515,5 +515,22 @@ async def test_priority_6_grace_and_priority_7_coalescer_and_steer(tmp_path: Pat
         assert len(chat.turns) == turns_before + 1
         assert "PL-AUTO1" in chat.turns[-1].text
         assert "Alpha" in chat.turns[-1].text
+
+        # Case G: Poll vote arriving while chat is still busy uses follow_up (not steer)
+        chat._active = True
+        chat._busy = True
+        chat.follow_ups.clear()
+        await router.handle_event(
+            InboundEvent(
+                channel="signal",
+                sender_id=OWNER,
+                envelope_ts=508,
+                event_kind="poll_vote",
+                poll_target_ts=501,
+                poll_option_indexes=[0],
+            )
+        )
+        assert len(chat.follow_ups) == 1
+        assert "Alpha" in chat.follow_ups[0][0]
     finally:
         await router.stop()

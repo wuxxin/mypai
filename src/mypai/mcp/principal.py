@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 from typing import Any, Literal
 
@@ -265,10 +266,23 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
         idempotency_key: str | None = None,
         source: str | None = None,
     ) -> dict[str, Any]:
-        """Send a native Signal poll; closes automatically on vote (single-choice) or timeout with default_option."""
+        """Send a native Signal poll; closes automatically on vote (single-choice) or timeout with default_option.
+
+        Pass `options` as a list of 2+ strings (e.g. ["Option A", "Option B"]; when calling via
+        CLI wrapper, repeat `--options "Option A" --options "Option B"`). Prefer `mode='async'`
+        from `principal-chat` so the vote is delivered back automatically as the next turn.
+        """
+        normalized_options = list(options)
+        if len(normalized_options) == 1 and normalized_options[0].strip().startswith("["):
+            try:
+                parsed = json.loads(normalized_options[0])
+                if isinstance(parsed, list) and all(isinstance(x, str) for x in parsed):
+                    normalized_options = parsed
+            except json.JSONDecodeError:
+                pass
         return await gw.ask_poll(
             question=question,
-            options=options,
+            options=normalized_options,
             allow_multiple=allow_multiple,
             default_option=default_option,
             mode=mode,
