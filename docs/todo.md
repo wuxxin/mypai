@@ -21,6 +21,8 @@
     - **Eager `antigravity-bridge` mesh connect (or graceful empty-bridge handling):** `peers-mcp` currently connects to `daemon.sock` lazily on its first tool call after an Antigravity GUI restart; evaluate eager connect on startup and clear guidance when `antigravity-bridge` is absent.
 
 ## Signal / Principal Gateway
+
+- **Translate `omp` `ask` tool → native Signal polls (headless/RPC bridge):** Design a clean feature-level bridge (not replacing TUI `ask`) that translates `omp` multiple-choice `ask` prompts into native Signal polls (`principal_ask_poll`) with auto-close and structured vote return (plus optional anti-clutter delete evaluation).
 - Investigate missing cookie handling in our current Signal (`signal-cli` / `signal-cli-rest-api`) implementation.
 
 ## Submodules / Strata
