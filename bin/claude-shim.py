@@ -395,6 +395,7 @@ def child_environment(
     env.pop(BRIDGE_REQUEST_ENV, None)
     env.pop(BRIDGE_PATH_ENV, None)
     env[SESSION_ID_ENV] = session_id
+    env["OMP_EPHEMERAL"] = "1"
     return env
 
 
@@ -915,6 +916,9 @@ def build_omp_command(
         "--no-skills",
         "--no-rules",
         "--no-title",
+        "--no-judge",
+        "--no-spotlight",
+        "--only-mcp=local-tools",
         "--no-extensions",
         "--no-context-files",
         "--profile=isolated",

@@ -597,6 +597,10 @@ def test_bridge_gate_units(tmp_path: Path) -> None:
 def test_build_omp_command_appends_bridge_flag() -> None:
     base = shim.build_omp_command("omp", "llama.cpp/x", "high", [], [], [])
     assert "-e" not in base
+    assert "--no-judge" in base
+    assert "--no-spotlight" in base
+    assert "--only-mcp=local-tools" in base
+    assert shim.child_environment("sid-1")["OMP_EPHEMERAL"] == "1"
 
     gated = shim.build_omp_command(
         "omp", "llama.cpp/x", "high", [], [], [], "/ext/OmpHooksBridge.ts"
