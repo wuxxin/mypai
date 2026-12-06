@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+"""CLI helper to send a native Signal poll via mypai-principal-gateway (:22085).
+
+Single-choice by default (auto-closes on first vote or timeout -> --default).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from typing import Any
+
+import httpx
+
+DEFAULT_GATEWAY_URL = "http://127.0.0.1:22085"
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Send a native Signal poll to the principal")
+    parser.add_argument("-q", "--question", required=True, help="Poll question")
+    parser.add_argument(
+        "-o",
+        "--option",
+        action="append",
+        required=True,
+        help="Poll option (repeatable, at least 2)",
+    )
+    parser.add_argument("--multi", action="store_true", help="Allow multiple selections")
+    parser.add_argument("--default", dest="default_option", default=None, help="Default on timeout")
+    parser.add_argument("--mode", choices=("wait", "async"), default="wait")
+    parser.add_argument("--ttl", type=int, default=300, help="TTL in seconds (default: 300)")
+    parser.add_argument("-k", "--idempotency-key", default=None, help="Idempotency key")
+    parser.add_argument("--source", default="principal-poll", help="Origin tag")
+    parser.add_argument(
+        "--gateway-url",
+        default=os.environ.get("PRINCIPAL_GATEWAY_URL", DEFAULT_GATEWAY_URL),
+    )
+    args = parser.parse_args(argv)
+
+    if len(args.option) < 2:
+        print("Error: at least 2 --option flags are required", file=sys.stderr)
+        return 2
+
+    token = os.environ.get("PRINCIPAL_GATEWAY_TOKEN", "")
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    if args.idempotency_key:
+        headers["Idempotency-Key"] = args.idempotency_key
+
+    url = f"{args.gateway_url.rstrip('/')}/v1/polls"
+    payload: dict[str, Any] = {
+        "source": args.source,
+        "question": args.question,
+        "options": args.option,
+        "allow_multiple": bool(args.multi),
+        "default_option": args.default_option,
+        "mode": args.mode,
+        "ttl_seconds": args.ttl,
+        "idempotency_key": args.idempotency_key,
+    }
+    timeout = float(args.ttl) + 15.0 if args.mode == "wait" else 30.0
+    try:
+        resp = httpx.post(url, json=payload, headers=headers, timeout=timeout)
+        resp.raise_for_status()
+    except Exception as exc:
+        print(f"Error creating poll at {url}: {exc}", file=sys.stderr)
+        return 1
+
+    data = resp.json() if resp.content else {}
+    print(json.dumps(data))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

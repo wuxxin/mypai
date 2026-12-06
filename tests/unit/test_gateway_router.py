@@ -50,6 +50,19 @@ class _FakeChannel:
     async def send_reaction(self, emoji: str, target_ts: int) -> None:
         self.reactions.append((emoji, target_ts))
 
+    async def send_poll(
+        self,
+        question: str,
+        options: list[str],
+        *,
+        allow_multiple: bool = False,
+    ) -> OutboundResult:
+        self._ts += 1
+        return OutboundResult(channel=self.name, sent_ts=self._ts)
+
+    async def terminate_poll(self, poll_ts: int) -> None:
+        return None
+
     async def download_attachment(self, attachment: InboundAttachment) -> bytes:
         return self._blobs.get(attachment.attachment_id, b"dummy-bytes")
 

@@ -8,6 +8,7 @@ base_path: ""
 
 paths:
   dags_dir: ~/.config/dagu/dags
+  base_config: ~/.config/dagu/base.yaml
   log_dir: ~/.local/share/dagu/logs
   data_dir: ~/.local/share/dagu/data
 

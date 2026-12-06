@@ -122,34 +122,39 @@ def test_policy_sanitized_vs_local_and_switchable_gate(tmp_path: Path) -> None:
     for d in (shared_dir, private_dir, other_dir):
         d.mkdir(parents=True)
 
-    # Default sanitized: ~/agent-shared allowed, ~/agent-private blocked
+    # Default sanitized peer: ~/agent-shared allowed, ~/agent-private blocked
     p_default = PeersPolicy.load(
         scope="sanitized",
-        config_path=tmp_path / "missing.yml",
+        role="peer",
         home_dir=home,
         environ={},
     )
+    assert p_default.role == "peer"
     assert p_default.allow_lifeos_delegate is False
+    assert p_default.can_control_external() is False
     assert p_default.check_cwd(str(shared_dir)) == shared_dir.resolve()
-    with pytest.raises(ToolError, match="allow_lifeos_delegate"):
+    with pytest.raises(ToolError, match="allow-lifeos-delegate"):
         p_default.check_cwd(str(private_dir))
     with pytest.raises(ToolError, match="blocked in sanitized scope"):
         p_default.check_peer_target_cwd(str(private_dir))
     with pytest.raises(ToolError, match="outside allowed_cwds"):
         p_default.check_cwd(str(other_dir))
 
-    # Switched on via YAML
-    cfg = tmp_path / "peers-mcp.yml"
-    cfg.write_text("allow_lifeos_delegate: true\n", encoding="utf-8")
-    p_yaml = PeersPolicy.load(scope="sanitized", config_path=cfg, home_dir=home, environ={})
-    assert p_yaml.allow_lifeos_delegate is True
-    assert p_yaml.check_cwd(str(private_dir)) == private_dir.resolve()
-    p_yaml.check_peer_target_cwd(str(private_dir))
+    # Resident role: allows ~/agent-private, still cannot kill external peers
+    p_resident = PeersPolicy.load(scope="sanitized", role="resident", home_dir=home, environ={})
+    assert p_resident.is_lifeos_allowed() is True
+    assert p_resident.can_control_external() is False
+    assert p_resident.check_cwd(str(private_dir)) == private_dir.resolve()
+    p_resident.check_peer_target_cwd(str(private_dir))
+
+    # Admin role: full access including external peer control
+    p_admin = PeersPolicy.load(scope="sanitized", role="admin", home_dir=home, environ={})
+    assert p_admin.is_lifeos_allowed() is True
+    assert p_admin.can_control_external() is True
 
     # Switched on via env
     p_env = PeersPolicy.load(
         scope="sanitized",
-        config_path=tmp_path / "missing.yml",
         home_dir=home,
         environ={"PEERS_ALLOW_LIFEOS_DELEGATE": "1"},
     )
@@ -192,9 +197,7 @@ async def test_pipeline_daemon_mesh_sanitized_and_local_perspectives(tmp_path: P
     try:
         # Perspective 1: Sanitized agy (allow_lifeos_delegate=False)
         # Sees both peers in roster, can steer shared coding peer, blocked from lifeos peer
-        policy_san = PeersPolicy.load(
-            scope="sanitized", config_path=tmp_path / "none.yml", home_dir=home, environ={}
-        )
+        policy_san = PeersPolicy.load(scope="sanitized", home_dir=home, environ={})
         mesh_san = OmpMeshClient(daemon_dir=daemon_dir, title="antigravity-bridge", my_pid=50001)
         mgr_san = ManagedPeerManager()
         srv_san = create_server(policy=policy_san, mesh=mesh_san, manager=mgr_san)
@@ -229,7 +232,6 @@ async def test_pipeline_daemon_mesh_sanitized_and_local_perspectives(tmp_path: P
         policy_loc = PeersPolicy.load(
             scope="sanitized",
             cli_allow_lifeos=True,
-            config_path=tmp_path / "none.yml",
             home_dir=home,
             environ={},
         )
@@ -300,7 +302,7 @@ for line in sys.stdin:
     # Verify recursion guard & session id propagation
     recorded_args = json.loads(args_log.read_text(encoding="utf-8"))
     assert "--mode" in recorded_args and "rpc" in recorded_args
-    assert "--only-mcp=local-media-mcp" in recorded_args
+    assert "--only-mcp=local-tools" in recorded_args
     assert "--session-id=rpc-sid-001" in recorded_args
 
     aborted = await mgr.abort(worker.peer_id)
@@ -459,9 +461,7 @@ print(json.dumps({"type": "result", "is_error": False, "result": f"agy-once: {pr
 """,
     )
 
-    policy = PeersPolicy.load(
-        scope="sanitized", config_path=tmp_path / "none.yml", home_dir=home, environ={}
-    )
+    policy = PeersPolicy.load(scope="sanitized", home_dir=home, environ={})
     mesh = OmpMeshClient(daemon_dir=tmp_path / "no-daemon")
     mgr = ManagedPeerManager(omp_bin=str(fake_omp), agy_bin=str(fake_agy))
     srv = create_server(policy=policy, mesh=mesh, manager=mgr)

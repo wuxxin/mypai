@@ -160,6 +160,22 @@ def parse_signal_envelope(
             reaction_is_remove=bool(reaction.get("isRemove", False)),
         )
 
+    # Native Signal poll vote event
+    poll_vote = data_msg.get("pollVote")
+    if isinstance(poll_vote, dict):
+        target_ts = poll_vote.get("targetSentTimestamp") or poll_vote.get("pollTimestamp")
+        raw_indexes = poll_vote.get("optionIndexes") or poll_vote.get("options") or []
+        option_indexes = [int(i) for i in raw_indexes if isinstance(i, int) or str(i).isdigit()]
+        if target_ts is not None:
+            return InboundEvent(
+                channel="signal",
+                sender_id=source_uuid,
+                envelope_ts=envelope_ts,
+                event_kind="poll_vote",
+                poll_target_ts=int(target_ts),
+                poll_option_indexes=option_indexes,
+            )
+
     text = str(data_msg.get("message") or "").strip()
     quote = data_msg.get("quote") if isinstance(data_msg.get("quote"), dict) else None
     quote_target_ts = int(quote["id"]) if quote and quote.get("id") is not None else None
@@ -329,6 +345,65 @@ class SignalChannel:
             log.warning(
                 "Failed to send Signal reaction %s for ts=%s", emoji, target_ts, exc_info=True
             )
+
+    async def send_poll(
+        self,
+        question: str,
+        options: list[str],
+        *,
+        allow_multiple: bool = False,
+    ) -> OutboundResult:
+        account = await self._resolve_account_if_unset()
+        if not account or not self._cfg.signal_owner_uuid:
+            raise RuntimeError("Signal account and owner UUID must be configured to send polls")
+        rpc_body = {
+            "jsonrpc": "2.0",
+            "id": int(time.time() * 1000),
+            "method": "sendPollCreate",
+            "params": {
+                "account": account,
+                "recipient": [self._cfg.signal_owner_uuid],
+                "question": sanitize_signal_text(question),
+                "option": [sanitize_signal_text(opt) for opt in options],
+                "no-multi": not allow_multiple,
+            },
+        }
+        resp = await self._client.post(self._cfg.signal_rpc_url, json=rpc_body, timeout=15.0)
+        resp.raise_for_status()
+        data = resp.json()
+        if isinstance(data, dict) and data.get("error"):
+            raise RuntimeError(f"signal-cli sendPollCreate error: {data['error']}")
+        result = data.get("result") if isinstance(data, dict) else None
+        sent_ts: int | None = None
+        if isinstance(result, dict) and result.get("timestamp") is not None:
+            sent_ts = int(result["timestamp"])
+            self._remember_sent_ts(sent_ts)
+        return OutboundResult(channel=self.name, sent_ts=sent_ts, chunks=1)
+
+    async def terminate_poll(self, poll_ts: int) -> None:
+        account = await self._resolve_account_if_unset()
+        if not account or not self._cfg.signal_owner_uuid:
+            return
+        rpc_body = {
+            "jsonrpc": "2.0",
+            "id": int(time.time() * 1000),
+            "method": "sendPollTerminate",
+            "params": {
+                "account": account,
+                "recipient": [self._cfg.signal_owner_uuid],
+                "poll-timestamp": poll_ts,
+            },
+        }
+        try:
+            resp = await self._client.post(self._cfg.signal_rpc_url, json=rpc_body, timeout=15.0)
+            resp.raise_for_status()
+            data = resp.json()
+            if isinstance(data, dict) and data.get("error"):
+                log.warning(
+                    "signal-cli sendPollTerminate error for ts=%s: %s", poll_ts, data["error"]
+                )
+        except Exception:
+            log.warning("Failed to terminate Signal poll ts=%s", poll_ts, exc_info=True)
 
     async def download_attachment(self, attachment: InboundAttachment) -> bytes:
         if attachment.local_path and attachment.local_path.is_file():

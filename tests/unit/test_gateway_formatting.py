@@ -77,6 +77,18 @@ class _RecordingChannel:
     async def send_reaction(self, emoji: str, target_ts: int) -> None:
         return None
 
+    async def send_poll(
+        self,
+        question: str,
+        options: list[str],
+        *,
+        allow_multiple: bool = False,
+    ) -> OutboundResult:
+        return OutboundResult(channel="signal", sent_ts=12346, chunks=1)
+
+    async def terminate_poll(self, poll_ts: int) -> None:
+        return None
+
     async def download_attachment(self, attachment: InboundAttachment) -> bytes:
         return b""
 

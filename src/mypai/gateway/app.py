@@ -16,10 +16,11 @@ from mypai.gateway.backends import StubChatController
 from mypai.gateway.channels.base import InboundEvent
 from mypai.gateway.channels.signal import SignalChannel
 from mypai.gateway.config import GatewayConfig
-from mypai.gateway.dagu import DaguWorkflowTrigger
 from mypai.gateway.db import GatewayDatabase
 from mypai.gateway.media import MediaPipeline
+from mypai.gateway.polls import PollService
 from mypai.gateway.router import InboundRouter
+from mypai.gateway.workflow import DaguWorkflowTrigger
 
 log = logging.getLogger(__name__)
 
@@ -40,7 +41,8 @@ def build_app(config: GatewayConfig | None = None) -> Starlette:
 
     channel = SignalChannel(cfg, db, _dispatch_event)
     approvals = ApprovalService(cfg, db, channel, workflows=workflows)
-    router = InboundRouter(cfg, db, channel, approvals, media, workflows, chat)
+    polls = PollService(cfg, db, channel)
+    router = InboundRouter(cfg, db, channel, approvals, media, workflows, chat, polls=polls)
     router_holder.append(router)
 
     @asynccontextmanager
@@ -49,11 +51,13 @@ def build_app(config: GatewayConfig | None = None) -> Starlette:
         await db.connect()
         await channel.start()
         await approvals.start()
+        await polls.start()
         try:
             yield
         finally:
             log.info("Stopping mypai-principal-gateway")
             await router.stop()
+            await polls.stop()
             await approvals.stop()
             await channel.stop()
             await workflows.close()
@@ -65,6 +69,7 @@ def build_app(config: GatewayConfig | None = None) -> Starlette:
         db=db,
         channel=channel,
         approvals=approvals,
+        polls=polls,
         chat=chat,
         lifespan=lifespan,
     )

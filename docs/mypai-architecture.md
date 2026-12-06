@@ -17,8 +17,8 @@ Authoritative architecture reference for **MyPAI** on bare-metal Linux (Manjaro/
 4. **Cross-Session Visibility (`omp` Mesh + `peers-mcp` — Paseo & `lifeos-mcp` Dropped):**
    - `omp 19.4.3`'s per-user daemon socket lives in `~/.omp/run/daemon/daemon.sock` (shared across sandboxes); runs the global `agents/room` v3 switchboard and exposes `agent://peers?json` (`#21567`).
    - `omp` joins `agent://peers` / `agent://<pid>` in **interactive** and **`--mode rpc`** modes (not `--mode acp` or `-p`), supports caller-chosen `--session-id` / RPC `open_session(sessionId)` (`19.4.2`), and merges lagged RPC streaming deltas (`#16139`).
-   - **`peers-mcp`** (Arch Python 3.14 stdio MCP, ~20 MiB, replacing Paseo's ~350–525 MiB Node tree) attaches directly to `daemon.sock` for real-time visibility and live steering into running `omp`/`lifeos` terminals, spawns persistent `omp --mode rpc` & `agy acp` workers (with strict ownership-gated `abort_peer`/`stop_peer`), and runs clean JSON `run_once` tasks with a hot-reloaded `allow_lifeos_delegate` gate.
-5. **Privacy Firewall:** `~/agent-private/lifeos/USER` and `MEMORY` stay local (`qwen3.8-flash-next` via `:21080`). Cloud `agy` sessions run with `peers-mcp --scope=sanitized` (which hides local paths/content and gates `lifeos` delegation behind `~/.config/mypai/peers-mcp.yml`).
+   - **`peers-mcp`** (Arch Python 3.14 stdio MCP, ~20 MiB, replacing Paseo's ~350–525 MiB Node tree) attaches directly to `daemon.sock` for real-time visibility (including running Dagu LLM steps as `<run_id>/workflow:<dag>:<step>` with `actable: false`) and live steering into running `omp`/`lifeos` terminals, spawns persistent `omp --mode rpc` & `agy acp` workers (with role-gated `abort_peer`/`stop_peer`), and runs clean JSON `run_once` tasks under explicit `--role=peer|resident|admin` policy (`gemini`=`peer`, `omp`/`lifeos`=`resident`, `admin`=unrestricted opt-in).
+5. **Privacy Firewall:** `~/agent-private/lifeos/USER` and `MEMORY` stay local (`qwen3.8-flash-next` via `:21080`). Cloud `agy`/`gemini` sessions run with `peers-mcp --role=peer --scope=sanitized` (which hides local paths/content and gates `~/agent-private` behind `--allow-lifeos-delegate` / `PEERS_ALLOW_LIFEOS_DELEGATE=1`), while local `omp`/`lifeos` sessions run with `--role=resident --scope=local` (full `~/agent-private` visibility without external peer kill control) and `admin` is an unrestricted opt-in role.
 6. **Python App Governance Rule:** Before implementing any Python component (`sandbox-ctl`, `mypai-principal-gateway`, MCP servers, `isolated_helper`), confirm architecture and libraries with the principal and check whether dependencies are available in **Arch official repos / AUR** vs. requiring a `uv` venv.
 
 ---
@@ -31,7 +31,7 @@ High-level overview of the MyPAI control, workflow, gateway, and local inference
 flowchart TD
     Principal["Principal\n(Terminal · Desktop · Signal Phone)"]
     Harnesses["Harnesses & Pulse\n(omp · lifeos · agy · antigravity · :31337)"]
-    MCP["4-Server MCP Spine\n(local-media · peers · principal · dagu)"]
+    MCP["4-Server MCP Spine\n(local-tools · peers · principal · workflow)"]
     Gateway["mypai-principal-gateway (:22085)\n(0-LLM router · approvals · voice STT)"]
     Dagu["Dagu Workflow Engine (:22080)\n(YAML DAGs · local/cloud queues · Web UI)"]
     Channels["Signal & Syncthing\n(:20888 SSE / :20889 REST · :8384)"]
@@ -253,15 +253,15 @@ gui_entries:
 
 ---
 
-## 4. Phase 1 — Shared Capability Spine (`local-media-mcp` & `peers-mcp`)
+## 4. Phase 1 — Shared Capability Spine (`local-tools` & `peers-mcp`)
 
 Two local Arch-Python stdio MCP servers connect `omp`, `agy`, `LifeOS`, and `Dagu` over stdin/stdout pipes (zero new venvs, zero Node daemons, zero extra ports; Paseo and redundant `lifeos-mcp` dropped):
 
-1. **`local-media-mcp`** (`src/mypai/mcp/local_media.py`, `bin/local-media-mcp`) — wraps `local-router` (`:21080`):
+1. **`local-tools`** (`src/mypai/mcp/local_tools.py`, `bin/local-tools`) — wraps `local-router` (`:21080`):
    - Tools: `list_media_models`, `transcribe_audio` (Whisper `:20090`), `speak_text` (Kokoro `:20095`), `embed_text` (`qwen3-embedding` `:20082`), `generate_image` (`z-image-turbo` `:20100`).
 2. **`peers-mcp`** (`src/mypai/mcp/peers.py`, `bin/peers-mcp`) — Unified Cross-Harness Visibility, Live Steering & Workers:
-   - Tools: `peers_policy`, `list_peers` (live `daemon.sock` `agents/room` v3 roster + managed workers + `antigravity-gui` + Pulse `:31337/healthz`), `send_peer` (steers live `omp`/`lifeos` terminals over `daemon.sock` addressing `"Main"` or managed `omp-rpc`/`agy-acp` workers, `wait_reply=True`), `read_inbox`, `spawn_peer` (`omp-rpc` | `agy-acp`), `abort_peer` / `stop_peer` (ownership-gated to managed workers only), `run_once` (`omp -p --mode=json` | `agy -p --output-format stream-json`).
-   - Switchable privacy boundary: in `--scope=sanitized`, `~/agent-shared` is allowed and `~/agent-private` is gated by hot-reloaded `allow_lifeos_delegate` in `~/.config/mypai/peers-mcp.yml` (or `--allow-lifeos-delegate` / `PEERS_ALLOW_LIFEOS_DELEGATE=1`). Excluded from headless/ephemeral runners (`ephemeral-omp`, `ephemeral-lifeos`, `claude-shim.py`, and spawned `omp` children).
+   - Tools: `peers_policy`, `list_peers` (live `daemon.sock` `agents/room` v3 roster + managed workers + `antigravity-gui` + Pulse `:31337/healthz` + running Dagu LLM steps as `<run_id>/workflow:<dag>:<step>` with `actable: false`), `send_peer` (steers live `omp`/`lifeos` terminals over `daemon.sock` addressing `"Main"` or managed `omp-rpc`/`agy-acp` workers, `wait_reply=True`), `read_inbox`, `spawn_peer` (`omp-rpc` | `agy-acp`), `abort_peer` / `stop_peer`, `run_once` (`omp -p --mode=json` | `agy -p --output-format stream-json`).
+   - Explicit role-based privacy & control boundary (`--role=peer|resident|admin`, env `PEERS_ROLE`): cloud `gemini`/`agy` defaults to `peer` with `--scope=sanitized` (`~/agent-shared` allowed; `~/agent-private` gated behind `--allow-lifeos-delegate` / `PEERS_ALLOW_LIFEOS_DELEGATE=1`, and `abort_peer`/`stop_peer` ownership-gated to managed workers only), local `omp`/`lifeos` runs as `resident` with `--scope=local` (full `~/agent-private` access, own-worker abort/stop), and `admin` is an unrestricted opt-in allowing control over external peers. Excluded from headless/ephemeral runners (`ephemeral-omp`, `ephemeral-lifeos`, `ephemeral-agy`, `claude-shim.py`, and spawned `omp` children which receive `--only-mcp=local-tools`).
 
 ---
 
@@ -309,19 +309,21 @@ The **Principal Gateway** is the single deterministic I/O router between the pri
 - `principal_pending_attachments` — `channel`, `envelope_ts`, `file_path`, `mime_type`, `size_bytes`, `expires_at`, `consumed_at`.
 - `principal_chat_turns` & `principal_chat_summaries` — indexed with **`pgroonga`** (German + English compound-word full-text) and **`pgvector` HNSW** (`vector(1024)` from `:20082`) for single-query hybrid RRF recall.
 
-### 5.6 HTTP API (`http://127.0.0.1:22085`)
-- `POST /v1/notify` — one-way push (Vigil, Pulse, Dagu, `omp`; text + optional file attachments)
-- `POST /v1/approvals` | `GET /v1/approvals` | `POST /v1/approvals/{id}/resolve` | `DELETE /v1/approvals/{id}`
+### 5.6 HTTP API (`http://127.0.0.1:22085`), `principal-mcp` & CLI Helpers
+- `POST /v1/notify` — one-way push (Vigil, Pulse, Dagu, `omp`; plain text, `--markdown` Signal styling, `--spoiler` blocks, structured cards with title/icon/fields/footer, and optional file attachments; CLI `bin/principal-notify`)
+- `POST /v1/approvals` | `GET /v1/approvals` | `GET /v1/approvals/{id}` | `POST /v1/approvals/{id}/resolve` | `DELETE /v1/approvals/{id}` (CLI `bin/principal-approval`)
+- `POST /v1/polls` | `GET /v1/polls` | `GET /v1/polls/{id}` | `DELETE /v1/polls/{id}` — native Signal polls via `principal_ask_poll` (`principal-mcp`) or CLI `bin/principal-poll`, with auto-close on first vote (single-choice) and TTL default fallback
 - `POST /v1/conversations/start` — proactive LifeOS opener (0 `omp` RAM until principal replies)
 - `GET /v1/chat/status` | `POST /v1/chat/close` | `GET /health`
+- Exposed to `omp` and `agy` via **`principal-mcp`** (`src/mypai/mcp/principal.py`, `bin/principal-mcp`).
 
 ---
 
 ## 6. Phase 3 — `Dagu` Workflow Engine (`:22080`) *(Done)*
 - Source-built `dagu` v2.28.1 Arch package (`submodules/aur-packages/dagu/`), running as a sidecar inside `mypai.service` on `127.0.0.1:22080` with KeePassXC Basic Auth (`kpxc://mypai/mypai@dagu.localhost`).
-- Canonical config & DAGs in `workflows/dagu/` synced to `~/.config/dagu/`, with global queues `local` (`max_concurrency: 1` for Strata) and `cloud` (`max_concurrency: 2` for `agy`).
-- Built-in `/mcp` server (`dagu_read`, `dagu_change`, `dagu_execute`) exposed uniformly via `dagu-mcp` stdio bridge in both `omp` and `agy`.
-- Native Dagu `approval:` gates mirror bidirectionally to `POST :22085/v1/approvals` (`mode: "async"`, `callback_url: "dagu://<dag>/<run_id>/<step>"`) so Signal 👍/👎 and Dagu Web UI work in parallel; agent steps use canonical Tier B `ephemeral-{omp,lifeos,agy}` wrappers.
+- Canonical config (`config.yaml`, shared `base.yaml` exporting `${consts.PRINCIPAL_GATEWAY}`, `${consts.LOCAL_ROUTER}`, `${consts.DAGU_URL}`) & DAGs in `workflows/dagu/` synced to `~/.config/dagu/`, with global queues `local` (`max_concurrency: 1` for Strata) and `cloud` (`max_concurrency: 2` for `agy`).
+- Built-in `/mcp` server (`dagu_read`, `dagu_change`, `dagu_execute`) exposed uniformly via **`workflow-mcp`** (`src/mypai/mcp/workflow.py`, `bin/workflow-mcp`) stdio bridge in both `omp` and `agy`; Gateway Dagu client lives in `src/mypai/gateway/workflow.py`.
+- Native Dagu `approval:` gates mirror bidirectionally via `bin/principal-approval` to `POST :22085/v1/approvals` (`mode: "async"`, `callback_url: "dagu://<dag>/<run_id>/<step>"`) so Signal 👍/👎 and Dagu Web UI work in parallel; notifications use `bin/principal-notify` (`--markdown`, `--spoiler`, structured cards), interactive multi-choice prompts use `bin/principal-poll`, and agent steps use canonical Tier B `ephemeral-{omp,lifeos,agy}` wrappers.
 
 ### 6.1 Unified 3-Tier Execution Separation (What Calls What)
 
@@ -343,7 +345,7 @@ flowchart LR
     end
 
     subgraph TierB["Tier B: Canonical Ephemeral Wrappers (One-Shot)"]
-        EO["bin/ephemeral-omp\n(memory:off, --no-judge/--no-spotlight, local-media-mcp)"]
+        EO["bin/ephemeral-omp\n(memory:off, --no-judge/--no-spotlight, local-tools)"]
         EL["bin/ephemeral-lifeos\n(LifeOS prompt, memory:off, OMP_EPHEMERAL=1 silent)"]
         EA["bin/ephemeral-agy\n(agy --settings mcpServers:{}, AGY_EPHEMERAL=1)"]
     end
@@ -366,8 +368,8 @@ flowchart LR
 | Tier | Entrypoints & Callers | Context | Isolation & Hygiene | Visibility & Steering |
 | :--- | :--- | :--- | :--- | :--- |
 | **Tier A — Stateless Micro-Calls** | `bin/claude-shim.py` (called by LifeOS hooks, `Inference.ts`, Pulse judges) | Minimal (`Follow the user prompt.` or caller prompt) | `--no-session --no-extensions` (opt-in `LIFEOS_BRIDGE=1`), `--no-tools` unless requested, **local-only** (`CLOUD_PROVIDERS` blocked), fresh UUID | None needed (stateless seconds-long function call) |
-| **Tier B — Batch / One-Shot Jobs** | `bin/ephemeral-omp`, `bin/ephemeral-lifeos`, `bin/ephemeral-agy` (called by **Dagu** steps, **`peers-mcp:run_once`**, and Pulse jobs) | Coding: `~/.omp/agent` + repo `cwd`<br>LifeOS: `LIFEOS_SYSTEM_PROMPT.md` + `~/agent-private/lifeos` | `--no-session --no-title --no-judge --no-spotlight`, `memory.backend: off`, `--only-mcp=local-media-mcp` / `mcpServers: {}` (zero MCP recursion), `OMP_EPHEMERAL=1` (auto-silences `VoiceCompletion.hook.ts`). Callers **never** duplicate these switches. | **Orchestrator-owned:** Dagu Web UI + `dagu-mcp` (`dagu_read`/`dagu_execute`) + Signal `/status` & bidirectional `approval:` gates (no `daemon.sock` steering) |
-| **Tier C — Long-Lived Steerable Sessions** | `omp --mode rpc` & `agy acp` (called by **`peers-mcp:spawn_peer`** and **Phase 4 Signal LifeOS Chat**); interactive `bin/lifeos` / `omp` / `agy` | Full harness or persistent LifeOS session (Phase 4 fires `SessionEnd` into `USER/MEMORY` on idle close) | `spawn_peer` sets `--no-judge --no-spotlight --only-mcp=local-media-mcp` (`omp-rpc`) and `mcpServers: []` (`agy-acp`); interactive `lifeos` speaks by default (`OMP_VOICE=0` opts out) | **Mesh-visible & mid-turn steerable:** `omp --mode rpc` and interactive `omp`/`lifeos` join `daemon.sock` (`list_peers`, `send_peer`, `steer`, `follow_up`, `abort`) |
+| **Tier B — Batch / One-Shot Jobs** | `bin/ephemeral-omp`, `bin/ephemeral-lifeos`, `bin/ephemeral-agy` (called by **Dagu** steps, **`peers-mcp:run_once`**, and Pulse jobs) | Coding: `~/.omp/agent` + repo `cwd`<br>LifeOS: `LIFEOS_SYSTEM_PROMPT.md` + `~/agent-private/lifeos` | `--no-session --no-title --no-judge --no-spotlight`, `memory.backend: off`, `--only-mcp=local-tools` / `mcpServers: {}` (zero MCP recursion), `OMP_EPHEMERAL=1` (auto-silences `VoiceCompletion.hook.ts`). Callers **never** duplicate these switches. | **Orchestrator-owned:** Dagu Web UI + `workflow-mcp` (`dagu_read`/`dagu_execute`) + `peers-mcp:list_peers` (`<run_id>/workflow:<dag>:<step>`, `actable: false`) + Signal `/status` & bidirectional `approval:` gates (no `daemon.sock` steering) |
+| **Tier C — Long-Lived Steerable Sessions** | `omp --mode rpc` & `agy acp` (called by **`peers-mcp:spawn_peer`** and **Phase 4 Signal LifeOS Chat**); interactive `bin/lifeos` / `omp` / `agy` | Full harness or persistent LifeOS session (Phase 4 fires `SessionEnd` into `USER/MEMORY` on idle close) | `spawn_peer` sets `--no-judge --no-spotlight --only-mcp=local-tools` (`omp-rpc`) and `mcpServers: []` (`agy-acp`); interactive `lifeos` speaks by default (`OMP_VOICE=0` opts out) | **Mesh-visible & mid-turn steerable:** `omp --mode rpc` and interactive `omp`/`lifeos` join `daemon.sock` (`list_peers`, `send_peer`, `steer`, `follow_up`, `abort`) |
 
 ---
 

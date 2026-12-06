@@ -14,6 +14,7 @@ from mypai.gateway.channels.base import ChannelAdapter, InboundAttachment, Inbou
 from mypai.gateway.config import GatewayConfig
 from mypai.gateway.db import GatewayDatabase
 from mypai.gateway.media import MediaPipeline, StagedAttachment
+from mypai.gateway.polls import PollService
 
 log = logging.getLogger(__name__)
 
@@ -61,6 +62,7 @@ class InboundRouter:
         media: MediaPipeline,
         workflows: WorkflowTrigger,
         chat: ChatController,
+        polls: PollService | None = None,
     ) -> None:
         self._cfg = config
         self._db = db
@@ -69,6 +71,7 @@ class InboundRouter:
         self._media = media
         self._workflows = workflows
         self._chat = chat
+        self._polls = polls
 
         # 5s attachment-only grace state
         self._grace_task: asyncio.Task[None] | None = None
@@ -97,6 +100,15 @@ class InboundRouter:
         # Priority 1: Emoji reaction on pending approval sent_ts (0 ms)
         if event.event_kind == "reaction":
             await self._handle_reaction(event)
+            return
+
+        # Priority 1b: Native Signal poll vote (0 ms)
+        if event.event_kind == "poll_vote":
+            if self._polls is not None and event.poll_target_ts is not None:
+                await self._polls.handle_vote(
+                    poll_target_ts=event.poll_target_ts,
+                    option_indexes=event.poll_option_indexes,
+                )
             return
 
         # Priority 5: Voice note (audio/*) -> Whisper -> re-enter router

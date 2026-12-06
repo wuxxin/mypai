@@ -12,8 +12,8 @@ import httpx
 from mypai.gateway.backends import WorkflowTrigger
 from mypai.gateway.channels.base import ChannelAdapter
 from mypai.gateway.config import GatewayConfig
-from mypai.gateway.dagu import parse_dagu_callback_url
 from mypai.gateway.db import GatewayDatabase
+from mypai.gateway.workflow import parse_dagu_callback_url
 
 log = logging.getLogger(__name__)
 

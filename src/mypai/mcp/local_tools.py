@@ -1,4 +1,4 @@
-"""local-media-mcp: stdio MCP server wrapping local-router (:21080/v1) media backends.
+"""local-tools: stdio MCP server wrapping local-router (:21080/v1) media backends.
 
 Exposes:
 - transcribe_audio (Whisper STT :20090)
@@ -287,7 +287,7 @@ def create_server(
         http_client=http_client,
     )
     server = MCPServer(
-        name="local-media-mcp",
+        name="local-tools",
         instructions=(
             "Local media capability server backed by local-router (http://127.0.0.1:21080/v1): "
             "Whisper STT, Kokoro TTS, Qwen3 embeddings, and local image generation."

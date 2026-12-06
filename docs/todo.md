@@ -1,5 +1,10 @@
 # TODO & Research Backlog
 
+- Think for all signals that Signal and Pulse later gather, that we have an easy overlay implementation that doesn't hamper performance or burn unneeded CPU with ineffective polling.
+
+## Phase 5 / Service Split & `isolated_helper`
+
+- **Headless `agy` OAuth in `mypai.service` (`dbus: false`):** `agy` CLI reads its JSON OAuth token from GNOME Keyring over D-Bus (`/run/user/1000/bus`), with a `composite_token_storage.go` file-based fallback when logged in without D-Bus. During Phase 5 service-split / `isolated_helper`, decide whether headless cloud `agy` workflows should use a dedicated credential/file store or scoped secret-service access while keeping `mypai.service` `dbus: false`.
 
 ## Signal / Principal Gateway
 - Investigate missing cookie handling in our current Signal (`signal-cli` / `signal-cli-rest-api`) implementation.

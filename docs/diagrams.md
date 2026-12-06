@@ -14,7 +14,7 @@ High-level view of the MyPAI control, workflow, gateway, and local inference sta
 flowchart TD
     Principal["Principal\n(Terminal · Desktop · Signal Phone)"]
     Harnesses["Harnesses & Pulse\n(omp · lifeos · agy · antigravity · :31337)"]
-    MCP["4-Server MCP Spine\n(local-media · peers · principal · dagu)"]
+    MCP["4-Server MCP Spine\n(local-tools · peers · principal · workflow)"]
     Gateway["mypai-principal-gateway (:22085)\n(0-LLM router · approvals · voice STT)"]
     Dagu["Dagu Workflow Engine (:22080)\n(YAML DAGs · local/cloud queues · Web UI)"]
     Channels["Signal & Syncthing\n(:20888 SSE / :20889 REST · :8384)"]
@@ -80,15 +80,15 @@ flowchart LR
     OMP["omp / lifeos\n(TUI · --mode rpc)"]
     AGY["agy / Antigravity\n(CLI · GUI · acp)"]
     DaemonSock["omp daemon.sock\n(agents/room v3 · agent://peers)"]
-    PeersMCP["peers-mcp\n(--scope=local/sanitized · allow_lifeos_delegate)"]
-    MediaMCP["local-media-mcp\n(5 tools: STT · TTS · Embed · Img)"]
-    PrincipalMCP["lifeos-principal-mcp\n(:22085 · Notify · Approvals · Chat)"]
-    DaguMCP["dagu-mcp\n(:22080/mcp · read · change · execute)"]
+    PeersMCP["peers-mcp\n(--role=peer/resident/admin · --scope=local/sanitized)"]
+    MediaMCP["local-tools\n(5 tools: STT · TTS · Embed · Img)"]
+    PrincipalMCP["principal-mcp\n(:22085 · Notify · Approvals · Polls · Chat)"]
+    DaguMCP["workflow-mcp\n(:22080/mcp · read · change · execute)"]
     Router["local-router (:21080)\n(Media & Strata inference)"]
 
     OMP -- "joins room" --> DaemonSock
-    OMP -- "--scope=local" --> PeersMCP
-    AGY -- "--scope=sanitized" --> PeersMCP
+    OMP -- "--role=resident --scope=local" --> PeersMCP
+    AGY -- "--role=peer --scope=sanitized" --> PeersMCP
     PeersMCP -- "steer / rpc" --> DaemonSock
     PeersMCP -- "agy acp / Tier B" --> AGY
     OMP --> MediaMCP
@@ -114,7 +114,7 @@ flowchart LR
     Whisper["Whisper STT (:21080 → :20090)\n(Voice note transcription)"]
     Inbox["Shared Attachment Inbox\n(~/agent-shared/inbox/signal/)"]
     PG["PostgreSQL 18 (:5432)\n(Approvals · LISTEN/NOTIFY · RRF)"]
-    Hooks["OmpHooksBridge & principal-mcp\n(Terminal ↔ Signal approvals)"]
+    Hooks["OmpHooksBridge & principal-mcp\n(Terminal ↔ Signal approvals & polls)"]
     DaguGate["Dagu (:22080)\n(dagu:// callback ↔ Web UI gate)"]
     Chat["LifeOS Chat (Phase 4)\n(omp --mode rpc · steer / abort)"]
 

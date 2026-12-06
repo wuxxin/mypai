@@ -1,0 +1,12 @@
+# Shared Dagu base configuration inherited by all MyPAI DAGs.
+# Synced to ~/.config/dagu/base.yaml by `sandbox-ctl install mypai --new-config-from .`
+
+consts:
+  - PRINCIPAL_GATEWAY: "http://127.0.0.1:22085"
+  - LOCAL_ROUTER: "http://127.0.0.1:21080"
+  - DAGU_URL: "http://127.0.0.1:22080"
+
+secrets:
+  - name: PRINCIPAL_GATEWAY_TOKEN
+    provider: env
+    key: PRINCIPAL_GATEWAY_TOKEN

@@ -49,6 +49,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Structured card key/value metadata field (repeatable)",
     )
     parser.add_argument("--footer", default="", help="Structured card italic footer")
+    parser.add_argument(
+        "--spoiler",
+        default="",
+        help="Optional Signal spoiler block (||hidden detail||) appended below the summary",
+    )
     parser.add_argument("-a", "--attachment", action="append", default=[], help="Attachment file path")
     parser.add_argument("-k", "--idempotency-key", default=None, help="Idempotency key (10m dedup)")
     parser.add_argument("--source", default="principal-notify", help="Origin tag")
@@ -91,6 +96,7 @@ def main(argv: list[str] | None = None) -> int:
     payload: dict[str, Any] = {
         "mode": mode,
         "text": text,
+        "spoiler": args.spoiler,
         "markdown": bool(args.markdown),
         "attachments": args.attachment,
         "idempotency_key": args.idempotency_key,

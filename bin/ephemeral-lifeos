@@ -98,8 +98,8 @@ exit_code=0
 # Tool contract append concatenated via process substitution (same mechanism as bin/lifeos; no named temp file).
 omp_append="${LIFEOS_OMP_APPEND_SYSTEM:-$HOME/.omp/agent/LIFEOS_OMP_APPEND_SYSTEM.md}"
 if [[ -f "$omp_append" ]]; then
-    omp --no-session --no-title --no-judge --no-spotlight --only-mcp=local-media-mcp --cwd "$LIFEOS_CWD" --append-system-prompt <(cat "$prompt_file" "$omp_append") "$@" || exit_code=$?
+    omp --no-session --no-title --no-judge --no-spotlight --only-mcp=local-tools --cwd "$LIFEOS_CWD" --append-system-prompt <(cat "$prompt_file" "$omp_append") "$@" || exit_code=$?
 else
-    omp --no-session --no-title --no-judge --no-spotlight --only-mcp=local-media-mcp --cwd "$LIFEOS_CWD" --append-system-prompt "$prompt_file" "$@" || exit_code=$?
+    omp --no-session --no-title --no-judge --no-spotlight --only-mcp=local-tools --cwd "$LIFEOS_CWD" --append-system-prompt "$prompt_file" "$@" || exit_code=$?
 fi
 exit "$exit_code"

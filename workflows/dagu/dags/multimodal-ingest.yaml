@@ -1,9 +1,5 @@
 description: "Multimodal :21080 pipeline: Whisper STT -> Strata (concurrency=1) -> optional Kokoro TTS + Signal notify"
 queue: local
-secrets:
-  - name: PRINCIPAL_GATEWAY_TOKEN
-    provider: env
-    key: PRINCIPAL_GATEWAY_TOKEN
 params:
   - INPUT_FILE: ""
   - MODE: "summary"
@@ -20,10 +16,11 @@ steps:
       fi
       case "${INPUT_FILE,,}" in
         *.ogg|*.opus|*.mp3|*.wav|*.m4a|*.flac|*.webm)
-          curl -fsS -X POST "http://127.0.0.1:21080/v1/audio/transcriptions" \
-            -F "model=whisper-1" \
-            -F "file=@${INPUT_FILE}" \
-            | python3 -c "import json,sys; print(json.load(sys.stdin).get('text','').strip())"
+          http --check-status --body --form POST \
+            "${consts.LOCAL_ROUTER}/v1/audio/transcriptions" \
+            model=whisper-1 \
+            "file@${INPUT_FILE}" \
+            | jq -r '.text // ""'
           ;;
         *)
           head -c 65536 "${INPUT_FILE}"
@@ -37,37 +34,24 @@ steps:
     description: "Summarize extracted content on local Strata (:20080 via :21080)"
     run: |
       set -euo pipefail
-      python3 - "${MODE}" <<'PY'
-      import json, os, sys, urllib.request
-
-      mode = sys.argv[1]
-      text = os.environ.get("EXTRACTED_TEXT", "").strip()
-      if not text:
-          print("No text extracted from input.")
-          sys.exit(0)
-
-      payload = {
-          "model": "qwen3.8-flash-next",
-          "messages": [
-              {
-                  "role": "system",
-                  "content": f"Produce a concise, structured {mode} in bullet points. Keep it under 1200 characters.",
-              },
-              {"role": "user", "content": text[:24000]},
-          ],
-          "temperature": 0.2,
-      }
-      req = urllib.request.Request(
-          "http://127.0.0.1:21080/v1/chat/completions",
-          data=json.dumps(payload).encode("utf-8"),
-          headers={"Content-Type": "application/json"},
-          method="POST",
-      )
-      with urllib.request.urlopen(req, timeout=180) as resp:
-          data = json.loads(resp.read().decode("utf-8"))
-      content = data["choices"][0]["message"]["content"].strip()
-      print(content)
-      PY
+      if [ -z "${EXTRACTED_TEXT}" ]; then
+        echo "No text extracted from input."
+        exit 0
+      fi
+      jq -n \
+        --arg mode "${MODE}" \
+        --arg text "${EXTRACTED_TEXT:0:24000}" \
+        '{
+          model: "qwen3.8-flash-next",
+          temperature: 0.2,
+          messages: [
+            {role: "system", content: "Produce a concise, structured \($mode) in bullet points. Keep it under 1200 characters."},
+            {role: "user", content: $text}
+          ]
+        }' \
+        | http --check-status --body --timeout=180 POST \
+            "${consts.LOCAL_ROUTER}/v1/chat/completions" \
+        | jq -r '.choices[0].message.content // ""'
     output: SUMMARY
 
   - name: deliver
@@ -79,27 +63,14 @@ steps:
       attach_args=()
       if [ "${SPEAK}" = "true" ]; then
         audio_out="/tmp/dagu-tts-${DAG_RUN_ID}.mp3"
-        python3 - "${audio_out}" <<'PY'
-      import json, os, sys, urllib.request
-      out_path = sys.argv[1]
-      payload = {
-          "model": "kokoro",
-          "voice": "af_heart",
-          "input": os.environ.get("SUMMARY", "")[:1500],
-      }
-      req = urllib.request.Request(
-          "http://127.0.0.1:21080/v1/audio/speech",
-          data=json.dumps(payload).encode("utf-8"),
-          headers={"Content-Type": "application/json"},
-          method="POST",
-      )
-      with urllib.request.urlopen(req, timeout=120) as resp:
-          with open(out_path, "wb") as fh:
-              fh.write(resp.read())
-      PY
+        jq -n --arg input "${SUMMARY:0:1500}" \
+          '{model: "kokoro", voice: "af_heart", input: $input}' \
+          | http --check-status --timeout=120 --download --output "${audio_out}" POST \
+              "${consts.LOCAL_ROUTER}/v1/audio/speech"
         attach_args+=(--attachment "${audio_out}")
       fi
       principal-notify \
+        --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
         --source "dagu:multimodal-ingest" \
         --icon "📄" \
         --title "Multimodal Ingest (${MODE})" \

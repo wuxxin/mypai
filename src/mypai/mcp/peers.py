@@ -12,15 +12,16 @@ Replaces harness-mcp with a single native protocol hub over Arch system Python 3
   parsed into one uniform structured result.
 
 Safety & Privacy:
-- `--scope=local` (omp / lifeos): full visibility, steering, and spawning.
-- `--scope=sanitized` (default, fail-closed, for cloud agy / Antigravity):
-  * Shows metadata for all peers (including live lifeos status/pid/cwd/sessionId).
-  * Blocks `send_peer` to external `~/agent-private` peers and blocks `spawn_peer`/`run_once`
-    in `~/agent-private` by default; toggleable via `--allow-lifeos-delegate`,
-    `PEERS_ALLOW_LIFEOS_DELEGATE=1`, or `~/.config/mypai/peers-mcp.yml`.
-- Ownership gating: `abort_peer` and `stop_peer` ONLY act on managed workers spawned by
-  this peers-mcp instance — never external terminal `omp`/`lifeos` or `antigravity-gui`.
-- No recursion: spawned `omp` children receive `--only-mcp=local-media-mcp`.
+- Roles (`--role=peer|resident|admin`, env `PEERS_ROLE`, default `peer`):
+  * `peer` (default, e.g. cloud `agy`/`gemini`): respects `--scope` (`sanitized` blocks
+    `~/agent-private` unless `--allow-lifeos-delegate` / `PEERS_ALLOW_LIFEOS_DELEGATE=1`)
+    and can only `abort_peer` / `stop_peer` its own managed workers.
+  * `resident` (e.g. local `omp`/`lifeos`): full local visibility and `~/agent-private`
+    access, but still only aborts/stops its own managed workers.
+  * `admin`: unrestricted — can interact with, start, abort, and stop ALL listed agents
+    (including external daemon peers and `~/agent-private`).
+- No hidden config files: all policy is explicit via CLI flags and env vars.
+- No recursion: spawned `omp` children receive `--only-mcp=local-tools`.
 """
 
 from __future__ import annotations
@@ -31,6 +32,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import time
 import uuid
@@ -39,17 +41,23 @@ from pathlib import Path
 from typing import Any, Literal
 
 import httpx
-import yaml
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
 Scope = Literal["local", "sanitized"]
+Role = Literal["peer", "resident", "admin"]
 
 DEFAULT_PULSE_BASE_URL = "http://127.0.0.1:31337"
-DEFAULT_PEERS_CONFIG_PATH = "~/.config/mypai/peers-mcp.yml"
+DEFAULT_DAGU_BASE_URL = "http://127.0.0.1:22080"
 DEFAULT_OMP_DAEMON_DIR = "~/.omp/run/daemon"
 TRUTHY_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 PEER_ADDR_RE = re.compile(r"^(?:pid:)?(\d+)(?:/([A-Za-z0-9_.-]+))?$")
+_LLM_STEP_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("lifeos", re.compile(r"\b(?:ephemeral-lifeos|lifeos)\b")),
+    ("omp", re.compile(r"\b(?:ephemeral-omp|omp)\b")),
+    ("agy", re.compile(r"\b(?:ephemeral-agy|agy)\b")),
+    ("llm", re.compile(r"/v1/chat/completions|local-router")),
+)
 
 
 def _is_relative_to(path: Path, root: Path) -> bool:
@@ -60,44 +68,36 @@ def _is_relative_to(path: Path, root: Path) -> bool:
         return False
 
 
-def _load_yaml_config(config_path: Path) -> dict[str, Any]:
-    if not config_path.is_file():
-        return {}
-    try:
-        loaded = yaml.safe_load(config_path.read_text(encoding="utf-8"))
-        return loaded if isinstance(loaded, dict) else {}
-    except Exception:
-        return {}
-
-
 @dataclass(frozen=True)
 class PeersPolicy:
-    """Switchable delegation and steering policy for peers-mcp."""
+    """Explicit role- and scope-based delegation and steering policy for peers-mcp."""
 
     scope: Scope
     allow_lifeos_delegate: bool
     allowed_cwds: tuple[Path, ...]
     private_root: Path
     home_dir: Path
-    config_path: Path | None = None
+    role: Role = "peer"
 
     def is_lifeos_allowed(self) -> bool:
-        """Return whether LifeOS delegation/messaging is permitted, hot-reading config_path."""
-        if self.scope == "local" or self.allow_lifeos_delegate:
-            return True
-        if self.config_path is not None and self.config_path.is_file():
-            cfg = _load_yaml_config(self.config_path)
-            if bool(cfg.get("allow_lifeos_delegate", False)):
-                return True
-        return False
+        """Return whether LifeOS delegation/messaging is permitted."""
+        return (
+            self.role in ("resident", "admin")
+            or self.scope == "local"
+            or self.allow_lifeos_delegate
+        )
+
+    def can_control_external(self) -> bool:
+        """Return whether abort_peer/stop_peer may signal external (non-managed) peers."""
+        return self.role == "admin"
 
     @classmethod
     def load(
         cls,
         *,
         scope: Scope,
+        role: Role | None = None,
         cli_allow_lifeos: bool = False,
-        config_path: Path | None = None,
         home_dir: Path | None = None,
         environ: dict[str, str] | os._Environ[str] | None = None,
     ) -> PeersPolicy:
@@ -105,20 +105,19 @@ class PeersPolicy:
         home = (home_dir or Path.home()).resolve()
         private_root = (home / "agent-private").resolve()
 
-        cfg_path = (
-            config_path or Path(env.get("PEERS_MCP_CONFIG", DEFAULT_PEERS_CONFIG_PATH)).expanduser()
+        raw_role = (role or env.get("PEERS_ROLE", "peer")).strip().lower()
+        resolved_role: Role = (
+            raw_role if raw_role in ("peer", "resident", "admin") else "peer"  # type: ignore[assignment]
         )
-        cfg = _load_yaml_config(cfg_path)
 
         env_allow = env.get("PEERS_ALLOW_LIFEOS_DELEGATE", "").strip().lower() in TRUTHY_VALUES
-        cfg_allow = bool(cfg.get("allow_lifeos_delegate", False))
-        allow_lifeos = scope == "local" or cli_allow_lifeos or env_allow or cfg_allow
-
-        raw_allowed = cfg.get("allowed_cwds")
-        if isinstance(raw_allowed, list) and raw_allowed:
-            allowed_cwds = tuple(Path(str(p)).expanduser().resolve() for p in raw_allowed)
-        else:
-            allowed_cwds = ((home / "agent-shared").resolve(),)
+        allow_lifeos = (
+            resolved_role in ("resident", "admin")
+            or scope == "local"
+            or cli_allow_lifeos
+            or env_allow
+        )
+        allowed_cwds = ((home / "agent-shared").resolve(),)
 
         return cls(
             scope=scope,
@@ -126,27 +125,27 @@ class PeersPolicy:
             allowed_cwds=allowed_cwds,
             private_root=private_root,
             home_dir=home,
-            config_path=cfg_path,
+            role=resolved_role,
         )
 
     def check_cwd(self, raw_cwd: str, *, require_exists: bool = True) -> Path:
-        """Validate target cwd against scope and switchable LifeOS gate."""
+        """Validate target cwd against role, scope, and LifeOS gate."""
         if not raw_cwd or not raw_cwd.strip():
             raise ToolError("cwd is required")
         resolved = Path(raw_cwd).expanduser().resolve()
         if require_exists and not resolved.is_dir():
             raise ToolError(f"Target cwd does not exist or is not a directory: {resolved}")
 
-        if self.scope == "local":
+        if self.role in ("resident", "admin") or self.scope == "local":
             return resolved
 
         if _is_relative_to(resolved, self.private_root):
             if self.is_lifeos_allowed():
                 return resolved
             raise ToolError(
-                f"Access denied in sanitized scope: {resolved} is under {self.private_root}. "
-                "Enable allow_lifeos_delegate (--allow-lifeos-delegate, "
-                "PEERS_ALLOW_LIFEOS_DELEGATE=1, or ~/.config/mypai/peers-mcp.yml) to permit."
+                f"Access denied in sanitized scope (role={self.role}): {resolved} is under "
+                f"{self.private_root}. Pass --allow-lifeos-delegate, PEERS_ALLOW_LIFEOS_DELEGATE=1, "
+                "or run with --role=resident|admin to permit."
             )
 
         if any(_is_relative_to(resolved, root) for root in self.allowed_cwds):
@@ -164,8 +163,8 @@ class PeersPolicy:
         resolved = Path(peer_cwd).expanduser().resolve()
         if _is_relative_to(resolved, self.private_root):
             raise ToolError(
-                f"Messaging private peer ({resolved}) is blocked in sanitized scope. "
-                "Enable allow_lifeos_delegate to talk to LifeOS peers."
+                f"Messaging private peer ({resolved}) is blocked in sanitized scope (role={self.role}). "
+                "Pass --allow-lifeos-delegate or --role=resident|admin to talk to LifeOS peers."
             )
 
 
@@ -574,7 +573,7 @@ class ManagedPeerManager:
                 "--no-title",
                 "--no-judge",
                 "--no-spotlight",
-                "--only-mcp=local-media-mcp",
+                "--only-mcp=local-tools",
                 f"--session-id={sid}",
                 "--cwd",
                 str(cwd),
@@ -1036,12 +1035,90 @@ def _query_pulse_health(pulse_url: str) -> dict[str, Any]:
         return {"reachable": False, "error": str(exc)}
 
 
+def _detect_llm_harness(text: str) -> str | None:
+    """Detect whether a Dagu step command/script invokes an LLM harness."""
+    for harness, pattern in _LLM_STEP_PATTERNS:
+        if pattern.search(text):
+            return harness
+    return None
+
+
+def _query_running_dagu_llm_calls(
+    dagu_url: str,
+    *,
+    username: str = "",
+    password: str = "",
+    transport: httpx.BaseTransport | None = None,
+) -> list[dict[str, Any]]:
+    """Query Dagu for currently running LLM workflow steps (read-only visibility)."""
+    base = dagu_url.rstrip("/")
+    auth = (username, password) if username and password else None
+    try:
+        with httpx.Client(timeout=1.5, auth=auth, transport=transport) as client:
+            resp = client.get(f"{base}/api/v1/dag-runs", params={"status": 1})
+            if resp.status_code != 200:
+                return []
+            payload = resp.json()
+            runs = payload.get("dagRuns", []) if isinstance(payload, dict) else []
+            llm_calls: list[dict[str, Any]] = []
+            for run in runs:
+                if not isinstance(run, dict):
+                    continue
+                dag_name = str(run.get("name") or "")
+                run_id = str(run.get("dagRunId") or "")
+                if not dag_name or not run_id:
+                    continue
+                detail_resp = client.get(f"{base}/api/v1/dag-runs/{dag_name}/{run_id}")
+                if detail_resp.status_code != 200:
+                    continue
+                detail = detail_resp.json()
+                run_detail = (
+                    detail.get("dagRunDetails")
+                    if isinstance(detail, dict) and isinstance(detail.get("dagRunDetails"), dict)
+                    else detail
+                )
+                nodes = run_detail.get("nodes", []) if isinstance(run_detail, dict) else []
+                for node in nodes:
+                    if not isinstance(node, dict):
+                        continue
+                    status_label = str(node.get("statusLabel") or "").lower()
+                    if status_label != "running" and node.get("status") != 1:
+                        continue
+                    step = node.get("step") if isinstance(node.get("step"), dict) else {}
+                    step_name = str(step.get("id") or step.get("name") or "step")
+                    cmd_blob = " ".join(
+                        str(step.get(k) or "") for k in ("command", "cmdWithArgs", "script", "run")
+                    )
+                    harness = _detect_llm_harness(cmd_blob)
+                    if not harness:
+                        continue
+                    llm_calls.append(
+                        {
+                            "id": f"{run_id}/workflow:{dag_name}:{step_name}",
+                            "source": "dagu",
+                            "actable": False,
+                            "dag_name": dag_name,
+                            "run_id": run_id,
+                            "step": step_name,
+                            "harness": harness,
+                            "started_at": str(node.get("startedAt") or run.get("startedAt") or ""),
+                        }
+                    )
+            return llm_calls
+    except Exception:
+        return []
+
+
 def create_server(
     *,
     policy: PeersPolicy,
     mesh: OmpMeshClient,
     manager: ManagedPeerManager,
     pulse_url: str = DEFAULT_PULSE_BASE_URL,
+    dagu_url: str = DEFAULT_DAGU_BASE_URL,
+    dagu_username: str = "",
+    dagu_password: str = "",
+    dagu_transport: httpx.BaseTransport | None = None,
 ) -> MCPServer:
     server = MCPServer(
         name="peers-mcp",
@@ -1053,13 +1130,15 @@ def create_server(
 
     @server.tool(
         name="peers_policy",
-        description="Inspect active peers-mcp scope, switchable LifeOS gate, allowed_cwds, and mesh status.",
+        description="Inspect active peers-mcp role, scope, LifeOS gate, allowed_cwds, and mesh status.",
     )
     async def peers_policy() -> dict[str, Any]:
         mesh_ok = await mesh.ensure_connected()
         return {
+            "role": policy.role,
             "scope": policy.scope,
             "allow_lifeos_delegate": policy.is_lifeos_allowed(),
+            "can_control_external": policy.can_control_external(),
             "allowed_cwds": [str(p) for p in policy.allowed_cwds],
             "private_root": str(policy.private_root),
             "mesh_connected": mesh_ok,
@@ -1073,18 +1152,27 @@ def create_server(
         name="list_peers",
         description=(
             "Operational visibility across ALL peers: live omp/lifeos terminals from daemon.sock "
-            "mesh roster, managed omp-rpc/agy-acp workers, antigravity-gui, and Pulse health."
+            "mesh roster, managed omp-rpc/agy-acp workers, running Dagu workflow LLM calls "
+            "(read-only), antigravity-gui, and Pulse health."
         ),
     )
     async def list_peers() -> dict[str, Any]:
         mesh_ok = await mesh.ensure_connected()
         mesh_peers = [p for pid, p in sorted(mesh.peers.items()) if pid != mesh.my_pid]
+        workflow_llm_calls = _query_running_dagu_llm_calls(
+            dagu_url,
+            username=dagu_username,
+            password=dagu_password,
+            transport=dagu_transport,
+        )
         return {
+            "role": policy.role,
             "scope": policy.scope,
             "allow_lifeos_delegate": policy.is_lifeos_allowed(),
             "mesh_connected": mesh_ok,
             "mesh_peers": mesh_peers,
             "managed_workers": [w.snapshot() for w in manager.workers.values()],
+            "workflow_llm_calls": workflow_llm_calls,
             "host_processes": _scan_host_processes(),
             "pulse": _query_pulse_health(pulse_url),
             "inbox_count": len(mesh.inbox),
@@ -1173,19 +1261,59 @@ def create_server(
         )
         return worker.snapshot()
 
+    def _signal_external_peer(target: str, sig: signal.Signals) -> dict[str, Any]:
+        if not policy.can_control_external():
+            raise ToolError(
+                f"Unknown managed peer_id '{target}'. Role '{policy.role}' can only control "
+                "managed workers it spawned; use --role=admin to abort/stop external peers."
+            )
+        m = PEER_ADDR_RE.match(target)
+        if not m:
+            raise ToolError(
+                f"Cannot signal '{target}': pass a managed peer_id or external PID ('pid:<N>' / '<N>')."
+            )
+        pid = int(m.group(1))
+        if pid <= 1 or pid == os.getpid():
+            raise ToolError(f"Refusing to signal protected PID {pid}.")
+        try:
+            os.kill(pid, sig)
+        except ProcessLookupError as exc:
+            raise ToolError(f"External peer PID {pid} is not running.") from exc
+        except PermissionError as exc:
+            raise ToolError(f"Permission denied signaling PID {pid}.") from exc
+        return {
+            "peer_id": target,
+            "pid": pid,
+            "status": "signaled",
+            "signal": sig.name,
+            "role": "admin",
+        }
+
     @server.tool(
         name="abort_peer",
-        description="Cancel an in-flight turn on a managed worker owned by this peers-mcp (external terminals protected).",
+        description=(
+            "Cancel an in-flight turn on a managed worker owned by this peers-mcp "
+            "(or send SIGINT to any listed external peer when running with --role=admin)."
+        ),
     )
     async def abort_peer(peer_id: str) -> dict[str, Any]:
-        return await manager.abort(peer_id.strip())
+        target = peer_id.strip()
+        if target in manager.workers:
+            return await manager.abort(target)
+        return _signal_external_peer(target, signal.SIGINT)
 
     @server.tool(
         name="stop_peer",
-        description="Shut down a managed worker owned by this peers-mcp (external terminals protected).",
+        description=(
+            "Shut down a managed worker owned by this peers-mcp "
+            "(or send SIGTERM to any listed external peer when running with --role=admin)."
+        ),
     )
     async def stop_peer(peer_id: str) -> dict[str, Any]:
-        return await manager.stop(peer_id.strip())
+        target = peer_id.strip()
+        if target in manager.workers:
+            return await manager.stop(target)
+        return _signal_external_peer(target, signal.SIGTERM)
 
     @server.tool(
         name="run_once",
@@ -1254,9 +1382,10 @@ def create_server(
             }
 
         # harness == "agy"
-        cmd = [manager._resolve_ephemeral_agy(), "-p", prompt, "--output-format", "stream-json"]
+        cmd = [manager._resolve_ephemeral_agy(), "--output-format", "stream-json"]
         if model.strip():
             cmd += ["--model", model.strip()]
+        cmd += ["-p", prompt]
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             cwd=str(target_cwd),
@@ -1290,6 +1419,12 @@ def create_server(
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="peers-mcp cross-harness stdio MCP server")
     parser.add_argument(
+        "--role",
+        choices=("peer", "resident", "admin"),
+        default=os.environ.get("PEERS_ROLE", "peer"),
+        help="Trust role: peer (default), resident (local private access), or admin (full control).",
+    )
+    parser.add_argument(
         "--scope",
         choices=("local", "sanitized"),
         default="sanitized",
@@ -1299,7 +1434,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--allow-lifeos-delegate",
         action="store_true",
         default=False,
-        help="Allow sanitized scope to steer/spawn peers under ~/agent-private (switchable).",
+        help="Allow sanitized peer role to steer/spawn peers under ~/agent-private.",
     )
     parser.add_argument(
         "--title",
@@ -1316,6 +1451,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=os.environ.get("LIFEOS_PULSE_URL", DEFAULT_PULSE_BASE_URL),
         help="LifeOS Pulse base URL (default: http://127.0.0.1:31337).",
     )
+    parser.add_argument(
+        "--dagu-url",
+        default=os.environ.get("DAGU_BASE_URL", DEFAULT_DAGU_BASE_URL),
+        help="Dagu REST API base URL for running workflow LLM visibility (default: http://127.0.0.1:22080).",
+    )
     return parser.parse_args(argv)
 
 
@@ -1323,6 +1463,7 @@ def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
     policy = PeersPolicy.load(
         scope=args.scope,
+        role=args.role,
         cli_allow_lifeos=args.allow_lifeos_delegate,
     )
     title = args.title or ("antigravity-bridge" if args.scope == "sanitized" else "omp-peers")
@@ -1336,6 +1477,9 @@ def main(argv: list[str] | None = None) -> None:
         mesh=mesh,
         manager=manager,
         pulse_url=args.pulse_url,
+        dagu_url=args.dagu_url,
+        dagu_username=os.environ.get("DAGU_AUTH_BASIC_USERNAME", "mypai"),
+        dagu_password=os.environ.get("DAGU_AUTH_BASIC_PASSWORD", ""),
     )
     server.run(transport="stdio")
 

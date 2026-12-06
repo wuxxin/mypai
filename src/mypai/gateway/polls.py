@@ -1,0 +1,294 @@
+"""Native Signal poll lifecycle: create, resolve on vote, auto-terminate, and TTL default fallback."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import secrets
+from datetime import datetime, timezone
+from typing import Any
+
+from mypai.gateway.channels.base import ChannelAdapter
+from mypai.gateway.config import GatewayConfig
+from mypai.gateway.db import GatewayDatabase
+
+log = logging.getLogger(__name__)
+
+
+def _row_to_dict(row: Any) -> dict[str, Any]:
+    out = dict(row)
+    for key in ("created_at", "expires_at", "resolved_at"):
+        val = out.get(key)
+        if isinstance(val, datetime):
+            out[key] = val.astimezone(timezone.utc).isoformat()
+    return out
+
+
+class PollService:
+    """Manages native Signal polls backed by PostgreSQL with auto-close and TTL defaults."""
+
+    def __init__(
+        self,
+        config: GatewayConfig,
+        db: GatewayDatabase,
+        channel: ChannelAdapter,
+    ) -> None:
+        self._cfg = config
+        self._db = db
+        self._channel = channel
+        self._reaper_task: asyncio.Task[None] | None = None
+        self._stop_event = asyncio.Event()
+
+    async def start(self) -> None:
+        self._stop_event.clear()
+        self._reaper_task = asyncio.create_task(self._reaper_loop(), name="poll-reaper")
+
+    async def stop(self) -> None:
+        self._stop_event.set()
+        if self._reaper_task is not None:
+            self._reaper_task.cancel()
+            try:
+                await self._reaper_task
+            except asyncio.CancelledError:
+                pass
+            self._reaper_task = None
+
+    async def create_poll(
+        self,
+        *,
+        source: str,
+        question: str,
+        options: list[str],
+        allow_multiple: bool = False,
+        default_option: str | None = None,
+        ttl_seconds: int | None = None,
+        idempotency_key: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        clean_options = [opt.strip() for opt in options if opt.strip()]
+        if len(clean_options) < 2:
+            raise ValueError("At least 2 non-empty poll options are required")
+
+        if default_option is not None and default_option not in clean_options:
+            raise ValueError(f"default_option {default_option!r} must be one of {clean_options}")
+
+        if idempotency_key:
+            existing = await self._db.pool.fetchrow(
+                "SELECT * FROM principal_polls WHERE idempotency_key = $1",
+                idempotency_key,
+            )
+            if existing is not None:
+                return _row_to_dict(existing)
+
+        ttl = ttl_seconds if ttl_seconds is not None else self._cfg.approval_default_ttl_seconds
+        poll_id = f"PL-{secrets.token_hex(4).upper()}"
+
+        sent = await self._channel.send_poll(
+            question,
+            clean_options,
+            allow_multiple=allow_multiple,
+        )
+
+        row = await self._db.pool.fetchrow(
+            """
+            INSERT INTO principal_polls (
+                id, source, question, options, allow_multiple, default_option,
+                sent_ts, channel, idempotency_key, metadata, expires_at
+            )
+            VALUES (
+                $1, $2, $3, $4::jsonb, $5, $6,
+                $7, $8, $9, $10::jsonb, now() + make_interval(secs => $11)
+            )
+            RETURNING *
+            """,
+            poll_id,
+            source,
+            question,
+            clean_options,
+            allow_multiple,
+            default_option,
+            sent.sent_ts,
+            sent.channel,
+            idempotency_key,
+            metadata or {},
+            float(ttl),
+        )
+        assert row is not None
+        return _row_to_dict(row)
+
+    async def get_poll(self, poll_id: str) -> dict[str, Any] | None:
+        row = await self._db.pool.fetchrow(
+            "SELECT * FROM principal_polls WHERE id = $1",
+            poll_id,
+        )
+        return _row_to_dict(row) if row is not None else None
+
+    async def list_polls(
+        self, *, status: str | None = None, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        if status:
+            rows = await self._db.pool.fetch(
+                "SELECT * FROM principal_polls WHERE status = $1 ORDER BY created_at DESC LIMIT $2",
+                status,
+                limit,
+            )
+        else:
+            rows = await self._db.pool.fetch(
+                "SELECT * FROM principal_polls ORDER BY created_at DESC LIMIT $1",
+                limit,
+            )
+        return [_row_to_dict(r) for r in rows]
+
+    async def handle_vote(
+        self,
+        *,
+        poll_target_ts: int,
+        option_indexes: list[int],
+        resolved_by: str = "signal:poll_vote",
+    ) -> dict[str, Any] | None:
+        row = await self._db.pool.fetchrow(
+            """
+            SELECT * FROM principal_polls
+            WHERE sent_ts = $1 AND status = 'pending'
+            ORDER BY created_at DESC
+            LIMIT 1
+            """,
+            poll_target_ts,
+        )
+        if row is None:
+            return None
+
+        options: list[str] = list(row["options"] or [])
+        selected = [options[i] for i in option_indexes if 0 <= i < len(options)]
+        if not selected:
+            return None
+
+        poll_id = str(row["id"])
+        allow_multiple = bool(row["allow_multiple"])
+
+        updated = await self._db.pool.fetchrow(
+            """
+            UPDATE principal_polls
+            SET status = CASE WHEN $2 THEN status ELSE 'answered' END,
+                selected_options = $3::jsonb,
+                resolved_by = $4,
+                resolved_at = CASE WHEN $2 THEN resolved_at ELSE now() END
+            WHERE id = $1 AND status = 'pending'
+            RETURNING *
+            """,
+            poll_id,
+            allow_multiple,
+            selected,
+            resolved_by,
+        )
+        if updated is None:
+            return None
+
+        result = _row_to_dict(updated)
+        if not allow_multiple:
+            await self._channel.terminate_poll(poll_target_ts)
+            await self._notify_waiters(poll_id)
+        return result
+
+    async def close_poll(
+        self,
+        poll_id: str,
+        *,
+        status: str = "cancelled",
+        selected_options: list[str] | None = None,
+        resolved_by: str = "api:close",
+    ) -> dict[str, Any] | None:
+        row = await self._db.pool.fetchrow(
+            """
+            UPDATE principal_polls
+            SET status = $2,
+                selected_options = COALESCE($3::jsonb, selected_options),
+                resolved_by = $4,
+                resolved_at = now()
+            WHERE id = $1 AND status = 'pending'
+            RETURNING *
+            """,
+            poll_id,
+            status,
+            selected_options,
+            resolved_by,
+        )
+        if row is None:
+            return None
+        result = _row_to_dict(row)
+        if result.get("sent_ts") is not None:
+            await self._channel.terminate_poll(int(result["sent_ts"]))
+        await self._notify_waiters(poll_id)
+        return result
+
+    async def wait_for_resolution(
+        self,
+        poll_id: str,
+        *,
+        timeout_seconds: float,
+    ) -> dict[str, Any]:
+        key = f"poll:{poll_id}"
+        event = self._db.register_approval_waiter(key)
+        try:
+            current = await self.get_poll(poll_id)
+            if current is None:
+                raise KeyError(f"Unknown poll {poll_id}")
+            if current["status"] != "pending":
+                return current
+            try:
+                await asyncio.wait_for(event.wait(), timeout=timeout_seconds)
+            except TimeoutError:
+                await self.reap_expired()
+            latest = await self.get_poll(poll_id)
+            assert latest is not None
+            return latest
+        finally:
+            self._db.unregister_approval_waiter(key, event)
+
+    async def reap_expired(self) -> list[dict[str, Any]]:
+        rows = await self._db.pool.fetch(
+            """
+            UPDATE principal_polls
+            SET status = CASE
+                    WHEN allow_multiple AND jsonb_array_length(selected_options) > 0 THEN 'answered'
+                    ELSE 'expired'
+                END,
+                selected_options = CASE
+                    WHEN jsonb_array_length(selected_options) > 0 THEN selected_options
+                    WHEN default_option IS NOT NULL THEN jsonb_build_array(default_option)
+                    ELSE '[]'::jsonb
+                END,
+                resolved_by = COALESCE(resolved_by, 'ttl:expired'),
+                resolved_at = now()
+            WHERE status = 'pending' AND expires_at <= now()
+            RETURNING *
+            """
+        )
+        reaped: list[dict[str, Any]] = []
+        for row in rows:
+            item = _row_to_dict(row)
+            reaped.append(item)
+            if item.get("sent_ts") is not None:
+                await self._channel.terminate_poll(int(item["sent_ts"]))
+            await self._notify_waiters(str(item["id"]))
+        return reaped
+
+    async def _notify_waiters(self, poll_id: str) -> None:
+        try:
+            await self._db.notify_approval_resolved(f"poll:{poll_id}")
+        except Exception:
+            log.debug("Failed to pg_notify for poll %s", poll_id, exc_info=True)
+
+    async def _reaper_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                await self.reap_expired()
+            except Exception:
+                log.warning("Poll reaper iteration failed", exc_info=True)
+            try:
+                await asyncio.wait_for(
+                    self._stop_event.wait(),
+                    timeout=self._cfg.approval_reaper_interval_seconds,
+                )
+            except TimeoutError:
+                continue

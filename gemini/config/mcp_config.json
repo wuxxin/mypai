@@ -1,21 +1,22 @@
 {
   "mcpServers": {
-    "local-media-mcp": {
-      "command": "/home/wuxxin/.local/bin/local-media-mcp",
+    "local-tools": {
+      "command": "/home/wuxxin/.local/bin/local-tools",
       "args": []
     },
     "peers-mcp": {
       "command": "/home/wuxxin/.local/bin/peers-mcp",
       "args": [
+        "--role=peer",
         "--scope=sanitized"
       ]
     },
-    "lifeos-principal-mcp": {
-      "command": "/home/wuxxin/.local/bin/lifeos-principal-mcp",
+    "principal-mcp": {
+      "command": "/home/wuxxin/.local/bin/principal-mcp",
       "args": []
     },
-    "dagu-mcp": {
-      "command": "/home/wuxxin/.local/bin/dagu-mcp",
+    "workflow-mcp": {
+      "command": "/home/wuxxin/.local/bin/workflow-mcp",
       "args": []
     }
   }

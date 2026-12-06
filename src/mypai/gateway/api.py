@@ -18,7 +18,12 @@ from mypai.gateway.backends import ChatController
 from mypai.gateway.channels.base import ChannelAdapter
 from mypai.gateway.config import GatewayConfig
 from mypai.gateway.db import GatewayDatabase
-from mypai.gateway.formatting import format_markdown_for_signal, format_structured_card
+from mypai.gateway.formatting import (
+    format_markdown_for_signal,
+    format_spoiler_block,
+    format_structured_card,
+)
+from mypai.gateway.polls import PollService
 
 
 class NotifyRequest(BaseModel):
@@ -29,10 +34,23 @@ class NotifyRequest(BaseModel):
     icon: str = ""
     fields: dict[str, str] = Field(default_factory=dict)
     footer: str = ""
+    spoiler: str = ""
     markdown: bool = False
     attachments: list[str] = Field(default_factory=list)
     idempotency_key: str | None = None
     source: str = "api"
+
+
+class PollCreateRequest(BaseModel):
+    source: str = "api"
+    question: str = Field(min_length=1)
+    options: list[str] = Field(min_length=2)
+    allow_multiple: bool = False
+    default_option: str | None = None
+    mode: Literal["wait", "async"] = "wait"
+    ttl_seconds: int | None = Field(default=None, ge=5, le=86400)
+    idempotency_key: str | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
 
 
 class ApprovalCreateRequest(BaseModel):
@@ -58,6 +76,7 @@ class ConversationStartRequest(BaseModel):
     source: str = "lifeos"
     topic: str = Field(min_length=1)
     message: str = Field(min_length=1)
+    markdown: bool = True
     context_ref: dict[str, Any] = Field(default_factory=dict)
     ttl_seconds: int | None = Field(default=None, ge=60, le=604800)
     idempotency_key: str | None = None
@@ -95,6 +114,7 @@ def create_http_app(
     channel: ChannelAdapter,
     approvals: ApprovalService,
     chat: ChatController,
+    polls: PollService | None = None,
     lifespan: Any = None,
 ) -> Starlette:
     """Build the Starlette ASGI app wired to gateway components."""
@@ -136,6 +156,7 @@ def create_http_app(
                 icon=body.icon,
                 fields=body.fields,
                 footer=body.footer,
+                spoiler=body.spoiler,
                 render_markdown=body.markdown,
             )
             text_mode = "styled"
@@ -145,12 +166,20 @@ def create_http_app(
                     {"error": "text is required when mode='markdown'"}, status_code=422
                 )
             rendered = format_markdown_for_signal(body.text)
+            spoiler_block = format_spoiler_block(body.spoiler)
+            if spoiler_block:
+                rendered = f"{rendered}\n\n{spoiler_block}"
             text_mode = "styled"
         else:
             if not body.text.strip():
                 return JSONResponse({"error": "text is required"}, status_code=422)
             rendered = body.text
-            text_mode = "normal"
+            spoiler_block = format_spoiler_block(body.spoiler)
+            if spoiler_block:
+                rendered = f"{rendered}\n\n{spoiler_block}"
+                text_mode = "styled"
+            else:
+                text_mode = "normal"
 
         idem = body.idempotency_key or request.headers.get("idempotency-key")
         res = await channel.send_message(
@@ -254,6 +283,73 @@ def create_http_app(
             )
         return JSONResponse(resolved)
 
+    async def create_poll(request: Request) -> JSONResponse:
+        if polls is None:
+            return JSONResponse({"error": "Polls service not configured"}, status_code=503)
+        try:
+            body = PollCreateRequest.model_validate(await request.json())
+        except (ValidationError, ValueError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=422)
+
+        idem = body.idempotency_key or request.headers.get("idempotency-key")
+        try:
+            poll = await polls.create_poll(
+                source=body.source,
+                question=body.question,
+                options=body.options,
+                allow_multiple=body.allow_multiple,
+                default_option=body.default_option,
+                ttl_seconds=body.ttl_seconds,
+                idempotency_key=idem,
+                metadata=body.metadata,
+            )
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=422)
+
+        if body.mode == "wait":
+            ttl = (
+                body.ttl_seconds
+                if body.ttl_seconds is not None
+                else config.approval_default_ttl_seconds
+            )
+            final = await polls.wait_for_resolution(
+                poll["id"],
+                timeout_seconds=float(ttl) + 2.0,
+            )
+            return JSONResponse(final, status_code=200)
+        return JSONResponse(poll, status_code=202)
+
+    async def list_polls(request: Request) -> JSONResponse:
+        if polls is None:
+            return JSONResponse({"polls": []})
+        status = request.query_params.get("status")
+        items = await polls.list_polls(status=status)
+        return JSONResponse({"polls": items})
+
+    async def get_poll(request: Request) -> JSONResponse:
+        if polls is None:
+            return JSONResponse({"error": "Not found"}, status_code=404)
+        poll_id = request.path_params["poll_id"]
+        item = await polls.get_poll(poll_id)
+        if item is None:
+            return JSONResponse({"error": "Not found"}, status_code=404)
+        return JSONResponse(item)
+
+    async def cancel_poll(request: Request) -> JSONResponse:
+        if polls is None:
+            return JSONResponse({"error": "Not found"}, status_code=404)
+        poll_id = request.path_params["poll_id"]
+        closed = await polls.close_poll(poll_id, status="cancelled", resolved_by="api:cancel")
+        if closed is None:
+            existing = await polls.get_poll(poll_id)
+            if existing is None:
+                return JSONResponse({"error": "Not found"}, status_code=404)
+            return JSONResponse(
+                {"error": "Poll already finalized", "poll": existing},
+                status_code=409,
+            )
+        return JSONResponse(closed)
+
     async def start_conversation(request: Request) -> JSONResponse:
         try:
             body = ConversationStartRequest.model_validate(await request.json())
@@ -261,7 +357,12 @@ def create_http_app(
             return JSONResponse({"error": str(exc)}, status_code=422)
 
         idem = body.idempotency_key or request.headers.get("idempotency-key")
-        res = await channel.send_message(body.message, idempotency_key=idem)
+        rendered_msg = format_markdown_for_signal(body.message) if body.markdown else body.message
+        res = await channel.send_message(
+            rendered_msg,
+            idempotency_key=idem,
+            text_mode="styled" if body.markdown else "normal",
+        )
         ttl = body.ttl_seconds if body.ttl_seconds is not None else config.seed_default_ttl_seconds
 
         seed_id: int | None = None
@@ -308,6 +409,10 @@ def create_http_app(
         Route("/v1/approvals/{approval_id}", get_approval, methods=["GET"]),
         Route("/v1/approvals/{approval_id}/resolve", resolve_approval, methods=["POST"]),
         Route("/v1/approvals/{approval_id}", cancel_approval, methods=["DELETE"]),
+        Route("/v1/polls", create_poll, methods=["POST"]),
+        Route("/v1/polls", list_polls, methods=["GET"]),
+        Route("/v1/polls/{poll_id}", get_poll, methods=["GET"]),
+        Route("/v1/polls/{poll_id}", cancel_poll, methods=["DELETE"]),
         Route("/v1/conversations/start", start_conversation, methods=["POST"]),
         Route("/v1/chat/status", chat_status, methods=["GET"]),
         Route("/v1/chat/close", chat_close, methods=["POST"]),

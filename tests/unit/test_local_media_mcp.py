@@ -1,4 +1,4 @@
-"""Unit and contract tests for local-media-mcp."""
+"""Unit and contract tests for local-tools."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from typing import Any
 import httpx
 import pytest
 
-from mypai.mcp.local_media import (
+from mypai.mcp.local_tools import (
     QWEN3_EMBED_QUERY_PREFIX,
     LocalMediaClient,
     create_server,

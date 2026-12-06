@@ -1,26 +1,27 @@
 {
   "$schema": "https://raw.githubusercontent.com/can1357/oh-my-pi/main/packages/coding-agent/src/config/mcp-schema.json",
   "mcpServers": {
-    "local-media-mcp": {
+    "local-tools": {
       "type": "stdio",
-      "command": "local-media-mcp",
+      "command": "local-tools",
       "args": []
     },
     "peers-mcp": {
       "type": "stdio",
       "command": "peers-mcp",
       "args": [
+        "--role=resident",
         "--scope=local"
       ]
     },
-    "lifeos-principal-mcp": {
+    "principal-mcp": {
       "type": "stdio",
-      "command": "lifeos-principal-mcp",
+      "command": "principal-mcp",
       "args": []
     },
-    "dagu-mcp": {
+    "workflow-mcp": {
       "type": "stdio",
-      "command": "dagu-mcp",
+      "command": "workflow-mcp",
       "args": []
     }
   }

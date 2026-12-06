@@ -1,4 +1,4 @@
-"""lifeos-principal-mcp: stdio MCP server for principal notifications, approvals, and seeds."""
+"""principal-mcp: stdio MCP server for principal notifications, approvals, polls, and seeds."""
 
 from __future__ import annotations
 
@@ -82,14 +82,16 @@ class PrincipalGatewayClient:
         icon: str = "",
         fields: dict[str, str] | None = None,
         footer: str = "",
+        spoiler: str = "",
         markdown: bool = False,
         attachments: list[str] | None = None,
         idempotency_key: str | None = None,
-        source: str = "lifeos-principal-mcp",
+        source: str = "principal-mcp",
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "mode": mode,
             "text": text,
+            "spoiler": spoiler,
             "markdown": markdown,
             "attachments": attachments or [],
             "idempotency_key": idempotency_key,
@@ -107,6 +109,36 @@ class PrincipalGatewayClient:
             json_body=payload,
             idempotency_key=idempotency_key,
             timeout=30.0,
+        )
+
+    async def ask_poll(
+        self,
+        *,
+        question: str,
+        options: list[str],
+        allow_multiple: bool = False,
+        default_option: str | None = None,
+        mode: Literal["wait", "async"] = "wait",
+        ttl_seconds: int = 300,
+        idempotency_key: str | None = None,
+        source: str = "principal-mcp",
+    ) -> dict[str, Any]:
+        timeout = float(ttl_seconds) + 15.0 if mode == "wait" else 30.0
+        return await self._request(
+            "POST",
+            "/v1/polls",
+            json_body={
+                "source": source,
+                "question": question,
+                "options": options,
+                "allow_multiple": allow_multiple,
+                "default_option": default_option,
+                "mode": mode,
+                "ttl_seconds": ttl_seconds,
+                "idempotency_key": idempotency_key,
+            },
+            idempotency_key=idempotency_key,
+            timeout=timeout,
         )
 
     async def ask_approval(
@@ -172,9 +204,9 @@ class PrincipalGatewayClient:
 
 
 def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
-    """Create the lifeos-principal-mcp MCPServer instance."""
+    """Create the principal-mcp MCPServer instance."""
     gw = client or PrincipalGatewayClient()
-    mcp = MCPServer("lifeos-principal-mcp")
+    mcp = MCPServer("principal-mcp")
 
     @mcp.tool()
     async def principal_notify(
@@ -185,12 +217,13 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
         icon: str = "",
         fields: dict[str, str] | None = None,
         footer: str = "",
+        spoiler: str = "",
         markdown: bool = False,
         attachments: list[str] | None = None,
         idempotency_key: str | None = None,
-        source: str = "lifeos-principal-mcp",
+        source: str = "principal-mcp",
     ) -> dict[str, Any]:
-        """Send a Signal notification in plain text, Markdown->styled, or structured card mode."""
+        """Send a Signal notification in plain text, Markdown->styled, or structured card mode (optional spoiler)."""
         return await gw.notify(
             text,
             mode=mode,
@@ -199,8 +232,32 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
             icon=icon,
             fields=fields,
             footer=footer,
+            spoiler=spoiler,
             markdown=markdown,
             attachments=attachments,
+            idempotency_key=idempotency_key,
+            source=source,
+        )
+
+    @mcp.tool()
+    async def principal_ask_poll(
+        question: str,
+        options: list[str],
+        allow_multiple: bool = False,
+        default_option: str | None = None,
+        mode: Literal["wait", "async"] = "wait",
+        ttl_seconds: int = 300,
+        idempotency_key: str | None = None,
+        source: str = "principal-mcp",
+    ) -> dict[str, Any]:
+        """Send a native Signal poll; closes automatically on vote (single-choice) or timeout with default_option."""
+        return await gw.ask_poll(
+            question=question,
+            options=options,
+            allow_multiple=allow_multiple,
+            default_option=default_option,
+            mode=mode,
+            ttl_seconds=ttl_seconds,
             idempotency_key=idempotency_key,
             source=source,
         )

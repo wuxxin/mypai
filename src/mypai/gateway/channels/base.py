@@ -25,11 +25,13 @@ class InboundEvent:
     channel: str  # 'signal' | 'syncthing'
     sender_id: str
     envelope_ts: int
-    event_kind: str  # 'message' | 'reaction' | 'attachment' | 'file'
+    event_kind: str  # 'message' | 'reaction' | 'poll_vote' | 'attachment' | 'file'
     text: str = ""
     reaction_emoji: str | None = None
     reaction_target_ts: int | None = None
     reaction_is_remove: bool = False
+    poll_target_ts: int | None = None
+    poll_option_indexes: list[int] = field(default_factory=list)
     quote_target_ts: int | None = None
     quote_text: str | None = None
     attachments: list[InboundAttachment] = field(default_factory=list)
@@ -65,5 +67,15 @@ class ChannelAdapter(Protocol):
     ) -> OutboundResult: ...
 
     async def send_reaction(self, emoji: str, target_ts: int) -> None: ...
+
+    async def send_poll(
+        self,
+        question: str,
+        options: list[str],
+        *,
+        allow_multiple: bool = False,
+    ) -> OutboundResult: ...
+
+    async def terminate_poll(self, poll_ts: int) -> None: ...
 
     async def download_attachment(self, attachment: InboundAttachment) -> bytes: ...

@@ -1,9 +1,5 @@
 description: "Hybrid omp + agy coding pipeline with bidirectional Signal/Web UI human approval gate"
 queue: local
-secrets:
-  - name: PRINCIPAL_GATEWAY_TOKEN
-    provider: env
-    key: PRINCIPAL_GATEWAY_TOKEN
 params:
   - REPO: "/home/wuxxin/agent-shared/code/mypai"
   - TASK: ""
@@ -19,24 +15,14 @@ steps:
       fi
       ephemeral-omp -p --mode=json --cwd "${REPO}" \
         "Scout the repository and write a concise, concrete implementation spec (files to change, risks, verification) for: ${TASK}. Do not edit files yet." \
-        | python3 -c "
-      import json, sys
-      text = ''
-      for line in sys.stdin:
-          line = line.strip()
-          if not line.startswith('{'): continue
-          try: ev = json.loads(line)
-          except Exception: continue
-          if ev.get('type') == 'message_end':
-              msg = ev.get('message', {})
-              if msg.get('role') == 'assistant':
-                  c = msg.get('content', '')
-                  if isinstance(c, list):
-                      text = ''.join(p.get('text','') for p in c if isinstance(p, dict) and p.get('type') == 'text')
-                  elif isinstance(c, str):
-                      text = c
-      print(text.strip() or 'Spec generation produced no text.')
-      "
+        | jq -Rrs '
+            split("\n")
+            | map(fromjson? | select(type == "object" and .type == "message_end" and .message.role == "assistant"))
+            | last
+            | .message.content
+            | if type == "array" then map(select(.type == "text") | .text) | join("") else (. // "") end
+            | if length > 0 then . else "Spec generation produced no text." end
+          '
     output: SPEC
 
   - name: request_approval
@@ -45,36 +31,16 @@ steps:
     description: "Send Signal approval prompt (:22085 async) and pause at native Dagu approval gate"
     run: |
       set -euo pipefail
-      python3 - <<'PY'
-      import json, os, urllib.request
-
-      token = os.environ.get("PRINCIPAL_GATEWAY_TOKEN", "")
-      dag_name = os.environ.get("DAG_NAME", "hybrid-coding")
-      run_id = os.environ.get("DAG_RUN_ID", "unknown")
-      task = os.environ.get("TASK", "")
-      spec = os.environ.get("SPEC", "")[:1200]
-      payload = {
-          "source": f"dagu:{dag_name}",
-          "risk": "normal",
-          "title": f"Approve cloud agy implementation: {task[:80]}",
-          "summary": f"Run: {run_id}\n\n{spec}",
-          "mode": "async",
-          "ttl_seconds": 3600,
-          "idempotency_key": f"dagu:{dag_name}:{run_id}:request_approval",
-          "callback_url": f"dagu://{dag_name}/{run_id}/request_approval",
-      }
-      req = urllib.request.Request(
-          "http://127.0.0.1:22085/v1/approvals",
-          data=json.dumps(payload).encode("utf-8"),
-          headers={
-              "Content-Type": "application/json",
-              "Authorization": f"Bearer {token}",
-          },
-          method="POST",
-      )
-      with urllib.request.urlopen(req, timeout=15) as resp:
-          print(resp.read().decode("utf-8"))
-      PY
+      principal-approval \
+        --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
+        --source "dagu:${DAG_NAME}" \
+        --risk normal \
+        --mode async \
+        --ttl 3600 \
+        --title "Approve cloud agy implementation: ${TASK:0:80}" \
+        --summary "$(printf 'Run: %s\n\n%s' "${DAG_RUN_ID}" "${SPEC:0:1200}")" \
+        --idempotency-key "dagu:${DAG_NAME}:${DAG_RUN_ID}:request_approval" \
+        --callback-url "dagu://${DAG_NAME}/${DAG_RUN_ID}/request_approval"
     approval:
       prompt: "Approve the local omp spec to proceed with cloud agy implementation? (Approve here or via Signal 👍)"
 
@@ -88,7 +54,8 @@ steps:
       prompt=$(printf 'Implement the following approved spec cleanly and run targeted checks:\n\nTask: %s\n\nApproved Spec:\n%s\n' "${TASK}" "${SPEC}")
       ephemeral-agy \
         --output-format stream-json \
-        --mode accept-edits \
+        --dangerously-skip-permissions \
+        --print-timeout 5m \
         -p "${prompt}"
     output: AGY_RESULT
 
@@ -100,24 +67,14 @@ steps:
       set -euo pipefail
       ephemeral-omp -p --mode=json --cwd "${REPO}" \
         "Review git diff for correctness, style, and regressions for task '${TASK}', then run the repository test suite (e.g. make all if Makefile exists) and summarize the result." \
-        | python3 -c "
-      import json, sys
-      text = ''
-      for line in sys.stdin:
-          line = line.strip()
-          if not line.startswith('{'): continue
-          try: ev = json.loads(line)
-          except Exception: continue
-          if ev.get('type') == 'message_end':
-              msg = ev.get('message', {})
-              if msg.get('role') == 'assistant':
-                  c = msg.get('content', '')
-                  if isinstance(c, list):
-                      text = ''.join(p.get('text','') for p in c if isinstance(p, dict) and p.get('type') == 'text')
-                  elif isinstance(c, str):
-                      text = c
-      print(text.strip() or 'Verification completed.')
-      "
+        | jq -Rrs '
+            split("\n")
+            | map(fromjson? | select(type == "object" and .type == "message_end" and .message.role == "assistant"))
+            | last
+            | .message.content
+            | if type == "array" then map(select(.type == "text") | .text) | join("") else (. // "") end
+            | if length > 0 then . else "Verification completed." end
+          '
     output: REVIEW_SUMMARY
 
   - name: notify_done
@@ -127,6 +84,7 @@ steps:
     run: |
       set -euo pipefail
       principal-notify \
+        --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
         --source "dagu:hybrid-coding" \
         --icon "🚀" \
         --title "Hybrid Coding Complete" \

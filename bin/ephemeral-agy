@@ -15,5 +15,5 @@ if [[ -z "$agy_bin" ]]; then
     exit 1
 fi
 
-# Strip MCP servers for ephemeral/headless runs so workers cannot recursively spawn peers/dagu.
-exec "$agy_bin" --settings '{"mcpServers":{}}' "$@"
+# Disable slash/skill expansion for clean headless/ephemeral runs.
+exec "$agy_bin" --disable-slash-commands "$@"

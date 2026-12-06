@@ -11,9 +11,9 @@ import httpx
 import pytest
 
 from mypai.gateway.config import GatewayConfig
-from mypai.gateway.dagu import DaguWorkflowTrigger, parse_dagu_callback_url
 from mypai.gateway.media import StagedAttachment
-from mypai.mcp.dagu_proxy import DaguMcpProxy
+from mypai.gateway.workflow import DaguWorkflowTrigger, parse_dagu_callback_url
+from mypai.mcp.workflow import DaguMcpProxy
 
 
 def test_parse_dagu_callback_url() -> None:
@@ -220,5 +220,47 @@ def test_dagu_mcp_proxy_json_sse_session_and_auth() -> None:
             json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"})
         )
         assert out3 == []
+    finally:
+        client.close()
+
+
+def test_dagu_mcp_proxy_recovers_from_404_stale_session() -> None:
+    calls: list[tuple[str, str | None]] = []
+    session_counter = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content.decode("utf-8"))
+        method = str(payload.get("method") or "")
+        sid = request.headers.get("mcp-session-id")
+        calls.append((method, sid))
+        if method == "initialize":
+            session_counter["n"] += 1
+            return httpx.Response(
+                200,
+                headers={
+                    "Content-Type": "application/json",
+                    "Mcp-Session-Id": f"sess-{session_counter['n']}",
+                },
+                json={"jsonrpc": "2.0", "id": payload["id"], "result": {"ok": True}},
+            )
+        if method == "tools/list":
+            if sid == "sess-1":
+                return httpx.Response(404, text="session not found")
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "application/json"},
+                json={"jsonrpc": "2.0", "id": payload["id"], "result": {"tools": []}},
+            )
+        return httpx.Response(202)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    proxy = DaguMcpProxy("http://127.0.0.1:22080/mcp", client=client)
+    try:
+        proxy.forward_line(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize"}))
+        out = proxy.forward_line(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
+        assert len(out) == 1
+        assert json.loads(out[0])["result"] == {"tools": []}
+        assert ("tools/list", "sess-1") in calls
+        assert ("tools/list", "sess-2") in calls
     finally:
         client.close()

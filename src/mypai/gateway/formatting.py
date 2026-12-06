@@ -11,6 +11,31 @@ _LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)\s]+)\)")
 _STRIKE_RE = re.compile(r"~~(.+?)~~")
 _BOLD_UNDER_RE = re.compile(r"(?<!\w)__(.+?)__(?!\w)")
 _FENCE_RE = re.compile(r"^\s*```")
+_DETAILS_RE = re.compile(
+    r"<details>\s*(?:<summary>(.*?)</summary>\s*)?(.*?)</details>",
+    re.DOTALL | re.IGNORECASE,
+)
+
+
+def format_spoiler_block(spoiler: str) -> str:
+    """Wrap text in Signal's ``||spoiler||`` syntax, escaping any embedded ``||``."""
+    clean = spoiler.strip()
+    if not clean:
+        return ""
+    safe = clean.replace("||", "¦¦")
+    return f"||{safe}||"
+
+
+def _replace_details_tags(md: str) -> str:
+    def _sub(match: re.Match[str]) -> str:
+        summary = (match.group(1) or "").strip()
+        body = (match.group(2) or "").strip()
+        block = format_spoiler_block(body)
+        if summary and block:
+            return f"**{summary}**\n{block}"
+        return block or summary
+
+    return _DETAILS_RE.sub(_sub, md)
 
 
 def format_markdown_for_signal(md: str) -> str:
@@ -19,6 +44,7 @@ def format_markdown_for_signal(md: str) -> str:
     Signal's styled mode natively renders ``**bold**``, ``*italic*``,
     ``~strikethrough~``, `` `monospace` ``, and ``||spoiler||``.
     """
+    md = _replace_details_tags(md)
     out: list[str] = []
     in_code = False
 
@@ -72,6 +98,7 @@ def format_structured_card(
     icon: str = "",
     fields: dict[str, str] | None = None,
     footer: str = "",
+    spoiler: str = "",
     render_markdown: bool = False,
 ) -> str:
     """Render a structured notification card using Signal ``text_mode='styled'`` syntax."""
@@ -91,6 +118,10 @@ def format_structured_card(
         ]
         if field_lines:
             sections.append("\n".join(field_lines))
+
+    spoiler_block = format_spoiler_block(spoiler)
+    if spoiler_block:
+        sections.append(spoiler_block)
 
     clean_footer = footer.strip()
     if clean_footer:

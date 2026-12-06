@@ -1,4 +1,4 @@
-"""Contract tests for lifeos-principal-mcp and bin/principal-notify."""
+"""Contract tests for principal-mcp and bin/principal-*."""
 
 from __future__ import annotations
 
@@ -43,6 +43,7 @@ async def test_principal_mcp_tools_contract() -> None:
         "principal_notify",
         "principal_ask_approval",
         "principal_list_approvals",
+        "principal_ask_poll",
         "principal_start_conversation",
         "principal_gateway_health",
     }

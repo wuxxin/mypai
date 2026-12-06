@@ -20,6 +20,8 @@ def _bootstrap_src() -> None:
 
 
 if __name__ == "__main__":
+    if os.environ.get("AGY_EPHEMERAL") == "1":
+        sys.exit(1)
     _bootstrap_src()
     from mypai.mcp.peers import main
 
