@@ -154,7 +154,7 @@ async def build_overview(
             else None
         )
         router_url = f"{config.router_base_url.rstrip('/')}/models"
-        pulse_url = f"{config.ui.pulse_url.rstrip('/')}/api/health"
+        pulse_url = f"{config.ui.pulse_url.rstrip('/')}/healthz"
         dagu_url = f"{config.dagu_base_url.rstrip('/')}/api/v1/health"
         syncthing_url = f"{config.ui.syncthing_url.rstrip('/')}/rest/noauth/health"
 
