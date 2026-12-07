@@ -246,7 +246,7 @@ update:
   auto: false
 spotlight:
   experiment:
-    enabled: true
+    enabled: false
 tools:
   approvalKeys: strict   # require click / Ctrl+Enter / Esc on approval prompts (omp >=19.4.3)
   intentTracing: false
