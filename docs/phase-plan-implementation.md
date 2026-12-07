@@ -154,41 +154,75 @@ Step-by-step execution plan for [docs/phase-plan-architecture.md](phase-plan-arc
 
 ## Phase 5 — LifeOS Recanonicalization, User-Repo Cleanup, TS/Node Migration, Syncthing Watcher, Reintegration & Service/Secrets Hardening
 
-**Goal:** Rebuild a clean, hash-verified canonical LifeOS installation and overlay system, declutter the private user git repository, establish a clean TypeScript + `node_modules` dependency structure, add the Syncthing drop-folder watcher (deferred from Phase 4), reintegrate LifeOS & Pulse onto all Phase 1–4 capabilities (`Dagu`, `:22085`, `:21080`, `peers-mcp`), refine the `PEERS_ROLE` split, and harden service splits and login-delayed KeePassXC secret startup.
+**Goal:** Run an early repo-wide naming consistency audit and MCP/launcher cleanup, rebuild a clean hash-verified canonical LifeOS installation and overlay system, declutter the private user git repository, establish a clean TypeScript + `node_modules` dependency structure, make `bin/lifeos` CWD-flexible, reintegrate LifeOS & Pulse onto all Phase 1–4 capabilities (`Dagu`, `:22085`, `:21080`, `peers-mcp`) with low-overhead signal gathering and a finer `PEERS_ROLE` split, close Phase 4 → Phase 5 gateway/RPC ownership and cold-wake optimization gaps, add the Syncthing drop-folder watcher, harden service splits (evaluating cohesive principal-I/O unit pairing, a split-out `org.freedesktop.secrets` D-Bus proxy for headless `agy` OAuth, and presence-aware desktop notifications/`ask`/`approve` routing) with login-delayed KeePassXC secret startup, and resolve Signal cookie handling plus `omp ask` / anti-clutter poll UX.
 
 ### Deliverables
-1. **Fresh Canonical LifeOS Install & Hash-Based Overlay Detection:**
-   - Generate and maintain a canonical SHA-256 hash manifest of the upstream LifeOS repository (`tools/` script) so drift/overlay checks run in milliseconds against the manifest instead of full tree diffs.
-   - Perform a clean canonical LifeOS install and interactively decide with the principal how to reintegrate each detected non-canonical file (`src/omp-lifeos-overlay/` vs. upstream vs. retire).
-2. **Interactive User Files & Private Git Repo Cleanup (`~/agent-private/lifeos`):**
-   - Interactively audit `~/agent-private/lifeos` with the principal to separate durable files (TELOS, curated memory, user config, active projects) from noisy history/logs/caches/ephemeral state.
-   - Tighten `.gitignore` and clean tracked noise so `~/agent-private/lifeos` git history stays signal-rich and low-noise.
-3. **Runtime Dependency Audit & Clean TS / `node_modules` Structure:**
-   - Build automated detection mapping which LifeOS modules, hooks, and scripts require which `node_modules`, Bun APIs, or external runtimes.
-   - Migrate `mypai` to a clean, reproducible TypeScript + `node_modules` layout (clear package/workspace boundaries, pinned lockfile, deterministic install hook).
-4. **Full Reintegration with Phases 1–4 & Finer `PEERS_ROLE` Split:**
-   - Rewire LifeOS & Pulse channels (Vigil, notifications, approvals, scheduled workflows, voice/media) onto `mypai-principal-gateway` (`:22085`), `Dagu` (`:22080`), `local-router` (`:21080`), and `peers-mcp` (`daemon.sock`), removing legacy/redundant glue.
-   - Disable noisy/macOS-only Pulse cron jobs and pagers: disable per-minute `statusline-refresh` and audit/disable macOS-only pagers (`SchedulerWatch.ts`, `CloudPager.ts`).
-   - Replace `principal-chat`'s temporary `PEERS_ROLE=admin` with a finer coordinator/role split.
-5. **Syncthing Principal Drop-Folder Watcher (Option A, Deferred from Phase 4):**
-   - Watch synced principal drop folders via Linux `inotify` inside `mypai-principal-gateway`, reusing `ChannelAdapter`, `MediaPipeline`, and `principal_inbound_dedup`.
-   - Guard explicitly against **resync storms** (startup watermark, event coalescing/batching, and rate-limited summary notifications instead of 1-notify-per-file when a phone reconnects or Syncthing re-indexes).
-6. **Service Split Rethink & Login-Delayed Secret Service:**
-   - Re-evaluate `mypai.service` vs. dedicated systemd user units (who owns Pulse, `mypai-principal-gateway`, `Dagu`, and helpers; least-privilege secret & mount scopes per unit), including clean headless `agy` credential/keyring handling (`org.freedesktop.secrets` vs. `composite_token_storage.go` file fallback while keeping `mypai.service` `dbus: false`) via the service-split and `isolated_helper` design.
-   - Extend `sandbox-ctl`'s host secret service (`*-secrets.service`) and boot startup so `mypai` and related services start with a **~1-minute post-login delay** (e.g., systemd user timer / delayed startup target + graceful KeePassXC unlock wait/backoff) instead of aborting or failing when KeePassXC is not yet unlocked at login.
-7. **Slim Host-Helper Piping (`isolated_helper` — Principal AFK/Presence & GNOME GUI Notifications):**
-   - Implement `bin/mypai-host-helper.py` (`mypai-helper.service`, enabled in `mypai.yml`) exposing a narrow Unix socket (`$XDG_RUNTIME_DIR/mypai-helper/helper.sock`) into the sandbox without exposing full host D-Bus.
-   - Provide **principal active/away/AFK presence** queries and opt-in **GNOME desktop notifications** (`org.freedesktop.Notifications`) so `mypai-principal-gateway` (`:22085`) can route notifications based on presence (desktop GUI toast vs. Signal phone) while keeping the sandbox boundary minimal.
-8. **Signal Poll `harness.structured_ask` (`omp ask`) Bridge & Anti-Clutter Poll UX:**
 
+1. **Architectural Possibility-Space Research & Early Naming Consistency Audit (Do First):**
+
+    - **Research before deciding:** Start Phase 5 by researching the architectural possibility space across the key design choices — checking what actually works cleanly and how it works on Arch/GNOME/`sandbox-ctl` before locking in any topology. In particular, evaluate whether a **combined `mypai-desktop-bridge`** (handling AFK presence, GNOME notifications, interactive desktop `ask`/`approve`, and scoped `org.freedesktop.secrets` proxying under one host bridge) is simpler and cleaner than splitting out a separate `mypai-dbus-secrets-proxy` unit, alongside the principal-I/O service-split boundaries and `omp --mode=rpc` native MCP / cold-wake options.
+    - Spawn a cheap naming-research agent (`flash` / `flash_lite`) early in Phase 5 to audit the whole repository (`bin/`, `src/`, `omp/`, `gemini/`, `workflows/`, `mypai.yml`, `docs/`) for naming inconsistencies, alongside the known wishes below.
+    - Rename `bin/local-tools` → `bin/local-tools-mcp` so every MCP server binary in `bin/` uniformly ends with `-mcp` (`local-tools-mcp`, `peers-mcp`, `principal-mcp`, `workflow-mcp`).
+    - Drop the redundant `-mcp` suffix from `mcpServers` keys (`local-tools`, `peers`, `principal`, `workflow`) in both `omp/agent/mcp.json` and `gemini/config/mcp_config.json`, replace hardcoded `/home/wuxxin/.local/bin/...` `command` paths in `gemini/config/mcp_config.json` with bare `PATH`-resolved binary names (matching `omp/agent/mcp.json`), and update all references across `bin/`, `src/`, `omp/`, `gemini/`, `workflows/`, `mypai.yml`, and `docs/`.
+
+2. **Fresh Canonical LifeOS Install & Hash-Based Overlay Detection:**
+
+    - Generate and maintain a canonical SHA-256 hash manifest of the upstream LifeOS repository (`tools/` script) so drift/overlay checks run in milliseconds against the manifest instead of full tree diffs.
+    - Perform a clean canonical LifeOS install and interactively decide with the principal how to reintegrate each detected non-canonical file (`src/omp-lifeos-overlay/` vs. upstream vs. retire).
+
+3. **Interactive User Files & Private Git Repo Cleanup (`~/agent-private/lifeos`):**
+
+    - Interactively audit `~/agent-private/lifeos` with the principal to separate durable files (TELOS, curated memory, user config, active projects) from noisy history/logs/caches/ephemeral state.
+    - Tighten `.gitignore` and clean tracked noise so `~/agent-private/lifeos` git history stays signal-rich and low-noise.
+
+4. **Runtime Dependency Audit & Clean TS / `node_modules` Structure:**
+
+    - Build automated detection mapping which LifeOS modules, hooks, and scripts require which `node_modules`, Bun APIs, or external runtimes.
+    - Migrate `mypai` to a clean, reproducible TypeScript + `node_modules` layout (clear package/workspace boundaries, pinned lockfile, deterministic install hook).
+
+5. **Full Reintegration Across Phases 1–4, `bin/lifeos` CWD Flexibility & Low-Overhead Signal Gathering:**
+
+    - Rewire LifeOS & Pulse channels (Vigil, notifications, approvals, scheduled workflows, voice/media) onto `mypai-principal-gateway` (`:22085`), `Dagu` (`:22080`), `local-router` (`:21080`), and `peers-mcp` (`daemon.sock`), removing legacy/redundant glue.
+    - Make `bin/lifeos` work cleanly from arbitrary caller working directories instead of hardcoding `--cwd "$LIFEOS_CWD"` / changing into the LifeOS user directory, while keeping LifeOS context, hooks, skills, and `LIFEOS_DIR` / `LIFEOS_CONFIG_DIR` resolution working properly.
+    - **Low-overhead overlay signal gathering (Signal & Pulse):** Ensure all signals gathered by Signal and Pulse use a clean, simple overlay implementation that avoids hampering performance or burning CPU with ineffective polling (disable per-minute `statusline-refresh` and macOS-only pagers such as `SchedulerWatch.ts` and `CloudPager.ts`, replacing poll loops with event-driven hooks or lightweight caches).
+    - Replace `principal-chat`'s temporary `PEERS_ROLE=admin` with a finer coordinator/role split.
+
+6. **Phase 4 → Phase 5 Gateway/RPC Ownership Cleanup & Performance Optimization:**
+
+    - **Gateway vs. sidecar ownership boundaries:** Keep interactive `principal-chat` (`LifeOSChatController`) in `mypai-principal-gateway`; move always-on non-chat daemons (such as `principal-controller`) out of gateway-hosted `NamedSessionManager` supervision into dedicated `systemd` / `sandbox-ctl` sidecar units for native `journald` logging, cgroups, and restart backoff; route `peers-mcp` named-session wake/stop through authenticated `POST /v1/sessions/{name}/start` and `/stop` (instead of raw `SIGTERM`); unify `peers.py`'s `ManagedPeerManager` onto the shared `OmpRpcProcess` helper with async `peers-mcp:list_peers` gateway queries; evaluate moving `gateway.sessions` into a dedicated `gateway.yml` vs. `mypai.yml`; and evaluate separating gateway operational events from `principal_chat_turns` if the shared ledger becomes noisy.
+    - **Cold-wake prompt & RPC tool-call optimization:** Audit LifeOS `SessionStart` hooks, system prompt, and skill catalog for `principal-chat` to trim cold-wake prompt bloat (~18.9k tokens / `12.7 s` prefill on Turn 1); evaluate direct native MCP tool invocation vs. `bash` CLI rounds in `omp --mode=rpc`; and implement eager `antigravity-bridge` mesh connect on `peers-mcp` startup (or graceful empty-bridge handling when `antigravity-bridge` is absent).
+
+7. **Syncthing Principal Drop-Folder Watcher (Option A, Deferred from Phase 4):**
+
+    - Watch synced principal drop folders via Linux `inotify` inside `mypai-principal-gateway`, reusing `ChannelAdapter`, `MediaPipeline`, and `principal_inbound_dedup`.
+    - Guard explicitly against **resync storms** (startup watermark, event coalescing/batching, and rate-limited summary notifications instead of 1-notify-per-file when a phone reconnects or Syncthing re-indexes).
+
+8. **Service Split Rethink, Principal-I/O Pairing, Dedicated `agy` Secrets Proxy & Login-Delayed Secrets:**
+
+    - Re-evaluate `mypai.service` vs. dedicated systemd user units (who owns Pulse, `mypai-principal-gateway`, `Dagu`, and helpers; least-privilege secret & mount scopes per unit), specifically evaluating pairing `signal-cli`, `signal-cli-rest-api`, and `syncthing` together with `mypai-principal-gateway` as one cohesive **principal-I/O component/unit boundary** for clean separation.
+    - **Dedicated `org.freedesktop.secrets` D-Bus proxy for headless `agy` (working name `mypai-dbus-secrets-proxy`):** Treat headless `agy` access to `org.freedesktop.secrets` as an important Phase 5 requirement (replacing or complementing the earlier open question around `composite_token_storage.go`), implemented as its own minimal-privilege split-out component (e.g., `xdg-dbus-proxy` or a scoped proxy socket exposing *only* `org.freedesktop.secrets` for headless `agy` OAuth) rather than bundling secret-service access into the desktop UI/presence bridge, while keeping `mypai.service` `dbus: false`.
+    - Extend `sandbox-ctl`'s host secret service (`*-secrets.service`) and boot startup so `mypai` and related services start with a **~1-minute post-login delay** (e.g., systemd user timer / delayed startup target + graceful KeePassXC unlock wait/backoff) instead of aborting or failing when KeePassXC is not yet unlocked at login.
+
+9. **Desktop Presence, Notifications & Interactive `ask`/`approve` Bridge (`isolated_helper` / working name `mypai-desktop-helper`, final name TBD):**
+
+    - Implement the host desktop bridge (`isolated_helper` / working name `mypai-desktop-helper` via `bin/mypai-host-helper.py` / `mypai-helper.service`; final name such as `mypai-desktop-bridge` vs. `mypai-desktop-helper` / `mypai-desktop-channel` to be confirmed with the principal during Phase 5 kickoff) exposing a narrow Unix socket (`$XDG_RUNTIME_DIR/mypai-helper/helper.sock` or final component socket path) into the sandbox with zero full host D-Bus or `org.freedesktop.secrets` exposure.
+    - Provide **principal active/away/AFK presence** queries and opt-in **GNOME desktop notifications** (`org.freedesktop.Notifications`) over the Unix socket, plus investigate/implement an optional **desktop `ask`/`approve` API** matching `mypai-principal-gateway`'s approval/poll semantics (e.g., GNOME notification action buttons or a lightweight interactive desktop prompt) so `:22085` routes notifications and `ask`/approve prompts to the desktop when the principal is **not AFK** and falls back to Signal when AFK (or when unanswered).
+
+10. **Signal Investigation (`signal-cli` Cookie Handling) & Poll UX (`harness.structured_ask` Bridge + Anti-Clutter):**
+
+    - **Signal cookie handling investigation:** Investigate missing cookie handling in the current Signal (`signal-cli` / `signal-cli-rest-api`) implementation and document/fix session cookie persistence or auth state handling if needed.
     - **Feature-level `harness.structured_ask` → `principal_ask_poll` bridge:** Intercept/bridge `omp`'s multiple-choice `ask` (`harness.structured_ask`) in headless/RPC `principal-chat` mode into native Signal polls (`principal_ask_poll`) returning structured selections, keeping interactive TUI `ask` untouched.
     - **Multi-select 👍 finalization in `router.py` / `polls.py`:** Keep single-select polls auto-finalizing immediately on tap, and extend `router.py` and `polls.py` so multi-select polls accumulate taps freely and finalize immediately when the principal reacts **👍** to the poll message (with TTL expiry as fallback).
     - **Anti-clutter `remote-delete` & split outcome UX in `SignalChannel`:** Add `DELETE /v1/remote-delete/{number}` (`{"recipient": "<uuid>", "timestamp": <sent_ts>}`) support in `SignalChannel` as an opt-in/configurable alternative to `terminate_poll` (avoiding the `"Umfrage beendet"` system banner), paired with a compact `🟢` gateway outcome bubble for `wait`/Dagu workflow polls and direct auto-continue (`follow_up` if busy, new turn if idle) into `principal-chat` for chat polls.
 
 ### Phase 5 Test Battery
+
+- **Naming, MCP Config & `bin/lifeos` CWD Check:** Verify `bin/local-tools-mcp`, renamed `mcpServers` keys (`local-tools`, `peers`, `principal`, `workflow`) in `omp/agent/mcp.json` and `gemini/config/mcp_config.json`, bare `PATH` resolution in `gemini/config/mcp_config.json`, and launching `bin/lifeos` from arbitrary caller CWDs while retaining LifeOS context, hooks, and skills.
 - **Canonical Hash & Overlay Verification:** Verify SHA-256 manifest generation and low-cost drift detection catch modified/added/deleted files accurately; verify `make overlay-test`, `make bridge-test`, and `make bridge-smoke` after recanonicalization.
 - **TS / Dependency Audit:** Verify dependency scanner reports exact `node_modules` / runtime usage per LifeOS module and clean-room `bun install` / typecheck succeeds with zero missing packages.
-- **User Repo Hygiene:** Verify `git status` in `~/agent-private/lifeos` stays clean across normal LifeOS/Pulse runs (no ephemeral history/log churn).
-- **Delayed Login & Secret Startup Test:** Simulate locked KeePassXC at login + 1-minute delayed startup timer; verify `*-secrets.service` waits/delays cleanly and brings up all split services cleanly once KeePassXC is unlocked.
-- **Host-Helper AFK & GNOME Notification Test:** Verify `helper.sock` reports `active`/`away` presence cleanly inside the sandbox, delivers an opt-in GNOME desktop notification, and routes to Signal when AFK.
-- **Signal Poll `harness.structured_ask` & Anti-Clutter UX Test:** Unit and integration tests covering `harness.structured_ask` → `principal_ask_poll` round-trip in RPC mode (TUI `ask` unaffected), single-select immediate tap vs. multi-select multi-tap + **👍** reaction finalization (and TTL fallback) in `router.py`/`polls.py`, `SignalChannel` `DELETE /v1/remote-delete/{number}` cleanup vs. `terminate_poll`, and split outcome routing (`🟢` summary bubble for `wait`/Dagu polls vs. `principal-chat` `follow_up`/new turn auto-continue).
+- **User Repo Hygiene & Low-Overhead Signal/Pulse:** Verify `git status` in `~/agent-private/lifeos` stays clean across normal LifeOS/Pulse runs (no ephemeral history/log churn) and confirm zero per-minute `statusline-refresh` / macOS pager spam or polling CPU burn across Signal and Pulse overlays.
+- **Gateway Ownership, RPC & Cold-Wake Optimization Tests:** Verify `principal-controller` sidecar supervision, authenticated `peers-mcp` `/v1/sessions/{name}/{start,stop}`, unified `OmpRpcProcess` in `peers.py` + async `list_peers`, eager `antigravity-bridge` connect (and graceful empty-bridge handling), and measured reductions in `principal-chat` cold-wake token count / prefill latency and native MCP tool invocation rounds.
+- **Syncthing Drop-Folder Watcher Test:** Verify `inotify` drop-folder ingestion via `ChannelAdapter` + `MediaPipeline` + `principal_inbound_dedup`, and confirm startup watermark, coalescing, and rate-limited summaries prevent resync storms.
+- **Delayed Login, Secret Startup & Scoped `agy` Secrets Proxy Test:** Simulate locked KeePassXC at login + 1-minute delayed startup timer; verify `*-secrets.service` waits/delays cleanly, brings up all split services (including cohesive principal-I/O units) once KeePassXC is unlocked, and verifies the split-out `mypai-dbus-secrets-proxy` grants headless `agy` OAuth access to `org.freedesktop.secrets` while `mypai.service` keeps `dbus: false` (and the desktop bridge has zero secret-service exposure).
+- **Desktop Presence, Notifications & `ask`/`approve` Bridge Test:** Verify the desktop bridge Unix socket reports `active`/`away` presence cleanly inside the sandbox, delivers an opt-in GNOME desktop notification (and interactive desktop `ask`/`approve` prompt if enabled) when the principal is not AFK, and falls back to Signal when AFK or unanswered.
+- **Signal Cookie, `harness.structured_ask` & Anti-Clutter Poll UX Test:** Verify Signal (`signal-cli` / `signal-cli-rest-api`) cookie-handling findings/fix, plus unit and integration tests covering `harness.structured_ask` → `principal_ask_poll` round-trip in RPC mode (TUI `ask` unaffected), single-select immediate tap vs. multi-select multi-tap + **👍** reaction finalization (and TTL fallback) in `router.py`/`polls.py`, `SignalChannel` `DELETE /v1/remote-delete/{number}` cleanup vs. `terminate_poll`, and split outcome routing (`🟢` summary bubble for `wait`/Dagu polls vs. `principal-chat` `follow_up`/new turn auto-continue).

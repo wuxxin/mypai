@@ -7,8 +7,8 @@
     "peers-mcp": {
       "command": "/home/wuxxin/.local/bin/peers-mcp",
       "args": [
-        "--role=peer",
-        "--scope=sanitized"
+        "--role=admin",
+        "--scope=local"
       ]
     },
     "principal-mcp": {

@@ -83,6 +83,13 @@
 
   Confirmed **0** headless LLM calls (`claude-shim` / `title` / `judge`) during answer generation (`OmpHooksBridge` `Stop` hooks `<300ms`).
 
+- **Overnight & Morning Field Observations (2026-12-07):**
+
+  - **Idle-close & retention in the wild:** Two overnight `principal-chat` sessions (`01:01` → `02:03` and `02:41` → `03:43`) cleanly hit the `60m` idle timeout and persisted embedded summaries (`01:02` also logged one `fallback formatted reply` warning after `POST /v1/notify`, worth verifying once `9a4bcee` is synced).
+  - **Boot KeePassXC startup race (confirms Phase 5 secret-service delay):** After system boot at `09:53:15`, `mypai-secrets.service` failed at `09:56:48` (`Connection refused` on `/tmp/keepassxc-wuxxin.socket`) because KeePassXC was not yet unlocked; it succeeded at `10:02:28`, bringing up `mypai.service` at `10:02:29` (Dagu cleanly recovered the stale scheduler lock at `10:02:59`).
+  - **Sandbox desktop notification failure (confirms Phase 5 `isolated_helper` socket):** Pulse logged `Voice: notification display error — notify-send exited 1` at `11:33:44` when trying to show a desktop notification from inside the sandbox.
+  - **Background Pulse noise (confirms Phase 5 Pulse cleanup):** Per-minute `statusline-refresh` (~`0.8–1.7s` every minute) and periodic macOS-only pager errors (`SchedulerWatch.ts` missing `log`, `CloudPager.ts`) remain active until Phase 5.
+
 ---
 
 ## 4. Cumulative Phases 0–4 Regression Gate
@@ -95,9 +102,9 @@
 
 ---
 
-## 5. Known Gaps / Next Phase (Phase 5 Optimization & Regression Targets)
+## 5. Known Gaps / Next Phase (Consolidated Into Phase 5 Plan)
 
-In addition to the planned Phase 5 scope in [docs/phase-plan-implementation.md](phase-plan-implementation.md#phase-5-lifeos-recanonicalization-user-repo-cleanup-tsnode-migration-syncthing-watcher-reintegration-servicesecrets-hardening), [docs/principal-gateway.md](principal-gateway.md#6-roadmap-goals-phase-5), and [docs/todo.md](todo.md), address these Phase 4 follow-up targets:
+All Phase 4 follow-up targets below (together with the gateway/RPC ownership boundaries in [docs/principal-gateway.md](principal-gateway.md#6-roadmap-goals-phase-5)) have been consolidated into Phase 5 of [docs/phase-plan-implementation.md](phase-plan-implementation.md#phase-5-lifeos-recanonicalization-user-repo-cleanup-tsnode-migration-syncthing-watcher-reintegration-servicesecrets-hardening) and [docs/phase-plan-architecture.md](phase-plan-architecture.md#8-phase-5-lifeos-recanonicalization-tsnode-structure-service-splits-syncthing-watcher-login-delayed-secrets):
 
 1. **Cold-wake prompt bloat (~18.9k tokens):**
 
@@ -110,3 +117,9 @@ In addition to the planned Phase 5 scope in [docs/phase-plan-implementation.md](
 3. **Eager `antigravity-bridge` mesh connect (or graceful empty-bridge handling):**
 
    `peers-mcp` currently connects to `daemon.sock` lazily on its first tool call after an Antigravity GUI restart; evaluate eager connect on startup and clear guidance when `antigravity-bridge` is absent.
+
+4. **Naming & MCP config cleanup wishes (Phase 5):**
+
+   - Rename `bin/local-tools` → `bin/local-tools-mcp` so every MCP server binary in `bin/` uniformly ends with `-mcp` (`local-tools-mcp`, `peers-mcp`, `principal-mcp`, `workflow-mcp`) and states its function clearly.
+   - Rename MCP server keys inside both [omp/agent/mcp.json](../omp/agent/mcp.json) and [gemini/config/mcp_config.json](../gemini/config/mcp_config.json) to drop the redundant `-mcp` suffix (`local-tools`, `peers`, `principal`, `workflow`) so configs and tool namespaces read cleanly (and update references in `bin/`, `src/`, `omp/`, `gemini/`, and `docs/`).
+   - Replace hardcoded `/home/wuxxin/.local/bin/...` `command` paths in [gemini/config/mcp_config.json](../gemini/config/mcp_config.json) with bare binary names resolved via `PATH` (matching [omp/agent/mcp.json](../omp/agent/mcp.json), since `~/.local/bin` is on `PATH` inside Antigravity GUI sessions; literal `$HOME` is not shell-expanded in `command`).
