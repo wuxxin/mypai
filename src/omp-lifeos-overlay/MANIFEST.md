@@ -1,21 +1,21 @@
 # omp-lifeos-overlay — local divergence record
 
-**Generated:** 2026-11-16 · **Updated by hand:** 2026-12-02 (rating scale unified: one signed ±3 journal with zero refused, classic 1–5 retired — State.ts v1.2.0 + `migrate-scale`, today.ts, Observability today page, StateRow.ts, HookBridge.ts, TrendBoard.tsx, SOCRATES/adapters/state.ts; the per-file bullets below carry the details), 2026-11-30 (voice.ts speed knob, pulse.ts voice merge; mood-tracking signed roster: State.ts + today.ts + page.tsx + StateRow.ts + HookBridge.ts; StateLog evening-review skill; VoiceNotification speak-path idempotency guard; Prioritize vendor routing; InterviewScan work-pipeline opt-out; GenerateTelosSummary U1 label fix; StateEvidence.ts v8 work-registry path; SessionTree omp/Linux port; VIGIL adapter adaptation+retirements; architecture doc subsystem rows — all 2026-12-02; ContextAudit audit-noise guards (TBD detection, alias-only prompts) + stock checkout moved from /tmp to mypai/scratch pinned at fb9aef4 via tools/lifeos-{diff,overlay} — all 2026-12-02) · **Against stock:** danielmiessler/LifeOS v8.761.0 (GitHub API tarball, commit fb9aef4). Baseline note (2026-12-02, verified per file against the version-matched tag v8.761.0 archive = installed VERSION): true local source drift vs the installed release is exactly this record's files — 34 source files (the diff list minus VERSION, plus the two shadow copies added with the 2026-12-02 scale unification: TrendBoard.tsx, SOCRATES/adapters/state.ts, and ContextAudit.ts added same day); nothing else. The fb9aef4 MOD counts are NOT local drift: that list = rendered personalization (73) + generated static exports (`Observability/out/**`, `bun.lock`) + upstream movement since Nov 18. Merge status of recorded shadows vs current main, resolved per file: AgentJob/HarvestExecutor/MemoryReviewer/Verification.md remain genuine local edits vs the installed release while their content matches current main's line-set (upstream absorbed them; keep — they retire at a re-pin to ≥that main); `skills/LifeOS/SKILL.md` is byte-identical to v8.761.0 → no divergence exists, retire at next pin. `LIFEOS/VERSION` differs from the tag only by a trailing newline (install artifact, not an edit). · **Live tree:** `~/.claude` (= `~/.omp`)
+**Generated:** 2026-11-16 · **Updated by hand:** 2026-12-07 (Phase 5 M2 recanonicalization: replaced 554 MB `scratch/LifeOS` git clone with `canonical-manifest.sha256.json` covering 3,593 canonical files at `v8.761.0` `fb9aef4`, verified in ~120ms; restored `LIFEOS/RINGS/*` from stock `v8.761.0` so 0 missing files remain; added `LIFEOS/PULSE/SessionTree/Sweep.ts`, `LIFEOS/PULSE/package.json`, `LIFEOS/TOOLS/ExtractTranscript.ts`, `LIFEOS/TOOLS/SplitAndTranscribe.ts`, and `skills/LifeOS/Tools/InstallEngine.ts`; retired byte-identical `skills/LifeOS/SKILL.md`; synced `StopGates.hook.ts`, `BlockerText.hook.ts`, and `lib/blocker-text.ts` with live; added `transcribe.test.ts` and `overlay-tools.test.ts`), 2026-12-02 (rating scale unified: one signed ±3 journal with zero refused, classic 1–5 retired — State.ts v1.2.0 + `migrate-scale`, today.ts, Observability today page, StateRow.ts, HookBridge.ts, TrendBoard.tsx, SOCRATES/adapters/state.ts; ContextAudit audit-noise guards), 2026-11-30 (voice.ts speed knob, pulse.ts voice merge; mood-tracking signed roster; StateLog evening-review skill; VoiceNotification speak-path idempotency guard; Prioritize vendor routing; InterviewScan work-pipeline opt-out; GenerateTelosSummary U1 label fix; StateEvidence.ts v8 work-registry path + evidence roots; SessionTree omp/Linux port; VIGIL adapter adaptation+retirements; architecture doc subsystem rows) · **Against stock:** danielmiessler/LifeOS v8.761.0 (commit `fb9aef4`). Baseline note (verified per file against tag `v8.761.0` = installed `VERSION`): true local source drift vs the installed release is exactly this record's 41 copied files. `LIFEOS/VERSION` differs from the tag only by a trailing newline (install artifact, not an edit). · **Live tree:** `~/.claude` (= `~/.omp`)
 
-Shadow copy of the source-level divergences this host owns — nothing generated, rendered, merged, or duplicated from a canonical in-repo file. Regenerate with `tools/lifeos-diff.ts` + `tools/lifeos-overlay.ts` (stock = pinned git checkout at `mypai/scratch/LifeOS`, fb9aef4); the classifier detects both placeholder shapes (`{{PRINCIPAL_NAME}}`, `{DA_IDENTITY.NAME}`).
+Shadow copy of the source-level divergences this host owns — nothing generated, rendered, merged, or duplicated from a canonical in-repo file. Verified and maintained with `tools/lifeos-diff.ts` + `tools/lifeos-overlay.ts` against `canonical-manifest.sha256.json` (3,593 canonical files at `v8.761.0` `fb9aef4`, verified in ~120ms without keeping `scratch/LifeOS`); the classifier detects both placeholder shapes (`{{PRINCIPAL_NAME}}`, `{DA_IDENTITY.NAME}`).
 
-## Categories (copied: 36 files)
+## Categories (copied: 41 files)
 
-Behavior suites for copied code live in `tests/` (outside the extension loader's reach, like the bridge suite): `make overlay-test` runs `tests/State.signed.test.ts` against the **live tree** via `LIFEOS_DIR`.
+Behavior suites for copied code live in `tests/` (outside the extension loader's reach, like the bridge suite): `make overlay-test` runs `tests/State.signed.test.ts`, `tests/transcribe.test.ts`, and `tests/overlay-tools.test.ts` (`State.signed.test.ts` targets the **live tree** via `LIFEOS_DIR`); `make bridge-test` also runs hermetic `tests/overlay-tools.test.ts`.
 
-### hooks (behavior fixes)
+### hooks (behavior fixes — 4 files)
 
-- `hooks/BlockerText.hook.ts`
-- `hooks/lib/blocker-text.ts`
-- `hooks/StopGates.hook.ts`
+- `hooks/BlockerText.hook.ts` — v1.1.0 clear-on-resolve; synced byte-identical to live (2026-12-07).
+- `hooks/lib/blocker-text.ts` — blocker-text helper for `BlockerText.hook.ts`; synced byte-identical to live (2026-12-07).
+- `hooks/StopGates.hook.ts` — v1.3.3 retires non-blocking/superseded Stop gates for this host (bridge discards `decision:"block"` in favor of `toolInterceptor` / `WATCHDOG`); doc link updated to `docs/lifeos-omp-architecture.md` (2026-12-07).
 - `hooks/handlers/VoiceNotification.ts` — record honesty (2026-11-20): the hardcoded `voice_engine:'fish'` literal becomes `'pulse'` (the bus; the server picks Fish vs local endpoint), docstrings updated. Voice is now the single stock chain: OmpHooksBridge's built-in speak block was retired and `OMP_VOICE=0` filters this hook out of the session's Stop set instead. Speak-path idempotency (2026-11-30, voice-repeat incident): identical `(session, message)` speaks within 120 s are recorded as `skipped` in voice-events and stay silent; state is file-backed at `MEMORY/STATE/voice-speak-dedup.json` because the hook runs fresh per dispatch. Root cause fixed upstream (bridge Stop → `agent_end`); this guard covers re-fired Stops on any harness.
 
-### LifeOS tool code
+### LifeOS tool code & doctrine (32 files)
 
 - `LIFEOS/TOOLS/AgentJob.ts`
 - `LIFEOS/TOOLS/HarvestExecutor.ts`
@@ -44,20 +44,23 @@ Behavior suites for copied code live in `tests/` (outside the extension loader's
 - `LIFEOS/DOCUMENTATION/LifeosSystemArchitecture.md` — maintainer-side subsystem documentation (2026-12-02): rows for Router, Bunker, Lockbox, Vigil engine, STATVS, CENSVS, Location and the expanded Security row describe components this release does not ship ("does not ship", "private-only" marked as such); AGENTS.md's reference index points into these sections. Privacy-scanned clean (no host strings). Undocumented until this sweep.
 
 - `LIFEOS/TOOLS/ContextAudit.ts` — two audit-noise guards (2026-12-02, against stock v8.761.0/fb9aef4): `scanTbd` excludes "TBD detection" — the user-index module's feature name at LifeosSystemArchitecture.md:441 was counted as an open item; `scanSystemPromptModel` returns clean for alias-only prompts (no `/claude-opus-\d/` present) — this constitution uses tier aliases by design (models.ts header), so a missing dated ID is not drift. Proven by re-run the same day: all audited files 0 critical / 0 warn / 0 info; positive controls on the exact patterns: bare `TBD` counts 1, "TBD detection" 0, mixed 1 — alias-only body passes, `claude-opus-4-8` fires.
+- `LIFEOS/PULSE/SessionTree/Sweep.ts` — machine-side session-tree reaper for `omp` sessions (registered as Pulse `[[job]]` `session-tree-sweep` every 2 minutes, reading `PI_SESSION_ID` / `CLAUDE_CODE_SESSION_ID` from `/proc` and reaping dead-session work stragglers in place of macOS `launchd` `OrphanReaper`).
+- `LIFEOS/PULSE/package.json` — pins `"zod": "^4.4.3"` alongside Pulse dependencies.
+- `LIFEOS/TOOLS/ExtractTranscript.ts` & `LIFEOS/TOOLS/SplitAndTranscribe.ts` — route Whisper STT to local `:21080` (`http://localhost:21080/v1`, overridable via `LIFEOS_TRANSCRIBE_BASE_URL` / `OPENAI_BASE_URL`) using Bun's native `fetch` + `FormData` with no external `openai` SDK dependency.
 
 ### local doctrine (rules)
 
 - `LIFEOS/RULES/Verification.md`
 
-### skill content
+### skill content (5 files)
 
-- `skills/LifeOS/SKILL.md`
+- `skills/LifeOS/Tools/InstallEngine.ts` — carries updated `USER_DATA_GITIGNORE` and `renderDataHomeGitignore()` (control of record for `~/agent-private/lifeos/.gitignore`; added 2026-12-07, replacing retired byte-identical `skills/LifeOS/SKILL.md`).
 - `skills/StateLog/SKILL.md` — signed-roster grammar + evening-review routing (2026-11-30, v1.3.0): the twelve protocol dimensions with their −3…+3 anchors table, zero-refusal gotcha, `mood-md` in the tool contract; frontmatter description and triggers extended. **2026-12-02:** questions/anchors no longer live here — they moved to `USER/CUSTOMIZATIONS/SKILLS/Interview/MoodProtocol.md` (`USER/KNOWLEDGE/mood_tracking.md` is a pointer), and an intent-routing row for the new Morning Review was added.
 - `skills/StateLog/Intents/MorningReview.md` — new intent (2026-12-02): the morning shape only — asks last night's sleep as recovery (not duration) and energy, offers the affirmation reset, closes with one line of what was set. No overall rating in the morning, no LifeOS-owned dimensions (R/F/C/CF), no interpretation; **no job wired** (none exists for the evening review either).
 - `skills/StateLog/Intents/EveningReview.md` — new intent: the block-wise evening ritual (three blocks of four, full list visible while answering one), per-dimension logging with `--source interview`, verbatim notes, close on the generated table row. **2026-12-02:** questions/anchors are owned by `USER/CUSTOMIZATIONS/SKILLS/Interview/MoodProtocol.md` (the old `USER/KNOWLEDGE/mood_tracking.md` path is a pointer).
 - `skills/Prioritize/Tools/Prioritize.ts` — vendor routing (2026-11-30): drops the hardcoded `vendor:"openai"` + `allowVendorFallback:false`; the recommendation call resolves through Inference.ts's chain (`LIFEOS_INFERENCE_VENDOR` → `USER/CONFIG/inference-vendor.json`) and Config.json gains an optional `vendor` pin; the recorded model label names the resolved vendor. On a host without a codex CLI the engine died with "codex CLI not found" and /prioritize stayed empty; it now runs on the host's default lane (verified: 9 grounded recommendations generated).
 
-Each was diffed against stock and reviewed 2026-11-16; all eight kept by the principal (2026-11-16): the TOOLS trio sets `LIFEOS_BRIDGE=1` for durable-work runs (claude-shim § Hook Bridge Opt-In); BlockerText/lib is v1.1.0 clear-on-resolve; StopGates v1.3.2 retires IsaCodeSyncGate + VerificationGate for this host (bridge discards `decision:"block"`); Verification.md adds the Linux host-translation paragraph — probe class updated 2026-11-16 to **omp's internal browser** (`screenshot()`, `diffScreenshot()` proven live on Pulse) after the `openadapt` skill was deleted; SKILL.md adds the installed-copy header pointing at `Intents/Update.md`.
+Earlier baseline decisions (diffed against stock and reviewed 2026-11-16): the TOOLS trio sets `LIFEOS_BRIDGE=1` for durable-work runs (claude-shim § Hook Bridge Opt-In); BlockerText/lib is v1.1.0 clear-on-resolve; StopGates v1.3.3 retires non-blocking/superseded Stop gates for this host (`OmpHooksBridge` discards `decision:"block"` in favor of `toolInterceptor` / `WATCHDOG`); Verification.md adds the Linux host-translation paragraph — probe class updated 2026-11-16 to **omp's internal browser** (`screenshot()`, `diffScreenshot()` proven live on Pulse) after the `openadapt` skill was deleted; `skills/LifeOS/SKILL.md` was retired from the overlay on 2026-12-07 after confirming byte-identity with stock `v8.761.0`.
 
 ## Record-only classes (not copied)
 
@@ -69,16 +72,9 @@ Each was diffed against stock and reviewed 2026-11-16; all eight kept by the pri
 |noise locks & state|~15|worker `bun.lock`s, Pulse runtime state.|
 |staging copies|4213|files under `skills/LifeOS/install/**` — release-dir staging inside the skill placement.|
 
-## Missing from disk (6)
+## Missing from disk (0)
 
-- `LIFEOS/RINGS/Rings.ts`
-- `LIFEOS/RINGS/policy.ts`
-- `LIFEOS/RINGS/templates/ring-2.yaml`
-- `LIFEOS/RINGS/templates/ring-3.yaml`
-- `LIFEOS/RINGS/templates/ring-1.yaml`
-- `LIFEOS/RINGS/templates/ring-0.yaml`
-
-`LIFEOS/RINGS/*` (the whole subsystem) is absent here, **not** listed in upstream `RETIREMENTS.json`, and not in `.retired-2026-11-09T18-19-47-197Z/`. Unexplained local absence — open question for the next Doctor/upgrade pass.
+`LIFEOS/RINGS/*` (6 files: `Rings.ts`, `policy.ts`, `templates/ring-{0,1,2,3}.yaml`) was restored from stock `v8.761.0` on 2026-12-07 (0 missing files).
 
 ## Privacy (mypai is public-pushable)
 

@@ -21,7 +21,7 @@
  *
  * On the omp harness OmpHooksBridge discards a Stop hook's `decision:"block"`
  * verdict, so retired gates ran every turn for latency only. Their logic files
- * stay untouched and runnable standalone. See docs/LIFEOS_OMP_ARCHITECTURE.md.
+ * stay untouched and runnable standalone. See docs/lifeos-omp-architecture.md.
  *
  * Decision semantics: the FIRST gate returning a `decision:"block"` wins and
  * is emitted; later gates are still evaluated for their telemetry EXCEPT after
