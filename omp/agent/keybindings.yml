@@ -1,3 +1,4 @@
+# uses a key next to left alt for replacing the not available alt+shift+7 for / on german keyboard layouts
 app.transcript.search:
   - alt+<
   - alt+/
