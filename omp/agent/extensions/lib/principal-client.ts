@@ -1,0 +1,226 @@
+/**
+ * Thin HTTP client for mypai-principal-gateway (:22085) shared by PrincipalIoExtension.ts
+ * and OmpHooksBridge.ts (headless PreToolUse fail-closed fallback).
+ */
+
+export interface PrincipalApprovalRequest {
+  title: string;
+  summary: string;
+  idempotencyKey: string;
+  risk?: "normal" | "high";
+  source?: string;
+  sessionName?: string;
+  approver?: string | null;
+  metadata?: Record<string, unknown>;
+  signal?: AbortSignal;
+  ttlSeconds?: number;
+}
+
+export interface PrincipalApprovalResponse {
+  id?: string;
+  status?: string;
+  note?: string;
+  routing_target?: string;
+  delegated_to?: string | null;
+}
+
+export interface PrincipalNotifyRequest {
+  text: string;
+  title?: string;
+  mode?: "text" | "markdown" | "structured";
+  source?: string;
+  idempotencyKey?: string;
+  priority?: "normal" | "high";
+  signal?: AbortSignal;
+}
+
+export interface PrincipalAskRequest {
+  question: string;
+  options?: string[];
+  allowMultiple?: boolean;
+  freeText?: boolean;
+  source?: string;
+  sessionName?: string;
+  approver?: string | null;
+  idempotencyKey?: string;
+  ttlSeconds?: number;
+  metadata?: Record<string, unknown>;
+  signal?: AbortSignal;
+}
+
+export interface PrincipalAskResponse {
+  id?: string;
+  status?: string;
+  selected_options?: string[];
+  answer?: string | null;
+  async_follow_up?: boolean;
+  routing_target?: string;
+}
+
+export function isPrincipalRoutingEnabled(): boolean {
+  if (process.env.MYPAI_PRINCIPAL_ROUTING === "0") return false;
+  if (process.env.OMP_EPHEMERAL === "1") return false;
+  if (process.env.OMP_PRINCIPAL_APPROVALS === "0") return false;
+  return Boolean(process.env.PRINCIPAL_GATEWAY_TOKEN?.trim());
+}
+
+/**
+ * Detect whether the current omp session is an interactive TTY session.
+ * Interactive TTY sessions route notifications only to :22085 and keep approvals/ask in TUI.
+ * Non-interactive / RPC / background sessions route notifications, approvals, AND ask to :22085.
+ */
+export function isInteractiveSession(ctx: unknown): boolean {
+  const forcedMode = (process.env.MYPAI_PRINCIPAL_MODE ?? "").trim().toLowerCase();
+  if (forcedMode === "headless" || forcedMode === "rpc" || forcedMode === "background") {
+    return false;
+  }
+  if (forcedMode === "interactive" || forcedMode === "tty") {
+    return true;
+  }
+  if (ctx && typeof ctx === "object") {
+    const rec = ctx as Record<string, unknown>;
+    if (typeof rec.hasUI === "boolean") {
+      return rec.hasUI;
+    }
+    const ui = rec.ui as Record<string, unknown> | undefined;
+    if (ui && typeof ui.confirm === "function") {
+      return true;
+    }
+  }
+  return Boolean(process.stdout.isTTY);
+}
+
+function gatewayBaseUrl(): string {
+  return (process.env.PRINCIPAL_GATEWAY_URL || "http://127.0.0.1:22085").replace(/\/+$/, "");
+}
+
+function defaultSource(): string {
+  return process.env.MYPAI_PRINCIPAL_SOURCE?.trim() || "omp";
+}
+
+function defaultApprover(): string | null {
+  const val = process.env.MYPAI_SESSION_APPROVER?.trim();
+  return val ? val : null;
+}
+
+export async function postPrincipalNotify(
+  opts: PrincipalNotifyRequest,
+): Promise<{ ok?: boolean; deferred?: boolean; channel?: string } | null> {
+  const token = process.env.PRINCIPAL_GATEWAY_TOKEN?.trim();
+  if (!token) return null;
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    Authorization: `Bearer ${token}`,
+  };
+  if (opts.idempotencyKey) {
+    headers["Idempotency-Key"] = opts.idempotencyKey;
+  }
+  try {
+    const resp = await fetch(`${gatewayBaseUrl()}/v1/notify`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        source: opts.source ?? defaultSource(),
+        mode: opts.mode ?? (opts.title ? "structured" : "markdown"),
+        title: opts.title,
+        text: opts.text,
+        description: opts.title ? opts.text : "",
+        idempotency_key: opts.idempotencyKey,
+        priority: opts.priority ?? "normal",
+      }),
+      signal: opts.signal,
+    });
+    if (!resp.ok) return null;
+    return (await resp.json()) as { ok?: boolean; deferred?: boolean; channel?: string };
+  } catch {
+    return null;
+  }
+}
+
+export async function requestPrincipalApproval(
+  opts: PrincipalApprovalRequest,
+): Promise<PrincipalApprovalResponse | null> {
+  const token = process.env.PRINCIPAL_GATEWAY_TOKEN?.trim();
+  if (!token) return null;
+  const ttl = opts.ttlSeconds ?? 300;
+  const metadata: Record<string, unknown> = { ...(opts.metadata ?? {}) };
+  const sessionName = opts.sessionName ?? process.env.MYPAI_PRINCIPAL_SOURCE?.trim();
+  if (sessionName && !metadata.session) {
+    metadata.session = sessionName;
+  }
+  const approver = opts.approver !== undefined ? opts.approver : defaultApprover();
+  if (approver && !metadata.approver) {
+    metadata.approver = approver;
+  }
+  try {
+    const resp = await fetch(`${gatewayBaseUrl()}/v1/approvals`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+        "Idempotency-Key": opts.idempotencyKey,
+      },
+      body: JSON.stringify({
+        source: opts.source ?? defaultSource(),
+        title: opts.title,
+        summary: opts.summary,
+        risk: opts.risk ?? "normal",
+        mode: "wait",
+        ttl_seconds: ttl,
+        idempotency_key: opts.idempotencyKey,
+        metadata,
+      }),
+      signal: opts.signal,
+    });
+    if (!resp.ok) return null;
+    return (await resp.json()) as PrincipalApprovalResponse;
+  } catch {
+    return null;
+  }
+}
+
+export async function requestPrincipalAsk(
+  opts: PrincipalAskRequest,
+): Promise<PrincipalAskResponse | null> {
+  const token = process.env.PRINCIPAL_GATEWAY_TOKEN?.trim();
+  if (!token) return null;
+  const ttl = opts.ttlSeconds ?? 300;
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    Authorization: `Bearer ${token}`,
+  };
+  if (opts.idempotencyKey) {
+    headers["Idempotency-Key"] = opts.idempotencyKey;
+  }
+  const metadata: Record<string, unknown> = { ...(opts.metadata ?? {}) };
+  const sessionName = opts.sessionName ?? process.env.MYPAI_PRINCIPAL_SOURCE?.trim();
+  if (sessionName && !metadata.session) {
+    metadata.session = sessionName;
+  }
+  const approver = opts.approver !== undefined ? opts.approver : defaultApprover();
+  if (approver && !metadata.approver) {
+    metadata.approver = approver;
+  }
+  try {
+    const resp = await fetch(`${gatewayBaseUrl()}/v1/asks`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        source: opts.source ?? defaultSource(),
+        question: opts.question,
+        options: opts.options ?? [],
+        allow_multiple: Boolean(opts.allowMultiple),
+        free_text: Boolean(opts.freeText),
+        mode: "wait",
+        ttl_seconds: ttl,
+        idempotency_key: opts.idempotencyKey,
+        metadata,
+      }),
+      signal: opts.signal,
+    });
+    if (!resp.ok) return null;
+    return (await resp.json()) as PrincipalAskResponse;
+  } catch {
+    return null;
+  }
+}

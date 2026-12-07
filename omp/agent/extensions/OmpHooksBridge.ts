@@ -74,6 +74,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } fr
 import { homedir, tmpdir } from "os";
 import { join } from "path";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+import { isPrincipalRoutingEnabled, requestPrincipalApproval } from "./lib/principal-client.ts";
 
 type SweepTimer = ReturnType<typeof setInterval>;
 
@@ -731,7 +732,7 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
         tBlocked += 1;
         return { block: true, reason: ask.parsed.reason ?? "denied by user" };
       }
-    } else if (principalApprovalsEnabled()) {
+    } else if (isPrincipalRoutingEnabled()) {
       const remote = await requestPrincipalApproval({
         title: `Headless tool approval: ${ccName}`,
         summary: ask.parsed.reason ?? `Allow headless tool call ${ccName}?`,
@@ -893,62 +894,12 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
   // clear-on-resolve pairing stay intact. tool_input has no equivalent in
   // ToolApprovalRequestedEvent, so TabState's permissionDetail() falls back to the tool name; that
   // is its documented behavior for an unknown input, not a degraded stamp.
-  const pendingPrincipalApprovals = new Map<string, AbortController>();
-
-  function principalApprovalsEnabled(): boolean {
-    if (process.env.OMP_PRINCIPAL_APPROVALS === "0") return false;
-    return Boolean(process.env.PRINCIPAL_GATEWAY_TOKEN?.trim());
-  }
-
-  async function requestPrincipalApproval(opts: {
-    title: string;
-    summary: string;
-    idempotencyKey: string;
-    metadata?: Record<string, unknown>;
-    signal?: AbortSignal;
-    ttlSeconds?: number;
-  }): Promise<{ id?: string; status?: string; note?: string } | null> {
-    const token = process.env.PRINCIPAL_GATEWAY_TOKEN?.trim();
-    if (!token) return null;
-    const baseUrl = (process.env.PRINCIPAL_GATEWAY_URL || "http://127.0.0.1:22085").replace(/\/+$/, "");
-    const ttl = opts.ttlSeconds ?? 300;
-    try {
-      const resp = await fetch(`${baseUrl}/v1/approvals`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
-          "Idempotency-Key": opts.idempotencyKey,
-        },
-        body: JSON.stringify({
-          source: "omp-hook",
-          title: opts.title,
-          summary: opts.summary,
-          risk: "normal",
-          mode: "wait",
-          ttl_seconds: ttl,
-          idempotency_key: opts.idempotencyKey,
-          metadata: opts.metadata ?? {},
-        }),
-        signal: opts.signal,
-      });
-      if (!resp.ok) return null;
-      return (await resp.json()) as { id?: string; status?: string; note?: string };
-    } catch {
-      return null;
-    }
-  }
-
+  // Principal approval/notification/ask routing now lives in PrincipalIoExtension.ts.
+  // OmpHooksBridge.ts strictly handles LifeOS PermissionRequest & PostToolUseFailure hooks.
   pi.on("tool_approval_requested", async (event: unknown, ctx?: unknown) => {
     captureCtx(ctx);
     const e = event as Record<string, unknown> | undefined;
     const toolName = typeof e?.toolName === "string" ? toolCcName(e.toolName) : "tool";
-    const approvalId = typeof e?.approvalId === "string" ? e.approvalId : undefined;
-    const answerable = e?.answerable === true;
-    const resolveFn =
-      ctx && typeof (ctx as Record<string, unknown>).resolveToolApproval === "function"
-        ? ((ctx as Record<string, unknown>).resolveToolApproval as (id: string, answer: "once" | "deny") => boolean)
-        : undefined;
 
     log({ event: "tool_approval_requested", tool: toolName });
     await dispatch("PermissionRequest", forEvent("PermissionRequest"), {
@@ -959,40 +910,6 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
       tool_input: {},
       tool_use_id: typeof e?.toolCallId === "string" ? e.toolCallId : undefined,
     }, { tool: toolName });
-
-    // Non-blocking mirror to mypai-principal-gateway (:22085): first answer (terminal or Signal) wins.
-    if (approvalId && answerable && resolveFn && principalApprovalsEnabled()) {
-      const ac = new AbortController();
-      pendingPrincipalApprovals.set(approvalId, ac);
-      const extSignal = e?.signal instanceof AbortSignal ? e.signal : undefined;
-      if (extSignal) {
-        if (extSignal.aborted) ac.abort();
-        else extSignal.addEventListener("abort", () => ac.abort(), { once: true });
-      }
-      const promptObj = e?.prompt as Record<string, unknown> | undefined;
-      const summary =
-        (typeof promptObj?.full === "string" && promptObj.full.trim()) ||
-        (typeof e?.reason === "string" && e.reason.trim()) ||
-        `Approve tool call: ${toolName}`;
-
-      void requestPrincipalApproval({
-        title: `omp tool approval: ${toolName}`,
-        summary: summary.slice(0, 1200),
-        idempotencyKey: `omp-approval:${approvalId}`,
-        metadata: { tool: toolName, approval_id: approvalId, session_id: resolveSessionId(ctx) },
-        signal: ac.signal,
-      }).then((res) => {
-        pendingPrincipalApprovals.delete(approvalId);
-        if (!res || ac.signal.aborted) return;
-        if (res.status === "approved") {
-          resolveFn(approvalId, "once");
-          log({ event: "tool_approval_remote_resolved", tool: toolName, decision: "once" });
-        } else if (res.status === "denied") {
-          resolveFn(approvalId, "deny");
-          log({ event: "tool_approval_remote_resolved", tool: toolName, decision: "deny" });
-        }
-      });
-    }
   });
 
   // Immediate clear-on-resolve for denied/cancelled (Esc) approvals (omp >= 19.1.1):
@@ -1004,14 +921,6 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
   pi.on("tool_approval_resolved", async (event: unknown, ctx?: unknown) => {
     captureCtx(ctx);
     const e = event as Record<string, unknown> | undefined;
-    const approvalId = typeof e?.approvalId === "string" ? e.approvalId : undefined;
-    if (approvalId) {
-      const ac = pendingPrincipalApprovals.get(approvalId);
-      if (ac) {
-        pendingPrincipalApprovals.delete(approvalId);
-        ac.abort();
-      }
-    }
     const toolName = typeof e?.toolName === "string" ? toolCcName(e.toolName) : "tool";
     const approved = e?.approved === true;
     const reason = typeof e?.reason === "string" && e.reason.trim() ? e.reason.trim() : "approval denied";

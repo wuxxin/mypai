@@ -10,9 +10,9 @@ Deterministic, fail-closed, channel-agnostic I/O hub between the principal (huma
 
 - **Fail-closed security:** Binds strictly to `127.0.0.1:22085`, enforces Bearer authentication (`PRINCIPAL_GATEWAY_TOKEN`) on every route except `/health`, and restricts inbound Signal events to a single allowlisted `SIGNAL_OWNER_UUID` (dropping unknown senders, group chats, typing/receipt/story envelopes, and self-echoes).
 - **Channel-agnostic transport abstraction:** All routing, approvals, polls, media staging, and chat turns operate against the `ChannelAdapter` protocol (`src/mypai/gateway/channels/base.py`), currently implemented by `SignalChannel` (`src/mypai/gateway/channels/signal.py`) and extensible to a Phase 5 Syncthing folder channel.
-- **Deterministic zero-LLM fast paths:** Emoji reactions, swipe-replies, slash commands (`/approve`, `/deny`, `/status`, `/workflow`, `/abort`, `/close`, `/new`, `/queue`), native poll votes, and non-image attachment staging resolve directly in Python + PostgreSQL without waking any LLM.
-- **Single-winner concurrency & durability:** Pending approvals, native polls, inbound/outbound deduplication, conversation seeds, staged attachments, and chat turns/summaries persist in PostgreSQL (`:5432`) with atomic SQL transitions and `LISTEN/NOTIFY` wakeups.
-- **On-demand LifeOS chat & host-presence roadmap:** Bridges deterministic I/O (`DaguWorkflowTrigger` + `LifeOSChatController` managing `idle → waking → active → retaining → idle` with `0 MiB` `omp` RAM when idle) toward Phase 5 `isolated_helper` host presence/AFK routing, opt-in GNOME desktop notifications, and the Syncthing drop-folder channel.
+- **Deterministic zero-LLM fast paths:** Emoji reactions, swipe-replies, slash commands (`/approve`, `/deny`, `/status`, `/workflow`, `/abort`, `/close`, `/new`, `/queue`, `/dnd`, `/park`, `/unpark`, `/approvals`), native poll votes, and non-image attachment staging resolve directly in Python + PostgreSQL without waking any LLM.
+- **Single-winner concurrency & durability:** Pending/parked approvals, native polls, structured asks, deferred notifications, inbound/outbound deduplication, conversation seeds, staged attachments, and chat turns/summaries persist in PostgreSQL (`:5432`) with atomic SQL transitions and `LISTEN/NOTIFY` wakeups.
+- **Track 2 unified routing, generic sessions & Control Plane UI (Phase 5 M3):** Bridges deterministic I/O (`DaguWorkflowTrigger`, `PrincipalPresenceState`, `PrincipalRoutingEngine`, and `NamedSessionManager` managing generic sessions such as `principal-chat` and `peer-controller` at `0 MiB` `omp` RAM when `idle`) with `HIGH-RISK` CC routing, 30s fail-safe `approver:` controller delegation, `PARKED` paused-TTL queueing (`async_follow_up`), deferred notification digests, and a minimal read-only Control Plane Web UI (`:22085/ui`), ready for M4 `desktop-bridge.sock` host presence/GNOME notifications and M5 Syncthing drop-folder routing.
 
 ---
 
@@ -62,7 +62,7 @@ Configuration lives in `GatewayConfig` (`src/mypai/gateway/config.py`, `MYPAI_GA
 - **Bearer auth (`BearerAuthMiddleware`):** Every endpoint except `GET /health` requires `Authorization: Bearer <PRINCIPAL_GATEWAY_TOKEN>`, validated via `hmac.compare_digest`. If `PRINCIPAL_GATEWAY_TOKEN` is empty or unset, all protected routes fail closed with HTTP `503` (missing header → `401`, wrong token → `403`).
 - **Sender allowlist & auto-discovery:** `parse_signal_envelope()` accepts envelopes only from `SIGNAL_OWNER_UUID` (plus Note-to-Self `syncMessage.sentMessage` addressed to `SIGNAL_OWNER_UUID`). If `SIGNAL_ACCOUNT` is unset, `SignalChannel.start()` auto-discovers the linked account via `GET http://127.0.0.1:20889/v1/accounts`.
 - **No direct KeePassXC inside the sandbox:** `PRINCIPAL_GATEWAY_TOKEN` and `SIGNAL_OWNER_UUID` are injected on the host into RAM-only `%t/sandbox-ctl/mypai.env` by `mypai-secrets.service`.
-- **Declarative `gateway.sessions` discovery (single explicit source of truth):** `mypai.yml`'s `hooks.install` copies `mypai.yml` to `~/.config/mypai/mypai.yml`. On startup, `resolve_config_file()` resolves the active config in priority order: `--config` / `MYPAI_GATEWAY_CONFIG_FILE` → `~/.config/mypai/mypai.yml` → `$LAUNCHER_INSTALL_SOURCE/mypai.yml` → `~/agent-shared/code/mypai/mypai.yml`. `load_named_sessions()` treats `gateway.sessions` as the single explicit source of truth with no silent fallback to hidden defaults: if no config file or `gateway.sessions` key is present, the gateway runs with zero named sessions (and falls back to `StubChatController` if no enabled `kind: chat` session is declared); if an explicit `--config` / `MYPAI_GATEWAY_CONFIG_FILE` path is missing or the YAML/schema is invalid, startup fails clearly.
+- **Canonical `config/gateway.yml` (`~/.config/mypai/gateway.yml`):** Gateway runtime configuration lives in [`config/gateway.yml`](../config/gateway.yml) (synced to `~/.config/mypai/gateway.yml` by `mypai.yml`'s `hooks.install` and passed via `mypai-principal-gateway --config $HOME/.config/mypai/gateway.yml`). On startup, `resolve_config_file()` resolves the active file in priority order: `--config` / `MYPAI_GATEWAY_CONFIG_FILE` → `~/.config/mypai/gateway.yml` → `$LAUNCHER_INSTALL_SOURCE/config/gateway.yml` → `~/agent-shared/code/mypai/config/gateway.yml` (never falling back to `mypai.yml`). `load_gateway_file()` validates `GatewayFileConfig` (`presence`, `routing`, `signal`, `syncthing`, `ui`, and top-level `sessions[]`) with no silent fallback to hidden defaults: if no config file is found, the gateway uses default routing/UI settings with zero named sessions (`StubChatController`); if an explicit `--config` / `MYPAI_GATEWAY_CONFIG_FILE` path is missing, the YAML/schema is invalid, or a legacy embedded `gateway:` block is passed, startup fails clearly.
 
 ### PostgreSQL (`:5432`, `mypai_gateway`)
 
@@ -78,8 +78,9 @@ Configuration lives in `GatewayConfig` (`src/mypai/gateway/config.py`, `MYPAI_GA
 | `principal_pending_attachments` | Table | Staged attachment metadata (`file_path`, `mime_type`, `size_bytes`, `15m` default TTL, `consumed_at`) |
 | `principal_chat_turns` | Table | Chat turn ledger with `vector(1024)` HNSW cosine index + conditional `pgroonga` full-text index (`pgroonga_query_escape()`) |
 | `principal_chat_summaries` | Table | Session summaries with `vector(1024)` HNSW cosine index + conditional `pgroonga` index (`pgroonga_query_escape()`) |
-| `002_polls.sql` → `principal_polls` | Table | Native Signal polls (`PL-<8 hex>`), `options` JSONB, `allow_multiple`, `default_option`, `selected_options`, `sent_ts`, `expires_at` |
+| `002_polls.sql` → `principal_polls` | Table | Native Signal polls (`PL-<8 hex>`) and structured `ask` rows (`AK-<8 hex>`), `options` JSONB, `allow_multiple`, `default_option`, `selected_options`, `sent_ts`, `expires_at` |
 | `003_gateway_events.sql` → `principal_gateway_events` | Table | Operational gateway events (`event_kind`, `source`, `channel`, `summary`, `payload` JSONB, `created_at`, `expires_at` with 14-day default TTL pruning) |
+| `004_routing_parked_deferred.sql` | Migration | Extends `principal_approvals` & `principal_polls` with `parked` status (`expires_at` nullable), `ttl_remaining_seconds`, `parked_at`, `delegated_to`, `delegation_verdict` JSONB, `desktop_notification_id`, `routing_target`, `kind`, and `answer`; adds `principal_deferred_notifications` (`source`, `title`, `body`, `priority`, `payload`, `created_at`, `delivered_at`) |
 
 ### Signal Transport (`:20888` Inbound SSE / JSON-RPC + `:20889` Outbound REST)
 
@@ -170,9 +171,12 @@ principal-poll -q "Target branch?" -o "main" -o "staging" --default "staging" --
 | Method & Path | Auth | Behavior / Status Codes |
 | :--- | :---: | :--- |
 | `GET /health` | No | Minimal unauthenticated probe returning `{ok, db, channel, sse_connected, chat_state}` (`200` when Postgres reachable, else `503`; no PIDs, session UUIDs, or roles) |
-| `POST /v1/notify` | Bearer | Renders `text`, `markdown`, or `structured` card + `spoiler` + `attachments`; logs non-attributed notifications in `principal_gateway_events`; `200` |
+| `GET /ui` | No (UI token) | Serves the zero-build-step read-only Control Plane HTML dashboard (`404` if `ui.enabled: false`), embedding an ephemeral per-process `X-UI-Token` for `GET /ui/overview` |
+| `GET /ui/overview` | `X-UI-Token` | Read-only JSON overview consumed by `/ui` (`403` on missing/invalid `X-UI-Token`, `404` if `ui.enabled: false`) |
+| `GET /v1/overview` | Bearer | Authenticated read-only control-plane snapshot (daemons, presence, unified agents/sessions, open/parked requests, deferred digest, recent events, RPC turn telemetry; `200`) |
+| `POST /v1/notify` | Bearer | Renders `text`, `markdown`, or `structured` card + `spoiler` + `attachments`; routes via Track 2 presence/silent-hours (`desktop`, `signal`, `cc_both`, or `deferred`); logs non-attributed notifications in `principal_gateway_events`; `200` |
 | `POST /v1/reactions` | Bearer | Sends emoji reaction via Signal (`target_ts` optional, defaults to latest inbound message timestamp; `200`, `400` if no recent inbound timestamp, `422` on invalid payload) |
-| `POST /v1/approvals` | Bearer | Creates `AP-XX`; `mode="wait"` blocks on Postgres `LISTEN` (`200`), `mode="async"` returns `202` |
+| `POST /v1/approvals` | Bearer | Routes through `HIGH-RISK` CC, optional `approver:` controller delegation, and presence (`PARKED` if silent); `mode="wait"` blocks on Postgres `LISTEN` (`200`), `mode="async"` returns `202` |
 | `GET /v1/approvals` | Bearer | Lists approvals (optional `?status=...`, limit 50); `200` |
 | `GET /v1/approvals/{approval_id}` | Bearer | Fetches single approval (`200` or `404`) |
 | `POST /v1/approvals/{approval_id}/resolve` | Bearer | Atomically resolves pending approval (`approved|denied|cancelled`; `200`, `404`, or `409` if finalized) |
@@ -181,8 +185,15 @@ principal-poll -q "Target branch?" -o "main" -o "staging" --default "staging" --
 | `GET /v1/polls` | Bearer | Lists polls (optional `?status=...`, limit 50); `200` |
 | `GET /v1/polls/{poll_id}` | Bearer | Fetches single poll (`200` or `404`) |
 | `DELETE /v1/polls/{poll_id}` | Bearer | Cancels pending poll and calls `sendPollTerminate` (`200`, `404`, or `409`) |
+| `POST /v1/asks` | Bearer | Routes structured or free-text `ask` (`AK-<8 hex>`) through optional `approver:` delegation (strict rule/TELOS bar), `PARKED` queue (`202` + `async_follow_up: true`), or native Signal poll/prompt (`200` / `202`) |
 | `POST /v1/conversations/start` | Bearer | Sends proactive opener (defaults `markdown=True`) and inserts `principal_conversation_seeds` (`201`) |
-| `GET /v1/sessions` | Bearer | Lists status snapshots for all configured `gateway.sessions` entries (`200`) |
+| `GET /v1/presence` | Bearer | Returns current `PrincipalPresenceState.snapshot()` (`preferred_channel`, `desktop_*`, `manual_dnd`, `in_silent_hours`, `notification_target`, `interactive_target`; `200`) |
+| `POST /v1/presence/desktop` | Bearer | Updates desktop availability (`active`, `idle_ms`, `locked`, `dnd`, `connected`) and triggers debounced unpark on AFK→active flip (`200`, `422`, `503`) |
+| `POST /v1/presence/dnd` | Bearer | Toggles manual DND (`enabled`, optional `duration_seconds`; `200`, `422`, `503`) |
+| `POST /v1/park` | Bearer | Parks all active pending approvals & asks/polls with paused remaining TTL (`200`, `503`) |
+| `POST /v1/unpark` | Bearer | Resumes all `PARKED` approvals & asks/polls and delivers a consolidated return banner (`200`, `503`) |
+| `GET /v1/deferred` | Bearer | Lists queued deferred notifications (optional `?all=true` to include delivered rows; `200`) |
+| `GET /v1/sessions` | Bearer | Lists status snapshots for all configured `config/gateway.yml` `sessions[]` entries (`200`) |
 | `GET /v1/sessions/{name}` | Bearer | Fetches single named session status (`200`, or `404` if unknown) |
 | `POST /v1/sessions/{name}/start` | Bearer | Clears manual-stop/backoff state and starts the named session (`200`, `404` if unknown, `409` if disabled, `502` on startup failure) |
 | `POST /v1/sessions/{name}/stop` | Bearer | Gracefully closes the named session (`reason="api"`) and pauses `start: always` auto-restart until `/start` (`200`, or `404` if unknown) |
@@ -213,28 +224,35 @@ Every allowlisted, deduplicated inbound event passes through `InboundRouter.hand
 - `/close` — Closes the active chat session cleanly.
 - `/new` — Resets the chat session for a fresh start.
 - `/queue <message>` — Sends `follow_up` when chat is active (instead of default in-flight `steer`), or routes normally when idle.
+- `/dnd [on|off|30m|2h|status]` — Inspects or toggles manual Do-Not-Disturb (`PrincipalPresenceState`); turning DND off automatically unparks waiting requests.
+- `/park` / `/unpark` — Manually parks active pending approvals/asks (pausing TTLs) or unparks them with a consolidated return banner.
+- `/approvals` — Lists open pending and parked approvals.
 
 ---
 
-## 5. Named RPC Sessions & On-Demand LifeOS Chat (`NamedSessionManager`, Phase 4)
+## 5. Named RPC Sessions, Track 2 Unified Routing & Control Plane UI
 
-### Declarative `gateway.sessions` (`mypai.yml`) & `NamedSessionManager`
+### Generic Named Sessions (`config/gateway.yml`) & `NamedSessionManager`
 
-`NamedSessionManager` (`src/mypai/gateway/sessions.py`) manages all RPC sessions declared under the top-level `gateway.sessions:` list in `mypai.yml` (synced by `hooks.install` to `~/.config/mypai/mypai.yml` and located via `--config` / `MYPAI_GATEWAY_CONFIG_FILE` → `~/.config/mypai/mypai.yml` → `$LAUNCHER_INSTALL_SOURCE/mypai.yml` → `~/agent-shared/code/mypai/mypai.yml`). `gateway.sessions` is the single explicit source of truth with no silent fallback to hidden defaults: if unconfigured, the gateway runs with zero named sessions (`StubChatController` when no enabled `kind: chat` entry exists), and if an explicit config path is missing or YAML/schema validation fails, startup aborts clearly.
+`NamedSessionManager` (`src/mypai/gateway/sessions.py`) manages 100% generic RPC sessions declared under the top-level `sessions:` list in [`config/gateway.yml`](../config/gateway.yml) (synced by `hooks.install` to `~/.config/mypai/gateway.yml` and located via `--config` / `MYPAI_GATEWAY_CONFIG_FILE` → `~/.config/mypai/gateway.yml` → `$LAUNCHER_INSTALL_SOURCE/config/gateway.yml` → `~/agent-shared/code/mypai/config/gateway.yml`). `config/gateway.yml` ships two enabled `on_demand` sessions by default: `principal-chat` (`kind: chat`, `peers_role: coordinator`, `config_overlay: ~/.omp/agent/principal-chat.yml`, `unload_on_idle: 3600`) and `peer-controller` (`kind: agent`, `peers_role: normal`, `approver: null`, `config_overlay: ~/.omp/agent/peer-controller.yml`, `unload_on_idle: 1800`, `turn_timeout_seconds: 30`). Both `principal-chat.yml` and `peer-controller.yml` are zero-fork `--config-overlay` profiles layered on `omp/agent/lifeos-config.yml` that disable `advisor`, `tools.commands`, and skill-command serialization for fast, native-JSON-schema RPC turns.
 
-Each entry in `gateway.sessions:` accepts the following fields:
+Each entry in `sessions:` accepts the following fields:
 
-- `name`: Unique session identifier (for example `principal-chat`, `principal-controller`; passed as `--name` to join `daemon.sock`).
-- `kind`: `chat` (`LifeOSChatController`, handling inbound Signal chat) or `agent` (`ManagedAgentSession`, headless named RPC worker). Defaults to `agent`.
+- `name`: Unique session identifier (for example `principal-chat`, `peer-controller`; passed as `--name` to join `daemon.sock`).
+- `kind`: `chat` (`LifeOSChatController`, handling inbound Signal chat) or `agent` (`ManagedAgentSession`, headless named RPC worker). Defaults to `agent`. At most one enabled `kind: chat` session is allowed.
 - `enabled`: Boolean (`true` / `false`, default `true`). Disabled entries (`DisabledSessionEntry`) stay visible in `GET /v1/sessions` with `state: "disabled"` and return HTTP `409` on `POST /v1/sessions/{name}/start` and `/send`.
 - `start`: `on_demand` (stays `idle` at `0 MiB` RAM until needed, default) or `always` (auto-started on gateway boot).
 - `unload_on_idle`: `never` (or `null` / `0` to stay loaded) or an idle timeout in seconds or duration string (`60m`, `1h`; default `3600`).
 - `bin`: Executable name or path (default `lifeos`; honors `MYPAI_LIFEOS_BIN` when set to `lifeos`).
+- `config_overlay`: Optional `--config-overlay` path layered onto `lifeos-config.yml` (e.g. `~/.omp/agent/principal-chat.yml` or `~/.omp/agent/peer-controller.yml`).
 - `cwd`: Working directory (defaults to `$LIFEOS_CWD` / `~/agent-private/lifeos`).
 - `peers_role`: `limited`, `normal`, `coordinator`, or `admin` (passed via `--peers-role` and `PEERS_ROLE`; default `normal`).
+- `approver`: Optional name of another enabled session whose own `approver` is `null` (validator forbids self-approvers and multi-hop delegation chains).
 - `quiet`: Boolean (adds `--quiet` and sets `OMP_VOICE=0`; default `true`).
+- `skip_default_lifeos_prompt`: Boolean (passes `--no-lifeos-prompt` when `true` so dedicated sessions load only their `preamble_file`).
+- `tools`: Optional `--tools` filter passed to the session binary.
 - `extra_args`: Optional list of extra CLI arguments appended to the RPC launch command.
-- `preamble` / `preamble_file`: Optional inline prompt text or file path passed via `--append-prompt-text` (`kind: chat` defaults to `SIGNAL_CHAT_PREAMBLE`).
+- `preamble` / `preamble_file`: Optional inline prompt text or file path passed via `--append-prompt-text` / `--append-prompt-file` (`kind: chat` defaults to `SIGNAL_CHAT_PREAMBLE`).
 - `restart_on_crash`: Optional boolean; defaults to `true` when `start: always` and `false` when `start: on_demand`.
 - `turn_timeout_seconds`: Optional per-turn RPC timeout in seconds (`float | null`; defaults to `chat_turn_timeout_seconds`, `300.0 s`).
 
@@ -257,20 +275,33 @@ Shared RPC Engine (`OmpRpcProcess`) & Supervisor Behavior:
 - **Hybrid RRF recall:** On `idle → waking`, `GatewayDatabase.hybrid_rrf_recall()` fuses `pgvector` HNSW cosine similarity (embedded via `:20082`) and `pgroonga` full-text search (escaping natural-language queries with `pgroonga_query_escape()`) across `principal_chat_summaries` and `principal_chat_turns` (alongside recent turns, optional quoted `principal_conversation_seeds.context_ref`, and pending approval context), automatically falling back to `pgroonga`-only scoring when embeddings are unavailable.
 - **In-flight steering, warm-session summary & crash recovery:** Extra messages or late attachments while busy react `👀` and send RPC `steer` immediately (`/queue` sends `follow_up`, `/abort` sends `abort`). On a 60-minute sliding idle timeout or `/close` (`/new`), `LifeOSChatController` requests a 5–8 bullet JSON `SUMMARY_PROMPT`, embeds and persists the summary to `principal_chat_summaries`, and closes `stdin` cleanly (`SessionEnd` → native LifeOS `USER/MEMORY`). On gateway startup, `reconcile_orphaned_sessions()` recovers any unsummarized orphaned sessions directly via `:21080/v1/chat/completions` (`router_base_url`).
 
+### Track 2 Unified Routing (`PrincipalPresenceState` & `PrincipalRoutingEngine`, Phase 5 M3)
+
+`PrincipalPresenceState` (`src/mypai/gateway/presence.py`) and `PrincipalRoutingEngine` (`src/mypai/gateway/routing.py`) unify presence-aware notifications, delegated policy review, `HIGH-RISK` CC, `PARKED` paused-TTL queuing, and deferred digests across `POST /v1/notify`, `POST /v1/approvals`, and `POST /v1/asks`:
+
+- **Presence & channel resolution (`PrincipalPresenceState`):** Compares `last_desktop_active_at` vs. `last_mobile_input_at`, desktop availability (`desktop_bridge_connected`, not locked/DND, `desktop_idle_ms < desktop_idle_afk_seconds * 1000`, default `300 s`), `presence.mobile_silent_hours`, and manual `/dnd` to select `desktop`, `signal`, `cc_both`, `deferred` (for normal notifications), or `parked` (for interactive approvals/asks).
+- **`HIGH-RISK` CC routing:** High-risk approvals (`risk="high"`) and `priority="high"` notifications bypass silent hours when `presence.high_risk_bypass_silent_hours: true` and carbon-copy both desktop and Signal (`cc_both`) when the desktop bridge is active (`on_approval_resolved()` closes pinned desktop notifications when resolved elsewhere).
+- **Delegated `approver:` controller (`peer-controller`) with 30s fail-safe SLA:** Non-high-risk approvals and `ask` requests from a session with `approver:` configured (or explicit `metadata.approver`) are reviewed by that controller (`peer-controller`, `approver: null`) under `routing.controller_sla_seconds` (`30.0 s`). `parse_controller_verdict()` accepts strict JSON (`approve | deny_adjust | deny_violation | escalate_principal | escalate_high_risk`) and fails safe to `escalate_principal` on timeout, malformed output, or missing fields. For `ask` requests, `approve` enforces a stricter rule/TELOS bar: both an explicit `cited_rule` and a concrete `answer` must be present, otherwise the request escalates to the principal.
+- **`PARKED` paused-TTL queue & `async_follow_up`:** When the principal is unreachable (silent hours or manual DND on non-high-risk requests, or `/park`), approvals and asks enter `status='parked'` with `expires_at = NULL` and `ttl_remaining_seconds` frozen (`004_routing_parked_deferred.sql`). `POST /v1/asks` returns `async_follow_up: true` (`202`) so headless callers (`PrincipalIoExtension.ts`) pause the branch cleanly instead of spin-waiting. Returning from AFK (`desktop_return_debounce_seconds: 5.0`), `/dnd off`, `/unpark`, or `POST /v1/unpark` resumes paused TTLs and sends a consolidated `Welcome back` return banner.
+- **Deferred notification digest:** Normal-priority notifications generated while the principal is silent/DND are persisted in `principal_deferred_notifications`, inspectable via `GET /v1/deferred`, and surfaced alongside unparked requests on return.
+
+### Minimal Read-Only Control Plane Web UI (`GET /ui` + `GET /v1/overview`)
+
+`src/mypai/gateway/ui.py` serves a zero-build-step, read-only control-plane dashboard at `http://127.0.0.1:22085/ui` (configured under `ui:` in `config/gateway.yml`: `enabled`, `pulse_url`, `syncthing_url`):
+
+- **Access model:** `GET /ui` renders self-contained HTML/JS embedding a fresh per-process `X-UI-Token` for `GET /ui/overview` polling (5s auto-refresh with pause/resume), while programmatic callers read the identical JSON snapshot via Bearer-authenticated `GET /v1/overview`.
+- **Surfaces:** Daemon health pills (`Gateway :22085`, `Router :21080`, `Dagu :22080`, `Pulse :31337`, `Syncthing :8384`), live `PrincipalPresenceState` & active routing target, unified `ps`-style agents & sessions table (gateway sessions + `daemon.sock` mesh peers + active Dagu runs), open/parked approvals/asks/polls, deferred notification digest & recent `principal_gateway_events`, and recent RPC turn telemetry (`ttft_ms`, duration, uncached/cached tokens, native MCP vs. bash calls, `advisor_yielded`).
+
 ### Ownership Boundaries (Phase 4 vs Phase 5)
 
-Phase 4 + Phase 5 Milestone 1 establish shared RPC plumbing (`src/mypai/rpc/`), explicit `gateway.sessions`, the 4-tier `PEERS_ROLE` split (`limited|normal|coordinator|admin`), authenticated `/v1/sessions` routing in `peers-mcp`, and `principal_gateway_events` separation, while keeping clear ownership boundaries for the remaining Phase 5 work:
+Phase 4 + Phase 5 M1–M3 establish shared RPC plumbing (`src/mypai/rpc/`), decoupled `config/gateway.yml` with generic named sessions (`principal-chat`, `peer-controller`), Track 2 presence/delegation/`PARKED` routing, read-only `/ui`, and Dagu scheduling, while keeping clear ownership boundaries:
 
 - **`principal-chat` stays in `mypai-principal-gateway`:** Interactive Signal chat is tightly coupled to Signal inbound routing, typing indicators, `principal_notify` turn attribution, and PostgreSQL hybrid RRF recall, so `LifeOSChatController` remains owned by the gateway.
-- **Remaining Phase 5 revisit for always-on non-chat daemons & config layout:**
-
-    - Move always-on non-chat daemons (such as `peer-controller`) from gateway-hosted `NamedSessionManager` supervision to dedicated `systemd` / `sandbox-ctl` sidecar units for native `journald` logging, cgroups, and restart backoff.
-    - Evaluate splitting gateway session config into a dedicated `gateway.yml` vs keeping it in `mypai.yml`.
+- **`config/gateway.yml` decoupled from `mypai.yml`:** Gateway runtime settings (`presence`, `routing`, `signal`, `syncthing`, `ui`, `sessions[]`) live in [`config/gateway.yml`](../config/gateway.yml) rather than embedded in `mypai.yml`.
 
 ---
 
 ## 6. Roadmap Goals (Phase 5)
 
-- **Syncthing Principal Drop-Folder Channel (Deferred from Phase 4):** Add a Linux `inotify` watcher (`ChannelAdapter` + `MediaPipeline` + `principal_inbound_dedup`) with a startup watermark, event coalescing/batching, and rate-limited summary notifications to prevent resync storms when a mobile device reconnects.
-- **Host Presence/AFK Routing & GNOME Notifications:** Enable `isolated_helper` (`mypai-helper.service` in `mypai.yml`) over its narrow Unix socket (`$XDG_RUNTIME_DIR/mypai-helper/helper.sock`, zero full host D-Bus exposure inside the sandbox) to report principal active/AFK/locked state (`idle_seconds`) and deliver opt-in GNOME desktop notifications (`org.freedesktop.Notifications`) when active at the desk vs. Signal when AFK.
-- **Service Split, `/status` Health & Delayed Secret Startup:** Extend `/status` with host presence and service-split health, finalize clean headless `agy` keyring handling (`mypai.service` `dbus: false`), and pair with `sandbox-ctl`'s ~1-minute post-login secret-service delay so KeePassXC unlocks cleanly before sidecars start.
+- **`M4` Desktop Bridge (`isolated_helper`):** Host-side `mypai-helper` exposing `$XDG_RUNTIME_DIR/mypai/desktop-bridge.sock` (idle/lock/DND sensing + opt-in GNOME desktop notifications `org.freedesktop.Notifications`) wired into `PrincipalPresenceState` and `DesktopBridgeClient`.
+- **`M5` Syncthing Drop-Folder Channel & Service Split:** Linux `inotify` watcher (`syncthing:` section in `config/gateway.yml`, storm coalescing), service-split rethink (moving always-on non-chat daemons to dedicated `systemd` / `sandbox-ctl` units), and ~1-minute post-login secret-service delay so KeePassXC unlocks before sidecars start.

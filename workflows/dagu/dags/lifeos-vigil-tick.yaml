@@ -1,0 +1,14 @@
+description: "LifeOS Vigil 5-minute check-in tick (migrated from Pulse workflows-dispatcher)"
+schedule: "*/5 * * * *"
+queue: local
+
+env:
+  - LIFEOS_NOTIFICATION_CHANNEL: headless
+
+steps:
+  - name: vigil_tick
+    description: "Run LifeOS Vigil headless tick"
+    timeout_sec: 120
+    run: |
+      set -euo pipefail
+      bun "${LIFEOS_DIR:-$HOME/.claude/LIFEOS}/VIGIL/Tick.ts"

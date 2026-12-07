@@ -1,0 +1,19 @@
+# Zero-fork omp --config overlay for gateway-managed `peer-controller` reviewer sessions.
+# Layered on top of ~/.omp/agent/lifeos-config.yml via:
+#   bin/lifeos --config-overlay ~/.omp/agent/peer-controller.yml
+#
+# Minimizes wake latency & token footprint for 30s fail-safe JSON verdict SLA.
+
+advisor:
+  enabled: false
+
+tools:
+  commands: false
+
+skills:
+  enabled: false
+  enableSkillCommands: false
+
+mcp:
+  allowedServers:
+    - "__none__"

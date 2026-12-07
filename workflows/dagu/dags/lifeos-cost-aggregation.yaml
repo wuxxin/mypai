@@ -1,0 +1,14 @@
+description: "LifeOS 15-minute session cost aggregation (migrated from Pulse)"
+schedule: "*/15 * * * *"
+queue: local
+
+env:
+  - LIFEOS_NOTIFICATION_CHANNEL: headless
+
+steps:
+  - name: cost_aggregation
+    description: "Aggregate session cost telemetry into OBSERVABILITY/session-costs.jsonl"
+    timeout_sec: 120
+    run: |
+      set -euo pipefail
+      bun run "${LIFEOS_DIR:-$HOME/.claude/LIFEOS}/PULSE/Performance/cost-aggregator.ts"

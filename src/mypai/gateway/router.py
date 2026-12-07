@@ -11,6 +11,8 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from mypai.gateway.presence import PrincipalPresenceState
+    from mypai.gateway.routing import PrincipalRoutingEngine
     from mypai.gateway.sessions import NamedSessionManager
 
 from mypai.gateway.approvals import (
@@ -21,7 +23,7 @@ from mypai.gateway.approvals import (
 )
 from mypai.gateway.backends import ChatController, ChatTurnInput, WorkflowTrigger
 from mypai.gateway.channels.base import ChannelAdapter, InboundAttachment, InboundEvent
-from mypai.gateway.config import GatewayConfig
+from mypai.gateway.config import GatewayConfig, parse_idle_duration
 from mypai.gateway.db import GatewayDatabase
 from mypai.gateway.media import MediaPipeline, StagedAttachment
 from mypai.gateway.polls import PollService
@@ -74,6 +76,8 @@ class InboundRouter:
         chat: ChatController,
         polls: PollService | None = None,
         sessions: NamedSessionManager | None = None,
+        presence: PrincipalPresenceState | None = None,
+        routing: PrincipalRoutingEngine | None = None,
     ) -> None:
         self._cfg = config
         self._db = db
@@ -84,6 +88,8 @@ class InboundRouter:
         self._chat = chat
         self._polls = polls
         self._sessions = sessions
+        self._presence = presence
+        self._routing = routing
 
         # 5s attachment-only grace state
         self._grace_task: asyncio.Task[None] | None = None
@@ -207,6 +213,9 @@ class InboundRouter:
 
     async def handle_event(self, event: InboundEvent) -> None:
         """Main entrypoint for all allowlisted, deduplicated inbound events."""
+        if self._presence is not None and event.channel == "signal":
+            self._presence.record_mobile_input()
+
         # Priority 1: Emoji reaction on pending approval sent_ts (0 ms)
         if event.event_kind == "reaction":
             await self._handle_reaction(event)
@@ -295,6 +304,8 @@ class InboundRouter:
                         note=note,
                     )
                     if resolved is not None:
+                        if self._routing is not None:
+                            await self._routing.on_approval_resolved(resolved)
                         outcome_msg = format_approval_outcome(
                             resolved, decision, dagu_base_url=self._cfg.dagu_base_url
                         )
@@ -363,6 +374,8 @@ class InboundRouter:
             resolved_by="signal:reaction",
         )
         if resolved is not None:
+            if self._routing is not None:
+                await self._routing.on_approval_resolved(resolved)
             outcome_msg = format_approval_outcome(
                 resolved, decision, dagu_base_url=self._cfg.dagu_base_url
             )
@@ -477,7 +490,7 @@ class InboundRouter:
             )
             return
 
-        if cmd in ("/workflow", "/run"):
+        if cmd in ("/workflow", "/workflows", "/run"):
             if not arg1 or arg1.lower() == "list":
                 reply = await self._workflows.list_workflows()
             else:
@@ -559,8 +572,130 @@ class InboundRouter:
             )
             return
 
+        if cmd in ("/dnd",):
+            if self._presence is None:
+                await self._channel.send_message(
+                    "⚠️ **Presence** is not configured on this gateway.", text_mode="styled"
+                )
+                return
+            arg = arg1.strip().lower()
+            if not arg or arg == "status":
+                snap = self._presence.snapshot()
+                state_lbl = "ON" if snap["manual_dnd"] else "OFF"
+                until_s = (
+                    f" until `{snap['manual_dnd_until']}`" if snap.get("manual_dnd_until") else ""
+                )
+                await self._channel.send_message(
+                    f"🌙 **DND** · `{state_lbl}`{until_s} · route → `{snap['interactive_target']}`",
+                    text_mode="styled",
+                )
+                return
+            if arg in ("off", "0", "false", "no"):
+                self._presence.set_manual_dnd(False)
+                await self._channel.send_message(
+                    "🔔 **DND disabled** · routing active.", text_mode="styled"
+                )
+                if self._routing is not None:
+                    await self._routing.unpark_all(trigger="signal:/dnd-off")
+                return
+            dur_s: float | None = None
+            if arg not in ("on", "1", "true", "yes"):
+                try:
+                    dur_s = parse_idle_duration(arg)
+                except ValueError:
+                    await self._channel.send_message(
+                        "⚠️ **Usage** · `/dnd [on|off|30m|2h|status]`", text_mode="styled"
+                    )
+                    return
+            snap = self._presence.set_manual_dnd(True, duration_seconds=dur_s)
+            suffix = f" for `{arg}`" if dur_s is not None else ""
+            await self._channel.send_message(
+                f"🌙 **DND enabled**{suffix} · non-high-risk alerts deferred/parked.",
+                text_mode="styled",
+            )
+            await self._log_system_event(
+                f"Principal ran `{text}` -> DND on ({snap.get('manual_dnd_until')})"
+            )
+            return
+
+        if cmd == "/park":
+            if self._routing is None:
+                await self._channel.send_message(
+                    "⚠️ **Parking** is not configured on this gateway.", text_mode="styled"
+                )
+                return
+            res = await self._routing.park_pending(reason="signal:/park")
+            await self._channel.send_message(
+                f"🅿️ **Parked** · {res['parked_approvals']} approval(s), {res['parked_polls']} ask/poll(s) (TTL paused).",
+                text_mode="styled",
+            )
+            return
+
+        if cmd == "/unpark":
+            if self._routing is None:
+                await self._channel.send_message(
+                    "⚠️ **Unparking** is not configured on this gateway.", text_mode="styled"
+                )
+                return
+            res = await self._routing.unpark_all(trigger="signal:/unpark")
+            if (
+                res["resumed_approvals"] == 0
+                and res["resumed_polls"] == 0
+                and res["deferred_notifications"] == 0
+            ):
+                await self._channel.send_message(
+                    "ℹ️ **Nothing parked** · 0 parked requests, 0 deferred notices.",
+                    text_mode="styled",
+                )
+            return
+
+        if cmd == "/approvals":
+            items = (
+                await self._approvals.list_open_approvals()
+                if hasattr(self._approvals, "list_open_approvals")
+                else await self._approvals.list_active_pending()
+            )
+            if not items:
+                await self._channel.send_message(
+                    "✅ **Approvals** · none pending or parked.", text_mode="styled"
+                )
+                return
+            lines = [f"📋 **Open Approvals** · {len(items)}"]
+            for ap in items[:10]:
+                st_tag = (
+                    "🅿️"
+                    if ap.get("status") == "parked"
+                    else ("🔴" if ap.get("risk") == "high" else "🟡")
+                )
+                lines.append(
+                    f"• {st_tag} `{format_approval_badge(ap)}` {ap['title']} ({ap.get('status')})"
+                )
+            await self._channel.send_message("\n".join(lines), text_mode="styled")
+            return
+
+        if cmd == "/ps":
+            mesh_peers = await self._read_live_mesh_peers()
+            active_wf = await self._workflows.active_runs()
+            lines = ["🧭 **Active Agents & Sessions**"]
+            if self._sessions is not None:
+                for s in self._sessions.status():
+                    lines.append(
+                        f"• `session:{s['name']}` ({s.get('kind', 'agent')}) · `{str(s.get('state', 'idle')).lower()}` · turns={s.get('turn_count', 0)}"
+                    )
+            for p in mesh_peers[:8]:
+                raw_st = p.get("state")
+                st: dict[str, Any] = raw_st if isinstance(raw_st, dict) else {}
+                lines.append(
+                    f"• `pid:{p.get('pid')}` · {st.get('title') or p.get('title') or 'omp'} (`{str(st.get('status', 'active')).lower()}`)"
+                )
+            for run in active_wf[:5]:
+                lines.append(f"• `dagu:{run['name']}/{run['dagRunId'][:8]}` · `{run['status']}`")
+            lines.append(f"*UI: http://{self._cfg.host}:{self._cfg.port}/ui*")
+            await self._channel.send_message("\n".join(lines), text_mode="styled")
+            return
+
         await self._channel.send_message(
-            f"⚠️ **Unknown command** `{cmd}` · try `/approve`, `/deny`, `/status`, `/workflow`, `/abort`, `/close`, `/new`, `/queue`.",
+            f"⚠️ **Unknown command** `{cmd}` · try `/ps`, `/approvals`, `/approve`, `/deny`, `/park`, `/unpark`, `/dnd`, `/status`, `/workflows`, `/abort`, `/close`, `/new`, `/queue`.",
             text_mode="styled",
         )
 
@@ -599,6 +734,8 @@ class InboundRouter:
             resolved_by="signal:bare",
         )
         if resolved is not None:
+            if self._routing is not None:
+                await self._routing.on_approval_resolved(resolved)
             outcome_msg = format_approval_outcome(
                 resolved, decision, dagu_base_url=self._cfg.dagu_base_url
             )

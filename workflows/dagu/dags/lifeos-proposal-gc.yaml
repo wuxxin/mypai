@@ -1,0 +1,14 @@
+description: "Nightly LifeOS proposal garbage collection (migrated from Pulse)"
+schedule: "45 3 * * *"
+queue: local
+
+env:
+  - LIFEOS_NOTIFICATION_CHANNEL: headless
+
+steps:
+  - name: proposal_gc
+    description: "Run fail-silent LifeOS ProposalGC --auto"
+    timeout_sec: 300
+    run: |
+      set -euo pipefail
+      bun run "${LIFEOS_DIR:-$HOME/.claude/LIFEOS}/TOOLS/ProposalGC.ts" --auto

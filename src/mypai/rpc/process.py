@@ -70,6 +70,9 @@ class OmpRpcTransport:
         self._stdout_task: asyncio.Task[None] | None = None
         self._stderr_task: asyncio.Task[None] | None = None
         self._ready_event = asyncio.Event()
+        self._cmd_update_event = asyncio.Event()
+        self._last_cmd_update_ts: float = 0.0
+        self._cmd_update_count: int = 0
         self._closing_expected = False
         self.last_error: str | None = None
         self.recent_stderr: deque[str] = deque(maxlen=30)
@@ -101,6 +104,9 @@ class OmpRpcTransport:
         """Spawn the subprocess and launch async stdout NDJSON reader & stderr drainer."""
         self._closing_expected = False
         self._ready_event.clear()
+        self._cmd_update_event.clear()
+        self._last_cmd_update_ts = 0.0
+        self._cmd_update_count = 0
         self.last_error = None
         self.recent_stderr.clear()
 
@@ -137,6 +143,45 @@ class OmpRpcTransport:
         except TimeoutError:
             return False
 
+    async def wait_mcp_settle(
+        self,
+        *,
+        max_wait: float = 2.5,
+        quiet_window: float = 0.45,
+    ) -> None:
+        """Wait briefly after `ready` for async MCP server connections to settle before Turn 1.
+
+        In omp --mode=rpc, each MCP server emits `available_commands_update` as it connects.
+        Waiting until updates go quiet avoids sending Turn 1 before MCP schemas are registered
+        (which otherwise triggers tool misses and busts the prompt KV cache mid-turn).
+        """
+        if not self.is_running:
+            return
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max_wait
+        # Wait briefly for the first available_commands_update if it hasn't arrived yet
+        if self._cmd_update_count == 0:
+            self._cmd_update_event.clear()
+            try:
+                await asyncio.wait_for(self._cmd_update_event.wait(), timeout=min(0.8, max_wait))
+            except TimeoutError:
+                return
+        while self.is_running:
+            now = loop.time()
+            remaining = deadline - now
+            if remaining <= 0:
+                return
+            since_last = now - self._last_cmd_update_ts
+            if since_last >= quiet_window:
+                return
+            wait_for = min(remaining, quiet_window - since_last)
+            self._cmd_update_event.clear()
+            try:
+                await asyncio.wait_for(self._cmd_update_event.wait(), timeout=wait_for)
+            except TimeoutError:
+                if loop.time() - self._last_cmd_update_ts >= quiet_window:
+                    return
+
     async def send_json(self, payload: dict[str, Any]) -> None:
         """Write one NDJSON frame to child stdin and drain."""
         if self._proc is None or self._proc.stdin is None or self._proc.returncode is not None:
@@ -163,6 +208,10 @@ class OmpRpcTransport:
                 if isinstance(frame, dict):
                     if frame.get("type") == "ready":
                         self._ready_event.set()
+                    elif frame.get("type") == "available_commands_update":
+                        self._last_cmd_update_ts = asyncio.get_running_loop().time()
+                        self._cmd_update_count += 1
+                        self._cmd_update_event.set()
                     if self._on_frame is not None:
                         self._on_frame(frame)
         except asyncio.CancelledError:
@@ -313,6 +362,8 @@ class OmpRpcProcess:
         self.session_id: str | None = None
         self.started_at: datetime | None = None
         self.last_activity_at: datetime | None = None
+        self.recent_turns: deque[dict[str, Any]] = deque(maxlen=20)
+        self._active_turn: dict[str, Any] | None = None
 
         self._transport = OmpRpcTransport(
             name=spec.name,
@@ -356,11 +407,24 @@ class OmpRpcProcess:
         ]
         if self.spec.quiet:
             cmd.append("--quiet")
+        if self.spec.config_overlay is not None:
+            cmd.extend(["--config-overlay", str(self.spec.config_overlay)])
+        if self.spec.skip_default_lifeos_prompt:
+            cmd.append("--no-lifeos-prompt")
         cmd.extend(["--peers-role", self.spec.peers_role])
-        preamble = self.spec.resolved_preamble(self._default_preamble)
-        if preamble:
-            cmd.extend(["--append-prompt-text", preamble])
+        if (
+            self.spec.preamble is None
+            and self.spec.preamble_file is not None
+            and self.spec.preamble_file.is_file()
+        ):
+            cmd.extend(["--append-prompt-file", str(self.spec.preamble_file)])
+        else:
+            preamble = self.spec.resolved_preamble(self._default_preamble)
+            if preamble:
+                cmd.extend(["--append-prompt-text", preamble])
         cmd.extend(["--no-title", "--no-judge", "--no-spotlight"])
+        if self.spec.tools:
+            cmd.append(f"--tools={self.spec.tools}")
         if self.spec.extra_args:
             cmd.extend(self.spec.extra_args)
         return cmd
@@ -385,6 +449,7 @@ class OmpRpcProcess:
             "start": self.spec.start,
             "unload_on_idle": self.spec.unload_on_idle,
             "peers_role": self.spec.peers_role,
+            "approver": self.spec.approver,
             "restart_on_crash": self.spec.should_restart_on_crash,
             "restart_count": self.restart_count,
             "state": self.state,
@@ -402,7 +467,104 @@ class OmpRpcProcess:
             "phase": "phase5-rpc",
         }
 
+    def begin_turn_telemetry(self, *, req_id: str | None = None) -> None:
+        """Start collecting per-turn latency, token, and tool metrics for the next RPC prompt."""
+        now = datetime.now(timezone.utc)
+        self._active_turn = {
+            "session": self.spec.name,
+            "session_id": self.session_id,
+            "started_at": iso_utc(now),
+            "_start_ts": now.timestamp(),
+            "_saw_activity": False,
+            "_req_id": req_id,
+            "ttft_ms": None,
+            "duration_ms": None,
+            "input_tokens": 0,
+            "cached_tokens": 0,
+            "uncached_tokens": 0,
+            "output_tokens": 0,
+            "tool_calls": 0,
+            "native_mcp_calls": 0,
+            "bash_calls": 0,
+            "advisor_yielded": 0,
+            "status": "running",
+        }
+
+    def _finish_turn_telemetry(self, status: str) -> None:
+        turn = self._active_turn
+        if turn is None:
+            return
+        now_ts = datetime.now(timezone.utc).timestamp()
+        start_ts = float(turn.pop("_start_ts", now_ts))
+        turn.pop("_saw_activity", None)
+        turn.pop("_req_id", None)
+        turn["duration_ms"] = int(round(max(0.0, (now_ts - start_ts) * 1000.0)))
+        turn["status"] = status.lower()
+        self.recent_turns.append(turn)
+        self._active_turn = None
+
+    def _record_frame_telemetry(self, frame: dict[str, Any]) -> None:
+        turn = self._active_turn
+        if turn is None:
+            return
+        ftype = frame.get("type")
+        if ftype in (
+            "agent_start",
+            "message_start",
+            "message_update",
+            "tool_execution_start",
+            "message_end",
+        ):
+            turn["_saw_activity"] = True
+        if ftype in ("message_update", "tool_execution_start") and turn["ttft_ms"] is None:
+            now_ts = datetime.now(timezone.utc).timestamp()
+            turn["ttft_ms"] = int(round(max(0.0, (now_ts - float(turn["_start_ts"])) * 1000.0)))
+        if ftype == "tool_execution_start":
+            tool_name = str(frame.get("toolName") or "")
+            turn["tool_calls"] += 1
+            if tool_name == "bash":
+                turn["bash_calls"] += 1
+            elif tool_name.startswith("mcp_") or tool_name.startswith(
+                ("principal_", "peers_", "dagu_", "local_")
+            ):
+                turn["native_mcp_calls"] += 1
+        elif ftype == "advisor_yielded":
+            turn["advisor_yielded"] += 1
+        elif ftype == "message_end":
+            msg = frame.get("message")
+            if isinstance(msg, dict) and msg.get("role") == "assistant":
+                usage = msg.get("usage")
+                if isinstance(usage, dict):
+                    inp = int(usage.get("input") or usage.get("inputTokens") or 0)
+                    cache_read = int(usage.get("cacheRead") or usage.get("cachedInputTokens") or 0)
+                    cache_write = int(usage.get("cacheWrite") or 0)
+                    out = int(usage.get("output") or usage.get("outputTokens") or 0)
+                    turn["input_tokens"] += inp + cache_read + cache_write
+                    turn["cached_tokens"] += cache_read
+                    turn["uncached_tokens"] += inp + cache_write
+                    turn["output_tokens"] += out
+        elif ftype == "prompt_result":
+            expected_id = turn.get("_req_id")
+            frame_id = frame.get("id")
+            if expected_id and frame_id and frame_id != expected_id:
+                return
+            self._finish_turn_telemetry(str(frame.get("status") or "completed"))
+        elif (
+            ftype == "agent_end"
+            and frame.get("isTerminal") is not False
+            and turn.get("_saw_activity")
+        ):
+            self._finish_turn_telemetry("completed")
+
+    def telemetry_snapshot(self, *, limit: int = 20) -> list[dict[str, Any]]:
+        items = list(self.recent_turns)[-limit:]
+        if self._active_turn is not None:
+            active = {k: v for k, v in self._active_turn.items() if not k.startswith("_")}
+            items.append(active)
+        return items
+
     def _handle_frame(self, frame: dict[str, Any]) -> None:
+        self._record_frame_telemetry(frame)
         if self._on_frame is not None:
             self._on_frame(frame)
 
@@ -449,6 +611,11 @@ class OmpRpcProcess:
             env["OMP_VOICE"] = "0"
         env["PEERS_ROLE"] = self.spec.peers_role
         env["MYPAI_PRINCIPAL_SOURCE"] = self.spec.name
+        env["MYPAI_PRINCIPAL_MODE"] = "headless"
+        if self.spec.approver:
+            env["MYPAI_SESSION_APPROVER"] = self.spec.approver
+        else:
+            env.pop("MYPAI_SESSION_APPROVER", None)
         env["LIFEOS_CWD"] = str(self.spec.cwd)
         env["LIFEOS_NOTIFICATION_CHANNEL"] = "headless"
 
@@ -462,7 +629,9 @@ class OmpRpcProcess:
             self.turn_count = 0
 
             # Wait briefly for omp's startup `ready` frame (mock processes may omit it)
-            await self._transport.wait_ready(timeout=2.0)
+            if await self._transport.wait_ready(timeout=2.0) and self._cmd_override is None:
+                # Allow async MCP server connections to settle before dispatching Turn 1
+                await self._transport.wait_mcp_settle(max_wait=2.5, quiet_window=0.45)
 
             if proc.returncode is not None or self._transport.proc is not proc:
                 raise RuntimeError(

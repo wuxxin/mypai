@@ -18,13 +18,15 @@ from mypai.gateway.channels.signal import SignalChannel
 from mypai.gateway.config import (
     GatewayConfig,
     NamedSessionConfig,
-    load_named_sessions,
+    load_gateway_file,
     resolve_config_file,
 )
 from mypai.gateway.db import GatewayDatabase
 from mypai.gateway.media import MediaPipeline
 from mypai.gateway.polls import PollService
+from mypai.gateway.presence import PrincipalPresenceState
 from mypai.gateway.router import InboundRouter
+from mypai.gateway.routing import PrincipalRoutingEngine
 from mypai.gateway.sessions import NamedSessionManager
 from mypai.gateway.workflow import DaguWorkflowTrigger
 
@@ -38,9 +40,18 @@ def build_app(
 ) -> Starlette:
     """Assemble the complete gateway ASGI application with managed lifespan."""
     cfg = config or GatewayConfig()
+    if sessions is not None:
+        session_specs = list(sessions)
+    else:
+        resolved_cfg = resolve_config_file(cfg.config_file)
+        file_cfg = load_gateway_file(resolved_cfg)
+        cfg.apply_file_config(file_cfg)
+        session_specs = file_cfg.sessions
+
     db = GatewayDatabase(cfg.postgres_dsn)
     media = MediaPipeline(cfg, db)
     workflows = DaguWorkflowTrigger(cfg)
+    presence = PrincipalPresenceState(cfg.presence)
 
     router_holder: list[InboundRouter] = []
 
@@ -49,15 +60,23 @@ def build_app(
             await router_holder[0].handle_event(event)
 
     channel = SignalChannel(cfg, db, _dispatch_event)
-    if sessions is not None:
-        session_specs = list(sessions)
-    else:
-        resolved_cfg = resolve_config_file(cfg.config_file)
-        session_specs = load_named_sessions(resolved_cfg)
     session_mgr = NamedSessionManager(cfg, db, channel, session_specs)
     chat = session_mgr.primary_chat
     approvals = ApprovalService(cfg, db, channel, workflows=workflows)
     polls = PollService(cfg, db, channel)
+    routing = PrincipalRoutingEngine(
+        cfg,
+        db,
+        channel,
+        approvals,
+        polls,
+        presence,
+        sessions=session_mgr,
+    )
+    setter = getattr(chat, "set_deferred_consumer", None)
+    if callable(setter):
+        setter(routing.consume_deferred_digest)
+
     router = InboundRouter(
         cfg,
         db,
@@ -68,6 +87,8 @@ def build_app(
         chat,
         polls=polls,
         sessions=session_mgr,
+        presence=presence,
+        routing=routing,
     )
     router_holder.append(router)
 
@@ -95,6 +116,7 @@ def build_app(
             log.info("Stopping mypai-principal-gateway")
             for name, fn in (
                 ("router", router.stop),
+                ("presence", presence.stop),
                 ("sessions", session_mgr.stop),
                 ("polls", polls.stop),
                 ("approvals", approvals.stop),
@@ -116,6 +138,9 @@ def build_app(
         polls=polls,
         chat=chat,
         sessions=session_mgr,
+        presence=presence,
+        routing=routing,
+        workflows=workflows,
         lifespan=lifespan,
     )
 
@@ -127,7 +152,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--config",
         default=None,
-        help="Path to mypai.yml (default: ~/.config/mypai/mypai.yml or repo mypai.yml).",
+        help="Path to gateway.yml (default: ~/.config/mypai/gateway.yml or repo config/gateway.yml).",
     )
     parser.add_argument("--log-level", default="info")
     args = parser.parse_args(argv)

@@ -16,6 +16,8 @@ session_id=""
 quiet_voice=0
 peers_role=""
 target_cwd=""
+skip_lifeos_prompt=0
+config_overlays=()
 extra_prompt_files=()
 extra_prompt_texts=()
 passthrough_args=()
@@ -24,6 +26,18 @@ while (($# > 0)); do
     case "$1" in
     --rpc)
         rpc_mode=1
+        shift
+        ;;
+    --no-lifeos-prompt)
+        skip_lifeos_prompt=1
+        shift
+        ;;
+    --config-overlay)
+        config_overlays+=("${2:?--config-overlay requires a path}")
+        shift 2
+        ;;
+    --config-overlay=*)
+        config_overlays+=("${1#*=}")
         shift
         ;;
     --cwd)
@@ -123,6 +137,13 @@ if [[ -n "$peers_role" ]]; then
 fi
 
 omp_args=(--cwd "$target_cwd" --config "$lifeos_config")
+for overlay_cfg in "${config_overlays[@]}"; do
+    if [[ ! -f "$overlay_cfg" ]]; then
+        echo "Error: Config overlay not found: $overlay_cfg" >&2
+        exit 1
+    fi
+    omp_args+=(--config "$overlay_cfg")
+done
 if ((rpc_mode)); then
     omp_args+=(--mode=rpc)
 fi
@@ -136,10 +157,13 @@ fi
 # Tool contract append (omp/agent/LIFEOS_OMP_APPEND_SYSTEM.md, deployed under the same name).
 # Concatenated in-shell via process substitution: omp reads the /dev/fd path as a file,
 # so no named temp file is left behind.
-prompt_sources=("$prompt_file")
-omp_append="${LIFEOS_OMP_APPEND_SYSTEM:-$HOME/.omp/agent/LIFEOS_OMP_APPEND_SYSTEM.md}"
-if [[ -f "$omp_append" ]]; then
-    prompt_sources+=("$omp_append")
+prompt_sources=()
+if ((skip_lifeos_prompt == 0)); then
+    prompt_sources+=("$prompt_file")
+    omp_append="${LIFEOS_OMP_APPEND_SYSTEM:-$HOME/.omp/agent/LIFEOS_OMP_APPEND_SYSTEM.md}"
+    if [[ -f "$omp_append" ]]; then
+        prompt_sources+=("$omp_append")
+    fi
 fi
 for extra_file in "${extra_prompt_files[@]}"; do
     if [[ ! -f "$extra_file" ]]; then
@@ -150,10 +174,15 @@ for extra_file in "${extra_prompt_files[@]}"; do
 done
 
 build_prompt_stream() {
-    cat "${prompt_sources[@]}"
+    if ((${#prompt_sources[@]} > 0)); then
+        cat "${prompt_sources[@]}"
+    fi
     for extra_text in "${extra_prompt_texts[@]}"; do
         printf '\n\n%s\n' "$extra_text"
     done
 }
 
-exec omp "${omp_args[@]}" --append-system-prompt <(build_prompt_stream) "${passthrough_args[@]}"
+if ((${#prompt_sources[@]} > 0 || ${#extra_prompt_texts[@]} > 0)); then
+    exec omp "${omp_args[@]}" --append-system-prompt <(build_prompt_stream) "${passthrough_args[@]}"
+fi
+exec omp "${omp_args[@]}" "${passthrough_args[@]}"

@@ -1,0 +1,23 @@
+description: "Nightly LifeOS memory consolidation (SessionHarvester + LearningPatternSynthesis)"
+schedule: "0 3 * * *"
+queue: local
+
+env:
+  - LIFEOS_NOTIFICATION_CHANNEL: headless
+
+steps:
+  - name: harvest_sessions
+    description: "Harvest recent sessions into LifeOS memory"
+    timeout_sec: 300
+    run: |
+      set -euo pipefail
+      bun run "${LIFEOS_DIR:-$HOME/.claude/LIFEOS}/TOOLS/SessionHarvester.ts" --recent 20
+
+  - name: synthesize_learning_patterns
+    depends:
+      - harvest_sessions
+    description: "Synthesize weekly learning patterns"
+    timeout_sec: 300
+    run: |
+      set -euo pipefail
+      bun run "${LIFEOS_DIR:-$HOME/.claude/LIFEOS}/TOOLS/LearningPatternSynthesis.ts" --week

@@ -25,7 +25,7 @@ CALLBACK_BACKOFFS = (1.0, 3.0, 9.0)
 
 def _row_to_dict(row: Any) -> dict[str, Any]:
     out = dict(row)
-    for key in ("created_at", "expires_at", "resolved_at"):
+    for key in ("created_at", "expires_at", "resolved_at", "parked_at"):
         val = out.get(key)
         if isinstance(val, datetime):
             out[key] = iso_utc(val)
@@ -173,8 +173,13 @@ class ApprovalService:
         action_hash: str | None = None,
         idempotency_key: str | None = None,
         metadata: dict[str, Any] | None = None,
+        deliver: bool = True,
+        parked: bool = False,
+        routing_target: str | None = None,
+        delegated_to: str | None = None,
+        delegation_verdict: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Insert a pending approval and notify the principal via the active channel."""
+        """Insert an approval (pending or parked) and optionally notify the active channel."""
         if idempotency_key:
             existing = await self._db.pool.fetchrow(
                 "SELECT * FROM principal_approvals WHERE idempotency_key = $1",
@@ -187,15 +192,52 @@ class ApprovalService:
         seq_val = await self._db.pool.fetchval("SELECT nextval('principal_approval_seq')")
         approval_id = f"AP-{int(seq_val):02d}"
 
+        if parked:
+            row = await self._db.pool.fetchrow(
+                """
+                INSERT INTO principal_approvals (
+                    id, idempotency_key, channel, source, risk, title, summary,
+                    action_hash, mode, callback_url, metadata, status,
+                    ttl_remaining_seconds, parked_at, expires_at,
+                    routing_target, delegated_to, delegation_verdict
+                )
+                VALUES (
+                    $1, $2, $3, $4, $5, $6, $7,
+                    $8, $9, $10, $11, 'parked',
+                    $12, now(), NULL,
+                    $13, $14, $15
+                )
+                RETURNING *
+                """,
+                approval_id,
+                idempotency_key,
+                "parked",
+                source,
+                risk,
+                title,
+                summary,
+                action_hash,
+                mode,
+                callback_url,
+                metadata or {},
+                float(ttl),
+                routing_target or "parked",
+                delegated_to,
+                delegation_verdict,
+            )
+            return _row_to_dict(row)
+
         row = await self._db.pool.fetchrow(
             """
             INSERT INTO principal_approvals (
                 id, idempotency_key, channel, source, risk, title, summary,
-                action_hash, mode, callback_url, metadata, expires_at
+                action_hash, mode, callback_url, metadata, expires_at,
+                routing_target, delegated_to, delegation_verdict
             )
             VALUES (
                 $1, $2, $3, $4, $5, $6, $7,
-                $8, $9, $10, $11, now() + make_interval(secs => $12)
+                $8, $9, $10, $11, now() + make_interval(secs => $12),
+                $13, $14, $15
             )
             RETURNING *
             """,
@@ -211,9 +253,20 @@ class ApprovalService:
             callback_url,
             metadata or {},
             float(ttl),
+            routing_target or self._channel.name,
+            delegated_to,
+            delegation_verdict,
         )
         approval = _row_to_dict(row)
 
+        if deliver:
+            await self.deliver_to_channel(approval)
+
+        return approval
+
+    async def deliver_to_channel(self, approval: dict[str, Any]) -> None:
+        """Push an approval prompt to the configured Signal/channel adapter and record sent_ts."""
+        approval_id = str(approval["id"])
         try:
             send_res = await self._channel.send_message(
                 format_approval_message(approval, dagu_base_url=self._cfg.dagu_base_url),
@@ -230,7 +283,65 @@ class ApprovalService:
         except Exception:
             log.warning("Failed to push approval %s to channel", approval_id, exc_info=True)
 
-        return approval
+    async def set_desktop_notification_id(self, approval_id: str, notification_id: int) -> None:
+        await self._db.pool.execute(
+            "UPDATE principal_approvals SET desktop_notification_id = $2 WHERE id = $1",
+            approval_id,
+            int(notification_id),
+        )
+
+    async def park_pending(self, *, reason: str = "manual") -> list[dict[str, Any]]:
+        """Transition all active pending approvals into 'parked' with paused remaining TTL."""
+        rows = await self._db.pool.fetch(
+            """
+            UPDATE principal_approvals
+            SET status = 'parked',
+                ttl_remaining_seconds = GREATEST(
+                    30.0,
+                    EXTRACT(EPOCH FROM (expires_at - now()))
+                ),
+                parked_at = now(),
+                expires_at = NULL,
+                routing_target = 'parked',
+                note = COALESCE(note, $1)
+            WHERE status = 'pending' AND expires_at > now()
+            RETURNING *
+            """,
+            f"parked:{reason}",
+        )
+        return [_row_to_dict(r) for r in rows]
+
+    async def unpark_all(self) -> list[dict[str, Any]]:
+        """Resume all parked approvals with fresh expires_at derived from ttl_remaining_seconds."""
+        default_ttl = float(self._cfg.approval_default_ttl_seconds)
+        rows = await self._db.pool.fetch(
+            """
+            UPDATE principal_approvals
+            SET status = 'pending',
+                expires_at = now() + make_interval(
+                    secs => GREATEST(30.0, COALESCE(ttl_remaining_seconds, $1))
+                ),
+                parked_at = NULL,
+                routing_target = $2
+            WHERE status = 'parked'
+            RETURNING *
+            """,
+            default_ttl,
+            self._channel.name,
+        )
+        return [_row_to_dict(r) for r in rows]
+
+    async def list_open_approvals(self) -> list[dict[str, Any]]:
+        """Return both active pending and parked approvals for /v1/overview and /approvals."""
+        rows = await self._db.pool.fetch(
+            """
+            SELECT * FROM principal_approvals
+            WHERE (status = 'pending' AND expires_at > now())
+               OR status = 'parked'
+            ORDER BY created_at ASC
+            """
+        )
+        return [_row_to_dict(r) for r in rows]
 
     async def get_approval(self, approval_id: str) -> dict[str, Any] | None:
         row = await self._db.pool.fetchrow(
@@ -300,8 +411,10 @@ class ApprovalService:
                 resolved_by = $4,
                 resolved_at = now()
             WHERE id = $1
-              AND status = 'pending'
-              AND expires_at > now()
+              AND (
+                  (status = 'pending' AND expires_at > now())
+                  OR status = 'parked'
+              )
             RETURNING *
             """,
             approval_id,

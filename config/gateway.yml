@@ -1,0 +1,83 @@
+# Canonical runtime configuration for mypai-principal-gateway (:22085).
+# Deployed to ~/.config/mypai/gateway.yml by mypai.yml install hooks.
+# Passed via: mypai-principal-gateway --config ~/.config/mypai/gateway.yml
+
+schema_version: 1
+
+presence:
+  desktop_idle_afk_seconds: 300
+  desktop_return_debounce_seconds: 5.0
+  desktop_bridge_socket: $XDG_RUNTIME_DIR/mypai/desktop-bridge.sock
+  mobile_silent_hours:
+    enabled: false
+    timezone: Europe/Berlin
+    start: "23:00"
+    end: "07:30"
+  high_risk_bypass_silent_hours: true
+
+routing:
+  controller_sla_seconds: 30.0
+  default_approval_ttl_seconds: 300
+  deferred_digest_max_items: 25
+  parked_return_banner: true
+
+signal:
+  poll_cleanup: terminate
+
+syncthing:
+  enabled: false
+  inbox_dir: ~/device/inbox
+  debounce_seconds: 4.0
+  storm_threshold_files: 5
+
+ui:
+  enabled: true
+  pulse_url: http://127.0.0.1:31337
+  syncthing_url: http://127.0.0.1:8384
+
+# Generic gateway-managed named RPC sessions.
+# start:          on_demand | always
+# unload_on_idle: never (or null / 0) | duration in seconds (e.g. 3600, "60m", "1h")
+# approver:       null (principal handles directly) | name of another enabled session whose approver is null
+sessions:
+  - name: principal-chat
+    kind: chat
+    enabled: true
+    start: on_demand
+    unload_on_idle: 3600
+    bin: lifeos
+    config_overlay: ~/.omp/agent/principal-chat.yml
+    preamble_file: ~/.omp/agent/prompts/principal-chat.md
+    skip_default_lifeos_prompt: true
+    tools: read,grep,glob,edit,write,bash,web_search
+    extra_args:
+      - "--no-lsp"
+      - "--no-skills"
+    cwd: $LIFEOS_CWD
+    peers_role: coordinator
+    approver: null
+    quiet: true
+    restart_on_crash: false
+
+  - name: peer-controller
+    kind: agent
+    enabled: true
+    start: on_demand
+    unload_on_idle: 1800
+    bin: lifeos
+    config_overlay: ~/.omp/agent/peer-controller.yml
+    preamble_file: ~/.omp/agent/prompts/peer-controller.md
+    skip_default_lifeos_prompt: true
+    tools: read,grep,glob
+    extra_args:
+      - "--no-tools"
+      - "--no-lsp"
+      - "--no-skills"
+      - "--no-context-files"
+      - "--no-rules"
+    cwd: $LIFEOS_CWD
+    peers_role: normal
+    approver: null
+    quiet: true
+    restart_on_crash: false
+    turn_timeout_seconds: 30

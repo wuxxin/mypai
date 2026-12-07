@@ -1,8 +1,10 @@
-"""Starlette HTTP API for mypai-principal-gateway (127.0.0.1:22085)."""
+"""Starlette HTTP API and read-only Control Plane Web UI for mypai-principal-gateway (127.0.0.1:22085)."""
 
 from __future__ import annotations
 
 import hmac
+import secrets
+from datetime import datetime, timezone
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, ValidationError
@@ -10,11 +12,11 @@ from starlette.applications import Starlette
 from starlette.middleware import Middleware
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
-from starlette.responses import JSONResponse, Response
+from starlette.responses import HTMLResponse, JSONResponse, Response
 from starlette.routing import Route
 
 from mypai.gateway.approvals import ApprovalService
-from mypai.gateway.backends import ChatController
+from mypai.gateway.backends import ChatController, WorkflowTrigger
 from mypai.gateway.channels.base import ChannelAdapter
 from mypai.gateway.config import GatewayConfig
 from mypai.gateway.db import GatewayDatabase
@@ -24,7 +26,10 @@ from mypai.gateway.formatting import (
     format_structured_card,
 )
 from mypai.gateway.polls import PollService
+from mypai.gateway.presence import PrincipalPresenceState
+from mypai.gateway.routing import PrincipalRoutingEngine
 from mypai.gateway.sessions import NamedSessionManager, SessionDisabledError
+from mypai.gateway.ui import build_overview, render_control_plane_html
 
 
 class NotifyRequest(BaseModel):
@@ -40,6 +45,7 @@ class NotifyRequest(BaseModel):
     attachments: list[str] = Field(default_factory=list)
     idempotency_key: str | None = None
     source: str = "api"
+    priority: Literal["normal", "high"] = "normal"
 
 
 class PollCreateRequest(BaseModel):
@@ -47,6 +53,19 @@ class PollCreateRequest(BaseModel):
     question: str = Field(min_length=1)
     options: list[str] = Field(min_length=2)
     allow_multiple: bool = False
+    default_option: str | None = None
+    mode: Literal["wait", "async"] = "wait"
+    ttl_seconds: int | None = Field(default=None, ge=5, le=86400)
+    idempotency_key: str | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class AskCreateRequest(BaseModel):
+    source: str = "api"
+    question: str = Field(min_length=1)
+    options: list[str] = Field(default_factory=list)
+    allow_multiple: bool = False
+    free_text: bool = False
     default_option: str | None = None
     mode: Literal["wait", "async"] = "wait"
     ttl_seconds: int | None = Field(default=None, ge=5, le=86400)
@@ -95,16 +114,36 @@ class SessionSendRequest(BaseModel):
     timeout_s: int = Field(default=120, ge=5, le=1800)
 
 
-class BearerAuthMiddleware(BaseHTTPMiddleware):
-    """Require Authorization: Bearer <token> on all routes except /health."""
+class DesktopPresenceUpdateRequest(BaseModel):
+    active: bool
+    idle_ms: int = Field(default=0, ge=0)
+    locked: bool = False
+    dnd: bool = False
+    connected: bool = True
 
-    def __init__(self, app: Any, *, token: str) -> None:
+
+class ManualDndRequest(BaseModel):
+    enabled: bool
+    duration_seconds: float | None = Field(default=None, ge=1.0, le=86400.0)
+
+
+class BearerAuthMiddleware(BaseHTTPMiddleware):
+    """Require Authorization: Bearer <token> on all /v1/* routes; /health and read-only /ui use dedicated guards."""
+
+    def __init__(self, app: Any, *, token: str, ui_token: str) -> None:
         super().__init__(app)
         self._token = token
+        self._ui_token = ui_token
 
     async def dispatch(self, request: Request, call_next: Any) -> Response:
-        if request.url.path == "/health":
+        path = request.url.path
+        if path in ("/health", "/ui"):
             return await call_next(request)
+        if path == "/ui/overview":
+            supplied_ui = request.headers.get("x-ui-token", "").strip()
+            if supplied_ui and hmac.compare_digest(supplied_ui, self._ui_token):
+                return await call_next(request)
+            return JSONResponse({"error": "Invalid UI token"}, status_code=403)
         if not self._token:
             return JSONResponse(
                 {"error": "Gateway bearer token is not configured (fail closed)"},
@@ -129,9 +168,15 @@ def create_http_app(
     chat: ChatController,
     polls: PollService | None = None,
     sessions: NamedSessionManager | None = None,
+    presence: PrincipalPresenceState | None = None,
+    routing: PrincipalRoutingEngine | None = None,
+    workflows: WorkflowTrigger | None = None,
+    probe_external_overview: bool = True,
     lifespan: Any = None,
 ) -> Starlette:
     """Build the Starlette ASGI app wired to gateway components."""
+    started_at = datetime.now(timezone.utc)
+    ui_token = secrets.token_urlsafe(24)
 
     async def health(_request: Request) -> JSONResponse:
         db_ok = await db.ping()
@@ -146,6 +191,36 @@ def create_http_app(
             },
             status_code=200 if db_ok else 503,
         )
+
+    async def ui_page(_request: Request) -> Response:
+        if not config.ui.enabled:
+            return JSONResponse({"error": "Control-plane UI is disabled"}, status_code=404)
+        return HTMLResponse(render_control_plane_html(ui_token))
+
+    async def _overview_response() -> JSONResponse:
+        payload = await build_overview(
+            config=config,
+            db=db,
+            channel=channel,
+            approvals=approvals,
+            polls=polls,
+            chat=chat,
+            sessions=sessions,
+            presence=presence,
+            routing=routing,
+            workflows=workflows,
+            started_at=started_at,
+            probe_external=probe_external_overview,
+        )
+        return JSONResponse(payload)
+
+    async def ui_overview(_request: Request) -> JSONResponse:
+        if not config.ui.enabled:
+            return JSONResponse({"error": "Control-plane UI is disabled"}, status_code=404)
+        return await _overview_response()
+
+    async def api_overview(_request: Request) -> JSONResponse:
+        return await _overview_response()
 
     async def notify(request: Request) -> JSONResponse:
         try:
@@ -196,13 +271,41 @@ def create_http_app(
                 text_mode = "normal"
 
         idem = body.idempotency_key or request.headers.get("idempotency-key")
+        attributed = chat.is_busy and chat.note_outbound_reply(rendered, source=body.source)
+
+        if routing is not None:
+            out = await routing.route_notification(
+                rendered_text=rendered,
+                title=body.title,
+                source=body.source,
+                mode=effective_mode,
+                text_mode=text_mode,
+                attachments=body.attachments,
+                idempotency_key=idem,
+                priority=body.priority,
+                # Active Signal chat replies always return directly on Signal
+                force_signal=attributed,
+            )
+            if not attributed and not out.get("deferred") and db is not None:
+                try:
+                    await db.insert_gateway_event(
+                        event_kind="notify",
+                        source=body.source,
+                        channel=str(out.get("channel") or channel.name),
+                        summary=f"[notify:{body.source}] {rendered[:400]}",
+                        payload={"mode": effective_mode, "sent_ts": out.get("sent_ts")},
+                        ttl_seconds=config.gateway_event_ttl_seconds,
+                    )
+                except Exception:
+                    pass
+            return JSONResponse(out)
+
         res = await channel.send_message(
             rendered,
             attachments=body.attachments,
             idempotency_key=idem,
             text_mode=text_mode,
         )
-        attributed = chat.is_busy and chat.note_outbound_reply(rendered, source=body.source)
         if not attributed and db is not None:
             try:
                 await db.insert_gateway_event(
@@ -250,33 +353,58 @@ def create_http_app(
             return JSONResponse({"error": str(exc)}, status_code=422)
 
         idem = body.idempotency_key or request.headers.get("idempotency-key")
-        approval = await approvals.create_approval(
-            source=body.source,
-            title=body.title,
-            summary=body.summary,
-            risk=body.risk,
-            mode=body.mode,
-            ttl_seconds=body.ttl_seconds,
-            callback_url=body.callback_url,
-            action_hash=body.action_hash,
-            idempotency_key=idem,
-            metadata=body.metadata,
-        )
-        if db is not None:
+        if routing is not None:
+            approval = await routing.route_approval(
+                source=body.source,
+                title=body.title,
+                summary=body.summary,
+                risk=body.risk,
+                mode=body.mode,
+                ttl_seconds=body.ttl_seconds,
+                callback_url=body.callback_url,
+                action_hash=body.action_hash,
+                idempotency_key=idem,
+                metadata=body.metadata,
+            )
+        else:
+            approval = await approvals.create_approval(
+                source=body.source,
+                title=body.title,
+                summary=body.summary,
+                risk=body.risk,
+                mode=body.mode,
+                ttl_seconds=body.ttl_seconds,
+                callback_url=body.callback_url,
+                action_hash=body.action_hash,
+                idempotency_key=idem,
+                metadata=body.metadata,
+            )
+
+        if approval.get("status") == "pending" and db is not None:
             try:
                 await db.insert_gateway_event(
                     event_kind="approval",
                     source=body.source,
-                    channel=channel.name,
+                    channel=str(approval.get("routing_target") or channel.name),
                     summary=(
                         f"[approval:{approval['id']} pending] {body.title} "
-                        f"(source={body.source}, risk={body.risk})"
+                        f"(source={body.source}, risk={approval.get('risk', body.risk)})"
                     ),
-                    payload={"approval_id": approval["id"], "risk": body.risk, "status": "pending"},
+                    payload={
+                        "approval_id": approval["id"],
+                        "risk": approval.get("risk", body.risk),
+                        "status": "pending",
+                    },
                     ttl_seconds=config.gateway_event_ttl_seconds,
                 )
             except Exception:
                 pass
+
+        # Already resolved (e.g. controller auto-approve/deny) or PARKED (TTL paused)
+        if approval.get("status") != "pending":
+            status_code = 202 if approval.get("status") == "parked" else 200
+            return JSONResponse(approval, status_code=status_code)
+
         if body.mode == "wait":
             ttl = (
                 body.ttl_seconds
@@ -323,6 +451,8 @@ def create_http_app(
                 {"error": "Approval already finalized", "approval": existing},
                 status_code=409,
             )
+        if routing is not None:
+            await routing.on_approval_resolved(resolved)
         return JSONResponse(resolved)
 
     async def cancel_approval(request: Request) -> JSONResponse:
@@ -340,6 +470,8 @@ def create_http_app(
                 {"error": "Approval already finalized", "approval": existing},
                 status_code=409,
             )
+        if routing is not None:
+            await routing.on_approval_resolved(resolved)
         return JSONResponse(resolved)
 
     async def create_poll(request: Request) -> JSONResponse:
@@ -393,6 +525,29 @@ def create_http_app(
             )
             return JSONResponse(final, status_code=200)
         return JSONResponse(poll, status_code=202)
+
+    async def create_ask(request: Request) -> JSONResponse:
+        if routing is None:
+            return JSONResponse({"error": "Routing engine not configured"}, status_code=503)
+        try:
+            body = AskCreateRequest.model_validate(await request.json())
+        except (ValidationError, ValueError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=422)
+        idem = body.idempotency_key or request.headers.get("idempotency-key")
+        res = await routing.route_ask(
+            source=body.source,
+            question=body.question,
+            options=body.options,
+            allow_multiple=body.allow_multiple,
+            free_text=body.free_text,
+            default_option=body.default_option,
+            mode=body.mode,
+            ttl_seconds=body.ttl_seconds,
+            idempotency_key=idem,
+            metadata=body.metadata,
+        )
+        code = 202 if res.get("status") in ("parked", "pending") else 200
+        return JSONResponse(res, status_code=code)
 
     async def list_polls(request: Request) -> JSONResponse:
         if polls is None:
@@ -474,6 +629,57 @@ def create_http_app(
             status_code=201,
         )
 
+    async def get_presence(_request: Request) -> JSONResponse:
+        if presence is None:
+            return JSONResponse({"error": "Presence state not configured"}, status_code=503)
+        return JSONResponse(presence.snapshot())
+
+    async def update_desktop_presence(request: Request) -> JSONResponse:
+        if presence is None:
+            return JSONResponse({"error": "Presence state not configured"}, status_code=503)
+        try:
+            body = DesktopPresenceUpdateRequest.model_validate(await request.json())
+        except (ValidationError, ValueError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=422)
+        returned = presence.update_desktop_state(
+            active=body.active,
+            idle_ms=body.idle_ms,
+            locked=body.locked,
+            dnd=body.dnd,
+            connected=body.connected,
+        )
+        snap = presence.snapshot()
+        snap["returned_from_afk"] = returned
+        return JSONResponse(snap)
+
+    async def set_dnd(request: Request) -> JSONResponse:
+        if presence is None:
+            return JSONResponse({"error": "Presence state not configured"}, status_code=503)
+        try:
+            body = ManualDndRequest.model_validate(await request.json())
+        except (ValidationError, ValueError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=422)
+        return JSONResponse(
+            presence.set_manual_dnd(body.enabled, duration_seconds=body.duration_seconds)
+        )
+
+    async def park_requests(_request: Request) -> JSONResponse:
+        if routing is None:
+            return JSONResponse({"error": "Routing engine not configured"}, status_code=503)
+        return JSONResponse(await routing.park_pending(reason="api"))
+
+    async def unpark_requests(_request: Request) -> JSONResponse:
+        if routing is None:
+            return JSONResponse({"error": "Routing engine not configured"}, status_code=503)
+        return JSONResponse(await routing.unpark_all(trigger="api"))
+
+    async def list_deferred(request: Request) -> JSONResponse:
+        if routing is None:
+            return JSONResponse({"deferred": []})
+        include_all = request.query_params.get("all", "").lower() in ("1", "true", "yes")
+        items = await routing.list_deferred_notifications(include_delivered=include_all)
+        return JSONResponse({"deferred": items})
+
     async def list_sessions(_request: Request) -> JSONResponse:
         items = sessions.status() if sessions is not None else [chat.status()]
         return JSONResponse({"sessions": items})
@@ -550,6 +756,9 @@ def create_http_app(
 
     routes = [
         Route("/health", health, methods=["GET"]),
+        Route("/ui", ui_page, methods=["GET"]),
+        Route("/ui/overview", ui_overview, methods=["GET"]),
+        Route("/v1/overview", api_overview, methods=["GET"]),
         Route("/v1/notify", notify, methods=["POST"]),
         Route("/v1/reactions", send_reaction, methods=["POST"]),
         Route("/v1/approvals", create_approval, methods=["POST"]),
@@ -561,7 +770,14 @@ def create_http_app(
         Route("/v1/polls", list_polls, methods=["GET"]),
         Route("/v1/polls/{poll_id}", get_poll, methods=["GET"]),
         Route("/v1/polls/{poll_id}", cancel_poll, methods=["DELETE"]),
+        Route("/v1/asks", create_ask, methods=["POST"]),
         Route("/v1/conversations/start", start_conversation, methods=["POST"]),
+        Route("/v1/presence", get_presence, methods=["GET"]),
+        Route("/v1/presence/desktop", update_desktop_presence, methods=["POST"]),
+        Route("/v1/presence/dnd", set_dnd, methods=["POST"]),
+        Route("/v1/park", park_requests, methods=["POST"]),
+        Route("/v1/unpark", unpark_requests, methods=["POST"]),
+        Route("/v1/deferred", list_deferred, methods=["GET"]),
         Route("/v1/sessions", list_sessions, methods=["GET"]),
         Route("/v1/sessions/{name}", get_session, methods=["GET"]),
         Route("/v1/sessions/{name}/start", start_session, methods=["POST"]),
@@ -569,5 +785,5 @@ def create_http_app(
         Route("/v1/sessions/{name}/send", send_session, methods=["POST"]),
         Route("/v1/sessions/{name}/abort", abort_session, methods=["POST"]),
     ]
-    middleware = [Middleware(BearerAuthMiddleware, token=config.bearer_token)]
+    middleware = [Middleware(BearerAuthMiddleware, token=config.bearer_token, ui_token=ui_token)]
     return Starlette(routes=routes, middleware=middleware, lifespan=lifespan)

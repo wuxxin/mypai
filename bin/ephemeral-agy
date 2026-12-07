@@ -5,6 +5,7 @@ set -euo pipefail
 
 export HISTFILE=/dev/null
 export AGY_EPHEMERAL="1"
+export MYPAI_PRINCIPAL_ROUTING="0"
 
 agy_bin="${PI_AGY_PATH:-/usr/bin/agy}"
 if [[ ! -x "$agy_bin" ]]; then

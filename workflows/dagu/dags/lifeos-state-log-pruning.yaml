@@ -1,0 +1,14 @@
+description: "Nightly atomic pruning of LifeOS STATE/workflows and OBSERVABILITY/*.jsonl logs"
+schedule: "30 3 * * *"
+queue: local
+
+env:
+  - LIFEOS_NOTIFICATION_CHANNEL: headless
+
+steps:
+  - name: prune_state_and_logs
+    description: "Cap runs.jsonl, workflow artifacts, and OBSERVABILITY/*.jsonl atomically"
+    timeout_sec: 120
+    run: |
+      set -euo pipefail
+      lifeos-state-prune --json

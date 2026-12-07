@@ -1,0 +1,1032 @@
+"""Track 2 unified principal routing engine: delegation, CC high-risk, PARKED queue, deferred digest."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import secrets
+from dataclasses import asdict, dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal, cast
+
+import httpx
+
+from mypai.gateway.approvals import ApprovalService
+from mypai.gateway.channels.base import ChannelAdapter
+from mypai.gateway.config import GatewayConfig
+from mypai.gateway.db import GatewayDatabase
+from mypai.gateway.polls import PollService
+from mypai.gateway.presence import PrincipalPresenceState
+from mypai.rpc.process import iso_utc
+
+if TYPE_CHECKING:
+    from mypai.gateway.sessions import NamedSessionManager
+
+log = logging.getLogger(__name__)
+
+VerdictDecision = Literal[
+    "approve",
+    "deny_adjust",
+    "deny_violation",
+    "escalate_principal",
+    "escalate_high_risk",
+]
+VALID_VERDICT_DECISIONS: frozenset[str] = frozenset(
+    {"approve", "deny_adjust", "deny_violation", "escalate_principal", "escalate_high_risk"}
+)
+
+
+@dataclass(slots=True)
+class ControllerVerdict:
+    """Strict parsed JSON verdict from a delegated controller session (e.g. peer-controller)."""
+
+    decision: VerdictDecision
+    reason: str
+    cited_rule: str | None = None
+    answer: str | None = None
+    raw: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def parse_controller_verdict(raw: str, *, is_ask: bool = False) -> ControllerVerdict:
+    """Parse strict JSON verdict from controller; fails safe to escalate_principal on any violation."""
+    cleaned = raw.strip()
+    if cleaned.startswith("```"):
+        lines = cleaned.splitlines()
+        if len(lines) >= 2:
+            cleaned = "\n".join(
+                lines[1:-1] if lines[-1].strip().startswith("```") else lines[1:]
+            ).strip()
+
+    try:
+        parsed = json.loads(cleaned)
+    except json.JSONDecodeError:
+        return ControllerVerdict(
+            decision="escalate_principal",
+            reason="Controller returned non-JSON output (fail-safe escalation).",
+            raw=raw[:400],
+        )
+
+    if not isinstance(parsed, dict):
+        return ControllerVerdict(
+            decision="escalate_principal",
+            reason="Controller returned non-object JSON (fail-safe escalation).",
+            raw=raw[:400],
+        )
+
+    decision = str(parsed.get("decision") or "").strip().lower()
+    reason = str(parsed.get("reason") or "").strip()
+    cited_raw = parsed.get("cited_rule")
+    cited_rule = (
+        str(cited_raw).strip() if cited_raw is not None and str(cited_raw).strip() else None
+    )
+    ans_raw = parsed.get("answer")
+    answer = str(ans_raw).strip() if ans_raw is not None and str(ans_raw).strip() else None
+
+    if decision not in VALID_VERDICT_DECISIONS or not reason:
+        return ControllerVerdict(
+            decision="escalate_principal",
+            reason="Controller verdict missing valid decision or reason (fail-safe escalation).",
+            raw=raw[:400],
+        )
+
+    # Stricter rule/TELOS-cited bar for `ask` requests
+    if is_ask and decision == "approve":
+        if not cited_rule or not answer:
+            return ControllerVerdict(
+                decision="escalate_principal",
+                reason=(
+                    "Controller approved ask without an explicit cited_rule and concrete answer "
+                    "(fail-safe escalation)."
+                ),
+                cited_rule=cited_rule,
+                answer=answer,
+                raw=raw[:400],
+            )
+
+    return ControllerVerdict(
+        decision=cast(VerdictDecision, decision),
+        reason=reason,
+        cited_rule=cited_rule,
+        answer=answer,
+        raw=raw[:400],
+    )
+
+
+class DesktopBridgeClient:
+    """Async Unix-socket HTTP client for M4 mypai-desktop-bridge (fails gracefully when offline)."""
+
+    def __init__(self, socket_path: Path) -> None:
+        self._socket_path = socket_path
+
+    @property
+    def socket_path(self) -> Path:
+        return self._socket_path
+
+    def is_socket_present(self) -> bool:
+        try:
+            return self._socket_path.exists()
+        except OSError:
+            return False
+
+    async def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+        if not self.is_socket_present():
+            return None
+        transport = httpx.AsyncHTTPTransport(uds=str(self._socket_path))
+        try:
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://desktop-bridge", timeout=5.0
+            ) as client:
+                resp = await client.post(path, json=payload)
+                if resp.status_code >= 400:
+                    return None
+                return resp.json() if resp.content else {"ok": True}
+        except Exception as exc:
+            log.debug("Desktop bridge %s unavailable: %s", path, exc)
+            return None
+
+    async def send_notification(
+        self,
+        *,
+        title: str,
+        body: str,
+        critical: bool = False,
+        actions: list[tuple[str, str]] | None = None,
+    ) -> int | None:
+        res = await self._post(
+            "/v1/notify",
+            {
+                "title": title,
+                "body": body,
+                "urgency": "critical" if critical else "normal",
+                "actions": [{"id": aid, "label": label} for aid, label in (actions or [])],
+            },
+        )
+        if isinstance(res, dict) and isinstance(res.get("notification_id"), int):
+            return int(res["notification_id"])
+        return None
+
+    async def close_notification(self, notification_id: int) -> bool:
+        res = await self._post(f"/v1/notifications/{notification_id}/close", {})
+        return res is not None
+
+
+def _row_to_dict(row: Any) -> dict[str, Any]:
+    out = dict(row)
+    for key in ("created_at", "expires_at", "resolved_at", "parked_at", "delivered_at"):
+        val = out.get(key)
+        if isinstance(val, datetime):
+            out[key] = iso_utc(val)
+    return out
+
+
+class PrincipalRoutingEngine:
+    """Unified Track 2 router coordinating presence, controller delegation, PARKED, and deferred digest."""
+
+    def __init__(
+        self,
+        config: GatewayConfig,
+        db: GatewayDatabase | None,
+        channel: ChannelAdapter,
+        approvals: ApprovalService,
+        polls: PollService | None,
+        presence: PrincipalPresenceState,
+        *,
+        sessions: NamedSessionManager | None = None,
+        desktop_bridge: DesktopBridgeClient | None = None,
+    ) -> None:
+        self._cfg = config
+        self._db = db
+        self._channel = channel
+        self._approvals = approvals
+        self._polls = polls
+        self._presence = presence
+        self._sessions = sessions
+        self._desktop = desktop_bridge or DesktopBridgeClient(config.presence.desktop_bridge_socket)
+        self._presence.set_return_callback(self._handle_presence_return)
+
+    @property
+    def presence(self) -> PrincipalPresenceState:
+        return self._presence
+
+    @property
+    def desktop_bridge(self) -> DesktopBridgeClient:
+        return self._desktop
+
+    def resolve_session_approver(
+        self,
+        *,
+        source: str,
+        metadata: dict[str, Any] | None = None,
+    ) -> str | None:
+        """Resolve the configured approver session name, enforcing controller approver=null invariant."""
+        if self._sessions is None:
+            return None
+        meta = metadata or {}
+        origin_name = str(meta.get("session") or source or "").strip()
+        explicit = meta.get("approver")
+        approver_name = str(explicit).strip() if explicit else None
+
+        if not approver_name and origin_name:
+            origin_sess = self._sessions.get(origin_name)
+            if origin_sess is not None:
+                approver_name = origin_sess.session_config.approver
+
+        if not approver_name or approver_name == origin_name:
+            return None
+
+        target_sess = self._sessions.get(approver_name)
+        if target_sess is None or not target_sess.session_config.enabled:
+            return None
+        # Hard safety invariant: controller session itself MUST have approver: null
+        if target_sess.session_config.approver is not None:
+            log.warning(
+                "Ignoring invalid approver chain %s -> %s",
+                approver_name,
+                target_sess.session_config.approver,
+            )
+            return None
+        return approver_name
+
+    async def delegate_to_controller(
+        self,
+        approver_name: str,
+        *,
+        kind: Literal["approval", "ask"],
+        source: str,
+        title: str,
+        summary: str,
+        options: list[str] | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> ControllerVerdict:
+        """Run delegated policy review against a named controller session under strict SLA."""
+        if self._sessions is None:
+            return ControllerVerdict(
+                decision="escalate_principal",
+                reason="Session manager unavailable for controller delegation.",
+            )
+        sla = float(self._cfg.routing.controller_sla_seconds)
+        payload = {
+            "kind": kind,
+            "source": source,
+            "title": title,
+            "summary": summary,
+            "options": options or [],
+            "metadata": metadata or {},
+        }
+        prompt = (
+            f"Review this non-high-risk {kind} request and return ONLY the strict JSON verdict:\n"
+            f"{json.dumps(payload, ensure_ascii=False)}"
+        )
+        try:
+            res = await asyncio.wait_for(
+                self._sessions.send_session(
+                    approver_name,
+                    message=prompt,
+                    mode="prompt",
+                    wait_reply=True,
+                    timeout_s=sla,
+                ),
+                timeout=sla + 1.0,
+            )
+        except (TimeoutError, Exception) as exc:
+            log.warning(
+                "Delegated controller %s failed/timed out after %.1fs: %s (fail-safe escalate)",
+                approver_name,
+                sla,
+                exc,
+            )
+            return ControllerVerdict(
+                decision="escalate_principal",
+                reason=f"Controller {approver_name} timed out or failed ({type(exc).__name__}).",
+            )
+
+        raw_text = str(res.get("text") or "")
+        return parse_controller_verdict(raw_text, is_ask=(kind == "ask"))
+
+    async def _log_event(
+        self,
+        event_kind: str,
+        *,
+        source: str,
+        summary: str,
+        channel: str = "gateway",
+        payload: dict[str, Any] | None = None,
+    ) -> None:
+        if self._db is None or not hasattr(self._db, "insert_gateway_event"):
+            return
+        try:
+            await self._db.insert_gateway_event(
+                event_kind=event_kind,
+                source=source,
+                channel=channel,
+                summary=summary[:600],
+                payload=payload or {},
+                ttl_seconds=self._cfg.gateway_event_ttl_seconds,
+            )
+        except Exception:
+            log.debug("Could not persist routing gateway event", exc_info=True)
+
+    async def route_notification(
+        self,
+        *,
+        rendered_text: str,
+        title: str | None = None,
+        source: str = "api",
+        mode: str = "text",
+        text_mode: str = "normal",
+        attachments: list[str] | None = None,
+        idempotency_key: str | None = None,
+        priority: Literal["normal", "high"] = "normal",
+        force_signal: bool = False,
+    ) -> dict[str, Any]:
+        """Route an outbound notification through Track 2 presence & silent-hours rules."""
+        high_risk = priority == "high"
+        target = (
+            "signal"
+            if force_signal
+            else self._presence.resolve_notification_target(high_risk=high_risk)
+        )
+
+        if target == "deferred":
+            deferred_id = await self.enqueue_deferred_notification(
+                source=source,
+                title=title,
+                body=rendered_text,
+                priority=priority,
+                payload={"mode": mode, "attachments": attachments or []},
+            )
+            await self._log_event(
+                "notify_deferred",
+                source=source,
+                channel="deferred",
+                summary=f"[deferred:{source}] {(title or rendered_text)[:240]}",
+                payload={"deferred_id": deferred_id, "priority": priority},
+            )
+            return {
+                "ok": True,
+                "mode": mode,
+                "channel": "deferred",
+                "routing_target": "deferred",
+                "deferred": True,
+                "deferred_id": deferred_id,
+                "sent_ts": None,
+                "chunks": 0,
+                "deduplicated": False,
+            }
+
+        desktop_notif_id: int | None = None
+        if target in ("desktop", "cc_both"):
+            desktop_notif_id = await self._desktop.send_notification(
+                title=title or f"MyPAI ({source})",
+                body=rendered_text[:600],
+                critical=high_risk,
+            )
+            if target == "desktop" and desktop_notif_id is not None:
+                await self._log_event(
+                    "notify",
+                    source=source,
+                    channel="desktop",
+                    summary=f"[notify:desktop:{source}] {(title or rendered_text)[:240]}",
+                    payload={"desktop_notification_id": desktop_notif_id, "mode": mode},
+                )
+                return {
+                    "ok": True,
+                    "mode": mode,
+                    "channel": "desktop",
+                    "routing_target": "desktop",
+                    "desktop_notification_id": desktop_notif_id,
+                    "deferred": False,
+                    "sent_ts": None,
+                    "chunks": 1,
+                    "deduplicated": False,
+                }
+            # If desktop delivery failed on target=='desktop', fall back to Signal unless silent
+            if target == "desktop" and desktop_notif_id is None:
+                if self._presence.is_mobile_silent() and not high_risk:
+                    deferred_id = await self.enqueue_deferred_notification(
+                        source=source,
+                        title=title,
+                        body=rendered_text,
+                        priority=priority,
+                        payload={"mode": mode, "fallback_from": "desktop_offline"},
+                    )
+                    return {
+                        "ok": True,
+                        "mode": mode,
+                        "channel": "deferred",
+                        "routing_target": "deferred",
+                        "deferred": True,
+                        "deferred_id": deferred_id,
+                        "sent_ts": None,
+                        "chunks": 0,
+                        "deduplicated": False,
+                    }
+                target = "signal"
+
+        res = await self._channel.send_message(
+            rendered_text,
+            attachments=attachments or [],
+            idempotency_key=idempotency_key,
+            text_mode=text_mode,
+        )
+        return {
+            "ok": True,
+            "mode": mode,
+            "channel": res.channel,
+            "routing_target": target,
+            "desktop_notification_id": desktop_notif_id,
+            "deferred": False,
+            "sent_ts": res.sent_ts,
+            "chunks": res.chunks,
+            "deduplicated": res.deduplicated,
+        }
+
+    async def route_approval(
+        self,
+        *,
+        source: str,
+        title: str,
+        summary: str,
+        risk: Literal["normal", "high"] = "normal",
+        mode: Literal["wait", "async"] = "wait",
+        ttl_seconds: int | None = None,
+        callback_url: str | None = None,
+        action_hash: str | None = None,
+        idempotency_key: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Route an approval request through HIGH-RISK guard, optional controller delegation, and presence."""
+        effective_risk: Literal["normal", "high"] = risk
+        meta = dict(metadata or {})
+        verdict: ControllerVerdict | None = None
+        delegated_to: str | None = None
+
+        # Step 1: Non-high-risk optional controller delegation
+        if effective_risk != "high":
+            approver_name = self.resolve_session_approver(source=source, metadata=meta)
+            if approver_name is not None:
+                delegated_to = approver_name
+                verdict = await self.delegate_to_controller(
+                    approver_name,
+                    kind="approval",
+                    source=source,
+                    title=title,
+                    summary=summary,
+                    metadata=meta,
+                )
+                meta["delegation_verdict"] = verdict.to_dict()
+                if verdict.decision == "approve":
+                    approval = await self._approvals.create_approval(
+                        source=source,
+                        title=title,
+                        summary=summary,
+                        risk=effective_risk,
+                        mode=mode,
+                        ttl_seconds=ttl_seconds,
+                        callback_url=callback_url,
+                        action_hash=action_hash,
+                        idempotency_key=idempotency_key,
+                        metadata=meta,
+                        deliver=False,
+                        routing_target=f"controller:{approver_name}",
+                        delegated_to=approver_name,
+                        delegation_verdict=verdict.to_dict(),
+                    )
+                    resolved = await self._approvals.resolve_approval(
+                        approval["id"],
+                        decision="approved",
+                        resolved_by=f"controller:{approver_name}",
+                        note=verdict.reason,
+                    )
+                    final = resolved or approval
+                    await self._log_event(
+                        "approval_delegated",
+                        source=source,
+                        channel=f"controller:{approver_name}",
+                        summary=(
+                            f"[approval:{final['id']} auto-approved by {approver_name}] "
+                            f"{title}: {verdict.reason[:200]}"
+                        ),
+                        payload={"approval_id": final["id"], "verdict": verdict.to_dict()},
+                    )
+                    return final
+
+                if verdict.decision in ("deny_adjust", "deny_violation"):
+                    approval = await self._approvals.create_approval(
+                        source=source,
+                        title=title,
+                        summary=summary,
+                        risk=effective_risk,
+                        mode=mode,
+                        ttl_seconds=ttl_seconds,
+                        callback_url=callback_url,
+                        action_hash=action_hash,
+                        idempotency_key=idempotency_key,
+                        metadata=meta,
+                        deliver=False,
+                        routing_target=f"controller:{approver_name}",
+                        delegated_to=approver_name,
+                        delegation_verdict=verdict.to_dict(),
+                    )
+                    resolved = await self._approvals.resolve_approval(
+                        approval["id"],
+                        decision="denied",
+                        resolved_by=f"controller:{approver_name}",
+                        note=f"[{verdict.decision}] {verdict.reason}",
+                    )
+                    final = resolved or approval
+                    await self.route_notification(
+                        title=f"Controller denied {final['id']}: {title}",
+                        rendered_text=(
+                            f"⛔ **{final['id']}** denied by `{approver_name}` ({verdict.decision})\n"
+                            f"{verdict.reason}"
+                        ),
+                        source=f"controller:{approver_name}",
+                        mode="markdown",
+                        text_mode="styled",
+                    )
+                    await self._log_event(
+                        "approval_delegated",
+                        source=source,
+                        channel=f"controller:{approver_name}",
+                        summary=(
+                            f"[approval:{final['id']} {verdict.decision} by {approver_name}] "
+                            f"{title}: {verdict.reason[:200]}"
+                        ),
+                        payload={"approval_id": final["id"], "verdict": verdict.to_dict()},
+                    )
+                    return final
+
+                if verdict.decision == "escalate_high_risk":
+                    effective_risk = "high"
+
+        # Step 2: Interactive Presence & Silent-Hours Resolver
+        target = self._presence.resolve_interactive_target(high_risk=(effective_risk == "high"))
+        if target == "parked":
+            approval = await self._approvals.create_approval(
+                source=source,
+                title=title,
+                summary=summary,
+                risk=effective_risk,
+                mode=mode,
+                ttl_seconds=ttl_seconds,
+                callback_url=callback_url,
+                action_hash=action_hash,
+                idempotency_key=idempotency_key,
+                metadata=meta,
+                deliver=False,
+                parked=True,
+                routing_target="parked",
+                delegated_to=delegated_to,
+                delegation_verdict=verdict.to_dict() if verdict else None,
+            )
+            await self._log_event(
+                "approval_parked",
+                source=source,
+                channel="parked",
+                summary=f"[approval:{approval['id']} PARKED] {title} (TTL paused)",
+                payload={"approval_id": approval["id"], "risk": effective_risk},
+            )
+            return approval
+
+        desktop_notif_id: int | None = None
+        deliver_signal = target in ("signal", "cc_both")
+        approval = await self._approvals.create_approval(
+            source=source,
+            title=title,
+            summary=summary,
+            risk=effective_risk,
+            mode=mode,
+            ttl_seconds=ttl_seconds,
+            callback_url=callback_url,
+            action_hash=action_hash,
+            idempotency_key=idempotency_key,
+            metadata=meta,
+            deliver=deliver_signal,
+            routing_target=target,
+            delegated_to=delegated_to,
+            delegation_verdict=verdict.to_dict() if verdict else None,
+        )
+
+        if target in ("desktop", "cc_both"):
+            desktop_notif_id = await self._desktop.send_notification(
+                title=f"{'HIGH RISK: ' if effective_risk == 'high' else ''}{approval['id']} — {title}",
+                body=summary[:600],
+                critical=True,
+                actions=[
+                    (f"approve:{approval['id']}", "Approve"),
+                    (f"deny:{approval['id']}", "Deny"),
+                    (f"details:{approval['id']}", "Details…"),
+                ],
+            )
+            if desktop_notif_id is not None and self._db is not None:
+                await self._approvals.set_desktop_notification_id(approval["id"], desktop_notif_id)
+                approval["desktop_notification_id"] = desktop_notif_id
+            elif target == "desktop" and not deliver_signal:
+                # Desktop bridge failed mid-flight: fall back to Signal cleanly
+                await self._approvals.deliver_to_channel(approval)
+                approval["routing_target"] = "signal"
+
+        return approval
+
+    async def route_ask(
+        self,
+        *,
+        source: str,
+        question: str,
+        options: list[str] | None = None,
+        allow_multiple: bool = False,
+        free_text: bool = False,
+        default_option: str | None = None,
+        mode: Literal["wait", "async"] = "wait",
+        ttl_seconds: int | None = None,
+        idempotency_key: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Route a structured `ask` request through optional controller delegation, PARKED, or poll/Signal."""
+        clean_options = [o.strip() for o in (options or []) if o.strip()]
+        meta = dict(metadata or {})
+        ttl = ttl_seconds if ttl_seconds is not None else self._cfg.approval_default_ttl_seconds
+        delegated_to: str | None = None
+        verdict: ControllerVerdict | None = None
+
+        approver_name = self.resolve_session_approver(source=source, metadata=meta)
+        if approver_name is not None:
+            delegated_to = approver_name
+            verdict = await self.delegate_to_controller(
+                approver_name,
+                kind="ask",
+                source=source,
+                title=question[:120],
+                summary=question,
+                options=clean_options,
+                metadata=meta,
+            )
+            meta["delegation_verdict"] = verdict.to_dict()
+            if verdict.decision == "approve" and verdict.cited_rule and verdict.answer:
+                ask_id = f"AK-{secrets.token_hex(4).upper()}"
+                if self._db is not None:
+                    await self._db.pool.execute(
+                        """
+                        INSERT INTO principal_polls (
+                            id, kind, source, question, options, allow_multiple, default_option,
+                            status, selected_options, answer, resolved_by, channel,
+                            idempotency_key, metadata, delegated_to, delegation_verdict,
+                            routing_target, expires_at, resolved_at
+                        )
+                        VALUES (
+                            $1, 'ask', $2, $3, $4::jsonb, $5, $6,
+                            'answered', $7::jsonb, $8, $9, $10,
+                            $11, $12::jsonb, $13, $14::jsonb,
+                            $15, now(), now()
+                        )
+                        """,
+                        ask_id,
+                        source,
+                        question,
+                        clean_options,
+                        allow_multiple,
+                        default_option,
+                        [verdict.answer],
+                        verdict.answer,
+                        f"controller:{approver_name}",
+                        f"controller:{approver_name}",
+                        idempotency_key,
+                        meta,
+                        approver_name,
+                        verdict.to_dict(),
+                        f"controller:{approver_name}",
+                    )
+                await self._log_event(
+                    "ask_delegated",
+                    source=source,
+                    channel=f"controller:{approver_name}",
+                    summary=(
+                        f"[ask:{ask_id} answered by {approver_name} ({verdict.cited_rule})] "
+                        f"{question[:160]} -> {verdict.answer[:160]}"
+                    ),
+                    payload={"ask_id": ask_id, "verdict": verdict.to_dict()},
+                )
+                return {
+                    "id": ask_id,
+                    "kind": "ask",
+                    "status": "answered",
+                    "question": question,
+                    "options": clean_options,
+                    "selected_options": [verdict.answer],
+                    "answer": verdict.answer,
+                    "cited_rule": verdict.cited_rule,
+                    "resolved_by": f"controller:{approver_name}",
+                    "routing_target": f"controller:{approver_name}",
+                    "async_follow_up": False,
+                }
+
+        target = self._presence.resolve_interactive_target(high_risk=False)
+        if target == "parked":
+            ask_id = f"AK-{secrets.token_hex(4).upper()}"
+            if self._db is not None:
+                row = await self._db.pool.fetchrow(
+                    """
+                    INSERT INTO principal_polls (
+                        id, kind, source, question, options, allow_multiple, default_option,
+                        status, channel, idempotency_key, metadata,
+                        ttl_remaining_seconds, parked_at, delegated_to, delegation_verdict,
+                        routing_target, expires_at
+                    )
+                    VALUES (
+                        $1, 'ask', $2, $3, $4::jsonb, $5, $6,
+                        'parked', 'parked', $7, $8::jsonb,
+                        $9, now(), $10, $11::jsonb,
+                        'parked', NULL
+                    )
+                    RETURNING *
+                    """,
+                    ask_id,
+                    source,
+                    question,
+                    clean_options,
+                    allow_multiple,
+                    default_option,
+                    idempotency_key,
+                    meta,
+                    float(ttl),
+                    delegated_to,
+                    verdict.to_dict() if verdict else None,
+                )
+                item = _row_to_dict(row)
+            else:
+                item = {
+                    "id": ask_id,
+                    "kind": "ask",
+                    "source": source,
+                    "question": question,
+                    "options": clean_options,
+                    "status": "parked",
+                    "ttl_remaining_seconds": float(ttl),
+                    "routing_target": "parked",
+                }
+            item["async_follow_up"] = True
+            await self._log_event(
+                "ask_parked",
+                source=source,
+                channel="parked",
+                summary=f"[ask:{ask_id} PARKED] {question[:200]} (async follow_up)",
+                payload={"ask_id": ask_id, "options": clean_options},
+            )
+            return item
+
+        # Interactive delivery: >=2 options -> native Signal poll via PollService
+        if self._polls is not None and len(clean_options) >= 2 and not free_text:
+            poll = await self._polls.create_poll(
+                source=source,
+                question=question,
+                options=clean_options,
+                allow_multiple=allow_multiple,
+                default_option=default_option,
+                ttl_seconds=ttl,
+                idempotency_key=idempotency_key,
+                metadata={**meta, "kind": "ask", "routing_target": target},
+            )
+            poll["kind"] = "ask"
+            poll["routing_target"] = target
+            poll["async_follow_up"] = mode == "async"
+            if mode == "wait":
+                final = await self._polls.wait_for_resolution(
+                    poll["id"], timeout_seconds=float(ttl) + 2.0
+                )
+                final["kind"] = "ask"
+                final["async_follow_up"] = False
+                return final
+            return poll
+
+        # Free-text ask: send prompt via Signal / desktop bridge and record as async ask
+        ask_id = f"AK-{secrets.token_hex(4).upper()}"
+        prompt_text = f"❓ **{ask_id}** ({source})\n\n{question}"
+        send_res = await self._channel.send_message(prompt_text, text_mode="styled")
+        if self._db is not None:
+            row = await self._db.pool.fetchrow(
+                """
+                INSERT INTO principal_polls (
+                    id, kind, source, question, options, allow_multiple, default_option,
+                    status, sent_ts, channel, idempotency_key, metadata,
+                    routing_target, expires_at
+                )
+                VALUES (
+                    $1, 'ask', $2, $3, $4::jsonb, $5, $6,
+                    'pending', $7, $8, $9, $10::jsonb,
+                    $11, now() + make_interval(secs => $12)
+                )
+                RETURNING *
+                """,
+                ask_id,
+                source,
+                question,
+                clean_options,
+                allow_multiple,
+                default_option,
+                send_res.sent_ts,
+                send_res.channel,
+                idempotency_key,
+                meta,
+                target,
+                float(ttl),
+            )
+            out = _row_to_dict(row)
+        else:
+            out = {
+                "id": ask_id,
+                "kind": "ask",
+                "source": source,
+                "question": question,
+                "status": "pending",
+                "sent_ts": send_res.sent_ts,
+                "routing_target": target,
+            }
+        out["async_follow_up"] = True
+        return out
+
+    async def enqueue_deferred_notification(
+        self,
+        *,
+        source: str,
+        title: str | None,
+        body: str,
+        priority: str = "normal",
+        payload: dict[str, Any] | None = None,
+    ) -> int | None:
+        if self._db is None:
+            return None
+        row_id = await self._db.pool.fetchval(
+            """
+            INSERT INTO principal_deferred_notifications (source, title, body, priority, payload)
+            VALUES ($1, $2, $3, $4, $5::jsonb)
+            RETURNING id
+            """,
+            source,
+            title,
+            body,
+            priority,
+            payload or {},
+        )
+        return int(row_id)
+
+    async def list_deferred_notifications(
+        self, *, include_delivered: bool = False, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        if self._db is None:
+            return []
+        if include_delivered:
+            rows = await self._db.pool.fetch(
+                "SELECT * FROM principal_deferred_notifications ORDER BY id DESC LIMIT $1",
+                limit,
+            )
+        else:
+            rows = await self._db.pool.fetch(
+                """
+                SELECT * FROM principal_deferred_notifications
+                WHERE delivered_at IS NULL
+                ORDER BY id ASC
+                LIMIT $1
+                """,
+                limit,
+            )
+        return [_row_to_dict(r) for r in rows]
+
+    async def consume_deferred_digest(self, *, limit: int | None = None) -> list[dict[str, Any]]:
+        if self._db is None:
+            return []
+        cap = limit or self._cfg.routing.deferred_digest_max_items
+        rows = await self._db.pool.fetch(
+            """
+            UPDATE principal_deferred_notifications
+            SET delivered_at = now()
+            WHERE id IN (
+                SELECT id FROM principal_deferred_notifications
+                WHERE delivered_at IS NULL
+                ORDER BY id ASC
+                LIMIT $1
+            )
+            RETURNING *
+            """,
+            cap,
+        )
+        return [_row_to_dict(r) for r in rows]
+
+    async def park_pending(self, *, reason: str = "manual") -> dict[str, Any]:
+        """Pause all active pending approvals & polls/asks into PARKED state with remaining TTL."""
+        parked_approvals = await self._approvals.park_pending(reason=reason)
+        parked_polls: list[dict[str, Any]] = []
+        if self._polls is not None and hasattr(self._polls, "park_pending"):
+            parked_polls = await self._polls.park_pending()
+        await self._log_event(
+            "park",
+            source="router",
+            channel="parked",
+            summary=(
+                f"Parked {len(parked_approvals)} approval(s) and {len(parked_polls)} ask/poll(s) "
+                f"(reason={reason})"
+            ),
+        )
+        return {
+            "ok": True,
+            "parked_approvals": len(parked_approvals),
+            "parked_polls": len(parked_polls),
+            "approvals": parked_approvals,
+            "polls": parked_polls,
+        }
+
+    async def unpark_all(self, *, trigger: str = "manual") -> dict[str, Any]:
+        """Resume PARKED approvals & asks with paused TTLs and surface consolidated return banner."""
+        resumed_approvals = await self._approvals.unpark_all()
+        resumed_polls: list[dict[str, Any]] = []
+        if self._polls is not None and hasattr(self._polls, "unpark_all"):
+            resumed_polls = await self._polls.unpark_all()
+        deferred = await self.list_deferred_notifications(include_delivered=False)
+
+        target = self._presence.resolve_interactive_target(high_risk=False)
+        total_parked = len(resumed_approvals) + len(resumed_polls)
+        total_deferred = len(deferred)
+
+        if self._cfg.routing.parked_return_banner and (total_parked > 0 or total_deferred > 0):
+            banner = (
+                f"🔔 **Welcome back** ({trigger}) · "
+                f"{total_deferred} deferred notification(s) · {total_parked} unparked request(s)"
+            )
+            if target in ("desktop", "cc_both"):
+                await self._desktop.send_notification(
+                    title="MyPAI — Items Waiting",
+                    body=f"{total_deferred} notifications · {total_parked} parked requests",
+                    critical=total_parked > 0,
+                    actions=[("unpark:start", "Start Now"), ("unpark:later", "Later")],
+                )
+            if target in ("signal", "cc_both") or trigger == "signal:/unpark":
+                await self._channel.send_message(banner, text_mode="styled")
+
+        for ap in resumed_approvals:
+            if target in ("signal", "cc_both") or trigger == "signal:/unpark":
+                await self._approvals.deliver_to_channel(ap)
+            if target in ("desktop", "cc_both"):
+                nid = await self._desktop.send_notification(
+                    title=f"{ap['id']} — {ap['title']}",
+                    body=str(ap.get("summary") or "")[:600],
+                    critical=True,
+                    actions=[
+                        (f"approve:{ap['id']}", "Approve"),
+                        (f"deny:{ap['id']}", "Deny"),
+                    ],
+                )
+                if nid is not None:
+                    await self._approvals.set_desktop_notification_id(ap["id"], nid)
+
+        for pl in resumed_polls:
+            opts = list(pl.get("options") or [])
+            if len(opts) >= 2 and self._polls is not None:
+                sent = await self._channel.send_poll(
+                    str(pl["question"]),
+                    opts,
+                    allow_multiple=bool(pl.get("allow_multiple")),
+                )
+                if sent.sent_ts is not None and self._db is not None:
+                    await self._db.pool.execute(
+                        "UPDATE principal_polls SET sent_ts = $2, channel = $3 WHERE id = $1",
+                        pl["id"],
+                        sent.sent_ts,
+                        sent.channel,
+                    )
+            else:
+                await self._channel.send_message(
+                    f"❓ **{pl['id']}** ({pl.get('source', 'ask')})\n\n{pl['question']}",
+                    text_mode="styled",
+                )
+
+        if total_parked > 0 or total_deferred > 0:
+            await self._log_event(
+                "unpark",
+                source="router",
+                channel=target,
+                summary=(
+                    f"Unparked {len(resumed_approvals)} approval(s), {len(resumed_polls)} ask/poll(s), "
+                    f"{total_deferred} deferred notice(s) (trigger={trigger})"
+                ),
+            )
+        return {
+            "ok": True,
+            "trigger": trigger,
+            "resumed_approvals": len(resumed_approvals),
+            "resumed_polls": len(resumed_polls),
+            "deferred_notifications": total_deferred,
+        }
+
+    async def _handle_presence_return(self, reason: str) -> None:
+        await self.unpark_all(trigger=reason)
+
+    async def on_approval_resolved(self, approval: dict[str, Any]) -> None:
+        """Close any pinned desktop CRITICAL notification when resolved on Signal or API."""
+        nid = approval.get("desktop_notification_id")
+        if isinstance(nid, int) and nid > 0:
+            await self._desktop.close_notification(nid)

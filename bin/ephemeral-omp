@@ -77,6 +77,7 @@ fi
 export HISTFILE=/dev/null
 export PI_CODING_AGENT_DIR="$tmpdir"
 export OMP_EPHEMERAL="1"
+export MYPAI_PRINCIPAL_ROUTING="0"
 
 exit_code=0
 # --no-judge: unattended one-shot runs; judge calls would steal router slots (maxInFlight=2) with no consumer.

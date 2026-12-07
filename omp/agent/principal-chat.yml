@@ -1,0 +1,21 @@
+# Zero-fork omp --config overlay for gateway-managed `principal-chat` RPC sessions.
+# Layered on top of ~/.omp/agent/lifeos-config.yml via:
+#   bin/lifeos --config-overlay ~/.omp/agent/principal-chat.yml
+#
+# Eliminates:
+# - +8.5-13.5s/turn advisor_yielded burn (advisor.enabled: false)
+# - bash mcp__* CLI wrapping so MCP tools expose native JSON schemas (tools.commands: false)
+# - 189 KiB startup skill-command serialization churn (skills.enableSkillCommands: false)
+#
+# Keeps all omp structured built-in tools (read, grep, find, edit, write, bash, web_search)
+# and local-only Strata model pinning from lifeos-config.yml intact.
+
+advisor:
+  enabled: false
+
+tools:
+  commands: false
+
+skills:
+  enabled: false
+  enableSkillCommands: false

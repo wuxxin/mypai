@@ -82,6 +82,7 @@ class DisabledSessionEntry:
             "start": self._spec.start,
             "unload_on_idle": self._spec.unload_on_idle,
             "peers_role": self._spec.peers_role,
+            "approver": self._spec.approver,
             "restart_on_crash": self._spec.should_restart_on_crash,
             "restart_count": 0,
             "state": "disabled",
@@ -151,6 +152,7 @@ class ManagedAgentSession:
         self._turn_done: asyncio.Future[dict[str, Any]] | None = None
         self._turn_req_id: str | None = None
         self._turn_text: str = ""
+        self._turn_saw_activity: bool = False
 
     @property
     def name(self) -> str:
@@ -171,6 +173,9 @@ class ManagedAgentSession:
     def status(self) -> dict[str, Any]:
         return self._rpc.status()
 
+    def telemetry(self, *, limit: int = 20) -> list[dict[str, Any]]:
+        return self._rpc.telemetry_snapshot(limit=limit)
+
     async def start(self) -> None:
         return None
 
@@ -190,10 +195,12 @@ class ManagedAgentSession:
 
     def _handle_frame(self, frame: dict[str, Any]) -> None:
         ftype = frame.get("type")
-        if ftype in ("agent_start", "message_start", "tool_execution_start"):
+        if ftype in ("agent_start", "message_start", "message_update", "tool_execution_start"):
             self._rpc.busy = True
+            self._turn_saw_activity = True
             self._rpc.touch_activity()
         elif ftype == "message_end":
+            self._turn_saw_activity = True
             msg = frame.get("message")
             if isinstance(msg, dict) and msg.get("role") == "assistant":
                 text = extract_assistant_text(msg.get("content"))
@@ -216,7 +223,11 @@ class ManagedAgentSession:
                         "error": err,
                     }
                 )
-        elif ftype == "agent_end" and frame.get("isTerminal") is not False:
+        elif (
+            ftype == "agent_end"
+            and frame.get("isTerminal") is not False
+            and self._turn_saw_activity
+        ):
             self._rpc.busy = False
             self._rpc.touch_activity()
             self._rpc.reset_idle_timer()
@@ -263,7 +274,9 @@ class ManagedAgentSession:
             req_id = f"req-{self._rpc_seq}"
             self._turn_req_id = req_id
             self._turn_text = ""
+            self._turn_saw_activity = False
             self._rpc.busy = True
+            self._rpc.begin_turn_telemetry(req_id=req_id)
             if wait_reply:
                 self._turn_done = asyncio.get_running_loop().create_future()
 
@@ -394,6 +407,15 @@ class NamedSessionManager:
     def get_status(self, name: str) -> dict[str, Any] | None:
         sess = self._sessions.get(name)
         return sess.status() if sess is not None else None
+
+    def telemetry(self, *, limit: int = 25) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = []
+        for sess in self._sessions.values():
+            fn = getattr(sess, "telemetry", None)
+            if callable(fn):
+                items.extend(fn(limit=limit))
+        items.sort(key=lambda item: str(item.get("started_at") or ""), reverse=True)
+        return items[:limit]
 
     async def start(self) -> None:
         """Startup hook: initialize all sessions, boot start='always' ones, and start supervisor."""

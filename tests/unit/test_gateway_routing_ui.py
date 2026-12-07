@@ -1,0 +1,453 @@
+"""Unit tests for Phase 5 M3 Track 2 presence, routing engine, controller delegation, PARKED, and :22085/ui."""
+
+from __future__ import annotations
+
+import asyncio
+import re
+from datetime import datetime, timezone
+from typing import Any, cast
+
+import pytest
+from starlette.testclient import TestClient
+
+from mypai.gateway.api import create_http_app
+from mypai.gateway.backends import StubChatController
+from mypai.gateway.channels.base import OutboundResult
+from mypai.gateway.config import (
+    GatewayConfig,
+    NamedSessionConfig,
+    PresenceConfig,
+    RoutingConfig,
+    SilentHoursConfig,
+)
+from mypai.gateway.presence import PrincipalPresenceState
+from mypai.gateway.routing import (
+    DesktopBridgeClient,
+    PrincipalRoutingEngine,
+    parse_controller_verdict,
+)
+
+
+class _MemChannel:
+    name = "signal"
+    sse_connected = True
+
+    def __init__(self) -> None:
+        self.messages: list[dict[str, Any]] = []
+        self.polls: list[dict[str, Any]] = []
+
+    async def send_message(self, text: str, **kwargs: Any) -> OutboundResult:
+        self.messages.append({"text": text, **kwargs})
+        return OutboundResult(channel="signal", sent_ts=1700000000000 + len(self.messages))
+
+    async def send_reaction(self, emoji: str, target_ts: int) -> None:
+        return None
+
+    async def send_typing(self, *, active: bool = True) -> None:
+        return None
+
+    async def send_poll(self, question: str, options: list[str], **kwargs: Any) -> OutboundResult:
+        self.polls.append({"question": question, "options": options, **kwargs})
+        return OutboundResult(channel="signal", sent_ts=1700000050000 + len(self.polls))
+
+    async def terminate_poll(self, poll_ts: int) -> None:
+        return None
+
+
+class _FakeDesktopBridge(DesktopBridgeClient):
+    def __init__(self) -> None:
+        self.notifications: list[dict[str, Any]] = []
+        self.closed: list[int] = []
+
+    async def send_notification(
+        self,
+        *,
+        title: str,
+        body: str,
+        critical: bool = False,
+        actions: list[tuple[str, str]] | None = None,
+    ) -> int | None:
+        nid = 100 + len(self.notifications)
+        self.notifications.append(
+            {
+                "id": nid,
+                "title": title,
+                "body": body,
+                "critical": critical,
+                "actions": actions or [],
+            }
+        )
+        return nid
+
+    async def close_notification(self, notification_id: int) -> bool:
+        self.closed.append(notification_id)
+        return True
+
+
+class _FakeApprovals:
+    def __init__(self) -> None:
+        self.items: dict[str, dict[str, Any]] = {}
+        self._seq = 0
+
+    async def create_approval(self, **kwargs: Any) -> dict[str, Any]:
+        self._seq += 1
+        aid = f"AP-{self._seq:02d}"
+        parked = bool(kwargs.get("parked"))
+        item = {
+            "id": aid,
+            "source": kwargs["source"],
+            "title": kwargs["title"],
+            "summary": kwargs["summary"],
+            "risk": kwargs.get("risk", "normal"),
+            "status": "parked" if parked else "pending",
+            "routing_target": kwargs.get("routing_target"),
+            "delegated_to": kwargs.get("delegated_to"),
+            "delegation_verdict": kwargs.get("delegation_verdict"),
+            "desktop_notification_id": None,
+            "ttl_remaining_seconds": float(kwargs.get("ttl_seconds") or 300) if parked else None,
+            "created_at": "2026-12-07T18:00:00Z",
+        }
+        self.items[aid] = item
+        return item
+
+    async def resolve_approval(
+        self,
+        approval_id: str,
+        *,
+        decision: str,
+        resolved_by: str,
+        note: str | None = None,
+    ) -> dict[str, Any] | None:
+        item = self.items.get(approval_id)
+        if not item or item["status"] not in ("pending", "parked"):
+            return None
+        item["status"] = decision
+        item["resolved_by"] = resolved_by
+        item["note"] = note
+        return item
+
+    async def set_desktop_notification_id(self, approval_id: str, nid: int) -> None:
+        if approval_id in self.items:
+            self.items[approval_id]["desktop_notification_id"] = nid
+
+    async def deliver_to_channel(self, approval: dict[str, Any]) -> None:
+        approval["delivered_channel"] = True
+
+    async def park_pending(self, *, reason: str = "manual") -> list[dict[str, Any]]:
+        parked = []
+        for item in self.items.values():
+            if item["status"] == "pending":
+                item["status"] = "parked"
+                item["ttl_remaining_seconds"] = 240.0
+                parked.append(item)
+        return parked
+
+    async def unpark_all(self) -> list[dict[str, Any]]:
+        resumed = []
+        for item in self.items.values():
+            if item["status"] == "parked":
+                item["status"] = "pending"
+                resumed.append(item)
+        return resumed
+
+    async def list_open_approvals(self) -> list[dict[str, Any]]:
+        return [i for i in self.items.values() if i["status"] in ("pending", "parked")]
+
+    async def list_active_pending(self) -> list[dict[str, Any]]:
+        return [i for i in self.items.values() if i["status"] == "pending"]
+
+    async def list_approvals(self, *, status: str | None = None) -> list[dict[str, Any]]:
+        if status:
+            return [i for i in self.items.values() if i["status"] == status]
+        return list(self.items.values())
+
+
+class _FakeSessions:
+    def __init__(self, reply_text: str = "", *, sleep_s: float = 0.0) -> None:
+        self.reply_text = reply_text
+        self.sleep_s = sleep_s
+        self.calls: list[dict[str, Any]] = []
+        self._specs = {
+            "worker": NamedSessionConfig(name="worker", kind="agent", approver="peer-controller"),
+            "peer-controller": NamedSessionConfig(
+                name="peer-controller", kind="agent", approver=None
+            ),
+        }
+
+    def get(self, name: str) -> Any:
+        spec = self._specs.get(name)
+        if spec is None:
+            return None
+        return type("Sess", (), {"session_config": spec})()
+
+    def status(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "name": s.name,
+                "kind": s.kind,
+                "state": "idle",
+                "busy": False,
+                "peers_role": s.peers_role,
+                "approver": s.approver,
+                "turn_count": 1,
+                "cwd": str(s.cwd),
+            }
+            for s in self._specs.values()
+        ]
+
+    def telemetry(self, *, limit: int = 25) -> list[dict[str, Any]]:
+        return [
+            {
+                "session": "principal-chat",
+                "status": "completed",
+                "ttft_ms": 1850,
+                "duration_ms": 3200,
+                "uncached_tokens": 4100,
+                "cached_tokens": 35000,
+                "native_mcp_calls": 2,
+                "bash_calls": 0,
+                "advisor_yielded": 0,
+            }
+        ]
+
+    async def send_session(self, name: str, **kwargs: Any) -> dict[str, Any]:
+        self.calls.append({"name": name, **kwargs})
+        if self.sleep_s > 0:
+            await asyncio.sleep(self.sleep_s)
+        return {"name": name, "status": "completed", "text": self.reply_text}
+
+
+class _FakeDb:
+    async def ping(self) -> bool:
+        return True
+
+    async def fetch_recent_gateway_events(self, *, limit: int = 30) -> list[dict[str, Any]]:
+        return [
+            {
+                "id": 1,
+                "event_kind": "approval_parked",
+                "source": "worker",
+                "channel": "parked",
+                "summary": "[approval:AP-01 PARKED] Test item",
+                "created_at": "2026-12-07T18:01:00Z",
+            }
+        ]
+
+
+def test_presence_silent_hours_and_desktop_mobile_resolution() -> None:
+    cfg = PresenceConfig(
+        desktop_idle_afk_seconds=300,
+        mobile_silent_hours=SilentHoursConfig(
+            enabled=True, timezone="UTC", start="23:00", end="07:30"
+        ),
+        high_risk_bypass_silent_hours=True,
+    )
+    pres = PrincipalPresenceState(cfg)
+
+    day = datetime(2026, 12, 7, 14, 0, tzinfo=timezone.utc)
+    night = datetime(2026, 12, 7, 23, 30, tzinfo=timezone.utc)
+
+    # Desktop offline: day -> signal; night -> deferred/parked; high-risk -> signal (bypass)
+    assert pres.resolve_notification_target(now=day) == "signal"
+    assert pres.resolve_interactive_target(now=day) == "signal"
+    assert pres.resolve_notification_target(now=night) == "deferred"
+    assert pres.resolve_interactive_target(now=night) == "parked"
+    assert pres.resolve_interactive_target(high_risk=True, now=night) == "signal"
+
+    # Desktop becomes active -> AFK-to-active returns True and flips target to desktop; high-risk -> cc_both
+    flipped = pres.update_desktop_state(active=True, idle_ms=5000, now=day)
+    assert flipped is True
+    assert pres.resolve_notification_target(now=day) == "desktop"
+    assert pres.resolve_interactive_target(now=day) == "desktop"
+    assert pres.resolve_interactive_target(high_risk=True, now=day) == "cc_both"
+
+    # Newer mobile input flips preference to mobile during non-silent hours
+    later = datetime(2026, 12, 7, 14, 5, tzinfo=timezone.utc)
+    pres.record_mobile_input(now=later)
+    assert pres.preferred_channel(now=later) == "mobile"
+    assert pres.resolve_interactive_target(now=later) == "signal"
+
+    # Manual DND parks normal items and defers normal notifications
+    pres.set_manual_dnd(True, duration_seconds=600, now=later)
+    assert pres.resolve_notification_target(now=later) == "deferred"
+    assert pres.resolve_interactive_target(now=later) == "parked"
+    assert pres.resolve_interactive_target(high_risk=True, now=later) == "signal"
+
+
+def test_parse_controller_verdict_strict_and_ask_rule_bar() -> None:
+    v_ok = parse_controller_verdict(
+        '{"decision": "approve", "reason": "Reversible local lint run", "cited_rule": "workspace.lint"}'
+    )
+    assert v_ok.decision == "approve"
+
+    # Non-JSON fails safe to escalate_principal
+    v_bad = parse_controller_verdict("Sure, go ahead!")
+    assert v_bad.decision == "escalate_principal"
+
+    # Stricter rule/TELOS-cited bar for `ask`: approving without cited_rule downgrades!
+    v_ask_uncited = parse_controller_verdict(
+        '{"decision": "approve", "reason": "Looks fine", "answer": "Option A"}',
+        is_ask=True,
+    )
+    assert v_ask_uncited.decision == "escalate_principal"
+
+    v_ask_cited = parse_controller_verdict(
+        '{"decision": "approve", "reason": "Matches preference", "cited_rule": "USER/TELOS/PREFS.md#style", "answer": "Option A"}',
+        is_ask=True,
+    )
+    assert v_ask_cited.decision == "approve"
+    assert v_ask_cited.answer == "Option A"
+    assert v_ask_cited.cited_rule == "USER/TELOS/PREFS.md#style"
+
+
+@pytest.mark.asyncio
+async def test_routing_engine_delegation_high_risk_and_timeout_failsafe() -> None:
+    cfg = GatewayConfig(
+        bearer_token="tok",
+        routing=RoutingConfig(controller_sla_seconds=1.0),
+    )
+    ch = _MemChannel()
+    approvals = _FakeApprovals()
+    desktop = _FakeDesktopBridge()
+    pres = PrincipalPresenceState(cfg.presence)
+    pres.update_desktop_state(active=True, idle_ms=1000)
+
+    # 1. HIGH-RISK NEVER delegates -> CC BOTH (desktop CRITICAL + Signal)
+    sessions = _FakeSessions('{"decision": "approve", "reason": "ok"}')
+    engine = PrincipalRoutingEngine(
+        cfg,
+        None,
+        cast(Any, ch),
+        cast(Any, approvals),
+        None,
+        pres,
+        sessions=cast(Any, sessions),
+        desktop_bridge=desktop,
+    )
+    ap_high = await engine.route_approval(
+        source="worker", title="Force push", summary="git push -f", risk="high"
+    )
+    assert ap_high["status"] == "pending"
+    assert ap_high["routing_target"] == "cc_both"
+    assert len(sessions.calls) == 0
+    assert len(desktop.notifications) == 1
+    assert desktop.notifications[0]["critical"] is True
+
+    # 2. Normal-risk with approver=peer-controller auto-approves on valid JSON verdict
+    ap_norm = await engine.route_approval(
+        source="worker", title="Run ruff", summary="ruff check", risk="normal"
+    )
+    assert ap_norm["status"] == "approved"
+    assert ap_norm["resolved_by"] == "controller:peer-controller"
+    assert len(sessions.calls) == 1
+
+    # 3. Controller deny_adjust denies AND notifies principal
+    sessions_deny = _FakeSessions('{"decision": "deny_adjust", "reason": "Use --check only"}')
+    engine_deny = PrincipalRoutingEngine(
+        cfg,
+        None,
+        cast(Any, ch),
+        cast(Any, approvals),
+        None,
+        pres,
+        sessions=cast(Any, sessions_deny),
+        desktop_bridge=desktop,
+    )
+    ap_denied = await engine_deny.route_approval(
+        source="worker", title="Format repo", summary="ruff format", risk="normal"
+    )
+    assert ap_denied["status"] == "denied"
+    assert "deny_adjust" in (ap_denied.get("note") or "")
+    assert any("Controller denied" in n["title"] for n in desktop.notifications)
+
+    # 4. Controller timeout fails safe to interactive escalation (never fail-open)
+    sessions_slow = _FakeSessions('{"decision": "approve", "reason": "late"}', sleep_s=2.0)
+    engine_slow = PrincipalRoutingEngine(
+        cfg,
+        None,
+        cast(Any, ch),
+        cast(Any, approvals),
+        None,
+        pres,
+        sessions=cast(Any, sessions_slow),
+        desktop_bridge=desktop,
+    )
+    ap_esc = await engine_slow.route_approval(
+        source="worker", title="Slow review", summary="check", risk="normal"
+    )
+    assert ap_esc["status"] == "pending"
+
+    # 5. Manual DND parks approval + parks ask with async_follow_up=True
+    pres.set_manual_dnd(True)
+    ap_parked = await engine.route_approval(
+        source="api", title="Night task", summary="deploy?", risk="normal"
+    )
+    assert ap_parked["status"] == "parked"
+
+    ask_parked = await engine.route_ask(
+        source="api", question="Choose tier?", options=["Fast", "Thorough"]
+    )
+    assert ask_parked["status"] == "parked"
+    assert ask_parked["async_follow_up"] is True
+
+    # Unpark resumes parked approval
+    pres.set_manual_dnd(False)
+    unpark = await engine.unpark_all(trigger="signal:/unpark")
+    assert unpark["resumed_approvals"] == 1
+    assert approvals.items[ap_parked["id"]]["status"] == "pending"
+
+
+def test_control_plane_ui_and_overview_auth() -> None:
+    cfg = GatewayConfig(bearer_token="secret-bearer")
+    ch = _MemChannel()
+    db = _FakeDb()
+    approvals = _FakeApprovals()
+    pres = PrincipalPresenceState(cfg.presence)
+    sessions = _FakeSessions()
+    routing = PrincipalRoutingEngine(
+        cfg, None, cast(Any, ch), cast(Any, approvals), None, pres, sessions=cast(Any, sessions)
+    )
+    app = create_http_app(
+        config=cfg,
+        db=cast(Any, db),
+        channel=cast(Any, ch),
+        approvals=cast(Any, approvals),
+        chat=StubChatController(),
+        sessions=cast(Any, sessions),
+        presence=pres,
+        routing=routing,
+        probe_external_overview=False,
+    )
+    client = TestClient(app)
+
+    # /v1/overview stays protected by Bearer auth
+    assert client.get("/v1/overview").status_code == 401
+    r_api = client.get("/v1/overview", headers={"Authorization": "Bearer secret-bearer"})
+    assert r_api.status_code == 200
+    body = r_api.json()
+    assert "daemons" in body and "presence" in body and "agents" in body and "telemetry" in body
+    assert len(body["agents"]) == 2
+    assert body["telemetry"][0]["ttft_ms"] == 1850
+
+    # /ui renders zero-build-step HTML directly on localhost with per-process read-only UI token
+    r_ui = client.get("/ui")
+    assert r_ui.status_code == 200
+    assert "MyPAI Control Plane" in r_ui.text
+    m = re.search(r'const UI_TOKEN = "([^"]+)"', r_ui.text)
+    assert m is not None
+    ui_token = m.group(1)
+
+    # /ui/overview requires X-UI-Token (prevents cross-origin reads)
+    assert client.get("/ui/overview").status_code == 403
+    r_data = client.get("/ui/overview", headers={"X-UI-Token": ui_token})
+    assert r_data.status_code == 200
+    assert r_data.json()["daemons"]["gateway"]["ok"] is True
+
+    # Presence & DND endpoints require Bearer auth
+    r_dnd = client.post(
+        "/v1/presence/dnd",
+        headers={"Authorization": "Bearer secret-bearer"},
+        json={"enabled": True, "duration_seconds": 120},
+    )
+    assert r_dnd.status_code == 200
+    assert r_dnd.json()["manual_dnd"] is True

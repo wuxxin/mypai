@@ -811,8 +811,11 @@ async function main() {
       }
     }
   }
-  setTimeout(runPager, 60 * 1000).unref()
-  setInterval(runPager, 5 * 60 * 1000).unref()
+  // macOS launchd pager (SchedulerWatch / CloudPager) is retired on Linux unless explicitly opted in.
+  if (process.platform === "darwin" || process.env.LIFEOS_PULSE_PAGER === "1") {
+    setTimeout(runPager, 60 * 1000).unref()
+    setInterval(runPager, 5 * 60 * 1000).unref()
+  }
 
   // Drop state for jobs the config no longer declares. A renamed or deleted
   // job otherwise leaves its JobState behind forever — it accumulates in

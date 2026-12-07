@@ -16,6 +16,7 @@ from mypai.gateway.channels.base import OutboundResult
 from mypai.gateway.config import (
     GatewayConfig,
     NamedSessionConfig,
+    load_gateway_file,
     load_named_sessions,
     parse_idle_duration,
 )
@@ -99,48 +100,68 @@ def test_parse_idle_duration() -> None:
         parse_idle_duration(True)
 
 
-def test_load_named_sessions_from_repo_mypai_yml(tmp_path: Path) -> None:
+def test_load_named_sessions_from_repo_gateway_yml(tmp_path: Path) -> None:
     # Explicit no-magic behavior: None -> [], missing file -> FileNotFoundError
     assert load_named_sessions(None) == []
     with pytest.raises(FileNotFoundError):
         load_named_sessions(tmp_path / "nonexistent.yml")
 
-    sessions = load_named_sessions(REPO_ROOT / "mypai.yml")
-    assert len(sessions) >= 1
+    # Legacy embedded gateway: block in mypai.yml must fail clearly (no silent fallback)
+    legacy = tmp_path / "legacy.yml"
+    legacy.write_text("gateway:\n  sessions:\n    - name: principal-chat\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="legacy embedded"):
+        load_gateway_file(legacy)
+
+    file_cfg = load_gateway_file(REPO_ROOT / "config" / "gateway.yml")
+    assert file_cfg.ui.enabled is True
+    assert file_cfg.routing.controller_sla_seconds == 30.0
+    sessions = file_cfg.sessions
+    assert len(sessions) >= 2
+
     chat = next(s for s in sessions if s.name == "principal-chat")
     assert chat.kind == "chat"
     assert chat.enabled is True
     assert chat.start == "on_demand"
     assert chat.unload_on_idle == 3600.0
     assert chat.peers_role == "coordinator"
+    assert chat.approver is None
+    assert chat.skip_default_lifeos_prompt is True
+    assert chat.config_overlay is not None and chat.config_overlay.name == "principal-chat.yml"
     assert chat.should_restart_on_crash is False
+
+    controller = next(s for s in sessions if s.name == "peer-controller")
+    assert controller.kind == "agent"
+    assert controller.enabled is True
+    assert controller.peers_role == "normal"
+    assert controller.approver is None
+    assert controller.turn_timeout_seconds == 30.0
 
 
 def test_load_named_sessions_custom_multi_session_yaml(tmp_path: Path) -> None:
-    yml = tmp_path / "mypai.yml"
+    yml = tmp_path / "gateway.yml"
     yml.write_text(
         """
 schema_version: 1
-name: mypai
-gateway:
-  sessions:
-    - name: principal-chat
-      kind: chat
-      enabled: true
-      start: on_demand
-      unload_on_idle: 45m
-      peers_role: limited
-    - name: peer-controller
-      kind: agent
-      enabled: true
-      start: always
-      unload_on_idle: never
-      peers_role: coordinator
-    - name: experimental-worker
-      kind: agent
-      enabled: false
-      start: on_demand
-      unload_on_idle: 10m
+sessions:
+  - name: principal-chat
+    kind: chat
+    enabled: true
+    start: on_demand
+    unload_on_idle: 45m
+    peers_role: limited
+    approver: peer-controller
+  - name: peer-controller
+    kind: agent
+    enabled: true
+    start: always
+    unload_on_idle: never
+    peers_role: coordinator
+    approver: null
+  - name: experimental-worker
+    kind: agent
+    enabled: false
+    start: on_demand
+    unload_on_idle: 10m
 """,
         encoding="utf-8",
     )
@@ -152,31 +173,61 @@ gateway:
     ]
     assert sessions[0].unload_on_idle == 2700.0
     assert sessions[0].peers_role == "limited"
+    assert sessions[0].approver == "peer-controller"
     assert sessions[0].should_restart_on_crash is False
 
     assert sessions[1].kind == "agent"
     assert sessions[1].start == "always"
     assert sessions[1].unload_on_idle is None
     assert sessions[1].peers_role == "coordinator"
+    assert sessions[1].approver is None
     assert sessions[1].should_restart_on_crash is True
 
     assert sessions[2].enabled is False
+
+
+def test_gateway_approver_safety_invariants(tmp_path: Path) -> None:
+    self_ref = tmp_path / "self.yml"
+    self_ref.write_text(
+        "sessions:\n  - name: a\n    approver: a\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="cannot designate itself"):
+        load_gateway_file(self_ref)
+
+    unknown = tmp_path / "unknown.yml"
+    unknown.write_text(
+        "sessions:\n  - name: a\n    approver: ghost\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="unknown approver"):
+        load_gateway_file(unknown)
+
+    chain = tmp_path / "chain.yml"
+    chain.write_text(
+        "sessions:\n"
+        "  - name: worker\n    approver: mid\n"
+        "  - name: mid\n    approver: top\n"
+        "  - name: top\n    approver: null\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="delegation chains are forbidden"):
+        load_gateway_file(chain)
 
 
 def test_load_named_sessions_rejects_duplicates(tmp_path: Path) -> None:
     yml = tmp_path / "dup.yml"
     yml.write_text(
         """
-gateway:
-  sessions:
-    - name: principal-chat
-      kind: chat
-    - name: principal-chat
-      kind: agent
+sessions:
+  - name: principal-chat
+    kind: chat
+  - name: principal-chat
+    kind: agent
 """,
         encoding="utf-8",
     )
-    with pytest.raises(ValueError, match="duplicate"):
+    with pytest.raises(ValueError, match="(?i)duplicate"):
         load_named_sessions(yml)
 
 

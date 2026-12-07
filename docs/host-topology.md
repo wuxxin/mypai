@@ -46,7 +46,7 @@ flowchart LR
 
 - **No `launchd`, no `cron` daemon, no macOS APIs** (`osascript`, `pbcopy`, Keychain, Seatbelt, iMessage, HealthKit, menubar).
 - **Systemd user bus boundary:** `sandbox-ctl` mounts a private `TemporaryFileSystem=/run/user/1000` exposing only named sockets (PipeWire, PulseAudio, Podman) — `/run/user/1000/bus` is absent *inside* interactive sessions, so `systemctl --user` fails there by design.
-- **Two process-visibility domains:** Every interactive `omp`/`agy` session runs in its own sandboxed transient unit; `mypai.service` runs Pulse (`:31337`) alongside two supervised sidecars — `mypai-principal-gateway --config $HOME/.config/mypai/mypai.yml` (`:22085`) and `dagu start-all --config $HOME/.config/dagu/config.yaml` (`:22080`) — inside the persistent service sandbox (`hooks.install` syncs `mypai.yml` → `~/.config/mypai/mypai.yml`, where `gateway.sessions` declares Phase 4 `principal-chat` at `0 MiB` `omp` RAM when `idle`). They share files, logs, and localhost ports, but `/proc/<pid>/environ` returns `EACCES` across sandboxes. Anything keyed on `PI_SESSION_ID` env tags therefore runs **in-process** inside `OmpHooksBridge.ts` (the 120 s `SessionTree.ts` reaper loop).
+- **Two process-visibility domains:** Every interactive `omp`/`agy` session runs in its own sandboxed transient unit; `mypai.service` runs Pulse (`:31337`, hooks/observability HTTP server) alongside two supervised sidecars — `mypai-principal-gateway --config $HOME/.config/mypai/gateway.yml` (`:22085`) and `dagu start-all --config $HOME/.config/dagu/config.yaml` (`:22080`) — inside the persistent service sandbox (`hooks.install` syncs `config/gateway.yml` → `~/.config/mypai/gateway.yml`, where `sessions:` declares on-demand `principal-chat` and `peer-controller` at `0 MiB` `omp` RAM when `idle`). They share files, logs, and localhost ports, but `/proc/<pid>/environ` returns `EACCES` across sandboxes. Anything keyed on `PI_SESSION_ID` env tags therefore runs **in-process** inside `OmpHooksBridge.ts` (the 120 s `SessionTree.ts` reaper loop).
 - **Secrets:** macOS Keychain is replaced by host-side KeePassXC injection (`sandbox-ctl secret` + `mypai-secrets.service` → RAM-only `0600` `%t/sandbox-ctl/mypai.env`, never touching disk and never exposing KeePassXC inside the sandbox) + `omp` native `secrets.enabled` SIMD value redaction. Zero raw keys sit in `<configRoot>/.env`.
 - **Linux `seccomp` file-change tracking (`omp >=19.4.1.r122`):** Works out of the box under both `sandbox-ctl` engines (`systemd` and `bwrap`); keep `seccomp`/`process_vm_readv`/`ioctl` unblocked, avoid `ProtectProc=noaccess`/`ProcSubset=pid`, and keep host `kernel.yama.ptrace_scope <= 1`. See [`docs/omp-runtime.md`](omp-runtime.md#5-linux-seccomp-file-change-tracking-sandbox-requirements) for the full contract.
 
@@ -60,9 +60,9 @@ All local services use unprivileged ports in **`20000`–`29000`** (below Linux'
 
 | Port | Service | Status | Role |
 | ---: | :--- | :--- | :--- |
-| [`31337`](http://localhost:31337) | Pulse Dashboard (`bun`, `mypai.service`) | Active | LifeOS dashboard, observability, job runner |
-| [`22085`](http://localhost:22085/health) | `mypai-principal-gateway` (`mypai.service` sidecar, `--config $HOME/.config/mypai/mypai.yml`) | Active | Deterministic Signal I/O, atomic approvals, polls, attachments, `/workflow`, Phase 4 `principal-chat` (`0 MiB` when `idle`) |
-| [`22080`](http://localhost:22080) | `Dagu` v2.28.1 (`mypai.service` sidecar, `--config $HOME/.config/dagu/config.yaml`) | Active | Workflow engine, Web UI, scheduler (`local`/`cloud` queues), built-in `/mcp` |
+| [`31337`](http://localhost:31337) | Pulse (`bun`, `mypai.service`) | Active | Strictly hooks/observability HTTP server (`observability.ts`, VoiceServer, telemetry; job clocks retired to Dagu) |
+| [`22085`](http://localhost:22085/health) | `mypai-principal-gateway` (`mypai.service` sidecar, `--config $HOME/.config/mypai/gateway.yml`) | Active | Deterministic Signal I/O, Track 2 presence/delegated routing, `PARKED` queue, read-only `/ui`, generic named sessions (`0 MiB` when `idle`) |
+| [`22080`](http://localhost:22080) | `Dagu` v2.28.1 (`mypai.service` sidecar, `--config $HOME/.config/dagu/config.yaml`) | Active | Workflow engine, Web UI, LifeOS & user scheduler (`local`/`cloud` queues), built-in `/mcp` |
 | `5432` | PostgreSQL 18 (`pgvector` + `pgroonga`) | Active | `mypai_gateway` state, approvals, dedup, hybrid RRF chat recall (TCP wire protocol) |
 
 ### Host Inference & Integration Plane (`submodules/agents-shared`)
@@ -113,35 +113,25 @@ Hardware: AMD Radeon RX 7900 XTX (**24,560 MiB / 24 GiB** dGPU VRAM, `gfx1100` /
 
 ---
 
-## 6. Scheduling: Pulse `[[job]]`s, Dagu (`:22080`) & Native LifeOS `WORKFLOWS` Bridge
+## 6. Scheduling: Dagu (`:22080`) & Pulse Retirement (Phase 5 M3)
 
-Periodic LifeOS clocks currently run inside `mypai.service` Pulse, while new multimodal, hybrid coding, and scheduled digest pipelines run on **Dagu (`:22080`)** (sidecar in `mypai.service`, canonical DAGs in `workflows/dagu/dags/`). Full Pulse/Vigil consolidation onto Dagu is scheduled for Phase 5.
+Scheduled LifeOS clocks and maintenance pipelines now run in **Dagu (`:22080`)** (`workflows/dagu/dags/`, `queue: local`), while **Pulse (`:31337`)** serves strictly as the hooks/observability HTTP server (`observability.ts`, VoiceServer, telemetry APIs).
 
-### Current Pulse `[[job]]` Roster (`USER/CONFIG/PULSE.user.toml`)
+### Retired Background Poll & Pager Loops
 
-| Job | Cadence | Replaces |
+- **`workflows-dispatcher` & `lifeos-workflows-tick`:** Retired in Phase 5 M3 (`bin/lifeos-workflows-tick.ts` removed); Dagu evaluates cron schedules and run history natively.
+- **Per-minute `statusline-refresh`:** Retired; the compiled Rust `statusline-fast` binary (`LIFEOS/STATUSLINE/fast/`) is built and `.proven` for low-overhead statusline rendering.
+- **Linux `SchedulerWatch` / `CloudPager` pagers:** Retired in `LIFEOS/PULSE/pulse.ts` on Linux (macOS `launchd` freeze/cloud pagers run only on `darwin` or when `LIFEOS_PULSE_PAGER=1` is explicitly set).
+
+### Scheduled LifeOS DAG Roster (`workflows/dagu/dags/`)
+
+| DAG | Schedule | Command / Entrypoint |
 | :--- | :--- | :--- |
-| `conduit-capture` | `*/2 * * * *` | `com.lifeos.conduit` capture |
-| `vigil-tick` | `*/5 * * * *` | `com.lifeos.vigil` (`VIGIL_SEND=off`, shadow mode) |
-| `conduit-insight` | `7 * * * *` | `com.lifeos.conduit.insight` |
-| `deriver-hypothesize` | `15 3 * * *` | `com.lifeos.deriver` |
-| `session-tree-sweep` | `*/2 * * * *` | `com.lifeos.orphanreaper` (paired with `OmpHooksBridge` in-sandbox reaper) |
-
-### Adopting Native LifeOS `WORKFLOWS` Without Modifying Host `systemd`
-To run upstream declarative `LIFEOS/WORKFLOWS` definitions with **zero** host `systemd` unit generation and minimal upstream diff:
-
-1. `mypai.yml` installs [`bin/lifeos-workflows-tick.ts`](../bin/lifeos-workflows-tick.ts) to `~/.local/bin/lifeos-workflows-tick`.
-2. Add **one** 1-minute clock job to `USER/CONFIG/PULSE.user.toml`:
-
-    ```toml
-    [[job]]
-    name = "workflows-clock"
-    schedule = "* * * * *"
-    command = "lifeos-workflows-tick"
-    ```
-
-3. Place stock workflow definitions in `USER/WORKFLOWS/` (or `LIFEOS/WORKFLOWS/definitions/`). `lifeos-workflows-tick` evaluates 5-field cron schedules idempotently per minute (state in `USER/MEMORY/STATE/workflows-clock.json`), delegates to `LIFEOS/WORKFLOWS/clock/tick.ts` if upstream adds one, and runs due workflows via `LIFEOS/WORKFLOWS/cli.ts` or the definition's `command` inside Pulse's environment.
-4. Remove any duplicate `[[job]]` entry from `PULSE.user.toml` once its workflow definition is active — keep **exactly one** clock per job.
+| `lifeos-vigil-tick` | `*/5 * * * *` | `bun "$LIFEOS_DIR/VIGIL/Tick.ts"` (headless Vigil check-in tick) |
+| `lifeos-cost-aggregation` | `*/15 * * * *` | `bun run "$LIFEOS_DIR/PULSE/Performance/cost-aggregator.ts"` |
+| `lifeos-memory-consolidation` | `0 3 * * *` | `TOOLS/SessionHarvester.ts --recent 20` → `TOOLS/LearningPatternSynthesis.ts --week` |
+| `lifeos-state-log-pruning` | `30 3 * * *` | [`bin/lifeos-state-prune`](../bin/lifeos-state-prune) `--json` (atomic cap for `STATE/workflows` & `OBSERVABILITY/*.jsonl`) |
+| `lifeos-proposal-gc` | `45 3 * * *` | `bun run "$LIFEOS_DIR/TOOLS/ProposalGC.ts" --auto` |
 
 ---
 

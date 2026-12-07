@@ -6,6 +6,7 @@ import asyncio
 import base64
 import json
 import logging
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from typing import Any, Literal
 
@@ -164,6 +165,7 @@ class LifeOSChatController:
 
         self._last_seen_event_id: int = 0
         self._last_inbound_envelope_ts: int | None = None
+        self._deferred_consumer: Callable[[], Awaitable[list[dict[str, Any]]]] | None = None
         self._typing_task: asyncio.Task[None] | None = None
         self._typing_active: bool = False
         self._bg_tasks: set[asyncio.Task[Any]] = set()
@@ -207,8 +209,17 @@ class LifeOSChatController:
     def status(self) -> dict[str, Any]:
         return self._rpc.status()
 
+    def telemetry(self, *, limit: int = 20) -> list[dict[str, Any]]:
+        return self._rpc.telemetry_snapshot(limit=limit)
+
     def record_restart(self) -> None:
         self._rpc.record_restart()
+
+    def set_deferred_consumer(
+        self, consumer: Callable[[], Awaitable[list[dict[str, Any]]]] | None
+    ) -> None:
+        """Attach Track 2 deferred notification digest consumer injected on next chat turn."""
+        self._deferred_consumer = consumer
 
     def _cancel_typing_keepalive(self) -> None:
         """Stop periodic typing refreshes after a reply has already been sent."""
@@ -413,20 +424,37 @@ class LifeOSChatController:
         return "\n\n".join(sections)
 
     async def _fetch_unseen_gateway_activity(self) -> str:
-        """Fetch operational gateway events recorded since the last turn."""
-        if self._db is None:
-            return ""
-        try:
-            events = await self._db.fetch_gateway_events_since(self._last_seen_event_id)
-        except Exception:
-            return ""
-        if not events:
-            return ""
-        self._last_seen_event_id = max(self._last_seen_event_id, max(int(e["id"]) for e in events))
-        lines = ["[Gateway activity since last message]"]
-        for ev in events:
-            lines.append(f"- {ev['summary']}")
-        return "\n".join(lines)
+        """Fetch operational gateway events & undelivered deferred notifications since last turn."""
+        sections: list[str] = []
+        if self._db is not None:
+            try:
+                events = await self._db.fetch_gateway_events_since(self._last_seen_event_id)
+            except Exception:
+                events = []
+            if events:
+                self._last_seen_event_id = max(
+                    self._last_seen_event_id, max(int(e["id"]) for e in events)
+                )
+                lines = ["[Gateway activity since last message]"]
+                for ev in events:
+                    lines.append(f"- {ev['summary']}")
+                sections.append("\n".join(lines))
+
+        if self._deferred_consumer is not None:
+            try:
+                deferred = await self._deferred_consumer()
+            except Exception:
+                deferred = []
+            if deferred:
+                lines = ["[Deferred notifications while away/silent]"]
+                for item in deferred:
+                    title = f"{item['title']}: " if item.get("title") else ""
+                    lines.append(
+                        f"- [{item.get('source', 'api')}] {title}{str(item.get('body', ''))[:240]}"
+                    )
+                sections.append("\n".join(lines))
+
+        return "\n\n".join(sections)
 
     def _on_unexpected_exit(self, rc: int | None, prev_state: str) -> None:
         if self._turn_done is not None and not self._turn_done.done():
@@ -672,6 +700,7 @@ class LifeOSChatController:
         self._turn_notified_texts.clear()
         self._turn_aborted = False
         self._rpc.busy = True
+        self._rpc.begin_turn_telemetry(req_id=req_id)
         self._turn_done = asyncio.get_running_loop().create_future()
 
         cmd: dict[str, Any] = {

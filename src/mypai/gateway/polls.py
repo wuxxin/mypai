@@ -18,7 +18,7 @@ log = logging.getLogger(__name__)
 
 def _row_to_dict(row: Any) -> dict[str, Any]:
     out = dict(row)
-    for key in ("created_at", "expires_at", "resolved_at"):
+    for key in ("created_at", "expires_at", "resolved_at", "parked_at"):
         val = out.get(key)
         if isinstance(val, datetime):
             out[key] = iso_utc(val)
@@ -138,6 +138,54 @@ class PollService:
                 "SELECT * FROM principal_polls ORDER BY created_at DESC LIMIT $1",
                 limit,
             )
+        return [_row_to_dict(r) for r in rows]
+
+    async def list_open_polls(self) -> list[dict[str, Any]]:
+        rows = await self._db.pool.fetch(
+            """
+            SELECT * FROM principal_polls
+            WHERE (status = 'pending' AND (expires_at IS NULL OR expires_at > now()))
+               OR status = 'parked'
+            ORDER BY created_at ASC
+            """
+        )
+        return [_row_to_dict(r) for r in rows]
+
+    async def park_pending(self) -> list[dict[str, Any]]:
+        rows = await self._db.pool.fetch(
+            """
+            UPDATE principal_polls
+            SET status = 'parked',
+                ttl_remaining_seconds = GREATEST(
+                    30.0,
+                    EXTRACT(EPOCH FROM (expires_at - now()))
+                ),
+                parked_at = now(),
+                expires_at = NULL,
+                routing_target = 'parked'
+            WHERE status = 'pending' AND expires_at > now()
+            RETURNING *
+            """
+        )
+        return [_row_to_dict(r) for r in rows]
+
+    async def unpark_all(self) -> list[dict[str, Any]]:
+        default_ttl = float(self._cfg.approval_default_ttl_seconds)
+        rows = await self._db.pool.fetch(
+            """
+            UPDATE principal_polls
+            SET status = 'pending',
+                expires_at = now() + make_interval(
+                    secs => GREATEST(30.0, COALESCE(ttl_remaining_seconds, $1))
+                ),
+                parked_at = NULL,
+                routing_target = $2
+            WHERE status = 'parked'
+            RETURNING *
+            """,
+            default_ttl,
+            self._channel.name,
+        )
         return [_row_to_dict(r) for r in rows]
 
     async def handle_vote(

@@ -67,7 +67,7 @@ async function fire(pi: MockPi, event: string, payload: unknown, ctx?: unknown):
 }
 
 let instance = 0;
-const envKeys = ["OMP_BRIDGE_SETTINGS", "LIFEOS_CONFIG_ROOT", "OMP_BRIDGE_LOG", "OMP_SESSION_ID", "OMP_VOICE", "OMP_EPHEMERAL", "OMP_BRIDGE_STDERR", "OMP_BRIDGE_STATS"];
+const envKeys = ["OMP_BRIDGE_SETTINGS", "LIFEOS_CONFIG_ROOT", "OMP_BRIDGE_LOG", "OMP_SESSION_ID", "OMP_VOICE", "OMP_EPHEMERAL", "OMP_BRIDGE_STDERR", "OMP_BRIDGE_STATS", "OMP_PRINCIPAL_APPROVALS", "MYPAI_PRINCIPAL_ROUTING"];
 
 interface Scenario {
   dir: string;
@@ -592,7 +592,7 @@ appendFileSync(${JSON.stringify(eventsPath)}, txt + "\\n");
     expect(resultIds).toEqual(["p1", "p2", "p3"]);
   });
 
-  test("bidirectional tool_approval_requested mirrors to principal gateway and calls resolveToolApproval", async () => {
+  test("OmpHooksBridge leaves tool_approval_requested gateway routing to PrincipalIoExtension", async () => {
     const s = fixture(() => ({}));
     const received: unknown[] = [];
     const srv = Bun.serve({
@@ -604,19 +604,10 @@ appendFileSync(${JSON.stringify(eventsPath)}, txt + "\\n");
     });
     const prevUrl = process.env.PRINCIPAL_GATEWAY_URL;
     const prevTok = process.env.PRINCIPAL_GATEWAY_TOKEN;
-    const prevFlag = process.env.OMP_PRINCIPAL_APPROVALS;
     try {
       const pi = await bootAndLoad(s);
       process.env.PRINCIPAL_GATEWAY_URL = `http://127.0.0.1:${srv.port}`;
       process.env.PRINCIPAL_GATEWAY_TOKEN = "test-bridge-token";
-      process.env.OMP_PRINCIPAL_APPROVALS = "1";
-      const resolved: Array<[string, string]> = [];
-      const ctx = {
-        resolveToolApproval: (id: string, answer: string) => {
-          resolved.push([id, answer]);
-          return true;
-        },
-      };
       await fire(
         pi,
         "tool_approval_requested",
@@ -628,19 +619,16 @@ appendFileSync(${JSON.stringify(eventsPath)}, txt + "\\n");
           reason: "Run deploy script?",
           prompt: { full: "Run deploy script?" },
         },
-        ctx,
+        { resolveToolApproval: () => true },
       );
-      await Bun.sleep(50);
-      expect(received).toHaveLength(1);
-      expect(resolved).toEqual([["ap-local-1", "once"]]);
+      await Bun.sleep(40);
+      expect(received).toHaveLength(0);
     } finally {
       srv.stop(true);
       if (prevUrl === undefined) delete process.env.PRINCIPAL_GATEWAY_URL;
       else process.env.PRINCIPAL_GATEWAY_URL = prevUrl;
       if (prevTok === undefined) delete process.env.PRINCIPAL_GATEWAY_TOKEN;
       else process.env.PRINCIPAL_GATEWAY_TOKEN = prevTok;
-      if (prevFlag === undefined) delete process.env.OMP_PRINCIPAL_APPROVALS;
-      else process.env.OMP_PRINCIPAL_APPROVALS = prevFlag;
     }
   });
 

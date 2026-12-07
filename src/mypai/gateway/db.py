@@ -339,6 +339,19 @@ class GatewayDatabase:
         )
         return [dict(r) for r in rows]
 
+    async def fetch_recent_gateway_events(self, *, limit: int = 30) -> list[dict[str, Any]]:
+        rows = await self.pool.fetch(
+            """
+            SELECT id, event_kind, source, channel, summary, payload, created_at, expires_at
+            FROM principal_gateway_events
+            WHERE expires_at > now()
+            ORDER BY id DESC
+            LIMIT $1
+            """,
+            limit,
+        )
+        return [dict(r) for r in rows]
+
     async def prune_expired_gateway_events(self) -> int:
         rows = await self.pool.fetch(
             """
