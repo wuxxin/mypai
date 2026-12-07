@@ -234,11 +234,12 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
         idempotency_key: str | None = None,
         source: str | None = None,
     ) -> dict[str, Any]:
-        """Send a Signal notification in plain text, Markdown->styled, or structured card mode (optional spoiler).
+        """Send a principal notification in plain text, Markdown->styled, or structured card mode (optional spoiler).
 
         For mode='structured', pass `fields` as a flat string->string object (e.g.
         {"Router": "15 models", "Dagu": "3 DAGs"}), never a list of {name, value} items.
         Leave `source` unset to inherit $MYPAI_PRINCIPAL_SOURCE cleanly.
+        Example: {"mode": "structured", "title": "Nightly Backup", "fields": {"Status": "OK", "Size": "1.2 GB"}}
         """
         return await gw.notify(
             text,
@@ -268,9 +269,9 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
     ) -> dict[str, Any]:
         """Send a native Signal poll; closes automatically on vote (single-choice) or timeout with default_option.
 
-        Pass `options` as a list of 2+ strings (e.g. ["Option A", "Option B"]; when calling via
-        CLI wrapper, repeat `--options "Option A" --options "Option B"`). Prefer `mode='async'`
-        from `principal-chat` so the vote is delivered back automatically as the next turn.
+        Pass `options` as a list of 2+ strings. Prefer `mode='async'` from `principal-chat`
+        so the vote is delivered back automatically as the next turn.
+        Example: {"question": "Deploy now?", "options": ["Deploy", "Wait"], "mode": "async", "ttl_seconds": 300}
         """
         normalized_options = list(options)
         if len(normalized_options) == 1 and normalized_options[0].strip().startswith("["):
@@ -302,7 +303,10 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
         idempotency_key: str | None = None,
         source: str | None = None,
     ) -> dict[str, Any]:
-        """Request explicit principal approval via Signal; supports blocking wait or async webhook."""
+        """Request explicit principal approval via gateway; supports blocking wait or async webhook.
+
+        Example: {"title": "Push branch", "summary": "git push origin feature/m1", "risk": "normal", "mode": "wait", "ttl_seconds": 300}
+        """
         return await gw.ask_approval(
             title=title,
             summary=summary,
@@ -316,7 +320,10 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
 
     @mcp.tool()
     async def principal_list_approvals(status: str | None = None) -> dict[str, Any]:
-        """List principal approval requests (optionally filtered by status: pending|approved|denied|expired)."""
+        """List principal approval requests (optionally filtered by status: pending|parked|approved|denied|expired).
+
+        Example: {"status": "pending"}
+        """
         return await gw.list_approvals(status=status)
 
     @mcp.tool()
@@ -328,7 +335,10 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
         idempotency_key: str | None = None,
         source: str | None = None,
     ) -> dict[str, Any]:
-        """Send a proactive opener to the principal and persist its conversation seed (0 omp RAM until reply)."""
+        """Send a proactive opener to the principal and persist its conversation seed (0 omp RAM until reply).
+
+        Example: {"topic": "morning-brief", "message": "3 tasks ready for review. Want details?", "context_ref": {"source": "dagu"}}
+        """
         return await gw.start_conversation(
             topic=topic,
             message=message,
@@ -347,12 +357,16 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
 
         Use sparsely: reactions trigger the same notification sound as a new message on Signal
         Mobile. Best reserved for signaling that a complex/long-running task is underway (e.g. ⏳).
+        Example: {"emoji": "⏳"}
         """
         return await gw.react(emoji, target_ts=target_ts)
 
     @mcp.tool()
     async def principal_gateway_health() -> dict[str, Any]:
-        """Check health of mypai-principal-gateway (:22085), Postgres, and Signal SSE connection."""
+        """Check health of mypai-principal-gateway (:22085), Postgres, and Signal SSE connection.
+
+        Example: {}
+        """
         return await gw.health()
 
     return mcp

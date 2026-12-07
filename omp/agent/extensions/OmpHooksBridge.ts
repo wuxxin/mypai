@@ -73,8 +73,9 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { homedir, tmpdir } from "os";
 import { join } from "path";
-import type { Timer } from "node:timers";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+
+type SweepTimer = ReturnType<typeof setInterval>;
 
 const HOME = homedir();
 // The payload dir (LIFEOS/) and the harness settings root are two different places.
@@ -613,7 +614,7 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
   // none (probed 2026-11-20). And the scheduler lives on ctx, not pi: ExtensionAPI has no
   // setInterval (types.ts puts it on ExtensionContext); a `pi.setInterval` guard silently never armed.
   let sweepArmed = false;
-  let sweepTimer: Timer | null = null; // node:timers.Timer, the handle ctx.setInterval returns
+  let sweepTimer: SweepTimer | null = null; // timer handle returned by ctx.setInterval
   const readSessionId = (ctx: unknown): string | undefined => {
     if (!ctx || typeof ctx !== "object" || !("sessionManager" in ctx)) return undefined;
     const sm = ctx.sessionManager;
@@ -640,7 +641,7 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
     const scheduler = ctx.setInterval;
     if (typeof scheduler !== "function") return;
     if (sweepTimer && "clearTimer" in ctx && typeof ctx.clearTimer === "function") {
-      try { (ctx.clearTimer as (t: Timer) => void)(sweepTimer); } catch { /* engine clears it on shutdown anyway */ }
+      try { (ctx.clearTimer as (t: SweepTimer) => void)(sweepTimer); } catch { /* engine clears it on shutdown anyway */ }
     }
     sweepSid = sid;
     sweepArmed = true;

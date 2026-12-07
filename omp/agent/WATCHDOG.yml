@@ -1,5 +1,6 @@
-# WATCHDOG.yml — reviewer roster for this host (omp)
-# Active via `advisor.enabled: true` in .omp/config.yml (toggle per session with `/advisor off|on`).
+# WATCHDOG.yml — reviewer roster for this host (omp, deployed to ~/.omp/agent/WATCHDOG.yml)
+# Active via `advisor.enabled: true` in lifeos-config.yml (base config.yml keeps advisor.enabled: false;
+# toggle per session with `/advisor off|on`).
 # Models omitted: each entry resolves the `modelRoles.advisor` role, which
 # deep-merges to local llama.cpp inside the workdir — reviews cost no cloud calls.
 # Translation of the two StopGates retired 2026-11-12 (their headers name the

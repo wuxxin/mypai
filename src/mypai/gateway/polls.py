@@ -5,12 +5,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import secrets
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any
 
 from mypai.gateway.channels.base import ChannelAdapter
 from mypai.gateway.config import GatewayConfig
 from mypai.gateway.db import GatewayDatabase
+from mypai.rpc.process import iso_utc
 
 log = logging.getLogger(__name__)
 
@@ -20,7 +21,7 @@ def _row_to_dict(row: Any) -> dict[str, Any]:
     for key in ("created_at", "expires_at", "resolved_at"):
         val = out.get(key)
         if isinstance(val, datetime):
-            out[key] = val.astimezone(timezone.utc).isoformat()
+            out[key] = iso_utc(val)
     return out
 
 

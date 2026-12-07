@@ -88,6 +88,13 @@ class ReactionRequest(BaseModel):
     target_ts: int | None = None
 
 
+class SessionSendRequest(BaseModel):
+    message: str = Field(min_length=1)
+    mode: Literal["prompt", "steer", "follow_up"] = "prompt"
+    wait_reply: bool = True
+    timeout_s: int = Field(default=120, ge=5, le=1800)
+
+
 class BearerAuthMiddleware(BaseHTTPMiddleware):
     """Require Authorization: Bearer <token> on all routes except /health."""
 
@@ -135,7 +142,7 @@ def create_http_app(
                 "db": db_ok,
                 "channel": channel.name,
                 "sse_connected": sse_ok,
-                "chat_state": chat.state,
+                "chat_state": chat.state.lower(),
             },
             status_code=200 if db_ok else 503,
         )
@@ -198,11 +205,13 @@ def create_http_app(
         attributed = chat.is_busy and chat.note_outbound_reply(rendered, source=body.source)
         if not attributed and db is not None:
             try:
-                await db.insert_chat_turn(
-                    session_id="gateway",
+                await db.insert_gateway_event(
+                    event_kind="notify",
+                    source=body.source,
                     channel=channel.name,
-                    role="system",
-                    content=f"[notify:{body.source}] {rendered[:400]}",
+                    summary=f"[notify:{body.source}] {rendered[:400]}",
+                    payload={"mode": effective_mode, "sent_ts": res.sent_ts},
+                    ttl_seconds=config.gateway_event_ttl_seconds,
                 )
             except Exception:
                 pass
@@ -255,14 +264,16 @@ def create_http_app(
         )
         if db is not None:
             try:
-                await db.insert_chat_turn(
-                    session_id="gateway",
+                await db.insert_gateway_event(
+                    event_kind="approval",
+                    source=body.source,
                     channel=channel.name,
-                    role="system",
-                    content=(
+                    summary=(
                         f"[approval:{approval['id']} pending] {body.title} "
                         f"(source={body.source}, risk={body.risk})"
                     ),
+                    payload={"approval_id": approval["id"], "risk": body.risk, "status": "pending"},
+                    ttl_seconds=config.gateway_event_ttl_seconds,
                 )
             except Exception:
                 pass
@@ -359,11 +370,13 @@ def create_http_app(
         )
         if not attributed and db is not None:
             try:
-                await db.insert_chat_turn(
-                    session_id="gateway",
+                await db.insert_gateway_event(
+                    event_kind="poll",
+                    source=body.source,
                     channel=channel.name,
-                    role="system",
-                    content=f"[poll:{poll['id']}] {body.question} ({', '.join(body.options)})",
+                    summary=f"[poll:{poll['id']}] {body.question} ({', '.join(body.options)})",
+                    payload={"poll_id": poll["id"], "options": body.options},
+                    ttl_seconds=config.gateway_event_ttl_seconds,
                 )
             except Exception:
                 pass
@@ -440,11 +453,13 @@ def create_http_app(
             )
             if not res.deduplicated:
                 try:
-                    await db.insert_chat_turn(
-                        session_id="gateway",
+                    await db.insert_gateway_event(
+                        event_kind="conversation_start",
+                        source=body.source,
                         channel=res.channel,
-                        role="system",
-                        content=f"[conversation:{body.source}] {body.topic}: {body.message[:240]}",
+                        summary=f"[conversation:{body.source}] {body.topic}: {body.message[:240]}",
+                        payload={"seed_id": seed_id, "topic": body.topic, "sent_ts": res.sent_ts},
+                        ttl_seconds=config.gateway_event_ttl_seconds,
                     )
                 except Exception:
                     pass
@@ -458,18 +473,6 @@ def create_http_app(
             },
             status_code=201,
         )
-
-    async def chat_status(_request: Request) -> JSONResponse:
-        return JSONResponse(chat.status())
-
-    async def chat_close(_request: Request) -> JSONResponse:
-        if sessions is not None:
-            chat_name = chat.status().get("name")
-            if isinstance(chat_name, str) and sessions.get(chat_name) is not None:
-                res = await sessions.stop_session(chat_name, reason="api")
-                return JSONResponse(res)
-        res = await chat.close_session(reason="api")
-        return JSONResponse(res)
 
     async def list_sessions(_request: Request) -> JSONResponse:
         items = sessions.status() if sessions is not None else [chat.status()]
@@ -511,6 +514,40 @@ def create_http_app(
         except KeyError:
             return JSONResponse({"error": f"Unknown session {name!r}"}, status_code=404)
 
+    async def send_session(request: Request) -> JSONResponse:
+        name = request.path_params["name"]
+        if sessions is None:
+            return JSONResponse({"error": "Session manager not configured"}, status_code=503)
+        try:
+            body = SessionSendRequest.model_validate(await request.json())
+        except (ValidationError, ValueError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=422)
+        try:
+            res = await sessions.send_session(
+                name,
+                message=body.message,
+                mode=body.mode,
+                wait_reply=body.wait_reply,
+                timeout_s=float(body.timeout_s),
+            )
+            return JSONResponse(res)
+        except KeyError:
+            return JSONResponse({"error": f"Unknown session {name!r}"}, status_code=404)
+        except SessionDisabledError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=409)
+        except (RuntimeError, TimeoutError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=502)
+
+    async def abort_session(request: Request) -> JSONResponse:
+        name = request.path_params["name"]
+        if sessions is None:
+            return JSONResponse({"error": "Session manager not configured"}, status_code=503)
+        try:
+            res = await sessions.abort_session(name)
+            return JSONResponse(res)
+        except KeyError:
+            return JSONResponse({"error": f"Unknown session {name!r}"}, status_code=404)
+
     routes = [
         Route("/health", health, methods=["GET"]),
         Route("/v1/notify", notify, methods=["POST"]),
@@ -525,12 +562,12 @@ def create_http_app(
         Route("/v1/polls/{poll_id}", get_poll, methods=["GET"]),
         Route("/v1/polls/{poll_id}", cancel_poll, methods=["DELETE"]),
         Route("/v1/conversations/start", start_conversation, methods=["POST"]),
-        Route("/v1/chat/status", chat_status, methods=["GET"]),
-        Route("/v1/chat/close", chat_close, methods=["POST"]),
         Route("/v1/sessions", list_sessions, methods=["GET"]),
         Route("/v1/sessions/{name}", get_session, methods=["GET"]),
         Route("/v1/sessions/{name}/start", start_session, methods=["POST"]),
         Route("/v1/sessions/{name}/stop", stop_session, methods=["POST"]),
+        Route("/v1/sessions/{name}/send", send_session, methods=["POST"]),
+        Route("/v1/sessions/{name}/abort", abort_session, methods=["POST"]),
     ]
     middleware = [Middleware(BearerAuthMiddleware, token=config.bearer_token)]
     return Starlette(routes=routes, middleware=middleware, lifespan=lifespan)

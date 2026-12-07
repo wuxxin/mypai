@@ -13,7 +13,7 @@ from mypai.gateway.formatting import (
     format_spoiler_block,
     format_structured_card,
 )
-from mypai.mcp.peers import _query_running_dagu_llm_calls
+from mypai.mcp.peers import _query_running_dagu_llm_calls_async
 
 
 def test_parse_signal_envelope_poll_vote() -> None:
@@ -58,7 +58,8 @@ def test_spoiler_formatting_and_details_conversion() -> None:
     assert "*Run 123*" in card
 
 
-def test_query_running_dagu_llm_calls_formats_uniform_ids() -> None:
+@pytest.mark.asyncio
+async def test_query_running_dagu_llm_calls_formats_uniform_ids() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/api/v1/dag-runs":
             return httpx.Response(
@@ -101,7 +102,7 @@ def test_query_running_dagu_llm_calls_formats_uniform_ids() -> None:
             )
         return httpx.Response(404)
 
-    calls = _query_running_dagu_llm_calls(
+    calls = await _query_running_dagu_llm_calls_async(
         "http://127.0.0.1:22080",
         username="mypai",
         password="pw",
@@ -109,9 +110,10 @@ def test_query_running_dagu_llm_calls_formats_uniform_ids() -> None:
     )
     assert len(calls) == 1
     item: dict[str, Any] = calls[0]
-    assert item["id"] == "run-abc/workflow:hybrid-coding:implement_agy"
-    assert item["source"] == "dagu"
-    assert item["actable"] is False
+    assert item["id"] == "dagu:hybrid-coding/run-abc/implement_agy"
+    assert item["dag"] == "hybrid-coding"
+    assert item["run_id"] == "run-abc"
+    assert item["step"] == "implement_agy"
     assert item["harness"] == "agy"
 
 

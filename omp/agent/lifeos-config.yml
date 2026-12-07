@@ -1,8 +1,14 @@
-# LifeOS CWD Local Configuration (~/agent-private/lifeos/.omp/config.yml)
-# Deep-merges on top of ~/.omp/agent/config.yml when running inside the LifeOS workspace.
+# LifeOS Session Configuration (~/.omp/agent/lifeos-config.yml)
+# Loaded by `bin/lifeos` via `--config ~/.omp/agent/lifeos-config.yml`, deep-merging on top of
+# ~/.omp/agent/config.yml from any caller CWD.
 # Data Safety Invariant: Enforces 100% local model execution for LifeOS personal context,
 # independent of any cloud/remote defaults configured in the base ~/.omp/agent/config.yml.
 # Note: providers.webKeyless is intentionally NOT overridden here so web search stays available.
+
+# Always discover LifeOS skills (~/.omp/skills -> ~/.claude/skills) regardless of caller CWD.
+skills:
+  customDirectories:
+    - ~/.omp/skills
 
 # Cap local router concurrency to 2 in-flight requests so LifeOS turns do not saturate :21080.
 providers:
@@ -44,8 +50,8 @@ async:
 compaction:
   thresholdPercent: 70
 
-# Activate post-turn WATCHDOG advisor (.omp/WATCHDOG.md + .omp/WATCHDOG.yml) using local modelRoles.advisor
-# to enforce retired LifeOS StopGates (IsaCodeSync + EvidenceClaims) with zero cloud calls.
+# Activate post-turn WATCHDOG advisor (~/.omp/agent/WATCHDOG.md + ~/.omp/agent/WATCHDOG.yml)
+# using local modelRoles.advisor to enforce retired LifeOS StopGates with zero cloud calls.
 advisor:
   enabled: true
 

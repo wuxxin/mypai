@@ -1,23 +1,23 @@
-"""Gateway-managed named RPC sessions (principal-chat, principal-controller, etc.)."""
+"""Gateway-managed named RPC sessions (principal-chat, peer-controller, etc.)."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from mypai.gateway.backends import ChatController, StubChatController
 from mypai.gateway.channels.base import ChannelAdapter
 from mypai.gateway.chat import LifeOSChatController
 from mypai.gateway.config import GatewayConfig, NamedSessionConfig
 from mypai.gateway.db import GatewayDatabase
-from mypai.gateway.rpc_process import OmpRpcProcess
+from mypai.rpc.process import OmpRpcProcess, extract_assistant_text
 
 log = logging.getLogger(__name__)
 
 
 class SessionDisabledError(RuntimeError):
-    """Raised when a caller attempts to start a session configured with enabled=false."""
+    """Raised when a caller attempts to start or message a session configured with enabled=false."""
 
 
 class ManagedSession(Protocol):
@@ -39,6 +39,17 @@ class ManagedSession(Protocol):
     async def stop(self) -> None: ...
 
     async def ensure_running(self) -> dict[str, Any]: ...
+
+    async def send_message(
+        self,
+        message: str,
+        *,
+        mode: Literal["prompt", "steer", "follow_up"] = "prompt",
+        wait_reply: bool = True,
+        timeout_s: float = 120.0,
+    ) -> dict[str, Any]: ...
+
+    async def abort(self) -> bool: ...
 
     def record_restart(self) -> None: ...
 
@@ -73,16 +84,19 @@ class DisabledSessionEntry:
             "peers_role": self._spec.peers_role,
             "restart_on_crash": self._spec.should_restart_on_crash,
             "restart_count": 0,
-            "state": "DISABLED",
+            "state": "disabled",
             "lifecycle": "disabled",
             "active": False,
             "busy": False,
+            "cwd": str(self._spec.cwd),
             "session_id": None,
             "pid": None,
             "turn_count": 0,
+            "started_at": None,
+            "last_activity_at": None,
             "uptime_s": None,
             "idle_remaining_s": None,
-            "phase": "phase4-rpc",
+            "phase": "phase5-rpc",
         }
 
     async def start(self) -> None:
@@ -92,17 +106,30 @@ class DisabledSessionEntry:
         return None
 
     async def ensure_running(self) -> dict[str, Any]:
-        raise SessionDisabledError(f"Session {self._spec.name!r} is disabled in mypai.yml")
+        raise SessionDisabledError(f"Session {self._spec.name!r} is disabled")
+
+    async def send_message(
+        self,
+        message: str,
+        *,
+        mode: Literal["prompt", "steer", "follow_up"] = "prompt",
+        wait_reply: bool = True,
+        timeout_s: float = 120.0,
+    ) -> dict[str, Any]:
+        raise SessionDisabledError(f"Session {self._spec.name!r} is disabled")
+
+    async def abort(self) -> bool:
+        return False
 
     def record_restart(self) -> None:
         return None
 
     async def close_session(self, reason: str = "manual") -> dict[str, Any]:
-        return {"closed": False, "reason": "disabled", "state": "DISABLED"}
+        return {"closed": False, "reason": "disabled", "state": "disabled"}
 
 
 class ManagedAgentSession:
-    """Headless named RPC session (`kind: agent`, e.g. principal-controller) composing OmpRpcProcess."""
+    """Headless named RPC session (`kind: agent`, e.g. peer-controller) composing OmpRpcProcess."""
 
     def __init__(
         self,
@@ -117,8 +144,13 @@ class ManagedAgentSession:
             session_config,
             cmd_override=cmd_override,
             on_frame=self._handle_frame,
+            on_unexpected_exit=self._on_unexpected_exit,
             on_idle=lambda: self.close_session(reason="idle"),
         )
+        self._rpc_seq: int = 0
+        self._turn_done: asyncio.Future[dict[str, Any]] | None = None
+        self._turn_req_id: str | None = None
+        self._turn_text: str = ""
 
     @property
     def name(self) -> str:
@@ -150,17 +182,58 @@ class ManagedAgentSession:
     def record_restart(self) -> None:
         self._rpc.record_restart()
 
+    def _on_unexpected_exit(self, rc: int | None, _prev_state: str) -> None:
+        if self._turn_done is not None and not self._turn_done.done():
+            self._turn_done.set_result(
+                {"status": "exited", "text": self._turn_text, "returncode": rc}
+            )
+
     def _handle_frame(self, frame: dict[str, Any]) -> None:
         ftype = frame.get("type")
         if ftype in ("agent_start", "message_start", "tool_execution_start"):
             self._rpc.busy = True
             self._rpc.touch_activity()
-        elif ftype == "prompt_result" or (
-            ftype == "agent_end" and frame.get("isTerminal") is not False
-        ):
+        elif ftype == "message_end":
+            msg = frame.get("message")
+            if isinstance(msg, dict) and msg.get("role") == "assistant":
+                text = extract_assistant_text(msg.get("content"))
+                if text:
+                    self._turn_text = text
+        elif ftype == "prompt_result":
+            req_id = frame.get("id")
+            if self._turn_req_id and req_id and req_id != self._turn_req_id:
+                return
             self._rpc.busy = False
             self._rpc.touch_activity()
             self._rpc.reset_idle_timer()
+            raw_err = frame.get("error")
+            err = str(raw_err.get("message") or raw_err) if isinstance(raw_err, dict) else raw_err
+            if self._turn_done is not None and not self._turn_done.done():
+                self._turn_done.set_result(
+                    {
+                        "status": str(frame.get("status") or "completed").lower(),
+                        "text": self._turn_text,
+                        "error": err,
+                    }
+                )
+        elif ftype == "agent_end" and frame.get("isTerminal") is not False:
+            self._rpc.busy = False
+            self._rpc.touch_activity()
+            self._rpc.reset_idle_timer()
+            if self._turn_done is not None and not self._turn_done.done():
+                self._turn_done.set_result({"status": "completed", "text": self._turn_text})
+        elif ftype == "response" and frame.get("success") is False:
+            req_id = frame.get("id")
+            if self._turn_req_id and req_id == self._turn_req_id:
+                self._rpc.busy = False
+                if self._turn_done is not None and not self._turn_done.done():
+                    self._turn_done.set_result(
+                        {
+                            "status": "error",
+                            "text": self._turn_text,
+                            "error": str(frame.get("error") or "RPC error"),
+                        }
+                    )
 
     async def ensure_running(self) -> dict[str, Any]:
         """Start the named agent session if not currently active."""
@@ -170,15 +243,78 @@ class ManagedAgentSession:
                 self._rpc.reset_idle_timer()
             return self.status()
 
+    async def send_message(
+        self,
+        message: str,
+        *,
+        mode: Literal["prompt", "steer", "follow_up"] = "prompt",
+        wait_reply: bool = True,
+        timeout_s: float = 120.0,
+    ) -> dict[str, Any]:
+        """Dispatch a prompt, mid-turn steer, or follow_up to this named agent session."""
+        if mode in ("steer", "follow_up") and self.is_active and self._rpc.busy:
+            await self._rpc.send_rpc({"type": mode, "message": message})
+            return {"name": self.name, "dispatched": mode, "status": "running"}
+
+        async with self._lock:
+            self._rpc.cancel_idle_timer()
+            await self._rpc.ensure_awake()
+            self._rpc_seq += 1
+            req_id = f"req-{self._rpc_seq}"
+            self._turn_req_id = req_id
+            self._turn_text = ""
+            self._rpc.busy = True
+            if wait_reply:
+                self._turn_done = asyncio.get_running_loop().create_future()
+
+            await self._rpc.send_rpc({"id": req_id, "type": "prompt", "message": message})
+            if not wait_reply:
+                return {"name": self.name, "dispatched": "prompt", "status": "running"}
+
+            assert self._turn_done is not None
+            try:
+                done = await asyncio.wait_for(asyncio.shield(self._turn_done), timeout=timeout_s)
+                self._rpc.turn_count += 1
+                self._rpc.touch_activity()
+                res: dict[str, Any] = {
+                    "name": self.name,
+                    "dispatched": "prompt",
+                    "status": str(done.get("status") or "completed").lower(),
+                    "text": done.get("text", ""),
+                }
+                if done.get("error"):
+                    res["error"] = done["error"]
+                return res
+            except TimeoutError as exc:
+                await self.abort()
+                raise RuntimeError(
+                    f"Session {self.name!r} timed out after {int(timeout_s)}s"
+                ) from exc
+            finally:
+                self._turn_done = None
+                self._turn_req_id = None
+                self._rpc.busy = False
+                if self.is_active:
+                    self._rpc.reset_idle_timer()
+
+    async def abort(self) -> bool:
+        if not self.is_active or not self._rpc.busy:
+            return False
+        try:
+            await self._rpc.send_rpc({"type": "abort"})
+            return True
+        except Exception:
+            return False
+
     async def close_session(self, reason: str = "manual") -> dict[str, Any]:
         """Gracefully close stdin (EOF) so omp runs session_shutdown and exits cleanly."""
         async with self._lock:
             if not self._rpc.is_active and self._rpc.proc is None:
-                self._rpc.state = "IDLE"
+                self._rpc.state = "idle"
                 self._rpc.last_outcome = "idle" if reason == "idle" else "stopped"
                 return {"closed": False, "reason": "already_idle", "state": self._rpc.state}
 
-            self._rpc.state = "RETAINING"
+            self._rpc.state = "retaining"
             self._rpc.last_outcome = "retaining"
             sid = await self._rpc.shutdown_eof(reason=reason)
             return {
@@ -191,7 +327,7 @@ class ManagedAgentSession:
 
 
 class NamedSessionManager:
-    """Supervises all named RPC sessions configured in mypai.yml."""
+    """Supervises all named RPC sessions configured for the gateway."""
 
     def __init__(
         self,
@@ -349,3 +485,30 @@ class NamedSessionManager:
         if reason in ("api", "manual"):
             self._manual_stopped.add(name)
         return await sess.close_session(reason=reason)
+
+    async def send_session(
+        self,
+        name: str,
+        *,
+        message: str,
+        mode: Literal["prompt", "steer", "follow_up"] = "prompt",
+        wait_reply: bool = True,
+        timeout_s: float = 120.0,
+    ) -> dict[str, Any]:
+        sess = self._sessions.get(name)
+        if sess is None:
+            raise KeyError(name)
+        self._manual_stopped.discard(name)
+        return await sess.send_message(
+            message,
+            mode=mode,
+            wait_reply=wait_reply,
+            timeout_s=timeout_s,
+        )
+
+    async def abort_session(self, name: str) -> dict[str, Any]:
+        sess = self._sessions.get(name)
+        if sess is None:
+            raise KeyError(name)
+        aborted = await sess.abort()
+        return {"name": name, "aborted": aborted, "state": sess.status().get("state")}

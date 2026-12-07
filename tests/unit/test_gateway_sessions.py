@@ -20,7 +20,7 @@ from mypai.gateway.config import (
     parse_idle_duration,
 )
 from mypai.gateway.sessions import NamedSessionManager, SessionDisabledError
-from mypai.mcp.peers import _query_gateway_sessions
+from mypai.mcp.peers import _query_gateway_sessions_async
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -71,7 +71,11 @@ for line in sys.stdin:
         continue
     req = json.loads(line)
     if req.get("type") == "prompt":
+        msg = req.get("message", "")
+        print(json.dumps({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": f"echo:{msg}"}]}}), flush=True)
         print(json.dumps({"type": "prompt_result", "id": req.get("id"), "status": "completed"}), flush=True)
+    elif req.get("type") == "abort":
+        print(json.dumps({"type": "aborted"}), flush=True)
 """,
         encoding="utf-8",
     )
@@ -108,7 +112,7 @@ def test_load_named_sessions_from_repo_mypai_yml(tmp_path: Path) -> None:
     assert chat.enabled is True
     assert chat.start == "on_demand"
     assert chat.unload_on_idle == 3600.0
-    assert chat.peers_role == "admin"
+    assert chat.peers_role == "coordinator"
     assert chat.should_restart_on_crash is False
 
 
@@ -125,13 +129,13 @@ gateway:
       enabled: true
       start: on_demand
       unload_on_idle: 45m
-      peers_role: peer
-    - name: principal-controller
+      peers_role: limited
+    - name: peer-controller
       kind: agent
       enabled: true
       start: always
       unload_on_idle: never
-      peers_role: admin
+      peers_role: coordinator
     - name: experimental-worker
       kind: agent
       enabled: false
@@ -143,16 +147,17 @@ gateway:
     sessions = load_named_sessions(yml)
     assert [s.name for s in sessions] == [
         "principal-chat",
-        "principal-controller",
+        "peer-controller",
         "experimental-worker",
     ]
     assert sessions[0].unload_on_idle == 2700.0
-    assert sessions[0].peers_role == "peer"
+    assert sessions[0].peers_role == "limited"
     assert sessions[0].should_restart_on_crash is False
 
     assert sessions[1].kind == "agent"
     assert sessions[1].start == "always"
     assert sessions[1].unload_on_idle is None
+    assert sessions[1].peers_role == "coordinator"
     assert sessions[1].should_restart_on_crash is True
 
     assert sessions[2].enabled is False
@@ -225,8 +230,8 @@ async def test_named_session_manager_always_on_on_demand_and_crash_restart(
         assert st_ctrl is not None and st_ctrl["active"] is True
         assert st_ctrl["unload_on_idle"] is None
         assert st_ctrl["idle_remaining_s"] is None
-        assert st_chat is not None and st_chat["active"] is False and st_chat["state"] == "IDLE"
-        assert st_dis is not None and st_dis["state"] == "DISABLED"
+        assert st_chat is not None and st_chat["active"] is False and st_chat["state"] == "idle"
+        assert st_dis is not None and st_dis["state"] == "disabled"
 
         # Disabled session refuses start with typed SessionDisabledError
         with pytest.raises(SessionDisabledError):
@@ -271,7 +276,8 @@ async def test_named_session_manager_always_on_on_demand_and_crash_restart(
         await mgr.stop()
 
 
-def test_gateway_sessions_http_endpoints_and_peers_mcp_visibility(tmp_path: Path) -> None:
+@pytest.mark.asyncio
+async def test_gateway_sessions_http_endpoints_and_peers_mcp_visibility(tmp_path: Path) -> None:
     mock_script = _write_mock_agent_script(tmp_path)
     cfg = GatewayConfig(bearer_token="secret-tok")
     specs = [
@@ -311,12 +317,16 @@ def test_gateway_sessions_http_endpoints_and_peers_mcp_visibility(tmp_path: Path
     headers = {"Authorization": "Bearer secret-tok"}
 
     with TestClient(app) as client:
-        # /health is unauthenticated and minimal (no PIDs/session UUIDs/roles leaked)
+        # /health is unauthenticated and minimal (lowercase chat_state)
         health = client.get("/health").json()
         assert health["ok"] is True
-        assert health["chat_state"] == "IDLE"
+        assert health["chat_state"] == "idle"
         assert "sessions" not in health
         assert "chat" not in health
+
+        # Legacy duplicate /v1/chat/* routes are removed
+        assert client.get("/v1/chat/status", headers=headers).status_code == 404
+        assert client.post("/v1/chat/close", headers=headers).status_code == 404
 
         # /v1/sessions requires Bearer auth and exposes full session status
         assert client.get("/v1/sessions").status_code == 401
@@ -330,18 +340,36 @@ def test_gateway_sessions_http_endpoints_and_peers_mcp_visibility(tmp_path: Path
         one = client.get("/v1/sessions/principal-controller", headers=headers).json()
         assert one["name"] == "principal-controller"
         assert one["active"] is False
+        assert one["state"] == "idle"
 
         assert client.get("/v1/sessions/unknown", headers=headers).status_code == 404
 
         started = client.post("/v1/sessions/principal-controller/start", headers=headers)
         assert started.status_code == 200
-        assert started.json()["active"] is True
+        started_json = started.json()
+        assert started_json["active"] is True
+        assert started_json["state"] == "active"
+        assert started_json["started_at"].endswith("Z")
+
+        sent = client.post(
+            "/v1/sessions/principal-controller/send",
+            headers=headers,
+            json={"message": "ping-agent", "mode": "prompt", "wait_reply": True},
+        )
+        assert sent.status_code == 200
+        assert sent.json()["text"] == "echo:ping-agent"
+        assert sent.json()["status"] == "completed"
+
+        aborted = client.post("/v1/sessions/principal-controller/abort", headers=headers)
+        assert aborted.status_code == 200
+        assert "aborted" in aborted.json()
 
         stopped = client.post("/v1/sessions/principal-controller/stop", headers=headers)
         assert stopped.status_code == 200
         assert stopped.json()["closed"] is True
+        assert stopped.json()["state"] == "idle"
 
-    # Verify peers-mcp _query_gateway_sessions authenticates to GET /v1/sessions
+    # Verify peers-mcp _query_gateway_sessions_async authenticates to GET /v1/sessions
     def _handler(request: httpx.Request) -> httpx.Response:
         assert request.url.path == "/v1/sessions"
         assert request.headers.get("authorization") == "Bearer secret-tok"
@@ -352,13 +380,13 @@ def test_gateway_sessions_http_endpoints_and_peers_mcp_visibility(tmp_path: Path
                     {
                         "name": "principal-chat",
                         "kind": "chat",
-                        "state": "IDLE",
+                        "state": "idle",
                         "start": "on_demand",
                     },
                     {
                         "name": "principal-controller",
                         "kind": "agent",
-                        "state": "ACTIVE",
+                        "state": "active",
                         "active": True,
                         "start": "always",
                         "unload_on_idle": None,
@@ -368,14 +396,15 @@ def test_gateway_sessions_http_endpoints_and_peers_mcp_visibility(tmp_path: Path
             },
         )
 
-    chat_entry, named = _query_gateway_sessions(
+    reachable, named, auth_err = await _query_gateway_sessions_async(
         "http://127.0.0.1:22085",
         gateway_token="secret-tok",
         transport=httpx.MockTransport(_handler),
     )
-    assert chat_entry is not None
-    assert chat_entry["name"] == "principal-chat"
+    assert reachable is True
+    assert auth_err is None
     assert len(named) == 2
+    assert named[0]["name"] == "principal-chat"
     assert named[1]["name"] == "principal-controller"
     assert named[1]["active"] is True
     assert named[1]["start"] == "always"
@@ -471,5 +500,5 @@ async def test_named_session_edge_cases_multiple_chat_and_missing_bin(tmp_path: 
         assert resp.status_code == 502
         st = bad_mgr.get_status("bad-agent")
         assert st is not None
-        assert st["state"] == "IDLE"
+        assert st["state"] == "idle"
         assert st["lifecycle"] == "crashed"

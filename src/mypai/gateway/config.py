@@ -70,7 +70,7 @@ class NamedSessionConfig(BaseModel):
             os.environ.get("LIFEOS_CWD", str(Path.home() / "agent-private" / "lifeos"))
         ),
     )
-    peers_role: Literal["peer", "resident", "admin"] = "admin"
+    peers_role: Literal["limited", "normal", "coordinator", "admin"] = "normal"
     quiet: bool = True
     extra_args: list[str] = Field(default_factory=list)
     preamble: str | None = None
@@ -195,6 +195,7 @@ class GatewayConfig(BaseSettings):
     approval_reaper_interval_seconds: float = 10.0
     bare_approval_max_age_seconds: int = 300
     seed_default_ttl_seconds: int = 86400  # 24 h
+    gateway_event_ttl_seconds: int = 14 * 86400  # 14 d
     sse_reconnect_min_seconds: float = 1.0
     sse_reconnect_max_seconds: float = 30.0
     allow_bare_single_approval: bool = True

@@ -111,6 +111,8 @@ memory:
 autolearn:
   enabled: true              # exposes `learn` when you explicitly want to save lessons/skills
   autoContinue: false        # no automatic post-turn capture runs
+advisor:
+  enabled: false             # WATCHDOG.{yml,md} live in ~/.omp/agent/ and are enabled only by lifeos-config.yml
 hindsight:
   apiUrl: http://localhost:28888
   bankId: oh-my-pi

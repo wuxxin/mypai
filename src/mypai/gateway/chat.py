@@ -7,7 +7,7 @@ import base64
 import json
 import logging
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 
@@ -17,7 +17,7 @@ from mypai.gateway.config import GatewayConfig, NamedSessionConfig
 from mypai.gateway.db import GatewayDatabase
 from mypai.gateway.formatting import format_markdown_for_signal
 from mypai.gateway.media import StagedAttachment
-from mypai.gateway.rpc_process import OmpRpcProcess
+from mypai.rpc.process import OmpRpcProcess, extract_assistant_text
 
 log = logging.getLogger(__name__)
 
@@ -53,18 +53,6 @@ SUMMARY_PROMPT = (
     '{"summary": "- bullet 1\\n- bullet 2\\n...", "topics": ["topic1", "topic2"]} '
     "(5 to 8 concise bullets capturing decisions, facts, tasks, and open threads)."
 )
-
-
-def _extract_assistant_text(content: Any) -> str:
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        return "".join(
-            str(part.get("text", ""))
-            for part in content
-            if isinstance(part, dict) and part.get("type") == "text"
-        )
-    return ""
 
 
 def _parse_summary_json(raw: str) -> tuple[str, list[str]]:
@@ -174,7 +162,7 @@ class LifeOSChatController:
             on_idle=lambda: self.close_session(reason="idle"),
         )
 
-        self._last_seen_turn_id: int = 0
+        self._last_seen_event_id: int = 0
         self._last_inbound_envelope_ts: int | None = None
         self._typing_task: asyncio.Task[None] | None = None
         self._typing_active: bool = False
@@ -255,12 +243,16 @@ class LifeOSChatController:
         task.add_done_callback(_done)
 
     async def start(self) -> None:
-        """Startup hook: recover any orphaned unsummarized sessions from a prior crash."""
+        """Startup hook: recover any orphaned unsummarized sessions and prune expired events."""
         if self._db is not None:
             try:
-                self._last_seen_turn_id = await self._db.latest_chat_turn_id()
+                self._last_seen_event_id = await self._db.latest_gateway_event_id()
             except Exception:
-                log.debug("Could not read initial chat turn watermark", exc_info=True)
+                log.debug("Could not read initial gateway event watermark", exc_info=True)
+            try:
+                await self._db.prune_expired_gateway_events()
+            except Exception:
+                log.debug("Could not prune expired gateway events", exc_info=True)
             self._spawn_bg(self.reconcile_orphaned_sessions())
 
     async def stop(self) -> None:
@@ -280,12 +272,43 @@ class LifeOSChatController:
             await self._client.aclose()
 
     async def ensure_running(self) -> dict[str, Any]:
-        """Wake the session if IDLE (used by start: always supervisor and POST /v1/sessions/{name}/start)."""
+        """Wake the session if idle (used by start: always supervisor and POST /v1/sessions/{name}/start)."""
         async with self._lock:
             woke = await self._rpc.ensure_awake()
             if woke:
                 self._rpc.reset_idle_timer()
             return self.status()
+
+    async def send_message(
+        self,
+        message: str,
+        *,
+        mode: Literal["prompt", "steer", "follow_up"] = "prompt",
+        wait_reply: bool = True,
+        timeout_s: float = 120.0,
+    ) -> dict[str, Any]:
+        """Uniform /v1/sessions/{name}/send entrypoint for chat sessions."""
+        if mode == "steer" and self.is_busy:
+            ok = await self.steer(message)
+            return {"name": self.name, "dispatched": "steer", "status": "running" if ok else "idle"}
+        if mode == "follow_up" and self.is_busy:
+            ok = await self.follow_up(message)
+            return {
+                "name": self.name,
+                "dispatched": "follow_up",
+                "status": "running" if ok else "idle",
+            }
+        turn = ChatTurnInput(channel="api", text=message)
+        if not wait_reply:
+            self._spawn_bg(self.handle_turn(turn))
+            return {"name": self.name, "dispatched": "prompt", "status": "running"}
+        reply = await asyncio.wait_for(self.handle_turn(turn), timeout=timeout_s)
+        return {
+            "name": self.name,
+            "dispatched": "prompt",
+            "status": "completed",
+            "text": reply or "",
+        }
 
     async def _embed_text(self, text: str) -> list[float] | None:
         clean = text.strip()
@@ -390,19 +413,19 @@ class LifeOSChatController:
         return "\n\n".join(sections)
 
     async def _fetch_unseen_gateway_activity(self) -> str:
-        """Fetch any role='system' gateway events recorded since the last turn."""
+        """Fetch operational gateway events recorded since the last turn."""
         if self._db is None:
             return ""
         try:
-            events = await self._db.fetch_system_events_since(self._last_seen_turn_id)
+            events = await self._db.fetch_gateway_events_since(self._last_seen_event_id)
         except Exception:
             return ""
         if not events:
             return ""
-        self._last_seen_turn_id = max(self._last_seen_turn_id, max(int(e["id"]) for e in events))
+        self._last_seen_event_id = max(self._last_seen_event_id, max(int(e["id"]) for e in events))
         lines = ["[Gateway activity since last message]"]
         for ev in events:
-            lines.append(f"- {ev['content']}")
+            lines.append(f"- {ev['summary']}")
         return "\n".join(lines)
 
     def _on_unexpected_exit(self, rc: int | None, prev_state: str) -> None:
@@ -414,7 +437,7 @@ class LifeOSChatController:
                     "returncode": rc,
                 }
             )
-        if prev_state != "RETAINING":
+        if prev_state != "retaining":
             self._spawn_bg(self._notify_crash())
 
     async def _notify_crash(self) -> None:
@@ -442,7 +465,7 @@ class LifeOSChatController:
         if ftype == "message_end":
             msg = frame.get("message")
             if isinstance(msg, dict) and msg.get("role") == "assistant":
-                text = _extract_assistant_text(msg.get("content"))
+                text = extract_assistant_text(msg.get("content"))
                 if text:
                     self._turn_assistant_text = text
             return
@@ -698,7 +721,6 @@ class LifeOSChatController:
                 content=f"[steer] {body}",
                 attachments=_attachments_to_json(attachments),
             )
-            self._last_seen_turn_id = max(self._last_seen_turn_id, turn_id)
             self._spawn_bg(self._embed_turn_bg(turn_id, body))
 
         cmd: dict[str, Any] = {"type": "steer", "message": body}
@@ -725,7 +747,6 @@ class LifeOSChatController:
                 content=f"[follow_up] {body}",
                 attachments=_attachments_to_json(attachments),
             )
-            self._last_seen_turn_id = max(self._last_seen_turn_id, turn_id)
             self._spawn_bg(self._embed_turn_bg(turn_id, body))
 
         cmd: dict[str, Any] = {"type": "follow_up", "message": body}
@@ -755,11 +776,11 @@ class LifeOSChatController:
         async with self._lock:
             self._rpc.cancel_idle_timer()
             if self._rpc.proc is None or self._rpc.proc.returncode is not None:
-                self._rpc.state = "IDLE"
+                self._rpc.state = "idle"
                 self._rpc.last_outcome = "idle" if reason == "idle" else "stopped"
                 return {"closed": False, "state": self._rpc.state, "reason": reason}
 
-            self._rpc.state = "RETAINING"
+            self._rpc.state = "retaining"
             self._rpc.last_outcome = "retaining"
             sid = self._rpc.session_id
             started_at = self._rpc.started_at or datetime.now(timezone.utc)
@@ -807,7 +828,7 @@ class LifeOSChatController:
         closed = await self.close_session(reason="slash-new")
         if self._db is not None:
             try:
-                self._last_seen_turn_id = await self._db.latest_chat_turn_id()
+                self._last_seen_event_id = await self._db.latest_gateway_event_id()
             except Exception:
                 pass
         return {"reset": True, "previous": closed, "state": self._rpc.state}

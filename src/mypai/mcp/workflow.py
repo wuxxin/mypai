@@ -16,6 +16,40 @@ import httpx
 
 DEFAULT_DAGU_MCP_URL = "http://127.0.0.1:22080/mcp"
 
+TOOL_EXAMPLES: dict[str, str] = {
+    "dagu_read": 'Example: {"target": "dags"} or {"target": "runs", "name": "morning-brief"}',
+    "dagu_change": 'Example: {"type": "upsert_dag", "mode": "preview", "name": "daily-check", "spec": "steps:\\n  - name: ping\\n    command: echo ok"}',
+    "dagu_execute": 'Example: {"action": "start", "name": "morning-brief", "wait": false}',
+}
+
+
+def _enrich_tools_list_message(raw_message: str) -> str:
+    """Append concise inline JSON call examples to Dagu MCP tools/list descriptions."""
+    try:
+        parsed = json.loads(raw_message)
+    except json.JSONDecodeError:
+        return raw_message
+    if not isinstance(parsed, dict):
+        return raw_message
+    result = parsed.get("result")
+    if not isinstance(result, dict):
+        return raw_message
+    tools = result.get("tools")
+    if not isinstance(tools, list):
+        return raw_message
+    changed = False
+    for tool in tools:
+        if not isinstance(tool, dict):
+            continue
+        example = TOOL_EXAMPLES.get(str(tool.get("name", "")))
+        if not example:
+            continue
+        desc = str(tool.get("description", "") or "")
+        if "Example:" not in desc:
+            tool["description"] = f"{desc}\n{example}" if desc else example
+            changed = True
+    return json.dumps(parsed) if changed else raw_message
+
 
 def _extract_sse_messages(raw_text: str) -> list[str]:
     """Extract JSON-RPC payload lines from a text/event-stream response body."""
@@ -131,9 +165,12 @@ class DaguMcpProxy:
 
         ctype = resp.headers.get("content-type", "").lower()
         if "text/event-stream" in ctype:
-            return _extract_sse_messages(resp.text)
-
-        return [resp.text.strip()]
+            messages = _extract_sse_messages(resp.text)
+        else:
+            messages = [resp.text.strip()]
+        if method == "tools/list":
+            return [_enrich_tools_list_message(msg) for msg in messages]
+        return messages
 
     def run_stdio(self) -> None:
         try:

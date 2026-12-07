@@ -69,7 +69,7 @@ profiles:
 hooks:
   run_uninstall_before_install: true
   uninstall:
-    - 'rm -f "$HOME/.local/bin/"{arbor,coordinator,executor,openadapt,review-research,run-research,membank-ctl,claude,ephemeral-omp,ephemeral-agy,lifeos,ephemeral-lifeos,lifeos-workflows-tick,local-media-mcp,local-tools,lifeos-mcp,harness-mcp,peers-mcp,mypai-principal-gateway,lifeos-principal-mcp,principal-mcp,principal-notify,principal-approval,principal-poll,dagu-mcp,workflow-mcp}'
+    - 'rm -f "$HOME/.local/bin/"{arbor,coordinator,executor,openadapt,review-research,run-research,membank-ctl,claude,ephemeral-omp,ephemeral-agy,lifeos,ephemeral-lifeos,lifeos-workflows-tick,local-media-mcp,local-tools,local-tools-mcp,lifeos-mcp,harness-mcp,peers-mcp,mypai-principal-gateway,lifeos-principal-mcp,principal-mcp,principal-notify,principal-approval,principal-poll,dagu-mcp,workflow-mcp}'
     - 'rm -rf "$OMP_PYTHON_VENV"'
   install:
     - 'mkdir -p "$HOME/.local/bin" "$HOME/.omp/agent" "$HOME/.gemini/config" "$HOME/.gemini/antigravity" "$HOME/agent-private/lifeos/.omp" "$HOME/.config/dagu/dags" "$HOME/.config/mypai"'
@@ -84,15 +84,14 @@ hooks:
     - 'for d in skills plugins; do src="${LAUNCHER_INSTALL_SOURCE:-.}/omp/agent/$d"; dst="$HOME/.omp/agent/$d"; if [ -d "$src" ]; then mkdir -p "$dst"; cp -rf "$src/." "$dst/"; rm -f "$dst/.gitkeep"; fi; done'
     - 'for d in skills plugins; do src="${LAUNCHER_INSTALL_SOURCE:-.}/gemini/config/$d"; dst="$HOME/.gemini/config/$d"; if [ -d "$src" ]; then mkdir -p "$dst"; cp -rf "$src/." "$dst/"; rm -f "$dst/.gitkeep"; fi; done'
     - 'ln -sfn "$HOME/.gemini/config/mcp_config.json" "$HOME/.gemini/antigravity/mcp_config.json"'
-    - 'for f in "${LAUNCHER_INSTALL_SOURCE:-.}/lifeos/omp/"*; do [ -f "$f" ] && [ ! -L "$f" ] || continue; dst="$HOME/agent-private/lifeos/.omp/$(basename "$f")"; [ -f "$dst" ] && mv -f "$dst" "$dst.bak"; cp -f "$f" "$dst"; done'
     - '[ -f "$HOME/.omp/agent/agents/orchestrator.md" ] && ln -sfn agents/orchestrator.md "$HOME/.omp/agent/APPEND_SYSTEM.md" || true'
     - 'uv venv --no-managed-python --system-site-packages "$OMP_PYTHON_VENV"'
     - 'uv pip install --python "$OMP_PYTHON_VENV/bin/python" /usr/share/oh-my-pi/python/omp-rpc/dist/*.whl 2>/dev/null || true'
     - 'uv pip install --python "$OMP_PYTHON_VENV/bin/python" "openadapt[browser,capture]" "arbor-agent[mcp]"'
     - 'cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/membank-ctl" "$HOME/.local/bin/membank-ctl" && chmod +x "$HOME/.local/bin/membank-ctl"'
     - 'cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/claude-shim.py" "$HOME/.local/bin/claude" && chmod +x "$HOME/.local/bin/claude"'
-    - 'rm -f "$HOME/.local/bin/"{local-media-mcp,lifeos-principal-mcp,dagu-mcp}'
-    - 'for s in lifeos ephemeral-omp ephemeral-agy ephemeral-lifeos local-tools peers-mcp mypai-principal-gateway principal-mcp principal-notify principal-approval principal-poll workflow-mcp; do cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/$s" "$HOME/.local/bin/$s" && chmod +x "$HOME/.local/bin/$s"; done'
+    - 'rm -f "$HOME/.local/bin/"{local-media-mcp,local-tools,lifeos-principal-mcp,dagu-mcp}'
+    - 'for s in lifeos ephemeral-omp ephemeral-agy ephemeral-lifeos local-tools-mcp peers-mcp mypai-principal-gateway principal-mcp principal-notify principal-approval principal-poll workflow-mcp; do cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/$s" "$HOME/.local/bin/$s" && chmod +x "$HOME/.local/bin/$s"; done'
     - 'if [ -f "${LAUNCHER_INSTALL_SOURCE:-.}/mypai.yml" ]; then cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/mypai.yml" "$HOME/.config/mypai/mypai.yml"; fi'
     - 'if [ -f "${LAUNCHER_INSTALL_SOURCE:-.}/workflows/dagu/config.yaml" ]; then cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/workflows/dagu/config.yaml" "$HOME/.config/dagu/config.yaml"; fi'
     - 'if [ -f "${LAUNCHER_INSTALL_SOURCE:-.}/workflows/dagu/base.yaml" ]; then cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/workflows/dagu/base.yaml" "$HOME/.config/dagu/base.yaml"; fi'
@@ -135,18 +134,18 @@ gateway:
       unload_on_idle: 3600
       bin: lifeos
       cwd: $LIFEOS_CWD
-      peers_role: admin
+      peers_role: coordinator
       quiet: true
       restart_on_crash: false
-    # Phase 5: always-on coordinator / admin controller session (uncomment & enable when ready)
-    # - name: principal-controller
+    # Phase 5: always-on coordinator / controller session (uncomment & enable when ready)
+    # - name: peer-controller
     #   kind: agent
     #   enabled: false
     #   start: always
     #   unload_on_idle: never
     #   bin: lifeos
     #   cwd: $LIFEOS_CWD
-    #   peers_role: admin
+    #   peers_role: normal
     #   quiet: true
     #   restart_on_crash: true
 

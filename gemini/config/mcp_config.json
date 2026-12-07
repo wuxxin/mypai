@@ -1,22 +1,23 @@
 {
   "mcpServers": {
     "local-tools": {
-      "command": "/home/wuxxin/.local/bin/local-tools",
+      "command": "local-tools-mcp",
       "args": []
     },
-    "peers-mcp": {
-      "command": "/home/wuxxin/.local/bin/peers-mcp",
+    "peers": {
+      "command": "peers-mcp",
       "args": [
         "--role=admin",
-        "--scope=local"
+        "--scope=local",
+        "--title=antigravity-bridge"
       ]
     },
-    "principal-mcp": {
-      "command": "/home/wuxxin/.local/bin/principal-mcp",
+    "principal": {
+      "command": "principal-mcp",
       "args": []
     },
-    "workflow-mcp": {
-      "command": "/home/wuxxin/.local/bin/workflow-mcp",
+    "workflow": {
+      "command": "workflow-mcp",
       "args": []
     }
   }

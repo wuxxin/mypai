@@ -1,4 +1,4 @@
-"""local-tools: stdio MCP server wrapping local-router (:21080/v1) media backends.
+"""local-tools-mcp: stdio MCP server wrapping local-router (:21080/v1) media backends.
 
 Exposes:
 - transcribe_audio (Whisper STT :20090)
@@ -280,7 +280,7 @@ def create_server(
     output_dir: Path | None = None,
     http_client: httpx.AsyncClient | None = None,
 ) -> MCPServer:
-    """Create and configure the local-media-mcp MCPServer instance."""
+    """Create and configure the local-tools-mcp MCPServer instance."""
     media = LocalMediaClient(
         base_url=base_url,
         output_dir=output_dir,
@@ -296,7 +296,10 @@ def create_server(
 
     @server.tool()
     async def list_media_models() -> dict[str, Any]:
-        """List models currently exposed by local-router (:21080/v1/models)."""
+        """List models currently exposed by local-router (:21080/v1/models).
+
+        Example: {}
+        """
         try:
             return await media.list_models()
         except Exception as exc:
@@ -309,7 +312,10 @@ def create_server(
         model: str = DEFAULT_STT_MODEL,
         prompt: str | None = None,
     ) -> dict[str, Any]:
-        """Transcribe a local audio file via Whisper STT (:21080 -> :20090)."""
+        """Transcribe a local audio file via Whisper STT (:21080 -> :20090).
+
+        Example: {"audio_path": "/tmp/voice.ogg", "language": "de"}
+        """
         try:
             return await media.transcribe_audio(
                 audio_path=audio_path,
@@ -332,6 +338,7 @@ def create_server(
         """Synthesize text to an audio file via Kokoro TTS (:21080 -> :20095).
 
         Common voices: af_heart (English), df_victoria (German).
+        Example: {"text": "Build complete.", "voice": "af_heart", "response_format": "wav"}
         """
         try:
             return await media.speak_text(
@@ -351,7 +358,10 @@ def create_server(
         model: str = DEFAULT_EMBED_MODEL,
         query_prefix: bool = False,
     ) -> dict[str, Any]:
-        """Generate dense vector embeddings via Qwen3-Embedding (:21080 -> :20082)."""
+        """Generate dense vector embeddings via Qwen3-Embedding (:21080 -> :20082).
+
+        Example: {"texts": ["Find recent meeting notes"], "query_prefix": true}
+        """
         try:
             return await media.embed_text(
                 texts=texts,
@@ -369,7 +379,10 @@ def create_server(
         n: int = 1,
         output_path: str | None = None,
     ) -> dict[str, Any]:
-        """Generate image(s) via local sd-server (:21080 -> :20100) and save to disk."""
+        """Generate image(s) via local sd-server (:21080 -> :20100) and save to disk.
+
+        Example: {"prompt": "Minimalist isometric server rack diagram", "size": "1024x1024", "n": 1}
+        """
         try:
             return await media.generate_image(
                 prompt=prompt,
@@ -385,7 +398,7 @@ def create_server(
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="local-media-mcp stdio server")
+    parser = argparse.ArgumentParser(description="local-tools-mcp stdio server")
     parser.add_argument(
         "--base-url",
         default=None,

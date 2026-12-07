@@ -293,14 +293,44 @@ class GatewayDatabase:
         val = await self.pool.fetchval("SELECT COALESCE(MAX(id), 0) FROM principal_chat_turns")
         return int(val or 0)
 
-    async def fetch_system_events_since(
+    async def insert_gateway_event(
+        self,
+        *,
+        event_kind: str,
+        summary: str,
+        source: str = "gateway",
+        channel: str = "signal",
+        payload: dict[str, Any] | None = None,
+        ttl_seconds: int = 14 * 86400,
+    ) -> int:
+        row_id = await self.pool.fetchval(
+            """
+            INSERT INTO principal_gateway_events
+                (event_kind, source, channel, summary, payload, expires_at)
+            VALUES ($1, $2, $3, $4, $5::jsonb, now() + make_interval(secs => $6))
+            RETURNING id
+            """,
+            event_kind,
+            source,
+            channel,
+            summary,
+            payload or {},
+            float(max(60, ttl_seconds)),
+        )
+        return int(row_id)
+
+    async def latest_gateway_event_id(self) -> int:
+        val = await self.pool.fetchval("SELECT COALESCE(MAX(id), 0) FROM principal_gateway_events")
+        return int(val or 0)
+
+    async def fetch_gateway_events_since(
         self, after_id: int, *, limit: int = 30
     ) -> list[dict[str, Any]]:
         rows = await self.pool.fetch(
             """
-            SELECT id, session_id, channel, role, content, attachments, created_at
-            FROM principal_chat_turns
-            WHERE role = 'system' AND id > $1
+            SELECT id, event_kind, source, channel, summary, payload, created_at, expires_at
+            FROM principal_gateway_events
+            WHERE id > $1 AND expires_at > now()
             ORDER BY id ASC
             LIMIT $2
             """,
@@ -308,6 +338,16 @@ class GatewayDatabase:
             limit,
         )
         return [dict(r) for r in rows]
+
+    async def prune_expired_gateway_events(self) -> int:
+        rows = await self.pool.fetch(
+            """
+            DELETE FROM principal_gateway_events
+            WHERE expires_at <= now()
+            RETURNING id
+            """
+        )
+        return len(rows)
 
     async def fetch_recent_chat_turns(self, *, limit: int = 10) -> list[dict[str, Any]]:
         rows = await self.pool.fetch(

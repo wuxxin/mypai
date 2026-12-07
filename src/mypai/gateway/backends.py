@@ -51,7 +51,7 @@ class ChatController(Protocol):
     """Protocol for Phase 4 continuous LifeOS RPC chat lifecycle."""
 
     @property
-    def state(self) -> str: ...  # IDLE | WAKING | ACTIVE | RETAINING
+    def state(self) -> str: ...  # idle | waking | active | retaining
 
     @property
     def is_active(self) -> bool: ...
@@ -122,7 +122,7 @@ class StubChatController:
     """Phase 2 placeholder until Phase 4 wires on-demand LifeOS omp --mode rpc chat."""
 
     def __init__(self) -> None:
-        self._state = "IDLE"
+        self._state = "idle"
 
     @property
     def state(self) -> str:

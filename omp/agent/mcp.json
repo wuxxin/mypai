@@ -3,22 +3,22 @@
   "mcpServers": {
     "local-tools": {
       "type": "stdio",
-      "command": "local-tools",
+      "command": "local-tools-mcp",
       "args": []
     },
-    "peers-mcp": {
+    "peers": {
       "type": "stdio",
       "command": "peers-mcp",
       "args": [
         "--scope=local"
       ]
     },
-    "principal-mcp": {
+    "principal": {
       "type": "stdio",
       "command": "principal-mcp",
       "args": []
     },
-    "workflow-mcp": {
+    "workflow": {
       "type": "stdio",
       "command": "workflow-mcp",
       "args": []

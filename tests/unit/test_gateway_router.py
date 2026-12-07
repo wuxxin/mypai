@@ -133,7 +133,7 @@ class _RecordingChat:
 
     @property
     def state(self) -> str:
-        return "ACTIVE" if self._active else "IDLE"
+        return "active" if self._active else "idle"
 
     @property
     def is_active(self) -> bool:

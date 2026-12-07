@@ -4,19 +4,21 @@
 
 ---
 
-## Architecture Overview (Phases 0–4 Live, Phase 5 Target)
+## Architecture Overview (Phases 0–4 + Phase 5 M1 Live)
 
 - **Local Inference (`submodules/agents-shared`, `:21080`):** OpenAI-compatible `local-router` frontending Strata chat/vision (`:20080`, `qwen3.8-flash-next`, strict `concurrency=1`), `Qwen3-Embedding-0.6B` (`:20082`), `whisper-server` STT (`:20090`), `kokoro-onnx` TTS (`:20095`), and on-demand `sd-server` imagegen (`:20100`).
 - **Unified Sandbox & Secrets (`mypai.yml` + `sandbox-ctl`):** One declarative `mypai` sandbox (`~/.local/sandbox/mypai`) hosting `omp`, `agy`, `antigravity`, `lifeos`, and `ephemeral-*`, with host-side KeePassXC injection (`mypai-secrets.service` → RAM-only `0600` `%t/sandbox-ctl/mypai.env`).
-- **4-Server Arch-Python Stdio MCP Spine (`src/mypai/mcp/`, `bin/`):**
-  - **`local-tools`** (`:21080`): `list_media_models`, `transcribe_audio`, `speak_text`, `embed_text`, `generate_image`.
-  - **`peers-mcp`** (`daemon.sock` + `:22085` + `:22080`): `peers_policy`, `list_peers` (live `omp` `agents/room` v3 mesh + Pulse `/healthz` + Dagu running steps `status=1` + authenticated `GET /v1/sessions` `named_sessions`), `send_peer`, `read_inbox`, `spawn_peer` (`omp-rpc` / `agy-acp`), `abort_peer`, `stop_peer`, and `run_once`. Enforces `--role=peer|resident|admin` / `PEERS_ROLE` and `--scope=sanitized|local` (`~/agent-shared` open; `~/agent-private/lifeos` gated).
-  - **`principal-mcp`** (`:22085`, 7 tools): `principal_gateway_health`, `principal_notify`, `principal_ask_approval`, `principal_ask_poll`, `principal_list_approvals`, `principal_start_conversation`, and `principal_react` (defaulting `source` from `MYPAI_PRINCIPAL_SOURCE`).
-  - **`workflow-mcp`** (`:22080/mcp`): stdio-to-Streamable-HTTP bridge to Dagu's built-in MCP server (`dagu_read`, `dagu_change`, `dagu_execute`).
-- **Principal Gateway (`mypai-principal-gateway`, `:22085`) & PostgreSQL 18 (`:5432`):** Supervised inside `mypai.service` alongside Pulse (`:31337`). Handles Signal SSE (`:20888`) / serialized REST (`:20889`), strict `SIGNAL_OWNER_UUID` allowlist, 7-level zero-LLM routing, atomic SQL single-winner approvals + native Signal polls, Whisper STT, shared attachment staging (`~/agent-shared/inbox/signal/`), declarative `gateway.sessions` (`NamedSessionManager` + shared `OmpRpcProcess`), and Phase 4 on-demand `principal-chat` (`0 MiB` `omp` RAM when `IDLE`, `pgvector` + `pgroonga` hybrid RRF recall, `role='system'` ledger, `steer`/`follow_up`/`abort`, 60m idle teardown).
+- **4-Server Arch-Python Stdio MCP Spine (`src/mypai/mcp/`, `bin/`, `mcpServers` keys `local-tools`, `peers`, `principal`, `workflow`):**
+
+  - **`local-tools` (`bin/local-tools-mcp`, `:21080`):** `list_media_models`, `transcribe_audio`, `speak_text`, `embed_text`, `generate_image`.
+  - **`peers` (`bin/peers-mcp`, `daemon.sock` + `:22085` + `:22080`):** `peers_policy`, `list_peers` (async probes returning a flat `ps`-like `agents[]` list with `caller` metadata, lowercase `status`, and per-agent role-computed `actions[]` across `omp-terminal`, `lifeos-terminal`, `omp-rpc`, `lifeos-rpc`, `agy-acp`, `gateway-session`, `workflow-llm`, `pulse`, and `antigravity-gui`), `send_peer`, `read_inbox`, `spawn_peer` (`omp-rpc` / `lifeos-rpc` / `agy-acp`), `start_peer` (`session:<name>`), `abort_peer`, `stop_peer`, and `run_once`, with eager `antigravity-bridge` mesh connect on startup. Enforces `--role=limited|normal|coordinator|admin` / `PEERS_ROLE` and `--scope=sanitized|local` (`~/agent-shared` open; `~/agent-private/lifeos` gated).
+  - **`principal` (`bin/principal-mcp`, `:22085`, 7 tools):** `principal_gateway_health`, `principal_notify`, `principal_ask_approval`, `principal_ask_poll`, `principal_list_approvals`, `principal_start_conversation`, and `principal_react` (defaulting `source` from `MYPAI_PRINCIPAL_SOURCE`).
+  - **`workflow` (`bin/workflow-mcp`, `:22080/mcp`):** stdio-to-Streamable-HTTP bridge to Dagu's built-in MCP server (`dagu_read`, `dagu_change`, `dagu_execute`).
+
+- **Principal Gateway (`mypai-principal-gateway`, `:22085`) & PostgreSQL 18 (`:5432`):** Supervised inside `mypai.service` alongside Pulse (`:31337`). Handles Signal SSE (`:20888`) / serialized REST (`:20889`), strict `SIGNAL_OWNER_UUID` allowlist, 7-level zero-LLM routing, atomic SQL single-winner approvals + native Signal polls, Whisper STT, shared attachment staging (`~/agent-shared/inbox/signal/`), declarative `gateway.sessions` (`NamedSessionManager` + shared `src/mypai/rpc/` `OmpRpcProcess`), TTL-pruned `principal_gateway_events` (`003_gateway_events.sql`), and on-demand `principal-chat` (`0 MiB` `omp` RAM when `idle`, `pgvector` + `pgroonga` hybrid RRF recall, `steer`/`follow_up`/`abort`, 60m idle teardown).
 - **Workflow Engine (`Dagu` v2.28.1, `:22080`):** Source-built Arch package supervised inside `mypai.service`. Runs canonical DAGs from `workflows/dagu/dags/` (`multimodal-ingest`, `hybrid-coding`, `daily-digest`) with shared `workflows/dagu/base.yaml` consts, `local` (`max_concurrency: 1`) and `cloud` (`max_concurrency: 2`) queues, bidirectional Signal/Web UI `approval:` gates, and Tier B `ephemeral-*` step runners.
 - **LifeOS Integration (`~/.omp/LIFEOS` via `~/.claude` symlink):** Private data repo in `~/agent-private/lifeos` (`USER/`, `MEMORY/`, `TELOS.md`), `OmpHooksBridge.ts` translating Claude Code hook events for `omp` (with incremental transcripts and bidirectional tool approvals), and `bin/claude-shim.py` keeping headless LifeOS micro-calls strictly local.
-- **Phase 5 Target Architecture:** Canonical LifeOS reinstall + SHA-256 hash manifest for low-cost overlay/drift detection, interactive `~/agent-private/lifeos` git cleanup, reproducible TypeScript / `node_modules` workspace layout, full LifeOS/Pulse reintegration onto Phases 1–4 (`Dagu`, `:22085`, `:21080`, `peers-mcp`) with finer `PEERS_ROLE` splits, Syncthing `inotify` drop-folder watcher, service-split rethink with ~1-minute post-login KeePassXC startup delay, and `isolated_helper` (`mypai-helper.service` `helper.sock`) for host AFK/presence routing & opt-in GNOME desktop notifications.
+- **Phase 5 Status & Target Architecture:** Milestone 1 is live (unified MCP binary/key naming, 4-tier `PEERS_ROLE`, unified `list_peers` + `start_peer`, arbitrary-CWD `bin/lifeos` using `omp/agent/{lifeos-config.yml,WATCHDOG.{yml,md}}`, shared `src/mypai/rpc/` engine, `:22085` `/v1/sessions` + `principal_gateway_events`, and root TypeScript workspace with `make ts-typecheck`). Remaining Phase 5 work covers canonical LifeOS reinstall + SHA-256 hash manifest, interactive `~/agent-private/lifeos` git cleanup, full LifeOS/Pulse reintegration onto Phases 1–4 (`Dagu`, `:22085`, `:21080`, `peers-mcp`), Syncthing `inotify` drop-folder watcher, service-split rethink with ~1-minute post-login KeePassXC startup delay, and `isolated_helper` (`mypai-helper.service` `helper.sock`) for host AFK/presence routing & opt-in GNOME desktop notifications.
 
 ---
 
@@ -25,11 +27,10 @@
 | Path | Role |
 | :--- | :--- |
 | [`mypai.yml`](mypai.yml) | Declarative `sandbox-ctl` config (`general`, `profiles`, `hooks`, `service` + sidecars, `gateway.sessions`, `isolated_helper`, `wrapper`, `desktop`). |
-| `omp/agent/` | Canonical `omp` profile (`config.yml`, `models.yml`, `lsp.json`, `mcp.json`, `agents/`, `commands/`, `extensions/`, `memorybanks/`, `prompts/`, per-harness `skills/` & `plugins/`). |
+| `omp/agent/` | Canonical `omp` profile (`config.yml`, `lifeos-config.yml`, `WATCHDOG.{yml,md}`, `models.yml`, `lsp.json`, `mcp.json`, `agents/`, `commands/`, `extensions/`, `memorybanks/`, `prompts/`, per-harness `skills/` & `plugins/`). |
 | `gemini/` | Canonical Antigravity/Gemini profile (`config/config.json`, `config/mcp_config.json`, `GEMINI.md`, per-harness `skills/` & `plugins/`). |
 | `skills/`, `plugins/` | Shared skills and plugin bundles deployed to both `~/.omp/agent/` and `~/.gemini/config/`. |
-| `lifeos/omp/` | LifeOS workspace `.omp/` (`config.yml` pinning all roles/agents to local `qwen3.8-flash-next`, `WATCHDOG.{yml,md}`). |
-| `bin/`, `src/mypai/` | Entrypoints (`lifeos`, `ephemeral-{omp,agy,lifeos}`, `claude-shim.py`, `lifeos-workflows-tick.ts`, `local-tools`, `peers-mcp`, `principal-mcp`, `workflow-mcp`, `principal-{notify,approval,poll}`, `mypai-principal-gateway`, `membank-ctl`) and Python gateway/MCP packages. |
+| `bin/`, `src/mypai/` | Entrypoints (`lifeos`, `ephemeral-{omp,agy,lifeos}`, `claude-shim.py`, `lifeos-workflows-tick.ts`, `local-tools-mcp`, `peers-mcp`, `principal-mcp`, `workflow-mcp`, `principal-{notify,approval,poll}`, `mypai-principal-gateway`, `membank-ctl`) and Python gateway/MCP/RPC (`src/mypai/rpc/`) packages. |
 | `workflows/dagu/` | Canonical Dagu server config (`config.yaml`, `base.yaml`, `local`/`cloud` queues) and starter DAGs (`dags/*.yaml`) synced to `~/.config/dagu/`. |
 | `src/omp-lifeos-overlay/` | Shadow copies + `MANIFEST.md` of host-owned LifeOS source edits. |
 | `submodules/agents-shared` | Local inference stack (`local-router` `:21080`) and Python `sandbox-ctl`. |
@@ -66,7 +67,6 @@ curl http://127.0.0.1:21080/v1/models
 `sandbox-ctl install mypai --new-config-from .` runs `mypai.yml`'s `hooks.install` inside the sandbox to sync:
 
 - `~/.omp/agent/` and `~/.gemini/config/` (plus shared `skills/` and `plugins/`),
-- `~/agent-private/lifeos/.omp/` (`lifeos/omp/`),
 - `~/.config/dagu/` (`workflows/dagu/`) and `~/.config/mypai/mypai.yml`,
 - `~/.local/bin/` wrappers, CLIs, and MCP servers.
 
@@ -78,7 +78,7 @@ curl http://127.0.0.1:21080/v1/models
 
 ### Interactive Harnesses & Persistent Services
 
-- **`lifeos` (`bin/lifeos`):** Exports `LIFEOS_DIR`, `LIFEOS_CWD`, `LIFEOS_CONFIG_DIR`, and runs `omp --cwd "$LIFEOS_CWD"` with LifeOS prompts, `OmpHooksBridge.ts`, and interactive voice (`OMP_VOICE=0` disables voice; supports `--rpc`, `--name`, `--session-id`, `--quiet`, `--peers-role`).
+- **`lifeos` (`bin/lifeos`):** Exports `LIFEOS_DIR` and `LIFEOS_CONFIG_DIR` anchored on LifeOS, honors the caller's `--cwd` or `$PWD`, and runs `omp --cwd "$target_cwd" --config ~/.omp/agent/lifeos-config.yml` with LifeOS prompts, `OmpHooksBridge.ts`, `WATCHDOG.{yml,md}`, and interactive voice (`OMP_VOICE=0` disables voice; supports `--rpc`, `--name`, `--session-id`, `--quiet`, `--peers-role`).
 - **`omp`, `agy`, `antigravity`:** Launched transparently inside the `mypai` sandbox via `~/.local/bin/` wrappers.
 - **`mypai.service` (Pulse `:31337` + Gateway `:22085` + Dagu `:22080`):**
 
@@ -91,15 +91,15 @@ curl http://127.0.0.1:22085/health
 
 ### Principal Gateway & Signal Chat (`:22085`)
 
-- **Declarative sessions (`mypai.yml` → `~/.config/mypai/mypai.yml`):** `gateway.sessions` is the single explicit source of truth for `NamedSessionManager` (declaring `principal-chat` with `start: on_demand`, `unload_on_idle: 3600`, `peers_role: admin`).
-- **Authenticated vs. minimal probes:** `GET /health` is unauthenticated and minimal (`{ok, db, channel, sse_connected, chat_state}`); `/v1/notify`, `/v1/reactions`, `/v1/approvals*`, `/v1/polls*`, `/v1/conversations/start`, `/v1/chat/*`, and `/v1/sessions*` require `Authorization: Bearer $PRINCIPAL_GATEWAY_TOKEN`.
+- **Declarative sessions (`mypai.yml` → `~/.config/mypai/mypai.yml`):** `gateway.sessions` is the single explicit source of truth for `NamedSessionManager` (declaring `principal-chat` with `start: on_demand`, `unload_on_idle: 3600`, `peers_role: coordinator`).
+- **Authenticated vs. minimal probes:** `GET /health` is unauthenticated and minimal (`{ok, db, channel, sse_connected, chat_state}`); `/v1/notify`, `/v1/reactions`, `/v1/approvals*`, `/v1/polls*`, `/v1/conversations/start`, and `/v1/sessions*` require `Authorization: Bearer $PRINCIPAL_GATEWAY_TOKEN`.
 - **Signal commands (0-LLM fast paths):** `/approve <n|AP-ID> [note]`, `/deny <n|AP-ID> [note]`, `/status`, `/workflow [list|<name> [params]]` (alias `/run`), `/abort` (`/stop`), `/close`, `/new`, `/queue <msg>`.
 - **Signal UX conventions:** Keep executive summaries above Signal's ≈750–800-char (~18-line) "Weiterlesen" fold, wrap verbose logs in `||spoiler||` (`--spoiler` or `<details>`), and use `http://127.0.0.1:<port>/...` links (Signal Desktop skips `localhost` linkification).
 
 ### Dagu Workflows (`:22080`) & MCP Spine
 
 - **Starter DAGs (`workflows/dagu/dags/`):** `multimodal-ingest` (`queue: local`), `hybrid-coding` (`queue: local` + bidirectional `approval:` gate + `ephemeral-agy` + `ephemeral-omp`), and `daily-digest` (`0 8 * * *` cron → `POST /v1/conversations/start`).
-- **Cross-harness MCPs:** `omp/agent/mcp.json` passes `["--scope=local"]` (without hardcoding `--role=resident`, so `PEERS_ROLE` takes effect cleanly); `gemini/config/mcp_config.json` passes `["--role=peer", "--scope=sanitized"]`.
+- **Cross-harness MCPs:** Both `omp/agent/mcp.json` and `gemini/config/mcp_config.json` register `mcpServers` keys `local-tools`, `peers`, `principal`, and `workflow` using bare `PATH` binaries (`local-tools-mcp`, `peers-mcp`, `principal-mcp`, `workflow-mcp`). `omp/agent/mcp.json` passes `["--scope=local"]` to `peers-mcp` (so `PEERS_ROLE` takes effect cleanly); `gemini/config/mcp_config.json` passes `["--role=admin", "--scope=local", "--title=antigravity-bridge"]` during Phase 5 recanonicalization.
 
 ### Ephemeral Execution (Tier B Wrappers)
 
@@ -121,7 +121,7 @@ Use `bin/ephemeral-omp`, `bin/ephemeral-lifeos`, and `bin/ephemeral-agy` for one
 ### Long-Term Memory
 
 - **Coding `omp` sessions:** Built-in **Mnemopi** (`memory.backend: mnemopi` in `omp/agent/config.yml`, backed by `qwen3-embedding` via `:21080`). Hindsight (`:28888`, `bin/membank-ctl`) is retired as an inactive fallback.
-- **LifeOS sessions:** Uses `~/agent-private/lifeos/USER/MEMORY` (`lifeos/omp/config.yml` disables Mnemopi auto-recall/retain), while Signal `principal-chat` layers PostgreSQL `pgvector` + `pgroonga` hybrid RRF recall and warm-session summaries on top.
+- **LifeOS sessions:** Uses `~/agent-private/lifeos/USER/MEMORY` (`omp/agent/lifeos-config.yml` disables Mnemopi auto-recall/retain and sets `memory.backend: off`, while enabling `advisor.enabled: true` for `~/.omp/agent/WATCHDOG.{yml,md}` and `skills.customDirectories: ["~/.omp/skills"]`), while Signal `principal-chat` layers PostgreSQL `pgvector` + `pgroonga` hybrid RRF recall and warm-session summaries on top.
 
 ---
 
@@ -155,7 +155,8 @@ Deployed to both `~/.omp/agent/` and `~/.gemini/config/` (with per-harness overr
 ## Testing & CI
 
 ```bash
-make all           # ruff format + ruff check + ty check + pytest + OmpHooksBridge bun tests
+make all           # ruff format + ruff check + ty check + tsc --noEmit + pytest + OmpHooksBridge bun tests
+make ts-typecheck  # TypeScript compiler type checks (tsc --noEmit via root package.json / tsconfig.json)
 make bridge-test   # hermetic OmpHooksBridge behavior suite
 make bridge-smoke  # live headless hook audit probe
 make overlay-test  # LifeOS overlay suite against live tree

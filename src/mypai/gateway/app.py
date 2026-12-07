@@ -81,6 +81,10 @@ def build_app(
             ", ".join(session_mgr.names) or "none",
         )
         await db.connect()
+        try:
+            await db.prune_expired_gateway_events()
+        except Exception:
+            log.debug("Initial gateway event pruning skipped", exc_info=True)
         await channel.start()
         await approvals.start()
         await polls.start()

@@ -22,6 +22,8 @@ interface MockCommand { description?: string; handler: (args: string, ctx: unkno
 interface MockPi {
   on(event: string, handler: Handler): void;
   sendMessage(message: unknown): void;
+  registerMessageRenderer(type: string, renderer: MockRenderer): void;
+  registerCommand(name: string, opts: MockCommand): void;
   sent: Record<string, unknown>[];
   handlers: Map<string, Handler[]>;
   renderers: Map<string, MockRenderer>;

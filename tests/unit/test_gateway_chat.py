@@ -29,8 +29,7 @@ from mypai.mcp.peers import (
     ManagedPeerManager,
     OmpMeshClient,
     PeersPolicy,
-    _query_gateway_sessions,
-    _query_principal_chat_status,
+    _query_gateway_sessions_async,
     create_server,
 )
 
@@ -240,17 +239,23 @@ with open({str(capture_file)!r}, "w", encoding="utf-8") as out:
 
     lifeos_dir = tmp_path / "lifeos_dir"
     lifeos_cwd = tmp_path / "lifeos_cwd"
-    lifeos_dir.mkdir()
-    lifeos_cwd.mkdir()
+    caller_cwd = tmp_path / "arbitrary_project"
+    explicit_cwd = tmp_path / "explicit_project"
+    for d in (lifeos_dir, lifeos_cwd, caller_cwd, explicit_cwd):
+        d.mkdir()
     (lifeos_dir / "LIFEOS_SYSTEM_PROMPT.md").write_text("BASE_PROMPT", encoding="utf-8")
     omp_append = tmp_path / "LIFEOS_OMP_APPEND_SYSTEM.md"
     omp_append.write_text("OMP_APPEND", encoding="utf-8")
+    lifeos_cfg = tmp_path / "lifeos-config.yml"
+    lifeos_cfg.write_text("advisor:\n  enabled: true\n", encoding="utf-8")
 
     env = dict(os.environ)
     env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
     env["LIFEOS_DIR"] = str(lifeos_dir)
     env["LIFEOS_CWD"] = str(lifeos_cwd)
+    env["LIFEOS_CONFIG_DIR"] = str(lifeos_cwd)
     env["LIFEOS_OMP_APPEND_SYSTEM"] = str(omp_append)
+    env["LIFEOS_OMP_CONFIG"] = str(lifeos_cfg)
     env.pop("OMP_VOICE", None)
     env.pop("PEERS_ROLE", None)
 
@@ -258,17 +263,20 @@ with open({str(capture_file)!r}, "w", encoding="utf-8") as out:
         [
             str(REPO_ROOT / "bin" / "lifeos"),
             "--rpc",
+            "--cwd",
+            str(explicit_cwd),
             "--name",
             "principal-chat",
             "--session-id",
             "11111111-2222-3333-4444-555555555555",
             "--quiet",
             "--peers-role",
-            "admin",
+            "coordinator",
             "--append-prompt-text",
             "SIGNAL_PREAMBLE",
             "--no-title",
         ],
+        cwd=str(caller_cwd),
         env=env,
         capture_output=True,
         text=True,
@@ -276,28 +284,45 @@ with open({str(capture_file)!r}, "w", encoding="utf-8") as out:
     )
     assert res.returncode == 0
     cap = json.loads(capture_file.read_text(encoding="utf-8"))
+    assert cap["args"][:4] == ["--cwd", str(explicit_cwd), "--config", str(lifeos_cfg)]
     assert "--mode=rpc" in cap["args"]
     assert "--agent-name=principal-chat" in cap["args"]
     assert "--session-id=11111111-2222-3333-4444-555555555555" in cap["args"]
     assert "--no-title" in cap["args"]
     assert cap["OMP_VOICE"] == "0"
-    assert cap["PEERS_ROLE"] == "admin"
+    assert cap["PEERS_ROLE"] == "coordinator"
     assert "BASE_PROMPT" in cap["prompt"]
     assert "OMP_APPEND" in cap["prompt"]
     assert "SIGNAL_PREAMBLE" in cap["prompt"]
 
-    # Interactive backwards-compat: no --rpc, no forced OMP_VOICE=0
+    # Arbitrary caller CWD: defaults --cwd to $PWD while anchoring LifeOS config via --config
     subprocess.run(
         [str(REPO_ROOT / "bin" / "lifeos"), "--model=test"],
+        cwd=str(caller_cwd),
         env=env,
         capture_output=True,
         text=True,
         check=True,
     )
     cap2 = json.loads(capture_file.read_text(encoding="utf-8"))
+    assert cap2["args"][:4] == ["--cwd", str(caller_cwd), "--config", str(lifeos_cfg)]
     assert "--mode=rpc" not in cap2["args"]
     assert "--model=test" in cap2["args"]
     assert cap2["OMP_VOICE"] is None
+
+    # Missing lifeos-config.yml fails clearly (no silent fallback)
+    bad_env = dict(env)
+    bad_env["LIFEOS_OMP_CONFIG"] = str(tmp_path / "missing-lifeos-config.yml")
+    failed = subprocess.run(
+        [str(REPO_ROOT / "bin" / "lifeos")],
+        cwd=str(caller_cwd),
+        env=bad_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert failed.returncode != 0
+    assert "lifeos-config" in failed.stderr.lower() or "config not found" in failed.stderr.lower()
 
 
 def test_parse_summary_json_handles_fences_and_plaintext() -> None:
@@ -335,7 +360,7 @@ async def test_chat_controller_lifecycle_notify_first_fallback_and_images(tmp_pa
         lifeos_cmd_override=[sys.executable, str(mock_script), str(rpc_log), "normal"],
     )
 
-    assert ctrl.state == "IDLE"
+    assert ctrl.state == "idle"
     assert ctrl.status()["name"] == "principal-chat"
 
     # Turn 1: agent calls principal_notify -> handle_turn returns None (no duplicate)
@@ -357,7 +382,7 @@ async def test_chat_controller_lifecycle_notify_first_fallback_and_images(tmp_pa
         )
     )
     assert reply1 is None
-    assert ctrl.state == "ACTIVE"
+    assert ctrl.state == "active"
     assert ctrl.status()["turn_count"] == 1
     assert ctrl.last_inbound_envelope_ts == 1001
     assert True in ch.typing_events and ch.typing_events[-1] is False
@@ -370,10 +395,10 @@ async def test_chat_controller_lifecycle_notify_first_fallback_and_images(tmp_pa
     assert "**Fallback Reply**" in reply2
     assert "• Item 1" in reply2
 
-    # Close session -> EOF clean exit back to IDLE
+    # Close session -> EOF clean exit back to idle
     closed = await ctrl.close_session(reason="slash-close")
     assert closed["closed"] is True
-    assert ctrl.state == "IDLE"
+    assert ctrl.state == "idle"
     assert ctrl.status()["lifecycle"] == "stopped"
     assert ctrl.status()["pid"] is None
 
@@ -448,13 +473,13 @@ async def test_chat_controller_steer_follow_up_abort_idle_and_crash(tmp_path: Pa
         lifeos_cmd_override=[sys.executable, str(mock_script), str(rpc_log2), "normal"],
     )
     await ctrl_idle.handle_turn(ChatTurnInput(channel="signal", text="hi USE_NOTIFY"))
-    assert ctrl_idle.state == "ACTIVE"
+    assert ctrl_idle.state == "active"
     await asyncio.sleep(0.35)
-    assert ctrl_idle.state == "IDLE"
+    assert ctrl_idle.state == "idle"
     assert ctrl_idle.status()["lifecycle"] == "idle"
     await ctrl_idle.stop()
 
-    # Unexpected crash resets to IDLE and notifies Signal
+    # Unexpected crash resets to idle and notifies Signal
     rpc_log3 = tmp_path / "rpc_crash.jsonl"
     ch_crash = _FakeChannel()
     ctrl_crash = LifeOSChatController(
@@ -466,7 +491,7 @@ async def test_chat_controller_steer_follow_up_abort_idle_and_crash(tmp_path: Pa
     )
     await ctrl_crash.handle_turn(ChatTurnInput(channel="signal", text="trigger crash"))
     await asyncio.sleep(0.1)
-    assert ctrl_crash.state == "IDLE"
+    assert ctrl_crash.state == "idle"
     assert ctrl_crash.status()["lifecycle"] == "crashed"
     assert any("restarted" in msg for msg, _ in ch_crash.sent)
     await ctrl_crash.stop()
@@ -508,17 +533,32 @@ async def test_postgres_hybrid_rrf_recall_ledger_and_orphan_recovery(
     assert res_fts["summaries"]
     assert res_fts["summaries"][0]["session_id"] == "test:p4-tax"
 
-    # Gateway system event ledger watermark
-    wm = await live_db.latest_chat_turn_id()
-    ev_id = await live_db.insert_chat_turn(
-        session_id="gateway",
+    # Operational gateway events live in dedicated principal_gateway_events with TTL pruning
+    wm = await live_db.latest_gateway_event_id()
+    ev_id = await live_db.insert_gateway_event(
+        event_kind="router",
+        source="router",
         channel="signal",
-        role="system",
-        content="test:p4 Principal ran `/workflow hybrid-coding` -> Started run",
+        summary="test:p5 Principal ran `/workflow hybrid-coding` -> Started run",
+        payload={"workflow": "hybrid-coding"},
+        ttl_seconds=3600,
     )
-    unseen = await live_db.fetch_system_events_since(wm)
-    assert any(e["id"] == ev_id for e in unseen)
-    assert await live_db.fetch_system_events_since(ev_id) == []
+    unseen = await live_db.fetch_gateway_events_since(wm)
+    assert any(e["id"] == ev_id and "hybrid-coding" in e["summary"] for e in unseen)
+    assert await live_db.fetch_gateway_events_since(ev_id) == []
+
+    # Expired gateway event is filtered out and pruned cleanly
+    exp_id = await live_db.pool.fetchval(
+        """
+        INSERT INTO principal_gateway_events (event_kind, source, channel, summary, expires_at)
+        VALUES ('notify', 'test', 'signal', 'expired-test-event', now() - INTERVAL '1 minute')
+        RETURNING id
+        """
+    )
+    assert all(e["id"] != exp_id for e in await live_db.fetch_gateway_events_since(wm))
+    pruned = await live_db.prune_expired_gateway_events()
+    assert pruned >= 1
+    await live_db.pool.execute("DELETE FROM principal_gateway_events WHERE id = $1", ev_id)
 
     # Orphan crash-recovery reconciliation via mock local-router
     await live_db.insert_chat_turn(
@@ -669,7 +709,7 @@ async def test_api_reactions_status_zero_llm_and_peers_visibility(tmp_path: Path
             text="/status",
         )
     )
-    assert ctrl.state == "IDLE"
+    assert ctrl.state == "idle"
     assert any("**Status** · Chat idle" in msg for msg, _ in ch.sent)
     await router.stop()
 
@@ -684,7 +724,7 @@ async def test_api_reactions_status_zero_llm_and_peers_visibility(tmp_path: Path
                     {
                         "name": "principal-chat",
                         "kind": "chat",
-                        "state": "IDLE",
+                        "state": "idle",
                         "lifecycle": "stopped",
                         "active": False,
                         "busy": False,
@@ -697,17 +737,17 @@ async def test_api_reactions_status_zero_llm_and_peers_visibility(tmp_path: Path
             },
         )
 
-    pc = _query_principal_chat_status(
+    reachable, named, auth_err = await _query_gateway_sessions_async(
         "http://127.0.0.1:22085",
         gateway_token="tok-p4",
         transport=httpx.MockTransport(gw_sessions_handler),
     )
-    assert pc["name"] == "principal-chat"
-    assert pc["gateway_reachable"] is True
-    assert pc["lifecycle"] == "stopped"
+    assert reachable is True
+    assert auth_err is None
+    assert len(named) == 1 and named[0]["name"] == "principal-chat"
 
-    # Full peers-mcp server list_peers exposes principal_chat key
-    policy = PeersPolicy.load(scope="local", role="resident")
+    # Full peers-mcp server list_peers exposes unified flat agents[] table
+    policy = PeersPolicy.load(scope="local", role="normal")
     mesh = OmpMeshClient(daemon_dir=tmp_path / "no-daemon")
     server = create_server(
         policy=policy,
@@ -716,29 +756,36 @@ async def test_api_reactions_status_zero_llm_and_peers_visibility(tmp_path: Path
         gateway_token="tok-p4",
         gateway_transport=httpx.MockTransport(gw_sessions_handler),
         dagu_transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"dagRuns": []})),
+        pulse_transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"status": "ok"})),
     )
     tools = await server.list_tools()
     assert any(t.name == "list_peers" for t in tools)
     raw_res = await server.call_tool("list_peers", {})
-    payload_text = str(raw_res)
-    assert "principal-chat" in payload_text
-    assert "named_sessions" in payload_text
+    payload = (
+        dict(raw_res.structured_content)
+        if getattr(raw_res, "structured_content", None) is not None
+        else json.loads(raw_res.content[0].text)
+    )
+    assert payload["caller"]["role"] == "normal"
+    pc_agent = next(a for a in payload["agents"] if a["id"] == "session:principal-chat")
+    assert pc_agent["type"] == "gateway-session"
+    assert pc_agent["status"] == "idle"
+    assert pc_agent["actions"] == ["send"]
 
-    # Empty sessions -> principal_chat is None (no fabricated default); 401 -> auth_error
-    empty_chat, empty_named = _query_gateway_sessions(
+    # Empty sessions -> [] (no fabricated default); 401 -> auth_error
+    ok_empty, empty_named, err_empty = await _query_gateway_sessions_async(
         "http://127.0.0.1:22085",
         gateway_token="tok-p4",
         transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"sessions": []})),
     )
-    assert empty_chat is None
-    assert empty_named == []
+    assert ok_empty is True and empty_named == [] and err_empty is None
 
-    unauth_chat, _ = _query_gateway_sessions(
+    ok_unauth, unauth_named, err_unauth = await _query_gateway_sessions_async(
         "http://127.0.0.1:22085",
         gateway_token="bad",
         transport=httpx.MockTransport(lambda _r: httpx.Response(401, json={"error": "nope"})),
     )
-    assert unauth_chat is not None and unauth_chat.get("auth_error") == 401
+    assert ok_unauth is True and unauth_named == [] and err_unauth == 401
     await ctrl.stop()
 
 

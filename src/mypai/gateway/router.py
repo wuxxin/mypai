@@ -101,18 +101,19 @@ class InboundRouter:
         self._bg_tasks: set[asyncio.Task[Any]] = set()
 
     async def _log_system_event(self, content: str) -> None:
-        """Persist a gateway-handled event as role='system' so principal-chat never loses context."""
-        if self._db is None or not hasattr(self._db, "insert_chat_turn"):
+        """Persist a gateway-handled operational event so principal-chat never loses context."""
+        if self._db is None or not hasattr(self._db, "insert_gateway_event"):
             return
         try:
-            await self._db.insert_chat_turn(
-                session_id="gateway",
+            await self._db.insert_gateway_event(
+                event_kind="router",
+                source="router",
                 channel=self._channel.name,
-                role="system",
-                content=content[:600],
+                summary=content[:600],
+                ttl_seconds=self._cfg.gateway_event_ttl_seconds,
             )
         except Exception:
-            log.debug("Could not log gateway system event", exc_info=True)
+            log.debug("Could not log gateway operational event", exc_info=True)
 
     async def _read_live_mesh_peers(self) -> list[dict[str, Any]]:
         """Deterministic 0-LLM probe of omp daemon.sock roster for /status (never wakes an LLM)."""

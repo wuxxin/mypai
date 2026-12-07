@@ -15,6 +15,7 @@ agent_name=""
 session_id=""
 quiet_voice=0
 peers_role=""
+target_cwd=""
 extra_prompt_files=()
 extra_prompt_texts=()
 passthrough_args=()
@@ -23,6 +24,14 @@ while (($# > 0)); do
     case "$1" in
     --rpc)
         rpc_mode=1
+        shift
+        ;;
+    --cwd)
+        target_cwd="${2:?--cwd requires a directory}"
+        shift 2
+        ;;
+    --cwd=*)
+        target_cwd="${1#*=}"
         shift
         ;;
     --name)
@@ -81,14 +90,28 @@ while (($# > 0)); do
     esac
 done
 
-if [[ ! -d "$LIFEOS_CWD" ]]; then
-    echo "Error: Mandatory LIFEOS_CWD directory not found: $LIFEOS_CWD" >&2
+if [[ ! -d "$LIFEOS_CONFIG_DIR" ]]; then
+    echo "Error: Mandatory LIFEOS_CONFIG_DIR directory not found: $LIFEOS_CONFIG_DIR" >&2
+    exit 1
+fi
+
+if [[ -z "$target_cwd" ]]; then
+    target_cwd="$PWD"
+fi
+if [[ ! -d "$target_cwd" ]]; then
+    echo "Error: Target working directory not found: $target_cwd" >&2
     exit 1
 fi
 
 prompt_file="$LIFEOS_DIR/LIFEOS_SYSTEM_PROMPT.md"
 if [[ ! -f "$prompt_file" ]]; then
     echo "Error: Mandatory LifeOS system prompt not found: $prompt_file" >&2
+    exit 1
+fi
+
+lifeos_config="${LIFEOS_OMP_CONFIG:-$HOME/.omp/agent/lifeos-config.yml}"
+if [[ ! -f "$lifeos_config" ]]; then
+    echo "Error: Mandatory LifeOS omp config not found: $lifeos_config" >&2
     exit 1
 fi
 
@@ -99,7 +122,7 @@ if [[ -n "$peers_role" ]]; then
     export PEERS_ROLE="$peers_role"
 fi
 
-omp_args=(--cwd "$LIFEOS_CWD")
+omp_args=(--cwd "$target_cwd" --config "$lifeos_config")
 if ((rpc_mode)); then
     omp_args+=(--mode=rpc)
 fi

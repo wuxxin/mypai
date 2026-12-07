@@ -11,8 +11,9 @@ PYTHON = $(if $(wildcard $(VENV_BIN)/python),$(VENV_BIN)/python,python3)
 PYTEST = $(if $(wildcard $(VENV_BIN)/pytest),$(VENV_BIN)/pytest,pytest)
 RUFF = $(if $(wildcard $(VENV_BIN)/ruff),$(VENV_BIN)/ruff,ruff)
 TY = $(if $(wildcard $(VENV_BIN)/ty),$(VENV_BIN)/ty,ty)
+TSC ?= tsc
 
-.PHONY: help buildenv test bridge-test overlay-test bridge-smoke lint format typecheck docs docs-online-build docs-serve docs-clean clean cleanenv all
+.PHONY: help buildenv test bridge-test ts-typecheck overlay-test bridge-smoke lint format typecheck docs docs-online-build docs-serve docs-clean clean cleanenv all
 
 ## Help & Target Reconstruction
 help: ## Show this help message and reconstruct all primary targets
@@ -43,9 +44,13 @@ test: ## Run Python unit test suite
 	@echo "==> Running Python unit test suite..."
 	@$(PYTEST) tests -v
 
-bridge-test: ## Run the OmpHooksBridge behavior suite (bun test, hermetic fixtures only)
-	@echo "==> Running OmpHooksBridge behavior tests..."
-	@bun test omp/agent/extensions/tests/OmpHooksBridge.test.ts
+bridge-test: ## Run TypeScript extension & workflow-tick tests (bun test, hermetic fixtures only)
+	@echo "==> Running TypeScript test suite (bun test)..."
+	@bun test omp/agent/extensions/tests/
+
+ts-typecheck: ## Run TypeScript compiler type checks (tsc --noEmit)
+	@echo "==> Running TypeScript type checks..."
+	@$(TSC) --noEmit
 
 overlay-test: ## Run the LifeOS overlay suites (State signed roster; runs against the live tree)
 	@echo "==> Running overlay tests..."
@@ -102,7 +107,7 @@ docs-clean: ## Remove generated MkDocs output
 	@rm -rf build/docs build/docs-online
 
 ## Pipeline Target
-all: format lint typecheck test bridge-test ## Run complete CI pipeline (format, lint, typecheck, test, bridge-test)
+all: format lint typecheck ts-typecheck test bridge-test ## Run complete CI pipeline (format, lint, typecheck, ts-typecheck, test, bridge-test)
 	@echo "==> All CI checks and tests passed successfully!"
 
 ## Cleanup Targets

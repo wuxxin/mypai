@@ -1,0 +1,12 @@
+{
+  "name": "mypai",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "bun test omp/agent/extensions/tests/"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.3.12"
+  }
+}
