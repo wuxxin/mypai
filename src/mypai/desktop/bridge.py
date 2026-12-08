@@ -1,7 +1,7 @@
 """mypai-desktop-bridge: host GNOME presence sensor, CRITICAL D-Bus notifier & opt-in GTK4 dialog launcher.
 
 Runs on the host (zero GNOME Keyring / org.freedesktop.secrets access), exposing a
-0600 Unix domain socket at `$XDG_RUNTIME_DIR/mypai/desktop-bridge.sock` mounted into
+0600 Unix domain socket at `$XDG_RUNTIME_DIR/mypai/desktop-bridge/desktop-bridge.sock` mounted into
 `mypai-gateway`. Maintains a single persistent `dbus_fast` session bus connection so
 GNOME Shell 51.1 unicasts `ActionInvoked` and `NotificationClosed` reliably.
 """
@@ -37,7 +37,7 @@ DEFAULT_AFK_THRESHOLD_MS = 300_000
 
 def default_socket_path() -> Path:
     runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
-    return Path(runtime) / "mypai" / "desktop-bridge.sock"
+    return Path(runtime) / "mypai" / "desktop-bridge" / "desktop-bridge.sock"
 
 
 @dataclass
@@ -497,6 +497,15 @@ class DesktopBridgeService:
             await self.close_request(req_id)
             return
 
+        if action_key.startswith("defer:"):
+            req_id = action_key.split(":", 1)[1]
+            await self._gateway_post(
+                "/v1/park",
+                {"request_id": req_id, "reason": "desktop_defer"},
+            )
+            await self.close_request(req_id)
+            return
+
         if action_key.startswith("pick:"):
             parts = action_key.split(":", 2)
             if len(parts) == 3:
@@ -565,7 +574,15 @@ class DesktopBridgeService:
                     result = await self._run_dialog_subprocess(request_id, spec)
                 if not result or not result.get("submitted"):
                     return
-                if result.get("kind") == "approval":
+                if result.get("action") == "defer" or result.get("decision") == "defer":
+                    park_payload: dict[str, Any] = {
+                        "request_id": request_id,
+                        "reason": "desktop_defer",
+                    }
+                    if result.get("note"):
+                        park_payload["note"] = result["note"]
+                    await self._gateway_post("/v1/park", park_payload)
+                elif result.get("kind") == "approval":
                     await self._gateway_post(
                         f"/v1/approvals/{request_id}/resolve",
                         {
@@ -630,7 +647,7 @@ class DesktopBridgeService:
 
 
 def create_bridge_app(service: DesktopBridgeService) -> Starlette:
-    """Create Starlette HTTP app served over $XDG_RUNTIME_DIR/mypai/desktop-bridge.sock."""
+    """Create Starlette HTTP app served over $XDG_RUNTIME_DIR/mypai/desktop-bridge/desktop-bridge.sock."""
 
     @contextlib.asynccontextmanager
     async def lifespan(_app: Starlette):

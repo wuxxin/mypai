@@ -82,8 +82,8 @@
 - **3-Layer Systemd `--user` Split & Scoped Host Helpers:**
 
   - Split persistent units across [`mypai.yml`](../mypai.yml), [`signal.yml`](../signal.yml), and [`syncthing.yml`](../syncthing.yml) (preserving `syncthing.service` for GNOME applet compatibility) under `mypai.slice`/`mypai.target` (`mypai-io`, `mypai-core`, `mypai-workflows`) with a `60s` boot delay timer (`mypai.timer`) for KeePassXC unlock.
-  - Added [`bin/mypai-desktop-bridge`](../bin/mypai-desktop-bridge) (zero keyring access; GNOME Mutter/ScreenSaver/DND presence + persistent `python-dbus-fast` `Urgency.CRITICAL` notifications + opt-in GTK4/Libadwaita dialogs via `mypai.desktop.dialog`), mounted **only** into `mypai-gateway`.
-  - Added [`bin/mypai-dbus-secrets-proxy`](../bin/mypai-dbus-secrets-proxy) (`xdg-dbus-proxy` strictly filtered to `org.freedesktop.Secret.*`), mounted **only** into `mypai-dagu` and `profiles.headless-agy`.
+  - Added [`bin/mypai-desktop-bridge`](../bin/mypai-desktop-bridge) (zero keyring access; GNOME Mutter/ScreenSaver/DND presence + persistent `python-dbus-fast` `Urgency.CRITICAL` notifications + opt-in GTK4/Libadwaita dialogs via `mypai.desktop.dialog` with a `Defer` button calling `POST /v1/park` on single requests and restoring `[Approve, Deny, Details…]` on unpark), exposing `$XDG_RUNTIME_DIR/mypai/desktop-bridge/desktop-bridge.sock` (`RuntimeDirectory=mypai/desktop-bridge`, directory-level `expose_sockets` mount **only** into `mypai-gateway`).
+  - Added [`bin/mypai-dbus-secrets-proxy`](../bin/mypai-dbus-secrets-proxy) (`xdg-dbus-proxy` strictly filtered to `org.freedesktop.Secret.*`), exposing `$XDG_RUNTIME_DIR/mypai/dbus-secrets/dbus-secrets.sock` (`RuntimeDirectory=mypai/dbus-secrets`, directory-level `expose_sockets` mount **only** into `mypai-dagu` and `profiles.headless-agy`), with `DBUS_SESSION_BUS_ADDRESS` and `XDG_RUNTIME_DIR` passed through `workflows/dagu/config.yaml` `env_passthrough` so Dagu `ephemeral-agy` steps inherit the proxy.
   - Upgraded `signal-cli-rest-api-git` to `v0.102` with `crypto/subtle.ConstantTimeCompare` `AUTH_TOKEN` enforcement.
 
 ### Milestone 5 — Syncthing Watcher, Signal Transport/UX Polish, `formDialog` Bridge & `signal-ctl`
@@ -102,8 +102,8 @@
 
 - **`omp` `formDialog` RPC Bridge (`src/mypai/gateway/form_bridge.py` + `LifeOSChatController`):**
 
-  - Parses `omp` `extension_ui_request` (`method="form"`) HTML `<form>` and `<booldeck>` payloads into normalized `FormFieldSpec` / `ParsedOmpForm` descriptors.
-  - Routes single-field prompts, desktop-capable multi-field dialogs, and `PARKED` prompts through `PrincipalRoutingEngine.route_ask()` (walking multi-field forms sequentially as native polls on Signal), and submits `extension_ui_response` (`data` or `cancel`/`timed_out`) back over RPC.
+  - `OmpRpcProcess` launches gateway sessions with `ask` enabled (and `kind: chat`) via `bin/lifeos --rpc-ui` (`--mode=rpc-ui --no-ui` + `MYPAI_RPC_FORM_BRIDGE=1`) so `PrincipalIoExtension.ts` does not shadow `ask` and native `omp` `AskTool` emits `extension_ui_request` (`method="form"`) HTML `<form>` and `<booldeck>` payloads.
+  - `form_bridge.py` parses payloads into normalized `FormFieldSpec` / `ParsedOmpForm` descriptors, routes single-field prompts, desktop-capable multi-field dialogs, and `PARKED` prompts through `PrincipalRoutingEngine.route_ask()` (walking multi-field forms sequentially as native polls on Signal), and submits `extension_ui_response` (`data` or `cancel`/`timed_out`) back over RPC.
 
 - **Opt-In Signal Burst Auto-DND (`presence.mobile_burst_dnd`):**
 
@@ -143,6 +143,15 @@ All static checks, hermetic test suites, LifeOS overlay checks, and live host ve
   - **MCP Spine:** `peers-mcp` (`antigravity-bridge` mesh connected on `daemon.sock`) and `local-tools-mcp` (**15** models on `:21080`) verified live.
   - **Live Signal `/status`:** Deterministic 0-LLM reply returned in **~1.2s**.
   - **Live `session:peer-controller` Cold Wake:** Returned strict JSON verdict with `cacheRead: 4771`, `0` retries, and `0` `advisor_yielded`.
+
+- **Live E2E Battery Verification (6/6 Checks Verified):**
+
+  1. **Stack & Control Plane UI baseline:** All systemd `--user` layers (`mypai.{slice,target}`, helpers, Signal, Syncthing, Pulse, Dagu) and `:22085/ui` overview verified healthy.
+  2. **Desktop + `HIGH-RISK` approvals:** Desktop `Urgency.CRITICAL` approval actions, Libadwaita `Details…` + `Defer` (`POST /v1/park`), unpark action restoration (`[Approve, Deny, Details…]`), and `HIGH-RISK` `cc_both` cross-channel close verified live.
+  3. **Desktop multi-question `ask` + live `principal-chat` `formDialog`:** Native GTK4/Libadwaita multi-question `ask` and live `principal-chat` (`--rpc-ui` / `MYPAI_RPC_FORM_BRIDGE=1`) `AskTool` `formDialog` round-tripped end-to-end through `form_bridge.py`.
+  4. **`peer-controller` delegation & policy bar:** Verified auto-approve, rule-backed `ask` (`cited_rule` + `answer`), `escalate_high_risk`, and `HIGH-RISK` controller bypass.
+  5. **Signal polls, `/park`, `/dnd` & Syncthing drop:** Verified single/multi-select Signal polls (`👍`/`👎` finalization), overnight `/park` + desktop-active auto-unpark, `/dnd` deferral/digest, and live `~/device/inbox` Syncthing drop ingestion.
+  6. **Dagu hybrid workflow (`local -> approval -> cloud headless-agy -> local`):** Verified end-to-end hybrid DAG execution with Signal/Desktop `approval:` gate and `ephemeral-agy` inheriting `mypai-dbus-secrets-proxy` via `workflows/dagu/config.yaml` `env_passthrough`.
 
 ---
 

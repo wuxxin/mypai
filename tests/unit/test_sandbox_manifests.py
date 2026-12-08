@@ -72,22 +72,22 @@ def test_mypai_signal_syncthing_v2_manifests_and_isolation(
     }
     assert expected_mypai == mypai_units
 
-    # Least-privilege helper socket check
+    # Least-privilege helper socket directory check (per-helper subdir avoids socket-file startup/restart inode races)
     gw_text = (u_dir / "mypai-gateway.service").read_text(encoding="utf-8")
     pulse_text = (u_dir / "mypai-pulse.service").read_text(encoding="utf-8")
     dagu_text = (u_dir / "mypai-dagu.service").read_text(encoding="utf-8")
-    assert "desktop-bridge.sock" in gw_text
-    assert "dbus-secrets.sock" not in gw_text
-    assert "dbus-secrets.sock" not in pulse_text
-    assert "desktop-bridge.sock" not in pulse_text
-    assert "dbus-secrets.sock" in dagu_text
+    assert "mypai/desktop-bridge" in gw_text
+    assert "mypai/dbus-secrets" not in gw_text
+    assert "mypai/dbus-secrets" not in pulse_text
+    assert "mypai/desktop-bridge" not in pulse_text
+    assert "mypai/dbus-secrets" in dagu_text
     assert "DBUS_SESSION_BUS_ADDRESS=unix:path=" in dagu_text
 
-    # Default interactive profile must NOT get dbus-secrets.sock; headless-agy MUST
+    # Default interactive profile must NOT get dbus-secrets; headless-agy MUST
     prof_default = sctl.build_effective_profile(mypai_cfg)
     assert prof_default.expose_sockets == []
     prof_headless = sctl.build_effective_profile(mypai_cfg, profile_name="headless-agy")
-    assert [Path(s.dst).name for s in prof_headless.expose_sockets] == ["dbus-secrets.sock"]
+    assert [Path(s.dst).name for s in prof_headless.expose_sockets] == ["dbus-secrets"]
 
     # Timer delay & slice resource weights
     assert "OnActiveSec=60s" in (u_dir / "mypai.timer").read_text(encoding="utf-8")
@@ -124,3 +124,11 @@ def test_mypai_signal_syncthing_v2_manifests_and_isolation(
     assert "SyslogIdentifier=syncthing" in st_text
     assert f"BindPaths={home}/.config/syncthing:{home}/.config/syncthing" in st_text
     assert f"BindPaths={home}/.local/state/syncthing:{home}/.local/state/syncthing" in st_text
+
+    # 4. Dagu env_passthrough must preserve DBUS_SESSION_BUS_ADDRESS for mypai-dbus-secrets-proxy
+    dagu_cfg = sctl._yaml_load(
+        (REPO_ROOT / "workflows" / "dagu" / "config.yaml").read_text("utf-8")
+    )
+    passthrough = set(dagu_cfg.get("env_passthrough") or [])
+    assert "DBUS_SESSION_BUS_ADDRESS" in passthrough
+    assert "XDG_RUNTIME_DIR" in passthrough

@@ -1,56 +1,59 @@
 # MyPAI Architecture Diagrams
 
-Visual reference for the **MyPAI** stack as of Phase 4 (with Phase 5 roadmap hooks marked where applicable). See [host-topology.md](host-topology.md), [principal-gateway.md](principal-gateway.md), [phase-plan-architecture.md](phase-plan-architecture.md), and [lifeos-omp-architecture.md](lifeos-omp-architecture.md) for full schemas, port maps, and implementation details.
+Visual reference for the **MyPAI** stack as of Phase 5. See [host-topology.md](host-topology.md), [principal-gateway.md](principal-gateway.md), [phase5-handoff.md](phase5-handoff.md), [phase-plan-architecture.md](phase-plan-architecture.md), and [lifeos-omp-architecture.md](lifeos-omp-architecture.md) for full schemas, port maps, and implementation details.
 
 ---
 
 ## 1. End-to-End Host, Sandbox & Service Topology
 
-Complete separation across principal surfaces, host-side secrets/inference (`agents-shared`), the unified `mypai` sandbox (`sandbox-ctl`), persistent `mypai.service` sidecars, and storage/messaging planes.
+Complete separation across principal surfaces, host-side secrets/inference (`agents-shared`), the unified `mypai` sandbox (`sandbox-ctl`), the 3-layer systemd `--user` stack (`mypai-io`, `mypai-core`, `mypai-workflows`), and storage/messaging planes.
 
 ```mermaid
 flowchart TD
     subgraph PrincipalPlane["Principal Surfaces"]
         Term["Terminal (omp / lifeos / ephemeral-*)"]
-        IDE["Desktop (Antigravity GUI / Dagu UI / Pulse UI)"]
+        IDE["Desktop (Antigravity GUI / Control Plane /ui / Dagu UI / Pulse UI)"]
         Phone["Signal Phone (Text / Voice / Files / Polls)"]
     end
 
-    subgraph HostControl["Host Secrets, Presence & Local Inference"]
-        KPXC["KeePassXC + mypai-secrets.service\n(0600 RAM-only %t/sandbox-ctl/mypai.env)"]
-        Helper["mypai-helper.service (Phase 5)\n(isolated_helper -> helper.sock AFK & GNOME notify)"]
+    subgraph HostControl["Host Secrets, Helpers & Local Inference"]
+        KPXC["KeePassXC + *-secrets.service\n(0600 RAM-only %t/sandbox-ctl/*.env)"]
+        DesktopBridge["mypai-desktop-bridge\n(desktop-bridge/desktop-bridge.sock · AFK & Libadwaita)"]
+        SecretsProxy["mypai-dbus-secrets-proxy\n(dbus-secrets/dbus-secrets.sock · org.freedesktop.Secret.*)"]
         Router["local-router (:21080)\n(Unified OpenAI-compatible router)"]
         Strata["Strata (:20080 dGPU conc=1)\n+ Embed (:20082) + STT (:20090) + TTS (:20095)"]
     end
 
     subgraph SandboxHarnesses["Unified mypai Sandbox (sandbox-ctl / mypai.yml)"]
-        Harnesses["Harnesses (omp 19.4.3 / lifeos / agy / antigravity)\n+ Tier B (ephemeral-omp / ephemeral-lifeos / ephemeral-agy)"]
+        Harnesses["Harnesses (omp / lifeos / agy / antigravity)\n+ Tier B (ephemeral-omp / ephemeral-lifeos / ephemeral-agy)"]
         DaemonSock["omp daemon.sock\n(~/.omp/run/daemon/daemon.sock · agents/room v3)"]
-        MCP["4-Server Arch-Python Stdio MCP Spine\n(local-tools · peers-mcp · principal-mcp · workflow-mcp)"]
+        MCP["4-Server Arch-Python Stdio MCP Spine\n(local-tools · peers · principal · workflow)"]
     end
 
-    subgraph PersistentService["Persistent mypai.service (Sidecar Sandbox)"]
-        Pulse["LifeOS Pulse (:31337)\n(Dashboard · job runner)"]
-        Gateway["mypai-principal-gateway (:22085)\n(--config ~/.config/mypai/mypai.yml)"]
-        Dagu["Dagu v2.28.1 (:22080)\n(local conc=1 / cloud conc=2 · Web UI · /mcp)"]
+    subgraph PersistentService["3-Layer Systemd --user Stack (mypai.yml / signal.yml / syncthing.yml)"]
+        Pulse["LifeOS Pulse (:31337)\n(Hooks & Observability HTTP)"]
+        Gateway["mypai-principal-gateway (:22085)\n(--config ~/.config/mypai/gateway.yml)"]
+        Dagu["Dagu v2.28.1 (:22080)\n(local conc=1 / cloud conc=2 · env_passthrough)"]
     end
 
     subgraph StateAndChannels["Host Data, Channels & Filesystem Firewall"]
         PG["PostgreSQL 18 (:5432, mypai_gateway)\n(pgvector HNSW · pgroonga · LISTEN/NOTIFY)"]
-        Sig["signal-cli\n(:20888 SSE/JSON-RPC · :20889 Go REST)"]
-        Sync["Syncthing (:8384 / :22000)\n(Phone folder sync · Phase 5 watcher)"]
+        Sig["signal-cli v0.102\n(:20888 SSE/JSON-RPC · :20889 Go REST)"]
+        Sync["Syncthing (:8384 / :22000)\n(~/device/inbox · watchfiles)"]
         SharedFS["~/agent-shared\n(Code · inbox/signal · shared skills)"]
         PrivFS["~/agent-private/lifeos\n(USER/ · MEMORY/ · local-only)"]
     end
 
     Term & IDE --> Harnesses
-    IDE --> Pulse & Dagu
+    IDE --> Pulse & Dagu & Gateway
     Phone <--> Sig
-    Phone <-. "Phase 5" .-> Sync
+    Phone <--> Sync
 
     KPXC -. "RAM-only EnvironmentFile" .-> SandboxHarnesses
     KPXC -. "tokens & Basic Auth" .-> PersistentService
-    Helper -. "narrow Unix socket (Phase 5)" .-> Gateway
+    DesktopBridge -. "expose_sockets: desktop-bridge dir" .-> Gateway
+    SecretsProxy -. "expose_sockets + env_passthrough" .-> Dagu
+    SecretsProxy -. "headless-agy DBUS_SESSION_BUS_ADDRESS" .-> Harnesses
 
     Harnesses <--> DaemonSock
     Harnesses <--> MCP
@@ -60,11 +63,11 @@ flowchart TD
     Router --> Strata
 
     Sig <--> Gateway
-    Sync -. "Phase 5 inotify" .-> Gateway
+    Sync -- "watchfiles" --> Gateway
     Gateway <--> PG
     Gateway -- "Whisper :21080" --> Router
     Gateway <--> Dagu
-    Gateway -- "omp --mode rpc (principal-chat)" --> DaemonSock
+    Gateway -- "bin/lifeos --rpc-ui (principal-chat)" --> DaemonSock
     Dagu -- "local / cloud steps" --> Harnesses
     Dagu -- "LLM / media HTTP" --> Router
 
@@ -78,7 +81,7 @@ flowchart TD
 
 ## 2. Principal Gateway Inbound Routing & `NamedSessionManager` Dispatch
 
-Zero-LLM 7-level inbound routing in `mypai-principal-gateway` (`:22085`) paired with declarative `gateway.sessions` (`~/.config/mypai/mypai.yml`), `NamedSessionManager`, and non-blocking `OmpRpcProcess` session control.
+Zero-LLM 7-level inbound routing in `mypai-principal-gateway` (`:22085`) paired with declarative `sessions[]` (`~/.config/mypai/gateway.yml`), `NamedSessionManager`, and non-blocking `OmpRpcProcess` session control.
 
 ```mermaid
 flowchart LR
@@ -87,7 +90,7 @@ flowchart LR
     subgraph Ladder["InboundRouter 7-Level Priority Ladder (src/mypai/gateway/router.py)"]
         L1["1 / 1b. Reactions & Polls (0 ms)\n👍/👎/✅/❌ on sent_ts · pollVote auto-close"]
         L2["2. Swipe-Reply on Approval (0 ms)\ny/n resolves · question forwards with context"]
-        L3["3. Slash Commands (0 ms)\n/approve /deny /status /workflow /abort /close /new /queue"]
+        L3["3. Slash Commands (0 ms)\n/approve /deny /status /workflow /abort /close /new /queue /dnd /park /unpark"]
         L4["4. Bare Single-Approval (0 ms)\nrisk=normal & age <= 300 s only"]
         L5["5. Voice Note audio/*\n🎙️ -> Whisper :20090 -> re-enter router"]
         L6["6. Attachment-Only (5 s grace)\nStage ~/agent-shared/inbox/signal/ (50 MiB)"]
@@ -95,20 +98,20 @@ flowchart LR
         L1 --> L2 --> L3 --> L4 --> L5 --> L6 --> L7
     end
 
-    PG[("PostgreSQL 18 (:5432)\napprovals · polls · LISTEN/NOTIFY\nrole='system' ledger")]
+    PG[("PostgreSQL 18 (:5432)\napprovals · polls · LISTEN/NOTIFY\ngateway events · deferred")]
     Dagu["Dagu (:22080)\nPOST /api/v1/dags/{name}/enqueue"]
 
     subgraph Sessions["NamedSessionManager & OmpRpcProcess"]
-        Cfg["~/.config/mypai/mypai.yml\n(gateway.sessions single source of truth)"]
+        Cfg["~/.config/mypai/gateway.yml\n(sessions[] single source of truth)"]
         NSM["NamedSessionManager\n(30 s supervisor · /v1/sessions* API)"]
-        Chat["LifeOSChatController (principal-chat)\nOmpRpcProcess · MYPAI_PRINCIPAL_SOURCE"]
+        Chat["LifeOSChatController (principal-chat)\nOmpRpcProcess (--rpc-ui · MYPAI_RPC_FORM_BRIDGE=1)"]
         Typing["10 s Typing Loop\nPUT/DELETE :20889/v1/typing-indicator"]
     end
 
     Outbound["Serialized Outbound REST (:20889)\n250 ms pace · 3,500-char chunks · 3x retry\n||spoiler|| · 127.0.0.1 links"]
 
     L1 & L2 & L4 <--> PG
-    L3 -- "/approve /deny /status" --> PG
+    L3 -- "/approve /deny /status /park" --> PG
     L3 -- "/workflow /status" --> Dagu
     L3 -- "non-blocking /abort /close /new" --> Chat
     L3 -- "/queue -> follow_up" --> Chat
@@ -142,8 +145,8 @@ stateDiagram-v2
     RETAINING --> IDLE : "5-8 bullet JSON summary saved -> stdin EOF (SessionEnd)"
 
     note right of WAKING
-        Exports MYPAI_PRINCIPAL_SOURCE=principal-chat
-        and PEERS_ROLE=admin (via bin/lifeos --peers-role admin).
+        Exports MYPAI_PRINCIPAL_SOURCE=principal-chat,
+        MYPAI_RPC_FORM_BRIDGE=1 (--rpc-ui), and PEERS_ROLE=coordinator.
         Attaches to daemon.sock and appears in GET /v1/sessions.
     end note
 ```
@@ -176,7 +179,7 @@ sequenceDiagram
     PG-->>GW: "Top summaries + turns (or pgroonga-only fallback)"
     GW->>PG: "fetch_recent_chat_turns() + fetch_system_events_since(last_seen_turn_id)"
     PG-->>GW: "Unseen [Gateway activity since last message] + updated watermark"
-    GW->>RPC: "Spawn bin/lifeos --rpc --name principal-chat (MYPAI_PRINCIPAL_SOURCE=principal-chat)"
+    GW->>RPC: "Spawn bin/lifeos --rpc-ui --name principal-chat (MYPAI_RPC_FORM_BRIDGE=1)"
     GW->>RPC: "Send prompt with recalled context + system activity + seed/approval context"
     GW->>PG: "INSERT principal turn + async _embed_turn_bg()"
     RPC-->>P: "principal_notify (or principal_ask_poll / fallback markdown)"

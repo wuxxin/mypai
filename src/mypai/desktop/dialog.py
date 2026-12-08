@@ -118,7 +118,7 @@ def run_gtk_dialog(spec: DialogSpec) -> dict[str, Any] | None:
             win = Adw.ApplicationWindow(application=self)
             self._window = win
             win.set_title(spec.title)
-            win.set_default_size(540, 420)
+            win.set_default_size(580, 500)
             win.set_resizable(True)
 
             root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
@@ -127,16 +127,17 @@ def run_gtk_dialog(spec: DialogSpec) -> dict[str, Any] | None:
 
             scroller = Gtk.ScrolledWindow()
             scroller.set_vexpand(True)
+            scroller.set_min_content_height(320)
             scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
 
             clamp = Adw.Clamp()
-            clamp.set_maximum_size(600)
+            clamp.set_maximum_size(580)
             clamp.set_margin_top(16)
-            clamp.set_margin_bottom(16)
-            clamp.set_margin_start(16)
-            clamp.set_margin_end(16)
+            clamp.set_margin_bottom(22)
+            clamp.set_margin_start(18)
+            clamp.set_margin_end(18)
 
-            content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+            content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
             clamp.set_child(content)
             scroller.set_child(clamp)
             root.append(scroller)
@@ -176,31 +177,49 @@ def run_gtk_dialog(spec: DialogSpec) -> dict[str, Any] | None:
 
             if spec.summary:
                 frame = Gtk.Frame()
+                frame.set_vexpand(True)
+                frame.set_margin_bottom(8)
+                tv_scroll = Gtk.ScrolledWindow()
+                tv_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+                tv_scroll.set_propagate_natural_height(True)
+                tv_scroll.set_min_content_height(180)
+                tv_scroll.set_max_content_height(300)
+                tv_scroll.set_vexpand(True)
                 tv = Gtk.TextView()
                 tv.set_editable(False)
                 tv.set_cursor_visible(False)
                 tv.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
-                tv.set_top_margin(10)
-                tv.set_bottom_margin(10)
-                tv.set_left_margin(10)
-                tv.set_right_margin(10)
+                tv.set_top_margin(12)
+                tv.set_bottom_margin(16)
+                tv.set_left_margin(14)
+                tv.set_right_margin(14)
+                tv.set_pixels_above_lines(2)
+                tv.set_pixels_below_lines(2)
+                tv.set_vexpand(True)
                 tv.get_buffer().set_text(spec.summary)
-                frame.set_child(tv)
+                tv_scroll.set_child(tv)
+                frame.set_child(tv_scroll)
                 content.append(frame)
 
             note_group = Adw.PreferencesGroup(title="Optional Note")
+            note_group.set_margin_top(4)
             note_entry = Adw.EntryRow(title="Note")
             note_group.add(note_entry)
             content.append(note_group)
 
+            root.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+
             bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-            bar.set_margin_top(8)
-            bar.set_margin_bottom(14)
-            bar.set_margin_start(16)
-            bar.set_margin_end(16)
-            bar.set_halign(Gtk.Align.END)
+            bar.set_margin_top(14)
+            bar.set_margin_bottom(16)
+            bar.set_margin_start(18)
+            bar.set_margin_end(18)
 
             cancel_btn = Gtk.Button(label="Cancel")
+            defer_btn = Gtk.Button(label="Defer")
+            defer_btn.set_tooltip_text("Pause TTL and return to this later (/unpark)")
+            spacer = Gtk.Box()
+            spacer.set_hexpand(True)
             deny_btn = Gtk.Button(label="Deny")
             deny_btn.add_css_class("destructive-action")
             approve_btn = Gtk.Button(label="Approve")
@@ -209,6 +228,7 @@ def run_gtk_dialog(spec: DialogSpec) -> dict[str, Any] | None:
             def _finish(decision: str) -> None:
                 result_holder["payload"] = {
                     "submitted": True,
+                    "action": "resolve",
                     "kind": "approval",
                     "request_id": spec.request_id,
                     "decision": decision,
@@ -216,11 +236,24 @@ def run_gtk_dialog(spec: DialogSpec) -> dict[str, Any] | None:
                 }
                 win.close()
 
+            def _defer(_b: Any) -> None:
+                result_holder["payload"] = {
+                    "submitted": True,
+                    "action": "defer",
+                    "kind": "approval",
+                    "request_id": spec.request_id,
+                    "note": note_entry.get_text().strip() or None,
+                }
+                win.close()
+
             cancel_btn.connect("clicked", lambda _b: win.close())
+            defer_btn.connect("clicked", _defer)
             deny_btn.connect("clicked", lambda _b: _finish("denied"))
             approve_btn.connect("clicked", lambda _b: _finish("approved"))
 
             bar.append(cancel_btn)
+            bar.append(defer_btn)
+            bar.append(spacer)
             bar.append(deny_btn)
             bar.append(approve_btn)
             root.append(bar)
@@ -266,14 +299,19 @@ def run_gtk_dialog(spec: DialogSpec) -> dict[str, Any] | None:
                 content.append(group)
                 widgets.append((q, checks, text_entry))
 
+            root.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+
             bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-            bar.set_margin_top(8)
-            bar.set_margin_bottom(14)
-            bar.set_margin_start(16)
-            bar.set_margin_end(16)
-            bar.set_halign(Gtk.Align.END)
+            bar.set_margin_top(14)
+            bar.set_margin_bottom(16)
+            bar.set_margin_start(18)
+            bar.set_margin_end(18)
 
             cancel_btn = Gtk.Button(label="Cancel")
+            defer_btn = Gtk.Button(label="Defer")
+            defer_btn.set_tooltip_text("Pause TTL and return to this later (/unpark)")
+            spacer = Gtk.Box()
+            spacer.set_hexpand(True)
             submit_btn = Gtk.Button(label="Submit")
             submit_btn.add_css_class("suggested-action")
 
@@ -296,6 +334,7 @@ def run_gtk_dialog(spec: DialogSpec) -> dict[str, Any] | None:
                         first_answer = free if (free and not q.options) else ", ".join(sel)
                 result_holder["payload"] = {
                     "submitted": True,
+                    "action": "submit",
                     "kind": "ask",
                     "request_id": spec.request_id,
                     "selected_options": first_selected,
@@ -304,9 +343,21 @@ def run_gtk_dialog(spec: DialogSpec) -> dict[str, Any] | None:
                 }
                 win.close()
 
+            def _defer(_b: Any) -> None:
+                result_holder["payload"] = {
+                    "submitted": True,
+                    "action": "defer",
+                    "kind": "ask",
+                    "request_id": spec.request_id,
+                }
+                win.close()
+
             cancel_btn.connect("clicked", lambda _b: win.close())
+            defer_btn.connect("clicked", _defer)
             submit_btn.connect("clicked", _submit)
             bar.append(cancel_btn)
+            bar.append(defer_btn)
+            bar.append(spacer)
             bar.append(submit_btn)
             root.append(bar)
 

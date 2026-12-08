@@ -31,8 +31,8 @@ def _default_syncthing_inbox_dir() -> Path:
 def _default_desktop_bridge_socket() -> Path:
     runtime = os.environ.get("XDG_RUNTIME_DIR", "").strip()
     if runtime:
-        return Path(runtime) / "mypai" / "desktop-bridge.sock"
-    return Path(f"/run/user/{os.getuid()}/mypai/desktop-bridge.sock")
+        return Path(runtime) / "mypai" / "desktop-bridge" / "desktop-bridge.sock"
+    return Path(f"/run/user/{os.getuid()}/mypai/desktop-bridge/desktop-bridge.sock")
 
 
 def _expand_path(value: str | Path) -> Path:

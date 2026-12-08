@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hmac
+import json
 import secrets
 from datetime import datetime, timezone
 from typing import Any, Literal
@@ -708,10 +709,29 @@ def create_http_app(
             await routing.handle_desktop_dismissed(request_id=body.request_id, kind=body.kind)
         )
 
-    async def park_requests(_request: Request) -> JSONResponse:
+    async def park_requests(request: Request) -> JSONResponse:
         if routing is None:
             return JSONResponse({"error": "Routing engine not configured"}, status_code=503)
-        return JSONResponse(await routing.park_pending(reason="api"))
+        request_id: str | None = None
+        reason = "api"
+        note: str | None = None
+        raw = await request.body()
+        if raw.strip():
+            try:
+                data = json.loads(raw.decode("utf-8"))
+                if not isinstance(data, dict):
+                    return JSONResponse({"error": "Expected JSON object"}, status_code=422)
+            except ValueError as exc:
+                return JSONResponse({"error": str(exc)}, status_code=422)
+            if data.get("request_id"):
+                request_id = str(data["request_id"]).strip() or None
+            if data.get("reason"):
+                reason = str(data["reason"]).strip() or "api"
+            if data.get("note"):
+                note = str(data["note"]).strip() or None
+        return JSONResponse(
+            await routing.park_pending(reason=reason, request_id=request_id, note=note)
+        )
 
     async def unpark_requests(_request: Request) -> JSONResponse:
         if routing is None:

@@ -295,30 +295,58 @@ class ApprovalService:
             int(notification_id),
         )
 
-    async def park_pending(self, *, reason: str = "manual") -> list[dict[str, Any]]:
-        """Transition all active pending approvals into 'parked' with paused remaining TTL."""
-        rows = await self._db.pool.fetch(
-            """
-            UPDATE principal_approvals
-            SET status = 'parked',
-                ttl_remaining_seconds = GREATEST(
-                    30.0,
-                    EXTRACT(EPOCH FROM (expires_at - now()))
-                ),
-                parked_at = now(),
-                expires_at = NULL,
-                routing_target = 'parked',
-                note = COALESCE(note, $1)
-            WHERE status = 'pending' AND expires_at > now()
-            RETURNING *
-            """,
-            f"parked:{reason}",
-        )
+    async def park_pending(
+        self,
+        *,
+        reason: str = "manual",
+        request_id: str | None = None,
+        note: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Transition active pending approval(s) into 'parked' with paused remaining TTL."""
+        note_val = note.strip() if isinstance(note, str) and note.strip() else f"parked:{reason}"
+        if request_id:
+            rows = await self._db.pool.fetch(
+                """
+                UPDATE principal_approvals
+                SET status = 'parked',
+                    ttl_remaining_seconds = GREATEST(
+                        30.0,
+                        EXTRACT(EPOCH FROM (expires_at - now()))
+                    ),
+                    parked_at = now(),
+                    expires_at = NULL,
+                    routing_target = 'parked',
+                    note = COALESCE($2, note)
+                WHERE id = $1 AND status = 'pending' AND expires_at > now()
+                RETURNING *
+                """,
+                request_id,
+                note_val,
+            )
+        else:
+            rows = await self._db.pool.fetch(
+                """
+                UPDATE principal_approvals
+                SET status = 'parked',
+                    ttl_remaining_seconds = GREATEST(
+                        30.0,
+                        EXTRACT(EPOCH FROM (expires_at - now()))
+                    ),
+                    parked_at = now(),
+                    expires_at = NULL,
+                    routing_target = 'parked',
+                    note = COALESCE(note, $1)
+                WHERE status = 'pending' AND expires_at > now()
+                RETURNING *
+                """,
+                note_val,
+            )
         return [_row_to_dict(r) for r in rows]
 
-    async def unpark_all(self) -> list[dict[str, Any]]:
+    async def unpark_all(self, *, routing_target: str | None = None) -> list[dict[str, Any]]:
         """Resume all parked approvals with fresh expires_at derived from ttl_remaining_seconds."""
         default_ttl = float(self._cfg.approval_default_ttl_seconds)
+        target = routing_target or self._channel.name
         rows = await self._db.pool.fetch(
             """
             UPDATE principal_approvals
@@ -332,7 +360,7 @@ class ApprovalService:
             RETURNING *
             """,
             default_ttl,
-            self._channel.name,
+            target,
         )
         return [_row_to_dict(r) for r in rows]
 

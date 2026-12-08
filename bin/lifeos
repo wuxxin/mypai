@@ -11,6 +11,7 @@ export LIFEOS_CWD="${LIFEOS_CWD:-$HOME/agent-private/lifeos}"
 export LIFEOS_CONFIG_DIR="${LIFEOS_CONFIG_DIR:-$HOME/agent-private/lifeos}"
 
 rpc_mode=0
+rpc_ui_mode=0
 agent_name=""
 session_id=""
 quiet_voice=0
@@ -26,6 +27,10 @@ while (($# > 0)); do
     case "$1" in
     --rpc)
         rpc_mode=1
+        shift
+        ;;
+    --rpc-ui)
+        rpc_ui_mode=1
         shift
         ;;
     --no-lifeos-prompt)
@@ -144,7 +149,9 @@ for overlay_cfg in "${config_overlays[@]}"; do
     fi
     omp_args+=(--config "$overlay_cfg")
 done
-if ((rpc_mode)); then
+if ((rpc_ui_mode)); then
+    omp_args+=(--mode=rpc-ui --no-ui)
+elif ((rpc_mode)); then
     omp_args+=(--mode=rpc)
 fi
 if [[ -n "$agent_name" ]]; then

@@ -390,6 +390,12 @@ class OmpRpcProcess:
     def touch_activity(self) -> None:
         self.last_activity_at = datetime.now(timezone.utc)
 
+    def _uses_rpc_ui(self) -> bool:
+        if self.spec.kind == "chat":
+            return True
+        tool_set = {t.strip().lower() for t in (self.spec.tools or "").split(",") if t.strip()}
+        return "ask" in tool_set
+
     def resolve_cmd(self, session_id: str) -> list[str]:
         if self._cmd_override is not None:
             return list(self._cmd_override)
@@ -397,7 +403,7 @@ class OmpRpcProcess:
         resolved = shutil.which(raw_bin) or raw_bin
         cmd = [
             resolved,
-            "--rpc",
+            "--rpc-ui" if self._uses_rpc_ui() else "--rpc",
             "--cwd",
             str(self.spec.cwd),
             "--name",
@@ -612,6 +618,10 @@ class OmpRpcProcess:
         env["PEERS_ROLE"] = self.spec.peers_role
         env["MYPAI_PRINCIPAL_SOURCE"] = self.spec.name
         env["MYPAI_PRINCIPAL_MODE"] = "headless"
+        if self._uses_rpc_ui():
+            env["MYPAI_RPC_FORM_BRIDGE"] = "1"
+        else:
+            env.pop("MYPAI_RPC_FORM_BRIDGE", None)
         if self.spec.approver:
             env["MYPAI_SESSION_APPROVER"] = self.spec.approver
         else:

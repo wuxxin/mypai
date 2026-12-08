@@ -7,7 +7,7 @@ schema_version: 1
 presence:
   desktop_idle_afk_seconds: 300
   desktop_return_debounce_seconds: 5.0
-  desktop_bridge_socket: $XDG_RUNTIME_DIR/mypai/desktop-bridge.sock
+  desktop_bridge_socket: $XDG_RUNTIME_DIR/mypai/desktop-bridge/desktop-bridge.sock
   mobile_silent_hours:
     enabled: false
     timezone: Europe/Berlin
@@ -56,7 +56,7 @@ sessions:
     config_overlay: ~/.omp/agent/principal-chat.yml
     preamble_file: ~/.omp/agent/prompts/principal-chat.md
     skip_default_lifeos_prompt: true
-    tools: read,grep,glob,edit,write,bash,web_search
+    tools: read,grep,glob,edit,write,bash,web_search,ask
     extra_args:
       - "--no-lsp"
       - "--no-skills"

@@ -150,9 +150,12 @@ export default function (pi: ExtensionAPI): void {
 
   // Non-interactive / RPC / background `ask` tool interception -> :22085/v1/asks.
   // Interactive TTY sessions keep native TUI `ask` untouched.
+  // Gateway rpc-ui sessions set MYPAI_RPC_FORM_BRIDGE=1 so built-in AskTool emits
+  // native extension_ui_request (method="form") frames to form_bridge.py instead.
   pi.on("tool_call", async (event: unknown, ctx?: unknown) => {
     if (!isPrincipalRoutingEnabled()) return;
     if (isInteractiveSession(ctx)) return;
+    if (process.env.MYPAI_RPC_FORM_BRIDGE === "1") return;
 
     const e = event as Record<string, unknown> | undefined;
     const rawName = typeof e?.toolName === "string" ? e.toolName : typeof e?.name === "string" ? e.name : "";

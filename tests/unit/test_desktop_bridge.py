@@ -291,3 +291,77 @@ async def test_desktop_bridge_http_routes() -> None:
         assert nid in dbus.closed_nids
 
     await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_desktop_bridge_defer_actions() -> None:
+    dbus = FakeDbusBackend()
+    recorded: list[tuple[str, dict[str, Any], str]] = []
+    client = _mock_gateway_client(recorded)
+
+    async def _defer_dialog(spec: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "submitted": True,
+            "action": "defer",
+            "kind": spec["kind"],
+            "request_id": spec["request_id"],
+            "note": "after lunch" if spec["kind"] == "approval" else None,
+        }
+
+    svc = DesktopBridgeService(
+        gateway_url="http://gateway",
+        gateway_token="tok",
+        dbus_backend=dbus,
+        dialog_launcher=_defer_dialog,
+        http_client=client,
+    )
+
+    nid1 = await svc.send_notification(
+        title="AP-20",
+        body="summary",
+        urgency="critical",
+        request_id="AP-20",
+        kind="approval",
+        dialog={"kind": "approval", "request_id": "AP-20", "title": "AP-20", "summary": "summary"},
+    )
+    await svc.handle_action_invoked(nid1, "details:AP-20")
+    await asyncio.sleep(0.05)
+    assert any(
+        p == "/v1/park"
+        and body.get("request_id") == "AP-20"
+        and body.get("reason") == "desktop_defer"
+        and body.get("note") == "after lunch"
+        for p, body, _ in recorded
+    )
+    assert nid1 in dbus.closed_nids
+
+    nid2 = await svc.send_notification(
+        title="AK-21",
+        body="Pick one",
+        urgency="critical",
+        request_id="AK-21",
+        kind="ask",
+        dialog={"kind": "ask", "request_id": "AK-21", "title": "Pick one", "options": ["A", "B"]},
+    )
+    await svc.handle_action_invoked(nid2, "answer:AK-21")
+    await asyncio.sleep(0.05)
+    assert any(
+        p == "/v1/park"
+        and body.get("request_id") == "AK-21"
+        and body.get("reason") == "desktop_defer"
+        for p, body, _ in recorded
+    )
+    assert nid2 in dbus.closed_nids
+
+    nid3 = await svc.send_notification(
+        title="AP-22",
+        body="inline defer",
+        urgency="critical",
+        request_id="AP-22",
+        kind="approval",
+    )
+    await svc.handle_action_invoked(nid3, "defer:AP-22")
+    assert any(p == "/v1/park" and body.get("request_id") == "AP-22" for p, body, _ in recorded)
+    assert nid3 in dbus.closed_nids
+
+    await client.aclose()

@@ -149,20 +149,30 @@ class _FakeApprovals:
     async def deliver_to_channel(self, approval: dict[str, Any]) -> None:
         approval["delivered_channel"] = True
 
-    async def park_pending(self, *, reason: str = "manual") -> list[dict[str, Any]]:
+    async def park_pending(
+        self,
+        *,
+        reason: str = "manual",
+        request_id: str | None = None,
+        note: str | None = None,
+    ) -> list[dict[str, Any]]:
         parked = []
         for item in self.items.values():
-            if item["status"] == "pending":
+            if item["status"] == "pending" and (request_id is None or item["id"] == request_id):
                 item["status"] = "parked"
                 item["ttl_remaining_seconds"] = 240.0
+                if note:
+                    item["note"] = note
                 parked.append(item)
         return parked
 
-    async def unpark_all(self) -> list[dict[str, Any]]:
+    async def unpark_all(self, *, routing_target: str | None = None) -> list[dict[str, Any]]:
         resumed = []
         for item in self.items.values():
             if item["status"] == "parked":
                 item["status"] = "pending"
+                if routing_target:
+                    item["routing_target"] = routing_target
                 resumed.append(item)
         return resumed
 
@@ -467,3 +477,80 @@ def test_control_plane_ui_and_overview_auth() -> None:
     )
     assert r_dnd.status_code == 200
     assert r_dnd.json()["manual_dnd"] is True
+
+
+def test_single_item_park_api_and_unpark_details_dialog() -> None:
+    cfg = GatewayConfig(bearer_token="secret-bearer")
+    ch = _MemChannel()
+    db = _FakeDb()
+    approvals = _FakeApprovals()
+    pres = PrincipalPresenceState(cfg.presence)
+    pres.update_desktop_state(active=True, idle_ms=0)
+    desktop_calls: list[dict[str, Any]] = []
+
+    class _RecordingDesktop:
+        async def send_notification(self, **kwargs: Any) -> int:
+            desktop_calls.append(kwargs)
+            return len(desktop_calls) + 100
+
+        async def close_request(self, request_id: str) -> None:
+            desktop_calls.append({"closed": request_id})
+
+    routing = PrincipalRoutingEngine(
+        cfg,
+        None,
+        cast(Any, ch),
+        cast(Any, approvals),
+        None,
+        pres,
+        desktop_bridge=cast(Any, _RecordingDesktop()),
+    )
+    app = create_http_app(
+        config=cfg,
+        db=cast(Any, db),
+        channel=cast(Any, ch),
+        approvals=cast(Any, approvals),
+        chat=StubChatController(),
+        presence=pres,
+        routing=routing,
+        probe_external_overview=False,
+    )
+    client = TestClient(app)
+    hdrs = {"Authorization": "Bearer secret-bearer"}
+
+    r1 = client.post(
+        "/v1/approvals",
+        headers=hdrs,
+        json={"source": "worker", "title": "First", "summary": "Body 1", "mode": "async"},
+    )
+    r2 = client.post(
+        "/v1/approvals",
+        headers=hdrs,
+        json={"source": "worker", "title": "Second", "summary": "Body 2", "mode": "async"},
+    )
+    id1 = r1.json()["id"]
+    id2 = r2.json()["id"]
+
+    # Park only id1 via Desktop Defer payload
+    r_park = client.post(
+        "/v1/park",
+        headers=hdrs,
+        json={"request_id": id1, "reason": "desktop_defer", "note": "check later"},
+    )
+    assert r_park.status_code == 200
+    assert r_park.json()["parked_approvals"] == 1
+    assert approvals.items[id1]["status"] == "parked"
+    assert approvals.items[id1]["note"] == "check later"
+    assert approvals.items[id2]["status"] == "pending"
+    assert {"closed": id1} in desktop_calls
+
+    desktop_calls.clear()
+    r_unpark = client.post("/v1/unpark", headers=hdrs)
+    assert r_unpark.status_code == 200
+    assert r_unpark.json()["resumed_approvals"] == 1
+    assert approvals.items[id1]["routing_target"] == "desktop"
+    resumed_notifs = [c for c in desktop_calls if c.get("request_id") == id1]
+    assert len(resumed_notifs) == 1
+    assert any(aid == f"details:{id1}" for aid, _ in resumed_notifs[0]["actions"])
+    assert resumed_notifs[0]["dialog"]["kind"] == "approval"
+    assert resumed_notifs[0]["dialog"]["summary"] == "Body 1"

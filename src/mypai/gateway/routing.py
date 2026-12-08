@@ -135,6 +135,7 @@ class DesktopBridgeClient:
 
     async def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any] | None:
         if not self.is_socket_present():
+            log.warning("Desktop bridge socket %s missing; skipping %s", self._socket_path, path)
             return None
         transport = httpx.AsyncHTTPTransport(uds=str(self._socket_path))
         try:
@@ -143,10 +144,16 @@ class DesktopBridgeClient:
             ) as client:
                 resp = await client.post(path, json=payload)
                 if resp.status_code >= 400:
+                    log.warning(
+                        "Desktop bridge %s returned HTTP %s: %s",
+                        path,
+                        resp.status_code,
+                        resp.text[:200],
+                    )
                     return None
                 return resp.json() if resp.content else {"ok": True}
         except Exception as exc:
-            log.debug("Desktop bridge %s unavailable: %s", path, exc)
+            log.warning("Desktop bridge %s unavailable: %s", path, exc)
             return None
 
     async def send_notification(
@@ -755,6 +762,11 @@ class PrincipalRoutingEngine:
                 # Desktop bridge failed mid-flight: fall back to Signal cleanly
                 await self._approvals.deliver_to_channel(approval)
                 approval["routing_target"] = "signal"
+                if self._db is not None:
+                    await self._db.pool.execute(
+                        "UPDATE principal_approvals SET routing_target = 'signal' WHERE id = $1",
+                        approval["id"],
+                    )
 
         return approval
 
@@ -1125,23 +1137,37 @@ class PrincipalRoutingEngine:
         )
         return [_row_to_dict(r) for r in rows]
 
-    async def park_pending(self, *, reason: str = "manual") -> dict[str, Any]:
-        """Pause all active pending approvals & polls/asks into PARKED state with remaining TTL."""
-        parked_approvals = await self._approvals.park_pending(reason=reason)
+    async def park_pending(
+        self,
+        *,
+        reason: str = "manual",
+        request_id: str | None = None,
+        note: str | None = None,
+    ) -> dict[str, Any]:
+        """Pause active pending approvals & polls/asks (or a single request_id) into PARKED state."""
+        parked_approvals = await self._approvals.park_pending(
+            reason=reason, request_id=request_id, note=note
+        )
         parked_polls: list[dict[str, Any]] = []
         if self._polls is not None and hasattr(self._polls, "park_pending"):
-            parked_polls = await self._polls.park_pending()
+            parked_polls = await self._polls.park_pending(request_id=request_id)
+        for item in (*parked_approvals, *parked_polls):
+            item_id = str(item.get("id") or "")
+            if item_id:
+                await self._desktop.close_request(item_id)
+        scope = f"request={request_id}, reason={reason}" if request_id else f"reason={reason}"
         await self._log_event(
             "park",
             source="router",
             channel="parked",
             summary=(
                 f"Parked {len(parked_approvals)} approval(s) and {len(parked_polls)} ask/poll(s) "
-                f"(reason={reason})"
+                f"({scope})"
             ),
         )
         return {
             "ok": True,
+            "request_id": request_id,
             "parked_approvals": len(parked_approvals),
             "parked_polls": len(parked_polls),
             "approvals": parked_approvals,
@@ -1150,13 +1176,13 @@ class PrincipalRoutingEngine:
 
     async def unpark_all(self, *, trigger: str = "manual") -> dict[str, Any]:
         """Resume PARKED approvals & asks with paused TTLs and surface consolidated return banner."""
-        resumed_approvals = await self._approvals.unpark_all()
+        target = self._presence.resolve_interactive_target(high_risk=False)
+        resumed_approvals = await self._approvals.unpark_all(routing_target=target)
         resumed_polls: list[dict[str, Any]] = []
         if self._polls is not None and hasattr(self._polls, "unpark_all"):
-            resumed_polls = await self._polls.unpark_all()
+            resumed_polls = await self._polls.unpark_all(routing_target=target)
         deferred = await self.list_deferred_notifications(include_delivered=False)
 
-        target = self._presence.resolve_interactive_target(high_risk=False)
         total_parked = len(resumed_approvals) + len(resumed_polls)
         total_deferred = len(deferred)
 
@@ -1176,17 +1202,32 @@ class PrincipalRoutingEngine:
                 await self._channel.send_message(banner, text_mode="styled")
 
         for ap in resumed_approvals:
+            ap_risk = str(ap.get("risk") or "normal")
+            ap_title = str(ap.get("title") or ap["id"])
+            ap_summary = str(ap.get("summary") or "")
+            ap_source = str(ap.get("source") or "approval")
             if target in ("signal", "cc_both") or trigger == "signal:/unpark":
                 await self._approvals.deliver_to_channel(ap)
             if target in ("desktop", "cc_both"):
                 nid = await self._desktop.send_notification(
-                    title=f"{ap['id']} — {ap['title']}",
-                    body=str(ap.get("summary") or "")[:600],
+                    title=f"{'HIGH RISK: ' if ap_risk == 'high' else ''}{ap['id']} — {ap_title}",
+                    body=ap_summary[:600],
                     critical=True,
                     actions=[
                         (f"approve:{ap['id']}", "Approve"),
                         (f"deny:{ap['id']}", "Deny"),
+                        (f"details:{ap['id']}", "Details…"),
                     ],
+                    request_id=str(ap["id"]),
+                    kind="approval",
+                    dialog={
+                        "kind": "approval",
+                        "request_id": str(ap["id"]),
+                        "title": ap_title,
+                        "summary": ap_summary,
+                        "source": ap_source,
+                        "risk": ap_risk,
+                    },
                 )
                 if nid is not None:
                     await self._approvals.set_desktop_notification_id(ap["id"], nid)

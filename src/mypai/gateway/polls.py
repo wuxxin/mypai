@@ -185,26 +185,45 @@ class PollService:
         )
         return [_row_to_dict(r) for r in rows]
 
-    async def park_pending(self) -> list[dict[str, Any]]:
-        rows = await self._db.pool.fetch(
-            """
-            UPDATE principal_polls
-            SET status = 'parked',
-                ttl_remaining_seconds = GREATEST(
-                    30.0,
-                    EXTRACT(EPOCH FROM (expires_at - now()))
-                ),
-                parked_at = now(),
-                expires_at = NULL,
-                routing_target = 'parked'
-            WHERE status = 'pending' AND expires_at > now()
-            RETURNING *
-            """
-        )
+    async def park_pending(self, *, request_id: str | None = None) -> list[dict[str, Any]]:
+        if request_id:
+            rows = await self._db.pool.fetch(
+                """
+                UPDATE principal_polls
+                SET status = 'parked',
+                    ttl_remaining_seconds = GREATEST(
+                        30.0,
+                        EXTRACT(EPOCH FROM (expires_at - now()))
+                    ),
+                    parked_at = now(),
+                    expires_at = NULL,
+                    routing_target = 'parked'
+                WHERE id = $1 AND status = 'pending' AND expires_at > now()
+                RETURNING *
+                """,
+                request_id,
+            )
+        else:
+            rows = await self._db.pool.fetch(
+                """
+                UPDATE principal_polls
+                SET status = 'parked',
+                    ttl_remaining_seconds = GREATEST(
+                        30.0,
+                        EXTRACT(EPOCH FROM (expires_at - now()))
+                    ),
+                    parked_at = now(),
+                    expires_at = NULL,
+                    routing_target = 'parked'
+                WHERE status = 'pending' AND expires_at > now()
+                RETURNING *
+                """
+            )
         return [_row_to_dict(r) for r in rows]
 
-    async def unpark_all(self) -> list[dict[str, Any]]:
+    async def unpark_all(self, *, routing_target: str | None = None) -> list[dict[str, Any]]:
         default_ttl = float(self._cfg.approval_default_ttl_seconds)
+        target = routing_target or self._channel.name
         rows = await self._db.pool.fetch(
             """
             UPDATE principal_polls
@@ -218,7 +237,7 @@ class PollService:
             RETURNING *
             """,
             default_ttl,
-            self._channel.name,
+            target,
         )
         return [_row_to_dict(r) for r in rows]
 

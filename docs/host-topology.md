@@ -61,8 +61,8 @@ flowchart LR
 
 Least-privilege socket mounting keeps helper sockets strictly scoped to the consumers that need them (`helpers:` opt-in):
 
-- **`desktop-bridge.sock` (`$XDG_RUNTIME_DIR/mypai/desktop-bridge.sock`):** Exposed by `mypai-desktop-bridge` (which has zero keyring or `org.freedesktop.secrets` access) and mounted **only** into `mypai-gateway`.
-- **`dbus-secrets.sock` (`$XDG_RUNTIME_DIR/mypai/dbus-secrets.sock`):** Exposed by `mypai-dbus-secrets-proxy` using upstream `xdg-dbus-proxy` strictly filtered to `org.freedesktop.Secret.*` (and `org.freedesktop.DBus.{Properties,Introspectable}.*` on `org.freedesktop.secrets`, blocking `org.gnome.keyring.*` and all other session bus services), and mounted **only** into `mypai-dagu` and `profiles.headless-agy`.
+- **`desktop-bridge.sock` (`$XDG_RUNTIME_DIR/mypai/desktop-bridge/desktop-bridge.sock`):** Exposed by `mypai-desktop-bridge` (which has zero keyring or `org.freedesktop.secrets` access) inside a dedicated `RuntimeDirectory=mypai/desktop-bridge` directory (`expose_sockets` mounts `$XDG_RUNTIME_DIR/mypai/desktop-bridge` rather than the socket file directly, avoiding file-level `BindPaths` startup/restart races) and mounted **only** into `mypai-gateway`.
+- **`dbus-secrets.sock` (`$XDG_RUNTIME_DIR/mypai/dbus-secrets/dbus-secrets.sock`):** Exposed by `mypai-dbus-secrets-proxy` inside `RuntimeDirectory=mypai/dbus-secrets` (`expose_sockets` mounts `$XDG_RUNTIME_DIR/mypai/dbus-secrets`) using upstream `xdg-dbus-proxy` strictly filtered to `org.freedesktop.Secret.*` (and `org.freedesktop.DBus.{Properties,Introspectable}.*` on `org.freedesktop.secrets`, blocking `org.gnome.keyring.*` and all other session bus services), and mounted **only** into `mypai-dagu` and `profiles.headless-agy`. [`workflows/dagu/config.yaml`](../workflows/dagu/config.yaml) includes `DBUS_SESSION_BUS_ADDRESS` and `XDG_RUNTIME_DIR` in `env_passthrough` so Dagu steps executing `ephemeral-agy` inherit the `mypai-dbus-secrets-proxy` socket address.
 
 ---
 

@@ -97,13 +97,13 @@ helpers:
     cmd: $LAUNCHER_INSTALL_SOURCE/bin/mypai-desktop-bridge
     args:
       - "--socket"
-      - "$XDG_RUNTIME_DIR/mypai/desktop-bridge.sock"
+      - "$XDG_RUNTIME_DIR/mypai/desktop-bridge/desktop-bridge.sock"
       - "--gateway-url"
       - "http://127.0.0.1:22085"
     slice: mypai-io.slice
     expose_sockets:
-      - src: $XDG_RUNTIME_DIR/mypai/desktop-bridge.sock
-        dst: $XDG_RUNTIME_DIR/mypai/desktop-bridge.sock
+      - src: $XDG_RUNTIME_DIR/mypai/desktop-bridge
+        dst: $XDG_RUNTIME_DIR/mypai/desktop-bridge
         ro: false
     secrets:
       PRINCIPAL_GATEWAY_TOKEN: "kpxc://mypai/mypai@principal-gateway.localhost"
@@ -115,7 +115,7 @@ helpers:
       wanted_by:
         - mypai-io.target
     systemd:
-      runtime_directory: mypai
+      runtime_directory: mypai/desktop-bridge
       runtime_directory_preserve: yes
       restart: always
       restart_sec: 5
@@ -126,11 +126,11 @@ helpers:
     description: "MyPAI Filtered org.freedesktop.Secret D-Bus Proxy (Headless AGY)"
     cmd: $LAUNCHER_INSTALL_SOURCE/bin/mypai-dbus-secrets-proxy
     args:
-      - "$XDG_RUNTIME_DIR/mypai/dbus-secrets.sock"
+      - "$XDG_RUNTIME_DIR/mypai/dbus-secrets/dbus-secrets.sock"
     slice: mypai-core.slice
     expose_sockets:
-      - src: $XDG_RUNTIME_DIR/mypai/dbus-secrets.sock
-        dst: $XDG_RUNTIME_DIR/mypai/dbus-secrets.sock
+      - src: $XDG_RUNTIME_DIR/mypai/dbus-secrets
+        dst: $XDG_RUNTIME_DIR/mypai/dbus-secrets
         ro: false
     unit:
       after:
@@ -140,7 +140,7 @@ helpers:
       wanted_by:
         - mypai-core.target
     systemd:
-      runtime_directory: mypai
+      runtime_directory: mypai/dbus-secrets
       runtime_directory_preserve: yes
       restart: always
       restart_sec: 5
@@ -224,7 +224,7 @@ services:
     helpers:
       - mypai-dbus-secrets-proxy
     env:
-      DBUS_SESSION_BUS_ADDRESS: "unix:path=$XDG_RUNTIME_DIR/mypai/dbus-secrets.sock"
+      DBUS_SESSION_BUS_ADDRESS: "unix:path=$XDG_RUNTIME_DIR/mypai/dbus-secrets/dbus-secrets.sock"
     secrets:
       HF_TOKEN: null
     unit:
@@ -261,7 +261,7 @@ profiles:
     helpers:
       - mypai-dbus-secrets-proxy
     env:
-      DBUS_SESSION_BUS_ADDRESS: "unix:path=$XDG_RUNTIME_DIR/mypai/dbus-secrets.sock"
+      DBUS_SESSION_BUS_ADDRESS: "unix:path=$XDG_RUNTIME_DIR/mypai/dbus-secrets/dbus-secrets.sock"
     secrets: {}
 
 hooks:

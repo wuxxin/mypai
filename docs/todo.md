@@ -19,6 +19,16 @@
 
 - Remove legacy migration code and v1 compatibility shims that have already run once the live Phase 5 soak period is verified (e.g., old `.env` / v1 singular `service:` fallbacks and retired unit migration helpers).
 - Interactive `~/agent-private/lifeos` git cleanup.
+- **Suspend/resume secret-unlock resilience:** `mypai-dagu.service` (and other services requiring KeePassXC secrets) can fail on auto-restart right after host wakeup while only GNOME Keyring is unlocked and KeePassXC still awaits unlock; consider waiting/retrying on unlock or deferring restart.
+- **`sandbox-ctl restart mypai.target` target-unit handling:** `sandbox-ctl restart mypai.target` currently appends `.service` (`mypai.target.service not found`) instead of honoring `.target` units directly.
+
+## additional from principal
+
++ mypai controlplane: add light/dark switch default system
+  UI: "<EMOJI> MyPAI Control Plane (:22085) 
+Local Inference :21080 · 15 models  Principal Gateway :22085 · SSE ok   Files Sync :8384   Workflows :22080 · 1 active  LifeOS-Pulse :31337  Presence: Aktive on <Desktop>
+" pick some: my, own, self home, emoji for it
+
 
 ## Submodules / Strata
 - Review and incorporate uncommitted `strata-engine-git-hip` updates (and `research/strata-status*`, `scripts/update-strata-status.py`) in `submodules/aur-packages` in a dedicated follow-up.

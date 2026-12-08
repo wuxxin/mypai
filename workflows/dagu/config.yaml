@@ -30,6 +30,8 @@ env_passthrough:
   - LLAMA_CPP_BASE_URL
   - PI_AGY_PATH
   - OMP_PYTHON_VENV
+  - DBUS_SESSION_BUS_ADDRESS
+  - XDG_RUNTIME_DIR
 
 env_passthrough_prefixes:
   - LIFEOS_
