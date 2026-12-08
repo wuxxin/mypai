@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# dagu-omp - Run ephemeral-omp in JSON mode and emit the final assistant text cleanly.
+# Usage: dagu-omp [--cwd DIR] [--fallback TEXT] [--trace FILE] [--omp-arg ARG ...] [--] PROMPT
+
+cwd=""
+fallback=""
+trace_file=""
+extra_args=()
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --cwd)
+            cwd="$2"
+            shift 2
+            ;;
+        --fallback)
+            fallback="$2"
+            shift 2
+            ;;
+        --trace)
+            trace_file="$2"
+            shift 2
+            ;;
+        --omp-arg)
+            extra_args+=("$2")
+            shift 2
+            ;;
+        --)
+            shift
+            break
+            ;;
+        -h | --help)
+            echo "Usage: dagu-omp [--cwd DIR] [--fallback TEXT] [--trace FILE] [--omp-arg ARG ...] [--] PROMPT"
+            exit 0
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
+
+prompt="${1:-}"
+if [[ -z "$prompt" && ! -t 0 ]]; then
+    prompt="$(cat)"
+fi
+if [[ -z "$prompt" ]]; then
+    echo "Error: dagu-omp requires a prompt argument or stdin" >&2
+    exit 2
+fi
+
+omp_cmd=("${DAGU_OMP_BIN:-ephemeral-omp}" -p --mode=json)
+if [[ -n "$cwd" ]]; then
+    omp_cmd+=(--cwd "$cwd")
+fi
+if [[ ${#extra_args[@]} -gt 0 ]]; then
+    omp_cmd+=("${extra_args[@]}")
+fi
+omp_cmd+=("$prompt")
+
+# shellcheck disable=SC2016
+extract_jq='
+    split("\n")
+    | map(fromjson? | select(type == "object" and .type == "message_end" and .message.role == "assistant"))
+    | last
+    | .message.content
+    | if type == "array" then map(select(.type == "text") | .text) | join("") else (. // "") end
+    | if length > 0 then . else $fallback end
+'
+
+if [[ -n "$trace_file" ]]; then
+    mkdir -p "$(dirname "$trace_file")"
+    "${omp_cmd[@]}" | tee "$trace_file" | jq -Rrs --arg fallback "$fallback" "$extract_jq"
+else
+    "${omp_cmd[@]}" | jq -Rrs --arg fallback "$fallback" "$extract_jq"
+fi

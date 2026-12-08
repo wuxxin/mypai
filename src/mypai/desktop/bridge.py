@@ -28,6 +28,8 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
+from mypai.desktop.inspector import collect_mypai_procs, collect_mypai_units
+
 log = logging.getLogger("mypai.desktop.bridge")
 
 DEFAULT_GATEWAY_URL = "http://127.0.0.1:22085"
@@ -670,6 +672,12 @@ def create_bridge_app(service: DesktopBridgeService) -> Starlette:
     async def get_presence(_request: Request) -> JSONResponse:
         return JSONResponse(service.presence.to_dict())
 
+    async def get_mypai(_request: Request) -> JSONResponse:
+        return JSONResponse(await collect_mypai_units())
+
+    async def get_proc(_request: Request) -> JSONResponse:
+        return JSONResponse(await asyncio.to_thread(collect_mypai_procs))
+
     async def post_notify(request: Request) -> JSONResponse:
         body = await request.json()
         title = str(body.get("title") or "MyPAI")
@@ -710,6 +718,8 @@ def create_bridge_app(service: DesktopBridgeService) -> Starlette:
     routes = [
         Route("/health", health, methods=["GET"]),
         Route("/v1/presence", get_presence, methods=["GET"]),
+        Route("/v1/mypai", get_mypai, methods=["GET"]),
+        Route("/v1/proc", get_proc, methods=["GET"]),
         Route("/v1/notify", post_notify, methods=["POST"]),
         Route("/v1/notifications/{nid:int}/close", post_close_notification, methods=["POST"]),
         Route("/v1/requests/{request_id}/close", post_close_request, methods=["POST"]),

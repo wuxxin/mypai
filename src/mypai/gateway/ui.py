@@ -146,6 +146,8 @@ async def build_overview(
     syncthing_probe: dict[str, Any] = {"ok": False, "skipped": True}
     mesh_peers: list[dict[str, Any]] = []
     active_runs: list[dict[str, Any]] = []
+    mypai_units: dict[str, Any] | None = None
+    mypai_procs: dict[str, Any] | None = None
 
     if probe_external:
         dagu_auth = (
@@ -158,6 +160,20 @@ async def build_overview(
         dagu_url = f"{config.dagu_base_url.rstrip('/')}/api/v1/health"
         syncthing_url = f"{config.ui.syncthing_url.rstrip('/')}/rest/noauth/health"
 
+        async def _empty_none() -> None:
+            return None
+
+        units_coro = (
+            routing.desktop_bridge.get_mypai_units()
+            if routing is not None and hasattr(routing, "desktop_bridge")
+            else _empty_none()
+        )
+        procs_coro = (
+            routing.desktop_bridge.get_mypai_procs()
+            if routing is not None and hasattr(routing, "desktop_bridge")
+            else _empty_none()
+        )
+
         async with httpx.AsyncClient(timeout=httpx.Timeout(1.5, connect=0.8)) as client:
             probes = await asyncio.gather(
                 _probe_http(client, router_url),
@@ -166,6 +182,8 @@ async def build_overview(
                 _probe_http(client, syncthing_url),
                 _read_omp_mesh_peers(config),
                 workflows.active_runs() if workflows is not None else asyncio.sleep(0, result=[]),
+                units_coro,
+                procs_coro,
                 return_exceptions=True,
             )
         if isinstance(probes[0], dict):
@@ -180,6 +198,10 @@ async def build_overview(
             mesh_peers = probes[4]
         if isinstance(probes[5], list):
             active_runs = probes[5]
+        if isinstance(probes[6], dict):
+            mypai_units = probes[6]
+        if isinstance(probes[7], dict):
+            mypai_procs = probes[7]
 
     # Collect open approvals, polls/asks, deferred digest, and recent routing events
     open_approvals: list[dict[str, Any]] = []
@@ -371,6 +393,8 @@ async def build_overview(
         "deferred_notifications": deferred_notifications,
         "events": recent_events,
         "telemetry": telemetry,
+        "mypai_units": mypai_units,
+        "mypai_procs": mypai_procs,
     }
 
 
@@ -382,109 +406,208 @@ def render_control_plane_html(ui_token: str) -> str:
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>MyPAI Control Plane (:22085)</title>
+  <title>🏠 MyPAI Control Plane (:22085)</title>
   <style>
     :root {{
-      color-scheme: dark;
+      color-scheme: light dark;
       --bg: #0f1117;
+      --bg-subtle: #131722;
       --card: #171b24;
       --border: #262d3d;
       --text: #e6edf3;
       --muted: #8b949e;
+      --code-bg: #1f2533;
+      --code-text: #c9d1d9;
       --ok: #2ea043;
+      --ok-text: #7ee787;
       --warn: #d29922;
+      --warn-text: #e3b341;
       --err: #f85149;
+      --err-text: #ff7b72;
       --info: #58a6ff;
       --parked: #a371f7;
+      --parked-text: #d2a8ff;
+      --shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+    }}
+    @media (prefers-color-scheme: light) {{
+      :root:not([data-theme="dark"]) {{
+        --bg: #f6f8fa;
+        --bg-subtle: #eef2f6;
+        --card: #ffffff;
+        --border: #d0d7de;
+        --text: #1f2328;
+        --muted: #59636e;
+        --code-bg: #eff2f5;
+        --code-text: #24292f;
+        --ok: #1a7f37;
+        --ok-text: #116329;
+        --warn: #9a6700;
+        --warn-text: #7d4e00;
+        --err: #cf222e;
+        --err-text: #a40e26;
+        --info: #0969da;
+        --parked: #8250df;
+        --parked-text: #6639ba;
+        --shadow: 0 1px 3px rgba(31, 35, 40, 0.06);
+      }}
+    }}
+    :root[data-theme="light"] {{
+      color-scheme: light;
+      --bg: #f6f8fa;
+      --bg-subtle: #eef2f6;
+      --card: #ffffff;
+      --border: #d0d7de;
+      --text: #1f2328;
+      --muted: #59636e;
+      --code-bg: #eff2f5;
+      --code-text: #24292f;
+      --ok: #1a7f37;
+      --ok-text: #116329;
+      --warn: #9a6700;
+      --warn-text: #7d4e00;
+      --err: #cf222e;
+      --err-text: #a40e26;
+      --info: #0969da;
+      --parked: #8250df;
+      --parked-text: #6639ba;
+      --shadow: 0 1px 3px rgba(31, 35, 40, 0.06);
+    }}
+    :root[data-theme="dark"] {{
+      color-scheme: dark;
     }}
     * {{ box-sizing: border-box; }}
     body {{
-      margin: 0; padding: 18px 22px; background: var(--bg); color: var(--text);
-      font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      margin: 0; padding: 20px 24px; background: var(--bg); color: var(--text);
+      font: 13.5px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
     }}
     header {{
-      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
-      gap: 12px; margin-bottom: 16px; border-bottom: 1px solid var(--border); padding-bottom: 12px;
+      display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between;
+      gap: 12px; margin-bottom: 18px; border-bottom: 1px solid var(--border); padding-bottom: 14px;
     }}
-    h1 {{ margin: 0; font-size: 17px; font-weight: 600; letter-spacing: 0.2px; }}
-    h2 {{ margin: 0 0 10px 0; font-size: 13px; text-transform: uppercase; letter-spacing: 0.6px; color: var(--muted); }}
-    .pills {{ display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }}
+    h1 {{ margin: 0; font-size: 18px; font-weight: 650; letter-spacing: 0.1px; display: flex; align-items: center; gap: 8px; }}
+    h2 {{
+      margin: 0 0 12px 0; font-size: 12px; font-weight: 700; text-transform: uppercase;
+      letter-spacing: 0.7px; color: var(--muted); display: flex; align-items: center; justify-content: space-between;
+    }}
+    .pills {{ display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; }}
     .pill {{
-      display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px;
+      display: inline-flex; align-items: center; gap: 6px; padding: 5px 11px;
       border-radius: 999px; border: 1px solid var(--border); background: var(--card);
-      color: var(--text); text-decoration: none; font-size: 12px;
+      color: var(--text); text-decoration: none; font-size: 12px; box-shadow: var(--shadow);
+      transition: border-color 0.15s ease;
     }}
     .pill:hover {{ border-color: var(--info); }}
-    .dot {{ width: 8px; height: 8px; border-radius: 50%; display: inline-block; }}
+    .dot {{ width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex-shrink: 0; }}
     .dot.ok {{ background: var(--ok); }}
     .dot.err {{ background: var(--err); }}
     .dot.warn {{ background: var(--warn); }}
     .dot.parked {{ background: var(--parked); }}
-    .controls {{ display: flex; gap: 8px; align-items: center; color: var(--muted); font-size: 12px; }}
+    .controls {{ display: flex; flex-wrap: wrap; gap: 8px; align-items: center; color: var(--muted); font-size: 12px; }}
     button {{
       background: var(--card); color: var(--text); border: 1px solid var(--border);
-      border-radius: 6px; padding: 4px 10px; cursor: pointer; font-size: 12px;
+      border-radius: 7px; padding: 5px 11px; cursor: pointer; font-size: 12px;
+      box-shadow: var(--shadow);
     }}
     button:hover {{ border-color: var(--info); }}
-    .grid {{ display: grid; grid-template-columns: 1fr; gap: 14px; }}
-    .grid-2 {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(440px, 1fr)); gap: 14px; }}
+    .grid {{ display: grid; grid-template-columns: 1fr; gap: 16px; max-width: 1520px; margin: 0 auto; }}
+    .grid-2 {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(460px, 1fr)); gap: 16px; }}
     .card {{
-      background: var(--card); border: 1px solid var(--border); border-radius: 8px;
-      padding: 12px 14px; overflow-x: auto;
+      background: var(--card); border: 1px solid var(--border); border-radius: 10px;
+      padding: 14px 16px; overflow-x: auto; box-shadow: var(--shadow);
     }}
-    table {{ width: 100%; border-collapse: collapse; font-size: 12px; }}
-    th, td {{ text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }}
-    th {{ color: var(--muted); font-weight: 600; white-space: nowrap; }}
+    table {{ width: 100%; border-collapse: collapse; font-size: 12.5px; }}
+    th, td {{ text-align: left; padding: 7px 9px; border-bottom: 1px solid var(--border); vertical-align: middle; }}
+    th {{ color: var(--muted); font-weight: 600; font-size: 11.5px; white-space: nowrap; }}
     tr:last-child td {{ border-bottom: none; }}
-    code {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; color: #c9d1d9; }}
-    .badge {{
-      display: inline-block; padding: 1px 7px; border-radius: 999px; font-size: 11px;
-      font-weight: 600; border: 1px solid var(--border);
+    tbody tr:hover {{ background: var(--bg-subtle); }}
+    code {{
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px;
+      color: var(--code-text); background: var(--code-bg); padding: 1px 5px; border-radius: 4px;
     }}
-    .badge.active, .badge.running, .badge.ok {{ color: #7ee787; border-color: #2ea04366; }}
-    .badge.idle {{ color: var(--muted); }}
-    .badge.pending, .badge.waking {{ color: #e3b341; border-color: #d2992266; }}
-    .badge.parked {{ color: #d2a8ff; border-color: #a371f766; }}
-    .badge.high, .badge.error, .badge.exited {{ color: #ff7b72; border-color: #f8514966; }}
+    .badge {{
+      display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px;
+      font-weight: 600; border: 1px solid var(--border); white-space: nowrap;
+    }}
+    .badge.active, .badge.running, .badge.ok, .badge.waiting {{ color: var(--ok-text); border-color: var(--ok); }}
+    .badge.idle, .badge.inactive, .badge.dead {{ color: var(--muted); }}
+    .badge.pending, .badge.waking, .badge.activating {{ color: var(--warn-text); border-color: var(--warn); }}
+    .badge.parked, .badge.deferred {{ color: var(--parked-text); border-color: var(--parked); }}
+    .badge.high, .badge.error, .badge.exited, .badge.failed {{ color: var(--err-text); border-color: var(--err); }}
     .muted {{ color: var(--muted); }}
     .empty {{ color: var(--muted); font-style: italic; padding: 8px 0; }}
-    .ev-line {{ padding: 4px 0; border-bottom: 1px solid var(--border); font-size: 12px; }}
-    .ev-line:last-child {{ border-bottom: none; }}
+    .summary-bar {{
+      display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 12px; font-size: 12px;
+      padding: 8px 10px; border-radius: 7px; background: var(--bg-subtle); border: 1px solid var(--border);
+    }}
+    .ev-item {{
+      display: grid; grid-template-columns: 70px auto 1fr; gap: 8px; align-items: baseline;
+      padding: 7px 6px; border-bottom: 1px solid var(--border); font-size: 12.5px;
+    }}
+    .ev-item:last-child {{ border-bottom: none; }}
+    .ev-item:hover {{ background: var(--bg-subtle); border-radius: 6px; }}
+    .ev-body {{ display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline; line-height: 1.45; }}
+    .proc-unit {{ margin-bottom: 10px; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }}
+    .proc-unit:last-child {{ margin-bottom: 0; }}
+    .proc-unit-hdr {{
+      display: flex; justify-content: space-between; align-items: center;
+      padding: 6px 10px; background: var(--bg-subtle); font-size: 12px; font-weight: 600;
+    }}
+    .proc-row {{
+      display: flex; justify-content: space-between; align-items: baseline; gap: 10px;
+      padding: 4px 10px; border-top: 1px solid var(--border); font-size: 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }}
+    .proc-cmd {{ overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }}
+    .proc-meta {{ color: var(--muted); white-space: nowrap; font-size: 11.5px; }}
+    details > summary {{ cursor: pointer; font-weight: 600; color: var(--muted); font-size: 12px; padding: 4px 0; }}
   </style>
 </head>
 <body>
-  <header>
-    <div>
-      <h1>MyPAI Control Plane <span class="muted">(:22085 · read-only)</span></h1>
-      <div class="pills" id="daemon-pills" style="margin-top:8px;"></div>
-    </div>
-    <div class="controls">
-      <span id="updated-at">Loading…</span>
-      <button id="refresh-btn" type="button">Refresh</button>
-      <button id="pause-btn" type="button">Pause (5s)</button>
-    </div>
-  </header>
-
   <div class="grid">
+    <header>
+      <div>
+        <h1>🏠 MyPAI Control Plane <span class="muted">(:22085)</span></h1>
+        <div class="pills" id="daemon-pills"></div>
+      </div>
+      <div class="controls">
+        <span id="updated-at">Loading…</span>
+        <button id="theme-btn" type="button" title="Switch Light / Dark / System theme">Theme: System</button>
+        <button id="refresh-btn" type="button">Refresh</button>
+        <button id="pause-btn" type="button">Pause (5s)</button>
+      </div>
+    </header>
+
     <section class="card">
-      <h2>Unified Agents &amp; Sessions (ps)</h2>
+      <h2>Unified Agents &amp; Sessions <span class="muted" id="agents-count"></span></h2>
       <div id="agents-box"></div>
     </section>
 
     <section class="card">
-      <h2>Pending &amp; PARKED Approvals / Asks / Polls</h2>
+      <h2>Pending &amp; Parked Approvals / Questions <span class="muted" id="requests-count"></span></h2>
       <div id="requests-box"></div>
     </section>
 
     <div class="grid-2">
       <section class="card">
-        <h2>Deferred Digest &amp; Routing Tail</h2>
+        <h2>mypai.target Services &amp; Timers <span class="muted" id="units-count"></span></h2>
+        <div id="units-box"></div>
+      </section>
+
+      <section class="card">
+        <h2>mypai.slice Process Tree <span class="muted" id="procs-count"></span></h2>
+        <div id="procs-box"></div>
+      </section>
+    </div>
+
+    <div class="grid-2">
+      <section class="card">
+        <h2>Deferred Digest &amp; Routing Activity <span class="muted" id="events-count"></span></h2>
         <div id="deferred-box" style="margin-bottom:10px;"></div>
         <div id="events-box"></div>
       </section>
 
       <section class="card">
-        <h2>Recent RPC Turn Telemetry</h2>
+        <h2>Recent RPC Turn Telemetry <span class="muted" id="telemetry-count"></span></h2>
         <div id="telemetry-box"></div>
       </section>
     </div>
@@ -494,26 +617,79 @@ def render_control_plane_html(ui_token: str) -> str:
     const UI_TOKEN = {safe_token};
     let paused = false;
 
+    const THEME_ORDER = ["system", "light", "dark"];
+    function applyTheme(mode) {{
+      const root = document.documentElement;
+      if (mode === "light" || mode === "dark") {{
+        root.setAttribute("data-theme", mode);
+      }} else {{
+        root.removeAttribute("data-theme");
+        mode = "system";
+      }}
+      try {{ localStorage.setItem("mypai-theme", mode); }} catch (_e) {{}}
+      const label = mode === "light" ? "☀️ Light" : (mode === "dark" ? "🌙 Dark" : "💻 System");
+      document.getElementById("theme-btn").textContent = "Theme: " + label;
+    }}
+    let currentTheme = "system";
+    try {{ currentTheme = localStorage.getItem("mypai-theme") || "system"; }} catch (_e) {{}}
+    if (!THEME_ORDER.includes(currentTheme)) currentTheme = "system";
+    applyTheme(currentTheme);
+
+    document.getElementById("theme-btn").addEventListener("click", () => {{
+      currentTheme = THEME_ORDER[(THEME_ORDER.indexOf(currentTheme) + 1) % THEME_ORDER.length];
+      applyTheme(currentTheme);
+    }});
+
     function esc(s) {{
       return String(s ?? "").replace(/[&<>"]/g, c => ({{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}}[c]));
     }}
 
-    function badge(val) {{
+    function badge(val, label) {{
       const v = String(val ?? "idle").toLowerCase();
-      return `<span class="badge ${{esc(v)}}">${{esc(v)}}</span>`;
+      return `<span class="badge ${{esc(v)}}">${{esc(label ?? v)}}</span>`;
+    }}
+
+    function fmtTime(iso) {{
+      if (!iso) return "-";
+      const d = new Date(iso);
+      if (isNaN(d.getTime())) return String(iso).slice(11, 19);
+      return d.toLocaleTimeString([], {{ hour: "2-digit", minute: "2-digit", second: "2-digit" }});
+    }}
+
+    function shortPath(p) {{
+      if (!p) return "-";
+      const parts = String(p).split("/").filter(Boolean);
+      return parts.length > 2 ? "…/" + parts.slice(-2).join("/") : p;
+    }}
+
+    function renderProcNodes(nodes, prefix) {{
+      let html = "";
+      nodes.forEach((n, idx) => {{
+        const isLast = idx === nodes.length - 1;
+        const branch = prefix ? (isLast ? "└─ " : "├─ ") : "";
+        const nextPrefix = prefix + (prefix ? (isLast ? "   " : "│  ") : " ");
+        html += `<div class="proc-row">
+          <span class="proc-cmd" title="${{esc(n.cmdline)}}">${{esc(prefix + branch)}}<strong>${{esc(n.comm)}}</strong> <span class="muted">${{esc(n.cmdline !== n.comm ? n.cmdline : "")}}</span></span>
+          <span class="proc-meta">pid ${{esc(n.pid)}} · ${{esc(n.rss_mib)}} MiB · ${{esc(n.threads)}} thr</span>
+        </div>`;
+        if (n.children && n.children.length) {{
+          html += renderProcNodes(n.children, nextPrefix);
+        }}
+      }});
+      return html;
     }}
 
     function render(data) {{
-      document.getElementById("updated-at").textContent = "Updated " + (data.generated_at || "");
+      document.getElementById("updated-at").textContent = "Updated " + fmtTime(data.generated_at);
 
       const d = data.daemons || {{}};
       const p = data.presence || {{}};
       const pills = [
-        {{ label: "Gateway :22085", ok: d.gateway?.ok, sub: d.gateway?.sse_connected ? "SSE ok" : "SSE down", href: null }},
-        {{ label: "Router :21080", ok: d.local_router?.ok, sub: d.local_router?.models != null ? d.local_router.models + " models" : "", href: null }},
-        {{ label: "Dagu :22080", ok: d.dagu?.ok, sub: (d.dagu?.active_runs || 0) + " active", href: d.dagu?.url }},
-        {{ label: "Pulse :31337", ok: d.pulse?.ok, sub: "", href: d.pulse?.url }},
-        {{ label: "Syncthing :8384", ok: d.syncthing?.ok, sub: "", href: d.syncthing?.url }},
+        {{ label: "Local Inference :21080", ok: d.local_router?.ok, sub: d.local_router?.models != null ? d.local_router.models + " models" : "offline", href: null }},
+        {{ label: "Principal Gateway :22085", ok: d.gateway?.ok, sub: d.gateway?.sse_connected ? "SSE ok" : "SSE down", href: null }},
+        {{ label: "Files Sync :8384", ok: d.syncthing?.ok, sub: "", href: d.syncthing?.url }},
+        {{ label: "Workflows :22080", ok: d.dagu?.ok, sub: (d.dagu?.active_runs || 0) + " active", href: d.dagu?.url }},
+        {{ label: "LifeOS-Pulse :31337", ok: d.pulse?.ok, sub: "", href: d.pulse?.url }},
       ];
       let pillsHtml = pills.map(item => {{
         const dot = `<span class="dot ${{item.ok ? "ok" : "err"}}"></span>`;
@@ -524,34 +700,37 @@ def render_control_plane_html(ui_token: str) -> str:
         return `<span class="pill">${{dot}}${{esc(item.label)}}${{sub}}</span>`;
       }}).join("");
 
-      const presState = p.manual_dnd ? "DND" : (p.desktop_available ? "Desktop Active" : (p.mobile_silent ? "Silent Hours" : "Mobile"));
+      const presLabel = p.manual_dnd
+        ? "DND (Paused)"
+        : (p.desktop_available ? "Active on Desktop" : (p.mobile_silent ? "Silent Hours" : "Active on Mobile"));
       const presDot = p.manual_dnd || p.mobile_silent ? "parked" : (p.desktop_available ? "ok" : "warn");
-      pillsHtml += `<span class="pill"><span class="dot ${{presDot}}"></span>Presence: ${{esc(presState)}} <span class="muted">→ ${{esc(p.interactive_target || "signal")}}</span></span>`;
+      pillsHtml += `<span class="pill"><span class="dot ${{presDot}}"></span>Presence: <strong>${{esc(presLabel)}}</strong></span>`;
       document.getElementById("daemon-pills").innerHTML = pillsHtml;
 
       const agents = data.agents || [];
+      document.getElementById("agents-count").textContent = agents.length + " total";
       if (!agents.length) {{
         document.getElementById("agents-box").innerHTML = `<div class="empty">No active agents or sessions.</div>`;
       }} else {{
         document.getElementById("agents-box").innerHTML = `<table>
-          <thead><tr><th>ID</th><th>Type</th><th>Title</th><th>Status</th><th>PID</th><th>Role / Approver</th><th>Turns</th><th>Idle Left</th><th>CWD</th></tr></thead>
+          <thead><tr><th>ID</th><th>Type</th><th>Status</th><th>PID</th><th>Role / Approver</th><th>Turns</th><th>Idle Left</th><th>Workspace</th></tr></thead>
           <tbody>${{agents.map(a => `<tr>
-            <td><code>${{esc(a.id)}}</code></td>
+            <td><code>${{esc(a.id)}}</code><div class="muted" style="font-size:11px;">${{esc(a.title !== a.id ? a.title : "")}}</div></td>
             <td>${{esc(a.type)}}</td>
-            <td>${{esc(a.title)}}</td>
             <td>${{badge(a.busy ? "running" : a.status)}}</td>
             <td><code>${{esc(a.pid ?? "-")}}</code></td>
             <td>${{esc(a.peers_role || "-")}}${{a.approver ? " → " + esc(a.approver) : ""}}</td>
             <td>${{esc(a.turn_count ?? "-")}}</td>
             <td>${{a.idle_remaining_s != null ? Math.round(a.idle_remaining_s / 60) + "m" : "-"}}</td>
-            <td><code>${{esc(a.cwd || "-")}}</code></td>
+            <td title="${{esc(a.cwd || "")}}"><code>${{esc(shortPath(a.cwd))}}</code></td>
           </tr>`).join("")}}</tbody>
         </table>`;
       }}
 
       const reqs = data.open_requests || [];
+      document.getElementById("requests-count").textContent = reqs.length + " open";
       if (!reqs.length) {{
-        document.getElementById("requests-box").innerHTML = `<div class="empty">No pending or parked approvals, asks, or polls.</div>`;
+        document.getElementById("requests-box").innerHTML = `<div class="empty">All clear — no pending or parked approvals or questions.</div>`;
       }} else {{
         document.getElementById("requests-box").innerHTML = `<table>
           <thead><tr><th>ID</th><th>Kind</th><th>Status</th><th>Risk</th><th>Source</th><th>Title / Question</th><th>Route</th><th>Delegated</th></tr></thead>
@@ -568,38 +747,129 @@ def render_control_plane_html(ui_token: str) -> str:
         </table>`;
       }}
 
+      // mypai.target services & timers
+      const u = data.mypai_units;
+      if (!u || !u.ok) {{
+        document.getElementById("units-count").textContent = "bridge offline";
+        document.getElementById("units-box").innerHTML = `<div class="empty">${{esc(u?.error || "Waiting for mypai-desktop-bridge (/v1/mypai)…")}}</div>`;
+      }} else {{
+        const sm = u.summary || {{}};
+        document.getElementById("units-count").textContent = `${{sm.active_services ?? 0}}/${{sm.total_services ?? 0}} services · ${{sm.total_memory_mib ?? 0}} MiB`;
+        let html = `<div class="summary-bar">
+          <span><strong>Active:</strong> ${{esc(sm.active_services ?? 0)}}/${{esc(sm.total_services ?? 0)}}</span>
+          <span><strong>Failed:</strong> ${{esc(sm.failed_services ?? 0)}}</span>
+          <span><strong>Timers:</strong> ${{esc(sm.timers ?? 0)}}</span>
+          <span><strong>RAM:</strong> ${{esc(sm.total_memory_mib ?? 0)}} MiB</span>
+        </div>`;
+        const timers = u.timers || [];
+        if (timers.length) {{
+          html += `<table style="margin-bottom:10px;">
+            <thead><tr><th>Timer</th><th>State</th><th>Next Trigger</th><th>Last Trigger</th></tr></thead>
+            <tbody>${{timers.map(t => `<tr>
+              <td><code>${{esc(t.id)}}</code></td>
+              <td>${{badge(t.active_state, t.active_state + "/" + t.sub_state)}}</td>
+              <td>${{esc(t.next_elapse || "-")}}</td>
+              <td>${{esc(t.last_trigger || "-")}}</td>
+            </tr>`).join("")}}</tbody>
+          </table>`;
+        }}
+        const svcs = u.services || [];
+        html += `<table>
+          <thead><tr><th>Service</th><th>State</th><th>PID</th><th>RAM</th><th>Slice</th></tr></thead>
+          <tbody>${{svcs.map(s => `<tr>
+            <td><code>${{esc(s.id)}}</code><div class="muted" style="font-size:11px;">${{esc(s.description !== s.id ? s.description : "")}}</div></td>
+            <td>${{badge(s.active_state, s.active_state + "/" + s.sub_state)}}</td>
+            <td><code>${{esc(s.main_pid ?? "-")}}</code></td>
+            <td>${{s.memory_mib != null ? esc(s.memory_mib) + " MiB" : "-"}}</td>
+            <td><span class="muted">${{esc(s.slice || "-")}}</span></td>
+          </tr>`).join("")}}</tbody>
+        </table>`;
+        const targets = u.targets || [];
+        if (targets.length) {{
+          html += `<details style="margin-top:8px;"><summary>Targets &amp; Slices (${{targets.length + (u.slices || []).length}})</summary>
+            <div style="padding-top:6px;display:flex;flex-wrap:wrap;gap:6px;">
+              ${{[...targets, ...(u.slices || [])].map(x => `<span class="pill" style="padding:3px 8px;"><code>${{esc(x.id)}}</code> ${{badge(x.active_state)}}</span>`).join("")}}
+            </div>
+          </details>`;
+        }}
+        document.getElementById("units-box").innerHTML = html;
+      }}
+
+      // mypai.slice process tree
+      const pr = data.mypai_procs;
+      if (!pr || !pr.ok) {{
+        document.getElementById("procs-count").textContent = "bridge offline";
+        document.getElementById("procs-box").innerHTML = `<div class="empty">${{esc(pr?.error || "Waiting for mypai-desktop-bridge (/v1/proc)…")}}</div>`;
+      }} else {{
+        const ps = pr.summary || {{}};
+        document.getElementById("procs-count").textContent = `${{ps.total_processes ?? 0}} procs · ${{ps.total_rss_mib ?? 0}} MiB RSS`;
+        const grouped = {{}};
+        (pr.tree || []).forEach(node => {{
+          const uName = node.unit || "unknown";
+          if (!grouped[uName]) grouped[uName] = [];
+          grouped[uName].push(node);
+        }});
+        const unitNames = Object.keys(grouped).sort();
+        if (!unitNames.length) {{
+          document.getElementById("procs-box").innerHTML = `<div class="empty">No processes currently running under mypai.slice.</div>`;
+        }} else {{
+          document.getElementById("procs-box").innerHTML = unitNames.map(uName => {{
+            const meta = (pr.by_unit || {{}})[uName] || {{}};
+            return `<div class="proc-unit">
+              <div class="proc-unit-hdr">
+                <span><code>${{esc(uName)}}</code></span>
+                <span class="muted">${{esc(meta.count ?? grouped[uName].length)}} proc(s) · ${{esc(meta.rss_mib ?? 0)}} MiB</span>
+              </div>
+              ${{renderProcNodes(grouped[uName], "")}}
+            </div>`;
+          }}).join("");
+        }}
+      }}
+
+      // Deferred digest & routing events
       const def = data.deferred_notifications || [];
       document.getElementById("deferred-box").innerHTML = def.length
-        ? `<div><strong>Deferred digest (${{def.length}}):</strong> ` +
-          def.slice(0, 5).map(n => `<code>${{esc(n.source)}}</code>: ${{esc((n.title || n.body || "").slice(0, 80))}}`).join(" · ") +
+        ? `<div class="summary-bar"><strong>Deferred digest (${{def.length}}):</strong> ` +
+          def.slice(0, 5).map(n => `<code>${{esc(n.source)}}</code>: ${{esc((n.title || n.body || "").slice(0, 90))}}`).join(" · ") +
           `</div>`
-        : `<div class="muted">Deferred digest: 0 waiting</div>`;
+        : `<div class="muted" style="font-size:12px;">Deferred digest: 0 waiting</div>`;
 
       const evs = data.events || [];
+      document.getElementById("events-count").textContent = evs.length + " recent";
       document.getElementById("events-box").innerHTML = evs.length
-        ? evs.slice(0, 20).map(ev => `<div class="ev-line">
-            <span class="muted">${{esc((ev.created_at || "").slice(11, 19))}}</span>
-            ${{badge(ev.event_kind)}}
-            <code>${{esc(ev.source)}}</code>
-            <span>${{esc(ev.summary)}}</span>
+        ? evs.slice(0, 20).map(ev => `<div class="ev-item">
+            <span class="muted" title="${{esc(ev.created_at || "")}}">${{esc(fmtTime(ev.created_at))}}</span>
+            <span>${{badge(ev.event_kind || "event")}}</span>
+            <div class="ev-body">
+              <code>${{esc(ev.source || "router")}}</code>
+              <span>${{esc(ev.summary)}}</span>
+            </div>
           </div>`).join("")
         : `<div class="empty">No recent gateway routing events.</div>`;
 
+      // Telemetry
       const tel = data.telemetry || [];
+      document.getElementById("telemetry-count").textContent = tel.length + " turns";
       if (!tel.length) {{
         document.getElementById("telemetry-box").innerHTML = `<div class="empty">No RPC turns recorded since gateway start.</div>`;
       }} else {{
         document.getElementById("telemetry-box").innerHTML = `<table>
-          <thead><tr><th>Session</th><th>Status</th><th>TTFT</th><th>Dur</th><th>Uncached / Cached</th><th>MCP / Bash</th><th>Adv</th></tr></thead>
-          <tbody>${{tel.map(t => `<tr>
-            <td><code>${{esc(t.session)}}</code></td>
-            <td>${{badge(t.status)}}</td>
-            <td>${{t.ttft_ms != null ? (t.ttft_ms / 1000).toFixed(1) + "s" : "-"}}</td>
-            <td>${{t.duration_ms != null ? (t.duration_ms / 1000).toFixed(1) + "s" : "-"}}</td>
-            <td>${{esc(t.uncached_tokens)}} / ${{esc(t.cached_tokens)}}</td>
-            <td>${{esc(t.native_mcp_calls)}} / ${{esc(t.bash_calls)}}</td>
-            <td>${{esc(t.advisor_yielded)}}</td>
-          </tr>`).join("")}}</tbody>
+          <thead><tr><th>Session</th><th>Status</th><th>TTFT</th><th>Dur</th><th>Tokens (Cache Hit)</th><th>MCP / Bash</th><th>Adv</th></tr></thead>
+          <tbody>${{tel.map(t => {{
+            const uncached = Number(t.uncached_tokens || 0);
+            const cached = Number(t.cached_tokens || 0);
+            const tot = uncached + cached;
+            const pct = tot > 0 ? Math.round((cached / tot) * 100) + "%" : "-";
+            return `<tr>
+              <td><code>${{esc(t.session)}}</code></td>
+              <td>${{badge(t.status)}}</td>
+              <td>${{t.ttft_ms != null ? (t.ttft_ms / 1000).toFixed(1) + "s" : "-"}}</td>
+              <td>${{t.duration_ms != null ? (t.duration_ms / 1000).toFixed(1) + "s" : "-"}}</td>
+              <td>${{esc(uncached)}} / ${{esc(cached)}} <span class="muted">(${{pct}})</span></td>
+              <td>${{esc(t.native_mcp_calls)}} / ${{esc(t.bash_calls)}}</td>
+              <td>${{esc(t.advisor_yielded)}}</td>
+            </tr>`;
+          }}).join("")}}</tbody>
         </table>`;
       }}
     }}

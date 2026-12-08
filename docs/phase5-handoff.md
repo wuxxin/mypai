@@ -3,7 +3,7 @@
 - **Status of Phase 0:** **COMPLETE & VERIFIED** (`sandbox-ctl` + `mypai.yml`, native `sandbox-ctl secret` replacing retired `kpxc-secret`).
 - **Status of Phase 1:** **COMPLETE & VERIFIED** (`local-tools-mcp` 15 models on `:21080` + `peers-mcp` `daemon.sock` live mesh & Pulse health).
 - **Status of Phase 2:** **COMPLETE & VERIFIED** (`mypai-principal-gateway` `:22085`, PostgreSQL 18 `:5432` `pgvector`+`pgroonga`, Signal SSE/REST, `principal-mcp`, bidirectional `OmpHooksBridge` approvals).
-- **Status of Phase 3:** **COMPLETE & VERIFIED** (`dagu` v2.28.1 `:22080`, `workflow-mcp`, global `local`/`cloud` queues, bidirectional `dagu://` Signal/Desktop/Web UI `approval:` gates, `principal_ask_poll`, unified Tier B `ephemeral-*` wrappers).
+- **Status of Phase 3:** **COMPLETE & VERIFIED** (`dagu` v2.28.1 `:22080`, `workflow-mcp`, global `local`/`cloud` queues, bidirectional `dagu://` Signal/Desktop/Web UI `approval:` gates, `principal_ask_question`, unified Tier B `ephemeral-*` wrappers).
 - **Status of Phase 4:** **COMPLETE & VERIFIED** (`LifeOSChatController` + `NamedSessionManager` with `60m` idle close → `0 MiB` RAM when `idle`, hybrid RRF recall, `principal_notify`-first Signal UX).
 - **Status of Phase 5:** **COMPLETE & VERIFIED LIVE** (Milestones 1–5 delivered: unified MCP naming + 4-tier `PEERS_ROLE`, LifeOS `v8.761.0` SHA-256 recanonicalization, `config/gateway.yml` + Track 2 unified routing + Control Plane `/ui` + Dagu scheduling, `sandbox-ctl` v2 3-layer systemd `--user` split + host desktop/secrets helpers + `signal-cli-rest-api` v0.102, Syncthing `watchfiles` drop-folder watcher, `Last-Event-ID` SSE resume + `remote_delete` + multi-select `👍`/`👎`, `omp` `formDialog` RPC bridge, opt-in Signal burst auto-DND, and `bin/signal-ctl`).
 
@@ -155,10 +155,18 @@ All static checks, hermetic test suites, LifeOS overlay checks, and live host ve
 
 ---
 
-## 4. Post-Phase-5 Follow-Ups
+## 4. Post-Phase-5 Polish & Remaining Follow-Ups
 
-Tracked in [`docs/todo.md`](todo.md):
+Implemented in Post-Phase-5 polish:
+
+- **Gateway-centric naming (`principal-ask` / `principal_ask_question`):** Renamed `bin/principal-poll` → `bin/principal-ask` and `principal_ask_poll` → `principal_ask_question`, and aligned `principal-{notify,approval,ask}` and `principal-mcp` documentation/prompts to reflect `mypai-principal-gateway` (`:22085`) routing across GNOME Desktop and Signal.
+- **Desktop Bridge & `🏠 MyPAI Control Plane (:22085)` UI upgrade:** Added `GET /v1/mypai` (`mypai.target` units/timers/slices) and `GET /v1/proc` (`mypai.slice` cgroup process tree) to `mypai-desktop-bridge` (`src/mypai/desktop/inspector.py`), proxied via `:22085/v1/{mypai,proc}` and rendered in the upgraded Control Plane Web UI alongside a Light/Dark/System theme toggle (defaulting to System).
+- **Prompts, direct-final-reply contract & curated skills:** Externalized `omp/agent/prompts/session-summary.md` (removing hardcoded `SIGNAL_CHAT_PREAMBLE` and `SUMMARY_PROMPT`), inverted `principal-chat` to deliver its final assistant text directly (placed last after any LifeOS assistant/Noben `🔵` line; `principal_notify` reserved for structured cards, spoilers, attachments, or out-of-band notices), restricted typing indicators to `turn.channel == "signal"`, enabled curated on-demand skills (`skills.enabled: true`, `enableSkillCommands: false`, `includeSkills: [...]`) in `omp/agent/principal-chat.yml`, and retired unused `bin/sandboxed-omp`.
+- **Dagu workflow helpers:** Added `bin/dagu-omp`, `bin/dagu-lifeos`, `bin/dagu-agy`, `bin/dagu-approval`, and `bin/dagu-notify` and adopted them across `workflows/dagu/dags/`.
+
+Remaining follow-ups tracked in [`docs/todo.md`](todo.md):
 
 1. Remove legacy migration code and v1 compatibility shims (old `.env` / v1 singular `service:` fallbacks and retired unit migration helpers) once the live Phase 5 soak period completes.
-2. Interactive `$HOME/agent-private/lifeos` git cleanup.
-3. Submodule `strata-engine-git-hip` review/sync in `submodules/aur-packages` and Zensical MkDocs migration evaluation.
+2. Evaluate a native Python KeePassXC Browser Protocol client to replace per-secret `git-credential-keepassxc` desktop popups.
+3. Interactive `$HOME/agent-private/lifeos` git cleanup.
+4. Submodule `strata-engine-git-hip` review/sync in `submodules/aur-packages` and Zensical MkDocs migration evaluation.

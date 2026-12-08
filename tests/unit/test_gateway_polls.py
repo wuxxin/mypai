@@ -144,7 +144,7 @@ async def test_principal_mcp_ask_poll_contract() -> None:
     )
     srv = build_server(client)
     res = await srv.call_tool(
-        "principal_ask_poll",
+        "principal_ask_question",
         {
             "question": "Pick one?",
             "options": ["Option A", "Option B"],
@@ -153,6 +153,6 @@ async def test_principal_mcp_ask_poll_contract() -> None:
         },
     )
     assert res is not None
-    assert captured[0]["path"] == "/v1/polls"
+    assert captured[0]["path"] == "/v1/asks"
     assert captured[0]["body"]["options"] == ["Option A", "Option B"]
     assert captured[0]["body"]["default_option"] == "Option A"

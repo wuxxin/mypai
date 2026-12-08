@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# dagu-agy - Run ephemeral-agy in stream-json mode and emit the final response text cleanly.
+# Usage: dagu-agy [--timeout 5m] [--dangerously-skip-permissions] [--fallback TEXT] [--trace FILE] [--] PROMPT
+
+print_timeout="5m"
+fallback=""
+trace_file=""
+extra_args=()
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --timeout | --print-timeout)
+            print_timeout="$2"
+            shift 2
+            ;;
+        --dangerously-skip-permissions)
+            extra_args+=("--dangerously-skip-permissions")
+            shift
+            ;;
+        --fallback)
+            fallback="$2"
+            shift 2
+            ;;
+        --trace)
+            trace_file="$2"
+            shift 2
+            ;;
+        --agy-arg)
+            extra_args+=("$2")
+            shift 2
+            ;;
+        --)
+            shift
+            break
+            ;;
+        -h | --help)
+            echo "Usage: dagu-agy [--timeout 5m] [--dangerously-skip-permissions] [--fallback TEXT] [--trace FILE] [--] PROMPT"
+            exit 0
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
+
+prompt="${1:-}"
+if [[ -z "$prompt" && ! -t 0 ]]; then
+    prompt="$(cat)"
+fi
+if [[ -z "$prompt" ]]; then
+    echo "Error: dagu-agy requires a prompt argument or stdin" >&2
+    exit 2
+fi
+
+agy_cmd=("${DAGU_AGY_BIN:-ephemeral-agy}" --output-format stream-json --print-timeout "$print_timeout")
+if [[ ${#extra_args[@]} -gt 0 ]]; then
+    agy_cmd+=("${extra_args[@]}")
+fi
+agy_cmd+=(-p "$prompt")
+
+# shellcheck disable=SC2016
+extract_jq='
+    split("\n")
+    | map(fromjson? | select(type == "object"))
+    | (map(select(.event == "result") | .result.response) | last)
+      // (map(select(.type == "result") | .result) | last)
+      // ""
+    | if (type == "string" and length > 0) then . else $fallback end
+'
+
+if [[ -n "$trace_file" ]]; then
+    mkdir -p "$(dirname "$trace_file")"
+    "${agy_cmd[@]}" | tee "$trace_file" | jq -Rrs --arg fallback "$fallback" "$extract_jq"
+else
+    "${agy_cmd[@]}" | jq -Rrs --arg fallback "$fallback" "$extract_jq"
+fi

@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# dagu-approval - Thin Dagu wrapper over principal-approval with automatic DAG metadata & dagu:// callback.
+# Usage: dagu-approval --step STEP_NAME --title TITLE --summary TEXT [--risk normal|high] [--ttl 3600] [extra principal-approval args...]
+
+step_name="request_approval"
+dag_name="${DAG_NAME:-dagu}"
+dag_run_id="${DAG_RUN_ID:-manual}"
+gateway_url="${PRINCIPAL_GATEWAY_URL:-http://127.0.0.1:22085}"
+risk="normal"
+ttl="3600"
+pass_args=()
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --step)
+            step_name="$2"
+            shift 2
+            ;;
+        --dag)
+            dag_name="$2"
+            shift 2
+            ;;
+        --run-id)
+            dag_run_id="$2"
+            shift 2
+            ;;
+        --gateway-url)
+            gateway_url="$2"
+            shift 2
+            ;;
+        --risk)
+            risk="$2"
+            shift 2
+            ;;
+        --ttl)
+            ttl="$2"
+            shift 2
+            ;;
+        -h | --help)
+            echo "Usage: dagu-approval [--step NAME] [--risk normal|high] [--ttl SEC] --title TITLE --summary TEXT [principal-approval flags...]"
+            exit 0
+            ;;
+        *)
+            pass_args+=("$1")
+            shift
+            ;;
+    esac
+done
+
+exec "${DAGU_APPROVAL_BIN:-principal-approval}" \
+    --gateway-url "$gateway_url" \
+    --source "dagu:${dag_name}" \
+    --risk "$risk" \
+    --mode async \
+    --ttl "$ttl" \
+    --idempotency-key "dagu:${dag_name}:${dag_run_id}:${step_name}" \
+    --callback-url "dagu://${dag_name}/${dag_run_id}/${step_name}" \
+    "${pass_args[@]}"

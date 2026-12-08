@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# dagu-lifeos - Run ephemeral-lifeos in JSON mode and emit the final assistant text cleanly.
+# Usage: dagu-lifeos [--cwd DIR] [--fallback TEXT] [--trace FILE] [--omp-arg ARG ...] [--] PROMPT
+
+export DAGU_OMP_BIN="${DAGU_LIFEOS_BIN:-ephemeral-lifeos}"
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+exec "$script_dir/dagu-omp" "$@"

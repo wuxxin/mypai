@@ -1,4 +1,4 @@
-description: "Multimodal :21080 pipeline: Whisper STT -> Strata (concurrency=1) -> optional Kokoro TTS + Signal notify"
+description: "Multimodal :21080 pipeline: Whisper STT -> Strata (concurrency=1) -> optional Kokoro TTS + Principal Gateway notify"
 queue: local
 params:
   - INPUT_FILE: ""
@@ -69,13 +69,11 @@ steps:
               "${consts.LOCAL_ROUTER}/v1/audio/speech"
         attach_args+=(--attachment "${audio_out}")
       fi
-      principal-notify \
+      dagu-notify \
         --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
-        --source "dagu:multimodal-ingest" \
+        --step deliver \
         --icon "📄" \
         --title "Multimodal Ingest (${MODE})" \
         --markdown \
-        --field "Run=${DAG_RUN_ID}" \
-        --idempotency-key "dagu:${DAG_RUN_ID}:deliver" \
         "${attach_args[@]}" \
         --description "${SUMMARY}"

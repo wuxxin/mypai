@@ -264,3 +264,101 @@ def test_dagu_mcp_proxy_recovers_from_404_stale_session() -> None:
         assert ("tools/list", "sess-2") in calls
     finally:
         client.close()
+
+
+def test_dagu_shell_helpers(tmp_path: Any) -> None:
+    import os
+    import subprocess
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[2]
+    bin_dir = repo_root / "bin"
+    tmp = Path(tmp_path)
+
+    # 1. Mock ephemeral-omp -> verify dagu-omp extracts final assistant text + writes trace
+    fake_omp = tmp / "fake-omp"
+    fake_omp.write_text(
+        "#!/usr/bin/env bash\n"
+        'printf \'%s\\n\' \'{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Spec ready!"}]}}\'\n',
+        encoding="utf-8",
+    )
+    fake_omp.chmod(0o755)
+    trace = tmp / "trace.jsonl"
+    env = {**os.environ, "DAGU_OMP_BIN": str(fake_omp)}
+    res_omp = subprocess.run(
+        [
+            str(bin_dir / "dagu-omp"),
+            "--cwd",
+            str(tmp),
+            "--trace",
+            str(trace),
+            "--fallback",
+            "fb",
+            "hello",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=True,
+    )
+    assert res_omp.stdout.strip() == "Spec ready!"
+    assert "Spec ready!" in trace.read_text(encoding="utf-8")
+
+    # 2. Mock ephemeral-agy -> verify dagu-agy extracts .result.response cleanly
+    fake_agy = tmp / "fake-agy"
+    fake_agy.write_text(
+        "#!/usr/bin/env bash\n"
+        'printf \'%s\\n\' \'{"event":"init"}\' \'{"event":"result","result":{"status":"SUCCESS","response":"Cloud OK"}}\'\n',
+        encoding="utf-8",
+    )
+    fake_agy.chmod(0o755)
+    res_agy = subprocess.run(
+        [str(bin_dir / "dagu-agy"), "--timeout", "2m", "--fallback", "fb", "go"],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "DAGU_AGY_BIN": str(fake_agy)},
+        check=True,
+    )
+    assert res_agy.stdout.strip() == "Cloud OK"
+
+    # 3. Mock principal-approval & principal-notify -> verify dagu-approval & dagu-notify flags
+    fake_echo = tmp / "fake-echo"
+    fake_echo.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$@"\n', encoding="utf-8")
+    fake_echo.chmod(0o755)
+    dagu_env = {
+        **os.environ,
+        "DAG_NAME": "hybrid-coding",
+        "DAG_RUN_ID": "run123",
+        "DAGU_APPROVAL_BIN": str(fake_echo),
+        "DAGU_NOTIFY_BIN": str(fake_echo),
+    }
+    res_ap = subprocess.run(
+        [str(bin_dir / "dagu-approval"), "--step", "gate1", "--title", "T", "--summary", "S"],
+        capture_output=True,
+        text=True,
+        env=dagu_env,
+        check=True,
+    )
+    ap_lines = res_ap.stdout.splitlines()
+    assert "dagu://hybrid-coding/run123/gate1" in ap_lines
+    assert "dagu:hybrid-coding:run123:gate1" in ap_lines
+
+    res_nt = subprocess.run(
+        [
+            str(bin_dir / "dagu-notify"),
+            "--step",
+            "done",
+            "--title",
+            "Done",
+            "--description",
+            "All good",
+        ],
+        capture_output=True,
+        text=True,
+        env=dagu_env,
+        check=True,
+    )
+    nt_lines = res_nt.stdout.splitlines()
+    assert "dagu:hybrid-coding" in nt_lines
+    assert "Run=run123" in nt_lines
+    assert "dagu:hybrid-coding:run123:done" in nt_lines

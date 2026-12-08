@@ -15,47 +15,25 @@
   - `omp` `formDialog` (`extension_ui_request` `method="form"`) RPC bridge (`src/mypai/gateway/form_bridge.py` + `LifeOSChatController`).
   - Live Trace Gate #2, 6-part Live E2E Battery, and Cumulative Phases 0–5 Regression Gate verified green.
 
-## Post-Phase-5 Follow-Ups & Polish
+## Post-Phase-5 Polish (Implemented)
 
-### Naming & Gateway-Centric Terminology
+- [x] **Gateway-centric naming & terminology:** Renamed `bin/principal-poll` → `bin/principal-ask` and `principal_ask_poll` → `principal_ask_question`, and updated descriptions/help/prompts across `principal-{notify,approval,ask}`, `principal-mcp`, and `gateway/` to describe `mypai-principal-gateway` (`:22085`) routing across GNOME Desktop and Signal.
+- [x] **Desktop Bridge systemd/process inspection (`GET /v1/mypai`, `GET /v1/proc`):** Added `src/mypai/desktop/inspector.py` on `mypai-desktop-bridge` (`mypai.target` units/timers/slices and `mypai.slice` cgroup process tree), proxied via `:22085/v1/mypai` and `:22085/v1/proc`.
+- [x] **Upgraded `🏠 MyPAI Control Plane (:22085)` Web UI (`/ui`):** Added `mypai.target` services/timers and `mypai.slice` process tree panels, Light / Dark / System theme toggle (defaulting to System `prefers-color-scheme`), friendly status ribbon pills, and improved card formatting.
+- [x] **Externalized prompts, direct-final-reply contract & curated skills:** Removed hardcoded `SIGNAL_CHAT_PREAMBLE` and `SUMMARY_PROMPT` in favor of `omp/agent/prompts/{principal-chat,session-summary}.md`; inverted `principal-chat` to emit its normal reply as direct final assistant text (placed last after any LifeOS assistant/Noben `🔵` line, reserving `principal_notify` for structured cards/spoilers/attachments/out-of-band notices); scoped typing indicators to `turn.channel == "signal"`; enabled curated on-demand skills (`skills.enabled: true`, `enableSkillCommands: false`, `includeSkills: [...]`) in `omp/agent/principal-chat.yml` while keeping `peer-controller.yml` skills-off; retired unused `bin/sandboxed-omp`.
+- [x] **Dagu workflow helpers (`bin/dagu-*`):** Added `bin/dagu-omp`, `bin/dagu-lifeos`, `bin/dagu-agy`, `bin/dagu-approval`, and `bin/dagu-notify` and migrated `hybrid-coding.yaml`, `daily-digest.yaml`, and `multimodal-ingest.yaml` off inline `jq` / callback boilerplate.
+- [x] **`sandbox-ctl` unit-suffix forwarding & env-file caching:** Forwarded explicit `.{target,service,timer,slice,socket}` suffixes in `sandbox-ctl {start,stop,restart,status,enable,disable}` directly to `systemctl --user`, and added `secret-export --all` + valid RAM-env reuse (`--refresh` to force) + per-run `SecretResolver` caching.
 
-- **Rename CLI `bin/principal-poll` → `bin/principal-ask`** (and align MCP tool `principal_ask_poll` → `principal_ask_question` / `ask_question`, since "poll" is a Signal-specific transport detail while the concept mimics harness `ask`).
-- **Fix misleading "Signal" comments/help text** across `principal-notify`, `principal-approval`, `principal-ask`, `principal-mcp`, and `gateway/` source/prompts — these all talk to `mypai-principal-gateway` (`:22085`), which routes to Desktop, Signal, or both depending on presence and risk.
+## Remaining Post-Phase-5 Backlog
 
 ### `peers-mcp` API Surface
 
-- Evaluate unifying `spawn_peer` and `start_peer` (or keeping distinct verbs with clear semantics — see architecture analysis).
-
-### Desktop Bridge & Control Plane Web UI (`:22085/ui`)
-
-- **Extend `mypai-desktop-bridge` with systemd/process visibility for `mypai.target`:**
-
-  - `GET /v1/mypai`: status of `mypai.target` group slices, sub-targets (`mypai-{io,core,workflows}.target`), services, helpers, and `mypai.timer`.
-  - `GET /v1/proc`: process tree of all MyPAI-related processes inside `mypai.slice` / `mypai.target` cgroups (memory, CPU, uptime, PIDs).
-
-- **Control Plane Web UI (`:22085/ui`) improvements:**
-
-  - Render `mypai.target` services/timers and process tree from `/v1/mypai` and `/v1/proc` (kept reusable later for bridging health signals into LifeOS).
-  - Add a Light / Dark / System theme toggle (defaulting to system `prefers-color-scheme`).
-  - Polish header & status ribbon with friendly human-readable labels, e.g. `🏠 MyPAI Control Plane (:22085)` · `Local Inference :21080 · 15 models` · `Principal Gateway :22085 · SSE ok` · `Files Sync :8384` · `Workflows :22080 · N active` · `LifeOS-Pulse :31337` · `Presence: Active on Desktop`.
-  - Improve readability and formatting of event, approval, ask, and session cards.
-
-### Prompts, Chat Controller & Runtime Cleanup
-
-- **Externalize remaining hardcoded prompts out of `src/mypai/gateway/chat.py`** (remove redundant `SIGNAL_CHAT_PREAMBLE` fallback once `omp/agent/prompts/principal-chat.md` is authoritative, and move `SUMMARY_PROMPT` + future session preambles into `omp/agent/prompts/`).
-- **Review `principal-chat` notify-first vs. final-assistant-message fallback** (clarify/tighten when raw assistant text is sent vs. `principal_notify`, and avoid stray Signal typing indicators on Desktop/peer-invoked turns).
-- **Review `bin/sandboxed-omp`** (currently unused legacy host wrapper superseded by `sandbox-ctl`-generated wrappers — retire or fold into `sandbox-ctl`).
-- **Re-evaluate skills policy for `principal-chat`** (currently `skills.enabled: false` + `--no-skills` to avoid 189 KiB skill-command churn; consider selective/curated skills allowlist vs. keeping `peer-controller` strictly skills-off).
+- Evaluate unifying `spawn_peer` and `start_peer` (or keeping distinct verbs with clear semantics).
 
 ### Secrets UX & Systemd Resilience
 
-- **Streamline KeePassXC secret injection (`sandbox-ctl`):** eliminate the ~10–20 unreadable `git-credential-keepassxc` desktop popups on `mypai.target` restart (e.g. native Python KeePassXC Browser Protocol client or single batched per-target secret resolver / short-lived host broker, instead of shelling out to `git-credential-keepassxc` per secret per unit).
+- **Native Python KeePassXC Browser Protocol client evaluation:** Replace remaining `git-credential-keepassxc` desktop popups on `sandbox-ctl secret-export` with a native Python KeePassXC Browser Protocol client or single batched host resolver.
 - **Suspend/resume secret-unlock resilience:** `mypai-dagu.service` (and other services requiring KeePassXC secrets) can fail on auto-restart right after host wakeup while only GNOME Keyring is unlocked and KeePassXC still awaits unlock; consider waiting/retrying on unlock or deferring restart.
-- **`sandbox-ctl restart mypai.target` target-unit handling:** `sandbox-ctl restart mypai.target` currently appends `.service` (`mypai.target.service not found`) instead of honoring `.target` units directly.
-
-### Dagu Workflow Ergonomics & Helpers
-
-- **Add reusable workflow helpers / macros** (e.g. `bin/dagu-omp`, `bin/dagu-agy`, or `bin/omp-extract-text` / `bin/agy-extract-text`, plus shared Dagu sub-DAGs/scripts for `principal-notify`, `principal-approval`, and structured JSONL telemetry logging) to eliminate repeated inline `jq -Rrs` boilerplate and keep DAG YAMLs short and readable as more MyPAI/LifeOS workflows move to Dagu.
 
 ### Post-Phase-5 / Cleanup
 

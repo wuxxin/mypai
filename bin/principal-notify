@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """CLI helper to send one-way notifications via mypai-principal-gateway (:22085).
 
+The gateway routes notifications to GNOME Desktop, Signal, or the deferred digest
+according to principal presence and DND state.
+
 Supports 3 outbound modes:
   1. Plain text (default): ``principal-notify "hello"``
-  2. Markdown -> Signal styled: ``principal-notify --markdown "## Done\\n- **OK**"``
+  2. Markdown -> styled text: ``principal-notify --markdown "## Done\\n- **OK**"``
   3. Structured card: ``principal-notify --title "Build" --icon "✅" --description "..." --field "Run=123"``
 """
 
@@ -47,7 +50,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--markdown",
         action="store_true",
-        help="Render Markdown into Signal native styled text (bold, italic, code, bullets)",
+        help="Render Markdown into channel-native styled text (bold, italic, code, bullets)",
     )
     parser.add_argument("--title", default=None, help="Structured card title (enables structured mode)")
     parser.add_argument(
@@ -67,7 +70,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--spoiler",
         default="",
-        help="Optional Signal spoiler block (||hidden detail||) appended below the summary",
+        help="Optional spoiler/collapsible detail block appended below the summary",
     )
     parser.add_argument("-a", "--attachment", action="append", default=[], help="Attachment file path")
     parser.add_argument("-k", "--idempotency-key", default=None, help="Idempotency key (10m dedup)")

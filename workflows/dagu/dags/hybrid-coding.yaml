@@ -1,4 +1,4 @@
-description: "Hybrid omp + agy coding pipeline with bidirectional Signal/Web UI human approval gate"
+description: "Hybrid omp + agy coding pipeline with bidirectional Principal Gateway / Web UI approval gate"
 queue: local
 params:
   - REPO: "/home/wuxxin/agent-shared/code/mypai"
@@ -13,36 +13,25 @@ steps:
         echo "Error: TASK parameter is required" >&2
         exit 1
       fi
-      ephemeral-omp -p --mode=json --cwd "${REPO}" \
-        "Scout the repository and write a concise, concrete implementation spec (files to change, risks, verification) for: ${TASK}. Do not edit files yet." \
-        | jq -Rrs '
-            split("\n")
-            | map(fromjson? | select(type == "object" and .type == "message_end" and .message.role == "assistant"))
-            | last
-            | .message.content
-            | if type == "array" then map(select(.type == "text") | .text) | join("") else (. // "") end
-            | if length > 0 then . else "Spec generation produced no text." end
-          '
+      dagu-omp --cwd "${REPO}" --fallback "Spec generation produced no text." \
+        "Scout the repository and write a concise, concrete implementation spec (files to change, risks, verification) for: ${TASK}. Do not edit files yet."
     output: SPEC
 
   - name: request_approval
     depends:
       - scout_spec
-    description: "Send Signal approval prompt (:22085 async) and pause at native Dagu approval gate"
+    description: "Send Principal Gateway approval prompt (:22085 async) and pause at native Dagu approval gate"
     run: |
       set -euo pipefail
-      principal-approval \
+      dagu-approval \
         --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
-        --source "dagu:${DAG_NAME}" \
+        --step request_approval \
         --risk normal \
-        --mode async \
         --ttl 3600 \
         --title "Approve cloud agy implementation: ${TASK:0:80}" \
-        --summary "$(printf 'Run: %s\n\n%s' "${DAG_RUN_ID}" "${SPEC:0:1200}")" \
-        --idempotency-key "dagu:${DAG_NAME}:${DAG_RUN_ID}:request_approval" \
-        --callback-url "dagu://${DAG_NAME}/${DAG_RUN_ID}/request_approval"
+        --summary "$(printf 'Run: %s\n\n%s' "${DAG_RUN_ID}" "${SPEC:0:1200}")"
     approval:
-      prompt: "Approve the local omp spec to proceed with cloud agy implementation? (Approve here or via Signal 👍)"
+      prompt: "Approve the local omp spec to proceed with cloud agy implementation? (Approve here, on Desktop, or via Signal)"
 
   - name: implement_agy
     depends:
@@ -52,11 +41,11 @@ steps:
     run: |
       set -euo pipefail
       prompt=$(printf 'Implement the following approved spec cleanly and run targeted checks:\n\nTask: %s\n\nApproved Spec:\n%s\n' "${TASK}" "${SPEC}")
-      ephemeral-agy \
-        --output-format stream-json \
+      dagu-agy \
+        --timeout 5m \
         --dangerously-skip-permissions \
-        --print-timeout 5m \
-        -p "${prompt}"
+        --fallback "Cloud implementation completed." \
+        "${prompt}"
     output: AGY_RESULT
 
   - name: review_and_verify
@@ -65,31 +54,21 @@ steps:
     description: "Local omp review and test verification (Tier B ephemeral-omp)"
     run: |
       set -euo pipefail
-      ephemeral-omp -p --mode=json --cwd "${REPO}" \
-        "Review git diff for correctness, style, and regressions for task '${TASK}', then run the repository test suite (e.g. make all if Makefile exists) and summarize the result." \
-        | jq -Rrs '
-            split("\n")
-            | map(fromjson? | select(type == "object" and .type == "message_end" and .message.role == "assistant"))
-            | last
-            | .message.content
-            | if type == "array" then map(select(.type == "text") | .text) | join("") else (. // "") end
-            | if length > 0 then . else "Verification completed." end
-          '
+      dagu-omp --cwd "${REPO}" --fallback "Verification completed." \
+        "Review git diff for correctness, style, and regressions for task '${TASK}', then run the repository test suite (e.g. make all if Makefile exists) and summarize the result."
     output: REVIEW_SUMMARY
 
   - name: notify_done
     depends:
       - review_and_verify
-    description: "Notify principal on Signal upon completion"
+    description: "Notify principal via Principal Gateway (:22085) upon completion"
     run: |
       set -euo pipefail
-      principal-notify \
+      dagu-notify \
         --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
-        --source "dagu:hybrid-coding" \
+        --step notify_done \
         --icon "🚀" \
         --title "Hybrid Coding Complete" \
         --markdown \
         --field "Task=${TASK}" \
-        --field "Run=${DAG_RUN_ID}" \
-        --idempotency-key "dagu:${DAG_RUN_ID}:notify_done" \
         --description "${REVIEW_SUMMARY}"

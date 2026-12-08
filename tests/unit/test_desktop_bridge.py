@@ -365,3 +365,82 @@ async def test_desktop_bridge_defer_actions() -> None:
     assert nid3 in dbus.closed_nids
 
     await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_desktop_inspector_units_and_proc_tree(tmp_path: Any) -> None:
+    from pathlib import Path
+
+    from mypai.desktop.inspector import collect_mypai_procs, collect_mypai_units
+
+    async def fake_runner(*args: str) -> tuple[int, str, str]:
+        if args[0] == "list-dependencies":
+            return (
+                0,
+                "mypai.target\n  mypai-io.target\n    mypai-desktop-bridge.service\n"
+                "  mypai-core.target\n    mypai-gateway.service\n",
+                "",
+            )
+        if args[0] == "show":
+            return (
+                0,
+                "Id=mypai.target\nDescription=MyPAI Root\nLoadState=loaded\nActiveState=active\nSubState=active\n\n"
+                "Id=mypai.timer\nDescription=MyPAI Delay\nLoadState=loaded\nActiveState=active\nSubState=waiting\n"
+                "NextElapseUSecRealtime=Tue 2026-12-08 17:00:00 CET\nLastTriggerUSec=Tue 2026-12-08 15:00:00 CET\n"
+                "Triggers=mypai.target\n\n"
+                "Id=mypai-gateway.service\nDescription=MyPAI Gateway\nLoadState=loaded\nActiveState=active\n"
+                "SubState=running\nMainPID=4242\nMemoryCurrent=104857600\nCPUUsageNSec=2500000000\n"
+                "Slice=mypai-core.slice\n\n"
+                "Id=mypai.slice\nDescription=MyPAI Slice\nLoadState=loaded\nActiveState=active\nSubState=active\n",
+                "",
+            )
+        return 1, "", "unknown"
+
+    units = await collect_mypai_units(runner=fake_runner)
+    assert units["ok"] is True
+    assert units["summary"]["active_services"] == 1
+    assert units["summary"]["timers"] == 1
+    assert units["services"][0]["id"] == "mypai-gateway.service"
+    assert units["services"][0]["memory_mib"] == 100.0
+    assert units["timers"][0]["triggers"] == ["mypai.target"]
+
+    # Synthetic /proc and /sys/fs/cgroup tree
+    root = Path(tmp_path)
+    cg_root = root / "cgroup"
+    proc_root = root / "proc"
+    slice_dir = cg_root / "user.slice" / "user-1000.slice" / "user@1000.service" / "mypai.slice"
+    gw_cg = slice_dir / "mypai-core.slice" / "mypai-gateway.service"
+    gw_cg.mkdir(parents=True)
+    (gw_cg / "cgroup.procs").write_text("100\n101\n", encoding="utf-8")
+
+    (proc_root / "self").mkdir(parents=True)
+    (proc_root / "self" / "cgroup").write_text(
+        "0::/user.slice/user-1000.slice/user@1000.service/mypai.slice/mypai-io.slice/mypai-desktop-bridge.service\n",
+        encoding="utf-8",
+    )
+    for pid, ppid, comm, cmd, rss_kb in (
+        (100, 1, "python3", "python3\x00mypai-principal-gateway\x00", 51200),
+        (101, 100, "omp", "omp\x00--mode=rpc-ui\x00", 20480),
+    ):
+        pdir = proc_root / str(pid)
+        pdir.mkdir(parents=True)
+        (pdir / "stat").write_text(
+            f"{pid} ({comm}) S {ppid} 100 100 0 -1 0 0 0 0 0 50 10 0 0 20 0 2 0 100\n",
+            encoding="utf-8",
+        )
+        (pdir / "status").write_text(
+            f"Name:\t{comm}\nVmRSS:\t{rss_kb} kB\nThreads:\t2\n", encoding="utf-8"
+        )
+        (pdir / "cmdline").write_bytes(cmd.encode("utf-8"))
+        (pdir / "cgroup").write_text(
+            "0::/user.slice/user-1000.slice/user@1000.service/mypai.slice/mypai-core.slice/mypai-gateway.service\n",
+            encoding="utf-8",
+        )
+
+    procs = collect_mypai_procs(proc_root=proc_root, cgroup_root=cg_root)
+    assert procs["ok"] is True
+    assert procs["summary"]["total_processes"] == 2
+    assert procs["summary"]["total_rss_mib"] == 70.0
+    assert len(procs["tree"]) == 1
+    assert procs["tree"][0]["pid"] == 100
+    assert procs["tree"][0]["children"][0]["pid"] == 101

@@ -1,4 +1,4 @@
-description: "Scheduled LifeOS daily digest via ephemeral-lifeos + proactive Signal conversation seed"
+description: "Scheduled LifeOS daily digest via dagu-lifeos + proactive Principal Gateway conversation seed"
 schedule: "0 8 * * *"
 queue: local
 
@@ -7,16 +7,8 @@ steps:
     description: "Run silent ephemeral-lifeos synthesis on local Strata (queue: local)"
     run: |
       set -euo pipefail
-      ephemeral-lifeos -p --mode=json \
-        "Synthesize a concise morning digest from USER/ and recent MEMORY/ (priorities, open threads, reminders). Keep it under 1200 characters and end with one clear question or next step." \
-        | jq -Rrs '
-            split("\n")
-            | map(fromjson? | select(type == "object" and .type == "message_end" and .message.role == "assistant"))
-            | last
-            | .message.content
-            | if type == "array" then map(select(.type == "text") | .text) | join("") else (. // "") end
-            | if length > 0 then . else "Daily digest ready." end
-          '
+      dagu-lifeos --fallback "Daily digest ready." \
+        "Synthesize a concise morning digest from USER/ and recent MEMORY/ (priorities, open threads, reminders). Keep it under 1200 characters and end with one clear question or next step."
     output: DIGEST
 
   - name: seed_conversation

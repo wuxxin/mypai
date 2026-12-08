@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# dagu-notify - Thin Dagu wrapper over principal-notify with automatic DAG source, Run field, and idempotency key.
+# Usage: dagu-notify [--step STEP_NAME] [--title TITLE] [--description TEXT] [principal-notify args...]
+
+step_name="notify"
+dag_name="${DAG_NAME:-dagu}"
+dag_run_id="${DAG_RUN_ID:-manual}"
+gateway_url="${PRINCIPAL_GATEWAY_URL:-http://127.0.0.1:22085}"
+pass_args=()
+has_title=0
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --step)
+            step_name="$2"
+            shift 2
+            ;;
+        --dag)
+            dag_name="$2"
+            shift 2
+            ;;
+        --run-id)
+            dag_run_id="$2"
+            shift 2
+            ;;
+        --gateway-url)
+            gateway_url="$2"
+            shift 2
+            ;;
+        --title)
+            has_title=1
+            pass_args+=("$1" "$2")
+            shift 2
+            ;;
+        -h | --help)
+            echo "Usage: dagu-notify [--step NAME] [principal-notify flags...]"
+            exit 0
+            ;;
+        *)
+            pass_args+=("$1")
+            shift
+            ;;
+    esac
+done
+
+cmd=(
+    "${DAGU_NOTIFY_BIN:-principal-notify}"
+    --gateway-url "$gateway_url"
+    --source "dagu:${dag_name}"
+    --idempotency-key "dagu:${dag_name}:${dag_run_id}:${step_name}"
+)
+if [[ "$has_title" -eq 1 && -n "$dag_run_id" ]]; then
+    cmd+=(--field "Run=${dag_run_id}")
+fi
+cmd+=("${pass_args[@]}")
+
+exec "${cmd[@]}"

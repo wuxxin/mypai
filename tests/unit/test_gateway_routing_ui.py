@@ -459,6 +459,10 @@ def test_control_plane_ui_and_overview_auth() -> None:
     r_ui = client.get("/ui")
     assert r_ui.status_code == 200
     assert "MyPAI Control Plane" in r_ui.text
+    assert "Theme: System" in r_ui.text
+    assert "prefers-color-scheme: light" in r_ui.text
+    assert "mypai.target Services" in r_ui.text
+    assert "mypai.slice Process Tree" in r_ui.text
     m = re.search(r'const UI_TOKEN = "([^"]+)"', r_ui.text)
     assert m is not None
     ui_token = m.group(1)

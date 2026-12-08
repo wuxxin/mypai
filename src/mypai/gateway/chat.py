@@ -8,6 +8,7 @@ import json
 import logging
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
@@ -33,36 +34,34 @@ log = logging.getLogger(__name__)
 
 MAX_INLINE_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MiB cap for base64 RPC frames
 
-SIGNAL_CHAT_PREAMBLE = (
-    "You are `principal-chat`, the principal's mobile LifeOS assistant on Signal.\n"
-    "Signal Output Contract:\n"
-    "- ONLY what you send via `principal_notify` (or `principal_ask_poll`) is shown to the "
-    "principal on Signal. Your regular assistant text stays internal (logged for memory, not "
-    "sent to Signal unless you forget to call `principal_notify`).\n"
-    "- Always formulate a clear, natural, human final reply via the `principal_notify` MCP tool "
-    "(prefer `mode='markdown'` or `mode='structured'`, keep the top abstract concise above "
-    "Signal's ~750-char fold, put long logs/details in `spoiler`, and use `http://127.0.0.1:<port>/...` "
-    "links — avoid verbose DA boilerplate or fortune-cookie phrasing; never shell out to "
-    "`principal-notify` with unquoted/double-quoted backticks in bash).\n"
-    "- `principal_react` (emoji reaction on the user's message) triggers the same notification "
-    "sound as an incoming message on Signal Mobile. Use it SPARSELY — mainly to drop a single "
-    "`⏳` or `🔍` when a request will take noticeably long (>15s, multi-step tools/workflows/peers). "
-    "Never react on quick turns.\n"
-    "- When asking the principal a quick choice via `principal_ask_poll`, prefer `mode='async'`: "
-    "as soon as they tap an option, the gateway closes the poll and automatically delivers their "
-    "selection back to you as the next turn so you can move on without blocking.\n"
-    "- Messages may start with `[Gateway activity since last message]` listing slash commands, "
-    "approvals, polls, or notifications handled by the gateway outside chat. Treat these as "
-    "ground truth so you stay fully in sync."
-)
+_REPO_PROMPTS_DIR = Path(__file__).resolve().parents[3] / "omp" / "agent" / "prompts"
 
-SUMMARY_PROMPT = (
-    "Internal maintenance (do NOT call `principal_notify` or `principal_react`): "
-    "Summarize our Signal conversation so far for long-term recall. "
-    "Respond ONLY with valid JSON of the form "
-    '{"summary": "- bullet 1\\n- bullet 2\\n...", "topics": ["topic1", "topic2"]} '
+
+def _load_prompt_asset(filename: str, fallback: str) -> str:
+    """Load an external prompt file from ~/.omp/agent/prompts/ (or repo omp/agent/prompts/)."""
+    for candidate in (
+        Path.home() / ".omp" / "agent" / "prompts" / filename,
+        _REPO_PROMPTS_DIR / filename,
+    ):
+        try:
+            if candidate.is_file():
+                text = candidate.read_text(encoding="utf-8").strip()
+                if text:
+                    return text
+        except OSError:
+            continue
+    return fallback
+
+
+DEFAULT_SUMMARY_PROMPT_FALLBACK = (
+    "Internal maintenance (do NOT call `principal_notify`, `principal_ask_question`, or `principal_react`): "
+    'Respond ONLY with valid JSON {"summary": "- bullet ...", "topics": ["..."]} '
     "(5 to 8 concise bullets capturing decisions, facts, tasks, and open threads)."
 )
+
+
+def _summary_prompt() -> str:
+    return _load_prompt_asset("session-summary.md", DEFAULT_SUMMARY_PROMPT_FALLBACK)
 
 
 def _parse_summary_json(raw: str) -> tuple[str, list[str]]:
@@ -165,7 +164,7 @@ class LifeOSChatController:
 
         self._rpc = OmpRpcProcess(
             session_config,
-            default_preamble=SIGNAL_CHAT_PREAMBLE,
+            default_preamble=_load_prompt_asset("principal-chat.md", ""),
             cmd_override=lifeos_cmd_override,
             on_frame=self._handle_rpc_frame,
             on_unexpected_exit=self._on_unexpected_exit,
@@ -243,7 +242,7 @@ class LifeOSChatController:
         self._typing_task = None
 
     def note_outbound_reply(self, text: str, *, source: str = "principal-mcp") -> bool:
-        """Record that THIS chat session delivered a reply via principal_notify / principal_ask_poll."""
+        """Record that THIS chat session delivered a reply via principal_notify / principal_ask_question."""
         if not self._rpc.busy:
             return False
         name = self._spec.name
@@ -510,8 +509,8 @@ class LifeOSChatController:
             tool_name = str(frame.get("toolName") or "")
             is_principal_reply_tool = tool_name in (
                 "principal_notify",
-                "principal_ask_poll",
-            ) or tool_name.endswith(("_principal_notify", "_principal_ask_poll"))
+                "principal_ask_question",
+            ) or tool_name.endswith(("_principal_notify", "_principal_ask_question"))
             if is_principal_reply_tool and not frame.get("isError"):
                 self._turn_notified = True
                 self._cancel_typing_keepalive()
@@ -758,7 +757,8 @@ class LifeOSChatController:
             if turn.envelope_ts is not None:
                 self._last_inbound_envelope_ts = turn.envelope_ts
             self._rpc.cancel_idle_timer()
-            await self._start_typing_loop()
+            if turn.channel == "signal":
+                await self._start_typing_loop()
             try:
                 just_woke = await self._rpc.ensure_awake()
                 assert self._rpc.session_id is not None
@@ -850,15 +850,11 @@ class LifeOSChatController:
                     self._spawn_bg(self._embed_turn_bg(asst_id, visible_reply))
 
                 if self._turn_notified:
-                    # Agent already replied via principal_notify / principal_ask_poll
+                    # Agent explicitly delivered a structured/out-of-band reply via principal_notify
+                    # or principal_ask_question; avoid duplicating it.
                     return None
 
                 if raw_text:
-                    log.warning(
-                        "%s turn finished without calling principal_notify; "
-                        "delivering fallback formatted reply",
-                        self._spec.name,
-                    )
                     return format_markdown_for_signal(raw_text)
                 return None
             finally:
@@ -1004,7 +1000,7 @@ class LifeOSChatController:
                 if self._db is not None and sid is not None and turn_count > 0:
                     try:
                         sum_res = await self._dispatch_prompt_and_wait(
-                            SUMMARY_PROMPT, timeout_s=45.0
+                            _summary_prompt(), timeout_s=45.0
                         )
                         raw_summary = str(sum_res.get("text") or "").strip()
                         if raw_summary:

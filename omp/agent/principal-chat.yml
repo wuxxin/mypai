@@ -7,8 +7,9 @@
 # - bash mcp__* CLI wrapping so MCP tools expose native JSON schemas (tools.commands: false)
 # - 189 KiB startup skill-command serialization churn (skills.enableSkillCommands: false)
 #
-# Keeps all omp structured built-in tools (read, grep, find, edit, write, bash, web_search)
-# and local-only Strata model pinning from lifeos-config.yml intact.
+# Keeps a small curated on-demand skills allowlist (only 1-line descriptions listed;
+# SKILL.md bodies are read strictly on demand) plus all omp structured built-in tools
+# (read, grep, find, edit, write, bash, web_search, ask) and local Strata model pinning.
 
 advisor:
   enabled: false
@@ -17,5 +18,12 @@ tools:
   commands: false
 
 skills:
-  enabled: false
+  enabled: true
   enableSkillCommands: false
+  includeSkills:
+    - German
+    - Explain
+    - ExtractWisdom
+    - FirstPrinciples
+    - systematic-debugging
+    - sandbox-ctl

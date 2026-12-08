@@ -133,6 +133,36 @@ class DesktopBridgeClient:
         except OSError:
             return False
 
+    async def _get(self, path: str, *, timeout: float = 3.0) -> dict[str, Any] | None:
+        if not self.is_socket_present():
+            return None
+        transport = httpx.AsyncHTTPTransport(uds=str(self._socket_path))
+        try:
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://desktop-bridge", timeout=timeout
+            ) as client:
+                resp = await client.get(path)
+                if resp.status_code >= 400:
+                    log.warning(
+                        "Desktop bridge GET %s returned HTTP %s: %s",
+                        path,
+                        resp.status_code,
+                        resp.text[:200],
+                    )
+                    return None
+                return resp.json() if resp.content else None
+        except Exception as exc:
+            log.debug("Desktop bridge GET %s unavailable: %s", path, exc)
+            return None
+
+    async def get_mypai_units(self) -> dict[str, Any] | None:
+        """Query `GET /v1/mypai` on mypai-desktop-bridge for `mypai.target` units & timers."""
+        return await self._get("/v1/mypai")
+
+    async def get_mypai_procs(self) -> dict[str, Any] | None:
+        """Query `GET /v1/proc` on mypai-desktop-bridge for the `mypai.slice` process tree."""
+        return await self._get("/v1/proc")
+
     async def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any] | None:
         if not self.is_socket_present():
             log.warning("Desktop bridge socket %s missing; skipping %s", self._socket_path, path)

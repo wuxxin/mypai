@@ -59,7 +59,6 @@ sessions:
     tools: read,grep,glob,edit,write,bash,web_search,ask
     extra_args:
       - "--no-lsp"
-      - "--no-skills"
     cwd: $LIFEOS_CWD
     peers_role: coordinator
     approver: null

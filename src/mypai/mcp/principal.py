@@ -1,4 +1,9 @@
-"""principal-mcp: stdio MCP server for principal notifications, approvals, polls, and seeds."""
+"""principal-mcp: stdio MCP server for mypai-principal-gateway (:22085) I/O.
+
+Routes notifications, approvals, questions, reactions, and proactive conversations
+through mypai-principal-gateway (which dispatches to GNOME Desktop, Signal, or both
+based on principal presence, DND state, and risk).
+"""
 
 from __future__ import annotations
 
@@ -122,27 +127,30 @@ class PrincipalGatewayClient:
             timeout=30.0,
         )
 
-    async def ask_poll(
+    async def ask_question(
         self,
         *,
         question: str,
-        options: list[str],
+        options: list[str] | None = None,
         allow_multiple: bool = False,
+        free_text: bool = False,
         default_option: str | None = None,
         mode: Literal["wait", "async"] = "wait",
         ttl_seconds: int = 300,
         idempotency_key: str | None = None,
         source: str | None = None,
     ) -> dict[str, Any]:
+        opts = list(options or [])
         timeout = float(ttl_seconds) + 15.0 if mode == "wait" else 30.0
         return await self._request(
             "POST",
-            "/v1/polls",
+            "/v1/asks",
             json_body={
                 "source": source or _default_principal_source(),
                 "question": question,
-                "options": options,
+                "options": opts,
                 "allow_multiple": allow_multiple,
+                "free_text": bool(free_text or not opts),
                 "default_option": default_option,
                 "mode": mode,
                 "ttl_seconds": ttl_seconds,
@@ -257,23 +265,26 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
         )
 
     @mcp.tool()
-    async def principal_ask_poll(
+    async def principal_ask_question(
         question: str,
-        options: list[str],
+        options: list[str] | None = None,
         allow_multiple: bool = False,
+        free_text: bool = False,
         default_option: str | None = None,
         mode: Literal["wait", "async"] = "wait",
         ttl_seconds: int = 300,
         idempotency_key: str | None = None,
         source: str | None = None,
     ) -> dict[str, Any]:
-        """Send a native Signal poll; closes automatically on vote (single-choice) or timeout with default_option.
+        """Ask the principal a structured or free-text question via mypai-principal-gateway (:22085).
 
-        Pass `options` as a list of 2+ strings. Prefer `mode='async'` from `principal-chat`
-        so the vote is delivered back automatically as the next turn.
+        The gateway routes to GNOME Desktop (inline choices or Libadwaita dialog), Signal
+        (native poll for 2+ options or text prompt), or a delegated controller based on presence.
+        Pass `options` as 2+ strings for multiple-choice, or omit `options` for free-text.
+        Prefer `mode='async'` from `principal-chat` so the answer arrives as the next turn.
         Example: {"question": "Deploy now?", "options": ["Deploy", "Wait"], "mode": "async", "ttl_seconds": 300}
         """
-        normalized_options = list(options)
+        normalized_options = list(options or [])
         if len(normalized_options) == 1 and normalized_options[0].strip().startswith("["):
             try:
                 parsed = json.loads(normalized_options[0])
@@ -281,10 +292,11 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
                     normalized_options = parsed
             except json.JSONDecodeError:
                 pass
-        return await gw.ask_poll(
+        return await gw.ask_question(
             question=question,
             options=normalized_options,
             allow_multiple=allow_multiple,
+            free_text=bool(free_text or not normalized_options),
             default_option=default_option,
             mode=mode,
             ttl_seconds=ttl_seconds,

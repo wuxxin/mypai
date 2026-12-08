@@ -119,7 +119,7 @@ flowchart LR
 
     Cfg --> NSM --> Chat
     Chat <--> Typing
-    Chat -- "principal_notify (source==chat.name)\nor markdown fallback" --> Outbound
+    Chat -- "Direct final reply (formatted)\nor principal_notify (source==chat.name)" --> Outbound
     L1 & L2 & L3 & L4 --> Outbound
 ```
 
@@ -182,11 +182,11 @@ sequenceDiagram
     GW->>RPC: "Spawn bin/lifeos --rpc-ui --name principal-chat (MYPAI_RPC_FORM_BRIDGE=1)"
     GW->>RPC: "Send prompt with recalled context + system activity + seed/approval context"
     GW->>PG: "INSERT principal turn + async _embed_turn_bg()"
-    RPC-->>P: "principal_notify (or principal_ask_poll / fallback markdown)"
+    RPC-->>P: "Direct final reply (or principal_notify / principal_ask_question)"
     GW->>PG: "INSERT assistant turn + async _embed_turn_bg()"
 
     Note over GW,Hooks: Idle teardown (60m sliding timer, /close, or /new)
-    GW->>RPC: "SUMMARY_PROMPT (5-8 bullet JSON + topics)"
+    GW->>RPC: "session-summary.md (5-8 bullet JSON + topics)"
     RPC-->>GW: "Summary JSON"
     GW->>Emb: "Embed summary_text"
     GW->>PG: "UPSERT principal_chat_summaries"
@@ -218,7 +218,7 @@ flowchart LR
     subgraph Spine["4 Arch-Python Stdio MCP Servers"]
         LocalTools["local-tools\n(5 media tools -> :21080)"]
         PeersMCP["peers-mcp\n(role=peer / resident / admin\n+ --allow-lifeos-delegate)"]
-        PrincipalMCP["principal-mcp (7 tools)\n(notify · approval · poll · seed · react · health)"]
+        PrincipalMCP["principal-mcp (7 tools)\n(notify · approval · question · seed · react · health)"]
         WorkflowMCP["workflow-mcp\n(dagu_read · dagu_change · dagu_execute)"]
     end
 

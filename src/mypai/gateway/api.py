@@ -236,6 +236,30 @@ def create_http_app(
     async def api_overview(_request: Request) -> JSONResponse:
         return await _overview_response()
 
+    async def api_mypai_units(_request: Request) -> JSONResponse:
+        if routing is None:
+            return JSONResponse(
+                {"ok": False, "error": "Routing engine not configured"}, status_code=503
+            )
+        data = await routing.desktop_bridge.get_mypai_units()
+        if data is None:
+            return JSONResponse(
+                {"ok": False, "error": "mypai-desktop-bridge unavailable"}, status_code=503
+            )
+        return JSONResponse(data)
+
+    async def api_mypai_procs(_request: Request) -> JSONResponse:
+        if routing is None:
+            return JSONResponse(
+                {"ok": False, "error": "Routing engine not configured"}, status_code=503
+            )
+        data = await routing.desktop_bridge.get_mypai_procs()
+        if data is None:
+            return JSONResponse(
+                {"ok": False, "error": "mypai-desktop-bridge unavailable"}, status_code=503
+            )
+        return JSONResponse(data)
+
     async def notify(request: Request) -> JSONResponse:
         try:
             body = NotifyRequest.model_validate(await request.json())
@@ -560,6 +584,8 @@ def create_http_app(
             idempotency_key=idem,
             metadata=body.metadata,
         )
+        if chat.is_busy:
+            chat.note_outbound_reply(f"[Question] {body.question}", source=body.source)
         code = 202 if res.get("status") in ("parked", "pending") else 200
         return JSONResponse(res, status_code=code)
 
@@ -824,6 +850,8 @@ def create_http_app(
         Route("/ui", ui_page, methods=["GET"]),
         Route("/ui/overview", ui_overview, methods=["GET"]),
         Route("/v1/overview", api_overview, methods=["GET"]),
+        Route("/v1/mypai", api_mypai_units, methods=["GET"]),
+        Route("/v1/proc", api_mypai_procs, methods=["GET"]),
         Route("/v1/notify", notify, methods=["POST"]),
         Route("/v1/reactions", send_reaction, methods=["POST"]),
         Route("/v1/approvals", create_approval, methods=["POST"]),

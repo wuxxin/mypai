@@ -46,7 +46,7 @@ async def test_principal_mcp_tools_contract() -> None:
         "principal_react",
         "principal_ask_approval",
         "principal_list_approvals",
-        "principal_ask_poll",
+        "principal_ask_question",
         "principal_start_conversation",
         "principal_gateway_health",
     }
@@ -154,9 +154,16 @@ def test_principal_cli_stdin_file_and_source_env(
     assert captured[-1][1]["summary"] == "Approve `deploy.sh`"
     assert captured[-1][1]["source"] == "principal-chat"
 
-    # 4. principal-poll: '-' stdin sentinel for question
-    poll_mod = _load_cli("principal-poll")
+    # 4. principal-ask: '-' stdin sentinel for question (choices + free-text)
+    ask_mod = _load_cli("principal-ask")
     monkeypatch.setattr("sys.stdin", io.StringIO("Pick `mode`?"))
-    assert poll_mod.main(["-q", "-", "-o", "A", "-o", "B", "--mode", "async"]) == 0
+    assert ask_mod.main(["-q", "-", "-o", "A", "-o", "B", "--mode", "async"]) == 0
+    assert captured[-1][0].endswith("/v1/asks")
     assert captured[-1][1]["question"] == "Pick `mode`?"
+    assert captured[-1][1]["options"] == ["A", "B"]
     assert captured[-1][1]["source"] == "principal-chat"
+
+    # Free-text principal-ask (no --option required)
+    assert ask_mod.main(["-q", "What note?", "--mode", "async"]) == 0
+    assert captured[-1][1]["options"] == []
+    assert captured[-1][1]["free_text"] is True

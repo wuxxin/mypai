@@ -61,7 +61,7 @@ flowchart LR
 
 Least-privilege socket mounting keeps helper sockets strictly scoped to the consumers that need them (`helpers:` opt-in):
 
-- **`desktop-bridge.sock` (`$XDG_RUNTIME_DIR/mypai/desktop-bridge/desktop-bridge.sock`):** Exposed by `mypai-desktop-bridge` (which has zero keyring or `org.freedesktop.secrets` access) inside a dedicated `RuntimeDirectory=mypai/desktop-bridge` directory (`expose_sockets` mounts `$XDG_RUNTIME_DIR/mypai/desktop-bridge` rather than the socket file directly, avoiding file-level `BindPaths` startup/restart races) and mounted **only** into `mypai-gateway`.
+- **`desktop-bridge.sock` (`$XDG_RUNTIME_DIR/mypai/desktop-bridge/desktop-bridge.sock`):** Exposed by `mypai-desktop-bridge` (which has zero keyring or `org.freedesktop.secrets` access) inside a dedicated `RuntimeDirectory=mypai/desktop-bridge` directory (`expose_sockets` mounts `$XDG_RUNTIME_DIR/mypai/desktop-bridge` rather than the socket file directly, avoiding file-level `BindPaths` startup/restart races) and mounted **only** into `mypai-gateway`. In addition to GNOME presence and `Urgency.CRITICAL` / GTK4 interactive UI, it serves `GET /v1/mypai` (`mypai.target` units, timers, and slices) and `GET /v1/proc` (`mypai.slice` cgroup process tree), proxied at `:22085/v1/mypai` and `:22085/v1/proc` and rendered in the `🏠 MyPAI Control Plane (:22085)` Web UI.
 - **`dbus-secrets.sock` (`$XDG_RUNTIME_DIR/mypai/dbus-secrets/dbus-secrets.sock`):** Exposed by `mypai-dbus-secrets-proxy` inside `RuntimeDirectory=mypai/dbus-secrets` (`expose_sockets` mounts `$XDG_RUNTIME_DIR/mypai/dbus-secrets`) using upstream `xdg-dbus-proxy` strictly filtered to `org.freedesktop.Secret.*` (and `org.freedesktop.DBus.{Properties,Introspectable}.*` on `org.freedesktop.secrets`, blocking `org.gnome.keyring.*` and all other session bus services), and mounted **only** into `mypai-dagu` and `profiles.headless-agy`. [`workflows/dagu/config.yaml`](../workflows/dagu/config.yaml) includes `DBUS_SESSION_BUS_ADDRESS` and `XDG_RUNTIME_DIR` in `env_passthrough` so Dagu steps executing `ephemeral-agy` inherit the `mypai-dbus-secrets-proxy` socket address.
 
 ---
@@ -75,7 +75,7 @@ All local services use unprivileged ports in **`20000`–`29000`** (below Linux'
 | Port | Service | Status | Role |
 | ---: | :--- | :--- | :--- |
 | [`31337`](http://localhost:31337) | Pulse (`bun`, `mypai-pulse.service`, `mypai-core.slice`) | Active | Strictly hooks/observability HTTP server (`observability.ts`, VoiceServer, telemetry; job clocks retired to Dagu) |
-| [`22085`](http://localhost:22085/health) | `mypai-principal-gateway` (`mypai-gateway.service`, `mypai-io.slice`) | Active | Deterministic Signal I/O, desktop bridge client, Track 2 presence/delegated routing, `PARKED` queue, read-only `/ui`, generic named sessions (`0 MiB` when `idle`) |
+| [`22085`](http://localhost:22085/health) | `mypai-principal-gateway` (`mypai-gateway.service`, `mypai-io.slice`) | Active | Deterministic Principal I/O (GNOME Desktop + Signal), desktop bridge client (`/v1/mypai`, `/v1/proc`), Track 2 presence/delegated routing, `PARKED` queue, read-only `🏠 MyPAI Control Plane (:22085)` (`/ui`), generic named sessions (`0 MiB` when `idle`) |
 | [`22080`](http://localhost:22080) | `Dagu` v2.28.1 (`mypai-dagu.service`, `mypai-workflows.slice`) | Active | Workflow engine, Web UI, LifeOS & user scheduler (`local`/`cloud` queues), built-in `/mcp` |
 | `5432` | PostgreSQL 18 (`pgvector` + `pgroonga`) | Active | `mypai_gateway` state, approvals, dedup, hybrid RRF chat recall (TCP wire protocol) |
 
@@ -146,6 +146,18 @@ Scheduled LifeOS clocks and maintenance pipelines now run in **Dagu (`:22080`)**
 | `lifeos-memory-consolidation` | `0 3 * * *` | `TOOLS/SessionHarvester.ts --recent 20` → `TOOLS/LearningPatternSynthesis.ts --week` |
 | `lifeos-state-log-pruning` | `30 3 * * *` | [`bin/lifeos-state-prune`](../bin/lifeos-state-prune) `--json` (atomic cap for `STATE/workflows` & `OBSERVABILITY/*.jsonl`) |
 | `lifeos-proposal-gc` | `45 3 * * *` | `bun run "$LIFEOS_DIR/TOOLS/ProposalGC.ts" --auto` |
+
+### Reusable Dagu Workflow Helpers (`bin/dagu-*`)
+
+Installed into `~/.local/bin/` by [`mypai.yml`](../mypai.yml) to keep DAG YAMLs concise and free of repeated `jq -Rrs` or `dagu://` callback boilerplate:
+
+| Helper | Wraps | Behavior |
+| :--- | :--- | :--- |
+| [`bin/dagu-omp`](../bin/dagu-omp) | `ephemeral-omp -p --mode=json` | Extracts final assistant text via `jq` (`--cwd`, `--fallback`, `--trace`, `--omp-arg`) |
+| [`bin/dagu-lifeos`](../bin/dagu-lifeos) | `ephemeral-lifeos` (via `dagu-omp`) | Runs silent `ephemeral-lifeos` in JSON mode and emits the final assistant text |
+| [`bin/dagu-agy`](../bin/dagu-agy) | `ephemeral-agy --output-format stream-json` | Extracts final response text (`--timeout`, `--dangerously-skip-permissions`, `--fallback`, `--trace`, `--agy-arg`) |
+| [`bin/dagu-approval`](../bin/dagu-approval) | `principal-approval --mode async` | Auto-populates `--source dagu:${DAG_NAME}`, `--idempotency-key`, and `--callback-url dagu://${DAG_NAME}/${DAG_RUN_ID}/${step}` (`--step`, `--risk`, `--ttl`) |
+| [`bin/dagu-notify`](../bin/dagu-notify) | `principal-notify` | Auto-populates `--source dagu:${DAG_NAME}`, `--idempotency-key`, and `--field Run=${DAG_RUN_ID}` when `--title` is set (`--step`) |
 
 ---
 
