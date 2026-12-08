@@ -164,7 +164,6 @@ services:
     secrets:
       GH_TOKEN: null
       HF_TOKEN: null
-      DAGU_AUTH_BASIC_PASSWORD: null
       SIGNAL_OWNER_UUID: "kpxc://mypai/mypai@principal-signal-owner.localhost"
       SIGNAL_REST_TOKEN: "kpxc://mypai/mypai@signal-rest-api.localhost"
     unit:

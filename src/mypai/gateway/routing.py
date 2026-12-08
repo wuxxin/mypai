@@ -233,6 +233,43 @@ class PrincipalRoutingEngine:
         elif isinstance(item.get("desktop_notification_id"), int):
             await self._desktop.close_notification(int(item["desktop_notification_id"]))
 
+        # Deliver unparked ask answers asynchronously to their originating session
+        raw_meta = item.get("metadata")
+        meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
+        if (
+            item.get("status") == "answered"
+            and meta.get("was_parked") is True
+            and self._sessions is not None
+        ):
+            target_session = str(meta.get("session") or "").strip()
+            if target_session and self._sessions.get(target_session) is not None:
+                ans = item.get("answer")
+                sel = item.get("selected_options") or []
+                desktop_ans = meta.get("desktop_answers")
+                if isinstance(desktop_ans, dict) and desktop_ans:
+                    ans_text = json.dumps(desktop_ans, ensure_ascii=False)
+                elif ans:
+                    ans_text = str(ans)
+                else:
+                    ans_text = ", ".join(str(x) for x in sel)
+                msg = (
+                    f'[Unparked ask answer for {req_id}: "{item.get("question", "")}"] '
+                    f"Principal answered: {ans_text}"
+                )
+                try:
+                    await self._sessions.send_session(
+                        target_session,
+                        message=msg,
+                        mode="follow_up",
+                        wait_reply=False,
+                    )
+                except Exception:
+                    log.debug(
+                        "Could not deliver unparked ask follow_up to %s",
+                        target_session,
+                        exc_info=True,
+                    )
+
     async def handle_desktop_dismissed(
         self, *, request_id: str, kind: str = "approval"
     ) -> dict[str, Any]:
@@ -816,6 +853,7 @@ class PrincipalRoutingEngine:
         target = self._presence.resolve_interactive_target(high_risk=False)
         if target == "parked":
             ask_id = f"AK-{secrets.token_hex(4).upper()}"
+            meta["was_parked"] = True
             if self._db is not None:
                 row = await self._db.pool.fetchrow(
                     """
@@ -1155,24 +1193,62 @@ class PrincipalRoutingEngine:
 
         for pl in resumed_polls:
             opts = list(pl.get("options") or [])
-            if len(opts) >= 2 and self._polls is not None:
-                sent = await self._channel.send_poll(
-                    str(pl["question"]),
-                    opts,
-                    allow_multiple=bool(pl.get("allow_multiple")),
+            raw_pl_meta = pl.get("metadata")
+            pl_meta: dict[str, Any] = raw_pl_meta if isinstance(raw_pl_meta, dict) else {}
+            if target in ("desktop", "cc_both"):
+                actions: list[tuple[str, str]] = []
+                if 2 <= len(opts) <= 3 and not pl.get("allow_multiple"):
+                    for idx, opt in enumerate(opts):
+                        actions.append((f"pick:{pl['id']}:{idx}", str(opt)[:32]))
+                actions.append((f"answer:{pl['id']}", "Answer on Desktop"))
+                dialog_spec: dict[str, Any] = {
+                    "kind": "ask",
+                    "request_id": str(pl["id"]),
+                    "title": str(pl["question"])[:120],
+                    "question": str(pl["question"]),
+                    "source": str(pl.get("source") or "ask"),
+                    "options": opts,
+                    "allow_multiple": bool(pl.get("allow_multiple")),
+                    "free_text": not opts,
+                    "default_option": pl.get("default_option"),
+                }
+                if isinstance(pl_meta.get("questions"), list):
+                    dialog_spec["questions"] = pl_meta["questions"]
+                nid = await self._desktop.send_notification(
+                    title=f"{pl['id']} — {pl.get('source', 'ask')}",
+                    body=str(pl["question"])[:600],
+                    critical=True,
+                    actions=actions,
+                    request_id=str(pl["id"]),
+                    kind="ask",
+                    options=opts,
+                    dialog=dialog_spec,
                 )
-                if sent.sent_ts is not None and self._db is not None:
+                if nid is not None and self._db is not None:
                     await self._db.pool.execute(
-                        "UPDATE principal_polls SET sent_ts = $2, channel = $3 WHERE id = $1",
+                        "UPDATE principal_polls SET desktop_notification_id = $2 WHERE id = $1",
                         pl["id"],
-                        sent.sent_ts,
-                        sent.channel,
+                        nid,
                     )
-            else:
-                await self._channel.send_message(
-                    f"❓ **{pl['id']}** ({pl.get('source', 'ask')})\n\n{pl['question']}",
-                    text_mode="styled",
-                )
+            if target in ("signal", "cc_both") or trigger == "signal:/unpark":
+                if len(opts) >= 2 and self._polls is not None:
+                    sent = await self._channel.send_poll(
+                        str(pl["question"]),
+                        opts,
+                        allow_multiple=bool(pl.get("allow_multiple")),
+                    )
+                    if sent.sent_ts is not None and self._db is not None:
+                        await self._db.pool.execute(
+                            "UPDATE principal_polls SET sent_ts = $2, channel = $3 WHERE id = $1",
+                            pl["id"],
+                            sent.sent_ts,
+                            sent.channel,
+                        )
+                else:
+                    await self._channel.send_message(
+                        f"❓ **{pl['id']}** ({pl.get('source', 'ask')})\n\n{pl['question']}",
+                        text_mode="styled",
+                    )
 
         if total_parked > 0 or total_deferred > 0:
             await self._log_event(

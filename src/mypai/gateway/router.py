@@ -229,33 +229,16 @@ class InboundRouter:
                     option_indexes=event.poll_option_indexes,
                 )
                 if voted is not None:
-                    selected = voted.get("selected_options") or []
-                    await self._log_system_event(
-                        f"Principal voted on poll {voted['id']} ({voted['question']}): {selected}"
+                    await self._handle_poll_resolved_ux(
+                        voted,
+                        channel=event.channel,
+                        envelope_ts=event.envelope_ts,
                     )
-                    source = str(voted.get("source") or "")
-                    chat_name = str(self._chat.status().get("name") or "principal-chat")
-                    is_chat_poll = source == chat_name or source.startswith(
-                        (f"{chat_name}:", f"{chat_name} ", f"{chat_name}-")
-                    )
-                    if (
-                        is_chat_poll
-                        and voted.get("status") == "answered"
-                        and voted.get("mode") == "async"
-                    ):
-                        choice_str = ", ".join(str(x) for x in selected)
-                        vote_msg = (
-                            f'[Poll vote on {voted["id"]}: "{voted["question"]}"] '
-                            f"Principal selected: {choice_str}"
-                        )
-                        if self._chat.is_active and self._chat.is_busy:
-                            if await self._chat.follow_up(vote_msg):
-                                return
-                        await self._route_chat_text(
-                            event.channel,
-                            vote_msg,
-                            envelope_ts=event.envelope_ts,
-                        )
+            return
+
+        # Priority 1c: Syncthing inbox file drops (debounced local files, no Signal reactions)
+        if event.channel == "syncthing" and event.event_kind == "file":
+            await self._handle_syncthing_files(event)
             return
 
         # Priority 5: Voice note (audio/*) -> Whisper -> re-enter router
@@ -366,6 +349,19 @@ class InboundRouter:
 
         pending_ap = await self._approvals.get_pending_by_sent_ts(event.reaction_target_ts)
         if pending_ap is None:
+            if self._polls is not None and hasattr(self._polls, "finalize_poll_by_sent_ts"):
+                action = "finalize" if decision == "approved" else "cancel"
+                finalized = await self._polls.finalize_poll_by_sent_ts(
+                    event.reaction_target_ts,
+                    action=action,
+                    resolved_by="signal:reaction",
+                )
+                if finalized is not None:
+                    await self._handle_poll_resolved_ux(
+                        finalized,
+                        channel=event.channel,
+                        envelope_ts=event.envelope_ts,
+                    )
             return
 
         resolved = await self._approvals.resolve_approval(
@@ -383,6 +379,106 @@ class InboundRouter:
             await self._log_system_event(
                 f"Principal reacted {emoji} -> {decision} on {resolved['id']} ({resolved['title']})"
             )
+
+    async def _handle_poll_resolved_ux(
+        self,
+        poll: dict[str, Any],
+        *,
+        channel: str,
+        envelope_ts: int | None = None,
+    ) -> None:
+        """Apply split poll outcome UX: silent/follow-up for principal-chat vs compact 🟢 bubble for external polls."""
+        selected = poll.get("selected_options") or []
+        status = str(poll.get("status") or "pending")
+        await self._log_system_event(
+            f"Principal resolved poll {poll['id']} ({poll['question']}): status={status}, selected={selected}"
+        )
+        if status not in ("answered", "cancelled"):
+            return
+
+        source = str(poll.get("source") or "")
+        chat_name = str(self._chat.status().get("name") or "principal-chat")
+        is_chat_poll = source == chat_name or source.startswith(
+            (f"{chat_name}:", f"{chat_name} ", f"{chat_name}-")
+        )
+        raw_meta = poll.get("metadata")
+        meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
+        poll_mode = str(meta.get("mode") or poll.get("mode") or "")
+
+        if is_chat_poll:
+            if status == "answered" and poll_mode == "async":
+                choice_str = ", ".join(str(x) for x in selected)
+                vote_msg = (
+                    f'[Poll vote on {poll["id"]}: "{poll["question"]}"] '
+                    f"Principal selected: {choice_str}"
+                )
+                if self._chat.is_active and self._chat.is_busy:
+                    if await self._chat.follow_up(vote_msg):
+                        return
+                await self._route_chat_text(
+                    channel,
+                    vote_msg,
+                    envelope_ts=envelope_ts,
+                )
+            return
+
+        # External / Dagu / wait poll: emit compact confirmation bubble after poll cleanup
+        if status == "cancelled":
+            msg = f"⚪ **Poll cancelled** · `{poll['id']}` — {poll['question']}"
+        else:
+            choices = ", ".join(str(x) for x in selected) or "(none)"
+            msg = f"🟢 **Poll answered** · `{poll['id']}` → {choices}"
+        await self._channel.send_message(msg, text_mode="styled")
+
+    async def _handle_syncthing_files(self, event: InboundEvent) -> None:
+        """Stage Syncthing drop-folder files into MediaPipeline without Signal-only reactions."""
+        voice_atts = [a for a in event.attachments if _is_voice_attachment(a)]
+        other_atts = [a for a in event.attachments if not _is_voice_attachment(a)]
+
+        if voice_atts:
+            await self._handle_voice_note(event, voice_atts[0])
+            if not other_atts:
+                return
+
+        staged_list: list[StagedAttachment] = []
+        for att in other_atts:
+            try:
+                staged = await self._media.stage_attachment(
+                    self._channel,
+                    att,
+                    envelope_ts=event.envelope_ts,
+                    persist_pending=True,
+                )
+                staged_list.append(staged)
+            except Exception as exc:
+                log.warning("Syncthing attachment %s rejected: %s", att.filename, exc)
+
+        if not staged_list:
+            return
+
+        names = ", ".join(a.file_path.name for a in staged_list)
+        await self._log_system_event(
+            f"[syncthing] Staged {len(staged_list)} file(s) from ~/device/inbox: {names}"
+        )
+
+        if self._chat.is_active and self._chat.is_busy:
+            if await self._chat.steer("", attachments=staged_list):
+                return
+
+        notice = (
+            f"📁 **Syncthing drop staged** · {names}\n"
+            "Reply with instructions, or they will attach automatically to your next message."
+        )
+        if self._routing is not None:
+            await self._routing.route_notification(
+                rendered_text=notice,
+                title=f"Syncthing drop ({len(staged_list)} file{'s' if len(staged_list) != 1 else ''})",
+                source="syncthing",
+                mode="markdown",
+                text_mode="styled",
+            )
+        else:
+            await self._channel.send_message(notice, text_mode="styled")
 
     async def _handle_slash_command(
         self,
@@ -581,12 +677,22 @@ class InboundRouter:
             arg = arg1.strip().lower()
             if not arg or arg == "status":
                 snap = self._presence.snapshot()
-                state_lbl = "ON" if snap["manual_dnd"] else "OFF"
-                until_s = (
-                    f" until `{snap['manual_dnd_until']}`" if snap.get("manual_dnd_until") else ""
-                )
+                parts_lbl: list[str] = []
+                if snap.get("manual_dnd"):
+                    until_s = (
+                        f" until `{snap['manual_dnd_until']}`"
+                        if snap.get("manual_dnd_until")
+                        else ""
+                    )
+                    parts_lbl.append(f"manual ON{until_s}")
+                if snap.get("burst_dnd"):
+                    b_until = (
+                        f" until `{snap['burst_dnd_until']}`" if snap.get("burst_dnd_until") else ""
+                    )
+                    parts_lbl.append(f"burst auto-DND ON{b_until}")
+                state_lbl = ", ".join(parts_lbl) if parts_lbl else "`OFF`"
                 await self._channel.send_message(
-                    f"🌙 **DND** · `{state_lbl}`{until_s} · route → `{snap['interactive_target']}`",
+                    f"🌙 **DND** · {state_lbl} · route → `{snap['interactive_target']}`",
                     text_mode="styled",
                 )
                 return
@@ -751,7 +857,8 @@ class InboundRouter:
         event: InboundEvent,
         voice_att: InboundAttachment,
     ) -> None:
-        await self._channel.send_reaction("🎙️", event.envelope_ts)
+        if event.channel == "signal":
+            await self._channel.send_reaction("🎙️", event.envelope_ts)
         result = await self._media.transcribe_voice_note(
             self._channel,
             voice_att,

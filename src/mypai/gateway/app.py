@@ -15,6 +15,7 @@ from mypai.gateway.api import create_http_app
 from mypai.gateway.approvals import ApprovalService
 from mypai.gateway.channels.base import InboundEvent
 from mypai.gateway.channels.signal import SignalChannel
+from mypai.gateway.channels.syncthing import SyncthingInboxWatcher
 from mypai.gateway.config import (
     GatewayConfig,
     NamedSessionConfig,
@@ -60,6 +61,27 @@ def build_app(
             await router_holder[0].handle_event(event)
 
     channel = SignalChannel(cfg, db, _dispatch_event)
+
+    async def _on_signal_outbound() -> None:
+        triggered = presence.record_signal_outbound()
+        if triggered:
+            bcfg = cfg.presence.mobile_burst_dnd
+            try:
+                await db.insert_gateway_event(
+                    event_kind="burst_dnd",
+                    source="presence",
+                    channel="signal",
+                    summary=(
+                        f"[presence] Signal burst auto-DND engaged for {bcfg.dnd_minutes}m "
+                        f"(>{bcfg.max_messages} msgs in {bcfg.window_minutes}m)"
+                    ),
+                    payload=presence.snapshot(),
+                    ttl_seconds=cfg.gateway_event_ttl_seconds,
+                )
+            except Exception:
+                log.debug("Could not log burst_dnd gateway event", exc_info=True)
+
+    channel.set_on_outbound_sent(_on_signal_outbound)
     session_mgr = NamedSessionManager(cfg, db, channel, session_specs)
     chat = session_mgr.primary_chat
     approvals = ApprovalService(cfg, db, channel, workflows=workflows)
@@ -76,6 +98,43 @@ def build_app(
     setter = getattr(chat, "set_deferred_consumer", None)
     if callable(setter):
         setter(routing.consume_deferred_digest)
+    routing_setter = getattr(chat, "set_routing_engine", None)
+    if callable(routing_setter):
+        routing_setter(routing)
+
+    async def _handle_syncthing_storm(paths: list[Path]) -> None:
+        sample = ", ".join(p.name for p in paths[:5])
+        suffix = f" (+{len(paths) - 5} more)" if len(paths) > 5 else ""
+        notice = (
+            f"📁 **Syncthing inbox burst** · {len(paths)} files synced in `{cfg.syncthing.inbox_dir}` "
+            f"({sample}{suffix}).\n"
+            "Skipped auto-ingest to avoid flooding chat — ask me if you want them processed."
+        )
+        await routing.route_notification(
+            rendered_text=notice,
+            title=f"Syncthing inbox burst ({len(paths)} files)",
+            source="syncthing",
+            mode="markdown",
+            text_mode="styled",
+        )
+        try:
+            await db.insert_gateway_event(
+                event_kind="syncthing_storm",
+                source="syncthing",
+                channel="syncthing",
+                summary=f"[syncthing] Burst of {len(paths)} files suppressed ({sample}{suffix})",
+                payload={"count": len(paths), "sample": [p.name for p in paths[:10]]},
+                ttl_seconds=cfg.gateway_event_ttl_seconds,
+            )
+        except Exception:
+            log.debug("Could not log syncthing_storm event", exc_info=True)
+
+    syncthing_watcher = SyncthingInboxWatcher(
+        cfg,
+        db,
+        _dispatch_event,
+        on_storm=_handle_syncthing_storm,
+    )
 
     router = InboundRouter(
         cfg,
@@ -107,6 +166,7 @@ def build_app(
         except Exception:
             log.debug("Initial gateway event pruning skipped", exc_info=True)
         await channel.start()
+        await syncthing_watcher.start()
         await approvals.start()
         await polls.start()
         await session_mgr.start()
@@ -115,6 +175,7 @@ def build_app(
         finally:
             log.info("Stopping mypai-principal-gateway")
             for name, fn in (
+                ("syncthing", syncthing_watcher.stop),
                 ("router", router.stop),
                 ("presence", presence.stop),
                 ("sessions", session_mgr.stop),

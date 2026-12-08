@@ -96,6 +96,26 @@ class SilentHoursConfig(BaseModel):
         return text
 
 
+class MobileBurstDndConfig(BaseModel):
+    """Auto-engage Signal DND for z minutes if > x outbound Signal messages occur in y minutes.
+
+    Explicitly disabled unless all three knobs (`max_messages`, `window_minutes`, `dnd_minutes`)
+    are set (no implicit magic defaults).
+    """
+
+    max_messages: int | None = Field(default=None, ge=1, le=1000)
+    window_minutes: float | None = Field(default=None, gt=0.0, le=1440.0)
+    dnd_minutes: float | None = Field(default=None, gt=0.0, le=1440.0)
+
+    @property
+    def active(self) -> bool:
+        return (
+            self.max_messages is not None
+            and self.window_minutes is not None
+            and self.dnd_minutes is not None
+        )
+
+
 class PresenceConfig(BaseModel):
     """Presence resolution thresholds and desktop bridge settings."""
 
@@ -103,6 +123,7 @@ class PresenceConfig(BaseModel):
     desktop_return_debounce_seconds: float = Field(default=5.0, ge=0.0, le=300.0)
     desktop_bridge_socket: Path = Field(default_factory=_default_desktop_bridge_socket)
     mobile_silent_hours: SilentHoursConfig = Field(default_factory=SilentHoursConfig)
+    mobile_burst_dnd: MobileBurstDndConfig = Field(default_factory=MobileBurstDndConfig)
     high_risk_bypass_silent_hours: bool = True
 
     @field_validator("desktop_bridge_socket", mode="before")
@@ -125,7 +146,7 @@ class RoutingConfig(BaseModel):
 class SignalSectionConfig(BaseModel):
     """Signal transport and UX knobs from gateway.yml."""
 
-    poll_cleanup: Literal["terminate", "remote_delete"] = "terminate"
+    poll_cleanup: Literal["terminate", "remote_delete", "none"] = "remote_delete"
 
 
 class SyncthingConfig(BaseModel):

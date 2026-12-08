@@ -1,0 +1,187 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Thin host wrapper for Signal services managed by signal.yml (sandbox-ctl v2).
+# Delegates lifecycle to systemd --user and CLI commands to `sandbox-ctl run signal`.
+
+CLI_UNIT="mypai-signal-cli.service"
+REST_UNIT="mypai-signal-rest-api.service"
+RPC_URL="http://127.0.0.1:20888/api/v1/rpc"
+REST_URL="http://127.0.0.1:20889"
+GATEWAY_URL="http://127.0.0.1:22085"
+SOCKET_PATH="${HOME}/.local/sandbox/signal-cli/signal.sock"
+REST_TOKEN_URI="kpxc://mypai/mypai@signal-rest-api.localhost"
+
+usage() {
+    cat <<'EOF'
+Usage: signal-ctl <command> [args...]
+
+Commands:
+  test                 Check REST health/auth, JSON-RPC accounts, UNIX socket, and gateway SSE
+  status               Show systemd --user status for Signal services
+  start | stop | restart
+                       Control mypai-signal-cli and mypai-signal-rest-api units
+  logs [journalctl...] Follow logs for both Signal units
+  accounts             List registered/linked Signal accounts
+  link [device-name]   Stop daemon, link via QR/URI inside `signal` sandbox, restart daemon
+  exec <args...>       Run `signal-cli <args...>` inside the `signal` sandbox
+  help                 Show this help
+EOF
+}
+
+cmd_test() {
+    local rc=0
+    echo "=== Signal Service Test ==="
+
+    printf "REST health (%s/v1/health)... " "${REST_URL}"
+    local health_code
+    health_code="$(curl -sS -o /dev/null -w "%{http_code}" "${REST_URL}/v1/health" 2>/dev/null || echo "000")"
+    if [ "${health_code}" = "204" ] || [ "${health_code}" = "200" ]; then
+        echo "OK (HTTP ${health_code})"
+    else
+        echo "FAIL (HTTP ${health_code})"
+        rc=1
+    fi
+
+    printf "REST auth enforcement (%s/v1/accounts w/o token)... " "${REST_URL}"
+    local unauth_code
+    unauth_code="$(curl -sS -o /dev/null -w "%{http_code}" "${REST_URL}/v1/accounts" 2>/dev/null || echo "000")"
+    if [ "${unauth_code}" = "401" ]; then
+        echo "OK (HTTP 401)"
+    else
+        echo "WARN (HTTP ${unauth_code}, expected 401)"
+    fi
+
+    printf "UNIX socket (%s)... " "${SOCKET_PATH}"
+    if [ -S "${SOCKET_PATH}" ]; then
+        echo "OK"
+    else
+        echo "MISSING"
+        rc=1
+    fi
+
+    printf "JSON-RPC (%s)... " "${RPC_URL}"
+    local rpc_out
+    rpc_out="$(curl -sS -X POST -H "Content-Type: application/json" \
+        -d '{"jsonrpc":"2.0","id":1,"method":"listAccounts"}' "${RPC_URL}" 2>/dev/null || true)"
+    if echo "${rpc_out}" | grep -q '"result"'; then
+        echo "OK"
+        echo "Accounts: ${rpc_out}"
+    else
+        echo "FAIL (${rpc_out:-no response})"
+        rc=1
+    fi
+
+    if command -v sandbox-ctl >/dev/null 2>&1; then
+        local token
+        token="$(sandbox-ctl secret get "${REST_TOKEN_URI}" 2>/dev/null || true)"
+        if [ -n "${token}" ]; then
+            printf "REST authenticated (/v1/accounts)... "
+            local rest_accts
+            rest_accts="$(curl -sS -H "Authorization: Bearer ${token}" "${REST_URL}/v1/accounts" 2>/dev/null || true)"
+            if echo "${rest_accts}" | grep -q '"number"\|+'; then
+                echo "OK (${rest_accts})"
+            else
+                echo "FAIL (${rest_accts:-no response})"
+                rc=1
+            fi
+        fi
+    fi
+
+    printf "Gateway health (%s/health)... " "${GATEWAY_URL}"
+    local gw_out
+    gw_out="$(curl -sS "${GATEWAY_URL}/health" 2>/dev/null || true)"
+    if echo "${gw_out}" | grep -q '"sse_connected":true'; then
+        echo "OK (${gw_out})"
+    else
+        echo "WARN (${gw_out:-unreachable})"
+    fi
+
+    return "${rc}"
+}
+
+cmd_accounts() {
+    local rpc_out
+    rpc_out="$(curl -sS -X POST -H "Content-Type: application/json" \
+        -d '{"jsonrpc":"2.0","id":1,"method":"listAccounts"}' "${RPC_URL}" 2>/dev/null || true)"
+    if echo "${rpc_out}" | grep -q '"result"'; then
+        echo "${rpc_out}"
+        return 0
+    fi
+    exec sandbox-ctl run signal signal-cli listAccounts
+}
+
+cmd_link() {
+    local device_name="${1:-mypai}"
+    local was_active=false
+    if systemctl --user is-active --quiet "${CLI_UNIT}" || systemctl --user is-active --quiet "${REST_UNIT}"; then
+        was_active=true
+        echo "Stopping ${CLI_UNIT} and ${REST_UNIT} to release signal-cli SQLite lock..."
+        systemctl --user stop "${REST_UNIT}" "${CLI_UNIT}"
+    fi
+
+    restart_after() {
+        if [ "${was_active}" = true ]; then
+            echo "Restarting ${CLI_UNIT} and ${REST_UNIT}..."
+            systemctl --user start "${CLI_UNIT}" "${REST_UNIT}"
+        fi
+    }
+    trap restart_after EXIT
+
+    echo "Linking Signal device '${device_name}' inside 'signal' sandbox..."
+    if command -v qrencode >/dev/null 2>&1; then
+        sandbox-ctl run signal signal-cli link -n "${device_name}" | while IFS= read -r line; do
+            echo "${line}"
+            if [[ "${line}" == sgnl://* || "${line}" == tsdevice:* ]]; then
+                echo "${line}" | qrencode -t ansiutf8 >&2
+            fi
+        done
+    else
+        sandbox-ctl run signal signal-cli link -n "${device_name}"
+    fi
+}
+
+cmd="${1:-help}"
+shift || true
+
+case "${cmd}" in
+test)
+    cmd_test
+    ;;
+status)
+    exec systemctl --user status "${CLI_UNIT}" "${REST_UNIT}" "$@"
+    ;;
+start)
+    exec systemctl --user start "${CLI_UNIT}" "${REST_UNIT}"
+    ;;
+stop)
+    exec systemctl --user stop "${REST_UNIT}" "${CLI_UNIT}"
+    ;;
+restart)
+    exec systemctl --user restart "${CLI_UNIT}" "${REST_UNIT}"
+    ;;
+logs)
+    exec journalctl --user -u "${CLI_UNIT}" -u "${REST_UNIT}" -f "$@"
+    ;;
+accounts)
+    cmd_accounts
+    ;;
+link)
+    cmd_link "${1:-mypai}"
+    ;;
+exec)
+    if [ $# -eq 0 ]; then
+        echo "Usage: signal-ctl exec <signal-cli-args...>" >&2
+        exit 2
+    fi
+    exec sandbox-ctl run signal signal-cli "$@"
+    ;;
+help | -h | --help)
+    usage
+    ;;
+*)
+    echo "Unknown command: ${cmd}" >&2
+    usage >&2
+    exit 2
+    ;;
+esac

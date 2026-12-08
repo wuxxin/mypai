@@ -248,10 +248,28 @@ class SignalChannel:
         self._sender_task: asyncio.Task[None] | None = None
         self._last_send_monotonic: float = 0.0
         self._sse_connected: bool = False
+        self._last_sse_event_id: str | None = None
+        self._on_outbound_sent: Callable[[], Awaitable[None]] | None = None
+
+    def set_on_outbound_sent(self, callback: Callable[[], Awaitable[None]] | None) -> None:
+        """Register an optional async hook fired after each real outbound Signal send."""
+        self._on_outbound_sent = callback
+
+    async def _fire_outbound_hook(self) -> None:
+        if self._on_outbound_sent is None:
+            return
+        try:
+            await self._on_outbound_sent()
+        except Exception:
+            log.debug("Signal outbound hook failed", exc_info=True)
 
     @property
     def sse_connected(self) -> bool:
         return self._sse_connected
+
+    @property
+    def last_sse_event_id(self) -> str | None:
+        return self._last_sse_event_id
 
     async def start(self) -> None:
         self._stop_event.clear()
@@ -268,9 +286,18 @@ class SignalChannel:
             resp = await self._client.get(url, headers=self._rest_headers(), timeout=5.0)
             resp.raise_for_status()
             accounts = resp.json()
-            if isinstance(accounts, list) and len(accounts) == 1 and isinstance(accounts[0], str):
-                self._cfg.signal_account = accounts[0]
-                log.info("Auto-discovered Signal account from %s", url)
+            if isinstance(accounts, list) and len(accounts) == 1:
+                entry = accounts[0]
+                if isinstance(entry, str) and entry.strip():
+                    self._cfg.signal_account = entry.strip()
+                    log.info("Auto-discovered Signal account from %s", url)
+                elif (
+                    isinstance(entry, dict)
+                    and isinstance(entry.get("number"), str)
+                    and entry["number"].strip()
+                ):
+                    self._cfg.signal_account = entry["number"].strip()
+                    log.info("Auto-discovered Signal account from %s", url)
         except Exception:
             log.debug("Could not auto-discover Signal account from %s", url, exc_info=True)
         return self._cfg.signal_account
@@ -406,6 +433,7 @@ class SignalChannel:
         if isinstance(result, dict) and result.get("timestamp") is not None:
             sent_ts = int(result["timestamp"])
             self._remember_sent_ts(sent_ts)
+        await self._fire_outbound_hook()
         return OutboundResult(channel=self.name, sent_ts=sent_ts, chunks=1)
 
     async def terminate_poll(self, poll_ts: int) -> None:
@@ -432,6 +460,30 @@ class SignalChannel:
                 )
         except Exception:
             log.warning("Failed to terminate Signal poll ts=%s", poll_ts, exc_info=True)
+
+    async def remote_delete(self, target_ts: int) -> bool:
+        """Delete a previously sent Signal message/poll via REST DELETE /v1/remote-delete/{account}."""
+        account = await self._resolve_account_if_unset()
+        if not account or not self._cfg.signal_owner_uuid:
+            return False
+        url = f"{self._cfg.signal_rest_url.rstrip('/')}/v1/remote-delete/{account}"
+        body = {
+            "recipient": self._cfg.signal_owner_uuid,
+            "timestamp": int(target_ts),
+        }
+        try:
+            resp = await self._client.request(
+                "DELETE",
+                url,
+                json=body,
+                headers=self._rest_headers(),
+                timeout=15.0,
+            )
+            resp.raise_for_status()
+            return True
+        except Exception:
+            log.warning("Failed to remote-delete Signal message ts=%s", target_ts, exc_info=True)
+            return False
 
     async def download_attachment(self, attachment: InboundAttachment) -> bytes:
         if attachment.local_path and attachment.local_path.is_file():
@@ -500,6 +552,7 @@ class SignalChannel:
                 self._cfg.outbound_idempotency_ttl_seconds,
             )
 
+        await self._fire_outbound_hook()
         return OutboundResult(channel=self.name, sent_ts=last_ts, chunks=len(chunks))
 
     def _remember_sent_ts(self, ts: int) -> None:
@@ -556,18 +609,30 @@ class SignalChannel:
         backoff = self._cfg.sse_reconnect_min_seconds
         while not self._stop_event.is_set():
             try:
+                sse_headers: dict[str, str] = {}
+                if self._last_sse_event_id:
+                    sse_headers["Last-Event-ID"] = self._last_sse_event_id
                 async with aconnect_sse(
                     self._client,
                     "GET",
                     self._cfg.signal_sse_url,
+                    headers=sse_headers,
                     timeout=None,
                 ) as event_source:
                     self._sse_connected = True
                     backoff = self._cfg.sse_reconnect_min_seconds
-                    log.info("Connected to signal-cli SSE at %s", self._cfg.signal_sse_url)
+                    log.info(
+                        "Connected to signal-cli SSE at %s%s",
+                        self._cfg.signal_sse_url,
+                        f" (Last-Event-ID={self._last_sse_event_id})"
+                        if self._last_sse_event_id
+                        else "",
+                    )
                     async for sse in event_source.aiter_sse():
                         if self._stop_event.is_set():
                             break
+                        if sse.id:
+                            self._last_sse_event_id = str(sse.id)
                         if not sse.data:
                             continue
                         try:
@@ -581,6 +646,12 @@ class SignalChannel:
                             raise
                         except Exception:
                             log.warning("Error handling inbound Signal SSE event", exc_info=True)
+                self._sse_connected = False
+                if not self._stop_event.is_set():
+                    try:
+                        await asyncio.wait_for(self._stop_event.wait(), timeout=backoff)
+                    except TimeoutError:
+                        pass
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

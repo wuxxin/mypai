@@ -1,22 +1,24 @@
 # TODO & Research Backlog
 
-## Phase 5 Status (Milestone 4 Implemented)
+## Phase 5 Status (Complete — Milestones 1–5)
 
-- **Implemented in M4:**
+- **Implemented in M1–M4:**
 
-  - `sandbox-ctl` schema v2 (`schema_version: 2`, multi-service configs, layered slices/targets, `startup_delay` timer, scoped `helpers`, non-cmdline secret injection).
-  - 3-layer systemd `--user` split under `mypai.slice`/`mypai.target` (`mypai.timer` `OnActiveSec=60s` for KeePassXC unlock delay): `mypai-io` (`mypai-gateway`, `mypai-desktop-bridge`, `mypai-signal-cli`, `mypai-signal-rest-api`, `syncthing.service`), `mypai-core` (`mypai-pulse`, `mypai-dbus-secrets-proxy`), and `mypai-workflows` (`mypai-dagu`).
-  - `mypai-desktop-bridge` (`$XDG_RUNTIME_DIR/mypai/desktop-bridge.sock`, zero keyring access): GNOME Mutter IdleMonitor / ScreenSaver / DND sensing, persistent `python-dbus-fast` `Urgency.CRITICAL` notifications, opt-in GTK4/Libadwaita dialogs (`mypai.desktop.dialog`), `POST /v1/polls/{poll_id}/answer`, and `POST /v1/desktop/dismissed`.
-  - `mypai-dbus-secrets-proxy` (`$XDG_RUNTIME_DIR/mypai/dbus-secrets.sock`, upstream `xdg-dbus-proxy` strictly filtered to `org.freedesktop.Secret.*`) mounted only into `mypai-dagu` and `profiles.headless-agy`.
-  - `signal-cli-rest-api` v0.102 (`signal.yml` replacing `signal-ctl`; `syncthing.yml` replacing `syncthing-ctl`).
+  - Unified MCP binary/key naming (`local-tools-mcp`, `peers-mcp`, `principal-mcp`, `workflow-mcp`), 4-tier `PEERS_ROLE`, arbitrary-CWD `bin/lifeos`, shared `src/mypai/rpc/` engine, and LifeOS `v8.761.0` SHA-256 recanonicalization (`tools/lifeos-{diff,overlay}.ts`).
+  - `config/gateway.yml`, generic named sessions (`principal-chat`, `peer-controller`), Track 2 unified routing (`PrincipalPresenceState`, `HIGH-RISK` CC, 30s fail-safe `approver:` delegation, `PARKED` paused-TTL queue, deferred digest), read-only Control Plane Web UI (`:22085/ui`), `PrincipalIoExtension.ts` split, and 5 scheduled LifeOS Dagu DAGs.
+  - `sandbox-ctl` schema v2, 3-layer systemd `--user` split (`mypai.yml`, `signal.yml`, `syncthing.yml` + `mypai.timer` `60s`), `mypai-desktop-bridge`, `mypai-dbus-secrets-proxy`, and `signal-cli-rest-api` v0.102 (`AUTH_TOKEN` enforced).
 
-- **Remaining Phase 5:**
+- **Implemented in M5 (Sign-Off Complete — see [`docs/phase5-handoff.md`](phase5-handoff.md)):**
 
-  - `M5`: Syncthing `inotify` drop-folder watcher in `mypai-principal-gateway` and interactive `~/agent-private/lifeos` git cleanup.
+  - Syncthing `python-watchfiles` drop-folder watcher (`src/mypai/gateway/channels/syncthing.py`, `~/device/inbox`, startup `mtime_ns` watermark, 4s debounce, >5-file resync-storm cap).
+  - Signal `Last-Event-ID` SSE resume + clean-EOF backoff, `poll_cleanup: remote_delete`, multi-select `👍`/`👎` finalization, split outcome UX, v0.102 `/v1/accounts` object auto-discovery, opt-in `presence.mobile_burst_dnd`, and thin host `bin/signal-ctl` wrapper.
+  - `omp` `formDialog` (`extension_ui_request` `method="form"`) RPC bridge (`src/mypai/gateway/form_bridge.py` + `LifeOSChatController`).
+  - Live Trace Gate #2 and Cumulative Phases 0–5 Regression Gate verified green.
 
 ## Post-Phase-5 / Cleanup
 
-- Remove legacy migration code and v1 compatibility shims that have already run once Phase 5 cutover is verified (e.g., old `.env` / v1 singular `service:` fallbacks and retired unit migration helpers).
+- Remove legacy migration code and v1 compatibility shims that have already run once the live Phase 5 soak period is verified (e.g., old `.env` / v1 singular `service:` fallbacks and retired unit migration helpers).
+- Interactive `~/agent-private/lifeos` git cleanup.
 
 ## Submodules / Strata
 - Review and incorporate uncommitted `strata-engine-git-hip` updates (and `research/strata-status*`, `scripts/update-strata-status.py`) in `submodules/aur-packages` in a dedicated follow-up.

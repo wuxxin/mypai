@@ -76,6 +76,9 @@ class _MockChannel:
     async def terminate_poll(self, poll_ts: int) -> None:
         return None
 
+    async def remote_delete(self, target_ts: int) -> bool:
+        return True
+
     async def download_attachment(self, attachment: InboundAttachment) -> bytes:
         return b""
 

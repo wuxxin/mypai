@@ -13,6 +13,13 @@ presence:
     timezone: Europe/Berlin
     start: "23:00"
     end: "07:30"
+  # Optional outbound Signal flood guard: engage Signal DND for dnd_minutes (z)
+  # if > max_messages (x) outbound Signal messages are sent within window_minutes (y).
+  # Inactive unless all three values are set.
+  mobile_burst_dnd:
+    max_messages: null
+    window_minutes: null
+    dnd_minutes: null
   high_risk_bypass_silent_hours: true
 
 routing:
@@ -22,10 +29,10 @@ routing:
   parked_return_banner: true
 
 signal:
-  poll_cleanup: terminate
+  poll_cleanup: remote_delete
 
 syncthing:
-  enabled: false
+  enabled: true
   inbox_dir: ~/device/inbox
   debounce_seconds: 4.0
   storm_threshold_files: 5

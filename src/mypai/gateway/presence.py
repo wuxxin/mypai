@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections import deque
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
@@ -44,21 +45,27 @@ class PrincipalPresenceState:
         self.desktop_dnd: bool = False
         self.manual_dnd: bool = False
         self.manual_dnd_until: datetime | None = None
+        self.burst_dnd: bool = False
+        self.burst_dnd_until: datetime | None = None
+        self._signal_outbound_ts: deque[datetime] = deque()
 
         self._desktop_was_available: bool = False
         self._return_task: asyncio.Task[None] | None = None
+        self._burst_expiry_task: asyncio.Task[None] | None = None
 
     def set_return_callback(self, callback: PresenceReturnCallback | None) -> None:
         self._on_presence_return = callback
 
     async def stop(self) -> None:
-        if self._return_task is not None and not self._return_task.done():
-            self._return_task.cancel()
-            try:
-                await self._return_task
-            except asyncio.CancelledError:
-                pass
+        for task in (self._return_task, self._burst_expiry_task):
+            if task is not None and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
         self._return_task = None
+        self._burst_expiry_task = None
 
     def _now(self, now: datetime | None) -> datetime:
         if now is None:
@@ -69,6 +76,9 @@ class PrincipalPresenceState:
         if self.manual_dnd and self.manual_dnd_until is not None and now >= self.manual_dnd_until:
             self.manual_dnd = False
             self.manual_dnd_until = None
+        if self.burst_dnd and self.burst_dnd_until is not None and now >= self.burst_dnd_until:
+            self.burst_dnd = False
+            self.burst_dnd_until = None
 
     def is_in_silent_hours(self, now: datetime | None = None) -> bool:
         sh = self._cfg.mobile_silent_hours
@@ -88,7 +98,7 @@ class PrincipalPresenceState:
     def is_mobile_silent(self, now: datetime | None = None) -> bool:
         cur = self._now(now)
         self._clear_expired_manual_dnd(cur)
-        return self.manual_dnd or self.is_in_silent_hours(cur)
+        return self.manual_dnd or self.burst_dnd or self.is_in_silent_hours(cur)
 
     def is_desktop_available(self, now: datetime | None = None) -> bool:
         cur = self._now(now)
@@ -116,6 +126,69 @@ class PrincipalPresenceState:
     def record_mobile_input(self, now: datetime | None = None) -> None:
         self.last_mobile_input_at = self._now(now)
 
+    def record_signal_outbound(self, now: datetime | None = None) -> bool:
+        """Record an outbound Signal send; engage z-min burst DND if > x messages occur in y min.
+
+        Returns True on the transition that engages (or extends) burst DND.
+        """
+        cfg = self._cfg.mobile_burst_dnd
+        if not cfg.active:
+            return False
+        assert cfg.max_messages is not None
+        assert cfg.window_minutes is not None
+        assert cfg.dnd_minutes is not None
+
+        cur = self._now(now)
+        self._clear_expired_manual_dnd(cur)
+        cutoff = cur - timedelta(minutes=cfg.window_minutes)
+        while self._signal_outbound_ts and self._signal_outbound_ts[0] < cutoff:
+            self._signal_outbound_ts.popleft()
+        self._signal_outbound_ts.append(cur)
+
+        if len(self._signal_outbound_ts) > cfg.max_messages:
+            self._signal_outbound_ts.clear()
+            until = cur + timedelta(minutes=cfg.dnd_minutes)
+            self.burst_dnd = True
+            self.burst_dnd_until = (
+                max(self.burst_dnd_until, until) if self.burst_dnd_until is not None else until
+            )
+            self._schedule_burst_dnd_expiry(cfg.dnd_minutes * 60.0)
+            log.warning(
+                "Signal burst DND engaged for %.1fm (> %d outbound msgs in %.1fm; until %s)",
+                cfg.dnd_minutes,
+                cfg.max_messages,
+                cfg.window_minutes,
+                iso_utc(self.burst_dnd_until),
+            )
+            return True
+        return False
+
+    def _schedule_burst_dnd_expiry(self, delay_seconds: float) -> None:
+        if self._on_presence_return is None:
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if self._burst_expiry_task is not None and not self._burst_expiry_task.done():
+            self._burst_expiry_task.cancel()
+        cb = self._on_presence_return
+
+        async def _expire() -> None:
+            try:
+                if delay_seconds > 0:
+                    await asyncio.sleep(delay_seconds)
+                cur = self._now(None)
+                self._clear_expired_manual_dnd(cur)
+                if not self.is_mobile_silent(cur):
+                    await cb("burst_dnd_expired")
+            except asyncio.CancelledError:
+                return
+            except Exception:
+                log.warning("Burst-DND expiry callback failed", exc_info=True)
+
+        self._burst_expiry_task = asyncio.create_task(_expire(), name="presence-burst-dnd-expiry")
+
     def set_manual_dnd(
         self,
         enabled: bool,
@@ -129,6 +202,14 @@ class PrincipalPresenceState:
             self.manual_dnd_until = cur + timedelta(seconds=duration_seconds)
         else:
             self.manual_dnd_until = None
+        if not enabled:
+            # Explicit /dnd off clears burst auto-DND too so the principal always has full override
+            self.burst_dnd = False
+            self.burst_dnd_until = None
+            self._signal_outbound_ts.clear()
+            if self._burst_expiry_task is not None and not self._burst_expiry_task.done():
+                self._burst_expiry_task.cancel()
+                self._burst_expiry_task = None
         return self.snapshot(cur)
 
     def update_desktop_state(
@@ -254,9 +335,15 @@ class PrincipalPresenceState:
             "last_mobile_input_at": iso_utc(self.last_mobile_input_at),
             "manual_dnd": self.manual_dnd,
             "manual_dnd_until": iso_utc(self.manual_dnd_until),
+            "burst_dnd": self.burst_dnd,
+            "burst_dnd_until": iso_utc(self.burst_dnd_until),
             "in_silent_hours": self.is_in_silent_hours(cur),
             "mobile_silent": self.is_mobile_silent(cur),
             "silent_hours": self._cfg.mobile_silent_hours.model_dump(),
+            "mobile_burst_dnd": {
+                **self._cfg.mobile_burst_dnd.model_dump(),
+                "active": self._cfg.mobile_burst_dnd.active,
+            },
             "high_risk_bypass_silent_hours": self._cfg.high_risk_bypass_silent_hours,
             "notification_target": self.resolve_notification_target(now=cur),
             "interactive_target": self.resolve_interactive_target(now=cur),

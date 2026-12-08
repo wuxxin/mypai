@@ -4,7 +4,7 @@
 
 ---
 
-## Architecture Overview (Phases 0–4 + Phase 5 M1–M4 Live)
+## Architecture Overview (Phases 0–5 Live)
 
 - **Local Inference (`submodules/agents-shared`, `:21080`):** OpenAI-compatible `local-router` frontending Strata chat/vision (`:20080`, `qwen3.8-flash-next`, strict `concurrency=1`), `Qwen3-Embedding-0.6B` (`:20082`), `whisper-server` STT (`:20090`), `kokoro-onnx` TTS (`:20095`), and on-demand `sd-server` imagegen (`:20100`).
 - **3-Layer Sandbox, Systemd Split & Helpers (`mypai.yml`, `signal.yml`, `syncthing.yml` + `sandbox-ctl` v2):** Declarative `schema_version: 2` configs coordinate `mypai.target` (with `mypai.timer` `OnActiveSec=60s` for KeePassXC unlock delay on login, while manual `systemctl --user start mypai.target` starts immediately) across `mypai-io.target` (`mypai-gateway`, `mypai-desktop-bridge`, `mypai-signal-cli`, `mypai-signal-rest-api` v0.102, `syncthing.service`), `mypai-core.target` (`mypai-pulse`, `mypai-dbus-secrets-proxy`), and `mypai-workflows.target` (`mypai-dagu`), plus `omp`, `agy`, `antigravity`, `lifeos`, `ephemeral-*`, and `profiles.headless-agy`. `desktop-bridge.sock` mounts only into `mypai-gateway`, and filtered `dbus-secrets.sock` (`org.freedesktop.Secret.*` only) mounts only into `mypai-dagu` and `profiles.headless-agy`.
@@ -15,10 +15,10 @@
   - **`principal` (`bin/principal-mcp`, `:22085`, 7 tools):** `principal_gateway_health`, `principal_notify`, `principal_ask_approval`, `principal_ask_poll`, `principal_list_approvals`, `principal_start_conversation`, and `principal_react` (defaulting `source` from `MYPAI_PRINCIPAL_SOURCE`).
   - **`workflow` (`bin/workflow-mcp`, `:22080/mcp`):** stdio-to-Streamable-HTTP bridge to Dagu's built-in MCP server (`dagu_read`, `dagu_change`, `dagu_execute`).
 
-- **Principal Gateway (`mypai-gateway.service`, `:22085`) & Desktop Bridge (`mypai-desktop-bridge`):** `mypai-principal-gateway` runs in `mypai-io.slice` alongside `mypai-signal-cli` (`:20888`), `mypai-signal-rest-api` (`:20889`), `syncthing.service`, and `mypai-desktop-bridge` (`$XDG_RUNTIME_DIR/mypai/desktop-bridge.sock`). Configured via [`config/gateway.yml`](config/gateway.yml) (`~/.config/mypai/gateway.yml`), it handles Signal SSE/REST, strict `SIGNAL_OWNER_UUID` allowlist, Track 2 presence/silent-hours & `HIGH-RISK` CC routing, GNOME Mutter/ScreenSaver/DND sensing + persistent `python-dbus-fast` notifications + opt-in GTK4/Libadwaita dialogs (`mypai.desktop.dialog`), 30s fail-safe `approver:` delegation (`peer-controller`), `PARKED` paused-TTL queue + `async_follow_up`, deferred notification digest (`004_routing_parked_deferred.sql`), Whisper STT, shared attachment staging (`~/agent-shared/inbox/signal/`), generic `sessions[]` (`NamedSessionManager` + `omp/agent/{principal-chat,peer-controller}.yml`), on-demand `principal-chat` (`0 MiB` when `idle`, `pgvector` + `pgroonga` hybrid RRF recall), and a minimal read-only Control Plane Web UI (`:22085/ui` + `/v1/overview`).
+- **Principal Gateway (`mypai-gateway.service`, `:22085`) & Desktop Bridge (`mypai-desktop-bridge`):** `mypai-principal-gateway` runs in `mypai-io.slice` alongside `mypai-signal-cli` (`:20888`), `mypai-signal-rest-api` (`:20889`, managed via `bin/signal-ctl` + `signal.yml`), `syncthing.service`, and `mypai-desktop-bridge` (`$XDG_RUNTIME_DIR/mypai/desktop-bridge.sock`). Configured via [`config/gateway.yml`](config/gateway.yml) (`~/.config/mypai/gateway.yml`), it handles Signal SSE (`Last-Event-ID` resume + clean-EOF backoff) & REST (`remote_delete` poll cleanup, multi-select `👍`/`👎`, `/v1/accounts` auto-discovery), strict `SIGNAL_OWNER_UUID` allowlist, Track 2 presence/silent-hours (incl. opt-in `mobile_burst_dnd`) & `HIGH-RISK` CC routing, GNOME Mutter/ScreenSaver/DND sensing + persistent `python-dbus-fast` notifications + opt-in GTK4/Libadwaita dialogs (`mypai.desktop.dialog`), 30s fail-safe `approver:` delegation (`peer-controller`), `PARKED` paused-TTL queue + `async_follow_up`, deferred notification digest (`004_routing_parked_deferred.sql`), Whisper STT, Syncthing `watchfiles` drop-folder ingestion (`~/device/inbox`, 4s debounce, >5-file storm cap), `omp` `formDialog` (`extension_ui_request`) bridging (`form_bridge.py`), shared attachment staging (`~/agent-shared/inbox/signal/`), generic `sessions[]` (`NamedSessionManager` + `omp/agent/{principal-chat,peer-controller}.yml`), on-demand `principal-chat` (`0 MiB` when `idle`, `pgvector` + `pgroonga` hybrid RRF recall), and a minimal read-only Control Plane Web UI (`:22085/ui` + `/v1/overview`).
 - **Workflow Engine (`Dagu` v2.28.1, `mypai-dagu.service`, `:22080`):** Source-built Arch package running in `mypai-workflows.slice` (`CPUWeight=50`, `MemoryHigh=4G`, `MemoryMax=8G`). Runs user and scheduled LifeOS DAGs from `workflows/dagu/dags/` (`multimodal-ingest`, `hybrid-coding`, `daily-digest`, `lifeos-vigil-tick`, `lifeos-cost-aggregation`, `lifeos-memory-consolidation`, `lifeos-state-log-pruning` via `bin/lifeos-state-prune`, `lifeos-proposal-gc`) with shared `workflows/dagu/base.yaml` consts, `local` (`max_concurrency: 1`) and `cloud` (`max_concurrency: 2`) queues, bidirectional Signal/Desktop/Web UI `approval:` gates, and Tier B `ephemeral-*` step runners.
 - **LifeOS Integration (`~/.omp/LIFEOS` via `~/.claude` symlink):** Private data repo in `~/agent-private/lifeos` (`USER/`, `MEMORY/`, `TELOS.md`), `OmpHooksBridge.ts` + `PrincipalIoExtension.ts` (split principal I/O routing: TTY = notifications only; non-interactive/RPC = notifications + approvals + `ask`; disabled via `MYPAI_PRINCIPAL_ROUTING=0` in `ephemeral-*`), and `bin/claude-shim.py` keeping headless LifeOS micro-calls strictly local.
-- **Phase 5 Status & Remaining Work:** Milestones 1–4 are live (`sandbox-ctl` v2, 3-layer `mypai-{io,core,workflows}.target` split + `mypai.timer`, `mypai-desktop-bridge`, `mypai-dbus-secrets-proxy` + `profiles.headless-agy`, `signal.yml` + `signal-cli-rest-api` v0.102, and `syncthing.yml`). Remaining Phase 5 work covers interactive `~/agent-private/lifeos` git cleanup and `M5` Syncthing `inotify` drop-folder watcher.
+- **Phase 5 Status:** All five milestones (`M1`–`M5`) are complete and verified live — see [`docs/phase5-handoff.md`](docs/phase5-handoff.md). Post-Phase-5 cleanup (legacy migration shim removal after soak and interactive `~/agent-private/lifeos` git cleanup) is tracked in [`docs/todo.md`](docs/todo.md).
 
 ---
 
@@ -27,13 +27,13 @@
 | Path | Role |
 | :--- | :--- |
 | [`mypai.yml`](mypai.yml) | Declarative `sandbox-ctl` v2 config (`slices`, `targets`, `helpers`, `services`, `profiles.antigravity-gui` / `headless-agy`, `hooks`, `wrapper`, `desktop`). |
-| [`signal.yml`](signal.yml) | Declarative `sandbox-ctl` v2 config replacing `signal-ctl` (`mypai-signal-cli` `:20888` + `mypai-signal-rest-api` v0.102 `:20889`, `SC_ACCOUNT` & `AUTH_TOKEN` from KeePassXC). |
+| [`signal.yml`](signal.yml) | Declarative `sandbox-ctl` v2 config for Signal units (`mypai-signal-cli` `:20888` + `mypai-signal-rest-api` v0.102 `:20889`, `SC_ACCOUNT` & `AUTH_TOKEN` from KeePassXC), paired with thin host wrapper `bin/signal-ctl`. |
 | [`syncthing.yml`](syncthing.yml) | Declarative `sandbox-ctl` v2 config replacing `syncthing-ctl` (`syncthing.service` in `mypai-io.slice`). |
 | [`config/gateway.yml`](config/gateway.yml) | Canonical gateway runtime config (`presence`, `routing`, `signal`, `syncthing`, `ui`, generic `sessions[]`), deployed to `~/.config/mypai/gateway.yml`. |
 | `omp/agent/` | Canonical `omp` profile (`config.yml`, `lifeos-config.yml`, `principal-chat.yml`, `peer-controller.yml`, `WATCHDOG.{yml,md}`, `models.yml`, `lsp.json`, `mcp.json`, `agents/`, `commands/`, `extensions/` incl. `OmpHooksBridge.ts` & `PrincipalIoExtension.ts`, `memorybanks/`, `prompts/`, per-harness `skills/` & `plugins/`). |
 | `gemini/` | Canonical Antigravity/Gemini profile (`config/config.json`, `config/mcp_config.json`, `GEMINI.md`, per-harness `skills/` & `plugins/`). |
 | `skills/`, `plugins/` | Shared skills and plugin bundles deployed to both `~/.omp/agent/` and `~/.gemini/config/`. |
-| `bin/`, `src/mypai/` | Entrypoints (`lifeos`, `ephemeral-{omp,agy,lifeos}`, `claude-shim.py`, `lifeos-state-prune`, `local-tools-mcp`, `peers-mcp`, `principal-mcp`, `workflow-mcp`, `principal-{notify,approval,poll}`, `mypai-principal-gateway`, `mypai-desktop-bridge`, `mypai-dbus-secrets-proxy`, `membank-ctl`) and Python gateway/desktop/MCP/maintenance/RPC (`src/mypai/rpc/`) packages. |
+| `bin/`, `src/mypai/` | Entrypoints (`lifeos`, `ephemeral-{omp,agy,lifeos}`, `claude-shim.py`, `lifeos-state-prune`, `signal-ctl`, `local-tools-mcp`, `peers-mcp`, `principal-mcp`, `workflow-mcp`, `principal-{notify,approval,poll}`, `mypai-principal-gateway`, `mypai-desktop-bridge`, `mypai-dbus-secrets-proxy`, `membank-ctl`) and Python gateway/desktop/MCP/maintenance/RPC (`src/mypai/rpc/`) packages. |
 | `workflows/dagu/` | Canonical Dagu server config (`config.yaml`, `base.yaml`, `local`/`cloud` queues) and starter DAGs (`dags/*.yaml`) synced to `~/.config/dagu/`. |
 | `src/omp-lifeos-overlay/` | Shadow copies + `MANIFEST.md` of host-owned LifeOS source edits. |
 | `submodules/agents-shared` | Local inference stack (`local-router` `:21080`) and Python `sandbox-ctl`. |
@@ -90,6 +90,9 @@ curl http://127.0.0.1:21080/v1/models
 ```bash
 systemctl --user status mypai.target mypai-io.target mypai-core.target mypai-workflows.target
 systemctl --user start mypai.target
+systemctl --user restart mypai.target          # restart full 3-layer stack
+systemctl --user restart mypai-gateway.service # restart gateway only
+signal-ctl test                                # verify Signal REST/auth, socket, RPC, gateway SSE
 curl http://127.0.0.1:22085/health
 ```
 
@@ -184,5 +187,5 @@ Build locally with `make docs` (MkDocs Material, [`mkdocs.yml`](mkdocs.yml)) or 
 - [`docs/phase-plan-implementation.md`](docs/phase-plan-implementation.md) — Phased implementation deliverables, test batteries, and Phase 5 plan.
 - [`docs/lifeos-omp-architecture.md`](docs/lifeos-omp-architecture.md) — `OmpHooksBridge.ts`, `claude-shim.py`, guards, and harness upgrade record.
 - [`docs/omp-runtime.md`](docs/omp-runtime.md) — `omp` runtime layering, `eval` loopback bridge, `omp_rpc` SDK, Mnemopi, `seccomp`, and `daemon.sock` throughput.
-- [`docs/phase1-handoff.md`](docs/phase1-handoff.md) / [`docs/phase2-handoff.md`](docs/phase2-handoff.md) / [`docs/phase3-handoff.md`](docs/phase3-handoff.md) — Phase wrap-up & handoff records.
+- [`docs/phase1-handoff.md`](docs/phase1-handoff.md) / [`docs/phase2-handoff.md`](docs/phase2-handoff.md) / [`docs/phase3-handoff.md`](docs/phase3-handoff.md) / [`docs/phase4-handoff.md`](docs/phase4-handoff.md) / [`docs/phase5-handoff.md`](docs/phase5-handoff.md) — Phase wrap-up & handoff records.
 - [`docs/todo.md`](docs/todo.md) — Research & Phase 5 backlog.

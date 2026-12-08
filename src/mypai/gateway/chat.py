@@ -8,7 +8,7 @@ import json
 import logging
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
 
@@ -16,9 +16,18 @@ from mypai.gateway.backends import ChatTurnInput
 from mypai.gateway.channels.base import ChannelAdapter
 from mypai.gateway.config import GatewayConfig, NamedSessionConfig
 from mypai.gateway.db import GatewayDatabase
+from mypai.gateway.form_bridge import (
+    build_form_data,
+    build_ui_cancel_response,
+    build_ui_data_response,
+    parse_omp_form_html,
+)
 from mypai.gateway.formatting import format_markdown_for_signal
 from mypai.gateway.media import StagedAttachment
 from mypai.rpc.process import OmpRpcProcess, extract_assistant_text
+
+if TYPE_CHECKING:
+    from mypai.gateway.routing import PrincipalRoutingEngine
 
 log = logging.getLogger(__name__)
 
@@ -166,6 +175,8 @@ class LifeOSChatController:
         self._last_seen_event_id: int = 0
         self._last_inbound_envelope_ts: int | None = None
         self._deferred_consumer: Callable[[], Awaitable[list[dict[str, Any]]]] | None = None
+        self._routing: PrincipalRoutingEngine | None = None
+        self._active_ui_tasks: dict[str, asyncio.Task[None]] = {}
         self._typing_task: asyncio.Task[None] | None = None
         self._typing_active: bool = False
         self._bg_tasks: set[asyncio.Task[Any]] = set()
@@ -221,6 +232,10 @@ class LifeOSChatController:
         """Attach Track 2 deferred notification digest consumer injected on next chat turn."""
         self._deferred_consumer = consumer
 
+    def set_routing_engine(self, routing: PrincipalRoutingEngine | None) -> None:
+        """Attach Track 2 PrincipalRoutingEngine for omp formDialog RPC UI requests."""
+        self._routing = routing
+
     def _cancel_typing_keepalive(self) -> None:
         """Stop periodic typing refreshes after a reply has already been sent."""
         if self._typing_task is not None and not self._typing_task.done():
@@ -274,6 +289,11 @@ class LifeOSChatController:
             await self.abort()
         if self._rpc.proc is not None:
             await self.close_session(reason="shutdown")
+        for ui_task in list(self._active_ui_tasks.values()):
+            ui_task.cancel()
+        if self._active_ui_tasks:
+            await asyncio.gather(*self._active_ui_tasks.values(), return_exceptions=True)
+        self._active_ui_tasks.clear()
         for task in list(self._bg_tasks):
             task.cancel()
         if self._bg_tasks:
@@ -457,6 +477,9 @@ class LifeOSChatController:
         return "\n\n".join(sections)
 
     def _on_unexpected_exit(self, rc: int | None, prev_state: str) -> None:
+        for ui_task in list(self._active_ui_tasks.values()):
+            ui_task.cancel()
+        self._active_ui_tasks.clear()
         if self._turn_done is not None and not self._turn_done.done():
             self._turn_done.set_result(
                 {
@@ -479,6 +502,10 @@ class LifeOSChatController:
 
     def _handle_rpc_frame(self, frame: dict[str, Any]) -> None:
         ftype = frame.get("type")
+        if ftype == "extension_ui_request":
+            self._dispatch_extension_ui_request(frame)
+            return
+
         if ftype == "tool_execution_end":
             tool_name = str(frame.get("toolName") or "")
             is_principal_reply_tool = tool_name in (
@@ -539,6 +566,161 @@ class LifeOSChatController:
                             "error": frame.get("error") or "RPC error",
                         }
                     )
+
+    def _dispatch_extension_ui_request(self, frame: dict[str, Any]) -> None:
+        """Handle omp extension_ui_request frames asynchronously (never acquires self._lock)."""
+        method = str(frame.get("method") or "")
+        req_id = str(frame.get("id") or "")
+
+        if method == "cancel":
+            target_id = str(frame.get("targetId") or "")
+            existing = self._active_ui_tasks.pop(target_id, None)
+            if existing is not None and not existing.done():
+                existing.cancel()
+            return
+
+        if method == "form" and req_id:
+            prev = self._active_ui_tasks.pop(req_id, None)
+            if prev is not None and not prev.done():
+                prev.cancel()
+            task = asyncio.create_task(
+                self._handle_form_ui_request(req_id, frame),
+                name=f"{self._spec.name}-form-{req_id}",
+            )
+            self._active_ui_tasks[req_id] = task
+            return
+
+        # Fire-and-forget UI notifications or unsupported interactive dialogs
+        if method in ("select", "confirm", "input", "editor", "ask") and req_id:
+            self._spawn_bg(self._send_ui_response_safe(build_ui_cancel_response(req_id)))
+
+    async def _send_ui_response_safe(self, payload: dict[str, Any]) -> None:
+        try:
+            await self._rpc.send_rpc(payload)
+        except Exception:
+            log.debug(
+                "%s could not write extension_ui_response id=%s",
+                self._spec.name,
+                payload.get("id"),
+                exc_info=True,
+            )
+
+    async def _handle_form_ui_request(self, req_id: str, frame: dict[str, Any]) -> None:
+        """Bridge an omp `formDialog` HTML <form> to Track 2 PrincipalRoutingEngine (Desktop / Signal / PARKED)."""
+        try:
+            html = str(frame.get("html") or "")
+            parsed = parse_omp_form_html(html)
+            if self._routing is None or not parsed.fields:
+                await self._send_ui_response_safe(build_ui_cancel_response(req_id))
+                return
+
+            self._cancel_typing_keepalive()
+
+            raw_timeout = frame.get("timeout")
+            if isinstance(raw_timeout, (int, float)) and raw_timeout > 0:
+                ttl_seconds = max(5, int(round(float(raw_timeout) / 1000.0)))
+            else:
+                ttl_seconds = self._cfg.approval_default_ttl_seconds
+
+            target = self._routing.presence.resolve_interactive_target(high_risk=False)
+            desktop_ready = (
+                target in ("desktop", "cc_both")
+                and self._routing.desktop_bridge.is_socket_present()
+            )
+
+            answers: dict[str, Any] = {}
+            if len(parsed.fields) == 1 or desktop_ready or target == "parked":
+                first = parsed.fields[0]
+                is_single = len(parsed.fields) == 1
+                question_text = (
+                    first.question
+                    if is_single
+                    else " · ".join(f.question for f in parsed.fields[:3])
+                )
+                opts = first.option_labels() if is_single else []
+                res = await self._routing.route_ask(
+                    source=self._spec.name,
+                    question=question_text,
+                    options=opts,
+                    allow_multiple=first.allow_multiple if is_single else False,
+                    free_text=(is_single and (first.kind == "text" or not opts)),
+                    default_option=first.default_option_label() if is_single else None,
+                    mode="wait",
+                    ttl_seconds=ttl_seconds,
+                    metadata={
+                        "session": self._spec.name,
+                        "rpc_ui_id": req_id,
+                        "questions": [f.to_dialog_dict() for f in parsed.fields],
+                        "parked_follow_up": True,
+                    },
+                )
+                status = str(res.get("status") or "")
+                if status != "answered":
+                    await self._send_ui_response_safe(
+                        build_ui_cancel_response(req_id, timed_out=(status == "expired"))
+                    )
+                    return
+
+                raw_meta = res.get("metadata")
+                meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
+                desktop_answers = meta.get("desktop_answers")
+                if isinstance(desktop_answers, dict) and desktop_answers:
+                    answers.update(desktop_answers)
+                elif is_single:
+                    sel = res.get("selected_options") or []
+                    if first.allow_multiple and len(first.options) > 1:
+                        answers[first.name] = list(sel)
+                    elif res.get("answer") is not None:
+                        answers[first.name] = res["answer"]
+                    elif sel:
+                        answers[first.name] = sel[0]
+            else:
+                # Multi-field form on Signal: walk fields sequentially as native polls
+                for fld in parsed.fields:
+                    opts = fld.option_labels()
+                    res = await self._routing.route_ask(
+                        source=self._spec.name,
+                        question=fld.question,
+                        options=opts,
+                        allow_multiple=fld.allow_multiple,
+                        free_text=(fld.kind == "text" or not opts),
+                        default_option=fld.default_option_label(),
+                        mode="wait",
+                        ttl_seconds=ttl_seconds,
+                        metadata={
+                            "session": self._spec.name,
+                            "rpc_ui_id": req_id,
+                            "field": fld.name,
+                            "questions": [fld.to_dialog_dict()],
+                            "parked_follow_up": True,
+                        },
+                    )
+                    status = str(res.get("status") or "")
+                    if status != "answered":
+                        await self._send_ui_response_safe(
+                            build_ui_cancel_response(req_id, timed_out=(status == "expired"))
+                        )
+                        return
+                    sel = res.get("selected_options") or []
+                    if fld.allow_multiple and len(fld.options) > 1:
+                        answers[fld.name] = list(sel)
+                    elif res.get("answer") is not None:
+                        answers[fld.name] = res["answer"]
+                    elif sel:
+                        answers[fld.name] = sel[0]
+
+            data = build_form_data(parsed, answers)
+            await self._send_ui_response_safe(build_ui_data_response(req_id, data))
+        except asyncio.CancelledError:
+            # Cancelled by omp (`method == 'cancel'`) or session shutdown — emit nothing
+            return
+        except Exception:
+            log.warning(
+                "%s formDialog bridge failed for id=%s", self._spec.name, req_id, exc_info=True
+            )
+            await self._send_ui_response_safe(build_ui_cancel_response(req_id))
+        finally:
+            self._active_ui_tasks.pop(req_id, None)
 
     async def _start_typing_loop(self) -> None:
         await self._stop_typing_loop()

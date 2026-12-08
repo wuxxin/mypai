@@ -505,7 +505,7 @@ def create_http_app(
                 default_option=body.default_option,
                 ttl_seconds=body.ttl_seconds,
                 idempotency_key=idem,
-                metadata=body.metadata,
+                metadata={**body.metadata, "mode": body.mode},
             )
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=422)

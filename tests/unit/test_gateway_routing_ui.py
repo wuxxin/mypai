@@ -53,6 +53,9 @@ class _MemChannel:
     async def terminate_poll(self, poll_ts: int) -> None:
         return None
 
+    async def remote_delete(self, target_ts: int) -> bool:
+        return True
+
 
 class _FakeDesktopBridge(DesktopBridgeClient):
     def __init__(self) -> None:

@@ -49,6 +49,9 @@ class _FakeChannel:
     async def terminate_poll(self, poll_sent_ts: int) -> bool:
         return True
 
+    async def remote_delete(self, target_ts: int) -> bool:
+        return True
+
 
 class _FakeDb:
     async def ping(self) -> bool:
