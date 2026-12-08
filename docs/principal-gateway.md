@@ -12,13 +12,13 @@ Deterministic, fail-closed, channel-agnostic I/O hub between the principal (huma
 - **Channel-agnostic transport abstraction:** All routing, approvals, polls, media staging, and chat turns operate against the `ChannelAdapter` protocol (`src/mypai/gateway/channels/base.py`), currently implemented by `SignalChannel` (`src/mypai/gateway/channels/signal.py`) and extensible to a Phase 5 Syncthing folder channel.
 - **Deterministic zero-LLM fast paths:** Emoji reactions, swipe-replies, slash commands (`/approve`, `/deny`, `/status`, `/workflow`, `/abort`, `/close`, `/new`, `/queue`, `/dnd`, `/park`, `/unpark`, `/approvals`), native poll votes, and non-image attachment staging resolve directly in Python + PostgreSQL without waking any LLM.
 - **Single-winner concurrency & durability:** Pending/parked approvals, native polls, structured asks, deferred notifications, inbound/outbound deduplication, conversation seeds, staged attachments, and chat turns/summaries persist in PostgreSQL (`:5432`) with atomic SQL transitions and `LISTEN/NOTIFY` wakeups.
-- **Track 2 unified routing, generic sessions & Control Plane UI (Phase 5 M3):** Bridges deterministic I/O (`DaguWorkflowTrigger`, `PrincipalPresenceState`, `PrincipalRoutingEngine`, and `NamedSessionManager` managing generic sessions such as `principal-chat` and `peer-controller` at `0 MiB` `omp` RAM when `idle`) with `HIGH-RISK` CC routing, 30s fail-safe `approver:` controller delegation, `PARKED` paused-TTL queueing (`async_follow_up`), deferred notification digests, and a minimal read-only Control Plane Web UI (`:22085/ui`), ready for M4 `desktop-bridge.sock` host presence/GNOME notifications and M5 Syncthing drop-folder routing.
+- **Track 2 unified routing, generic sessions & Control Plane UI (Phase 5 M3–M4):** Bridges deterministic I/O (`DaguWorkflowTrigger`, `PrincipalPresenceState`, `PrincipalRoutingEngine`, and `NamedSessionManager` managing generic sessions such as `principal-chat` and `peer-controller` at `0 MiB` `omp` RAM when `idle`) with `HIGH-RISK` CC routing, 30s fail-safe `approver:` controller delegation, `PARKED` paused-TTL queueing (`async_follow_up`), deferred notification digests, a minimal read-only Control Plane Web UI (`:22085/ui`), and `mypai-desktop-bridge` (`$XDG_RUNTIME_DIR/mypai/desktop-bridge.sock`) host presence + GNOME notifications + opt-in GTK4 dialogs, ready for M5 Syncthing drop-folder routing.
 
 ---
 
 ## 2. Runtime & Storage Architecture
 
-`bin/mypai-principal-gateway` launches `mypai.gateway.app:main`, running a Starlette ASGI app (`src/mypai/gateway/api.py`) under `uvicorn` on `127.0.0.1:22085` as a supervised sidecar inside `mypai.service` (`mypai.yml`, with `GH_TOKEN` and `HF_TOKEN` stripped from its environment).
+`bin/mypai-principal-gateway` launches `mypai.gateway.app:main`, running a Starlette ASGI app (`src/mypai/gateway/api.py`) under `uvicorn` on `127.0.0.1:22085` as `mypai-gateway.service` in `mypai-io.slice` (`mypai.yml`, with `GH_TOKEN`, `HF_TOKEN`, and `DAGU_AUTH_BASIC_PASSWORD` stripped from its environment and `desktop-bridge.sock` mounted exclusively from `mypai-desktop-bridge`).
 
 ```mermaid
 flowchart LR
@@ -184,11 +184,13 @@ principal-poll -q "Target branch?" -o "main" -o "staging" --default "staging" --
 | `POST /v1/polls` | Bearer | Sends native Signal poll (`PL-<8 hex>`); `mode="wait"` blocks (`200`), `mode="async"` returns `202` |
 | `GET /v1/polls` | Bearer | Lists polls (optional `?status=...`, limit 50); `200` |
 | `GET /v1/polls/{poll_id}` | Bearer | Fetches single poll (`200` or `404`) |
+| `POST /v1/polls/{poll_id}/answer` | Bearer | Records a desktop quick-pick or GTK4 dialog answer (`selected_options`, `answer`, `answers`, `resolved_by`) and wakes waiters (`200`, `409`, `422`, `503`) |
 | `DELETE /v1/polls/{poll_id}` | Bearer | Cancels pending poll and calls `sendPollTerminate` (`200`, `404`, or `409`) |
 | `POST /v1/asks` | Bearer | Routes structured or free-text `ask` (`AK-<8 hex>`) through optional `approver:` delegation (strict rule/TELOS bar), `PARKED` queue (`202` + `async_follow_up: true`), or native Signal poll/prompt (`200` / `202`) |
 | `POST /v1/conversations/start` | Bearer | Sends proactive opener (defaults `markdown=True`) and inserts `principal_conversation_seeds` (`201`) |
 | `GET /v1/presence` | Bearer | Returns current `PrincipalPresenceState.snapshot()` (`preferred_channel`, `desktop_*`, `manual_dnd`, `in_silent_hours`, `notification_target`, `interactive_target`; `200`) |
 | `POST /v1/presence/desktop` | Bearer | Updates desktop availability (`active`, `idle_ms`, `locked`, `dnd`, `connected`) and triggers debounced unpark on AFK→active flip (`200`, `422`, `503`) |
+| `POST /v1/desktop/dismissed` | Bearer | Handles explicit user dismissal (`reason == 2`) of a GNOME notification from `mypai-desktop-bridge` by triggering an immediate Signal fallback (`200`, `422`, `503`) |
 | `POST /v1/presence/dnd` | Bearer | Toggles manual DND (`enabled`, optional `duration_seconds`; `200`, `422`, `503`) |
 | `POST /v1/park` | Bearer | Parks all active pending approvals & asks/polls with paused remaining TTL (`200`, `503`) |
 | `POST /v1/unpark` | Bearer | Resumes all `PARKED` approvals & asks/polls and delivers a consolidated return banner (`200`, `503`) |
@@ -292,9 +294,18 @@ Shared RPC Engine (`OmpRpcProcess`) & Supervisor Behavior:
 - **Access model:** `GET /ui` renders self-contained HTML/JS embedding a fresh per-process `X-UI-Token` for `GET /ui/overview` polling (5s auto-refresh with pause/resume), while programmatic callers read the identical JSON snapshot via Bearer-authenticated `GET /v1/overview`.
 - **Surfaces:** Daemon health pills (`Gateway :22085`, `Router :21080`, `Dagu :22080`, `Pulse :31337`, `Syncthing :8384`), live `PrincipalPresenceState` & active routing target, unified `ps`-style agents & sessions table (gateway sessions + `daemon.sock` mesh peers + active Dagu runs), open/parked approvals/asks/polls, deferred notification digest & recent `principal_gateway_events`, and recent RPC turn telemetry (`ttft_ms`, duration, uncached/cached tokens, native MCP vs. bash calls, `advisor_yielded`).
 
+### GNOME Desktop Bridge (`mypai-desktop-bridge`, Phase 5 M4)
+
+`bin/mypai-desktop-bridge` (`src/mypai/desktop/bridge.py`) runs as an unsandboxed host companion unit in `mypai-io.slice` (`mypai.yml` `helpers.mypai-desktop-bridge`) with **zero keyring or `org.freedesktop.secrets` access**, exposing a `0600` Unix domain socket at `$XDG_RUNTIME_DIR/mypai/desktop-bridge.sock` mounted exclusively into `mypai-gateway`:
+
+- **Live GNOME presence sensing:** Polls GNOME Mutter `IdleMonitor` (`/org/gnome/Mutter/IdleMonitor/Core`), `org.gnome.ScreenSaver` (`/org/gnome/ScreenSaver`), and GNOME Do-Not-Disturb (`gsettings org.gnome.desktop.notifications show-banners`), pushing updates to `POST /v1/presence/desktop` so `PrincipalPresenceState` tracks live desktop availability and AFK return automatically.
+- **Persistent `python-dbus-fast` notifications & `Urgency.CRITICAL` actions:** Maintains a single persistent `dbus_fast.aio.MessageBus` session connection to `org.freedesktop.Notifications` so GNOME Shell unicasts `ActionInvoked` and `NotificationClosed` reliably. Interactive requests use `Urgency.CRITICAL` (`urgency=2`, `resident=True`, `expire_timeout=0`): approvals expose `Approve`, `Deny`, and `Details…` buttons, while polls and asks expose 2–3 quick-pick choice buttons (`pick:<id>:<idx>`) plus `Answer on Desktop`.
+- **Opt-in native GTK4 / Libadwaita dialogs (`mypai.desktop.dialog`):** Clicking `Details…` or `Answer on Desktop` launches `python3 -m mypai.desktop.dialog` (`src/mypai/desktop/dialog.py`) via stdin/stdout JSON — dialogs never pop up unsolicited or steal focus.
+- **Gateway callbacks & bidirectional sync:** Quick-pick actions and GTK4 dialog submissions resolve approvals via `POST /v1/approvals/{id}/resolve` or record poll/ask answers via `POST /v1/polls/{poll_id}/answer`. Explicitly closing a GNOME notification without clicking an action (`NotificationClosed` `reason == 2`) calls `POST /v1/desktop/dismissed`, triggering an immediate Signal fallback. Resolving a request on Signal or via API calls `POST /v1/requests/{request_id}/close` over `desktop-bridge.sock` to auto-close the GNOME notification and any open GTK4 dialog.
+
 ### Ownership Boundaries (Phase 4 vs Phase 5)
 
-Phase 4 + Phase 5 M1–M3 establish shared RPC plumbing (`src/mypai/rpc/`), decoupled `config/gateway.yml` with generic named sessions (`principal-chat`, `peer-controller`), Track 2 presence/delegation/`PARKED` routing, read-only `/ui`, and Dagu scheduling, while keeping clear ownership boundaries:
+Phase 4 + Phase 5 M1–M4 establish shared RPC plumbing (`src/mypai/rpc/`), decoupled `config/gateway.yml` with generic named sessions (`principal-chat`, `peer-controller`), Track 2 presence/delegation/`PARKED` routing, read-only `/ui`, Dagu scheduling, and `mypai-desktop-bridge`, while keeping clear ownership boundaries:
 
 - **`principal-chat` stays in `mypai-principal-gateway`:** Interactive Signal chat is tightly coupled to Signal inbound routing, typing indicators, `principal_notify` turn attribution, and PostgreSQL hybrid RRF recall, so `LifeOSChatController` remains owned by the gateway.
 - **`config/gateway.yml` decoupled from `mypai.yml`:** Gateway runtime settings (`presence`, `routing`, `signal`, `syncthing`, `ui`, `sessions[]`) live in [`config/gateway.yml`](../config/gateway.yml) rather than embedded in `mypai.yml`.
@@ -303,5 +314,5 @@ Phase 4 + Phase 5 M1–M3 establish shared RPC plumbing (`src/mypai/rpc/`), deco
 
 ## 6. Roadmap Goals (Phase 5)
 
-- **`M4` Desktop Bridge (`isolated_helper`):** Host-side `mypai-helper` exposing `$XDG_RUNTIME_DIR/mypai/desktop-bridge.sock` (idle/lock/DND sensing + opt-in GNOME desktop notifications `org.freedesktop.Notifications`) wired into `PrincipalPresenceState` and `DesktopBridgeClient`.
-- **`M5` Syncthing Drop-Folder Channel & Service Split:** Linux `inotify` watcher (`syncthing:` section in `config/gateway.yml`, storm coalescing), service-split rethink (moving always-on non-chat daemons to dedicated `systemd` / `sandbox-ctl` units), and ~1-minute post-login secret-service delay so KeePassXC unlocks before sidecars start.
+- **`M4` Desktop Bridge (Done):** Host-side `mypai-desktop-bridge` exposing `$XDG_RUNTIME_DIR/mypai/desktop-bridge.sock` (Mutter/ScreenSaver/DND sensing, persistent `python-dbus-fast` `Urgency.CRITICAL` notifications, opt-in `mypai.desktop.dialog` GTK4/Libadwaita dialogs, `POST /v1/polls/{poll_id}/answer`, `POST /v1/desktop/dismissed`, and bidirectional Signal auto-close) wired into `mypai-gateway`.
+- **`M5` Syncthing Drop-Folder Channel:** Linux `inotify` watcher (`syncthing:` section in `config/gateway.yml`, storm coalescing) on top of the M4 3-layer `mypai-{io,core,workflows}.target` split and `mypai.timer` `60s` KeePassXC boot delay.

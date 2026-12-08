@@ -1,5 +1,22 @@
 # TODO & Research Backlog
 
+## Phase 5 Status (Milestone 4 Implemented)
+
+- **Implemented in M4:**
+
+  - `sandbox-ctl` schema v2 (`schema_version: 2`, multi-service configs, layered slices/targets, `startup_delay` timer, scoped `helpers`, non-cmdline secret injection).
+  - 3-layer systemd `--user` split under `mypai.slice`/`mypai.target` (`mypai.timer` `OnActiveSec=60s` for KeePassXC unlock delay): `mypai-io` (`mypai-gateway`, `mypai-desktop-bridge`, `mypai-signal-cli`, `mypai-signal-rest-api`, `syncthing.service`), `mypai-core` (`mypai-pulse`, `mypai-dbus-secrets-proxy`), and `mypai-workflows` (`mypai-dagu`).
+  - `mypai-desktop-bridge` (`$XDG_RUNTIME_DIR/mypai/desktop-bridge.sock`, zero keyring access): GNOME Mutter IdleMonitor / ScreenSaver / DND sensing, persistent `python-dbus-fast` `Urgency.CRITICAL` notifications, opt-in GTK4/Libadwaita dialogs (`mypai.desktop.dialog`), `POST /v1/polls/{poll_id}/answer`, and `POST /v1/desktop/dismissed`.
+  - `mypai-dbus-secrets-proxy` (`$XDG_RUNTIME_DIR/mypai/dbus-secrets.sock`, upstream `xdg-dbus-proxy` strictly filtered to `org.freedesktop.Secret.*`) mounted only into `mypai-dagu` and `profiles.headless-agy`.
+  - `signal-cli-rest-api` v0.102 (`signal.yml` replacing `signal-ctl`; `syncthing.yml` replacing `syncthing-ctl`).
+
+- **Remaining Phase 5:**
+
+  - `M5`: Syncthing `inotify` drop-folder watcher in `mypai-principal-gateway` and interactive `~/agent-private/lifeos` git cleanup.
+
+## Post-Phase-5 / Cleanup
+
+- Remove legacy migration code and v1 compatibility shims that have already run once Phase 5 cutover is verified (e.g., old `.env` / v1 singular `service:` fallbacks and retired unit migration helpers).
 
 ## Submodules / Strata
 - Review and incorporate uncommitted `strata-engine-git-hip` updates (and `research/strata-status*`, `scripts/update-strata-status.py`) in `submodules/aur-packages` in a dedicated follow-up.

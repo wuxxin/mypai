@@ -127,6 +127,19 @@ class ManualDndRequest(BaseModel):
     duration_seconds: float | None = Field(default=None, ge=1.0, le=86400.0)
 
 
+class PollAnswerRequest(BaseModel):
+    selected_options: list[str] = Field(default_factory=list)
+    answer: str | None = None
+    answers: dict[str, Any] = Field(default_factory=dict)
+    resolved_by: str = "desktop"
+
+
+class DesktopDismissedRequest(BaseModel):
+    request_id: str = Field(min_length=1)
+    kind: Literal["approval", "ask", "poll"] = "approval"
+    notification_id: int | None = None
+
+
 class BearerAuthMiddleware(BaseHTTPMiddleware):
     """Require Authorization: Bearer <token> on all /v1/* routes; /health and read-only /ui use dedicated guards."""
 
@@ -663,6 +676,38 @@ def create_http_app(
             presence.set_manual_dnd(body.enabled, duration_seconds=body.duration_seconds)
         )
 
+    async def answer_poll(request: Request) -> JSONResponse:
+        if polls is None:
+            return JSONResponse({"error": "Poll service not configured"}, status_code=503)
+        poll_id = request.path_params["poll_id"]
+        try:
+            body = PollAnswerRequest.model_validate(await request.json())
+        except (ValidationError, ValueError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=422)
+        res = await polls.answer_poll(
+            poll_id,
+            selected_options=body.selected_options,
+            answer=body.answer,
+            answers=body.answers,
+            resolved_by=body.resolved_by,
+        )
+        if res is None:
+            return JSONResponse(
+                {"error": f"Poll/ask {poll_id} not found or already resolved"}, status_code=409
+            )
+        return JSONResponse(res)
+
+    async def desktop_dismissed(request: Request) -> JSONResponse:
+        if routing is None:
+            return JSONResponse({"error": "Routing engine not configured"}, status_code=503)
+        try:
+            body = DesktopDismissedRequest.model_validate(await request.json())
+        except (ValidationError, ValueError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=422)
+        return JSONResponse(
+            await routing.handle_desktop_dismissed(request_id=body.request_id, kind=body.kind)
+        )
+
     async def park_requests(_request: Request) -> JSONResponse:
         if routing is None:
             return JSONResponse({"error": "Routing engine not configured"}, status_code=503)
@@ -769,8 +814,10 @@ def create_http_app(
         Route("/v1/polls", create_poll, methods=["POST"]),
         Route("/v1/polls", list_polls, methods=["GET"]),
         Route("/v1/polls/{poll_id}", get_poll, methods=["GET"]),
+        Route("/v1/polls/{poll_id}/answer", answer_poll, methods=["POST"]),
         Route("/v1/polls/{poll_id}", cancel_poll, methods=["DELETE"]),
         Route("/v1/asks", create_ask, methods=["POST"]),
+        Route("/v1/desktop/dismissed", desktop_dismissed, methods=["POST"]),
         Route("/v1/conversations/start", start_conversation, methods=["POST"]),
         Route("/v1/presence", get_presence, methods=["GET"]),
         Route("/v1/presence/desktop", update_desktop_presence, methods=["POST"]),

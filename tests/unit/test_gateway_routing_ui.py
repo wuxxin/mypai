@@ -58,6 +58,7 @@ class _FakeDesktopBridge(DesktopBridgeClient):
     def __init__(self) -> None:
         self.notifications: list[dict[str, Any]] = []
         self.closed: list[int] = []
+        self.closed_requests: list[str] = []
 
     async def send_notification(
         self,
@@ -66,6 +67,10 @@ class _FakeDesktopBridge(DesktopBridgeClient):
         body: str,
         critical: bool = False,
         actions: list[tuple[str, str]] | None = None,
+        request_id: str | None = None,
+        kind: str = "notify",
+        options: list[str] | None = None,
+        dialog: dict[str, Any] | None = None,
     ) -> int | None:
         nid = 100 + len(self.notifications)
         self.notifications.append(
@@ -75,12 +80,20 @@ class _FakeDesktopBridge(DesktopBridgeClient):
                 "body": body,
                 "critical": critical,
                 "actions": actions or [],
+                "request_id": request_id,
+                "kind": kind,
+                "options": options or [],
+                "dialog": dialog,
             }
         )
         return nid
 
     async def close_notification(self, notification_id: int) -> bool:
         self.closed.append(notification_id)
+        return True
+
+    async def close_request(self, request_id: str) -> bool:
+        self.closed_requests.append(request_id)
         return True
 
 

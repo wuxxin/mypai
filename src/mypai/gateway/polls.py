@@ -37,6 +37,11 @@ class PollService:
         self._cfg = config
         self._db = db
         self._channel = channel
+        self._on_resolved: Any = None
+
+    def set_on_resolved(self, callback: Any) -> None:
+        """Register an optional async callback(poll_dict) invoked when a poll/ask is answered or closed."""
+        self._on_resolved = callback
         self._reaper_task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
 
@@ -237,6 +242,49 @@ class PollService:
         if not allow_multiple:
             await self._channel.terminate_poll(poll_target_ts)
             await self._notify_waiters(poll_id)
+            if self._on_resolved is not None:
+                await self._on_resolved(result)
+        return result
+
+    async def answer_poll(
+        self,
+        poll_id: str,
+        *,
+        selected_options: list[str] | None = None,
+        answer: str | None = None,
+        answers: dict[str, Any] | None = None,
+        resolved_by: str = "desktop",
+    ) -> dict[str, Any] | None:
+        """Resolve a pending or parked poll/ask from desktop bridge or API."""
+        clean_sel = [str(o) for o in (selected_options or []) if str(o).strip()]
+        ans_text = answer if answer is not None else (", ".join(clean_sel) if clean_sel else None)
+        meta_patch = {"desktop_answers": answers} if answers else {}
+        row = await self._db.pool.fetchrow(
+            """
+            UPDATE principal_polls
+            SET status = 'answered',
+                selected_options = COALESCE($2::jsonb, selected_options),
+                answer = COALESCE($3, answer),
+                resolved_by = $4,
+                resolved_at = now(),
+                metadata = COALESCE(metadata, '{}'::jsonb) || $5::jsonb
+            WHERE id = $1 AND status IN ('pending', 'parked')
+            RETURNING *
+            """,
+            poll_id,
+            clean_sel if clean_sel else None,
+            ans_text,
+            resolved_by,
+            meta_patch,
+        )
+        if row is None:
+            return None
+        result = _row_to_dict(row)
+        if result.get("sent_ts") is not None and result.get("kind") == "poll":
+            await self._channel.terminate_poll(int(result["sent_ts"]))
+        await self._notify_waiters(poll_id)
+        if self._on_resolved is not None:
+            await self._on_resolved(result)
         return result
 
     async def close_poll(
@@ -268,6 +316,8 @@ class PollService:
         if result.get("sent_ts") is not None:
             await self._channel.terminate_poll(int(result["sent_ts"]))
         await self._notify_waiters(poll_id)
+        if self._on_resolved is not None:
+            await self._on_resolved(result)
         return result
 
     async def wait_for_resolution(

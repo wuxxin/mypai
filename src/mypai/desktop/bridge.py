@@ -1,0 +1,766 @@
+"""mypai-desktop-bridge: host GNOME presence sensor, CRITICAL D-Bus notifier & opt-in GTK4 dialog launcher.
+
+Runs on the host (zero GNOME Keyring / org.freedesktop.secrets access), exposing a
+0600 Unix domain socket at `$XDG_RUNTIME_DIR/mypai/desktop-bridge.sock` mounted into
+`mypai-gateway`. Maintains a single persistent `dbus_fast` session bus connection so
+GNOME Shell 51.1 unicasts `ActionInvoked` and `NotificationClosed` reliably.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import contextlib
+import json
+import logging
+import os
+import subprocess
+import sys
+from collections.abc import Awaitable, Callable, Coroutine
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, cast
+
+import httpx
+import uvicorn
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from starlette.routing import Route
+
+log = logging.getLogger("mypai.desktop.bridge")
+
+DEFAULT_GATEWAY_URL = "http://127.0.0.1:22085"
+DEFAULT_POLL_INTERVAL_S = 5.0
+DEFAULT_AFK_THRESHOLD_MS = 300_000
+
+
+def default_socket_path() -> Path:
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    return Path(runtime) / "mypai" / "desktop-bridge.sock"
+
+
+@dataclass
+class DesktopPresenceSnapshot:
+    """Host GNOME desktop presence reading."""
+
+    active: bool = False
+    idle_ms: int = 0
+    locked: bool = False
+    dnd: bool = False
+    connected: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "active": self.active,
+            "idle_ms": self.idle_ms,
+            "locked": self.locked,
+            "dnd": self.dnd,
+            "connected": self.connected,
+        }
+
+
+@dataclass
+class TrackedNotification:
+    """Active GNOME desktop notification correlated with a gateway request."""
+
+    notification_id: int
+    request_id: str | None
+    kind: str = "notify"
+    title: str = ""
+    body: str = ""
+    options: list[str] = field(default_factory=list)
+    dialog: dict[str, Any] | None = None
+    acted: bool = False
+
+
+class DesktopDbusBackend:
+    """Persistent single-connection D-Bus client for GNOME Shell 51.1.
+
+    Uses ONLY:
+      - org.gnome.Mutter.IdleMonitor (/org/gnome/Mutter/IdleMonitor/Core)
+      - org.gnome.ScreenSaver (/org/gnome/ScreenSaver)
+      - org.freedesktop.Notifications (/org/freedesktop/Notifications)
+      - gsettings org.gnome.desktop.notifications show-banners (DND)
+    Never touches org.freedesktop.secrets or org.gnome.keyring.
+    """
+
+    def __init__(
+        self,
+        *,
+        on_action: Callable[[int, str], Coroutine[Any, Any, None]] | None = None,
+        on_closed: Callable[[int, int], Coroutine[Any, Any, None]] | None = None,
+        on_lock_changed: Callable[[bool], Coroutine[Any, Any, None]] | None = None,
+    ) -> None:
+        self._on_action = on_action
+        self._on_closed = on_closed
+        self._on_lock_changed = on_lock_changed
+        self._bus: Any = None
+        self._notif_iface: Any = None
+        self._idle_iface: Any = None
+        self._screensaver_iface: Any = None
+        self._connected: bool = False
+
+    @property
+    def connected(self) -> bool:
+        return self._connected
+
+    async def connect(self) -> bool:
+        """Connect to the host session D-Bus and subscribe to GNOME signals."""
+        try:
+            from dbus_fast.aio import MessageBus
+        except Exception as exc:
+            log.warning("dbus_fast unavailable: %s", exc)
+            self._connected = False
+            return False
+
+        try:
+            bus = await MessageBus().connect()
+            self._bus = bus
+
+            # Notifications (persistent connection for unicast ActionInvoked/NotificationClosed)
+            n_intro = await bus.introspect(
+                "org.freedesktop.Notifications", "/org/freedesktop/Notifications"
+            )
+            n_proxy = bus.get_proxy_object(
+                "org.freedesktop.Notifications", "/org/freedesktop/Notifications", n_intro
+            )
+            self._notif_iface = cast(Any, n_proxy.get_interface("org.freedesktop.Notifications"))
+            self._notif_iface.on_action_invoked(self._handle_action_invoked)
+            self._notif_iface.on_notification_closed(self._handle_notification_closed)
+
+            # GNOME Mutter IdleMonitor
+            try:
+                i_intro = await bus.introspect(
+                    "org.gnome.Mutter.IdleMonitor", "/org/gnome/Mutter/IdleMonitor/Core"
+                )
+                i_proxy = bus.get_proxy_object(
+                    "org.gnome.Mutter.IdleMonitor", "/org/gnome/Mutter/IdleMonitor/Core", i_intro
+                )
+                self._idle_iface = cast(Any, i_proxy.get_interface("org.gnome.Mutter.IdleMonitor"))
+            except Exception as exc:
+                log.warning("GNOME Mutter IdleMonitor unavailable: %s", exc)
+                self._idle_iface = None
+
+            # GNOME ScreenSaver
+            try:
+                s_intro = await bus.introspect("org.gnome.ScreenSaver", "/org/gnome/ScreenSaver")
+                s_proxy = bus.get_proxy_object(
+                    "org.gnome.ScreenSaver", "/org/gnome/ScreenSaver", s_intro
+                )
+                self._screensaver_iface = cast(Any, s_proxy.get_interface("org.gnome.ScreenSaver"))
+                self._screensaver_iface.on_active_changed(self._handle_lock_changed)
+            except Exception as exc:
+                log.warning("GNOME ScreenSaver unavailable: %s", exc)
+                self._screensaver_iface = None
+
+            self._connected = True
+            log.info("Connected to host GNOME session D-Bus")
+            return True
+        except Exception as exc:
+            log.warning("Failed to connect to host session D-Bus: %s", exc)
+            self._connected = False
+            return False
+
+    async def disconnect(self) -> None:
+        self._connected = False
+        if self._bus is not None:
+            with contextlib.suppress(Exception):
+                self._bus.disconnect()
+        self._bus = None
+        self._notif_iface = None
+        self._idle_iface = None
+        self._screensaver_iface = None
+
+    def _handle_action_invoked(self, nid: int, action_key: str) -> None:
+        if self._on_action is not None:
+            asyncio.create_task(self._on_action(int(nid), str(action_key)))
+
+    def _handle_notification_closed(self, nid: int, reason: int) -> None:
+        if self._on_closed is not None:
+            asyncio.create_task(self._on_closed(int(nid), int(reason)))
+
+    def _handle_lock_changed(self, active: bool) -> None:
+        if self._on_lock_changed is not None:
+            asyncio.create_task(self._on_lock_changed(bool(active)))
+
+    async def get_idle_ms(self) -> int:
+        if self._idle_iface is None:
+            return 0
+        try:
+            val = await self._idle_iface.call_get_idletime()
+            return max(0, int(val))
+        except Exception as exc:
+            log.debug("GetIdletime failed: %s", exc)
+            return 0
+
+    async def is_locked(self) -> bool:
+        if self._screensaver_iface is None:
+            return False
+        try:
+            val = await self._screensaver_iface.call_get_active()
+            return bool(val)
+        except Exception as exc:
+            log.debug("ScreenSaver.GetActive failed: %s", exc)
+            return False
+
+    async def is_dnd(self) -> bool:
+        """Read GNOME Do-Not-Disturb (`show-banners == false`)."""
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "gsettings",
+                "get",
+                "org.gnome.desktop.notifications",
+                "show-banners",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=2.0)
+            if proc.returncode == 0:
+                return stdout.decode("utf-8", errors="ignore").strip().lower() == "false"
+        except Exception:
+            pass
+        return False
+
+    async def notify(
+        self,
+        *,
+        title: str,
+        body: str,
+        urgency: str = "normal",
+        actions: list[tuple[str, str]] | None = None,
+        replaces_id: int = 0,
+    ) -> int:
+        if self._notif_iface is None:
+            raise RuntimeError("D-Bus Notifications interface not connected")
+        from dbus_fast import Variant
+
+        flat_actions: list[str] = []
+        for aid, label in actions or []:
+            flat_actions.extend([str(aid), str(label)])
+
+        urg_byte = 2 if urgency == "critical" else (0 if urgency == "low" else 1)
+        hints: dict[str, Any] = {
+            "urgency": Variant("y", urg_byte),
+            "desktop-entry": Variant("s", "mypai"),
+        }
+        if urgency == "critical":
+            hints["resident"] = Variant("b", True)
+
+        expire_timeout = 0 if urgency == "critical" else 5000
+        nid = await self._notif_iface.call_notify(
+            "MyPAI",
+            int(replaces_id),
+            "dialog-information",
+            title,
+            body,
+            flat_actions,
+            hints,
+            expire_timeout,
+        )
+        return int(nid)
+
+    async def close_notification(self, notification_id: int) -> None:
+        if self._notif_iface is None:
+            return
+        with contextlib.suppress(Exception):
+            await self._notif_iface.call_close_notification(int(notification_id))
+
+
+class DesktopBridgeService:
+    """Core bridge state machine: presence polling, notifications, opt-in dialogs, gateway sync."""
+
+    def __init__(
+        self,
+        *,
+        gateway_url: str = DEFAULT_GATEWAY_URL,
+        gateway_token: str = "",
+        afk_threshold_ms: int = DEFAULT_AFK_THRESHOLD_MS,
+        poll_interval_s: float = DEFAULT_POLL_INTERVAL_S,
+        dbus_backend: DesktopDbusBackend | None = None,
+        dialog_launcher: Callable[[dict[str, Any]], Awaitable[dict[str, Any] | None]] | None = None,
+        http_client: httpx.AsyncClient | None = None,
+    ) -> None:
+        self._gateway_url = gateway_url.rstrip("/")
+        self._gateway_token = gateway_token
+        self._afk_threshold_ms = max(10_000, int(afk_threshold_ms))
+        self._poll_interval_s = max(0.5, float(poll_interval_s))
+        self._dbus = dbus_backend or DesktopDbusBackend(
+            on_action=self.handle_action_invoked,
+            on_closed=self.handle_notification_closed,
+            on_lock_changed=self._on_lock_changed,
+        )
+        self._dialog_launcher = dialog_launcher
+        self._http_client = http_client
+        self._owns_http = http_client is None
+
+        self._presence = DesktopPresenceSnapshot(connected=False)
+        self._last_pushed: dict[str, Any] | None = None
+        self._notifications: dict[int, TrackedNotification] = {}
+        self._req_to_nid: dict[str, int] = {}
+        self._open_dialog_procs: dict[str, asyncio.subprocess.Process] = {}
+        self._open_dialog_tasks: dict[str, asyncio.Task[None]] = {}
+        self._poll_task: asyncio.Task[None] | None = None
+
+    @property
+    def presence(self) -> DesktopPresenceSnapshot:
+        return self._presence
+
+    @property
+    def active_notifications(self) -> dict[int, TrackedNotification]:
+        return self._notifications
+
+    async def start(self) -> None:
+        if self._http_client is None:
+            self._http_client = httpx.AsyncClient(base_url=self._gateway_url, timeout=5.0)
+        connected = await self._dbus.connect()
+        self._presence.connected = connected
+        await self.poll_presence_once(force_push=True)
+        self._poll_task = asyncio.create_task(self._presence_loop(), name="desktop-presence-poll")
+
+    async def stop(self) -> None:
+        if self._poll_task is not None and not self._poll_task.done():
+            self._poll_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._poll_task
+        self._poll_task = None
+
+        for req_id in list(self._open_dialog_procs):
+            await self.close_dialog(req_id)
+
+        self._presence.connected = False
+        self._presence.active = False
+        with contextlib.suppress(Exception):
+            await self._push_presence(force=True)
+
+        await self._dbus.disconnect()
+        if self._owns_http and self._http_client is not None:
+            await self._http_client.aclose()
+            self._http_client = None
+
+    async def _gateway_post(self, path: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+        if self._http_client is None:
+            return None
+        headers = {"Authorization": f"Bearer {self._gateway_token}"} if self._gateway_token else {}
+        try:
+            resp = await self._http_client.post(path, json=payload, headers=headers)
+            if resp.status_code >= 400:
+                log.debug("Gateway POST %s returned %s", path, resp.status_code)
+                return None
+            return resp.json() if resp.content else {"ok": True}
+        except Exception as exc:
+            log.debug("Gateway POST %s failed: %s", path, exc)
+            return None
+
+    async def _on_lock_changed(self, locked: bool) -> None:
+        self._presence.locked = locked
+        self._presence.active = (
+            self._presence.connected
+            and not locked
+            and not self._presence.dnd
+            and self._presence.idle_ms < self._afk_threshold_ms
+        )
+        await self._push_presence(force=True)
+
+    async def poll_presence_once(self, *, force_push: bool = False) -> DesktopPresenceSnapshot:
+        if not self._dbus.connected:
+            await self._dbus.connect()
+        connected = self._dbus.connected
+        if connected:
+            idle_ms = await self._dbus.get_idle_ms()
+            locked = await self._dbus.is_locked()
+            dnd = await self._dbus.is_dnd()
+            active = (not locked) and (not dnd) and (idle_ms < self._afk_threshold_ms)
+        else:
+            idle_ms = 0
+            locked = False
+            dnd = False
+            active = False
+
+        self._presence = DesktopPresenceSnapshot(
+            active=active,
+            idle_ms=idle_ms,
+            locked=locked,
+            dnd=dnd,
+            connected=connected,
+        )
+        await self._push_presence(force=force_push)
+        return self._presence
+
+    async def _push_presence(self, *, force: bool = False) -> None:
+        snap = self._presence.to_dict()
+        # Push on state change or every tick when active so gateway last_desktop_active_at stays fresh
+        changed = self._last_pushed is None or (
+            snap["active"] != self._last_pushed.get("active")
+            or snap["locked"] != self._last_pushed.get("locked")
+            or snap["dnd"] != self._last_pushed.get("dnd")
+            or snap["connected"] != self._last_pushed.get("connected")
+        )
+        if force or changed or snap["active"]:
+            res = await self._gateway_post("/v1/presence/desktop", snap)
+            if res is not None:
+                self._last_pushed = snap
+
+    async def _presence_loop(self) -> None:
+        while True:
+            try:
+                await asyncio.sleep(self._poll_interval_s)
+                await self.poll_presence_once()
+            except asyncio.CancelledError:
+                return
+            except Exception:
+                log.warning("Presence poll iteration failed", exc_info=True)
+
+    async def send_notification(
+        self,
+        *,
+        title: str,
+        body: str,
+        urgency: str = "normal",
+        actions: list[tuple[str, str]] | None = None,
+        request_id: str | None = None,
+        kind: str = "notify",
+        options: list[str] | None = None,
+        dialog: dict[str, Any] | None = None,
+    ) -> int:
+        nid = await self._dbus.notify(
+            title=title,
+            body=body,
+            urgency=urgency,
+            actions=actions,
+        )
+        tracked = TrackedNotification(
+            notification_id=nid,
+            request_id=request_id,
+            kind=kind,
+            title=title,
+            body=body,
+            options=list(options or []),
+            dialog=dialog,
+        )
+        self._notifications[nid] = tracked
+        if request_id:
+            self._req_to_nid[request_id] = nid
+        return nid
+
+    async def close_notification(self, notification_id: int) -> bool:
+        tracked = self._notifications.pop(notification_id, None)
+        if tracked is not None and tracked.request_id:
+            self._req_to_nid.pop(tracked.request_id, None)
+            await self.close_dialog(tracked.request_id)
+        await self._dbus.close_notification(notification_id)
+        return tracked is not None
+
+    async def close_request(self, request_id: str) -> bool:
+        """Close both the GNOME notification and any open GTK4 dialog for request_id."""
+        closed = await self.close_dialog(request_id)
+        nid = self._req_to_nid.pop(request_id, None)
+        if nid is not None:
+            self._notifications.pop(nid, None)
+            await self._dbus.close_notification(nid)
+            closed = True
+        return closed
+
+    async def close_dialog(self, request_id: str) -> bool:
+        """Terminate any open GTK4/Libadwaita dialog subprocess for request_id."""
+        proc = self._open_dialog_procs.pop(request_id, None)
+        task = self._open_dialog_tasks.pop(request_id, None)
+        closed = False
+        if proc is not None and proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                proc.terminate()
+            closed = True
+        if task is not None and not task.done():
+            task.cancel()
+        return closed
+
+    async def handle_action_invoked(self, notification_id: int, action_key: str) -> None:
+        tracked = self._notifications.get(notification_id)
+        if tracked is not None:
+            tracked.acted = True
+
+        if action_key.startswith("approve:"):
+            req_id = action_key.split(":", 1)[1]
+            await self._gateway_post(
+                f"/v1/approvals/{req_id}/resolve",
+                {"decision": "approved", "resolved_by": "desktop"},
+            )
+            await self.close_request(req_id)
+            return
+
+        if action_key.startswith("deny:"):
+            req_id = action_key.split(":", 1)[1]
+            await self._gateway_post(
+                f"/v1/approvals/{req_id}/resolve",
+                {"decision": "denied", "resolved_by": "desktop"},
+            )
+            await self.close_request(req_id)
+            return
+
+        if action_key.startswith("pick:"):
+            parts = action_key.split(":", 2)
+            if len(parts) == 3:
+                req_id, idx_str = parts[1], parts[2]
+                opt_label = idx_str
+                if tracked is not None and idx_str.isdigit():
+                    idx = int(idx_str)
+                    if 0 <= idx < len(tracked.options):
+                        opt_label = tracked.options[idx]
+                await self._gateway_post(
+                    f"/v1/polls/{req_id}/answer",
+                    {
+                        "selected_options": [opt_label],
+                        "answer": opt_label,
+                        "resolved_by": "desktop",
+                    },
+                )
+                await self.close_request(req_id)
+            return
+
+        if action_key.startswith(("details:", "answer:")):
+            req_id = action_key.split(":", 1)[1]
+            spec = dict(tracked.dialog) if (tracked and tracked.dialog) else {}
+            if not spec:
+                spec = {
+                    "kind": "approval" if action_key.startswith("details:") else "ask",
+                    "request_id": req_id,
+                    "title": tracked.title if tracked else req_id,
+                    "summary": tracked.body if tracked else "",
+                    "options": tracked.options if tracked else [],
+                }
+            spec.setdefault("request_id", req_id)
+            self._spawn_dialog_task(req_id, spec)
+
+    async def handle_notification_closed(self, notification_id: int, reason: int) -> None:
+        tracked = self._notifications.pop(notification_id, None)
+        if tracked is None:
+            return
+        if tracked.request_id and self._req_to_nid.get(tracked.request_id) == notification_id:
+            self._req_to_nid.pop(tracked.request_id, None)
+        # reason == 2 -> explicitly dismissed by user without clicking an action -> Signal fallback
+        if (
+            reason == 2
+            and not tracked.acted
+            and tracked.request_id
+            and tracked.kind in ("approval", "ask", "poll")
+        ):
+            await self._gateway_post(
+                "/v1/desktop/dismissed",
+                {
+                    "request_id": tracked.request_id,
+                    "kind": tracked.kind,
+                    "notification_id": notification_id,
+                },
+            )
+
+    def _spawn_dialog_task(self, request_id: str, spec: dict[str, Any]) -> None:
+        if request_id in self._open_dialog_tasks and not self._open_dialog_tasks[request_id].done():
+            return
+
+        async def _runner() -> None:
+            try:
+                if self._dialog_launcher is not None:
+                    result = await self._dialog_launcher(spec)
+                else:
+                    result = await self._run_dialog_subprocess(request_id, spec)
+                if not result or not result.get("submitted"):
+                    return
+                if result.get("kind") == "approval":
+                    await self._gateway_post(
+                        f"/v1/approvals/{request_id}/resolve",
+                        {
+                            "decision": result.get("decision", "denied"),
+                            "resolved_by": "desktop",
+                            "note": result.get("note"),
+                        },
+                    )
+                else:
+                    await self._gateway_post(
+                        f"/v1/polls/{request_id}/answer",
+                        {
+                            "selected_options": result.get("selected_options") or [],
+                            "answer": result.get("answer") or "",
+                            "answers": result.get("answers") or {},
+                            "resolved_by": "desktop",
+                        },
+                    )
+                await self.close_request(request_id)
+            except asyncio.CancelledError:
+                return
+            except Exception:
+                log.warning("Desktop dialog task failed for %s", request_id, exc_info=True)
+            finally:
+                self._open_dialog_tasks.pop(request_id, None)
+
+        self._open_dialog_tasks[request_id] = asyncio.create_task(
+            _runner(), name=f"desktop-dialog-{request_id}"
+        )
+
+    async def _run_dialog_subprocess(
+        self, request_id: str, spec: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        env = dict(os.environ)
+        src_dir = str(Path(__file__).resolve().parent.parent.parent)
+        existing_py = env.get("PYTHONPATH", "")
+        if src_dir not in existing_py.split(":"):
+            env["PYTHONPATH"] = f"{src_dir}:{existing_py}" if existing_py else src_dir
+
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-m",
+            "mypai.desktop.dialog",
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+        self._open_dialog_procs[request_id] = proc
+        try:
+            stdout, stderr = await proc.communicate(json.dumps(spec).encode("utf-8"))
+            if proc.returncode != 0:
+                if stderr:
+                    log.debug(
+                        "Dialog %s exited rc=%s: %s", request_id, proc.returncode, stderr[:200]
+                    )
+                return None
+            text = stdout.decode("utf-8", errors="ignore").strip()
+            return json.loads(text) if text else None
+        finally:
+            self._open_dialog_procs.pop(request_id, None)
+
+
+def create_bridge_app(service: DesktopBridgeService) -> Starlette:
+    """Create Starlette HTTP app served over $XDG_RUNTIME_DIR/mypai/desktop-bridge.sock."""
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_app: Starlette):
+        await service.start()
+        try:
+            yield
+        finally:
+            await service.stop()
+
+    async def health(_request: Request) -> JSONResponse:
+        return JSONResponse(
+            {
+                "ok": True,
+                "dbus_connected": service.presence.connected,
+                "active_notifications": len(service.active_notifications),
+                "presence": service.presence.to_dict(),
+            }
+        )
+
+    async def get_presence(_request: Request) -> JSONResponse:
+        return JSONResponse(service.presence.to_dict())
+
+    async def post_notify(request: Request) -> JSONResponse:
+        body = await request.json()
+        title = str(body.get("title") or "MyPAI")
+        text = str(body.get("body") or "")
+        urgency = str(body.get("urgency") or "normal").lower()
+        raw_actions = body.get("actions") or []
+        actions: list[tuple[str, str]] = []
+        for item in raw_actions:
+            if isinstance(item, dict) and item.get("id") and item.get("label"):
+                actions.append((str(item["id"]), str(item["label"])))
+            elif isinstance(item, (list, tuple)) and len(item) == 2:
+                actions.append((str(item[0]), str(item[1])))
+        try:
+            nid = await service.send_notification(
+                title=title,
+                body=text,
+                urgency=urgency,
+                actions=actions,
+                request_id=str(body["request_id"]) if body.get("request_id") else None,
+                kind=str(body.get("kind") or "notify"),
+                options=[str(o) for o in (body.get("options") or [])],
+                dialog=body.get("dialog") if isinstance(body.get("dialog"), dict) else None,
+            )
+            return JSONResponse({"ok": True, "notification_id": nid})
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=503)
+
+    async def post_close_notification(request: Request) -> JSONResponse:
+        nid = int(request.path_params["nid"])
+        closed = await service.close_notification(nid)
+        return JSONResponse({"ok": True, "closed": closed})
+
+    async def post_close_request(request: Request) -> JSONResponse:
+        req_id = str(request.path_params["request_id"])
+        closed = await service.close_request(req_id)
+        return JSONResponse({"ok": True, "closed": closed})
+
+    routes = [
+        Route("/health", health, methods=["GET"]),
+        Route("/v1/presence", get_presence, methods=["GET"]),
+        Route("/v1/notify", post_notify, methods=["POST"]),
+        Route("/v1/notifications/{nid:int}/close", post_close_notification, methods=["POST"]),
+        Route("/v1/requests/{request_id}/close", post_close_request, methods=["POST"]),
+    ]
+    return Starlette(routes=routes, lifespan=lifespan)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="MyPAI GNOME Desktop Bridge")
+    parser.add_argument("--socket", default=str(default_socket_path()))
+    parser.add_argument(
+        "--gateway-url", default=os.environ.get("PRINCIPAL_GATEWAY_URL", DEFAULT_GATEWAY_URL)
+    )
+    parser.add_argument("--afk-seconds", type=int, default=300)
+    parser.add_argument("--poll-seconds", type=float, default=DEFAULT_POLL_INTERVAL_S)
+    parser.add_argument("--log-level", default="INFO")
+    args = parser.parse_args(argv)
+
+    logging.basicConfig(
+        level=getattr(logging, args.log_level.upper(), logging.INFO),
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+
+    sock_path = Path(args.socket)
+    sock_path.parent.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(OSError):
+        os.chmod(sock_path.parent, 0o700)
+    if sock_path.exists():
+        sock_path.unlink()
+
+    token = os.environ.get("PRINCIPAL_GATEWAY_TOKEN", "").strip()
+    service = DesktopBridgeService(
+        gateway_url=args.gateway_url,
+        gateway_token=token,
+        afk_threshold_ms=args.afk_seconds * 1000,
+        poll_interval_s=args.poll_seconds,
+    )
+    app = create_bridge_app(service)
+
+    async def _serve() -> None:
+        config = uvicorn.Config(
+            app,
+            uds=str(sock_path),
+            log_level=args.log_level.lower(),
+            access_log=False,
+        )
+        server = uvicorn.Server(config)
+
+        async def _chmod_when_ready() -> None:
+            for _ in range(50):
+                if sock_path.exists():
+                    with contextlib.suppress(OSError):
+                        os.chmod(sock_path, 0o600)
+                    return
+                await asyncio.sleep(0.1)
+
+        chmod_task = asyncio.create_task(_chmod_when_ready())
+        try:
+            await server.serve()
+        finally:
+            chmod_task.cancel()
+            with contextlib.suppress(OSError):
+                if sock_path.exists():
+                    sock_path.unlink()
+
+    asyncio.run(_serve())
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

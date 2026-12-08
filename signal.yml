@@ -1,0 +1,96 @@
+schema_version: 2
+name: signal
+engine: auto
+persistent_home: ~/.local/sandbox/signal-cli
+private_basepath: ~/agent-private
+secrets_wait_unlock: 120
+host_seeds: []
+
+general:
+  capabilities:
+    network: true
+    xdg_runtime: false
+    ssh_auth: false
+    wayland: false
+    x11: false
+    audio: false
+    dbus: false
+    systemd: false
+    hardware: false
+    ipc_share: false
+    pid_share: false
+    keepassxc_browser_socket: false
+    user_podman: false
+    kvm: false
+  mounts:
+    extra:
+      - ~/agent-shared:agent-shared
+  env:
+    XDG_DATA_HOME: $HOME/.local/share
+    XDG_CONFIG_HOME: $HOME/.config
+    XDG_CACHE_HOME: $HOME/.cache
+
+hooks:
+  run_uninstall_before_install: false
+  install:
+    - 'mkdir -p "$HOME/.local/share/signal-cli" "$HOME/agent-shared/inbox/signal"'
+    - 'printf "config:\n  \"<multi-account>\":\n    socket_path: \"%s/signal.sock\"\n" "$HOME" > "$HOME/.local/share/signal-cli/jsonrpc2.yml"'
+
+services:
+  mypai-signal-cli:
+    enabled: true
+    description: "MyPAI Signal CLI JSON-RPC & SSE Daemon (:20888)"
+    cmd: /usr/bin/bash
+    args:
+      - "-c"
+      - 'rm -f "$HOME/signal.sock"; exec /usr/bin/signal-cli daemon --socket "$HOME/signal.sock" --http 127.0.0.1:20888 --receive-mode on-start --no-receive-stdout --ignore-stories --ignore-stickers'
+    workdir: /tmp
+    slice: mypai-io.slice
+    unit:
+      part_of:
+        - mypai-io.target
+      wanted_by:
+        - mypai-io.target
+    systemd:
+      restart: always
+      restart_sec: 10
+      timeout_stop_sec: 30
+      protect_proc: invisible
+      restrict_namespaces: yes
+      restrict_suidsgid: yes
+      system_call_architectures: native
+
+  mypai-signal-rest-api:
+    enabled: true
+    description: "MyPAI Signal CLI REST API Wrapper (:20889)"
+    cmd: /usr/bin/signal-cli-rest-api
+    args:
+      - "--signal-cli-config"
+      - "$HOME/.local/share/signal-cli"
+    workdir: /tmp
+    slice: mypai-io.slice
+    env:
+      HOST_IP: "127.0.0.1"
+      PORT: "20889"
+      MODE: "json-rpc"
+      LOG_LEVEL: "warn"
+      GIN_MODE: "release"
+    secrets:
+      AUTH_TOKEN: "kpxc://mypai/mypai@signal-rest-api.localhost"
+    unit:
+      after:
+        - mypai-signal-cli.service
+      wants:
+        - mypai-signal-cli.service
+      part_of:
+        - mypai-io.target
+      wanted_by:
+        - mypai-io.target
+    systemd:
+      restart: always
+      restart_sec: 5
+      timeout_stop_sec: 15
+      protect_proc: invisible
+      restrict_namespaces: yes
+      restrict_suidsgid: yes
+      system_call_architectures: native

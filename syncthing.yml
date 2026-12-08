@@ -1,0 +1,73 @@
+schema_version: 2
+name: syncthing
+engine: auto
+persistent_home: ~/.local/sandbox/syncthing
+private_basepath: ~/agent-private
+host_seeds: []
+
+general:
+  capabilities:
+    network: true
+    xdg_runtime: false
+    ssh_auth: false
+    wayland: false
+    x11: false
+    audio: false
+    dbus: false
+    systemd: false
+    hardware: false
+    ipc_share: false
+    pid_share: false
+    keepassxc_browser_socket: false
+    user_podman: false
+    kvm: false
+  mounts:
+    extra:
+      - src: ~/.config/syncthing
+        dst: ~/.config/syncthing
+      - src: ~/.local/state/syncthing
+        dst: ~/.local/state/syncthing
+      - ~/agent-shared:agent-shared
+      - ~/device:device
+      - ~/public:public
+  env:
+    STCONFDIR: $HOME/.config/syncthing
+    STDATADIR: $HOME/.local/state/syncthing
+
+hooks:
+  run_uninstall_before_install: false
+  install:
+    - 'mkdir -p "$HOME/.config/syncthing" "$HOME/.local/state/syncthing" "$HOME/device/inbox"'
+    - '[ -f "$HOME/.config/syncthing/config.xml" ] || /usr/bin/syncthing generate --config="$HOME/.config/syncthing" --data="$HOME/.local/state/syncthing"'
+
+services:
+  # Keep exact unit name `syncthing.service` for GNOME `syncthing@gnome.2nv2u.com` applet compatibility.
+  syncthing:
+    enabled: true
+    description: "Confined Syncthing - Open Source Continuous File Synchronization"
+    cmd: /usr/bin/syncthing
+    args:
+      - "serve"
+      - "--no-browser"
+      - "--no-restart"
+      - "--logflags=0"
+    workdir: $HOME
+    slice: mypai-io.slice
+    unit:
+      part_of:
+        - mypai-io.target
+      wanted_by:
+        - mypai-io.target
+      start_limit_interval_sec: 60
+      start_limit_burst: 4
+    systemd:
+      restart: always
+      restart_sec: 1
+      timeout_stop_sec: 30
+      success_exit_status: "3 4"
+      restart_force_exit_status: "3 4"
+      restrict_suidsgid: yes
+      memory_deny_write_execute: false
+      system_call_architectures: native
+      umask: "0077"
+      syslog_identifier: syncthing

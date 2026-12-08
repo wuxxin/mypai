@@ -156,22 +156,35 @@ class DesktopBridgeClient:
         body: str,
         critical: bool = False,
         actions: list[tuple[str, str]] | None = None,
+        request_id: str | None = None,
+        kind: str = "notify",
+        options: list[str] | None = None,
+        dialog: dict[str, Any] | None = None,
     ) -> int | None:
-        res = await self._post(
-            "/v1/notify",
-            {
-                "title": title,
-                "body": body,
-                "urgency": "critical" if critical else "normal",
-                "actions": [{"id": aid, "label": label} for aid, label in (actions or [])],
-            },
-        )
+        payload: dict[str, Any] = {
+            "title": title,
+            "body": body,
+            "urgency": "critical" if critical else "normal",
+            "actions": [{"id": aid, "label": label} for aid, label in (actions or [])],
+            "kind": kind,
+        }
+        if request_id:
+            payload["request_id"] = request_id
+        if options:
+            payload["options"] = list(options)
+        if dialog:
+            payload["dialog"] = dialog
+        res = await self._post("/v1/notify", payload)
         if isinstance(res, dict) and isinstance(res.get("notification_id"), int):
             return int(res["notification_id"])
         return None
 
     async def close_notification(self, notification_id: int) -> bool:
         res = await self._post(f"/v1/notifications/{notification_id}/close", {})
+        return res is not None
+
+    async def close_request(self, request_id: str) -> bool:
+        res = await self._post(f"/v1/requests/{request_id}/close", {})
         return res is not None
 
 
@@ -208,6 +221,70 @@ class PrincipalRoutingEngine:
         self._sessions = sessions
         self._desktop = desktop_bridge or DesktopBridgeClient(config.presence.desktop_bridge_socket)
         self._presence.set_return_callback(self._handle_presence_return)
+        if hasattr(self._approvals, "set_on_resolved"):
+            self._approvals.set_on_resolved(self._on_item_resolved)
+        if self._polls is not None and hasattr(self._polls, "set_on_resolved"):
+            self._polls.set_on_resolved(self._on_item_resolved)
+
+    async def _on_item_resolved(self, item: dict[str, Any]) -> None:
+        req_id = str(item.get("id") or "").strip()
+        if req_id:
+            await self._desktop.close_request(req_id)
+        elif isinstance(item.get("desktop_notification_id"), int):
+            await self._desktop.close_notification(int(item["desktop_notification_id"]))
+
+    async def handle_desktop_dismissed(
+        self, *, request_id: str, kind: str = "approval"
+    ) -> dict[str, Any]:
+        """Fall back to Signal immediately when the user dismisses a desktop banner without answering."""
+        if kind == "approval":
+            approval = await self._approvals.get_approval(request_id)
+            if (
+                approval is not None
+                and approval.get("status") == "pending"
+                and approval.get("sent_ts") is None
+            ):
+                await self._approvals.deliver_to_channel(approval)
+                await self._log_event(
+                    "desktop_dismissed_fallback",
+                    source=str(approval.get("source") or "desktop"),
+                    channel=self._channel.name,
+                    summary=f"[approval:{request_id}] dismissed on desktop -> fell back to Signal",
+                    payload={"request_id": request_id, "kind": kind},
+                )
+                return {"ok": True, "fallback": "signal", "request_id": request_id}
+            return {"ok": True, "fallback": "noop", "request_id": request_id}
+
+        if self._polls is not None:
+            poll = await self._polls.get_poll(request_id)
+            if poll is not None and poll.get("status") == "pending" and poll.get("sent_ts") is None:
+                opts = list(poll.get("options") or [])
+                if len(opts) >= 2:
+                    send_res = await self._channel.send_poll(
+                        str(poll.get("question") or ""),
+                        opts,
+                        allow_multiple=bool(poll.get("allow_multiple", False)),
+                    )
+                else:
+                    send_res = await self._channel.send_message(
+                        f"❓ **{request_id}** ({poll.get('source', 'ask')})\n\n{poll.get('question', '')}",
+                        text_mode="styled",
+                    )
+                if send_res.sent_ts is not None and self._db is not None:
+                    await self._db.pool.execute(
+                        "UPDATE principal_polls SET sent_ts = $2, routing_target = 'signal' WHERE id = $1",
+                        request_id,
+                        send_res.sent_ts,
+                    )
+                await self._log_event(
+                    "desktop_dismissed_fallback",
+                    source=str(poll.get("source") or "desktop"),
+                    channel=self._channel.name,
+                    summary=f"[{kind}:{request_id}] dismissed on desktop -> fell back to Signal",
+                    payload={"request_id": request_id, "kind": kind},
+                )
+                return {"ok": True, "fallback": "signal", "request_id": request_id}
+        return {"ok": True, "fallback": "noop", "request_id": request_id}
 
     @property
     def presence(self) -> PrincipalPresenceState:
@@ -623,6 +700,16 @@ class PrincipalRoutingEngine:
                     (f"deny:{approval['id']}", "Deny"),
                     (f"details:{approval['id']}", "Details…"),
                 ],
+                request_id=str(approval["id"]),
+                kind="approval",
+                dialog={
+                    "kind": "approval",
+                    "request_id": str(approval["id"]),
+                    "title": title,
+                    "summary": summary,
+                    "source": source,
+                    "risk": effective_risk,
+                },
             )
             if desktop_notif_id is not None and self._db is not None:
                 await self._approvals.set_desktop_notification_id(approval["id"], desktop_notif_id)
@@ -779,6 +866,89 @@ class PrincipalRoutingEngine:
                 payload={"ask_id": ask_id, "options": clean_options},
             )
             return item
+
+        # Interactive delivery: desktop-first when desktop active (with Signal fallback on offline/dismiss)
+        if target in ("desktop", "cc_both") and self._db is not None:
+            ask_id = f"AK-{secrets.token_hex(4).upper()}"
+            actions: list[tuple[str, str]] = []
+            if 2 <= len(clean_options) <= 3 and not allow_multiple and not free_text:
+                for idx, opt in enumerate(clean_options):
+                    actions.append((f"pick:{ask_id}:{idx}", opt[:32]))
+            actions.append((f"answer:{ask_id}", "Answer on Desktop"))
+            dialog_spec: dict[str, Any] = {
+                "kind": "ask",
+                "request_id": ask_id,
+                "title": question[:120],
+                "question": question,
+                "source": source,
+                "options": clean_options,
+                "allow_multiple": allow_multiple,
+                "free_text": free_text,
+                "default_option": default_option,
+            }
+            if isinstance(meta.get("questions"), list):
+                dialog_spec["questions"] = meta["questions"]
+            desktop_nid = await self._desktop.send_notification(
+                title=f"{ask_id} — {source}",
+                body=question[:600],
+                critical=True,
+                actions=actions,
+                request_id=ask_id,
+                kind="ask",
+                options=clean_options,
+                dialog=dialog_spec,
+            )
+            if desktop_nid is not None:
+                sent_ts_val: int | None = None
+                if target == "cc_both":
+                    if len(clean_options) >= 2 and not free_text:
+                        sr = await self._channel.send_poll(
+                            question, clean_options, allow_multiple=allow_multiple
+                        )
+                    else:
+                        sr = await self._channel.send_message(
+                            f"❓ **{ask_id}** ({source})\n\n{question}", text_mode="styled"
+                        )
+                    sent_ts_val = sr.sent_ts
+                row = await self._db.pool.fetchrow(
+                    """
+                    INSERT INTO principal_polls (
+                        id, kind, source, question, options, allow_multiple, default_option,
+                        status, sent_ts, channel, idempotency_key, metadata,
+                        routing_target, desktop_notification_id, expires_at
+                    )
+                    VALUES (
+                        $1, 'ask', $2, $3, $4::jsonb, $5, $6,
+                        'pending', $7, 'desktop', $8, $9::jsonb,
+                        $10, $11, now() + make_interval(secs => $12)
+                    )
+                    RETURNING *
+                    """,
+                    ask_id,
+                    source,
+                    question,
+                    clean_options,
+                    allow_multiple,
+                    default_option,
+                    sent_ts_val,
+                    idempotency_key,
+                    meta,
+                    target,
+                    desktop_nid,
+                    float(ttl),
+                )
+                out = _row_to_dict(row)
+                out["kind"] = "ask"
+                out["routing_target"] = target
+                out["async_follow_up"] = mode == "async"
+                if mode == "wait" and self._polls is not None:
+                    final = await self._polls.wait_for_resolution(
+                        ask_id, timeout_seconds=float(ttl) + 2.0
+                    )
+                    final["kind"] = "ask"
+                    final["async_follow_up"] = False
+                    return final
+                return out
 
         # Interactive delivery: >=2 options -> native Signal poll via PollService
         if self._polls is not None and len(clean_options) >= 2 and not free_text:

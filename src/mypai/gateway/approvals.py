@@ -137,6 +137,11 @@ class ApprovalService:
         self._reaper_task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
         self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._on_resolved: Any = None
+
+    def set_on_resolved(self, callback: Any) -> None:
+        """Register an optional async callback(approval_dict) invoked on resolution."""
+        self._on_resolved = callback
 
     async def start(self) -> None:
         self._stop_event.clear()
@@ -427,6 +432,9 @@ class ApprovalService:
 
         resolved = _row_to_dict(row)
         await self._db.notify_approval_resolved(approval_id)
+
+        if self._on_resolved is not None:
+            self._spawn_bg(self._on_resolved(resolved))
 
         if resolved.get("mode") == "async" and resolved.get("callback_url"):
             self._spawn_bg(self._deliver_callback(resolved))

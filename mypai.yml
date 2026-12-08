@@ -1,14 +1,52 @@
-schema_version: 1
+schema_version: 2
 name: mypai
 engine: auto
 private_basepath: ~/agent-private
 init_default_project: true
+secrets_wait_unlock: 120
 host_seeds:
   - .gitconfig
   - { path: .config/mimeapps.list, overwrite: true }
 
+slices:
+  mypai:
+    description: "MyPAI Resource Envelope"
+  mypai-io:
+    description: "MyPAI Interactive I/O Layer (Gateway, Signal, Syncthing, Desktop Bridge)"
+    cpu_weight: 200
+  mypai-core:
+    description: "MyPAI Core Runtime Layer (Pulse, Secrets Proxy)"
+    cpu_weight: 100
+  mypai-workflows:
+    description: "MyPAI Background Workflows Layer (Dagu)"
+    cpu_weight: 50
+    memory_high: "4G"
+    memory_max: "8G"
+
+targets:
+  mypai:
+    description: "MyPAI Assistant Stack"
+    wants:
+      - mypai-io.target
+      - mypai-core.target
+      - mypai-workflows.target
+    startup_delay: 60s
+  mypai-io:
+    description: "MyPAI I/O Layer"
+    part_of:
+      - mypai.target
+  mypai-core:
+    description: "MyPAI Core Layer"
+    part_of:
+      - mypai.target
+  mypai-workflows:
+    description: "MyPAI Workflows Layer"
+    part_of:
+      - mypai.target
+
 general:
   capabilities:
+    network: true
     xdg_runtime: true
     ssh_auth: false
     wayland: false
@@ -52,6 +90,160 @@ general:
     PRINCIPAL_GATEWAY_TOKEN: "kpxc://mypai/mypai@principal-gateway.localhost"
     DAGU_AUTH_BASIC_PASSWORD: "kpxc://mypai/mypai@dagu.localhost"
 
+helpers:
+  mypai-desktop-bridge:
+    enabled: true
+    description: "MyPAI GNOME Desktop Bridge (AFK/Lock/DND & Notifications)"
+    cmd: $LAUNCHER_INSTALL_SOURCE/bin/mypai-desktop-bridge
+    args:
+      - "--socket"
+      - "$XDG_RUNTIME_DIR/mypai/desktop-bridge.sock"
+      - "--gateway-url"
+      - "http://127.0.0.1:22085"
+    slice: mypai-io.slice
+    expose_sockets:
+      - src: $XDG_RUNTIME_DIR/mypai/desktop-bridge.sock
+        dst: $XDG_RUNTIME_DIR/mypai/desktop-bridge.sock
+        ro: false
+    secrets:
+      PRINCIPAL_GATEWAY_TOKEN: "kpxc://mypai/mypai@principal-gateway.localhost"
+    unit:
+      after:
+        - graphical-session.target
+      part_of:
+        - mypai-io.target
+      wanted_by:
+        - mypai-io.target
+    systemd:
+      runtime_directory: mypai
+      runtime_directory_preserve: yes
+      restart: always
+      restart_sec: 5
+      timeout_stop_sec: 15
+
+  mypai-dbus-secrets-proxy:
+    enabled: true
+    description: "MyPAI Filtered org.freedesktop.Secret D-Bus Proxy (Headless AGY)"
+    cmd: $LAUNCHER_INSTALL_SOURCE/bin/mypai-dbus-secrets-proxy
+    args:
+      - "$XDG_RUNTIME_DIR/mypai/dbus-secrets.sock"
+    slice: mypai-core.slice
+    expose_sockets:
+      - src: $XDG_RUNTIME_DIR/mypai/dbus-secrets.sock
+        dst: $XDG_RUNTIME_DIR/mypai/dbus-secrets.sock
+        ro: false
+    unit:
+      after:
+        - graphical-session.target
+      part_of:
+        - mypai-core.target
+      wanted_by:
+        - mypai-core.target
+    systemd:
+      runtime_directory: mypai
+      runtime_directory_preserve: yes
+      restart: always
+      restart_sec: 5
+      timeout_stop_sec: 10
+
+services:
+  mypai-gateway:
+    enabled: true
+    description: "MyPAI Principal Gateway (:22085)"
+    cmd: $HOME/.local/bin/mypai-principal-gateway
+    args:
+      - "--config"
+      - "$HOME/.config/mypai/gateway.yml"
+    workdir: $LIFEOS_CWD
+    slice: mypai-io.slice
+    helpers:
+      - mypai-desktop-bridge
+    mounts:
+      extra:
+        - ~/device:device
+    secrets:
+      GH_TOKEN: null
+      HF_TOKEN: null
+      DAGU_AUTH_BASIC_PASSWORD: null
+      SIGNAL_OWNER_UUID: "kpxc://mypai/mypai@principal-signal-owner.localhost"
+      SIGNAL_REST_TOKEN: "kpxc://mypai/mypai@signal-rest-api.localhost"
+    unit:
+      after:
+        - mypai-desktop-bridge.service
+        - mypai-signal-cli.service
+        - mypai-signal-rest-api.service
+        - syncthing.service
+      wants:
+        - mypai-desktop-bridge.service
+        - mypai-signal-cli.service
+        - mypai-signal-rest-api.service
+        - syncthing.service
+      part_of:
+        - mypai-io.target
+      wanted_by:
+        - mypai-io.target
+    systemd:
+      restart: always
+      restart_sec: 5
+      timeout_stop_sec: 30
+
+  mypai-pulse:
+    enabled: true
+    description: "MyPAI LifeOS Pulse Hooks & Observability Server (:31337)"
+    cmd: /usr/bin/bun
+    args:
+      - "run"
+      - "--cwd"
+      - "$LIFEOS_DIR/PULSE"
+      - "pulse.ts"
+    workdir: $LIFEOS_CWD
+    slice: mypai-core.slice
+    secrets:
+      GH_TOKEN: null
+      HF_TOKEN: null
+      DAGU_AUTH_BASIC_PASSWORD: null
+    unit:
+      part_of:
+        - mypai-core.target
+      wanted_by:
+        - mypai-core.target
+    systemd:
+      restart: always
+      restart_sec: 5
+      timeout_stop_sec: 30
+
+  mypai-dagu:
+    enabled: true
+    description: "MyPAI Dagu Workflow Engine (:22080)"
+    cmd: /usr/bin/dagu
+    args:
+      - "start-all"
+      - "--config"
+      - "$HOME/.config/dagu/config.yaml"
+    workdir: $LIFEOS_CWD
+    slice: mypai-workflows.slice
+    helpers:
+      - mypai-dbus-secrets-proxy
+    env:
+      DBUS_SESSION_BUS_ADDRESS: "unix:path=$XDG_RUNTIME_DIR/mypai/dbus-secrets.sock"
+    secrets:
+      HF_TOKEN: null
+    unit:
+      after:
+        - mypai-dbus-secrets-proxy.service
+        - mypai-gateway.service
+      wants:
+        - mypai-dbus-secrets-proxy.service
+        - mypai-gateway.service
+      part_of:
+        - mypai-workflows.target
+      wanted_by:
+        - mypai-workflows.target
+    systemd:
+      restart: always
+      restart_sec: 5
+      timeout_stop_sec: 30
+
 profiles:
   antigravity-gui:
     capabilities:
@@ -66,10 +258,17 @@ profiles:
       BROWSER: librewolf
     secrets: {}
 
+  headless-agy:
+    helpers:
+      - mypai-dbus-secrets-proxy
+    env:
+      DBUS_SESSION_BUS_ADDRESS: "unix:path=$XDG_RUNTIME_DIR/mypai/dbus-secrets.sock"
+    secrets: {}
+
 hooks:
   run_uninstall_before_install: true
   uninstall:
-    - 'rm -f "$HOME/.local/bin/"{arbor,coordinator,executor,openadapt,review-research,run-research,membank-ctl,claude,ephemeral-omp,ephemeral-agy,lifeos,ephemeral-lifeos,lifeos-workflows-tick,lifeos-state-prune,local-media-mcp,local-tools,local-tools-mcp,lifeos-mcp,harness-mcp,peers-mcp,mypai-principal-gateway,lifeos-principal-mcp,principal-mcp,principal-notify,principal-approval,principal-poll,dagu-mcp,workflow-mcp}'
+    - 'rm -f "$HOME/.local/bin/"{arbor,coordinator,executor,openadapt,review-research,run-research,membank-ctl,claude,ephemeral-omp,ephemeral-agy,lifeos,ephemeral-lifeos,lifeos-workflows-tick,lifeos-state-prune,local-media-mcp,local-tools,local-tools-mcp,lifeos-mcp,harness-mcp,peers-mcp,mypai-principal-gateway,mypai-desktop-bridge,mypai-dbus-secrets-proxy,lifeos-principal-mcp,principal-mcp,principal-notify,principal-approval,principal-poll,dagu-mcp,workflow-mcp}'
     - 'rm -rf "$OMP_PYTHON_VENV"'
   install:
     - 'mkdir -p "$HOME/.local/bin" "$HOME/.omp/agent" "$HOME/.gemini/config" "$HOME/.gemini/antigravity" "$HOME/.config/dagu/dags" "$HOME/.config/mypai"'
@@ -91,47 +290,12 @@ hooks:
     - 'cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/membank-ctl" "$HOME/.local/bin/membank-ctl" && chmod +x "$HOME/.local/bin/membank-ctl"'
     - 'cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/claude-shim.py" "$HOME/.local/bin/claude" && chmod +x "$HOME/.local/bin/claude"'
     - 'rm -f "$HOME/.local/bin/"{local-media-mcp,local-tools,lifeos-principal-mcp,dagu-mcp}'
-    - 'for s in lifeos ephemeral-omp ephemeral-agy ephemeral-lifeos lifeos-state-prune local-tools-mcp peers-mcp mypai-principal-gateway principal-mcp principal-notify principal-approval principal-poll workflow-mcp; do cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/$s" "$HOME/.local/bin/$s" && chmod +x "$HOME/.local/bin/$s"; done'
+    - 'for s in lifeos ephemeral-omp ephemeral-agy ephemeral-lifeos lifeos-state-prune local-tools-mcp peers-mcp mypai-principal-gateway mypai-desktop-bridge mypai-dbus-secrets-proxy principal-mcp principal-notify principal-approval principal-poll workflow-mcp; do cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/$s" "$HOME/.local/bin/$s" && chmod +x "$HOME/.local/bin/$s"; done'
     - 'if [ -f "${LAUNCHER_INSTALL_SOURCE:-.}/config/gateway.yml" ]; then cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/config/gateway.yml" "$HOME/.config/mypai/gateway.yml"; fi'
     - 'if [ -f "${LAUNCHER_INSTALL_SOURCE:-.}/workflows/dagu/config.yaml" ]; then cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/workflows/dagu/config.yaml" "$HOME/.config/dagu/config.yaml"; fi'
     - 'if [ -f "${LAUNCHER_INSTALL_SOURCE:-.}/workflows/dagu/base.yaml" ]; then cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/workflows/dagu/base.yaml" "$HOME/.config/dagu/base.yaml"; fi'
     - 'if [ -d "${LAUNCHER_INSTALL_SOURCE:-.}/workflows/dagu/dags" ]; then cp -rf "${LAUNCHER_INSTALL_SOURCE:-.}/workflows/dagu/dags/." "$HOME/.config/dagu/dags/"; fi'
     - 'if [ -f "$HOME/.claude/package.json" ]; then cd "$HOME/.claude" && bun install; fi'
-
-service:
-  enabled: true
-  cmd: /usr/bin/bun
-  args: ["run", "--cwd", "$LIFEOS_DIR/PULSE", "pulse.ts"]
-  workdir: $LIFEOS_CWD
-  capabilities: {}
-  mounts: {}
-  env: {}
-  secrets:
-    SIGNAL_OWNER_UUID: "kpxc://mypai/mypai@principal-signal-owner.localhost"
-  sidecars:
-    - name: mypai-principal-gateway
-      cmd: $HOME/.local/bin/mypai-principal-gateway
-      args: ["--config", "$HOME/.config/mypai/gateway.yml"]
-      env:
-        GH_TOKEN:
-        HF_TOKEN:
-    - name: dagu
-      cmd: /usr/bin/dagu
-      args: ["start-all", "--config", "$HOME/.config/dagu/config.yaml"]
-      env:
-        HF_TOKEN:
-
-isolated_helper:
-  enabled: false
-  cmd: /usr/bin/python3
-  args: ["$LAUNCHER_INSTALL_SOURCE/bin/mypai-host-helper.py"]
-  expose_sockets:
-    - src: $XDG_RUNTIME_DIR/mypai-helper/helper.sock
-      dst: $XDG_RUNTIME_DIR/mypai-helper/helper.sock
-      ro: false
-  mounts: {}
-  env: {}
-  secrets: {}
 
 wrapper:
   - omp

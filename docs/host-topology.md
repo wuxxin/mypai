@@ -46,9 +46,23 @@ flowchart LR
 
 - **No `launchd`, no `cron` daemon, no macOS APIs** (`osascript`, `pbcopy`, Keychain, Seatbelt, iMessage, HealthKit, menubar).
 - **Systemd user bus boundary:** `sandbox-ctl` mounts a private `TemporaryFileSystem=/run/user/1000` exposing only named sockets (PipeWire, PulseAudio, Podman) — `/run/user/1000/bus` is absent *inside* interactive sessions, so `systemctl --user` fails there by design.
-- **Two process-visibility domains:** Every interactive `omp`/`agy` session runs in its own sandboxed transient unit; `mypai.service` runs Pulse (`:31337`, hooks/observability HTTP server) alongside two supervised sidecars — `mypai-principal-gateway --config $HOME/.config/mypai/gateway.yml` (`:22085`) and `dagu start-all --config $HOME/.config/dagu/config.yaml` (`:22080`) — inside the persistent service sandbox (`hooks.install` syncs `config/gateway.yml` → `~/.config/mypai/gateway.yml`, where `sessions:` declares on-demand `principal-chat` and `peer-controller` at `0 MiB` `omp` RAM when `idle`). They share files, logs, and localhost ports, but `/proc/<pid>/environ` returns `EACCES` across sandboxes. Anything keyed on `PI_SESSION_ID` env tags therefore runs **in-process** inside `OmpHooksBridge.ts` (the 120 s `SessionTree.ts` reaper loop).
-- **Secrets:** macOS Keychain is replaced by host-side KeePassXC injection (`sandbox-ctl secret` + `mypai-secrets.service` → RAM-only `0600` `%t/sandbox-ctl/mypai.env`, never touching disk and never exposing KeePassXC inside the sandbox) + `omp` native `secrets.enabled` SIMD value redaction. Zero raw keys sit in `<configRoot>/.env`.
+- **Two process-visibility domains:** Every interactive `omp`/`agy` session runs in its own sandboxed transient unit, while persistent background services run in a **3-layer systemd `--user` split** managed by three declarative `sandbox-ctl` v2 YAML configs at the repo root (`mypai.yml`, `signal.yml` replacing `signal-ctl` with `SC_ACCOUNT` + `AUTH_TOKEN` from KeePassXC, and `syncthing.yml` replacing `syncthing-ctl`). Interactive sandboxes and service units share files, logs, and localhost ports, but `/proc/<pid>/environ` returns `EACCES` across sandboxes. Anything keyed on `PI_SESSION_ID` env tags therefore runs **in-process** inside `OmpHooksBridge.ts` (the 120 s `SessionTree.ts` reaper loop).
+- **Secrets:** macOS Keychain is replaced by host-side KeePassXC injection (`sandbox-ctl secret` + per-unit `<unit>-secrets.service` with `--wait-unlock 120` → RAM-only `0600` `%t/sandbox-ctl/<unit>.env`, non-cmdline `--setenv=KEY` / child env for transient runs, never touching disk and never exposing KeePassXC inside sandboxes) + `omp` native `secrets.enabled` SIMD value redaction. Zero raw keys sit in `<configRoot>/.env`.
 - **Linux `seccomp` file-change tracking (`omp >=19.4.1.r122`):** Works out of the box under both `sandbox-ctl` engines (`systemd` and `bwrap`); keep `seccomp`/`process_vm_readv`/`ioctl` unblocked, avoid `ProtectProc=noaccess`/`ProcSubset=pid`, and keep host `kernel.yama.ptrace_scope <= 1`. See [`docs/omp-runtime.md`](omp-runtime.md#5-linux-seccomp-file-change-tracking-sandbox-requirements) for the full contract.
+
+### 3-Layer systemd `--user` Split & Least-Privilege Sockets (Phase 5 M4)
+
+`mypai.slice` / `mypai.target` coordinates three resource-isolated layers (`wants: [mypai-io.target, mypai-core.target, mypai-workflows.target]`):
+
+- **Boot delay vs. manual start:** `mypai.timer` (`startup_delay: 60s`, `OnActiveSec=60s`) delays automatic login startup so KeePassXC unlocks cleanly before secret-bearing services initialize, while manual `systemctl --user start mypai.target` starts immediately.
+- **`mypai-io.{slice,target}` (`CPUWeight=200`):** `mypai-gateway` (`mypai-principal-gateway --config $HOME/.config/mypai/gateway.yml`), `mypai-desktop-bridge` (host companion helper), `mypai-signal-cli` (`:20888`), `mypai-signal-rest-api` (`:20889`, `signal.yml`), and `syncthing` (`syncthing.yml`, keeping the exact unit name `syncthing.service` for GNOME `syncthing@gnome.2nv2u.com` applet compatibility).
+- **`mypai-core.{slice,target}` (`CPUWeight=100`):** `mypai-pulse` (Pulse `:31337`, hooks/observability HTTP server) and `mypai-dbus-secrets-proxy` (host companion helper).
+- **`mypai-workflows.{slice,target}` (`CPUWeight=50`, `MemoryHigh=4G`, `MemoryMax=8G`):** `mypai-dagu` (`dagu start-all --config $HOME/.config/dagu/config.yaml`, `:22080`).
+
+Least-privilege socket mounting keeps helper sockets strictly scoped to the consumers that need them (`helpers:` opt-in):
+
+- **`desktop-bridge.sock` (`$XDG_RUNTIME_DIR/mypai/desktop-bridge.sock`):** Exposed by `mypai-desktop-bridge` (which has zero keyring or `org.freedesktop.secrets` access) and mounted **only** into `mypai-gateway`.
+- **`dbus-secrets.sock` (`$XDG_RUNTIME_DIR/mypai/dbus-secrets.sock`):** Exposed by `mypai-dbus-secrets-proxy` using upstream `xdg-dbus-proxy` strictly filtered to `org.freedesktop.Secret.*` (and `org.freedesktop.DBus.{Properties,Introspectable}.*` on `org.freedesktop.secrets`, blocking `org.gnome.keyring.*` and all other session bus services), and mounted **only** into `mypai-dagu` and `profiles.headless-agy`.
 
 ---
 
@@ -56,13 +70,13 @@ flowchart LR
 
 All local services use unprivileged ports in **`20000`–`29000`** (below Linux's `32768–60999` ephemeral socket range) plus Pulse on `31337` and PostgreSQL on `5432`. Host inference & integration ports are owned by [`submodules/agents-shared/README.md`](../submodules/agents-shared/README.md#services); this table is the **complete unified map** including MyPAI's own control & workflow plane.
 
-### MyPAI Control, Gateway & Workflow Plane (`mypai.service` + PostgreSQL)
+### MyPAI Control, Gateway & Workflow Plane (`mypai-{io,core,workflows}.target` + PostgreSQL)
 
 | Port | Service | Status | Role |
 | ---: | :--- | :--- | :--- |
-| [`31337`](http://localhost:31337) | Pulse (`bun`, `mypai.service`) | Active | Strictly hooks/observability HTTP server (`observability.ts`, VoiceServer, telemetry; job clocks retired to Dagu) |
-| [`22085`](http://localhost:22085/health) | `mypai-principal-gateway` (`mypai.service` sidecar, `--config $HOME/.config/mypai/gateway.yml`) | Active | Deterministic Signal I/O, Track 2 presence/delegated routing, `PARKED` queue, read-only `/ui`, generic named sessions (`0 MiB` when `idle`) |
-| [`22080`](http://localhost:22080) | `Dagu` v2.28.1 (`mypai.service` sidecar, `--config $HOME/.config/dagu/config.yaml`) | Active | Workflow engine, Web UI, LifeOS & user scheduler (`local`/`cloud` queues), built-in `/mcp` |
+| [`31337`](http://localhost:31337) | Pulse (`bun`, `mypai-pulse.service`, `mypai-core.slice`) | Active | Strictly hooks/observability HTTP server (`observability.ts`, VoiceServer, telemetry; job clocks retired to Dagu) |
+| [`22085`](http://localhost:22085/health) | `mypai-principal-gateway` (`mypai-gateway.service`, `mypai-io.slice`) | Active | Deterministic Signal I/O, desktop bridge client, Track 2 presence/delegated routing, `PARKED` queue, read-only `/ui`, generic named sessions (`0 MiB` when `idle`) |
+| [`22080`](http://localhost:22080) | `Dagu` v2.28.1 (`mypai-dagu.service`, `mypai-workflows.slice`) | Active | Workflow engine, Web UI, LifeOS & user scheduler (`local`/`cloud` queues), built-in `/mcp` |
 | `5432` | PostgreSQL 18 (`pgvector` + `pgroonga`) | Active | `mypai_gateway` state, approvals, dedup, hybrid RRF chat recall (TCP wire protocol) |
 
 ### Host Inference & Integration Plane (`submodules/agents-shared`)
@@ -76,8 +90,8 @@ All local services use unprivileged ports in **`20000`–`29000`** (below Linux'
 | [`20090`](http://localhost:20090) | `local-speech-to-text` (`whisper-server`) | Active | `ggml-large-v3-turbo-q5_0` (iGPU `vulkan0`) |
 | [`20095`](http://localhost:20095) | `local-text-to-speech` (`kokoro-onnx`) | Active | Kokoro-82M default (`CPU`; `af_heart`, `df_victoria`); `qwen3-tts` switchable via `TTS_ENGINE` |
 | [`20100`](http://localhost:20100) | `local-image` (`sd-server`) | Disabled | `z_image_turbo-Q8_0` + `ae.safetensors` + `Qwen3-4B` (on-demand `vulkan0,te=cpu`) |
-| `20887` / [`20888`](http://localhost:20888) / [`20889`](http://localhost:20889) | `signal-cli` (TCP / HTTP SSE / Go REST) | Active | Signal daemon & REST API (`20887` TCP, `:20888` SSE, `:20889` REST) |
-| [`8384`](http://localhost:8384) / `22000` | Syncthing UI / Sync | Active | Peer-to-peer phone/host file sync (`:8384` Web UI, `22000` sync) |
+| `20887` / [`20888`](http://localhost:20888) / [`20889`](http://localhost:20889) | `signal-cli` (`mypai-signal-cli`, `mypai-signal-rest-api` v0.102, `signal.yml`) | Active | Signal daemon & REST API (`20887` TCP, `:20888` SSE, `:20889` REST, `mypai-io.slice`) |
+| [`8384`](http://localhost:8384) / `22000` | Syncthing UI / Sync (`syncthing.service`, `syncthing.yml`) | Active | Peer-to-peer phone/host file sync (`:8384` Web UI, `22000` sync, `mypai-io.slice`) |
 | [`28888`](http://localhost:28888) / [`28889`](http://localhost:28889) | Hindsight / Worker | Inactive | Retired memory plane fallback |
 
 *(Retired Gen-2 ports: `28080`/`28081` `aoe`, `28823`/`28824` `amux-server`, `9810` `cc-connect`.)*
