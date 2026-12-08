@@ -215,6 +215,16 @@ class InboundRouter:
         """Main entrypoint for all allowlisted, deduplicated inbound events."""
         if self._presence is not None and event.channel == "signal":
             self._presence.record_mobile_input()
+        if (
+            event.channel == "signal"
+            and event.event_kind in ("message", "attachment")
+            and event.envelope_ts > 0
+            and hasattr(self._channel, "send_read_receipt")
+        ):
+            self._spawn_bg(
+                self._channel.send_read_receipt(event.envelope_ts),
+                name=f"read-receipt-{event.envelope_ts}",
+            )
 
         # Priority 1: Emoji reaction on pending approval sent_ts (0 ms)
         if event.event_kind == "reaction":

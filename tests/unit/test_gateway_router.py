@@ -53,6 +53,10 @@ class _FakeChannel:
     async def send_typing(self, *, active: bool = True) -> None:
         return None
 
+    async def send_read_receipt(self, target_ts: int) -> None:
+        self.read_receipts = getattr(self, "read_receipts", [])
+        self.read_receipts.append(target_ts)
+
     async def send_poll(
         self,
         question: str,

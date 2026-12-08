@@ -178,6 +178,7 @@ class LifeOSChatController:
         self._active_ui_tasks: dict[str, asyncio.Task[None]] = {}
         self._typing_task: asyncio.Task[None] | None = None
         self._typing_active: bool = False
+        self._typing_sent: bool = False
         self._bg_tasks: set[asyncio.Task[Any]] = set()
 
         self._rpc_seq: int = 0
@@ -724,11 +725,16 @@ class LifeOSChatController:
     async def _start_typing_loop(self) -> None:
         await self._stop_typing_loop()
         self._typing_active = True
+        self._typing_sent = False
+        initial_delay = max(0.0, float(self._cfg.chat_typing_delay_seconds))
 
         async def _loop() -> None:
+            if initial_delay > 0.0:
+                await asyncio.sleep(initial_delay)
             while True:
                 try:
                     await self._channel.send_typing(active=True)
+                    self._typing_sent = True
                 except Exception:
                     pass
                 await asyncio.sleep(max(1.0, self._cfg.chat_typing_interval_seconds))
@@ -736,8 +742,9 @@ class LifeOSChatController:
         self._typing_task = asyncio.create_task(_loop(), name=f"{self._spec.name}-typing")
 
     async def _stop_typing_loop(self) -> None:
-        was_active = self._typing_active or self._typing_task is not None
+        was_sent = self._typing_sent
         self._typing_active = False
+        self._typing_sent = False
         if self._typing_task is not None:
             self._typing_task.cancel()
             try:
@@ -745,7 +752,7 @@ class LifeOSChatController:
             except asyncio.CancelledError:
                 pass
             self._typing_task = None
-        if was_active:
+        if was_sent:
             try:
                 await self._channel.send_typing(active=False)
             except Exception:

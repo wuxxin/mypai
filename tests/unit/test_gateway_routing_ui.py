@@ -46,6 +46,9 @@ class _MemChannel:
     async def send_typing(self, *, active: bool = True) -> None:
         return None
 
+    async def send_read_receipt(self, target_ts: int) -> None:
+        return None
+
     async def send_poll(self, question: str, options: list[str], **kwargs: Any) -> OutboundResult:
         self.polls.append({"question": question, "options": options, **kwargs})
         return OutboundResult(channel="signal", sent_ts=1700000050000 + len(self.polls))

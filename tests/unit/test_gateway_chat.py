@@ -164,6 +164,9 @@ class _FakeChannel:
     async def send_typing(self, *, active: bool = True) -> None:
         self.typing_events.append(active)
 
+    async def send_read_receipt(self, target_ts: int) -> None:
+        return None
+
     async def send_poll(
         self,
         question: str,
@@ -347,7 +350,7 @@ async def test_chat_controller_lifecycle_notify_first_fallback_and_images(tmp_pa
     img_file = tmp_path / "sample.png"
     img_file.write_bytes(b"\x89PNG\r\n\x1a\nfakepng")
 
-    cfg = GatewayConfig(chat_typing_interval_seconds=1.0)
+    cfg = GatewayConfig(chat_typing_delay_seconds=0.0, chat_typing_interval_seconds=1.0)
     spec = NamedSessionConfig(
         name="principal-chat",
         kind="chat",
@@ -870,7 +873,7 @@ async def test_rpc_large_frame_prompt_error_dict_timeout_and_typing_http(tmp_pat
     finally:
         await ctrl_to.stop()
 
-    # 4. SignalChannel.send_typing PUT/DELETE HTTP contract
+    # 4. SignalChannel.send_typing PUT/DELETE + send_read_receipt POST HTTP contract
     typing_reqs: list[tuple[str, str, dict[str, Any]]] = []
 
     def _sig_handler(req: httpx.Request) -> httpx.Response:
@@ -881,7 +884,31 @@ async def test_rpc_large_frame_prompt_error_dict_timeout_and_typing_http(tmp_pat
         sig = SignalChannel(cfg, None, lambda _e: asyncio.sleep(0), http_client=hc)  # type: ignore[arg-type]
         await sig.send_typing(active=True)
         await sig.send_typing(active=False)
+        await sig.send_read_receipt(1700001234567)
 
-    assert len(typing_reqs) == 2
+    assert len(typing_reqs) == 3
     assert typing_reqs[0] == ("PUT", "/v1/typing-indicator/+491234", {"recipient": OWNER})
     assert typing_reqs[1] == ("DELETE", "/v1/typing-indicator/+491234", {"recipient": OWNER})
+    assert typing_reqs[2] == (
+        "POST",
+        "/v1/receipts/+491234",
+        {"recipient": OWNER, "receipt_type": "read", "timestamp": 1700001234567},
+    )
+
+    # 5. Delayed typing indicator: fast turns (<delay) emit no typing PUT/DELETE; slow turns emit True->False
+    ch_fast = _FakeChannel()
+    ctrl_delay = LifeOSChatController(
+        GatewayConfig(chat_typing_delay_seconds=0.08, chat_typing_interval_seconds=1.0),
+        None,
+        ch_fast,
+        session_config=spec,
+    )
+    await ctrl_delay._start_typing_loop()
+    await asyncio.sleep(0.02)
+    await ctrl_delay._stop_typing_loop()
+    assert ch_fast.typing_events == []
+
+    await ctrl_delay._start_typing_loop()
+    await asyncio.sleep(0.12)
+    await ctrl_delay._stop_typing_loop()
+    assert ch_fast.typing_events == [True, False]

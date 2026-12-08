@@ -32,7 +32,8 @@
 
 ### Secrets UX & Systemd Resilience
 
-- **Native Python KeePassXC Browser Protocol client evaluation:** Replace remaining `git-credential-keepassxc` desktop popups on `sandbox-ctl secret-export` with a native Python KeePassXC Browser Protocol client or single batched host resolver.
+- [x] **Native Python `PyNaCl` KeePassXC Browser Protocol client (`sandbox-ctl`):** Replaced `git-credential-keepassxc` completely with a native `nacl.public` UNIX-socket client (`KeePassXCClient` + `0600` `~/.config/sandbox-ctl/keepassxc-association.json`, single persistent socket reuse, `triggerUnlock`, `set-login`, `get-totp`, and offline mock-server tests).
+- [x] **Desktop `Later` label + Signal read receipts & 5s delayed typing:** Renamed Desktop dialog `Defer` button to `Later`, added silent Signal read receipts (`POST /v1/receipts/{account}`) on inbound messages, and delayed Signal typing indicator start by `5s` (`chat_typing_delay_seconds`).
 - **Suspend/resume secret-unlock resilience:** `mypai-dagu.service` (and other services requiring KeePassXC secrets) can fail on auto-restart right after host wakeup while only GNOME Keyring is unlocked and KeePassXC still awaits unlock; consider waiting/retrying on unlock or deferring restart.
 
 ### Post-Phase-5 / Cleanup

@@ -216,7 +216,7 @@ def run_gtk_dialog(spec: DialogSpec) -> dict[str, Any] | None:
             bar.set_margin_end(18)
 
             cancel_btn = Gtk.Button(label="Cancel")
-            defer_btn = Gtk.Button(label="Defer")
+            defer_btn = Gtk.Button(label="Later")
             defer_btn.set_tooltip_text("Pause TTL and return to this later (/unpark)")
             spacer = Gtk.Box()
             spacer.set_hexpand(True)
@@ -308,7 +308,7 @@ def run_gtk_dialog(spec: DialogSpec) -> dict[str, Any] | None:
             bar.set_margin_end(18)
 
             cancel_btn = Gtk.Button(label="Cancel")
-            defer_btn = Gtk.Button(label="Defer")
+            defer_btn = Gtk.Button(label="Later")
             defer_btn.set_tooltip_text("Pause TTL and return to this later (/unpark)")
             spacer = Gtk.Box()
             spacer.set_hexpand(True)

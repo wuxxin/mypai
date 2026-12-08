@@ -376,6 +376,7 @@ class GatewayConfig(BaseSettings):
 
     # Phase 4/5: Chat recall & runtime defaults (named sessions live in config/gateway.yml)
     chat_turn_timeout_seconds: float = 300.0  # 5 min max wait per RPC turn
+    chat_typing_delay_seconds: float = 5.0
     chat_typing_interval_seconds: float = 10.0
     chat_embedding_model: str = "qwen3-embedding"
     chat_summary_model: str = Field(

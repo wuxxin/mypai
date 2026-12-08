@@ -401,6 +401,28 @@ class SignalChannel:
         except Exception:
             log.debug("Signal typing indicator (%s) failed (non-fatal)", method, exc_info=True)
 
+    async def send_read_receipt(self, target_ts: int) -> None:
+        """Send a silent Signal read receipt (double filled checkmarks) for an inbound message."""
+        account = await self._resolve_account_if_unset()
+        if not account or not self._cfg.signal_owner_uuid or target_ts <= 0:
+            return
+        url = f"{self._cfg.signal_rest_url.rstrip('/')}/v1/receipts/{account}"
+        body = {
+            "recipient": self._cfg.signal_owner_uuid,
+            "receipt_type": "read",
+            "timestamp": int(target_ts),
+        }
+        try:
+            resp = await self._client.post(
+                url,
+                json=body,
+                headers=self._rest_headers(),
+                timeout=5.0,
+            )
+            resp.raise_for_status()
+        except Exception:
+            log.debug("Signal read receipt for ts=%s failed (non-fatal)", target_ts, exc_info=True)
+
     async def send_poll(
         self,
         question: str,
