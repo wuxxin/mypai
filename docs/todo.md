@@ -27,18 +27,22 @@
 - [x] **Desktop `Later` label + Signal read receipts & 5s delayed typing:** Renamed Desktop dialog `Defer` button to `Later`, added silent Signal read receipts (`POST /v1/receipts/{account}`) on inbound messages, and delayed Signal typing indicator start by `5s` (`chat_typing_delay_seconds`).
 - [x] **Strata pre-sleep KV flush + full VRAM/RAM unload (`submodules/agents-shared`):** Updated `scripts/strata-launcher.py` (`SIGUSR1` runs `CLEAR_CACHE` to SSD `conv-spill` then `svc.unload_waiting(5.0)` on a daemon thread, releasing ~23.8 GiB RX 7900 XTX VRAM + ~74 GiB pinned host RAM while keeping `:20080` up for transparent reload) and `/usr/lib/systemd/system-sleep/local-chat-strata.sh` (moved barrier from `/tmp/strata-reclaimed` to `/run/user/<uid>/strata-reclaimed`, raised wait to `30s`), fixing S3 `amdgpu`/`ttm_pool_alloc` suspend deadlocks; also expanded host `rpool/data/user-cache` quota to `60G`, disabled all `com.sun:auto-snapshot*` labels, and cleared stale cache files so Strata's SSD spill tier stays active.
 
+- [x] **Docs consolidation (done):** retired `docs/phase*.md`, folded durable content into `architecture.md`, `execution-tiers.md`, `sandbox-manifests.md`, `principal-gateway.md` (design contract), added `mcp-servers.md`, `services.md`, `e2e-testing.md`, `history.md`, and redrew `diagrams.md` plus the whole-system flow in `architecture.md`. Claims were checked against source (`src/mypai/mcp/*`, `config/gateway.yml`, `mypai.yml`, Dagu config and DAGs).
+
 ### Remaining Post-Phase-5 Backlog  / Cleanup
 
-- [x] **Docs consolidation (done):** retired `docs/phase*.md`, folded durable content into `architecture.md`, `execution-tiers.md`, `sandbox-manifests.md`, `principal-gateway.md` (design contract), added `mcp-servers.md`, `services.md`, `e2e-testing.md`, `history.md`, and redrew `diagrams.md` plus the whole-system flow in `architecture.md`. Claims were checked against source (`src/mypai/mcp/*`, `config/gateway.yml`, `mypai.yml`, Dagu config and DAGs).
+- [x] changed some default emoji for listening /transcribing, and late arivals and emoji for chat agent for longer thinking expected, docs maybe inacurate, emoji where changed to have a good readable reaction emoji, because reactions are very tiny, and background specific.
 
 - **Suspend/resume secret-unlock resilience:** `mypai-dagu.service` (and other services requiring KeePassXC secrets) can fail on auto-restart right after host wakeup while only GNOME Keyring is unlocked and KeePassXC still awaits unlock; consider waiting/retrying on unlock or deferring restart.
 
 - Remove legacy migration code and v1 compatibility shims that have already run once the live Phase 5 soak period is verified (e.g., old `.env` / v1 singular `service:` fallbacks and retired unit migration helpers).
 - Interactive `~/agent-private/lifeos` git cleanup.
 
-- 5-Domain Architecture Code Review (review-work P0–P3 subagents across Gateway/Routing/Security, Desktop Bridge/Inspector/UI, MCP Spine + RPC, sandbox-ctl/Manifests/Dagu, and TypeScript Extensions + LifeOS Overlay).
+- 5-Domain Architecture Code Review (review-work P0–P3 subagents across Gateway/Routing/Security, Desktop Bridge/Inspector/UI, MCP Spine + RPC, sandbox-ctl/Manifests/Dagu, and TypeScript Extensions + LifeOS Overlay). or maybe later after phase 6
 
 ## Phase 6 Backlog
+
+- gateway api looks unclear, also get rid of poll where our more ask and ask_question is not missleading (so except real signal related code), but the gateway api should be neutral, harness similar to notification, approval, ask, or ask-.question 
 
 - consolidate dagu-agy, dagu-lifeos, dagu-omp, ephermeral-agy epehermal-lifeos, ephemeral-omp, lifeos into
   omp-call --local --cloud --ephemeral --silent --dagu --lifeos (only on --local)
@@ -62,6 +66,7 @@ make it callable from the principal gateway only, and make the principal gateway
 
 + look at gnome notifications, how much text usually fits and make use of the big emoji, (keep it to one), thats eiterh in the middle or right end of very short text, estimate no emotion Characters, and with emojis, maybe they are more or less same, we should always try to hit the first characters plus emojis with a real user valuable information
 
++ once scope is decided and feature paths are done, split into fitting milestones, for smoth development and upgrade path
 
 ### Submodules / Strata
 
