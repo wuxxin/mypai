@@ -8,7 +8,7 @@
   - `config/gateway.yml`, generic named sessions (`principal-chat`, `peer-controller`), Track 2 unified routing (`PrincipalPresenceState`, `HIGH-RISK` CC, 30s fail-safe `approver:` delegation, `PARKED` paused-TTL queue, deferred digest), read-only Control Plane Web UI (`:22085/ui`), `PrincipalIoExtension.ts` split, and 5 scheduled LifeOS Dagu DAGs.
   - `sandbox-ctl` schema v2, 3-layer systemd `--user` split (`mypai.yml`, `signal.yml`, `syncthing.yml` + `mypai.timer` `60s`), `mypai-desktop-bridge`, `mypai-dbus-secrets-proxy`, and `signal-cli-rest-api` v0.102 (`AUTH_TOKEN` enforced).
 
-- **Implemented in M5 (Sign-Off Complete — see [`docs/phase5-handoff.md`](phase5-handoff.md)):**
+- **Implemented in M5 (Sign-Off Complete — see [History](history.md)):**
 
   - Syncthing `python-watchfiles` drop-folder watcher (`src/mypai/gateway/channels/syncthing.py`, `~/device/inbox`, startup `mtime_ns` watermark, 4s debounce, >5-file resync-storm cap).
   - Signal `Last-Event-ID` SSE resume + clean-EOF backoff, `poll_cleanup: remote_delete`, multi-select `👍`/`👎` finalization, split outcome UX, v0.102 `/v1/accounts` object auto-discovery, opt-in `presence.mobile_burst_dnd`, and thin host `bin/signal-ctl` wrapper.
@@ -29,12 +29,12 @@
 
 ### Remaining Post-Phase-5 Backlog  / Cleanup
 
+- [x] **Docs consolidation (done):** retired `docs/phase*.md`, folded durable content into `architecture.md`, `execution-tiers.md`, `sandbox-manifests.md`, `principal-gateway.md` (design contract), added `mcp-servers.md`, `services.md`, `e2e-testing.md`, `history.md`, and redrew `diagrams.md` plus the whole-system flow in `architecture.md`. Claims were checked against source (`src/mypai/mcp/*`, `config/gateway.yml`, `mypai.yml`, Dagu config and DAGs).
+
 - **Suspend/resume secret-unlock resilience:** `mypai-dagu.service` (and other services requiring KeePassXC secrets) can fail on auto-restart right after host wakeup while only GNOME Keyring is unlocked and KeePassXC still awaits unlock; consider waiting/retrying on unlock or deferring restart.
 
 - Remove legacy migration code and v1 compatibility shims that have already run once the live Phase 5 soak period is verified (e.g., old `.env` / v1 singular `service:` fallbacks and retired unit migration helpers).
 - Interactive `~/agent-private/lifeos` git cleanup.
-
-- Docs Consolidation Subagent — retire docs/phase*.md, integrate durable knowledge, and add dedicated MyPAI MCPs, MyPAI Services, and Full Interactive E2E Testing (Antigravity-GUI + Principal) pages.
 
 - 5-Domain Architecture Code Review (review-work P0–P3 subagents across Gateway/Routing/Security, Desktop Bridge/Inspector/UI, MCP Spine + RPC, sandbox-ctl/Manifests/Dagu, and TypeScript Extensions + LifeOS Overlay).
 
@@ -49,6 +49,19 @@
 make it callable from the principal gateway only, and make the principal gateway to take /system upgrade as signal command, which will need an additional high-risk aprove if triggered, 
 
 - migrate local-inference stack into a sandboxctl structure, and rewrite into mypai and local-inference.yml configuration type to slowly deprecated the inference part of agents-shared, add the local inference parts into the mypai gui
+
+- explain the lot fallbacks of session-summary, i count three times similar text, also search all fallback defaults of all files, where we add drift possibilities, and where we really should default something.
+
+- add image inline chat and syncthing incoming, add to chat bot to make "👀" reaction to a picture that gets analysed (and remove it when done, because removing react is silent, but visible), if not already inlined so if another analyse of the picture is needed, or it was not inlined .
+
+- also make sending voice via tts from the principal-chat working, so if i just say send me whatever content as audio, it doesnt have to do a lot, maybe local-tools tts and then send to principal, and set the last message with a footer that the principal gateway knows not to copy last send text to signal over, because its the "SILENT: ANSWERED INLINE", or not if it wants to send a audio and a text.
+
+- rethink security boundaries, make them either real, or a convention, or irrelevant, but document it everywhere it makes sense.
+  mostly its a dont accidently delete my host files, dont exfiltrate my secrets, and we want to keep lifeos files really on local inference only,
+  it doesnt make sense if we make cloud agents read private data, we can let the agents talk to each other so it doesnt have to be and should not accidently habben
+
++ look at gnome notifications, how much text usually fits and make use of the big emoji, (keep it to one), thats eiterh in the middle or right end of very short text, estimate no emotion Characters, and with emojis, maybe they are more or less same, we should always try to hit the first characters plus emojis with a real user valuable information
+
 
 ### Submodules / Strata
 

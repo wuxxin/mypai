@@ -1,85 +1,64 @@
-# MyPAI Architecture Diagrams
+# MyPAI Diagrams
 
-Visual reference for the **MyPAI** stack as of Phase 5. See [host-topology.md](host-topology.md), [principal-gateway.md](principal-gateway.md), [phase5-handoff.md](phase5-handoff.md), [phase-plan-architecture.md](phase-plan-architecture.md), and [lifeos-omp-architecture.md](lifeos-omp-architecture.md) for full schemas, port maps, and implementation details.
+Focused schematics. The single end-to-end flow lives in [Architecture](architecture.md#1-the-whole-system-in-one-flow); this page zooms into individual mechanisms. Ports and units: [Host Topology](host-topology.md), [Services](services.md).
 
 ---
 
-## 1. End-to-End Host, Sandbox & Service Topology
-
-Complete separation across principal surfaces, host-side secrets/inference (`agents-shared`), the unified `mypai` sandbox (`sandbox-ctl`), the 3-layer systemd `--user` stack (`mypai-io`, `mypai-core`, `mypai-workflows`), and storage/messaging planes.
+## 1. Layering: Host, Sandbox, systemd Slices
 
 ```mermaid
 flowchart TD
-    subgraph PrincipalPlane["Principal Surfaces"]
-        Term["Terminal (omp / lifeos / ephemeral-*)"]
-        IDE["Desktop (Antigravity GUI / Control Plane /ui / Dagu UI / Pulse UI)"]
-        Phone["Signal Phone (Text / Voice / Files / Polls)"]
+    subgraph Host["Host (unsandboxed)"]
+        KPXC["KeePassXC"]
+        Helpers["mypai-desktop-bridge · mypai-dbus-secrets-proxy"]
+        Inference["local-router :21080 → Strata · embed · STT · TTS · image"]
+        PGH[("PostgreSQL :5432")]
     end
 
-    subgraph HostControl["Host Secrets, Helpers & Local Inference"]
-        KPXC["KeePassXC + *-secrets.service\n(0600 RAM-only %t/sandbox-ctl/*.env)"]
-        DesktopBridge["mypai-desktop-bridge\n(desktop-bridge/desktop-bridge.sock · AFK & Libadwaita)"]
-        SecretsProxy["mypai-dbus-secrets-proxy\n(dbus-secrets/dbus-secrets.sock · org.freedesktop.Secret.*)"]
-        Router["local-router (:21080)\n(Unified OpenAI-compatible router)"]
-        Strata["Strata (:20080 dGPU conc=1)\n+ Embed (:20082) + STT (:20090) + TTS (:20095)"]
+    subgraph Sandbox["mypai sandbox (sandbox-ctl)"]
+        subgraph IO["mypai-io.slice (CPU 200)"]
+            GW["mypai-gateway :22085"]
+            SIG["signal-cli :20888 · rest-api :20889"]
+            SYN["syncthing"]
+        end
+        subgraph CORE["mypai-core.slice (CPU 100)"]
+            PUL["mypai-pulse :31337"]
+        end
+        subgraph WFS["mypai-workflows.slice (CPU 50, MemoryMax 8G)"]
+            DAG["mypai-dagu :22080"]
+        end
+        CLI["Interactive: omp · lifeos · agy · antigravity"]
+        EPH["Workers: ephemeral-omp · ephemeral-lifeos · ephemeral-agy"]
     end
 
-    subgraph SandboxHarnesses["Unified mypai Sandbox (sandbox-ctl / mypai.yml)"]
-        Harnesses["Harnesses (omp / lifeos / agy / antigravity)\n+ Tier B (ephemeral-omp / ephemeral-lifeos / ephemeral-agy)"]
-        DaemonSock["omp daemon.sock\n(~/.omp/run/daemon/daemon.sock · agents/room v3)"]
-        MCP["4-Server Arch-Python Stdio MCP Spine\n(local-tools · peers · principal · workflow)"]
-    end
+    KPXC -. "RAM-only env" .-> Sandbox
+    Helpers -. "desktop-bridge.sock → gateway only" .-> GW
+    Helpers -. "dbus-secrets.sock → dagu, headless-agy only" .-> DAG
+    GW <--> PGH
+    GW --> Inference
+    DAG --> EPH
+    EPH --> Inference
+    CLI --> Inference
+```
 
-    subgraph PersistentService["3-Layer Systemd --user Stack (mypai.yml / signal.yml / syncthing.yml)"]
-        Pulse["LifeOS Pulse (:31337)\n(Hooks & Observability HTTP)"]
-        Gateway["mypai-principal-gateway (:22085)\n(--config ~/.config/mypai/gateway.yml)"]
-        Dagu["Dagu v2.28.1 (:22080)\n(local conc=1 / cloud conc=2 · env_passthrough)"]
-    end
+## 2. Execution Tiers: What Calls What
 
-    subgraph StateAndChannels["Host Data, Channels & Filesystem Firewall"]
-        PG["PostgreSQL 18 (:5432, mypai_gateway)\n(pgvector HNSW · pgroonga · LISTEN/NOTIFY)"]
-        Sig["signal-cli v0.102\n(:20888 SSE/JSON-RPC · :20889 Go REST)"]
-        Sync["Syncthing (:8384 / :22000)\n(~/device/inbox · watchfiles)"]
-        SharedFS["~/agent-shared\n(Code · inbox/signal · shared skills)"]
-        PrivFS["~/agent-private/lifeos\n(USER/ · MEMORY/ · local-only)"]
-    end
-
-    Term & IDE --> Harnesses
-    IDE --> Pulse & Dagu & Gateway
-    Phone <--> Sig
-    Phone <--> Sync
-
-    KPXC -. "RAM-only EnvironmentFile" .-> SandboxHarnesses
-    KPXC -. "tokens & Basic Auth" .-> PersistentService
-    DesktopBridge -. "expose_sockets: desktop-bridge dir" .-> Gateway
-    SecretsProxy -. "expose_sockets + env_passthrough" .-> Dagu
-    SecretsProxy -. "headless-agy DBUS_SESSION_BUS_ADDRESS" .-> Harnesses
-
-    Harnesses <--> DaemonSock
-    Harnesses <--> MCP
-    MCP -- "HTTP :21080" --> Router
-    MCP -- "Bearer :22085" --> Gateway
-    MCP -- "Basic Auth :22080/mcp" --> Dagu
-    Router --> Strata
-
-    Sig <--> Gateway
-    Sync -- "watchfiles" --> Gateway
-    Gateway <--> PG
-    Gateway -- "Whisper :21080" --> Router
-    Gateway <--> Dagu
-    Gateway -- "bin/lifeos --rpc-ui (principal-chat)" --> DaemonSock
-    Dagu -- "local / cloud steps" --> Harnesses
-    Dagu -- "LLM / media HTTP" --> Router
-
-    Harnesses <--> SharedFS
-    Harnesses -- "local/resident only" --> PrivFS
-    Gateway -- "stage attachments" --> SharedFS
-    Pulse <--> PrivFS
+```mermaid
+flowchart LR
+    Hooks["LifeOS hooks, Pulse judges"] --> A["Tier A: claude-shim<br/>stateless, local-only"]
+    Dagu["Dagu steps"] --> B["Tier B: ephemeral-omp / lifeos / agy<br/>one-shot, memory off"]
+    RunOnce["peers:run_once"] --> B
+    Spawn["peers:spawn_peer"] --> C["Tier C: omp --mode rpc / agy acp<br/>steerable sessions"]
+    GWs["Gateway named sessions"] --> C
+    User["Terminal / GUI"] --> TUI["Interactive omp · lifeos · agy"]
+    A -- "local-tools" --> LT["local-tools"]
+    B -- "local-tools only" --> LT
+    C & TUI --> All["all 4 MCP servers"]
 ```
 
 ---
 
-## 2. Principal Gateway Inbound Routing & `NamedSessionManager` Dispatch
+## 3. Principal Gateway Inbound Routing & `NamedSessionManager` Dispatch
 
 Zero-LLM 7-level inbound routing in `mypai-principal-gateway` (`:22085`) paired with declarative `sessions[]` (`~/.config/mypai/gateway.yml`), `NamedSessionManager`, and non-blocking `OmpRpcProcess` session control.
 
@@ -125,7 +104,7 @@ flowchart LR
 
 ---
 
-## 3. `OmpRpcProcess` & `principal-chat` Lifecycle State Machine
+## 4. `OmpRpcProcess` & `principal-chat` Lifecycle State Machine
 
 `LifeOSChatController` keeps `omp` at `0 MiB` RAM while `IDLE`, shares the `OmpRpcProcess` subprocess engine (`16 MiB` `RPC_STREAM_LIMIT_BYTES` NDJSON buffer) with `ManagedAgentSession`, and persists warm summaries cleanly on teardown.
 
@@ -153,7 +132,7 @@ stateDiagram-v2
 
 ---
 
-## 4. Hybrid RRF Memory, Gateway Event Ledger & Crash Recovery
+## 5. Hybrid RRF Memory, Gateway Event Ledger & Crash Recovery
 
 How `principal-chat` retains continuity across `IDLE` unloads and unexpected crashes without leaving blind spots for gateway-handled actions.
 
@@ -203,45 +182,84 @@ sequenceDiagram
 
 ---
 
-## 5. Cross-Harness MCP Spine, Trust Roles & Bidirectional Approvals
+---
 
-Role-enforced visibility and privacy firewall across `omp`/`lifeos` and `agy`/`Antigravity`, uniform 3-tier execution isolation, and single-winner approvals across Terminal, Signal, and Dagu.
+## 6. Cross-Harness MCP Spine, Trust Roles and Visibility
 
 ```mermaid
 flowchart LR
-    subgraph Harnesses["Interactive & Headless Callers"]
-        LocalOMP["omp / lifeos Interactive\n(mcp.json: --scope=local · honors PEERS_ROLE)"]
-        CloudAGY["agy / Antigravity GUI\n(mcp_config.json: --role=peer --scope=sanitized)"]
-        TierAB["Tier A & Tier B Workers\n(claude-shim.py · ephemeral-{omp,lifeos,agy})"]
+    subgraph Callers
+        Local["omp / lifeos<br/>peers --scope=local (role normal)"]
+        Cloud["Antigravity GUI<br/>peers --role=admin --scope=local"]
+        Chat["principal-chat (coordinator)<br/>peer-controller (normal, no tools)"]
+        Workers["ephemeral-* / claude-shim<br/>--only-mcp=local-tools · AGY_EPHEMERAL=1"]
     end
 
-    subgraph Spine["4 Arch-Python Stdio MCP Servers"]
-        LocalTools["local-tools\n(5 media tools -> :21080)"]
-        PeersMCP["peers-mcp\n(role=peer / resident / admin\n+ --allow-lifeos-delegate)"]
-        PrincipalMCP["principal-mcp (7 tools)\n(notify · approval · question · seed · react · health)"]
-        WorkflowMCP["workflow-mcp\n(dagu_read · dagu_change · dagu_execute)"]
+    subgraph Spine["MCP spine"]
+        LT["local-tools (5)"]
+        PE["peers (9)"]
+        PR["principal (7)"]
+        WF["workflow (3)"]
     end
 
-    subgraph Targets["Visibility, Privacy & Approval Targets"]
-        Mesh["daemon.sock + Dagu status=1\n+ GET :22085/v1/sessions (Bearer)"]
-        Shared["~/agent-shared\n(open to peer & resident)"]
-        Private["~/agent-private/lifeos\n(gated behind resident/admin or allow-delegate)"]
-        Hooks["OmpHooksBridge.ts\n(PreToolUse ask & tool_approval_requested)"]
-        DaguGate["Dagu (:22080)\n(approval: step + dagu:// callback)"]
-        Gateway["mypai-principal-gateway (:22085)\n(/health minimal · /v1/* Bearer · Signal 👍/👎)"]
+    subgraph Targets
+        Mesh["daemon.sock · Dagu status=1 · gateway /v1/sessions"]
+        Shared["~/agent-shared"]
+        Private["~/agent-private/lifeos<br/>(limited role gated by --allow-lifeos-delegate)"]
+        GWT["gateway :22085"]
+        DaguT["Dagu :22080/mcp"]
+        Router["router :21080"]
     end
 
-    LocalOMP --> LocalTools & PeersMCP & PrincipalMCP & WorkflowMCP
-    CloudAGY --> LocalTools & PeersMCP & PrincipalMCP & WorkflowMCP
-    TierAB -- "--only-mcp=local-tools\n(AGY_EPHEMERAL=1 blocks others)" --> LocalTools
-
-    PeersMCP -- "list_peers / send_peer" --> Mesh
-    PeersMCP -- "sanitized scope OK" --> Shared
-    PeersMCP -- "resident/admin or delegate flag" --> Private
-
-    PrincipalMCP -- "MYPAI_PRINCIPAL_SOURCE" --> Gateway
-    WorkflowMCP -- "Basic Auth :22080/mcp" --> DaguGate
-
-    Hooks <-- "mode=wait + resolveToolApproval" --> Gateway
-    DaguGate <-- "mode=async + dagu:// callback" --> Gateway
+    Local & Cloud & Chat --> LT & PE & PR & WF
+    Workers --> LT
+    LT --> Router
+    PE --> Mesh & Shared & Private
+    PR --> GWT
+    WF --> DaguT
 ```
+
+## 7. Approval State Machine and Single-Winner Resolution
+
+```mermaid
+stateDiagram-v2
+    [*] --> pending : "principal_ask_approval / OmpHooksBridge / Dagu approval"
+    pending --> approved : "Desktop button · 👍 · y swipe-reply · /approve n · controller approve"
+    pending --> denied : "Desktop Deny · 👎 · /deny · controller deny"
+    pending --> parked : "Later · /park · DND"
+    parked --> pending : "desktop active · /unpark"
+    pending --> expired : "TTL (300 s default)"
+    pending --> cancelled : "caller cancel"
+    approved --> [*] : "wait: return · async: dagu:// callback"
+    denied --> [*]
+    expired --> [*]
+    cancelled --> [*]
+    note right of pending
+        First decision wins (Postgres row lock).
+        Other channels are closed or updated.
+        risk=high: CC to Desktop and Signal, no bare y,
+        peer-controller bypassed.
+    end note
+```
+
+## 8. Hybrid Dagu Workflow with Approval Gate
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Dagu as Dagu 
+    participant GW as Gateway
+    actor P as Principal
+    participant Cloud as ephemeral-agy
+    participant Strata as Strata (local-router)
+
+    Dagu->>Strata: scout_spec (dagu-omp)
+    Dagu->>GW: dagu-approval (async, dagu:// callback)
+    GW-->>P: Desktop dialog + Signal AP-n
+    P-->>GW: approve
+    GW->>Dagu: callback resumes run
+    Dagu->>Cloud: implement_agy (dagu-agy, AGY_EPHEMERAL=1, dbus proxy)
+    Cloud-->>Dagu: final response text
+    Dagu->>Strata: review_and_verify (dagu-omp)
+```
+

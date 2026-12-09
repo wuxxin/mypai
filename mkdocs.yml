@@ -27,17 +27,17 @@ markdown_extensions:
 
 nav:
   - Overview: index.md
-  - Host Topology & Ports: host-topology.md
+  - Architecture: architecture.md
+  - Diagrams: diagrams.md
+  - MCP Servers: mcp-servers.md
+  - Services: services.md
   - Principal Gateway: principal-gateway.md
-  - Architecture Diagrams: diagrams.md
-  - Phase Architecture Blueprint: phase-plan-architecture.md
-  - Phase Implementation Plan: phase-plan-implementation.md
+  - Execution Tiers: execution-tiers.md
+  - Sandbox Manifests: sandbox-manifests.md
+  - Host Topology & Ports: host-topology.md
+  - OMP Runtime, SDK & Memory: omp-runtime.md
   - LifeOS on OMP Architecture: lifeos-omp-architecture.md
   - LifeOS Upgrade Runbook: lifeos-upgrade-runbook.md
-  - OMP Runtime, SDK & Memory: omp-runtime.md
-  - Phase 1 Handoff: phase1-handoff.md
-  - Phase 2 Handoff: phase2-handoff.md
-  - Phase 3 Handoff: phase3-handoff.md
-  - Phase 4 Handoff: phase4-handoff.md
-  - Phase 5 Handoff: phase5-handoff.md
+  - E2E Testing: e2e-testing.md
+  - History: history.md
   - Backlog & TODO: todo.md

@@ -18,7 +18,7 @@
 - **Principal Gateway (`mypai-gateway.service`, `:22085`) & Desktop Bridge (`mypai-desktop-bridge`):** `mypai-principal-gateway` runs in `mypai-io.slice` alongside `mypai-signal-cli` (`:20888`), `mypai-signal-rest-api` (`:20889`, managed via `bin/signal-ctl` + `signal.yml`), `syncthing.service`, and `mypai-desktop-bridge` (`$XDG_RUNTIME_DIR/mypai/desktop-bridge.sock`, also serving `GET /v1/mypai` and `GET /v1/proc`). Configured via [`config/gateway.yml`](config/gateway.yml) (`~/.config/mypai/gateway.yml`), it handles Signal SSE (`Last-Event-ID` resume + clean-EOF backoff) & REST (`remote_delete` poll cleanup, multi-select `👍`/`👎`, `/v1/accounts` auto-discovery), strict `SIGNAL_OWNER_UUID` allowlist, Track 2 presence/silent-hours (incl. opt-in `mobile_burst_dnd`) & `HIGH-RISK` CC routing, GNOME Mutter/ScreenSaver/DND sensing + persistent `python-dbus-fast` notifications + opt-in GTK4/Libadwaita dialogs (`mypai.desktop.dialog`), 30s fail-safe `approver:` delegation (`peer-controller`), `PARKED` paused-TTL queue + `async_follow_up`, deferred notification digest (`004_routing_parked_deferred.sql`), Whisper STT, Syncthing `watchfiles` drop-folder ingestion (`~/device/inbox`, 4s debounce, >5-file storm cap), `omp` `formDialog` (`extension_ui_request`) bridging (`form_bridge.py`), shared attachment staging (`~/agent-shared/inbox/signal/`), generic `sessions[]` (`NamedSessionManager` + `omp/agent/{principal-chat,peer-controller}.yml` + externalized `omp/agent/prompts/{principal-chat,session-summary}.md`), on-demand `principal-chat` (`0 MiB` when `idle`, `pgvector` + `pgroonga` hybrid RRF recall, direct-final-reply contract), and the `🏠 MyPAI Control Plane (:22085)` read-only Web UI (`/ui`, `/v1/overview`, `/v1/mypai`, `/v1/proc`).
 - **Workflow Engine (`Dagu` v2.28.1, `mypai-dagu.service`, `:22080`):** Source-built Arch package running in `mypai-workflows.slice` (`CPUWeight=50`, `MemoryHigh=4G`, `MemoryMax=8G`). Runs user and scheduled LifeOS DAGs from `workflows/dagu/dags/` (`multimodal-ingest`, `hybrid-coding`, `daily-digest`, `lifeos-vigil-tick`, `lifeos-cost-aggregation`, `lifeos-memory-consolidation`, `lifeos-state-log-pruning` via `bin/lifeos-state-prune`, `lifeos-proposal-gc`) with shared `workflows/dagu/base.yaml` consts, `local` (`max_concurrency: 1`) and `cloud` (`max_concurrency: 2`) queues, bidirectional Signal/Desktop/Web UI `approval:` gates, Tier B `ephemeral-*` step runners, and reusable `bin/dagu-{omp,lifeos,agy,approval,notify}` helpers.
 - **LifeOS Integration (`~/.omp/LIFEOS` via `~/.claude` symlink):** Private data repo in `~/agent-private/lifeos` (`USER/`, `MEMORY/`, `TELOS.md`), `OmpHooksBridge.ts` + `PrincipalIoExtension.ts` (split principal I/O routing: TTY = notifications only; non-interactive/RPC = notifications + approvals + `ask`; disabled via `MYPAI_PRINCIPAL_ROUTING=0` in `ephemeral-*`), and `bin/claude-shim.py` keeping headless LifeOS micro-calls strictly local.
-- **Phase 5 Status:** All five milestones (`M1`–`M5`) are complete and verified live — see [`docs/phase5-handoff.md`](docs/phase5-handoff.md). Post-Phase-5 cleanup (legacy migration shim removal after soak and interactive `~/agent-private/lifeos` git cleanup) is tracked in [`docs/todo.md`](docs/todo.md).
+- **Phase 5 Status:** All five milestones (`M1`–`M5`) are complete and verified live — see [`docs/history.md`](docs/history.md). Post-Phase-5 cleanup (legacy migration shim removal after soak and interactive `~/agent-private/lifeos` git cleanup) is tracked in [`docs/todo.md`](docs/todo.md).
 
 ---
 
@@ -38,7 +38,7 @@
 | `src/omp-lifeos-overlay/` | Shadow copies + `MANIFEST.md` of host-owned LifeOS source edits. |
 | `submodules/agents-shared` | Local inference stack (`local-router` `:21080`) and Python `sandbox-ctl`. |
 | `submodules/aur-packages` | Custom Arch PKGBUILDs (`oh-my-pi-git`, `dagu`, etc.). |
-| `docs/` | Reference architecture, phase plans, topology, gateway spec, runtime docs, handoffs, and Mermaid schematics. |
+| `docs/` | Architecture, MCP servers, services, topology, gateway spec, runtime docs, E2E testing, history, and Mermaid schematics. |
 
 ---
 
@@ -182,10 +182,14 @@ Build locally with `make docs` (MkDocs Material, [`mkdocs.yml`](mkdocs.yml)) or 
 
 - [`docs/host-topology.md`](docs/host-topology.md) — Filesystem data-home contract, unified port map, VRAM allocation, and Pulse/Dagu scheduling.
 - [`docs/principal-gateway.md`](docs/principal-gateway.md) — `mypai-principal-gateway` (`:22085`), Signal UX contract, 7-level router, `NamedSessionManager`, `principal-mcp`, CLI & HTTP API.
-- [`docs/diagrams.md`](docs/diagrams.md) — Detailed Mermaid schematics (topology, gateway routing, `OmpRpcProcess` lifecycle, hybrid RRF & crash recovery, MCP roles & approvals).
-- [`docs/phase-plan-architecture.md`](docs/phase-plan-architecture.md) — Phases 0–5 architecture blueprint and 3-tier execution contract.
-- [`docs/phase-plan-implementation.md`](docs/phase-plan-implementation.md) — Phased implementation deliverables, test batteries, and Phase 5 plan.
+- [`docs/diagrams.md`](docs/diagrams.md) — Focused Mermaid schematics (layering, tiers, gateway routing, `OmpRpcProcess` lifecycle, hybrid RRF, MCP roles, approvals, hybrid Dagu).
+- [`docs/architecture.md`](docs/architecture.md) — Whole-system flow, design pillars, component map, and security boundaries.
+- [`docs/mcp-servers.md`](docs/mcp-servers.md) — `local-tools`, `peers`, `principal`, and `workflow` MCP servers, tools, and trust roles.
+- [`docs/services.md`](docs/services.md) — systemd layers, helpers, secrets, profiles, and operations.
+- [`docs/execution-tiers.md`](docs/execution-tiers.md) — Tier A/B/C calling contract, invariants, and lessons learned.
+- [`docs/sandbox-manifests.md`](docs/sandbox-manifests.md) — `sandbox-ctl` manifest schema.
+- [`docs/e2e-testing.md`](docs/e2e-testing.md) — Full interactive E2E battery (Antigravity GUI + Principal).
 - [`docs/lifeos-omp-architecture.md`](docs/lifeos-omp-architecture.md) — `OmpHooksBridge.ts`, `claude-shim.py`, guards, and harness upgrade record.
 - [`docs/omp-runtime.md`](docs/omp-runtime.md) — `omp` runtime layering, `eval` loopback bridge, `omp_rpc` SDK, Mnemopi, `seccomp`, and `daemon.sock` throughput.
-- [`docs/phase1-handoff.md`](docs/phase1-handoff.md) / [`docs/phase2-handoff.md`](docs/phase2-handoff.md) / [`docs/phase3-handoff.md`](docs/phase3-handoff.md) / [`docs/phase4-handoff.md`](docs/phase4-handoff.md) / [`docs/phase5-handoff.md`](docs/phase5-handoff.md) — Phase wrap-up & handoff records.
+- [`docs/history.md`](docs/history.md) — Condensed Phases 0–5 history and key decisions.
 - [`docs/todo.md`](docs/todo.md) — Research & Phase 5 backlog.

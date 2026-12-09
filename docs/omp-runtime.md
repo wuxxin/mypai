@@ -2,7 +2,7 @@
 
 Reference for `omp`'s runtime configuration layering, prompt assembly, `eval` persistent kernel / loopback bridge, the `omp_rpc` Python SDK and the configured longterm memory configuration. Grounded against the local `submodules/aur-packages/oh-my-pi-git/src/oh-my-pi/` checkout (`19.4.1.r122.gb90846d`).
 
-> For the full cross-harness calling contract across Interactive TUI/GUI, Tier A (`bin/claude-shim.py`), Tier B (`bin/ephemeral-{omp,lifeos,agy}`), Tier C (`omp --mode rpc` / `agy acp`), and verified CLI/MCP invariants, see [`phase-plan-architecture.md` §6.1](phase-plan-architecture.md#61-unified-3-tier-execution-separation-what-calls-what).
+> For the full cross-harness calling contract across Interactive TUI/GUI, Tier A (`bin/claude-shim.py`), Tier B (`bin/ephemeral-{omp,lifeos,agy}`), Tier C (`omp --mode rpc` / `agy acp`), and verified CLI/MCP invariants, see [Execution Tiers](execution-tiers.md).
 
 ---
 

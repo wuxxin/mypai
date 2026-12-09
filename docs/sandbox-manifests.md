@@ -1,0 +1,56 @@
+# Sandbox Manifests & `sandbox-ctl` (`mypai.yml`)
+
+Reference for the declarative `sandbox-ctl` manifests (`mypai.yml`, `signal.yml`, `syncthing.yml`) that define the unified `mypai` sandbox, systemd `--user` services, host helpers, wrapper binaries, and desktop entries. 
+
+Typed **Python 3** `sandbox-ctl` reading YAML manifests (`~/.config/systemd/user/<name>.yml`, canonical source `./mypai.yml`, `./signal.yml`, `./syncthing.yml`).
+
+## 1. Live v2 Manifest Layout (`mypai.yml`)
+
+The full schema reference (every key, systemd knobs, secrets, KeePassXC) is canonical in [`sandbox-ctl`](../submodules/agents-shared/docs/tools/sandbox-ctl.md#schema-v2-multi-service-layered-slicestargets-scoped-helpers); this page only describes how the mypai manifests use it.
+
+Top-level keys used by [`mypai.yml`](../mypai.yml):
+
+| Key | Purpose in mypai |
+| :--- | :--- |
+| `schema_version: 2`, `name`, `engine`, `private_basepath`, `init_default_project` | Identity and workspace root (`~/agent-private`). |
+| `secrets_wait_unlock: 120` | Seconds to poll the KeePassXC BrowserServer socket for unlock before failing. |
+| `host_seeds` | Host files copied into the sandbox home (preserve or overwrite). |
+| `slices` | `mypai` parent plus `mypai-io`, `mypai-core`, `mypai-workflows` envelopes (`cpu_weight`, `memory_high`, `memory_max`). |
+| `targets` | `mypai.target` plus per-layer targets; `startup_delay: 60s` generates `mypai.timer` so KeePassXC unlocks first. |
+| `general` | Defaults inherited by services, profiles and wrappers: `capabilities`, `mounts`, `env`, `secrets`. |
+| `helpers` | Unsandboxed host companions (`mypai-desktop-bridge`, `mypai-dbus-secrets-proxy`) with `expose_sockets`; sockets reach a consumer only if it lists the helper in `helpers: [...]`. |
+| `services` | Sandboxed daemons (`mypai-gateway`, `mypai-pulse`, `mypai-dagu`). |
+| `profiles` | Named run profiles (`antigravity-gui`, `headless-agy`). |
+| `hooks` | Sandboxed `install` / `uninstall` hooks. |
+| `wrapper` | Binaries replaced by `~/.local/bin/<name>` symlinks to `sandbox-ctl` (`omp`, `agy`, `lifeos`, `ephemeral-*`, ...). |
+| `desktop` | Generated `.desktop` entries. |
+
+Uniform keys: `capabilities`, `mounts`, `env`, `env_files` and `secrets` have identical names in `general`, `services.*`, `helpers.*` and `profiles.*` (no `additional_*` prefixes). `signal.yml` and `syncthing.yml` follow the same schema.
+
+Layering detail (units, sockets, sleep/ordering) is in [Services](services.md).
+
+## 2. CLI Extensions
+- **Ad-hoc mounts** on `exec`, `run`, `shell`, `hotshell`, `guishell`:
+
+    ```bash
+    sandbox-ctl run mypai --mount /data/tmp/sample:sample:ro -- python3 analyze.py
+    sandbox-ctl hotshell --gui --mount ~/Documents/tax:tax:ro mypai
+    ```
+
+- **Ad-hoc KeePassXC secrets** on `exec`, `run`, `shell`, `hotshell`, `guishell`:
+
+    ```bash
+    sandbox-ctl shell mypai --secret "HF_TOKEN=kpxc://browser/huggingface.co:HF_TOKEN_READWRITE"
+    sandbox-ctl exec omp --secret "GH_TOKEN=kpxc://browser/important/github.com:GH_PUBLIC_READONLY"
+    ```
+
+  - Secrets are resolved in-memory via `sandbox-ctl secret` before launching the transient unit / `bwrap` and injected via `systemd-run --setenv` / `bwrap --setenv` — never written to unit files or `.env` on disk.
+  - For static service and helper units, `sandbox-ctl secret-export mypai --all [--refresh]` writes RAM-only `0600` `%t/sandbox-ctl/<unit>.env` files (reused when keys match) loaded via `EnvironmentFile=`, so secrets never sit on disk in `~/.config/systemd/user/*.service`.
+
+## 3. Audit of `system sandbox-sudo.rules` & `--sudo`
+- **Current mechanism (`cmd_sudo()`):** `$HOME/.local/bin/{sudo,pkexec}` inside the sandbox symlink to `sandbox-ctl`, fail closed unless `hotshell --sudo` sets `SANDBOX_SUDO_ENABLED="true"`, and invoke host PID 1 via `systemd-run --unit="sandbox-sudo-<ns>.service" --slice="sandbox-sudo.slice"` over `/run/dbus/system_bus_socket`.
+- **Security bug in `40-sandbox-sudo.rules` (`sandbox-ctl:1965`):** Currently arms `sandbox_sudo_cache[sessionKey] = now + 300000` *before* returning `AUTH_ADMIN_KEEP`, allowing a post-Cancel second call within 5 minutes to bypass auth.
+- **Design decision:** Remove the broken pre-armed JS timer. Default `hotshell --sudo` to clean per-command `AUTH_ADMIN` (or verified caching via a host helper only after exit-0 authentication).
+
+---
+
