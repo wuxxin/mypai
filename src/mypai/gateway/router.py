@@ -868,7 +868,7 @@ class InboundRouter:
         voice_att: InboundAttachment,
     ) -> None:
         if event.channel == "signal":
-            await self._channel.send_reaction("🎙️", event.envelope_ts)
+            await self._channel.send_reaction("🎵", event.envelope_ts)
         result = await self._media.transcribe_voice_note(
             self._channel,
             voice_att,
