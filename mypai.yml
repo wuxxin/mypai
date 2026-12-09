@@ -12,7 +12,7 @@ slices:
   mypai:
     description: "MyPAI Resource Envelope"
   mypai-io:
-    description: "MyPAI Interactive I/O Layer (Gateway, Signal, Syncthing, Desktop Bridge)"
+    description: "MyPAI I/O Layer (Gateway, Signal, Syncthing, Desktop Bridge)"
     cpu_weight: 200
   mypai-core:
     description: "MyPAI Core Runtime Layer (Pulse, Secrets Proxy)"
