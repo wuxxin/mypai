@@ -27,37 +27,46 @@
 - [x] **Desktop `Later` label + Signal read receipts & 5s delayed typing:** Renamed Desktop dialog `Defer` button to `Later`, added silent Signal read receipts (`POST /v1/receipts/{account}`) on inbound messages, and delayed Signal typing indicator start by `5s` (`chat_typing_delay_seconds`).
 - [x] **Strata pre-sleep KV flush + full VRAM/RAM unload (`submodules/agents-shared`):** Updated `scripts/strata-launcher.py` (`SIGUSR1` runs `CLEAR_CACHE` to SSD `conv-spill` then `svc.unload_waiting(5.0)` on a daemon thread, releasing ~23.8 GiB RX 7900 XTX VRAM + ~74 GiB pinned host RAM while keeping `:20080` up for transparent reload) and `/usr/lib/systemd/system-sleep/local-chat-strata.sh` (moved barrier from `/tmp/strata-reclaimed` to `/run/user/<uid>/strata-reclaimed`, raised wait to `30s`), fixing S3 `amdgpu`/`ttm_pool_alloc` suspend deadlocks; also expanded host `rpool/data/user-cache` quota to `60G`, disabled all `com.sun:auto-snapshot*` labels, and cleared stale cache files so Strata's SSD spill tier stays active.
 
-### Remaining Post-Phase-5 Backlog
+### Remaining Post-Phase-5 Backlog  / Cleanup
 
 - **Suspend/resume secret-unlock resilience:** `mypai-dagu.service` (and other services requiring KeePassXC secrets) can fail on auto-restart right after host wakeup while only GNOME Keyring is unlocked and KeePassXC still awaits unlock; consider waiting/retrying on unlock or deferring restart.
-
-### Post-Phase-5 / Cleanup
 
 - Remove legacy migration code and v1 compatibility shims that have already run once the live Phase 5 soak period is verified (e.g., old `.env` / v1 singular `service:` fallbacks and retired unit migration helpers).
 - Interactive `~/agent-private/lifeos` git cleanup.
 
-## Submodules / Strata
+- Docs Consolidation Subagent — retire docs/phase*.md, integrate durable knowledge, and add dedicated MyPAI MCPs, MyPAI Services, and Full Interactive E2E Testing (Antigravity-GUI + Principal) pages.
+
+- 5-Domain Architecture Code Review (review-work P0–P3 subagents across Gateway/Routing/Security, Desktop Bridge/Inspector/UI, MCP Spine + RPC, sandbox-ctl/Manifests/Dagu, and TypeScript Extensions + LifeOS Overlay).
+
+## Phase 6 Backlog
+
+- consolidate dagu-agy, dagu-lifeos, dagu-omp, ephermeral-agy epehermal-lifeos, ephemeral-omp, lifeos into
+  omp-call --local --cloud --ephemeral --silent --dagu --lifeos (only on --local)
+  agy-call --ephemeral --silent --dagu
+  make the outer layerwrap omp to omp-call agy to agy-call 
+
+- mypai-desktop-bridge: add a switch configurable feature: initiate a sandbox-ctl scriptcopy, sandbox-ctl install mypai from ... 
+make it callable from the principal gateway only, and make the principal gateway to take /system upgrade as signal command, which will need an additional high-risk aprove if triggered, 
+
+- migrate local-inference stack into a sandboxctl structure, and rewrite into mypai and local-inference.yml configuration type to slowly deprecated the inference part of agents-shared, add the local inference parts into the mypai gui
+
+### Submodules / Strata
+
 - Review and incorporate uncommitted `strata-engine-git-hip` updates (and `research/strata-status*`, `scripts/update-strata-status.py`) in `submodules/aur-packages` in a dedicated follow-up.
 
-## Voice / Audio
-- Use Parakeet with Phonon multilingual.
+### submodules / oh-my-pi
 
+- review changes of running to head, and look what we could use, what we need to adapt.
 
-## Candidate Models & Chat Templates
-- https://huggingface.co/froggeric/Qwen-Fixed-Chat-Templates
-- https://huggingface.co/peculiar-ragdoll/Qwen-Sharp-Chat-Templates
-- https://huggingface.co/zgcagi/ZGCM-1-7B
-- https://huggingface.co/Edge0/Edge0-35B-A3B-preview (https://github.com/Edge0-AI/edge0#documentation)
-- https://huggingface.co/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF
-- https://huggingface.co/TokenRhythm/NeoHorse-1-4B
-- https://huggingface.co/google/timesfm-3.0-pytorch
-- https://huggingface.co/agentionai/Signal-3.8-27B-GGUF
-- https://huggingface.co/rumik-ai/rumik-oss-1
-- https://huggingface.co/tencent/AuK-Flash
-- https://huggingface.co/huawei-bayerlab/marigold-v2-0
-- https://huggingface.co/DavidAU/Qwen3.8-27B-TWIN-TURBO-Fable-Cold-Fusion-709-L-Uncensored-NM-DAU-NEO-MTP-GGUF
+### Voice / Audio
+- Use Parakeet with Phonon multilingual as our tts engine, for better multilingual support, and maybe live audio voice streaming with local-router.py support
+
+### MCP/SKILLS/AGENT-FRAMEWORKS/TOOLING reEvaluation
+
+revisit MCP Servers & Skills to evaluate and Agents Frameworks & Tooling to evaluation, what could be integrated in this phase
 
 ## MCP Servers & Skills to Evaluate
+- `/plugin marketplace add anthropics/claude-plugins-official`
 - Replace `fig` with `figcraft` (AUR: `figcraft-git`, `figcraft-cli`, MCP)
 - Replace NotebookLM audio podcasts: https://github.com/kesslerio/podcastfy-generator-skill / https://github.com/souzatharsis/podcastfy
 - Slim deep-research replacement: https://github.com/kesslerio/academic-deep-research-skill
@@ -72,7 +81,7 @@
 - https://github.com/lucasjinreal/Crane
 - https://github.com/memvid/memvid
 
-## Agent Frameworks & Tooling to Look Into
+## Agent Frameworks & Tooling to Evaluate
 - https://github.com/RUC-NLPIR/DeepAgent
 - https://github.com/google/mantis/
 - https://github.com/simonucl/PolySkill
@@ -88,9 +97,3 @@
 - **Material for MkDocs EOL:** May 5, 2027. Maintained successor: **Zensical** (https://zensical.org/docs/compatibility/mkdocs/migration/).
 - **Status (tested `zensical 0.1.3`):** Builds `mkdocs.yml` cleanly in strict mode (`0.21s`, 0 warnings); Mermaid, search, and `docs/stylesheets/extra.css` (hidden right TOC + `90rem` `.md-grid`) all work out of the box.
 - **Why staying on MkDocs Material for now:** Zensical `0.1.3`'s built-in `include-markdown` adapter translates tags to `pymdownx.snippets` and ignores `rewrite-relative-urls`, leaving `docs/...` links inside `../README.md` (included by `docs/index.md`) as `href="docs/..."` (404 on the generated homepage). Revisit once Zensical supports relative URL rewriting or if `docs/index.md` is decoupled from `README.md`.
-
-## Plugin Marketplace Notes
-
-- `/plugin marketplace add anthropics/claude-plugins-official`
-- `/plugin marketplace add cathrynlavery/diagram-design`
-- `/plugin install diagram-design@diagram-design`
