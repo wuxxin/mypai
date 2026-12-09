@@ -15,7 +15,7 @@
   - `omp` `formDialog` (`extension_ui_request` `method="form"`) RPC bridge (`src/mypai/gateway/form_bridge.py` + `LifeOSChatController`).
   - Live Trace Gate #2, 6-part Live E2E Battery, and Cumulative Phases 0–5 Regression Gate verified green.
 
-## Post-Phase-5 Polish (Implemented)
+### Post-Phase-5 Polish (Implemented)
 
 - [x] **Gateway-centric naming & terminology:** Renamed `bin/principal-poll` → `bin/principal-ask` and `principal_ask_poll` → `principal_ask_question`, and updated descriptions/help/prompts across `principal-{notify,approval,ask}`, `principal-mcp`, and `gateway/` to describe `mypai-principal-gateway` (`:22085`) routing across GNOME Desktop and Signal.
 - [x] **Desktop Bridge systemd/process inspection (`GET /v1/mypai`, `GET /v1/proc`):** Added `src/mypai/desktop/inspector.py` on `mypai-desktop-bridge` (`mypai.target` units/timers/slices and `mypai.slice` cgroup process tree), proxied via `:22085/v1/mypai` and `:22085/v1/proc`.
@@ -23,17 +23,12 @@
 - [x] **Externalized prompts, direct-final-reply contract & curated skills:** Removed hardcoded `SIGNAL_CHAT_PREAMBLE` and `SUMMARY_PROMPT` in favor of `omp/agent/prompts/{principal-chat,session-summary}.md`; inverted `principal-chat` to emit its normal reply as direct final assistant text (placed last after any LifeOS assistant/Noben `🔵` line, reserving `principal_notify` for structured cards/spoilers/attachments/out-of-band notices); scoped typing indicators to `turn.channel == "signal"`; enabled curated on-demand skills (`skills.enabled: true`, `enableSkillCommands: false`, `includeSkills: [...]`) in `omp/agent/principal-chat.yml` while keeping `peer-controller.yml` skills-off; retired unused `bin/sandboxed-omp`.
 - [x] **Dagu workflow helpers (`bin/dagu-*`):** Added `bin/dagu-omp`, `bin/dagu-lifeos`, `bin/dagu-agy`, `bin/dagu-approval`, and `bin/dagu-notify` and migrated `hybrid-coding.yaml`, `daily-digest.yaml`, and `multimodal-ingest.yaml` off inline `jq` / callback boilerplate.
 - [x] **`sandbox-ctl` unit-suffix forwarding & env-file caching:** Forwarded explicit `.{target,service,timer,slice,socket}` suffixes in `sandbox-ctl {start,stop,restart,status,enable,disable}` directly to `systemctl --user`, and added `secret-export --all` + valid RAM-env reuse (`--refresh` to force) + per-run `SecretResolver` caching.
-
-## Remaining Post-Phase-5 Backlog
-
-### `peers-mcp` API Surface
-
-- Evaluate unifying `spawn_peer` and `start_peer` (or keeping distinct verbs with clear semantics).
-
-### Secrets UX & Systemd Resilience
-
 - [x] **Native Python `PyNaCl` KeePassXC Browser Protocol client (`sandbox-ctl`):** Replaced `git-credential-keepassxc` completely with a native `nacl.public` UNIX-socket client (`KeePassXCClient` + `0600` `~/.config/sandbox-ctl/keepassxc-association.json`, single persistent socket reuse, `triggerUnlock`, `set-login`, `get-totp`, and offline mock-server tests).
 - [x] **Desktop `Later` label + Signal read receipts & 5s delayed typing:** Renamed Desktop dialog `Defer` button to `Later`, added silent Signal read receipts (`POST /v1/receipts/{account}`) on inbound messages, and delayed Signal typing indicator start by `5s` (`chat_typing_delay_seconds`).
+- [x] **Strata pre-sleep KV flush + full VRAM/RAM unload (`submodules/agents-shared`):** Updated `scripts/strata-launcher.py` (`SIGUSR1` runs `CLEAR_CACHE` to SSD `conv-spill` then `svc.unload_waiting(5.0)` on a daemon thread, releasing ~23.8 GiB RX 7900 XTX VRAM + ~74 GiB pinned host RAM while keeping `:20080` up for transparent reload) and `/usr/lib/systemd/system-sleep/local-chat-strata.sh` (moved barrier from `/tmp/strata-reclaimed` to `/run/user/<uid>/strata-reclaimed`, raised wait to `30s`), fixing S3 `amdgpu`/`ttm_pool_alloc` suspend deadlocks; also expanded host `rpool/data/user-cache` quota to `60G`, disabled all `com.sun:auto-snapshot*` labels, and cleared stale cache files so Strata's SSD spill tier stays active.
+
+### Remaining Post-Phase-5 Backlog
+
 - **Suspend/resume secret-unlock resilience:** `mypai-dagu.service` (and other services requiring KeePassXC secrets) can fail on auto-restart right after host wakeup while only GNOME Keyring is unlocked and KeePassXC still awaits unlock; consider waiting/retrying on unlock or deferring restart.
 
 ### Post-Phase-5 / Cleanup
