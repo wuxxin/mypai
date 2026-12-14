@@ -87,9 +87,9 @@ Three sub-tests, each must report `outcome: "woken"` or an equivalent delivered 
 
 ## Part 5: Principal Chat (Signal → `principal-chat`)
 
-1. Send a short text from Signal; expect `👀`/typing after the 5 s delay, then a direct final reply, with the cold-wake from `idle` visible in `/v1/sessions`.
-2. While generating, send another message (steered via RPC `steer`); send `/queue <text>` (follow-up) and `/abort`.
-3. Send a **voice note**: `🎙️` transcript via Whisper `:20090`, then a normal reply.
+1. Send a short text from Signal; expect a silent read receipt and native typing indicator after the 5 s delay, then a direct final reply, with the cold-wake from `idle` visible in `/v1/sessions`.
+2. While generating, send another message (reacts `👀` and steers via RPC `steer`); send `/queue <text>` (follow-up) and `/abort`.
+3. Send a **voice note**: `🎵` reaction, Whisper `:21080/v1/audio/transcriptions` transcript, then a normal reply.
 4. Send an **image + caption**: inline `ImageContent`, reply reads the image content.
 5. Drop a file into `~/device/inbox` (Syncthing); a gateway notice appears (4 s debounce).
 6. `/status` replies deterministically (0 LLM, ~1–2 s) incl. mesh peers and chat state; `/workflow list` shows the queue-grouped DAGs.
@@ -113,7 +113,7 @@ Expect the run `succeeded`, Dagu link in Signal clickable (`http://127.0.0.1:220
 ## Part 8: Services and Resume Resilience
 
 1. `systemctl --user restart mypai.target` → all MyPAI units `active` (`systemctl --user list-units "mypai*" syncthing.service`) in the expected order; Signal SSE reconnects (`Last-Event-ID` resume).
-2. After host suspend/resume: `mypai-dagu`, gateway, and Strata recover; the known secret-unlock gap (see [Services](services.md#known-gap)) is checked and recorded if it recurs.
+2. After host suspend/resume: `mypai-dagu`, gateway, and Strata recover; verify `*-secrets.service` (`RemainAfterExit=yes`) and v2 restart backoff prevent post-resume dependency/start-limit failures (see [Services](services.md#suspend-resume-resilience)).
 
 ## Recording Results
 

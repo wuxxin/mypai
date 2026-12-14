@@ -335,7 +335,7 @@ async def test_priority_5_voice_note_whisper_and_error_fallback(tmp_path: Path) 
             )
         )
         await asyncio.sleep(0.08)
-        assert ("🎙️", 400) in ch.reactions
+        assert ("🎵", 400) in ch.reactions
         assert len(chat.turns) == 1
         assert "[Dictated via Signal voice note (00:12, Whisper transcript)]" in chat.turns[0].text
         assert "Remind me tomorrow" in chat.turns[0].text

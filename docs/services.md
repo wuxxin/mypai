@@ -65,7 +65,7 @@ All services use `restart: always`, `restart_sec: 5`, `timeout_stop_sec: 30`.
 
 ## Secrets
 
-KeePassXC secrets are injected in memory only: `*-secrets.service` writes `0600` RAM-only env files under `%t/sandbox-ctl/`, never into unit files. `sandbox-ctl` talks to KeePassXC through its native `PyNaCl` Browser Protocol client. `sandbox-ctl secret-export --all` reuses a valid RAM env (`--refresh` forces a re-read).
+KeePassXC secrets are injected in memory only: `*-secrets.service` (`Type=oneshot`, `RemainAfterExit=yes`) writes `0600` RAM-only env files under `%t/sandbox-ctl/`, never into unit files. `sandbox-ctl` talks to KeePassXC through its native `PyNaCl` Browser Protocol client and retries transient socket/connection resets during unlock polling (`--wait-unlock`). `sandbox-ctl secret-export --all` reuses a valid RAM env (`--refresh` forces a re-read). Because `*-secrets.service` stays `active (exited)` once populated in tmpfs, post-resume restarts of services like `mypai-dagu` do not re-trigger KeePassXC unlock or trip `Requires=` dependency failures; services and helpers also default to exponential restart backoff (`RestartMaxDelaySec=120`, `RestartSteps=5`, `StartLimitIntervalSec=600`, `StartLimitBurst=10`).
 
 ## Operations
 
@@ -83,6 +83,6 @@ Control Plane UI: `http://127.0.0.1:22085/ui` (unit tree, `mypai.slice` process 
 
 `lifeos-vigil-tick` (`*/5`), `lifeos-cost-aggregation` (`*/15`), `lifeos-memory-consolidation` (`03:00`), `lifeos-state-log-pruning` (`03:30`), `lifeos-proposal-gc` (`03:45`), `daily-digest` (`08:00`), plus on-demand `hybrid-coding` and `multimodal-ingest`. All DAGs declare `queue: local`; cloud steps are `ephemeral-agy` calls inside them. Details in [Host Topology](host-topology.md).
 
-## Known Gap
+## Suspend / Resume Resilience
 
-After host resume, secret-bearing services (e.g. `mypai-dagu`) can fail an auto-restart while only GNOME Keyring is unlocked and KeePassXC still awaits unlock. Tracked in [Backlog](todo.md).
+After host resume, `*-secrets.service` (`RemainAfterExit=yes`) preserves the RAM-only `%t/sandbox-ctl/<unit>.env` state so restarting services do not fail while KeePassXC still awaits unlock, `SecretResolver` retries transient socket/connection drops during unlock waits, and v2 services/helpers use exponential restart backoff (`RestartMaxDelaySec=120`, `RestartSteps=5`, `StartLimitIntervalSec=600`, `StartLimitBurst=10`). Cold boots before first unlock still wait up to `secrets_wait_unlock` (`120s`) via `mypai.timer` (`60s` startup delay).

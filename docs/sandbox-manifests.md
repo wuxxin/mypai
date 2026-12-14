@@ -45,7 +45,7 @@ Layering detail (units, sockets, sleep/ordering) is in [Services](services.md).
     ```
 
   - Secrets are resolved in-memory via `sandbox-ctl secret` before launching the transient unit / `bwrap` and injected via `systemd-run --setenv` / `bwrap --setenv` — never written to unit files or `.env` on disk.
-  - For static service and helper units, `sandbox-ctl secret-export mypai --all [--refresh]` writes RAM-only `0600` `%t/sandbox-ctl/<unit>.env` files (reused when keys match) loaded via `EnvironmentFile=`, so secrets never sit on disk in `~/.config/systemd/user/*.service`.
+  - For static service and helper units, `sandbox-ctl secret-export mypai --all [--refresh]` writes RAM-only `0600` `%t/sandbox-ctl/<unit>.env` files (reused when keys match) loaded via `EnvironmentFile=`, so secrets never sit on disk in `~/.config/systemd/user/*.service`. Generated `*-secrets.service` units set `RemainAfterExit=yes`, and v2 services/helpers default to exponential restart backoff (`RestartMaxDelaySec=120`, `RestartSteps=5`, `StartLimitIntervalSec=600`, `StartLimitBurst=10`). Legacy `schema_version: 1` and `.env` manifest fallbacks have been removed.
 
 ## 3. Audit of `system sandbox-sudo.rules` & `--sudo`
 - **Current mechanism (`cmd_sudo()`):** `$HOME/.local/bin/{sudo,pkexec}` inside the sandbox symlink to `sandbox-ctl`, fail closed unless `hotshell --sudo` sets `SANDBOX_SUDO_ENABLED="true"`, and invoke host PID 1 via `systemd-run --unit="sandbox-sudo-<ns>.service" --slice="sandbox-sudo.slice"` over `/run/dbus/system_bus_socket`.

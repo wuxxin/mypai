@@ -29,16 +29,13 @@
 
 - [x] **Docs consolidation (done):** retired `docs/phase*.md`, folded durable content into `architecture.md`, `execution-tiers.md`, `sandbox-manifests.md`, `principal-gateway.md` (design contract), added `mcp-servers.md`, `services.md`, `e2e-testing.md`, `history.md`, and redrew `diagrams.md` plus the whole-system flow in `architecture.md`. Claims were checked against source (`src/mypai/mcp/*`, `config/gateway.yml`, `mypai.yml`, Dagu config and DAGs).
 
-### Remaining Post-Phase-5 Backlog  / Cleanup
+### Remaining Post-Phase-5 Backlog / Cleanup
 
-- [x] changed some default emoji for listening /transcribing, and late arivals and emoji for chat agent for longer thinking expected, docs maybe inacurate, emoji where changed to have a good readable reaction emoji, because reactions are very tiny, and background specific.
-
-- **Suspend/resume secret-unlock resilience:** `mypai-dagu.service` (and other services requiring KeePassXC secrets) can fail on auto-restart right after host wakeup while only GNOME Keyring is unlocked and KeePassXC still awaits unlock; consider waiting/retrying on unlock or deferring restart.
-
-- Remove legacy migration code and v1 compatibility shims that have already run once the live Phase 5 soak period is verified (e.g., old `.env` / v1 singular `service:` fallbacks and retired unit migration helpers).
-- Interactive `~/agent-private/lifeos` git cleanup.
-
-- 5-Domain Architecture Code Review (review-work P0–P3 subagents across Gateway/Routing/Security, Desktop Bridge/Inspector/UI, MCP Spine + RPC, sandbox-ctl/Manifests/Dagu, and TypeScript Extensions + LifeOS Overlay). or maybe later after phase 6
+- [x] **Emoji docs sync:** Updated `docs/principal-gateway.md`, `docs/e2e-testing.md`, and `docs/diagrams.md` to match the live reaction/status emojis (`🎵` for voice transcription, `💭` for `principal_react` long thinking, `👀` for in-flight `steer` while busy, silent read receipt + 5s delayed native typing for normal turns).
+- [x] **Suspend/resume secret-unlock resilience:** Hardened `sandbox-ctl` (`SecretResolver` retries transient `ConnectionError`/`OSError`/socket resets and re-discovers recreated sockets; `*-secrets.service` uses `RemainAfterExit=yes` so post-resume restarts reuse tmpfs env files instead of failing `Requires=`; v2 services and helpers default to `RestartMaxDelaySec=120`, `RestartSteps=5`, `StartLimitIntervalSec=600`, `StartLimitBurst=10`).
+- [x] **Remove legacy migration code and v1 compatibility shims:** Removed `schema_version: 1`, singular `service:`/`isolated_helper:`/`sidecars:`, `binaries:`/`gui_entries:`/`sandbox-launcher` aliases, and `parse_legacy_env` `.env` fallback from `sandbox-ctl` (migrated `test_sandbox_ctl.py` to v2), and removed retired wrapper cleanup lists from `mypai.yml`.
+- [x] **Interactive `~/agent-private/lifeos` git cleanup** (delegated to local `lifeos` peer via `peers-mcp`; committed `7514335`, working tree clean).
+- [ ] **5-Domain Architecture Code Review** (`review-work` P0–P3 subagents across Gateway/Routing/Security, Desktop Bridge/Inspector/UI, MCP Spine + RPC, sandbox-ctl/Manifests/Dagu, and TypeScript Extensions + LifeOS Overlay) — **deferred to after Phase 6**.
 
 ## Phase 6 Backlog
 
@@ -67,6 +64,23 @@ make it callable from the principal gateway only, and make the principal gateway
 + look at gnome notifications, how much text usually fits and make use of the big emoji, (keep it to one), thats eiterh in the middle or right end of very short text, estimate no emotion Characters, and with emojis, maybe they are more or less same, we should always try to hit the first characters plus emojis with a real user valuable information
 
 + once scope is decided and feature paths are done, split into fitting milestones, for smoth development and upgrade path
+
++ revisit all default path finding for scripts, or other source, or wrapper, that somehow need to find a mypai config file, we should not need the sourcedir files for normal operation, check if all files needed for operation are copied /synced to local locations, that meet our dir structure.
+
++ controller should not be a always on session, but a controller call, that just returns the controllers judgement back to the principal
++ 
++ add a2ui like discussed in ai studio session 
++ add a2a features
+
+<AgentsEmoji> <running>(<running workflow>)/<idle-waiting-or-suspended> | <unread notification> <pending approvals/parked approvals> <pending conversations/parked conversations>
+
+- Notifications
+- Approvals
+- Conversation
+
+event: creationdt, source: processid/type (eg. 123/antigravity 234/omp 345/dagu )
+type: workflow, interactive-terminal, headless-harness, interactive-gui,
+llmmodel: cloud, local
 
 ### Submodules / Strata
 

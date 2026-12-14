@@ -829,7 +829,7 @@ class InboundRouter:
         ap = pending[0]
         if ap["risk"] == "high":
             await self._channel.send_message(
-                f"🔴 [{ap['id']}] is HIGH RISK — refusing bare '{bare_word}'. React 👍/👎, swipe-reply, or use /approve {ap['id']}."
+                f"⚠️ [{ap['id']}] is HIGH RISK — refusing bare '{bare_word}'. React 👍/👎 on the approval message, swipe-reply to it, or use /approve {ap['id']}."
             )
             return True
 

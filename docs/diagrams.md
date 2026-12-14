@@ -71,7 +71,7 @@ flowchart LR
         L2["2. Swipe-Reply on Approval (0 ms)\ny/n resolves · question forwards with context"]
         L3["3. Slash Commands (0 ms)\n/approve /deny /status /workflow /abort /close /new /queue /dnd /park /unpark"]
         L4["4. Bare Single-Approval (0 ms)\nrisk=normal & age <= 300 s only"]
-        L5["5. Voice Note audio/*\n🎙️ -> Whisper :20090 -> re-enter router"]
+        L5["5. Voice Note audio/*\n🎵 -> Whisper :21080 -> re-enter router"]
         L6["6. Attachment-Only (5 s grace)\nStage ~/agent-shared/inbox/signal/ (50 MiB)"]
         L7["7. Chat & Seed Quote\n2.5 s sliding / 8 s hard-cap coalescer"]
         L1 --> L2 --> L3 --> L4 --> L5 --> L6 --> L7
