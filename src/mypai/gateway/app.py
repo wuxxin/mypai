@@ -202,6 +202,7 @@ def build_app(
         presence=presence,
         routing=routing,
         workflows=workflows,
+        media=media,
         lifespan=lifespan,
     )
 

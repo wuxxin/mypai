@@ -35,6 +35,7 @@ from mypai.defaults import (
     default_desktop_bridge_socket,
 )
 from mypai.desktop.inspector import collect_mypai_procs, collect_mypai_units
+from mypai.desktop.system_ops import SystemOpsManager
 
 log = logging.getLogger("mypai.desktop.bridge")
 
@@ -227,6 +228,7 @@ class DesktopDbusBackend:
         title: str,
         body: str,
         urgency: str = "normal",
+        app_icon: str = "dialog-information",
         actions: list[tuple[str, str]] | None = None,
         replaces_id: int = 0,
     ) -> int:
@@ -250,7 +252,7 @@ class DesktopDbusBackend:
         nid = await self._notif_iface.call_notify(
             "MyPAI",
             int(replaces_id),
-            "dialog-information",
+            app_icon or "dialog-information",
             title,
             body,
             flat_actions,
@@ -279,6 +281,7 @@ class DesktopBridgeService:
         dbus_backend: DesktopDbusBackend | None = None,
         dialog_launcher: Callable[[dict[str, Any]], Awaitable[dict[str, Any] | None]] | None = None,
         http_client: httpx.AsyncClient | None = None,
+        system_ops: SystemOpsManager | None = None,
     ) -> None:
         self._gateway_url = gateway_url.rstrip("/")
         self._gateway_token = gateway_token
@@ -292,6 +295,9 @@ class DesktopBridgeService:
         self._dialog_launcher = dialog_launcher
         self._http_client = http_client
         self._owns_http = http_client is None
+        self.system_ops = system_ops or SystemOpsManager(
+            enabled=False, gateway_url=self._gateway_url
+        )
 
         self._presence = DesktopPresenceSnapshot(connected=False)
         self._last_pushed: dict[str, Any] | None = None
@@ -416,6 +422,7 @@ class DesktopBridgeService:
         title: str,
         body: str,
         urgency: str = "normal",
+        app_icon: str = "dialog-information",
         actions: list[tuple[str, str]] | None = None,
         request_id: str | None = None,
         kind: str = "notify",
@@ -426,6 +433,7 @@ class DesktopBridgeService:
             title=title,
             body=body,
             urgency=urgency,
+            app_icon=app_icon,
             actions=actions,
         )
         tracked = TrackedNotification(
@@ -662,6 +670,7 @@ def create_bridge_app(service: DesktopBridgeService) -> Starlette:
                 "ok": True,
                 "dbus_connected": service.presence.connected,
                 "active_notifications": len(service.active_notifications),
+                "system_ops_enabled": service.system_ops.enabled,
                 "presence": service.presence.to_dict(),
             }
         )
@@ -692,6 +701,7 @@ def create_bridge_app(service: DesktopBridgeService) -> Starlette:
                 title=title,
                 body=text,
                 urgency=urgency,
+                app_icon=str(body.get("app_icon") or "dialog-information"),
                 actions=actions,
                 request_id=str(body["request_id"]) if body.get("request_id") else None,
                 kind=str(body.get("kind") or "notify"),
@@ -712,6 +722,53 @@ def create_bridge_app(service: DesktopBridgeService) -> Starlette:
         closed = await service.close_request(req_id)
         return JSONResponse({"ok": True, "closed": closed})
 
+    async def post_system_preflight(request: Request) -> JSONResponse:
+        body = await request.json()
+        action = str(body.get("action") or "").strip().lower()
+        target = str(body.get("target") or "").strip() or None
+        if action not in ("restart", "upgrade"):
+            return JSONResponse(
+                {"ok": False, "error": "action must be 'restart' or 'upgrade'"},
+                status_code=400,
+            )
+        try:
+            res = await service.system_ops.preflight(action, target)  # type: ignore[arg-type]
+            return JSONResponse(res)
+        except PermissionError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=403)
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+    async def post_system_restart(request: Request) -> JSONResponse:
+        body = await request.json()
+        unit = str(body.get("unit") or "").strip()
+        approval_id = str(body.get("approval_id") or "").strip()
+        try:
+            res = await service.system_ops.execute_restart(unit, approval_id=approval_id)
+            return JSONResponse(res, status_code=202)
+        except PermissionError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=403)
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+    async def post_system_upgrade(request: Request) -> JSONResponse:
+        body = await request.json()
+        target = str(body.get("target") or "").strip() or None
+        approval_id = str(body.get("approval_id") or "").strip()
+        try:
+            res = await service.system_ops.execute_upgrade(target, approval_id=approval_id)
+            return JSONResponse(res, status_code=202)
+        except PermissionError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=403)
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
     routes = [
         Route("/health", health, methods=["GET"]),
         Route("/v1/presence", get_presence, methods=["GET"]),
@@ -720,6 +777,9 @@ def create_bridge_app(service: DesktopBridgeService) -> Starlette:
         Route("/v1/notifications", post_notify, methods=["POST"]),
         Route("/v1/notifications/{nid:int}/close", post_close_notification, methods=["POST"]),
         Route("/v1/requests/{request_id}/close", post_close_request, methods=["POST"]),
+        Route("/v1/system/preflight", post_system_preflight, methods=["POST"]),
+        Route("/v1/system/restart", post_system_restart, methods=["POST"]),
+        Route("/v1/system/upgrade", post_system_upgrade, methods=["POST"]),
     ]
     return Starlette(routes=routes, lifespan=lifespan)
 
@@ -732,6 +792,17 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--afk-seconds", type=int, default=DEFAULT_DESKTOP_IDLE_AFK_SECONDS)
     parser.add_argument("--poll-seconds", type=float, default=DEFAULT_DESKTOP_POLL_SECONDS)
+    parser.add_argument(
+        "--enable-system-ops",
+        action="store_true",
+        default=False,
+        help="Opt-in: allow allowlisted /v1/system/{preflight,restart,upgrade} host operations (default OFF)",
+    )
+    parser.add_argument(
+        "--upgrade-source",
+        default=None,
+        help="Fixed host repo directory used for allowlisted /v1/system/upgrade operations",
+    )
     parser.add_argument("--log-level", default="INFO")
     args = parser.parse_args(argv)
 
@@ -748,11 +819,17 @@ def main(argv: list[str] | None = None) -> int:
         sock_path.unlink()
 
     token = os.environ.get("PRINCIPAL_GATEWAY_TOKEN", "").strip()
+    sys_ops = SystemOpsManager(
+        enabled=bool(args.enable_system_ops),
+        upgrade_source=Path(args.upgrade_source) if args.upgrade_source else None,
+        gateway_url=args.gateway_url,
+    )
     service = DesktopBridgeService(
         gateway_url=args.gateway_url,
         gateway_token=token,
         afk_threshold_ms=args.afk_seconds * 1000,
         poll_interval_s=args.poll_seconds,
+        system_ops=sys_ops,
     )
     app = create_bridge_app(service)
 

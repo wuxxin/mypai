@@ -1,16 +1,31 @@
-"""Outbound notification formatting for Signal: plain text, Markdown -> styled, and structured cards."""
+"""Outbound notification formatting for Signal and GNOME Shell."""
 
 from __future__ import annotations
 
+import html
 import re
+import unicodedata
+
+GNOME_TITLE_MAX_CHARS = 40
+GNOME_PUNCHLINE_MAX_CHARS = 60
+# GNOME Shell 51.1 expands up to DEFAULT_EXPAND_LINES=6 wrapped lines (~360 chars)
+# with a hard MAX_BODY_LENGTH=850 grapheme cap in messageList.js.
+GNOME_BODY_MAX_CHARS = 360
 
 _HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$")
-_HR_RE = re.compile(r"^\s*(?:---+|\*\*\*+|___+)\s*$")
+_HR_RE = re.compile(r"^\s*(?:---+|\*\*\*+|___+|───+)\s*$")
 _BULLET_RE = re.compile(r"^(\s*)[-*+]\s+(.*)$")
 _LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)\s]+)\)")
 _STRIKE_RE = re.compile(r"~~(.+?)~~")
+_SIGNAL_STRIKE_RE = re.compile(r"(?<!\w)~([^~\n]+)~(?!\w)")
+_BOLD_STAR_RE = re.compile(r"\*\*(.+?)\*\*")
 _BOLD_UNDER_RE = re.compile(r"(?<!\w)__(.+?)__(?!\w)")
+_ITALIC_STAR_RE = re.compile(r"(?<!\*)\*([^*\n]+)\*(?!\*)")
+_ITALIC_UNDER_RE = re.compile(r"(?<!\w)_([^_\n]+)_(?!\w)")
+_INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
+_SPOILER_RE = re.compile(r"\|\|(.+?)\|\|", re.DOTALL)
 _FENCE_RE = re.compile(r"^\s*```")
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\s+—\s+")
 _DETAILS_RE = re.compile(
     r"<details>\s*(?:<summary>(.*?)</summary>\s*)?(.*?)</details>",
     re.DOTALL | re.IGNORECASE,
@@ -128,3 +143,247 @@ def format_structured_card(
         sections.append(f"*{clean_footer}*")
 
     return "\n\n".join(sections)
+
+
+def _starts_with_emoji(text: str) -> bool:
+    """Return True if *text* begins with an emoji/pictographic symbol."""
+    s = text.lstrip()
+    if not s:
+        return False
+    ch = s[0]
+    cat = unicodedata.category(ch)
+    if cat == "So":
+        return True
+    # Keycap / variation-selector emojis (e.g. 1️⃣, ⚠️, ℹ️)
+    if len(s) >= 2 and s[1] in ("\ufe0f", "\u20e3"):
+        return True
+    return False
+
+
+def _truncate_clean(text: str, max_chars: int) -> str:
+    """Truncate *text* to at most *max_chars* characters on a word boundary with '…'."""
+    s = text.strip()
+    if len(s) <= max_chars:
+        return s
+    if max_chars <= 1:
+        return "…"[:max_chars]
+    cut = s[: max_chars - 1].rstrip()
+    if " " in cut and len(cut) > max_chars // 2:
+        word_cut = cut.rsplit(" ", 1)[0].rstrip(" ,;:-—")
+        if word_cut:
+            cut = word_cut
+    return f"{cut}…"
+
+
+def _strip_inline_markdown(line: str) -> str:
+    """Strip Markdown and Signal styled delimiters from a single line."""
+    s = _LINK_RE.sub(lambda m: f"{m.group(1)} ({m.group(2)})", line)
+    s = _INLINE_CODE_RE.sub(r"\1", s)
+    s = _SPOILER_RE.sub(r"\1", s)
+    s = _BOLD_STAR_RE.sub(r"\1", s)
+    s = _BOLD_UNDER_RE.sub(r"\1", s)
+    s = _STRIKE_RE.sub(r"\1", s)
+    s = _SIGNAL_STRIKE_RE.sub(r"\1", s)
+    s = _ITALIC_STAR_RE.sub(r"\1", s)
+    s = _ITALIC_UNDER_RE.sub(r"\1", s)
+    return re.sub(r"[ \t]+", " ", s).strip()
+
+
+def strip_markdown_for_plain(text: str) -> str:
+    """Convert Markdown or Signal-styled text into clean plain text preserving line breaks."""
+    if not text:
+        return ""
+    # Unwrap <details><summary>...</summary>...</details>
+    cleaned = _DETAILS_RE.sub(
+        lambda m: "\n".join(
+            part.strip() for part in (m.group(1) or "", m.group(2) or "") if part.strip()
+        ),
+        text,
+    )
+    out: list[str] = []
+    in_code = False
+    for raw_line in cleaned.splitlines():
+        if _FENCE_RE.match(raw_line):
+            in_code = not in_code
+            continue
+        if in_code:
+            stripped = raw_line.strip()
+            if stripped:
+                out.append(stripped)
+            continue
+        if _HR_RE.match(raw_line):
+            continue
+        heading = _HEADING_RE.match(raw_line)
+        if heading:
+            line = _strip_inline_markdown(heading.group(1))
+            if line:
+                out.append(line)
+            continue
+        bullet = _BULLET_RE.match(raw_line)
+        if bullet:
+            line = _strip_inline_markdown(bullet.group(2))
+            if line:
+                out.append(f"• {line}")
+            continue
+        line = _strip_inline_markdown(raw_line)
+        if line:
+            out.append(line)
+    return "\n".join(out)
+
+
+def _split_punchline(
+    first_line: str, max_chars: int = GNOME_PUNCHLINE_MAX_CHARS
+) -> tuple[str, str]:
+    """Split *first_line* into a <=max_chars standalone punchline and any overflow text."""
+    line = first_line.strip()
+    if len(line) <= max_chars:
+        return line, ""
+
+    # Prefer a complete first sentence if it fits within max_chars
+    parts = _SENTENCE_SPLIT_RE.split(line, maxsplit=1)
+    if len(parts) == 2 and 0 < len(parts[0].strip()) <= max_chars:
+        return parts[0].strip(), parts[1].strip()
+
+    # Otherwise break on a word boundary so the collapsed banner never cuts mid-word
+    cut_idx = line.rfind(" ", 0, max_chars)
+    if cut_idx > max_chars // 3:
+        punch = line[:cut_idx].rstrip(" ,;:-—")
+        rest = line[cut_idx:].strip()
+        return f"{punch}…", rest
+
+    return f"{line[: max_chars - 1].rstrip()}…", line[max_chars - 1 :].strip()
+
+
+_EMOJI_TO_GNOME_ICON: dict[str, str] = {
+    "✅": "emblem-ok-symbolic",
+    "🟢": "emblem-ok-symbolic",
+    "⚠️": "dialog-warning",
+    "🚨": "dialog-warning",
+    "🔴": "dialog-error",
+    "❌": "dialog-error",
+    "🟡": "dialog-warning",
+    "❓": "dialog-question",
+    "💬": "mail-unread",
+    "🔔": "dialog-information",
+    "ℹ️": "dialog-information",
+}
+
+
+def resolve_gnome_icon(
+    *,
+    icon: str = "",
+    title: str = "",
+    kind: str = "notify",
+    high_risk: bool = False,
+) -> str:
+    """Map semantic emoji/kind to a native Freedesktop/Adwaita `app_icon` name.
+
+    Avoids placing Noto Color Emoji glyphs inside GNOME Shell 51.1's `.message-title`
+    (where Clutter/Pango scales bitmap color emoji strikes to ~96px).
+    """
+    if high_risk:
+        return "dialog-warning"
+    chosen = icon.strip().split()[0] if icon.strip() else ""
+    if chosen in _EMOJI_TO_GNOME_ICON:
+        return _EMOJI_TO_GNOME_ICON[chosen]
+    clean_t = title.lstrip()
+    if clean_t:
+        first_tok = clean_t.split()[0]
+        if first_tok in _EMOJI_TO_GNOME_ICON:
+            return _EMOJI_TO_GNOME_ICON[first_tok]
+    return {
+        "approval": "dialog-warning",
+        "ask": "dialog-question",
+        "conversation": "mail-unread",
+    }.get(kind, "dialog-information")
+
+
+def format_for_gnome(
+    *,
+    title: str = "",
+    body: str = "",
+    icon: str = "",
+    fields: dict[str, str] | None = None,
+    footer: str = "",
+    source: str = "",
+    kind: str = "notify",
+    high_risk: bool = False,
+) -> tuple[str, str]:
+    """Format a notification for GNOME Shell 51.1's two-state banner (collapsed & expanded).
+
+    Verified against GNOME Shell 51.1 ``messageList.js`` / ``notificationDaemon.js`` and live UI:
+    - Title: plain text (GNOME runs ``Util.fixMarkup(title, false)``, so do NOT XML-escape
+      the title or entities render literally). Leading color emoji glyphs are stripped so
+      Clutter/Pango does not render a ~96px Noto Color Emoji strike; semantic iconography is
+      carried via ``resolve_gnome_icon()`` -> ``app_icon``. Limited to <=40 chars.
+    - Body: ``useBodyMarkup=true`` (only ``<b>``, ``<i>``, ``<u>`` & XML entities allowed;
+      all ``\\n`` are collapsed to ``' '`` by ``Message.set body``, wrapped at ``34em`` up to
+      1 line collapsed / ``DEFAULT_EXPAND_LINES=6`` lines expanded, hard cap 850 graphemes).
+      We place a <=60-char standalone punchline on line 1, structured ``• `` details on
+      lines 2+ (which remain cleanly delimited even after GNOME flattens ``\\n`` -> ``' '``),
+      cap unescaped body at 360 chars, and XML-escape ``&``, ``<``, ``>``.
+    """
+    clean_title = strip_markdown_for_plain(title).replace("\n", " ").strip()
+    if clean_title and _starts_with_emoji(clean_title):
+        parts = clean_title.split(" ", 1)
+        clean_title = parts[1].strip() if len(parts) == 2 else ""
+    if not clean_title:
+        clean_title = f"MyPAI ({source})" if source else "MyPAI"
+    if high_risk and not clean_title.upper().startswith("HIGH RISK"):
+        clean_title = f"HIGH RISK: {clean_title}"
+
+    gnome_title = _truncate_clean(clean_title, GNOME_TITLE_MAX_CHARS)
+
+    plain_body = strip_markdown_for_plain(body)
+    body_lines = [ln.strip() for ln in plain_body.splitlines() if ln.strip()]
+
+    # Drop a duplicate leading header line if it merely repeats the title
+    norm_title = re.sub(r"^\W+", "", clean_title).lower()
+    if body_lines and norm_title:
+        norm_first = re.sub(r"^\W+", "", body_lines[0]).lower()
+        if norm_first == norm_title:
+            body_lines = body_lines[1:]
+
+    detail_lines: list[str] = []
+    if body_lines:
+        punchline, overflow = _split_punchline(body_lines[0], GNOME_PUNCHLINE_MAX_CHARS)
+        if overflow:
+            detail_lines.append(overflow)
+        detail_lines.extend(body_lines[1:])
+    else:
+        punchline = ""
+
+    if fields:
+        for k, v in fields.items():
+            ks = strip_markdown_for_plain(str(k)).replace("\n", " ").strip()
+            vs = strip_markdown_for_plain(str(v)).replace("\n", " ").strip()
+            if ks and vs:
+                detail_lines.append(f"{ks}: {vs}")
+
+    clean_footer = strip_markdown_for_plain(footer).replace("\n", " ").strip()
+    if clean_footer:
+        detail_lines.append(clean_footer)
+
+    if not punchline and detail_lines:
+        punchline, overflow = _split_punchline(detail_lines[0], GNOME_PUNCHLINE_MAX_CHARS)
+        detail_lines = ([overflow] if overflow else []) + detail_lines[1:]
+
+    formatted_details: list[str] = []
+    for d in detail_lines:
+        item = d.strip()
+        if not item:
+            continue
+        if not item.startswith("• "):
+            item = f"• {item}"
+        formatted_details.append(item)
+
+    if punchline and formatted_details:
+        raw_body = "\n".join([punchline, *formatted_details])
+    elif punchline:
+        raw_body = punchline
+    else:
+        raw_body = ""
+
+    raw_body = _truncate_clean(raw_body, GNOME_BODY_MAX_CHARS)
+    gnome_body = html.escape(raw_body, quote=False)
+    return gnome_title, gnome_body

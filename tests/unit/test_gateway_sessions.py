@@ -40,6 +40,9 @@ class _FakeChannel:
     async def send_reaction(self, emoji: str, target_ts: int) -> bool:
         return True
 
+    async def remove_reaction(self, emoji: str, target_ts: int) -> None:
+        return None
+
     async def send_typing(self, active: bool = True) -> bool:
         return True
 

@@ -8,6 +8,8 @@ instead of duplicating literals across modules.
 from __future__ import annotations
 
 import os
+import shutil
+import subprocess
 from pathlib import Path
 
 # Service hosts, ports, and URLs
@@ -117,3 +119,31 @@ def default_signal_inbox_dir() -> Path:
 
 def default_syncthing_inbox_dir() -> Path:
     return Path.home() / "device" / "inbox"
+
+
+DEFAULT_GATEWAY_TOKEN_KPXC_URI = "kpxc://mypai/mypai@principal-gateway.localhost"
+
+
+def resolve_gateway_token() -> str:
+    """Return PRINCIPAL_GATEWAY_TOKEN from env, or fetch via host `sandbox-ctl secret get` when outside a sandbox."""
+    env_tok = os.environ.get("PRINCIPAL_GATEWAY_TOKEN", "").strip()
+    if env_tok:
+        return env_tok
+    if os.environ.get("SANDBOX") or os.environ.get("SANDBOX_NAME"):
+        return ""
+    sctl = shutil.which("sandbox-ctl")
+    if not sctl:
+        return ""
+    try:
+        proc = subprocess.run(
+            [sctl, "secret", "get", DEFAULT_GATEWAY_TOKEN_KPXC_URI],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        if proc.returncode == 0:
+            return proc.stdout.strip()
+    except Exception:
+        pass
+    return ""

@@ -37,7 +37,11 @@ def _bootstrap_src() -> None:
 
 _bootstrap_src()
 
-from mypai.defaults import DEFAULT_GATEWAY_URL, DEFAULT_HTTP_TIMEOUT_SECONDS  # noqa: E402
+from mypai.defaults import (  # noqa: E402
+    DEFAULT_GATEWAY_URL,
+    DEFAULT_HTTP_TIMEOUT_SECONDS,
+    resolve_gateway_token,
+)
 
 
 def _parse_fields(raw_fields: list[str]) -> dict[str, str]:
@@ -90,6 +94,14 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional spoiler/collapsible detail block appended below the summary",
     )
     parser.add_argument("-a", "--attachment", action="append", default=[], help="Attachment file path")
+    parser.add_argument(
+        "--voice",
+        dest="voice_text",
+        default="",
+        help="Synthesize spoken audio via gateway TTS (:21080/v1/audio/speech); works alone (audio-only) or with text (atomic audio+text)",
+    )
+    parser.add_argument("--voice-name", default=None, help="Optional TTS voice name override")
+    parser.add_argument("--voice-model", default=None, help="Optional TTS model override")
     parser.add_argument("-k", "--idempotency-key", default=None, help="Idempotency key (10m dedup)")
     parser.add_argument(
         "--source",
@@ -140,11 +152,14 @@ def main(argv: list[str] | None = None) -> int:
     else:
         mode = "text"
 
-    if mode in ("text", "markdown") and not text:
-        print("Error: message text is required (positional arg or stdin)", file=sys.stderr)
+    if mode in ("text", "markdown") and not text and not args.voice_text.strip():
+        print(
+            "Error: message text or --voice is required (positional arg, --voice, or stdin)",
+            file=sys.stderr,
+        )
         return 2
 
-    token = os.environ.get("PRINCIPAL_GATEWAY_TOKEN", "")
+    token = resolve_gateway_token()
     headers = {"Content-Type": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -161,6 +176,12 @@ def main(argv: list[str] | None = None) -> int:
         "idempotency_key": args.idempotency_key,
         "source": args.source,
     }
+    if args.voice_text.strip():
+        payload["voice_text"] = args.voice_text.strip()
+        if args.voice_name:
+            payload["voice"] = args.voice_name
+        if args.voice_model:
+            payload["voice_model"] = args.voice_model
     caller_type = os.environ.get("MYPAI_CALLER_TYPE", "").strip()
     if caller_type in ("workflow", "interactive-terminal", "headless-harness", "interactive-gui"):
         payload["caller_type"] = caller_type

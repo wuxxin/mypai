@@ -26,6 +26,7 @@ from mypai.gateway.formatting import (
     format_spoiler_block,
     format_structured_card,
 )
+from mypai.gateway.media import MediaPipeline
 from mypai.gateway.polls import PollService
 from mypai.gateway.presence import PrincipalPresenceState
 from mypai.gateway.routing import PrincipalRoutingEngine
@@ -47,6 +48,9 @@ class NotificationRequest(BaseModel):
     spoiler: str = ""
     markdown: bool = False
     attachments: list[str] = Field(default_factory=list)
+    voice_text: str = ""
+    voice: str | None = None
+    voice_model: str | None = None
     idempotency_key: str | None = None
     source: str = "api"
     priority: Literal["normal", "high"] = "normal"
@@ -109,6 +113,23 @@ class ConversationStartRequest(BaseModel):
 class ReactionRequest(BaseModel):
     emoji: str = Field(min_length=1)
     target_ts: int | None = None
+    remove: bool = False
+
+
+class SystemRestartRequest(BaseModel):
+    unit: str = Field(min_length=1)
+    source: str = "agent:/system"
+    role: str | None = None
+    caller_type: CallerType | None = None
+    llm: LlmOrigin | None = None
+
+
+class SystemUpgradeRequest(BaseModel):
+    target: str = "mypai"
+    source: str = "agent:/system"
+    role: str | None = None
+    caller_type: CallerType | None = None
+    llm: LlmOrigin | None = None
 
 
 class SessionSendRequest(BaseModel):
@@ -228,6 +249,7 @@ def create_http_app(
     presence: PrincipalPresenceState | None = None,
     routing: PrincipalRoutingEngine | None = None,
     workflows: WorkflowTrigger | None = None,
+    media: MediaPipeline | None = None,
     probe_external_overview: bool = True,
     lifespan: Any = None,
 ) -> Starlette:
@@ -323,6 +345,7 @@ def create_http_app(
         elif effective_mode == "text" and body.markdown:
             effective_mode = "markdown"
 
+        has_voice = bool(body.voice_text.strip())
         if effective_mode == "structured":
             if not body.title or not body.title.strip():
                 return JSONResponse(
@@ -339,95 +362,135 @@ def create_http_app(
             )
             text_mode = "styled"
         elif effective_mode == "markdown":
-            if not body.text.strip():
+            if not body.text.strip() and not has_voice:
                 return JSONResponse(
-                    {"error": "text is required when mode='markdown'"}, status_code=422
+                    {"error": "text or voice_text is required when mode='markdown'"},
+                    status_code=422,
                 )
-            rendered = format_markdown_for_signal(body.text)
+            rendered = format_markdown_for_signal(body.text) if body.text.strip() else ""
             spoiler_block = format_spoiler_block(body.spoiler)
             if spoiler_block:
-                rendered = f"{rendered}\n\n{spoiler_block}"
-            text_mode = "styled"
+                rendered = f"{rendered}\n\n{spoiler_block}" if rendered else spoiler_block
+            text_mode = "styled" if rendered else "normal"
         else:
-            if not body.text.strip():
-                return JSONResponse({"error": "text is required"}, status_code=422)
+            if not body.text.strip() and not has_voice:
+                return JSONResponse({"error": "text or voice_text is required"}, status_code=422)
             rendered = body.text
             spoiler_block = format_spoiler_block(body.spoiler)
             if spoiler_block:
-                rendered = f"{rendered}\n\n{spoiler_block}"
+                rendered = f"{rendered}\n\n{spoiler_block}" if rendered else spoiler_block
                 text_mode = "styled"
             else:
                 text_mode = "normal"
 
+        tts_path = None
+        all_attachments = list(body.attachments)
+        if has_voice:
+            if media is None:
+                return JSONResponse(
+                    {"error": "TTS synthesis is unavailable (media pipeline not configured)"},
+                    status_code=503,
+                )
+            try:
+                tts_path = await media.synthesize_tts(
+                    body.voice_text.strip(),
+                    voice=body.voice,
+                    model=body.voice_model,
+                )
+            except Exception as exc:
+                return JSONResponse(
+                    {"error": f"TTS synthesis failed: {exc}"},
+                    status_code=502,
+                )
+            all_attachments.insert(0, str(tts_path))
+
         idem = body.idempotency_key or request.headers.get("idempotency-key")
-        attributed = chat.is_busy and chat.note_outbound_reply(rendered, source=eff_source)
+        summary_text = rendered or f"[voice note] {body.voice_text.strip()}"
+        attributed = chat.is_busy and chat.note_outbound_reply(summary_text, source=eff_source)
         event_payload: dict[str, Any] = {"mode": effective_mode}
+        if has_voice:
+            event_payload["voice"] = True
         if ui_surface is not None:
             event_payload["ui_surface"] = ui_surface
 
-        if routing is not None:
-            out = await routing.route_notification(
-                rendered_text=rendered,
-                title=body.title,
-                source=eff_source,
-                mode=effective_mode,
-                text_mode=text_mode,
-                attachments=body.attachments,
+        try:
+            if routing is not None:
+                out = await routing.route_notification(
+                    rendered_text=rendered,
+                    title=body.title,
+                    source=eff_source,
+                    mode=effective_mode,
+                    text_mode=text_mode,
+                    attachments=all_attachments,
+                    idempotency_key=idem,
+                    priority=body.priority,
+                    # Active Signal chat replies and TTS audio notes always route to Signal
+                    force_signal=attributed or has_voice,
+                    ui_surface=ui_surface,
+                    caller_type=eff_type,
+                    llm=eff_llm,
+                    icon=body.icon,
+                    description=body.description or body.text,
+                    fields=body.fields,
+                    footer=body.footer,
+                )
+                if has_voice:
+                    out["voice"] = True
+                if not attributed and not out.get("deferred") and db is not None:
+                    try:
+                        await db.insert_gateway_event(
+                            event_kind="notify",
+                            source=eff_source,
+                            channel=str(out.get("channel") or channel.name),
+                            summary=f"[notify:{eff_source}] {summary_text[:400]}",
+                            payload={**event_payload, "sent_ts": out.get("sent_ts")},
+                            caller_type=eff_type,
+                            llm=eff_llm,
+                            ttl_seconds=config.gateway_event_ttl_seconds,
+                        )
+                    except Exception:
+                        pass
+                return JSONResponse(out)
+
+            res = await channel.send_message(
+                rendered,
+                attachments=all_attachments,
                 idempotency_key=idem,
-                priority=body.priority,
-                # Active Signal chat replies always return directly on Signal
-                force_signal=attributed,
-                ui_surface=ui_surface,
-                caller_type=eff_type,
-                llm=eff_llm,
+                text_mode=text_mode,
             )
-            if not attributed and not out.get("deferred") and db is not None:
+            if not attributed and db is not None:
                 try:
                     await db.insert_gateway_event(
                         event_kind="notify",
                         source=eff_source,
-                        channel=str(out.get("channel") or channel.name),
-                        summary=f"[notify:{eff_source}] {rendered[:400]}",
-                        payload={**event_payload, "sent_ts": out.get("sent_ts")},
+                        channel=channel.name,
+                        summary=f"[notify:{eff_source}] {summary_text[:400]}",
+                        payload={**event_payload, "sent_ts": res.sent_ts},
                         caller_type=eff_type,
                         llm=eff_llm,
                         ttl_seconds=config.gateway_event_ttl_seconds,
                     )
                 except Exception:
                     pass
-            return JSONResponse(out)
-
-        res = await channel.send_message(
-            rendered,
-            attachments=body.attachments,
-            idempotency_key=idem,
-            text_mode=text_mode,
-        )
-        if not attributed and db is not None:
-            try:
-                await db.insert_gateway_event(
-                    event_kind="notify",
-                    source=eff_source,
-                    channel=channel.name,
-                    summary=f"[notify:{eff_source}] {rendered[:400]}",
-                    payload={**event_payload, "sent_ts": res.sent_ts},
-                    caller_type=eff_type,
-                    llm=eff_llm,
-                    ttl_seconds=config.gateway_event_ttl_seconds,
-                )
-            except Exception:
-                pass
-        out_plain: dict[str, Any] = {
-            "ok": True,
-            "mode": effective_mode,
-            "channel": res.channel,
-            "sent_ts": res.sent_ts,
-            "chunks": res.chunks,
-            "deduplicated": res.deduplicated,
-        }
-        if ui_surface is not None:
-            out_plain["ui_surface"] = ui_surface
-        return JSONResponse(out_plain)
+            out_plain: dict[str, Any] = {
+                "ok": True,
+                "mode": effective_mode,
+                "channel": res.channel,
+                "sent_ts": res.sent_ts,
+                "chunks": res.chunks,
+                "deduplicated": res.deduplicated,
+            }
+            if has_voice:
+                out_plain["voice"] = True
+            if ui_surface is not None:
+                out_plain["ui_surface"] = ui_surface
+            return JSONResponse(out_plain)
+        finally:
+            if tts_path is not None:
+                try:
+                    tts_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     async def list_notifications(request: Request) -> JSONResponse:
         if routing is None:
@@ -449,6 +512,11 @@ def create_http_app(
             return JSONResponse(
                 {"error": "target_ts is required when no recent inbound message exists"},
                 status_code=400,
+            )
+        if body.remove:
+            await channel.remove_reaction(body.emoji, int(target_ts))
+            return JSONResponse(
+                {"ok": True, "emoji": body.emoji, "target_ts": int(target_ts), "removed": True}
             )
         await channel.send_reaction(body.emoji, int(target_ts))
         return JSONResponse({"ok": True, "emoji": body.emoji, "target_ts": int(target_ts)})
@@ -955,6 +1023,87 @@ def create_http_app(
         except KeyError:
             return JSONResponse({"error": f"Unknown session {name!r}"}, status_code=404)
 
+    async def _handle_agent_system_op(
+        request: Request,
+        *,
+        action: Literal["restart", "upgrade"],
+        target: str,
+        source: str,
+        role: str | None,
+        caller_type: CallerType | None,
+        llm: LlmOrigin | None,
+    ) -> JSONResponse:
+        if not config.system_ops.allow_agent_requests:
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "error": (
+                        "Agent system-op requests are disabled "
+                        "(set system_ops.allow_agent_requests: true in gateway.yml)"
+                    ),
+                },
+                status_code=403,
+            )
+        eff_role = (role or request.headers.get("x-mypai-peers-role") or "").strip().lower()
+        if eff_role != "admin":
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "error": "Only admin-role callers may request /v1/system operations",
+                },
+                status_code=403,
+            )
+        if routing is None:
+            return JSONResponse(
+                {"ok": False, "error": "Routing engine is not configured"}, status_code=503
+            )
+        eff_source, eff_type, eff_llm = _resolve_caller_meta(
+            request,
+            source=source,
+            caller_type=caller_type,
+            llm=llm,
+            default_source="agent:/system",
+        )
+        rc, res = await routing.request_system_op(
+            action=action,
+            target=target,
+            source=eff_source,
+            caller_type=eff_type,
+            llm=eff_llm,
+        )
+        return JSONResponse(res, status_code=rc)
+
+    async def request_system_restart(request: Request) -> JSONResponse:
+        try:
+            body = SystemRestartRequest.model_validate(await request.json())
+        except (ValidationError, ValueError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=422)
+        return await _handle_agent_system_op(
+            request,
+            action="restart",
+            target=body.unit,
+            source=body.source,
+            role=body.role,
+            caller_type=body.caller_type,
+            llm=body.llm,
+        )
+
+    async def request_system_upgrade(request: Request) -> JSONResponse:
+        try:
+            raw = await request.json() if await request.body() else {}
+            body = SystemUpgradeRequest.model_validate(raw)
+        except (ValidationError, ValueError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=422)
+        return await _handle_agent_system_op(
+            request,
+            action="upgrade",
+            target=body.target,
+            source=body.source,
+            role=body.role,
+            caller_type=body.caller_type,
+            llm=body.llm,
+        )
+
     routes = [
         Route("/health", health, methods=["GET"]),
         Route("/ui", ui_page, methods=["GET"]),
@@ -962,6 +1111,8 @@ def create_http_app(
         Route("/v1/overview", api_overview, methods=["GET"]),
         Route("/v1/mypai", api_mypai_units, methods=["GET"]),
         Route("/v1/proc", api_mypai_procs, methods=["GET"]),
+        Route("/v1/system/restart", request_system_restart, methods=["POST"]),
+        Route("/v1/system/upgrade", request_system_upgrade, methods=["POST"]),
         Route("/v1/notifications", create_notification, methods=["POST"]),
         Route("/v1/notifications", list_notifications, methods=["GET"]),
         Route("/v1/reactions", send_reaction, methods=["POST"]),

@@ -47,6 +47,7 @@ class FakeDbusBackend(DesktopDbusBackend):
         title: str,
         body: str,
         urgency: str = "normal",
+        app_icon: str = "dialog-information",
         actions: list[tuple[str, str]] | None = None,
         replaces_id: int = 0,
     ) -> int:

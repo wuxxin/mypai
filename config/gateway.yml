@@ -62,6 +62,11 @@ ui:
   pulse_url: http://127.0.0.1:31337
   syncthing_url: http://127.0.0.1:8384
 
+system_ops:
+  # Opt-in: allow admin-role agents to submit /v1/system/{restart,upgrade} requests
+  # (always HIGH-RISK cc_both Desktop + Signal gated; never auto-executed).
+  allow_agent_requests: true
+
 # Generic gateway-managed named RPC sessions.
 # start:          on_demand | always
 # unload_on_idle: never (or null / 0) | duration in seconds (e.g. 3600, "60m", "1h")

@@ -342,6 +342,12 @@ class NamedSessionConfig(BaseModel):
         return default
 
 
+class SystemOpsConfig(BaseModel):
+    """Gateway-side opt-in policy for /system restart & upgrade requests."""
+
+    allow_agent_requests: bool = False
+
+
 class GatewayFileConfig(BaseModel):
     """Top-level schema for config/gateway.yml (deployed to ~/.config/mypai/gateway.yml)."""
 
@@ -351,6 +357,7 @@ class GatewayFileConfig(BaseModel):
     signal: SignalSectionConfig = Field(default_factory=SignalSectionConfig)
     syncthing: SyncthingConfig = Field(default_factory=SyncthingConfig)
     ui: UiConfig = Field(default_factory=UiConfig)
+    system_ops: SystemOpsConfig = Field(default_factory=SystemOpsConfig)
     sessions: list[NamedSessionConfig] = Field(default_factory=list)
 
     @model_validator(mode="after")
@@ -495,14 +502,16 @@ class GatewayConfig(BaseSettings):
     signal: SignalSectionConfig = Field(default_factory=SignalSectionConfig)
     syncthing: SyncthingConfig = Field(default_factory=SyncthingConfig)
     ui: UiConfig = Field(default_factory=UiConfig)
+    system_ops: SystemOpsConfig = Field(default_factory=SystemOpsConfig)
 
     def apply_file_config(self, file_cfg: GatewayFileConfig) -> None:
-        """Hydrate presence, routing, signal, syncthing, and UI sections from gateway.yml."""
+        """Hydrate presence, routing, signal, syncthing, UI, and system_ops sections from gateway.yml."""
         self.presence = file_cfg.presence
         self.routing = file_cfg.routing
         self.signal = file_cfg.signal
         self.syncthing = file_cfg.syncthing
         self.ui = file_cfg.ui
+        self.system_ops = file_cfg.system_ops
         self.approval_default_ttl_seconds = file_cfg.routing.default_approval_ttl_seconds
 
 

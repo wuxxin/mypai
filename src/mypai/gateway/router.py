@@ -59,8 +59,9 @@ def _is_voice_attachment(att: InboundAttachment) -> bool:
     return att.content_type.lower().startswith("audio/")
 
 
-def _is_image_attachment(att: StagedAttachment) -> bool:
-    return att.mime_type.lower().startswith("image/")
+def _is_image_attachment(att: StagedAttachment | InboundAttachment) -> bool:
+    mime = getattr(att, "mime_type", None) or getattr(att, "content_type", "")
+    return str(mime).lower().startswith("image/")
 
 
 class InboundRouter:
@@ -451,6 +452,7 @@ class InboundRouter:
             if not other_atts:
                 return
 
+        all_images = all(_is_image_attachment(a) for a in other_atts)
         staged_list: list[StagedAttachment] = []
         for att in other_atts:
             try:
@@ -458,7 +460,8 @@ class InboundRouter:
                     self._channel,
                     att,
                     envelope_ts=event.envelope_ts,
-                    persist_pending=True,
+                    # Images dropped into ~/device/inbox are dispatched inline immediately
+                    persist_pending=not all_images,
                 )
                 staged_list.append(staged)
             except Exception as exc:
@@ -475,6 +478,27 @@ class InboundRouter:
         if self._chat.is_active and self._chat.is_busy:
             if await self._chat.steer("", attachments=staged_list):
                 return
+
+        if all_images:
+            # Inline image drops directly into principal-chat with removable 👀 feedback
+            ack = await self._channel.send_message(
+                f"🖼️ **Syncthing image** · {names}",
+                text_mode="styled",
+            )
+            self._spawn_bg(
+                self._run_turn_safe(
+                    ChatTurnInput(
+                        channel=event.channel,
+                        text=(
+                            f"Analyze the attached image(s) dropped into ~/device/inbox ({names})."
+                        ),
+                        attachments=staged_list,
+                        envelope_ts=ack.sent_ts,
+                    )
+                ),
+                name="syncthing-vision",
+            )
+            return
 
         notice = (
             f"📁 **Syncthing drop staged** · {names}\n"
@@ -866,8 +890,55 @@ class InboundRouter:
             await self._channel.send_message("\n".join(lines), text_mode="styled")
             return
 
+        if cmd == "/system":
+            if self._routing is None:
+                await self._channel.send_message(
+                    "⚠️ **System ops** require the routing engine.", text_mode="styled"
+                )
+                return
+            sub = arg1.strip().lower()
+            target_arg = rest.strip()
+            if sub == "restart":
+                if not target_arg:
+                    await self._channel.send_message(
+                        "⚠️ **Usage** · `/system restart <unit>` (e.g. `mypai-gateway.service`, `mypai-io.target`, `mypai.target`)",
+                        text_mode="styled",
+                    )
+                    return
+                rc, res = await self._routing.request_system_op(
+                    action="restart",
+                    target=target_arg,
+                    source="signal:/system",
+                )
+            elif sub == "upgrade":
+                rc, res = await self._routing.request_system_op(
+                    action="upgrade",
+                    target=target_arg or "mypai",
+                    source="signal:/system",
+                )
+            else:
+                await self._channel.send_message(
+                    "⚠️ **Usage** · `/system restart <unit>` or `/system upgrade [mypai|signal|syncthing|all]`",
+                    text_mode="styled",
+                )
+                return
+
+            if rc >= 400 or not res.get("ok"):
+                err = str(res.get("error") or f"HTTP {rc}")
+                await self._channel.send_message(
+                    f"❌ **System {sub} rejected** · {err}",
+                    text_mode="styled",
+                )
+            else:
+                ap = res.get("approval") or {}
+                ap_id = ap.get("id", "?")
+                await self._log_system_event(
+                    f"Principal ran `{text}` -> HIGH-RISK approval {ap_id} created"
+                )
+            return
+
         await self._channel.send_message(
-            f"⚠️ **Unknown command** `{cmd}` · try `/ps`, `/approvals`, `/approve`, `/deny`, `/park`, `/unpark`, `/dnd`, `/status`, `/workflows`, `/abort`, `/close`, `/new`, `/queue`.",
+            f"⚠️ **Unknown command** `{cmd}` · try `/ps`, `/system`, `/approvals`, `/approve`, `/deny`, `/park`, `/unpark`, `/dnd`, `/status`, `/workflows`, `/abort`, `/close`, `/new`, `/queue`.",
             text_mode="styled",
         )
 
@@ -1006,7 +1077,7 @@ class InboundRouter:
         if not items:
             return
 
-        if self._chat.is_active and all(_is_image_attachment(a) for a in items):
+        if all(_is_image_attachment(a) for a in items):
             await self._run_turn_safe(
                 ChatTurnInput(
                     channel=channel_name,
@@ -1021,6 +1092,10 @@ class InboundRouter:
         await self._channel.send_message(f"📎 Saved {names}. Reply with instructions.")
 
     async def _run_turn_safe(self, turn: ChatTurnInput) -> None:
+        has_images = any(_is_image_attachment(a) for a in turn.attachments)
+        react_ts = turn.envelope_ts if (has_images and turn.envelope_ts is not None) else None
+        if react_ts is not None:
+            await self._channel.send_reaction("👀", react_ts)
         try:
             reply = await self._chat.handle_turn(turn)
             if reply:
@@ -1036,6 +1111,11 @@ class InboundRouter:
                 )
             except Exception:
                 pass
+        finally:
+            if react_ts is not None:
+                remove_fn = getattr(self._channel, "remove_reaction", None)
+                if remove_fn is not None:
+                    await remove_fn("👀", react_ts)
 
     async def _route_chat_text(
         self,

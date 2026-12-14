@@ -33,7 +33,7 @@ general:
 hooks:
   run_uninstall_before_install: false
   install:
-    - 'mkdir -p "$HOME/.local/share/signal-cli" "$HOME/agent-shared/inbox/signal"'
+    - 'mkdir -p "$HOME/.local/share/signal-cli" "$HOME/.cache/signal-attachments" "$HOME/.cache/signal-avatars" "$HOME/agent-shared/inbox/signal"'
     - 'printf "config:\n  \"<multi-account>\":\n    socket_path: \"%s/signal.sock\"\n" "$HOME" > "$HOME/.local/share/signal-cli/jsonrpc2.yml"'
 
 services:
@@ -67,6 +67,10 @@ services:
     args:
       - "--signal-cli-config"
       - "$HOME/.local/share/signal-cli"
+      - "--attachment-tmp-dir"
+      - "$HOME/.cache/signal-attachments/"
+      - "--avatar-tmp-dir"
+      - "$HOME/.cache/signal-avatars/"
     workdir: /tmp
     slice: mypai-io.slice
     env:

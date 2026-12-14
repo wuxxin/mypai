@@ -101,10 +101,18 @@ class PrincipalGatewayClient:
     async def health(self) -> dict[str, Any]:
         return await self._request("GET", "/health", timeout=5.0)
 
-    async def react(self, emoji: str, *, target_ts: int | None = None) -> dict[str, Any]:
+    async def react(
+        self,
+        emoji: str,
+        *,
+        target_ts: int | None = None,
+        remove: bool = False,
+    ) -> dict[str, Any]:
         payload: dict[str, Any] = {"emoji": emoji}
         if target_ts is not None:
             payload["target_ts"] = target_ts
+        if remove:
+            payload["remove"] = True
         return await self._request("POST", "/v1/reactions", json_body=payload, timeout=10.0)
 
     async def notify(
@@ -120,6 +128,9 @@ class PrincipalGatewayClient:
         spoiler: str = "",
         markdown: bool = False,
         attachments: list[str] | None = None,
+        voice_text: str = "",
+        voice: str | None = None,
+        voice_model: str | None = None,
         idempotency_key: str | None = None,
         source: str | None = None,
         ui_surface: dict[str, Any] | None = None,
@@ -134,6 +145,12 @@ class PrincipalGatewayClient:
             "source": source or _default_principal_source(),
             **_caller_meta_fields(),
         }
+        if voice_text.strip():
+            payload["voice_text"] = voice_text.strip()
+            if voice:
+                payload["voice"] = voice
+            if voice_model:
+                payload["voice_model"] = voice_model
         if ui_surface is not None:
             payload["ui_surface"] = ui_surface
         if title is not None:
@@ -269,14 +286,19 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
         spoiler: str = "",
         markdown: bool = False,
         attachments: list[str] | None = None,
+        voice_text: str = "",
+        voice: str | None = None,
+        voice_model: str | None = None,
         idempotency_key: str | None = None,
         source: str | None = None,
         ui_surface: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Send a principal notification in plain text, Markdown->styled, or structured card mode (optional spoiler).
+        """Send a principal notification in plain text, Markdown->styled, or structured card mode (optional spoiler / TTS voice note).
 
         For mode='structured', pass `fields` as a flat string->string object (e.g.
         {"Router": "15 models", "Dagu": "3 DAGs"}), never a list of {name, value} items.
+        Pass `voice_text` (alone for audio-only, or alongside `text`/`title` for atomic audio+text)
+        to synthesize a gateway-native TTS voice note via `:21080/v1/audio/speech`.
         Leave `source` unset to inherit $MYPAI_PRINCIPAL_SOURCE / $MYPAI_CALLER_SOURCE cleanly.
         Optional `ui_surface` reserves a structured A2UI payload for Phase 7 rich UI rendering.
         Example: {"mode": "structured", "title": "Nightly Backup", "fields": {"Status": "OK", "Size": "1.2 GB"}}
@@ -292,6 +314,9 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
             spoiler=spoiler,
             markdown=markdown,
             attachments=attachments,
+            voice_text=voice_text,
+            voice=voice,
+            voice_model=voice_model,
             idempotency_key=idempotency_key,
             source=source,
             ui_surface=ui_surface,
@@ -400,14 +425,16 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
     async def principal_react(
         emoji: str,
         target_ts: int | None = None,
+        remove: bool = False,
     ) -> dict[str, Any]:
-        """React with an emoji to a principal Signal message (defaults to latest inbound message).
+        """Add or silently remove an emoji reaction on a principal Signal message (defaults to latest inbound message).
 
-        Use sparsely: reactions trigger the same notification sound as a new message on Signal
-        Mobile. Best reserved for signaling that a complex/long-running task is underway (e.g. ⏳).
-        Example: {"emoji": "⏳"}
+        Use sparsely when adding: adding a reaction triggers the same notification sound as a new
+        message on Signal Mobile. Pass `remove=True` to silently remove a previously sent reaction
+        (e.g. removing `👀` or `⏳` once analysis finishes).
+        Example: {"emoji": "👀", "remove": true}
         """
-        return await gw.react(emoji, target_ts=target_ts)
+        return await gw.react(emoji, target_ts=target_ts, remove=remove)
 
     @mcp.tool()
     async def principal_gateway_health() -> dict[str, Any]:

@@ -98,6 +98,9 @@ helpers:
       - "$XDG_RUNTIME_DIR/mypai/desktop-bridge/desktop-bridge.sock"
       - "--gateway-url"
       - "http://127.0.0.1:22085"
+      - "--enable-system-ops"
+      - "--upgrade-source"
+      - "$HOME/agent-shared/code/mypai"
     slice: mypai-io.slice
     expose_sockets:
       - src: $XDG_RUNTIME_DIR/mypai/desktop-bridge
@@ -336,12 +339,12 @@ profiles:
 hooks:
   run_uninstall_before_install: true
   host_uninstall:
-    - 'rm -f "$HOME/.local/bin/"{omp,agy,lifeos,omp-call,agy-call,ephemeral-omp,ephemeral-agy,ephemeral-lifeos,mypai-desktop-bridge,mypai-dbus-secrets-proxy,signal-ctl}'
+    - 'rm -f "$HOME/.local/bin/"{omp,agy,lifeos,omp-call,agy-call,ephemeral-omp,ephemeral-agy,ephemeral-lifeos,mypai-desktop-bridge,mypai-dbus-secrets-proxy,signal-ctl,principal-notify,principal-approval,principal-ask}'
     - 'rm -rf "$HOME/.local/share/mypai/src"'
   host_install:
     - 'mkdir -p "$HOME/.local/bin" "$HOME/.local/share/mypai/src"'
     - 'rm -rf "$HOME/.local/share/mypai/src/mypai" && cp -rf "${LAUNCHER_INSTALL_SOURCE:-.}/src/mypai" "$HOME/.local/share/mypai/src/mypai" && find "$HOME/.local/share/mypai/src/mypai" -type d -name __pycache__ -exec rm -rf {} +'
-    - 'for s in omp agy lifeos omp-call agy-call mypai-desktop-bridge mypai-dbus-secrets-proxy signal-ctl; do cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/$s" "$HOME/.local/bin/$s" && chmod +x "$HOME/.local/bin/$s"; done'
+    - 'for s in omp agy lifeos omp-call agy-call mypai-desktop-bridge mypai-dbus-secrets-proxy signal-ctl principal-notify principal-approval principal-ask; do cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/$s" "$HOME/.local/bin/$s" && chmod +x "$HOME/.local/bin/$s"; done'
   uninstall:
     - 'rm -f "$HOME/.local/bin/"{arbor,coordinator,executor,openadapt,review-research,run-research,membank-ctl,claude,omp,agy,lifeos,omp-call,agy-call,ephemeral-omp,ephemeral-agy,ephemeral-lifeos,lifeos-state-prune,local-tools-mcp,peers-mcp,mypai-principal-gateway,mypai-desktop-bridge,mypai-dbus-secrets-proxy,principal-mcp,principal-notify,principal-approval,principal-ask,workflow-mcp,workflow-approval,workflow-notify,dagu-omp,dagu-agy,dagu-lifeos,dagu-approval,dagu-notify}'
     - 'rm -rf "$HOME/.local/share/mypai/src" "$OMP_PYTHON_VENV"'

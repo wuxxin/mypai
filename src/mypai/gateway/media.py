@@ -5,11 +5,13 @@ from __future__ import annotations
 import logging
 import mimetypes
 import re
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
 import httpx
 
+from mypai.defaults import DEFAULT_TTS_MODEL, DEFAULT_TTS_VOICE
 from mypai.gateway.channels.base import ChannelAdapter, InboundAttachment
 from mypai.gateway.config import GatewayConfig
 from mypai.gateway.db import GatewayDatabase
@@ -213,3 +215,44 @@ class MediaPipeline:
                 file_path=staged.file_path,
                 error=str(exc),
             )
+
+    async def synthesize_tts(
+        self,
+        text: str,
+        *,
+        voice: str | None = None,
+        model: str | None = None,
+        response_format: str = "mp3",
+    ) -> Path:
+        """Synthesize *text* via local-router (:21080/v1/audio/speech) into a temp audio file.
+
+        Caller is responsible for unlinking the returned file once delivery completes.
+        Defaults to ``mp3`` (``audio/mpeg``) for broad Signal Mobile/Desktop inline playback.
+        """
+        clean_text = text.strip()
+        if not clean_text:
+            raise ValueError("voice_text must not be empty")
+        fmt = response_format.lower().strip().lstrip(".") or "mp3"
+        url = f"{self._cfg.router_base_url.rstrip('/')}/audio/speech"
+        payload = {
+            "model": (model or DEFAULT_TTS_MODEL).strip() or DEFAULT_TTS_MODEL,
+            "input": clean_text,
+            "voice": (voice or DEFAULT_TTS_VOICE).strip() or DEFAULT_TTS_VOICE,
+            "response_format": fmt,
+        }
+        resp = await self._client.post(
+            url,
+            json=payload,
+            timeout=self._cfg.whisper_timeout_seconds,
+        )
+        resp.raise_for_status()
+        tmp_dir = self._cfg.inbox_dir / ".tts-tmp"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            prefix="voice-note-",
+            suffix=f".{fmt}",
+            dir=tmp_dir,
+            delete=False,
+        ) as fh:
+            fh.write(resp.content)
+            return Path(fh.name)

@@ -45,6 +45,9 @@ class _MemChannel:
     async def send_reaction(self, emoji: str, target_ts: int) -> None:
         return None
 
+    async def remove_reaction(self, emoji: str, target_ts: int) -> None:
+        return None
+
     async def send_typing(self, *, active: bool = True) -> None:
         return None
 
@@ -74,6 +77,7 @@ class _FakeDesktopBridge(DesktopBridgeClient):
         title: str,
         body: str,
         critical: bool = False,
+        app_icon: str = "dialog-information",
         actions: list[tuple[str, str]] | None = None,
         request_id: str | None = None,
         kind: str = "notify",

@@ -6,6 +6,7 @@ import asyncio
 import base64
 import json
 import logging
+import mimetypes
 import random
 import time
 from collections.abc import Awaitable, Callable
@@ -366,9 +367,10 @@ class SignalChannel:
         return await future
 
     async def send_reaction(self, emoji: str, target_ts: int) -> None:
-        if not self._cfg.signal_account or not self._cfg.signal_owner_uuid:
+        account = await self._resolve_account_if_unset()
+        if not account or not self._cfg.signal_owner_uuid:
             return
-        url = f"{self._cfg.signal_rest_url.rstrip('/')}/v1/reactions/{self._cfg.signal_account}"
+        url = f"{self._cfg.signal_rest_url.rstrip('/')}/v1/reactions/{account}"
         body = {
             "reaction": emoji,
             "recipient": self._cfg.signal_owner_uuid,
@@ -383,6 +385,28 @@ class SignalChannel:
         except Exception:
             log.warning(
                 "Failed to send Signal reaction %s for ts=%s", emoji, target_ts, exc_info=True
+            )
+
+    async def remove_reaction(self, emoji: str, target_ts: int) -> None:
+        """Silently remove a previously sent Signal reaction via DELETE /v1/reactions/{account}."""
+        account = await self._resolve_account_if_unset()
+        if not account or not self._cfg.signal_owner_uuid:
+            return
+        url = f"{self._cfg.signal_rest_url.rstrip('/')}/v1/reactions/{account}"
+        body = {
+            "reaction": emoji,
+            "recipient": self._cfg.signal_owner_uuid,
+            "target_author": self._cfg.signal_owner_uuid,
+            "timestamp": target_ts,
+        }
+        try:
+            resp = await self._client.request(
+                "DELETE", url, json=body, headers=self._rest_headers(), timeout=10.0
+            )
+            resp.raise_for_status()
+        except Exception:
+            log.warning(
+                "Failed to remove Signal reaction %s for ts=%s", emoji, target_ts, exc_info=True
             )
 
     async def send_typing(self, *, active: bool = True) -> None:
@@ -537,12 +561,19 @@ class SignalChannel:
 
     async def _deliver_item(self, item: _OutboundItem) -> OutboundResult:
         account = await self._resolve_account_if_unset()
-        chunks = chunk_message(item.text, self._cfg.outbound_chunk_chars)
         encoded_attachments: list[str] = []
         for path_str in item.attachments:
             p = Path(path_str).expanduser()
             if p.is_file():
-                encoded_attachments.append(base64.b64encode(p.read_bytes()).decode("ascii"))
+                mime = mimetypes.guess_type(p.name)[0] or "application/octet-stream"
+                b64 = base64.b64encode(p.read_bytes()).decode("ascii")
+                encoded_attachments.append(f"data:{mime};filename={p.name};base64,{b64}")
+
+        chunks = (
+            chunk_message(item.text, self._cfg.outbound_chunk_chars)
+            if item.text
+            else ([""] if encoded_attachments else [])
+        )
 
         last_ts: int | None = None
         for idx, chunk in enumerate(chunks):

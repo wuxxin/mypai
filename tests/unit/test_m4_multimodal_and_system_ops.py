@@ -1,0 +1,610 @@
+"""Phase 6 M4 unit & regression tests: GNOME formatter, gateway TTS, inline vision/reactions, and /system ops."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any, cast
+from unittest.mock import AsyncMock, MagicMock
+
+import httpx
+import pytest
+from starlette.testclient import TestClient
+
+from mypai.desktop.bridge import DesktopBridgeService, create_bridge_app
+from mypai.desktop.system_ops import (
+    ALLOWED_RESTART_UNITS,
+    ALLOWED_UPGRADE_TARGETS,
+    SystemOpsManager,
+    highlight_sensitive_git_edits,
+    normalize_restart_unit,
+    normalize_upgrade_target,
+)
+from mypai.gateway.api import create_http_app
+from mypai.gateway.channels.base import InboundAttachment, InboundEvent, OutboundResult
+from mypai.gateway.channels.signal import SignalChannel
+from mypai.gateway.chat import ChatTurnInput, LifeOSChatController
+from mypai.gateway.config import GatewayConfig, NamedSessionConfig, SystemOpsConfig
+from mypai.gateway.formatting import (
+    GNOME_BODY_MAX_CHARS,
+    GNOME_PUNCHLINE_MAX_CHARS,
+    GNOME_TITLE_MAX_CHARS,
+    format_for_gnome,
+    resolve_gnome_icon,
+    strip_markdown_for_plain,
+)
+from mypai.gateway.media import MediaPipeline, StagedAttachment
+from mypai.gateway.presence import PrincipalPresenceState
+from mypai.gateway.router import InboundRouter
+from mypai.gateway.routing import DesktopBridgeClient, PrincipalRoutingEngine
+
+# ---------------------------------------------------------------------------
+# 1. GNOME two-state notification formatter (format_for_gnome)
+# ---------------------------------------------------------------------------
+
+
+def test_format_for_gnome_strips_markdown_and_escapes_body_only() -> None:
+    title, body = format_for_gnome(
+        title="**Build & Deploy** <prod>",
+        body="## Summary\n**All 42 checks** passed with `0` errors & <no> warnings.\n- Host: arch\n||secret detail||",
+        source="dagu:nightly",
+    )
+    # Title: plain text (no giant Noto Color Emoji), <= 40 chars, NOT XML-escaped
+    assert title == "Build & Deploy <prod>"
+    assert len(title) <= GNOME_TITLE_MAX_CHARS
+    assert "&amp;" not in title
+    assert "&" in title
+    assert "**" not in title
+    assert resolve_gnome_icon(icon="✅") == "emblem-ok-symbolic"
+    assert resolve_gnome_icon(kind="ask") == "dialog-question"
+    assert resolve_gnome_icon(high_risk=True) == "dialog-warning"
+
+    # Body: line 1 <= 60 chars, Markdown stripped, XML-escaped (&, <, >)
+    lines = body.splitlines()
+    assert len(lines) >= 2
+    assert len(lines[0]) <= GNOME_PUNCHLINE_MAX_CHARS
+    assert "**" not in body
+    assert "`" not in body
+    assert "||" not in body
+    assert "&amp;" in body
+    assert "&lt;no&gt;" in body
+    assert len(body) <= GNOME_BODY_MAX_CHARS + 40  # allow entity expansion
+
+
+def test_format_for_gnome_single_emoji_and_structured_fields() -> None:
+    title, body = format_for_gnome(
+        title="🚀 Release v2.0 shipped cleanly to production cluster",
+        body="Deployment succeeded in 18s.",
+        icon="✅",
+        fields={"Env": "prod", "Commit": "abc1234"},
+        footer="dagu:deploy",
+        high_risk=False,
+    )
+    assert not title.startswith("✅")
+    assert "🚀" not in title
+    assert title.startswith("Release v2.0")
+    assert len(title) <= GNOME_TITLE_MAX_CHARS
+    lines = body.splitlines()
+    assert lines[0] == "Deployment succeeded in 18s."
+    assert "• Env: prod" in lines
+    assert "• Commit: abc1234" in lines
+    assert "• dagu:deploy" in lines
+
+
+def test_format_for_gnome_high_risk_and_long_punchline_split() -> None:
+    long_line = (
+        "This is a very long first sentence that definitely exceeds sixty characters "
+        "and should split cleanly onto the details section below."
+    )
+    title, body = format_for_gnome(
+        title="System upgrade: mypai",
+        body=long_line,
+        kind="approval",
+        high_risk=True,
+    )
+    assert title.startswith("HIGH RISK: ")
+    lines = body.splitlines()
+    assert len(lines[0]) <= GNOME_PUNCHLINE_MAX_CHARS
+    assert len(lines) >= 2
+    assert lines[1].startswith("• ")
+
+
+def test_strip_markdown_for_plain_handles_links_and_details() -> None:
+    plain = strip_markdown_for_plain(
+        "See [Control Plane](http://127.0.0.1:22085/ui)\n<details><summary>Logs</summary>ok</details>"
+    )
+    assert "Control Plane (http://127.0.0.1:22085/ui)" in plain
+    assert "<details>" not in plain
+    assert "Logs" in plain and "ok" in plain
+
+
+# ---------------------------------------------------------------------------
+# 2. Gateway-native TTS (voice_text) & SILENT: ANSWERED INLINE safety net
+# ---------------------------------------------------------------------------
+
+
+class _FakeChannel:
+    name = "signal"
+    sse_connected = True
+
+    def __init__(self) -> None:
+        self.sent: list[dict[str, Any]] = []
+        self.reactions_added: list[tuple[str, int]] = []
+        self.reactions_removed: list[tuple[str, int]] = []
+        self._ts = 1000
+
+    async def start(self) -> None:
+        return None
+
+    async def stop(self) -> None:
+        return None
+
+    async def send_message(
+        self,
+        text: str,
+        *,
+        attachments: list[str] | None = None,
+        quote_ts: int | None = None,
+        idempotency_key: str | None = None,
+        text_mode: str = "normal",
+    ) -> OutboundResult:
+        self._ts += 1
+        # Verify attachment files exist at delivery time
+        existing = [Path(a).is_file() for a in (attachments or [])]
+        self.sent.append(
+            {
+                "text": text,
+                "attachments": list(attachments or []),
+                "attachments_exist": existing,
+                "text_mode": text_mode,
+                "sent_ts": self._ts,
+            }
+        )
+        return OutboundResult(channel="signal", sent_ts=self._ts, chunks=1, deduplicated=False)
+
+    async def send_reaction(self, emoji: str, target_ts: int) -> None:
+        self.reactions_added.append((emoji, target_ts))
+
+    async def remove_reaction(self, emoji: str, target_ts: int) -> None:
+        self.reactions_removed.append((emoji, target_ts))
+
+    async def send_typing(self, *, active: bool = True) -> None:
+        return None
+
+    async def send_read_receipt(self, target_ts: int) -> None:
+        return None
+
+    async def send_poll(
+        self,
+        question: str,
+        options: list[str],
+        *,
+        allow_multiple: bool = False,
+    ) -> OutboundResult:
+        self._ts += 1
+        return OutboundResult(channel="signal", sent_ts=self._ts, chunks=1, deduplicated=False)
+
+    async def terminate_poll(self, poll_ts: int) -> None:
+        return None
+
+    async def remote_delete(self, target_ts: int) -> bool:
+        return True
+
+    async def download_attachment(self, attachment: InboundAttachment) -> bytes:
+        if attachment.local_path and attachment.local_path.is_file():
+            return attachment.local_path.read_bytes()
+        return b"\x89PNG\r\n\x1a\nfakepng"
+
+
+class _FakeChat:
+    state = "idle"
+    is_active = False
+    is_busy = False
+    last_inbound_envelope_ts: int | None = 555
+
+    def __init__(self) -> None:
+        self.turns: list[ChatTurnInput] = []
+        self.reply_text: str | None = "Looks like a clean diagram."
+
+    def note_outbound_reply(self, text: str, *, source: str = "principal-mcp") -> bool:
+        return False
+
+    def status(self) -> dict[str, Any]:
+        return {"name": "principal-chat", "state": self.state, "busy": self.is_busy}
+
+    async def handle_turn(self, turn: ChatTurnInput) -> str | None:
+        self.turns.append(turn)
+        return self.reply_text
+
+    async def steer(self, text: str, *, attachments: list[StagedAttachment] | None = None) -> bool:
+        return False
+
+
+class _FakeDb:
+    async def ping(self) -> bool:
+        return True
+
+    async def insert_gateway_event(self, **kwargs: Any) -> int:
+        return 1
+
+
+def _build_test_gateway(
+    tmp_path: Path,
+    *,
+    allow_agent_system_ops: bool = False,
+    routing: PrincipalRoutingEngine | None = None,
+    media: MediaPipeline | None = None,
+) -> tuple[TestClient, _FakeChannel, _FakeChat]:
+    cfg = GatewayConfig()
+    cfg.bearer_token = "test-tok"
+    cfg.inbox_dir = tmp_path / "inbox"
+    cfg.system_ops = SystemOpsConfig(allow_agent_requests=allow_agent_system_ops)
+    ch = _FakeChannel()
+    chat = _FakeChat()
+    db = _FakeDb()
+    app = create_http_app(
+        config=cfg,
+        db=cast(Any, db),
+        channel=ch,
+        approvals=AsyncMock(),
+        chat=cast(Any, chat),
+        routing=routing,
+        media=media,
+        probe_external_overview=False,
+    )
+    return TestClient(app), ch, chat
+
+
+def test_post_notifications_voice_only_and_audio_plus_text_with_cleanup(tmp_path: Path) -> None:
+    cfg = GatewayConfig()
+    cfg.inbox_dir = tmp_path / "inbox"
+    tts_calls: list[dict[str, Any]] = []
+
+    def _tts_handler(request: httpx.Request) -> httpx.Response:
+        tts_calls.append({"url": str(request.url), "body": request.read().decode("utf-8")})
+        return httpx.Response(200, content=b"ID3fake-mp3-bytes")
+
+    async_http = httpx.AsyncClient(transport=httpx.MockTransport(_tts_handler))
+    media = MediaPipeline(cfg, None, http_client=async_http)
+
+    client, ch, _ = _build_test_gateway(tmp_path, media=media)
+    headers = {"Authorization": "Bearer test-tok"}
+
+    # 1. Audio-only
+    r1 = client.post(
+        "/v1/notifications", json={"voice_text": "Hello from audio only"}, headers=headers
+    )
+    assert r1.status_code == 200
+    assert r1.json()["voice"] is True
+    assert len(ch.sent) == 1
+    assert ch.sent[0]["text"] == ""
+    assert ch.sent[0]["attachments_exist"] == [True]
+    tts_file_1 = Path(ch.sent[0]["attachments"][0])
+    assert tts_file_1.suffix == ".mp3"
+    # Temp file cleaned up after send
+    assert not tts_file_1.exists()
+
+    # 2. Atomic audio + text
+    r2 = client.post(
+        "/v1/notifications",
+        json={"text": "Summary caption", "voice_text": "Spoken summary", "voice": "af_sky"},
+        headers=headers,
+    )
+    assert r2.status_code == 200
+    assert len(ch.sent) == 2
+    assert ch.sent[1]["text"] == "Summary caption"
+    assert len(ch.sent[1]["attachments"]) == 1
+    assert not Path(ch.sent[1]["attachments"][0]).exists()
+    assert len(tts_calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_chat_controller_silent_answered_inline_safety_net(tmp_path: Path) -> None:
+    cfg = GatewayConfig()
+    spec = NamedSessionConfig(
+        name="principal-chat",
+        kind="chat",
+        cwd=tmp_path,
+    )
+    ctrl = LifeOSChatController(cfg, None, _FakeChannel(), session_config=spec)
+
+    async def _fake_dispatch(
+        message: str,
+        *,
+        images: list[dict[str, Any]] | None = None,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any]:
+        return {"status": "ok", "text": "Already delivered via voice.\nSILENT: ANSWERED INLINE"}
+
+    ctrl._rpc.session_id = "test-session"
+    ctrl._rpc.ensure_awake = AsyncMock(return_value=False)  # type: ignore[method-assign]
+    ctrl._dispatch_prompt_and_wait = _fake_dispatch  # type: ignore[method-assign]
+
+    reply = await ctrl.handle_turn(ChatTurnInput(channel="signal", text="say hi"))
+    assert reply is None
+
+
+# ---------------------------------------------------------------------------
+# 3. Inline vision (Signal + Syncthing) & removable 👀 reaction
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_signal_channel_remove_reaction_uses_delete_endpoint() -> None:
+    captured: list[tuple[str, str, bytes]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        captured.append((request.method, str(request.url), request.read()))
+        return httpx.Response(204)
+
+    cfg = GatewayConfig()
+    cfg.signal_account = "+49123456789"
+    cfg.signal_owner_uuid = "owner-uuid-1"
+    cfg.signal_rest_url = "http://127.0.0.1:20889"
+
+    async def _noop_event(_ev: InboundEvent) -> None:
+        return None
+
+    ch = SignalChannel(
+        cfg,
+        None,
+        _noop_event,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(_handler)),
+    )
+
+    await ch.remove_reaction("👀", 999888)
+    assert len(captured) == 1
+    method, url, body = captured[0]
+    assert method == "DELETE"
+    assert url.endswith("/v1/reactions/+49123456789")
+    payload = json.loads(body.decode("utf-8"))
+    assert payload["reaction"] == "👀"
+    assert payload["timestamp"] == 999888
+
+
+def test_post_reactions_remove_true_calls_remove_reaction(tmp_path: Path) -> None:
+    client, ch, _ = _build_test_gateway(tmp_path)
+    headers = {"Authorization": "Bearer test-tok"}
+
+    r_add = client.post("/v1/reactions", json={"emoji": "👀", "target_ts": 777}, headers=headers)
+    assert r_add.status_code == 200
+    assert r_add.json() == {"ok": True, "emoji": "👀", "target_ts": 777}
+    assert ch.reactions_added == [("👀", 777)]
+
+    r_rm = client.post(
+        "/v1/reactions",
+        json={"emoji": "👀", "target_ts": 777, "remove": True},
+        headers=headers,
+    )
+    assert r_rm.status_code == 200
+    assert r_rm.json()["removed"] is True
+    assert ch.reactions_removed == [("👀", 777)]
+
+
+@pytest.mark.asyncio
+async def test_router_vision_adds_and_removes_eyes_for_signal_and_syncthing(tmp_path: Path) -> None:
+    cfg = GatewayConfig()
+    cfg.inbox_dir = tmp_path / "inbox"
+    cfg.coalesce_window_seconds = 0.01
+    cfg.coalesce_max_seconds = 0.05
+
+    ch = _FakeChannel()
+    chat = _FakeChat()
+    media = MediaPipeline(cfg, None)
+    router = InboundRouter(
+        cfg,
+        cast(Any, _FakeDb()),
+        ch,
+        AsyncMock(),
+        media,
+        AsyncMock(),
+        cast(Any, chat),
+    )
+
+    # 1. Signal image turn
+    img_path = tmp_path / "photo.png"
+    img_path.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+    staged = StagedAttachment(
+        id=None,
+        channel="signal",
+        envelope_ts=4200,
+        file_path=img_path,
+        mime_type="image/png",
+        size_bytes=12,
+    )
+    await router._run_turn_safe(
+        ChatTurnInput(
+            channel="signal", text="what is this?", attachments=[staged], envelope_ts=4200
+        )
+    )
+    assert ch.reactions_added == [("👀", 4200)]
+    assert ch.reactions_removed == [("👀", 4200)]
+    assert len(chat.turns) == 1
+    assert chat.turns[0].attachments == [staged]
+
+    # 2. Syncthing image drop -> inline vision + removable 👀 on ack bubble
+    sync_img = tmp_path / "scan.jpg"
+    sync_img.write_bytes(b"\xff\xd8\xff\xe0fakejpeg")
+    ev = InboundEvent(
+        channel="syncthing",
+        sender_id="syncthing:scan.jpg",
+        envelope_ts=5000,
+        event_kind="file",
+        attachments=[
+            InboundAttachment(
+                attachment_id="syncthing:scan.jpg",
+                content_type="image/jpeg",
+                filename="scan.jpg",
+                size_bytes=sync_img.stat().st_size,
+                local_path=sync_img,
+            )
+        ],
+    )
+    await router._handle_syncthing_files(ev)
+    # Wait for spawned syncthing-vision background task
+    for t in list(router._bg_tasks):
+        await t
+
+    ack_ts = ch.sent[1]["sent_ts"]  # sent[0] was signal reply, sent[1] is syncthing ack bubble
+    assert ("👀", ack_ts) in ch.reactions_added
+    assert ("👀", ack_ts) in ch.reactions_removed
+    assert len(chat.turns) == 2
+    assert chat.turns[1].attachments[0].mime_type == "image/jpeg"
+
+
+# ---------------------------------------------------------------------------
+# 4. Gateway-triggered /system restart & /system upgrade
+# ---------------------------------------------------------------------------
+
+
+def test_system_ops_allowlists_and_git_highlighting() -> None:
+    assert normalize_restart_unit("mypai-gateway") == "mypai-gateway.service"
+    assert normalize_restart_unit("mypai.target") == "mypai.target"
+    assert "mypai-gateway.service" in ALLOWED_RESTART_UNITS
+    with pytest.raises(ValueError):
+        normalize_restart_unit("sshd.service")
+
+    assert normalize_upgrade_target(None) == "mypai"
+    assert normalize_upgrade_target("ALL") == "all"
+    assert "mypai" in ALLOWED_UPGRADE_TARGETS
+    with pytest.raises(ValueError):
+        normalize_upgrade_target("../../etc")
+
+    edits = highlight_sensitive_git_edits(
+        [
+            " M mypai.yml",
+            " M src/mypai/gateway/api.py",
+            " M submodules/agents-shared/scripts/sandbox-ctl",
+            "?? config/gateway.yml",
+        ]
+    )
+    assert len(edits) == 3
+    assert any("mypai.yml" in e for e in edits)
+    assert any("sandbox-ctl" in e for e in edits)
+    assert any("gateway.yml" in e for e in edits)
+
+
+def test_desktop_bridge_system_ops_disabled_by_default() -> None:
+    svc = DesktopBridgeService()
+    assert svc.system_ops.enabled is False
+    client = TestClient(create_bridge_app(svc))
+
+    r1 = client.post("/v1/system/preflight", json={"action": "restart", "target": "mypai-gateway"})
+    assert r1.status_code == 403
+    r2 = client.post("/v1/system/restart", json={"unit": "mypai-gateway"})
+    assert r2.status_code == 403
+    r3 = client.post("/v1/system/upgrade", json={"target": "mypai"})
+    assert r3.status_code == 403
+
+
+def test_gateway_agent_system_ops_gating_and_high_risk_approval(tmp_path: Path) -> None:
+    # Disabled by default -> 403
+    client_off, _, _ = _build_test_gateway(tmp_path, allow_agent_system_ops=False)
+    headers = {"Authorization": "Bearer test-tok", "X-MyPAI-Peers-Role": "admin"}
+    r_off = client_off.post("/v1/system/upgrade", json={"target": "mypai"}, headers=headers)
+    assert r_off.status_code == 403
+
+    # Enabled, but non-admin role -> 403
+    client_on, _, _ = _build_test_gateway(tmp_path, allow_agent_system_ops=True)
+    r_nonadmin = client_on.post(
+        "/v1/system/upgrade",
+        json={"target": "mypai"},
+        headers={"Authorization": "Bearer test-tok", "X-MyPAI-Peers-Role": "coordinator"},
+    )
+    assert r_nonadmin.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_routing_request_system_op_creates_high_risk_and_executes_on_approve(
+    tmp_path: Path,
+) -> None:
+    cfg = GatewayConfig()
+    presence = PrincipalPresenceState(cfg.presence)
+    ch = _FakeChannel()
+    approvals = AsyncMock()
+    approvals.set_on_resolved = MagicMock()
+    approvals.create_approval = AsyncMock(
+        return_value={
+            "id": "AP-SYS1",
+            "title": "System upgrade: mypai",
+            "risk": "high",
+            "status": "pending",
+            "metadata": {
+                "system_op": {"action": "upgrade", "target": "mypai"},
+            },
+        }
+    )
+
+    desktop = DesktopBridgeClient(tmp_path / "missing.sock")
+    desktop.system_preflight = AsyncMock(  # type: ignore[method-assign]
+        return_value=(
+            200,
+            {
+                "ok": True,
+                "action": "upgrade",
+                "target": "mypai",
+                "valid": True,
+                "summary": "Upgrade target: mypai\nManifest validation: PASS",
+            },
+        )
+    )
+    desktop.system_upgrade = AsyncMock(  # type: ignore[method-assign]
+        return_value=(202, {"ok": True, "transient_unit": "mypai-sysop-upgrade-1.service"})
+    )
+    desktop.send_notification = AsyncMock(return_value=42)  # type: ignore[method-assign]
+    desktop.close_notification = AsyncMock(return_value=True)  # type: ignore[method-assign]
+
+    routing = PrincipalRoutingEngine(
+        cfg,
+        None,
+        ch,
+        approvals,
+        None,
+        presence,
+        desktop_bridge=desktop,
+    )
+
+    rc, res = await routing.request_system_op(
+        action="upgrade",
+        target="mypai",
+        source="signal:/system",
+    )
+    assert rc == 202
+    assert res["ok"] is True
+    # Must be HIGH-RISK
+    create_kwargs = approvals.create_approval.call_args.kwargs
+    assert create_kwargs["risk"] == "high"
+    assert create_kwargs["metadata"]["system_op"]["action"] == "upgrade"
+
+    # Denied approval -> does NOT execute upgrade
+    await routing.on_approval_resolved(
+        {
+            "id": "AP-SYS1",
+            "status": "denied",
+            "metadata": {"system_op": {"action": "upgrade", "target": "mypai"}},
+        }
+    )
+    desktop.system_upgrade.assert_not_awaited()
+
+    # Approved approval -> dispatches detached upgrade on bridge
+    await routing.on_approval_resolved(
+        {
+            "id": "AP-SYS1",
+            "status": "approved",
+            "desktop_notification_id": 42,
+            "metadata": {"system_op": {"action": "upgrade", "target": "mypai"}},
+        }
+    )
+    desktop.system_upgrade.assert_awaited_once_with("mypai", approval_id="AP-SYS1")
+    desktop.close_notification.assert_awaited_once_with(42)
+
+
+@pytest.mark.asyncio
+async def test_system_ops_manager_preflight_validates_repo_manifests() -> None:
+    repo_root = Path(__file__).resolve().parent.parent.parent
+    mgr = SystemOpsManager(enabled=True, upgrade_source=repo_root)
+    pf = await mgr.preflight("upgrade", "mypai")
+    assert pf["ok"] is True
+    assert pf["target"] == "mypai"
+    assert pf["valid"] is True
+    assert "mypai.yml: OK" in pf["validate_output"]

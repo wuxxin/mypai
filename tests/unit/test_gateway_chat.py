@@ -161,6 +161,9 @@ class _FakeChannel:
     async def send_reaction(self, emoji: str, target_ts: int) -> None:
         self.reactions.append((emoji, target_ts))
 
+    async def remove_reaction(self, emoji: str, target_ts: int) -> None:
+        return None
+
     async def send_typing(self, *, active: bool = True) -> None:
         self.typing_events.append(active)
 

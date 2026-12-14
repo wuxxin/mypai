@@ -10,7 +10,7 @@ Deterministic, fail-closed, channel-agnostic I/O hub between the principal (huma
 
 - **Fail-closed security:** Binds strictly to `127.0.0.1:22085`, enforces Bearer authentication (`PRINCIPAL_GATEWAY_TOKEN`) on every route except `/health`, and restricts inbound Signal events to a single allowlisted `SIGNAL_OWNER_UUID` (dropping unknown senders, group chats, typing/receipt/story envelopes, and self-echoes).
 - **Channel-agnostic transport abstraction:** All routing, approvals, polls, media staging, and chat turns operate against the `ChannelAdapter` protocol (`src/mypai/gateway/channels/base.py`), implemented by `SignalChannel` (`src/mypai/gateway/channels/signal.py`) alongside the `SyncthingInboxWatcher` drop-folder watcher (`src/mypai/gateway/channels/syncthing.py`).
-- **Deterministic zero-LLM fast paths:** Emoji reactions, swipe-replies, slash commands (`/approve`, `/deny`, `/status`, `/workflow`, `/abort`, `/close`, `/new`, `/queue`, `/dnd`, `/park`, `/unpark`, `/approvals`), native poll votes, and non-image attachment staging resolve directly in Python + PostgreSQL without waking any LLM.
+- **Deterministic zero-LLM fast paths:** Emoji reactions, swipe-replies, slash commands (`/approve`, `/deny`, `/status`, `/workflow`, `/system`, `/abort`, `/close`, `/new`, `/queue`, `/dnd`, `/park`, `/unpark`, `/approvals`), native poll votes, and non-image attachment staging resolve directly in Python + PostgreSQL without waking any LLM.
 - **Single-winner concurrency & durability:** Pending/parked approvals, structured asks / native Signal polls, deferred notifications, inbound/outbound deduplication, conversation seeds, staged attachments, and chat turns/summaries persist in PostgreSQL (`:5432`) with atomic SQL transitions and `LISTEN/NOTIFY` wakeups.
 - **Track 2 unified routing, generic sessions, `formDialog` & Control Plane UI:** Bridges deterministic I/O (`DaguWorkflowTrigger`, `PrincipalPresenceState`, `PrincipalRoutingEngine`, and `NamedSessionManager` managing generic sessions such as `principal-chat` at `0 MiB` `omp` RAM when `idle`, alongside stateless one-shot `routing.controller:` `peer-controller`) with `HIGH-RISK` CC routing, 30s fail-safe `approver:` controller delegation, `PARKED` paused-TTL queueing (`async_follow_up`), deferred notification digests, `omp` `formDialog` (`extension_ui_request` `method="form"`) bridging, a minimal read-only Control Plane Web UI (`:22085/ui`), `mypai-desktop-bridge` (`$XDG_RUNTIME_DIR/mypai/desktop-bridge/desktop-bridge.sock`), and Syncthing drop-folder routing.
 
@@ -87,7 +87,7 @@ Configuration lives in `GatewayConfig` (`src/mypai/gateway/config.py`, `MYPAI_GA
 
 - **Inbound SSE (`:20888`):** Single persistent connection to `GET http://127.0.0.1:20888/api/v1/events` sending `Last-Event-ID` on reconnect for stream resume, with jittered exponential reconnect backoff (`1.0 s` to `30.0 s`) applied on both exceptions and unexpected clean EOFs. Self-echo timestamps (`_own_sent_timestamps`, bounded at 1,000 recent sends) and `principal_inbound_dedup` hits are dropped before routing.
 - **JSON-RPC Polls, `remote_delete` Cleanup & Multi-Select UX (`:20888` / `:20889`):** `POST http://127.0.0.1:20888/api/v1/rpc` invokes `signal-cli` `sendPollCreate` (setting `no-multi: not allow_multiple`) and `sendPollTerminate` (`poll-timestamp`). When `signal.poll_cleanup: remote_delete` (default in `config/gateway.yml`), resolved Signal polls are cleaned up via `DELETE http://127.0.0.1:20889/v1/remote-delete/{account}` (falling back to `sendPollTerminate` if deletion fails). On multi-select polls (`allow_multiple=True`), reacting `👍` finalizes the poll with current selections (or `default_option`) via `finalize_poll_by_sent_ts()` and reacting `👎` cancels it. `_handle_poll_resolved_ux()` applies split outcome UX: `principal-chat` poll answers remain quiet (or inject `[Poll vote ...]` as a `follow_up`/chat turn when `mode="async"`), whereas external/Dagu polls emit a compact `🟢 **Poll answered**` or `⚪ **Poll cancelled**` confirmation bubble.
-- **Serialized Outbound REST (`:20889`):** A single-worker `asyncio.Queue` delivers `POST http://127.0.0.1:20889/v2/send` sequentially with `0.25 s` (`250 ms`) minimum pacing between chunks, `3,500`-character chunking on paragraph/newline/space boundaries (closing and reopening fenced ```` ``` ```` code blocks with `[i/n]` prefixes), `10m` (`600 s`) outbound idempotency caching, and `3×` retry (`1 s`, `3 s`, `9 s` backoff) on transport/HTTP errors (never retrying once a `2xx` response is received). Reactions use `POST :20889/v1/reactions/{account}` and live typing indicators use `PUT`/`DELETE :20889/v1/typing-indicator/{account}` (refreshed every `10 s` while `principal-chat` is generating and cleared immediately on turn completion or shutdown).
+- **Serialized Outbound REST (`:20889`):** A single-worker `asyncio.Queue` delivers `POST http://127.0.0.1:20889/v2/send` sequentially with `0.25 s` (`250 ms`) minimum pacing between chunks, `3,500`-character chunking on paragraph/newline/space boundaries (closing and reopening fenced ```` ``` ```` code blocks with `[i/n]` prefixes), `base64_attachments` encoded as `data:<MIME>;filename=<NAME>;base64,<DATA>` URIs, `10m` (`600 s`) outbound idempotency caching, and `3×` retry (`1 s`, `3 s`, `9 s` backoff) on transport/HTTP errors (never retrying once a `2xx` response is received). Reactions use `POST :20889/v1/reactions/{account}` to add and `DELETE :20889/v1/reactions/{account}` (`SignalChannel.remove_reaction()`) to silently remove; live typing indicators use `PUT`/`DELETE :20889/v1/typing-indicator/{account}` (refreshed every `10 s` while `principal-chat` is generating and cleared immediately on turn completion or shutdown).
 
 ---
 
@@ -111,6 +111,13 @@ Any `spoiler` text or `<details>` body passes through `format_spoiler_block()`, 
 - **URL clickability (`127.0.0.1` vs `localhost`):** Signal Mobile linkifies all tested URLs (including `localhost`), whereas Signal Desktop linkifies `https://...`, bare domains, and `http://127.0.0.1:<port>/...` **but skips `http://localhost:<port>/...`**. Signal also intentionally disallows hidden hyperlink labels (`[label](url)` renders as `label (url)`). Always emit `http://127.0.0.1:<port>/...` URLs (for example `http://127.0.0.1:22080/dag-runs/...`).
 - **Leading `◆` (`U+25C6`) auto-sanitization:** `sanitize_signal_text()` replaces any leading LifeOS Black Diamond `◆` (`U+25C6`, which renders as tofu on several Signal fonts) with `💎` across outbound messages and native poll questions/options.
 
+### Gateway-Native TTS (`voice_text`)
+
+`POST /v1/notifications`, `principal_notify` (`principal-mcp`), `bin/principal-notify --voice` (`--voice-name`, `--voice-model`), and `bin/workflow-notify --voice` support gateway-native spoken audio notes via `voice_text`, `voice`, and `voice_model`:
+
+- **Audio-only or atomic audio+text:** Pass `voice_text` alone to send a standalone voice note, or alongside `text` / `title` to deliver an atomic audio+text message.
+- **Synthesis & cleanup:** `MediaPipeline.synthesize_tts()` (`src/mypai/gateway/media.py`) calls `local-router` (`:21080/v1/audio/speech`) to synthesize `mp3` (`audio/mpeg`) into `.tts-tmp/voice-note-*.mp3`, attaches it first in `attachments`, routes the notification directly to Signal (`force_signal=True`), and unlinks the temporary `.mp3` file immediately after send completes.
+
 ### Semantic Badge & Status-Dot Palette
 
 Approval prompts, outcomes, and `/status` listings attach compact source badges directly to the approval ID (`AP-75<emoji>`) so the ID stays unbroken for quick copy/typing alongside `/approve <number>`:
@@ -130,19 +137,50 @@ Approval prompts, outcomes, and `/status` listings attach compact source badges 
 
 ---
 
-## 4. Interfaces (CLI, MCP, HTTP API, Signal Commands)
+## 4. Verified Channel Formatting & Capabilities Reference
+
+Channel adapters and formatters (`src/mypai/gateway/formatting.py`, `src/mypai/gateway/channels/signal.py`, `src/mypai/desktop/bridge.py`) target exact upstream client constraints verified against GNOME Shell 51.1 and `signal-cli-rest-api` v0.102.
+
+### GNOME Shell 51.1 (`org.freedesktop.Notifications`)
+
+Verified against GNOME Shell 51.1 (`messageList.js`, `notificationDaemon.js`, `util.js`):
+
+- **Hard string caps (`Intl.Segmenter`):** `MAX_TITLE_LENGTH = 150` graphemes, `MAX_BODY_LENGTH = 850` graphemes, and `MAX_NOTIFICATION_BUTTONS = 3` action buttons.
+- **Banner width & wrapping:** `.notification-banner { width: 34em; }` using `Pango.WrapMode.WORD_CHAR` (~55–60 characters per line after the 48px icon and padding).
+- **Collapsed vs. expanded states (`LabelExpanderLayout`):** Collapsed banners show **1 single line** ellipsized at the end (`...`); expanding reveals up to `DEFAULT_EXPAND_LINES = 6` wrapped lines (~330–360 characters).
+- **Newline flattening:** `Message.set title` and `Message.set body` replace **every** `\n` with `' '` (`text.replace(/\n/g, ' ')`).
+- **Markup asymmetry (`Util.fixMarkup`):** `title` runs `Util.fixMarkup(text, false)` (plain text only — do **not** XML-escape titles or `&amp;` renders literally); `body` runs with `useBodyMarkup = true` (`Util.fixMarkup(text, true)`), allowing only `<b>`, `<i>`, `<u>`, and standard XML entities (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`) while auto-highlighting URLs via `URLHighlighter`.
+- **`format_for_gnome()` design (`src/mypai/gateway/formatting.py`):**
+
+  - Strips Markdown/Signal syntax via `strip_markdown_for_plain()` and strips leading color emoji glyphs from the plain `<= 40`-character title (un-escaped) — live-verified on GNOME Shell 51.1 where `Noto Color Emoji` in `.message-title` scales to a ~96px bitmap strike; semantic iconography is instead mapped via `resolve_gnome_icon()` to native Freedesktop/Adwaita `app_icon` names (`emblem-ok-symbolic`, `dialog-warning`, `dialog-error`, `dialog-question`, `mail-unread`, `dialog-information`).
+  - Places a `<= 60`-character standalone punchline on line 1 so the collapsed 1-line banner never cuts mid-thought.
+  - Formats structured `• ` details on lines 2+ so items remain cleanly delimited even after GNOME flattens `\n` → `' '`.
+  - Caps the unescaped body at `360` characters (`GNOME_BODY_MAX_CHARS`, matching the 6-line expanded view) and XML-escapes `&`, `<`, `>` via `html.escape(..., quote=False)`.
+
+### Signal (`signal-cli-rest-api` v0.102)
+
+- **Line wrapping & chunking:** Native `\n` newlines are preserved; the gateway chunks outbound messages at `3,500` characters on paragraph/newline/space boundaries; Signal Desktop & Mobile fold long messages past ~`750` characters ("Weiterlesen").
+- **Styled text (`text_mode: "styled"`, `textstyleparser.go`, UTF-16 ranges):** Supports `**bold**`, `*italic*`, `~strikethrough~`, `` `monospace` ``, and `||spoiler||` (literal syntax characters escape with `\`, and embedded `||` inside spoilers escape as `¦¦`).
+- **Native polls, reactions, typing & receipts:** Polls use `POST /v1/polls/{account}` (or `sendPollCreate` / `sendPollTerminate` JSON-RPC) with `signal.poll_cleanup: remote_delete`; reactions use `POST /v1/reactions/{account}` to add and `DELETE /v1/reactions/{account}` to silently remove; typing indicators use `PUT`/`DELETE /v1/typing-indicator/{account}` and read receipts use `POST /v1/receipts/{account}`.
+- **Attachments & audio/voice notes:** `base64_attachments` use `data:<MIME>;filename=<NAME>;base64,<DATA>` URIs; gateway-native TTS synthesizes `mp3` (`audio/mpeg`) for universal inline playback on both Signal Mobile and Signal Desktop.
+
+---
+
+## 5. Interfaces (CLI, MCP, HTTP API, Signal Commands)
 
 ### CLI Helpers (`bin/principal-*`)
 
 All three CLIs read `PRINCIPAL_GATEWAY_URL` (default `http://127.0.0.1:22085`) and `PRINCIPAL_GATEWAY_TOKEN` from the environment and route through `mypai-principal-gateway` across GNOME Desktop, Signal, or delegated policy controllers:
 
 ```bash
-# 1. Plain, Markdown (+ <details> -> ||spoiler||), and structured notifications
+# 1. Plain, Markdown (+ <details> -> ||spoiler||), structured, and TTS voice notifications
 principal-notify "Index job finished cleanly."
 principal-notify --markdown "## Build OK\n- **Tests:** 52/52\n\n<details><summary>Logs</summary>full output</details>"
 principal-notify --title "Nightly Backup" --icon "🟢" --description "Completed in 14s" \
   --field "Host=workstation" --field "Snapshot=2026-12-06" --footer "Dagu · local" \
   --spoiler "SHA256: abcdef..."
+principal-notify --voice "Build finished cleanly with all 52 tests passing."
+workflow-notify --step summary --voice "Nightly pipeline completed."
 
 # 2. Blocking or async principal approval (exit 0 if approved, 3 if wait non-approved)
 principal-approval --title "Deploy config" --summary "Apply updated nginx rules" --risk high --ttl 300
@@ -160,12 +198,12 @@ principal-ask -q "Any rollout notes before tagging?" --free-text
 
 | Tool | Role | Key Parameters |
 | :--- | :--- | :--- |
-| `principal_notify` | One-way gateway notification (Desktop / Signal / deferred) | `text`, `mode` (`text\|markdown\|structured`), `title`, `description`, `icon`, `fields`, `footer`, `spoiler`, `markdown`, `attachments`, `idempotency_key`, `source`, `ui_surface` (reserved Phase 7 A2UI) |
+| `principal_notify` | One-way gateway notification (Desktop / Signal / deferred) | `text`, `mode` (`text\|markdown\|structured`), `title`, `description`, `icon`, `fields`, `footer`, `spoiler`, `markdown`, `attachments`, `voice_text`, `voice`, `voice_model`, `idempotency_key`, `source`, `ui_surface` (reserved Phase 7 A2UI) |
 | `principal_ask_approval` | Blocking or async approval | `title`, `summary`, `risk` (`normal\|high`), `mode` (`wait\|async`), `ttl_seconds` (300), `callback_url`, `idempotency_key`, `source` |
 | `principal_list_approvals` | Query approval rows | `status` (`pending\|parked\|approved\|denied\|expired\|cancelled`, optional) |
 | `principal_ask_question` | Structured or free-text question (Desktop inline/dialog or Signal poll/prompt) | `question`, `options` (2+ strings or omit for free-text), `allow_multiple`, `free_text`, `default_option`, `mode` (`wait\|async`), `ttl_seconds` (300), `idempotency_key`, `source`, `ui_surface` (reserved Phase 7 A2UI) |
 | `principal_start_conversation` | Proactive conversation seed (`0 omp RAM` until reply) | `topic`, `message`, `context_ref`, `ttl_seconds`, `idempotency_key`, `source` |
-| `principal_react` | Emoji reaction on principal message (use sparsely — Signal Mobile buzzes on reactions) | `emoji`, `target_ts` (optional; defaults to latest inbound message) |
+| `principal_react` | Add or silently remove emoji reaction on principal message (use sparsely when adding — Signal Mobile buzzes) | `emoji`, `target_ts` (optional; defaults to latest inbound message), `remove` (`false` adds, `true` silently removes) |
 | `principal_gateway_health` | Check gateway, Postgres, SSE, and chat state | *(none)* |
 
 ### HTTP API (`http://127.0.0.1:22085`)
@@ -178,9 +216,11 @@ principal-ask -q "Any rollout notes before tagging?" --free-text
 | `GET /v1/overview` | Bearer | Authenticated read-only control-plane snapshot (daemons, presence, unified agents/sessions, open/parked requests, `mypai_units`, `mypai_procs`, deferred digest, recent events, RPC turn telemetry; `200`) |
 | `GET /v1/mypai` | Bearer | Proxies `GET /v1/mypai` on `mypai-desktop-bridge` returning `mypai.target` slices, sub-targets, timers (`mypai.timer`), and service states (`200`, or `503` if bridge unavailable) |
 | `GET /v1/proc` | Bearer | Proxies `GET /v1/proc` on `mypai-desktop-bridge` returning the `mypai.slice` cgroup process tree grouped by unit (`200`, or `503` if bridge unavailable) |
-| `POST /v1/notifications` | Bearer | Renders `text`, `markdown`, or `structured` card + `spoiler` + `attachments`; accepts optional `ui_surface`/`a2ui` (reserved for Phase 7, [A2UI Design Note](a2ui-design-note.md)) and caller metadata (`caller_type`, `llm`); routes via Track 2 presence/silent-hours (`desktop`, `signal`, `cc_both`, or `deferred`); logs non-attributed notifications in `principal_gateway_events`; `200` |
+| `POST /v1/notifications` | Bearer | Renders `text`, `markdown`, or `structured` card + `spoiler` + `attachments` + optional TTS (`voice_text`, `voice`, `voice_model`); accepts optional `ui_surface`/`a2ui` (reserved for Phase 7, [A2UI Design Note](a2ui-design-note.md)) and caller metadata (`caller_type`, `llm`); routes via Track 2 presence/silent-hours (`desktop`, `signal`, `cc_both`, or `deferred`, forcing `signal` when `voice_text` is set); logs non-attributed notifications in `principal_gateway_events`; `200` |
 | `GET /v1/notifications` | Bearer | Lists queued deferred notifications (optional `?all=true` to include delivered rows); `200` |
-| `POST /v1/reactions` | Bearer | Sends emoji reaction via Signal (`target_ts` optional, defaults to latest inbound message timestamp; `200`, `400` if no recent inbound timestamp, `422` on invalid payload) |
+| `POST /v1/reactions` | Bearer | Adds (`remove=false`) or silently removes (`remove=true`) an emoji reaction via Signal (`target_ts` optional, defaults to latest inbound message timestamp; `200`, `400` if no recent inbound timestamp, `422` on invalid payload) |
+| `POST /v1/system/restart` | Bearer | Opt-in `admin`-agent request to restart an allowlisted unit via `mypai-desktop-bridge` host preflight + mandatory `HIGH-RISK` (`cc_both`) approval (`202`; fails closed with `403` unless `system_ops.allow_agent_requests: true` in `config/gateway.yml` and `role="admin"` / `X-MyPAI-Peers-Role: admin`) |
+| `POST /v1/system/upgrade` | Bearer | Opt-in `admin`-agent request to run an allowlisted `sandbox-ctl` upgrade (`mypai\|signal\|syncthing\|all`) via host preflight + mandatory `HIGH-RISK` (`cc_both`) approval (`202`; gated identically by `system_ops.allow_agent_requests: true` + `admin` role) |
 | `POST /v1/approvals` | Bearer | Routes through `HIGH-RISK` CC, optional `approver:` controller delegation, and presence (`PARKED` if silent); `mode="wait"` blocks on Postgres `LISTEN` (`200`), `mode="async"` returns `202` |
 | `GET /v1/approvals` | Bearer | Lists approvals (optional `?status=...`, limit 50); `200` |
 | `GET /v1/approvals/{approval_id}` | Bearer | Fetches single approval (`200` or `404`) |
@@ -219,14 +259,15 @@ Every allowlisted, deduplicated inbound event passes through `InboundRouter.hand
 | **3** | Slash command (`/...`) | `0 ms` | Deterministic handler (see command table below) |
 | **4** | Bare single-approval shortcut (`y|yes|ja` or `n|no|nein`, no attachments) | `0 ms` | If `allow_bare_single_approval=True`, resolves only when `count(pending) == 1`, `risk == "normal"`, and age `<= 300 s`; refuses to guess on `high` risk, `>1` pending, or `>5m` age |
 | **5** | Voice note (`audio/*`) | `0 ms` | Reacts `🎵`, stages audio, calls Whisper `:21080/v1/audio/transcriptions` (`whisper-1`, `60 s` timeout), prepends `[Dictated via Signal voice note (MM:SS, Whisper transcript)]`, and re-enters router |
-| **6** | Non-voice attachment-only (no text) | `5 s` grace | Stages to `~/agent-shared/inbox/signal/<ts>_<name>` (`50 MiB` cap, `15m` pending TTL). If chat is `active` + `is_busy`, reacts `👀` and steers immediately; if text arrives within `5 s`, merges together; else if `active` with images only, forwards to vision, or replies `📎 Saved <name>. Reply with instructions.` |
-| **7** | Normal chat / quote of conversation seed | `2.5 s` / `8 s` | If `active` + `is_busy`, reacts `👀` and sends `steer` immediately; otherwise coalesces multi-bubble texts over a `2.5 s` sliding window (`8.0 s` hard cap), absorbs pending attachments, and dispatches one `ChatTurnInput` |
+| **6** | Non-voice attachment-only (no text) | `5 s` grace | Stages to `~/agent-shared/inbox/signal/<ts>_<name>` (`50 MiB` cap, `15m` pending TTL). If text/voice arrives within `5 s`, merges together; else if image-only, dispatches directly to `principal-chat` inline vision (`👀` added at start and silently removed in `finally` on completion/error); non-images reply `📎 Saved <name>. Reply with instructions.` |
+| **7** | Normal chat / quote of conversation seed | `2.5 s` / `8 s` | If `active` + `is_busy`, reacts `👀` and sends `steer` immediately; otherwise coalesces multi-bubble texts over a `2.5 s` sliding window (`8.0 s` hard cap), absorbs pending attachments, and dispatches one `ChatTurnInput` (adding/removing `👀` around image turns) |
 
 #### Supported Signal Slash Commands
 
 - `/approve <number|AP-ID> [note]` / `/deny <number|AP-ID> [note]` — Accepts shorthand numbers (`/approve 75`) or full IDs (`/approve AP-75`) with an optional trailing note; returns the current state and Dagu run URL if already finalized.
 - `/status` — Deterministic 0-LLM status report headed by the canonical 4-bucket compact status ribbon (`🤖 <running>(<running_workflows>)/<idle> | 🔔 <unread_notifications> · 🟡 <pending/parked_approvals> · ❓ <pending/parked_asks> · 💬 <pending/parked_conversations>`), plus chat controller state, pending/parked approvals and asks (up to 5 each), active Dagu runs (`running`/`waiting`/`queued`, up to 5), live `daemon.sock` mesh peers (`_read_live_mesh_peers()`, up to 5), and `http://127.0.0.1:22080/`.
 - `/workflow [list|<name> [params]]` (alias `/run`) — Lists available Dagu DAGs grouped by queue (`local`, `cloud`, ...) or enqueues `<name>` via `POST /api/v1/dags/{name}/enqueue`, passing any accompanying or grace-absorbed attachments as `INPUT_FILE=` and `INPUT_FILES=`.
+- `/system restart <unit>` / `/system upgrade [mypai|signal|syncthing|all]` — Runs host preflight on `mypai-desktop-bridge` and opens a mandatory `HIGH-RISK` (`cc_both` Desktop + Signal) approval before dispatching a detached `systemd-run --user` restart or `sandbox-ctl` upgrade.
 - `/abort` (alias `/stop`) — Cancels an in-flight chat generation turn immediately.
 - `/close` — Closes the active chat session cleanly.
 - `/new` — Resets the chat session for a fresh start.
@@ -237,7 +278,7 @@ Every allowlisted, deduplicated inbound event passes through `InboundRouter.hand
 
 ---
 
-## 5. Named RPC Sessions, Track 2 Unified Routing & Control Plane UI
+## 6. Named RPC Sessions, Track 2 Unified Routing & Control Plane UI
 
 ### Generic Named Sessions (`config/gateway.yml`) & `NamedSessionManager`
 
@@ -276,7 +317,8 @@ Shared RPC Engine (`OmpRpcProcess`) & Supervisor Behavior:
 `LifeOSChatController` (`src/mypai/gateway/chat.py`) implements the `ChatController` protocol (`src/mypai/gateway/backends.py`) on top of `OmpRpcProcess` with `0 MiB` `omp` RAM when `idle` and full session continuity across wakes:
 
 - **Lifecycle & single entrypoint (`principal-chat`):** Transitions `idle → waking → active → retaining → idle`, launching `lifeos --rpc-ui --cwd <cwd> --name principal-chat --session-id <uuid> --quiet --peers-role coordinator --config-overlay ~/.omp/agent/principal-chat.yml --append-prompt-file ~/.omp/agent/prompts/principal-chat.md` (`omp-call --local --lifeos --rpc-ui` → `--mode=rpc-ui --no-ui` + `MYPAI_RPC_FORM_BRIDGE=1`, granting graceful `:22085` `/v1/sessions` and Dagu run stop control without raw `os.kill` on external terminals). Because it joins `daemon.sock` and is exposed via authenticated `GET /v1/sessions`, `principal-chat` is always visible in `peers-mcp:list_peers`.
-- **Direct-final-reply contract & `principal_notify` reservation:** [`omp/agent/prompts/principal-chat.md`](../omp/agent/prompts/principal-chat.md) instructs `principal-chat` to write its normal conversational answer directly as its final assistant text — placed **last** after any LifeOS assistant/Noben (`🔵`) status line if present — which `LifeOSChatController` formats (`format_markdown_for_signal`) and delivers cleanly with no extra tool round-trip. `principal_notify` is reserved for structured cards (`mode="structured"`), spoiler-wrapped logs/tables (`spoiler`), file attachments, or out-of-band notices; when `principal-chat` calls `principal_notify` or `principal_ask_question` (`source == chat.name`), `note_outbound_reply()` suppresses the trailing assistant text so the principal does not receive duplicates. `principal_react` remains sparse (e.g. `💭` only on turns taking >15s, since Signal Mobile buzzes on reactions; the gateway itself reacts `⏳` on `/close` and `/new`).
+- **Direct-final-reply contract, `principal_notify` reservation & `SILENT: ANSWERED INLINE`:** [`omp/agent/prompts/principal-chat.md`](../omp/agent/prompts/principal-chat.md) instructs `principal-chat` to write its normal conversational answer directly as its final assistant text — placed **last** after any LifeOS assistant/Noben (`🔵`) status line if present — which `LifeOSChatController` formats (`format_markdown_for_signal`) and delivers cleanly with no extra tool round-trip. `principal_notify` is reserved for structured cards (`mode="structured"`), spoiler-wrapped logs/tables (`spoiler`), file attachments, TTS voice notes (`voice_text`), or out-of-band notices; when `principal-chat` calls `principal_notify` or `principal_ask_question` (`source == chat.name`), `note_outbound_reply()` suppresses the trailing assistant text so the principal does not receive duplicates. As an explicit safety-net footer, if `principal-chat`'s final assistant output ends with `SILENT: ANSWERED INLINE` (case-insensitive), `LifeOSChatController` suppresses the trailing text even if attribution was missed. `principal_react` remains sparse when adding (e.g. `💭` only on turns taking >15s, since Signal Mobile buzzes on added reactions; pass `remove=True` to silently remove temporary reactions, and the gateway automatically adds/removes `👀` around image analysis turns and reacts `⏳` on `/close` and `/new`).
+- **Inline vision attachments (`_encode_rpc_images`):** `LifeOSChatController` encodes staged `image/*` attachments (up to `MAX_INLINE_IMAGE_BYTES = 10 MiB` each) into `omp` RPC `ImageContent` frames (`images` array on `prompt` and `steer` commands) for both Signal and Syncthing image drops.
 - **Read receipts & delayed typing indicators:** Inbound Signal messages immediately send a silent read receipt (`POST :20889/v1/receipts/{account}`, `receipt_type: "read"` — double filled checkmarks when Read Receipts are enabled in Signal). When `turn.channel == "signal"`, `LifeOSChatController` waits `chat_typing_delay_seconds` (`5 s`) before starting `PUT :20889/v1/typing-indicator/{account}` every `chat_typing_interval_seconds` (`10 s`), clearing it with `DELETE` only if typing was actually started (keeping fast replies calm and avoiding stray Signal typing indicators on Desktop or peer-invoked turns).
 - **Gateway operational event ledger (`principal_gateway_events`):** Slash commands (`/approve`, `/deny`, `/status`, `/workflow`, `/abort`, `/close`, `/new`), Signal approval resolutions (reactions, swipe-replies, bare single-approval replies), poll votes, `POST /v1/notifications` (when not attributed to an active chat turn), `POST /v1/approvals`, `POST /v1/asks` (when not attributed), and `POST /v1/conversations/start` record structured rows in `principal_gateway_events` (`003_gateway_events.sql` + `caller_type`/`llm` columns from `005_neutral_asks.sql`, pruned on a `14 d` default `expires_at` TTL via `MYPAI_GATEWAY_GATEWAY_EVENT_TTL_SECONDS`). Tracked via a `_last_seen_event_id` watermark, unseen activity is prepended as `[Gateway activity since last message]` on subsequent turns so `principal-chat` never runs blind to gateway-handled events while keeping `principal_chat_turns` clean.
 - **Hybrid RRF recall:** On `idle → waking`, `GatewayDatabase.hybrid_rrf_recall()` fuses `pgvector` HNSW cosine similarity (embedded via `:20082`) and `pgroonga` full-text search (escaping natural-language queries with `pgroonga_query_escape()`) across `principal_chat_summaries` and `principal_chat_turns` (alongside recent turns, optional quoted `principal_conversation_seeds.context_ref`, and pending approval context), automatically falling back to `pgroonga`-only scoring when embeddings are unavailable.
@@ -317,7 +359,17 @@ Shared RPC Engine (`OmpRpcProcess`) & Supervisor Behavior:
 
 - **Startup watermark & temp filtering:** `snapshot_watermark()` records `mtime_ns` of existing files at startup so gateway restarts never replay historical drops. `is_ignored_syncthing_path()` skips hidden dotfiles (`.stfolder`, `.stignore`), `~syncthing~` partial transfers, `.tmp` staging files, and paths escaping `inbox_dir`.
 - **Debounce & resync-storm cap:** `watchfiles.awatch` (`python-watchfiles`) feeds `enqueue_paths()`, waiting `debounce_seconds` (`4.0 s`) before `flush_pending()`. If more than `storm_threshold_files` (`5`) fresh files land in one batch, `SyncthingInboxWatcher` suppresses individual staging (`_on_storm` emits a single `syncthing_storm` summary with a `30 s` cooldown) to prevent resync floods.
-- **Dedup & routing:** Accepted files deduplicate in `principal_inbound_dedup` (`channel="syncthing"`), stage via `MediaPipeline` (or Whisper STT for audio drops), steer an active busy `principal-chat` turn, or notify via Track 2 routing.
+- **Dedup & routing (incl. inline vision):** Accepted files deduplicate in `principal_inbound_dedup` (`channel="syncthing"`), stage via `MediaPipeline` (or Whisper STT for audio drops), and steer an active busy `principal-chat` turn. Image-only drops (`all_images`) bypass pending staging (`persist_pending=False`), emit a compact `🖼️ **Syncthing image** · <names>` anchor message, and dispatch inline vision immediately to `principal-chat` with automatic `👀` reaction add/remove around the analysis turn; non-image drops notify via Track 2 routing.
+
+### Gateway-Triggered System Ops (`/system restart` & `/system upgrade`)
+
+`SystemOpsManager` (`src/mypai/desktop/system_ops.py`) and `PrincipalRoutingEngine.request_system_op()` (`src/mypai/gateway/routing.py`) let the principal (and optionally `admin`-role agents) trigger allowlisted service restarts and `sandbox-ctl` upgrades safely across `mypai-desktop-bridge` without giving the gateway sandbox direct host `systemctl` or repo write access:
+
+- **Opt-in bridge flags (default OFF):** `mypai-desktop-bridge` rejects all `/v1/system/*` routes fail-closed (`403`) unless started with `--enable-system-ops`. Upgrades additionally require `--upgrade-source <repo>` fixed at bridge startup (never accepted from HTTP callers).
+- **Allowlisted `POST /v1/system/{preflight,restart,upgrade}`:** `ALLOWED_RESTART_UNITS` restricts restarts to `mypai.target`, `mypai-{io,core,workflows}.target`, and explicit MyPAI/Signal/Syncthing services (`mypai-{gateway,pulse,dagu,dagu-local,desktop-bridge,dbus-secrets-proxy,signal-cli,signal-rest-api}.service`, `syncthing.service`); `ALLOWED_UPGRADE_TARGETS` restricts upgrades to `mypai`, `signal`, `syncthing`, and `all`.
+- **Mandatory host preflight + `HIGH-RISK` (`cc_both`) approval:** Both Signal `/system restart <unit>` / `/system upgrade [target]` and API requests first call `POST /v1/system/preflight` on `mypai-desktop-bridge` — checking `systemctl --user show` for restarts, or `sandbox-ctl` manifest validation + `git -C <repo> status --short` (highlighting edits touching `*.yml`, `*.yaml`, or `sandbox-ctl` paths) for upgrades — and attach the preflight summary to a mandatory `HIGH-RISK` approval routed to both Desktop and Signal (`cc_both`).
+- **Detached `systemd-run --user` execution & completion notice:** On approval (`on_approval_resolved()`), `mypai-desktop-bridge` launches a detached transient unit (`mypai-sysop-*` via `systemd-run --user`) so restarting `mypai-desktop-bridge.service`, `mypai-gateway.service`, or `mypai.target` never kills the command mid-flight, then reports success or failure back through `principal-notify`.
+- **Opt-in `admin`-agent API (`config/gateway.yml`):** `POST /v1/system/restart` and `POST /v1/system/upgrade` on `:22085` remain fail-closed (`403`) unless `system_ops.allow_agent_requests: true` is configured in `config/gateway.yml` **and** the caller holds `role="admin"` (`X-MyPAI-Peers-Role: admin`); approved requests still go through host preflight and `HIGH-RISK` (`cc_both`) principal approval.
 
 Configuration in [`config/gateway.yml`](../config/gateway.yml):
 
@@ -336,6 +388,9 @@ syncthing:
   inbox_dir: ~/device/inbox
   debounce_seconds: 4.0
   storm_threshold_files: 5
+
+system_ops:
+  allow_agent_requests: false
 ```
 
 ### Thin Host `bin/signal-ctl` Wrapper & Systemd Control
@@ -369,13 +424,11 @@ The gateway establishes shared RPC plumbing (`src/mypai/rpc/`), decoupled `confi
 
 ---
 
----
+## 7. Design Contract: Airtight `mypai-principal-gateway` Specification (`127.0.0.1:22085`)
 
-## 6. Design Contract: Airtight `mypai-principal-gateway` Specification (`127.0.0.1:22085`)
+The **Principal Gateway** is the single deterministic I/O router between the principal (human) and the `mypai` system — serving **notifications, approvals, file/attachment inbound & outbound, and LifeOS chat** across Signal and **Syncthing** (`~/device/inbox`).
 
-The **Principal Gateway** is the single deterministic I/O router between the principal (human) and the `mypai` system — serving **notifications, approvals, file/attachment inbound & outbound, and LifeOS chat** across Signal now and extensible to **Syncthing** principal phone folders later.
-
-### 6.1 Transport, Shared Attachment Path, Auth & Delivery Guarantees
+### 7.1 Transport, Shared Attachment Path, Auth & Delivery Guarantees
 - **Bind & Auth:** `127.0.0.1:22085` only; `Authorization: Bearer $PRINCIPAL_GATEWAY_TOKEN` (injected via `sandbox-ctl secret` / `mypai-secrets.service`).
 - **Hard Sender Allowlist:** Accept only `SIGNAL_OWNER_UUID`. Silently drop unknown senders, all group messages, typing/receipt/story envelopes, and gateway self-echoes.
 - **Shared Attachment Mount (`signal-cli` ↔ `mypai-principal-gateway` ↔ `mypai`):**
@@ -383,32 +436,32 @@ The **Principal Gateway** is the single deterministic I/O router between the pri
 - **Inbound (`:20888` SSE):** Single persistent connection to `GET http://127.0.0.1:20888/api/v1/events`, jittered exponential reconnect (`1s → 30s`), deduplicated in Postgres on `(channel, sender_id, envelope_ts, event_kind)`.
 - **Outbound (`:20889` Go REST):** Serialized queue (`concurrency = 1`, 250 ms pacing), auto-chunking > 3,500 chars on paragraph/code-fence boundaries (`[1/2]`), `Idempotency-Key` dedup (10 min), 3× retry (`1s, 3s, 9s`). Signal collapses long messages behind a "Weiterlesen" fold at ≈750–800 chars (~18 lines on Desktop/Mobile), does not support hidden hyperlink labels (`[label](url)` renders as `label (url)`), and only linkifies `http://127.0.0.1:<port>/...` (not `http://localhost:<port>/...`) on Signal Desktop (all 8 tested URL forms are clickable on Signal Mobile). Notifications therefore prefer `127.0.0.1:<port>`, put compact lockscreen-friendly badges first (`🟡 **AP-75⚡**`, `🔴 **AP-76🏠**`, `🟢 **AP-78☁️**`, `💎` LifeOS `◆ → 💎`, `/approve <number>` shorthand), and tuck verbose details into `||spoiler||` (`--spoiler` / `<details>` → `||...||`).
 
-### 6.2 Inbound Event Priority Ladder (Deterministic, 0 LLM in Steps 1–5)
+### 7.2 Inbound Event Priority Ladder (Deterministic, 0 LLM in Steps 1–5)
 
 | Priority | Event | Delay | Behavior |
 | :---: | :--- | :---: | :--- |
 | **1** | **Emoji Reaction** (`👍`/`👎`/`✅`/`❌`) on pending approval `sent_ts` | **0 ms** | Atomically resolve approval in Postgres. Never wakes LifeOS. |
 | **2** | **Swipe-Reply (Quote)** on pending approval `sent_ts` starting with `y/yes/ja/ok/approve` or `n/no/nein/deny` | **0 ms** | Atomically resolve approval; trailing text saved as `note`. |
-| **3** | **Slash Command** (`/approve`, `/deny`, `/status`, `/workflow` [alias `/run`], `/abort`, `/stop`, `/close`, `/new`, `/queue`) | **0 ms** | Deterministic handler (0 LLM). `/abort` cancels active `omp` RPC turn immediately; `/workflow <name>` triggers `Dagu`; `/queue <msg>` explicitly queues a `follow_up` instead of steering. |
+| **3** | **Slash Command** (`/approve`, `/deny`, `/status`, `/workflow` [alias `/run`], `/system`, `/abort`, `/stop`, `/close`, `/new`, `/queue`) | **0 ms** | Deterministic handler (0 LLM). `/abort` cancels active `omp` RPC turn immediately; `/workflow <name>` triggers `Dagu`; `/system` runs host preflight + `HIGH-RISK` approval; `/queue <msg>` explicitly queues a `follow_up` instead of steering. |
 | **4** | **Bare Single-Approval Shortcut** *(optional, `risk='normal'` only)*: bare `y|yes|ja|n|no|nein` when `count(pending)==1` and `age < 5m` | **0 ms** | Resolve + send confirmation. If `>1` pending or `risk='high'`, refuse to guess and prompt for reaction/swipe-reply/ID. |
 | **5** | **Voice Note (`audio/*`)** | **0 ms** | React `🎵` → download → `POST :21080/v1/audio/transcriptions` (60 s timeout) → prefix `[Dictated via Signal voice note (MM:SS, Whisper transcript)]\n` → re-enter router. On Whisper error, save file and reply with error. |
-| **6** | **Non-Voice Attachment-Only** (no caption) | **5 s grace** | Stage to `~/agent-shared/inbox/signal/<ts>_<name>` (max 50 MiB, 15 min TTL). If text/voice arrives within 5 s, bundle together. Else: if `ACTIVE` + `image/*`, forward to `omp` vision; if `IDLE` or non-image (PDF/CSV/doc), reply `📎 Saved <name>. Reply with instructions.` (0 LLM). |
-| **7** | **Normal Chat / Quote of LifeOS Seed** | **2.5 s coalesce** | Sliding 2.5 s buffer (**8 s hard cap**) merges multi-bubble mobile messages + any staged `principal_pending_attachments` into one Strata turn. |
+| **6** | **Non-Voice Attachment-Only** (no caption) | **5 s grace** | Stage to `~/agent-shared/inbox/signal/<ts>_<name>` (max 50 MiB, 15 min TTL). If text/voice arrives within 5 s, bundle together. Else: if `image/*`, dispatch inline to `principal-chat` vision (adding/removing `👀`); if non-image (PDF/CSV/doc), reply `📎 Saved <name>. Reply with instructions.` (0 LLM). |
+| **7** | **Normal Chat / Quote of LifeOS Seed** | **2.5 s coalesce** | Sliding 2.5 s buffer (**8 s hard cap**) merges multi-bubble mobile messages + any staged `principal_pending_attachments` into one Strata turn (adding/removing `👀` around image turns). |
 
-### 6.3 Late Attachments & In-Flight Messages (While LifeOS Is Generating)
+### 7.3 Late Attachments & In-Flight Messages (While LifeOS Is Generating)
 - Approvals / reactions / `/status` / `/workflow` execute immediately in parallel (never wait on Strata).
 - `/abort` / `/stop` sends RPC `abort` to `omp --mode rpc` immediately.
 - **Default (`steer`):** Any new chat bubble, voice note, or late-arriving attachment (> 5 s after text) reacts `👀`, stages any file to `~/agent-shared/inbox/signal/`, and sends RPC **`steer`** immediately so LifeOS redirects mid-turn without making the principal wait for a long Strata generation to finish (never spawns a second `omp` or double-hits Strata `:20080`).
 - **Opt-in (`/queue <msg>`):** Explicitly sends RPC `follow_up` if the principal wants the current turn to finish first.
 
-### 6.4 Approval State Machine
+### 7.4 Approval State Machine
 - **Atomic SQL guard:** `UPDATE principal_approvals SET status=$2, note=$3, resolved_by=$4, resolved_at=now() WHERE id=$1 AND status='pending' AND expires_at > now() RETURNING *;` — prevents double-callbacks.
 - **Modes:** `async` (`POST callback_url` with 3× backoff) and `wait` (long-poll unblocked via Postgres `LISTEN principal_approval_resolved`, fail-closed on TTL).
 - **TTL Reaper (every 10 s):** Expires overdue `pending` rows, unblocks waiters, notifies principal `"⏱️ Expired [AP-XX]"`.
 - **Questions on a pending approval:** Swipe-replying with a question (not `y/n/approve/deny`) keeps `[AP-XX]` pending and forwards the question to LifeOS Chat with `[AP-XX]`'s summary injected.
 - **Bidirectional Terminal ↔ Signal Approvals (`omp >= 19.4.3`, `#21356`):** Extensions can answer tool approvals programmatically on the user's behalf (first answer wins and closes the terminal dialog with a notice), enabling `OmpHooksBridge.ts` to mirror interactive `tool_approval_requested` prompts to `:22085/v1/approvals` without blocking keyboard resolution.
 
-### 6.5 PostgreSQL (`:5432`) Schema (`mypai_gateway`)
+### 7.5 PostgreSQL (`:5432`) Schema (`mypai_gateway`)
 - `principal_inbound_dedup (channel, sender_id, envelope_ts, event_kind)` — PK dedup for SSE reconnects & future Syncthing file events.
 - `principal_approvals` — `id`, `idempotency_key`, `channel`, `source`, `risk`, `title`, `summary`, `action_hash`, `sent_ts`, `mode`, `callback_url`, `status`, `note`, `resolved_by`, `expires_at`, `resolved_at`.
 - `principal_asks` (`002_polls.sql`, renamed from `principal_polls` in `005_neutral_asks.sql`) — `id`, `kind`, `source`, `question`, `options`, `allow_multiple`, `default_option`, `selected_options`, `answer`, `sent_ts`, `channel`, `routing_target`, `idempotency_key`, `metadata`, `ui_surface` (JSONB reserved for Phase 7 A2UI), `status`, `resolved_by`, `ttl_remaining_seconds`, `parked_at`, `delegated_to`, `delegation_verdict`, `desktop_notification_id`, `created_at`, `expires_at`, `resolved_at`.
@@ -440,11 +493,12 @@ The **Principal Gateway** is the single deterministic I/O router between the pri
   systemctl --user start mypai-gateway.service   # auto-applies 001..005 migrations
   ```
 
-### 6.6 HTTP API (`http://127.0.0.1:22085`), `principal-mcp` & CLI Helpers
+### 7.6 HTTP API (`http://127.0.0.1:22085`), `principal-mcp` & CLI Helpers
 
 - `GET /health` — minimal unauthenticated liveness/readiness probe (`{ok, db, channel, sse_connected, chat_state}`, exposing no PIDs, session UUIDs, or roles).
-- `POST /v1/notifications` | `GET /v1/notifications` — one-way push (Vigil, Pulse, Dagu, `omp`; plain text, `--markdown` Signal styling, `--spoiler` blocks, structured cards with title/icon/fields/footer, optional file attachments, and reserved `ui_surface`/`a2ui` field; CLI `bin/principal-notify`) plus deferred-notification listing.
-- `POST /v1/reactions` — emoji reaction on a principal message (optional `target_ts` defaulting to latest inbound message; exposed via `principal_react` in `principal-mcp`).
+- `POST /v1/notifications` | `GET /v1/notifications` — one-way push (Vigil, Pulse, Dagu, `omp`; plain text, `--markdown` Signal styling, `--spoiler` blocks, structured cards with title/icon/fields/footer, optional file attachments, gateway-native TTS `voice_text`/`voice`/`voice_model`, and reserved `ui_surface`/`a2ui` field; CLI `bin/principal-notify` and `bin/workflow-notify`) plus deferred-notification listing.
+- `POST /v1/reactions` — add (`remove=false`) or silently remove (`remove=true`) an emoji reaction on a principal message (optional `target_ts` defaulting to latest inbound message; exposed via `principal_react` in `principal-mcp`).
+- `POST /v1/system/restart` | `POST /v1/system/upgrade` — opt-in `admin`-agent request API (`system_ops.allow_agent_requests: true` + `role="admin"`) dispatching host preflight + mandatory `HIGH-RISK` (`cc_both`) approval via `mypai-desktop-bridge`.
 - `POST /v1/approvals` | `GET /v1/approvals` | `GET /v1/approvals/{id}` | `POST /v1/approvals/{id}/resolve` | `DELETE /v1/approvals/{id}` (CLI `bin/principal-approval`).
 - `POST /v1/asks` | `GET /v1/asks` | `GET /v1/asks/{id}` | `POST /v1/asks/{id}/answer` | `DELETE /v1/asks/{id}` — channel-neutral structured or free-text asks (GNOME Desktop quick-picks/GTK4 dialog, or native Signal polls via `signal-cli` JSON-RPC `sendPollCreate` / `sendPollTerminate` / `remote_delete` inside `channels/signal.py`), exposed via `principal_ask_question` (`principal-mcp`) or CLI `bin/principal-ask`, with optional `ui_surface`/`a2ui`, auto-close on first vote (single-choice), and TTL default fallback.
 - `GET /v1/conversations` | `POST /v1/conversations/start` — list open conversation seeds or send a proactive LifeOS opener (0 `omp` RAM until principal replies; defaults to `--markdown` / `text_mode="styled"`).

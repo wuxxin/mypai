@@ -1,0 +1,441 @@
+"""Host-side allowlisted /system preflight, restart, and upgrade execution for mypai-desktop-bridge.
+
+Security boundary (Real):
+- Opt-in only via ``--enable-system-ops`` (default OFF -> fail-closed 403).
+- Upgrade source repo is fixed at bridge startup via ``--upgrade-source <path>``
+  (never accepted from HTTP callers).
+- Targets are strictly allowlisted (unit names for restart; manifest names for upgrade).
+- Approved restarts and upgrades run inside detached ``systemd-run --user`` transient units
+  so restarting ``mypai-desktop-bridge.service``, ``mypai-gateway.service``, or ``mypai.target``
+  never kills the operation mid-flight, and completion is reported via ``principal-notify``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import shlex
+import shutil
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal
+
+log = logging.getLogger(__name__)
+
+SystemAction = Literal["restart", "upgrade"]
+
+ALLOWED_RESTART_UNITS: frozenset[str] = frozenset(
+    {
+        "mypai.target",
+        "mypai-io.target",
+        "mypai-core.target",
+        "mypai-workflows.target",
+        "mypai-gateway.service",
+        "mypai-pulse.service",
+        "mypai-dagu.service",
+        "mypai-dagu-local.service",
+        "mypai-desktop-bridge.service",
+        "mypai-dbus-secrets-proxy.service",
+        "mypai-signal-cli.service",
+        "mypai-signal-rest-api.service",
+        "syncthing.service",
+    }
+)
+
+# Maps allowlisted upgrade target -> (manifests to install, units to restart afterwards, run scriptcopy?)
+UPGRADE_TARGET_PLAN: dict[str, tuple[tuple[str, ...], tuple[str, ...], bool]] = {
+    "mypai": (("mypai",), ("mypai.target",), True),
+    "signal": (("signal",), ("mypai-signal-cli.service", "mypai-signal-rest-api.service"), False),
+    "syncthing": (("syncthing",), ("syncthing.service",), False),
+    "all": (("mypai", "signal", "syncthing"), ("mypai.target",), True),
+}
+
+ALLOWED_UPGRADE_TARGETS: frozenset[str] = frozenset(UPGRADE_TARGET_PLAN.keys())
+
+
+def normalize_restart_unit(raw: str) -> str:
+    """Validate and normalize a restart unit name against ALLOWED_RESTART_UNITS."""
+    unit = raw.strip()
+    if unit in ALLOWED_RESTART_UNITS:
+        return unit
+    if f"{unit}.service" in ALLOWED_RESTART_UNITS:
+        return f"{unit}.service"
+    if f"{unit}.target" in ALLOWED_RESTART_UNITS:
+        return f"{unit}.target"
+    raise ValueError(
+        f"Unit '{raw}' is not in the allowed restart list: {', '.join(sorted(ALLOWED_RESTART_UNITS))}"
+    )
+
+
+def normalize_upgrade_target(raw: str | None) -> str:
+    """Validate and normalize an upgrade target against ALLOWED_UPGRADE_TARGETS."""
+    target = (raw or "mypai").strip().lower() or "mypai"
+    if target not in ALLOWED_UPGRADE_TARGETS:
+        raise ValueError(
+            f"Upgrade target '{target}' is not allowed; valid targets: {', '.join(sorted(ALLOWED_UPGRADE_TARGETS))}"
+        )
+    return target
+
+
+def highlight_sensitive_git_edits(status_lines: list[str]) -> list[str]:
+    """Return git status lines touching ``*.yml`` manifests or ``sandbox-ctl`` scripts."""
+    highlighted: list[str] = []
+    for line in status_lines:
+        clean = line.strip()
+        if not clean:
+            continue
+        path_part = clean[2:].strip() if len(clean) > 2 else clean
+        lower = path_part.lower()
+        if lower.endswith(".yml") or lower.endswith(".yaml") or "sandbox-ctl" in lower:
+            highlighted.append(clean)
+    return highlighted
+
+
+async def _run_cmd(
+    argv: list[str],
+    *,
+    cwd: Path | None = None,
+    timeout: float = 20.0,
+) -> tuple[int, str, str]:
+    proc = await asyncio.create_subprocess_exec(
+        *argv,
+        cwd=str(cwd) if cwd is not None else None,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except TimeoutError:
+        proc.kill()
+        await proc.wait()
+        return 124, "", f"Command timed out after {timeout}s"
+    return (
+        int(proc.returncode or 0),
+        stdout_b.decode("utf-8", errors="replace"),
+        stderr_b.decode("utf-8", errors="replace"),
+    )
+
+
+def _find_sandbox_ctl(upgrade_source: Path | None) -> Path | None:
+    if upgrade_source is not None:
+        sub_candidate = upgrade_source / "submodules" / "agents-shared" / "scripts" / "sandbox-ctl"
+        if sub_candidate.is_file():
+            return sub_candidate
+    which = shutil.which("sandbox-ctl")
+    return Path(which) if which else None
+
+
+@dataclass(slots=True)
+class SystemOpsManager:
+    """Opt-in host-side system preflight & detached systemd-run executor."""
+
+    enabled: bool = False
+    upgrade_source: Path | None = None
+    gateway_url: str = "http://127.0.0.1:22085"
+
+    def _require_enabled(self) -> None:
+        if not self.enabled:
+            raise PermissionError(
+                "System operations are disabled on mypai-desktop-bridge (start with --enable-system-ops)"
+            )
+
+    def _require_upgrade_source(self) -> Path:
+        if self.upgrade_source is None:
+            raise ValueError(
+                "Upgrade source repo is not configured on mypai-desktop-bridge (start with --upgrade-source <repo>)"
+            )
+        resolved = self.upgrade_source.expanduser().resolve()
+        if not resolved.is_dir():
+            raise ValueError(f"Configured upgrade source directory does not exist: {resolved}")
+        return resolved
+
+    async def validate_manifests(
+        self, source_dir: Path, manifests: tuple[str, ...]
+    ) -> tuple[bool, str]:
+        """Validate manifest YAML files using sandbox-ctl's schema v2 parser without modifying host state."""
+        sctl_path = _find_sandbox_ctl(source_dir)
+        if sctl_path is None:
+            return False, "sandbox-ctl binary not found in PATH or upgrade source"
+
+        missing = [f"{m}.yml" for m in manifests if not (source_dir / f"{m}.yml").is_file()]
+        if missing:
+            return False, f"Missing manifest file(s): {', '.join(missing)}"
+
+        validator_code = (
+            "import importlib.machinery, importlib.util, pathlib, sys\n"
+            "sctl_p = pathlib.Path(sys.argv[1])\n"
+            "src_d = pathlib.Path(sys.argv[2])\n"
+            "names = sys.argv[3:]\n"
+            "loader = importlib.machinery.SourceFileLoader('_sctl_val', str(sctl_p))\n"
+            "spec = importlib.util.spec_from_loader('_sctl_val', loader)\n"
+            "mod = importlib.util.module_from_spec(spec)\n"
+            "sys.modules['_sctl_val'] = mod\n"
+            "spec.loader.exec_module(mod)\n"
+            "out = []\n"
+            "for n in names:\n"
+            "    raw = mod._yaml_load((src_d / f'{n}.yml').read_text(encoding='utf-8'))\n"
+            "    mod.parse_yaml_config(raw, n)\n"
+            "    out.append(f'{n}.yml: OK')\n"
+            "print('\\n'.join(out))\n"
+        )
+        rc, out, err = await _run_cmd(
+            [sys.executable, "-c", validator_code, str(sctl_path), str(source_dir), *manifests],
+            cwd=source_dir,
+            timeout=20.0,
+        )
+        combined = (out.strip() or err.strip() or f"exit {rc}").strip()
+        return rc == 0, combined
+
+    async def preflight(self, action: SystemAction, target: str | None = None) -> dict[str, Any]:
+        """Run host-side preflight checks for an allowlisted restart or upgrade."""
+        self._require_enabled()
+
+        if action == "restart":
+            unit = normalize_restart_unit(target or "")
+            rc, out, err = await _run_cmd(
+                [
+                    "systemctl",
+                    "--user",
+                    "show",
+                    unit,
+                    "--no-pager",
+                    "-p",
+                    "LoadState,ActiveState,SubState",
+                ],
+                timeout=10.0,
+            )
+            props: dict[str, str] = {}
+            for line in out.splitlines():
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    props[k.strip()] = v.strip()
+            valid = rc == 0 and props.get("LoadState", "") not in ("", "not-found")
+            state_str = (
+                f"{props.get('ActiveState', '?')}/{props.get('SubState', '?')} "
+                f"(load={props.get('LoadState', '?')})"
+                if props
+                else (err.strip() or f"systemctl rc={rc}")
+            )
+            summary = f"Restart allowlisted unit `{unit}`\nCurrent state: {state_str}"
+            return {
+                "ok": True,
+                "action": "restart",
+                "target": unit,
+                "valid": valid,
+                "unit_state": props,
+                "git_status": [],
+                "highlighted_edits": [],
+                "validate_output": state_str,
+                "summary": summary,
+            }
+
+        if action == "upgrade":
+            norm_target = normalize_upgrade_target(target)
+            source_dir = self._require_upgrade_source()
+            manifests, restart_units, run_scriptcopy = UPGRADE_TARGET_PLAN[norm_target]
+
+            valid, validate_out = await self.validate_manifests(source_dir, manifests)
+
+            git_rc, git_out, git_err = await _run_cmd(
+                ["git", "-C", str(source_dir), "status", "--short"],
+                timeout=10.0,
+            )
+            git_lines = [ln for ln in git_out.splitlines() if ln.strip()] if git_rc == 0 else []
+            highlighted = highlight_sensitive_git_edits(git_lines)
+
+            summary_lines = [
+                f"Upgrade target: {norm_target} (manifests: {', '.join(f'{m}.yml' for m in manifests)})",
+                f"Source: {source_dir}",
+                f"Manifest validation: {'PASS' if valid else 'FAIL'} ({validate_out.splitlines()[0] if validate_out else 'n/a'})",
+                f"Steps: {'scriptcopy -> ' if run_scriptcopy else ''}install -> restart {', '.join(restart_units)}",
+            ]
+            if git_rc != 0:
+                summary_lines.append(
+                    f"Git status: unavailable ({git_err.strip() or f'rc={git_rc}'})"
+                )
+            elif not git_lines:
+                summary_lines.append("Git status: clean")
+            else:
+                summary_lines.append(f"Git status: {len(git_lines)} modified path(s)")
+                if highlighted:
+                    summary_lines.append(
+                        f"Manifest/sandbox-ctl edits: {', '.join(highlighted[:8])}"
+                    )
+
+            return {
+                "ok": True,
+                "action": "upgrade",
+                "target": norm_target,
+                "source": str(source_dir),
+                "valid": valid,
+                "manifests": list(manifests),
+                "restart_units": list(restart_units),
+                "run_scriptcopy": run_scriptcopy,
+                "git_status": git_lines[:50],
+                "highlighted_edits": highlighted[:20],
+                "validate_output": validate_out,
+                "summary": "\n".join(summary_lines),
+            }
+
+        raise ValueError(f"Unsupported system action '{action}'")
+
+    def _build_detached_restart_script(self, unit: str, approval_id: str) -> str:
+        notify_bin = shutil.which("principal-notify") or str(
+            Path.home() / ".local" / "bin" / "principal-notify"
+        )
+        q_unit = shlex.quote(unit)
+        q_notify = shlex.quote(notify_bin)
+        q_gw = shlex.quote(self.gateway_url)
+        q_ap = shlex.quote(approval_id or "manual")
+        return (
+            "set -euo pipefail\n"
+            f"UNIT={q_unit}\n"
+            f"NOTIFY={q_notify}\n"
+            f"GW={q_gw}\n"
+            f"AP={q_ap}\n"
+            "notify() {\n"
+            '  local icon="$1" status="$2" desc="$3"\n'
+            "  for _ in 1 2 3 4 5; do\n"
+            '    if "$NOTIFY" --gateway-url "$GW" --source "system-ops" '
+            '--title "System Restart" --icon "$icon" --description "$desc" '
+            '--field "Unit=$UNIT" --field "Status=$status" --field "Approval=$AP" >/dev/null 2>&1; then\n'
+            "      return 0\n"
+            "    fi\n"
+            "    sleep 2\n"
+            "  done\n"
+            "}\n"
+            'trap \'notify "❌" "failed" "systemctl --user restart $UNIT failed"\' ERR\n'
+            'systemctl --user restart "$UNIT"\n'
+            "sleep 1\n"
+            'notify "✅" "ok" "Restarted $UNIT cleanly."\n'
+        )
+
+    def _build_detached_upgrade_script(
+        self,
+        *,
+        target: str,
+        source_dir: Path,
+        approval_id: str,
+    ) -> str:
+        manifests, restart_units, run_scriptcopy = UPGRADE_TARGET_PLAN[target]
+        repo_sctl = source_dir / "submodules" / "agents-shared" / "scripts" / "sandbox-ctl"
+        sctl_bin = shutil.which("sandbox-ctl") or str(
+            Path.home() / ".local" / "bin" / "sandbox-ctl"
+        )
+        notify_bin = shutil.which("principal-notify") or str(
+            Path.home() / ".local" / "bin" / "principal-notify"
+        )
+        q_src = shlex.quote(str(source_dir))
+        q_sctl = shlex.quote(sctl_bin)
+        q_notify = shlex.quote(notify_bin)
+        q_gw = shlex.quote(self.gateway_url)
+        q_target = shlex.quote(target)
+        q_ap = shlex.quote(approval_id or "manual")
+
+        step_lines: list[str] = []
+        if run_scriptcopy and repo_sctl.is_file():
+            # Must invoke the repo script (not ~/.local/bin/sandbox-ctl, which raises SameFileError)
+            step_lines.append(f"{shlex.quote(str(repo_sctl))} scriptcopy")
+        for m in manifests:
+            step_lines.append(f"{q_sctl} install {shlex.quote(m)} --new-config-from {q_src}")
+        for u in restart_units:
+            step_lines.append(f"systemctl --user restart {shlex.quote(u)}")
+
+        steps_block = "\n".join(step_lines)
+        return (
+            "set -euo pipefail\n"
+            f"cd {q_src}\n"
+            f"TARGET={q_target}\n"
+            f"NOTIFY={q_notify}\n"
+            f"GW={q_gw}\n"
+            f"AP={q_ap}\n"
+            "notify() {\n"
+            '  local icon="$1" status="$2" desc="$3"\n'
+            "  for _ in 1 2 3 4 5 6 7 8 9 10; do\n"
+            '    if "$NOTIFY" --gateway-url "$GW" --source "system-ops" '
+            '--title "System Upgrade" --icon "$icon" --description "$desc" '
+            '--field "Target=$TARGET" --field "Status=$status" --field "Approval=$AP" >/dev/null 2>&1; then\n'
+            "      return 0\n"
+            "    fi\n"
+            "    sleep 2\n"
+            "  done\n"
+            "}\n"
+            'trap \'rc=$?; notify "❌" "failed" "Upgrade of $TARGET failed (rc=$rc at: $BASH_COMMAND)"\' ERR\n'
+            f"{steps_block}\n"
+            "sleep 2\n"
+            'notify "✅" "ok" "Upgraded $TARGET and restarted services."\n'
+        )
+
+    async def _launch_transient_unit(self, unit_prefix: str, script: str) -> str:
+        transient_name = f"mypai-sysop-{unit_prefix}-{int(time.time())}"
+        cmd = [
+            "systemd-run",
+            "--user",
+            f"--unit={transient_name}",
+            "--collect",
+            "--quiet",
+            "--no-block",
+        ]
+        # Pass gateway token into transient unit environment so completion principal-notify authenticates
+        token = os.environ.get("PRINCIPAL_GATEWAY_TOKEN", "").strip()
+        if token:
+            cmd.append(f"--setenv=PRINCIPAL_GATEWAY_TOKEN={token}")
+        cmd.extend(["/usr/bin/env", "bash", "-c", script])
+        rc, _out, err = await _run_cmd(cmd, timeout=15.0)
+        if rc != 0:
+            raise RuntimeError(f"systemd-run failed (rc={rc}): {err.strip()}")
+        return f"{transient_name}.service"
+
+    async def execute_restart(
+        self,
+        unit: str,
+        *,
+        approval_id: str = "",
+    ) -> dict[str, Any]:
+        """Launch a detached transient systemd-run unit to restart an allowlisted unit."""
+        self._require_enabled()
+        norm_unit = normalize_restart_unit(unit)
+        script = self._build_detached_restart_script(norm_unit, approval_id)
+        transient_unit = await self._launch_transient_unit("restart", script)
+        log.info("Dispatched detached restart of %s via %s", norm_unit, transient_unit)
+        return {
+            "ok": True,
+            "action": "restart",
+            "unit": norm_unit,
+            "transient_unit": transient_unit,
+            "approval_id": approval_id,
+        }
+
+    async def execute_upgrade(
+        self,
+        target: str | None = None,
+        *,
+        approval_id: str = "",
+    ) -> dict[str, Any]:
+        """Launch a detached transient systemd-run unit to upgrade an allowlisted target."""
+        self._require_enabled()
+        norm_target = normalize_upgrade_target(target)
+        source_dir = self._require_upgrade_source()
+        script = self._build_detached_upgrade_script(
+            target=norm_target,
+            source_dir=source_dir,
+            approval_id=approval_id,
+        )
+        transient_unit = await self._launch_transient_unit("upgrade", script)
+        log.info(
+            "Dispatched detached upgrade of %s from %s via %s",
+            norm_target,
+            source_dir,
+            transient_unit,
+        )
+        return {
+            "ok": True,
+            "action": "upgrade",
+            "target": norm_target,
+            "source": str(source_dir),
+            "transient_unit": transient_unit,
+            "approval_id": approval_id,
+        }

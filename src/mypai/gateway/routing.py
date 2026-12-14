@@ -18,6 +18,7 @@ from mypai.gateway.approvals import ApprovalService
 from mypai.gateway.channels.base import ChannelAdapter
 from mypai.gateway.config import GatewayConfig, StatelessControllerConfig
 from mypai.gateway.db import GatewayDatabase
+from mypai.gateway.formatting import format_for_gnome, resolve_gnome_icon
 from mypai.gateway.polls import PollService
 from mypai.gateway.presence import PrincipalPresenceState
 from mypai.rpc.process import iso_utc
@@ -193,6 +194,7 @@ class DesktopBridgeClient:
         title: str,
         body: str,
         critical: bool = False,
+        app_icon: str = "dialog-information",
         actions: list[tuple[str, str]] | None = None,
         request_id: str | None = None,
         kind: str = "notify",
@@ -203,6 +205,7 @@ class DesktopBridgeClient:
             "title": title,
             "body": body,
             "urgency": "critical" if critical else "normal",
+            "app_icon": app_icon,
             "actions": [{"id": aid, "label": label} for aid, label in (actions or [])],
             "kind": kind,
         }
@@ -224,6 +227,64 @@ class DesktopBridgeClient:
     async def close_request(self, request_id: str) -> bool:
         res = await self._post(f"/v1/requests/{request_id}/close", {})
         return res is not None
+
+    async def _post_with_status(
+        self,
+        path: str,
+        payload: dict[str, Any],
+        *,
+        timeout: float = 25.0,
+    ) -> tuple[int, dict[str, Any]]:
+        if not self.is_socket_present():
+            return 503, {"ok": False, "error": f"Desktop bridge socket {self._socket_path} missing"}
+        transport = httpx.AsyncHTTPTransport(uds=str(self._socket_path))
+        try:
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://desktop-bridge", timeout=timeout
+            ) as client:
+                resp = await client.post(path, json=payload)
+                data = resp.json() if resp.content else {}
+                if not isinstance(data, dict):
+                    data = {"raw": data}
+                return resp.status_code, data
+        except Exception as exc:
+            log.warning("Desktop bridge %s unavailable: %s", path, exc)
+            return 503, {"ok": False, "error": f"Desktop bridge unavailable: {exc}"}
+
+    async def system_preflight(
+        self,
+        action: Literal["restart", "upgrade"],
+        target: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        return await self._post_with_status(
+            "/v1/system/preflight",
+            {"action": action, "target": target or ""},
+            timeout=25.0,
+        )
+
+    async def system_restart(
+        self,
+        unit: str,
+        *,
+        approval_id: str = "",
+    ) -> tuple[int, dict[str, Any]]:
+        return await self._post_with_status(
+            "/v1/system/restart",
+            {"unit": unit, "approval_id": approval_id},
+            timeout=20.0,
+        )
+
+    async def system_upgrade(
+        self,
+        target: str | None = None,
+        *,
+        approval_id: str = "",
+    ) -> tuple[int, dict[str, Any]]:
+        return await self._post_with_status(
+            "/v1/system/upgrade",
+            {"target": target or "mypai", "approval_id": approval_id},
+            timeout=20.0,
+        )
 
 
 def _row_to_dict(row: Any) -> dict[str, Any]:
@@ -582,6 +643,10 @@ class PrincipalRoutingEngine:
         ui_surface: dict[str, Any] | None = None,
         caller_type: str | None = None,
         llm: str | None = None,
+        icon: str = "",
+        description: str = "",
+        fields: dict[str, str] | None = None,
+        footer: str = "",
     ) -> dict[str, Any]:
         """Route an outbound notification through Track 2 presence & silent-hours rules."""
         high_risk = priority == "high"
@@ -624,10 +689,23 @@ class PrincipalRoutingEngine:
 
         desktop_notif_id: int | None = None
         if target in ("desktop", "cc_both"):
-            desktop_notif_id = await self._desktop.send_notification(
+            g_title, g_body = format_for_gnome(
                 title=title or f"MyPAI ({source})",
-                body=rendered_text[:600],
+                body=description if (mode == "structured" and description) else rendered_text,
+                icon=icon,
+                fields=fields if mode == "structured" else None,
+                footer=footer if mode == "structured" else "",
+                source=source,
+                kind="notify",
+                high_risk=high_risk,
+            )
+            desktop_notif_id = await self._desktop.send_notification(
+                title=g_title,
+                body=g_body,
                 critical=high_risk,
+                app_icon=resolve_gnome_icon(
+                    icon=icon, title=title or "", kind="notify", high_risk=high_risk
+                ),
             )
             if target == "desktop" and desktop_notif_id is not None:
                 await self._log_event(
@@ -870,10 +948,20 @@ class PrincipalRoutingEngine:
         )
 
         if target in ("desktop", "cc_both"):
+            g_title, g_body = format_for_gnome(
+                title=f"{approval['id']} — {title}",
+                body=summary,
+                source=source,
+                kind="approval",
+                high_risk=effective_risk == "high",
+            )
             desktop_notif_id = await self._desktop.send_notification(
-                title=f"{'HIGH RISK: ' if effective_risk == 'high' else ''}{approval['id']} — {title}",
-                body=summary[:600],
+                title=g_title,
+                body=g_body,
                 critical=True,
+                app_icon=resolve_gnome_icon(
+                    title=title, kind="approval", high_risk=effective_risk == "high"
+                ),
                 actions=[
                     (f"approve:{approval['id']}", "Approve"),
                     (f"deny:{approval['id']}", "Deny"),
@@ -921,6 +1009,10 @@ class PrincipalRoutingEngine:
         ui_surface: dict[str, Any] | None = None,
         caller_type: str | None = None,
         llm: str | None = None,
+        icon: str = "",
+        description: str = "",
+        fields: dict[str, str] | None = None,
+        footer: str = "",
     ) -> dict[str, Any]:
         """Route a structured `ask` request through optional controller delegation, PARKED, or poll/Signal."""
         clean_options = [o.strip() for o in (options or []) if o.strip()]
@@ -1067,7 +1159,8 @@ class PrincipalRoutingEngine:
         if target in ("desktop", "cc_both") and self._db is not None:
             ask_id = f"AK-{secrets.token_hex(4).upper()}"
             actions: list[tuple[str, str]] = []
-            if 2 <= len(clean_options) <= 3 and not allow_multiple and not free_text:
+            # GNOME Shell 51.1 caps action buttons at MAX_NOTIFICATION_BUTTONS = 3
+            if 2 <= len(clean_options) <= 2 and not allow_multiple and not free_text:
                 for idx, opt in enumerate(clean_options):
                     actions.append((f"pick:{ask_id}:{idx}", opt[:32]))
             actions.append((f"answer:{ask_id}", "Answer on Desktop"))
@@ -1084,10 +1177,17 @@ class PrincipalRoutingEngine:
             }
             if isinstance(meta.get("questions"), list):
                 dialog_spec["questions"] = meta["questions"]
-            desktop_nid = await self._desktop.send_notification(
+            g_title, g_body = format_for_gnome(
                 title=f"{ask_id} — {source}",
-                body=question[:600],
+                body=question,
+                source=source,
+                kind="ask",
+            )
+            desktop_nid = await self._desktop.send_notification(
+                title=g_title,
+                body=g_body,
                 critical=True,
+                app_icon=resolve_gnome_icon(title=question, kind="ask"),
                 actions=actions,
                 request_id=ask_id,
                 kind="ask",
@@ -1341,9 +1441,15 @@ class PrincipalRoutingEngine:
                 f"{total_deferred} deferred notification(s) · {total_parked} unparked request(s)"
             )
             if target in ("desktop", "cc_both"):
-                await self._desktop.send_notification(
+                g_title, g_body = format_for_gnome(
                     title="MyPAI — Items Waiting",
                     body=f"{total_deferred} notifications · {total_parked} parked requests",
+                    kind="notify",
+                    high_risk=False,
+                )
+                await self._desktop.send_notification(
+                    title=g_title,
+                    body=g_body,
                     critical=total_parked > 0,
                     actions=[("unpark:start", "Start Now"), ("unpark:later", "Later")],
                 )
@@ -1358,10 +1464,20 @@ class PrincipalRoutingEngine:
             if target in ("signal", "cc_both") or trigger == "signal:/unpark":
                 await self._approvals.deliver_to_channel(ap)
             if target in ("desktop", "cc_both"):
+                g_title, g_body = format_for_gnome(
+                    title=f"{ap['id']} — {ap_title}",
+                    body=ap_summary,
+                    source=ap_source,
+                    kind="approval",
+                    high_risk=ap_risk == "high",
+                )
                 nid = await self._desktop.send_notification(
-                    title=f"{'HIGH RISK: ' if ap_risk == 'high' else ''}{ap['id']} — {ap_title}",
-                    body=ap_summary[:600],
+                    title=g_title,
+                    body=g_body,
                     critical=True,
+                    app_icon=resolve_gnome_icon(
+                        title=ap_title, kind="approval", high_risk=ap_risk == "high"
+                    ),
                     actions=[
                         (f"approve:{ap['id']}", "Approve"),
                         (f"deny:{ap['id']}", "Deny"),
@@ -1387,7 +1503,7 @@ class PrincipalRoutingEngine:
             pl_meta: dict[str, Any] = raw_pl_meta if isinstance(raw_pl_meta, dict) else {}
             if target in ("desktop", "cc_both"):
                 actions: list[tuple[str, str]] = []
-                if 2 <= len(opts) <= 3 and not pl.get("allow_multiple"):
+                if 2 <= len(opts) <= 2 and not pl.get("allow_multiple"):
                     for idx, opt in enumerate(opts):
                         actions.append((f"pick:{pl['id']}:{idx}", str(opt)[:32]))
                 actions.append((f"answer:{pl['id']}", "Answer on Desktop"))
@@ -1404,10 +1520,19 @@ class PrincipalRoutingEngine:
                 }
                 if isinstance(pl_meta.get("questions"), list):
                     dialog_spec["questions"] = pl_meta["questions"]
-                nid = await self._desktop.send_notification(
+                g_title, g_body = format_for_gnome(
                     title=f"{pl['id']} — {pl.get('source', 'ask')}",
-                    body=str(pl["question"])[:600],
+                    body=str(pl["question"]),
+                    source=str(pl.get("source") or "ask"),
+                    kind="ask",
+                )
+                nid = await self._desktop.send_notification(
+                    title=g_title,
+                    body=g_body,
                     critical=True,
+                    app_icon=resolve_gnome_icon(
+                        title=ap_title, kind="approval", high_risk=ap_risk == "high"
+                    ),
                     actions=actions,
                     request_id=str(pl["id"]),
                     kind="ask",
@@ -1461,8 +1586,95 @@ class PrincipalRoutingEngine:
     async def _handle_presence_return(self, reason: str) -> None:
         await self.unpark_all(trigger=reason)
 
+    async def request_system_op(
+        self,
+        *,
+        action: Literal["restart", "upgrade"],
+        target: str | None = None,
+        source: str = "signal:/system",
+        caller_type: str | None = None,
+        llm: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        """Run host preflight on mypai-desktop-bridge and create a mandatory HIGH-RISK approval."""
+        status_code, preflight = await self._desktop.system_preflight(action, target)
+        if status_code >= 400 or not preflight.get("ok"):
+            return status_code if status_code >= 400 else 400, {
+                "ok": False,
+                "error": str(preflight.get("error") or "Host preflight failed"),
+                "preflight": preflight,
+            }
+
+        norm_target = str(preflight.get("target") or target or "mypai")
+        summary = str(preflight.get("summary") or f"System {action}: {norm_target}")
+        if not preflight.get("valid", True):
+            summary = f"⚠️ PREFLIGHT VALIDATION FAILED\n{summary}"
+
+        meta: dict[str, Any] = {
+            "system_op": {
+                "action": action,
+                "target": norm_target,
+                "preflight": preflight,
+            }
+        }
+        if caller_type:
+            meta["caller_type"] = caller_type
+        if llm:
+            meta["llm"] = llm
+
+        approval = await self.route_approval(
+            source=source,
+            title=f"System {action}: {norm_target}",
+            summary=summary,
+            risk="high",
+            mode="async",
+            ttl_seconds=self._cfg.approval_default_ttl_seconds,
+            metadata=meta,
+        )
+        return 202, {
+            "ok": True,
+            "action": action,
+            "target": norm_target,
+            "approval": approval,
+            "preflight": preflight,
+        }
+
     async def on_approval_resolved(self, approval: dict[str, Any]) -> None:
-        """Close any pinned desktop CRITICAL notification when resolved on Signal or API."""
+        """Close any pinned desktop CRITICAL notification and execute approved system_op."""
         nid = approval.get("desktop_notification_id")
         if isinstance(nid, int) and nid > 0:
             await self._desktop.close_notification(nid)
+
+        if str(approval.get("status") or "") != "approved":
+            return
+
+        raw_meta = approval.get("metadata")
+        meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
+        sys_op = meta.get("system_op")
+        if not isinstance(sys_op, dict):
+            return
+
+        action = str(sys_op.get("action") or "").strip().lower()
+        target = str(sys_op.get("target") or "").strip()
+        ap_id = str(approval.get("id") or "")
+
+        if action == "restart":
+            rc, res = await self._desktop.system_restart(target, approval_id=ap_id)
+        elif action == "upgrade":
+            rc, res = await self._desktop.system_upgrade(target, approval_id=ap_id)
+        else:
+            log.warning("Ignoring unknown system_op action %r on approval %s", action, ap_id)
+            return
+
+        await self._log_event(
+            "system_op_dispatched" if rc < 400 else "system_op_failed",
+            source=str(approval.get("source") or "system-ops"),
+            channel="desktop-bridge",
+            summary=f"[system:{action}:{target}] approval={ap_id} http={rc}",
+            payload={"action": action, "target": target, "approval_id": ap_id, "result": res},
+        )
+        if rc >= 400:
+            err = res.get("error") or f"HTTP {rc}"
+            await self._channel.send_message(
+                f"❌ **System {action} failed to dispatch** · `{target}` ({err})",
+                text_mode="styled",
+            )

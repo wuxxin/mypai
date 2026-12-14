@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # workflow-notify - Thin workflow wrapper over principal-notify with DAG source, Run field, and idempotency key.
-# Usage: workflow-notify [--step STEP_NAME] [--title TITLE] [--description TEXT] [principal-notify args...]
+# Usage: workflow-notify [--step STEP_NAME] [--title TITLE] [--description TEXT] [--voice TEXT] [principal-notify args...]
 
 step_name="notify"
 dag_name="${DAG_NAME:-dagu}"

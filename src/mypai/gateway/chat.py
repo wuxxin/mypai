@@ -856,6 +856,13 @@ class LifeOSChatController:
                     return None
 
                 if raw_text:
+                    # Explicit safety-net footer: if the assistant signals that it already
+                    # answered inline via a tool (e.g. principal_notify / voice note), suppress.
+                    stripped_lines = [
+                        ln.strip() for ln in raw_text.strip().splitlines() if ln.strip()
+                    ]
+                    if stripped_lines and stripped_lines[-1].upper() == "SILENT: ANSWERED INLINE":
+                        return None
                     return format_markdown_for_signal(raw_text)
                 return None
             finally:
