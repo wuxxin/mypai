@@ -1,13 +1,31 @@
-#!/usr/bin/env bash
-set -euo pipefail
+#!/usr/bin/env python3
+"""Launcher for workflow-mcp stdio MCP bridge to Dagu (:22080/mcp)."""
 
-# workflow-mcp - Stdio MCP bridge to Dagu's built-in /mcp endpoint (:22080)
+from __future__ import annotations
 
-if [[ "${AGY_EPHEMERAL:-0}" == "1" ]]; then
-    echo "workflow-mcp disabled inside AGY_EPHEMERAL=1 headless worker" >&2
-    exit 1
-fi
+import os
+import sys
+from pathlib import Path
 
-repo_src="${HOME}/agent-shared/code/mypai/src"
-export PYTHONPATH="${repo_src}${PYTHONPATH:+:${PYTHONPATH}}"
-exec /usr/bin/python3 -m mypai.mcp.workflow "$@"
+
+def _bootstrap_src() -> None:
+    try:
+        import mypai  # noqa: F401
+
+        return
+    except ImportError:
+        pass
+    xdg_data = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
+    for candidate in (xdg_data / "mypai" / "src", Path(__file__).resolve().parent.parent / "src"):
+        if candidate.is_dir() and str(candidate) not in sys.path:
+            sys.path.insert(0, str(candidate))
+
+
+if __name__ == "__main__":
+    if os.environ.get("AGY_EPHEMERAL") == "1":
+        print("workflow-mcp disabled inside AGY_EPHEMERAL=1 headless worker", file=sys.stderr)
+        sys.exit(1)
+    _bootstrap_src()
+    from mypai.mcp.workflow import main
+
+    main()

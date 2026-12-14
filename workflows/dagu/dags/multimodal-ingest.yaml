@@ -69,7 +69,7 @@ steps:
               "${consts.LOCAL_ROUTER}/v1/audio/speech"
         attach_args+=(--attachment "${audio_out}")
       fi
-      dagu-notify \
+      workflow-notify \
         --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
         --step deliver \
         --icon "📄" \

@@ -16,7 +16,11 @@ import httpx
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
-DEFAULT_GATEWAY_URL = "http://127.0.0.1:22085"
+from mypai.defaults import (
+    DEFAULT_APPROVAL_TTL_SECONDS,
+    DEFAULT_GATEWAY_URL,
+    DEFAULT_HTTP_TIMEOUT_SECONDS,
+)
 
 
 def _default_principal_source() -> str:
@@ -59,7 +63,7 @@ class PrincipalGatewayClient:
         json_body: dict[str, Any] | None = None,
         params: dict[str, str] | None = None,
         idempotency_key: str | None = None,
-        timeout: float = 30.0,
+        timeout: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
     ) -> dict[str, Any]:
         url = f"{self.base_url}{path}"
         async with httpx.AsyncClient(transport=self._transport, timeout=timeout) as client:
@@ -124,7 +128,7 @@ class PrincipalGatewayClient:
             "/v1/notify",
             json_body=payload,
             idempotency_key=idempotency_key,
-            timeout=30.0,
+            timeout=DEFAULT_HTTP_TIMEOUT_SECONDS,
         )
 
     async def ask_question(
@@ -136,12 +140,12 @@ class PrincipalGatewayClient:
         free_text: bool = False,
         default_option: str | None = None,
         mode: Literal["wait", "async"] = "wait",
-        ttl_seconds: int = 300,
+        ttl_seconds: int = DEFAULT_APPROVAL_TTL_SECONDS,
         idempotency_key: str | None = None,
         source: str | None = None,
     ) -> dict[str, Any]:
         opts = list(options or [])
-        timeout = float(ttl_seconds) + 15.0 if mode == "wait" else 30.0
+        timeout = float(ttl_seconds) + 15.0 if mode == "wait" else DEFAULT_HTTP_TIMEOUT_SECONDS
         return await self._request(
             "POST",
             "/v1/asks",
@@ -167,12 +171,12 @@ class PrincipalGatewayClient:
         summary: str,
         risk: Literal["normal", "high"] = "normal",
         mode: Literal["wait", "async"] = "wait",
-        ttl_seconds: int = 300,
+        ttl_seconds: int = DEFAULT_APPROVAL_TTL_SECONDS,
         callback_url: str | None = None,
         idempotency_key: str | None = None,
         source: str | None = None,
     ) -> dict[str, Any]:
-        timeout = float(ttl_seconds) + 15.0 if mode == "wait" else 30.0
+        timeout = float(ttl_seconds) + 15.0 if mode == "wait" else DEFAULT_HTTP_TIMEOUT_SECONDS
         return await self._request(
             "POST",
             "/v1/approvals",
@@ -218,7 +222,7 @@ class PrincipalGatewayClient:
             "/v1/conversations/start",
             json_body=payload,
             idempotency_key=idempotency_key,
-            timeout=30.0,
+            timeout=DEFAULT_HTTP_TIMEOUT_SECONDS,
         )
 
 
@@ -272,7 +276,7 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
         free_text: bool = False,
         default_option: str | None = None,
         mode: Literal["wait", "async"] = "wait",
-        ttl_seconds: int = 300,
+        ttl_seconds: int = DEFAULT_APPROVAL_TTL_SECONDS,
         idempotency_key: str | None = None,
         source: str | None = None,
     ) -> dict[str, Any]:
@@ -310,7 +314,7 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
         summary: str,
         risk: Literal["normal", "high"] = "normal",
         mode: Literal["wait", "async"] = "wait",
-        ttl_seconds: int = 300,
+        ttl_seconds: int = DEFAULT_APPROVAL_TTL_SECONDS,
         callback_url: str | None = None,
         idempotency_key: str | None = None,
         source: str | None = None,

@@ -8,11 +8,11 @@ import json
 import logging
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
 
+from mypai.defaults import DEFAULT_HTTP_TIMEOUT_SECONDS, default_prompts_dir
 from mypai.gateway.backends import ChatTurnInput
 from mypai.gateway.channels.base import ChannelAdapter
 from mypai.gateway.config import GatewayConfig, NamedSessionConfig
@@ -34,34 +34,23 @@ log = logging.getLogger(__name__)
 
 MAX_INLINE_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MiB cap for base64 RPC frames
 
-_REPO_PROMPTS_DIR = Path(__file__).resolve().parents[3] / "omp" / "agent" / "prompts"
 
-
-def _load_prompt_asset(filename: str, fallback: str) -> str:
-    """Load an external prompt file from ~/.omp/agent/prompts/ (or repo omp/agent/prompts/)."""
-    for candidate in (
-        Path.home() / ".omp" / "agent" / "prompts" / filename,
-        _REPO_PROMPTS_DIR / filename,
-    ):
-        try:
-            if candidate.is_file():
-                text = candidate.read_text(encoding="utf-8").strip()
-                if text:
-                    return text
-        except OSError:
-            continue
-    return fallback
-
-
-DEFAULT_SUMMARY_PROMPT_FALLBACK = (
-    "Internal maintenance (do NOT call `principal_notify`, `principal_ask_question`, or `principal_react`): "
-    'Respond ONLY with valid JSON {"summary": "- bullet ...", "topics": ["..."]} '
-    "(5 to 8 concise bullets capturing decisions, facts, tasks, and open threads)."
-)
+def _load_prompt_asset(filename: str) -> str:
+    """Load a canonical prompt file from ~/.omp/agent/prompts/ (fail closed if missing or empty)."""
+    path = default_prompts_dir() / filename
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"Canonical prompt asset not found: {path} "
+            "(deploy via `sandbox-ctl install mypai --new-config-from .` or set MYPAI_PROMPTS_DIR)"
+        )
+    text = path.read_text(encoding="utf-8").strip()
+    if not text:
+        raise ValueError(f"Canonical prompt asset is empty: {path}")
+    return text
 
 
 def _summary_prompt() -> str:
-    return _load_prompt_asset("session-summary.md", DEFAULT_SUMMARY_PROMPT_FALLBACK)
+    return _load_prompt_asset("session-summary.md")
 
 
 def _parse_summary_json(raw: str) -> tuple[str, list[str]]:
@@ -159,12 +148,17 @@ class LifeOSChatController:
         self._db = db
         self._channel = channel
         self._owns_client = http_client is None
-        self._client = http_client or httpx.AsyncClient(timeout=30.0)
+        self._client = http_client or httpx.AsyncClient(timeout=DEFAULT_HTTP_TIMEOUT_SECONDS)
         self._lock = asyncio.Lock()
 
+        default_preamble = (
+            _load_prompt_asset("principal-chat.md")
+            if session_config.preamble is None and session_config.preamble_file is None
+            else ""
+        )
         self._rpc = OmpRpcProcess(
             session_config,
-            default_preamble=_load_prompt_asset("principal-chat.md", ""),
+            default_preamble=default_preamble,
             cmd_override=lifeos_cmd_override,
             on_frame=self._handle_rpc_frame,
             on_unexpected_exit=self._on_unexpected_exit,
@@ -1102,16 +1096,12 @@ class LifeOSChatController:
                     "messages": [
                         {
                             "role": "system",
-                            "content": (
-                                "Distill this Signal conversation transcript into 5-8 concise "
-                                "bullets and topic tags. Respond ONLY with JSON: "
-                                '{"summary": "- ...", "topics": ["..."]}.'
-                            ),
+                            "content": _summary_prompt(),
                         },
                         {"role": "user", "content": transcript[:12000]},
                     ],
                 },
-                timeout=30.0,
+                timeout=DEFAULT_HTTP_TIMEOUT_SECONDS,
             )
             resp.raise_for_status()
             payload = resp.json()

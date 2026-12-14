@@ -39,8 +39,8 @@ flowchart TD
 | `mypai-signal-cli` | `signal-cli` daemon | yes (`signal` sandbox) | — | Signal protocol; `:20887` TCP, `:20888` SSE / JSON-RPC |
 | `mypai-signal-rest-api` | `signal-cli-rest-api` v0.102 | yes | `AUTH_TOKEN` | `:20889` REST; unauthenticated requests are rejected (`401`) |
 | `syncthing` | Syncthing | yes (`syncthing` sandbox, [`syncthing.yml`](../syncthing.yml)) | — | Keeps the exact unit name `syncthing.service` for the GNOME applet; `~/device/inbox` is watched by the gateway |
-| `mypai-desktop-bridge` | host helper | no | none (no keyring access) | GNOME presence/AFK, `Urgency.CRITICAL` actions, GTK4/Libadwaita dialogs, `GET /v1/mypai` and `GET /v1/proc` inspector |
-| `mypai-dbus-secrets-proxy` | host helper (`xdg-dbus-proxy`) | no | none | Filtered `org.freedesktop.Secret.*` only |
+| `mypai-desktop-bridge` | `~/.local/bin/mypai-desktop-bridge` (host helper) | no | none (no keyring access) | GNOME presence/AFK, `Urgency.CRITICAL` actions, GTK4/Libadwaita dialogs, `GET /v1/mypai` and `GET /v1/proc` inspector |
+| `mypai-dbus-secrets-proxy` | `~/.local/bin/mypai-dbus-secrets-proxy` (host helper, `xdg-dbus-proxy`) | no | none | Filtered `org.freedesktop.Secret.*` only |
 | PostgreSQL 18 | system service | no | — | `mypai_gateway` DB (`pgvector`, `pgroonga`) |
 
 All services use `restart: always`, `restart_sec: 5`, `timeout_stop_sec: 30`.
@@ -52,16 +52,18 @@ All services use `restart: always`, `restart_sec: 5`, `timeout_stop_sec: 30`.
 | `$XDG_RUNTIME_DIR/mypai/desktop-bridge/desktop-bridge.sock` | `mypai-desktop-bridge` | `mypai-gateway` |
 | `$XDG_RUNTIME_DIR/mypai/dbus-secrets/dbus-secrets.sock` | `mypai-dbus-secrets-proxy` | `mypai-dagu`, `profiles.headless-agy` |
 
-`expose_sockets` mounts the parent directory (`RuntimeDirectory=...`) rather than the socket file to avoid bind-mount restart races. Dagu's `env_passthrough` carries `DBUS_SESSION_BUS_ADDRESS` and `XDG_RUNTIME_DIR` so `ephemeral-agy` steps reach the proxy.
+`expose_sockets` mounts the parent directory (`RuntimeDirectory=...`) rather than the socket file to avoid bind-mount restart races. Dagu's `env_passthrough` carries `DBUS_SESSION_BUS_ADDRESS` and `XDG_RUNTIME_DIR` so `agy-call --workflow` / `agy-call --ephemeral` steps reach the proxy.
 
 ## Profiles and Wrappers
 
 | Profile / wrapper | Purpose |
 | :--- | :--- |
 | `antigravity-gui` | GUI sandbox: Wayland, X11, audio, hardware, `ipc_share`, `dbus` |
-| `headless-agy` | Headless `agy` with the filtered secrets D-Bus socket only |
-| `omp`, `agy`, `antigravity`, `lifeos`, `ephemeral-{omp,lifeos,agy}` | Wrapper binaries in `~/.local/bin` running inside the `mypai` sandbox |
-| `dagu-{omp,lifeos,agy,approval,notify}` | Dagu step helpers (see [Host Topology](host-topology.md)) |
+| `headless-agy` | Headless `agy` (`agy-call`) with the filtered secrets D-Bus socket only |
+| `local-lifeos` | Local LifeOS profile selected by `omp-call --local --lifeos` / `lifeos` |
+| `omp-call`, `agy-call` | Unified sandbox-aware CLIs (`omp-call --local\|--cloud [--lifeos] [--ephemeral] [--silent] [--workflow] [--rpc\|--rpc-ui]`, `agy-call [--ephemeral] [--silent] [--workflow]`) auto-exporting `MYPAI_CALLER_{SOURCE,TYPE,LLM}` |
+| `omp`, `agy`, `lifeos`, `antigravity` | Thin outer wrappers (`omp`, `agy`, `lifeos`) and GUI `sandbox-ctl` wrapper (`antigravity`) in `~/.local/bin/` (self-contained runtime in `~/.local/share/mypai/src`) |
+| `workflow-approval`, `workflow-notify` | Dagu workflow helpers wrapping `principal-{approval,notify}` with `dagu://` callback, idempotency keys, and `MYPAI_CALLER_{SOURCE,TYPE}` (see [Host Topology](host-topology.md)) |
 
 ## Secrets
 
@@ -81,7 +83,7 @@ Control Plane UI: `http://127.0.0.1:22085/ui` (unit tree, `mypai.slice` process 
 
 ## Scheduled Dagu DAGs
 
-`lifeos-vigil-tick` (`*/5`), `lifeos-cost-aggregation` (`*/15`), `lifeos-memory-consolidation` (`03:00`), `lifeos-state-log-pruning` (`03:30`), `lifeos-proposal-gc` (`03:45`), `daily-digest` (`08:00`), plus on-demand `hybrid-coding` and `multimodal-ingest`. All DAGs declare `queue: local`; cloud steps are `ephemeral-agy` calls inside them. Details in [Host Topology](host-topology.md).
+`lifeos-vigil-tick` (`*/5`), `lifeos-cost-aggregation` (`*/15`), `lifeos-memory-consolidation` (`03:00`), `lifeos-state-log-pruning` (`03:30`), `lifeos-proposal-gc` (`03:45`), `daily-digest` (`08:00`), plus on-demand `hybrid-coding` and `multimodal-ingest`. All DAGs declare `queue: local`; cloud steps are `agy-call --workflow` calls inside them. Details in [Host Topology](host-topology.md).
 
 ## Suspend / Resume Resilience
 

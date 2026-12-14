@@ -40,6 +40,17 @@ docs = [
     "mkdocs-redirects",
 ]
 
+[project.scripts]
+omp-call = "mypai.cli.omp_call:main"
+agy-call = "mypai.cli.agy_call:main"
+local-tools-mcp = "mypai.mcp.local_tools:main"
+peers-mcp = "mypai.mcp.peers:main"
+principal-mcp = "mypai.mcp.principal:main"
+workflow-mcp = "mypai.mcp.workflow:main"
+mypai-principal-gateway = "mypai.gateway.app:main"
+mypai-desktop-bridge = "mypai.desktop.bridge:main"
+lifeos-state-prune = "mypai.maintenance.prune:main"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 include = ["mypai*"]

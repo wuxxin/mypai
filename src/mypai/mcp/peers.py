@@ -9,7 +9,7 @@ Native protocol hub over Arch system Python:
 - Spawned persistent agy workers: `agy acp` (JSON-RPC 2.0 Agent Client Protocol).
 - Gateway named sessions (`session:<name>`): graceful start/stop/abort/send via
   authenticated `:22085/v1/sessions/{name}/...`.
-- Single-shot runs: `ephemeral-omp -p --mode=json` and `ephemeral-agy --output-format stream-json`.
+- Single-shot runs: `omp-call --local --ephemeral -p --mode=json` and `agy-call --ephemeral --output-format stream-json`.
 
 Safety & Privacy:
 - Roles (`--role=limited|normal|coordinator|admin`, env `PEERS_ROLE`):
@@ -51,6 +51,14 @@ import httpx
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
+from mypai.defaults import (
+    DEFAULT_DAGU_BASE_URL,
+    DEFAULT_PULSE_BASE_URL,
+    default_omp_daemon_dir,
+)
+from mypai.defaults import (
+    DEFAULT_GATEWAY_URL as DEFAULT_GATEWAY_BASE_URL,
+)
 from mypai.rpc.process import (
     RPC_STREAM_LIMIT_BYTES,
     OmpRpcTransport,
@@ -62,18 +70,15 @@ Scope = Literal["local", "sanitized"]
 Role = Literal["limited", "normal", "coordinator", "admin"]
 VALID_ROLES: tuple[Role, ...] = ("limited", "normal", "coordinator", "admin")
 
-DEFAULT_PULSE_BASE_URL = "http://127.0.0.1:31337"
-DEFAULT_DAGU_BASE_URL = "http://127.0.0.1:22080"
-DEFAULT_GATEWAY_BASE_URL = "http://127.0.0.1:22085"
-DEFAULT_OMP_DAEMON_DIR = "~/.omp/run/daemon"
+DEFAULT_OMP_DAEMON_DIR = str(default_omp_daemon_dir())
 TRUTHY_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 PEER_ADDR_RE = re.compile(r"^(?:pid:)?(\d+)(?:/([A-Za-z0-9_.-]+))?$")
 SESSION_ADDR_RE = re.compile(r"^session:([A-Za-z0-9_.-]+)$")
 DAGU_ADDR_RE = re.compile(r"^dagu:([^/]+)/([^/]+)(?:/(.+))?$")
 _LLM_STEP_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("lifeos", re.compile(r"\b(?:ephemeral-lifeos|lifeos)\b")),
-    ("omp", re.compile(r"\b(?:ephemeral-omp|omp)\b")),
-    ("agy", re.compile(r"\b(?:ephemeral-agy|agy)\b")),
+    ("lifeos", re.compile(r"\b(?:omp-call\b[^\n]*--lifeos|lifeos)\b")),
+    ("omp", re.compile(r"\b(?:omp-call|omp)\b")),
+    ("agy", re.compile(r"\b(?:agy-call|agy)\b")),
     ("llm", re.compile(r"/v1/chat/completions|local-router")),
 )
 
@@ -612,12 +617,14 @@ class ManagedPeerManager:
             raise ToolError("lifeos executable not found on PATH")
         return path
 
-    def _resolve_ephemeral_omp(self) -> str:
-        """Return executable for Tier B one-shot omp runs (canonical ephemeral-omp wrapper)."""
-        path = self._omp_bin or shutil.which("ephemeral-omp")
+    def _resolve_ephemeral_omp_cmd(self) -> list[str]:
+        """Return command prefix for one-shot omp runs (`omp-call --local --ephemeral`)."""
+        if self._omp_bin:
+            return [self._omp_bin]
+        path = shutil.which("omp-call")
         if not path:
-            raise ToolError("ephemeral-omp executable not found on PATH")
-        return path
+            raise ToolError("omp-call executable not found on PATH")
+        return [path, "--local", "--ephemeral"]
 
     def _resolve_agy(self) -> str:
         path = self._agy_bin or shutil.which("agy") or os.environ.get("PI_AGY_PATH", "/usr/bin/agy")
@@ -625,12 +632,14 @@ class ManagedPeerManager:
             raise ToolError(f"agy executable not found: {path}")
         return path
 
-    def _resolve_ephemeral_agy(self) -> str:
-        """Return executable for Tier B one-shot agy runs (canonical ephemeral-agy wrapper)."""
-        path = self._agy_bin or shutil.which("ephemeral-agy")
+    def _resolve_ephemeral_agy_cmd(self) -> list[str]:
+        """Return command prefix for one-shot agy runs (`agy-call --ephemeral`)."""
+        if self._agy_bin:
+            return [self._agy_bin]
+        path = shutil.which("agy-call")
         if not path:
-            raise ToolError("ephemeral-agy executable not found on PATH")
-        return path
+            raise ToolError("agy-call executable not found on PATH")
+        return [path, "--ephemeral"]
 
     async def spawn(
         self,
@@ -1921,9 +1930,9 @@ def create_server(
     @server.tool(
         name="run_once",
         description=(
-            "Run a clean single-shot structured JSON task on `omp` (`ephemeral-omp -p --mode=json`) "
-            "or `agy` (`ephemeral-agy --output-format stream-json`).\n"
-            'Example: {"harness": "omp", "cwd": "/home/wuxxin/agent-shared/code/mypai", "prompt": "Summarize git log -n 5"}'
+            "Run a clean single-shot structured JSON task on `omp` (`omp-call --local --ephemeral -p --mode=json`) "
+            "or `agy` (`agy-call --ephemeral --output-format stream-json`).\n"
+            'Example: {"harness": "omp", "cwd": "/path/to/repo", "prompt": "Summarize git log -n 5"}'
         ),
     )
     async def run_once(
@@ -1943,7 +1952,7 @@ def create_server(
 
         if harness == "omp":
             cmd = [
-                manager._resolve_ephemeral_omp(),
+                *manager._resolve_ephemeral_omp_cmd(),
                 "-p",
                 "--mode=json",
                 f"--session-id={sid}",
@@ -1985,7 +1994,7 @@ def create_server(
                 **parsed,
             }
 
-        cmd = [manager._resolve_ephemeral_agy(), "--output-format", "stream-json"]
+        cmd = [*manager._resolve_ephemeral_agy_cmd(), "--output-format", "stream-json"]
         if model.strip():
             cmd += ["--model", model.strip()]
         cmd += ["-p", prompt]

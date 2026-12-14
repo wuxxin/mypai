@@ -7,16 +7,22 @@ import os
 import sys
 from pathlib import Path
 
-_REPO_SRC = Path(__file__).resolve().parent.parent / "src"
-_FALLBACK_SRC = Path(
-    os.environ.get("LAUNCHER_INSTALL_SOURCE", str(Path.home() / "agent-shared" / "code" / "mypai"))
-) / "src"
 
-for _candidate in (_REPO_SRC, _FALLBACK_SRC):
-    if _candidate.is_dir() and str(_candidate) not in sys.path:
-        sys.path.insert(0, str(_candidate))
+def _bootstrap_src() -> None:
+    try:
+        import mypai  # noqa: F401
 
-from mypai.gateway.app import main
+        return
+    except ImportError:
+        pass
+    xdg_data = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
+    for candidate in (xdg_data / "mypai" / "src", Path(__file__).resolve().parent.parent / "src"):
+        if candidate.is_dir() and str(candidate) not in sys.path:
+            sys.path.insert(0, str(candidate))
+
 
 if __name__ == "__main__":
-    main()
+    _bootstrap_src()
+    from mypai.gateway.app import main
+
+    raise SystemExit(main())

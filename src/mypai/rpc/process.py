@@ -628,6 +628,9 @@ class OmpRpcProcess:
             env.pop("MYPAI_SESSION_APPROVER", None)
         env["LIFEOS_CWD"] = str(self.spec.cwd)
         env["LIFEOS_NOTIFICATION_CHANNEL"] = "headless"
+        env["MYPAI_CALLER_SOURCE"] = f"{os.getpid()}/omp"
+        env["MYPAI_CALLER_TYPE"] = "headless-harness"
+        env["MYPAI_CALLER_LLM"] = "local"
 
         cwd = str(self.spec.cwd) if self.spec.cwd.is_dir() else None
         log.info("Waking %s session=%s via %s", self.spec.name, sid, cmd[0])

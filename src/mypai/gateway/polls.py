@@ -8,6 +8,7 @@ import secrets
 from datetime import datetime
 from typing import Any, Literal
 
+from mypai.defaults import DEFAULT_PARKED_FLOOR_SECONDS
 from mypai.gateway.channels.base import ChannelAdapter
 from mypai.gateway.config import GatewayConfig
 from mypai.gateway.db import GatewayDatabase
@@ -192,7 +193,7 @@ class PollService:
                 UPDATE principal_polls
                 SET status = 'parked',
                     ttl_remaining_seconds = GREATEST(
-                        30.0,
+                        $2,
                         EXTRACT(EPOCH FROM (expires_at - now()))
                     ),
                     parked_at = now(),
@@ -202,6 +203,7 @@ class PollService:
                 RETURNING *
                 """,
                 request_id,
+                float(DEFAULT_PARKED_FLOOR_SECONDS),
             )
         else:
             rows = await self._db.pool.fetch(
@@ -209,7 +211,7 @@ class PollService:
                 UPDATE principal_polls
                 SET status = 'parked',
                     ttl_remaining_seconds = GREATEST(
-                        30.0,
+                        $1,
                         EXTRACT(EPOCH FROM (expires_at - now()))
                     ),
                     parked_at = now(),
@@ -217,7 +219,8 @@ class PollService:
                     routing_target = 'parked'
                 WHERE status = 'pending' AND expires_at > now()
                 RETURNING *
-                """
+                """,
+                float(DEFAULT_PARKED_FLOOR_SECONDS),
             )
         return [_row_to_dict(r) for r in rows]
 
@@ -229,7 +232,7 @@ class PollService:
             UPDATE principal_polls
             SET status = 'pending',
                 expires_at = now() + make_interval(
-                    secs => GREATEST(30.0, COALESCE(ttl_remaining_seconds, $1))
+                    secs => GREATEST($3, COALESCE(ttl_remaining_seconds, $1))
                 ),
                 parked_at = NULL,
                 routing_target = $2
@@ -238,6 +241,7 @@ class PollService:
             """,
             default_ttl,
             target,
+            float(DEFAULT_PARKED_FLOOR_SECONDS),
         )
         return [_row_to_dict(r) for r in rows]
 

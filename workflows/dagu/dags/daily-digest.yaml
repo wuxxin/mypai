@@ -1,13 +1,13 @@
-description: "Scheduled LifeOS daily digest via dagu-lifeos + proactive Principal Gateway conversation seed"
+description: "Scheduled LifeOS daily digest via omp-call --local --lifeos --workflow + proactive Principal Gateway conversation seed"
 schedule: "0 8 * * *"
 queue: local
 
 steps:
   - name: synthesize_digest
-    description: "Run silent ephemeral-lifeos synthesis on local Strata (queue: local)"
+    description: "Run silent ephemeral LifeOS synthesis on local Strata (queue: local)"
     run: |
       set -euo pipefail
-      dagu-lifeos --fallback "Daily digest ready." \
+      omp-call --local --lifeos --workflow --fallback "Daily digest ready." \
         "Synthesize a concise morning digest from USER/ and recent MEMORY/ (priorities, open threads, reminders). Keep it under 1200 characters and end with one clear question or next step."
     output: DIGEST
 

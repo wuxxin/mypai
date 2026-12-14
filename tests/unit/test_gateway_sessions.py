@@ -106,11 +106,21 @@ def test_parse_idle_duration() -> None:
         parse_idle_duration(True)
 
 
-def test_load_named_sessions_from_repo_gateway_yml(tmp_path: Path) -> None:
-    # Explicit no-magic behavior: None -> [], missing file -> FileNotFoundError
-    assert load_named_sessions(None) == []
+def test_load_named_sessions_from_repo_gateway_yml(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Fail-closed behavior: missing config file -> FileNotFoundError, empty file -> ValueError
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "empty_xdg"))
+    monkeypatch.delenv("MYPAI_GATEWAY_CONFIG_FILE", raising=False)
+    with pytest.raises(FileNotFoundError):
+        load_named_sessions(None)
     with pytest.raises(FileNotFoundError):
         load_named_sessions(tmp_path / "nonexistent.yml")
+
+    empty = tmp_path / "empty.yml"
+    empty.write_text("", encoding="utf-8")
+    with pytest.raises(ValueError, match="empty"):
+        load_gateway_file(empty)
 
     # Legacy embedded gateway: block in mypai.yml must fail clearly (no silent fallback)
     legacy = tmp_path / "legacy.yml"

@@ -28,18 +28,15 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
+from mypai.defaults import (
+    DEFAULT_DESKTOP_IDLE_AFK_SECONDS,
+    DEFAULT_DESKTOP_POLL_SECONDS,
+    DEFAULT_GATEWAY_URL,
+    default_desktop_bridge_socket,
+)
 from mypai.desktop.inspector import collect_mypai_procs, collect_mypai_units
 
 log = logging.getLogger("mypai.desktop.bridge")
-
-DEFAULT_GATEWAY_URL = "http://127.0.0.1:22085"
-DEFAULT_POLL_INTERVAL_S = 5.0
-DEFAULT_AFK_THRESHOLD_MS = 300_000
-
-
-def default_socket_path() -> Path:
-    runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
-    return Path(runtime) / "mypai" / "desktop-bridge" / "desktop-bridge.sock"
 
 
 @dataclass
@@ -277,8 +274,8 @@ class DesktopBridgeService:
         *,
         gateway_url: str = DEFAULT_GATEWAY_URL,
         gateway_token: str = "",
-        afk_threshold_ms: int = DEFAULT_AFK_THRESHOLD_MS,
-        poll_interval_s: float = DEFAULT_POLL_INTERVAL_S,
+        afk_threshold_ms: int = DEFAULT_DESKTOP_IDLE_AFK_SECONDS * 1000,
+        poll_interval_s: float = DEFAULT_DESKTOP_POLL_SECONDS,
         dbus_backend: DesktopDbusBackend | None = None,
         dialog_launcher: Callable[[dict[str, Any]], Awaitable[dict[str, Any] | None]] | None = None,
         http_client: httpx.AsyncClient | None = None,
@@ -729,12 +726,12 @@ def create_bridge_app(service: DesktopBridgeService) -> Starlette:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="MyPAI GNOME Desktop Bridge")
-    parser.add_argument("--socket", default=str(default_socket_path()))
+    parser.add_argument("--socket", default=str(default_desktop_bridge_socket()))
     parser.add_argument(
         "--gateway-url", default=os.environ.get("PRINCIPAL_GATEWAY_URL", DEFAULT_GATEWAY_URL)
     )
-    parser.add_argument("--afk-seconds", type=int, default=300)
-    parser.add_argument("--poll-seconds", type=float, default=DEFAULT_POLL_INTERVAL_S)
+    parser.add_argument("--afk-seconds", type=int, default=DEFAULT_DESKTOP_IDLE_AFK_SECONDS)
+    parser.add_argument("--poll-seconds", type=float, default=DEFAULT_DESKTOP_POLL_SECONDS)
     parser.add_argument("--log-level", default="INFO")
     args = parser.parse_args(argv)
 

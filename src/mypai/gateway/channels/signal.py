@@ -16,13 +16,16 @@ from typing import Any
 import httpx
 from httpx_sse import aconnect_sse
 
+from mypai.defaults import (
+    DEFAULT_HTTP_TIMEOUT_SECONDS,
+    DEFAULT_OUTBOUND_CHUNK_CHARS,
+    DEFAULT_RETRY_BACKOFFS,
+)
 from mypai.gateway.channels.base import InboundAttachment, InboundEvent, OutboundResult
 from mypai.gateway.config import GatewayConfig
 from mypai.gateway.db import GatewayDatabase
 
 log = logging.getLogger(__name__)
-
-RETRY_BACKOFFS = (1.0, 3.0, 9.0)
 
 
 def sanitize_signal_text(text: str) -> str:
@@ -34,7 +37,7 @@ def sanitize_signal_text(text: str) -> str:
     return text
 
 
-def chunk_message(text: str, max_chars: int = 3500) -> list[str]:
+def chunk_message(text: str, max_chars: int = DEFAULT_OUTBOUND_CHUNK_CHARS) -> list[str]:
     """Split text > max_chars on paragraph or code-fence boundaries with [i/n] prefix."""
     if len(text) <= max_chars:
         return [text]
@@ -240,7 +243,7 @@ class SignalChannel:
         self._db = db
         self._on_event = on_event
         self._owns_client = http_client is None
-        self._client = http_client or httpx.AsyncClient(timeout=30.0)
+        self._client = http_client or httpx.AsyncClient(timeout=DEFAULT_HTTP_TIMEOUT_SECONDS)
         self._queue: asyncio.Queue[_OutboundItem] = asyncio.Queue()
         self._own_sent_timestamps: set[int] = set()
         self._stop_event = asyncio.Event()
@@ -587,7 +590,7 @@ class SignalChannel:
     async def _post_with_retry(self, payload: dict[str, Any]) -> int | None:
         url = f"{self._cfg.signal_rest_url.rstrip('/')}/v2/send"
         last_exc: Exception | None = None
-        for attempt, delay in enumerate((0.0, *RETRY_BACKOFFS)):
+        for attempt, delay in enumerate((0.0, *DEFAULT_RETRY_BACKOFFS)):
             if delay > 0:
                 await asyncio.sleep(delay)
             try:

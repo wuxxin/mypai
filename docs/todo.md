@@ -1,101 +1,103 @@
 # TODO & Research Backlog
 
-## Phase 5 Status (Complete — Milestones 1–5)
+Completed Phases 0–5 (including post-Phase-5 polish) are archived in [History](history.md).
 
-- **Implemented in M1–M4:**
+## Phase 6 Roadmap — Hardening, Unification & Local-Inference Migration
 
-  - Unified MCP binary/key naming (`local-tools-mcp`, `peers-mcp`, `principal-mcp`, `workflow-mcp`), 4-tier `PEERS_ROLE`, arbitrary-CWD `bin/lifeos`, shared `src/mypai/rpc/` engine, and LifeOS `v8.761.0` SHA-256 recanonicalization (`tools/lifeos-{diff,overlay}.ts`).
-  - `config/gateway.yml`, generic named sessions (`principal-chat`, `peer-controller`), Track 2 unified routing (`PrincipalPresenceState`, `HIGH-RISK` CC, 30s fail-safe `approver:` delegation, `PARKED` paused-TTL queue, deferred digest), read-only Control Plane Web UI (`:22085/ui`), `PrincipalIoExtension.ts` split, and 5 scheduled LifeOS Dagu DAGs.
-  - `sandbox-ctl` schema v2, 3-layer systemd `--user` split (`mypai.yml`, `signal.yml`, `syncthing.yml` + `mypai.timer` `60s`), `mypai-desktop-bridge`, `mypai-dbus-secrets-proxy`, and `signal-cli-rest-api` v0.102 (`AUTH_TOKEN` enforced).
+### Locked-In Architecture Decisions
 
-- **Implemented in M5 (Sign-Off Complete — see [History](history.md)):**
+#### Security Boundaries & Local-vs-Cloud Matrix
 
-  - Syncthing `python-watchfiles` drop-folder watcher (`src/mypai/gateway/channels/syncthing.py`, `~/device/inbox`, startup `mtime_ns` watermark, 4s debounce, >5-file resync-storm cap).
-  - Signal `Last-Event-ID` SSE resume + clean-EOF backoff, `poll_cleanup: remote_delete`, multi-select `👍`/`👎` finalization, split outcome UX, v0.102 `/v1/accounts` object auto-discovery, opt-in `presence.mobile_burst_dnd`, and thin host `bin/signal-ctl` wrapper.
-  - `omp` `formDialog` (`extension_ui_request` `method="form"`) RPC bridge (`src/mypai/gateway/form_bridge.py` + `LifeOSChatController`).
-  - Live Trace Gate #2, 6-part Live E2E Battery, and Cumulative Phases 0–5 Regression Gate verified green.
+Every boundary is explicitly classified as **Real** (kernel/auth enforced), **Convention** (policy/prompt), or **Irrelevant** (accepted low risk):
 
-### Post-Phase-5 Polish (Implemented)
+| Boundary | Kind | Enforcement Mechanism (Phase 6) |
+| :--- | :---: | :--- |
+| Host files outside `~/agent-shared`, `/data/download`, `~/public` | **Real** | `sandbox-ctl` bwrap/systemd mounts |
+| Private LifeOS files (`~/agent-private/lifeos`) vs. interactive cloud (`antigravity`, `agy-call`, `omp-call --cloud`/DeepSeek) & plain `omp` | **Real** | Removed from `general.mounts`; mounted **only** in `profiles.local-lifeos` (`omp-call --local --lifeos`), `mypai-gateway`, `mypai-pulse`, and `mypai-dagu-local` |
+| Private LifeOS files vs. Dagu cloud steps | **Real** | `mypai-dagu` (`dagu start-all` + coordinator `127.0.0.1:50055`) has **no** `lifeos` mount; `mypai-dagu-local` (`dagu worker --worker.labels=lane=local,lifeos=true`, conc=1) mounts `lifeos` and has **no** `dbus-secrets-proxy` |
+| Write-secret & KeePassXC exfiltration | **Real** | KeePassXC never mounted in sandbox; Signal secrets gateway-only; `GH_TOKEN`/`HF_TOKEN` in `general.secrets` are strictly **read-only** tokens (write tokens stay outside `mypai.yml`) |
+| Loopback service tokens (`PRINCIPAL_GATEWAY_TOKEN`, `DAGU_AUTH_BASIC_PASSWORD`) in interactive agent env | **Irrelevant** | `127.0.0.1`-only tokens; useless off-host, required by MCP subprocesses |
+| Cloud agents editing DAG YAML (`workflow-mcp:dagu_change`) | **Convention** | Full `workflow-mcp` kept for supervised interactive `antigravity` GUI; unattended cloud workers use `--only-mcp=local-tools` (no `workflow-mcp`) |
+| Cloud ↔ local `lifeos` collaboration via `peers-mcp` | **Convention** | Cloud cannot read private files directly; collaborates by messaging live local `lifeos` peers, which return sanitized answers |
+| Host-side `/system upgrade` & `/system restart` | **Real** | `desktop-bridge.sock` mounted only in `mypai-gateway`; bridge opt-in flag (`--enable-system-ops`, default OFF); mandatory host preflight + `HIGH-RISK` (`cc_both` Desktop + Signal) approval |
 
-- [x] **Gateway-centric naming & terminology:** Renamed `bin/principal-poll` → `bin/principal-ask` and `principal_ask_poll` → `principal_ask_question`, and updated descriptions/help/prompts across `principal-{notify,approval,ask}`, `principal-mcp`, and `gateway/` to describe `mypai-principal-gateway` (`:22085`) routing across GNOME Desktop and Signal.
-- [x] **Desktop Bridge systemd/process inspection (`GET /v1/mypai`, `GET /v1/proc`):** Added `src/mypai/desktop/inspector.py` on `mypai-desktop-bridge` (`mypai.target` units/timers/slices and `mypai.slice` cgroup process tree), proxied via `:22085/v1/mypai` and `:22085/v1/proc`.
-- [x] **Upgraded `🏠 MyPAI Control Plane (:22085)` Web UI (`/ui`):** Added `mypai.target` services/timers and `mypai.slice` process tree panels, Light / Dark / System theme toggle (defaulting to System `prefers-color-scheme`), friendly status ribbon pills, and improved card formatting.
-- [x] **Externalized prompts, direct-final-reply contract & curated skills:** Removed hardcoded `SIGNAL_CHAT_PREAMBLE` and `SUMMARY_PROMPT` in favor of `omp/agent/prompts/{principal-chat,session-summary}.md`; inverted `principal-chat` to emit its normal reply as direct final assistant text (placed last after any LifeOS assistant/Noben `🔵` line, reserving `principal_notify` for structured cards/spoilers/attachments/out-of-band notices); scoped typing indicators to `turn.channel == "signal"`; enabled curated on-demand skills (`skills.enabled: true`, `enableSkillCommands: false`, `includeSkills: [...]`) in `omp/agent/principal-chat.yml` while keeping `peer-controller.yml` skills-off; retired unused `bin/sandboxed-omp`.
-- [x] **Dagu workflow helpers (`bin/dagu-*`):** Added `bin/dagu-omp`, `bin/dagu-lifeos`, `bin/dagu-agy`, `bin/dagu-approval`, and `bin/dagu-notify` and migrated `hybrid-coding.yaml`, `daily-digest.yaml`, and `multimodal-ingest.yaml` off inline `jq` / callback boilerplate.
-- [x] **`sandbox-ctl` unit-suffix forwarding & env-file caching:** Forwarded explicit `.{target,service,timer,slice,socket}` suffixes in `sandbox-ctl {start,stop,restart,status,enable,disable}` directly to `systemctl --user`, and added `secret-export --all` + valid RAM-env reuse (`--refresh` to force) + per-run `SecretResolver` caching.
-- [x] **Native Python `PyNaCl` KeePassXC Browser Protocol client (`sandbox-ctl`):** Replaced `git-credential-keepassxc` completely with a native `nacl.public` UNIX-socket client (`KeePassXCClient` + `0600` `~/.config/sandbox-ctl/keepassxc-association.json`, single persistent socket reuse, `triggerUnlock`, `set-login`, `get-totp`, and offline mock-server tests).
-- [x] **Desktop `Later` label + Signal read receipts & 5s delayed typing:** Renamed Desktop dialog `Defer` button to `Later`, added silent Signal read receipts (`POST /v1/receipts/{account}`) on inbound messages, and delayed Signal typing indicator start by `5s` (`chat_typing_delay_seconds`).
-- [x] **Strata pre-sleep KV flush + full VRAM/RAM unload (`submodules/agents-shared`):** Updated `scripts/strata-launcher.py` (`SIGUSR1` runs `CLEAR_CACHE` to SSD `conv-spill` then `svc.unload_waiting(5.0)` on a daemon thread, releasing ~23.8 GiB RX 7900 XTX VRAM + ~74 GiB pinned host RAM while keeping `:20080` up for transparent reload) and `/usr/lib/systemd/system-sleep/local-chat-strata.sh` (moved barrier from `/tmp/strata-reclaimed` to `/run/user/<uid>/strata-reclaimed`, raised wait to `30s`), fixing S3 `amdgpu`/`ttm_pool_alloc` suspend deadlocks; also expanded host `rpool/data/user-cache` quota to `60G`, disabled all `com.sun:auto-snapshot*` labels, and cleared stale cache files so Strata's SSD spill tier stays active.
+#### Simplified `peers-mcp` 4-Tier Monotonic Role Ladder
 
-- [x] **Docs consolidation (done):** retired `docs/phase*.md`, folded durable content into `architecture.md`, `execution-tiers.md`, `sandbox-manifests.md`, `principal-gateway.md` (design contract), added `mcp-servers.md`, `services.md`, `e2e-testing.md`, `history.md`, and redrew `diagrams.md` plus the whole-system flow in `architecture.md`. Claims were checked against source (`src/mypai/mcp/*`, `config/gateway.yml`, `mypai.yml`, Dagu config and DAGs).
+Drop `--scope` and `--allow-lifeos-delegate`; use a single `--role` (`PEERS_ROLE`) ladder:
 
-### Remaining Post-Phase-5 Backlog / Cleanup
+| Tier | Inspect & `~/agent-shared` | Talk to `lifeos` / `session:*` & spawn in mounted `cwd` | Graceful lifecycle of managed peers (gateway `session:*`, running workflows) | Raw OS `SIGINT`/`SIGTERM` on external terminals / Pulse / GUI |
+| :--- | :---: | :---: | :---: | :---: |
+| `limited` | Yes | No | No | No |
+| `peer` | Yes | Yes | No | No |
+| `coordinator` | Yes | Yes | Yes | No |
+| `admin` | Yes | Yes | Yes | Yes |
 
-- [x] **Emoji docs sync:** Updated `docs/principal-gateway.md`, `docs/e2e-testing.md`, and `docs/diagrams.md` to match the live reaction/status emojis (`🎵` for voice transcription, `💭` for `principal_react` long thinking, `👀` for in-flight `steer` while busy, silent read receipt + 5s delayed native typing for normal turns).
-- [x] **Suspend/resume secret-unlock resilience:** Hardened `sandbox-ctl` (`SecretResolver` retries transient `ConnectionError`/`OSError`/socket resets and re-discovers recreated sockets; `*-secrets.service` uses `RemainAfterExit=yes` so post-resume restarts reuse tmpfs env files instead of failing `Requires=`; v2 services and helpers default to `RestartMaxDelaySec=120`, `RestartSteps=5`, `StartLimitIntervalSec=600`, `StartLimitBurst=10`).
-- [x] **Remove legacy migration code and v1 compatibility shims:** Removed `schema_version: 1`, singular `service:`/`isolated_helper:`/`sidecars:`, `binaries:`/`gui_entries:`/`sandbox-launcher` aliases, and `parse_legacy_env` `.env` fallback from `sandbox-ctl` (migrated `test_sandbox_ctl.py` to v2), and removed retired wrapper cleanup lists from `mypai.yml`.
-- [x] **Interactive `~/agent-private/lifeos` git cleanup** (delegated to local `lifeos` peer via `peers-mcp`; committed `7514335`, working tree clean).
-- [ ] **5-Domain Architecture Code Review** (`review-work` P0–P3 subagents across Gateway/Routing/Security, Desktop Bridge/Inspector/UI, MCP Spine + RPC, sandbox-ctl/Manifests/Dagu, and TypeScript Extensions + LifeOS Overlay) — **deferred to after Phase 6**.
+- **Assignments:** Interactive `antigravity` GUI & interactive `omp`/`lifeos` terminals = `admin`; `principal-chat` = `coordinator`.
 
-## Phase 6 Backlog
+#### Naming Contract & Unified Event / Status Model
 
-- gateway api looks unclear, also get rid of poll where our more ask and ask_question is not missleading (so except real signal related code), but the gateway api should be neutral, harness similar to notification, approval, ask, or ask-.question 
+- **Engine-neutral user/agent/API surfaces:**
+  - Gateway API: `/v1/notifications`, `/v1/approvals`, `/v1/asks`, `/v1/conversations` (retire `/v1/polls*` and `/v1/notify`; DB migration `005` renames `principal_polls` → `principal_asks`).
+  - CLI consolidation: Python `omp-call` & `agy-call` (`src/mypai/cli/`), outer `omp` (`omp-call --local`), `agy` (`agy-call`), `lifeos` (1-line alias for `omp-call --local --lifeos`); `--workflow` flag + `workflow-{approval,notify}`; retire `ephemeral-{omp,lifeos,agy}` and `dagu-{omp,lifeos,agy}`.
+- **Engine-specific backend / upstream-aligned surfaces:** Keep `dagu_{read,change,execute}` MCP tool names, `dagu://` callback URIs, systemd service names (`mypai-dagu`, `mypai-dagu-local`), `~/.config/dagu/`, `channels/signal.py`, and process `source` (`<pid>/dagu`).
+- **Caller & event schema:** Auto-exported by `omp-call`, `agy-call`, and `mypai-gateway` into `principal-mcp`, `peers-mcp`, `principal_gateway_events`, `/v1/overview`, `:22085/ui`, and Signal `/status`: `created_at` (ISO-8601 UTC), `source` (`<pid>/<harness>` e.g. `123/antigravity`, `234/omp`, `345/dagu`), `type` (`workflow | interactive-terminal | headless-harness | interactive-gui`), and `llm` (`cloud | local`).
+- **4-bucket compact status ribbon** (identical across `/v1/overview`, `:22085/ui`, and Signal `/status`): `🤖 <running>(<running_workflows>)/<idle> | 🔔 <unread_notifications> · 🟡 <pending/parked_approvals> · ❓ <pending/parked_asks> · 💬 <pending/parked_conversations>`.
 
-- consolidate dagu-agy, dagu-lifeos, dagu-omp, ephermeral-agy epehermal-lifeos, ephemeral-omp, lifeos into
-  omp-call --local --cloud --ephemeral --silent --dagu --lifeos (only on --local)
-  agy-call --ephemeral --silent --dagu
-  make the outer layerwrap omp to omp-call agy to agy-call 
+### Phase 6 Milestones (M1–M7)
 
-- mypai-desktop-bridge: add a switch configurable feature: initiate a sandbox-ctl scriptcopy, sandbox-ctl install mypai from ... 
-make it callable from the principal gateway only, and make the principal gateway to take /system upgrade as signal command, which will need an additional high-risk aprove if triggered, 
+#### M1 — Self-Contained Runtime Packaging, Fallback Audit & `omp-call`/`agy-call`
 
-- migrate local-inference stack into a sandboxctl structure, and rewrite into mypai and local-inference.yml configuration type to slowly deprecated the inference part of agents-shared, add the local inference parts into the mypai gui
+- [x] **Zero-source-dir deployment (AUR-PKGBUILD-ready):** Deploy `src/mypai/` into `~/.local/share/mypai/src` (or Arch-Python user site-packages via `pyproject.toml`) during `mypai.yml` `hooks.install`; run host helpers (`mypai-desktop-bridge`, `mypai-dbus-secrets-proxy`) from `~/.local/bin/`; remove all runtime `$LAUNCHER_INSTALL_SOURCE` and `~/agent-shared/code/mypai` lookups across `bin/*`, `src/mypai/*`, and `mypai.yml`.
+- [x] **Fallback & drift audit:** Audit all Python, TypeScript, YAML, and Shell defaults. Collapse all 3 `session-summary` copies (`omp/agent/prompts/session-summary.md`, `DEFAULT_SUMMARY_PROMPT_FALLBACK`, and `_summarize_transcript_via_router`'s inline prompt) to 1 canonical file; fail closed on missing prompt/config assets (zero prose fallbacks); consolidate scalar operational defaults to one canonical config layer.
+- [x] **Unified Python CLIs (`src/mypai/cli/`):** Implement `omp-call --local|--cloud [--lifeos] [--ephemeral] [--silent] [--workflow] [--rpc|--rpc-ui ...]` (host-side `--profile local-lifeos` selection, hard reject `--cloud --lifeos`, inside-sandbox fail-closed mount check) and `agy-call [--ephemeral] [--silent] [--workflow]` (`--profile headless-agy` on host). Auto-export `MYPAI_CALLER_{SOURCE,TYPE,LLM}`. Keep thin outer `omp`, `agy`, and 1-line `lifeos` wrappers; rename `dagu-{approval,notify}` → `workflow-{approval,notify}`; retire `ephemeral-{omp,lifeos,agy}` and `dagu-{omp,lifeos,agy}`; update Dagu DAGs and `OmpRpcProcess`.
+- **Upgrade & verify:** Host `sandbox-ctl scriptcopy && sandbox-ctl install mypai --new-config-from . && systemctl --user restart mypai.target`; verify unit tests, zero runtime repo-path lookups, and live CLI/DAG smoke checks.
 
-- explain the lot fallbacks of session-summary, i count three times similar text, also search all fallback defaults of all files, where we add drift possibilities, and where we really should default something.
+#### M2 — Security Boundaries, Simplified `peers-mcp` & Dagu `local`/`cloud` Workers
 
-- add image inline chat and syncthing incoming, add to chat bot to make "👀" reaction to a picture that gets analysed (and remove it when done, because removing react is silent, but visible), if not already inlined so if another analyse of the picture is needed, or it was not inlined .
+- [ ] **Kernel mount isolation (`mypai.yml`):** Remove `private: [lifeos]` from `general.mounts`; add `profiles.local-lifeos` (`mounts.private: [lifeos]`) and explicit service mounts only on `mypai-gateway`, `mypai-pulse`, and `mypai-dagu-local`.
+- [ ] **Dagu `local`/`cloud` distributed workers:** Run `mypai-dagu` (`dagu start-all` + gRPC coordinator `127.0.0.1:50055`, `--peer.insecure`, no `lifeos` mount, remove global `LIFEOS_*` passthrough, keep `mypai-dbus-secrets-proxy`) and `mypai-dagu-local` (`dagu worker --worker.id=local-lifeos --worker.labels=lane=local,lifeos=true --worker.max-active-runs=1`, mounts `private: [lifeos]`, no `dbus-secrets-proxy`). Update DAGs with `worker_selector` (incl. per-step split in `hybrid-coding.yaml`).
+- [ ] **Simplified `peers-mcp`:** Replace `--role` + `--scope` + `--allow-lifeos-delegate` with single monotonic `--role=limited|peer|coordinator|admin` (`antigravity` & interactive `omp`/`lifeos` = `admin`; `principal-chat` = `coordinator`).
+- [ ] **Boundary docs:** Update `docs/architecture.md`, `docs/services.md`, `docs/mcp-servers.md`, and `docs/sandbox-manifests.md` with the explicit Real / Convention / Irrelevant matrix.
+- **Upgrade & verify:** Host `sandbox-ctl install mypai --new-config-from . && systemctl --user restart mypai.target`; verify `~/agent-private/lifeos` is absent in `antigravity`, `agy-call`, plain `omp`, `omp-call --cloud`, and Dagu cloud steps, present in `lifeos` & `mypai-dagu-local`, and cloud `antigravity` still messages `principal-chat` via `peers-mcp`.
 
-- also make sending voice via tts from the principal-chat working, so if i just say send me whatever content as audio, it doesnt have to do a lot, maybe local-tools tts and then send to principal, and set the last message with a footer that the principal gateway knows not to copy last send text to signal over, because its the "SILENT: ANSWERED INLINE", or not if it wants to send a audio and a text.
+#### M3 — Neutral Gateway API, Unified Event/Status Model & Stateless `peer-controller`
 
-- rethink security boundaries, make them either real, or a convention, or irrelevant, but document it everywhere it makes sense.
-  mostly its a dont accidently delete my host files, dont exfiltrate my secrets, and we want to keep lifeos files really on local inference only,
-  it doesnt make sense if we make cloud agents read private data, we can let the agents talk to each other so it doesnt have to be and should not accidently habben
+- [ ] **Channel-neutral Gateway API & SQL migration `005`:** Migrate routes to `/v1/notifications`, `/v1/approvals*`, `/v1/asks*`, `/v1/conversations*`; retire `/v1/polls*` and `/v1/notify`; migration `005_neutral_asks.sql` renames `principal_polls` → `principal_asks` (`poll` stays strictly inside `channels/signal.py`). Reserve optional `a2ui`/`ui_surface` field on `/v1/{notifications,asks}` and write `docs/a2ui-design-note.md` (Phase 7 spec). Update `principal-mcp`, `bin/principal-*`, `OmpHooksBridge.ts`, `PrincipalIoExtension.ts`, `desktop/bridge.py`, and tests.
+- [ ] **Stateless one-shot `peer-controller`:** Remove `peer-controller` from `config/gateway.yml` `sessions[]`, retire `omp/agent/peer-controller.yml`, configure `routing.controller:` to run one-shot `omp-call --local --lifeos --ephemeral --silent --tools read,grep,glob` with fail-safe SLA escalation so it dynamically checks `USER/TELOS/` rules with `0 MiB` retained RAM.
+- [ ] **Unified event/status model:** Populate `created_at`, `source` (`<pid>/<harness>`), `type`, and `llm` (`cloud|local`) across `principal_gateway_events`, `/v1/overview`, and `peers-mcp:list_peers`; render the 4-bucket compact status ribbon identically in `/v1/overview`, `:22085/ui`, and Signal `/status`.
+- **Upgrade & verify:** Host `sandbox-ctl install mypai --new-config-from . && systemctl --user restart mypai-io.target`; verify `make all`, live `/v1/asks`/`/v1/notifications`/`/status`/`:22085/ui`, and stateless `peer-controller` delegation.
 
-+ look at gnome notifications, how much text usually fits and make use of the big emoji, (keep it to one), thats eiterh in the middle or right end of very short text, estimate no emotion Characters, and with emojis, maybe they are more or less same, we should always try to hit the first characters plus emojis with a real user valuable information
+#### M4 — Multimodal UX Polish & Gateway-Triggered `/system` Operations
 
-+ once scope is decided and feature paths are done, split into fitting milestones, for smoth development and upgrade path
+- [ ] **Gateway-native TTS (`voice_text`):** Support `voice_text` (alongside optional `text`) on `POST /v1/notifications`, `principal_notify`, `principal-notify --voice`, and `workflow-notify --voice` via `:21080/v1/audio/speech` with Signal-friendly formatting & temp cleanup (audio-only or atomic audio+text). Keep `note_outbound_reply()` suppression + add explicit `SILENT: ANSWERED INLINE` safety-net footer handling in `LifeOSChatController`; update `omp/agent/prompts/principal-chat.md`.
+- [ ] **Inline vision + removable `👀` reaction:** Inline image attachments from both Signal and Syncthing (`~/device/inbox`) into `principal-chat`; add `remove_reaction()` (`DELETE /v1/reactions/{account}`) to `SignalChannel` and `remove=True` to `POST /v1/reactions` / `principal_react` so `👀` is added during analysis and silently removed when done.
+- [ ] **GNOME two-state notification formatter (`format_for_gnome()`):** Strip Markdown, XML-escape, place 1 semantic emoji in ≤40-char title, ≤60-char standalone punchline on body line 1 (collapsed banner), and structured details on lines 2+ (expanded view); verify & tune live on GNOME Shell 51.1.
+- [ ] **Gateway-triggered `/system restart` & `/system upgrade`:** Add opt-in `--enable-system-ops --upgrade-source <fixed_repo>` (default OFF) to `mypai-desktop-bridge` (`POST /v1/system/{preflight,restart,upgrade}`, allowlisted targets only). Host preflight (`sandbox-ctl validate` + `git status --short` highlighting `*.yml`/`sandbox-ctl` edits) is attached to mandatory **`HIGH-RISK` (`cc_both` Desktop + Signal)** approval cards. Approved upgrades execute inside detached `systemd-run --user` transient units (`sandbox-ctl scriptcopy` → `sandbox-ctl install` → restart → completion `principal-notify`). Expose Signal `/system restart <unit>` & `/system upgrade [target]` plus opt-in `admin`-agent request API (`system_ops.allow_agent_requests`, always `HIGH-RISK` gated — approvable on Desktop or Signal).
+- **Upgrade & verify:** Host `sandbox-ctl install mypai --new-config-from . && systemctl --user restart mypai-io.target`; verify live audio-only/audio+text replies, Signal & Syncthing `👀` vision removal, GNOME Shell 51.1 collapsed/expanded banners, and live `/system upgrade` from both Signal and `admin` agent.
 
-+ revisit all default path finding for scripts, or other source, or wrapper, that somehow need to find a mypai config file, we should not need the sourcedir files for normal operation, check if all files needed for operation are copied /synced to local locations, that meet our dir structure.
+#### M5 — `local-inference.yml` Migration, `:22085/ui` Panel, Multilingual TTS & Submodules
 
-+ controller should not be a always on session, but a controller call, that just returns the controllers judgement back to the principal
-+ 
-+ add a2ui like discussed in ai studio session 
-+ add a2a features
+- [ ] **`local-inference.yml` (`sandbox-ctl` v2) & code migration:** Move `local-router.py`, `strata-launcher.py`, and active engine configs out of `submodules/agents-shared` into `mypai`; create `local-inference.yml` (`local-inference.{slice,target}`, host `helpers:` for router `:21080`, Strata `:20080`, embed `:20082`, rerank, STT `:20090`, TTS `:20095`, image `:20100`); preserve and re-verify S3 sleep hook (`/usr/lib/systemd/system-sleep/local-chat-strata.sh` + `/run/user/<uid>/strata-reclaimed`).
+- [ ] **`:22085/ui` Local Inference panel:** Extend `mypai-desktop-bridge` inspector & `:22085/ui` to show `local-inference.target` units and live `:21080` backend/model/slot/VRAM status (keeping `:21080` UI linked).
+- [ ] **Multilingual TTS backend swap:** Confirm exact upstream multilingual TTS engine (`Phonon` / `Qwen3-TTS` / `Chatterbox` / `Kokoro-multilingual`) with principal and swap `:20095` in `local-inference.yml` behind `:21080/v1/audio/speech` (German + English verified live via M4 TTS).
+- [ ] **Submodule maintenance:** Review & incorporate uncommitted `strata-engine-git-hip` updates (and `research/strata-status*`, `scripts/update-strata-status.py`) in `submodules/aur-packages`; audit `submodules/aur-packages/oh-my-pi-git` changes from running commit to upstream `HEAD`.
+- **Upgrade & verify:** Stop legacy `local-inference.sh` units, run `sandbox-ctl install local-inference --new-config-from .` and `sandbox-ctl install mypai --new-config-from .`, restart targets, verify all `:21080` endpoints, multilingual TTS, S3 suspend/resume, and `:22085/ui` inference panel.
 
-<AgentsEmoji> <running>(<running workflow>)/<idle-waiting-or-suspended> | <unread notification> <pending approvals/parked approvals> <pending conversations/parked conversations>
+#### M6 — Time-Boxed MCP / Skills / Frameworks Triage
 
-- Notifications
-- Approvals
-- Conversation
+- [ ] Fan out `flash` research subagents to evaluate the ~25 items below (`MCP Servers & Skills to Evaluate` + `Agent Frameworks & Tooling to Evaluate`) into **Integrate Now** (max 2–3 clear wins), **Phase 7**, or **Drop**; confirm top picks with principal, integrate approved winners, and prune this file.
 
-event: creationdt, source: processid/type (eg. 123/antigravity 234/omp 345/dagu )
-type: workflow, interactive-terminal, headless-harness, interactive-gui,
-llmmodel: cloud, local
+#### M7 — Closing Gate: 5-Domain Architecture Code Review & Cumulative Regression Gate
 
-### Submodules / Strata
+- [ ] Run parallel `review-work` P0–P3 subagents across all 5 domains (Gateway/Routing/Security, Desktop Bridge/System Ops/UI, MCP Spine/RPC/CLIs, `sandbox-ctl`/Manifests/Dagu/`local-inference`, TypeScript Extensions/LifeOS Overlay); fix all P0/P1 findings (and straightforward P2s).
+- [ ] Sync all docs (`README.md`, `AGENTS.md`, `docs/*.md`, `docs/history.md`), pass `make all` + `make docs`, and sign off the **Cumulative Phases 0–6 Live E2E & Regression Gate**.
 
-- Review and incorporate uncommitted `strata-engine-git-hip` updates (and `research/strata-status*`, `scripts/update-strata-status.py`) in `submodules/aur-packages` in a dedicated follow-up.
+## Phase 7 Backlog (Deferred)
 
-### submodules / oh-my-pi
-
-- review changes of running to head, and look what we could use, what we need to adapt.
-
-### Voice / Audio
-- Use Parakeet with Phonon multilingual as our tts engine, for better multilingual support, and maybe live audio voice streaming with local-router.py support
-
-### MCP/SKILLS/AGENT-FRAMEWORKS/TOOLING reEvaluation
-
-revisit MCP Servers & Skills to evaluate and Agents Frameworks & Tooling to evaluation, what could be integrated in this phase
+- **A2UI interactive surface:** Build the full interactive A2UI renderer inside `:22085/ui` (authenticated action dispatch, CSRF/origin hardening, Signal/GNOME fallback rendering) based on M3's `docs/a2ui-design-note.md` and reserved `/v1/{notifications,asks}` hooks.
+- **A2A (Agent-to-Agent protocol):** Evaluate & add Agent Card (`/.well-known/agent.json`) and A2A task bridge once an external A2A peer use case exists.
+- **Live bidirectional audio voice streaming:** Add real-time voice streaming support to `local-router.py` (STT + LLM + TTS streaming).
+- **AUR `mypai` PKGBUILD:** Package `mypai` (`pamac build mypai`) on top of M1's self-contained deployment layout.
 
 ## MCP Servers & Skills to Evaluate
 - `/plugin marketplace add anthropics/claude-plugins-official`

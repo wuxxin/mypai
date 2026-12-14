@@ -10,6 +10,11 @@ from urllib.parse import quote
 
 import httpx
 
+from mypai.defaults import (
+    DEFAULT_DAGU_BASE_URL,
+    DEFAULT_PARKED_FLOOR_SECONDS,
+    DEFAULT_RETRY_BACKOFFS,
+)
 from mypai.gateway.backends import WorkflowTrigger
 from mypai.gateway.channels.base import ChannelAdapter
 from mypai.gateway.config import GatewayConfig
@@ -19,8 +24,6 @@ from mypai.gateway.workflow import parse_dagu_callback_url
 from mypai.rpc.process import iso_utc
 
 log = logging.getLogger(__name__)
-
-CALLBACK_BACKOFFS = (1.0, 3.0, 9.0)
 
 
 def _row_to_dict(row: Any) -> dict[str, Any]:
@@ -53,7 +56,7 @@ def format_approval_badge(approval: dict[str, Any]) -> str:
 
 
 def dagu_run_url(
-    callback_url: str | None, dagu_base_url: str = "http://127.0.0.1:22080"
+    callback_url: str | None, dagu_base_url: str = DEFAULT_DAGU_BASE_URL
 ) -> str | None:
     """Build a clickable Dagu Web UI run URL when callback_url is a dagu:// target."""
     if not callback_url:
@@ -70,7 +73,7 @@ def dagu_run_url(
 def format_approval_message(
     approval: dict[str, Any],
     *,
-    dagu_base_url: str = "http://127.0.0.1:22080",
+    dagu_base_url: str = DEFAULT_DAGU_BASE_URL,
 ) -> str:
     """Format a compact, Signal-styled prompt for a pending approval."""
     is_high = approval["risk"] == "high"
@@ -98,7 +101,7 @@ def format_approval_outcome(
     approval: dict[str, Any],
     decision: str,
     *,
-    dagu_base_url: str = "http://127.0.0.1:22080",
+    dagu_base_url: str = DEFAULT_DAGU_BASE_URL,
 ) -> str:
     """Format a compact 1-line outcome notice (approved/denied/expired/cancelled)."""
     icon_map = {
@@ -310,7 +313,7 @@ class ApprovalService:
                 UPDATE principal_approvals
                 SET status = 'parked',
                     ttl_remaining_seconds = GREATEST(
-                        30.0,
+                        $3,
                         EXTRACT(EPOCH FROM (expires_at - now()))
                     ),
                     parked_at = now(),
@@ -322,6 +325,7 @@ class ApprovalService:
                 """,
                 request_id,
                 note_val,
+                float(DEFAULT_PARKED_FLOOR_SECONDS),
             )
         else:
             rows = await self._db.pool.fetch(
@@ -329,7 +333,7 @@ class ApprovalService:
                 UPDATE principal_approvals
                 SET status = 'parked',
                     ttl_remaining_seconds = GREATEST(
-                        30.0,
+                        $2,
                         EXTRACT(EPOCH FROM (expires_at - now()))
                     ),
                     parked_at = now(),
@@ -340,6 +344,7 @@ class ApprovalService:
                 RETURNING *
                 """,
                 note_val,
+                float(DEFAULT_PARKED_FLOOR_SECONDS),
             )
         return [_row_to_dict(r) for r in rows]
 
@@ -352,7 +357,7 @@ class ApprovalService:
             UPDATE principal_approvals
             SET status = 'pending',
                 expires_at = now() + make_interval(
-                    secs => GREATEST(30.0, COALESCE(ttl_remaining_seconds, $1))
+                    secs => GREATEST($3, COALESCE(ttl_remaining_seconds, $1))
                 ),
                 parked_at = NULL,
                 routing_target = $2
@@ -361,6 +366,7 @@ class ApprovalService:
             """,
             default_ttl,
             target,
+            float(DEFAULT_PARKED_FLOOR_SECONDS),
         )
         return [_row_to_dict(r) for r in rows]
 
@@ -576,7 +582,7 @@ class ApprovalService:
         }
         dagu_target = parse_dagu_callback_url(url)
         delivered = False
-        for attempt, delay in enumerate((0.0, *CALLBACK_BACKOFFS)):
+        for attempt, delay in enumerate((0.0, *DEFAULT_RETRY_BACKOFFS)):
             if delay > 0:
                 await asyncio.sleep(delay)
             try:

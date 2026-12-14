@@ -275,7 +275,7 @@ def test_dagu_shell_helpers(tmp_path: Any) -> None:
     bin_dir = repo_root / "bin"
     tmp = Path(tmp_path)
 
-    # 1. Mock ephemeral-omp -> verify dagu-omp extracts final assistant text + writes trace
+    # 1. Mock real omp -> verify omp-call --local --workflow extracts final assistant text + writes trace
     fake_omp = tmp / "fake-omp"
     fake_omp.write_text(
         "#!/usr/bin/env bash\n"
@@ -284,10 +284,12 @@ def test_dagu_shell_helpers(tmp_path: Any) -> None:
     )
     fake_omp.chmod(0o755)
     trace = tmp / "trace.jsonl"
-    env = {**os.environ, "DAGU_OMP_BIN": str(fake_omp)}
+    env = {**os.environ, "SANDBOX_NAME": "mypai", "PI_OMP_PATH": str(fake_omp)}
     res_omp = subprocess.run(
         [
-            str(bin_dir / "dagu-omp"),
+            str(bin_dir / "omp-call"),
+            "--local",
+            "--workflow",
             "--cwd",
             str(tmp),
             "--trace",
@@ -304,7 +306,7 @@ def test_dagu_shell_helpers(tmp_path: Any) -> None:
     assert res_omp.stdout.strip() == "Spec ready!"
     assert "Spec ready!" in trace.read_text(encoding="utf-8")
 
-    # 2. Mock ephemeral-agy -> verify dagu-agy extracts .result.response cleanly
+    # 2. Mock real agy -> verify agy-call --workflow extracts .result.response cleanly
     fake_agy = tmp / "fake-agy"
     fake_agy.write_text(
         "#!/usr/bin/env bash\n"
@@ -313,30 +315,30 @@ def test_dagu_shell_helpers(tmp_path: Any) -> None:
     )
     fake_agy.chmod(0o755)
     res_agy = subprocess.run(
-        [str(bin_dir / "dagu-agy"), "--timeout", "2m", "--fallback", "fb", "go"],
+        [str(bin_dir / "agy-call"), "--workflow", "--timeout", "2m", "--fallback", "fb", "go"],
         capture_output=True,
         text=True,
-        env={**os.environ, "DAGU_AGY_BIN": str(fake_agy)},
+        env={**os.environ, "SANDBOX_NAME": "mypai", "PI_AGY_PATH": str(fake_agy)},
         check=True,
     )
     assert res_agy.stdout.strip() == "Cloud OK"
 
-    # 3. Mock principal-approval & principal-notify -> verify dagu-approval & dagu-notify flags
+    # 3. Mock principal-approval & principal-notify -> verify workflow-approval & workflow-notify flags
     fake_echo = tmp / "fake-echo"
     fake_echo.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$@"\n', encoding="utf-8")
     fake_echo.chmod(0o755)
-    dagu_env = {
+    wf_env = {
         **os.environ,
         "DAG_NAME": "hybrid-coding",
         "DAG_RUN_ID": "run123",
-        "DAGU_APPROVAL_BIN": str(fake_echo),
-        "DAGU_NOTIFY_BIN": str(fake_echo),
+        "WORKFLOW_APPROVAL_BIN": str(fake_echo),
+        "WORKFLOW_NOTIFY_BIN": str(fake_echo),
     }
     res_ap = subprocess.run(
-        [str(bin_dir / "dagu-approval"), "--step", "gate1", "--title", "T", "--summary", "S"],
+        [str(bin_dir / "workflow-approval"), "--step", "gate1", "--title", "T", "--summary", "S"],
         capture_output=True,
         text=True,
-        env=dagu_env,
+        env=wf_env,
         check=True,
     )
     ap_lines = res_ap.stdout.splitlines()
@@ -345,7 +347,7 @@ def test_dagu_shell_helpers(tmp_path: Any) -> None:
 
     res_nt = subprocess.run(
         [
-            str(bin_dir / "dagu-notify"),
+            str(bin_dir / "workflow-notify"),
             "--step",
             "done",
             "--title",
@@ -355,7 +357,7 @@ def test_dagu_shell_helpers(tmp_path: Any) -> None:
         ],
         capture_output=True,
         text=True,
-        env=dagu_env,
+        env=wf_env,
         check=True,
     )
     nt_lines = res_nt.stdout.splitlines()

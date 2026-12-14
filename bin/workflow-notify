@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# dagu-notify - Thin Dagu wrapper over principal-notify with automatic DAG source, Run field, and idempotency key.
-# Usage: dagu-notify [--step STEP_NAME] [--title TITLE] [--description TEXT] [principal-notify args...]
+# workflow-notify - Thin workflow wrapper over principal-notify with DAG source, Run field, and idempotency key.
+# Usage: workflow-notify [--step STEP_NAME] [--title TITLE] [--description TEXT] [principal-notify args...]
 
 step_name="notify"
 dag_name="${DAG_NAME:-dagu}"
@@ -35,7 +35,7 @@ while [[ $# -gt 0 ]]; do
             shift 2
             ;;
         -h | --help)
-            echo "Usage: dagu-notify [--step NAME] [principal-notify flags...]"
+            echo "Usage: workflow-notify [--step NAME] [principal-notify flags...]"
             exit 0
             ;;
         *)
@@ -45,8 +45,11 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+export MYPAI_CALLER_SOURCE="$$/dagu"
+export MYPAI_CALLER_TYPE="workflow"
+
 cmd=(
-    "${DAGU_NOTIFY_BIN:-principal-notify}"
+    "${WORKFLOW_NOTIFY_BIN:-principal-notify}"
     --gateway-url "$gateway_url"
     --source "dagu:${dag_name}"
     --idempotency-key "dagu:${dag_name}:${dag_run_id}:${step_name}"

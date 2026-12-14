@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# dagu-approval - Thin Dagu wrapper over principal-approval with automatic DAG metadata & dagu:// callback.
-# Usage: dagu-approval --step STEP_NAME --title TITLE --summary TEXT [--risk normal|high] [--ttl 3600] [extra principal-approval args...]
+# workflow-approval - Thin workflow wrapper over principal-approval with DAG metadata & dagu:// callback.
+# Usage: workflow-approval --step STEP_NAME --title TITLE --summary TEXT [--risk normal|high] [--ttl 3600] [principal-approval args...]
 
 step_name="request_approval"
 dag_name="${DAG_NAME:-dagu}"
@@ -39,7 +39,7 @@ while [[ $# -gt 0 ]]; do
             shift 2
             ;;
         -h | --help)
-            echo "Usage: dagu-approval [--step NAME] [--risk normal|high] [--ttl SEC] --title TITLE --summary TEXT [principal-approval flags...]"
+            echo "Usage: workflow-approval [--step NAME] [--risk normal|high] [--ttl SEC] --title TITLE --summary TEXT [principal-approval flags...]"
             exit 0
             ;;
         *)
@@ -49,7 +49,10 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-exec "${DAGU_APPROVAL_BIN:-principal-approval}" \
+export MYPAI_CALLER_SOURCE="$$/dagu"
+export MYPAI_CALLER_TYPE="workflow"
+
+exec "${WORKFLOW_APPROVAL_BIN:-principal-approval}" \
     --gateway-url "$gateway_url" \
     --source "dagu:${dag_name}" \
     --risk "$risk" \

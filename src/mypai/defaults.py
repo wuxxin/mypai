@@ -1,0 +1,119 @@
+"""Single canonical source of scalar operational defaults for MyPAI Python components.
+
+All Python modules under ``src/mypai/`` and CLI launchers under ``bin/`` import
+shared service URLs, ports, timeouts, limits, and runtime paths from here
+instead of duplicating literals across modules.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+# Service hosts, ports, and URLs
+DEFAULT_GATEWAY_HOST = "127.0.0.1"
+DEFAULT_GATEWAY_PORT = 22085
+DEFAULT_GATEWAY_URL = f"http://{DEFAULT_GATEWAY_HOST}:{DEFAULT_GATEWAY_PORT}"
+
+DEFAULT_ROUTER_BASE_URL = "http://127.0.0.1:21080/v1"
+
+DEFAULT_DAGU_BASE_URL = "http://127.0.0.1:22080"
+DEFAULT_DAGU_MCP_URL = f"{DEFAULT_DAGU_BASE_URL}/mcp"
+DEFAULT_DAGU_AUTH_USER = "mypai"
+
+DEFAULT_PULSE_BASE_URL = "http://127.0.0.1:31337"
+DEFAULT_SYNCTHING_URL = "http://127.0.0.1:8384"
+
+DEFAULT_SIGNAL_RPC_URL = "http://127.0.0.1:20888"
+DEFAULT_SIGNAL_REST_URL = "http://127.0.0.1:20889"
+
+DEFAULT_POSTGRES_DSN = "postgresql://mypai@127.0.0.1:5432/mypai_gateway"
+
+# Default local models
+DEFAULT_LOCAL_CHAT_MODEL = "llama.cpp/qwen3.8-flash-next"
+DEFAULT_STT_MODEL = "whisper-1"
+DEFAULT_TTS_MODEL = "kokoro"
+DEFAULT_TTS_VOICE = "af_heart"
+DEFAULT_EMBED_MODEL = "qwen3-embedding"
+DEFAULT_IMAGE_MODEL = "z-image-turbo"
+
+# Operational timeouts, TTLs, and retry backoffs
+DEFAULT_HTTP_TIMEOUT_SECONDS = 30.0
+DEFAULT_APPROVAL_TTL_SECONDS = 300
+DEFAULT_PARKED_FLOOR_SECONDS = 30.0
+DEFAULT_CONTROLLER_SLA_SECONDS = 30.0
+DEFAULT_DESKTOP_IDLE_AFK_SECONDS = 300
+DEFAULT_DESKTOP_RETURN_DEBOUNCE_SECONDS = 5.0
+DEFAULT_DESKTOP_POLL_SECONDS = 5.0
+DEFAULT_SESSION_UNLOAD_IDLE_SECONDS = 3600.0
+DEFAULT_SESSION_TURN_TIMEOUT_SECONDS = 300.0
+DEFAULT_RPC_REQUEST_TIMEOUT_SECONDS = 120.0
+DEFAULT_RETRY_BACKOFFS: tuple[float, ...] = (1.0, 3.0, 9.0)
+
+# Gateway retention, chunking, and recall limits
+DEFAULT_OUTBOUND_CHUNK_CHARS = 3500
+DEFAULT_GATEWAY_EVENT_TTL_SECONDS = 14 * 86400
+DEFAULT_CHAT_RECALL_SUMMARY_LIMIT = 4
+DEFAULT_CHAT_RECALL_TURN_LIMIT = 4
+DEFAULT_CHAT_RECENT_TURN_LIMIT = 10
+DEFAULT_DEFERRED_DIGEST_MAX_ITEMS = 25
+
+# Syncthing drop-folder watcher defaults
+DEFAULT_SYNCTHING_DEBOUNCE_SECONDS = 4.0
+DEFAULT_SYNCTHING_STORM_THRESHOLD_FILES = 5
+
+# LifeOS state pruner caps
+DEFAULT_PRUNE_MAX_FILE_BYTES = 2 * 1024 * 1024
+DEFAULT_PRUNE_MAX_ARTIFACT_BYTES = 4 * 1024 * 1024
+DEFAULT_PRUNE_MAX_AGE_DAYS = 14.0
+DEFAULT_PRUNE_MAX_JSONL_LINES = 500
+
+
+def default_xdg_config_home() -> Path:
+    return Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+
+
+def default_xdg_data_home() -> Path:
+    return Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
+
+
+def default_gateway_config_path() -> Path:
+    return default_xdg_config_home() / "mypai" / "gateway.yml"
+
+
+def default_mypai_src_dir() -> Path:
+    return default_xdg_data_home() / "mypai" / "src"
+
+
+def default_prompts_dir() -> Path:
+    override = os.environ.get("MYPAI_PROMPTS_DIR", "").strip()
+    if override:
+        return Path(override).expanduser()
+    return Path.home() / ".omp" / "agent" / "prompts"
+
+
+def default_desktop_bridge_socket() -> Path:
+    xdg = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    return Path(xdg) / "mypai" / "desktop-bridge" / "desktop-bridge.sock"
+
+
+def default_omp_daemon_dir() -> Path:
+    return Path.home() / ".omp" / "run" / "daemon"
+
+
+def default_lifeos_dir() -> Path:
+    return Path(os.environ.get("LIFEOS_DIR") or (Path.home() / ".claude" / "LIFEOS")).expanduser()
+
+
+def default_lifeos_cwd() -> Path:
+    return Path(
+        os.environ.get("LIFEOS_CWD") or (Path.home() / "agent-private" / "lifeos")
+    ).expanduser()
+
+
+def default_signal_inbox_dir() -> Path:
+    return Path.home() / "agent-shared" / "inbox" / "signal"
+
+
+def default_syncthing_inbox_dir() -> Path:
+    return Path.home() / "device" / "inbox"

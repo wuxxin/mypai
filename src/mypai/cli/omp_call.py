@@ -1,0 +1,429 @@
+"""Unified Python CLI runner for Oh-My-Pi (`omp-call`).
+
+Replaces the legacy `lifeos`, `ephemeral-omp`, `ephemeral-lifeos`, `dagu-omp`,
+and `dagu-lifeos` bash wrappers with a single fail-closed, sandbox-aware CLI.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import yaml
+
+from mypai.cli.common import (
+    build_caller_env,
+    extract_omp_json_text,
+    find_real_binary,
+    infer_caller_type,
+    is_inside_sandbox,
+    reexec_in_sandbox,
+)
+from mypai.defaults import default_lifeos_cwd, default_lifeos_dir
+
+_EPHEMERAL_SYMLINKS = (
+    "models.yml",
+    "lsp.json",
+    "mcp.json",
+    "extensions",
+    "skills",
+    "tools",
+    "commands",
+    "prompts",
+    "APPEND_SYSTEM.md",
+    "RULES.md",
+    "rules",
+)
+
+_USAGE = """Usage: omp-call --local|--cloud [options] [-- <omp-args...>]
+
+Required mode (mutually exclusive):
+  --local                     Run against local inference (MYPAI_CALLER_LLM=local)
+  --cloud                     Run against cloud inference (MYPAI_CALLER_LLM=cloud; rejects --lifeos)
+
+Options:
+  --lifeos                    Load LifeOS config & prompts (requires --local; selects --profile local-lifeos on host)
+  --ephemeral                 Stateless run (memory.backend=off, --no-session, --only-mcp=local-tools)
+  --silent                    Disable voice & principal routing (OMP_VOICE=0, MYPAI_PRINCIPAL_ROUTING=0)
+  --quiet, --no-voice         Disable local TTS voice only (OMP_VOICE=0; keeps principal routing)
+  --workflow                  Workflow mode (implies --ephemeral --silent, runs -p --mode=json, extracts final text)
+  --rpc                       Run omp in headless RPC mode (--mode=rpc)
+  --rpc-ui                    Run omp in headless RPC UI mode (--mode=rpc-ui --no-ui)
+  --no-lifeos-prompt          Skip LIFEOS_SYSTEM_PROMPT.md + LIFEOS_OMP_APPEND_SYSTEM.md
+  --config-overlay PATH       Layer an extra omp config YAML (repeatable)
+  --cwd DIR                   Working directory passed to omp (--cwd)
+  --name VAL                  Agent name (--agent-name=VAL)
+  --session-id VAL            Session ID (--session-id=VAL)
+  --peers-role VAL            Export PEERS_ROLE=VAL
+  --append-prompt-file PATH   Append prompt file to system prompt (repeatable)
+  --append-prompt-text TEXT   Append inline text to system prompt (repeatable)
+  --fallback TEXT             Fallback text for --workflow when assistant emits no text
+  --trace FILE                Write raw JSONL output to FILE in --workflow mode
+  --omp-arg ARG               Extra argument forwarded to omp (repeatable)
+  -h, --help                  Show this help
+"""
+
+
+@dataclass
+class OmpCallOptions:
+    llm_mode: str = ""  # "local" | "cloud"
+    lifeos: bool = False
+    ephemeral: bool = False
+    silent: bool = False
+    quiet: bool = False
+    workflow: bool = False
+    rpc_mode: str = ""  # "" | "rpc" | "rpc-ui"
+    no_lifeos_prompt: bool = False
+    config_overlays: list[str] = field(default_factory=list)
+    cwd: str | None = None
+    name: str | None = None
+    session_id: str | None = None
+    peers_role: str | None = None
+    append_prompt_files: list[str] = field(default_factory=list)
+    append_prompt_texts: list[str] = field(default_factory=list)
+    fallback: str = ""
+    trace_file: str | None = None
+    extra_omp_args: list[str] = field(default_factory=list)
+    passthrough: list[str] = field(default_factory=list)
+    show_help: bool = False
+
+
+def parse_args(argv: list[str]) -> OmpCallOptions:
+    opts = OmpCallOptions()
+    i = 0
+    n = len(argv)
+
+    def _need_val(flag: str) -> str:
+        nonlocal i
+        if i + 1 >= n:
+            raise ValueError(f"Missing value for {flag}")
+        i += 1
+        return argv[i]
+
+    while i < n:
+        arg = argv[i]
+        if arg == "--":
+            opts.passthrough.extend(argv[i + 1 :])
+            break
+        if arg in ("-h", "--help"):
+            opts.show_help = True
+            return opts
+        if arg == "--local":
+            if opts.llm_mode == "cloud":
+                raise ValueError("--local and --cloud are mutually exclusive")
+            opts.llm_mode = "local"
+        elif arg == "--cloud":
+            if opts.llm_mode == "local":
+                raise ValueError("--local and --cloud are mutually exclusive")
+            opts.llm_mode = "cloud"
+        elif arg == "--lifeos":
+            opts.lifeos = True
+        elif arg == "--ephemeral":
+            opts.ephemeral = True
+        elif arg == "--silent":
+            opts.silent = True
+            opts.quiet = True
+        elif arg in ("--quiet", "--no-voice"):
+            opts.quiet = True
+        elif arg == "--workflow":
+            opts.workflow = True
+            opts.ephemeral = True
+            opts.silent = True
+        elif arg == "--rpc":
+            if opts.rpc_mode == "rpc-ui":
+                raise ValueError("--rpc and --rpc-ui are mutually exclusive")
+            opts.rpc_mode = "rpc"
+        elif arg == "--rpc-ui":
+            if opts.rpc_mode == "rpc":
+                raise ValueError("--rpc and --rpc-ui are mutually exclusive")
+            opts.rpc_mode = "rpc-ui"
+        elif arg == "--no-lifeos-prompt":
+            opts.no_lifeos_prompt = True
+        elif arg == "--config-overlay":
+            opts.config_overlays.append(_need_val(arg))
+        elif arg == "--cwd":
+            opts.cwd = _need_val(arg)
+        elif arg == "--name":
+            opts.name = _need_val(arg)
+        elif arg == "--session-id":
+            opts.session_id = _need_val(arg)
+        elif arg == "--peers-role":
+            opts.peers_role = _need_val(arg)
+        elif arg == "--append-prompt-file":
+            opts.append_prompt_files.append(_need_val(arg))
+        elif arg == "--append-prompt-text":
+            opts.append_prompt_texts.append(_need_val(arg))
+        elif arg == "--fallback":
+            opts.fallback = _need_val(arg)
+        elif arg == "--trace":
+            opts.trace_file = _need_val(arg)
+        elif arg == "--omp-arg":
+            opts.extra_omp_args.append(_need_val(arg))
+        else:
+            opts.passthrough.append(arg)
+        i += 1
+
+    if not opts.llm_mode:
+        raise ValueError("Must specify either --local or --cloud")
+    if opts.llm_mode == "cloud" and opts.lifeos:
+        raise ValueError(
+            "--cloud and --lifeos are mutually exclusive "
+            "(private LifeOS data must never be exposed to cloud LLMs)"
+        )
+    return opts
+
+
+def _build_ephemeral_agent_dir(tmpdir: Path, omp_agent_dir: Path) -> Path:
+    """Create a temporary PI_CODING_AGENT_DIR with memory.backend=off (fail closed if config.yml missing)."""
+    cfg_src = omp_agent_dir / "config.yml"
+    if not cfg_src.is_file():
+        raise FileNotFoundError(
+            f"Canonical omp config not found: {cfg_src} "
+            "(deploy via `sandbox-ctl install mypai --new-config-from .`)"
+        )
+    for item in _EPHEMERAL_SYMLINKS:
+        src = omp_agent_dir / item
+        if src.exists():
+            os.symlink(src, tmpdir / item)
+
+    raw = yaml.safe_load(cfg_src.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"Invalid omp config YAML (expected mapping): {cfg_src}")
+    mem = raw.get("memory")
+    if not isinstance(mem, dict):
+        mem = {}
+    mem["backend"] = "off"
+    raw["memory"] = mem
+    (tmpdir / "config.yml").write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
+    return tmpdir
+
+
+def _collect_system_prompt(opts: OmpCallOptions, env: dict[str, str]) -> str:
+    """Assemble appended system prompt chunks (fail closed on any missing file)."""
+    parts: list[str] = []
+    if opts.lifeos and not opts.no_lifeos_prompt:
+        lifeos_dir = Path(env.get("LIFEOS_DIR") or str(default_lifeos_dir())).expanduser()
+        prompt_file = lifeos_dir / "LIFEOS_SYSTEM_PROMPT.md"
+        if not prompt_file.is_file():
+            raise FileNotFoundError(f"LifeOS system prompt not found: {prompt_file}")
+        parts.append(prompt_file.read_text(encoding="utf-8").rstrip())
+
+        append_path = Path(
+            env.get("LIFEOS_OMP_APPEND_SYSTEM")
+            or str(Path.home() / ".omp" / "agent" / "LIFEOS_OMP_APPEND_SYSTEM.md")
+        ).expanduser()
+        if not append_path.is_file():
+            raise FileNotFoundError(f"LifeOS omp append prompt not found: {append_path}")
+        parts.append(append_path.read_text(encoding="utf-8").rstrip())
+
+    for pf in opts.append_prompt_files:
+        p = Path(pf).expanduser()
+        if not p.is_file():
+            raise FileNotFoundError(f"Prompt file not found: {p}")
+        parts.append(p.read_text(encoding="utf-8").rstrip())
+
+    for text in opts.append_prompt_texts:
+        if text:
+            parts.append(text.rstrip())
+
+    return "\n\n".join(p for p in parts if p)
+
+
+def _validate_lifeos_mount(env: dict[str, str]) -> tuple[Path, Path]:
+    """Fail closed inside the sandbox when --lifeos is requested without ~/agent-private/lifeos."""
+    lifeos_cfg_dir = Path(env.get("LIFEOS_CONFIG_DIR") or str(default_lifeos_cwd())).expanduser()
+    if not lifeos_cfg_dir.is_dir():
+        raise FileNotFoundError(
+            f"LifeOS private directory is not mounted/accessible in this sandbox: {lifeos_cfg_dir} "
+            "(launch from the host with `lifeos` or `omp-call --local --lifeos`)"
+        )
+    lifeos_omp_config = Path(
+        env.get("LIFEOS_OMP_CONFIG") or str(Path.home() / ".omp" / "agent" / "lifeos-config.yml")
+    ).expanduser()
+    if not lifeos_omp_config.is_file():
+        raise FileNotFoundError(f"LifeOS omp config not found: {lifeos_omp_config}")
+    return lifeos_cfg_dir, lifeos_omp_config
+
+
+def _resolve_workflow_prompt(opts: OmpCallOptions) -> tuple[str, list[str]]:
+    """Extract workflow prompt from positional args or stdin, preserving flag args."""
+    flags: list[str] = list(opts.extra_omp_args)
+    positionals: list[str] = []
+    for item in opts.passthrough:
+        if item.startswith("-"):
+            flags.append(item)
+        else:
+            positionals.append(item)
+
+    if positionals:
+        return " ".join(positionals), flags
+    if not sys.stdin.isatty():
+        text = sys.stdin.read()
+        if text.strip():
+            return text, flags
+    raise ValueError("omp-call --workflow requires a prompt (positional argument or stdin)")
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    try:
+        opts = parse_args(raw_argv)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    if opts.show_help:
+        print(_USAGE.rstrip())
+        return 0
+
+    # Host-side dispatch: enter the sandbox with the appropriate profile.
+    if not is_inside_sandbox():
+        profile = "local-lifeos" if opts.lifeos else None
+        try:
+            reexec_in_sandbox(
+                sandbox_name="mypai",
+                profile=profile,
+                command="omp-call",
+                argv=raw_argv,
+            )
+        except FileNotFoundError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 127
+
+    env = dict(os.environ)
+    env.setdefault("LIFEOS_DIR", str(default_lifeos_dir()))
+    env.setdefault("LIFEOS_CWD", str(default_lifeos_cwd()))
+    env.setdefault("LIFEOS_CONFIG_DIR", str(default_lifeos_cwd()))
+
+    lifeos_omp_config: Path | None = None
+    try:
+        if opts.lifeos:
+            _, lifeos_omp_config = _validate_lifeos_mount(env)
+        prompt_text = _collect_system_prompt(opts, env)
+        omp_bin = find_real_binary(
+            "omp", env_override="PI_OMP_PATH", default_path="/usr/bin/omp", env=env
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    # Resolve target working directory
+    if opts.cwd:
+        target_cwd = Path(opts.cwd).expanduser()
+    elif opts.lifeos and opts.ephemeral:
+        target_cwd = Path(env["LIFEOS_CWD"]).expanduser()
+    else:
+        target_cwd = Path.cwd()
+    if not target_cwd.is_dir():
+        print(f"ERROR: Target --cwd directory does not exist: {target_cwd}", file=sys.stderr)
+        return 1
+
+    # Environment setup
+    if opts.quiet or opts.silent:
+        env["OMP_VOICE"] = "0"
+    if opts.silent:
+        env["MYPAI_PRINCIPAL_ROUTING"] = "0"
+        env["LIFEOS_NOTIFICATION_CHANNEL"] = "headless"
+    if opts.peers_role:
+        env["PEERS_ROLE"] = opts.peers_role
+
+    headless_hint = bool(
+        opts.rpc_mode
+        or opts.ephemeral
+        or opts.workflow
+        or "-p" in opts.passthrough
+        or "--print" in opts.passthrough
+    )
+    caller_type = infer_caller_type(workflow=opts.workflow, headless=headless_hint)
+    env.update(build_caller_env(harness="omp", caller_type=caller_type, llm=opts.llm_mode))
+
+    # Build omp command
+    cmd: list[str] = [omp_bin]
+    if opts.ephemeral:
+        cmd.extend(
+            ["--no-session", "--no-title", "--no-judge", "--no-spotlight", "--only-mcp=local-tools"]
+        )
+    if opts.cwd or opts.lifeos:
+        cmd.extend(["--cwd", str(target_cwd)])
+    if opts.lifeos and not opts.ephemeral and lifeos_omp_config is not None:
+        cmd.extend(["--config", str(lifeos_omp_config)])
+    for overlay in opts.config_overlays:
+        p = Path(overlay).expanduser()
+        if not p.is_file():
+            print(f"ERROR: Config overlay not found: {p}", file=sys.stderr)
+            return 1
+        cmd.extend(["--config", str(p)])
+    if opts.rpc_mode == "rpc":
+        cmd.append("--mode=rpc")
+    elif opts.rpc_mode == "rpc-ui":
+        cmd.extend(["--mode=rpc-ui", "--no-ui"])
+    if opts.name:
+        cmd.append(f"--agent-name={opts.name}")
+    if opts.session_id:
+        cmd.append(f"--session-id={opts.session_id}")
+
+    # Ephemeral or workflow mode uses a managed tempdir and subprocess.run so cleanup is guaranteed.
+    if opts.ephemeral or opts.workflow:
+        tmpdir = Path(tempfile.mkdtemp(prefix="omp-ephemeral-"))
+        try:
+            omp_agent_dir = Path.home() / ".omp" / "agent"
+            _build_ephemeral_agent_dir(tmpdir, omp_agent_dir)
+            env["HISTFILE"] = "/dev/null"
+            env["PI_CODING_AGENT_DIR"] = str(tmpdir)
+            env["OMP_EPHEMERAL"] = "1"
+            env["MYPAI_PRINCIPAL_ROUTING"] = "0"
+
+            if prompt_text:
+                prompt_file = tmpdir / "append-system-prompt.md"
+                prompt_file.write_text(prompt_text, encoding="utf-8")
+                cmd.extend(["--append-system-prompt", str(prompt_file)])
+
+            if opts.workflow:
+                workflow_prompt, extra_flags = _resolve_workflow_prompt(opts)
+                cmd.extend(["-p", "--mode=json", *extra_flags, workflow_prompt])
+                proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+                if opts.trace_file:
+                    trace_path = Path(opts.trace_file).expanduser()
+                    trace_path.parent.mkdir(parents=True, exist_ok=True)
+                    trace_path.write_text(proc.stdout, encoding="utf-8")
+                if proc.stderr:
+                    sys.stderr.write(proc.stderr)
+                if proc.returncode != 0:
+                    return proc.returncode
+                extracted = extract_omp_json_text(proc.stdout)
+                if extracted:
+                    print(extracted)
+                elif opts.fallback:
+                    print(opts.fallback)
+                return 0
+
+            cmd.extend(opts.extra_omp_args)
+            cmd.extend(opts.passthrough)
+            proc = subprocess.run(cmd, env=env, check=False)
+            return proc.returncode
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+    # Non-ephemeral interactive or RPC mode: exec directly so parent gets the real omp PID.
+    if prompt_text:
+        fd = os.memfd_create("mypai-omp-prompt")
+        os.write(fd, prompt_text.encode("utf-8"))
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.set_inheritable(fd, True)
+        cmd.extend(["--append-system-prompt", f"/proc/self/fd/{fd}"])
+
+    cmd.extend(opts.extra_omp_args)
+    cmd.extend(opts.passthrough)
+    os.execvpe(omp_bin, cmd, env)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

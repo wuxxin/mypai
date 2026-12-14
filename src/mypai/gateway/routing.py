@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 import httpx
 
+from mypai.defaults import DEFAULT_DEFERRED_DIGEST_MAX_ITEMS
 from mypai.gateway.approvals import ApprovalService
 from mypai.gateway.channels.base import ChannelAdapter
 from mypai.gateway.config import GatewayConfig
@@ -1126,7 +1127,7 @@ class PrincipalRoutingEngine:
         return int(row_id)
 
     async def list_deferred_notifications(
-        self, *, include_delivered: bool = False, limit: int = 50
+        self, *, include_delivered: bool = False, limit: int = DEFAULT_DEFERRED_DIGEST_MAX_ITEMS
     ) -> list[dict[str, Any]]:
         if self._db is None:
             return []

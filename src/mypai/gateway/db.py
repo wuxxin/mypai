@@ -11,6 +11,13 @@ from typing import Any
 
 import asyncpg
 
+from mypai.defaults import (
+    DEFAULT_CHAT_RECALL_SUMMARY_LIMIT,
+    DEFAULT_CHAT_RECALL_TURN_LIMIT,
+    DEFAULT_CHAT_RECENT_TURN_LIMIT,
+    DEFAULT_GATEWAY_EVENT_TTL_SECONDS,
+)
+
 log = logging.getLogger(__name__)
 
 MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
@@ -301,7 +308,7 @@ class GatewayDatabase:
         source: str = "gateway",
         channel: str = "signal",
         payload: dict[str, Any] | None = None,
-        ttl_seconds: int = 14 * 86400,
+        ttl_seconds: int = DEFAULT_GATEWAY_EVENT_TTL_SECONDS,
     ) -> int:
         row_id = await self.pool.fetchval(
             """
@@ -362,7 +369,9 @@ class GatewayDatabase:
         )
         return len(rows)
 
-    async def fetch_recent_chat_turns(self, *, limit: int = 10) -> list[dict[str, Any]]:
+    async def fetch_recent_chat_turns(
+        self, *, limit: int = DEFAULT_CHAT_RECENT_TURN_LIMIT
+    ) -> list[dict[str, Any]]:
         rows = await self.pool.fetch(
             """
             SELECT id, session_id, channel, role, content, attachments, created_at
@@ -384,8 +393,8 @@ class GatewayDatabase:
         query_text: str,
         query_embedding: list[float] | None,
         *,
-        summary_limit: int = 4,
-        turn_limit: int = 4,
+        summary_limit: int = DEFAULT_CHAT_RECALL_SUMMARY_LIMIT,
+        turn_limit: int = DEFAULT_CHAT_RECALL_TURN_LIMIT,
         exclude_session_id: str | None = None,
         rrf_k: int = 60,
     ) -> dict[str, list[dict[str, Any]]]:

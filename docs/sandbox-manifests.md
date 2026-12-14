@@ -18,11 +18,11 @@ Top-level keys used by [`mypai.yml`](../mypai.yml):
 | `slices` | `mypai` parent plus `mypai-io`, `mypai-core`, `mypai-workflows` envelopes (`cpu_weight`, `memory_high`, `memory_max`). |
 | `targets` | `mypai.target` plus per-layer targets; `startup_delay: 60s` generates `mypai.timer` so KeePassXC unlocks first. |
 | `general` | Defaults inherited by services, profiles and wrappers: `capabilities`, `mounts`, `env`, `secrets`. |
-| `helpers` | Unsandboxed host companions (`mypai-desktop-bridge`, `mypai-dbus-secrets-proxy`) with `expose_sockets`; sockets reach a consumer only if it lists the helper in `helpers: [...]`. |
+| `helpers` | Unsandboxed host companions (`mypai-desktop-bridge`, `mypai-dbus-secrets-proxy`) running from `~/.local/bin/` with `expose_sockets`; sockets reach a consumer only if it lists the helper in `helpers: [...]`. |
 | `services` | Sandboxed daemons (`mypai-gateway`, `mypai-pulse`, `mypai-dagu`). |
-| `profiles` | Named run profiles (`antigravity-gui`, `headless-agy`). |
-| `hooks` | Sandboxed `install` / `uninstall` hooks. |
-| `wrapper` | Binaries replaced by `~/.local/bin/<name>` symlinks to `sandbox-ctl` (`omp`, `agy`, `lifeos`, `ephemeral-*`, ...). |
+| `profiles` | Named run profiles (`antigravity-gui`, `headless-agy`, `local-lifeos`). |
+| `hooks` | Host-side (`host_install` / `host_uninstall`) and sandboxed (`install` / `uninstall`) deployment hooks installing the self-contained runtime (`~/.local/share/mypai/src/mypai`, `~/.local/bin/*`, configs, DAGs) with zero repo-path lookups at runtime. |
+| `wrapper` | Binaries replaced by `~/.local/bin/<name>` symlinks to `sandbox-ctl` (`antigravity`; while `omp-call`, `agy-call`, thin outer wrappers `omp` / `agy` / `lifeos`, and `workflow-{approval,notify}` are deployed to `~/.local/bin/` via hooks). |
 | `desktop` | Generated `.desktop` entries. |
 
 Uniform keys: `capabilities`, `mounts`, `env`, `env_files` and `secrets` have identical names in `general`, `services.*`, `helpers.*` and `profiles.*` (no `additional_*` prefixes). `signal.yml` and `syncthing.yml` follow the same schema.
@@ -51,6 +51,16 @@ Layering detail (units, sockets, sleep/ordering) is in [Services](services.md).
 - **Current mechanism (`cmd_sudo()`):** `$HOME/.local/bin/{sudo,pkexec}` inside the sandbox symlink to `sandbox-ctl`, fail closed unless `hotshell --sudo` sets `SANDBOX_SUDO_ENABLED="true"`, and invoke host PID 1 via `systemd-run --unit="sandbox-sudo-<ns>.service" --slice="sandbox-sudo.slice"` over `/run/dbus/system_bus_socket`.
 - **Security bug in `40-sandbox-sudo.rules` (`sandbox-ctl:1965`):** Currently arms `sandbox_sudo_cache[sessionKey] = now + 300000` *before* returning `AUTH_ADMIN_KEEP`, allowing a post-Cancel second call within 5 minutes to bypass auth.
 - **Design decision:** Remove the broken pre-armed JS timer. Default `hotshell --sudo` to clean per-command `AUTH_ADMIN` (or verified caching via a host helper only after exit-0 authentication).
+
+## 4. Antigravity GUI: Inner Sandbox (`Auto` vs. `Turbo`)
+
+Because the `antigravity-gui` profile already runs Antigravity inside `sandbox-ctl`'s `mypai` container (restricting host access to `~/agent-shared`, `/data/download`, and `~/public`), Antigravity's own inner Terminal Sandbox preset (**Auto** vs. **Turbo**) is a second, inner layer with the following practical trade-offs:
+
+- **Token overhead of `Auto` vs. `Turbo`:**
+  - **~0%–2%** on normal workspace coding/test sessions (`git`, `make all`, `pytest`, `ruff`, `ty` succeed inside the inner sandbox on the first try; the local policy check itself does not consume conversation tokens).
+  - **+1 extra LLM turn** (mostly cached input tokens) only when a shell command hits an inner-sandbox restriction (network, localhost ports, outside-workspace paths) and must retry with `BypassSandbox: true` — reaching **~10%–20%+** only in sessions dominated by unsandboxed localhost/network shell calls.
+- **Delay overhead of `Auto` vs. `Turbo`:** ~50–200 ms per sandboxed command, plus human approval click time + ~2–5 s retry latency whenever a command requires `BypassSandbox: true`.
+- **Recommendation:** Keep **Auto** for normal coding milestones if you want an extra confirmation guard on network calls and edits inside `~/agent-shared`; switch to **Turbo** for heavy localhost/network sessions where you want zero approval clicks (host isolation is still enforced by `sandbox-ctl`).
 
 ---
 

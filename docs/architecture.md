@@ -113,7 +113,7 @@ The goals are: do not accidentally delete host files, do not exfiltrate secrets,
 | MCP recursion | Real | `--only-mcp=local-tools`, `AGY_EPHEMERAL=1` fail-fast |
 
 > [!NOTE]
-> Filesystem privacy inside the shared `mypai` sandbox is a convention backed by roles, not a hard boundary. A re-evaluation (real, convention, or irrelevant) is tracked in [Backlog](todo.md#phase-6-backlog).
+> Filesystem privacy inside the shared `mypai` sandbox is a convention backed by roles, not a hard boundary. A re-evaluation (real, convention, or irrelevant) is tracked in [Phase 6 Roadmap](todo.md#phase-6-roadmap-hardening-unification-local-inference-migration).
 
 ## 5. Where to Read Next
 

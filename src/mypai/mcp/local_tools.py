@@ -23,12 +23,15 @@ import httpx
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
-DEFAULT_ROUTER_BASE_URL = "http://127.0.0.1:21080/v1"
-DEFAULT_STT_MODEL = "whisper-1"
-DEFAULT_TTS_MODEL = "kokoro"
-DEFAULT_TTS_VOICE = "af_heart"
-DEFAULT_EMBED_MODEL = "qwen3-embedding"
-DEFAULT_IMAGE_MODEL = "z-image-turbo"
+from mypai.defaults import (
+    DEFAULT_EMBED_MODEL,
+    DEFAULT_IMAGE_MODEL,
+    DEFAULT_ROUTER_BASE_URL,
+    DEFAULT_STT_MODEL,
+    DEFAULT_TTS_MODEL,
+    DEFAULT_TTS_VOICE,
+)
+
 MAX_AUDIO_BYTES = 100 * 1024 * 1024  # 100 MiB
 
 QWEN3_EMBED_QUERY_PREFIX = (

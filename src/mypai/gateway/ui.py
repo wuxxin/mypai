@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 
+from mypai.defaults import DEFAULT_DEFERRED_DIGEST_MAX_ITEMS
 from mypai.gateway.approvals import ApprovalService
 from mypai.gateway.backends import ChatController, WorkflowTrigger
 from mypai.gateway.channels.base import ChannelAdapter
@@ -227,7 +228,7 @@ async def build_overview(
     if routing is not None:
         try:
             deferred_notifications = await routing.list_deferred_notifications(
-                include_delivered=False, limit=25
+                include_delivered=False, limit=DEFAULT_DEFERRED_DIGEST_MAX_ITEMS
             )
         except Exception:
             deferred_notifications = []

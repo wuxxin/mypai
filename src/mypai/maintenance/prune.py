@@ -12,6 +12,13 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from mypai.defaults import (
+    DEFAULT_PRUNE_MAX_AGE_DAYS,
+    DEFAULT_PRUNE_MAX_ARTIFACT_BYTES,
+    DEFAULT_PRUNE_MAX_FILE_BYTES,
+    DEFAULT_PRUNE_MAX_JSONL_LINES,
+)
+
 
 @dataclass(slots=True)
 class PruneAction:
@@ -90,8 +97,8 @@ def trim_jsonl_file(
 def prune_artifact_dir(
     artifacts_dir: Path,
     *,
-    max_age_days: float = 14.0,
-    max_entries: int = 500,
+    max_age_days: float = DEFAULT_PRUNE_MAX_AGE_DAYS,
+    max_entries: int = DEFAULT_PRUNE_MAX_JSONL_LINES,
     now_ts: float | None = None,
     dry_run: bool = False,
 ) -> PruneAction | None:
@@ -152,11 +159,11 @@ def prune_artifact_dir(
 def prune_lifeos_state(
     config_dir: Path,
     *,
-    workflow_runs_max_bytes: int = 2 * 1024 * 1024,
+    workflow_runs_max_bytes: int = DEFAULT_PRUNE_MAX_FILE_BYTES,
     workflow_skipped_max_bytes: int = 512 * 1024,
-    observability_max_bytes: int = 4 * 1024 * 1024,
-    artifact_max_age_days: float = 14.0,
-    artifact_max_entries: int = 500,
+    observability_max_bytes: int = DEFAULT_PRUNE_MAX_ARTIFACT_BYTES,
+    artifact_max_age_days: float = DEFAULT_PRUNE_MAX_AGE_DAYS,
+    artifact_max_entries: int = DEFAULT_PRUNE_MAX_JSONL_LINES,
     dry_run: bool = False,
     now_ts: float | None = None,
 ) -> dict[str, Any]:
@@ -211,10 +218,26 @@ def main(argv: list[str] | None = None) -> int:
         default=os.environ.get("LIFEOS_CONFIG_DIR", str(Path.home() / "agent-private" / "lifeos")),
         help="LifeOS data home (default: $LIFEOS_CONFIG_DIR).",
     )
-    parser.add_argument("--workflow-runs-mib", type=float, default=2.0)
-    parser.add_argument("--observability-mib", type=float, default=4.0)
-    parser.add_argument("--artifact-max-age-days", type=float, default=14.0)
-    parser.add_argument("--artifact-max-entries", type=int, default=500)
+    parser.add_argument(
+        "--workflow-runs-mib",
+        type=float,
+        default=DEFAULT_PRUNE_MAX_FILE_BYTES / (1024 * 1024),
+    )
+    parser.add_argument(
+        "--observability-mib",
+        type=float,
+        default=DEFAULT_PRUNE_MAX_ARTIFACT_BYTES / (1024 * 1024),
+    )
+    parser.add_argument(
+        "--artifact-max-age-days",
+        type=float,
+        default=DEFAULT_PRUNE_MAX_AGE_DAYS,
+    )
+    parser.add_argument(
+        "--artifact-max-entries",
+        type=int,
+        default=DEFAULT_PRUNE_MAX_JSONL_LINES,
+    )
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)

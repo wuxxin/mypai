@@ -13,6 +13,42 @@ import yaml
 from pydantic import BaseModel, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from mypai.defaults import (
+    DEFAULT_APPROVAL_TTL_SECONDS,
+    DEFAULT_CHAT_RECALL_SUMMARY_LIMIT,
+    DEFAULT_CHAT_RECALL_TURN_LIMIT,
+    DEFAULT_CHAT_RECENT_TURN_LIMIT,
+    DEFAULT_CONTROLLER_SLA_SECONDS,
+    DEFAULT_DAGU_AUTH_USER,
+    DEFAULT_DAGU_BASE_URL,
+    DEFAULT_DEFERRED_DIGEST_MAX_ITEMS,
+    DEFAULT_DESKTOP_IDLE_AFK_SECONDS,
+    DEFAULT_DESKTOP_RETURN_DEBOUNCE_SECONDS,
+    DEFAULT_EMBED_MODEL,
+    DEFAULT_GATEWAY_EVENT_TTL_SECONDS,
+    DEFAULT_GATEWAY_HOST,
+    DEFAULT_GATEWAY_PORT,
+    DEFAULT_LOCAL_CHAT_MODEL,
+    DEFAULT_OUTBOUND_CHUNK_CHARS,
+    DEFAULT_POSTGRES_DSN,
+    DEFAULT_PULSE_BASE_URL,
+    DEFAULT_ROUTER_BASE_URL,
+    DEFAULT_SESSION_TURN_TIMEOUT_SECONDS,
+    DEFAULT_SESSION_UNLOAD_IDLE_SECONDS,
+    DEFAULT_SIGNAL_REST_URL,
+    DEFAULT_SIGNAL_RPC_URL,
+    DEFAULT_STT_MODEL,
+    DEFAULT_SYNCTHING_DEBOUNCE_SECONDS,
+    DEFAULT_SYNCTHING_STORM_THRESHOLD_FILES,
+    DEFAULT_SYNCTHING_URL,
+    default_desktop_bridge_socket,
+    default_gateway_config_path,
+    default_lifeos_cwd,
+    default_omp_daemon_dir,
+    default_signal_inbox_dir,
+    default_syncthing_inbox_dir,
+)
+
 log = logging.getLogger(__name__)
 
 _DURATION_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([smhd]?)\s*$", re.IGNORECASE)
@@ -21,18 +57,15 @@ _HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 
 
 def _default_inbox_dir() -> Path:
-    return Path.home() / "agent-shared" / "inbox" / "signal"
+    return default_signal_inbox_dir()
 
 
 def _default_syncthing_inbox_dir() -> Path:
-    return Path.home() / "device" / "inbox"
+    return default_syncthing_inbox_dir()
 
 
 def _default_desktop_bridge_socket() -> Path:
-    runtime = os.environ.get("XDG_RUNTIME_DIR", "").strip()
-    if runtime:
-        return Path(runtime) / "mypai" / "desktop-bridge" / "desktop-bridge.sock"
-    return Path(f"/run/user/{os.getuid()}/mypai/desktop-bridge/desktop-bridge.sock")
+    return default_desktop_bridge_socket()
 
 
 def _expand_path(value: str | Path) -> Path:
@@ -119,8 +152,10 @@ class MobileBurstDndConfig(BaseModel):
 class PresenceConfig(BaseModel):
     """Presence resolution thresholds and desktop bridge settings."""
 
-    desktop_idle_afk_seconds: int = Field(default=300, ge=10, le=86400)
-    desktop_return_debounce_seconds: float = Field(default=5.0, ge=0.0, le=300.0)
+    desktop_idle_afk_seconds: int = Field(default=DEFAULT_DESKTOP_IDLE_AFK_SECONDS, ge=10, le=86400)
+    desktop_return_debounce_seconds: float = Field(
+        default=DEFAULT_DESKTOP_RETURN_DEBOUNCE_SECONDS, ge=0.0, le=300.0
+    )
     desktop_bridge_socket: Path = Field(default_factory=_default_desktop_bridge_socket)
     mobile_silent_hours: SilentHoursConfig = Field(default_factory=SilentHoursConfig)
     mobile_burst_dnd: MobileBurstDndConfig = Field(default_factory=MobileBurstDndConfig)
@@ -137,9 +172,9 @@ class PresenceConfig(BaseModel):
 class RoutingConfig(BaseModel):
     """Track 2 unified approval/ask/notification routing knobs."""
 
-    controller_sla_seconds: float = Field(default=30.0, ge=1.0, le=300.0)
-    default_approval_ttl_seconds: int = Field(default=300, ge=5, le=86400)
-    deferred_digest_max_items: int = Field(default=25, ge=1, le=200)
+    controller_sla_seconds: float = Field(default=DEFAULT_CONTROLLER_SLA_SECONDS, ge=1.0, le=300.0)
+    default_approval_ttl_seconds: int = Field(default=DEFAULT_APPROVAL_TTL_SECONDS, ge=5, le=86400)
+    deferred_digest_max_items: int = Field(default=DEFAULT_DEFERRED_DIGEST_MAX_ITEMS, ge=1, le=200)
     parked_return_banner: bool = True
 
 
@@ -150,12 +185,14 @@ class SignalSectionConfig(BaseModel):
 
 
 class SyncthingConfig(BaseModel):
-    """Syncthing drop-folder watcher knobs (activated in M5)."""
+    """Syncthing drop-folder watcher knobs."""
 
-    enabled: bool = False
+    enabled: bool = True
     inbox_dir: Path = Field(default_factory=_default_syncthing_inbox_dir)
-    debounce_seconds: float = Field(default=4.0, ge=0.5, le=60.0)
-    storm_threshold_files: int = Field(default=5, ge=2, le=100)
+    debounce_seconds: float = Field(default=DEFAULT_SYNCTHING_DEBOUNCE_SECONDS, ge=0.5, le=60.0)
+    storm_threshold_files: int = Field(
+        default=DEFAULT_SYNCTHING_STORM_THRESHOLD_FILES, ge=2, le=100
+    )
 
     @field_validator("inbox_dir", mode="before")
     @classmethod
@@ -169,8 +206,8 @@ class UiConfig(BaseModel):
     """Read-only control-plane Web UI settings (:22085/ui)."""
 
     enabled: bool = True
-    pulse_url: str = "http://127.0.0.1:31337"
-    syncthing_url: str = "http://127.0.0.1:8384"
+    pulse_url: str = DEFAULT_PULSE_BASE_URL
+    syncthing_url: str = DEFAULT_SYNCTHING_URL
 
 
 class NamedSessionConfig(BaseModel):
@@ -180,14 +217,10 @@ class NamedSessionConfig(BaseModel):
     kind: Literal["chat", "agent"] = "agent"
     enabled: bool = True
     start: Literal["on_demand", "always"] = "on_demand"
-    unload_on_idle: float | None = 3600.0
+    unload_on_idle: float | None = DEFAULT_SESSION_UNLOAD_IDLE_SECONDS
     bin: str = "lifeos"
     config_overlay: Path | None = None
-    cwd: Path = Field(
-        default_factory=lambda: _expand_path(
-            os.environ.get("LIFEOS_CWD", str(Path.home() / "agent-private" / "lifeos"))
-        ),
-    )
+    cwd: Path = Field(default_factory=default_lifeos_cwd)
     peers_role: Literal["limited", "normal", "coordinator", "admin"] = "normal"
     approver: str | None = None
     quiet: bool = True
@@ -243,16 +276,20 @@ class NamedSessionConfig(BaseModel):
         return str(_expand_path(self.bin)) if ("/" in self.bin or "$" in self.bin) else self.bin
 
     def resolved_preamble(self, default: str = "") -> str:
-        """Return explicit inline preamble, preamble_file contents, or fallback default."""
+        """Return explicit inline preamble, preamble_file contents (fail closed if missing), or default."""
         if self.preamble is not None:
             return self.preamble
         if self.preamble_file is not None:
-            try:
-                return self.preamble_file.read_text(encoding="utf-8")
-            except OSError:
-                log.warning(
-                    "Session %s: could not read preamble_file %s", self.name, self.preamble_file
+            if not self.preamble_file.is_file():
+                raise FileNotFoundError(
+                    f"Session {self.name}: preamble_file not found: {self.preamble_file}"
                 )
+            text = self.preamble_file.read_text(encoding="utf-8")
+            if not text.strip():
+                raise ValueError(
+                    f"Session {self.name}: preamble_file is empty: {self.preamble_file}"
+                )
+            return text
         return default
 
 
@@ -309,8 +346,8 @@ class GatewayConfig(BaseSettings):
         extra="ignore",
     )
 
-    host: str = "127.0.0.1"
-    port: int = 22085
+    host: str = DEFAULT_GATEWAY_HOST
+    port: int = DEFAULT_GATEWAY_PORT
     config_file: Path | None = Field(
         default_factory=lambda: _env_optional_path("MYPAI_GATEWAY_CONFIG_FILE"),
     )
@@ -331,21 +368,21 @@ class GatewayConfig(BaseSettings):
     postgres_dsn: str = Field(
         default_factory=lambda: os.environ.get(
             "MYPAI_POSTGRES_DSN",
-            "postgresql://mypai@127.0.0.1:5432/mypai_gateway",
+            DEFAULT_POSTGRES_DSN,
         ),
     )
-    signal_sse_url: str = "http://127.0.0.1:20888/api/v1/events"
-    signal_rpc_url: str = "http://127.0.0.1:20888/api/v1/rpc"
-    signal_rest_url: str = "http://127.0.0.1:20889"
+    signal_sse_url: str = f"{DEFAULT_SIGNAL_RPC_URL}/api/v1/events"
+    signal_rpc_url: str = f"{DEFAULT_SIGNAL_RPC_URL}/api/v1/rpc"
+    signal_rest_url: str = DEFAULT_SIGNAL_REST_URL
     signal_rest_token: str = Field(
         default_factory=lambda: os.environ.get("SIGNAL_REST_TOKEN", ""),
     )
     router_base_url: str = Field(
-        default_factory=lambda: os.environ.get("OPENAI_BASE_URL", "http://127.0.0.1:21080/v1"),
+        default_factory=lambda: os.environ.get("OPENAI_BASE_URL", DEFAULT_ROUTER_BASE_URL),
     )
-    dagu_base_url: str = "http://127.0.0.1:22080"
+    dagu_base_url: str = DEFAULT_DAGU_BASE_URL
     dagu_auth_user: str = Field(
-        default_factory=lambda: os.environ.get("DAGU_AUTH_BASIC_USERNAME", "mypai"),
+        default_factory=lambda: os.environ.get("DAGU_AUTH_BASIC_USERNAME", DEFAULT_DAGU_AUTH_USER),
     )
     dagu_auth_password: str = Field(
         default_factory=lambda: os.environ.get("DAGU_AUTH_BASIC_PASSWORD", ""),
@@ -355,42 +392,44 @@ class GatewayConfig(BaseSettings):
     inbox_dir: Path = Field(default_factory=_default_inbox_dir)
     max_attachment_bytes: int = 50 * 1024 * 1024  # 50 MiB
     attachment_ttl_seconds: int = 900  # 15 min
-    whisper_model: str = "whisper-1"
+    whisper_model: str = DEFAULT_STT_MODEL
     whisper_timeout_seconds: float = 60.0
 
     # Timing & pacing
     outbound_pace_seconds: float = 0.25
-    outbound_chunk_chars: int = 3500
+    outbound_chunk_chars: int = DEFAULT_OUTBOUND_CHUNK_CHARS
     outbound_idempotency_ttl_seconds: int = 600  # 10 min
     attachment_grace_seconds: float = 5.0
     coalesce_window_seconds: float = 2.5
     coalesce_max_seconds: float = 8.0
-    approval_default_ttl_seconds: int = 300
+    approval_default_ttl_seconds: int = DEFAULT_APPROVAL_TTL_SECONDS
     approval_reaper_interval_seconds: float = 10.0
-    bare_approval_max_age_seconds: int = 300
+    bare_approval_max_age_seconds: int = DEFAULT_APPROVAL_TTL_SECONDS
     seed_default_ttl_seconds: int = 86400  # 24 h
-    gateway_event_ttl_seconds: int = 14 * 86400  # 14 d
+    gateway_event_ttl_seconds: int = DEFAULT_GATEWAY_EVENT_TTL_SECONDS  # 14 d
     sse_reconnect_min_seconds: float = 1.0
     sse_reconnect_max_seconds: float = 30.0
     allow_bare_single_approval: bool = True
 
     # Phase 4/5: Chat recall & runtime defaults (named sessions live in config/gateway.yml)
-    chat_turn_timeout_seconds: float = 300.0  # 5 min max wait per RPC turn
+    chat_turn_timeout_seconds: float = (
+        DEFAULT_SESSION_TURN_TIMEOUT_SECONDS  # 5 min max wait per RPC turn
+    )
     chat_typing_delay_seconds: float = 5.0
     chat_typing_interval_seconds: float = 10.0
-    chat_embedding_model: str = "qwen3-embedding"
+    chat_embedding_model: str = DEFAULT_EMBED_MODEL
     chat_summary_model: str = Field(
         default_factory=lambda: os.environ.get(
             "LIFEOS_TOOLS_MODEL_NAME",
-            "qwen3.8-flash-next",
+            DEFAULT_LOCAL_CHAT_MODEL,
         ),
     )
-    chat_recall_summary_limit: int = 4
-    chat_recall_turn_limit: int = 4
-    chat_recent_turn_limit: int = 10
+    chat_recall_summary_limit: int = DEFAULT_CHAT_RECALL_SUMMARY_LIMIT
+    chat_recall_turn_limit: int = DEFAULT_CHAT_RECALL_TURN_LIMIT
+    chat_recent_turn_limit: int = DEFAULT_CHAT_RECENT_TURN_LIMIT
     omp_daemon_dir: Path = Field(
         default_factory=lambda: Path(
-            os.environ.get("OMP_DAEMON_DIR", str(Path.home() / ".omp" / "run" / "daemon"))
+            os.environ.get("OMP_DAEMON_DIR", str(default_omp_daemon_dir()))
         ),
     )
 
@@ -411,38 +450,31 @@ class GatewayConfig(BaseSettings):
         self.approval_default_ttl_seconds = file_cfg.routing.default_approval_ttl_seconds
 
 
-def resolve_config_file(explicit: Path | None = None) -> Path | None:
-    """Find the active gateway.yml in standard priority order (never falls back to mypai.yml)."""
+def resolve_config_file(explicit: Path | None = None) -> Path:
+    """Resolve the canonical gateway.yml path (explicit -> MYPAI_GATEWAY_CONFIG_FILE -> ~/.config/mypai/gateway.yml)."""
     if explicit is not None:
         return _expand_path(explicit)
     env_path = _env_optional_path("MYPAI_GATEWAY_CONFIG_FILE")
     if env_path is not None:
         return env_path
-    candidates: list[Path] = [
-        Path.home() / ".config" / "mypai" / "gateway.yml",
-    ]
-    install_src = os.environ.get("LAUNCHER_INSTALL_SOURCE", "").strip()
-    if install_src:
-        candidates.append(_expand_path(install_src) / "config" / "gateway.yml")
-    candidates.append(Path.home() / "agent-shared" / "code" / "mypai" / "config" / "gateway.yml")
-    for candidate in candidates:
-        if candidate.is_file():
-            return candidate
-    return None
+    return default_gateway_config_path()
 
 
 def load_gateway_file(config_file: Path | None) -> GatewayFileConfig:
-    """Load config/gateway.yml explicitly (no silent fallbacks or legacy mypai.yml guessing)."""
+    """Load config/gateway.yml explicitly (fail closed if missing or empty)."""
     if config_file is None:
-        return GatewayFileConfig()
+        config_file = resolve_config_file()
 
     resolved = _expand_path(config_file)
     if not resolved.is_file():
-        raise FileNotFoundError(f"Gateway config file not found: {resolved}")
+        raise FileNotFoundError(
+            f"Gateway config file not found: {resolved} "
+            "(deploy via `sandbox-ctl install mypai --new-config-from .` or pass --config)"
+        )
 
     raw = yaml.safe_load(resolved.read_text(encoding="utf-8"))
     if raw is None:
-        return GatewayFileConfig()
+        raise ValueError(f"{resolved}: gateway config file is empty")
     if not isinstance(raw, dict):
         raise ValueError(f"{resolved}: top-level YAML document must be a mapping")
     if "gateway" in raw and "sessions" not in raw:

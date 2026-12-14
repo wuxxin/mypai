@@ -14,7 +14,7 @@ from typing import Any
 
 import httpx
 
-DEFAULT_DAGU_MCP_URL = "http://127.0.0.1:22080/mcp"
+from mypai.defaults import DEFAULT_DAGU_AUTH_USER, DEFAULT_DAGU_MCP_URL
 
 TOOL_EXAMPLES: dict[str, str] = {
     "dagu_read": 'Example: {"target": "dags"} or {"target": "runs", "name": "morning-brief"}',
@@ -87,7 +87,7 @@ class DaguMcpProxy:
         self,
         url: str,
         *,
-        username: str = "mypai",
+        username: str = DEFAULT_DAGU_AUTH_USER,
         password: str = "",
         client: httpx.Client | None = None,
     ) -> None:
@@ -191,7 +191,7 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
     proxy = DaguMcpProxy(
         args.url,
-        username=os.environ.get("DAGU_AUTH_BASIC_USERNAME", "mypai"),
+        username=os.environ.get("DAGU_AUTH_BASIC_USERNAME", DEFAULT_DAGU_AUTH_USER),
         password=os.environ.get("DAGU_AUTH_BASIC_PASSWORD", ""),
     )
     proxy.run_stdio()

@@ -1,6 +1,6 @@
 # MyPAI MCP Servers
 
-MyPAI exposes four Arch-Python stdio MCP servers (the **MCP spine**). Every entrypoint in `bin/` ends in `-mcp`; the `mcpServers` key drops the suffix. All four are configured identically in [`omp/agent/mcp.json`](../omp/agent/mcp.json) (`omp` / `lifeos`) and [`gemini/config/mcp_config.json`](../gemini/config/mcp_config.json) (Antigravity / `agy`), resolved via `PATH` (`~/.local/bin`).
+MyPAI exposes four Arch-Python stdio MCP servers (the **MCP spine**). Every entrypoint in `bin/` ends in `-mcp`; the `mcpServers` key drops the suffix. All four are configured identically in [`omp/agent/mcp.json`](../omp/agent/mcp.json) (`omp` / `lifeos`) and [`gemini/config/mcp_config.json`](../gemini/config/mcp_config.json) (Antigravity / `agy`), resolved via `PATH` (`~/.local/bin`, importing `mypai` from `~/.local/share/mypai/src`).
 
 | Key | Binary | Source | Backend | Tools |
 | :--- | :--- | :--- | :--- | :--- |
@@ -16,7 +16,7 @@ flowchart LR
     subgraph Callers
         OMP["omp / lifeos"]
         AGY["Antigravity / agy"]
-        W["Workers (ephemeral-*, claude-shim)"]
+        W["Workers (omp-call --ephemeral, agy-call --ephemeral, claude-shim)"]
     end
     OMP & AGY --> LT["local-tools"] & PE["peers"] & PR["principal"] & WF["workflow"]
     W -- "--only-mcp=local-tools" --> LT
@@ -52,7 +52,7 @@ Cross-session visibility, steering, and delegation. Eager-connects to `~/.omp/ru
 | `start_peer` | Start a gateway session (`session:<name>`) via `POST :22085/v1/sessions/{name}/start` |
 | `abort_peer` | Abort the current turn of a managed peer |
 | `stop_peer` | Gracefully stop a managed peer or session |
-| `run_once` | One-shot JSON task via `ephemeral-omp`, `ephemeral-lifeos`, or `ephemeral-agy` |
+| `run_once` | One-shot JSON task via `omp-call --local --ephemeral` (or `--lifeos`) or `agy-call --ephemeral` |
 
 ### Trust roles (`--role` / `PEERS_ROLE`)
 
@@ -67,7 +67,7 @@ Cross-session visibility, steering, and delegation. Eager-connects to `~/.omp/ru
 
 ## `principal` (`principal-mcp`)
 
-Reaches the principal through `mypai-principal-gateway`, which routes across GNOME Desktop and Signal. `MYPAI_PRINCIPAL_SOURCE` tags each call.
+Reaches the principal through `mypai-principal-gateway`, which routes across GNOME Desktop and Signal. `MYPAI_PRINCIPAL_SOURCE` (alongside auto-exported `MYPAI_CALLER_{SOURCE,TYPE,LLM}` from `omp-call`, `agy-call`, and `workflow-{approval,notify}`) tags each call.
 
 | Tool | Purpose |
 | :--- | :--- |
@@ -94,8 +94,8 @@ Proxy for Dagu's built-in MCP (`dagu_read`, `dagu_change`, `dagu_execute`), with
 ## Recursion Guard and Per-Harness Exposure
 
 - Interactive `omp`/`lifeos` and Antigravity load all four servers.
-- Workers (`ephemeral-omp`, `ephemeral-lifeos`, `claude-shim`) pin `--only-mcp=local-tools`. An **empty** `--only-mcp=` loads *all* servers, so use `--no-tools` to disable MCP entirely.
-- `ephemeral-agy` exports `AGY_EPHEMERAL=1`; `peers-mcp`, `workflow-mcp`, and `principal-mcp` then exit `1` immediately, avoiding 90 s connect hangs and cross-harness recursion. `local-tools` stays usable.
+- Workers (`omp-call --local --ephemeral`, `omp-call --local --lifeos --ephemeral`, `claude-shim`) pin `--only-mcp=local-tools`. An **empty** `--only-mcp=` loads *all* servers, so use `--no-tools` to disable MCP entirely.
+- `agy-call --ephemeral` (and `--workflow`) exports `AGY_EPHEMERAL=1`; `peers-mcp`, `workflow-mcp`, and `principal-mcp` then exit `1` immediately, avoiding 90 s connect hangs and cross-harness recursion. `local-tools` stays usable.
 - Gateway named sessions get their role from `peers_role` in [`config/gateway.yml`](../config/gateway.yml): `principal-chat` is `coordinator`, `peer-controller` is `normal` (and runs with `--no-tools`).
 
 See [Execution Tiers](execution-tiers.md) for the full caller matrix.

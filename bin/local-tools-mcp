@@ -9,14 +9,16 @@ from pathlib import Path
 
 
 def _bootstrap_src() -> None:
-    candidates = [
-        os.environ.get("MYPAI_SRC_DIR"),
-        str(Path(__file__).resolve().parent.parent / "src"),
-        str(Path.home() / "agent-shared" / "code" / "mypai" / "src"),
-    ]
-    for candidate in candidates:
-        if candidate and Path(candidate).is_dir() and candidate not in sys.path:
-            sys.path.insert(0, candidate)
+    try:
+        import mypai  # noqa: F401
+
+        return
+    except ImportError:
+        pass
+    xdg_data = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
+    for candidate in (xdg_data / "mypai" / "src", Path(__file__).resolve().parent.parent / "src"):
+        if candidate.is_dir() and str(candidate) not in sys.path:
+            sys.path.insert(0, str(candidate))
 
 
 if __name__ == "__main__":
