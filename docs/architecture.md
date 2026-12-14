@@ -29,16 +29,17 @@ flowchart TD
     subgraph SB["mypai sandbox (sandbox-ctl, mypai.yml)"]
         GW["mypai-principal-gateway :22085<br/>7-level router · approvals · routing · sessions"]
         Chat["principal-chat / peer-controller<br/>omp --mode rpc, on demand"]
-        Dagu["Dagu :22080<br/>local conc=1 · cloud conc=2"]
+        Dagu["mypai-dagu :22080<br/>coordinator :50055 · cloud lane (no lifeos mount)"]
+        DaguLocal["mypai-dagu-local<br/>worker lane=local,lifeos=true (conc=1)"]
         Pulse["LifeOS Pulse :31337<br/>hooks · observability"]
         Mesh["omp daemon.sock<br/>agents room v3"]
         MCP["MCP spine<br/>local-tools · peers · principal · workflow"]
-        Tiers["Workers<br/>claude-shim · ephemeral-omp/lifeos/agy"]
+        Tiers["Workers<br/>claude-shim · omp-call · agy-call"]
     end
 
-    subgraph FS["Filesystem boundary"]
+    subgraph FS["Filesystem boundary (kernel mounts)"]
         Shared["~/agent-shared<br/>code · inbox/signal"]
-        Priv["~/agent-private/lifeos<br/>USER · MEMORY (local-only)"]
+        Priv["~/agent-private/lifeos<br/>USER · MEMORY (local-lifeos · gateway · pulse · dagu-local only)"]
     end
 
     Phone <--> Sig <--> GW
@@ -54,7 +55,8 @@ flowchart TD
     Chat <--> Mesh
     Chat --> MCP
     GW <--> Dagu
-    Dagu --> Tiers
+    Dagu -- "gRPC :50055" --> DaguLocal
+    Dagu & DaguLocal --> Tiers
     Tiers -- "local-tools only" --> Inf
     MCP -- "local-tools" --> Inf
     MCP -- "principal" --> GW
@@ -62,11 +64,13 @@ flowchart TD
     MCP -- "peers" --> Mesh
     Pulse -.-> Priv
     Chat -- "local only" --> Priv
+    GW -. "private: [lifeos]" .-> Priv
+    DaguLocal -. "private: [lifeos]" .-> Priv
     Term & GUI & Tiers --> Shared
     GW -- "stage attachments" --> Shared
 
     KPXC -. "secrets" .-> SB
-    SP -. "dbus-secrets.sock" .-> Dagu
+    SP -. "dbus-secrets.sock (no dagu-local)" .-> Dagu
     DB -. "desktop-bridge.sock" .-> GW
 ```
 
@@ -74,11 +78,11 @@ flowchart TD
 
 1. **Lean RAM budget (~170–220 MiB for the whole control plane).** Strata holds the `qwen3.8-flash-next` MoE in RAM and page cache. New daemons must be slim: no Docker, no JVM, no duplicate databases. Gateway chat sessions are on demand (`0 MiB` when idle).
 2. **Strict single-slot local inference.** `local-router` (`:21080`) fronts Strata (`concurrency=1`), so cloud work is separated in Dagu (`cloud` queue) and VRAM co-running follows [Host Topology](host-topology.md#4-vram-ram-co-running-allocation-map).
-3. **One unified sandbox (`mypai`).** `omp`, `lifeos`, `agy`, `antigravity`, and `ephemeral-*` share one `sandbox-ctl` sandbox with positive capabilities and in-memory secrets ([Sandbox Manifests](sandbox-manifests.md)).
+3. **One unified sandbox (`mypai`).** `omp`, `lifeos`, `agy`, `antigravity`, `omp-call`, and `agy-call` share one `sandbox-ctl` sandbox with positive capabilities and in-memory secrets ([Sandbox Manifests](sandbox-manifests.md)); `private: [lifeos]` is removed from `general.mounts` and mounted explicitly only on `profiles.local-lifeos`, `mypai-gateway`, `mypai-pulse`, and `mypai-dagu-local`.
 4. **Deterministic gateway first.** Reactions, swipe-replies, slash commands, polls, and attachments never wake an LLM; only plain chat does ([Principal Gateway](principal-gateway.md)).
 5. **Four-server MCP spine, no recursion.** Workers get only `local-tools` ([MCP Servers](mcp-servers.md), [Execution Tiers](execution-tiers.md)).
-6. **Dagu owns time.** All cron and multi-step workflows run in Dagu; Pulse is only the hooks/observability HTTP server ([Services](services.md)).
-7. **Privacy firewall.** `~/agent-private/lifeos` (`USER`, `MEMORY`) is local-inference only. The `peers` server supports `limited` + `--scope=sanitized` for cloud agents, but the Antigravity GUI is currently configured `--role=admin --scope=local` (a temporary relaxation for steering local sessions); LifeOS sessions pin every model role to local `llama.cpp`. See [Security Boundaries](#4-security-boundaries).
+6. **Dagu owns time and splits local vs. cloud.** All cron and multi-step workflows run in Dagu (`mypai-dagu` coordinator/cloud engine without a `lifeos` mount + `mypai-dagu-local` worker with `private: [lifeos]` and no keyring proxy); Pulse is only the hooks/observability HTTP server ([Services](services.md)).
+7. **Privacy firewall.** `~/agent-private/lifeos` (`USER`, `MEMORY`) is kernel-isolated (`sandbox-ctl` mounts) from cloud harnesses (`antigravity`, `agy-call`, `omp-call --cloud`, `mypai-dagu` cloud steps) and plain `omp`. `peers-mcp` uses a single monotonic 4-tier role ladder (`limited|peer|coordinator|admin`, no `--scope` or `--allow-lifeos-delegate`): interactive `antigravity` GUI and interactive `omp`/`lifeos` terminals run as `admin` (`principal-chat` = `coordinator`, `peer-controller` = `peer`), allowing cloud agents to collaborate with live local `lifeos` peers without reading private files directly. LifeOS sessions pin every model role to local `llama.cpp`. See [Security Boundaries & Local-vs-Cloud Matrix](#4-security-boundaries-local-vs-cloud-matrix).
 8. **One source of truth.** Every config, prompt, and manifest has one canonical home in the repo; live `~/.omp`, `~/.gemini`, `~/.config/{mypai,dagu,systemd/user}` and `~/.local/bin` are derived copies deployed by `sandbox-ctl install mypai --new-config-from .`.
 9. **Python governance.** Prefer Arch/AUR packages over `uv` venvs for any Python component; escalate dependency choices before implementing.
 
@@ -97,23 +101,28 @@ flowchart TD
 | Diagrams | focused schematics | [Diagrams](diagrams.md) |
 | Verification | live E2E battery | [E2E Testing](e2e-testing.md) |
 
-## 4. Security Boundaries
+## 4. Security Boundaries & Local-vs-Cloud Matrix
 
-The goals are: do not accidentally delete host files, do not exfiltrate secrets, and keep LifeOS data on local inference. Which mechanism enforces what:
+Every boundary in MyPAI is explicitly classified as **Real** (kernel- or auth-enforced), **Convention** (policy, config, or prompt), or **Irrelevant** (accepted low risk on `127.0.0.1`):
 
-| Boundary | Kind | Mechanism |
-| :--- | :--- | :--- |
-| Host files vs agents | Real | `sandbox-ctl` (systemd / bwrap) mounts: only `~/agent-shared`, `~/agent-private` (via `private_basepath`), `~/device` where declared |
-| Secrets | Real | KeePassXC → RAM-only env files; unit files never hold secrets; `org.freedesktop.Secret.*` only through the filtered proxy, mounted into `mypai-dagu` and `headless-agy` only |
-| Gateway API | Real | `127.0.0.1` bind, Bearer token on all routes except `/health`, single `SIGNAL_OWNER_UUID` allowlist |
-| Desktop actions | Real | `desktop-bridge.sock` mounted only into the gateway; the bridge has no keyring access |
-| Tool approvals | Real | `OmpHooksBridge` `PreToolUse` → gateway approvals, `HIGH-RISK` double-channel |
-| LifeOS private data stays local | Convention + config | LifeOS `modelRoles` all `llama.cpp`; `claude-shim` blocks `CLOUD_PROVIDERS`; `peers` `limited` role gates `~/agent-private` (not applied to the current admin Antigravity config) |
-| Cloud agents reading private data | Convention | Same filesystem mount within the sandbox, so not enforced by the kernel; agents talk through `peers`/`principal` instead of reading private files |
-| MCP recursion | Real | `--only-mcp=local-tools`, `AGY_EPHEMERAL=1` fail-fast |
+| Boundary | Kind | Enforcement Mechanism |
+| :--- | :---: | :--- |
+| Host files outside `~/agent-shared`, `/data/download`, `~/public` | **Real** | `sandbox-ctl` bwrap/systemd mounts |
+| Private LifeOS files (`~/agent-private/lifeos`) vs. interactive cloud (`antigravity`, `agy-call`, `omp-call --cloud`) & plain `omp` | **Real** | Removed from `general.mounts`; mounted **only** in `profiles.local-lifeos` (`omp-call --local --lifeos` / `lifeos`), `mypai-gateway`, `mypai-pulse`, and `mypai-dagu-local` |
+| Private LifeOS files vs. Dagu cloud steps | **Real** | `mypai-dagu` (`dagu start-all` + gRPC coordinator `127.0.0.1:50055`, `--peer.insecure`) has **no** `lifeos` mount and nulls `LIFEOS_*` env vars; `mypai-dagu-local` (`dagu worker --worker.id=local-lifeos --worker.labels=lane=local,lifeos=true --worker.max-active-runs=1`) mounts `private: [lifeos]` and has **no** `dbus-secrets-proxy` |
+| Write-secret & KeePassXC exfiltration | **Real** | KeePassXC never mounted in sandbox (secrets injected via RAM-only `%t/sandbox-ctl/*.env`); Signal secrets gateway-only; `GH_TOKEN`/`HF_TOKEN` in `general.secrets` are strictly **read-only** tokens (write tokens stay outside `mypai.yml`); `org.freedesktop.Secret.*` only via filtered `mypai-dbus-secrets-proxy` into `mypai-dagu` and `profiles.headless-agy` |
+| Gateway API, desktop actions & tool approvals | **Real** | `127.0.0.1` bind, Bearer token on all routes except `/health`, single `SIGNAL_OWNER_UUID` allowlist; `desktop-bridge.sock` mounted only in `mypai-gateway` (bridge has no keyring access); `OmpHooksBridge` `PreToolUse` → gateway approvals with `HIGH-RISK` CC (`cc_both` Desktop + Signal) |
+| Host-side `/system upgrade` & `/system restart` | **Real** | `desktop-bridge.sock` mounted only in `mypai-gateway`; bridge opt-in flag (`--enable-system-ops`, default OFF); mandatory host preflight + `HIGH-RISK` (`cc_both` Desktop + Signal) approval |
+| MCP recursion | **Real** | `--only-mcp=local-tools` on `omp` workers; `AGY_EPHEMERAL=1` fail-fast on `agy-call --ephemeral`/`--workflow` |
+| Loopback service tokens (`PRINCIPAL_GATEWAY_TOKEN`, `DAGU_AUTH_BASIC_PASSWORD`) in interactive agent env | **Irrelevant** | `127.0.0.1`-only tokens; useless off-host, required by MCP subprocesses (`principal-mcp`, `workflow-mcp`, `peers-mcp`) |
+| Cloud agents editing DAG YAML (`workflow-mcp:dagu_change`) | **Convention** | Full `workflow-mcp` kept for supervised interactive `antigravity` GUI; unattended cloud workers use `AGY_EPHEMERAL=1` / `--only-mcp=local-tools` (no `workflow-mcp`) |
+| Cloud ↔ local `lifeos` collaboration via `peers-mcp` | **Convention** | Cloud cannot read `~/agent-private/lifeos` directly (kernel mount isolation); collaborates via `peers-mcp` by messaging live local `lifeos` peers (`session:principal-chat` or terminal `lifeos`), which run locally (`llama.cpp`) and return sanitized answers |
 
-> [!NOTE]
-> Filesystem privacy inside the shared `mypai` sandbox is a convention backed by roles, not a hard boundary. A re-evaluation (real, convention, or irrelevant) is tracked in [Phase 6 Roadmap](todo.md#phase-6-roadmap-hardening-unification-local-inference-migration).
+### Kernel Mount Isolation, Dagu Split & `peers-mcp` Role Ladder
+
+- **Kernel mount isolation of `~/agent-private/lifeos`:** `private: [lifeos]` is excluded from `general.mounts` in [`mypai.yml`](../mypai.yml). Only `profiles.local-lifeos`, `mypai-gateway`, `mypai-pulse`, and `mypai-dagu-local` mount `~/agent-private/lifeos`. Inside the sandbox, `omp-call --local --lifeos` checks that `$LIFEOS_CONFIG_DIR` is mounted and fails closed otherwise, while `omp-call --cloud --lifeos` is hard-rejected at argument parsing.
+- **Dagu coordinator (`mypai-dagu`) vs. local worker (`mypai-dagu-local`):** `mypai-dagu` runs `dagu start-all` plus the gRPC coordinator (`127.0.0.1:50055 --peer.insecure`), mounts `dbus-secrets.sock` for headless cloud `agy-call --workflow` steps, and has neither a `lifeos` mount nor global `LIFEOS_*` passthrough. LifeOS and local-only DAGs/sub-DAGs declare `worker_selector` (`lane: local` or `lane: local, lifeos: "true"`) and dispatch over gRPC to `mypai-dagu-local` (`max-active-runs=1`), which mounts `private: [lifeos]` and has zero `dbus-secrets-proxy` access.
+- **`peers-mcp` 4-tier monotonic role ladder (`--role` / `PEERS_ROLE`):** Replaces legacy `--scope` and `--allow-lifeos-delegate` with a single monotonic ladder: `limited` < `peer` < `coordinator` < `admin` (see [MCP Servers](mcp-servers.md#trust-roles-role-peers_role)). Interactive `antigravity` GUI and interactive `omp`/`lifeos` terminals run as `admin`, `principal-chat` runs as `coordinator`, and `peer-controller` runs as `peer`.
 
 ## 5. Where to Read Next
 

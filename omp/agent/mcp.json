@@ -10,7 +10,7 @@
       "type": "stdio",
       "command": "peers-mcp",
       "args": [
-        "--scope=local"
+        "--title=omp-peers"
       ]
     },
     "principal": {

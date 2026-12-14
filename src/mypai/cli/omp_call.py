@@ -237,7 +237,7 @@ def _collect_system_prompt(opts: OmpCallOptions, env: dict[str, str]) -> str:
 def _validate_lifeos_mount(env: dict[str, str]) -> tuple[Path, Path]:
     """Fail closed inside the sandbox when --lifeos is requested without ~/agent-private/lifeos."""
     lifeos_cfg_dir = Path(env.get("LIFEOS_CONFIG_DIR") or str(default_lifeos_cwd())).expanduser()
-    if not lifeos_cfg_dir.is_dir():
+    if not lifeos_cfg_dir.is_dir() or not any(lifeos_cfg_dir.iterdir()):
         raise FileNotFoundError(
             f"LifeOS private directory is not mounted/accessible in this sandbox: {lifeos_cfg_dir} "
             "(launch from the host with `lifeos` or `omp-call --local --lifeos`)"
@@ -329,9 +329,6 @@ def main(argv: list[str] | None = None) -> int:
     if opts.silent:
         env["MYPAI_PRINCIPAL_ROUTING"] = "0"
         env["LIFEOS_NOTIFICATION_CHANNEL"] = "headless"
-    if opts.peers_role:
-        env["PEERS_ROLE"] = opts.peers_role
-
     headless_hint = bool(
         opts.rpc_mode
         or opts.ephemeral
@@ -341,6 +338,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     caller_type = infer_caller_type(workflow=opts.workflow, headless=headless_hint)
     env.update(build_caller_env(harness="omp", caller_type=caller_type, llm=opts.llm_mode))
+    if opts.peers_role:
+        env["PEERS_ROLE"] = opts.peers_role
+    elif caller_type == "interactive-terminal":
+        env.setdefault("PEERS_ROLE", "admin")
 
     # Build omp command
     cmd: list[str] = [omp_bin]

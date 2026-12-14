@@ -82,7 +82,7 @@ sessions:
       - "--no-context-files"
       - "--no-rules"
     cwd: $LIFEOS_CWD
-    peers_role: normal
+    peers_role: peer
     approver: null
     quiet: true
     restart_on_crash: false

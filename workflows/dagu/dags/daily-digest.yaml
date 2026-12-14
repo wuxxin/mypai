@@ -1,6 +1,9 @@
 description: "Scheduled LifeOS daily digest via omp-call --local --lifeos --workflow + proactive Principal Gateway conversation seed"
 schedule: "0 8 * * *"
 queue: local
+worker_selector:
+  lane: local
+  lifeos: "true"
 
 steps:
   - name: synthesize_digest

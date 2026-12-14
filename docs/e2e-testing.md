@@ -60,7 +60,7 @@ Ask the Antigravity agent to run, and report raw results:
 1. `local-tools:list_media_models` returns the router models (15 at last check).
 2. `principal:principal_gateway_health` returns `ok: true`, `db: true`, `sse_connected: true`.
 3. `workflow:dagu_read {"target": "dags"}` lists all 8 DAGs (`daily-digest`, `hybrid-coding`, `multimodal-ingest`, and the five `lifeos-*`); the scheduled ones `succeeded`.
-4. `peers:peers_policy` shows `role=admin`, `scope=local`.
+4. `peers:peers_policy` shows `role="admin"` (`can_talk_to_lifeos: true`, `can_manage_gateway_sessions: true`, `can_signal_external: true`).
 
 ## Part 2: Mesh Visibility
 
@@ -100,13 +100,13 @@ Three sub-tests, each must report `outcome: "woken"` or an equivalent delivered 
 
 Run `hybrid-coding` via `workflow:dagu_execute` (`start`, `wait:false`):
 
-1. `scout_spec` (`dagu-omp`, local Strata) → 2. `request_approval` (`dagu-approval` + native `approval:` gate on Desktop and Signal, `dagu://` callback) → 3. `implement_agy` (`dagu-agy`, `ephemeral-agy`, inherits `DBUS_SESSION_BUS_ADDRESS` from `env_passthrough`; no `peers`/`workflow`/`principal` MCP connect hang) → 4. `review_and_verify` (`dagu-omp`, local).
+1. `scout_spec` → `scout_spec_local` (`mypai-dagu-local`, `omp-call --local --workflow`, local Strata) → 2. `request_approval` (`workflow-approval` + native `approval:` gate on Desktop and Signal, `dagu://` callback) → 3. `implement_agy` (`mypai-dagu`, `agy-call --workflow`, inherits `DBUS_SESSION_BUS_ADDRESS` from `env_passthrough`, no `lifeos` mount, no `peers`/`workflow`/`principal` MCP connect hang) → 4. `review_and_verify` → `review_and_verify_local` (`mypai-dagu-local`, `omp-call --local --workflow`, local).
 
 Expect the run `succeeded`, Dagu link in Signal clickable (`http://127.0.0.1:22080/...`), and `peers:list_peers` showing the running step as `actable: false` while it ran.
 
 ## Part 7: Peer Controller and Routing
 
-1. `peer-controller` (`turn_timeout_seconds: 30`, `normal` role) returns strict JSON verdicts: auto-approve, rule-backed `ask` (`cited_rule` + `answer`), `escalate_high_risk`.
+1. `peer-controller` (`turn_timeout_seconds: 30`, `peer` role) returns strict JSON verdicts: auto-approve, rule-backed `ask` (`cited_rule` + `answer`), `escalate_high_risk`.
 2. `HIGH-RISK` bypasses the controller and goes straight to the principal.
 3. Controller unavailable → 30 s fail-safe escalates to the principal.
 

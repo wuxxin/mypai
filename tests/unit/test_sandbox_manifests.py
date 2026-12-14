@@ -69,6 +69,8 @@ def test_mypai_signal_syncthing_v2_manifests_and_isolation(
         "mypai-pulse-secrets.service",
         "mypai-dagu.service",
         "mypai-dagu-secrets.service",
+        "mypai-dagu-local.service",
+        "mypai-dagu-local-secrets.service",
     }
     assert expected_mypai == mypai_units
 
@@ -76,18 +78,41 @@ def test_mypai_signal_syncthing_v2_manifests_and_isolation(
     gw_text = (u_dir / "mypai-gateway.service").read_text(encoding="utf-8")
     pulse_text = (u_dir / "mypai-pulse.service").read_text(encoding="utf-8")
     dagu_text = (u_dir / "mypai-dagu.service").read_text(encoding="utf-8")
+    dagu_local_text = (u_dir / "mypai-dagu-local.service").read_text(encoding="utf-8")
     assert "mypai/desktop-bridge" in gw_text
     assert "mypai/dbus-secrets" not in gw_text
     assert "mypai/dbus-secrets" not in pulse_text
     assert "mypai/desktop-bridge" not in pulse_text
     assert "mypai/dbus-secrets" in dagu_text
     assert "DBUS_SESSION_BUS_ADDRESS=unix:path=" in dagu_text
+    assert "--coordinator.host 127.0.0.1" in dagu_text
+    assert "--coordinator.port 50055" in dagu_text
+    assert "--peer.insecure" in dagu_text
+    assert "mypai/dbus-secrets" not in dagu_local_text
+    assert "mypai/desktop-bridge" not in dagu_local_text
+    assert "--worker.labels lane=local,lifeos=true" in dagu_local_text
+    assert "--worker.max-active-runs 1" in dagu_local_text
 
-    # Default interactive profile must NOT get dbus-secrets; headless-agy MUST
+    # Kernel mount isolation: ~/agent-private/lifeos ONLY in local-lifeos, gateway, pulse, dagu-local
+    lifeos_bind = f"BindPaths={home}/agent-private/lifeos:{home}/agent-private/lifeos"
+    assert lifeos_bind in gw_text
+    assert lifeos_bind in pulse_text
+    assert lifeos_bind in dagu_local_text
+    assert lifeos_bind not in dagu_text
+    assert "LIFEOS_CWD=" not in dagu_text
+
+    # Default & cloud profiles must NOT get lifeos or dbus-secrets (except headless-agy gets dbus-secrets)
     prof_default = sctl.build_effective_profile(mypai_cfg)
     assert prof_default.expose_sockets == []
+    assert prof_default.mounts.private == []
+    prof_gui = sctl.build_effective_profile(mypai_cfg, profile_name="antigravity-gui")
+    assert prof_gui.mounts.private == []
     prof_headless = sctl.build_effective_profile(mypai_cfg, profile_name="headless-agy")
     assert [Path(s.dst).name for s in prof_headless.expose_sockets] == ["dbus-secrets"]
+    assert prof_headless.mounts.private == []
+    prof_lifeos = sctl.build_effective_profile(mypai_cfg, profile_name="local-lifeos")
+    assert prof_lifeos.mounts.private == ["lifeos"]
+    assert prof_lifeos.expose_sockets == []
 
     # Timer delay & slice resource weights
     assert "OnActiveSec=60s" in (u_dir / "mypai.timer").read_text(encoding="utf-8")
@@ -125,10 +150,13 @@ def test_mypai_signal_syncthing_v2_manifests_and_isolation(
     assert f"BindPaths={home}/.config/syncthing:{home}/.config/syncthing" in st_text
     assert f"BindPaths={home}/.local/state/syncthing:{home}/.local/state/syncthing" in st_text
 
-    # 4. Dagu env_passthrough must preserve DBUS_SESSION_BUS_ADDRESS for mypai-dbus-secrets-proxy
+    # 4. Dagu config: preserve DBUS_SESSION_BUS_ADDRESS, enable coordinator, no global LIFEOS_ passthrough
     dagu_cfg = sctl._yaml_load(
         (REPO_ROOT / "workflows" / "dagu" / "config.yaml").read_text("utf-8")
     )
     passthrough = set(dagu_cfg.get("env_passthrough") or [])
     assert "DBUS_SESSION_BUS_ADDRESS" in passthrough
     assert "XDG_RUNTIME_DIR" in passthrough
+    assert "LIFEOS_" not in (dagu_cfg.get("env_passthrough_prefixes") or [])
+    assert (dagu_cfg.get("coordinator") or {}).get("port") == 50055
+    assert (dagu_cfg.get("peer") or {}).get("insecure") is True

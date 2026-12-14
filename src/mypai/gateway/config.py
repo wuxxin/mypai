@@ -221,7 +221,7 @@ class NamedSessionConfig(BaseModel):
     bin: str = "lifeos"
     config_overlay: Path | None = None
     cwd: Path = Field(default_factory=default_lifeos_cwd)
-    peers_role: Literal["limited", "normal", "coordinator", "admin"] = "normal"
+    peers_role: Literal["limited", "peer", "coordinator", "admin"] = "peer"
     approver: str | None = None
     quiet: bool = True
     skip_default_lifeos_prompt: bool = False

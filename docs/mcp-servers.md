@@ -44,26 +44,30 @@ Cross-session visibility, steering, and delegation. Eager-connects to `~/.omp/ru
 
 | Tool | Purpose |
 | :--- | :--- |
-| `peers_policy` | Show the effective role, scope, and per-tool permissions |
-| `list_peers` | Flat `ps`-style `agents[]` + `caller` + role-computed `actions[]` (mesh terminals, `session:<name>` gateway sessions, `omp-rpc`/`agy-acp` workers, running Dagu steps as `dagu:<dag>/<run>` with `actable: false`) |
+| `peers_policy` | Show the effective monotonic role, capabilities, `allowed_cwds`, and mesh status |
+| `list_peers` | Flat `ps`-style `agents[]` + `caller` + role-computed `actions[]` (mesh terminals, `session:<name>` gateway sessions, `omp-rpc`/`lifeos-rpc`/`agy-acp` workers, running Dagu steps as `dagu:<dag>/<run>` with `actable: false`) |
 | `send_peer` | Message a peer (mesh packet, RPC steer/follow-up, ACP prompt) |
 | `read_inbox` | Read replies from managed workers |
-| `spawn_peer` | Start a persistent worker (`omp-rpc` or `agy-acp`) |
+| `spawn_peer` | Start a persistent worker (`omp-rpc`, `lifeos-rpc`, or `agy-acp`) |
 | `start_peer` | Start a gateway session (`session:<name>`) via `POST :22085/v1/sessions/{name}/start` |
 | `abort_peer` | Abort the current turn of a managed peer |
 | `stop_peer` | Gracefully stop a managed peer or session |
-| `run_once` | One-shot JSON task via `omp-call --local --ephemeral` (or `--lifeos`) or `agy-call --ephemeral` |
+| `run_once` | One-shot JSON task via `omp-call --local --ephemeral` or `agy-call --ephemeral` |
 
-### Trust roles (`--role` / `PEERS_ROLE`)
+### Trust Roles (`--role` / `PEERS_ROLE`)
 
-| Role | Default for | Capabilities |
-| :--- | :--- | :--- |
-| `limited` | `--scope=sanitized` | Respects scope; `~/agent-shared` allowed, `~/agent-private` gated by `--allow-lifeos-delegate` |
-| `normal` | `--scope=local` | List, send, spawn, `run_once`; full `~/agent-private` visibility |
-| `coordinator` | `principal-chat` (`peers_role` in `config/gateway.yml`) | `normal` + graceful `start`/`stop`/`abort` of sessions, workers, and Dagu runs |
-| `admin` | Antigravity GUI (`--role=admin`) | `coordinator` + `SIGINT`/`SIGTERM` on external PIDs |
+`peers-mcp` uses a single monotonic 4-tier role ladder (`limited < peer < coordinator < admin`, defaulting to `limited` when neither `--role` nor `PEERS_ROLE` is set; legacy `--scope`, `--allow-lifeos-delegate`, and `normal` are removed):
 
-`abort_peer` and `stop_peer` are ownership-gated for managed workers; external terminals are protected unless `admin`. The `limited` role may touch `~/agent-private` only with `--allow-lifeos-delegate` or `PEERS_ALLOW_LIFEOS_DELEGATE=1` (no config file). Dagu run listing uses the numeric filter `status=1`.
+| Tier | Inspect & `~/agent-shared` | Talk to `lifeos` / `session:*` & spawn in mounted `cwd` | Graceful lifecycle of managed peers (gateway `session:*`, running Dagu workflows) | Raw OS `SIGINT`/`SIGTERM` on external terminals / Pulse / GUI |
+| :--- | :---: | :---: | :---: | :---: |
+| `limited` | Yes | No | No | No |
+| `peer` | Yes | Yes | No | No |
+| `coordinator` | Yes | Yes | Yes | No |
+| `admin` | Yes | Yes | Yes | Yes |
+
+- **Role assignments:** Interactive `antigravity` GUI (`--role=admin` in [`gemini/config/mcp_config.json`](../gemini/config/mcp_config.json)) and interactive `omp` / `lifeos` terminals (`PEERS_ROLE=admin` exported by `omp-call`) = `admin`; `principal-chat` = `coordinator` (`peers_role: coordinator` in [`config/gateway.yml`](../config/gateway.yml)); `peer-controller` and spawned `lifeos-rpc` workers = `peer`.
+- **Ownership & Dagu query:** `abort_peer` and `stop_peer` are always allowed for workers spawned by the caller itself; gateway sessions (`session:<name>`) and running Dagu workflows (`dagu:<dag>/<run>`) require `coordinator` or `admin`; external OS PIDs (`pid:<N>`, `pulse`) require `admin`. Dagu run listing uses the numeric filter `status=1`.
+- **Real vs. Convention on cloud ↔ local `lifeos` collaboration:** Kernel mount isolation (**Real** boundary) removes `~/agent-private/lifeos` from `antigravity`, `agy-call`, `omp-call --cloud`, and plain `omp` — cloud agents cannot read private LifeOS files directly. Cloud ↔ local `lifeos` collaboration via `peers-mcp` is a **Convention** boundary: `antigravity` runs with `--role=admin` so it can message live local `lifeos` peers (`session:principal-chat` or interactive `lifeos` terminals), and those local peers (pinned to local `llama.cpp`) return sanitized answers without exposing raw private files.
 
 ## `principal` (`principal-mcp`)
 
@@ -96,6 +100,6 @@ Proxy for Dagu's built-in MCP (`dagu_read`, `dagu_change`, `dagu_execute`), with
 - Interactive `omp`/`lifeos` and Antigravity load all four servers.
 - Workers (`omp-call --local --ephemeral`, `omp-call --local --lifeos --ephemeral`, `claude-shim`) pin `--only-mcp=local-tools`. An **empty** `--only-mcp=` loads *all* servers, so use `--no-tools` to disable MCP entirely.
 - `agy-call --ephemeral` (and `--workflow`) exports `AGY_EPHEMERAL=1`; `peers-mcp`, `workflow-mcp`, and `principal-mcp` then exit `1` immediately, avoiding 90 s connect hangs and cross-harness recursion. `local-tools` stays usable.
-- Gateway named sessions get their role from `peers_role` in [`config/gateway.yml`](../config/gateway.yml): `principal-chat` is `coordinator`, `peer-controller` is `normal` (and runs with `--no-tools`).
+- Gateway named sessions get their role from `peers_role` in [`config/gateway.yml`](../config/gateway.yml): `principal-chat` is `coordinator`, `peer-controller` is `peer` (and runs with `--no-tools`).
 
 See [Execution Tiers](execution-tiers.md) for the full caller matrix.

@@ -1,8 +1,14 @@
 description: "Nightly LifeOS proposal garbage collection (migrated from Pulse)"
 schedule: "45 3 * * *"
 queue: local
+worker_selector:
+  lane: local
+  lifeos: "true"
 
 env:
+  - LIFEOS_DIR: "${HOME}/.claude/LIFEOS"
+  - LIFEOS_CWD: "${HOME}/agent-private/lifeos"
+  - LIFEOS_CONFIG_DIR: "${HOME}/agent-private/lifeos"
   - LIFEOS_NOTIFICATION_CHANNEL: headless
 
 steps:

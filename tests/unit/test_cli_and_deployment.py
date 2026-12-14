@@ -49,6 +49,7 @@ def _clean_mypai_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "LIFEOS_OMP_APPEND_SYSTEM",
         "PI_OMP_PATH",
         "PI_AGY_PATH",
+        "PEERS_ROLE",
     ):
         monkeypatch.delenv(var, raising=False)
 
@@ -205,6 +206,12 @@ def test_omp_call_lifeos_fails_closed_when_lifeos_config_dir_missing(
     assert "not mounted/accessible" in err
     assert str(missing_dir) in err
 
+    # An empty mountpoint stub directory left in the shared sandbox home must also fail closed
+    missing_dir.mkdir()
+    rc2 = omp_call.main(["--local", "--lifeos"])
+    assert rc2 == 1
+    assert "not mounted/accessible" in capsys.readouterr().err
+
 
 def test_omp_call_ephemeral_fails_closed_when_omp_config_missing(
     tmp_path: Path,
@@ -308,6 +315,67 @@ def test_omp_call_local_quiet_disables_voice_without_disabling_principal_routing
     assert "MYPAI_PRINCIPAL_ROUTING" not in env
     assert env["MYPAI_CALLER_LLM"] == "local"
     assert env["MYPAI_CALLER_SOURCE"] == f"{os.getpid()}/omp"
+
+
+def test_omp_call_peers_role_defaults_and_override(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Interactive omp-call defaults PEERS_ROLE=admin; headless modes do not; --peers-role overrides."""
+    home = _setup_fake_omp_home(tmp_path)
+    fake_omp = _make_fake_bin(tmp_path, "omp")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("SANDBOX_NAME", "mypai")
+    monkeypatch.setenv("PI_OMP_PATH", str(fake_omp))
+    monkeypatch.setattr(common.sys.stdin, "isatty", lambda: True)
+
+    exec_calls: list[dict[str, str]] = []
+    run_calls: list[dict[str, str]] = []
+
+    def _fake_execvpe(file: str, args: list[str], env: dict[str, str]) -> None:
+        exec_calls.append(dict(env))
+        raise _ExecIntercepted
+
+    def _fake_run(
+        cmd: list[str],
+        *,
+        env: dict[str, str],
+        **kwargs: Any,
+    ) -> subprocess.CompletedProcess[str]:
+        run_calls.append(dict(env))
+        payload = (
+            '{"type":"message_end","message":{"role":"assistant",'
+            '"content":[{"type":"text","text":"ok"}]}}\n'
+        )
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=payload, stderr="")
+
+    monkeypatch.setattr(os, "execvpe", _fake_execvpe)
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    # 1. Interactive terminal -> defaults PEERS_ROLE=admin
+    with pytest.raises(_ExecIntercepted):
+        omp_call.main(["--local"])
+    assert exec_calls[-1]["MYPAI_CALLER_TYPE"] == "interactive-terminal"
+    assert exec_calls[-1]["PEERS_ROLE"] == "admin"
+
+    # 2. --ephemeral does not force PEERS_ROLE=admin
+    assert omp_call.main(["--local", "--ephemeral", "-p", "hi"]) == 0
+    assert "PEERS_ROLE" not in run_calls[-1]
+
+    # 3. --workflow does not force PEERS_ROLE=admin
+    assert omp_call.main(["--local", "--workflow", "hi"]) == 0
+    assert "PEERS_ROLE" not in run_calls[-1]
+
+    # 4. --rpc does not force PEERS_ROLE=admin
+    with pytest.raises(_ExecIntercepted):
+        omp_call.main(["--local", "--rpc"])
+    assert exec_calls[-1]["MYPAI_CALLER_TYPE"] == "headless-harness"
+    assert "PEERS_ROLE" not in exec_calls[-1]
+
+    # 5. Explicit --peers-role coordinator overrides default
+    with pytest.raises(_ExecIntercepted):
+        omp_call.main(["--local", "--peers-role", "coordinator"])
+    assert exec_calls[-1]["PEERS_ROLE"] == "coordinator"
 
 
 def test_agy_call_workflow_auto_exports_caller_env(

@@ -61,8 +61,6 @@ general:
     user_podman: false
     kvm: false
   mounts:
-    private:
-      - lifeos
     sandbox:
       - deep-research/.cache/deep-research-profiles
       - deep-research/.config/deep-research-profiles
@@ -159,6 +157,8 @@ services:
     helpers:
       - mypai-desktop-bridge
     mounts:
+      private:
+        - lifeos
       extra:
         - ~/device:device
     secrets:
@@ -197,6 +197,9 @@ services:
       - "pulse.ts"
     workdir: $LIFEOS_CWD
     slice: mypai-core.slice
+    mounts:
+      private:
+        - lifeos
     secrets:
       GH_TOKEN: null
       HF_TOKEN: null
@@ -213,18 +216,31 @@ services:
 
   mypai-dagu:
     enabled: true
-    description: "MyPAI Dagu Workflow Engine (:22080)"
+    description: "MyPAI Dagu Workflow Coordinator & Cloud Engine (:22080, gRPC :50055)"
     cmd: /usr/bin/dagu
     args:
       - "start-all"
       - "--config"
       - "$HOME/.config/dagu/config.yaml"
-    workdir: $LIFEOS_CWD
+      - "--coordinator.host"
+      - "127.0.0.1"
+      - "--coordinator.advertise"
+      - "127.0.0.1"
+      - "--coordinator.port"
+      - "50055"
+      - "--peer.insecure"
+    workdir: $HOME/agent-shared
     slice: mypai-workflows.slice
     helpers:
       - mypai-dbus-secrets-proxy
     env:
       DBUS_SESSION_BUS_ADDRESS: "unix:path=$XDG_RUNTIME_DIR/mypai/dbus-secrets/dbus-secrets.sock"
+      LIFEOS_DIR: null
+      LIFEOS_CWD: null
+      LIFEOS_CONFIG_DIR: null
+      LIFEOS_EVIDENCE_ROOTS: null
+      LIFEOS_TOOLS_MODEL_NAME: null
+      LIFEOS_TOOLS_MODEL_EFFORT: null
     secrets:
       HF_TOKEN: null
     unit:
@@ -233,6 +249,50 @@ services:
         - mypai-gateway.service
       wants:
         - mypai-dbus-secrets-proxy.service
+        - mypai-gateway.service
+      part_of:
+        - mypai-workflows.target
+      wanted_by:
+        - mypai-workflows.target
+    systemd:
+      restart: always
+      restart_sec: 5
+      timeout_stop_sec: 30
+
+  mypai-dagu-local:
+    enabled: true
+    description: "MyPAI Dagu Local LifeOS Worker (lane=local, lifeos=true)"
+    cmd: /usr/bin/dagu
+    args:
+      - "worker"
+      - "--config"
+      - "$HOME/.config/dagu/config.yaml"
+      - "--worker.coordinators"
+      - "127.0.0.1:50055"
+      - "--worker.id"
+      - "local-lifeos"
+      - "--worker.labels"
+      - "lane=local,lifeos=true"
+      - "--worker.max-active-runs"
+      - "1"
+      - "--worker.health-port"
+      - "0"
+      - "--worker.shutdown-timeout"
+      - "15s"
+      - "--peer.insecure"
+    workdir: $LIFEOS_CWD
+    slice: mypai-workflows.slice
+    mounts:
+      private:
+        - lifeos
+    secrets:
+      HF_TOKEN: null
+    unit:
+      after:
+        - mypai-dagu.service
+        - mypai-gateway.service
+      wants:
+        - mypai-dagu.service
         - mypai-gateway.service
       part_of:
         - mypai-workflows.target
@@ -265,7 +325,9 @@ profiles:
     secrets: {}
 
   local-lifeos:
-    mounts: {}
+    mounts:
+      private:
+        - lifeos
     env: {}
     secrets: {}
 

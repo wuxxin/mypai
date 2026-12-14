@@ -753,7 +753,7 @@ async def test_api_reactions_status_zero_llm_and_peers_visibility(tmp_path: Path
     assert len(named) == 1 and named[0]["name"] == "principal-chat"
 
     # Full peers-mcp server list_peers exposes unified flat agents[] table
-    policy = PeersPolicy.load(scope="local", role="normal")
+    policy = PeersPolicy.load(role="peer")
     mesh = OmpMeshClient(daemon_dir=tmp_path / "no-daemon")
     server = create_server(
         policy=policy,
@@ -772,7 +772,7 @@ async def test_api_reactions_status_zero_llm_and_peers_visibility(tmp_path: Path
         if getattr(raw_res, "structured_content", None) is not None
         else json.loads(raw_res.content[0].text)
     )
-    assert payload["caller"]["role"] == "normal"
+    assert payload["caller"]["role"] == "peer"
     pc_agent = next(a for a in payload["agents"] if a["id"] == "session:principal-chat")
     assert pc_agent["type"] == "gateway-session"
     assert pc_agent["status"] == "idle"

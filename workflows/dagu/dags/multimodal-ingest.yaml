@@ -1,5 +1,7 @@
 description: "Multimodal :21080 pipeline: Whisper STT -> Strata (concurrency=1) -> optional Kokoro TTS + Principal Gateway notify"
 queue: local
+worker_selector:
+  lane: local
 params:
   - INPUT_FILE: ""
   - MODE: "summary"

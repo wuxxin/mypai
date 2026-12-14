@@ -148,7 +148,7 @@ def test_load_named_sessions_from_repo_gateway_yml(
     controller = next(s for s in sessions if s.name == "peer-controller")
     assert controller.kind == "agent"
     assert controller.enabled is True
-    assert controller.peers_role == "normal"
+    assert controller.peers_role == "peer"
     assert controller.approver is None
     assert controller.turn_timeout_seconds == 30.0
 

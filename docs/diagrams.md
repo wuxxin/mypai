@@ -25,18 +25,20 @@ flowchart TD
             PUL["mypai-pulse :31337"]
         end
         subgraph WFS["mypai-workflows.slice (CPU 50, MemoryMax 8G)"]
-            DAG["mypai-dagu :22080"]
+            DAG["mypai-dagu :22080 / :50055<br/>(no lifeos mount)"]
+            DAL["mypai-dagu-local<br/>(lane=local, lifeos=true, conc=1)"]
         end
         CLI["Interactive: omp · lifeos · agy · antigravity"]
-        EPH["Workers: ephemeral-omp · ephemeral-lifeos · ephemeral-agy"]
+        EPH["Workers: omp-call · agy-call"]
     end
 
     KPXC -. "RAM-only env" .-> Sandbox
     Helpers -. "desktop-bridge.sock → gateway only" .-> GW
     Helpers -. "dbus-secrets.sock → dagu, headless-agy only" .-> DAG
+    DAG -- "gRPC :50055" --> DAL
     GW <--> PGH
     GW --> Inference
-    DAG --> EPH
+    DAG & DAL --> EPH
     EPH --> Inference
     CLI --> Inference
 ```
@@ -189,10 +191,10 @@ sequenceDiagram
 ```mermaid
 flowchart LR
     subgraph Callers
-        Local["omp / lifeos<br/>peers --scope=local (role normal)"]
-        Cloud["Antigravity GUI<br/>peers --role=admin --scope=local"]
-        Chat["principal-chat (coordinator)<br/>peer-controller (normal, no tools)"]
-        Workers["ephemeral-* / claude-shim<br/>--only-mcp=local-tools · AGY_EPHEMERAL=1"]
+        Local["omp / lifeos<br/>peers PEERS_ROLE=admin"]
+        Cloud["Antigravity GUI<br/>peers --role=admin"]
+        Chat["principal-chat (coordinator)<br/>peer-controller (peer, no tools)"]
+        Workers["omp-call / agy-call --ephemeral · claude-shim<br/>--only-mcp=local-tools · AGY_EPHEMERAL=1"]
     end
 
     subgraph Spine["MCP spine"]
@@ -205,7 +207,7 @@ flowchart LR
     subgraph Targets
         Mesh["daemon.sock · Dagu status=1 · gateway /v1/sessions"]
         Shared["~/agent-shared"]
-        Private["~/agent-private/lifeos<br/>(limited role gated by --allow-lifeos-delegate)"]
+        Private["~/agent-private/lifeos<br/>(kernel-mounted only in local-lifeos, gateway, pulse, dagu-local;<br/>peers limited role blocks private peers)"]
         GWT["gateway :22085"]
         DaguT["Dagu :22080/mcp"]
         Router["router :21080"]

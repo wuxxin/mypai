@@ -8,7 +8,6 @@
       "command": "peers-mcp",
       "args": [
         "--role=admin",
-        "--scope=local",
         "--title=antigravity-bridge"
       ]
     },

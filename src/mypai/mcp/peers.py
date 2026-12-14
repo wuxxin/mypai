@@ -12,18 +12,17 @@ Native protocol hub over Arch system Python:
 - Single-shot runs: `omp-call --local --ephemeral -p --mode=json` and `agy-call --ephemeral --output-format stream-json`.
 
 Safety & Privacy:
-- Roles (`--role=limited|normal|coordinator|admin`, env `PEERS_ROLE`):
-  * `limited` (default for `--scope=sanitized`, e.g. cloud `agy`): respects `--scope`
-    (`sanitized` blocks `~/agent-private` unless `--allow-lifeos-delegate` /
-    `PEERS_ALLOW_LIFEOS_DELEGATE=1`) and can only abort/stop its own managed workers.
-  * `normal` (default for `--scope=local`, e.g. local `omp`/`lifeos`): full local
-    visibility and `~/agent-private` access; controls only its own managed workers.
-  * `coordinator` (e.g. `principal-chat`): everything `normal` has PLUS graceful start/stop/abort
-    of configured gateway named sessions (`:22085/v1/sessions/...`) and stopping runaway
-    Dagu workflow runs (`:22080/api/v1/dag-runs/.../stop`), without raw `os.kill` on
-    interactive user terminals.
-  * `admin`: unrestricted — everything `coordinator` has PLUS `SIGINT`/`SIGTERM` on
-    listed external processes.
+- Single monotonic role ladder (`--role=limited|peer|coordinator|admin`, env `PEERS_ROLE`, default `limited`):
+  * `limited`: read-only inspection (`list_peers`, `peers_policy`) and `~/agent-shared`
+    only; cannot message `lifeos` / `session:*` peers or spawn outside `~/agent-shared`.
+  * `peer`: everything `limited` has PLUS messaging `lifeos` / `session:*` peers and
+    spawning workers in any mounted `cwd`; controls only its own managed workers.
+  * `coordinator` (e.g. `principal-chat`): everything `peer` has PLUS graceful
+    start/stop/abort of configured gateway named sessions (`:22085/v1/sessions/...`)
+    and stopping runaway Dagu workflow runs (`:22080/api/v1/dag-runs/.../stop`),
+    without raw `os.kill` on interactive user terminals.
+  * `admin` (interactive `antigravity` GUI & interactive `omp`/`lifeos` terminals):
+    everything `coordinator` has PLUS raw `SIGINT`/`SIGTERM` on listed external processes.
 - `list_peers` ALWAYS returns the complete flat `ps`-like `agents[]` list; caller role
   determines each entry's `actions[]`.
 - No recursion: spawned `omp`/`lifeos` children receive `--only-mcp=local-tools`.
@@ -66,12 +65,10 @@ from mypai.rpc.process import (
     iso_utc,
 )
 
-Scope = Literal["local", "sanitized"]
-Role = Literal["limited", "normal", "coordinator", "admin"]
-VALID_ROLES: tuple[Role, ...] = ("limited", "normal", "coordinator", "admin")
+Role = Literal["limited", "peer", "coordinator", "admin"]
+VALID_ROLES: tuple[Role, ...] = ("limited", "peer", "coordinator", "admin")
 
 DEFAULT_OMP_DAEMON_DIR = str(default_omp_daemon_dir())
-TRUTHY_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 PEER_ADDR_RE = re.compile(r"^(?:pid:)?(\d+)(?:/([A-Za-z0-9_.-]+))?$")
 SESSION_ADDR_RE = re.compile(r"^session:([A-Za-z0-9_.-]+)$")
 DAGU_ADDR_RE = re.compile(r"^dagu:([^/]+)/([^/]+)(?:/(.+))?$")
@@ -121,22 +118,16 @@ def _normalize_status(raw: Any, *, default: str = "idle") -> str:
 
 @dataclass(frozen=True)
 class PeersPolicy:
-    """Explicit role- and scope-based delegation and steering policy for peers-mcp."""
+    """Explicit 4-tier monotonic role policy for peers-mcp (limited < peer < coordinator < admin)."""
 
-    scope: Scope
-    allow_lifeos_delegate: bool
     allowed_cwds: tuple[Path, ...]
     private_root: Path
     home_dir: Path
     role: Role = "limited"
 
     def is_lifeos_allowed(self) -> bool:
-        """Return whether LifeOS delegation/messaging is permitted."""
-        return (
-            self.role in ("normal", "coordinator", "admin")
-            or self.scope == "local"
-            or self.allow_lifeos_delegate
-        )
+        """Return whether talking to LifeOS / gateway sessions and arbitrary mounted cwds is permitted."""
+        return self.role in ("peer", "coordinator", "admin")
 
     def can_manage_gateway_sessions(self) -> bool:
         """Return whether this caller may gracefully start/stop/abort gateway sessions & Dagu runs."""
@@ -157,9 +148,7 @@ class PeersPolicy:
     def load(
         cls,
         *,
-        scope: Scope,
         role: Role | None = None,
-        cli_allow_lifeos: bool = False,
         home_dir: Path | None = None,
         environ: dict[str, str] | os._Environ[str] | None = None,
     ) -> PeersPolicy:
@@ -167,25 +156,15 @@ class PeersPolicy:
         home = (home_dir or Path.home()).resolve()
         private_root = (home / "agent-private").resolve()
 
-        default_role: Role = "normal" if scope == "local" else "limited"
         raw_role = (role or env.get("PEERS_ROLE", "")).strip().lower()
         if raw_role in VALID_ROLES:
             resolved_role: Role = raw_role  # type: ignore[assignment]
         else:
-            resolved_role = default_role
+            resolved_role = "limited"
 
-        env_allow = env.get("PEERS_ALLOW_LIFEOS_DELEGATE", "").strip().lower() in TRUTHY_VALUES
-        allow_lifeos = (
-            resolved_role in ("normal", "coordinator", "admin")
-            or scope == "local"
-            or cli_allow_lifeos
-            or env_allow
-        )
         allowed_cwds = ((home / "agent-shared").resolve(),)
 
         return cls(
-            scope=scope,
-            allow_lifeos_delegate=allow_lifeos,
             allowed_cwds=allowed_cwds,
             private_root=private_root,
             home_dir=home,
@@ -193,23 +172,20 @@ class PeersPolicy:
         )
 
     def check_cwd(self, raw_cwd: str, *, require_exists: bool = True) -> Path:
-        """Validate target cwd against role, scope, and LifeOS gate."""
+        """Validate target cwd against the monotonic role ladder."""
         if not raw_cwd or not raw_cwd.strip():
             raise ToolError("cwd is required")
         resolved = Path(raw_cwd).expanduser().resolve()
         if require_exists and not resolved.is_dir():
             raise ToolError(f"Target cwd does not exist or is not a directory: {resolved}")
 
-        if self.role in ("normal", "coordinator", "admin") or self.scope == "local":
+        if self.is_lifeos_allowed():
             return resolved
 
         if _is_relative_to(resolved, self.private_root):
-            if self.is_lifeos_allowed():
-                return resolved
             raise ToolError(
-                f"Access denied in sanitized scope (role={self.role}): {resolved} is under "
-                f"{self.private_root}. Pass --allow-lifeos-delegate, PEERS_ALLOW_LIFEOS_DELEGATE=1, "
-                "or run with --role=normal|coordinator|admin to permit."
+                f"Access denied for role '{self.role}': {resolved} is under {self.private_root}. "
+                "Requires --role=peer, coordinator, or admin."
             )
 
         if any(_is_relative_to(resolved, root) for root in self.allowed_cwds):
@@ -217,7 +193,7 @@ class PeersPolicy:
 
         allowed_str = ", ".join(str(r) for r in self.allowed_cwds)
         raise ToolError(
-            f"Access denied in sanitized scope: {resolved} is outside allowed_cwds ({allowed_str})."
+            f"Access denied for role '{self.role}': {resolved} is outside allowed_cwds ({allowed_str})."
         )
 
     def check_peer_target_cwd(self, peer_cwd: str | None) -> None:
@@ -226,8 +202,8 @@ class PeersPolicy:
             return
         resolved = Path(str(peer_cwd)).expanduser().resolve()
         raise ToolError(
-            f"Messaging private peer ({resolved}) is blocked in sanitized scope (role={self.role}). "
-            "Pass --allow-lifeos-delegate or --role=normal|coordinator|admin to talk to LifeOS peers."
+            f"Messaging private peer ({resolved}) is blocked for role '{self.role}'. "
+            "Requires --role=peer, coordinator, or admin."
         )
 
 
@@ -686,7 +662,7 @@ class ManagedPeerManager:
                 "--session-id",
                 sid,
                 "--peers-role",
-                "normal",
+                "peer",
                 "--no-session",
                 "--no-title",
                 "--no-judge",
@@ -1362,7 +1338,7 @@ def _build_unified_agents(
                     "kind": str(sess.get("kind") or "agent"),
                     "enabled": enabled,
                     "start": str(sess.get("start") or "on_demand"),
-                    "peers_role": str(sess.get("peers_role") or "normal"),
+                    "peers_role": str(sess.get("peers_role") or "peer"),
                     "session_id": sess.get("session_id"),
                     "turn_count": int(sess.get("turn_count") or 0),
                     "idle_remaining_s": sess.get("idle_remaining_s"),
@@ -1629,7 +1605,7 @@ def create_server(
     @server.tool(
         name="peers_policy",
         description=(
-            "Inspect active peers-mcp role, scope, LifeOS gate, allowed_cwds, and mesh status.\n"
+            "Inspect active peers-mcp role, capabilities, allowed_cwds, and mesh status.\n"
             "Example: {}"
         ),
     )
@@ -1637,8 +1613,9 @@ def create_server(
         mesh_ok = await mesh.ensure_connected()
         return {
             "role": policy.role,
-            "scope": policy.scope,
-            "allow_lifeos_delegate": policy.is_lifeos_allowed(),
+            "can_talk_to_lifeos": policy.is_lifeos_allowed(),
+            "can_manage_gateway_sessions": policy.can_manage_gateway_sessions(),
+            "can_signal_external": policy.can_signal_external(),
             "allowed_cwds": [str(p) for p in policy.allowed_cwds],
             "private_root": str(policy.private_root),
             "mesh_connected": mesh_ok,
@@ -1697,8 +1674,7 @@ def create_server(
         return {
             "caller": {
                 "role": policy.role,
-                "scope": policy.scope,
-                "allow_lifeos_delegate": policy.is_lifeos_allowed(),
+                "can_talk_to_lifeos": policy.is_lifeos_allowed(),
                 "mesh_connected": mesh_ok,
                 "mesh_pid": mesh.my_pid,
                 "mesh_name": mesh.title,
@@ -1740,8 +1716,8 @@ def create_server(
         if sess_match:
             if not policy.is_lifeos_allowed():
                 raise ToolError(
-                    f"Messaging gateway session '{target}' is blocked in sanitized scope "
-                    f"(role={policy.role}). Pass --allow-lifeos-delegate or --role=normal|coordinator|admin."
+                    f"Messaging gateway session '{target}' is blocked for role '{policy.role}'. "
+                    "Requires --role=peer, coordinator, or admin."
                 )
             sess_name = sess_match.group(1)
             return await _gateway_request(
@@ -2035,26 +2011,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         choices=VALID_ROLES,
         default=None,
         help=(
-            "Trust role: limited, normal, coordinator, or admin "
-            "(default: PEERS_ROLE env, else normal for --scope=local / limited for sanitized)."
+            "Monotonic trust role: limited, peer, coordinator, or admin "
+            "(default: PEERS_ROLE env, else limited)."
         ),
     )
     parser.add_argument(
-        "--scope",
-        choices=("local", "sanitized"),
-        default="sanitized",
-        help="Execution scope: sanitized (default, fail-closed for agy) or local (for omp).",
-    )
-    parser.add_argument(
-        "--allow-lifeos-delegate",
-        action="store_true",
-        default=False,
-        help="Allow sanitized limited role to steer/spawn peers under ~/agent-private.",
-    )
-    parser.add_argument(
         "--title",
-        default=None,
-        help="Mesh peer title advertised on daemon.sock (default: antigravity-bridge or omp-peers).",
+        default="peers-mcp",
+        help="Mesh peer title advertised on daemon.sock (default: peers-mcp).",
     )
     parser.add_argument(
         "--daemon-dir",
@@ -2081,21 +2045,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
-    env_role = os.environ.get("PEERS_ROLE", "").strip().lower()
-    resolved_role: Role = (
-        args.role
-        or (env_role if env_role in VALID_ROLES else None)
-        or ("normal" if args.scope == "local" else "limited")
-    )  # type: ignore[assignment]
-    policy = PeersPolicy.load(
-        scope=args.scope,
-        role=resolved_role,
-        cli_allow_lifeos=args.allow_lifeos_delegate,
-    )
-    title = args.title or ("antigravity-bridge" if args.scope == "sanitized" else "omp-peers")
+    policy = PeersPolicy.load(role=args.role)
     mesh = OmpMeshClient(
         daemon_dir=Path(args.daemon_dir).expanduser(),
-        title=title,
+        title=args.title,
     )
     manager = ManagedPeerManager()
     server = create_server(

@@ -6,6 +6,15 @@ host: 127.0.0.1
 port: 22080
 base_path: ""
 
+coordinator:
+  enabled: true
+  host: 127.0.0.1
+  advertise: 127.0.0.1
+  port: 50055
+
+peer:
+  insecure: true
+
 paths:
   dags_dir: ~/.config/dagu/dags
   base_config: ~/.config/dagu/base.yaml
@@ -32,6 +41,3 @@ env_passthrough:
   - OMP_PYTHON_VENV
   - DBUS_SESSION_BUS_ADDRESS
   - XDG_RUNTIME_DIR
-
-env_passthrough_prefixes:
-  - LIFEOS_

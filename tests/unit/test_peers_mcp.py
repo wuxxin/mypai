@@ -1,9 +1,9 @@
 """Multi-perspective pipeline unit tests for peers-mcp.
 
 Covers every cross-harness pipeline (excluding interactive Antigravity GUI):
-1. Switchable privacy policy (sanitized vs local, ~/agent-shared vs ~/agent-private).
+1. 4-tier monotonic role policy (limited | peer | coordinator | admin, ~/agent-shared vs ~/agent-private).
 2. Live daemon.sock mesh visibility, steering, receipts, wait_reply, and async inbox
-   (both sanitized agy perspective and local omp perspective).
+   (both limited and peer/admin perspectives).
 3. Persistent spawned `omp-rpc` worker pipeline (`spawn_peer` -> `send_peer` -> `abort_peer` -> `stop_peer`).
 4. Persistent spawned `agy-acp` JSON-RPC 2.0 worker pipeline (`initialize` -> `session/new` -> `session/prompt` + `session/update` -> `session/cancel`).
 5. Single-shot `run_once` for both `omp -p --mode=json` and `agy -p --output-format stream-json`.
@@ -28,6 +28,7 @@ from mypai.mcp.peers import (
     PeersPolicy,
     create_server,
     parse_agy_stream_json_stdout,
+    parse_args,
     parse_omp_json_stdout,
 )
 
@@ -115,7 +116,7 @@ async def _start_mock_daemon_sock(
     return server, received
 
 
-def test_policy_sanitized_vs_local_and_switchable_gate(tmp_path: Path) -> None:
+def test_policy_monotonic_role_ladder_and_parse_args(tmp_path: Path) -> None:
     home = tmp_path / "home"
     shared_dir = home / "agent-shared" / "research"
     private_dir = home / "agent-private" / "lifeos"
@@ -123,52 +124,80 @@ def test_policy_sanitized_vs_local_and_switchable_gate(tmp_path: Path) -> None:
     for d in (shared_dir, private_dir, other_dir):
         d.mkdir(parents=True)
 
-    # Default sanitized limited: ~/agent-shared allowed, ~/agent-private blocked
-    p_default = PeersPolicy.load(
-        scope="sanitized",
-        role="limited",
-        home_dir=home,
-        environ={},
-    )
-    assert p_default.role == "limited"
-    assert p_default.allow_lifeos_delegate is False
-    assert p_default.can_manage_gateway_sessions() is False
-    assert p_default.can_signal_external() is False
-    assert p_default.check_cwd(str(shared_dir)) == shared_dir.resolve()
-    with pytest.raises(ToolError, match="allow-lifeos-delegate"):
-        p_default.check_cwd(str(private_dir))
-    with pytest.raises(ToolError, match="blocked in sanitized scope"):
-        p_default.check_peer_target_cwd(str(private_dir))
-    with pytest.raises(ToolError, match="outside allowed_cwds"):
-        p_default.check_cwd(str(other_dir))
+    # Default (no role, empty env) and invalid/legacy PEERS_ROLE values default to limited
+    for p_default in (
+        PeersPolicy.load(home_dir=home, environ={}),
+        PeersPolicy.load(home_dir=home, environ={"PEERS_ROLE": ""}),
+        PeersPolicy.load(home_dir=home, environ={"PEERS_ROLE": "normal"}),
+        PeersPolicy.load(home_dir=home, environ={"PEERS_ROLE": "unknown"}),
+    ):
+        assert p_default.role == "limited"
+        assert p_default.is_lifeos_allowed() is False
+        assert p_default.can_manage_gateway_sessions() is False
+        assert p_default.can_signal_external() is False
+        assert p_default.can_message_cwd(str(shared_dir)) is True
+        assert p_default.can_message_cwd(str(private_dir)) is False
+        assert p_default.can_message_cwd(None) is True
+        assert p_default.check_cwd(str(shared_dir)) == shared_dir.resolve()
+        with pytest.raises(ToolError, match="Requires --role=peer, coordinator, or admin"):
+            p_default.check_cwd(str(private_dir))
+        with pytest.raises(ToolError, match="blocked for role 'limited'"):
+            p_default.check_peer_target_cwd(str(private_dir))
+        with pytest.raises(ToolError, match="outside allowed_cwds"):
+            p_default.check_cwd(str(other_dir))
 
-    # Normal role: allows ~/agent-private, cannot manage gateway sessions or kill external peers
-    p_normal = PeersPolicy.load(scope="sanitized", role="normal", home_dir=home, environ={})
-    assert p_normal.is_lifeos_allowed() is True
-    assert p_normal.can_manage_gateway_sessions() is False
-    assert p_normal.can_signal_external() is False
-    assert p_normal.check_cwd(str(private_dir)) == private_dir.resolve()
-    p_normal.check_peer_target_cwd(str(private_dir))
+    # Peer role: allows ~/agent-private & arbitrary mounted cwds, cannot manage gateway sessions or signal external peers
+    p_peer = PeersPolicy.load(role="peer", home_dir=home, environ={})
+    assert p_peer.role == "peer"
+    assert p_peer.is_lifeos_allowed() is True
+    assert p_peer.can_manage_gateway_sessions() is False
+    assert p_peer.can_signal_external() is False
+    assert p_peer.can_message_cwd(str(private_dir)) is True
+    assert p_peer.check_cwd(str(private_dir)) == private_dir.resolve()
+    assert p_peer.check_cwd(str(other_dir)) == other_dir.resolve()
+    p_peer.check_peer_target_cwd(str(private_dir))
 
-    # Coordinator role: allows ~/agent-private + gateway sessions, no raw os.kill on terminals
-    p_coord = PeersPolicy.load(scope="local", role="coordinator", home_dir=home, environ={})
+    # Coordinator role: allows ~/agent-private + gateway sessions & Dagu runs, no raw os.kill on terminals
+    p_coord = PeersPolicy.load(role="coordinator", home_dir=home, environ={})
+    assert p_coord.role == "coordinator"
     assert p_coord.is_lifeos_allowed() is True
     assert p_coord.can_manage_gateway_sessions() is True
     assert p_coord.can_signal_external() is False
+    assert p_coord.check_cwd(str(private_dir)) == private_dir.resolve()
+    p_coord.check_peer_target_cwd(str(private_dir))
 
     # Admin role: full access including external peer signaling
-    p_admin = PeersPolicy.load(scope="sanitized", role="admin", home_dir=home, environ={})
+    p_admin = PeersPolicy.load(role="admin", home_dir=home, environ={})
+    assert p_admin.role == "admin"
     assert p_admin.is_lifeos_allowed() is True
     assert p_admin.can_manage_gateway_sessions() is True
     assert p_admin.can_signal_external() is True
+    assert p_admin.check_cwd(str(private_dir)) == private_dir.resolve()
+    p_admin.check_peer_target_cwd(str(private_dir))
 
-    # Switched on via env
-    p_env = PeersPolicy.load(
-        scope="sanitized",
-        home_dir=home,
-        environ={"PEERS_ALLOW_LIFEOS_DELEGATE": "1"},
+    # PEERS_ROLE env var & explicit role precedence
+    assert PeersPolicy.load(home_dir=home, environ={"PEERS_ROLE": " Peer "}).role == "peer"
+    assert (
+        PeersPolicy.load(home_dir=home, environ={"PEERS_ROLE": "coordinator"}).role == "coordinator"
     )
-    assert p_env.allow_lifeos_delegate is True
+    assert PeersPolicy.load(home_dir=home, environ={"PEERS_ROLE": "admin"}).role == "admin"
+    assert (
+        PeersPolicy.load(role="limited", home_dir=home, environ={"PEERS_ROLE": "admin"}).role
+        == "limited"
+    )
+
+    # CLI argument parsing: 4 valid tiers, default None (-> limited), rejects removed flags & 'normal'
+    assert parse_args([]).role is None
+    for valid_role in ("limited", "peer", "coordinator", "admin"):
+        assert parse_args(["--role", valid_role]).role == valid_role
+    for bad_argv in (
+        ["--role", "normal"],
+        ["--scope", "local"],
+        ["--scope", "sanitized"],
+        ["--allow-lifeos-delegate"],
+    ):
+        with pytest.raises(SystemExit):
+            parse_args(bad_argv)
 
 
 @pytest.mark.asyncio
@@ -205,19 +234,19 @@ async def test_pipeline_daemon_mesh_sanitized_and_local_perspectives(tmp_path: P
     mesh_loc: OmpMeshClient | None = None
 
     try:
-        # Perspective 1: Sanitized agy (allow_lifeos_delegate=False)
+        # Perspective 1: Default limited role
         # Sees both peers in roster, can steer shared coding peer, blocked from lifeos peer
-        policy_san = PeersPolicy.load(scope="sanitized", home_dir=home, environ={})
+        policy_lim = PeersPolicy.load(home_dir=home, environ={})
         mesh_san = OmpMeshClient(daemon_dir=daemon_dir, title="antigravity-bridge", my_pid=50001)
         mgr_san = ManagedPeerManager()
-        srv_san = create_server(policy=policy_san, mesh=mesh_san, manager=mgr_san)
+        srv_san = create_server(policy=policy_lim, mesh=mesh_san, manager=mgr_san)
 
         listed = await srv_san.call_tool("list_peers", {})
         assert listed is not None
         assert 42001 in mesh_san.peers and 42002 in mesh_san.peers
 
-        # Messaging lifeos peer is blocked in sanitized scope when switch is OFF
-        with pytest.raises(Exception, match="blocked in sanitized scope"):
+        # Messaging lifeos peer is blocked for limited role
+        with pytest.raises(Exception, match="blocked for role 'limited'"):
             await srv_san.call_tool("send_peer", {"target": "pid:42001", "message": "hello lifeos"})
 
         # Messaging shared coding omp peer succeeds with receipt + live reply
@@ -238,10 +267,9 @@ async def test_pipeline_daemon_mesh_sanitized_and_local_perspectives(tmp_path: P
         await mesh_san.close()
         mesh_san = None
 
-        # Perspective 2: Local omp (or sanitized with allow_lifeos_delegate=True) -> lifeos peer
+        # Perspective 2: Peer role -> lifeos peer
         policy_loc = PeersPolicy.load(
-            scope="sanitized",
-            cli_allow_lifeos=True,
+            role="peer",
             home_dir=home,
             environ={},
         )
@@ -471,7 +499,7 @@ print(json.dumps({"type": "result", "is_error": False, "result": f"agy-once: {pr
 """,
     )
 
-    policy = PeersPolicy.load(scope="sanitized", home_dir=home, environ={})
+    policy = PeersPolicy.load(home_dir=home, environ={})
     mesh = OmpMeshClient(daemon_dir=tmp_path / "no-daemon")
     mgr = ManagedPeerManager(omp_bin=str(fake_omp), agy_bin=str(fake_agy))
     srv = create_server(policy=policy, mesh=mesh, manager=mgr)
@@ -521,7 +549,7 @@ for line in sys.stdin:
 """,
     )
 
-    policy = PeersPolicy.load(scope="sanitized", home_dir=home, environ={})
+    policy = PeersPolicy.load(home_dir=home, environ={})
     mesh = OmpMeshClient(daemon_dir=tmp_path / "no-daemon")
     mgr = ManagedPeerManager(omp_bin=str(fake_omp))
     srv = create_server(policy=policy, mesh=mesh, manager=mgr)
@@ -584,7 +612,7 @@ for line in sys.stdin:
 """,
     )
 
-    policy = PeersPolicy.load(scope="local", role="admin", home_dir=home, environ={})
+    policy = PeersPolicy.load(role="admin", home_dir=home, environ={})
     mesh = OmpMeshClient(daemon_dir=tmp_path / "no-daemon")
     mgr = ManagedPeerManager(lifeos_bin=str(fake_lifeos))
     srv = create_server(policy=policy, mesh=mesh, manager=mgr)
@@ -624,7 +652,7 @@ for line in sys.stdin:
         "--session-id",
         "lifeos-sid-001",
         "--peers-role",
-        "normal",
+        "peer",
         "--no-session",
         "--no-title",
         "--no-judge",
@@ -675,7 +703,7 @@ for line in sys.stdin:
 """,
     )
 
-    policy = PeersPolicy.load(scope="sanitized", home_dir=home, environ={})
+    policy = PeersPolicy.load(home_dir=home, environ={})
     mesh = OmpMeshClient(daemon_dir=tmp_path / "no-daemon")
     mgr = ManagedPeerManager(omp_bin=str(fake_omp))
     srv = create_server(policy=policy, mesh=mesh, manager=mgr)
@@ -834,10 +862,10 @@ async def test_list_peers_unified_schema_roles_and_session_routing(tmp_path: Pat
         return httpx.Response(200, json={"status": "ok", "uptime": 120})
 
     try:
-        # 1. Limited (sanitized): sees ALL agents, can only send to shared coding terminal
+        # 1. Limited (default): sees ALL agents, can only send to shared coding terminal
         mesh_lim = OmpMeshClient(daemon_dir=daemon_dir, title="lim", my_pid=61001)
         srv_lim = create_server(
-            policy=PeersPolicy.load(scope="sanitized", role="limited", home_dir=home, environ={}),
+            policy=PeersPolicy.load(home_dir=home, environ={}),
             mesh=mesh_lim,
             manager=ManagedPeerManager(),
             gateway_token="gw-tok",
@@ -846,10 +874,17 @@ async def test_list_peers_unified_schema_roles_and_session_routing(tmp_path: Pat
             pulse_transport=httpx.MockTransport(pulse_handler),
         )
         pol = _tool_data(await srv_lim.call_tool("peers_policy", {}))
+        assert "scope" not in pol
+        assert "allow_lifeos_delegate" not in pol
         assert "can_control_external" not in pol
         assert pol["role"] == "limited"
+        assert pol["can_talk_to_lifeos"] is False
+        assert pol["can_manage_gateway_sessions"] is False
+        assert pol["can_signal_external"] is False
 
         listed_lim = _tool_data(await srv_lim.call_tool("list_peers", {}))
+        assert listed_lim["caller"]["role"] == "limited"
+        assert listed_lim["caller"]["can_talk_to_lifeos"] is False
         by_id = {a["id"]: a for a in listed_lim["agents"]}
         assert "pid:60003" not in by_id  # deduplicated into session:principal-chat
         assert by_id["session:principal-chat"]["meta"]["mesh_registered"] is True
@@ -860,14 +895,62 @@ async def test_list_peers_unified_schema_roles_and_session_routing(tmp_path: Pat
         assert by_id["pid:60002"]["actions"] == ["send"]
         assert by_id["dagu:brief/run-1/summarize"]["actions"] == []
         assert by_id["pulse"]["status"] == "active"
+        with pytest.raises(Exception, match="Requires --role=peer, coordinator, or admin"):
+            await srv_lim.call_tool(
+                "send_peer", {"target": "session:principal-chat", "message": "hello"}
+            )
+        with pytest.raises(Exception, match="requires --role=coordinator or --role=admin"):
+            await srv_lim.call_tool("start_peer", {"peer_id": "session:principal-chat"})
         with pytest.raises(Exception, match="requires --role=coordinator or --role=admin"):
             await srv_lim.call_tool("stop_peer", {"peer_id": "session:principal-chat"})
         await mesh_lim.close()
 
-        # 2. Coordinator: manages gateway sessions & Dagu runs, cannot os.kill terminals
+        # 2. Peer: can message lifeos terminals & gateway sessions, cannot manage lifecycle
+        mesh_peer = OmpMeshClient(daemon_dir=daemon_dir, title="peer", my_pid=61004)
+        srv_peer = create_server(
+            policy=PeersPolicy.load(role="peer", home_dir=home, environ={}),
+            mesh=mesh_peer,
+            manager=ManagedPeerManager(),
+            gateway_token="gw-tok",
+            gateway_transport=httpx.MockTransport(gw_handler),
+            dagu_transport=httpx.MockTransport(dagu_handler),
+            pulse_transport=httpx.MockTransport(pulse_handler),
+        )
+        pol_peer = _tool_data(await srv_peer.call_tool("peers_policy", {}))
+        assert pol_peer["role"] == "peer"
+        assert pol_peer["can_talk_to_lifeos"] is True
+        assert pol_peer["can_manage_gateway_sessions"] is False
+        assert pol_peer["can_signal_external"] is False
+
+        listed_peer = _tool_data(await srv_peer.call_tool("list_peers", {}))
+        assert listed_peer["caller"]["role"] == "peer"
+        assert listed_peer["caller"]["can_talk_to_lifeos"] is True
+        by_id_p = {a["id"]: a for a in listed_peer["agents"]}
+        assert by_id_p["session:principal-chat"]["actions"] == ["send"]
+        assert by_id_p["pid:60001"]["actions"] == ["send"]
+        assert by_id_p["pid:60002"]["actions"] == ["send"]
+        assert by_id_p["dagu:brief/run-1/summarize"]["actions"] == []
+
+        sent_peer = _tool_data(
+            await srv_peer.call_tool(
+                "send_peer", {"target": "session:principal-chat", "message": "hello"}
+            )
+        )
+        assert sent_peer["text"] == "gw-ok"
+        with pytest.raises(Exception, match="requires --role=coordinator or --role=admin"):
+            await srv_peer.call_tool("start_peer", {"peer_id": "session:principal-chat"})
+        with pytest.raises(Exception, match="requires --role=coordinator or --role=admin"):
+            await srv_peer.call_tool("stop_peer", {"peer_id": "session:principal-chat"})
+        with pytest.raises(Exception, match="requires --role=coordinator or --role=admin"):
+            await srv_peer.call_tool("stop_peer", {"peer_id": "dagu:brief/run-1/summarize"})
+        with pytest.raises(Exception, match="cannot signal external"):
+            await srv_peer.call_tool("stop_peer", {"peer_id": "pid:60001"})
+        await mesh_peer.close()
+
+        # 3. Coordinator: manages gateway sessions & Dagu runs, cannot os.kill terminals
         mesh_coord = OmpMeshClient(daemon_dir=daemon_dir, title="coord", my_pid=61002)
         srv_coord = create_server(
-            policy=PeersPolicy.load(scope="local", role="coordinator", home_dir=home, environ={}),
+            policy=PeersPolicy.load(role="coordinator", home_dir=home, environ={}),
             mesh=mesh_coord,
             manager=ManagedPeerManager(),
             gateway_token="gw-tok",
@@ -875,6 +958,12 @@ async def test_list_peers_unified_schema_roles_and_session_routing(tmp_path: Pat
             dagu_transport=httpx.MockTransport(dagu_handler),
             pulse_transport=httpx.MockTransport(pulse_handler),
         )
+        pol_coord = _tool_data(await srv_coord.call_tool("peers_policy", {}))
+        assert pol_coord["role"] == "coordinator"
+        assert pol_coord["can_talk_to_lifeos"] is True
+        assert pol_coord["can_manage_gateway_sessions"] is True
+        assert pol_coord["can_signal_external"] is False
+
         listed_coord = _tool_data(await srv_coord.call_tool("list_peers", {}))
         by_id_c = {a["id"]: a for a in listed_coord["agents"]}
         assert set(by_id_c["session:principal-chat"]["actions"]) == {
@@ -914,6 +1003,36 @@ async def test_list_peers_unified_schema_roles_and_session_routing(tmp_path: Pat
         with pytest.raises(Exception, match="cannot signal external"):
             await srv_coord.call_tool("stop_peer", {"peer_id": "pid:60001"})
         await mesh_coord.close()
+
+        # 4. Admin: full access including abort/stop actions on external terminals
+        mesh_admin = OmpMeshClient(daemon_dir=daemon_dir, title="admin", my_pid=61003)
+        srv_admin = create_server(
+            policy=PeersPolicy.load(role="admin", home_dir=home, environ={}),
+            mesh=mesh_admin,
+            manager=ManagedPeerManager(),
+            gateway_token="gw-tok",
+            gateway_transport=httpx.MockTransport(gw_handler),
+            dagu_transport=httpx.MockTransport(dagu_handler),
+            pulse_transport=httpx.MockTransport(pulse_handler),
+        )
+        pol_admin = _tool_data(await srv_admin.call_tool("peers_policy", {}))
+        assert pol_admin["role"] == "admin"
+        assert pol_admin["can_talk_to_lifeos"] is True
+        assert pol_admin["can_manage_gateway_sessions"] is True
+        assert pol_admin["can_signal_external"] is True
+
+        listed_admin = _tool_data(await srv_admin.call_tool("list_peers", {}))
+        by_id_a = {a["id"]: a for a in listed_admin["agents"]}
+        assert by_id_a["pid:60001"]["actions"] == ["send", "abort", "stop"]
+        assert by_id_a["pid:60002"]["actions"] == ["send", "abort", "stop"]
+        assert set(by_id_a["session:principal-chat"]["actions"]) == {
+            "start",
+            "stop",
+            "abort",
+            "send",
+        }
+        assert by_id_a["dagu:brief/run-1/summarize"]["actions"] == ["stop"]
+        await mesh_admin.close()
     finally:
         unix_srv.close()
         await asyncio.wait_for(unix_srv.wait_closed(), timeout=2.0)
@@ -933,7 +1052,7 @@ async def test_all_mcp_servers_expose_inline_json_examples(tmp_path: Path) -> No
 
     # 2. peers-mcp
     p_srv = create_server(
-        policy=PeersPolicy.load(scope="local", role="normal"),
+        policy=PeersPolicy.load(role="peer"),
         mesh=OmpMeshClient(daemon_dir=tmp_path / "no-daemon"),
         manager=ManagedPeerManager(),
     )
