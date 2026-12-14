@@ -32,6 +32,7 @@ async def test_list_tools_contract() -> None:
         "speak_text",
         "embed_text",
         "generate_image",
+        "extract_document",
     }
 
 
@@ -166,3 +167,92 @@ async def test_server_call_tool_roundtrip(tmp_path: Path) -> None:
     )
     result = await server.call_tool("embed_text", {"texts": "hello"})
     assert result is not None
+
+
+@pytest.mark.asyncio
+async def test_extract_document_success_ocr_and_spill(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    doc = tmp_path / "sample.pdf"
+    doc.write_bytes(b"%PDF-1.4\nfake pdf bytes")
+
+    args_log = tmp_path / "args.json"
+    fake_xberg = tmp_path / "fake-xberg"
+    fake_xberg.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        f"open({str(args_log)!r}, 'w').write(json.dumps(sys.argv[1:]))\n"
+        "print(json.dumps({\n"
+        "    'result': {\n"
+        "        'content': 'A' * 100,\n"
+        "        'mime_type': 'application/pdf',\n"
+        "        'metadata': {'pages': 2},\n"
+        "        'tables': [{'rows': 3}],\n"
+        "    },\n"
+        "    'extraction_time_ms': 12.5,\n"
+        "}))\n",
+        encoding="utf-8",
+    )
+    fake_xberg.chmod(0o755)
+    monkeypatch.setenv("XBERG_BIN", str(fake_xberg))
+
+    client = LocalMediaClient(base_url="http://mock:21080/v1", output_dir=tmp_path / "out")
+
+    # 1. Standard extraction (no OCR, no truncation)
+    res = await client.extract_document(str(doc), pdf_page_limit=5)
+    assert res["mime_type"] == "application/pdf"
+    assert res["text"] == "A" * 100
+    assert res["total_chars"] == 100
+    assert res["truncated"] is False
+    assert res["output_path"] is None
+    assert res["tables_count"] == 1
+    assert res["metadata"] == {"pages": 2}
+    cli_args = json.loads(args_log.read_text(encoding="utf-8"))
+    assert "--ocr=false" in cli_args
+    assert "--pdf-page-limit" in cli_args and "5" in cli_args
+    assert "--no-config-discovery" in cli_args
+
+    # 2. OCR enabled + truncation spills full text to output_dir
+    res_ocr = await client.extract_document(
+        str(doc),
+        ocr=True,
+        force_ocr=True,
+        ocr_language="deu+eng",
+        max_chars=20,
+    )
+    assert res_ocr["truncated"] is True
+    assert res_ocr["text"] == "A" * 20
+    assert res_ocr["total_chars"] == 100
+    assert res_ocr["output_path"] is not None
+    spilled = Path(res_ocr["output_path"])
+    assert spilled.is_file()
+    assert spilled.read_text(encoding="utf-8") == "A" * 100
+    ocr_args = json.loads(args_log.read_text(encoding="utf-8"))
+    assert "--ocr=true" in ocr_args
+    assert "--ocr-backend" in ocr_args and "tesseract" in ocr_args
+    assert "--ocr-language" in ocr_args and "deu+eng" in ocr_args
+    assert "--force-ocr=true" in ocr_args
+
+
+@pytest.mark.asyncio
+async def test_extract_document_validation_and_missing_binary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = LocalMediaClient(base_url="http://mock:21080/v1", output_dir=tmp_path)
+
+    with pytest.raises(FileNotFoundError, match="not found"):
+        await client.extract_document(str(tmp_path / "missing.pdf"))
+
+    empty = tmp_path / "empty.pdf"
+    empty.write_bytes(b"")
+    with pytest.raises(ValueError, match="empty"):
+        await client.extract_document(str(empty))
+
+    doc = tmp_path / "ok.pdf"
+    doc.write_bytes(b"%PDF-1.4\nhello")
+    with pytest.raises(ValueError, match="Unsupported content_format"):
+        await client.extract_document(str(doc), content_format="exe")
+
+    monkeypatch.setenv("XBERG_BIN", str(tmp_path / "does-not-exist"))
+    with pytest.raises(FileNotFoundError, match="XBERG_BIN"):
+        await client.extract_document(str(doc))

@@ -1,19 +1,23 @@
-"""local-tools-mcp: stdio MCP server wrapping local-router (:21080/v1) media backends.
+"""local-tools-mcp: stdio MCP server wrapping local-router (:21080/v1) media & local xberg extraction.
 
 Exposes:
 - transcribe_audio (Whisper STT :20090)
 - speak_text (Kokoro TTS :20095)
 - embed_text (Qwen3-Embedding :20082)
 - generate_image (sd-server / z-image-turbo :20100)
+- extract_document (local xberg CLI: PDF/Office/HTML/email/OCR)
 - list_media_models (local-router /v1/models)
 """
 
 from __future__ import annotations
 
 import argparse
+import asyncio
 import base64
+import json
 import mimetypes
 import os
+import shutil
 import time
 import uuid
 from pathlib import Path
@@ -33,6 +37,8 @@ from mypai.defaults import (
 )
 
 MAX_AUDIO_BYTES = 100 * 1024 * 1024  # 100 MiB
+MAX_DOCUMENT_BYTES = 100 * 1024 * 1024  # 100 MiB
+DEFAULT_DOCUMENT_MAX_CHARS = 32_000
 
 QWEN3_EMBED_QUERY_PREFIX = (
     "Instruct: Given a personal-memory recall query, retrieve stored facts "
@@ -40,6 +46,27 @@ QWEN3_EMBED_QUERY_PREFIX = (
 )
 
 ALLOWED_AUDIO_FORMATS = {"wav", "mp3", "opus", "flac", "aac", "pcm"}
+ALLOWED_CONTENT_FORMATS = {"markdown", "plain", "html", "djot"}
+
+
+def _find_xberg_binary() -> str:
+    """Locate the local xberg CLI binary (honors XBERG_BIN override)."""
+    override = os.environ.get("XBERG_BIN", "").strip()
+    if override:
+        cand = Path(override).expanduser()
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+        resolved = shutil.which(override)
+        if resolved:
+            return resolved
+        raise FileNotFoundError(f"XBERG_BIN points to missing or non-executable binary: {override}")
+    resolved = shutil.which("xberg")
+    if resolved:
+        return resolved
+    raise FileNotFoundError(
+        "xberg binary not found in PATH "
+        "(build/install submodules/aur-packages/xberg or set XBERG_BIN)"
+    )
 
 
 def _default_output_dir() -> Path:
@@ -277,6 +304,118 @@ class LocalMediaClient:
             "size": size,
         }
 
+    async def extract_document(
+        self,
+        document_path: str,
+        *,
+        content_format: str = "markdown",
+        ocr: bool = False,
+        force_ocr: bool = False,
+        ocr_language: str | None = None,
+        pdf_page_limit: int | None = None,
+        max_chars: int = DEFAULT_DOCUMENT_MAX_CHARS,
+        output_path: str | None = None,
+    ) -> dict[str, Any]:
+        """Extract text, tables, and metadata from a local document via the xberg CLI."""
+        fmt = content_format.lower().strip()
+        if fmt not in ALLOWED_CONTENT_FORMATS:
+            raise ValueError(
+                f"Unsupported content_format '{content_format}'; "
+                f"allowed: {sorted(ALLOWED_CONTENT_FORMATS)}"
+            )
+        if max_chars <= 0:
+            raise ValueError("max_chars must be a positive integer")
+        if pdf_page_limit is not None and pdf_page_limit <= 0:
+            raise ValueError("pdf_page_limit must be a positive integer")
+
+        path = Path(document_path).expanduser().resolve()
+        if not path.is_file():
+            raise FileNotFoundError(f"Document file not found: {path}")
+        size = path.stat().st_size
+        if size == 0:
+            raise ValueError(f"Document file is empty: {path}")
+        if size > MAX_DOCUMENT_BYTES:
+            raise ValueError(
+                f"Document file exceeds {MAX_DOCUMENT_BYTES // (1024 * 1024)} MiB limit ({size} bytes)"
+            )
+
+        xberg_bin = _find_xberg_binary()
+        cmd = [
+            xberg_bin,
+            "--log-level",
+            "error",
+            "extract",
+            str(path),
+            "--no-config-discovery",
+            "--format",
+            "json",
+            "--content-format",
+            fmt,
+        ]
+        if force_ocr or ocr:
+            cmd.extend(["--ocr=true", "--ocr-backend", "tesseract"])
+            if ocr_language:
+                cmd.extend(["--ocr-language", ocr_language.strip()])
+            if force_ocr:
+                cmd.append("--force-ocr=true")
+        else:
+            cmd.append("--ocr=false")
+        if pdf_page_limit is not None:
+            cmd.extend(["--pdf-page-limit", str(pdf_page_limit)])
+
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=self._timeout)
+        except TimeoutError as exc:
+            proc.kill()
+            await proc.communicate()
+            raise RuntimeError(
+                f"xberg timed out after {self._timeout:.0f}s extracting {path}"
+            ) from exc
+
+        if proc.returncode != 0:
+            err = stderr_b.decode("utf-8", errors="replace").strip()[:400]
+            raise RuntimeError(f"xberg exited with code {proc.returncode}: {err or 'no stderr'}")
+
+        raw_stdout = stdout_b.decode("utf-8", errors="replace").strip()
+        try:
+            payload = json.loads(raw_stdout)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"xberg returned invalid JSON: {exc}") from exc
+        if not isinstance(payload, dict):
+            raise RuntimeError("xberg returned unexpected non-object JSON payload")
+
+        doc_payload = payload.get("result") if isinstance(payload.get("result"), dict) else payload
+        full_text = str(doc_payload.get("content") or "")
+        total_chars = len(full_text)
+        truncated = total_chars > max_chars
+        inline_text = full_text[:max_chars] if truncated else full_text
+
+        saved_path: Path | None = None
+        if output_path or truncated:
+            ext = {"markdown": "md", "plain": "txt", "html": "html", "djot": "djot"}[fmt]
+            saved_path = _resolve_output_path(output_path, self.output_dir, "doc", ext)
+            saved_path.write_text(full_text, encoding="utf-8")
+
+        tables = doc_payload.get("tables")
+        metadata = doc_payload.get("metadata")
+        return {
+            "path": str(path),
+            "mime_type": doc_payload.get("mime_type"),
+            "content_format": fmt,
+            "text": inline_text,
+            "total_chars": total_chars,
+            "truncated": truncated,
+            "output_path": str(saved_path) if saved_path else None,
+            "tables_count": len(tables) if isinstance(tables, list) else 0,
+            "metadata": metadata if isinstance(metadata, dict) else {},
+            "extraction_time_ms": payload.get("extraction_time_ms"),
+        }
+
 
 def create_server(
     base_url: str | None = None,
@@ -292,8 +431,9 @@ def create_server(
     server = MCPServer(
         name="local-tools",
         instructions=(
-            "Local media capability server backed by local-router (http://127.0.0.1:21080/v1): "
-            "Whisper STT, Kokoro TTS, Qwen3 embeddings, and local image generation."
+            "Local media and document capability server backed by local-router "
+            "(http://127.0.0.1:21080/v1) and local xberg: Whisper STT, Kokoro TTS, "
+            "Qwen3 embeddings, local image generation, and PDF/Office/OCR document extraction."
         ),
     )
 
@@ -396,6 +536,37 @@ def create_server(
             )
         except Exception as exc:
             raise ToolError(_format_http_error("generate_image", exc)) from exc
+
+    @server.tool()
+    async def extract_document(
+        document_path: str,
+        content_format: str = "markdown",
+        ocr: bool = False,
+        force_ocr: bool = False,
+        ocr_language: str | None = None,
+        pdf_page_limit: int | None = None,
+        max_chars: int = DEFAULT_DOCUMENT_MAX_CHARS,
+        output_path: str | None = None,
+    ) -> dict[str, Any]:
+        """Extract clean text, tables, and metadata from PDF/Office/HTML/scanned docs via local xberg.
+
+        Large extractions exceeding max_chars automatically spill full content to output_path
+        (default: ~/.cache/mypai-media/) and return a bounded preview.
+        Example: {"document_path": "/home/user/device/inbox/invoice.pdf", "ocr": false}
+        """
+        try:
+            return await media.extract_document(
+                document_path=document_path,
+                content_format=content_format,
+                ocr=ocr,
+                force_ocr=force_ocr,
+                ocr_language=ocr_language,
+                pdf_page_limit=pdf_page_limit,
+                max_chars=max_chars,
+                output_path=output_path,
+            )
+        except Exception as exc:
+            raise ToolError(_format_http_error("extract_document", exc)) from exc
 
     return server
 

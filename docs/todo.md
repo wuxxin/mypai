@@ -77,10 +77,15 @@ Drop `--scope` and `--allow-lifeos-delegate`; use a single `--role` (`PEERS_ROLE
 
 #### M5 — `local-inference.yml` Migration, `:22085/ui` Panel, Multilingual TTS & Submodules deferred to Phase 7
 
-#### M6 — Time-Boxed MCP / Skills / Frameworks Triage
+#### M6 — Time-Boxed MCP / Skills / Frameworks Triage & Symlink CWD Fix
 
-- [ ] Fan out `flash` research subagents to evaluate the ~25 items below (`MCP Servers & Skills to Evaluate` + `Agent Frameworks & Tooling to Evaluate`) into **Integrate Now** (max 2–3 clear wins), **Phase 7**, or **Drop**; confirm top picks with principal, integrate approved winners, and prune this file.
-- [ ] i have one small issue if i start an omp session in ~/public/music where i mount public read write but a plain `omp` in this dir resolves the target dir and calls omp with cwd of /data/public/music which is readonly, even that they are the same.
+- [x] **Triage & integration (24 items evaluated, 4 integrated, 5 deferred to Phase 7, 15 dropped):**
+  - Integrated `xberg` (`xberg-io/xberg` v1.5.5) as `extract_document` inside `local-tools-mcp` (`src/mypai/mcp/local_tools.py`) + system-linked Arch PKGBUILD (`submodules/aur-packages/xberg/`).
+  - Vendored curated Apache-2.0 `google/mantis` security skills (`skills/mantis-{threat-model,architecture,review,critic,advise}/`).
+  - Vendored `kesslerio/academic-deep-research-skill` (`skills/academic-deep-research/`, adapted for `omp`/`agy`; kept `deep-research-profiles` mounts in `mypai.yml`).
+  - Vendored hardened `mvanhorn/last30days-skill` (`skills/last30days/`, audited Python 3.12+ scripts locked to keyless public sources with `FROM_BROWSER=off BROWSER_CONSENT=false --no-browser-cookies` and prompt-injection framing).
+  - Pruned evaluated backlog lists below; moved 5 deferred items to Phase 7.
+- [x] **Symlinked RW mount CWD fix (`~/public/music`):** Fixed `resolve_target_cwd()` in `submodules/agents-shared/scripts/sandbox-ctl` (`_map_under()` matching both lexical paths and `os.path.realpath()`, selecting the most specific `extra` mount and preferring RW over RO on ties) + 5 regression tests in `submodules/agents-shared/tests/test_sandbox_ctl.py`.
 
 #### M7 — Closing Gate: 5-Domain Architecture Code Review & Cumulative Regression Gate
 
@@ -101,34 +106,12 @@ Drop `--scope` and `--allow-lifeos-delegate`; use a single `--role` (`PEERS_ROLE
     - [ ] **Submodule maintenance:** Review & incorporate uncommitted `strata-engine-git-hip` updates (and `research/strata-status*`, `scripts/update-strata-status.py`) in `submodules/aur-packages`; audit `submodules/aur-packages/oh-my-pi-git` changes from running commit to upstream `HEAD`.
     - **Upgrade & verify:** Stop legacy `local-inference.sh` units, run `sandbox-ctl install local-inference --new-config-from .` and `sandbox-ctl install mypai --new-config-from .`, restart targets, verify all `:21080` endpoints, multilingual TTS, S3 suspend/resume, and `:22085/ui` inference panel.
 - **AUR `mypai` PKGBUILD:** Package `mypai` (`pamac build mypai`) on top of M1's self-contained deployment layout.
-
-## MCP Servers & Skills to Evaluate
-- `/plugin marketplace add anthropics/claude-plugins-official`
-- Replace `fig` with `figcraft` (AUR: `figcraft-git`, `figcraft-cli`, MCP)
-- Replace NotebookLM audio podcasts: https://github.com/kesslerio/podcastfy-generator-skill / https://github.com/souzatharsis/podcastfy
-- Slim deep-research replacement: https://github.com/kesslerio/academic-deep-research-skill
-- Finance MCP: https://github.com/JerBouma/FinanceToolkit
-- Tech news skill: https://github.com/kesslerio/technews-skill
-- Clean-room design MCP: https://github.com/storytold/craft-anything
-- https://github.com/thenameisdevair/timesfm3-mcp
-- https://github.com/nihalxkumar/arch-mcp
-- https://github.com/ourongxing/newsnow
-- https://github.com/slettmayer/geosphere-mcp-server
-- https://github.com/xberg-io/xberg
-- https://github.com/lucasjinreal/Crane
-- https://github.com/memvid/memvid
-
-## Agent Frameworks & Tooling to Evaluate
-- https://github.com/RUC-NLPIR/DeepAgent
-- https://github.com/google/mantis/
-- https://github.com/simonucl/PolySkill
-- https://github.com/itigges22/ATLAS
-- https://github.com/router-for-me/CLIProxyAPI
-- https://github.com/Arize-ai/phoenix
-- https://github.com/davidwynter/HiVA
-- https://github.com/garrytan/gbrain
-- https://github.com/mvanhorn/last30days-skill
-- `printing-press-library` skills: `amazon-orders`, `archive-is`, `booking-com`, `domain-goat`, `trendhunter`, `wikipedia`
+- **Deferred M6 evaluations (prefer lean skills built from MCP source unless an MCP is genuinely required):**
+  - `storytold/figcraft` (`figcraft-cli` / MCP) — only if native vector/UI prototyping beyond `diagram-design-plugin` is needed.
+  - `souzatharsis/podcastfy` / `podcastfy-generator-skill` — revisit after Phase 7 multilingual TTS swap (`:20095`) or extend `multimodal-ingest.yaml` locally.
+  - `storytold/craft-anything` — opt-in/on-demand reverse-engineering tooling (avoid global 320+ MCP tool bloat).
+  - `slettmayer/geosphere-mcp-server` (Vienna / Austria AROME & INCA weather/storm/AQI) — build a lean shared skill using GeoSphere's public API / MCP source unless live MCP state is needed.
+  - `Arize-ai/phoenix` — local OTel/OpenInference trace waterfalls & prompt/model regression evals (`:6006`) if needed beyond Pulse (`:31337`).
 
 ## Documentation / MkDocs → Zensical Migration
 - **Material for MkDocs EOL:** May 5, 2027. Maintained successor: **Zensical** (https://zensical.org/docs/compatibility/mkdocs/migration/).

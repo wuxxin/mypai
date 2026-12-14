@@ -4,7 +4,7 @@ MyPAI exposes four Arch-Python stdio MCP servers (the **MCP spine**). Every entr
 
 | Key | Binary | Source | Backend | Tools |
 | :--- | :--- | :--- | :--- | :--- |
-| `local-tools` | `local-tools-mcp` | `src/mypai/mcp/local_tools.py` | `local-router` `:21080` | 5 |
+| `local-tools` | `local-tools-mcp` | `src/mypai/mcp/local_tools.py` | `local-router` `:21080` + local `xberg` CLI | 6 |
 | `peers` | `peers-mcp` | `src/mypai/mcp/peers.py` | `daemon.sock`, Dagu, `omp --mode rpc`, `agy acp`, gateway `/v1/sessions` | 9 |
 | `principal` | `principal-mcp` | `src/mypai/mcp/principal.py` | `mypai-principal-gateway` `:22085` (Bearer) | 7 |
 | `workflow` | `workflow-mcp` | `src/mypai/mcp/workflow.py` | Dagu `:22080/mcp` (Basic Auth) | 3 (Dagu native, enriched with examples) |
@@ -28,15 +28,16 @@ flowchart LR
 
 ## `local-tools` (`local-tools-mcp`)
 
-Thin wrappers over the unified OpenAI-compatible `local-router` (`http://127.0.0.1:21080/v1`). Always local, so it is the only server allowed for workers.
+Thin wrappers over the unified OpenAI-compatible `local-router` (`http://127.0.0.1:21080/v1`) and the local `xberg` document-extraction CLI (`submodules/aur-packages/xberg`). Always local, so it is the only server allowed for workers.
 
-| Tool | Purpose | Model |
+| Tool | Purpose | Backend / Model |
 | :--- | :--- | :--- |
 | `list_media_models` | List models served by the router (15 at last check) | — |
 | `transcribe_audio` | Speech to text | `whisper-1` (`whisper-server` `:20090`) |
 | `speak_text` | Text to speech | `kokoro` (`:20095`; `af_heart`, `df_victoria`) |
 | `embed_text` | Embeddings | `qwen3-embedding` (`:20082`, 1024-dim) |
 | `generate_image` | Image generation | `z-image-turbo` (`:20100`, on demand) |
+| `extract_document` | Extract clean text/tables/metadata from PDF, Office, HTML, email, archives, or scanned docs (auto-spills large outputs to `~/.cache/mypai-media/`) | Local `/usr/bin/xberg` CLI (pure-Rust formats + system Tesseract OCR) |
 
 ## `peers` (`peers-mcp`)
 
