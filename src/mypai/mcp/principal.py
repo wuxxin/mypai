@@ -24,7 +24,22 @@ from mypai.defaults import (
 
 
 def _default_principal_source() -> str:
-    return os.environ.get("MYPAI_PRINCIPAL_SOURCE", "").strip() or "principal-mcp"
+    return (
+        os.environ.get("MYPAI_PRINCIPAL_SOURCE", "").strip()
+        or os.environ.get("MYPAI_CALLER_SOURCE", "").strip()
+        or "principal-mcp"
+    )
+
+
+def _caller_meta_fields() -> dict[str, str]:
+    out: dict[str, str] = {}
+    caller_type = os.environ.get("MYPAI_CALLER_TYPE", "").strip()
+    if caller_type in ("workflow", "interactive-terminal", "headless-harness", "interactive-gui"):
+        out["caller_type"] = caller_type
+    llm = os.environ.get("MYPAI_CALLER_LLM", "").strip()
+    if llm in ("cloud", "local"):
+        out["llm"] = llm
+    return out
 
 
 class PrincipalGatewayClient:
@@ -107,6 +122,7 @@ class PrincipalGatewayClient:
         attachments: list[str] | None = None,
         idempotency_key: str | None = None,
         source: str | None = None,
+        ui_surface: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "mode": mode,
@@ -116,7 +132,10 @@ class PrincipalGatewayClient:
             "attachments": attachments or [],
             "idempotency_key": idempotency_key,
             "source": source or _default_principal_source(),
+            **_caller_meta_fields(),
         }
+        if ui_surface is not None:
+            payload["ui_surface"] = ui_surface
         if title is not None:
             payload["title"] = title
             payload["description"] = description or text
@@ -125,7 +144,7 @@ class PrincipalGatewayClient:
             payload["footer"] = footer
         return await self._request(
             "POST",
-            "/v1/notify",
+            "/v1/notifications",
             json_body=payload,
             idempotency_key=idempotency_key,
             timeout=DEFAULT_HTTP_TIMEOUT_SECONDS,
@@ -143,23 +162,28 @@ class PrincipalGatewayClient:
         ttl_seconds: int = DEFAULT_APPROVAL_TTL_SECONDS,
         idempotency_key: str | None = None,
         source: str | None = None,
+        ui_surface: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         opts = list(options or [])
         timeout = float(ttl_seconds) + 15.0 if mode == "wait" else DEFAULT_HTTP_TIMEOUT_SECONDS
+        payload: dict[str, Any] = {
+            "source": source or _default_principal_source(),
+            "question": question,
+            "options": opts,
+            "allow_multiple": allow_multiple,
+            "free_text": bool(free_text or not opts),
+            "default_option": default_option,
+            "mode": mode,
+            "ttl_seconds": ttl_seconds,
+            "idempotency_key": idempotency_key,
+            **_caller_meta_fields(),
+        }
+        if ui_surface is not None:
+            payload["ui_surface"] = ui_surface
         return await self._request(
             "POST",
             "/v1/asks",
-            json_body={
-                "source": source or _default_principal_source(),
-                "question": question,
-                "options": opts,
-                "allow_multiple": allow_multiple,
-                "free_text": bool(free_text or not opts),
-                "default_option": default_option,
-                "mode": mode,
-                "ttl_seconds": ttl_seconds,
-                "idempotency_key": idempotency_key,
-            },
+            json_body=payload,
             idempotency_key=idempotency_key,
             timeout=timeout,
         )
@@ -189,6 +213,7 @@ class PrincipalGatewayClient:
                 "ttl_seconds": ttl_seconds,
                 "callback_url": callback_url,
                 "idempotency_key": idempotency_key,
+                **_caller_meta_fields(),
             },
             idempotency_key=idempotency_key,
             timeout=timeout,
@@ -214,6 +239,7 @@ class PrincipalGatewayClient:
             "message": message,
             "context_ref": context_ref or {},
             "idempotency_key": idempotency_key,
+            **_caller_meta_fields(),
         }
         if ttl_seconds is not None:
             payload["ttl_seconds"] = ttl_seconds
@@ -245,12 +271,14 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
         attachments: list[str] | None = None,
         idempotency_key: str | None = None,
         source: str | None = None,
+        ui_surface: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Send a principal notification in plain text, Markdown->styled, or structured card mode (optional spoiler).
 
         For mode='structured', pass `fields` as a flat string->string object (e.g.
         {"Router": "15 models", "Dagu": "3 DAGs"}), never a list of {name, value} items.
-        Leave `source` unset to inherit $MYPAI_PRINCIPAL_SOURCE cleanly.
+        Leave `source` unset to inherit $MYPAI_PRINCIPAL_SOURCE / $MYPAI_CALLER_SOURCE cleanly.
+        Optional `ui_surface` reserves a structured A2UI payload for Phase 7 rich UI rendering.
         Example: {"mode": "structured", "title": "Nightly Backup", "fields": {"Status": "OK", "Size": "1.2 GB"}}
         """
         return await gw.notify(
@@ -266,6 +294,7 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
             attachments=attachments,
             idempotency_key=idempotency_key,
             source=source,
+            ui_surface=ui_surface,
         )
 
     @mcp.tool()
@@ -279,6 +308,7 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
         ttl_seconds: int = DEFAULT_APPROVAL_TTL_SECONDS,
         idempotency_key: str | None = None,
         source: str | None = None,
+        ui_surface: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Ask the principal a structured or free-text question via mypai-principal-gateway (:22085).
 
@@ -286,6 +316,7 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
         (native poll for 2+ options or text prompt), or a delegated controller based on presence.
         Pass `options` as 2+ strings for multiple-choice, or omit `options` for free-text.
         Prefer `mode='async'` from `principal-chat` so the answer arrives as the next turn.
+        Optional `ui_surface` reserves a structured A2UI payload for Phase 7 rich UI rendering.
         Example: {"question": "Deploy now?", "options": ["Deploy", "Wait"], "mode": "async", "ttl_seconds": 300}
         """
         normalized_options = list(options or [])
@@ -306,6 +337,7 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
             ttl_seconds=ttl_seconds,
             idempotency_key=idempotency_key,
             source=source,
+            ui_surface=ui_surface,
         )
 
     @mcp.tool()

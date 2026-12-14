@@ -131,8 +131,15 @@ def test_load_named_sessions_from_repo_gateway_yml(
     file_cfg = load_gateway_file(REPO_ROOT / "config" / "gateway.yml")
     assert file_cfg.ui.enabled is True
     assert file_cfg.routing.controller_sla_seconds == 30.0
+    assert file_cfg.routing.controller is not None
+    assert file_cfg.routing.controller.name == "peer-controller"
+    assert file_cfg.routing.controller.enabled is True
+    assert "omp-call" in file_cfg.routing.controller.command[0]
+    assert "--ephemeral" in file_cfg.routing.controller.command
+    assert "--tools" in file_cfg.routing.controller.command
     sessions = file_cfg.sessions
-    assert len(sessions) >= 2
+    assert len(sessions) == 1
+    assert all(s.name != "peer-controller" for s in sessions)
 
     chat = next(s for s in sessions if s.name == "principal-chat")
     assert chat.kind == "chat"
@@ -144,13 +151,6 @@ def test_load_named_sessions_from_repo_gateway_yml(
     assert chat.skip_default_lifeos_prompt is True
     assert chat.config_overlay is not None and chat.config_overlay.name == "principal-chat.yml"
     assert chat.should_restart_on_crash is False
-
-    controller = next(s for s in sessions if s.name == "peer-controller")
-    assert controller.kind == "agent"
-    assert controller.enabled is True
-    assert controller.peers_role == "peer"
-    assert controller.approver is None
-    assert controller.turn_timeout_seconds == 30.0
 
 
 def test_load_named_sessions_custom_multi_session_yaml(tmp_path: Path) -> None:

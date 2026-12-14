@@ -207,17 +207,19 @@ async def test_http_api_auth_notify_approvals_and_seeds(live_db: GatewayDatabase
         assert h.json()["ok"] is True
 
         # Missing / wrong bearer rejected
-        assert (await client.post("/v1/notify", json={"text": "x"})).status_code == 401
+        assert (await client.post("/v1/notifications", json={"text": "x"})).status_code == 401
         assert (
             await client.post(
-                "/v1/notify",
+                "/v1/notifications",
                 json={"text": "x"},
                 headers={"Authorization": "Bearer wrong"},
             )
         ).status_code == 403
 
         # Notify works
-        n = await client.post("/v1/notify", json={"text": "hello principal"}, headers=headers)
+        n = await client.post(
+            "/v1/notifications", json={"text": "hello principal"}, headers=headers
+        )
         assert n.status_code == 200
         assert n.json()["ok"] is True
 
@@ -279,5 +281,5 @@ def test_bearer_fail_closed_when_unconfigured() -> None:
         chat=chat,
     )
     with TestClient(app) as tc:
-        resp = tc.post("/v1/notify", json={"text": "hi"})
+        resp = tc.post("/v1/notifications", json={"text": "hi"})
         assert resp.status_code == 503

@@ -32,6 +32,7 @@ nav:
   - MCP Servers: mcp-servers.md
   - Services: services.md
   - Principal Gateway: principal-gateway.md
+  - A2UI Design Note (Phase 7): a2ui-design-note.md
   - Execution Tiers: execution-tiers.md
   - Sandbox Manifests: sandbox-manifests.md
   - Host Topology & Ports: host-topology.md

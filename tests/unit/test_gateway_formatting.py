@@ -121,14 +121,14 @@ def test_http_notify_three_modes() -> None:
     headers = {"Authorization": "Bearer tok-123"}
 
     # 1. Plain text
-    r1 = client.post("/v1/notify", headers=headers, json={"text": "plain **verbatim**"})
+    r1 = client.post("/v1/notifications", headers=headers, json={"text": "plain **verbatim**"})
     assert r1.status_code == 200
     assert r1.json()["mode"] == "text"
     assert chan.sent[-1] == ("plain **verbatim**", "normal")
 
     # 2. Markdown mode
     r2 = client.post(
-        "/v1/notify",
+        "/v1/notifications",
         headers=headers,
         json={"mode": "markdown", "text": "# Heading\n- item"},
     )
@@ -138,7 +138,7 @@ def test_http_notify_three_modes() -> None:
 
     # 3. Structured card (auto-inferred from title)
     r3 = client.post(
-        "/v1/notify",
+        "/v1/notifications",
         headers=headers,
         json={
             "title": "Deploy OK",

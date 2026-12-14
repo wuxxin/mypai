@@ -887,12 +887,23 @@ async def test_list_peers_unified_schema_roles_and_session_routing(tmp_path: Pat
         assert listed_lim["caller"]["can_talk_to_lifeos"] is False
         by_id = {a["id"]: a for a in listed_lim["agents"]}
         assert "pid:60003" not in by_id  # deduplicated into session:principal-chat
+        assert by_id["session:principal-chat"]["type"] == "headless-harness"
+        assert by_id["session:principal-chat"]["llm"] == "local"
+        assert by_id["session:principal-chat"]["source"] == "60003/omp"
         assert by_id["session:principal-chat"]["meta"]["mesh_registered"] is True
         assert by_id["session:principal-chat"]["actions"] == []
-        assert by_id["pid:60001"]["type"] == "lifeos-terminal"
+        assert by_id["pid:60001"]["type"] == "interactive-terminal"
+        assert by_id["pid:60001"]["source"] == "60001/omp"
+        assert by_id["pid:60001"]["llm"] == "local"
+        assert by_id["pid:60001"]["meta"]["legacy_type"] == "lifeos-terminal"
         assert by_id["pid:60001"]["actions"] == []
-        assert by_id["pid:60002"]["type"] == "omp-terminal"
+        assert by_id["pid:60002"]["type"] == "interactive-terminal"
+        assert by_id["pid:60002"]["source"] == "60002/omp"
+        assert by_id["pid:60002"]["meta"]["legacy_type"] == "omp-terminal"
         assert by_id["pid:60002"]["actions"] == ["send"]
+        assert by_id["dagu:brief/run-1/summarize"]["type"] == "workflow"
+        assert by_id["dagu:brief/run-1/summarize"]["source"] == "run-1/dagu"
+        assert by_id["dagu:brief/run-1/summarize"]["llm"] == "local"
         assert by_id["dagu:brief/run-1/summarize"]["actions"] == []
         assert by_id["pulse"]["status"] == "active"
         with pytest.raises(Exception, match="Requires --role=peer, coordinator, or admin"):

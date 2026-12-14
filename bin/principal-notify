@@ -93,8 +93,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("-k", "--idempotency-key", default=None, help="Idempotency key (10m dedup)")
     parser.add_argument(
         "--source",
-        default=os.environ.get("MYPAI_PRINCIPAL_SOURCE", "principal-notify"),
-        help="Origin tag (defaults to $MYPAI_PRINCIPAL_SOURCE or 'principal-notify')",
+        default=(
+            os.environ.get("MYPAI_PRINCIPAL_SOURCE")
+            or os.environ.get("MYPAI_CALLER_SOURCE")
+            or "principal-notify"
+        ),
+        help="Origin tag (defaults to $MYPAI_PRINCIPAL_SOURCE, $MYPAI_CALLER_SOURCE, or 'principal-notify')",
     )
     parser.add_argument(
         "--gateway-url",
@@ -147,7 +151,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.idempotency_key:
         headers["Idempotency-Key"] = args.idempotency_key
 
-    url = f"{args.gateway_url.rstrip('/')}/v1/notify"
+    url = f"{args.gateway_url.rstrip('/')}/v1/notifications"
     payload: dict[str, Any] = {
         "mode": mode,
         "text": text,
@@ -157,6 +161,12 @@ def main(argv: list[str] | None = None) -> int:
         "idempotency_key": args.idempotency_key,
         "source": args.source,
     }
+    caller_type = os.environ.get("MYPAI_CALLER_TYPE", "").strip()
+    if caller_type in ("workflow", "interactive-terminal", "headless-harness", "interactive-gui"):
+        payload["caller_type"] = caller_type
+    caller_llm = os.environ.get("MYPAI_CALLER_LLM", "").strip()
+    if caller_llm in ("cloud", "local"):
+        payload["llm"] = caller_llm
     if mode == "structured":
         payload["title"] = args.title
         payload["description"] = description or text

@@ -20,7 +20,7 @@ async def test_principal_mcp_tools_contract() -> None:
         seen.append((req.method, req.url.path, body, req.headers.get("authorization")))
         if req.url.path == "/health":
             return httpx.Response(200, json={"ok": True, "db": True})
-        if req.url.path == "/v1/notify":
+        if req.url.path == "/v1/notifications":
             return httpx.Response(200, json={"ok": True, "sent_ts": 1234, "chunks": 1})
         if req.url.path == "/v1/reactions":
             return httpx.Response(200, json={"ok": True, "emoji": "⏳", "target_ts": 999})
@@ -89,7 +89,7 @@ async def test_principal_mcp_source_env_and_optional_react_target(
     await client.start_conversation(topic="T", message="M")
 
     by_path = {path: body for path, body in captured}
-    assert by_path["/v1/notify"]["source"] == "principal-chat"
+    assert by_path["/v1/notifications"]["source"] == "principal-chat"
     assert by_path["/v1/approvals"]["source"] == "principal-chat"
     assert by_path["/v1/conversations/start"]["source"] == "principal-chat"
     assert by_path["/v1/reactions"] == {"emoji": "⏳"}

@@ -95,7 +95,29 @@ function gatewayBaseUrl(): string {
 }
 
 function defaultSource(): string {
-  return process.env.MYPAI_PRINCIPAL_SOURCE?.trim() || "omp";
+  return (
+    process.env.MYPAI_PRINCIPAL_SOURCE?.trim() ||
+    process.env.MYPAI_CALLER_SOURCE?.trim() ||
+    "omp"
+  );
+}
+
+function callerMetaFields(): Record<string, string> {
+  const out: Record<string, string> = {};
+  const callerType = process.env.MYPAI_CALLER_TYPE?.trim();
+  if (
+    callerType === "workflow" ||
+    callerType === "interactive-terminal" ||
+    callerType === "headless-harness" ||
+    callerType === "interactive-gui"
+  ) {
+    out.caller_type = callerType;
+  }
+  const llm = process.env.MYPAI_CALLER_LLM?.trim();
+  if (llm === "cloud" || llm === "local") {
+    out.llm = llm;
+  }
+  return out;
 }
 
 function defaultApprover(): string | null {
@@ -116,7 +138,7 @@ export async function postPrincipalNotify(
     headers["Idempotency-Key"] = opts.idempotencyKey;
   }
   try {
-    const resp = await fetch(`${gatewayBaseUrl()}/v1/notify`, {
+    const resp = await fetch(`${gatewayBaseUrl()}/v1/notifications`, {
       method: "POST",
       headers,
       body: JSON.stringify({
@@ -127,6 +149,7 @@ export async function postPrincipalNotify(
         description: opts.title ? opts.text : "",
         idempotency_key: opts.idempotencyKey,
         priority: opts.priority ?? "normal",
+        ...callerMetaFields(),
       }),
       signal: opts.signal,
     });
@@ -169,6 +192,7 @@ export async function requestPrincipalApproval(
         ttl_seconds: ttl,
         idempotency_key: opts.idempotencyKey,
         metadata,
+        ...callerMetaFields(),
       }),
       signal: opts.signal,
     });
@@ -215,6 +239,7 @@ export async function requestPrincipalAsk(
         ttl_seconds: ttl,
         idempotency_key: opts.idempotencyKey,
         metadata,
+        ...callerMetaFields(),
       }),
       signal: opts.signal,
     });

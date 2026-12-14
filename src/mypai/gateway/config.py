@@ -169,6 +169,54 @@ class PresenceConfig(BaseModel):
         return _expand_path(v)
 
 
+class StatelessControllerConfig(BaseModel):
+    """Stateless one-shot policy controller (0 MiB retained RAM)."""
+
+    name: str = Field(default="peer-controller", min_length=1)
+    enabled: bool = True
+    command: list[str] = Field(
+        default_factory=lambda: [
+            "omp-call",
+            "--local",
+            "--lifeos",
+            "--ephemeral",
+            "--silent",
+            "--no-lifeos-prompt",
+            "--tools",
+            "read,grep,glob",
+        ]
+    )
+    preamble_file: Path | None = Field(
+        default_factory=lambda: _expand_path("~/.omp/agent/prompts/peer-controller.md")
+    )
+    cwd: Path = Field(default_factory=default_lifeos_cwd)
+    extra_args: list[str] = Field(
+        default_factory=lambda: [
+            "--no-lsp",
+            "--no-skills",
+            "--no-context-files",
+            "--no-rules",
+        ]
+    )
+    timeout_seconds: float | None = Field(default=None, ge=1.0, le=300.0)
+
+    @field_validator("cwd", mode="before")
+    @classmethod
+    def _validate_cwd(cls, v: Any) -> Path:
+        if v is None or (isinstance(v, str) and not v.strip()):
+            return _expand_path(
+                os.environ.get("LIFEOS_CWD", str(Path.home() / "agent-private" / "lifeos"))
+            )
+        return _expand_path(v)
+
+    @field_validator("preamble_file", mode="before")
+    @classmethod
+    def _validate_preamble_file(cls, v: Any) -> Path | None:
+        if v is None or (isinstance(v, str) and not v.strip()):
+            return None
+        return _expand_path(v)
+
+
 class RoutingConfig(BaseModel):
     """Track 2 unified approval/ask/notification routing knobs."""
 
@@ -176,6 +224,7 @@ class RoutingConfig(BaseModel):
     default_approval_ttl_seconds: int = Field(default=DEFAULT_APPROVAL_TTL_SECONDS, ge=5, le=86400)
     deferred_digest_max_items: int = Field(default=DEFAULT_DEFERRED_DIGEST_MAX_ITEMS, ge=1, le=200)
     parked_return_banner: bool = True
+    controller: StatelessControllerConfig | None = None
 
 
 class SignalSectionConfig(BaseModel):
@@ -319,12 +368,19 @@ class GatewayFileConfig(BaseModel):
                 f"Multiple enabled kind='chat' sessions configured ({enabled_chats}); "
                 "only one primary chat session is supported."
             )
-        # Safety invariant: no self-approver, target must exist, and approvers must have approver=null
+        # Safety invariant: no self-approver, target must exist (stateless controller or session),
+        # and session approvers must have approver=null
+        stateless_ctrl = self.routing.controller
+        stateless_name = (
+            stateless_ctrl.name if (stateless_ctrl is not None and stateless_ctrl.enabled) else None
+        )
         for spec in self.sessions:
             if spec.approver is None:
                 continue
             if spec.approver == spec.name:
                 raise ValueError(f"Session {spec.name!r} cannot designate itself as approver")
+            if stateless_name is not None and spec.approver == stateless_name:
+                continue
             target = by_name.get(spec.approver)
             if target is None:
                 raise ValueError(

@@ -1327,7 +1327,10 @@ def _build_unified_agents(
             {
                 "id": f"session:{name}",
                 "pid": pid,
-                "type": "gateway-session",
+                "source": f"{pid}/omp" if pid is not None else f"session/{name}",
+                "type": "headless-harness",
+                "llm": "local",
+                "created_at": sess.get("started_at"),
                 "title": name,
                 "status": status,
                 "cwd": sess.get("cwd"),
@@ -1336,6 +1339,7 @@ def _build_unified_agents(
                 "actions": actions,
                 "meta": {
                     "kind": str(sess.get("kind") or "agent"),
+                    "legacy_type": "gateway-session",
                     "enabled": enabled,
                     "start": str(sess.get("start") or "on_demand"),
                     "peers_role": str(sess.get("peers_role") or "peer"),
@@ -1353,7 +1357,10 @@ def _build_unified_agents(
             {
                 "id": "session:gateway",
                 "pid": None,
-                "type": "gateway-session",
+                "source": "session/gateway",
+                "type": "headless-harness",
+                "llm": "local",
+                "created_at": None,
                 "title": "principal-gateway",
                 "status": "degraded" if gateway_auth_error is not None else "unreachable",
                 "cwd": None,
@@ -1361,6 +1368,7 @@ def _build_unified_agents(
                 "started_at": None,
                 "actions": [],
                 "meta": {
+                    "legacy_type": "gateway-session",
                     "gateway_reachable": gateway_reachable,
                     "auth_error": gateway_auth_error,
                 },
@@ -1380,11 +1388,18 @@ def _build_unified_agents(
             if snap["status"] != "exited"
             else ["read_inbox", "stop"]
         )
+        worker_harness = "agy" if worker.harness == "agy-acp" else "omp"
+        worker_llm = "cloud" if worker.harness == "agy-acp" else "local"
         agents.append(
             {
                 "id": worker.peer_id,
                 "pid": pid,
-                "type": worker.harness,
+                "source": f"{pid}/{worker_harness}"
+                if pid is not None
+                else f"worker/{worker.peer_id}",
+                "type": "headless-harness",
+                "llm": worker_llm,
+                "created_at": snap.get("started_at"),
                 "title": worker.title,
                 "status": _normalize_status(snap["status"]),
                 "cwd": worker.cwd,
@@ -1392,6 +1407,7 @@ def _build_unified_agents(
                 "started_at": snap.get("started_at"),
                 "actions": actions,
                 "meta": {
+                    "harness": worker.harness,
                     "session_id": worker.session_id,
                     "acp_session_id": worker.acp_session_id,
                     "returncode": snap.get("returncode"),
@@ -1410,11 +1426,16 @@ def _build_unified_agents(
             continue
         cwd = peer.get("cwd") or peer.get("project")
         title = str(peer.get("title") or peer.get("name") or f"pid:{pid}")
+        is_gui = "antigravity" in title.lower()
         is_lifeos = (
             isinstance(cwd, str)
             and _is_relative_to(Path(cwd).expanduser().resolve(), policy.private_root)
         ) or ("lifeos" in title.lower())
-        agent_type = "lifeos-terminal" if is_lifeos else "omp-terminal"
+        legacy_type = (
+            "antigravity-gui" if is_gui else ("lifeos-terminal" if is_lifeos else "omp-terminal")
+        )
+        harness = "antigravity" if is_gui else "omp"
+        created_iso = _epoch_to_iso(peer.get("lastActivity"))
 
         actions = []
         if policy.can_message_cwd(cwd):
@@ -1426,14 +1447,19 @@ def _build_unified_agents(
             {
                 "id": f"pid:{pid}",
                 "pid": pid,
-                "type": agent_type,
+                "source": f"{pid}/{harness}",
+                "type": "interactive-gui" if is_gui else "interactive-terminal",
+                "llm": "cloud" if is_gui else "local",
+                "created_at": created_iso,
                 "title": title,
                 "status": _normalize_status(peer.get("status"), default="idle"),
                 "cwd": cwd,
                 "owner": "external",
-                "started_at": _epoch_to_iso(peer.get("lastActivity")),
+                "started_at": created_iso,
                 "actions": actions,
                 "meta": {
+                    "legacy_type": legacy_type,
+                    "is_lifeos": is_lifeos,
                     "project": peer.get("project"),
                     "session_file": peer.get("sessionFile"),
                     "subagents": peer.get("agents") or [],
@@ -1444,11 +1470,15 @@ def _build_unified_agents(
     # 4. Running Dagu workflow LLM calls
     for call in workflow_llm_calls:
         actions = ["stop"] if policy.can_manage_gateway_sessions() else []
+        wf_llm = "cloud" if call["harness"] == "agy" else "local"
         agents.append(
             {
                 "id": call["id"],
                 "pid": None,
-                "type": "workflow-llm",
+                "source": f"{str(call['run_id'])[:8]}/dagu",
+                "type": "workflow",
+                "llm": wf_llm,
+                "created_at": call.get("started_at"),
                 "title": f"{call['dag']}:{call['step']} ({call['harness']})",
                 "status": "running",
                 "cwd": None,
@@ -1456,6 +1486,7 @@ def _build_unified_agents(
                 "started_at": call.get("started_at"),
                 "actions": actions,
                 "meta": {
+                    "legacy_type": "workflow-llm",
                     "dag": call["dag"],
                     "run_id": call["run_id"],
                     "step": call["step"],
@@ -1479,7 +1510,10 @@ def _build_unified_agents(
             {
                 "id": "pulse",
                 "pid": pulse_pid,
-                "type": "pulse",
+                "source": f"{pulse_pid}/pulse" if pulse_pid is not None else "service/pulse",
+                "type": "headless-harness",
+                "llm": None,
+                "created_at": None,
                 "title": "lifeos-pulse",
                 "status": pulse_status,
                 "cwd": pulse_proc.get("cwd") if pulse_proc else None,
@@ -1487,6 +1521,7 @@ def _build_unified_agents(
                 "started_at": None,
                 "actions": pulse_actions,
                 "meta": {
+                    "legacy_type": "pulse",
                     "reachable": pulse_reachable,
                     "uptime_s": pulse_health.get("uptime_s"),
                     "uptime": pulse_proc.get("uptime") if pulse_proc else None,
@@ -1505,7 +1540,10 @@ def _build_unified_agents(
             {
                 "id": f"pid:{pid}",
                 "pid": pid,
-                "type": "antigravity-gui",
+                "source": f"{pid}/antigravity",
+                "type": "interactive-gui",
+                "llm": "cloud",
+                "created_at": None,
                 "title": "antigravity-gui",
                 "status": "active",
                 "cwd": proc.get("cwd"),
@@ -1513,6 +1551,7 @@ def _build_unified_agents(
                 "started_at": None,
                 "actions": gui_actions,
                 "meta": {
+                    "legacy_type": "antigravity-gui",
                     "rss_mib": proc.get("rss_mib"),
                     "uptime": proc.get("uptime"),
                 },

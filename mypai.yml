@@ -315,6 +315,8 @@ profiles:
     mounts: {}
     env:
       BROWSER: librewolf
+      MYPAI_CALLER_TYPE: interactive-gui
+      MYPAI_CALLER_LLM: cloud
     secrets: {}
 
   headless-agy:

@@ -27,6 +27,7 @@ from mypai.gateway.config import GatewayConfig, parse_idle_duration
 from mypai.gateway.db import GatewayDatabase
 from mypai.gateway.media import MediaPipeline, StagedAttachment
 from mypai.gateway.polls import PollService
+from mypai.gateway.ui import compute_status_summary, format_status_ribbon
 
 log = logging.getLogger(__name__)
 
@@ -541,10 +542,62 @@ class InboundRouter:
             return
 
         if cmd == "/status":
-            pending = await self._approvals.list_active_pending()
+            if hasattr(self._approvals, "list_open_approvals"):
+                open_approvals = await self._approvals.list_open_approvals()
+            else:
+                open_approvals = await self._approvals.list_active_pending()
+            open_asks: list[dict[str, Any]] = []
+            if self._polls is not None and hasattr(self._polls, "list_open_polls"):
+                open_asks = await self._polls.list_open_polls()
+            deferred_notices: list[dict[str, Any]] = []
+            if self._routing is not None and hasattr(self._routing, "list_deferred_notifications"):
+                deferred_notices = await self._routing.list_deferred_notifications(
+                    include_delivered=False
+                )
+            open_conversations: list[dict[str, Any]] = []
+            if self._db is not None and hasattr(self._db, "list_open_conversation_seeds"):
+                open_conversations = await self._db.list_open_conversation_seeds(limit=50)
+
             chat_st = self._chat.status()
             active_wf = await self._workflows.active_runs()
             mesh_peers = await self._read_live_mesh_peers()
+
+            session_statuses = self._sessions.status() if self._sessions is not None else [chat_st]
+            seen_pids: set[int] = set()
+            agent_rows: list[dict[str, Any]] = []
+            for s in session_statuses:
+                pid = s.get("pid")
+                if isinstance(pid, int):
+                    seen_pids.add(pid)
+                agent_rows.append(
+                    {
+                        "type": "headless-harness",
+                        "status": str(s.get("state") or "idle").lower(),
+                        "busy": bool(s.get("busy")),
+                    }
+                )
+            for p in mesh_peers:
+                pid = p.get("pid")
+                if isinstance(pid, int) and pid in seen_pids:
+                    continue
+                p_status = str(p.get("status") or "active").lower()
+                agent_rows.append(
+                    {
+                        "type": "interactive-terminal",
+                        "status": p_status,
+                        "busy": p_status in ("running", "busy", "working"),
+                    }
+                )
+            status_summary = compute_status_summary(
+                agents=agent_rows,
+                running_workflows=len(active_wf),
+                unread_notifications=len(deferred_notices),
+                open_approvals=len(open_approvals),
+                open_asks=len(open_asks),
+                open_conversations=len(open_conversations),
+            )
+            ribbon = format_status_ribbon(status_summary)
+
             state_str = str(chat_st.get("state", "IDLE")).lower()
             lifecycle_str = str(chat_st.get("lifecycle") or chat_st.get("phase") or "ready")
             chat_detail = (
@@ -561,13 +614,13 @@ class InboundRouter:
                     else ""
                 )
                 chat_detail = f"`{state_str}` · {turns} turns{idle_min}"
-            sections = [f"⚙️ **Status** · Chat {state_str} · {len(pending)} pending"]
+            sections = [ribbon]
             bullets = [
                 f"• **Chat:** {chat_detail}",
             ]
             if self._sessions is not None:
                 extra_sessions = [
-                    s for s in self._sessions.status() if s.get("name") != chat_st.get("name")
+                    s for s in session_statuses if s.get("name") != chat_st.get("name")
                 ]
                 if extra_sessions:
                     summary_parts = [
@@ -575,12 +628,18 @@ class InboundRouter:
                         for s in extra_sessions[:6]
                     ]
                     bullets.append(f"• **Sessions:** {', '.join(summary_parts)}")
-            bullets.append(f"• **Pending:** {len(pending)}")
-            for ap in pending[:5]:
-                bullets.append(f"  • `{format_approval_badge(ap)}` {ap['title']}")
-            bullets.append(f"• **Active workflows:** {len(active_wf)}")
-            for run in active_wf[:5]:
-                bullets.append(f"  • `{run['name']}` ({run['status']}) `{run['dagRunId'][:8]}`")
+            if open_approvals:
+                bullets.append(f"• **Approvals:** {len(open_approvals)}")
+                for ap in open_approvals[:5]:
+                    bullets.append(f"  • `{format_approval_badge(ap)}` {ap['title']}")
+            if open_asks:
+                bullets.append(f"• **Asks:** {len(open_asks)}")
+                for ak in open_asks[:5]:
+                    bullets.append(f"  • `{ak['id']}` {str(ak.get('question', ''))[:100]}")
+            if active_wf:
+                bullets.append(f"• **Active workflows:** {len(active_wf)}")
+                for run in active_wf[:5]:
+                    bullets.append(f"  • `{run['name']}` ({run['status']}) `{run['dagRunId'][:8]}`")
             if mesh_peers:
                 peer_names = ", ".join(
                     str(p.get("title") or p.get("pid") or "?") for p in mesh_peers[:5]
@@ -590,10 +649,7 @@ class InboundRouter:
             sections.append("\n".join(bullets))
             status_msg = "\n\n".join(sections)
             await self._channel.send_message(status_msg, text_mode="styled")
-            await self._log_system_event(
-                f"Principal ran `/status` -> Chat {state_str}, {len(pending)} pending approvals, "
-                f"{len(active_wf)} active workflows"
-            )
+            await self._log_system_event(f"Principal ran `/status` -> {ribbon}")
             return
 
         if cmd in ("/workflow", "/workflows", "/run"):

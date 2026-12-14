@@ -130,7 +130,7 @@ describe("PrincipalIoExtension", () => {
 
           expect(askResult).toBeUndefined();
           expect(calls).toHaveLength(1);
-          expect(calls[0].path).toBe("/v1/notify");
+          expect(calls[0].path).toBe("/v1/notifications");
         },
       );
     } finally {

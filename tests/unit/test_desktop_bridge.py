@@ -204,7 +204,7 @@ async def test_desktop_bridge_presence_actions_dismiss_and_opt_in_dialog() -> No
     )
     await svc.handle_action_invoked(nid2, "pick:AK-01:1")
     assert (
-        "/v1/polls/AK-01/answer",
+        "/v1/asks/AK-01/answer",
         {"selected_options": ["Safe"], "answer": "Safe", "resolved_by": "desktop"},
         "Bearer tok-123",
     ) in recorded
@@ -271,7 +271,7 @@ async def test_desktop_bridge_http_routes() -> None:
         assert r_health.json()["ok"] is True
 
         r_notify = await api.post(
-            "/v1/notify",
+            "/v1/notifications",
             json={
                 "title": "Hello",
                 "body": "World",

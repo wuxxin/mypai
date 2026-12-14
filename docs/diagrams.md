@@ -79,7 +79,7 @@ flowchart LR
         L1 --> L2 --> L3 --> L4 --> L5 --> L6 --> L7
     end
 
-    PG[("PostgreSQL 18 (:5432)\napprovals · polls · LISTEN/NOTIFY\ngateway events · deferred")]
+    PG[("PostgreSQL 18 (:5432)\napprovals · asks · LISTEN/NOTIFY\ngateway events · deferred")]
     Dagu["Dagu (:22080)\nPOST /api/v1/dags/{name}/enqueue"]
 
     subgraph Sessions["NamedSessionManager & OmpRpcProcess"]
@@ -150,7 +150,7 @@ sequenceDiagram
     participant Hooks as OmpHooksBridge (SessionEnd)
 
     Note over GW,PG: Continuous role='system' ledger while principal-chat is IDLE or busy
-    P->>GW: "/approve / /status / /workflow / pollVote / POST /v1/{notify,approvals,polls,conversations/start}"
+    P->>GW: "/approve / /status / /workflow / pollVote / POST /v1/{notifications,approvals,asks,conversations/start}"
     GW->>PG: "INSERT principal_chat_turns (role='system', content=...)"
 
     Note over P,RPC: Wake transition (IDLE -> WAKING)
@@ -193,8 +193,8 @@ flowchart LR
     subgraph Callers
         Local["omp / lifeos<br/>peers PEERS_ROLE=admin"]
         Cloud["Antigravity GUI<br/>peers --role=admin"]
-        Chat["principal-chat (coordinator)<br/>peer-controller (peer, no tools)"]
-        Workers["omp-call / agy-call --ephemeral · claude-shim<br/>--only-mcp=local-tools · AGY_EPHEMERAL=1"]
+        Chat["principal-chat (coordinator)"]
+        Workers["omp-call / agy-call --ephemeral · claude-shim · routing.controller<br/>--only-mcp=local-tools · AGY_EPHEMERAL=1"]
     end
 
     subgraph Spine["MCP spine"]
@@ -240,7 +240,7 @@ stateDiagram-v2
         First decision wins (Postgres row lock).
         Other channels are closed or updated.
         risk=high: CC to Desktop and Signal, no bare y,
-        peer-controller bypassed.
+        stateless routing.controller bypassed.
     end note
 ```
 

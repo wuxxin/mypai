@@ -515,7 +515,7 @@ class DesktopBridgeService:
                     if 0 <= idx < len(tracked.options):
                         opt_label = tracked.options[idx]
                 await self._gateway_post(
-                    f"/v1/polls/{req_id}/answer",
+                    f"/v1/asks/{req_id}/answer",
                     {
                         "selected_options": [opt_label],
                         "answer": opt_label,
@@ -717,7 +717,7 @@ def create_bridge_app(service: DesktopBridgeService) -> Starlette:
         Route("/v1/presence", get_presence, methods=["GET"]),
         Route("/v1/mypai", get_mypai, methods=["GET"]),
         Route("/v1/proc", get_proc, methods=["GET"]),
-        Route("/v1/notify", post_notify, methods=["POST"]),
+        Route("/v1/notifications", post_notify, methods=["POST"]),
         Route("/v1/notifications/{nid:int}/close", post_close_notification, methods=["POST"]),
         Route("/v1/requests/{request_id}/close", post_close_request, methods=["POST"]),
     ]

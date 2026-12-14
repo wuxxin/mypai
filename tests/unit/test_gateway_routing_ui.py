@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, cast
 
 import pytest
@@ -561,3 +563,185 @@ def test_single_item_park_api_and_unpark_details_dialog() -> None:
     assert any(aid == f"details:{id1}" for aid, _ in resumed_notifs[0]["actions"])
     assert resumed_notifs[0]["dialog"]["kind"] == "approval"
     assert resumed_notifs[0]["dialog"]["summary"] == "Body 1"
+
+
+@pytest.mark.asyncio
+async def test_stateless_oneshot_peer_controller_and_sla_failsafe(tmp_path: Path) -> None:
+    """Stateless routing.controller runs one-shot omp-call with 0 persistent sessions and fail-safe SLA."""
+    from mypai.gateway.config import RoutingConfig, StatelessControllerConfig
+
+    preamble = tmp_path / "peer-controller.md"
+    preamble.write_text("# peer-controller rules\n", encoding="utf-8")
+
+    ctrl_cfg = StatelessControllerConfig(
+        name="peer-controller",
+        enabled=True,
+        command=[
+            "omp-call",
+            "--local",
+            "--lifeos",
+            "--ephemeral",
+            "--silent",
+            "--tools",
+            "read,grep,glob",
+        ],
+        preamble_file=preamble,
+        cwd=tmp_path,
+        timeout_seconds=1.0,
+    )
+    cfg = GatewayConfig(
+        bearer_token="tok",
+        routing=RoutingConfig(controller_sla_seconds=1.0, controller=ctrl_cfg),
+    )
+    ch = _MemChannel()
+    approvals = _FakeApprovals()
+    pres = PrincipalPresenceState(cfg.presence)
+    pres.update_desktop_state(active=False, locked=True)
+
+    invocations: list[list[str]] = []
+    mode_state = {"behavior": "approve"}
+
+    async def fake_runner(cmd: list[str], sla: float) -> str:
+        invocations.append(cmd)
+        if mode_state["behavior"] == "approve":
+            return json.dumps(
+                {
+                    "decision": "approve",
+                    "reason": "Low-risk local read/edit allowed by policy",
+                    "cited_rule": "USER/TELOS/rules.md#local-safe",
+                    "answer": "Proceed with Option A",
+                }
+            )
+        if mode_state["behavior"] == "timeout":
+            await asyncio.sleep(sla + 2.0)
+            return "{}"
+        return "not-json"
+
+    routing = PrincipalRoutingEngine(
+        cfg,
+        None,
+        cast(Any, ch),
+        cast(Any, approvals),
+        None,
+        pres,
+        sessions=None,  # Zero persistent controller sessions needed
+        controller_runner=fake_runner,
+    )
+
+    assert (
+        routing.resolve_session_approver(source="worker", metadata={"approver": "peer-controller"})
+        == "peer-controller"
+    )
+
+    # 1. Non-high-risk approval delegated to stateless controller -> auto-approved
+    ap = await routing.route_approval(
+        source="worker",
+        title="Run unit tests",
+        summary="pytest -q",
+        risk="normal",
+        mode="async",
+        metadata={"approver": "peer-controller"},
+    )
+    assert ap["status"] == "approved"
+    assert ap["resolved_by"] == "controller:peer-controller"
+    assert len(invocations) == 1
+    assert "--ephemeral" in invocations[0]
+    assert "--append-prompt-file" in invocations[0]
+    assert str(preamble) in invocations[0]
+
+    # 2. Ask with explicit cited_rule + answer -> resolved by stateless controller
+    ask_res = await routing.route_ask(
+        source="worker",
+        question="Which option?",
+        options=["Option A", "Option B"],
+        mode="async",
+        metadata={"approver": "peer-controller"},
+    )
+    assert ask_res["status"] == "answered"
+    assert ask_res["answer"] == "Proceed with Option A"
+    assert ask_res["cited_rule"] == "USER/TELOS/rules.md#local-safe"
+
+    # 3. Timeout -> fail-safe escalation to principal (pending on Signal)
+    mode_state["behavior"] = "timeout"
+    ap_timeout = await routing.route_approval(
+        source="worker",
+        title="Slow check",
+        summary="times out",
+        risk="normal",
+        mode="async",
+        metadata={"approver": "peer-controller"},
+    )
+    assert ap_timeout["status"] == "pending"
+
+
+def test_neutral_gateway_routes_a2ui_hook_and_status_ribbon() -> None:
+    """Verify /v1/{notifications,asks,conversations}, retired /v1/{notify,polls}, a2ui/ui_surface, and 4-bucket ribbon."""
+    from mypai.gateway.ui import format_status_ribbon
+
+    cfg = GatewayConfig(bearer_token="secret-bearer")
+    ch = _MemChannel()
+    db = _FakeDb()
+    approvals = _FakeApprovals()
+    pres = PrincipalPresenceState(cfg.presence)
+    pres.update_desktop_state(active=False, locked=True)
+    routing = PrincipalRoutingEngine(cfg, None, cast(Any, ch), cast(Any, approvals), None, pres)
+    sessions = _FakeSessions()
+    app = create_http_app(
+        config=cfg,
+        db=cast(Any, db),
+        channel=cast(Any, ch),
+        approvals=cast(Any, approvals),
+        chat=StubChatController(),
+        sessions=cast(Any, sessions),
+        presence=pres,
+        routing=routing,
+        probe_external_overview=False,
+    )
+    client = TestClient(app)
+    hdrs = {
+        "Authorization": "Bearer secret-bearer",
+        "X-Mypai-Caller-Type": "interactive-terminal",
+        "X-Mypai-Caller-Llm": "local",
+    }
+
+    # Retired routes return 404
+    assert client.post("/v1/notify", headers=hdrs, json={"text": "old"}).status_code == 404
+    assert client.get("/v1/polls", headers=hdrs).status_code == 404
+
+    # Neutral /v1/notifications with reserved ui_surface
+    r_notif = client.post(
+        "/v1/notifications",
+        headers=hdrs,
+        json={
+            "text": "Hello neutral",
+            "ui_surface": {"version": "a2ui/0.8", "surface_id": "card-1", "components": []},
+        },
+    )
+    assert r_notif.status_code == 200
+    assert r_notif.json()["ok"] is True
+    assert r_notif.json()["ui_surface"]["surface_id"] == "card-1"
+
+    assert client.get("/v1/notifications", headers=hdrs).status_code == 200
+    assert client.get("/v1/asks", headers=hdrs).status_code == 200
+    assert client.get("/v1/conversations", headers=hdrs).status_code == 200
+
+    # Unified /v1/overview schema + 4-bucket status ribbon
+    r_ov = client.get("/v1/overview", headers=hdrs)
+    assert r_ov.status_code == 200
+    ov = r_ov.json()
+    assert "status_summary" in ov and "status_ribbon" in ov
+    assert ov["status_ribbon"] == format_status_ribbon(ov["status_summary"])
+    assert ov["status_ribbon"].startswith("🤖 ")
+    assert "🔔 " in ov["status_ribbon"]
+    assert "🟡 " in ov["status_ribbon"]
+    assert "❓ " in ov["status_ribbon"]
+    assert "💬 " in ov["status_ribbon"]
+    for agent in ov["agents"]:
+        assert agent["type"] in {
+            "workflow",
+            "interactive-terminal",
+            "headless-harness",
+            "interactive-gui",
+        }
+        assert agent["llm"] in {"cloud", "local", None}
+        assert "source" in agent and "created_at" in agent

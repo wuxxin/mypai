@@ -263,6 +263,19 @@ class GatewayDatabase:
         )
         return int(val) if val is not None else None
 
+    async def list_open_conversation_seeds(self, *, limit: int = 50) -> list[dict[str, Any]]:
+        rows = await self.pool.fetch(
+            """
+            SELECT id, sent_ts, channel, source, topic, message, context_ref, created_at, expires_at
+            FROM principal_conversation_seeds
+            WHERE consumed_at IS NULL AND expires_at > now()
+            ORDER BY created_at DESC
+            LIMIT $1
+            """,
+            limit,
+        )
+        return [dict(r) for r in rows]
+
     async def insert_chat_turn(
         self,
         *,
@@ -308,13 +321,15 @@ class GatewayDatabase:
         source: str = "gateway",
         channel: str = "signal",
         payload: dict[str, Any] | None = None,
+        caller_type: str | None = None,
+        llm: str | None = None,
         ttl_seconds: int = DEFAULT_GATEWAY_EVENT_TTL_SECONDS,
     ) -> int:
         row_id = await self.pool.fetchval(
             """
             INSERT INTO principal_gateway_events
-                (event_kind, source, channel, summary, payload, expires_at)
-            VALUES ($1, $2, $3, $4, $5::jsonb, now() + make_interval(secs => $6))
+                (event_kind, source, channel, summary, payload, caller_type, llm, expires_at)
+            VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, now() + make_interval(secs => $8))
             RETURNING id
             """,
             event_kind,
@@ -322,6 +337,8 @@ class GatewayDatabase:
             channel,
             summary,
             payload or {},
+            caller_type,
+            llm,
             float(max(60, ttl_seconds)),
         )
         return int(row_id)
@@ -335,7 +352,8 @@ class GatewayDatabase:
     ) -> list[dict[str, Any]]:
         rows = await self.pool.fetch(
             """
-            SELECT id, event_kind, source, channel, summary, payload, created_at, expires_at
+            SELECT id, event_kind, source, channel, summary, payload, caller_type, llm,
+                   created_at, expires_at
             FROM principal_gateway_events
             WHERE id > $1 AND expires_at > now()
             ORDER BY id ASC
@@ -349,7 +367,8 @@ class GatewayDatabase:
     async def fetch_recent_gateway_events(self, *, limit: int = 30) -> list[dict[str, Any]]:
         rows = await self.pool.fetch(
             """
-            SELECT id, event_kind, source, channel, summary, payload, created_at, expires_at
+            SELECT id, event_kind, source, channel, summary, payload, caller_type, llm,
+                   created_at, expires_at
             FROM principal_gateway_events
             WHERE expires_at > now()
             ORDER BY id DESC

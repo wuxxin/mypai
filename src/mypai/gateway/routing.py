@@ -16,7 +16,7 @@ import httpx
 from mypai.defaults import DEFAULT_DEFERRED_DIGEST_MAX_ITEMS
 from mypai.gateway.approvals import ApprovalService
 from mypai.gateway.channels.base import ChannelAdapter
-from mypai.gateway.config import GatewayConfig
+from mypai.gateway.config import GatewayConfig, StatelessControllerConfig
 from mypai.gateway.db import GatewayDatabase
 from mypai.gateway.polls import PollService
 from mypai.gateway.presence import PrincipalPresenceState
@@ -212,7 +212,7 @@ class DesktopBridgeClient:
             payload["options"] = list(options)
         if dialog:
             payload["dialog"] = dialog
-        res = await self._post("/v1/notify", payload)
+        res = await self._post("/v1/notifications", payload)
         if isinstance(res, dict) and isinstance(res.get("notification_id"), int):
             return int(res["notification_id"])
         return None
@@ -249,6 +249,7 @@ class PrincipalRoutingEngine:
         *,
         sessions: NamedSessionManager | None = None,
         desktop_bridge: DesktopBridgeClient | None = None,
+        controller_runner: Any = None,
     ) -> None:
         self._cfg = config
         self._db = db
@@ -257,6 +258,7 @@ class PrincipalRoutingEngine:
         self._polls = polls
         self._presence = presence
         self._sessions = sessions
+        self._controller_runner = controller_runner
         self._desktop = desktop_bridge or DesktopBridgeClient(config.presence.desktop_bridge_socket)
         self._presence.set_return_callback(self._handle_presence_return)
         if hasattr(self._approvals, "set_on_resolved"):
@@ -347,7 +349,7 @@ class PrincipalRoutingEngine:
                     )
                 if send_res.sent_ts is not None and self._db is not None:
                     await self._db.pool.execute(
-                        "UPDATE principal_polls SET sent_ts = $2, routing_target = 'signal' WHERE id = $1",
+                        "UPDATE principal_asks SET sent_ts = $2, routing_target = 'signal' WHERE id = $1",
                         request_id,
                         send_res.sent_ts,
                     )
@@ -369,21 +371,25 @@ class PrincipalRoutingEngine:
     def desktop_bridge(self) -> DesktopBridgeClient:
         return self._desktop
 
+    def _get_stateless_controller(self, approver_name: str) -> StatelessControllerConfig | None:
+        ctrl = self._cfg.routing.controller
+        if ctrl is not None and ctrl.enabled and ctrl.name == approver_name:
+            return ctrl
+        return None
+
     def resolve_session_approver(
         self,
         *,
         source: str,
         metadata: dict[str, Any] | None = None,
     ) -> str | None:
-        """Resolve the configured approver session name, enforcing controller approver=null invariant."""
-        if self._sessions is None:
-            return None
+        """Resolve the configured approver (stateless routing.controller or enabled session with approver=null)."""
         meta = metadata or {}
         origin_name = str(meta.get("session") or source or "").strip()
         explicit = meta.get("approver")
         approver_name = str(explicit).strip() if explicit else None
 
-        if not approver_name and origin_name:
+        if not approver_name and origin_name and self._sessions is not None:
             origin_sess = self._sessions.get(origin_name)
             if origin_sess is not None:
                 approver_name = origin_sess.session_config.approver
@@ -391,6 +397,11 @@ class PrincipalRoutingEngine:
         if not approver_name or approver_name == origin_name:
             return None
 
+        if self._get_stateless_controller(approver_name) is not None:
+            return approver_name
+
+        if self._sessions is None:
+            return None
         target_sess = self._sessions.get(approver_name)
         if target_sess is None or not target_sess.session_config.enabled:
             return None
@@ -404,6 +415,49 @@ class PrincipalRoutingEngine:
             return None
         return approver_name
 
+    async def _run_stateless_controller(
+        self,
+        ctrl: StatelessControllerConfig,
+        *,
+        prompt: str,
+        sla: float,
+    ) -> str:
+        """Invoke stateless one-shot omp-call controller under strict SLA timeout (0 MiB retained RAM)."""
+        cmd: list[str] = list(ctrl.command)
+        if ctrl.preamble_file is not None:
+            if not ctrl.preamble_file.is_file():
+                raise FileNotFoundError(
+                    f"Stateless controller {ctrl.name}: preamble_file not found: {ctrl.preamble_file}"
+                )
+            cmd.extend(["--append-prompt-file", str(ctrl.preamble_file)])
+        if ctrl.cwd:
+            cmd.extend(["--cwd", str(ctrl.cwd)])
+        cmd.extend(ctrl.extra_args)
+        cmd.extend(["-p", prompt])
+
+        if self._controller_runner is not None:
+            return str(await asyncio.wait_for(self._controller_runner(cmd, sla), timeout=sla + 1.0))
+
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            cwd=str(ctrl.cwd) if ctrl.cwd.is_dir() else None,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=sla)
+        except TimeoutError:
+            proc.kill()
+            try:
+                await proc.wait()
+            except Exception:
+                pass
+            raise
+        if proc.returncode != 0:
+            err_tail = stderr.decode("utf-8", errors="replace").strip()[-300:]
+            raise RuntimeError(f"controller exited with code {proc.returncode}: {err_tail}")
+        return stdout.decode("utf-8", errors="replace")
+
     async def delegate_to_controller(
         self,
         approver_name: str,
@@ -415,13 +469,13 @@ class PrincipalRoutingEngine:
         options: list[str] | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> ControllerVerdict:
-        """Run delegated policy review against a named controller session under strict SLA."""
-        if self._sessions is None:
-            return ControllerVerdict(
-                decision="escalate_principal",
-                reason="Session manager unavailable for controller delegation.",
-            )
-        sla = float(self._cfg.routing.controller_sla_seconds)
+        """Run delegated policy review against stateless routing.controller or a named session under strict SLA."""
+        stateless_ctrl = self._get_stateless_controller(approver_name)
+        sla = float(
+            stateless_ctrl.timeout_seconds
+            if (stateless_ctrl is not None and stateless_ctrl.timeout_seconds is not None)
+            else self._cfg.routing.controller_sla_seconds
+        )
         payload = {
             "kind": kind,
             "source": source,
@@ -434,6 +488,32 @@ class PrincipalRoutingEngine:
             f"Review this non-high-risk {kind} request and return ONLY the strict JSON verdict:\n"
             f"{json.dumps(payload, ensure_ascii=False)}"
         )
+
+        if stateless_ctrl is not None:
+            try:
+                raw_text = await self._run_stateless_controller(
+                    stateless_ctrl,
+                    prompt=prompt,
+                    sla=sla,
+                )
+            except (TimeoutError, Exception) as exc:
+                log.warning(
+                    "Stateless controller %s failed/timed out after %.1fs: %s (fail-safe escalate)",
+                    approver_name,
+                    sla,
+                    exc,
+                )
+                return ControllerVerdict(
+                    decision="escalate_principal",
+                    reason=f"Controller {approver_name} timed out or failed ({type(exc).__name__}).",
+                )
+            return parse_controller_verdict(raw_text, is_ask=(kind == "ask"))
+
+        if self._sessions is None:
+            return ControllerVerdict(
+                decision="escalate_principal",
+                reason="Session manager unavailable for controller delegation.",
+            )
         try:
             res = await asyncio.wait_for(
                 self._sessions.send_session(
@@ -468,6 +548,8 @@ class PrincipalRoutingEngine:
         summary: str,
         channel: str = "gateway",
         payload: dict[str, Any] | None = None,
+        caller_type: str | None = None,
+        llm: str | None = None,
     ) -> None:
         if self._db is None or not hasattr(self._db, "insert_gateway_event"):
             return
@@ -478,6 +560,8 @@ class PrincipalRoutingEngine:
                 channel=channel,
                 summary=summary[:600],
                 payload=payload or {},
+                caller_type=caller_type,
+                llm=llm,
                 ttl_seconds=self._cfg.gateway_event_ttl_seconds,
             )
         except Exception:
@@ -495,6 +579,9 @@ class PrincipalRoutingEngine:
         idempotency_key: str | None = None,
         priority: Literal["normal", "high"] = "normal",
         force_signal: bool = False,
+        ui_surface: dict[str, Any] | None = None,
+        caller_type: str | None = None,
+        llm: str | None = None,
     ) -> dict[str, Any]:
         """Route an outbound notification through Track 2 presence & silent-hours rules."""
         high_risk = priority == "high"
@@ -503,6 +590,7 @@ class PrincipalRoutingEngine:
             if force_signal
             else self._presence.resolve_notification_target(high_risk=high_risk)
         )
+        surface_meta: dict[str, Any] = {"ui_surface": ui_surface} if ui_surface is not None else {}
 
         if target == "deferred":
             deferred_id = await self.enqueue_deferred_notification(
@@ -510,14 +598,16 @@ class PrincipalRoutingEngine:
                 title=title,
                 body=rendered_text,
                 priority=priority,
-                payload={"mode": mode, "attachments": attachments or []},
+                payload={"mode": mode, "attachments": attachments or [], **surface_meta},
             )
             await self._log_event(
                 "notify_deferred",
                 source=source,
                 channel="deferred",
                 summary=f"[deferred:{source}] {(title or rendered_text)[:240]}",
-                payload={"deferred_id": deferred_id, "priority": priority},
+                payload={"deferred_id": deferred_id, "priority": priority, **surface_meta},
+                caller_type=caller_type,
+                llm=llm,
             )
             return {
                 "ok": True,
@@ -529,6 +619,7 @@ class PrincipalRoutingEngine:
                 "sent_ts": None,
                 "chunks": 0,
                 "deduplicated": False,
+                **surface_meta,
             }
 
         desktop_notif_id: int | None = None
@@ -544,7 +635,13 @@ class PrincipalRoutingEngine:
                     source=source,
                     channel="desktop",
                     summary=f"[notify:desktop:{source}] {(title or rendered_text)[:240]}",
-                    payload={"desktop_notification_id": desktop_notif_id, "mode": mode},
+                    payload={
+                        "desktop_notification_id": desktop_notif_id,
+                        "mode": mode,
+                        **surface_meta,
+                    },
+                    caller_type=caller_type,
+                    llm=llm,
                 )
                 return {
                     "ok": True,
@@ -556,6 +653,7 @@ class PrincipalRoutingEngine:
                     "sent_ts": None,
                     "chunks": 1,
                     "deduplicated": False,
+                    **surface_meta,
                 }
             # If desktop delivery failed on target=='desktop', fall back to Signal unless silent
             if target == "desktop" and desktop_notif_id is None:
@@ -565,7 +663,11 @@ class PrincipalRoutingEngine:
                         title=title,
                         body=rendered_text,
                         priority=priority,
-                        payload={"mode": mode, "fallback_from": "desktop_offline"},
+                        payload={
+                            "mode": mode,
+                            "fallback_from": "desktop_offline",
+                            **surface_meta,
+                        },
                     )
                     return {
                         "ok": True,
@@ -577,6 +679,7 @@ class PrincipalRoutingEngine:
                         "sent_ts": None,
                         "chunks": 0,
                         "deduplicated": False,
+                        **surface_meta,
                     }
                 target = "signal"
 
@@ -596,6 +699,7 @@ class PrincipalRoutingEngine:
             "sent_ts": res.sent_ts,
             "chunks": res.chunks,
             "deduplicated": res.deduplicated,
+            **surface_meta,
         }
 
     async def route_approval(
@@ -814,10 +918,15 @@ class PrincipalRoutingEngine:
         ttl_seconds: int | None = None,
         idempotency_key: str | None = None,
         metadata: dict[str, Any] | None = None,
+        ui_surface: dict[str, Any] | None = None,
+        caller_type: str | None = None,
+        llm: str | None = None,
     ) -> dict[str, Any]:
         """Route a structured `ask` request through optional controller delegation, PARKED, or poll/Signal."""
         clean_options = [o.strip() for o in (options or []) if o.strip()]
         meta = dict(metadata or {})
+        if ui_surface is not None:
+            meta["ui_surface"] = ui_surface
         ttl = ttl_seconds if ttl_seconds is not None else self._cfg.approval_default_ttl_seconds
         delegated_to: str | None = None
         verdict: ControllerVerdict | None = None
@@ -840,17 +949,17 @@ class PrincipalRoutingEngine:
                 if self._db is not None:
                     await self._db.pool.execute(
                         """
-                        INSERT INTO principal_polls (
+                        INSERT INTO principal_asks (
                             id, kind, source, question, options, allow_multiple, default_option,
                             status, selected_options, answer, resolved_by, channel,
-                            idempotency_key, metadata, delegated_to, delegation_verdict,
+                            idempotency_key, metadata, ui_surface, delegated_to, delegation_verdict,
                             routing_target, expires_at, resolved_at
                         )
                         VALUES (
                             $1, 'ask', $2, $3, $4::jsonb, $5, $6,
                             'answered', $7::jsonb, $8, $9, $10,
-                            $11, $12::jsonb, $13, $14::jsonb,
-                            $15, now(), now()
+                            $11, $12::jsonb, $13::jsonb, $14, $15::jsonb,
+                            $16, now(), now()
                         )
                         """,
                         ask_id,
@@ -865,6 +974,7 @@ class PrincipalRoutingEngine:
                         f"controller:{approver_name}",
                         idempotency_key,
                         meta,
+                        ui_surface,
                         approver_name,
                         verdict.to_dict(),
                         f"controller:{approver_name}",
@@ -878,6 +988,8 @@ class PrincipalRoutingEngine:
                         f"{question[:160]} -> {verdict.answer[:160]}"
                     ),
                     payload={"ask_id": ask_id, "verdict": verdict.to_dict()},
+                    caller_type=caller_type,
+                    llm=llm,
                 )
                 return {
                     "id": ask_id,
@@ -900,16 +1012,16 @@ class PrincipalRoutingEngine:
             if self._db is not None:
                 row = await self._db.pool.fetchrow(
                     """
-                    INSERT INTO principal_polls (
+                    INSERT INTO principal_asks (
                         id, kind, source, question, options, allow_multiple, default_option,
-                        status, channel, idempotency_key, metadata,
+                        status, channel, idempotency_key, metadata, ui_surface,
                         ttl_remaining_seconds, parked_at, delegated_to, delegation_verdict,
                         routing_target, expires_at
                     )
                     VALUES (
                         $1, 'ask', $2, $3, $4::jsonb, $5, $6,
-                        'parked', 'parked', $7, $8::jsonb,
-                        $9, now(), $10, $11::jsonb,
+                        'parked', 'parked', $7, $8::jsonb, $9::jsonb,
+                        $10, now(), $11, $12::jsonb,
                         'parked', NULL
                     )
                     RETURNING *
@@ -922,6 +1034,7 @@ class PrincipalRoutingEngine:
                     default_option,
                     idempotency_key,
                     meta,
+                    ui_surface,
                     float(ttl),
                     delegated_to,
                     verdict.to_dict() if verdict else None,
@@ -945,6 +1058,8 @@ class PrincipalRoutingEngine:
                 channel="parked",
                 summary=f"[ask:{ask_id} PARKED] {question[:200]} (async follow_up)",
                 payload={"ask_id": ask_id, "options": clean_options},
+                caller_type=caller_type,
+                llm=llm,
             )
             return item
 
@@ -993,15 +1108,15 @@ class PrincipalRoutingEngine:
                     sent_ts_val = sr.sent_ts
                 row = await self._db.pool.fetchrow(
                     """
-                    INSERT INTO principal_polls (
+                    INSERT INTO principal_asks (
                         id, kind, source, question, options, allow_multiple, default_option,
-                        status, sent_ts, channel, idempotency_key, metadata,
+                        status, sent_ts, channel, idempotency_key, metadata, ui_surface,
                         routing_target, desktop_notification_id, expires_at
                     )
                     VALUES (
                         $1, 'ask', $2, $3, $4::jsonb, $5, $6,
-                        'pending', $7, 'desktop', $8, $9::jsonb,
-                        $10, $11, now() + make_interval(secs => $12)
+                        'pending', $7, 'desktop', $8, $9::jsonb, $10::jsonb,
+                        $11, $12, now() + make_interval(secs => $13)
                     )
                     RETURNING *
                     """,
@@ -1014,6 +1129,7 @@ class PrincipalRoutingEngine:
                     sent_ts_val,
                     idempotency_key,
                     meta,
+                    ui_surface,
                     target,
                     desktop_nid,
                     float(ttl),
@@ -1042,6 +1158,7 @@ class PrincipalRoutingEngine:
                 ttl_seconds=ttl,
                 idempotency_key=idempotency_key,
                 metadata={**meta, "kind": "ask", "routing_target": target},
+                ui_surface=ui_surface,
             )
             poll["kind"] = "ask"
             poll["routing_target"] = target
@@ -1062,15 +1179,15 @@ class PrincipalRoutingEngine:
         if self._db is not None:
             row = await self._db.pool.fetchrow(
                 """
-                INSERT INTO principal_polls (
+                INSERT INTO principal_asks (
                     id, kind, source, question, options, allow_multiple, default_option,
-                    status, sent_ts, channel, idempotency_key, metadata,
+                    status, sent_ts, channel, idempotency_key, metadata, ui_surface,
                     routing_target, expires_at
                 )
                 VALUES (
                     $1, 'ask', $2, $3, $4::jsonb, $5, $6,
-                    'pending', $7, $8, $9, $10::jsonb,
-                    $11, now() + make_interval(secs => $12)
+                    'pending', $7, $8, $9, $10::jsonb, $11::jsonb,
+                    $12, now() + make_interval(secs => $13)
                 )
                 RETURNING *
                 """,
@@ -1084,6 +1201,7 @@ class PrincipalRoutingEngine:
                 send_res.channel,
                 idempotency_key,
                 meta,
+                ui_surface,
                 target,
                 float(ttl),
             )
@@ -1298,7 +1416,7 @@ class PrincipalRoutingEngine:
                 )
                 if nid is not None and self._db is not None:
                     await self._db.pool.execute(
-                        "UPDATE principal_polls SET desktop_notification_id = $2 WHERE id = $1",
+                        "UPDATE principal_asks SET desktop_notification_id = $2 WHERE id = $1",
                         pl["id"],
                         nid,
                     )
@@ -1311,7 +1429,7 @@ class PrincipalRoutingEngine:
                     )
                     if sent.sent_ts is not None and self._db is not None:
                         await self._db.pool.execute(
-                            "UPDATE principal_polls SET sent_ts = $2, channel = $3 WHERE id = $1",
+                            "UPDATE principal_asks SET sent_ts = $2, channel = $3 WHERE id = $1",
                             pl["id"],
                             sent.sent_ts,
                             sent.channel,

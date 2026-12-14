@@ -249,6 +249,7 @@ with open({str(capture_file)!r}, "w", encoding="utf-8") as out:
     explicit_cwd = tmp_path / "explicit_project"
     for d in (lifeos_dir, lifeos_cwd, caller_cwd, explicit_cwd):
         d.mkdir()
+    (lifeos_cwd / ".mounted").write_text("ok", encoding="utf-8")
     (lifeos_dir / "LIFEOS_SYSTEM_PROMPT.md").write_text("BASE_PROMPT", encoding="utf-8")
     omp_append = tmp_path / "LIFEOS_OMP_APPEND_SYSTEM.md"
     omp_append.write_text("OMP_APPEND", encoding="utf-8")
@@ -716,7 +717,7 @@ async def test_api_reactions_status_zero_llm_and_peers_visibility(tmp_path: Path
         )
     )
     assert ctrl.state == "idle"
-    assert any("**Status** · Chat idle" in msg for msg, _ in ch.sent)
+    assert any("🤖 0(0)/1 | 🔔 0 · 🟡 0 · ❓ 0 · 💬 0" in msg for msg, _ in ch.sent)
     await router.stop()
 
     # peers-mcp:list_peers queries authenticated GET /v1/sessions
@@ -774,7 +775,9 @@ async def test_api_reactions_status_zero_llm_and_peers_visibility(tmp_path: Path
     )
     assert payload["caller"]["role"] == "peer"
     pc_agent = next(a for a in payload["agents"] if a["id"] == "session:principal-chat")
-    assert pc_agent["type"] == "gateway-session"
+    assert pc_agent["type"] == "headless-harness"
+    assert pc_agent["llm"] == "local"
+    assert pc_agent["source"] == "session/principal-chat"
     assert pc_agent["status"] == "idle"
     assert pc_agent["actions"] == ["send"]
 

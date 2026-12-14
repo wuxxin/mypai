@@ -27,6 +27,26 @@ routing:
   default_approval_ttl_seconds: 300
   deferred_digest_max_items: 25
   parked_return_banner: true
+  controller:
+    name: peer-controller
+    enabled: true
+    command:
+      - omp-call
+      - "--local"
+      - "--lifeos"
+      - "--ephemeral"
+      - "--silent"
+      - "--no-lifeos-prompt"
+      - "--tools"
+      - "read,grep,glob"
+    preamble_file: ~/.omp/agent/prompts/peer-controller.md
+    cwd: $LIFEOS_CWD
+    extra_args:
+      - "--no-lsp"
+      - "--no-skills"
+      - "--no-context-files"
+      - "--no-rules"
+    timeout_seconds: 30.0
 
 signal:
   poll_cleanup: remote_delete
@@ -45,7 +65,7 @@ ui:
 # Generic gateway-managed named RPC sessions.
 # start:          on_demand | always
 # unload_on_idle: never (or null / 0) | duration in seconds (e.g. 3600, "60m", "1h")
-# approver:       null (principal handles directly) | name of another enabled session whose approver is null
+# approver:       null (principal handles directly) | routing.controller.name (stateless one-shot) or another enabled session whose approver is null
 sessions:
   - name: principal-chat
     kind: chat
@@ -64,26 +84,3 @@ sessions:
     approver: null
     quiet: true
     restart_on_crash: false
-
-  - name: peer-controller
-    kind: agent
-    enabled: true
-    start: on_demand
-    unload_on_idle: 1800
-    bin: lifeos
-    config_overlay: ~/.omp/agent/peer-controller.yml
-    preamble_file: ~/.omp/agent/prompts/peer-controller.md
-    skip_default_lifeos_prompt: true
-    tools: read,grep,glob
-    extra_args:
-      - "--no-tools"
-      - "--no-lsp"
-      - "--no-skills"
-      - "--no-context-files"
-      - "--no-rules"
-    cwd: $LIFEOS_CWD
-    peers_role: peer
-    approver: null
-    quiet: true
-    restart_on_crash: false
-    turn_timeout_seconds: 30

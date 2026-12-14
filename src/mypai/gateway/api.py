@@ -32,8 +32,11 @@ from mypai.gateway.routing import PrincipalRoutingEngine
 from mypai.gateway.sessions import NamedSessionManager, SessionDisabledError
 from mypai.gateway.ui import build_overview, render_control_plane_html
 
+CallerType = Literal["workflow", "interactive-terminal", "headless-harness", "interactive-gui"]
+LlmOrigin = Literal["cloud", "local"]
 
-class NotifyRequest(BaseModel):
+
+class NotificationRequest(BaseModel):
     text: str = ""
     mode: Literal["text", "markdown", "structured"] = "text"
     title: str | None = None
@@ -47,18 +50,10 @@ class NotifyRequest(BaseModel):
     idempotency_key: str | None = None
     source: str = "api"
     priority: Literal["normal", "high"] = "normal"
-
-
-class PollCreateRequest(BaseModel):
-    source: str = "api"
-    question: str = Field(min_length=1)
-    options: list[str] = Field(min_length=2)
-    allow_multiple: bool = False
-    default_option: str | None = None
-    mode: Literal["wait", "async"] = "wait"
-    ttl_seconds: int | None = Field(default=None, ge=5, le=86400)
-    idempotency_key: str | None = None
-    metadata: dict[str, Any] = Field(default_factory=dict)
+    a2ui: dict[str, Any] | None = None
+    ui_surface: dict[str, Any] | None = None
+    caller_type: CallerType | None = None
+    llm: LlmOrigin | None = None
 
 
 class AskCreateRequest(BaseModel):
@@ -72,6 +67,10 @@ class AskCreateRequest(BaseModel):
     ttl_seconds: int | None = Field(default=None, ge=5, le=86400)
     idempotency_key: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
+    a2ui: dict[str, Any] | None = None
+    ui_surface: dict[str, Any] | None = None
+    caller_type: CallerType | None = None
+    llm: LlmOrigin | None = None
 
 
 class ApprovalCreateRequest(BaseModel):
@@ -85,6 +84,8 @@ class ApprovalCreateRequest(BaseModel):
     action_hash: str | None = None
     idempotency_key: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
+    caller_type: CallerType | None = None
+    llm: LlmOrigin | None = None
 
 
 class ApprovalResolveRequest(BaseModel):
@@ -101,6 +102,8 @@ class ConversationStartRequest(BaseModel):
     context_ref: dict[str, Any] = Field(default_factory=dict)
     ttl_seconds: int | None = Field(default=None, ge=60, le=604800)
     idempotency_key: str | None = None
+    caller_type: CallerType | None = None
+    llm: LlmOrigin | None = None
 
 
 class ReactionRequest(BaseModel):
@@ -128,7 +131,7 @@ class ManualDndRequest(BaseModel):
     duration_seconds: float | None = Field(default=None, ge=1.0, le=86400.0)
 
 
-class PollAnswerRequest(BaseModel):
+class AskAnswerRequest(BaseModel):
     selected_options: list[str] = Field(default_factory=list)
     answer: str | None = None
     answers: dict[str, Any] = Field(default_factory=dict)
@@ -137,8 +140,48 @@ class PollAnswerRequest(BaseModel):
 
 class DesktopDismissedRequest(BaseModel):
     request_id: str = Field(min_length=1)
-    kind: Literal["approval", "ask", "poll"] = "approval"
+    kind: Literal["approval", "ask"] = "approval"
     notification_id: int | None = None
+
+
+_VALID_CALLER_TYPES = frozenset(
+    {"workflow", "interactive-terminal", "headless-harness", "interactive-gui"}
+)
+_VALID_LLM_ORIGINS = frozenset({"cloud", "local"})
+
+
+def _resolve_caller_meta(
+    request: Request,
+    *,
+    source: str,
+    caller_type: str | None,
+    llm: str | None,
+    default_source: str = "api",
+) -> tuple[str, str | None, str | None]:
+    eff_source = source
+    hdr_source = request.headers.get("x-mypai-caller-source", "").strip()
+    if hdr_source and (not eff_source or eff_source == default_source):
+        eff_source = hdr_source
+    eff_type = caller_type
+    if not eff_type:
+        hdr_type = request.headers.get("x-mypai-caller-type", "").strip()
+        if hdr_type in _VALID_CALLER_TYPES:
+            eff_type = hdr_type
+    eff_llm = llm
+    if not eff_llm:
+        hdr_llm = request.headers.get("x-mypai-caller-llm", "").strip()
+        if hdr_llm in _VALID_LLM_ORIGINS:
+            eff_llm = hdr_llm
+    return eff_source, eff_type, eff_llm
+
+
+def _resolve_ui_surface(
+    a2ui: dict[str, Any] | None,
+    ui_surface: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    if ui_surface is not None:
+        return ui_surface
+    return a2ui
 
 
 class BearerAuthMiddleware(BaseHTTPMiddleware):
@@ -260,11 +303,19 @@ def create_http_app(
             )
         return JSONResponse(data)
 
-    async def notify(request: Request) -> JSONResponse:
+    async def create_notification(request: Request) -> JSONResponse:
         try:
-            body = NotifyRequest.model_validate(await request.json())
+            body = NotificationRequest.model_validate(await request.json())
         except (ValidationError, ValueError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=422)
+
+        eff_source, eff_type, eff_llm = _resolve_caller_meta(
+            request,
+            source=body.source,
+            caller_type=body.caller_type,
+            llm=body.llm,
+        )
+        ui_surface = _resolve_ui_surface(body.a2ui, body.ui_surface)
 
         effective_mode = body.mode
         if effective_mode == "text" and body.title:
@@ -309,13 +360,16 @@ def create_http_app(
                 text_mode = "normal"
 
         idem = body.idempotency_key or request.headers.get("idempotency-key")
-        attributed = chat.is_busy and chat.note_outbound_reply(rendered, source=body.source)
+        attributed = chat.is_busy and chat.note_outbound_reply(rendered, source=eff_source)
+        event_payload: dict[str, Any] = {"mode": effective_mode}
+        if ui_surface is not None:
+            event_payload["ui_surface"] = ui_surface
 
         if routing is not None:
             out = await routing.route_notification(
                 rendered_text=rendered,
                 title=body.title,
-                source=body.source,
+                source=eff_source,
                 mode=effective_mode,
                 text_mode=text_mode,
                 attachments=body.attachments,
@@ -323,15 +377,20 @@ def create_http_app(
                 priority=body.priority,
                 # Active Signal chat replies always return directly on Signal
                 force_signal=attributed,
+                ui_surface=ui_surface,
+                caller_type=eff_type,
+                llm=eff_llm,
             )
             if not attributed and not out.get("deferred") and db is not None:
                 try:
                     await db.insert_gateway_event(
                         event_kind="notify",
-                        source=body.source,
+                        source=eff_source,
                         channel=str(out.get("channel") or channel.name),
-                        summary=f"[notify:{body.source}] {rendered[:400]}",
-                        payload={"mode": effective_mode, "sent_ts": out.get("sent_ts")},
+                        summary=f"[notify:{eff_source}] {rendered[:400]}",
+                        payload={**event_payload, "sent_ts": out.get("sent_ts")},
+                        caller_type=eff_type,
+                        llm=eff_llm,
                         ttl_seconds=config.gateway_event_ttl_seconds,
                     )
                 except Exception:
@@ -348,24 +407,34 @@ def create_http_app(
             try:
                 await db.insert_gateway_event(
                     event_kind="notify",
-                    source=body.source,
+                    source=eff_source,
                     channel=channel.name,
-                    summary=f"[notify:{body.source}] {rendered[:400]}",
-                    payload={"mode": effective_mode, "sent_ts": res.sent_ts},
+                    summary=f"[notify:{eff_source}] {rendered[:400]}",
+                    payload={**event_payload, "sent_ts": res.sent_ts},
+                    caller_type=eff_type,
+                    llm=eff_llm,
                     ttl_seconds=config.gateway_event_ttl_seconds,
                 )
             except Exception:
                 pass
-        return JSONResponse(
-            {
-                "ok": True,
-                "mode": effective_mode,
-                "channel": res.channel,
-                "sent_ts": res.sent_ts,
-                "chunks": res.chunks,
-                "deduplicated": res.deduplicated,
-            }
-        )
+        out_plain: dict[str, Any] = {
+            "ok": True,
+            "mode": effective_mode,
+            "channel": res.channel,
+            "sent_ts": res.sent_ts,
+            "chunks": res.chunks,
+            "deduplicated": res.deduplicated,
+        }
+        if ui_surface is not None:
+            out_plain["ui_surface"] = ui_surface
+        return JSONResponse(out_plain)
+
+    async def list_notifications(request: Request) -> JSONResponse:
+        if routing is None:
+            return JSONResponse({"notifications": []})
+        include_all = request.query_params.get("all", "").lower() in ("1", "true", "yes")
+        items = await routing.list_deferred_notifications(include_delivered=include_all)
+        return JSONResponse({"notifications": items})
 
     async def send_reaction(request: Request) -> JSONResponse:
         try:
@@ -390,10 +459,16 @@ def create_http_app(
         except (ValidationError, ValueError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=422)
 
+        eff_source, eff_type, eff_llm = _resolve_caller_meta(
+            request,
+            source=body.source,
+            caller_type=body.caller_type,
+            llm=body.llm,
+        )
         idem = body.idempotency_key or request.headers.get("idempotency-key")
         if routing is not None:
             approval = await routing.route_approval(
-                source=body.source,
+                source=eff_source,
                 title=body.title,
                 summary=body.summary,
                 risk=body.risk,
@@ -406,7 +481,7 @@ def create_http_app(
             )
         else:
             approval = await approvals.create_approval(
-                source=body.source,
+                source=eff_source,
                 title=body.title,
                 summary=body.summary,
                 risk=body.risk,
@@ -422,17 +497,19 @@ def create_http_app(
             try:
                 await db.insert_gateway_event(
                     event_kind="approval",
-                    source=body.source,
+                    source=eff_source,
                     channel=str(approval.get("routing_target") or channel.name),
                     summary=(
                         f"[approval:{approval['id']} pending] {body.title} "
-                        f"(source={body.source}, risk={approval.get('risk', body.risk)})"
+                        f"(source={eff_source}, risk={approval.get('risk', body.risk)})"
                     ),
                     payload={
                         "approval_id": approval["id"],
                         "risk": approval.get("risk", body.risk),
                         "status": "pending",
                     },
+                    caller_type=eff_type,
+                    llm=eff_llm,
                     ttl_seconds=config.gateway_event_ttl_seconds,
                 )
             except Exception:
@@ -512,40 +589,75 @@ def create_http_app(
             await routing.on_approval_resolved(resolved)
         return JSONResponse(resolved)
 
-    async def create_poll(request: Request) -> JSONResponse:
-        if polls is None:
-            return JSONResponse({"error": "Polls service not configured"}, status_code=503)
+    async def create_ask(request: Request) -> JSONResponse:
         try:
-            body = PollCreateRequest.model_validate(await request.json())
+            body = AskCreateRequest.model_validate(await request.json())
         except (ValidationError, ValueError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=422)
 
+        eff_source, eff_type, eff_llm = _resolve_caller_meta(
+            request,
+            source=body.source,
+            caller_type=body.caller_type,
+            llm=body.llm,
+        )
+        ui_surface = _resolve_ui_surface(body.a2ui, body.ui_surface)
         idem = body.idempotency_key or request.headers.get("idempotency-key")
+        meta = dict(body.metadata)
+        if ui_surface is not None:
+            meta["ui_surface"] = ui_surface
+
+        if routing is not None:
+            res = await routing.route_ask(
+                source=eff_source,
+                question=body.question,
+                options=body.options,
+                allow_multiple=body.allow_multiple,
+                free_text=body.free_text,
+                default_option=body.default_option,
+                mode=body.mode,
+                ttl_seconds=body.ttl_seconds,
+                idempotency_key=idem,
+                metadata=meta,
+                ui_surface=ui_surface,
+                caller_type=eff_type,
+                llm=eff_llm,
+            )
+            if chat.is_busy:
+                chat.note_outbound_reply(f"[Question] {body.question}", source=eff_source)
+            code = 202 if res.get("status") in ("parked", "pending") else 200
+            return JSONResponse(res, status_code=code)
+
+        if polls is None:
+            return JSONResponse({"error": "Ask service not configured"}, status_code=503)
         try:
-            poll = await polls.create_poll(
-                source=body.source,
+            ask = await polls.create_poll(
+                source=eff_source,
                 question=body.question,
                 options=body.options,
                 allow_multiple=body.allow_multiple,
                 default_option=body.default_option,
                 ttl_seconds=body.ttl_seconds,
                 idempotency_key=idem,
-                metadata={**body.metadata, "mode": body.mode},
+                metadata={**meta, "mode": body.mode},
+                ui_surface=ui_surface,
             )
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=422)
 
         attributed = chat.is_busy and chat.note_outbound_reply(
-            f"[Poll] {body.question}", source=body.source
+            f"[Question] {body.question}", source=eff_source
         )
         if not attributed and db is not None:
             try:
                 await db.insert_gateway_event(
-                    event_kind="poll",
-                    source=body.source,
+                    event_kind="ask",
+                    source=eff_source,
                     channel=channel.name,
-                    summary=f"[poll:{poll['id']}] {body.question} ({', '.join(body.options)})",
-                    payload={"poll_id": poll["id"], "options": body.options},
+                    summary=f"[ask:{ask['id']}] {body.question} ({', '.join(body.options)})",
+                    payload={"ask_id": ask["id"], "options": body.options},
+                    caller_type=eff_type,
+                    llm=eff_llm,
                     ttl_seconds=config.gateway_event_ttl_seconds,
                 )
             except Exception:
@@ -558,67 +670,56 @@ def create_http_app(
                 else config.approval_default_ttl_seconds
             )
             final = await polls.wait_for_resolution(
-                poll["id"],
+                ask["id"],
                 timeout_seconds=float(ttl) + 2.0,
             )
             return JSONResponse(final, status_code=200)
-        return JSONResponse(poll, status_code=202)
+        return JSONResponse(ask, status_code=202)
 
-    async def create_ask(request: Request) -> JSONResponse:
-        if routing is None:
-            return JSONResponse({"error": "Routing engine not configured"}, status_code=503)
-        try:
-            body = AskCreateRequest.model_validate(await request.json())
-        except (ValidationError, ValueError) as exc:
-            return JSONResponse({"error": str(exc)}, status_code=422)
-        idem = body.idempotency_key or request.headers.get("idempotency-key")
-        res = await routing.route_ask(
-            source=body.source,
-            question=body.question,
-            options=body.options,
-            allow_multiple=body.allow_multiple,
-            free_text=body.free_text,
-            default_option=body.default_option,
-            mode=body.mode,
-            ttl_seconds=body.ttl_seconds,
-            idempotency_key=idem,
-            metadata=body.metadata,
-        )
-        if chat.is_busy:
-            chat.note_outbound_reply(f"[Question] {body.question}", source=body.source)
-        code = 202 if res.get("status") in ("parked", "pending") else 200
-        return JSONResponse(res, status_code=code)
-
-    async def list_polls(request: Request) -> JSONResponse:
+    async def list_asks(request: Request) -> JSONResponse:
         if polls is None:
-            return JSONResponse({"polls": []})
+            return JSONResponse({"asks": []})
         status = request.query_params.get("status")
         items = await polls.list_polls(status=status)
-        return JSONResponse({"polls": items})
+        return JSONResponse({"asks": items})
 
-    async def get_poll(request: Request) -> JSONResponse:
+    async def get_ask(request: Request) -> JSONResponse:
         if polls is None:
             return JSONResponse({"error": "Not found"}, status_code=404)
-        poll_id = request.path_params["poll_id"]
-        item = await polls.get_poll(poll_id)
+        ask_id = request.path_params["ask_id"]
+        item = await polls.get_poll(ask_id)
         if item is None:
             return JSONResponse({"error": "Not found"}, status_code=404)
         return JSONResponse(item)
 
-    async def cancel_poll(request: Request) -> JSONResponse:
+    async def cancel_ask(request: Request) -> JSONResponse:
         if polls is None:
             return JSONResponse({"error": "Not found"}, status_code=404)
-        poll_id = request.path_params["poll_id"]
-        closed = await polls.close_poll(poll_id, status="cancelled", resolved_by="api:cancel")
+        ask_id = request.path_params["ask_id"]
+        closed = await polls.close_poll(ask_id, status="cancelled", resolved_by="api:cancel")
         if closed is None:
-            existing = await polls.get_poll(poll_id)
+            existing = await polls.get_poll(ask_id)
             if existing is None:
                 return JSONResponse({"error": "Not found"}, status_code=404)
             return JSONResponse(
-                {"error": "Poll already finalized", "poll": existing},
+                {"error": "Ask already finalized", "ask": existing},
                 status_code=409,
             )
         return JSONResponse(closed)
+
+    async def list_conversations(_request: Request) -> JSONResponse:
+        if db is None or not hasattr(db, "list_open_conversation_seeds"):
+            return JSONResponse({"conversations": []})
+        rows = await db.list_open_conversation_seeds()
+        items: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            for key in ("created_at", "expires_at"):
+                val = item.get(key)
+                if isinstance(val, datetime):
+                    item[key] = val.astimezone(timezone.utc).isoformat()
+            items.append(item)
+        return JSONResponse({"conversations": items})
 
     async def start_conversation(request: Request) -> JSONResponse:
         try:
@@ -626,6 +727,13 @@ def create_http_app(
         except (ValidationError, ValueError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=422)
 
+        eff_source, eff_type, eff_llm = _resolve_caller_meta(
+            request,
+            source=body.source,
+            caller_type=body.caller_type,
+            llm=body.llm,
+            default_source="lifeos",
+        )
         idem = body.idempotency_key or request.headers.get("idempotency-key")
         rendered_msg = format_markdown_for_signal(body.message) if body.markdown else body.message
         res = await channel.send_message(
@@ -640,7 +748,7 @@ def create_http_app(
             seed_id = await db.insert_conversation_seed(
                 sent_ts=res.sent_ts,
                 channel=res.channel,
-                source=body.source,
+                source=eff_source,
                 topic=body.topic,
                 message=body.message,
                 context_ref=body.context_ref,
@@ -650,10 +758,12 @@ def create_http_app(
                 try:
                     await db.insert_gateway_event(
                         event_kind="conversation_start",
-                        source=body.source,
+                        source=eff_source,
                         channel=res.channel,
-                        summary=f"[conversation:{body.source}] {body.topic}: {body.message[:240]}",
+                        summary=f"[conversation:{eff_source}] {body.topic}: {body.message[:240]}",
                         payload={"seed_id": seed_id, "topic": body.topic, "sent_ts": res.sent_ts},
+                        caller_type=eff_type,
+                        llm=eff_llm,
                         ttl_seconds=config.gateway_event_ttl_seconds,
                     )
                 except Exception:
@@ -703,16 +813,16 @@ def create_http_app(
             presence.set_manual_dnd(body.enabled, duration_seconds=body.duration_seconds)
         )
 
-    async def answer_poll(request: Request) -> JSONResponse:
+    async def answer_ask(request: Request) -> JSONResponse:
         if polls is None:
-            return JSONResponse({"error": "Poll service not configured"}, status_code=503)
-        poll_id = request.path_params["poll_id"]
+            return JSONResponse({"error": "Ask service not configured"}, status_code=503)
+        ask_id = request.path_params["ask_id"]
         try:
-            body = PollAnswerRequest.model_validate(await request.json())
+            body = AskAnswerRequest.model_validate(await request.json())
         except (ValidationError, ValueError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=422)
         res = await polls.answer_poll(
-            poll_id,
+            ask_id,
             selected_options=body.selected_options,
             answer=body.answer,
             answers=body.answers,
@@ -720,7 +830,7 @@ def create_http_app(
         )
         if res is None:
             return JSONResponse(
-                {"error": f"Poll/ask {poll_id} not found or already resolved"}, status_code=409
+                {"error": f"Ask {ask_id} not found or already resolved"}, status_code=409
             )
         return JSONResponse(res)
 
@@ -852,20 +962,21 @@ def create_http_app(
         Route("/v1/overview", api_overview, methods=["GET"]),
         Route("/v1/mypai", api_mypai_units, methods=["GET"]),
         Route("/v1/proc", api_mypai_procs, methods=["GET"]),
-        Route("/v1/notify", notify, methods=["POST"]),
+        Route("/v1/notifications", create_notification, methods=["POST"]),
+        Route("/v1/notifications", list_notifications, methods=["GET"]),
         Route("/v1/reactions", send_reaction, methods=["POST"]),
         Route("/v1/approvals", create_approval, methods=["POST"]),
         Route("/v1/approvals", list_approvals, methods=["GET"]),
         Route("/v1/approvals/{approval_id}", get_approval, methods=["GET"]),
         Route("/v1/approvals/{approval_id}/resolve", resolve_approval, methods=["POST"]),
         Route("/v1/approvals/{approval_id}", cancel_approval, methods=["DELETE"]),
-        Route("/v1/polls", create_poll, methods=["POST"]),
-        Route("/v1/polls", list_polls, methods=["GET"]),
-        Route("/v1/polls/{poll_id}", get_poll, methods=["GET"]),
-        Route("/v1/polls/{poll_id}/answer", answer_poll, methods=["POST"]),
-        Route("/v1/polls/{poll_id}", cancel_poll, methods=["DELETE"]),
         Route("/v1/asks", create_ask, methods=["POST"]),
+        Route("/v1/asks", list_asks, methods=["GET"]),
+        Route("/v1/asks/{ask_id}", get_ask, methods=["GET"]),
+        Route("/v1/asks/{ask_id}/answer", answer_ask, methods=["POST"]),
+        Route("/v1/asks/{ask_id}", cancel_ask, methods=["DELETE"]),
         Route("/v1/desktop/dismissed", desktop_dismissed, methods=["POST"]),
+        Route("/v1/conversations", list_conversations, methods=["GET"]),
         Route("/v1/conversations/start", start_conversation, methods=["POST"]),
         Route("/v1/presence", get_presence, methods=["GET"]),
         Route("/v1/presence/desktop", update_desktop_presence, methods=["POST"]),

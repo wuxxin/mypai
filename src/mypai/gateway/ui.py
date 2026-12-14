@@ -110,13 +110,75 @@ async def _read_omp_mesh_peers(config: GatewayConfig) -> list[dict[str, Any]]:
                 pass
 
 
+def _epoch_to_iso(val: Any) -> str | None:
+    if isinstance(val, (int, float)) and val > 0:
+        ts = float(val) / 1000.0 if val > 10_000_000_000 else float(val)
+        return iso_utc(datetime.fromtimestamp(ts, tz=timezone.utc))
+    if isinstance(val, str) and val.strip():
+        return val.strip()
+    return None
+
+
 def _serialize_event(ev: dict[str, Any]) -> dict[str, Any]:
     out = dict(ev)
     for key in ("created_at", "expires_at"):
         val = out.get(key)
         if isinstance(val, datetime):
             out[key] = iso_utc(val)
+    if "type" not in out:
+        out["type"] = out.get("caller_type")
+    if "llm" not in out:
+        out["llm"] = None
     return out
+
+
+def compute_status_summary(
+    *,
+    agents: list[dict[str, Any]],
+    running_workflows: int,
+    unread_notifications: int,
+    open_approvals: int,
+    open_asks: int,
+    open_conversations: int,
+) -> dict[str, int]:
+    """Compute the canonical 4-bucket status counts shared across /v1/overview, :22085/ui, and Signal /status."""
+    running = 0
+    idle = 0
+    for agent in agents:
+        agent_type = str(agent.get("type") or "")
+        if agent_type == "workflow":
+            continue
+        status = str(agent.get("status") or "").lower()
+        busy = bool(agent.get("busy")) or status in ("running", "busy", "working")
+        if busy:
+            running += 1
+        elif status not in ("stopped", "offline", "dead", "error", "disabled", "asleep"):
+            idle += 1
+    running += int(running_workflows)
+    return {
+        "running": running,
+        "running_workflows": int(running_workflows),
+        "idle": idle,
+        "unread_notifications": int(unread_notifications),
+        "open_approvals": int(open_approvals),
+        "open_asks": int(open_asks),
+        "open_conversations": int(open_conversations),
+    }
+
+
+def format_status_ribbon(summary: dict[str, int]) -> str:
+    """Render the canonical 4-bucket compact status ribbon."""
+    running = int(summary.get("running", 0))
+    running_wf = int(summary.get("running_workflows", 0))
+    idle = int(summary.get("idle", 0))
+    unread_notif = int(summary.get("unread_notifications", 0))
+    open_approvals = int(summary.get("open_approvals", 0))
+    open_asks = int(summary.get("open_asks", 0))
+    open_convs = int(summary.get("open_conversations", 0))
+    return (
+        f"🤖 {running}({running_wf})/{idle} | "
+        f"🔔 {unread_notif} · 🟡 {open_approvals} · ❓ {open_asks} · 💬 {open_convs}"
+    )
 
 
 async def build_overview(
@@ -241,6 +303,14 @@ async def build_overview(
         except Exception:
             recent_events = []
 
+    open_conversations: list[dict[str, Any]] = []
+    if db is not None and hasattr(db, "list_open_conversation_seeds"):
+        try:
+            conv_rows = await db.list_open_conversation_seeds(limit=50)
+            open_conversations = [_serialize_event(r) for r in conv_rows]
+        except Exception:
+            open_conversations = []
+
     # Build unified flat `ps`-like agents & sessions table
     agents: list[dict[str, Any]] = []
     session_statuses = sessions.status() if sessions is not None else [chat.status()]
@@ -249,12 +319,17 @@ async def build_overview(
         pid = st.get("pid")
         if isinstance(pid, int):
             seen_pids.add(pid)
+        sess_name = str(st.get("name") or "chat")
         agents.append(
             {
-                "id": f"session:{st.get('name', 'chat')}",
+                "id": f"session:{sess_name}",
                 "pid": pid,
-                "type": f"gateway-{st.get('kind', 'session')}",
-                "title": str(st.get("name") or "chat"),
+                "source": f"{pid}/omp" if isinstance(pid, int) else f"session/{sess_name}",
+                "type": "headless-harness",
+                "llm": "local",
+                "created_at": st.get("started_at"),
+                "kind": str(st.get("kind") or "session"),
+                "title": sess_name,
                 "status": str(st.get("state") or "idle").lower(),
                 "busy": bool(st.get("busy")),
                 "cwd": st.get("cwd"),
@@ -273,12 +348,20 @@ async def build_overview(
             continue
         raw_state = peer.get("state")
         state_obj: dict[str, Any] = raw_state if isinstance(raw_state, dict) else {}
+        title = str(state_obj.get("title") or peer.get("title") or f"pid:{pid}")
+        is_gui = "antigravity" in title.lower()
+        harness = "antigravity" if is_gui else "omp"
         agents.append(
             {
                 "id": f"pid:{pid}",
                 "pid": pid,
-                "type": "omp-mesh",
-                "title": str(state_obj.get("title") or peer.get("title") or f"pid:{pid}"),
+                "source": f"{pid}/{harness}" if pid is not None else harness,
+                "type": "interactive-gui" if is_gui else "interactive-terminal",
+                "llm": "cloud" if is_gui else "local",
+                "created_at": _epoch_to_iso(
+                    state_obj.get("createdAt") or state_obj.get("lastActivity")
+                ),
+                "title": title,
                 "status": str(state_obj.get("status") or "active").lower(),
                 "busy": str(state_obj.get("status") or "").lower()
                 in ("running", "busy", "working"),
@@ -293,12 +376,18 @@ async def build_overview(
         )
 
     for run in active_runs:
+        short_id = str(run.get("dagRunId", ""))[:8]
+        wf_name = str(run.get("name") or "workflow")
+        worker_hint = f"{wf_name} {run.get('workerId') or ''}".lower()
         agents.append(
             {
-                "id": f"dagu:{run.get('name', '?')}/{str(run.get('dagRunId', ''))[:8]}",
+                "id": f"dagu:{wf_name}/{short_id}",
                 "pid": None,
-                "type": "workflow-run",
-                "title": str(run.get("name") or "workflow"),
+                "source": f"{short_id or wf_name}/dagu",
+                "type": "workflow",
+                "llm": "cloud" if "cloud" in worker_hint else "local",
+                "created_at": run.get("startedAt"),
+                "title": wf_name,
                 "status": str(run.get("status") or "running").lower(),
                 "busy": str(run.get("status") or "").lower() == "running",
                 "cwd": None,
@@ -333,7 +422,7 @@ async def build_overview(
         open_requests.append(
             {
                 "id": pl["id"],
-                "kind": pl.get("kind") or "poll",
+                "kind": pl.get("kind") or "ask",
                 "status": pl.get("status", "pending"),
                 "risk": "normal",
                 "source": pl.get("source", ""),
@@ -353,6 +442,7 @@ async def build_overview(
     ):
         model_count = len(router_probe["body"]["data"])
 
+    router_ui_url = config.router_base_url.rstrip("/").removesuffix("/v1") + "/"
     daemons = {
         "gateway": {
             "ok": db_ok,
@@ -365,7 +455,7 @@ async def build_overview(
             "ok": bool(router_probe.get("ok")),
             "models": model_count,
             "latency_ms": router_probe.get("latency_ms"),
-            "url": config.router_base_url,
+            "url": router_ui_url,
         },
         "dagu": {
             "ok": bool(dagu_probe.get("ok")),
@@ -385,12 +475,25 @@ async def build_overview(
         },
     }
 
+    status_summary = compute_status_summary(
+        agents=agents,
+        running_workflows=len(active_runs),
+        unread_notifications=len(deferred_notifications),
+        open_approvals=len(open_approvals),
+        open_asks=len(open_polls),
+        open_conversations=len(open_conversations),
+    )
+    status_ribbon = format_status_ribbon(status_summary)
+
     return {
         "generated_at": iso_utc(now),
+        "status_summary": status_summary,
+        "status_ribbon": status_ribbon,
         "daemons": daemons,
         "presence": presence.snapshot(now) if presence is not None else {},
         "agents": agents,
         "open_requests": open_requests,
+        "open_conversations": open_conversations,
         "deferred_notifications": deferred_notifications,
         "events": recent_events,
         "telemetry": telemetry,
@@ -686,7 +789,7 @@ def render_control_plane_html(ui_token: str) -> str:
       const d = data.daemons || {{}};
       const p = data.presence || {{}};
       const pills = [
-        {{ label: "Local Inference :21080", ok: d.local_router?.ok, sub: d.local_router?.models != null ? d.local_router.models + " models" : "offline", href: null }},
+        {{ label: "Local Inference :21080", ok: d.local_router?.ok, sub: d.local_router?.models != null ? d.local_router.models + " models" : "offline", href: d.local_router?.url }},
         {{ label: "Principal Gateway :22085", ok: d.gateway?.ok, sub: d.gateway?.sse_connected ? "SSE ok" : "SSE down", href: null }},
         {{ label: "Files Sync :8384", ok: d.syncthing?.ok, sub: "", href: d.syncthing?.url }},
         {{ label: "Workflows :22080", ok: d.dagu?.ok, sub: (d.dagu?.active_runs || 0) + " active", href: d.dagu?.url }},
@@ -706,6 +809,9 @@ def render_control_plane_html(ui_token: str) -> str:
         : (p.desktop_available ? "Active on Desktop" : (p.mobile_silent ? "Silent Hours" : "Active on Mobile"));
       const presDot = p.manual_dnd || p.mobile_silent ? "parked" : (p.desktop_available ? "ok" : "warn");
       pillsHtml += `<span class="pill"><span class="dot ${{presDot}}"></span>Presence: <strong>${{esc(presLabel)}}</strong></span>`;
+      if (data.status_ribbon) {{
+        pillsHtml += `<span class="pill" id="status-ribbon"><strong>${{esc(data.status_ribbon)}}</strong></span>`;
+      }}
       document.getElementById("daemon-pills").innerHTML = pillsHtml;
 
       const agents = data.agents || [];
@@ -714,10 +820,11 @@ def render_control_plane_html(ui_token: str) -> str:
         document.getElementById("agents-box").innerHTML = `<div class="empty">No active agents or sessions.</div>`;
       }} else {{
         document.getElementById("agents-box").innerHTML = `<table>
-          <thead><tr><th>ID</th><th>Type</th><th>Status</th><th>PID</th><th>Role / Approver</th><th>Turns</th><th>Idle Left</th><th>Workspace</th></tr></thead>
+          <thead><tr><th>ID / Source</th><th>Type</th><th>LLM</th><th>Status</th><th>PID</th><th>Role / Approver</th><th>Turns</th><th>Idle Left</th><th>Workspace</th></tr></thead>
           <tbody>${{agents.map(a => `<tr>
-            <td><code>${{esc(a.id)}}</code><div class="muted" style="font-size:11px;">${{esc(a.title !== a.id ? a.title : "")}}</div></td>
+            <td><code>${{esc(a.id)}}</code><div class="muted" style="font-size:11px;">${{esc(a.source || (a.title !== a.id ? a.title : ""))}}</div></td>
             <td>${{esc(a.type)}}</td>
+            <td>${{esc(a.llm || "-")}}</td>
             <td>${{badge(a.busy ? "running" : a.status)}}</td>
             <td><code>${{esc(a.pid ?? "-")}}</code></td>
             <td>${{esc(a.peers_role || "-")}}${{a.approver ? " → " + esc(a.approver) : ""}}</td>
@@ -843,6 +950,7 @@ def render_control_plane_html(ui_token: str) -> str:
             <span>${{badge(ev.event_kind || "event")}}</span>
             <div class="ev-body">
               <code>${{esc(ev.source || "router")}}</code>
+              ${{ev.type ? `<span class="muted">[${{esc(ev.type)}}${{ev.llm ? "/" + esc(ev.llm) : ""}}]</span>` : ""}}
               <span>${{esc(ev.summary)}}</span>
             </div>
           </div>`).join("")
