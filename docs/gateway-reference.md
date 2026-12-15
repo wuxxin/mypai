@@ -6,15 +6,15 @@ Pure reference tables and formatting contracts for `mypai-principal-gateway` (`1
 
 ## 1. CLI Helpers (`bin/principal-*` & `bin/workflow-*`)
 
-All gateway CLIs read `PRINCIPAL_GATEWAY_URL` (default `http://127.0.0.1:22085`) and `PRINCIPAL_GATEWAY_TOKEN` from the environment and default `--source` to `$MYPAI_PRINCIPAL_SOURCE` → `$MYPAI_CALLER_SOURCE`:
+All gateway CLIs read `PRINCIPAL_GATEWAY_URL` (default `http://127.0.0.1:22085`) and `PRINCIPAL_GATEWAY_TOKEN` from the environment, default `--source` to `$MYPAI_PRINCIPAL_SOURCE` → `$MYPAI_CALLER_SOURCE`, and forward first-class session attribution (`--session-id` / `--session-title` or `MYPAI_SESSION_ID` / `MYPAI_SESSION_TITLE`) via both JSON payload fields and `X-MyPAI-Session-Id` / `X-MyPAI-Session-Title` headers:
 
 | Binary | Role | Key Flags & Behavior |
 | :--- | :--- | :--- |
-| [`bin/principal-notify`](../bin/principal-notify) | One-way notification (`POST /v1/notifications`) | Positional text, `--markdown`, or structured card (`--title`, `--icon`, `--description`, `--field K=V`, `--footer`), `--spoiler`, `--attachment`, `--voice` / `--voice-name` / `--voice-model`, `--priority normal\|high`, `-k`/`--idempotency-key` |
-| [`bin/principal-approval`](../bin/principal-approval) | Approval request (`POST /v1/approvals`) | `--title` (required), `--summary` (`-` or stdin) / `-f`/`--summary-file`, `--risk normal\|high`, `--mode wait\|async` (default `wait`), `--ttl` (default `300`), `--callback-url`, `-k`/`--idempotency-key`; exits `0` on `approved`, `3` on non-approved `wait` |
-| [`bin/principal-ask`](../bin/principal-ask) | Structured or free-text ask (`POST /v1/asks`) | `-q`/`--question` (`-` or stdin), repeatable `-o`/`--option`, `--multi`, `--free-text`, `--default`, `--mode wait\|async`, `--ttl`, `-k`/`--idempotency-key` |
-| [`bin/workflow-notify`](../bin/workflow-notify) | Dagu wrapper over `principal-notify` | Sets `MYPAI_CALLER_TYPE=workflow`, `--source dagu:${DAG_NAME}`, `--idempotency-key dagu:${DAG_NAME}:${DAG_RUN_ID}:${step}`, and `--field Run=${DAG_RUN_ID}` when `--title` is set (`--step`, `--dag`, `--run-id`) |
-| [`bin/workflow-approval`](../bin/workflow-approval) | Dagu wrapper over `principal-approval` | Sets `MYPAI_CALLER_TYPE=workflow`, `--mode async`, `--ttl 3600`, `--source dagu:${DAG_NAME}`, `--idempotency-key dagu:${DAG_NAME}:${DAG_RUN_ID}:${step}`, and `--callback-url dagu://${DAG_NAME}/${DAG_RUN_ID}/${step}` (`--step`, `--risk`, `--ttl`) |
+| [`bin/principal-notify`](../bin/principal-notify) | One-way notification (`POST /v1/notifications`) | Positional text, `--markdown`, or structured card (`--title`, `--icon`, `--description`, `--field K=V`, `--footer`), `--spoiler`, `--attachment`, `--voice` / `--voice-name` / `--voice-model`, `--priority normal\|high`, `--session-id`, `--session-title`, `-k`/`--idempotency-key` |
+| [`bin/principal-approval`](../bin/principal-approval) | Approval request (`POST /v1/approvals`) | `--title` (required), `--summary` (`-` or stdin) / `-f`/`--summary-file`, `--risk normal\|high`, `--mode wait\|async` (default `wait`), `--ttl` (default `300`), `--callback-url`, `--session-id`, `--session-title`, `-k`/`--idempotency-key`; exits `0` on `approved`, `3` on non-approved `wait` |
+| [`bin/principal-ask`](../bin/principal-ask) | Structured or free-text ask (`POST /v1/asks`) | `-q`/`--question` (`-` or stdin), repeatable `-o`/`--option`, `--multi`, `--free-text`, `--default`, `--mode wait\|async`, `--ttl`, `--session-id`, `--session-title`, `-k`/`--idempotency-key` |
+| [`bin/workflow-notify`](../bin/workflow-notify) | Dagu wrapper over `principal-notify` | Sets `MYPAI_CALLER_TYPE=workflow`, `MYPAI_SESSION_ID=dagu:${DAG_NAME}:${DAG_RUN_ID}`, `MYPAI_SESSION_TITLE=${DAG_NAME} (${step})`, `--source dagu:${DAG_NAME}`, `--idempotency-key dagu:${DAG_NAME}:${DAG_RUN_ID}:${step}`, and `--field Run=${DAG_RUN_ID}` when `--title` is set (`--step`, `--dag`, `--run-id`) |
+| [`bin/workflow-approval`](../bin/workflow-approval) | Dagu wrapper over `principal-approval` | Sets `MYPAI_CALLER_TYPE=workflow`, `MYPAI_SESSION_ID=dagu:${DAG_NAME}:${DAG_RUN_ID}`, `MYPAI_SESSION_TITLE=${DAG_NAME} (${step_name})`, `--mode async`, `--ttl 3600`, `--source dagu:${DAG_NAME}`, `--idempotency-key dagu:${DAG_NAME}:${DAG_RUN_ID}:${step}`, and `--callback-url dagu://${DAG_NAME}/${DAG_RUN_ID}/${step}` (`--step`, `--risk`, `--ttl`) |
 
 ```bash
 # Plain, Markdown (+ <details> -> ||spoiler||), structured card, and TTS voice notifications
@@ -38,15 +38,15 @@ principal-ask -q "Any rollout notes before tagging?" --free-text
 
 ## 2. `principal-mcp` (7 Stdio Tools)
 
-[`bin/principal-mcp`](../bin/principal-mcp) (`src/mypai/mcp/principal.py`) exposes 7 tools to `omp` and `agy`, defaulting `source` to `MYPAI_PRINCIPAL_SOURCE` and failing fast (`exit 1`) when `AGY_EPHEMERAL=1` to prevent recursion in ephemeral/workflow workers:
+[`bin/principal-mcp`](../bin/principal-mcp) (`src/mypai/mcp/principal.py`) exposes 7 tools to `omp` and `agy`, defaulting `source` to `MYPAI_PRINCIPAL_SOURCE`, resolving `session_id` / `session_title` (from explicit parameters or `MYPAI_SESSION_ID` / `MYPAI_SESSION_TITLE`, sent as JSON fields and `X-MyPAI-Session-Id` / `X-MyPAI-Session-Title` headers), and failing fast (`exit 1`) when `AGY_EPHEMERAL=1` to prevent recursion in ephemeral/workflow workers:
 
 | Tool | Role | Key Parameters |
 | :--- | :--- | :--- |
-| `principal_notify` | One-way gateway notification (Desktop / Signal / deferred) | `text`, `mode` (`text\|markdown\|structured`), `title`, `description`, `icon`, `fields`, `footer`, `spoiler`, `markdown`, `attachments`, `voice_text`, `voice`, `voice_model`, `idempotency_key`, `source`, `ui_surface` (Phase 7 A2UI) |
-| `principal_ask_approval` | Blocking or async approval | `title`, `summary`, `risk` (`normal\|high`), `mode` (`wait\|async`), `ttl_seconds` (`300`), `callback_url`, `idempotency_key`, `source` |
+| `principal_notify` | One-way gateway notification (Desktop / Signal / deferred) | `text`, `mode` (`text\|markdown\|structured`), `title`, `description`, `icon`, `fields`, `footer`, `spoiler`, `markdown`, `attachments`, `voice_text`, `voice`, `voice_model`, `idempotency_key`, `source`, `session_id`, `session_title`, `ui_surface` (Phase 7 A2UI) |
+| `principal_ask_approval` | Blocking or async approval | `title`, `summary`, `risk` (`normal\|high`), `mode` (`wait\|async`), `ttl_seconds` (`300`), `callback_url`, `idempotency_key`, `source`, `session_id`, `session_title` |
 | `principal_list_approvals` | Query approval rows | `status` (`pending\|parked\|approved\|denied\|expired\|cancelled`, optional) |
-| `principal_ask_question` | Structured or free-text question (Desktop / Signal poll) | `question`, `options` (2+ strings or omit for free-text), `allow_multiple`, `free_text`, `default_option`, `mode` (`wait\|async`), `ttl_seconds` (`300`), `idempotency_key`, `source`, `ui_surface` (Phase 7 A2UI) |
-| `principal_start_conversation` | Proactive conversation seed (`0 omp RAM` until reply) | `topic`, `message`, `context_ref`, `ttl_seconds`, `idempotency_key`, `source` |
+| `principal_ask_question` | Structured or free-text question (Desktop / Signal poll) | `question`, `options` (2+ strings or omit for free-text), `allow_multiple`, `free_text`, `default_option`, `mode` (`wait\|async`), `ttl_seconds` (`300`), `idempotency_key`, `source`, `session_id`, `session_title`, `ui_surface` (Phase 7 A2UI) |
+| `principal_start_conversation` | Proactive conversation seed (`0 omp RAM` until reply) | `topic`, `message`, `context_ref`, `ttl_seconds`, `idempotency_key`, `source`, `session_id`, `session_title` |
 | `principal_react` | Add or silently remove emoji reaction on principal message | `emoji`, `target_ts` (defaults to latest inbound timestamp), `remove` (`false` adds, `true` silently removes) |
 | `principal_gateway_health` | Check gateway, Postgres, SSE, and chat state | *(none)* |
 
@@ -66,6 +66,8 @@ principal-ask -q "Any rollout notes before tagging?" --free-text
   - **Reserved metadata stripping (`_strip_reserved_metadata`):** Strips `system_op`, `delegation_verdict`, `was_parked`, `desktop_answers`, and `approver` from inbound `metadata` on `POST /v1/approvals` and `POST /v1/asks` so callers cannot bypass policy or inject privileged routing state.
   - **`callback_url` allowlist (`_validate_callback_url`):** Accepts only `dagu://<dag>/<run>/<step>` (≥3 segments, no `.`/`..`) or loopback `http://` (`127.0.0.1`, `localhost`, `::1`).
   - **`attachments[]` root allowlist (`_validate_notification_attachment`):** Resolves symlinks strictly and requires every file in `POST /v1/notifications` to be a regular file `<= max_attachment_bytes` inside `~/agent-shared`, gateway `inbox_dir`, or `syncthing.inbox_dir`.
+  - **First-class session attribution (`_resolve_session_meta`):** `POST /v1/{notifications,approvals,asks,conversations/start,system/restart,system/upgrade}` accept `session_id` (capped at `128` chars) and `session_title` (whitespace-normalized, capped at `200` chars) via JSON body fields, `X-MyPAI-Session-Id` / `X-MyPAI-Session-Title` HTTP headers, or `metadata.{session_id,session_title}` fallback.
+  - **Overview enrichment (`build_overview()` in `src/mypai/gateway/ui.py`):** Populates `session_id` and `session_title` across `agents[]` and `open_requests[]` using `PI_RPC_EMIT_TITLE=1` `setTitle` frames for active managed sessions, read-only `history.db` `session_titles` lookups (`read_omp_session_titles()`) for active sessions and `daemon.sock` mesh peers, and Dagu run metadata (`dagu:<name>:<dagRunId>` / workflow name).
 
 ### Route Reference
 
@@ -149,7 +151,7 @@ principal-ask -q "Any rollout notes before tagging?" --free-text
 
 ## 5. PostgreSQL Schema (`:5432`, `mypai_gateway`)
 
-`GatewayDatabase` (`src/mypai/gateway/db.py`) manages an `asyncpg` pool (`min_size=2`, `max_size=10`), applies migrations `001`–`005` idempotently (`schema_migrations`), and listens on `LISTEN principal_approval_resolved`:
+`GatewayDatabase` (`src/mypai/gateway/db.py`) manages an `asyncpg` pool (`min_size=2`, `max_size=10`), applies migrations `001`–`006` idempotently (`schema_migrations`), and listens on `LISTEN principal_approval_resolved`:
 
 | Migration / Table | Role & Key Columns |
 | :--- | :--- |
@@ -165,6 +167,7 @@ principal-ask -q "Any rollout notes before tagging?" --free-text
 | [`003_gateway_events.sql`](../src/mypai/gateway/migrations/003_gateway_events.sql) → `principal_gateway_events` | Operational event ledger (`event_kind`, `source`, `channel`, `summary`, `payload` JSONB, `created_at`, `expires_at` with `14 d` default TTL) |
 | [`004_routing_parked_deferred.sql`](../src/mypai/gateway/migrations/004_routing_parked_deferred.sql) | Adds `parked` state + nullable `expires_at`, `ttl_remaining_seconds`, `parked_at`, `delegated_to`, `delegation_verdict` JSONB, `desktop_notification_id`, `routing_target`, `kind`, `answer`; creates `principal_deferred_notifications` (`source`, `title`, `body`, `priority`, `payload`, `created_at`, `delivered_at`) |
 | [`005_neutral_asks.sql`](../src/mypai/gateway/migrations/005_neutral_asks.sql) → `principal_asks` | Renames `principal_polls` → `principal_asks` (`idx_principal_asks_{status_expires,sent_ts,parked}`), defaults `kind` to `'ask'`, reserves `ui_surface JSONB` for Phase 7 A2UI, and adds `caller_type` & `llm` (`cloud\|local`) to `principal_gateway_events` |
+| [`006_session_attribution.sql`](../src/mypai/gateway/migrations/006_session_attribution.sql) | Adds `session_id TEXT` and `session_title TEXT` columns across `principal_approvals`, `principal_asks`, `principal_gateway_events`, and `principal_deferred_notifications`, plus partial `WHERE session_id IS NOT NULL` indexes on approvals, asks, and events |
 
 ### Database Reset & Embedding Re-init
 
@@ -180,7 +183,7 @@ systemctl --user stop mypai-gateway.service
 psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -c "DROP DATABASE IF EXISTS mypai_gateway;"
 psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -c "CREATE DATABASE mypai_gateway;"
 psql -h 127.0.0.1 -p 5432 -U postgres -d mypai_gateway -c "CREATE EXTENSION IF NOT EXISTS vector; CREATE EXTENSION IF NOT EXISTS pgroonga;"
-systemctl --user start mypai-gateway.service   # auto-applies 001..005 migrations
+systemctl --user start mypai-gateway.service   # auto-applies 001..006 migrations
 ```
 
 ---

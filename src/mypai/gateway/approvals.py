@@ -186,6 +186,8 @@ class ApprovalService:
         routing_target: str | None = None,
         delegated_to: str | None = None,
         delegation_verdict: dict[str, Any] | None = None,
+        session_id: str | None = None,
+        session_title: str | None = None,
     ) -> dict[str, Any]:
         """Insert an approval (pending or parked) and optionally notify the active channel."""
         if idempotency_key:
@@ -207,13 +209,15 @@ class ApprovalService:
                     id, idempotency_key, channel, source, risk, title, summary,
                     action_hash, mode, callback_url, metadata, status,
                     ttl_remaining_seconds, parked_at, expires_at,
-                    routing_target, delegated_to, delegation_verdict
+                    routing_target, delegated_to, delegation_verdict,
+                    session_id, session_title
                 )
                 VALUES (
                     $1, $2, $3, $4, $5, $6, $7,
                     $8, $9, $10, $11, 'parked',
                     $12, now(), NULL,
-                    $13, $14, $15
+                    $13, $14, $15,
+                    $16, $17
                 )
                 RETURNING *
                 """,
@@ -232,6 +236,8 @@ class ApprovalService:
                 routing_target or "parked",
                 delegated_to,
                 delegation_verdict,
+                session_id,
+                session_title,
             )
             return _row_to_dict(row)
 
@@ -240,12 +246,14 @@ class ApprovalService:
             INSERT INTO principal_approvals (
                 id, idempotency_key, channel, source, risk, title, summary,
                 action_hash, mode, callback_url, metadata, expires_at,
-                routing_target, delegated_to, delegation_verdict
+                routing_target, delegated_to, delegation_verdict,
+                session_id, session_title
             )
             VALUES (
                 $1, $2, $3, $4, $5, $6, $7,
                 $8, $9, $10, $11, now() + make_interval(secs => $12),
-                $13, $14, $15
+                $13, $14, $15,
+                $16, $17
             )
             RETURNING *
             """,
@@ -264,6 +272,8 @@ class ApprovalService:
             routing_target or self._channel.name,
             delegated_to,
             delegation_verdict,
+            session_id,
+            session_title,
         )
         approval = _row_to_dict(row)
 

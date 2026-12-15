@@ -12,6 +12,7 @@ tools:
   - ast_grep
   - yield
   - eval
+mcp: []
 model: "@smol"
 thinking_effort: "minimal"
 ---

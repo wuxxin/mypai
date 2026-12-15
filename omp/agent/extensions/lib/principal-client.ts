@@ -10,6 +10,8 @@ export interface PrincipalApprovalRequest {
   risk?: "normal" | "high";
   source?: string;
   sessionName?: string;
+  sessionId?: string;
+  sessionTitle?: string;
   approver?: string | null;
   metadata?: Record<string, unknown>;
   signal?: AbortSignal;
@@ -29,6 +31,8 @@ export interface PrincipalNotifyRequest {
   title?: string;
   mode?: "text" | "markdown" | "structured";
   source?: string;
+  sessionId?: string;
+  sessionTitle?: string;
   idempotencyKey?: string;
   priority?: "normal" | "high";
   signal?: AbortSignal;
@@ -41,6 +45,8 @@ export interface PrincipalAskRequest {
   freeText?: boolean;
   source?: string;
   sessionName?: string;
+  sessionId?: string;
+  sessionTitle?: string;
   approver?: string | null;
   idempotencyKey?: string;
   ttlSeconds?: number;
@@ -120,9 +126,59 @@ function callerMetaFields(): Record<string, string> {
   return out;
 }
 
+export function terminalIdleEscalateSeconds(): number {
+  const raw = process.env.MYPAI_TERMINAL_IDLE_ESCALATE_SECONDS;
+  if (raw === undefined || raw.trim() === "") return 90;
+  const parsed = Number(raw.trim());
+  if (!Number.isFinite(parsed) || parsed <= 0) return 0;
+  return parsed;
+}
+
 function defaultApprover(): string | null {
   const val = process.env.MYPAI_SESSION_APPROVER?.trim();
   return val ? val : null;
+}
+
+function resolveSessionFields(
+  sessionId?: string,
+  sessionTitle?: string,
+): { sessionId?: string; sessionTitle?: string } {
+  const rawId = sessionId ?? process.env.MYPAI_SESSION_ID;
+  const effId = typeof rawId === "string" && rawId.trim() ? rawId.trim().slice(0, 128) : undefined;
+  const rawTitle = sessionTitle ?? process.env.MYPAI_SESSION_TITLE;
+  const effTitle =
+    typeof rawTitle === "string" && rawTitle.trim()
+      ? rawTitle.replace(/\s+/g, " ").trim().slice(0, 200)
+      : undefined;
+  return { sessionId: effId, sessionTitle: effTitle };
+}
+
+function asciiHeaderValue(value: string): string {
+  return value.replace(/[\r\n]+/g, " ").replace(/[^\x20-\x7e]/g, "").trim();
+}
+
+function attachSessionHeaders(
+  headers: Record<string, string>,
+  session: { sessionId?: string; sessionTitle?: string },
+): void {
+  if (session.sessionId) {
+    const clean = asciiHeaderValue(session.sessionId);
+    if (clean) headers["X-MyPAI-Session-Id"] = clean;
+  }
+  if (session.sessionTitle) {
+    const clean = asciiHeaderValue(session.sessionTitle);
+    if (clean) headers["X-MyPAI-Session-Title"] = clean;
+  }
+}
+
+function sessionBodyFields(session: {
+  sessionId?: string;
+  sessionTitle?: string;
+}): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (session.sessionId) out.session_id = session.sessionId;
+  if (session.sessionTitle) out.session_title = session.sessionTitle;
+  return out;
 }
 
 function buildRequestSignal(timeoutMs: number, userSignal?: AbortSignal): AbortSignal {
@@ -135,6 +191,7 @@ export async function postPrincipalNotify(
 ): Promise<{ ok?: boolean; deferred?: boolean; channel?: string } | null> {
   const token = process.env.PRINCIPAL_GATEWAY_TOKEN?.trim();
   if (!token) return null;
+  const session = resolveSessionFields(opts.sessionId, opts.sessionTitle);
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     Authorization: `Bearer ${token}`,
@@ -142,6 +199,7 @@ export async function postPrincipalNotify(
   if (opts.idempotencyKey) {
     headers["Idempotency-Key"] = opts.idempotencyKey;
   }
+  attachSessionHeaders(headers, session);
   try {
     const resp = await fetch(`${gatewayBaseUrl()}/v1/notifications`, {
       method: "POST",
@@ -155,6 +213,7 @@ export async function postPrincipalNotify(
         idempotency_key: opts.idempotencyKey,
         priority: opts.priority ?? "normal",
         ...callerMetaFields(),
+        ...sessionBodyFields(session),
       }),
       signal: buildRequestSignal(10_000, opts.signal),
     });
@@ -180,14 +239,17 @@ export async function requestPrincipalApproval(
   if (approver && !metadata.approver) {
     metadata.approver = approver;
   }
+  const session = resolveSessionFields(opts.sessionId, opts.sessionTitle);
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    Authorization: `Bearer ${token}`,
+    "Idempotency-Key": opts.idempotencyKey,
+  };
+  attachSessionHeaders(headers, session);
   try {
     const resp = await fetch(`${gatewayBaseUrl()}/v1/approvals`, {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${token}`,
-        "Idempotency-Key": opts.idempotencyKey,
-      },
+      headers,
       body: JSON.stringify({
         source: opts.source ?? defaultSource(),
         title: opts.title,
@@ -198,6 +260,7 @@ export async function requestPrincipalApproval(
         idempotency_key: opts.idempotencyKey,
         metadata,
         ...callerMetaFields(),
+        ...sessionBodyFields(session),
       }),
       signal: buildRequestSignal((ttl + 15) * 1000, opts.signal),
     });
@@ -214,6 +277,7 @@ export async function requestPrincipalAsk(
   const token = process.env.PRINCIPAL_GATEWAY_TOKEN?.trim();
   if (!token) return null;
   const ttl = opts.ttlSeconds ?? 300;
+  const session = resolveSessionFields(opts.sessionId, opts.sessionTitle);
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     Authorization: `Bearer ${token}`,
@@ -221,6 +285,7 @@ export async function requestPrincipalAsk(
   if (opts.idempotencyKey) {
     headers["Idempotency-Key"] = opts.idempotencyKey;
   }
+  attachSessionHeaders(headers, session);
   const metadata: Record<string, unknown> = { ...(opts.metadata ?? {}) };
   const sessionName = opts.sessionName ?? process.env.MYPAI_PRINCIPAL_SOURCE?.trim();
   if (sessionName && !metadata.session) {
@@ -245,6 +310,7 @@ export async function requestPrincipalAsk(
         idempotency_key: opts.idempotencyKey,
         metadata,
         ...callerMetaFields(),
+        ...sessionBodyFields(session),
       }),
       signal: buildRequestSignal((ttl + 15) * 1000, opts.signal),
     });

@@ -63,7 +63,9 @@ from mypai.rpc.process import (
     RPC_STREAM_LIMIT_BYTES,
     OmpRpcTransport,
     extract_assistant_text,
+    extract_session_id_from_file,
     iso_utc,
+    read_omp_session_titles,
 )
 
 Role = Literal["limited", "peer", "coordinator", "admin"]
@@ -1481,17 +1483,23 @@ def _build_unified_agents(
         )
 
     # 3. Live external omp / lifeos terminals on daemon.sock mesh (deduped against owned/gateway PIDs)
+    omp_session_titles = read_omp_session_titles()
     for peer in mesh_peers:
         pid = peer.get("pid")
         if not isinstance(pid, int) or pid in claimed_pids:
             continue
         cwd = peer.get("cwd") or peer.get("project")
-        title = str(peer.get("title") or peer.get("name") or f"pid:{pid}")
-        is_gui = "antigravity" in title.lower()
+        peer_sid = str(peer.get("sessionId") or "").strip() or extract_session_id_from_file(
+            peer.get("sessionFile")
+        )
+        db_title = omp_session_titles.get(peer_sid) if peer_sid else None
+        raw_title = str(peer.get("title") or peer.get("name") or "").strip()
+        title = db_title or raw_title or f"pid:{pid}"
+        is_gui = "antigravity" in raw_title.lower()
         is_lifeos = (
             isinstance(cwd, str)
             and _is_relative_to(Path(cwd).expanduser().resolve(), policy.private_root)
-        ) or ("lifeos" in title.lower())
+        ) or ("lifeos" in raw_title.lower())
         legacy_type = (
             "antigravity-gui" if is_gui else ("lifeos-terminal" if is_lifeos else "omp-terminal")
         )
@@ -1522,6 +1530,8 @@ def _build_unified_agents(
                     "legacy_type": legacy_type,
                     "is_lifeos": is_lifeos,
                     "project": peer.get("project"),
+                    "session_id": peer_sid,
+                    "session_title": db_title or (raw_title if raw_title else None),
                     "session_file": peer.get("sessionFile"),
                     "subagents": peer.get("agents") or [],
                 },

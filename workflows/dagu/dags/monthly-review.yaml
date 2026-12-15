@@ -39,8 +39,14 @@ steps:
           markdown: true,
           ttl_seconds: 172800,
           idempotency_key: "dagu:monthly-review:\($run_id)",
+          caller_type: "workflow",
+          session_id: "dagu:monthly-review:\($run_id)",
+          session_title: "Monthly LifeOS Review",
           context_ref: {dag: "monthly-review", run_id: $run_id}
         }' \
         | http --check-status --body --timeout=15 POST \
             "${consts.PRINCIPAL_GATEWAY}/v1/conversations/start" \
-            "Authorization:Bearer ${PRINCIPAL_GATEWAY_TOKEN}"
+            "Authorization:Bearer ${PRINCIPAL_GATEWAY_TOKEN}" \
+            "X-MyPAI-Caller-Type:workflow" \
+            "X-MyPAI-Session-Id:dagu:monthly-review:${DAG_RUN_ID}" \
+            "X-MyPAI-Session-Title:Monthly LifeOS Review"

@@ -120,6 +120,8 @@ class NotificationRequest(BaseModel):
     ui_surface: dict[str, Any] | None = None
     caller_type: CallerType | None = None
     llm: LlmOrigin | None = None
+    session_id: str | None = None
+    session_title: str | None = None
 
 
 class AskCreateRequest(BaseModel):
@@ -137,6 +139,8 @@ class AskCreateRequest(BaseModel):
     ui_surface: dict[str, Any] | None = None
     caller_type: CallerType | None = None
     llm: LlmOrigin | None = None
+    session_id: str | None = None
+    session_title: str | None = None
 
 
 class ApprovalCreateRequest(BaseModel):
@@ -152,6 +156,8 @@ class ApprovalCreateRequest(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
     caller_type: CallerType | None = None
     llm: LlmOrigin | None = None
+    session_id: str | None = None
+    session_title: str | None = None
 
     @field_validator("callback_url")
     @classmethod
@@ -175,6 +181,8 @@ class ConversationStartRequest(BaseModel):
     idempotency_key: str | None = None
     caller_type: CallerType | None = None
     llm: LlmOrigin | None = None
+    session_id: str | None = None
+    session_title: str | None = None
 
 
 class ReactionRequest(BaseModel):
@@ -188,6 +196,8 @@ class SystemRestartRequest(BaseModel):
     source: str = "agent:/system"
     caller_type: CallerType | None = None
     llm: LlmOrigin | None = None
+    session_id: str | None = None
+    session_title: str | None = None
 
 
 class SystemUpgradeRequest(BaseModel):
@@ -195,6 +205,8 @@ class SystemUpgradeRequest(BaseModel):
     source: str = "agent:/system"
     caller_type: CallerType | None = None
     llm: LlmOrigin | None = None
+    session_id: str | None = None
+    session_title: str | None = None
 
 
 class SessionSendRequest(BaseModel):
@@ -259,6 +271,33 @@ def _resolve_caller_meta(
         if hdr_llm in _VALID_LLM_ORIGINS:
             eff_llm = hdr_llm
     return eff_source, eff_type, eff_llm
+
+
+def _resolve_session_meta(
+    request: Request,
+    *,
+    session_id: str | None = None,
+    session_title: str | None = None,
+    metadata: dict[str, Any] | None = None,
+) -> tuple[str | None, str | None]:
+    raw_sid = session_id or request.headers.get("x-mypai-session-id")
+    if not raw_sid and isinstance(metadata, dict):
+        meta_sid = metadata.get("session_id")
+        if isinstance(meta_sid, str):
+            raw_sid = meta_sid
+    eff_sid = raw_sid.strip()[:128] if isinstance(raw_sid, str) and raw_sid.strip() else None
+
+    raw_title = session_title or request.headers.get("x-mypai-session-title")
+    if not raw_title and isinstance(metadata, dict):
+        meta_title = metadata.get("session_title")
+        if isinstance(meta_title, str):
+            raw_title = meta_title
+    eff_title = (
+        " ".join(raw_title.split())[:200]
+        if isinstance(raw_title, str) and raw_title.strip()
+        else None
+    )
+    return eff_sid, eff_title
 
 
 def _resolve_ui_surface(
@@ -556,6 +595,11 @@ def create_http_app(
         if ui_surface is not None:
             event_payload["ui_surface"] = ui_surface
 
+        eff_sid, eff_title = _resolve_session_meta(
+            request,
+            session_id=body.session_id,
+            session_title=body.session_title,
+        )
         try:
             if routing is not None:
                 out = await routing.route_notification(
@@ -572,6 +616,8 @@ def create_http_app(
                     ui_surface=ui_surface,
                     caller_type=eff_type,
                     llm=eff_llm,
+                    session_id=eff_sid,
+                    session_title=eff_title,
                     icon=body.icon,
                     description=body.description or body.text,
                     fields=body.fields,
@@ -589,6 +635,8 @@ def create_http_app(
                             payload={**event_payload, "sent_ts": out.get("sent_ts")},
                             caller_type=eff_type,
                             llm=eff_llm,
+                            session_id=eff_sid,
+                            session_title=eff_title,
                             ttl_seconds=config.gateway_event_ttl_seconds,
                         )
                     except Exception:
@@ -611,6 +659,8 @@ def create_http_app(
                         payload={**event_payload, "sent_ts": res.sent_ts},
                         caller_type=eff_type,
                         llm=eff_llm,
+                        session_id=eff_sid,
+                        session_title=eff_title,
                         ttl_seconds=config.gateway_event_ttl_seconds,
                     )
                 except Exception:
@@ -678,6 +728,12 @@ def create_http_app(
         )
         idem = body.idempotency_key or request.headers.get("idempotency-key")
         clean_metadata = _strip_reserved_metadata(body.metadata)
+        eff_sid, eff_title = _resolve_session_meta(
+            request,
+            session_id=body.session_id,
+            session_title=body.session_title,
+            metadata=clean_metadata,
+        )
         if routing is not None:
             approval = await routing.route_approval(
                 source=eff_source,
@@ -690,6 +746,10 @@ def create_http_app(
                 action_hash=body.action_hash,
                 idempotency_key=idem,
                 metadata=clean_metadata,
+                caller_type=eff_type,
+                llm=eff_llm,
+                session_id=eff_sid,
+                session_title=eff_title,
             )
         else:
             approval = await approvals.create_approval(
@@ -703,6 +763,8 @@ def create_http_app(
                 action_hash=body.action_hash,
                 idempotency_key=idem,
                 metadata=clean_metadata,
+                session_id=eff_sid,
+                session_title=eff_title,
             )
 
         if approval.get("status") == "pending" and db is not None:
@@ -722,6 +784,8 @@ def create_http_app(
                     },
                     caller_type=eff_type,
                     llm=eff_llm,
+                    session_id=eff_sid,
+                    session_title=eff_title,
                     ttl_seconds=config.gateway_event_ttl_seconds,
                 )
             except Exception:
@@ -812,6 +876,12 @@ def create_http_app(
         ui_surface = _resolve_ui_surface(body.a2ui, body.ui_surface)
         idem = body.idempotency_key or request.headers.get("idempotency-key")
         meta = _strip_reserved_metadata(body.metadata)
+        eff_sid, eff_title = _resolve_session_meta(
+            request,
+            session_id=body.session_id,
+            session_title=body.session_title,
+            metadata=meta,
+        )
         if ui_surface is not None:
             meta["ui_surface"] = ui_surface
 
@@ -830,6 +900,8 @@ def create_http_app(
                 ui_surface=ui_surface,
                 caller_type=eff_type,
                 llm=eff_llm,
+                session_id=eff_sid,
+                session_title=eff_title,
             )
             if chat.is_busy:
                 chat.note_outbound_reply(f"[Question] {body.question}", source=eff_source)
@@ -849,6 +921,8 @@ def create_http_app(
                 idempotency_key=idem,
                 metadata={**meta, "mode": body.mode},
                 ui_surface=ui_surface,
+                session_id=eff_sid,
+                session_title=eff_title,
             )
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=422)
@@ -866,6 +940,8 @@ def create_http_app(
                     payload={"ask_id": ask["id"], "options": body.options},
                     caller_type=eff_type,
                     llm=eff_llm,
+                    session_id=eff_sid,
+                    session_title=eff_title,
                     ttl_seconds=config.gateway_event_ttl_seconds,
                 )
             except Exception:
@@ -942,6 +1018,11 @@ def create_http_app(
             llm=body.llm,
             default_source="lifeos",
         )
+        eff_sid, eff_title = _resolve_session_meta(
+            request,
+            session_id=body.session_id,
+            session_title=body.session_title,
+        )
         idem = body.idempotency_key or request.headers.get("idempotency-key")
         rendered_msg = format_markdown_for_signal(body.message) if body.markdown else body.message
         res = await channel.send_message(
@@ -972,6 +1053,8 @@ def create_http_app(
                         payload={"seed_id": seed_id, "topic": body.topic, "sent_ts": res.sent_ts},
                         caller_type=eff_type,
                         llm=eff_llm,
+                        session_id=eff_sid,
+                        session_title=eff_title,
                         ttl_seconds=config.gateway_event_ttl_seconds,
                     )
                 except Exception:

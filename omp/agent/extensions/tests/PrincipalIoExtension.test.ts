@@ -1,9 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import principalIoExtension from "../PrincipalIoExtension.ts";
+import principalIoExtension, { extractAskPayload } from "../PrincipalIoExtension.ts";
 
 type Handler = (event: unknown, ctx?: unknown) => unknown;
 
-function createMockPi() {
+function createMockPi(opts?: {
+  sessionName?: string;
+  sendUserMessage?: (content: string, options?: { deliverAs?: "steer" | "followUp" }) => void;
+}) {
   const handlers = new Map<string, Handler[]>();
   const pi = {
     on(event: string, handler: Handler) {
@@ -11,6 +14,8 @@ function createMockPi() {
       list.push(handler);
       handlers.set(event, list);
     },
+    ...(opts?.sessionName !== undefined ? { getSessionName: () => opts.sessionName } : {}),
+    ...(opts?.sendUserMessage ? { sendUserMessage: opts.sendUserMessage } : {}),
   };
   principalIoExtension(pi);
   return {
@@ -388,6 +393,460 @@ describe("PrincipalIoExtension", () => {
           expect(calls[0].path).toBe("/v1/notifications");
           expect(calls[0].body.title).toBe("Background session finished");
           expect(calls[0].body.text).toBe("All checks green");
+        },
+      );
+    } finally {
+      srv.stop(true);
+    }
+  });
+
+  test("forwards session_id and session_title in body and headers on approvals, asks, and notifications", async () => {
+    const calls: Array<{
+      path: string;
+      sessionIdHeader: string | null;
+      sessionTitleHeader: string | null;
+      body: Record<string, unknown>;
+    }> = [];
+    const srv = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        const body = (await req.json()) as Record<string, unknown>;
+        calls.push({
+          path: url.pathname,
+          sessionIdHeader: req.headers.get("x-mypai-session-id"),
+          sessionTitleHeader: req.headers.get("x-mypai-session-title"),
+          body,
+        });
+        if (url.pathname === "/v1/approvals") {
+          return Response.json({ id: "AP-SESS-1", status: "approved" });
+        }
+        if (url.pathname === "/v1/asks") {
+          return Response.json({ id: "PL-SESS-1", status: "answered", answer: "Yes" });
+        }
+        return Response.json({ ok: true });
+      },
+    });
+    try {
+      await withEnv(
+        {
+          PRINCIPAL_GATEWAY_URL: `http://127.0.0.1:${srv.port}`,
+          PRINCIPAL_GATEWAY_TOKEN: "tok-123",
+          MYPAI_PRINCIPAL_ROUTING: "1",
+          MYPAI_PRINCIPAL_MODE: "headless",
+          MYPAI_RPC_FORM_BRIDGE: undefined,
+          MYPAI_SESSION_ID: undefined,
+          MYPAI_SESSION_TITLE: undefined,
+          OMP_EPHEMERAL: undefined,
+          OMP_PRINCIPAL_APPROVALS: undefined,
+        },
+        async () => {
+          const mock = createMockPi({ sessionName: "Repo Audit Session" });
+          const ctx = {
+            hasUI: false,
+            sessionManager: { getSessionId: () => "sid-m1-attr" },
+            resolveToolApproval: () => true,
+          };
+
+          await mock.fire(
+            "tool_approval_requested",
+            { approvalId: "ap-attr-1", toolName: "bash", answerable: true },
+            ctx,
+          );
+          await mock.fire(
+            "tool_call",
+            {
+              toolCallId: "tc-attr-1",
+              toolName: "ask",
+              input: { question: "Proceed?", options: ["Yes", "No"] },
+            },
+            ctx,
+          );
+          await mock.fire("principal_notify", { text: "Attribution check" }, ctx);
+          await Bun.sleep(40);
+
+          expect(calls.map((c) => c.path)).toEqual(["/v1/approvals", "/v1/asks", "/v1/notifications"]);
+          for (const call of calls) {
+            expect(call.sessionIdHeader).toBe("sid-m1-attr");
+            expect(call.sessionTitleHeader).toBe("Repo Audit Session");
+            expect(call.body.session_id).toBe("sid-m1-attr");
+            expect(call.body.session_title).toBe("Repo Audit Session");
+          }
+          expect((calls[0].body.metadata as Record<string, unknown>).session_id).toBe("sid-m1-attr");
+          expect((calls[0].body.metadata as Record<string, unknown>).session_title).toBe(
+            "Repo Audit Session",
+          );
+          expect((calls[1].body.metadata as Record<string, unknown>).session_id).toBe("sid-m1-attr");
+          expect((calls[1].body.metadata as Record<string, unknown>).session_title).toBe(
+            "Repo Audit Session",
+          );
+        },
+      );
+    } finally {
+      srv.stop(true);
+    }
+  });
+
+  test("interactive TTY tool_approval_requested escalates after idle timeout with interactive_escalate", async () => {
+    const calls: Array<{ path: string; body: Record<string, unknown> }> = [];
+    const srv = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        calls.push({ path: url.pathname, body: (await req.json()) as Record<string, unknown> });
+        return Response.json({ id: "AP-TTY-ESC", status: "approved" });
+      },
+    });
+    try {
+      await withEnv(
+        {
+          PRINCIPAL_GATEWAY_URL: `http://127.0.0.1:${srv.port}`,
+          PRINCIPAL_GATEWAY_TOKEN: "tok-123",
+          MYPAI_PRINCIPAL_ROUTING: "1",
+          MYPAI_PRINCIPAL_MODE: "interactive",
+          MYPAI_TERMINAL_IDLE_ESCALATE_SECONDS: "0.05",
+          OMP_EPHEMERAL: undefined,
+          OMP_PRINCIPAL_APPROVALS: undefined,
+        },
+        async () => {
+          const mock = createMockPi({ sessionName: "TTY Session" });
+          const resolved: Array<[string, string]> = [];
+          await mock.fire(
+            "tool_approval_requested",
+            {
+              approvalId: "ap-tty-esc-1",
+              toolName: "bash",
+              answerable: true,
+              prompt: { full: "git status" },
+            },
+            {
+              hasUI: true,
+              resolveToolApproval: (id: string, answer: string) => {
+                resolved.push([id, answer]);
+                return true;
+              },
+            },
+          );
+          await Bun.sleep(15);
+          expect(calls).toHaveLength(0);
+
+          await Bun.sleep(75);
+          expect(calls).toHaveLength(1);
+          expect(calls[0].path).toBe("/v1/approvals");
+          const meta = calls[0].body.metadata as Record<string, unknown>;
+          expect(meta.mode).toBe("interactive_escalate");
+          expect(meta.idle_escalate_seconds).toBe(0.05);
+          expect(resolved).toEqual([["ap-tty-esc-1", "once"]]);
+        },
+      );
+    } finally {
+      srv.stop(true);
+    }
+  });
+
+  test("interactive TTY tool_approval_resolved before idle timer cancels escalation with zero gateway requests", async () => {
+    let reqCount = 0;
+    const srv = Bun.serve({
+      port: 0,
+      fetch() {
+        reqCount += 1;
+        return Response.json({ id: "AP-NOOP", status: "approved" });
+      },
+    });
+    try {
+      await withEnv(
+        {
+          PRINCIPAL_GATEWAY_URL: `http://127.0.0.1:${srv.port}`,
+          PRINCIPAL_GATEWAY_TOKEN: "tok-123",
+          MYPAI_PRINCIPAL_ROUTING: "1",
+          MYPAI_PRINCIPAL_MODE: "interactive",
+          MYPAI_TERMINAL_IDLE_ESCALATE_SECONDS: "0.05",
+          OMP_EPHEMERAL: undefined,
+          OMP_PRINCIPAL_APPROVALS: undefined,
+        },
+        async () => {
+          const mock = createMockPi();
+          const resolved: Array<[string, string]> = [];
+          await mock.fire(
+            "tool_approval_requested",
+            { approvalId: "ap-tty-fast", toolName: "bash", answerable: true },
+            {
+              hasUI: true,
+              resolveToolApproval: (id: string, answer: string) => {
+                resolved.push([id, answer]);
+                return true;
+              },
+            },
+          );
+          await Bun.sleep(15);
+          await mock.fire("tool_approval_resolved", { approvalId: "ap-tty-fast" });
+          await Bun.sleep(80);
+
+          expect(reqCount).toBe(0);
+          expect(resolved).toEqual([]);
+        },
+      );
+    } finally {
+      srv.stop(true);
+    }
+  });
+
+  test("MYPAI_TERMINAL_IDLE_ESCALATE_SECONDS=0 disables interactive approval and ask escalation", async () => {
+    let reqCount = 0;
+    const srv = Bun.serve({
+      port: 0,
+      fetch() {
+        reqCount += 1;
+        return Response.json({ ok: true });
+      },
+    });
+    try {
+      await withEnv(
+        {
+          PRINCIPAL_GATEWAY_URL: `http://127.0.0.1:${srv.port}`,
+          PRINCIPAL_GATEWAY_TOKEN: "tok-123",
+          MYPAI_PRINCIPAL_ROUTING: "1",
+          MYPAI_PRINCIPAL_MODE: "interactive",
+          MYPAI_TERMINAL_IDLE_ESCALATE_SECONDS: "0",
+          OMP_EPHEMERAL: undefined,
+          OMP_PRINCIPAL_APPROVALS: undefined,
+        },
+        async () => {
+          const followUps: Array<{ content: string; options?: unknown }> = [];
+          const mock = createMockPi({
+            sendUserMessage: (content, options) => followUps.push({ content, options }),
+          });
+          const resolved: Array<[string, string]> = [];
+          const ctx = {
+            hasUI: true,
+            resolveToolApproval: (id: string, answer: string) => {
+              resolved.push([id, answer]);
+              return true;
+            },
+          };
+
+          await mock.fire(
+            "tool_approval_requested",
+            { approvalId: "ap-tty-disabled", toolName: "bash", answerable: true },
+            ctx,
+          );
+          await mock.fire(
+            "tool_call",
+            { toolCallId: "tc-tty-disabled", toolName: "ask", input: { question: "Q?", options: ["A", "B"] } },
+            ctx,
+          );
+          const resultOut = await mock.fire(
+            "tool_result",
+            { toolCallId: "tc-tty-disabled", toolName: "ask", details: { timedOut: true } },
+            ctx,
+          );
+          await Bun.sleep(60);
+
+          expect(resultOut).toBeUndefined();
+          expect(reqCount).toBe(0);
+          expect(resolved).toEqual([]);
+          expect(followUps).toEqual([]);
+        },
+      );
+    } finally {
+      srv.stop(true);
+    }
+  });
+
+  test("interactive TTY ask timeout escalates asynchronously via /v1/asks and sends followUp on resolution", async () => {
+    const calls: Array<{ path: string; body: Record<string, unknown> }> = [];
+    const srv = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        calls.push({ path: url.pathname, body: (await req.json()) as Record<string, unknown> });
+        await Bun.sleep(25);
+        return Response.json({ id: "PL-TTY-1", status: "answered", answer: "Staging" });
+      },
+    });
+    try {
+      await withEnv(
+        {
+          PRINCIPAL_GATEWAY_URL: `http://127.0.0.1:${srv.port}`,
+          PRINCIPAL_GATEWAY_TOKEN: "tok-123",
+          MYPAI_PRINCIPAL_ROUTING: "1",
+          MYPAI_PRINCIPAL_MODE: "interactive",
+          MYPAI_TERMINAL_IDLE_ESCALATE_SECONDS: "0.05",
+          OMP_EPHEMERAL: undefined,
+          OMP_PRINCIPAL_APPROVALS: undefined,
+        },
+        async () => {
+          const followUps: Array<{ content: string; options?: { deliverAs?: string } }> = [];
+          const mock = createMockPi({
+            sessionName: "Interactive Ask",
+            sendUserMessage: (content, options) => followUps.push({ content, options }),
+          });
+          const ttyCtx = { hasUI: true, sessionId: "sid-tty-ask" };
+
+          const callOut = await mock.fire(
+            "tool_call",
+            {
+              toolCallId: "tc-ask-esc-1",
+              toolName: "ask",
+              input: { question: "Deploy target?", options: ["Staging", "Production"] },
+            },
+            ttyCtx,
+          );
+          expect(callOut).toBeUndefined();
+          expect(calls).toHaveLength(0);
+
+          const resOut = (await mock.fire(
+            "tool_result",
+            {
+              toolCallId: "tc-ask-esc-1",
+              toolName: "ask",
+              details: { timedOut: true, reason: "ask.timeout" },
+            },
+            ttyCtx,
+          )) as {
+            content?: Array<{ type: string; text: string }>;
+            details?: Record<string, unknown>;
+          };
+
+          expect(resOut.details?.escalatedToGateway).toBe(true);
+          expect(resOut.details?.timedOut).toBe(true);
+          expect(resOut.content?.[0]?.text).toContain("omp-ask-escalate:tc-ask-esc-1");
+          expect(followUps).toHaveLength(0);
+
+          await Bun.sleep(70);
+          expect(calls).toHaveLength(1);
+          expect(calls[0].path).toBe("/v1/asks");
+          expect(calls[0].body.question).toBe("Deploy target?");
+          expect(calls[0].body.options).toEqual(["Staging", "Production"]);
+          expect(calls[0].body.idempotency_key).toBe("omp-ask-escalate:tc-ask-esc-1");
+          expect((calls[0].body.metadata as Record<string, unknown>).mode).toBe("interactive_escalate");
+          expect(followUps).toHaveLength(1);
+          expect(followUps[0].options).toEqual({ deliverAs: "followUp" });
+          expect(followUps[0].content).toContain("PL-TTY-1");
+          expect(followUps[0].content).toContain("Staging");
+        },
+      );
+    } finally {
+      srv.stop(true);
+    }
+  });
+
+  test("extractAskPayload parses omp HTML form legend, radio, and checkbox labels", () => {
+    const radio = extractAskPayload({
+      html: `<form><fieldset><legend>Target environment?</legend>
+        <label><input type="radio" name="env" value="s" /> Staging</label>
+        <label><input type="radio" name="env" value="p" /> Production</label>
+      </fieldset></form>`,
+    });
+    expect(radio).toEqual({
+      question: "Target environment?",
+      options: ["Staging", "Production"],
+      allowMultiple: false,
+      freeText: false,
+    });
+
+    const checkbox = extractAskPayload({
+      html: `<form><legend>Checks to run</legend>
+        <label><input type="checkbox" name="chk" value="lint"> Lint</label>
+        <label><input type="checkbox" name="chk" value="test"> Test</label>
+      </form>`,
+    });
+    expect(checkbox).toEqual({
+      question: "Checks to run",
+      options: ["Lint", "Test"],
+      allowMultiple: true,
+      freeText: false,
+    });
+
+    expect(extractAskPayload({ html: "<form></form>" })).toBeNull();
+  });
+
+  test("session_switch cancels pending approval timers and aborts in-flight escalations", async () => {
+    const abortedPaths: string[] = [];
+    const seenPaths: string[] = [];
+    const srv = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const url = new URL(req.url);
+        seenPaths.push(url.pathname);
+        return new Promise<Response>((resolve) => {
+          req.signal.addEventListener("abort", () => {
+            abortedPaths.push(url.pathname);
+            resolve(new Response("aborted", { status: 499 }));
+          });
+        });
+      },
+    });
+    try {
+      await withEnv(
+        {
+          PRINCIPAL_GATEWAY_URL: `http://127.0.0.1:${srv.port}`,
+          PRINCIPAL_GATEWAY_TOKEN: "tok-123",
+          MYPAI_PRINCIPAL_ROUTING: "1",
+          MYPAI_PRINCIPAL_MODE: undefined,
+          MYPAI_TERMINAL_IDLE_ESCALATE_SECONDS: "0.06",
+          OMP_EPHEMERAL: undefined,
+          OMP_PRINCIPAL_APPROVALS: undefined,
+        },
+        async () => {
+          const followUps: string[] = [];
+          const resolved: Array<[string, string]> = [];
+          const mock = createMockPi({
+            sendUserMessage: (content) => followUps.push(content),
+          });
+
+          // 1. Pending TTY approval timer should be cancelled before firing
+          await mock.fire(
+            "tool_approval_requested",
+            { approvalId: "ap-switch-timer", toolName: "bash", answerable: true },
+            {
+              hasUI: true,
+              resolveToolApproval: (id: string, answer: string) => {
+                resolved.push([id, answer]);
+                return true;
+              },
+            },
+          );
+          await mock.fire("session_switch", {});
+          await Bun.sleep(85);
+          expect(seenPaths).toEqual([]);
+
+          // 2. In-flight approval and in-flight ask escalation should both abort on session_switch
+          await mock.fire(
+            "tool_approval_requested",
+            { approvalId: "ap-switch-inflight", toolName: "bash", answerable: true },
+            {
+              hasUI: false,
+              resolveToolApproval: (id: string, answer: string) => {
+                resolved.push([id, answer]);
+                return true;
+              },
+            },
+          );
+          await mock.fire(
+            "tool_call",
+            {
+              toolCallId: "tc-switch-ask",
+              toolName: "ask",
+              input: { question: "Keep going?", options: ["Yes", "No"] },
+            },
+            { hasUI: true },
+          );
+          await mock.fire(
+            "tool_result",
+            { toolCallId: "tc-switch-ask", toolName: "ask", details: { timedOut: true } },
+            { hasUI: true },
+          );
+
+          await Bun.sleep(20);
+          expect(seenPaths.sort()).toEqual(["/v1/approvals", "/v1/asks"]);
+
+          await mock.fire("session_switch", {});
+          await Bun.sleep(40);
+
+          expect(abortedPaths.sort()).toEqual(["/v1/approvals", "/v1/asks"]);
+          expect(resolved).toEqual([]);
+          expect(followUps).toEqual([]);
         },
       );
     } finally {

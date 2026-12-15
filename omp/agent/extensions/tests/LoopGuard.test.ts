@@ -134,4 +134,36 @@ describe("LoopGuard extension integration", () => {
       expect(ctxOut2.messages[0].content[0].text).not.toContain("stale.ts");
     }
   });
+
+  test("session_switch and session_clear reset window, alerted, seq, lastAlert, pending, and queued", async () => {
+    for (const resetEvent of ["session_switch", "session_clear"] as const) {
+      const pi = createMockPi();
+      // Trigger an exact-repeat detection and leave it queued, plus an orphaned pending call
+      for (let i = 1; i <= 3; i++) {
+        await pi.fire("tool_call", { toolCallId: `pre-${i}`, toolName: "bash", input: { command: "pwd" } });
+        await pi.fire("tool_result", { toolCallId: `pre-${i}`, toolName: "bash", isError: false });
+      }
+      await pi.fire("tool_call", { toolCallId: "pending-stale", toolName: "read", input: { path: "old.ts" } });
+
+      await pi.fire(resetEvent, resetEvent === "session_switch" ? { reason: "new" } : {});
+
+      // Queued alert from the prior session must be cleared
+      expect(await pi.fire("context", { messages: [] })).toBeUndefined();
+
+      // Pending call must be cleared so reusing its toolCallId does not leak old input
+      await pi.fire("tool_result", { toolCallId: "pending-stale", toolName: "read", isError: false });
+
+      // Same episode key (bash pwd x3) must fire again immediately without cooldown/alerted carryover
+      for (let i = 1; i <= 3; i++) {
+        await pi.fire("tool_call", { toolCallId: `post-${i}`, toolName: "bash", input: { command: "pwd" } });
+        await pi.fire("tool_result", { toolCallId: `post-${i}`, toolName: "bash", isError: false });
+      }
+      const ctxOut = (await pi.fire("context", { messages: [] })) as {
+        messages: Array<{ role: string; content: Array<{ text: string }> }>;
+      };
+      expect(ctxOut.messages).toHaveLength(1);
+      expect(ctxOut.messages[0].content[0].text).toContain("[LOOP DETECTED]");
+      expect(ctxOut.messages[0].content[0].text).toContain("pwd");
+    }
+  });
 });

@@ -367,6 +367,8 @@ def resolve_bridge_extension(
     for hooks, not for a hard dependency on an installed extension.
     """
     env = os.environ if environ is None else environ
+    if (env.get("OMP_BRIDGE_DISABLE") or "").strip().lower() in TRUTHY_VALUES:
+        return None
     if (env.get(BRIDGE_REQUEST_ENV) or "").strip().lower() not in TRUTHY_VALUES:
         return None
     raw = (env.get(BRIDGE_PATH_ENV) or DEFAULT_BRIDGE_EXTENSION).strip()

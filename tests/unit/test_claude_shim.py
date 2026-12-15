@@ -571,6 +571,18 @@ def test_bridge_gate_units(tmp_path: Path) -> None:
         {"LIFEOS_BRIDGE": "TRUE", "LIFEOS_BRIDGE_EXTENSION": str(ext)}
     ) == str(ext)
 
+    # OMP_BRIDGE_DISABLE=1 hard-blocks bridge loading even if LIFEOS_BRIDGE=1 is set (hook recursion guard).
+    assert (
+        shim.resolve_bridge_extension(
+            {
+                "LIFEOS_BRIDGE": "1",
+                "OMP_BRIDGE_DISABLE": "1",
+                "LIFEOS_BRIDGE_EXTENSION": str(ext),
+            }
+        )
+        is None
+    )
+
     # A missing bridge degrades to isolated, never to a failed inference call.
     missing = tmp_path / "absent.ts"
     assert (

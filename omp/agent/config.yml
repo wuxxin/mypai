@@ -99,6 +99,7 @@ stt:
   baseUrl: http://localhost:21080/v1
 compaction:
   thresholdPercent: 85
+  idleEnabled: true   # explicit adoption of omp >=19.5.0 idle compaction
   handoffSaveToDisk: true
   methodOrder:
     - snapcompact
@@ -138,6 +139,7 @@ mnemopi:
   # Local OpenAI-compatible embedding service (no local ONNX daemon spawned)
   embeddingApiUrl: http://127.0.0.1:21080/v1
   embeddingModel: qwen3-embedding
+  denseMinCosine: 0.5   # matches omp >=19.5.1 Qwen3/Harrier default for qwen3-embedding
 
   # Qwen3-Embedding is instruction-tuned: recall queries embed with an instruct prefix,
   # stored memories stay unchanged (omp >=18.20.3). Keep inputType off — llama.cpp's
@@ -160,9 +162,6 @@ extensions:
   - ~/.omp/agent/plugins/diagram-design-plugin
   - ~/.omp/agent/plugins/modern-web-guidance-plugin
 
-bash:
-  autoBackground:
-    enabled: true
 bashInterceptor:
   enabled: true
   patterns:
@@ -219,7 +218,7 @@ toolInterceptor:
     - tools: ["eval"]
       suggestedTool: write
       pattern: '(?:^|[^\w.])write\s*\(|\.\s*write_(?:text|bytes)\s*\(|(?:^|[^\w.])(?:io\.)?open\s*\([^()\n]*,\s*(?:mode\s*=\s*)?(?:["''][waxWAX][^"'']*["'']|["''][^"'']*\+[^"'']*["''])|\bBun\.write\s*\(|\b(?:writeFile|appendFile)(?:Sync)?\s*\('
-      question: "Is this code writing or modifying text files in the project or workspace that should be written with the write or edit tool (rather than writing to an internal URL such as out://, local://, or agent://, generating binary/plot/image data, or creating an isolated temporary test fixture)?"
+      question: "Is this code writing or modifying text files in the project or workspace that should be written with the write or edit tool (rather than writing to an internal URL such as local:// or agent://, generating binary/plot/image data, or creating an isolated temporary test fixture)?"
       message: "Use the `write` or `edit` tool instead of writing or modifying workspace text files in `eval`."
 shellMinimizer:
   sourceOutlineLevel: aggressive
@@ -275,6 +274,8 @@ tui:
 input:
   confirmExit: double      # require double Ctrl+D on empty editor before quitting (omp >=19.4.2)
   confirmInterrupt: true   # ask before Esc aborts a running main-agent turn (omp >=19.4.3)
+ask:
+  timeout: 90              # unanswered TTY ask prompts time out after 90s so PrincipalIoExtension.ts can escalate to Principal Gateway (0 disables)
 lsp:
   projectConfig: false     # ignore repo-supplied LSP definitions; use ~/.omp/agent/lsp.json only (omp >=19.4.3)
   localBinaries: false     # resolve LSP servers from PATH only; ignore repo-local .venv/node_modules bins (omp >=19.4.3)
@@ -287,8 +288,6 @@ power:
 eval:
   tools:
     enabled: true   # @tool/tool(fn) eval-defined tools; default flipped off upstream in 19.2.0 (omp_rpc bridge uses them)
-  autoBackground:
-    enabled: true
 security:
   enabled: true
 plan:

@@ -10,6 +10,7 @@ tools:
   - security_scan
   - yield
   - eval
+mcp: []
 model: "@slow"
 thinking_effort: "high"
 ---

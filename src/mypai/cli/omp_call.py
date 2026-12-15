@@ -277,6 +277,7 @@ _OMP_VALUE_FLAGS = frozenset(
         "--timeout",
         "-o",
         "--output",
+        "--output-schema",
     }
 )
 

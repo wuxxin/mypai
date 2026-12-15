@@ -49,6 +49,7 @@ async:
 # Compact earlier (70% vs. 85% in base) to preserve headroom and speed on local KV-cache windows.
 compaction:
   thresholdPercent: 70
+  idleEnabled: true
 
 # Activate post-turn WATCHDOG advisor (~/.omp/agent/WATCHDOG.md + ~/.omp/agent/WATCHDOG.yml)
 # using local modelRoles.advisor to enforce retired LifeOS StopGates with zero cloud calls.

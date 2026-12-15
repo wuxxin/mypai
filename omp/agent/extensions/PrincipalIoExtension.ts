@@ -1,12 +1,16 @@
 /**
  * PrincipalIoExtension.ts — Unified principal I/O routing extension for omp / lifeos.
  *
- * Split cleanly out of OmpHooksBridge.ts (Phase 5 M3):
+ * Split cleanly out of OmpHooksBridge.ts (Phase 5 M3) and extended in Phase 7 M1:
  * - Disabled entirely when MYPAI_PRINCIPAL_ROUTING=0 or OMP_EPHEMERAL=1.
- * - Interactive TTY sessions: routes notifications ONLY to :22085 (leaves native TUI
- *   approvals and `ask` dialogs completely untouched).
+ * - First-class session attribution: forwards `session_id` + `session_title` (via
+ *   `pi.getSessionName()` / `sessionManager`) on all gateway requests.
+ * - Interactive TTY sessions: keeps native TUI approvals and `ask` dialogs responsive,
+ *   with configurable terminal inactivity escalation (`MYPAI_TERMINAL_IDLE_ESCALATE_SECONDS`,
+ *   default 90 s, 0 disables) -> escalates unanswered approvals/asks to Principal Gateway
+ *   and programmatically resolves the dialog (`first answer wins`).
  * - Non-interactive / RPC / background sessions: routes notifications, tool approvals,
- *   AND `ask` tool prompts through :22085 (supporting Track 2 presence resolution,
+ *   AND `ask` tool prompts directly through :22085 (supporting Track 2 presence resolution,
  *   delegated peer-controller review, and PARKED async follow_up suspension).
  */
 
@@ -16,10 +20,21 @@ import {
   postPrincipalNotify,
   requestPrincipalApproval,
   requestPrincipalAsk,
+  terminalIdleEscalateSeconds,
 } from "./lib/principal-client.ts";
 
 interface ExtensionAPI {
   on(event: string, handler: (event: unknown, ctx?: unknown) => unknown): void;
+  getSessionName?: () => string | undefined;
+  sendUserMessage?: (
+    content: string,
+    options?: { deliverAs?: "steer" | "followUp" },
+  ) => void;
+}
+
+interface PendingApprovalEntry {
+  timer?: ReturnType<typeof setTimeout>;
+  ac?: AbortController;
 }
 
 function resolveSessionId(ctx: unknown): string | undefined {
@@ -34,7 +49,64 @@ function resolveSessionId(ctx: unknown): string | undefined {
   return undefined;
 }
 
-function extractAskPayload(input: Record<string, unknown>): {
+function resolveSessionTitle(pi: ExtensionAPI, ctx: unknown): string | undefined {
+  if (typeof pi.getSessionName === "function") {
+    const name = pi.getSessionName();
+    if (typeof name === "string" && name.trim()) return name.trim();
+  }
+  if (ctx && typeof ctx === "object") {
+    const rec = ctx as Record<string, unknown>;
+    const sm = rec.sessionManager as { getSessionName?: () => string | undefined } | undefined;
+    if (typeof sm?.getSessionName === "function") {
+      const name = sm.getSessionName();
+      if (typeof name === "string" && name.trim()) return name.trim();
+    }
+  }
+  return undefined;
+}
+
+function stripHtmlTags(raw: string): string {
+  return raw.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+}
+
+function extractAskPayloadFromHtml(html: string): {
+  question: string;
+  options: string[];
+  allowMultiple: boolean;
+  freeText: boolean;
+} | null {
+  const legendMatch = html.match(/<legend[^>]*>([\s\S]*?)<\/legend>/i);
+  const labelHeading = html.match(/<(?:h[1-6]|p|label)[^>]*>([\s\S]*?)<\/(?:h[1-6]|p|label)>/i);
+  const question = stripHtmlTags(legendMatch?.[1] ?? labelHeading?.[1] ?? "");
+  if (!question) return null;
+
+  const options: string[] = [];
+  let allowMultiple = false;
+  const inputLabelRe = /<label[^>]*>([\s\S]*?)<\/label>/gi;
+  for (const m of html.matchAll(inputLabelRe)) {
+    const inner = m[1] ?? "";
+    if (/type\s*=\s*["']?checkbox/i.test(inner)) allowMultiple = true;
+    if (/type\s*=\s*["']?(?:radio|checkbox)/i.test(inner)) {
+      const text = stripHtmlTags(inner);
+      if (text) options.push(text);
+    }
+  }
+  if (options.length === 0) {
+    const optRe = /<option[^>]*>([\s\S]*?)<\/option>/gi;
+    for (const m of html.matchAll(optRe)) {
+      const text = stripHtmlTags(m[1] ?? "");
+      if (text) options.push(text);
+    }
+  }
+  return {
+    question,
+    options,
+    allowMultiple,
+    freeText: options.length < 2,
+  };
+}
+
+export function extractAskPayload(input: Record<string, unknown>): {
   question: string;
   options: string[];
   allowMultiple: boolean;
@@ -64,25 +136,55 @@ function extractAskPayload(input: Record<string, unknown>): {
     };
   }
   const directQ = typeof input.question === "string" ? input.question.trim() : "";
-  if (!directQ) return null;
-  const rawOpts = Array.isArray(input.options) ? input.options : [];
-  const options = rawOpts.map((o) => String(o).trim()).filter(Boolean);
-  return {
-    question: directQ,
-    options,
-    allowMultiple: Boolean(input.multi ?? input.allow_multiple ?? input.allowMultiple),
-    freeText: options.length < 2,
-  };
+  if (directQ) {
+    const rawOpts = Array.isArray(input.options) ? input.options : [];
+    const options = rawOpts.map((o) => String(o).trim()).filter(Boolean);
+    return {
+      question: directQ,
+      options,
+      allowMultiple: Boolean(input.multi ?? input.allow_multiple ?? input.allowMultiple),
+      freeText: options.length < 2,
+    };
+  }
+  if (typeof input.html === "string" && input.html.trim()) {
+    return extractAskPayloadFromHtml(input.html);
+  }
+  return null;
 }
 
 export default function (pi: ExtensionAPI): void {
-  const pendingApprovals = new Map<string, AbortController>();
+  const pendingApprovals = new Map<string, PendingApprovalEntry>();
+  const pendingAskEscalations = new Map<string, AbortController>();
+  const interactiveAskInputs = new Map<string, Record<string, unknown>>();
 
-  // Non-interactive / RPC / background tool approval routing to :22085.
-  // Interactive TTY sessions keep approvals strictly in the native TUI.
+  function cancelPendingApproval(approvalId: string): void {
+    const entry = pendingApprovals.get(approvalId);
+    if (!entry) return;
+    pendingApprovals.delete(approvalId);
+    if (entry.timer !== undefined) clearTimeout(entry.timer);
+    if (entry.ac && !entry.ac.signal.aborted) entry.ac.abort();
+  }
+
+  function clearAllPending(): void {
+    for (const id of [...pendingApprovals.keys()]) {
+      cancelPendingApproval(id);
+    }
+    for (const ac of pendingAskEscalations.values()) {
+      if (!ac.signal.aborted) ac.abort();
+    }
+    pendingAskEscalations.clear();
+    interactiveAskInputs.clear();
+  }
+
+  // Tool approval routing to :22085:
+  // - Headless / RPC / background: routes immediately.
+  // - Interactive TTY: waits `MYPAI_TERMINAL_IDLE_ESCALATE_SECONDS` (default 90s; 0 disables)
+  //   before escalating to Principal Gateway and resolving the TUI dialog (`first answer wins`).
   pi.on("tool_approval_requested", async (event: unknown, ctx?: unknown) => {
     if (!isPrincipalRoutingEnabled()) return;
-    if (isInteractiveSession(ctx)) return;
+    const interactive = isInteractiveSession(ctx);
+    const idleSeconds = interactive ? terminalIdleEscalateSeconds() : 0;
+    if (interactive && idleSeconds <= 0) return;
 
     const e = event as Record<string, unknown> | undefined;
     const toolName = typeof e?.toolName === "string" ? e.toolName : "tool";
@@ -98,12 +200,16 @@ export default function (pi: ExtensionAPI): void {
 
     if (!approvalId || !answerable || !resolveFn) return;
 
-    const ac = new AbortController();
-    pendingApprovals.set(approvalId, ac);
+    const entry: PendingApprovalEntry = {};
+    pendingApprovals.set(approvalId, entry);
+
     const extSignal = e?.signal instanceof AbortSignal ? e.signal : undefined;
     if (extSignal) {
-      if (extSignal.aborted) ac.abort();
-      else extSignal.addEventListener("abort", () => ac.abort(), { once: true });
+      if (extSignal.aborted) {
+        cancelPendingApproval(approvalId);
+        return;
+      }
+      extSignal.addEventListener("abort", () => cancelPendingApproval(approvalId), { once: true });
     }
 
     const promptObj = e?.prompt as Record<string, unknown> | undefined;
@@ -113,72 +219,115 @@ export default function (pi: ExtensionAPI): void {
       `Approve tool call: ${toolName}`;
 
     const risk = e?.risk === "high" ? "high" : "normal";
+    const sessionId = resolveSessionId(ctx);
+    const sessionTitle = resolveSessionTitle(pi, ctx);
 
-    void requestPrincipalApproval({
-      title: `omp tool approval: ${toolName}`,
-      summary: summary.slice(0, 1200),
-      risk,
-      idempotencyKey: `omp-approval:${approvalId}`,
-      metadata: {
-        tool: toolName,
-        approval_id: approvalId,
-        session_id: resolveSessionId(ctx),
-        mode: "headless",
-      },
-      signal: ac.signal,
-    }).then((res) => {
-      pendingApprovals.delete(approvalId);
-      if (ac.signal.aborted) return;
-      resolveFn(approvalId, res?.status === "approved" ? "once" : "deny");
-    });
+    const dispatchApproval = () => {
+      if (pendingApprovals.get(approvalId) !== entry) return;
+      const ac = new AbortController();
+      entry.ac = ac;
+      entry.timer = undefined;
+      if (extSignal?.aborted) {
+        cancelPendingApproval(approvalId);
+        return;
+      }
+
+      void requestPrincipalApproval({
+        title: interactive
+          ? `omp terminal approval (idle ${idleSeconds}s): ${toolName}`
+          : `omp tool approval: ${toolName}`,
+        summary: summary.slice(0, 1200),
+        risk,
+        idempotencyKey: `omp-approval:${approvalId}`,
+        sessionId,
+        sessionTitle,
+        metadata: {
+          tool: toolName,
+          approval_id: approvalId,
+          session_id: sessionId,
+          session_title: sessionTitle,
+          mode: interactive ? "interactive_escalate" : "headless",
+          ...(interactive ? { idle_escalate_seconds: idleSeconds } : {}),
+        },
+        signal: ac.signal,
+      }).then((res) => {
+        if (pendingApprovals.get(approvalId) === entry) {
+          pendingApprovals.delete(approvalId);
+        }
+        if (ac.signal.aborted || extSignal?.aborted) return;
+        resolveFn(approvalId, res?.status === "approved" ? "once" : "deny");
+      });
+    };
+
+    if (interactive) {
+      entry.timer = setTimeout(dispatchApproval, Math.round(idleSeconds * 1000));
+    } else {
+      dispatchApproval();
+    }
   });
 
   pi.on("tool_approval_resolved", async (event: unknown) => {
     const e = event as Record<string, unknown> | undefined;
     const approvalId = typeof e?.approvalId === "string" ? e.approvalId : undefined;
     if (!approvalId) return;
-    const ac = pendingApprovals.get(approvalId);
-    if (ac) {
-      pendingApprovals.delete(approvalId);
-      ac.abort();
-    }
+    cancelPendingApproval(approvalId);
+  });
+
+  pi.on("session_switch", async () => {
+    clearAllPending();
   });
 
   pi.on("session_shutdown", async () => {
-    for (const ac of pendingApprovals.values()) {
-      ac.abort();
-    }
-    pendingApprovals.clear();
+    clearAllPending();
   });
 
-  // Non-interactive / RPC / background `ask` tool interception -> :22085/v1/asks.
-  // Interactive TTY sessions keep native TUI `ask` untouched.
-  // Gateway rpc-ui sessions set MYPAI_RPC_FORM_BRIDGE=1 so built-in AskTool emits
-  // native extension_ui_request (method="form") frames to form_bridge.py instead.
+  // `ask` tool handling:
+  // - Interactive TTY: records input by toolCallId (leaves native TUI `ask` untouched);
+  //   if `ask` times out unanswered (`ask.timeout`), `tool_result` escalates asynchronously.
+  // - Non-interactive / RPC / background: intercepts `ask` -> :22085/v1/asks
+  //   (unless MYPAI_RPC_FORM_BRIDGE=1, where AskTool emits native form frames to form_bridge.py).
   pi.on("tool_call", async (event: unknown, ctx?: unknown) => {
     if (!isPrincipalRoutingEnabled()) return;
-    if (isInteractiveSession(ctx)) return;
-    if (process.env.MYPAI_RPC_FORM_BRIDGE === "1") return;
 
     const e = event as Record<string, unknown> | undefined;
     const rawName = typeof e?.toolName === "string" ? e.toolName : typeof e?.name === "string" ? e.name : "";
     if (rawName !== "ask" && rawName !== "AskUserQuestion") return;
 
     const rawInput = (e?.input ?? e?.arguments ?? {}) as Record<string, unknown>;
+    const callId = typeof e?.toolCallId === "string" ? e.toolCallId : String(Date.now());
+
+    if (isInteractiveSession(ctx)) {
+      if (terminalIdleEscalateSeconds() > 0) {
+        interactiveAskInputs.set(callId, rawInput);
+        if (interactiveAskInputs.size > 64) {
+          const oldest = interactiveAskInputs.keys().next().value;
+          if (oldest !== undefined) interactiveAskInputs.delete(oldest);
+        }
+      }
+      return;
+    }
+
+    if (process.env.MYPAI_RPC_FORM_BRIDGE === "1") return;
+
     const extracted = extractAskPayload(rawInput);
     if (!extracted) return;
 
-    const callId = typeof e?.toolCallId === "string" ? e.toolCallId : String(Date.now());
+    const sessionId = resolveSessionId(ctx);
+    const sessionTitle = resolveSessionTitle(pi, ctx);
+
     const res = await requestPrincipalAsk({
       question: extracted.question,
       options: extracted.options,
       allowMultiple: extracted.allowMultiple,
       freeText: extracted.freeText,
       idempotencyKey: `omp-ask:${callId}`,
+      sessionId,
+      sessionTitle,
       metadata: {
         tool: rawName,
         tool_call_id: callId,
-        session_id: resolveSessionId(ctx),
+        session_id: sessionId,
+        session_title: sessionTitle,
         mode: "headless",
       },
     });
@@ -218,8 +367,84 @@ export default function (pi: ExtensionAPI): void {
     };
   });
 
+  // Interactive TTY `ask` inactivity escalation:
+  // When `ask.timeout` expires unanswered in TUI, escalate to Principal Gateway in the background
+  // (never blocking `tool_result`'s 30s handler deadline) and deliver the reply via followUp.
+  pi.on("tool_result", async (event: unknown, ctx?: unknown) => {
+    if (!isPrincipalRoutingEnabled()) return;
+    if (!isInteractiveSession(ctx)) return;
+    const idleSeconds = terminalIdleEscalateSeconds();
+    if (idleSeconds <= 0) return;
+
+    const e = event as Record<string, unknown> | undefined;
+    const rawName = typeof e?.toolName === "string" ? e.toolName : "";
+    if (rawName !== "ask" && rawName !== "AskUserQuestion") return;
+
+    const callId = typeof e?.toolCallId === "string" ? e.toolCallId : undefined;
+    const savedInput = callId ? interactiveAskInputs.get(callId) : undefined;
+    if (callId) interactiveAskInputs.delete(callId);
+
+    const details = e?.details as Record<string, unknown> | undefined;
+    if (details?.timedOut !== true) return;
+
+    const rawInput = (savedInput ?? e?.input ?? {}) as Record<string, unknown>;
+    const extracted = extractAskPayload(rawInput);
+    if (!extracted) return;
+
+    const escalationId = callId ?? String(Date.now());
+    const sessionId = resolveSessionId(ctx);
+    const sessionTitle = resolveSessionTitle(pi, ctx);
+    const ac = new AbortController();
+    pendingAskEscalations.set(escalationId, ac);
+
+    void requestPrincipalAsk({
+      question: extracted.question,
+      options: extracted.options,
+      allowMultiple: extracted.allowMultiple,
+      freeText: extracted.freeText,
+      idempotencyKey: `omp-ask-escalate:${escalationId}`,
+      sessionId,
+      sessionTitle,
+      metadata: {
+        tool: rawName,
+        tool_call_id: escalationId,
+        session_id: sessionId,
+        session_title: sessionTitle,
+        mode: "interactive_escalate",
+        idle_escalate_seconds: idleSeconds,
+      },
+      signal: ac.signal,
+    }).then((res) => {
+      pendingAskEscalations.delete(escalationId);
+      if (ac.signal.aborted || !res) return;
+      const answer =
+        res.answer ||
+        (Array.isArray(res.selected_options) && res.selected_options.length > 0
+          ? res.selected_options.join(", ")
+          : null);
+      if (res.status === "answered" && answer && typeof pi.sendUserMessage === "function") {
+        pi.sendUserMessage(
+          `Principal answered escalated ask (${res.id ?? escalationId}): ${answer}`,
+          { deliverAs: "followUp" },
+        );
+      }
+    });
+
+    return {
+      content: [
+        {
+          type: "text",
+          text:
+            `Terminal ask timed out unanswered and was escalated to Principal Gateway ` +
+            `(idempotency=omp-ask-escalate:${escalationId}). Wait for the principal's follow-up answer.`,
+        },
+      ],
+      details: { ...(details ?? {}), escalatedToGateway: true },
+    };
+  });
+
   // Notifications: enabled for BOTH interactive TTY (when opted in via event/env) and headless sessions.
-  pi.on("principal_notify", async (event: unknown) => {
+  pi.on("principal_notify", async (event: unknown, ctx?: unknown) => {
     if (!isPrincipalRoutingEnabled()) return;
     const e = event as Record<string, unknown> | undefined;
     const text = typeof e?.text === "string" ? e.text.trim() : "";
@@ -230,6 +455,8 @@ export default function (pi: ExtensionAPI): void {
       mode: e?.mode === "text" || e?.mode === "markdown" || e?.mode === "structured" ? e.mode : undefined,
       priority: e?.priority === "high" ? "high" : "normal",
       idempotencyKey: typeof e?.idempotencyKey === "string" ? e.idempotencyKey : undefined,
+      sessionId: resolveSessionId(ctx),
+      sessionTitle: resolveSessionTitle(pi, ctx),
     });
   });
 
@@ -242,11 +469,14 @@ export default function (pi: ExtensionAPI): void {
       (typeof e?.reason === "string" && e.reason.trim()) ||
       "Session finished.";
     const interactive = isInteractiveSession(ctx);
+    const sessionId = resolveSessionId(ctx);
     await postPrincipalNotify({
       title: interactive ? "Interactive session finished" : "Background session finished",
       text: summary.slice(0, 600),
       mode: "structured",
-      idempotencyKey: `omp-stop:${resolveSessionId(ctx) ?? "anon"}:${Date.now()}`,
+      idempotencyKey: `omp-stop:${sessionId ?? "anon"}:${Date.now()}`,
+      sessionId,
+      sessionTitle: resolveSessionTitle(pi, ctx),
     });
   });
 }

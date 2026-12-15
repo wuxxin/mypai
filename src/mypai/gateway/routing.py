@@ -507,6 +507,17 @@ class PrincipalRoutingEngine:
             cmd.extend(["--append-prompt-file", str(ctrl.preamble_file)])
         if ctrl.cwd:
             cmd.extend(["--cwd", str(ctrl.cwd)])
+        if ctrl.output_schema is not None:
+            if isinstance(ctrl.output_schema, dict):
+                cmd.extend(
+                    ["--output-schema", json.dumps(ctrl.output_schema, separators=(",", ":"))]
+                )
+            elif isinstance(ctrl.output_schema, str) and ctrl.output_schema.strip():
+                raw_schema = ctrl.output_schema.strip()
+                if raw_schema.startswith("{"):
+                    cmd.extend(["--output-schema", raw_schema])
+                else:
+                    cmd.extend(["--output-schema", str(Path(raw_schema).expanduser())])
         cmd.extend(ctrl.extra_args)
         cmd.extend(["-p", prompt])
 
@@ -625,6 +636,8 @@ class PrincipalRoutingEngine:
         payload: dict[str, Any] | None = None,
         caller_type: str | None = None,
         llm: str | None = None,
+        session_id: str | None = None,
+        session_title: str | None = None,
     ) -> None:
         if self._db is None or not hasattr(self._db, "insert_gateway_event"):
             return
@@ -637,6 +650,8 @@ class PrincipalRoutingEngine:
                 payload=payload or {},
                 caller_type=caller_type,
                 llm=llm,
+                session_id=session_id,
+                session_title=session_title,
                 ttl_seconds=self._cfg.gateway_event_ttl_seconds,
             )
         except Exception:
@@ -657,6 +672,8 @@ class PrincipalRoutingEngine:
         ui_surface: dict[str, Any] | None = None,
         caller_type: str | None = None,
         llm: str | None = None,
+        session_id: str | None = None,
+        session_title: str | None = None,
         icon: str = "",
         description: str = "",
         fields: dict[str, str] | None = None,
@@ -678,6 +695,8 @@ class PrincipalRoutingEngine:
                 body=rendered_text,
                 priority=priority,
                 payload={"mode": mode, "attachments": attachments or [], **surface_meta},
+                session_id=session_id,
+                session_title=session_title,
             )
             await self._log_event(
                 "notify_deferred",
@@ -687,6 +706,8 @@ class PrincipalRoutingEngine:
                 payload={"deferred_id": deferred_id, "priority": priority, **surface_meta},
                 caller_type=caller_type,
                 llm=llm,
+                session_id=session_id,
+                session_title=session_title,
             )
             return {
                 "ok": True,
@@ -734,6 +755,8 @@ class PrincipalRoutingEngine:
                     },
                     caller_type=caller_type,
                     llm=llm,
+                    session_id=session_id,
+                    session_title=session_title,
                 )
                 return {
                     "ok": True,
@@ -760,6 +783,8 @@ class PrincipalRoutingEngine:
                             "fallback_from": "desktop_offline",
                             **surface_meta,
                         },
+                        session_id=session_id,
+                        session_title=session_title,
                     )
                     return {
                         "ok": True,
@@ -807,6 +832,10 @@ class PrincipalRoutingEngine:
         action_hash: str | None = None,
         idempotency_key: str | None = None,
         metadata: dict[str, Any] | None = None,
+        caller_type: str | None = None,
+        llm: str | None = None,
+        session_id: str | None = None,
+        session_title: str | None = None,
     ) -> dict[str, Any]:
         """Route an approval request through HIGH-RISK guard, optional controller delegation, and presence."""
         effective_risk: Literal["normal", "high"] = risk
@@ -844,6 +873,8 @@ class PrincipalRoutingEngine:
                         routing_target=f"controller:{approver_name}",
                         delegated_to=approver_name,
                         delegation_verdict=verdict.to_dict(),
+                        session_id=session_id,
+                        session_title=session_title,
                     )
                     resolved = await self._approvals.resolve_approval(
                         approval["id"],
@@ -861,6 +892,10 @@ class PrincipalRoutingEngine:
                             f"{title}: {verdict.reason[:200]}"
                         ),
                         payload={"approval_id": final["id"], "verdict": verdict.to_dict()},
+                        caller_type=caller_type,
+                        llm=llm,
+                        session_id=session_id,
+                        session_title=session_title,
                     )
                     return final
 
@@ -880,6 +915,8 @@ class PrincipalRoutingEngine:
                         routing_target=f"controller:{approver_name}",
                         delegated_to=approver_name,
                         delegation_verdict=verdict.to_dict(),
+                        session_id=session_id,
+                        session_title=session_title,
                     )
                     resolved = await self._approvals.resolve_approval(
                         approval["id"],
@@ -897,6 +934,8 @@ class PrincipalRoutingEngine:
                         source=f"controller:{approver_name}",
                         mode="markdown",
                         text_mode="styled",
+                        session_id=session_id,
+                        session_title=session_title,
                     )
                     await self._log_event(
                         "approval_delegated",
@@ -907,6 +946,10 @@ class PrincipalRoutingEngine:
                             f"{title}: {verdict.reason[:200]}"
                         ),
                         payload={"approval_id": final["id"], "verdict": verdict.to_dict()},
+                        caller_type=caller_type,
+                        llm=llm,
+                        session_id=session_id,
+                        session_title=session_title,
                     )
                     return final
 
@@ -932,6 +975,8 @@ class PrincipalRoutingEngine:
                 routing_target="parked",
                 delegated_to=delegated_to,
                 delegation_verdict=verdict.to_dict() if verdict else None,
+                session_id=session_id,
+                session_title=session_title,
             )
             await self._log_event(
                 "approval_parked",
@@ -939,6 +984,10 @@ class PrincipalRoutingEngine:
                 channel="parked",
                 summary=f"[approval:{approval['id']} PARKED] {title} (TTL paused)",
                 payload={"approval_id": approval["id"], "risk": effective_risk},
+                caller_type=caller_type,
+                llm=llm,
+                session_id=session_id,
+                session_title=session_title,
             )
             return approval
 
@@ -959,6 +1008,8 @@ class PrincipalRoutingEngine:
             routing_target=target,
             delegated_to=delegated_to,
             delegation_verdict=verdict.to_dict() if verdict else None,
+            session_id=session_id,
+            session_title=session_title,
         )
 
         if target in ("desktop", "cc_both"):
@@ -1023,6 +1074,8 @@ class PrincipalRoutingEngine:
         ui_surface: dict[str, Any] | None = None,
         caller_type: str | None = None,
         llm: str | None = None,
+        session_id: str | None = None,
+        session_title: str | None = None,
         icon: str = "",
         description: str = "",
         fields: dict[str, str] | None = None,
@@ -1069,13 +1122,13 @@ class PrincipalRoutingEngine:
                             id, kind, source, question, options, allow_multiple, default_option,
                             status, selected_options, answer, resolved_by, channel,
                             idempotency_key, metadata, ui_surface, delegated_to, delegation_verdict,
-                            routing_target, expires_at, resolved_at
+                            routing_target, session_id, session_title, expires_at, resolved_at
                         )
                         VALUES (
                             $1, 'ask', $2, $3, $4::jsonb, $5, $6,
                             'answered', $7::jsonb, $8, $9, $10,
                             $11, $12::jsonb, $13::jsonb, $14, $15::jsonb,
-                            $16, now(), now()
+                            $16, $17, $18, now(), now()
                         )
                         ON CONFLICT (idempotency_key) DO NOTHING
                         """,
@@ -1095,6 +1148,8 @@ class PrincipalRoutingEngine:
                         approver_name,
                         verdict.to_public_dict(),
                         f"controller:{approver_name}",
+                        session_id,
+                        session_title,
                     )
                 await self._log_event(
                     "ask_delegated",
@@ -1107,6 +1162,8 @@ class PrincipalRoutingEngine:
                     payload={"ask_id": ask_id, "verdict": verdict.to_dict()},
                     caller_type=caller_type,
                     llm=llm,
+                    session_id=session_id,
+                    session_title=session_title,
                 )
                 return {
                     "id": ask_id,
@@ -1133,13 +1190,13 @@ class PrincipalRoutingEngine:
                         id, kind, source, question, options, allow_multiple, default_option,
                         status, channel, idempotency_key, metadata, ui_surface,
                         ttl_remaining_seconds, parked_at, delegated_to, delegation_verdict,
-                        routing_target, expires_at
+                        routing_target, session_id, session_title, expires_at
                     )
                     VALUES (
                         $1, 'ask', $2, $3, $4::jsonb, $5, $6,
                         'parked', 'parked', $7, $8::jsonb, $9::jsonb,
                         $10, now(), $11, $12::jsonb,
-                        'parked', NULL
+                        'parked', $13, $14, NULL
                     )
                     RETURNING *
                     """,
@@ -1155,6 +1212,8 @@ class PrincipalRoutingEngine:
                     float(ttl),
                     delegated_to,
                     verdict.to_dict() if verdict else None,
+                    session_id,
+                    session_title,
                 )
                 item = _row_to_dict(row)
             else:
@@ -1167,6 +1226,8 @@ class PrincipalRoutingEngine:
                     "status": "parked",
                     "ttl_remaining_seconds": float(ttl),
                     "routing_target": "parked",
+                    "session_id": session_id,
+                    "session_title": session_title,
                 }
             item["async_follow_up"] = True
             await self._log_event(
@@ -1177,6 +1238,8 @@ class PrincipalRoutingEngine:
                 payload={"ask_id": ask_id, "options": clean_options},
                 caller_type=caller_type,
                 llm=llm,
+                session_id=session_id,
+                session_title=session_title,
             )
             return item
 
@@ -1236,12 +1299,13 @@ class PrincipalRoutingEngine:
                     INSERT INTO principal_asks (
                         id, kind, source, question, options, allow_multiple, default_option,
                         status, sent_ts, channel, idempotency_key, metadata, ui_surface,
-                        routing_target, desktop_notification_id, expires_at
+                        routing_target, desktop_notification_id, session_id, session_title,
+                        expires_at
                     )
                     VALUES (
                         $1, 'ask', $2, $3, $4::jsonb, $5, $6,
                         'pending', $7, 'desktop', $8, $9::jsonb, $10::jsonb,
-                        $11, $12, now() + make_interval(secs => $13)
+                        $11, $12, $13, $14, now() + make_interval(secs => $15)
                     )
                     RETURNING *
                     """,
@@ -1257,6 +1321,8 @@ class PrincipalRoutingEngine:
                     ui_surface,
                     target,
                     desktop_nid,
+                    session_id,
+                    session_title,
                     float(ttl),
                 )
                 out = _row_to_dict(row)
@@ -1284,6 +1350,8 @@ class PrincipalRoutingEngine:
                 idempotency_key=idempotency_key,
                 metadata={**meta, "kind": "ask", "routing_target": target},
                 ui_surface=ui_surface,
+                session_id=session_id,
+                session_title=session_title,
             )
             poll["kind"] = "ask"
             poll["routing_target"] = target
@@ -1307,12 +1375,12 @@ class PrincipalRoutingEngine:
                 INSERT INTO principal_asks (
                     id, kind, source, question, options, allow_multiple, default_option,
                     status, sent_ts, channel, idempotency_key, metadata, ui_surface,
-                    routing_target, expires_at
+                    routing_target, session_id, session_title, expires_at
                 )
                 VALUES (
                     $1, 'ask', $2, $3, $4::jsonb, $5, $6,
                     'pending', $7, $8, $9, $10::jsonb, $11::jsonb,
-                    $12, now() + make_interval(secs => $13)
+                    $12, $13, $14, now() + make_interval(secs => $15)
                 )
                 RETURNING *
                 """,
@@ -1328,6 +1396,8 @@ class PrincipalRoutingEngine:
                 meta,
                 ui_surface,
                 target,
+                session_id,
+                session_title,
                 float(ttl),
             )
             out = _row_to_dict(row)
@@ -1340,6 +1410,8 @@ class PrincipalRoutingEngine:
                 "status": "pending",
                 "sent_ts": send_res.sent_ts,
                 "routing_target": target,
+                "session_id": session_id,
+                "session_title": session_title,
             }
         out["async_follow_up"] = True
         return out
@@ -1352,13 +1424,16 @@ class PrincipalRoutingEngine:
         body: str,
         priority: str = "normal",
         payload: dict[str, Any] | None = None,
+        session_id: str | None = None,
+        session_title: str | None = None,
     ) -> int | None:
         if self._db is None:
             return None
         row_id = await self._db.pool.fetchval(
             """
-            INSERT INTO principal_deferred_notifications (source, title, body, priority, payload)
-            VALUES ($1, $2, $3, $4, $5::jsonb)
+            INSERT INTO principal_deferred_notifications
+                (source, title, body, priority, payload, session_id, session_title)
+            VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7)
             RETURNING id
             """,
             source,
@@ -1366,6 +1441,8 @@ class PrincipalRoutingEngine:
             body,
             priority,
             payload or {},
+            session_id,
+            session_title,
         )
         return int(row_id)
 

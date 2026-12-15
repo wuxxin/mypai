@@ -89,6 +89,8 @@ class PollService:
         idempotency_key: str | None = None,
         metadata: dict[str, Any] | None = None,
         ui_surface: dict[str, Any] | None = None,
+        session_id: str | None = None,
+        session_title: str | None = None,
     ) -> dict[str, Any]:
         clean_options = [opt.strip() for opt in options if opt.strip()]
         if len(clean_options) < 2:
@@ -118,11 +120,13 @@ class PollService:
             """
             INSERT INTO principal_asks (
                 id, source, question, options, allow_multiple, default_option,
-                sent_ts, channel, idempotency_key, metadata, ui_surface, expires_at
+                sent_ts, channel, idempotency_key, metadata, ui_surface,
+                session_id, session_title, expires_at
             )
             VALUES (
                 $1, $2, $3, $4::jsonb, $5, $6,
-                $7, $8, $9, $10::jsonb, $11::jsonb, now() + make_interval(secs => $12)
+                $7, $8, $9, $10::jsonb, $11::jsonb,
+                $12, $13, now() + make_interval(secs => $14)
             )
             RETURNING *
             """,
@@ -137,6 +141,8 @@ class PollService:
             idempotency_key,
             metadata or {},
             ui_surface,
+            session_id,
+            session_title,
             float(ttl),
         )
         assert row is not None

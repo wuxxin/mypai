@@ -323,13 +323,16 @@ class GatewayDatabase:
         payload: dict[str, Any] | None = None,
         caller_type: str | None = None,
         llm: str | None = None,
+        session_id: str | None = None,
+        session_title: str | None = None,
         ttl_seconds: int = DEFAULT_GATEWAY_EVENT_TTL_SECONDS,
     ) -> int:
         row_id = await self.pool.fetchval(
             """
             INSERT INTO principal_gateway_events
-                (event_kind, source, channel, summary, payload, caller_type, llm, expires_at)
-            VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, now() + make_interval(secs => $8))
+                (event_kind, source, channel, summary, payload, caller_type, llm,
+                 session_id, session_title, expires_at)
+            VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, now() + make_interval(secs => $10))
             RETURNING id
             """,
             event_kind,
@@ -339,6 +342,8 @@ class GatewayDatabase:
             payload or {},
             caller_type,
             llm,
+            session_id,
+            session_title,
             float(max(60, ttl_seconds)),
         )
         return int(row_id)
@@ -353,7 +358,7 @@ class GatewayDatabase:
         rows = await self.pool.fetch(
             """
             SELECT id, event_kind, source, channel, summary, payload, caller_type, llm,
-                   created_at, expires_at
+                   session_id, session_title, created_at, expires_at
             FROM principal_gateway_events
             WHERE id > $1 AND expires_at > now()
             ORDER BY id ASC
@@ -368,7 +373,7 @@ class GatewayDatabase:
         rows = await self.pool.fetch(
             """
             SELECT id, event_kind, source, channel, summary, payload, caller_type, llm,
-                   created_at, expires_at
+                   session_id, session_title, created_at, expires_at
             FROM principal_gateway_events
             WHERE expires_at > now()
             ORDER BY id DESC

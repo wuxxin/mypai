@@ -199,6 +199,7 @@ class StatelessControllerConfig(BaseModel):
             "--no-rules",
         ]
     )
+    output_schema: dict[str, Any] | str | None = None
     timeout_seconds: float | None = Field(default=None, ge=1.0, le=300.0)
 
     @field_validator("cwd", mode="before")

@@ -6,13 +6,16 @@ import asyncio
 import json
 import logging
 import os
+import re
 import shutil
+import sqlite3
 import uuid
 from collections import deque
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from mypai.gateway.config import NamedSessionConfig
 
@@ -20,6 +23,103 @@ log = logging.getLogger(__name__)
 
 # 16 MiB line buffer for omp/lifeos/acp NDJSON frames (default 64 KiB crashes on large frames).
 RPC_STREAM_LIMIT_BYTES = 16 * 1024 * 1024
+# Strictly below omp v19.4.4's 30 s hard shutdown deadline (128 MiB spool / 30 s exit 1).
+RPC_SHUTDOWN_DEADLINE_S = 25.0
+# Interactive RPC dialog methods that require a response so omp never hangs (includes v19.6.1 searchSelect).
+RPC_UNHANDLED_DIALOG_METHODS = ("select", "searchSelect", "confirm", "input", "editor", "ask")
+
+_SESSION_FILE_UUID_RE = re.compile(
+    r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\.jsonl)?$",
+    re.IGNORECASE,
+)
+
+
+def is_rpc_approval_select(frame: dict[str, Any]) -> bool:
+    """Return True for omp v19.5.1+ RPC `select` prompts marked `approval: true`."""
+    return (
+        frame.get("type") == "extension_ui_request"
+        and frame.get("method") == "select"
+        and bool(frame.get("approval"))
+    )
+
+
+def pick_approval_select_option(options: list[Any], *, approved: bool) -> str | None:
+    """Pick the best matching option label for an omp `approval: true` `select` prompt."""
+    labels: list[str] = []
+    for item in options:
+        if isinstance(item, str) and item.strip():
+            labels.append(item.strip())
+        elif isinstance(item, dict):
+            label = str(item.get("label") or item.get("value") or "").strip()
+            if label:
+                labels.append(label)
+    if not labels:
+        return None
+
+    if approved:
+        for needle in ("allow once", "approve once", "once", "allow", "approve", "yes"):
+            for label in labels:
+                if needle in label.lower():
+                    return label
+        return labels[0]
+
+    for needle in ("deny", "reject", "no", "cancel", "block"):
+        for label in labels:
+            if needle in label.lower():
+                return label
+    return None
+
+
+def extract_session_id_from_file(session_file: str | Path | None) -> str | None:
+    """Extract the session UUID from an omp session JSONL path, if present."""
+    if not session_file:
+        return None
+    name = Path(str(session_file)).name
+    match = _SESSION_FILE_UUID_RE.search(name)
+    return match.group(1) if match else None
+
+
+def default_omp_history_db() -> Path:
+    """Return the canonical omp `history.db` path (`$OMP_AGENT_DIR/history.db` or `~/.omp/agent/history.db`)."""
+    agent_dir = os.environ.get("OMP_AGENT_DIR") or os.environ.get("PI_CODING_AGENT_DIR")
+    if agent_dir:
+        return Path(agent_dir).expanduser() / "history.db"
+    return Path.home() / ".omp" / "agent" / "history.db"
+
+
+def read_omp_session_titles(history_db: Path | None = None) -> dict[str, str]:
+    """Read `session_id -> title` from omp's `history.db` (`session_titles` table) read-only.
+
+    Never writes to or creates `history.db`; returns an empty dict on missing or unreadable DB.
+    """
+    db_path = history_db if history_db is not None else default_omp_history_db()
+    if not db_path.is_file():
+        return {}
+    uri = f"file:{quote(str(db_path))}?mode=ro"
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=0.2)
+    except sqlite3.Error:
+        return {}
+    try:
+        cur = conn.execute(
+            "SELECT session_id, title FROM session_titles "
+            "WHERE typeof(session_id) = 'text' AND typeof(title) = 'text'"
+        )
+        out: dict[str, str] = {}
+        for sid, title in cur.fetchall():
+            sid_s = str(sid).strip()
+            title_s = str(title).strip()
+            if sid_s and title_s:
+                out[sid_s] = title_s
+        return out
+    except sqlite3.Error:
+        return {}
+    finally:
+        try:
+            conn.close()
+        except sqlite3.Error:
+            pass
+
 
 FrameHandler = Callable[[dict[str, Any]], None]
 ExitHandler = Callable[[int | None, str | None], None]
@@ -283,11 +383,22 @@ class OmpRpcTransport:
         eof_timeout: float = 15.0,
         term_timeout: float = 5.0,
     ) -> int | None:
-        """Close stdin (EOF) so omp runs session_shutdown, with SIGTERM/SIGKILL fallback."""
+        """Close stdin (EOF) so omp runs session_shutdown, with SIGTERM/SIGKILL fallback.
+
+        Keeps stdout draining to EOF while waiting and bounds total wait strictly under
+        `RPC_SHUTDOWN_DEADLINE_S` (<30s) to align with omp v19.4.4's shutdown deadline.
+        """
         proc = self._proc
         if proc is None:
             await self._cancel_tasks()
             return None
+
+        # Keep combined EOF + SIGTERM wait strictly below omp's 30 s hard shutdown deadline.
+        total = max(0.2, float(eof_timeout)) + max(0.2, float(term_timeout))
+        if total > RPC_SHUTDOWN_DEADLINE_S:
+            scale = RPC_SHUTDOWN_DEADLINE_S / total
+            eof_timeout = max(0.2, float(eof_timeout) * scale)
+            term_timeout = max(0.2, float(term_timeout) * scale)
 
         self._closing_expected = True
         try:
@@ -308,6 +419,12 @@ class OmpRpcTransport:
                     except TimeoutError:
                         proc.kill()
                         await proc.wait()
+            # Drain any final stdout frames already buffered before cancelling reader tasks.
+            if self._stdout_task is not None and not self._stdout_task.done():
+                try:
+                    await asyncio.wait_for(asyncio.shield(self._stdout_task), timeout=1.0)
+                except (TimeoutError, asyncio.CancelledError, Exception):
+                    pass
             return proc.returncode
         finally:
             await self._cancel_tasks()
@@ -360,6 +477,7 @@ class OmpRpcProcess:
         self.turn_count: int = 0
 
         self.session_id: str | None = None
+        self.session_title: str | None = None
         self.started_at: datetime | None = None
         self.last_activity_at: datetime | None = None
         self.recent_turns: deque[dict[str, Any]] = deque(maxlen=20)
@@ -448,6 +566,9 @@ class OmpRpcProcess:
         ):
             elapsed = (now - self.last_activity_at).total_seconds()
             idle_remaining_s = round(max(0.0, self.spec.unload_on_idle - elapsed), 1)
+        resolved_title = self.session_title
+        if not resolved_title and self.session_id:
+            resolved_title = read_omp_session_titles().get(self.session_id)
         return {
             "name": self.spec.name,
             "kind": self.spec.kind,
@@ -464,6 +585,7 @@ class OmpRpcProcess:
             "busy": self.busy,
             "cwd": str(self.spec.cwd),
             "session_id": self.session_id,
+            "session_title": resolved_title,
             "pid": self._transport.pid,
             "turn_count": self.turn_count,
             "started_at": iso_utc(self.started_at),
@@ -570,6 +692,10 @@ class OmpRpcProcess:
         return items
 
     def _handle_frame(self, frame: dict[str, Any]) -> None:
+        if frame.get("type") == "extension_ui_request" and frame.get("method") == "setTitle":
+            raw_title = str(frame.get("title") or "").strip()
+            if raw_title:
+                self.session_title = raw_title
         self._record_frame_telemetry(frame)
         if self._on_frame is not None:
             self._on_frame(frame)
@@ -595,6 +721,7 @@ class OmpRpcProcess:
             await self._transport.terminate(term_timeout=3.0)
         finally:
             self.session_id = None
+            self.session_title = None
             self.started_at = None
             self.last_activity_at = None
             self.busy = False
@@ -631,12 +758,15 @@ class OmpRpcProcess:
         env["MYPAI_CALLER_SOURCE"] = f"{os.getpid()}/omp"
         env["MYPAI_CALLER_TYPE"] = "headless-harness"
         env["MYPAI_CALLER_LLM"] = "local"
+        env["MYPAI_SESSION_ID"] = sid
+        env["PI_RPC_EMIT_TITLE"] = "1"
 
         cwd = str(self.spec.cwd) if self.spec.cwd.is_dir() else None
         log.info("Waking %s session=%s via %s", self.spec.name, sid, cmd[0])
         try:
             proc = await self._transport.start(cmd, cwd=cwd, env=env, headless_notifications=True)
             self.session_id = sid
+            self.session_title = None
             self.started_at = datetime.now(timezone.utc)
             self.last_activity_at = self.started_at
             self.turn_count = 0
@@ -715,6 +845,7 @@ class OmpRpcProcess:
             await self._transport.shutdown_eof(eof_timeout=15.0, term_timeout=5.0)
         finally:
             self.session_id = None
+            self.session_title = None
             self.started_at = None
             self.last_activity_at = None
             self.busy = False

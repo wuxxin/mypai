@@ -11,6 +11,7 @@ tools:
   - github
   - yield
   - eval
+mcp: []
 model: "@slow"
 thinking_effort: "high"
 ---

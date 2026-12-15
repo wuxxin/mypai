@@ -10,6 +10,7 @@ tools:
   - web_search
   - yield
   - eval
+mcp: []
 model: "@smol"
 thinking_effort: "minimal"
 ---

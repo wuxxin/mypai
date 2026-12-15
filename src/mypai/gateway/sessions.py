@@ -11,7 +11,12 @@ from mypai.gateway.channels.base import ChannelAdapter
 from mypai.gateway.chat import LifeOSChatController
 from mypai.gateway.config import GatewayConfig, NamedSessionConfig
 from mypai.gateway.db import GatewayDatabase
-from mypai.rpc.process import OmpRpcProcess, extract_assistant_text
+from mypai.gateway.form_bridge import build_ui_cancel_response
+from mypai.rpc.process import (
+    RPC_UNHANDLED_DIALOG_METHODS,
+    OmpRpcProcess,
+    extract_assistant_text,
+)
 
 log = logging.getLogger(__name__)
 
@@ -233,6 +238,14 @@ class ManagedAgentSession:
             self._rpc.reset_idle_timer()
             if self._turn_done is not None and not self._turn_done.done():
                 self._turn_done.set_result({"status": "completed", "text": self._turn_text})
+        elif ftype == "extension_ui_request":
+            method = str(frame.get("method") or "")
+            req_id = str(frame.get("id") or "")
+            if method in RPC_UNHANDLED_DIALOG_METHODS and req_id:
+                asyncio.create_task(
+                    self._rpc.send_rpc(build_ui_cancel_response(req_id)),
+                    name=f"{self.name}-ui-cancel-{req_id}",
+                )
         elif ftype == "response" and frame.get("success") is False:
             req_id = frame.get("id")
             if self._turn_req_id and req_id == self._turn_req_id:

@@ -120,11 +120,28 @@ export default function loopGuard(pi: ExtensionAPI): void {
     return { messages };
   });
 
+  const resetState = (): void => {
+    window.length = 0;
+    alerted.clear();
+    seq = 0;
+    lastAlert = 0;
+    pending.clear();
+    queued.length = 0;
+  };
+
   pi.on("turn_end", async () => {
     pending.clear();
   });
 
   pi.on("agent_end", async () => {
     pending.clear();
+  });
+
+  pi.on("session_switch", async () => {
+    resetState();
+  });
+
+  pi.on("session_clear", async () => {
+    resetState();
   });
 }

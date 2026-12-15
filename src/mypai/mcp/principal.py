@@ -42,6 +42,33 @@ def _caller_meta_fields() -> dict[str, str]:
     return out
 
 
+def _resolve_session_fields(
+    session_id: str | None = None,
+    session_title: str | None = None,
+) -> tuple[str | None, str | None]:
+    raw_sid = session_id if session_id is not None else os.environ.get("MYPAI_SESSION_ID")
+    eff_sid = raw_sid.strip()[:128] if isinstance(raw_sid, str) and raw_sid.strip() else None
+    raw_title = (
+        session_title if session_title is not None else os.environ.get("MYPAI_SESSION_TITLE")
+    )
+    eff_title = (
+        " ".join(raw_title.split())[:200]
+        if isinstance(raw_title, str) and raw_title.strip()
+        else None
+    )
+    return eff_sid, eff_title
+
+
+def _ascii_header_value(value: str) -> str:
+    return (
+        value.replace("\r", " ")
+        .replace("\n", " ")
+        .encode("ascii", "ignore")
+        .decode("ascii")
+        .strip()
+    )
+
+
 class PrincipalGatewayClient:
     """Thin async HTTP client for mypai-principal-gateway (:22085)."""
 
@@ -62,12 +89,26 @@ class PrincipalGatewayClient:
         )
         self._transport = transport
 
-    def _headers(self, idempotency_key: str | None = None) -> dict[str, str]:
+    def _headers(
+        self,
+        idempotency_key: str | None = None,
+        *,
+        session_id: str | None = None,
+        session_title: str | None = None,
+    ) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
         if self.bearer_token:
             headers["Authorization"] = f"Bearer {self.bearer_token}"
         if idempotency_key:
             headers["Idempotency-Key"] = idempotency_key
+        if session_id:
+            ascii_sid = _ascii_header_value(session_id)
+            if ascii_sid:
+                headers["X-MyPAI-Session-Id"] = ascii_sid
+        if session_title:
+            ascii_title = _ascii_header_value(session_title)
+            if ascii_title:
+                headers["X-MyPAI-Session-Title"] = ascii_title
         return headers
 
     async def _request(
@@ -78,6 +119,8 @@ class PrincipalGatewayClient:
         json_body: dict[str, Any] | None = None,
         params: dict[str, str] | None = None,
         idempotency_key: str | None = None,
+        session_id: str | None = None,
+        session_title: str | None = None,
         timeout: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
     ) -> dict[str, Any]:
         url = f"{self.base_url}{path}"
@@ -88,7 +131,11 @@ class PrincipalGatewayClient:
                     url,
                     json=json_body,
                     params=params,
-                    headers=self._headers(idempotency_key),
+                    headers=self._headers(
+                        idempotency_key,
+                        session_id=session_id,
+                        session_title=session_title,
+                    ),
                 )
             except httpx.HTTPError as exc:
                 raise ToolError(f"Principal gateway unreachable at {url}: {exc}") from exc
@@ -134,7 +181,10 @@ class PrincipalGatewayClient:
         idempotency_key: str | None = None,
         source: str | None = None,
         ui_surface: dict[str, Any] | None = None,
+        session_id: str | None = None,
+        session_title: str | None = None,
     ) -> dict[str, Any]:
+        eff_sid, eff_title = _resolve_session_fields(session_id, session_title)
         payload: dict[str, Any] = {
             "mode": mode,
             "text": text,
@@ -145,6 +195,10 @@ class PrincipalGatewayClient:
             "source": source or _default_principal_source(),
             **_caller_meta_fields(),
         }
+        if eff_sid:
+            payload["session_id"] = eff_sid
+        if eff_title:
+            payload["session_title"] = eff_title
         if voice_text.strip():
             payload["voice_text"] = voice_text.strip()
             if voice:
@@ -164,6 +218,8 @@ class PrincipalGatewayClient:
             "/v1/notifications",
             json_body=payload,
             idempotency_key=idempotency_key,
+            session_id=eff_sid,
+            session_title=eff_title,
             timeout=DEFAULT_HTTP_TIMEOUT_SECONDS,
         )
 
@@ -180,7 +236,10 @@ class PrincipalGatewayClient:
         idempotency_key: str | None = None,
         source: str | None = None,
         ui_surface: dict[str, Any] | None = None,
+        session_id: str | None = None,
+        session_title: str | None = None,
     ) -> dict[str, Any]:
+        eff_sid, eff_title = _resolve_session_fields(session_id, session_title)
         opts = list(options or [])
         timeout = float(ttl_seconds) + 15.0 if mode == "wait" else DEFAULT_HTTP_TIMEOUT_SECONDS
         payload: dict[str, Any] = {
@@ -195,6 +254,10 @@ class PrincipalGatewayClient:
             "idempotency_key": idempotency_key,
             **_caller_meta_fields(),
         }
+        if eff_sid:
+            payload["session_id"] = eff_sid
+        if eff_title:
+            payload["session_title"] = eff_title
         if ui_surface is not None:
             payload["ui_surface"] = ui_surface
         return await self._request(
@@ -202,6 +265,8 @@ class PrincipalGatewayClient:
             "/v1/asks",
             json_body=payload,
             idempotency_key=idempotency_key,
+            session_id=eff_sid,
+            session_title=eff_title,
             timeout=timeout,
         )
 
@@ -216,23 +281,33 @@ class PrincipalGatewayClient:
         callback_url: str | None = None,
         idempotency_key: str | None = None,
         source: str | None = None,
+        session_id: str | None = None,
+        session_title: str | None = None,
     ) -> dict[str, Any]:
+        eff_sid, eff_title = _resolve_session_fields(session_id, session_title)
         timeout = float(ttl_seconds) + 15.0 if mode == "wait" else DEFAULT_HTTP_TIMEOUT_SECONDS
+        payload: dict[str, Any] = {
+            "source": source or _default_principal_source(),
+            "title": title,
+            "summary": summary,
+            "risk": risk,
+            "mode": mode,
+            "ttl_seconds": ttl_seconds,
+            "callback_url": callback_url,
+            "idempotency_key": idempotency_key,
+            **_caller_meta_fields(),
+        }
+        if eff_sid:
+            payload["session_id"] = eff_sid
+        if eff_title:
+            payload["session_title"] = eff_title
         return await self._request(
             "POST",
             "/v1/approvals",
-            json_body={
-                "source": source or _default_principal_source(),
-                "title": title,
-                "summary": summary,
-                "risk": risk,
-                "mode": mode,
-                "ttl_seconds": ttl_seconds,
-                "callback_url": callback_url,
-                "idempotency_key": idempotency_key,
-                **_caller_meta_fields(),
-            },
+            json_body=payload,
             idempotency_key=idempotency_key,
+            session_id=eff_sid,
+            session_title=eff_title,
             timeout=timeout,
         )
 
@@ -249,7 +324,10 @@ class PrincipalGatewayClient:
         ttl_seconds: int | None = None,
         idempotency_key: str | None = None,
         source: str | None = None,
+        session_id: str | None = None,
+        session_title: str | None = None,
     ) -> dict[str, Any]:
+        eff_sid, eff_title = _resolve_session_fields(session_id, session_title)
         payload: dict[str, Any] = {
             "source": source or _default_principal_source(),
             "topic": topic,
@@ -258,6 +336,10 @@ class PrincipalGatewayClient:
             "idempotency_key": idempotency_key,
             **_caller_meta_fields(),
         }
+        if eff_sid:
+            payload["session_id"] = eff_sid
+        if eff_title:
+            payload["session_title"] = eff_title
         if ttl_seconds is not None:
             payload["ttl_seconds"] = ttl_seconds
         return await self._request(
@@ -265,6 +347,8 @@ class PrincipalGatewayClient:
             "/v1/conversations/start",
             json_body=payload,
             idempotency_key=idempotency_key,
+            session_id=eff_sid,
+            session_title=eff_title,
             timeout=DEFAULT_HTTP_TIMEOUT_SECONDS,
         )
 
@@ -292,6 +376,8 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
         idempotency_key: str | None = None,
         source: str | None = None,
         ui_surface: dict[str, Any] | None = None,
+        session_id: str | None = None,
+        session_title: str | None = None,
     ) -> dict[str, Any]:
         """Send a principal notification in plain text, Markdown->styled, or structured card mode (optional spoiler / TTS voice note).
 
@@ -320,6 +406,8 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
             idempotency_key=idempotency_key,
             source=source,
             ui_surface=ui_surface,
+            session_id=session_id,
+            session_title=session_title,
         )
 
     @mcp.tool()
@@ -334,6 +422,8 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
         idempotency_key: str | None = None,
         source: str | None = None,
         ui_surface: dict[str, Any] | None = None,
+        session_id: str | None = None,
+        session_title: str | None = None,
     ) -> dict[str, Any]:
         """Ask the principal a structured or free-text question via mypai-principal-gateway (:22085).
 
@@ -363,6 +453,8 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
             idempotency_key=idempotency_key,
             source=source,
             ui_surface=ui_surface,
+            session_id=session_id,
+            session_title=session_title,
         )
 
     @mcp.tool()
@@ -375,6 +467,8 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
         callback_url: str | None = None,
         idempotency_key: str | None = None,
         source: str | None = None,
+        session_id: str | None = None,
+        session_title: str | None = None,
     ) -> dict[str, Any]:
         """Request explicit principal approval via gateway; supports blocking wait or async webhook.
 
@@ -389,6 +483,8 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
             callback_url=callback_url,
             idempotency_key=idempotency_key,
             source=source,
+            session_id=session_id,
+            session_title=session_title,
         )
 
     @mcp.tool()
@@ -407,6 +503,8 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
         ttl_seconds: int | None = None,
         idempotency_key: str | None = None,
         source: str | None = None,
+        session_id: str | None = None,
+        session_title: str | None = None,
     ) -> dict[str, Any]:
         """Send a proactive opener to the principal and persist its conversation seed (0 omp RAM until reply).
 
@@ -419,6 +517,8 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
             ttl_seconds=ttl_seconds,
             idempotency_key=idempotency_key,
             source=source,
+            session_id=session_id,
+            session_title=session_title,
         )
 
     @mcp.tool()

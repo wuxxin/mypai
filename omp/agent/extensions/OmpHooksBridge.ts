@@ -245,8 +245,13 @@ const registry: HookReg[] = loadRegistry();
 async function runHook(reg: HookReg, payload: Record<string, unknown>): Promise<HookResult> {
   const t0 = Date.now();
   try {
+    const hookEnv: Record<string, string | undefined> = { ...process.env };
+    delete hookEnv.LIFEOS_BRIDGE;
+    delete hookEnv.LIFEOS_BRIDGE_EXTENSION;
+    hookEnv.OMP_BRIDGE_DISABLE = "1";
     const proc = Bun.spawn(["sh", "-c", reg.command], {
       cwd: CONFIG_ROOT,
+      env: hookEnv,
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
@@ -894,6 +899,33 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
     log({ event: "session_clear" });
     lastUserPrompt = "";
     mirrorState.branchLen = 0;
+  });
+
+  // omp >= 19.4.10 emits session_switch on /new, /resume, and /fork. Unlike session_clear
+  // (in-place /clear on the same session), switching sessions moves to a distinct session
+  // identity and transcript, so all per-session bridge state resets cleanly.
+  pi.on("session_switch", async (event: unknown, ctx?: unknown) => {
+    const e = event as Record<string, unknown> | undefined;
+    const reason = typeof e?.reason === "string" ? e.reason : undefined;
+    lastUserPrompt = "";
+    pendingContext = [];
+    mirrorState.file = null;
+    mirrorState.branchLen = 0;
+    turnSeq = 0;
+    tTools = 0;
+    tBlocked = 0;
+    tCtxChars = 0;
+    tVoice = "-";
+    liveSessionId = "";
+    sweepSid = "";
+    sweepArmed = false;
+    if (sweepTimer && ctx && typeof ctx === "object" && "clearTimer" in ctx && typeof ctx.clearTimer === "function") {
+      try { (ctx.clearTimer as (t: SweepTimer) => void)(sweepTimer); } catch { /* ignore */ }
+    }
+    sweepTimer = null;
+    lastCtx = null;
+    if (ctx) armSweep(ctx);
+    log({ event: "session_switch", reason: reason ?? null, session_id: resolveSessionId(ctx) });
   });
 
   // One omp approval prompt was originally mapped to two Claude Code events: PermissionRequest

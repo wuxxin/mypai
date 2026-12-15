@@ -73,7 +73,9 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Render Markdown into channel-native styled text (bold, italic, code, bullets)",
     )
-    parser.add_argument("--title", default=None, help="Structured card title (enables structured mode)")
+    parser.add_argument(
+        "--title", default=None, help="Structured card title (enables structured mode)"
+    )
     parser.add_argument(
         "--description",
         default="",
@@ -93,7 +95,9 @@ def main(argv: list[str] | None = None) -> int:
         default="",
         help="Optional spoiler/collapsible detail block appended below the summary",
     )
-    parser.add_argument("-a", "--attachment", action="append", default=[], help="Attachment file path")
+    parser.add_argument(
+        "-a", "--attachment", action="append", default=[], help="Attachment file path"
+    )
     parser.add_argument(
         "--voice",
         dest="voice_text",
@@ -113,10 +117,22 @@ def main(argv: list[str] | None = None) -> int:
         help="Origin tag (defaults to $MYPAI_PRINCIPAL_SOURCE, $MYPAI_CALLER_SOURCE, or 'principal-notify')",
     )
     parser.add_argument(
+        "--session-id",
+        default=os.environ.get("MYPAI_SESSION_ID", ""),
+        help="Session ID for attribution (defaults to $MYPAI_SESSION_ID)",
+    )
+    parser.add_argument(
+        "--session-title",
+        default=os.environ.get("MYPAI_SESSION_TITLE", ""),
+        help="Human-readable session title for attribution (defaults to $MYPAI_SESSION_TITLE)",
+    )
+    parser.add_argument(
         "--gateway-url",
         default=os.environ.get("PRINCIPAL_GATEWAY_URL", DEFAULT_GATEWAY_URL),
     )
-    parser.add_argument("--json", action="store_true", dest="as_json", help="Print raw JSON response")
+    parser.add_argument(
+        "--json", action="store_true", dest="as_json", help="Print raw JSON response"
+    )
     args = parser.parse_args(argv)
 
     text = " ".join(args.message).strip()
@@ -188,6 +204,18 @@ def main(argv: list[str] | None = None) -> int:
     caller_llm = os.environ.get("MYPAI_CALLER_LLM", "").strip()
     if caller_llm in ("cloud", "local"):
         payload["llm"] = caller_llm
+    session_id = (args.session_id or "").strip()
+    if session_id:
+        payload["session_id"] = session_id
+        headers["X-MyPAI-Session-Id"] = (
+            " ".join(session_id.splitlines()).strip().encode("ascii", "replace").decode("ascii")
+        )
+    session_title = (args.session_title or "").strip()
+    if session_title:
+        payload["session_title"] = session_title
+        headers["X-MyPAI-Session-Title"] = (
+            " ".join(session_title.splitlines()).strip().encode("ascii", "replace").decode("ascii")
+        )
     if mode == "structured":
         payload["title"] = args.title
         payload["description"] = description or text

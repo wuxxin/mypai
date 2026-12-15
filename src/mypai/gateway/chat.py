@@ -25,7 +25,13 @@ from mypai.gateway.form_bridge import (
 )
 from mypai.gateway.formatting import format_markdown_for_signal
 from mypai.gateway.media import StagedAttachment
-from mypai.rpc.process import OmpRpcProcess, extract_assistant_text
+from mypai.rpc.process import (
+    RPC_UNHANDLED_DIALOG_METHODS,
+    OmpRpcProcess,
+    extract_assistant_text,
+    is_rpc_approval_select,
+    pick_approval_select_option,
+)
 
 if TYPE_CHECKING:
     from mypai.gateway.routing import PrincipalRoutingEngine
@@ -584,9 +590,91 @@ class LifeOSChatController:
             self._active_ui_tasks[req_id] = task
             return
 
-        # Fire-and-forget UI notifications or unsupported interactive dialogs
-        if method in ("select", "confirm", "input", "editor", "ask") and req_id:
+        if is_rpc_approval_select(frame) and req_id:
+            prev = self._active_ui_tasks.pop(req_id, None)
+            if prev is not None and not prev.done():
+                prev.cancel()
+            task = asyncio.create_task(
+                self._handle_approval_select_ui_request(req_id, frame),
+                name=f"{self._spec.name}-approval-{req_id}",
+            )
+            self._active_ui_tasks[req_id] = task
+            return
+
+        # Fire-and-forget UI notifications (`setTitle`, `notify`, etc.) need no reply;
+        # unsupported interactive dialogs (including v19.6.1 `searchSelect`) must cancel cleanly.
+        if method in RPC_UNHANDLED_DIALOG_METHODS and req_id:
             self._spawn_bg(self._send_ui_response_safe(build_ui_cancel_response(req_id)))
+
+    async def _handle_approval_select_ui_request(self, req_id: str, frame: dict[str, Any]) -> None:
+        """Bridge an omp v19.5.1+ RPC `select` (`approval: true`) prompt through PrincipalRoutingEngine."""
+        try:
+            if self._routing is None:
+                await self._send_ui_response_safe(build_ui_cancel_response(req_id))
+                return
+
+            self._cancel_typing_keepalive()
+
+            title = str(frame.get("title") or "Tool approval required").strip()
+            raw_options = frame.get("options")
+            options: list[Any] = raw_options if isinstance(raw_options, list) else []
+            option_labels = [
+                str(opt.get("label") or opt.get("value") or "")
+                if isinstance(opt, dict)
+                else str(opt)
+                for opt in options
+            ]
+            summary = f"RPC approval prompt ({self._spec.name}): {title}"
+            if option_labels:
+                summary += f"\nOptions: {', '.join(lbl for lbl in option_labels if lbl)}"
+
+            raw_timeout = frame.get("timeout")
+            if isinstance(raw_timeout, (int, float)) and raw_timeout > 0:
+                ttl_seconds = max(5, int(round(float(raw_timeout) / 1000.0)))
+            else:
+                ttl_seconds = self._cfg.approval_default_ttl_seconds
+
+            result = await self._routing.route_approval(
+                source=self._spec.name,
+                title=title[:200],
+                summary=summary,
+                risk="normal",
+                mode="wait",
+                ttl_seconds=ttl_seconds,
+                idempotency_key=f"rpc-approval:{self._rpc.session_id or self._spec.name}:{req_id}",
+                metadata={
+                    "session": self._spec.name,
+                    "session_id": self._rpc.session_id,
+                    "rpc_ui_request_id": req_id,
+                    "approver": self._spec.approver,
+                },
+                caller_type="headless-harness",
+                llm="local",
+                session_id=self._rpc.session_id,
+                session_title=self._rpc.session_title,
+            )
+            status = str(result.get("status") or "").lower()
+            if status == "approved":
+                chosen = pick_approval_select_option(options, approved=True)
+                if chosen is not None:
+                    await self._send_ui_response_safe(
+                        {"type": "extension_ui_response", "id": req_id, "value": chosen}
+                    )
+                    return
+            chosen_deny = pick_approval_select_option(options, approved=False)
+            if chosen_deny is not None:
+                await self._send_ui_response_safe(
+                    {"type": "extension_ui_response", "id": req_id, "value": chosen_deny}
+                )
+            else:
+                await self._send_ui_response_safe(build_ui_cancel_response(req_id))
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("%s approval select bridge failed for id=%s", self._spec.name, req_id)
+            await self._send_ui_response_safe(build_ui_cancel_response(req_id))
+        finally:
+            self._active_ui_tasks.pop(req_id, None)
 
     async def _send_ui_response_safe(self, payload: dict[str, Any]) -> None:
         try:
@@ -647,6 +735,10 @@ class LifeOSChatController:
                         "questions": [f.to_dialog_dict() for f in parsed.fields],
                         "parked_follow_up": True,
                     },
+                    caller_type="headless-harness",
+                    llm="local",
+                    session_id=self._rpc.session_id,
+                    session_title=self._rpc.session_title,
                 )
                 status = str(res.get("status") or "")
                 if status != "answered":
@@ -688,6 +780,10 @@ class LifeOSChatController:
                             "questions": [fld.to_dialog_dict()],
                             "parked_follow_up": True,
                         },
+                        caller_type="headless-harness",
+                        llm="local",
+                        session_id=self._rpc.session_id,
+                        session_title=self._rpc.session_title,
                     )
                     status = str(res.get("status") or "")
                     if status != "answered":

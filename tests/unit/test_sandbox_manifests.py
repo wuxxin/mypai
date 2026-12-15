@@ -43,6 +43,7 @@ def test_mypai_signal_syncthing_v2_manifests_and_isolation(
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg_cfg))
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(xdg_run))
+    monkeypatch.setenv("PATH", "/usr/local/bin:/usr/bin")
 
     u_dir = xdg_cfg / "systemd" / "user"
 

@@ -38,8 +38,14 @@ steps:
           markdown: true,
           ttl_seconds: 43200,
           idempotency_key: "dagu:daily-digest:\($run_id)",
+          caller_type: "workflow",
+          session_id: "dagu:daily-digest:\($run_id)",
+          session_title: "Daily LifeOS Digest & Morning Review",
           context_ref: {dag: "daily-digest", run_id: $run_id, intent: "StateLog/MorningReview"}
         }' \
         | http --check-status --body --timeout=15 POST \
             "${consts.PRINCIPAL_GATEWAY}/v1/conversations/start" \
-            "Authorization:Bearer ${PRINCIPAL_GATEWAY_TOKEN}"
+            "Authorization:Bearer ${PRINCIPAL_GATEWAY_TOKEN}" \
+            "X-MyPAI-Caller-Type:workflow" \
+            "X-MyPAI-Session-Id:dagu:daily-digest:${DAG_RUN_ID}" \
+            "X-MyPAI-Session-Title:Daily LifeOS Digest & Morning Review"

@@ -56,6 +56,7 @@ When working in Python, uphold strict craftsmanship:
 ## Tools & Commands (use these for your purpose)
 - `lsp` rename / rename_file / code_actions apply server-side refactors across files — NEVER hand-text-rename exported symbols. `ast_edit` codemods are STAGED: finalize with `resolve`, discard with `reject`.
 - `read` range selectors (`path:A-B`) for surgical context; shaped output pages via `local://N.log:A-B`.
-- Verification in-process: run suites through `bash` (one foreground call per turn, chain with `&&`; long jobs `async: true` — results arrive, NEVER poll); services via `bash` `name:` or `o2ctl services`, inspect with `read proc://<name>` or `proc://<id>/streams` (live piped/redirected output — never rerun). Multi-step scripts/probes go through `eval` (never wrap a single `read`/`write`/`bash` call).
+- Verification in-process: run suites through `bash` (one foreground call per turn, chain with `&&`; long jobs `cmd &` or `setsid -f` for detached jobs — results arrive, NEVER poll); services via `bash` `name:` or `o2ctl services`, inspect with `read proc://<name>` or `proc://<id>/streams` (live piped/redirected output — never rerun). Multi-step scripts/probes go through `eval` (never wrap a single `read`/`write`/`bash` call).
+- Shared working trees & integrations: `omp` ≥19.6.1 subagents share working trees by default (avoid parallel overlapping edits to the same file; wave validation runs once per wave), and integration resources/prompts can be referenced via `@int:` mentions.
 - Track multi-step work with `todo`; report exact files changed + the check you ran. Suspected tool defects: report via `report_issue`.
 

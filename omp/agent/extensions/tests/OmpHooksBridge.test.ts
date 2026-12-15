@@ -697,4 +697,59 @@ appendFileSync(${JSON.stringify(eventsPath)}, txt + "\\n");
       delete process.env.OMP_EPHEMERAL;
     }
   });
+
+  test("session_switch resets lastUserPrompt, pendingContext, mirrorState, and turn counters", async () => {
+    const s = fixture((rec) => ({
+      UserPromptSubmit: [{
+        matcher: "*",
+        hooks: [
+          { type: "command", command: rec },
+          { type: "command", command: echo({ additionalContext: "stale-session-delta" }) },
+        ],
+      }],
+      Stop: [{ matcher: "*", hooks: [{ type: "command", command: rec }] }],
+    }));
+    const pi = await bootAndLoad(s);
+    const branch1: unknown[] = [
+      { type: "message", timestamp: "2026-12-15T00:00:00.000Z", message: { role: "user", content: [{ type: "text", text: "repeat me" }] } },
+    ];
+    const ctx1 = { sessionManager: { getSessionId: () => "sess-1", getBranch: () => branch1 } };
+
+    // Session 1: submit prompt (populates lastUserPrompt and pendingContext), run tool + stop (turn 1)
+    await fire(pi, "session_start", {}, ctx1);
+    await fire(pi, "message_start", { message: { role: "user", content: [{ type: "text", text: "repeat me" }] } }, ctx1);
+    await fire(pi, "tool_call", { toolName: "bash", toolCallId: "t1", input: { command: "ls" } }, ctx1);
+    await fire(pi, "session_stop", { messages: [], stop_hook_active: false }, ctx1);
+    expect(s.events()).toHaveLength(2);
+    const firstTurnRow = pi.sent.find((m) => String(m.content).includes("turn 1"));
+    expect(firstTurnRow).toBeTruthy();
+
+    // Queue fresh pendingContext that should NOT survive session_switch
+    await fire(pi, "message_start", { message: { role: "user", content: [{ type: "text", text: "second prompt" }] } }, ctx1);
+    await fire(pi, "tool_call", { toolName: "read", toolCallId: "t2", input: { path: "a.ts" } }, ctx1);
+
+    // Switch to session 2
+    const branch2: unknown[] = [
+      { type: "message", timestamp: "2026-12-15T00:05:00.000Z", message: { role: "user", content: [{ type: "text", text: "repeat me" }] } },
+    ];
+    const ctx2 = { sessionManager: { getSessionId: () => "sess-2", getBranch: () => branch2 } };
+    await fire(pi, "session_switch", { reason: "new", previousSessionFile: "/tmp/s1.jsonl" }, ctx2);
+
+    // pendingContext from session 1 was dropped
+    expect(await fire(pi, "context", { messages: [] })).toBeUndefined();
+
+    // Resubmitting identical text ("second prompt") dispatches UserPromptSubmit cleanly
+    const countBefore = s.events().length;
+    await fire(pi, "message_start", { message: { role: "user", content: [{ type: "text", text: "second prompt" }] } }, ctx2);
+    expect(s.events()).toHaveLength(countBefore + 1);
+    const switchedPromptEv = s.events()[s.events().length - 1]!;
+    expect(String(switchedPromptEv.transcript_path)).toContain("sess-2.jsonl");
+    expect(String(switchedPromptEv.transcript_path)).not.toContain("sess-1.jsonl");
+
+    // Turn counters reset back to turn 1 with tools=0 (the pre-switch tool_call did not leak)
+    const sentBeforeStop = pi.sent.length;
+    await fire(pi, "session_stop", { messages: [], stop_hook_active: false }, ctx2);
+    const resetRow = pi.sent[sentBeforeStop]!;
+    expect(String(resetRow.content)).toContain("turn 1 · tools=0 blocked=0 ctx=+0c");
+  });
 });

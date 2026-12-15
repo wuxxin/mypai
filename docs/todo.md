@@ -1,33 +1,181 @@
 # TODO & Research Backlog
 
-Completed Phases 0–6 (`M1`–`M4`, `M6`, `M7`; `M5` deferred below) are archived in [History](history.md).
+Completed Phases 0–6 (`M1`–`M4`, `M6`, `M7`) are archived in [History](history.md).
 
-## Phase 7 Backlog (Deferred)
+## Phase 7 — `omp` 19.6.1+, Authenticated Interactive Control Plane, A2UI & Signal Rich Features
 
-- **A2UI interactive surface:** Build the full interactive A2UI renderer inside `:22085/ui` (authenticated action dispatch, CSRF/origin hardening, Signal/GNOME fallback rendering) based on [A2UI Design Note](a2ui-design-note.md) and reserved `/v1/{notifications,asks}` hooks.
-- **Terminal inactivity escalation (`PrincipalIoExtension`):** Escalate an unanswered interactive `omp` terminal question to the gateway (GNOME Desktop / Signal) after a configurable inactivity timeout when no user is present at the TTY.
-- **A2A (Agent-to-Agent protocol):** Evaluate & add Agent Card (`/.well-known/agent.json`) and A2A task bridge once an external A2A peer use case exists.
-- **`~/agent-private/lifeos/AGENTS.md` cleanup:** Have a `lifeos` agent audit and clean up outdated rules in `~/agent-private/lifeos/AGENTS.md` so calling `lifeos` with `cwd=~/agent-private/lifeos` behaves consistently with calls from any other directory.
-- **Live bidirectional audio voice streaming:** Add real-time voice streaming support to `local-router.py` (STT + LLM + TTS streaming).
-- **`local-inference.yml` migration, `:22085/ui` inference panel, multilingual TTS & submodules (deferred Phase 6 M5):**
+**Weekly quota budget context:** ~40% weekly quota (~1.75 × 5h windows). `M1`–`M3` (~1.65 windows) are scheduled for **this week**; `M4` (~0.35 window) is a **stretch / early-next** milestone cleanly decoupled behind `M3`.
 
-  - [ ] **`local-inference.yml` (`sandbox-ctl` v2) & code migration:** Move `local-router.py`, `strata-launcher.py`, and active engine configs out of `submodules/agents-shared` into `mypai`; create `local-inference.yml` (`local-inference.{slice,target}`, host `helpers:` for router `:21080`, Strata `:20080`, embed `:20082`, rerank, STT `:20090`, TTS `:20095`, image `:20100`); preserve and re-verify S3 sleep hook (`/usr/lib/systemd/system-sleep/local-chat-strata.sh` + `/run/user/<uid>/strata-reclaimed`).
-  - [ ] **`:22085/ui` Local Inference panel:** Extend `mypai-desktop-bridge` inspector & `:22085/ui` to show `local-inference.target` units and live `:21080` backend/model/slot/VRAM status (keeping `:21080` UI linked).
-  - [ ] **Multilingual TTS backend swap:** Confirm exact upstream multilingual TTS engine (`Phonon` / `Qwen3-TTS` / `Chatterbox` / `Kokoro-multilingual`) with principal and swap `:20095` in `local-inference.yml` behind `:21080/v1/audio/speech` (German + English verified live via M4 TTS).
-  - [ ] **Submodule maintenance:** Review & incorporate uncommitted `strata-engine-git-hip` updates (and `research/strata-status*`, `scripts/update-strata-status.py`) in `submodules/aur-packages`; audit `submodules/aur-packages/oh-my-pi-git` changes from running commit to upstream `HEAD`.
-  - **Upgrade & verify:** Stop legacy `local-inference.sh` units, run `sandbox-ctl install local-inference --new-config-from .` and `sandbox-ctl install mypai --new-config-from .`, restart targets, verify all `:21080` endpoints, multilingual TTS, S3 suspend/resume, and `:22085/ui` inference panel.
+**Standing live-upgrade rule:** All host upgrades and service restarts go through Principal Gateway (`POST http://127.0.0.1:22085/v1/system/{upgrade,restart}`, `X-MyPAI-Peers-Role: admin`, `Bearer $PRINCIPAL_GATEWAY_TOKEN`).
 
-- **AUR `mypai` PKGBUILD:** Package `mypai` (`pamac build mypai`) on top of the self-contained deployment layout.
-- **Deferred M6 evaluations (prefer lean skills built from MCP source unless an MCP is genuinely required):**
+### Roadmap Overview
 
+| Milestone | Scope | Size | Est. Budget | Target | Depends On |
+| :--- | :--- | :---: | :---: | :--- | :--- |
+| **`M1`** | `omp` 19.6.1+ Full Upgrade, Session Attribution, Terminal Escalation & LifeOS Hygiene | **M** | ~0.50 window | **This Week** | None |
+| **`M2`** | Authenticated Interactive `:22085/ui` (5-Tab Layout), Seamless `/dagu/` Proxy & SSE Push | **M–L** | ~0.65 window | **This Week** | `M1` |
+| **`M3`** | Interactive & Non-Interactive A2UI Renderer + Unified Smart Request Lifecycle | **M** | ~0.50 window | **This Week** | `M2` |
+| **`M4`** | Signal Rich Features (`link_preview`, PNG/A2UI Card Renderer, In-Place Edits, Voice Notes) | **S–M** | ~0.35 window | **Stretch / Next** | `M3` |
+| **Gate** | Phase 7 Cumulative Regression Gate (`Phases 0 → 7`) | **S** | ~0.20 window | **End of Phase 7** | `M1`–`M4` |
+
+---
+
+### `M1` — `omp` 19.6.1+ Full Upgrade, Session Attribution, Terminal Escalation & LifeOS Hygiene (`M`, ~0.50 window — **Done**)
+
+- [x] **Install & finalize `oh-my-pi-git` `19.6.1.r137.g53f784a`:** Refresh `.SRCINFO`, finalize the top entry in `submodules/aur-packages/research/oh-my-pi-status-summary.md`, commit `submodules/aur-packages` changes, and install the built package.
+- [x] **Breaking `omp` 19.6.1+ compatibility fixes:**
+  - Remove `bash.autoBackground` and `eval.autoBackground` from `omp/agent/config.yml`; keep `async.widgets: false` in `omp/agent/lifeos-config.yml`.
+  - Remove `out://` references from `omp/agent/config.yml` (`toolInterceptor` `evalWrite` rule), `omp/agent/LIFEOS_OMP_APPEND_SYSTEM.md`, and `omp/agent/agents/orchestrator.md`.
+  - Replace `async: true` guidance with `cmd &` (and `setsid -f` for detached jobs) across `LIFEOS_OMP_APPEND_SYSTEM.md`, `agents/orchestrator.md`, and `agents/task.md`.
+  - Audit `agents/orchestrator.md` and prompts for `sloppy` default edit mode, `git://show/<rev>:<path>` (replacing `read.rev`), `@int:` (replacing `@mcp:`), and `v19.6.1` shared subagent working trees.
+  - Audit `omp/agent/config.yml` & `lifeos-config.yml` `--config` layering for decoupled `modelPreset` vs. `modelRoles`, additive `disabledExtensions`, and lowered `mnemopi.denseMinCosine` (`0.65 → 0.5` for `qwen3-embedding`).
+  - Audit `omp/agent/extensions/` (`PrincipalIoExtension.ts`, `OmpHooksBridge.ts`, `EphemeralStatus.ts`, `LoopGuard.ts`) for `v19.4.10` conversation-scoped widgets/`onTerminalInput` (`session_switch` re-registration) and parallel tool execution (plus hook recursion guard stripping `LIFEOS_BRIDGE` / setting `OMP_BRIDGE_DISABLE=1` in `OmpHooksBridge.ts` & `bin/claude-shim.py`).
+- [x] **Full `omp` 19.6.1+ feature adoption & RPC hardening:**
+  - Handle `approval: true` on RPC `select` prompts (`src/mypai/rpc/process.py`, `src/mypai/gateway/rpc_process.py`) and verify 128 MiB stdout spool drain + `<30s` shutdown deadline.
+  - Adopt `omp -p --output-schema <json|path>` for strict JSON output in `peer-controller` (`config/gateway.yml`).
+  - Adopt `compaction.idleEnabled`, `task.agentMcp` / `skills` subagent allowlists where appropriate, and `ctx.ui.searchSelect` RPC fallback handling.
+- [x] **First-class Session Attribution & Session Titles:**
+  - Add `session_id` and `session_title` fields (plus `X-MyPAI-Session-Id` / `X-MyPAI-Session-Title` headers) to gateway request models, Postgres migration (`principal_approvals`, `principal_asks`, `principal_gateway_events`), and `principal-mcp`.
+  - Populate automatically from `PrincipalIoExtension.ts` (`pi.getSessionName()`), `NamedSessionManager` (`PI_RPC_EMIT_TITLE=1` + `history.db` `session_titles` lookup for active sessions & `daemon.sock` mesh peers), and Dagu workflow metadata.
+- [x] **Terminal inactivity escalation (`PrincipalIoExtension.ts`):**
+  - Add configurable idle timeout (e.g. 90 s) for unanswered interactive TTY tool approvals and `ask` prompts → escalate to Principal Gateway (GNOME Desktop / Signal / `:22085/ui`) and resolve the terminal prompt programmatically (`first answer wins`).
+- [x] **`~/agent-private/lifeos/AGENTS.md` cleanup:**
+  - Delegate via `peers-mcp` to a live local `lifeos` peer (preserving cloud privacy boundary) to audit and remove outdated rules so `lifeos` behaves consistently from `cwd=~/agent-private/lifeos` and any other directory.
+- **Upgrade & verify:** Run `POST /v1/system/upgrade` (`target="mypai"`); verify `make all`, `make bridge-test`, `make bridge-smoke`, `make docs`; smoke-test `omp` 19.6.1+ interactive & RPC sessions, `peer-controller` strict JSON, session title display in `/v1/overview`, and terminal inactivity escalation.
+
+---
+
+### `M2` — Authenticated Interactive `:22085/ui`, Seamless `/dagu/` Proxy & SSE Push (`M–L`, ~0.65 window — **This Week**, depends on `M1`)
+
+- [ ] **Agent-proof authentication & CSRF hardening:**
+  - Store gateway-only UI credential (`kpxc://mypai/mypai@gateway-ui.localhost`, injected strictly into `mypai-gateway` in `mypai.yml`, never into agent sandboxes).
+  - Support `/ui/login` (KeePassXC autofill) **and** 30 s one-time launch tickets issued by `mypai-desktop-bridge` (`/ui/auth?ticket=...` from `.desktop` launcher & GNOME notifications) → sets signed `HttpOnly; SameSite=Strict; Path=/` session cookie + per-session `X-UI-CSRF` token.
+  - Guard all mutating UI routes (`POST /ui/actions`, `/ui/presence`, `/ui/digest/*`, etc.) with session cookie + constant-time `X-UI-CSRF` + strict `Origin` / `Sec-Fetch-Site: same-origin` checks; log every mutation to `principal_gateway_events` (`source="ui"`, `channel="ui"`).
+- [ ] **Seamless authenticated Dagu proxy (`/dagu/*`):**
+  - Expose an authenticated reverse proxy in `mypai-gateway` at `/dagu/*` → `127.0.0.1:22080` (using Dagu `base_path` or clean subpath routing, preserving `workflow-mcp` `/mcp` access) injecting `Authorization: Basic` server-side so opening **Workflows (Dagu)** from `:22085/ui` never prompts for Basic Auth.
+- [ ] **Zero-polling SSE push (`GET /ui/events`):**
+  - Replace the 5 s `setInterval` poller with an in-process gateway event bus pushing SSE updates on state mutations (approvals, asks, notifications, presence/DND, sessions/turns, Dagu runs).
+  - Refresh heavy host snapshots (`Processes` / `Inference`) on tab open + manual **Refresh** button, with an opt-in `Auto-poll: Off (SSE) | 10s | 30s` dropdown active only when `document.visibilityState === "visible"`.
+- [ ] **Approved 5-Tab Control Plane Layout (`src/mypai/gateway/ui.py`):**
+  - **Header:** `SSE Live` status + last event time, clickable **Presence / DND** toggle, `Auto-poll` selector (default `Off`), **Refresh**, **Theme** (`System/Light/Dark`), **Sign Out**, and compact service pills including authenticated **Workflows (Dagu) ↗**.
+  - **Tab 1 — `Approvals & Questions`:** Interactive **Pending & Parked** cards (`Approve Once` / `Deny` / `Answer` / `Park` / `Cancel`, each showing **Session Title + Session ID / LLM**) + filterable **Recent History** (last 15 approved / answered / denied / timed-out items with session attribution and resolution channel).
+  - **Tab 2 — `Sessions`:** Renamed from *Unified Agents & Sessions*, displaying **Session Title**, type, LLM, status, PID, role/approver, turns, idle left, workspace — with **Recent RPC Turn Telemetry** folded directly beneath (clickable session-row filtering).
+  - **Tab 3 — `Activity`:** Renamed from *Deferred Digest & Routing Activity* — **Deferred Digest Queue** (with one-click **Deliver Digest Now** / **Mark Read**) + filterable **Routing & Notification Feed**.
+  - **Tab 4 — `Processes`:** `mypai.target` services & timers + `mypai.slice` process tree (architected to display `local-inference.target` & `local-inference.slice` automatically in Phase 8 `M1`).
+  - **Tab 5 — `Inference`:** Live `:21080` backend/model status + link to `:21080/ui` (extended with GPU VRAM/temp & S3 sleep status in Phase 8 `M1`).
+- **Upgrade & verify:** Run `POST /v1/system/upgrade` (`target="mypai"`); verify sandboxed agents cannot authenticate to `/ui` or `/ui/actions` (401/403), verify login + desktop-bridge one-time ticket + `/dagu/` zero-prompt open + SSE live updates + zero idle HTTP polling + `make all` & `make docs`.
+
+---
+
+### `M3` — Interactive & Non-Interactive A2UI + Unified Smart Request Lifecycle (`M`, ~0.50 window — **This Week**, depends on `M2`)
+
+- [ ] **Unified smart request lifecycle (`on_timeout` + `max_parked_seconds`):**
+  - Unify timeout behavior across `POST /v1/approvals` and `POST /v1/asks` with explicit `on_timeout: "park" | "expire"` and `max_parked_seconds: int | null`:
+    - **Approvals (single-item security boundaries, never pooled):** Support `mode="wait"` soft-wait → **auto-park** (`on_timeout="park"`, parked never approves, action stays blocked), guarded by a fail-closed **`max_parked_seconds` safety ceiling** (default `86400` / 24 h) and `on_timeout="expire"` for strict / `HIGH-RISK` gates (with `system_ops` `preflight_digest` TOCTOU re-check preserved).
+    - **Asks & interactive A2UI (multi-question / multi-input):** Default `on_timeout="park"` and `max_parked_seconds=null` (`mode="async"` never expires; `mode="wait"` soft-timeouts into `parked` with `async_follow_up=true` instead of dropping multi-field forms).
+- [ ] **Zero-XSS A2UI client renderer inside `:22085/ui` ([A2UI Design Note](a2ui-design-note.md)):**
+  - Implement strict allowlist component registry (`card`, `section`, `text`, `badge`, `kv_table`, `list`, `choice_group`, `text_input`, `toggle`, `action_bar`, `divider`; zero `innerHTML` on untrusted strings; unknown types fail closed to compact read-only preview / plain text).
+  - **Interactive A2UI:** Render full multi-field A2UI forms inside `Approvals & Questions` with authenticated `POST /ui/actions` validation and `409 Conflict` on already-resolved/expired records.
+  - **Non-interactive A2UI notifications:** Render read-only A2UI primitives (`card`, `section`, `text`, `badge`, `kv_table`, `list`, `divider`, stripping interactive controls) inside the `Activity` tab (both Deferred Digest queue and Live Feed).
+- [ ] **`omp` HTML `<form>` & `<booldeck>` → A2UI bridge:**
+  - Extend `src/mypai/gateway/form_bridge.py` and `PrincipalIoExtension.ts` so multi-question `omp` `<form>` and `<booldeck>` swipe-deck asks translate cleanly into `ui_surface` for `:22085/ui`, while preserving deterministic GNOME Desktop (Libadwaita) and Signal fallbacks.
+- **Upgrade & verify:** Run `POST /v1/system/upgrade` (`target="mypai"`); unit-test XSS rejection, `409` idempotency, Approval soft-wait auto-park + 24 h ceiling, Ask auto-park, `<booldeck>` → A2UI round-trip, and non-interactive A2UI notifications; run `make all` & `make docs`.
+
+---
+
+### `M4` — Signal Rich Features (`S–M`, ~0.35 window — **Stretch This Week / Early Next**, depends on `M3`)
+
+- [ ] **Rich link previews & rendered preview cards (`link_preview` + PNG renderer):**
+  - Expose `link_preview` (`url`, `title`, `description`, `thumbnail_path` / `base64_thumbnail`) and optional `render_preview_card` on `POST /v1/notifications`, `principal-mcp` (`principal_notify`), and `SignalChannel.send_message()` (`/v2/send`).
+  - Build a lightweight pure-Python PNG/SVG card renderer (Pillow / SVG — zero headless browser bloat) to render A2UI `ui_surface` notifications or structured cards cleanly: attaches as `link_preview.base64_thumbnail` when a clickable URL is present, or as an inline image attachment (`base64_attachments`) when no URL is supplied.
+- [ ] **In-place message edits (`edit_timestamp`):**
+  - Wire `/v2/send` `edit_timestamp` in `SignalChannel` so Approvals and Asks resolved via `:22085/ui`, Desktop, or `peer-controller` update the original Signal message in place (e.g. `✅ Approved via UI`, `❌ Denied`) instead of leaving stale prompts or spamming extra messages.
+- [ ] **Full native `signal-cli` capabilities:**
+  - Wire JSON-RPC `--voice-note` for outbound TTS audio so Signal displays the native voice-note waveform player.
+  - Expose `view_once` (sensitive one-time images) and `--no-urgent` (quiet delivery flag).
+  - Parse inbound `dataMessage.previews` and `mentions` in `parse_signal_envelope()`.
+- **Upgrade & verify:** Run `POST /v1/system/upgrade` (`target="mypai"`); verify live Signal delivery of a clickable `link_preview` with rendered thumbnail, a standalone A2UI PNG card, an in-place `edit_timestamp` resolution update, and a native voice-note TTS message; run `make all` & `make docs`.
+
+---
+
+### Phase 7 Closing Gate — Cumulative Regression Gate (`S`, ~0.20 window)
+
+- [ ] Re-run full `Phases 0 → 7` checks: `sandbox-ctl`, `local-tools-mcp`, `peers-mcp`, `mypai-principal-gateway` + authenticated `:22085/ui` + `/dagu/` proxy + SSE push + A2UI + smart auto-park + Signal rich features, `Dagu` + `workflow-mcp`, `omp` 19.6.1+ (`bridge-test`, `bridge-smoke`), `make all`, and `make docs`.
+- [ ] Archive completed Phase 7 summary into [History](history.md).
+
+---
+
+## Phase 8 — Confined Local Inference, Sandbox Tightening, Strata `0.2.31` & Live Voice Streaming
+
+### Roadmap Overview
+
+| Milestone | Scope | Size | Est. Budget | Depends On |
+| :--- | :--- | :---: | :---: | :--- |
+| **`M1`** | `local-inference.yml` Confined Migration, `:22085/ui` Inference Panel, Non-Polling `:21080/ui` & Multilingual Kokoro TTS | **L** | ~0.75 window | Phase 7 `M2` |
+| **`M2`** | Sandbox Tightening Audit (`mypai`, `signal`, `syncthing`, `local-inference`) & Strata `0.2.31` Submodule Maintenance | **M** | ~0.45 window | Phase 8 `M1` |
+| **`M3`** | Live Bidirectional Audio Voice Streaming (`local-router.py`) | **M–L** | ~0.65 window | Phase 8 `M1` |
+| **Gate** | Phase 8 Cumulative Regression Gate (`Phases 0 → 8`) | **S** | ~0.25 window | Phase 8 `M1`–`M3` |
+
+---
+
+### Phase 8 `M1` — `local-inference.yml` Confined Migration, `:22085/ui` Inference Panel, Non-Polling `:21080/ui` & Multilingual Kokoro TTS (`L`, ~0.75 window)
+
+- [ ] **`sandbox-ctl` resource-limit knobs:** Add optional `limit_memlock`, `limit_as`, `limit_data`, and `limit_rss` directives to `sandbox-ctl` v2 `services:` so GPU/HIP inference engines run cleanly inside confined sandboxes.
+- [ ] **Code migration & confined `local-inference.yml`:**
+  - Move `local-router.py`, `local-router-ui.html`, `strata-launcher.py`, `kokoro-ctl.py`, and active engine configs out of `submodules/agents-shared` into `mypai`.
+  - Create declarative `local-inference.yml` (`local-inference.{slice,target}`, **confined `services:`** with zero real-`$HOME` visibility, `hardware: true`, `ipc_share: true`, RO `/opt/rocm` + `/data/public/machine-learning`, RW NVMe spill dir, and exposed `$XDG_RUNTIME_DIR` marker dir for `strata-reclaimed`) covering router `:21080`, Strata `:20080`, embed `:20082`, rerank `:20086`, STT `:20090`, TTS `:20095`, and image `:20100`.
+  - Wire `target="local-inference"` into Principal Gateway `/v1/system/{upgrade,restart}`.
+  - Preserve and re-verify S3 sleep hook (`/usr/lib/systemd/system-sleep/local-chat-strata.sh` + `SIGUSR1` spill-then-clear + `/run/user/<uid>/strata-reclaimed`).
+- [ ] **Non-polling `local-router.py` GUI (`:21080/ui`):**
+  - Default `refreshInterval` to **Off (Manual)** (never destroying/rebuilding charts when idle), add lightweight SSE `/v1/events` push on request completion or backend health flip, and keep 10 s / 30 s as opt-in.
+- [ ] **Complete `:22085/ui` `Processes` & `Inference` tabs:**
+  - Parameterize `mypai-desktop-bridge` inspector (`src/mypai/desktop/inspector.py`) to report `local-inference.target` units, `local-inference.slice` process tree, live GPU VRAM & junction temperature, S3 sleep hook state, and `:21080` backend/model/slot telemetry.
+- [ ] **Upgrade `kokoro-ctl.py` (`:20095`, 0 MiB VRAM multilingual DE + EN):**
+  - Add automatic DE/EN text language detection, mixed-language DE+EN sentence splitting, unified German voice defaults (`df_kerstin` / `df_victoria`), and `mp3` (`audio/mpeg`) + `opus` output for universal Signal voice-note playback.
+- **Upgrade & verify:** Stop legacy `local-inference.sh` units; run `POST /v1/system/upgrade` (`target="local-inference"` and `target="mypai"`); verify all `:21080` endpoints, DE+EN mixed-language TTS via Signal & `local-tools-mcp`, S3 suspend/resume VRAM reclaim, non-polling `:21080/ui`, and `:22085/ui` `Processes` + `Inference` tabs.
+
+---
+
+### Phase 8 `M2` — Sandbox Tightening Audit & Strata `0.2.31` Submodule Maintenance (`M`, ~0.45 window)
+
+- [ ] **Full sandbox tightening audit (`mypai.yml`, `signal.yml`, `syncthing.yml`, `local-inference.yml`):**
+  - Audit every sandboxed service and profile to guarantee **zero real-`$HOME` visibility** and minimal mounts/capabilities.
+  - Drop unused inherited capabilities on `mypai.yml` services (e.g. remove `audio`, `hardware`, and `pid_share` from services like `mypai-dagu` that do not need them); audit whether `syncthing.yml` config/state mounts can tighten further into `persistent_home`.
+  - Add automated sandbox-confinement regression tests.
+- [ ] **`submodules/aur-packages` Strata `0.2.31.r99.ga88dd18` upgrade:**
+  - Regenerate `strata-version-commit.patch` and `strata-clear-cache.patch` via the snapshot-chain workflow at `0.2.31.r99.ga88dd18`.
+  - Enable `-DSTRATA_HIP_WAVE32_KERNELS=ON` and add standalone `strata-q4-lite` (`-DQ4LITE_HIP=ON`, `gfx1030;gfx1100`); skip `strata-ling32` unless needed later.
+  - Build, verify (`strata --version`, zero `libggml`/`libllama` linkage, `CLEAR_CACHE` strings, `namcap`), install, and commit `research/strata-status*` + `scripts/update-strata-status.py` in `submodules/aur-packages`.
+- **Upgrade & verify:** Run `POST /v1/system/upgrade` (`target="all"`); verify every sandbox passes confinement checks and Strata `0.2.31` serves + survives S3 sleep cleanly; run `make all` & `make docs`.
+
+---
+
+### Phase 8 `M3` — Live Bidirectional Audio Voice Streaming (`M–L`, ~0.65 window)
+
+- [ ] **Real-time voice streaming in `local-router.py`:**
+  - Add WebSocket / OpenAI-Realtime-compatible bidirectional voice endpoint combining streaming STT (`:20090`), VAD + barge-in cancellation, streaming LLM (`:20080`), and chunked low-latency TTS (`:20095`, `<250 ms` TTFA).
+- **Upgrade & verify:** Run `POST /v1/system/upgrade` (`target="local-inference"`); run automated WebSocket streaming & barge-in tests plus live DE/EN voice round-trip; run `make all` & `make docs`.
+
+---
+
+### Phase 8 Closing Gate — Cumulative Regression Gate (`S`, ~0.25 window)
+
+- [ ] Re-run full `Phases 0 → 8` checks (`sandbox-ctl` + confinement audit, `local-tools-mcp`, `peers-mcp`, `mypai-principal-gateway` + `:22085/ui` + `/dagu/` + A2UI + Signal rich features, `Dagu` + `workflow-mcp`, confined `local-inference.target` + Strata `0.2.31` + S3 sleep + multilingual Kokoro TTS + live voice streaming, `make all`, `make docs`).
+- [ ] Archive completed Phase 8 summary into [History](history.md).
+
+---
+
+## Deferred Backlog (Phase 9+ / On-Demand)
+
+- **A2A (Agent-to-Agent protocol):** Evaluate & add Agent Card (`/.well-known/agent.json`) and A2A task bridge once a concrete external A2A peer use case exists.
+- **AUR `mypai` PKGBUILD:** Package `mypai` (`pamac build mypai`) on top of the stabilized Phase 8 self-contained deployment layout.
+- **Deferred tool / skill evaluations (prefer lean skills built from MCP source unless live MCP state is genuinely required):**
   - `storytold/figcraft` (`figcraft-cli` / MCP) — only if native vector/UI prototyping beyond `diagram-design-plugin` is needed.
-  - `souzatharsis/podcastfy` / `podcastfy-generator-skill` — revisit after Phase 7 multilingual TTS swap (`:20095`) or extend `multimodal-ingest.yaml` locally.
+  - `souzatharsis/podcastfy` / `podcastfy-generator-skill` — revisit after Phase 8 `M1` multilingual Kokoro TTS upgrade (`:20095`) or extend `multimodal-ingest.yaml` locally.
   - `storytold/craft-anything` — opt-in/on-demand reverse-engineering tooling (avoid global 320+ MCP tool bloat).
   - `slettmayer/geosphere-mcp-server` (Vienna / Austria AROME & INCA weather/storm/AQI) — build a lean shared skill using GeoSphere's public API / MCP source unless live MCP state is needed.
   - `Arize-ai/phoenix` — local OTel/OpenInference trace waterfalls & prompt/model regression evals (`:6006`) if needed beyond Pulse (`:31337`).
-
-## Documentation / MkDocs → Zensical Migration
-
-- **Material for MkDocs EOL:** May 5, 2027. Maintained successor: **Zensical** (https://zensical.org/docs/compatibility/mkdocs/migration/).
-- **Status (tested `zensical 0.1.3`):** Builds `mkdocs.yml` cleanly in strict mode (`0.21s`, 0 warnings); Mermaid, search, and `docs/stylesheets/extra.css` (hidden right TOC + `90rem` `.md-grid`) all work out of the box.
-- **Current state:** `docs/index.md` is now decoupled from `README.md`, eliminating the `include-markdown` relative-URL rewriting blocker. We are keeping MkDocs Material intentionally for now; switch to Zensical whenever desired (can drop `include-markdown` from `mkdocs.yml` when doing so).
+- **MkDocs → Zensical Migration:**
+  - **Material for MkDocs EOL:** May 5, 2027. Maintained successor: **Zensical** (<https://zensical.org/docs/compatibility/mkdocs/migration/>).
+  - **Status (tested `zensical 0.1.3`):** Builds `mkdocs.yml` cleanly in strict mode (`0.21s`, 0 warnings); Mermaid, search, and `docs/stylesheets/extra.css` (hidden right TOC + `90rem` `.md-grid`) all work out of the box.
+  - **Current state:** `docs/index.md` is decoupled from `README.md`, eliminating the `include-markdown` relative-URL rewriting blocker. Keeping MkDocs Material intentionally for now; switch to Zensical (or another MkDocs theme) closer to EOL and drop `include-markdown` from `mkdocs.yml` when doing so.

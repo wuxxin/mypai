@@ -1,6 +1,6 @@
-# Oh-My-Pi (`omp` 19.4.1+) Runtime Configuration, Roster, `eval` & `omp_rpc`
+# Oh-My-Pi (`omp` 19.6.1+) Runtime Configuration, Roster, `eval` & `omp_rpc`
 
-Reference for `omp`'s runtime configuration layering, prompt assembly, specialist agent roster, shared skills and slash commands, `eval` persistent kernel / loopback bridge, the `omp_rpc` Python SDK, and long-term memory. Grounded against the local `submodules/aur-packages/oh-my-pi-git/src/oh-my-pi/` checkout (`19.4.1.r122.gb90846d`).
+Reference for `omp`'s runtime configuration layering, prompt assembly, specialist agent roster, shared skills and slash commands, `eval` persistent kernel / loopback bridge, the `omp_rpc` Python SDK, and long-term memory. Grounded against the local `submodules/aur-packages/oh-my-pi-git/src/oh-my-pi/` checkout (`19.6.1.r137.g53f784a`).
 
 > For the full cross-harness calling contract across Interactive TUI/GUI, Tier A (`bin/claude-shim.py`), Tier B (`bin/omp-call` / `bin/agy-call` with `--ephemeral` / `--workflow`), Tier C (`omp --mode rpc` / `agy acp`), and verified CLI/MCP invariants, see [Execution Tiers](execution-tiers.md).
 
@@ -14,14 +14,23 @@ Project `<repo>/.omp/config.yml` deep-merges over `~/.omp/agent/config.yml` (arr
 
 - **`tools.commands` / `tools.commandDocs: inline`** (`19.1.0+`, replaced `tools.xdev*`): mounts discoverable tools as bash commands (`<tool> --help`, `<tool> <args>`, docs via `help://<tool>/<topic>`).
 - **`computer.takeover: fallback`** (`19.1.1+`, replaced `computer.backgroundFallback`).
-- **`mcp.shared: true` / `mcp.idleStopMinutes: 5`** (`19.1.0+` defaults): per-user `omp` daemon hosts MCP servers with lazy startup and cached discovery; `/mcp list`, `o2ctl mcp` (`19.4.0+` runtime mount/reconnect/unmount), and `omp ps` inspect and manage live state.
+- **`mcp.shared: true` / `mcp.idleStopMinutes: 15`** (`19.1.0+` defaults): per-user `omp` daemon hosts MCP servers with lazy startup and cached discovery; `/mcp list`, `o2ctl mcp` (`19.4.0+` runtime mount/reconnect/unmount), and `omp ps` inspect and manage live state.
 - **`toolInterceptor.enabled: true`** (`19.4.1+`): pre-approval regex + `judge`-model tool steering (runs after extension `tool_call` hooks and before `tool_approval_requested`); uses `modelRoles.judge` (`llama.cpp/qwen3.8-flash-next:medium`).
 - **`task.crossInstance: true`** (`19.4.1+` includes `--mode rpc`): same-folder `omp` instances list via `agent://peers` and message each other via `agent://<pid>`.
 - **`task.maxRecursionDepth: 2`**: explicitly pinned in `omp/agent/config.yml` (upstream default changed to `1` in `19.4.0`).
 - **`eval.tools.enabled: true`**: explicitly enabled for the `omp_rpc` loopback bridge (upstream default flipped to `false` in `19.2.0`).
 - **`/schedule`** (`19.4.0+`): interactive session-scoped deferred prompts (`duration`, clock time, or `reset`), stored in the session JSONL and fired via in-process `setTimeout` only while the TUI is open or on resume (no daemon / no RPC firing).
-- **`statusLine`**: `preset: custom` with `leftSegments: [vim, model, mode, path, git, pr, tree]` and `rightSegments: [session_name, token_total, cost, context_pct]`.
-- **`compaction`**: `methodOrder: [snapcompact, remote, soft]`, `thresholdPercent: 85`, `handoffSaveToDisk: true`.
+- **`statusLine`**: `preset: custom` with `leftSegments: [pi, mode, model, path, git]` and `rightSegments: [subagents, status, context_pct, session_name]`.
+- **`compaction`**: `methodOrder: [snapcompact, remote, soft]`, `thresholdPercent: 85` (`70` in `lifeos-config.yml`), `idleEnabled: true` (`19.5.0+` idle compaction), `handoffSaveToDisk: true`.
+- **`mnemopi.denseMinCosine: 0.5`** (`19.5.1+`): lowered from `0.65` to match Qwen3-Embedding (`qwen3-embedding`) cosine range.
+- **`ask.timeout: 90`** (`omp/agent/config.yml`): unanswered TTY `ask` prompts time out after `90 s` so `PrincipalIoExtension.ts` can escalate them asynchronously to Principal Gateway (`0` disables).
+- **`19.6.1+` (`19.6.1.r137.g53f784a`) compatibility & runtime shifts:**
+
+  - **Background jobs (`19.4.10+`):** `bash.autoBackground`, `eval.autoBackground`, `bash.reapBackground`, `async.enabled`, and `bash`'s `async: true` parameter were removed (`bash` and `eval` share a 60 s foreground window; use `cmd &` to background or `setsid -f` for detached jobs). `omp/agent/lifeos-config.yml` retains `async.widgets: false`.
+  - **Mid-turn `out://` removed (`19.6.1`):** `out://` and `out.enabled` were removed; agents reply in their final message (and `out://` references were removed from `toolInterceptor` `evalWrite` and prompts).
+  - **Internal URIs & mentions (`19.5.0`–`19.6.0`):** `git://show/<rev>:<path>` replaces `read.rev`; `@int:` replaces `@mcp:` for integration resource/prompt mentions.
+  - **Edit mode & shared subagent trees (`19.5.0`–`19.6.1`):** Default edit mode is `sloppy`; `v19.6.1` subagents share a working tree by default (avoid parallel overlapping edits to the same file and run validation once per wave).
+  - **Config layering & presets (`19.4.11`–`19.6.1`):** `modelPreset` is decoupled from `modelRoles`, `disabledExtensions` is additive across `--config` layers (`[]` clears), and `omp -p --output-schema <json|path>` (`19.5.1+`) enforces strict JSON output (used by `peer-controller` in [`config/gateway.yml`](../config/gateway.yml)).
 
 ### System Prompt Assembly
 
@@ -60,15 +69,17 @@ flowchart TD
 | Agent | Model Role | Role & Primary Scope |
 | :--- | :--- | :--- |
 | **`@orchestrator`** | `@orchestrator` | Primary coordinator: epic planning (`propose`), specialist delegation, diff verification (symlinked to `APPEND_SYSTEM.md`) |
-| **`@scout`** | `@smol` | Rapid codebase explorer, read-only symbol mapper, `ast_grep` / dependency survey |
+| **`@scout`** | `@smol` | Rapid codebase explorer, read-only symbol mapper, `ast_grep` / dependency survey (`mcp: []`) |
 | **`@debugger`** | `@slow` | Forensic root-cause investigator, 4-phase debugging, DAP (`debug`), crash/log forensics |
-| **`@reviewer`** | `@slow` | Multi-perspective code quality & cross-boundary reviewer (`pr://` / `github`), P0–P3 findings |
-| **`@security-reviewer`** | `@slow` | Security auditor, tainted data-flow tracer, auth invariants, `security_scan` |
+| **`@reviewer`** | `@slow` | Multi-perspective code quality & cross-boundary reviewer (`pr://` / `github`), P0–P3 findings (`mcp: []`) |
+| **`@security-reviewer`** | `@slow` | Security auditor, tainted data-flow tracer, auth invariants, `security_scan` (`mcp: []`) |
 | **`@task`** | `@task` | General-purpose implementation worker: multi-file edits, `lsp` refactors, `ast_edit`, tests |
 | **`@writer`** | `@smol` | Technical docs, OpenAPI schemas, changelogs, memorybank distillation |
-| **`@librarian`** | `@smol` | External API/library researcher and upstream source verifier (`github`, `web_search`) |
+| **`@librarian`** | `@smol` | External API/library researcher and upstream source verifier (`github`, `web_search`, `mcp: []`) |
 | **`@designer`** | `@designer` | UI/UX specialist: token-first CSS/HTML, accessibility, `browser` verification, `generate_image` |
 | **`@patcher`** | `@smol` | Ultra-fast mechanical patcher for tiny single-file fixes, typos, and narrow `ast_edit` codemods |
+
+Read-only specialists (`scout`, `reviewer`, `security-reviewer`, `librarian`) explicitly set `mcp: []` in their agent frontmatter (`19.4.9+`) so subagents do not mount external MCP servers unless needed.
 
 ### Shared Skills & Plugins (`skills/`, `plugins/`)
 
@@ -95,7 +106,7 @@ Deployed to both `~/.omp/agent/` and `~/.gemini/config/` (with per-harness overr
 
 ## 3. The `eval` Tool & Loopback Bridge
 
-`omp`'s `eval` tool runs persistent, session-scoped **Python** and **JavaScript (Bun)** kernels (`python.kernelMode: session`, `eval.autoBackground.enabled: true`, default 30 s cell deadline) wired back into `omp`'s native tools via a **loopback IPC bridge**:
+`omp`'s `eval` tool runs persistent, session-scoped **Python** and **JavaScript (Bun)** kernels (`python.kernelMode: session`, sharing `bash`'s 60 s foreground deadline after `eval.autoBackground` removal in `19.4.10`) wired back into `omp`'s native tools via a **loopback IPC bridge**:
 
 - **Persistent state:** Imports (`pandas`, `numpy`, `torch`), variables, and dataframes survive across turns. Supports IPython magics (`%pip`, `%time`, `%timeit`, `%%bash`, `!cmd`).
 - **Programmatic tool calling:** Prelude exposes `tool.*` / `read()`, `write()`, `browser.*`, `dsm.*`, `commit.*`, `judge.*`, `wait()` (`agent://id` supported in `19.1.1+`) inside code cells so multi-step search/parse/verify loops run in one turn without round-tripping raw data through the LLM.
@@ -117,6 +128,10 @@ async with RpcClient(cwd="/path/to/repo") as client:
 
 - **Key capabilities (`19.1.0+`):** Remote model picker, thinking-level/role selection, `auto` thinking, `steer`/`follow_up`/`abort`/resume controls, and `config_warnings_changed`/`advisor_cost_changed`/`advisor_yielded` events (`#20254`).
 - **Breaking in `19.1.0`:** RPC hosts must handle the `ask` tool as one complete HTML-form `form` request and return submitted data or cancellation (field-by-field prompts were removed).
+- **Title emission & `history.db` (`19.5.0+`):** `OmpRpcProcess` exports `PI_RPC_EMIT_TITLE=1` so `omp` emits `extension_ui_request` (`method="setTitle"`) frames, and `read_omp_session_titles()` (`src/mypai/rpc/process.py`) queries `$OMP_AGENT_DIR/history.db` (`~/.omp/agent/history.db`) `session_titles` read-only for active sessions and `daemon.sock` peers.
+- **RPC approvals & `searchSelect` fallback (`19.5.1+`–`19.6.1`):** `is_rpc_approval_select()` handles `select` prompts marked `approval: true` through `PrincipalRoutingEngine` (`pick_approval_select_option()`), while `RPC_UNHANDLED_DIALOG_METHODS` cancels unsupported interactive prompts (including `19.6.1` `searchSelect`) cleanly so `omp` never hangs.
+- **Bounded shutdown (`19.4.4+`):** `OmpRpcTransport.shutdown_eof()` drains stdout to EOF and caps the combined EOF + `SIGTERM` wait to `RPC_SHUTDOWN_DEADLINE_S = 25.0` — strictly under `omp`'s 30 s hard shutdown deadline (and 128 MiB stdout spool limit).
+- **Strict JSON one-shot mode (`19.5.1+`):** `omp -p --output-schema <json|path>` enforces schema-constrained JSON output for stateless subprocesses (used by `peer-controller` in [`config/gateway.yml`](../config/gateway.yml)).
 - Full upstream protocol spec is installed at `/usr/share/doc/oh-my-pi/rpc.md`.
 
 ---
@@ -128,7 +143,7 @@ Primary long-term memory is `omp`'s built-in **Mnemopi** store (`memory.backend:
 - **Scoping:** `per-project-tagged` (project-local writes + global recall visibility).
 - **Automatic hooks:** `autoRetain: true`, `autoRecall: true` in [`omp/agent/config.yml`](../omp/agent/config.yml) for normal `omp` coding sessions (`omp >=19.4.1` adds a 10 s keyword-recall fallback if `local-embedding` is busy; `omp/agent/config.yml` sets `advisor.enabled: false`). **Disabled on LifeOS** via [`omp/agent/lifeos-config.yml`](../omp/agent/lifeos-config.yml) (deployed alongside `WATCHDOG.{yml,md}` and loaded by `bin/lifeos` / `omp-call --local --lifeos` from any caller CWD, enabling `advisor.enabled: true` + `skills.customDirectories: ["~/.omp/skills"]`; additionally forced `memory.backend: off` by `omp-call --local --lifeos --ephemeral`, since LifeOS owns its own `USER/MEMORY` + Harvest/Pulse pipeline).
 - **Graph & linking:** `polyphonicRecall: true`, `proactiveLinking: true`.
-- **Embeddings:** Local `qwen3-embedding` via `http://127.0.0.1:21080/v1` (no local ONNX daemon spawned), with `embeddingQueryPrefix` configured for Qwen3-Embedding's asymmetric instruct format.
+- **Embeddings:** Local `qwen3-embedding` via `http://127.0.0.1:21080/v1` (no local ONNX daemon spawned), with `denseMinCosine: 0.5` (`omp >=19.5.1` Qwen3 default) and `embeddingQueryPrefix` configured for Qwen3-Embedding's asymmetric instruct format.
 - **Extraction/consolidation LLM:** `llmMode: smol` (uses configured `smol` role).
 
 > **Historical note — Retired Hindsight fallback (`:28888`):** Hindsight (`:28888`, worker `:28889`, `omp/agent/memorybanks/`, managed via [`bin/membank-ctl`](../bin/membank-ctl)) was retired on 2026-11-17 in favor of Mnemopi and remains inactive.

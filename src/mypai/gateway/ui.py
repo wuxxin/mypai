@@ -22,7 +22,11 @@ from mypai.gateway.db import GatewayDatabase
 from mypai.gateway.polls import PollService
 from mypai.gateway.presence import PrincipalPresenceState
 from mypai.gateway.routing import PrincipalRoutingEngine
-from mypai.rpc.process import iso_utc
+from mypai.rpc.process import (
+    extract_session_id_from_file,
+    iso_utc,
+    read_omp_session_titles,
+)
 
 if TYPE_CHECKING:
     from mypai.gateway.sessions import NamedSessionManager
@@ -136,6 +140,10 @@ def _serialize_event(ev: dict[str, Any]) -> dict[str, Any]:
         out["type"] = out.get("caller_type")
     if "llm" not in out:
         out["llm"] = None
+    if "session_id" not in out:
+        out["session_id"] = None
+    if "session_title" not in out:
+        out["session_title"] = None
     return out
 
 
@@ -321,12 +329,21 @@ async def build_overview(
     # Build unified flat `ps`-like agents & sessions table
     agents: list[dict[str, Any]] = []
     session_statuses = sessions.status() if sessions is not None else [chat.status()]
+    omp_session_titles = read_omp_session_titles()
     seen_pids: set[int] = set()
     for st in session_statuses:
         pid = st.get("pid")
         if isinstance(pid, int):
             seen_pids.add(pid)
         sess_name = str(st.get("name") or "chat")
+        sid = st.get("session_id")
+        sid_str = str(sid).strip() if isinstance(sid, str) and sid.strip() else None
+        raw_stitle = st.get("session_title")
+        stitle = (
+            str(raw_stitle).strip()
+            if isinstance(raw_stitle, str) and raw_stitle.strip()
+            else (omp_session_titles.get(sid_str) if sid_str else None)
+        )
         agents.append(
             {
                 "id": f"session:{sess_name}",
@@ -336,7 +353,9 @@ async def build_overview(
                 "llm": "local",
                 "created_at": st.get("started_at"),
                 "kind": str(st.get("kind") or "session"),
-                "title": sess_name,
+                "title": stitle or sess_name,
+                "session_id": sid_str,
+                "session_title": stitle,
                 "status": str(st.get("state") or "idle").lower(),
                 "busy": bool(st.get("busy")),
                 "cwd": st.get("cwd"),
@@ -355,9 +374,17 @@ async def build_overview(
             continue
         raw_state = peer.get("state")
         state_obj: dict[str, Any] = raw_state if isinstance(raw_state, dict) else {}
-        title = str(state_obj.get("title") or peer.get("title") or f"pid:{pid}")
-        is_gui = "antigravity" in title.lower()
+        peer_sid = str(
+            state_obj.get("sessionId") or peer.get("sessionId") or ""
+        ).strip() or extract_session_id_from_file(
+            state_obj.get("sessionFile") or peer.get("sessionFile")
+        )
+        db_title = omp_session_titles.get(peer_sid) if peer_sid else None
+        raw_title = str(state_obj.get("title") or peer.get("title") or "").strip()
+        is_gui = "antigravity" in raw_title.lower()
         harness = "antigravity" if is_gui else "omp"
+        session_title = db_title or (raw_title if raw_title and raw_title != f"pid:{pid}" else None)
+        display_title = session_title or raw_title or f"pid:{pid}"
         agents.append(
             {
                 "id": f"pid:{pid}",
@@ -368,7 +395,9 @@ async def build_overview(
                 "created_at": _epoch_to_iso(
                     state_obj.get("createdAt") or state_obj.get("lastActivity")
                 ),
-                "title": title,
+                "title": display_title,
+                "session_id": peer_sid,
+                "session_title": session_title,
                 "status": str(state_obj.get("status") or "active").lower(),
                 "busy": str(state_obj.get("status") or "").lower()
                 in ("running", "busy", "working"),
@@ -383,7 +412,8 @@ async def build_overview(
         )
 
     for run in active_runs:
-        short_id = str(run.get("dagRunId", ""))[:8]
+        full_run_id = str(run.get("dagRunId", "") or "")
+        short_id = full_run_id[:8]
         wf_name = str(run.get("name") or "workflow")
         worker_hint = f"{wf_name} {run.get('workerId') or ''}".lower()
         agents.append(
@@ -395,6 +425,8 @@ async def build_overview(
                 "llm": "cloud" if "cloud" in worker_hint else "local",
                 "created_at": run.get("startedAt"),
                 "title": wf_name,
+                "session_id": f"dagu:{wf_name}:{full_run_id}" if full_run_id else None,
+                "session_title": wf_name,
                 "status": str(run.get("status") or "running").lower(),
                 "busy": str(run.get("status") or "").lower() == "running",
                 "cwd": None,
@@ -418,6 +450,8 @@ async def build_overview(
                 "risk": ap.get("risk", "normal"),
                 "source": ap.get("source", ""),
                 "title": ap.get("title", ""),
+                "session_id": ap.get("session_id"),
+                "session_title": ap.get("session_title"),
                 "routing_target": ap.get("routing_target") or ap.get("channel"),
                 "delegated_to": ap.get("delegated_to"),
                 "expires_at": ap.get("expires_at"),
@@ -434,6 +468,8 @@ async def build_overview(
                 "risk": "normal",
                 "source": pl.get("source", ""),
                 "title": pl.get("question", ""),
+                "session_id": pl.get("session_id"),
+                "session_title": pl.get("session_title"),
                 "routing_target": pl.get("routing_target") or pl.get("channel"),
                 "delegated_to": pl.get("delegated_to"),
                 "expires_at": pl.get("expires_at"),

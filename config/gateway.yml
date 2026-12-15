@@ -46,6 +46,31 @@ routing:
       - "--no-skills"
       - "--no-context-files"
       - "--no-rules"
+    output_schema:
+      type: object
+      properties:
+        decision:
+          type: string
+          enum:
+            - approve
+            - deny_adjust
+            - deny_violation
+            - escalate_principal
+            - escalate_high_risk
+        reason:
+          type: string
+        cited_rule:
+          type:
+            - string
+            - "null"
+        answer:
+          type:
+            - string
+            - "null"
+      required:
+        - decision
+        - reason
+      additionalProperties: false
     timeout_seconds: 30.0
 
 signal:
