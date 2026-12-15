@@ -53,6 +53,12 @@ class ControllerVerdict:
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
+    def to_public_dict(self) -> dict[str, Any]:
+        """Serialized verdict safe for HTTP responses (omits raw LLM output)."""
+        d = asdict(self)
+        d.pop("raw", None)
+        return d
+
 
 def parse_controller_verdict(raw: str, *, is_ask: bool = False) -> ControllerVerdict:
     """Parse strict JSON verdict from controller; fails safe to escalate_principal on any violation."""
@@ -279,10 +285,14 @@ class DesktopBridgeClient:
         target: str | None = None,
         *,
         approval_id: str = "",
+        expected_digest: str | None = None,
     ) -> tuple[int, dict[str, Any]]:
+        payload: dict[str, Any] = {"target": target or "mypai", "approval_id": approval_id}
+        if expected_digest:
+            payload["expected_digest"] = expected_digest
         return await self._post_with_status(
             "/v1/system/upgrade",
-            {"target": target or "mypai", "approval_id": approval_id},
+            payload,
             timeout=20.0,
         )
 
@@ -321,6 +331,7 @@ class PrincipalRoutingEngine:
         self._sessions = sessions
         self._controller_runner = controller_runner
         self._desktop = desktop_bridge or DesktopBridgeClient(config.presence.desktop_bridge_socket)
+        self._dispatched_system_ops: set[str] = set()
         self._presence.set_return_callback(self._handle_presence_return)
         if hasattr(self._approvals, "set_on_resolved"):
             self._approvals.set_on_resolved(self._on_item_resolved)
@@ -333,6 +344,10 @@ class PrincipalRoutingEngine:
             await self._desktop.close_request(req_id)
         elif isinstance(item.get("desktop_notification_id"), int):
             await self._desktop.close_notification(int(item["desktop_notification_id"]))
+
+        # Unified atomic system_op dispatch for every approval resolution path (Signal, /approve, desktop, API)
+        if str(item.get("status") or "") == "approved":
+            await self._dispatch_system_op_if_present(item)
 
         # Deliver unparked ask answers asynchronously to their originating session
         raw_meta = item.get("metadata")
@@ -444,13 +459,12 @@ class PrincipalRoutingEngine:
         source: str,
         metadata: dict[str, Any] | None = None,
     ) -> str | None:
-        """Resolve the configured approver (stateless routing.controller or enabled session with approver=null)."""
+        """Resolve the configured approver strictly from server-side session config (never caller metadata)."""
         meta = metadata or {}
         origin_name = str(meta.get("session") or source or "").strip()
-        explicit = meta.get("approver")
-        approver_name = str(explicit).strip() if explicit else None
+        approver_name: str | None = None
 
-        if not approver_name and origin_name and self._sessions is not None:
+        if origin_name and self._sessions is not None:
             origin_sess = self._sessions.get(origin_name)
             if origin_sess is not None:
                 approver_name = origin_sess.session_config.approver
@@ -1015,6 +1029,16 @@ class PrincipalRoutingEngine:
         footer: str = "",
     ) -> dict[str, Any]:
         """Route a structured `ask` request through optional controller delegation, PARKED, or poll/Signal."""
+        if idempotency_key and self._db is not None:
+            existing_ask = await self._db.pool.fetchrow(
+                "SELECT * FROM principal_asks WHERE idempotency_key = $1",
+                idempotency_key,
+            )
+            if existing_ask is not None:
+                out_existing = _row_to_dict(existing_ask)
+                out_existing.setdefault("async_follow_up", out_existing.get("status") == "parked")
+                return out_existing
+
         clean_options = [o.strip() for o in (options or []) if o.strip()]
         meta = dict(metadata or {})
         if ui_surface is not None:
@@ -1035,7 +1059,7 @@ class PrincipalRoutingEngine:
                 options=clean_options,
                 metadata=meta,
             )
-            meta["delegation_verdict"] = verdict.to_dict()
+            meta["delegation_verdict"] = verdict.to_public_dict()
             if verdict.decision == "approve" and verdict.cited_rule and verdict.answer:
                 ask_id = f"AK-{secrets.token_hex(4).upper()}"
                 if self._db is not None:
@@ -1053,6 +1077,7 @@ class PrincipalRoutingEngine:
                             $11, $12::jsonb, $13::jsonb, $14, $15::jsonb,
                             $16, now(), now()
                         )
+                        ON CONFLICT (idempotency_key) DO NOTHING
                         """,
                         ask_id,
                         source,
@@ -1068,7 +1093,7 @@ class PrincipalRoutingEngine:
                         meta,
                         ui_surface,
                         approver_name,
-                        verdict.to_dict(),
+                        verdict.to_public_dict(),
                         f"controller:{approver_name}",
                     )
                 await self._log_event(
@@ -1530,9 +1555,7 @@ class PrincipalRoutingEngine:
                     title=g_title,
                     body=g_body,
                     critical=True,
-                    app_icon=resolve_gnome_icon(
-                        title=ap_title, kind="approval", high_risk=ap_risk == "high"
-                    ),
+                    app_icon=resolve_gnome_icon(title=str(pl["question"]), kind="ask"),
                     actions=actions,
                     request_id=str(pl["id"]),
                     kind="ask",
@@ -1614,6 +1637,7 @@ class PrincipalRoutingEngine:
                 "action": action,
                 "target": norm_target,
                 "preflight": preflight,
+                "preflight_digest": preflight.get("preflight_digest"),
             }
         }
         if caller_type:
@@ -1638,15 +1662,7 @@ class PrincipalRoutingEngine:
             "preflight": preflight,
         }
 
-    async def on_approval_resolved(self, approval: dict[str, Any]) -> None:
-        """Close any pinned desktop CRITICAL notification and execute approved system_op."""
-        nid = approval.get("desktop_notification_id")
-        if isinstance(nid, int) and nid > 0:
-            await self._desktop.close_notification(nid)
-
-        if str(approval.get("status") or "") != "approved":
-            return
-
+    async def _dispatch_system_op_if_present(self, approval: dict[str, Any]) -> None:
         raw_meta = approval.get("metadata")
         meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
         sys_op = meta.get("system_op")
@@ -1656,11 +1672,22 @@ class PrincipalRoutingEngine:
         action = str(sys_op.get("action") or "").strip().lower()
         target = str(sys_op.get("target") or "").strip()
         ap_id = str(approval.get("id") or "")
+        if ap_id and ap_id in self._dispatched_system_ops:
+            return
+        if ap_id:
+            self._dispatched_system_ops.add(ap_id)
+            if len(self._dispatched_system_ops) > 500:
+                self._dispatched_system_ops.clear()
 
         if action == "restart":
             rc, res = await self._desktop.system_restart(target, approval_id=ap_id)
         elif action == "upgrade":
-            rc, res = await self._desktop.system_upgrade(target, approval_id=ap_id)
+            expected_digest = str(sys_op.get("preflight_digest") or "").strip() or None
+            rc, res = await self._desktop.system_upgrade(
+                target,
+                approval_id=ap_id,
+                expected_digest=expected_digest,
+            )
         else:
             log.warning("Ignoring unknown system_op action %r on approval %s", action, ap_id)
             return
@@ -1678,3 +1705,14 @@ class PrincipalRoutingEngine:
                 f"❌ **System {action} failed to dispatch** · `{target}` ({err})",
                 text_mode="styled",
             )
+
+    async def on_approval_resolved(self, approval: dict[str, Any]) -> None:
+        """Close any pinned desktop CRITICAL notification and execute approved system_op (idempotent)."""
+        nid = approval.get("desktop_notification_id")
+        if isinstance(nid, int) and nid > 0:
+            await self._desktop.close_notification(nid)
+
+        if str(approval.get("status") or "") != "approved":
+            return
+
+        await self._dispatch_system_op_if_present(approval)

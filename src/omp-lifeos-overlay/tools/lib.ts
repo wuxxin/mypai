@@ -429,15 +429,26 @@ export function captureLiveToOverlay(opts: {
 }): { captured: string[]; missing: string[] } {
   const captured: string[] = [];
   const missing: string[] = [];
+  const liveRootResolved = resolve(opts.liveRoot);
+  const overlayRootResolved = resolve(opts.overlayRoot);
   for (const raw of opts.relPaths) {
     const rel = raw.replace(/^\/+/, "");
-    const src = join(opts.liveRoot, rel);
+    if (!rel || rel.split(/[\\/]/).includes("..")) {
+      throw new Error(`Invalid relative path (escapes root): ${raw}`);
+    }
+    const src = resolve(liveRootResolved, rel);
+    const dst = resolve(overlayRootResolved, rel);
+    if (
+      !(src === liveRootResolved || src.startsWith(liveRootResolved + "/")) ||
+      !(dst === overlayRootResolved || dst.startsWith(overlayRootResolved + "/"))
+    ) {
+      throw new Error(`Invalid relative path (escapes root): ${raw}`);
+    }
     if (!existsSync(src)) {
       missing.push(rel);
       continue;
     }
     if (!opts.dryRun) {
-      const dst = join(opts.overlayRoot, rel);
       mkdirSync(dirname(dst), { recursive: true });
       copyFileSync(src, dst);
     }

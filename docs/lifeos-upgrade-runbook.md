@@ -1,6 +1,6 @@
 # LifeOS Distribution Upgrade Runbook
 
-Repeatable procedure for upgrading the **LifeOS payload** (`~/.claude/LIFEOS`) on this Linux `omp` host (proven on v7.40.4 → v8.761.0). For `omp` harness upgrades, see `submodules/aur-packages/oh-my-pi-git/README.md` and [`lifeos-omp-architecture.md`](lifeos-omp-architecture.md).
+Repeatable procedure for upgrading the **LifeOS payload** (`~/.claude/LIFEOS`) on this Linux `omp` host (proven on v7.40.4 → v8.761.0). For `omp` harness upgrades, see `submodules/aur-packages/oh-my-pi-git/README.md` and [`lifeos-omp-architecture.md`](lifeos-omp-architecture.md); for the full map of host-installed binaries, configs, and symlinks, see the Installed-Files Map in [Host Topology](host-topology.md).
 
 ---
 

@@ -17,6 +17,7 @@ import base64
 import json
 import mimetypes
 import os
+import re
 import shutil
 import time
 import uuid
@@ -47,6 +48,7 @@ QWEN3_EMBED_QUERY_PREFIX = (
 
 ALLOWED_AUDIO_FORMATS = {"wav", "mp3", "opus", "flac", "aac", "pcm"}
 ALLOWED_CONTENT_FORMATS = {"markdown", "plain", "html", "djot"}
+_OCR_LANGUAGE_RE = re.compile(r"^[A-Za-z0-9_+-]+$")
 
 
 def _find_xberg_binary() -> str:
@@ -122,11 +124,6 @@ class LocalMediaClient:
         self.output_dir = output_dir or _default_output_dir()
         self._external_client = http_client
         self._timeout = timeout_seconds
-
-    def _client(self) -> httpx.AsyncClient:
-        if self._external_client is not None:
-            return self._external_client
-        return httpx.AsyncClient(timeout=self._timeout)
 
     async def _request(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
         url = f"{self.base_url}/{path.lstrip('/')}"
@@ -327,6 +324,13 @@ class LocalMediaClient:
             raise ValueError("max_chars must be a positive integer")
         if pdf_page_limit is not None and pdf_page_limit <= 0:
             raise ValueError("pdf_page_limit must be a positive integer")
+        cleaned_ocr_language: str | None = None
+        if ocr_language is not None and ocr_language.strip():
+            cleaned_ocr_language = ocr_language.strip()
+            if not _OCR_LANGUAGE_RE.match(cleaned_ocr_language):
+                raise ValueError(
+                    f"Invalid ocr_language {ocr_language!r}; must match ^[A-Za-z0-9_+-]+$"
+                )
 
         path = Path(document_path).expanduser().resolve()
         if not path.is_file():
@@ -354,8 +358,8 @@ class LocalMediaClient:
         ]
         if force_ocr or ocr:
             cmd.extend(["--ocr=true", "--ocr-backend", "tesseract"])
-            if ocr_language:
-                cmd.extend(["--ocr-language", ocr_language.strip()])
+            if cleaned_ocr_language:
+                cmd.extend(["--ocr-language", cleaned_ocr_language])
             if force_ocr:
                 cmd.append("--force-ocr=true")
         else:
@@ -376,6 +380,11 @@ class LocalMediaClient:
             raise RuntimeError(
                 f"xberg timed out after {self._timeout:.0f}s extracting {path}"
             ) from exc
+        except BaseException:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+            raise
 
         if proc.returncode != 0:
             err = stderr_b.decode("utf-8", errors="replace").strip()[:400]

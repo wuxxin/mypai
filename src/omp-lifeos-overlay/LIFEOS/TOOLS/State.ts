@@ -11,7 +11,7 @@
  *     converted (see migrateScale) — a bare number in an unmarked entry predates that change.
  *   Rated roster: E energy · MT motivation · UR inner calm · TP temperament · AN fearlessness ·
  *     FK focus · M gluecklichkeit · AU outlook · SE self-worth · ST stability · SZ social drive ·
- *     PR productivity (the 12 mood-tracking questions), plus H overall · S sleep ·
+ *     PR productivity · SC sleep quality (the 13 mood-tracking questions), plus H overall ·
  *     R relationships · F financial · C creativity · CF creative freedom.
  *   W workout · K walk  (W/K are freshness counters — a bare `W` resets them)
  * Freshness is per-dimension, three tiers (fresh/aging/stale) from windows
@@ -101,7 +101,7 @@ export const DIMENSIONS: Record<
   ST: { name: "stability", label: "STAB", kind: "rating", scale: "signed", freshH: 24, staleH: 72 },
   SZ: { name: "social drive", label: "SOZ", kind: "rating", scale: "signed", freshH: 24, staleH: 72 },
   PR: { name: "productivity", label: "PROD", kind: "rating", scale: "signed", freshH: 24, staleH: 72 },
-  S: { name: "sleep", label: "SLEEP", kind: "rating", scale: "signed", freshH: 18, staleH: 36 },
+  SC: { name: "sleep quality", label: "SLEEP", kind: "rating", scale: "signed", freshH: 18, staleH: 36 },
   R: { name: "relationships", label: "RELS", kind: "rating", scale: "signed", freshH: 72, staleH: 168 },
   F: { name: "financial", label: "FIN", kind: "rating", scale: "signed", freshH: 72, staleH: 168 },
   C: { name: "overall creativity", label: "CREAT", kind: "rating", scale: "signed", freshH: 24, staleH: 72 },
@@ -310,10 +310,10 @@ export function ageLabel(iso: string, now: Date = new Date()): string {
 }
 
 /** The principal's mood-tracker table (USER/HEALTH/mood-tracker-log.md format), generated from the journal.
- *  The twelve protocol columns only — core dims (H/S/R/F/C/CF) are rated on the same scale but are not
+ *  The thirteen protocol columns only — core dims (H/R/F/C/CF) are rated on the same scale but are not
  *  part of this table. Newest day last, columns in the protocol's order; a day with no entry is absent. */
 const MOOD_COLUMNS: Record<string, string> = {
-  E: "Ene", MT: "Mot", UR: "Unr", TP: "Tem", AN: "Ang", FK: "Fok", M: "Glü", AU: "Aus", SE: "Sel", ST: "Sta", SZ: "Soz", PR: "Pro",
+  E: "Ene", MT: "Mot", UR: "Unr", TP: "Tem", AN: "Ang", FK: "Fok", M: "Glü", AU: "Aus", SE: "Sel", ST: "Sta", SZ: "Soz", PR: "Pro", SC: "Sch",
 };
 
 export function moodTableMarkdown(entries: StateEntry[]): string {
@@ -398,8 +398,8 @@ function humanCurrent(current: CurrentState | null): string {
  *  zero-free — old "3 fine" lands on +1, old 5 is +3; nothing maps to the refused 0. */
 export const CLASSIC_TO_SIGNED: Record<number, number> = { 1: -2, 2: -1, 3: 1, 4: 2, 5: 3 };
 
-/** The twelve mood-tracking dimensions are signed from this date on (protocol adoption); their
- *  earlier entries were recorded on 1–5 and convert too. Core dims (H/S/R/F/C/CF) stayed classic
+/** The thirteen mood-tracking dimensions are signed from this date on (protocol adoption); their
+ *  earlier entries were recorded on 1–5 and convert too. Core dims (H/R/F/C/CF) stayed classic
  *  until the unification itself, so every core entry converts regardless of date. */
 const SIGNED_PROTOCOL_SINCE = "2026-11-30";
 

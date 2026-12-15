@@ -1101,3 +1101,242 @@ async def test_all_mcp_servers_expose_inline_json_examples(tmp_path: Path) -> No
     parsed = json.loads(out[0])
     for tool in parsed["result"]["tools"]:
         assert "Example:" in tool["description"], f"Missing example on workflow:{tool['name']}"
+
+
+@pytest.mark.asyncio
+async def test_limited_blocks_spawn_lifeos_rpc_and_fail_closed_send_peer(tmp_path: Path) -> None:
+    """D3-1 & D3-2: limited role cannot spawn lifeos-rpc or message lifeos/outside/unknown peers."""
+    home = tmp_path / "home"
+    shared_dir = home / "agent-shared" / "proj"
+    outside_dir = home / "outside"
+    shared_dir.mkdir(parents=True)
+    outside_dir.mkdir(parents=True)
+
+    daemon_dir = tmp_path / "daemon"
+    initial_peers = [
+        {
+            # Arbitrary-CWD lifeos peer (cwd is under agent-shared, but title contains 'lifeos')
+            "pid": 71001,
+            "project": str(shared_dir),
+            "cwd": str(shared_dir),
+            "status": "idle",
+            "title": "lifeos-arbitrary",
+        },
+        {
+            # Peer working outside allowed_cwds
+            "pid": 71002,
+            "project": str(outside_dir),
+            "cwd": str(outside_dir),
+            "status": "idle",
+            "title": "outside-omp",
+        },
+        {
+            # Peer with empty cwd
+            "pid": 71003,
+            "project": "",
+            "cwd": "",
+            "status": "idle",
+            "title": "no-cwd-omp",
+        },
+        {
+            # Legitimate shared coding peer
+            "pid": 71004,
+            "project": str(shared_dir),
+            "cwd": str(shared_dir),
+            "status": "idle",
+            "title": "coding-omp",
+        },
+    ]
+    unix_srv, _ = await _start_mock_daemon_sock(daemon_dir, initial_peers=initial_peers)
+    mesh = OmpMeshClient(daemon_dir=daemon_dir, title="lim-test", my_pid=71999)
+    try:
+        policy = PeersPolicy.load(role="limited", home_dir=home, environ={})
+        srv = create_server(policy=policy, mesh=mesh, manager=ManagedPeerManager())
+
+        # D3-1: limited cannot spawn lifeos-rpc even with cwd under ~/agent-shared
+        with pytest.raises(Exception, match="Spawning 'lifeos-rpc' is blocked for role 'limited'"):
+            await srv.call_tool("spawn_peer", {"harness": "lifeos-rpc", "cwd": str(shared_dir)})
+
+        # D3-2: list_peers actions[] fail closed for lifeos title, outside cwd, and missing cwd
+        listed = _tool_data(await srv.call_tool("list_peers", {}))
+        by_id = {a["id"]: a for a in listed["agents"]}
+        assert by_id["pid:71001"]["actions"] == []
+        assert by_id["pid:71002"]["actions"] == []
+        assert by_id["pid:71003"]["actions"] == []
+        assert by_id["pid:71004"]["actions"] == ["send"]
+
+        # D3-2: send_peer rejects arbitrary-CWD lifeos, outside cwd, missing cwd, and unknown PID
+        for target in ("pid:71001", "pid:71002", "pid:71003", "pid:99999"):
+            with pytest.raises(Exception, match="blocked for role 'limited'"):
+                await srv.call_tool("send_peer", {"target": target, "message": "hello"})
+    finally:
+        await mesh.close()
+        unix_srv.close()
+        await asyncio.wait_for(unix_srv.wait_closed(), timeout=2.0)
+
+
+@pytest.mark.asyncio
+async def test_stop_peer_pulse_and_unlisted_pid_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """D3-4 & D3-9: stop_peer('pulse') resolves live PID and admin cannot signal unlisted PIDs."""
+    import mypai.mcp.peers as peers_mod
+
+    async def _fake_scan() -> list[dict[str, Any]]:
+        return [{"pid": 54321, "kind": "pulse", "rss_mib": 42.0, "uptime": "01:00", "cwd": None}]
+
+    killed: list[tuple[int, int]] = []
+    monkeypatch.setattr(peers_mod, "_scan_host_processes_async", _fake_scan)
+    monkeypatch.setattr(peers_mod.os, "kill", lambda pid, sig: killed.append((pid, int(sig))))
+
+    mesh_admin = OmpMeshClient(daemon_dir=tmp_path / "no-daemon")
+    srv_admin = create_server(
+        policy=PeersPolicy.load(role="admin", home_dir=tmp_path, environ={}),
+        mesh=mesh_admin,
+        manager=ManagedPeerManager(),
+    )
+    res = _tool_data(await srv_admin.call_tool("stop_peer", {"peer_id": "pulse"}))
+    assert res["peer_id"] == "pulse"
+    assert res["pid"] == 54321
+    assert res["status"] == "signaled"
+    assert res["signal"] == "SIGTERM"
+    assert killed == [(54321, int(peers_mod.signal.SIGTERM))]
+
+    # Unlisted PID is refused even for admin
+    with pytest.raises(Exception, match="unlisted external PID"):
+        await srv_admin.call_tool("stop_peer", {"peer_id": "pid:88888"})
+
+    # Coordinator cannot stop pulse
+    srv_coord = create_server(
+        policy=PeersPolicy.load(role="coordinator", home_dir=tmp_path, environ={}),
+        mesh=OmpMeshClient(daemon_dir=tmp_path / "no-daemon"),
+        manager=ManagedPeerManager(),
+    )
+    with pytest.raises(Exception, match="requires --role=admin"):
+        await srv_coord.call_tool("stop_peer", {"peer_id": "pulse"})
+
+
+@pytest.mark.asyncio
+async def test_malformed_session_and_dagu_ids_rejected(tmp_path: Path) -> None:
+    """D3-3: path traversal and malformed session:/dagu: IDs are rejected before HTTP dispatch."""
+    http_calls: list[str] = []
+
+    def _fail_handler(req: httpx.Request) -> httpx.Response:
+        http_calls.append(str(req.url))
+        return httpx.Response(200, json={"ok": True})
+
+    srv = create_server(
+        policy=PeersPolicy.load(role="coordinator", home_dir=tmp_path, environ={}),
+        mesh=OmpMeshClient(daemon_dir=tmp_path / "no-daemon"),
+        manager=ManagedPeerManager(),
+        gateway_transport=httpx.MockTransport(_fail_handler),
+        dagu_transport=httpx.MockTransport(_fail_handler),
+    )
+
+    for bad_session in ("session:.", "session:..", "session:foo/bar", "session:foo%2fbar"):
+        with pytest.raises(Exception):
+            await srv.call_tool("start_peer", {"peer_id": bad_session})
+        with pytest.raises(Exception):
+            await srv.call_tool("stop_peer", {"peer_id": bad_session})
+        with pytest.raises(Exception):
+            await srv.call_tool("send_peer", {"target": bad_session, "message": "hi"})
+
+    for bad_dagu in ("dagu:../run-1", "dagu:./run-1", "dagu:dag/..", "dagu:dag%2f1/run-1"):
+        with pytest.raises(Exception):
+            await srv.call_tool("stop_peer", {"peer_id": bad_dagu})
+
+    assert http_calls == []
+
+
+@pytest.mark.asyncio
+async def test_mesh_disconnect_unblocks_reply_waiters(tmp_path: Path) -> None:
+    """D3-5: dropping daemon.sock connection fails pending _reply_waiters immediately."""
+    daemon_dir = tmp_path / "daemon"
+    daemon_dir.mkdir(parents=True)
+    (daemon_dir / "token").write_text("tok\n", encoding="utf-8")
+    sock_path = daemon_dir / "daemon.sock"
+
+    async def _drop_after_receipt(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        try:
+            _ = await reader.readline()  # hello
+            writer.write((json.dumps({"v": 1, "daemon": {"pid": 1}}) + "\n").encode("utf-8"))
+            await writer.drain()
+            req = json.loads((await reader.readline()).decode("utf-8"))  # attach
+            writer.write((json.dumps({"id": req["id"], "ok": True}) + "\n").encode("utf-8"))
+            await writer.drain()
+            while True:
+                raw = await reader.readline()
+                if not raw:
+                    break
+                msg = json.loads(raw.decode("utf-8"))
+                if msg.get("t") == "send":
+                    receipt = {
+                        "t": "receipt",
+                        "id": msg["id"],
+                        "receipt": {"to": msg["to"], "outcome": "delivered"},
+                    }
+                    writer.write((json.dumps(receipt) + "\n").encode("utf-8"))
+                    await writer.drain()
+                    # Disconnect immediately without sending a reply
+                    break
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+    unix_srv = await asyncio.start_unix_server(_drop_after_receipt, path=str(sock_path))
+    mesh = OmpMeshClient(daemon_dir=daemon_dir, title="drop-test", my_pid=72001)
+    try:
+        with pytest.raises(RuntimeError, match="disconnected"):
+            await asyncio.wait_for(
+                mesh.send(to_pid=42002, body="hello", wait_reply=True, timeout_s=30.0),
+                timeout=3.0,
+            )
+        assert mesh._reply_waiters == {}
+    finally:
+        await mesh.close()
+        unix_srv.close()
+        await asyncio.wait_for(unix_srv.wait_closed(), timeout=2.0)
+
+
+@pytest.mark.asyncio
+async def test_managed_worker_send_serializes_concurrent_turns(tmp_path: Path) -> None:
+    """D3-5: per-worker lock serializes concurrent send() calls without clobbering state."""
+    work_dir = tmp_path / "agent-shared" / "proj"
+    work_dir.mkdir(parents=True)
+
+    fake_omp = _write_exec(
+        tmp_path / "fake-omp-serial",
+        """#!/usr/bin/env python3
+import json, sys, time
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    cmd = json.loads(line)
+    if cmd.get("type") in ("prompt", "steer", "follow_up"):
+        time.sleep(0.05)
+        msg = cmd.get("message", "")
+        print(json.dumps({
+            "type": "message_end",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": f"reply:{msg}"}]},
+        }), flush=True)
+        print(json.dumps({"type": "prompt_result", "id": cmd.get("id"), "status": "completed"}), flush=True)
+""",
+    )
+
+    mgr = ManagedPeerManager(omp_bin=str(fake_omp))
+    worker = await mgr.spawn(harness="omp-rpc", cwd=work_dir)
+    try:
+        r1, r2 = await asyncio.gather(
+            mgr.send(peer_id=worker.peer_id, message="first", mode="prompt", wait_reply=True),
+            mgr.send(peer_id=worker.peer_id, message="second", mode="prompt", wait_reply=True),
+        )
+        assert r1["text"] == "reply:first"
+        assert r2["text"] == "reply:second"
+    finally:
+        await mgr.stop(worker.peer_id)

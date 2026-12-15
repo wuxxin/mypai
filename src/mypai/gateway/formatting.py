@@ -324,9 +324,16 @@ def format_for_gnome(
       cap unescaped body at 360 chars, and XML-escape ``&``, ``<``, ``>``.
     """
     clean_title = strip_markdown_for_plain(title).replace("\n", " ").strip()
-    if clean_title and _starts_with_emoji(clean_title):
-        parts = clean_title.split(" ", 1)
-        clean_title = parts[1].strip() if len(parts) == 2 else ""
+    while clean_title and _starts_with_emoji(clean_title):
+        # Strip only the leading emoji grapheme (and any variation selector / ZWJ / whitespace)
+        idx = 1
+        while idx < len(clean_title) and (
+            ord(clean_title[idx]) in (0xFE0F, 0xFE0E, 0x200D)
+            or 0x1F3FB <= ord(clean_title[idx]) <= 0x1F3FF
+            or clean_title[idx].isspace()
+        ):
+            idx += 1
+        clean_title = clean_title[idx:].strip()
     if not clean_title:
         clean_title = f"MyPAI ({source})" if source else "MyPAI"
     if high_risk and not clean_title.upper().startswith("HIGH RISK"):

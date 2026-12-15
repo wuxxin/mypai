@@ -32,7 +32,7 @@ Thin wrappers over the unified OpenAI-compatible `local-router` (`http://127.0.0
 
 | Tool | Purpose | Backend / Model |
 | :--- | :--- | :--- |
-| `list_media_models` | List models served by the router (15 at last check) | — |
+| `list_media_models` | List models currently served by `local-router` (`/v1/models`) | — |
 | `transcribe_audio` | Speech to text | `whisper-1` (`whisper-server` `:20090`) |
 | `speak_text` | Text to speech | `kokoro` (`:20095`; `af_heart`, `df_victoria`) |
 | `embed_text` | Embeddings | `qwen3-embedding` (`:20082`, 1024-dim) |
@@ -67,7 +67,12 @@ Cross-session visibility, steering, and delegation. Eager-connects to `~/.omp/ru
 | `admin` | Yes | Yes | Yes | Yes |
 
 - **Role assignments:** Interactive `antigravity` GUI (`--role=admin` in [`gemini/config/mcp_config.json`](../gemini/config/mcp_config.json)) and interactive `omp` / `lifeos` terminals (`PEERS_ROLE=admin` exported by `omp-call`) = `admin`; `principal-chat` = `coordinator` (`peers_role: coordinator` in [`config/gateway.yml`](../config/gateway.yml)); spawned `lifeos-rpc` workers = `peer` (while gateway policy delegation `routing.controller:` `peer-controller` runs stateless one-shot via `omp-call --local --lifeos --ephemeral`).
-- **Ownership & Dagu query:** `abort_peer` and `stop_peer` are always allowed for workers spawned by the caller itself; gateway sessions (`session:<name>`) and running Dagu workflows (`dagu:<dag>/<run>`) require `coordinator` or `admin`; external OS PIDs (`pid:<N>`, `pulse`) require `admin`. Dagu run listing uses the numeric filter `status=1`.
+- **Fail-closed `limited` & role guards:**
+
+  - `spawn_peer("lifeos-rpc")` and `send_peer` to `session:<name>` require `peer` or higher (`limited` is rejected).
+  - `send_peer` to live mesh PIDs (`pid:<N>`) fails closed under `limited` whenever peer metadata is missing (`peer_info is None`), lacks a `cwd`, points outside `~/agent-shared` (including `~/agent-private/*`), or carries a `lifeos` title.
+  - `abort_peer` / `stop_peer` are always allowed for workers spawned by the caller itself; gateway sessions (`session:<name>`) and running Dagu workflows (`dagu:<dag>/<run>`) require `coordinator` or `admin`; `stop_peer("pulse")` and external OS PIDs (`pid:<N>`) require `admin`. Dagu run listing uses the numeric filter `status=1`.
+- **CLI equivalents for headless & workflow callers:** Direct single-shot and workflow runs use [`bin/omp-call`](../bin/omp-call) (`--local|--cloud [--lifeos] --ephemeral|--workflow`) and [`bin/agy-call`](../bin/agy-call) (`--ephemeral|--workflow`) instead of `peers-mcp:run_once`; see [Execution Tiers](execution-tiers.md) and [Services](services.md#workflow-helpers-binworkflow-omp-call-workflow-agy-call-workflow).
 - **Real vs. Convention on cloud ↔ local `lifeos` collaboration:** Kernel mount isolation (**Real** boundary) removes `~/agent-private/lifeos` from `antigravity`, `agy-call`, `omp-call --cloud`, and plain `omp` — cloud agents cannot read private LifeOS files directly. Cloud ↔ local `lifeos` collaboration via `peers-mcp` is a **Convention** boundary: `antigravity` runs with `--role=admin` so it can message live local `lifeos` peers (`session:principal-chat` or interactive `lifeos` terminals), and those local peers (pinned to local `llama.cpp`) return sanitized answers without exposing raw private files.
 
 ## `principal` (`principal-mcp`)
@@ -84,7 +89,7 @@ Reaches the principal through `mypai-principal-gateway`, which routes across GNO
 | `principal_react` | Emoji reaction on a principal message (use sparingly) |
 | `principal_gateway_health` | Gateway, Postgres, SSE, and chat state |
 
-Full parameters: [Principal Gateway](principal-gateway.md#mcp-server-principal-mcp). CLI equivalents: `principal-notify`, `principal-approval`, `principal-ask`.
+Full parameters: [Gateway Reference](gateway-reference.md#2-principal-mcp-7-stdio-tools). CLI equivalents: `principal-notify`, `principal-approval`, `principal-ask` (plus Dagu wrappers `workflow-approval`, `workflow-notify`).
 
 ## `workflow` (`workflow-mcp`)
 

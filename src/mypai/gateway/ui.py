@@ -8,6 +8,7 @@ import logging
 import os
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -51,10 +52,12 @@ async def _probe_http(
         return {"ok": False, "status_code": None, "latency_ms": ms, "error": str(exc)[:120]}
 
 
-async def _read_omp_mesh_peers(config: GatewayConfig) -> list[dict[str, Any]]:
+async def read_omp_mesh_peers(
+    daemon_dir: Path, *, build_label: str = "gateway-ui"
+) -> list[dict[str, Any]]:
     """0-LLM Unix-socket probe of omp daemon.sock active agents room."""
-    sock_path = config.omp_daemon_dir / "daemon.sock"
-    token_path = config.omp_daemon_dir / "token"
+    sock_path = daemon_dir / "daemon.sock"
+    token_path = daemon_dir / "token"
     if not sock_path.exists() or not token_path.is_file():
         return []
     writer: asyncio.StreamWriter | None = None
@@ -69,7 +72,7 @@ async def _read_omp_mesh_peers(config: GatewayConfig) -> list[dict[str, Any]]:
             "token": token,
             "client": {
                 "pid": os.getpid(),
-                "build": "gateway-ui",
+                "build": build_label,
                 "exe": [],
                 "project": os.getcwd(),
             },
@@ -108,6 +111,10 @@ async def _read_omp_mesh_peers(config: GatewayConfig) -> list[dict[str, Any]]:
                 await writer.wait_closed()
             except Exception:
                 pass
+
+
+async def _read_omp_mesh_peers(config: GatewayConfig) -> list[dict[str, Any]]:
+    return await read_omp_mesh_peers(config.omp_daemon_dir, build_label="gateway-ui")
 
 
 def _epoch_to_iso(val: Any) -> str | None:
@@ -983,13 +990,24 @@ def render_control_plane_html(ui_token: str) -> str:
       }}
     }}
 
+    let inFlight = false;
     async function load() {{
+      if (inFlight) return;
+      inFlight = true;
       try {{
         const resp = await fetch("/ui/overview", {{ headers: {{ "X-UI-Token": UI_TOKEN }} }});
+        if (resp.status === 403) {{
+          paused = true;
+          document.getElementById("pause-btn").textContent = "Reload Page";
+          document.getElementById("updated-at").textContent = "Gateway restarted — reload page";
+          return;
+        }}
         if (!resp.ok) throw new Error("HTTP " + resp.status);
         render(await resp.json());
       }} catch (err) {{
         document.getElementById("updated-at").textContent = "Error: " + err.message;
+      }} finally {{
+        inFlight = false;
       }}
     }}
 

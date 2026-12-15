@@ -135,6 +135,8 @@ import sys, os, glob, json, urllib.request, urllib.error
 banks_path = sys.argv[1]
 api_url = sys.argv[2].rstrip('/')
 do_prune = (sys.argv[3] == "true")
+HTTP_TIMEOUT = 30
+had_errors = False
 
 def load_bank_file(filepath):
     ext = os.path.splitext(filepath)[1].lower()
@@ -175,7 +177,7 @@ for bank_file in bank_files:
     try:
         data = load_bank_file(bank_file)
     except Exception as e:
-        print(f"  Error loading {bank_file}: {e}")
+        sys.stderr.write(f"  Error loading {bank_file}: {e}\n")
         sys.exit(1)
 
     bank_id = data.get('bank', {}).get('id') or stem
@@ -189,7 +191,7 @@ for bank_file in bank_files:
 
     try:
         get_req = urllib.request.Request(config_url)
-        with urllib.request.urlopen(get_req) as resp:
+        with urllib.request.urlopen(get_req, timeout=HTTP_TIMEOUT) as resp:
             remote_cfg = json.load(resp)
             differ = False
             for k, v in local_bank_cfg.items():
@@ -210,10 +212,11 @@ for bank_file in bank_files:
             method='PATCH'
         )
         try:
-            with urllib.request.urlopen(patch_req) as resp:
+            with urllib.request.urlopen(patch_req, timeout=HTTP_TIMEOUT) as resp:
                 print(f"  Config updated (status: {resp.status})")
         except Exception as e:
-            print(f"  Config status error: {e}")
+            sys.stderr.write(f"  Config status error: {e}\n")
+            had_errors = True
     else:
         print("  Config unchanged, skipping patch.")
 
@@ -223,7 +226,7 @@ for bank_file in bank_files:
 
     try:
         get_req = urllib.request.Request(mm_list_url)
-        with urllib.request.urlopen(get_req) as resp:
+        with urllib.request.urlopen(get_req, timeout=HTTP_TIMEOUT) as resp:
             res_data = json.load(resp)
             items = res_data.get('items', res_data) if isinstance(res_data, dict) else res_data
             for item in items:
@@ -272,10 +275,11 @@ for bank_file in bank_files:
                 action = 'Registered'
 
             try:
-                with urllib.request.urlopen(req) as resp:
+                with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
                     print(f"  {action} mental model ({mm_id}): {resp.status}")
             except Exception as e:
-                print(f"  Mental model error ({mm_id}): {e}")
+                sys.stderr.write(f"  Mental model error ({mm_id}): {e}\n")
+                had_errors = True
         else:
             print(f"  Mental model ({mm_id}) unchanged, skipping update.")
 
@@ -288,10 +292,15 @@ for bank_file in bank_files:
                 method='DELETE'
             )
             try:
-                with urllib.request.urlopen(del_req) as del_resp:
+                with urllib.request.urlopen(del_req, timeout=HTTP_TIMEOUT) as del_resp:
                     print(f"  Pruned leftover mental model ({leftover_id}): {del_resp.status}")
             except Exception as del_e:
-                print(f"  Error pruning mental model ({leftover_id}): {del_e}")
+                sys.stderr.write(f"  Error pruning mental model ({leftover_id}): {del_e}\n")
+                had_errors = True
+
+if had_errors:
+    sys.stderr.write("=== Hindsight memory bank update completed with errors ===\n")
+    sys.exit(1)
 
 print("=== Hindsight memory bank update check complete ===")
 PYTHON_SCRIPT
@@ -374,13 +383,14 @@ api_url = sys.argv[1].rstrip('/')
 bankname = sys.argv[2]
 fmt = sys.argv[3]
 out_filename = sys.argv[4]
+HTTP_TIMEOUT = 30
 
 config_url = f"{api_url}/v1/default/banks/{bankname}/config"
 mm_list_url = f"{api_url}/v1/default/banks/{bankname}/mental-models"
 
 try:
     req = urllib.request.Request(config_url)
-    with urllib.request.urlopen(req) as resp:
+    with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
         bank_config = json.load(resp)
 except Exception as e:
     sys.stderr.write(f"Error fetching bank config for '{bankname}' from {config_url}: {e}\n")
@@ -389,7 +399,7 @@ except Exception as e:
 mental_models = []
 try:
     req = urllib.request.Request(mm_list_url)
-    with urllib.request.urlopen(req) as resp:
+    with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
         res_data = json.load(resp)
         items = res_data.get('items', res_data) if isinstance(res_data, dict) else res_data
         for item in items:

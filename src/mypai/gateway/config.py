@@ -45,6 +45,7 @@ from mypai.defaults import (
     default_gateway_config_path,
     default_lifeos_cwd,
     default_omp_daemon_dir,
+    default_prompts_dir,
     default_signal_inbox_dir,
     default_syncthing_inbox_dir,
 )
@@ -187,7 +188,7 @@ class StatelessControllerConfig(BaseModel):
         ]
     )
     preamble_file: Path | None = Field(
-        default_factory=lambda: _expand_path("~/.omp/agent/prompts/peer-controller.md")
+        default_factory=lambda: default_prompts_dir() / "peer-controller.md"
     )
     cwd: Path = Field(default_factory=default_lifeos_cwd)
     extra_args: list[str] = Field(
@@ -204,9 +205,7 @@ class StatelessControllerConfig(BaseModel):
     @classmethod
     def _validate_cwd(cls, v: Any) -> Path:
         if v is None or (isinstance(v, str) and not v.strip()):
-            return _expand_path(
-                os.environ.get("LIFEOS_CWD", str(Path.home() / "agent-private" / "lifeos"))
-            )
+            return default_lifeos_cwd()
         return _expand_path(v)
 
     @field_validator("preamble_file", mode="before")
@@ -290,9 +289,7 @@ class NamedSessionConfig(BaseModel):
     @classmethod
     def _validate_cwd(cls, v: Any) -> Path:
         if v is None or (isinstance(v, str) and not v.strip()):
-            return _expand_path(
-                os.environ.get("LIFEOS_CWD", str(Path.home() / "agent-private" / "lifeos"))
-            )
+            return default_lifeos_cwd()
         return _expand_path(v)
 
     @field_validator("config_overlay", "preamble_file", mode="before")

@@ -160,3 +160,98 @@ def test_mypai_signal_syncthing_v2_manifests_and_isolation(
     assert "LIFEOS_" not in (dagu_cfg.get("env_passthrough_prefixes") or [])
     assert (dagu_cfg.get("coordinator") or {}).get("port") == 50055
     assert (dagu_cfg.get("peer") or {}).get("insecure") is True
+
+    # 5. D4-6 & D4-9 hardening assertions across generated units
+    for svc_text in (gw_text, pulse_text, dagu_text, dagu_local_text):
+        assert "RestrictSUIDSGID=yes" in svc_text
+        assert "SystemCallArchitectures=native" in svc_text
+        assert "InaccessiblePaths=-/run/dbus/system_bus_socket" in svc_text
+
+    assert "ProtectProc=invisible" in st_text
+    assert "RestrictNamespaces=yes" in st_text
+    assert "UnsetEnvironment=XDG_RUNTIME_DIR" in st_text
+    assert f"InaccessiblePaths=-{xdg_run}" in st_text
+
+    # signal.yml must NOT mount ~/agent-shared and must mask XDG_RUNTIME_DIR & system D-Bus
+    assert "agent-shared" not in sc_text
+    assert "UnsetEnvironment=XDG_RUNTIME_DIR" in sc_text
+    assert f"InaccessiblePaths=-{xdg_run}" in sc_text
+    assert "InaccessiblePaths=-/run/dbus/system_bus_socket" in sc_text
+    assert sctl.build_effective_profile(sig_cfg).mounts.extra == []
+
+
+def test_dagu_dags_worker_selector_and_no_retired_wrappers() -> None:
+    """D4-8: Validate worker_selector boundary invariants and zero retired wrapper references in DAGs."""
+    dags_dir = REPO_ROOT / "workflows" / "dagu" / "dags"
+    dag_files = sorted(dags_dir.glob("*.yaml"))
+    assert dag_files, "Expected at least one DAG YAML in workflows/dagu/dags/"
+
+    retired_tokens = (
+        "dagu-omp",
+        "dagu-agy",
+        "dagu-lifeos",
+        "dagu-approval",
+        "dagu-notify",
+        "ephemeral-omp",
+        "ephemeral-agy",
+        "ephemeral-lifeos",
+    )
+
+    for dag_path in dag_files:
+        raw_text = dag_path.read_text(encoding="utf-8")
+        for token in retired_tokens:
+            assert token not in raw_text, f"Retired wrapper '{token}' found in {dag_path.name}"
+
+        docs = [d for d in sctl.yaml.safe_load_all(raw_text) if isinstance(d, dict)]
+        assert docs, f"Expected at least one YAML document in {dag_path.name}"
+        doc = docs[0]
+        queue = doc.get("queue")
+        ws = doc.get("worker_selector") or {}
+
+        if dag_path.name.startswith("lifeos-") or dag_path.name == "daily-digest.yaml":
+            assert queue == "local", f"{dag_path.name} must use queue: local"
+            assert ws.get("lane") == "local", f"{dag_path.name} must select lane: local"
+            assert str(ws.get("lifeos")).lower() == "true", (
+                f"{dag_path.name} must select lifeos: 'true'"
+            )
+        elif queue == "local":
+            assert ws.get("lane") == "local", f"{dag_path.name} (queue: local) must set lane: local"
+        elif queue == "cloud":
+            assert "lifeos" not in ws, (
+                f"{dag_path.name} (queue: cloud) must not require lifeos worker_selector"
+            )
+            # Any local sub-DAGs in a cloud DAG must declare worker_selector.lane: local
+            for subdoc in docs[1:]:
+                sub_ws = subdoc.get("worker_selector") or {}
+                if sub_ws:
+                    assert sub_ws.get("lane") == "local"
+
+    # D4-9: multimodal-ingest.yaml cleans up temporary TTS audio via EXIT trap
+    mm_text = (dags_dir / "multimodal-ingest.yaml").read_text(encoding="utf-8")
+    assert "trap 'rm -f \"${audio_out:-}\"' EXIT" in mm_text
+
+
+def test_mypai_install_hooks_binary_parity_with_bin_dir() -> None:
+    """D4-8: Every executable in bin/ must be installed by mypai.yml hooks.install / host_install."""
+    mypai_raw = sctl._yaml_load((REPO_ROOT / "mypai.yml").read_text(encoding="utf-8"))
+    hooks = mypai_raw.get("hooks") or {}
+    install_blob = "\n".join(hooks.get("install") or [])
+    host_install_blob = "\n".join(hooks.get("host_install") or [])
+    combined_blob = f"{install_blob}\n{host_install_blob}"
+
+    bin_dir = REPO_ROOT / "bin"
+    bin_entries = sorted(
+        p.name for p in bin_dir.iterdir() if p.is_file() and not p.name.startswith(".")
+    )
+    assert bin_entries, "Expected executables in bin/"
+
+    # signal-ctl is host-only (operates on the signal sandbox from the host); all other bin/ entries
+    # must appear in hooks.install (claude-shim.py is installed as ~/.local/bin/claude).
+    host_only = {"signal-ctl"}
+    for name in bin_entries:
+        assert name in combined_blob, f"bin/{name} missing from mypai.yml hooks"
+        if name not in host_only:
+            assert name in install_blob, f"bin/{name} missing from mypai.yml hooks.install"
+
+    # D4-9: hooks.install cleans stale DAGs before copying workflows/dagu/dags
+    assert 'rm -rf "$HOME/.config/dagu/dags"' in install_blob

@@ -5,26 +5,48 @@
 // conversion + idempotency. Hermetic: a temp LIFEOS_STATE_DIR only.
 // Run from the mypai root:  bun test src/omp-lifeos-overlay/tests/State.signed.test.ts   (make overlay-test)
 
-import { describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
-import { homedir, tmpdir } from "os";
-import { join } from "path";
+import { afterAll, describe, expect, test } from "bun:test";
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { tmpdir } from "os";
+import { join, resolve } from "path";
 
-// The live tree is the unit under test (the overlay keeps shadow copies; the suite runs against what ships) —
-// a static import cannot work: the specifier is host-selected via LIFEOS_DIR at runtime.
-const lifeos = process.env.LIFEOS_DIR || join(homedir(), ".claude", "LIFEOS");
 const STATE = mkdtempSync(join(tmpdir(), "lifeos-state-overlay-test-"));
 process.env.LIFEOS_STATE_DIR = STATE; // State.ts resolves stateDir() per call — this isolates the journal.
 
-const { CLASSIC_TO_SIGNED, DIMENSIONS, deriveCurrent, logEntry, migrateScale, moodTableMarkdown, parseEntries, parseEntry, readLog } =
-  await import(join(lifeos, "TOOLS", "State.ts"));
+// Hermetic default: stage the repo's overlay State.ts next to a minimal Invariant stub in tmpdir.
+// Opt-in live-tree check: set LIFEOS_OVERLAY_TEST_LIVE=1 (uses LIFEOS_DIR or ~/.claude/LIFEOS).
+let stagedDir: string | null = null;
+let stateModulePath: string;
+if (process.env.LIFEOS_OVERLAY_TEST_LIVE === "1") {
+  const lifeos = process.env.LIFEOS_DIR || join(process.env.HOME || "", ".claude", "LIFEOS");
+  stateModulePath = join(lifeos, "TOOLS", "State.ts");
+} else {
+  stagedDir = mkdtempSync(join(tmpdir(), "lifeos-state-mod-"));
+  const overlayState = resolve(import.meta.dir, "..", "LIFEOS", "TOOLS", "State.ts");
+  copyFileSync(overlayState, join(stagedDir, "State.ts"));
+  writeFileSync(
+    join(stagedDir, "Invariant.ts"),
+    `export function invariant(cond: unknown, msg: string): asserts cond { if (!cond) throw new Error(msg); }\n`,
+  );
+  stateModulePath = join(stagedDir, "State.ts");
+}
 
-const SIGNED_PROTOCOL = ["E", "MT", "UR", "TP", "AN", "FK", "M", "AU", "SE", "ST", "SZ", "PR"];
-const CORE = ["H", "S", "R", "F", "C", "CF"];
+const { CLASSIC_TO_SIGNED, DIMENSIONS, deriveCurrent, logEntry, migrateScale, moodTableMarkdown, parseEntries, parseEntry, readLog } =
+  await import(stateModulePath);
+
+afterAll(() => {
+  rmSync(STATE, { recursive: true, force: true });
+  if (stagedDir) rmSync(stagedDir, { recursive: true, force: true });
+});
+
+const SIGNED_PROTOCOL = ["E", "MT", "UR", "TP", "AN", "FK", "M", "AU", "SE", "ST", "SZ", "PR", "SC"];
+const CORE = ["H", "R", "F", "C", "CF"];
 
 describe("roster", () => {
-  test("the twelve mood-tracking dimensions are present and rated", () => {
+  test("the thirteen mood-tracking dimensions (incl. SC sleep quality) are present and rated", () => {
     for (const d of SIGNED_PROTOCOL) expect(DIMENSIONS[d]?.kind).toBe("rating");
+    expect(DIMENSIONS.SC?.name).toBe("sleep quality");
+    expect(DIMENSIONS.S).toBeUndefined();
   });
   test("one scale: every rating dimension declares signed; counters stay counters", () => {
     for (const d of [...SIGNED_PROTOCOL, ...CORE]) expect(DIMENSIONS[d]?.scale).toBe("signed");
@@ -37,12 +59,13 @@ describe("parseEntry", () => {
     expect(parseEntry("MT-2")).toEqual({ dim: "MT", value: -2 });
     expect(parseEntry("M+3")).toEqual({ dim: "M", value: 3 });
     expect(parseEntry("PR2")).toEqual({ dim: "PR", value: 2 });
+    expect(parseEntry("SC+2")).toEqual({ dim: "SC", value: 2 });
   });
   test("signed entry with a note keeps the note out of the value", () => {
     expect(parseEntry("E -1 tired after the night")).toEqual({ dim: "E", value: -1, note: "tired after the night" });
   });
   test("zero is refused on every rating dimension (protocol: a directed choice)", () => {
-    for (const d of ["FK", "H", "S"]) {
+    for (const d of ["FK", "H", "SC"]) {
       const r = parseEntry(`${d}0`);
       expect("error" in r && r.error).toContain("ausgeschlossen");
     }
@@ -105,15 +128,16 @@ describe("moodTableMarkdown (the principal's table format)", () => {
       { ts: day("02", "18"), dim: "E", value: -1, source: "manual" },
       { ts: day("01", "19"), dim: "M", value: 3, source: "manual" },
       { ts: day("01", "20"), dim: "PR", value: -2, source: "manual" },
+      { ts: day("01", "20"), dim: "SC", value: 2, source: "manual" },
       { ts: day("01", "21"), dim: "H", value: 4, source: "manual" }, // same scale, not a protocol column
     ]);
     const lines = md.split("\n");
     expect(lines[0].split("|").map((c) => c.trim())).toEqual([
-      "", "Datum", "Ene", "Mot", "Unr", "Tem", "Ang", "Fok", "Glü", "Aus", "Sel", "Sta", "Soz", "Pro", "",
+      "", "Datum", "Ene", "Mot", "Unr", "Tem", "Ang", "Fok", "Glü", "Aus", "Sel", "Sta", "Soz", "Pro", "Sch", "",
     ]);
     expect(lines[1]).toContain(":-:"); // chronological, last-write-wins per day+dim
     expect(lines[2].split("|").map((c) => c.trim())).toEqual([
-      "", "2026-11-01", "", "", "", "", "", "", "+3", "", "", "", "", "-2", "",
+      "", "2026-11-01", "", "", "", "", "", "", "+3", "", "", "", "", "-2", "+2", "",
     ]);
     expect(lines[3]).toContain("-1");
     expect(md).not.toContain("| 4 |"); // the core H value never enters the table
@@ -125,7 +149,7 @@ describe("migrateScale (the retired 1–5 journal)", () => {
   const line = (o: Record<string, unknown>) => JSON.stringify(o);
   const legacy = [
     line({ ts: "2026-10-05T20:00:00.000Z", dim: "H", value: 3, note: "fine", source: "manual" }), // core → +1
-    line({ ts: "2026-10-06T20:00:00.000Z", dim: "S", value: 5, source: "import" }), // core → +3
+    line({ ts: "2026-10-06T20:00:00.000Z", dim: "R", value: 5, source: "import" }), // core → +3
     line({ ts: "2026-11-25T21:00:00.000Z", dim: "E", value: 3, source: "manual" }), // protocol before adoption → +1
     line({ ts: "2026-11-30T21:00:00.000Z", dim: "M", value: -2, scale: "signed", source: "interview" }), // already signed
     line({ ts: "2026-12-01T21:00:00.000Z", dim: "PR", value: 2, source: "manual" }), // protocol after adoption: left alone
@@ -136,7 +160,7 @@ describe("migrateScale (the retired 1–5 journal)", () => {
     writeFileSync(LOG, legacy.join("\n") + "\n");
     const report = migrateScale();
     expect(report.converted).toBe(3);
-    expect(report.by_dim).toEqual({ H: 1, S: 1, E: 1 });
+    expect(report.by_dim).toEqual({ H: 1, R: 1, E: 1 });
     expect(report.counters).toBe(1);
 
     const after = readFileSync(LOG, "utf8").split("\n");
@@ -181,5 +205,3 @@ describe("migrateScale (the retired 1–5 journal)", () => {
     expect(migrateScale().converted).toBe(0);
   });
 });
-
-rmSync(STATE, { recursive: true, force: true });

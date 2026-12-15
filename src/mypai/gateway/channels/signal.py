@@ -565,6 +565,14 @@ class SignalChannel:
         for path_str in item.attachments:
             p = Path(path_str).expanduser()
             if p.is_file():
+                if p.stat().st_size > self._cfg.max_attachment_bytes:
+                    log.warning(
+                        "Skipping oversized outbound attachment %s (%d > %d bytes)",
+                        p.name,
+                        p.stat().st_size,
+                        self._cfg.max_attachment_bytes,
+                    )
+                    continue
                 mime = mimetypes.guess_type(p.name)[0] or "application/octet-stream"
                 b64 = base64.b64encode(p.read_bytes()).decode("ascii")
                 encoded_attachments.append(f"data:{mime};filename={p.name};base64,{b64}")

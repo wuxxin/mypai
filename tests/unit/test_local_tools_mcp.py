@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 from pathlib import Path
@@ -256,3 +257,83 @@ async def test_extract_document_validation_and_missing_binary(
     monkeypatch.setenv("XBERG_BIN", str(tmp_path / "does-not-exist"))
     with pytest.raises(FileNotFoundError, match="XBERG_BIN"):
         await client.extract_document(str(doc))
+
+    # D3-9: ocr_language validation & dead _client() removed
+    assert not hasattr(LocalMediaClient, "_client")
+    with pytest.raises(ValueError, match="Invalid ocr_language"):
+        await client.extract_document(str(doc), ocr=True, ocr_language="eng;rm -rf /")
+    with pytest.raises(ValueError, match="Invalid ocr_language"):
+        await client.extract_document(str(doc), ocr=True, ocr_language="eng --evil")
+
+
+@pytest.mark.asyncio
+async def test_extract_document_error_paths_and_cancellation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """D3-5 & D3-8: extract_document handles timeout, non-zero exit, invalid JSON, and cancellation."""
+    doc = tmp_path / "sample.pdf"
+    doc.write_bytes(b"%PDF-1.4\nbody")
+
+    # 1. Non-zero exit code
+    fail_xberg = tmp_path / "xberg-fail"
+    fail_xberg.write_text(
+        "#!/usr/bin/env python3\nimport sys\nsys.stderr.write('boom\\n')\nsys.exit(2)\n",
+        encoding="utf-8",
+    )
+    fail_xberg.chmod(0o755)
+    monkeypatch.setenv("XBERG_BIN", str(fail_xberg))
+    client = LocalMediaClient(base_url="http://mock:21080/v1", output_dir=tmp_path)
+    with pytest.raises(RuntimeError, match="exited with code 2: boom"):
+        await client.extract_document(str(doc))
+
+    # 2. Invalid JSON
+    bad_json_xberg = tmp_path / "xberg-bad-json"
+    bad_json_xberg.write_text(
+        "#!/usr/bin/env python3\nprint('not-json')\n",
+        encoding="utf-8",
+    )
+    bad_json_xberg.chmod(0o755)
+    monkeypatch.setenv("XBERG_BIN", str(bad_json_xberg))
+    with pytest.raises(RuntimeError, match="invalid JSON"):
+        await client.extract_document(str(doc))
+
+    # 3. Timeout kills and reaps subprocess
+    slow_xberg = tmp_path / "xberg-slow"
+    slow_xberg.write_text(
+        "#!/usr/bin/env python3\nimport time\ntime.sleep(30)\n",
+        encoding="utf-8",
+    )
+    slow_xberg.chmod(0o755)
+    monkeypatch.setenv("XBERG_BIN", str(slow_xberg))
+    fast_timeout_client = LocalMediaClient(
+        base_url="http://mock:21080/v1", output_dir=tmp_path, timeout_seconds=0.15
+    )
+    with pytest.raises(RuntimeError, match="timed out"):
+        await fast_timeout_client.extract_document(str(doc))
+
+    # 4. Task cancellation kills and reaps subprocess cleanly
+    pid_file = tmp_path / "slow.pid"
+    cancel_xberg = tmp_path / "xberg-cancel"
+    cancel_xberg.write_text(
+        "#!/usr/bin/env python3\n"
+        f"import os, pathlib, time\npathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()))\n"
+        "time.sleep(30)\n",
+        encoding="utf-8",
+    )
+    cancel_xberg.chmod(0o755)
+    monkeypatch.setenv("XBERG_BIN", str(cancel_xberg))
+    task = asyncio.create_task(client.extract_document(str(doc)))
+    for _ in range(50):
+        if pid_file.is_file():
+            break
+        await asyncio.sleep(0.02)
+    assert pid_file.is_file()
+    child_pid = int(pid_file.read_text(encoding="utf-8"))
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    # Child process must be dead/reaped
+    import os
+
+    with pytest.raises(ProcessLookupError):
+        os.kill(child_pid, 0)

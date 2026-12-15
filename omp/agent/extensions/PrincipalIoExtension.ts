@@ -128,12 +128,8 @@ export default function (pi: ExtensionAPI): void {
       signal: ac.signal,
     }).then((res) => {
       pendingApprovals.delete(approvalId);
-      if (!res || ac.signal.aborted) return;
-      if (res.status === "approved") {
-        resolveFn(approvalId, "once");
-      } else if (res.status === "denied" || res.status === "expired" || res.status === "cancelled") {
-        resolveFn(approvalId, "deny");
-      }
+      if (ac.signal.aborted) return;
+      resolveFn(approvalId, res?.status === "approved" ? "once" : "deny");
     });
   });
 
@@ -146,6 +142,13 @@ export default function (pi: ExtensionAPI): void {
       pendingApprovals.delete(approvalId);
       ac.abort();
     }
+  });
+
+  pi.on("session_shutdown", async () => {
+    for (const ac of pendingApprovals.values()) {
+      ac.abort();
+    }
+    pendingApprovals.clear();
   });
 
   // Non-interactive / RPC / background `ask` tool interception -> :22085/v1/asks.

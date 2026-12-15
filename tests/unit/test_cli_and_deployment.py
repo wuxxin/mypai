@@ -255,12 +255,14 @@ def test_omp_call_local_workflow_auto_exports_caller_env(
     def _fake_run(
         cmd: list[str],
         *,
+        input: str | None = None,
         env: dict[str, str],
         capture_output: bool = False,
         text: bool = False,
         check: bool = False,
     ) -> subprocess.CompletedProcess[str]:
         captured["cmd"] = cmd
+        captured["input"] = input
         captured["env"] = dict(env)
         captured["capture_output"] = capture_output
         captured["text"] = text
@@ -276,6 +278,8 @@ def test_omp_call_local_workflow_auto_exports_caller_env(
     rc = omp_call.main(["--local", "--workflow", "Run diagnostic"])
     assert rc == 0
     assert capsys.readouterr().out.strip() == "workflow result"
+    assert captured["input"] == "Run diagnostic"
+    assert "Run diagnostic" not in captured["cmd"]
 
     env = captured["env"]
     assert env["MYPAI_CALLER_TYPE"] == "workflow"
@@ -520,3 +524,152 @@ def test_mypai_yml_helpers_use_local_bin_not_install_source() -> None:
             f"helper {name!r} cmd must start with $HOME/.local/bin/, got {cmd!r}"
         )
         assert "LAUNCHER_INSTALL_SOURCE" not in cmd
+
+
+def test_omp_call_workflow_stdin_leading_dash_and_value_flags(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """D3-6 & D3-8: omp-call --workflow passes prompt via stdin and preserves space-separated value flags."""
+    import io
+
+    home = _setup_fake_omp_home(tmp_path)
+    fake_omp = _make_fake_bin(tmp_path, "omp")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("SANDBOX_NAME", "mypai")
+    monkeypatch.setenv("PI_OMP_PATH", str(fake_omp))
+
+    recorded: list[dict[str, Any]] = []
+
+    def _fake_run(
+        cmd: list[str],
+        *,
+        input: str | None = None,
+        env: dict[str, str],
+        capture_output: bool = False,
+        text: bool = False,
+        check: bool = False,
+    ) -> subprocess.CompletedProcess[str]:
+        recorded.append({"cmd": list(cmd), "input": input})
+        payload = (
+            '{"type":"message_end","message":{"role":"assistant",'
+            '"content":[{"type":"text","text":"ok"}]}}\n'
+        )
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=payload, stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    # 1. Space-separated value flags (--model, --thinking) stay in cmd, not in prompt
+    rc = omp_call.main(
+        ["--local", "--workflow", "--model", "llama.cpp/qwen", "--thinking", "high", "Audit code"]
+    )
+    assert rc == 0
+    assert capsys.readouterr().out.strip() == "ok"
+    assert recorded[-1]["input"] == "Audit code"
+    cmd = recorded[-1]["cmd"]
+    assert cmd[cmd.index("--model") + 1] == "llama.cpp/qwen"
+    assert cmd[cmd.index("--thinking") + 1] == "high"
+    assert "Audit code" not in cmd
+
+    # 2. Leading-dash prompt via stdin is passed on stdin, never as a CLI flag
+    monkeypatch.setattr("sys.stdin", io.StringIO("- bullet one\n- bullet two\n"))
+    rc2 = omp_call.main(["--local", "--workflow", "--model", "llama.cpp/qwen"])
+    assert rc2 == 0
+    assert capsys.readouterr().out.strip() == "ok"
+    assert recorded[-1]["input"] == "- bullet one\n- bullet two\n"
+    assert "- bullet one\n- bullet two\n" not in recorded[-1]["cmd"]
+
+
+def test_agy_call_workflow_leading_dash_and_value_flags(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """D3-6: agy-call --workflow preserves value flags and places '--' before workflow prompt."""
+    import io
+
+    fake_agy = _make_fake_bin(tmp_path, "agy")
+    monkeypatch.setenv("SANDBOX_NAME", "mypai")
+    monkeypatch.setenv("PI_AGY_PATH", str(fake_agy))
+
+    recorded: list[list[str]] = []
+
+    def _fake_run(
+        cmd: list[str],
+        *,
+        env: dict[str, str],
+        capture_output: bool = False,
+        text: bool = False,
+        check: bool = False,
+    ) -> subprocess.CompletedProcess[str]:
+        recorded.append(list(cmd))
+        payload = '{"event":"result","result":{"response":"agy-ok"}}\n'
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=payload, stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    # 1. Value flags preserved without leaking into prompt
+    rc = agy_call.main(["--workflow", "--model", "gemini-pro", "--effort", "high", "Summarize"])
+    assert rc == 0
+    assert capsys.readouterr().out.strip() == "agy-ok"
+    cmd = recorded[-1]
+    assert cmd[cmd.index("--model") + 1] == "gemini-pro"
+    assert cmd[cmd.index("--effort") + 1] == "high"
+    assert cmd[-3:] == ["-p", "--", "Summarize"]
+
+    # 2. Leading-dash prompt via stdin is safely separated with '--'
+    monkeypatch.setattr("sys.stdin", io.StringIO("- item 1\n- item 2"))
+    rc2 = agy_call.main(["--workflow", "--model", "gemini-pro"])
+    assert rc2 == 0
+    assert capsys.readouterr().out.strip() == "agy-ok"
+    assert recorded[-1][-3:] == ["-p", "--", "- item 1\n- item 2"]
+
+
+def test_membank_ctl_exits_nonzero_on_write_failure(tmp_path: Path) -> None:
+    """D3-7: bin/membank-ctl logs write failures to stderr and exits non-zero."""
+    import http.server
+    import threading
+
+    bank_file = tmp_path / "test-bank.json"
+    bank_file.write_text(
+        '{"bank": {"id": "test-bank", "name": "Test"}, "mental_models": []}',
+        encoding="utf-8",
+    )
+
+    class _FailWriteHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(404)
+            self.end_headers()
+
+        def do_PATCH(self) -> None:
+            self.send_response(500)
+            self.end_headers()
+            self.wfile.write(b"internal error")
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), _FailWriteHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        proc = subprocess.run(
+            [
+                str(REPO_ROOT / "bin" / "membank-ctl"),
+                "update",
+                f"http://127.0.0.1:{port}",
+                str(bank_file),
+                "--yes",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+        assert proc.returncode != 0
+        assert "Config status error" in proc.stderr
+    finally:
+        server.shutdown()
+        server.server_close()

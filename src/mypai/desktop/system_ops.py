@@ -13,8 +13,10 @@ Security boundary (Real):
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import os
+import secrets
 import shlex
 import shutil
 import sys
@@ -119,13 +121,76 @@ async def _run_cmd(
     )
 
 
-def _find_sandbox_ctl(upgrade_source: Path | None) -> Path | None:
-    if upgrade_source is not None:
-        sub_candidate = upgrade_source / "submodules" / "agents-shared" / "scripts" / "sandbox-ctl"
-        if sub_candidate.is_file():
-            return sub_candidate
+def _git_safe_argv(source_dir: Path, *args: str) -> list[str]:
+    """Build a hardened git command that disables repo-controlled hooks/fsmonitor."""
+    return [
+        "git",
+        "-C",
+        str(source_dir),
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "--no-optional-locks",
+        *args,
+    ]
+
+
+def _find_host_sandbox_ctl(upgrade_source: Path | None = None) -> Path | None:
+    """Locate the host-installed sandbox-ctl binary, never loading from sandbox-writable upgrade_source."""
+    host_local = (Path.home() / ".local" / "bin" / "sandbox-ctl").expanduser()
+    resolved_src = upgrade_source.expanduser().resolve() if upgrade_source is not None else None
+
+    def _is_inside_source(candidate: Path) -> bool:
+        if resolved_src is None:
+            return False
+        try:
+            candidate.resolve().relative_to(resolved_src)
+            return True
+        except ValueError:
+            return False
+
+    if host_local.is_file() and not _is_inside_source(host_local):
+        return host_local.resolve()
     which = shutil.which("sandbox-ctl")
-    return Path(which) if which else None
+    if which:
+        cand = Path(which)
+        if cand.is_file() and not _is_inside_source(cand):
+            return cand.resolve()
+    return None
+
+
+def _hash_upgrade_files(
+    source_dir: Path, manifests: tuple[str, ...], head_sha: str, porcelain: str
+) -> str:
+    """Compute a deterministic SHA-256 digest of the upgrade source state."""
+    h = hashlib.sha256()
+    h.update(f"head:{head_sha.strip()}\n".encode())
+    h.update(f"status:{porcelain}\n".encode())
+    files_to_hash: list[Path] = [source_dir / f"{m}.yml" for m in sorted(manifests)]
+    files_to_hash.append(source_dir / "submodules" / "agents-shared" / "scripts" / "sandbox-ctl")
+    for fp in files_to_hash:
+        rel = fp.relative_to(source_dir).as_posix()
+        h.update(f"file:{rel}:".encode())
+        if fp.is_file():
+            h.update(hashlib.sha256(fp.read_bytes()).hexdigest().encode())
+        else:
+            h.update(b"MISSING")
+        h.update(b"\n")
+    return h.hexdigest()
+
+
+async def compute_upgrade_digest(source_dir: Path, manifests: tuple[str, ...]) -> str:
+    """Compute preflight digest (HEAD + porcelain status + manifest & sandbox-ctl SHA-256)."""
+    head_rc, head_out, _ = await _run_cmd(
+        _git_safe_argv(source_dir, "rev-parse", "HEAD"), timeout=10.0
+    )
+    status_rc, status_out, _ = await _run_cmd(
+        _git_safe_argv(source_dir, "status", "--porcelain"), timeout=10.0
+    )
+    head_sha = head_out.strip() if head_rc == 0 else "NO_GIT"
+    porcelain = status_out if status_rc == 0 else "NO_STATUS"
+    return _hash_upgrade_files(source_dir, manifests, head_sha, porcelain)
 
 
 @dataclass(slots=True)
@@ -155,10 +220,10 @@ class SystemOpsManager:
     async def validate_manifests(
         self, source_dir: Path, manifests: tuple[str, ...]
     ) -> tuple[bool, str]:
-        """Validate manifest YAML files using sandbox-ctl's schema v2 parser without modifying host state."""
-        sctl_path = _find_sandbox_ctl(source_dir)
+        """Validate manifest YAML files using host-installed sandbox-ctl without modifying host state."""
+        sctl_path = _find_host_sandbox_ctl(source_dir)
         if sctl_path is None:
-            return False, "sandbox-ctl binary not found in PATH or upgrade source"
+            return False, "host-installed sandbox-ctl binary not found in ~/.local/bin or PATH"
 
         missing = [f"{m}.yml" for m in manifests if not (source_dir / f"{m}.yml").is_file()]
         if missing:
@@ -181,9 +246,18 @@ class SystemOpsManager:
             "    out.append(f'{n}.yml: OK')\n"
             "print('\\n'.join(out))\n"
         )
+        # Isolated mode (-I) and no cwd=source_dir prevent module shadowing from sandbox-writable repo
         rc, out, err = await _run_cmd(
-            [sys.executable, "-c", validator_code, str(sctl_path), str(source_dir), *manifests],
-            cwd=source_dir,
+            [
+                sys.executable,
+                "-I",
+                "-c",
+                validator_code,
+                str(sctl_path),
+                str(source_dir),
+                *manifests,
+            ],
+            cwd=None,
             timeout=20.0,
         )
         combined = (out.strip() or err.strip() or f"exit {rc}").strip()
@@ -240,17 +314,19 @@ class SystemOpsManager:
             valid, validate_out = await self.validate_manifests(source_dir, manifests)
 
             git_rc, git_out, git_err = await _run_cmd(
-                ["git", "-C", str(source_dir), "status", "--short"],
+                _git_safe_argv(source_dir, "status", "--short"),
                 timeout=10.0,
             )
             git_lines = [ln for ln in git_out.splitlines() if ln.strip()] if git_rc == 0 else []
             highlighted = highlight_sensitive_git_edits(git_lines)
+            preflight_digest = await compute_upgrade_digest(source_dir, manifests)
 
             summary_lines = [
                 f"Upgrade target: {norm_target} (manifests: {', '.join(f'{m}.yml' for m in manifests)})",
                 f"Source: {source_dir}",
                 f"Manifest validation: {'PASS' if valid else 'FAIL'} ({validate_out.splitlines()[0] if validate_out else 'n/a'})",
                 f"Steps: {'scriptcopy -> ' if run_scriptcopy else ''}install -> restart {', '.join(restart_units)}",
+                f"Preflight digest: {preflight_digest[:12]}",
             ]
             if git_rc != 0:
                 summary_lines.append(
@@ -271,6 +347,7 @@ class SystemOpsManager:
                 "target": norm_target,
                 "source": str(source_dir),
                 "valid": valid,
+                "preflight_digest": preflight_digest,
                 "manifests": list(manifests),
                 "restart_units": list(restart_units),
                 "run_scriptcopy": run_scriptcopy,
@@ -370,7 +447,7 @@ class SystemOpsManager:
         )
 
     async def _launch_transient_unit(self, unit_prefix: str, script: str) -> str:
-        transient_name = f"mypai-sysop-{unit_prefix}-{int(time.time())}"
+        transient_name = f"mypai-sysop-{unit_prefix}-{int(time.time())}-{secrets.token_hex(3)}"
         cmd = [
             "systemd-run",
             "--user",
@@ -379,10 +456,9 @@ class SystemOpsManager:
             "--quiet",
             "--no-block",
         ]
-        # Pass gateway token into transient unit environment so completion principal-notify authenticates
-        token = os.environ.get("PRINCIPAL_GATEWAY_TOKEN", "").strip()
-        if token:
-            cmd.append(f"--setenv=PRINCIPAL_GATEWAY_TOKEN={token}")
+        # Pass gateway token via key-only --setenv so it is copied from env over D-Bus (never in argv)
+        if os.environ.get("PRINCIPAL_GATEWAY_TOKEN", "").strip():
+            cmd.append("--setenv=PRINCIPAL_GATEWAY_TOKEN")
         cmd.extend(["/usr/bin/env", "bash", "-c", script])
         rc, _out, err = await _run_cmd(cmd, timeout=15.0)
         if rc != 0:
@@ -414,11 +490,20 @@ class SystemOpsManager:
         target: str | None = None,
         *,
         approval_id: str = "",
+        expected_digest: str | None = None,
     ) -> dict[str, Any]:
         """Launch a detached transient systemd-run unit to upgrade an allowlisted target."""
         self._require_enabled()
         norm_target = normalize_upgrade_target(target)
         source_dir = self._require_upgrade_source()
+        manifests, _restart_units, _run_scriptcopy = UPGRADE_TARGET_PLAN[norm_target]
+        if expected_digest:
+            current_digest = await compute_upgrade_digest(source_dir, manifests)
+            if current_digest != expected_digest:
+                raise ValueError(
+                    f"Upgrade source changed after preflight (expected {expected_digest[:12]}, "
+                    f"got {current_digest[:12]}); re-run preflight and re-approve"
+                )
         script = self._build_detached_upgrade_script(
             target=norm_target,
             source_dir=source_dir,

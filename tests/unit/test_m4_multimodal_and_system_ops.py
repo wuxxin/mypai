@@ -586,16 +586,24 @@ async def test_routing_request_system_op_creates_high_risk_and_executes_on_appro
     )
     desktop.system_upgrade.assert_not_awaited()
 
-    # Approved approval -> dispatches detached upgrade on bridge
+    # Approved approval -> dispatches detached upgrade on bridge (forwarding preflight_digest)
     await routing.on_approval_resolved(
         {
             "id": "AP-SYS1",
             "status": "approved",
             "desktop_notification_id": 42,
-            "metadata": {"system_op": {"action": "upgrade", "target": "mypai"}},
+            "metadata": {
+                "system_op": {
+                    "action": "upgrade",
+                    "target": "mypai",
+                    "preflight_digest": "deadbeef1234",
+                }
+            },
         }
     )
-    desktop.system_upgrade.assert_awaited_once_with("mypai", approval_id="AP-SYS1")
+    desktop.system_upgrade.assert_awaited_once_with(
+        "mypai", approval_id="AP-SYS1", expected_digest="deadbeef1234"
+    )
     desktop.close_notification.assert_awaited_once_with(42)
 
 

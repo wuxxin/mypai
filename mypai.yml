@@ -188,6 +188,8 @@ services:
       restart: always
       restart_sec: 5
       timeout_stop_sec: 30
+      restrict_suidsgid: yes
+      system_call_architectures: native
 
   mypai-pulse:
     enabled: true
@@ -216,6 +218,8 @@ services:
       restart: always
       restart_sec: 5
       timeout_stop_sec: 30
+      restrict_suidsgid: yes
+      system_call_architectures: native
 
   mypai-dagu:
     enabled: true
@@ -261,6 +265,8 @@ services:
       restart: always
       restart_sec: 5
       timeout_stop_sec: 30
+      restrict_suidsgid: yes
+      system_call_architectures: native
 
   mypai-dagu-local:
     enabled: true
@@ -305,6 +311,8 @@ services:
       restart: always
       restart_sec: 5
       timeout_stop_sec: 30
+      restrict_suidsgid: yes
+      system_call_architectures: native
 
 profiles:
   antigravity-gui:
@@ -372,7 +380,7 @@ hooks:
     - 'if [ -f "${LAUNCHER_INSTALL_SOURCE:-.}/config/gateway.yml" ]; then cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/config/gateway.yml" "$HOME/.config/mypai/gateway.yml"; fi'
     - 'if [ -f "${LAUNCHER_INSTALL_SOURCE:-.}/workflows/dagu/config.yaml" ]; then cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/workflows/dagu/config.yaml" "$HOME/.config/dagu/config.yaml"; fi'
     - 'if [ -f "${LAUNCHER_INSTALL_SOURCE:-.}/workflows/dagu/base.yaml" ]; then cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/workflows/dagu/base.yaml" "$HOME/.config/dagu/base.yaml"; fi'
-    - 'if [ -d "${LAUNCHER_INSTALL_SOURCE:-.}/workflows/dagu/dags" ]; then cp -rf "${LAUNCHER_INSTALL_SOURCE:-.}/workflows/dagu/dags/." "$HOME/.config/dagu/dags/"; fi'
+    - 'if [ -d "${LAUNCHER_INSTALL_SOURCE:-.}/workflows/dagu/dags" ]; then rm -rf "$HOME/.config/dagu/dags" && mkdir -p "$HOME/.config/dagu/dags" && cp -rf "${LAUNCHER_INSTALL_SOURCE:-.}/workflows/dagu/dags/." "$HOME/.config/dagu/dags/"; fi'
     - 'if [ -f "$HOME/.claude/package.json" ]; then cd "$HOME/.claude" && bun install; fi'
 
 wrapper:

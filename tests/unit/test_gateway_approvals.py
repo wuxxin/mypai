@@ -199,9 +199,17 @@ async def test_http_api_auth_notify_approvals_and_seeds(live_db: GatewayDatabase
     ch = _MockChannel()
     svc = ApprovalService(cfg, live_db, ch)
     chat = StubChatController()
-    app = create_http_app(config=cfg, db=live_db, channel=ch, approvals=svc, chat=chat)
+    app = create_http_app(
+        config=cfg,
+        db=live_db,
+        channel=ch,
+        approvals=svc,
+        chat=chat,
+        bridge_callback_token="desktop-bridge-cb-secret",
+    )
 
     headers = {"Authorization": "Bearer super-secret-token"}
+    bridge_headers = {"Authorization": "Bearer desktop-bridge-cb-secret"}
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         # Health is unauthenticated
@@ -240,18 +248,27 @@ async def test_http_api_auth_notify_approvals_and_seeds(live_db: GatewayDatabase
         assert ap_resp.status_code == 202
         ap_id = ap_resp.json()["id"]
 
+        # Agent token cannot self-approve; desktop-bridge callback token resolves
+        assert (
+            await client.post(
+                f"/v1/approvals/{ap_id}/resolve",
+                json={"decision": "approved", "resolved_by": "agent"},
+                headers=headers,
+            )
+        ).status_code == 403
+
         res1 = await client.post(
             f"/v1/approvals/{ap_id}/resolve",
-            json={"decision": "approved", "resolved_by": "terminal"},
-            headers=headers,
+            json={"decision": "approved", "resolved_by": "desktop"},
+            headers=bridge_headers,
         )
         assert res1.status_code == 200
         assert res1.json()["status"] == "approved"
 
         res2 = await client.post(
             f"/v1/approvals/{ap_id}/resolve",
-            json={"decision": "denied", "resolved_by": "api"},
-            headers=headers,
+            json={"decision": "denied", "resolved_by": "desktop"},
+            headers=bridge_headers,
         )
         assert res2.status_code == 409
 

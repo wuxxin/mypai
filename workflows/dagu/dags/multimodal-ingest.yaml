@@ -62,6 +62,8 @@ steps:
     description: "Optional Kokoro TTS (:20095) and Principal Gateway notification (:22085)"
     run: |
       set -euo pipefail
+      audio_out=""
+      trap 'rm -f "${audio_out:-}"' EXIT
       attach_args=()
       if [ "${SPEAK}" = "true" ]; then
         audio_out="/tmp/dagu-tts-${DAG_RUN_ID}.mp3"

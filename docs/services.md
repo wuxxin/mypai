@@ -49,23 +49,17 @@ flowchart TD
 
 All services use `restart: always`, `restart_sec: 5`, `timeout_stop_sec: 30`.
 
-## Helper Sockets, Mounts & Boundary Summary
+## Helper Sockets & Mounts
 
-| Socket | Provider | Mounted only into |
+| Socket / Token | Provider | Mounted only into |
 | :--- | :--- | :--- |
 | `$XDG_RUNTIME_DIR/mypai/desktop-bridge/desktop-bridge.sock` | `mypai-desktop-bridge` | `mypai-gateway` |
+| `$XDG_RUNTIME_DIR/mypai/desktop-bridge/callback.token` (`0600`) | `mypai-desktop-bridge` | `mypai-gateway` (rejects agent `PRINCIPAL_GATEWAY_TOKEN` on bridge callback routes) |
 | `$XDG_RUNTIME_DIR/mypai/dbus-secrets/dbus-secrets.sock` | `mypai-dbus-secrets-proxy` | `mypai-dagu`, `profiles.headless-agy` (**never** `mypai-dagu-local`) |
 
 `expose_sockets` mounts the parent directory (`RuntimeDirectory=...`) rather than the socket file to avoid bind-mount restart races. [`workflows/dagu/config.yaml`](../workflows/dagu/config.yaml) keeps `env_passthrough` strictly to `OPENAI_BASE_URL`, `LLAMA_CPP_BASE_URL`, `PI_AGY_PATH`, `OMP_PYTHON_VENV`, `DBUS_SESSION_BUS_ADDRESS`, and `XDG_RUNTIME_DIR` (with zero global `LIFEOS_*` passthrough, and `mypai-dagu` explicitly sets `LIFEOS_*` variables to `null` in [`mypai.yml`](../mypai.yml)) so `agy-call --workflow` steps reach `dbus-secrets.sock` without ever inheriting LifeOS paths or mounting `~/agent-private/lifeos`.
 
-| Service Boundary | Kind | Mechanism |
-| :--- | :---: | :--- |
-| `~/agent-private/lifeos` vs. `mypai-dagu`, `antigravity`, `agy-call`, plain `omp` | **Real** | Removed from `general.mounts`; mounted explicitly only on `profiles.local-lifeos`, `mypai-gateway`, `mypai-pulse`, and `mypai-dagu-local` |
-| `mypai-dbus-secrets-proxy` vs. `mypai-dagu-local`, `mypai-gateway`, `mypai-pulse` | **Real** | Helper socket mounted strictly into `mypai-dagu` and `profiles.headless-agy`; `mypai-dagu-local` has no `helpers:` entry |
-| `desktop-bridge.sock` & host `/system` ops | **Real** | Mounted only into `mypai-gateway`; `--enable-system-ops` opt-in (default OFF) + `HIGH-RISK` (`cc_both` Desktop + Signal) approval |
-| Loopback service tokens (`PRINCIPAL_GATEWAY_TOKEN`, `DAGU_AUTH_BASIC_PASSWORD`) | **Irrelevant** | `127.0.0.1`-only tokens required by local MCP/gateway/Dagu callers; useless off-host |
-| `workflow-mcp:dagu_change` on interactive `antigravity` vs. unattended workers | **Convention** | Interactive GUI keeps `workflow-mcp`; unattended cloud steps run with `AGY_EPHEMERAL=1` / `--only-mcp=local-tools` |
-| Cloud ↔ local `lifeos` collaboration via `peers-mcp` | **Convention** | Cloud agents message live local `lifeos` peers instead of mounting `~/agent-private/lifeos` directly |
+See [Architecture — Security Boundaries & Local-vs-Cloud Matrix](architecture.md#4-security-boundaries-local-vs-cloud-matrix) for the canonical Real / Convention / Irrelevant boundary classification.
 
 ## Profiles and Wrappers
 
@@ -76,7 +70,7 @@ All services use `restart: always`, `restart_sec: 5`, `timeout_stop_sec: 30`.
 | `local-lifeos` | Local LifeOS profile selected by `omp-call --local --lifeos` / `lifeos` |
 | `omp-call`, `agy-call` | Unified sandbox-aware CLIs (`omp-call --local\|--cloud [--lifeos] [--ephemeral] [--silent] [--workflow] [--rpc\|--rpc-ui]`, `agy-call [--ephemeral] [--silent] [--workflow]`) auto-exporting `MYPAI_CALLER_{SOURCE,TYPE,LLM}` |
 | `omp`, `agy`, `lifeos`, `antigravity` | Thin outer wrappers (`omp`, `agy`, `lifeos`) and GUI `sandbox-ctl` wrapper (`antigravity`) in `~/.local/bin/` (self-contained runtime in `~/.local/share/mypai/src`) |
-| `workflow-approval`, `workflow-notify` | Dagu workflow helpers wrapping `principal-{approval,notify}` with `dagu://` callback, idempotency keys, and `MYPAI_CALLER_{SOURCE,TYPE}` (see [Host Topology](host-topology.md)) |
+| `workflow-approval`, `workflow-notify` | Dagu workflow helpers wrapping `principal-{approval,notify}` with `dagu://` callback, idempotency keys, and `MYPAI_CALLER_{SOURCE,TYPE}` |
 
 ## Secrets
 
@@ -94,11 +88,19 @@ sandbox-ctl install mypai --new-config-from .    # deploy repo configs (host, ou
 
 Control Plane UI: `http://127.0.0.1:22085/ui` (unit tree, `mypai.slice` process tree, daemon health). Dagu UI: `http://127.0.0.1:22080`.
 
+### Gateway-Triggered `/system` Upgrade & Restart
+
+Agents (or the principal on Signal) request host service restarts and manifest upgrades through `mypai-principal-gateway` (`:22085`) instead of running `sandbox-ctl` or `systemctl` directly:
+
+- **HTTP API (`:22085`):** `POST /v1/system/restart` (`{"unit": "<allowlisted-unit>"}`) and `POST /v1/system/upgrade` (`{"target": "mypai|signal|syncthing|all"}`). Agent requests require both `system_ops.allow_agent_requests: true` in [`config/gateway.yml`](../config/gateway.yml) and `X-MyPAI-Peers-Role: admin` alongside the Bearer `$PRINCIPAL_GATEWAY_TOKEN`.
+- **Signal commands:** `/system restart <unit>` and `/system upgrade [mypai|signal|syncthing|all]`.
+- **Preflight, TOCTOU digest & `HIGH-RISK` approval:** `mypai-desktop-bridge` (started with `--enable-system-ops` and fixed `--upgrade-source`) runs host preflight, validates manifests via host-installed `~/.local/bin/sandbox-ctl` inside isolated `python3 -I`, and computes a SHA-256 `preflight_digest` (`HEAD`, `git status --porcelain`, manifests, `sandbox-ctl`). The gateway emits a mandatory `HIGH-RISK` (`cc_both` Desktop + Signal) approval; only once approved does the bridge verify the digest (blocking TOCTOU edits) and launch a detached `systemd-run --user` transient unit (`mypai-sysop-*`) that executes `scriptcopy` → `sandbox-ctl install` → `systemctl --user restart` and reports completion via `principal-notify`.
+
 ## Dagu Worker Routing & Scheduled DAGs
 
 Dagu separates local/LifeOS execution from cloud execution via `worker_selector` labels routed over the `127.0.0.1:50055` gRPC coordinator (`peer.insecure: true`):
 
-- **LifeOS & local DAGs (`mypai-dagu-local`, `queue: local`):** `lifeos-vigil-tick` (`*/5`), `lifeos-cost-aggregation` (`*/15`), `lifeos-memory-consolidation` (`03:00`), `lifeos-state-log-pruning` (`03:30`), `lifeos-proposal-gc` (`03:45`), and `daily-digest` (`08:00`) declare `worker_selector: { lane: local, lifeos: "true" }` (plus explicit per-DAG `env:` for `LIFEOS_*` on the five `lifeos-*` DAGs). On-demand `multimodal-ingest` declares `queue: local` and `worker_selector: { lane: local }`. All of these execute on `mypai-dagu-local` (`max-active-runs=1`), serialized against single-slot Strata (`:20080`).
+- **LifeOS & local DAGs (`mypai-dagu-local`, `queue: local`):** `lifeos-*` and `daily-digest` declare `worker_selector: { lane: local, lifeos: "true" }` (plus explicit per-DAG `env:` for `LIFEOS_*` on the five `lifeos-*` DAGs). On-demand `multimodal-ingest` declares `queue: local` and `worker_selector: { lane: local }`. All of these execute on `mypai-dagu-local` (`max-active-runs=1`), serialized against single-slot Strata (`:20080`).
 - **Per-step local/cloud split in [`workflows/dagu/dags/hybrid-coding.yaml`](../workflows/dagu/dags/hybrid-coding.yaml):** The parent DAG runs on `queue: cloud` and delegates local steps to inline sub-DAGs via `action: dag.run`:
 
   1. `scout_spec` → sub-DAG `scout_spec_local` (`worker_selector: { lane: local }`, runs `omp-call --local --workflow` on `mypai-dagu-local`).
@@ -107,7 +109,33 @@ Dagu separates local/LifeOS execution from cloud execution via `worker_selector`
   4. `review_and_verify` → sub-DAG `review_and_verify_local` (`worker_selector: { lane: local }`, runs `omp-call --local --workflow` on `mypai-dagu-local`).
   5. `notify_done` → `workflow-notify` (`:22085`).
 
-Details on ports, schedules, and helpers live in [Host Topology](host-topology.md).
+![Dagu Hybrid Coding DAG](assets/screenshots/dagu-hybrid-dag.png)
+
+### Scheduled & On-Demand DAG Roster (`workflows/dagu/dags/`)
+
+| DAG | Schedule / Queue | Worker / Entrypoint |
+| :--- | :--- | :--- |
+| [`lifeos-vigil-tick`](../workflows/dagu/dags/lifeos-vigil-tick.yaml) | `*/5 * * * *` · `local` | `mypai-dagu-local`: `bun "$LIFEOS_DIR/VIGIL/Tick.ts"` |
+| [`lifeos-cost-aggregation`](../workflows/dagu/dags/lifeos-cost-aggregation.yaml) | `*/15 * * * *` · `local` | `mypai-dagu-local`: `bun run "$LIFEOS_DIR/PULSE/Performance/cost-aggregator.ts"` |
+| [`lifeos-memory-consolidation`](../workflows/dagu/dags/lifeos-memory-consolidation.yaml) | `0 3 * * *` · `local` | `mypai-dagu-local`: `SessionHarvester.ts --recent 20` → `LearningPatternSynthesis.ts --week` |
+| [`lifeos-state-log-pruning`](../workflows/dagu/dags/lifeos-state-log-pruning.yaml) | `30 3 * * *` · `local` | `mypai-dagu-local`: [`bin/lifeos-state-prune`](../bin/lifeos-state-prune) `--json` |
+| [`lifeos-proposal-gc`](../workflows/dagu/dags/lifeos-proposal-gc.yaml) | `45 3 * * *` · `local` | `mypai-dagu-local`: `bun run "$LIFEOS_DIR/TOOLS/ProposalGC.ts" --auto` |
+| [`daily-digest`](../workflows/dagu/dags/daily-digest.yaml) | `0 8 * * *` · `local` | `mypai-dagu-local`: `omp-call --local --lifeos --workflow` → gateway proactive conversation seed |
+| [`multimodal-ingest`](../workflows/dagu/dags/multimodal-ingest.yaml) | On-demand · `local` | `mypai-dagu-local`: Whisper `:20090` → Strata (`omp-call --local --workflow`) → optional Kokoro TTS + `workflow-notify` |
+| [`hybrid-coding`](../workflows/dagu/dags/hybrid-coding.yaml) | On-demand · `cloud` | Parent on `mypai-dagu` (`agy-call --workflow`) + local sub-DAGs on `mypai-dagu-local` (`omp-call --local --workflow`) |
+
+### Workflow Helpers (`bin/workflow-*`, `omp-call --workflow`, `agy-call --workflow`)
+
+Installed into `~/.local/bin/` by [`mypai.yml`](../mypai.yml) (replacing retired `bin/dagu-*` and `ephemeral-*` wrappers):
+
+| Helper | Underlying Command | Behavior |
+| :--- | :--- | :--- |
+| [`bin/omp-call`](../bin/omp-call) `--local\|--cloud [--lifeos] --workflow` | `omp -p --mode=json` | Ephemeral, silent (`memory.backend=off`, `--only-mcp=local-tools`), auto-extracts final assistant text (`--cwd`, `--fallback`, `--trace`, `--omp-arg`) |
+| [`bin/agy-call`](../bin/agy-call) `--workflow` | `agy --output-format stream-json` | Ephemeral, silent (`AGY_EPHEMERAL=1`, `--disable-slash-commands`), extracts final response text (`--timeout`, `--dangerously-skip-permissions`, `--fallback`, `--trace`, `--agy-arg`) |
+| [`bin/workflow-approval`](../bin/workflow-approval) | `principal-approval --mode async` | Auto-populates `--source dagu:${DAG_NAME}`, `--idempotency-key`, and `--callback-url dagu://${DAG_NAME}/${DAG_RUN_ID}/${step}` (`--step`, `--risk`, `--ttl`) |
+| [`bin/workflow-notify`](../bin/workflow-notify) | `principal-notify` | Auto-populates `--source dagu:${DAG_NAME}`, `--idempotency-key`, and `--field Run=${DAG_RUN_ID}` when `--title` is set (`--step`) |
+
+Details on host ports, inference co-running, and single-source-of-truth install paths live in [Host Topology](host-topology.md).
 
 ## Suspend / Resume Resilience
 

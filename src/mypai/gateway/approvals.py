@@ -346,7 +346,10 @@ class ApprovalService:
                 note_val,
                 float(DEFAULT_PARKED_FLOOR_SECONDS),
             )
-        return [_row_to_dict(r) for r in rows]
+        parked = [_row_to_dict(r) for r in rows]
+        for item in parked:
+            await self._db.notify_approval_resolved(str(item["id"]))
+        return parked
 
     async def unpark_all(self, *, routing_target: str | None = None) -> list[dict[str, Any]]:
         """Resume all parked approvals with fresh expires_at derived from ttl_remaining_seconds."""

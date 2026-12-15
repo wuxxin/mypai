@@ -9,7 +9,7 @@
 #
 # Keeps a small curated on-demand skills allowlist (only 1-line descriptions listed;
 # SKILL.md bodies are read strictly on demand) plus all omp structured built-in tools
-# (read, grep, find, edit, write, bash, web_search, ask) and local Strata model pinning.
+# (read, grep, glob, edit, write, bash, web_search, ask) and local Strata model pinning.
 
 advisor:
   enabled: false

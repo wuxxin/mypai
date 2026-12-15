@@ -72,13 +72,20 @@ export default function loopGuard(pi: ExtensionAPI): void {
   const alerted = new Set<string>();
   let seq = 0, lastAlert = 0;
   const pending = new Map<string, { name: string; input: unknown }>();
+  const MAX_PENDING = 256;
   const queued: string[] = [];
 
   pi.on("tool_call", async (event: unknown) => {
     const e = event as Record<string, unknown> | undefined;
     if (!e || typeof e.toolName !== "string") return;
     const id = typeof e.toolCallId === "string" ? e.toolCallId : "";
-    if (id) pending.set(id, { name: e.toolName, input: e.input });
+    if (id) {
+      if (pending.size >= MAX_PENDING) {
+        const oldest = pending.keys().next().value;
+        if (oldest !== undefined) pending.delete(oldest);
+      }
+      pending.set(id, { name: e.toolName, input: e.input });
+    }
   });
 
   pi.on("tool_result", async (event: unknown) => {
@@ -111,5 +118,13 @@ export default function loopGuard(pi: ExtensionAPI): void {
     if (event && typeof event === "object" && "messages" in event && Array.isArray(event.messages)) messages = [...event.messages];
     messages.push({ role: "system", content: [{ type: "text", text }] });
     return { messages };
+  });
+
+  pi.on("turn_end", async () => {
+    pending.clear();
+  });
+
+  pi.on("agent_end", async () => {
+    pending.clear();
   });
 }

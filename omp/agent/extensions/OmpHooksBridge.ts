@@ -74,7 +74,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } fr
 import { homedir, tmpdir } from "os";
 import { join } from "path";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
-import { isPrincipalRoutingEnabled, requestPrincipalApproval } from "./lib/principal-client.ts";
+import { isInteractiveSession, isPrincipalRoutingEnabled, requestPrincipalApproval } from "./lib/principal-client.ts";
 
 type SweepTimer = ReturnType<typeof setInterval>;
 
@@ -256,8 +256,19 @@ async function runHook(reg: HookReg, payload: Record<string, unknown>): Promise<
     const outP = new Response(proc.stdout).text();
     const errP = new Response(proc.stderr).text();
     const exited = await Promise.race([proc.exited, Bun.sleep(reg.timeoutMs).then(() => "timeout" as const)]);
-    if (exited === "timeout") proc.kill();
-    const [out, err] = await Promise.all([outP, errP]);
+    let out = "";
+    let err = "";
+    if (exited === "timeout") {
+      try {
+        proc.kill("SIGKILL");
+      } catch { /* already exited */ }
+      [out, err] = await Promise.race([
+        Promise.all([outP, errP]).catch(() => ["", ""] as [string, string]),
+        Bun.sleep(250).then(() => ["", ""] as [string, string]),
+      ]);
+    } else {
+      [out, err] = await Promise.all([outP, errP]);
+    }
     // Claude Code's contract: a non-zero exit is a failed hook (exit 2 blocks). `ok` reported
     // success for any process that exited at all, so a stop hook crashing on a missing file
     // logged ok:true and StopFailure never fired. (2026-11-11)
@@ -726,7 +737,7 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
     const ask = results.find((d) => d.parsed.decision === "ask");
     if (!ask) return;
     const ui = readCtxUI(ctx);
-    if (ui?.ui?.confirm) {
+    if (isInteractiveSession(ctx) && ui?.ui?.confirm) {
       const allow = await ui.ui.confirm("LifeOS hook", ask.parsed.reason ?? "allow this tool call?");
       if (!allow) {
         tBlocked += 1;
@@ -736,7 +747,7 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
       const remote = await requestPrincipalApproval({
         title: `Headless tool approval: ${ccName}`,
         summary: ask.parsed.reason ?? `Allow headless tool call ${ccName}?`,
-        idempotencyKey: `omp-pretool:${info.toolCallId ?? Date.now()}`,
+        idempotencyKey: `omp-pretool:${info.toolCallId || Date.now()}`,
         metadata: { tool: ccName, session_id: resolveSessionId(ctx), mode: "headless" },
       });
       if (remote?.status === "approved") {

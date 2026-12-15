@@ -104,6 +104,7 @@ def run_gtk_dialog(spec: DialogSpec) -> dict[str, Any] | None:
     gi.require_version("Gtk", "4.0")
     gi.require_version("Adw", "1")
     Adw: Any = importlib.import_module("gi.repository.Adw")
+    Gio: Any = importlib.import_module("gi.repository.Gio")
     GLib: Any = importlib.import_module("gi.repository.GLib")
     Gtk: Any = importlib.import_module("gi.repository.Gtk")
 
@@ -111,7 +112,10 @@ def run_gtk_dialog(spec: DialogSpec) -> dict[str, Any] | None:
 
     class _DialogApp(Adw.Application):
         def __init__(self) -> None:
-            super().__init__(application_id="dev.mypai.DesktopDialog")
+            super().__init__(
+                application_id="dev.mypai.DesktopDialog",
+                flags=Gio.ApplicationFlags.NON_UNIQUE,
+            )
             self._window: Adw.ApplicationWindow | None = None
 
         def do_activate(self) -> None:
@@ -274,6 +278,7 @@ def run_gtk_dialog(spec: DialogSpec) -> dict[str, Any] | None:
                 radio_head: Any = None
                 for opt in q.options:
                     row = Adw.ActionRow(title=opt)
+                    row.set_use_markup(False)
                     btn = Gtk.CheckButton()
                     if not q.allow_multiple:
                         if radio_head is None:

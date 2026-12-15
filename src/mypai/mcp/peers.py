@@ -38,6 +38,7 @@ import re
 import shutil
 import signal
 import time
+import urllib.parse
 import uuid
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
@@ -69,9 +70,10 @@ Role = Literal["limited", "peer", "coordinator", "admin"]
 VALID_ROLES: tuple[Role, ...] = ("limited", "peer", "coordinator", "admin")
 
 DEFAULT_OMP_DAEMON_DIR = str(default_omp_daemon_dir())
+_SAFE_PATH_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 PEER_ADDR_RE = re.compile(r"^(?:pid:)?(\d+)(?:/([A-Za-z0-9_.-]+))?$")
 SESSION_ADDR_RE = re.compile(r"^session:([A-Za-z0-9_.-]+)$")
-DAGU_ADDR_RE = re.compile(r"^dagu:([^/]+)/([^/]+)(?:/(.+))?$")
+DAGU_ADDR_RE = re.compile(r"^dagu:([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)(?:/(.+))?$")
 _LLM_STEP_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("lifeos", re.compile(r"\b(?:omp-call\b[^\n]*--lifeos|lifeos)\b")),
     ("omp", re.compile(r"\b(?:omp-call|omp)\b")),
@@ -86,6 +88,13 @@ def _is_relative_to(path: Path, root: Path) -> bool:
         return True
     except ValueError:
         return False
+
+
+def _validate_path_segment(value: str, label: str) -> str:
+    """Validate and URL-encode a single path segment, rejecting traversal or special chars."""
+    if not _SAFE_PATH_SEGMENT_RE.match(value) or value in (".", ".."):
+        raise ToolError(f"Invalid {label}: {value!r}")
+    return urllib.parse.quote(value, safe="")
 
 
 def _epoch_to_iso(ts: float | int | None) -> str | None:
@@ -143,6 +152,22 @@ class PeersPolicy:
             return True
         resolved = Path(peer_cwd).expanduser().resolve()
         return not _is_relative_to(resolved, self.private_root)
+
+    def can_message_peer(self, peer_info: dict[str, Any] | None) -> bool:
+        """Fail-closed check for whether messaging a live mesh peer is permitted."""
+        if self.is_lifeos_allowed():
+            return True
+        if peer_info is None:
+            return False
+        raw_cwd = peer_info.get("cwd") or peer_info.get("project")
+        if not isinstance(raw_cwd, str) or not raw_cwd.strip():
+            return False
+        title = str(peer_info.get("title") or peer_info.get("name") or "")
+        resolved = Path(raw_cwd).expanduser().resolve()
+        is_lifeos = _is_relative_to(resolved, self.private_root) or ("lifeos" in title.lower())
+        if is_lifeos:
+            return False
+        return any(_is_relative_to(resolved, root) for root in self.allowed_cwds)
 
     @classmethod
     def load(
@@ -206,6 +231,21 @@ class PeersPolicy:
             "Requires --role=peer, coordinator, or admin."
         )
 
+    def check_peer_target(self, peer_info: dict[str, Any] | None, *, target: str = "") -> None:
+        """Fail-closed gate for messaging an external mesh peer."""
+        if self.can_message_peer(peer_info):
+            return
+        label = target or "peer"
+        if peer_info is None:
+            raise ToolError(
+                f"Messaging unknown peer ({label}) is blocked for role '{self.role}'. "
+                "Requires --role=peer, coordinator, or admin."
+            )
+        raise ToolError(
+            f"Messaging peer ({label}) is blocked for role '{self.role}'. "
+            "Requires --role=peer, coordinator, or admin."
+        )
+
 
 class OmpMeshClient:
     """Async Unix-socket client for omp's daemon.sock global `agents` room (v3)."""
@@ -253,6 +293,7 @@ class OmpMeshClient:
             self.connected = False
             return False
 
+        writer: asyncio.StreamWriter | None = None
         try:
             token = token_path.read_text(encoding="utf-8").strip()
             reader, writer = await asyncio.wait_for(
@@ -334,10 +375,18 @@ class OmpMeshClient:
             self._reader_task = asyncio.create_task(self._reader_loop())
             await asyncio.sleep(0.05)
             return True
-        except Exception as exc:
-            self.last_error = str(exc)
-            self.connected = False
-            return False
+        except BaseException as exc:
+            if writer is not None and self._writer is not writer:
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except Exception:
+                    pass
+            if isinstance(exc, Exception):
+                self.last_error = str(exc)
+                self.connected = False
+                return False
+            raise
 
     async def _reader_loop(self) -> None:
         assert self._reader is not None
@@ -365,6 +414,11 @@ class OmpMeshClient:
                 if not fut.done():
                     fut.set_exception(RuntimeError("omp daemon mesh disconnected"))
             self._receipt_waiters.clear()
+            for waiters in self._reply_waiters.values():
+                for fut in waiters:
+                    if not fut.done():
+                        fut.set_exception(RuntimeError("omp daemon mesh disconnected"))
+            self._reply_waiters.clear()
 
     async def _handle_mesh_down(self, msg: dict[str, Any]) -> None:
         t = msg.get("t")
@@ -530,6 +584,7 @@ class ManagedWorker:
     _turn_done: asyncio.Future[dict[str, Any]] | None = None
     _turn_req_id: str | None = None
     _stream_chunks: list[str] = field(default_factory=list)
+    _send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     @property
     def proc(self) -> asyncio.subprocess.Process | None:
@@ -873,72 +928,76 @@ class ManagedPeerManager:
         worker = self.workers.get(peer_id)
         if worker is None:
             raise ToolError(f"Unknown managed worker: {peer_id}")
-        if not worker.transport.is_running:
-            raise ToolError(f"Worker {peer_id} is no longer running")
 
-        if worker.harness == "agy-acp":
-            if not worker.acp_session_id:
-                raise ToolError(f"ACP worker {peer_id} has no active session")
+        async with worker._send_lock:
+            if not worker.transport.is_running:
+                raise ToolError(f"Worker {peer_id} is no longer running")
+
+            if worker.harness == "agy-acp":
+                if not worker.acp_session_id:
+                    raise ToolError(f"ACP worker {peer_id} has no active session")
+                worker.status = "running"
+                worker._stream_chunks.clear()
+                worker.last_text = ""
+                try:
+                    res = await self._acp_call(
+                        worker,
+                        "session/prompt",
+                        {
+                            "sessionId": worker.acp_session_id,
+                            "prompt": [{"type": "text", "text": message}],
+                        },
+                        timeout_s=timeout_s,
+                    )
+                finally:
+                    worker.status = "idle"
+                text = worker.last_text or str(res.get("text", ""))
+                worker.messages.append(
+                    {"text": text, "received_at": iso_utc(datetime.now(timezone.utc))}
+                )
+                return {
+                    "target": peer_id,
+                    "status": "completed",
+                    "stop_reason": res.get("stopReason", "end_turn"),
+                    "text": text,
+                }
+
+            rpc_type = mode if worker.status == "running" else "prompt"
+            if mode == "prompt":
+                rpc_type = "prompt"
+            if rpc_type == "prompt":
+                worker.last_text = ""
+            worker._rpc_seq += 1
+            req_id = f"req-{worker._rpc_seq}"
+            worker._turn_req_id = req_id
             worker.status = "running"
-            worker._stream_chunks.clear()
-            worker.last_text = ""
-            res = await self._acp_call(
-                worker,
-                "session/prompt",
-                {
-                    "sessionId": worker.acp_session_id,
-                    "prompt": [{"type": "text", "text": message}],
-                },
-                timeout_s=timeout_s,
-            )
-            worker.status = "idle"
-            text = worker.last_text or str(res.get("text", ""))
-            worker.messages.append(
-                {"text": text, "received_at": iso_utc(datetime.now(timezone.utc))}
-            )
-            return {
-                "target": peer_id,
-                "status": "completed",
-                "stop_reason": res.get("stopReason", "end_turn"),
-                "text": text,
-            }
+            if wait_reply:
+                worker._turn_done = asyncio.get_running_loop().create_future()
 
-        rpc_type = mode if worker.status == "running" else "prompt"
-        if mode == "prompt":
-            rpc_type = "prompt"
-        if rpc_type == "prompt":
-            worker.last_text = ""
-        worker._rpc_seq += 1
-        req_id = f"req-{worker._rpc_seq}"
-        worker._turn_req_id = req_id
-        worker.status = "running"
-        if wait_reply:
-            worker._turn_done = asyncio.get_running_loop().create_future()
+            await worker.transport.send_json({"id": req_id, "type": rpc_type, "message": message})
 
-        await worker.transport.send_json({"id": req_id, "type": rpc_type, "message": message})
+            if not wait_reply:
+                return {"target": peer_id, "dispatched": rpc_type, "status": "running"}
 
-        if not wait_reply:
-            return {"target": peer_id, "dispatched": rpc_type, "status": "running"}
-
-        assert worker._turn_done is not None
-        try:
-            done = await asyncio.wait_for(worker._turn_done, timeout=timeout_s)
-            resp: dict[str, Any] = {
-                "target": peer_id,
-                "dispatched": rpc_type,
-                "status": str(done.get("status") or "completed").lower(),
-                "text": done.get("text", ""),
-            }
-            if done.get("error"):
-                resp["error"] = done["error"]
-            return resp
-        except TimeoutError as exc:
-            raise ToolError(
-                f"Timed out waiting for {worker.harness} worker {peer_id} after {timeout_s}s"
-            ) from exc
-        finally:
-            worker._turn_done = None
-            worker._turn_req_id = None
+            assert worker._turn_done is not None
+            try:
+                done = await asyncio.wait_for(worker._turn_done, timeout=timeout_s)
+                resp: dict[str, Any] = {
+                    "target": peer_id,
+                    "dispatched": rpc_type,
+                    "status": str(done.get("status") or "completed").lower(),
+                    "text": done.get("text", ""),
+                }
+                if done.get("error"):
+                    resp["error"] = done["error"]
+                return resp
+            except TimeoutError as exc:
+                raise ToolError(
+                    f"Timed out waiting for {worker.harness} worker {peer_id} after {timeout_s}s"
+                ) from exc
+            finally:
+                worker._turn_done = None
+                worker._turn_req_id = None
 
     async def abort(self, peer_id: str) -> dict[str, Any]:
         worker = self.workers.get(peer_id)
@@ -1202,7 +1261,9 @@ async def _query_running_dagu_llm_calls_async(
 
             detail_resps = await asyncio.gather(
                 *(
-                    client.get(f"{base}/api/v1/dag-runs/{dag_name}/{run_id}")
+                    client.get(
+                        f"{base}/api/v1/dag-runs/{urllib.parse.quote(dag_name, safe='')}/{urllib.parse.quote(run_id, safe='')}"
+                    )
                     for dag_name, run_id, _ in run_targets
                 ),
                 return_exceptions=True,
@@ -1438,7 +1499,7 @@ def _build_unified_agents(
         created_iso = _epoch_to_iso(peer.get("lastActivity"))
 
         actions = []
-        if policy.can_message_cwd(cwd):
+        if policy.can_message_peer(peer):
             actions.append("send")
         if policy.can_signal_external():
             actions.extend(["abort", "stop"])
@@ -1621,7 +1682,9 @@ def create_server(
         return resp.json() if resp.content else {"ok": True}
 
     async def _dagu_stop_run(dag_name: str, run_id: str) -> dict[str, Any]:
-        url = f"{dagu_url.rstrip('/')}/api/v1/dag-runs/{dag_name}/{run_id}/stop"
+        encoded_dag = _validate_path_segment(dag_name, "dag name")
+        encoded_run = _validate_path_segment(run_id, "run id")
+        url = f"{dagu_url.rstrip('/')}/api/v1/dag-runs/{encoded_dag}/{encoded_run}/stop"
         auth = (
             httpx.BasicAuth(dagu_username, dagu_password)
             if dagu_username and dagu_password
@@ -1758,7 +1821,7 @@ def create_server(
                     f"Messaging gateway session '{target}' is blocked for role '{policy.role}'. "
                     "Requires --role=peer, coordinator, or admin."
                 )
-            sess_name = sess_match.group(1)
+            sess_name = _validate_path_segment(sess_match.group(1), "session name")
             return await _gateway_request(
                 "POST",
                 f"/v1/sessions/{sess_name}/send",
@@ -1782,8 +1845,7 @@ def create_server(
 
         await mesh.ensure_connected()
         peer_info = mesh.peers.get(to_pid)
-        if peer_info is not None:
-            policy.check_peer_target_cwd(peer_info.get("cwd") or peer_info.get("project"))
+        policy.check_peer_target(peer_info, target=target)
 
         return await mesh.send(
             to_pid=to_pid,
@@ -1822,6 +1884,11 @@ def create_server(
         session_id: str = "",
         title: str = "",
     ) -> dict[str, Any]:
+        if harness == "lifeos-rpc" and not policy.is_lifeos_allowed():
+            raise ToolError(
+                f"Spawning 'lifeos-rpc' is blocked for role '{policy.role}'. "
+                "Requires --role=peer, coordinator, or admin."
+            )
         target_cwd = policy.check_cwd(cwd)
         worker = await manager.spawn(
             harness=harness,
@@ -1854,10 +1921,25 @@ def create_server(
                 f"Role '{policy.role}' cannot start gateway session '{target}'; "
                 "requires --role=coordinator or --role=admin."
             )
-        sess_name = sess_match.group(1)
+        sess_name = _validate_path_segment(sess_match.group(1), "session name")
         return await _gateway_request("POST", f"/v1/sessions/{sess_name}/start", timeout=30.0)
 
-    def _signal_external_peer(target: str, sig: signal.Signals) -> dict[str, Any]:
+    async def _known_external_pids() -> set[int]:
+        await mesh.ensure_connected()
+        pids: set[int] = {pid for pid in mesh.peers if pid != mesh.my_pid}
+        for proc in await _scan_host_processes_async():
+            pid = proc.get("pid")
+            if isinstance(pid, int):
+                pids.add(pid)
+        return pids
+
+    def _signal_external_peer(
+        target: str,
+        sig: signal.Signals,
+        *,
+        known_pids: set[int] | None = None,
+        peer_id_override: str | None = None,
+    ) -> dict[str, Any]:
         if not policy.can_signal_external():
             raise ToolError(
                 f"Unknown managed peer_id '{target}'. Role '{policy.role}' cannot signal external "
@@ -1872,6 +1954,11 @@ def create_server(
         pid = int(m.group(1))
         if pid <= 1 or pid == os.getpid():
             raise ToolError(f"Refusing to signal protected PID {pid}.")
+        if known_pids is not None and pid not in known_pids:
+            raise ToolError(
+                f"Refusing to signal unlisted external PID {pid}. "
+                "Only peers visible in list_peers may be signaled."
+            )
         try:
             os.kill(pid, sig)
         except ProcessLookupError as exc:
@@ -1879,7 +1966,7 @@ def create_server(
         except PermissionError as exc:
             raise ToolError(f"Permission denied signaling PID {pid}.") from exc
         return {
-            "peer_id": target,
+            "peer_id": peer_id_override or target,
             "pid": pid,
             "status": "signaled",
             "signal": sig.name,
@@ -1906,16 +1993,17 @@ def create_server(
                     f"Role '{policy.role}' cannot abort gateway session '{target}'; "
                     "requires --role=coordinator or --role=admin."
                 )
-            sess_name = sess_match.group(1)
+            sess_name = _validate_path_segment(sess_match.group(1), "session name")
             return await _gateway_request("POST", f"/v1/sessions/{sess_name}/abort", timeout=15.0)
-        return _signal_external_peer(target, signal.SIGINT)
+        known = await _known_external_pids() if policy.can_signal_external() else None
+        return _signal_external_peer(target, signal.SIGINT, known_pids=known)
 
     @server.tool(
         name="stop_peer",
         description=(
             "Gracefully stop an owned managed worker, a gateway named session (`session:<name>`, "
             "role `coordinator`/`admin`), a running Dagu workflow (`dagu:<dag>/<run>`, role "
-            "`coordinator`/`admin`), or send SIGTERM to an external PID (`pid:<N>`, role `admin`).\n"
+            "`coordinator`/`admin`), `pulse`, or send SIGTERM to an external PID (`pid:<N>`, role `admin`).\n"
             'Example: {"peer_id": "session:principal-chat"}'
         ),
     )
@@ -1930,7 +2018,7 @@ def create_server(
                     f"Role '{policy.role}' cannot stop gateway session '{target}'; "
                     "requires --role=coordinator or --role=admin."
                 )
-            sess_name = sess_match.group(1)
+            sess_name = _validate_path_segment(sess_match.group(1), "session name")
             return await _gateway_request("POST", f"/v1/sessions/{sess_name}/stop", timeout=30.0)
         dagu_match = DAGU_ADDR_RE.match(target)
         if dagu_match:
@@ -1940,7 +2028,25 @@ def create_server(
                     "requires --role=coordinator or --role=admin."
                 )
             return await _dagu_stop_run(dagu_match.group(1), dagu_match.group(2))
-        return _signal_external_peer(target, signal.SIGTERM)
+        if target == "pulse":
+            if not policy.can_signal_external():
+                raise ToolError(
+                    f"Role '{policy.role}' cannot stop external service 'pulse'; "
+                    "requires --role=admin."
+                )
+            host_procs = await _scan_host_processes_async()
+            pulse_proc = next((p for p in host_procs if p.get("kind") == "pulse"), None)
+            if pulse_proc is None:
+                raise ToolError("External service 'pulse' is not running.")
+            pulse_pid = int(pulse_proc["pid"])
+            return _signal_external_peer(
+                f"pid:{pulse_pid}",
+                signal.SIGTERM,
+                known_pids={pulse_pid},
+                peer_id_override="pulse",
+            )
+        known = await _known_external_pids() if policy.can_signal_external() else None
+        return _signal_external_peer(target, signal.SIGTERM, known_pids=known)
 
     @server.tool(
         name="run_once",
@@ -1993,6 +2099,11 @@ def create_server(
                 proc.kill()
                 await proc.wait()
                 raise ToolError(f"run_once(omp) timed out after {timeout_s}s") from exc
+            except BaseException:
+                if proc.returncode is None:
+                    proc.kill()
+                    await proc.wait()
+                raise
 
             parsed = parse_omp_json_stdout(out_b.decode("utf-8", errors="replace"))
             if proc.returncode != 0 and not parsed["text"]:
@@ -2025,6 +2136,11 @@ def create_server(
             proc.kill()
             await proc.wait()
             raise ToolError(f"run_once(agy) timed out after {timeout_s}s") from exc
+        except BaseException:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+            raise
 
         parsed = parse_agy_stream_json_stdout(out_b.decode("utf-8", errors="replace"))
         if proc.returncode != 0 and not parsed["text"]:

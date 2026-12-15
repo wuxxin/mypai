@@ -29,7 +29,7 @@ Uniform keys: `capabilities`, `mounts`, `env`, `env_files` and `secrets` have id
 
 Layering detail (units, sockets, sleep/ordering) is in [Services](services.md).
 
-## 2. Kernel Mount Isolation, `mypai-dagu-local` & Boundary Matrix
+## 2. Kernel Mount Isolation, `mypai-dagu-local` & Hardening
 
 ### Explicit `private: [lifeos]` Mounting
 
@@ -44,20 +44,19 @@ It is mounted **explicitly and exclusively** on four entries:
 
 By contrast, `services.mypai-dagu` (`dagu start-all` + gRPC coordinator `127.0.0.1:50055`, `--peer.insecure`) runs with `workdir: $HOME/agent-shared`, has **no** `private: [lifeos]` mount, explicitly sets `LIFEOS_*` env vars to `null`, and mounts `mypai-dbus-secrets-proxy` (`dbus-secrets.sock`) so cloud `agy-call --workflow` steps work without touching private LifeOS data.
 
-### Boundary Enforcement Classification
+The canonical classification of every Real, Convention, and Irrelevant boundary lives in [Architecture — Security Boundaries & Local-vs-Cloud Matrix](architecture.md#4-security-boundaries-local-vs-cloud-matrix).
 
-| Boundary | Kind | Enforcement Mechanism |
-| :--- | :---: | :--- |
-| Host files outside `~/agent-shared`, `/data/download`, `~/public` | **Real** | `sandbox-ctl` bwrap/systemd mounts |
-| Private LifeOS files (`~/agent-private/lifeos`) vs. interactive cloud (`antigravity`, `agy-call`, `omp-call --cloud`) & plain `omp` | **Real** | Removed from `general.mounts`; mounted **only** in `profiles.local-lifeos` (`omp-call --local --lifeos` / `lifeos`), `mypai-gateway`, `mypai-pulse`, and `mypai-dagu-local` |
-| Private LifeOS files vs. Dagu cloud steps | **Real** | `mypai-dagu` (`dagu start-all` + coordinator `127.0.0.1:50055`) has **no** `lifeos` mount; `mypai-dagu-local` (`dagu worker --worker.labels=lane=local,lifeos=true`, conc=1) mounts `lifeos` and has **no** `dbus-secrets-proxy` |
-| Write-secret & KeePassXC exfiltration | **Real** | KeePassXC never mounted in sandbox; Signal secrets gateway-only; `GH_TOKEN`/`HF_TOKEN` in `general.secrets` are strictly **read-only** tokens (write tokens stay outside `mypai.yml`); `org.freedesktop.Secret.*` filtered by `mypai-dbus-secrets-proxy` (`mypai-dagu` & `profiles.headless-agy` only) |
-| Loopback service tokens (`PRINCIPAL_GATEWAY_TOKEN`, `DAGU_AUTH_BASIC_PASSWORD`) in interactive agent env | **Irrelevant** | `127.0.0.1`-only tokens; useless off-host, required by MCP subprocesses |
-| Cloud agents editing DAG YAML (`workflow-mcp:dagu_change`) | **Convention** | Full `workflow-mcp` kept for supervised interactive `antigravity` GUI; unattended cloud workers use `AGY_EPHEMERAL=1` / `--only-mcp=local-tools` (no `workflow-mcp`) |
-| Cloud ↔ local `lifeos` collaboration via `peers-mcp` | **Convention** | Cloud cannot read private files directly; collaborates by messaging live local `lifeos` peers, which return sanitized answers |
-| Host-side `/system upgrade` & `/system restart` | **Real** | `desktop-bridge.sock` mounted only in `mypai-gateway`; bridge opt-in flag (`--enable-system-ops`, default OFF); mandatory host preflight + `HIGH-RISK` (`cc_both` Desktop + Signal) approval |
+### `sandbox-ctl` & Manifest Hardening
+
+- **`xdg_runtime: false` runtime masking:** When `capabilities.xdg_runtime: false` (used by [`signal.yml`](../signal.yml) and [`syncthing.yml`](../syncthing.yml)), `sandbox-ctl` unsets `XDG_RUNTIME_DIR` and masks `/run/user/<uid>` with `InaccessiblePaths` (systemd) or `--tmpfs` (bwrap), falling back to an empty `TemporaryFileSystem` only when explicit `expose_sockets` or `mounts.extra` targets reside under it.
+- **`dbus: false` socket masking:** When `capabilities.dbus: false` (and not `all_access`), `sandbox-ctl` masks `/run/dbus/system_bus_socket` (`InaccessiblePaths=-/run/dbus/system_bus_socket` in systemd; `--tmpfs /run/dbus` in bwrap).
+- **`signal.yml` minimal mounts:** [`signal.yml`](../signal.yml) sets `xdg_runtime: false`, `dbus: false`, `mounts.extra: []`, `protect_proc: invisible`, and `restrict_namespaces: yes` for both `mypai-signal-cli` and `mypai-signal-rest-api`.
+- **`persistent_home` symlink-escape guards:** `_ensure_mount_target`, `_validate_and_mkdir_under`, and `_safe_target_under` reject `..` components and symlink targets pointing outside `persistent_home` before creating mount points or copying `host_seeds`.
+- **Atomic executable updates & fail-closed install:** `_atomic_copy_exec` writes via temporary file + `fsync` + `os.replace` (`0755`, no-op when `src.resolve() == dst.resolve()`) across `scriptcopy`, `cmd_install`, and `initialize_sandbox`. `cmd_install` aborts immediately (returning non-zero) if any `host_install` or `install` hook fails.
+- **Safe `resolve_target_cwd` fallback:** When the host CWD is under `$HOME` but outside every mounted path in `persistent_home`, `resolve_target_cwd` falls back to `$HOME` (or `$HOME/real_home` under `all_access`) instead of passing an unmounted host path.
 
 ## 3. CLI Extensions
+
 - **Ad-hoc mounts** on `exec`, `run`, `shell`, `hotshell`, `guishell`:
 
     ```bash
@@ -76,6 +75,7 @@ By contrast, `services.mypai-dagu` (`dagu start-all` + gRPC coordinator `127.0.0
   - For static service and helper units, `sandbox-ctl secret-export mypai --all [--refresh]` writes RAM-only `0600` `%t/sandbox-ctl/<unit>.env` files (reused when keys match) loaded via `EnvironmentFile=`, so secrets never sit on disk in `~/.config/systemd/user/*.service`. Generated `*-secrets.service` units set `RemainAfterExit=yes`, and v2 services/helpers default to exponential restart backoff (`RestartMaxDelaySec=120`, `RestartSteps=5`, `StartLimitIntervalSec=600`, `StartLimitBurst=10`). Legacy `schema_version: 1` and `.env` manifest fallbacks have been removed.
 
 ## 4. Audit of `system sandbox-sudo.rules` & `--sudo`
+
 - **Current mechanism (`cmd_sudo()`):** `$HOME/.local/bin/{sudo,pkexec}` inside the sandbox symlink to `sandbox-ctl`, fail closed unless `hotshell --sudo` sets `SANDBOX_SUDO_ENABLED="true"`, and invoke host PID 1 via `systemd-run --unit="sandbox-sudo-<ns>.service" --slice="sandbox-sudo.slice"` over `/run/dbus/system_bus_socket`.
 - **Security bug in `40-sandbox-sudo.rules` (`sandbox-ctl:1965`):** Currently arms `sandbox_sudo_cache[sessionKey] = now + 300000` *before* returning `AUTH_ADMIN_KEEP`, allowing a post-Cancel second call within 5 minutes to bypass auth.
 - **Design decision:** Remove the broken pre-armed JS timer. Default `hotshell --sudo` to clean per-command `AUTH_ADMIN` (or verified caching via a host helper only after exit-0 authentication).
@@ -85,6 +85,7 @@ By contrast, `services.mypai-dagu` (`dagu start-all` + gRPC coordinator `127.0.0
 Because the `antigravity-gui` profile already runs Antigravity inside `sandbox-ctl`'s `mypai` container (restricting host access to `~/agent-shared`, `/data/download`, and `~/public`), Antigravity's own inner Terminal Sandbox preset (**Auto** vs. **Turbo**) is a second, inner layer with the following practical trade-offs:
 
 - **Token overhead of `Auto` vs. `Turbo`:**
+
   - **~0%–2%** on normal workspace coding/test sessions (`git`, `make all`, `pytest`, `ruff`, `ty` succeed inside the inner sandbox on the first try; the local policy check itself does not consume conversation tokens).
   - **+1 extra LLM turn** (mostly cached input tokens) only when a shell command hits an inner-sandbox restriction (network, localhost ports, outside-workspace paths) and must retry with `BypassSandbox: true` — reaching **~10%–20%+** only in sessions dominated by unsandboxed localhost/network shell calls.
 - **Delay overhead of `Auto` vs. `Turbo`:** ~50–200 ms per sandboxed command, plus human approval click time + ~2–5 s retry latency whenever a command requires `BypassSandbox: true`.

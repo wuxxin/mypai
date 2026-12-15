@@ -73,7 +73,7 @@ export function resolveTranscribeConfig(
     overrides.model ||
     env.LIFEOS_TRANSCRIBE_MODEL ||
     (isLocal ? DEFAULT_LOCAL_STT_MODEL : CROSS_VENDOR.openaiTranscribe);
-  const apiKey = env.OPENAI_API_KEY || (isLocal ? undefined : undefined);
+  const apiKey = env.OPENAI_API_KEY || undefined;
   return { baseUrl: rawBase, model, apiKey, isLocal };
 }
 
@@ -139,6 +139,7 @@ function parseArgs(): { path: string; options: Options } {
     console.log("  --format <format>    Output format (txt, json, srt, vtt) [default: txt]");
     console.log("  --language <lang>    Optional ISO-639-1 language hint (default: auto)");
     console.log("  --model <model>      STT model id [default: whisper-1 on local router]");
+    console.log("  --base-url <url>     Override STT API base URL");
     console.log("  --batch              Process all files in folder");
     console.log("  --output <dir>       Output directory [default: same as input]");
     console.log("\nEnvironment:");
@@ -176,6 +177,9 @@ function parseArgs(): { path: string; options: Options } {
       i++;
     } else if (arg === "--model" && i + 1 < args.length) {
       options.model = args[i + 1];
+      i++;
+    } else if (arg === "--base-url" && i + 1 < args.length) {
+      options.baseUrl = args[i + 1];
       i++;
     }
   }
@@ -355,6 +359,7 @@ async function main() {
   if (errors.length > 0) {
     console.log("\nErrors:");
     errors.forEach(({ file, error }) => console.log(`  - ${file}: ${error}`));
+    process.exit(1);
   }
 }
 

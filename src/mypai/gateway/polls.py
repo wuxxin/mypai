@@ -224,7 +224,10 @@ class PollService:
                 """,
                 float(DEFAULT_PARKED_FLOOR_SECONDS),
             )
-        return [_row_to_dict(r) for r in rows]
+        parked = [_row_to_dict(r) for r in rows]
+        for item in parked:
+            await self._notify_waiters(str(item["id"]))
+        return parked
 
     async def unpark_all(self, *, routing_target: str | None = None) -> list[dict[str, Any]]:
         default_ttl = float(self._cfg.approval_default_ttl_seconds)
@@ -427,19 +430,25 @@ class PollService:
     ) -> dict[str, Any]:
         key = f"poll:{poll_id}"
         event = self._db.register_approval_waiter(key)
+        deadline = asyncio.get_running_loop().time() + max(0.1, float(timeout_seconds))
         try:
-            current = await self.get_poll(poll_id)
-            if current is None:
-                raise KeyError(f"Unknown poll {poll_id}")
-            if current["status"] != "pending":
-                return current
-            try:
-                await asyncio.wait_for(event.wait(), timeout=timeout_seconds)
-            except TimeoutError:
-                await self.reap_expired()
-            latest = await self.get_poll(poll_id)
-            assert latest is not None
-            return latest
+            while True:
+                current = await self.get_poll(poll_id)
+                if current is None:
+                    raise KeyError(f"Unknown poll {poll_id}")
+                if current["status"] != "pending":
+                    return current
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    await self.reap_expired()
+                    latest = await self.get_poll(poll_id)
+                    assert latest is not None
+                    return latest
+                event.clear()
+                try:
+                    await asyncio.wait_for(event.wait(), timeout=min(remaining, 1.0))
+                except TimeoutError:
+                    continue
         finally:
             self._db.unregister_approval_waiter(key, event)
 

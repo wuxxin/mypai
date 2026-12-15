@@ -125,6 +125,11 @@ function defaultApprover(): string | null {
   return val ? val : null;
 }
 
+function buildRequestSignal(timeoutMs: number, userSignal?: AbortSignal): AbortSignal {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  return userSignal ? AbortSignal.any([userSignal, timeoutSignal]) : timeoutSignal;
+}
+
 export async function postPrincipalNotify(
   opts: PrincipalNotifyRequest,
 ): Promise<{ ok?: boolean; deferred?: boolean; channel?: string } | null> {
@@ -151,7 +156,7 @@ export async function postPrincipalNotify(
         priority: opts.priority ?? "normal",
         ...callerMetaFields(),
       }),
-      signal: opts.signal,
+      signal: buildRequestSignal(10_000, opts.signal),
     });
     if (!resp.ok) return null;
     return (await resp.json()) as { ok?: boolean; deferred?: boolean; channel?: string };
@@ -194,7 +199,7 @@ export async function requestPrincipalApproval(
         metadata,
         ...callerMetaFields(),
       }),
-      signal: opts.signal,
+      signal: buildRequestSignal((ttl + 15) * 1000, opts.signal),
     });
     if (!resp.ok) return null;
     return (await resp.json()) as PrincipalApprovalResponse;
@@ -241,7 +246,7 @@ export async function requestPrincipalAsk(
         metadata,
         ...callerMetaFields(),
       }),
-      signal: opts.signal,
+      signal: buildRequestSignal((ttl + 15) * 1000, opts.signal),
     });
     if (!resp.ok) return null;
     return (await resp.json()) as PrincipalAskResponse;

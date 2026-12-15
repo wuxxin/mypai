@@ -46,7 +46,7 @@ test: ## Run Python unit test suite
 
 bridge-test: ## Run TypeScript extension & overlay-tool tests (bun test, hermetic fixtures only)
 	@echo "==> Running TypeScript test suite (bun test)..."
-	@bun test omp/agent/extensions/tests/ src/omp-lifeos-overlay/tests/overlay-tools.test.ts
+	@bun test omp/agent/extensions/tests/ src/omp-lifeos-overlay/tests/overlay-tools.test.ts src/omp-lifeos-overlay/tests/transcribe.test.ts src/omp-lifeos-overlay/tests/State.signed.test.ts
 
 ts-typecheck: ## Run TypeScript compiler type checks (tsc --noEmit)
 	@echo "==> Running TypeScript type checks..."

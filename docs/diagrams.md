@@ -25,8 +25,8 @@ flowchart TD
             PUL["mypai-pulse :31337"]
         end
         subgraph WFS["mypai-workflows.slice (CPU 50, MemoryMax 8G)"]
-            DAG["mypai-dagu :22080 / :50055<br/>(no lifeos mount)"]
-            DAL["mypai-dagu-local<br/>(lane=local, lifeos=true, conc=1)"]
+            DAG["mypai-dagu :22080 / :50055\n(no lifeos mount)"]
+            DAL["mypai-dagu-local\n(lane=local, lifeos=true, conc=1)"]
         end
         CLI["Interactive: omp · lifeos · agy · antigravity"]
         EPH["Workers: omp-call · agy-call"]
@@ -47,14 +47,17 @@ flowchart TD
 
 ```mermaid
 flowchart LR
-    Hooks["LifeOS hooks, Pulse judges"] --> A["Tier A: claude-shim<br/>stateless, local-only"]
-    Dagu["Dagu steps"] --> B["Tier B: ephemeral-omp / lifeos / agy<br/>one-shot, memory off"]
-    RunOnce["peers:run_once"] --> B
-    Spawn["peers:spawn_peer"] --> C["Tier C: omp --mode rpc / agy acp<br/>steerable sessions"]
-    GWs["Gateway named sessions"] --> C
-    User["Terminal / GUI"] --> TUI["Interactive omp · lifeos · agy"]
+    Hooks["LifeOS hooks · Pulse judges"] --> A["Tier A: claude-shim.py\n(stateless, local-only)"]
+    Dagu["Dagu :22080 (mypai-dagu & mypai-dagu-local)"] --> EO["Tier B: omp-call --local --ephemeral / --workflow\n(memory:off, local-tools only)"]
+    Dagu --> EL["Tier B: omp-call --local --lifeos --ephemeral / --workflow\n(local-lifeos profile, memory:off)"]
+    Dagu --> EA["Tier B: agy-call --ephemeral / --workflow\n(headless-agy, AGY_EPHEMERAL=1)"]
+    RunOnce["peers-mcp: run_once"] --> EO & EA
+    Ctrl["Gateway routing.controller (peer-controller)"] --> EL
+    Spawn["peers-mcp: spawn_peer"] --> C["Tier C: omp --mode rpc / agy acp\n(steerable sessions)"]
+    GWs["Gateway named sessions (principal-chat)"] --> C
+    User["User Terminal / GUI"] --> TUI["Interactive omp · lifeos · agy · antigravity"]
     A -- "local-tools" --> LT["local-tools"]
-    B -- "local-tools only" --> LT
+    EO & EL & EA -- "local-tools only" --> LT
     C & TUI --> All["all 4 MCP servers"]
 ```
 
@@ -62,16 +65,18 @@ flowchart LR
 
 ## 3. Principal Gateway Inbound Routing & `NamedSessionManager` Dispatch
 
-Zero-LLM 7-level inbound routing in `mypai-principal-gateway` (`:22085`) paired with declarative `sessions[]` (`~/.config/mypai/gateway.yml`), `NamedSessionManager`, and non-blocking `OmpRpcProcess` session control.
+Zero-LLM 7-level inbound routing in `mypai-principal-gateway` (`:22085`) paired with `PrincipalIoExtension.ts`, declarative `sessions[]` (`~/.config/mypai/gateway.yml`), stateless `routing.controller:` (`peer-controller`, 30 s SLA), `PARKED` unpark, and the `callback.token` boundary.
 
 ```mermaid
 flowchart LR
     SSE["signal-cli (:20888 SSE)\nSIGNAL_OWNER_UUID allowlist + dedup"] --> Ladder
+    Agents["PrincipalIoExtension.ts & MCP/CLI\n/v1/approvals · /v1/asks · /v1/notifications"] --> Engine["Track 2 Routing Engine\n(routing.controller 30 s SLA · Presence)"]
+    Bridge["mypai-desktop-bridge\n(0600 callback.token auth)"] -- "/v1/approvals/{id}/resolve\n/v1/asks/{id}/answer\n/v1/presence/desktop" --> Engine
 
     subgraph Ladder["InboundRouter 7-Level Priority Ladder (src/mypai/gateway/router.py)"]
         L1["1 / 1b. Reactions & Polls (0 ms)\n👍/👎/✅/❌ on sent_ts · pollVote auto-close"]
         L2["2. Swipe-Reply on Approval (0 ms)\ny/n resolves · question forwards with context"]
-        L3["3. Slash Commands (0 ms)\n/approve /deny /status /workflow /abort /close /new /queue /dnd /park /unpark"]
+        L3["3. Slash Commands (0 ms)\n/approve /deny /status /workflow /system\n/abort /close /new /queue /dnd /park /unpark"]
         L4["4. Bare Single-Approval (0 ms)\nrisk=normal & age <= 300 s only"]
         L5["5. Voice Note audio/*\n🎵 -> Whisper :21080 -> re-enter router"]
         L6["6. Attachment-Only (5 s grace)\nStage ~/agent-shared/inbox/signal/ (50 MiB)"]
@@ -83,24 +88,31 @@ flowchart LR
     Dagu["Dagu (:22080)\nPOST /api/v1/dags/{name}/enqueue"]
 
     subgraph Sessions["NamedSessionManager & OmpRpcProcess"]
-        Cfg["~/.config/mypai/gateway.yml\n(sessions[] single source of truth)"]
+        Cfg["~/.config/mypai/gateway.yml\n(sessions[] + routing.controller)"]
         NSM["NamedSessionManager\n(30 s supervisor · /v1/sessions* API)"]
         Chat["LifeOSChatController (principal-chat)\nOmpRpcProcess (--rpc-ui · MYPAI_RPC_FORM_BRIDGE=1)"]
+        Ctrl["peer-controller (one-shot)\nomp-call --local --lifeos --ephemeral (30 s SLA)"]
         Typing["10 s Typing Loop\nPUT/DELETE :20889/v1/typing-indicator"]
     end
 
-    Outbound["Serialized Outbound REST (:20889)\n250 ms pace · 3,500-char chunks · 3x retry\n||spoiler|| · 127.0.0.1 links"]
+    Outbound["Outbound Channels\nGNOME Desktop (bridge) + Signal REST (:20889)\n(250 ms pace · 3,500-char · ||spoiler|| · 127.0.0.1)"]
 
     L1 & L2 & L4 <--> PG
-    L3 -- "/approve /deny /status /park" --> PG
+    L3 -- "/approve /deny /status /park /unpark" --> PG
     L3 -- "/workflow /status" --> Dagu
+    L3 -- "/system" --> Engine
     L3 -- "non-blocking /abort /close /new" --> Chat
     L3 -- "/queue -> follow_up" --> Chat
     L6 & L7 -- "IDLE wake or 👀 steer" --> Chat
 
+    Engine <--> PG
+    Engine -- "non-high-risk approver" --> Ctrl
+    Engine -- "unpark async_follow_up" --> Chat
+    Engine --> Outbound
+
     Cfg --> NSM --> Chat
     Chat <--> Typing
-    Chat -- "Direct final reply (formatted)\nor principal_notify (source==chat.name)" --> Outbound
+    Chat -- "Direct final reply or principal_notify" --> Outbound
     L1 & L2 & L3 & L4 --> Outbound
 ```
 
@@ -191,14 +203,14 @@ sequenceDiagram
 ```mermaid
 flowchart LR
     subgraph Callers
-        Local["omp / lifeos<br/>peers PEERS_ROLE=admin"]
-        Cloud["Antigravity GUI<br/>peers --role=admin"]
+        Local["omp / lifeos\npeers PEERS_ROLE=admin"]
+        Cloud["Antigravity GUI\npeers --role=admin"]
         Chat["principal-chat (coordinator)"]
-        Workers["omp-call / agy-call --ephemeral · claude-shim · routing.controller<br/>--only-mcp=local-tools · AGY_EPHEMERAL=1"]
+        Workers["omp-call / agy-call --ephemeral · claude-shim · routing.controller\n--only-mcp=local-tools · AGY_EPHEMERAL=1"]
     end
 
     subgraph Spine["MCP spine"]
-        LT["local-tools (5)"]
+        LT["local-tools (6)"]
         PE["peers (9)"]
         PR["principal (7)"]
         WF["workflow (3)"]
@@ -207,7 +219,7 @@ flowchart LR
     subgraph Targets
         Mesh["daemon.sock · Dagu status=1 · gateway /v1/sessions"]
         Shared["~/agent-shared"]
-        Private["~/agent-private/lifeos<br/>(kernel-mounted only in local-lifeos, gateway, pulse, dagu-local;<br/>peers limited role blocks private peers)"]
+        Private["~/agent-private/lifeos\n(kernel-mounted only in local-lifeos, gateway, pulse, dagu-local;\npeers limited role blocks private peers)"]
         GWT["gateway :22085"]
         DaguT["Dagu :22080/mcp"]
         Router["router :21080"]
@@ -221,47 +233,152 @@ flowchart LR
     WF --> DaguT
 ```
 
-## 7. Approval State Machine and Single-Winner Resolution
+## 7. Approval & Ask State Machine (Controller, `PARKED`, and `callback.token`)
 
 ```mermaid
 stateDiagram-v2
-    [*] --> pending : "principal_ask_approval / OmpHooksBridge / Dagu approval"
-    pending --> approved : "Desktop button · 👍 · y swipe-reply · /approve n · controller approve"
-    pending --> denied : "Desktop Deny · 👎 · /deny · controller deny"
+    [*] --> controller_check : "PrincipalIoExtension / MCP / Dagu\n(/v1/approvals or /v1/asks)"
+    controller_check --> approved : "stateless peer-controller approve (non-high-risk, 30 s SLA)\n[asks require cited_rule + answer]"
+    controller_check --> denied : "controller deny_adjust / deny_violation"
+    controller_check --> pending : "high-risk · approver=null · escalate / timeout -> Presence"
+    controller_check --> parked : "mobile silent & desktop unavailable (TTL paused)"
+
+    pending --> approved : "Desktop (callback.token) · 👍 · y swipe · /approve n"
+    pending --> denied : "Desktop Deny (callback.token) · 👎 · /deny"
     pending --> parked : "Later · /park · DND"
-    parked --> pending : "desktop active · /unpark"
+    parked --> pending : "desktop active · burst expiry · /unpark\n(asks deliver async_follow_up on answer)"
     pending --> expired : "TTL (300 s default)"
     pending --> cancelled : "caller cancel"
     approved --> [*] : "wait: return · async: dagu:// callback"
     denied --> [*]
     expired --> [*]
     cancelled --> [*]
+
     note right of pending
         First decision wins (Postgres row lock).
-        Other channels are closed or updated.
-        risk=high: CC to Desktop and Signal, no bare y,
-        stateless routing.controller bypassed.
+        Desktop callbacks require 0600 callback.token
+        (agent PRINCIPAL_GATEWAY_TOKEN rejected 403).
+        risk=high: cc_both Desktop + Signal, no bare y,
+        routing.controller bypassed.
     end note
 ```
 
-## 8. Hybrid Dagu Workflow with Approval Gate
+## 8. Hybrid Dagu Workflow with Local/Cloud Worker Split
 
 ```mermaid
 sequenceDiagram
     autonumber
-    participant Dagu as Dagu 
-    participant GW as Gateway
+    participant Dagu as "mypai-dagu (queue=cloud, no lifeos, dbus-secrets.sock)"
+    participant LocalW as "mypai-dagu-local (gRPC :50055, lane=local)"
+    participant GW as "Gateway (:22085)"
     actor P as Principal
-    participant Cloud as ephemeral-agy
-    participant Strata as Strata (local-router)
+    participant Cloud as "agy-call --workflow (headless-agy)"
+    participant Strata as "Strata (:20080)"
 
-    Dagu->>Strata: scout_spec (dagu-omp)
-    Dagu->>GW: dagu-approval (async, dagu:// callback)
-    GW-->>P: Desktop dialog + Signal AP-n
-    P-->>GW: approve
-    GW->>Dagu: callback resumes run
-    Dagu->>Cloud: implement_agy (dagu-agy, AGY_EPHEMERAL=1, dbus proxy)
-    Cloud-->>Dagu: final response text
-    Dagu->>Strata: review_and_verify (dagu-omp)
+    Dagu->>LocalW: "dag.run scout_spec_local (worker_selector: lane=local)"
+    LocalW->>Strata: "omp-call --local --workflow (read-only spec)"
+    Strata-->>Dagu: "SPEC output"
+    Dagu->>GW: "workflow-approval (async, dagu:// callback) + Dagu approval gate"
+    GW-->>P: "Desktop dialog + Signal AP-n"
+    P-->>GW: "approve (callback.token / 👍 / /approve)"
+    GW->>Dagu: "dagu:// callback resumes run"
+    Dagu->>Cloud: "agy-call --workflow (AGY_EPHEMERAL=1, dbus-secrets.sock)"
+    Cloud-->>Dagu: "AGY_RESULT"
+    Dagu->>LocalW: "dag.run review_and_verify_local (worker_selector: lane=local)"
+    LocalW->>Strata: "omp-call --local --workflow (review + make all)"
+    Strata-->>Dagu: "REVIEW_SUMMARY"
+    Dagu->>GW: "workflow-notify (completion card)"
+```
+
+## 9. Kernel Mount & Secret Isolation Boundary Map
+
+```mermaid
+flowchart LR
+    subgraph Host["Host (unsandboxed)"]
+        KPXC["KeePassXC BrowserServer"]
+        EnvFiles["%t/sandbox-ctl/*.env (0600 RAM-only)"]
+        DB["mypai-desktop-bridge\n(no keyring access)"]
+        SP["mypai-dbus-secrets-proxy\n(org.freedesktop.Secret.* only)"]
+        PrivFS[("~/agent-private/lifeos")]
+        SharedFS[("~/agent-shared")]
+    end
+
+    subgraph LifeOSZone["LifeOS-Mounted Containers"]
+        LocProf["profiles.local-lifeos\n(lifeos · omp-call --local --lifeos)"]
+        GW["mypai-gateway\n(+ ~/device)"]
+        Pulse["mypai-pulse"]
+        DaguLoc["mypai-dagu-local\n(NO dbus-secrets-proxy)"]
+    end
+
+    subgraph CloudZone["Shared-Only Containers (NO lifeos mount)"]
+        AgyGUI["profiles.antigravity-gui & plain omp"]
+        HeadAgy["profiles.headless-agy (agy-call)"]
+        DaguCloud["mypai-dagu (LIFEOS_* nulled)"]
+    end
+
+    subgraph MinimalZone["Hardened Network Sandboxes (xdg_runtime: false, dbus: false)"]
+        Sig["signal.yml (extra: [] · /run/user masked)"]
+        Syn["syncthing.yml (~/device, ~/agent-shared, ~/public)"]
+    end
+
+    KPXC -. "in-memory secret-export" .-> EnvFiles
+    EnvFiles -. "EnvironmentFile=" .-> LifeOSZone & CloudZone & MinimalZone
+    PrivFS --> LifeOSZone
+    SharedFS --> LifeOSZone & CloudZone & Syn
+    DB -. "desktop-bridge.sock + 0600 callback.token" .-> GW
+    SP -. "dbus-secrets.sock" .-> HeadAgy & DaguCloud
+```
+
+## 10. Track 2 Unified Routing & Presence Decision Tree
+
+```mermaid
+flowchart TD
+    In["Inbound notify / approval / ask"] --> HighCheck{"risk == high or\npriority == high?"}
+    HighCheck -- "No (and approver set\nfor approval/ask)" --> Ctrl["Stateless routing.controller\n(peer-controller, 30 s SLA)"]
+    Ctrl -- "approve / deny_adjust /\ndeny_violation" --> AutoRes["Auto-resolved + logged\n(asks require cited_rule + answer)"]
+    Ctrl -- "escalate_high_risk" --> HighYes["effective_risk = high"]
+    Ctrl -- "escalate_principal /\ntimeout / error" --> PresCheck
+    HighCheck -- "No (no approver)" --> PresCheck["Evaluate PrincipalPresenceState"]
+    HighCheck -- "Yes" --> HighYes --> HighPres{"desktop_available and\n(!mobile_silent or bypass)?"}
+
+    HighPres -- "Yes" --> CCBoth["cc_both (GNOME CRITICAL + Signal)"]
+    HighPres -- "No" --> HighMob{"!mobile_silent or\nhigh_risk_bypass?"}
+    HighMob -- "Yes" --> SigOnly["signal"]
+    HighMob -- "No" --> HighDesk{"desktop_available?"}
+    HighDesk -- "Yes" --> DeskOnly["desktop"]
+    HighDesk -- "No" --> ParkOrDef["notify: deferred\napproval/ask: PARKED (TTL paused)"]
+
+    PresCheck --> NormDesk{"desktop_available and\n(preferred==desktop or mobile_silent)?"}
+    NormDesk -- "Yes" --> DeskOnly
+    NormDesk -- "No" --> NormMob{"!mobile_silent?"}
+    NormMob -- "Yes" --> SigOnly
+    NormMob -- "No" --> ParkOrDef
+    ParkOrDef -- "desktop_active · burst expiry · /unpark" --> Unpark["unpark_all() -> re-deliver\n(unparked ask -> async_follow_up)"]
+```
+
+## 11. Gateway-Triggered `/system upgrade` & `/system restart` Flow
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Caller as "Admin Agent (X-MyPAI-Peers-Role: admin)\nor Signal /system"
+    participant GW as "mypai-gateway (:22085)"
+    participant DB as "mypai-desktop-bridge\n(--enable-system-ops, --upgrade-source)"
+    participant Val as "Host sandbox-ctl (python3 -I)"
+    actor P as Principal
+    participant Unit as "Detached systemd-run --user\n(mypai-sysop-*)"
+
+    Caller->>GW: "POST /v1/system/{upgrade,restart} or /system ..."
+    GW->>DB: "POST /v1/system/preflight (over desktop-bridge.sock)"
+    DB->>Val: "Validate manifests with ~/.local/bin/sandbox-ctl (python3 -I)"
+    Val-->>DB: "Validation PASS/FAIL"
+    DB-->>GW: "Summary + SHA-256 preflight_digest"
+    GW->>P: "Mandatory HIGH-RISK approval (cc_both Desktop + Signal)"
+    P-->>GW: "Approve (callback.token / 👍 / /approve)"
+    GW->>DB: "POST /v1/system/{upgrade,restart} (with expected_digest)"
+    DB->>DB: "Recompute digest -> reject on TOCTOU mismatch"
+    DB->>Unit: "systemd-run --user --no-block (--setenv=PRINCIPAL_GATEWAY_TOKEN)"
+    Unit->>Unit: "scriptcopy -> sandbox-ctl install -> systemctl --user restart"
+    Unit->>GW: "principal-notify (✅ ok or ❌ failed)"
 ```
 

@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
-import os
 import re
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
@@ -125,66 +123,9 @@ class InboundRouter:
 
     async def _read_live_mesh_peers(self) -> list[dict[str, Any]]:
         """Deterministic 0-LLM probe of omp daemon.sock roster for /status (never wakes an LLM)."""
-        daemon_dir = self._cfg.omp_daemon_dir
-        sock_path = daemon_dir / "daemon.sock"
-        token_path = daemon_dir / "token"
-        if not sock_path.exists() or not token_path.is_file():
-            return []
-        writer: asyncio.StreamWriter | None = None
-        try:
-            token = token_path.read_text(encoding="utf-8").strip()
-            reader, writer = await asyncio.wait_for(
-                asyncio.open_unix_connection(str(sock_path)),
-                timeout=0.5,
-            )
-            hello = {
-                "v": 1,
-                "token": token,
-                "client": {
-                    "pid": os.getpid(),
-                    "build": "gateway-status",
-                    "exe": [],
-                    "project": os.getcwd(),
-                },
-            }
-            writer.write((json.dumps(hello) + "\n").encode("utf-8"))
-            await writer.drain()
-            await asyncio.wait_for(reader.readline(), timeout=0.5)
+        from mypai.gateway.ui import read_omp_mesh_peers
 
-            attach = {
-                "id": "1",
-                "op": "attach",
-                "unit": {"kind": "agents", "scope": {"kind": "global"}, "key": "room"},
-            }
-            writer.write((json.dumps(attach) + "\n").encode("utf-8"))
-            await writer.drain()
-            ack_raw = await asyncio.wait_for(reader.readline(), timeout=0.5)
-            ack = json.loads(ack_raw.decode("utf-8", errors="replace"))
-            if not ack.get("ok"):
-                return []
-
-            # Read initial roster push if pushed within 150ms
-            try:
-                roster_raw = await asyncio.wait_for(reader.readline(), timeout=0.15)
-                msg = json.loads(roster_raw.decode("utf-8", errors="replace"))
-                if isinstance(msg, dict) and msg.get("t") == "roster":
-                    peers = msg.get("peers")
-                    if isinstance(peers, list):
-                        return [
-                            p for p in peers if isinstance(p, dict) and p.get("pid") != os.getpid()
-                        ]
-            except TimeoutError:
-                pass
-            return []
-        except Exception:
-            return []
-        finally:
-            if writer is not None:
-                writer.close()
-                try:
-                    await writer.wait_closed()
-                except Exception:
-                    pass
+        return await read_omp_mesh_peers(self._cfg.omp_daemon_dir, build_label="gateway-status")
 
     def _spawn_bg(self, coro: Any, *, name: str) -> asyncio.Task[Any]:
         task = asyncio.create_task(coro, name=name)

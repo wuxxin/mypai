@@ -167,3 +167,81 @@ def test_principal_cli_stdin_file_and_source_env(
     assert ask_mod.main(["-q", "What note?", "--mode", "async"]) == 0
     assert captured[-1][1]["options"] == []
     assert captured[-1][1]["free_text"] is True
+
+
+@pytest.mark.asyncio
+async def test_principal_mcp_m4_fields_and_caller_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """D3-8: principal-mcp forwards voice_text, ui_surface, remove=True, and MYPAI_CALLER_{TYPE,LLM}."""
+    monkeypatch.setenv("MYPAI_CALLER_SOURCE", "4242/omp")
+    monkeypatch.setenv("MYPAI_CALLER_TYPE", "workflow")
+    monkeypatch.setenv("MYPAI_CALLER_LLM", "local")
+    monkeypatch.delenv("MYPAI_PRINCIPAL_SOURCE", raising=False)
+
+    captured: list[tuple[str, dict[str, Any]]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode()) if req.content else {}
+        captured.append((req.url.path, body))
+        return httpx.Response(200, json={"ok": True})
+
+    client = PrincipalGatewayClient(
+        base_url="http://127.0.0.1:22085",
+        bearer_token="tok-m4",
+        transport=httpx.MockTransport(handler),
+    )
+    server = build_server(client)
+
+    surface = {"version": "0.1", "components": [{"type": "card", "title": "Summary"}]}
+    await server.call_tool(
+        "principal_notify",
+        {
+            "text": "Build green",
+            "voice_text": "  Build is green.  ",
+            "voice": "af_heart",
+            "voice_model": "kokoro",
+            "ui_surface": surface,
+        },
+    )
+    await server.call_tool(
+        "principal_ask_question",
+        {
+            "question": "Proceed?",
+            "options": ["Yes", "No"],
+            "mode": "async",
+            "ui_surface": surface,
+        },
+    )
+    await server.call_tool("principal_react", {"emoji": "⏳", "target_ts": 12345, "remove": True})
+    await server.call_tool(
+        "principal_ask_approval",
+        {"title": "Deploy", "summary": "Release v1", "mode": "async"},
+    )
+    await server.call_tool(
+        "principal_start_conversation",
+        {"topic": "digest", "message": "Ready"},
+    )
+
+    by_path = {path: body for path, body in captured}
+    notif = by_path["/v1/notifications"]
+    assert notif["source"] == "4242/omp"
+    assert notif["caller_type"] == "workflow"
+    assert notif["llm"] == "local"
+    assert notif["voice_text"] == "Build is green."
+    assert notif["voice"] == "af_heart"
+    assert notif["voice_model"] == "kokoro"
+    assert notif["ui_surface"] == surface
+
+    ask = by_path["/v1/asks"]
+    assert ask["caller_type"] == "workflow"
+    assert ask["llm"] == "local"
+    assert ask["ui_surface"] == surface
+
+    react = by_path["/v1/reactions"]
+    assert react == {"emoji": "⏳", "target_ts": 12345, "remove": True}
+
+    assert by_path["/v1/approvals"]["caller_type"] == "workflow"
+    assert by_path["/v1/approvals"]["llm"] == "local"
+    assert by_path["/v1/conversations/start"]["caller_type"] == "workflow"
+    assert by_path["/v1/conversations/start"]["llm"] == "local"

@@ -14,8 +14,10 @@ import contextlib
 import json
 import logging
 import os
+import secrets
 import subprocess
 import sys
+import tempfile
 from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -103,7 +105,18 @@ class DesktopDbusBackend:
 
     @property
     def connected(self) -> bool:
-        return self._connected
+        if not self._connected:
+            return False
+        if self._bus is not None and not bool(getattr(self._bus, "connected", True)):
+            self._connected = False
+            return False
+        return True
+
+    def _mark_disconnected_if_broken(self, exc: Exception) -> None:
+        if self._bus is not None and not bool(getattr(self._bus, "connected", True)):
+            self._connected = False
+        elif isinstance(exc, (OSError, EOFError, ConnectionError)):
+            self._connected = False
 
     async def connect(self) -> bool:
         """Connect to the host session D-Bus and subscribe to GNOME signals."""
@@ -191,6 +204,7 @@ class DesktopDbusBackend:
             val = await self._idle_iface.call_get_idletime()
             return max(0, int(val))
         except Exception as exc:
+            self._mark_disconnected_if_broken(exc)
             log.debug("GetIdletime failed: %s", exc)
             return 0
 
@@ -201,11 +215,13 @@ class DesktopDbusBackend:
             val = await self._screensaver_iface.call_get_active()
             return bool(val)
         except Exception as exc:
+            self._mark_disconnected_if_broken(exc)
             log.debug("ScreenSaver.GetActive failed: %s", exc)
             return False
 
     async def is_dnd(self) -> bool:
         """Read GNOME Do-Not-Disturb (`show-banners == false`)."""
+        proc: asyncio.subprocess.Process | None = None
         try:
             proc = await asyncio.create_subprocess_exec(
                 "gsettings",
@@ -218,6 +234,12 @@ class DesktopDbusBackend:
             stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=2.0)
             if proc.returncode == 0:
                 return stdout.decode("utf-8", errors="ignore").strip().lower() == "false"
+        except TimeoutError:
+            if proc is not None:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                with contextlib.suppress(Exception):
+                    await proc.wait()
         except Exception:
             pass
         return False
@@ -249,16 +271,20 @@ class DesktopDbusBackend:
             hints["resident"] = Variant("b", True)
 
         expire_timeout = 0 if urgency == "critical" else 5000
-        nid = await self._notif_iface.call_notify(
-            "MyPAI",
-            int(replaces_id),
-            app_icon or "dialog-information",
-            title,
-            body,
-            flat_actions,
-            hints,
-            expire_timeout,
-        )
+        try:
+            nid = await self._notif_iface.call_notify(
+                "MyPAI",
+                int(replaces_id),
+                app_icon or "dialog-information",
+                title,
+                body,
+                flat_actions,
+                hints,
+                expire_timeout,
+            )
+        except Exception as exc:
+            self._mark_disconnected_if_broken(exc)
+            raise
         return int(nid)
 
     async def close_notification(self, notification_id: int) -> None:
@@ -266,6 +292,26 @@ class DesktopDbusBackend:
             return
         with contextlib.suppress(Exception):
             await self._notif_iface.call_close_notification(int(notification_id))
+
+
+def write_callback_token(socket_path: Path) -> tuple[Path, str]:
+    """Generate and atomically write a 0600 bridge callback token next to desktop-bridge.sock."""
+    token = secrets.token_urlsafe(32)
+    token_path = socket_path.parent / "callback.token"
+    socket_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".callback.token.", dir=str(socket_path.parent))
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(token + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, token_path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
+    return token_path, token
 
 
 class DesktopBridgeService:
@@ -276,6 +322,7 @@ class DesktopBridgeService:
         *,
         gateway_url: str = DEFAULT_GATEWAY_URL,
         gateway_token: str = "",
+        callback_token: str = "",
         afk_threshold_ms: int = DEFAULT_DESKTOP_IDLE_AFK_SECONDS * 1000,
         poll_interval_s: float = DEFAULT_DESKTOP_POLL_SECONDS,
         dbus_backend: DesktopDbusBackend | None = None,
@@ -285,6 +332,7 @@ class DesktopBridgeService:
     ) -> None:
         self._gateway_url = gateway_url.rstrip("/")
         self._gateway_token = gateway_token
+        self._callback_token = callback_token or gateway_token
         self._afk_threshold_ms = max(10_000, int(afk_threshold_ms))
         self._poll_interval_s = max(0.5, float(poll_interval_s))
         self._dbus = dbus_backend or DesktopDbusBackend(
@@ -346,15 +394,16 @@ class DesktopBridgeService:
     async def _gateway_post(self, path: str, payload: dict[str, Any]) -> dict[str, Any] | None:
         if self._http_client is None:
             return None
-        headers = {"Authorization": f"Bearer {self._gateway_token}"} if self._gateway_token else {}
+        token = self._callback_token or self._gateway_token
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
         try:
             resp = await self._http_client.post(path, json=payload, headers=headers)
             if resp.status_code >= 400:
-                log.debug("Gateway POST %s returned %s", path, resp.status_code)
+                log.warning("Gateway POST %s returned %s", path, resp.status_code)
                 return None
             return resp.json() if resp.content else {"ok": True}
         except Exception as exc:
-            log.debug("Gateway POST %s failed: %s", path, exc)
+            log.warning("Gateway POST %s failed: %s", path, exc)
             return None
 
     async def _on_lock_changed(self, locked: bool) -> None:
@@ -588,9 +637,9 @@ class DesktopBridgeService:
                     }
                     if result.get("note"):
                         park_payload["note"] = result["note"]
-                    await self._gateway_post("/v1/park", park_payload)
+                    delivered = await self._gateway_post("/v1/park", park_payload)
                 elif result.get("kind") == "approval":
-                    await self._gateway_post(
+                    delivered = await self._gateway_post(
                         f"/v1/approvals/{request_id}/resolve",
                         {
                             "decision": result.get("decision", "denied"),
@@ -599,8 +648,8 @@ class DesktopBridgeService:
                         },
                     )
                 else:
-                    await self._gateway_post(
-                        f"/v1/polls/{request_id}/answer",
+                    delivered = await self._gateway_post(
+                        f"/v1/asks/{request_id}/answer",
                         {
                             "selected_options": result.get("selected_options") or [],
                             "answer": result.get("answer") or "",
@@ -608,7 +657,13 @@ class DesktopBridgeService:
                             "resolved_by": "desktop",
                         },
                     )
-                await self.close_request(request_id)
+                if delivered is not None:
+                    await self.close_request(request_id)
+                else:
+                    log.warning(
+                        "Failed to deliver desktop dialog response for %s; leaving notification open",
+                        request_id,
+                    )
             except asyncio.CancelledError:
                 return
             except Exception:
@@ -684,8 +739,23 @@ def create_bridge_app(service: DesktopBridgeService) -> Starlette:
     async def get_proc(_request: Request) -> JSONResponse:
         return JSONResponse(await asyncio.to_thread(collect_mypai_procs))
 
+    async def _json_object(request: Request) -> tuple[dict[str, Any] | None, JSONResponse | None]:
+        try:
+            body = await request.json()
+        except Exception:
+            return None, JSONResponse({"ok": False, "error": "Invalid JSON body"}, status_code=400)
+        if not isinstance(body, dict):
+            return None, JSONResponse(
+                {"ok": False, "error": "JSON body must be an object"}, status_code=400
+            )
+        return body, None
+
     async def post_notify(request: Request) -> JSONResponse:
-        body = await request.json()
+        body, err_resp = await _json_object(request)
+        if err_resp is not None or body is None:
+            return err_resp or JSONResponse(
+                {"ok": False, "error": "Invalid JSON body"}, status_code=400
+            )
         title = str(body.get("title") or "MyPAI")
         text = str(body.get("body") or "")
         urgency = str(body.get("urgency") or "normal").lower()
@@ -723,7 +793,11 @@ def create_bridge_app(service: DesktopBridgeService) -> Starlette:
         return JSONResponse({"ok": True, "closed": closed})
 
     async def post_system_preflight(request: Request) -> JSONResponse:
-        body = await request.json()
+        body, err_resp = await _json_object(request)
+        if err_resp is not None or body is None:
+            return err_resp or JSONResponse(
+                {"ok": False, "error": "Invalid JSON body"}, status_code=400
+            )
         action = str(body.get("action") or "").strip().lower()
         target = str(body.get("target") or "").strip() or None
         if action not in ("restart", "upgrade"):
@@ -742,7 +816,11 @@ def create_bridge_app(service: DesktopBridgeService) -> Starlette:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
 
     async def post_system_restart(request: Request) -> JSONResponse:
-        body = await request.json()
+        body, err_resp = await _json_object(request)
+        if err_resp is not None or body is None:
+            return err_resp or JSONResponse(
+                {"ok": False, "error": "Invalid JSON body"}, status_code=400
+            )
         unit = str(body.get("unit") or "").strip()
         approval_id = str(body.get("approval_id") or "").strip()
         try:
@@ -756,11 +834,20 @@ def create_bridge_app(service: DesktopBridgeService) -> Starlette:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
 
     async def post_system_upgrade(request: Request) -> JSONResponse:
-        body = await request.json()
+        body, err_resp = await _json_object(request)
+        if err_resp is not None or body is None:
+            return err_resp or JSONResponse(
+                {"ok": False, "error": "Invalid JSON body"}, status_code=400
+            )
         target = str(body.get("target") or "").strip() or None
         approval_id = str(body.get("approval_id") or "").strip()
+        expected_digest = str(body.get("expected_digest") or "").strip() or None
         try:
-            res = await service.system_ops.execute_upgrade(target, approval_id=approval_id)
+            res = await service.system_ops.execute_upgrade(
+                target,
+                approval_id=approval_id,
+                expected_digest=expected_digest,
+            )
             return JSONResponse(res, status_code=202)
         except PermissionError as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=403)
@@ -819,6 +906,7 @@ def main(argv: list[str] | None = None) -> int:
         sock_path.unlink()
 
     token = os.environ.get("PRINCIPAL_GATEWAY_TOKEN", "").strip()
+    _cb_path, cb_token = write_callback_token(sock_path)
     sys_ops = SystemOpsManager(
         enabled=bool(args.enable_system_ops),
         upgrade_source=Path(args.upgrade_source) if args.upgrade_source else None,
@@ -827,6 +915,7 @@ def main(argv: list[str] | None = None) -> int:
     service = DesktopBridgeService(
         gateway_url=args.gateway_url,
         gateway_token=token,
+        callback_token=cb_token,
         afk_threshold_ms=args.afk_seconds * 1000,
         poll_interval_s=args.poll_seconds,
         system_ops=sys_ops,

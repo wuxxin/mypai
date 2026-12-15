@@ -23,8 +23,7 @@ general:
     user_podman: false
     kvm: false
   mounts:
-    extra:
-      - ~/agent-shared:agent-shared
+    extra: []
   env:
     XDG_DATA_HOME: $HOME/.local/share
     XDG_CONFIG_HOME: $HOME/.config
@@ -33,7 +32,7 @@ general:
 hooks:
   run_uninstall_before_install: false
   install:
-    - 'mkdir -p "$HOME/.local/share/signal-cli" "$HOME/.cache/signal-attachments" "$HOME/.cache/signal-avatars" "$HOME/agent-shared/inbox/signal"'
+    - 'mkdir -p "$HOME/.local/share/signal-cli" "$HOME/.cache/signal-attachments" "$HOME/.cache/signal-avatars"'
     - 'printf "config:\n  \"<multi-account>\":\n    socket_path: \"%s/signal.sock\"\n" "$HOME" > "$HOME/.local/share/signal-cli/jsonrpc2.yml"'
 
 services:

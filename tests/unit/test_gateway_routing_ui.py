@@ -7,6 +7,7 @@ import json
 import re
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
@@ -621,6 +622,12 @@ async def test_stateless_oneshot_peer_controller_and_sla_failsafe(tmp_path: Path
             return "{}"
         return "not-json"
 
+    class _FakeSessions:
+        def get(self, name: str) -> Any:
+            if name == "worker":
+                return SimpleNamespace(session_config=SimpleNamespace(approver="peer-controller"))
+            return None
+
     routing = PrincipalRoutingEngine(
         cfg,
         None,
@@ -628,14 +635,20 @@ async def test_stateless_oneshot_peer_controller_and_sla_failsafe(tmp_path: Path
         cast(Any, approvals),
         None,
         pres,
-        sessions=None,  # Zero persistent controller sessions needed
+        sessions=cast(
+            Any, _FakeSessions()
+        ),  # Server-side session config delegates to stateless controller
         controller_runner=fake_runner,
     )
 
+    # Caller metadata.approver alone is ignored for unconfigured sources (D1-6)
     assert (
-        routing.resolve_session_approver(source="worker", metadata={"approver": "peer-controller"})
-        == "peer-controller"
+        routing.resolve_session_approver(
+            source="untrusted", metadata={"approver": "peer-controller"}
+        )
+        is None
     )
+    assert routing.resolve_session_approver(source="worker", metadata={}) == "peer-controller"
 
     # 1. Non-high-risk approval delegated to stateless controller -> auto-approved
     ap = await routing.route_approval(

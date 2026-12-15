@@ -66,6 +66,8 @@ services:
       timeout_stop_sec: 30
       success_exit_status: "3 4"
       restart_force_exit_status: "3 4"
+      protect_proc: invisible
+      restrict_namespaces: yes
       restrict_suidsgid: yes
       memory_deny_write_execute: false
       system_call_architectures: native

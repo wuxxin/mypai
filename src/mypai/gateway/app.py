@@ -214,7 +214,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--config",
         default=None,
-        help="Path to gateway.yml (default: ~/.config/mypai/gateway.yml or repo config/gateway.yml).",
+        help="Path to gateway.yml (default: ~/.config/mypai/gateway.yml).",
     )
     parser.add_argument("--log-level", default="info")
     args = parser.parse_args(argv)

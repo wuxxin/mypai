@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import hmac
 import json
+import logging
+import re
 import secrets
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlparse
 
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, field_validator
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -35,6 +39,64 @@ from mypai.gateway.ui import build_overview, render_control_plane_html
 
 CallerType = Literal["workflow", "interactive-terminal", "headless-harness", "interactive-gui"]
 LlmOrigin = Literal["cloud", "local"]
+
+log = logging.getLogger(__name__)
+
+_RESERVED_METADATA_KEYS: frozenset[str] = frozenset(
+    {"system_op", "delegation_verdict", "was_parked", "desktop_answers", "approver"}
+)
+_LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+_BRIDGE_CALLBACK_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^/v1/approvals/[^/]+/resolve$"),
+    re.compile(r"^/v1/asks/[^/]+/answer$"),
+    re.compile(r"^/v1/presence/desktop$"),
+    re.compile(r"^/v1/desktop/dismissed$"),
+)
+
+
+def _strip_reserved_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in metadata.items() if k not in _RESERVED_METADATA_KEYS}
+
+
+def _validate_callback_url(url: str | None) -> str | None:
+    if url is None:
+        return None
+    cleaned = url.strip()
+    if not cleaned:
+        return None
+    parsed = urlparse(cleaned)
+    if parsed.scheme == "dagu":
+        parts = [p for p in (parsed.netloc, *parsed.path.split("/")) if p]
+        if len(parts) < 3 or any(p in (".", "..") for p in parts):
+            raise ValueError("Invalid dagu:// callback_url (expected dagu://<dag>/<run>/<step>)")
+        return cleaned
+    if parsed.scheme == "http" and (parsed.hostname or "").lower() in _LOOPBACK_HOSTS:
+        return cleaned
+    raise ValueError("callback_url must use dagu:// or loopback http:// (127.0.0.1/localhost/::1)")
+
+
+def _validate_notification_attachment(raw_path: str, *, config: GatewayConfig) -> str:
+    try:
+        resolved = Path(raw_path).expanduser().resolve(strict=True)
+    except OSError as exc:
+        raise ValueError(f"Attachment not found or unreadable: {raw_path}") from exc
+    if not resolved.is_file():
+        raise ValueError(f"Attachment is not a regular file: {raw_path}")
+    allowed_roots = (
+        (Path.home() / "agent-shared").resolve(),
+        config.inbox_dir.expanduser().resolve(),
+        config.syncthing.inbox_dir.expanduser().resolve(),
+    )
+    if not any(resolved == root or root in resolved.parents for root in allowed_roots):
+        raise ValueError(
+            "Attachment path must reside under ~/agent-shared, gateway inbox_dir, or syncthing inbox_dir"
+        )
+    size = resolved.stat().st_size
+    if size > config.max_attachment_bytes:
+        raise ValueError(
+            f"Attachment exceeds max_attachment_bytes ({size} > {config.max_attachment_bytes})"
+        )
+    return str(resolved)
 
 
 class NotificationRequest(BaseModel):
@@ -91,6 +153,11 @@ class ApprovalCreateRequest(BaseModel):
     caller_type: CallerType | None = None
     llm: LlmOrigin | None = None
 
+    @field_validator("callback_url")
+    @classmethod
+    def _check_callback_url(cls, v: str | None) -> str | None:
+        return _validate_callback_url(v)
+
 
 class ApprovalResolveRequest(BaseModel):
     decision: Literal["approved", "denied", "cancelled"]
@@ -119,7 +186,6 @@ class ReactionRequest(BaseModel):
 class SystemRestartRequest(BaseModel):
     unit: str = Field(min_length=1)
     source: str = "agent:/system"
-    role: str | None = None
     caller_type: CallerType | None = None
     llm: LlmOrigin | None = None
 
@@ -127,7 +193,6 @@ class SystemRestartRequest(BaseModel):
 class SystemUpgradeRequest(BaseModel):
     target: str = "mypai"
     source: str = "agent:/system"
-    role: str | None = None
     caller_type: CallerType | None = None
     llm: LlmOrigin | None = None
 
@@ -206,12 +271,43 @@ def _resolve_ui_surface(
 
 
 class BearerAuthMiddleware(BaseHTTPMiddleware):
-    """Require Authorization: Bearer <token> on all /v1/* routes; /health and read-only /ui use dedicated guards."""
+    """Require Authorization: Bearer <token> on /v1/* routes; bridge callback routes require bridge-only token."""
 
-    def __init__(self, app: Any, *, token: str, ui_token: str) -> None:
+    def __init__(
+        self,
+        app: Any,
+        *,
+        token: str,
+        ui_token: str,
+        bridge_callback_token: str | None = None,
+        bridge_callback_token_path: Path | None = None,
+    ) -> None:
         super().__init__(app)
         self._token = token
         self._ui_token = ui_token
+        self._bridge_token_override = (bridge_callback_token or "").strip()
+        self._bridge_token_path = bridge_callback_token_path
+        self._cached_bridge_mtime: tuple[int, int] | None = None
+        self._cached_bridge_token: str = ""
+
+    def _current_bridge_token(self) -> str:
+        if self._bridge_token_override:
+            return self._bridge_token_override
+        if self._bridge_token_path is None:
+            return ""
+        try:
+            st = self._bridge_token_path.stat()
+            sig = (st.st_mtime_ns, st.st_size)
+            if sig != self._cached_bridge_mtime:
+                self._cached_bridge_token = self._bridge_token_path.read_text(
+                    encoding="utf-8"
+                ).strip()
+                self._cached_bridge_mtime = sig
+            return self._cached_bridge_token
+        except OSError:
+            self._cached_bridge_mtime = None
+            self._cached_bridge_token = ""
+            return ""
 
     async def dispatch(self, request: Request, call_next: Any) -> Response:
         path = request.url.path
@@ -222,6 +318,29 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
             if supplied_ui and hmac.compare_digest(supplied_ui, self._ui_token):
                 return await call_next(request)
             return JSONResponse({"error": "Invalid UI token"}, status_code=403)
+
+        is_bridge_only = request.method == "POST" and any(
+            pat.match(path) for pat in _BRIDGE_CALLBACK_PATTERNS
+        )
+        if is_bridge_only:
+            bridge_tok = self._current_bridge_token()
+            if not bridge_tok:
+                return JSONResponse(
+                    {"error": "Desktop bridge callback token is not configured (fail closed)"},
+                    status_code=503,
+                )
+            auth = request.headers.get("authorization", "")
+            prefix = "Bearer "
+            if not auth.startswith(prefix):
+                return JSONResponse({"error": "Missing Bearer token"}, status_code=401)
+            supplied = auth[len(prefix) :].strip()
+            if not hmac.compare_digest(supplied, bridge_tok):
+                return JSONResponse(
+                    {"error": "Bridge callback route requires desktop-bridge token"},
+                    status_code=403,
+                )
+            return await call_next(request)
+
         if not self._token:
             return JSONResponse(
                 {"error": "Gateway bearer token is not configured (fail closed)"},
@@ -232,9 +351,13 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
         if not auth.startswith(prefix):
             return JSONResponse({"error": "Missing Bearer token"}, status_code=401)
         supplied = auth[len(prefix) :].strip()
-        if not hmac.compare_digest(supplied, self._token):
-            return JSONResponse({"error": "Invalid Bearer token"}, status_code=403)
-        return await call_next(request)
+        if hmac.compare_digest(supplied, self._token):
+            return await call_next(request)
+        if path == "/v1/park" and request.method == "POST":
+            bridge_tok = self._current_bridge_token()
+            if bridge_tok and hmac.compare_digest(supplied, bridge_tok):
+                return await call_next(request)
+        return JSONResponse({"error": "Invalid Bearer token"}, status_code=403)
 
 
 def create_http_app(
@@ -251,11 +374,18 @@ def create_http_app(
     workflows: WorkflowTrigger | None = None,
     media: MediaPipeline | None = None,
     probe_external_overview: bool = True,
+    bridge_callback_token: str | None = None,
+    bridge_callback_token_path: Path | None = None,
     lifespan: Any = None,
 ) -> Starlette:
     """Build the Starlette ASGI app wired to gateway components."""
     started_at = datetime.now(timezone.utc)
     ui_token = secrets.token_urlsafe(24)
+    effective_bridge_token_path = (
+        bridge_callback_token_path
+        if bridge_callback_token_path is not None
+        else (config.presence.desktop_bridge_socket.parent / "callback.token")
+    )
 
     async def health(_request: Request) -> JSONResponse:
         db_ok = await db.ping()
@@ -274,7 +404,15 @@ def create_http_app(
     async def ui_page(_request: Request) -> Response:
         if not config.ui.enabled:
             return JSONResponse({"error": "Control-plane UI is disabled"}, status_code=404)
-        return HTMLResponse(render_control_plane_html(ui_token))
+        return HTMLResponse(
+            render_control_plane_html(ui_token),
+            headers={
+                "Cache-Control": "no-store",
+                "X-Frame-Options": "DENY",
+                "X-Content-Type-Options": "nosniff",
+                "Referrer-Policy": "no-referrer",
+            },
+        )
 
     async def _overview_response() -> JSONResponse:
         payload = await build_overview(
@@ -291,7 +429,7 @@ def create_http_app(
             started_at=started_at,
             probe_external=probe_external_overview,
         )
-        return JSONResponse(payload)
+        return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 
     async def ui_overview(_request: Request) -> JSONResponse:
         if not config.ui.enabled:
@@ -384,7 +522,12 @@ def create_http_app(
                 text_mode = "normal"
 
         tts_path = None
-        all_attachments = list(body.attachments)
+        all_attachments: list[str] = []
+        for raw_att in body.attachments:
+            try:
+                all_attachments.append(_validate_notification_attachment(raw_att, config=config))
+            except ValueError as exc:
+                return JSONResponse({"error": str(exc)}, status_code=422)
         if has_voice:
             if media is None:
                 return JSONResponse(
@@ -449,7 +592,7 @@ def create_http_app(
                             ttl_seconds=config.gateway_event_ttl_seconds,
                         )
                     except Exception:
-                        pass
+                        log.debug("Failed to record notify gateway event", exc_info=True)
                 return JSONResponse(out)
 
             res = await channel.send_message(
@@ -471,7 +614,7 @@ def create_http_app(
                         ttl_seconds=config.gateway_event_ttl_seconds,
                     )
                 except Exception:
-                    pass
+                    log.debug("Failed to record notify gateway event", exc_info=True)
             out_plain: dict[str, Any] = {
                 "ok": True,
                 "mode": effective_mode,
@@ -534,6 +677,7 @@ def create_http_app(
             llm=body.llm,
         )
         idem = body.idempotency_key or request.headers.get("idempotency-key")
+        clean_metadata = _strip_reserved_metadata(body.metadata)
         if routing is not None:
             approval = await routing.route_approval(
                 source=eff_source,
@@ -545,7 +689,7 @@ def create_http_app(
                 callback_url=body.callback_url,
                 action_hash=body.action_hash,
                 idempotency_key=idem,
-                metadata=body.metadata,
+                metadata=clean_metadata,
             )
         else:
             approval = await approvals.create_approval(
@@ -558,7 +702,7 @@ def create_http_app(
                 callback_url=body.callback_url,
                 action_hash=body.action_hash,
                 idempotency_key=idem,
-                metadata=body.metadata,
+                metadata=clean_metadata,
             )
 
         if approval.get("status") == "pending" and db is not None:
@@ -581,7 +725,7 @@ def create_http_app(
                     ttl_seconds=config.gateway_event_ttl_seconds,
                 )
             except Exception:
-                pass
+                log.debug("Failed to record approval gateway event", exc_info=True)
 
         # Already resolved (e.g. controller auto-approve/deny) or PARKED (TTL paused)
         if approval.get("status") != "pending":
@@ -634,8 +778,6 @@ def create_http_app(
                 {"error": "Approval already finalized", "approval": existing},
                 status_code=409,
             )
-        if routing is not None:
-            await routing.on_approval_resolved(resolved)
         return JSONResponse(resolved)
 
     async def cancel_approval(request: Request) -> JSONResponse:
@@ -653,8 +795,6 @@ def create_http_app(
                 {"error": "Approval already finalized", "approval": existing},
                 status_code=409,
             )
-        if routing is not None:
-            await routing.on_approval_resolved(resolved)
         return JSONResponse(resolved)
 
     async def create_ask(request: Request) -> JSONResponse:
@@ -671,7 +811,7 @@ def create_http_app(
         )
         ui_surface = _resolve_ui_surface(body.a2ui, body.ui_surface)
         idem = body.idempotency_key or request.headers.get("idempotency-key")
-        meta = dict(body.metadata)
+        meta = _strip_reserved_metadata(body.metadata)
         if ui_surface is not None:
             meta["ui_surface"] = ui_surface
 
@@ -729,7 +869,7 @@ def create_http_app(
                     ttl_seconds=config.gateway_event_ttl_seconds,
                 )
             except Exception:
-                pass
+                log.debug("Failed to record approval gateway event", exc_info=True)
 
         if body.mode == "wait":
             ttl = (
@@ -1029,7 +1169,6 @@ def create_http_app(
         action: Literal["restart", "upgrade"],
         target: str,
         source: str,
-        role: str | None,
         caller_type: CallerType | None,
         llm: LlmOrigin | None,
     ) -> JSONResponse:
@@ -1044,12 +1183,12 @@ def create_http_app(
                 },
                 status_code=403,
             )
-        eff_role = (role or request.headers.get("x-mypai-peers-role") or "").strip().lower()
+        eff_role = (request.headers.get("x-mypai-peers-role") or "").strip().lower()
         if eff_role != "admin":
             return JSONResponse(
                 {
                     "ok": False,
-                    "error": "Only admin-role callers may request /v1/system operations",
+                    "error": "Only admin-role callers (X-MyPAI-Peers-Role: admin) may request /v1/system operations",
                 },
                 status_code=403,
             )
@@ -1083,7 +1222,6 @@ def create_http_app(
             action="restart",
             target=body.unit,
             source=body.source,
-            role=body.role,
             caller_type=body.caller_type,
             llm=body.llm,
         )
@@ -1099,7 +1237,6 @@ def create_http_app(
             action="upgrade",
             target=body.target,
             source=body.source,
-            role=body.role,
             caller_type=body.caller_type,
             llm=body.llm,
         )
@@ -1142,5 +1279,13 @@ def create_http_app(
         Route("/v1/sessions/{name}/send", send_session, methods=["POST"]),
         Route("/v1/sessions/{name}/abort", abort_session, methods=["POST"]),
     ]
-    middleware = [Middleware(BearerAuthMiddleware, token=config.bearer_token, ui_token=ui_token)]
+    middleware = [
+        Middleware(
+            BearerAuthMiddleware,
+            token=config.bearer_token,
+            ui_token=ui_token,
+            bridge_callback_token=bridge_callback_token,
+            bridge_callback_token_path=effective_bridge_token_path,
+        )
+    ]
     return Starlette(routes=routes, middleware=middleware, lifespan=lifespan)

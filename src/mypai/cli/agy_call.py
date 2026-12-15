@@ -96,16 +96,53 @@ def parse_args(argv: list[str]) -> AgyCallOptions:
     return opts
 
 
+_AGY_VALUE_FLAGS = frozenset(
+    {
+        "--add-dir",
+        "--agent",
+        "--conversation",
+        "-r",
+        "--resume",
+        "--effort",
+        "-i",
+        "--prompt-interactive",
+        "--input-format",
+        "--json-schema",
+        "--log-file",
+        "--mode",
+        "-m",
+        "--model",
+        "--output-format",
+        "--print-timeout",
+        "--timeout",
+        "--project",
+        "--remote-agent",
+        "--settings",
+    }
+)
+
+
 def _resolve_workflow_prompt(opts: AgyCallOptions) -> tuple[str, list[str]]:
     flags: list[str] = list(opts.extra_agy_args)
     if opts.skip_permissions:
         flags.append("--dangerously-skip-permissions")
     positionals: list[str] = []
-    for item in opts.passthrough:
+    i = 0
+    n = len(opts.passthrough)
+    while i < n:
+        item = opts.passthrough[i]
+        if item == "--":
+            positionals.extend(opts.passthrough[i + 1 :])
+            break
+        if item in _AGY_VALUE_FLAGS and i + 1 < n:
+            flags.extend([item, opts.passthrough[i + 1]])
+            i += 2
+            continue
         if item.startswith("-"):
             flags.append(item)
         else:
             positionals.append(item)
+        i += 1
 
     if positionals:
         return " ".join(positionals), flags
@@ -186,6 +223,7 @@ def main(argv: list[str] | None = None) -> int:
                 opts.print_timeout,
                 *extra_flags,
                 "-p",
+                "--",
                 workflow_prompt,
             ]
         )

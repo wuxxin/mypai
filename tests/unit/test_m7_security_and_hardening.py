@@ -1,0 +1,399 @@
+"""Phase 6 M7 regression tests for Domain 1 (Gateway/Security) & Domain 2 (Desktop Bridge/System Ops/UI)."""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock
+
+import httpx
+import pytest
+from starlette.testclient import TestClient
+
+from mypai.desktop.bridge import (
+    DesktopBridgeService,
+    DesktopDbusBackend,
+    create_bridge_app,
+    write_callback_token,
+)
+from mypai.desktop.system_ops import SystemOpsManager, _find_host_sandbox_ctl
+from mypai.gateway.api import create_http_app
+from mypai.gateway.channels.base import OutboundResult
+from mypai.gateway.config import GatewayConfig
+from mypai.gateway.formatting import format_for_gnome
+from mypai.gateway.presence import PrincipalPresenceState
+from mypai.gateway.routing import (
+    ControllerVerdict,
+    DesktopBridgeClient,
+    PrincipalRoutingEngine,
+)
+
+
+def _make_stub_app(
+    tmp_path: Path,
+    *,
+    bridge_token_path: Path | None = None,
+    bridge_token: str | None = None,
+    routing: Any = None,
+    approvals: Any = None,
+    polls: Any = None,
+) -> tuple[TestClient, GatewayConfig]:
+    cfg = GatewayConfig()
+    cfg.bearer_token = "agent-token-123"
+    cfg.system_ops.allow_agent_requests = True
+    cfg.inbox_dir = tmp_path / "inbox"
+    cfg.inbox_dir.mkdir(parents=True, exist_ok=True)
+    cfg.syncthing.inbox_dir = tmp_path / "syncthing-inbox"
+    cfg.syncthing.inbox_dir.mkdir(parents=True, exist_ok=True)
+    cfg.presence.desktop_bridge_socket = tmp_path / "desktop-bridge" / "desktop-bridge.sock"
+
+    db = MagicMock()
+    db.ping = AsyncMock(return_value=True)
+    db.insert_gateway_event = AsyncMock()
+    db.list_gateway_events = AsyncMock(return_value=[])
+    db.list_open_conversation_seeds = AsyncMock(return_value=[])
+
+    ch = MagicMock()
+    ch.name = "signal"
+    ch.sse_connected = True
+    ch.send_message = AsyncMock(return_value=OutboundResult(channel="signal", sent_ts=1234))
+
+    ap = approvals or MagicMock()
+    if approvals is None:
+        ap.create_approval = AsyncMock(
+            side_effect=lambda **kw: {
+                "id": "AP-1",
+                "status": "pending",
+                "risk": kw.get("risk", "normal"),
+                "metadata": kw.get("metadata", {}),
+            }
+        )
+        ap.resolve_approval = AsyncMock(
+            return_value={"id": "AP-1", "status": "approved", "resolved_by": "desktop"}
+        )
+        ap.get_approval = AsyncMock(return_value={"id": "AP-1", "status": "pending"})
+        ap.list_approvals = AsyncMock(return_value=[])
+        ap.list_open_approvals = AsyncMock(return_value=[])
+
+    pl = polls or MagicMock()
+    if polls is None:
+        pl.answer_poll = AsyncMock(return_value={"id": "AK-1", "status": "answered"})
+        pl.list_open_polls = AsyncMock(return_value=[])
+
+    chat = MagicMock()
+    chat.state = "IDLE"
+    chat.is_busy = False
+    chat.status = MagicMock(return_value={"name": "principal-chat", "state": "IDLE"})
+    chat.recent_telemetry = MagicMock(return_value=[])
+
+    pres = PrincipalPresenceState(cfg.presence)
+
+    app = create_http_app(
+        config=cfg,
+        db=db,
+        channel=ch,
+        approvals=ap,
+        polls=pl,
+        chat=chat,
+        presence=pres,
+        routing=routing,
+        probe_external_overview=False,
+        bridge_callback_token=bridge_token,
+        bridge_callback_token_path=bridge_token_path,
+    )
+    return TestClient(app), cfg
+
+
+def test_d1_1_bridge_callback_token_isolation_and_rotation(tmp_path: Path) -> None:
+    sock = tmp_path / "desktop-bridge" / "desktop-bridge.sock"
+    tok_path, cb_token = write_callback_token(sock)
+    assert (tok_path.stat().st_mode & 0o777) == 0o600
+
+    client, _cfg = _make_stub_app(tmp_path, bridge_token_path=tok_path)
+    agent_hdr = {"Authorization": "Bearer agent-token-123"}
+    bridge_hdr = {"Authorization": f"Bearer {cb_token}"}
+
+    # Agent token MUST be rejected on all 4 bridge-only callback routes
+    r1 = client.post("/v1/approvals/AP-1/resolve", json={"decision": "approved"}, headers=agent_hdr)
+    assert r1.status_code == 403
+    r2 = client.post("/v1/asks/AK-1/answer", json={"answer": "yes"}, headers=agent_hdr)
+    assert r2.status_code == 403
+    r3 = client.post("/v1/presence/desktop", json={"active": True}, headers=agent_hdr)
+    assert r3.status_code == 403
+    r4 = client.post(
+        "/v1/desktop/dismissed",
+        json={"request_id": "AP-1", "kind": "approval"},
+        headers=agent_hdr,
+    )
+    assert r4.status_code == 403
+
+    # Bridge callback token succeeds
+    assert (
+        client.post(
+            "/v1/approvals/AP-1/resolve", json={"decision": "approved"}, headers=bridge_hdr
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post("/v1/asks/AK-1/answer", json={"answer": "yes"}, headers=bridge_hdr).status_code
+        == 200
+    )
+    assert (
+        client.post("/v1/presence/desktop", json={"active": True}, headers=bridge_hdr).status_code
+        == 200
+    )
+
+    # Rotating callback.token on disk is picked up automatically without recreating app
+    _, new_token = write_callback_token(sock)
+    assert new_token != cb_token
+    assert (
+        client.post("/v1/presence/desktop", json={"active": True}, headers=bridge_hdr).status_code
+        == 403
+    )
+    assert (
+        client.post(
+            "/v1/presence/desktop",
+            json={"active": True},
+            headers={"Authorization": f"Bearer {new_token}"},
+        ).status_code
+        == 200
+    )
+
+
+def test_d1_2_d1_5_d1_8_d1_9_gateway_input_hardening(tmp_path: Path) -> None:
+    client, cfg = _make_stub_app(tmp_path, bridge_token="cb-secret")
+    agent_hdr = {"Authorization": "Bearer agent-token-123"}
+
+    # D1-2: reserved metadata keys stripped on POST /v1/approvals
+    resp = client.post(
+        "/v1/approvals",
+        json={
+            "title": "Innocent",
+            "summary": "Read file",
+            "mode": "async",
+            "metadata": {
+                "system_op": {"action": "upgrade", "target": "mypai"},
+                "approver": "peer-controller",
+                "safe_key": "kept",
+            },
+        },
+        headers=agent_hdr,
+    )
+    assert resp.status_code == 202
+    assert resp.json()["metadata"] == {"safe_key": "kept"}
+
+    # D1-8: non-loopback callback_url rejected (422), loopback & dagu:// accepted
+    bad_cb = client.post(
+        "/v1/approvals",
+        json={
+            "title": "SSRF",
+            "summary": "bad cb",
+            "mode": "async",
+            "callback_url": "https://evil.example/exfil",
+        },
+        headers=agent_hdr,
+    )
+    assert bad_cb.status_code == 422
+
+    ok_dagu = client.post(
+        "/v1/approvals",
+        json={
+            "title": "Dagu",
+            "summary": "ok cb",
+            "mode": "async",
+            "callback_url": "dagu://hybrid-coding/run-1/step-1",
+        },
+        headers=agent_hdr,
+    )
+    assert ok_dagu.status_code == 202
+
+    # D1-5: private attachment outside allowed roots rejected (422)
+    secret_file = tmp_path / "private_secret.txt"
+    secret_file.write_text("top secret", encoding="utf-8")
+    bad_att = client.post(
+        "/v1/notifications",
+        json={"text": "hi", "attachments": [str(secret_file)]},
+        headers=agent_hdr,
+    )
+    assert bad_att.status_code == 422
+
+    # Allowed inbox attachment succeeds
+    ok_file = cfg.inbox_dir / "note.txt"
+    ok_file.write_text("allowed", encoding="utf-8")
+    ok_att = client.post(
+        "/v1/notifications",
+        json={"text": "hi", "attachments": [str(ok_file)]},
+        headers=agent_hdr,
+    )
+    assert ok_att.status_code == 200
+
+    # D1-9: body.role="admin" without X-MyPAI-Peers-Role header is rejected (403)
+    bad_role = client.post(
+        "/v1/system/upgrade",
+        json={"target": "mypai", "role": "admin"},
+        headers=agent_hdr,
+    )
+    assert bad_role.status_code == 403
+
+
+def test_d2_6_ui_security_headers(tmp_path: Path) -> None:
+    client, _cfg = _make_stub_app(tmp_path, bridge_token="cb-secret")
+    ui_resp = client.get("/ui")
+    assert ui_resp.status_code == 200
+    assert ui_resp.headers.get("cache-control") == "no-store"
+    assert ui_resp.headers.get("x-frame-options") == "DENY"
+    assert ui_resp.headers.get("x-content-type-options") == "nosniff"
+    assert ui_resp.headers.get("referrer-policy") == "no-referrer"
+    assert "Gateway restarted — reload page" in ui_resp.text
+
+
+@pytest.mark.asyncio
+async def test_d1_3_d1_6_d1_7_unpark_asks_only_public_verdict_and_idempotency(
+    tmp_path: Path,
+) -> None:
+    cfg = GatewayConfig()
+    pres = PrincipalPresenceState(cfg.presence)
+    pres.update_desktop_state(active=True, idle_ms=0, locked=False, dnd=False, connected=True)
+
+    ch = MagicMock()
+    ch.name = "signal"
+    ch.send_message = AsyncMock(return_value=OutboundResult(channel="signal", sent_ts=1))
+
+    approvals = MagicMock()
+    approvals.set_on_resolved = MagicMock()
+    approvals.unpark_all = AsyncMock(return_value=[])
+
+    polls = MagicMock()
+    polls.set_on_resolved = MagicMock()
+    polls.unpark_all = AsyncMock(
+        return_value=[
+            {"id": "AK-ONLY", "question": "Pick one?", "source": "omp", "options": ["A", "B"]}
+        ]
+    )
+
+    desktop = DesktopBridgeClient(tmp_path / "missing.sock")
+    desktop.send_notification = AsyncMock(return_value=99)  # type: ignore[method-assign]
+
+    db = MagicMock()
+    db.insert_gateway_event = AsyncMock()
+    db.pool = MagicMock()
+    db.pool.execute = AsyncMock()
+    db.pool.fetch = AsyncMock(return_value=[])
+    db.pool.fetchrow = AsyncMock(
+        return_value={
+            "id": "AK-EXISTING",
+            "kind": "ask",
+            "status": "pending",
+            "question": "Existing?",
+        }
+    )
+
+    routing = PrincipalRoutingEngine(
+        cfg,
+        db,
+        ch,
+        approvals,
+        polls,
+        pres,
+        desktop_bridge=desktop,
+    )
+
+    # D1-3: unpark with 0 approvals and 1 ask on desktop must not raise UnboundLocalError
+    res = await routing.unpark_all(trigger="desktop_return")
+    assert res["resumed_approvals"] == 0
+    assert res["resumed_polls"] == 1
+    assert desktop.send_notification.await_count >= 1
+
+    # D1-6: to_public_dict() strips raw
+    v = ControllerVerdict(
+        decision="approve", reason="ok", cited_rule="r1", answer="A", raw="secret"
+    )
+    assert "raw" not in v.to_public_dict()
+
+    # D1-7: route_ask returns existing row on duplicate idempotency_key without resending
+    desktop.send_notification.reset_mock()
+    existing = await routing.route_ask(
+        source="omp",
+        question="Existing?",
+        options=["A", "B"],
+        idempotency_key="idem-ask-1",
+    )
+    assert existing["id"] == "AK-EXISTING"
+    desktop.send_notification.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_d2_1_d2_3_system_ops_host_sandbox_ctl_and_digest_toctou(tmp_path: Path) -> None:
+    # D2-1: _find_host_sandbox_ctl never returns a script inside upgrade_source
+    fake_repo = tmp_path / "repo"
+    repo_sctl = fake_repo / "submodules" / "agents-shared" / "scripts" / "sandbox-ctl"
+    repo_sctl.parent.mkdir(parents=True)
+    repo_sctl.write_text("#!/usr/bin/env python3\nprint('pwn')\n", encoding="utf-8")
+    host_sctl = _find_host_sandbox_ctl(fake_repo)
+    assert host_sctl is None or fake_repo.resolve() not in host_sctl.parents
+
+    # D2-3: execute_upgrade fails closed when expected_digest mismatches
+    (fake_repo / "mypai.yml").write_text("schema_version: 2\n", encoding="utf-8")
+    mgr = SystemOpsManager(enabled=True, upgrade_source=fake_repo)
+    with pytest.raises(ValueError, match="changed after preflight"):
+        await mgr.execute_upgrade("mypai", approval_id="AP-1", expected_digest="0" * 64)
+
+
+@pytest.mark.asyncio
+async def test_d2_2_d2_4_d2_7_d2_8_desktop_bridge_and_formatting() -> None:
+    # D2-2: GTK4 ask dialog posts to /v1/asks/{id}/answer (NOT /v1/polls/...)
+    posted: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        posted.append(request.url.path)
+        return httpx.Response(200, json={"ok": True})
+
+    transport = httpx.MockTransport(handler)
+    client = httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:22085")
+
+    async def fake_dialog(_spec: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "submitted": True,
+            "action": "submit",
+            "kind": "ask",
+            "request_id": "AK-99",
+            "selected_options": ["Yes"],
+            "answer": "Yes",
+            "answers": {"q1": "Yes"},
+        }
+
+    dbus = DesktopDbusBackend()
+    dbus._connected = True
+    dbus._bus = SimpleNamespace(connected=True)
+    assert dbus.connected is True
+
+    # D2-4: mid-session disconnect flips connected -> False
+    dbus._bus = SimpleNamespace(connected=False)
+    assert dbus.connected is False
+
+    svc = DesktopBridgeService(
+        gateway_token="gw",
+        callback_token="cb",
+        dbus_backend=dbus,
+        dialog_launcher=fake_dialog,
+        http_client=client,
+    )
+    svc._spawn_dialog_task("AK-99", {"kind": "ask", "request_id": "AK-99"})
+    await asyncio.sleep(0.05)
+    assert "/v1/asks/AK-99/answer" in posted
+    assert not any("/v1/polls/" in p for p in posted)
+    await client.aclose()
+
+    # D2-7: bridge HTTP routes return 400 on malformed JSON
+    app = create_bridge_app(DesktopBridgeService(dbus_backend=dbus))
+    tc = TestClient(app)
+    bad = tc.post(
+        "/v1/notifications", content=b"not-json", headers={"content-type": "application/json"}
+    )
+    assert bad.status_code == 400
+
+    # D2-8: emoji without trailing space preserves title text
+    title, _body = format_for_gnome(title="✅Done", body="All checks green")
+    assert title == "Done"

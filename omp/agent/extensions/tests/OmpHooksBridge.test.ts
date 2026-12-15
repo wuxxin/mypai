@@ -262,6 +262,48 @@ describe("PreToolUse decisions", () => {
     expect(res).toEqual({ block: true, reason: "needs approval" });
   });
 
+  test("headless context with hasUI:false and stub ui.confirm skips confirm and routes to principal gateway", async () => {
+    const s = fixture(() => ({ PreToolUse: [{ matcher: "*", hooks: [{ type: "command", command: echo({ permissionDecision: "ask", permissionDecisionReason: "remote approve?" }) }] }] }));
+    const received: Array<Record<string, unknown>> = [];
+    const srv = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        received.push((await req.json()) as Record<string, unknown>);
+        return Response.json({ id: "AP-HEADLESS", status: "approved" });
+      },
+    });
+    const prevUrl = process.env.PRINCIPAL_GATEWAY_URL;
+    const prevTok = process.env.PRINCIPAL_GATEWAY_TOKEN;
+    try {
+      const pi = await bootAndLoad(s);
+      delete process.env.OMP_PRINCIPAL_APPROVALS;
+      process.env.PRINCIPAL_GATEWAY_URL = `http://127.0.0.1:${srv.port}`;
+      process.env.PRINCIPAL_GATEWAY_TOKEN = "tok-headless-ask";
+      let confirmCalls = 0;
+      const headlessCtx = {
+        hasUI: false,
+        ui: {
+          confirm: async () => {
+            confirmCalls += 1;
+            return false;
+          },
+        },
+      };
+      // Empty toolCallId also verifies `info.toolCallId || Date.now()` produces a non-empty suffix
+      const res = await fire(pi, "tool_call", { toolName: "bash", input: { command: "rm -rf /tmp/x" }, toolCallId: "" }, headlessCtx);
+      expect(confirmCalls).toBe(0);
+      expect(res).toBeUndefined();
+      expect(received).toHaveLength(1);
+      expect(String(received[0].idempotency_key)).toMatch(/^omp-pretool:\d+$/);
+    } finally {
+      srv.stop(true);
+      if (prevUrl === undefined) delete process.env.PRINCIPAL_GATEWAY_URL;
+      else process.env.PRINCIPAL_GATEWAY_URL = prevUrl;
+      if (prevTok === undefined) delete process.env.PRINCIPAL_GATEWAY_TOKEN;
+      else process.env.PRINCIPAL_GATEWAY_TOKEN = prevTok;
+    }
+  });
+
   test("matcher alternation filters by mapped Claude name; non-matching tools dispatch nothing", async () => {
     const s = fixture((ev) => ({ PreToolUse: [{ matcher: "Write", hooks: [{ type: "command", command: ev }] }] }));
     const pi = await bootAndLoad(s);

@@ -1,14 +1,15 @@
-# Oh-My-Pi (`omp` 19.4.1+) Runtime Configuration, `eval` & `omp_rpc`
+# Oh-My-Pi (`omp` 19.4.1+) Runtime Configuration, Roster, `eval` & `omp_rpc`
 
-Reference for `omp`'s runtime configuration layering, prompt assembly, `eval` persistent kernel / loopback bridge, the `omp_rpc` Python SDK and the configured longterm memory configuration. Grounded against the local `submodules/aur-packages/oh-my-pi-git/src/oh-my-pi/` checkout (`19.4.1.r122.gb90846d`).
+Reference for `omp`'s runtime configuration layering, prompt assembly, specialist agent roster, shared skills and slash commands, `eval` persistent kernel / loopback bridge, the `omp_rpc` Python SDK, and long-term memory. Grounded against the local `submodules/aur-packages/oh-my-pi-git/src/oh-my-pi/` checkout (`19.4.1.r122.gb90846d`).
 
-> For the full cross-harness calling contract across Interactive TUI/GUI, Tier A (`bin/claude-shim.py`), Tier B (`bin/ephemeral-{omp,lifeos,agy}`), Tier C (`omp --mode rpc` / `agy acp`), and verified CLI/MCP invariants, see [Execution Tiers](execution-tiers.md).
+> For the full cross-harness calling contract across Interactive TUI/GUI, Tier A (`bin/claude-shim.py`), Tier B (`bin/omp-call` / `bin/agy-call` with `--ephemeral` / `--workflow`), Tier C (`omp --mode rpc` / `agy acp`), and verified CLI/MCP invariants, see [Execution Tiers](execution-tiers.md).
 
 ---
 
 ## 1. Configuration Layering & Prompt Assembly
 
 ### Config Files (`~/.omp/agent/` ⊕ `<repo>/.omp/`)
+
 Project `<repo>/.omp/config.yml` deep-merges over `~/.omp/agent/config.yml` (array rules like `bashInterceptor.patterns` prepend). Key host settings in [`omp/agent/config.yml`](../omp/agent/config.yml):
 
 - **`tools.commands` / `tools.commandDocs: inline`** (`19.1.0+`, replaced `tools.xdev*`): mounts discoverable tools as bash commands (`<tool> --help`, `<tool> <args>`, docs via `help://<tool>/<topic>`).
@@ -52,7 +53,47 @@ flowchart TD
 
 ---
 
-## 2. The `eval` Tool & Loopback Bridge
+## 2. Specialist Roster, Skills, Plugins & Commands
+
+### Specialist Subagents (`omp/agent/agents/`)
+
+| Agent | Model Role | Role & Primary Scope |
+| :--- | :--- | :--- |
+| **`@orchestrator`** | `@orchestrator` | Primary coordinator: epic planning (`propose`), specialist delegation, diff verification (symlinked to `APPEND_SYSTEM.md`) |
+| **`@scout`** | `@smol` | Rapid codebase explorer, read-only symbol mapper, `ast_grep` / dependency survey |
+| **`@debugger`** | `@slow` | Forensic root-cause investigator, 4-phase debugging, DAP (`debug`), crash/log forensics |
+| **`@reviewer`** | `@slow` | Multi-perspective code quality & cross-boundary reviewer (`pr://` / `github`), P0–P3 findings |
+| **`@security-reviewer`** | `@slow` | Security auditor, tainted data-flow tracer, auth invariants, `security_scan` |
+| **`@task`** | `@task` | General-purpose implementation worker: multi-file edits, `lsp` refactors, `ast_edit`, tests |
+| **`@writer`** | `@smol` | Technical docs, OpenAPI schemas, changelogs, memorybank distillation |
+| **`@librarian`** | `@smol` | External API/library researcher and upstream source verifier (`github`, `web_search`) |
+| **`@designer`** | `@designer` | UI/UX specialist: token-first CSS/HTML, accessibility, `browser` verification, `generate_image` |
+| **`@patcher`** | `@smol` | Ultra-fast mechanical patcher for tiny single-file fixes, typos, and narrow `ast_edit` codemods |
+
+### Shared Skills & Plugins (`skills/`, `plugins/`)
+
+Deployed to both `~/.omp/agent/` and `~/.gemini/config/` (with per-harness overrides in `omp/agent/{skills,plugins}/` and `gemini/config/{skills,plugins}/`):
+
+- **Research & analysis skills:** `academic-deep-research` (rigorous multi-cycle literature/deep-dive methodology), `last30days` (last-30-day engagement-ranked community & GitHub synthesis), `arbor` (AST/dependency graph intelligence).
+- **Security & review skills:** `mantis-threat-model`, `mantis-architecture`, `mantis-review`, `mantis-critic`, `mantis-advise` (knowledge-base threat modeling, review, production viability, and architectural remediation), `review-work` (P0–P3 diff audit), `systematic-debugging` (4-phase forensic debugging).
+- **Platform, packaging & authoring skills:** `sandbox-ctl` (`SANDBOX_CAPS` self-check & container rules), `archlinux-pkgbuild`, `lilac`, `openadapt` (headless browser inspection), `system-prompts`, `german`.
+- **Plugins (`plugins/`):** `android-cli-plugin`, `diagram-design-plugin`, `modern-web-guidance-plugin`.
+
+### Slash Commands (`omp/agent/commands/` & Built-ins)
+
+| Command | Target / Source | Purpose |
+| :--- | :--- | :--- |
+| `/debug` | `omp/agent/commands/debug.md` | 4-phase systematic root-cause debugging with `@debugger` |
+| `/patch` | `omp/agent/commands/patch.md` | Rapid mechanical single-file fixes with `@patcher` |
+| `/scout` | `omp/agent/commands/scout.md` | Rapid codebase discovery and symbol mapping with `@scout` |
+| `/security-review` | `omp/agent/commands/security-review.md` | Security audit and vulnerability scan with `@security-reviewer` |
+| `/source-review` | `omp/agent/commands/source-review.md` | Multi-perspective code review with `@reviewer` |
+| `/writer` | `omp/agent/commands/writer.md` | Technical documentation, API specs, or memorybank updates with `@writer` |
+| `/plan`, `/learn`, `/bridge-stats on\|off` | `omp` built-ins & `OmpHooksBridge.ts` | Planning mode, skill capture, and transcript stats row visibility toggle |
+
+---
+
+## 3. The `eval` Tool & Loopback Bridge
 
 `omp`'s `eval` tool runs persistent, session-scoped **Python** and **JavaScript (Bun)** kernels (`python.kernelMode: session`, `eval.autoBackground.enabled: true`, default 30 s cell deadline) wired back into `omp`'s native tools via a **loopback IPC bridge**:
 
@@ -62,7 +103,7 @@ flowchart TD
 
 ---
 
-## 3. `omp_rpc` Python SDK
+## 4. `omp_rpc` Python SDK
 
 Installed system-wide by `oh-my-pi-git` (and mirrored offline to `/usr/share/oh-my-pi/python/omp-rpc` for plugin venvs). Drives headless `omp --mode rpc` over JSONL stdio:
 
@@ -78,41 +119,28 @@ async with RpcClient(cwd="/path/to/repo") as client:
 - **Breaking in `19.1.0`:** RPC hosts must handle the `ask` tool as one complete HTML-form `form` request and return submitted data or cancellation (field-by-field prompts were removed).
 - Full upstream protocol spec is installed at `/usr/share/doc/oh-my-pi/rpc.md`.
 
-## 4. Active Long-Term Memory: Mnemopi
+---
+
+## 5. Active Long-Term Memory: Mnemopi
 
 Primary long-term memory is `omp`'s built-in **Mnemopi** store (`memory.backend: mnemopi` in [`omp/agent/config.yml`](../omp/agent/config.yml)):
 
 - **Scoping:** `per-project-tagged` (project-local writes + global recall visibility).
-- **Automatic hooks:** `autoRetain: true`, `autoRecall: true` in [`omp/agent/config.yml`](../omp/agent/config.yml) for normal `omp` coding sessions (`omp >=19.4.1` adds a 10 s keyword-recall fallback if `local-embedding` is busy; `omp/agent/config.yml` sets `advisor.enabled: false`). **Disabled on LifeOS** via [`omp/agent/lifeos-config.yml`](../omp/agent/lifeos-config.yml) (deployed to `~/.omp/agent/lifeos-config.yml` alongside `WATCHDOG.{yml,md}` and loaded by `bin/lifeos` via `--config` from any caller CWD, enabling `advisor.enabled: true` + `skills.customDirectories: ["~/.omp/skills"]`; additionally forced `memory.backend: off` in `bin/ephemeral-lifeos`, since LifeOS owns its own `USER/MEMORY` + Harvest/Pulse pipeline).
+- **Automatic hooks:** `autoRetain: true`, `autoRecall: true` in [`omp/agent/config.yml`](../omp/agent/config.yml) for normal `omp` coding sessions (`omp >=19.4.1` adds a 10 s keyword-recall fallback if `local-embedding` is busy; `omp/agent/config.yml` sets `advisor.enabled: false`). **Disabled on LifeOS** via [`omp/agent/lifeos-config.yml`](../omp/agent/lifeos-config.yml) (deployed alongside `WATCHDOG.{yml,md}` and loaded by `bin/lifeos` / `omp-call --local --lifeos` from any caller CWD, enabling `advisor.enabled: true` + `skills.customDirectories: ["~/.omp/skills"]`; additionally forced `memory.backend: off` by `omp-call --local --lifeos --ephemeral`, since LifeOS owns its own `USER/MEMORY` + Harvest/Pulse pipeline).
 - **Graph & linking:** `polyphonicRecall: true`, `proactiveLinking: true`.
 - **Embeddings:** Local `qwen3-embedding` via `http://127.0.0.1:21080/v1` (no local ONNX daemon spawned), with `embeddingQueryPrefix` configured for Qwen3-Embedding's asymmetric instruct format.
 - **Extraction/consolidation LLM:** `llmMode: smol` (uses configured `smol` role).
 
-
-### Retired Fallback: Hindsight (`:28888`, `bin/membank-ctl`)
-
-> **Status (since 2026-11-17): Retired fallback.** The Hindsight service (`:28888`, worker `:28889`) is kept provisioned and inactive in case Mnemopi needs a fallback.
-
-If re-enabled (`memory.backend: hindsight`), manage memory banks and mental models declaratively from `omp/agent/memorybanks/` using [`bin/membank-ctl`](../bin/membank-ctl):
-```bash
-# Idempotently sync bank configs and mental models
-./bin/membank-ctl update http://localhost:28888 ./omp/agent/memorybanks --yes
-
-# Sync and prune obsolete server-side mental models
-./bin/membank-ctl update http://localhost:28888 ./omp/agent/memorybanks --yes --prune
-
-# Export live bank state to YAML
-./bin/membank-ctl export http://localhost:28888 oh-my-pi --yaml --out oh-my-pi.yaml
-```
-*(In `omp 19.1.1+`, Hindsight `/tan` forks retain only turns added by the fork, not the inherited parent transcript.)*
+> **Historical note — Retired Hindsight fallback (`:28888`):** Hindsight (`:28888`, worker `:28889`, `omp/agent/memorybanks/`, managed via [`bin/membank-ctl`](../bin/membank-ctl)) was retired on 2026-11-17 in favor of Mnemopi and remains inactive.
 
 ---
 
-## 5. Linux `seccomp` File-Change Tracking & Sandbox Requirements
+## 6. Linux `seccomp` File-Change Tracking & Sandbox Requirements
 
 Since `omp` `19.4.1.r122` (`crates/shell/src/sys/spawn/unix/seccomp.rs`), `bash` and `eval` `sh()` track files modified by arbitrary external programs (`sed -i`, `rustfmt`, `cargo fix`, etc.) via a Linux `SECCOMP_RET_USER_NOTIF` listener, rendering each modified file as its own Edit/Write card and preselecting it in `/commit` / `commit.draft()`.
 
 ### Requirements
+
 - **Kernel ≥ 5.8:** Required for `SECCOMP_RET_USER_NOTIF`, `SECCOMP_USER_NOTIF_FLAG_CONTINUE`, and listener hangup on process-tree exit.
 - **Unblocked syscalls:** `prctl(PR_SET_NO_NEW_PRIVS, 1)`, `seccomp(SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_NEW_LISTENER, ...)`, `ioctl` (`SECCOMP_IOCTL_NOTIF_RECV`/`SEND`), and `process_vm_readv(2)` (used by `omp` to read path pointers from child memory).
 - **No nested `USER_NOTIF` listener:** Regular BPF seccomp filters (such as `LockPersonality=yes` or `RestrictRealtime=yes`) stack cleanly, but Linux allows only one `SECCOMP_RET_USER_NOTIF` listener per process tree (nested installs fail with `EBUSY`).
@@ -120,6 +148,7 @@ Since `omp` `19.4.1.r122` (`crates/shell/src/sys/spawn/unix/seccomp.rs`), `bash`
 - **Yama `ptrace_scope <= 1`:** Standard `ptrace_scope=1` permits `process_vm_readv` on direct descendants without `CAP_SYS_PTRACE`.
 
 ### Current `sandbox-ctl` Compatibility & Hardening Guardrails
+
 Both `sandbox-ctl` engines (`systemd` and `bwrap`) **satisfy all requirements out of the box** (`NoNewPrivileges=yes`, `RestrictSUIDSGID=no`, no `SystemCallFilter=`, matching `--proc /proc`, no `ProtectProc=noaccess`/`ProcSubset=pid`).
 
 Avoid introducing the following if tightening `sandbox-ctl` or host sysctls (any of these silently disables kernel tracking and falls back to `PI_TOUCH_SOCK`, which tracks only Python/Node/Bun):
@@ -133,18 +162,22 @@ Avoid introducing the following if tightening `sandbox-ctl` or host sysctls (any
 
 ---
 
-## 6. Agent Mesh (`daemon.sock`) Throughput, Injection & Sender Attribution
+## 7. Agent Mesh (`daemon.sock`) Throughput, Injection & Sender Attribution
 
 Verified live on `omp 19.4.3` (`~/.omp/run/daemon/daemon.sock` v3 `agents/room`) between `antigravity-gui` (`peers-mcp`) and a live `lifeos` terminal backed by local Strata (`qwen3.8-flash-next`, `concurrency=1`):
 
 ### Measured Throughput & Latency (Fixed `OK <ID>` Replies)
+
 - **Sync (3 sequential `wait_reply=true` calls):** `4.3 s`, `4.5 s`, `8.8 s` → **~5.9 s/msg** (**0.17 msg/s**, 17.6 s total active time).
 - **Async (3-message `wait_reply=false` burst):**
+
   - **Dispatch (all 3):** `< 1.0 s` total (`outcome: "injected"`).
   - **Replies arrived (`read_inbox`):** all 3 returned within **146 ms** of each other (`+72 ms`, `+74 ms` inter-message spacing), **~18.5 s** end-to-end (**~6.2 s/msg**, **0.16 msg/s**).
+
 - **Takeaway:** `daemon.sock` transport overhead is **~70 ms/msg**; virtually 100% of latency is local Strata generation. Async calls return immediately and inject queued messages into the peer's active turn so bursts can be answered in one batched turn.
 
 ### Sender Attribution & Anti-Spoofing on Batched Injections
+
 Even when multiple peers send messages while an agent is busy and all are injected together, the receiving agent can reliably identify who sent each message (verified in `omp` source: `mesh-link.ts`, `irc-bridge.ts`, `irc-incoming.md`):
 
 - **Daemon-stamped PID:** `daemon.sock` stamps `fromPid` from the actual Unix socket connection; `mesh-link.ts` formats each sender as `<fromPid>` or `<fromPid>/<senderId>` (e.g. `2886230/antigravity-bridge`).

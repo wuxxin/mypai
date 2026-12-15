@@ -250,15 +250,57 @@ def _validate_lifeos_mount(env: dict[str, str]) -> tuple[Path, Path]:
     return lifeos_cfg_dir, lifeos_omp_config
 
 
+_OMP_VALUE_FLAGS = frozenset(
+    {
+        "-m",
+        "--model",
+        "-t",
+        "--thinking",
+        "--provider",
+        "--api-key",
+        "--tools",
+        "--system-prompt",
+        "--append-system-prompt",
+        "--config",
+        "--cwd",
+        "--session",
+        "--session-dir",
+        "--session-id",
+        "--agent-name",
+        "--mode",
+        "--only-mcp",
+        "--mcp",
+        "-e",
+        "--extension",
+        "--skill",
+        "--max-turns",
+        "--timeout",
+        "-o",
+        "--output",
+    }
+)
+
+
 def _resolve_workflow_prompt(opts: OmpCallOptions) -> tuple[str, list[str]]:
     """Extract workflow prompt from positional args or stdin, preserving flag args."""
     flags: list[str] = list(opts.extra_omp_args)
     positionals: list[str] = []
-    for item in opts.passthrough:
+    i = 0
+    n = len(opts.passthrough)
+    while i < n:
+        item = opts.passthrough[i]
+        if item == "--":
+            positionals.extend(opts.passthrough[i + 1 :])
+            break
+        if item in _OMP_VALUE_FLAGS and i + 1 < n:
+            flags.extend([item, opts.passthrough[i + 1]])
+            i += 2
+            continue
         if item.startswith("-"):
             flags.append(item)
         else:
             positionals.append(item)
+        i += 1
 
     if positionals:
         return " ".join(positionals), flags
@@ -386,8 +428,15 @@ def main(argv: list[str] | None = None) -> int:
 
             if opts.workflow:
                 workflow_prompt, extra_flags = _resolve_workflow_prompt(opts)
-                cmd.extend(["-p", "--mode=json", *extra_flags, workflow_prompt])
-                proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+                cmd.extend(["-p", "--mode=json", *extra_flags])
+                proc = subprocess.run(
+                    cmd,
+                    input=workflow_prompt,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
                 if opts.trace_file:
                     trace_path = Path(opts.trace_file).expanduser()
                     trace_path.parent.mkdir(parents=True, exist_ok=True)
