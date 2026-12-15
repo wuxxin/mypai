@@ -1,0 +1,34 @@
+description: "Scheduled 22:00 StateLog EveningReview prompt via proactive Principal Gateway conversation seed (0 LLM until reply)"
+schedule: "0 22 * * *"
+catchup_window: "3h"
+overlap_policy: "latest"
+queue: local
+worker_selector:
+  lane: local
+  lifeos: "true"
+
+env:
+  - LIFEOS_DIR: "${HOME}/.claude/LIFEOS"
+  - LIFEOS_CWD: "${HOME}/agent-private/lifeos"
+  - LIFEOS_CONFIG_DIR: "${HOME}/agent-private/lifeos"
+  - LIFEOS_NOTIFICATION_CHANNEL: headless
+
+steps:
+  - name: seed_evening_review
+    description: "Open interactive StateLog EveningReview conversation via Principal Gateway (:22085)"
+    run: |
+      set -euo pipefail
+      jq -n \
+        --arg run_id "${DAG_RUN_ID}" \
+        '{
+          source: "dagu:evening-review",
+          topic: "Evening Review (StateLog)",
+          message: "🌙 **Evening Review (22:00)** — Reply to start your StateLog EveningReview (3-block mood check-in & daily summary).",
+          markdown: true,
+          ttl_seconds: 14400,
+          idempotency_key: "dagu:evening-review:\($run_id)",
+          context_ref: {dag: "evening-review", run_id: $run_id, intent: "StateLog/EveningReview"}
+        }' \
+        | http --check-status --body --timeout=15 POST \
+            "${consts.PRINCIPAL_GATEWAY}/v1/conversations/start" \
+            "Authorization:Bearer ${PRINCIPAL_GATEWAY_TOKEN}"

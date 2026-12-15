@@ -100,7 +100,7 @@ Agents (or the principal on Signal) request host service restarts and manifest u
 
 Dagu separates local/LifeOS execution from cloud execution via `worker_selector` labels routed over the `127.0.0.1:50055` gRPC coordinator (`peer.insecure: true`):
 
-- **LifeOS & local DAGs (`mypai-dagu-local`, `queue: local`):** `lifeos-*` and `daily-digest` declare `worker_selector: { lane: local, lifeos: "true" }` (plus explicit per-DAG `env:` for `LIFEOS_*` on the five `lifeos-*` DAGs). On-demand `multimodal-ingest` declares `queue: local` and `worker_selector: { lane: local }`. All of these execute on `mypai-dagu-local` (`max-active-runs=1`), serialized against single-slot Strata (`:20080`).
+- **LifeOS & local DAGs (`mypai-dagu-local`, `queue: local`):** `lifeos-*`, `daily-digest`, `evening-review`, `weekly-review`, and `monthly-review` declare `worker_selector: { lane: local, lifeos: "true" }` (plus explicit per-DAG `env:` for `LIFEOS_*`). On-demand `multimodal-ingest` declares `queue: local` and `worker_selector: { lane: local }`. All of these execute on `mypai-dagu-local` (`max-active-runs=1`), serialized against single-slot Strata (`:20080`). Daily/nightly/weekly/monthly DAGs set `catchup_window` + `overlap_policy: latest` so missed slots during S3 suspend replay once cleanly after wakeup.
 - **Per-step local/cloud split in [`workflows/dagu/dags/hybrid-coding.yaml`](../workflows/dagu/dags/hybrid-coding.yaml):** The parent DAG runs on `queue: cloud` and delegates local steps to inline sub-DAGs via `action: dag.run`:
 
   1. `scout_spec` → sub-DAG `scout_spec_local` (`worker_selector: { lane: local }`, runs `omp-call --local --workflow` on `mypai-dagu-local`).
@@ -113,14 +113,17 @@ Dagu separates local/LifeOS execution from cloud execution via `worker_selector`
 
 ### Scheduled & On-Demand DAG Roster (`workflows/dagu/dags/`)
 
-| DAG | Schedule / Queue | Worker / Entrypoint |
+| DAG | Schedule / Catchup / Queue | Worker / Entrypoint |
 | :--- | :--- | :--- |
 | [`lifeos-vigil-tick`](../workflows/dagu/dags/lifeos-vigil-tick.yaml) | `*/5 * * * *` · `local` | `mypai-dagu-local`: `bun "$LIFEOS_DIR/VIGIL/Tick.ts"` |
 | [`lifeos-cost-aggregation`](../workflows/dagu/dags/lifeos-cost-aggregation.yaml) | `*/15 * * * *` · `local` | `mypai-dagu-local`: `bun run "$LIFEOS_DIR/PULSE/Performance/cost-aggregator.ts"` |
-| [`lifeos-memory-consolidation`](../workflows/dagu/dags/lifeos-memory-consolidation.yaml) | `0 3 * * *` · `local` | `mypai-dagu-local`: `SessionHarvester.ts --recent 20` → `LearningPatternSynthesis.ts --week` |
-| [`lifeos-state-log-pruning`](../workflows/dagu/dags/lifeos-state-log-pruning.yaml) | `30 3 * * *` · `local` | `mypai-dagu-local`: [`bin/lifeos-state-prune`](../bin/lifeos-state-prune) `--json` |
-| [`lifeos-proposal-gc`](../workflows/dagu/dags/lifeos-proposal-gc.yaml) | `45 3 * * *` · `local` | `mypai-dagu-local`: `bun run "$LIFEOS_DIR/TOOLS/ProposalGC.ts" --auto` |
-| [`daily-digest`](../workflows/dagu/dags/daily-digest.yaml) | `0 8 * * *` · `local` | `mypai-dagu-local`: `omp-call --local --lifeos --workflow` → gateway proactive conversation seed |
+| [`lifeos-memory-consolidation`](../workflows/dagu/dags/lifeos-memory-consolidation.yaml) | `0 3 * * *` (`3h`, `latest`) · `local` | `mypai-dagu-local`: `SessionHarvester.ts --recent 20` → `LearningPatternSynthesis.ts --week` |
+| [`lifeos-state-log-pruning`](../workflows/dagu/dags/lifeos-state-log-pruning.yaml) | `30 3 * * *` (`3h`, `latest`) · `local` | `mypai-dagu-local`: [`bin/lifeos-state-prune`](../bin/lifeos-state-prune) `--json` |
+| [`lifeos-proposal-gc`](../workflows/dagu/dags/lifeos-proposal-gc.yaml) | `45 3 * * *` (`3h`, `latest`) · `local` | `mypai-dagu-local`: `bun run "$LIFEOS_DIR/TOOLS/ProposalGC.ts" --auto` |
+| [`daily-digest`](../workflows/dagu/dags/daily-digest.yaml) | `45 9 * * *` (`12h`, `latest`) · `local` | `mypai-dagu-local`: `omp-call --local --lifeos --workflow` → gateway conversation seed + `StateLog/MorningReview` prompt |
+| [`evening-review`](../workflows/dagu/dags/evening-review.yaml) | `0 22 * * *` (`3h`, `latest`) · `local` | `mypai-dagu-local`: 0-LLM gateway conversation seed opening interactive `StateLog/EveningReview` |
+| [`weekly-review`](../workflows/dagu/dags/weekly-review.yaml) | `0 19 * * 0` (`6h`, `latest`) · `local` | `mypai-dagu-local`: `Review.ts weekly` + `Review.ts list` → gateway conversation seed |
+| [`monthly-review`](../workflows/dagu/dags/monthly-review.yaml) | `30 19 1 * *` (`12h`, `latest`) · `local` | `mypai-dagu-local`: `Review.ts monthly` (scorecard & fire-drill) → gateway conversation seed |
 | [`multimodal-ingest`](../workflows/dagu/dags/multimodal-ingest.yaml) | On-demand · `local` | `mypai-dagu-local`: Whisper `:20090` → Strata (`omp-call --local --workflow`) → optional Kokoro TTS + `workflow-notify` |
 | [`hybrid-coding`](../workflows/dagu/dags/hybrid-coding.yaml) | On-demand · `cloud` | Parent on `mypai-dagu` (`agy-call --workflow`) + local sub-DAGs on `mypai-dagu-local` (`omp-call --local --workflow`) |
 

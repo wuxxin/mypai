@@ -1,5 +1,7 @@
 description: "Nightly LifeOS proposal garbage collection (migrated from Pulse)"
 schedule: "45 3 * * *"
+catchup_window: "3h"
+overlap_policy: "latest"
 queue: local
 worker_selector:
   lane: local

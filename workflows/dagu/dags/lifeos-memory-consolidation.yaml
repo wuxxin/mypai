@@ -1,5 +1,7 @@
 description: "Nightly LifeOS memory consolidation (SessionHarvester + LearningPatternSynthesis)"
 schedule: "0 3 * * *"
+catchup_window: "3h"
+overlap_policy: "latest"
 queue: local
 worker_selector:
   lane: local

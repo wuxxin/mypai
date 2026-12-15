@@ -1,0 +1,46 @@
+description: "Scheduled 1st-of-month 19:30 LifeOS Monthly Review (Review.ts monthly scorecard & fire-drill seed)"
+schedule: "30 19 1 * *"
+catchup_window: "12h"
+overlap_policy: "latest"
+queue: local
+worker_selector:
+  lane: local
+  lifeos: "true"
+
+env:
+  - LIFEOS_DIR: "${HOME}/.claude/LIFEOS"
+  - LIFEOS_CWD: "${HOME}/agent-private/lifeos"
+  - LIFEOS_CONFIG_DIR: "${HOME}/agent-private/lifeos"
+  - LIFEOS_NOTIFICATION_CHANNEL: headless
+
+steps:
+  - name: run_monthly_review
+    description: "Run LifeOS Review.ts monthly (scorecard, labels, fire-drill)"
+    timeout_sec: 300
+    run: |
+      set -euo pipefail
+      RAW=$(bun run "${LIFEOS_DIR:-$HOME/.claude/LIFEOS}/REVIEW/Review.ts" monthly)
+      printf '🗓️ **Monthly LifeOS Review**\n\n```json\n%s\n```\n\nReply to walk through the monthly scorecard and next month priorities.\n' "${RAW}"
+    output: MONTHLY_REPORT
+
+  - name: seed_conversation
+    depends:
+      - run_monthly_review
+    description: "Post proactive Monthly Review summary to Principal Gateway (:22085)"
+    run: |
+      set -euo pipefail
+      jq -n \
+        --arg run_id "${DAG_RUN_ID}" \
+        --arg msg "${MONTHLY_REPORT}" \
+        '{
+          source: "dagu:monthly-review",
+          topic: "Monthly LifeOS Review",
+          message: $msg,
+          markdown: true,
+          ttl_seconds: 172800,
+          idempotency_key: "dagu:monthly-review:\($run_id)",
+          context_ref: {dag: "monthly-review", run_id: $run_id}
+        }' \
+        | http --check-status --body --timeout=15 POST \
+            "${consts.PRINCIPAL_GATEWAY}/v1/conversations/start" \
+            "Authorization:Bearer ${PRINCIPAL_GATEWAY_TOKEN}"

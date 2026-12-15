@@ -1,17 +1,25 @@
-description: "Scheduled LifeOS daily digest via omp-call --local --lifeos --workflow + proactive Principal Gateway conversation seed"
-schedule: "0 8 * * *"
+description: "Scheduled LifeOS daily digest & MorningReview seed via omp-call --local --lifeos --workflow + Principal Gateway"
+schedule: "45 9 * * *"
+catchup_window: "12h"
+overlap_policy: "latest"
 queue: local
 worker_selector:
   lane: local
   lifeos: "true"
+
+env:
+  - LIFEOS_DIR: "${HOME}/.claude/LIFEOS"
+  - LIFEOS_CWD: "${HOME}/agent-private/lifeos"
+  - LIFEOS_CONFIG_DIR: "${HOME}/agent-private/lifeos"
+  - LIFEOS_NOTIFICATION_CHANNEL: headless
 
 steps:
   - name: synthesize_digest
     description: "Run silent ephemeral LifeOS synthesis on local Strata (queue: local)"
     run: |
       set -euo pipefail
-      omp-call --local --lifeos --workflow --fallback "Daily digest ready." \
-        "Synthesize a concise morning digest from USER/ and recent MEMORY/ (priorities, open threads, reminders). Keep it under 1200 characters and end with one clear question or next step."
+      omp-call --local --lifeos --workflow --fallback "Daily digest ready. Reply to start your StateLog Morning Review." \
+        "Synthesize a concise morning digest from USER/ and recent MEMORY/ (priorities, open threads, reminders). Keep it under 1100 characters and end by inviting the principal to reply to start the StateLog MorningReview (morgen-review: sleep recovery, energy, affirmation check)."
     output: DIGEST
 
   - name: seed_conversation
@@ -25,12 +33,12 @@ steps:
         --arg digest "${DIGEST}" \
         '{
           source: "dagu:daily-digest",
-          topic: "Daily LifeOS Digest",
+          topic: "Daily LifeOS Digest & Morning Review",
           message: $digest,
           markdown: true,
-          ttl_seconds: 86400,
+          ttl_seconds: 43200,
           idempotency_key: "dagu:daily-digest:\($run_id)",
-          context_ref: {dag: "daily-digest", run_id: $run_id}
+          context_ref: {dag: "daily-digest", run_id: $run_id, intent: "StateLog/MorningReview"}
         }' \
         | http --check-status --body --timeout=15 POST \
             "${consts.PRINCIPAL_GATEWAY}/v1/conversations/start" \

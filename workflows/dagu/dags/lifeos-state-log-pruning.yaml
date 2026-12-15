@@ -1,5 +1,7 @@
 description: "Nightly atomic pruning of LifeOS STATE/workflows and OBSERVABILITY/*.jsonl logs"
 schedule: "30 3 * * *"
+catchup_window: "3h"
+overlap_policy: "latest"
 queue: local
 worker_selector:
   lane: local

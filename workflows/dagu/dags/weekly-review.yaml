@@ -1,0 +1,47 @@
+description: "Scheduled Sunday 19:00 LifeOS Weekly Review (Review.ts weekly + open recommendations seed)"
+schedule: "0 19 * * 0"
+catchup_window: "6h"
+overlap_policy: "latest"
+queue: local
+worker_selector:
+  lane: local
+  lifeos: "true"
+
+env:
+  - LIFEOS_DIR: "${HOME}/.claude/LIFEOS"
+  - LIFEOS_CWD: "${HOME}/agent-private/lifeos"
+  - LIFEOS_CONFIG_DIR: "${HOME}/agent-private/lifeos"
+  - LIFEOS_NOTIFICATION_CHANNEL: headless
+
+steps:
+  - name: run_weekly_review
+    description: "Run LifeOS Review.ts weekly and list open recommendations"
+    timeout_sec: 300
+    run: |
+      set -euo pipefail
+      SUMMARY=$(bun run "${LIFEOS_DIR:-$HOME/.claude/LIFEOS}/REVIEW/Review.ts" weekly)
+      OPEN=$(bun run "${LIFEOS_DIR:-$HOME/.claude/LIFEOS}/REVIEW/Review.ts" list || true)
+      printf '📊 **Weekly LifeOS Review**\n\n%s\n\n**Open recommendations:**\n%s\n\nReply to inspect or decide on any recommendation (`Review.ts decide`).\n' "${SUMMARY}" "${OPEN:-None}"
+    output: WEEKLY_REPORT
+
+  - name: seed_conversation
+    depends:
+      - run_weekly_review
+    description: "Post proactive Weekly Review summary to Principal Gateway (:22085)"
+    run: |
+      set -euo pipefail
+      jq -n \
+        --arg run_id "${DAG_RUN_ID}" \
+        --arg msg "${WEEKLY_REPORT}" \
+        '{
+          source: "dagu:weekly-review",
+          topic: "Weekly LifeOS Review",
+          message: $msg,
+          markdown: true,
+          ttl_seconds: 86400,
+          idempotency_key: "dagu:weekly-review:\($run_id)",
+          context_ref: {dag: "weekly-review", run_id: $run_id}
+        }' \
+        | http --check-status --body --timeout=15 POST \
+            "${consts.PRINCIPAL_GATEWAY}/v1/conversations/start" \
+            "Authorization:Bearer ${PRINCIPAL_GATEWAY_TOKEN}"
