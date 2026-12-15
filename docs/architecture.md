@@ -11,74 +11,83 @@ flowchart TD
     subgraph Principal["Principal Surfaces"]
         Phone["Signal phone<br/>text · voice · image · polls · reactions"]
         Desk["GNOME desktop<br/>dialogs · notifications"]
-        Term["Terminal<br/>omp · lifeos"]
-        GUI["Antigravity GUI / agy"]
         WebUI["Web UIs<br/>Control Plane :22085/ui · Dagu :22080 · Pulse :31337"]
     end
 
-    subgraph Host["Host (outside sandbox)"]
-        KPXC["KeePassXC + sandbox-ctl secrets<br/>RAM-only env files"]
-        DB["mypai-desktop-bridge<br/>presence · dialogs · unit inspector"]
-        SP["mypai-dbus-secrets-proxy<br/>Secret.* only"]
-        Sig["signal-cli :20888 · REST :20889"]
-        Sync["Syncthing ~/device/inbox"]
-        Inf["Local inference<br/>router :21080 → Strata :20080 · embed :20082<br/>STT :20090 · TTS :20095 · image :20100"]
-        PG[("PostgreSQL :5432<br/>pgvector · pgroonga")]
+    subgraph Host["Host (unsandboxed)"]
+        KPXC["KeePassXC + sandbox-ctl<br/>RAM-only %t/sandbox-ctl/*.env"]
+        DB["mypai-desktop-bridge (mypai-io.slice)<br/>presence · dialogs · /system ops · inspector"]
+        SP["mypai-dbus-secrets-proxy (mypai-core.slice)<br/>org.freedesktop.Secret.* only"]
+        Inf["Local Inference (host helpers)<br/>local-inference.yml (Phase 7 sandbox-ctl v2, local-inference.slice)<br/>local-router :21080 → Strata :20080 (+ S3 hook) · embed :20082<br/>rerank · STT :20090 · TTS :20095 · image :20100"]
+        PG[("PostgreSQL 18 :5432<br/>pgvector · pgroonga")]
     end
 
-    subgraph SB["mypai sandbox (sandbox-ctl, mypai.yml)"]
-        GW["mypai-principal-gateway :22085<br/>7-level router · approvals · routing · sessions"]
-        Chat["principal-chat<br/>omp --mode rpc, on demand"]
-        Dagu["mypai-dagu :22080<br/>coordinator :50055 · cloud lane (no lifeos mount)"]
-        DaguLocal["mypai-dagu-local<br/>worker lane=local,lifeos=true (conc=1)"]
-        Pulse["LifeOS Pulse :31337<br/>hooks · observability"]
+    subgraph SigSB["signal sandbox (signal.yml · mypai-io.slice · xdg_runtime/dbus: false · extra: [])"]
+        Sig["mypai-signal-cli :20888 · signal-rest-api :20889"]
+    end
+
+    subgraph SyncSB["syncthing sandbox (syncthing.yml · mypai-io.slice · xdg_runtime/dbus: false)"]
+        Sync["syncthing :8384<br/>~/device · ~/agent-shared · ~/public"]
+    end
+
+    subgraph SB["mypai sandbox (mypai.yml · ~/.local/sandbox/mypai)"]
+        subgraph LifeOSBox["LifeOS-Mounted (private: [lifeos])"]
+            GW["mypai-gateway :22085 (mypai-io.slice)<br/>7-level router · approvals · sessions · + ~/device"]
+            Chat["principal-chat<br/>omp --mode rpc (on demand)"]
+            Pulse["mypai-pulse :31337 (mypai-core.slice)<br/>hooks · observability"]
+            DaguLocal["mypai-dagu-local (mypai-workflows.slice)<br/>worker lane=local,lifeos=true (conc=1)"]
+            LocCLI["profiles.local-lifeos<br/>lifeos · omp-call --local --lifeos"]
+        end
+
+        subgraph SharedBox["Shared-Only (NO lifeos mount)"]
+            Dagu["mypai-dagu :22080 / :50055 (mypai-workflows.slice)<br/>coordinator · cloud lane · LIFEOS_* nulled"]
+            CloudCLI["profiles.antigravity-gui & plain omp / agy<br/>antigravity (wayland/x11/dbus) · omp-call"]
+            HeadAgy["profiles.headless-agy<br/>agy-call --ephemeral / --workflow"]
+        end
+
         Mesh["omp daemon.sock<br/>agents room v3"]
         MCP["MCP spine<br/>local-tools · peers · principal · workflow"]
-        Tiers["Workers<br/>claude-shim · omp-call · agy-call"]
     end
 
-    subgraph FS["Filesystem boundary (kernel mounts)"]
-        Shared["~/agent-shared<br/>code · inbox/signal"]
-        Priv["~/agent-private/lifeos<br/>USER · MEMORY (local-lifeos · gateway · pulse · dagu-local only)"]
+    subgraph FS["Host Filesystem Mounts (kernel-enforced)"]
+        Shared["~/agent-shared · /data/download · ~/public"]
+        Priv["~/agent-private/lifeos<br/>USER · MEMORY"]
     end
 
     Phone <--> Sig <--> GW
     Phone <--> Sync --> GW
     Desk <--> DB <--> GW
-    Term & GUI --> MCP
-    Term --> Mesh
     WebUI --> GW & Dagu & Pulse
 
     GW <--> PG
     GW -- "Whisper / embeddings" --> Inf
     GW -- "spawn, steer" --> Chat
-    Chat <--> Mesh
-    Chat --> MCP
+    Chat & LocCLI & CloudCLI --> MCP
+    Chat & LocCLI & CloudCLI <--> Mesh
     GW <--> Dagu
     Dagu -- "gRPC :50055" --> DaguLocal
-    Dagu & DaguLocal --> Tiers
-    Tiers -- "local-tools only" --> Inf
+    Dagu --> HeadAgy
+    DaguLocal --> LocCLI
+    HeadAgy -- "local-tools only" --> Inf
     MCP -- "local-tools" --> Inf
     MCP -- "principal" --> GW
     MCP -- "workflow" --> Dagu
     MCP -- "peers" --> Mesh
-    Pulse -.-> Priv
-    Chat -- "local only" --> Priv
-    GW -. "private: [lifeos]" .-> Priv
-    DaguLocal -. "private: [lifeos]" .-> Priv
-    Term & GUI & Tiers --> Shared
-    GW -- "stage attachments" --> Shared
 
-    KPXC -. "secrets" .-> SB
-    SP -. "dbus-secrets.sock (no dagu-local)" .-> Dagu
-    DB -. "desktop-bridge.sock" .-> GW
+    Priv -. "private: [lifeos]" .-> LifeOSBox
+    Shared --> SB
+    Shared --> SyncSB
+
+    KPXC -. "RAM-only env" .-> SB & SigSB
+    SP -. "dbus-secrets.sock" .-> Dagu & HeadAgy
+    DB -. "desktop-bridge.sock + 0600 callback.token" .-> GW
 ```
 
 ## 2. Design Pillars
 
 1. **Lean RAM budget (~170–220 MiB for the whole control plane).** Strata holds the `qwen3.8-flash-next` MoE in RAM and page cache. New daemons must be slim: no Docker, no JVM, no duplicate databases. Gateway chat sessions are on demand (`0 MiB` when idle).
 2. **Strict single-slot local inference.** `local-router` (`:21080`) fronts Strata (`concurrency=1`), so cloud work is separated in Dagu (`cloud` queue) and VRAM co-running follows [Host Topology](host-topology.md#4-vram-ram-co-running-allocation-map).
-3. **One unified sandbox (`mypai`).** `omp`, `lifeos`, `agy`, `antigravity`, `omp-call`, and `agy-call` share one `sandbox-ctl` sandbox with positive capabilities and in-memory secrets ([Sandbox Manifests](sandbox-manifests.md)); `private: [lifeos]` is removed from `general.mounts` and mounted explicitly only on `profiles.local-lifeos`, `mypai-gateway`, `mypai-pulse`, and `mypai-dagu-local`.
+3. **Three dedicated sandboxes + host helpers (`sandbox-ctl` v2).** Interactive harnesses and core services (`omp`, `lifeos`, `agy`, `antigravity`, `omp-call`, `agy-call`, `mypai-gateway`, `mypai-pulse`, `mypai-dagu`, `mypai-dagu-local`) run in the `mypai` sandbox (`mypai.yml`), where `private: [lifeos]` is excluded from `general.mounts` and mounted explicitly only on `profiles.local-lifeos`, `mypai-gateway`, `mypai-pulse`, and `mypai-dagu-local`. Signal (`signal.yml`) and Syncthing (`syncthing.yml`) run in their own hardened minimal sandboxes (`xdg_runtime: false`, `dbus: false`, `protect_proc: invisible`). Desktop/keyring bridges (`mypai-desktop-bridge`, `mypai-dbus-secrets-proxy`) and GPU local inference (planned Phase 7 `local-inference.yml` `sandbox-ctl` v2 host helpers in `local-inference.slice` / `local-inference.target`) stay on the host ([Sandbox Manifests](sandbox-manifests.md)).
 4. **Deterministic gateway first.** Reactions, swipe-replies, slash commands, polls, and attachments never wake an LLM; only plain chat does ([Principal Gateway](principal-gateway.md)).
 5. **Four-server MCP spine, no recursion.** Workers get only `local-tools` ([MCP Servers](mcp-servers.md), [Execution Tiers](execution-tiers.md)).
 6. **Dagu owns time and splits local vs. cloud.** All cron and multi-step workflows run in Dagu (`mypai-dagu` coordinator/cloud engine without a `lifeos` mount + `mypai-dagu-local` worker with `private: [lifeos]` and no keyring proxy); Pulse is only the hooks/observability HTTP server ([Services](services.md)).

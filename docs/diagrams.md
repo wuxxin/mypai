@@ -4,61 +4,74 @@ Focused schematics. The single end-to-end flow lives in [Architecture](architect
 
 ---
 
-## 1. Layering: Host, Sandbox, systemd Slices
+## 1. Layering: Host, Sandboxes & systemd Slices
 
 ```mermaid
 flowchart TD
     subgraph Host["Host (unsandboxed)"]
-        KPXC["KeePassXC"]
-        Helpers["mypai-desktop-bridge · mypai-dbus-secrets-proxy"]
-        Inference["local-router :21080 → Strata · embed · STT · TTS · image"]
-        PGH[("PostgreSQL :5432")]
+        KPXC["KeePassXC<br/>RAM-only %t/sandbox-ctl/*.env"]
+        DBH["mypai-desktop-bridge<br/>(mypai-io.slice host helper)"]
+        SPH["mypai-dbus-secrets-proxy<br/>(mypai-core.slice host helper)"]
+        subgraph LocalInf["local-inference.yml (Phase 7 sandbox-ctl v2 host helpers · local-inference.slice)"]
+            Inference["local-router :21080 → Strata :20080 (+ S3 hook)<br/>embed :20082 · rerank · STT :20090 · TTS :20095 · image :20100"]
+        end
+        PGH[("PostgreSQL 18 :5432")]
     end
 
-    subgraph Sandbox["mypai sandbox (sandbox-ctl)"]
+    subgraph MypaiSB["mypai sandbox (mypai.yml · ~/.local/sandbox/mypai)"]
         subgraph IO["mypai-io.slice (CPU 200)"]
-            GW["mypai-gateway :22085"]
-            SIG["signal-cli :20888 · rest-api :20889"]
-            SYN["syncthing"]
+            GW["mypai-gateway :22085<br/>(private: [lifeos], ~/device)"]
         end
         subgraph CORE["mypai-core.slice (CPU 100)"]
-            PUL["mypai-pulse :31337"]
+            PUL["mypai-pulse :31337<br/>(private: [lifeos])"]
         end
         subgraph WFS["mypai-workflows.slice (CPU 50, MemoryMax 8G)"]
-            DAG["mypai-dagu :22080 / :50055\n(no lifeos mount)"]
-            DAL["mypai-dagu-local\n(lane=local, lifeos=true, conc=1)"]
+            DAG["mypai-dagu :22080 / :50055<br/>(NO lifeos mount, LIFEOS_* nulled)"]
+            DAL["mypai-dagu-local<br/>(lane=local, lifeos=true, conc=1)"]
         end
-        CLI["Interactive: omp · lifeos · agy · antigravity"]
-        EPH["Workers: omp-call · agy-call"]
+        LocProf["profiles.local-lifeos<br/>lifeos · omp-call --local --lifeos"]
+        SharedProf["Shared-only profiles (NO lifeos)<br/>omp · agy · antigravity-gui · headless-agy (agy-call)"]
     end
 
-    KPXC -. "RAM-only env" .-> Sandbox
-    Helpers -. "desktop-bridge.sock → gateway only" .-> GW
-    Helpers -. "dbus-secrets.sock → dagu, headless-agy only" .-> DAG
+    subgraph SignalSB["signal sandbox (signal.yml · mypai-io.slice · xdg_runtime/dbus: false · extra: [])"]
+        SIG["mypai-signal-cli :20888 · mypai-signal-rest-api :20889"]
+    end
+
+    subgraph SyncSB["syncthing sandbox (syncthing.yml · mypai-io.slice · xdg_runtime/dbus: false)"]
+        SYN["syncthing :8384 (~/device · ~/agent-shared · ~/public)"]
+    end
+
+    KPXC -. "RAM-only env" .-> MypaiSB & SignalSB
+    DBH -. "desktop-bridge.sock + 0600 callback.token" .-> GW
+    SPH -. "dbus-secrets.sock" .-> DAG & SharedProf
+    SIG <--> GW
+    SYN --> GW
     DAG -- "gRPC :50055" --> DAL
     GW <--> PGH
     GW --> Inference
-    DAG & DAL --> EPH
-    EPH --> Inference
-    CLI --> Inference
+    DAG --> SharedProf
+    DAL --> LocProf
+    LocProf & SharedProf --> Inference
 ```
 
 ## 2. Execution Tiers: What Calls What
 
 ```mermaid
 flowchart LR
-    Hooks["LifeOS hooks · Pulse judges"] --> A["Tier A: claude-shim.py\n(stateless, local-only)"]
-    Dagu["Dagu :22080 (mypai-dagu & mypai-dagu-local)"] --> EO["Tier B: omp-call --local --ephemeral / --workflow\n(memory:off, local-tools only)"]
-    Dagu --> EL["Tier B: omp-call --local --lifeos --ephemeral / --workflow\n(local-lifeos profile, memory:off)"]
-    Dagu --> EA["Tier B: agy-call --ephemeral / --workflow\n(headless-agy, AGY_EPHEMERAL=1)"]
+    Hooks["LifeOS hooks · Pulse judges"] --> A["Tier A: claude-shim.py<br/>(stateless, local-only)"]
+    DaguCloud["mypai-dagu (cloud, NO lifeos)"] --> EA["Tier B: agy-call --ephemeral / --workflow<br/>(profiles.headless-agy, AGY_EPHEMERAL=1)"]
+    DaguCloud --> EO["Tier B: omp-call --local / --cloud --workflow<br/>(shared-only, memory:off, local-tools only)"]
+    DaguLocal["mypai-dagu-local (lane=local, lifeos=true)"] --> EL["Tier B: omp-call --local --lifeos --workflow<br/>(profiles.local-lifeos, memory:off)"]
+    DaguLocal --> EO
     RunOnce["peers-mcp: run_once"] --> EO & EA
     Ctrl["Gateway routing.controller (peer-controller)"] --> EL
-    Spawn["peers-mcp: spawn_peer"] --> C["Tier C: omp --mode rpc / agy acp\n(steerable sessions)"]
+    Spawn["peers-mcp: spawn_peer"] --> C["Tier C: omp --mode rpc / agy acp<br/>(steerable sessions)"]
     GWs["Gateway named sessions (principal-chat)"] --> C
-    User["User Terminal / GUI"] --> TUI["Interactive omp · lifeos · agy · antigravity"]
-    A -- "local-tools" --> LT["local-tools"]
+    User["User Terminal / GUI"] --> TLoc["profiles.local-lifeos: lifeos"]
+    User --> TSh["Shared-only: omp · agy · antigravity-gui"]
+    A -- "local-tools" --> LT["local-tools (:21080)"]
     EO & EL & EA -- "local-tools only" --> LT
-    C & TUI --> All["all 4 MCP servers"]
+    C & TLoc & TSh --> All["all 4 MCP servers"]
 ```
 
 ---
@@ -154,47 +167,45 @@ How `principal-chat` retains continuity across `IDLE` unloads and unexpected cra
 sequenceDiagram
     autonumber
     participant P as Principal / Callers
-    participant GW as Gateway (Router & API)
+    participant GW as mypai-gateway (:22085)
     participant PG as PostgreSQL (:5432)
-    participant Emb as Embeddings (:20082)
+    participant Emb as Embeddings (:21080 -> :20082)
     participant Strata as local-router (:21080)
     participant RPC as principal-chat (OmpRpcProcess)
     participant Hooks as OmpHooksBridge (SessionEnd)
 
     Note over GW,PG: Continuous role='system' ledger while principal-chat is IDLE or busy
-    P->>GW: "/approve / /status / /workflow / pollVote / POST /v1/{notifications,approvals,asks,conversations/start}"
-    GW->>PG: "INSERT principal_chat_turns (role='system', content=...)"
+    P->>GW: /approve, /status, /workflow, pollVote, POST /v1/{notifications,approvals,asks,conversations/start}
+    GW->>PG: INSERT principal_chat_turns (role='system', content=...)
 
     Note over P,RPC: Wake transition (IDLE -> WAKING)
-    P->>GW: "Signal message (2.5 s / 8 s coalesced)"
-    GW->>Emb: "Embed query text (vector 1024; skip if offline)"
-    GW->>PG: "hybrid_rrf_recall(): single-query CTE (pgvector HNSW + pgroonga_query_escape FTS)"
-    PG-->>GW: "Top summaries + turns (or pgroonga-only fallback)"
-    GW->>PG: "fetch_recent_chat_turns() + fetch_system_events_since(last_seen_turn_id)"
-    PG-->>GW: "Unseen [Gateway activity since last message] + updated watermark"
-    GW->>RPC: "Spawn bin/lifeos --rpc-ui --name principal-chat (MYPAI_RPC_FORM_BRIDGE=1)"
-    GW->>RPC: "Send prompt with recalled context + system activity + seed/approval context"
-    GW->>PG: "INSERT principal turn + async _embed_turn_bg()"
-    RPC-->>P: "Direct final reply (or principal_notify / principal_ask_question)"
-    GW->>PG: "INSERT assistant turn + async _embed_turn_bg()"
+    P->>GW: Signal message (2.5 s / 8 s coalesced)
+    GW->>Emb: Embed query text (vector 1024, skip if offline)
+    GW->>PG: hybrid_rrf_recall() single-query CTE (pgvector HNSW + pgroonga_query_escape FTS)
+    PG-->>GW: Top summaries + turns (or pgroonga-only fallback)
+    GW->>PG: fetch_recent_chat_turns() + fetch_system_events_since(last_seen_turn_id)
+    PG-->>GW: Unseen [Gateway activity since last message] + updated watermark
+    GW->>RPC: Spawn bin/lifeos --rpc-ui --name principal-chat (MYPAI_RPC_FORM_BRIDGE=1)
+    GW->>RPC: Send prompt with recalled context + system activity + seed/approval context
+    GW->>PG: INSERT principal turn + async _embed_turn_bg()
+    RPC-->>P: Direct final reply (or principal_notify / principal_ask_question)
+    GW->>PG: INSERT assistant turn + async _embed_turn_bg()
 
     Note over GW,Hooks: Idle teardown (60m sliding timer, /close, or /new)
-    GW->>RPC: "session-summary.md (5-8 bullet JSON + topics)"
-    RPC-->>GW: "Summary JSON"
-    GW->>Emb: "Embed summary_text"
-    GW->>PG: "UPSERT principal_chat_summaries"
-    GW->>RPC: "Close stdin (EOF)"
-    RPC->>Hooks: "Fire SessionEnd -> native LifeOS USER/MEMORY"
+    GW->>RPC: session-summary.md (5-8 bullet JSON + topics)
+    RPC-->>GW: Summary JSON
+    GW->>Emb: Embed summary_text
+    GW->>PG: UPSERT principal_chat_summaries
+    GW->>RPC: Close stdin (EOF)
+    RPC->>Hooks: Fire SessionEnd -> native LifeOS USER/MEMORY
 
     Note over GW,Strata: Gateway boot crash recovery
-    GW->>PG: "reconcile_orphaned_sessions() finds turns without summary"
-    GW->>Strata: "POST :21080/v1/chat/completions (summarize transcript)"
-    Strata-->>GW: "Summary JSON"
-    GW->>Emb: "Embed summary_text"
-    GW->>PG: "UPSERT principal_chat_summaries"
+    GW->>PG: reconcile_orphaned_sessions() finds turns without summary
+    GW->>Strata: POST :21080/v1/chat/completions (summarize transcript)
+    Strata-->>GW: Summary JSON
+    GW->>Emb: Embed summary_text
+    GW->>PG: UPSERT principal_chat_summaries
 ```
-
----
 
 ---
 
@@ -203,10 +214,10 @@ sequenceDiagram
 ```mermaid
 flowchart LR
     subgraph Callers
-        Local["omp / lifeos\npeers PEERS_ROLE=admin"]
-        Cloud["Antigravity GUI\npeers --role=admin"]
-        Chat["principal-chat (coordinator)"]
-        Workers["omp-call / agy-call --ephemeral · claude-shim · routing.controller\n--only-mcp=local-tools · AGY_EPHEMERAL=1"]
+        Local["lifeos (local-lifeos) & omp (shared-only)<br/>peers PEERS_ROLE=admin"]
+        Cloud["Antigravity GUI (shared-only)<br/>peers --role=admin"]
+        Chat["principal-chat (coordinator, in mypai-gateway)"]
+        Workers["omp-call / agy-call --ephemeral · claude-shim · routing.controller<br/>--only-mcp=local-tools · AGY_EPHEMERAL=1"]
     end
 
     subgraph Spine["MCP spine"]
@@ -219,10 +230,10 @@ flowchart LR
     subgraph Targets
         Mesh["daemon.sock · Dagu status=1 · gateway /v1/sessions"]
         Shared["~/agent-shared"]
-        Private["~/agent-private/lifeos\n(kernel-mounted only in local-lifeos, gateway, pulse, dagu-local;\npeers limited role blocks private peers)"]
-        GWT["gateway :22085"]
-        DaguT["Dagu :22080/mcp"]
-        Router["router :21080"]
+        Private["~/agent-private/lifeos<br/>(kernel-mounted only in local-lifeos, gateway, pulse, dagu-local;<br/>peers limited role blocks private peers)"]
+        GWT["mypai-gateway :22085"]
+        DaguT["mypai-dagu :22080/mcp"]
+        Router["local-router :21080 (host helper / local-inference.yml)"]
     end
 
     Local & Cloud & Chat --> LT & PE & PR & WF
@@ -297,36 +308,38 @@ flowchart LR
     subgraph Host["Host (unsandboxed)"]
         KPXC["KeePassXC BrowserServer"]
         EnvFiles["%t/sandbox-ctl/*.env (0600 RAM-only)"]
-        DB["mypai-desktop-bridge\n(no keyring access)"]
-        SP["mypai-dbus-secrets-proxy\n(org.freedesktop.Secret.* only)"]
+        DB["mypai-desktop-bridge (mypai-io.slice)<br/>no keyring access · --enable-system-ops"]
+        SP["mypai-dbus-secrets-proxy (mypai-core.slice)<br/>org.freedesktop.Secret.* only"]
+        LI["local-inference.yml (Phase 7 host helpers · local-inference.slice)<br/>:21080 router → Strata :20080 (+ S3 hook) · embed · STT · TTS · image"]
         PrivFS[("~/agent-private/lifeos")]
-        SharedFS[("~/agent-shared")]
+        SharedFS[("~/agent-shared · /data/download · ~/public")]
     end
 
-    subgraph LifeOSZone["LifeOS-Mounted Containers"]
-        LocProf["profiles.local-lifeos\n(lifeos · omp-call --local --lifeos)"]
-        GW["mypai-gateway\n(+ ~/device)"]
+    subgraph LifeOSZone["mypai.yml — LifeOS-Mounted Containers (private: [lifeos])"]
+        LocProf["profiles.local-lifeos<br/>(lifeos · omp-call --local --lifeos)"]
+        GW["mypai-gateway<br/>(+ ~/device)"]
         Pulse["mypai-pulse"]
-        DaguLoc["mypai-dagu-local\n(NO dbus-secrets-proxy)"]
+        DaguLoc["mypai-dagu-local<br/>(NO dbus-secrets-proxy)"]
     end
 
-    subgraph CloudZone["Shared-Only Containers (NO lifeos mount)"]
-        AgyGUI["profiles.antigravity-gui & plain omp"]
+    subgraph CloudZone["mypai.yml — Shared-Only Containers (NO lifeos mount)"]
+        AgyGUI["profiles.antigravity-gui (wayland/x11/dbus)<br/>& plain omp / agy (dbus: false)"]
         HeadAgy["profiles.headless-agy (agy-call)"]
         DaguCloud["mypai-dagu (LIFEOS_* nulled)"]
     end
 
-    subgraph MinimalZone["Hardened Network Sandboxes (xdg_runtime: false, dbus: false)"]
-        Sig["signal.yml (extra: [] · /run/user masked)"]
-        Syn["syncthing.yml (~/device, ~/agent-shared, ~/public)"]
+    subgraph MinimalZone["Separate Hardened Sandboxes (xdg_runtime: false, dbus: false)"]
+        Sig["signal.yml (~/.local/sandbox/signal-cli · extra: [] · /run/user masked)"]
+        Syn["syncthing.yml (~/.local/sandbox/syncthing · ~/device, ~/agent-shared, ~/public)"]
     end
 
     KPXC -. "in-memory secret-export" .-> EnvFiles
-    EnvFiles -. "EnvironmentFile=" .-> LifeOSZone & CloudZone & MinimalZone
+    EnvFiles -. "EnvironmentFile=" .-> LifeOSZone & CloudZone & Sig
     PrivFS --> LifeOSZone
     SharedFS --> LifeOSZone & CloudZone & Syn
     DB -. "desktop-bridge.sock + 0600 callback.token" .-> GW
     SP -. "dbus-secrets.sock" .-> HeadAgy & DaguCloud
+    LifeOSZone & CloudZone -- "127.0.0.1:21080" --> LI
 ```
 
 ## 10. Track 2 Unified Routing & Presence Decision Tree
