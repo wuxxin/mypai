@@ -260,6 +260,7 @@ with open({str(capture_file)!r}, "w", encoding="utf-8") as out:
     lifeos_cfg.write_text("advisor:\n  enabled: true\n", encoding="utf-8")
 
     env = dict(os.environ)
+    env["SANDBOX"] = "mypai"
     env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
     env["LIFEOS_DIR"] = str(lifeos_dir)
     env["LIFEOS_CWD"] = str(lifeos_cwd)

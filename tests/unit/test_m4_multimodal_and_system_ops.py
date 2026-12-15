@@ -608,8 +608,16 @@ async def test_routing_request_system_op_creates_high_risk_and_executes_on_appro
 
 
 @pytest.mark.asyncio
-async def test_system_ops_manager_preflight_validates_repo_manifests() -> None:
+async def test_system_ops_manager_preflight_validates_repo_manifests(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mypai.desktop import system_ops as sysops_mod
+
     repo_root = Path(__file__).resolve().parent.parent.parent
+    repo_sctl = repo_root / "submodules" / "agents-shared" / "scripts" / "sandbox-ctl"
+    if not repo_sctl.is_file():
+        pytest.skip("submodules/agents-shared not checked out")
+    monkeypatch.setattr(sysops_mod, "_find_host_sandbox_ctl", lambda _source_dir=None: repo_sctl)
     mgr = SystemOpsManager(enabled=True, upgrade_source=repo_root)
     pf = await mgr.preflight("upgrade", "mypai")
     assert pf["ok"] is True

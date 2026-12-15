@@ -283,8 +283,11 @@ def test_dagu_shell_helpers(tmp_path: Any) -> None:
         encoding="utf-8",
     )
     fake_omp.chmod(0o755)
+    omp_agent_dir = tmp / ".omp" / "agent"
+    omp_agent_dir.mkdir(parents=True, exist_ok=True)
+    (omp_agent_dir / "config.yml").write_text("memory:\n  backend: local\n", encoding="utf-8")
     trace = tmp / "trace.jsonl"
-    env = {**os.environ, "SANDBOX_NAME": "mypai", "PI_OMP_PATH": str(fake_omp)}
+    env = {**os.environ, "HOME": str(tmp), "SANDBOX_NAME": "mypai", "PI_OMP_PATH": str(fake_omp)}
     res_omp = subprocess.run(
         [
             str(bin_dir / "omp-call"),
