@@ -830,7 +830,7 @@ async def test_list_peers_unified_schema_roles_and_session_routing(tmp_path: Pat
 
     def dagu_handler(req: httpx.Request) -> httpx.Response:
         dagu_calls.append((req.method, req.url.path))
-        if req.method == "GET" and req.url.path == "/api/v1/dag-runs":
+        if req.method == "GET" and req.url.path == "/dagu/api/v1/dag-runs":
             return httpx.Response(
                 200,
                 json={
@@ -839,7 +839,7 @@ async def test_list_peers_unified_schema_roles_and_session_routing(tmp_path: Pat
                     ]
                 },
             )
-        if req.method == "GET" and req.url.path == "/api/v1/dag-runs/brief/run-1":
+        if req.method == "GET" and req.url.path == "/dagu/api/v1/dag-runs/brief/run-1":
             return httpx.Response(
                 200,
                 json={
@@ -854,7 +854,7 @@ async def test_list_peers_unified_schema_roles_and_session_routing(tmp_path: Pat
                     }
                 },
             )
-        if req.method == "POST" and req.url.path == "/api/v1/dag-runs/brief/run-1/stop":
+        if req.method == "POST" and req.url.path == "/dagu/api/v1/dag-runs/brief/run-1/stop":
             return httpx.Response(200, json={"ok": True})
         return httpx.Response(404)
 
@@ -1009,7 +1009,7 @@ async def test_list_peers_unified_schema_roles_and_session_routing(tmp_path: Pat
             await srv_coord.call_tool("stop_peer", {"peer_id": "dagu:brief/run-1/summarize"})
         )
         assert dagu_stopped["stopped"] is True
-        assert ("POST", "/api/v1/dag-runs/brief/run-1/stop") in dagu_calls
+        assert ("POST", "/dagu/api/v1/dag-runs/brief/run-1/stop") in dagu_calls
 
         with pytest.raises(Exception, match="cannot signal external"):
             await srv_coord.call_tool("stop_peer", {"peer_id": "pid:60001"})

@@ -42,6 +42,7 @@ def _make_stub_app(
 ) -> tuple[TestClient, GatewayConfig]:
     cfg = GatewayConfig()
     cfg.bearer_token = "agent-token-123"
+    cfg.ui_password = "ui-secret-password"
     cfg.system_ops.allow_agent_requests = True
     cfg.inbox_dir = tmp_path / "inbox"
     cfg.inbox_dir.mkdir(parents=True, exist_ok=True)
@@ -49,7 +50,14 @@ def _make_stub_app(
     cfg.syncthing.inbox_dir.mkdir(parents=True, exist_ok=True)
     cfg.presence.desktop_bridge_socket = tmp_path / "desktop-bridge" / "desktop-bridge.sock"
 
-    db = MagicMock()
+    db = MagicMock(
+        spec=[
+            "ping",
+            "insert_gateway_event",
+            "list_gateway_events",
+            "list_open_conversation_seeds",
+        ]
+    )
     db.ping = AsyncMock(return_value=True)
     db.insert_gateway_event = AsyncMock()
     db.list_gateway_events = AsyncMock(return_value=[])
@@ -240,13 +248,25 @@ def test_d1_2_d1_5_d1_8_d1_9_gateway_input_hardening(tmp_path: Path) -> None:
 
 def test_d2_6_ui_security_headers(tmp_path: Path) -> None:
     client, _cfg = _make_stub_app(tmp_path, bridge_token="cb-secret")
+    login_page = client.get("/ui/login")
+    assert login_page.status_code == 200
+    assert login_page.headers.get("cache-control") == "no-store"
+    assert login_page.headers.get("x-frame-options") == "DENY"
+    assert login_page.headers.get("x-content-type-options") == "nosniff"
+    assert login_page.headers.get("referrer-policy") == "no-referrer"
+
+    login_resp = client.post(
+        "/ui/login",
+        json={"username": "mypai", "password": "ui-secret-password"},
+    )
+    assert login_resp.status_code == 200
     ui_resp = client.get("/ui")
     assert ui_resp.status_code == 200
     assert ui_resp.headers.get("cache-control") == "no-store"
     assert ui_resp.headers.get("x-frame-options") == "DENY"
     assert ui_resp.headers.get("x-content-type-options") == "nosniff"
     assert ui_resp.headers.get("referrer-policy") == "no-referrer"
-    assert "Gateway restarted — reload page" in ui_resp.text
+    assert 'EventSource("/ui/events")' in ui_resp.text
 
 
 @pytest.mark.asyncio

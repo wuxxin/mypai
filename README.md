@@ -2,25 +2,7 @@
 
 **MyPAI** unifies **LifeOS** (intent engineering & Digital Assistant), **Oh-My-Pi (`omp`)** (local-first agent harness), **Antigravity (`agy` / GUI)** (cloud coding harness), local GPU/iGPU inference (`local-router` `:21080`), declarative sandboxing (`sandbox-ctl` v2), a deterministic **Principal Gateway** (`:22085` + PostgreSQL `:5432` + GNOME Desktop + Signal), and the **Dagu** workflow engine (`:22080`) on bare-metal Arch/Manjaro Linux.
 
-**Status:** **Phase 6 complete** (`M1`–`M4`, `M6`, `M7`; `M5` local-inference migration deferred to Phase 7) — see [`docs/history.md`](docs/history.md) and [`docs/todo.md`](docs/todo.md).
-
-![MyPAI Control Plane](docs/assets/screenshots/control-plane.png)
-
----
-
-## Architecture Overview
-
-- **Local Inference (`submodules/agents-shared`, `:21080`):** OpenAI-compatible `local-router` frontending Strata chat/vision (`:20080`, `qwen3.8-flash-next`, strict `concurrency=1`), `Qwen3-Embedding-0.6B` (`:20082`), `whisper-server` STT (`:20090`), `kokoro-onnx` TTS (`:20095`), and on-demand `sd-server` imagegen (`:20100`).
-- **3-Layer Sandbox, Mount Isolation & Systemd Split (`mypai.yml`, `signal.yml`, `syncthing.yml` + `sandbox-ctl` v2):** Declarative `schema_version: 2` manifests coordinate `mypai.target` (`mypai.timer` `OnActiveSec=60s` for KeePassXC unlock delay on login; manual `systemctl --user start mypai.target` is immediate) across `mypai-io.target` (`mypai-gateway`, `mypai-desktop-bridge`, `mypai-signal-cli`, `mypai-signal-rest-api` v0.102, `syncthing.service`), `mypai-core.target` (`mypai-pulse`, `mypai-dbus-secrets-proxy`), and `mypai-workflows.target` (`mypai-dagu` coordinator + `mypai-dagu-local` worker). `~/agent-private/lifeos` is kernel-excluded from `general.mounts` and mounted only into `profiles.local-lifeos`, `mypai-gateway`, `mypai-pulse`, and `mypai-dagu-local`. `desktop-bridge.sock` mounts only into `mypai-gateway`, and filtered `dbus-secrets.sock` (`org.freedesktop.Secret.*` only) mounts only into `mypai-dagu` and `profiles.headless-agy`.
-- **4-Server Arch-Python Stdio MCP Spine (`src/mypai/mcp/`, `bin/`):**
-
-  - **`local-tools` (`bin/local-tools-mcp`, `:21080` + `xberg`):** `list_media_models`, `transcribe_audio`, `speak_text`, `embed_text`, `generate_image`, `extract_document`.
-  - **`peers` (`bin/peers-mcp`, `daemon.sock` + `:22085` + `:22080`):** `peers_policy`, `list_peers`, `send_peer`, `read_inbox`, `spawn_peer` (`omp-rpc` / `lifeos-rpc` / `agy-acp`), `start_peer` (`session:<name>`), `abort_peer`, `stop_peer`, and `run_once`, enforcing the 4-tier monotonic `--role=limited|peer|coordinator|admin` (`PEERS_ROLE`) ladder.
-  - **`principal` (`bin/principal-mcp`, `:22085`):** `principal_gateway_health`, `principal_notify`, `principal_ask_approval`, `principal_ask_question`, `principal_list_approvals`, `principal_start_conversation`, and `principal_react`, routing across GNOME Desktop and Signal.
-  - **`workflow` (`bin/workflow-mcp`, `:22080/mcp`):** stdio-to-Streamable-HTTP bridge to Dagu's MCP server (`dagu_read`, `dagu_change`, `dagu_execute`).
-
-- **Principal Gateway (`mypai-gateway.service`, `:22085`) & Desktop Bridge (`mypai-desktop-bridge`):** Configured via [`config/gateway.yml`](config/gateway.yml) (`~/.config/mypai/gateway.yml`), exposes channel-neutral `/v1/{notifications,approvals,asks,conversations}` routes, Track 2 presence/silent-hours routing, GNOME Shell 51.1 two-state notifications (`format_for_gnome()`), opt-in GTK4/Libadwaita dialogs, stateless one-shot `peer-controller` delegation (`0 MiB` idle RAM), gateway-native TTS (`voice_text`), inline vision with removable `👀` reactions, Syncthing `watchfiles` drop-folder ingestion (`~/device/inbox`), on-demand `principal-chat` (`pgvector` + `pgroonga` hybrid RRF recall), Signal SSE/REST (`bin/signal-ctl`), mandatory `HIGH-RISK` (`cc_both`) `/system {restart,upgrade}` workflows, and the read-only `:22085/ui` Control Plane dashboard.
-- **Workflow Engine (`Dagu` v2.28.1, `:22080`) & LifeOS (`~/.omp/LIFEOS`):** `mypai-dagu` (`dagu start-all` + gRPC coordinator `127.0.0.1:50055`) and `mypai-dagu-local` (`lane=local,lifeos=true` worker) execute user and scheduled LifeOS DAGs (`workflows/dagu/dags/`) with `local`/`cloud` queues and `bin/workflow-{approval,notify}` helpers. `OmpHooksBridge.ts` and `PrincipalIoExtension.ts` wire LifeOS hooks and fail-closed principal I/O (`MYPAI_PRINCIPAL_ROUTING=0` disables routing under `--silent`, `--ephemeral`, and `--workflow`).
+**Status:** see [`docs/history.md`](docs/history.md) and [`docs/todo.md`](docs/todo.md).
 
 ---
 

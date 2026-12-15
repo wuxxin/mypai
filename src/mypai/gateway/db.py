@@ -70,6 +70,11 @@ class GatewayDatabase:
         self._pool: asyncpg.Pool | None = None
         self._listen_conn: asyncpg.Connection | None = None
         self._waiters: dict[str, list[asyncio.Event]] = {}
+        self._on_gateway_event: Callable[[str, dict[str, Any]], Any] | None = None
+
+    def set_on_gateway_event(self, callback: Callable[[str, dict[str, Any]], Any] | None) -> None:
+        """Register an in-process hook fired whenever a gateway event is persisted."""
+        self._on_gateway_event = callback
 
     @property
     def pool(self) -> asyncpg.Pool:
@@ -346,6 +351,19 @@ class GatewayDatabase:
             session_title,
             float(max(60, ttl_seconds)),
         )
+        if self._on_gateway_event is not None:
+            try:
+                self._on_gateway_event(
+                    "events",
+                    {
+                        "id": int(row_id),
+                        "event_kind": event_kind,
+                        "source": source,
+                        "channel": channel,
+                    },
+                )
+            except Exception:
+                pass
         return int(row_id)
 
     async def latest_gateway_event_id(self) -> int:
@@ -686,3 +704,56 @@ class GatewayDatabase:
             session_id,
         )
         return [dict(r) for r in rows]
+
+    async def create_ui_session(
+        self,
+        *,
+        session_hash: str,
+        csrf_token: str,
+        pw_fingerprint: str,
+        auth_method: str,
+        expires_at: Any,
+    ) -> None:
+        await self.pool.execute(
+            """
+            INSERT INTO principal_ui_sessions
+                (session_hash, csrf_token, pw_fingerprint, auth_method, expires_at)
+            VALUES ($1, $2, $3, $4, $5)
+            ON CONFLICT (session_hash) DO UPDATE
+                SET csrf_token = EXCLUDED.csrf_token,
+                    pw_fingerprint = EXCLUDED.pw_fingerprint,
+                    auth_method = EXCLUDED.auth_method,
+                    last_seen_at = now(),
+                    expires_at = EXCLUDED.expires_at
+            """,
+            session_hash,
+            csrf_token,
+            pw_fingerprint,
+            auth_method,
+            expires_at,
+        )
+
+    async def get_ui_session(self, session_hash: str) -> dict[str, Any] | None:
+        row = await self.pool.fetchrow(
+            """
+            SELECT session_hash, csrf_token, pw_fingerprint, auth_method,
+                   created_at, last_seen_at, expires_at
+            FROM principal_ui_sessions
+            WHERE session_hash = $1 AND expires_at > now()
+            """,
+            session_hash,
+        )
+        return dict(row) if row is not None else None
+
+    async def delete_ui_session(self, session_hash: str) -> None:
+        await self.pool.execute(
+            "DELETE FROM principal_ui_sessions WHERE session_hash = $1",
+            session_hash,
+        )
+
+    async def prune_expired_ui_sessions(self) -> int:
+        res = await self.pool.execute("DELETE FROM principal_ui_sessions WHERE expires_at <= now()")
+        try:
+            return int(res.split()[-1])
+        except Exception:
+            return 0

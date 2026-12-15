@@ -41,6 +41,10 @@ from mypai.defaults import (
     DEFAULT_SYNCTHING_DEBOUNCE_SECONDS,
     DEFAULT_SYNCTHING_STORM_THRESHOLD_FILES,
     DEFAULT_SYNCTHING_URL,
+    DEFAULT_UI_COOKIE_NAME,
+    DEFAULT_UI_SESSION_TTL_SECONDS,
+    DEFAULT_UI_TICKET_TTL_SECONDS,
+    DEFAULT_UI_USERNAME,
     default_desktop_bridge_socket,
     default_gateway_config_path,
     default_lifeos_cwd,
@@ -252,11 +256,15 @@ class SyncthingConfig(BaseModel):
 
 
 class UiConfig(BaseModel):
-    """Read-only control-plane Web UI settings (:22085/ui)."""
+    """Interactive control-plane Web UI settings (:22085/ui)."""
 
     enabled: bool = True
     pulse_url: str = DEFAULT_PULSE_BASE_URL
     syncthing_url: str = DEFAULT_SYNCTHING_URL
+    username: str = DEFAULT_UI_USERNAME
+    session_ttl_seconds: int = Field(default=DEFAULT_UI_SESSION_TTL_SECONDS, ge=60, le=30 * 86400)
+    ticket_ttl_seconds: int = Field(default=DEFAULT_UI_TICKET_TTL_SECONDS, ge=5, le=300)
+    cookie_name: str = DEFAULT_UI_COOKIE_NAME
 
 
 class NamedSessionConfig(BaseModel):
@@ -417,6 +425,9 @@ class GatewayConfig(BaseSettings):
     # Auth & principal allowlist (read from unprefixed canonical env vars as fallback)
     bearer_token: str = Field(
         default_factory=lambda: os.environ.get("PRINCIPAL_GATEWAY_TOKEN", ""),
+    )
+    ui_password: str = Field(
+        default_factory=lambda: os.environ.get("PRINCIPAL_GATEWAY_UI_PASSWORD", ""),
     )
     signal_owner_uuid: str = Field(
         default_factory=lambda: os.environ.get("SIGNAL_OWNER_UUID", ""),

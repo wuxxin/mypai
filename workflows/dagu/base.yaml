@@ -4,7 +4,7 @@
 consts:
   - PRINCIPAL_GATEWAY: "http://127.0.0.1:22085"
   - LOCAL_ROUTER: "http://127.0.0.1:21080"
-  - DAGU_URL: "http://127.0.0.1:22080"
+  - DAGU_URL: "http://127.0.0.1:22080/dagu"
 
 secrets:
   - name: PRINCIPAL_GATEWAY_TOKEN

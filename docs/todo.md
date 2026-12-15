@@ -45,25 +45,27 @@ Completed Phases 0–6 (`M1`–`M4`, `M6`, `M7`) are archived in [History](histo
 
 ---
 
-### `M2` — Authenticated Interactive `:22085/ui`, Seamless `/dagu/` Proxy & SSE Push (`M–L`, ~0.65 window — **This Week**, depends on `M1`)
+### `M2` — Authenticated Interactive `:22085/ui`, Seamless `/dagu/` Proxy & SSE Push (`M–L`, ~0.65 window — **Done**, depends on `M1`)
 
-- [ ] **Agent-proof authentication & CSRF hardening:**
-  - Store gateway-only UI credential (`kpxc://mypai/mypai@gateway-ui.localhost`, injected strictly into `mypai-gateway` in `mypai.yml`, never into agent sandboxes).
-  - Support `/ui/login` (KeePassXC autofill) **and** 30 s one-time launch tickets issued by `mypai-desktop-bridge` (`/ui/auth?ticket=...` from `.desktop` launcher & GNOME notifications) → sets signed `HttpOnly; SameSite=Strict; Path=/` session cookie + per-session `X-UI-CSRF` token.
-  - Guard all mutating UI routes (`POST /ui/actions`, `/ui/presence`, `/ui/digest/*`, etc.) with session cookie + constant-time `X-UI-CSRF` + strict `Origin` / `Sec-Fetch-Site: same-origin` checks; log every mutation to `principal_gateway_events` (`source="ui"`, `channel="ui"`).
-- [ ] **Seamless authenticated Dagu proxy (`/dagu/*`):**
-  - Expose an authenticated reverse proxy in `mypai-gateway` at `/dagu/*` → `127.0.0.1:22080` (using Dagu `base_path` or clean subpath routing, preserving `workflow-mcp` `/mcp` access) injecting `Authorization: Basic` server-side so opening **Workflows (Dagu)** from `:22085/ui` never prompts for Basic Auth.
-- [ ] **Zero-polling SSE push (`GET /ui/events`):**
-  - Replace the 5 s `setInterval` poller with an in-process gateway event bus pushing SSE updates on state mutations (approvals, asks, notifications, presence/DND, sessions/turns, Dagu runs).
-  - Refresh heavy host snapshots (`Processes` / `Inference`) on tab open + manual **Refresh** button, with an opt-in `Auto-poll: Off (SSE) | 10s | 30s` dropdown active only when `document.visibilityState === "visible"`.
-- [ ] **Approved 5-Tab Control Plane Layout (`src/mypai/gateway/ui.py`):**
+- [x] **Agent-proof authentication & CSRF hardening (`src/mypai/gateway/ui_auth.py`, [`007_ui_sessions.sql`](../src/mypai/gateway/migrations/007_ui_sessions.sql)):**
+  - Store gateway-only UI credential (`PRINCIPAL_GATEWAY_UI_PASSWORD: "kpxc://mypai/mypai@gateway-ui.localhost"`, injected strictly into `services.mypai-gateway.secrets` in `mypai.yml`, never into `general.secrets` or agent sandboxes; fails closed with `503` if unset).
+  - Persist Postgres-backed sessions in `principal_ui_sessions` (SHA-256 hashed opaque session tokens, per-session `csrf_token`, `pw_fingerprint` for automatic password-rotation invalidation, `auth_method` `password | ticket`, `24h` default TTL) behind `mypai_ui_session` (`HttpOnly; SameSite=Strict; Path=/`), with permanent Postgres row deletion on Sign Out (`POST /ui/logout`).
+  - Support both `GET/POST /ui/login` (KeePassXC autofill for `mypai@gateway-ui.localhost`) **and** 30 s single-use launch tickets (`bin/mypai-ui-open` / `mypai-control-plane.desktop` & GNOME `open_ui:` actions → `mypai-desktop-bridge` UDS `POST /v1/ui/open` → gateway `POST /v1/ui/tickets` guarded by `callback.token` ONLY → `xdg-open /ui/auth?ticket=...`).
+  - Guard all mutating UI routes (`POST /ui/actions`, `/ui/presence`, `/ui/digest/deliver`, `/ui/digest/mark-read`, `/ui/logout`) with valid session cookie + constant-time `X-UI-CSRF` + strict `Origin` / `Sec-Fetch-Site: same-origin` checks (`403` on failure), log every mutation to `principal_gateway_events` (`event_kind="ui_action"`, `source="ui"`, `channel="ui"`), and return `401` on `/ui*` & `/dagu*` and `403` on `/v1/ui/tickets` to agents carrying `PRINCIPAL_GATEWAY_TOKEN`.
+- [x] **Seamless authenticated Dagu proxy (`/dagu/*`, `src/mypai/gateway/dagu_proxy.py`):**
+  - Configure `base_path: "/dagu"` in `workflows/dagu/config.yaml` (`DEFAULT_DAGU_BASE_URL = "http://127.0.0.1:22080/dagu"`, `DEFAULT_DAGU_MCP_URL = "http://127.0.0.1:22080/dagu/mcp"`, `workflows/dagu/base.yaml` `DAGU_URL = "http://127.0.0.1:22080/dagu"`).
+  - Expose `/dagu` (`307 /dagu/`) and `/dagu/{path:path}` in `mypai-gateway`, injecting `Authorization: Basic` server-side, stripping gateway `Cookie` and upstream `WWW-Authenticate` (zero Basic Auth prompt), enforcing same-origin on mutating methods, and streaming SSE cleanly.
+- [x] **Zero-polling SSE push (`GET /ui/events`, `src/mypai/gateway/events.py`):**
+  - Replace the 5 s `setInterval` poller with in-process `UiEventBus` pushing SSE updates on state mutations (`approvals`, `asks`, `notifications`, `digest`, `presence`, `sessions`, `telemetry`, `events`, `dagu`) with 25 s keepalives.
+  - Refresh heavy host snapshots (`Processes` / `Inference`) on tab open + manual **Refresh** button, with opt-in `Auto-poll: Off (SSE) | 10s | 30s` active only when `document.visibilityState === "visible"`.
+- [x] **Approved 5-Tab Control Plane Layout (`src/mypai/gateway/ui.py` + `src/mypai/gateway/ui_templates.py`):**
   - **Header:** `SSE Live` status + last event time, clickable **Presence / DND** toggle, `Auto-poll` selector (default `Off`), **Refresh**, **Theme** (`System/Light/Dark`), **Sign Out**, and compact service pills including authenticated **Workflows (Dagu) ↗**.
-  - **Tab 1 — `Approvals & Questions`:** Interactive **Pending & Parked** cards (`Approve Once` / `Deny` / `Answer` / `Park` / `Cancel`, each showing **Session Title + Session ID / LLM**) + filterable **Recent History** (last 15 approved / answered / denied / timed-out items with session attribution and resolution channel).
-  - **Tab 2 — `Sessions`:** Renamed from *Unified Agents & Sessions*, displaying **Session Title**, type, LLM, status, PID, role/approver, turns, idle left, workspace — with **Recent RPC Turn Telemetry** folded directly beneath (clickable session-row filtering).
-  - **Tab 3 — `Activity`:** Renamed from *Deferred Digest & Routing Activity* — **Deferred Digest Queue** (with one-click **Deliver Digest Now** / **Mark Read**) + filterable **Routing & Notification Feed**.
-  - **Tab 4 — `Processes`:** `mypai.target` services & timers + `mypai.slice` process tree (architected to display `local-inference.target` & `local-inference.slice` automatically in Phase 8 `M1`).
-  - **Tab 5 — `Inference`:** Live `:21080` backend/model status + link to `:21080/ui` (extended with GPU VRAM/temp & S3 sleep status in Phase 8 `M1`).
-- **Upgrade & verify:** Run `POST /v1/system/upgrade` (`target="mypai"`); verify sandboxed agents cannot authenticate to `/ui` or `/ui/actions` (401/403), verify login + desktop-bridge one-time ticket + `/dagu/` zero-prompt open + SSE live updates + zero idle HTTP polling + `make all` & `make docs`.
+  - **Tab 1 — `Approvals & Questions`:** Interactive **Pending & Parked** cards (`Approve Once` / `Deny` / `Answer` / `Park` / `Cancel`, each showing **Session Title + Session ID / LLM**) + filterable **Recent History** (last 15 resolved items with session attribution and resolution channel).
+  - **Tab 2 — `Sessions`:** Unified sessions/agents table (Session Title, type, LLM, status, PID, role/approver, turns, idle left, workspace) + clickable row filtering for **Recent RPC Turn Telemetry** folded beneath.
+  - **Tab 3 — `Activity`:** **Deferred Digest Queue** (with one-click **Deliver Digest Now** / **Mark Read**) + filterable **Routing & Notification Feed**.
+  - **Tab 4 — `Processes`:** `mypai.target` services & timers + `mypai.slice` process tree (extensible for Phase 8 `M1` `local-inference.target` & `local-inference.slice`).
+  - **Tab 5 — `Inference`:** Live `:21080` backend/model status + link to `:21080/ui`.
+- [x] **Upgrade & verify:** Upgraded via `POST /v1/system/upgrade` (`target="mypai"`), verified `kpxc://mypai/mypai@gateway-ui.localhost` injection (`GET /ui/login` → `200`, `X-Frame-Options: DENY`), verified sandboxed agent Bearer token strictly rejected (`401` on `/ui*` & `/dagu*`, `403` on `/v1/ui/tickets`), verified Dagu `:22080/dagu/api/v1/health` & `:22080/dagu/mcp`, ran `make all` & `make docs`, and briefed `session:principal-chat` via `peers-mcp`.
 
 ---
 

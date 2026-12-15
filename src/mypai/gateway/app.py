@@ -23,6 +23,7 @@ from mypai.gateway.config import (
     resolve_config_file,
 )
 from mypai.gateway.db import GatewayDatabase
+from mypai.gateway.events import UiEventBus
 from mypai.gateway.media import MediaPipeline
 from mypai.gateway.polls import PollService
 from mypai.gateway.presence import PrincipalPresenceState
@@ -50,6 +51,7 @@ def build_app(
         session_specs = file_cfg.sessions
 
     db = GatewayDatabase(cfg.postgres_dsn)
+    event_bus = UiEventBus()
     media = MediaPipeline(cfg, db)
     workflows = DaguWorkflowTrigger(cfg)
     presence = PrincipalPresenceState(cfg.presence)
@@ -65,6 +67,7 @@ def build_app(
     async def _on_signal_outbound() -> None:
         triggered = presence.record_signal_outbound()
         if triggered:
+            event_bus.publish("presence", presence.snapshot())
             bcfg = cfg.presence.mobile_burst_dnd
             try:
                 await db.insert_gateway_event(
@@ -163,8 +166,9 @@ def build_app(
         await db.connect()
         try:
             await db.prune_expired_gateway_events()
+            await db.prune_expired_ui_sessions()
         except Exception:
-            log.debug("Initial gateway event pruning skipped", exc_info=True)
+            log.debug("Initial gateway pruning skipped", exc_info=True)
         await channel.start()
         await syncthing_watcher.start()
         await approvals.start()
@@ -203,6 +207,7 @@ def build_app(
         routing=routing,
         workflows=workflows,
         media=media,
+        event_bus=event_bus,
         lifespan=lifespan,
     )
 

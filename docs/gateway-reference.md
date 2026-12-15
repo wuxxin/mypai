@@ -56,11 +56,12 @@ principal-ask -q "Any rollout notes before tagging?" --free-text
 
 ### Auth Tiers & Input Hardening
 
-`BearerAuthMiddleware` (`src/mypai/gateway/api.py`) enforces four distinct access boundaries (all failing closed with `503` when the required server-side token is unconfigured, `401` on missing header, and `403` on token mismatch):
+`BearerAuthMiddleware` (`src/mypai/gateway/api.py`) and `UiAuthManager` (`src/mypai/gateway/ui_auth.py`) enforce four distinct access boundaries (all failing closed with `503` when the required server-side token/password is unconfigured, `401` on missing credentials, and `403` on token/CSRF/Origin mismatch):
 
-- **Public / UI token:** `GET /health` is unauthenticated; `GET /ui` embeds an ephemeral per-process `X-UI-Token` required by `GET /ui/overview`.
+- **Public health probe:** `GET /health` is unauthenticated.
+- **Gateway-only UI sessions (`/ui*` and `/dagu*`):** Authenticate the human principal via `PRINCIPAL_GATEWAY_UI_PASSWORD` (`kpxc://mypai/mypai@gateway-ui.localhost`, injected strictly into `services.mypai-gateway.secrets` in `mypai.yml`, never into agent sandboxes). Sessions persist in PostgreSQL (`principal_ui_sessions`) behind the `mypai_ui_session` cookie (`HttpOnly; SameSite=Strict; Path=/`) and per-session `csrf_token`. Mutating UI routes (`/ui/actions`, `/ui/presence`, `/ui/digest/deliver`, `/ui/digest/mark-read`, `/ui/logout`) require valid session cookie + constant-time `X-UI-CSRF` + strict `Origin` / `Sec-Fetch-Site: same-origin` checks (`403` on failure) and log every mutation to `principal_gateway_events` (`event_kind="ui_action"`, `source="ui"`, `channel="ui"`). Sandboxed agents carrying `PRINCIPAL_GATEWAY_TOKEN` receive `401` on `/ui*` and `/dagu*`.
 - **Gateway Bearer token (`PRINCIPAL_GATEWAY_TOKEN`):** Standard `/v1/*` routes used by agents, CLIs, Dagu, and `peers-mcp`.
-- **Desktop-bridge `callback.token` ONLY (4 routes):** `mypai-desktop-bridge` generates an atomic `0600` `callback.token` next to `desktop-bridge.sock`. The 4 callback routes marked **`Bridge callback.token`** below reject `PRINCIPAL_GATEWAY_TOKEN` callers with HTTP `403` so agents cannot forge desktop presence or resolve their own approvals/asks. (`POST /v1/park` accepts either `PRINCIPAL_GATEWAY_TOKEN` or `callback.token` so the GTK4 `Later` button can park a single request.)
+- **Desktop-bridge `callback.token` ONLY (5 routes):** `mypai-desktop-bridge` generates an atomic `0600` `callback.token` next to `desktop-bridge.sock`. The 5 callback routes marked **`Bridge callback.token`** below (`/v1/approvals/{id}/resolve`, `/v1/asks/{id}/answer`, `/v1/presence/desktop`, `/v1/desktop/dismissed`, `/v1/ui/tickets`) reject `PRINCIPAL_GATEWAY_TOKEN` callers with HTTP `403` so agents cannot forge desktop presence, resolve their own approvals/asks, or mint UI launch tickets. (`POST /v1/park` accepts either `PRINCIPAL_GATEWAY_TOKEN` or `callback.token` so the GTK4 `Later` button can park a single request.)
 - **Input hardening (`src/mypai/gateway/api.py`):**
 
   - **Reserved metadata stripping (`_strip_reserved_metadata`):** Strips `system_op`, `delegation_verdict`, `was_parked`, `desktop_answers`, and `approver` from inbound `metadata` on `POST /v1/approvals` and `POST /v1/asks` so callers cannot bypass policy or inject privileged routing state.
@@ -74,8 +75,20 @@ principal-ask -q "Any rollout notes before tagging?" --free-text
 | Method & Path | Auth | Behavior / Status Codes |
 | :--- | :---: | :--- |
 | `GET /health` | None | Minimal probe returning `{ok, db, channel, sse_connected, chat_state}` (`200` if DB reachable, else `503`) |
-| `GET /ui` | None | Serves read-only Control Plane HTML with embedded ephemeral `X-UI-Token` (`404` if `ui.enabled: false`) |
-| `GET /ui/overview` | `X-UI-Token` | Read-only overview JSON for `/ui` (`403` invalid token, `404` disabled) |
+| `GET /ui` | UI Cookie | Serves 5-tab interactive Control Plane HTML with embedded per-session `csrf_token` (`303` → `/ui/login` for browser HTML, `401` API, `404` disabled, `503` unset) |
+| `GET /ui/login` | None | Serves KeePassXC-autofill login form for `mypai@gateway-ui.localhost` (`303` if already signed in, `404` / `503`) |
+| `POST /ui/login` | UI Password | Verifies username/password, inserts `principal_ui_sessions` row (`auth_method="password"`), sets `mypai_ui_session` cookie, logs `ui_action` (`200` JSON / `303` HTML, `401` invalid) |
+| `GET /ui/auth` | Launch Ticket | Consumes 30 s single-use `?ticket=...`, inserts `principal_ui_sessions` row (`auth_method="ticket"`), sets `mypai_ui_session` cookie, `303` redirect to `next` (`401` / `303` `?error=ticket_expired`) |
+| `POST /ui/logout` | UI Cookie + CSRF + Origin | Permanently deletes session row in PostgreSQL, clears `mypai_ui_session` cookie, logs `ui_action` (`200` / `401` / `403`) |
+| `GET /ui/overview` | UI Cookie | Authenticated overview JSON for `/ui` (`?include_host=0` skips heavy host probes; `200` / `401` / `404` / `503`) |
+| `GET /ui/events` | UI Cookie | Zero-polling SSE stream (`UiEventBus`: `approvals`, `asks`, `notifications`, `digest`, `presence`, `sessions`, `telemetry`, `events`, `dagu`; `25 s` keepalives; `200` / `401`) |
+| `POST /ui/actions` | UI Cookie + CSRF + Origin | Executes UI actions (`approve`, `deny`, `cancel_approval`, `answer_ask`, `cancel_ask`, `park`, `unpark`, `set_dnd`, `deliver_digest`, `mark_digest_read`) and logs `ui_action` (`200` / `400` / `401` / `403` / `409` / `422`) |
+| `POST /ui/presence` | UI Cookie + CSRF + Origin | Toggles manual DND from UI header and logs `ui_action` (`200` / `400` / `401` / `403` / `422`) |
+| `POST /ui/digest/deliver` | UI Cookie + CSRF + Origin | Delivers queued deferred digest notifications immediately and logs `ui_action` (`200` / `401` / `403`) |
+| `POST /ui/digest/mark-read` | UI Cookie + CSRF + Origin | Marks queued deferred notifications as read and logs `ui_action` (`200` / `401` / `403`) |
+| `GET /dagu` | UI Cookie | `307` redirect to `/dagu/` (`303` → `/ui/login?next=/dagu/` for browser HTML, `401` otherwise) |
+| `ANY /dagu/{path:path}` | UI Cookie (+ Origin on writes) | Authenticated pass-through reverse proxy to `127.0.0.1:22080/dagu/*` injecting `Authorization: Basic` server-side, stripping gateway `Cookie` and upstream `WWW-Authenticate`, and streaming SSE cleanly |
+| `POST /v1/ui/tickets` | **Bridge `callback.token`** | Mints 30 s single-use launch URL (`http://127.0.0.1:22085/ui/auth?ticket=...`); rejects `PRINCIPAL_GATEWAY_TOKEN` with `403` (`200` / `400` / `403` / `404` / `503`) |
 | `GET /v1/overview` | Bearer | Authenticated control-plane snapshot (daemons, presence, agents/sessions, approvals/asks, `mypai_units`, `mypai_procs`, deferred digest, events, RPC telemetry; `200`) |
 | `GET /v1/mypai` | Bearer | Proxies `mypai-desktop-bridge` `GET /v1/mypai` (`mypai.target` slices, targets, timers, services; `200` / `503`) |
 | `GET /v1/proc` | Bearer | Proxies `mypai-desktop-bridge` `GET /v1/proc` (`mypai.slice` cgroup process tree; `200` / `503`) |
@@ -151,7 +164,7 @@ principal-ask -q "Any rollout notes before tagging?" --free-text
 
 ## 5. PostgreSQL Schema (`:5432`, `mypai_gateway`)
 
-`GatewayDatabase` (`src/mypai/gateway/db.py`) manages an `asyncpg` pool (`min_size=2`, `max_size=10`), applies migrations `001`–`006` idempotently (`schema_migrations`), and listens on `LISTEN principal_approval_resolved`:
+`GatewayDatabase` (`src/mypai/gateway/db.py`) manages an `asyncpg` pool (`min_size=2`, `max_size=10`), applies migrations `001`–`007` idempotently (`schema_migrations`), and listens on `LISTEN principal_approval_resolved`:
 
 | Migration / Table | Role & Key Columns |
 | :--- | :--- |
@@ -168,6 +181,7 @@ principal-ask -q "Any rollout notes before tagging?" --free-text
 | [`004_routing_parked_deferred.sql`](../src/mypai/gateway/migrations/004_routing_parked_deferred.sql) | Adds `parked` state + nullable `expires_at`, `ttl_remaining_seconds`, `parked_at`, `delegated_to`, `delegation_verdict` JSONB, `desktop_notification_id`, `routing_target`, `kind`, `answer`; creates `principal_deferred_notifications` (`source`, `title`, `body`, `priority`, `payload`, `created_at`, `delivered_at`) |
 | [`005_neutral_asks.sql`](../src/mypai/gateway/migrations/005_neutral_asks.sql) → `principal_asks` | Renames `principal_polls` → `principal_asks` (`idx_principal_asks_{status_expires,sent_ts,parked}`), defaults `kind` to `'ask'`, reserves `ui_surface JSONB` for Phase 7 A2UI, and adds `caller_type` & `llm` (`cloud\|local`) to `principal_gateway_events` |
 | [`006_session_attribution.sql`](../src/mypai/gateway/migrations/006_session_attribution.sql) | Adds `session_id TEXT` and `session_title TEXT` columns across `principal_approvals`, `principal_asks`, `principal_gateway_events`, and `principal_deferred_notifications`, plus partial `WHERE session_id IS NOT NULL` indexes on approvals, asks, and events |
+| [`007_ui_sessions.sql`](../src/mypai/gateway/migrations/007_ui_sessions.sql) → `principal_ui_sessions` | Persistent `:22085/ui` sessions (`session_hash` PK, `csrf_token`, `pw_fingerprint` for automatic password-rotation invalidation, `auth_method` `password\|ticket`, `created_at`, `last_seen_at`, `expires_at` with `24h` default TTL and `idx_principal_ui_sessions_expires`) |
 
 ### Database Reset & Embedding Re-init
 
@@ -175,7 +189,7 @@ principal-ask -q "Any rollout notes before tagging?" --free-text
 # Quick wipe: keep schema & extensions, clear test rows, reset AP-1 sequence
 systemctl --user stop mypai-gateway.service
 psql -h 127.0.0.1 -p 5432 -U postgres -d mypai_gateway -c \
-  "TRUNCATE principal_approvals, principal_asks, principal_chat_turns, principal_chat_summaries, principal_conversation_seeds, principal_deferred_notifications, principal_gateway_events, principal_inbound_dedup, principal_outbound_dedup, principal_pending_attachments RESTART IDENTITY; ALTER SEQUENCE principal_approval_seq RESTART WITH 1;"
+  "TRUNCATE principal_approvals, principal_asks, principal_chat_turns, principal_chat_summaries, principal_conversation_seeds, principal_deferred_notifications, principal_gateway_events, principal_inbound_dedup, principal_outbound_dedup, principal_pending_attachments, principal_ui_sessions RESTART IDENTITY; ALTER SEQUENCE principal_approval_seq RESTART WITH 1;"
 systemctl --user start mypai-gateway.service
 
 # Full drop & recreate (required when changing vector(1024) dimension in 001_initial.sql)
@@ -183,7 +197,7 @@ systemctl --user stop mypai-gateway.service
 psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -c "DROP DATABASE IF EXISTS mypai_gateway;"
 psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -c "CREATE DATABASE mypai_gateway;"
 psql -h 127.0.0.1 -p 5432 -U postgres -d mypai_gateway -c "CREATE EXTENSION IF NOT EXISTS vector; CREATE EXTENSION IF NOT EXISTS pgroonga;"
-systemctl --user start mypai-gateway.service   # auto-applies 001..006 migrations
+systemctl --user start mypai-gateway.service   # auto-applies 001..007 migrations
 ```
 
 ---

@@ -1,30 +1,39 @@
-"""Starlette HTTP API and read-only Control Plane Web UI for mypai-principal-gateway (127.0.0.1:22085)."""
+"""Starlette HTTP API and interactive Control Plane Web UI for mypai-principal-gateway (127.0.0.1:22085)."""
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import json
 import logging
 import re
-import secrets
+from collections.abc import AsyncIterator
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 
 from pydantic import BaseModel, Field, ValidationError, field_validator
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, JSONResponse, Response
+from starlette.responses import (
+    HTMLResponse,
+    JSONResponse,
+    RedirectResponse,
+    Response,
+    StreamingResponse,
+)
 from starlette.routing import Route
 
 from mypai.gateway.approvals import ApprovalService
 from mypai.gateway.backends import ChatController, WorkflowTrigger
 from mypai.gateway.channels.base import ChannelAdapter
 from mypai.gateway.config import GatewayConfig
+from mypai.gateway.dagu_proxy import DaguReverseProxy
 from mypai.gateway.db import GatewayDatabase
+from mypai.gateway.events import UiEventBus
 from mypai.gateway.formatting import (
     format_markdown_for_signal,
     format_spoiler_block,
@@ -35,7 +44,8 @@ from mypai.gateway.polls import PollService
 from mypai.gateway.presence import PrincipalPresenceState
 from mypai.gateway.routing import PrincipalRoutingEngine
 from mypai.gateway.sessions import NamedSessionManager, SessionDisabledError
-from mypai.gateway.ui import build_overview, render_control_plane_html
+from mypai.gateway.ui import build_overview, render_control_plane_html, render_login_html
+from mypai.gateway.ui_auth import UiAuthManager, UiSession, sanitize_next_path
 
 CallerType = Literal["workflow", "interactive-terminal", "headless-harness", "interactive-gui"]
 LlmOrigin = Literal["cloud", "local"]
@@ -51,6 +61,7 @@ _BRIDGE_CALLBACK_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"^/v1/asks/[^/]+/answer$"),
     re.compile(r"^/v1/presence/desktop$"),
     re.compile(r"^/v1/desktop/dismissed$"),
+    re.compile(r"^/v1/ui/tickets$"),
 )
 
 
@@ -317,13 +328,11 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
         app: Any,
         *,
         token: str,
-        ui_token: str,
         bridge_callback_token: str | None = None,
         bridge_callback_token_path: Path | None = None,
     ) -> None:
         super().__init__(app)
         self._token = token
-        self._ui_token = ui_token
         self._bridge_token_override = (bridge_callback_token or "").strip()
         self._bridge_token_path = bridge_callback_token_path
         self._cached_bridge_mtime: tuple[int, int] | None = None
@@ -350,13 +359,14 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
 
     async def dispatch(self, request: Request, call_next: Any) -> Response:
         path = request.url.path
-        if path in ("/health", "/ui"):
+        if (
+            path == "/health"
+            or path == "/ui"
+            or path.startswith("/ui/")
+            or path == "/dagu"
+            or path.startswith("/dagu/")
+        ):
             return await call_next(request)
-        if path == "/ui/overview":
-            supplied_ui = request.headers.get("x-ui-token", "").strip()
-            if supplied_ui and hmac.compare_digest(supplied_ui, self._ui_token):
-                return await call_next(request)
-            return JSONResponse({"error": "Invalid UI token"}, status_code=403)
 
         is_bridge_only = request.method == "POST" and any(
             pat.match(path) for pat in _BRIDGE_CALLBACK_PATTERNS
@@ -412,6 +422,9 @@ def create_http_app(
     routing: PrincipalRoutingEngine | None = None,
     workflows: WorkflowTrigger | None = None,
     media: MediaPipeline | None = None,
+    event_bus: UiEventBus | None = None,
+    ui_auth: UiAuthManager | None = None,
+    dagu_proxy_transport: Any = None,
     probe_external_overview: bool = True,
     bridge_callback_token: str | None = None,
     bridge_callback_token_path: Path | None = None,
@@ -419,12 +432,85 @@ def create_http_app(
 ) -> Starlette:
     """Build the Starlette ASGI app wired to gateway components."""
     started_at = datetime.now(timezone.utc)
-    ui_token = secrets.token_urlsafe(24)
+    bus = event_bus or UiEventBus()
+    auth_mgr = ui_auth or UiAuthManager(
+        db=db,
+        ui_password=config.ui_password,
+        username=config.ui.username,
+        session_ttl_seconds=config.ui.session_ttl_seconds,
+        ticket_ttl_seconds=config.ui.ticket_ttl_seconds,
+        cookie_name=config.ui.cookie_name,
+    )
+    dagu_proxy = DaguReverseProxy(config, auth_mgr, transport=dagu_proxy_transport)
+    if db is not None and hasattr(db, "set_on_gateway_event"):
+        db.set_on_gateway_event(lambda topic, data: bus.publish(topic, data))
+
     effective_bridge_token_path = (
         bridge_callback_token_path
         if bridge_callback_token_path is not None
         else (config.presence.desktop_bridge_socket.parent / "callback.token")
     )
+
+    _ui_sec_headers = {
+        "Cache-Control": "no-store",
+        "X-Frame-Options": "DENY",
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
+    }
+
+    async def _require_ui_session(
+        request: Request,
+        *,
+        allow_html_redirect: bool = False,
+    ) -> tuple[UiSession | None, Response | None]:
+        if not config.ui.enabled:
+            return None, JSONResponse({"error": "Control-plane UI is disabled"}, status_code=404)
+        if not auth_mgr.configured:
+            return None, JSONResponse(
+                {"error": "Gateway UI password is not configured (fail closed)"},
+                status_code=503,
+            )
+        session = await auth_mgr.validate_request_cookie(request)
+        if session is not None:
+            return session, None
+        accept = request.headers.get("accept", "")
+        has_auth = bool(request.headers.get("authorization", "").strip())
+        if allow_html_redirect and "text/html" in accept and not has_auth:
+            next_q = sanitize_next_path(request.url.path)
+            return None, RedirectResponse(
+                url=f"/ui/login?{urlencode({'next': next_q})}",
+                status_code=303,
+                headers={"Cache-Control": "no-store"},
+            )
+        return None, JSONResponse({"error": "UI authentication required"}, status_code=401)
+
+    async def _require_ui_mutation(request: Request) -> tuple[UiSession | None, Response | None]:
+        session, err = await _require_ui_session(request, allow_html_redirect=False)
+        if err is not None or session is None:
+            return None, err
+        ok, reason = UiAuthManager.verify_mutation_guards(request, session)
+        if not ok:
+            return None, JSONResponse({"error": reason}, status_code=403)
+        return session, None
+
+    async def _log_ui_mutation(
+        action: str,
+        summary: str,
+        payload: dict[str, Any] | None = None,
+    ) -> None:
+        if db is None or not hasattr(db, "insert_gateway_event"):
+            return
+        try:
+            await db.insert_gateway_event(
+                event_kind="ui_action",
+                source="ui",
+                channel="ui",
+                summary=f"[ui:{action}] {summary}",
+                payload={"action": action, **(payload or {})},
+                ttl_seconds=config.gateway_event_ttl_seconds,
+            )
+        except Exception:
+            log.debug("Could not log UI mutation event", exc_info=True)
 
     async def health(_request: Request) -> JSONResponse:
         db_ok = await db.ping()
@@ -440,20 +526,164 @@ def create_http_app(
             status_code=200 if db_ok else 503,
         )
 
-    async def ui_page(_request: Request) -> Response:
+    async def ui_login_get(request: Request) -> Response:
         if not config.ui.enabled:
             return JSONResponse({"error": "Control-plane UI is disabled"}, status_code=404)
+        if not auth_mgr.configured:
+            return JSONResponse(
+                {"error": "Gateway UI password is not configured (fail closed)"},
+                status_code=503,
+            )
+        next_path = sanitize_next_path(request.query_params.get("next"))
+        existing = await auth_mgr.validate_request_cookie(request)
+        if existing is not None:
+            return RedirectResponse(url=next_path, status_code=303, headers=_ui_sec_headers)
+        err_code = request.query_params.get("error", "").strip()
+        err_msg = {
+            "invalid": "Invalid username or password.",
+            "ticket_expired": "Launch ticket expired or already used. Please sign in.",
+        }.get(err_code)
         return HTMLResponse(
-            render_control_plane_html(ui_token),
-            headers={
-                "Cache-Control": "no-store",
-                "X-Frame-Options": "DENY",
-                "X-Content-Type-Options": "nosniff",
-                "Referrer-Policy": "no-referrer",
-            },
+            render_login_html(
+                error=err_msg,
+                next_path=next_path,
+                default_username=auth_mgr.username,
+            ),
+            headers=_ui_sec_headers,
         )
 
-    async def _overview_response() -> JSONResponse:
+    async def ui_login_post(request: Request) -> Response:
+        if not config.ui.enabled:
+            return JSONResponse({"error": "Control-plane UI is disabled"}, status_code=404)
+        if not auth_mgr.configured:
+            return JSONResponse(
+                {"error": "Gateway UI password is not configured (fail closed)"},
+                status_code=503,
+            )
+        content_type = request.headers.get("content-type", "").lower()
+        username = ""
+        password = ""
+        next_path = "/ui"
+        if "application/json" in content_type:
+            try:
+                body = await request.json()
+                if isinstance(body, dict):
+                    username = str(body.get("username") or "")
+                    password = str(body.get("password") or "")
+                    next_path = sanitize_next_path(str(body.get("next") or "/ui"))
+            except Exception:
+                return JSONResponse({"error": "Invalid JSON body"}, status_code=400)
+        else:
+            form = await request.form()
+            username = str(form.get("username") or "")
+            password = str(form.get("password") or "")
+            next_path = sanitize_next_path(str(form.get("next") or "/ui"))
+
+        if not auth_mgr.verify_credentials(username, password):
+            if "application/json" in content_type:
+                return JSONResponse({"error": "Invalid credentials"}, status_code=401)
+            return HTMLResponse(
+                render_login_html(
+                    error="Invalid username or password.",
+                    next_path=next_path,
+                    default_username=auth_mgr.username,
+                ),
+                status_code=401,
+                headers=_ui_sec_headers,
+            )
+
+        raw_token, session = await auth_mgr.create_session(auth_method="password")
+        await _log_ui_mutation("login", f"UI login via password ({auth_mgr.username})")
+        if "application/json" in content_type:
+            resp: Response = JSONResponse(
+                {"ok": True, "csrf_token": session.csrf_token, "next": next_path},
+                headers=_ui_sec_headers,
+            )
+        else:
+            resp = RedirectResponse(url=next_path, status_code=303, headers=_ui_sec_headers)
+        auth_mgr.set_session_cookie(resp, raw_token)
+        return resp
+
+    async def ui_auth_ticket(request: Request) -> Response:
+        if not config.ui.enabled:
+            return JSONResponse({"error": "Control-plane UI is disabled"}, status_code=404)
+        if not auth_mgr.configured:
+            return JSONResponse(
+                {"error": "Gateway UI password is not configured (fail closed)"},
+                status_code=503,
+            )
+        ticket = request.query_params.get("ticket", "")
+        next_path = auth_mgr.consume_ticket(ticket)
+        if next_path is None:
+            accept = request.headers.get("accept", "")
+            if "text/html" in accept:
+                return RedirectResponse(
+                    url="/ui/login?error=ticket_expired",
+                    status_code=303,
+                    headers=_ui_sec_headers,
+                )
+            return JSONResponse(
+                {"error": "Invalid or expired launch ticket"},
+                status_code=401,
+                headers=_ui_sec_headers,
+            )
+        raw_token, _session = await auth_mgr.create_session(auth_method="ticket")
+        await _log_ui_mutation("login", "UI login via desktop-bridge one-time ticket")
+        resp = RedirectResponse(url=next_path, status_code=303, headers=_ui_sec_headers)
+        auth_mgr.set_session_cookie(resp, raw_token)
+        return resp
+
+    async def ui_logout(request: Request) -> Response:
+        session, err = await _require_ui_mutation(request)
+        if err is not None or session is None:
+            return err or JSONResponse({"error": "Unauthorized"}, status_code=401)
+        await auth_mgr.revoke_session(session.session_hash)
+        await _log_ui_mutation("logout", "UI session signed out")
+        resp = JSONResponse({"ok": True}, headers=_ui_sec_headers)
+        auth_mgr.clear_session_cookie(resp)
+        return resp
+
+    async def create_ui_ticket(request: Request) -> JSONResponse:
+        if not config.ui.enabled:
+            return JSONResponse({"error": "Control-plane UI is disabled"}, status_code=404)
+        if not auth_mgr.configured:
+            return JSONResponse(
+                {"error": "Gateway UI password is not configured (fail closed)"},
+                status_code=503,
+            )
+        next_path = "/ui"
+        try:
+            raw_body = await request.body()
+            if raw_body.strip():
+                parsed = json.loads(raw_body)
+                if isinstance(parsed, dict) and isinstance(parsed.get("next"), str):
+                    next_path = parsed["next"]
+        except Exception:
+            return JSONResponse({"error": "Invalid JSON body"}, status_code=400)
+        token, safe_next, ttl = auth_mgr.mint_ticket(next_path)
+        base_url = f"http://{config.host}:{config.port}"
+        launch_url = f"{base_url}/ui/auth?{urlencode({'ticket': token})}"
+        return JSONResponse(
+            {
+                "ok": True,
+                "ticket": token,
+                "url": launch_url,
+                "next": safe_next,
+                "expires_in": ttl,
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def ui_page(request: Request) -> Response:
+        session, err = await _require_ui_session(request, allow_html_redirect=True)
+        if err is not None or session is None:
+            return err or JSONResponse({"error": "Unauthorized"}, status_code=401)
+        return HTMLResponse(
+            render_control_plane_html(session.csrf_token),
+            headers=_ui_sec_headers,
+        )
+
+    async def _overview_response(*, include_host: bool = True) -> JSONResponse:
         payload = await build_overview(
             config=config,
             db=db,
@@ -467,16 +697,286 @@ def create_http_app(
             workflows=workflows,
             started_at=started_at,
             probe_external=probe_external_overview,
+            include_host=include_host,
+            last_event_ts=bus.last_event_ts,
         )
         return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 
-    async def ui_overview(_request: Request) -> JSONResponse:
-        if not config.ui.enabled:
-            return JSONResponse({"error": "Control-plane UI is disabled"}, status_code=404)
-        return await _overview_response()
+    async def ui_overview(request: Request) -> Response:
+        _session, err = await _require_ui_session(request, allow_html_redirect=False)
+        if err is not None:
+            return err
+        include_host_raw = request.query_params.get("include_host", "1").strip().lower()
+        include_host = include_host_raw not in ("0", "false", "no")
+        return await _overview_response(include_host=include_host)
+
+    async def ui_events(request: Request) -> Response:
+        _session, err = await _require_ui_session(request, allow_html_redirect=False)
+        if err is not None:
+            return err
+
+        async def _stream() -> AsyncIterator[str]:
+            init_payload = json.dumps(
+                {
+                    "seq": bus.last_seq,
+                    "ts": bus.last_event_ts or datetime.now(timezone.utc).isoformat(),
+                },
+                separators=(",", ":"),
+            )
+            yield f"event: connected\ndata: {init_payload}\n\n"
+            async with bus.subscribe() as queue:
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    try:
+                        evt = await asyncio.wait_for(queue.get(), timeout=25.0)
+                        yield evt.format_sse()
+                    except asyncio.TimeoutError:
+                        yield ": keepalive\n\n"
+
+        return StreamingResponse(
+            _stream(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    async def _execute_ui_action(body: dict[str, Any]) -> JSONResponse:
+        action = str(body.get("action") or "").strip().lower()
+        req_id = str(body.get("request_id") or "").strip()
+        note = str(body.get("note")).strip() if body.get("note") is not None else None
+        if note == "":
+            note = None
+
+        if action in ("approve", "deny", "cancel_approval"):
+            if not req_id:
+                return JSONResponse({"error": "request_id is required"}, status_code=422)
+            decision = (
+                "approved" if action == "approve" else "denied" if action == "deny" else "cancelled"
+            )
+            resolved = await approvals.resolve_approval(
+                req_id,
+                decision=decision,
+                resolved_by="ui",
+                note=note,
+            )
+            if resolved is None:
+                existing = await approvals.get_approval(req_id)
+                if existing is None:
+                    return JSONResponse({"error": "Approval not found"}, status_code=404)
+                return JSONResponse(
+                    {"error": "Approval already finalized", "approval": existing},
+                    status_code=409,
+                )
+            if routing is not None:
+                try:
+                    await routing.desktop_bridge.close_request(req_id)
+                except Exception:
+                    pass
+            await _log_ui_mutation(
+                action,
+                f"{decision} approval {req_id}",
+                {"request_id": req_id, "decision": decision, "note": note},
+            )
+            bus.publish("approvals", {"request_id": req_id, "status": decision})
+            return JSONResponse({"ok": True, "action": action, "approval": resolved})
+
+        if action == "answer_ask":
+            if polls is None:
+                return JSONResponse({"error": "Ask service not configured"}, status_code=503)
+            if not req_id:
+                return JSONResponse({"error": "request_id is required"}, status_code=422)
+            raw_opts = body.get("selected_options")
+            selected_options = [str(x) for x in raw_opts] if isinstance(raw_opts, list) else None
+            answer_text = (
+                str(body.get("answer")).strip() if body.get("answer") is not None else None
+            )
+            if answer_text == "":
+                answer_text = None
+            raw_answers = body.get("answers")
+            answers_dict = raw_answers if isinstance(raw_answers, dict) else None
+            if not selected_options and not answer_text and not answers_dict:
+                return JSONResponse(
+                    {"error": "Provide answer, selected_options, or answers"},
+                    status_code=422,
+                )
+            res = await polls.answer_poll(
+                req_id,
+                selected_options=selected_options,
+                answer=answer_text,
+                answers=answers_dict,
+                resolved_by="ui",
+            )
+            if res is None:
+                existing = await polls.get_poll(req_id)
+                if existing is None:
+                    return JSONResponse({"error": "Ask not found"}, status_code=404)
+                return JSONResponse(
+                    {"error": "Ask already finalized", "ask": existing},
+                    status_code=409,
+                )
+            if routing is not None:
+                try:
+                    await routing.desktop_bridge.close_request(req_id)
+                except Exception:
+                    pass
+            await _log_ui_mutation(
+                action,
+                f"answered ask {req_id}",
+                {"request_id": req_id, "answer": answer_text, "selected_options": selected_options},
+            )
+            bus.publish("asks", {"request_id": req_id, "status": "answered"})
+            return JSONResponse({"ok": True, "action": action, "ask": res})
+
+        if action == "cancel_ask":
+            if polls is None:
+                return JSONResponse({"error": "Ask service not configured"}, status_code=503)
+            if not req_id:
+                return JSONResponse({"error": "request_id is required"}, status_code=422)
+            closed = await polls.close_poll(req_id, status="cancelled", resolved_by="ui")
+            if closed is None:
+                existing = await polls.get_poll(req_id)
+                if existing is None:
+                    return JSONResponse({"error": "Ask not found"}, status_code=404)
+                return JSONResponse(
+                    {"error": "Ask already finalized", "ask": existing},
+                    status_code=409,
+                )
+            if routing is not None:
+                try:
+                    await routing.desktop_bridge.close_request(req_id)
+                except Exception:
+                    pass
+            await _log_ui_mutation(action, f"cancelled ask {req_id}", {"request_id": req_id})
+            bus.publish("asks", {"request_id": req_id, "status": "cancelled"})
+            return JSONResponse({"ok": True, "action": action, "ask": closed})
+
+        if action == "park":
+            if routing is not None:
+                res = await routing.park_pending(
+                    request_id=req_id or None,
+                    reason="ui_park",
+                    note=note,
+                )
+            else:
+                p_app = await approvals.park_pending(request_id=req_id or None)
+                p_ask = await polls.park_pending(request_id=req_id or None) if polls else []
+                res = {
+                    "ok": True,
+                    "request_id": req_id or None,
+                    "parked_approvals": len(p_app),
+                    "parked_polls": len(p_ask),
+                }
+            await _log_ui_mutation(
+                action,
+                f"parked {req_id or 'all pending requests'}",
+                {"request_id": req_id or None},
+            )
+            bus.publish("approvals", {"action": "park", "request_id": req_id or None})
+            bus.publish("asks", {"action": "park", "request_id": req_id or None})
+            return JSONResponse({"ok": True, "action": action, "result": res})
+
+        if action == "unpark":
+            if routing is not None:
+                res = await routing.unpark_all(trigger="ui")
+            else:
+                u_app = await approvals.unpark_all()
+                u_ask = await polls.unpark_all() if polls else []
+                res = {"unparked_approvals": len(u_app), "unparked_polls": len(u_ask)}
+            await _log_ui_mutation(
+                action, "resumed parked requests", res if isinstance(res, dict) else {}
+            )
+            bus.publish("approvals", {"action": "unpark"})
+            bus.publish("asks", {"action": "unpark"})
+            return JSONResponse({"ok": True, "action": action, "result": res})
+
+        if action == "set_dnd":
+            if presence is None:
+                return JSONResponse({"error": "Presence state not configured"}, status_code=503)
+            enabled = bool(body.get("enabled"))
+            dur_raw = body.get("duration_seconds")
+            duration_s = int(dur_raw) if dur_raw is not None else None
+            snap = presence.set_manual_dnd(enabled, duration_seconds=duration_s)
+            await _log_ui_mutation(
+                action,
+                f"manual DND {'enabled' if enabled else 'disabled'}",
+                {"enabled": enabled, "duration_seconds": duration_s},
+            )
+            bus.publish("presence", snap)
+            return JSONResponse({"ok": True, "action": action, "presence": snap})
+
+        if action in ("deliver_digest", "mark_digest_read"):
+            if routing is None:
+                return JSONResponse({"error": "Routing engine not configured"}, status_code=503)
+            items = await routing.consume_deferred_digest()
+            delivered_count = len(items)
+            if action == "deliver_digest" and items:
+                lines = [f"📬 **Deferred Digest ({delivered_count})**"]
+                for item in items[:25]:
+                    src = item.get("source") or "gateway"
+                    title = item.get("title") or ""
+                    body_txt = (item.get("body") or "").strip()
+                    label = f"**{title}** — {body_txt}" if title else body_txt
+                    lines.append(f"• `[{src}]` {label[:220]}")
+                digest_text = "\n".join(lines)
+                try:
+                    await channel.send_message(digest_text, text_mode="styled")
+                except Exception as exc:
+                    log.warning("UI deliver_digest Signal send failed: %s", exc)
+            await _log_ui_mutation(
+                action,
+                f"{'delivered' if action == 'deliver_digest' else 'marked read'} {delivered_count} deferred item(s)",
+                {"count": delivered_count},
+            )
+            bus.publish("digest", {"action": action, "count": delivered_count})
+            return JSONResponse({"ok": True, "action": action, "count": delivered_count})
+
+        return JSONResponse({"error": f"Unsupported UI action: {action!r}"}, status_code=422)
+
+    async def ui_actions(request: Request) -> Response:
+        _session, err = await _require_ui_mutation(request)
+        if err is not None:
+            return err
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"error": "Invalid JSON body"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "JSON body must be an object"}, status_code=400)
+        return await _execute_ui_action(body)
+
+    async def ui_presence(request: Request) -> Response:
+        _session, err = await _require_ui_mutation(request)
+        if err is not None:
+            return err
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"error": "Invalid JSON body"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "JSON body must be an object"}, status_code=400)
+        return await _execute_ui_action({"action": "set_dnd", **body})
+
+    async def ui_digest_deliver(request: Request) -> Response:
+        _session, err = await _require_ui_mutation(request)
+        if err is not None:
+            return err
+        return await _execute_ui_action({"action": "deliver_digest"})
+
+    async def ui_digest_mark_read(request: Request) -> Response:
+        _session, err = await _require_ui_mutation(request)
+        if err is not None:
+            return err
+        return await _execute_ui_action({"action": "mark_digest_read"})
+
+    async def dagu_proxy_handler(request: Request) -> Response:
+        return await dagu_proxy.handle(request)
 
     async def api_overview(_request: Request) -> JSONResponse:
-        return await _overview_response()
+        return await _overview_response(include_host=True)
 
     async def api_mypai_units(_request: Request) -> JSONResponse:
         if routing is None:
@@ -792,6 +1292,9 @@ def create_http_app(
                 log.debug("Failed to record approval gateway event", exc_info=True)
 
         # Already resolved (e.g. controller auto-approve/deny) or PARKED (TTL paused)
+        bus.publish(
+            "approvals", {"request_id": approval.get("id"), "status": approval.get("status")}
+        )
         if approval.get("status") != "pending":
             status_code = 202 if approval.get("status") == "parked" else 200
             return JSONResponse(approval, status_code=status_code)
@@ -842,6 +1345,7 @@ def create_http_app(
                 {"error": "Approval already finalized", "approval": existing},
                 status_code=409,
             )
+        bus.publish("approvals", {"request_id": approval_id, "status": resolved.get("status")})
         return JSONResponse(resolved)
 
     async def cancel_approval(request: Request) -> JSONResponse:
@@ -859,6 +1363,7 @@ def create_http_app(
                 {"error": "Approval already finalized", "approval": existing},
                 status_code=409,
             )
+        bus.publish("approvals", {"request_id": approval_id, "status": "cancelled"})
         return JSONResponse(resolved)
 
     async def create_ask(request: Request) -> JSONResponse:
@@ -989,6 +1494,7 @@ def create_http_app(
                 {"error": "Ask already finalized", "ask": existing},
                 status_code=409,
             )
+        bus.publish("asks", {"request_id": ask_id, "status": "cancelled"})
         return JSONResponse(closed)
 
     async def list_conversations(_request: Request) -> JSONResponse:
@@ -1091,6 +1597,7 @@ def create_http_app(
         )
         snap = presence.snapshot()
         snap["returned_from_afk"] = returned
+        bus.publish("presence", snap)
         return JSONResponse(snap)
 
     async def set_dnd(request: Request) -> JSONResponse:
@@ -1100,9 +1607,9 @@ def create_http_app(
             body = ManualDndRequest.model_validate(await request.json())
         except (ValidationError, ValueError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=422)
-        return JSONResponse(
-            presence.set_manual_dnd(body.enabled, duration_seconds=body.duration_seconds)
-        )
+        snap = presence.set_manual_dnd(body.enabled, duration_seconds=body.duration_seconds)
+        bus.publish("presence", snap)
+        return JSONResponse(snap)
 
     async def answer_ask(request: Request) -> JSONResponse:
         if polls is None:
@@ -1123,6 +1630,7 @@ def create_http_app(
             return JSONResponse(
                 {"error": f"Ask {ask_id} not found or already resolved"}, status_code=409
             )
+        bus.publish("asks", {"request_id": ask_id, "status": res.get("status")})
         return JSONResponse(res)
 
     async def desktop_dismissed(request: Request) -> JSONResponse:
@@ -1327,7 +1835,27 @@ def create_http_app(
     routes = [
         Route("/health", health, methods=["GET"]),
         Route("/ui", ui_page, methods=["GET"]),
+        Route("/ui/login", ui_login_get, methods=["GET"]),
+        Route("/ui/login", ui_login_post, methods=["POST"]),
+        Route("/ui/auth", ui_auth_ticket, methods=["GET"]),
+        Route("/ui/logout", ui_logout, methods=["POST"]),
         Route("/ui/overview", ui_overview, methods=["GET"]),
+        Route("/ui/events", ui_events, methods=["GET"]),
+        Route("/ui/actions", ui_actions, methods=["POST"]),
+        Route("/ui/presence", ui_presence, methods=["POST"]),
+        Route("/ui/digest/deliver", ui_digest_deliver, methods=["POST"]),
+        Route("/ui/digest/mark-read", ui_digest_mark_read, methods=["POST"]),
+        Route(
+            "/dagu",
+            dagu_proxy_handler,
+            methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"],
+        ),
+        Route(
+            "/dagu/{path:path}",
+            dagu_proxy_handler,
+            methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"],
+        ),
+        Route("/v1/ui/tickets", create_ui_ticket, methods=["POST"]),
         Route("/v1/overview", api_overview, methods=["GET"]),
         Route("/v1/mypai", api_mypai_units, methods=["GET"]),
         Route("/v1/proc", api_mypai_procs, methods=["GET"]),
@@ -1366,9 +1894,11 @@ def create_http_app(
         Middleware(
             BearerAuthMiddleware,
             token=config.bearer_token,
-            ui_token=ui_token,
             bridge_callback_token=bridge_callback_token,
             bridge_callback_token_path=effective_bridge_token_path,
         )
     ]
-    return Starlette(routes=routes, middleware=middleware, lifespan=lifespan)
+    app = Starlette(routes=routes, middleware=middleware, lifespan=lifespan)
+    app.state.event_bus = bus
+    app.state.ui_auth = auth_mgr
+    return app

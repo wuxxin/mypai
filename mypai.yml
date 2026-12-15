@@ -169,6 +169,7 @@ services:
       HF_TOKEN: null
       SIGNAL_OWNER_UUID: "kpxc://mypai/mypai@principal-signal-owner.localhost"
       SIGNAL_REST_TOKEN: "kpxc://mypai/mypai@signal-rest-api.localhost"
+      PRINCIPAL_GATEWAY_UI_PASSWORD: "kpxc://mypai/mypai@gateway-ui.localhost"
     unit:
       after:
         - mypai-desktop-bridge.service
@@ -347,14 +348,14 @@ profiles:
 hooks:
   run_uninstall_before_install: true
   host_uninstall:
-    - 'rm -f "$HOME/.local/bin/"{omp,agy,lifeos,omp-call,agy-call,ephemeral-omp,ephemeral-agy,ephemeral-lifeos,mypai-desktop-bridge,mypai-dbus-secrets-proxy,signal-ctl,principal-notify,principal-approval,principal-ask}'
+    - 'rm -f "$HOME/.local/bin/"{omp,agy,lifeos,omp-call,agy-call,ephemeral-omp,ephemeral-agy,ephemeral-lifeos,mypai-desktop-bridge,mypai-dbus-secrets-proxy,mypai-ui-open,signal-ctl,principal-notify,principal-approval,principal-ask}'
     - 'rm -rf "$HOME/.local/share/mypai/src"'
   host_install:
     - 'mkdir -p "$HOME/.local/bin" "$HOME/.local/share/mypai/src"'
     - 'rm -rf "$HOME/.local/share/mypai/src/mypai" && cp -rf "${LAUNCHER_INSTALL_SOURCE:-.}/src/mypai" "$HOME/.local/share/mypai/src/mypai" && find "$HOME/.local/share/mypai/src/mypai" -type d -name __pycache__ -exec rm -rf {} +'
-    - 'for s in omp agy lifeos omp-call agy-call mypai-desktop-bridge mypai-dbus-secrets-proxy signal-ctl principal-notify principal-approval principal-ask; do cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/$s" "$HOME/.local/bin/$s" && chmod +x "$HOME/.local/bin/$s"; done'
+    - 'for s in omp agy lifeos omp-call agy-call mypai-desktop-bridge mypai-dbus-secrets-proxy mypai-ui-open signal-ctl principal-notify principal-approval principal-ask; do cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/$s" "$HOME/.local/bin/$s" && chmod +x "$HOME/.local/bin/$s"; done'
   uninstall:
-    - 'rm -f "$HOME/.local/bin/"{arbor,coordinator,executor,openadapt,review-research,run-research,membank-ctl,claude,omp,agy,lifeos,omp-call,agy-call,ephemeral-omp,ephemeral-agy,ephemeral-lifeos,lifeos-state-prune,local-tools-mcp,peers-mcp,mypai-principal-gateway,mypai-desktop-bridge,mypai-dbus-secrets-proxy,principal-mcp,principal-notify,principal-approval,principal-ask,workflow-mcp,workflow-approval,workflow-notify,dagu-omp,dagu-agy,dagu-lifeos,dagu-approval,dagu-notify}'
+    - 'rm -f "$HOME/.local/bin/"{arbor,coordinator,executor,openadapt,review-research,run-research,membank-ctl,claude,omp,agy,lifeos,omp-call,agy-call,ephemeral-omp,ephemeral-agy,ephemeral-lifeos,lifeos-state-prune,local-tools-mcp,peers-mcp,mypai-principal-gateway,mypai-desktop-bridge,mypai-dbus-secrets-proxy,mypai-ui-open,principal-mcp,principal-notify,principal-approval,principal-ask,workflow-mcp,workflow-approval,workflow-notify,dagu-omp,dagu-agy,dagu-lifeos,dagu-approval,dagu-notify}'
     - 'rm -rf "$HOME/.local/share/mypai/src" "$OMP_PYTHON_VENV"'
   install:
     - 'mkdir -p "$HOME/.local/bin" "$HOME/.local/share/mypai/src" "$HOME/.omp/agent" "$HOME/.gemini/config" "$HOME/.gemini/antigravity" "$HOME/.config/dagu/dags" "$HOME/.config/mypai"'
@@ -376,7 +377,7 @@ hooks:
     - 'uv pip install --python "$OMP_PYTHON_VENV/bin/python" "openadapt[browser,capture]" "arbor-agent[mcp]"'
     - 'cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/membank-ctl" "$HOME/.local/bin/membank-ctl" && chmod +x "$HOME/.local/bin/membank-ctl"'
     - 'cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/claude-shim.py" "$HOME/.local/bin/claude" && chmod +x "$HOME/.local/bin/claude"'
-    - 'for s in omp agy lifeos omp-call agy-call lifeos-state-prune local-tools-mcp peers-mcp mypai-principal-gateway mypai-desktop-bridge mypai-dbus-secrets-proxy principal-mcp principal-notify principal-approval principal-ask workflow-mcp workflow-approval workflow-notify; do cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/$s" "$HOME/.local/bin/$s" && chmod +x "$HOME/.local/bin/$s"; done'
+    - 'for s in omp agy lifeos omp-call agy-call lifeos-state-prune local-tools-mcp peers-mcp mypai-principal-gateway mypai-desktop-bridge mypai-dbus-secrets-proxy mypai-ui-open principal-mcp principal-notify principal-approval principal-ask workflow-mcp workflow-approval workflow-notify; do cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/$s" "$HOME/.local/bin/$s" && chmod +x "$HOME/.local/bin/$s"; done'
     - 'if [ -f "${LAUNCHER_INSTALL_SOURCE:-.}/config/gateway.yml" ]; then cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/config/gateway.yml" "$HOME/.config/mypai/gateway.yml"; fi'
     - 'if [ -f "${LAUNCHER_INSTALL_SOURCE:-.}/workflows/dagu/config.yaml" ]; then cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/workflows/dagu/config.yaml" "$HOME/.config/dagu/config.yaml"; fi'
     - 'if [ -f "${LAUNCHER_INSTALL_SOURCE:-.}/workflows/dagu/base.yaml" ]; then cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/workflows/dagu/base.yaml" "$HOME/.config/dagu/base.yaml"; fi'
@@ -405,3 +406,12 @@ desktop:
     exec: "~/.local/bin/antigravity --open-url %U"
     mime_types: ["x-scheme-handler/antigravity"]
     no_display: true
+  - id: mypai-control-plane
+    name: "MyPAI Control Plane"
+    comment: "Open the MyPAI Principal Gateway Control Plane (:22085/ui)"
+    exec: "~/.local/bin/mypai-ui-open"
+    try_exec: "~/.local/bin/mypai-ui-open"
+    icon: preferences-system
+    categories: "Utility;System;"
+    terminal: false
+    startup_notify: false

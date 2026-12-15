@@ -341,6 +341,7 @@ class DesktopBridgeService:
             on_lock_changed=self._on_lock_changed,
         )
         self._dialog_launcher = dialog_launcher
+        self._url_opener: Callable[[str], Any] | None = None
         self._http_client = http_client
         self._owns_http = http_client is None
         self.system_ops = system_ops or SystemOpsManager(
@@ -582,6 +583,11 @@ class DesktopBridgeService:
                 await self.close_request(req_id)
             return
 
+        if action_key.startswith("open_ui:"):
+            next_path = action_key.split(":", 1)[1].strip() or "/ui"
+            await self.open_control_plane_ui(next_path)
+            return
+
         if action_key.startswith(("details:", "answer:")):
             req_id = action_key.split(":", 1)[1]
             spec = dict(tracked.dialog) if (tracked and tracked.dialog) else {}
@@ -595,6 +601,33 @@ class DesktopBridgeService:
                 }
             spec.setdefault("request_id", req_id)
             self._spawn_dialog_task(req_id, spec)
+
+    async def open_control_plane_ui(self, next_path: str = "/ui") -> dict[str, Any]:
+        """Mint a 30s one-time UI launch ticket via gateway callback.token and open in browser."""
+        clean_next = (
+            next_path.strip() if isinstance(next_path, str) and next_path.strip() else "/ui"
+        )
+        res = await self._gateway_post("/v1/ui/tickets", {"next": clean_next})
+        if not isinstance(res, dict) or not res.get("url"):
+            return {"ok": False, "error": "Failed to mint UI launch ticket from gateway"}
+        url = str(res["url"])
+        try:
+            opener = getattr(self, "_url_opener", None)
+            if callable(opener):
+                opener(url)
+            else:
+                await asyncio.create_subprocess_exec(
+                    "xdg-open",
+                    url,
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+        except Exception as exc:
+            log.warning("Failed to launch browser via xdg-open: %s", exc)
+            return {"ok": False, "error": f"xdg-open failed: {exc}", "url": url}
+        return {"ok": True, "url": url, "expires_in": res.get("expires_in")}
 
     async def handle_notification_closed(self, notification_id: int, reason: int) -> None:
         tracked = self._notifications.pop(notification_id, None)
@@ -856,6 +889,20 @@ def create_bridge_app(service: DesktopBridgeService) -> Starlette:
         except Exception as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
 
+    async def post_ui_open(request: Request) -> JSONResponse:
+        next_path = "/ui"
+        try:
+            raw_body = await request.body()
+            if raw_body.strip():
+                parsed = json.loads(raw_body)
+                if isinstance(parsed, dict) and isinstance(parsed.get("next"), str):
+                    next_path = parsed["next"]
+        except Exception:
+            return JSONResponse({"ok": False, "error": "Invalid JSON body"}, status_code=400)
+        res = await service.open_control_plane_ui(next_path)
+        status = 200 if res.get("ok") else 502
+        return JSONResponse(res, status_code=status)
+
     routes = [
         Route("/health", health, methods=["GET"]),
         Route("/v1/presence", get_presence, methods=["GET"]),
@@ -864,6 +911,7 @@ def create_bridge_app(service: DesktopBridgeService) -> Starlette:
         Route("/v1/notifications", post_notify, methods=["POST"]),
         Route("/v1/notifications/{nid:int}/close", post_close_notification, methods=["POST"]),
         Route("/v1/requests/{request_id}/close", post_close_request, methods=["POST"]),
+        Route("/v1/ui/open", post_ui_open, methods=["POST"]),
         Route("/v1/system/preflight", post_system_preflight, methods=["POST"]),
         Route("/v1/system/restart", post_system_restart, methods=["POST"]),
         Route("/v1/system/upgrade", post_system_upgrade, methods=["POST"]),

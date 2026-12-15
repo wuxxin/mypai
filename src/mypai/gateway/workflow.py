@@ -61,7 +61,7 @@ class DaguWorkflowTrigger:
             auth = httpx.BasicAuth(config.dagu_auth_user, config.dagu_auth_password)
         self._owns_client = client is None
         self._client = client or httpx.AsyncClient(
-            base_url=self._base,
+            base_url=f"{self._base}/",
             auth=auth,
             timeout=httpx.Timeout(15.0, connect=5.0),
         )
@@ -72,7 +72,7 @@ class DaguWorkflowTrigger:
 
     async def _fetch_dag_queue(self, name: str) -> str:
         try:
-            resp = await self._client.get(f"/api/v1/dags/{quote(name, safe='')}")
+            resp = await self._client.get(f"api/v1/dags/{quote(name, safe='')}")
             if resp.status_code == 200:
                 detail = resp.json()
                 dag_obj = detail.get("dag") if isinstance(detail, dict) else None
@@ -85,7 +85,7 @@ class DaguWorkflowTrigger:
     async def list_workflows(self) -> str:
         """List available Dagu DAG definitions grouped by queue, formatted for Signal styled mode."""
         try:
-            resp = await self._client.get("/api/v1/dags", params={"perPage": 50})
+            resp = await self._client.get("api/v1/dags", params={"perPage": 50})
             resp.raise_for_status()
             data = resp.json()
         except httpx.HTTPError as exc:
@@ -162,7 +162,7 @@ class DaguWorkflowTrigger:
 
         encoded = quote(clean_name, safe="")
         try:
-            resp = await self._client.post(f"/api/v1/dags/{encoded}/enqueue", json=body)
+            resp = await self._client.post(f"api/v1/dags/{encoded}/enqueue", json=body)
             if resp.status_code == 404:
                 return f"⛔ **Not found** · workflow `{clean_name}` (use `/workflow list`)"
             resp.raise_for_status()
@@ -180,7 +180,7 @@ class DaguWorkflowTrigger:
     async def active_runs(self) -> list[dict[str, Any]]:
         """Return currently running, waiting, or queued DAG runs for /status."""
         try:
-            resp = await self._client.get("/api/v1/dag-runs", params={"limit": 20})
+            resp = await self._client.get("api/v1/dag-runs", params={"limit": 20})
             resp.raise_for_status()
             data = resp.json()
         except httpx.HTTPError as exc:
@@ -226,10 +226,10 @@ class DaguWorkflowTrigger:
         enc_step = quote(step_name, safe="")
 
         if decision == "approved":
-            path = f"/api/v1/dag-runs/{enc_name}/{enc_run}/steps/{enc_step}/approve"
+            path = f"api/v1/dag-runs/{enc_name}/{enc_run}/steps/{enc_step}/approve"
             body: dict[str, Any] = {"inputs": {"note": note}} if note else {}
         else:
-            path = f"/api/v1/dag-runs/{enc_name}/{enc_run}/steps/{enc_step}/reject"
+            path = f"api/v1/dag-runs/{enc_name}/{enc_run}/steps/{enc_step}/reject"
             reason = note or f"Resolved via Principal Gateway ({decision})"
             body = {"reason": reason}
 

@@ -1,4 +1,4 @@
-"""Read-only control-plane overview collector and zero-build-step HTML status dashboard (:22085/ui)."""
+"""Interactive control-plane overview collector and HTML dashboard re-exports (:22085/ui)."""
 
 from __future__ import annotations
 
@@ -22,6 +22,12 @@ from mypai.gateway.db import GatewayDatabase
 from mypai.gateway.polls import PollService
 from mypai.gateway.presence import PrincipalPresenceState
 from mypai.gateway.routing import PrincipalRoutingEngine
+from mypai.gateway.ui_templates import (
+    render_control_plane_html as render_control_plane_html,
+)
+from mypai.gateway.ui_templates import (
+    render_login_html as render_login_html,
+)
 from mypai.rpc.process import (
     extract_session_id_from_file,
     iso_utc,
@@ -32,6 +38,10 @@ if TYPE_CHECKING:
     from mypai.gateway.sessions import NamedSessionManager
 
 log = logging.getLogger(__name__)
+
+
+async def _probe_http_placeholder() -> dict[str, Any]:
+    return {"ok": False, "skipped": True}
 
 
 async def _probe_http(
@@ -210,8 +220,10 @@ async def build_overview(
     workflows: WorkflowTrigger | None,
     started_at: datetime,
     probe_external: bool = True,
+    include_host: bool = True,
+    last_event_ts: str | None = None,
 ) -> dict[str, Any]:
-    """Assemble the complete read-only control-plane snapshot for GET /v1/overview and GET /ui."""
+    """Assemble the control-plane snapshot for GET /v1/overview and GET /ui/overview."""
     now = datetime.now(timezone.utc)
     uptime_s = round((now - started_at).total_seconds(), 1)
 
@@ -243,21 +255,24 @@ async def build_overview(
 
         units_coro = (
             routing.desktop_bridge.get_mypai_units()
-            if routing is not None and hasattr(routing, "desktop_bridge")
+            if include_host and routing is not None and hasattr(routing, "desktop_bridge")
             else _empty_none()
         )
         procs_coro = (
             routing.desktop_bridge.get_mypai_procs()
-            if routing is not None and hasattr(routing, "desktop_bridge")
+            if include_host and routing is not None and hasattr(routing, "desktop_bridge")
             else _empty_none()
         )
+        router_coro = _probe_http_placeholder() if not include_host else None
 
         async with httpx.AsyncClient(timeout=httpx.Timeout(1.5, connect=0.8)) as client:
             probes = await asyncio.gather(
-                _probe_http(client, router_url),
-                _probe_http(client, pulse_url),
-                _probe_http(client, dagu_url, auth=dagu_auth),
-                _probe_http(client, syncthing_url),
+                router_coro if router_coro is not None else _probe_http(client, router_url),
+                _probe_http(client, pulse_url) if include_host else _probe_http_placeholder(),
+                _probe_http(client, dagu_url, auth=dagu_auth)
+                if include_host
+                else _probe_http_placeholder(),
+                _probe_http(client, syncthing_url) if include_host else _probe_http_placeholder(),
                 _read_omp_mesh_peers(config),
                 workflows.active_runs() if workflows is not None else asyncio.sleep(0, result=[]),
                 units_coro,
@@ -450,6 +465,10 @@ async def build_overview(
                 "risk": ap.get("risk", "normal"),
                 "source": ap.get("source", ""),
                 "title": ap.get("title", ""),
+                "summary": ap.get("summary", ""),
+                "llm": (ap.get("metadata") or {}).get("llm")
+                if isinstance(ap.get("metadata"), dict)
+                else None,
                 "session_id": ap.get("session_id"),
                 "session_title": ap.get("session_title"),
                 "routing_target": ap.get("routing_target") or ap.get("channel"),
@@ -468,6 +487,12 @@ async def build_overview(
                 "risk": "normal",
                 "source": pl.get("source", ""),
                 "title": pl.get("question", ""),
+                "summary": pl.get("summary", ""),
+                "options": pl.get("options") or [],
+                "allow_multiple": bool(pl.get("allow_multiple", False)),
+                "llm": (pl.get("metadata") or {}).get("llm")
+                if isinstance(pl.get("metadata"), dict)
+                else None,
                 "session_id": pl.get("session_id"),
                 "session_title": pl.get("session_title"),
                 "routing_target": pl.get("routing_target") or pl.get("channel"),
@@ -478,14 +503,87 @@ async def build_overview(
             }
         )
 
+    # Collect last 15 resolved approvals & asks for Tab 1 Recent History
+    recent_history: list[dict[str, Any]] = []
+    _open_statuses = {"pending", "parked"}
+    if hasattr(approvals, "list_approvals"):
+        try:
+            all_aps = await approvals.list_approvals()
+            for ap in all_aps:
+                if str(ap.get("status") or "") not in _open_statuses:
+                    recent_history.append(
+                        {
+                            "id": ap["id"],
+                            "kind": "approval",
+                            "status": ap.get("status", ""),
+                            "risk": ap.get("risk", "normal"),
+                            "source": ap.get("source", ""),
+                            "title": ap.get("title", ""),
+                            "resolved_by": ap.get("resolved_by"),
+                            "resolved_at": ap.get("resolved_at") or ap.get("created_at"),
+                            "note": ap.get("note"),
+                            "session_id": ap.get("session_id"),
+                            "session_title": ap.get("session_title"),
+                        }
+                    )
+        except Exception:
+            pass
+    if polls is not None and hasattr(polls, "list_polls"):
+        try:
+            all_pls = await polls.list_polls()
+            for pl in all_pls:
+                if str(pl.get("status") or "") not in _open_statuses:
+                    ans = pl.get("answer")
+                    if not ans and pl.get("selected_options"):
+                        ans = ", ".join(str(x) for x in pl["selected_options"])
+                    recent_history.append(
+                        {
+                            "id": pl["id"],
+                            "kind": pl.get("kind") or "ask",
+                            "status": pl.get("status", ""),
+                            "risk": "normal",
+                            "source": pl.get("source", ""),
+                            "title": pl.get("question", ""),
+                            "resolved_by": pl.get("resolved_by"),
+                            "resolved_at": pl.get("resolved_at") or pl.get("created_at"),
+                            "note": ans,
+                            "session_id": pl.get("session_id"),
+                            "session_title": pl.get("session_title"),
+                        }
+                    )
+        except Exception:
+            pass
+    recent_history.sort(key=lambda item: str(item.get("resolved_at") or ""), reverse=True)
+    recent_history = recent_history[:15]
+
     telemetry = sessions.telemetry(limit=25) if sessions is not None else []
     model_count = None
+    inference_models: list[dict[str, Any]] = []
     if isinstance(router_probe.get("body"), dict) and isinstance(
         router_probe["body"].get("data"), list
     ):
-        model_count = len(router_probe["body"]["data"])
+        raw_models = router_probe["body"]["data"]
+        model_count = len(raw_models)
+        for m in raw_models:
+            if isinstance(m, dict):
+                inference_models.append(
+                    {
+                        "id": str(m.get("id") or ""),
+                        "owned_by": str(m.get("owned_by") or ""),
+                        "object": str(m.get("object") or "model"),
+                    }
+                )
 
     router_ui_url = config.router_base_url.rstrip("/").removesuffix("/v1") + "/"
+    inference = {
+        "ok": bool(router_probe.get("ok")),
+        "skipped": bool(router_probe.get("skipped")),
+        "latency_ms": router_probe.get("latency_ms"),
+        "count": model_count,
+        "models": inference_models,
+        "ui_url": router_ui_url.rstrip("/") + "/ui",
+        "base_url": config.router_base_url,
+    }
     daemons = {
         "gateway": {
             "ok": db_ok,
@@ -496,23 +594,28 @@ async def build_overview(
         },
         "local_router": {
             "ok": bool(router_probe.get("ok")),
+            "skipped": bool(router_probe.get("skipped")),
             "models": model_count,
             "latency_ms": router_probe.get("latency_ms"),
-            "url": router_ui_url,
+            "url": router_ui_url.rstrip("/") + "/ui",
         },
         "dagu": {
             "ok": bool(dagu_probe.get("ok")),
+            "skipped": bool(dagu_probe.get("skipped")),
             "active_runs": len(active_runs),
             "latency_ms": dagu_probe.get("latency_ms"),
             "url": f"{config.dagu_base_url.rstrip('/')}/",
+            "proxy_url": "/dagu/",
         },
         "pulse": {
             "ok": bool(pulse_probe.get("ok")),
+            "skipped": bool(pulse_probe.get("skipped")),
             "latency_ms": pulse_probe.get("latency_ms"),
             "url": f"{config.ui.pulse_url.rstrip('/')}/",
         },
         "syncthing": {
             "ok": bool(syncthing_probe.get("ok")),
+            "skipped": bool(syncthing_probe.get("skipped")),
             "latency_ms": syncthing_probe.get("latency_ms"),
             "url": f"{config.ui.syncthing_url.rstrip('/')}/",
         },
@@ -530,12 +633,16 @@ async def build_overview(
 
     return {
         "generated_at": iso_utc(now),
+        "last_event_ts": last_event_ts,
+        "include_host": include_host,
         "status_summary": status_summary,
         "status_ribbon": status_ribbon,
         "daemons": daemons,
+        "inference": inference,
         "presence": presence.snapshot(now) if presence is not None else {},
         "agents": agents,
         "open_requests": open_requests,
+        "recent_history": recent_history,
         "open_conversations": open_conversations,
         "deferred_notifications": deferred_notifications,
         "events": recent_events,
@@ -543,519 +650,3 @@ async def build_overview(
         "mypai_units": mypai_units,
         "mypai_procs": mypai_procs,
     }
-
-
-def render_control_plane_html(ui_token: str) -> str:
-    """Render the zero-build-step read-only control-plane status dashboard (GET /ui)."""
-    safe_token = json.dumps(ui_token)
-    return f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>🏠 MyPAI Control Plane (:22085)</title>
-  <style>
-    :root {{
-      color-scheme: light dark;
-      --bg: #0f1117;
-      --bg-subtle: #131722;
-      --card: #171b24;
-      --border: #262d3d;
-      --text: #e6edf3;
-      --muted: #8b949e;
-      --code-bg: #1f2533;
-      --code-text: #c9d1d9;
-      --ok: #2ea043;
-      --ok-text: #7ee787;
-      --warn: #d29922;
-      --warn-text: #e3b341;
-      --err: #f85149;
-      --err-text: #ff7b72;
-      --info: #58a6ff;
-      --parked: #a371f7;
-      --parked-text: #d2a8ff;
-      --shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
-    }}
-    @media (prefers-color-scheme: light) {{
-      :root:not([data-theme="dark"]) {{
-        --bg: #f6f8fa;
-        --bg-subtle: #eef2f6;
-        --card: #ffffff;
-        --border: #d0d7de;
-        --text: #1f2328;
-        --muted: #59636e;
-        --code-bg: #eff2f5;
-        --code-text: #24292f;
-        --ok: #1a7f37;
-        --ok-text: #116329;
-        --warn: #9a6700;
-        --warn-text: #7d4e00;
-        --err: #cf222e;
-        --err-text: #a40e26;
-        --info: #0969da;
-        --parked: #8250df;
-        --parked-text: #6639ba;
-        --shadow: 0 1px 3px rgba(31, 35, 40, 0.06);
-      }}
-    }}
-    :root[data-theme="light"] {{
-      color-scheme: light;
-      --bg: #f6f8fa;
-      --bg-subtle: #eef2f6;
-      --card: #ffffff;
-      --border: #d0d7de;
-      --text: #1f2328;
-      --muted: #59636e;
-      --code-bg: #eff2f5;
-      --code-text: #24292f;
-      --ok: #1a7f37;
-      --ok-text: #116329;
-      --warn: #9a6700;
-      --warn-text: #7d4e00;
-      --err: #cf222e;
-      --err-text: #a40e26;
-      --info: #0969da;
-      --parked: #8250df;
-      --parked-text: #6639ba;
-      --shadow: 0 1px 3px rgba(31, 35, 40, 0.06);
-    }}
-    :root[data-theme="dark"] {{
-      color-scheme: dark;
-    }}
-    * {{ box-sizing: border-box; }}
-    body {{
-      margin: 0; padding: 20px 24px; background: var(--bg); color: var(--text);
-      font: 13.5px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    }}
-    header {{
-      display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between;
-      gap: 12px; margin-bottom: 18px; border-bottom: 1px solid var(--border); padding-bottom: 14px;
-    }}
-    h1 {{ margin: 0; font-size: 18px; font-weight: 650; letter-spacing: 0.1px; display: flex; align-items: center; gap: 8px; }}
-    h2 {{
-      margin: 0 0 12px 0; font-size: 12px; font-weight: 700; text-transform: uppercase;
-      letter-spacing: 0.7px; color: var(--muted); display: flex; align-items: center; justify-content: space-between;
-    }}
-    .pills {{ display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; }}
-    .pill {{
-      display: inline-flex; align-items: center; gap: 6px; padding: 5px 11px;
-      border-radius: 999px; border: 1px solid var(--border); background: var(--card);
-      color: var(--text); text-decoration: none; font-size: 12px; box-shadow: var(--shadow);
-      transition: border-color 0.15s ease;
-    }}
-    .pill:hover {{ border-color: var(--info); }}
-    .dot {{ width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex-shrink: 0; }}
-    .dot.ok {{ background: var(--ok); }}
-    .dot.err {{ background: var(--err); }}
-    .dot.warn {{ background: var(--warn); }}
-    .dot.parked {{ background: var(--parked); }}
-    .controls {{ display: flex; flex-wrap: wrap; gap: 8px; align-items: center; color: var(--muted); font-size: 12px; }}
-    button {{
-      background: var(--card); color: var(--text); border: 1px solid var(--border);
-      border-radius: 7px; padding: 5px 11px; cursor: pointer; font-size: 12px;
-      box-shadow: var(--shadow);
-    }}
-    button:hover {{ border-color: var(--info); }}
-    .grid {{ display: grid; grid-template-columns: 1fr; gap: 16px; max-width: 1520px; margin: 0 auto; }}
-    .grid-2 {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(460px, 1fr)); gap: 16px; }}
-    .card {{
-      background: var(--card); border: 1px solid var(--border); border-radius: 10px;
-      padding: 14px 16px; overflow-x: auto; box-shadow: var(--shadow);
-    }}
-    table {{ width: 100%; border-collapse: collapse; font-size: 12.5px; }}
-    th, td {{ text-align: left; padding: 7px 9px; border-bottom: 1px solid var(--border); vertical-align: middle; }}
-    th {{ color: var(--muted); font-weight: 600; font-size: 11.5px; white-space: nowrap; }}
-    tr:last-child td {{ border-bottom: none; }}
-    tbody tr:hover {{ background: var(--bg-subtle); }}
-    code {{
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px;
-      color: var(--code-text); background: var(--code-bg); padding: 1px 5px; border-radius: 4px;
-    }}
-    .badge {{
-      display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px;
-      font-weight: 600; border: 1px solid var(--border); white-space: nowrap;
-    }}
-    .badge.active, .badge.running, .badge.ok, .badge.waiting {{ color: var(--ok-text); border-color: var(--ok); }}
-    .badge.idle, .badge.inactive, .badge.dead {{ color: var(--muted); }}
-    .badge.pending, .badge.waking, .badge.activating {{ color: var(--warn-text); border-color: var(--warn); }}
-    .badge.parked, .badge.deferred {{ color: var(--parked-text); border-color: var(--parked); }}
-    .badge.high, .badge.error, .badge.exited, .badge.failed {{ color: var(--err-text); border-color: var(--err); }}
-    .muted {{ color: var(--muted); }}
-    .empty {{ color: var(--muted); font-style: italic; padding: 8px 0; }}
-    .summary-bar {{
-      display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 12px; font-size: 12px;
-      padding: 8px 10px; border-radius: 7px; background: var(--bg-subtle); border: 1px solid var(--border);
-    }}
-    .ev-item {{
-      display: grid; grid-template-columns: 70px auto 1fr; gap: 8px; align-items: baseline;
-      padding: 7px 6px; border-bottom: 1px solid var(--border); font-size: 12.5px;
-    }}
-    .ev-item:last-child {{ border-bottom: none; }}
-    .ev-item:hover {{ background: var(--bg-subtle); border-radius: 6px; }}
-    .ev-body {{ display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline; line-height: 1.45; }}
-    .proc-unit {{ margin-bottom: 10px; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }}
-    .proc-unit:last-child {{ margin-bottom: 0; }}
-    .proc-unit-hdr {{
-      display: flex; justify-content: space-between; align-items: center;
-      padding: 6px 10px; background: var(--bg-subtle); font-size: 12px; font-weight: 600;
-    }}
-    .proc-row {{
-      display: flex; justify-content: space-between; align-items: baseline; gap: 10px;
-      padding: 4px 10px; border-top: 1px solid var(--border); font-size: 12px;
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    }}
-    .proc-cmd {{ overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }}
-    .proc-meta {{ color: var(--muted); white-space: nowrap; font-size: 11.5px; }}
-    details > summary {{ cursor: pointer; font-weight: 600; color: var(--muted); font-size: 12px; padding: 4px 0; }}
-  </style>
-</head>
-<body>
-  <div class="grid">
-    <header>
-      <div>
-        <h1>🏠 MyPAI Control Plane <span class="muted">(:22085)</span></h1>
-        <div class="pills" id="daemon-pills"></div>
-      </div>
-      <div class="controls">
-        <span id="updated-at">Loading…</span>
-        <button id="theme-btn" type="button" title="Switch Light / Dark / System theme">Theme: System</button>
-        <button id="refresh-btn" type="button">Refresh</button>
-        <button id="pause-btn" type="button">Pause (5s)</button>
-      </div>
-    </header>
-
-    <section class="card">
-      <h2>Unified Agents &amp; Sessions <span class="muted" id="agents-count"></span></h2>
-      <div id="agents-box"></div>
-    </section>
-
-    <section class="card">
-      <h2>Pending &amp; Parked Approvals / Questions <span class="muted" id="requests-count"></span></h2>
-      <div id="requests-box"></div>
-    </section>
-
-    <div class="grid-2">
-      <section class="card">
-        <h2>mypai.target Services &amp; Timers <span class="muted" id="units-count"></span></h2>
-        <div id="units-box"></div>
-      </section>
-
-      <section class="card">
-        <h2>mypai.slice Process Tree <span class="muted" id="procs-count"></span></h2>
-        <div id="procs-box"></div>
-      </section>
-    </div>
-
-    <div class="grid-2">
-      <section class="card">
-        <h2>Deferred Digest &amp; Routing Activity <span class="muted" id="events-count"></span></h2>
-        <div id="deferred-box" style="margin-bottom:10px;"></div>
-        <div id="events-box"></div>
-      </section>
-
-      <section class="card">
-        <h2>Recent RPC Turn Telemetry <span class="muted" id="telemetry-count"></span></h2>
-        <div id="telemetry-box"></div>
-      </section>
-    </div>
-  </div>
-
-  <script>
-    const UI_TOKEN = {safe_token};
-    let paused = false;
-
-    const THEME_ORDER = ["system", "light", "dark"];
-    function applyTheme(mode) {{
-      const root = document.documentElement;
-      if (mode === "light" || mode === "dark") {{
-        root.setAttribute("data-theme", mode);
-      }} else {{
-        root.removeAttribute("data-theme");
-        mode = "system";
-      }}
-      try {{ localStorage.setItem("mypai-theme", mode); }} catch (_e) {{}}
-      const label = mode === "light" ? "☀️ Light" : (mode === "dark" ? "🌙 Dark" : "💻 System");
-      document.getElementById("theme-btn").textContent = "Theme: " + label;
-    }}
-    let currentTheme = "system";
-    try {{ currentTheme = localStorage.getItem("mypai-theme") || "system"; }} catch (_e) {{}}
-    if (!THEME_ORDER.includes(currentTheme)) currentTheme = "system";
-    applyTheme(currentTheme);
-
-    document.getElementById("theme-btn").addEventListener("click", () => {{
-      currentTheme = THEME_ORDER[(THEME_ORDER.indexOf(currentTheme) + 1) % THEME_ORDER.length];
-      applyTheme(currentTheme);
-    }});
-
-    function esc(s) {{
-      return String(s ?? "").replace(/[&<>"]/g, c => ({{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}}[c]));
-    }}
-
-    function badge(val, label) {{
-      const v = String(val ?? "idle").toLowerCase();
-      return `<span class="badge ${{esc(v)}}">${{esc(label ?? v)}}</span>`;
-    }}
-
-    function fmtTime(iso) {{
-      if (!iso) return "-";
-      const d = new Date(iso);
-      if (isNaN(d.getTime())) return String(iso).slice(11, 19);
-      return d.toLocaleTimeString([], {{ hour: "2-digit", minute: "2-digit", second: "2-digit" }});
-    }}
-
-    function shortPath(p) {{
-      if (!p) return "-";
-      const parts = String(p).split("/").filter(Boolean);
-      return parts.length > 2 ? "…/" + parts.slice(-2).join("/") : p;
-    }}
-
-    function renderProcNodes(nodes, prefix) {{
-      let html = "";
-      nodes.forEach((n, idx) => {{
-        const isLast = idx === nodes.length - 1;
-        const branch = prefix ? (isLast ? "└─ " : "├─ ") : "";
-        const nextPrefix = prefix + (prefix ? (isLast ? "   " : "│  ") : " ");
-        html += `<div class="proc-row">
-          <span class="proc-cmd" title="${{esc(n.cmdline)}}">${{esc(prefix + branch)}}<strong>${{esc(n.comm)}}</strong> <span class="muted">${{esc(n.cmdline !== n.comm ? n.cmdline : "")}}</span></span>
-          <span class="proc-meta">pid ${{esc(n.pid)}} · ${{esc(n.rss_mib)}} MiB · ${{esc(n.threads)}} thr</span>
-        </div>`;
-        if (n.children && n.children.length) {{
-          html += renderProcNodes(n.children, nextPrefix);
-        }}
-      }});
-      return html;
-    }}
-
-    function render(data) {{
-      document.getElementById("updated-at").textContent = "Updated " + fmtTime(data.generated_at);
-
-      const d = data.daemons || {{}};
-      const p = data.presence || {{}};
-      const pills = [
-        {{ label: "Local Inference :21080", ok: d.local_router?.ok, sub: d.local_router?.models != null ? d.local_router.models + " models" : "offline", href: d.local_router?.url }},
-        {{ label: "Principal Gateway :22085", ok: d.gateway?.ok, sub: d.gateway?.sse_connected ? "SSE ok" : "SSE down", href: null }},
-        {{ label: "Files Sync :8384", ok: d.syncthing?.ok, sub: "", href: d.syncthing?.url }},
-        {{ label: "Workflows :22080", ok: d.dagu?.ok, sub: (d.dagu?.active_runs || 0) + " active", href: d.dagu?.url }},
-        {{ label: "LifeOS-Pulse :31337", ok: d.pulse?.ok, sub: "", href: d.pulse?.url }},
-      ];
-      let pillsHtml = pills.map(item => {{
-        const dot = `<span class="dot ${{item.ok ? "ok" : "err"}}"></span>`;
-        const sub = item.sub ? ` <span class="muted">· ${{esc(item.sub)}}</span>` : "";
-        if (item.href) {{
-          return `<a class="pill" href="${{esc(item.href)}}" target="_blank" rel="noopener">${{dot}}${{esc(item.label)}}${{sub}}</a>`;
-        }}
-        return `<span class="pill">${{dot}}${{esc(item.label)}}${{sub}}</span>`;
-      }}).join("");
-
-      const presLabel = p.manual_dnd
-        ? "DND (Paused)"
-        : (p.desktop_available ? "Active on Desktop" : (p.mobile_silent ? "Silent Hours" : "Active on Mobile"));
-      const presDot = p.manual_dnd || p.mobile_silent ? "parked" : (p.desktop_available ? "ok" : "warn");
-      pillsHtml += `<span class="pill"><span class="dot ${{presDot}}"></span>Presence: <strong>${{esc(presLabel)}}</strong></span>`;
-      if (data.status_ribbon) {{
-        pillsHtml += `<span class="pill" id="status-ribbon"><strong>${{esc(data.status_ribbon)}}</strong></span>`;
-      }}
-      document.getElementById("daemon-pills").innerHTML = pillsHtml;
-
-      const agents = data.agents || [];
-      document.getElementById("agents-count").textContent = agents.length + " total";
-      if (!agents.length) {{
-        document.getElementById("agents-box").innerHTML = `<div class="empty">No active agents or sessions.</div>`;
-      }} else {{
-        document.getElementById("agents-box").innerHTML = `<table>
-          <thead><tr><th>ID / Source</th><th>Type</th><th>LLM</th><th>Status</th><th>PID</th><th>Role / Approver</th><th>Turns</th><th>Idle Left</th><th>Workspace</th></tr></thead>
-          <tbody>${{agents.map(a => `<tr>
-            <td><code>${{esc(a.id)}}</code><div class="muted" style="font-size:11px;">${{esc(a.source || (a.title !== a.id ? a.title : ""))}}</div></td>
-            <td>${{esc(a.type)}}</td>
-            <td>${{esc(a.llm || "-")}}</td>
-            <td>${{badge(a.busy ? "running" : a.status)}}</td>
-            <td><code>${{esc(a.pid ?? "-")}}</code></td>
-            <td>${{esc(a.peers_role || "-")}}${{a.approver ? " → " + esc(a.approver) : ""}}</td>
-            <td>${{esc(a.turn_count ?? "-")}}</td>
-            <td>${{a.idle_remaining_s != null ? Math.round(a.idle_remaining_s / 60) + "m" : "-"}}</td>
-            <td title="${{esc(a.cwd || "")}}"><code>${{esc(shortPath(a.cwd))}}</code></td>
-          </tr>`).join("")}}</tbody>
-        </table>`;
-      }}
-
-      const reqs = data.open_requests || [];
-      document.getElementById("requests-count").textContent = reqs.length + " open";
-      if (!reqs.length) {{
-        document.getElementById("requests-box").innerHTML = `<div class="empty">All clear — no pending or parked approvals or questions.</div>`;
-      }} else {{
-        document.getElementById("requests-box").innerHTML = `<table>
-          <thead><tr><th>ID</th><th>Kind</th><th>Status</th><th>Risk</th><th>Source</th><th>Title / Question</th><th>Route</th><th>Delegated</th></tr></thead>
-          <tbody>${{reqs.map(r => `<tr>
-            <td><code>${{esc(r.id)}}</code></td>
-            <td>${{esc(r.kind)}}</td>
-            <td>${{badge(r.status)}}</td>
-            <td>${{badge(r.risk)}}</td>
-            <td><code>${{esc(r.source)}}</code></td>
-            <td>${{esc(r.title)}}</td>
-            <td>${{esc(r.routing_target || "-")}}</td>
-            <td>${{esc(r.delegated_to || "-")}}</td>
-          </tr>`).join("")}}</tbody>
-        </table>`;
-      }}
-
-      // mypai.target services & timers
-      const u = data.mypai_units;
-      if (!u || !u.ok) {{
-        document.getElementById("units-count").textContent = "bridge offline";
-        document.getElementById("units-box").innerHTML = `<div class="empty">${{esc(u?.error || "Waiting for mypai-desktop-bridge (/v1/mypai)…")}}</div>`;
-      }} else {{
-        const sm = u.summary || {{}};
-        document.getElementById("units-count").textContent = `${{sm.active_services ?? 0}}/${{sm.total_services ?? 0}} services · ${{sm.total_memory_mib ?? 0}} MiB`;
-        let html = `<div class="summary-bar">
-          <span><strong>Active:</strong> ${{esc(sm.active_services ?? 0)}}/${{esc(sm.total_services ?? 0)}}</span>
-          <span><strong>Failed:</strong> ${{esc(sm.failed_services ?? 0)}}</span>
-          <span><strong>Timers:</strong> ${{esc(sm.timers ?? 0)}}</span>
-          <span><strong>RAM:</strong> ${{esc(sm.total_memory_mib ?? 0)}} MiB</span>
-        </div>`;
-        const timers = u.timers || [];
-        if (timers.length) {{
-          html += `<table style="margin-bottom:10px;">
-            <thead><tr><th>Timer</th><th>State</th><th>Next Trigger</th><th>Last Trigger</th></tr></thead>
-            <tbody>${{timers.map(t => `<tr>
-              <td><code>${{esc(t.id)}}</code></td>
-              <td>${{badge(t.active_state, t.active_state + "/" + t.sub_state)}}</td>
-              <td>${{esc(t.next_elapse || "-")}}</td>
-              <td>${{esc(t.last_trigger || "-")}}</td>
-            </tr>`).join("")}}</tbody>
-          </table>`;
-        }}
-        const svcs = u.services || [];
-        html += `<table>
-          <thead><tr><th>Service</th><th>State</th><th>PID</th><th>RAM</th><th>Slice</th></tr></thead>
-          <tbody>${{svcs.map(s => `<tr>
-            <td><code>${{esc(s.id)}}</code><div class="muted" style="font-size:11px;">${{esc(s.description !== s.id ? s.description : "")}}</div></td>
-            <td>${{badge(s.active_state, s.active_state + "/" + s.sub_state)}}</td>
-            <td><code>${{esc(s.main_pid ?? "-")}}</code></td>
-            <td>${{s.memory_mib != null ? esc(s.memory_mib) + " MiB" : "-"}}</td>
-            <td><span class="muted">${{esc(s.slice || "-")}}</span></td>
-          </tr>`).join("")}}</tbody>
-        </table>`;
-        const targets = u.targets || [];
-        if (targets.length) {{
-          html += `<details style="margin-top:8px;"><summary>Targets &amp; Slices (${{targets.length + (u.slices || []).length}})</summary>
-            <div style="padding-top:6px;display:flex;flex-wrap:wrap;gap:6px;">
-              ${{[...targets, ...(u.slices || [])].map(x => `<span class="pill" style="padding:3px 8px;"><code>${{esc(x.id)}}</code> ${{badge(x.active_state)}}</span>`).join("")}}
-            </div>
-          </details>`;
-        }}
-        document.getElementById("units-box").innerHTML = html;
-      }}
-
-      // mypai.slice process tree
-      const pr = data.mypai_procs;
-      if (!pr || !pr.ok) {{
-        document.getElementById("procs-count").textContent = "bridge offline";
-        document.getElementById("procs-box").innerHTML = `<div class="empty">${{esc(pr?.error || "Waiting for mypai-desktop-bridge (/v1/proc)…")}}</div>`;
-      }} else {{
-        const ps = pr.summary || {{}};
-        document.getElementById("procs-count").textContent = `${{ps.total_processes ?? 0}} procs · ${{ps.total_rss_mib ?? 0}} MiB RSS`;
-        const grouped = {{}};
-        (pr.tree || []).forEach(node => {{
-          const uName = node.unit || "unknown";
-          if (!grouped[uName]) grouped[uName] = [];
-          grouped[uName].push(node);
-        }});
-        const unitNames = Object.keys(grouped).sort();
-        if (!unitNames.length) {{
-          document.getElementById("procs-box").innerHTML = `<div class="empty">No processes currently running under mypai.slice.</div>`;
-        }} else {{
-          document.getElementById("procs-box").innerHTML = unitNames.map(uName => {{
-            const meta = (pr.by_unit || {{}})[uName] || {{}};
-            return `<div class="proc-unit">
-              <div class="proc-unit-hdr">
-                <span><code>${{esc(uName)}}</code></span>
-                <span class="muted">${{esc(meta.count ?? grouped[uName].length)}} proc(s) · ${{esc(meta.rss_mib ?? 0)}} MiB</span>
-              </div>
-              ${{renderProcNodes(grouped[uName], "")}}
-            </div>`;
-          }}).join("");
-        }}
-      }}
-
-      // Deferred digest & routing events
-      const def = data.deferred_notifications || [];
-      document.getElementById("deferred-box").innerHTML = def.length
-        ? `<div class="summary-bar"><strong>Deferred digest (${{def.length}}):</strong> ` +
-          def.slice(0, 5).map(n => `<code>${{esc(n.source)}}</code>: ${{esc((n.title || n.body || "").slice(0, 90))}}`).join(" · ") +
-          `</div>`
-        : `<div class="muted" style="font-size:12px;">Deferred digest: 0 waiting</div>`;
-
-      const evs = data.events || [];
-      document.getElementById("events-count").textContent = evs.length + " recent";
-      document.getElementById("events-box").innerHTML = evs.length
-        ? evs.slice(0, 20).map(ev => `<div class="ev-item">
-            <span class="muted" title="${{esc(ev.created_at || "")}}">${{esc(fmtTime(ev.created_at))}}</span>
-            <span>${{badge(ev.event_kind || "event")}}</span>
-            <div class="ev-body">
-              <code>${{esc(ev.source || "router")}}</code>
-              ${{ev.type ? `<span class="muted">[${{esc(ev.type)}}${{ev.llm ? "/" + esc(ev.llm) : ""}}]</span>` : ""}}
-              <span>${{esc(ev.summary)}}</span>
-            </div>
-          </div>`).join("")
-        : `<div class="empty">No recent gateway routing events.</div>`;
-
-      // Telemetry
-      const tel = data.telemetry || [];
-      document.getElementById("telemetry-count").textContent = tel.length + " turns";
-      if (!tel.length) {{
-        document.getElementById("telemetry-box").innerHTML = `<div class="empty">No RPC turns recorded since gateway start.</div>`;
-      }} else {{
-        document.getElementById("telemetry-box").innerHTML = `<table>
-          <thead><tr><th>Session</th><th>Status</th><th>TTFT</th><th>Dur</th><th>Tokens (Cache Hit)</th><th>MCP / Bash</th><th>Adv</th></tr></thead>
-          <tbody>${{tel.map(t => {{
-            const uncached = Number(t.uncached_tokens || 0);
-            const cached = Number(t.cached_tokens || 0);
-            const tot = uncached + cached;
-            const pct = tot > 0 ? Math.round((cached / tot) * 100) + "%" : "-";
-            return `<tr>
-              <td><code>${{esc(t.session)}}</code></td>
-              <td>${{badge(t.status)}}</td>
-              <td>${{t.ttft_ms != null ? (t.ttft_ms / 1000).toFixed(1) + "s" : "-"}}</td>
-              <td>${{t.duration_ms != null ? (t.duration_ms / 1000).toFixed(1) + "s" : "-"}}</td>
-              <td>${{esc(uncached)}} / ${{esc(cached)}} <span class="muted">(${{pct}})</span></td>
-              <td>${{esc(t.native_mcp_calls)}} / ${{esc(t.bash_calls)}}</td>
-              <td>${{esc(t.advisor_yielded)}}</td>
-            </tr>`;
-          }}).join("")}}</tbody>
-        </table>`;
-      }}
-    }}
-
-    let inFlight = false;
-    async function load() {{
-      if (inFlight) return;
-      inFlight = true;
-      try {{
-        const resp = await fetch("/ui/overview", {{ headers: {{ "X-UI-Token": UI_TOKEN }} }});
-        if (resp.status === 403) {{
-          paused = true;
-          document.getElementById("pause-btn").textContent = "Reload Page";
-          document.getElementById("updated-at").textContent = "Gateway restarted — reload page";
-          return;
-        }}
-        if (!resp.ok) throw new Error("HTTP " + resp.status);
-        render(await resp.json());
-      }} catch (err) {{
-        document.getElementById("updated-at").textContent = "Error: " + err.message;
-      }} finally {{
-        inFlight = false;
-      }}
-    }}
-
-    document.getElementById("refresh-btn").addEventListener("click", load);
-    document.getElementById("pause-btn").addEventListener("click", (ev) => {{
-      paused = !paused;
-      ev.target.textContent = paused ? "Resume (5s)" : "Pause (5s)";
-    }});
-
-    load();
-    setInterval(() => {{ if (!paused) load(); }}, 5000);
-  </script>
-</body>
-</html>
-"""

@@ -434,7 +434,7 @@ async def test_routing_engine_delegation_high_risk_and_timeout_failsafe() -> Non
 
 
 def test_control_plane_ui_and_overview_auth() -> None:
-    cfg = GatewayConfig(bearer_token="secret-bearer")
+    cfg = GatewayConfig(bearer_token="secret-bearer", ui_password="ui-secret-password")
     ch = _MemChannel()
     db = _FakeDb()
     approvals = _FakeApprovals()
@@ -465,21 +465,31 @@ def test_control_plane_ui_and_overview_auth() -> None:
     assert len(body["agents"]) == 2
     assert body["telemetry"][0]["ttft_ms"] == 1850
 
-    # /ui renders zero-build-step HTML directly on localhost with per-process read-only UI token
+    # /ui and /ui/overview reject unauthenticated requests (and Bearer tokens)
+    assert client.get("/ui").status_code == 401
+    assert client.get("/ui", headers={"Authorization": "Bearer secret-bearer"}).status_code == 401
+    assert client.get("/ui/overview").status_code == 401
+
+    # Authenticate via /ui/login -> sets HttpOnly session cookie
+    r_login = client.post(
+        "/ui/login",
+        json={"username": "mypai", "password": "ui-secret-password"},
+    )
+    assert r_login.status_code == 200
+    assert r_login.json()["ok"] is True
+
+    # Authenticated /ui renders the 5-tab Control Plane HTML
     r_ui = client.get("/ui")
     assert r_ui.status_code == 200
     assert "MyPAI Control Plane" in r_ui.text
     assert "Theme: System" in r_ui.text
-    assert "prefers-color-scheme: light" in r_ui.text
-    assert "mypai.target Services" in r_ui.text
-    assert "mypai.slice Process Tree" in r_ui.text
-    m = re.search(r'const UI_TOKEN = "([^"]+)"', r_ui.text)
+    assert "Systemd Services" in r_ui.text
+    assert "Cgroup Process Tree" in r_ui.text
+    m = re.search(r'const CSRF_TOKEN = "([^"]+)"', r_ui.text)
     assert m is not None
-    ui_token = m.group(1)
 
-    # /ui/overview requires X-UI-Token (prevents cross-origin reads)
-    assert client.get("/ui/overview").status_code == 403
-    r_data = client.get("/ui/overview", headers={"X-UI-Token": ui_token})
+    # Authenticated /ui/overview succeeds with session cookie
+    r_data = client.get("/ui/overview")
     assert r_data.status_code == 200
     assert r_data.json()["daemons"]["gateway"]["ok"] is True
 

@@ -36,14 +36,14 @@ flowchart TD
 
 | Unit | Command | Sandbox / Mounts | Secrets | Role |
 | :--- | :--- | :--- | :--- | :--- |
-| `mypai-gateway` | `mypai-principal-gateway --config ~/.config/mypai/gateway.yml` | yes (`private: [lifeos]`, `~/device:device`) | `SIGNAL_OWNER_UUID`, `SIGNAL_REST_TOKEN`, `GH_TOKEN`, `HF_TOKEN` | Signal/Desktop/Syncthing I/O, approvals, routing, named RPC sessions, Control Plane UI (`/ui`) |
+| `mypai-gateway` | `mypai-principal-gateway --config ~/.config/mypai/gateway.yml` | yes (`private: [lifeos]`, `~/device:device`) | `SIGNAL_OWNER_UUID`, `SIGNAL_REST_TOKEN`, `PRINCIPAL_GATEWAY_UI_PASSWORD` (gateway-only; strips `GH_TOKEN`, `HF_TOKEN`) | Signal/Desktop/Syncthing I/O, approvals, routing, named RPC sessions, authenticated 5-tab Control Plane UI (`/ui`), `/dagu/*` proxy |
 | `mypai-pulse` | `bun run $LIFEOS_DIR/PULSE/pulse.ts` | yes (`private: [lifeos]`) | `DAGU_AUTH_BASIC_PASSWORD`, `GH_TOKEN`, `HF_TOKEN` | LifeOS hooks and observability HTTP server only (`:31337`); all cron clocks moved to Dagu |
-| `mypai-dagu` | `dagu start-all --config ~/.config/dagu/config.yaml --coordinator.host 127.0.0.1 --coordinator.port 50055 --peer.insecure` | yes (`workdir: $HOME/agent-shared`, **no** `lifeos` mount, nulls `LIFEOS_*` env) | `HF_TOKEN` + Basic Auth | Dagu Web UI (`:22080`), scheduler, `/mcp`, gRPC coordinator (`127.0.0.1:50055`), and cloud lane (`cloud` conc 2; mounts `dbus-secrets.sock`) |
+| `mypai-dagu` | `dagu start-all --config ~/.config/dagu/config.yaml --coordinator.host 127.0.0.1 --coordinator.port 50055 --peer.insecure` | yes (`workdir: $HOME/agent-shared`, **no** `lifeos` mount, nulls `LIFEOS_*` env) | `HF_TOKEN` + Basic Auth | Dagu Web UI (`:22080/dagu`), scheduler, `/dagu/mcp`, gRPC coordinator (`127.0.0.1:50055`), and cloud lane (`cloud` conc 2; mounts `dbus-secrets.sock`) |
 | `mypai-dagu-local` | `dagu worker --config ~/.config/dagu/config.yaml --worker.coordinators 127.0.0.1:50055 --worker.id local-lifeos --worker.labels lane=local,lifeos=true --worker.max-active-runs 1 --worker.health-port 0 --worker.shutdown-timeout 15s --peer.insecure` | yes (`workdir: $LIFEOS_CWD`, `private: [lifeos]`, **no** `dbus-secrets-proxy`) | `HF_TOKEN` | Local & LifeOS worker (`lane=local,lifeos=true`, conc 1 for single-slot Strata `:20080`); runs `worker_selector` DAGs/sub-DAGs |
 | `mypai-signal-cli` | `signal-cli` daemon | yes (`signal` sandbox) | — | Signal protocol; `:20887` TCP, `:20888` SSE / JSON-RPC |
 | `mypai-signal-rest-api` | `signal-cli-rest-api` v0.102 | yes | `AUTH_TOKEN` | `:20889` REST; unauthenticated requests are rejected (`401`) |
 | `syncthing` | Syncthing | yes (`syncthing` sandbox, [`syncthing.yml`](../syncthing.yml)) | — | Keeps the exact unit name `syncthing.service` for the GNOME applet; `~/device/inbox` is watched by the gateway |
-| `mypai-desktop-bridge` | `~/.local/bin/mypai-desktop-bridge` (host helper) | no | none (no keyring access) | GNOME presence/AFK, `Urgency.CRITICAL` actions, GTK4/Libadwaita dialogs, `GET /v1/mypai` and `GET /v1/proc` inspector |
+| `mypai-desktop-bridge` | `~/.local/bin/mypai-desktop-bridge` (host helper) | no | none (no keyring access) | GNOME presence/AFK, `Urgency.CRITICAL` actions (`open_ui:`), `POST /v1/ui/open` launch tickets, GTK4/Libadwaita dialogs, `GET /v1/mypai` and `GET /v1/proc` inspector |
 | `mypai-dbus-secrets-proxy` | `~/.local/bin/mypai-dbus-secrets-proxy` (host helper, `xdg-dbus-proxy`) | no | none | Filtered `org.freedesktop.Secret.*` only |
 | PostgreSQL 18 | system service | no | — | `mypai_gateway` DB (`pgvector`, `pgroonga`) |
 
@@ -71,6 +71,7 @@ See [Architecture — Security Boundaries & Local-vs-Cloud Matrix](architecture.
 | `omp-call`, `agy-call` | Unified sandbox-aware CLIs (`omp-call --local\|--cloud [--lifeos] [--ephemeral] [--silent] [--workflow] [--rpc\|--rpc-ui]`, `agy-call [--ephemeral] [--silent] [--workflow]`) auto-exporting `MYPAI_CALLER_{SOURCE,TYPE,LLM}` |
 | `omp`, `agy`, `lifeos`, `antigravity` | Thin outer wrappers (`omp`, `agy`, `lifeos`) and GUI `sandbox-ctl` wrapper (`antigravity`) in `~/.local/bin/` (self-contained runtime in `~/.local/share/mypai/src`) |
 | `workflow-approval`, `workflow-notify` | Dagu workflow helpers wrapping `principal-{approval,notify}` with `dagu://` callback, idempotency keys, and `MYPAI_CALLER_{SOURCE,TYPE}` |
+| `mypai-ui-open` (`mypai-control-plane.desktop`) | Opens `:22085/ui` via `mypai-desktop-bridge` `POST /v1/ui/open` (30 s single-use ticket → `/ui/auth?ticket=...`, falling back to `/ui/login`) |
 
 ## Secrets
 
@@ -86,7 +87,7 @@ signal-ctl test | status | logs | accounts | link
 sandbox-ctl install mypai --new-config-from .    # deploy repo configs (host, outside sandbox)
 ```
 
-Control Plane UI: `http://127.0.0.1:22085/ui` (unit tree, `mypai.slice` process tree, daemon health). Dagu UI: `http://127.0.0.1:22080`.
+Control Plane UI: `http://127.0.0.1:22085/ui` (launch via `mypai-ui-open` for a 30 s desktop ticket or sign in at `/ui/login`; authenticated Dagu proxy at `http://127.0.0.1:22085/dagu/`). Direct Dagu UI: `http://127.0.0.1:22080/dagu/` (MCP: `http://127.0.0.1:22080/dagu/mcp`).
 
 ### Gateway-Triggered `/system` Upgrade & Restart
 
