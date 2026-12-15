@@ -1,11 +1,14 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, mock, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-const lifeos = process.env.LIFEOS_DIR || join(homedir(), ".claude", "LIFEOS");
+mock.module("../LIFEOS/TOOLS/models", () => ({
+  CROSS_VENDOR: { openaiTranscribe: "gpt-4o-transcribe" },
+}));
+
 const { resolveTranscribeConfig, transcribeAudioHttp } = await import(
-  join(lifeos, "TOOLS", "ExtractTranscript.ts")
+  "../LIFEOS/TOOLS/ExtractTranscript.ts"
 );
 
 describe("ExtractTranscript local Whisper routing", () => {
