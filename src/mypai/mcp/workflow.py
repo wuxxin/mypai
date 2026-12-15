@@ -183,7 +183,7 @@ class DaguMcpProxy:
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="Stdio MCP bridge for Dagu (:22080/mcp)")
+    parser = argparse.ArgumentParser(description="Stdio MCP bridge for Dagu (:22080/dagu/mcp)")
     parser.add_argument(
         "--url",
         default=os.environ.get("DAGU_MCP_URL", DEFAULT_DAGU_MCP_URL),

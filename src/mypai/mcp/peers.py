@@ -19,7 +19,7 @@ Safety & Privacy:
     spawning workers in any mounted `cwd`; controls only its own managed workers.
   * `coordinator` (e.g. `principal-chat`): everything `peer` has PLUS graceful
     start/stop/abort of configured gateway named sessions (`:22085/v1/sessions/...`)
-    and stopping runaway Dagu workflow runs (`:22080/api/v1/dag-runs/.../stop`),
+    and stopping runaway Dagu workflow runs (`:22080/dagu/api/v1/dag-runs/.../stop`),
     without raw `os.kill` on interactive user terminals.
   * `admin` (interactive `antigravity` GUI & interactive `omp`/`lifeos` terminals):
     everything `coordinator` has PLUS raw `SIGINT`/`SIGTERM` on listed external processes.
@@ -2198,7 +2198,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--dagu-url",
         default=os.environ.get("DAGU_BASE_URL", DEFAULT_DAGU_BASE_URL),
-        help="Dagu REST API base URL for running workflow LLM visibility (default: http://127.0.0.1:22080).",
+        help="Dagu REST API base URL for running workflow LLM visibility (default: http://127.0.0.1:22080/dagu).",
     )
     parser.add_argument(
         "--gateway-url",

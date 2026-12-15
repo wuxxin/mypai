@@ -7,7 +7,7 @@ MyPAI exposes four Arch-Python stdio MCP servers (the **MCP spine**). Every entr
 | `local-tools` | `local-tools-mcp` | `src/mypai/mcp/local_tools.py` | `local-router` `:21080` + local `xberg` CLI | 6 |
 | `peers` | `peers-mcp` | `src/mypai/mcp/peers.py` | `daemon.sock`, Dagu, `omp --mode rpc`, `agy acp`, gateway `/v1/sessions` | 9 |
 | `principal` | `principal-mcp` | `src/mypai/mcp/principal.py` | `mypai-principal-gateway` `:22085` (Bearer) | 7 |
-| `workflow` | `workflow-mcp` | `src/mypai/mcp/workflow.py` | Dagu `:22080/mcp` (Basic Auth) | 3 (Dagu native, enriched with examples) |
+| `workflow` | `workflow-mcp` | `src/mypai/mcp/workflow.py` | Dagu `:22080/dagu/mcp` (Basic Auth) | 3 (Dagu native, enriched with examples) |
 
 Each server is a system-Python stdio process (no `uv` venv, no listening port). They are started lazily by the harness (`omp` hosts them in its per-user daemon with `mcp.shared: true`, `mcp.idleStopMinutes: 5`).
 
@@ -23,7 +23,7 @@ flowchart LR
     LT --> Router["local-router :21080"]
     PE --> Mesh["daemon.sock · Dagu runs · gateway sessions"]
     PR --> GW["gateway :22085"]
-    WF --> Dagu["Dagu :22080/mcp"]
+    WF --> Dagu["Dagu :22080/dagu/mcp"]
 ```
 
 ## `local-tools` (`local-tools-mcp`)

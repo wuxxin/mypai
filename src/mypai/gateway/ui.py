@@ -604,8 +604,8 @@ async def build_overview(
             "skipped": bool(dagu_probe.get("skipped")),
             "active_runs": len(active_runs),
             "latency_ms": dagu_probe.get("latency_ms"),
-            "url": f"{config.dagu_base_url.rstrip('/')}/",
-            "proxy_url": "/dagu/",
+            "url": config.dagu_base_url.rstrip("/"),
+            "proxy_url": "/dagu",
         },
         "pulse": {
             "ok": bool(pulse_probe.get("ok")),

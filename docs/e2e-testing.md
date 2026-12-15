@@ -115,7 +115,7 @@ Run `hybrid-coding` via `workflow:dagu_execute` (`start`, `wait:false`):
 
 1. `scout_spec` → `scout_spec_local` (`mypai-dagu-local`, `omp-call --local --workflow`, local Strata, `~/agent-private/lifeos` mounted) → 2. `request_approval` (`workflow-approval` + native `approval:` gate on Desktop and Signal, `dagu://` callback) → 3. `implement_agy` (`mypai-dagu`, `agy-call --workflow`, inherits `DBUS_SESSION_BUS_ADDRESS` from `env_passthrough`, no `lifeos` mount, no `peers`/`workflow`/`principal` MCP connect hang) → 4. `review_and_verify` → `review_and_verify_local` (`mypai-dagu-local`, `omp-call --local --workflow`, local).
 
-Expect the run `succeeded`, Dagu link in Signal clickable (`http://127.0.0.1:22080/...`), and `peers:list_peers` showing the running step as `actable: false` while it ran.
+Expect the run `succeeded`, Dagu link in Signal clickable (`http://127.0.0.1:22080/dagu/...`), and `peers:list_peers` showing the running step as `actable: false` while it ran.
 
 ## Part 7: Peer Controller and Routing
 

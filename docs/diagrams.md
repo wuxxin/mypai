@@ -232,7 +232,7 @@ flowchart LR
         Shared["~/agent-shared"]
         Private["~/agent-private/lifeos<br/>(kernel-mounted only in local-lifeos, gateway, pulse, dagu-local;<br/>peers limited role blocks private peers)"]
         GWT["mypai-gateway :22085"]
-        DaguT["mypai-dagu :22080/mcp"]
+        DaguT["mypai-dagu :22080/dagu/mcp"]
         Router["local-router :21080 (host helper / local-inference.yml)"]
     end
 

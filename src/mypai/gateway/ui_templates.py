@@ -152,7 +152,7 @@ def render_login_html(
 """
 
 
-def render_control_plane_html(csrf_token: str, *, dagu_proxy_path: str = "/dagu/") -> str:
+def render_control_plane_html(csrf_token: str, *, dagu_proxy_path: str = "/dagu") -> str:
     """Render the zero-build-step 5-tab interactive Control Plane UI (GET /ui)."""
     safe_csrf = json.dumps(csrf_token)
     safe_dagu = json.dumps(dagu_proxy_path)
@@ -255,8 +255,20 @@ def render_control_plane_html(csrf_token: str, *, dagu_proxy_path: str = "/dagu/
       display: flex;
       flex-wrap: wrap;
       align-items: center;
+      justify-content: space-between;
       gap: 8px;
-      margin-bottom: 14px;
+      margin-bottom: 12px;
+    }}
+    .pill-group {{
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }}
+    .ribbon-inline {{
+      font-size: 0.84rem;
+      color: var(--muted);
+      white-space: nowrap;
     }}
     .pill {{
       display: inline-flex;
@@ -514,23 +526,23 @@ def render_control_plane_html(csrf_token: str, *, dagu_proxy_path: str = "/dagu/
 <body>
   <header class="header">
     <div class="brand">
-      <h1>🏠 MyPAI Control Plane</h1>
+      <h1>🏠 MyPAI</h1>
       <span id="sse-pill" class="pill" title="Server-Sent Events live stream">
         <span id="sse-dot" class="dot warn"></span>
-        <span id="sse-label">SSE Connecting…</span>
+        <span id="sse-label">Connecting…</span>
       </span>
-      <span id="last-event" class="muted"></span>
+      <span id="status-ribbon" class="ribbon-inline">Loading…</span>
     </div>
     <div class="controls">
       <button type="button" id="presence-btn" class="pill pill-btn" title="Click to toggle manual DND">
         <span id="presence-dot" class="dot"></span>
         <span id="presence-label">Presence: …</span>
       </button>
-      <label class="muted" for="autopoll-select">Auto-poll</label>
-      <select id="autopoll-select" class="select" aria-label="Auto-poll interval">
+      <span id="last-event" class="muted" title="Last gateway activity"></span>
+      <select id="autopoll-select" class="select" aria-label="Auto-poll interval" title="Auto-poll interval">
         <option value="0" selected>Off (SSE)</option>
-        <option value="10">10s</option>
-        <option value="30">30s</option>
+        <option value="10">Poll: 10s</option>
+        <option value="30">Poll: 30s</option>
       </select>
       <button type="button" id="refresh-btn" class="btn">↻ Refresh</button>
       <select id="theme-select" class="select" aria-label="Color theme">
@@ -542,9 +554,8 @@ def render_control_plane_html(csrf_token: str, *, dagu_proxy_path: str = "/dagu/
     </div>
   </header>
 
-  <div id="daemon-pills" class="pill-row"></div>
-  <div class="ribbon">
-    <span id="status-ribbon">Loading control plane…</span>
+  <div class="pill-row">
+    <div id="daemon-pills" class="pill-group"></div>
     <span id="updated-at" class="muted"></span>
   </div>
 
@@ -787,6 +798,8 @@ def render_control_plane_html(csrf_token: str, *, dagu_proxy_path: str = "/dagu/
     let refreshTimer = null;
     let inFlight = false;
     let hostSnapshotLoaded = false;
+    let lastActivityIso = null;
+    let lastActivityTopic = null;
 
     function el(tag, attrs, ...children) {{
       const node = document.createElement(tag);
@@ -826,6 +839,32 @@ def render_control_plane_html(csrf_token: str, *, dagu_proxy_path: str = "/dagu/
         return String(iso);
       }}
     }}
+
+    function fmtActivity(iso) {{
+      if (!iso) return "";
+      try {{
+        const d = new Date(iso);
+        if (isNaN(d.getTime())) return String(iso);
+        const diffSec = Math.max(0, Math.floor((Date.now() - d.getTime()) / 1000));
+        if (diffSec < 60) return "just now";
+        if (diffSec < 3600) return Math.floor(diffSec / 60) + " min ago";
+        return d.toLocaleTimeString([], {{ hour: "2-digit", minute: "2-digit", second: "2-digit" }});
+      }} catch (e) {{
+        return String(iso);
+      }}
+    }}
+
+    function updateLastActivityLabel() {{
+      const elNode = document.getElementById("last-event");
+      if (!lastActivityIso) {{
+        elNode.textContent = "";
+        return;
+      }}
+      elNode.textContent = "Last Activity: " + fmtActivity(lastActivityIso);
+      const topicSuffix = lastActivityTopic ? (" (" + lastActivityTopic + ")") : "";
+      elNode.title = "Last activity" + topicSuffix + ": " + fmtTime(lastActivityIso);
+    }}
+    setInterval(updateLastActivityLabel, 30000);
 
     function fmtDur(secs) {{
       if (secs === null || secs === undefined) return "—";
@@ -987,18 +1026,25 @@ def render_control_plane_html(csrf_token: str, *, dagu_proxy_path: str = "/dagu/
       sseSource = new EventSource("/ui/events");
       sseSource.addEventListener("connected", (ev) => {{
         dot.className = "dot ok";
-        label.textContent = "SSE Live";
+        label.textContent = "Live";
         try {{
           const d = JSON.parse(ev.data);
-          if (d.ts) document.getElementById("last-event").textContent = "Last event: " + fmtTime(d.ts);
+          if (d.ts && !lastActivityIso) {{
+            lastActivityIso = d.ts;
+            updateLastActivityLabel();
+          }}
         }} catch (e) {{}}
       }});
       const onTopic = (ev) => {{
         dot.className = "dot ok";
-        label.textContent = "SSE Live";
+        label.textContent = "Live";
         try {{
           const d = JSON.parse(ev.data);
-          if (d.ts) document.getElementById("last-event").textContent = "Last event (" + ev.type + "): " + fmtTime(d.ts);
+          if (d.ts) {{
+            lastActivityIso = d.ts;
+            lastActivityTopic = ev.type;
+            updateLastActivityLabel();
+          }}
         }} catch (e) {{}}
         scheduleLightweightRefresh();
       }};
@@ -1007,7 +1053,7 @@ def render_control_plane_html(csrf_token: str, *, dagu_proxy_path: str = "/dagu/
       }}
       sseSource.onerror = () => {{
         dot.className = "dot warn";
-        label.textContent = "SSE Reconnecting…";
+        label.textContent = "Reconnecting…";
       }};
     }}
 
@@ -1016,9 +1062,10 @@ def render_control_plane_html(csrf_token: str, *, dagu_proxy_path: str = "/dagu/
       if (!state) return;
       document.getElementById("status-ribbon").textContent = state.status_ribbon || "";
       document.getElementById("updated-at").textContent = "Updated " + fmtTime(state.generated_at);
-      if (state.last_event_ts && !document.getElementById("last-event").textContent) {{
-        document.getElementById("last-event").textContent = "Last event: " + fmtTime(state.last_event_ts);
+      if (state.last_event_ts && !lastActivityIso) {{
+        lastActivityIso = state.last_event_ts;
       }}
+      updateLastActivityLabel();
 
       // Presence pill
       const p = state.presence || {{}};
@@ -1312,7 +1359,9 @@ def render_control_plane_html(csrf_token: str, *, dagu_proxy_path: str = "/dagu/
         uTbody.appendChild(el("tr", null, el("td", {{ colspan: 6, className: "empty", text: "No systemd unit snapshot loaded." }})));
       }} else {{
         const s = units.summary || {{}};
-        uSummary.textContent = (s.active || 0) + " active · " + (s.total_memory_mib || 0) + " MiB total";
+        const activeCnt = s.active_services !== undefined ? s.active_services : (s.active || 0);
+        const totalCnt = s.total_services !== undefined ? s.total_services : activeCnt;
+        uSummary.textContent = activeCnt + "/" + totalCnt + " active · " + (s.total_memory_mib || 0) + " MiB total";
         const allUnits = [
           ...(units.targets || []).map((u) => ({{ ...u, _kind: "target" }})),
           ...(units.services || []).map((u) => ({{ ...u, _kind: "service" }})),
@@ -1342,14 +1391,34 @@ def render_control_plane_html(csrf_token: str, *, dagu_proxy_path: str = "/dagu/
         pBox.appendChild(el("div", {{ className: "empty", text: "No cgroup process tree loaded." }}));
       }} else {{
         const ps = procs.summary || {{}};
-        pSummary.textContent = (ps.process_count || 0) + " procs · " + (ps.total_rss_mib || 0) + " MiB RSS";
-        const tree = procs.tree || {{}};
-        const unitNames = Object.keys(tree).sort();
+        const procCnt = ps.total_processes !== undefined ? ps.total_processes : (ps.process_count || 0);
+        const unitCnt = ps.unit_count !== undefined ? (" · " + ps.unit_count + " units") : "";
+        pSummary.textContent = procCnt + " procs" + unitCnt + " · " + (ps.total_rss_mib || 0) + " MiB RSS";
+
+        const rawTree = procs.tree;
+        const byUnitMeta = procs.by_unit || {{}};
+        const grouped = new Map();
+        if (Array.isArray(rawTree)) {{
+          for (const node of rawTree) {{
+            if (!node || typeof node !== "object") continue;
+            const uname = node.unit || procs.slice || "mypai.slice";
+            if (!grouped.has(uname)) grouped.set(uname, []);
+            grouped.get(uname).push(node);
+          }}
+        }} else if (rawTree && typeof rawTree === "object") {{
+          for (const [uname, nodes] of Object.entries(rawTree)) {{
+            grouped.set(uname, Array.isArray(nodes) ? nodes : [nodes]);
+          }}
+        }}
+
+        const unitNames = Array.from(grouped.keys()).sort();
         if (!unitNames.length) {{
           pBox.appendChild(el("div", {{ className: "empty", text: "No processes in slice." }}));
         }} else {{
           function appendNodes(parentEl, nodes, depth) {{
+            if (!Array.isArray(nodes)) return;
             for (const n of nodes) {{
+              if (!n || typeof n !== "object") continue;
               const indent = "  ".repeat(depth) + (depth > 0 ? "└─ " : "");
               const line = el("div", {{ className: "proc-line" }},
                 indent + "[" + n.pid + "] " + (n.comm || "?") + " (" + (n.rss_mib || 0) + " MiB) ",
@@ -1360,10 +1429,14 @@ def render_control_plane_html(csrf_token: str, *, dagu_proxy_path: str = "/dagu/
             }}
           }}
           for (const unitName of unitNames) {{
+            const meta = byUnitMeta[unitName];
+            const titleText = meta
+              ? (unitName + " · " + meta.count + " proc" + (meta.count === 1 ? "" : "s") + " · " + meta.rss_mib + " MiB")
+              : unitName;
             const grp = el("div", {{ className: "proc-unit-group" }},
-              el("div", {{ className: "proc-unit-title", text: unitName }}),
+              el("div", {{ className: "proc-unit-title", text: titleText }}),
             );
-            appendNodes(grp, tree[unitName] || [], 0);
+            appendNodes(grp, grouped.get(unitName) || [], 0);
             pBox.appendChild(grp);
           }}
         }}

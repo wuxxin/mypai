@@ -387,7 +387,7 @@ def test_login_logout_revocation_and_password_rotation() -> None:
     assert r_ov.status_code == 200
     ov = r_ov.json()
     assert len(ov["recent_history"]) == 1
-    assert ov["daemons"]["dagu"]["proxy_url"] == "/dagu/"
+    assert ov["daemons"]["dagu"]["proxy_url"] == "/dagu"
 
     # Sign Out revokes session in Postgres and invalidates cookie immediately
     r_out = client.post("/ui/logout", headers=_same_origin_headers(csrf))
@@ -548,20 +548,20 @@ def test_dagu_reverse_proxy_injects_basic_auth_and_strips_www_authenticate() -> 
 
     csrf = _login(client)
 
-    # /dagu redirects 307 to /dagu/
-    r_redir = client.get("/dagu", follow_redirects=False)
-    assert r_redir.status_code == 307
-    assert r_redir.headers["location"] == "/dagu/"
+    # /dagu proxies directly to Dagu /dagu (no 307 redirect loop against Dagu's 301 /dagu/ -> /dagu)
+    r_root = client.get("/dagu", follow_redirects=False)
+    assert r_root.status_code == 200
+    assert r_root.json()["path"] == "/dagu"
 
     # Authenticated GET forwards path + query with server-side Basic Auth, no gateway cookie, no WWW-Authenticate
     r_get = client.get("/dagu/api/v1/dags?perPage=5")
     assert r_get.status_code == 200
     assert r_get.json()["path"] == "/dagu/api/v1/dags"
     assert "www-authenticate" not in {k.lower() for k in r_get.headers}
-    assert len(seen) == 1
+    assert len(seen) == 2
     expected_basic = "Basic " + base64.b64encode(b"mypai:dagu-secret-pw").decode("ascii")
-    assert seen[0].headers.get("authorization") == expected_basic
-    assert "cookie" not in {k.lower() for k in seen[0].headers}
+    assert seen[1].headers.get("authorization") == expected_basic
+    assert "cookie" not in {k.lower() for k in seen[1].headers}
 
     # Mutating POST to /dagu/* rejects cross-origin, accepts same-origin
     assert (

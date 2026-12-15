@@ -82,7 +82,7 @@ class DaguReverseProxy:
             accept = request.headers.get("accept", "")
             has_auth = bool(request.headers.get("authorization", "").strip())
             if request.method == "GET" and "text/html" in accept and not has_auth:
-                return RedirectResponse(url="/ui/login?next=/dagu/", status_code=303)
+                return RedirectResponse(url="/ui/login?next=/dagu", status_code=303)
             return JSONResponse({"error": "UI session required"}, status_code=401)
 
         if request.method.upper() in _MUTATING_METHODS:
@@ -91,9 +91,6 @@ class DaguReverseProxy:
                 return JSONResponse({"error": reason}, status_code=403)
 
         path = request.url.path
-        if path == "/dagu":
-            return RedirectResponse(url="/dagu/", status_code=307)
-
         query = request.url.query
         target_path = f"{path}?{query}" if query else path
 

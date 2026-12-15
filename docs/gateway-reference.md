@@ -133,7 +133,7 @@ principal-ask -q "Any rollout notes before tagging?" --free-text
 | :--- | :--- |
 | `/approve <number\|AP-ID> [note]` | Resolves pending approval (shorthand `/approve 75` or `/approve AP-75`) with optional trailing `note`; prints status + Dagu URL if already finalized |
 | `/deny <number\|AP-ID> [note]` | Denies pending approval with optional trailing `note` |
-| `/status` | Deterministic status report headed by the 4-bucket ribbon (`🤖 running(workflows)/idle \| 🔔 notifications · 🟡 approvals · ❓ asks · 💬 conversations`), chat state, open approvals/asks, active Dagu runs, `daemon.sock` peers, and `http://127.0.0.1:22080/` |
+| `/status` | Deterministic status report headed by the 4-bucket ribbon (`🤖 running(workflows)/idle \| 🔔 notifications · 🟡 approvals · ❓ asks · 💬 conversations`), chat state, open approvals/asks, active Dagu runs, `daemon.sock` peers, and `http://127.0.0.1:22080/dagu/` |
 | `/dnd [on\|off\|30m\|2h\|status]` | Inspects or toggles manual DND (`PrincipalPresenceState`); turning DND off unparks waiting requests |
 | `/park` | Manually parks active pending approvals/asks with paused TTLs |
 | `/unpark` | Resumes `PARKED` approvals/asks with a consolidated return banner |

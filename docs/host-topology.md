@@ -97,7 +97,7 @@ All local services use unprivileged ports in **`20000`–`29000`** (below Linux'
 | ---: | :--- | :--- | :--- |
 | [`31337`](http://localhost:31337) | Pulse (`bun`, `mypai-pulse.service`, `mypai-core.slice`) | Active | Strictly hooks/observability HTTP server (`observability.ts`, VoiceServer, telemetry; job clocks retired to Dagu) |
 | [`22085`](http://localhost:22085/health) | `mypai-principal-gateway` (`mypai-gateway.service`, `mypai-io.slice`) | Active | Deterministic Principal I/O (GNOME Desktop + Signal), desktop bridge client (`/v1/mypai`, `/v1/proc`), Track 2 presence/delegated routing, `PARKED` queue, read-only `🏠 MyPAI Control Plane (:22085)` (`/ui`), generic named sessions (`0 MiB` when `idle`) |
-| [`22080`](http://localhost:22080) | `Dagu` v2.28.1 (`mypai-dagu.service`, `mypai-workflows.slice`) | Active | Workflow engine, Web UI, LifeOS & user scheduler (`local`/`cloud` queues), built-in `/mcp` |
+| [`22080`](http://localhost:22080/dagu) | `Dagu` v2.28.1 (`mypai-dagu.service`, `mypai-workflows.slice`) | Active | Workflow engine with native `base_path: "/dagu"` (Web UI, REST `/dagu/api/v1`, built-in `/dagu/mcp`), LifeOS & user scheduler (`local`/`cloud` queues); proxied with gateway UI auth at `:22085/dagu/` |
 | `5432` | PostgreSQL 18 (`pgvector` + `pgroonga`) | Active | `mypai_gateway` state, approvals, dedup, hybrid RRF chat recall (TCP wire protocol) |
 
 ### Host Inference & Integration Plane (`submodules/agents-shared`)
