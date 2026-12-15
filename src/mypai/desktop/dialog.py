@@ -99,7 +99,7 @@ def run_gtk_dialog(spec: DialogSpec) -> dict[str, Any] | None:
     """Display a native GTK4/Libadwaita window and return the submitted payload or None."""
     import importlib
 
-    import gi
+    gi: Any = importlib.import_module("gi")
 
     gi.require_version("Gtk", "4.0")
     gi.require_version("Adw", "1")

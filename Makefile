@@ -11,7 +11,7 @@ PYTHON = $(if $(wildcard $(VENV_BIN)/python),$(VENV_BIN)/python,python3)
 PYTEST = $(if $(wildcard $(VENV_BIN)/pytest),$(VENV_BIN)/pytest,pytest)
 RUFF = $(if $(wildcard $(VENV_BIN)/ruff),$(VENV_BIN)/ruff,ruff)
 TY = $(if $(wildcard $(VENV_BIN)/ty),$(VENV_BIN)/ty,ty)
-TSC ?= tsc
+TSC ?= $(if $(wildcard node_modules/.bin/tsc),node_modules/.bin/tsc,tsc)
 
 .PHONY: help buildenv test bridge-test ts-typecheck overlay-test bridge-smoke lint format typecheck docs docs-online-build docs-serve docs-clean clean cleanenv all
 

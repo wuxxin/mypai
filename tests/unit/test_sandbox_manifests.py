@@ -24,6 +24,9 @@ def _load_sandbox_ctl() -> ModuleType:
     return mod
 
 
+if not SANDBOX_CTL_PATH.is_file():
+    pytest.skip("submodules/agents-shared not checked out", allow_module_level=True)
+
 sctl = _load_sandbox_ctl()
 
 
