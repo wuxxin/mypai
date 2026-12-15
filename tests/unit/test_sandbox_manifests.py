@@ -161,6 +161,10 @@ def test_mypai_signal_syncthing_v2_manifests_and_isolation(
     passthrough = set(dagu_cfg.get("env_passthrough") or [])
     assert "DBUS_SESSION_BUS_ADDRESS" in passthrough
     assert "XDG_RUNTIME_DIR" in passthrough
+    # sandbox identity must reach steps so omp-call/agy-call detect they are
+    # already inside the mypai sandbox (no nested sandbox-ctl dispatch)
+    assert "SANDBOX" in passthrough
+    assert "SANDBOX_NAME" in passthrough
     assert "LIFEOS_" not in (dagu_cfg.get("env_passthrough_prefixes") or [])
     assert (dagu_cfg.get("coordinator") or {}).get("port") == 50055
     assert (dagu_cfg.get("peer") or {}).get("insecure") is True
