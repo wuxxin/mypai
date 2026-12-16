@@ -46,7 +46,9 @@ describe("roster", () => {
   test("the thirteen mood-tracking dimensions (incl. SC sleep quality) are present and rated", () => {
     for (const d of SIGNED_PROTOCOL) expect(DIMENSIONS[d]?.kind).toBe("rating");
     expect(DIMENSIONS.SC?.name).toBe("sleep quality");
-    expect(DIMENSIONS.S).toBeUndefined();
+    // S stays in the roster for the sleep-tracker feed; it is never merged with SC
+    expect(DIMENSIONS.S?.name).toBe("sleep");
+    expect(DIMENSIONS.S?.label).not.toBe(DIMENSIONS.SC?.label);
   });
   test("one scale: every rating dimension declares signed; counters stay counters", () => {
     for (const d of [...SIGNED_PROTOCOL, ...CORE]) expect(DIMENSIONS[d]?.scale).toBe("signed");
@@ -133,7 +135,7 @@ describe("moodTableMarkdown (the principal's table format)", () => {
     ]);
     const lines = md.split("\n");
     expect(lines[0].split("|").map((c) => c.trim())).toEqual([
-      "", "Datum", "Ene", "Mot", "Unr", "Tem", "Ang", "Fok", "Glü", "Aus", "Sel", "Sta", "Soz", "Pro", "Sch", "",
+      "", "Datum", "Ene", "Mot", "Unr", "Tem", "Ang", "Fok", "Glü", "Aus", "Sel", "Sta", "Soz", "Pro", "SC", "",
     ]);
     expect(lines[1]).toContain(":-:"); // chronological, last-write-wins per day+dim
     expect(lines[2].split("|").map((c) => c.trim())).toEqual([

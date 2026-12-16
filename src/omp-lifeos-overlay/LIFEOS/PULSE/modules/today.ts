@@ -565,7 +565,7 @@ function readHealth(days = 8) {
 
 // ── Mood ──
 
-const MOOD_ORDER = ["E", "MT", "UR", "TP", "AN", "FK", "M", "AU", "SE", "ST", "SZ", "PR", "H", "S", "R", "F", "C", "CF", "W", "K", "A"];
+const MOOD_ORDER = ["E", "MT", "UR", "TP", "AN", "FK", "M", "AU", "SE", "ST", "SZ", "PR", "SC", "H", "S", "R", "F", "C", "CF", "W", "K", "A"];
 
 export function buildMood(dims: Record<string, { value: number | null; ts: string; note?: string }>, now: Date): MoodDim[] {
   return MOOD_ORDER.filter((d) => DIMENSIONS[d]).map((d) => {
