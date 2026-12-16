@@ -1588,6 +1588,7 @@ def create_http_app(
             body = DesktopPresenceUpdateRequest.model_validate(await request.json())
         except (ValidationError, ValueError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=422)
+        before = presence.routing_signature()
         returned = presence.update_desktop_state(
             active=body.active,
             idle_ms=body.idle_ms,
@@ -1597,7 +1598,10 @@ def create_http_app(
         )
         snap = presence.snapshot()
         snap["returned_from_afk"] = returned
-        bus.publish("presence", snap)
+        # Only a real transition fans out: the bridge polls every few seconds and an
+        # unchanged report must not push every :22085/ui client into a full re-render.
+        if presence.routing_signature() != before:
+            bus.publish("presence", snap)
         return JSONResponse(snap)
 
     async def set_dnd(request: Request) -> JSONResponse:

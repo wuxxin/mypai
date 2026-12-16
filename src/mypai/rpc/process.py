@@ -601,6 +601,7 @@ class OmpRpcProcess:
         self._active_turn = {
             "session": self.spec.name,
             "session_id": self.session_id,
+            "turn_id": self.turn_count + 1,
             "started_at": iso_utc(now),
             "_start_ts": now.timestamp(),
             "_saw_activity": False,

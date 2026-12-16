@@ -530,6 +530,27 @@ def test_csrf_origin_guards_and_ui_actions_audit_logging() -> None:
     assert bus.last_seq > 0
 
 
+def test_unchanged_desktop_presence_report_publishes_no_sse_topic() -> None:
+    """The bridge polls every few seconds; only a routing transition may re-render UI clients."""
+    client, _db, _approvals, _polls, _ch, bus, _app = _make_m2_app()
+    hdr = {"Authorization": "Bearer bridge-only-secret"}
+    report = {"active": True, "idle_ms": 0, "locked": False, "dnd": False, "connected": True}
+
+    # First report flips desktop availability -> exactly one fan-out.
+    assert client.post("/v1/presence/desktop", json=report, headers=hdr).status_code == 200
+    seq_after_flip = bus.last_seq
+    assert seq_after_flip > 0
+
+    for _ in range(3):
+        assert client.post("/v1/presence/desktop", json=report, headers=hdr).status_code == 200
+    assert bus.last_seq == seq_after_flip
+
+    # A lock is a routing transition (desktop_available -> False) and must fan out.
+    locked = {**report, "locked": True}
+    assert client.post("/v1/presence/desktop", json=locked, headers=hdr).status_code == 200
+    assert bus.last_seq > seq_after_flip
+
+
 def test_dagu_reverse_proxy_injects_basic_auth_and_strips_www_authenticate() -> None:
     seen: list[httpx.Request] = []
 

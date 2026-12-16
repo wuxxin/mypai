@@ -19,6 +19,22 @@ NotificationTarget = Literal["desktop", "signal", "cc_both", "deferred"]
 InteractiveTarget = Literal["desktop", "signal", "cc_both", "parked"]
 PresenceReturnCallback = Callable[[str], Awaitable[Any]]
 
+# Snapshot fields that change only when a routing decision input flips. The desktop bridge
+# reports every few seconds; an unchanged heartbeat must not look like a state change.
+ROUTING_SIGNATURE_KEYS: tuple[str, ...] = (
+    "preferred_channel",
+    "desktop_bridge_connected",
+    "desktop_available",
+    "desktop_locked",
+    "desktop_dnd",
+    "manual_dnd",
+    "burst_dnd",
+    "in_silent_hours",
+    "mobile_silent",
+    "notification_target",
+    "interactive_target",
+)
+
 
 def _parse_minutes(hhmm: str) -> int:
     hours, minutes = hhmm.split(":")
@@ -348,3 +364,8 @@ class PrincipalPresenceState:
             "notification_target": self.resolve_notification_target(now=cur),
             "interactive_target": self.resolve_interactive_target(now=cur),
         }
+
+    def routing_signature(self, now: datetime | None = None) -> dict[str, Any]:
+        """Routing-relevant subset of `snapshot()`; stable across unchanged desktop reports."""
+        snap = self.snapshot(now)
+        return {key: snap[key] for key in ROUTING_SIGNATURE_KEYS}

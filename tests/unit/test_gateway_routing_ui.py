@@ -226,6 +226,8 @@ class _FakeSessions:
                 "peers_role": s.peers_role,
                 "approver": s.approver,
                 "turn_count": 1,
+                "idle_remaining_s": 1234.5,
+                "session_id": f"sess-{s.name}",
                 "cwd": str(s.cwd),
             }
             for s in self._specs.values()
@@ -235,6 +237,7 @@ class _FakeSessions:
         return [
             {
                 "session": "principal-chat",
+                "turn_id": 7,
                 "status": "completed",
                 "ttft_ms": 1850,
                 "duration_ms": 3200,
@@ -463,7 +466,10 @@ def test_control_plane_ui_and_overview_auth() -> None:
     body = r_api.json()
     assert "daemons" in body and "presence" in body and "agents" in body and "telemetry" in body
     assert len(body["agents"]) == 2
+    # The Sessions tab binds these exact producer keys (idle countdown, turn ordinal).
+    assert body["agents"][0]["idle_remaining_s"] == 1234.5
     assert body["telemetry"][0]["ttft_ms"] == 1850
+    assert body["telemetry"][0]["turn_id"] == 7
 
     # /ui and /ui/overview reject unauthenticated requests (and Bearer tokens)
     assert client.get("/ui").status_code == 401
@@ -485,6 +491,11 @@ def test_control_plane_ui_and_overview_auth() -> None:
     assert "Theme: System" in r_ui.text
     assert "Systemd Services" in r_ui.text
     assert "Cgroup Process Tree" in r_ui.text
+    assert "fmtDur(ag.idle_remaining_s)" in r_ui.text
+    assert "ag.idle_remaining_seconds" not in r_ui.text
+    # A typed approval note must survive an SSE-triggered re-render (stable ids + focus restore).
+    assert "captureFocus()" in r_ui.text and "restoreFocus(focusSpot)" in r_ui.text
+    assert 'trackedInput("input", "req-note-" + req.id' in r_ui.text
     m = re.search(r'const CSRF_TOKEN = "([^"]+)"', r_ui.text)
     assert m is not None
 

@@ -874,6 +874,51 @@ def render_control_plane_html(csrf_token: str, *, dagu_proxy_path: str = "/dagu"
       return Math.floor(s / 3600) + "h " + Math.floor((s % 3600) / 60) + "m";
     }}
 
+    function turnElapsedSecs(turn) {{
+      if (turn.duration_ms !== null && turn.duration_ms !== undefined) return turn.duration_ms / 1000;
+      // A running turn has no duration yet; count from its start time.
+      if (turn.status === "running" && turn.started_at) {{
+        const started = new Date(turn.started_at).getTime();
+        if (!isNaN(started)) return Math.max(0, (Date.now() - started) / 1000);
+      }}
+      return null;
+    }}
+
+    // SSE topics rebuild the approval/ask cards, so a typed note must survive a render:
+    // text is kept per stable control id, and focus plus caret position are restored after it.
+    const inputValues = new Map();
+
+    function trackedInput(tag, id, attrs) {{
+      const node = el(tag, Object.assign({{ id }}, attrs));
+      if (inputValues.has(id)) node.value = inputValues.get(id);
+      node.addEventListener("input", () => inputValues.set(id, node.value));
+      return node;
+    }}
+
+    function captureFocus() {{
+      const a = document.activeElement;
+      if (!a || !a.id) return null;
+      const tag = String(a.tagName).toUpperCase();
+      if (tag !== "INPUT" && tag !== "TEXTAREA" && tag !== "SELECT") return null;
+      let start = null;
+      let end = null;
+      try {{
+        start = a.selectionStart;
+        end = a.selectionEnd;
+      }} catch (e) {{}}
+      return {{ id: a.id, start: start, end: end }};
+    }}
+
+    function restoreFocus(spot) {{
+      if (!spot) return;
+      const node = document.getElementById(spot.id);
+      if (!node || node === document.activeElement) return;
+      node.focus({{ preventScroll: true }});
+      if (spot.start !== null && spot.end !== null) {{
+        try {{ node.setSelectionRange(spot.start, spot.end); }} catch (e) {{}}
+      }}
+    }}
+
     // Theme management (Modern Web Guidance: <meta name="color-scheme"> + storage sync)
     const themeSelect = document.getElementById("theme-select");
     function applyTheme(val) {{
@@ -1060,6 +1105,7 @@ def render_control_plane_html(csrf_token: str, *, dagu_proxy_path: str = "/dagu"
     // Render Header, Pills, and Tabs
     function renderAll() {{
       if (!state) return;
+      const focusSpot = captureFocus();
       document.getElementById("status-ribbon").textContent = state.status_ribbon || "";
       document.getElementById("updated-at").textContent = "Updated " + fmtTime(state.generated_at);
       if (state.last_event_ts && !lastActivityIso) {{
@@ -1114,12 +1160,17 @@ def render_control_plane_html(csrf_token: str, *, dagu_proxy_path: str = "/dagu"
       renderActivity();
       renderProcesses();
       renderInference();
+      restoreFocus(focusSpot);
     }}
 
     function renderApprovalsAndHistory() {{
       const box = document.getElementById("open-requests-container");
       box.replaceChildren();
       const reqs = state.open_requests || [];
+      const liveIds = new Set(reqs.flatMap((r) => ["req-note-" + r.id, "req-answer-" + r.id]));
+      for (const id of Array.from(inputValues.keys())) {{
+        if (!liveIds.has(id)) inputValues.delete(id);
+      }}
       if (!reqs.length) {{
         box.appendChild(el("div", {{ className: "empty", text: "No pending or parked approvals or questions." }}));
       }} else {{
@@ -1146,7 +1197,7 @@ def render_control_plane_html(csrf_token: str, *, dagu_proxy_path: str = "/dagu"
 
           const actions = el("div", {{ className: "req-actions" }});
           if (req.kind === "approval") {{
-            const noteInput = el("input", {{ className: "input-inline", type: "text", placeholder: "Optional note…" }});
+            const noteInput = trackedInput("input", "req-note-" + req.id, {{ className: "input-inline", type: "text", placeholder: "Optional note…" }});
             actions.appendChild(noteInput);
             actions.appendChild(el("button", {{
               type: "button", className: "btn btn-ok", text: "✓ Approve Once",
@@ -1187,7 +1238,7 @@ def render_control_plane_html(csrf_token: str, *, dagu_proxy_path: str = "/dagu"
                 }},
               }}));
             }}
-            const ansInput = el("input", {{ className: "input-inline", type: "text", placeholder: "Type answer…" }});
+            const ansInput = trackedInput("input", "req-answer-" + req.id, {{ className: "input-inline", type: "text", placeholder: "Type answer…" }});
             actions.appendChild(ansInput);
             actions.appendChild(el("button", {{
               type: "button", className: "btn btn-ok", text: "Answer",
@@ -1251,7 +1302,7 @@ def render_control_plane_html(csrf_token: str, *, dagu_proxy_path: str = "/dagu"
         sTbody.appendChild(el("tr", null, el("td", {{ colspan: 9, className: "empty", text: "No active sessions or agents." }})));
       }} else {{
         for (const ag of agents) {{
-          const key = ag.name || ag.session_id || ag.id || "";
+          const key = ag.session_id || ag.id || "";
           const isSel = selectedSessionFilter && selectedSessionFilter === key;
           const tr = el("tr", {{
             className: "clickable" + (isSel ? " selected-row" : ""),
@@ -1261,17 +1312,17 @@ def render_control_plane_html(csrf_token: str, *, dagu_proxy_path: str = "/dagu"
             }},
           }},
             el("td", null,
-              el("strong", {{ text: ag.session_title || ag.name || ag.id || "—" }}),
+              el("strong", {{ text: ag.session_title || ag.title || ag.id || "—" }}),
               ag.session_id ? el("div", {{ className: "muted", text: ag.session_id }}) : null,
             ),
             el("td", {{ text: ag.type || ag.kind || "—" }}),
             el("td", {{ text: ag.llm || "—" }}),
             el("td", null, el("span", {{ className: "badge " + (ag.status === "active" || ag.status === "running" ? "ok" : ""), text: ag.status || "—" }})),
             el("td", {{ text: ag.pid ? String(ag.pid) : "—" }}),
-            el("td", {{ text: (ag.peers_role || ag.role || "—") + (ag.approver ? " → " + ag.approver : "") }}),
+            el("td", {{ text: (ag.peers_role || "—") + (ag.approver ? " → " + ag.approver : "") }}),
             el("td", {{ text: ag.turn_count !== undefined && ag.turn_count !== null ? String(ag.turn_count) : "—" }}),
-            el("td", {{ text: fmtDur(ag.idle_remaining_seconds) }}),
-            el("td", {{ text: ag.cwd || ag.workspace || "—" }}),
+            el("td", {{ text: fmtDur(ag.idle_remaining_s) }}),
+            el("td", {{ text: ag.cwd || "—" }}),
           );
           sTbody.appendChild(tr);
         }}
@@ -1288,7 +1339,11 @@ def render_control_plane_html(csrf_token: str, *, dagu_proxy_path: str = "/dagu"
       tTbody.replaceChildren();
       const rows = (state.telemetry || []).filter((row) => {{
         if (!selectedSessionFilter) return true;
-        return row.session === selectedSessionFilter || row.session_id === selectedSessionFilter || row.name === selectedSessionFilter;
+        return (
+          row.session === selectedSessionFilter ||
+          row.session_id === selectedSessionFilter ||
+          "session:" + row.session === selectedSessionFilter
+        );
       }});
       if (!rows.length) {{
         tTbody.appendChild(el("tr", null, el("td", {{ colspan: 6, className: "empty", text: "No recent RPC turn telemetry." }})));
@@ -1298,8 +1353,8 @@ def render_control_plane_html(csrf_token: str, *, dagu_proxy_path: str = "/dagu"
             el("td", {{ text: r.session || r.name || "—" }}),
             el("td", {{ text: r.turn_id ? String(r.turn_id) : "—" }}),
             el("td", null, el("span", {{ className: "badge", text: r.status || (r.active ? "running" : "done") }})),
-            el("td", {{ text: fmtDur(r.elapsed_seconds) }}),
-            el("td", {{ text: Array.isArray(r.tools) ? r.tools.join(", ") : (r.tool_calls !== undefined ? String(r.tool_calls) : "—") }}),
+            el("td", {{ text: fmtDur(turnElapsedSecs(r)) }}),
+            el("td", {{ text: r.tool_calls !== undefined && r.tool_calls !== null ? String(r.tool_calls) : "—" }}),
             el("td", {{ text: fmtTime(r.started_at) }}),
           ));
         }}

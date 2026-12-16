@@ -525,6 +525,46 @@ for line in sys.stdin:
 
 
 @pytest.mark.asyncio
+async def test_turn_telemetry_rows_carry_turn_id_and_duration(tmp_path: Path) -> None:
+    """The UI turn columns read `turn_id` and `duration_ms`; the RPC collector must emit both."""
+    mock_script = _write_mock_agent_script(tmp_path)
+    spec = NamedSessionConfig(
+        name="telemetry-agent",
+        kind="agent",
+        enabled=True,
+        start="on_demand",
+        unload_on_idle=None,
+        cwd=tmp_path,
+    )
+    mgr = NamedSessionManager(
+        GatewayConfig(),
+        None,
+        cast(Any, _FakeChannel()),
+        [spec],
+        cmd_overrides={"telemetry-agent": [sys.executable, "-u", str(mock_script)]},
+    )
+    await mgr.start()
+    try:
+        for expected_turn in (1, 2):
+            res = await asyncio.wait_for(
+                mgr.send_session("telemetry-agent", message=f"ping-{expected_turn}"),
+                timeout=10.0,
+            )
+            assert res["status"] == "completed"
+            rows = [
+                row for row in mgr.telemetry(limit=10) if row.get("session") == "telemetry-agent"
+            ]
+            assert len(rows) == expected_turn
+            # mgr.telemetry() sorts newest-first.
+            assert [row["turn_id"] for row in rows] == list(range(expected_turn, 0, -1))
+            latest = rows[0]
+            assert isinstance(latest["duration_ms"], int) and latest["duration_ms"] >= 0
+            assert latest["status"] == "completed"
+    finally:
+        await mgr.stop()
+
+
+@pytest.mark.asyncio
 async def test_named_session_edge_cases_multiple_chat_and_missing_bin(tmp_path: Path) -> None:
     cfg = GatewayConfig(bearer_token="secret-tok")
 
