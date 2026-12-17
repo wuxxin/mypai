@@ -31,7 +31,7 @@ Phase 8 (`M0`–`M4` + Closing Gate: pre-swarm modularization, unified `/v1/{inf
 
 ## Phase 9 — Dagu Modernization, `llm-call` Telemetry & Unified Principal Work Board
 
-**Phase Kickoff:** Start fresh on **Neon High** → run **`/grill-me`** → stay on **Neon High** (Coordinator, pinning worker models explicitly) for **`/swarm`** (Wave 1: `M1` wrappers / `codex-shim` / telemetry / DAGs; Wave 2: `M2`+`M3` Work Board + `peers-mcp` delegation to local `lifeos`).
+**Phase Kickoff:** Start fresh on **Neon High** → run **`/grill-me`** *(complete — locked in [Phase 9 Design Spec](phase9-design-spec.md))* → stay on **Neon High** (Coordinator, pinning worker models explicitly) for **`/swarm`** (Wave 1: `M1` Dagu `2.29.2` / wrappers / `codex-shim` / `X-Client-Id` / telemetry / UI polish; Wave 2: `M2`+`M3` Work Board + Evidence Packs + `Diff2HtmlUI` + nightly harvesting).
 
 Detailed Work Board architecture, Postgres DDL, 3-layer guardrails, and Evidence Pack specifications live in [Principal Work Board Plan Notes](principal-work-board-plan-notes.md).
 

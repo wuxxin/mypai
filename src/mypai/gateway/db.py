@@ -913,3 +913,161 @@ class GatewayDatabase:
             return int(res.split()[-1])
         except Exception:
             return 0
+
+    async def upsert_turn_telemetry(
+        self,
+        *,
+        call_id: str,
+        source: str,
+        status: str = "running",
+        parent_call_id: str | None = None,
+        caller_type: str | None = None,
+        client_id: str | None = None,
+        lane: str | None = None,
+        runner: str | None = None,
+        model: str | None = None,
+        session_id: str | None = None,
+        input_tokens: int | None = None,
+        cached_input_tokens: int | None = None,
+        output_tokens: int | None = None,
+        duration_ms: int | None = None,
+        error_summary: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        started_at: Any | None = None,
+        finished_at: Any | None = None,
+        ttl_days: int = 7,
+    ) -> dict[str, Any]:
+        """Insert or merge a turn telemetry record monotonically (never regress terminal status)."""
+        row = await self.pool.fetchrow(
+            """
+            INSERT INTO principal_turn_telemetry (
+                call_id, parent_call_id, source, caller_type, client_id, lane, runner,
+                model, session_id, status, input_tokens, cached_input_tokens, output_tokens,
+                duration_ms, error_summary, metadata, started_at, finished_at, expires_at
+            )
+            VALUES (
+                $1, $2, $3, $4, $5, $6, $7,
+                $8, $9, $10, $11, $12, $13,
+                $14, $15, $16::jsonb,
+                COALESCE($17::timestamptz, now()),
+                CASE
+                    WHEN $18::timestamptz IS NOT NULL THEN $18::timestamptz
+                    WHEN $10 IN ('done', 'error', 'cancelled') THEN now()
+                    ELSE NULL
+                END,
+                now() + make_interval(days => $19)
+            )
+            ON CONFLICT (call_id) DO UPDATE SET
+                parent_call_id = COALESCE(EXCLUDED.parent_call_id, principal_turn_telemetry.parent_call_id),
+                source = CASE
+                    WHEN EXCLUDED.source <> '' THEN EXCLUDED.source
+                    ELSE principal_turn_telemetry.source
+                END,
+                caller_type = COALESCE(EXCLUDED.caller_type, principal_turn_telemetry.caller_type),
+                client_id = COALESCE(EXCLUDED.client_id, principal_turn_telemetry.client_id),
+                lane = COALESCE(EXCLUDED.lane, principal_turn_telemetry.lane),
+                runner = COALESCE(EXCLUDED.runner, principal_turn_telemetry.runner),
+                model = COALESCE(EXCLUDED.model, principal_turn_telemetry.model),
+                session_id = COALESCE(EXCLUDED.session_id, principal_turn_telemetry.session_id),
+                status = CASE
+                    WHEN principal_turn_telemetry.status IN ('done', 'error', 'cancelled')
+                         AND EXCLUDED.status = 'running'
+                    THEN principal_turn_telemetry.status
+                    ELSE EXCLUDED.status
+                END,
+                input_tokens = COALESCE(EXCLUDED.input_tokens, principal_turn_telemetry.input_tokens),
+                cached_input_tokens = COALESCE(
+                    EXCLUDED.cached_input_tokens, principal_turn_telemetry.cached_input_tokens
+                ),
+                output_tokens = COALESCE(EXCLUDED.output_tokens, principal_turn_telemetry.output_tokens),
+                duration_ms = COALESCE(EXCLUDED.duration_ms, principal_turn_telemetry.duration_ms),
+                error_summary = COALESCE(EXCLUDED.error_summary, principal_turn_telemetry.error_summary),
+                metadata = principal_turn_telemetry.metadata || EXCLUDED.metadata,
+                started_at = LEAST(principal_turn_telemetry.started_at, EXCLUDED.started_at),
+                finished_at = COALESCE(principal_turn_telemetry.finished_at, EXCLUDED.finished_at),
+                expires_at = GREATEST(principal_turn_telemetry.expires_at, EXCLUDED.expires_at)
+            RETURNING call_id, parent_call_id, source, caller_type, client_id, lane, runner,
+                      model, session_id, status, input_tokens, cached_input_tokens, output_tokens,
+                      duration_ms, error_summary, metadata, started_at, finished_at, expires_at
+            """,
+            call_id,
+            parent_call_id,
+            source,
+            caller_type,
+            client_id,
+            lane,
+            runner,
+            model,
+            session_id,
+            status,
+            input_tokens,
+            cached_input_tokens,
+            output_tokens,
+            duration_ms,
+            error_summary,
+            metadata or {},
+            started_at,
+            finished_at,
+            max(1, int(ttl_days)),
+        )
+        assert row is not None
+        return dict(row)
+
+    async def get_turn_telemetry(self, call_id: str) -> dict[str, Any] | None:
+        row = await self.pool.fetchrow(
+            """
+            SELECT call_id, parent_call_id, source, caller_type, client_id, lane, runner,
+                   model, session_id, status, input_tokens, cached_input_tokens, output_tokens,
+                   duration_ms, error_summary, metadata, started_at, finished_at, expires_at
+            FROM principal_turn_telemetry
+            WHERE call_id = $1 AND expires_at > now()
+            """,
+            call_id,
+        )
+        return dict(row) if row is not None else None
+
+    async def list_turn_telemetry(
+        self,
+        *,
+        limit: int = 50,
+        source: str | None = None,
+        parent_call_id: str | None = None,
+        since: Any | None = None,
+    ) -> list[dict[str, Any]]:
+        """List non-expired turn telemetry rows ordered newest-first."""
+        clauses: list[str] = ["expires_at > now()"]
+        params: list[Any] = []
+        if source:
+            params.append(source)
+            clauses.append(f"source = ${len(params)}")
+        if parent_call_id:
+            params.append(parent_call_id)
+            clauses.append(f"parent_call_id = ${len(params)}")
+        if since is not None:
+            params.append(since)
+            clauses.append(f"started_at >= ${len(params)}::timestamptz")
+        params.append(max(1, min(int(limit), 500)))
+        limit_param = f"${len(params)}"
+        where = " AND ".join(clauses)
+        rows = await self.pool.fetch(
+            f"""
+            SELECT call_id, parent_call_id, source, caller_type, client_id, lane, runner,
+                   model, session_id, status, input_tokens, cached_input_tokens, output_tokens,
+                   duration_ms, error_summary, metadata, started_at, finished_at, expires_at
+            FROM principal_turn_telemetry
+            WHERE {where}
+            ORDER BY started_at DESC
+            LIMIT {limit_param}
+            """,
+            *params,
+        )
+        return [dict(r) for r in rows]
+
+    async def prune_expired_turn_telemetry(self) -> int:
+        res = await self.pool.execute(
+            "DELETE FROM principal_turn_telemetry WHERE expires_at <= now()"
+        )
+        try:
+            return int(res.split()[-1])
+        except Exception:
+            return 0
