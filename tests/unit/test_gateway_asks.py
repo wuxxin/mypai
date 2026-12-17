@@ -372,6 +372,42 @@ async def test_ask_service_uuidv7_message_refs_form_answers_and_wait_auto_park()
     assert waited3["status"] == "expired"
     assert waited3["selected_options"] == ["Keep"]
 
+    # Free-text ask resolved via UI or expired edits the original Signal message in place (edit_timestamp)
+    text_ask = await svc.create_ask(
+        source="omp",
+        question="What commit message should we use?",
+        free_text=True,
+        target_channel="messenger",
+    )
+    assert text_ask["sent_ts"] is not None
+    text_ts = text_ask["sent_ts"]
+    rem_before = len(ch.remote_deleted)
+    ans_ui = await svc.answer_ask(
+        text_ask["id"],
+        answer="feat: pure json-rpc signal",
+        resolved_by="ui",
+    )
+    assert ans_ui is not None and ans_ui["status"] == "answered"
+    assert len(ch.remote_deleted) == rem_before  # non-destructive edit, not remote_delete
+    assert any(
+        m.get("edit_timestamp") == text_ts
+        and "✅ Answered via UI" in m["text"]
+        and "feat: pure json-rpc signal" in m["text"]
+        for m in ch.sent
+    )
+
+    text_ask_exp = await svc.create_ask(
+        source="omp",
+        question="Any extra notes?",
+        free_text=True,
+        on_timeout="expire",
+        target_channel="messenger",
+    )
+    exp_ts = text_ask_exp["sent_ts"]
+    waited_exp = await svc.wait_for_resolution(text_ask_exp["id"], timeout_seconds=0.1)
+    assert waited_exp["status"] == "expired"
+    assert any(m.get("edit_timestamp") == exp_ts and "⏱ Expired" in m["text"] for m in ch.sent)
+
 
 @pytest.mark.asyncio
 async def test_query_running_dagu_llm_calls_formats_uniform_ids() -> None:

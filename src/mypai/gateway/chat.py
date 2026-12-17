@@ -135,6 +135,7 @@ class PrincipalChatController:
 
         self._last_seen_event_id: int = 0
         self._last_inbound_envelope_ts: int | None = None
+        self._last_assistant_turn_id: int | None = None
         self._previous_session_id: str | None = None
         self._previous_session_file: str | None = None
 
@@ -176,6 +177,10 @@ class PrincipalChatController:
     @property
     def last_inbound_envelope_ts(self) -> int | None:
         return self._last_inbound_envelope_ts
+
+    @property
+    def last_assistant_turn_id(self) -> int | None:
+        return self._last_assistant_turn_id
 
     @property
     def previous_session_id(self) -> str | None:
@@ -560,6 +565,7 @@ class PrincipalChatController:
 
         async with self._lock:
             self._active_source_channel = source_channel
+            self._last_assistant_turn_id = None
             if turn.envelope_ts is not None:
                 self._last_inbound_envelope_ts = turn.envelope_ts
             self._rpc.cancel_idle_timer()
@@ -650,6 +656,26 @@ class PrincipalChatController:
                     self._spawn_bg(
                         embed_turn(self._cfg, self._db, self._client, principal_turn_id, user_body)
                     )
+                    if (
+                        source_channel == "messenger"
+                        and turn.envelope_ts is not None
+                        and self._db is not None
+                        and hasattr(self._db, "save_message_ref")
+                    ):
+                        try:
+                            await self._db.save_message_ref(
+                                channel="messenger",
+                                external_id=str(turn.envelope_ts),
+                                target_kind="chat_turn",
+                                target_id=str(principal_turn_id),
+                                is_primary=False,
+                            )
+                        except Exception:
+                            log.debug(
+                                "Could not save principal chat_turn message ref %s",
+                                principal_turn_id,
+                                exc_info=True,
+                            )
                     if attachment_records and self._attachments is not None:
                         for rec in attachment_records:
                             try:
@@ -760,6 +786,7 @@ class PrincipalChatController:
                         content=visible_reply,
                     )
                     if assistant_turn_id is not None:
+                        self._last_assistant_turn_id = assistant_turn_id
                         self._spawn_bg(
                             embed_turn(
                                 self._cfg, self._db, self._client, assistant_turn_id, visible_reply
@@ -870,7 +897,20 @@ class PrincipalChatController:
                 res.reply if res.error is not None else format_markdown_for_signal(res.reply)
             )
             try:
-                await self._channel.send_message(signal_text, text_mode="styled")
+                send_res = await self._channel.send_message(signal_text, text_mode="styled")
+                if (
+                    send_res.sent_ts is not None
+                    and res.assistant_turn_id is not None
+                    and self._db is not None
+                    and hasattr(self._db, "save_message_ref")
+                ):
+                    await self._db.save_message_ref(
+                        channel="messenger",
+                        external_id=str(send_res.sent_ts),
+                        target_kind="chat_turn",
+                        target_id=str(res.assistant_turn_id),
+                        is_primary=True,
+                    )
             except Exception:
                 log.warning("Failed to deliver messenger chat reply over Signal", exc_info=True)
 

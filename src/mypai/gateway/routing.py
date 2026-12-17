@@ -937,6 +937,21 @@ class PrincipalRoutingEngine:
         ask_id = new_ask_id()
         prompt_text = f"❓ **{short_handle(ask_id)}** ({source})\n\n{question}"
         send_res = await self._channel.send_message(prompt_text, text_mode="styled")
+        if (
+            send_res.sent_ts is not None
+            and self._db is not None
+            and hasattr(self._db, "save_message_ref")
+        ):
+            try:
+                await self._db.save_message_ref(
+                    channel="messenger",
+                    external_id=str(send_res.sent_ts),
+                    target_kind="ask",
+                    target_id=ask_id,
+                    is_primary=True,
+                )
+            except Exception:
+                log.debug("Could not record fallback ask message ref for %s", ask_id, exc_info=True)
         return {
             "id": ask_id,
             "kind": "ask",

@@ -1232,9 +1232,9 @@ def test_system_ops_detached_scripts_use_principal_inform(tmp_path: Path) -> Non
     assert "principal-notify" not in upgrade_script
     assert '--tier "$tier"' in upgrade_script
 
-    # Wave 3 M3 removes mypai-signal-rest-api.service — kept intact in M1
-    assert "mypai-signal-rest-api.service" in ALLOWED_RESTART_UNITS
-    assert "mypai-signal-rest-api.service" in UPGRADE_TARGET_PLAN["signal"][1]
+    # Wave 3 M3 retired mypai-signal-rest-api.service completely
+    assert "mypai-signal-rest-api.service" not in ALLOWED_RESTART_UNITS
+    assert UPGRADE_TARGET_PLAN["signal"][1] == ("mypai-signal-cli.service",)
 
 
 @pytest.mark.asyncio

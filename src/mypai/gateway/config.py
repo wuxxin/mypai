@@ -42,7 +42,6 @@ from mypai.defaults import (
     DEFAULT_ROUTER_BASE_URL,
     DEFAULT_SESSION_TURN_TIMEOUT_SECONDS,
     DEFAULT_SESSION_UNLOAD_IDLE_SECONDS,
-    DEFAULT_SIGNAL_REST_URL,
     DEFAULT_SIGNAL_RPC_URL,
     DEFAULT_STT_MODEL,
     DEFAULT_SYNCTHING_DEBOUNCE_SECONDS,
@@ -473,10 +472,6 @@ class GatewayConfig(BaseSettings):
     )
     signal_sse_url: str = f"{DEFAULT_SIGNAL_RPC_URL}/api/v1/events"
     signal_rpc_url: str = f"{DEFAULT_SIGNAL_RPC_URL}/api/v1/rpc"
-    signal_rest_url: str = DEFAULT_SIGNAL_REST_URL
-    signal_rest_token: str = Field(
-        default_factory=lambda: os.environ.get("SIGNAL_REST_TOKEN", ""),
-    )
     router_base_url: str = Field(
         default_factory=lambda: os.environ.get("OPENAI_BASE_URL", DEFAULT_ROUTER_BASE_URL),
     )

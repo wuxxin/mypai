@@ -46,8 +46,16 @@ class _MockChannel:
         *,
         attachments: list[str] | None = None,
         quote_ts: int | None = None,
+        quote_author: str | None = None,
+        quote_message: str | None = None,
         idempotency_key: str | None = None,
         text_mode: str = "normal",
+        edit_timestamp: int | None = None,
+        link_preview: dict[str, Any] | None = None,
+        voice_note: bool = False,
+        view_once: bool = False,
+        no_urgent: bool = False,
+        attachment_dimensions: list[str] | None = None,
     ) -> OutboundResult:
         self._ts += 1
         self.sent.append(
@@ -56,6 +64,7 @@ class _MockChannel:
                 "attachments": attachments or [],
                 "quote_ts": quote_ts,
                 "idempotency_key": idempotency_key,
+                "edit_timestamp": edit_timestamp,
                 "ts": self._ts,
             }
         )
@@ -194,7 +203,12 @@ async def test_wait_mode_unblocks_via_listen_and_reaper_expires(live_db: Gateway
         )
         expired = await svc.reap_expired()
         assert any(item["id"] == ap2["id"] for item in expired)
-        assert any(f"⏱️ **{short_handle(ap2['id'])}** expired" in m["text"] for m in ch.sent)
+        assert any(
+            m["edit_timestamp"] == ap2["sent_ts"]
+            and "⏱ Expired" in m["text"]
+            and short_handle(ap2["id"]) in m["text"]
+            for m in ch.sent
+        )
     finally:
         await svc.stop()
 
@@ -279,6 +293,11 @@ async def test_http_api_auth_informs_and_approvals(live_db: GatewayDatabase) -> 
         )
         assert res1.status_code == 200
         assert res1.json()["status"] == "approved"
+        assert any(
+            m["edit_timestamp"] == ap_resp.json()["sent_ts"]
+            and "✅ Approved via Desktop" in m["text"]
+            for m in ch.sent
+        )
 
         res2 = await client.post(
             f"/v1/approvals/{ap_id}/resolve",
@@ -322,3 +341,44 @@ def test_bearer_fail_closed_when_unconfigured() -> None:
     with TestClient(app) as tc:
         resp = tc.post("/v1/informs", json={"body": "hi"})
         assert resp.status_code == 503
+
+
+@pytest.mark.asyncio
+async def test_approval_in_place_signal_edit_on_ui_desktop_controller_and_expiry() -> None:
+    cfg = GatewayConfig(bearer_token="tok")
+    ch = _MockChannel()
+    svc = ApprovalService(cfg, cast(Any, None), ch)
+
+    base = {
+        "id": "AP-0194420a-1111-7000-8000-000000003b7e",
+        "source": "omp",
+        "title": "Restart gateway",
+        "sent_ts": 1700000099999,
+        "callback_url": None,
+        "note": None,
+    }
+
+    assert await svc._sync_signal_resolution({**base, "status": "approved", "resolved_by": "ui"})
+    assert ch.sent[-1]["edit_timestamp"] == 1700000099999
+    assert "✅ Approved via UI" in ch.sent[-1]["text"]
+
+    assert await svc._sync_signal_resolution(
+        {**base, "status": "denied", "resolved_by": "controller:peer-controller", "note": "Policy"}
+    )
+    assert ch.sent[-1]["edit_timestamp"] == 1700000099999
+    assert "❌ Denied via peer-controller" in ch.sent[-1]["text"]
+    assert "Policy" in ch.sent[-1]["text"]
+
+    assert await svc._sync_signal_resolution({**base, "status": "expired", "resolved_by": "reaper"})
+    assert ch.sent[-1]["edit_timestamp"] == 1700000099999
+    assert "⏱ Expired" in ch.sent[-1]["text"]
+
+    # Messenger-originated resolutions do not duplicate-edit via _sync_signal_resolution
+    count_before = len(ch.sent)
+    assert (
+        await svc._sync_signal_resolution(
+            {**base, "status": "approved", "resolved_by": "messenger:reaction"}
+        )
+        is False
+    )
+    assert len(ch.sent) == count_before

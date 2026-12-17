@@ -129,11 +129,11 @@ def test_mypai_signal_syncthing_v2_manifests_and_isolation(
     sig_cfg = sctl.parse_yaml_config(sig_raw, "signal")
     assert sig_cfg.schema_version == 2
     sig_units = set(sctl.write_units_and_desktops(sig_cfg))
-    assert sig_units == {
-        "mypai-signal-cli.service",
-        "mypai-signal-rest-api.service",
-        "mypai-signal-rest-api-secrets.service",
-    }
+    assert sig_units == {"mypai-signal-cli.service"}
+    assert "mypai-signal-rest-api.service" not in gw_text
+    assert "SIGNAL_REST_TOKEN" not in (u_dir / "mypai-gateway-secrets.service").read_text(
+        encoding="utf-8"
+    )
     sc_text = (u_dir / "mypai-signal-cli.service").read_text(encoding="utf-8")
     assert "Slice=mypai-io.slice" in sc_text
     assert "PartOf=mypai-io.target" in sc_text

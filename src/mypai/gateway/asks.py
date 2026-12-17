@@ -27,6 +27,57 @@ def _row_to_dict(row: Any) -> dict[str, Any]:
     return out
 
 
+def _is_native_poll(ask: dict[str, Any]) -> bool:
+    """Return True if the ask was sent as a native Signal poll (>=2 options, non-free-text)."""
+    opts = ask.get("options") or []
+    raw_meta = ask.get("metadata")
+    meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
+    return len(opts) >= 2 and not bool(meta.get("free_text"))
+
+
+def _format_ask_via(resolved_by: str | None) -> str:
+    raw = str(resolved_by or "").strip()
+    if not raw:
+        return ""
+    lower = raw.lower()
+    if lower == "ui" or lower.startswith("ui:"):
+        return "via UI"
+    if lower == "desktop" or lower.startswith("desktop:"):
+        return "via Desktop"
+    if lower.startswith("controller:"):
+        ctrl_name = raw.split(":", 1)[1].strip() or "controller"
+        return f"via {ctrl_name}"
+    if lower == "terminal" or lower.startswith("terminal:"):
+        return "via Terminal"
+    if lower == "api" or lower.startswith("api:"):
+        return "via API"
+    return ""
+
+
+def format_ask_edit_text(ask: dict[str, Any]) -> str:
+    """Format in-place Signal edit text when a text ask is answered, cancelled, or expired."""
+    status = str(ask.get("status") or "").strip().lower()
+    via = _format_ask_via(ask.get("resolved_by"))
+    via_suffix = f" {via}" if via else ""
+    badge = short_handle(str(ask["id"]))
+
+    if status == "answered":
+        banner = f"✅ Answered{via_suffix}"
+    elif status == "expired":
+        banner = "⏱ Expired"
+    else:
+        banner = f"❌ Cancelled{via_suffix}"
+
+    parts = [f"{banner} · **{badge}**", str(ask.get("question") or "")]
+    if status == "answered":
+        ans = ask.get("answer")
+        sel = ask.get("selected_options") or []
+        ans_str = str(ans).strip() if ans else ", ".join(str(x) for x in sel)
+        if ans_str:
+            parts.append(f"→ {ans_str}")
+    return "\n\n".join(p for p in parts if p)
+
+
 class AskService:
     """Manages principal asks (choice polls, forms, free-text) backed by PostgreSQL."""
 
@@ -61,6 +112,39 @@ class AskService:
                     sent_ts,
                 )
         await self._channel.terminate_poll(sent_ts)
+
+    async def _sync_signal_resolution(self, ask: dict[str, Any]) -> None:
+        """Clean up native Signal polls or edit text asks in place via editTimestamp."""
+        raw_ts = ask.get("sent_ts")
+        sent_ts: int | None = int(raw_ts) if raw_ts is not None else None
+        if sent_ts is None and hasattr(self._db, "list_message_refs"):
+            ask_id = str(ask.get("id") or "")
+            if ask_id:
+                for chan in ("messenger", "signal"):
+                    refs = await self._db.list_message_refs("ask", ask_id, channel=chan)
+                    if refs:
+                        ext = str(refs[0].get("external_id") or "")
+                        if ext.isdigit():
+                            sent_ts = int(ext)
+                            break
+        if sent_ts is None:
+            return
+        if _is_native_poll(ask):
+            await self._cleanup_ask_message(sent_ts)
+            return
+        try:
+            await self._channel.send_message(
+                format_ask_edit_text(ask),
+                edit_timestamp=sent_ts,
+                text_mode="styled",
+            )
+        except Exception:
+            log.warning(
+                "Failed to edit Signal ask %s (ts=%s) in place",
+                ask.get("id"),
+                sent_ts,
+                exc_info=True,
+            )
 
     async def _save_ref(self, channel: str, external_id: str, ask_id: str) -> None:
         if hasattr(self._db, "save_message_ref"):
@@ -124,6 +208,8 @@ class AskService:
         )
         eff_id = ask_id or new_ask_id()
         meta = dict(metadata or {})
+        if free_text:
+            meta["free_text"] = True
 
         if parked:
             meta["was_parked"] = True
@@ -523,8 +609,7 @@ class AskService:
         if row is None:
             return None
         result = _row_to_dict(row)
-        if result.get("sent_ts") is not None:
-            await self._cleanup_ask_message(int(result["sent_ts"]))
+        await self._sync_signal_resolution(result)
         await self._notify_waiters(ask_id)
         if self._on_resolved is not None:
             await self._on_resolved(result)
@@ -558,8 +643,7 @@ class AskService:
         if row is None:
             return None
         result = _row_to_dict(row)
-        if result.get("sent_ts") is not None:
-            await self._cleanup_ask_message(int(result["sent_ts"]))
+        await self._sync_signal_resolution(result)
         await self._notify_waiters(ask_id)
         if self._on_resolved is not None:
             await self._on_resolved(result)
@@ -650,8 +734,7 @@ class AskService:
         for row in ans_rows:
             item = _row_to_dict(row)
             answered.append(item)
-            if item.get("sent_ts") is not None:
-                await self._cleanup_ask_message(int(item["sent_ts"]))
+            await self._sync_signal_resolution(item)
             await self._notify_waiters(str(item["id"]))
             if self._on_resolved is not None:
                 await self._on_resolved(item)
@@ -706,8 +789,7 @@ class AskService:
         for row in exp_rows:
             item = _row_to_dict(row)
             expired.append(item)
-            if item.get("sent_ts") is not None:
-                await self._cleanup_ask_message(int(item["sent_ts"]))
+            await self._sync_signal_resolution(item)
             await self._notify_waiters(str(item["id"]))
             if self._on_resolved is not None:
                 await self._on_resolved(item)
@@ -730,8 +812,7 @@ class AskService:
         for row in ceil_rows:
             item = _row_to_dict(row)
             expired.append(item)
-            if item.get("sent_ts") is not None:
-                await self._cleanup_ask_message(int(item["sent_ts"]))
+            await self._sync_signal_resolution(item)
             await self._notify_waiters(str(item["id"]))
             if self._on_resolved is not None:
                 await self._on_resolved(item)

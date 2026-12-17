@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 
 @dataclass(slots=True)
@@ -25,7 +25,7 @@ class InboundEvent:
     channel: str  # 'signal' | 'syncthing'
     sender_id: str
     envelope_ts: int
-    event_kind: str  # 'message' | 'reaction' | 'poll_vote' | 'attachment' | 'file'
+    event_kind: str  # 'message' | 'reaction' | 'poll_vote' | 'attachment' | 'file' | 'read_receipt'
     text: str = ""
     reaction_emoji: str | None = None
     reaction_target_ts: int | None = None
@@ -35,6 +35,9 @@ class InboundEvent:
     quote_target_ts: int | None = None
     quote_text: str | None = None
     attachments: list[InboundAttachment] = field(default_factory=list)
+    read_timestamps: list[int] = field(default_factory=list)
+    previews: list[dict[str, Any]] = field(default_factory=list)
+    mentions: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -48,7 +51,7 @@ class OutboundResult:
 
 
 class ChannelAdapter(Protocol):
-    """Transport contract implemented by SignalChannel and future SyncthingChannel."""
+    """Transport contract implemented by SignalChannel and SyncthingChannel."""
 
     name: str
 
@@ -62,8 +65,16 @@ class ChannelAdapter(Protocol):
         *,
         attachments: list[str] | None = None,
         quote_ts: int | None = None,
+        quote_author: str | None = None,
+        quote_message: str | None = None,
         idempotency_key: str | None = None,
         text_mode: str = "normal",
+        edit_timestamp: int | None = None,
+        link_preview: dict[str, Any] | None = None,
+        voice_note: bool = False,
+        view_once: bool = False,
+        no_urgent: bool = False,
+        attachment_dimensions: list[str] | None = None,
     ) -> OutboundResult: ...
 
     async def send_reaction(self, emoji: str, target_ts: int) -> None: ...

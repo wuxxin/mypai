@@ -121,6 +121,57 @@ def format_approval_outcome(
     return line
 
 
+def _format_resolved_via(resolved_by: str | None) -> str:
+    raw = str(resolved_by or "").strip()
+    if not raw:
+        return ""
+    lower = raw.lower()
+    if lower == "ui" or lower.startswith("ui:"):
+        return "via UI"
+    if lower == "desktop" or lower.startswith("desktop:"):
+        return "via Desktop"
+    if lower.startswith("controller:"):
+        ctrl_name = raw.split(":", 1)[1].strip() or "controller"
+        return f"via {ctrl_name}"
+    if lower == "terminal" or lower.startswith("terminal:"):
+        return "via Terminal"
+    if lower == "api" or lower.startswith("api:"):
+        return "via API"
+    return ""
+
+
+def format_approval_edit_text(
+    approval: dict[str, Any],
+    *,
+    dagu_base_url: str = DEFAULT_DAGU_BASE_URL,
+) -> str:
+    """Format in-place Signal edit text when an approval resolves via UI/Desktop/controller/expiry."""
+    status = str(approval.get("status") or "").strip().lower()
+    via = _format_resolved_via(approval.get("resolved_by"))
+    via_suffix = f" {via}" if via else ""
+    badge = format_approval_badge(approval)
+
+    if status == "approved":
+        banner = f"✅ Approved{via_suffix}"
+    elif status == "denied":
+        banner = f"❌ Denied{via_suffix}"
+    elif status == "cancelled":
+        banner = f"❌ Cancelled{via_suffix}"
+    elif status == "expired":
+        banner = "⏱ Expired"
+    else:
+        banner = f"ℹ️ {status}{via_suffix}"
+
+    lines = [f"{banner} · **{badge}** {approval['title']}"]
+    note = str(approval.get("note") or "").strip()
+    if note:
+        lines.append(f"• **Note:** {note}")
+    run_url = dagu_run_url(approval.get("callback_url"), dagu_base_url)
+    if run_url:
+        lines.append(run_url)
+    return "\n".join(lines)
+
+
 def resolve_approval_timeout_policy(
     *,
     risk: str,
@@ -573,6 +624,55 @@ class ApprovalService:
         )
         return [_row_to_dict(r) for r in rows]
 
+    async def _lookup_messenger_sent_ts(self, approval: dict[str, Any]) -> int | None:
+        raw_ts = approval.get("sent_ts")
+        if raw_ts is not None:
+            return int(raw_ts)
+        if hasattr(self._db, "list_message_refs"):
+            approval_id = str(approval.get("id") or "")
+            if approval_id:
+                for chan in ("messenger", "signal"):
+                    refs = await self._db.list_message_refs("approval", approval_id, channel=chan)
+                    if refs:
+                        ext = str(refs[0].get("external_id") or "")
+                        if ext.isdigit():
+                            return int(ext)
+        return None
+
+    async def _sync_signal_resolution(
+        self,
+        approval: dict[str, Any],
+        *,
+        idempotency_key: str | None = None,
+    ) -> bool:
+        """Edit the original Signal approval message in place when resolved outside Signal or expired."""
+        resolved_by = str(approval.get("resolved_by") or "")
+        if resolved_by.startswith(("messenger:", "signal:")):
+            return False
+        sent_ts = await self._lookup_messenger_sent_ts(approval)
+        if sent_ts is None:
+            return False
+        edited_text = format_approval_edit_text(
+            approval,
+            dagu_base_url=self._cfg.dagu_base_url,
+        )
+        try:
+            await self._channel.send_message(
+                edited_text,
+                edit_timestamp=sent_ts,
+                idempotency_key=idempotency_key,
+                text_mode="styled",
+            )
+            return True
+        except Exception:
+            log.warning(
+                "Failed to edit Signal approval %s (ts=%s) in place",
+                approval.get("id"),
+                sent_ts,
+                exc_info=True,
+            )
+            return False
+
     async def resolve_approval(
         self,
         approval_id: str,
@@ -611,6 +711,7 @@ class ApprovalService:
 
         resolved = _row_to_dict(row)
         await self._db.notify_request_resolved("approval", approval_id)
+        await self._sync_signal_resolution(resolved)
 
         if self._on_resolved is not None:
             self._spawn_bg(self._on_resolved(resolved))
@@ -676,6 +777,7 @@ class ApprovalService:
             return await self.get_approval(approval_id)
         resolved = _row_to_dict(row)
         await self._db.notify_request_resolved("approval", approval_id)
+        await self._sync_signal_resolution(resolved, idempotency_key=f"expired:{approval_id}")
         if self._on_resolved is not None:
             self._spawn_bg(self._on_resolved(resolved))
         if resolved.get("mode") == "async" and resolved.get("callback_url"):
@@ -689,14 +791,20 @@ class ApprovalService:
                 self._spawn_bg(self._on_resolved(item))
             if item.get("callback_url"):
                 self._spawn_bg(self._deliver_callback(item))
-            try:
-                await self._channel.send_message(
-                    format_approval_outcome(item, "expired", dagu_base_url=self._cfg.dagu_base_url),
-                    idempotency_key=f"expired:{item['id']}",
-                    text_mode="styled",
-                )
-            except Exception:
-                log.warning("Failed to send expiry notice for %s", item["id"], exc_info=True)
+            edited = await self._sync_signal_resolution(
+                item, idempotency_key=f"expired:{item['id']}"
+            )
+            if not edited and str(item.get("routing_target") or "") in ("messenger", "cc_both"):
+                try:
+                    await self._channel.send_message(
+                        format_approval_outcome(
+                            item, "expired", dagu_base_url=self._cfg.dagu_base_url
+                        ),
+                        idempotency_key=f"expired:{item['id']}",
+                        text_mode="styled",
+                    )
+                except Exception:
+                    log.warning("Failed to send expiry notice for %s", item["id"], exc_info=True)
 
     async def reap_overdue(self) -> dict[str, list[dict[str, Any]]]:
         """Auto-park overdue park-policy approvals and expire overdue expire-policy & parked-ceiling approvals."""

@@ -44,24 +44,36 @@ class _FakeChannel:
         *,
         attachments: list[str] | None = None,
         quote_ts: int | None = None,
+        quote_author: str | None = None,
+        quote_message: str | None = None,
         idempotency_key: str | None = None,
         text_mode: str = "normal",
+        edit_timestamp: int | None = None,
+        link_preview: dict[str, Any] | None = None,
+        voice_note: bool = False,
+        view_once: bool = False,
+        no_urgent: bool = False,
+        attachment_dimensions: list[str] | None = None,
     ) -> OutboundResult:
         self._ts += 10
-        self.messages.append(
-            {
-                "text": text,
-                "attachments": list(attachments or []),
-                "quote_ts": quote_ts,
-                "idempotency_key": idempotency_key,
-                "text_mode": text_mode,
-                "ts": self._ts,
-            }
-        )
+        entry = {
+            "text": text,
+            "attachments": list(attachments or []),
+            "quote_ts": quote_ts,
+            "idempotency_key": idempotency_key,
+            "text_mode": text_mode,
+            "edit_timestamp": edit_timestamp,
+            "link_preview": link_preview,
+            "voice_note": voice_note,
+            "view_once": view_once,
+            "no_urgent": no_urgent,
+            "ts": self._ts,
+        }
+        if edit_timestamp is not None:
+            self.edited.append((edit_timestamp, text))
+        else:
+            self.messages.append(entry)
         return OutboundResult(channel="messenger", sent_ts=self._ts)
-
-    async def edit_message(self, target_ts: int, new_text: str) -> None:
-        self.edited.append((target_ts, new_text))
 
     async def send_reaction(self, emoji: str, target_ts: int) -> None:
         self.reactions.append((emoji, target_ts))
@@ -741,3 +753,112 @@ def test_http_informs_and_attachment_security_headers(tmp_path: Path) -> None:
     )
     assert r_tog.status_code == 200
     assert r_tog.json()["work_complete_enabled"] is False
+
+
+@pytest.mark.asyncio
+async def test_inform_m3_rich_previews_native_flags_read_modes_and_quote_subquest(
+    tmp_path: Path,
+) -> None:
+    cfg = GatewayConfig(
+        bearer_token="tok",
+        attachments_dir=tmp_path / "attachments",
+        inbox_dir=tmp_path / "inbox",
+    )
+    db = _InMemoryInformDb()
+    ch = _FakeChannel()
+    desktop = _FakeDesktopBridge()
+    pres = PrincipalPresenceState(cfg.presence, db=db)
+    store = AttachmentStore(cfg, cast(Any, db))
+
+    class _ReplyingSessions(_FakeSessions):
+        async def send_session(self, name: str, **kwargs: Any) -> dict[str, Any]:
+            self.sent.append({"name": name, **kwargs})
+            return {"ok": True, "name": name, "text": "Here is the diff explanation."}
+
+    sessions = _ReplyingSessions()
+    svc = InformService(
+        cfg,
+        cast(Any, db),
+        ch,
+        store,
+        pres,
+        desktop_bridge=cast(Any, desktop),
+        sessions=cast(Any, sessions),
+    )
+    try:
+        # 1. link_preview without thumbnail auto-generates Pillow PNG + render_preview_card + native flags
+        rich = await svc.create_inform(
+            title="Release Notes",
+            body="Check out the new dashboard.",
+            fields=[("Env", "prod"), ("Version", "8.3")],
+            tier="info",
+            target_channel="messenger",
+            link_preview={
+                "url": "https://example.org/release",
+                "title": "MyPAI v8.3",
+                "description": "Pure JSON-RPC Signal transport",
+            },
+            render_preview_card=True,
+            voice_note=False,
+            view_once=True,
+            no_urgent=True,
+            interaction_mode="reactions",
+            reaction_actions={
+                "💬": {
+                    "type": "session",
+                    "session": "principal-chat",
+                    "prompt": "Summarize changes",
+                    "quote_original": True,
+                }
+            },
+            source="dagu",
+        )
+        assert rich["delivery_status"] == "delivered"
+        assert len(ch.messages) == 1
+        sent = ch.messages[0]
+        assert sent["view_once"] is True
+        assert sent["no_urgent"] is True
+        assert sent["voice_note"] is False
+        assert sent["link_preview"] is not None
+        assert sent["link_preview"]["url"] == "https://example.org/release"
+        assert sent["link_preview"]["title"] == "MyPAI v8.3"
+        assert Path(sent["link_preview"]["image"]).is_file()
+        assert Path(sent["link_preview"]["image"]).read_bytes().startswith(b"\x89PNG")
+        # render_preview_card attached a rendered summary PNG card
+        assert len(sent["attachments"]) == 1
+        assert Path(sent["attachments"][0]).read_bytes().startswith(b"\x89PNG")
+        orig_ts = sent["ts"]
+
+        # 2. Signal reaction -> session action with quote_original=True replies on Signal quoting orig_ts
+        r_sess = await svc.react(
+            rich["inform_id"], emoji="💬", channel="messenger", original_ts=orig_ts
+        )
+        assert r_sess is not None
+        assert r_sess["action"]["dispatched"] is True
+        assert r_sess["action"]["quote_ts"] == orig_ts
+        assert r_sess["action"]["reply_sent"] is True
+        assert len(ch.messages) == 2
+        assert ch.messages[1]["quote_ts"] == orig_ts
+        assert "diff explanation" in ch.messages[1]["text"]
+
+        # 3. inform_read_action='react' sends ✅ reaction on Desktop/UI mark_read
+        cfg.signal.inform_read_action = "react"
+        inf_react = await svc.create_inform(
+            body="React read mode", target_channel="messenger", source="omp"
+        )
+        react_ts = ch.messages[-1]["ts"]
+        await svc.mark_read(inf_react["inform_id"], read_channel="desktop")
+        assert ("✅", react_ts) in ch.reactions
+
+        # 4. inform_read_action='none' skips Signal sync completely
+        cfg.signal.inform_read_action = "none"
+        inf_none = await svc.create_inform(
+            body="No read sync", target_channel="messenger", source="omp"
+        )
+        edits_before = len(ch.edited)
+        reacts_before = len(ch.reactions)
+        await svc.mark_read(inf_none["inform_id"], read_channel="ui")
+        assert len(ch.edited) == edits_before
+        assert len(ch.reactions) == reacts_before
+    finally:
+        await svc.stop()

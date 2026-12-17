@@ -71,8 +71,16 @@ class _RecordingChannel:
         *,
         attachments: list[str] | None = None,
         quote_ts: int | None = None,
+        quote_author: str | None = None,
+        quote_message: str | None = None,
         idempotency_key: str | None = None,
         text_mode: str = "normal",
+        edit_timestamp: int | None = None,
+        link_preview: dict[str, Any] | None = None,
+        voice_note: bool = False,
+        view_once: bool = False,
+        no_urgent: bool = False,
+        attachment_dimensions: list[str] | None = None,
     ) -> OutboundResult:
         self.sent.append((text, text_mode))
         return OutboundResult(channel="signal", sent_ts=12345, chunks=1)

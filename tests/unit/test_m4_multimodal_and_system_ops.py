@@ -147,8 +147,16 @@ class _FakeChannel:
         *,
         attachments: list[str] | None = None,
         quote_ts: int | None = None,
+        quote_author: str | None = None,
+        quote_message: str | None = None,
         idempotency_key: str | None = None,
         text_mode: str = "normal",
+        edit_timestamp: int | None = None,
+        link_preview: dict[str, Any] | None = None,
+        voice_note: bool = False,
+        view_once: bool = False,
+        no_urgent: bool = False,
+        attachment_dimensions: list[str] | None = None,
     ) -> OutboundResult:
         self._ts += 1
         # Verify attachment files exist at delivery time
@@ -160,6 +168,11 @@ class _FakeChannel:
                 "attachments_exist": existing,
                 "text_mode": text_mode,
                 "sent_ts": self._ts,
+                "edit_timestamp": edit_timestamp,
+                "link_preview": link_preview,
+                "voice_note": voice_note,
+                "view_once": view_once,
+                "no_urgent": no_urgent,
             }
         )
         return OutboundResult(channel="signal", sent_ts=self._ts, chunks=1, deduplicated=False)
@@ -335,17 +348,16 @@ async def test_chat_controller_silent_answered_inline_safety_net(tmp_path: Path)
 
 
 @pytest.mark.asyncio
-async def test_signal_channel_remove_reaction_uses_delete_endpoint() -> None:
+async def test_signal_channel_remove_reaction_uses_jsonrpc() -> None:
     captured: list[tuple[str, str, bytes]] = []
 
     def _handler(request: httpx.Request) -> httpx.Response:
         captured.append((request.method, str(request.url), request.read()))
-        return httpx.Response(204)
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": {}})
 
     cfg = GatewayConfig()
     cfg.signal_account = "+49123456789"
     cfg.signal_owner_uuid = "owner-uuid-1"
-    cfg.signal_rest_url = "http://127.0.0.1:20889"
 
     async def _noop_event(_ev: InboundEvent) -> None:
         return None
@@ -360,11 +372,16 @@ async def test_signal_channel_remove_reaction_uses_delete_endpoint() -> None:
     await ch.remove_reaction("👀", 999888)
     assert len(captured) == 1
     method, url, body = captured[0]
-    assert method == "DELETE"
-    assert url.endswith("/v1/reactions/+49123456789")
-    payload = json.loads(body.decode("utf-8"))
-    assert payload["reaction"] == "👀"
-    assert payload["timestamp"] == 999888
+    assert method == "POST"
+    assert url.endswith("/api/v1/rpc")
+    rpc = json.loads(body.decode("utf-8"))
+    assert rpc["method"] == "sendReaction"
+    assert rpc["params"]["account"] == "+49123456789"
+    assert rpc["params"]["recipient"] == ["owner-uuid-1"]
+    assert rpc["params"]["emoji"] == "👀"
+    assert rpc["params"]["targetAuthor"] == "owner-uuid-1"
+    assert rpc["params"]["targetTimestamp"] == 999888
+    assert rpc["params"]["remove"] is True
 
 
 def test_post_reactions_remove_true_calls_remove_reaction(tmp_path: Path) -> None:

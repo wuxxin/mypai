@@ -1,4 +1,4 @@
-"""Signal channel adapter (:20888 SSE inbound + :20889 Go REST outbound)."""
+"""Pure signal-cli 0.14.10 JSON-RPC (:20888/api/v1/rpc) + SSE (:20888/api/v1/events) adapter."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import json
 import logging
 import mimetypes
 import random
+import re
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -28,6 +29,45 @@ from mypai.gateway.db import GatewayDatabase
 
 log = logging.getLogger(__name__)
 
+_SAFE_URI_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_FENCE_OPEN_RE = re.compile(r"```[^\n]*\n")
+
+
+def _utf16_len(text: str) -> int:
+    """Return exact UTF-16 code-unit length (handling multi-byte UTF-8 and surrogate pairs)."""
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _safe_data_uri_filename(name: str) -> str:
+    """Sanitize a filename for RFC 2397 data:<mime>;filename=<safe_name>;base64,<b64>."""
+    cleaned = _SAFE_URI_FILENAME_RE.sub("_", Path(name).name).strip("._")
+    return cleaned or "attachment"
+
+
+def _encode_data_uri(path_or_uri: str, *, max_bytes: int) -> str | None:
+    """Encode a local file as an RFC 2397 data URI (or pass through an existing data: URI)."""
+    raw = path_or_uri.strip()
+    if not raw:
+        return None
+    if raw.startswith("data:"):
+        return raw
+    p = Path(raw).expanduser()
+    if not p.is_file():
+        return None
+    size = p.stat().st_size
+    if size > max_bytes:
+        log.warning(
+            "Skipping oversized outbound attachment %s (%d > %d bytes)",
+            p.name,
+            size,
+            max_bytes,
+        )
+        return None
+    mime = mimetypes.guess_type(p.name)[0] or "application/octet-stream"
+    safe_name = _safe_data_uri_filename(p.name)
+    b64 = base64.b64encode(p.read_bytes()).decode("ascii")
+    return f"data:{mime};filename={safe_name};base64,{b64}"
+
 
 def sanitize_signal_text(text: str) -> str:
     """Replace leading U+25C6 Black Diamond (LifeOS prefix, tofu on some Signal fonts) with 💎."""
@@ -36,6 +76,218 @@ def sanitize_signal_text(text: str) -> str:
         prefix_ws = text[: len(text) - len(stripped)]
         return prefix_ws + "💎" + stripped[1:]
     return text
+
+
+def _find_closing_delim(
+    text: str,
+    start: int,
+    delim: str,
+    *,
+    allow_double_newline: bool = False,
+    require_non_ws_before: bool = False,
+    require_word_boundary_after: bool = False,
+) -> int:
+    """Find the matching closing delimiter index, skipping inline code spans."""
+    n = len(text)
+    dlen = len(delim)
+    i = start
+    while i <= n - dlen:
+        # Respect inline code spans inside styled regions (e.g. *use `/approve 1234`*)
+        if delim != "`" and text[i] == "`":
+            close_bt = text.find("`", i + 1)
+            if close_bt != -1 and "\n" not in text[i + 1 : close_bt]:
+                i = close_bt + 1
+                continue
+        if not allow_double_newline and text.startswith("\n\n", i):
+            return -1
+        if text.startswith(delim, i):
+            if require_non_ws_before and i > start and text[i - 1].isspace():
+                i += 1
+                continue
+            # For single '*' don't match inside '**' unless it's the end of '***'
+            if delim == "*" and i + 1 < n and text[i + 1] == "*":
+                # Skip double-star bold marker inside italic span
+                i += 2
+                continue
+            if require_word_boundary_after:
+                after_idx = i + dlen
+                if after_idx < n and (text[after_idx].isalnum() or text[after_idx] == "_"):
+                    i += 1
+                    continue
+            if i > start:
+                return i
+        i += 1
+    return -1
+
+
+def parse_markdown_to_signal_styles(text: str) -> tuple[str, list[str]]:
+    """Convert Markdown formatting into plain text + Signal UTF-16 ``start:length:STYLE`` ranges.
+
+    Supports ``BOLD`` (``**...**``), ``ITALIC`` (``*...*`` and word-bounded ``_..._``),
+    ``STRIKETHROUGH`` (``~~...~~``), ``MONOSPACE`` (inline `` `...` `` and fenced ```` ``` ````),
+    and ``SPOILER`` (``||...||``), including nested spans and exact UTF-16 code-unit offsets
+    for multi-byte UTF-8 characters and surrogate-pair emojis.
+    """
+    if not text:
+        return "", []
+
+    out_parts: list[str] = []
+    styles: list[str] = []
+    utf16_pos = 0
+
+    def _emit_literal(chunk: str) -> None:
+        nonlocal utf16_pos
+        if not chunk:
+            return
+        out_parts.append(chunk)
+        utf16_pos += _utf16_len(chunk)
+
+    def _parse_segment(seg: str) -> None:
+        nonlocal utf16_pos
+        n = len(seg)
+        i = 0
+        while i < n:
+            # 1. Fenced code block: ```[lang]\n...\n```
+            if seg.startswith("```", i):
+                m_open = _FENCE_OPEN_RE.match(seg, i)
+                if m_open is not None:
+                    code_start = m_open.end()
+                    close_idx = seg.find("```", code_start)
+                    if close_idx != -1:
+                        code_body = seg[code_start:close_idx]
+                        if code_body.endswith("\n"):
+                            code_body = code_body[:-1]
+                        range_start = utf16_pos
+                        _emit_literal(code_body)
+                        range_len = utf16_pos - range_start
+                        if range_len > 0:
+                            styles.append(f"{range_start}:{range_len}:MONOSPACE")
+                        i = close_idx + 3
+                        continue
+
+            # 2. Inline code: `code`
+            if seg[i] == "`":
+                close_idx = seg.find("`", i + 1)
+                if close_idx != -1 and close_idx > i + 1 and "\n" not in seg[i + 1 : close_idx]:
+                    code_body = seg[i + 1 : close_idx]
+                    range_start = utf16_pos
+                    _emit_literal(code_body)
+                    range_len = utf16_pos - range_start
+                    if range_len > 0:
+                        styles.append(f"{range_start}:{range_len}:MONOSPACE")
+                    i = close_idx + 1
+                    continue
+
+            # 3. Spoiler: ||secret||
+            if seg.startswith("||", i):
+                close_idx = _find_closing_delim(seg, i + 2, "||", allow_double_newline=True)
+                if close_idx != -1:
+                    inner = seg[i + 2 : close_idx]
+                    range_start = utf16_pos
+                    _parse_segment(inner)
+                    range_len = utf16_pos - range_start
+                    if range_len > 0:
+                        styles.append(f"{range_start}:{range_len}:SPOILER")
+                    i = close_idx + 2
+                    continue
+
+            # 4. Strikethrough: ~~strike~~
+            if seg.startswith("~~", i) and i + 2 < n and not seg[i + 2].isspace():
+                close_idx = _find_closing_delim(
+                    seg, i + 2, "~~", allow_double_newline=False, require_non_ws_before=True
+                )
+                if close_idx != -1:
+                    inner = seg[i + 2 : close_idx]
+                    range_start = utf16_pos
+                    _parse_segment(inner)
+                    range_len = utf16_pos - range_start
+                    if range_len > 0:
+                        styles.append(f"{range_start}:{range_len}:STRIKETHROUGH")
+                    i = close_idx + 2
+                    continue
+
+            # 5. Bold + Italic: ***both***
+            if seg.startswith("***", i) and i + 3 < n and not seg[i + 3].isspace():
+                close_idx = _find_closing_delim(
+                    seg, i + 3, "***", allow_double_newline=False, require_non_ws_before=True
+                )
+                if close_idx != -1:
+                    inner = seg[i + 3 : close_idx]
+                    range_start = utf16_pos
+                    _parse_segment(inner)
+                    range_len = utf16_pos - range_start
+                    if range_len > 0:
+                        styles.append(f"{range_start}:{range_len}:BOLD")
+                        styles.append(f"{range_start}:{range_len}:ITALIC")
+                    i = close_idx + 3
+                    continue
+
+            # 6. Bold: **bold**
+            if seg.startswith("**", i) and i + 2 < n and not seg[i + 2].isspace():
+                close_idx = _find_closing_delim(
+                    seg, i + 2, "**", allow_double_newline=False, require_non_ws_before=True
+                )
+                if close_idx != -1:
+                    inner = seg[i + 2 : close_idx]
+                    range_start = utf16_pos
+                    _parse_segment(inner)
+                    range_len = utf16_pos - range_start
+                    if range_len > 0:
+                        styles.append(f"{range_start}:{range_len}:BOLD")
+                    i = close_idx + 2
+                    continue
+
+            # 7. Italic with '*': *italic* (never matches bullet '* ' or '**')
+            if (
+                seg[i] == "*"
+                and not seg.startswith("**", i)
+                and i + 1 < n
+                and not seg[i + 1].isspace()
+            ):
+                close_idx = _find_closing_delim(
+                    seg, i + 1, "*", allow_double_newline=False, require_non_ws_before=True
+                )
+                if close_idx != -1:
+                    inner = seg[i + 1 : close_idx]
+                    range_start = utf16_pos
+                    _parse_segment(inner)
+                    range_len = utf16_pos - range_start
+                    if range_len > 0:
+                        styles.append(f"{range_start}:{range_len}:ITALIC")
+                    i = close_idx + 1
+                    continue
+
+            # 8. Italic with '_': _italic_ (word-bounded so snake_case is preserved)
+            if (
+                seg[i] == "_"
+                and (i == 0 or not (seg[i - 1].isalnum() or seg[i - 1] == "_"))
+                and i + 1 < n
+                and not seg[i + 1].isspace()
+                and seg[i + 1] != "_"
+            ):
+                close_idx = _find_closing_delim(
+                    seg,
+                    i + 1,
+                    "_",
+                    allow_double_newline=False,
+                    require_non_ws_before=True,
+                    require_word_boundary_after=True,
+                )
+                if close_idx != -1:
+                    inner = seg[i + 1 : close_idx]
+                    range_start = utf16_pos
+                    _parse_segment(inner)
+                    range_len = utf16_pos - range_start
+                    if range_len > 0:
+                        styles.append(f"{range_start}:{range_len}:ITALIC")
+                    i = close_idx + 1
+                    continue
+
+            _emit_literal(seg[i])
+            i += 1
+
+    _parse_segment(text)
+    return "".join(out_parts), styles
 
 
 def chunk_message(text: str, max_chars: int = DEFAULT_OUTBOUND_CHUNK_CHARS) -> list[str]:
@@ -111,31 +363,71 @@ def parse_signal_envelope(
     if not isinstance(envelope, dict):
         return None
 
-    # Drop typing, receipt, story, and sync-sent self-echoes
-    if (
-        envelope.get("typingMessage")
-        or envelope.get("receiptMessage")
-        or envelope.get("storyMessage")
-    ):
+    # Drop typing and story envelopes immediately
+    if envelope.get("typingMessage") or envelope.get("storyMessage"):
         return None
 
     source_uuid = str(envelope.get("sourceUuid") or envelope.get("source") or "").strip()
     if not owner_uuid or source_uuid.lower() != owner_uuid.lower():
         return None
 
+    # Inbound read receipts (receiptMessage with isRead=True -> read_receipt event)
+    receipt = envelope.get("receiptMessage")
+    if isinstance(receipt, dict):
+        if receipt.get("isRead"):
+            raw_ts_list = receipt.get("timestamps") or []
+            read_timestamps = [
+                int(t)
+                for t in raw_ts_list
+                if isinstance(t, int) or (isinstance(t, str) and t.isdigit())
+            ]
+            if read_timestamps:
+                ev_ts = int(receipt.get("when") or envelope.get("timestamp") or read_timestamps[0])
+                return InboundEvent(
+                    channel="signal",
+                    sender_id=source_uuid,
+                    envelope_ts=ev_ts,
+                    event_kind="read_receipt",
+                    read_timestamps=read_timestamps,
+                )
+        return None
+
     data_msg = envelope.get("dataMessage")
     if not isinstance(data_msg, dict):
-        # Also allow syncMessage.sentMessage only if explicitly addressed to self (Note to Self)
         sync = envelope.get("syncMessage")
-        if isinstance(sync, dict) and isinstance(sync.get("sentMessage"), dict):
-            sent = sync["sentMessage"]
-            ts = int(sent.get("timestamp") or envelope.get("timestamp") or 0)
-            if own_sent_timestamps and ts in own_sent_timestamps:
+        if isinstance(sync, dict):
+            # Multi-device sync read receipts (syncMessage.readMessages)
+            read_msgs = sync.get("readMessages")
+            if isinstance(read_msgs, list) and read_msgs:
+                sync_read_ts: list[int] = []
+                for entry in read_msgs:
+                    if not isinstance(entry, dict):
+                        continue
+                    raw_t = entry.get("timestamp")
+                    if isinstance(raw_t, int) or (isinstance(raw_t, str) and raw_t.isdigit()):
+                        sync_read_ts.append(int(raw_t))
+                if sync_read_ts:
+                    ev_ts = int(envelope.get("timestamp") or sync_read_ts[0])
+                    return InboundEvent(
+                        channel="signal",
+                        sender_id=source_uuid,
+                        envelope_ts=ev_ts,
+                        event_kind="read_receipt",
+                        read_timestamps=sync_read_ts,
+                    )
+
+            # Allow syncMessage.sentMessage only if explicitly addressed to self (Note to Self)
+            if isinstance(sync.get("sentMessage"), dict):
+                sent = sync["sentMessage"]
+                ts = int(sent.get("timestamp") or envelope.get("timestamp") or 0)
+                if own_sent_timestamps and ts in own_sent_timestamps:
+                    return None
+                dest_uuid = str(sent.get("destinationUuid") or "").strip()
+                if dest_uuid.lower() != owner_uuid.lower():
+                    return None
+                data_msg = sent
+            else:
                 return None
-            dest_uuid = str(sent.get("destinationUuid") or "").strip()
-            if dest_uuid.lower() != owner_uuid.lower():
-                return None
-            data_msg = sent
         else:
             return None
 
@@ -201,6 +493,36 @@ def parse_signal_envelope(
             )
         )
 
+    previews: list[dict[str, Any]] = []
+    for raw_prev in data_msg.get("previews") or []:
+        if not isinstance(raw_prev, dict):
+            continue
+        prev_entry: dict[str, Any] = {}
+        if raw_prev.get("url"):
+            prev_entry["url"] = str(raw_prev["url"])
+        if raw_prev.get("title"):
+            prev_entry["title"] = str(raw_prev["title"])
+        if raw_prev.get("description"):
+            prev_entry["description"] = str(raw_prev["description"])
+        if isinstance(raw_prev.get("image"), dict):
+            prev_entry["image"] = dict(raw_prev["image"])
+        if prev_entry:
+            previews.append(prev_entry)
+
+    mentions: list[dict[str, Any]] = []
+    for raw_m in data_msg.get("mentions") or []:
+        if not isinstance(raw_m, dict):
+            continue
+        mention_entry: dict[str, Any] = {}
+        for key in ("name", "number", "uuid"):
+            if raw_m.get(key) is not None:
+                mention_entry[key] = str(raw_m[key])
+        for key in ("start", "length"):
+            if raw_m.get(key) is not None:
+                mention_entry[key] = int(raw_m[key])
+        if mention_entry:
+            mentions.append(mention_entry)
+
     if not text and not attachments:
         return None
 
@@ -214,6 +536,8 @@ def parse_signal_envelope(
         quote_target_ts=quote_target_ts,
         quote_text=quote_text,
         attachments=attachments,
+        previews=previews,
+        mentions=mentions,
     )
 
 
@@ -222,13 +546,21 @@ class _OutboundItem:
     text: str
     attachments: list[str]
     quote_ts: int | None
+    quote_author: str | None
+    quote_message: str | None
     idempotency_key: str | None
     text_mode: str
+    edit_timestamp: int | None
+    link_preview: dict[str, Any] | None
+    voice_note: bool
+    view_once: bool
+    no_urgent: bool
+    attachment_dimensions: list[str] | None
     future: asyncio.Future[OutboundResult]
 
 
 class SignalChannel:
-    """Signal adapter: SSE :20888 inbound + serialized REST :20889 outbound."""
+    """Signal adapter: pure signal-cli 0.14.10 SSE (:20888/api/v1/events) + JSON-RPC (:20888/api/v1/rpc)."""
 
     name = "signal"
 
@@ -254,6 +586,11 @@ class SignalChannel:
         self._sse_connected: bool = False
         self._last_sse_event_id: str | None = None
         self._on_outbound_sent: Callable[[], Awaitable[None]] | None = None
+        self._rpc_id: int = 0
+
+    def _next_rpc_id(self) -> int:
+        self._rpc_id += 1
+        return self._rpc_id
 
     def set_on_outbound_sent(self, callback: Callable[[], Awaitable[None]] | None) -> None:
         """Register an optional async hook fired after each real outbound Signal send."""
@@ -281,29 +618,50 @@ class SignalChannel:
         self._sender_task = asyncio.create_task(self._outbound_worker(), name="signal-outbound")
         self._sse_task = asyncio.create_task(self._sse_loop(), name="signal-sse")
 
+    async def _rpc_call(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        timeout: float = 15.0,
+    ) -> Any:
+        """Execute a single JSON-RPC 2.0 request against signal-cli (:20888/api/v1/rpc)."""
+        rpc_body: dict[str, Any] = {
+            "jsonrpc": "2.0",
+            "id": self._next_rpc_id(),
+            "method": method,
+        }
+        if params:
+            rpc_body["params"] = params
+        resp = await self._client.post(self._cfg.signal_rpc_url, json=rpc_body, timeout=timeout)
+        resp.raise_for_status()
+        data = resp.json() if resp.content else {}
+        if isinstance(data, dict) and data.get("error"):
+            raise RuntimeError(f"signal-cli {method} error: {data['error']}")
+        return data.get("result") if isinstance(data, dict) else data
+
     async def _resolve_account_if_unset(self) -> str:
-        """Auto-discover the linked Signal number from :20889/v1/accounts when SIGNAL_ACCOUNT is unset."""
+        """Auto-discover the linked Signal account via JSON-RPC listAccounts when SIGNAL_ACCOUNT is unset."""
         if self._cfg.signal_account:
             return self._cfg.signal_account
-        url = f"{self._cfg.signal_rest_url.rstrip('/')}/v1/accounts"
         try:
-            resp = await self._client.get(url, headers=self._rest_headers(), timeout=5.0)
-            resp.raise_for_status()
-            accounts = resp.json()
+            accounts = await self._rpc_call("listAccounts", timeout=5.0)
             if isinstance(accounts, list) and len(accounts) == 1:
                 entry = accounts[0]
                 if isinstance(entry, str) and entry.strip():
                     self._cfg.signal_account = entry.strip()
-                    log.info("Auto-discovered Signal account from %s", url)
-                elif (
-                    isinstance(entry, dict)
-                    and isinstance(entry.get("number"), str)
-                    and entry["number"].strip()
-                ):
-                    self._cfg.signal_account = entry["number"].strip()
-                    log.info("Auto-discovered Signal account from %s", url)
+                    log.info("Auto-discovered Signal account via JSON-RPC listAccounts")
+                elif isinstance(entry, dict):
+                    acct = str(entry.get("number") or entry.get("aci") or "").strip()
+                    if acct:
+                        self._cfg.signal_account = acct
+                        log.info("Auto-discovered Signal account via JSON-RPC listAccounts")
         except Exception:
-            log.debug("Could not auto-discover Signal account from %s", url, exc_info=True)
+            log.debug(
+                "Could not auto-discover Signal account from %s",
+                self._cfg.signal_rpc_url,
+                exc_info=True,
+            )
         return self._cfg.signal_account
 
     async def stop(self) -> None:
@@ -327,20 +685,22 @@ class SignalChannel:
         if self._owns_client:
             await self._client.aclose()
 
-    def _rest_headers(self) -> dict[str, str]:
-        headers = {"Content-Type": "application/json"}
-        if self._cfg.signal_rest_token:
-            headers["Authorization"] = f"Bearer {self._cfg.signal_rest_token}"
-        return headers
-
     async def send_message(
         self,
         text: str,
         *,
         attachments: list[str] | None = None,
         quote_ts: int | None = None,
+        quote_author: str | None = None,
+        quote_message: str | None = None,
         idempotency_key: str | None = None,
         text_mode: str = "normal",
+        edit_timestamp: int | None = None,
+        link_preview: dict[str, Any] | None = None,
+        voice_note: bool = False,
+        view_once: bool = False,
+        no_urgent: bool = False,
+        attachment_dimensions: list[str] | None = None,
     ) -> OutboundResult:
         if idempotency_key and self._db is not None:
             existing = await self._db.check_outbound_idempotency(idempotency_key)
@@ -359,8 +719,18 @@ class SignalChannel:
                 text=sanitize_signal_text(text),
                 attachments=list(attachments or []),
                 quote_ts=quote_ts,
+                quote_author=quote_author,
+                quote_message=quote_message,
                 idempotency_key=idempotency_key,
                 text_mode=text_mode,
+                edit_timestamp=edit_timestamp,
+                link_preview=dict(link_preview) if link_preview else None,
+                voice_note=voice_note,
+                view_once=view_once,
+                no_urgent=no_urgent,
+                attachment_dimensions=list(attachment_dimensions)
+                if attachment_dimensions
+                else None,
                 future=future,
             )
         )
@@ -370,40 +740,35 @@ class SignalChannel:
         account = await self._resolve_account_if_unset()
         if not account or not self._cfg.signal_owner_uuid:
             return
-        url = f"{self._cfg.signal_rest_url.rstrip('/')}/v1/reactions/{account}"
-        body = {
-            "reaction": emoji,
-            "recipient": self._cfg.signal_owner_uuid,
-            "target_author": self._cfg.signal_owner_uuid,
-            "timestamp": target_ts,
+        params = {
+            "account": account,
+            "recipient": [self._cfg.signal_owner_uuid],
+            "emoji": emoji,
+            "targetAuthor": self._cfg.signal_owner_uuid,
+            "targetTimestamp": int(target_ts),
         }
         try:
-            resp = await self._client.post(
-                url, json=body, headers=self._rest_headers(), timeout=10.0
-            )
-            resp.raise_for_status()
+            await self._rpc_call("sendReaction", params, timeout=10.0)
         except Exception:
             log.warning(
                 "Failed to send Signal reaction %s for ts=%s", emoji, target_ts, exc_info=True
             )
 
     async def remove_reaction(self, emoji: str, target_ts: int) -> None:
-        """Silently remove a previously sent Signal reaction via DELETE /v1/reactions/{account}."""
+        """Silently remove a previously sent Signal reaction via JSON-RPC sendReaction (remove=True)."""
         account = await self._resolve_account_if_unset()
         if not account or not self._cfg.signal_owner_uuid:
             return
-        url = f"{self._cfg.signal_rest_url.rstrip('/')}/v1/reactions/{account}"
-        body = {
-            "reaction": emoji,
-            "recipient": self._cfg.signal_owner_uuid,
-            "target_author": self._cfg.signal_owner_uuid,
-            "timestamp": target_ts,
+        params = {
+            "account": account,
+            "recipient": [self._cfg.signal_owner_uuid],
+            "emoji": emoji,
+            "targetAuthor": self._cfg.signal_owner_uuid,
+            "targetTimestamp": int(target_ts),
+            "remove": True,
         }
         try:
-            resp = await self._client.request(
-                "DELETE", url, json=body, headers=self._rest_headers(), timeout=10.0
-            )
-            resp.raise_for_status()
+            await self._rpc_call("sendReaction", params, timeout=10.0)
         except Exception:
             log.warning(
                 "Failed to remove Signal reaction %s for ts=%s", emoji, target_ts, exc_info=True
@@ -413,40 +778,32 @@ class SignalChannel:
         account = await self._resolve_account_if_unset()
         if not account or not self._cfg.signal_owner_uuid:
             return
-        url = f"{self._cfg.signal_rest_url.rstrip('/')}/v1/typing-indicator/{account}"
-        body = {"recipient": self._cfg.signal_owner_uuid}
-        method = "PUT" if active else "DELETE"
+        params: dict[str, Any] = {
+            "account": account,
+            "recipient": [self._cfg.signal_owner_uuid],
+        }
+        if not active:
+            params["stop"] = True
         try:
-            resp = await self._client.request(
-                method,
-                url,
-                json=body,
-                headers=self._rest_headers(),
-                timeout=5.0,
-            )
-            resp.raise_for_status()
+            await self._rpc_call("sendTyping", params, timeout=5.0)
         except Exception:
-            log.debug("Signal typing indicator (%s) failed (non-fatal)", method, exc_info=True)
+            log.debug(
+                "Signal typing indicator (active=%s) failed (non-fatal)", active, exc_info=True
+            )
 
     async def send_read_receipt(self, target_ts: int) -> None:
-        """Send a silent Signal read receipt (double filled checkmarks) for an inbound message."""
+        """Send a silent Signal read receipt (double filled checkmarks) via JSON-RPC sendReceipt."""
         account = await self._resolve_account_if_unset()
         if not account or not self._cfg.signal_owner_uuid or target_ts <= 0:
             return
-        url = f"{self._cfg.signal_rest_url.rstrip('/')}/v1/receipts/{account}"
-        body = {
+        params = {
+            "account": account,
             "recipient": self._cfg.signal_owner_uuid,
-            "receipt_type": "read",
-            "timestamp": int(target_ts),
+            "targetTimestamp": [int(target_ts)],
+            "type": "read",
         }
         try:
-            resp = await self._client.post(
-                url,
-                json=body,
-                headers=self._rest_headers(),
-                timeout=5.0,
-            )
-            resp.raise_for_status()
+            await self._rpc_call("sendReceipt", params, timeout=5.0)
         except Exception:
             log.debug("Signal read receipt for ts=%s failed (non-fatal)", target_ts, exc_info=True)
 
@@ -460,24 +817,14 @@ class SignalChannel:
         account = await self._resolve_account_if_unset()
         if not account or not self._cfg.signal_owner_uuid:
             raise RuntimeError("Signal account and owner UUID must be configured to send polls")
-        rpc_body = {
-            "jsonrpc": "2.0",
-            "id": int(time.time() * 1000),
-            "method": "sendPollCreate",
-            "params": {
-                "account": account,
-                "recipient": [self._cfg.signal_owner_uuid],
-                "question": sanitize_signal_text(question),
-                "option": [sanitize_signal_text(opt) for opt in options],
-                "no-multi": not allow_multiple,
-            },
+        params = {
+            "account": account,
+            "recipient": [self._cfg.signal_owner_uuid],
+            "question": sanitize_signal_text(question),
+            "option": [sanitize_signal_text(opt) for opt in options],
+            "noMulti": not allow_multiple,
         }
-        resp = await self._client.post(self._cfg.signal_rpc_url, json=rpc_body, timeout=15.0)
-        resp.raise_for_status()
-        data = resp.json()
-        if isinstance(data, dict) and data.get("error"):
-            raise RuntimeError(f"signal-cli sendPollCreate error: {data['error']}")
-        result = data.get("result") if isinstance(data, dict) else None
+        result = await self._rpc_call("sendPollCreate", params, timeout=15.0)
         sent_ts: int | None = None
         if isinstance(result, dict) and result.get("timestamp") is not None:
             sent_ts = int(result["timestamp"])
@@ -489,46 +836,28 @@ class SignalChannel:
         account = await self._resolve_account_if_unset()
         if not account or not self._cfg.signal_owner_uuid:
             return
-        rpc_body = {
-            "jsonrpc": "2.0",
-            "id": int(time.time() * 1000),
-            "method": "sendPollTerminate",
-            "params": {
-                "account": account,
-                "recipient": [self._cfg.signal_owner_uuid],
-                "poll-timestamp": poll_ts,
-            },
+        params = {
+            "account": account,
+            "recipient": [self._cfg.signal_owner_uuid],
+            "pollTimestamp": int(poll_ts),
         }
         try:
-            resp = await self._client.post(self._cfg.signal_rpc_url, json=rpc_body, timeout=15.0)
-            resp.raise_for_status()
-            data = resp.json()
-            if isinstance(data, dict) and data.get("error"):
-                log.warning(
-                    "signal-cli sendPollTerminate error for ts=%s: %s", poll_ts, data["error"]
-                )
+            await self._rpc_call("sendPollTerminate", params, timeout=15.0)
         except Exception:
             log.warning("Failed to terminate Signal poll ts=%s", poll_ts, exc_info=True)
 
     async def remote_delete(self, target_ts: int) -> bool:
-        """Delete a previously sent Signal message/poll via REST DELETE /v1/remote-delete/{account}."""
+        """Delete a previously sent Signal message/poll via JSON-RPC remoteDelete."""
         account = await self._resolve_account_if_unset()
         if not account or not self._cfg.signal_owner_uuid:
             return False
-        url = f"{self._cfg.signal_rest_url.rstrip('/')}/v1/remote-delete/{account}"
-        body = {
-            "recipient": self._cfg.signal_owner_uuid,
-            "timestamp": int(target_ts),
+        params = {
+            "account": account,
+            "recipient": [self._cfg.signal_owner_uuid],
+            "targetTimestamp": int(target_ts),
         }
         try:
-            resp = await self._client.request(
-                "DELETE",
-                url,
-                json=body,
-                headers=self._rest_headers(),
-                timeout=15.0,
-            )
-            resp.raise_for_status()
+            await self._rpc_call("remoteDelete", params, timeout=15.0)
             return True
         except Exception:
             log.warning("Failed to remote-delete Signal message ts=%s", target_ts, exc_info=True)
@@ -537,10 +866,27 @@ class SignalChannel:
     async def download_attachment(self, attachment: InboundAttachment) -> bytes:
         if attachment.local_path and attachment.local_path.is_file():
             return attachment.local_path.read_bytes()
-        url = f"{self._cfg.signal_rest_url.rstrip('/')}/v1/attachments/{attachment.attachment_id}"
-        resp = await self._client.get(url, headers=self._rest_headers(), timeout=60.0)
-        resp.raise_for_status()
-        return resp.content
+        account = await self._resolve_account_if_unset()
+        if not account or not self._cfg.signal_owner_uuid:
+            raise RuntimeError(
+                "Signal account and owner UUID must be configured to fetch attachments"
+            )
+        params = {
+            "account": account,
+            "id": attachment.attachment_id,
+            "recipient": self._cfg.signal_owner_uuid,
+        }
+        result = await self._rpc_call("getAttachment", params, timeout=60.0)
+        b64_data: str | None = None
+        if isinstance(result, dict) and isinstance(result.get("data"), str):
+            b64_data = result["data"]
+        elif isinstance(result, str):
+            b64_data = result
+        if b64_data is None:
+            raise RuntimeError(
+                f"signal-cli getAttachment returned unexpected payload for id={attachment.attachment_id}"
+            )
+        return base64.b64decode(b64_data)
 
     async def _outbound_worker(self) -> None:
         while not self._stop_event.is_set():
@@ -563,25 +909,40 @@ class SignalChannel:
         account = await self._resolve_account_if_unset()
         encoded_attachments: list[str] = []
         for path_str in item.attachments:
-            p = Path(path_str).expanduser()
-            if p.is_file():
-                if p.stat().st_size > self._cfg.max_attachment_bytes:
-                    log.warning(
-                        "Skipping oversized outbound attachment %s (%d > %d bytes)",
-                        p.name,
-                        p.stat().st_size,
-                        self._cfg.max_attachment_bytes,
-                    )
-                    continue
-                mime = mimetypes.guess_type(p.name)[0] or "application/octet-stream"
-                b64 = base64.b64encode(p.read_bytes()).decode("ascii")
-                encoded_attachments.append(f"data:{mime};filename={p.name};base64,{b64}")
+            uri = _encode_data_uri(path_str, max_bytes=self._cfg.max_attachment_bytes)
+            if uri is not None:
+                encoded_attachments.append(uri)
 
-        chunks = (
-            chunk_message(item.text, self._cfg.outbound_chunk_chars)
-            if item.text
-            else ([""] if encoded_attachments else [])
-        )
+        preview_url = ""
+        preview_title = ""
+        preview_description = ""
+        encoded_preview_image: str | None = None
+        if item.link_preview:
+            preview_url = str(item.link_preview.get("url") or "").strip()
+            preview_title = str(item.link_preview.get("title") or preview_url).strip()
+            preview_description = str(item.link_preview.get("description") or "").strip()
+            raw_img = (
+                item.link_preview.get("image")
+                or item.link_preview.get("preview_image")
+                or item.link_preview.get("thumbnail_path")
+            )
+            if isinstance(raw_img, str) and raw_img.strip():
+                encoded_preview_image = _encode_data_uri(
+                    raw_img, max_bytes=self._cfg.max_attachment_bytes
+                )
+
+        body_text = item.text
+        if preview_url and preview_url not in body_text:
+            body_text = f"{body_text}\n{preview_url}" if body_text else preview_url
+
+        if item.edit_timestamp is not None:
+            chunks = [body_text]
+        else:
+            chunks = (
+                chunk_message(body_text, self._cfg.outbound_chunk_chars)
+                if body_text
+                else ([""] if encoded_attachments else [])
+            )
 
         last_ts: int | None = None
         for idx, chunk in enumerate(chunks):
@@ -589,20 +950,46 @@ class SignalChannel:
             if elapsed < self._cfg.outbound_pace_seconds:
                 await asyncio.sleep(self._cfg.outbound_pace_seconds - elapsed)
 
-            payload: dict[str, Any] = {
-                "message": chunk,
-                "number": account,
-                "recipients": [self._cfg.signal_owner_uuid],
-            }
             if item.text_mode == "styled":
-                payload["text_mode"] = "styled"
-            if idx == 0 and encoded_attachments:
-                payload["base64_attachments"] = encoded_attachments
-            if idx == 0 and item.quote_ts is not None:
-                payload["quote_timestamp"] = item.quote_ts
-                payload["quote_author"] = self._cfg.signal_owner_uuid
+                msg_text, text_styles = parse_markdown_to_signal_styles(chunk)
+            else:
+                msg_text, text_styles = chunk, []
 
-            sent_ts = await self._post_with_retry(payload)
+            params: dict[str, Any] = {
+                "account": account,
+                "recipient": [self._cfg.signal_owner_uuid],
+                "message": msg_text,
+            }
+            if text_styles:
+                params["textStyle"] = text_styles
+            if item.no_urgent:
+                params["noUrgent"] = True
+
+            if idx == 0:
+                if encoded_attachments:
+                    params["attachments"] = encoded_attachments
+                if item.attachment_dimensions:
+                    params["attachmentDimensions"] = list(item.attachment_dimensions)
+                if item.edit_timestamp is not None:
+                    params["editTimestamp"] = int(item.edit_timestamp)
+                if item.quote_ts is not None:
+                    params["quoteTimestamp"] = int(item.quote_ts)
+                    params["quoteAuthor"] = item.quote_author or self._cfg.signal_owner_uuid
+                    if item.quote_message:
+                        params["quoteMessage"] = item.quote_message
+                if item.voice_note:
+                    params["voiceNote"] = True
+                if item.view_once:
+                    params["viewOnce"] = True
+                if preview_url and preview_title:
+                    params["previewUrl"] = preview_url
+                    params["previewTitle"] = preview_title
+                    if preview_description:
+                        params["previewDescription"] = preview_description
+                    if encoded_preview_image:
+                        params["previewImage"] = encoded_preview_image
+
+            sent_ts = await self._rpc_send_with_retry(params)
             self._last_send_monotonic = time.monotonic()
             if sent_ts is not None:
                 last_ts = sent_ts
@@ -626,20 +1013,25 @@ class SignalChannel:
             oldest = sorted(self._own_sent_timestamps)[:500]
             self._own_sent_timestamps.difference_update(oldest)
 
-    async def _post_with_retry(self, payload: dict[str, Any]) -> int | None:
-        url = f"{self._cfg.signal_rest_url.rstrip('/')}/v2/send"
+    async def _rpc_send_with_retry(self, params: dict[str, Any]) -> int | None:
         last_exc: Exception | None = None
         for attempt, delay in enumerate((0.0, *DEFAULT_RETRY_BACKOFFS)):
             if delay > 0:
                 await asyncio.sleep(delay)
+            rpc_body = {
+                "jsonrpc": "2.0",
+                "id": self._next_rpc_id(),
+                "method": "send",
+                "params": params,
+            }
             try:
-                resp = await self._client.post(url, json=payload, headers=self._rest_headers())
+                resp = await self._client.post(self._cfg.signal_rpc_url, json=rpc_body)
                 resp.raise_for_status()
             except httpx.HTTPStatusError as exc:
                 last_exc = exc
                 status = exc.response.status_code
                 log.warning(
-                    "Signal outbound attempt %d failed (HTTP %d): %s",
+                    "Signal JSON-RPC send attempt %d failed (HTTP %d): %s",
                     attempt + 1,
                     status,
                     exc,
@@ -650,22 +1042,31 @@ class SignalChannel:
             except Exception as exc:
                 last_exc = exc
                 log.warning(
-                    "Signal outbound attempt %d failed: %s",
+                    "Signal JSON-RPC send attempt %d failed: %s",
                     attempt + 1,
                     exc,
                 )
                 continue
 
-            # Delivery succeeded (2xx) — never retry on response parsing quirks
+            # Delivery HTTP 2xx — inspect JSON-RPC envelope
             try:
                 data: Any = resp.json() if resp.content else {}
-                if isinstance(data, list) and data:
-                    data = data[0]
-                raw_ts = data.get("timestamp") if isinstance(data, dict) else None
-                return int(raw_ts) if raw_ts is not None else None
             except Exception:
-                log.debug("Could not parse timestamp from /v2/send response", exc_info=True)
+                log.debug("Could not decode JSON-RPC send response", exc_info=True)
                 return None
+
+            if isinstance(data, dict) and data.get("error"):
+                raise RuntimeError(f"signal-cli send error: {data['error']}")
+
+            result = data.get("result") if isinstance(data, dict) else data
+            if isinstance(result, dict):
+                raw_ts = result.get("timestamp")
+                if raw_ts is not None:
+                    return int(raw_ts)
+            elif isinstance(data, dict) and data.get("timestamp") is not None:
+                return int(data["timestamp"])
+            return None
+
         assert last_exc is not None
         raise last_exc
 

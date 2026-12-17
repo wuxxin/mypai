@@ -53,8 +53,16 @@ class _FakeChannel:
         *,
         attachments: list[str] | None = None,
         quote_ts: int | None = None,
+        quote_author: str | None = None,
+        quote_message: str | None = None,
         idempotency_key: str | None = None,
         text_mode: str = "normal",
+        edit_timestamp: int | None = None,
+        link_preview: dict[str, Any] | None = None,
+        voice_note: bool = False,
+        view_once: bool = False,
+        no_urgent: bool = False,
+        attachment_dimensions: list[str] | None = None,
     ) -> OutboundResult:
         self._ts += 1000
         self.sent.append(
@@ -348,10 +356,18 @@ async def test_router_handles_syncthing_file_without_signal_reactions(tmp_path: 
 @pytest.mark.asyncio
 async def test_signal_account_autodiscovery_v0102_object_format() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/v1/accounts":
+        if request.url.path == "/api/v1/rpc":
+            rpc = json.loads(request.content.decode("utf-8"))
+            assert rpc["method"] == "listAccounts"
             return httpx.Response(
                 200,
-                json=[{"number": "+436701950714", "aci": "45da7765-ce90-45a4-9033-6d3286f76cf3"}],
+                json={
+                    "jsonrpc": "2.0",
+                    "id": rpc["id"],
+                    "result": [
+                        {"number": "+436701950714", "aci": "45da7765-ce90-45a4-9033-6d3286f76cf3"}
+                    ],
+                },
             )
         return httpx.Response(404)
 
@@ -442,12 +458,19 @@ async def test_signal_remote_delete_and_last_event_id_resume() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         nonlocal sse_attempt
         seen_requests.append(request)
-        if request.url.path.startswith("/v1/remote-delete/"):
-            assert request.method == "DELETE"
-            assert request.headers.get("authorization") == "Bearer secret-rest-tok"
-            body = json.loads(request.content.decode("utf-8"))
-            assert body == {"recipient": "owner-uuid-1", "timestamp": 1700001234000}
-            return httpx.Response(201, json={"timestamp": "1700001234999"})
+        if request.url.path == "/api/v1/rpc":
+            assert request.method == "POST"
+            rpc = json.loads(request.content.decode("utf-8"))
+            assert rpc["method"] == "remoteDelete"
+            assert rpc["params"] == {
+                "account": "+4312345",
+                "recipient": ["owner-uuid-1"],
+                "targetTimestamp": 1700001234000,
+            }
+            return httpx.Response(
+                200,
+                json={"jsonrpc": "2.0", "id": rpc["id"], "result": {"timestamp": 1700001234999}},
+            )
         if request.url.path == "/api/v1/events":
             sse_attempt += 1
             if sse_attempt == 1:
@@ -472,7 +495,6 @@ async def test_signal_remote_delete_and_last_event_id_resume() -> None:
         bearer_token="tok",
         signal_account="+4312345",
         signal_owner_uuid="owner-uuid-1",
-        signal_rest_token="secret-rest-tok",
         sse_reconnect_min_seconds=0.01,
         sse_reconnect_max_seconds=0.02,
     )

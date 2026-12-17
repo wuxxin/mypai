@@ -168,18 +168,15 @@ services:
       GH_TOKEN: null
       HF_TOKEN: null
       SIGNAL_OWNER_UUID: "kpxc://mypai/mypai@principal-signal-owner.localhost"
-      SIGNAL_REST_TOKEN: "kpxc://mypai/mypai@signal-rest-api.localhost"
       PRINCIPAL_GATEWAY_UI_PASSWORD: "kpxc://mypai/mypai@gateway-ui.localhost"
     unit:
       after:
         - mypai-desktop-bridge.service
         - mypai-signal-cli.service
-        - mypai-signal-rest-api.service
         - syncthing.service
       wants:
         - mypai-desktop-bridge.service
         - mypai-signal-cli.service
-        - mypai-signal-rest-api.service
         - syncthing.service
       part_of:
         - mypai-io.target

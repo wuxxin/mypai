@@ -188,8 +188,16 @@ class _FakeChannel:
         *,
         attachments: list[str] | None = None,
         quote_ts: int | None = None,
+        quote_author: str | None = None,
+        quote_message: str | None = None,
         idempotency_key: str | None = None,
         text_mode: str = "normal",
+        edit_timestamp: int | None = None,
+        link_preview: dict[str, Any] | None = None,
+        voice_note: bool = False,
+        view_once: bool = False,
+        no_urgent: bool = False,
+        attachment_dimensions: list[str] | None = None,
     ) -> OutboundResult:
         self._ts += 1
         self.sent.append((text, text_mode))
@@ -864,7 +872,6 @@ async def test_rpc_large_frame_prompt_error_dict_timeout_and_typing_http(tmp_pat
     cfg = GatewayConfig(
         signal_account="+491234",
         signal_owner_uuid=OWNER,
-        signal_rest_token="rest-tok",
         chat_typing_interval_seconds=1.0,
     )
     spec = NamedSessionConfig(
@@ -937,12 +944,13 @@ async def test_rpc_large_frame_prompt_error_dict_timeout_and_typing_http(tmp_pat
     finally:
         await ctrl_to.stop()
 
-    # 4. SignalChannel.send_typing PUT/DELETE + send_read_receipt POST HTTP contract
+    # 4. SignalChannel.send_typing + send_read_receipt JSON-RPC contract
     typing_reqs: list[tuple[str, str, dict[str, Any]]] = []
 
     def _sig_handler(req: httpx.Request) -> httpx.Response:
-        typing_reqs.append((req.method, req.url.path, json.loads(req.content.decode())))
-        return httpx.Response(204)
+        body = json.loads(req.content.decode())
+        typing_reqs.append((req.method, req.url.path, body))
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": body.get("id", 1), "result": {}})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(_sig_handler)) as hc:
         sig = SignalChannel(cfg, None, lambda _e: asyncio.sleep(0), http_client=hc)  # type: ignore[arg-type]
@@ -951,13 +959,22 @@ async def test_rpc_large_frame_prompt_error_dict_timeout_and_typing_http(tmp_pat
         await sig.send_read_receipt(1700001234567)
 
     assert len(typing_reqs) == 3
-    assert typing_reqs[0] == ("PUT", "/v1/typing-indicator/+491234", {"recipient": OWNER})
-    assert typing_reqs[1] == ("DELETE", "/v1/typing-indicator/+491234", {"recipient": OWNER})
-    assert typing_reqs[2] == (
-        "POST",
-        "/v1/receipts/+491234",
-        {"recipient": OWNER, "receipt_type": "read", "timestamp": 1700001234567},
-    )
+    assert typing_reqs[0][0] == "POST" and typing_reqs[0][1] == "/api/v1/rpc"
+    assert typing_reqs[0][2]["method"] == "sendTyping"
+    assert typing_reqs[0][2]["params"] == {"account": "+491234", "recipient": [OWNER]}
+    assert typing_reqs[1][2]["method"] == "sendTyping"
+    assert typing_reqs[1][2]["params"] == {
+        "account": "+491234",
+        "recipient": [OWNER],
+        "stop": True,
+    }
+    assert typing_reqs[2][2]["method"] == "sendReceipt"
+    assert typing_reqs[2][2]["params"] == {
+        "account": "+491234",
+        "recipient": OWNER,
+        "targetTimestamp": [1700001234567],
+        "type": "read",
+    }
 
     # 5. Delayed typing indicator: fast turns (<delay) emit no typing PUT/DELETE; slow turns emit True->False
     ch_fast = _FakeChannel()

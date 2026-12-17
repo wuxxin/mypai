@@ -637,6 +637,110 @@ class InformService:
             )
         return nid
 
+    async def _render_preview_card_attachment(self, inform: dict[str, Any]) -> str | None:
+        """Render UiSurface (or summary card) PNG via Pillow and store it as a surface_card attachment."""
+        from mypai.gateway.card_renderer import render_ui_surface_png
+
+        inform_id = str(inform["id"])
+        raw_surface = inform.get("ui_surface")
+        surface_payload: dict[str, Any]
+        if isinstance(raw_surface, dict) and raw_surface:
+            surface_payload = raw_surface
+        else:
+            tier = str(inform.get("tier") or "info")
+            tone = "bad" if tier == "alert" else ("ok" if tier == "work_complete" else "accent")
+            components: list[dict[str, Any]] = [
+                {"type": "badge", "label": tier.upper(), "tone": tone},
+            ]
+            body_text = str(inform.get("body") or "").strip()
+            if body_text:
+                components.append({"type": "text", "text": body_text[:1200]})
+            raw_fields = inform.get("fields") or []
+            rows: list[dict[str, str]] = []
+            if isinstance(raw_fields, list):
+                for entry in raw_fields:
+                    if isinstance(entry, (list, tuple)) and len(entry) == 2:
+                        rows.append({"key": str(entry[0]), "value": str(entry[1])})
+            elif isinstance(raw_fields, dict):
+                rows = [{"key": str(k), "value": str(v)} for k, v in raw_fields.items()]
+            if rows:
+                components.append({"type": "kv_table", "rows": rows[:12]})
+            surface_payload = {
+                "version": "a2ui/0.8",
+                "surface_id": f"inform-{short_handle(inform_id)}",
+                "title": str(inform.get("title") or inform.get("source") or "MyPAI"),
+                "components": components,
+            }
+        try:
+            png_bytes = render_ui_surface_png(surface_payload)
+            rec = await self._attachments.store_bytes(
+                png_bytes,
+                owner_kind="surface_card",
+                owner_id=inform_id,
+                source_channel="api",
+                filename=f"card-{short_handle(inform_id)}.png",
+                mime_type="image/png",
+            )
+            return str(self._attachments.file_path(rec))
+        except Exception:
+            log.warning("Failed to render preview card PNG for inform %s", inform_id, exc_info=True)
+            return None
+
+    async def _build_signal_link_preview(self, inform: dict[str, Any]) -> dict[str, Any] | None:
+        """Resolve link_preview dict for SignalChannel, generating a Pillow thumbnail when absent."""
+        raw_lp = inform.get("link_preview")
+        if not isinstance(raw_lp, dict):
+            return None
+        url = str(raw_lp.get("url") or "").strip()
+        if not url:
+            return None
+        title = str(raw_lp.get("title") or url).strip()
+        description = str(raw_lp.get("description") or "").strip() or None
+        preview: dict[str, Any] = {"url": url, "title": title}
+        if description:
+            preview["description"] = description
+
+        # 1. Existing stored attachment thumbnail
+        thumb_att_id = raw_lp.get("thumbnail_attachment_id")
+        if isinstance(thumb_att_id, str) and thumb_att_id.strip():
+            rec = await self._attachments.get(thumb_att_id.strip())
+            if rec is not None:
+                p = self._attachments.file_path(rec)
+                if p.is_file():
+                    preview["image"] = str(p)
+                    return preview
+
+        # 2. Direct thumbnail_path on disk
+        thumb_path_raw = raw_lp.get("thumbnail_path")
+        if isinstance(thumb_path_raw, str) and thumb_path_raw.strip():
+            p = Path(thumb_path_raw.strip()).expanduser()
+            if p.is_file():
+                preview["image"] = str(p)
+                return preview
+
+        # 3. Synthesize compact dark-theme Pillow link preview PNG
+        try:
+            from mypai.gateway.card_renderer import render_link_preview_png
+
+            inform_id = str(inform["id"])
+            png_bytes = render_link_preview_png(title=title, url=url, description=description)
+            rec = await self._attachments.store_bytes(
+                png_bytes,
+                owner_kind="surface_card",
+                owner_id=inform_id,
+                source_channel="api",
+                filename=f"preview-{short_handle(inform_id)}.png",
+                mime_type="image/png",
+            )
+            preview["image"] = str(self._attachments.file_path(rec))
+        except Exception:
+            log.debug(
+                "Could not render link preview thumbnail for inform %s",
+                inform.get("id"),
+                exc_info=True,
+            )
+        return preview
+
     async def _send_to_messenger(
         self,
         inform: dict[str, Any],
@@ -647,11 +751,25 @@ class InformService:
         inform_id = str(inform["id"])
         rendered = format_inform_for_messenger(inform)
         att_paths = [str(self._attachments.file_path(rec)) for rec in att_records]
+
+        if bool(inform.get("render_preview_card")):
+            card_path = await self._render_preview_card_attachment(inform)
+            if card_path is not None:
+                att_paths.append(card_path)
+
+        signal_preview = await self._build_signal_link_preview(inform)
+        if signal_preview and signal_preview["url"] not in rendered:
+            rendered = f"{rendered}\n{signal_preview['url']}" if rendered else signal_preview["url"]
+
         res = await self._channel.send_message(
             rendered,
             attachments=att_paths or None,
             idempotency_key=idempotency_key or f"inform:{inform_id}",
             text_mode="styled",
+            link_preview=signal_preview,
+            voice_note=bool(inform.get("voice_note", False)),
+            view_once=bool(inform.get("view_once", False)),
+            no_urgent=bool(inform.get("no_urgent", False)),
         )
         if (
             res.sent_ts is not None
@@ -784,27 +902,34 @@ class InformService:
         except Exception:
             log.debug("Failed to close desktop request %s", inform_id, exc_info=True)
 
+    async def _lookup_messenger_sent_ts(self, inform_id: str) -> int | None:
+        if self._db is None or not hasattr(self._db, "list_message_refs"):
+            return None
+        for chan in ("messenger", "signal"):
+            refs = await self._db.list_message_refs("inform", inform_id, channel=chan)
+            if refs:
+                ext = str(refs[0].get("external_id") or "")
+                if ext.isdigit():
+                    return int(ext)
+        return None
+
     async def _sync_messenger_read(self, inform: dict[str, Any]) -> None:
         mode = self._cfg.signal.inform_read_action
-        if mode == "none" or self._db is None or not hasattr(self._db, "list_message_refs"):
+        if mode == "none":
             return
         try:
-            refs = await self._db.list_message_refs(
-                "inform", str(inform["id"]), channel="messenger"
-            )
-            if not refs:
+            sent_ts = await self._lookup_messenger_sent_ts(str(inform["id"]))
+            if sent_ts is None:
                 return
-            ext = str(refs[0].get("external_id") or "")
-            if not ext.isdigit():
-                return
-            sent_ts = int(ext)
             if mode == "react":
-                await self._channel.send_reaction("✓", sent_ts)
+                await self._channel.send_reaction("✅", sent_ts)
             elif mode == "edit":
-                edit_fn = getattr(self._channel, "edit_message", None)
-                if callable(edit_fn):
-                    rendered = format_inform_for_messenger(inform)
-                    await edit_fn(sent_ts, f"{rendered}\n\n✓ Read")
+                rendered = format_inform_for_messenger(inform)
+                await self._channel.send_message(
+                    f"{rendered}\n\n✓ Read",
+                    edit_timestamp=sent_ts,
+                    text_mode="styled",
+                )
         except Exception:
             log.debug("Signal inform read sync failed for %s", inform.get("id"), exc_info=True)
 
@@ -816,6 +941,7 @@ class InformService:
             return False
         await self._close_desktop_notifications(inform_id)
         await self._attachments.delete_for_owner("inform", inform_id)
+        await self._attachments.delete_for_owner("surface_card", inform_id)
         if hasattr(self._db, "delete_message_refs"):
             await self._db.delete_message_refs("inform", inform_id)
         await self._db.pool.execute("DELETE FROM principal_informs WHERE id = $1", inform_id)
@@ -867,6 +993,7 @@ class InformService:
         *,
         emoji: str,
         channel: ReadChannel = "ui",
+        original_ts: int | None = None,
     ) -> dict[str, Any] | None:
         """Record an emoji reaction on an inform, mark read, and dispatch matched InformAction."""
         if self._db is None:
@@ -909,6 +1036,8 @@ class InformService:
                 action,
                 inform=updated,
                 trigger=f"react:{emoji}:{channel}",
+                source_channel=channel,
+                original_ts=original_ts,
             )
 
         if hasattr(self._db, "notify_request_resolved"):
@@ -940,6 +1069,8 @@ class InformService:
         *,
         inform: dict[str, Any],
         trigger: str,
+        source_channel: ReadChannel | None = None,
+        original_ts: int | None = None,
     ) -> dict[str, Any]:
         """Execute one of the 4 orthogonal InformAction types: ack, session, workflow, callback."""
         act_type = str(action.get("type") or "ack").strip().lower()
@@ -979,6 +1110,36 @@ class InformService:
                     "dispatched": False,
                     "type": "session",
                     "error": "Session manager not configured",
+                }
+            if source_channel == "messenger":
+                orig_ts = (
+                    original_ts
+                    if original_ts is not None
+                    else await self._lookup_messenger_sent_ts(inform_id)
+                )
+                reply_quote_ts = orig_ts if (quote_original and orig_ts is not None) else None
+                res = await self._sessions.send_session(
+                    session_name,
+                    message=full_msg,
+                    mode="follow_up",
+                    wait_reply=True,
+                )
+                reply_text = str(res.get("text") or "").strip() if isinstance(res, dict) else ""
+                reply_sent = False
+                if reply_text:
+                    await self._channel.send_message(
+                        format_markdown_for_signal(reply_text),
+                        quote_ts=reply_quote_ts,
+                        text_mode="styled",
+                    )
+                    reply_sent = True
+                return {
+                    "dispatched": True,
+                    "type": "session",
+                    "target": f"session:{session_name}",
+                    "quote_ts": reply_quote_ts,
+                    "reply_sent": reply_sent,
+                    "result": res,
                 }
             res = await self._sessions.send_session(
                 session_name,

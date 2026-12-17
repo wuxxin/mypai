@@ -32,8 +32,7 @@ general:
 hooks:
   run_uninstall_before_install: false
   install:
-    - 'mkdir -p "$HOME/.local/share/signal-cli" "$HOME/.cache/signal-attachments" "$HOME/.cache/signal-avatars"'
-    - 'printf "config:\n  \"<multi-account>\":\n    socket_path: \"%s/signal.sock\"\n" "$HOME" > "$HOME/.local/share/signal-cli/jsonrpc2.yml"'
+    - 'mkdir -p "$HOME/.local/share/signal-cli"'
 
 services:
   mypai-signal-cli:
@@ -54,45 +53,6 @@ services:
       restart: always
       restart_sec: 10
       timeout_stop_sec: 30
-      protect_proc: invisible
-      restrict_namespaces: yes
-      restrict_suidsgid: yes
-      system_call_architectures: native
-
-  mypai-signal-rest-api:
-    enabled: true
-    description: "MyPAI Signal CLI REST API Wrapper (:20889)"
-    cmd: /usr/bin/signal-cli-rest-api
-    args:
-      - "--signal-cli-config"
-      - "$HOME/.local/share/signal-cli"
-      - "--attachment-tmp-dir"
-      - "$HOME/.cache/signal-attachments/"
-      - "--avatar-tmp-dir"
-      - "$HOME/.cache/signal-avatars/"
-    workdir: /tmp
-    slice: mypai-io.slice
-    env:
-      HOST_IP: "127.0.0.1"
-      PORT: "20889"
-      MODE: "json-rpc"
-      LOG_LEVEL: "warn"
-      GIN_MODE: "release"
-    secrets:
-      AUTH_TOKEN: "kpxc://mypai/mypai@signal-rest-api.localhost"
-    unit:
-      after:
-        - mypai-signal-cli.service
-      wants:
-        - mypai-signal-cli.service
-      part_of:
-        - mypai-io.target
-      wanted_by:
-        - mypai-io.target
-    systemd:
-      restart: always
-      restart_sec: 5
-      timeout_stop_sec: 15
       protect_proc: invisible
       restrict_namespaces: yes
       restrict_suidsgid: yes

@@ -44,7 +44,6 @@ ALLOWED_RESTART_UNITS: frozenset[str] = frozenset(
         "mypai-desktop-bridge.service",
         "mypai-dbus-secrets-proxy.service",
         "mypai-signal-cli.service",
-        "mypai-signal-rest-api.service",
         "syncthing.service",
     }
 )
@@ -52,7 +51,7 @@ ALLOWED_RESTART_UNITS: frozenset[str] = frozenset(
 # Maps allowlisted upgrade target -> (manifests to install, units to restart afterwards, run scriptcopy?)
 UPGRADE_TARGET_PLAN: dict[str, tuple[tuple[str, ...], tuple[str, ...], bool]] = {
     "mypai": (("mypai",), ("mypai.target",), True),
-    "signal": (("signal",), ("mypai-signal-cli.service", "mypai-signal-rest-api.service"), False),
+    "signal": (("signal",), ("mypai-signal-cli.service",), False),
     "syncthing": (("syncthing",), ("syncthing.service",), False),
     "all": (("mypai", "signal", "syncthing"), ("mypai.target",), True),
 }
