@@ -25,7 +25,7 @@ export function connectSse({ onActivity, onRefresh, onChatEvent }) {
     } catch (e) {}
     if (onRefresh) onRefresh();
   };
-  for (const topic of ["approvals", "asks", "informs", "presence", "events"]) {
+  for (const topic of ["approvals", "asks", "informs", "presence", "events", "telemetry"]) {
     sseSource.addEventListener(topic, onTopic);
   }
   sseSource.addEventListener("chat", (ev) => {

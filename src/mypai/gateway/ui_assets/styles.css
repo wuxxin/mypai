@@ -63,6 +63,20 @@ code {
   align-items: center;
   gap: 8px;
 }
+.theme-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.theme-icon {
+  font-size: 0.92rem;
+  line-height: 1;
+}
+.pill-toggle-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
 .btn, .select {
   background: var(--card);
   color: var(--text);
@@ -193,6 +207,10 @@ code {
 .tab-badge.alert {
   background: var(--warn-bg);
   color: var(--warn);
+}
+.tab-badge.accent {
+  background: var(--accent-bg);
+  color: var(--accent);
 }
 
 /* Per Modern Web Guidance: no padding/border/bg on [role="tabpanel"] itself */
@@ -734,6 +752,91 @@ tbody tr.selected-row { background: var(--accent-bg); }
   color: var(--muted);
 }
 .chat-stream-status[hidden] { display: none; }
+
+.audit-drawer-summary {
+  cursor: pointer;
+  font-weight: 600;
+  font-size: 0.92rem;
+  color: var(--muted);
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.audit-drawer-summary::before {
+  content: "▸";
+  display: inline-block;
+  transition: transform 0.15s ease;
+}
+.audit-drawer[open] .audit-drawer-summary {
+  color: var(--text);
+  margin-bottom: 12px;
+}
+.audit-drawer[open] .audit-drawer-summary::before {
+  transform: rotate(90deg);
+}
+.audit-drawer-summary::-webkit-details-marker {
+  display: none;
+}
+
+@keyframes mypai-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.45; }
+}
+.badge.status-running {
+  animation: mypai-pulse 1.5s ease-in-out infinite;
+}
+
+.call-tree {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.call-tree-branch {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.call-tree-children {
+  margin-inline-start: 14px;
+  padding-inline-start: 14px;
+  border-inline-start: 1px dashed var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.call-tree-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 7px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  font-size: 0.82rem;
+}
+.tree-toggle {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.78rem;
+}
+.tree-leaf-dot {
+  width: 22px;
+  text-align: center;
+  color: var(--muted);
+  flex: none;
+}
+.telemetry-error {
+  font-size: 0.78rem;
+  color: var(--bad);
+  margin-top: 2px;
+  word-break: break-word;
+}
 
 @media (max-width: 640px) {
   body { padding: 12px 10px 32px; }

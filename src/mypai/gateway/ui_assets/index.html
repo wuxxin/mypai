@@ -29,17 +29,14 @@
         <span id="presence-label">Presence: …</span>
       </button>
       <span id="last-event" class="muted" title="Last gateway activity"></span>
-      <select id="autopoll-select" class="select" aria-label="Auto-poll interval" title="Auto-poll interval">
-        <option value="0" selected>Off (SSE)</option>
-        <option value="10">Poll: 10s</option>
-        <option value="30">Poll: 30s</option>
-      </select>
-      <button type="button" id="refresh-btn" class="btn">↻ Refresh</button>
-      <select id="theme-select" class="select" aria-label="Color theme">
-        <option value="system">Theme: System</option>
-        <option value="light">Theme: Light</option>
-        <option value="dark">Theme: Dark</option>
-      </select>
+      <label class="theme-picker" for="theme-select" title="Theme: System / Light / Dark">
+        <span id="theme-icon" class="theme-icon" aria-hidden="true">◐</span>
+        <select id="theme-select" class="select" aria-label="Theme: System">
+          <option value="system">System</option>
+          <option value="light">Light</option>
+          <option value="dark">Dark</option>
+        </select>
+      </label>
       <button type="button" id="logout-btn" class="btn btn-bad">Sign Out</button>
     </div>
   </header>
@@ -50,27 +47,73 @@
   </div>
 
   <div class="tablist" role="tablist" aria-label="Control Plane Sections">
-    <button type="button" role="tab" id="tab-approvals" aria-selected="true" data-panel="panel-approvals">
+    <button type="button" role="tab" id="tab-news" aria-selected="true" data-panel="panel-news">
+      News <span id="badge-news" class="tab-badge">0</span>
+    </button>
+    <button type="button" role="tab" id="tab-approvals" aria-selected="false" tabindex="-1" data-panel="panel-approvals">
       Approvals &amp; Questions <span id="badge-approvals" class="tab-badge">0</span>
     </button>
-    <button type="button" role="tab" id="tab-chat" aria-selected="false" data-panel="panel-chat">
-      Chat <span id="badge-chat" class="tab-badge"></span>
-    </button>
-    <button type="button" role="tab" id="tab-sessions" aria-selected="false" data-panel="panel-sessions">
+    <button type="button" role="tab" id="tab-sessions" aria-selected="false" tabindex="-1" data-panel="panel-sessions">
       Sessions <span id="badge-sessions" class="tab-badge">0</span>
     </button>
-    <button type="button" role="tab" id="tab-activity" aria-selected="false" data-panel="panel-activity">
-      Activity <span id="badge-activity" class="tab-badge">0</span>
+    <button type="button" role="tab" id="tab-chat" aria-selected="false" tabindex="-1" data-panel="panel-chat">
+      Chat <span id="badge-chat" class="tab-badge"></span>
     </button>
-    <button type="button" role="tab" id="tab-processes" aria-selected="false" data-panel="panel-processes">
+    <button type="button" role="tab" id="tab-processes" aria-selected="false" tabindex="-1" data-panel="panel-processes">
       Processes <span id="badge-processes" class="tab-badge">0</span>
     </button>
-    <button type="button" role="tab" id="tab-inference" aria-selected="false" data-panel="panel-inference">
+    <button type="button" role="tab" id="tab-inference" aria-selected="false" tabindex="-1" data-panel="panel-inference">
       Inference <span id="badge-inference" class="tab-badge">0</span>
     </button>
   </div>
 
-  <section id="panel-approvals" role="tabpanel" aria-labelledby="tab-approvals" tabindex="0">
+  <section id="panel-news" role="tabpanel" aria-labelledby="tab-news" tabindex="0">
+    <div class="panel-inner">
+      <div class="card">
+        <div class="card-header">
+          <h2>Informs</h2>
+          <div class="filter-bar">
+            <div class="pill-toggle-group" role="group" aria-label="Filter informs">
+              <button type="button" id="informs-filter-unread" class="btn btn-accent" aria-pressed="true">Unread</button>
+              <button type="button" id="informs-filter-all" class="btn" aria-pressed="false">All</button>
+            </div>
+            <button type="button" id="mark-all-read-btn" class="btn btn-ok">✓ Mark All Read</button>
+            <button type="button" id="work-complete-toggle-btn" class="btn">Work Complete: ON</button>
+          </div>
+        </div>
+        <div id="informs-container" class="informs-list"></div>
+      </div>
+      <details class="card audit-drawer">
+        <summary class="audit-drawer-summary">
+          <span>Routing &amp; Audit Events (<span id="audit-events-count">0</span>)</span>
+        </summary>
+        <div class="audit-drawer-body">
+          <div class="card-header">
+            <div class="filter-bar">
+              <input id="news-search" class="input-inline" type="search" placeholder="Filter events…" aria-label="Filter routing and audit events" />
+            </div>
+          </div>
+          <div class="table-wrapper" tabindex="0" role="region" aria-label="Routing and audit events">
+            <table>
+              <thead>
+                <tr>
+                  <th>Time</th>
+                  <th>Kind</th>
+                  <th>Channel</th>
+                  <th>Source</th>
+                  <th>Session</th>
+                  <th>Summary</th>
+                </tr>
+              </thead>
+              <tbody id="events-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </details>
+    </div>
+  </section>
+
+  <section id="panel-approvals" role="tabpanel" aria-labelledby="tab-approvals" hidden="until-found">
     <div class="panel-inner">
       <div class="card">
         <div class="card-header">
@@ -117,6 +160,70 @@
     </div>
   </section>
 
+  <section id="panel-sessions" role="tabpanel" aria-labelledby="tab-sessions" hidden="until-found">
+    <div class="panel-inner">
+      <div class="card">
+        <div class="card-header">
+          <h2>Sessions &amp; Active Agents</h2>
+          <span class="muted">Click a session row to filter turn telemetry below</span>
+        </div>
+        <div class="table-wrapper" tabindex="0" role="region" aria-label="Unified sessions and agents table">
+          <table>
+            <thead>
+              <tr>
+                <th>Session Title</th>
+                <th>Type</th>
+                <th>LLM</th>
+                <th>Status</th>
+                <th>PID</th>
+                <th>Role / Approver</th>
+                <th>Turns</th>
+                <th>Idle Left</th>
+                <th>Workspace</th>
+              </tr>
+            </thead>
+            <tbody id="sessions-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-header">
+          <h2 id="telemetry-heading">Turn Telemetry</h2>
+          <div class="filter-bar">
+            <div class="pill-toggle-group" role="group" aria-label="Filter telemetry source">
+              <button type="button" id="telemetry-filter-all" class="btn btn-accent" aria-pressed="true">All</button>
+              <button type="button" id="telemetry-filter-rpc" class="btn" aria-pressed="false">RPC</button>
+              <button type="button" id="telemetry-filter-oneoffs" class="btn" aria-pressed="false">One-Offs</button>
+            </div>
+            <div class="pill-toggle-group" role="group" aria-label="Telemetry view mode">
+              <button type="button" id="telemetry-view-flat" class="btn btn-accent" aria-pressed="true">Flat</button>
+              <button type="button" id="telemetry-view-tree" class="btn" aria-pressed="false">Call Tree</button>
+            </div>
+            <button type="button" id="clear-session-filter" class="btn" hidden>Clear Filter</button>
+          </div>
+        </div>
+        <div id="telemetry-flat-wrap" class="table-wrapper" tabindex="0" role="region" aria-label="Turn telemetry table">
+          <table>
+            <thead>
+              <tr>
+                <th>Call</th>
+                <th>Runner</th>
+                <th>Source</th>
+                <th>Model</th>
+                <th>Tokens (In / Out)</th>
+                <th>Elapsed</th>
+                <th>Status</th>
+                <th>Started</th>
+              </tr>
+            </thead>
+            <tbody id="telemetry-tbody"></tbody>
+          </table>
+        </div>
+        <div id="telemetry-tree-wrap" class="call-tree" role="region" aria-label="Turn telemetry call tree" hidden></div>
+      </div>
+    </div>
+  </section>
+
   <section id="panel-chat" role="tabpanel" aria-labelledby="tab-chat" hidden="until-found">
     <div class="panel-inner">
       <div class="card chat-shell">
@@ -146,93 +253,6 @@
             <button type="submit" id="chat-send-btn" class="btn btn-accent">Send</button>
           </div>
         </form>
-      </div>
-    </div>
-  </section>
-
-  <section id="panel-sessions" role="tabpanel" aria-labelledby="tab-sessions" hidden="until-found">
-    <div class="panel-inner">
-      <div class="card">
-        <div class="card-header">
-          <h2>Sessions &amp; Active Agents</h2>
-          <span class="muted">Click a session row to filter turn telemetry below</span>
-        </div>
-        <div class="table-wrapper" tabindex="0" role="region" aria-label="Unified sessions and agents table">
-          <table>
-            <thead>
-              <tr>
-                <th>Session Title</th>
-                <th>Type</th>
-                <th>LLM</th>
-                <th>Status</th>
-                <th>PID</th>
-                <th>Role / Approver</th>
-                <th>Turns</th>
-                <th>Idle Left</th>
-                <th>Workspace</th>
-              </tr>
-            </thead>
-            <tbody id="sessions-tbody"></tbody>
-          </table>
-        </div>
-      </div>
-      <div class="card">
-        <div class="card-header">
-          <h2 id="telemetry-heading">Recent RPC Turn Telemetry</h2>
-          <button type="button" id="clear-session-filter" class="btn" hidden>Clear Filter</button>
-        </div>
-        <div class="table-wrapper" tabindex="0" role="region" aria-label="Recent RPC turn telemetry">
-          <table>
-            <thead>
-              <tr>
-                <th>Session</th>
-                <th>Turn</th>
-                <th>Status</th>
-                <th>Elapsed</th>
-                <th>Tools</th>
-                <th>Started</th>
-              </tr>
-            </thead>
-            <tbody id="telemetry-tbody"></tbody>
-          </table>
-        </div>
-      </div>
-    </div>
-  </section>
-
-  <section id="panel-activity" role="tabpanel" aria-labelledby="tab-activity" hidden="until-found">
-    <div class="panel-inner">
-      <div class="card">
-        <div class="card-header">
-          <h2>Informs Feed</h2>
-          <div class="filter-bar">
-            <button type="button" id="work-complete-toggle-btn" class="btn">Work Complete: ON</button>
-          </div>
-        </div>
-        <div id="informs-container" class="informs-list"></div>
-      </div>
-      <div class="card">
-        <div class="card-header">
-          <h2>Routing &amp; Notification Feed</h2>
-          <div class="filter-bar">
-            <input id="activity-search" class="input-inline" type="search" placeholder="Filter events…" aria-label="Filter routing events" />
-          </div>
-        </div>
-        <div class="table-wrapper" tabindex="0" role="region" aria-label="Routing and notification feed">
-          <table>
-            <thead>
-              <tr>
-                <th>Time</th>
-                <th>Kind</th>
-                <th>Channel</th>
-                <th>Source</th>
-                <th>Session</th>
-                <th>Summary</th>
-              </tr>
-            </thead>
-            <tbody id="events-tbody"></tbody>
-          </table>
-        </div>
       </div>
     </div>
   </section>
