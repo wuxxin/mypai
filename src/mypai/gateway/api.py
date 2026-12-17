@@ -30,6 +30,7 @@ from mypai.gateway.media import MediaPipeline
 from mypai.gateway.presence import PrincipalPresenceState
 from mypai.gateway.routes import (
     build_auth_routes,
+    build_chat_routes,
     build_principal_io_routes,
     build_session_routes,
     build_system_routes,
@@ -213,6 +214,7 @@ def create_http_app(
         *build_system_routes(ctx),
         *build_auth_routes(ctx),
         *build_ui_routes(ctx),
+        *build_chat_routes(ctx),
         *build_principal_io_routes(ctx),
         *build_session_routes(ctx),
     ]

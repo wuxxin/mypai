@@ -91,7 +91,15 @@ def build_app(
                 log.debug("Could not log burst_dnd gateway event", exc_info=True)
 
     channel.set_on_outbound_sent(_on_messenger_outbound)
-    session_mgr = NamedSessionManager(cfg, db, channel, session_specs)
+    session_mgr = NamedSessionManager(
+        cfg,
+        db,
+        channel,
+        session_specs,
+        event_bus=event_bus,
+        attachments=attachments,
+        presence=presence,
+    )
     chat = session_mgr.primary_chat
     approvals = ApprovalService(cfg, db, channel, workflows=workflows)
     asks = AskService(cfg, db, channel)
@@ -131,6 +139,12 @@ def build_app(
     routing_setter = getattr(chat, "set_routing_engine", None)
     if callable(routing_setter):
         routing_setter(routing)
+    informs_setter = getattr(chat, "set_informs", None)
+    if callable(informs_setter):
+        informs_setter(informs)
+    event_bus_setter = getattr(chat, "set_event_bus", None)
+    if callable(event_bus_setter):
+        event_bus_setter(event_bus)
 
     async def _handle_syncthing_storm(paths: list[Path]) -> None:
         sample = ", ".join(p.name for p in paths[:5])

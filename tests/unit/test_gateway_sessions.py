@@ -295,6 +295,8 @@ async def test_named_session_manager_always_on_on_demand_and_crash_restart(
         assert st_ctrl["idle_remaining_s"] is None
         assert st_chat is not None and st_chat["active"] is False and st_chat["state"] == "idle"
         assert st_dis is not None and st_dis["state"] == "disabled"
+        assert "phase" not in st_dis
+        assert "phase" not in st_ctrl
 
         # Disabled session refuses start with typed SessionDisabledError
         with pytest.raises(SessionDisabledError):
@@ -404,6 +406,7 @@ async def test_gateway_sessions_http_endpoints_and_peers_mcp_visibility(tmp_path
         assert one["name"] == "principal-controller"
         assert one["active"] is False
         assert one["state"] == "idle"
+        assert "phase" not in one
 
         assert client.get("/v1/sessions/unknown", headers=headers).status_code == 404
 

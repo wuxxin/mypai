@@ -1,142 +1,89 @@
-"""Phase 4 on-demand LifeOS RPC chat controller (principal-chat) and hybrid RRF recall."""
+"""Multi-surface PrincipalChatController (messenger | ui | terminal) with unpolluted restart recall."""
 
 from __future__ import annotations
 
 import asyncio
-import base64
-import json
 import logging
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
 
-from mypai.defaults import DEFAULT_HTTP_TIMEOUT_SECONDS, default_prompts_dir
+from mypai.defaults import DEFAULT_HTTP_TIMEOUT_SECONDS
+from mypai.gateway.attachments import AttachmentRecord, AttachmentStore
 from mypai.gateway.backends import ChatTurnInput
 from mypai.gateway.channels.base import ChannelAdapter
+from mypai.gateway.chat_forms import ChatRpcFormBridge
+from mypai.gateway.chat_memory import (
+    MAX_INLINE_IMAGE_BYTES,
+    ChatChannelName,
+    _summary_prompt,
+    attachments_to_json,
+    build_inform_handoff_prefix,
+    build_restart_gateway_context,
+    embed_text,
+    embed_turn,
+    encode_rpc_images,
+    fetch_unseen_gateway_activity,
+    format_attachments_note,
+    load_prompt_asset,
+    normalize_source_channel,
+    parse_summary_json,
+    persist_chat_turn,
+    reconcile_orphaned_sessions,
+    summarize_session_from_db,
+)
 from mypai.gateway.config import GatewayConfig, NamedSessionConfig
 from mypai.gateway.db import GatewayDatabase
-from mypai.gateway.form_bridge import (
-    build_form_data,
-    build_ui_cancel_response,
-    build_ui_data_response,
-    parse_omp_form_html,
-)
 from mypai.gateway.formatting import format_markdown_for_signal
 from mypai.gateway.media import StagedAttachment
 from mypai.rpc.process import (
-    RPC_UNHANDLED_DIALOG_METHODS,
     OmpRpcProcess,
     extract_assistant_text,
-    is_rpc_approval_select,
-    pick_approval_select_option,
+    extract_text_delta,
+    iso_utc,
 )
 
 if TYPE_CHECKING:
+    from mypai.gateway.events import UiEventBus
+    from mypai.gateway.informs import InformService
+    from mypai.gateway.presence import PrincipalPresenceState
     from mypai.gateway.routing import PrincipalRoutingEngine
 
 log = logging.getLogger(__name__)
 
-MAX_INLINE_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MiB cap for base64 RPC frames
+# Re-exported helper aliases for tests and sibling modules
+_parse_summary_json = parse_summary_json
+
+__all__ = [
+    "ChatTurnExecutionResult",
+    "ChatTurnInput",
+    "MAX_INLINE_IMAGE_BYTES",
+    "PrincipalChatController",
+    "_parse_summary_json",
+    "_summary_prompt",
+]
 
 
-def _load_prompt_asset(filename: str) -> str:
-    """Load a canonical prompt file from ~/.omp/agent/prompts/ (fail closed if missing or empty)."""
-    path = default_prompts_dir() / filename
-    if not path.is_file():
-        raise FileNotFoundError(
-            f"Canonical prompt asset not found: {path} "
-            "(deploy via `sandbox-ctl install mypai --new-config-from .` or set MYPAI_PROMPTS_DIR)"
-        )
-    text = path.read_text(encoding="utf-8").strip()
-    if not text:
-        raise ValueError(f"Canonical prompt asset is empty: {path}")
-    return text
+@dataclass(slots=True)
+class ChatTurnExecutionResult:
+    """Structured outcome of executing one principal chat turn."""
+
+    turn_id: int | None
+    assistant_turn_id: int | None
+    reply: str
+    session_id: str | None
+    source_channel: ChatChannelName
+    suppressed: bool = False
+    aborted: bool = False
+    exited: bool = False
+    error: str | None = None
+    attachments: list[dict[str, Any]] = field(default_factory=list)
 
 
-def _summary_prompt() -> str:
-    return _load_prompt_asset("session-summary.md")
-
-
-def _parse_summary_json(raw: str) -> tuple[str, list[str]]:
-    """Parse JSON summary output with graceful plain-text fallback."""
-    cleaned = raw.strip()
-    if cleaned.startswith("```"):
-        lines = cleaned.splitlines()
-        if len(lines) >= 2:
-            cleaned = "\n".join(lines[1:-1] if lines[-1].strip().startswith("```") else lines[1:])
-            cleaned = cleaned.strip()
-    try:
-        parsed = json.loads(cleaned)
-        if isinstance(parsed, dict) and isinstance(parsed.get("summary"), str):
-            summary = parsed["summary"].strip()
-            raw_topics = parsed.get("topics")
-            topics = (
-                [str(t).strip() for t in raw_topics if str(t).strip()][:12]
-                if isinstance(raw_topics, list)
-                else []
-            )
-            if summary:
-                return summary, topics
-    except json.JSONDecodeError:
-        pass
-    return raw.strip() or "(empty session)", []
-
-
-def _encode_rpc_images(attachments: list[StagedAttachment] | None) -> list[dict[str, Any]]:
-    """Convert staged image/* attachments into omp RPC ImageContent objects."""
-    if not attachments:
-        return []
-    images: list[dict[str, Any]] = []
-    for att in attachments:
-        if not att.mime_type.lower().startswith("image/"):
-            continue
-        if not att.file_path.is_file():
-            continue
-        try:
-            raw = att.file_path.read_bytes()
-        except OSError:
-            continue
-        if len(raw) > MAX_INLINE_IMAGE_BYTES:
-            log.info(
-                "Skipping inline base64 for oversized image %s (%d bytes)", att.file_path, len(raw)
-            )
-            continue
-        images.append(
-            {
-                "type": "image",
-                "data": base64.b64encode(raw).decode("ascii"),
-                "mimeType": att.mime_type.split(";")[0].strip(),
-            }
-        )
-    return images
-
-
-def _format_attachments_note(attachments: list[StagedAttachment] | None) -> str:
-    if not attachments:
-        return ""
-    lines = ["[Staged attachments]"]
-    for att in attachments:
-        lines.append(f"- {att.file_path} ({att.mime_type}, {att.size_bytes} bytes)")
-    return "\n".join(lines)
-
-
-def _attachments_to_json(attachments: list[StagedAttachment] | None) -> list[dict[str, Any]]:
-    if not attachments:
-        return []
-    return [
-        {
-            "file_path": str(att.file_path),
-            "mime_type": att.mime_type,
-            "size_bytes": att.size_bytes,
-            "envelope_ts": att.envelope_ts,
-        }
-        for att in attachments
-    ]
-
-
-class LifeOSChatController:
-    """On-demand LifeOS (`bin/lifeos --rpc`) chat controller with Postgres RRF recall."""
+class PrincipalChatController:
+    """On-demand multi-surface RPC chat controller with Postgres RRF recall and SSE live-sync."""
 
     def __init__(
         self,
@@ -147,6 +94,10 @@ class LifeOSChatController:
         session_config: NamedSessionConfig,
         http_client: httpx.AsyncClient | None = None,
         lifeos_cmd_override: list[str] | None = None,
+        event_bus: UiEventBus | None = None,
+        attachments: AttachmentStore | None = None,
+        informs: InformService | None = None,
+        presence: PrincipalPresenceState | None = None,
     ) -> None:
         self._cfg = config
         self._spec = session_config
@@ -154,10 +105,15 @@ class LifeOSChatController:
         self._channel = channel
         self._owns_client = http_client is None
         self._client = http_client or httpx.AsyncClient(timeout=DEFAULT_HTTP_TIMEOUT_SECONDS)
+        self._event_bus: UiEventBus | None = event_bus
+        self._attachments: AttachmentStore | None = attachments
+        self._informs: InformService | None = informs
+        self._presence: PrincipalPresenceState | None = presence
+        self._routing: PrincipalRoutingEngine | None = None
         self._lock = asyncio.Lock()
 
         default_preamble = (
-            _load_prompt_asset("principal-chat.md")
+            load_prompt_asset("principal-chat.md")
             if session_config.preamble is None and session_config.preamble_file is None
             else ""
         )
@@ -169,11 +125,19 @@ class LifeOSChatController:
             on_unexpected_exit=self._on_unexpected_exit,
             on_idle=lambda: self.close_session(reason="idle"),
         )
+        self._forms = ChatRpcFormBridge(
+            config=config,
+            session_config=session_config,
+            rpc=self._rpc,
+            on_cancel_typing=self._cancel_typing_keepalive,
+            spawn_bg=self._spawn_bg,
+        )
 
         self._last_seen_event_id: int = 0
         self._last_inbound_envelope_ts: int | None = None
-        self._routing: PrincipalRoutingEngine | None = None
-        self._active_ui_tasks: dict[str, asyncio.Task[None]] = {}
+        self._previous_session_id: str | None = None
+        self._previous_session_file: str | None = None
+
         self._typing_task: asyncio.Task[None] | None = None
         self._typing_active: bool = False
         self._typing_sent: bool = False
@@ -186,6 +150,8 @@ class LifeOSChatController:
         self._turn_notified: bool = False
         self._turn_notified_texts: list[str] = []
         self._turn_aborted: bool = False
+        self._active_source_channel: ChatChannelName = "messenger"
+        self._is_maintenance_turn: bool = False
 
     @property
     def name(self) -> str:
@@ -212,11 +178,25 @@ class LifeOSChatController:
         return self._last_inbound_envelope_ts
 
     @property
+    def previous_session_id(self) -> str | None:
+        return self._previous_session_id
+
+    @property
+    def previous_session_file(self) -> str | None:
+        return self._previous_session_file
+
+    @property
     def _proc(self) -> asyncio.subprocess.Process | None:
         return self._rpc.proc
 
+    @property
+    def _active_ui_tasks(self) -> dict[str, asyncio.Task[None]]:
+        return self._forms._active_ui_tasks
+
     def status(self) -> dict[str, Any]:
-        return self._rpc.status()
+        st = self._rpc.status()
+        st["previous_session_id"] = self._previous_session_id
+        return st
 
     def telemetry(self, *, limit: int = 20) -> list[dict[str, Any]]:
         return self._rpc.telemetry_snapshot(limit=limit)
@@ -225,8 +205,44 @@ class LifeOSChatController:
         self._rpc.record_restart()
 
     def set_routing_engine(self, routing: PrincipalRoutingEngine | None) -> None:
-        """Attach Track 2 PrincipalRoutingEngine for omp formDialog RPC UI requests."""
+        """Attach PrincipalRoutingEngine for omp formDialog/approval RPC UI requests."""
         self._routing = routing
+        self._forms.set_routing_engine(routing)
+
+    def set_event_bus(self, event_bus: UiEventBus | None) -> None:
+        self._event_bus = event_bus
+
+    def set_informs(self, informs: InformService | None) -> None:
+        self._informs = informs
+
+    def set_attachments(self, attachments: AttachmentStore | None) -> None:
+        self._attachments = attachments
+
+    def set_presence(self, presence: PrincipalPresenceState | None) -> None:
+        self._presence = presence
+
+    def _effective_presence(self) -> PrincipalPresenceState | None:
+        if self._presence is not None:
+            return self._presence
+        if self._routing is not None:
+            return self._routing.presence
+        return None
+
+    def _record_presence_interaction(self, source_channel: ChatChannelName) -> None:
+        pres = self._effective_presence()
+        if pres is None:
+            return
+        pres.record_interaction("desktop" if source_channel in ("ui", "terminal") else "messenger")
+
+    def _publish_chat(self, payload: dict[str, Any]) -> None:
+        if self._event_bus is None:
+            return
+        try:
+            body = dict(payload)
+            body.setdefault("ts", iso_utc(datetime.now(timezone.utc)))
+            self._event_bus.publish("chat", body)
+        except Exception:
+            log.debug("Failed to publish chat SSE event", exc_info=True)
 
     def _cancel_typing_keepalive(self) -> None:
         """Stop periodic typing refreshes after a reply has already been sent."""
@@ -235,7 +251,7 @@ class LifeOSChatController:
         self._typing_task = None
 
     def note_outbound_reply(self, text: str, *, source: str = "principal-mcp") -> bool:
-        """Record that THIS chat session delivered a reply via principal_notify / principal_ask_question."""
+        """Record that THIS chat session delivered a reply via principal_inform / principal_ask_question."""
         if not self._rpc.busy:
             return False
         name = self._spec.name
@@ -281,11 +297,7 @@ class LifeOSChatController:
             await self.abort()
         if self._rpc.proc is not None:
             await self.close_session(reason="shutdown")
-        for ui_task in list(self._active_ui_tasks.values()):
-            ui_task.cancel()
-        if self._active_ui_tasks:
-            await asyncio.gather(*self._active_ui_tasks.values(), return_exceptions=True)
-        self._active_ui_tasks.clear()
+        await self._forms.stop()
         for task in list(self._bg_tasks):
             task.cancel()
         if self._bg_tasks:
@@ -312,16 +324,16 @@ class LifeOSChatController:
     ) -> dict[str, Any]:
         """Uniform /v1/sessions/{name}/send entrypoint for chat sessions."""
         if mode == "steer" and self.is_busy:
-            ok = await self.steer(message)
+            ok = await self.steer(message, source_channel="terminal")
             return {"name": self.name, "dispatched": "steer", "status": "running" if ok else "idle"}
         if mode == "follow_up" and self.is_busy:
-            ok = await self.follow_up(message)
+            ok = await self.follow_up(message, source_channel="terminal")
             return {
                 "name": self.name,
                 "dispatched": "follow_up",
                 "status": "running" if ok else "idle",
             }
-        turn = ChatTurnInput(channel="api", text=message)
+        turn = ChatTurnInput(text=message, source_channel="terminal")
         if not wait_reply:
             self._spawn_bg(self.handle_turn(turn))
             return {"name": self.name, "dispatched": "prompt", "status": "running"}
@@ -333,128 +345,14 @@ class LifeOSChatController:
             "text": reply or "",
         }
 
-    async def _embed_text(self, text: str) -> list[float] | None:
-        clean = text.strip()
-        if not clean:
-            return None
-        url = f"{self._cfg.router_base_url.rstrip('/')}/embeddings"
-        try:
-            resp = await self._client.post(
-                url,
-                json={"model": self._cfg.chat_embedding_model, "input": clean[:8000]},
-                timeout=10.0,
-            )
-            resp.raise_for_status()
-            payload = resp.json()
-            data = payload.get("data")
-            if isinstance(data, list) and data and isinstance(data[0], dict):
-                vec = data[0].get("embedding")
-                if isinstance(vec, list) and vec:
-                    return [float(x) for x in vec]
-        except Exception as exc:
-            log.debug("Embedding call unavailable (%s); falling back to pgroonga-only", exc)
-        return None
-
-    async def _embed_turn_bg(self, turn_id: int, text: str) -> None:
-        if self._db is None:
-            return
-        vec = await self._embed_text(text)
-        if vec is not None:
-            try:
-                await self._db.update_chat_turn_embedding(turn_id, vec)
-            except Exception:
-                log.debug("Failed to persist turn embedding for id=%d", turn_id, exc_info=True)
-
-    async def _build_wake_context(self, turn: ChatTurnInput) -> str:
-        """Assemble hybrid RRF summaries + recent turns + gateway activity + quoted seed on wake."""
-        sections: list[str] = []
-
-        if self._db is not None:
-            query_text = turn.text.strip()
-            query_vec = await self._embed_text(query_text) if query_text else None
-            try:
-                recalled = await self._db.hybrid_rrf_recall(
-                    query_text=query_text,
-                    query_embedding=query_vec,
-                    summary_limit=self._cfg.chat_recall_summary_limit,
-                    turn_limit=self._cfg.chat_recall_turn_limit,
-                )
-            except Exception as exc:
-                log.warning("Hybrid RRF recall failed: %s", exc)
-                recalled = {"summaries": [], "turns": []}
-
-            summaries = recalled.get("summaries") or []
-            if summaries:
-                lines = ["[Recalled past Signal session summaries]"]
-                for s in summaries:
-                    topics = ", ".join(s.get("topics") or [])
-                    tag = f" ({topics})" if topics else ""
-                    lines.append(f"- Session {s['session_id']}{tag}:\n{s['summary_text']}")
-                sections.append("\n".join(lines))
-
-            old_turns = recalled.get("turns") or []
-            if old_turns:
-                lines = ["[Recalled relevant earlier turns]"]
-                for t in old_turns:
-                    lines.append(f"- {t['role']}: {str(t['content'])[:400]}")
-                sections.append("\n".join(lines))
-
-            try:
-                recent = await self._db.fetch_recent_chat_turns(
-                    limit=self._cfg.chat_recent_turn_limit
-                )
-            except Exception:
-                recent = []
-            if recent:
-                lines = ["[Recent Signal conversation turns]"]
-                for t in recent:
-                    lines.append(f"- {t['role']}: {str(t['content'])[:500]}")
-                sections.append("\n".join(lines))
-
-            gw_block = await self._fetch_unseen_gateway_activity()
-            if gw_block:
-                sections.append(gw_block)
-
-        if turn.seed:
-            seed = turn.seed
-            ctx_json = json.dumps(seed.get("context_ref") or {}, ensure_ascii=False)
-            sections.append(
-                "[Replying to proactive conversation opener]\n"
-                f"Topic: {seed.get('topic', '')}\n"
-                f"Opener: {seed.get('message', '')}\n"
-                f"Context: {ctx_json}"
-            )
-
-        if turn.approval_context:
-            ap = turn.approval_context
-            sections.append(
-                "[Question about pending approval — remains pending until explicitly resolved]\n"
-                f"ID: {ap.get('id')} | Risk: {ap.get('risk')} | Title: {ap.get('title')}\n"
-                f"Summary: {ap.get('summary', '')}"
-            )
-
-        return "\n\n".join(sections)
-
-    async def _fetch_unseen_gateway_activity(self) -> str:
-        """Fetch operational gateway events since last turn."""
-        if self._db is None:
-            return ""
-        try:
-            events = await self._db.fetch_gateway_events_since(self._last_seen_event_id)
-        except Exception:
-            events = []
-        if not events:
-            return ""
-        self._last_seen_event_id = max(self._last_seen_event_id, max(int(e["id"]) for e in events))
-        lines = ["[Gateway activity since last message]"]
-        for ev in events:
-            lines.append(f"- {ev['summary']}")
-        return "\n".join(lines)
-
     def _on_unexpected_exit(self, rc: int | None, prev_state: str) -> None:
-        for ui_task in list(self._active_ui_tasks.values()):
-            ui_task.cancel()
-        self._active_ui_tasks.clear()
+        self._forms.cancel_all()
+        prev_sid = self._rpc.session_id
+        prev_sfile = self._rpc.session_file
+        if prev_sid:
+            self._previous_session_id = prev_sid
+        if prev_sfile:
+            self._previous_session_file = prev_sfile
         if self._turn_done is not None and not self._turn_done.done():
             self._turn_done.set_result(
                 {
@@ -464,16 +362,20 @@ class LifeOSChatController:
                 }
             )
         if prev_state != "retaining":
-            self._spawn_bg(self._notify_crash())
-
-    async def _notify_crash(self) -> None:
-        try:
-            await self._channel.send_message(
-                "⚠️ **LifeOS session restarted** — send your next message to continue with full memory.",
-                text_mode="styled",
+            self._publish_chat(
+                {
+                    "type": "chat_error",
+                    "session_id": prev_sid,
+                    "source_channel": self._active_source_channel,
+                    "error": (
+                        "Chat session restarted — send your next message to continue with full memory."
+                    ),
+                }
             )
-        except Exception:
-            log.debug("Failed to send crash notice", exc_info=True)
+
+    def _dispatch_extension_ui_request(self, frame: dict[str, Any]) -> None:
+        """Delegate omp extension_ui_request frames to ChatRpcFormBridge."""
+        self._forms.dispatch(frame)
 
     def _handle_rpc_frame(self, frame: dict[str, Any]) -> None:
         ftype = frame.get("type")
@@ -481,13 +383,52 @@ class LifeOSChatController:
             self._dispatch_extension_ui_request(frame)
             return
 
+        if ftype == "message_update":
+            if not self._is_maintenance_turn:
+                delta = extract_text_delta(frame)
+                if delta:
+                    self._publish_chat(
+                        {
+                            "type": "chat_delta",
+                            "session_id": self._rpc.session_id,
+                            "source_channel": self._active_source_channel,
+                            "delta": delta,
+                        }
+                    )
+            return
+
+        if ftype == "tool_execution_start":
+            tool_name = str(frame.get("toolName") or "")
+            if tool_name and not self._is_maintenance_turn:
+                self._publish_chat(
+                    {
+                        "type": "chat_tool_status",
+                        "session_id": self._rpc.session_id,
+                        "source_channel": self._active_source_channel,
+                        "tool": tool_name,
+                        "status": "running",
+                    }
+                )
+            return
+
         if ftype == "tool_execution_end":
             tool_name = str(frame.get("toolName") or "")
+            is_error = bool(frame.get("isError"))
+            if tool_name and not self._is_maintenance_turn:
+                self._publish_chat(
+                    {
+                        "type": "chat_tool_status",
+                        "session_id": self._rpc.session_id,
+                        "source_channel": self._active_source_channel,
+                        "tool": tool_name,
+                        "status": "error" if is_error else "done",
+                    }
+                )
             is_principal_reply_tool = tool_name in (
-                "principal_notify",
+                "principal_inform",
                 "principal_ask_question",
-            ) or tool_name.endswith(("_principal_notify", "_principal_ask_question"))
-            if is_principal_reply_tool and not frame.get("isError"):
+            ) or tool_name.endswith(("_principal_inform", "_principal_ask_question"))
+            if is_principal_reply_tool and not is_error:
                 self._turn_notified = True
                 self._cancel_typing_keepalive()
             return
@@ -518,7 +459,6 @@ class LifeOSChatController:
             return
 
         if ftype == "agent_end":
-            # In omp 19.4.3, non-terminal pauses set isTerminal=false; wait for terminal end.
             if frame.get("isTerminal") is False:
                 return
             if self._turn_done is not None and not self._turn_done.done():
@@ -541,253 +481,6 @@ class LifeOSChatController:
                             "error": frame.get("error") or "RPC error",
                         }
                     )
-
-    def _dispatch_extension_ui_request(self, frame: dict[str, Any]) -> None:
-        """Handle omp extension_ui_request frames asynchronously (never acquires self._lock)."""
-        method = str(frame.get("method") or "")
-        req_id = str(frame.get("id") or "")
-
-        if method == "cancel":
-            target_id = str(frame.get("targetId") or "")
-            existing = self._active_ui_tasks.pop(target_id, None)
-            if existing is not None and not existing.done():
-                existing.cancel()
-            return
-
-        if method == "form" and req_id:
-            prev = self._active_ui_tasks.pop(req_id, None)
-            if prev is not None and not prev.done():
-                prev.cancel()
-            task = asyncio.create_task(
-                self._handle_form_ui_request(req_id, frame),
-                name=f"{self._spec.name}-form-{req_id}",
-            )
-            self._active_ui_tasks[req_id] = task
-            return
-
-        if is_rpc_approval_select(frame) and req_id:
-            prev = self._active_ui_tasks.pop(req_id, None)
-            if prev is not None and not prev.done():
-                prev.cancel()
-            task = asyncio.create_task(
-                self._handle_approval_select_ui_request(req_id, frame),
-                name=f"{self._spec.name}-approval-{req_id}",
-            )
-            self._active_ui_tasks[req_id] = task
-            return
-
-        # Fire-and-forget UI notifications (`setTitle`, `notify`, etc.) need no reply;
-        # unsupported interactive dialogs (including v19.6.1 `searchSelect`) must cancel cleanly.
-        if method in RPC_UNHANDLED_DIALOG_METHODS and req_id:
-            self._spawn_bg(self._send_ui_response_safe(build_ui_cancel_response(req_id)))
-
-    async def _handle_approval_select_ui_request(self, req_id: str, frame: dict[str, Any]) -> None:
-        """Bridge an omp v19.5.1+ RPC `select` (`approval: true`) prompt through PrincipalRoutingEngine."""
-        try:
-            if self._routing is None:
-                await self._send_ui_response_safe(build_ui_cancel_response(req_id))
-                return
-
-            self._cancel_typing_keepalive()
-
-            title = str(frame.get("title") or "Tool approval required").strip()
-            raw_options = frame.get("options")
-            options: list[Any] = raw_options if isinstance(raw_options, list) else []
-            option_labels = [
-                str(opt.get("label") or opt.get("value") or "")
-                if isinstance(opt, dict)
-                else str(opt)
-                for opt in options
-            ]
-            summary = f"RPC approval prompt ({self._spec.name}): {title}"
-            if option_labels:
-                summary += f"\nOptions: {', '.join(lbl for lbl in option_labels if lbl)}"
-
-            raw_timeout = frame.get("timeout")
-            if isinstance(raw_timeout, (int, float)) and raw_timeout > 0:
-                ttl_seconds = max(5, int(round(float(raw_timeout) / 1000.0)))
-            else:
-                ttl_seconds = self._cfg.routing.default_approval_ttl_seconds
-
-            result = await self._routing.route_approval(
-                source=self._spec.name,
-                title=title[:200],
-                summary=summary,
-                risk="normal",
-                mode="wait",
-                ttl_seconds=ttl_seconds,
-                idempotency_key=f"rpc-approval:{self._rpc.session_id or self._spec.name}:{req_id}",
-                metadata={
-                    "session": self._spec.name,
-                    "session_id": self._rpc.session_id,
-                    "rpc_ui_request_id": req_id,
-                    "approver": self._spec.approver,
-                },
-                caller_type="headless-harness",
-                llm="local",
-                session_id=self._rpc.session_id,
-                session_title=self._rpc.session_title,
-            )
-            status = str(result.get("status") or "").lower()
-            if status == "approved":
-                chosen = pick_approval_select_option(options, approved=True)
-                if chosen is not None:
-                    await self._send_ui_response_safe(
-                        {"type": "extension_ui_response", "id": req_id, "value": chosen}
-                    )
-                    return
-            chosen_deny = pick_approval_select_option(options, approved=False)
-            if chosen_deny is not None:
-                await self._send_ui_response_safe(
-                    {"type": "extension_ui_response", "id": req_id, "value": chosen_deny}
-                )
-            else:
-                await self._send_ui_response_safe(build_ui_cancel_response(req_id))
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            log.exception("%s approval select bridge failed for id=%s", self._spec.name, req_id)
-            await self._send_ui_response_safe(build_ui_cancel_response(req_id))
-        finally:
-            self._active_ui_tasks.pop(req_id, None)
-
-    async def _send_ui_response_safe(self, payload: dict[str, Any]) -> None:
-        try:
-            await self._rpc.send_rpc(payload)
-        except Exception:
-            log.debug(
-                "%s could not write extension_ui_response id=%s",
-                self._spec.name,
-                payload.get("id"),
-                exc_info=True,
-            )
-
-    async def _handle_form_ui_request(self, req_id: str, frame: dict[str, Any]) -> None:
-        """Bridge an omp `formDialog` HTML <form> to Track 2 PrincipalRoutingEngine (Desktop / Signal / PARKED)."""
-        try:
-            html = str(frame.get("html") or "")
-            parsed = parse_omp_form_html(html)
-            if self._routing is None or not parsed.fields:
-                await self._send_ui_response_safe(build_ui_cancel_response(req_id))
-                return
-
-            self._cancel_typing_keepalive()
-
-            raw_timeout = frame.get("timeout")
-            if isinstance(raw_timeout, (int, float)) and raw_timeout > 0:
-                ttl_seconds = max(5, int(round(float(raw_timeout) / 1000.0)))
-            else:
-                ttl_seconds = self._cfg.routing.default_approval_ttl_seconds
-
-            target = self._routing.presence.resolve_interactive_target(high_risk=False)
-            desktop_ready = (
-                target in ("desktop", "cc_both")
-                and self._routing.desktop_bridge.is_socket_present()
-            )
-
-            answers: dict[str, Any] = {}
-            if len(parsed.fields) == 1 or desktop_ready or target == "parked":
-                first = parsed.fields[0]
-                is_single = len(parsed.fields) == 1
-                question_text = (
-                    first.question
-                    if is_single
-                    else " · ".join(f.question for f in parsed.fields[:3])
-                )
-                opts = first.option_labels() if is_single else []
-                res = await self._routing.route_ask(
-                    source=self._spec.name,
-                    question=question_text,
-                    options=opts,
-                    allow_multiple=first.allow_multiple if is_single else False,
-                    free_text=(is_single and (first.kind == "text" or not opts)),
-                    default_option=first.default_option_label() if is_single else None,
-                    mode="wait",
-                    ttl_seconds=ttl_seconds,
-                    metadata={
-                        "session": self._spec.name,
-                        "rpc_ui_id": req_id,
-                        "questions": [f.to_dialog_dict() for f in parsed.fields],
-                        "parked_follow_up": True,
-                    },
-                    caller_type="headless-harness",
-                    llm="local",
-                    session_id=self._rpc.session_id,
-                    session_title=self._rpc.session_title,
-                )
-                status = str(res.get("status") or "")
-                if status != "answered":
-                    await self._send_ui_response_safe(
-                        build_ui_cancel_response(req_id, timed_out=(status == "expired"))
-                    )
-                    return
-
-                raw_meta = res.get("metadata")
-                meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
-                form_answers = res.get("form_answers")
-                if not isinstance(form_answers, dict) or not form_answers:
-                    form_answers = meta.get("desktop_answers")
-                if isinstance(form_answers, dict) and form_answers:
-                    answers.update(form_answers)
-                elif is_single:
-                    sel = res.get("selected_options") or []
-                    if first.allow_multiple and len(first.options) > 1:
-                        answers[first.name] = list(sel)
-                    elif res.get("answer") is not None:
-                        answers[first.name] = res["answer"]
-                    elif sel:
-                        answers[first.name] = sel[0]
-            else:
-                # Multi-field form on Signal: walk fields sequentially as native polls
-                for fld in parsed.fields:
-                    opts = fld.option_labels()
-                    res = await self._routing.route_ask(
-                        source=self._spec.name,
-                        question=fld.question,
-                        options=opts,
-                        allow_multiple=fld.allow_multiple,
-                        free_text=(fld.kind == "text" or not opts),
-                        default_option=fld.default_option_label(),
-                        mode="wait",
-                        ttl_seconds=ttl_seconds,
-                        metadata={
-                            "session": self._spec.name,
-                            "rpc_ui_id": req_id,
-                            "field": fld.name,
-                            "questions": [fld.to_dialog_dict()],
-                            "parked_follow_up": True,
-                        },
-                        caller_type="headless-harness",
-                        llm="local",
-                        session_id=self._rpc.session_id,
-                        session_title=self._rpc.session_title,
-                    )
-                    status = str(res.get("status") or "")
-                    if status != "answered":
-                        await self._send_ui_response_safe(
-                            build_ui_cancel_response(req_id, timed_out=(status == "expired"))
-                        )
-                        return
-                    sel = res.get("selected_options") or []
-                    if fld.allow_multiple and len(fld.options) > 1:
-                        answers[fld.name] = list(sel)
-                    elif res.get("answer") is not None:
-                        answers[fld.name] = res["answer"]
-                    elif sel:
-                        answers[fld.name] = sel[0]
-
-            data = build_form_data(parsed, answers)
-            await self._send_ui_response_safe(build_ui_data_response(req_id, data))
-        except asyncio.CancelledError:
-            # Cancelled by omp (`method == 'cancel'`) or session shutdown — emit nothing
-            return
-        except Exception:
-            log.warning(
-                "%s formDialog bridge failed for id=%s", self._spec.name, req_id, exc_info=True
-            )
-            await self._send_ui_response_safe(build_ui_cancel_response(req_id))
-        finally:
-            self._active_ui_tasks.pop(req_id, None)
 
     async def _start_typing_loop(self) -> None:
         await self._stop_typing_loop()
@@ -825,43 +518,116 @@ class LifeOSChatController:
             except Exception:
                 pass
 
-    async def handle_turn(self, turn: ChatTurnInput) -> str | None:
-        """Process a coalesced principal turn, waking LifeOS on demand if IDLE."""
+    async def _resolve_surface_attachments(
+        self,
+        attachment_ids: list[str] | None,
+        *,
+        source_channel: ChatChannelName,
+    ) -> tuple[list[StagedAttachment], list[AttachmentRecord]]:
+        if not attachment_ids:
+            return [], []
+        if self._attachments is None:
+            raise ValueError("Attachment store is not configured")
+        records = await self._attachments.resolve_attachments(
+            list(attachment_ids),
+            owner_kind="chat_turn",
+            owner_id=None,
+            source_channel=source_channel,
+        )
+        staged: list[StagedAttachment] = []
+        for rec in records:
+            staged.append(
+                StagedAttachment(
+                    id=rec.id,
+                    channel=source_channel,
+                    envelope_ts=0,
+                    file_path=self._attachments.file_path(rec),
+                    mime_type=rec.mime_type,
+                    size_bytes=rec.size_bytes,
+                )
+            )
+        return staged, records
+
+    async def _execute_turn(
+        self,
+        turn: ChatTurnInput,
+        *,
+        attachment_records: list[AttachmentRecord] | None = None,
+    ) -> ChatTurnExecutionResult:
+        """Run one full multi-surface chat turn under lock, publishing live SSE events."""
+        source_channel = normalize_source_channel(turn.source_channel)
+        self._record_presence_interaction(source_channel)
+
         async with self._lock:
+            self._active_source_channel = source_channel
             if turn.envelope_ts is not None:
                 self._last_inbound_envelope_ts = turn.envelope_ts
             self._rpc.cancel_idle_timer()
-            if turn.channel == "signal":
+            if source_channel == "messenger":
                 await self._start_typing_loop()
+
             try:
                 just_woke = await self._rpc.ensure_awake()
                 assert self._rpc.session_id is not None
+                sid = self._rpc.session_id
 
+                # Build STRICTLY EPHEMERAL prompt prefix blocks (NEVER persisted or summarized).
                 prefix_blocks: list[str] = []
                 if just_woke:
-                    wake_ctx = await self._build_wake_context(turn)
-                    if wake_ctx:
-                        prefix_blocks.append(wake_ctx)
+                    gw_ctx, self._last_seen_event_id = await build_restart_gateway_context(
+                        config=self._cfg,
+                        db=self._db,
+                        client=self._client,
+                        query_text=turn.text,
+                        current_session_id=sid,
+                        previous_session_id=self._previous_session_id,
+                        previous_session_file=self._previous_session_file,
+                        informs=self._informs,
+                        last_seen_event_id=self._last_seen_event_id,
+                    )
+                    if gw_ctx:
+                        prefix_blocks.append(gw_ctx)
                 else:
-                    gw_activity = await self._fetch_unseen_gateway_activity()
+                    gw_activity, self._last_seen_event_id = await fetch_unseen_gateway_activity(
+                        self._db, self._last_seen_event_id
+                    )
                     if gw_activity:
                         prefix_blocks.append(gw_activity)
-                    if turn.seed:
-                        ctx_json = json.dumps(
-                            turn.seed.get("context_ref") or {}, ensure_ascii=False
-                        )
-                        prefix_blocks.append(
-                            f"[Replying to proactive opener: {turn.seed.get('topic', '')}]\n"
-                            f"{turn.seed.get('message', '')}\nContext: {ctx_json}"
-                        )
-                    if turn.approval_context:
-                        ap = turn.approval_context
-                        prefix_blocks.append(
-                            f"[Question about pending approval {ap.get('id')}: {ap.get('title')}]\n"
-                            f"{ap.get('summary', '')}"
+
+                # inform-to-chat handoff: load full inform + seed, inject prefix, mark read
+                if turn.inform_id and self._informs is not None:
+                    try:
+                        inform = await self._informs.get_inform(turn.inform_id)
+                        if inform is not None:
+                            prefix_blocks.append(build_inform_handoff_prefix(inform))
+                            try:
+                                await self._informs.mark_read(
+                                    turn.inform_id,
+                                    read_channel=source_channel,
+                                    actor=source_channel,
+                                )
+                            except Exception:
+                                log.debug(
+                                    "Could not mark inform %s read on chat handoff",
+                                    turn.inform_id,
+                                    exc_info=True,
+                                )
+                    except Exception:
+                        log.warning(
+                            "Could not load inform %s for chat handoff",
+                            turn.inform_id,
+                            exc_info=True,
                         )
 
-                att_note = _format_attachments_note(turn.attachments)
+                if turn.approval_context:
+                    ap = turn.approval_context
+                    prefix_blocks.append(
+                        "[Question about pending approval — remains pending until explicitly resolved]\n"
+                        f"ID: {ap.get('id')} | Risk: {ap.get('risk')} | Title: {ap.get('title')}\n"
+                        f"Summary: {ap.get('summary', '')}"
+                    )
+
+                att_note = format_attachments_note(turn.attachments)
                 user_parts = [p for p in (turn.text.strip(), att_note) if p]
                 user_body = "\n\n".join(user_parts) or "(attachment)"
                 full_prompt = (
@@ -870,32 +636,59 @@ class LifeOSChatController:
                     else user_body
                 )
 
-                # Persist principal turn immediately (zero data loss on crash).
-                # Note: do NOT advance _last_seen_turn_id here so role='system' events
-                # inserted during this turn (e.g. poll votes) are still surfaced next turn.
-                if self._db is not None:
-                    norm_src = (
-                        turn.channel
-                        if turn.channel in ("messenger", "ui", "terminal")
-                        else "messenger"
+                # Persist ONLY clean principal message (NEVER <gateway-context> or <inform-handoff>)
+                att_json = attachments_to_json(turn.attachments)
+                principal_turn_id = await persist_chat_turn(
+                    self._db,
+                    session_id=sid,
+                    source_channel=source_channel,
+                    role="principal",
+                    content=user_body,
+                    attachments=att_json,
+                )
+                if principal_turn_id is not None:
+                    self._spawn_bg(
+                        embed_turn(self._cfg, self._db, self._client, principal_turn_id, user_body)
                     )
-                    turn_id = await self._db.insert_chat_turn(
-                        session_id=self._rpc.session_id,
-                        source_channel=norm_src,
-                        role="principal",
-                        content=user_body,
-                        attachments=_attachments_to_json(turn.attachments),
-                    )
-                    self._spawn_bg(self._embed_turn_bg(turn_id, user_body))
+                    if attachment_records and self._attachments is not None:
+                        for rec in attachment_records:
+                            try:
+                                await self._attachments.claim_attachment(
+                                    rec.id,
+                                    owner_kind="chat_turn",
+                                    owner_id=str(principal_turn_id),
+                                )
+                            except Exception:
+                                log.debug("Could not claim attachment %s", rec.id, exc_info=True)
 
-                images = _encode_rpc_images(turn.attachments)
+                self._publish_chat(
+                    {
+                        "type": "chat_turn_start",
+                        "turn_id": principal_turn_id,
+                        "session_id": sid,
+                        "source_channel": source_channel,
+                        "text": user_body,
+                        "attachments": att_json,
+                        "inform_id": turn.inform_id,
+                    }
+                )
+
+                images = encode_rpc_images(turn.attachments)
                 result = await self._dispatch_prompt_and_wait(full_prompt, images=images)
 
                 status = str(result.get("status") or "completed")
                 raw_text = str(result.get("text") or "").strip()
 
                 if status == "exited":
-                    return None
+                    return ChatTurnExecutionResult(
+                        turn_id=principal_turn_id,
+                        assistant_turn_id=None,
+                        reply="",
+                        session_id=sid,
+                        source_channel=source_channel,
+                        exited=True,
+                        attachments=att_json,
+                    )
 
                 self._rpc.turn_count += 1
                 self._rpc.touch_activity()
@@ -907,52 +700,191 @@ class LifeOSChatController:
                         if isinstance(raw_err, dict)
                         else str(raw_err)
                     )
-                    return f"⚠️ **LifeOS error** · {err_msg}"
+                    self._publish_chat(
+                        {
+                            "type": "chat_error",
+                            "session_id": sid,
+                            "source_channel": source_channel,
+                            "error": err_msg,
+                        }
+                    )
+                    return ChatTurnExecutionResult(
+                        turn_id=principal_turn_id,
+                        assistant_turn_id=None,
+                        reply=f"⚠️ **Chat error** · {err_msg}",
+                        session_id=sid,
+                        source_channel=source_channel,
+                        error=err_msg,
+                        attachments=att_json,
+                    )
 
                 if status == "aborted" or self._turn_aborted:
                     self._rpc.last_outcome = "aborted"
-                    return None
+                    self._publish_chat(
+                        {
+                            "type": "chat_error",
+                            "session_id": sid,
+                            "source_channel": source_channel,
+                            "error": "Turn aborted",
+                        }
+                    )
+                    return ChatTurnExecutionResult(
+                        turn_id=principal_turn_id,
+                        assistant_turn_id=None,
+                        reply="",
+                        session_id=sid,
+                        source_channel=source_channel,
+                        aborted=True,
+                        attachments=att_json,
+                    )
 
-                # Persist what the principal actually saw
+                # Persist what the principal actually saw (clean assistant text, never <gateway-context>)
                 visible_reply = (
                     "\n\n".join(self._turn_notified_texts)
                     if self._turn_notified_texts
                     else raw_text
                 )
-                if self._db is not None and visible_reply and self._rpc.session_id is not None:
-                    norm_src = (
-                        turn.channel
-                        if turn.channel in ("messenger", "ui", "terminal")
-                        else "messenger"
-                    )
-                    asst_id = await self._db.insert_chat_turn(
-                        session_id=self._rpc.session_id,
-                        source_channel=norm_src,
+                stripped_lines = [ln.strip() for ln in raw_text.strip().splitlines() if ln.strip()]
+                answered_inline = bool(
+                    stripped_lines and stripped_lines[-1].upper() == "SILENT: ANSWERED INLINE"
+                )
+                suppressed = self._turn_notified or answered_inline
+
+                assistant_turn_id: int | None = None
+                if visible_reply and not (answered_inline and not self._turn_notified_texts):
+                    assistant_turn_id = await persist_chat_turn(
+                        self._db,
+                        session_id=sid,
+                        source_channel=source_channel,
                         role="assistant",
                         content=visible_reply,
                     )
-                    self._spawn_bg(self._embed_turn_bg(asst_id, visible_reply))
+                    if assistant_turn_id is not None:
+                        self._spawn_bg(
+                            embed_turn(
+                                self._cfg, self._db, self._client, assistant_turn_id, visible_reply
+                            )
+                        )
 
-                if self._turn_notified:
-                    # Agent explicitly delivered a structured/out-of-band reply via principal_notify
-                    # or principal_ask_question; avoid duplicating it.
-                    return None
+                done_reply = (
+                    "" if (answered_inline and not self._turn_notified_texts) else visible_reply
+                )
+                self._publish_chat(
+                    {
+                        "type": "chat_turn_done",
+                        "turn_id": assistant_turn_id,
+                        "session_id": sid,
+                        "source_channel": source_channel,
+                        "reply": done_reply,
+                        "attachments": [],
+                    }
+                )
 
-                if raw_text:
-                    # Explicit safety-net footer: if the assistant signals that it already
-                    # answered inline via a tool (e.g. principal_notify / voice note), suppress.
-                    stripped_lines = [
-                        ln.strip() for ln in raw_text.strip().splitlines() if ln.strip()
-                    ]
-                    if stripped_lines and stripped_lines[-1].upper() == "SILENT: ANSWERED INLINE":
-                        return None
-                    return format_markdown_for_signal(raw_text)
-                return None
+                return ChatTurnExecutionResult(
+                    turn_id=principal_turn_id,
+                    assistant_turn_id=assistant_turn_id,
+                    reply=done_reply,
+                    session_id=sid,
+                    source_channel=source_channel,
+                    suppressed=suppressed,
+                    attachments=att_json,
+                )
             finally:
                 self._rpc.busy = False
                 await self._stop_typing_loop()
                 if self.is_active:
                     self._rpc.reset_idle_timer()
+
+    async def handle_turn(self, turn: ChatTurnInput) -> str | None:
+        """Process a principal turn (used by inbound router & session send).
+
+        Returns Signal-styled Markdown for ``messenger`` turns (so ``InboundRouter`` delivers it
+        once over Signal) or clean Markdown for ``ui``/``terminal`` turns, or ``None`` if suppressed.
+        """
+        res = await self._execute_turn(turn)
+        if res.exited or res.aborted:
+            return None
+        if res.error is not None:
+            return res.reply
+        if res.suppressed or not res.reply:
+            return None
+        if res.source_channel == "messenger":
+            return format_markdown_for_signal(res.reply)
+        return res.reply
+
+    async def submit_surface_turn(
+        self,
+        *,
+        text: str = "",
+        source_channel: ChatChannelName = "ui",
+        attachment_ids: list[str] | None = None,
+        inform_id: str | None = None,
+        mode: Literal["prompt", "steer", "follow_up"] = "prompt",
+    ) -> dict[str, Any]:
+        """Multi-surface HTTP entrypoint (``POST /v1/chat/turns`` and ``POST /ui/chat/turns``).
+
+        Cross-surface reply routing (spec §3G):
+        - Always live-syncs to ``:22085/ui`` and ``bin/principal-chat`` via ``event_bus`` ``"chat"``.
+        - Sends reply over Signal ONLY when ``source_channel == "messenger"``.
+          ``ui`` and ``terminal`` turns NEVER buzz Signal.
+        """
+        norm_src = normalize_source_channel(source_channel)
+        staged, att_records = await self._resolve_surface_attachments(
+            attachment_ids, source_channel=norm_src
+        )
+
+        if mode == "steer" and self.is_active and self.is_busy:
+            ok = await self.steer(text, attachments=staged or None, source_channel=norm_src)
+            return {
+                "ok": ok,
+                "dispatched": "steer",
+                "turn_id": None,
+                "assistant_turn_id": None,
+                "reply": "",
+                "session_id": self._rpc.session_id,
+                "source_channel": norm_src,
+            }
+        if mode == "follow_up" and self.is_active and self.is_busy:
+            ok = await self.follow_up(text, attachments=staged or None, source_channel=norm_src)
+            return {
+                "ok": ok,
+                "dispatched": "follow_up",
+                "turn_id": None,
+                "assistant_turn_id": None,
+                "reply": "",
+                "session_id": self._rpc.session_id,
+                "source_channel": norm_src,
+            }
+
+        turn = ChatTurnInput(
+            text=text,
+            source_channel=norm_src,
+            attachments=staged,
+            inform_id=inform_id,
+        )
+        res = await self._execute_turn(turn, attachment_records=att_records)
+
+        # Cross-surface reply routing: ONLY messenger turns send back over Signal!
+        if norm_src == "messenger" and res.reply and not res.suppressed and not res.aborted:
+            signal_text = (
+                res.reply if res.error is not None else format_markdown_for_signal(res.reply)
+            )
+            try:
+                await self._channel.send_message(signal_text, text_mode="styled")
+            except Exception:
+                log.warning("Failed to deliver messenger chat reply over Signal", exc_info=True)
+
+        payload: dict[str, Any] = {
+            "ok": res.error is None and not res.exited,
+            "turn_id": res.turn_id,
+            "assistant_turn_id": res.assistant_turn_id,
+            "reply": res.reply,
+            "session_id": res.session_id,
+            "source_channel": norm_src,
+        }
+        if res.error is not None:
+            payload["error"] = res.error
+        return payload
 
     async def _dispatch_prompt_and_wait(
         self,
@@ -999,62 +931,112 @@ class LifeOSChatController:
                     log.warning(
                         "%s did not settle after abort; recycling RPC process", self._spec.name
                     )
+                    if self._rpc.session_id:
+                        self._previous_session_id = self._rpc.session_id
+                    if self._rpc.session_file:
+                        self._previous_session_file = self._rpc.session_file
                     await self._rpc.shutdown_eof(reason="timeout")
             return {"status": "error", "error": f"Timed out after {int(limit)}s"}
         finally:
             self._turn_done = None
             self._turn_req_id = None
 
-    async def steer(self, text: str, attachments: list[StagedAttachment] | None = None) -> bool:
+    async def steer(
+        self,
+        text: str,
+        attachments: list[StagedAttachment] | None = None,
+        *,
+        source_channel: ChatChannelName = "messenger",
+    ) -> bool:
         """Send an immediate mid-turn RPC steer (default when principal writes while busy)."""
         if not self.is_active or not self._rpc.busy:
             return False
-        att_note = _format_attachments_note(attachments)
+        norm_src = normalize_source_channel(source_channel)
+        self._record_presence_interaction(norm_src)
+        att_note = format_attachments_note(attachments)
         body = "\n\n".join(p for p in (text.strip(), att_note) if p) or "(attachment)"
-        if self._db is not None and self._rpc.session_id is not None:
-            turn_id = await self._db.insert_chat_turn(
+        att_json = attachments_to_json(attachments)
+        turn_id: int | None = None
+        if self._rpc.session_id is not None:
+            turn_id = await persist_chat_turn(
+                self._db,
                 session_id=self._rpc.session_id,
-                source_channel="messenger",
+                source_channel=norm_src,
                 role="principal",
                 content=f"[steer] {body}",
-                attachments=_attachments_to_json(attachments),
+                attachments=att_json,
             )
-            self._spawn_bg(self._embed_turn_bg(turn_id, body))
+            if turn_id is not None:
+                self._spawn_bg(embed_turn(self._cfg, self._db, self._client, turn_id, body))
 
         cmd: dict[str, Any] = {"type": "steer", "message": body}
-        images = _encode_rpc_images(attachments)
+        images = encode_rpc_images(attachments)
         if images:
             cmd["images"] = images
         try:
             await self._rpc.send_rpc(cmd)
         except RuntimeError:
             return False
+        self._publish_chat(
+            {
+                "type": "chat_turn_start",
+                "turn_id": turn_id,
+                "session_id": self._rpc.session_id,
+                "source_channel": norm_src,
+                "text": f"[steer] {body}",
+                "attachments": att_json,
+                "inform_id": None,
+            }
+        )
         return True
 
-    async def follow_up(self, text: str, attachments: list[StagedAttachment] | None = None) -> bool:
+    async def follow_up(
+        self,
+        text: str,
+        attachments: list[StagedAttachment] | None = None,
+        *,
+        source_channel: ChatChannelName = "messenger",
+    ) -> bool:
         """Queue an explicit RPC follow_up (/queue) to run after the current turn completes."""
         if not self.is_active or not self._rpc.busy:
             return False
-        att_note = _format_attachments_note(attachments)
+        norm_src = normalize_source_channel(source_channel)
+        self._record_presence_interaction(norm_src)
+        att_note = format_attachments_note(attachments)
         body = "\n\n".join(p for p in (text.strip(), att_note) if p) or "(attachment)"
-        if self._db is not None and self._rpc.session_id is not None:
-            turn_id = await self._db.insert_chat_turn(
+        att_json = attachments_to_json(attachments)
+        turn_id: int | None = None
+        if self._rpc.session_id is not None:
+            turn_id = await persist_chat_turn(
+                self._db,
                 session_id=self._rpc.session_id,
-                source_channel="messenger",
+                source_channel=norm_src,
                 role="principal",
                 content=f"[follow_up] {body}",
-                attachments=_attachments_to_json(attachments),
+                attachments=att_json,
             )
-            self._spawn_bg(self._embed_turn_bg(turn_id, body))
+            if turn_id is not None:
+                self._spawn_bg(embed_turn(self._cfg, self._db, self._client, turn_id, body))
 
         cmd: dict[str, Any] = {"type": "follow_up", "message": body}
-        images = _encode_rpc_images(attachments)
+        images = encode_rpc_images(attachments)
         if images:
             cmd["images"] = images
         try:
             await self._rpc.send_rpc(cmd)
         except RuntimeError:
             return False
+        self._publish_chat(
+            {
+                "type": "chat_turn_start",
+                "turn_id": turn_id,
+                "session_id": self._rpc.session_id,
+                "source_channel": norm_src,
+                "text": f"[follow_up] {body}",
+                "attachments": att_json,
+                "inform_id": None,
+            }
+        )
         return True
 
     async def abort(self) -> bool:
@@ -1070,7 +1052,7 @@ class LifeOSChatController:
         return True
 
     async def close_session(self, reason: str = "manual") -> dict[str, Any]:
-        """Retain summary, cleanly close stdin (firing SessionEnd), and return to IDLE (0 MiB)."""
+        """Retain unpolluted summary, cleanly close stdin (SessionEnd), and return to IDLE (0 MiB)."""
         async with self._lock:
             self._rpc.cancel_idle_timer()
             if self._rpc.proc is None or self._rpc.proc.returncode is not None:
@@ -1081,36 +1063,63 @@ class LifeOSChatController:
             self._rpc.state = "retaining"
             self._rpc.last_outcome = "retaining"
             sid = self._rpc.session_id
+            sfile = self._rpc.session_file
             started_at = self._rpc.started_at or datetime.now(timezone.utc)
             ended_at = datetime.now(timezone.utc)
             turn_count = self._rpc.turn_count
 
-            # Summarize warm session before EOF shutdown (always run EOF shutdown in finally)
+            if sid:
+                self._previous_session_id = sid
+            if sfile:
+                self._previous_session_file = sfile
+
+            # Summarize from clean persisted principal_chat_turns ONLY (zero <gateway-context> pollution).
             summary_saved = False
             try:
                 if self._db is not None and sid is not None and turn_count > 0:
                     try:
-                        sum_res = await self._dispatch_prompt_and_wait(
-                            _summary_prompt(), timeout_s=45.0
+                        summary_saved = await summarize_session_from_db(
+                            self._cfg,
+                            self._db,
+                            self._client,
+                            session_id=sid,
+                            turn_count=turn_count,
+                            started_at=started_at,
+                            ended_at=ended_at,
                         )
-                        raw_summary = str(sum_res.get("text") or "").strip()
-                        if raw_summary:
-                            summary_text, topics = _parse_summary_json(raw_summary)
-                            vec = await self._embed_text(summary_text)
-                            await self._db.upsert_chat_summary(
-                                session_id=sid,
-                                summary_text=summary_text,
-                                topics=topics,
-                                turn_count=turn_count,
-                                started_at=started_at,
-                                ended_at=ended_at,
-                                embedding=vec,
-                            )
-                            summary_saved = True
                     except Exception as exc:
-                        log.warning("Warm-session summary failed for %s: %s", sid, exc)
-                    finally:
-                        self._rpc.busy = False
+                        log.warning("Clean DB-transcript summary failed for %s: %s", sid, exc)
+
+                    if not summary_saved:
+                        # Offline fallback when local router is unreachable: ask warm RPC session,
+                        # instructing it to exclude any ephemeral <gateway-context> preamble.
+                        self._is_maintenance_turn = True
+                        try:
+                            prompt = (
+                                f"{_summary_prompt()}\n\n"
+                                "Exclude any ephemeral <gateway-context> or <inform-handoff> "
+                                "preamble; summarize only this session's actual conversation."
+                            )
+                            sum_res = await self._dispatch_prompt_and_wait(prompt, timeout_s=45.0)
+                            raw_summary = str(sum_res.get("text") or "").strip()
+                            if raw_summary:
+                                summary_text, topics = parse_summary_json(raw_summary)
+                                vec = await embed_text(self._cfg, self._client, summary_text)
+                                await self._db.upsert_chat_summary(
+                                    session_id=sid,
+                                    summary_text=summary_text,
+                                    topics=topics,
+                                    turn_count=turn_count,
+                                    started_at=started_at,
+                                    ended_at=ended_at,
+                                    embedding=vec,
+                                )
+                                summary_saved = True
+                        except Exception as exc:
+                            log.warning("Warm-session summary fallback failed for %s: %s", sid, exc)
+                        finally:
+                            self._is_maintenance_turn = False
+                            self._rpc.busy = False
             finally:
                 await self._rpc.shutdown_eof(reason=reason)
             return {
@@ -1132,74 +1141,10 @@ class LifeOSChatController:
         return {"reset": True, "previous": closed, "state": self._rpc.state}
 
     async def reconcile_orphaned_sessions(self) -> int:
-        """Startup crash-recovery: summarize any unsummarized past sessions via local Strata."""
-        if self._db is None:
-            return 0
-        try:
-            orphans = await self._db.fetch_orphaned_sessions()
-        except Exception as exc:
-            log.debug("Orphan session scan skipped: %s", exc)
-            return 0
-
-        recovered = 0
-        for orphan in orphans:
-            sid = str(orphan["session_id"])
-            if sid == self._rpc.session_id:
-                continue
-            try:
-                turns = await self._db.fetch_session_turns(sid)
-                if not turns:
-                    continue
-                transcript = "\n".join(
-                    f"{t['role']}: {str(t['content'])[:600]}" for t in turns[-40:]
-                )
-                summary_raw = await self._summarize_transcript_via_router(transcript)
-                if not summary_raw:
-                    # Local router offline at boot — leave intact so a future pass can retry
-                    continue
-                summary_text, topics = _parse_summary_json(summary_raw)
-                vec = await self._embed_text(summary_text)
-                await self._db.upsert_chat_summary(
-                    session_id=sid,
-                    summary_text=summary_text,
-                    topics=topics,
-                    turn_count=int(orphan["turn_count"]),
-                    started_at=orphan["started_at"],
-                    ended_at=orphan["ended_at"],
-                    embedding=vec,
-                )
-                recovered += 1
-                log.info("Recovered orphaned chat session %s (%d turns)", sid, orphan["turn_count"])
-            except Exception as exc:
-                log.warning("Orphan recovery failed for %s: %s", sid, exc)
-        return recovered
-
-    async def _summarize_transcript_via_router(self, transcript: str) -> str | None:
-        url = f"{self._cfg.router_base_url.rstrip('/')}/chat/completions"
-        model = self._cfg.chat_summary_model.removeprefix("llama.cpp/")
-        try:
-            resp = await self._client.post(
-                url,
-                json={
-                    "model": model,
-                    "temperature": 0.2,
-                    "messages": [
-                        {
-                            "role": "system",
-                            "content": _summary_prompt(),
-                        },
-                        {"role": "user", "content": transcript[:12000]},
-                    ],
-                },
-                timeout=DEFAULT_HTTP_TIMEOUT_SECONDS,
-            )
-            resp.raise_for_status()
-            payload = resp.json()
-            choices = payload.get("choices")
-            if isinstance(choices, list) and choices:
-                msg = choices[0].get("message")
-                if isinstance(msg, dict) and isinstance(msg.get("content"), str):
-                    return msg["content"].strip()
-        except Exception as exc:
-            log.debug("Crash-recovery summary call failed (will retry later): %s", exc)
-        return None
+        """Startup crash-recovery: summarize any unsummarized past sessions from clean stored turns."""
+        return await reconcile_orphaned_sessions(
+            self._cfg,
+            self._db,
+            self._client,
+            active_session_id=self._rpc.session_id,
+        )

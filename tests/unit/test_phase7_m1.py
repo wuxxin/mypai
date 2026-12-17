@@ -18,7 +18,7 @@ import mypai.rpc.process as rpc_process_mod
 from mypai.cli.omp_call import OmpCallOptions, _resolve_workflow_prompt, parse_args
 from mypai.gateway.api import _resolve_session_meta
 from mypai.gateway.channels.base import OutboundResult
-from mypai.gateway.chat import LifeOSChatController
+from mypai.gateway.chat import PrincipalChatController
 from mypai.gateway.config import (
     GatewayConfig,
     NamedSessionConfig,
@@ -260,7 +260,7 @@ async def test_chat_dispatch_extension_ui_approval_select_approved_and_denied(
     monkeypatch.setenv("MYPAI_PROMPTS_DIR", str(prompts_dir))
 
     spec = NamedSessionConfig(name="principal-chat", kind="chat")
-    ctl = LifeOSChatController(
+    ctl = PrincipalChatController(
         GatewayConfig(),
         db=None,
         channel=cast(Any, _DummyChannel()),
@@ -329,7 +329,7 @@ async def test_chat_dispatch_extension_ui_search_select_cancels_cleanly(
     monkeypatch.setenv("MYPAI_PROMPTS_DIR", str(prompts_dir))
 
     spec = NamedSessionConfig(name="principal-chat", kind="chat")
-    ctl = LifeOSChatController(
+    ctl = PrincipalChatController(
         GatewayConfig(),
         db=None,
         channel=cast(Any, _DummyChannel()),

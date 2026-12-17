@@ -1,4 +1,4 @@
-"""Offline unit & Postgres integration tests for Phase 4 LifeOSChatController, RRF recall, and MCPs."""
+"""Offline unit & Postgres integration tests for PrincipalChatController, RRF recall, and M4 routes."""
 
 from __future__ import annotations
 
@@ -18,13 +18,18 @@ import pytest_asyncio
 
 from mypai.gateway.api import create_http_app
 from mypai.gateway.approvals import ApprovalService
+from mypai.gateway.attachments import AttachmentStore
 from mypai.gateway.backends import ChatTurnInput
 from mypai.gateway.channels.base import InboundAttachment, InboundEvent, OutboundResult
-from mypai.gateway.chat import LifeOSChatController, _parse_summary_json
+from mypai.gateway.chat import PrincipalChatController, _parse_summary_json
+from mypai.gateway.chat_memory import build_inform_handoff_prefix
 from mypai.gateway.config import GatewayConfig, NamedSessionConfig
 from mypai.gateway.db import GatewayDatabase
+from mypai.gateway.events import UiEventBus
 from mypai.gateway.inbound import InboundRouter
 from mypai.gateway.media import MediaPipeline, StagedAttachment
+from mypai.gateway.presence import PrincipalPresenceState
+from mypai.gateway.ui_auth import UiAuthManager
 from mypai.mcp.peers import (
     ManagedPeerManager,
     OmpMeshClient,
@@ -49,7 +54,7 @@ def record(obj):
     with open(log_path, "a", encoding="utf-8") as f:
         f.write(json.dumps(obj) + "\\n")
 
-print(json.dumps({"type": "ready", "protocolVersion": 1}), flush=True)
+print(json.dumps({"type": "ready", "protocolVersion": 1, "sessionFile": "/tmp/mock-session.jsonl"}), flush=True)
 
 for raw in sys.stdin:
     line = raw.strip()
@@ -110,14 +115,45 @@ for raw in sys.stdin:
 
         if "USE_NOTIFY" in msg:
             print(json.dumps({
+                "type": "tool_execution_start",
+                "toolCallId": "tc-1",
+                "toolName": "mcp__principal_mcp_principal_inform",
+            }), flush=True)
+            print(json.dumps({
                 "type": "tool_execution_end",
                 "toolCallId": "tc-1",
-                "toolName": "mcp__principal_mcp_principal_notify",
+                "toolName": "mcp__principal_mcp_principal_inform",
                 "isError": False,
             }), flush=True)
             print(json.dumps({
                 "type": "message_end",
                 "message": {"role": "assistant", "content": [{"type": "text", "text": "Internal DA monologue"}]},
+            }), flush=True)
+        elif mode == "stream":
+            print(json.dumps({
+                "type": "tool_execution_start",
+                "toolCallId": "tc-s1",
+                "toolName": "read",
+            }), flush=True)
+            print(json.dumps({
+                "type": "tool_execution_end",
+                "toolCallId": "tc-s1",
+                "toolName": "read",
+                "isError": False,
+            }), flush=True)
+            print(json.dumps({
+                "type": "message_update",
+                "messageId": "m-1",
+                "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": "Hello "},
+            }), flush=True)
+            print(json.dumps({
+                "type": "message_update",
+                "messageId": "m-1",
+                "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": "world!"},
+            }), flush=True)
+            print(json.dumps({
+                "type": "message_end",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "Hello world!"}]},
             }), flush=True)
         else:
             print(json.dumps({
@@ -364,7 +400,7 @@ async def test_chat_controller_lifecycle_notify_first_fallback_and_images(tmp_pa
         unload_on_idle=60.0,
     )
     ch = _FakeChannel()
-    ctrl = LifeOSChatController(
+    ctrl = PrincipalChatController(
         cfg,
         None,
         ch,
@@ -375,15 +411,15 @@ async def test_chat_controller_lifecycle_notify_first_fallback_and_images(tmp_pa
     assert ctrl.state == "idle"
     assert ctrl.status()["name"] == "principal-chat"
 
-    # Turn 1: agent calls principal_notify -> handle_turn returns None (no duplicate)
+    # Turn 1: agent calls principal_inform -> handle_turn returns None (no duplicate)
     reply1 = await ctrl.handle_turn(
         ChatTurnInput(
-            channel="signal",
+            source_channel="messenger",
             text="Please check status USE_NOTIFY",
             attachments=[
                 StagedAttachment(
                     id=None,
-                    channel="signal",
+                    channel="messenger",
                     envelope_ts=1001,
                     file_path=img_file,
                     mime_type="image/png",
@@ -399,9 +435,9 @@ async def test_chat_controller_lifecycle_notify_first_fallback_and_images(tmp_pa
     assert ctrl.last_inbound_envelope_ts == 1001
     assert True in ch.typing_events and ch.typing_events[-1] is False
 
-    # Turn 2: agent forgets principal_notify -> fallback returns Signal-styled Markdown
+    # Turn 2: agent returns normal text -> handle_turn returns Signal-styled Markdown
     reply2 = await ctrl.handle_turn(
-        ChatTurnInput(channel="signal", text="Quick question", envelope_ts=1002)
+        ChatTurnInput(source_channel="messenger", text="Quick question", envelope_ts=1002)
     )
     assert reply2 is not None
     assert "**Fallback Reply**" in reply2
@@ -436,7 +472,7 @@ async def test_chat_controller_steer_follow_up_abort_idle_and_crash(tmp_path: Pa
         unload_on_idle=60.0,
     )
     ch = _FakeChannel()
-    ctrl = LifeOSChatController(
+    ctrl = PrincipalChatController(
         cfg,
         None,
         ch,
@@ -445,7 +481,9 @@ async def test_chat_controller_steer_follow_up_abort_idle_and_crash(tmp_path: Pa
     )
 
     turn_task = asyncio.create_task(
-        ctrl.handle_turn(ChatTurnInput(channel="signal", text="Long task", envelope_ts=2001))
+        ctrl.handle_turn(
+            ChatTurnInput(source_channel="messenger", text="Long task", envelope_ts=2001)
+        )
     )
     for _ in range(50):
         if ctrl.is_busy:
@@ -477,35 +515,49 @@ async def test_chat_controller_steer_follow_up_abort_idle_and_crash(tmp_path: Pa
         cwd=tmp_path,
         unload_on_idle=0.15,
     )
-    ctrl_idle = LifeOSChatController(
+    ctrl_idle = PrincipalChatController(
         cfg_idle,
         None,
         ch,
         session_config=spec_idle,
         lifeos_cmd_override=[sys.executable, str(mock_script), str(rpc_log2), "normal"],
     )
-    await ctrl_idle.handle_turn(ChatTurnInput(channel="signal", text="hi USE_NOTIFY"))
+    await ctrl_idle.handle_turn(ChatTurnInput(source_channel="messenger", text="hi USE_NOTIFY"))
     assert ctrl_idle.state == "active"
     await asyncio.sleep(0.35)
     assert ctrl_idle.state == "idle"
     assert ctrl_idle.status()["lifecycle"] == "idle"
     await ctrl_idle.stop()
 
-    # Unexpected crash resets to idle and notifies Signal
+    # Unexpected crash resets to idle and publishes chat_error on event_bus WITHOUT buzzing Signal
     rpc_log3 = tmp_path / "rpc_crash.jsonl"
     ch_crash = _FakeChannel()
-    ctrl_crash = LifeOSChatController(
+    crash_bus = UiEventBus()
+    ctrl_crash = PrincipalChatController(
         cfg,
         None,
         ch_crash,
         session_config=spec,
+        event_bus=crash_bus,
         lifeos_cmd_override=[sys.executable, str(mock_script), str(rpc_log3), "crash"],
     )
-    await ctrl_crash.handle_turn(ChatTurnInput(channel="signal", text="trigger crash"))
-    await asyncio.sleep(0.1)
+    async with crash_bus.subscribe() as crash_q:
+        await ctrl_crash.handle_turn(
+            ChatTurnInput(source_channel="messenger", text="trigger crash")
+        )
+        await asyncio.sleep(0.1)
+        crash_events = []
+        while not crash_q.empty():
+            crash_events.append(crash_q.get_nowait())
     assert ctrl_crash.state == "idle"
     assert ctrl_crash.status()["lifecycle"] == "crashed"
-    assert any("restarted" in msg for msg, _ in ch_crash.sent)
+    assert ch_crash.sent == []
+    assert any(
+        ev.topic == "chat"
+        and ev.data.get("type") == "chat_error"
+        and "restarted" in str(ev.data.get("error", ""))
+        for ev in crash_events
+    )
     await ctrl_crash.stop()
 
 
@@ -612,7 +664,7 @@ async def test_postgres_hybrid_rrf_recall_ledger_and_orphan_recovery(
     mock_client = httpx.AsyncClient(transport=httpx.MockTransport(router_handler))
     cfg = GatewayConfig()
     spec = NamedSessionConfig(name="principal-chat", kind="chat", cwd=tmp_path)
-    ctrl = LifeOSChatController(
+    ctrl = PrincipalChatController(
         cfg, live_db, _FakeChannel(), session_config=spec, http_client=mock_client
     )
     try:
@@ -652,7 +704,7 @@ async def test_api_reactions_status_zero_llm_and_peers_visibility(tmp_path: Path
     )
     ch = _FakeChannel()
     spec = NamedSessionConfig(name="principal-chat", kind="chat", cwd=tmp_path)
-    ctrl = LifeOSChatController(cfg, None, ch, session_config=spec)
+    ctrl = PrincipalChatController(cfg, None, ch, session_config=spec)
     ctrl._last_inbound_envelope_ts = 8888
 
     # Verify strict source attribution + typing keepalive cancellation on own outbound reply
@@ -824,7 +876,7 @@ async def test_rpc_large_frame_prompt_error_dict_timeout_and_typing_http(tmp_pat
     ch = _FakeChannel()
 
     # 1. >128 KiB NDJSON stdout frame does not crash StreamReader (P0 regression)
-    ctrl_big = LifeOSChatController(
+    ctrl_big = PrincipalChatController(
         cfg,
         None,
         ch,
@@ -837,14 +889,16 @@ async def test_rpc_large_frame_prompt_error_dict_timeout_and_typing_http(tmp_pat
         ],
     )
     try:
-        big_reply = await ctrl_big.handle_turn(ChatTurnInput(channel="signal", text="big"))
+        big_reply = await ctrl_big.handle_turn(
+            ChatTurnInput(source_channel="messenger", text="big")
+        )
         assert big_reply is not None and len(big_reply) >= 128 * 1024
         assert ctrl_big.is_active is True
     finally:
         await ctrl_big.stop()
 
     # 2. PromptError dict extracts .message cleanly (P1 regression)
-    ctrl_err = LifeOSChatController(
+    ctrl_err = PrincipalChatController(
         cfg,
         None,
         ch,
@@ -857,13 +911,15 @@ async def test_rpc_large_frame_prompt_error_dict_timeout_and_typing_http(tmp_pat
         ],
     )
     try:
-        err_reply = await ctrl_err.handle_turn(ChatTurnInput(channel="signal", text="boom"))
-        assert err_reply == "⚠️ **LifeOS error** · Upstream rate limit"
+        err_reply = await ctrl_err.handle_turn(
+            ChatTurnInput(source_channel="messenger", text="boom")
+        )
+        assert err_reply == "⚠️ **Chat error** · Upstream rate limit"
     finally:
         await ctrl_err.stop()
 
-    # 3. Turn timeout delivers error to Signal instead of silently returning None (P1 regression)
-    ctrl_to = LifeOSChatController(
+    # 3. Turn timeout delivers error instead of silently returning None (P1 regression)
+    ctrl_to = PrincipalChatController(
         cfg,
         None,
         ch,
@@ -876,7 +932,7 @@ async def test_rpc_large_frame_prompt_error_dict_timeout_and_typing_http(tmp_pat
         ],
     )
     try:
-        to_reply = await ctrl_to.handle_turn(ChatTurnInput(channel="signal", text="slow"))
+        to_reply = await ctrl_to.handle_turn(ChatTurnInput(source_channel="messenger", text="slow"))
         assert to_reply is not None and "Timed out" in to_reply
     finally:
         await ctrl_to.stop()
@@ -905,7 +961,7 @@ async def test_rpc_large_frame_prompt_error_dict_timeout_and_typing_http(tmp_pat
 
     # 5. Delayed typing indicator: fast turns (<delay) emit no typing PUT/DELETE; slow turns emit True->False
     ch_fast = _FakeChannel()
-    ctrl_delay = LifeOSChatController(
+    ctrl_delay = PrincipalChatController(
         GatewayConfig(chat_typing_delay_seconds=0.08, chat_typing_interval_seconds=1.0),
         None,
         ch_fast,
@@ -920,3 +976,632 @@ async def test_rpc_large_frame_prompt_error_dict_timeout_and_typing_http(tmp_pat
     await asyncio.sleep(0.12)
     await ctrl_delay._stop_typing_loop()
     assert ch_fast.typing_events == [True, False]
+
+
+class _InMemoryChatDb:
+    """Offline fake GatewayDatabase implementing chat turns, summaries, events, and UI sessions."""
+
+    def __init__(self) -> None:
+        self.turns: list[dict[str, Any]] = []
+        self.summaries: list[dict[str, Any]] = []
+        self.events: list[dict[str, Any]] = []
+        self.embedded_turns: dict[int, list[float]] = {}
+        self.ui_sessions: dict[str, dict[str, Any]] = {}
+        self._turn_seq = 0
+        self._ev_seq = 0
+
+    async def ping(self) -> bool:
+        return True
+
+    async def latest_gateway_event_id(self) -> int:
+        return self._ev_seq
+
+    async def prune_expired_gateway_events(self) -> int:
+        return 0
+
+    async def insert_chat_turn(
+        self,
+        *,
+        session_id: str,
+        source_channel: str,
+        role: str,
+        content: str,
+        attachments: list[dict[str, Any]] | None = None,
+        embedding: list[float] | None = None,
+    ) -> int:
+        self._turn_seq += 1
+        row = {
+            "id": self._turn_seq,
+            "session_id": session_id,
+            "source_channel": source_channel,
+            "role": role,
+            "content": content,
+            "attachments": list(attachments or []),
+            "created_at": datetime.now(timezone.utc),
+        }
+        self.turns.append(row)
+        if embedding is not None:
+            self.embedded_turns[self._turn_seq] = embedding
+        return self._turn_seq
+
+    async def update_chat_turn_embedding(self, turn_id: int, embedding: list[float]) -> None:
+        self.embedded_turns[turn_id] = embedding
+
+    async def list_chat_turns(
+        self,
+        *,
+        limit: int = 50,
+        before_id: int | None = None,
+        session_id: str | None = None,
+        query: str | None = None,
+    ) -> list[dict[str, Any]]:
+        rows = [t for t in self.turns if t["role"] != "system"]
+        if before_id is not None:
+            rows = [t for t in rows if int(t["id"]) < before_id]
+        if session_id:
+            rows = [t for t in rows if t["session_id"] == session_id]
+        if query and query.strip():
+            q = query.strip().lower()
+            rows = [t for t in rows if q in str(t["content"]).lower()]
+        rows = sorted(rows, key=lambda r: int(r["id"]))
+        return rows[-limit:]
+
+    async def fetch_recent_chat_turns(self, *, limit: int = 6) -> list[dict[str, Any]]:
+        return await self.list_chat_turns(limit=limit)
+
+    async def fetch_session_turns(self, session_id: str) -> list[dict[str, Any]]:
+        return [t for t in self.turns if t["session_id"] == session_id]
+
+    async def hybrid_rrf_recall(
+        self,
+        query_text: str,
+        query_embedding: list[float] | None,
+        *,
+        summary_limit: int = 3,
+        turn_limit: int = 5,
+        exclude_session_id: str | None = None,
+        rrf_k: int = 60,
+    ) -> dict[str, list[dict[str, Any]]]:
+        turns = [
+            t for t in self.turns if t["session_id"] != exclude_session_id and t["role"] != "system"
+        ]
+        return {
+            "summaries": list(self.summaries[-summary_limit:]),
+            "turns": list(turns[-turn_limit:]),
+        }
+
+    async def upsert_chat_summary(
+        self,
+        *,
+        session_id: str,
+        summary_text: str,
+        topics: list[str],
+        turn_count: int,
+        started_at: Any,
+        ended_at: Any,
+        embedding: list[float] | None = None,
+    ) -> None:
+        self.summaries.append(
+            {
+                "session_id": session_id,
+                "summary_text": summary_text,
+                "topics": list(topics),
+                "turn_count": turn_count,
+                "started_at": started_at,
+                "ended_at": ended_at,
+                "embedding": embedding,
+            }
+        )
+
+    async def fetch_gateway_events_since(
+        self, after_id: int, *, limit: int = 30
+    ) -> list[dict[str, Any]]:
+        return [e for e in self.events if int(e["id"]) > after_id][:limit]
+
+    async def fetch_gateway_events_window(
+        self, *, hours: int, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        return list(self.events[-limit:])
+
+    async def create_ui_session(
+        self,
+        *,
+        session_hash: str,
+        csrf_token: str,
+        pw_fingerprint: str,
+        auth_method: str,
+        expires_at: Any,
+    ) -> None:
+        self.ui_sessions[session_hash] = {
+            "session_hash": session_hash,
+            "csrf_token": csrf_token,
+            "pw_fingerprint": pw_fingerprint,
+            "auth_method": auth_method,
+            "expires_at": expires_at,
+        }
+
+    async def get_ui_session(self, session_hash: str) -> dict[str, Any] | None:
+        return self.ui_sessions.get(session_hash)
+
+
+class _FakeInformsForChat:
+    def __init__(self, items: list[dict[str, Any]] | None = None) -> None:
+        self.items: dict[str, dict[str, Any]] = {str(i["id"]): dict(i) for i in (items or [])}
+        self.marked_read: list[tuple[str, str]] = []
+
+    async def list_informs(self, **kwargs: Any) -> list[dict[str, Any]]:
+        return list(reversed(list(self.items.values())))
+
+    async def get_inform(self, inform_id: str) -> dict[str, Any] | None:
+        return self.items.get(inform_id)
+
+    async def mark_read(
+        self, inform_id: str, *, read_channel: str = "ui", actor: str | None = None
+    ) -> dict[str, Any] | None:
+        self.marked_read.append((inform_id, read_channel))
+        item = self.items.get(inform_id)
+        if item is not None:
+            item["read_at"] = datetime.now(timezone.utc).isoformat()
+            item["read_channel"] = read_channel
+        return item
+
+
+@pytest.mark.asyncio
+async def test_ephemeral_gateway_context_never_persisted_embedded_or_summarized(
+    tmp_path: Path,
+) -> None:
+    """Spec §3G invariant: <gateway-context> is strictly ephemeral across idle restarts."""
+    mock_script = tmp_path / "mock_omp.py"
+    mock_script.write_text(MOCK_OMP_RPC_SCRIPT, encoding="utf-8")
+    rpc_log = tmp_path / "rpc_ctx.jsonl"
+
+    db = _InMemoryChatDb()
+    db.summaries.append(
+        {
+            "session_id": "prev-seed-sess",
+            "summary_text": "- Agreed on Phase 8 M4 chat architecture",
+            "topics": ["phase8", "chat"],
+        }
+    )
+    db._ev_seq = 1
+    db.events.append(
+        {
+            "id": 1,
+            "event_kind": "router",
+            "source": "router",
+            "channel": "messenger",
+            "summary": "Principal approved AP-cafe (Restart gateway)",
+            "payload": {},
+            "created_at": datetime.now(timezone.utc),
+        }
+    )
+
+    informs = _FakeInformsForChat(
+        [
+            {
+                "id": "IN-01960000-0000-7000-8000-00000000aaaa",
+                "source": "daily-digest",
+                "tier": "info",
+                "title": "Morning Digest",
+                "body": "3 PRs merged overnight.",
+                "delivery_status": "delivered",
+                "read_at": None,
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            }
+        ]
+    )
+
+    embedded_inputs: list[str] = []
+    summary_user_inputs: list[str] = []
+
+    def router_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        if req.url.path.endswith("/embeddings"):
+            embedded_inputs.append(str(body.get("input") or ""))
+            return httpx.Response(200, json={"data": [{"embedding": [0.1, 0.2, 0.3]}]})
+        if req.url.path.endswith("/chat/completions"):
+            msgs = body.get("messages") or []
+            user_msg = next((m["content"] for m in msgs if m.get("role") == "user"), "")
+            summary_user_inputs.append(str(user_msg))
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": json.dumps(
+                                    {"summary": "- Clean summary", "topics": ["clean"]}
+                                )
+                            }
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(router_handler))
+    cfg = GatewayConfig()
+    spec = NamedSessionConfig(name="principal-chat", kind="chat", cwd=tmp_path, unload_on_idle=60.0)
+    ctrl = PrincipalChatController(
+        cfg,
+        cast(Any, db),
+        _FakeChannel(),
+        session_config=spec,
+        http_client=http_client,
+        informs=cast(Any, informs),
+        lifeos_cmd_override=[sys.executable, str(mock_script), str(rpc_log), "stream"],
+    )
+    try:
+        # Session 1 turn -> close_session (idle unload) -> captures previous_session_id & file
+        res1 = await ctrl.submit_surface_turn(text="First turn before idle", source_channel="ui")
+        first_sid = res1["session_id"]
+        assert first_sid is not None
+        closed = await ctrl.close_session(reason="idle")
+        assert closed["closed"] is True
+        assert closed["summary_saved"] is True
+        assert ctrl.previous_session_id == first_sid
+        assert ctrl.previous_session_file == "/tmp/mock-session.jsonl"
+
+        # Session 2 turn (idle restart) -> receives <gateway-context> with all 4 sections
+        res2 = await ctrl.submit_surface_turn(
+            text="Continue after restart", source_channel="terminal"
+        )
+        assert res2["ok"] is True
+        await asyncio.sleep(0.05)
+
+        recorded = [json.loads(ln) for ln in rpc_log.read_text(encoding="utf-8").splitlines()]
+        prompts = [r["message"] for r in recorded if r.get("type") == "prompt"]
+        assert len(prompts) == 2
+        restart_prompt = prompts[1]
+        assert "<gateway-context>" in restart_prompt
+        assert "</gateway-context>" in restart_prompt
+        assert "[Recalled past chat session summaries]" in restart_prompt
+        assert "Signal session" not in restart_prompt
+        assert "[Gateway informs & events (last 24h)]" in restart_prompt
+        assert "Morning Digest" in restart_prompt
+        assert "Principal approved AP-cafe" in restart_prompt
+        assert "[Last turn pair]" in restart_prompt
+        assert "First turn before idle" in restart_prompt
+        assert "Hello world!" in restart_prompt
+        assert f"previous_session_id: {first_sid}" in restart_prompt
+        assert "previous_session_file: /tmp/mock-session.jsonl" in restart_prompt
+
+        # Close session 2 to trigger summary of session 2 as well
+        await ctrl.close_session(reason="idle")
+
+        # STRICT INVARIANT: <gateway-context> NEVER in DB turns, embeddings, or summary inputs!
+        assert len(db.turns) == 4
+        for t in db.turns:
+            assert "<gateway-context>" not in t["content"]
+            assert "previous_session_id" not in t["content"]
+        assert embedded_inputs
+        for emb_in in embedded_inputs:
+            assert "<gateway-context>" not in emb_in
+            assert "previous_session_id" not in emb_in
+        assert len(summary_user_inputs) == 2
+        for sum_in in summary_user_inputs:
+            assert "<gateway-context>" not in sum_in
+            assert "previous_session_id" not in sum_in
+            assert "Morning Digest" not in sum_in
+    finally:
+        await ctrl.stop()
+        await http_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_multi_surface_routing_sse_events_and_inform_handoff(tmp_path: Path) -> None:
+    """UI & terminal turns never buzz Signal; all surfaces stream SSE; inform_id injects & marks read."""
+    mock_script = tmp_path / "mock_omp.py"
+    mock_script.write_text(MOCK_OMP_RPC_SCRIPT, encoding="utf-8")
+    rpc_log = tmp_path / "rpc_multi.jsonl"
+
+    db = _InMemoryChatDb()
+    ch = _FakeChannel()
+    bus = UiEventBus()
+    presence = PrincipalPresenceState(GatewayConfig().presence)
+    inform_id = "IN-01960000-0000-7000-8000-00000000bbbb"
+    informs = _FakeInformsForChat(
+        [
+            {
+                "id": inform_id,
+                "source": "hybrid-coding",
+                "tier": "work_complete",
+                "title": "PR #42 Ready",
+                "body": "All tests passed on branch feat/m4.",
+                "fields": [["Branch", "feat/m4"], ["Tests", "42 passed"]],
+                "conversation_seed": {
+                    "topic": "PR #42 review",
+                    "context_ref": {"pr": 42},
+                    "system_hint": "Focus on edge cases.",
+                },
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            }
+        ]
+    )
+    prefix = build_inform_handoff_prefix(informs.items[inform_id])
+    assert "<inform-handoff" in prefix
+    assert "PR #42 Ready" in prefix
+    assert "Focus on edge cases." in prefix
+
+    cfg = GatewayConfig()
+    spec = NamedSessionConfig(name="principal-chat", kind="chat", cwd=tmp_path)
+    ctrl = PrincipalChatController(
+        cfg,
+        cast(Any, db),
+        ch,
+        session_config=spec,
+        event_bus=bus,
+        informs=cast(Any, informs),
+        presence=presence,
+        lifeos_cmd_override=[sys.executable, str(mock_script), str(rpc_log), "stream"],
+    )
+    try:
+        async with bus.subscribe() as q:
+            # 1. UI turn with inform_id handoff -> NEVER sends to Signal, marks inform read, emits SSE
+            res_ui = await ctrl.submit_surface_turn(
+                text="Walk me through the diff",
+                source_channel="ui",
+                inform_id=inform_id,
+            )
+            assert res_ui["ok"] is True
+            assert res_ui["source_channel"] == "ui"
+            assert res_ui["reply"] == "Hello world!"
+            assert ch.sent == []
+            assert presence.last_interaction_channel == "desktop"
+            assert (inform_id, "ui") in informs.marked_read
+
+            # 2. Terminal turn -> NEVER sends to Signal
+            res_term = await ctrl.submit_surface_turn(
+                text="Check status from terminal",
+                source_channel="terminal",
+            )
+            assert res_term["ok"] is True
+            assert ch.sent == []
+            assert presence.last_interaction_channel == "desktop"
+
+            # 3. Messenger turn -> DOES send reply over Signal AND publishes SSE
+            res_msg = await ctrl.submit_surface_turn(
+                text="Reply on Signal please",
+                source_channel="messenger",
+            )
+            assert res_msg["ok"] is True
+            assert len(ch.sent) == 1
+            assert "Hello world!" in ch.sent[0][0]
+            assert presence.last_interaction_channel == "messenger"
+
+            events = []
+            while not q.empty():
+                events.append(q.get_nowait())
+
+        chat_types = [e.data.get("type") for e in events if e.topic == "chat"]
+        assert "chat_turn_start" in chat_types
+        assert "chat_delta" in chat_types
+        assert "chat_tool_status" in chat_types
+        assert "chat_turn_done" in chat_types
+
+        deltas = [e.data.get("delta") for e in events if e.data.get("type") == "chat_delta"]
+        assert deltas[:2] == ["Hello ", "world!"]
+
+        # Verify source_channel tags on persisted DB turns & clean content (no <inform-handoff>)
+        channels = [(t["role"], t["source_channel"]) for t in db.turns]
+        assert channels == [
+            ("principal", "ui"),
+            ("assistant", "ui"),
+            ("principal", "terminal"),
+            ("assistant", "terminal"),
+            ("principal", "messenger"),
+            ("assistant", "messenger"),
+        ]
+        assert all("<inform-handoff" not in t["content"] for t in db.turns)
+
+        recorded = [json.loads(ln) for ln in rpc_log.read_text(encoding="utf-8").splitlines()]
+        first_prompt = next(r["message"] for r in recorded if r.get("type") == "prompt")
+        assert "<inform-handoff" in first_prompt
+        assert "All tests passed on branch feat/m4." in first_prompt
+    finally:
+        await ctrl.stop()
+
+
+@pytest.mark.asyncio
+async def test_chat_http_and_ui_routes_pagination_upload_and_sse_stream(tmp_path: Path) -> None:
+    """Verify /v1/chat/{turns,stream} and /ui/chat/{turns,attachments} auth, pagination & uploads."""
+    mock_script = tmp_path / "mock_omp.py"
+    mock_script.write_text(MOCK_OMP_RPC_SCRIPT, encoding="utf-8")
+    rpc_log = tmp_path / "rpc_http.jsonl"
+
+    db = _InMemoryChatDb()
+    ch = _FakeChannel()
+    bus = UiEventBus()
+    cfg = GatewayConfig(
+        bearer_token="chat-tok",
+        ui_password="ui-secret-password",
+        attachments_dir=tmp_path / "attachments",
+    )
+    att_store = AttachmentStore(cfg, None)
+    # In-memory index for AttachmentStore.get() when db is None
+    stored_records: dict[str, Any] = {}
+    orig_store_bytes = att_store.store_bytes
+
+    async def _store_bytes_mem(*args: Any, **kwargs: Any) -> Any:
+        rec = await orig_store_bytes(*args, **kwargs)
+        stored_records[rec.id] = rec
+        return rec
+
+    async def _get_mem(attachment_id: str) -> Any:
+        return stored_records.get(attachment_id)
+
+    att_store.store_bytes = _store_bytes_mem  # type: ignore[method-assign]
+    att_store.get = _get_mem  # type: ignore[method-assign]
+
+    spec = NamedSessionConfig(name="principal-chat", kind="chat", cwd=tmp_path)
+    ctrl = PrincipalChatController(
+        cfg,
+        cast(Any, db),
+        ch,
+        session_config=spec,
+        event_bus=bus,
+        attachments=att_store,
+        lifeos_cmd_override=[sys.executable, str(mock_script), str(rpc_log), "stream"],
+    )
+    ui_auth = UiAuthManager(
+        db=cast(Any, db),
+        ui_password=cfg.ui_password,
+        username=cfg.ui.username,
+        session_ttl_seconds=cfg.ui.session_ttl_seconds,
+        ticket_ttl_seconds=cfg.ui.ticket_ttl_seconds,
+        cookie_name=cfg.ui.cookie_name,
+    )
+    app = create_http_app(
+        config=cfg,
+        db=cast(Any, db),
+        channel=ch,
+        approvals=cast(Any, ApprovalService(cfg, cast(Any, None), ch)),
+        chat=ctrl,
+        attachments=att_store,
+        event_bus=bus,
+        ui_auth=ui_auth,
+    )
+
+    bearer = {"Authorization": "Bearer chat-tok"}
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # 1. Bearer auth enforced on /v1/chat/turns
+            assert (await client.get("/v1/chat/turns")).status_code == 401
+
+            # 2. POST /v1/chat/turns (terminal) -> persists turns, never buzzes Signal
+            r_post = await client.post(
+                "/v1/chat/turns",
+                headers=bearer,
+                json={"text": "Terminal hello", "source_channel": "terminal"},
+            )
+            assert r_post.status_code == 200
+            p_body = r_post.json()
+            assert p_body["ok"] is True
+            assert p_body["reply"] == "Hello world!"
+            assert p_body["source_channel"] == "terminal"
+            assert p_body["turn_id"] == 1
+            assert p_body["assistant_turn_id"] == 2
+            assert ch.sent == []
+
+            # 3. GET /v1/chat/turns with pagination & query filter
+            r_list = await client.get("/v1/chat/turns?limit=1", headers=bearer)
+            assert r_list.status_code == 200
+            l_body = r_list.json()
+            assert len(l_body["turns"]) == 1
+            assert l_body["has_more"] is True
+            assert l_body["next_before_id"] == 2
+
+            r_prev = await client.get(
+                f"/v1/chat/turns?limit=10&before_id={l_body['next_before_id']}",
+                headers=bearer,
+            )
+            assert len(r_prev.json()["turns"]) == 1
+            assert r_prev.json()["turns"][0]["content"] == "Terminal hello"
+            assert r_prev.json()["has_more"] is False
+
+            r_q = await client.get("/v1/chat/turns?q=Terminal", headers=bearer)
+            assert len(r_q.json()["turns"]) == 1
+
+            # 4. UI cookie auth + CSRF guards on /ui/chat/*
+            assert (await client.get("/ui/chat/turns")).status_code == 401
+
+            raw_tok, ui_sess = await ui_auth.create_session(auth_method="password")
+            csrf_headers = {
+                "X-UI-CSRF": ui_sess.csrf_token,
+                "Sec-Fetch-Site": "same-origin",
+            }
+            async with httpx.AsyncClient(
+                transport=transport,
+                base_url="http://test",
+                cookies={cfg.ui.cookie_name: raw_tok},
+            ) as ui_client:
+                r_ui_list = await ui_client.get("/ui/chat/turns?limit=10")
+                assert r_ui_list.status_code == 200
+                assert len(r_ui_list.json()["turns"]) == 2
+
+                # Missing CSRF -> 403
+                r_no_csrf = await ui_client.post(
+                    "/ui/chat/turns",
+                    headers={"Sec-Fetch-Site": "same-origin"},
+                    json={"text": "No csrf"},
+                )
+                assert r_no_csrf.status_code == 403
+
+                # Upload attachment via POST /ui/chat/attachments
+                r_up = await ui_client.post(
+                    "/ui/chat/attachments",
+                    headers=csrf_headers,
+                    files={"file": ("note.txt", b"hello attachment", "text/plain")},
+                )
+                assert r_up.status_code == 201
+                att_obj = r_up.json()["attachment"]
+                assert att_obj["id"].startswith("AT-")
+                assert att_obj["owner_kind"] == "upload"
+                assert att_obj["source_channel"] == "ui"
+
+                # POST /ui/chat/turns forces source_channel="ui" even if caller tries "messenger"
+                r_ui_turn = await ui_client.post(
+                    "/ui/chat/turns",
+                    headers=csrf_headers,
+                    json={
+                        "text": "Review uploaded note",
+                        "source_channel": "messenger",
+                        "attachment_ids": [att_obj["id"]],
+                    },
+                )
+                assert r_ui_turn.status_code == 200
+                assert r_ui_turn.json()["source_channel"] == "ui"
+                assert ch.sent == []
+
+            # 5. GET /v1/chat/stream filters to "chat" events only (direct ASGI stream check)
+            disconnect_ev = asyncio.Event()
+            sent_chunks: list[bytes] = []
+            response_status: list[int] = []
+
+            async def _asgi_receive() -> dict[str, Any]:
+                await disconnect_ev.wait()
+                return {"type": "http.disconnect"}
+
+            async def _asgi_send(message: Any) -> None:
+                if message["type"] == "http.response.start":
+                    response_status.append(int(message["status"]))
+                elif message["type"] == "http.response.body":
+                    chunk = bytes(message.get("body") or b"")
+                    if chunk:
+                        sent_chunks.append(chunk)
+                        if b"stream-ok" in chunk:
+                            disconnect_ev.set()
+
+            scope = {
+                "type": "http",
+                "asgi": {"version": "3.0"},
+                "http_version": "1.1",
+                "method": "GET",
+                "scheme": "http",
+                "path": "/v1/chat/stream",
+                "raw_path": b"/v1/chat/stream",
+                "query_string": b"",
+                "headers": [(b"authorization", b"Bearer chat-tok")],
+                "client": ("127.0.0.1", 12345),
+                "server": ("127.0.0.1", 22085),
+            }
+
+            async def _publish_soon() -> None:
+                await asyncio.sleep(0.03)
+                bus.publish("presence", {"ignored": True})
+                bus.publish(
+                    "chat", {"type": "chat_delta", "delta": "stream-ok", "source_channel": "ui"}
+                )
+
+            pub_task = asyncio.create_task(_publish_soon())
+            await asyncio.wait_for(app(scope, _asgi_receive, _asgi_send), timeout=5.0)
+            await pub_task
+            joined = b"".join(sent_chunks).decode("utf-8")
+            assert response_status == [200]
+            assert "event: connected" in joined
+            assert "event: chat" in joined
+            assert "stream-ok" in joined
+            assert "event: presence" not in joined
+    finally:
+        await ctrl.stop()
