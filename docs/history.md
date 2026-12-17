@@ -21,18 +21,3 @@ Condensed record of how MyPAI was built (Phases 0–6). Per-phase plans and hand
 - **M6 — MCP/skills triage & symlink CWD fix:** Evaluated 24 backlog items, integrating `xberg` (`extract_document` in `local-tools-mcp` + Arch PKGBUILD) and vendoring `mantis-*`, `academic-deep-research`, and hardened `last30days` skills; fixed `resolve_target_cwd()` in `sandbox-ctl` for symlinked RW mounts (`~/public/music`).
 - **M7 — 5-domain security hardening & docs restructure:** Hardened `mypai-desktop-bridge` (`callback.token` isolation/rotation), gateway inputs (`metadata` stripping and public-verdict validation), `/system` preflight (isolated host `sandbox-ctl` resolution + manifest digest TOCTOU verification), `sandbox-ctl` (`xdg_runtime: false` runtime masking and `persistent_home` symlink guards), `OmpHooksBridge.ts` / `PrincipalIoExtension.ts` fail-closed behaviors, and `State.ts` signed `SC` sleep-quality dimension, alongside a full documentation restructure and cleanup.
 
-## Key Decisions
-
-- **Slim control plane:** every daemon must fit beside Strata's resident MoE; no Docker, JVM, or duplicate databases.
-- **MCP naming:** binaries end in `-mcp`, config keys drop the suffix (`local-tools`, `peers`, `principal`, `workflow`), commands resolve via `PATH`.
-- **Gateway-centric I/O:** agents never speak to Signal directly; channel-neutral `/v1/{notifications,approvals,asks,conversations}` routes unified `principal-notify`, `principal-approval`, and `principal-ask`.
-- **Dagu owns schedules:** `lifeos-workflows-tick`, per-minute `statusline-refresh`, and Linux pagers were retired from Pulse.
-- **KeePassXC:** a native `PyNaCl` browser-protocol client replaced `git-credential-keepassxc`.
-- **Strata sleep safety:** `SIGUSR1` spills the KV cache to SSD and unloads VRAM/RAM before suspend (`submodules/agents-shared`).
-- **Explicit boundary matrix:** security boundaries are classified as Real (kernel/auth), Convention (policy/prompt), or Irrelevant (`127.0.0.1`-only tokens) in [Architecture](architecture.md).
-
-## Live Observations Worth Keeping
-
-- Boot race: KeePassXC may still be locked when services start; `mypai.timer` delays startup by 60 s and `secrets_wait_unlock` waits for unlock.
-- Pulse inside the sandbox cannot show desktop notifications directly; use the gateway and `mypai-desktop-bridge`.
-- Cold `principal-chat` wake is dominated by prompt prefill; warm turns are far faster (see baselines in [E2E Testing](e2e-testing.md#recording-results)).
