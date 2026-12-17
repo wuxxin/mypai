@@ -147,6 +147,18 @@ function primaryInformTitle(inf, handle) {
   return handle;
 }
 
+function extractInformMetadata(inf) {
+  if (!inf || !inf.metadata) return {};
+  if (typeof inf.metadata === "object") return inf.metadata;
+  if (typeof inf.metadata === "string" && inf.metadata.trim().startsWith("{")) {
+    try {
+      const parsed = JSON.parse(inf.metadata);
+      return parsed && typeof parsed === "object" ? parsed : {};
+    } catch (e) {}
+  }
+  return {};
+}
+
 export function renderNews({
   state,
   el,
@@ -156,6 +168,7 @@ export function renderNews({
   loadOverview,
   informsFilter = "unread",
   informsCollapsed = false,
+  onReviewBoardCard = null,
 }) {
   const toast = typeof showToast === "function" ? showToast : () => {};
   const refresh = typeof loadOverview === "function" ? loadOverview : () => {};
@@ -271,6 +284,32 @@ export function renderNews({
               },
             }));
           }
+        }
+
+        const metaObj = extractInformMetadata(inf);
+        const boardCardId = metaObj.board_card_id ? String(metaObj.board_card_id).trim() : "";
+        if (boardCardId) {
+          actions.appendChild(el("button", {
+            type: "button",
+            className: "btn btn-accent btn-compact",
+            text: "Review",
+            title: "Open card in Work Items",
+            "data-board-card-id": boardCardId,
+            onClick: (ev) => {
+              ev.stopPropagation();
+              if (typeof onReviewBoardCard === "function") {
+                onReviewBoardCard(boardCardId, inf);
+              } else {
+                window.dispatchEvent(new CustomEvent("mypai:review-board-card", {
+                  detail: {
+                    card_id: boardCardId,
+                    inform_id: inf.id || null,
+                    board_gate: metaObj.board_gate || null,
+                  },
+                }));
+              }
+            },
+          }));
         }
 
         actions.appendChild(el("button", {

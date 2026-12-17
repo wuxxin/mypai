@@ -346,6 +346,18 @@
 
   <section id="panel-processes" role="tabpanel" aria-labelledby="tab-processes" hidden="until-found">
     <div class="panel-inner">
+      <div class="card procs-toolbar">
+        <div class="card-header">
+          <h2>Processes &amp; Services</h2>
+          <div class="filter-bar">
+            <div class="pill-toggle-group" role="group" aria-label="Filter processes by stack">
+              <button type="button" id="procs-filter-all" class="btn btn-accent" aria-pressed="true">All</button>
+              <button type="button" id="procs-filter-mypai" class="btn" aria-pressed="false">MyPAI</button>
+              <button type="button" id="procs-filter-inference" class="btn" aria-pressed="false">Inference</button>
+            </div>
+          </div>
+        </div>
+      </div>
       <div class="card">
         <div class="card-header">
           <h2>Systemd Services &amp; Timers</h2>
@@ -381,12 +393,53 @@
     <div class="panel-inner">
       <div class="card">
         <div class="card-header">
-          <h2>Local Inference Router (:21080)</h2>
+          <div class="brand">
+            <h2>Local Inference Stack (:21080)</h2>
+            <span id="inference-s3-status" class="pill" title="S3 sleep VRAM reclaim hook status"></span>
+          </div>
           <a id="inference-ui-link" class="btn btn-accent" href="http://127.0.0.1:21080/ui" target="_blank" rel="noopener">
             Open Inference UI ↗
           </a>
         </div>
         <div id="inference-meta" class="pill-row"></div>
+        <div id="inference-s3-details" class="s3-hook-details"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2>GPU Telemetry (sysfs)</h2>
+          <span id="inference-gpu-summary" class="muted"></span>
+        </div>
+        <div id="inference-gpus" class="gpu-grid"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2>Backends, Slots &amp; Roles</h2>
+          <span id="inference-backends-summary" class="muted"></span>
+        </div>
+        <div class="table-wrapper" tabindex="0" role="region" aria-label="Local inference backends">
+          <table>
+            <thead>
+              <tr>
+                <th>Role</th>
+                <th>Status</th>
+                <th>Port</th>
+                <th>Alias</th>
+                <th>Active / 24h Calls</th>
+                <th>24h Tokens</th>
+              </tr>
+            </thead>
+            <tbody id="inference-backends-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2>Loaded Models</h2>
+          <span id="inference-models-summary" class="muted"></span>
+        </div>
         <div class="table-wrapper" tabindex="0" role="region" aria-label="Local inference models">
           <table>
             <thead>
@@ -399,6 +452,14 @@
             <tbody id="inference-tbody"></tbody>
           </table>
         </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2>24h Usage Summary</h2>
+          <span id="inference-usage-period" class="muted"></span>
+        </div>
+        <div id="inference-usage-summary" class="usage-kpi-grid"></div>
       </div>
     </div>
   </section>

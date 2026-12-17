@@ -933,3 +933,154 @@ console.log(JSON.stringify({{
     lane_call = next(c for c in res["fetchCalls"] if c["url"].endswith("/lane"))
     assert lane_call["body"]["lane"] == "CLOUD"
     assert lane_call["body"]["confirm_downgrade"] is True
+
+
+def test_board_gate_inform_review_button_opens_card_drawer_in_node() -> None:
+    """Verify board-gate Information cards render a Review button that switches to Work Items and opens the drawer."""
+    activity_js_url = (JS_DIR / "activity.js").resolve().as_uri()
+    board_js_url = (JS_DIR / "board.js").resolve().as_uri()
+    from tests.unit.test_gateway_ui import _DOM_HARNESS_JS, _run_node_module_test
+
+    card = _sample_card(status="review", lane="LOCAL", plan_approved=True)
+    pack = _sample_evidence_pack()
+    pack["ui_surface"] = build_board_card_evidence_surface(card, pack).model_dump(mode="json")
+
+    script = (
+        _DOM_HARNESS_JS
+        + f"""
+const {{ renderNews }} = await import({json.dumps(activity_js_url)});
+const {{ initBoard }} = await import({json.dumps(board_js_url)});
+
+for (const id of [
+  "informs-filter-unread",
+  "informs-filter-all",
+  "informs-collapse-toggle-btn",
+  "mark-all-read-btn",
+  "work-complete-toggle-btn",
+  "informs-container",
+  "audit-events-count",
+  "news-search",
+  "events-tbody",
+  "tab-news",
+  "tab-board",
+  "panel-news",
+  "panel-board",
+  "board-wip-bar",
+  "board-lane-filter",
+  "board-new-card-btn",
+  "board-col-count-ideas", "board-col-ideas",
+  "board-col-count-backlog", "board-col-backlog",
+  "board-col-count-planning", "board-col-planning",
+  "board-col-count-building", "board-col-building",
+  "board-col-count-review", "board-col-review",
+  "board-col-count-done", "board-col-done",
+  "board-parked-count", "board-parked-list",
+  "board-new-modal", "board-new-form", "board-new-title", "board-new-desc",
+  "board-new-lane", "board-new-runner", "board-new-status", "board-new-risk",
+  "board-new-priority", "board-new-repo", "board-new-cancel", "board-new-cancel-top",
+  "board-detail-dialog", "board-detail-title", "board-detail-close", "board-detail-body",
+  "board-downgrade-dialog", "board-downgrade-summary", "board-downgrade-cancel", "board-downgrade-confirm",
+]) {{
+  const tag = id.includes("dialog") || id.includes("modal") ? "dialog"
+    : (id.endsWith("tbody") ? "tbody" : (id === "news-search" ? "input" : "div"));
+  const n = document.createElement(tag);
+  n.setAttribute("id", id);
+  document.documentElement.appendChild(n);
+  registerTree(n);
+}}
+
+const cardReview = {json.dumps(card)};
+const packObj = {json.dumps(pack)};
+globalThis.fetch = async (url) => {{
+  if (url.endsWith("/cards/" + encodeURIComponent(cardReview.id))) {{
+    return {{
+      ok: true,
+      status: 200,
+      json: async () => ({{ card: cardReview, evidence_packs: [packObj], events: [] }}),
+    }};
+  }}
+  return {{ ok: true, status: 200, json: async () => ({{ ok: true }}) }};
+}};
+
+const boardCtrl = initBoard({{
+  el: makeEl,
+  fmtTime: (x) => String(x || ""),
+  csrfToken: "tok",
+  showToast: () => {{}},
+  loadOverview: () => {{}},
+}});
+
+let switchedToBoard = false;
+const state = {{
+  work_complete_enabled: true,
+  board: {{ cards: [cardReview], wip: {{}} }},
+  informs: [
+    {{
+      id: "IN-019b0000-0000-7000-8000-00000000aa10",
+      tier: "info",
+      title: "Ready for Review: WK-aa01",
+      body: "Evidence pack attached.",
+      source: "board",
+      delivery_status: "delivered",
+      read_at: null,
+      created_at: "2026-12-17T20:00:00Z",
+      metadata: {{ board_card_id: cardReview.id, board_gate: "review_ship", board_lane: "LOCAL" }},
+    }},
+    {{
+      id: "IN-019b0000-0000-7000-8000-00000000bb20",
+      tier: "info",
+      title: "General info without board card",
+      body: "No review button expected.",
+      source: "worker",
+      delivery_status: "delivered",
+      read_at: null,
+      created_at: "2026-12-17T20:01:00Z",
+    }},
+  ],
+  events: [],
+}};
+
+renderNews({{
+  state,
+  el: makeEl,
+  fmtTime: (x) => String(x || ""),
+  postAction: async () => ({{ ok: true }}),
+  showToast: () => {{}},
+  loadOverview: () => {{}},
+  informsFilter: "unread",
+  onReviewBoardCard: async (cardId) => {{
+    switchedToBoard = true;
+    await boardCtrl.openCardDetail(cardId);
+  }},
+}});
+
+const cards = document.getElementById("informs-container").querySelectorAll(".inform-card");
+const firstCardReviewBtns = cards[0].querySelectorAll("button").filter((b) => b.textContent === "Review");
+const secondCardReviewBtns = cards[1].querySelectorAll("button").filter((b) => b.textContent === "Review");
+
+await firstCardReviewBtns[0].click();
+await new Promise((r) => setTimeout(r, 20));
+
+const dialogOpen = document.getElementById("board-detail-dialog").getAttribute("open") !== null;
+const detailTitle = document.getElementById("board-detail-title").textContent;
+const detailBodyText = document.getElementById("board-detail-body").textContent;
+
+console.log(JSON.stringify({{
+  firstReviewBtnCount: firstCardReviewBtns.length,
+  secondReviewBtnCount: secondCardReviewBtns.length,
+  firstBtnCardId: firstCardReviewBtns[0].getAttribute("data-board-card-id"),
+  switchedToBoard,
+  dialogOpen,
+  detailTitle,
+  hasEvidenceSurface: detailBodyText.includes("GOAL: PARTIAL"),
+}}));
+"""
+    )
+    res = _run_node_module_test(script)
+    assert res["firstReviewBtnCount"] == 1
+    assert res["secondReviewBtnCount"] == 0
+    assert res["firstBtnCardId"] == card["id"]
+    assert res["switchedToBoard"] is True
+    assert res["dialogOpen"] is True
+    assert "WK-aa01" in res["detailTitle"]
+    assert res["hasEvidenceSurface"] is True
