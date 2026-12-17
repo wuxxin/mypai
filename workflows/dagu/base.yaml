@@ -10,3 +10,14 @@ secrets:
   - name: PRINCIPAL_GATEWAY_TOKEN
     provider: env
     key: PRINCIPAL_GATEWAY_TOKEN
+
+env:
+  - MYPAI_ROUTER_CLIENT_ID: "dagu"
+
+defaults:
+  timeout_sec: 300
+  retry_policy:
+    limit: 1
+    interval_sec: 10
+    backoff: true
+    max_interval_sec: 60

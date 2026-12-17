@@ -1,7 +1,7 @@
 import { connectSse } from "./sse.js";
 import { renderApprovalsAndHistory } from "./requests.js";
 import { renderSessionsAndTelemetry } from "./sessions.js";
-import { renderActivity } from "./activity.js";
+import { renderNews } from "./activity.js";
 import { renderProcesses, renderInference } from "./host.js";
 import { initChat } from "./chat.js";
 
@@ -11,9 +11,11 @@ const CSRF_TOKEN = uiCfg.csrfToken || "";
 const DAGU_PROXY_PATH = uiCfg.daguProxyPath || "/dagu";
 
 let state = null;
-let activeTabId = "tab-approvals";
+let activeTabId = "tab-news";
 let selectedSessionFilter = null;
-let autoPollTimer = null;
+let informsFilter = "unread";
+let telemetryFilter = "all";
+let telemetryView = "flat";
 let refreshTimer = null;
 let inFlight = false;
 let hostSnapshotLoaded = false;
@@ -68,8 +70,9 @@ function fmtActivity(iso) {
     if (isNaN(d.getTime())) return String(iso);
     const diffSec = Math.max(0, Math.floor((Date.now() - d.getTime()) / 1000));
     if (diffSec < 60) return "just now";
-    if (diffSec < 3600) return Math.floor(diffSec / 60) + " min ago";
-    return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+    if (diffSec < 3600) return Math.floor(diffSec / 60) + "m ago";
+    if (diffSec < 86400) return Math.floor(diffSec / 3600) + "h ago";
+    return Math.floor(diffSec / 86400) + "d ago";
   } catch (e) {
     return String(iso);
   }
@@ -77,11 +80,12 @@ function fmtActivity(iso) {
 
 function updateLastActivityLabel() {
   const elNode = document.getElementById("last-event");
+  if (!elNode) return;
   if (!lastActivityIso) {
     elNode.textContent = "";
     return;
   }
-  elNode.textContent = "Last Activity: " + fmtActivity(lastActivityIso);
+  elNode.textContent = "Last seen: " + fmtActivity(lastActivityIso);
   const topicSuffix = lastActivityTopic ? (" (" + lastActivityTopic + ")") : "";
   elNode.title = "Last activity" + topicSuffix + ": " + fmtTime(lastActivityIso);
 }
@@ -132,14 +136,24 @@ function restoreFocus(spot) {
 
 // Theme management (Modern Web Guidance: <meta name="color-scheme"> + storage sync)
 const themeSelect = document.getElementById("theme-select");
+const themeIcon = document.getElementById("theme-icon");
+const THEME_ICONS = {
+  light: "☀",
+  dark: "🌙",
+  system: "◐",
+};
+
 function applyTheme(val) {
   const meta = document.querySelector('meta[name="color-scheme"]');
-  if (val === "light" || val === "dark") {
-    meta.content = val;
-    themeSelect.value = val;
-  } else {
-    meta.content = "light dark";
-    themeSelect.value = "system";
+  const mode = (val === "light" || val === "dark") ? val : "system";
+  if (meta) {
+    meta.content = mode === "system" ? "light dark" : mode;
+  }
+  if (themeSelect) {
+    themeSelect.value = mode;
+  }
+  if (themeIcon) {
+    themeIcon.textContent = THEME_ICONS[mode] || THEME_ICONS.system;
   }
 }
 try {
@@ -294,7 +308,21 @@ function renderPresencePill(p) {
   }
 }
 
+function renderNewsTab() {
+  if (!state) return;
+  renderNews({
+    state,
+    el,
+    fmtTime,
+    postAction,
+    showToast,
+    loadOverview,
+    informsFilter,
+  });
+}
+
 function renderSessionsTab() {
+  if (!state) return;
   renderSessionsAndTelemetry({
     state,
     el,
@@ -305,6 +333,8 @@ function renderSessionsTab() {
       selectedSessionFilter = nextFilter;
       renderSessionsTab();
     },
+    telemetryFilter,
+    telemetryView,
   });
 }
 
@@ -313,8 +343,12 @@ function renderAll() {
   const focusSpot = captureFocus();
   document.getElementById("status-ribbon").textContent = state.status_ribbon || "";
   document.getElementById("updated-at").textContent = "Updated " + fmtTime(state.generated_at);
-  if (state.last_event_ts && !lastActivityIso) {
-    lastActivityIso = state.last_event_ts;
+  if (state.last_event_ts) {
+    const nextTs = new Date(state.last_event_ts).getTime();
+    const curTs = lastActivityIso ? new Date(lastActivityIso).getTime() : NaN;
+    if (!lastActivityIso || (!isNaN(nextTs) && (isNaN(curTs) || nextTs > curTs))) {
+      lastActivityIso = state.last_event_ts;
+    }
   }
   updateLastActivityLabel();
 
@@ -345,14 +379,46 @@ function renderAll() {
   const bApp = document.getElementById("badge-approvals");
   bApp.textContent = String(openReqs.length);
   bApp.className = "tab-badge" + (openReqs.length > 0 ? " alert" : "");
-  document.getElementById("badge-sessions").textContent = String((state.agents || []).length);
-  const unreadInforms = (state.informs || []).filter((i) => !i.read_at).length;
-  document.getElementById("badge-activity").textContent = String(unreadInforms);
-  const wcBtn = document.getElementById("work-complete-toggle-btn");
-  if (wcBtn) {
-    const wcOn = state.work_complete_enabled !== false;
-    wcBtn.textContent = "Work Complete: " + (wcOn ? "ON" : "OFF");
+
+  const agentCount = (state.agents || []).length;
+  const runningOneoffs = (state.oneoffs || []).filter((o) => o && o.status === "running").length;
+  const bSess = document.getElementById("badge-sessions");
+  if (bSess) {
+    bSess.textContent = String(agentCount + runningOneoffs);
+    bSess.className = "tab-badge" + (runningOneoffs > 0 ? " accent" : "");
+    bSess.title = runningOneoffs > 0
+      ? (agentCount + " active session(s), " + runningOneoffs + " running one-off(s)")
+      : (agentCount + " active session(s)");
   }
+
+  const unreadInforms = (state.informs || []).filter(
+    (i) => !i.read_at && i.delivery_status !== "suppressed",
+  ).length;
+  const bNews = document.getElementById("badge-news");
+  if (bNews) {
+    bNews.textContent = String(unreadInforms);
+    bNews.className = "tab-badge" + (unreadInforms > 0 ? " alert" : "");
+  }
+
+  const chatAgent = (state.agents || []).find(
+    (a) => a.id === "session:principal-chat" || a.id === "session:chat",
+  );
+  const chatTurns =
+    state.counts && state.counts.chat_turns !== undefined && state.counts.chat_turns !== null
+      ? state.counts.chat_turns
+      : state.chat && state.chat.turn_count !== undefined && state.chat.turn_count !== null
+        ? state.chat.turn_count
+        : chatAgent && chatAgent.turn_count !== undefined && chatAgent.turn_count !== null
+          ? chatAgent.turn_count
+          : "";
+  const bChat = document.getElementById("badge-chat");
+  if (bChat && chatTurns !== "") {
+    delete bChat.dataset.unreadOnly;
+    bChat.textContent = String(chatTurns);
+  } else if (bChat && !bChat.dataset.unreadOnly) {
+    bChat.textContent = "";
+  }
+
   const svcCount = state.mypai_units && state.mypai_units.services ? state.mypai_units.services.length : 0;
   document.getElementById("badge-processes").textContent = String(svcCount);
   const modelCount = state.inference && state.inference.count !== null && state.inference.count !== undefined ? state.inference.count : 0;
@@ -369,14 +435,13 @@ function renderAll() {
     fmtTime,
   });
   renderSessionsTab();
-  renderActivity({ state, el, fmtTime, postAction, showToast, loadOverview });
+  renderNewsTab();
   renderProcesses({ state, el, hostSnapshotLoaded });
   renderInference({ state, el });
   restoreFocus(focusSpot);
 }
 
 // Header & panel button wiring
-document.getElementById("refresh-btn").addEventListener("click", () => loadOverview(true));
 document.getElementById("presence-btn").addEventListener("click", async () => {
   const p = (state && state.presence) || {};
   const nextEnabled = !Boolean(p.manual_dnd);
@@ -406,6 +471,38 @@ document.getElementById("work-complete-toggle-btn").addEventListener("click", as
     loadOverview(false);
   }
 });
+document.getElementById("informs-filter-unread").addEventListener("click", () => {
+  informsFilter = "unread";
+  renderNewsTab();
+});
+document.getElementById("informs-filter-all").addEventListener("click", () => {
+  informsFilter = "all";
+  renderNewsTab();
+});
+document.getElementById("mark-all-read-btn").addEventListener("click", async () => {
+  if (!state) return;
+  const unread = (state.informs || []).filter(
+    (i) => i && i.id && !i.read_at && i.delivery_status !== "suppressed",
+  );
+  if (!unread.length) return;
+  const btn = document.getElementById("mark-all-read-btn");
+  if (btn) btn.disabled = true;
+  try {
+    let okCount = 0;
+    const results = await Promise.all(
+      unread.map((inf) => postAction({ action: "mark_inform_read", inform_id: inf.id })),
+    );
+    for (const r of results) {
+      if (r) okCount += 1;
+    }
+    if (okCount > 0) {
+      showToast("Marked " + okCount + " inform" + (okCount === 1 ? "" : "s") + " read");
+      loadOverview(false);
+    }
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+});
 document.getElementById("history-filter").addEventListener("change", () => {
   if (!state) return;
   renderApprovalsAndHistory({
@@ -419,27 +516,33 @@ document.getElementById("history-filter").addEventListener("change", () => {
     fmtTime,
   });
 });
-document.getElementById("activity-search").addEventListener("input", () => {
-  if (!state) return;
-  renderActivity({ state, el, fmtTime, postAction, showToast, loadOverview });
+document.getElementById("news-search").addEventListener("input", () => {
+  renderNewsTab();
+});
+document.getElementById("telemetry-filter-all").addEventListener("click", () => {
+  telemetryFilter = "all";
+  renderSessionsTab();
+});
+document.getElementById("telemetry-filter-rpc").addEventListener("click", () => {
+  telemetryFilter = "rpc";
+  renderSessionsTab();
+});
+document.getElementById("telemetry-filter-oneoffs").addEventListener("click", () => {
+  telemetryFilter = "oneoffs";
+  renderSessionsTab();
+});
+document.getElementById("telemetry-view-flat").addEventListener("click", () => {
+  telemetryView = "flat";
+  renderSessionsTab();
+});
+document.getElementById("telemetry-view-tree").addEventListener("click", () => {
+  telemetryView = "tree";
+  renderSessionsTab();
 });
 document.getElementById("clear-session-filter").addEventListener("click", () => {
   selectedSessionFilter = null;
-  if (state) renderSessionsTab();
+  renderSessionsTab();
 });
-
-// Opt-in auto-poll (default Off; active only when document.visibilityState === "visible")
-const autopollSelect = document.getElementById("autopoll-select");
-function configureAutoPoll() {
-  if (autoPollTimer) { clearInterval(autoPollTimer); autoPollTimer = null; }
-  const secs = Number(autopollSelect.value || "0");
-  if (secs > 0) {
-    autoPollTimer = setInterval(() => {
-      if (document.visibilityState === "visible") loadOverview(true);
-    }, secs * 1000);
-  }
-}
-autopollSelect.addEventListener("change", configureAutoPoll);
 
 chatCtrl = initChat({
   el,
@@ -449,12 +552,12 @@ chatCtrl = initChat({
   activateChatTab: () => activateTab(document.getElementById("tab-chat"), false),
 });
 
-// Deep-link hash support (#approvals, #chat, #sessions, #activity, #processes, #inference)
+// Deep-link hash support (#news, #approvals, #sessions, #chat, #processes, #inference)
 const hashMap = {
+  "#news": "tab-news",
   "#approvals": "tab-approvals",
-  "#chat": "tab-chat",
   "#sessions": "tab-sessions",
-  "#activity": "tab-activity",
+  "#chat": "tab-chat",
   "#processes": "tab-processes",
   "#inference": "tab-inference",
 };

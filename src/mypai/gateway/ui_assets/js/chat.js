@@ -475,7 +475,13 @@ export function initChat({ el, fmtTime, csrfToken, showToast, activateChatTab })
       const badgeChat = document.getElementById("badge-chat");
       if (tabChat && badgeChat && tabChat.getAttribute("aria-selected") !== "true") {
         unreadWhileHidden += 1;
-        badgeChat.textContent = String(unreadWhileHidden);
+        const curTurns = Number.parseInt(badgeChat.textContent || "", 10);
+        if (Number.isFinite(curTurns) && badgeChat.dataset.unreadOnly !== "1") {
+          badgeChat.textContent = String(curTurns + 1);
+        } else {
+          badgeChat.textContent = String(unreadWhileHidden);
+          badgeChat.dataset.unreadOnly = "1";
+        }
         badgeChat.className = "tab-badge alert";
       }
       return;
@@ -676,7 +682,10 @@ export function initChat({ el, fmtTime, csrfToken, showToast, activateChatTab })
         unreadWhileHidden = 0;
         const badgeChat = document.getElementById("badge-chat");
         if (badgeChat) {
-          badgeChat.textContent = "";
+          if (badgeChat.dataset.unreadOnly === "1") {
+            badgeChat.textContent = "";
+            delete badgeChat.dataset.unreadOnly;
+          }
           badgeChat.className = "tab-badge";
         }
       }

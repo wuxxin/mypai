@@ -1,15 +1,27 @@
 description: "LifeOS 15-minute session cost aggregation (migrated from Pulse)"
 schedule: "*/15 * * * *"
-queue: local
+queue: cron-local
 worker_selector:
   lane: local
   lifeos: "true"
+  tier: cron
 
 env:
   - LIFEOS_DIR: "${HOME}/.claude/LIFEOS"
   - LIFEOS_CWD: "${HOME}/agent-private/lifeos"
   - LIFEOS_CONFIG_DIR: "${HOME}/agent-private/lifeos"
   - LIFEOS_NOTIFICATION_CHANNEL: headless
+
+handler_on:
+  failure:
+    run: |
+      set -euo pipefail
+      workflow-inform \
+        --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
+        --step failure \
+        --tier alert \
+        --title "⚠️ Workflow Failed: ${DAG_NAME:-lifeos-cost-aggregation}" \
+        --body "Scheduled DAG \`${DAG_NAME:-lifeos-cost-aggregation}\` run \`${DAG_RUN_ID:-unknown}\` failed."
 
 steps:
   - name: cost_aggregation

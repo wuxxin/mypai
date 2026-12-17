@@ -124,10 +124,29 @@ function renderAttachmentsNode(inf, el) {
   return wrap.childNodes.length ? wrap : null;
 }
 
-export function renderActivity({ state, el, fmtTime, postAction, showToast, loadOverview }) {
+export function renderNews({ state, el, fmtTime, postAction, showToast, loadOverview, informsFilter = "unread" }) {
   const toast = typeof showToast === "function" ? showToast : () => {};
   const refresh = typeof loadOverview === "function" ? loadOverview : () => {};
   const canAct = typeof postAction === "function";
+
+  const showUnreadOnly = informsFilter !== "all";
+  const unreadFilterBtn = document.getElementById("informs-filter-unread");
+  const allFilterBtn = document.getElementById("informs-filter-all");
+  if (unreadFilterBtn) {
+    unreadFilterBtn.className = "btn" + (showUnreadOnly ? " btn-accent" : "");
+    unreadFilterBtn.setAttribute("aria-pressed", showUnreadOnly ? "true" : "false");
+  }
+  if (allFilterBtn) {
+    allFilterBtn.className = "btn" + (!showUnreadOnly ? " btn-accent" : "");
+    allFilterBtn.setAttribute("aria-pressed", !showUnreadOnly ? "true" : "false");
+  }
+
+  const allInforms = state.informs || [];
+  const unreadCount = allInforms.filter((i) => !i.read_at && i.delivery_status !== "suppressed").length;
+  const markAllBtn = document.getElementById("mark-all-read-btn");
+  if (markAllBtn) {
+    markAllBtn.disabled = unreadCount === 0;
+  }
 
   const wcBtn = document.getElementById("work-complete-toggle-btn");
   if (wcBtn) {
@@ -140,11 +159,20 @@ export function renderActivity({ state, el, fmtTime, postAction, showToast, load
   const informsBox = document.getElementById("informs-container");
   if (informsBox) {
     informsBox.replaceChildren();
-    const informs = state.informs || [];
-    if (!informs.length) {
-      informsBox.appendChild(el("div", { className: "empty", text: "No informs yet." }));
+    const visibleInforms = showUnreadOnly
+      ? allInforms.filter((i) => !i.read_at && i.delivery_status !== "suppressed")
+      : allInforms;
+    if (!visibleInforms.length) {
+      informsBox.appendChild(
+        el("div", {
+          className: "empty",
+          text: showUnreadOnly && allInforms.length > 0
+            ? "No unread informs. Switch to All to view read history."
+            : "No informs yet.",
+        }),
+      );
     } else {
-      for (const inf of informs) {
+      for (const inf of visibleInforms) {
         const isUnread = !inf.read_at;
         const handle = shortHandle(inf.id) || inf.id;
         const card = el("article", { className: "inform-card" + (isUnread ? " unread" : "") });
@@ -268,12 +296,18 @@ export function renderActivity({ state, el, fmtTime, postAction, showToast, load
     }
   }
 
+  const allEvents = state.events || [];
+  const countEl = document.getElementById("audit-events-count");
+  if (countEl) {
+    countEl.textContent = String(allEvents.length);
+  }
+
   const eTbody = document.getElementById("events-tbody");
   if (!eTbody) return;
   eTbody.replaceChildren();
-  const searchEl = document.getElementById("activity-search");
+  const searchEl = document.getElementById("news-search");
   const q = ((searchEl && searchEl.value) || "").trim().toLowerCase();
-  const events = (state.events || []).filter((ev) => {
+  const events = allEvents.filter((ev) => {
     if (!q) return true;
     const hay = [
       ev.event_kind,
@@ -287,7 +321,7 @@ export function renderActivity({ state, el, fmtTime, postAction, showToast, load
     return hay.includes(q);
   });
   if (!events.length) {
-    eTbody.appendChild(el("tr", null, el("td", { colspan: 6, className: "empty", text: "No routing or notification events." })));
+    eTbody.appendChild(el("tr", null, el("td", { colspan: 6, className: "empty", text: "No routing or audit events." })));
   } else {
     for (const ev of events) {
       const sourceCell = el("td", null, el("span", { text: ev.source || "—" }));

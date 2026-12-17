@@ -2,16 +2,28 @@ description: "Nightly LifeOS memory consolidation (SessionHarvester + LearningPa
 schedule: "0 3 * * *"
 catchup_window: "3h"
 overlap_policy: "latest"
-queue: local
+queue: exec-local
 worker_selector:
   lane: local
   lifeos: "true"
+  tier: exec
 
 env:
   - LIFEOS_DIR: "${HOME}/.claude/LIFEOS"
   - LIFEOS_CWD: "${HOME}/agent-private/lifeos"
   - LIFEOS_CONFIG_DIR: "${HOME}/agent-private/lifeos"
   - LIFEOS_NOTIFICATION_CHANNEL: headless
+
+handler_on:
+  failure:
+    run: |
+      set -euo pipefail
+      workflow-inform \
+        --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
+        --step failure \
+        --tier alert \
+        --title "⚠️ Workflow Failed: ${DAG_NAME:-lifeos-memory-consolidation}" \
+        --body "Scheduled DAG \`${DAG_NAME:-lifeos-memory-consolidation}\` run \`${DAG_RUN_ID:-unknown}\` failed."
 
 steps:
   - name: harvest_sessions
