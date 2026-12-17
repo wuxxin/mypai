@@ -340,10 +340,11 @@ def test_phase9_ui_shell_header_tabs_and_clean_break() -> None:
     assert 'id="theme-select"' in html
     assert 'id="logout-btn"' in html
 
-    # 2. Canonical tab order: News (default) -> Approvals & Questions -> Sessions -> Chat -> Processes -> Inference
+    # 2. Canonical tab order: News (default) -> Work Board -> Approvals & Questions -> Sessions -> Chat -> Processes -> Inference
     tab_ids = re.findall(r'role="tab"\s+id="(tab-[^"]+)"', html)
     assert tab_ids == [
         "tab-news",
+        "tab-board",
         "tab-approvals",
         "tab-sessions",
         "tab-chat",
