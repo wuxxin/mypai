@@ -59,7 +59,7 @@ steps:
   - name: deliver
     depends:
       - summarize
-    description: "Optional Kokoro TTS (:20095) and Principal Gateway notification (:22085)"
+    description: "Optional Kokoro TTS (:20095) and Principal Gateway inform (:22085)"
     run: |
       set -euo pipefail
       audio_out=""
@@ -73,11 +73,10 @@ steps:
               "${consts.LOCAL_ROUTER}/v1/audio/speech"
         attach_args+=(--attachment "${audio_out}")
       fi
-      workflow-notify \
+      workflow-inform \
         --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
         --step deliver \
-        --icon "📄" \
-        --title "Multimodal Ingest (${MODE})" \
-        --markdown \
+        --tier info \
+        --title "📄 Multimodal Ingest (${MODE})" \
         "${attach_args[@]}" \
-        --description "${SUMMARY}"
+        --body "${SUMMARY}"

@@ -326,7 +326,7 @@ def test_dagu_shell_helpers(tmp_path: Any) -> None:
     )
     assert res_agy.stdout.strip() == "Cloud OK"
 
-    # 3. Mock principal-approval & principal-notify -> verify workflow-approval & workflow-notify flags
+    # 3. Mock principal-approval & principal-inform -> verify workflow-approval & workflow-inform flags
     fake_echo = tmp / "fake-echo"
     fake_echo.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$@"\n', encoding="utf-8")
     fake_echo.chmod(0o755)
@@ -335,27 +335,41 @@ def test_dagu_shell_helpers(tmp_path: Any) -> None:
         "DAG_NAME": "hybrid-coding",
         "DAG_RUN_ID": "run123",
         "WORKFLOW_APPROVAL_BIN": str(fake_echo),
-        "WORKFLOW_NOTIFY_BIN": str(fake_echo),
+        "WORKFLOW_INFORM_BIN": str(fake_echo),
     }
     res_ap = subprocess.run(
-        [str(bin_dir / "workflow-approval"), "--step", "gate1", "--title", "T", "--summary", "S"],
+        [
+            str(bin_dir / "workflow-approval"),
+            "--step",
+            "gate1",
+            "--ttl-seconds",
+            "1800",
+            "--title",
+            "T",
+            "--summary",
+            "S",
+        ],
         capture_output=True,
         text=True,
         env=wf_env,
         check=True,
     )
     ap_lines = res_ap.stdout.splitlines()
+    assert "--ttl-seconds" in ap_lines
+    assert "1800" in ap_lines
     assert "dagu://hybrid-coding/run123/gate1" in ap_lines
     assert "dagu:hybrid-coding:run123:gate1" in ap_lines
 
-    res_nt = subprocess.run(
+    res_inf = subprocess.run(
         [
-            str(bin_dir / "workflow-notify"),
+            str(bin_dir / "workflow-inform"),
             "--step",
             "done",
+            "--tier",
+            "work_complete",
             "--title",
             "Done",
-            "--description",
+            "--body",
             "All good",
         ],
         capture_output=True,
@@ -363,7 +377,40 @@ def test_dagu_shell_helpers(tmp_path: Any) -> None:
         env=wf_env,
         check=True,
     )
-    nt_lines = res_nt.stdout.splitlines()
-    assert "dagu:hybrid-coding" in nt_lines
-    assert "Run=run123" in nt_lines
-    assert "dagu:hybrid-coding:run123:done" in nt_lines
+    inf_lines = res_inf.stdout.splitlines()
+    assert "dagu:hybrid-coding" in inf_lines
+    assert "Run=run123" in inf_lines
+    assert "dagu:hybrid-coding:run123:done" in inf_lines
+    assert "work_complete" in inf_lines
+
+
+def test_dagu_dags_use_unified_informs() -> None:
+    """All Dagu DAGs use /v1/informs and workflow-inform with zero retired notification/seed endpoints."""
+    repo_root = Path(__file__).resolve().parents[2]
+    dags_dir = repo_root / "workflows" / "dagu" / "dags"
+    dag_files = sorted(dags_dir.glob("*.yaml"))
+    assert dag_files
+
+    retired = (
+        "/v1/notifications",
+        "/v1/conversations/start",
+        "workflow-notify",
+        "principal-notify",
+    )
+    for dag in dag_files:
+        text = dag.read_text(encoding="utf-8")
+        for needle in retired:
+            assert needle not in text, f"Retired '{needle}' found in {dag.name}"
+
+    for seed_dag in (
+        "daily-digest.yaml",
+        "evening-review.yaml",
+        "weekly-review.yaml",
+        "monthly-review.yaml",
+    ):
+        text = (dags_dir / seed_dag).read_text(encoding="utf-8")
+        assert "/v1/informs" in text
+        assert "conversation_seed" in text
+
+    assert "workflow-inform" in (dags_dir / "hybrid-coding.yaml").read_text(encoding="utf-8")
+    assert "workflow-inform" in (dags_dir / "multimodal-ingest.yaml").read_text(encoding="utf-8")

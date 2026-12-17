@@ -17,7 +17,8 @@
 import {
   isInteractiveSession,
   isPrincipalRoutingEnabled,
-  postPrincipalNotify,
+  postPrincipalInform,
+  type PrincipalAskResponse,
   requestPrincipalApproval,
   requestPrincipalAsk,
   terminalIdleEscalateSeconds,
@@ -65,6 +66,19 @@ function resolveSessionTitle(pi: ExtensionAPI, ctx: unknown): string | undefined
     }
   }
   return undefined;
+}
+
+function formatAskAnswer(res: PrincipalAskResponse): string | null {
+  if (typeof res.answer === "string" && res.answer.trim()) {
+    return res.answer;
+  }
+  if (Array.isArray(res.selected_options) && res.selected_options.length > 0) {
+    return res.selected_options.join(", ");
+  }
+  if (res.form_answers && Object.keys(res.form_answers).length > 0) {
+    return JSON.stringify(res.form_answers);
+  }
+  return null;
 }
 
 function stripHtmlTags(raw: string): string {
@@ -359,11 +373,7 @@ export default function (pi: ExtensionAPI): void {
       };
     }
 
-    const answer =
-      res.answer ||
-      (Array.isArray(res.selected_options) && res.selected_options.length > 0
-        ? res.selected_options.join(", ")
-        : null);
+    const answer = formatAskAnswer(res);
 
     if (res.status === "answered" && answer) {
       return {
@@ -437,11 +447,7 @@ export default function (pi: ExtensionAPI): void {
           finalRes = await waitForParkedAsk(finalRes.id, ac.signal);
         }
         if (ac.signal.aborted || !finalRes) return;
-        const answer =
-          finalRes.answer ||
-          (Array.isArray(finalRes.selected_options) && finalRes.selected_options.length > 0
-            ? finalRes.selected_options.join(", ")
-            : null);
+        const answer = formatAskAnswer(finalRes);
         if (finalRes.status === "answered" && answer && typeof pi.sendUserMessage === "function") {
           pi.sendUserMessage(
             `Principal answered escalated ask (${finalRes.id ?? escalationId}): ${answer}`,
@@ -468,17 +474,30 @@ export default function (pi: ExtensionAPI): void {
     };
   });
 
-  // Notifications: enabled for BOTH interactive TTY (when opted in via event/env) and headless sessions.
-  pi.on("principal_notify", async (event: unknown, ctx?: unknown) => {
+  // Informs: enabled for BOTH interactive TTY (when opted in via event/env) and headless sessions.
+  pi.on("principal_inform", async (event: unknown, ctx?: unknown) => {
     if (!isPrincipalRoutingEnabled()) return;
     const e = event as Record<string, unknown> | undefined;
-    const text = typeof e?.text === "string" ? e.text.trim() : "";
-    if (!text) return;
-    await postPrincipalNotify({
-      text,
+    const body =
+      (typeof e?.body === "string" && e.body.trim()) ||
+      (typeof e?.text === "string" && e.text.trim()) ||
+      "";
+    if (!body) return;
+    const tier =
+      e?.tier === "work_complete" || e?.tier === "alert" || e?.tier === "info"
+        ? e.tier
+        : "info";
+    const targetChannel =
+      e?.targetChannel === "auto" ||
+      e?.targetChannel === "messenger" ||
+      e?.targetChannel === "desktop"
+        ? e.targetChannel
+        : undefined;
+    await postPrincipalInform({
+      body,
       title: typeof e?.title === "string" ? e.title : undefined,
-      mode: e?.mode === "text" || e?.mode === "markdown" || e?.mode === "structured" ? e.mode : undefined,
-      priority: e?.priority === "high" ? "high" : "normal",
+      tier,
+      targetChannel,
       idempotencyKey: typeof e?.idempotencyKey === "string" ? e.idempotencyKey : undefined,
       sessionId: resolveSessionId(ctx),
       sessionTitle: resolveSessionTitle(pi, ctx),
@@ -495,10 +514,10 @@ export default function (pi: ExtensionAPI): void {
       "Session finished.";
     const interactive = isInteractiveSession(ctx);
     const sessionId = resolveSessionId(ctx);
-    await postPrincipalNotify({
+    await postPrincipalInform({
       title: interactive ? "Interactive session finished" : "Background session finished",
-      text: summary.slice(0, 600),
-      mode: "structured",
+      body: summary.slice(0, 600),
+      tier: "work_complete",
       idempotencyKey: `omp-stop:${sessionId ?? "anon"}:${Date.now()}`,
       sessionId,
       sessionTitle: resolveSessionTitle(pi, ctx),

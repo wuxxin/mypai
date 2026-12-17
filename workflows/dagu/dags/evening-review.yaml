@@ -15,25 +15,27 @@ env:
 
 steps:
   - name: seed_evening_review
-    description: "Open interactive StateLog EveningReview conversation via Principal Gateway (:22085)"
+    description: "Open interactive StateLog EveningReview inform with conversation seed via Principal Gateway (:22085)"
     run: |
       set -euo pipefail
       jq -n \
         --arg run_id "${DAG_RUN_ID}" \
         '{
           source: "dagu:evening-review",
-          topic: "Evening Review (StateLog)",
-          message: "🌙 **Evening Review (22:00)** — Reply to start your StateLog EveningReview (3-block mood check-in & daily summary).",
-          markdown: true,
-          ttl_seconds: 14400,
+          tier: "info",
+          title: "Evening Review (StateLog)",
+          body: "🌙 **Evening Review (22:00)** — Reply to start your StateLog EveningReview (3-block mood check-in & daily summary).",
+          conversation_seed: {
+            topic: "Evening Review (StateLog)",
+            context_ref: {dag: "evening-review", run_id: $run_id, intent: "StateLog/EveningReview"}
+          },
           idempotency_key: "dagu:evening-review:\($run_id)",
           caller_type: "workflow",
           session_id: "dagu:evening-review:\($run_id)",
-          session_title: "Evening Review (StateLog)",
-          context_ref: {dag: "evening-review", run_id: $run_id, intent: "StateLog/EveningReview"}
+          session_title: "Evening Review (StateLog)"
         }' \
         | http --check-status --body --timeout=15 POST \
-            "${consts.PRINCIPAL_GATEWAY}/v1/conversations/start" \
+            "${consts.PRINCIPAL_GATEWAY}/v1/informs" \
             "Authorization:Bearer ${PRINCIPAL_GATEWAY_TOKEN}" \
             "X-MyPAI-Caller-Type:workflow" \
             "X-MyPAI-Session-Id:dagu:evening-review:${DAG_RUN_ID}" \

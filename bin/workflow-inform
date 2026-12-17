@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# workflow-notify - Thin workflow wrapper over principal-notify with DAG source, Run field, and idempotency key.
-# Usage: workflow-notify [--step STEP_NAME] [--title TITLE] [--description TEXT] [--voice TEXT] [principal-notify args...]
+# workflow-inform - Thin workflow wrapper over principal-inform with DAG source, Run field, and idempotency key.
+# Usage: workflow-inform [--step STEP_NAME] [--title TITLE] [--body TEXT] [--voice-text TEXT] [principal-inform args...]
 
-step_name="notify"
+step_name="inform"
 dag_name="${DAG_NAME:-dagu}"
 dag_run_id="${DAG_RUN_ID:-manual}"
 gateway_url="${PRINCIPAL_GATEWAY_URL:-http://127.0.0.1:22085}"
@@ -35,7 +35,7 @@ while [[ $# -gt 0 ]]; do
         shift 2
         ;;
     -h | --help)
-        echo "Usage: workflow-notify [--step NAME] [principal-notify flags...]"
+        echo "Usage: workflow-inform [--step NAME] [principal-inform flags...]"
         exit 0
         ;;
     *)
@@ -51,7 +51,7 @@ export MYPAI_SESSION_ID="${MYPAI_SESSION_ID:-dagu:${dag_name}:${dag_run_id}}"
 export MYPAI_SESSION_TITLE="${MYPAI_SESSION_TITLE:-${dag_name} (${step_name})}"
 
 cmd=(
-    "${WORKFLOW_NOTIFY_BIN:-principal-notify}"
+    "${WORKFLOW_INFORM_BIN:-principal-inform}"
     --gateway-url "$gateway_url"
     --source "dagu:${dag_name}"
     --idempotency-key "dagu:${dag_name}:${dag_run_id}:${step_name}"

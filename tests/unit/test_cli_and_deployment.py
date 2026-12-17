@@ -673,3 +673,32 @@ def test_membank_ctl_exits_nonzero_on_write_failure(tmp_path: Path) -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_zero_legacy_principal_source_or_notify_refs_in_callers() -> None:
+    """Phase 8 M1: callers consolidate on MYPAI_CALLER_SOURCE, /v1/informs, and principal-inform/workflow-inform."""
+    forbidden = (
+        "MYPAI_PRINCIPAL_SOURCE",
+        "principal-notify",
+        "workflow-notify",
+        "/v1/notifications",
+        "/v1/conversations/start",
+    )
+    roots = (
+        REPO_ROOT / "bin",
+        REPO_ROOT / "src" / "mypai" / "mcp",
+        REPO_ROOT / "src" / "omp-extensions",
+        REPO_ROOT / "gemini",
+        REPO_ROOT / "omp" / "agent" / "prompts",
+    )
+    violations: list[str] = []
+    for root_dir in roots:
+        for path in sorted(root_dir.rglob("*")):
+            if not path.is_file() or "__pycache__" in path.parts or path.suffix == ".pyc":
+                continue
+            text = path.read_text(encoding="utf-8")
+            for lineno, line in enumerate(text.splitlines(), start=1):
+                for needle in forbidden:
+                    if needle in line:
+                        violations.append(f"{path.relative_to(REPO_ROOT)}:{lineno}: {needle!r}")
+    assert violations == [], "Legacy Phase 7 caller refs found:\n" + "\n".join(violations)

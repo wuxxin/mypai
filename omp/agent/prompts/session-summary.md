@@ -1,4 +1,4 @@
-Internal maintenance (do NOT call `principal_notify`, `principal_ask_question`, or `principal_react`):
+Internal maintenance (do NOT call `principal_inform`, `principal_ask_question`, or `principal_react`):
 Summarize our conversation so far for long-term recall.
 Respond ONLY with valid JSON of the form:
 

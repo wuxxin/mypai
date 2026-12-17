@@ -63,18 +63,17 @@ steps:
   - name: notify_done
     depends:
       - review_and_verify
-    description: "Notify principal via Principal Gateway (:22085) upon completion"
+    description: "Inform principal via Principal Gateway (:22085) upon completion"
     run: |
       set -euo pipefail
       review_summary="$(printf '%s' "${REVIEW_RESULT}" | jq -r '.outputs.REVIEW_SUMMARY // ""')"
-      workflow-notify \
+      workflow-inform \
         --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
         --step notify_done \
-        --icon "🚀" \
-        --title "Hybrid Coding Complete" \
-        --markdown \
+        --tier work_complete \
+        --title "🚀 Hybrid Coding Complete" \
         --field "Task=${TASK}" \
-        --description "${review_summary}"
+        --body "${review_summary}"
 ---
 name: scout_spec_local
 description: "Local Strata omp scout sub-DAG pinned to mypai-dagu-local (lane=local)"
