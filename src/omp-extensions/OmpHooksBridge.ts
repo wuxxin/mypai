@@ -753,7 +753,8 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
         title: `Headless tool approval: ${ccName}`,
         summary: ask.parsed.reason ?? `Allow headless tool call ${ccName}?`,
         idempotencyKey: `omp-pretool:${info.toolCallId || Date.now()}`,
-        metadata: { tool: ccName, session_id: resolveSessionId(ctx), mode: "headless" },
+        sessionId: resolveSessionId(ctx),
+        metadata: { tool: ccName, mode: "headless" },
       });
       if (remote?.status === "approved") {
         log({ hook: hookName(ask.reg.command), cc: "PreToolUse", tool: info.name, note: "ask→approved (principal)" });

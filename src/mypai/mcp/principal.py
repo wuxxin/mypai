@@ -1,8 +1,8 @@
 """principal-mcp: stdio MCP server for mypai-principal-gateway (:22085) I/O.
 
-Routes notifications, approvals, questions, reactions, and proactive conversations
-through mypai-principal-gateway (which dispatches to GNOME Desktop, Signal, or both
-based on principal presence, DND state, and risk).
+Routes informs, approvals, questions, and reactions through mypai-principal-gateway
+(which dispatches to GNOME Desktop, Signal, or both based on principal presence,
+DND state, sticky channel, and risk).
 """
 
 from __future__ import annotations
@@ -24,11 +24,7 @@ from mypai.defaults import (
 
 
 def _default_principal_source() -> str:
-    return (
-        os.environ.get("MYPAI_PRINCIPAL_SOURCE", "").strip()
-        or os.environ.get("MYPAI_CALLER_SOURCE", "").strip()
-        or "principal-mcp"
-    )
+    return os.environ.get("MYPAI_CALLER_SOURCE", "").strip() or "principal-mcp"
 
 
 def _caller_meta_fields() -> dict[str, str]:
@@ -45,7 +41,8 @@ def _caller_meta_fields() -> dict[str, str]:
 def _resolve_session_fields(
     session_id: str | None = None,
     session_title: str | None = None,
-) -> tuple[str | None, str | None]:
+    session_name: str | None = None,
+) -> tuple[str | None, str | None, str | None]:
     raw_sid = session_id if session_id is not None else os.environ.get("MYPAI_SESSION_ID")
     eff_sid = raw_sid.strip()[:128] if isinstance(raw_sid, str) and raw_sid.strip() else None
     raw_title = (
@@ -56,7 +53,9 @@ def _resolve_session_fields(
         if isinstance(raw_title, str) and raw_title.strip()
         else None
     )
-    return eff_sid, eff_title
+    raw_name = session_name if session_name is not None else os.environ.get("MYPAI_SESSION_NAME")
+    eff_name = raw_name.strip()[:128] if isinstance(raw_name, str) and raw_name.strip() else None
+    return eff_sid, eff_title, eff_name
 
 
 def _ascii_header_value(value: str) -> str:
@@ -67,6 +66,36 @@ def _ascii_header_value(value: str) -> str:
         .decode("ascii")
         .strip()
     )
+
+
+def _normalize_fields(
+    fields: list[tuple[str, str]] | list[list[str]] | dict[str, str] | None,
+) -> list[list[str]]:
+    if not fields:
+        return []
+    if isinstance(fields, dict):
+        return [[str(k), str(v)] for k, v in fields.items()]
+    out: list[list[str]] = []
+    for item in fields:
+        if len(item) != 2:
+            raise ValueError("Each fields entry must be a [key, value] pair")
+        out.append([str(item[0]), str(item[1])])
+    return out
+
+
+def _attach_session_payload(
+    payload: dict[str, Any],
+    *,
+    session_id: str | None,
+    session_title: str | None,
+    session_name: str | None,
+) -> None:
+    if session_id:
+        payload["session_id"] = session_id
+    if session_title:
+        payload["session_title"] = session_title
+    if session_name:
+        payload["session_name"] = session_name
 
 
 class PrincipalGatewayClient:
@@ -95,6 +124,7 @@ class PrincipalGatewayClient:
         *,
         session_id: str | None = None,
         session_title: str | None = None,
+        session_name: str | None = None,
     ) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
         if self.bearer_token:
@@ -109,6 +139,10 @@ class PrincipalGatewayClient:
             ascii_title = _ascii_header_value(session_title)
             if ascii_title:
                 headers["X-MyPAI-Session-Title"] = ascii_title
+        if session_name:
+            ascii_name = _ascii_header_value(session_name)
+            if ascii_name:
+                headers["X-MyPAI-Session-Name"] = ascii_name
         return headers
 
     async def _request(
@@ -121,6 +155,7 @@ class PrincipalGatewayClient:
         idempotency_key: str | None = None,
         session_id: str | None = None,
         session_title: str | None = None,
+        session_name: str | None = None,
         timeout: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
     ) -> dict[str, Any]:
         url = f"{self.base_url}{path}"
@@ -135,6 +170,7 @@ class PrincipalGatewayClient:
                         idempotency_key,
                         session_id=session_id,
                         session_title=session_title,
+                        session_name=session_name,
                     ),
                 )
             except httpx.HTTPError as exc:
@@ -162,64 +198,102 @@ class PrincipalGatewayClient:
             payload["remove"] = True
         return await self._request("POST", "/v1/reactions", json_body=payload, timeout=10.0)
 
-    async def notify(
+    async def inform(
         self,
-        text: str = "",
+        body: str = "",
         *,
-        mode: Literal["text", "markdown", "structured"] = "text",
         title: str | None = None,
-        description: str = "",
-        icon: str = "",
-        fields: dict[str, str] | None = None,
-        footer: str = "",
-        spoiler: str = "",
-        markdown: bool = False,
+        fields: list[tuple[str, str]] | list[list[str]] | dict[str, str] | None = None,
+        tier: Literal["work_complete", "alert", "info"] = "info",
+        interaction_mode: Literal["none", "confirm", "reactions"] = "none",
+        reaction_actions: dict[str, dict[str, Any]] | None = None,
+        follow_up: dict[str, Any] | None = None,
+        conversation_seed: dict[str, Any] | None = None,
         attachments: list[str] | None = None,
-        voice_text: str = "",
+        ui_surface: dict[str, Any] | None = None,
+        link_preview: dict[str, Any] | None = None,
+        render_preview_card: bool = False,
+        voice_note: bool = False,
+        view_once: bool = False,
+        no_urgent: bool = False,
+        voice_text: str | None = None,
         voice: str | None = None,
         voice_model: str | None = None,
-        idempotency_key: str | None = None,
+        target_channel: Literal["auto", "messenger", "desktop"] = "auto",
+        unread_timeout_seconds: int | None = None,
+        on_unread_timeout: Literal["callback", "escalate_messenger", "noop"] = "noop",
+        unread_timeout_action: dict[str, Any] | None = None,
         source: str | None = None,
-        ui_surface: dict[str, Any] | None = None,
+        idempotency_key: str | None = None,
         session_id: str | None = None,
         session_title: str | None = None,
+        session_name: str | None = None,
+        metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        eff_sid, eff_title = _resolve_session_fields(session_id, session_title)
+        eff_sid, eff_title, eff_name = _resolve_session_fields(
+            session_id, session_title, session_name
+        )
         payload: dict[str, Any] = {
-            "mode": mode,
-            "text": text,
-            "spoiler": spoiler,
-            "markdown": markdown,
-            "attachments": attachments or [],
-            "idempotency_key": idempotency_key,
+            "body": body,
+            "tier": tier,
+            "interaction_mode": interaction_mode,
+            "target_channel": target_channel,
+            "on_unread_timeout": on_unread_timeout,
+            "attachments": list(attachments or []),
             "source": source or _default_principal_source(),
             **_caller_meta_fields(),
         }
-        if eff_sid:
-            payload["session_id"] = eff_sid
-        if eff_title:
-            payload["session_title"] = eff_title
-        if voice_text.strip():
+        if title is not None:
+            payload["title"] = title
+        norm_fields = _normalize_fields(fields)
+        if norm_fields:
+            payload["fields"] = norm_fields
+        if reaction_actions is not None:
+            payload["reaction_actions"] = reaction_actions
+        if follow_up is not None:
+            payload["follow_up"] = follow_up
+        if conversation_seed is not None:
+            payload["conversation_seed"] = conversation_seed
+        if ui_surface is not None:
+            payload["ui_surface"] = ui_surface
+        if link_preview is not None:
+            payload["link_preview"] = link_preview
+        if render_preview_card:
+            payload["render_preview_card"] = True
+        if voice_note:
+            payload["voice_note"] = True
+        if view_once:
+            payload["view_once"] = True
+        if no_urgent:
+            payload["no_urgent"] = True
+        if voice_text and voice_text.strip():
             payload["voice_text"] = voice_text.strip()
             if voice:
                 payload["voice"] = voice
             if voice_model:
                 payload["voice_model"] = voice_model
-        if ui_surface is not None:
-            payload["ui_surface"] = ui_surface
-        if title is not None:
-            payload["title"] = title
-            payload["description"] = description or text
-            payload["icon"] = icon
-            payload["fields"] = fields or {}
-            payload["footer"] = footer
+        if unread_timeout_seconds is not None:
+            payload["unread_timeout_seconds"] = unread_timeout_seconds
+        if unread_timeout_action is not None:
+            payload["unread_timeout_action"] = unread_timeout_action
+        if idempotency_key is not None:
+            payload["idempotency_key"] = idempotency_key
+        if metadata is not None:
+            payload["metadata"] = metadata
+        _attach_session_payload(
+            payload,
+            session_id=eff_sid,
+            session_title=eff_title,
+            session_name=eff_name,
+        )
         return await self._request(
             "POST",
-            "/v1/notifications",
+            "/v1/informs",
             json_body=payload,
             idempotency_key=idempotency_key,
             session_id=eff_sid,
             session_title=eff_title,
+            session_name=eff_name,
             timeout=DEFAULT_HTTP_TIMEOUT_SECONDS,
         )
 
@@ -233,13 +307,20 @@ class PrincipalGatewayClient:
         default_option: str | None = None,
         mode: Literal["wait", "async"] = "wait",
         ttl_seconds: int = DEFAULT_APPROVAL_TTL_SECONDS,
+        target_channel: Literal["auto", "messenger", "desktop"] = "auto",
+        on_timeout: Literal["park", "expire"] = "park",
+        max_parked_seconds: int | None = None,
         idempotency_key: str | None = None,
         source: str | None = None,
         ui_surface: dict[str, Any] | None = None,
         session_id: str | None = None,
         session_title: str | None = None,
+        session_name: str | None = None,
+        metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        eff_sid, eff_title = _resolve_session_fields(session_id, session_title)
+        eff_sid, eff_title, eff_name = _resolve_session_fields(
+            session_id, session_title, session_name
+        )
         opts = list(options or [])
         timeout = float(ttl_seconds) + 15.0 if mode == "wait" else DEFAULT_HTTP_TIMEOUT_SECONDS
         payload: dict[str, Any] = {
@@ -251,15 +332,23 @@ class PrincipalGatewayClient:
             "default_option": default_option,
             "mode": mode,
             "ttl_seconds": ttl_seconds,
+            "target_channel": target_channel,
+            "on_timeout": on_timeout,
             "idempotency_key": idempotency_key,
             **_caller_meta_fields(),
         }
-        if eff_sid:
-            payload["session_id"] = eff_sid
-        if eff_title:
-            payload["session_title"] = eff_title
+        if max_parked_seconds is not None:
+            payload["max_parked_seconds"] = max_parked_seconds
         if ui_surface is not None:
             payload["ui_surface"] = ui_surface
+        if metadata is not None:
+            payload["metadata"] = metadata
+        _attach_session_payload(
+            payload,
+            session_id=eff_sid,
+            session_title=eff_title,
+            session_name=eff_name,
+        )
         return await self._request(
             "POST",
             "/v1/asks",
@@ -267,10 +356,11 @@ class PrincipalGatewayClient:
             idempotency_key=idempotency_key,
             session_id=eff_sid,
             session_title=eff_title,
+            session_name=eff_name,
             timeout=timeout,
         )
 
-    async def ask_approval(
+    async def request_approval(
         self,
         *,
         title: str,
@@ -278,13 +368,22 @@ class PrincipalGatewayClient:
         risk: Literal["normal", "high"] = "normal",
         mode: Literal["wait", "async"] = "wait",
         ttl_seconds: int = DEFAULT_APPROVAL_TTL_SECONDS,
+        target_channel: Literal["auto", "messenger", "desktop"] = "auto",
+        on_timeout: Literal["park", "expire"] | None = None,
+        max_parked_seconds: int | None = None,
         callback_url: str | None = None,
+        action_hash: str | None = None,
         idempotency_key: str | None = None,
         source: str | None = None,
+        ui_surface: dict[str, Any] | None = None,
         session_id: str | None = None,
         session_title: str | None = None,
+        session_name: str | None = None,
+        metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        eff_sid, eff_title = _resolve_session_fields(session_id, session_title)
+        eff_sid, eff_title, eff_name = _resolve_session_fields(
+            session_id, session_title, session_name
+        )
         timeout = float(ttl_seconds) + 15.0 if mode == "wait" else DEFAULT_HTTP_TIMEOUT_SECONDS
         payload: dict[str, Any] = {
             "source": source or _default_principal_source(),
@@ -293,14 +392,27 @@ class PrincipalGatewayClient:
             "risk": risk,
             "mode": mode,
             "ttl_seconds": ttl_seconds,
+            "target_channel": target_channel,
             "callback_url": callback_url,
             "idempotency_key": idempotency_key,
             **_caller_meta_fields(),
         }
-        if eff_sid:
-            payload["session_id"] = eff_sid
-        if eff_title:
-            payload["session_title"] = eff_title
+        if on_timeout is not None:
+            payload["on_timeout"] = on_timeout
+        if max_parked_seconds is not None:
+            payload["max_parked_seconds"] = max_parked_seconds
+        if action_hash is not None:
+            payload["action_hash"] = action_hash
+        if ui_surface is not None:
+            payload["ui_surface"] = ui_surface
+        if metadata is not None:
+            payload["metadata"] = metadata
+        _attach_session_payload(
+            payload,
+            session_id=eff_sid,
+            session_title=eff_title,
+            session_name=eff_name,
+        )
         return await self._request(
             "POST",
             "/v1/approvals",
@@ -308,49 +420,13 @@ class PrincipalGatewayClient:
             idempotency_key=idempotency_key,
             session_id=eff_sid,
             session_title=eff_title,
+            session_name=eff_name,
             timeout=timeout,
         )
 
     async def list_approvals(self, *, status: str | None = None) -> dict[str, Any]:
         params = {"status": status} if status else None
         return await self._request("GET", "/v1/approvals", params=params, timeout=10.0)
-
-    async def start_conversation(
-        self,
-        *,
-        topic: str,
-        message: str,
-        context_ref: dict[str, Any] | None = None,
-        ttl_seconds: int | None = None,
-        idempotency_key: str | None = None,
-        source: str | None = None,
-        session_id: str | None = None,
-        session_title: str | None = None,
-    ) -> dict[str, Any]:
-        eff_sid, eff_title = _resolve_session_fields(session_id, session_title)
-        payload: dict[str, Any] = {
-            "source": source or _default_principal_source(),
-            "topic": topic,
-            "message": message,
-            "context_ref": context_ref or {},
-            "idempotency_key": idempotency_key,
-            **_caller_meta_fields(),
-        }
-        if eff_sid:
-            payload["session_id"] = eff_sid
-        if eff_title:
-            payload["session_title"] = eff_title
-        if ttl_seconds is not None:
-            payload["ttl_seconds"] = ttl_seconds
-        return await self._request(
-            "POST",
-            "/v1/conversations/start",
-            json_body=payload,
-            idempotency_key=idempotency_key,
-            session_id=eff_sid,
-            session_title=eff_title,
-            timeout=DEFAULT_HTTP_TIMEOUT_SECONDS,
-        )
 
 
 def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
@@ -359,55 +435,75 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
     mcp = MCPServer("principal-mcp")
 
     @mcp.tool()
-    async def principal_notify(
-        text: str = "",
-        mode: Literal["text", "markdown", "structured"] = "text",
+    async def principal_inform(
+        body: str = "",
         title: str | None = None,
-        description: str = "",
-        icon: str = "",
-        fields: dict[str, str] | None = None,
-        footer: str = "",
-        spoiler: str = "",
-        markdown: bool = False,
+        fields: list[tuple[str, str]] | list[list[str]] | dict[str, str] | None = None,
+        tier: Literal["work_complete", "alert", "info"] = "info",
+        interaction_mode: Literal["none", "confirm", "reactions"] = "none",
+        reaction_actions: dict[str, dict[str, Any]] | None = None,
+        follow_up: dict[str, Any] | None = None,
+        conversation_seed: dict[str, Any] | None = None,
         attachments: list[str] | None = None,
-        voice_text: str = "",
+        ui_surface: dict[str, Any] | None = None,
+        link_preview: dict[str, Any] | None = None,
+        render_preview_card: bool = False,
+        voice_note: bool = False,
+        view_once: bool = False,
+        no_urgent: bool = False,
+        voice_text: str | None = None,
         voice: str | None = None,
         voice_model: str | None = None,
-        idempotency_key: str | None = None,
+        target_channel: Literal["auto", "messenger", "desktop"] = "auto",
+        unread_timeout_seconds: int | None = None,
+        on_unread_timeout: Literal["callback", "escalate_messenger", "noop"] = "noop",
+        unread_timeout_action: dict[str, Any] | None = None,
         source: str | None = None,
-        ui_surface: dict[str, Any] | None = None,
+        idempotency_key: str | None = None,
         session_id: str | None = None,
         session_title: str | None = None,
+        session_name: str | None = None,
+        metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Send a principal notification in plain text, Markdown->styled, or structured card mode (optional spoiler / TTS voice note).
+        """Send a unified principal inform via mypai-principal-gateway (:22085/v1/informs).
 
-        For mode='structured', pass `fields` as a flat string->string object (e.g.
-        {"Router": "15 models", "Dagu": "3 DAGs"}), never a list of {name, value} items.
-        Pass `voice_text` (alone for audio-only, or alongside `text`/`title` for atomic audio+text)
-        to synthesize a gateway-native TTS voice note via `:21080/v1/audio/speech`.
-        Leave `source` unset to inherit $MYPAI_PRINCIPAL_SOURCE / $MYPAI_CALLER_SOURCE cleanly.
-        Optional `ui_surface` reserves a structured A2UI payload for Phase 7 rich UI rendering.
-        Example: {"mode": "structured", "title": "Nightly Backup", "fields": {"Status": "OK", "Size": "1.2 GB"}}
+        Supports plain/Markdown `body`, optional `title` and `fields` (`[["Key", "Value"], ...]`
+        or flat `{"Key": "Value"}`), `tier` (`work_complete`, `alert`, `info`), interactive
+        actions (`interaction_mode`, `reaction_actions`, `follow_up`), passive reply context
+        (`conversation_seed`), `attachments`, `ui_surface`, `link_preview`, `voice_text`/`voice`
+        TTS synthesis, `target_channel` (`auto`, `messenger`, `desktop`), and unread timeouts.
+        Leave `source` unset to inherit `$MYPAI_CALLER_SOURCE` cleanly.
+        Example: {"title": "Nightly Backup", "body": "Snapshot completed.", "fields": [["Status", "OK"]], "tier": "info"}
         """
-        return await gw.notify(
-            text,
-            mode=mode,
+        return await gw.inform(
+            body,
             title=title,
-            description=description,
-            icon=icon,
             fields=fields,
-            footer=footer,
-            spoiler=spoiler,
-            markdown=markdown,
+            tier=tier,
+            interaction_mode=interaction_mode,
+            reaction_actions=reaction_actions,
+            follow_up=follow_up,
+            conversation_seed=conversation_seed,
             attachments=attachments,
+            ui_surface=ui_surface,
+            link_preview=link_preview,
+            render_preview_card=render_preview_card,
+            voice_note=voice_note,
+            view_once=view_once,
+            no_urgent=no_urgent,
             voice_text=voice_text,
             voice=voice,
             voice_model=voice_model,
-            idempotency_key=idempotency_key,
+            target_channel=target_channel,
+            unread_timeout_seconds=unread_timeout_seconds,
+            on_unread_timeout=on_unread_timeout,
+            unread_timeout_action=unread_timeout_action,
             source=source,
-            ui_surface=ui_surface,
+            idempotency_key=idempotency_key,
             session_id=session_id,
             session_title=session_title,
+            session_name=session_name,
+            metadata=metadata,
         )
 
     @mcp.tool()
@@ -419,19 +515,22 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
         default_option: str | None = None,
         mode: Literal["wait", "async"] = "wait",
         ttl_seconds: int = DEFAULT_APPROVAL_TTL_SECONDS,
+        target_channel: Literal["auto", "messenger", "desktop"] = "auto",
+        on_timeout: Literal["park", "expire"] = "park",
+        max_parked_seconds: int | None = None,
         idempotency_key: str | None = None,
         source: str | None = None,
         ui_surface: dict[str, Any] | None = None,
         session_id: str | None = None,
         session_title: str | None = None,
+        session_name: str | None = None,
     ) -> dict[str, Any]:
         """Ask the principal a structured or free-text question via mypai-principal-gateway (:22085).
 
-        The gateway routes to GNOME Desktop (inline choices or Libadwaita dialog), Signal
-        (native poll for 2+ options or text prompt), or a delegated controller based on presence.
-        Pass `options` as 2+ strings for multiple-choice, or omit `options` for free-text.
-        Prefer `mode='async'` from `principal-chat` so the answer arrives as the next turn.
-        Optional `ui_surface` reserves a structured A2UI payload for Phase 7 rich UI rendering.
+        The gateway routes to GNOME Desktop, Signal, or WebUI based on `target_channel` and
+        principal presence. Pass `options` as 2+ strings for multiple-choice, or omit `options`
+        for free-text. Prefer `mode='async'` from `principal-chat` so the answer arrives as the
+        next turn.
         Example: {"question": "Deploy now?", "options": ["Deploy", "Wait"], "mode": "async", "ttl_seconds": 300}
         """
         normalized_options = list(options or [])
@@ -450,41 +549,55 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
             default_option=default_option,
             mode=mode,
             ttl_seconds=ttl_seconds,
+            target_channel=target_channel,
+            on_timeout=on_timeout,
+            max_parked_seconds=max_parked_seconds,
             idempotency_key=idempotency_key,
             source=source,
             ui_surface=ui_surface,
             session_id=session_id,
             session_title=session_title,
+            session_name=session_name,
         )
 
     @mcp.tool()
-    async def principal_ask_approval(
+    async def principal_request_approval(
         title: str,
         summary: str,
         risk: Literal["normal", "high"] = "normal",
         mode: Literal["wait", "async"] = "wait",
         ttl_seconds: int = DEFAULT_APPROVAL_TTL_SECONDS,
+        target_channel: Literal["auto", "messenger", "desktop"] = "auto",
+        on_timeout: Literal["park", "expire"] | None = None,
+        max_parked_seconds: int | None = None,
         callback_url: str | None = None,
         idempotency_key: str | None = None,
         source: str | None = None,
+        ui_surface: dict[str, Any] | None = None,
         session_id: str | None = None,
         session_title: str | None = None,
+        session_name: str | None = None,
     ) -> dict[str, Any]:
         """Request explicit principal approval via gateway; supports blocking wait or async webhook.
 
         Example: {"title": "Push branch", "summary": "git push origin feature/m1", "risk": "normal", "mode": "wait", "ttl_seconds": 300}
         """
-        return await gw.ask_approval(
+        return await gw.request_approval(
             title=title,
             summary=summary,
             risk=risk,
             mode=mode,
             ttl_seconds=ttl_seconds,
+            target_channel=target_channel,
+            on_timeout=on_timeout,
+            max_parked_seconds=max_parked_seconds,
             callback_url=callback_url,
             idempotency_key=idempotency_key,
             source=source,
+            ui_surface=ui_surface,
             session_id=session_id,
             session_title=session_title,
+            session_name=session_name,
         )
 
     @mcp.tool()
@@ -494,32 +607,6 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
         Example: {"status": "pending"}
         """
         return await gw.list_approvals(status=status)
-
-    @mcp.tool()
-    async def principal_start_conversation(
-        topic: str,
-        message: str,
-        context_ref: dict[str, Any] | None = None,
-        ttl_seconds: int | None = None,
-        idempotency_key: str | None = None,
-        source: str | None = None,
-        session_id: str | None = None,
-        session_title: str | None = None,
-    ) -> dict[str, Any]:
-        """Send a proactive opener to the principal and persist its conversation seed (0 omp RAM until reply).
-
-        Example: {"topic": "morning-brief", "message": "3 tasks ready for review. Want details?", "context_ref": {"source": "dagu"}}
-        """
-        return await gw.start_conversation(
-            topic=topic,
-            message=message,
-            context_ref=context_ref,
-            ttl_seconds=ttl_seconds,
-            idempotency_key=idempotency_key,
-            source=source,
-            session_id=session_id,
-            session_title=session_title,
-        )
 
     @mcp.tool()
     async def principal_react(

@@ -25,7 +25,7 @@ steps:
   - name: seed_conversation
     depends:
       - synthesize_digest
-    description: "Post proactive Markdown conversation seed to Principal Gateway (:22085)"
+    description: "Post proactive Daily Digest inform with conversation seed to Principal Gateway (:22085)"
     run: |
       set -euo pipefail
       jq -n \
@@ -33,18 +33,20 @@ steps:
         --arg digest "${DIGEST}" \
         '{
           source: "dagu:daily-digest",
-          topic: "Daily LifeOS Digest & Morning Review",
-          message: $digest,
-          markdown: true,
-          ttl_seconds: 43200,
+          tier: "info",
+          title: "Daily LifeOS Digest & Morning Review",
+          body: $digest,
+          conversation_seed: {
+            topic: "Daily LifeOS Digest & Morning Review",
+            context_ref: {dag: "daily-digest", run_id: $run_id, intent: "StateLog/MorningReview"}
+          },
           idempotency_key: "dagu:daily-digest:\($run_id)",
           caller_type: "workflow",
           session_id: "dagu:daily-digest:\($run_id)",
-          session_title: "Daily LifeOS Digest & Morning Review",
-          context_ref: {dag: "daily-digest", run_id: $run_id, intent: "StateLog/MorningReview"}
+          session_title: "Daily LifeOS Digest & Morning Review"
         }' \
         | http --check-status --body --timeout=15 POST \
-            "${consts.PRINCIPAL_GATEWAY}/v1/conversations/start" \
+            "${consts.PRINCIPAL_GATEWAY}/v1/informs" \
             "Authorization:Bearer ${PRINCIPAL_GATEWAY_TOKEN}" \
             "X-MyPAI-Caller-Type:workflow" \
             "X-MyPAI-Session-Id:dagu:daily-digest:${DAG_RUN_ID}" \

@@ -263,3 +263,14 @@ def test_mypai_install_hooks_binary_parity_with_bin_dir() -> None:
 
     # D4-9: hooks.install cleans stale DAGs before copying workflows/dagu/dags
     assert 'rm -rf "$HOME/.config/dagu/dags"' in install_blob
+
+    # Phase 8 M1: retired principal-notify / workflow-notify removed from install lists, kept in uninstall cleanup
+    uninstall_blob = "\n".join(hooks.get("uninstall") or [])
+    host_uninstall_blob = "\n".join(hooks.get("host_uninstall") or [])
+    for retired in ("principal-notify", "workflow-notify"):
+        assert retired not in install_blob, f"Retired {retired} still in hooks.install"
+        assert retired not in host_install_blob, f"Retired {retired} still in hooks.host_install"
+        assert retired in uninstall_blob, f"Retired {retired} missing from hooks.uninstall cleanup"
+    assert "principal-notify" in host_uninstall_blob
+    assert "principal-inform" in install_blob and "principal-inform" in host_install_blob
+    assert "workflow-inform" in install_blob

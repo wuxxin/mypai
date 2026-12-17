@@ -1,0 +1,321 @@
+#!/usr/bin/env python3
+"""CLI helper to send unified informs via mypai-principal-gateway (:22085/v1/informs).
+
+Supports plain or Markdown ``body`` (positional, ``--body``, ``-f/--file``, or stdin),
+optional ``--title`` and repeatable ``--field KEY=VALUE`` pairs, ``--tier``,
+``--target-channel``, attachments, interactive reactions/follow-ups, conversation seeds,
+and gateway-native TTS ``--voice-text`` / ``--voice``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+
+def _bootstrap_src() -> None:
+    try:
+        import mypai  # noqa: F401
+
+        return
+    except ImportError:
+        pass
+    xdg_data = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
+    for candidate in (xdg_data / "mypai" / "src", Path(__file__).resolve().parent.parent / "src"):
+        if candidate.is_dir() and str(candidate) not in sys.path:
+            sys.path.insert(0, str(candidate))
+
+
+_bootstrap_src()
+
+from mypai.defaults import (  # noqa: E402
+    DEFAULT_GATEWAY_URL,
+    DEFAULT_HTTP_TIMEOUT_SECONDS,
+    resolve_gateway_token,
+)
+
+
+def _parse_fields(raw_fields: list[str]) -> list[list[str]]:
+    parsed: list[list[str]] = []
+    for item in raw_fields:
+        if "=" not in item:
+            raise ValueError(f"Invalid --field '{item}' (expected KEY=VALUE)")
+        k, v = item.split("=", 1)
+        parsed.append([k.strip(), v.strip()])
+    return parsed
+
+
+def _parse_json_arg(raw: str | None, flag: str) -> Any:
+    if raw is None:
+        return None
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON for {flag}: {exc}") from exc
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Send a unified inform via mypai-principal-gateway"
+    )
+    parser.add_argument(
+        "message",
+        nargs="*",
+        help="Inform body text (use '-' or omit with piped stdin to read from stdin)",
+    )
+    parser.add_argument(
+        "-b",
+        "--body",
+        dest="body_flag",
+        default="",
+        help="Inform body text (alternative to positional args; use '-' to read from stdin)",
+    )
+    parser.add_argument(
+        "-f",
+        "--file",
+        dest="body_file",
+        default=None,
+        help="Read inform body text from UTF-8 file (avoids shell quoting issues)",
+    )
+    parser.add_argument("--title", default=None, help="Optional inform title")
+    parser.add_argument(
+        "--tier",
+        choices=("work_complete", "alert", "info"),
+        default="info",
+        help="Inform tier (default: info)",
+    )
+    parser.add_argument(
+        "--field",
+        action="append",
+        default=[],
+        metavar="KEY=VALUE",
+        help="Key/value metadata field (repeatable)",
+    )
+    parser.add_argument(
+        "--interaction-mode",
+        choices=("none", "confirm", "reactions"),
+        default="none",
+        help="Interactive reaction mode (default: none)",
+    )
+    parser.add_argument(
+        "--reaction-actions",
+        default=None,
+        help="JSON mapping emoji -> InformAction for interaction_mode=reactions",
+    )
+    parser.add_argument(
+        "--follow-up",
+        default=None,
+        help="JSON InformAction for 👍 in interaction_mode=confirm",
+    )
+    parser.add_argument(
+        "--conversation-seed",
+        default=None,
+        help="JSON ConversationSeed {topic, context_ref?, system_hint?}",
+    )
+    parser.add_argument(
+        "-a", "--attachment", action="append", default=[], help="Attachment file path or AT- id"
+    )
+    parser.add_argument("--ui-surface", default=None, help="JSON UiSurface payload")
+    parser.add_argument("--link-preview", default=None, help="JSON LinkPreviewSpec payload")
+    parser.add_argument("--render-preview-card", action="store_true")
+    parser.add_argument("--voice-note", action="store_true")
+    parser.add_argument("--view-once", action="store_true")
+    parser.add_argument("--no-urgent", action="store_true")
+    parser.add_argument(
+        "--voice-text",
+        dest="voice_text",
+        default="",
+        help="Synthesize spoken audio via gateway TTS (:21080/v1/audio/speech)",
+    )
+    parser.add_argument("--voice", default=None, help="Optional TTS voice name override")
+    parser.add_argument("--voice-model", default=None, help="Optional TTS model override")
+    parser.add_argument(
+        "--target-channel",
+        choices=("auto", "messenger", "desktop"),
+        default="auto",
+        help="Target delivery channel (default: auto)",
+    )
+    parser.add_argument(
+        "--ttl-seconds",
+        "--ttl",
+        dest="ttl_seconds",
+        type=int,
+        default=None,
+        help="Unread timeout in seconds (unread_timeout_seconds)",
+    )
+    parser.add_argument(
+        "--on-timeout",
+        "--on-unread-timeout",
+        dest="on_unread_timeout",
+        choices=("callback", "escalate_messenger", "noop"),
+        default="noop",
+        help="Action when unread timeout expires (default: noop)",
+    )
+    parser.add_argument(
+        "--unread-timeout-action",
+        default=None,
+        help="JSON InformAction dispatched when on_unread_timeout=callback",
+    )
+    parser.add_argument("-k", "--idempotency-key", default=None, help="Idempotency key (10m dedup)")
+    parser.add_argument(
+        "--source",
+        default=(os.environ.get("MYPAI_CALLER_SOURCE") or "").strip() or "principal-inform",
+        help="Origin tag (defaults to $MYPAI_CALLER_SOURCE or 'principal-inform')",
+    )
+    parser.add_argument(
+        "--session-id",
+        default=os.environ.get("MYPAI_SESSION_ID", ""),
+        help="Session ID for attribution (defaults to $MYPAI_SESSION_ID)",
+    )
+    parser.add_argument(
+        "--session-title",
+        default=os.environ.get("MYPAI_SESSION_TITLE", ""),
+        help="Human-readable session title for attribution (defaults to $MYPAI_SESSION_TITLE)",
+    )
+    parser.add_argument(
+        "--session-name",
+        default=os.environ.get("MYPAI_SESSION_NAME", ""),
+        help="Named session key for attribution (defaults to $MYPAI_SESSION_NAME)",
+    )
+    parser.add_argument(
+        "--gateway-url",
+        default=os.environ.get("PRINCIPAL_GATEWAY_URL", DEFAULT_GATEWAY_URL),
+    )
+    parser.add_argument(
+        "--json", action="store_true", dest="as_json", help="Print raw JSON response"
+    )
+    args = parser.parse_args(argv)
+
+    body = args.body_flag.strip() or " ".join(args.message).strip()
+    if args.body_file:
+        try:
+            with open(args.body_file, encoding="utf-8") as fh:
+                body = fh.read().strip()
+        except OSError as exc:
+            print(f"Error reading --file '{args.body_file}': {exc}", file=sys.stderr)
+            return 2
+    if body == "-" or (not body and not sys.stdin.isatty()):
+        body = sys.stdin.read().strip()
+
+    try:
+        fields = _parse_fields(args.field)
+        reaction_actions = _parse_json_arg(args.reaction_actions, "--reaction-actions")
+        follow_up = _parse_json_arg(args.follow_up, "--follow-up")
+        conversation_seed = _parse_json_arg(args.conversation_seed, "--conversation-seed")
+        ui_surface = _parse_json_arg(args.ui_surface, "--ui-surface")
+        link_preview = _parse_json_arg(args.link_preview, "--link-preview")
+        unread_timeout_action = _parse_json_arg(
+            args.unread_timeout_action, "--unread-timeout-action"
+        )
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    if not body and not args.voice_text.strip() and not args.attachment and ui_surface is None:
+        print(
+            "Error: body, --voice-text, --attachment, or --ui-surface is required",
+            file=sys.stderr,
+        )
+        return 2
+
+    token = resolve_gateway_token()
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    if args.idempotency_key:
+        headers["Idempotency-Key"] = args.idempotency_key
+
+    url = f"{args.gateway_url.rstrip('/')}/v1/informs"
+    payload: dict[str, Any] = {
+        "body": body,
+        "tier": args.tier,
+        "interaction_mode": args.interaction_mode,
+        "target_channel": args.target_channel,
+        "on_unread_timeout": args.on_unread_timeout,
+        "attachments": args.attachment,
+        "source": args.source,
+    }
+    if args.title is not None:
+        payload["title"] = args.title
+    if fields:
+        payload["fields"] = fields
+    if reaction_actions is not None:
+        payload["reaction_actions"] = reaction_actions
+    if follow_up is not None:
+        payload["follow_up"] = follow_up
+    if conversation_seed is not None:
+        payload["conversation_seed"] = conversation_seed
+    if ui_surface is not None:
+        payload["ui_surface"] = ui_surface
+    if link_preview is not None:
+        payload["link_preview"] = link_preview
+    if args.render_preview_card:
+        payload["render_preview_card"] = True
+    if args.voice_note:
+        payload["voice_note"] = True
+    if args.view_once:
+        payload["view_once"] = True
+    if args.no_urgent:
+        payload["no_urgent"] = True
+    if args.voice_text.strip():
+        payload["voice_text"] = args.voice_text.strip()
+        if args.voice:
+            payload["voice"] = args.voice
+        if args.voice_model:
+            payload["voice_model"] = args.voice_model
+    if args.ttl_seconds is not None:
+        payload["unread_timeout_seconds"] = args.ttl_seconds
+    if unread_timeout_action is not None:
+        payload["unread_timeout_action"] = unread_timeout_action
+    if args.idempotency_key:
+        payload["idempotency_key"] = args.idempotency_key
+
+    caller_type = os.environ.get("MYPAI_CALLER_TYPE", "").strip()
+    if caller_type in ("workflow", "interactive-terminal", "headless-harness", "interactive-gui"):
+        payload["caller_type"] = caller_type
+    caller_llm = os.environ.get("MYPAI_CALLER_LLM", "").strip()
+    if caller_llm in ("cloud", "local"):
+        payload["llm"] = caller_llm
+
+    session_id = (args.session_id or "").strip()
+    if session_id:
+        payload["session_id"] = session_id
+        headers["X-MyPAI-Session-Id"] = (
+            " ".join(session_id.splitlines()).strip().encode("ascii", "replace").decode("ascii")
+        )
+    session_title = (args.session_title or "").strip()
+    if session_title:
+        payload["session_title"] = session_title
+        headers["X-MyPAI-Session-Title"] = (
+            " ".join(session_title.splitlines()).strip().encode("ascii", "replace").decode("ascii")
+        )
+    session_name = (args.session_name or "").strip()
+    if session_name:
+        payload["session_name"] = session_name
+        headers["X-MyPAI-Session-Name"] = (
+            " ".join(session_name.splitlines()).strip().encode("ascii", "replace").decode("ascii")
+        )
+
+    try:
+        resp = httpx.post(url, json=payload, headers=headers, timeout=DEFAULT_HTTP_TIMEOUT_SECONDS)
+        resp.raise_for_status()
+    except Exception as exc:
+        print(f"Error sending inform to {url}: {exc}", file=sys.stderr)
+        return 1
+
+    if args.as_json:
+        print(resp.text)
+    else:
+        data = resp.json() if resp.content else {}
+        print(json.dumps(data))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

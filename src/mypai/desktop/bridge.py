@@ -1,9 +1,9 @@
-"""mypai-desktop-bridge: host GNOME presence sensor, CRITICAL D-Bus notifier & opt-in GTK4 dialog launcher.
+"""mypai-desktop-bridge: host GNOME event-driven presence sensor, D-Bus notifier & opt-in GTK4 dialogs.
 
 Runs on the host (zero GNOME Keyring / org.freedesktop.secrets access), exposing a
 0600 Unix domain socket at `$XDG_RUNTIME_DIR/mypai/desktop-bridge/desktop-bridge.sock` mounted into
-`mypai-gateway`. Maintains a single persistent `dbus_fast` session bus connection so
-GNOME Shell 51.1 unicasts `ActionInvoked` and `NotificationClosed` reliably.
+`mypai-gateway`. Delegates persistent D-Bus presence signals & notifications to
+``DesktopDbusBackend`` (zero polling loops, zero ``gsettings`` subprocesses).
 """
 
 from __future__ import annotations
@@ -13,15 +13,19 @@ import asyncio
 import contextlib
 import json
 import logging
+import mimetypes
 import os
+import re
 import secrets
 import subprocess
 import sys
 import tempfile
-from collections.abc import Awaitable, Callable, Coroutine
+import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
+from urllib.parse import unquote
 
 import httpx
 import uvicorn
@@ -31,35 +35,35 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from mypai.defaults import (
+    DEFAULT_ATTACHMENT_UPLOAD_TTL_SECONDS,
     DEFAULT_DESKTOP_IDLE_AFK_SECONDS,
-    DEFAULT_DESKTOP_POLL_SECONDS,
     DEFAULT_GATEWAY_URL,
     default_desktop_bridge_socket,
 )
+from mypai.desktop.dbus_backend import DesktopDbusBackend, DesktopPresenceSnapshot
 from mypai.desktop.inspector import collect_mypai_procs, collect_mypai_units
 from mypai.desktop.system_ops import SystemOpsManager
 
 log = logging.getLogger("mypai.desktop.bridge")
 
+VALID_NOTIFICATION_KINDS: frozenset[str] = frozenset({"inform", "ask", "approval", "status_pad"})
+DEFAULT_MAX_DESKTOP_ATTACHMENT_BYTES = 50 * 1024 * 1024
+_SAFE_ATTACHMENT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{3,80}$")
+_SAFE_ATTACHMENT_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_CD_FILENAME_STAR_RE = re.compile(r"filename\*\s*=\s*(?:[A-Za-z0-9_-]+''|utf-8'')([^;]+)", re.I)
+_CD_FILENAME_RE = re.compile(r'filename\s*=\s*(?:"([^"]+)"|([^;\s]+))', re.I)
 
-@dataclass
-class DesktopPresenceSnapshot:
-    """Host GNOME desktop presence reading."""
-
-    active: bool = False
-    idle_ms: int = 0
-    locked: bool = False
-    dnd: bool = False
-    connected: bool = True
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "active": self.active,
-            "idle_ms": self.idle_ms,
-            "locked": self.locked,
-            "dnd": self.dnd,
-            "connected": self.connected,
-        }
+__all__ = [
+    "DesktopBridgeService",
+    "DesktopDbusBackend",
+    "DesktopPresenceSnapshot",
+    "TrackedNotification",
+    "VALID_NOTIFICATION_KINDS",
+    "create_bridge_app",
+    "main",
+    "sanitize_desktop_attachment_name",
+    "write_callback_token",
+]
 
 
 @dataclass
@@ -68,230 +72,48 @@ class TrackedNotification:
 
     notification_id: int
     request_id: str | None
-    kind: str = "notify"
+    kind: str = "inform"
     title: str = ""
     body: str = ""
     options: list[str] = field(default_factory=list)
     dialog: dict[str, Any] | None = None
+    attachment_ids: list[str] = field(default_factory=list)
+    preview_attachment_id: str | None = None
+    local_attachments: dict[str, Path] = field(default_factory=dict)
+    opened_attachment_paths: set[Path] = field(default_factory=set)
     acted: bool = False
 
 
-class DesktopDbusBackend:
-    """Persistent single-connection D-Bus client for GNOME Shell 51.1.
+def sanitize_desktop_attachment_name(
+    raw_name: str | None,
+    content_type: str = "application/octet-stream",
+) -> str:
+    """Produce a safe single-segment filename with a fallback extension."""
+    if raw_name:
+        base = Path(raw_name).name
+        clean = _SAFE_ATTACHMENT_NAME_RE.sub("_", base).strip("._")
+        if clean:
+            return clean[:100]
+    ext = mimetypes.guess_extension(content_type.split(";")[0].strip()) or ".bin"
+    return f"attachment{ext}"
 
-    Uses ONLY:
-      - org.gnome.Mutter.IdleMonitor (/org/gnome/Mutter/IdleMonitor/Core)
-      - org.gnome.ScreenSaver (/org/gnome/ScreenSaver)
-      - org.freedesktop.Notifications (/org/freedesktop/Notifications)
-      - gsettings org.gnome.desktop.notifications show-banners (DND)
-    Never touches org.freedesktop.secrets or org.gnome.keyring.
-    """
 
-    def __init__(
-        self,
-        *,
-        on_action: Callable[[int, str], Coroutine[Any, Any, None]] | None = None,
-        on_closed: Callable[[int, int], Coroutine[Any, Any, None]] | None = None,
-        on_lock_changed: Callable[[bool], Coroutine[Any, Any, None]] | None = None,
-    ) -> None:
-        self._on_action = on_action
-        self._on_closed = on_closed
-        self._on_lock_changed = on_lock_changed
-        self._bus: Any = None
-        self._notif_iface: Any = None
-        self._idle_iface: Any = None
-        self._screensaver_iface: Any = None
-        self._connected: bool = False
+def _extract_filename_from_headers(headers: httpx.Headers) -> str | None:
+    disposition = headers.get("content-disposition", "")
+    if not disposition:
+        return None
+    m_star = _CD_FILENAME_STAR_RE.search(disposition)
+    if m_star:
+        return unquote(m_star.group(1).strip().strip('"'))
+    m_plain = _CD_FILENAME_RE.search(disposition)
+    if m_plain:
+        return (m_plain.group(1) or m_plain.group(2) or "").strip() or None
+    return None
 
-    @property
-    def connected(self) -> bool:
-        if not self._connected:
-            return False
-        if self._bus is not None and not bool(getattr(self._bus, "connected", True)):
-            self._connected = False
-            return False
-        return True
 
-    def _mark_disconnected_if_broken(self, exc: Exception) -> None:
-        if self._bus is not None and not bool(getattr(self._bus, "connected", True)):
-            self._connected = False
-        elif isinstance(exc, (OSError, EOFError, ConnectionError)):
-            self._connected = False
-
-    async def connect(self) -> bool:
-        """Connect to the host session D-Bus and subscribe to GNOME signals."""
-        try:
-            from dbus_fast.aio import MessageBus
-        except Exception as exc:
-            log.warning("dbus_fast unavailable: %s", exc)
-            self._connected = False
-            return False
-
-        try:
-            bus = await MessageBus().connect()
-            self._bus = bus
-
-            # Notifications (persistent connection for unicast ActionInvoked/NotificationClosed)
-            n_intro = await bus.introspect(
-                "org.freedesktop.Notifications", "/org/freedesktop/Notifications"
-            )
-            n_proxy = bus.get_proxy_object(
-                "org.freedesktop.Notifications", "/org/freedesktop/Notifications", n_intro
-            )
-            self._notif_iface = cast(Any, n_proxy.get_interface("org.freedesktop.Notifications"))
-            self._notif_iface.on_action_invoked(self._handle_action_invoked)
-            self._notif_iface.on_notification_closed(self._handle_notification_closed)
-
-            # GNOME Mutter IdleMonitor
-            try:
-                i_intro = await bus.introspect(
-                    "org.gnome.Mutter.IdleMonitor", "/org/gnome/Mutter/IdleMonitor/Core"
-                )
-                i_proxy = bus.get_proxy_object(
-                    "org.gnome.Mutter.IdleMonitor", "/org/gnome/Mutter/IdleMonitor/Core", i_intro
-                )
-                self._idle_iface = cast(Any, i_proxy.get_interface("org.gnome.Mutter.IdleMonitor"))
-            except Exception as exc:
-                log.warning("GNOME Mutter IdleMonitor unavailable: %s", exc)
-                self._idle_iface = None
-
-            # GNOME ScreenSaver
-            try:
-                s_intro = await bus.introspect("org.gnome.ScreenSaver", "/org/gnome/ScreenSaver")
-                s_proxy = bus.get_proxy_object(
-                    "org.gnome.ScreenSaver", "/org/gnome/ScreenSaver", s_intro
-                )
-                self._screensaver_iface = cast(Any, s_proxy.get_interface("org.gnome.ScreenSaver"))
-                self._screensaver_iface.on_active_changed(self._handle_lock_changed)
-            except Exception as exc:
-                log.warning("GNOME ScreenSaver unavailable: %s", exc)
-                self._screensaver_iface = None
-
-            self._connected = True
-            log.info("Connected to host GNOME session D-Bus")
-            return True
-        except Exception as exc:
-            log.warning("Failed to connect to host session D-Bus: %s", exc)
-            self._connected = False
-            return False
-
-    async def disconnect(self) -> None:
-        self._connected = False
-        if self._bus is not None:
-            with contextlib.suppress(Exception):
-                self._bus.disconnect()
-        self._bus = None
-        self._notif_iface = None
-        self._idle_iface = None
-        self._screensaver_iface = None
-
-    def _handle_action_invoked(self, nid: int, action_key: str) -> None:
-        if self._on_action is not None:
-            asyncio.create_task(self._on_action(int(nid), str(action_key)))
-
-    def _handle_notification_closed(self, nid: int, reason: int) -> None:
-        if self._on_closed is not None:
-            asyncio.create_task(self._on_closed(int(nid), int(reason)))
-
-    def _handle_lock_changed(self, active: bool) -> None:
-        if self._on_lock_changed is not None:
-            asyncio.create_task(self._on_lock_changed(bool(active)))
-
-    async def get_idle_ms(self) -> int:
-        if self._idle_iface is None:
-            return 0
-        try:
-            val = await self._idle_iface.call_get_idletime()
-            return max(0, int(val))
-        except Exception as exc:
-            self._mark_disconnected_if_broken(exc)
-            log.debug("GetIdletime failed: %s", exc)
-            return 0
-
-    async def is_locked(self) -> bool:
-        if self._screensaver_iface is None:
-            return False
-        try:
-            val = await self._screensaver_iface.call_get_active()
-            return bool(val)
-        except Exception as exc:
-            self._mark_disconnected_if_broken(exc)
-            log.debug("ScreenSaver.GetActive failed: %s", exc)
-            return False
-
-    async def is_dnd(self) -> bool:
-        """Read GNOME Do-Not-Disturb (`show-banners == false`)."""
-        proc: asyncio.subprocess.Process | None = None
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                "gsettings",
-                "get",
-                "org.gnome.desktop.notifications",
-                "show-banners",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
-            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=2.0)
-            if proc.returncode == 0:
-                return stdout.decode("utf-8", errors="ignore").strip().lower() == "false"
-        except TimeoutError:
-            if proc is not None:
-                with contextlib.suppress(ProcessLookupError):
-                    proc.kill()
-                with contextlib.suppress(Exception):
-                    await proc.wait()
-        except Exception:
-            pass
-        return False
-
-    async def notify(
-        self,
-        *,
-        title: str,
-        body: str,
-        urgency: str = "normal",
-        app_icon: str = "dialog-information",
-        actions: list[tuple[str, str]] | None = None,
-        replaces_id: int = 0,
-    ) -> int:
-        if self._notif_iface is None:
-            raise RuntimeError("D-Bus Notifications interface not connected")
-        from dbus_fast import Variant
-
-        flat_actions: list[str] = []
-        for aid, label in actions or []:
-            flat_actions.extend([str(aid), str(label)])
-
-        urg_byte = 2 if urgency == "critical" else (0 if urgency == "low" else 1)
-        hints: dict[str, Any] = {
-            "urgency": Variant("y", urg_byte),
-            "desktop-entry": Variant("s", "mypai"),
-        }
-        if urgency == "critical":
-            hints["resident"] = Variant("b", True)
-
-        expire_timeout = 0 if urgency == "critical" else 5000
-        try:
-            nid = await self._notif_iface.call_notify(
-                "MyPAI",
-                int(replaces_id),
-                app_icon or "dialog-information",
-                title,
-                body,
-                flat_actions,
-                hints,
-                expire_timeout,
-            )
-        except Exception as exc:
-            self._mark_disconnected_if_broken(exc)
-            raise
-        return int(nid)
-
-    async def close_notification(self, notification_id: int) -> None:
-        if self._notif_iface is None:
-            return
-        with contextlib.suppress(Exception):
-            await self._notif_iface.call_close_notification(int(notification_id))
+def default_desktop_attachments_dir(socket_path: Path | None = None) -> Path:
+    base = socket_path.parent if socket_path is not None else default_desktop_bridge_socket().parent
+    return base / "attachments"
 
 
 def write_callback_token(socket_path: Path) -> tuple[Path, str]:
@@ -315,7 +137,7 @@ def write_callback_token(socket_path: Path) -> tuple[Path, str]:
 
 
 class DesktopBridgeService:
-    """Core bridge state machine: presence polling, notifications, opt-in dialogs, gateway sync."""
+    """Core bridge state machine: event-driven presence, notifications, attachments, dialogs."""
 
     def __init__(
         self,
@@ -324,29 +146,40 @@ class DesktopBridgeService:
         gateway_token: str = "",
         callback_token: str = "",
         afk_threshold_ms: int = DEFAULT_DESKTOP_IDLE_AFK_SECONDS * 1000,
-        poll_interval_s: float = DEFAULT_DESKTOP_POLL_SECONDS,
         dbus_backend: DesktopDbusBackend | None = None,
         dialog_launcher: Callable[[dict[str, Any]], Awaitable[dict[str, Any] | None]] | None = None,
         http_client: httpx.AsyncClient | None = None,
         system_ops: SystemOpsManager | None = None,
+        attachments_dir: Path | None = None,
+        max_attachment_bytes: int = DEFAULT_MAX_DESKTOP_ATTACHMENT_BYTES,
+        attachment_ttl_seconds: float = float(DEFAULT_ATTACHMENT_UPLOAD_TTL_SECONDS),
     ) -> None:
         self._gateway_url = gateway_url.rstrip("/")
         self._gateway_token = gateway_token
         self._callback_token = callback_token or gateway_token
-        self._afk_threshold_ms = max(10_000, int(afk_threshold_ms))
-        self._poll_interval_s = max(0.5, float(poll_interval_s))
+        self._afk_threshold_ms = max(1_000, int(afk_threshold_ms))
         self._dbus = dbus_backend or DesktopDbusBackend(
+            afk_threshold_ms=self._afk_threshold_ms,
             on_action=self.handle_action_invoked,
             on_closed=self.handle_notification_closed,
-            on_lock_changed=self._on_lock_changed,
+            on_presence_changed=self._on_presence_changed,
+        )
+        self._dbus.set_callbacks(
+            on_action=self.handle_action_invoked,
+            on_closed=self.handle_notification_closed,
+            on_presence_changed=self._on_presence_changed,
         )
         self._dialog_launcher = dialog_launcher
         self._url_opener: Callable[[str], Any] | None = None
+        self._file_opener: Callable[[Path], Any] | None = None
         self._http_client = http_client
         self._owns_http = http_client is None
         self.system_ops = system_ops or SystemOpsManager(
             enabled=False, gateway_url=self._gateway_url
         )
+        self._attachments_dir = (attachments_dir or default_desktop_attachments_dir()).expanduser()
+        self._max_attachment_bytes = max(1024, int(max_attachment_bytes))
+        self._attachment_ttl_seconds = max(1.0, float(attachment_ttl_seconds))
 
         self._presence = DesktopPresenceSnapshot(connected=False)
         self._last_pushed: dict[str, Any] | None = None
@@ -354,7 +187,6 @@ class DesktopBridgeService:
         self._req_to_nid: dict[str, int] = {}
         self._open_dialog_procs: dict[str, asyncio.subprocess.Process] = {}
         self._open_dialog_tasks: dict[str, asyncio.Task[None]] = {}
-        self._poll_task: asyncio.Task[None] | None = None
 
     @property
     def presence(self) -> DesktopPresenceSnapshot:
@@ -364,23 +196,27 @@ class DesktopBridgeService:
     def active_notifications(self) -> dict[int, TrackedNotification]:
         return self._notifications
 
+    @property
+    def attachments_dir(self) -> Path:
+        return self._attachments_dir
+
     async def start(self) -> None:
         if self._http_client is None:
-            self._http_client = httpx.AsyncClient(base_url=self._gateway_url, timeout=5.0)
+            self._http_client = httpx.AsyncClient(base_url=self._gateway_url, timeout=10.0)
+        self.prune_stale_attachments()
         connected = await self._dbus.connect()
         self._presence.connected = connected
-        await self.poll_presence_once(force_push=True)
-        self._poll_task = asyncio.create_task(self._presence_loop(), name="desktop-presence-poll")
+        await self.sync_presence(force_push=True)
 
     async def stop(self) -> None:
-        if self._poll_task is not None and not self._poll_task.done():
-            self._poll_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._poll_task
-        self._poll_task = None
-
         for req_id in list(self._open_dialog_procs):
             await self.close_dialog(req_id)
+
+        for nid in list(self._notifications):
+            tracked = self._notifications.pop(nid, None)
+            if tracked is not None:
+                self._prune_tracked_attachments(tracked)
+        self._req_to_nid.clear()
 
         self._presence.connected = False
         self._presence.active = False
@@ -392,13 +228,15 @@ class DesktopBridgeService:
             await self._http_client.aclose()
             self._http_client = None
 
+    def _auth_headers(self) -> dict[str, str]:
+        token = self._callback_token or self._gateway_token
+        return {"Authorization": f"Bearer {token}"} if token else {}
+
     async def _gateway_post(self, path: str, payload: dict[str, Any]) -> dict[str, Any] | None:
         if self._http_client is None:
             return None
-        token = self._callback_token or self._gateway_token
-        headers = {"Authorization": f"Bearer {token}"} if token else {}
         try:
-            resp = await self._http_client.post(path, json=payload, headers=headers)
+            resp = await self._http_client.post(path, json=payload, headers=self._auth_headers())
             if resp.status_code >= 400:
                 log.warning("Gateway POST %s returned %s", path, resp.status_code)
                 return None
@@ -407,64 +245,189 @@ class DesktopBridgeService:
             log.warning("Gateway POST %s failed: %s", path, exc)
             return None
 
-    async def _on_lock_changed(self, locked: bool) -> None:
-        self._presence.locked = locked
-        self._presence.active = (
-            self._presence.connected
-            and not locked
-            and not self._presence.dnd
-            and self._presence.idle_ms < self._afk_threshold_ms
-        )
-        await self._push_presence(force=True)
+    async def _on_presence_changed(self, snapshot: DesktopPresenceSnapshot) -> None:
+        self._presence = snapshot
+        await self._push_presence()
 
-    async def poll_presence_once(self, *, force_push: bool = False) -> DesktopPresenceSnapshot:
+    async def sync_presence(self, *, force_push: bool = False) -> DesktopPresenceSnapshot:
+        """Read initial presence snapshot from the event-driven backend and push to gateway."""
         if not self._dbus.connected:
             await self._dbus.connect()
-        connected = self._dbus.connected
-        if connected:
-            idle_ms = await self._dbus.get_idle_ms()
-            locked = await self._dbus.is_locked()
-            dnd = await self._dbus.is_dnd()
-            active = (not locked) and (not dnd) and (idle_ms < self._afk_threshold_ms)
+        if self._dbus.connected:
+            self._presence = await self._dbus.refresh_presence()
         else:
-            idle_ms = 0
-            locked = False
-            dnd = False
-            active = False
-
-        self._presence = DesktopPresenceSnapshot(
-            active=active,
-            idle_ms=idle_ms,
-            locked=locked,
-            dnd=dnd,
-            connected=connected,
-        )
+            self._presence = DesktopPresenceSnapshot(connected=False)
         await self._push_presence(force=force_push)
         return self._presence
 
     async def _push_presence(self, *, force: bool = False) -> None:
         snap = self._presence.to_dict()
-        # Push on state change or every tick when active so gateway last_desktop_active_at stays fresh
         changed = self._last_pushed is None or (
             snap["active"] != self._last_pushed.get("active")
             or snap["locked"] != self._last_pushed.get("locked")
             or snap["dnd"] != self._last_pushed.get("dnd")
             or snap["connected"] != self._last_pushed.get("connected")
         )
-        if force or changed or snap["active"]:
+        if force or changed:
             res = await self._gateway_post("/v1/presence/desktop", snap)
             if res is not None:
                 self._last_pushed = snap
 
-    async def _presence_loop(self) -> None:
-        while True:
+    def _active_attachment_paths(self, *, exclude_nid: int | None = None) -> set[Path]:
+        active: set[Path] = set()
+        for nid, tracked in self._notifications.items():
+            if exclude_nid is not None and nid == exclude_nid:
+                continue
+            active.update(tracked.local_attachments.values())
+        return active
+
+    def _prune_tracked_attachments(
+        self,
+        tracked: TrackedNotification,
+        *,
+        keep_paths: set[Path] | None = None,
+        force_opened: bool = False,
+    ) -> int:
+        still_used = self._active_attachment_paths(exclude_nid=tracked.notification_id)
+        if keep_paths:
+            still_used |= keep_paths
+        removed = 0
+        for path in set(tracked.local_attachments.values()):
+            if path in still_used:
+                continue
+            if not force_opened and path in tracked.opened_attachment_paths:
+                continue
             try:
-                await asyncio.sleep(self._poll_interval_s)
-                await self.poll_presence_once()
-            except asyncio.CancelledError:
-                return
-            except Exception:
-                log.warning("Presence poll iteration failed", exc_info=True)
+                if path.is_file():
+                    path.unlink()
+                    removed += 1
+            except OSError:
+                log.debug("Could not unlink cached desktop attachment %s", path, exc_info=True)
+        return removed
+
+    def prune_stale_attachments(self, *, max_age_seconds: float | None = None) -> int:
+        """Remove cached desktop attachment files older than TTL (sparing active notifications)."""
+        if not self._attachments_dir.is_dir():
+            return 0
+        ttl = self._attachment_ttl_seconds if max_age_seconds is None else max(0.0, max_age_seconds)
+        cutoff = time.time() - ttl
+        active_paths = {p.resolve() for p in self._active_attachment_paths() if p.exists()}
+        removed = 0
+        for entry in self._attachments_dir.iterdir():
+            if not entry.is_file() or entry.name.startswith("."):
+                continue
+            try:
+                resolved = entry.resolve()
+                if resolved in active_paths:
+                    continue
+                if entry.stat().st_mtime <= cutoff:
+                    entry.unlink()
+                    removed += 1
+            except OSError:
+                continue
+        return removed
+
+    async def _download_attachment(self, attachment_id: str) -> Path | None:
+        """Download a single attachment from gateway ``GET /v1/attachments/{id}`` into runtime cache."""
+        clean_id = attachment_id.strip()
+        if not _SAFE_ATTACHMENT_ID_RE.fullmatch(clean_id):
+            log.warning("Skipping unsafe attachment_id: %r", attachment_id)
+            return None
+        if self._http_client is None:
+            return None
+
+        self._attachments_dir.mkdir(parents=True, exist_ok=True)
+        with contextlib.suppress(OSError):
+            os.chmod(self._attachments_dir, 0o700)
+
+        tmp_name: str | None = None
+        try:
+            async with self._http_client.stream(
+                "GET",
+                f"/v1/attachments/{clean_id}",
+                headers=self._auth_headers(),
+            ) as resp:
+                if resp.status_code >= 400:
+                    log.warning(
+                        "Gateway GET /v1/attachments/%s returned %s", clean_id, resp.status_code
+                    )
+                    return None
+                raw_len = resp.headers.get("content-length", "").strip()
+                if raw_len.isdigit() and int(raw_len) > self._max_attachment_bytes:
+                    log.warning(
+                        "Attachment %s exceeds max_attachment_bytes (%s > %s)",
+                        clean_id,
+                        raw_len,
+                        self._max_attachment_bytes,
+                    )
+                    return None
+
+                content_type = resp.headers.get("content-type", "application/octet-stream")
+                raw_filename = _extract_filename_from_headers(resp.headers)
+                safe_name = sanitize_desktop_attachment_name(raw_filename, content_type)
+                dest = (self._attachments_dir / f"{clean_id}-{safe_name}").resolve()
+                root_resolved = self._attachments_dir.resolve()
+                if dest.parent != root_resolved:
+                    log.warning("Refusing attachment path outside cache dir: %s", dest)
+                    return None
+
+                fd, tmp_name = tempfile.mkstemp(prefix=".att.", dir=str(root_resolved))
+                os.fchmod(fd, 0o600)
+                total = 0
+                with os.fdopen(fd, "wb") as fh:
+                    async for chunk in resp.aiter_bytes():
+                        if not chunk:
+                            continue
+                        total += len(chunk)
+                        if total > self._max_attachment_bytes:
+                            log.warning(
+                                "Attachment %s stream exceeded max_attachment_bytes (%s)",
+                                clean_id,
+                                self._max_attachment_bytes,
+                            )
+                            fh.close()
+                            with contextlib.suppress(OSError):
+                                os.unlink(tmp_name)
+                            return None
+                        fh.write(chunk)
+                os.replace(tmp_name, dest)
+                tmp_name = None
+                return dest
+        except Exception as exc:
+            log.warning("Failed to download attachment %s from gateway: %s", clean_id, exc)
+            return None
+        finally:
+            if tmp_name is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_name)
+
+    async def _download_notification_attachments(
+        self,
+        attachment_ids: list[str],
+        preview_attachment_id: str | None,
+    ) -> dict[str, Path]:
+        ordered_ids: list[str] = []
+        seen: set[str] = set()
+        for raw in attachment_ids:
+            aid = str(raw).strip()
+            if aid and aid not in seen:
+                seen.add(aid)
+                ordered_ids.append(aid)
+        if preview_attachment_id:
+            prev = str(preview_attachment_id).strip()
+            if prev and prev not in seen:
+                seen.add(prev)
+                ordered_ids.append(prev)
+        if not ordered_ids:
+            return {}
+
+        self.prune_stale_attachments()
+        downloaded: dict[str, Path] = {}
+        for aid in ordered_ids:
+            local = await self._download_attachment(aid)
+            if local is not None:
+                downloaded[aid] = local
+        return downloaded
 
     async def send_notification(
         self,
@@ -475,36 +438,96 @@ class DesktopBridgeService:
         app_icon: str = "dialog-information",
         actions: list[tuple[str, str]] | None = None,
         request_id: str | None = None,
-        kind: str = "notify",
+        kind: str = "inform",
         options: list[str] | None = None,
         dialog: dict[str, Any] | None = None,
+        attachment_ids: list[str] | None = None,
+        preview_attachment_id: str | None = None,
+        replaces_id: int = 0,
+        resident: bool = False,
+        expire_timeout: int | None = None,
     ) -> int:
-        nid = await self._dbus.notify(
-            title=title,
-            body=body,
-            urgency=urgency,
-            app_icon=app_icon,
-            actions=actions,
+        norm_kind = str(kind or "inform").strip().lower()
+        if norm_kind not in VALID_NOTIFICATION_KINDS:
+            raise ValueError(
+                f"Unsupported notification kind {kind!r}; "
+                f"expected one of {', '.join(sorted(VALID_NOTIFICATION_KINDS))}"
+            )
+
+        att_id_list = [str(a).strip() for a in (attachment_ids or []) if str(a).strip()]
+        norm_preview = (
+            str(preview_attachment_id).strip()
+            if isinstance(preview_attachment_id, str) and preview_attachment_id.strip()
+            else None
         )
+        local_attachments = await self._download_notification_attachments(att_id_list, norm_preview)
+        preview_path: Path | None = (
+            local_attachments.get(norm_preview) if norm_preview is not None else None
+        )
+
+        effective_actions = list(actions or [])
+        if (
+            norm_kind == "inform"
+            and (request_id or local_attachments)
+            and not any(aid == "default" for aid, _ in effective_actions)
+        ):
+            effective_actions.append(("default", "Open"))
+
+        notify_kwargs: dict[str, Any] = {
+            "title": title,
+            "body": body,
+            "urgency": urgency,
+            "app_icon": app_icon,
+            "actions": effective_actions,
+        }
+        if replaces_id:
+            notify_kwargs["replaces_id"] = int(replaces_id)
+        if preview_path is not None:
+            notify_kwargs["image_path"] = str(preview_path)
+        if resident:
+            notify_kwargs["resident"] = True
+        if expire_timeout is not None:
+            notify_kwargs["expire_timeout"] = int(expire_timeout)
+
+        try:
+            nid = await self._dbus.notify(**notify_kwargs)
+        except Exception:
+            for path in local_attachments.values():
+                with contextlib.suppress(OSError):
+                    if path.is_file():
+                        path.unlink()
+            raise
+
+        previous = self._notifications.get(nid)
         tracked = TrackedNotification(
             notification_id=nid,
             request_id=request_id,
-            kind=kind,
+            kind=norm_kind,
             title=title,
             body=body,
             options=list(options or []),
             dialog=dialog,
+            attachment_ids=att_id_list,
+            preview_attachment_id=norm_preview,
+            local_attachments=local_attachments,
         )
         self._notifications[nid] = tracked
+        if previous is not None:
+            self._prune_tracked_attachments(
+                previous, keep_paths=set(tracked.local_attachments.values())
+            )
         if request_id:
             self._req_to_nid[request_id] = nid
         return nid
 
     async def close_notification(self, notification_id: int) -> bool:
         tracked = self._notifications.pop(notification_id, None)
-        if tracked is not None and tracked.request_id:
-            self._req_to_nid.pop(tracked.request_id, None)
-            await self.close_dialog(tracked.request_id)
+        if tracked is not None:
+            if tracked.request_id and self._req_to_nid.get(tracked.request_id) == notification_id:
+                self._req_to_nid.pop(tracked.request_id, None)
+            if tracked.request_id:
+                await self.close_dialog(tracked.request_id)
+            self._prune_tracked_attachments(tracked)
         await self._dbus.close_notification(notification_id)
         return tracked is not None
 
@@ -513,7 +536,9 @@ class DesktopBridgeService:
         closed = await self.close_dialog(request_id)
         nid = self._req_to_nid.pop(request_id, None)
         if nid is not None:
-            self._notifications.pop(nid, None)
+            tracked = self._notifications.pop(nid, None)
+            if tracked is not None:
+                self._prune_tracked_attachments(tracked)
             await self._dbus.close_notification(nid)
             closed = True
         return closed
@@ -530,6 +555,25 @@ class DesktopBridgeService:
         if task is not None and not task.done():
             task.cancel()
         return closed
+
+    async def _open_local_file(self, path: Path) -> bool:
+        try:
+            opener = self._file_opener
+            if callable(opener):
+                opener(path)
+            else:
+                await asyncio.create_subprocess_exec(
+                    "xdg-open",
+                    str(path),
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+            return True
+        except Exception as exc:
+            log.warning("Failed to open local attachment %s via xdg-open: %s", path, exc)
+            return False
 
     async def handle_action_invoked(self, notification_id: int, action_key: str) -> None:
         tracked = self._notifications.get(notification_id)
@@ -554,13 +598,101 @@ class DesktopBridgeService:
             await self.close_request(req_id)
             return
 
-        if action_key.startswith("defer:"):
-            req_id = action_key.split(":", 1)[1]
-            await self._gateway_post(
-                "/v1/park",
-                {"request_id": req_id, "reason": "desktop_defer"},
-            )
-            await self.close_request(req_id)
+        if action_key.startswith("park:"):
+            req_id = action_key.split(":", 1)[1].strip()
+            if req_id:
+                await self._gateway_post(
+                    "/v1/park",
+                    {"request_id": req_id, "reason": "desktop_park"},
+                )
+                await self.close_request(req_id)
+            return
+
+        if action_key.startswith("react:"):
+            rest = action_key.split(":", 1)[1].strip()
+            inform_id = ""
+            emoji = ""
+            if ":" in rest:
+                cand_id, cand_emoji = rest.split(":", 1)
+                if cand_id.startswith("IN-") or (
+                    tracked is not None and tracked.request_id == cand_id
+                ):
+                    inform_id = cand_id.strip()
+                    emoji = cand_emoji.strip()
+            if not inform_id:
+                inform_id = tracked.request_id if (tracked and tracked.request_id) else ""
+                emoji = rest
+            if inform_id and emoji:
+                await self._gateway_post(
+                    f"/v1/informs/{inform_id}/react",
+                    {"emoji": emoji, "channel": "desktop"},
+                )
+                await self.close_request(inform_id)
+                if notification_id in self._notifications:
+                    await self.close_notification(notification_id)
+            return
+
+        if action_key.startswith("read:"):
+            rest = action_key.split(":", 1)[1].strip()
+            inform_id = rest or (tracked.request_id if (tracked and tracked.request_id) else "")
+            if inform_id:
+                await self._gateway_post(
+                    f"/v1/informs/{inform_id}/read",
+                    {"read_channel": "desktop"},
+                )
+                await self.close_request(inform_id)
+                if notification_id in self._notifications:
+                    await self.close_notification(notification_id)
+            return
+
+        if action_key.startswith("open_attachment:"):
+            rest = action_key.split(":", 1)[1].strip()
+            inform_id = tracked.request_id if (tracked and tracked.request_id) else ""
+            att_id = rest
+            if ":" in rest:
+                cand_id, cand_att = rest.split(":", 1)
+                if cand_id.startswith("IN-") or (
+                    tracked is not None and tracked.request_id == cand_id
+                ):
+                    inform_id = cand_id.strip()
+                    att_id = cand_att.strip()
+            if tracked is not None:
+                local_path = tracked.local_attachments.get(att_id) if att_id else None
+                if local_path is None and not att_id and tracked.local_attachments:
+                    local_path = next(iter(tracked.local_attachments.values()))
+                if local_path is not None and local_path.is_file():
+                    tracked.opened_attachment_paths.add(local_path)
+                    await self._open_local_file(local_path)
+            if inform_id and (tracked is None or tracked.kind == "inform"):
+                await self._gateway_post(
+                    f"/v1/informs/{inform_id}/read",
+                    {"read_channel": "desktop"},
+                )
+            await self.close_notification(notification_id)
+            return
+
+        if action_key == "default":
+            if tracked is None:
+                return
+            if tracked.local_attachments:
+                target_id = (
+                    tracked.preview_attachment_id
+                    if (
+                        tracked.preview_attachment_id
+                        and tracked.preview_attachment_id in tracked.local_attachments
+                    )
+                    else next(iter(tracked.local_attachments))
+                )
+                local_path = tracked.local_attachments[target_id]
+                if local_path.is_file():
+                    tracked.opened_attachment_paths.add(local_path)
+                    await self._open_local_file(local_path)
+            if tracked.kind == "inform" and tracked.request_id:
+                await self._gateway_post(
+                    f"/v1/informs/{tracked.request_id}/read",
+                    {"read_channel": "desktop"},
+                )
+                await self.close_notification(notification_id)
             return
 
         if action_key.startswith("pick:"):
@@ -590,8 +722,7 @@ class DesktopBridgeService:
 
         if action_key.startswith("unpark:"):
             sub = action_key.split(":", 1)[1].strip()
-            self._notifications.pop(notification_id, None)
-            await self._dbus.close_notification(notification_id)
+            await self.close_notification(notification_id)
             if sub == "start":
                 await self.open_control_plane_ui("/ui")
             elif sub == "later":
@@ -648,12 +779,13 @@ class DesktopBridgeService:
             return
         if tracked.request_id and self._req_to_nid.get(tracked.request_id) == notification_id:
             self._req_to_nid.pop(tracked.request_id, None)
-        # reason == 2 -> explicitly dismissed by user without clicking an action -> Signal fallback
+        self._prune_tracked_attachments(tracked)
+        # reason == 2 -> explicitly dismissed by user without clicking an action
         if (
             reason == 2
             and not tracked.acted
             and tracked.request_id
-            and tracked.kind in ("approval", "ask", "poll")
+            and tracked.kind in ("approval", "ask", "status_pad")
         ):
             await self._gateway_post(
                 "/v1/desktop/dismissed",
@@ -661,6 +793,7 @@ class DesktopBridgeService:
                     "request_id": tracked.request_id,
                     "kind": tracked.kind,
                     "notification_id": notification_id,
+                    "reason": reason,
                 },
             )
 
@@ -676,10 +809,13 @@ class DesktopBridgeService:
                     result = await self._run_dialog_subprocess(request_id, spec)
                 if not result or not result.get("submitted"):
                     return
-                if result.get("action") == "defer" or result.get("decision") == "defer":
+                if result.get("action") in ("park", "defer") or result.get("decision") in (
+                    "park",
+                    "defer",
+                ):
                     park_payload: dict[str, Any] = {
                         "request_id": request_id,
-                        "reason": "desktop_defer",
+                        "reason": "desktop_park",
                     }
                     if result.get("note"):
                         park_payload["note"] = result["note"]
@@ -694,12 +830,16 @@ class DesktopBridgeService:
                         },
                     )
                 else:
+                    raw_form = result.get("form_answers")
+                    if not isinstance(raw_form, dict):
+                        raw_form = result.get("answers")
+                    form_answers = raw_form if isinstance(raw_form, dict) else {}
                     delivered = await self._gateway_post(
                         f"/v1/asks/{request_id}/answer",
                         {
                             "selected_options": result.get("selected_options") or [],
                             "answer": result.get("answer") or "",
-                            "answers": result.get("answers") or {},
+                            "form_answers": form_answers,
                             "resolved_by": "desktop",
                         },
                     )
@@ -812,6 +952,29 @@ def create_bridge_app(service: DesktopBridgeService) -> Starlette:
                 actions.append((str(item["id"]), str(item["label"])))
             elif isinstance(item, (list, tuple)) and len(item) == 2:
                 actions.append((str(item[0]), str(item[1])))
+
+        raw_att_ids = body.get("attachment_ids")
+        attachment_ids = (
+            [str(a) for a in raw_att_ids if str(a).strip()]
+            if isinstance(raw_att_ids, list)
+            else None
+        )
+        raw_preview = body.get("preview_attachment_id")
+        preview_attachment_id = (
+            str(raw_preview).strip()
+            if isinstance(raw_preview, str) and raw_preview.strip()
+            else None
+        )
+        raw_replaces = body.get("replaces_id", 0)
+        replaces_id = int(raw_replaces) if isinstance(raw_replaces, int) and raw_replaces > 0 else 0
+        resident = bool(body.get("resident", False))
+        raw_timeout = body.get("expire_timeout")
+        expire_timeout = (
+            int(raw_timeout)
+            if isinstance(raw_timeout, int) and not isinstance(raw_timeout, bool)
+            else None
+        )
+
         try:
             nid = await service.send_notification(
                 title=title,
@@ -820,11 +983,18 @@ def create_bridge_app(service: DesktopBridgeService) -> Starlette:
                 app_icon=str(body.get("app_icon") or "dialog-information"),
                 actions=actions,
                 request_id=str(body["request_id"]) if body.get("request_id") else None,
-                kind=str(body.get("kind") or "notify"),
+                kind=str(body.get("kind") or "inform"),
                 options=[str(o) for o in (body.get("options") or [])],
                 dialog=body.get("dialog") if isinstance(body.get("dialog"), dict) else None,
+                attachment_ids=attachment_ids,
+                preview_attachment_id=preview_attachment_id,
+                replaces_id=replaces_id,
+                resident=resident,
+                expire_timeout=expire_timeout,
             )
             return JSONResponse({"ok": True, "notification_id": nid})
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
         except Exception as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=503)
 
@@ -939,7 +1109,6 @@ def main(argv: list[str] | None = None) -> int:
         "--gateway-url", default=os.environ.get("PRINCIPAL_GATEWAY_URL", DEFAULT_GATEWAY_URL)
     )
     parser.add_argument("--afk-seconds", type=int, default=DEFAULT_DESKTOP_IDLE_AFK_SECONDS)
-    parser.add_argument("--poll-seconds", type=float, default=DEFAULT_DESKTOP_POLL_SECONDS)
     parser.add_argument(
         "--enable-system-ops",
         action="store_true",
@@ -978,8 +1147,8 @@ def main(argv: list[str] | None = None) -> int:
         gateway_token=token,
         callback_token=cb_token,
         afk_threshold_ms=args.afk_seconds * 1000,
-        poll_interval_s=args.poll_seconds,
         system_ops=sys_ops,
+        attachments_dir=default_desktop_attachments_dir(sock_path),
     )
     app = create_bridge_app(service)
 

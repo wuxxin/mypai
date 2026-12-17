@@ -86,17 +86,26 @@ class DesktopBridgeClient:
         title: str,
         body: str,
         critical: bool = False,
+        urgency: Literal["low", "normal", "critical"] | None = None,
         app_icon: str = "dialog-information",
         actions: list[tuple[str, str]] | None = None,
         request_id: str | None = None,
-        kind: str = "notify",
+        kind: str = "inform",
         options: list[str] | None = None,
         dialog: dict[str, Any] | None = None,
+        attachment_ids: list[str] | None = None,
+        preview_attachment_id: str | None = None,
+        replaces_id: int = 0,
+        resident: bool = False,
+        expire_timeout: int | None = None,
     ) -> int | None:
+        resolved_urgency: Literal["low", "normal", "critical"] = (
+            urgency if urgency is not None else ("critical" if critical else "normal")
+        )
         payload: dict[str, Any] = {
             "title": title,
             "body": body,
-            "urgency": "critical" if critical else "normal",
+            "urgency": resolved_urgency,
             "app_icon": app_icon,
             "actions": [{"id": aid, "label": label} for aid, label in (actions or [])],
             "kind": kind,
@@ -107,6 +116,16 @@ class DesktopBridgeClient:
             payload["options"] = list(options)
         if dialog:
             payload["dialog"] = dialog
+        if attachment_ids:
+            payload["attachment_ids"] = list(attachment_ids)
+        if preview_attachment_id:
+            payload["preview_attachment_id"] = preview_attachment_id
+        if replaces_id:
+            payload["replaces_id"] = int(replaces_id)
+        if resident:
+            payload["resident"] = True
+        if expire_timeout is not None:
+            payload["expire_timeout"] = int(expire_timeout)
         res = await self._post("/v1/notifications", payload)
         if isinstance(res, dict) and isinstance(res.get("notification_id"), int):
             return int(res["notification_id"])

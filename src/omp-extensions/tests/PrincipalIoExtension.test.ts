@@ -128,12 +128,14 @@ describe("PrincipalIoExtension", () => {
             { toolName: "ask", input: { question: "Pick one", options: ["A", "B"] } },
             ttyCtx,
           );
-          await mock.fire("principal_notify", { text: "Build green" }, ttyCtx);
+          await mock.fire("principal_inform", { body: "Build green" }, ttyCtx);
           await Bun.sleep(40);
 
           expect(askResult).toBeUndefined();
           expect(calls).toHaveLength(1);
-          expect(calls[0].path).toBe("/v1/notifications");
+          expect(calls[0].path).toBe("/v1/informs");
+          expect(calls[0].body.body).toBe("Build green");
+          expect(calls[0].body.tier).toBe("info");
         },
       );
     } finally {
@@ -205,7 +207,7 @@ describe("PrincipalIoExtension", () => {
         },
         async () => {
           const mock = createMockPi();
-          await mock.fire("principal_notify", { text: "Should not send" }, { hasUI: false });
+          await mock.fire("principal_inform", { body: "Should not send" }, { hasUI: false });
           await mock.fire(
             "tool_approval_requested",
             { approvalId: "ap-ephem", toolName: "bash", answerable: true },
@@ -391,9 +393,10 @@ describe("PrincipalIoExtension", () => {
           const mock = createMockPi();
           await mock.fire("session_stop", { summary: "All checks green" }, { hasUI: false, sessionId: "sid-stop" });
           expect(calls).toHaveLength(1);
-          expect(calls[0].path).toBe("/v1/notifications");
+          expect(calls[0].path).toBe("/v1/informs");
           expect(calls[0].body.title).toBe("Background session finished");
-          expect(calls[0].body.text).toBe("All checks green");
+          expect(calls[0].body.body).toBe("All checks green");
+          expect(calls[0].body.tier).toBe("work_complete");
         },
       );
     } finally {
@@ -401,11 +404,12 @@ describe("PrincipalIoExtension", () => {
     }
   });
 
-  test("forwards session_id and session_title in body and headers on approvals, asks, and notifications", async () => {
+  test("forwards session_id, session_title, and session_name in body and headers on approvals, asks, and informs", async () => {
     const calls: Array<{
       path: string;
       sessionIdHeader: string | null;
       sessionTitleHeader: string | null;
+      sessionNameHeader: string | null;
       body: Record<string, unknown>;
     }> = [];
     const srv = Bun.serve({
@@ -417,13 +421,14 @@ describe("PrincipalIoExtension", () => {
           path: url.pathname,
           sessionIdHeader: req.headers.get("x-mypai-session-id"),
           sessionTitleHeader: req.headers.get("x-mypai-session-title"),
+          sessionNameHeader: req.headers.get("x-mypai-session-name"),
           body,
         });
         if (url.pathname === "/v1/approvals") {
           return Response.json({ id: "AP-SESS-1", status: "approved" });
         }
         if (url.pathname === "/v1/asks") {
-          return Response.json({ id: "PL-SESS-1", status: "answered", answer: "Yes" });
+          return Response.json({ id: "AK-SESS-1", status: "answered", answer: "Yes" });
         }
         return Response.json({ ok: true });
       },
@@ -435,9 +440,11 @@ describe("PrincipalIoExtension", () => {
           PRINCIPAL_GATEWAY_TOKEN: "tok-123",
           MYPAI_PRINCIPAL_ROUTING: "1",
           MYPAI_PRINCIPAL_MODE: "headless",
+          MYPAI_CALLER_SOURCE: "999/omp",
           MYPAI_RPC_FORM_BRIDGE: undefined,
           MYPAI_SESSION_ID: undefined,
           MYPAI_SESSION_TITLE: undefined,
+          MYPAI_SESSION_NAME: "principal-chat",
           OMP_EPHEMERAL: undefined,
         },
         async () => {
@@ -462,16 +469,25 @@ describe("PrincipalIoExtension", () => {
             },
             ctx,
           );
-          await mock.fire("principal_notify", { text: "Attribution check" }, ctx);
+          await mock.fire(
+            "principal_inform",
+            { body: "Attribution check", tier: "alert", targetChannel: "messenger" },
+            ctx,
+          );
           await Bun.sleep(40);
 
-          expect(calls.map((c) => c.path)).toEqual(["/v1/approvals", "/v1/asks", "/v1/notifications"]);
+          expect(calls.map((c) => c.path)).toEqual(["/v1/approvals", "/v1/asks", "/v1/informs"]);
           for (const call of calls) {
             expect(call.sessionIdHeader).toBe("sid-m1-attr");
             expect(call.sessionTitleHeader).toBe("Repo Audit Session");
+            expect(call.sessionNameHeader).toBe("principal-chat");
             expect(call.body.session_id).toBe("sid-m1-attr");
             expect(call.body.session_title).toBe("Repo Audit Session");
+            expect(call.body.session_name).toBe("principal-chat");
+            expect(call.body.source).toBe("999/omp");
           }
+          expect(calls[2].body.tier).toBe("alert");
+          expect(calls[2].body.target_channel).toBe("messenger");
           expect((calls[0].body.metadata as Record<string, unknown>).session_id).toBeUndefined();
           expect((calls[0].body.metadata as Record<string, unknown>).session_title).toBeUndefined();
           expect((calls[1].body.metadata as Record<string, unknown>).session_id).toBeUndefined();
@@ -1088,6 +1104,49 @@ describe("PrincipalIoExtension", () => {
 
           expect(pollCount).toBeLessThanOrEqual(countAtCancel + 1);
           expect(resolved).toEqual([]);
+        },
+      );
+    } finally {
+      srv.stop(true);
+    }
+  });
+
+  test("headless ask formats form_answers when answer/selected_options are absent", async () => {
+    const srv = Bun.serve({
+      port: 0,
+      fetch() {
+        return Response.json({
+          id: "AK-FORM-1",
+          status: "answered",
+          selected_options: [],
+          answer: null,
+          form_answers: { env: "Staging", dry_run: true },
+        });
+      },
+    });
+    try {
+      await withEnv(
+        {
+          PRINCIPAL_GATEWAY_URL: `http://127.0.0.1:${srv.port}`,
+          PRINCIPAL_GATEWAY_TOKEN: "tok-123",
+          MYPAI_PRINCIPAL_ROUTING: "1",
+          MYPAI_PRINCIPAL_MODE: "headless",
+          OMP_EPHEMERAL: undefined,
+        },
+        async () => {
+          const mock = createMockPi();
+          const out = (await mock.fire(
+            "tool_call",
+            {
+              toolCallId: "tc-form-ans-1",
+              toolName: "ask",
+              input: { question: "Config?", options: ["Staging", "Prod"] },
+            },
+            { hasUI: false },
+          )) as { block?: boolean; reason?: string };
+          expect(out.block).toBe(true);
+          expect(out.reason).toContain("AK-FORM-1");
+          expect(out.reason).toContain('"env":"Staging"');
         },
       );
     } finally {

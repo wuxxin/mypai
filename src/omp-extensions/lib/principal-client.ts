@@ -3,11 +3,19 @@
  * and OmpHooksBridge.ts (headless PreToolUse fail-closed fallback).
  */
 
+export type TargetChannel = "auto" | "messenger" | "desktop";
+export type InformTier = "work_complete" | "alert" | "info";
+export type OnTimeoutPolicy = "park" | "expire";
+
 export interface PrincipalApprovalRequest {
   title: string;
   summary: string;
   idempotencyKey: string;
   risk?: "normal" | "high";
+  targetChannel?: TargetChannel;
+  onTimeout?: OnTimeoutPolicy;
+  maxParkedSeconds?: number;
+  uiSurface?: Record<string, unknown>;
   source?: string;
   sessionName?: string;
   sessionId?: string;
@@ -25,16 +33,27 @@ export interface PrincipalApprovalResponse {
   delegated_to?: string | null;
 }
 
-export interface PrincipalNotifyRequest {
-  text: string;
+export interface PrincipalInformRequest {
+  body: string;
   title?: string;
-  mode?: "text" | "markdown" | "structured";
+  fields?: Array<[string, string]> | Record<string, string>;
+  tier?: InformTier;
+  targetChannel?: TargetChannel;
   source?: string;
   sessionId?: string;
   sessionTitle?: string;
+  sessionName?: string;
   idempotencyKey?: string;
-  priority?: "normal" | "high";
   signal?: AbortSignal;
+}
+
+export interface PrincipalInformResponse {
+  ok?: boolean;
+  inform_id?: string;
+  routing_target?: string;
+  routing_reason?: string;
+  delivery_status?: string;
+  deduplicated?: boolean;
 }
 
 export interface PrincipalAskRequest {
@@ -42,6 +61,10 @@ export interface PrincipalAskRequest {
   options?: string[];
   allowMultiple?: boolean;
   freeText?: boolean;
+  targetChannel?: TargetChannel;
+  onTimeout?: OnTimeoutPolicy;
+  maxParkedSeconds?: number;
+  uiSurface?: Record<string, unknown>;
   source?: string;
   sessionName?: string;
   sessionId?: string;
@@ -57,6 +80,7 @@ export interface PrincipalAskResponse {
   status?: string;
   selected_options?: string[];
   answer?: string | null;
+  form_answers?: Record<string, unknown> | null;
   async_follow_up?: boolean;
   routing_target?: string;
 }
@@ -69,8 +93,8 @@ export function isPrincipalRoutingEnabled(): boolean {
 
 /**
  * Detect whether the current omp session is an interactive TTY session.
- * Interactive TTY sessions route notifications only to :22085 and keep approvals/ask in TUI.
- * Non-interactive / RPC / background sessions route notifications, approvals, AND ask to :22085.
+ * Interactive TTY sessions route informs only to :22085 and keep approvals/ask in TUI.
+ * Non-interactive / RPC / background sessions route informs, approvals, AND ask to :22085.
  */
 export function isInteractiveSession(ctx: unknown): boolean {
   const forcedMode = (process.env.MYPAI_PRINCIPAL_MODE ?? "").trim().toLowerCase();
@@ -98,11 +122,7 @@ function gatewayBaseUrl(): string {
 }
 
 function defaultSource(): string {
-  return (
-    process.env.MYPAI_PRINCIPAL_SOURCE?.trim() ||
-    process.env.MYPAI_CALLER_SOURCE?.trim() ||
-    "omp"
-  );
+  return process.env.MYPAI_CALLER_SOURCE?.trim() || "omp";
 }
 
 function callerMetaFields(): Record<string, string> {
@@ -157,7 +177,8 @@ function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<boolean> {
 function resolveSessionFields(
   sessionId?: string,
   sessionTitle?: string,
-): { sessionId?: string; sessionTitle?: string } {
+  sessionName?: string,
+): { sessionId?: string; sessionTitle?: string; sessionName?: string } {
   const rawId = sessionId ?? process.env.MYPAI_SESSION_ID;
   const effId = typeof rawId === "string" && rawId.trim() ? rawId.trim().slice(0, 128) : undefined;
   const rawTitle = sessionTitle ?? process.env.MYPAI_SESSION_TITLE;
@@ -165,7 +186,10 @@ function resolveSessionFields(
     typeof rawTitle === "string" && rawTitle.trim()
       ? rawTitle.replace(/\s+/g, " ").trim().slice(0, 200)
       : undefined;
-  return { sessionId: effId, sessionTitle: effTitle };
+  const rawName = sessionName ?? process.env.MYPAI_SESSION_NAME;
+  const effName =
+    typeof rawName === "string" && rawName.trim() ? rawName.trim().slice(0, 128) : undefined;
+  return { sessionId: effId, sessionTitle: effTitle, sessionName: effName };
 }
 
 function asciiHeaderValue(value: string): string {
@@ -174,7 +198,7 @@ function asciiHeaderValue(value: string): string {
 
 function attachSessionHeaders(
   headers: Record<string, string>,
-  session: { sessionId?: string; sessionTitle?: string },
+  session: { sessionId?: string; sessionTitle?: string; sessionName?: string },
 ): void {
   if (session.sessionId) {
     const clean = asciiHeaderValue(session.sessionId);
@@ -184,15 +208,21 @@ function attachSessionHeaders(
     const clean = asciiHeaderValue(session.sessionTitle);
     if (clean) headers["X-MyPAI-Session-Title"] = clean;
   }
+  if (session.sessionName) {
+    const clean = asciiHeaderValue(session.sessionName);
+    if (clean) headers["X-MyPAI-Session-Name"] = clean;
+  }
 }
 
 function sessionBodyFields(session: {
   sessionId?: string;
   sessionTitle?: string;
+  sessionName?: string;
 }): Record<string, string> {
   const out: Record<string, string> = {};
   if (session.sessionId) out.session_id = session.sessionId;
   if (session.sessionTitle) out.session_title = session.sessionTitle;
+  if (session.sessionName) out.session_name = session.sessionName;
   return out;
 }
 
@@ -201,12 +231,20 @@ function buildRequestSignal(timeoutMs: number, userSignal?: AbortSignal): AbortS
   return userSignal ? AbortSignal.any([userSignal, timeoutSignal]) : timeoutSignal;
 }
 
-export async function postPrincipalNotify(
-  opts: PrincipalNotifyRequest,
-): Promise<{ ok?: boolean; deferred?: boolean; channel?: string } | null> {
+function normalizeInformFields(
+  fields?: Array<[string, string]> | Record<string, string>,
+): Array<[string, string]> | undefined {
+  if (!fields) return undefined;
+  if (Array.isArray(fields)) return fields;
+  return Object.entries(fields).map(([k, v]) => [String(k), String(v)]);
+}
+
+export async function postPrincipalInform(
+  opts: PrincipalInformRequest,
+): Promise<PrincipalInformResponse | null> {
   const token = process.env.PRINCIPAL_GATEWAY_TOKEN?.trim();
   if (!token) return null;
-  const session = resolveSessionFields(opts.sessionId, opts.sessionTitle);
+  const session = resolveSessionFields(opts.sessionId, opts.sessionTitle, opts.sessionName);
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     Authorization: `Bearer ${token}`,
@@ -215,25 +253,27 @@ export async function postPrincipalNotify(
     headers["Idempotency-Key"] = opts.idempotencyKey;
   }
   attachSessionHeaders(headers, session);
+  const payload: Record<string, unknown> = {
+    source: opts.source ?? defaultSource(),
+    tier: opts.tier ?? "info",
+    body: opts.body,
+    target_channel: opts.targetChannel ?? "auto",
+    ...callerMetaFields(),
+    ...sessionBodyFields(session),
+  };
+  if (opts.title !== undefined) payload.title = opts.title;
+  const normFields = normalizeInformFields(opts.fields);
+  if (normFields && normFields.length > 0) payload.fields = normFields;
+  if (opts.idempotencyKey !== undefined) payload.idempotency_key = opts.idempotencyKey;
   try {
-    const resp = await fetch(`${gatewayBaseUrl()}/v1/notifications`, {
+    const resp = await fetch(`${gatewayBaseUrl()}/v1/informs`, {
       method: "POST",
       headers,
-      body: JSON.stringify({
-        source: opts.source ?? defaultSource(),
-        mode: opts.mode ?? (opts.title ? "structured" : "markdown"),
-        title: opts.title,
-        text: opts.text,
-        description: opts.title ? opts.text : "",
-        idempotency_key: opts.idempotencyKey,
-        priority: opts.priority ?? "normal",
-        ...callerMetaFields(),
-        ...sessionBodyFields(session),
-      }),
+      body: JSON.stringify(payload),
       signal: buildRequestSignal(10_000, opts.signal),
     });
     if (!resp.ok) return null;
-    return (await resp.json()) as { ok?: boolean; deferred?: boolean; channel?: string };
+    return (await resp.json()) as PrincipalInformResponse;
   } catch {
     return null;
   }
@@ -249,33 +289,34 @@ export async function requestPrincipalApproval(
   if (metadata.caller_pid === undefined && typeof process.pid === "number" && process.pid > 0) {
     metadata.caller_pid = process.pid;
   }
-  const sessionName = opts.sessionName ?? process.env.MYPAI_PRINCIPAL_SOURCE?.trim();
-  if (sessionName && !metadata.session) {
-    metadata.session = sessionName;
-  }
-  const session = resolveSessionFields(opts.sessionId, opts.sessionTitle);
+  const session = resolveSessionFields(opts.sessionId, opts.sessionTitle, opts.sessionName);
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     Authorization: `Bearer ${token}`,
     "Idempotency-Key": opts.idempotencyKey,
   };
   attachSessionHeaders(headers, session);
+  const payload: Record<string, unknown> = {
+    source: opts.source ?? defaultSource(),
+    title: opts.title,
+    summary: opts.summary,
+    risk: opts.risk ?? "normal",
+    mode: "wait",
+    ttl_seconds: ttl,
+    target_channel: opts.targetChannel ?? "auto",
+    idempotency_key: opts.idempotencyKey,
+    metadata,
+    ...callerMetaFields(),
+    ...sessionBodyFields(session),
+  };
+  if (opts.onTimeout !== undefined) payload.on_timeout = opts.onTimeout;
+  if (opts.maxParkedSeconds !== undefined) payload.max_parked_seconds = opts.maxParkedSeconds;
+  if (opts.uiSurface !== undefined) payload.ui_surface = opts.uiSurface;
   try {
     const resp = await fetch(`${gatewayBaseUrl()}/v1/approvals`, {
       method: "POST",
       headers,
-      body: JSON.stringify({
-        source: opts.source ?? defaultSource(),
-        title: opts.title,
-        summary: opts.summary,
-        risk: opts.risk ?? "normal",
-        mode: "wait",
-        ttl_seconds: ttl,
-        idempotency_key: opts.idempotencyKey,
-        metadata,
-        ...callerMetaFields(),
-        ...sessionBodyFields(session),
-      }),
+      body: JSON.stringify(payload),
       signal: buildRequestSignal((ttl + 15) * 1000, opts.signal),
     });
     if (!resp.ok) return null;
@@ -291,7 +332,7 @@ export async function requestPrincipalAsk(
   const token = process.env.PRINCIPAL_GATEWAY_TOKEN?.trim();
   if (!token) return null;
   const ttl = opts.ttlSeconds ?? 300;
-  const session = resolveSessionFields(opts.sessionId, opts.sessionTitle);
+  const session = resolveSessionFields(opts.sessionId, opts.sessionTitle, opts.sessionName);
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     Authorization: `Bearer ${token}`,
@@ -304,27 +345,28 @@ export async function requestPrincipalAsk(
   if (metadata.caller_pid === undefined && typeof process.pid === "number" && process.pid > 0) {
     metadata.caller_pid = process.pid;
   }
-  const sessionName = opts.sessionName ?? process.env.MYPAI_PRINCIPAL_SOURCE?.trim();
-  if (sessionName && !metadata.session) {
-    metadata.session = sessionName;
-  }
+  const payload: Record<string, unknown> = {
+    source: opts.source ?? defaultSource(),
+    question: opts.question,
+    options: opts.options ?? [],
+    allow_multiple: Boolean(opts.allowMultiple),
+    free_text: Boolean(opts.freeText),
+    mode: "wait",
+    ttl_seconds: ttl,
+    target_channel: opts.targetChannel ?? "auto",
+    on_timeout: opts.onTimeout ?? "park",
+    idempotency_key: opts.idempotencyKey,
+    metadata,
+    ...callerMetaFields(),
+    ...sessionBodyFields(session),
+  };
+  if (opts.maxParkedSeconds !== undefined) payload.max_parked_seconds = opts.maxParkedSeconds;
+  if (opts.uiSurface !== undefined) payload.ui_surface = opts.uiSurface;
   try {
     const resp = await fetch(`${gatewayBaseUrl()}/v1/asks`, {
       method: "POST",
       headers,
-      body: JSON.stringify({
-        source: opts.source ?? defaultSource(),
-        question: opts.question,
-        options: opts.options ?? [],
-        allow_multiple: Boolean(opts.allowMultiple),
-        free_text: Boolean(opts.freeText),
-        mode: "wait",
-        ttl_seconds: ttl,
-        idempotency_key: opts.idempotencyKey,
-        metadata,
-        ...callerMetaFields(),
-        ...sessionBodyFields(session),
-      }),
+      body: JSON.stringify(payload),
       signal: buildRequestSignal((ttl + 15) * 1000, opts.signal),
     });
     if (!resp.ok) return null;

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""CLI helper to request principal approval via mypai-principal-gateway (:22085).
+"""CLI helper to request explicit approval from the principal via mypai-principal-gateway (:22085).
 
-The gateway routes approvals to GNOME Desktop, Signal, both (cc_both for high risk),
-or a delegated controller according to presence, risk, and session policy.
+In ``--mode wait`` (default), blocks until approved/denied/expired/parked and exits 0 only on
+``approved`` (exits 3 on denied/expired/parked/cancelled). In ``--mode async``, returns immediately
+with ``id`` and ``status: "pending"``.
 """
 
 from __future__ import annotations
@@ -41,10 +42,8 @@ from mypai.defaults import (  # noqa: E402
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
-        description="Request principal approval via mypai-principal-gateway (:22085)"
-    )
-    parser.add_argument("--title", required=True, help="Approval title")
+    parser = argparse.ArgumentParser(description="Request principal approval via :22085")
+    parser.add_argument("--title", required=True, help="Short approval title")
     parser.add_argument(
         "--summary",
         default="",
@@ -52,28 +51,48 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "-f",
+        "--file",
         "--summary-file",
+        dest="summary_file",
         default=None,
         help="Read approval summary from UTF-8 file (avoids shell quoting issues)",
     )
     parser.add_argument("--risk", choices=("normal", "high"), default="normal")
     parser.add_argument("--mode", choices=("wait", "async"), default="wait")
     parser.add_argument(
+        "--ttl-seconds",
         "--ttl",
+        dest="ttl_seconds",
         type=int,
         default=DEFAULT_APPROVAL_TTL_SECONDS,
         help=f"TTL in seconds (default: {DEFAULT_APPROVAL_TTL_SECONDS})",
     )
+    parser.add_argument(
+        "--target-channel",
+        choices=("auto", "messenger", "desktop"),
+        default="auto",
+        help="Target delivery channel (default: auto)",
+    )
+    parser.add_argument(
+        "--on-timeout",
+        choices=("park", "expire"),
+        default=None,
+        help="Timeout policy when wait window expires (default: park for normal, expire for high risk)",
+    )
+    parser.add_argument(
+        "--max-parked-seconds",
+        type=int,
+        default=None,
+        help="Optional parked ceiling in seconds before expiry",
+    )
+    parser.add_argument("--ui-surface", default=None, help="JSON UiSurface payload")
     parser.add_argument("--callback-url", default=None, help="Async callback URL (e.g. dagu://...)")
+    parser.add_argument("--action-hash", default=None, help="Optional action integrity hash")
     parser.add_argument("-k", "--idempotency-key", default=None, help="Idempotency key")
     parser.add_argument(
         "--source",
-        default=(
-            os.environ.get("MYPAI_PRINCIPAL_SOURCE")
-            or os.environ.get("MYPAI_CALLER_SOURCE")
-            or "principal-approval"
-        ),
-        help="Origin tag (defaults to $MYPAI_PRINCIPAL_SOURCE, $MYPAI_CALLER_SOURCE, or 'principal-approval')",
+        default=(os.environ.get("MYPAI_CALLER_SOURCE") or "").strip() or "principal-approval",
+        help="Origin tag (defaults to $MYPAI_CALLER_SOURCE or 'principal-approval')",
     )
     parser.add_argument(
         "--session-id",
@@ -84,6 +103,11 @@ def main(argv: list[str] | None = None) -> int:
         "--session-title",
         default=os.environ.get("MYPAI_SESSION_TITLE", ""),
         help="Human-readable session title for attribution (defaults to $MYPAI_SESSION_TITLE)",
+    )
+    parser.add_argument(
+        "--session-name",
+        default=os.environ.get("MYPAI_SESSION_NAME", ""),
+        help="Named session key for attribution (defaults to $MYPAI_SESSION_NAME)",
     )
     parser.add_argument(
         "--gateway-url",
@@ -97,13 +121,21 @@ def main(argv: list[str] | None = None) -> int:
             with open(args.summary_file, encoding="utf-8") as fh:
                 summary = fh.read().strip()
         except OSError as exc:
-            print(f"Error reading --summary-file '{args.summary_file}': {exc}", file=sys.stderr)
+            print(f"Error reading --file '{args.summary_file}': {exc}", file=sys.stderr)
             return 2
     if summary == "-" or (not summary and not sys.stdin.isatty()):
         summary = sys.stdin.read().strip()
     if not summary:
-        print("Error: --summary or stdin text is required", file=sys.stderr)
+        print("Error: --summary, --file, or stdin text is required", file=sys.stderr)
         return 2
+
+    ui_surface = None
+    if args.ui_surface is not None:
+        try:
+            ui_surface = json.loads(args.ui_surface)
+        except json.JSONDecodeError as exc:
+            print(f"Error: invalid JSON for --ui-surface: {exc}", file=sys.stderr)
+            return 2
 
     token = resolve_gateway_token()
     headers = {"Content-Type": "application/json"}
@@ -119,10 +151,19 @@ def main(argv: list[str] | None = None) -> int:
         "summary": summary,
         "risk": args.risk,
         "mode": args.mode,
-        "ttl_seconds": args.ttl,
+        "ttl_seconds": args.ttl_seconds,
+        "target_channel": args.target_channel,
         "callback_url": args.callback_url,
         "idempotency_key": args.idempotency_key,
     }
+    if args.on_timeout is not None:
+        payload["on_timeout"] = args.on_timeout
+    if args.max_parked_seconds is not None:
+        payload["max_parked_seconds"] = args.max_parked_seconds
+    if args.action_hash is not None:
+        payload["action_hash"] = args.action_hash
+    if ui_surface is not None:
+        payload["ui_surface"] = ui_surface
     caller_type = os.environ.get("MYPAI_CALLER_TYPE", "").strip()
     if caller_type in ("workflow", "interactive-terminal", "headless-harness", "interactive-gui"):
         payload["caller_type"] = caller_type
@@ -141,7 +182,15 @@ def main(argv: list[str] | None = None) -> int:
         headers["X-MyPAI-Session-Title"] = (
             " ".join(session_title.splitlines()).strip().encode("ascii", "replace").decode("ascii")
         )
-    timeout = float(args.ttl) + 15.0 if args.mode == "wait" else DEFAULT_HTTP_TIMEOUT_SECONDS
+    session_name = (args.session_name or "").strip()
+    if session_name:
+        payload["session_name"] = session_name
+        headers["X-MyPAI-Session-Name"] = (
+            " ".join(session_name.splitlines()).strip().encode("ascii", "replace").decode("ascii")
+        )
+    timeout = (
+        float(args.ttl_seconds) + 15.0 if args.mode == "wait" else DEFAULT_HTTP_TIMEOUT_SECONDS
+    )
     try:
         resp = httpx.post(url, json=payload, headers=headers, timeout=timeout)
         resp.raise_for_status()
