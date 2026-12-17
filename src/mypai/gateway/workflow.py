@@ -312,14 +312,22 @@ class DaguWorkflowTrigger:
             body["dagRunId"] = dag_run_id.strip()
         if labels:
             if isinstance(labels, str):
-                clean_labels = labels.strip()
+                clean_labels = [part.strip() for part in labels.split(",") if part.strip()]
             else:
-                clean_labels = ",".join(str(lbl).strip() for lbl in labels if str(lbl).strip())
+                clean_labels = [str(lbl).strip() for lbl in labels if str(lbl).strip()]
             if clean_labels:
                 body["labels"] = clean_labels
 
         encoded = quote(clean_name, safe="")
         resp = await self._client.post(f"api/v1/dags/{encoded}/enqueue", json=body)
+        if resp.status_code >= 400:
+            detail = resp.text.strip()[:400]
+            log.warning(
+                "Dagu enqueue %s failed (HTTP %d): %s",
+                clean_name,
+                resp.status_code,
+                detail,
+            )
         resp.raise_for_status()
         payload = resp.json() if resp.content else {}
         if not isinstance(payload, dict):

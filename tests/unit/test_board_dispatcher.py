@@ -153,7 +153,7 @@ async def test_dagu_workflow_trigger_enqueue_get_run_and_queues() -> None:
         "params": "CARD_ID=WK-1 PLAN_ID=PL-1",
         "queue": "build-cloud",
         "dagRunId": "wb-123",
-        "labels": "card_id=WK-1,lane=CLOUD,stage=build",
+        "labels": ["card_id=WK-1", "lane=CLOUD", "stage=build"],
     }
 
     detail = await wf.get_dag_run("build-cloud", "wb-123")
