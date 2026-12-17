@@ -25,6 +25,8 @@ When working through Phases 8–10 in Antigravity, **proactively remind the Prin
 
 ## Phase 8 — Unified Principal I/O, A2UI, Signal Rich Features & Multi-Surface Chat
 
+**Locked Design Spec:** [Phase 8 Design Spec](phase8-design-spec.md) (`M0` completed & live).
+
 **Phase Kickoff:** Start fresh on **Neon High** → run **`/grill-me`** → **remind Principal to switch to `Orchestrator`** for sequential `M0` (`api.py`/`routing.py`/`ui_templates.py` split) → **remind Principal to open a fresh `Neon High` session** for parallel **`/swarm` + Coordinator** waves across `M1`–`M4`.
 
 ### Unified Principal I/O Contract

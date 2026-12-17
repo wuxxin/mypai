@@ -45,5 +45,6 @@ nav:
   - Operations & Roadmap:
       - Live E2E Testing: e2e-testing.md
       - A2UI Design Note (Phase 7): a2ui-design-note.md
+      - Phase 8 Design Spec: phase8-design-spec.md
       - History & Decisions: history.md
       - Backlog & TODO: todo.md
