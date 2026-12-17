@@ -38,6 +38,16 @@ nav:
       - Execution Tiers & CLIs: execution-tiers.md
       - Principal Gateway: principal-gateway.md
       - Gateway API & Formatting Reference: gateway-reference.md
+      - Sandbox Engine (sandbox-ctl): sandbox-ctl.md
+      - Local Inference Stack:
+          - Overview: inference/index.md
+          - Router (:21080): inference/router.md
+          - Chat & Strata (:20080): inference/chat-strata.md
+          - Embedding (:20082): inference/embedding.md
+          - Rerank (:20086): inference/rerank.md
+          - Speech-to-Text (:20090): inference/speech-to-text.md
+          - Text-to-Speech (:20095): inference/text-to-speech.md
+          - Image Generation (:20100): inference/image.md
   - Harnesses & LifeOS:
       - OMP Runtime, Agents & Memory: omp-runtime.md
       - LifeOS on OMP: lifeos-omp-architecture.md
@@ -47,5 +57,6 @@ nav:
       - A2UI Design Note (Phase 7): a2ui-design-note.md
       - Phase 8 Design Spec: phase8-design-spec.md
       - Phase 9 Design Spec: phase9-design-spec.md
+      - Phase 10 Design Spec: phase10-design-spec.md
       - History & Decisions: history.md
       - Backlog & TODO: todo.md
