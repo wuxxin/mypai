@@ -2,9 +2,13 @@
 
 Completed Phases 0–6 (`M1`–`M4`, `M6`, `M7`) are archived in [History](history.md).
 
-## Phase 7 — `omp` 19.6.1+, Authenticated Interactive Control Plane, A2UI & Signal Rich Features
+## Decisions from other completed phases
 
-**Weekly quota budget context:** ~40% weekly quota (~1.75 × 5h windows). `M1`–`M3` (~1.65 windows) are scheduled for **this week**; `M4` (~0.35 window) is a **stretch / early-next** milestone cleanly decoupled behind `M3`.
+- **Slim control plane:** every daemon must fit beside Strata's resident MoE; no Docker, JVM, or duplicate databases.
+- **Gateway-centric I/O:** agents never speak to Signal directly; channel-neutral `/v1/{notifications,approvals,asks,conversations}` routes unified `principal-notify`, `principal-approval`, and `principal-ask`.
+- **Dagu owns schedules and cron:** `lifeos-workflows-tick`, per-minute `statusline-refresh`, and Linux pagers were retired from Pulse.
+
+## Phase 7 — `omp` 19.6.1+, Authenticated Interactive Control Plane
 
 **Standing live-upgrade rule:** All host upgrades and service restarts go through Principal Gateway (`POST http://127.0.0.1:22085/v1/system/{upgrade,restart}`, `X-MyPAI-Peers-Role: admin`, `Bearer $PRINCIPAL_GATEWAY_TOKEN`).
 
@@ -14,9 +18,9 @@ Completed Phases 0–6 (`M1`–`M4`, `M6`, `M7`) are archived in [History](histo
 | :--- | :--- | :---: | :---: | :--- | :--- |
 | **`M1`** | `omp` 19.6.1+ Full Upgrade, Session Attribution, Terminal Escalation & LifeOS Hygiene | **M** | ~0.50 window | **This Week** | None |
 | **`M2`** | Authenticated Interactive `:22085/ui` (5-Tab Layout), Seamless `/dagu/` Proxy & SSE Push | **M–L** | ~0.65 window | **This Week** | `M1` |
-| **`M3`** | Interactive & Non-Interactive A2UI Renderer + Unified Smart Request Lifecycle | **M** | ~0.50 window | **This Week** | `M2` |
-| **`M4`** | Signal Rich Features (`link_preview`, PNG/A2UI Card Renderer, In-Place Edits, Voice Notes) | **S–M** | ~0.35 window | **Stretch / Next** | `M3` |
-| **Gate** | Phase 7 Cumulative Regression Gate (`Phases 0 → 7`) | **S** | ~0.20 window | **End of Phase 7** | `M1`–`M4` |
+| **Gate** | Phase 7 Cumulative Regression Gate (`Phases 0 → 7`) | **S** | ~0.20 window | **End of Phase 7** | `M1`–`M2` |
+
+Phase 7 has been shorted, M3,M4 are moved to phase 8
 
 ---
 
@@ -69,15 +73,16 @@ Completed Phases 0–6 (`M1`–`M4`, `M6`, `M7`) are archived in [History](histo
 
 ---
 
-### post M2 found things
-
+### post M2 found things and new planning stuff for either fix before next phase or put into planning next phase
 
 + dagu has new version: https://docs.dagu.sh/overview/changelog
   + dagu and other should not call the llm api (either direct or via local-router) directly but should use a llm-call wrapper, so we can also make some visibility in sessions, and turn telemetry, and also make the dagu workflows try not to use some service directly that could be wrapped more cleary in a wrapper for more readable dagu workflows
+  + https://github.com/dagucloud/dagu/blob/main/README_SCHEMA.md
+  + use more buildin dagu features, if applicable, and if we need it different, make the function we need similar to dagus buildin, for more easy dagu workflow writing.
 + llm-call should include --source and therelike (naming should follow other wrapper) so we get come meta information for the script that can forward it so turn telemetry gets it.
 + use dagu to mimick a kanban board 
 + lifeos: asking principals , when does lifeos ask the ideas bubbled up, and how to wire that into mypai
-+ 
++ lifeos and omp bridge and other signals: where do we, were can we, were lifeos or other would gather signals from our llm acitivity and extract information for later usage, what are our possibilities.
 + **`bin/codex` shim — local `codex exec` for the LifeOS Inference `openai` lane:**
   - Found while running Dagu `weekly-review` (2026-12-15, run `035FCXWdFH7938vc6PlfkE`): the weekly ranking call is pinned to `vendor: "openai", allowVendorFallback: false` (`REVIEW/Review.ts:125`), and LifeOS routes every OpenAI level through `codex exec` on a ChatGPT subscription (`TOOLS/Inference.ts` → `runCodexOnSubscription`, binary resolved as `Bun.which("codex") ?? ~/.bun/bin/codex`). No codex binary on this host → the single model call dies with `openai-codex: codex CLI not found`, so `bun Review.ts weekly` reports `pool 15 · slots 3 · accepted 0 · worked 0 · error: …` and the Sunday schedule can never produce recommendations.
   - Ship a shim mypai installs on `PATH` (host, Dagu `lane=local lifeos="true"` worker, LifeOS sandboxes) implementing only the surface Inference calls: `codex exec --model <id> [-c model_reasoning_effort=<e>] --sandbox read-only --skip-git-repo-check --ephemeral --cd <dir> -o <finalFile> [-i <img>]… -`, prompt on stdin, answer written to the `-o` file, exit `0`.
@@ -155,7 +160,9 @@ Completed Phases 0–6 (`M1`–`M4`, `M6`, `M7`) are archived in [History](histo
   - **Verified:** new `tests/unit/test_phase7_m2.py::test_unchanged_desktop_presence_report_publishes_no_sse_topic` — exactly one publish on the availability flip, zero across three identical reports, one on lock; `/ui` HTML contract assertions in `test_gateway_routing_ui.py`; real-browser run of the served page: focus stays on `req-note-AP-9`, typed text and caret `[9, 9]` survive a mid-typing `renderAll()`. `pytest tests/unit/test_phase7_m2.py tests/unit/test_gateway_routing_ui.py tests/unit/test_m7_security_and_hardening.py tests/unit/test_desktop_bridge.py` → 29 passed; `ruff check` + `format --check` clean.
   - **Host deploy:** requested through `POST /v1/system/upgrade` (`target="mypai"`), HIGH-RISK approval `AP-142` pending. Proof gate after approval: the installed `api.py` compares `routing_signature()` before publishing, and typing a note in `:22085/ui` survives live updates.
 
-### `M3` — Interactive & Non-Interactive A2UI + Unified Smart Request Lifecycle (`M`, ~0.50 window — **This Week**, depends on `M2`)
+
+
+### old phase 7 `M3` — Interactive & Non-Interactive A2UI + Unified Smart Request Lifecycle 
 
 - [ ] **Unified smart request lifecycle (`on_timeout` + `max_parked_seconds`):**
   - Unify timeout behavior across `POST /v1/approvals` and `POST /v1/asks` with explicit `on_timeout: "park" | "expire"` and `max_parked_seconds: int | null`:
@@ -171,7 +178,7 @@ Completed Phases 0–6 (`M1`–`M4`, `M6`, `M7`) are archived in [History](histo
 
 ---
 
-### `M4` — Signal Rich Features (`S–M`, ~0.35 window — **Stretch This Week / Early Next**, depends on `M3`)
+### old phase 7 `M4` — Signal Rich Features 
 
 - [ ] **Rich link previews & rendered preview cards (`link_preview` + PNG renderer):**
   - Expose `link_preview` (`url`, `title`, `description`, `thumbnail_path` / `base64_thumbnail`) and optional `render_preview_card` on `POST /v1/notifications`, `principal-mcp` (`principal_notify`), and `SignalChannel.send_message()` (`/v2/send`).
@@ -186,14 +193,9 @@ Completed Phases 0–6 (`M1`–`M4`, `M6`, `M7`) are archived in [History](histo
 
 ---
 
-### Phase 7 Closing Gate — Cumulative Regression Gate (`S`, ~0.20 window)
-
-- [ ] Re-run full `Phases 0 → 7` checks: `sandbox-ctl`, `local-tools-mcp`, `peers-mcp`, `mypai-principal-gateway` + authenticated `:22085/ui` + `/dagu/` proxy + SSE push + A2UI + smart auto-park + Signal rich features, `Dagu` + `workflow-mcp`, `omp` 19.6.1+ (`bridge-test`, `bridge-smoke`), `make all`, and `make docs`.
-- [ ] Archive completed Phase 7 summary into [History](history.md).
-
----
-
 ## Phase 8 — Confined Local Inference, Sandbox Tightening, Strata `0.2.31` & Live Voice Streaming
+
+this is outdated and needs to be replanned with all other todos above.
 
 ### Roadmap Overview
 
@@ -208,8 +210,11 @@ Completed Phases 0–6 (`M1`–`M4`, `M6`, `M7`) are archived in [History](histo
 
 ### Phase 8 `M1` — `local-inference.yml` Confined Migration, `:22085/ui` Inference Panel, Non-Polling `:21080/ui` & Multilingual Kokoro TTS (`L`, ~0.75 window)
 
+- [ ] check if https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B could be a replacement for q3.8-flash-next including dynamic steering (aka uncensor) is available for strata, and how good is it compared in coding and other to our running flash-next, which is much bigger.
 - [ ] ** add small fast fim to igpu, explain how to use it with zed or our stack
 - [ ] ** add small veryfast tiny llm for session title naming or other similar currently strata draining calls to igpu
+  - [ ] maybe not veryfast, but check https://huggingface.co/Nanbeige/Nanbeige4.3-3B as a gguf version, would it be a fit ?
+- [ ] integrate a decision model (in the igpu), eg a gguf of https://huggingface.co/Cloudflare/clef-2 and make mypai use it as fast judging extension, where we want quick checkups
 - [ ] **`sandbox-ctl` resource-limit knobs:** Add optional `limit_memlock`, `limit_as`, `limit_data`, and `limit_rss` directives to `sandbox-ctl` v2 `services:` so GPU/HIP inference engines run cleanly inside confined sandboxes.
 - [ ] **Code migration & confined `local-inference.yml`:**
   - Move `local-router.py`, `local-router-ui.html`, `strata-launcher.py`, `kokoro-ctl.py`, and active engine configs out of `submodules/agents-shared` into `mypai`.
@@ -242,6 +247,8 @@ Completed Phases 0–6 (`M1`–`M4`, `M6`, `M7`) are archived in [History](histo
 
 ### Phase 8 `M3` — Live Bidirectional Audio Voice Streaming (`M–L`, ~0.65 window)
 
+- check aur package handy, it uses a very streamlined small STT models, check if we could use as our stt, but only if speech recog is equal or better to our whisper model version
+- the fdroid android app marmeladetts has pockettts german: thorsten and pockettts english/kathleen both work quite good, maybe check if we can do something more simply (as we do now) by looking how the android app uses it.
 - [ ] **Real-time voice streaming in `local-router.py`:**
   - Add WebSocket / OpenAI-Realtime-compatible bidirectional voice endpoint combining streaming STT (`:20090`), VAD + barge-in cancellation, streaming LLM (`:20080`), and chunked low-latency TTS (`:20095`, `<250 ms` TTFA).
 - **Upgrade & verify:** Run `POST /v1/system/upgrade` (`target="local-inference"`); run automated WebSocket streaming & barge-in tests plus live DE/EN voice round-trip; run `make all` & `make docs`.
