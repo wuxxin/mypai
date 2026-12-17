@@ -269,9 +269,7 @@ def main(argv: list[str] | None = None) -> int:
                 "--print-timeout",
                 opts.print_timeout,
                 *extra_flags,
-                "-p",
-                "--",
-                workflow_prompt,
+                f"-p={workflow_prompt}",
             ]
         )
         telemetry.start()

@@ -558,7 +558,7 @@ def cmd_plan(args: argparse.Namespace, *, env: Mapping[str, str]) -> dict[str, A
         f"{feedback}\n"
         f"Requirements:\n"
         f"- Define a clear goal and verifiable acceptance_criteria (at least 1).\n"
-        f"- Include deterministic test_commands (shell commands runnable in the worktree; empty list for non-coding cards).\n"
+        f"- Include deterministic test_commands (relative shell commands run directly inside the isolated worktree root; NEVER 'cd' to an absolute repo_path; empty list for non-coding cards).\n"
         f"- List expected files_to_touch.\n"
         f"- Set risk_level to 'high' if changes affect security, auth, data migrations, system services, or external side effects."
     )

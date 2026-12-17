@@ -616,14 +616,14 @@ def test_agy_call_workflow_leading_dash_and_value_flags(
     cmd = recorded[-1]
     assert cmd[cmd.index("--model") + 1] == "gemini-pro"
     assert cmd[cmd.index("--effort") + 1] == "high"
-    assert cmd[-3:] == ["-p", "--", "Summarize"]
+    assert cmd[-1] == "-p=Summarize"
 
     # 2. Leading-dash prompt via stdin is safely separated with '--'
     monkeypatch.setattr("sys.stdin", io.StringIO("- item 1\n- item 2"))
     rc2 = agy_call.main(["--workflow", "--model", "gemini-pro"])
     assert rc2 == 0
     assert capsys.readouterr().out.strip() == "agy-ok"
-    assert recorded[-1][-3:] == ["-p", "--", "- item 1\n- item 2"]
+    assert recorded[-1][-1] == "-p=- item 1\n- item 2"
 
 
 def test_membank_ctl_exits_nonzero_on_write_failure(tmp_path: Path) -> None:

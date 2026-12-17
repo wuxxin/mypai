@@ -86,8 +86,9 @@ def _build_stage_params(card: dict[str, Any], stage: BoardStage) -> dict[str, st
     params: dict[str, str] = {
         "CARD_ID": str(card["id"]),
         "LANE": str(card["lane"]),
-        "RUNNER": str(card["runner"]),
     }
+    if stage != "ship":
+        params["RUNNER"] = str(card["runner"])
     if stage in ("build", "verify"):
         if card.get("plan_id"):
             params["PLAN_ID"] = str(card["plan_id"])
