@@ -63,6 +63,10 @@ Phase 9 (`M1`–`M3` + Closing Gate: Dagu `v2.29.2` + `mypai-dagu-cron` + 7-queu
 - [ ] **Complete `:22085/ui` `Processes` & `Inference` tabs + zero-refresh SSE push audit:**
   - Parameterize `mypai-desktop-bridge` inspector (`src/mypai/desktop/inspector.py`) to report `local-inference.target` units, `local-inference.slice` process tree, live GPU VRAM & junction temperature, S3 sleep hook state, and `:21080` backend/model/slot telemetry.
   - Audit end-to-end SSE push delivery across every `:22085/ui` tab (`News`, `Work Items`, `Triage`, `Chat`, `Sessions`, `Processes`, `Inference`) to verify new Information items, Work Item transitions, Triage approvals/questions/reviews, and telemetry update automatically without manual browser refresh — including SSE reconnect/resync after gateway restarts or tab sleep, and any mutation paths missing `UiEventBus.publish()`.
+  - Fix `:22085/ui` + GNOME Status Pad UX follow-ups from Phase 9 live review:
+    - **`Work Items` tab badge (`#badge-board`):** Include active in-flight working items (`planning`/`building`/`verifying`/`shipping`) alongside items awaiting decision so active work never displays as `Work Items 0`.
+    - **GNOME Status Pad `Unpark / Review` deep link:** Route `Unpark / Review` directly to `/ui#triage` (fixing fallback to the `News` landing tab after the `Approvals & Questions` → `Triage` rename).
+    - **Board-gate Information cards (`Review Ready` / `Needs Plan OK`):** Add a direct **`Review`** action button on Information items carrying `metadata.board_card_id` that opens the Work Item Evidence/Diff review drawer immediately.
 - **Upgrade & verify:** Stop legacy `local-inference.sh` units; run `POST /v1/system/upgrade` (`target="local-inference"` and `target="mypai"`); verify all `:21080` endpoints, S3 suspend/resume VRAM reclaim, non-polling `:21080/ui`, and `:22085/ui` `Processes` + `Inference` tabs; run `make all` & `make docs`.
 
 ---
