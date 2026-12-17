@@ -11,16 +11,16 @@ Deterministic, fail-closed, channel-agnostic I/O hub between the principal (huma
 `mypai-principal-gateway` (`127.0.0.1:22085`) isolates external messaging transports behind a single authenticated local Starlette ASGI service (`src/mypai/gateway/app.py`, `api.py`) running in `mypai-io.slice` (`mypai-gateway.service`). Agents and workflows never speak to Signal directly or load an LLM just to route commands:
 
 - **Fail-closed security & authentication:** Binds strictly to `127.0.0.1:22085`. `GET /health` is public; `/ui*` and `/dagu*` enforce gateway-only UI session authentication (`PRINCIPAL_GATEWAY_UI_PASSWORD`, failing closed with `503` if unset and returning `401` to sandboxed agents with `PRINCIPAL_GATEWAY_TOKEN`). All `/v1/*` routes enforce Bearer authentication (`PRINCIPAL_GATEWAY_TOKEN` via `hmac.compare_digest`, failing closed with `503` if unset), while bridge-only callback routes (including `POST /v1/ui/tickets`) isolate `mypai-desktop-bridge` behind a separate `0600` `callback.token` (`403` to `PRINCIPAL_GATEWAY_TOKEN` callers). Inbound Signal events are restricted to a single allowlisted `SIGNAL_OWNER_UUID` (dropping unknown senders, group chats, typing/receipt/story envelopes, and self-echoes).
-- **Canonical runtime configuration (`config/gateway.yml`):** Deployed to `~/.config/mypai/gateway.yml` and passed via `--config`. `resolve_config_file()` resolves `--config` / `MYPAI_GATEWAY_CONFIG_FILE` → `~/.config/mypai/gateway.yml` with zero repo-path lookups and fails closed if missing or invalid. Secrets (`PRINCIPAL_GATEWAY_TOKEN`, `PRINCIPAL_GATEWAY_UI_PASSWORD`, `SIGNAL_OWNER_UUID`, `SIGNAL_REST_TOKEN`, `DAGU_AUTH_BASIC_PASSWORD`) live in RAM-only `%t/sandbox-ctl/mypai.env` (`GH_TOKEN` and `HF_TOKEN` are stripped from the gateway environment; `PRINCIPAL_GATEWAY_UI_PASSWORD` is injected strictly into `services.mypai-gateway.secrets` in `mypai.yml`, never into `general.secrets` or agent sandboxes).
-- **Channel-agnostic transport abstraction:** Approvals, asks, notifications, media staging, and chat turns run against the `ChannelAdapter` protocol (`src/mypai/gateway/channels/base.py`), implemented by `SignalChannel` (`:20888` SSE / `:20889` REST) alongside `SyncthingInboxWatcher` (`~/device/inbox`).
-- **Deterministic zero-LLM fast paths:** Emoji reactions, swipe-replies, slash commands, bare single-approval shortcuts, native poll votes, and non-image attachment staging resolve directly in Python + PostgreSQL without waking any LLM.
-- **PostgreSQL durability (`:5432`, `mypai_gateway`):** Pending/parked approvals, structured asks/polls, deferred notifications, inbound/outbound deduplication, conversation seeds, staged attachments, gateway events (with first-class `session_id` and `session_title` attribution via [`006_session_attribution.sql`](../src/mypai/gateway/migrations/006_session_attribution.sql)), persistent UI sessions (`principal_ui_sessions` via [`007_ui_sessions.sql`](../src/mypai/gateway/migrations/007_ui_sessions.sql)), and chat turns/summaries persist in PostgreSQL with atomic SQL transitions and `LISTEN principal_approval_resolved` wakeups.
+- **Canonical runtime configuration (`config/gateway.yml`):** Deployed to `~/.config/mypai/gateway.yml` and passed via `--config`. `resolve_config_file()` resolves `--config` / `MYPAI_GATEWAY_CONFIG_FILE` → `~/.config/mypai/gateway.yml` with zero repo-path lookups and fails closed if missing or invalid. Secrets (`PRINCIPAL_GATEWAY_TOKEN`, `PRINCIPAL_GATEWAY_UI_PASSWORD`, `SIGNAL_OWNER_UUID`, `DAGU_AUTH_BASIC_PASSWORD`) live in RAM-only `%t/sandbox-ctl/mypai.env` (`GH_TOKEN` and `HF_TOKEN` are stripped from the gateway environment; `PRINCIPAL_GATEWAY_UI_PASSWORD` is injected strictly into `services.mypai-gateway.secrets` in `mypai.yml`, never into `general.secrets` or agent sandboxes).
+- **Channel-agnostic transport abstraction:** Unified informs, asks, approvals, cross-sandbox attachments, and multi-surface chat turns run against the `ChannelAdapter` protocol (`src/mypai/gateway/channels/base.py`), implemented by pure `signal-cli` JSON-RPC + SSE `SignalChannel` (`:20888`; `:20889` REST retired in Phase 8 M3) alongside `SyncthingInboxWatcher` (`~/device/inbox`).
+- **Deterministic zero-LLM fast paths:** Emoji reactions (disambiguated via `principal_message_refs`), swipe-replies, slash commands (`inbound_commands.py`), bare single-approval shortcuts, native poll votes, inbound read receipts, and non-image attachment staging resolve directly in Python + PostgreSQL without waking any LLM.
+- **PostgreSQL durability (`:5432`, `mypai_gateway`):** Unified `principal_informs`, `principal_attachments`, `principal_message_refs`, `principal_gateway_state`, `principal_approvals`, `principal_asks` (all using RFC 9562 prefixed UUIDv7 IDs `IN-`/`AK-`/`AP-`/`AT-` with trailing-4-hex fail-closed handles), `principal_ui_sessions`, `principal_gateway_events`, and `principal_chat_turns`/`principal_chat_summaries` (`008_phase8_unified_io.sql`) persist in PostgreSQL with atomic SQL transitions and unified `LISTEN request_resolved` wakeups (`LifecycleEngine`).
 
 ```mermaid
 flowchart LR
     subgraph Callers["Local Callers (:22085 + Bearer Token)"]
         MCP["principal-mcp\n(omp / agy)"]
-        CLI["principal-{notify,approval,ask}\nworkflow-{notify,approval}"]
+        CLI["principal-{inform,approval,ask,chat}\nworkflow-{inform,approval}"]
         Hooks["OmpHooksBridge / PrincipalIoExtension\n& Dagu (:22080)"]
     end
 
@@ -34,7 +34,7 @@ flowchart LR
     subgraph Transports["State, Desktop & Transports"]
         PG["PostgreSQL (:5432, mypai_gateway)\npgvector · pgroonga · LISTEN/NOTIFY"]
         Bridge["mypai-desktop-bridge\n(desktop-bridge.sock · GNOME 51.1 · GTK4 · /system)"]
-        Sig["signal-cli (:20888 SSE / :20889 REST)"]
+        Sig["signal-cli (:20888 JSON-RPC + SSE)"]
         Sync["SyncthingInboxWatcher\n(~/device/inbox)"]
         Media["local-router (:21080)\nWhisper STT · Kokoro TTS · Embeddings"]
         Dagu["Dagu (:22080)\nREST enqueue & dagu:// callbacks"]
@@ -99,17 +99,17 @@ Every allowlisted, deduplicated inbound Signal event passes through `InboundRout
 
 ## 5. Multimodal Delivery & Signal UX
 
-### Signal Transport (`:20888` SSE + `:20889` REST)
+### Signal Transport (Pure `:20888` JSON-RPC + SSE)
 
-- **Inbound SSE (`:20888`):** Persistent connection to `GET /api/v1/events` sending `Last-Event-ID` on reconnect, with jittered exponential backoff (`1 s → 30 s`) on both errors and unexpected clean EOFs. Self-echo timestamps and `principal_inbound_dedup` hits drop before routing.
-- **Native polls, `remote_delete` & multi-select UX:** `POST :20888/api/v1/rpc` invokes `sendPollCreate` (`no-multi: not allow_multiple`). Under `signal.poll_cleanup: remote_delete`, resolved Signal polls delete cleanly via `DELETE :20889/v1/remote-delete/{account}` (falling back to `sendPollTerminate`). On multi-select polls (`allow_multiple=True`), reacting `👍` finalizes with current selections (or `default_option`) and `👎` cancels. `principal-chat` poll answers stay quiet (or inject `[Poll vote ...]` when `mode="async"`), while external/Dagu polls emit a compact `🟢 **Poll answered**` or `⚪ **Poll cancelled**` bubble.
-- **Serialized outbound REST (`:20889`) & `/v1/accounts`:** Single-worker `asyncio.Queue` sends `POST :20889/v2/send` with `250 ms` minimum pacing, `3,500`-char chunking (preserving fenced code blocks with `[i/n]`), `10m` outbound idempotency cache, and `3×` retry (`1 s, 3 s, 9 s`). `SignalChannel.start()` auto-discovers `SIGNAL_ACCOUNT` via `GET :20889/v1/accounts` (supporting v0.102 `{"number": "..."}` objects).
-- **Read receipts & delayed typing:** Inbound Signal messages immediately send a silent `read` receipt (`POST :20889/v1/receipts/{account}`). On `turn.channel == "signal"`, typing indicators (`PUT :20889/v1/typing-indicator/{account}`) start only after `5 s` (`chat_typing_delay_seconds`), refresh every `10 s`, and clear with `DELETE` on completion.
+- **Inbound SSE (`:20888/api/v1/events`):** Persistent connection sending `Last-Event-ID` on reconnect, with jittered exponential backoff (`1 s → 30 s`), parsing messages, reactions, quotes, poll votes, `receiptMessage` (`isRead: true` → marks `principal_informs.read_at` and closes GNOME banners), `previews`, and `mentions`.
+- **Serialized outbound JSON-RPC (`:20888/api/v1/rpc`):** Single-worker `asyncio.Queue` invokes native `signal-cli 0.14.10+` JSON-RPC (`listAccounts`, `send` with RFC 2397 `data:` attachments, `editTimestamp`, `previewUrl`/`previewTitle`/`previewDescription`/`previewImage`, `voiceNote`, `viewOnce`, `noUrgent`, `quoteTimestamp`, `textStyle` from UTF-16 Markdown parser, `sendReaction`, `sendTyping`, `sendReceipt`, `remoteDelete`, `getAttachment`, `sendPollCreate`, `sendPollTerminate`).
+- **In-place edits & cross-channel sync:** Resolving an approval or text ask via UI, Desktop, or `peer-controller` edits the original Signal bubble in place (`editTimestamp`). Desktop/UI inform reads reflect on Signal via `signal.inform_read_action: edit | react | none` (default `edit`). Native Signal polls honor `signal.ask_cleanup: remote_delete | terminate | none`.
 
-### Gateway-Native TTS (`voice_text`) & Inline Vision (`👀`)
+### Gateway-Native TTS (`voice_text`), Pillow Preview Cards & Inline Vision (`👀`)
 
-- **Gateway-native TTS (`voice_text`):** `POST /v1/notifications`, `principal_notify`, `principal-notify --voice`, and `workflow-notify --voice` accept `voice_text`, `voice`, and `voice_model`. `MediaPipeline.synthesize_tts()` (`src/mypai/gateway/media.py`) synthesizes `mp3` (`audio/mpeg`) via `local-router` (`:21080/v1/audio/speech`) into `.tts-tmp/voice-note-*.mp3`, attaches it first, forces Signal delivery (`force_signal=True`), and unlinks the temporary `.mp3` immediately in `finally`.
-- **Inline vision & removable `👀`:** `LifeOSChatController._encode_rpc_images()` encodes staged `image/*` attachments (up to `MAX_INLINE_IMAGE_BYTES = 10 MiB` each) into `omp` RPC `ImageContent` frames (`images` array on `prompt` / `steer`) for both Signal and Syncthing image drops. During image turns, the gateway adds `👀` via `POST :20889/v1/reactions/{account}` and silently removes it in `finally` via `DELETE :20889/v1/reactions/{account}` (`SignalChannel.remove_reaction()`).
+- **Gateway-native TTS (`voice_text`):** `POST /v1/informs`, `principal_inform`, `principal-inform --voice-text`, and `workflow-inform --voice-text` synthesize audio via `local-router` (`:21080/v1/audio/speech`) and deliver as native Signal `--voice-note` (`voiceNote: true`).
+- **Pillow PNG cards (`card_renderer.py`):** Renders `UiSurface` (`render_preview_card: true`), `link_preview` thumbnails, and the resident GNOME status pad card in pure Python (`pillow`) without any headless browser.
+- **Inline vision & removable `👀`:** `PrincipalChatController` encodes staged `image/*` attachments (up to `MAX_INLINE_IMAGE_BYTES = 10 MiB` each) into `omp` RPC `ImageContent` frames and adds/removes `👀` via JSON-RPC `sendReaction`.
 
 ### Signal Formatting Highlights
 

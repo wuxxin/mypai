@@ -6,7 +6,7 @@ MyPAI exposes four Arch-Python stdio MCP servers (the **MCP spine**). Every entr
 | :--- | :--- | :--- | :--- | :--- |
 | `local-tools` | `local-tools-mcp` | `src/mypai/mcp/local_tools.py` | `local-router` `:21080` + local `xberg` CLI | 6 |
 | `peers` | `peers-mcp` | `src/mypai/mcp/peers.py` | `daemon.sock`, Dagu, `omp --mode rpc`, `agy acp`, gateway `/v1/sessions` | 9 |
-| `principal` | `principal-mcp` | `src/mypai/mcp/principal.py` | `mypai-principal-gateway` `:22085` (Bearer) | 7 |
+| `principal` | `principal-mcp` | `src/mypai/mcp/principal.py` | `mypai-principal-gateway` `:22085` (Bearer) | 6 |
 | `workflow` | `workflow-mcp` | `src/mypai/mcp/workflow.py` | Dagu `:22080/dagu/mcp` (Basic Auth) | 3 (Dagu native, enriched with examples) |
 
 Each server is a system-Python stdio process (no `uv` venv, no listening port). They are started lazily by the harness (`omp` hosts them in its per-user daemon with `mcp.shared: true`, `mcp.idleStopMinutes: 5`).
@@ -77,19 +77,18 @@ Cross-session visibility, steering, and delegation. Eager-connects to `~/.omp/ru
 
 ## `principal` (`principal-mcp`)
 
-Reaches the principal through `mypai-principal-gateway`, which routes across GNOME Desktop and Signal. `MYPAI_PRINCIPAL_SOURCE` (alongside auto-exported `MYPAI_CALLER_{SOURCE,TYPE,LLM}` from `omp-call`, `agy-call`, and `workflow-{approval,notify}`) tags each call.
+Reaches the principal through `mypai-principal-gateway`, which routes across GNOME Desktop and Signal (`messenger`). `MYPAI_CALLER_{SOURCE,TYPE,LLM}` (auto-exported by `omp-call`, `agy-call`, and `workflow-{approval,inform}`) tags each call.
 
 | Tool | Purpose |
 | :--- | :--- |
-| `principal_notify` | One-way notification (`text`, `markdown`, or `structured` card; `spoiler`, `attachments`) |
-| `principal_ask_approval` | Blocking (`mode=wait`) or async (`callback_url`) approval, `risk=normal\|high` |
+| `principal_inform` | Unified one-way or interactive inform (`tier`, `interaction_mode`, `reaction_actions`, `follow_up`, `conversation_seed`, `attachments`, `ui_surface`, `link_preview`, `voice_text`, `target_channel`) |
+| `principal_request_approval` | Blocking (`mode=wait`) or async (`callback_url`) approval (`risk=normal\|high`, `on_timeout`, `max_parked_seconds`, `target_channel`, `ui_surface`) |
 | `principal_list_approvals` | Query approvals by status |
-| `principal_ask_question` | Structured (poll/dialog) or free-text question |
-| `principal_start_conversation` | Proactive conversation seed (`0 MiB` `omp` RAM until reply) |
+| `principal_ask_question` | Structured (poll/dialog/`UiSurface`) or free-text question (`on_timeout`, `max_parked_seconds`, `target_channel`) |
 | `principal_react` | Emoji reaction on a principal message (use sparingly) |
 | `principal_gateway_health` | Gateway, Postgres, SSE, and chat state |
 
-Full parameters: [Gateway Reference](gateway-reference.md#2-principal-mcp-7-stdio-tools). CLI equivalents: `principal-notify`, `principal-approval`, `principal-ask` (plus Dagu wrappers `workflow-approval`, `workflow-notify`).
+Full parameters: [Gateway Reference](gateway-reference.md#2-principal-mcp-6-stdio-tools). CLI equivalents: `principal-inform`, `principal-approval`, `principal-ask`, `principal-chat` (plus Dagu wrappers `workflow-approval`, `workflow-inform`).
 
 ## `workflow` (`workflow-mcp`)
 

@@ -6,13 +6,13 @@ Private, local-first **Personal AI Assistant**: **LifeOS** (intent/DA system) + 
 
 | Path | Role |
 | :--- | :--- |
-| `mypai.yml`, `signal.yml`, `syncthing.yml` | Declarative `sandbox-ctl` v2 manifests: 3-layer systemd `--user` split (`mypai.{slice,target}` + `mypai.timer` `60s` → `mypai-{io,core,workflows}`), host helpers (`mypai-desktop-bridge`, `mypai-dbus-secrets-proxy`), services (`mypai-{gateway,pulse,dagu,dagu-local,signal-cli,signal-rest-api}`, `syncthing`), profiles (`antigravity-gui`, `headless-agy`, `local-lifeos`), wrappers, desktop entries, hooks. |
+| `mypai.yml`, `signal.yml`, `syncthing.yml` | Declarative `sandbox-ctl` v2 manifests: 3-layer systemd `--user` split (`mypai.{slice,target}` + `mypai.timer` `60s` → `mypai-{io,core,workflows}`), host helpers (`mypai-desktop-bridge`, `mypai-dbus-secrets-proxy`), services (`mypai-{gateway,pulse,dagu,dagu-local,signal-cli}`, `syncthing`), profiles (`antigravity-gui`, `headless-agy`, `local-lifeos`), wrappers, desktop entries, hooks. |
 | `config/gateway.yml` | Canonical runtime config for `mypai-principal-gateway` (`:22085`, presence, routing, signal, syncthing, UI, generic `sessions[]`, `system_ops`), deployed to `~/.config/mypai/gateway.yml`. |
 | `omp/agent/` | Canonical `omp` profile (`config.yml`, `lifeos-config.yml`, `principal-chat.yml`, `WATCHDOG.{yml,md}`, `models.yml`, `lsp.json`, `mcp.json`, `agents/`, `commands/`, `memorybanks/`, `prompts/`, per-harness `skills/` & `plugins/`). Live `~/.omp` is a derived copy. |
 | `src/omp-extensions/` | Canonical `omp` TypeScript extensions (`OmpHooksBridge.ts`, `PrincipalIoExtension.ts`, `EphemeralStatus.ts`, `LoopGuard.ts`, `lib/`, `tests/`), deployed cleanly to `~/.omp/agent/extensions/`. |
 | `gemini/` | Canonical Antigravity/Gemini config (`config/config.json`, `config/mcp_config.json`, `GEMINI.md`, per-harness `skills/` & `plugins/`). Live `~/.gemini` is a derived copy. |
 | `skills/`, `plugins/` | Shared skills & plugin bundles deployed to both `~/.omp/agent/` and `~/.gemini/config/` (overlaid by per-harness dirs). |
-| `bin/`, `src/mypai/` | Launchers (`omp-call`, `agy-call`, `claude-shim`, thin wrappers `omp` / `agy` / `lifeos`, `lifeos-state-prune`, `signal-ctl`, `local-tools-mcp`, `peers-mcp`, `principal-mcp`, `workflow-mcp`, `principal-{notify,approval,ask}`, `workflow-{approval,notify}`, `mypai-principal-gateway`, `mypai-desktop-bridge`, `mypai-dbus-secrets-proxy`, `membank-ctl`) and Python `src/mypai/{cli,desktop,gateway,mcp,rpc}/` packages (`gateway/routes/`, `gateway/ui_assets/`). |
+| `bin/`, `src/mypai/` | Launchers (`omp-call`, `agy-call`, `claude-shim`, thin wrappers `omp` / `agy` / `lifeos`, `lifeos-state-prune`, `signal-ctl`, `local-tools-mcp`, `peers-mcp`, `principal-mcp`, `workflow-mcp`, `principal-{inform,approval,ask,chat}`, `workflow-{approval,inform}`, `mypai-principal-gateway`, `mypai-desktop-bridge`, `mypai-dbus-secrets-proxy`, `membank-ctl`) and Python `src/mypai/{cli,desktop,gateway,mcp,rpc}/` packages (`gateway/routes/`, `gateway/ui_assets/`). |
 | `workflows/dagu/` | Canonical Dagu v2.28.1 server config (`config.yaml`, `base.yaml`, `local`/`cloud` queues) and production DAGs (`dags/*.yaml`) synced to `~/.config/dagu/`. |
 | `src/omp-lifeos-overlay/` | Shadow copies + `MANIFEST.md` + SHA-256 canonical manifest of host-owned LifeOS source edits (verified via `tools/`). |
 | `submodules/agents-shared` | Local inference (`local-router` `:21080`, chat/embed/rerank/STT/TTS/imagegen) + `sandbox-ctl`. |
@@ -34,7 +34,7 @@ Private, local-first **Personal AI Assistant**: **LifeOS** (intent/DA system) + 
 
 ## Roadmap Status
 
-Phases 0–7 are complete and archived in [`docs/history.md`](docs/history.md) (Phase 6 `M5` local-inference migration scheduled in Phase 10). Upcoming Phases 8–10 work is tracked in [`docs/todo.md`](docs/todo.md).
+Phases 0–8 are complete and archived in [`docs/history.md`](docs/history.md) (Phase 6 `M5` local-inference migration scheduled in Phase 10). Upcoming Phases 9–10 work is tracked in [`docs/todo.md`](docs/todo.md).
 
 ## Docs
 
@@ -46,7 +46,7 @@ Phases 0–7 are complete and archived in [`docs/history.md`](docs/history.md) (
 - [`docs/omp-runtime.md`](docs/omp-runtime.md) — `omp` runtime, specialist subagents, skills/commands, `omp_rpc`, Mnemopi memory.
 - [`docs/lifeos-omp-architecture.md`](docs/lifeos-omp-architecture.md) / [`docs/lifeos-upgrade-runbook.md`](docs/lifeos-upgrade-runbook.md) — `OmpHooksBridge.ts`, `PrincipalIoExtension.ts`, `claude_shim.py`, guards & LifeOS overlay upgrade runbook.
 - [`docs/e2e-testing.md`](docs/e2e-testing.md) — Full interactive E2E battery; basis of the cumulative regression gate.
-- [`docs/history.md`](docs/history.md) / [`docs/todo.md`](docs/todo.md) — Condensed Phases 0–7 history & Phases 8–10 roadmap.
+- [`docs/history.md`](docs/history.md) / [`docs/todo.md`](docs/todo.md) — Condensed Phases 0–8 history & Phases 9–10 roadmap.
 
 ## Code Style & CI
 

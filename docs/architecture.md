@@ -23,7 +23,7 @@ flowchart TD
     end
 
     subgraph SigSB["signal sandbox (signal.yml · mypai-io.slice · xdg_runtime/dbus: false · extra: [])"]
-        Sig["mypai-signal-cli :20888 · signal-rest-api :20889"]
+        Sig["mypai-signal-cli :20888 (JSON-RPC + SSE)"]
     end
 
     subgraph SyncSB["syncthing sandbox (syncthing.yml · mypai-io.slice · xdg_runtime/dbus: false)"]

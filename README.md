@@ -59,8 +59,8 @@ For ongoing upgrades after repo edits, use the gateway-triggered `/system upgrad
 | `omp` / `lifeos` / `agy` | Thin interactive wrappers (`omp-call --local`, `omp-call --local --lifeos`, `agy-call`) |
 | `omp-call --local\|--cloud [--lifeos] [--ephemeral] [--silent] [--workflow]` | Unified `omp` runner (rejects `--cloud --lifeos`; `--ephemeral` disables history/transcripts/routing and restricts MCPs to `local-tools`) |
 | `agy-call [--ephemeral] [--silent] [--workflow]` | Unified headless `agy` runner inside `profiles.headless-agy` |
-| `principal-notify` / `principal-approval` / `principal-ask` | CLI clients for gateway notifications (incl. `--voice`), approvals, and interactive questions |
-| `workflow-approval` / `workflow-notify` | Reusable Dagu step wrappers for `dagu://` callback approvals and notifications (incl. `--voice`) |
+| `principal-inform` / `principal-approval` / `principal-ask` / `principal-chat` | CLI clients for unified gateway informs (incl. `--voice-text`), approvals, structured asks, and terminal `principal-chat` REPL |
+| `workflow-approval` / `workflow-inform` | Reusable Dagu step wrappers for `dagu://` callback approvals and informs (incl. `--voice-text`) |
 
 ```bash
 # Ephemeral local query (no transcripts/history, local-tools MCP only)
@@ -80,7 +80,7 @@ systemctl --user status mypai.target mypai-io.target mypai-core.target mypai-wor
 systemctl --user start mypai.target           # immediate start (bypasses 60s login timer)
 systemctl --user restart mypai.target         # restart full 3-layer stack
 systemctl --user restart mypai-gateway.service
-signal-ctl test                               # verify Signal REST/auth, socket, RPC, gateway SSE
+signal-ctl test                               # verify Signal JSON-RPC (:20888), socket, accounts, gateway SSE
 curl http://127.0.0.1:22085/health
 curl http://127.0.0.1:21080/v1/models
 ```
@@ -89,8 +89,8 @@ curl http://127.0.0.1:21080/v1/models
 
 ### Signal 0-LLM Commands & Control Plane UI
 
-- **Control Plane UI:** `http://127.0.0.1:22085/ui` (`🏠 MyPAI Control Plane (:22085)`) — read-only dashboard with Light/Dark/System theme toggle, presence ribbon, 4-bucket status (`🤖`, `🔔`, `🟡`, `❓`, `💬`), open/parked queues, `mypai.target` units, `mypai.slice` cgroup tree, and RPC telemetry.
-- **Signal slash commands:** `/approve <n|AP-ID> [note]`, `/deny <n|AP-ID> [note]`, `/status`, `/workflow [list|<name> [params]]` (`/run`), `/abort` (`/stop`), `/close`, `/new`, `/queue <msg>`, `/dnd [on|off|30m|2h|status]`, `/park`, `/unpark`, `/approvals`, `/system restart <unit>`, `/system upgrade [target]`.
+- **Control Plane UI:** `http://127.0.0.1:22085/ui` (`🏠 MyPAI Control Plane (:22085)`) — authenticated 6-tab interactive dashboard (`Approvals & Questions` with A2UI `UiSurface`, `Sessions`, `Activity` with unified `Informs Feed` + attachments, `Chat` multi-surface SSE transcript, `Processes`, `Inference`), `/dagu/` reverse proxy, Light/Dark/System theme toggle, presence/DND control, and zero-polling SSE push.
+- **Signal slash commands:** `/approve <handle|AP-ID> [note]`, `/deny <handle|AP-ID> [note]`, `/status`, `/workflow [list|<name> [params]]` (`/run`), `/abort` (`/stop`), `/close`, `/new`, `/queue <msg>`, `/dnd [on|off|30m|2h|status]`, `/park`, `/unpark`, `/approvals`, `/system restart <unit>`, `/system upgrade [target]`.
 
 ---
 
@@ -125,6 +125,6 @@ Build locally with `make docs` (MkDocs Material, [`mkdocs.yml`](mkdocs.yml)) or 
 - [`docs/lifeos-omp-architecture.md`](docs/lifeos-omp-architecture.md) — `OmpHooksBridge.ts`, `PrincipalIoExtension.ts`, `claude-shim.py`, and guards.
 - [`docs/lifeos-upgrade-runbook.md`](docs/lifeos-upgrade-runbook.md) — LifeOS payload upgrade procedure and SHA-256 overlay workflow.
 - [`docs/e2e-testing.md`](docs/e2e-testing.md) — Full interactive E2E battery and cumulative regression gate.
-- [`docs/a2ui-design-note.md`](docs/a2ui-design-note.md) — Reserved Phase 7 A2UI interactive surface specification.
-- [`docs/history.md`](docs/history.md) — Condensed Phases 0–6 history and key decisions.
-- [`docs/todo.md`](docs/todo.md) — Phase 7 backlog and MkDocs/Zensical notes.
+- [`docs/phase8-design-spec.md`](docs/phase8-design-spec.md) — Phase 8 locked design specification (unified I/O, A2UI, Signal JSON-RPC, multi-surface chat).
+- [`docs/history.md`](docs/history.md) — Condensed Phases 0–8 history and key decisions.
+- [`docs/todo.md`](docs/todo.md) — Phases 9–10 roadmap and MkDocs/Zensical notes.

@@ -19,7 +19,7 @@
 
 - **[Services & Dagu Workflows](services.md)** — Layered `mypai-{io,core,workflows}.target` systemd units, host helpers (`mypai-desktop-bridge`, `mypai-dbus-secrets-proxy`), secrets, and Dagu `local`/`cloud` workers.
 - **[MCP Spine](mcp-servers.md)** — `local-tools`, `peers`, `principal`, and `workflow` stdio MCP servers and the 4-tier monotonic `PEERS_ROLE` ladder.
-- **[Execution Tiers & CLIs](execution-tiers.md)** — Tier A/B/C calling contract (`omp-call`, `agy-call`, `workflow-approval`, `workflow-notify`) and fail-closed invariants.
+- **[Execution Tiers & CLIs](execution-tiers.md)** — Tier A/B/C calling contract (`omp-call`, `agy-call`, `workflow-approval`, `workflow-inform`) and fail-closed invariants.
 - **[Principal Gateway](principal-gateway.md)** — `mypai-principal-gateway` (`:22085`), Track 2 routing, stateless `peer-controller`, desktop & Signal UX, `principal-chat`, and `/system` ops.
 - **[Gateway API & Formatting Reference](gateway-reference.md)** — Channel-neutral HTTP API (`/v1/{notifications,approvals,asks,conversations}`), event/status schema, and GNOME/Signal formatting limits.
 

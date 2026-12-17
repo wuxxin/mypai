@@ -76,7 +76,7 @@ flowchart LR
 `mypai.slice` / `mypai.target` coordinates three resource-isolated layers (`wants: [mypai-io.target, mypai-core.target, mypai-workflows.target]`):
 
 - **Boot delay vs. manual start/restart:** `mypai.timer` (`startup_delay: 60s`, `OnActiveSec=60s`) delays automatic login startup so KeePassXC unlocks cleanly before secret-bearing services initialize, while manual `systemctl --user start mypai.target` starts immediately (use `systemctl --user restart mypai.target`, `mypai-{io,core,workflows}.target`, or `mypai-gateway.service` to restart layers or services, and `bin/signal-ctl` for Signal health checks, logs, or device linking).
-- **`mypai-io.{slice,target}` (`CPUWeight=200`):** `mypai-gateway` (`mypai-principal-gateway --config $HOME/.config/mypai/gateway.yml`), `mypai-desktop-bridge` (host companion helper), `mypai-signal-cli` (`:20888`), `mypai-signal-rest-api` (`:20889`, `signal.yml`), and `syncthing` (`syncthing.yml`, keeping the exact unit name `syncthing.service` for GNOME `syncthing@gnome.2nv2u.com` applet compatibility).
+- **`mypai-io.{slice,target}` (`CPUWeight=200`):** `mypai-gateway` (`mypai-principal-gateway --config $HOME/.config/mypai/gateway.yml`), `mypai-desktop-bridge` (host companion helper), `mypai-signal-cli` (`:20888`, `signal.yml`), and `syncthing` (`syncthing.yml`, keeping the exact unit name `syncthing.service` for GNOME `syncthing@gnome.2nv2u.com` applet compatibility).
 - **`mypai-core.{slice,target}` (`CPUWeight=100`):** `mypai-pulse` (Pulse `:31337`, hooks/observability HTTP server) and `mypai-dbus-secrets-proxy` (host companion helper).
 - **`mypai-workflows.{slice,target}` (`CPUWeight=50`, `MemoryHigh=4G`, `MemoryMax=8G`):** `mypai-dagu` (`dagu start-all --config $HOME/.config/dagu/config.yaml`, `:22080`).
 
@@ -111,7 +111,7 @@ All local services use unprivileged ports in **`20000`–`29000`** (below Linux'
 | [`20090`](http://localhost:20090) | `local-speech-to-text` (`whisper-server`) | Active | `ggml-large-v3-turbo-q5_0` (iGPU `vulkan0`) |
 | [`20095`](http://localhost:20095) | `local-text-to-speech` (`kokoro-onnx`) | Active | Kokoro-82M default (`CPU`; `af_heart`, `df_victoria`); `qwen3-tts` switchable via `TTS_ENGINE` |
 | [`20100`](http://localhost:20100) | `local-image` (`sd-server`) | Disabled | `z_image_turbo-Q8_0` + `ae.safetensors` + `Qwen3-4B` (on-demand `vulkan0,te=cpu`) |
-| `20887` / [`20888`](http://localhost:20888) / [`20889`](http://localhost:20889) | `signal-cli` (`mypai-signal-cli`, `mypai-signal-rest-api` v0.102, `signal.yml`) | Active | Signal daemon & REST API (`20887` TCP, `:20888` SSE, `:20889` REST, `mypai-io.slice`) |
+| `20887` / [`20888`](http://localhost:20888) | `signal-cli` (`mypai-signal-cli`, `signal.yml`) | Active | Pure Signal JSON-RPC + SSE daemon (`:20888` HTTP JSON-RPC/SSE, `mypai-io.slice`; `:20889` REST wrapper retired in Phase 8 M3) |
 | [`8384`](http://localhost:8384) / `22000` | Syncthing UI / Sync (`syncthing.service`, `syncthing.yml`) | Active | Peer-to-peer phone/host file sync (`:8384` Web UI, `22000` sync, `~/device/inbox` watched by `SyncthingInboxWatcher`, `mypai-io.slice`) |
 | [`28888`](http://localhost:28888) / [`28889`](http://localhost:28889) | Hindsight / Worker | Inactive | Retired memory plane fallback |
 
@@ -159,7 +159,7 @@ Scheduled LifeOS clocks and maintenance pipelines run in **Dagu (`:22080`)** (`w
 - **Per-minute `statusline-refresh`:** Retired; the compiled Rust `statusline-fast` binary (`LIFEOS/STATUSLINE/fast/`) is built and `.proven` for low-overhead statusline rendering.
 - **Linux `SchedulerWatch` / `CloudPager` pagers:** Retired in `LIFEOS/PULSE/pulse.ts` on Linux (macOS `launchd` freeze/cloud pagers run only on `darwin` or when `LIFEOS_PULSE_PAGER=1` is explicitly set).
 
-The canonical scheduled DAG roster (`lifeos-*`, `daily-digest`, `multimodal-ingest`, `hybrid-coding`) and Dagu workflow helpers (`omp-call --workflow`, `agy-call --workflow`, `workflow-approval`, `workflow-notify`) are documented in [Services — Dagu Worker Routing & Scheduled DAGs](services.md#dagu-worker-routing-scheduled-dags).
+The canonical scheduled DAG roster (`lifeos-*`, `daily-digest`, `multimodal-ingest`, `hybrid-coding`) and Dagu workflow helpers (`omp-call --workflow`, `agy-call --workflow`, `workflow-approval`, `workflow-inform`) are documented in [Services — Dagu Worker Routing & Scheduled DAGs](services.md#dagu-worker-routing-scheduled-dags).
 
 ---
 

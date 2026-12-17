@@ -1,6 +1,6 @@
 # TODO & Research Backlog
 
-Completed Phases 0–7 are archived in [History](history.md).
+Completed Phases 0–8 are archived in [History](history.md).
 
 ## Standing Contracts & Decisions from Completed Phases
 
@@ -23,124 +23,9 @@ When working through Phases 8–10 in Antigravity, **proactively remind the Prin
 
 ---
 
-## Phase 8 — Unified Principal I/O, A2UI, Signal Rich Features & Multi-Surface Chat
+## Phase 8 — Completed & Archived
 
-**Locked Design Spec:** [Phase 8 Design Spec](phase8-design-spec.md) (`M0` completed & live).
-
-**Phase Kickoff:** Start fresh on **Neon High** → run **`/grill-me`** → **remind Principal to switch to `Orchestrator`** for sequential `M0` (`api.py`/`routing.py`/`ui_templates.py` split) → **remind Principal to open a fresh `Neon High` session** for parallel **`/swarm` + Coordinator** waves across `M1`–`M4`.
-
-### Unified Principal I/O Contract
-
-All agent-to-principal communication consolidates onto three orthogonal, channel-neutral resources (retiring `v1/notifications` and absorbing `v1/conversations/start` into `v1/informs`):
-
-| Primitive | Endpoint / MCP / CLI | Purpose | Lifecycle & Interaction |
-| :--- | :--- | :--- | :--- |
-| **Inform** | `POST /v1/informs` / `principal_inform` / `bin/principal-inform` | One-way or interactive notices, digest/review seeds, idea triage cards, media/attachments | Tiers (`work_complete` \| `alert` \| `info`), modes (`none` \| `confirm` 👍/👎 \| `reactions` emoji→action), optional `follow_up`/`seed`, cross-channel `read_at` sync, optional `unread_timeout_seconds` callback |
-| **Ask** | `POST /v1/asks` / `principal_ask_question` / `bin/principal-ask` | Structured single/multi-question prompts & interactive A2UI forms (`<form>`, `<booldeck>`) | Default `on_timeout="park"`, `max_parked_seconds=null`; resumes caller via `daemon.sock` push / watch |
-| **Approval** | `POST /v1/approvals` / `principal_ask_approval` / `bin/principal-approval` | Single-item security gates (never pooled) | Soft-wait → auto-park (`on_timeout="park"`, parked never approves, fail-closed `max_parked_seconds` default `86400`), or `on_timeout="expire"` for strict/`HIGH-RISK` gates (`preflight_digest` TOCTOU re-check) |
-
-Routing channels are strictly **`auto | messenger | desktop`**. `:22085/ui` is the always-synced SSE control plane (not a delivery sink that drops alerts when tabs are closed).
-
-### Roadmap Overview
-
-| Milestone | Scope | Size | Est. Budget | Depends On |
-| :--- | :--- | :---: | :---: | :--- |
-| **`M0`** | Pre-Swarm Gateway Modularization (`api.py` → `routes/`, `routing.py` split, `ui_templates.py` → `ui_assets/`) | **M** | ~0.40 window | Phase 7 `Gate` |
-| **`M1`** | Unified `v1/informs`, Channel Routing, Unified Lifecycle Engine & Event-Driven Desktop Bridge (`bridge.py` split) | **L** | ~0.70 window | Phase 8 `M0` |
-| **`M2`** | Unified `UiSurface` A2UI Renderer, Shared Pillow PNG Renderer & Native GNOME Status Pad | **M–L** | ~0.65 window | Phase 8 `M1` |
-| **`M3`** | Signal Rich Features (`edit_timestamp`, Read Sync, Reactions/Quotes, `link_preview`, Native Media; `router.py` split) | **M** | ~0.50 window | Phase 8 `M1`–`M2` |
-| **`M4`** | Multi-Surface `principal-chat` (Signal + WebUI + Terminal) & Unpolluted Restart Continuity (`chat.py` split) | **M** | ~0.55 window | Phase 8 `M1` |
-| **Gate** | Phase 8 Cumulative Regression Gate (`Phases 0 → 8`) | **S** | ~0.25 window | Phase 8 `M0`–`M4` |
-
----
-
-### Phase 8 `M0` — Pre-Swarm Gateway Modularization (`M`, ~0.40 window, depends on Phase 7 `Gate`)
-
-Zero-behavior-change structural split of the 3 swarm-blocking Gateway monoliths so parallel `/swarm` workers across Phases 8 & 9 own disjoint modules with minimal merge conflicts (all existing unit/TS tests stay green as the safety net):
-
-- [x] **Split `src/mypai/gateway/api.py` (1,917 L) into `routes/` + `schemas.py`:**
-  - Extract Pydantic request/response models into `src/mypai/gateway/schemas.py` and replace the 1,506-line nested `create_http_app()` closures with a typed `GatewayContext` dataclass passed to focused route builders under `src/mypai/gateway/routes/{auth,ui,principal_io,sessions,system}.py`, leaving `api.py` as a ~216-line app assembler.
-- [x] **Split `src/mypai/gateway/routing.py` (1,820 L) by responsibility:**
-  - Extract `DesktopBridgeClient` → `src/mypai/gateway/desktop_client.py`, stateless `peer-controller` delegation & verdict parsing → `src/mypai/gateway/delegation.py`, and atomic `system_ops` approval dispatch → `src/mypai/gateway/system_dispatch.py`, leaving `routing.py` as clean routing orchestration ready for `informs.py` and `lifecycle.py` in `M1`.
-- [x] **Extract `src/mypai/gateway/ui_templates.py` (1,605 L raw string) into static `ui_assets/`:**
-  - Move inline HTML, CSS, and JS out of Python triple-quoted strings into packaged files under `src/mypai/gateway/ui_assets/{login.html,index.html,styles.css,js/{app,sse,requests,sessions,activity,host}.js}` (ready for `a2ui.js`, `chat.js`, and `board.js` in Phase 8/9), served cleanly with cache-busting asset hashes (`ui_assets.py`).
-  - Also completed in `M0` (pulled forward from Phase 9 `M1`): moved `omp/agent/extensions/` → `src/omp-extensions/`, moved `bin/claude-shim.py` → `src/mypai/cli/claude_shim.py` + thin `bin/claude-shim` launcher, renamed `ui.py` → `overview.py` / `router.py` → `inbound.py` / `formatting.py` (`format_for_desktop`), and purged dead `M0` shims (`rpc_process.py`, `on_approval_resolved()`, `MYPAI_SESSION_APPROVER`, `OMP_PRINCIPAL_APPROVALS`, `a2ui` alias, `StubChatController` prod fallback).
-- **Upgrade & verify:** Run `make all` & `make docs` (100% green, zero behavior change); optionally deploy via `POST /v1/system/upgrade` (`target="mypai"`) and confirm `:22085/ui`, `/dagu/`, and SSE behave identically.
-
----
-
-### Phase 8 `M1` — Unified `v1/informs`, Channel Routing, Unified Lifecycle Engine & Event-Driven Desktop Bridge (`L`, ~0.70 window, depends on Phase 8 `M0`)
-
-- [ ] **Clean-break API & tool unification (`POST /v1/informs`):**
-  - Replace `POST /v1/notifications` and `POST /v1/conversations/start` with `POST /v1/informs` (`GET /v1/informs`, `DELETE /v1/informs/{id}`, `POST /v1/informs/{id}/read`), `principal_inform` in `principal-mcp`, and `bin/principal-inform` / `bin/workflow-inform` in one clean sweep (no dual-source legacy aliases).
-  - Replace `principal_deferred_notifications` with a first-class **`principal_informs`** Postgres table storing: `tier` (`work_complete` globally switchable via config/UI | `alert` | `info`), `interaction_mode` (`none` | `confirm` 👍/👎 | `reactions` custom emoji→action map), optional `follow_up` / `conversation_seed`, `attachments`, `target_channel`, `delivery_status`, `read_at`, `read_channel`, `unread_timeout_seconds`, and `on_unread_timeout` (`callback` | `escalate_messenger` | `noop`).
-- [ ] **Unified Smart Request Lifecycle (`approvals`, `asks`, `informs`):**
-  - Build one shared timeout/reaper engine across all three primitives with explicit `on_timeout: "park" | "expire"` and `max_parked_seconds: int | null` on approvals & asks, plus `unread_timeout_seconds` callback/escalation on informs (single migration, zero double rework).
-- [ ] **Channel taxonomy (`auto | messenger | desktop`), sticky `auto` & DND/silent-hours auto-flush:**
-  - Separate passive desktop presence (mouse/idle) from `last_interaction_channel` (last real approval, ask, chat turn, or inform reaction/read) so `auto` stays sticky on `messenger` after messenger activity instead of flipping on mouse movement.
-  - Add optional `target_channel: "auto" | "messenger" | "desktop"` (defaults to `auto`); explicit `target_channel` still respects DND and mobile silent hours unless `tier == "alert"` or `risk == "high"`. Return explicit `routing_target` + `reason` (`desktop_present | sticky_messenger | channel_requested | dnd_deferred | alert_bypass`).
-  - Auto-flush queued items when DND / silent hours lift: Desktop DND off → deliver waiting Desktop notifications; mobile silent hours disabled/ended → send unread informs to Messenger plus a clickable open approvals/asks summary card.
-  - Cross-channel read clearing: marking an inform read on Desktop, WebUI, or Messenger sets `read_at` and immediately closes any open GNOME notification via `CloseNotification`.
-- [ ] **Eliminate 5 s polling in `mypai-desktop-bridge`, modularize D-Bus backend & add Desktop/WebUI attachments:**
-  - Extract `DesktopDbusBackend` from `src/mypai/desktop/bridge.py` into `src/mypai/desktop/dbus_backend.py` while replacing `_presence_loop()` (`5s` `gsettings` subprocess spawn + D-Bus poll) with pure event-driven D-Bus (`ScreenSaver.ActiveChanged`, `Gio.Settings` `changed::show-banners`, Mutter `IdleMonitor.AddIdleWatch` / `AddUserActiveWatch`); fix `is_desktop_available()` to honor the `active` flag.
-  - Add attachment parity across Desktop and `:22085/ui` (files, images, audio, video): Desktop notifications render a thumbnail preview (`image-path`) when 1 image is attached and open attachments with the default viewer on click (clicking marks the inform read).
-- **Upgrade & verify:** Run `POST /v1/system/upgrade` (`target="mypai"`); unit-test sticky `messenger` routing, explicit `target_channel` under DND vs. alert bypass, unified lifecycle timeouts/ceilings, cross-channel read clearing, zero-polling D-Bus presence transitions, and Desktop/WebUI attachment rendering; run `make all` & `make docs`.
-
----
-
-### Phase 8 `M2` — Unified `UiSurface` A2UI Renderer, Shared Pillow PNG Renderer & Native GNOME Status Pad (`M–L`, ~0.65 window, depends on Phase 8 `M1`)
-
-- [ ] **Canonical `UiSurface` schema & zero-XSS `:22085/ui` renderer ([A2UI Design Notes](a2ui-design-plan-notes.md)):**
-  - Define one canonical `UiSurface` JSON schema (`src/mypai/gateway/ui_surface.py`) with a strict allowlist DOM renderer in `:22085/ui` (`card`, `section`, `text`, `badge`, `kv_table`, `list`, `choice_group`, `text_input`, `toggle`, `action_bar`, `divider`; zero `innerHTML` on untrusted strings; unknown types fail closed to compact read-only plain text).
-  - Render interactive `UiSurface` forms in `Approvals & Questions` (`POST /ui/actions` validation + `409 Conflict` on already-resolved/expired records), non-interactive read-only `UiSurface` cards in `Activity` (stripping interactive controls), and reusable Evidence Pack header cards for Phase 9 Work Board.
-- [ ] **`omp` `<form>` & `<booldeck>` → `UiSurface` bridge:**
-  - Extend `src/mypai/gateway/form_bridge.py` and `PrincipalIoExtension.ts` so multi-question `omp` `<form>` and `<booldeck>` asks translate to standard `toggle` / `choice_group` `UiSurface` primitives (zero custom swipe-widget bloat) while preserving GNOME Libadwaita and Signal fallbacks.
-- [ ] **Shared pure-Python Pillow PNG card renderer (`src/mypai/gateway/card_renderer.py`):**
-  - Build one lightweight Pillow PNG renderer (zero headless browser) rendering any `UiSurface` or status summary to a crisp PNG, reused across Signal preview cards (`M3`), Desktop single-image previews, and the GNOME status pad.
-- [ ] **Native GNOME resident status-pad notification (zero GNOME Shell extension):**
-  - Maintain one resident notification (`resident: true`, `expire_timeout: 0`, updated in place via `replaces_id`) on the GNOME notification pad displaying a Pillow-rendered badge card (waiting `informs`, `approvals`, `asks`, active sessions, inference state) and up to 3 buttons (`Open UI`, `Unpark / Review`, `DND Toggle`).
-- **Upgrade & verify:** Run `POST /v1/system/upgrade` (`target="mypai"`); unit-test XSS rejection, `409` idempotency, `<form>`/`<booldeck>` → `UiSurface` round-trip, Pillow PNG output, and GNOME resident status-pad in-place updates; run `make all` & `make docs`.
-
----
-
-### Phase 8 `M3` — Signal Rich Features & Cross-Channel Sync (`M`, ~0.50 window, depends on Phase 8 `M1`–`M2`)
-
-- [ ] **In-place edits (`edit_timestamp`) & non-destructive read sync:**
-  - Wire `/v2/send` `edit_timestamp` in `SignalChannel` so Approvals and Asks resolved via `:22085/ui`, Desktop, or `peer-controller` update the original Signal message in place (`✅ Approved via UI`, `❌ Denied`).
-  - Parse inbound Signal `receiptMessage` events to mark `principal_informs.read_at` and close corresponding GNOME notifications.
-  - Reflect Desktop/WebUI reads on Signal via configurable `signal.inform_read_action: edit | react | none` (default `edit`, appending `✓ Read` in place rather than leaving `remoteDelete` tombstone bubbles).
-- [ ] **Reactions, disambiguation, reply-to-original subquests & `router.py` split:**
-  - Extract Signal slash-command dispatch from `src/mypai/gateway/router.py` into `src/mypai/gateway/router_commands.py` as part of adding inbound reaction, quote, and read-receipt handling.
-  - Track Signal message timestamps for all `inform`, `ask`, and `approval` deliveries.
-  - Parse inbound `reactionMessage`: 👍 / 👎 (on `confirm` informs) or configured emoji keys (on `reactions` informs) act as a one-tap acknowledge/trigger and disambiguate when multiple informs are pending.
-  - When a 👍-triggered follow-up subquest completes and offers a next step, send it quoting (`dataMessage.quote`) the original message for clean async thread continuity.
-- [ ] **Rich previews & native `signal-cli` capabilities:**
-  - Expose `link_preview` (`url`, `title`, `description`, `thumbnail_path` / Pillow `base64_thumbnail`) and standalone `render_preview_card` PNG `base64_attachments` on `POST /v1/informs` and `SignalChannel.send_message()`.
-  - Wire JSON-RPC `--voice-note` (native waveform player), `view_once` (one-time sensitive images), `--no-urgent` (quiet delivery), and inbound `dataMessage.previews` / `mentions` in `parse_signal_envelope()`.
-- **Upgrade & verify:** Run `POST /v1/system/upgrade` (`target="mypai"`); verify live Signal delivery of clickable `link_preview` with Pillow thumbnail, standalone `UiSurface` PNG card, `edit_timestamp` resolution update, inbound read-receipt → GNOME close, 👍 reaction subquest + quoted follow-up, and `--voice-note`; run `make all` & `make docs`.
-
----
-
-### Phase 8 `M4` — Multi-Surface `principal-chat` & Unpolluted Session Restart Continuity (`M`, ~0.55 window, depends on Phase 8 `M1`)
-
-- [ ] **Single shared `principal-chat` across Signal, `:22085/ui` & terminal:**
-  - Expose the single `principal-chat` RPC session identically across Signal, a new `:22085/ui` `Chat` tab (SSE-streamed responses + attachment upload/preview), and a thin `bin/mypai-chat` terminal CLI.
-  - Tag every turn in `principal_chat_turns` with `source_channel: signal | ui | terminal` so all surfaces share one time-sorted interleaved timeline with zero split-brain or duplicate VRAM.
-- [ ] **Unpolluted session restart context, `chat.py` split & `omp` history-recall skill:**
-  - Split `src/mypai/gateway/chat.py` (1,218 L) by extracting RRF recall, turn persistence, summary/orphan reconciliation, and `<gateway-context>` building into `src/mypai/gateway/chat_memory.py` and RPC form-bridge handling into `src/mypai/gateway/chat_forms.py`.
-  - Strictly separate injected ephemeral `<gateway-context>` preambles from persisted `principal_chat_turns` and `_summary_prompt()` / summary embeddings so auto-gathered gateway data never pollutes long-term memory or embeddings.
-  - On idle restart, inject: (1) compact summary/RRF recall of prior decisions, facts, tasks, and open threads, (2) easily consumable timestamped gateway `inform`/event feed for the last `X` hours, (3) last principal input + assistant output, and (4) `previous_session_id` pointer.
-  - Ship a dedicated `omp` history-lookup skill teaching `principal-chat` how to inspect the replaced previous session transcript efficiently when context is missing.
-- [ ] **`inform`-to-chat handoff:**
-  - When the principal replies to an `inform` (e.g. morning review from a Dagu cron), inject its full content into the next `principal-chat` turn and mark it read across all channels and feeds.
-- **Upgrade & verify:** Run `POST /v1/system/upgrade` (`target="mypai"`); test interleaved turns across Signal + `:22085/ui` + `bin/mypai-chat`, verify idle restart injects `<gateway-context>` without polluting `principal_chat_summaries` embeddings, and verify `inform` reply handoff; run `make all` & `make docs`.
-
----
-
-### Phase 8 Closing Gate — Cumulative Regression Gate (`S`, ~0.25 window)
-
-- [ ] Re-run full `Phases 0 → 8` checks (`sandbox-ctl`, `local-tools-mcp`, `peers-mcp`, unified `/v1/{informs,approvals,asks}`, event-driven Desktop bridge + GNOME status pad, `UiSurface` A2UI + Pillow PNG cards, Signal rich sync/reactions/quotes, multi-surface `principal-chat`, `Dagu` + `workflow-mcp`, `make all`, `make docs`).
-- [ ] Archive completed Phase 8 summary into [History](history.md).
+Phase 8 (`M0`–`M4` + Closing Gate: pre-swarm modularization, unified `/v1/{informs,asks,approvals}` + UUIDv7 IDs + `LifecycleEngine` + event-driven desktop bridge, `UiSurface` A2UI + Pillow PNG cards + GNOME resident status pad, pure `signal-cli` JSON-RPC `:20888` retiring `:20889`, and multi-surface `principal-chat` with ephemeral `<gateway-context>`) is complete and archived in [History — Phase 8 Highlights](history.md#phase-8-highlights-m0m4). Locked design reference: [Phase 8 Design Spec](phase8-design-spec.md).
 
 ---
 
