@@ -1,6 +1,6 @@
 let sseSource = null;
 
-export function connectSse({ onActivity, onRefresh }) {
+export function connectSse({ onActivity, onRefresh, onChatEvent }) {
   if (sseSource) {
     sseSource.close();
     sseSource = null;
@@ -25,9 +25,23 @@ export function connectSse({ onActivity, onRefresh }) {
     } catch (e) {}
     if (onRefresh) onRefresh();
   };
-  for (const topic of ["approvals", "asks", "digest", "presence", "events"]) {
+  for (const topic of ["approvals", "asks", "informs", "presence", "events"]) {
     sseSource.addEventListener(topic, onTopic);
   }
+  sseSource.addEventListener("chat", (ev) => {
+    dot.className = "dot ok";
+    label.textContent = "Live";
+    let parsed = null;
+    try {
+      parsed = JSON.parse(ev.data);
+    } catch (e) {
+      return;
+    }
+    if (parsed && typeof parsed === "object") {
+      if (parsed.ts && onActivity) onActivity(parsed.ts, "chat", false);
+      if (onChatEvent) onChatEvent(parsed);
+    }
+  });
   sseSource.onerror = () => {
     dot.className = "dot warn";
     label.textContent = "Reconnecting…";

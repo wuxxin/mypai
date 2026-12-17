@@ -3,6 +3,7 @@ import { renderApprovalsAndHistory } from "./requests.js";
 import { renderSessionsAndTelemetry } from "./sessions.js";
 import { renderActivity } from "./activity.js";
 import { renderProcesses, renderInference } from "./host.js";
+import { initChat } from "./chat.js";
 
 const uiCfgNode = document.getElementById("mypai-ui-config");
 const uiCfg = uiCfgNode ? JSON.parse(uiCfgNode.textContent || "{}") : {};
@@ -16,6 +17,8 @@ let autoPollTimer = null;
 let refreshTimer = null;
 let inFlight = false;
 let hostSnapshotLoaded = false;
+let chatInitialLoaded = false;
+let chatCtrl = null;
 let lastActivityIso = null;
 let lastActivityTopic = null;
 
@@ -179,6 +182,10 @@ function activateTab(tab, focusTab) {
   if ((tab.id === "tab-processes" || tab.id === "tab-inference") && !hostSnapshotLoaded) {
     loadOverview(true);
   }
+  if (tab.id === "tab-chat" && chatCtrl && !chatInitialLoaded) {
+    chatInitialLoaded = true;
+    chatCtrl.loadTurns();
+  }
 }
 
 for (const tab of tabs) {
@@ -339,7 +346,13 @@ function renderAll() {
   bApp.textContent = String(openReqs.length);
   bApp.className = "tab-badge" + (openReqs.length > 0 ? " alert" : "");
   document.getElementById("badge-sessions").textContent = String((state.agents || []).length);
-  document.getElementById("badge-activity").textContent = String((state.deferred_notifications || []).length);
+  const unreadInforms = (state.informs || []).filter((i) => !i.read_at).length;
+  document.getElementById("badge-activity").textContent = String(unreadInforms);
+  const wcBtn = document.getElementById("work-complete-toggle-btn");
+  if (wcBtn) {
+    const wcOn = state.work_complete_enabled !== false;
+    wcBtn.textContent = "Work Complete: " + (wcOn ? "ON" : "OFF");
+  }
   const svcCount = state.mypai_units && state.mypai_units.services ? state.mypai_units.services.length : 0;
   document.getElementById("badge-processes").textContent = String(svcCount);
   const modelCount = state.inference && state.inference.count !== null && state.inference.count !== undefined ? state.inference.count : 0;
@@ -356,7 +369,7 @@ function renderAll() {
     fmtTime,
   });
   renderSessionsTab();
-  renderActivity({ state, el, fmtTime });
+  renderActivity({ state, el, fmtTime, postAction, showToast, loadOverview });
   renderProcesses({ state, el, hostSnapshotLoaded });
   renderInference({ state, el });
   restoreFocus(focusSpot);
@@ -385,13 +398,13 @@ document.getElementById("unpark-all-btn").addEventListener("click", async () => 
   const res = await postAction({ action: "unpark" });
   if (res) { showToast("Resumed parked requests"); loadOverview(false); }
 });
-document.getElementById("deliver-digest-btn").addEventListener("click", async () => {
-  const res = await postAction({}, "/ui/digest/deliver");
-  if (res) { showToast("Delivered " + (res.count || 0) + " digest item(s)"); loadOverview(false); }
-});
-document.getElementById("mark-digest-btn").addEventListener("click", async () => {
-  const res = await postAction({}, "/ui/digest/mark-read");
-  if (res) { showToast("Marked " + (res.count || 0) + " digest item(s) read"); loadOverview(false); }
+document.getElementById("work-complete-toggle-btn").addEventListener("click", async () => {
+  const nextEnabled = !(state && state.work_complete_enabled);
+  const res = await postAction({ action: "toggle_work_complete", enabled: nextEnabled });
+  if (res) {
+    showToast("Work Complete informs " + (res.work_complete_enabled ? "enabled" : "suppressed"));
+    loadOverview(false);
+  }
 });
 document.getElementById("history-filter").addEventListener("change", () => {
   if (!state) return;
@@ -408,7 +421,7 @@ document.getElementById("history-filter").addEventListener("change", () => {
 });
 document.getElementById("activity-search").addEventListener("input", () => {
   if (!state) return;
-  renderActivity({ state, el, fmtTime });
+  renderActivity({ state, el, fmtTime, postAction, showToast, loadOverview });
 });
 document.getElementById("clear-session-filter").addEventListener("click", () => {
   selectedSessionFilter = null;
@@ -428,9 +441,18 @@ function configureAutoPoll() {
 }
 autopollSelect.addEventListener("change", configureAutoPoll);
 
-// Deep-link hash support (#approvals, #sessions, #activity, #processes, #inference)
+chatCtrl = initChat({
+  el,
+  fmtTime,
+  csrfToken: CSRF_TOKEN,
+  showToast,
+  activateChatTab: () => activateTab(document.getElementById("tab-chat"), false),
+});
+
+// Deep-link hash support (#approvals, #chat, #sessions, #activity, #processes, #inference)
 const hashMap = {
   "#approvals": "tab-approvals",
+  "#chat": "tab-chat",
   "#sessions": "tab-sessions",
   "#activity": "tab-activity",
   "#processes": "tab-processes",
@@ -456,4 +478,5 @@ connectSse({
     updateLastActivityLabel();
   },
   onRefresh: scheduleLightweightRefresh,
+  onChatEvent: (ev) => chatCtrl.handleChatEvent(ev),
 });

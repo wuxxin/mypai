@@ -53,6 +53,9 @@
     <button type="button" role="tab" id="tab-approvals" aria-selected="true" data-panel="panel-approvals">
       Approvals &amp; Questions <span id="badge-approvals" class="tab-badge">0</span>
     </button>
+    <button type="button" role="tab" id="tab-chat" aria-selected="false" data-panel="panel-chat">
+      Chat <span id="badge-chat" class="tab-badge"></span>
+    </button>
     <button type="button" role="tab" id="tab-sessions" aria-selected="false" data-panel="panel-sessions">
       Sessions <span id="badge-sessions" class="tab-badge">0</span>
     </button>
@@ -114,6 +117,39 @@
     </div>
   </section>
 
+  <section id="panel-chat" role="tabpanel" aria-labelledby="tab-chat" hidden="until-found">
+    <div class="panel-inner">
+      <div class="card chat-shell">
+        <div class="card-header">
+          <div class="brand">
+            <h2>Principal Chat (Shared Session)</h2>
+            <span id="chat-stream-status" class="pill chat-stream-status">Idle</span>
+          </div>
+          <div class="filter-bar">
+            <button type="button" id="chat-load-more-btn" class="btn">Load earlier</button>
+          </div>
+        </div>
+        <div id="chat-messages" class="chat-messages" role="log" aria-live="polite" aria-label="Principal chat transcript"></div>
+        <div id="chat-reply-banner" class="chat-reply-banner" hidden></div>
+        <div id="chat-pending-attachments" class="chat-pending-attachments"></div>
+        <form id="chat-form" class="chat-composer">
+          <div class="chat-composer-row">
+            <textarea id="chat-input" class="input-inline" rows="2" placeholder="Message Principal Chat… (Enter to send, Shift+Enter for newline)" aria-label="Chat message input"></textarea>
+          </div>
+          <div class="chat-composer-row">
+            <input id="chat-file-input" type="file" multiple aria-label="Attach files" />
+            <select id="chat-mode-select" class="select" aria-label="Chat delivery mode">
+              <option value="prompt" selected>Mode: Prompt</option>
+              <option value="steer">Mode: Steer</option>
+              <option value="follow_up">Mode: Follow-up</option>
+            </select>
+            <button type="submit" id="chat-send-btn" class="btn btn-accent">Send</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </section>
+
   <section id="panel-sessions" role="tabpanel" aria-labelledby="tab-sessions" hidden="until-found">
     <div class="panel-inner">
       <div class="card">
@@ -168,26 +204,12 @@
     <div class="panel-inner">
       <div class="card">
         <div class="card-header">
-          <h2>Deferred Digest Queue</h2>
+          <h2>Informs Feed</h2>
           <div class="filter-bar">
-            <button type="button" id="deliver-digest-btn" class="btn btn-accent">📬 Deliver Digest Now</button>
-            <button type="button" id="mark-digest-btn" class="btn">✓ Mark Read</button>
+            <button type="button" id="work-complete-toggle-btn" class="btn">Work Complete: ON</button>
           </div>
         </div>
-        <div class="table-wrapper" tabindex="0" role="region" aria-label="Deferred digest queue">
-          <table>
-            <thead>
-              <tr>
-                <th>Time</th>
-                <th>Source</th>
-                <th>Priority</th>
-                <th>Title &amp; Body</th>
-                <th>Session</th>
-              </tr>
-            </thead>
-            <tbody id="digest-tbody"></tbody>
-          </table>
-        </div>
+        <div id="informs-container" class="informs-list"></div>
       </div>
       <div class="card">
         <div class="card-header">
