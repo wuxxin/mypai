@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import shlex
+from collections.abc import Sequence
 from typing import Any
 from urllib.parse import quote, unquote, urlparse
 
@@ -28,6 +29,47 @@ def parse_dagu_callback_url(url: str) -> tuple[str, str, str] | None:
     if not dag_name or len(parts) != 2:
         return None
     return dag_name, parts[0], parts[1]
+
+
+def _format_enqueue_params(params: str | dict[str, Any] | None) -> str:
+    """Format dict or string DAG parameters for Dagu's v1 enqueue endpoint."""
+    if params is None:
+        return ""
+    if isinstance(params, str):
+        return params.strip()
+    tokens: list[str] = []
+    for key, value in params.items():
+        clean_key = str(key).strip()
+        if not clean_key or value is None:
+            continue
+        tokens.append(f"{clean_key}={shlex.quote(str(value))}")
+    return " ".join(tokens)
+
+
+def _extract_queue_counts(item: dict[str, Any]) -> dict[str, int]:
+    """Extract running/queued/max_concurrency counts from a Dagu queue object."""
+    raw_running = item.get("runningCount")
+    if isinstance(raw_running, int):
+        running = raw_running
+    else:
+        running_items = item.get("running")
+        running = len(running_items) if isinstance(running_items, list) else 0
+
+    raw_queued = item.get("queuedCount")
+    if isinstance(raw_queued, int):
+        queued = raw_queued
+    else:
+        queued_items = item.get("queued")
+        queued = len(queued_items) if isinstance(queued_items, list) else 0
+
+    raw_max = item.get("maxConcurrency")
+    max_concurrency = int(raw_max) if isinstance(raw_max, int) else 0
+    return {
+        "running": max(0, running),
+        "queued": max(0, queued),
+        "total": max(0, running) + max(0, queued),
+        "max_concurrency": max(0, max_concurrency),
+    }
 
 
 def _build_params_string(params: str, attachments: list[StagedAttachment] | None) -> str:
@@ -245,3 +287,90 @@ class DaguWorkflowTrigger:
             return True
         resp.raise_for_status()
         return True
+
+    async def enqueue_dag(
+        self,
+        name: str,
+        *,
+        queue: str | None = None,
+        params: str | dict[str, Any] = "",
+        labels: Sequence[str] | str | None = None,
+        dag_run_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Enqueue a DAG run with explicit queue, params, labels, and optional dagRunId."""
+        clean_name = name.strip()
+        if not clean_name:
+            raise ValueError("DAG name is required")
+
+        body: dict[str, Any] = {}
+        param_str = _format_enqueue_params(params)
+        if param_str:
+            body["params"] = param_str
+        if queue and queue.strip():
+            body["queue"] = queue.strip()
+        if dag_run_id and dag_run_id.strip():
+            body["dagRunId"] = dag_run_id.strip()
+        if labels:
+            if isinstance(labels, str):
+                clean_labels = labels.strip()
+            else:
+                clean_labels = ",".join(str(lbl).strip() for lbl in labels if str(lbl).strip())
+            if clean_labels:
+                body["labels"] = clean_labels
+
+        encoded = quote(clean_name, safe="")
+        resp = await self._client.post(f"api/v1/dags/{encoded}/enqueue", json=body)
+        resp.raise_for_status()
+        payload = resp.json() if resp.content else {}
+        if not isinstance(payload, dict):
+            payload = {}
+        resolved_run_id = str(payload.get("dagRunId") or dag_run_id or "")
+        return {
+            "dagRunId": resolved_run_id,
+            "name": clean_name,
+            "queue": queue,
+            "raw": payload,
+        }
+
+    async def get_dag_run(self, name: str, run_id: str) -> dict[str, Any] | None:
+        """Fetch a single DAG run detail dict from Dagu, returning None on HTTP 404."""
+        enc_name = quote(name.strip(), safe="")
+        enc_run = quote(run_id.strip(), safe="")
+        resp = await self._client.get(f"api/v1/dag-runs/{enc_name}/{enc_run}")
+        if resp.status_code == 404:
+            return None
+        resp.raise_for_status()
+        data = resp.json() if resp.content else {}
+        if not isinstance(data, dict):
+            return None
+        details = data.get("dagRunDetails")
+        if isinstance(details, dict):
+            return details
+        return data
+
+    async def list_queues(self) -> dict[str, dict[str, int]]:
+        """Query Dagu's /api/v1/queues endpoint and return per-queue running/queued counts."""
+        resp = await self._client.get("api/v1/queues")
+        resp.raise_for_status()
+        data = resp.json() if resp.content else {}
+        raw_queues = data.get("queues") if isinstance(data, dict) else None
+        if not isinstance(raw_queues, list):
+            return {}
+        out: dict[str, dict[str, int]] = {}
+        for item in raw_queues:
+            if not isinstance(item, dict):
+                continue
+            qname = str(item.get("name") or "").strip()
+            if not qname:
+                continue
+            out[qname] = _extract_queue_counts(item)
+        return out
+
+    async def queue_counts(self, queue: str) -> dict[str, int]:
+        """Return running/queued/total counts for a named Dagu queue."""
+        clean_q = queue.strip()
+        queues = await self.list_queues()
+        return queues.get(
+            clean_q,
+            {"running": 0, "queued": 0, "total": 0, "max_concurrency": 0},
+        )

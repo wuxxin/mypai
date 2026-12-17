@@ -9,6 +9,13 @@ from mypai.gateway.approvals import (
     format_approval_badge,
     format_approval_outcome,
 )
+from mypai.gateway.board import BoardError, BoardService
+from mypai.gateway.board_schemas import (
+    BoardLane,
+    BoardParkRequest,
+    BoardPromoteRequest,
+    BoardRequestChangesRequest,
+)
 from mypai.gateway.config import parse_idle_duration
 from mypai.gateway.ids import (
     PREFIX_APPROVAL,
@@ -145,8 +152,12 @@ async def handle_slash_command(
         await _cmd_system(router, text=text, arg1=arg1, rest=rest)
         return
 
+    if cmd == "/board":
+        await _cmd_board(router, text=text, arg1=arg1, rest=rest)
+        return
+
     await router._channel.send_message(
-        f"⚠️ **Unknown command** `{cmd}` · try `/ps`, `/system`, `/approvals`, `/approve`, `/deny`, `/park`, `/unpark`, `/dnd`, `/status`, `/workflows`, `/abort`, `/close`, `/new`, `/queue`.",
+        f"⚠️ **Unknown command** `{cmd}` · try `/board`, `/ps`, `/system`, `/approvals`, `/approve`, `/deny`, `/park`, `/unpark`, `/dnd`, `/status`, `/workflows`, `/abort`, `/close`, `/new`, `/queue`.",
         text_mode="styled",
     )
 
@@ -509,3 +520,198 @@ async def _cmd_system(router: InboundRouter, *, text: str, arg1: str, rest: str)
         await router._log_system_event(
             f"Principal ran `{text}` -> HIGH-RISK approval {ap_id} created"
         )
+
+
+def _get_router_board(router: InboundRouter) -> BoardService | None:
+    board = getattr(router, "_board", None)
+    return board if isinstance(board, BoardService) else board
+
+
+async def handle_board_inform_reaction(
+    router: InboundRouter,
+    inform_row: dict[str, Any],
+    emoji: str,
+) -> bool:
+    """Handle Signal 👍/👎 reactions on board interactive informs."""
+    board = _get_router_board(router)
+    if board is None:
+        return False
+    reply = await board.handle_inform_reaction(inform_row, emoji, actor="principal")
+    if reply is None:
+        return False
+    await router._channel.send_message(reply, text_mode="styled")
+    await router._log_system_event(f"Principal reacted {emoji} on board inform -> {reply[:240]}")
+    return True
+
+
+async def _cmd_board(router: InboundRouter, *, text: str, arg1: str, rest: str) -> None:
+    board = _get_router_board(router)
+    if board is None:
+        await router._channel.send_message(
+            "⚠️ **Work Board** is not configured on this gateway.",
+            text_mode="styled",
+        )
+        return
+
+    sub = arg1.strip().lower()
+    if not sub or sub in ("list", "status"):
+        summary = await board.board_summary()
+        cards: list[dict[str, Any]] = summary.get("cards") or []
+        counts: dict[str, int] = summary.get("counts") or {}
+        wip: dict[str, Any] = summary.get("wip") or {}
+        local_wip = wip.get("local") or {}
+        cloud_wip = wip.get("cloud") or {}
+
+        needs_plan = [c for c in cards if c.get("needs_plan_approval")]
+        in_review = [c for c in cards if c.get("status") == "review"]
+        active = [
+            c for c in cards if c.get("status") in ("planning", "building", "verifying", "shipping")
+        ]
+
+        lines = [
+            f"📌 **Work Board** · Attention: {summary.get('attention_count', 0)} · "
+            f"Ideas: {counts.get('ideas', 0)} · Backlog: {counts.get('backlog', 0)} · "
+            f"Parked: {counts.get('parked', 0)}"
+        ]
+        lines.append(
+            f"• **WIP:** LOCAL plan {local_wip.get('planning', 0)}/{local_wip.get('planning_cap', 1)} "
+            f"build {local_wip.get('building', 0)}/{local_wip.get('building_cap', 1)} · "
+            f"CLOUD plan {cloud_wip.get('planning', 0)}/{cloud_wip.get('planning_cap', 3)} "
+            f"build {cloud_wip.get('building', 0)}/{cloud_wip.get('building_cap', 3)} "
+            f"verify {cloud_wip.get('verifying', 0)}/{cloud_wip.get('verifying_cap', 3)}"
+        )
+        if needs_plan:
+            lines.append(f"• **Needs Plan OK ({len(needs_plan)}):**")
+            for c in needs_plan[:6]:
+                lines.append(f"  • `{c['short_id']}` [{c['lane']}] {c['title']}")
+        if in_review:
+            lines.append(f"• **Review ({len(in_review)}):**")
+            for c in in_review[:6]:
+                lines.append(f"  • `{c['short_id']}` [{c['lane']}] {c['title']}")
+        if active:
+            lines.append(f"• **Active ({len(active)}):**")
+            for c in active[:6]:
+                lines.append(f"  • `{c['short_id']}` [{c['lane']}] `{c['status']}` — {c['title']}")
+        lines.append("*Commands: `/board promote|ok|ship|changes|park|resume <WK-xxxx>`*")
+        msg = "\n".join(lines)
+        await router._channel.send_message(msg, text_mode="styled")
+        await router._log_system_event(
+            f"Principal ran `/board` -> attention={summary.get('attention_count', 0)}"
+        )
+        return
+
+    rest_tokens = rest.split(maxsplit=1)
+    target_id = rest_tokens[0].strip() if rest_tokens else ""
+    tail = rest_tokens[1].strip() if len(rest_tokens) > 1 else ""
+
+    try:
+        if sub == "promote":
+            if not target_id:
+                await router._channel.send_message(
+                    "⚠️ **Usage** · `/board promote <id> [local|cloud]`",
+                    text_mode="styled",
+                )
+                return
+            lane_arg: BoardLane | None = None
+            confirm_downgrade = False
+            if tail:
+                upper_lane = tail.split()[0].upper()
+                if upper_lane not in ("LOCAL", "CLOUD"):
+                    await router._channel.send_message(
+                        "⚠️ **Usage** · `/board promote <id> [local|cloud]`",
+                        text_mode="styled",
+                    )
+                    return
+                lane_arg = upper_lane
+                confirm_downgrade = upper_lane == "CLOUD"
+            card = await board.promote_card(
+                target_id,
+                BoardPromoteRequest(lane=lane_arg, confirm_downgrade=confirm_downgrade),
+                actor="principal",
+            )
+            msg = (
+                f"⬆️ **Promoted** · `{card['short_id']}` {card['title']} "
+                f"→ `backlog` (`{card['lane']}`)"
+            )
+
+        elif sub == "ok":
+            if not target_id:
+                await router._channel.send_message(
+                    "⚠️ **Usage** · `/board ok <id>`", text_mode="styled"
+                )
+                return
+            card = await board.approve_plan(target_id, actor="principal")
+            msg = f"✅ **Plan approved** · `{card['short_id']}` {card['title']} — queued for build."
+
+        elif sub == "ship":
+            if not target_id:
+                await router._channel.send_message(
+                    "⚠️ **Usage** · `/board ship <id>`", text_mode="styled"
+                )
+                return
+            card = await board.ship_card(target_id, actor="principal")
+            ap_short = card.get("approval_short_id") or "AP"
+            msg = (
+                f"🚀 **Approved to ship** · `{card['short_id']}` {card['title']} "
+                f"(`{ap_short}` → `ship-serial`)"
+            )
+
+        elif sub == "changes":
+            if not target_id or not tail:
+                await router._channel.send_message(
+                    "⚠️ **Usage** · `/board changes <id> <feedback...>`",
+                    text_mode="styled",
+                )
+                return
+            card = await board.request_changes(
+                target_id,
+                BoardRequestChangesRequest(feedback=tail),
+                actor="principal",
+            )
+            msg = (
+                f"🔁 **Changes requested** · `{card['short_id']}` {card['title']} "
+                "→ re-queued for build."
+            )
+
+        elif sub == "park":
+            if not target_id:
+                await router._channel.send_message(
+                    "⚠️ **Usage** · `/board park <id> [someday|blocked|paused-in-review]`",
+                    text_mode="styled",
+                )
+                return
+            reason_raw = tail.split()[0].lower() if tail else "someday"
+            if reason_raw not in ("someday", "blocked", "paused-in-review"):
+                await router._channel.send_message(
+                    "⚠️ **Usage** · `/board park <id> [someday|blocked|paused-in-review]`",
+                    text_mode="styled",
+                )
+                return
+            card = await board.park_card(
+                target_id,
+                BoardParkRequest(reason=reason_raw),
+                actor="principal",
+            )
+            msg = f"🅿️ **Parked** · `{card['short_id']}` {card['title']} (`{reason_raw}`)"
+
+        elif sub == "resume":
+            if not target_id:
+                await router._channel.send_message(
+                    "⚠️ **Usage** · `/board resume <id>`", text_mode="styled"
+                )
+                return
+            card = await board.resume_card(target_id, actor="principal")
+            msg = f"▶️ **Resumed** · `{card['short_id']}` {card['title']} → `{card['status']}`"
+
+        else:
+            await router._channel.send_message(
+                "⚠️ **Usage** · `/board [promote|ok|ship|changes|park|resume] ...`",
+                text_mode="styled",
+            )
+            return
+    except BoardError as exc:
+        await router._channel.send_message(f"❌ **Board error** · {exc}", text_mode="styled")
+        return
+
+    await router._channel.send_message(msg, text_mode="styled")
+    await router._log_system_event(f"Principal ran `{text}` -> {msg}")

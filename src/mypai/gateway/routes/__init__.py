@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from mypai.gateway.routes.auth import build_auth_routes
+from mypai.gateway.routes.board import build_board_routes
 from mypai.gateway.routes.chat import build_chat_routes
 from mypai.gateway.routes.principal_io import build_principal_io_routes
 from mypai.gateway.routes.sessions import build_session_routes
@@ -12,6 +13,7 @@ from mypai.gateway.routes.ui import build_ui_routes
 
 __all__ = [
     "build_auth_routes",
+    "build_board_routes",
     "build_chat_routes",
     "build_principal_io_routes",
     "build_session_routes",

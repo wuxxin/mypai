@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlencode
 
 from starlette.requests import Request
@@ -29,6 +29,10 @@ from mypai.gateway.routing import PrincipalRoutingEngine
 from mypai.gateway.sessions import NamedSessionManager
 from mypai.gateway.status_pad import StatusPadController
 from mypai.gateway.ui_auth import UiAuthManager, UiSession, sanitize_next_path
+
+if TYPE_CHECKING:
+    from mypai.gateway.board import BoardService
+    from mypai.gateway.board_dispatcher import BoardDispatcher
 
 log = logging.getLogger(__name__)
 
@@ -63,6 +67,8 @@ class GatewayContext:
     dagu_proxy: DaguReverseProxy
     started_at: datetime
     status_pad: StatusPadController | None = None
+    board: BoardService | None = None
+    board_dispatcher: BoardDispatcher | None = None
     probe_external_overview: bool = True
     ui_sec_headers: dict[str, str] = field(default_factory=lambda: dict(UI_SECURITY_HEADERS))
 

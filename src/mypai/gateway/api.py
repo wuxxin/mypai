@@ -18,6 +18,8 @@ from mypai.gateway.approvals import ApprovalService
 from mypai.gateway.asks import AskService
 from mypai.gateway.attachments import AttachmentStore
 from mypai.gateway.backends import ChatController, WorkflowTrigger
+from mypai.gateway.board import BoardService
+from mypai.gateway.board_dispatcher import BoardDispatcher
 from mypai.gateway.channels.base import ChannelAdapter
 from mypai.gateway.config import GatewayConfig
 from mypai.gateway.context import GatewayContext
@@ -30,6 +32,7 @@ from mypai.gateway.media import MediaPipeline
 from mypai.gateway.presence import PrincipalPresenceState
 from mypai.gateway.routes import (
     build_auth_routes,
+    build_board_routes,
     build_chat_routes,
     build_principal_io_routes,
     build_session_routes,
@@ -64,7 +67,7 @@ _DUAL_TOKEN_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 
 class BearerAuthMiddleware(BaseHTTPMiddleware):
-    """Require Authorization: Bearer <token> on /v1/* routes; bridge callback routes enforce bridge token."""
+    """Require Authorization: Bearer <token> on /v1/* and /internal/board/* routes; bridge callbacks enforce bridge token."""
 
     def __init__(
         self,
@@ -172,6 +175,8 @@ def create_http_app(
     media: MediaPipeline | None = None,
     event_bus: UiEventBus | None = None,
     status_pad: StatusPadController | None = None,
+    board: BoardService | None = None,
+    board_dispatcher: BoardDispatcher | None = None,
     ui_auth: UiAuthManager | None = None,
     dagu_proxy_transport: Any = None,
     probe_external_overview: bool = True,
@@ -214,6 +219,8 @@ def create_http_app(
         dagu_proxy=dagu_proxy,
         started_at=datetime.now(timezone.utc),
         status_pad=status_pad,
+        board=board,
+        board_dispatcher=board_dispatcher,
         probe_external_overview=probe_external_overview,
     )
     routes = [
@@ -224,6 +231,7 @@ def create_http_app(
         *build_principal_io_routes(ctx),
         *build_session_routes(ctx),
         *build_telemetry_routes(ctx),
+        *build_board_routes(ctx),
     ]
     effective_bridge_token_path = (
         bridge_callback_token_path

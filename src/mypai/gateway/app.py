@@ -15,6 +15,8 @@ from mypai.gateway.api import create_http_app
 from mypai.gateway.approvals import ApprovalService
 from mypai.gateway.asks import AskService
 from mypai.gateway.attachments import AttachmentStore
+from mypai.gateway.board import BoardService
+from mypai.gateway.board_dispatcher import BoardDispatcher
 from mypai.gateway.channels.base import InboundEvent
 from mypai.gateway.channels.signal import SignalChannel
 from mypai.gateway.channels.syncthing import SyncthingInboxWatcher
@@ -116,6 +118,21 @@ def build_app(
         media=media,
         event_bus=event_bus,
     )
+    board = BoardService(
+        cfg,
+        db,
+        informs=informs,
+        channel=channel,
+        event_bus=event_bus,
+    )
+    board_dispatcher = BoardDispatcher(
+        cfg,
+        db,
+        board,
+        workflows,
+        event_bus=event_bus,
+    )
+    board.set_wake_dispatcher(board_dispatcher.wake)
     routing = PrincipalRoutingEngine(
         cfg,
         db,
@@ -191,13 +208,25 @@ def build_app(
         presence=presence,
         sessions=session_mgr,
     )
-    event_bus.add_listener(
-        lambda ev: (
+
+    def _on_gateway_bus_event(ev: object) -> None:
+        topic = getattr(ev, "topic", "")
+        data = getattr(ev, "data", None)
+        if topic in ("approvals", "asks", "informs", "presence", "sessions", "board"):
             status_pad.schedule_refresh()
-            if ev.topic in ("approvals", "asks", "informs", "presence", "sessions")
-            else None
-        )
-    )
+        if (
+            topic == "informs"
+            and isinstance(data, dict)
+            and data.get("reacted_emoji")
+            and data.get("inform_id")
+        ):
+            board.schedule_inform_reaction(
+                str(data["inform_id"]),
+                str(data["reacted_emoji"]),
+                channel=str(data.get("channel") or "ui"),
+            )
+
+    event_bus.add_listener(_on_gateway_bus_event)
 
     router = InboundRouter(
         cfg,
@@ -213,6 +242,7 @@ def build_app(
         presence=presence,
         routing=routing,
     )
+    setattr(router, "_board", board)
     router_holder.append(router)
 
     @asynccontextmanager
@@ -249,12 +279,15 @@ def build_app(
         await syncthing_watcher.start()
         await lifecycle.start()
         await session_mgr.start()
+        await board_dispatcher.start()
         status_pad.schedule_refresh()
         try:
             yield
         finally:
             log.info("Stopping mypai-principal-gateway")
             for name, fn in (
+                ("board_dispatcher", board_dispatcher.stop),
+                ("board", board.stop),
                 ("status_pad", status_pad.stop),
                 ("syncthing", syncthing_watcher.stop),
                 ("router", router.stop),
@@ -290,6 +323,8 @@ def build_app(
         media=media,
         event_bus=event_bus,
         status_pad=status_pad,
+        board=board,
+        board_dispatcher=board_dispatcher,
         lifespan=lifespan,
     )
 

@@ -1,0 +1,505 @@
+"""JIT Work Board Dispatcher: crash reconciliation + WIP-aware FOR UPDATE SKIP LOCKED dispatch."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+from typing import TYPE_CHECKING, Any, cast
+
+from mypai.gateway.board import BoardService
+from mypai.gateway.board_schemas import STAGE_QUEUE_BY_DAG, BoardLane, BoardStage
+from mypai.gateway.config import GatewayConfig
+from mypai.gateway.db import GatewayDatabase
+from mypai.gateway.ids import generate_uuidv7
+
+if TYPE_CHECKING:
+    from mypai.gateway.events import UiEventBus
+
+log = logging.getLogger(__name__)
+
+_LOCAL_EXEC_DAGS = frozenset({"verify-local", "build-local", "plan-local"})
+_ACTIVE_DAGU_STATUS_LABELS = frozenset({"running", "queued", "waiting", "not_started"})
+_TERMINAL_FAIL_STATUS_LABELS = frozenset(
+    {"failed", "error", "aborted", "cancelled", "canceled", "rejected"}
+)
+_TERMINAL_SUCCEED_STATUS_LABELS = frozenset({"succeeded", "success", "finished", "partial_success"})
+# Dagu v2 integer status codes: 0=not_started, 1=running, 2=failed, 3=aborted, 4=succeeded, 5=queued, 6=waiting, 7=rejected
+_ACTIVE_DAGU_STATUS_CODES = frozenset({0, 1, 5, 6})
+_FAIL_DAGU_STATUS_CODES = frozenset({2, 3, 7})
+_SUCCEED_DAGU_STATUS_CODES = frozenset({4})
+
+
+def _infer_stage_from_card(card: dict[str, Any]) -> BoardStage:
+    status = str(card.get("status") or "")
+    if status == "planning":
+        return "plan"
+    if status == "building":
+        return "build"
+    if status == "verifying":
+        return "verify"
+    if status == "shipping":
+        return "ship"
+    if status == "ideas":
+        return "intake"
+
+    dag = str(card.get("active_dagu_dag") or "").strip().lower()
+    if dag.startswith("plan-"):
+        return "plan"
+    if dag.startswith("build-"):
+        return "build"
+    if dag.startswith("verify-"):
+        return "verify"
+    if dag.startswith("ship"):
+        return "ship"
+    return "intake"
+
+
+def _classify_dagu_run_state(run_info: dict[str, Any] | None) -> tuple[str, str]:
+    """Return ('active'|'failed', reason) for a Dagu GET /api/v1/dag-runs/{name}/{id} response."""
+    if run_info is None:
+        return "failed", "Dagu run not found (HTTP 404)"
+
+    label = str(run_info.get("statusLabel") or run_info.get("status_label") or "").strip().lower()
+    raw_code = run_info.get("status")
+    code = raw_code if isinstance(raw_code, int) and not isinstance(raw_code, bool) else None
+
+    if label in _ACTIVE_DAGU_STATUS_LABELS:
+        return "active", ""
+    if label in _TERMINAL_FAIL_STATUS_LABELS:
+        return "failed", f"Dagu run ended with status '{label}'"
+    if label in _TERMINAL_SUCCEED_STATUS_LABELS:
+        return "failed", f"Dagu run finished ('{label}') without reporting stage-complete"
+
+    if code in _ACTIVE_DAGU_STATUS_CODES:
+        return "active", ""
+    if code in _FAIL_DAGU_STATUS_CODES:
+        return "failed", f"Dagu run ended with status code {code}"
+    if code in _SUCCEED_DAGU_STATUS_CODES:
+        return "failed", f"Dagu run finished (code {code}) without reporting stage-complete"
+
+    # Unknown shape -> keep active rather than prematurely killing a live run
+    return "active", ""
+
+
+def _build_stage_params(card: dict[str, Any], stage: BoardStage) -> dict[str, str]:
+    params: dict[str, str] = {
+        "CARD_ID": str(card["id"]),
+        "LANE": str(card["lane"]),
+        "RUNNER": str(card["runner"]),
+    }
+    if stage in ("build", "verify"):
+        if card.get("plan_id"):
+            params["PLAN_ID"] = str(card["plan_id"])
+    if stage in ("verify", "ship"):
+        if card.get("build_commit_sha"):
+            params["BUILD_COMMIT_SHA"] = str(card["build_commit_sha"])
+    if stage == "ship":
+        if card.get("approval_id"):
+            params["APPROVAL_ID"] = str(card["approval_id"])
+    return params
+
+
+class BoardDispatcher:
+    """Background JIT controller reconciling Dagu runs and dispatching Work Board stage DAGs."""
+
+    def __init__(
+        self,
+        config: GatewayConfig,
+        db: GatewayDatabase,
+        board: BoardService,
+        workflows: Any,
+        *,
+        event_bus: UiEventBus | None = None,
+    ) -> None:
+        self._cfg = config
+        self._db = db
+        self._board = board
+        self._workflows = workflows
+        self._event_bus = event_bus
+        self._wake_event = asyncio.Event()
+        self._tick_lock = asyncio.Lock()
+        self._task: asyncio.Task[None] | None = None
+        self._stopping = False
+
+    def wake(self) -> None:
+        """Immediately wake the dispatcher loop on card mutations or stage completions."""
+        self._wake_event.set()
+
+    async def start(self) -> None:
+        if not self._cfg.board.enabled:
+            log.info("BoardDispatcher disabled via config.board.enabled=false")
+            return
+        if self._task is not None and not self._task.done():
+            return
+        self._stopping = False
+        self._task = asyncio.create_task(self._run_loop(), name="board-dispatcher")
+        self._wake_event.set()
+
+    async def stop(self) -> None:
+        self._stopping = True
+        self._wake_event.set()
+        if self._task is not None and not self._task.done():
+            self._task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._task
+        self._task = None
+
+    async def _run_loop(self) -> None:
+        poll_s = float(self._cfg.board.dispatcher_poll_seconds)
+        while not self._stopping:
+            self._wake_event.clear()
+            try:
+                await self.tick()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.warning("BoardDispatcher tick failed", exc_info=True)
+            try:
+                await asyncio.wait_for(self._wake_event.wait(), timeout=poll_s)
+            except asyncio.TimeoutError:
+                pass
+            except asyncio.CancelledError:
+                raise
+
+    async def tick(self) -> dict[str, Any]:
+        """Run one crash-reconciliation + JIT dispatch pass (serialized by _tick_lock)."""
+        if not self._cfg.board.enabled or self._workflows is None:
+            return {"reconciled": 0, "dispatched": []}
+
+        async with self._tick_lock:
+            reconciled = await self._reconcile_active_runs()
+            dispatched = await self._dispatch_pending()
+            return {"reconciled": reconciled, "dispatched": dispatched}
+
+    async def _reconcile_active_runs(self) -> int:
+        get_dag_run = getattr(self._workflows, "get_dag_run", None)
+        if not callable(get_dag_run):
+            return 0
+
+        active_cards = await self._db.list_active_board_cards()
+        reconciled = 0
+        for card in active_cards:
+            run_id = str(card.get("active_dagu_run_id") or "").strip()
+            dag_name = str(card.get("active_dagu_dag") or "").strip()
+            if not run_id or not dag_name:
+                continue
+            try:
+                run_info = await get_dag_run(dag_name, run_id)
+            except Exception as exc:
+                log.debug(
+                    "Skipping reconciliation for %s (%s/%s): Dagu query failed: %s",
+                    card["id"],
+                    dag_name,
+                    run_id,
+                    exc,
+                )
+                continue
+
+            state, reason = _classify_dagu_run_state(run_info)
+            if state == "failed":
+                stage = _infer_stage_from_card(card)
+                await self._board.fail_active_stage(
+                    card,
+                    stage=stage,
+                    dagu_run_id=run_id,
+                    error=reason,
+                    actor="dispatcher",
+                    event_type="run_reconciled_failed",
+                )
+                reconciled += 1
+        return reconciled
+
+    async def _fetch_queue_totals(self) -> dict[str, int] | None:
+        list_queues = getattr(self._workflows, "list_queues", None)
+        if callable(list_queues):
+            try:
+                raw = await list_queues()
+                if isinstance(raw, dict):
+                    return {
+                        str(k): int(
+                            v.get("total", int(v.get("running", 0)) + int(v.get("queued", 0)))
+                        )
+                        for k, v in raw.items()
+                        if isinstance(v, dict)
+                    }
+            except Exception as exc:
+                log.debug("Dagu list_queues failed (fail closed): %s", exc)
+                return None
+
+        queue_counts = getattr(self._workflows, "queue_counts", None)
+        if callable(queue_counts):
+            totals: dict[str, int] = {}
+            for qname in ("ship-serial", "exec-local", "plan-cloud", "build-cloud", "verify-cloud"):
+                try:
+                    info = await queue_counts(qname)
+                    if isinstance(info, dict):
+                        totals[qname] = int(
+                            info.get(
+                                "total", int(info.get("running", 0)) + int(info.get("queued", 0))
+                            )
+                        )
+                except Exception as exc:
+                    log.debug("Dagu queue_counts(%s) failed (fail closed): %s", qname, exc)
+                    return None
+            return totals
+        return None
+
+    async def _claim_and_enqueue(
+        self,
+        *,
+        stage: BoardStage,
+        from_status: str,
+        to_status: str,
+        expected_lane: BoardLane | None,
+        dag_name: str,
+        require_plan_approved: bool = False,
+    ) -> dict[str, Any] | None:
+        enqueue_dag = getattr(self._workflows, "enqueue_dag", None)
+        if not callable(enqueue_dag):
+            return None
+
+        pre_run_id = f"wb-{generate_uuidv7()}"
+        claimed = await self._db.claim_next_dispatchable_card(
+            from_status=from_status,
+            to_status=to_status,
+            lane=expected_lane,
+            dagu_dag=dag_name,
+            dagu_run_id=pre_run_id,
+            require_plan_approved=require_plan_approved,
+        )
+        if claimed is None:
+            return None
+
+        card_id = str(claimed["id"])
+        card_lane = str(claimed["lane"])
+
+        # Hard lane isolation assertion: refuse cross-lane dispatch before touching Dagu
+        if expected_lane is not None and card_lane != expected_lane:
+            err = (
+                f"Hard lane refusal: DAG {dag_name} requires lane={expected_lane}, "
+                f"but claimed card {card_id} has lane={card_lane}"
+            )
+            log.error(err)
+            await self._rollback_claim(card_id, from_status=from_status, error=err)
+            return None
+
+        if stage == "ship" and not str(claimed.get("approval_id") or "").strip():
+            err = f"Hard approval refusal: card {card_id} missing approval_id for ship-serial"
+            log.error(err)
+            await self._rollback_claim(card_id, from_status=from_status, error=err)
+            return None
+
+        queue_name = STAGE_QUEUE_BY_DAG[dag_name]
+        params = _build_stage_params(claimed, stage)
+        labels = [f"card_id={card_id}", f"lane={card_lane}", f"stage={stage}"]
+
+        try:
+            enqueued = await enqueue_dag(
+                dag_name,
+                queue=queue_name,
+                params=params,
+                labels=labels,
+                dag_run_id=pre_run_id,
+            )
+        except Exception as exc:
+            log.warning(
+                "Failed to enqueue %s for %s; rolling back claim: %s", dag_name, card_id, exc
+            )
+            await self._rollback_claim(
+                card_id,
+                from_status=from_status,
+                error=f"Dagu enqueue failed ({dag_name}): {exc}",
+            )
+            return None
+
+        actual_run_id = (
+            str(enqueued.get("dagRunId") or pre_run_id)
+            if isinstance(enqueued, dict)
+            else pre_run_id
+        )
+        if actual_run_id != pre_run_id:
+            await self._db.update_board_card(card_id, {"active_dagu_run_id": actual_run_id})
+
+        await self._db.insert_board_event(
+            card_id=card_id,
+            actor="dispatcher",
+            event_type="stage_dispatched",
+            payload={
+                "stage": stage,
+                "dag": dag_name,
+                "queue": queue_name,
+                "lane": card_lane,
+                "dagu_run_id": actual_run_id,
+            },
+        )
+        if self._event_bus is not None:
+            self._event_bus.publish(
+                "board",
+                {
+                    "action": "dispatched",
+                    "card_id": card_id,
+                    "stage": stage,
+                    "dag": dag_name,
+                    "status": to_status,
+                    "lane": card_lane,
+                },
+            )
+        return {
+            "card_id": card_id,
+            "stage": stage,
+            "dag": dag_name,
+            "queue": queue_name,
+            "lane": card_lane,
+            "dagu_run_id": actual_run_id,
+        }
+
+    async def _rollback_claim(self, card_id: str, *, from_status: str, error: str) -> None:
+        await self._db.update_board_card(
+            card_id,
+            {
+                "status": from_status,
+                "active_dagu_run_id": None,
+                "active_dagu_dag": None,
+                "last_error": error[:4000],
+            },
+        )
+        await self._db.insert_board_event(
+            card_id=card_id,
+            actor="dispatcher",
+            event_type="dispatch_rollback",
+            payload={"restored_status": from_status, "error": error[:1000]},
+        )
+
+    async def _dispatch_pending(self) -> list[dict[str, Any]]:
+        queue_totals = await self._fetch_queue_totals()
+        if queue_totals is None:
+            # Fail closed when Dagu queues API is unreachable
+            return []
+
+        bcfg = self._cfg.board
+        counts_rows = await self._db.count_board_cards_by_status_lane()
+        active_cards = await self._db.list_active_board_cards()
+
+        def _status_lane_count(status: str, lane: BoardLane) -> int:
+            total = 0
+            for row in counts_rows:
+                if row.get("status") == status and row.get("lane") == lane:
+                    total += int(row.get("cnt", 0))
+            return total
+
+        wip_local_planning = _status_lane_count("planning", "LOCAL")
+        wip_local_building = _status_lane_count("building", "LOCAL")
+        wip_cloud_planning = _status_lane_count("planning", "CLOUD")
+        wip_cloud_building = _status_lane_count("building", "CLOUD")
+
+        active_local_exec = sum(
+            1
+            for c in active_cards
+            if c.get("lane") == "LOCAL" and str(c.get("active_dagu_dag") or "") in _LOCAL_EXEC_DAGS
+        )
+        active_cloud_verifying = sum(
+            1 for c in active_cards if c.get("lane") == "CLOUD" and c.get("status") == "verifying"
+        )
+        active_shipping = sum(1 for c in active_cards if c.get("status") == "shipping")
+
+        dispatched: list[dict[str, Any]] = []
+
+        # 1. ship-serial (serial deterministic merge/apply across both lanes)
+        if queue_totals.get("ship-serial", 0) == 0 and active_shipping == 0:
+            item = await self._claim_and_enqueue(
+                stage="ship",
+                from_status="approved_to_ship",
+                to_status="shipping",
+                expected_lane=None,
+                dag_name="ship-serial",
+            )
+            if item is not None:
+                dispatched.append(item)
+                queue_totals["ship-serial"] = queue_totals.get("ship-serial", 0) + 1
+
+        # 2. LOCAL lane (single-GPU JIT via exec-local; strict priority verify > build > plan)
+        if queue_totals.get("exec-local", 0) == 0 and active_local_exec == 0:
+            local_item: dict[str, Any] | None = None
+            local_item = await self._claim_and_enqueue(
+                stage="verify",
+                from_status="verifying",
+                to_status="verifying",
+                expected_lane=cast(BoardLane, "LOCAL"),
+                dag_name="verify-local",
+            )
+            if local_item is None and wip_local_building < bcfg.wip_local_building:
+                local_item = await self._claim_and_enqueue(
+                    stage="build",
+                    from_status="planned",
+                    to_status="building",
+                    expected_lane=cast(BoardLane, "LOCAL"),
+                    dag_name="build-local",
+                    require_plan_approved=True,
+                )
+            if local_item is None and wip_local_planning < bcfg.wip_local_planning:
+                local_item = await self._claim_and_enqueue(
+                    stage="plan",
+                    from_status="backlog",
+                    to_status="planning",
+                    expected_lane=cast(BoardLane, "LOCAL"),
+                    dag_name="plan-local",
+                )
+            if local_item is not None:
+                dispatched.append(local_item)
+                queue_totals["exec-local"] = queue_totals.get("exec-local", 0) + 1
+
+        # 3. CLOUD lane (parallel queues with independent WIP caps: verify > build > plan)
+        while (
+            queue_totals.get("verify-cloud", 0) < bcfg.wip_cloud_verifying
+            and active_cloud_verifying < bcfg.wip_cloud_verifying
+        ):
+            item = await self._claim_and_enqueue(
+                stage="verify",
+                from_status="verifying",
+                to_status="verifying",
+                expected_lane=cast(BoardLane, "CLOUD"),
+                dag_name="verify-cloud",
+            )
+            if item is None:
+                break
+            dispatched.append(item)
+            queue_totals["verify-cloud"] = queue_totals.get("verify-cloud", 0) + 1
+            active_cloud_verifying += 1
+
+        while (
+            queue_totals.get("build-cloud", 0) < bcfg.wip_cloud_building
+            and wip_cloud_building < bcfg.wip_cloud_building
+        ):
+            item = await self._claim_and_enqueue(
+                stage="build",
+                from_status="planned",
+                to_status="building",
+                expected_lane=cast(BoardLane, "CLOUD"),
+                dag_name="build-cloud",
+                require_plan_approved=True,
+            )
+            if item is None:
+                break
+            dispatched.append(item)
+            queue_totals["build-cloud"] = queue_totals.get("build-cloud", 0) + 1
+            wip_cloud_building += 1
+
+        while (
+            queue_totals.get("plan-cloud", 0) < bcfg.wip_cloud_planning
+            and wip_cloud_planning < bcfg.wip_cloud_planning
+        ):
+            item = await self._claim_and_enqueue(
+                stage="plan",
+                from_status="backlog",
+                to_status="planning",
+                expected_lane=cast(BoardLane, "CLOUD"),
+                dag_name="plan-cloud",
+            )
+            if item is None:
+                break
+            dispatched.append(item)
+            queue_totals["plan-cloud"] = queue_totals.get("plan-cloud", 0) + 1
+            wip_cloud_planning += 1
+
+        return dispatched
