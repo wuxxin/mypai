@@ -349,3 +349,395 @@ tbody tr.selected-row { background: var(--accent-bg); }
   color: var(--text);
 }
 .proc-cmd { color: var(--muted); }
+
+/* A2UI / UiSurface components */
+.a2ui-surface {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--card);
+}
+.a2ui-surface.readonly {
+  background: var(--bg-subtle);
+}
+.a2ui-surface-title {
+  font-weight: 700;
+  font-size: 0.92rem;
+}
+.a2ui-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-subtle);
+}
+.a2ui-card-title {
+  font-weight: 600;
+  font-size: 0.9rem;
+}
+.a2ui-card-subtitle {
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+.a2ui-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.a2ui-section-title {
+  font-weight: 600;
+  font-size: 0.82rem;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+.a2ui-text {
+  font-size: 0.86rem;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.a2ui-text.tone-muted { color: var(--muted); }
+.a2ui-text.tone-accent { color: var(--accent); }
+.a2ui-text.tone-ok { color: var(--ok); }
+.a2ui-text.tone-warn { color: var(--warn); }
+.a2ui-text.tone-bad { color: var(--bad); }
+.a2ui-mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.8rem;
+  background: var(--input-bg);
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+}
+.a2ui-kv {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.82rem;
+}
+.a2ui-kv th,
+.a2ui-kv td {
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+}
+.a2ui-kv th {
+  width: 34%;
+  color: var(--muted);
+  text-transform: none;
+  letter-spacing: 0;
+  font-weight: 600;
+  white-space: normal;
+}
+.a2ui-kv tr:last-child th,
+.a2ui-kv tr:last-child td {
+  border-bottom: none;
+}
+.a2ui-list {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 0.84rem;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.a2ui-choice-group {
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 8px 10px;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.a2ui-choice-group legend {
+  padding: 0 4px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--muted);
+}
+.a2ui-choice-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.84rem;
+  cursor: pointer;
+}
+.a2ui-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.a2ui-field-label {
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--muted);
+}
+.a2ui-input {
+  width: 100%;
+  padding: 6px 9px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--input-bg);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 0.84rem;
+}
+.a2ui-input.multiline {
+  resize: vertical;
+  min-height: 68px;
+}
+.a2ui-toggle {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--bg-subtle);
+  cursor: pointer;
+}
+.a2ui-toggle-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.84rem;
+  font-weight: 500;
+}
+.a2ui-toggle-desc {
+  font-size: 0.78rem;
+  color: var(--muted);
+  padding-left: 22px;
+}
+.a2ui-action-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 2px;
+}
+.a2ui-divider {
+  border: none;
+  border-top: 1px solid var(--border);
+  margin: 2px 0;
+}
+.a2ui-fallback {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.78rem;
+  color: var(--muted);
+  background: var(--bg-subtle);
+  border: 1px dashed var(--border);
+  border-radius: 6px;
+  padding: 5px 8px;
+}
+.a2ui-error {
+  font-size: 0.8rem;
+  color: var(--bad);
+  background: var(--bad-bg);
+  border: 1px solid var(--bad);
+  border-radius: 6px;
+  padding: 6px 9px;
+}
+
+/* Unified Informs Feed */
+.informs-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.inform-card {
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.inform-card.unread {
+  border-inline-start: 4px solid var(--accent);
+  background: light-dark(#f0f6ff, #161d2b);
+}
+.inform-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.78rem;
+}
+.inform-title {
+  font-weight: 600;
+  font-size: 0.94rem;
+}
+.inform-body {
+  font-size: 0.86rem;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.inform-fields {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+.inform-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 10px;
+}
+.inform-thumb {
+  max-width: 240px;
+  max-height: 160px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  object-fit: cover;
+  display: block;
+}
+.inform-media-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-width: 320px;
+}
+.inform-media {
+  max-width: 100%;
+  border-radius: 6px;
+}
+.inform-att-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.inform-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+/* Multi-surface Principal Chat Tab */
+.chat-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 14px 16px;
+  min-height: 460px;
+  max-height: 78vh;
+}
+.chat-messages {
+  flex: 1;
+  min-height: 220px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 4px 2px;
+}
+.chat-msg {
+  max-width: min(760px, 92%);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 12px;
+  background: var(--bg-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.chat-msg.role-principal {
+  align-self: flex-end;
+  background: var(--accent-bg);
+  border-color: var(--accent);
+}
+.chat-msg.role-assistant {
+  align-self: flex-start;
+  background: var(--bg-subtle);
+}
+.chat-msg.streaming {
+  border-style: dashed;
+  border-color: var(--accent);
+}
+.chat-msg-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.76rem;
+  color: var(--muted);
+}
+.chat-msg-body {
+  font-size: 0.88rem;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.chat-reply-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--accent);
+  border-radius: 8px;
+  background: var(--accent-bg);
+  font-size: 0.82rem;
+}
+.chat-reply-banner[hidden] { display: none; }
+.chat-pending-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.chat-pending-attachments:empty { display: none; }
+.chat-composer {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-top: 1px solid var(--border);
+  padding-top: 10px;
+}
+.chat-composer-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px;
+}
+.chat-composer-row textarea {
+  flex: 1;
+  min-width: 220px;
+  min-height: 44px;
+  max-height: 160px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--input-bg);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 0.88rem;
+  resize: vertical;
+}
+.chat-stream-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 0.76rem;
+  background: var(--pill-bg);
+  border: 1px solid var(--border);
+  color: var(--muted);
+}
+.chat-stream-status[hidden] { display: none; }
+
+@media (max-width: 640px) {
+  body { padding: 12px 10px 32px; }
+  .req-grid { grid-template-columns: 1fr; }
+  .chat-shell { max-height: none; }
+  .chat-msg { max-width: 100%; }
+}
