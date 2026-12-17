@@ -168,10 +168,11 @@ def extract_agy_stream_json_text(raw_output: str) -> str:
             continue
         if obj.get("event") == "result":
             res = obj.get("result")
-            if isinstance(res, dict) and isinstance(res.get("response"), str):
-                text = res["response"].strip()
-                if text:
-                    last_text = text
+            if isinstance(res, dict):
+                if isinstance(res.get("response"), str) and res["response"].strip():
+                    last_text = res["response"].strip()
+                elif res.get("structured_output") is not None:
+                    last_text = json.dumps(res["structured_output"], ensure_ascii=False)
         elif obj.get("type") == "result" and isinstance(obj.get("result"), str):
             text = obj["result"].strip()
             if text:

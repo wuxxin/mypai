@@ -554,6 +554,9 @@ def _run_cloud(
         cmd = [
             *_resolve_delegate_cmd("agy-call", "mypai.cli.agy_call"),
             "--workflow",
+            "--dangerously-skip-permissions",
+            "--mode",
+            "plan",
             "--source",
             source,
             "--parent-call-id",

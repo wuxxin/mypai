@@ -229,6 +229,7 @@ def _run_llm_json(
     source: str,
     timeout: float,
     env: Mapping[str, str],
+    cwd: Path | None = None,
 ) -> dict[str, Any]:
     llm_bin = _resolve_bin("llm-call", env, env_override="MYPAI_LLM_CALL_BIN")
     cmd: list[str] = [llm_bin]
@@ -257,6 +258,7 @@ def _run_llm_json(
         input=user_prompt,
         capture_output=True,
         text=True,
+        cwd=str(cwd) if cwd is not None and cwd.is_dir() else None,
         env=dict(env),
         timeout=timeout + 30.0,
     )
@@ -563,16 +565,19 @@ def cmd_plan(args: argparse.Namespace, *, env: Mapping[str, str]) -> dict[str, A
         f"- Set risk_level to 'high' if changes affect security, auth, data migrations, system services, or external side effects."
     )
 
+    repo_path_str = str(card.get("repo_path") or "").strip()
+    plan_cwd = Path(repo_path_str).expanduser() if repo_path_str else None
     source = f"workflow:plan-{'local' if lane == 'LOCAL' else 'cloud'}"
     parsed = _run_llm_json(
         lane=lane,
         runner=runner,
         schema=PLAN_JSON_SCHEMA,
-        system_prompt="You are a Principal Work Board planner. Return only strict JSON matching the schema.",
+        system_prompt="You are a Principal Work Board planner. Return only strict JSON matching the schema. Do not modify files or run shell commands.",
         user_prompt=prompt,
         source=source,
         timeout=240.0,
         env=env,
+        cwd=plan_cwd,
     )
 
     goal = str(parsed.get("goal") or "").strip()
@@ -1082,12 +1087,14 @@ def cmd_verify_audit(args: argparse.Namespace, *, env: Mapping[str, str]) -> dic
         schema=GOAL_AUDIT_JSON_SCHEMA,
         system_prompt=(
             "You are a strict, independent Evidence Pack verifier. "
-            "Return only JSON matching the schema with truthful PASS/FAIL/UNVERIFIED verdicts."
+            "Return only JSON matching the schema with truthful PASS/FAIL/UNVERIFIED verdicts. "
+            "Do not modify files or run shell commands."
         ),
         user_prompt=prompt,
         source=source,
         timeout=240.0,
         env=env,
+        cwd=work_root / "worktree",
     )
     goal_payload = GoalEvidencePayload.model_validate(parsed)
     goal_payload.goal_status = _reconcile_goal_status(
