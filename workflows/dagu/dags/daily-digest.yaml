@@ -34,14 +34,27 @@ steps:
         "Synthesize a concise morning digest from USER/ and recent MEMORY/ (priorities, open threads, reminders). Keep it under 1100 characters and end by inviting the principal to reply to start the StateLog MorningReview (morgen-review: sleep recovery, energy, affirmation check)."
     output: DIGEST
 
+  - name: fetch_pending_ideas
+    description: "Surface pending batched LOCAL Work Board Ideas without failing if none exist"
+    timeout_sec: 30
+    run: |
+      set -euo pipefail
+      board-stage list-ideas --lane LOCAL --gateway-url "${consts.PRINCIPAL_GATEWAY}" || true
+    output: PENDING_IDEAS
+
   - name: seed_conversation
     depends:
       - synthesize_digest
+      - fetch_pending_ideas
     description: "Post proactive Daily Digest inform with conversation seed via workflow-inform"
     run: |
       set -euo pipefail
       SEED_JSON=$(python3 -c 'import json, os; print(json.dumps({"topic": "Daily LifeOS Digest & Morning Review", "context_ref": {"dag": "daily-digest", "run_id": os.environ.get("DAG_RUN_ID", ""), "intent": "StateLog/MorningReview"}}))')
-      printf '%s\n' "${DIGEST}" | workflow-inform \
+      BODY="${DIGEST}"
+      if [ -n "${PENDING_IDEAS:-}" ]; then
+        BODY=$(printf '%s\n\n%s' "${BODY}" "${PENDING_IDEAS}")
+      fi
+      printf '%s\n' "${BODY}" | workflow-inform \
         --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
         --step seed_conversation \
         --tier info \

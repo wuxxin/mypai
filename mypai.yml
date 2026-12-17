@@ -397,17 +397,18 @@ profiles:
 hooks:
   run_uninstall_before_install: true
   host_uninstall:
-    - 'rm -f "$HOME/.local/bin/"{omp,agy,lifeos,omp-call,agy-call,llm-call,local-media,codex,mypai-desktop-bridge,mypai-dbus-secrets-proxy,mypai-ui-open,signal-ctl,principal-chat,principal-inform,principal-notify,principal-approval,principal-ask}'
-    - 'rm -rf "$HOME/.local/share/mypai/src"'
+    - 'rm -f "$HOME/.local/bin/"{omp,agy,lifeos,omp-call,agy-call,llm-call,local-media,codex,render-diff-html,board-stage,lifeos-signal-harvest,mypai-desktop-bridge,mypai-dbus-secrets-proxy,mypai-ui-open,signal-ctl,principal-chat,principal-inform,principal-notify,principal-approval,principal-ask}'
+    - 'rm -rf "$HOME/.local/share/mypai/src" "$HOME/.local/share/mypai/diff-renderer"'
   host_install:
     - 'mkdir -p "$HOME/.local/bin" "$HOME/.local/share/mypai/src"'
     - 'rm -rf "$HOME/.local/share/mypai/src/mypai" && cp -rf "${LAUNCHER_INSTALL_SOURCE:-.}/src/mypai" "$HOME/.local/share/mypai/src/mypai" && find "$HOME/.local/share/mypai/src/mypai" -type d -name __pycache__ -exec rm -rf {} +'
+    - 'if [ -d "${LAUNCHER_INSTALL_SOURCE:-.}/tools/diff-renderer" ]; then rm -rf "$HOME/.local/share/mypai/diff-renderer" && mkdir -p "$HOME/.local/share/mypai/diff-renderer" && for f in package.json bun.lock render.ts; do cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/tools/diff-renderer/$f" "$HOME/.local/share/mypai/diff-renderer/$f"; done && if command -v bun >/dev/null 2>&1; then (cd "$HOME/.local/share/mypai/diff-renderer" && bun install --frozen-lockfile); fi; fi'
     - 'cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/codex-shim" "$HOME/.local/bin/codex" && chmod +x "$HOME/.local/bin/codex"'
     - 'mkdir -p "$HOME/.codex" && [ -e "$HOME/.codex/auth.json" ] || { printf "%s\n" "{\"auth_mode\":\"chatgpt\",\"tokens\":{\"access_token\":\"local-router\"}}" > "$HOME/.codex/auth.json" && chmod 0600 "$HOME/.codex/auth.json"; }'
-    - 'for s in omp agy lifeos omp-call agy-call llm-call local-media mypai-desktop-bridge mypai-dbus-secrets-proxy mypai-ui-open signal-ctl principal-chat principal-inform principal-approval principal-ask; do cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/$s" "$HOME/.local/bin/$s" && chmod +x "$HOME/.local/bin/$s"; done'
+    - 'for s in omp agy lifeos omp-call agy-call llm-call local-media render-diff-html board-stage lifeos-signal-harvest mypai-desktop-bridge mypai-dbus-secrets-proxy mypai-ui-open signal-ctl principal-chat principal-inform principal-approval principal-ask; do cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/$s" "$HOME/.local/bin/$s" && chmod +x "$HOME/.local/bin/$s"; done'
   uninstall:
-    - 'rm -f "$HOME/.local/bin/"{membank-ctl,claude,codex,omp,agy,lifeos,omp-call,agy-call,llm-call,local-media,lifeos-state-prune,local-tools-mcp,peers-mcp,mypai-principal-gateway,mypai-desktop-bridge,mypai-dbus-secrets-proxy,mypai-ui-open,principal-mcp,principal-chat,principal-inform,principal-notify,principal-approval,principal-ask,workflow-mcp,workflow-approval,workflow-inform,workflow-notify}'
-    - 'rm -rf "$HOME/.local/share/mypai/src" "$OMP_PYTHON_VENV"'
+    - 'rm -f "$HOME/.local/bin/"{membank-ctl,claude,codex,omp,agy,lifeos,omp-call,agy-call,llm-call,local-media,render-diff-html,board-stage,lifeos-signal-harvest,lifeos-state-prune,local-tools-mcp,peers-mcp,mypai-principal-gateway,mypai-desktop-bridge,mypai-dbus-secrets-proxy,mypai-ui-open,principal-mcp,principal-chat,principal-inform,principal-notify,principal-approval,principal-ask,workflow-mcp,workflow-approval,workflow-inform,workflow-notify}'
+    - 'rm -rf "$HOME/.local/share/mypai/src" "$HOME/.local/share/mypai/diff-renderer" "$OMP_PYTHON_VENV"'
   install:
     - 'mkdir -p "$HOME/.local/bin" "$HOME/.local/share/mypai/src" "$HOME/.omp/agent" "$HOME/.gemini/config" "$HOME/.gemini/antigravity" "$HOME/.config/dagu/dags" "$HOME/.config/mypai"'
     - 'rm -rf "$HOME/.local/share/mypai/src/mypai" && cp -rf "${LAUNCHER_INSTALL_SOURCE:-.}/src/mypai" "$HOME/.local/share/mypai/src/mypai" && find "$HOME/.local/share/mypai/src/mypai" -type d -name __pycache__ -exec rm -rf {} +'
@@ -431,7 +432,8 @@ hooks:
     - 'cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/claude-shim" "$HOME/.local/bin/claude" && chmod +x "$HOME/.local/bin/claude"'
     - 'cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/codex-shim" "$HOME/.local/bin/codex" && chmod +x "$HOME/.local/bin/codex"'
     - 'mkdir -p "$HOME/.codex" && printf "%s\n" "{\"auth_mode\":\"chatgpt\",\"tokens\":{\"access_token\":\"local-router\"}}" > "$HOME/.codex/auth.json" && chmod 0600 "$HOME/.codex/auth.json"'
-    - 'for s in omp agy lifeos omp-call agy-call llm-call local-media lifeos-state-prune local-tools-mcp peers-mcp mypai-principal-gateway mypai-desktop-bridge mypai-dbus-secrets-proxy mypai-ui-open principal-mcp principal-chat principal-inform principal-approval principal-ask workflow-mcp workflow-approval workflow-inform; do cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/$s" "$HOME/.local/bin/$s" && chmod +x "$HOME/.local/bin/$s"; done'
+    - 'for s in omp agy lifeos omp-call agy-call llm-call local-media render-diff-html board-stage lifeos-signal-harvest lifeos-state-prune local-tools-mcp peers-mcp mypai-principal-gateway mypai-desktop-bridge mypai-dbus-secrets-proxy mypai-ui-open principal-mcp principal-chat principal-inform principal-approval principal-ask workflow-mcp workflow-approval workflow-inform; do cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/$s" "$HOME/.local/bin/$s" && chmod +x "$HOME/.local/bin/$s"; done'
+    - 'if [ -d "${LAUNCHER_INSTALL_SOURCE:-.}/tools/diff-renderer" ]; then rm -rf "$HOME/.local/share/mypai/diff-renderer" && mkdir -p "$HOME/.local/share/mypai/diff-renderer" && for f in package.json bun.lock render.ts; do cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/tools/diff-renderer/$f" "$HOME/.local/share/mypai/diff-renderer/$f"; done && if command -v bun >/dev/null 2>&1; then (cd "$HOME/.local/share/mypai/diff-renderer" && bun install --frozen-lockfile); fi; fi'
     - 'if [ -f "${LAUNCHER_INSTALL_SOURCE:-.}/config/gateway.yml" ]; then cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/config/gateway.yml" "$HOME/.config/mypai/gateway.yml"; fi'
     - 'if [ -f "${LAUNCHER_INSTALL_SOURCE:-.}/workflows/dagu/config.yaml" ]; then cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/workflows/dagu/config.yaml" "$HOME/.config/dagu/config.yaml"; fi'
     - 'if [ -f "${LAUNCHER_INSTALL_SOURCE:-.}/workflows/dagu/base.yaml" ]; then cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/workflows/dagu/base.yaml" "$HOME/.config/dagu/base.yaml"; fi'

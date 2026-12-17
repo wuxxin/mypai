@@ -1,0 +1,88 @@
+description: "Principal Work Board Stage — LOCAL Plan Generation (queue: exec-local)"
+queue: exec-local
+worker_selector:
+  lane: local
+  lifeos: "true"
+  tier: exec
+params:
+  - CARD_ID: ""
+  - LANE: "LOCAL"
+  - RUNNER: "lifeos-local"
+
+preconditions:
+  - condition: 'test -n "${CARD_ID}"'
+
+env:
+  - LIFEOS_DIR: "${HOME}/.claude/LIFEOS"
+  - LIFEOS_CWD: "${HOME}/agent-private/lifeos"
+  - LIFEOS_CONFIG_DIR: "${HOME}/agent-private/lifeos"
+  - LIFEOS_NOTIFICATION_CHANNEL: headless
+
+handler_on:
+  failure:
+    run: |
+      set -euo pipefail
+      board-stage complete \
+        --card-id "${CARD_ID}" \
+        --stage plan \
+        --lane LOCAL \
+        --run-id "${DAG_RUN_ID}" \
+        --outcome fail \
+        --error "Work Board plan-local failed in run ${DAG_RUN_ID}" \
+        --gateway-url "${consts.PRINCIPAL_GATEWAY}" || true
+      workflow-inform \
+        --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
+        --step failure \
+        --tier alert \
+        --title "⚠️ Work Board Stage Failed: ${DAG_NAME:-plan-local}" \
+        --body "Card \`${CARD_ID}\` failed in \`plan-local\` (run \`${DAG_RUN_ID:-unknown}\`)."
+
+steps:
+  - name: guard_ready
+    description: "Fail-closed Postgres proof-of-dispatch authorization for LOCAL plan"
+    timeout_sec: 30
+    retry_policy:
+      limit: 0
+      interval_sec: 1
+    run: |
+      set -euo pipefail
+      board-stage authorize \
+        --card-id "${CARD_ID}" \
+        --stage plan \
+        --lane LOCAL \
+        --run-id "${DAG_RUN_ID}" \
+        --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
+        --write-run-card \
+        --print-work-root
+    output: WORK_ROOT
+
+  - name: generate_plan
+    depends:
+      - guard_ready
+    description: "Generate structured plan JSON under work_root/plans/PL-*.json"
+    timeout_sec: 300
+    run: |
+      set -euo pipefail
+      board-stage plan \
+        --card-id "${CARD_ID}" \
+        --lane LOCAL \
+        --runner "${RUNNER:-lifeos-local}" \
+        --work-root "${WORK_ROOT}" \
+        --card-json "${WORK_ROOT}/.runs/${DAG_RUN_ID}/card.json" \
+        --output-payload "${WORK_ROOT}/.runs/${DAG_RUN_ID}/payload.json"
+
+  - name: report_complete
+    depends:
+      - generate_plan
+    description: "Report plan completion payload to Gateway"
+    timeout_sec: 60
+    run: |
+      set -euo pipefail
+      board-stage complete \
+        --card-id "${CARD_ID}" \
+        --stage plan \
+        --lane LOCAL \
+        --run-id "${DAG_RUN_ID}" \
+        --outcome ok \
+        --payload-file "${WORK_ROOT}/.runs/${DAG_RUN_ID}/payload.json" \
+        --gateway-url "${consts.PRINCIPAL_GATEWAY}"

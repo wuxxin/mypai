@@ -33,9 +33,18 @@ steps:
       set -euo pipefail
       bun run "${LIFEOS_DIR:-$HOME/.claude/LIFEOS}/TOOLS/SessionHarvester.ts" --recent 20
 
-  - name: synthesize_learning_patterns
+  - name: harvest_gateway_signals
     depends:
       - harvest_sessions
+    description: "Harvest non-ephemeral 24h Gateway signals into MEMORY/HARVEST and propose up to 3 LOCAL Ideas"
+    timeout_sec: 300
+    run: |
+      set -euo pipefail
+      lifeos-signal-harvest --gateway-url "${consts.PRINCIPAL_GATEWAY}"
+
+  - name: synthesize_learning_patterns
+    depends:
+      - harvest_gateway_signals
     description: "Synthesize weekly learning patterns"
     timeout_sec: 300
     run: |

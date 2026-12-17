@@ -1,0 +1,78 @@
+description: "Principal Work Board Stage — CLOUD Plan Generation (queue: plan-cloud)"
+queue: plan-cloud
+params:
+  - CARD_ID: ""
+  - LANE: "CLOUD"
+  - RUNNER: "agy"
+
+preconditions:
+  - condition: 'test -n "${CARD_ID}"'
+
+handler_on:
+  failure:
+    run: |
+      set -euo pipefail
+      board-stage complete \
+        --card-id "${CARD_ID}" \
+        --stage plan \
+        --lane CLOUD \
+        --run-id "${DAG_RUN_ID}" \
+        --outcome fail \
+        --error "Work Board plan-cloud failed in run ${DAG_RUN_ID}" \
+        --gateway-url "${consts.PRINCIPAL_GATEWAY}" || true
+      workflow-inform \
+        --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
+        --step failure \
+        --tier alert \
+        --title "⚠️ Work Board Stage Failed: ${DAG_NAME:-plan-cloud}" \
+        --body "Card \`${CARD_ID}\` failed in \`plan-cloud\` (run \`${DAG_RUN_ID:-unknown}\`)."
+
+steps:
+  - name: guard_ready
+    description: "Fail-closed Postgres proof-of-dispatch authorization for CLOUD plan"
+    timeout_sec: 30
+    retry_policy:
+      limit: 0
+      interval_sec: 1
+    run: |
+      set -euo pipefail
+      board-stage authorize \
+        --card-id "${CARD_ID}" \
+        --stage plan \
+        --lane CLOUD \
+        --run-id "${DAG_RUN_ID}" \
+        --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
+        --write-run-card \
+        --print-work-root
+    output: WORK_ROOT
+
+  - name: generate_plan
+    depends:
+      - guard_ready
+    description: "Generate structured plan JSON under work_root/plans/PL-*.json"
+    timeout_sec: 300
+    run: |
+      set -euo pipefail
+      board-stage plan \
+        --card-id "${CARD_ID}" \
+        --lane CLOUD \
+        --runner "${RUNNER:-agy}" \
+        --work-root "${WORK_ROOT}" \
+        --card-json "${WORK_ROOT}/.runs/${DAG_RUN_ID}/card.json" \
+        --output-payload "${WORK_ROOT}/.runs/${DAG_RUN_ID}/payload.json"
+
+  - name: report_complete
+    depends:
+      - generate_plan
+    description: "Report plan completion payload to Gateway"
+    timeout_sec: 60
+    run: |
+      set -euo pipefail
+      board-stage complete \
+        --card-id "${CARD_ID}" \
+        --stage plan \
+        --lane CLOUD \
+        --run-id "${DAG_RUN_ID}" \
+        --outcome ok \
+        --payload-file "${WORK_ROOT}/.runs/${DAG_RUN_ID}/payload.json" \
+        --gateway-url "${consts.PRINCIPAL_GATEWAY}"
