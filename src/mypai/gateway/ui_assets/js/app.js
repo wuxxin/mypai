@@ -280,7 +280,7 @@ async function loadOverview(includeHost) {
     state = next;
     renderAll();
   } catch (err) {
-    document.getElementById("updated-at").textContent = "Error: " + err.message;
+    showToast("Overview refresh failed: " + err.message, "bad");
   } finally {
     inFlight = false;
   }
@@ -344,7 +344,6 @@ function renderAll() {
   if (!state) return;
   const focusSpot = captureFocus();
   document.getElementById("status-ribbon").textContent = state.status_ribbon || "";
-  document.getElementById("updated-at").textContent = "Updated " + fmtTime(state.generated_at);
   if (state.last_event_ts) {
     const nextTs = new Date(state.last_event_ts).getTime();
     const curTs = lastActivityIso ? new Date(lastActivityIso).getTime() : NaN;
@@ -360,8 +359,7 @@ function renderAll() {
   pillRow.replaceChildren();
   const d = state.daemons || {};
   const pillSpecs = [
-    { key: "gateway", label: "Gateway :22085", href: null },
-    { key: "dagu", label: "Workflows (Dagu) ↗", href: (d.dagu && d.dagu.proxy_url) || DAGU_PROXY_PATH },
+    { key: "dagu", label: "Dagu ↗", href: (d.dagu && d.dagu.proxy_url) || DAGU_PROXY_PATH },
     { key: "local_router", label: "Inference :21080 ↗", href: d.local_router && d.local_router.url },
     { key: "pulse", label: "Pulse :31337 ↗", href: d.pulse && d.pulse.url },
     { key: "syncthing", label: "Syncthing :8384 ↗", href: d.syncthing && d.syncthing.url },

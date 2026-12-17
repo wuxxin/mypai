@@ -22,6 +22,7 @@
         <span id="sse-label">Connecting…</span>
       </span>
       <span id="status-ribbon" class="ribbon-inline">Loading…</span>
+      <div id="daemon-pills" class="pill-group"></div>
     </div>
     <div class="controls">
       <button type="button" id="presence-btn" class="pill pill-btn" title="Click to toggle manual DND">
@@ -41,26 +42,21 @@
     </div>
   </header>
 
-  <div class="pill-row">
-    <div id="daemon-pills" class="pill-group"></div>
-    <span id="updated-at" class="muted"></span>
-  </div>
-
   <div class="tablist" role="tablist" aria-label="Control Plane Sections">
     <button type="button" role="tab" id="tab-news" aria-selected="true" data-panel="panel-news">
       News <span id="badge-news" class="tab-badge">0</span>
     </button>
     <button type="button" role="tab" id="tab-board" aria-selected="false" tabindex="-1" data-panel="panel-board">
-      Work Board <span id="badge-board" class="tab-badge">0</span>
+      Work Items <span id="badge-board" class="tab-badge">0</span>
     </button>
     <button type="button" role="tab" id="tab-approvals" aria-selected="false" tabindex="-1" data-panel="panel-approvals">
       Approvals &amp; Questions <span id="badge-approvals" class="tab-badge">0</span>
     </button>
-    <button type="button" role="tab" id="tab-sessions" aria-selected="false" tabindex="-1" data-panel="panel-sessions">
-      Sessions <span id="badge-sessions" class="tab-badge">0</span>
-    </button>
     <button type="button" role="tab" id="tab-chat" aria-selected="false" tabindex="-1" data-panel="panel-chat">
       Chat <span id="badge-chat" class="tab-badge"></span>
+    </button>
+    <button type="button" role="tab" id="tab-sessions" aria-selected="false" tabindex="-1" data-panel="panel-sessions">
+      Sessions <span id="badge-sessions" class="tab-badge">0</span>
     </button>
     <button type="button" role="tab" id="tab-processes" aria-selected="false" tabindex="-1" data-panel="panel-processes">
       Processes <span id="badge-processes" class="tab-badge">0</span>
@@ -121,7 +117,7 @@
       <div class="card board-toolbar">
         <div class="card-header">
           <div class="brand">
-            <h2>Work Board</h2>
+            <h2>Work Items</h2>
             <div id="board-wip-bar" class="board-wip-bar"></div>
           </div>
           <div class="filter-bar">
@@ -135,7 +131,7 @@
         </div>
       </div>
 
-      <div id="board-columns" class="board-columns" aria-label="Work Board Columns">
+      <div id="board-columns" class="board-columns" aria-label="Work Items Columns">
         <section class="board-col" data-col="ideas">
           <header class="board-col-header">
             <h3>Ideas</h3>
@@ -399,7 +395,7 @@
   <dialog id="board-new-modal" class="board-dialog" aria-labelledby="board-new-modal-title">
     <form id="board-new-form" class="board-modal-form">
       <div class="card-header">
-        <h2 id="board-new-modal-title">New Work Board Card</h2>
+        <h2 id="board-new-modal-title">New Work Item</h2>
         <button type="button" id="board-new-cancel-top" class="btn" aria-label="Close modal">✕</button>
       </div>
       <label class="board-field">
