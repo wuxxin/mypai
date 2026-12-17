@@ -16,7 +16,7 @@ from mypai.gateway.backends import ChatTurnInput
 from mypai.gateway.channels.base import InboundAttachment, InboundEvent, OutboundResult
 from mypai.gateway.channels.signal import SignalChannel
 from mypai.gateway.channels.syncthing import SyncthingInboxWatcher, is_ignored_syncthing_path
-from mypai.gateway.chat import LifeOSChatController
+from mypai.gateway.chat import PrincipalChatController
 from mypai.gateway.config import GatewayConfig, NamedSessionConfig
 from mypai.gateway.form_bridge import (
     build_form_data,
@@ -839,7 +839,7 @@ async def test_chat_form_dialog_rpc_bridge_signal_desktop_parked_and_cancel() ->
     cfg = GatewayConfig(bearer_token="tok")
     spec = NamedSessionConfig(name="principal-chat", kind="chat")
     ch = _FakeChannel()
-    ctrl = LifeOSChatController(cfg, None, ch, session_config=spec)
+    ctrl = PrincipalChatController(cfg, None, ch, session_config=spec)
 
     sent_rpc: list[dict[str, Any]] = []
 

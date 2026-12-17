@@ -147,6 +147,21 @@ def extract_assistant_text(content: Any) -> str:
     return ""
 
 
+def extract_text_delta(frame: dict[str, Any]) -> str | None:
+    """Extract a streamed assistant text delta from an omp RPC ``message_update`` frame."""
+    if frame.get("type") != "message_update":
+        return None
+    ev = frame.get("assistantMessageEvent")
+    if isinstance(ev, dict):
+        if ev.get("type") == "text_delta" and isinstance(ev.get("delta"), str):
+            return ev["delta"]
+        return None
+    raw_delta = frame.get("delta")
+    if isinstance(raw_delta, str):
+        return raw_delta
+    return None
+
+
 class OmpRpcTransport:
     """Low-level NDJSON subprocess transport with 16 MiB frames, async stderr drain, and EOF cleanup.
 
@@ -477,6 +492,7 @@ class OmpRpcProcess:
         self.turn_count: int = 0
 
         self.session_id: str | None = None
+        self.session_file: str | None = None
         self.session_title: str | None = None
         self.started_at: datetime | None = None
         self.last_activity_at: datetime | None = None
@@ -592,7 +608,6 @@ class OmpRpcProcess:
             "last_activity_at": iso_utc(self.last_activity_at),
             "uptime_s": uptime_s,
             "idle_remaining_s": idle_remaining_s,
-            "phase": "phase5-rpc",
         }
 
     def begin_turn_telemetry(self, *, req_id: str | None = None) -> None:
@@ -693,6 +708,13 @@ class OmpRpcProcess:
         return items
 
     def _handle_frame(self, frame: dict[str, Any]) -> None:
+        raw_sfile = frame.get("sessionFile")
+        if not isinstance(raw_sfile, str) or not raw_sfile.strip():
+            data = frame.get("data")
+            if isinstance(data, dict):
+                raw_sfile = data.get("sessionFile")
+        if isinstance(raw_sfile, str) and raw_sfile.strip():
+            self.session_file = raw_sfile.strip()
         if frame.get("type") == "extension_ui_request" and frame.get("method") == "setTitle":
             raw_title = str(frame.get("title") or "").strip()
             if raw_title:
@@ -722,6 +744,7 @@ class OmpRpcProcess:
             await self._transport.terminate(term_timeout=3.0)
         finally:
             self.session_id = None
+            self.session_file = None
             self.session_title = None
             self.started_at = None
             self.last_activity_at = None
@@ -763,6 +786,7 @@ class OmpRpcProcess:
         try:
             proc = await self._transport.start(cmd, cwd=cwd, env=env, headless_notifications=True)
             self.session_id = sid
+            self.session_file = None
             self.session_title = None
             self.started_at = datetime.now(timezone.utc)
             self.last_activity_at = self.started_at
@@ -842,6 +866,7 @@ class OmpRpcProcess:
             await self._transport.shutdown_eof(eof_timeout=15.0, term_timeout=5.0)
         finally:
             self.session_id = None
+            self.session_file = None
             self.session_title = None
             self.started_at = None
             self.last_activity_at = None

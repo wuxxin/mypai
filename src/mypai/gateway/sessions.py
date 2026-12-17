@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from mypai.gateway.backends import ChatController
 from mypai.gateway.channels.base import ChannelAdapter
-from mypai.gateway.chat import LifeOSChatController
+from mypai.gateway.chat import PrincipalChatController
 from mypai.gateway.config import GatewayConfig, NamedSessionConfig
 from mypai.gateway.db import GatewayDatabase
 from mypai.gateway.form_bridge import build_ui_cancel_response
@@ -17,6 +17,12 @@ from mypai.rpc.process import (
     OmpRpcProcess,
     extract_assistant_text,
 )
+
+if TYPE_CHECKING:
+    from mypai.gateway.attachments import AttachmentStore
+    from mypai.gateway.events import UiEventBus
+    from mypai.gateway.informs import InformService
+    from mypai.gateway.presence import PrincipalPresenceState
 
 log = logging.getLogger(__name__)
 
@@ -102,7 +108,6 @@ class DisabledSessionEntry:
             "last_activity_at": None,
             "uptime_s": None,
             "idle_remaining_s": None,
-            "phase": "phase5-rpc",
         }
 
     async def start(self) -> None:
@@ -363,6 +368,10 @@ class NamedSessionManager:
         specs: list[NamedSessionConfig],
         *,
         cmd_overrides: dict[str, list[str]] | None = None,
+        event_bus: UiEventBus | None = None,
+        attachments: AttachmentStore | None = None,
+        informs: InformService | None = None,
+        presence: PrincipalPresenceState | None = None,
     ) -> None:
         self._cfg = config
         self._sessions: dict[str, ManagedSession] = {}
@@ -383,12 +392,16 @@ class NamedSessionManager:
                         f"Multiple enabled kind='chat' sessions configured ({spec.name!r}); "
                         "only one primary chat session is supported."
                     )
-                ctrl = LifeOSChatController(
+                ctrl = PrincipalChatController(
                     config,
                     db,
                     channel,
                     session_config=spec,
                     lifeos_cmd_override=overrides.get(spec.name),
+                    event_bus=event_bus,
+                    attachments=attachments,
+                    informs=informs,
+                    presence=presence,
                 )
                 self._sessions[spec.name] = ctrl
                 self._primary_chat = ctrl

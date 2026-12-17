@@ -109,7 +109,7 @@ class InboundRouter:
         self._coalesce_cap_task: asyncio.Task[None] | None = None
         self._coalesce_texts: list[str] = []
         self._coalesce_attachments: list[StagedAttachment] = []
-        self._coalesce_seed: dict[str, Any] | None = None
+        self._coalesce_inform_id: str | None = None
         self._coalesce_approval_ctx: dict[str, Any] | None = None
         self._coalesce_envelope_ts: int | None = None
         self._coalesce_channel: str = "messenger"
@@ -288,17 +288,17 @@ class InboundRouter:
                 if handled:
                     return
 
-        # Check if quoting an inform (marking read and extracting optional conversation_seed)
-        seed: dict[str, Any] | None = None
+        # Check if quoting an inform (resolving inform_id so PrincipalChatController injects handoff + marks read)
+        inform_id: str | None = None
         if event.quote_target_ts is not None:
-            seed = await self._consume_inform_seed(event.quote_target_ts)
+            inform_id = await self._resolve_quoted_inform_id(event.quote_target_ts)
 
         # Priority 7: Normal chat (in-flight steer vs 2.5s/8s coalescer)
         await self._route_chat_text(
             event.channel,
             text,
             attachments=all_attachments,
-            seed=seed,
+            inform_id=inform_id,
             envelope_ts=event.envelope_ts,
         )
 
@@ -461,7 +461,7 @@ class InboundRouter:
             self._spawn_bg(
                 self._run_turn_safe(
                     ChatTurnInput(
-                        channel=event.channel,
+                        source_channel="messenger",
                         text=(
                             f"Analyze the attached image(s) dropped into ~/device/inbox ({names})."
                         ),
@@ -1098,7 +1098,7 @@ class InboundRouter:
         if all(_is_image_attachment(a) for a in items):
             await self._run_turn_safe(
                 ChatTurnInput(
-                    channel=channel_name,
+                    source_channel="messenger" if channel_name == "signal" else channel_name,
                     text="",
                     attachments=items,
                     envelope_ts=items[-1].envelope_ts,
@@ -1147,11 +1147,11 @@ class InboundRouter:
         text: str,
         *,
         attachments: list[StagedAttachment] | None = None,
-        seed: dict[str, Any] | None = None,
+        inform_id: str | None = None,
         approval_ctx: dict[str, Any] | None = None,
         envelope_ts: int | None = None,
     ) -> None:
-        # In-flight message while LifeOS is actively generating -> steer first, react 👀 on success
+        # In-flight message while chat is actively generating -> steer first, react 👀 on success
         if self._chat is not None and self._chat.is_active and self._chat.is_busy:
             steer_text = text
             steer_atts = list(attachments) if attachments else []
@@ -1171,8 +1171,8 @@ class InboundRouter:
         self._coalesce_texts.append(text)
         if attachments:
             self._coalesce_attachments.extend(attachments)
-        if seed is not None:
-            self._coalesce_seed = seed
+        if inform_id is not None:
+            self._coalesce_inform_id = inform_id
         if approval_ctx is not None:
             self._coalesce_approval_ctx = approval_ctx
         if envelope_ts is not None:
@@ -1218,14 +1218,14 @@ class InboundRouter:
 
         combined_text = "\n\n".join(self._coalesce_texts)
         in_mem_atts = list(self._coalesce_attachments)
-        seed = self._coalesce_seed
+        inform_id = self._coalesce_inform_id
         approval_ctx = self._coalesce_approval_ctx
         envelope_ts = self._coalesce_envelope_ts
         channel_name = self._coalesce_channel
 
         self._coalesce_texts.clear()
         self._coalesce_attachments.clear()
-        self._coalesce_seed = None
+        self._coalesce_inform_id = None
         self._coalesce_approval_ctx = None
         self._coalesce_envelope_ts = None
 
@@ -1236,10 +1236,10 @@ class InboundRouter:
         task = self._spawn_bg(
             self._run_turn_safe(
                 ChatTurnInput(
-                    channel=channel_name,
+                    source_channel="messenger" if channel_name == "signal" else channel_name,
                     text=combined_text,
                     attachments=merged_atts,
-                    seed=seed,
+                    inform_id=inform_id,
                     approval_context=approval_ctx,
                     envelope_ts=envelope_ts,
                 )
@@ -1248,39 +1248,14 @@ class InboundRouter:
         )
         await task
 
-    async def _consume_inform_seed(self, sent_ts: int) -> dict[str, Any] | None:
-        """Look up a quoted inform via principal_message_refs, mark read, and extract seed context."""
-        inform: dict[str, Any] | None = None
+    async def _resolve_quoted_inform_id(self, sent_ts: int) -> str | None:
+        """Look up a quoted inform via principal_message_refs and return its inform ID."""
         if self._informs is not None:
             inform = await self._informs.get_inform_by_message_ref("messenger", str(sent_ts))
             if inform is not None:
-                await self._informs.mark_read(str(inform["id"]), read_channel="messenger")
+                return str(inform["id"])
         elif self._db is not None and hasattr(self._db, "lookup_message_ref"):
             ref = await self._db.lookup_message_ref("messenger", str(sent_ts))
             if ref is not None and ref.get("target_kind") == "inform":
-                row = await self._db.pool.fetchrow(
-                    "SELECT * FROM principal_informs WHERE id = $1",
-                    str(ref["target_id"]),
-                )
-                inform = dict(row) if row is not None else None
-
-        if inform is None:
-            return None
-
-        raw_seed = inform.get("conversation_seed")
-        if isinstance(raw_seed, dict):
-            return {
-                "id": inform["id"],
-                "source": inform.get("source") or "inform",
-                "topic": str(raw_seed.get("topic") or inform.get("title") or "Inform"),
-                "message": str(inform.get("body") or ""),
-                "context_ref": raw_seed.get("context_ref") or {},
-                "system_hint": raw_seed.get("system_hint"),
-            }
-        return {
-            "id": inform["id"],
-            "source": inform.get("source") or "inform",
-            "topic": str(inform.get("title") or inform.get("source") or "Inform"),
-            "message": str(inform.get("body") or ""),
-            "context_ref": {},
-        }
+                return str(ref["target_id"])
+        return None

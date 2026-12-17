@@ -24,7 +24,7 @@ from mypai.gateway.api import create_http_app
 from mypai.gateway.attachments import AttachmentStore
 from mypai.gateway.channels.base import InboundAttachment, InboundEvent, OutboundResult
 from mypai.gateway.channels.signal import SignalChannel
-from mypai.gateway.chat import ChatTurnInput, LifeOSChatController
+from mypai.gateway.chat import ChatTurnInput, PrincipalChatController
 from mypai.gateway.config import GatewayConfig, NamedSessionConfig, SystemOpsConfig
 from mypai.gateway.formatting import (
     DESKTOP_BODY_MAX_CHARS,
@@ -311,7 +311,7 @@ async def test_chat_controller_silent_answered_inline_safety_net(tmp_path: Path)
         kind="chat",
         cwd=tmp_path,
     )
-    ctrl = LifeOSChatController(cfg, None, _FakeChannel(), session_config=spec)
+    ctrl = PrincipalChatController(cfg, None, _FakeChannel(), session_config=spec)
 
     async def _fake_dispatch(
         message: str,
@@ -325,7 +325,7 @@ async def test_chat_controller_silent_answered_inline_safety_net(tmp_path: Path)
     ctrl._rpc.ensure_awake = AsyncMock(return_value=False)  # type: ignore[method-assign]
     ctrl._dispatch_prompt_and_wait = _fake_dispatch  # type: ignore[method-assign]
 
-    reply = await ctrl.handle_turn(ChatTurnInput(channel="signal", text="say hi"))
+    reply = await ctrl.handle_turn(ChatTurnInput(source_channel="messenger", text="say hi"))
     assert reply is None
 
 
@@ -419,7 +419,7 @@ async def test_router_vision_adds_and_removes_eyes_for_signal_and_syncthing(tmp_
     )
     await router._run_turn_safe(
         ChatTurnInput(
-            channel="signal", text="what is this?", attachments=[staged], envelope_ts=4200
+            source_channel="messenger", text="what is this?", attachments=[staged], envelope_ts=4200
         )
     )
     assert ch.reactions_added == [("👀", 4200)]

@@ -1,4 +1,4 @@
-"""Pluggable backend protocols for Phase 3 (Dagu) and Phase 4 (LifeOS RPC chat)."""
+"""Pluggable backend protocols for Dagu workflows and multi-surface principal chat."""
 
 from __future__ import annotations
 
@@ -10,18 +10,18 @@ from mypai.gateway.media import StagedAttachment
 
 @dataclass(slots=True)
 class ChatTurnInput:
-    """Coalesced principal turn delivered to the Phase 4 chat controller."""
+    """Coalesced principal turn delivered to PrincipalChatController."""
 
-    channel: str
     text: str
+    source_channel: str = "messenger"
     attachments: list[StagedAttachment] = field(default_factory=list)
-    seed: dict[str, Any] | None = None
+    inform_id: str | None = None
     approval_context: dict[str, Any] | None = None
     envelope_ts: int | None = None
 
 
 class WorkflowTrigger(Protocol):
-    """Protocol for /workflow <name> and bidirectional approval gates (Phase 3 Dagu)."""
+    """Protocol for /workflow <name> and bidirectional approval gates (Dagu)."""
 
     async def list_workflows(self) -> str: ...
 
@@ -48,7 +48,7 @@ class WorkflowTrigger(Protocol):
 
 
 class ChatController(Protocol):
-    """Protocol for Phase 4 continuous LifeOS RPC chat lifecycle."""
+    """Protocol for multi-surface principal chat lifecycle."""
 
     @property
     def state(self) -> str: ...  # idle | waking | active | retaining
