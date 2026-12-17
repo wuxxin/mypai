@@ -247,7 +247,7 @@ async def test_priority_1_2_3_4_approvals_and_risk_guards(tmp_path: Path) -> Non
             )
         )
         assert ap1["status"] == "approved"
-        assert ap1["resolved_by"] == "signal:reaction"
+        assert ap1["resolved_by"] == "messenger:reaction"
         assert len(chat.turns) == 0
 
         # P2: Swipe-reply question keeps approval pending & forwards to chat with context
@@ -308,6 +308,37 @@ async def test_priority_1_2_3_4_approvals_and_risk_guards(tmp_path: Path) -> Non
         )
         assert ap3["status"] == "approved"
         assert ap3["note"] == "verified backup"
+        # P3: /approve resolves trailing 4-hex UUIDv7 handle and fails closed on collision
+        ap_u1 = approvals.add(
+            "AP-0194420a-1111-7000-8000-00000011affe", sent_ts=310, title="Task A"
+        )
+        ap_u2 = approvals.add(
+            "AP-0194420a-2222-7000-8000-00000022affe", sent_ts=311, title="Task B"
+        )
+        ch.sent.clear()
+        await router.handle_event(
+            InboundEvent(
+                channel="signal",
+                sender_id=OWNER,
+                envelope_ts=312,
+                event_kind="message",
+                text="/approve affe",
+            )
+        )
+        assert ap_u1["status"] == "pending" and ap_u2["status"] == "pending"
+        assert any("Ambiguous handle" in m and "6 trailing hex chars" in m for m in ch.sent)
+
+        await router.handle_event(
+            InboundEvent(
+                channel="signal",
+                sender_id=OWNER,
+                envelope_ts=313,
+                event_kind="message",
+                text="/approve 11affe",
+            )
+        )
+        assert ap_u1["status"] == "approved"
+        assert ap_u2["status"] == "pending"
     finally:
         await router.stop()
 
@@ -498,11 +529,11 @@ async def test_priority_6_grace_and_priority_7_coalescer_and_steer(tmp_path: Pat
         )
         assert any("`idle`" in m and "`idle` (idle)" not in m for m in ch.sent)
 
-        # Case F: principal-chat async poll vote auto-continues straight into chat
-        class _FakePolls:
+        # Case F: principal-chat async ask vote auto-continues straight into chat
+        class _FakeAsks:
             async def handle_vote(self, **_kw: Any) -> dict[str, Any]:
                 return {
-                    "id": "PL-AUTO1",
+                    "id": "AK-0194420a-1111-7000-8000-000000009c2d",
                     "source": "principal-chat",
                     "mode": "async",
                     "status": "answered",
@@ -510,7 +541,7 @@ async def test_priority_6_grace_and_priority_7_coalescer_and_steer(tmp_path: Pat
                     "selected_options": ["Alpha"],
                 }
 
-        router._polls = cast(Any, _FakePolls())
+        router._asks = cast(Any, _FakeAsks())
         turns_before = len(chat.turns)
         await router.handle_event(
             InboundEvent(
@@ -524,7 +555,7 @@ async def test_priority_6_grace_and_priority_7_coalescer_and_steer(tmp_path: Pat
         )
         await asyncio.sleep(0.08)
         assert len(chat.turns) == turns_before + 1
-        assert "PL-AUTO1" in chat.turns[-1].text
+        assert "AK-9c2d" in chat.turns[-1].text
         assert "Alpha" in chat.turns[-1].text
 
         # Case G: Poll vote arriving while chat is still busy uses follow_up (not steer)

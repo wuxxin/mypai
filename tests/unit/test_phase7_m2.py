@@ -160,7 +160,7 @@ class _MemApprovals:
         return resumed
 
 
-class _MemPolls:
+class _MemAsks:
     def __init__(self) -> None:
         self.items: dict[str, dict[str, Any]] = {
             "AK-1": {
@@ -176,23 +176,23 @@ class _MemPolls:
             }
         }
 
-    async def list_open_polls(self) -> list[dict[str, Any]]:
+    async def list_open_asks(self) -> list[dict[str, Any]]:
         return [v for v in self.items.values() if v["status"] in ("pending", "parked")]
 
-    async def list_polls(self, *, status: str | None = None) -> list[dict[str, Any]]:
+    async def list_asks(self, *, status: str | None = None) -> list[dict[str, Any]]:
         vals = list(self.items.values())
         return [v for v in vals if status is None or v["status"] == status]
 
-    async def get_poll(self, ask_id: str) -> dict[str, Any] | None:
+    async def get_ask(self, ask_id: str) -> dict[str, Any] | None:
         return self.items.get(ask_id)
 
-    async def answer_poll(
+    async def answer_ask(
         self,
         ask_id: str,
         *,
         selected_options: list[str] | None = None,
         answer: str | None = None,
-        answers: dict[str, Any] | None = None,
+        form_answers: dict[str, Any] | None = None,
         resolved_by: str = "ui",
     ) -> dict[str, Any] | None:
         row = self.items.get(ask_id)
@@ -201,11 +201,12 @@ class _MemPolls:
         row["status"] = "answered"
         row["selected_options"] = selected_options or []
         row["answer"] = answer
+        row["form_answers"] = form_answers
         row["resolved_by"] = resolved_by
         row["resolved_at"] = datetime.now(timezone.utc).isoformat()
         return dict(row)
 
-    async def close_poll(
+    async def close_ask(
         self,
         ask_id: str,
         *,
@@ -237,12 +238,63 @@ class _MemPolls:
         return resumed
 
 
+class _MemInforms:
+    def __init__(self) -> None:
+        self.work_complete_enabled = True
+        self.items: dict[str, dict[str, Any]] = {
+            "IN-1": {
+                "id": "IN-1",
+                "source": "dagu",
+                "tier": "info",
+                "title": "Daily Digest",
+                "body": "3 updates",
+                "delivery_status": "delivered",
+                "read_at": None,
+                "read_channel": None,
+            }
+        }
+
+    async def list_informs(self, **_kw: Any) -> list[dict[str, Any]]:
+        return list(self.items.values())
+
+    async def is_work_complete_enabled(self) -> bool:
+        return self.work_complete_enabled
+
+    async def set_work_complete_enabled(self, enabled: bool) -> bool:
+        self.work_complete_enabled = enabled
+        return enabled
+
+    async def mark_read(
+        self, inform_id: str, *, read_channel: str = "ui", actor: str | None = None
+    ) -> dict[str, Any] | None:
+        row = self.items.get(inform_id)
+        if row is None:
+            return None
+        row["read_at"] = datetime.now(timezone.utc).isoformat()
+        row["read_channel"] = read_channel
+        return dict(row)
+
+    async def react(
+        self, inform_id: str, *, emoji: str, channel: str = "ui"
+    ) -> dict[str, Any] | None:
+        row = self.items.get(inform_id)
+        if row is None:
+            return None
+        row["reacted_emoji"] = emoji
+        row["read_at"] = datetime.now(timezone.utc).isoformat()
+        row["read_channel"] = channel
+        return {"ok": True, "inform_id": inform_id, "emoji": emoji, "inform": dict(row)}
+
+    async def deliver_queued(self, channel: str, *, reason: str = "flush") -> dict[str, Any]:
+        return {"flushed": 0, "batched": False, "channel": channel, "reason": reason}
+
+
 def _make_m2_app(
     *,
     ui_password: str = "super-secret-ui-pw",
     dagu_password: str = "dagu-secret-pw",
     dagu_transport: httpx.AsyncBaseTransport | None = None,
-) -> tuple[TestClient, _MemDb, _MemApprovals, _MemPolls, _MemChannel, UiEventBus, Any]:
+) -> tuple[TestClient, _MemDb, _MemApprovals, _MemAsks, _MemChannel, UiEventBus, Any]:
     cfg = GatewayConfig(
         bearer_token="agent-bearer-token",
         ui_password=ui_password,
@@ -252,7 +304,8 @@ def _make_m2_app(
     ch = _MemChannel()
     db = _MemDb()
     approvals = _MemApprovals()
-    polls = _MemPolls()
+    asks = _MemAsks()
+    informs = _MemInforms()
     pres = PrincipalPresenceState(cfg.presence)
     bus = UiEventBus()
     routing = PrincipalRoutingEngine(
@@ -260,37 +313,18 @@ def _make_m2_app(
         cast(Any, db),
         cast(Any, ch),
         cast(Any, approvals),
-        cast(Any, polls),
+        cast(Any, asks),
         pres,
+        informs=cast(Any, informs),
     )
-    # Stub deferred digest queue on routing for unit testing without Postgres pool
-    deferred_items: list[dict[str, Any]] = [
-        {
-            "id": 1,
-            "source": "dagu",
-            "title": "Daily Digest",
-            "body": "3 updates",
-            "priority": "normal",
-        }
-    ]
-
-    async def _list_deferred(**_kw: Any) -> list[dict[str, Any]]:
-        return list(deferred_items)
-
-    async def _consume_deferred(**_kw: Any) -> list[dict[str, Any]]:
-        taken = list(deferred_items)
-        deferred_items.clear()
-        return taken
-
-    routing.list_deferred_notifications = _list_deferred  # type: ignore[method-assign]
-    routing.consume_deferred_digest = _consume_deferred  # type: ignore[method-assign]
 
     app = create_http_app(
         config=cfg,
         db=cast(Any, db),
         channel=cast(Any, ch),
         approvals=cast(Any, approvals),
-        polls=cast(Any, polls),
+        asks=cast(Any, asks),
+        informs=cast(Any, informs),
         chat=StubChatController(),
         presence=pres,
         routing=routing,
@@ -299,7 +333,7 @@ def _make_m2_app(
         probe_external_overview=False,
         bridge_callback_token="bridge-only-secret",
     )
-    return TestClient(app), db, approvals, polls, ch, bus, app
+    return TestClient(app), db, approvals, asks, ch, bus, app
 
 
 def _login(client: TestClient, password: str = "super-secret-ui-pw") -> str:
@@ -340,8 +374,6 @@ def test_agent_bearer_token_strictly_isolated_from_ui_and_tickets() -> None:
     for path in (
         "/ui/actions",
         "/ui/presence",
-        "/ui/digest/deliver",
-        "/ui/digest/mark-read",
         "/ui/logout",
     ):
         assert client.post(path, headers=agent_hdr, json={}).status_code == 401
@@ -525,11 +557,30 @@ def test_csrf_origin_guards_and_ui_actions_audit_logging() -> None:
     assert r_dnd.status_code == 200
     assert r_dnd.json()["presence"]["manual_dnd"] is True
 
-    # Deliver deferred digest -> 200 + sent to channel
-    r_dig = client.post("/ui/digest/deliver", headers=_same_origin_headers(csrf))
-    assert r_dig.status_code == 200
-    assert r_dig.json()["count"] == 1
-    assert len(ch.sent) == 1
+    # Inform UI actions: mark_inform_read, react_inform, toggle_work_complete
+    r_read = client.post(
+        "/ui/actions",
+        headers=_same_origin_headers(csrf),
+        json={"action": "mark_inform_read", "inform_id": "IN-1"},
+    )
+    assert r_read.status_code == 200
+    assert r_read.json()["inform"]["read_channel"] == "ui"
+
+    r_react = client.post(
+        "/ui/actions",
+        headers=_same_origin_headers(csrf),
+        json={"action": "react_inform", "inform_id": "IN-1", "emoji": "👍"},
+    )
+    assert r_react.status_code == 200
+    assert r_react.json()["emoji"] == "👍"
+
+    r_wc = client.post(
+        "/ui/actions",
+        headers=_same_origin_headers(csrf),
+        json={"action": "toggle_work_complete", "enabled": False},
+    )
+    assert r_wc.status_code == 200
+    assert r_wc.json()["work_complete_enabled"] is False
     assert bus.last_seq > 0
 
 

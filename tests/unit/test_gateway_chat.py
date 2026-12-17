@@ -575,13 +575,13 @@ async def test_postgres_hybrid_rrf_recall_ledger_and_orphan_recovery(
     # Orphan crash-recovery reconciliation via mock local-router
     await live_db.insert_chat_turn(
         session_id="test:p4-orphan",
-        channel="signal",
+        source_channel="messenger",
         role="principal",
         content="Let's plan the Phase 4 rollout",
     )
     await live_db.insert_chat_turn(
         session_id="test:p4-orphan",
-        channel="signal",
+        source_channel="messenger",
         role="assistant",
         content="Sounds good, starting with LifeOSChatController.",
     )
@@ -722,7 +722,7 @@ async def test_api_reactions_status_zero_llm_and_peers_visibility(tmp_path: Path
         )
     )
     assert ctrl.state == "idle"
-    assert any("🤖 0(0)/1 | 🔔 0 · 🟡 0 · ❓ 0 · 💬 0" in msg for msg, _ in ch.sent)
+    assert any("🤖 0(0)/1 | 🔔 0 · 🟡 0 · ❓ 0" in msg for msg, _ in ch.sent)
     await router.stop()
 
     # peers-mcp:list_peers queries authenticated GET /v1/sessions

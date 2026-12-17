@@ -13,6 +13,8 @@ from starlette.applications import Starlette
 
 from mypai.gateway.api import create_http_app
 from mypai.gateway.approvals import ApprovalService
+from mypai.gateway.asks import AskService
+from mypai.gateway.attachments import AttachmentStore
 from mypai.gateway.channels.base import InboundEvent
 from mypai.gateway.channels.signal import SignalChannel
 from mypai.gateway.channels.syncthing import SyncthingInboxWatcher
@@ -23,10 +25,12 @@ from mypai.gateway.config import (
     resolve_config_file,
 )
 from mypai.gateway.db import GatewayDatabase
+from mypai.gateway.desktop_client import DesktopBridgeClient
 from mypai.gateway.events import UiEventBus
 from mypai.gateway.inbound import InboundRouter
+from mypai.gateway.informs import InformService
+from mypai.gateway.lifecycle import LifecycleEngine
 from mypai.gateway.media import MediaPipeline
-from mypai.gateway.polls import PollService
 from mypai.gateway.presence import PrincipalPresenceState
 from mypai.gateway.routing import PrincipalRoutingEngine
 from mypai.gateway.sessions import NamedSessionManager
@@ -52,9 +56,11 @@ def build_app(
 
     db = GatewayDatabase(cfg.postgres_dsn)
     event_bus = UiEventBus()
-    media = MediaPipeline(cfg, db)
+    attachments = AttachmentStore(cfg, db)
+    media = MediaPipeline(cfg, db, attachments=attachments)
     workflows = DaguWorkflowTrigger(cfg)
-    presence = PrincipalPresenceState(cfg.presence)
+    presence = PrincipalPresenceState(cfg.presence, db=db)
+    desktop_bridge = DesktopBridgeClient(cfg.presence.desktop_bridge_socket)
 
     router_holder: list[InboundRouter] = []
 
@@ -64,18 +70,18 @@ def build_app(
 
     channel = SignalChannel(cfg, db, _dispatch_event)
 
-    async def _on_signal_outbound() -> None:
-        triggered = presence.record_signal_outbound()
+    async def _on_messenger_outbound() -> None:
+        triggered = presence.record_messenger_outbound()
         if triggered:
             event_bus.publish("presence", presence.snapshot())
-            bcfg = cfg.presence.mobile_burst_dnd
+            bcfg = cfg.presence.messenger_burst_dnd
             try:
                 await db.insert_gateway_event(
                     event_kind="burst_dnd",
                     source="presence",
-                    channel="signal",
+                    channel="messenger",
                     summary=(
-                        f"[presence] Signal burst auto-DND engaged for {bcfg.dnd_minutes}m "
+                        f"[presence] Messenger burst auto-DND engaged for {bcfg.dnd_minutes}m "
                         f"(>{bcfg.max_messages} msgs in {bcfg.window_minutes}m)"
                     ),
                     payload=presence.snapshot(),
@@ -84,23 +90,44 @@ def build_app(
             except Exception:
                 log.debug("Could not log burst_dnd gateway event", exc_info=True)
 
-    channel.set_on_outbound_sent(_on_signal_outbound)
+    channel.set_on_outbound_sent(_on_messenger_outbound)
     session_mgr = NamedSessionManager(cfg, db, channel, session_specs)
     chat = session_mgr.primary_chat
     approvals = ApprovalService(cfg, db, channel, workflows=workflows)
-    polls = PollService(cfg, db, channel)
+    asks = AskService(cfg, db, channel)
+    informs = InformService(
+        cfg,
+        db,
+        channel,
+        attachments,
+        presence,
+        desktop_bridge=desktop_bridge,
+        sessions=session_mgr,
+        workflows=workflows,
+        media=media,
+        event_bus=event_bus,
+    )
     routing = PrincipalRoutingEngine(
         cfg,
         db,
         channel,
         approvals,
-        polls,
+        asks,
         presence,
+        informs=informs,
         sessions=session_mgr,
+        desktop_bridge=desktop_bridge,
     )
-    setter = getattr(chat, "set_deferred_consumer", None)
-    if callable(setter):
-        setter(routing.consume_deferred_digest)
+    lifecycle = LifecycleEngine(
+        cfg,
+        db,
+        approvals=approvals,
+        asks=asks,
+        informs=informs,
+        attachments=attachments,
+        presence=presence,
+        event_bus=event_bus,
+    )
     routing_setter = getattr(chat, "set_routing_engine", None)
     if callable(routing_setter):
         routing_setter(routing)
@@ -113,12 +140,11 @@ def build_app(
             f"({sample}{suffix}).\n"
             "Skipped auto-ingest to avoid flooding chat — ask me if you want them processed."
         )
-        await routing.route_notification(
-            rendered_text=notice,
+        await informs.create_inform(
             title=f"Syncthing inbox burst ({len(paths)} files)",
+            body=notice,
+            tier="info",
             source="syncthing",
-            mode="markdown",
-            text_mode="styled",
         )
         try:
             await db.insert_gateway_event(
@@ -147,7 +173,8 @@ def build_app(
         media,
         workflows,
         chat,
-        polls=polls,
+        asks=asks,
+        informs=informs,
         sessions=session_mgr,
         presence=presence,
         routing=routing,
@@ -164,15 +191,17 @@ def build_app(
             ", ".join(session_mgr.names) or "none",
         )
         await db.connect()
+        await presence.load_persisted_state()
+        await informs.load_state()
         try:
             await db.prune_expired_gateway_events()
             await db.prune_expired_ui_sessions()
+            await attachments.prune_expired()
         except Exception:
             log.debug("Initial gateway pruning skipped", exc_info=True)
         await channel.start()
         await syncthing_watcher.start()
-        await approvals.start()
-        await polls.start()
+        await lifecycle.start()
         await session_mgr.start()
         try:
             yield
@@ -181,9 +210,10 @@ def build_app(
             for name, fn in (
                 ("syncthing", syncthing_watcher.stop),
                 ("router", router.stop),
+                ("lifecycle", lifecycle.stop),
                 ("presence", presence.stop),
                 ("sessions", session_mgr.stop),
-                ("polls", polls.stop),
+                ("informs", informs.stop),
                 ("approvals", approvals.stop),
                 ("channel", channel.stop),
                 ("workflows", workflows.close),
@@ -200,7 +230,10 @@ def build_app(
         db=db,
         channel=channel,
         approvals=approvals,
-        polls=polls,
+        asks=asks,
+        informs=informs,
+        attachments=attachments,
+        lifecycle=lifecycle,
         chat=chat,
         sessions=session_mgr,
         presence=presence,

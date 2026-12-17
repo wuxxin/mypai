@@ -7,9 +7,12 @@ from typing import Any, cast
 from starlette.testclient import TestClient
 
 from mypai.gateway.api import create_http_app
+from mypai.gateway.attachments import AttachmentStore
 from mypai.gateway.channels.base import InboundAttachment, OutboundResult
 from mypai.gateway.config import GatewayConfig
 from mypai.gateway.formatting import format_markdown_for_signal, format_structured_card
+from mypai.gateway.informs import InformService
+from mypai.gateway.presence import PrincipalPresenceState
 from tests.unit.gateway_stubs import StubChatController
 
 
@@ -110,49 +113,49 @@ class _DummyDB:
         return True
 
 
-def test_http_notify_three_modes() -> None:
+def test_http_informs_formatting_modes() -> None:
     cfg = GatewayConfig(bearer_token="tok-123")
     chan = _RecordingChannel()
+    pres = PrincipalPresenceState(cfg.presence)
+    store = AttachmentStore(cfg, None)
+    informs = InformService(cfg, None, chan, store, pres)
     app = create_http_app(
         config=cfg,
         db=cast(Any, _DummyDB()),
         channel=chan,
         approvals=cast(Any, None),
+        informs=informs,
+        attachments=store,
+        presence=pres,
         chat=StubChatController(),
     )
     client = TestClient(app)
     headers = {"Authorization": "Bearer tok-123"}
 
-    # 1. Plain text
-    r1 = client.post("/v1/notifications", headers=headers, json={"text": "plain **verbatim**"})
-    assert r1.status_code == 200
-    assert r1.json()["mode"] == "text"
-    assert chan.sent[-1] == ("plain **verbatim**", "normal")
-
-    # 2. Markdown mode
-    r2 = client.post(
-        "/v1/notifications",
+    # 1. Markdown body
+    r1 = client.post(
+        "/v1/informs",
         headers=headers,
-        json={"mode": "markdown", "text": "# Heading\n- item"},
+        json={"body": "# Heading\n- item"},
     )
-    assert r2.status_code == 200
-    assert r2.json()["mode"] == "markdown"
-    assert chan.sent[-1] == ("**Heading**\n• item", "styled")
+    assert r1.status_code == 201
+    text1, mode1 = chan.sent[-1]
+    assert mode1 == "styled"
+    assert "**Heading**\n• item" in text1
 
-    # 3. Structured card (auto-inferred from title)
-    r3 = client.post(
-        "/v1/notifications",
+    # 2. Structured inform with title, tier, and fields
+    r2 = client.post(
+        "/v1/informs",
         headers=headers,
         json={
             "title": "Deploy OK",
-            "icon": "✅",
-            "description": "All checks green",
-            "fields": {"Env": "local"},
+            "tier": "work_complete",
+            "body": "All checks green",
+            "fields": [["Env", "local"]],
         },
     )
-    assert r3.status_code == 200
-    assert r3.json()["mode"] == "structured"
-    text3, mode3 = chan.sent[-1]
-    assert mode3 == "styled"
-    assert "✅ **Deploy OK**" in text3
-    assert "• **Env:** local" in text3
+    assert r2.status_code == 201
+    text2, mode2 = chan.sent[-1]
+    assert mode2 == "styled"
+    assert "✅ **Deploy OK**" in text2
+    assert "• **Env:** local" in text2

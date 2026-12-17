@@ -11,6 +11,7 @@ from typing import Any, cast
 import httpx
 import pytest
 
+from mypai.gateway.asks import AskService
 from mypai.gateway.backends import ChatTurnInput
 from mypai.gateway.channels.base import InboundAttachment, InboundEvent, OutboundResult
 from mypai.gateway.channels.signal import SignalChannel
@@ -25,7 +26,6 @@ from mypai.gateway.form_bridge import (
 )
 from mypai.gateway.inbound import InboundRouter
 from mypai.gateway.media import MediaPipeline
-from mypai.gateway.polls import PollService
 from mypai.gateway.presence import PrincipalPresenceState
 
 
@@ -337,8 +337,8 @@ async def test_router_handles_syncthing_file_without_signal_reactions(tmp_path: 
     )
     await router.handle_event(ev)
 
-    # Must NOT record mobile Signal input or send Signal reactions on synthetic ts
-    assert presence.snapshot()["last_mobile_input_at"] is None
+    # Must NOT record messenger input or send Signal reactions on synthetic ts
+    assert presence.snapshot()["last_messenger_input_at"] is None
     assert ch.reactions == []
     assert len(ch.sent) == 1
     assert "Syncthing drop staged" in ch.sent[0]["text"]
@@ -376,54 +376,57 @@ def test_signal_burst_auto_dnd_only_when_xyz_configured() -> None:
     cfg_off = GatewayConfig(bearer_token="tok")
     p_off = PrincipalPresenceState(cfg_off.presence)
     for i in range(10):
-        assert p_off.record_signal_outbound(now=base + timedelta(seconds=i)) is False
-    assert p_off.is_mobile_silent(base + timedelta(seconds=10)) is False
+        assert p_off.record_messenger_outbound(now=base + timedelta(seconds=i)) is False
+    assert p_off.is_messenger_silent(base + timedelta(seconds=10)) is False
 
     # Partially configured (missing dnd_minutes) -> still disabled (no implicit magic)
     cfg_partial = GatewayConfig(bearer_token="tok")
-    cfg_partial.presence.mobile_burst_dnd.max_messages = 2
-    cfg_partial.presence.mobile_burst_dnd.window_minutes = 5.0
+    cfg_partial.presence.messenger_burst_dnd.max_messages = 2
+    cfg_partial.presence.messenger_burst_dnd.window_minutes = 5.0
     p_partial = PrincipalPresenceState(cfg_partial.presence)
     for i in range(5):
-        assert p_partial.record_signal_outbound(now=base + timedelta(seconds=i)) is False
+        assert p_partial.record_messenger_outbound(now=base + timedelta(seconds=i)) is False
     assert p_partial.burst_dnd is False
 
     # All 3 configured: > 3 msgs in 2 min -> DND for 15 min
     cfg_on = GatewayConfig(bearer_token="tok")
-    cfg_on.presence.mobile_burst_dnd.max_messages = 3
-    cfg_on.presence.mobile_burst_dnd.window_minutes = 2.0
-    cfg_on.presence.mobile_burst_dnd.dnd_minutes = 15.0
+    cfg_on.presence.messenger_burst_dnd.max_messages = 3
+    cfg_on.presence.messenger_burst_dnd.window_minutes = 2.0
+    cfg_on.presence.messenger_burst_dnd.dnd_minutes = 15.0
     p_on = PrincipalPresenceState(cfg_on.presence)
 
     # First 3 messages within 2 minutes: NOT triggered (strictly > x)
-    assert p_on.record_signal_outbound(now=base + timedelta(seconds=10)) is False
-    assert p_on.record_signal_outbound(now=base + timedelta(seconds=20)) is False
-    assert p_on.record_signal_outbound(now=base + timedelta(seconds=30)) is False
-    assert p_on.is_mobile_silent(base + timedelta(seconds=31)) is False
+    assert p_on.record_messenger_outbound(now=base + timedelta(seconds=10)) is False
+    assert p_on.record_messenger_outbound(now=base + timedelta(seconds=20)) is False
+    assert p_on.record_messenger_outbound(now=base + timedelta(seconds=30)) is False
+    assert p_on.is_messenger_silent(base + timedelta(seconds=31)) is False
 
     # 4th message within 2 minutes -> triggers 15-min burst DND!
-    assert p_on.record_signal_outbound(now=base + timedelta(seconds=40)) is True
+    assert p_on.record_messenger_outbound(now=base + timedelta(seconds=40)) is True
     assert p_on.burst_dnd is True
-    assert p_on.is_mobile_silent(base + timedelta(minutes=5)) is True
-    assert p_on.resolve_notification_target(now=base + timedelta(minutes=5)) == "deferred"
+    assert p_on.is_messenger_silent(base + timedelta(minutes=5)) is True
+    assert p_on.resolve_inform_target(now=base + timedelta(minutes=5)) == (
+        "deferred",
+        "dnd_deferred",
+    )
     assert p_on.resolve_interactive_target(now=base + timedelta(minutes=5)) == "parked"
-    # High-risk still bypasses if high_risk_bypass_silent_hours=True
-    assert (
-        p_on.resolve_notification_target(high_risk=True, now=base + timedelta(minutes=5))
-        == "signal"
+    # High-risk / alert still bypasses if high_risk_bypass_silent_hours=True
+    assert p_on.resolve_inform_target(tier="alert", now=base + timedelta(minutes=5)) == (
+        "messenger",
+        "alert_bypass",
     )
 
     # Expires automatically after 15 minutes
-    assert p_on.is_mobile_silent(base + timedelta(minutes=16)) is False
+    assert p_on.is_messenger_silent(base + timedelta(minutes=16)) is False
     assert p_on.burst_dnd is False
 
     # Re-trigger and verify manual /dnd off clears burst_dnd immediately
     for i in range(4):
-        p_on.record_signal_outbound(now=base + timedelta(minutes=20, seconds=i))
+        p_on.record_messenger_outbound(now=base + timedelta(minutes=20, seconds=i))
     assert p_on.burst_dnd is True
     p_on.set_manual_dnd(False, now=base + timedelta(minutes=21))
     assert p_on.burst_dnd is False
-    assert p_on.is_mobile_silent(base + timedelta(minutes=21)) is False
+    assert p_on.is_messenger_silent(base + timedelta(minutes=21)) is False
 
 
 # ---------------------------------------------------------------------------
@@ -504,44 +507,43 @@ async def test_signal_remote_delete_and_last_event_id_resume() -> None:
 
 
 @pytest.mark.asyncio
-async def test_poll_cleanup_modes_and_init_without_callback() -> None:
+async def test_ask_cleanup_modes_and_init_without_callback() -> None:
     cfg = GatewayConfig(bearer_token="tok")
 
-    # Verify PollService.start()/stop() works even when set_on_resolved is never called
     ch_ok = _FakeChannel(remote_delete_ok=True)
-    svc = PollService(cfg, cast(Any, _FakeDedupDb()), ch_ok)
-    cfg.signal.poll_cleanup = "remote_delete"
-    await svc._cleanup_poll_message(1700001000)
+    svc = AskService(cfg, cast(Any, _FakeDedupDb()), ch_ok)
+    cfg.signal.ask_cleanup = "remote_delete"
+    await svc._cleanup_ask_message(1700001000)
     assert ch_ok.remote_deleted == [1700001000]
     assert ch_ok.terminated == []
 
     # Fallback to terminate_poll when remote_delete fails
     ch_fail = _FakeChannel(remote_delete_ok=False)
-    svc_fail = PollService(cfg, cast(Any, _FakeDedupDb()), ch_fail)
-    await svc_fail._cleanup_poll_message(1700002000)
+    svc_fail = AskService(cfg, cast(Any, _FakeDedupDb()), ch_fail)
+    await svc_fail._cleanup_ask_message(1700002000)
     assert ch_fail.remote_deleted == [1700002000]
     assert ch_fail.terminated == [1700002000]
 
     # Explicit terminate mode
-    cfg.signal.poll_cleanup = "terminate"
+    cfg.signal.ask_cleanup = "terminate"
     ch_term = _FakeChannel(remote_delete_ok=True)
-    svc_term = PollService(cfg, cast(Any, _FakeDedupDb()), ch_term)
-    await svc_term._cleanup_poll_message(1700003000)
+    svc_term = AskService(cfg, cast(Any, _FakeDedupDb()), ch_term)
+    await svc_term._cleanup_ask_message(1700003000)
     assert ch_term.remote_deleted == []
     assert ch_term.terminated == [1700003000]
 
     # Explicit none mode
-    cfg.signal.poll_cleanup = "none"
+    cfg.signal.ask_cleanup = "none"
     ch_none = _FakeChannel(remote_delete_ok=True)
-    svc_none = PollService(cfg, cast(Any, _FakeDedupDb()), ch_none)
-    await svc_none._cleanup_poll_message(1700004000)
+    svc_none = AskService(cfg, cast(Any, _FakeDedupDb()), ch_none)
+    await svc_none._cleanup_ask_message(1700004000)
     assert ch_none.remote_deleted == []
     assert ch_none.terminated == []
 
 
-class _FakePollsForRouter:
-    def __init__(self, poll_row: dict[str, Any]) -> None:
-        self.row = dict(poll_row)
+class _FakeAsksForRouter:
+    def __init__(self, ask_row: dict[str, Any]) -> None:
+        self.row = dict(ask_row)
         self.finalize_calls: list[tuple[int, str]] = []
 
     async def handle_vote(
@@ -555,12 +557,12 @@ class _FakePollsForRouter:
             self.row["status"] = "answered"
         return dict(self.row)
 
-    async def finalize_poll_by_sent_ts(
+    async def finalize_ask_by_sent_ts(
         self,
         poll_target_ts: int,
         *,
         action: str = "finalize",
-        resolved_by: str = "signal:reaction",
+        resolved_by: str = "messenger:reaction",
     ) -> dict[str, Any] | None:
         if poll_target_ts != self.row["sent_ts"] or self.row["status"] != "pending":
             return None
@@ -571,15 +573,15 @@ class _FakePollsForRouter:
 
 
 @pytest.mark.asyncio
-async def test_multiselect_poll_reaction_finalization_and_split_outcome_ux() -> None:
+async def test_multiselect_ask_reaction_finalization_and_split_outcome_ux() -> None:
     cfg = GatewayConfig(bearer_token="tok")
 
-    # Case 1: External Dagu multi-select poll -> vote keeps pending, 👍 finalizes + emits 🟢 bubble
+    # Case 1: External Dagu multi-select ask -> vote keeps pending, 👍 finalizes + emits 🟢 bubble
     ch = _FakeChannel()
     chat = _FakeChat()
-    polls = _FakePollsForRouter(
+    asks = _FakeAsksForRouter(
         {
-            "id": "PL-MULTI1",
+            "id": "AK-MULTI1",
             "source": "dagu:daily-brief",
             "question": "Select modules",
             "options": ["News", "Weather", "Tasks"],
@@ -598,7 +600,7 @@ async def test_multiselect_poll_reaction_finalization_and_split_outcome_ux() -> 
         MediaPipeline(cfg, None),
         cast(Any, _FakeWorkflows()),
         cast(Any, chat),
-        polls=cast(Any, polls),
+        asks=cast(Any, asks),
     )
 
     await router.handle_event(
@@ -624,19 +626,19 @@ async def test_multiselect_poll_reaction_finalization_and_split_outcome_ux() -> 
             reaction_target_ts=1700005555000,
         )
     )
-    assert polls.finalize_calls == [(1700005555000, "finalize")]
+    assert asks.finalize_calls == [(1700005555000, "finalize")]
     assert len(ch.sent) == 1
-    assert "🟢 **Poll answered**" in ch.sent[0]["text"]
+    assert "🟢 **Ask answered**" in ch.sent[0]["text"]
     assert "News, Tasks" in ch.sent[0]["text"]
 
-    # Case 2: principal-chat async poll -> silent (no 🟢 bubble), delivers follow_up directly to chat
+    # Case 2: principal-chat async ask -> silent (no 🟢 bubble), delivers follow_up directly to chat
     ch2 = _FakeChannel()
     chat2 = _FakeChat()
     chat2.is_active = True
     chat2.is_busy = True
-    polls2 = _FakePollsForRouter(
+    asks2 = _FakeAsksForRouter(
         {
-            "id": "PL-CHAT1",
+            "id": "AK-CHAT1",
             "source": "principal-chat",
             "question": "Pick style",
             "options": ["Short", "Detailed"],
@@ -655,7 +657,7 @@ async def test_multiselect_poll_reaction_finalization_and_split_outcome_ux() -> 
         MediaPipeline(cfg, None),
         cast(Any, _FakeWorkflows()),
         cast(Any, chat2),
-        polls=cast(Any, polls2),
+        asks=cast(Any, asks2),
     )
     await router2.handle_event(
         InboundEvent(
@@ -671,11 +673,11 @@ async def test_multiselect_poll_reaction_finalization_and_split_outcome_ux() -> 
     assert len(chat2.follow_ups) == 1
     assert "Detailed" in chat2.follow_ups[0]
 
-    # Case 3: 👎 reaction cancels pending external poll and emits ⚪ outcome bubble
+    # Case 3: 👎 reaction cancels pending external ask and emits ⚪ outcome bubble
     ch3 = _FakeChannel()
-    polls3 = _FakePollsForRouter(
+    asks3 = _FakeAsksForRouter(
         {
-            "id": "PL-CANCEL1",
+            "id": "AK-CANCEL1",
             "source": "dagu:cleanup",
             "question": "Prune logs?",
             "options": ["Yes", "No"],
@@ -694,7 +696,7 @@ async def test_multiselect_poll_reaction_finalization_and_split_outcome_ux() -> 
         MediaPipeline(cfg, None),
         cast(Any, _FakeWorkflows()),
         cast(Any, _FakeChat()),
-        polls=cast(Any, polls3),
+        asks=cast(Any, asks3),
     )
     await router3.handle_event(
         InboundEvent(
@@ -706,9 +708,9 @@ async def test_multiselect_poll_reaction_finalization_and_split_outcome_ux() -> 
             reaction_target_ts=1700007777000,
         )
     )
-    assert polls3.finalize_calls == [(1700007777000, "cancel")]
+    assert asks3.finalize_calls == [(1700007777000, "cancel")]
     assert len(ch3.sent) == 1
-    assert "⚪ **Poll cancelled**" in ch3.sent[0]["text"]
+    assert "⚪ **Ask cancelled**" in ch3.sent[0]["text"]
 
 
 # ---------------------------------------------------------------------------
@@ -878,7 +880,7 @@ async def test_chat_form_dialog_rpc_bridge_signal_desktop_parked_and_cancel() ->
     }
     assert routing_sig.calls[0]["ttl_seconds"] == 45
 
-    # 2. Multi-field form on active Desktop -> ONE route_ask call returning desktop_answers
+    # 2. Multi-field form on active Desktop -> ONE route_ask call returning form_answers
     sent_rpc.clear()
     routing_desk = _FakeRoutingForFormBridge(
         target="desktop",
@@ -887,7 +889,7 @@ async def test_chat_form_dialog_rpc_bridge_signal_desktop_parked_and_cancel() ->
             {
                 "id": "AK-2",
                 "status": "answered",
-                "metadata": {"desktop_answers": {"env": "Prod", "notes": "deploy now"}},
+                "form_answers": {"env": "Prod", "notes": "deploy now"},
             }
         ],
     )

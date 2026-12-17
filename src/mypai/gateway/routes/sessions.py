@@ -74,7 +74,7 @@ def build_session_routes(ctx: GatewayContext) -> list[Route]:
                 message=body.message,
                 mode=body.mode,
                 wait_reply=body.wait_reply,
-                timeout_s=float(body.timeout_s),
+                timeout_s=float(body.timeout_seconds),
             )
             return JSONResponse(res)
         except KeyError:

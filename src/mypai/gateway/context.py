@@ -12,15 +12,18 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, RedirectResponse, Response
 
 from mypai.gateway.approvals import ApprovalService
+from mypai.gateway.asks import AskService
+from mypai.gateway.attachments import AttachmentStore
 from mypai.gateway.backends import ChatController, WorkflowTrigger
 from mypai.gateway.channels.base import ChannelAdapter
 from mypai.gateway.config import GatewayConfig
 from mypai.gateway.dagu_proxy import DaguReverseProxy
 from mypai.gateway.db import GatewayDatabase
 from mypai.gateway.events import UiEventBus
+from mypai.gateway.informs import InformService
+from mypai.gateway.lifecycle import LifecycleEngine
 from mypai.gateway.media import MediaPipeline
 from mypai.gateway.overview import build_overview
-from mypai.gateway.polls import PollService
 from mypai.gateway.presence import PrincipalPresenceState
 from mypai.gateway.routing import PrincipalRoutingEngine
 from mypai.gateway.sessions import NamedSessionManager
@@ -45,7 +48,10 @@ class GatewayContext:
     channel: ChannelAdapter
     approvals: ApprovalService
     chat: ChatController | None
-    polls: PollService | None
+    asks: AskService | None
+    informs: InformService | None
+    attachments: AttachmentStore | None
+    lifecycle: LifecycleEngine | None
     sessions: NamedSessionManager | None
     presence: PrincipalPresenceState | None
     routing: PrincipalRoutingEngine | None
@@ -122,7 +128,8 @@ class GatewayContext:
             db=self.db,
             channel=self.channel,
             approvals=self.approvals,
-            polls=self.polls,
+            asks=self.asks,
+            informs=self.informs,
             chat=self.chat,
             sessions=self.sessions,
             presence=self.presence,

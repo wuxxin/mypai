@@ -1,4 +1,4 @@
-"""Deterministic 7-level inbound priority ladder, 5s attachment grace, and 2.5s/8s coalescer."""
+"""Deterministic inbound priority ladder, 5s attachment grace, and 2.5s/8s coalescer."""
 
 from __future__ import annotations
 
@@ -19,13 +19,20 @@ from mypai.gateway.approvals import (
     format_approval_badge,
     format_approval_outcome,
 )
+from mypai.gateway.asks import AskService
 from mypai.gateway.backends import ChatController, ChatTurnInput, WorkflowTrigger
 from mypai.gateway.channels.base import ChannelAdapter, InboundAttachment, InboundEvent
 from mypai.gateway.config import GatewayConfig, parse_idle_duration
 from mypai.gateway.db import GatewayDatabase
+from mypai.gateway.ids import (
+    PREFIX_APPROVAL,
+    format_ambiguous_handle_error,
+    resolve_handle,
+    short_handle,
+)
+from mypai.gateway.informs import InformService
 from mypai.gateway.media import MediaPipeline, StagedAttachment
 from mypai.gateway.overview import compute_status_summary, format_status_ribbon
-from mypai.gateway.polls import PollService
 
 log = logging.getLogger(__name__)
 
@@ -63,7 +70,7 @@ def _is_image_attachment(att: StagedAttachment | InboundAttachment) -> bool:
 
 
 class InboundRouter:
-    """Routes normalized InboundEvents through the 7-level deterministic priority ladder."""
+    """Routes normalized InboundEvents through the deterministic priority ladder."""
 
     def __init__(
         self,
@@ -74,7 +81,8 @@ class InboundRouter:
         media: MediaPipeline,
         workflows: WorkflowTrigger,
         chat: ChatController | None,
-        polls: PollService | None = None,
+        asks: AskService | None = None,
+        informs: InformService | None = None,
         sessions: NamedSessionManager | None = None,
         presence: PrincipalPresenceState | None = None,
         routing: PrincipalRoutingEngine | None = None,
@@ -86,7 +94,8 @@ class InboundRouter:
         self._media = media
         self._workflows = workflows
         self._chat = chat
-        self._polls = polls
+        self._asks = asks
+        self._informs = informs
         self._sessions = sessions
         self._presence = presence
         self._routing = routing
@@ -103,7 +112,7 @@ class InboundRouter:
         self._coalesce_seed: dict[str, Any] | None = None
         self._coalesce_approval_ctx: dict[str, Any] | None = None
         self._coalesce_envelope_ts: int | None = None
-        self._coalesce_channel: str = channel.name
+        self._coalesce_channel: str = "messenger"
         self._bg_tasks: set[asyncio.Task[Any]] = set()
 
     async def _log_system_event(self, content: str) -> None:
@@ -114,7 +123,7 @@ class InboundRouter:
             await self._db.insert_gateway_event(
                 event_kind="router",
                 source="router",
-                channel=self._channel.name,
+                channel="messenger",
                 summary=content[:600],
                 ttl_seconds=self._cfg.gateway_event_ttl_seconds,
             )
@@ -156,10 +165,16 @@ class InboundRouter:
 
     async def handle_event(self, event: InboundEvent) -> None:
         """Main entrypoint for all allowlisted, deduplicated inbound events."""
-        if self._presence is not None and event.channel == "signal":
-            self._presence.record_mobile_input()
+        is_messenger = event.channel in ("signal", "messenger")
         if (
-            event.channel == "signal"
+            self._presence is not None
+            and is_messenger
+            and event.event_kind in ("message", "reaction", "poll_vote", "attachment")
+        ):
+            self._presence.record_interaction("messenger")
+
+        if (
+            is_messenger
             and event.event_kind in ("message", "attachment")
             and event.envelope_ts > 0
             and hasattr(self._channel, "send_read_receipt")
@@ -169,20 +184,20 @@ class InboundRouter:
                 name=f"read-receipt-{event.envelope_ts}",
             )
 
-        # Priority 1: Emoji reaction on pending approval sent_ts (0 ms)
+        # Priority 1: Emoji reaction on pending approval, ask, or inform (0 ms)
         if event.event_kind == "reaction":
             await self._handle_reaction(event)
             return
 
         # Priority 1b: Native Signal poll vote (0 ms)
         if event.event_kind == "poll_vote":
-            if self._polls is not None and event.poll_target_ts is not None:
-                voted = await self._polls.handle_vote(
+            if self._asks is not None and event.poll_target_ts is not None:
+                voted = await self._asks.handle_vote(
                     poll_target_ts=event.poll_target_ts,
                     option_indexes=event.poll_option_indexes,
                 )
                 if voted is not None:
-                    await self._handle_poll_resolved_ux(
+                    await self._handle_ask_resolved_ux(
                         voted,
                         channel=event.channel,
                         envelope_ts=event.envelope_ts,
@@ -236,7 +251,7 @@ class InboundRouter:
                     resolved = await self._approvals.resolve_approval(
                         pending_ap["id"],
                         decision=decision,
-                        resolved_by="signal:reply",
+                        resolved_by="messenger:reply",
                         note=note,
                     )
                     if resolved is not None:
@@ -246,7 +261,7 @@ class InboundRouter:
                         await self._channel.send_message(outcome_msg, text_mode="styled")
                         note_part = f" (note: {note})" if note else ""
                         await self._log_system_event(
-                            f"Principal swipe-replied {decision} on {resolved['id']} "
+                            f"Principal swipe-replied {decision} on {short_handle(str(resolved['id']))} "
                             f"({resolved['title']}){note_part}"
                         )
                     return
@@ -273,10 +288,10 @@ class InboundRouter:
                 if handled:
                     return
 
-        # Check if quoting a LifeOS conversation seed
+        # Check if quoting an inform (marking read and extracting optional conversation_seed)
         seed: dict[str, Any] | None = None
         if event.quote_target_ts is not None:
-            seed = await self._consume_seed(event.quote_target_ts)
+            seed = await self._consume_inform_seed(event.quote_target_ts)
 
         # Priority 7: Normal chat (in-flight steer vs 2.5s/8s coalescer)
         await self._route_chat_text(
@@ -290,81 +305,97 @@ class InboundRouter:
     async def _handle_reaction(self, event: InboundEvent) -> None:
         if event.reaction_is_remove or event.reaction_target_ts is None:
             return
-        emoji = event.reaction_emoji or ""
+        emoji = (event.reaction_emoji or "").strip()
+        if not emoji:
+            return
+
+        decision: str | None = None
         if emoji in APPROVE_EMOJIS:
             decision = "approved"
         elif emoji in DENY_EMOJIS:
             decision = "denied"
-        else:
-            return
 
-        pending_ap = await self._approvals.get_pending_by_sent_ts(event.reaction_target_ts)
-        if pending_ap is None:
-            if self._polls is not None and hasattr(self._polls, "finalize_poll_by_sent_ts"):
+        if decision is not None:
+            pending_ap = await self._approvals.get_pending_by_sent_ts(event.reaction_target_ts)
+            if pending_ap is not None:
+                resolved = await self._approvals.resolve_approval(
+                    pending_ap["id"],
+                    decision=decision,
+                    resolved_by="messenger:reaction",
+                )
+                if resolved is not None:
+                    outcome_msg = format_approval_outcome(
+                        resolved, decision, dagu_base_url=self._cfg.dagu_base_url
+                    )
+                    await self._channel.send_message(outcome_msg, text_mode="styled")
+                    await self._log_system_event(
+                        f"Principal reacted {emoji} -> {decision} on {short_handle(str(resolved['id']))} "
+                        f"({resolved['title']})"
+                    )
+                return
+
+            if self._asks is not None and hasattr(self._asks, "finalize_ask_by_sent_ts"):
                 action = "finalize" if decision == "approved" else "cancel"
-                finalized = await self._polls.finalize_poll_by_sent_ts(
+                finalized = await self._asks.finalize_ask_by_sent_ts(
                     event.reaction_target_ts,
                     action=action,
-                    resolved_by="signal:reaction",
+                    resolved_by="messenger:reaction",
                 )
                 if finalized is not None:
-                    await self._handle_poll_resolved_ux(
+                    await self._handle_ask_resolved_ux(
                         finalized,
                         channel=event.channel,
                         envelope_ts=event.envelope_ts,
                     )
-            return
+                    return
 
-        resolved = await self._approvals.resolve_approval(
-            pending_ap["id"],
-            decision=decision,
-            resolved_by="signal:reaction",
-        )
-        if resolved is not None:
-            outcome_msg = format_approval_outcome(
-                resolved, decision, dagu_base_url=self._cfg.dagu_base_url
+        # Inform reaction via principal_message_refs (supports any emoji in reaction_actions)
+        if self._informs is not None:
+            inform = await self._informs.get_inform_by_message_ref(
+                "messenger", str(event.reaction_target_ts)
             )
-            await self._channel.send_message(outcome_msg, text_mode="styled")
-            await self._log_system_event(
-                f"Principal reacted {emoji} -> {decision} on {resolved['id']} ({resolved['title']})"
-            )
+            if inform is not None:
+                await self._informs.react(str(inform["id"]), emoji=emoji, channel="messenger")
+                await self._log_system_event(
+                    f"Principal reacted {emoji} on inform {short_handle(str(inform['id']))}"
+                )
 
-    async def _handle_poll_resolved_ux(
+    async def _handle_ask_resolved_ux(
         self,
-        poll: dict[str, Any],
+        ask: dict[str, Any],
         *,
         channel: str,
         envelope_ts: int | None = None,
     ) -> None:
-        """Apply split poll outcome UX: silent/follow-up for principal-chat vs compact 🟢 bubble for external polls."""
-        selected = poll.get("selected_options") or []
-        status = str(poll.get("status") or "pending")
+        """Apply split ask outcome UX: silent/follow-up for principal-chat vs compact bubble for external asks."""
+        selected = ask.get("selected_options") or []
+        status = str(ask.get("status") or "pending")
+        badge = short_handle(str(ask["id"]))
         await self._log_system_event(
-            f"Principal resolved poll {poll['id']} ({poll['question']}): status={status}, selected={selected}"
+            f"Principal resolved ask {badge} ({ask['question']}): status={status}, selected={selected}"
         )
         if status not in ("answered", "cancelled"):
             return
 
-        source = str(poll.get("source") or "")
+        source = str(ask.get("source") or "")
         chat_name = (
             str(self._chat.status().get("name") or "principal-chat")
             if self._chat is not None
             else "principal-chat"
         )
-        is_chat_poll = self._chat is not None and (
+        is_chat_ask = self._chat is not None and (
             source == chat_name
             or source.startswith((f"{chat_name}:", f"{chat_name} ", f"{chat_name}-"))
         )
-        raw_meta = poll.get("metadata")
+        raw_meta = ask.get("metadata")
         meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
-        poll_mode = str(meta.get("mode") or poll.get("mode") or "")
+        ask_mode = str(meta.get("mode") or ask.get("mode") or "")
 
-        if is_chat_poll:
-            if status == "answered" and poll_mode == "async":
+        if is_chat_ask:
+            if status == "answered" and ask_mode == "async":
                 choice_str = ", ".join(str(x) for x in selected)
                 vote_msg = (
-                    f'[Poll vote on {poll["id"]}: "{poll["question"]}"] '
-                    f"Principal selected: {choice_str}"
+                    f'[Ask answer on {badge}: "{ask["question"]}"] Principal selected: {choice_str}'
                 )
                 if self._chat is not None and self._chat.is_active and self._chat.is_busy:
                     if await self._chat.follow_up(vote_msg):
@@ -376,12 +407,12 @@ class InboundRouter:
                 )
             return
 
-        # External / Dagu / wait poll: emit compact confirmation bubble after poll cleanup
+        # External / Dagu / wait ask: emit compact confirmation bubble after cleanup
         if status == "cancelled":
-            msg = f"⚪ **Poll cancelled** · `{poll['id']}` — {poll['question']}"
+            msg = f"⚪ **Ask cancelled** · `{badge}` — {ask['question']}"
         else:
             choices = ", ".join(str(x) for x in selected) or "(none)"
-            msg = f"🟢 **Poll answered** · `{poll['id']}` → {choices}"
+            msg = f"🟢 **Ask answered** · `{badge}` → {choices}"
         await self._channel.send_message(msg, text_mode="styled")
 
     async def _handle_syncthing_files(self, event: InboundEvent) -> None:
@@ -446,13 +477,12 @@ class InboundRouter:
             f"📁 **Syncthing drop staged** · {names}\n"
             "Reply with instructions, or they will attach automatically to your next message."
         )
-        if self._routing is not None:
-            await self._routing.route_notification(
-                rendered_text=notice,
+        if self._informs is not None:
+            await self._informs.create_inform(
                 title=f"Syncthing drop ({len(staged_list)} file{'s' if len(staged_list) != 1 else ''})",
+                body=notice,
+                tier="info",
                 source="syncthing",
-                mode="markdown",
-                text_mode="styled",
             )
         else:
             await self._channel.send_message(notice, text_mode="styled")
@@ -472,16 +502,34 @@ class InboundRouter:
         if cmd in ("/approve", "/deny"):
             if not arg1:
                 await self._channel.send_message(
-                    f"⚠️ **Usage** · `{cmd} <number|AP-ID> [note]`",
+                    f"⚠️ **Usage** · `{cmd} <handle|AP-ID> [note]`",
                     text_mode="styled",
                 )
                 return
-            ap_id = f"AP-{arg1}" if arg1.isdigit() else arg1.upper()
+
+            open_aps = (
+                await self._approvals.list_open_approvals()
+                if hasattr(self._approvals, "list_open_approvals")
+                else await self._approvals.list_active_pending()
+            )
+            resolved_id, matches = resolve_handle(
+                arg1,
+                [str(ap["id"]) for ap in open_aps],
+                prefix=PREFIX_APPROVAL,
+            )
+            if resolved_id is None and len(matches) > 1:
+                await self._channel.send_message(
+                    f"⚠️ **Ambiguous handle** · {format_ambiguous_handle_error(arg1, matches)}",
+                    text_mode="styled",
+                )
+                return
+
+            ap_id = resolved_id or (f"AP-{arg1}" if arg1.isdigit() else arg1.upper())
             decision = "approved" if cmd == "/approve" else "denied"
             resolved = await self._approvals.resolve_approval(
                 ap_id,
                 decision=decision,
-                resolved_by="signal:cmd",
+                resolved_by="messenger:cmd",
                 note=rest or None,
             )
             if resolved is None:
@@ -513,16 +561,15 @@ class InboundRouter:
             else:
                 open_approvals = await self._approvals.list_active_pending()
             open_asks: list[dict[str, Any]] = []
-            if self._polls is not None and hasattr(self._polls, "list_open_polls"):
-                open_asks = await self._polls.list_open_polls()
-            deferred_notices: list[dict[str, Any]] = []
-            if self._routing is not None and hasattr(self._routing, "list_deferred_notifications"):
-                deferred_notices = await self._routing.list_deferred_notifications(
-                    include_delivered=False
-                )
-            open_conversations: list[dict[str, Any]] = []
-            if self._db is not None and hasattr(self._db, "list_open_conversation_seeds"):
-                open_conversations = await self._db.list_open_conversation_seeds(limit=50)
+            if self._asks is not None and hasattr(self._asks, "list_open_asks"):
+                open_asks = await self._asks.list_open_asks()
+            parked_asks = [a for a in open_asks if a.get("status") == "parked"]
+            unread_informs: list[dict[str, Any]] = []
+            if self._informs is not None and hasattr(self._informs, "list_informs"):
+                all_unread = await self._informs.list_informs(unread_only=True, limit=50)
+                unread_informs = [
+                    it for it in all_unread if it.get("delivery_status") != "suppressed"
+                ]
 
             chat_st = (
                 self._chat.status()
@@ -565,10 +612,10 @@ class InboundRouter:
             status_summary = compute_status_summary(
                 agents=agent_rows,
                 running_workflows=len(active_wf),
-                unread_notifications=len(deferred_notices),
+                unread_informs=len(unread_informs),
                 open_approvals=len(open_approvals),
                 open_asks=len(open_asks),
-                open_conversations=len(open_conversations),
+                parked_asks=len(parked_asks),
             )
             ribbon = format_status_ribbon(status_summary)
 
@@ -609,7 +656,9 @@ class InboundRouter:
             if open_asks:
                 bullets.append(f"• **Asks:** {len(open_asks)}")
                 for ak in open_asks[:5]:
-                    bullets.append(f"  • `{ak['id']}` {str(ak.get('question', ''))[:100]}")
+                    bullets.append(
+                        f"  • `{short_handle(str(ak['id']))}` {str(ak.get('question', ''))[:100]}"
+                    )
             if active_wf:
                 bullets.append(f"• **Active workflows:** {len(active_wf)}")
                 for run in active_wf[:5]:
@@ -722,7 +771,7 @@ class InboundRouter:
                     )
                     return
             await self._route_chat_text(
-                self._channel.name,
+                "messenger",
                 queued_text,
                 attachments=attachments,
             )
@@ -792,7 +841,7 @@ class InboundRouter:
                 return
             res = await self._routing.park_pending(reason="signal:/park")
             await self._channel.send_message(
-                f"🅿️ **Parked** · {res['parked_approvals']} approval(s), {res['parked_polls']} ask/poll(s) (TTL paused).",
+                f"🅿️ **Parked** · {res['parked_approvals']} approval(s), {res['parked_asks']} ask(s) (TTL paused).",
                 text_mode="styled",
             )
             return
@@ -806,11 +855,11 @@ class InboundRouter:
             res = await self._routing.unpark_all(trigger="signal:/unpark")
             if (
                 res["resumed_approvals"] == 0
-                and res["resumed_polls"] == 0
-                and res["deferred_notifications"] == 0
+                and res["resumed_asks"] == 0
+                and res.get("flushed_informs", 0) == 0
             ):
                 await self._channel.send_message(
-                    "ℹ️ **Nothing parked** · 0 parked requests, 0 deferred notices.",
+                    "ℹ️ **Nothing parked** · 0 parked requests, 0 queued informs.",
                     text_mode="styled",
                 )
             return
@@ -901,7 +950,7 @@ class InboundRouter:
                 )
             else:
                 ap = res.get("approval") or {}
-                ap_id = ap.get("id", "?")
+                ap_id = short_handle(str(ap.get("id", "?")))
                 await self._log_system_event(
                     f"Principal ran `{text}` -> HIGH-RISK approval {ap_id} created"
                 )
@@ -917,16 +966,17 @@ class InboundRouter:
         if not pending:
             return False
         if len(pending) > 1:
-            ids = ", ".join(p["id"] for p in pending[:5])
+            ids = ", ".join(short_handle(str(p["id"])) for p in pending[:5])
             await self._channel.send_message(
                 f"⚠️ {len(pending)} approvals pending ({ids}) — react 👍/👎, swipe-reply, or use /approve <ID>."
             )
             return True
 
         ap = pending[0]
+        ap_handle = short_handle(str(ap["id"]))
         if ap["risk"] == "high":
             await self._channel.send_message(
-                f"⚠️ [{ap['id']}] is HIGH RISK — refusing bare '{bare_word}'. React 👍/👎 on the approval message, swipe-reply to it, or use /approve {ap['id']}."
+                f"⚠️ [{ap_handle}] is HIGH RISK — refusing bare '{bare_word}'. React 👍/👎 on the approval message, swipe-reply to it, or use /approve {ap_handle}."
             )
             return True
 
@@ -936,7 +986,7 @@ class InboundRouter:
             age_s = (datetime.now(timezone.utc) - created_dt).total_seconds()
             if age_s > self._cfg.bare_approval_max_age_seconds:
                 await self._channel.send_message(
-                    f"⚠️ [{ap['id']}] is older than 5m — confirm with 👍/👎, swipe-reply, or /approve {ap['id']}."
+                    f"⚠️ [{ap_handle}] is older than 5m — confirm with 👍/👎, swipe-reply, or /approve {ap_handle}."
                 )
                 return True
 
@@ -944,7 +994,7 @@ class InboundRouter:
         resolved = await self._approvals.resolve_approval(
             ap["id"],
             decision=decision,
-            resolved_by="signal:bare",
+            resolved_by="messenger:bare",
         )
         if resolved is not None:
             outcome_msg = format_approval_outcome(
@@ -952,7 +1002,7 @@ class InboundRouter:
             )
             await self._channel.send_message(outcome_msg, text_mode="styled")
             await self._log_system_event(
-                f"Principal bare-replied '{bare_word}' -> {decision} on {resolved['id']} "
+                f"Principal bare-replied '{bare_word}' -> {decision} on {short_handle(str(resolved['id']))} "
                 f"({resolved['title']})"
             )
         return True
@@ -962,7 +1012,7 @@ class InboundRouter:
         event: InboundEvent,
         voice_att: InboundAttachment,
     ) -> None:
-        if event.channel == "signal":
+        if event.channel in ("signal", "messenger"):
             await self._channel.send_reaction("🎵", event.envelope_ts)
         result = await self._media.transcribe_voice_note(
             self._channel,
@@ -1105,7 +1155,6 @@ class InboundRouter:
         if self._chat is not None and self._chat.is_active and self._chat.is_busy:
             steer_text = text
             steer_atts = list(attachments) if attachments else []
-            # Preserve chronological ordering if bubbles buffered during WAKING
             if self._coalesce_texts or self._coalesce_attachments:
                 buffered_text = "\n\n".join(self._coalesce_texts)
                 steer_text = "\n\n".join(p for p in (buffered_text, steer_text) if p)
@@ -1199,14 +1248,39 @@ class InboundRouter:
         )
         await task
 
-    async def _consume_seed(self, sent_ts: int) -> dict[str, Any] | None:
-        row = await self._db.pool.fetchrow(
-            """
-            UPDATE principal_conversation_seeds
-            SET consumed_at = now()
-            WHERE sent_ts = $1 AND consumed_at IS NULL AND expires_at > now()
-            RETURNING id, sent_ts, channel, source, topic, message, context_ref
-            """,
-            sent_ts,
-        )
-        return dict(row) if row is not None else None
+    async def _consume_inform_seed(self, sent_ts: int) -> dict[str, Any] | None:
+        """Look up a quoted inform via principal_message_refs, mark read, and extract seed context."""
+        inform: dict[str, Any] | None = None
+        if self._informs is not None:
+            inform = await self._informs.get_inform_by_message_ref("messenger", str(sent_ts))
+            if inform is not None:
+                await self._informs.mark_read(str(inform["id"]), read_channel="messenger")
+        elif self._db is not None and hasattr(self._db, "lookup_message_ref"):
+            ref = await self._db.lookup_message_ref("messenger", str(sent_ts))
+            if ref is not None and ref.get("target_kind") == "inform":
+                row = await self._db.pool.fetchrow(
+                    "SELECT * FROM principal_informs WHERE id = $1",
+                    str(ref["target_id"]),
+                )
+                inform = dict(row) if row is not None else None
+
+        if inform is None:
+            return None
+
+        raw_seed = inform.get("conversation_seed")
+        if isinstance(raw_seed, dict):
+            return {
+                "id": inform["id"],
+                "source": inform.get("source") or "inform",
+                "topic": str(raw_seed.get("topic") or inform.get("title") or "Inform"),
+                "message": str(inform.get("body") or ""),
+                "context_ref": raw_seed.get("context_ref") or {},
+                "system_hint": raw_seed.get("system_hint"),
+            }
+        return {
+            "id": inform["id"],
+            "source": inform.get("source") or "inform",
+            "topic": str(inform.get("title") or inform.get("source") or "Inform"),
+            "message": str(inform.get("body") or ""),
+            "context_ref": {},
+        }

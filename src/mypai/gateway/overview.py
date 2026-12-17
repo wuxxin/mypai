@@ -13,13 +13,13 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 
-from mypai.defaults import DEFAULT_DEFERRED_DIGEST_MAX_ITEMS
 from mypai.gateway.approvals import ApprovalService
+from mypai.gateway.asks import AskService
 from mypai.gateway.backends import ChatController, WorkflowTrigger
 from mypai.gateway.channels.base import ChannelAdapter
 from mypai.gateway.config import GatewayConfig
 from mypai.gateway.db import GatewayDatabase
-from mypai.gateway.polls import PollService
+from mypai.gateway.informs import InformService
 from mypai.gateway.presence import PrincipalPresenceState
 from mypai.gateway.routing import PrincipalRoutingEngine
 from mypai.gateway.ui_assets import (
@@ -161,12 +161,12 @@ def compute_status_summary(
     *,
     agents: list[dict[str, Any]],
     running_workflows: int,
-    unread_notifications: int,
-    open_approvals: int,
-    open_asks: int,
-    open_conversations: int,
+    unread_informs: int = 0,
+    open_approvals: int = 0,
+    open_asks: int = 0,
+    parked_asks: int = 0,
 ) -> dict[str, int]:
-    """Compute the canonical 4-bucket status counts shared across /v1/overview, :22085/ui, and Signal /status."""
+    """Compute canonical status counts shared across /v1/overview, :22085/ui, and Signal /status."""
     running = 0
     idle = 0
     for agent in agents:
@@ -184,25 +184,24 @@ def compute_status_summary(
         "running": running,
         "running_workflows": int(running_workflows),
         "idle": idle,
-        "unread_notifications": int(unread_notifications),
+        "unread_informs": int(unread_informs),
         "open_approvals": int(open_approvals),
         "open_asks": int(open_asks),
-        "open_conversations": int(open_conversations),
+        "parked_asks": int(parked_asks),
     }
 
 
 def format_status_ribbon(summary: dict[str, int]) -> str:
-    """Render the canonical 4-bucket compact status ribbon."""
+    """Render the canonical compact status ribbon."""
     running = int(summary.get("running", 0))
     running_wf = int(summary.get("running_workflows", 0))
     idle = int(summary.get("idle", 0))
-    unread_notif = int(summary.get("unread_notifications", 0))
+    unread_informs = int(summary.get("unread_informs", 0))
     open_approvals = int(summary.get("open_approvals", 0))
     open_asks = int(summary.get("open_asks", 0))
-    open_convs = int(summary.get("open_conversations", 0))
     return (
         f"🤖 {running}({running_wf})/{idle} | "
-        f"🔔 {unread_notif} · 🟡 {open_approvals} · ❓ {open_asks} · 💬 {open_convs}"
+        f"🔔 {unread_informs} · 🟡 {open_approvals} · ❓ {open_asks}"
     )
 
 
@@ -212,18 +211,19 @@ async def build_overview(
     db: GatewayDatabase | None,
     channel: ChannelAdapter,
     approvals: ApprovalService,
-    polls: PollService | None,
-    chat: ChatController | None,
-    sessions: NamedSessionManager | None,
-    presence: PrincipalPresenceState | None,
-    routing: PrincipalRoutingEngine | None,
-    workflows: WorkflowTrigger | None,
+    asks: AskService | None = None,
+    informs: InformService | None = None,
+    chat: ChatController | None = None,
+    sessions: NamedSessionManager | None = None,
+    presence: PrincipalPresenceState | None = None,
+    routing: PrincipalRoutingEngine | None = None,
+    workflows: WorkflowTrigger | None = None,
     started_at: datetime,
     probe_external: bool = True,
     include_host: bool = True,
     last_event_ts: str | None = None,
 ) -> dict[str, Any]:
-    """Assemble the control-plane snapshot for GET /v1/overview and GET /ui/overview."""
+    """Assemble the unified control-plane snapshot for GET /v1/overview and GET /ui/overview."""
     now = datetime.now(timezone.utc)
     uptime_s = round((now - started_at).total_seconds(), 1)
 
@@ -296,7 +296,7 @@ async def build_overview(
         if isinstance(probes[7], dict):
             mypai_procs = probes[7]
 
-    # Collect open approvals, polls/asks, deferred digest, and recent routing events
+    # Collect open approvals, asks, informs, and recent gateway events
     open_approvals: list[dict[str, Any]] = []
     if hasattr(approvals, "list_open_approvals"):
         try:
@@ -309,21 +309,30 @@ async def build_overview(
         except Exception:
             open_approvals = []
 
-    open_polls: list[dict[str, Any]] = []
-    if polls is not None and hasattr(polls, "list_open_polls"):
+    open_asks: list[dict[str, Any]] = []
+    if asks is not None and hasattr(asks, "list_open_asks"):
         try:
-            open_polls = await polls.list_open_polls()
+            open_asks = await asks.list_open_asks()
         except Exception:
-            open_polls = []
+            open_asks = []
+    parked_asks = [a for a in open_asks if a.get("status") == "parked"]
 
-    deferred_notifications: list[dict[str, Any]] = []
-    if routing is not None:
+    recent_informs: list[dict[str, Any]] = []
+    work_complete_enabled = bool(config.routing.work_complete_enabled)
+    if informs is not None:
         try:
-            deferred_notifications = await routing.list_deferred_notifications(
-                include_delivered=False, limit=DEFAULT_DEFERRED_DIGEST_MAX_ITEMS
-            )
+            recent_informs = await informs.list_informs(limit=50)
         except Exception:
-            deferred_notifications = []
+            recent_informs = []
+        try:
+            work_complete_enabled = await informs.is_work_complete_enabled()
+        except Exception:
+            pass
+    unread_informs = [
+        it
+        for it in recent_informs
+        if it.get("read_at") is None and it.get("delivery_status") != "suppressed"
+    ]
 
     recent_events: list[dict[str, Any]] = []
     if db is not None and hasattr(db, "fetch_recent_gateway_events"):
@@ -332,14 +341,6 @@ async def build_overview(
             recent_events = [_serialize_event(r) for r in rows]
         except Exception:
             recent_events = []
-
-    open_conversations: list[dict[str, Any]] = []
-    if db is not None and hasattr(db, "list_open_conversation_seeds"):
-        try:
-            conv_rows = await db.list_open_conversation_seeds(limit=50)
-            open_conversations = [_serialize_event(r) for r in conv_rows]
-        except Exception:
-            open_conversations = []
 
     # Build unified flat `ps`-like agents & sessions table
     agents: list[dict[str, Any]] = []
@@ -456,7 +457,7 @@ async def build_overview(
             }
         )
 
-    # Combine pending & parked approvals + asks/polls into one clean view
+    # Combine pending & parked approvals + asks into one clean view
     open_requests: list[dict[str, Any]] = []
     for ap in open_approvals:
         open_requests.append(
@@ -468,44 +469,52 @@ async def build_overview(
                 "source": ap.get("source", ""),
                 "title": ap.get("title", ""),
                 "summary": ap.get("summary", ""),
+                "ui_surface": ap.get("ui_surface"),
                 "llm": (ap.get("metadata") or {}).get("llm")
                 if isinstance(ap.get("metadata"), dict)
                 else None,
                 "session_id": ap.get("session_id"),
                 "session_title": ap.get("session_title"),
+                "target_channel": ap.get("target_channel"),
                 "routing_target": ap.get("routing_target") or ap.get("channel"),
+                "routing_reason": ap.get("routing_reason"),
                 "delegated_to": ap.get("delegated_to"),
                 "expires_at": ap.get("expires_at"),
+                "parked_expires_at": ap.get("parked_expires_at"),
                 "ttl_remaining_seconds": ap.get("ttl_remaining_seconds"),
                 "created_at": ap.get("created_at"),
             }
         )
-    for pl in open_polls:
+    for ak in open_asks:
         open_requests.append(
             {
-                "id": pl["id"],
-                "kind": pl.get("kind") or "ask",
-                "status": pl.get("status", "pending"),
+                "id": ak["id"],
+                "kind": ak.get("kind") or "ask",
+                "status": ak.get("status", "pending"),
                 "risk": "normal",
-                "source": pl.get("source", ""),
-                "title": pl.get("question", ""),
-                "summary": pl.get("summary", ""),
-                "options": pl.get("options") or [],
-                "allow_multiple": bool(pl.get("allow_multiple", False)),
-                "llm": (pl.get("metadata") or {}).get("llm")
-                if isinstance(pl.get("metadata"), dict)
+                "source": ak.get("source", ""),
+                "title": ak.get("question", ""),
+                "summary": ak.get("summary", ""),
+                "options": ak.get("options") or [],
+                "allow_multiple": bool(ak.get("allow_multiple", False)),
+                "ui_surface": ak.get("ui_surface"),
+                "llm": (ak.get("metadata") or {}).get("llm")
+                if isinstance(ak.get("metadata"), dict)
                 else None,
-                "session_id": pl.get("session_id"),
-                "session_title": pl.get("session_title"),
-                "routing_target": pl.get("routing_target") or pl.get("channel"),
-                "delegated_to": pl.get("delegated_to"),
-                "expires_at": pl.get("expires_at"),
-                "ttl_remaining_seconds": pl.get("ttl_remaining_seconds"),
-                "created_at": pl.get("created_at"),
+                "session_id": ak.get("session_id"),
+                "session_title": ak.get("session_title"),
+                "target_channel": ak.get("target_channel"),
+                "routing_target": ak.get("routing_target") or ak.get("channel"),
+                "routing_reason": ak.get("routing_reason"),
+                "delegated_to": ak.get("delegated_to"),
+                "expires_at": ak.get("expires_at"),
+                "parked_expires_at": ak.get("parked_expires_at"),
+                "ttl_remaining_seconds": ak.get("ttl_remaining_seconds"),
+                "created_at": ak.get("created_at"),
             }
         )
 
-    # Collect last 15 resolved approvals & asks for Tab 1 Recent History
+    # Collect last 15 resolved approvals & asks for Recent History
     recent_history: list[dict[str, Any]] = []
     _open_statuses = {"pending", "parked"}
     if hasattr(approvals, "list_approvals"):
@@ -530,27 +539,27 @@ async def build_overview(
                     )
         except Exception:
             pass
-    if polls is not None and hasattr(polls, "list_polls"):
+    if asks is not None and hasattr(asks, "list_asks"):
         try:
-            all_pls = await polls.list_polls()
-            for pl in all_pls:
-                if str(pl.get("status") or "") not in _open_statuses:
-                    ans = pl.get("answer")
-                    if not ans and pl.get("selected_options"):
-                        ans = ", ".join(str(x) for x in pl["selected_options"])
+            all_asks = await asks.list_asks()
+            for ak in all_asks:
+                if str(ak.get("status") or "") not in _open_statuses:
+                    ans = ak.get("answer")
+                    if not ans and ak.get("selected_options"):
+                        ans = ", ".join(str(x) for x in ak["selected_options"])
                     recent_history.append(
                         {
-                            "id": pl["id"],
-                            "kind": pl.get("kind") or "ask",
-                            "status": pl.get("status", ""),
+                            "id": ak["id"],
+                            "kind": ak.get("kind") or "ask",
+                            "status": ak.get("status", ""),
                             "risk": "normal",
-                            "source": pl.get("source", ""),
-                            "title": pl.get("question", ""),
-                            "resolved_by": pl.get("resolved_by"),
-                            "resolved_at": pl.get("resolved_at") or pl.get("created_at"),
+                            "source": ak.get("source", ""),
+                            "title": ak.get("question", ""),
+                            "resolved_by": ak.get("resolved_by"),
+                            "resolved_at": ak.get("resolved_at") or ak.get("created_at"),
                             "note": ans,
-                            "session_id": pl.get("session_id"),
-                            "session_title": pl.get("session_title"),
+                            "session_id": ak.get("session_id"),
+                            "session_title": ak.get("session_title"),
                         }
                     )
         except Exception:
@@ -626,12 +635,13 @@ async def build_overview(
     status_summary = compute_status_summary(
         agents=agents,
         running_workflows=len(active_runs),
-        unread_notifications=len(deferred_notifications),
+        unread_informs=len(unread_informs),
         open_approvals=len(open_approvals),
-        open_asks=len(open_polls),
-        open_conversations=len(open_conversations),
+        open_asks=len(open_asks),
+        parked_asks=len(parked_asks),
     )
     status_ribbon = format_status_ribbon(status_summary)
+    presence_snap = presence.snapshot(now) if presence is not None else {}
 
     return {
         "generated_at": iso_utc(now),
@@ -641,12 +651,18 @@ async def build_overview(
         "status_ribbon": status_ribbon,
         "daemons": daemons,
         "inference": inference,
-        "presence": presence.snapshot(now) if presence is not None else {},
+        "presence": presence_snap,
+        "last_interaction_channel": presence.last_interaction_channel
+        if presence is not None
+        else "desktop",
+        "work_complete_enabled": work_complete_enabled,
         "agents": agents,
+        "informs": recent_informs,
+        "asks": open_asks,
+        "parked_asks": parked_asks,
+        "approvals": open_approvals,
         "open_requests": open_requests,
         "recent_history": recent_history,
-        "open_conversations": open_conversations,
-        "deferred_notifications": deferred_notifications,
         "events": recent_events,
         "telemetry": telemetry,
         "mypai_units": mypai_units,

@@ -13,9 +13,13 @@ from starlette.testclient import TestClient
 
 from mypai.gateway.api import create_http_app
 from mypai.gateway.approvals import ApprovalService
+from mypai.gateway.attachments import AttachmentStore
 from mypai.gateway.channels.base import InboundAttachment, OutboundResult
 from mypai.gateway.config import GatewayConfig
 from mypai.gateway.db import GatewayDatabase
+from mypai.gateway.ids import PREFIX_APPROVAL, is_valid_entity_id, short_handle
+from mypai.gateway.informs import InformService
+from mypai.gateway.presence import PrincipalPresenceState
 from tests.unit.gateway_stubs import StubChatController
 
 TEST_DSN = "postgresql://mypai@127.0.0.1:5432/mypai_gateway"
@@ -100,7 +104,7 @@ async def live_db() -> Any:
     # Clean test rows before & after
     async def _cleanup() -> None:
         await db.pool.execute("DELETE FROM principal_approvals WHERE source LIKE 'test:%'")
-        await db.pool.execute("DELETE FROM principal_conversation_seeds WHERE source LIKE 'test:%'")
+        await db.pool.execute("DELETE FROM principal_informs WHERE source LIKE 'test:%'")
         await db.pool.execute(
             "DELETE FROM principal_outbound_dedup WHERE idempotency_key LIKE 'test:%'"
         )
@@ -132,9 +136,10 @@ async def test_concurrent_double_tap_approval_race_fires_callback_once(
             title="Deploy prod",
             summary="Push v2.0",
             mode="async",
-            callback_url="http://callback.local/hook",
+            callback_url="http://127.0.0.1:9999/hook",
             ttl_seconds=60,
         )
+        assert is_valid_entity_id(ap["id"], prefix=PREFIX_APPROVAL)
         r1, r2 = await asyncio.gather(
             svc.resolve_approval(ap["id"], decision="approved", resolved_by="signal:reaction"),
             svc.resolve_approval(ap["id"], decision="denied", resolved_by="terminal"),
@@ -174,12 +179,13 @@ async def test_wait_mode_unblocks_via_listen_and_reaper_expires(live_db: Gateway
         assert final["status"] == "approved"
         assert final["resolved_by"] == "signal:reaction"
 
-        # Test TTL reaper on an already-overdue approval
+        # Test TTL reaper on an overdue expire-policy approval
         ap2 = await svc.create_approval(
             source="test:reaper",
             title="Stale request",
             summary="Should expire",
             mode="async",
+            on_timeout="expire",
             ttl_seconds=1,
         )
         await live_db.pool.execute(
@@ -188,22 +194,28 @@ async def test_wait_mode_unblocks_via_listen_and_reaper_expires(live_db: Gateway
         )
         expired = await svc.reap_expired()
         assert any(item["id"] == ap2["id"] for item in expired)
-        assert any(f"⏱️ **{ap2['id']}** expired" in m["text"] for m in ch.sent)
+        assert any(f"⏱️ **{short_handle(ap2['id'])}** expired" in m["text"] for m in ch.sent)
     finally:
         await svc.stop()
 
 
 @pytest.mark.asyncio
-async def test_http_api_auth_notify_approvals_and_seeds(live_db: GatewayDatabase) -> None:
+async def test_http_api_auth_informs_and_approvals(live_db: GatewayDatabase) -> None:
     cfg = GatewayConfig(bearer_token="super-secret-token")
     ch = _MockChannel()
     svc = ApprovalService(cfg, live_db, ch)
+    pres = PrincipalPresenceState(cfg.presence, db=live_db)
+    store = AttachmentStore(cfg, live_db)
+    informs = InformService(cfg, live_db, ch, store, pres)
     chat = StubChatController()
     app = create_http_app(
         config=cfg,
         db=live_db,
         channel=ch,
         approvals=svc,
+        informs=informs,
+        attachments=store,
+        presence=pres,
         chat=chat,
         bridge_callback_token="desktop-bridge-cb-secret",
     )
@@ -218,20 +230,22 @@ async def test_http_api_auth_notify_approvals_and_seeds(live_db: GatewayDatabase
         assert h.json()["ok"] is True
 
         # Missing / wrong bearer rejected
-        assert (await client.post("/v1/notifications", json={"text": "x"})).status_code == 401
+        assert (await client.post("/v1/informs", json={"body": "x"})).status_code == 401
         assert (
             await client.post(
-                "/v1/notifications",
-                json={"text": "x"},
+                "/v1/informs",
+                json={"body": "x"},
                 headers={"Authorization": "Bearer wrong"},
             )
         ).status_code == 403
 
-        # Notify works
+        # Inform works
         n = await client.post(
-            "/v1/notifications", json={"text": "hello principal"}, headers=headers
+            "/v1/informs",
+            json={"source": "test:inform", "body": "hello principal"},
+            headers=headers,
         )
-        assert n.status_code == 200
+        assert n.status_code == 201
         assert n.json()["ok"] is True
 
         # Async approval + resolve + conflict on second resolve
@@ -247,6 +261,7 @@ async def test_http_api_auth_notify_approvals_and_seeds(live_db: GatewayDatabase
         )
         assert ap_resp.status_code == 202
         ap_id = ap_resp.json()["id"]
+        assert is_valid_entity_id(ap_id, prefix=PREFIX_APPROVAL)
 
         # Agent token cannot self-approve; desktop-bridge callback token resolves
         assert (
@@ -272,20 +287,24 @@ async def test_http_api_auth_notify_approvals_and_seeds(live_db: GatewayDatabase
         )
         assert res2.status_code == 409
 
-        # Conversation seed
+        # Inform with conversation_seed (replaces retired /v1/conversations/start)
         seed = await client.post(
-            "/v1/conversations/start",
+            "/v1/informs",
             json={
                 "source": "test:seed",
-                "topic": "Morning brief",
-                "message": "Good morning — 3 items ready.",
-                "context_ref": {"digest_id": 42},
+                "title": "Morning brief",
+                "body": "Good morning — 3 items ready.",
+                "conversation_seed": {
+                    "topic": "Morning brief",
+                    "context_ref": {"digest_id": 42},
+                },
             },
             headers=headers,
         )
         assert seed.status_code == 201
-        assert seed.json()["seed_id"] is not None
+        assert seed.json()["inform_id"].startswith("IN-")
 
+    await informs.stop()
     await svc.stop()
 
 
@@ -301,5 +320,5 @@ def test_bearer_fail_closed_when_unconfigured() -> None:
         chat=chat,
     )
     with TestClient(app) as tc:
-        resp = tc.post("/v1/notifications", json={"text": "hi"})
+        resp = tc.post("/v1/informs", json={"body": "hi"})
         assert resp.status_code == 503

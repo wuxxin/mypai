@@ -273,10 +273,10 @@ class _FakeDb:
         ]
 
 
-def test_presence_silent_hours_and_desktop_mobile_resolution() -> None:
+def test_presence_silent_hours_and_desktop_messenger_resolution() -> None:
     cfg = PresenceConfig(
         desktop_idle_afk_seconds=300,
-        mobile_silent_hours=SilentHoursConfig(
+        messenger_silent_hours=SilentHoursConfig(
             enabled=True, timezone="UTC", start="23:00", end="07:30"
         ),
         high_risk_bypass_silent_hours=True,
@@ -286,31 +286,31 @@ def test_presence_silent_hours_and_desktop_mobile_resolution() -> None:
     day = datetime(2026, 12, 7, 14, 0, tzinfo=timezone.utc)
     night = datetime(2026, 12, 7, 23, 30, tzinfo=timezone.utc)
 
-    # Desktop offline: day -> signal; night -> deferred/parked; high-risk -> signal (bypass)
-    assert pres.resolve_notification_target(now=day) == "signal"
-    assert pres.resolve_interactive_target(now=day) == "signal"
-    assert pres.resolve_notification_target(now=night) == "deferred"
+    # Desktop offline: day -> messenger; night -> deferred/parked; high-risk -> messenger (bypass)
+    assert pres.resolve_inform_target(now=day) == ("messenger", "sticky_messenger")
+    assert pres.resolve_interactive_target(now=day) == "messenger"
+    assert pres.resolve_inform_target(now=night) == ("deferred", "silent_hours_deferred")
     assert pres.resolve_interactive_target(now=night) == "parked"
-    assert pres.resolve_interactive_target(high_risk=True, now=night) == "signal"
+    assert pres.resolve_interactive_target(high_risk=True, now=night) == "messenger"
 
     # Desktop becomes active -> AFK-to-active returns True and flips target to desktop; high-risk -> cc_both
     flipped = pres.update_desktop_state(active=True, idle_ms=5000, now=day)
     assert flipped is True
-    assert pres.resolve_notification_target(now=day) == "desktop"
+    assert pres.resolve_inform_target(now=day) == ("desktop", "desktop_present")
     assert pres.resolve_interactive_target(now=day) == "desktop"
     assert pres.resolve_interactive_target(high_risk=True, now=day) == "cc_both"
 
-    # Newer mobile input flips preference to mobile during non-silent hours
+    # Real messenger interaction engages sticky_messenger during non-silent hours
     later = datetime(2026, 12, 7, 14, 5, tzinfo=timezone.utc)
-    pres.record_mobile_input(now=later)
-    assert pres.preferred_channel(now=later) == "mobile"
-    assert pres.resolve_interactive_target(now=later) == "signal"
+    pres.record_messenger_input(now=later)
+    assert pres.preferred_channel(now=later) == "messenger"
+    assert pres.resolve_interactive_target(now=later) == "messenger"
 
-    # Manual DND parks normal items and defers normal notifications
+    # Manual DND parks normal items and defers normal informs
     pres.set_manual_dnd(True, duration_seconds=600, now=later)
-    assert pres.resolve_notification_target(now=later) == "deferred"
+    assert pres.resolve_inform_target(now=later) == ("deferred", "dnd_deferred")
     assert pres.resolve_interactive_target(now=later) == "parked"
-    assert pres.resolve_interactive_target(high_risk=True, now=later) == "signal"
+    assert pres.resolve_interactive_target(high_risk=True, now=later) == "cc_both"
 
 
 def test_parse_controller_verdict_strict_and_ask_rule_bar() -> None:
@@ -380,7 +380,18 @@ async def test_routing_engine_delegation_high_risk_and_timeout_failsafe() -> Non
     assert ap_norm["resolved_by"] == "controller:peer-controller"
     assert len(sessions.calls) == 1
 
-    # 3. Controller deny_adjust denies AND notifies principal
+    # 3. Controller deny_adjust denies AND informs principal on active desktop
+    from mypai.gateway.attachments import AttachmentStore
+    from mypai.gateway.informs import InformService
+
+    informs = InformService(
+        cfg,
+        None,
+        cast(Any, ch),
+        AttachmentStore(cfg, None),
+        pres,
+        desktop_bridge=desktop,
+    )
     sessions_deny = _FakeSessions('{"decision": "deny_adjust", "reason": "Use --check only"}')
     engine_deny = PrincipalRoutingEngine(
         cfg,
@@ -389,6 +400,7 @@ async def test_routing_engine_delegation_high_risk_and_timeout_failsafe() -> Non
         cast(Any, approvals),
         None,
         pres,
+        informs=informs,
         sessions=cast(Any, sessions_deny),
         desktop_bridge=desktop,
     )
@@ -728,7 +740,9 @@ async def test_stateless_oneshot_peer_controller_and_sla_failsafe(tmp_path: Path
 
 
 def test_neutral_gateway_routes_a2ui_hook_and_status_ribbon() -> None:
-    """Verify /v1/{notifications,asks,conversations}, retired /v1/{notify,polls}, a2ui/ui_surface, and 4-bucket ribbon."""
+    """Verify /v1/{informs,asks}, retired /v1/{notifications,deferred,conversations,notify,polls}, and ribbon."""
+    from mypai.gateway.attachments import AttachmentStore
+    from mypai.gateway.informs import InformService
     from mypai.gateway.overview import format_status_ribbon
 
     cfg = GatewayConfig(bearer_token="secret-bearer")
@@ -737,13 +751,19 @@ def test_neutral_gateway_routes_a2ui_hook_and_status_ribbon() -> None:
     approvals = _FakeApprovals()
     pres = PrincipalPresenceState(cfg.presence)
     pres.update_desktop_state(active=False, locked=True)
-    routing = PrincipalRoutingEngine(cfg, None, cast(Any, ch), cast(Any, approvals), None, pres)
+    store = AttachmentStore(cfg, None)
+    informs = InformService(cfg, None, cast(Any, ch), store, pres)
+    routing = PrincipalRoutingEngine(
+        cfg, None, cast(Any, ch), cast(Any, approvals), None, pres, informs=informs
+    )
     sessions = _FakeSessions()
     app = create_http_app(
         config=cfg,
         db=cast(Any, db),
         channel=cast(Any, ch),
         approvals=cast(Any, approvals),
+        informs=informs,
+        attachments=store,
         chat=StubChatController(),
         sessions=cast(Any, sessions),
         presence=pres,
@@ -760,35 +780,45 @@ def test_neutral_gateway_routes_a2ui_hook_and_status_ribbon() -> None:
     # Retired routes return 404
     assert client.post("/v1/notify", headers=hdrs, json={"text": "old"}).status_code == 404
     assert client.get("/v1/polls", headers=hdrs).status_code == 404
+    assert client.post("/v1/notifications", headers=hdrs, json={"text": "old"}).status_code == 404
+    assert client.get("/v1/deferred", headers=hdrs).status_code == 404
+    assert client.get("/v1/conversations", headers=hdrs).status_code == 404
+    assert (
+        client.post(
+            "/v1/conversations/start", headers=hdrs, json={"topic": "t", "message": "m"}
+        ).status_code
+        == 404
+    )
 
-    # Neutral /v1/notifications with reserved ui_surface
-    r_notif = client.post(
-        "/v1/notifications",
+    # Unified /v1/informs with ui_surface
+    r_inf = client.post(
+        "/v1/informs",
         headers=hdrs,
         json={
-            "text": "Hello neutral",
+            "body": "Hello unified inform",
             "ui_surface": {"version": "a2ui/0.8", "surface_id": "card-1", "components": []},
         },
     )
-    assert r_notif.status_code == 200
-    assert r_notif.json()["ok"] is True
-    assert r_notif.json()["ui_surface"]["surface_id"] == "card-1"
+    assert r_inf.status_code == 201
+    assert r_inf.json()["ok"] is True
+    assert r_inf.json()["inform_id"].startswith("IN-")
 
-    assert client.get("/v1/notifications", headers=hdrs).status_code == 200
+    assert client.get("/v1/informs", headers=hdrs).status_code == 200
     assert client.get("/v1/asks", headers=hdrs).status_code == 200
-    assert client.get("/v1/conversations", headers=hdrs).status_code == 200
 
-    # Unified /v1/overview schema + 4-bucket status ribbon
+    # Unified /v1/overview schema + status ribbon
     r_ov = client.get("/v1/overview", headers=hdrs)
     assert r_ov.status_code == 200
     ov = r_ov.json()
     assert "status_summary" in ov and "status_ribbon" in ov
+    assert "informs" in ov and "asks" in ov and "parked_asks" in ov
+    assert "work_complete_enabled" in ov and "last_interaction_channel" in ov
+    assert "deferred_notifications" not in ov and "open_conversations" not in ov
     assert ov["status_ribbon"] == format_status_ribbon(ov["status_summary"])
     assert ov["status_ribbon"].startswith("🤖 ")
     assert "🔔 " in ov["status_ribbon"]
     assert "🟡 " in ov["status_ribbon"]
     assert "❓ " in ov["status_ribbon"]
-    assert "💬 " in ov["status_ribbon"]
     for agent in ov["agents"]:
         assert agent["type"] in {
             "workflow",

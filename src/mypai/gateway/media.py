@@ -1,4 +1,4 @@
-"""Attachment staging (~/agent-shared/inbox/signal) and Whisper STT (:21080)."""
+"""Attachment staging (AttachmentStore / principal_attachments) and Whisper STT / Kokoro TTS."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from pathlib import Path
 import httpx
 
 from mypai.defaults import DEFAULT_TTS_MODEL, DEFAULT_TTS_VOICE
+from mypai.gateway.attachments import AttachmentStore
 from mypai.gateway.channels.base import ChannelAdapter, InboundAttachment
 from mypai.gateway.config import GatewayConfig
 from mypai.gateway.db import GatewayDatabase
@@ -40,11 +41,18 @@ def format_duration_mmss(seconds: float | None) -> str:
     return f"{mins:02d}:{secs:02d}"
 
 
+def _normalize_source_channel(channel: str) -> str:
+    clean = channel.strip().lower()
+    if clean == "signal":
+        return "messenger"
+    return clean or "messenger"
+
+
 @dataclass(slots=True)
 class StagedAttachment:
-    """Metadata of a staged inbound attachment on disk (and in Postgres)."""
+    """Metadata of a staged inbound attachment on disk (and in principal_attachments)."""
 
-    id: int | None
+    id: str | None
     channel: str
     envelope_ts: int
     file_path: Path
@@ -65,17 +73,19 @@ class TranscriptionResult:
 
 
 class MediaPipeline:
-    """Downloads, validates, stages attachments and transcribes voice notes via Whisper."""
+    """Downloads, validates, stages attachments via AttachmentStore, and runs STT/TTS."""
 
     def __init__(
         self,
         config: GatewayConfig,
         db: GatewayDatabase | None,
         *,
+        attachments: AttachmentStore | None = None,
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
         self._cfg = config
         self._db = db
+        self._attachments = attachments or (AttachmentStore(config, db) if db is not None else None)
         self._owns_client = http_client is None
         self._client = http_client or httpx.AsyncClient(timeout=config.whisper_timeout_seconds)
 
@@ -91,7 +101,7 @@ class MediaPipeline:
         envelope_ts: int,
         persist_pending: bool = True,
     ) -> StagedAttachment:
-        """Download attachment, enforce 50 MiB cap, write to inbox_dir, record in Postgres."""
+        """Download attachment, enforce 50 MiB cap, and persist in AttachmentStore or inbox_dir."""
         if (
             attachment.size_bytes is not None
             and attachment.size_bytes > self._cfg.max_attachment_bytes
@@ -106,31 +116,33 @@ class MediaPipeline:
                 f"Attachment exceeds max size ({len(data)} > {self._cfg.max_attachment_bytes} bytes)"
             )
 
-        self._cfg.inbox_dir.mkdir(parents=True, exist_ok=True)
         safe_name = sanitize_filename(attachment.filename, attachment.content_type)
-        target = (self._cfg.inbox_dir / f"{envelope_ts}_{safe_name}").resolve()
-        target.write_bytes(data)
+        norm_channel = _normalize_source_channel(channel.name)
 
-        row_id: int | None = None
-        if persist_pending and self._db is not None:
-            row_id = await self._db.pool.fetchval(
-                """
-                INSERT INTO principal_pending_attachments
-                    (channel, envelope_ts, file_path, mime_type, size_bytes, expires_at)
-                VALUES ($1, $2, $3, $4, $5, now() + make_interval(secs => $6))
-                RETURNING id
-                """,
-                channel.name,
-                envelope_ts,
-                str(target),
-                attachment.content_type,
-                len(data),
-                float(self._cfg.attachment_ttl_seconds),
+        if persist_pending and self._attachments is not None and self._db is not None:
+            rec = await self._attachments.store_bytes(
+                data,
+                owner_kind="inbound",
+                owner_id=str(envelope_ts),
+                source_channel=norm_channel,
+                filename=safe_name,
+                mime_type=attachment.content_type,
+            )
+            return StagedAttachment(
+                id=rec.id,
+                channel=norm_channel,
+                envelope_ts=envelope_ts,
+                file_path=self._attachments.file_path(rec),
+                mime_type=rec.mime_type,
+                size_bytes=rec.size_bytes,
             )
 
+        self._cfg.inbox_dir.mkdir(parents=True, exist_ok=True)
+        target = (self._cfg.inbox_dir / f"{envelope_ts}_{safe_name}").resolve()
+        target.write_bytes(data)
         return StagedAttachment(
-            id=row_id,
-            channel=channel.name,
+            id=None,
+            channel=norm_channel,
             envelope_ts=envelope_ts,
             file_path=target,
             mime_type=attachment.content_type,
@@ -138,29 +150,25 @@ class MediaPipeline:
         )
 
     async def consume_pending_attachments(self, channel: str) -> list[StagedAttachment]:
-        """Atomically claim all unexpired, unconsumed pending attachments for a channel."""
-        if self._db is None:
+        """Atomically claim all unexpired, unconsumed inbound attachments for a channel."""
+        if self._attachments is None or self._db is None:
             return []
-        rows = await self._db.pool.fetch(
-            """
-            UPDATE principal_pending_attachments
-            SET consumed_at = now()
-            WHERE channel = $1 AND consumed_at IS NULL AND expires_at > now()
-            RETURNING id, channel, envelope_ts, file_path, mime_type, size_bytes
-            """,
-            channel,
-        )
-        return [
-            StagedAttachment(
-                id=row["id"],
-                channel=row["channel"],
-                envelope_ts=row["envelope_ts"],
-                file_path=Path(row["file_path"]),
-                mime_type=row["mime_type"],
-                size_bytes=row["size_bytes"],
+        norm_channel = _normalize_source_channel(channel)
+        records = await self._attachments.consume_unconsumed_inbound(norm_channel)
+        out: list[StagedAttachment] = []
+        for rec in records:
+            env_ts = int(rec.owner_id) if (rec.owner_id and rec.owner_id.isdigit()) else 0
+            out.append(
+                StagedAttachment(
+                    id=rec.id,
+                    channel=rec.source_channel,
+                    envelope_ts=env_ts,
+                    file_path=self._attachments.file_path(rec),
+                    mime_type=rec.mime_type,
+                    size_bytes=rec.size_bytes,
+                )
             )
-            for row in rows
-        ]
+        return out
 
     async def transcribe_voice_note(
         self,

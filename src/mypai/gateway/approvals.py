@@ -1,4 +1,4 @@
-"""Atomic SQL approval state machine, LISTEN/NOTIFY waiters, async callbacks, and TTL reaper."""
+"""Atomic SQL approval state machine, AP-<uuidv7> IDs, LISTEN/NOTIFY waiters & callbacks."""
 
 from __future__ import annotations
 
@@ -20,6 +20,8 @@ from mypai.gateway.channels.base import ChannelAdapter
 from mypai.gateway.config import GatewayConfig
 from mypai.gateway.db import GatewayDatabase
 from mypai.gateway.formatting import format_markdown_for_signal
+from mypai.gateway.ids import new_approval_id, short_handle, short_suffix
+from mypai.gateway.schemas import OnTimeoutPolicy, TargetChannel
 from mypai.gateway.workflow import parse_dagu_callback_url
 from mypai.rpc.process import iso_utc
 
@@ -28,7 +30,7 @@ log = logging.getLogger(__name__)
 
 def _row_to_dict(row: Any) -> dict[str, Any]:
     out = dict(row)
-    for key in ("created_at", "expires_at", "resolved_at", "parked_at"):
+    for key in ("created_at", "expires_at", "resolved_at", "parked_at", "parked_expires_at"):
         val = out.get(key)
         if isinstance(val, datetime):
             out[key] = iso_utc(val)
@@ -36,7 +38,7 @@ def _row_to_dict(row: Any) -> dict[str, Any]:
 
 
 def source_badge_emoji(source: str) -> str:
-    """Map an approval source tag to its compact Signal type emoji."""
+    """Map an approval source tag to its compact messenger type emoji."""
     lower = source.strip().lower()
     if lower.startswith(("dagu", "workflow")):
         return "⚡"
@@ -50,9 +52,9 @@ def source_badge_emoji(source: str) -> str:
 
 
 def format_approval_badge(approval: dict[str, Any]) -> str:
-    """Format an approval ID badge as ``AP-75⚡`` (keeping AP-75 unbroken)."""
+    """Format an approval ID badge as ``AP-3b7e⚡`` (trailing 4 hex chars)."""
     emoji = source_badge_emoji(str(approval.get("source") or ""))
-    return f"{approval['id']}{emoji}"
+    return f"{short_handle(str(approval['id']))}{emoji}"
 
 
 def dagu_run_url(
@@ -75,7 +77,7 @@ def format_approval_message(
     *,
     dagu_base_url: str = DEFAULT_DAGU_BASE_URL,
 ) -> str:
-    """Format a compact, Signal-styled prompt for a pending approval."""
+    """Format a compact, messenger-styled prompt for a pending approval."""
     is_high = approval["risk"] == "high"
     dot = "🔴" if is_high else "🟡"
     badge = format_approval_badge(approval)
@@ -88,11 +90,11 @@ def format_approval_message(
     if run_url:
         meta_lines.append(f"• **Run:** {run_url}")
 
-    num_hint = str(approval["id"]).removeprefix("AP-")
+    hint = short_suffix(str(approval["id"]))
     if is_high:
-        footer = f"*React 👍/👎, swipe-reply yes/no, or `/approve {num_hint}`*"
+        footer = f"*React 👍/👎, swipe-reply yes/no, or `/approve {hint}`*"
     else:
-        footer = f"*React 👍/👎, swipe-reply, or `/approve {num_hint}`*"
+        footer = f"*React 👍/👎, swipe-reply, or `/approve {hint}`*"
 
     return "\n\n".join([header, body, "\n".join(meta_lines), footer])
 
@@ -119,8 +121,44 @@ def format_approval_outcome(
     return line
 
 
+def resolve_approval_timeout_policy(
+    *,
+    risk: str,
+    on_timeout: OnTimeoutPolicy | None,
+    max_parked_seconds: int | None,
+    is_system_op: bool,
+    config: GatewayConfig,
+) -> tuple[OnTimeoutPolicy, int | None]:
+    """Compute canonical (on_timeout, max_parked_seconds) honoring spec §3B."""
+    if is_system_op:
+        if on_timeout == "park":
+            raise ValueError("system_ops approvals forbid on_timeout='park' (must expire)")
+        return "expire", None
+
+    if risk == "high":
+        eff_policy: OnTimeoutPolicy = on_timeout if on_timeout is not None else "expire"
+        if eff_policy == "park":
+            eff_max = (
+                max_parked_seconds
+                if max_parked_seconds is not None
+                else config.routing.default_high_risk_max_parked_seconds
+            )
+            return "park", eff_max
+        return "expire", None
+
+    eff_policy = on_timeout if on_timeout is not None else "park"
+    if eff_policy == "park":
+        eff_max = (
+            max_parked_seconds
+            if max_parked_seconds is not None
+            else config.routing.default_approval_max_parked_seconds
+        )
+        return "park", eff_max
+    return "expire", None
+
+
 class ApprovalService:
-    """Manages approval creation, atomic resolution, wait/async delivery, and TTL reaping."""
+    """Manages approval creation, atomic resolution, wait/async delivery, and lifecycle sweeps."""
 
     def __init__(
         self,
@@ -137,29 +175,20 @@ class ApprovalService:
         self._workflows = workflows
         self._owns_client = http_client is None
         self._client = http_client or httpx.AsyncClient(timeout=15.0)
-        self._reaper_task: asyncio.Task[None] | None = None
-        self._stop_event = asyncio.Event()
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._on_resolved: Any = None
 
     def set_on_resolved(self, callback: Any) -> None:
-        """Register an optional async callback(approval_dict) invoked on resolution."""
+        """Register an optional async callback(approval_dict) invoked on resolution or expiry."""
         self._on_resolved = callback
 
-    async def start(self) -> None:
-        self._stop_event.clear()
-        self._reaper_task = asyncio.create_task(self._reaper_loop(), name="approval-reaper")
-
     async def stop(self) -> None:
-        self._stop_event.set()
-        if self._reaper_task is not None:
-            self._reaper_task.cancel()
-            try:
-                await self._reaper_task
-            except asyncio.CancelledError:
-                pass
         for task in list(self._bg_tasks):
-            task.cancel()
+            if not task.done():
+                task.cancel()
+        if self._bg_tasks:
+            await asyncio.gather(*list(self._bg_tasks), return_exceptions=True)
+        self._bg_tasks.clear()
         if self._owns_client:
             await self._client.aclose()
 
@@ -167,6 +196,19 @@ class ApprovalService:
         task = asyncio.create_task(coro)
         self._bg_tasks.add(task)
         task.add_done_callback(self._bg_tasks.discard)
+
+    async def _save_ref(self, channel: str, external_id: str, approval_id: str) -> None:
+        if hasattr(self._db, "save_message_ref"):
+            try:
+                await self._db.save_message_ref(
+                    channel=channel,
+                    external_id=str(external_id),
+                    target_kind="approval",
+                    target_id=approval_id,
+                    is_primary=True,
+                )
+            except Exception:
+                log.debug("Could not save message ref for approval %s", approval_id, exc_info=True)
 
     async def create_approval(
         self,
@@ -177,10 +219,15 @@ class ApprovalService:
         risk: str = "normal",
         mode: str = "wait",
         ttl_seconds: int | None = None,
+        target_channel: TargetChannel = "auto",
+        routing_reason: str | None = None,
+        on_timeout: OnTimeoutPolicy | None = None,
+        max_parked_seconds: int | None = None,
         callback_url: str | None = None,
         action_hash: str | None = None,
         idempotency_key: str | None = None,
         metadata: dict[str, Any] | None = None,
+        ui_surface: dict[str, Any] | None = None,
         deliver: bool = True,
         parked: bool = False,
         routing_target: str | None = None,
@@ -189,7 +236,7 @@ class ApprovalService:
         session_id: str | None = None,
         session_title: str | None = None,
     ) -> dict[str, Any]:
-        """Insert an approval (pending or parked) and optionally notify the active channel."""
+        """Insert an approval (pending or parked) and optionally deliver to messenger."""
         if idempotency_key:
             existing = await self._db.pool.fetchrow(
                 "SELECT * FROM principal_approvals WHERE idempotency_key = $1",
@@ -198,32 +245,63 @@ class ApprovalService:
             if existing is not None:
                 return _row_to_dict(existing)
 
-        ttl = ttl_seconds if ttl_seconds is not None else self._cfg.approval_default_ttl_seconds
-        seq_val = await self._db.pool.fetchval("SELECT nextval('principal_approval_seq')")
-        approval_id = f"AP-{int(seq_val):02d}"
+        meta = dict(metadata or {})
+        is_system_op = isinstance(meta.get("system_op"), dict)
+        eff_on_timeout, eff_max_parked = resolve_approval_timeout_policy(
+            risk=risk,
+            on_timeout=on_timeout,
+            max_parked_seconds=max_parked_seconds,
+            is_system_op=is_system_op,
+            config=self._cfg,
+        )
+        if parked and is_system_op:
+            raise ValueError("system_ops approvals cannot be created in parked state")
+
+        ttl = (
+            ttl_seconds
+            if ttl_seconds is not None
+            else self._cfg.routing.default_approval_ttl_seconds
+        )
+        approval_id = new_approval_id()
 
         if parked:
+            meta["was_parked"] = True
+            parked_cap = (
+                eff_max_parked
+                if eff_max_parked is not None
+                else (
+                    self._cfg.routing.default_high_risk_max_parked_seconds
+                    if risk == "high"
+                    else self._cfg.routing.default_approval_max_parked_seconds
+                )
+            )
             row = await self._db.pool.fetchrow(
                 """
                 INSERT INTO principal_approvals (
                     id, idempotency_key, channel, source, risk, title, summary,
-                    action_hash, mode, callback_url, metadata, status,
-                    ttl_remaining_seconds, parked_at, expires_at,
-                    routing_target, delegated_to, delegation_verdict,
+                    action_hash, mode, callback_url, metadata, ui_surface, status,
+                    ttl_remaining_seconds, parked_at, parked_expires_at, expires_at,
+                    target_channel, routing_target, routing_reason,
+                    on_timeout, max_parked_seconds,
+                    delegated_to, delegation_verdict,
                     session_id, session_title
                 )
                 VALUES (
-                    $1, $2, $3, $4, $5, $6, $7,
-                    $8, $9, $10, $11, 'parked',
-                    $12, now(), NULL,
+                    $1, $2, 'parked', $3, $4, $5, $6,
+                    $7, $8, $9, $10::jsonb, $11::jsonb, 'parked',
+                    $12, now(),
+                    CASE WHEN $16::int IS NULL THEN NULL
+                         ELSE now() + make_interval(secs => $16::double precision) END,
+                    NULL,
                     $13, $14, $15,
-                    $16, $17
+                    $17, $16,
+                    $18, $19::jsonb,
+                    $20, $21
                 )
                 RETURNING *
                 """,
                 approval_id,
                 idempotency_key,
-                "parked",
                 source,
                 risk,
                 title,
@@ -231,35 +309,46 @@ class ApprovalService:
                 action_hash,
                 mode,
                 callback_url,
-                metadata or {},
+                meta,
+                ui_surface,
                 float(ttl),
+                target_channel,
                 routing_target or "parked",
+                routing_reason,
+                parked_cap,
+                eff_on_timeout,
                 delegated_to,
                 delegation_verdict,
                 session_id,
                 session_title,
             )
+            assert row is not None
             return _row_to_dict(row)
 
+        eff_channel = "messenger" if deliver else (routing_target or "messenger")
         row = await self._db.pool.fetchrow(
             """
             INSERT INTO principal_approvals (
                 id, idempotency_key, channel, source, risk, title, summary,
-                action_hash, mode, callback_url, metadata, expires_at,
-                routing_target, delegated_to, delegation_verdict,
+                action_hash, mode, callback_url, metadata, ui_surface, expires_at,
+                target_channel, routing_target, routing_reason,
+                on_timeout, max_parked_seconds,
+                delegated_to, delegation_verdict,
                 session_id, session_title
             )
             VALUES (
                 $1, $2, $3, $4, $5, $6, $7,
-                $8, $9, $10, $11, now() + make_interval(secs => $12),
-                $13, $14, $15,
-                $16, $17
+                $8, $9, $10, $11::jsonb, $12::jsonb, now() + make_interval(secs => $13),
+                $14, $15, $16,
+                $17, $18,
+                $19, $20::jsonb,
+                $21, $22
             )
             RETURNING *
             """,
             approval_id,
             idempotency_key,
-            self._channel.name,
+            eff_channel,
             source,
             risk,
             title,
@@ -267,14 +356,20 @@ class ApprovalService:
             action_hash,
             mode,
             callback_url,
-            metadata or {},
+            meta,
+            ui_surface,
             float(ttl),
-            routing_target or self._channel.name,
+            target_channel,
+            routing_target or eff_channel,
+            routing_reason,
+            eff_on_timeout,
+            eff_max_parked,
             delegated_to,
             delegation_verdict,
             session_id,
             session_title,
         )
+        assert row is not None
         approval = _row_to_dict(row)
 
         if deliver:
@@ -283,7 +378,7 @@ class ApprovalService:
         return approval
 
     async def deliver_to_channel(self, approval: dict[str, Any]) -> None:
-        """Push an approval prompt to the configured Signal/channel adapter and record sent_ts."""
+        """Push an approval prompt to the configured messenger adapter and record sent_ts + ref."""
         approval_id = str(approval["id"])
         try:
             send_res = await self._channel.send_message(
@@ -298,6 +393,7 @@ class ApprovalService:
                     send_res.sent_ts,
                 )
                 approval["sent_ts"] = send_res.sent_ts
+                await self._save_ref("messenger", str(send_res.sent_ts), approval_id)
         except Exception:
             log.warning("Failed to push approval %s to channel", approval_id, exc_info=True)
 
@@ -307,6 +403,7 @@ class ApprovalService:
             approval_id,
             int(notification_id),
         )
+        await self._save_ref("desktop", str(int(notification_id)), approval_id)
 
     async def park_pending(
         self,
@@ -315,8 +412,10 @@ class ApprovalService:
         request_id: str | None = None,
         note: str | None = None,
     ) -> list[dict[str, Any]]:
-        """Transition active pending approval(s) into 'parked' with paused remaining TTL."""
+        """Transition active pending non-system_op approval(s) into 'parked' with ceiling."""
         note_val = note.strip() if isinstance(note, str) and note.strip() else f"parked:{reason}"
+        default_normal_cap = self._cfg.routing.default_approval_max_parked_seconds
+        default_high_cap = self._cfg.routing.default_high_risk_max_parked_seconds
         if request_id:
             rows = await self._db.pool.fetch(
                 """
@@ -324,19 +423,29 @@ class ApprovalService:
                 SET status = 'parked',
                     ttl_remaining_seconds = GREATEST(
                         $3,
-                        EXTRACT(EPOCH FROM (expires_at - now()))
+                        COALESCE(EXTRACT(EPOCH FROM (expires_at - now())), $3)
                     ),
                     parked_at = now(),
+                    parked_expires_at = now() + make_interval(
+                        secs => COALESCE(
+                            max_parked_seconds,
+                            CASE WHEN risk = 'high' THEN $4 ELSE $5 END
+                        )::double precision
+                    ),
                     expires_at = NULL,
                     routing_target = 'parked',
                     note = COALESCE($2, note),
                     metadata = COALESCE(metadata, '{}'::jsonb) || '{"was_parked": true}'::jsonb
-                WHERE id = $1 AND status = 'pending' AND expires_at > now()
+                WHERE id = $1
+                  AND status = 'pending'
+                  AND NOT (COALESCE(metadata, '{}'::jsonb) ? 'system_op')
                 RETURNING *
                 """,
                 request_id,
                 note_val,
                 float(DEFAULT_PARKED_FLOOR_SECONDS),
+                default_high_cap,
+                default_normal_cap,
             )
         else:
             rows = await self._db.pool.fetch(
@@ -345,28 +454,38 @@ class ApprovalService:
                 SET status = 'parked',
                     ttl_remaining_seconds = GREATEST(
                         $2,
-                        EXTRACT(EPOCH FROM (expires_at - now()))
+                        COALESCE(EXTRACT(EPOCH FROM (expires_at - now())), $2)
                     ),
                     parked_at = now(),
+                    parked_expires_at = now() + make_interval(
+                        secs => COALESCE(
+                            max_parked_seconds,
+                            CASE WHEN risk = 'high' THEN $3 ELSE $4 END
+                        )::double precision
+                    ),
                     expires_at = NULL,
                     routing_target = 'parked',
                     note = COALESCE(note, $1),
                     metadata = COALESCE(metadata, '{}'::jsonb) || '{"was_parked": true}'::jsonb
-                WHERE status = 'pending' AND expires_at > now()
+                WHERE status = 'pending'
+                  AND expires_at > now()
+                  AND NOT (COALESCE(metadata, '{}'::jsonb) ? 'system_op')
                 RETURNING *
                 """,
                 note_val,
                 float(DEFAULT_PARKED_FLOOR_SECONDS),
+                default_high_cap,
+                default_normal_cap,
             )
         parked = [_row_to_dict(r) for r in rows]
         for item in parked:
-            await self._db.notify_approval_resolved(str(item["id"]))
+            await self._db.notify_request_resolved("approval", str(item["id"]))
         return parked
 
     async def unpark_all(self, *, routing_target: str | None = None) -> list[dict[str, Any]]:
         """Resume all parked approvals with fresh expires_at derived from ttl_remaining_seconds."""
-        default_ttl = float(self._cfg.approval_default_ttl_seconds)
-        target = routing_target or self._channel.name
+        default_ttl = float(self._cfg.routing.default_approval_ttl_seconds)
+        target = routing_target or "messenger"
         rows = await self._db.pool.fetch(
             """
             UPDATE principal_approvals
@@ -375,6 +494,7 @@ class ApprovalService:
                     secs => GREATEST($3, COALESCE(ttl_remaining_seconds, $1))
                 ),
                 parked_at = NULL,
+                parked_expires_at = NULL,
                 routing_target = $2
             WHERE status = 'parked'
             RETURNING *
@@ -412,7 +532,15 @@ class ApprovalService:
             """,
             sent_ts,
         )
-        return _row_to_dict(row) if row is not None else None
+        if row is not None:
+            return _row_to_dict(row)
+        if hasattr(self._db, "lookup_message_ref"):
+            ref = await self._db.lookup_message_ref("messenger", str(sent_ts))
+            if ref is not None and ref.get("target_kind") == "approval":
+                item = await self.get_approval(str(ref["target_id"]))
+                if item is not None and item.get("status") == "pending":
+                    return item
+        return None
 
     async def list_approvals(
         self, *, status: str | None = None, limit: int = 50
@@ -453,7 +581,7 @@ class ApprovalService:
         resolved_by: str,
         note: str | None = None,
     ) -> dict[str, Any] | None:
-        """Atomically transition pending -> approved|denied|cancelled. Returns None if already resolved/expired."""
+        """Atomically transition pending/parked -> approved|denied|cancelled."""
         if decision not in ("approved", "denied", "cancelled"):
             raise ValueError(f"Unsupported approval decision: {decision}")
 
@@ -463,7 +591,9 @@ class ApprovalService:
             SET status = $2,
                 note = $3,
                 resolved_by = $4,
-                resolved_at = now()
+                resolved_at = now(),
+                parked_at = NULL,
+                parked_expires_at = NULL
             WHERE id = $1
               AND (
                   (status = 'pending' AND expires_at > now())
@@ -480,7 +610,7 @@ class ApprovalService:
             return None
 
         resolved = _row_to_dict(row)
-        await self._db.notify_approval_resolved(approval_id)
+        await self._db.notify_request_resolved("approval", approval_id)
 
         if self._on_resolved is not None:
             self._spawn_bg(self._on_resolved(resolved))
@@ -496,8 +626,8 @@ class ApprovalService:
         *,
         timeout_seconds: float,
     ) -> dict[str, Any]:
-        """Block until approval leaves 'pending' (via Postgres LISTEN) or expires fail-closed."""
-        event = self._db.register_approval_waiter(approval_id)
+        """Block until approval leaves 'pending' (via Postgres LISTEN) or hits soft timeout."""
+        event = self._db.register_request_waiter("approval", approval_id)
         try:
             deadline = asyncio.get_running_loop().time() + max(0.1, timeout_seconds)
             while True:
@@ -509,7 +639,16 @@ class ApprovalService:
 
                 remaining = deadline - asyncio.get_running_loop().time()
                 if remaining <= 0:
-                    # Force expire on timeout (fail-closed)
+                    raw_meta = current.get("metadata")
+                    is_sys = isinstance(raw_meta, dict) and isinstance(
+                        raw_meta.get("system_op"), dict
+                    )
+                    if str(current.get("on_timeout") or "expire") == "park" and not is_sys:
+                        parked = await self.park_pending(
+                            reason="soft_timeout", request_id=approval_id
+                        )
+                        if parked:
+                            return parked[0]
                     expired = await self._expire_single(approval_id)
                     return expired or current
 
@@ -519,7 +658,7 @@ class ApprovalService:
                 except TimeoutError:
                     continue
         finally:
-            self._db.unregister_approval_waiter(approval_id, event)
+            self._db.unregister_request_waiter("approval", approval_id, event)
 
     async def _expire_single(self, approval_id: str) -> dict[str, Any] | None:
         row = await self._db.pool.fetchrow(
@@ -536,27 +675,19 @@ class ApprovalService:
         if row is None:
             return await self.get_approval(approval_id)
         resolved = _row_to_dict(row)
-        await self._db.notify_approval_resolved(approval_id)
+        await self._db.notify_request_resolved("approval", approval_id)
+        if self._on_resolved is not None:
+            self._spawn_bg(self._on_resolved(resolved))
         if resolved.get("mode") == "async" and resolved.get("callback_url"):
             self._spawn_bg(self._deliver_callback(resolved))
         return resolved
 
-    async def reap_expired(self) -> list[dict[str, Any]]:
-        """Expire all overdue pending approvals, wake waiters, and notify principal."""
-        rows = await self._db.pool.fetch(
-            """
-            UPDATE principal_approvals
-            SET status = 'expired',
-                resolved_by = 'reaper',
-                resolved_at = now()
-            WHERE status = 'pending' AND expires_at <= now()
-            RETURNING *
-            """
-        )
-        expired = [_row_to_dict(r) for r in rows]
-        for item in expired:
-            await self._db.notify_approval_resolved(item["id"])
-            if item.get("mode") == "async" and item.get("callback_url"):
+    async def _finalize_expired_items(self, items: list[dict[str, Any]]) -> None:
+        for item in items:
+            await self._db.notify_request_resolved("approval", str(item["id"]))
+            if self._on_resolved is not None:
+                self._spawn_bg(self._on_resolved(item))
+            if item.get("callback_url"):
                 self._spawn_bg(self._deliver_callback(item))
             try:
                 await self._channel.send_message(
@@ -566,21 +697,87 @@ class ApprovalService:
                 )
             except Exception:
                 log.warning("Failed to send expiry notice for %s", item["id"], exc_info=True)
-        return expired
 
-    async def _reaper_loop(self) -> None:
-        while not self._stop_event.is_set():
-            try:
-                await self.reap_expired()
-            except Exception:
-                log.warning("Approval reaper tick failed", exc_info=True)
-            try:
-                await asyncio.wait_for(
-                    self._stop_event.wait(),
-                    timeout=self._cfg.approval_reaper_interval_seconds,
-                )
-            except TimeoutError:
-                continue
+    async def reap_overdue(self) -> dict[str, list[dict[str, Any]]]:
+        """Auto-park overdue park-policy approvals and expire overdue expire-policy & parked-ceiling approvals."""
+        default_ttl = float(self._cfg.routing.default_approval_ttl_seconds)
+        default_normal_cap = self._cfg.routing.default_approval_max_parked_seconds
+        default_high_cap = self._cfg.routing.default_high_risk_max_parked_seconds
+
+        # 1. Soft-wait expiry -> auto-park (for on_timeout='park' and non-system_op)
+        parked_rows = await self._db.pool.fetch(
+            """
+            UPDATE principal_approvals
+            SET status = 'parked',
+                ttl_remaining_seconds = GREATEST($1, COALESCE(ttl_remaining_seconds, $2)),
+                parked_at = now(),
+                parked_expires_at = now() + make_interval(
+                    secs => COALESCE(
+                        max_parked_seconds,
+                        CASE WHEN risk = 'high' THEN $3 ELSE $4 END
+                    )::double precision
+                ),
+                expires_at = NULL,
+                routing_target = 'parked',
+                note = COALESCE(note, 'parked:soft_timeout'),
+                metadata = COALESCE(metadata, '{}'::jsonb) || '{"was_parked": true}'::jsonb
+            WHERE status = 'pending'
+              AND expires_at IS NOT NULL
+              AND expires_at <= now()
+              AND on_timeout = 'park'
+              AND NOT (COALESCE(metadata, '{}'::jsonb) ? 'system_op')
+            RETURNING *
+            """,
+            float(DEFAULT_PARKED_FLOOR_SECONDS),
+            default_ttl,
+            default_high_cap,
+            default_normal_cap,
+        )
+        parked = [_row_to_dict(r) for r in parked_rows]
+        for item in parked:
+            await self._db.notify_request_resolved("approval", str(item["id"]))
+
+        # 2. Soft-wait expiry -> expire (on_timeout='expire' or system_op)
+        expired_pending_rows = await self._db.pool.fetch(
+            """
+            UPDATE principal_approvals
+            SET status = 'expired',
+                resolved_by = 'reaper',
+                resolved_at = now()
+            WHERE status = 'pending'
+              AND expires_at IS NOT NULL
+              AND expires_at <= now()
+              AND (on_timeout = 'expire' OR (COALESCE(metadata, '{}'::jsonb) ? 'system_op'))
+            RETURNING *
+            """
+        )
+        expired_pending = [_row_to_dict(r) for r in expired_pending_rows]
+
+        # 3. Parked ceiling expiry -> fail-closed expire
+        expired_parked_rows = await self._db.pool.fetch(
+            """
+            UPDATE principal_approvals
+            SET status = 'expired',
+                resolved_by = 'reaper:parked_ceiling',
+                resolved_at = now(),
+                parked_at = NULL,
+                parked_expires_at = NULL
+            WHERE status = 'parked'
+              AND parked_expires_at IS NOT NULL
+              AND parked_expires_at <= now()
+            RETURNING *
+            """
+        )
+        expired_parked = [_row_to_dict(r) for r in expired_parked_rows]
+
+        all_expired = expired_pending + expired_parked
+        await self._finalize_expired_items(all_expired)
+        return {"parked": parked, "expired": all_expired}
+
+    async def reap_expired(self) -> list[dict[str, Any]]:
+        """Run one lifecycle sweep and return newly expired approvals."""
+        res = await self.reap_overdue()
+        return res["expired"]
 
     async def _deliver_callback(self, approval: dict[str, Any]) -> None:
         url = approval.get("callback_url")

@@ -15,6 +15,8 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
 from mypai.gateway.approvals import ApprovalService
+from mypai.gateway.asks import AskService
+from mypai.gateway.attachments import AttachmentStore
 from mypai.gateway.backends import ChatController, WorkflowTrigger
 from mypai.gateway.channels.base import ChannelAdapter
 from mypai.gateway.config import GatewayConfig
@@ -22,8 +24,9 @@ from mypai.gateway.context import GatewayContext
 from mypai.gateway.dagu_proxy import DaguReverseProxy
 from mypai.gateway.db import GatewayDatabase
 from mypai.gateway.events import UiEventBus
+from mypai.gateway.informs import InformService
+from mypai.gateway.lifecycle import LifecycleEngine
 from mypai.gateway.media import MediaPipeline
-from mypai.gateway.polls import PollService
 from mypai.gateway.presence import PrincipalPresenceState
 from mypai.gateway.routes import (
     build_auth_routes,
@@ -47,9 +50,16 @@ _BRIDGE_CALLBACK_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"^/v1/ui/tickets$"),
 )
 
+_DUAL_TOKEN_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("GET", re.compile(r"^/v1/attachments/[^/]+$")),
+    ("POST", re.compile(r"^/v1/informs/[^/]+/read$")),
+    ("POST", re.compile(r"^/v1/informs/[^/]+/react$")),
+    ("POST", re.compile(r"^/v1/(?:park|unpark)$")),
+)
+
 
 class BearerAuthMiddleware(BaseHTTPMiddleware):
-    """Require Authorization: Bearer <token> on /v1/* routes; bridge callback routes require bridge-only token."""
+    """Require Authorization: Bearer <token> on /v1/* routes; bridge callback routes enforce bridge token."""
 
     def __init__(
         self,
@@ -118,7 +128,11 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
                 )
             return await call_next(request)
 
-        if not self._token:
+        is_dual = any(
+            request.method == method and pat.match(path) for method, pat in _DUAL_TOKEN_RULES
+        )
+        bridge_tok = self._current_bridge_token() if is_dual else ""
+        if not self._token and not bridge_tok:
             return JSONResponse(
                 {"error": "Gateway bearer token is not configured (fail closed)"},
                 status_code=503,
@@ -128,12 +142,10 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
         if not auth.startswith(prefix):
             return JSONResponse({"error": "Missing Bearer token"}, status_code=401)
         supplied = auth[len(prefix) :].strip()
-        if hmac.compare_digest(supplied, self._token):
+        if self._token and hmac.compare_digest(supplied, self._token):
             return await call_next(request)
-        if path in ("/v1/park", "/v1/unpark") and request.method == "POST":
-            bridge_tok = self._current_bridge_token()
-            if bridge_tok and hmac.compare_digest(supplied, bridge_tok):
-                return await call_next(request)
+        if is_dual and bridge_tok and hmac.compare_digest(supplied, bridge_tok):
+            return await call_next(request)
         return JSONResponse({"error": "Invalid Bearer token"}, status_code=403)
 
 
@@ -144,7 +156,10 @@ def create_http_app(
     channel: ChannelAdapter,
     approvals: ApprovalService,
     chat: ChatController | None = None,
-    polls: PollService | None = None,
+    asks: AskService | None = None,
+    informs: InformService | None = None,
+    attachments: AttachmentStore | None = None,
+    lifecycle: LifecycleEngine | None = None,
     sessions: NamedSessionManager | None = None,
     presence: PrincipalPresenceState | None = None,
     routing: PrincipalRoutingEngine | None = None,
@@ -160,6 +175,7 @@ def create_http_app(
 ) -> Starlette:
     """Build the Starlette ASGI app wired to gateway components."""
     bus = event_bus or UiEventBus()
+    att_store = attachments or AttachmentStore(config, db)
     auth_mgr = ui_auth or UiAuthManager(
         db=db,
         ui_password=config.ui_password,
@@ -178,7 +194,10 @@ def create_http_app(
         channel=channel,
         approvals=approvals,
         chat=chat,
-        polls=polls,
+        asks=asks,
+        informs=informs,
+        attachments=att_store,
+        lifecycle=lifecycle,
         sessions=sessions,
         presence=presence,
         routing=routing,

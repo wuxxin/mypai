@@ -21,6 +21,7 @@ from mypai.desktop.system_ops import (
     normalize_upgrade_target,
 )
 from mypai.gateway.api import create_http_app
+from mypai.gateway.attachments import AttachmentStore
 from mypai.gateway.channels.base import InboundAttachment, InboundEvent, OutboundResult
 from mypai.gateway.channels.signal import SignalChannel
 from mypai.gateway.chat import ChatTurnInput, LifeOSChatController
@@ -34,6 +35,7 @@ from mypai.gateway.formatting import (
     strip_markdown_for_plain,
 )
 from mypai.gateway.inbound import InboundRouter
+from mypai.gateway.informs import InformService
 from mypai.gateway.media import MediaPipeline, StagedAttachment
 from mypai.gateway.presence import PrincipalPresenceState
 from mypai.gateway.routing import DesktopBridgeClient, PrincipalRoutingEngine
@@ -238,15 +240,22 @@ def _build_test_gateway(
     cfg = GatewayConfig()
     cfg.bearer_token = "test-tok"
     cfg.inbox_dir = tmp_path / "inbox"
+    cfg.attachments_dir = tmp_path / "attachments"
     cfg.system_ops = SystemOpsConfig(allow_agent_requests=allow_agent_system_ops)
     ch = _FakeChannel()
     chat = _FakeChat()
     db = _FakeDb()
+    pres = PrincipalPresenceState(cfg.presence)
+    store = AttachmentStore(cfg, None)
+    informs = InformService(cfg, None, ch, store, pres, media=media)
     app = create_http_app(
         config=cfg,
         db=cast(Any, db),
         channel=ch,
         approvals=AsyncMock(),
+        informs=informs,
+        attachments=store,
+        presence=pres,
         chat=cast(Any, chat),
         routing=routing,
         media=media,
@@ -255,9 +264,10 @@ def _build_test_gateway(
     return TestClient(app), ch, chat
 
 
-def test_post_notifications_voice_only_and_audio_plus_text_with_cleanup(tmp_path: Path) -> None:
+def test_post_informs_voice_only_and_audio_plus_text_with_attachment_store(tmp_path: Path) -> None:
     cfg = GatewayConfig()
     cfg.inbox_dir = tmp_path / "inbox"
+    cfg.attachments_dir = tmp_path / "attachments"
     tts_calls: list[dict[str, Any]] = []
 
     def _tts_handler(request: httpx.Request) -> httpx.Response:
@@ -270,31 +280,26 @@ def test_post_notifications_voice_only_and_audio_plus_text_with_cleanup(tmp_path
     client, ch, _ = _build_test_gateway(tmp_path, media=media)
     headers = {"Authorization": "Bearer test-tok"}
 
-    # 1. Audio-only
-    r1 = client.post(
-        "/v1/notifications", json={"voice_text": "Hello from audio only"}, headers=headers
-    )
-    assert r1.status_code == 200
-    assert r1.json()["voice"] is True
+    # 1. Audio-only inform via POST /v1/informs
+    r1 = client.post("/v1/informs", json={"voice_text": "Hello from audio only"}, headers=headers)
+    assert r1.status_code == 201
+    assert len(r1.json()["attachment_ids"]) == 1
     assert len(ch.sent) == 1
-    assert ch.sent[0]["text"] == ""
     assert ch.sent[0]["attachments_exist"] == [True]
-    tts_file_1 = Path(ch.sent[0]["attachments"][0])
-    assert tts_file_1.suffix == ".mp3"
-    # Temp file cleaned up after send
-    assert not tts_file_1.exists()
+    # TTS temp dir cleaned up after ingesting into AttachmentStore
+    tts_tmp = cfg.inbox_dir / ".tts-tmp"
+    assert not tts_tmp.exists() or list(tts_tmp.iterdir()) == []
 
-    # 2. Atomic audio + text
+    # 2. Atomic audio + text inform
     r2 = client.post(
-        "/v1/notifications",
-        json={"text": "Summary caption", "voice_text": "Spoken summary", "voice": "af_sky"},
+        "/v1/informs",
+        json={"body": "Summary caption", "voice_text": "Spoken summary", "voice": "af_sky"},
         headers=headers,
     )
-    assert r2.status_code == 200
+    assert r2.status_code == 201
     assert len(ch.sent) == 2
-    assert ch.sent[1]["text"] == "Summary caption"
+    assert "Summary caption" in ch.sent[1]["text"]
     assert len(ch.sent[1]["attachments"]) == 1
-    assert not Path(ch.sent[1]["attachments"][0]).exists()
     assert len(tts_calls) == 2
 
 

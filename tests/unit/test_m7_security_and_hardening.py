@@ -20,9 +20,11 @@ from mypai.desktop.bridge import (
 )
 from mypai.desktop.system_ops import SystemOpsManager, _find_host_sandbox_ctl
 from mypai.gateway.api import create_http_app
+from mypai.gateway.attachments import AttachmentStore
 from mypai.gateway.channels.base import OutboundResult
 from mypai.gateway.config import GatewayConfig
 from mypai.gateway.formatting import format_for_desktop
+from mypai.gateway.informs import InformService
 from mypai.gateway.presence import PrincipalPresenceState
 from mypai.gateway.routing import (
     ControllerVerdict,
@@ -38,7 +40,7 @@ def _make_stub_app(
     bridge_token: str | None = None,
     routing: Any = None,
     approvals: Any = None,
-    polls: Any = None,
+    asks: Any = None,
 ) -> tuple[TestClient, GatewayConfig]:
     cfg = GatewayConfig()
     cfg.bearer_token = "agent-token-123"
@@ -46,6 +48,7 @@ def _make_stub_app(
     cfg.system_ops.allow_agent_requests = True
     cfg.inbox_dir = tmp_path / "inbox"
     cfg.inbox_dir.mkdir(parents=True, exist_ok=True)
+    cfg.attachments_dir = tmp_path / "attachments"
     cfg.syncthing.inbox_dir = tmp_path / "syncthing-inbox"
     cfg.syncthing.inbox_dir.mkdir(parents=True, exist_ok=True)
     cfg.presence.desktop_bridge_socket = tmp_path / "desktop-bridge" / "desktop-bridge.sock"
@@ -54,19 +57,17 @@ def _make_stub_app(
         spec=[
             "ping",
             "insert_gateway_event",
-            "list_gateway_events",
-            "list_open_conversation_seeds",
+            "fetch_recent_gateway_events",
         ]
     )
     db.ping = AsyncMock(return_value=True)
     db.insert_gateway_event = AsyncMock()
-    db.list_gateway_events = AsyncMock(return_value=[])
-    db.list_open_conversation_seeds = AsyncMock(return_value=[])
+    db.fetch_recent_gateway_events = AsyncMock(return_value=[])
 
     ch = MagicMock()
     ch.name = "signal"
     ch.sse_connected = True
-    ch.send_message = AsyncMock(return_value=OutboundResult(channel="signal", sent_ts=1234))
+    ch.send_message = AsyncMock(return_value=OutboundResult(channel="messenger", sent_ts=1234))
 
     ap = approvals or MagicMock()
     if approvals is None:
@@ -85,10 +86,10 @@ def _make_stub_app(
         ap.list_approvals = AsyncMock(return_value=[])
         ap.list_open_approvals = AsyncMock(return_value=[])
 
-    pl = polls or MagicMock()
-    if polls is None:
-        pl.answer_poll = AsyncMock(return_value={"id": "AK-1", "status": "answered"})
-        pl.list_open_polls = AsyncMock(return_value=[])
+    ak = asks or MagicMock()
+    if asks is None:
+        ak.answer_ask = AsyncMock(return_value={"id": "AK-1", "status": "answered"})
+        ak.list_open_asks = AsyncMock(return_value=[])
 
     chat = MagicMock()
     chat.state = "IDLE"
@@ -97,13 +98,17 @@ def _make_stub_app(
     chat.recent_telemetry = MagicMock(return_value=[])
 
     pres = PrincipalPresenceState(cfg.presence)
+    store = AttachmentStore(cfg, None)
+    informs = InformService(cfg, None, ch, store, pres)
 
     app = create_http_app(
         config=cfg,
         db=db,
         channel=ch,
         approvals=ap,
-        polls=pl,
+        asks=ak,
+        informs=informs,
+        attachments=store,
         chat=chat,
         presence=pres,
         routing=routing,
@@ -221,8 +226,8 @@ def test_d1_2_d1_5_d1_8_d1_9_gateway_input_hardening(tmp_path: Path) -> None:
     secret_file = tmp_path / "private_secret.txt"
     secret_file.write_text("top secret", encoding="utf-8")
     bad_att = client.post(
-        "/v1/notifications",
-        json={"text": "hi", "attachments": [str(secret_file)]},
+        "/v1/informs",
+        json={"body": "hi", "attachments": [str(secret_file)]},
         headers=agent_hdr,
     )
     assert bad_att.status_code == 422
@@ -231,11 +236,11 @@ def test_d1_2_d1_5_d1_8_d1_9_gateway_input_hardening(tmp_path: Path) -> None:
     ok_file = cfg.inbox_dir / "note.txt"
     ok_file.write_text("allowed", encoding="utf-8")
     ok_att = client.post(
-        "/v1/notifications",
-        json={"text": "hi", "attachments": [str(ok_file)]},
+        "/v1/informs",
+        json={"body": "hi", "attachments": [str(ok_file)]},
         headers=agent_hdr,
     )
-    assert ok_att.status_code == 200
+    assert ok_att.status_code == 201
 
     # D1-9: body.role="admin" without X-MyPAI-Peers-Role header is rejected (403)
     bad_role = client.post(
@@ -288,9 +293,10 @@ async def test_d1_3_d1_6_d1_7_unpark_asks_only_public_verdict_and_idempotency(
     approvals.set_on_resolved = MagicMock()
     approvals.unpark_all = AsyncMock(return_value=[])
 
-    polls = MagicMock()
-    polls.set_on_resolved = MagicMock()
-    polls.unpark_all = AsyncMock(
+    asks = MagicMock()
+    asks.set_on_resolved = MagicMock()
+    asks.set_desktop_notification_id = AsyncMock()
+    asks.unpark_all = AsyncMock(
         return_value=[
             {"id": "AK-ONLY", "question": "Pick one?", "source": "omp", "options": ["A", "B"]}
         ]
@@ -318,7 +324,7 @@ async def test_d1_3_d1_6_d1_7_unpark_asks_only_public_verdict_and_idempotency(
         db,
         ch,
         approvals,
-        polls,
+        asks,
         pres,
         desktop_bridge=desktop,
     )
@@ -326,7 +332,7 @@ async def test_d1_3_d1_6_d1_7_unpark_asks_only_public_verdict_and_idempotency(
     # D1-3: unpark with 0 approvals and 1 ask on desktop must not raise UnboundLocalError
     res = await routing.unpark_all(trigger="desktop_return")
     assert res["resumed_approvals"] == 0
-    assert res["resumed_polls"] == 1
+    assert res["resumed_asks"] == 1
     assert desktop.send_notification.await_count >= 1
 
     # D1-6: to_public_dict() strips raw

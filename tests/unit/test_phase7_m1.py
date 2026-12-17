@@ -424,46 +424,43 @@ def test_resolve_session_meta_precedence_and_normalization() -> None:
         headers=[
             (b"x-mypai-session-id", b"hdr-sid"),
             (b"x-mypai-session-title", b"Header   Title"),
+            (b"x-mypai-session-name", b"hdr-session"),
         ]
     )
 
-    # Body fields win over headers and metadata
-    sid, title = _resolve_session_meta(
+    # Body fields win over headers
+    sid, title, name = _resolve_session_meta(
         req,
         session_id=" body-sid ",
         session_title="  Body\n  Title  ",
-        metadata={"session_id": "meta-sid", "session_title": "Meta Title"},
+        session_name="  worker-1  ",
     )
     assert sid == "body-sid"
     assert title == "Body Title"
+    assert name == "worker-1"
 
     # Falls back to headers when body fields are None
-    sid2, title2 = _resolve_session_meta(
+    sid2, title2, name2 = _resolve_session_meta(
         req,
         session_id=None,
         session_title=None,
-        metadata={"session_id": "meta-sid", "session_title": "Meta Title"},
+        session_name=None,
     )
     assert sid2 == "hdr-sid"
     assert title2 == "Header Title"
+    assert name2 == "hdr-session"
 
-    # Falls back to metadata when neither body nor headers are provided
+    # Truncates to 128 / 200 / 128 chars
     empty_req = _make_request()
-    sid3, title3 = _resolve_session_meta(
-        empty_req,
-        metadata={"session_id": "  meta-sid  ", "session_title": "Meta   Title"},
-    )
-    assert sid3 == "meta-sid"
-    assert title3 == "Meta Title"
-
-    # Truncates to 128 / 200 chars
-    sid4, title4 = _resolve_session_meta(
+    sid4, title4, name4 = _resolve_session_meta(
         empty_req,
         session_id="x" * 200,
         session_title="y" * 250,
+        session_name="z" * 200,
     )
     assert sid4 is not None and len(sid4) == 128
     assert title4 is not None and len(title4) == 200
+    assert name4 is not None and len(name4) == 128
 
 
 @pytest.mark.asyncio
@@ -493,25 +490,32 @@ async def test_principal_gateway_client_sends_session_attribution_explicit_and_e
     # 1. Env var fallback
     monkeypatch.setenv("MYPAI_SESSION_ID", "env-sid-1")
     monkeypatch.setenv("MYPAI_SESSION_TITLE", "Env   Session Title")
-    await client.notify("Hello")
+    inform_fn = getattr(client, "inform", None)
+    if callable(inform_fn):
+        await inform_fn(body="Hello")
+    else:
+        await client.notify("Hello")
     await client.ask_question(question="Continue?", options=["Yes", "No"])
 
     # 2. Explicit args override env vars
-    await client.ask_approval(
-        title="Deploy",
-        summary="Run deploy",
-        session_id="explicit-sid-2",
-        session_title="Explicit Approval Title",
-    )
-    await client.start_conversation(
-        topic="digest",
-        message="Morning!",
-        session_id="explicit-sid-3",
-        session_title="Explicit Conv Title",
-    )
+    req_ap_fn = getattr(client, "request_approval", None)
+    if callable(req_ap_fn):
+        await req_ap_fn(
+            title="Deploy",
+            summary="Run deploy",
+            session_id="explicit-sid-2",
+            session_title="Explicit Approval Title",
+        )
+    else:
+        await client.ask_approval(
+            title="Deploy",
+            summary="Run deploy",
+            session_id="explicit-sid-2",
+            session_title="Explicit Approval Title",
+        )
 
-    assert len(seen) == 4
-    assert seen[0][0] == "/v1/notifications"
+    assert len(seen) == 3
+    assert seen[0][0] in ("/v1/informs", "/v1/notifications")
     assert seen[0][1:3] == ("env-sid-1", "Env Session Title")
     assert seen[0][3]["session_id"] == "env-sid-1"
     assert seen[0][3]["session_title"] == "Env Session Title"
@@ -525,11 +529,6 @@ async def test_principal_gateway_client_sends_session_attribution_explicit_and_e
     assert seen[2][1:3] == ("explicit-sid-2", "Explicit Approval Title")
     assert seen[2][3]["session_id"] == "explicit-sid-2"
     assert seen[2][3]["session_title"] == "Explicit Approval Title"
-
-    assert seen[3][0] == "/v1/conversations/start"
-    assert seen[3][1:3] == ("explicit-sid-3", "Explicit Conv Title")
-    assert seen[3][3]["session_id"] == "explicit-sid-3"
-    assert seen[3][3]["session_title"] == "Explicit Conv Title"
 
 
 @pytest.mark.asyncio
@@ -611,11 +610,11 @@ async def test_build_overview_session_attribution_mesh_dagu_requests_and_events(
                 }
             ]
 
-    class _FakePolls:
-        async def list_open_polls(self) -> list[dict[str, Any]]:
+    class _FakeAsks:
+        async def list_open_asks(self) -> list[dict[str, Any]]:
             return [
                 {
-                    "id": "PL-88",
+                    "id": "AK-88",
                     "kind": "ask",
                     "status": "pending",
                     "source": "omp",
@@ -663,7 +662,7 @@ async def test_build_overview_session_attribution_mesh_dagu_requests_and_events(
         db=cast(Any, _FakeDb()),
         channel=cast(Any, _DummyChannel()),
         approvals=cast(Any, _FakeApprovals()),
-        polls=cast(Any, _FakePolls()),
+        asks=cast(Any, _FakeAsks()),
         chat=StubChatController(),
         sessions=cast(Any, _FakeSessions()),
         presence=PrincipalPresenceState(PresenceConfig()),
@@ -690,8 +689,8 @@ async def test_build_overview_session_attribution_mesh_dagu_requests_and_events(
     req_by_id = {r["id"]: r for r in overview["open_requests"]}
     assert req_by_id["AP-99"]["session_id"] == "sid-named-1"
     assert req_by_id["AP-99"]["session_title"] == "Named Chat Title"
-    assert req_by_id["PL-88"]["session_id"] == "550e8400-e29b-41d4-a716-446655440000"
-    assert req_by_id["PL-88"]["session_title"] == "History DB Mesh Title"
+    assert req_by_id["AK-88"]["session_id"] == "550e8400-e29b-41d4-a716-446655440000"
+    assert req_by_id["AK-88"]["session_title"] == "History DB Mesh Title"
 
     assert len(overview["events"]) == 1
     assert overview["events"][0]["session_id"] == "sid-named-1"

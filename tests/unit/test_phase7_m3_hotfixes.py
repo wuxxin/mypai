@@ -14,9 +14,9 @@ from starlette.testclient import TestClient
 from mypai.desktop.bridge import DesktopBridgeService, DesktopDbusBackend
 from mypai.gateway.api import create_http_app
 from mypai.gateway.approvals import ApprovalService
+from mypai.gateway.asks import AskService
 from mypai.gateway.config import GatewayConfig
 from mypai.gateway.mesh_client import OmpMeshPusher, parse_caller_pid
-from mypai.gateway.polls import PollService
 from mypai.gateway.presence import PrincipalPresenceState
 from mypai.gateway.routing import PrincipalRoutingEngine
 
@@ -97,10 +97,10 @@ class _RecordingPool:
 class _FakeDb:
     def __init__(self) -> None:
         self.pool = _RecordingPool()
-        self.notified: list[str] = []
+        self.notified: list[tuple[str, str]] = []
 
-    async def notify_approval_resolved(self, approval_id: str) -> None:
-        self.notified.append(approval_id)
+    async def notify_request_resolved(self, kind: str, item_id: str) -> None:
+        self.notified.append((kind, item_id))
 
 
 class _FakeDesktopClient:
@@ -225,7 +225,7 @@ async def test_on_item_resolved_pushes_unparked_to_mesh_or_session_without_dupli
     channel = cast(Any, _DummyChannel())
     db = _FakeDb()
     approvals = ApprovalService(cfg, cast(Any, db), channel)
-    polls = PollService(cfg, cast(Any, db), channel)
+    asks = AskService(cfg, cast(Any, db), channel)
     presence = PrincipalPresenceState(cfg.presence)
     sessions = _FakeSessions(active={"principal-chat"})
     desktop = _FakeDesktopClient()
@@ -236,7 +236,7 @@ async def test_on_item_resolved_pushes_unparked_to_mesh_or_session_without_dupli
         cast(Any, db),
         channel,
         approvals,
-        polls,
+        asks,
         presence,
         sessions=cast(Any, sessions),
         desktop_bridge=cast(Any, desktop),
@@ -325,12 +325,12 @@ async def test_park_pending_sql_sets_was_parked_metadata_for_approvals_and_asks(
     channel = cast(Any, _DummyChannel())
     db = _FakeDb()
     approvals = ApprovalService(cfg, cast(Any, db), channel)
-    polls = PollService(cfg, cast(Any, db), channel)
+    asks = AskService(cfg, cast(Any, db), channel)
 
     await approvals.park_pending(request_id="AP-1")
     await approvals.park_pending()
-    await polls.park_pending(request_id="AK-1")
-    await polls.park_pending()
+    await asks.park_pending(request_id="AK-1")
+    await asks.park_pending()
 
     assert len(db.pool.queries) == 4
     for sql, _args in db.pool.queries:
@@ -342,7 +342,7 @@ def test_unpark_endpoint_accepts_desktop_bridge_callback_token() -> None:
     channel = cast(Any, _DummyChannel())
     db = _FakeDb()
     approvals = ApprovalService(cfg, cast(Any, db), channel)
-    polls = PollService(cfg, cast(Any, db), channel)
+    asks = AskService(cfg, cast(Any, db), channel)
     presence = PrincipalPresenceState(cfg.presence)
 
     class _FakeRouting:
@@ -359,7 +359,7 @@ def test_unpark_endpoint_accepts_desktop_bridge_callback_token() -> None:
         db=cast(Any, db),
         approvals=approvals,
         chat=cast(Any, _DummyChat()),
-        polls=polls,
+        asks=asks,
         channel=channel,
         presence=presence,
         routing=cast(Any, fake_routing),

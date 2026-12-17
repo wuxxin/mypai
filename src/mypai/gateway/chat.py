@@ -6,7 +6,6 @@ import asyncio
 import base64
 import json
 import logging
-from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -173,7 +172,6 @@ class LifeOSChatController:
 
         self._last_seen_event_id: int = 0
         self._last_inbound_envelope_ts: int | None = None
-        self._deferred_consumer: Callable[[], Awaitable[list[dict[str, Any]]]] | None = None
         self._routing: PrincipalRoutingEngine | None = None
         self._active_ui_tasks: dict[str, asyncio.Task[None]] = {}
         self._typing_task: asyncio.Task[None] | None = None
@@ -225,12 +223,6 @@ class LifeOSChatController:
 
     def record_restart(self) -> None:
         self._rpc.record_restart()
-
-    def set_deferred_consumer(
-        self, consumer: Callable[[], Awaitable[list[dict[str, Any]]]] | None
-    ) -> None:
-        """Attach Track 2 deferred notification digest consumer injected on next chat turn."""
-        self._deferred_consumer = consumer
 
     def set_routing_engine(self, routing: PrincipalRoutingEngine | None) -> None:
         """Attach Track 2 PrincipalRoutingEngine for omp formDialog RPC UI requests."""
@@ -444,37 +436,20 @@ class LifeOSChatController:
         return "\n\n".join(sections)
 
     async def _fetch_unseen_gateway_activity(self) -> str:
-        """Fetch operational gateway events & undelivered deferred notifications since last turn."""
-        sections: list[str] = []
-        if self._db is not None:
-            try:
-                events = await self._db.fetch_gateway_events_since(self._last_seen_event_id)
-            except Exception:
-                events = []
-            if events:
-                self._last_seen_event_id = max(
-                    self._last_seen_event_id, max(int(e["id"]) for e in events)
-                )
-                lines = ["[Gateway activity since last message]"]
-                for ev in events:
-                    lines.append(f"- {ev['summary']}")
-                sections.append("\n".join(lines))
-
-        if self._deferred_consumer is not None:
-            try:
-                deferred = await self._deferred_consumer()
-            except Exception:
-                deferred = []
-            if deferred:
-                lines = ["[Deferred notifications while away/silent]"]
-                for item in deferred:
-                    title = f"{item['title']}: " if item.get("title") else ""
-                    lines.append(
-                        f"- [{item.get('source', 'api')}] {title}{str(item.get('body', ''))[:240]}"
-                    )
-                sections.append("\n".join(lines))
-
-        return "\n\n".join(sections)
+        """Fetch operational gateway events since last turn."""
+        if self._db is None:
+            return ""
+        try:
+            events = await self._db.fetch_gateway_events_since(self._last_seen_event_id)
+        except Exception:
+            events = []
+        if not events:
+            return ""
+        self._last_seen_event_id = max(self._last_seen_event_id, max(int(e["id"]) for e in events))
+        lines = ["[Gateway activity since last message]"]
+        for ev in events:
+            lines.append(f"- {ev['summary']}")
+        return "\n".join(lines)
 
     def _on_unexpected_exit(self, rc: int | None, prev_state: str) -> None:
         for ui_task in list(self._active_ui_tasks.values()):
@@ -632,7 +607,7 @@ class LifeOSChatController:
             if isinstance(raw_timeout, (int, float)) and raw_timeout > 0:
                 ttl_seconds = max(5, int(round(float(raw_timeout) / 1000.0)))
             else:
-                ttl_seconds = self._cfg.approval_default_ttl_seconds
+                ttl_seconds = self._cfg.routing.default_approval_ttl_seconds
 
             result = await self._routing.route_approval(
                 source=self._spec.name,
@@ -702,7 +677,7 @@ class LifeOSChatController:
             if isinstance(raw_timeout, (int, float)) and raw_timeout > 0:
                 ttl_seconds = max(5, int(round(float(raw_timeout) / 1000.0)))
             else:
-                ttl_seconds = self._cfg.approval_default_ttl_seconds
+                ttl_seconds = self._cfg.routing.default_approval_ttl_seconds
 
             target = self._routing.presence.resolve_interactive_target(high_risk=False)
             desktop_ready = (
@@ -749,9 +724,11 @@ class LifeOSChatController:
 
                 raw_meta = res.get("metadata")
                 meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
-                desktop_answers = meta.get("desktop_answers")
-                if isinstance(desktop_answers, dict) and desktop_answers:
-                    answers.update(desktop_answers)
+                form_answers = res.get("form_answers")
+                if not isinstance(form_answers, dict) or not form_answers:
+                    form_answers = meta.get("desktop_answers")
+                if isinstance(form_answers, dict) and form_answers:
+                    answers.update(form_answers)
                 elif is_single:
                     sel = res.get("selected_options") or []
                     if first.allow_multiple and len(first.options) > 1:
@@ -897,9 +874,14 @@ class LifeOSChatController:
                 # Note: do NOT advance _last_seen_turn_id here so role='system' events
                 # inserted during this turn (e.g. poll votes) are still surfaced next turn.
                 if self._db is not None:
+                    norm_src = (
+                        turn.channel
+                        if turn.channel in ("messenger", "ui", "terminal")
+                        else "messenger"
+                    )
                     turn_id = await self._db.insert_chat_turn(
                         session_id=self._rpc.session_id,
-                        channel=turn.channel,
+                        source_channel=norm_src,
                         role="principal",
                         content=user_body,
                         attachments=_attachments_to_json(turn.attachments),
@@ -938,9 +920,14 @@ class LifeOSChatController:
                     else raw_text
                 )
                 if self._db is not None and visible_reply and self._rpc.session_id is not None:
+                    norm_src = (
+                        turn.channel
+                        if turn.channel in ("messenger", "ui", "terminal")
+                        else "messenger"
+                    )
                     asst_id = await self._db.insert_chat_turn(
                         session_id=self._rpc.session_id,
-                        channel=turn.channel,
+                        source_channel=norm_src,
                         role="assistant",
                         content=visible_reply,
                     )
@@ -1027,7 +1014,7 @@ class LifeOSChatController:
         if self._db is not None and self._rpc.session_id is not None:
             turn_id = await self._db.insert_chat_turn(
                 session_id=self._rpc.session_id,
-                channel=self._channel.name,
+                source_channel="messenger",
                 role="principal",
                 content=f"[steer] {body}",
                 attachments=_attachments_to_json(attachments),
@@ -1053,7 +1040,7 @@ class LifeOSChatController:
         if self._db is not None and self._rpc.session_id is not None:
             turn_id = await self._db.insert_chat_turn(
                 session_id=self._rpc.session_id,
-                channel=self._channel.name,
+                source_channel="messenger",
                 role="principal",
                 content=f"[follow_up] {body}",
                 attachments=_attachments_to_json(attachments),
