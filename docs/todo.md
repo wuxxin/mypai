@@ -60,8 +60,9 @@ Phase 9 (`M1`–`M3` + Closing Gate: Dagu `v2.29.2` + `mypai-dagu-cron` + 7-queu
   - Preserve and re-verify S3 sleep hook (`/usr/lib/systemd/system-sleep/local-chat-strata.sh` + `SIGUSR1` spill-then-clear + `/run/user/<uid>/strata-reclaimed`).
 - [ ] **Non-polling `local-router.py` GUI (`:21080/ui`):**
   - Default `refreshInterval` to **Off (Manual)** (never destroying/rebuilding charts when idle), add lightweight SSE `/v1/events` push on request completion or backend health flip, and keep 10 s / 30 s as opt-in.
-- [ ] **Complete `:22085/ui` `Processes` & `Inference` tabs:**
+- [ ] **Complete `:22085/ui` `Processes` & `Inference` tabs + zero-refresh SSE push audit:**
   - Parameterize `mypai-desktop-bridge` inspector (`src/mypai/desktop/inspector.py`) to report `local-inference.target` units, `local-inference.slice` process tree, live GPU VRAM & junction temperature, S3 sleep hook state, and `:21080` backend/model/slot telemetry.
+  - Audit end-to-end SSE push delivery across every `:22085/ui` tab (`News`, `Work Items`, `Triage`, `Chat`, `Sessions`, `Processes`, `Inference`) to verify new Information items, Work Item transitions, Triage approvals/questions/reviews, and telemetry update automatically without manual browser refresh — including SSE reconnect/resync after gateway restarts or tab sleep, and any mutation paths missing `UiEventBus.publish()`.
 - **Upgrade & verify:** Stop legacy `local-inference.sh` units; run `POST /v1/system/upgrade` (`target="local-inference"` and `target="mypai"`); verify all `:21080` endpoints, S3 suspend/resume VRAM reclaim, non-polling `:21080/ui`, and `:22085/ui` `Processes` + `Inference` tabs; run `make all` & `make docs`.
 
 ---
