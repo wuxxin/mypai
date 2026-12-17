@@ -18,13 +18,13 @@ import pytest_asyncio
 
 from mypai.gateway.api import create_http_app
 from mypai.gateway.approvals import ApprovalService
-from mypai.gateway.backends import ChatTurnInput, StubWorkflowTrigger
+from mypai.gateway.backends import ChatTurnInput
 from mypai.gateway.channels.base import InboundAttachment, InboundEvent, OutboundResult
 from mypai.gateway.chat import LifeOSChatController, _parse_summary_json
 from mypai.gateway.config import GatewayConfig, NamedSessionConfig
 from mypai.gateway.db import GatewayDatabase
+from mypai.gateway.inbound import InboundRouter
 from mypai.gateway.media import MediaPipeline, StagedAttachment
-from mypai.gateway.router import InboundRouter
 from mypai.mcp.peers import (
     ManagedPeerManager,
     OmpMeshClient,
@@ -32,6 +32,7 @@ from mypai.mcp.peers import (
     _query_gateway_sessions_async,
     create_server,
 )
+from tests.unit.gateway_stubs import StubWorkflowTrigger
 
 TEST_DSN = "postgresql://mypai@127.0.0.1:5432/mypai_gateway"
 REPO_ROOT = Path(__file__).resolve().parents[2]

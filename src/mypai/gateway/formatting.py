@@ -6,11 +6,11 @@ import html
 import re
 import unicodedata
 
-GNOME_TITLE_MAX_CHARS = 40
-GNOME_PUNCHLINE_MAX_CHARS = 60
+DESKTOP_TITLE_MAX_CHARS = 40
+DESKTOP_PUNCHLINE_MAX_CHARS = 60
 # GNOME Shell 51.1 expands up to DEFAULT_EXPAND_LINES=6 wrapped lines (~360 chars)
 # with a hard MAX_BODY_LENGTH=850 grapheme cap in messageList.js.
-GNOME_BODY_MAX_CHARS = 360
+DESKTOP_BODY_MAX_CHARS = 360
 
 _HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$")
 _HR_RE = re.compile(r"^\s*(?:---+|\*\*\*+|___+|───+)\s*$")
@@ -232,7 +232,7 @@ def strip_markdown_for_plain(text: str) -> str:
 
 
 def _split_punchline(
-    first_line: str, max_chars: int = GNOME_PUNCHLINE_MAX_CHARS
+    first_line: str, max_chars: int = DESKTOP_PUNCHLINE_MAX_CHARS
 ) -> tuple[str, str]:
     """Split *first_line* into a <=max_chars standalone punchline and any overflow text."""
     line = first_line.strip()
@@ -254,7 +254,7 @@ def _split_punchline(
     return f"{line[: max_chars - 1].rstrip()}…", line[max_chars - 1 :].strip()
 
 
-_EMOJI_TO_GNOME_ICON: dict[str, str] = {
+_EMOJI_TO_DESKTOP_ICON: dict[str, str] = {
     "✅": "emblem-ok-symbolic",
     "🟢": "emblem-ok-symbolic",
     "⚠️": "dialog-warning",
@@ -269,7 +269,7 @@ _EMOJI_TO_GNOME_ICON: dict[str, str] = {
 }
 
 
-def resolve_gnome_icon(
+def resolve_desktop_icon(
     *,
     icon: str = "",
     title: str = "",
@@ -284,13 +284,13 @@ def resolve_gnome_icon(
     if high_risk:
         return "dialog-warning"
     chosen = icon.strip().split()[0] if icon.strip() else ""
-    if chosen in _EMOJI_TO_GNOME_ICON:
-        return _EMOJI_TO_GNOME_ICON[chosen]
+    if chosen in _EMOJI_TO_DESKTOP_ICON:
+        return _EMOJI_TO_DESKTOP_ICON[chosen]
     clean_t = title.lstrip()
     if clean_t:
         first_tok = clean_t.split()[0]
-        if first_tok in _EMOJI_TO_GNOME_ICON:
-            return _EMOJI_TO_GNOME_ICON[first_tok]
+        if first_tok in _EMOJI_TO_DESKTOP_ICON:
+            return _EMOJI_TO_DESKTOP_ICON[first_tok]
     return {
         "approval": "dialog-warning",
         "ask": "dialog-question",
@@ -298,7 +298,7 @@ def resolve_gnome_icon(
     }.get(kind, "dialog-information")
 
 
-def format_for_gnome(
+def format_for_desktop(
     *,
     title: str = "",
     body: str = "",
@@ -315,7 +315,7 @@ def format_for_gnome(
     - Title: plain text (GNOME runs ``Util.fixMarkup(title, false)``, so do NOT XML-escape
       the title or entities render literally). Leading color emoji glyphs are stripped so
       Clutter/Pango does not render a ~96px Noto Color Emoji strike; semantic iconography is
-      carried via ``resolve_gnome_icon()`` -> ``app_icon``. Limited to <=40 chars.
+      carried via ``resolve_desktop_icon()`` -> ``app_icon``. Limited to <=40 chars.
     - Body: ``useBodyMarkup=true`` (only ``<b>``, ``<i>``, ``<u>`` & XML entities allowed;
       all ``\\n`` are collapsed to ``' '`` by ``Message.set body``, wrapped at ``34em`` up to
       1 line collapsed / ``DEFAULT_EXPAND_LINES=6`` lines expanded, hard cap 850 graphemes).
@@ -339,7 +339,7 @@ def format_for_gnome(
     if high_risk and not clean_title.upper().startswith("HIGH RISK"):
         clean_title = f"HIGH RISK: {clean_title}"
 
-    gnome_title = _truncate_clean(clean_title, GNOME_TITLE_MAX_CHARS)
+    desktop_title = _truncate_clean(clean_title, DESKTOP_TITLE_MAX_CHARS)
 
     plain_body = strip_markdown_for_plain(body)
     body_lines = [ln.strip() for ln in plain_body.splitlines() if ln.strip()]
@@ -353,7 +353,7 @@ def format_for_gnome(
 
     detail_lines: list[str] = []
     if body_lines:
-        punchline, overflow = _split_punchline(body_lines[0], GNOME_PUNCHLINE_MAX_CHARS)
+        punchline, overflow = _split_punchline(body_lines[0], DESKTOP_PUNCHLINE_MAX_CHARS)
         if overflow:
             detail_lines.append(overflow)
         detail_lines.extend(body_lines[1:])
@@ -372,7 +372,7 @@ def format_for_gnome(
         detail_lines.append(clean_footer)
 
     if not punchline and detail_lines:
-        punchline, overflow = _split_punchline(detail_lines[0], GNOME_PUNCHLINE_MAX_CHARS)
+        punchline, overflow = _split_punchline(detail_lines[0], DESKTOP_PUNCHLINE_MAX_CHARS)
         detail_lines = ([overflow] if overflow else []) + detail_lines[1:]
 
     formatted_details: list[str] = []
@@ -391,6 +391,6 @@ def format_for_gnome(
     else:
         raw_body = ""
 
-    raw_body = _truncate_clean(raw_body, GNOME_BODY_MAX_CHARS)
-    gnome_body = html.escape(raw_body, quote=False)
-    return gnome_title, gnome_body
+    raw_body = _truncate_clean(raw_body, DESKTOP_BODY_MAX_CHARS)
+    desktop_body = html.escape(raw_body, quote=False)
+    return desktop_title, desktop_body

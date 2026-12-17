@@ -24,10 +24,10 @@ from mypai.gateway.config import (
 )
 from mypai.gateway.db import GatewayDatabase
 from mypai.gateway.events import UiEventBus
+from mypai.gateway.inbound import InboundRouter
 from mypai.gateway.media import MediaPipeline
 from mypai.gateway.polls import PollService
 from mypai.gateway.presence import PrincipalPresenceState
-from mypai.gateway.router import InboundRouter
 from mypai.gateway.routing import PrincipalRoutingEngine
 from mypai.gateway.sessions import NamedSessionManager
 from mypai.gateway.workflow import DaguWorkflowTrigger

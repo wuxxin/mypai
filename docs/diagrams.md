@@ -58,7 +58,7 @@ flowchart TD
 
 ```mermaid
 flowchart LR
-    Hooks["LifeOS hooks · Pulse judges"] --> A["Tier A: claude-shim.py<br/>(stateless, local-only)"]
+    Hooks["LifeOS hooks · Pulse judges"] --> A["Tier A: claude-shim<br/>(stateless, local-only)"]
     DaguCloud["mypai-dagu (cloud, NO lifeos)"] --> EA["Tier B: agy-call --ephemeral / --workflow<br/>(profiles.headless-agy, AGY_EPHEMERAL=1)"]
     DaguCloud --> EO["Tier B: omp-call --local / --cloud --workflow<br/>(shared-only, memory:off, local-tools only)"]
     DaguLocal["mypai-dagu-local (lane=local, lifeos=true)"] --> EL["Tier B: omp-call --local --lifeos --workflow<br/>(profiles.local-lifeos, memory:off)"]
@@ -86,7 +86,7 @@ flowchart LR
     Agents["PrincipalIoExtension.ts & MCP/CLI\n/v1/approvals · /v1/asks · /v1/notifications"] --> Engine["Track 2 Routing Engine\n(routing.controller 30 s SLA · Presence)"]
     Bridge["mypai-desktop-bridge\n(0600 callback.token auth)"] -- "/v1/approvals/{id}/resolve\n/v1/asks/{id}/answer\n/v1/presence/desktop" --> Engine
 
-    subgraph Ladder["InboundRouter 7-Level Priority Ladder (src/mypai/gateway/router.py)"]
+    subgraph Ladder["InboundRouter 7-Level Priority Ladder (src/mypai/gateway/inbound.py)"]
         L1["1 / 1b. Reactions & Polls (0 ms)\n👍/👎/✅/❌ on sent_ts · pollVote auto-close"]
         L2["2. Swipe-Reply on Approval (0 ms)\ny/n resolves · question forwards with context"]
         L3["3. Slash Commands (0 ms)\n/approve /deny /status /workflow /system\n/abort /close /new /queue /dnd /park /unpark"]

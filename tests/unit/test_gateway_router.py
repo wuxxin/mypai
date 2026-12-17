@@ -10,11 +10,12 @@ from typing import Any, cast
 import httpx
 import pytest
 
-from mypai.gateway.backends import ChatTurnInput, StubWorkflowTrigger
+from mypai.gateway.backends import ChatTurnInput
 from mypai.gateway.channels.base import InboundAttachment, InboundEvent, OutboundResult
 from mypai.gateway.config import GatewayConfig
+from mypai.gateway.inbound import InboundRouter
 from mypai.gateway.media import MediaPipeline, StagedAttachment
-from mypai.gateway.router import InboundRouter
+from tests.unit.gateway_stubs import StubWorkflowTrigger
 
 OWNER = "11111111-2222-3333-4444-555555555555"
 

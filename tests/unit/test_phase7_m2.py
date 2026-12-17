@@ -14,13 +14,13 @@ from starlette.testclient import TestClient
 
 from mypai.desktop.bridge import DesktopBridgeService, DesktopDbusBackend, create_bridge_app
 from mypai.gateway.api import create_http_app
-from mypai.gateway.backends import StubChatController
 from mypai.gateway.channels.base import OutboundResult
 from mypai.gateway.config import GatewayConfig
 from mypai.gateway.events import UiEventBus
 from mypai.gateway.presence import PrincipalPresenceState
 from mypai.gateway.routing import PrincipalRoutingEngine
 from mypai.gateway.ui_auth import UiAuthManager, sanitize_next_path
+from tests.unit.gateway_stubs import StubChatController
 
 
 class _MemChannel:
@@ -380,8 +380,11 @@ def test_login_logout_revocation_and_password_rotation() -> None:
         "Inference",
     ):
         assert tab_label in r_ui.text
-    assert 'EventSource("/ui/events")' in r_ui.text
+    assert "/ui/assets/js/app.js?v=" in r_ui.text
     assert 'value="0" selected>Off (SSE)' in r_ui.text
+    r_sse_js = client.get("/ui/assets/js/sse.js")
+    assert r_sse_js.status_code == 200
+    assert 'EventSource("/ui/events")' in r_sse_js.text
 
     r_ov = client.get("/ui/overview?include_host=0")
     assert r_ov.status_code == 200

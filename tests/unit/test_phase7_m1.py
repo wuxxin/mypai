@@ -13,11 +13,10 @@ import httpx
 import pytest
 from starlette.requests import Request
 
-import mypai.gateway.ui as ui_mod
+import mypai.gateway.overview as ui_mod
 import mypai.rpc.process as rpc_process_mod
 from mypai.cli.omp_call import OmpCallOptions, _resolve_workflow_prompt, parse_args
 from mypai.gateway.api import _resolve_session_meta
-from mypai.gateway.backends import StubChatController, StubWorkflowTrigger
 from mypai.gateway.channels.base import OutboundResult
 from mypai.gateway.chat import LifeOSChatController
 from mypai.gateway.config import (
@@ -27,8 +26,8 @@ from mypai.gateway.config import (
     StatelessControllerConfig,
     load_gateway_file,
 )
+from mypai.gateway.delegation import run_stateless_controller
 from mypai.gateway.presence import PrincipalPresenceState
-from mypai.gateway.routing import PrincipalRoutingEngine
 from mypai.mcp.principal import PrincipalGatewayClient
 from mypai.rpc.process import (
     RPC_SHUTDOWN_DEADLINE_S,
@@ -39,6 +38,7 @@ from mypai.rpc.process import (
     pick_approval_select_option,
     read_omp_session_titles,
 )
+from tests.unit.gateway_stubs import StubChatController, StubWorkflowTrigger
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -399,17 +399,12 @@ async def test_run_stateless_controller_passes_compact_output_schema(tmp_path: P
         seen_cmds.append((cmd, sla))
         return json.dumps({"decision": "approve", "reason": "ok"})
 
-    engine = PrincipalRoutingEngine(
-        GatewayConfig(),
-        db=None,
-        channel=cast(Any, _DummyChannel()),
-        approvals=cast(Any, object()),
-        polls=None,
-        presence=PrincipalPresenceState(PresenceConfig()),
+    out = await run_stateless_controller(
+        ctrl,
+        prompt="Check request",
+        sla=12.0,
         controller_runner=_fake_runner,
     )
-
-    out = await engine._run_stateless_controller(ctrl, prompt="Check request", sla=12.0)
     assert json.loads(out)["decision"] == "approve"
     assert len(seen_cmds) == 1
     cmd, sla = seen_cmds[0]

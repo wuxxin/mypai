@@ -254,7 +254,7 @@ def test_mypai_install_hooks_binary_parity_with_bin_dir() -> None:
     assert bin_entries, "Expected executables in bin/"
 
     # signal-ctl is host-only (operates on the signal sandbox from the host); all other bin/ entries
-    # must appear in hooks.install (claude-shim.py is installed as ~/.local/bin/claude).
+    # must appear in hooks.install (claude-shim is installed as ~/.local/bin/claude).
     host_only = {"signal-ctl"}
     for name in bin_entries:
         assert name in combined_blob, f"bin/{name} missing from mypai.yml hooks"

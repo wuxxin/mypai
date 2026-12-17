@@ -64,7 +64,6 @@ describe("PrincipalIoExtension", () => {
           MYPAI_PRINCIPAL_ROUTING: "1",
           MYPAI_PRINCIPAL_MODE: "headless",
           OMP_EPHEMERAL: undefined,
-          OMP_PRINCIPAL_APPROVALS: undefined,
         },
         async () => {
           const mock = createMockPi();
@@ -114,7 +113,6 @@ describe("PrincipalIoExtension", () => {
           MYPAI_PRINCIPAL_ROUTING: "1",
           MYPAI_PRINCIPAL_MODE: "interactive",
           OMP_EPHEMERAL: undefined,
-          OMP_PRINCIPAL_APPROVALS: undefined,
         },
         async () => {
           const mock = createMockPi();
@@ -161,7 +159,6 @@ describe("PrincipalIoExtension", () => {
           MYPAI_PRINCIPAL_ROUTING: "1",
           MYPAI_PRINCIPAL_MODE: "headless",
           OMP_EPHEMERAL: undefined,
-          OMP_PRINCIPAL_APPROVALS: undefined,
         },
         async () => {
           const mock = createMockPi();
@@ -254,7 +251,6 @@ describe("PrincipalIoExtension", () => {
           MYPAI_PRINCIPAL_MODE: "headless",
           MYPAI_PARKED_WATCH_INTERVAL_MS: "15",
           OMP_EPHEMERAL: undefined,
-          OMP_PRINCIPAL_APPROVALS: undefined,
         },
         async () => {
           const mock = createMockPi();
@@ -309,7 +305,6 @@ describe("PrincipalIoExtension", () => {
           MYPAI_PRINCIPAL_ROUTING: "1",
           MYPAI_PRINCIPAL_MODE: "headless",
           OMP_EPHEMERAL: undefined,
-          OMP_PRINCIPAL_APPROVALS: undefined,
         },
         async () => {
           const mock = createMockPi();
@@ -355,7 +350,6 @@ describe("PrincipalIoExtension", () => {
           MYPAI_PRINCIPAL_MODE: "headless",
           MYPAI_RPC_FORM_BRIDGE: "1",
           OMP_EPHEMERAL: undefined,
-          OMP_PRINCIPAL_APPROVALS: undefined,
         },
         async () => {
           const mock = createMockPi();
@@ -392,7 +386,6 @@ describe("PrincipalIoExtension", () => {
           MYPAI_PRINCIPAL_MODE: "headless",
           MYPAI_PRINCIPAL_NOTIFY_ON_STOP: "1",
           OMP_EPHEMERAL: undefined,
-          OMP_PRINCIPAL_APPROVALS: undefined,
         },
         async () => {
           const mock = createMockPi();
@@ -446,7 +439,6 @@ describe("PrincipalIoExtension", () => {
           MYPAI_SESSION_ID: undefined,
           MYPAI_SESSION_TITLE: undefined,
           OMP_EPHEMERAL: undefined,
-          OMP_PRINCIPAL_APPROVALS: undefined,
         },
         async () => {
           const mock = createMockPi({ sessionName: "Repo Audit Session" });
@@ -480,14 +472,10 @@ describe("PrincipalIoExtension", () => {
             expect(call.body.session_id).toBe("sid-m1-attr");
             expect(call.body.session_title).toBe("Repo Audit Session");
           }
-          expect((calls[0].body.metadata as Record<string, unknown>).session_id).toBe("sid-m1-attr");
-          expect((calls[0].body.metadata as Record<string, unknown>).session_title).toBe(
-            "Repo Audit Session",
-          );
-          expect((calls[1].body.metadata as Record<string, unknown>).session_id).toBe("sid-m1-attr");
-          expect((calls[1].body.metadata as Record<string, unknown>).session_title).toBe(
-            "Repo Audit Session",
-          );
+          expect((calls[0].body.metadata as Record<string, unknown>).session_id).toBeUndefined();
+          expect((calls[0].body.metadata as Record<string, unknown>).session_title).toBeUndefined();
+          expect((calls[1].body.metadata as Record<string, unknown>).session_id).toBeUndefined();
+          expect((calls[1].body.metadata as Record<string, unknown>).session_title).toBeUndefined();
         },
       );
     } finally {
@@ -514,7 +502,6 @@ describe("PrincipalIoExtension", () => {
           MYPAI_PRINCIPAL_MODE: "interactive",
           MYPAI_TERMINAL_IDLE_ESCALATE_SECONDS: "0.05",
           OMP_EPHEMERAL: undefined,
-          OMP_PRINCIPAL_APPROVALS: undefined,
         },
         async () => {
           const mock = createMockPi({ sessionName: "TTY Session" });
@@ -570,7 +557,6 @@ describe("PrincipalIoExtension", () => {
           MYPAI_PRINCIPAL_MODE: "interactive",
           MYPAI_TERMINAL_IDLE_ESCALATE_SECONDS: "0.05",
           OMP_EPHEMERAL: undefined,
-          OMP_PRINCIPAL_APPROVALS: undefined,
         },
         async () => {
           const mock = createMockPi();
@@ -617,7 +603,6 @@ describe("PrincipalIoExtension", () => {
           MYPAI_PRINCIPAL_MODE: "interactive",
           MYPAI_TERMINAL_IDLE_ESCALATE_SECONDS: "0",
           OMP_EPHEMERAL: undefined,
-          OMP_PRINCIPAL_APPROVALS: undefined,
         },
         async () => {
           const followUps: Array<{ content: string; options?: unknown }> = [];
@@ -681,7 +666,6 @@ describe("PrincipalIoExtension", () => {
           MYPAI_PRINCIPAL_MODE: "interactive",
           MYPAI_TERMINAL_IDLE_ESCALATE_SECONDS: "0.05",
           OMP_EPHEMERAL: undefined,
-          OMP_PRINCIPAL_APPROVALS: undefined,
         },
         async () => {
           const followUps: Array<{ content: string; options?: { deliverAs?: string } }> = [];
@@ -794,7 +778,6 @@ describe("PrincipalIoExtension", () => {
           MYPAI_PRINCIPAL_MODE: undefined,
           MYPAI_TERMINAL_IDLE_ESCALATE_SECONDS: "0.06",
           OMP_EPHEMERAL: undefined,
-          OMP_PRINCIPAL_APPROVALS: undefined,
         },
         async () => {
           const followUps: string[] = [];
@@ -902,7 +885,6 @@ describe("PrincipalIoExtension", () => {
           MYPAI_TERMINAL_IDLE_ESCALATE_SECONDS: "0.05",
           MYPAI_PARKED_WATCH_INTERVAL_MS: "15",
           OMP_EPHEMERAL: undefined,
-          OMP_PRINCIPAL_APPROVALS: undefined,
         },
         async () => {
           const followUps: Array<{ content: string; options?: { deliverAs?: string } }> = [];
@@ -971,7 +953,6 @@ describe("PrincipalIoExtension", () => {
           MYPAI_TERMINAL_IDLE_ESCALATE_SECONDS: "0.05",
           MYPAI_PARKED_WATCH_INTERVAL_MS: "15",
           OMP_EPHEMERAL: undefined,
-          OMP_PRINCIPAL_APPROVALS: undefined,
         },
         async () => {
           const followUps: string[] = [];
@@ -1029,7 +1010,6 @@ describe("PrincipalIoExtension", () => {
           MYPAI_PRINCIPAL_MODE: "headless",
           MYPAI_PARKED_WATCH_INTERVAL_MS: "15",
           OMP_EPHEMERAL: undefined,
-          OMP_PRINCIPAL_APPROVALS: undefined,
         },
         async () => {
           const mock = createMockPi();
@@ -1085,7 +1065,6 @@ describe("PrincipalIoExtension", () => {
           MYPAI_PRINCIPAL_MODE: "headless",
           MYPAI_PARKED_WATCH_INTERVAL_MS: "15",
           OMP_EPHEMERAL: undefined,
-          OMP_PRINCIPAL_APPROVALS: undefined,
         },
         async () => {
           const mock = createMockPi();

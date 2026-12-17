@@ -11,7 +11,7 @@
   },
   "include": [
     "bin/*.ts",
-    "omp/agent/extensions/**/*.ts",
+    "src/omp-extensions/**/*.ts",
     "src/omp-lifeos-overlay/tools/*.ts",
     "types/**/*.d.ts"
   ],

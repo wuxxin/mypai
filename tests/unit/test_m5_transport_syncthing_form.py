@@ -23,10 +23,10 @@ from mypai.gateway.form_bridge import (
     build_ui_data_response,
     parse_omp_form_html,
 )
+from mypai.gateway.inbound import InboundRouter
 from mypai.gateway.media import MediaPipeline
 from mypai.gateway.polls import PollService
 from mypai.gateway.presence import PrincipalPresenceState
-from mypai.gateway.router import InboundRouter
 
 
 class _FakeChannel:

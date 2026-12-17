@@ -14,7 +14,6 @@ import pytest
 from starlette.testclient import TestClient
 
 from mypai.gateway.api import create_http_app
-from mypai.gateway.backends import StubChatController
 from mypai.gateway.channels.base import OutboundResult
 from mypai.gateway.config import (
     GatewayConfig,
@@ -29,6 +28,7 @@ from mypai.gateway.routing import (
     PrincipalRoutingEngine,
     parse_controller_verdict,
 )
+from tests.unit.gateway_stubs import StubChatController
 
 
 class _MemChannel:
@@ -484,20 +484,35 @@ def test_control_plane_ui_and_overview_auth() -> None:
     assert r_login.status_code == 200
     assert r_login.json()["ok"] is True
 
-    # Authenticated /ui renders the 5-tab Control Plane HTML
+    # Authenticated /ui renders the 5-tab Control Plane HTML + cache-busted static assets
     r_ui = client.get("/ui")
     assert r_ui.status_code == 200
     assert "MyPAI Control Plane" in r_ui.text
     assert "Theme: System" in r_ui.text
     assert "Systemd Services" in r_ui.text
     assert "Cgroup Process Tree" in r_ui.text
-    assert "fmtDur(ag.idle_remaining_s)" in r_ui.text
-    assert "ag.idle_remaining_seconds" not in r_ui.text
+    assert "/ui/assets/styles.css?v=" in r_ui.text
+    assert "/ui/assets/js/app.js?v=" in r_ui.text
+    cfg_match = re.search(
+        r'<script id="mypai-ui-config" type="application/json">([^<]+)</script>', r_ui.text
+    )
+    assert cfg_match is not None
+    assert json.loads(cfg_match.group(1))["csrfToken"]
+
+    r_app_js = client.get("/ui/assets/js/app.js")
+    r_sess_js = client.get("/ui/assets/js/sessions.js")
+    r_req_js = client.get("/ui/assets/js/requests.js")
+    assert r_app_js.status_code == 200
+    assert r_sess_js.status_code == 200
+    assert r_req_js.status_code == 200
+    assert "fmtDur(ag.idle_remaining_s)" in r_sess_js.text
+    assert "ag.idle_remaining_seconds" not in r_sess_js.text
     # A typed approval note must survive an SSE-triggered re-render (stable ids + focus restore).
-    assert "captureFocus()" in r_ui.text and "restoreFocus(focusSpot)" in r_ui.text
-    assert 'trackedInput("input", "req-note-" + req.id' in r_ui.text
-    m = re.search(r'const CSRF_TOKEN = "([^"]+)"', r_ui.text)
-    assert m is not None
+    assert "captureFocus()" in r_app_js.text and "restoreFocus(focusSpot)" in r_app_js.text
+    assert 'trackedInput("input", "req-note-" + req.id' in r_req_js.text
+    # Path traversal and raw HTML shell reads on /ui/assets/* must be rejected
+    assert client.get("/ui/assets/../ui_assets.py").status_code == 404
+    assert client.get("/ui/assets/index.html").status_code == 404
 
     # Authenticated /ui/overview succeeds with session cookie
     r_data = client.get("/ui/overview")
@@ -714,7 +729,7 @@ async def test_stateless_oneshot_peer_controller_and_sla_failsafe(tmp_path: Path
 
 def test_neutral_gateway_routes_a2ui_hook_and_status_ribbon() -> None:
     """Verify /v1/{notifications,asks,conversations}, retired /v1/{notify,polls}, a2ui/ui_surface, and 4-bucket ribbon."""
-    from mypai.gateway.ui import format_status_ribbon
+    from mypai.gateway.overview import format_status_ribbon
 
     cfg = GatewayConfig(bearer_token="secret-bearer")
     ch = _MemChannel()

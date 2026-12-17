@@ -1,0 +1,136 @@
+"""Shared typed GatewayContext passed to modular route builders."""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any
+from urllib.parse import urlencode
+
+from starlette.requests import Request
+from starlette.responses import JSONResponse, RedirectResponse, Response
+
+from mypai.gateway.approvals import ApprovalService
+from mypai.gateway.backends import ChatController, WorkflowTrigger
+from mypai.gateway.channels.base import ChannelAdapter
+from mypai.gateway.config import GatewayConfig
+from mypai.gateway.dagu_proxy import DaguReverseProxy
+from mypai.gateway.db import GatewayDatabase
+from mypai.gateway.events import UiEventBus
+from mypai.gateway.media import MediaPipeline
+from mypai.gateway.overview import build_overview
+from mypai.gateway.polls import PollService
+from mypai.gateway.presence import PrincipalPresenceState
+from mypai.gateway.routing import PrincipalRoutingEngine
+from mypai.gateway.sessions import NamedSessionManager
+from mypai.gateway.ui_auth import UiAuthManager, UiSession, sanitize_next_path
+
+log = logging.getLogger(__name__)
+
+UI_SECURITY_HEADERS: dict[str, str] = {
+    "Cache-Control": "no-store",
+    "X-Frame-Options": "DENY",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+}
+
+
+@dataclass(slots=True)
+class GatewayContext:
+    """Shared dependencies and UI auth/overview helpers for all gateway route modules."""
+
+    config: GatewayConfig
+    db: GatewayDatabase
+    channel: ChannelAdapter
+    approvals: ApprovalService
+    chat: ChatController | None
+    polls: PollService | None
+    sessions: NamedSessionManager | None
+    presence: PrincipalPresenceState | None
+    routing: PrincipalRoutingEngine | None
+    workflows: WorkflowTrigger | None
+    media: MediaPipeline | None
+    event_bus: UiEventBus
+    ui_auth: UiAuthManager
+    dagu_proxy: DaguReverseProxy
+    started_at: datetime
+    probe_external_overview: bool = True
+    ui_sec_headers: dict[str, str] = field(default_factory=lambda: dict(UI_SECURITY_HEADERS))
+
+    async def require_ui_session(
+        self,
+        request: Request,
+        *,
+        allow_html_redirect: bool = False,
+    ) -> tuple[UiSession | None, Response | None]:
+        if not self.config.ui.enabled:
+            return None, JSONResponse({"error": "Control-plane UI is disabled"}, status_code=404)
+        if not self.ui_auth.configured:
+            return None, JSONResponse(
+                {"error": "Gateway UI password is not configured (fail closed)"},
+                status_code=503,
+            )
+        session = await self.ui_auth.validate_request_cookie(request)
+        if session is not None:
+            return session, None
+        accept = request.headers.get("accept", "")
+        has_auth = bool(request.headers.get("authorization", "").strip())
+        if allow_html_redirect and "text/html" in accept and not has_auth:
+            next_q = sanitize_next_path(request.url.path)
+            return None, RedirectResponse(
+                url=f"/ui/login?{urlencode({'next': next_q})}",
+                status_code=303,
+                headers={"Cache-Control": "no-store"},
+            )
+        return None, JSONResponse({"error": "UI authentication required"}, status_code=401)
+
+    async def require_ui_mutation(
+        self, request: Request
+    ) -> tuple[UiSession | None, Response | None]:
+        session, err = await self.require_ui_session(request, allow_html_redirect=False)
+        if err is not None or session is None:
+            return None, err
+        ok, reason = UiAuthManager.verify_mutation_guards(request, session)
+        if not ok:
+            return None, JSONResponse({"error": reason}, status_code=403)
+        return session, None
+
+    async def log_ui_mutation(
+        self,
+        action: str,
+        summary: str,
+        payload: dict[str, Any] | None = None,
+    ) -> None:
+        if self.db is None or not hasattr(self.db, "insert_gateway_event"):
+            return
+        try:
+            await self.db.insert_gateway_event(
+                event_kind="ui_action",
+                source="ui",
+                channel="ui",
+                summary=f"[ui:{action}] {summary}",
+                payload={"action": action, **(payload or {})},
+                ttl_seconds=self.config.gateway_event_ttl_seconds,
+            )
+        except Exception:
+            log.debug("Could not log UI mutation event", exc_info=True)
+
+    async def overview_response(self, *, include_host: bool = True) -> JSONResponse:
+        payload = await build_overview(
+            config=self.config,
+            db=self.db,
+            channel=self.channel,
+            approvals=self.approvals,
+            polls=self.polls,
+            chat=self.chat,
+            sessions=self.sessions,
+            presence=self.presence,
+            routing=self.routing,
+            workflows=self.workflows,
+            started_at=self.started_at,
+            probe_external=self.probe_external_overview,
+            include_host=include_host,
+            last_event_ts=self.event_bus.last_event_ts,
+        )
+        return JSONResponse(payload, headers={"Cache-Control": "no-store"})

@@ -1,0 +1,282 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="light dark" />
+  <script>
+    try {
+      var s = localStorage.getItem("mypai-color-scheme");
+      if (s === "light" || s === "dark") document.querySelector('meta[name="color-scheme"]').content = s;
+    } catch (e) {}
+  </script>
+  <title>🏠 MyPAI Control Plane (:22085)</title>
+  <link rel="stylesheet" href="/ui/assets/styles.css?v=__CSS_HASH__" />
+</head>
+<body>
+  <header class="header">
+    <div class="brand">
+      <h1>🏠 MyPAI</h1>
+      <span id="sse-pill" class="pill" title="Server-Sent Events live stream">
+        <span id="sse-dot" class="dot warn"></span>
+        <span id="sse-label">Connecting…</span>
+      </span>
+      <span id="status-ribbon" class="ribbon-inline">Loading…</span>
+    </div>
+    <div class="controls">
+      <button type="button" id="presence-btn" class="pill pill-btn" title="Click to toggle manual DND">
+        <span id="presence-dot" class="dot"></span>
+        <span id="presence-label">Presence: …</span>
+      </button>
+      <span id="last-event" class="muted" title="Last gateway activity"></span>
+      <select id="autopoll-select" class="select" aria-label="Auto-poll interval" title="Auto-poll interval">
+        <option value="0" selected>Off (SSE)</option>
+        <option value="10">Poll: 10s</option>
+        <option value="30">Poll: 30s</option>
+      </select>
+      <button type="button" id="refresh-btn" class="btn">↻ Refresh</button>
+      <select id="theme-select" class="select" aria-label="Color theme">
+        <option value="system">Theme: System</option>
+        <option value="light">Theme: Light</option>
+        <option value="dark">Theme: Dark</option>
+      </select>
+      <button type="button" id="logout-btn" class="btn btn-bad">Sign Out</button>
+    </div>
+  </header>
+
+  <div class="pill-row">
+    <div id="daemon-pills" class="pill-group"></div>
+    <span id="updated-at" class="muted"></span>
+  </div>
+
+  <div class="tablist" role="tablist" aria-label="Control Plane Sections">
+    <button type="button" role="tab" id="tab-approvals" aria-selected="true" data-panel="panel-approvals">
+      Approvals &amp; Questions <span id="badge-approvals" class="tab-badge">0</span>
+    </button>
+    <button type="button" role="tab" id="tab-sessions" aria-selected="false" data-panel="panel-sessions">
+      Sessions <span id="badge-sessions" class="tab-badge">0</span>
+    </button>
+    <button type="button" role="tab" id="tab-activity" aria-selected="false" data-panel="panel-activity">
+      Activity <span id="badge-activity" class="tab-badge">0</span>
+    </button>
+    <button type="button" role="tab" id="tab-processes" aria-selected="false" data-panel="panel-processes">
+      Processes <span id="badge-processes" class="tab-badge">0</span>
+    </button>
+    <button type="button" role="tab" id="tab-inference" aria-selected="false" data-panel="panel-inference">
+      Inference <span id="badge-inference" class="tab-badge">0</span>
+    </button>
+  </div>
+
+  <section id="panel-approvals" role="tabpanel" aria-labelledby="tab-approvals" tabindex="0">
+    <div class="panel-inner">
+      <div class="card">
+        <div class="card-header">
+          <h2>Pending &amp; Parked Approvals / Questions</h2>
+          <div class="filter-bar">
+            <button type="button" id="park-all-btn" class="btn btn-warn">⏸ Park All</button>
+            <button type="button" id="unpark-all-btn" class="btn btn-accent">▶ Resume Parked</button>
+          </div>
+        </div>
+        <div id="open-requests-container" class="req-grid"></div>
+      </div>
+      <div class="card">
+        <div class="card-header">
+          <h2>Recent History (Last 15 Resolved)</h2>
+          <div class="filter-bar">
+            <select id="history-filter" class="select" aria-label="Filter recent history">
+              <option value="all">All statuses</option>
+              <option value="approved">Approved</option>
+              <option value="answered">Answered</option>
+              <option value="denied">Denied</option>
+              <option value="expired">Expired</option>
+              <option value="cancelled">Cancelled</option>
+            </select>
+          </div>
+        </div>
+        <div class="table-wrapper" tabindex="0" role="region" aria-label="Recent resolved approvals and questions">
+          <table>
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>Kind</th>
+                <th>Status</th>
+                <th>Title</th>
+                <th>Session</th>
+                <th>Channel / By</th>
+                <th>Note / Answer</th>
+                <th>Resolved</th>
+              </tr>
+            </thead>
+            <tbody id="history-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="panel-sessions" role="tabpanel" aria-labelledby="tab-sessions" hidden="until-found">
+    <div class="panel-inner">
+      <div class="card">
+        <div class="card-header">
+          <h2>Sessions &amp; Active Agents</h2>
+          <span class="muted">Click a session row to filter turn telemetry below</span>
+        </div>
+        <div class="table-wrapper" tabindex="0" role="region" aria-label="Unified sessions and agents table">
+          <table>
+            <thead>
+              <tr>
+                <th>Session Title</th>
+                <th>Type</th>
+                <th>LLM</th>
+                <th>Status</th>
+                <th>PID</th>
+                <th>Role / Approver</th>
+                <th>Turns</th>
+                <th>Idle Left</th>
+                <th>Workspace</th>
+              </tr>
+            </thead>
+            <tbody id="sessions-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-header">
+          <h2 id="telemetry-heading">Recent RPC Turn Telemetry</h2>
+          <button type="button" id="clear-session-filter" class="btn" hidden>Clear Filter</button>
+        </div>
+        <div class="table-wrapper" tabindex="0" role="region" aria-label="Recent RPC turn telemetry">
+          <table>
+            <thead>
+              <tr>
+                <th>Session</th>
+                <th>Turn</th>
+                <th>Status</th>
+                <th>Elapsed</th>
+                <th>Tools</th>
+                <th>Started</th>
+              </tr>
+            </thead>
+            <tbody id="telemetry-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="panel-activity" role="tabpanel" aria-labelledby="tab-activity" hidden="until-found">
+    <div class="panel-inner">
+      <div class="card">
+        <div class="card-header">
+          <h2>Deferred Digest Queue</h2>
+          <div class="filter-bar">
+            <button type="button" id="deliver-digest-btn" class="btn btn-accent">📬 Deliver Digest Now</button>
+            <button type="button" id="mark-digest-btn" class="btn">✓ Mark Read</button>
+          </div>
+        </div>
+        <div class="table-wrapper" tabindex="0" role="region" aria-label="Deferred digest queue">
+          <table>
+            <thead>
+              <tr>
+                <th>Time</th>
+                <th>Source</th>
+                <th>Priority</th>
+                <th>Title &amp; Body</th>
+                <th>Session</th>
+              </tr>
+            </thead>
+            <tbody id="digest-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-header">
+          <h2>Routing &amp; Notification Feed</h2>
+          <div class="filter-bar">
+            <input id="activity-search" class="input-inline" type="search" placeholder="Filter events…" aria-label="Filter routing events" />
+          </div>
+        </div>
+        <div class="table-wrapper" tabindex="0" role="region" aria-label="Routing and notification feed">
+          <table>
+            <thead>
+              <tr>
+                <th>Time</th>
+                <th>Kind</th>
+                <th>Channel</th>
+                <th>Source</th>
+                <th>Session</th>
+                <th>Summary</th>
+              </tr>
+            </thead>
+            <tbody id="events-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="panel-processes" role="tabpanel" aria-labelledby="tab-processes" hidden="until-found">
+    <div class="panel-inner">
+      <div class="card">
+        <div class="card-header">
+          <h2>Systemd Services &amp; Timers</h2>
+          <span id="units-summary" class="muted"></span>
+        </div>
+        <div class="table-wrapper" tabindex="0" role="region" aria-label="Systemd services and timers">
+          <table>
+            <thead>
+              <tr>
+                <th>Unit</th>
+                <th>Kind</th>
+                <th>State</th>
+                <th>PID</th>
+                <th>Memory</th>
+                <th>Slice / Schedule</th>
+              </tr>
+            </thead>
+            <tbody id="units-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-header">
+          <h2>Cgroup Process Tree</h2>
+          <span id="procs-summary" class="muted"></span>
+        </div>
+        <div id="procs-container" class="proc-tree"></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="panel-inference" role="tabpanel" aria-labelledby="tab-inference" hidden="until-found">
+    <div class="panel-inner">
+      <div class="card">
+        <div class="card-header">
+          <h2>Local Inference Router (:21080)</h2>
+          <a id="inference-ui-link" class="btn btn-accent" href="http://127.0.0.1:21080/ui" target="_blank" rel="noopener">
+            Open Inference UI ↗
+          </a>
+        </div>
+        <div id="inference-meta" class="pill-row"></div>
+        <div class="table-wrapper" tabindex="0" role="region" aria-label="Local inference models">
+          <table>
+            <thead>
+              <tr>
+                <th>Model ID</th>
+                <th>Owner</th>
+                <th>Type</th>
+              </tr>
+            </thead>
+            <tbody id="inference-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+  <script id="mypai-ui-config" type="application/json">__UI_CONFIG_JSON__</script>
+  <script type="module" src="/ui/assets/js/app.js?v=__APP_JS_HASH__"></script>
+</body>
+</html>

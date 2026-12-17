@@ -13,10 +13,10 @@ from starlette.testclient import TestClient
 
 from mypai.gateway.api import create_http_app
 from mypai.gateway.approvals import ApprovalService
-from mypai.gateway.backends import StubChatController
 from mypai.gateway.channels.base import InboundAttachment, OutboundResult
 from mypai.gateway.config import GatewayConfig
 from mypai.gateway.db import GatewayDatabase
+from tests.unit.gateway_stubs import StubChatController
 
 TEST_DSN = "postgresql://mypai@127.0.0.1:5432/mypai_gateway"
 

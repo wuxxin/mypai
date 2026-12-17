@@ -24,8 +24,8 @@ from mypai.gateway.channels.base import ChannelAdapter, InboundAttachment, Inbou
 from mypai.gateway.config import GatewayConfig, parse_idle_duration
 from mypai.gateway.db import GatewayDatabase
 from mypai.gateway.media import MediaPipeline, StagedAttachment
+from mypai.gateway.overview import compute_status_summary, format_status_ribbon
 from mypai.gateway.polls import PollService
-from mypai.gateway.ui import compute_status_summary, format_status_ribbon
 
 log = logging.getLogger(__name__)
 
@@ -73,7 +73,7 @@ class InboundRouter:
         approvals: ApprovalService,
         media: MediaPipeline,
         workflows: WorkflowTrigger,
-        chat: ChatController,
+        chat: ChatController | None,
         polls: PollService | None = None,
         sessions: NamedSessionManager | None = None,
         presence: PrincipalPresenceState | None = None,
@@ -123,7 +123,7 @@ class InboundRouter:
 
     async def _read_live_mesh_peers(self) -> list[dict[str, Any]]:
         """Deterministic 0-LLM probe of omp daemon.sock roster for /status (never wakes an LLM)."""
-        from mypai.gateway.ui import read_omp_mesh_peers
+        from mypai.gateway.overview import read_omp_mesh_peers
 
         return await read_omp_mesh_peers(self._cfg.omp_daemon_dir, build_label="gateway-status")
 
@@ -240,8 +240,6 @@ class InboundRouter:
                         note=note,
                     )
                     if resolved is not None:
-                        if self._routing is not None:
-                            await self._routing.on_approval_resolved(resolved)
                         outcome_msg = format_approval_outcome(
                             resolved, decision, dagu_base_url=self._cfg.dagu_base_url
                         )
@@ -323,8 +321,6 @@ class InboundRouter:
             resolved_by="signal:reaction",
         )
         if resolved is not None:
-            if self._routing is not None:
-                await self._routing.on_approval_resolved(resolved)
             outcome_msg = format_approval_outcome(
                 resolved, decision, dagu_base_url=self._cfg.dagu_base_url
             )
@@ -350,9 +346,14 @@ class InboundRouter:
             return
 
         source = str(poll.get("source") or "")
-        chat_name = str(self._chat.status().get("name") or "principal-chat")
-        is_chat_poll = source == chat_name or source.startswith(
-            (f"{chat_name}:", f"{chat_name} ", f"{chat_name}-")
+        chat_name = (
+            str(self._chat.status().get("name") or "principal-chat")
+            if self._chat is not None
+            else "principal-chat"
+        )
+        is_chat_poll = self._chat is not None and (
+            source == chat_name
+            or source.startswith((f"{chat_name}:", f"{chat_name} ", f"{chat_name}-"))
         )
         raw_meta = poll.get("metadata")
         meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
@@ -365,7 +366,7 @@ class InboundRouter:
                     f'[Poll vote on {poll["id"]}: "{poll["question"]}"] '
                     f"Principal selected: {choice_str}"
                 )
-                if self._chat.is_active and self._chat.is_busy:
+                if self._chat is not None and self._chat.is_active and self._chat.is_busy:
                     if await self._chat.follow_up(vote_msg):
                         return
                 await self._route_chat_text(
@@ -416,7 +417,7 @@ class InboundRouter:
             f"[syncthing] Staged {len(staged_list)} file(s) from ~/device/inbox: {names}"
         )
 
-        if self._chat.is_active and self._chat.is_busy:
+        if self._chat is not None and self._chat.is_active and self._chat.is_busy:
             if await self._chat.steer("", attachments=staged_list):
                 return
 
@@ -523,11 +524,19 @@ class InboundRouter:
             if self._db is not None and hasattr(self._db, "list_open_conversation_seeds"):
                 open_conversations = await self._db.list_open_conversation_seeds(limit=50)
 
-            chat_st = self._chat.status()
+            chat_st = (
+                self._chat.status()
+                if self._chat is not None
+                else {"state": "unconfigured", "active": False, "busy": False}
+            )
             active_wf = await self._workflows.active_runs()
             mesh_peers = await self._read_live_mesh_peers()
 
-            session_statuses = self._sessions.status() if self._sessions is not None else [chat_st]
+            session_statuses = (
+                self._sessions.status()
+                if self._sessions is not None
+                else ([chat_st] if self._chat is not None else [])
+            )
             seen_pids: set[int] = set()
             agent_rows: list[dict[str, Any]] = []
             for s in session_statuses:
@@ -627,6 +636,12 @@ class InboundRouter:
             return
 
         if cmd in ("/abort", "/stop"):
+            if self._chat is None:
+                await self._channel.send_message(
+                    "ℹ️ **Unconfigured** · no primary chat session in gateway.yml.",
+                    text_mode="styled",
+                )
+                return
             aborted = await self._chat.abort()
             msg = (
                 "🛑 **Aborted** active LifeOS turn."
@@ -638,11 +653,18 @@ class InboundRouter:
             return
 
         if cmd == "/close":
+            if self._chat is None:
+                await self._channel.send_message(
+                    "ℹ️ **Unconfigured** · no primary chat session in gateway.yml.",
+                    text_mode="styled",
+                )
+                return
+            chat_ctrl = self._chat
 
             async def _run_close() -> None:
-                if self._chat.is_busy:
-                    await self._chat.abort()
-                res = await self._chat.close_session(reason="slash-close")
+                if chat_ctrl.is_busy:
+                    await chat_ctrl.abort()
+                res = await chat_ctrl.close_session(reason="slash-close")
                 msg = (
                     "💤 **Closed** LifeOS session."
                     if res.get("closed")
@@ -651,7 +673,7 @@ class InboundRouter:
                 await self._channel.send_message(msg, text_mode="styled")
                 await self._log_system_event(f"Principal ran `/close` -> {msg}")
 
-            if self._chat.is_active or self._chat.is_busy:
+            if chat_ctrl.is_active or chat_ctrl.is_busy:
                 if envelope_ts is not None:
                     await self._channel.send_reaction("⏳", envelope_ts)
                 self._spawn_bg(_run_close(), name="slash-close")
@@ -660,18 +682,25 @@ class InboundRouter:
             return
 
         if cmd == "/new":
+            if self._chat is None:
+                await self._channel.send_message(
+                    "ℹ️ **Unconfigured** · no primary chat session in gateway.yml.",
+                    text_mode="styled",
+                )
+                return
+            chat_ctrl = self._chat
 
             async def _run_new() -> None:
-                if self._chat.is_busy:
-                    await self._chat.abort()
-                await self._chat.reset_session()
+                if chat_ctrl.is_busy:
+                    await chat_ctrl.abort()
+                await chat_ctrl.reset_session()
                 msg = "💎 **Ready** for a fresh LifeOS session."
                 await self._channel.send_message(msg, text_mode="styled")
                 await self._log_system_event(
                     "Principal ran `/new` -> started fresh LifeOS session."
                 )
 
-            if self._chat.is_active or self._chat.is_busy:
+            if chat_ctrl.is_active or chat_ctrl.is_busy:
                 if envelope_ts is not None:
                     await self._channel.send_reaction("⏳", envelope_ts)
                 self._spawn_bg(_run_new(), name="slash-new")
@@ -686,7 +715,7 @@ class InboundRouter:
                     "⚠️ **Usage** · `/queue <message>`", text_mode="styled"
                 )
                 return
-            if self._chat.is_active and self._chat.is_busy:
+            if self._chat is not None and self._chat.is_active and self._chat.is_busy:
                 if await self._chat.follow_up(queued_text, attachments or None):
                     await self._channel.send_message(
                         "📥 **Queued** follow-up message.", text_mode="styled"
@@ -918,8 +947,6 @@ class InboundRouter:
             resolved_by="signal:bare",
         )
         if resolved is not None:
-            if self._routing is not None:
-                await self._routing.on_approval_resolved(resolved)
             outcome_msg = format_approval_outcome(
                 resolved, decision, dagu_base_url=self._cfg.dagu_base_url
             )
@@ -985,7 +1012,7 @@ class InboundRouter:
             return
 
         # If LifeOS is actively generating, late attachment -> steer first, then react 👀
-        if self._chat.is_active and self._chat.is_busy:
+        if self._chat is not None and self._chat.is_active and self._chat.is_busy:
             if await self._chat.steer("", attachments=staged_list):
                 await self._channel.send_reaction("👀", event.envelope_ts)
                 return
@@ -1033,6 +1060,12 @@ class InboundRouter:
         await self._channel.send_message(f"📎 Saved {names}. Reply with instructions.")
 
     async def _run_turn_safe(self, turn: ChatTurnInput) -> None:
+        if self._chat is None:
+            await self._channel.send_message(
+                "ℹ️ **Unconfigured** · no primary chat session in gateway.yml.",
+                text_mode="styled",
+            )
+            return
         has_images = any(_is_image_attachment(a) for a in turn.attachments)
         react_ts = turn.envelope_ts if (has_images and turn.envelope_ts is not None) else None
         if react_ts is not None:
@@ -1069,7 +1102,7 @@ class InboundRouter:
         envelope_ts: int | None = None,
     ) -> None:
         # In-flight message while LifeOS is actively generating -> steer first, react 👀 on success
-        if self._chat.is_active and self._chat.is_busy:
+        if self._chat is not None and self._chat.is_active and self._chat.is_busy:
             steer_text = text
             steer_atts = list(attachments) if attachments else []
             # Preserve chronological ordering if bubbles buffered during WAKING

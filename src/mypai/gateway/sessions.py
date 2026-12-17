@@ -6,7 +6,7 @@ import asyncio
 import logging
 from typing import Any, Literal, Protocol
 
-from mypai.gateway.backends import ChatController, StubChatController
+from mypai.gateway.backends import ChatController
 from mypai.gateway.channels.base import ChannelAdapter
 from mypai.gateway.chat import LifeOSChatController
 from mypai.gateway.config import GatewayConfig, NamedSessionConfig
@@ -399,12 +399,8 @@ class NamedSessionManager:
                     cmd_override=overrides.get(spec.name),
                 )
 
-        if self._primary_chat is None:
-            self._primary_chat = StubChatController()
-
     @property
-    def primary_chat(self) -> ChatController:
-        assert self._primary_chat is not None
+    def primary_chat(self) -> ChatController | None:
         return self._primary_chat
 
     @property

@@ -2,14 +2,14 @@
 
 Authoritative reference on how **LifeOS** runs on **Oh-My-Pi (`omp`)** instead of Claude Code.
 
-What `OmpHooksBridge.ts` and `PrincipalIoExtension.ts` shim, how `bin/claude-shim.py` keeps headless inference local, guard enforcement, and web verification.
+What `OmpHooksBridge.ts` and `PrincipalIoExtension.ts` shim, how `src/mypai/cli/claude_shim.py` (`bin/claude-shim`) keeps headless inference local, guard enforcement, and web verification.
 
 ---
 
 ## 1. Conceptual Model & Hook Registry Merge
 
 - **Claude Code** natively reads `${CLAUDE_CONFIG_DIR}/settings.json`, executes hook commands (JSON stdin → JSON stdout), enforces permission rules, and writes a JSONL transcript.
-- **`omp`** has no Claude Code code path. `~/.claude → ~/.omp` is a symlink so stock paths resolve and `DetectEnv` stays on the Claude Code registry path. [`omp/agent/extensions/OmpHooksBridge.ts`](../omp/agent/extensions/OmpHooksBridge.ts) subscribes to the `omp` extension event bus and invokes each registered hook command (`sh -c <command>`) concurrently with Claude-shaped JSON payloads and per-hook `timeout` caps (30 s fallback).
+- **`omp`** has no Claude Code code path. `~/.claude → ~/.omp` is a symlink so stock paths resolve and `DetectEnv` stays on the Claude Code registry path. [`src/omp-extensions/OmpHooksBridge.ts`](../src/omp-extensions/OmpHooksBridge.ts) subscribes to the `omp` extension event bus and invokes each registered hook command (`sh -c <command>`) concurrently with Claude-shaped JSON payloads and per-hook `timeout` caps (30 s fallback).
 - **Layered merge (`MergeSettings.ts`):** Live `~/.claude/settings.json` is `settings.system.json` (v8-managed, rewritten by `InstallAll`) ⊕ `LIFEOS/USER/CONFIG/settings.user.json`. `hooks`, `statusLine`, `spinnerVerbs`, and `spinnerTipsOverride` are **installer-owned keys**: a plain array under `.hooks` replaces sibling arrays wholesale. Always add personal hooks at the user layer as `{ "__merge": "append", "values": [...] }`.
 
 ---
@@ -32,12 +32,12 @@ What `OmpHooksBridge.ts` and `PrincipalIoExtension.ts` shim, how `bin/claude-shi
 ### Key Bridge Features & `PrincipalIoExtension.ts` Behavior
 
 - **Incremental append-only transcript mirror:** `syncTranscriptMirror()` converts `ctx.sessionManager.getBranch()` into Claude Code JSONL (`toolCall` → `tool_use` with `TOOL_UP` PascalCase mapping; `toolResult` → `user` `tool_result` paired by `tool_use_id`) under `~/.claude/lifeos-bridge-transcripts/<sid>.jsonl` (shared across sandboxes via `~/.claude → ~/.omp`, overridable with `OMP_BRIDGE_TRANSCRIPT_DIR`; never `/tmp`, which is sandbox-private). Growing branches append only new entries in O(delta); `/rewind`, `/clear`, or branch switches trigger a clean rewrite. Every event (`UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Stop`, `SessionEnd`) receives a valid `transcript_path`.
-- **Per-session `session_id` & `session_title` resolution:** Headless `claude-shim.py` runs export a fresh uuid4 via `OMP_SESSION_ID`. Interactive `omp` sessions resolve `session_id` from `ctx.sessionManager.getSessionId()` (falling back to `ctx.sessionId` / `MYPAI_SESSION_ID`), isolating parallel interactive terminals while preserving state across `omp --resume`, and resolve `session_title` via `pi.getSessionName()` (falling back to `ctx.sessionManager.getSessionName()` / `MYPAI_SESSION_TITLE`). `PrincipalIoExtension.ts` forwards both `session_id` and `session_title` in request bodies and `X-MyPAI-Session-Id` / `X-MyPAI-Session-Title` headers across approvals, asks, and notifications (including `session_stop`).
+- **Per-session `session_id` & `session_title` resolution:** Headless `claude-shim` (`claude_shim.py`) runs export a fresh uuid4 via `OMP_SESSION_ID`. Interactive `omp` sessions resolve `session_id` from `ctx.sessionManager.getSessionId()` (falling back to `ctx.sessionId` / `MYPAI_SESSION_ID`), isolating parallel interactive terminals while preserving state across `omp --resume`, and resolve `session_title` via `pi.getSessionName()` (falling back to `ctx.sessionManager.getSessionName()` / `MYPAI_SESSION_TITLE`). `PrincipalIoExtension.ts` forwards both `session_id` and `session_title` in request bodies and `X-MyPAI-Session-Id` / `X-MyPAI-Session-Title` headers across approvals, asks, and notifications (including `session_stop`).
 - **Headless `PreToolUse` `"ask"` handling (`OmpHooksBridge.ts`, Phase 6 M7):** Uses `isInteractiveSession(ctx)` (checking `MYPAI_PRINCIPAL_MODE`, `ctx.hasUI`, `ctx.ui.confirm`, and `process.stdout.isTTY`) instead of relying solely on `ui?.ui?.confirm`. Interactive TTY sessions confirm via `ui.ui.confirm`; non-interactive / RPC / background sessions route `"ask"` decisions to `requestPrincipalApproval()` when `isPrincipalRoutingEnabled()` is true, and otherwise fail closed with `block: true` (`ask denied (headless)`).
 - **Context injection:** Hook `additionalContext` is queued and injected as a system message via `pi.on("context")` before the next model call.
 - **Zero-context session stats rows:** Emits a registry-load row and one per-prompt counter row (`tools/blocked/ctx/voice`), flushed at the `agent_end` boundary via `pi.sendMessage(..., { excludeFromContext: true })` (zero model context cost on `omp >= 19.0.0`). Hidden by default; toggle with `/bridge-stats on|off` or start visible via `OMP_BRIDGE_STATS=1`.
 - **In-sandbox `SessionTree.ts` reaper:** Runs every 120 s via `ctx.setInterval`, feeding `ctx.getAsyncJobSnapshot()` to `LIFEOS/TOOLS/SessionTree.ts snapshot` so `PI_SESSION_ID`-tagged work processes are reaped inside the owning sandbox and `MEMORY/STATE/session-tree/<id>.json` stays fresh for Vigil.
-- **`PrincipalIoExtension.ts` split, interactive escalation & fail-closed guarantees (`omp/agent/extensions/PrincipalIoExtension.ts`):** Routes Principal I/O cleanly outside `OmpHooksBridge.ts` (while `OmpHooksBridge.ts` handles LifeOS `PermissionRequest` & `PostToolUseFailure` hooks):
+- **`PrincipalIoExtension.ts` split, interactive escalation & fail-closed guarantees (`src/omp-extensions/PrincipalIoExtension.ts`):** Routes Principal I/O cleanly outside `OmpHooksBridge.ts` (while `OmpHooksBridge.ts` handles LifeOS `PermissionRequest` & `PostToolUseFailure` hooks):
 
   - **Interactive TTY sessions & inactivity escalation (`MYPAI_TERMINAL_IDLE_ESCALATE_SECONDS`):** Interactive TTY sessions keep native TUI approvals and `ask` dialogs responsive immediately, with configurable inactivity escalation (`MYPAI_TERMINAL_IDLE_ESCALATE_SECONDS`, default `90` s; `0` disables):
 
@@ -48,10 +48,10 @@ What `OmpHooksBridge.ts` and `PrincipalIoExtension.ts` shim, how `bin/claude-shi
   - **Opt-out / ephemeral safety:** Disabled entirely when `MYPAI_PRINCIPAL_ROUTING=0` (exported by `bin/omp-call --silent|--ephemeral|--workflow` and `bin/agy-call --silent|--ephemeral|--workflow`) or `OMP_EPHEMERAL=1`.
 - **`session_switch` cleanup & re-registration (`omp >= 19.4.10`):** Because extension widgets and conversation-scoped state reset across `/new`, `/resume`, and `/fork`, all four extensions handle `session_switch` explicitly:
 
-  - [`EphemeralStatus.ts`](../omp/agent/extensions/EphemeralStatus.ts) re-applies the `priv ⚡ no-hist` status badge (`ctx.ui.setStatus("ephemeral", ...)`) when `OMP_EPHEMERAL=1`.
-  - [`LoopGuard.ts`](../omp/agent/extensions/LoopGuard.ts) clears its sliding `window`, `alerted`, counters, `pending`, and `queued` steer state on both `session_switch` and `session_clear`.
-  - [`OmpHooksBridge.ts`](../omp/agent/extensions/OmpHooksBridge.ts) resets `lastUserPrompt`, `pendingContext`, `mirrorState`, turn counters, and `liveSessionId`, and clears/re-arms the `SessionTree.ts` `sweepTimer` for the new `ctx`.
-  - [`PrincipalIoExtension.ts`](../omp/agent/extensions/PrincipalIoExtension.ts) runs `clearAllPending()` to cancel timers and abort in-flight approval/ask escalations.
+  - [`EphemeralStatus.ts`](../src/omp-extensions/EphemeralStatus.ts) re-applies the `priv ⚡ no-hist` status badge (`ctx.ui.setStatus("ephemeral", ...)`) when `OMP_EPHEMERAL=1`.
+  - [`LoopGuard.ts`](../src/omp-extensions/LoopGuard.ts) clears its sliding `window`, `alerted`, counters, `pending`, and `queued` steer state on both `session_switch` and `session_clear`.
+  - [`OmpHooksBridge.ts`](../src/omp-extensions/OmpHooksBridge.ts) resets `lastUserPrompt`, `pendingContext`, `mirrorState`, turn counters, and `liveSessionId`, and clears/re-arms the `SessionTree.ts` `sweepTimer` for the new `ctx`.
+  - [`PrincipalIoExtension.ts`](../src/omp-extensions/PrincipalIoExtension.ts) runs `clearAllPending()` to cancel timers and abort in-flight approval/ask escalations.
 
 - **Zero-fork RPC `--config-overlay` profile:** [`omp/agent/principal-chat.yml`](../omp/agent/principal-chat.yml) layers on top of [`omp/agent/lifeos-config.yml`](../omp/agent/lifeos-config.yml) via `bin/lifeos --config-overlay`, disabling `advisor`, `tools.commands`, and skill-command serialization (`skills.enableSkillCommands: false`) while enabling curated on-demand `includeSkills: [...]` for fast native-JSON-schema RPC turns with local-only model pinning. (`peer-controller` runs outside `sessions[]` as a stateless one-shot `omp-call --local --lifeos --ephemeral` subprocess configured under `routing.controller:` in `config/gateway.yml`.)
 - **Signed `State.ts` / `StateLog` mood & sleep-quality dimension (`SC`):** [`src/omp-lifeos-overlay/LIFEOS/TOOLS/State.ts`](../src/omp-lifeos-overlay/LIFEOS/TOOLS/State.ts) implements the unified signed `±3` journal (`-3..-1, +1..+3`, zero refused) across the 13-question `StateLog` mood-tracking roster, including `SC` (`name: "sleep quality"`, `label: "SLEEP"`, `scale: "signed"`, `freshH: 18`, `staleH: 36`).
@@ -60,7 +60,7 @@ What `OmpHooksBridge.ts` and `PrincipalIoExtension.ts` shim, how `bin/claude-shi
   - `LIFEOS_CONFIG_ROOT` (default `~/.claude`), `LIFEOS_DIR` (payload `~/.claude/LIFEOS`), `OMP_BRIDGE_SETTINGS` (pass `/dev/null`, `none`, or `off` to disable completely).
   - Audit logs are silent by default (clean TUI): `OMP_BRIDGE_STDERR=1` for journald capture, `OMP_BRIDGE_LOG=<path>` for JSONL file logging.
 
-- **Verification:** `make bridge-test` (hermetic Bun unit tests in `omp/agent/extensions/tests/OmpHooksBridge.test.ts` & `PrincipalIoExtension.test.ts`), `make overlay-test`, and `make bridge-smoke`.
+- **Verification:** `make bridge-test` (hermetic Bun unit tests in `src/omp-extensions/tests/OmpHooksBridge.test.ts` & `PrincipalIoExtension.test.ts`), `make overlay-test`, and `make bridge-smoke`.
 
 ---
 
@@ -84,7 +84,7 @@ Installed to `~/.local/bin/claude` by [`mypai.yml`](../mypai.yml). Intercepts ev
   - `omp` built-in critical-command refusals (`CRITICAL_BASH_PATTERNS`), `bashInterceptor.patterns` (8 bash redirect regexes in `omp/agent/config.yml`), `edit.enforceSeenLines`, `secrets.enabled` SIMD redaction, and `PreToolUse` hooks via `OmpHooksBridge`.
   - **`toolInterceptor.enabled: true`** (`19.4.1+`, hybrid 0 ms regex prefilter → local `modelRoles.judge` LLM only on match): 6 explicit global `eval` steering rules in `omp/agent/config.yml`, plus 3 LifeOS-specific rules prepended in [`omp/agent/lifeos-config.yml`](../omp/agent/lifeos-config.yml) (`SubagentGitSandbox` Linux replacement covering `bash`/`write`/`edit`/`eval`/`github`, pre-write `ISAGate` for `phase: complete`, and pre-write `KnowledgeWriteGuard` for `MEMORY/KNOWLEDGE/<Type>/<slug>.md`).
 
-- **Layer 2 — Mid-Turn (stateful loop detection):** [`omp/agent/extensions/LoopGuard.ts`](../omp/agent/extensions/LoopGuard.ts) (a-b-a-b oscillation, failure hammering ≥5/8 with ≥3 failed, non-consecutive exact repeats; `wait` exempt) + built-in `toolCallLoopGuard`.
+- **Layer 2 — Mid-Turn (stateful loop detection):** [`src/omp-extensions/LoopGuard.ts`](../src/omp-extensions/LoopGuard.ts) (a-b-a-b oscillation, failure hammering ≥5/8 with ≥3 failed, non-consecutive exact repeats; `wait` exempt) + built-in `toolCallLoopGuard`.
 - **Layer 3 — Post-Turn (whole-turn verification):** `advisor.enabled: true` in [`omp/agent/lifeos-config.yml`](../omp/agent/lifeos-config.yml) activates `~/.omp/agent/WATCHDOG.md` + `~/.omp/agent/WATCHDOG.yml` (`EvidenceClaims`) on local `modelRoles.advisor` (zero cloud calls; wakes the agent for a recovery turn on `concern`; base `omp/agent/config.yml` keeps `advisor.enabled: false`).
 - **Intentionally absent:** Claude Code's 167 allow / 86 deny rules in `settings.json` are decorative; `bash.patterns` approval globs were deliberately removed (2026-11-16, too many false positives); `tools.restrictedFolders` stays unset by decision.
 - **StopGates (`StopGates.hook.ts` v1.3.3):** `omp`'s `agent_end` cannot block completion, so `IsaCodeSyncGate` & `VerificationGate` (replaced by `WATCHDOG` advisor), `ISAGate` (replaced pre-write by `toolInterceptor`), and `DeployRegistrationGate` & `IsaDeployMarkerGate` (Cloudflare Workers-only) are retired from `GATES`; only `FormatGate` and `ISAFoldGate` remain for telemetry.

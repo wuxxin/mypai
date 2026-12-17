@@ -67,7 +67,7 @@ Earlier baseline decisions (diffed against stock and reviewed 2026-11-16): the T
 |class|count|why not copied|
 |---|---|---|
 |rendered|74|placeholder personalization (`{{...}}` and `{DA_IDENTITY.*}` filled), byte-identical to stock after substitution — Appendix A lists paths. Includes `skills/Prompting/Templates/Data/Agents.yaml`: a **wrong-place edit** (agent naming hand-filled into the distribution template). **Fixed 2026-11-16:** live file reverted byte-identical to stock; the name is canonical in `USER/DIGITAL_ASSISTANT/DA_IDENTITY.md` (`name: "Noben"`), which RenderIdentity fills from — no move needed. `LIFEOS/PULSE/VoiceServer/voice.ts` moved out of this class 2026-11-20 (source-diverged, copied).|
-|bridge duplicates|2|`LIFEOS/TOOLS|DOCUMENTATION/OmpHooksBridge.*` deployed payloads; canonical advanced version is this repo's `omp/agent/extensions/OmpHooksBridge.ts`, byte-identical to the live extension.|
+|bridge duplicates|2|`LIFEOS/TOOLS|DOCUMENTATION/OmpHooksBridge.*` deployed payloads; canonical advanced version is this repo's `src/omp-extensions/OmpHooksBridge.ts`, byte-identical to the live extension.|
 |generated / merge output|4|`LIFEOS/VERSION` newline artifact, `settings.system.json` + rendered `CLAUDE.md` (installer outputs), one local lockfile.|
 |noise locks & state|~15|worker `bun.lock`s, Pulse runtime state.|
 |staging copies|4213|files under `skills/LifeOS/install/**` — release-dir staging inside the skill placement.|

@@ -1,0 +1,183 @@
+"""Async Unix-socket HTTP client for host mypai-desktop-bridge."""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+from typing import Any, Literal
+
+import httpx
+
+log = logging.getLogger(__name__)
+
+
+class DesktopBridgeClient:
+    """Async Unix-socket HTTP client for mypai-desktop-bridge (fails gracefully when offline)."""
+
+    def __init__(self, socket_path: Path) -> None:
+        self._socket_path = socket_path
+
+    @property
+    def socket_path(self) -> Path:
+        return self._socket_path
+
+    def is_socket_present(self) -> bool:
+        try:
+            return self._socket_path.exists()
+        except OSError:
+            return False
+
+    async def _get(self, path: str, *, timeout: float = 3.0) -> dict[str, Any] | None:
+        if not self.is_socket_present():
+            return None
+        transport = httpx.AsyncHTTPTransport(uds=str(self._socket_path))
+        try:
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://desktop-bridge", timeout=timeout
+            ) as client:
+                resp = await client.get(path)
+                if resp.status_code >= 400:
+                    log.warning(
+                        "Desktop bridge GET %s returned HTTP %s: %s",
+                        path,
+                        resp.status_code,
+                        resp.text[:200],
+                    )
+                    return None
+                return resp.json() if resp.content else None
+        except Exception as exc:
+            log.debug("Desktop bridge GET %s unavailable: %s", path, exc)
+            return None
+
+    async def get_mypai_units(self) -> dict[str, Any] | None:
+        """Query `GET /v1/mypai` on mypai-desktop-bridge for `mypai.target` units & timers."""
+        return await self._get("/v1/mypai")
+
+    async def get_mypai_procs(self) -> dict[str, Any] | None:
+        """Query `GET /v1/proc` on mypai-desktop-bridge for the `mypai.slice` process tree."""
+        return await self._get("/v1/proc")
+
+    async def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+        if not self.is_socket_present():
+            log.warning("Desktop bridge socket %s missing; skipping %s", self._socket_path, path)
+            return None
+        transport = httpx.AsyncHTTPTransport(uds=str(self._socket_path))
+        try:
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://desktop-bridge", timeout=5.0
+            ) as client:
+                resp = await client.post(path, json=payload)
+                if resp.status_code >= 400:
+                    log.warning(
+                        "Desktop bridge %s returned HTTP %s: %s",
+                        path,
+                        resp.status_code,
+                        resp.text[:200],
+                    )
+                    return None
+                return resp.json() if resp.content else {"ok": True}
+        except Exception as exc:
+            log.warning("Desktop bridge %s unavailable: %s", path, exc)
+            return None
+
+    async def send_notification(
+        self,
+        *,
+        title: str,
+        body: str,
+        critical: bool = False,
+        app_icon: str = "dialog-information",
+        actions: list[tuple[str, str]] | None = None,
+        request_id: str | None = None,
+        kind: str = "notify",
+        options: list[str] | None = None,
+        dialog: dict[str, Any] | None = None,
+    ) -> int | None:
+        payload: dict[str, Any] = {
+            "title": title,
+            "body": body,
+            "urgency": "critical" if critical else "normal",
+            "app_icon": app_icon,
+            "actions": [{"id": aid, "label": label} for aid, label in (actions or [])],
+            "kind": kind,
+        }
+        if request_id:
+            payload["request_id"] = request_id
+        if options:
+            payload["options"] = list(options)
+        if dialog:
+            payload["dialog"] = dialog
+        res = await self._post("/v1/notifications", payload)
+        if isinstance(res, dict) and isinstance(res.get("notification_id"), int):
+            return int(res["notification_id"])
+        return None
+
+    async def close_notification(self, notification_id: int) -> bool:
+        res = await self._post(f"/v1/notifications/{notification_id}/close", {})
+        return res is not None
+
+    async def close_request(self, request_id: str) -> bool:
+        res = await self._post(f"/v1/requests/{request_id}/close", {})
+        return res is not None
+
+    async def _post_with_status(
+        self,
+        path: str,
+        payload: dict[str, Any],
+        *,
+        timeout: float = 25.0,
+    ) -> tuple[int, dict[str, Any]]:
+        if not self.is_socket_present():
+            return 503, {"ok": False, "error": f"Desktop bridge socket {self._socket_path} missing"}
+        transport = httpx.AsyncHTTPTransport(uds=str(self._socket_path))
+        try:
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://desktop-bridge", timeout=timeout
+            ) as client:
+                resp = await client.post(path, json=payload)
+                data = resp.json() if resp.content else {}
+                if not isinstance(data, dict):
+                    data = {"raw": data}
+                return resp.status_code, data
+        except Exception as exc:
+            log.warning("Desktop bridge %s unavailable: %s", path, exc)
+            return 503, {"ok": False, "error": f"Desktop bridge unavailable: {exc}"}
+
+    async def system_preflight(
+        self,
+        action: Literal["restart", "upgrade"],
+        target: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        return await self._post_with_status(
+            "/v1/system/preflight",
+            {"action": action, "target": target or ""},
+            timeout=25.0,
+        )
+
+    async def system_restart(
+        self,
+        unit: str,
+        *,
+        approval_id: str = "",
+    ) -> tuple[int, dict[str, Any]]:
+        return await self._post_with_status(
+            "/v1/system/restart",
+            {"unit": unit, "approval_id": approval_id},
+            timeout=20.0,
+        )
+
+    async def system_upgrade(
+        self,
+        target: str | None = None,
+        *,
+        approval_id: str = "",
+        expected_digest: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        payload: dict[str, Any] = {"target": target or "mypai", "approval_id": approval_id}
+        if expected_digest:
+            payload["expected_digest"] = expected_digest
+        return await self._post_with_status(
+            "/v1/system/upgrade",
+            payload,
+            timeout=20.0,
+        )

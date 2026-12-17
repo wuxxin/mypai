@@ -7,10 +7,10 @@ from typing import Any, cast
 from starlette.testclient import TestClient
 
 from mypai.gateway.api import create_http_app
-from mypai.gateway.backends import StubChatController
 from mypai.gateway.channels.base import InboundAttachment, OutboundResult
 from mypai.gateway.config import GatewayConfig
 from mypai.gateway.formatting import format_markdown_for_signal, format_structured_card
+from tests.unit.gateway_stubs import StubChatController
 
 
 def test_format_markdown_for_signal() -> None:

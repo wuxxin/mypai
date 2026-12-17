@@ -11,11 +11,11 @@ Every config, script, prompt, and DAG has one canonical home in the repository. 
 | Canonical Source / Owner | Derived Live Path | Notes |
 | :--- | :--- | :--- |
 | `src/mypai/` | `~/.local/share/mypai/src/mypai/` | Installed Python package (`gateway`, `desktop`, `mcp`, `cli`, `rpc`); `__pycache__` stripped on copy |
-| `bin/*` | `~/.local/bin/*` | `omp`, `agy`, `lifeos`, `omp-call`, `agy-call`, `claude-shim.py` → `claude`, `membank-ctl`, `lifeos-state-prune`, `*-mcp`, `mypai-*`, `principal-*`, `workflow-{approval,notify}`, `signal-ctl`, plus `sandbox-ctl` (`scriptcopy`) |
+| `bin/*` | `~/.local/bin/*` | `omp`, `agy`, `lifeos`, `omp-call`, `agy-call`, `claude-shim` → `claude`, `membank-ctl`, `lifeos-state-prune`, `*-mcp`, `mypai-*`, `principal-*`, `workflow-{approval,notify}`, `signal-ctl`, plus `sandbox-ctl` (`scriptcopy`) |
 | `config/gateway.yml` | `~/.config/mypai/gateway.yml` | Runtime config for `mypai-principal-gateway` (`:22085`, `presence`, `routing`, `system_ops`, `sessions[]`) |
 | `workflows/dagu/` | `~/.config/dagu/` | `config.yaml`, `base.yaml`, and `dags/*.yaml` (replaced cleanly on install) |
 | `mypai.yml`, `signal.yml`, `syncthing.yml` | `~/.config/systemd/user/` | Installed `<name>.yml` manifests and generated `*.slice`, `*.target`, `*.timer`, `*.service` units |
-| `omp/agent/` + `skills/`, `plugins/` | `~/.omp/agent/` | Deployed `omp` config, overlays (`lifeos-config.yml`, `principal-chat.yml`), `agents/`, `extensions/`, `prompts/`, `rules/`, and shared skills/plugins (`~/.claude` → `~/.omp`) |
+| `omp/agent/` + `src/omp-extensions/` + `skills/`, `plugins/` | `~/.omp/agent/` | Deployed `omp` config, overlays (`lifeos-config.yml`, `principal-chat.yml`), `agents/`, `extensions/` (from `src/omp-extensions/`), `prompts/`, `rules/`, and shared skills/plugins (`~/.claude` → `~/.omp`) |
 | `gemini/` + `skills/`, `plugins/` | `~/.gemini/` | Deployed Antigravity/Gemini config (`~/.gemini/config/`), `GEMINI.md`, shared skills/plugins, and symlinked `~/.gemini/antigravity/mcp_config.json` |
 | LifeOS upstream + `src/omp-lifeos-overlay/` | `~/.omp/LIFEOS/` | LifeOS vendor tree (`$HOME/.claude/LIFEOS`, untracked in `~/.omp` git; overlay drift checked via `tools/lifeos-diff.ts`) |
 | Host local git repo (no remote) | `~/agent-private/lifeos/` | Private `USER/`, `MEMORY/`, `TELOS.md`, `AGENTS.md`; kernel-mounted only into `local-lifeos`, `mypai-gateway`, `mypai-pulse`, `mypai-dagu-local` |

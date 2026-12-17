@@ -22,10 +22,10 @@ from mypai.gateway.db import GatewayDatabase
 from mypai.gateway.polls import PollService
 from mypai.gateway.presence import PrincipalPresenceState
 from mypai.gateway.routing import PrincipalRoutingEngine
-from mypai.gateway.ui_templates import (
+from mypai.gateway.ui_assets import (
     render_control_plane_html as render_control_plane_html,
 )
-from mypai.gateway.ui_templates import (
+from mypai.gateway.ui_assets import (
     render_login_html as render_login_html,
 )
 from mypai.rpc.process import (
@@ -213,7 +213,7 @@ async def build_overview(
     channel: ChannelAdapter,
     approvals: ApprovalService,
     polls: PollService | None,
-    chat: ChatController,
+    chat: ChatController | None,
     sessions: NamedSessionManager | None,
     presence: PrincipalPresenceState | None,
     routing: PrincipalRoutingEngine | None,
@@ -343,7 +343,9 @@ async def build_overview(
 
     # Build unified flat `ps`-like agents & sessions table
     agents: list[dict[str, Any]] = []
-    session_statuses = sessions.status() if sessions is not None else [chat.status()]
+    session_statuses = (
+        sessions.status() if sessions is not None else ([chat.status()] if chat is not None else [])
+    )
     omp_session_titles = read_omp_session_titles()
     seen_pids: set[int] = set()
     for st in session_statuses:

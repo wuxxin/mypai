@@ -56,12 +56,13 @@ Routing channels are strictly **`auto | messenger | desktop`**. `:22085/ui` is t
 
 Zero-behavior-change structural split of the 3 swarm-blocking Gateway monoliths so parallel `/swarm` workers across Phases 8 & 9 own disjoint modules with minimal merge conflicts (all existing unit/TS tests stay green as the safety net):
 
-- [ ] **Split `src/mypai/gateway/api.py` (1,917 L) into `routes/` + `schemas.py`:**
-  - Extract Pydantic request/response models into `src/mypai/gateway/schemas.py` and replace the 1,506-line nested `create_http_app()` closures with a typed `GatewayContext` dataclass passed to focused route builders under `src/mypai/gateway/routes/{auth,ui,principal_io,sessions,system}.py`, leaving `api.py` as a ~100-line app assembler.
-- [ ] **Split `src/mypai/gateway/routing.py` (1,820 L) by responsibility:**
+- [x] **Split `src/mypai/gateway/api.py` (1,917 L) into `routes/` + `schemas.py`:**
+  - Extract Pydantic request/response models into `src/mypai/gateway/schemas.py` and replace the 1,506-line nested `create_http_app()` closures with a typed `GatewayContext` dataclass passed to focused route builders under `src/mypai/gateway/routes/{auth,ui,principal_io,sessions,system}.py`, leaving `api.py` as a ~216-line app assembler.
+- [x] **Split `src/mypai/gateway/routing.py` (1,820 L) by responsibility:**
   - Extract `DesktopBridgeClient` → `src/mypai/gateway/desktop_client.py`, stateless `peer-controller` delegation & verdict parsing → `src/mypai/gateway/delegation.py`, and atomic `system_ops` approval dispatch → `src/mypai/gateway/system_dispatch.py`, leaving `routing.py` as clean routing orchestration ready for `informs.py` and `lifecycle.py` in `M1`.
-- [ ] **Extract `src/mypai/gateway/ui_templates.py` (1,605 L raw string) into static `ui_assets/`:**
-  - Move inline HTML, CSS, and JS out of Python triple-quoted strings into packaged files under `src/mypai/gateway/ui_assets/{login.html,index.html,styles.css,js/{app,sse,requests,sessions,activity,host}.js}` (ready for `a2ui.js`, `chat.js`, and `board.js` in Phase 8/9), served cleanly with cache-busting asset hashes.
+- [x] **Extract `src/mypai/gateway/ui_templates.py` (1,605 L raw string) into static `ui_assets/`:**
+  - Move inline HTML, CSS, and JS out of Python triple-quoted strings into packaged files under `src/mypai/gateway/ui_assets/{login.html,index.html,styles.css,js/{app,sse,requests,sessions,activity,host}.js}` (ready for `a2ui.js`, `chat.js`, and `board.js` in Phase 8/9), served cleanly with cache-busting asset hashes (`ui_assets.py`).
+  - Also completed in `M0` (pulled forward from Phase 9 `M1`): moved `omp/agent/extensions/` → `src/omp-extensions/`, moved `bin/claude-shim.py` → `src/mypai/cli/claude_shim.py` + thin `bin/claude-shim` launcher, renamed `ui.py` → `overview.py` / `router.py` → `inbound.py` / `formatting.py` (`format_for_desktop`), and purged dead `M0` shims (`rpc_process.py`, `on_approval_resolved()`, `MYPAI_SESSION_APPROVER`, `OMP_PRINCIPAL_APPROVALS`, `a2ui` alias, `StubChatController` prod fallback).
 - **Upgrade & verify:** Run `make all` & `make docs` (100% green, zero behavior change); optionally deploy via `POST /v1/system/upgrade` (`target="mypai"`) and confirm `:22085/ui`, `/dagu/`, and SSE behave identically.
 
 ---
@@ -160,9 +161,8 @@ Detailed Work Board architecture, Postgres DDL, 3-layer guardrails, and Evidence
 
 ### Phase 9 `M1` — Dagu v2.x Upgrade, Clean Wrappers, `src/` Layout Cleanup & One-Off Turn Telemetry (`M–L`, ~0.65 window, depends on Phase 8 `M1`)
 
-- [ ] **Consolidate all source under `src/` (`src/omp-extensions/` & thin `bin/` launchers):**
-  - Move `omp/agent/extensions/` (`*.ts`, `lib/`, `tests/`) to `src/omp-extensions/` so `omp/agent/` stays strictly declarative config/prompts/agents/skills and all TypeScript source lives under `src/` alongside `src/mypai/` and `src/omp-lifeos-overlay/`; update `mypai.yml` (`~/.omp/agent/extensions/` copy rule), `Makefile` (`ts-typecheck`, `bridge-test`), `AGENTS.md`, and `docs/host-topology.md`.
-  - Move non-trivial Python implementation files out of `bin/` into `src/mypai/cli/` (e.g. `bin/claude-shim.py` → `src/mypai/cli/claude_shim.py` alongside `codex_shim.py` & `llm_call.py`), keeping `bin/` strictly as thin executable launchers/wrappers (matching `bin/omp-call` / `bin/agy-call` and standard `PATH` / `sandbox-ctl` / AUR layout).
+- [x] **Consolidate all source under `src/` (`src/omp-extensions/` & `claude_shim.py` completed in Phase 8 `M0`; remaining `codex_shim.py` & `llm_call.py` below):**
+  - Done in Phase 8 `M0`: `omp/agent/extensions/` → `src/omp-extensions/` and `bin/claude-shim.py` → `src/mypai/cli/claude_shim.py` + thin `bin/claude-shim` launcher. Remaining here: move/place `codex_shim.py` & `llm_call.py` under `src/mypai/cli/` with thin `bin/` launchers.
 - [ ] **Dagu v2.x upgrade & native structural adoption:**
   - Review Dagu changelog (<https://docs.dagu.sh/overview/changelog>) and schema (<https://github.com/dagucloud/dagu/blob/main/README_SCHEMA.md>); upgrade `dagu` (`2.28.1` → latest v2.x) and adopt native structural features (`defaults`, `preconditions`, `handler_on`, `approval:` gates, sub-DAGs) while keeping LLM/service calls cleanly behind wrappers.
 - [ ] **Clean CLI wrapper layer (zero raw LLM/service HTTP calls in DAGs):**

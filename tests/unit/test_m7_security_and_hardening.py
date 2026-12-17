@@ -22,7 +22,7 @@ from mypai.desktop.system_ops import SystemOpsManager, _find_host_sandbox_ctl
 from mypai.gateway.api import create_http_app
 from mypai.gateway.channels.base import OutboundResult
 from mypai.gateway.config import GatewayConfig
-from mypai.gateway.formatting import format_for_gnome
+from mypai.gateway.formatting import format_for_desktop
 from mypai.gateway.presence import PrincipalPresenceState
 from mypai.gateway.routing import (
     ControllerVerdict,
@@ -266,7 +266,10 @@ def test_d2_6_ui_security_headers(tmp_path: Path) -> None:
     assert ui_resp.headers.get("x-frame-options") == "DENY"
     assert ui_resp.headers.get("x-content-type-options") == "nosniff"
     assert ui_resp.headers.get("referrer-policy") == "no-referrer"
-    assert 'EventSource("/ui/events")' in ui_resp.text
+    assert "/ui/assets/js/app.js?v=" in ui_resp.text
+    sse_resp = client.get("/ui/assets/js/sse.js")
+    assert sse_resp.status_code == 200
+    assert 'EventSource("/ui/events")' in sse_resp.text
 
 
 @pytest.mark.asyncio
@@ -415,5 +418,5 @@ async def test_d2_2_d2_4_d2_7_d2_8_desktop_bridge_and_formatting() -> None:
     assert bad.status_code == 400
 
     # D2-8: emoji without trailing space preserves title text
-    title, _body = format_for_gnome(title="✅Done", body="All checks green")
+    title, _body = format_for_desktop(title="✅Done", body="All checks green")
     assert title == "Done"

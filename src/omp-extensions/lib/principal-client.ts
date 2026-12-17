@@ -12,7 +12,6 @@ export interface PrincipalApprovalRequest {
   sessionName?: string;
   sessionId?: string;
   sessionTitle?: string;
-  approver?: string | null;
   metadata?: Record<string, unknown>;
   signal?: AbortSignal;
   ttlSeconds?: number;
@@ -47,7 +46,6 @@ export interface PrincipalAskRequest {
   sessionName?: string;
   sessionId?: string;
   sessionTitle?: string;
-  approver?: string | null;
   idempotencyKey?: string;
   ttlSeconds?: number;
   metadata?: Record<string, unknown>;
@@ -66,7 +64,6 @@ export interface PrincipalAskResponse {
 export function isPrincipalRoutingEnabled(): boolean {
   if (process.env.MYPAI_PRINCIPAL_ROUTING === "0") return false;
   if (process.env.OMP_EPHEMERAL === "1") return false;
-  if (process.env.OMP_PRINCIPAL_APPROVALS === "0") return false;
   return Boolean(process.env.PRINCIPAL_GATEWAY_TOKEN?.trim());
 }
 
@@ -155,11 +152,6 @@ function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<boolean> {
     };
     signal?.addEventListener("abort", onAbort, { once: true });
   });
-}
-
-function defaultApprover(): string | null {
-  const val = process.env.MYPAI_SESSION_APPROVER?.trim();
-  return val ? val : null;
 }
 
 function resolveSessionFields(
@@ -261,10 +253,6 @@ export async function requestPrincipalApproval(
   if (sessionName && !metadata.session) {
     metadata.session = sessionName;
   }
-  const approver = opts.approver !== undefined ? opts.approver : defaultApprover();
-  if (approver && !metadata.approver) {
-    metadata.approver = approver;
-  }
   const session = resolveSessionFields(opts.sessionId, opts.sessionTitle);
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
@@ -319,10 +307,6 @@ export async function requestPrincipalAsk(
   const sessionName = opts.sessionName ?? process.env.MYPAI_PRINCIPAL_SOURCE?.trim();
   if (sessionName && !metadata.session) {
     metadata.session = sessionName;
-  }
-  const approver = opts.approver !== undefined ? opts.approver : defaultApprover();
-  if (approver && !metadata.approver) {
-    metadata.approver = approver;
   }
   try {
     const resp = await fetch(`${gatewayBaseUrl()}/v1/asks`, {

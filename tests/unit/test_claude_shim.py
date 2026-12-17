@@ -1,4 +1,4 @@
-"""test_claude_shim.py - Unit tests for bin/claude-shim.py CLI compatibility shim."""
+"""test_claude_shim.py - Unit tests for mypai.cli.claude_shim and bin/claude-shim launcher."""
 
 from __future__ import annotations
 
@@ -17,7 +17,8 @@ from types import ModuleType
 import pytest
 
 REPO_ROOT = Path(__file__).parents[2]
-SHIM_PATH = REPO_ROOT / "bin" / "claude-shim.py"
+SHIM_PATH = REPO_ROOT / "bin" / "claude-shim"
+SHIM_MODULE_PATH = REPO_ROOT / "src" / "mypai" / "cli" / "claude_shim.py"
 
 PNG_1X1_B64 = (
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8"
@@ -26,7 +27,7 @@ PNG_1X1_B64 = (
 
 
 def load_shim_module() -> ModuleType:
-    spec = importlib.util.spec_from_file_location("claude_shim", SHIM_PATH)
+    spec = importlib.util.spec_from_file_location("claude_shim", SHIM_MODULE_PATH)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module

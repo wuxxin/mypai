@@ -26,7 +26,7 @@
 ### Harnesses & LifeOS
 
 - **[OMP Runtime, Agents & Memory](omp-runtime.md)** — `omp` runtime layering, specialist subagents, shared skills/plugins/commands, `omp_rpc` SDK, and Mnemopi memory.
-- **[LifeOS on OMP](lifeos-omp-architecture.md)** — `OmpHooksBridge.ts`, `PrincipalIoExtension.ts`, `claude-shim.py`, and loop/routing guards.
+- **[LifeOS on OMP](lifeos-omp-architecture.md)** — `OmpHooksBridge.ts`, `PrincipalIoExtension.ts`, `claude_shim.py`, and loop/routing guards.
 - **[LifeOS Upgrade Runbook](lifeos-upgrade-runbook.md)** — Upstream LifeOS overlay sync and SHA-256 canonical manifest verification.
 
 ### Operations & Roadmap

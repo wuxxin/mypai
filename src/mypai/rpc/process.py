@@ -750,10 +750,6 @@ class OmpRpcProcess:
             env["MYPAI_RPC_FORM_BRIDGE"] = "1"
         else:
             env.pop("MYPAI_RPC_FORM_BRIDGE", None)
-        if self.spec.approver:
-            env["MYPAI_SESSION_APPROVER"] = self.spec.approver
-        else:
-            env.pop("MYPAI_SESSION_APPROVER", None)
         env["LIFEOS_CWD"] = str(self.spec.cwd)
         env["LIFEOS_NOTIFICATION_CHANNEL"] = "headless"
         env["MYPAI_CALLER_SOURCE"] = f"{os.getpid()}/omp"

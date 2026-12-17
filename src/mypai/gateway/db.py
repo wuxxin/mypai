@@ -314,10 +314,6 @@ class GatewayDatabase:
             embedding,
         )
 
-    async def latest_chat_turn_id(self) -> int:
-        val = await self.pool.fetchval("SELECT COALESCE(MAX(id), 0) FROM principal_chat_turns")
-        return int(val or 0)
-
     async def insert_gateway_event(
         self,
         *,

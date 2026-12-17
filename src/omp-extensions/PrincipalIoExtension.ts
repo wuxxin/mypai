@@ -246,8 +246,6 @@ export default function (pi: ExtensionAPI): void {
         metadata: {
           tool: toolName,
           approval_id: approvalId,
-          session_id: sessionId,
-          session_title: sessionTitle,
           caller_watch: true,
           mode: interactive ? "interactive_escalate" : "headless",
           ...(interactive ? { idle_escalate_seconds: idleSeconds } : {}),
@@ -341,8 +339,6 @@ export default function (pi: ExtensionAPI): void {
       metadata: {
         tool: rawName,
         tool_call_id: callId,
-        session_id: sessionId,
-        session_title: sessionTitle,
         mode: "headless",
       },
     });
@@ -423,8 +419,6 @@ export default function (pi: ExtensionAPI): void {
       metadata: {
         tool: rawName,
         tool_call_id: escalationId,
-        session_id: sessionId,
-        session_title: sessionTitle,
         caller_watch: true,
         mode: "interactive_escalate",
         idle_escalate_seconds: idleSeconds,

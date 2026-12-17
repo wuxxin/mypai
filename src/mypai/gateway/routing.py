@@ -2,26 +2,38 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import secrets
-from dataclasses import asdict, dataclass
 from datetime import datetime
-from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, cast
-
-import httpx
+from typing import TYPE_CHECKING, Any, Literal
 
 from mypai.defaults import DEFAULT_DEFERRED_DIGEST_MAX_ITEMS
 from mypai.gateway.approvals import ApprovalService
 from mypai.gateway.channels.base import ChannelAdapter
-from mypai.gateway.config import GatewayConfig, StatelessControllerConfig
+from mypai.gateway.config import GatewayConfig
 from mypai.gateway.db import GatewayDatabase
-from mypai.gateway.formatting import format_for_gnome, resolve_gnome_icon
+from mypai.gateway.delegation import (
+    ControllerVerdict,
+    parse_controller_verdict,
+)
+from mypai.gateway.delegation import (
+    delegate_to_controller as _delegate_to_controller,
+)
+from mypai.gateway.delegation import (
+    resolve_session_approver as _resolve_session_approver,
+)
+from mypai.gateway.desktop_client import DesktopBridgeClient
+from mypai.gateway.formatting import format_for_desktop, resolve_desktop_icon
 from mypai.gateway.mesh_client import OmpMeshPusher, parse_caller_pid
 from mypai.gateway.polls import PollService
 from mypai.gateway.presence import PrincipalPresenceState
+from mypai.gateway.system_dispatch import (
+    dispatch_system_op_if_present as _dispatch_system_op,
+)
+from mypai.gateway.system_dispatch import (
+    request_system_op as _request_system_op,
+)
 from mypai.rpc.process import iso_utc
 
 if TYPE_CHECKING:
@@ -29,273 +41,12 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-VerdictDecision = Literal[
-    "approve",
-    "deny_adjust",
-    "deny_violation",
-    "escalate_principal",
-    "escalate_high_risk",
+__all__ = [
+    "ControllerVerdict",
+    "DesktopBridgeClient",
+    "PrincipalRoutingEngine",
+    "parse_controller_verdict",
 ]
-VALID_VERDICT_DECISIONS: frozenset[str] = frozenset(
-    {"approve", "deny_adjust", "deny_violation", "escalate_principal", "escalate_high_risk"}
-)
-
-
-@dataclass(slots=True)
-class ControllerVerdict:
-    """Strict parsed JSON verdict from a delegated controller session (e.g. peer-controller)."""
-
-    decision: VerdictDecision
-    reason: str
-    cited_rule: str | None = None
-    answer: str | None = None
-    raw: str = ""
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
-
-    def to_public_dict(self) -> dict[str, Any]:
-        """Serialized verdict safe for HTTP responses (omits raw LLM output)."""
-        d = asdict(self)
-        d.pop("raw", None)
-        return d
-
-
-def parse_controller_verdict(raw: str, *, is_ask: bool = False) -> ControllerVerdict:
-    """Parse strict JSON verdict from controller; fails safe to escalate_principal on any violation."""
-    cleaned = raw.strip()
-    if cleaned.startswith("```"):
-        lines = cleaned.splitlines()
-        if len(lines) >= 2:
-            cleaned = "\n".join(
-                lines[1:-1] if lines[-1].strip().startswith("```") else lines[1:]
-            ).strip()
-
-    try:
-        parsed = json.loads(cleaned)
-    except json.JSONDecodeError:
-        return ControllerVerdict(
-            decision="escalate_principal",
-            reason="Controller returned non-JSON output (fail-safe escalation).",
-            raw=raw[:400],
-        )
-
-    if not isinstance(parsed, dict):
-        return ControllerVerdict(
-            decision="escalate_principal",
-            reason="Controller returned non-object JSON (fail-safe escalation).",
-            raw=raw[:400],
-        )
-
-    decision = str(parsed.get("decision") or "").strip().lower()
-    reason = str(parsed.get("reason") or "").strip()
-    cited_raw = parsed.get("cited_rule")
-    cited_rule = (
-        str(cited_raw).strip() if cited_raw is not None and str(cited_raw).strip() else None
-    )
-    ans_raw = parsed.get("answer")
-    answer = str(ans_raw).strip() if ans_raw is not None and str(ans_raw).strip() else None
-
-    if decision not in VALID_VERDICT_DECISIONS or not reason:
-        return ControllerVerdict(
-            decision="escalate_principal",
-            reason="Controller verdict missing valid decision or reason (fail-safe escalation).",
-            raw=raw[:400],
-        )
-
-    # Stricter rule/TELOS-cited bar for `ask` requests
-    if is_ask and decision == "approve":
-        if not cited_rule or not answer:
-            return ControllerVerdict(
-                decision="escalate_principal",
-                reason=(
-                    "Controller approved ask without an explicit cited_rule and concrete answer "
-                    "(fail-safe escalation)."
-                ),
-                cited_rule=cited_rule,
-                answer=answer,
-                raw=raw[:400],
-            )
-
-    return ControllerVerdict(
-        decision=cast(VerdictDecision, decision),
-        reason=reason,
-        cited_rule=cited_rule,
-        answer=answer,
-        raw=raw[:400],
-    )
-
-
-class DesktopBridgeClient:
-    """Async Unix-socket HTTP client for M4 mypai-desktop-bridge (fails gracefully when offline)."""
-
-    def __init__(self, socket_path: Path) -> None:
-        self._socket_path = socket_path
-
-    @property
-    def socket_path(self) -> Path:
-        return self._socket_path
-
-    def is_socket_present(self) -> bool:
-        try:
-            return self._socket_path.exists()
-        except OSError:
-            return False
-
-    async def _get(self, path: str, *, timeout: float = 3.0) -> dict[str, Any] | None:
-        if not self.is_socket_present():
-            return None
-        transport = httpx.AsyncHTTPTransport(uds=str(self._socket_path))
-        try:
-            async with httpx.AsyncClient(
-                transport=transport, base_url="http://desktop-bridge", timeout=timeout
-            ) as client:
-                resp = await client.get(path)
-                if resp.status_code >= 400:
-                    log.warning(
-                        "Desktop bridge GET %s returned HTTP %s: %s",
-                        path,
-                        resp.status_code,
-                        resp.text[:200],
-                    )
-                    return None
-                return resp.json() if resp.content else None
-        except Exception as exc:
-            log.debug("Desktop bridge GET %s unavailable: %s", path, exc)
-            return None
-
-    async def get_mypai_units(self) -> dict[str, Any] | None:
-        """Query `GET /v1/mypai` on mypai-desktop-bridge for `mypai.target` units & timers."""
-        return await self._get("/v1/mypai")
-
-    async def get_mypai_procs(self) -> dict[str, Any] | None:
-        """Query `GET /v1/proc` on mypai-desktop-bridge for the `mypai.slice` process tree."""
-        return await self._get("/v1/proc")
-
-    async def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any] | None:
-        if not self.is_socket_present():
-            log.warning("Desktop bridge socket %s missing; skipping %s", self._socket_path, path)
-            return None
-        transport = httpx.AsyncHTTPTransport(uds=str(self._socket_path))
-        try:
-            async with httpx.AsyncClient(
-                transport=transport, base_url="http://desktop-bridge", timeout=5.0
-            ) as client:
-                resp = await client.post(path, json=payload)
-                if resp.status_code >= 400:
-                    log.warning(
-                        "Desktop bridge %s returned HTTP %s: %s",
-                        path,
-                        resp.status_code,
-                        resp.text[:200],
-                    )
-                    return None
-                return resp.json() if resp.content else {"ok": True}
-        except Exception as exc:
-            log.warning("Desktop bridge %s unavailable: %s", path, exc)
-            return None
-
-    async def send_notification(
-        self,
-        *,
-        title: str,
-        body: str,
-        critical: bool = False,
-        app_icon: str = "dialog-information",
-        actions: list[tuple[str, str]] | None = None,
-        request_id: str | None = None,
-        kind: str = "notify",
-        options: list[str] | None = None,
-        dialog: dict[str, Any] | None = None,
-    ) -> int | None:
-        payload: dict[str, Any] = {
-            "title": title,
-            "body": body,
-            "urgency": "critical" if critical else "normal",
-            "app_icon": app_icon,
-            "actions": [{"id": aid, "label": label} for aid, label in (actions or [])],
-            "kind": kind,
-        }
-        if request_id:
-            payload["request_id"] = request_id
-        if options:
-            payload["options"] = list(options)
-        if dialog:
-            payload["dialog"] = dialog
-        res = await self._post("/v1/notifications", payload)
-        if isinstance(res, dict) and isinstance(res.get("notification_id"), int):
-            return int(res["notification_id"])
-        return None
-
-    async def close_notification(self, notification_id: int) -> bool:
-        res = await self._post(f"/v1/notifications/{notification_id}/close", {})
-        return res is not None
-
-    async def close_request(self, request_id: str) -> bool:
-        res = await self._post(f"/v1/requests/{request_id}/close", {})
-        return res is not None
-
-    async def _post_with_status(
-        self,
-        path: str,
-        payload: dict[str, Any],
-        *,
-        timeout: float = 25.0,
-    ) -> tuple[int, dict[str, Any]]:
-        if not self.is_socket_present():
-            return 503, {"ok": False, "error": f"Desktop bridge socket {self._socket_path} missing"}
-        transport = httpx.AsyncHTTPTransport(uds=str(self._socket_path))
-        try:
-            async with httpx.AsyncClient(
-                transport=transport, base_url="http://desktop-bridge", timeout=timeout
-            ) as client:
-                resp = await client.post(path, json=payload)
-                data = resp.json() if resp.content else {}
-                if not isinstance(data, dict):
-                    data = {"raw": data}
-                return resp.status_code, data
-        except Exception as exc:
-            log.warning("Desktop bridge %s unavailable: %s", path, exc)
-            return 503, {"ok": False, "error": f"Desktop bridge unavailable: {exc}"}
-
-    async def system_preflight(
-        self,
-        action: Literal["restart", "upgrade"],
-        target: str | None = None,
-    ) -> tuple[int, dict[str, Any]]:
-        return await self._post_with_status(
-            "/v1/system/preflight",
-            {"action": action, "target": target or ""},
-            timeout=25.0,
-        )
-
-    async def system_restart(
-        self,
-        unit: str,
-        *,
-        approval_id: str = "",
-    ) -> tuple[int, dict[str, Any]]:
-        return await self._post_with_status(
-            "/v1/system/restart",
-            {"unit": unit, "approval_id": approval_id},
-            timeout=20.0,
-        )
-
-    async def system_upgrade(
-        self,
-        target: str | None = None,
-        *,
-        approval_id: str = "",
-        expected_digest: str | None = None,
-    ) -> tuple[int, dict[str, Any]]:
-        payload: dict[str, Any] = {"target": target or "mypai", "approval_id": approval_id}
-        if expected_digest:
-            payload["expected_digest"] = expected_digest
-        return await self._post_with_status(
-            "/v1/system/upgrade",
-            payload,
-            timeout=20.0,
-        )
 
 
 def _row_to_dict(row: Any) -> dict[str, Any]:
@@ -471,12 +222,6 @@ class PrincipalRoutingEngine:
     def desktop_bridge(self) -> DesktopBridgeClient:
         return self._desktop
 
-    def _get_stateless_controller(self, approver_name: str) -> StatelessControllerConfig | None:
-        ctrl = self._cfg.routing.controller
-        if ctrl is not None and ctrl.enabled and ctrl.name == approver_name:
-            return ctrl
-        return None
-
     def resolve_session_approver(
         self,
         *,
@@ -484,89 +229,12 @@ class PrincipalRoutingEngine:
         metadata: dict[str, Any] | None = None,
     ) -> str | None:
         """Resolve the configured approver strictly from server-side session config (never caller metadata)."""
-        meta = metadata or {}
-        origin_name = str(meta.get("session") or source or "").strip()
-        approver_name: str | None = None
-
-        if origin_name and self._sessions is not None:
-            origin_sess = self._sessions.get(origin_name)
-            if origin_sess is not None:
-                approver_name = origin_sess.session_config.approver
-
-        if not approver_name or approver_name == origin_name:
-            return None
-
-        if self._get_stateless_controller(approver_name) is not None:
-            return approver_name
-
-        if self._sessions is None:
-            return None
-        target_sess = self._sessions.get(approver_name)
-        if target_sess is None or not target_sess.session_config.enabled:
-            return None
-        # Hard safety invariant: controller session itself MUST have approver: null
-        if target_sess.session_config.approver is not None:
-            log.warning(
-                "Ignoring invalid approver chain %s -> %s",
-                approver_name,
-                target_sess.session_config.approver,
-            )
-            return None
-        return approver_name
-
-    async def _run_stateless_controller(
-        self,
-        ctrl: StatelessControllerConfig,
-        *,
-        prompt: str,
-        sla: float,
-    ) -> str:
-        """Invoke stateless one-shot omp-call controller under strict SLA timeout (0 MiB retained RAM)."""
-        cmd: list[str] = list(ctrl.command)
-        if ctrl.preamble_file is not None:
-            if not ctrl.preamble_file.is_file():
-                raise FileNotFoundError(
-                    f"Stateless controller {ctrl.name}: preamble_file not found: {ctrl.preamble_file}"
-                )
-            cmd.extend(["--append-prompt-file", str(ctrl.preamble_file)])
-        if ctrl.cwd:
-            cmd.extend(["--cwd", str(ctrl.cwd)])
-        if ctrl.output_schema is not None:
-            if isinstance(ctrl.output_schema, dict):
-                cmd.extend(
-                    ["--output-schema", json.dumps(ctrl.output_schema, separators=(",", ":"))]
-                )
-            elif isinstance(ctrl.output_schema, str) and ctrl.output_schema.strip():
-                raw_schema = ctrl.output_schema.strip()
-                if raw_schema.startswith("{"):
-                    cmd.extend(["--output-schema", raw_schema])
-                else:
-                    cmd.extend(["--output-schema", str(Path(raw_schema).expanduser())])
-        cmd.extend(ctrl.extra_args)
-        cmd.extend(["-p", prompt])
-
-        if self._controller_runner is not None:
-            return str(await asyncio.wait_for(self._controller_runner(cmd, sla), timeout=sla + 1.0))
-
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            cwd=str(ctrl.cwd) if ctrl.cwd.is_dir() else None,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+        return _resolve_session_approver(
+            config=self._cfg,
+            sessions=self._sessions,
+            source=source,
+            metadata=metadata,
         )
-        try:
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=sla)
-        except TimeoutError:
-            proc.kill()
-            try:
-                await proc.wait()
-            except Exception:
-                pass
-            raise
-        if proc.returncode != 0:
-            err_tail = stderr.decode("utf-8", errors="replace").strip()[-300:]
-            raise RuntimeError(f"controller exited with code {proc.returncode}: {err_tail}")
-        return stdout.decode("utf-8", errors="replace")
 
     async def delegate_to_controller(
         self,
@@ -580,75 +248,18 @@ class PrincipalRoutingEngine:
         metadata: dict[str, Any] | None = None,
     ) -> ControllerVerdict:
         """Run delegated policy review against stateless routing.controller or a named session under strict SLA."""
-        stateless_ctrl = self._get_stateless_controller(approver_name)
-        sla = float(
-            stateless_ctrl.timeout_seconds
-            if (stateless_ctrl is not None and stateless_ctrl.timeout_seconds is not None)
-            else self._cfg.routing.controller_sla_seconds
+        return await _delegate_to_controller(
+            config=self._cfg,
+            sessions=self._sessions,
+            controller_runner=self._controller_runner,
+            approver_name=approver_name,
+            kind=kind,
+            source=source,
+            title=title,
+            summary=summary,
+            options=options,
+            metadata=metadata,
         )
-        payload = {
-            "kind": kind,
-            "source": source,
-            "title": title,
-            "summary": summary,
-            "options": options or [],
-            "metadata": metadata or {},
-        }
-        prompt = (
-            f"Review this non-high-risk {kind} request and return ONLY the strict JSON verdict:\n"
-            f"{json.dumps(payload, ensure_ascii=False)}"
-        )
-
-        if stateless_ctrl is not None:
-            try:
-                raw_text = await self._run_stateless_controller(
-                    stateless_ctrl,
-                    prompt=prompt,
-                    sla=sla,
-                )
-            except (TimeoutError, Exception) as exc:
-                log.warning(
-                    "Stateless controller %s failed/timed out after %.1fs: %s (fail-safe escalate)",
-                    approver_name,
-                    sla,
-                    exc,
-                )
-                return ControllerVerdict(
-                    decision="escalate_principal",
-                    reason=f"Controller {approver_name} timed out or failed ({type(exc).__name__}).",
-                )
-            return parse_controller_verdict(raw_text, is_ask=(kind == "ask"))
-
-        if self._sessions is None:
-            return ControllerVerdict(
-                decision="escalate_principal",
-                reason="Session manager unavailable for controller delegation.",
-            )
-        try:
-            res = await asyncio.wait_for(
-                self._sessions.send_session(
-                    approver_name,
-                    message=prompt,
-                    mode="prompt",
-                    wait_reply=True,
-                    timeout_s=sla,
-                ),
-                timeout=sla + 1.0,
-            )
-        except (TimeoutError, Exception) as exc:
-            log.warning(
-                "Delegated controller %s failed/timed out after %.1fs: %s (fail-safe escalate)",
-                approver_name,
-                sla,
-                exc,
-            )
-            return ControllerVerdict(
-                decision="escalate_principal",
-                reason=f"Controller {approver_name} timed out or failed ({type(exc).__name__}).",
-            )
-
-        raw_text = str(res.get("text") or "")
-        return parse_controller_verdict(raw_text, is_ask=(kind == "ask"))
 
     async def _log_event(
         self,
@@ -748,7 +359,7 @@ class PrincipalRoutingEngine:
 
         desktop_notif_id: int | None = None
         if target in ("desktop", "cc_both"):
-            g_title, g_body = format_for_gnome(
+            g_title, g_body = format_for_desktop(
                 title=title or f"MyPAI ({source})",
                 body=description if (mode == "structured" and description) else rendered_text,
                 icon=icon,
@@ -762,7 +373,7 @@ class PrincipalRoutingEngine:
                 title=g_title,
                 body=g_body,
                 critical=high_risk,
-                app_icon=resolve_gnome_icon(
+                app_icon=resolve_desktop_icon(
                     icon=icon, title=title or "", kind="notify", high_risk=high_risk
                 ),
             )
@@ -1038,7 +649,7 @@ class PrincipalRoutingEngine:
         )
 
         if target in ("desktop", "cc_both"):
-            g_title, g_body = format_for_gnome(
+            g_title, g_body = format_for_desktop(
                 title=f"{approval['id']} — {title}",
                 body=summary,
                 source=source,
@@ -1049,7 +660,7 @@ class PrincipalRoutingEngine:
                 title=g_title,
                 body=g_body,
                 critical=True,
-                app_icon=resolve_gnome_icon(
+                app_icon=resolve_desktop_icon(
                     title=title, kind="approval", high_risk=effective_risk == "high"
                 ),
                 actions=[
@@ -1290,7 +901,7 @@ class PrincipalRoutingEngine:
             }
             if isinstance(meta.get("questions"), list):
                 dialog_spec["questions"] = meta["questions"]
-            g_title, g_body = format_for_gnome(
+            g_title, g_body = format_for_desktop(
                 title=f"{ask_id} — {source}",
                 body=question,
                 source=source,
@@ -1300,7 +911,7 @@ class PrincipalRoutingEngine:
                 title=g_title,
                 body=g_body,
                 critical=True,
-                app_icon=resolve_gnome_icon(title=question, kind="ask"),
+                app_icon=resolve_desktop_icon(title=question, kind="ask"),
                 actions=actions,
                 request_id=ask_id,
                 kind="ask",
@@ -1568,7 +1179,7 @@ class PrincipalRoutingEngine:
                 f"{total_deferred} deferred notification(s) · {total_parked} unparked request(s)"
             )
             if target in ("desktop", "cc_both"):
-                g_title, g_body = format_for_gnome(
+                g_title, g_body = format_for_desktop(
                     title="MyPAI — Items Waiting",
                     body=f"{total_deferred} notifications · {total_parked} parked requests",
                     kind="notify",
@@ -1591,7 +1202,7 @@ class PrincipalRoutingEngine:
             if target in ("signal", "cc_both") or trigger == "signal:/unpark":
                 await self._approvals.deliver_to_channel(ap)
             if target in ("desktop", "cc_both"):
-                g_title, g_body = format_for_gnome(
+                g_title, g_body = format_for_desktop(
                     title=f"{ap['id']} — {ap_title}",
                     body=ap_summary,
                     source=ap_source,
@@ -1602,7 +1213,7 @@ class PrincipalRoutingEngine:
                     title=g_title,
                     body=g_body,
                     critical=True,
-                    app_icon=resolve_gnome_icon(
+                    app_icon=resolve_desktop_icon(
                         title=ap_title, kind="approval", high_risk=ap_risk == "high"
                     ),
                     actions=[
@@ -1647,7 +1258,7 @@ class PrincipalRoutingEngine:
                 }
                 if isinstance(pl_meta.get("questions"), list):
                     dialog_spec["questions"] = pl_meta["questions"]
-                g_title, g_body = format_for_gnome(
+                g_title, g_body = format_for_desktop(
                     title=f"{pl['id']} — {pl.get('source', 'ask')}",
                     body=str(pl["question"]),
                     source=str(pl.get("source") or "ask"),
@@ -1657,7 +1268,7 @@ class PrincipalRoutingEngine:
                     title=g_title,
                     body=g_body,
                     critical=True,
-                    app_icon=resolve_gnome_icon(title=str(pl["question"]), kind="ask"),
+                    app_icon=resolve_desktop_icon(title=str(pl["question"]), kind="ask"),
                     actions=actions,
                     request_id=str(pl["id"]),
                     kind="ask",
@@ -1721,100 +1332,22 @@ class PrincipalRoutingEngine:
         llm: str | None = None,
     ) -> tuple[int, dict[str, Any]]:
         """Run host preflight on mypai-desktop-bridge and create a mandatory HIGH-RISK approval."""
-        status_code, preflight = await self._desktop.system_preflight(action, target)
-        if status_code >= 400 or not preflight.get("ok"):
-            return status_code if status_code >= 400 else 400, {
-                "ok": False,
-                "error": str(preflight.get("error") or "Host preflight failed"),
-                "preflight": preflight,
-            }
-
-        norm_target = str(preflight.get("target") or target or "mypai")
-        summary = str(preflight.get("summary") or f"System {action}: {norm_target}")
-        if not preflight.get("valid", True):
-            summary = f"⚠️ PREFLIGHT VALIDATION FAILED\n{summary}"
-
-        meta: dict[str, Any] = {
-            "system_op": {
-                "action": action,
-                "target": norm_target,
-                "preflight": preflight,
-                "preflight_digest": preflight.get("preflight_digest"),
-            }
-        }
-        if caller_type:
-            meta["caller_type"] = caller_type
-        if llm:
-            meta["llm"] = llm
-
-        approval = await self.route_approval(
+        return await _request_system_op(
+            desktop=self._desktop,
+            config=self._cfg,
+            route_approval_fn=self.route_approval,
+            action=action,
+            target=target,
             source=source,
-            title=f"System {action}: {norm_target}",
-            summary=summary,
-            risk="high",
-            mode="async",
-            ttl_seconds=self._cfg.approval_default_ttl_seconds,
-            metadata=meta,
+            caller_type=caller_type,
+            llm=llm,
         )
-        return 202, {
-            "ok": True,
-            "action": action,
-            "target": norm_target,
-            "approval": approval,
-            "preflight": preflight,
-        }
 
     async def _dispatch_system_op_if_present(self, approval: dict[str, Any]) -> None:
-        raw_meta = approval.get("metadata")
-        meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
-        sys_op = meta.get("system_op")
-        if not isinstance(sys_op, dict):
-            return
-
-        action = str(sys_op.get("action") or "").strip().lower()
-        target = str(sys_op.get("target") or "").strip()
-        ap_id = str(approval.get("id") or "")
-        if ap_id and ap_id in self._dispatched_system_ops:
-            return
-        if ap_id:
-            self._dispatched_system_ops.add(ap_id)
-            if len(self._dispatched_system_ops) > 500:
-                self._dispatched_system_ops.clear()
-
-        if action == "restart":
-            rc, res = await self._desktop.system_restart(target, approval_id=ap_id)
-        elif action == "upgrade":
-            expected_digest = str(sys_op.get("preflight_digest") or "").strip() or None
-            rc, res = await self._desktop.system_upgrade(
-                target,
-                approval_id=ap_id,
-                expected_digest=expected_digest,
-            )
-        else:
-            log.warning("Ignoring unknown system_op action %r on approval %s", action, ap_id)
-            return
-
-        await self._log_event(
-            "system_op_dispatched" if rc < 400 else "system_op_failed",
-            source=str(approval.get("source") or "system-ops"),
-            channel="desktop-bridge",
-            summary=f"[system:{action}:{target}] approval={ap_id} http={rc}",
-            payload={"action": action, "target": target, "approval_id": ap_id, "result": res},
+        await _dispatch_system_op(
+            desktop=self._desktop,
+            channel=self._channel,
+            log_event_fn=self._log_event,
+            dispatched_ids=self._dispatched_system_ops,
+            approval=approval,
         )
-        if rc >= 400:
-            err = res.get("error") or f"HTTP {rc}"
-            await self._channel.send_message(
-                f"❌ **System {action} failed to dispatch** · `{target}` ({err})",
-                text_mode="styled",
-            )
-
-    async def on_approval_resolved(self, approval: dict[str, Any]) -> None:
-        """Close any pinned desktop CRITICAL notification and execute approved system_op (idempotent)."""
-        nid = approval.get("desktop_notification_id")
-        if isinstance(nid, int) and nid > 0:
-            await self._desktop.close_notification(nid)
-
-        if str(approval.get("status") or "") != "approved":
-            return
-
-        await self._dispatch_system_op_if_present(approval)

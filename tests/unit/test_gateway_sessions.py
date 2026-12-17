@@ -17,7 +17,6 @@ from mypai.gateway.config import (
     GatewayConfig,
     NamedSessionConfig,
     load_gateway_file,
-    load_named_sessions,
     parse_idle_duration,
 )
 from mypai.gateway.sessions import NamedSessionManager, SessionDisabledError
@@ -116,20 +115,14 @@ def test_load_named_sessions_from_repo_gateway_yml(
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "empty_xdg"))
     monkeypatch.delenv("MYPAI_GATEWAY_CONFIG_FILE", raising=False)
     with pytest.raises(FileNotFoundError):
-        load_named_sessions(None)
+        load_gateway_file(None)
     with pytest.raises(FileNotFoundError):
-        load_named_sessions(tmp_path / "nonexistent.yml")
+        load_gateway_file(tmp_path / "nonexistent.yml")
 
     empty = tmp_path / "empty.yml"
     empty.write_text("", encoding="utf-8")
     with pytest.raises(ValueError, match="empty"):
         load_gateway_file(empty)
-
-    # Legacy embedded gateway: block in mypai.yml must fail clearly (no silent fallback)
-    legacy = tmp_path / "legacy.yml"
-    legacy.write_text("gateway:\n  sessions:\n    - name: principal-chat\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="legacy embedded"):
-        load_gateway_file(legacy)
 
     file_cfg = load_gateway_file(REPO_ROOT / "config" / "gateway.yml")
     assert file_cfg.ui.enabled is True
@@ -184,7 +177,7 @@ sessions:
 """,
         encoding="utf-8",
     )
-    sessions = load_named_sessions(yml)
+    sessions = load_gateway_file(yml).sessions
     assert [s.name for s in sessions] == [
         "principal-chat",
         "peer-controller",
@@ -247,7 +240,7 @@ sessions:
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="(?i)duplicate"):
-        load_named_sessions(yml)
+        load_gateway_file(yml)
 
 
 @pytest.mark.asyncio
@@ -580,9 +573,9 @@ async def test_named_session_edge_cases_multiple_chat_and_missing_bin(tmp_path: 
             ],
         )
 
-    # Zero sessions -> StubChatController
+    # Zero sessions -> explicitly unconfigured (primary_chat is None)
     empty_mgr = NamedSessionManager(cfg, None, cast(Any, _FakeChannel()), [])
-    assert empty_mgr.primary_chat.status()["phase"] == "phase2-stub"
+    assert empty_mgr.primary_chat is None
 
     # Nonexistent binary -> RuntimeError (HTTP 502) and state resets cleanly to IDLE (never stuck WAKING)
     bad_spec = NamedSessionConfig(

@@ -46,6 +46,7 @@ docs = [
 [project.scripts]
 omp-call = "mypai.cli.omp_call:main"
 agy-call = "mypai.cli.agy_call:main"
+claude-shim = "mypai.cli.claude_shim:main"
 local-tools-mcp = "mypai.mcp.local_tools:main"
 peers-mcp = "mypai.mcp.peers:main"
 principal-mcp = "mypai.mcp.principal:main"
@@ -57,6 +58,9 @@ lifeos-state-prune = "mypai.maintenance.prune:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 include = ["mypai*"]
+
+[tool.setuptools.package-data]
+"mypai.gateway" = ["migrations/*.sql", "ui_assets/*", "ui_assets/**/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

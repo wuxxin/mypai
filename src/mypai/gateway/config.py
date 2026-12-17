@@ -551,14 +551,4 @@ def load_gateway_file(config_file: Path | None) -> GatewayFileConfig:
         raise ValueError(f"{resolved}: gateway config file is empty")
     if not isinstance(raw, dict):
         raise ValueError(f"{resolved}: top-level YAML document must be a mapping")
-    if "gateway" in raw and "sessions" not in raw:
-        raise ValueError(
-            f"{resolved}: legacy embedded 'gateway:' block is no longer supported; "
-            "pass config/gateway.yml (~/.config/mypai/gateway.yml) with top-level 'sessions:'."
-        )
     return GatewayFileConfig.model_validate(raw)
-
-
-def load_named_sessions(config_file: Path | None) -> list[NamedSessionConfig]:
-    """Load top-level sessions[] from gateway.yml explicitly."""
-    return load_gateway_file(config_file).sessions

@@ -26,16 +26,16 @@ from mypai.gateway.channels.signal import SignalChannel
 from mypai.gateway.chat import ChatTurnInput, LifeOSChatController
 from mypai.gateway.config import GatewayConfig, NamedSessionConfig, SystemOpsConfig
 from mypai.gateway.formatting import (
-    GNOME_BODY_MAX_CHARS,
-    GNOME_PUNCHLINE_MAX_CHARS,
-    GNOME_TITLE_MAX_CHARS,
-    format_for_gnome,
-    resolve_gnome_icon,
+    DESKTOP_BODY_MAX_CHARS,
+    DESKTOP_PUNCHLINE_MAX_CHARS,
+    DESKTOP_TITLE_MAX_CHARS,
+    format_for_desktop,
+    resolve_desktop_icon,
     strip_markdown_for_plain,
 )
+from mypai.gateway.inbound import InboundRouter
 from mypai.gateway.media import MediaPipeline, StagedAttachment
 from mypai.gateway.presence import PrincipalPresenceState
-from mypai.gateway.router import InboundRouter
 from mypai.gateway.routing import DesktopBridgeClient, PrincipalRoutingEngine
 
 # ---------------------------------------------------------------------------
@@ -44,35 +44,35 @@ from mypai.gateway.routing import DesktopBridgeClient, PrincipalRoutingEngine
 
 
 def test_format_for_gnome_strips_markdown_and_escapes_body_only() -> None:
-    title, body = format_for_gnome(
+    title, body = format_for_desktop(
         title="**Build & Deploy** <prod>",
         body="## Summary\n**All 42 checks** passed with `0` errors & <no> warnings.\n- Host: arch\n||secret detail||",
         source="dagu:nightly",
     )
     # Title: plain text (no giant Noto Color Emoji), <= 40 chars, NOT XML-escaped
     assert title == "Build & Deploy <prod>"
-    assert len(title) <= GNOME_TITLE_MAX_CHARS
+    assert len(title) <= DESKTOP_TITLE_MAX_CHARS
     assert "&amp;" not in title
     assert "&" in title
     assert "**" not in title
-    assert resolve_gnome_icon(icon="✅") == "emblem-ok-symbolic"
-    assert resolve_gnome_icon(kind="ask") == "dialog-question"
-    assert resolve_gnome_icon(high_risk=True) == "dialog-warning"
+    assert resolve_desktop_icon(icon="✅") == "emblem-ok-symbolic"
+    assert resolve_desktop_icon(kind="ask") == "dialog-question"
+    assert resolve_desktop_icon(high_risk=True) == "dialog-warning"
 
     # Body: line 1 <= 60 chars, Markdown stripped, XML-escaped (&, <, >)
     lines = body.splitlines()
     assert len(lines) >= 2
-    assert len(lines[0]) <= GNOME_PUNCHLINE_MAX_CHARS
+    assert len(lines[0]) <= DESKTOP_PUNCHLINE_MAX_CHARS
     assert "**" not in body
     assert "`" not in body
     assert "||" not in body
     assert "&amp;" in body
     assert "&lt;no&gt;" in body
-    assert len(body) <= GNOME_BODY_MAX_CHARS + 40  # allow entity expansion
+    assert len(body) <= DESKTOP_BODY_MAX_CHARS + 40  # allow entity expansion
 
 
 def test_format_for_gnome_single_emoji_and_structured_fields() -> None:
-    title, body = format_for_gnome(
+    title, body = format_for_desktop(
         title="🚀 Release v2.0 shipped cleanly to production cluster",
         body="Deployment succeeded in 18s.",
         icon="✅",
@@ -83,7 +83,7 @@ def test_format_for_gnome_single_emoji_and_structured_fields() -> None:
     assert not title.startswith("✅")
     assert "🚀" not in title
     assert title.startswith("Release v2.0")
-    assert len(title) <= GNOME_TITLE_MAX_CHARS
+    assert len(title) <= DESKTOP_TITLE_MAX_CHARS
     lines = body.splitlines()
     assert lines[0] == "Deployment succeeded in 18s."
     assert "• Env: prod" in lines
@@ -96,7 +96,7 @@ def test_format_for_gnome_high_risk_and_long_punchline_split() -> None:
         "This is a very long first sentence that definitely exceeds sixty characters "
         "and should split cleanly onto the details section below."
     )
-    title, body = format_for_gnome(
+    title, body = format_for_desktop(
         title="System upgrade: mypai",
         body=long_line,
         kind="approval",
@@ -104,7 +104,7 @@ def test_format_for_gnome_high_risk_and_long_punchline_split() -> None:
     )
     assert title.startswith("HIGH RISK: ")
     lines = body.splitlines()
-    assert len(lines[0]) <= GNOME_PUNCHLINE_MAX_CHARS
+    assert len(lines[0]) <= DESKTOP_PUNCHLINE_MAX_CHARS
     assert len(lines) >= 2
     assert lines[1].startswith("• ")
 
@@ -553,6 +553,7 @@ async def test_routing_request_system_op_creates_high_risk_and_executes_on_appro
     )
     desktop.send_notification = AsyncMock(return_value=42)  # type: ignore[method-assign]
     desktop.close_notification = AsyncMock(return_value=True)  # type: ignore[method-assign]
+    desktop.close_request = AsyncMock(return_value=True)  # type: ignore[method-assign]
 
     routing = PrincipalRoutingEngine(
         cfg,
@@ -577,7 +578,7 @@ async def test_routing_request_system_op_creates_high_risk_and_executes_on_appro
     assert create_kwargs["metadata"]["system_op"]["action"] == "upgrade"
 
     # Denied approval -> does NOT execute upgrade
-    await routing.on_approval_resolved(
+    await routing._on_item_resolved(
         {
             "id": "AP-SYS1",
             "status": "denied",
@@ -587,7 +588,7 @@ async def test_routing_request_system_op_creates_high_risk_and_executes_on_appro
     desktop.system_upgrade.assert_not_awaited()
 
     # Approved approval -> dispatches detached upgrade on bridge (forwarding preflight_digest)
-    await routing.on_approval_resolved(
+    await routing._on_item_resolved(
         {
             "id": "AP-SYS1",
             "status": "approved",
@@ -604,7 +605,8 @@ async def test_routing_request_system_op_creates_high_risk_and_executes_on_appro
     desktop.system_upgrade.assert_awaited_once_with(
         "mypai", approval_id="AP-SYS1", expected_digest="deadbeef1234"
     )
-    desktop.close_notification.assert_awaited_once_with(42)
+    assert desktop.close_request.await_count == 2
+    desktop.close_request.assert_awaited_with("AP-SYS1")
 
 
 @pytest.mark.asyncio

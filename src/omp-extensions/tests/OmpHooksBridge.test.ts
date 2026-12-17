@@ -1,4 +1,4 @@
-// Behavior tests for the LifeOS hooks bridge. bun test omp/agent/extensions/tests/OmpHooksBridge.test.ts
+// Behavior tests for the LifeOS hooks bridge. bun test src/omp-extensions/tests/OmpHooksBridge.test.ts
 // Lives in a `tests/` subdirectory, not beside the extension: omp's discovery globs `*.{ts,js}` at the top
 // level of every extensions dir (discovery/helpers.ts), so a suite there is imported as an extension and
 // dies on `Cannot use afterEach() outside of the test runner`. Subdirs load only via index.ts/package.json.
@@ -67,7 +67,7 @@ async function fire(pi: MockPi, event: string, payload: unknown, ctx?: unknown):
 }
 
 let instance = 0;
-const envKeys = ["OMP_BRIDGE_SETTINGS", "LIFEOS_CONFIG_ROOT", "OMP_BRIDGE_LOG", "OMP_SESSION_ID", "OMP_VOICE", "OMP_EPHEMERAL", "OMP_BRIDGE_STDERR", "OMP_BRIDGE_STATS", "OMP_PRINCIPAL_APPROVALS", "MYPAI_PRINCIPAL_ROUTING"];
+const envKeys = ["OMP_BRIDGE_SETTINGS", "LIFEOS_CONFIG_ROOT", "OMP_BRIDGE_LOG", "OMP_SESSION_ID", "OMP_VOICE", "OMP_EPHEMERAL", "OMP_BRIDGE_STDERR", "OMP_BRIDGE_STATS", "MYPAI_PRINCIPAL_ROUTING"];
 
 interface Scenario {
   dir: string;
@@ -94,7 +94,7 @@ function scenarioIn(dir: string, settings?: unknown): Scenario {
       process.env.OMP_BRIDGE_LOG = logPath;
       process.env.OMP_SESSION_ID = "test-session";
       process.env.OMP_VOICE = "0";
-      process.env.OMP_PRINCIPAL_APPROVALS = "0";
+      process.env.MYPAI_PRINCIPAL_ROUTING = "0";
       const mod = await import(`${EXT}?instance=${++instance}`);
       return mod.default as (pi: MockPi) => void;
     },
@@ -276,7 +276,7 @@ describe("PreToolUse decisions", () => {
     const prevTok = process.env.PRINCIPAL_GATEWAY_TOKEN;
     try {
       const pi = await bootAndLoad(s);
-      delete process.env.OMP_PRINCIPAL_APPROVALS;
+      delete process.env.MYPAI_PRINCIPAL_ROUTING;
       process.env.PRINCIPAL_GATEWAY_URL = `http://127.0.0.1:${srv.port}`;
       process.env.PRINCIPAL_GATEWAY_TOKEN = "tok-headless-ask";
       let confirmCalls = 0;
