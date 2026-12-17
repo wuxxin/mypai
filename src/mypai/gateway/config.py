@@ -14,21 +14,28 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from mypai.defaults import (
+    DEFAULT_APPROVAL_MAX_PARKED_SECONDS,
     DEFAULT_APPROVAL_TTL_SECONDS,
+    DEFAULT_ATTACHMENT_RETENTION_SECONDS,
+    DEFAULT_ATTACHMENT_UPLOAD_TTL_SECONDS,
     DEFAULT_CHAT_RECALL_SUMMARY_LIMIT,
     DEFAULT_CHAT_RECALL_TURN_LIMIT,
     DEFAULT_CHAT_RECENT_TURN_LIMIT,
+    DEFAULT_CHAT_RESTART_CONTEXT_HOURS,
     DEFAULT_CONTROLLER_SLA_SECONDS,
     DEFAULT_DAGU_AUTH_USER,
     DEFAULT_DAGU_BASE_URL,
-    DEFAULT_DEFERRED_DIGEST_MAX_ITEMS,
     DEFAULT_DESKTOP_IDLE_AFK_SECONDS,
     DEFAULT_DESKTOP_RETURN_DEBOUNCE_SECONDS,
     DEFAULT_EMBED_MODEL,
+    DEFAULT_FLUSH_INDIVIDUAL_CAP,
     DEFAULT_GATEWAY_EVENT_TTL_SECONDS,
     DEFAULT_GATEWAY_HOST,
     DEFAULT_GATEWAY_PORT,
+    DEFAULT_HIGH_RISK_MAX_PARKED_SECONDS,
+    DEFAULT_LIFECYCLE_REAPER_INTERVAL_SECONDS,
     DEFAULT_LOCAL_CHAT_MODEL,
+    DEFAULT_MESSENGER_STICKY_TTL_SECONDS,
     DEFAULT_OUTBOUND_CHUNK_CHARS,
     DEFAULT_POSTGRES_DSN,
     DEFAULT_PULSE_BASE_URL,
@@ -45,6 +52,7 @@ from mypai.defaults import (
     DEFAULT_UI_SESSION_TTL_SECONDS,
     DEFAULT_UI_TICKET_TTL_SECONDS,
     DEFAULT_UI_USERNAME,
+    default_attachments_dir,
     default_desktop_bridge_socket,
     default_gateway_config_path,
     default_lifeos_cwd,
@@ -71,6 +79,10 @@ def _default_syncthing_inbox_dir() -> Path:
 
 def _default_desktop_bridge_socket() -> Path:
     return default_desktop_bridge_socket()
+
+
+def _default_attachments_dir() -> Path:
+    return default_attachments_dir()
 
 
 def _expand_path(value: str | Path) -> Path:
@@ -108,7 +120,7 @@ def parse_idle_duration(value: Any) -> float | None:
 
 
 class SilentHoursConfig(BaseModel):
-    """Quiet-hours window for mobile notifications and interactive approvals."""
+    """Quiet-hours window for messenger notifications and interactive requests."""
 
     enabled: bool = False
     timezone: str = "Europe/Berlin"
@@ -134,8 +146,8 @@ class SilentHoursConfig(BaseModel):
         return text
 
 
-class MobileBurstDndConfig(BaseModel):
-    """Auto-engage Signal DND for z minutes if > x outbound Signal messages occur in y minutes.
+class MessengerBurstDndConfig(BaseModel):
+    """Auto-engage messenger DND for z minutes if > x outbound messages occur in y minutes.
 
     Explicitly disabled unless all three knobs (`max_messages`, `window_minutes`, `dnd_minutes`)
     are set (no implicit magic defaults).
@@ -155,16 +167,20 @@ class MobileBurstDndConfig(BaseModel):
 
 
 class PresenceConfig(BaseModel):
-    """Presence resolution thresholds and desktop bridge settings."""
+    """Presence resolution thresholds, sticky channel TTL, and desktop bridge settings."""
 
     desktop_idle_afk_seconds: int = Field(default=DEFAULT_DESKTOP_IDLE_AFK_SECONDS, ge=10, le=86400)
     desktop_return_debounce_seconds: float = Field(
         default=DEFAULT_DESKTOP_RETURN_DEBOUNCE_SECONDS, ge=0.0, le=300.0
     )
     desktop_bridge_socket: Path = Field(default_factory=_default_desktop_bridge_socket)
-    mobile_silent_hours: SilentHoursConfig = Field(default_factory=SilentHoursConfig)
-    mobile_burst_dnd: MobileBurstDndConfig = Field(default_factory=MobileBurstDndConfig)
+    messenger_silent_hours: SilentHoursConfig = Field(default_factory=SilentHoursConfig)
+    messenger_burst_dnd: MessengerBurstDndConfig = Field(default_factory=MessengerBurstDndConfig)
+    messenger_sticky_ttl_seconds: int | None = Field(
+        default=DEFAULT_MESSENGER_STICKY_TTL_SECONDS, ge=60, le=86400
+    )
     high_risk_bypass_silent_hours: bool = True
+    status_pad_enabled: bool = True
 
     @field_validator("desktop_bridge_socket", mode="before")
     @classmethod
@@ -222,19 +238,32 @@ class StatelessControllerConfig(BaseModel):
 
 
 class RoutingConfig(BaseModel):
-    """Track 2 unified approval/ask/notification routing knobs."""
+    """Unified inform/ask/approval routing, flush, and lifecycle knobs."""
 
     controller_sla_seconds: float = Field(default=DEFAULT_CONTROLLER_SLA_SECONDS, ge=1.0, le=300.0)
     default_approval_ttl_seconds: int = Field(default=DEFAULT_APPROVAL_TTL_SECONDS, ge=5, le=86400)
-    deferred_digest_max_items: int = Field(default=DEFAULT_DEFERRED_DIGEST_MAX_ITEMS, ge=1, le=200)
-    parked_return_banner: bool = True
+    default_approval_max_parked_seconds: int = Field(
+        default=DEFAULT_APPROVAL_MAX_PARKED_SECONDS, ge=60, le=7 * 86400
+    )
+    default_high_risk_max_parked_seconds: int = Field(
+        default=DEFAULT_HIGH_RISK_MAX_PARKED_SECONDS, ge=60, le=86400
+    )
+    work_complete_enabled: bool = True
+    flush_individual_cap: int = Field(default=DEFAULT_FLUSH_INDIVIDUAL_CAP, ge=1, le=50)
     controller: StatelessControllerConfig | None = None
 
 
 class SignalSectionConfig(BaseModel):
     """Signal transport and UX knobs from gateway.yml."""
 
-    poll_cleanup: Literal["terminate", "remote_delete", "none"] = "remote_delete"
+    ask_cleanup: Literal["terminate", "remote_delete", "none"] = "remote_delete"
+    inform_read_action: Literal["edit", "react", "none"] = "edit"
+
+
+class ChatSectionConfig(BaseModel):
+    """Multi-surface principal-chat restart continuity knobs."""
+
+    restart_context_hours: int = Field(default=DEFAULT_CHAT_RESTART_CONTEXT_HOURS, ge=1, le=168)
 
 
 class SyncthingConfig(BaseModel):
@@ -361,6 +390,7 @@ class GatewayFileConfig(BaseModel):
     presence: PresenceConfig = Field(default_factory=PresenceConfig)
     routing: RoutingConfig = Field(default_factory=RoutingConfig)
     signal: SignalSectionConfig = Field(default_factory=SignalSectionConfig)
+    chat: ChatSectionConfig = Field(default_factory=ChatSectionConfig)
     syncthing: SyncthingConfig = Field(default_factory=SyncthingConfig)
     ui: UiConfig = Field(default_factory=UiConfig)
     system_ops: SystemOpsConfig = Field(default_factory=SystemOpsConfig)
@@ -381,8 +411,6 @@ class GatewayFileConfig(BaseModel):
                 f"Multiple enabled kind='chat' sessions configured ({enabled_chats}); "
                 "only one primary chat session is supported."
             )
-        # Safety invariant: no self-approver, target must exist (stateless controller or session),
-        # and session approvers must have approver=null
         stateless_ctrl = self.routing.controller
         stateless_name = (
             stateless_ctrl.name if (stateless_ctrl is not None and stateless_ctrl.enabled) else None
@@ -460,10 +488,12 @@ class GatewayConfig(BaseSettings):
         default_factory=lambda: os.environ.get("DAGU_AUTH_BASIC_PASSWORD", ""),
     )
 
-    # Media & attachment staging
+    # Media & cross-sandbox attachment store
     inbox_dir: Path = Field(default_factory=_default_inbox_dir)
+    attachments_dir: Path = Field(default_factory=_default_attachments_dir)
     max_attachment_bytes: int = 50 * 1024 * 1024  # 50 MiB
-    attachment_ttl_seconds: int = 900  # 15 min
+    attachment_ttl_seconds: int = DEFAULT_ATTACHMENT_UPLOAD_TTL_SECONDS  # 15 min (inbound/uploads)
+    attachment_retention_seconds: int = DEFAULT_ATTACHMENT_RETENTION_SECONDS  # 14 d (informs/chat)
     whisper_model: str = DEFAULT_STT_MODEL
     whisper_timeout_seconds: float = 60.0
 
@@ -474,16 +504,14 @@ class GatewayConfig(BaseSettings):
     attachment_grace_seconds: float = 5.0
     coalesce_window_seconds: float = 2.5
     coalesce_max_seconds: float = 8.0
-    approval_default_ttl_seconds: int = DEFAULT_APPROVAL_TTL_SECONDS
-    approval_reaper_interval_seconds: float = 10.0
+    lifecycle_reaper_interval_seconds: float = DEFAULT_LIFECYCLE_REAPER_INTERVAL_SECONDS
     bare_approval_max_age_seconds: int = DEFAULT_APPROVAL_TTL_SECONDS
-    seed_default_ttl_seconds: int = 86400  # 24 h
     gateway_event_ttl_seconds: int = DEFAULT_GATEWAY_EVENT_TTL_SECONDS  # 14 d
     sse_reconnect_min_seconds: float = 1.0
     sse_reconnect_max_seconds: float = 30.0
     allow_bare_single_approval: bool = True
 
-    # Phase 4/5: Chat recall & runtime defaults (named sessions live in config/gateway.yml)
+    # Chat recall & runtime defaults (named sessions live in config/gateway.yml)
     chat_turn_timeout_seconds: float = (
         DEFAULT_SESSION_TURN_TIMEOUT_SECONDS  # 5 min max wait per RPC turn
     )
@@ -505,23 +533,24 @@ class GatewayConfig(BaseSettings):
         ),
     )
 
-    # Phase 5: Structured sections loaded from config/gateway.yml
+    # Structured sections loaded from config/gateway.yml
     presence: PresenceConfig = Field(default_factory=PresenceConfig)
     routing: RoutingConfig = Field(default_factory=RoutingConfig)
     signal: SignalSectionConfig = Field(default_factory=SignalSectionConfig)
+    chat: ChatSectionConfig = Field(default_factory=ChatSectionConfig)
     syncthing: SyncthingConfig = Field(default_factory=SyncthingConfig)
     ui: UiConfig = Field(default_factory=UiConfig)
     system_ops: SystemOpsConfig = Field(default_factory=SystemOpsConfig)
 
     def apply_file_config(self, file_cfg: GatewayFileConfig) -> None:
-        """Hydrate presence, routing, signal, syncthing, UI, and system_ops sections from gateway.yml."""
+        """Hydrate structured sections from gateway.yml."""
         self.presence = file_cfg.presence
         self.routing = file_cfg.routing
         self.signal = file_cfg.signal
+        self.chat = file_cfg.chat
         self.syncthing = file_cfg.syncthing
         self.ui = file_cfg.ui
         self.system_ops = file_cfg.system_ops
-        self.approval_default_ttl_seconds = file_cfg.routing.default_approval_ttl_seconds
 
 
 def resolve_config_file(explicit: Path | None = None) -> Path:

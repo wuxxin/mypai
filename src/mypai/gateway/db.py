@@ -1,4 +1,4 @@
-"""PostgreSQL connection pool, migration runner, and LISTEN/NOTIFY hub."""
+"""PostgreSQL connection pool, migration runner, LISTEN/NOTIFY hub, durable state & message refs."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ from mypai.defaults import (
 log = logging.getLogger(__name__)
 
 MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
-APPROVAL_NOTIFY_CHANNEL = "principal_approval_resolved"
+REQUEST_NOTIFY_CHANNEL = "request_resolved"
 
 
 def format_vector(values: list[float] | None) -> str | None:
@@ -60,8 +60,12 @@ async def _init_connection(conn: asyncpg.Connection) -> None:
         pass
 
 
+def _waiter_key(kind: str, item_id: str) -> str:
+    return f"{kind}:{item_id}"
+
+
 class GatewayDatabase:
-    """Manages asyncpg pool, idempotent SQL migrations, and LISTEN/NOTIFY."""
+    """Manages asyncpg pool, idempotent SQL migrations, LISTEN/NOTIFY, state, and message refs."""
 
     def __init__(self, dsn: str, *, min_size: int = 2, max_size: int = 10) -> None:
         self._dsn = dsn
@@ -136,20 +140,23 @@ class GatewayDatabase:
     async def _start_listener(self) -> None:
         self._listen_conn = await asyncpg.connect(dsn=self._dsn)
         callback: Callable[[Any, int, str, str], None] = self._on_notify
-        await self._listen_conn.add_listener(APPROVAL_NOTIFY_CHANNEL, callback)
+        await self._listen_conn.add_listener(REQUEST_NOTIFY_CHANNEL, callback)
 
     def _on_notify(self, _conn: Any, _pid: int, _channel: str, payload: str) -> None:
-        approval_id = payload.strip()
-        for event in self._waiters.get(approval_id, ()):
+        key = payload.strip()
+        for event in self._waiters.get(key, ()):
             event.set()
 
-    def register_approval_waiter(self, approval_id: str) -> asyncio.Event:
+    def register_request_waiter(self, kind: str, item_id: str) -> asyncio.Event:
+        """Register an in-process asyncio.Event woken by ``request_resolved`` for ``kind:item_id``."""
         event = asyncio.Event()
-        self._waiters.setdefault(approval_id, []).append(event)
+        key = _waiter_key(kind, item_id)
+        self._waiters.setdefault(key, []).append(event)
         return event
 
-    def unregister_approval_waiter(self, approval_id: str, event: asyncio.Event) -> None:
-        events = self._waiters.get(approval_id)
+    def unregister_request_waiter(self, kind: str, item_id: str, event: asyncio.Event) -> None:
+        key = _waiter_key(kind, item_id)
+        events = self._waiters.get(key)
         if not events:
             return
         try:
@@ -157,17 +164,154 @@ class GatewayDatabase:
         except ValueError:
             pass
         if not events:
-            self._waiters.pop(approval_id, None)
+            self._waiters.pop(key, None)
 
-    async def notify_approval_resolved(self, approval_id: str) -> None:
+    async def notify_request_resolved(self, kind: str, item_id: str) -> None:
+        """Broadcast ``kind:item_id`` over Postgres ``request_resolved`` and wake local waiters."""
+        key = _waiter_key(kind, item_id)
         await self.pool.execute(
             "SELECT pg_notify($1, $2)",
-            APPROVAL_NOTIFY_CHANNEL,
-            approval_id,
+            REQUEST_NOTIFY_CHANNEL,
+            key,
         )
-        # Also wake local waiters immediately in case listener lags
-        for event in self._waiters.get(approval_id, ()):
+        for event in self._waiters.get(key, ()):
             event.set()
+
+    async def get_state(self, key: str, default: Any = None) -> Any:
+        """Read a JSONB value from ``principal_gateway_state``."""
+        row = await self.pool.fetchrow(
+            "SELECT value FROM principal_gateway_state WHERE key = $1",
+            key,
+        )
+        if row is None:
+            return default
+        return row["value"]
+
+    async def set_state(self, key: str, value: Any) -> None:
+        """Persist a JSON-serializable value in ``principal_gateway_state``."""
+        await self.pool.execute(
+            """
+            INSERT INTO principal_gateway_state (key, value, updated_at)
+            VALUES ($1, $2::jsonb, now())
+            ON CONFLICT (key) DO UPDATE
+                SET value = EXCLUDED.value,
+                    updated_at = now()
+            """,
+            key,
+            value,
+        )
+
+    async def delete_state(self, key: str) -> None:
+        await self.pool.execute(
+            "DELETE FROM principal_gateway_state WHERE key = $1",
+            key,
+        )
+
+    async def get_all_state(self) -> dict[str, Any]:
+        rows = await self.pool.fetch("SELECT key, value FROM principal_gateway_state")
+        return {str(row["key"]): row["value"] for row in rows}
+
+    async def save_message_ref(
+        self,
+        *,
+        channel: str,
+        external_id: str,
+        target_kind: str,
+        target_id: str,
+        is_primary: bool = True,
+    ) -> None:
+        """Record a channel external message ID (Signal sent_ts or GNOME notification_id) -> entity."""
+        await self.pool.execute(
+            """
+            INSERT INTO principal_message_refs
+                (channel, external_id, target_kind, target_id, is_primary)
+            VALUES ($1, $2, $3, $4, $5)
+            ON CONFLICT (channel, external_id) DO UPDATE
+                SET target_kind = EXCLUDED.target_kind,
+                    target_id = EXCLUDED.target_id,
+                    is_primary = EXCLUDED.is_primary
+            """,
+            channel,
+            str(external_id),
+            target_kind,
+            target_id,
+            is_primary,
+        )
+
+    async def lookup_message_ref(self, channel: str, external_id: str) -> dict[str, Any] | None:
+        row = await self.pool.fetchrow(
+            """
+            SELECT channel, external_id, target_kind, target_id, is_primary, created_at
+            FROM principal_message_refs
+            WHERE channel = $1 AND external_id = $2
+            """,
+            channel,
+            str(external_id),
+        )
+        return dict(row) if row is not None else None
+
+    async def list_message_refs(
+        self,
+        target_kind: str,
+        target_id: str,
+        *,
+        channel: str | None = None,
+    ) -> list[dict[str, Any]]:
+        if channel is not None:
+            rows = await self.pool.fetch(
+                """
+                SELECT channel, external_id, target_kind, target_id, is_primary, created_at
+                FROM principal_message_refs
+                WHERE target_kind = $1 AND target_id = $2 AND channel = $3
+                ORDER BY is_primary DESC, created_at DESC
+                """,
+                target_kind,
+                target_id,
+                channel,
+            )
+        else:
+            rows = await self.pool.fetch(
+                """
+                SELECT channel, external_id, target_kind, target_id, is_primary, created_at
+                FROM principal_message_refs
+                WHERE target_kind = $1 AND target_id = $2
+                ORDER BY is_primary DESC, created_at DESC
+                """,
+                target_kind,
+                target_id,
+            )
+        return [dict(r) for r in rows]
+
+    async def delete_message_refs(
+        self,
+        target_kind: str,
+        target_id: str,
+        *,
+        channel: str | None = None,
+    ) -> int:
+        if channel is not None:
+            res = await self.pool.execute(
+                """
+                DELETE FROM principal_message_refs
+                WHERE target_kind = $1 AND target_id = $2 AND channel = $3
+                """,
+                target_kind,
+                target_id,
+                channel,
+            )
+        else:
+            res = await self.pool.execute(
+                """
+                DELETE FROM principal_message_refs
+                WHERE target_kind = $1 AND target_id = $2
+                """,
+                target_kind,
+                target_id,
+            )
+        try:
+            return int(res.split()[-1])
+        except Exception:
+            return 0
 
     async def record_inbound_dedup(
         self,
@@ -239,53 +383,11 @@ class GatewayDatabase:
         except Exception:
             return False
 
-    async def insert_conversation_seed(
-        self,
-        *,
-        sent_ts: int,
-        channel: str,
-        source: str,
-        topic: str,
-        message: str,
-        context_ref: dict[str, Any],
-        ttl_seconds: float,
-    ) -> int | None:
-        val = await self.pool.fetchval(
-            """
-            INSERT INTO principal_conversation_seeds
-                (sent_ts, channel, source, topic, message, context_ref, expires_at)
-            VALUES ($1, $2, $3, $4, $5, $6, now() + make_interval(secs => $7))
-            ON CONFLICT (sent_ts) DO NOTHING
-            RETURNING id
-            """,
-            sent_ts,
-            channel,
-            source,
-            topic,
-            message,
-            context_ref,
-            ttl_seconds,
-        )
-        return int(val) if val is not None else None
-
-    async def list_open_conversation_seeds(self, *, limit: int = 50) -> list[dict[str, Any]]:
-        rows = await self.pool.fetch(
-            """
-            SELECT id, sent_ts, channel, source, topic, message, context_ref, created_at, expires_at
-            FROM principal_conversation_seeds
-            WHERE consumed_at IS NULL AND expires_at > now()
-            ORDER BY created_at DESC
-            LIMIT $1
-            """,
-            limit,
-        )
-        return [dict(r) for r in rows]
-
     async def insert_chat_turn(
         self,
         *,
         session_id: str,
-        channel: str,
+        source_channel: str,
         role: str,
         content: str,
         attachments: list[dict[str, Any]] | None = None,
@@ -294,12 +396,12 @@ class GatewayDatabase:
         row_id = await self.pool.fetchval(
             """
             INSERT INTO principal_chat_turns
-                (session_id, channel, role, content, attachments, embedding)
+                (session_id, source_channel, role, content, attachments, embedding)
             VALUES ($1, $2, $3, $4, $5::jsonb, $6)
             RETURNING id
             """,
             session_id,
-            channel,
+            source_channel,
             role,
             content,
             attachments or [],
@@ -314,13 +416,53 @@ class GatewayDatabase:
             embedding,
         )
 
+    async def list_chat_turns(
+        self,
+        *,
+        limit: int = 50,
+        before_id: int | None = None,
+        session_id: str | None = None,
+        query: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Cursor-paginated interleaved chat timeline across messenger/ui/terminal."""
+        clauses: list[str] = ["role <> 'system'"]
+        params: list[Any] = []
+        if before_id is not None:
+            params.append(before_id)
+            clauses.append(f"id < ${len(params)}")
+        if session_id:
+            params.append(session_id)
+            clauses.append(f"session_id = ${len(params)}")
+        clean_q = (query or "").strip()
+        if clean_q:
+            params.append(f"%{clean_q}%")
+            clauses.append(f"content ILIKE ${len(params)}")
+        params.append(max(1, min(limit, 200)))
+        limit_param = f"${len(params)}"
+        where = " AND ".join(clauses)
+        rows = await self.pool.fetch(
+            f"""
+            SELECT id, session_id, source_channel, role, content, attachments, created_at
+            FROM (
+                SELECT id, session_id, source_channel, role, content, attachments, created_at
+                FROM principal_chat_turns
+                WHERE {where}
+                ORDER BY id DESC
+                LIMIT {limit_param}
+            ) sub
+            ORDER BY id ASC
+            """,
+            *params,
+        )
+        return [dict(r) for r in rows]
+
     async def insert_gateway_event(
         self,
         *,
         event_kind: str,
         summary: str,
         source: str = "gateway",
-        channel: str = "signal",
+        channel: str = "messenger",
         payload: dict[str, Any] | None = None,
         caller_type: str | None = None,
         llm: str | None = None,
@@ -383,6 +525,24 @@ class GatewayDatabase:
         )
         return [dict(r) for r in rows]
 
+    async def fetch_gateway_events_window(
+        self, *, hours: int, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        rows = await self.pool.fetch(
+            """
+            SELECT id, event_kind, source, channel, summary, payload, caller_type, llm,
+                   session_id, session_title, created_at, expires_at
+            FROM principal_gateway_events
+            WHERE created_at >= now() - make_interval(hours => $1)
+              AND expires_at > now()
+            ORDER BY id ASC
+            LIMIT $2
+            """,
+            max(1, int(hours)),
+            limit,
+        )
+        return [dict(r) for r in rows]
+
     async def fetch_recent_gateway_events(self, *, limit: int = 30) -> list[dict[str, Any]]:
         rows = await self.pool.fetch(
             """
@@ -412,9 +572,9 @@ class GatewayDatabase:
     ) -> list[dict[str, Any]]:
         rows = await self.pool.fetch(
             """
-            SELECT id, session_id, channel, role, content, attachments, created_at
+            SELECT id, session_id, source_channel, role, content, attachments, created_at
             FROM (
-                SELECT id, session_id, channel, role, content, attachments, created_at
+                SELECT id, session_id, source_channel, role, content, attachments, created_at
                 FROM principal_chat_turns
                 WHERE role <> 'system'
                 ORDER BY id DESC
@@ -587,7 +747,7 @@ class GatewayDatabase:
                     FROM vec
                     FULL OUTER JOIN fts ON vec.id = fts.id
                 )
-                SELECT t.id, t.session_id, t.channel, t.role, t.content, t.created_at, fused.rrf_score
+                SELECT t.id, t.session_id, t.source_channel, t.role, t.content, t.created_at, fused.rrf_score
                 FROM fused
                 JOIN principal_chat_turns t ON t.id = fused.id
                 ORDER BY fused.rrf_score DESC, t.created_at DESC
@@ -604,7 +764,7 @@ class GatewayDatabase:
         if query_embedding is not None:
             rows = await self.pool.fetch(
                 """
-                SELECT id, session_id, channel, role, content, created_at,
+                SELECT id, session_id, source_channel, role, content, created_at,
                        1.0 - (embedding <=> $1) AS rrf_score
                 FROM principal_chat_turns
                 WHERE embedding IS NOT NULL AND role <> 'system' AND session_id <> $3
@@ -620,7 +780,7 @@ class GatewayDatabase:
         if use_pgroonga and query_text:
             rows = await self.pool.fetch(
                 """
-                SELECT id, session_id, channel, role, content, created_at,
+                SELECT id, session_id, source_channel, role, content, created_at,
                        pgroonga_score(tableoid, ctid) AS rrf_score
                 FROM principal_chat_turns
                 WHERE content &@~ pgroonga_query_escape($1) AND role <> 'system' AND session_id <> $3
@@ -692,7 +852,7 @@ class GatewayDatabase:
     async def fetch_session_turns(self, session_id: str) -> list[dict[str, Any]]:
         rows = await self.pool.fetch(
             """
-            SELECT id, session_id, channel, role, content, attachments, created_at
+            SELECT id, session_id, source_channel, role, content, attachments, created_at
             FROM principal_chat_turns
             WHERE session_id = $1
             ORDER BY id ASC

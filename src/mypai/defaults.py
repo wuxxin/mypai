@@ -47,23 +47,30 @@ DEFAULT_IMAGE_MODEL = "z-image-turbo"
 # Operational timeouts, TTLs, and retry backoffs
 DEFAULT_HTTP_TIMEOUT_SECONDS = 30.0
 DEFAULT_APPROVAL_TTL_SECONDS = 300
+DEFAULT_APPROVAL_MAX_PARKED_SECONDS = 86400
+DEFAULT_HIGH_RISK_MAX_PARKED_SECONDS = 3600
+DEFAULT_LIFECYCLE_REAPER_INTERVAL_SECONDS = 10.0
 DEFAULT_PARKED_FLOOR_SECONDS = 30.0
 DEFAULT_CONTROLLER_SLA_SECONDS = 30.0
 DEFAULT_DESKTOP_IDLE_AFK_SECONDS = 300
 DEFAULT_DESKTOP_RETURN_DEBOUNCE_SECONDS = 5.0
-DEFAULT_DESKTOP_POLL_SECONDS = 5.0
+DEFAULT_MESSENGER_STICKY_TTL_SECONDS = 1800
+DEFAULT_STATUS_PAD_DEBOUNCE_SECONDS = 1.5
+DEFAULT_FLUSH_INDIVIDUAL_CAP = 5
 DEFAULT_SESSION_UNLOAD_IDLE_SECONDS = 3600.0
 DEFAULT_SESSION_TURN_TIMEOUT_SECONDS = 300.0
 DEFAULT_RPC_REQUEST_TIMEOUT_SECONDS = 120.0
 DEFAULT_RETRY_BACKOFFS: tuple[float, ...] = (1.0, 3.0, 9.0)
 
-# Gateway retention, chunking, and recall limits
+# Gateway retention, chunking, attachments, and recall limits
 DEFAULT_OUTBOUND_CHUNK_CHARS = 3500
 DEFAULT_GATEWAY_EVENT_TTL_SECONDS = 14 * 86400
+DEFAULT_ATTACHMENT_RETENTION_SECONDS = 14 * 86400
+DEFAULT_ATTACHMENT_UPLOAD_TTL_SECONDS = 900
+DEFAULT_CHAT_RESTART_CONTEXT_HOURS = 24
 DEFAULT_CHAT_RECALL_SUMMARY_LIMIT = 4
 DEFAULT_CHAT_RECALL_TURN_LIMIT = 4
 DEFAULT_CHAT_RECENT_TURN_LIMIT = 10
-DEFAULT_DEFERRED_DIGEST_MAX_ITEMS = 25
 
 # Syncthing drop-folder watcher defaults
 DEFAULT_SYNCTHING_DEBOUNCE_SECONDS = 4.0
@@ -84,8 +91,16 @@ def default_xdg_data_home() -> Path:
     return Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
 
 
+def default_xdg_state_home() -> Path:
+    return Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local" / "state"))
+
+
 def default_gateway_config_path() -> Path:
     return default_xdg_config_home() / "mypai" / "gateway.yml"
+
+
+def default_attachments_dir() -> Path:
+    return default_xdg_state_home() / "mypai" / "attachments"
 
 
 def default_mypai_src_dir() -> Path:

@@ -8,25 +8,29 @@ presence:
   desktop_idle_afk_seconds: 300
   desktop_return_debounce_seconds: 5.0
   desktop_bridge_socket: $XDG_RUNTIME_DIR/mypai/desktop-bridge/desktop-bridge.sock
-  mobile_silent_hours:
+  messenger_silent_hours:
     enabled: false
     timezone: Europe/Berlin
     start: "23:00"
     end: "07:30"
-  # Optional outbound Signal flood guard: engage Signal DND for dnd_minutes (z)
-  # if > max_messages (x) outbound Signal messages are sent within window_minutes (y).
+  # Optional outbound messenger flood guard: engage messenger DND for dnd_minutes (z)
+  # if > max_messages (x) outbound messages are sent within window_minutes (y).
   # Inactive unless all three values are set.
-  mobile_burst_dnd:
+  messenger_burst_dnd:
     max_messages: null
     window_minutes: null
     dnd_minutes: null
+  messenger_sticky_ttl_seconds: 1800
   high_risk_bypass_silent_hours: true
+  status_pad_enabled: true
 
 routing:
   controller_sla_seconds: 30.0
   default_approval_ttl_seconds: 300
-  deferred_digest_max_items: 25
-  parked_return_banner: true
+  default_approval_max_parked_seconds: 86400
+  default_high_risk_max_parked_seconds: 3600
+  work_complete_enabled: true
+  flush_individual_cap: 5
   controller:
     name: peer-controller
     enabled: true
@@ -74,7 +78,11 @@ routing:
     timeout_seconds: 30.0
 
 signal:
-  poll_cleanup: remote_delete
+  ask_cleanup: remote_delete
+  inform_read_action: edit
+
+chat:
+  restart_context_hours: 24
 
 syncthing:
   enabled: true

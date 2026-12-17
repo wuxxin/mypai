@@ -2,20 +2,45 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import urlparse
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from starlette.requests import Request
-
-from mypai.gateway.config import GatewayConfig
 
 CallerType = Literal["workflow", "interactive-terminal", "headless-harness", "interactive-gui"]
 LlmOrigin = Literal["cloud", "local"]
+TargetChannel = Literal["auto", "messenger", "desktop"]
+SourceChannel = Literal["messenger", "ui", "terminal", "api", "syncthing"]
+ChatSourceChannel = Literal["messenger", "ui", "terminal"]
+ReadChannel = Literal["desktop", "messenger", "ui", "terminal"]
+InformTier = Literal["work_complete", "alert", "info"]
+InformInteractionMode = Literal["none", "confirm", "reactions"]
+InformDeliveryStatus = Literal[
+    "delivered", "queued_desktop", "queued_messenger", "suppressed", "failed"
+]
+OnUnreadTimeout = Literal["callback", "escalate_messenger", "noop"]
+OnTimeoutPolicy = Literal["park", "expire"]
+RoutingReason = Literal[
+    "desktop_present",
+    "sticky_messenger",
+    "channel_requested",
+    "dnd_deferred",
+    "silent_hours_deferred",
+    "alert_bypass",
+    "work_complete_suppressed",
+    "controller_delegated",
+]
 
 _RESERVED_METADATA_KEYS: frozenset[str] = frozenset(
-    {"system_op", "delegation_verdict", "was_parked", "desktop_answers", "approver"}
+    {
+        "system_op",
+        "delegation_verdict",
+        "was_parked",
+        "form_answers",
+        "desktop_answers",
+        "approver",
+    }
 )
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 _VALID_CALLER_TYPES = frozenset(
@@ -45,52 +70,140 @@ def validate_callback_url(url: str | None) -> str | None:
     raise ValueError("callback_url must use dagu:// or loopback http:// (127.0.0.1/localhost/::1)")
 
 
-def validate_notification_attachment(raw_path: str, *, config: GatewayConfig) -> str:
-    try:
-        resolved = Path(raw_path).expanduser().resolve(strict=True)
-    except OSError as exc:
-        raise ValueError(f"Attachment not found or unreadable: {raw_path}") from exc
-    if not resolved.is_file():
-        raise ValueError(f"Attachment is not a regular file: {raw_path}")
-    allowed_roots = (
-        (Path.home() / "agent-shared").resolve(),
-        config.inbox_dir.expanduser().resolve(),
-        config.syncthing.inbox_dir.expanduser().resolve(),
-    )
-    if not any(resolved == root or root in resolved.parents for root in allowed_roots):
-        raise ValueError(
-            "Attachment path must reside under ~/agent-shared, gateway inbox_dir, or syncthing inbox_dir"
-        )
-    size = resolved.stat().st_size
-    if size > config.max_attachment_bytes:
-        raise ValueError(
-            f"Attachment exceeds max_attachment_bytes ({size} > {config.max_attachment_bytes})"
-        )
-    return str(resolved)
+class InformAckAction(BaseModel):
+    type: Literal["ack"] = "ack"
 
 
-class NotificationRequest(BaseModel):
-    text: str = ""
-    mode: Literal["text", "markdown", "structured"] = "text"
+class InformSessionAction(BaseModel):
+    type: Literal["session"] = "session"
+    session: str = Field(default="principal-chat", min_length=1)
+    prompt: str = Field(min_length=1)
+    session_id: str | None = None
+    quote_original: bool = True
+
+
+class InformWorkflowAction(BaseModel):
+    type: Literal["workflow"] = "workflow"
+    workflow: str = Field(min_length=1)
+    params: dict[str, Any] = Field(default_factory=dict)
+
+
+class InformCallbackAction(BaseModel):
+    type: Literal["callback"] = "callback"
+    callback_url: str = Field(min_length=1)
+    payload: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("callback_url")
+    @classmethod
+    def _check_callback_url(cls, v: str) -> str:
+        validated = validate_callback_url(v)
+        if not validated:
+            raise ValueError("callback_url is required")
+        return validated
+
+
+InformAction = Annotated[
+    InformAckAction | InformSessionAction | InformWorkflowAction | InformCallbackAction,
+    Field(discriminator="type"),
+]
+
+
+class ConversationSeed(BaseModel):
+    topic: str = Field(min_length=1)
+    context_ref: dict[str, Any] = Field(default_factory=dict)
+    system_hint: str | None = None
+
+
+class LinkPreviewSpec(BaseModel):
+    url: str = Field(min_length=1)
+    title: str = Field(min_length=1)
+    description: str | None = None
+    thumbnail_path: str | None = None
+    thumbnail_attachment_id: str | None = None
+
+
+class InformCreateRequest(BaseModel):
+    body: str = ""
     title: str | None = None
-    description: str = ""
-    icon: str = ""
-    fields: dict[str, str] = Field(default_factory=dict)
-    footer: str = ""
-    spoiler: str = ""
-    markdown: bool = False
+    fields: list[tuple[str, str]] = Field(default_factory=list)
+    tier: InformTier = "info"
+    interaction_mode: InformInteractionMode = "none"
+    reaction_actions: dict[str, InformAction] = Field(default_factory=dict)
+    follow_up: InformAction | None = None
+    conversation_seed: ConversationSeed | None = None
     attachments: list[str] = Field(default_factory=list)
-    voice_text: str = ""
+    ui_surface: dict[str, Any] | None = None
+    link_preview: LinkPreviewSpec | None = None
+    render_preview_card: bool = False
+    voice_note: bool = False
+    view_once: bool = False
+    no_urgent: bool = False
+    voice_text: str | None = None
     voice: str | None = None
     voice_model: str | None = None
-    idempotency_key: str | None = None
+    target_channel: TargetChannel = "auto"
+    unread_timeout_seconds: int | None = Field(default=None, ge=5, le=7 * 86400)
+    on_unread_timeout: OnUnreadTimeout = "noop"
+    unread_timeout_action: InformAction | None = None
     source: str = "api"
-    priority: Literal["normal", "high"] = "normal"
-    ui_surface: dict[str, Any] | None = None
     caller_type: CallerType | None = None
     llm: LlmOrigin | None = None
     session_id: str | None = None
     session_title: str | None = None
+    session_name: str | None = None
+    idempotency_key: str | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("fields", mode="before")
+    @classmethod
+    def _normalize_fields(cls, v: Any) -> list[tuple[str, str]]:
+        if v is None:
+            return []
+        if isinstance(v, dict):
+            return [(str(k), str(val)) for k, val in v.items()]
+        if isinstance(v, list):
+            out: list[tuple[str, str]] = []
+            for item in v:
+                if isinstance(item, (list, tuple)) and len(item) == 2:
+                    out.append((str(item[0]), str(item[1])))
+                else:
+                    raise ValueError("Each field entry must be a [key, value] pair")
+            return out
+        raise ValueError("fields must be a list of [key, value] pairs")
+
+    @model_validator(mode="after")
+    def _validate_invariants(self) -> InformCreateRequest:
+        has_content = bool(
+            self.body.strip()
+            or (self.voice_text and self.voice_text.strip())
+            or self.attachments
+            or self.ui_surface
+        )
+        if not has_content:
+            raise ValueError("Inform must provide body, voice_text, attachments, or ui_surface")
+        if self.interaction_mode == "reactions" and not self.reaction_actions:
+            raise ValueError("interaction_mode='reactions' requires non-empty reaction_actions")
+        if self.on_unread_timeout == "callback":
+            if self.unread_timeout_seconds is None:
+                raise ValueError("on_unread_timeout='callback' requires unread_timeout_seconds")
+            if self.unread_timeout_action is None:
+                raise ValueError("on_unread_timeout='callback' requires unread_timeout_action")
+        elif self.on_unread_timeout == "escalate_messenger":
+            if self.unread_timeout_seconds is None:
+                raise ValueError(
+                    "on_unread_timeout='escalate_messenger' requires unread_timeout_seconds"
+                )
+        return self
+
+
+class InformReadRequest(BaseModel):
+    read_channel: ReadChannel = "ui"
+    actor: str | None = None
+
+
+class InformReactRequest(BaseModel):
+    emoji: str = Field(min_length=1)
+    channel: ReadChannel = "ui"
 
 
 class AskCreateRequest(BaseModel):
@@ -102,6 +215,9 @@ class AskCreateRequest(BaseModel):
     default_option: str | None = None
     mode: Literal["wait", "async"] = "wait"
     ttl_seconds: int | None = Field(default=None, ge=5, le=86400)
+    target_channel: TargetChannel = "auto"
+    on_timeout: OnTimeoutPolicy = "park"
+    max_parked_seconds: int | None = Field(default=None, ge=60, le=30 * 86400)
     idempotency_key: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
     ui_surface: dict[str, Any] | None = None
@@ -109,6 +225,7 @@ class AskCreateRequest(BaseModel):
     llm: LlmOrigin | None = None
     session_id: str | None = None
     session_title: str | None = None
+    session_name: str | None = None
 
 
 class ApprovalCreateRequest(BaseModel):
@@ -118,14 +235,19 @@ class ApprovalCreateRequest(BaseModel):
     risk: Literal["normal", "high"] = "normal"
     mode: Literal["wait", "async"] = "wait"
     ttl_seconds: int | None = Field(default=None, ge=5, le=86400)
+    target_channel: TargetChannel = "auto"
+    on_timeout: OnTimeoutPolicy | None = None
+    max_parked_seconds: int | None = Field(default=None, ge=60, le=7 * 86400)
     callback_url: str | None = None
     action_hash: str | None = None
     idempotency_key: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
+    ui_surface: dict[str, Any] | None = None
     caller_type: CallerType | None = None
     llm: LlmOrigin | None = None
     session_id: str | None = None
     session_title: str | None = None
+    session_name: str | None = None
 
     @field_validator("callback_url")
     @classmethod
@@ -137,20 +259,6 @@ class ApprovalResolveRequest(BaseModel):
     decision: Literal["approved", "denied", "cancelled"]
     resolved_by: str = "api"
     note: str | None = None
-
-
-class ConversationStartRequest(BaseModel):
-    source: str = "lifeos"
-    topic: str = Field(min_length=1)
-    message: str = Field(min_length=1)
-    markdown: bool = True
-    context_ref: dict[str, Any] = Field(default_factory=dict)
-    ttl_seconds: int | None = Field(default=None, ge=60, le=604800)
-    idempotency_key: str | None = None
-    caller_type: CallerType | None = None
-    llm: LlmOrigin | None = None
-    session_id: str | None = None
-    session_title: str | None = None
 
 
 class ReactionRequest(BaseModel):
@@ -166,6 +274,7 @@ class SystemRestartRequest(BaseModel):
     llm: LlmOrigin | None = None
     session_id: str | None = None
     session_title: str | None = None
+    session_name: str | None = None
 
 
 class SystemUpgradeRequest(BaseModel):
@@ -175,13 +284,14 @@ class SystemUpgradeRequest(BaseModel):
     llm: LlmOrigin | None = None
     session_id: str | None = None
     session_title: str | None = None
+    session_name: str | None = None
 
 
 class SessionSendRequest(BaseModel):
     message: str = Field(min_length=1)
     mode: Literal["prompt", "steer", "follow_up"] = "prompt"
     wait_reply: bool = True
-    timeout_s: int = Field(default=120, ge=5, le=1800)
+    timeout_seconds: int = Field(default=120, ge=5, le=1800)
 
 
 class DesktopPresenceUpdateRequest(BaseModel):
@@ -200,14 +310,29 @@ class ManualDndRequest(BaseModel):
 class AskAnswerRequest(BaseModel):
     selected_options: list[str] = Field(default_factory=list)
     answer: str | None = None
-    answers: dict[str, Any] = Field(default_factory=dict)
+    form_answers: dict[str, Any] = Field(default_factory=dict)
     resolved_by: str = "desktop"
 
 
 class DesktopDismissedRequest(BaseModel):
     request_id: str = Field(min_length=1)
-    kind: Literal["approval", "ask"] = "approval"
+    kind: Literal["approval", "ask", "inform", "status_pad"] = "approval"
     notification_id: int | None = None
+    reason: int | None = None
+
+
+class ChatTurnCreateRequest(BaseModel):
+    text: str = ""
+    attachment_ids: list[str] = Field(default_factory=list)
+    source_channel: ChatSourceChannel = "ui"
+    inform_id: str | None = None
+    mode: Literal["prompt", "steer", "follow_up"] = "prompt"
+
+    @model_validator(mode="after")
+    def _require_input(self) -> ChatTurnCreateRequest:
+        if not self.text.strip() and not self.attachment_ids and not self.inform_id:
+            raise ValueError("Chat turn requires text, attachment_ids, or inform_id")
+        return self
 
 
 def resolve_caller_meta(
@@ -240,23 +365,19 @@ def resolve_session_meta(
     *,
     session_id: str | None = None,
     session_title: str | None = None,
-    metadata: dict[str, Any] | None = None,
-) -> tuple[str | None, str | None]:
+    session_name: str | None = None,
+) -> tuple[str | None, str | None, str | None]:
+    """Resolve top-level session attribution (body fields first, headers as fallback only)."""
     raw_sid = session_id or request.headers.get("x-mypai-session-id")
-    if not raw_sid and isinstance(metadata, dict):
-        meta_sid = metadata.get("session_id")
-        if isinstance(meta_sid, str):
-            raw_sid = meta_sid
     eff_sid = raw_sid.strip()[:128] if isinstance(raw_sid, str) and raw_sid.strip() else None
 
     raw_title = session_title or request.headers.get("x-mypai-session-title")
-    if not raw_title and isinstance(metadata, dict):
-        meta_title = metadata.get("session_title")
-        if isinstance(meta_title, str):
-            raw_title = meta_title
     eff_title = (
         " ".join(raw_title.split())[:200]
         if isinstance(raw_title, str) and raw_title.strip()
         else None
     )
-    return eff_sid, eff_title
+
+    raw_name = session_name or request.headers.get("x-mypai-session-name")
+    eff_name = raw_name.strip()[:128] if isinstance(raw_name, str) and raw_name.strip() else None
+    return eff_sid, eff_title, eff_name
