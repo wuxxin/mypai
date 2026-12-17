@@ -23,6 +23,42 @@ log = logging.getLogger(__name__)
 MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
 REQUEST_NOTIFY_CHANNEL = "request_resolved"
 
+_BOARD_CARD_COLS = (
+    "id, idempotency_key, title, description, source, lane, runner, status, "
+    "park_reason, resume_status, priority, risk_level, repo_path, plan_id, "
+    "plan_approved, worktree_path, branch_name, base_commit_sha, build_commit_sha, "
+    "latest_evidence_id, approval_id, active_dagu_run_id, active_dagu_dag, "
+    "attempt_count, last_error, metadata, created_at, updated_at"
+)
+
+_BOARD_CARD_UPDATABLE_COLS: frozenset[str] = frozenset(
+    {
+        "title",
+        "description",
+        "lane",
+        "runner",
+        "status",
+        "park_reason",
+        "resume_status",
+        "priority",
+        "risk_level",
+        "repo_path",
+        "plan_id",
+        "plan_approved",
+        "worktree_path",
+        "branch_name",
+        "base_commit_sha",
+        "build_commit_sha",
+        "latest_evidence_id",
+        "approval_id",
+        "active_dagu_run_id",
+        "active_dagu_dag",
+        "attempt_count",
+        "last_error",
+        "metadata",
+    }
+)
+
 
 def format_vector(values: list[float] | None) -> str | None:
     """Serialize a float list into pgvector text syntax."""
@@ -1071,3 +1107,334 @@ class GatewayDatabase:
             return int(res.split()[-1])
         except Exception:
             return 0
+
+    async def create_board_card(
+        self,
+        *,
+        card_id: str,
+        title: str,
+        description: str,
+        source: str,
+        lane: str,
+        runner: str,
+        status: str = "ideas",
+        priority: int = 100,
+        risk_level: str = "low",
+        repo_path: str | None = None,
+        idempotency_key: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Insert a Work Board card (returning existing card if idempotency_key matches)."""
+        if idempotency_key:
+            existing = await self.get_board_card_by_idempotency_key(idempotency_key)
+            if existing is not None:
+                return existing
+        row = await self.pool.fetchrow(
+            f"""
+            INSERT INTO board_cards (
+                id, idempotency_key, title, description, source, lane, runner,
+                status, priority, risk_level, repo_path, metadata
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb)
+            RETURNING {_BOARD_CARD_COLS}
+            """,
+            card_id,
+            idempotency_key,
+            title,
+            description,
+            source,
+            lane,
+            runner,
+            status,
+            int(priority),
+            risk_level,
+            repo_path,
+            metadata or {},
+        )
+        assert row is not None
+        return dict(row)
+
+    async def get_board_card(self, card_id: str) -> dict[str, Any] | None:
+        row = await self.pool.fetchrow(
+            f"SELECT {_BOARD_CARD_COLS} FROM board_cards WHERE id = $1",
+            card_id,
+        )
+        return dict(row) if row is not None else None
+
+    async def get_board_card_by_idempotency_key(
+        self, idempotency_key: str
+    ) -> dict[str, Any] | None:
+        row = await self.pool.fetchrow(
+            f"SELECT {_BOARD_CARD_COLS} FROM board_cards WHERE idempotency_key = $1",
+            idempotency_key,
+        )
+        return dict(row) if row is not None else None
+
+    async def list_board_card_ids(self) -> list[str]:
+        rows = await self.pool.fetch("SELECT id FROM board_cards ORDER BY created_at DESC")
+        return [str(r["id"]) for r in rows]
+
+    async def list_board_cards(
+        self,
+        *,
+        status: str | None = None,
+        lane: str | None = None,
+        since: Any | None = None,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status:
+            params.append(status)
+            clauses.append(f"status = ${len(params)}")
+        if lane:
+            params.append(lane)
+            clauses.append(f"lane = ${len(params)}")
+        if since is not None:
+            params.append(since)
+            clauses.append(f"updated_at >= ${len(params)}::timestamptz")
+        params.append(max(1, min(int(limit), 500)))
+        limit_param = f"${len(params)}"
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        rows = await self.pool.fetch(
+            f"""
+            SELECT {_BOARD_CARD_COLS}
+            FROM board_cards
+            {where}
+            ORDER BY priority DESC, created_at ASC
+            LIMIT {limit_param}
+            """,
+            *params,
+        )
+        return [dict(r) for r in rows]
+
+    async def update_board_card(
+        self,
+        card_id: str,
+        fields: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """Update whitelisted columns on a board_cards row and bump updated_at."""
+        if not fields:
+            return await self.get_board_card(card_id)
+        sets: list[str] = []
+        params: list[Any] = [card_id]
+        for key, value in fields.items():
+            if key not in _BOARD_CARD_UPDATABLE_COLS:
+                raise ValueError(f"Column {key!r} is not updatable on board_cards")
+            params.append(value)
+            cast = "::jsonb" if key == "metadata" else ""
+            sets.append(f"{key} = ${len(params)}{cast}")
+        sets.append("updated_at = now()")
+        row = await self.pool.fetchrow(
+            f"""
+            UPDATE board_cards
+            SET {", ".join(sets)}
+            WHERE id = $1
+            RETURNING {_BOARD_CARD_COLS}
+            """,
+            *params,
+        )
+        return dict(row) if row is not None else None
+
+    async def delete_board_card(self, card_id: str) -> bool:
+        res = await self.pool.execute("DELETE FROM board_cards WHERE id = $1", card_id)
+        try:
+            return int(res.split()[-1]) > 0
+        except Exception:
+            return False
+
+    async def reorder_board_cards(self, ordered_ids: list[str]) -> list[dict[str, Any]]:
+        """Assign descending priorities to backlog cards in one transaction."""
+        updated: list[dict[str, Any]] = []
+        base_priority = max(1000, len(ordered_ids) * 10 + 100)
+        async with self.pool.acquire() as conn:
+            async with conn.transaction():
+                for idx, card_id in enumerate(ordered_ids):
+                    prio = base_priority - idx * 10
+                    row = await conn.fetchrow(
+                        f"""
+                        UPDATE board_cards
+                        SET priority = $2, updated_at = now()
+                        WHERE id = $1
+                        RETURNING {_BOARD_CARD_COLS}
+                        """,
+                        card_id,
+                        prio,
+                    )
+                    if row is not None:
+                        updated.append(dict(row))
+        return updated
+
+    async def claim_next_dispatchable_card(
+        self,
+        *,
+        from_status: str,
+        to_status: str,
+        lane: str | None,
+        dagu_dag: str,
+        dagu_run_id: str,
+        require_plan_approved: bool = False,
+    ) -> dict[str, Any] | None:
+        """Atomically claim the highest-priority idle card via FOR UPDATE SKIP LOCKED."""
+        clauses = ["status = $1", "active_dagu_run_id IS NULL"]
+        params: list[Any] = [from_status]
+        if lane is not None:
+            params.append(lane)
+            clauses.append(f"lane = ${len(params)}")
+        if require_plan_approved:
+            clauses.append("plan_approved = TRUE")
+        where = " AND ".join(clauses)
+        async with self.pool.acquire() as conn:
+            async with conn.transaction():
+                candidate = await conn.fetchrow(
+                    f"""
+                    SELECT id
+                    FROM board_cards
+                    WHERE {where}
+                    ORDER BY priority DESC, created_at ASC
+                    FOR UPDATE SKIP LOCKED
+                    LIMIT 1
+                    """,
+                    *params,
+                )
+                if candidate is None:
+                    return None
+                row = await conn.fetchrow(
+                    f"""
+                    UPDATE board_cards
+                    SET status = $2,
+                        active_dagu_dag = $3,
+                        active_dagu_run_id = $4,
+                        last_error = NULL,
+                        updated_at = now()
+                    WHERE id = $1
+                    RETURNING {_BOARD_CARD_COLS}
+                    """,
+                    candidate["id"],
+                    to_status,
+                    dagu_dag,
+                    dagu_run_id,
+                )
+                return dict(row) if row is not None else None
+
+    async def list_active_board_cards(self) -> list[dict[str, Any]]:
+        rows = await self.pool.fetch(
+            f"""
+            SELECT {_BOARD_CARD_COLS}
+            FROM board_cards
+            WHERE active_dagu_run_id IS NOT NULL
+            ORDER BY updated_at ASC
+            """
+        )
+        return [dict(r) for r in rows]
+
+    async def count_board_cards_by_status_lane(self) -> list[dict[str, Any]]:
+        rows = await self.pool.fetch(
+            """
+            SELECT status, lane, plan_approved, COUNT(*)::int AS cnt
+            FROM board_cards
+            GROUP BY status, lane, plan_approved
+            """
+        )
+        return [dict(r) for r in rows]
+
+    async def create_board_evidence_pack(
+        self,
+        *,
+        pack_id: str,
+        card_id: str,
+        attempt_no: int,
+        dagu_run_id: str,
+        plan_id: str,
+        build_commit_sha: str | None,
+        goal_status: str,
+        test_status: str,
+        artifact_dir: str,
+        summary_json: dict[str, Any],
+        ui_surface: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        row = await self.pool.fetchrow(
+            """
+            INSERT INTO board_evidence_packs (
+                id, card_id, attempt_no, dagu_run_id, plan_id, build_commit_sha,
+                goal_status, test_status, artifact_dir, summary_json, ui_surface
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11::jsonb)
+            RETURNING id, card_id, attempt_no, dagu_run_id, plan_id, build_commit_sha,
+                      goal_status, test_status, artifact_dir, summary_json, ui_surface, created_at
+            """,
+            pack_id,
+            card_id,
+            int(attempt_no),
+            dagu_run_id,
+            plan_id,
+            build_commit_sha,
+            goal_status,
+            test_status,
+            artifact_dir,
+            summary_json,
+            ui_surface,
+        )
+        assert row is not None
+        return dict(row)
+
+    async def get_board_evidence_pack(self, pack_id: str) -> dict[str, Any] | None:
+        row = await self.pool.fetchrow(
+            """
+            SELECT id, card_id, attempt_no, dagu_run_id, plan_id, build_commit_sha,
+                   goal_status, test_status, artifact_dir, summary_json, ui_surface, created_at
+            FROM board_evidence_packs
+            WHERE id = $1
+            """,
+            pack_id,
+        )
+        return dict(row) if row is not None else None
+
+    async def list_board_evidence_packs(self, card_id: str) -> list[dict[str, Any]]:
+        rows = await self.pool.fetch(
+            """
+            SELECT id, card_id, attempt_no, dagu_run_id, plan_id, build_commit_sha,
+                   goal_status, test_status, artifact_dir, summary_json, ui_surface, created_at
+            FROM board_evidence_packs
+            WHERE card_id = $1
+            ORDER BY attempt_no DESC, created_at DESC
+            """,
+            card_id,
+        )
+        return [dict(r) for r in rows]
+
+    async def insert_board_event(
+        self,
+        *,
+        card_id: str,
+        actor: str,
+        event_type: str,
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        row = await self.pool.fetchrow(
+            """
+            INSERT INTO board_events (card_id, actor, event_type, payload)
+            VALUES ($1, $2, $3, $4::jsonb)
+            RETURNING id, card_id, actor, event_type, payload, created_at
+            """,
+            card_id,
+            actor,
+            event_type,
+            payload or {},
+        )
+        assert row is not None
+        return dict(row)
+
+    async def list_board_events(self, card_id: str, *, limit: int = 100) -> list[dict[str, Any]]:
+        rows = await self.pool.fetch(
+            """
+            SELECT id, card_id, actor, event_type, payload, created_at
+            FROM board_events
+            WHERE card_id = $1
+            ORDER BY id DESC
+            LIMIT $2
+            """,
+            card_id,
+            max(1, min(int(limit), 500)),
+        )
+        return [dict(r) for r in rows]

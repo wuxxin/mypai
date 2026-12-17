@@ -100,6 +100,20 @@ system_ops:
   # (always HIGH-RISK cc_both Desktop + Signal gated; never auto-executed).
   allow_agent_requests: true
 
+board:
+  enabled: true
+  local_work_root: $LIFEOS_CWD/WORK
+  cloud_work_root: ~/.local/state/mypai/work
+  dispatcher_poll_seconds: 10.0
+  wip_local_planning: 1
+  wip_local_building: 1
+  wip_cloud_planning: 3
+  wip_cloud_building: 3
+  wip_cloud_verifying: 3
+  high_priority_threshold: 200
+  default_cloud_runner: agy
+  max_attempts: 3
+
 # Generic gateway-managed named RPC sessions.
 # start:          on_demand | always
 # unload_on_idle: never (or null / 0) | duration in seconds (e.g. 3600, "60m", "1h")

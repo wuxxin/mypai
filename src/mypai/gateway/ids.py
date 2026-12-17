@@ -9,16 +9,28 @@ import uuid
 from collections.abc import Sequence
 from typing import Literal
 
-EntityPrefix = Literal["IN", "AK", "AP", "AT", "CL"]
+EntityPrefix = Literal["IN", "AK", "AP", "AT", "CL", "WK", "EP", "PL"]
 
 PREFIX_INFORM: EntityPrefix = "IN"
 PREFIX_ASK: EntityPrefix = "AK"
 PREFIX_APPROVAL: EntityPrefix = "AP"
 PREFIX_ATTACHMENT: EntityPrefix = "AT"
 PREFIX_CALL: EntityPrefix = "CL"
+PREFIX_WORK_CARD: EntityPrefix = "WK"
+PREFIX_EVIDENCE_PACK: EntityPrefix = "EP"
+PREFIX_PLAN: EntityPrefix = "PL"
 
 VALID_PREFIXES: frozenset[str] = frozenset(
-    {PREFIX_INFORM, PREFIX_ASK, PREFIX_APPROVAL, PREFIX_ATTACHMENT, PREFIX_CALL}
+    {
+        PREFIX_INFORM,
+        PREFIX_ASK,
+        PREFIX_APPROVAL,
+        PREFIX_ATTACHMENT,
+        PREFIX_CALL,
+        PREFIX_WORK_CARD,
+        PREFIX_EVIDENCE_PACK,
+        PREFIX_PLAN,
+    }
 )
 
 _UUID_RE = re.compile(
@@ -26,7 +38,7 @@ _UUID_RE = re.compile(
     re.IGNORECASE,
 )
 _PREFIXED_ID_RE = re.compile(
-    r"^(IN|AK|AP|AT|CL)-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$",
+    r"^(IN|AK|AP|AT|CL|WK|EP|PL)-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$",
     re.IGNORECASE,
 )
 
@@ -73,6 +85,18 @@ def new_attachment_id() -> str:
 
 def new_call_id() -> str:
     return new_entity_id(PREFIX_CALL)
+
+
+def new_work_card_id() -> str:
+    return new_entity_id(PREFIX_WORK_CARD)
+
+
+def new_evidence_pack_id() -> str:
+    return new_entity_id(PREFIX_EVIDENCE_PACK)
+
+
+def new_plan_id() -> str:
+    return new_entity_id(PREFIX_PLAN)
 
 
 def split_entity_id(entity_id: str) -> tuple[str | None, str]:

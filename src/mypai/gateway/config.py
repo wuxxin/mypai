@@ -382,6 +382,47 @@ class SystemOpsConfig(BaseModel):
     allow_agent_requests: bool = False
 
 
+def _default_local_work_root() -> Path:
+    return default_lifeos_cwd() / "WORK"
+
+
+def _default_cloud_work_root() -> Path:
+    state_home = os.environ.get("XDG_STATE_HOME", "").strip()
+    base = _expand_path(state_home) if state_home else Path.home() / ".local" / "state"
+    return base / "mypai" / "work"
+
+
+class BoardConfig(BaseModel):
+    """Principal Work Board storage roots, WIP caps, and JIT Dispatcher knobs."""
+
+    enabled: bool = True
+    local_work_root: Path = Field(default_factory=_default_local_work_root)
+    cloud_work_root: Path = Field(default_factory=_default_cloud_work_root)
+    dispatcher_poll_seconds: float = Field(default=10.0, ge=1.0, le=300.0)
+    wip_local_planning: int = Field(default=1, ge=1, le=4)
+    wip_local_building: int = Field(default=1, ge=1, le=4)
+    wip_cloud_planning: int = Field(default=3, ge=1, le=10)
+    wip_cloud_building: int = Field(default=3, ge=1, le=10)
+    wip_cloud_verifying: int = Field(default=3, ge=1, le=10)
+    high_priority_threshold: int = Field(default=200, ge=1, le=10000)
+    default_cloud_runner: Literal["agy", "omp-cloud"] = "agy"
+    max_attempts: int = Field(default=3, ge=1, le=20)
+
+    @field_validator("local_work_root", mode="before")
+    @classmethod
+    def _validate_local_work_root(cls, v: Any) -> Path:
+        if v is None or (isinstance(v, str) and not v.strip()):
+            return _default_local_work_root()
+        return _expand_path(v)
+
+    @field_validator("cloud_work_root", mode="before")
+    @classmethod
+    def _validate_cloud_work_root(cls, v: Any) -> Path:
+        if v is None or (isinstance(v, str) and not v.strip()):
+            return _default_cloud_work_root()
+        return _expand_path(v)
+
+
 class GatewayFileConfig(BaseModel):
     """Top-level schema for config/gateway.yml (deployed to ~/.config/mypai/gateway.yml)."""
 
@@ -393,6 +434,7 @@ class GatewayFileConfig(BaseModel):
     syncthing: SyncthingConfig = Field(default_factory=SyncthingConfig)
     ui: UiConfig = Field(default_factory=UiConfig)
     system_ops: SystemOpsConfig = Field(default_factory=SystemOpsConfig)
+    board: BoardConfig = Field(default_factory=BoardConfig)
     sessions: list[NamedSessionConfig] = Field(default_factory=list)
 
     @model_validator(mode="after")
@@ -536,6 +578,7 @@ class GatewayConfig(BaseSettings):
     syncthing: SyncthingConfig = Field(default_factory=SyncthingConfig)
     ui: UiConfig = Field(default_factory=UiConfig)
     system_ops: SystemOpsConfig = Field(default_factory=SystemOpsConfig)
+    board: BoardConfig = Field(default_factory=BoardConfig)
 
     def apply_file_config(self, file_cfg: GatewayFileConfig) -> None:
         """Hydrate structured sections from gateway.yml."""
@@ -546,6 +589,7 @@ class GatewayConfig(BaseSettings):
         self.syncthing = file_cfg.syncthing
         self.ui = file_cfg.ui
         self.system_ops = file_cfg.system_ops
+        self.board = file_cfg.board
 
 
 def resolve_config_file(explicit: Path | None = None) -> Path:

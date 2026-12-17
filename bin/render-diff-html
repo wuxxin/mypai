@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# render-diff-html - Render unified diff patch into a self-contained offline Diff2HtmlUI HTML bundle.
+# Usage: render-diff-html [--title TITLE] [--output FILE] [PATCH_FILE|-]
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+RENDERER_DIR="${MYPAI_DIFF_RENDERER_DIR:-}"
+if [[ -z "${RENDERER_DIR}" ]]; then
+    if [[ -f "${HOME}/.local/share/mypai/diff-renderer/render.ts" && -d "${HOME}/.local/share/mypai/diff-renderer/node_modules" ]]; then
+        RENDERER_DIR="${HOME}/.local/share/mypai/diff-renderer"
+    elif [[ -f "${REPO_ROOT}/tools/diff-renderer/render.ts" ]]; then
+        RENDERER_DIR="${REPO_ROOT}/tools/diff-renderer"
+    else
+        echo "Error: diff-renderer not installed (expected ~/.local/share/mypai/diff-renderer or tools/diff-renderer)" >&2
+        exit 1
+    fi
+fi
+
+exec bun run "${RENDERER_DIR}/render.ts" "$@"
