@@ -35,26 +35,36 @@ Phase 9 (`M1`–`M3` + Closing Gate: Dagu `v2.29.2` + `mypai-dagu-cron` + 7-queu
 
 ---
 
-## Phase 10 — Confined Local Inference, Sandbox Tightening, Strata `0.2.31`, Model Lineup & Streamlined Voice
+## Phase 10 — Self-Contained `mypai` (`sandbox-ctl` + Confined Local Inference), Sandbox Tightening, Latest Strata, Model Lineup & Streamlined Voice
 
-**Phase Kickoff:** Start fresh on **Neon High** → run **`/grill-me`** → switch to **Orchestrator** for single-track confinement/Strata work or **Neon High** Coordinator for **`/swarm`** slices (keeping live systemd/Strata upgrades Coordinator-only).
+**Phase Kickoff:** Start fresh on **Neon High** → run **`/grill-me`** (including a research subagent check on the latest upstream Strata commit & `submodules/agents-shared` inventory) → switch to **Orchestrator** for single-track confinement/Strata work or **Neon High** Coordinator for **`/swarm`** slices (keeping live systemd/Strata upgrades Coordinator-only).
 
 ### Roadmap Overview
 
 | Milestone | Scope | Size | Est. Budget | Depends On |
 | :--- | :--- | :---: | :---: | :--- |
-| **`M1`** | `sandbox-ctl` Resource Limits, Confined `local-inference.yml`, Non-Polling `:21080/ui` & `:22085/ui` Telemetry | **L** | ~0.70 window | Phase 7 `M2` |
-| **`M2`** | Full 4-Manifest Sandbox Tightening Audit (`mypai`, `signal`, `syncthing`, `local-inference`) & Strata `0.2.31` Upgrade | **M** | ~0.50 window | Phase 10 `M1` |
+| **`M0`** | Latest Strata Upgrade (`submodules/aur-packages`) via Subagent Audit + Build/Verify | **S** | ~0.25 window | Phase 9 Gate |
+| **`M1`** | Migrate `sandbox-ctl` + Local Inference into `mypai` (Retiring `submodules/agents-shared`), Resource Limits, Confined `local-inference.yml`, Non-Polling `:21080/ui` & `:22085/ui` Telemetry + UX Polish | **L** | ~0.75 window | Phase 10 `M0` |
+| **`M2`** | Full 4-Manifest Sandbox Tightening Audit (`mypai`, `signal`, `syncthing`, `local-inference`) & Confinement Regression Suite | **M** | ~0.40 window | Phase 10 `M1` |
 | **`M3`** | Model Lineup (`Nanbeige4.3-3B` Tiny/Judge, iGPU FIM, `Swift-Qwen4-35B-A3B` Eval) & Streamlined Voice (`Parakeet V3` / `PocketTTS`) | **M** | ~0.55 window | Phase 10 `M1`–`M2` |
-| **Gate** | Phase 10 Cumulative Regression Gate (`Phases 0 → 10`) | **S** | ~0.25 window | Phase 10 `M1`–`M3` |
+| **Gate** | Phase 10 Cumulative Regression Gate (`Phases 0 → 10`) | **S** | ~0.25 window | Phase 10 `M0`–`M3` |
 
 ---
 
-### Phase 10 `M1` — `sandbox-ctl` Resource Limits, Confined `local-inference.yml`, Non-Polling `:21080/ui` & `:22085/ui` Telemetry (`L`, ~0.70 window, depends on Phase 7 `M2`)
+### Phase 10 `M0` — Latest Strata Upgrade First (`S`, ~0.25 window, depends on Phase 9 Gate)
 
+- [ ] **Latest upstream Strata discovery (subagent-first):** Delegate a research/prep subagent to run/check `submodules/aur-packages/scripts/update-strata-status.py`, inspect the latest upstream Strata release/commit (superseding the earlier `0.2.31.r99.ga88dd18` target), audit patch drift (`strata-version-commit.patch`, `strata-clear-cache.patch`), and verify build flags (`-DSTRATA_HIP_WAVE32_KERNELS=ON`, standalone `strata-q4-lite` with `-DQ4LITE_HIP=ON` for `gfx1030;gfx1100`; skip `strata-ling32` unless needed).
+- [ ] **Build, verify, install & commit:** Regenerate patches via the snapshot-chain workflow, build and verify (`strata --version`, zero `libggml`/`libllama` linkage, `CLEAR_CACHE` strings, `namcap`), install on host, verify serving + S3 sleep reclaim cleanly, and commit updated PKGBUILD/patches + `research/strata-status*` + `scripts/update-strata-status.py` in `submodules/aur-packages`.
+
+---
+
+### Phase 10 `M1` — Migrate `sandbox-ctl` + Local Inference into `mypai` (Deprecate `submodules/agents-shared`), Resource Limits, Confined `local-inference.yml`, Non-Polling `:21080/ui` & `:22085/ui` Telemetry (`L`, ~0.75 window, depends on Phase 10 `M0`)
+
+- [ ] **Absorb all required `submodules/agents-shared` components into `mypai` & deprecate the submodule:**
+  - Migrate `sandbox-ctl` (code, templates, tests, docs) plus `local-router.py`, `local-router-ui.html`, `strata-launcher.py`, `kokoro-ctl.py`, and active engine configs out of `submodules/agents-shared` into canonical locations inside `mypai`.
+  - Update all references, wrappers, manifests (`mypai.yml`, `signal.yml`, `syncthing.yml`, `local-inference.yml`), `Makefile`, CI/tests, `system_ops.py`, and docs (`AGENTS.md`, `README.md`, `docs/`) to use `mypai`-owned `sandbox-ctl` and inference tooling, then deprecate/remove `submodules/agents-shared` submodule usage cleanly.
 - [ ] **`sandbox-ctl` resource-limit knobs:** Add optional `limit_memlock`, `limit_as`, `limit_data`, and `limit_rss` directives to `sandbox-ctl` v2 `services:` so GPU/HIP inference engines run cleanly inside confined sandboxes.
-- [ ] **Code migration & confined `local-inference.yml`:**
-  - Move `local-router.py`, `local-router-ui.html`, `strata-launcher.py`, `kokoro-ctl.py`, and active engine configs out of `submodules/agents-shared` into `mypai`.
+- [ ] **Confined `local-inference.yml`:**
   - Create declarative `local-inference.yml` (`local-inference.{slice,target}`, **confined `services:`** with zero real-`$HOME` visibility, `hardware: true`, `ipc_share: true`, RO `/opt/rocm` + `/data/public/machine-learning`, RW NVMe spill dir, and exposed `$XDG_RUNTIME_DIR` marker dir for `strata-reclaimed`) covering router `:21080`, Strata `:20080`, embed `:20082`, rerank `:20086`, STT `:20090`, TTS `:20095`, and image `:20100`.
   - Wire `target="local-inference"` into Principal Gateway `/v1/system/{upgrade,restart}`.
   - Preserve and re-verify S3 sleep hook (`/usr/lib/systemd/system-sleep/local-chat-strata.sh` + `SIGUSR1` spill-then-clear + `/run/user/<uid>/strata-reclaimed`).
@@ -71,17 +81,13 @@ Phase 9 (`M1`–`M3` + Closing Gate: Dagu `v2.29.2` + `mypai-dagu-cron` + 7-queu
 
 ---
 
-### Phase 10 `M2` — Full 4-Manifest Sandbox Tightening Audit & Strata `0.2.31` Upgrade (`M`, ~0.50 window, depends on Phase 10 `M1`)
+### Phase 10 `M2` — Full 4-Manifest Sandbox Tightening Audit (`M`, ~0.40 window, depends on Phase 10 `M1`)
 
 - [ ] **Full sandbox tightening audit (`mypai.yml`, `signal.yml`, `syncthing.yml`, `local-inference.yml`):**
   - Audit every sandboxed service and profile to guarantee **zero real-`$HOME` visibility** and minimal mounts/capabilities.
   - Drop unused inherited capabilities on `mypai.yml` services (e.g. remove `audio`, `hardware`, and `pid_share` from services like `mypai-dagu` that do not need them); audit whether `syncthing.yml` config/state mounts can tighten further into `persistent_home`.
   - Add automated sandbox-confinement regression tests.
-- [ ] **`submodules/aur-packages` Strata `0.2.31.r99.ga88dd18` upgrade:**
-  - Regenerate `strata-version-commit.patch` and `strata-clear-cache.patch` via the snapshot-chain workflow at `0.2.31.r99.ga88dd18`.
-  - Enable `-DSTRATA_HIP_WAVE32_KERNELS=ON` and add standalone `strata-q4-lite` (`-DQ4LITE_HIP=ON`, `gfx1030;gfx1100`); skip `strata-ling32` unless needed later.
-  - Build, verify (`strata --version`, zero `libggml`/`libllama` linkage, `CLEAR_CACHE` strings, `namcap`), install, and commit `research/strata-status*` + `scripts/update-strata-status.py` in `submodules/aur-packages`.
-- **Upgrade & verify:** Run `POST /v1/system/upgrade` (`target="all"`); verify every sandbox passes confinement checks and Strata `0.2.31` serves + survives S3 sleep cleanly; run `make all` & `make docs`.
+- **Upgrade & verify:** Run `POST /v1/system/upgrade` (`target="all"`); verify every sandbox passes confinement checks; run `make all` & `make docs`.
 
 ---
 
@@ -94,7 +100,7 @@ Phase 9 (`M1`–`M3` + Closing Gate: Dagu `v2.29.2` + `mypai-dagu-cron` + 7-queu
 - [ ] **Fast iGPU FIM (`:20083`):**
   - Deploy a compact code-FIM GGUF (e.g., `Qwen2.5-Coder-1.5B` or `3B` FIM) on iGPU under `local-inference.yml` and document integration for Zed and the MyPAI stack.
 - [ ] **`ukisai/Swift-Qwen4-35B-A3B` dGPU benchmark (gated promotion):**
-  - Verify Strata `0.2.31` compatibility + dynamic steering / uncensor support and benchmark coding & LifeOS tasks head-to-head against `qwen3.8-flash-next`; promote in `omp/agent/models.yml` only if equal or better.
+  - Verify latest Strata compatibility + dynamic steering / uncensor support and benchmark coding & LifeOS tasks head-to-head against `qwen3.8-flash-next`; promote in `omp/agent/models.yml` only if equal or better.
 - [ ] **Streamlined Voice A/B benchmark & rollout (`Parakeet V3` / `PocketTTS`):**
   - **STT (`:20090`):** Benchmark **Parakeet V3** (the streamlined engine behind AUR `handy`, without pulling a Tauri GUI into the server) vs. `whisper-large-v3-turbo-q5_0` on DE/EN accuracy & latency; deploy the winner behind `/v1/audio/transcriptions`.
   - **TTS (`:20095`, 0 MiB VRAM):** Benchmark **PocketTTS** (`thorsten` DE / `kathleen` EN, as used in F-Droid `marmeladetts`) vs. `kokoro-onnx` on DE/EN quality, latency, and simplicity; deploy the winner with automatic DE/EN language handling and `opus` + `mp3` output for Signal `--voice-note`.
@@ -104,7 +110,7 @@ Phase 9 (`M1`–`M3` + Closing Gate: Dagu `v2.29.2` + `mypai-dagu-cron` + 7-queu
 
 ### Phase 10 Closing Gate — Cumulative Regression Gate (`S`, ~0.25 window)
 
-- [ ] Re-run full `Phases 0 → 10` checks (`sandbox-ctl` + 4-manifest confinement audit, `local-tools-mcp`, `peers-mcp`, Principal Gateway + `:22085/ui` + Work Board + `Processes`/`Inference`, Dagu v2.x + `workflow-mcp`, confined `local-inference.target` + Strata `0.2.31` + S3 sleep + iGPU `Nanbeige4.3-3B`/FIM + streamlined DE/EN Voice, `make all`, `make docs`).
+- [ ] Re-run full `Phases 0 → 10` checks (`mypai`-owned `sandbox-ctl` + 4-manifest confinement audit, zero runtime dependency on `submodules/agents-shared`, `local-tools-mcp`, `peers-mcp`, Principal Gateway + `:22085/ui` + Work Board + `Processes`/`Inference`, Dagu v2.x + `workflow-mcp`, confined `local-inference.target` + latest Strata + S3 sleep + iGPU `Nanbeige4.3-3B`/FIM + streamlined DE/EN Voice, `make all`, `make docs`).
 - [ ] Archive completed Phase 10 summary into [History](history.md).
 
 ---
