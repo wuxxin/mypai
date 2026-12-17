@@ -10,11 +10,22 @@ Completed Phases 0–7 are archived in [History](history.md).
 - **Live-upgrade rule:** all host upgrades and service restarts go through Principal Gateway (`POST http://127.0.0.1:22085/v1/system/{upgrade,restart}`, `X-MyPAI-Peers-Role: admin`, `Bearer $PRINCIPAL_GATEWAY_TOKEN`).
 - **Phase Kickoff Protocol (Phases 8–10):** every phase begins with **(1) `/grill-me`** to lock in exact contracts, schemas, naming, and edge cases with the Principal, followed by **(2) `/swarm` + Coordinator execution** (fresh swarm session per phase, shared interfaces/migrations landed first, parallel `workspace: "share"` workers on disjoint modules, Coordinator-only merges, cumulative regression gates, and live upgrades).
 
+### Model & Session Cadence (Remind Principal on Transitions)
+
+When working through Phases 8–10 in Antigravity, **proactively remind the Principal before each transition** to switch models or open a fresh session:
+
+| Stage | Model / Mode | When to Switch & Guardrails |
+| :--- | :--- | :--- |
+| **1. Phase Planning (`/grill-me`)** | **Neon High** (fresh session) | Keep full frontier reasoning on every turn until schemas, APIs, naming, and edge cases are locked into a plan artifact. |
+| **2. Single-Threaded Refactors / Prep** (e.g. `Phase 8 M0`) | **Orchestrator** (switch right after `/grill-me`) | Uses heavy Planner + fast Executor submodels inside one thread. Commit when `make all && make docs` is green, then start a **fresh session** before parallel feature waves. |
+| **3. Parallel Feature Waves (`/swarm`)** | **Neon High** (Coordinator) + explicit worker models | **Never start `/swarm` while on `Orchestrator`** (workers inherit the coordinator's model by default). Explicitly pin core backend workers to **Neon High** and UI/docs/mechanical slices to **Hydrogen High** / **Flash**. |
+| **4. Merge, Live Upgrade & Closing Gate** | **Neon High** (Coordinator only) | Only the Coordinator merges worktrees, runs `make all && make docs`, calls `POST /v1/system/upgrade`, verifies `Phases 0 → N`, archives to [History](history.md), and commits. |
+
 ---
 
 ## Phase 8 — Unified Principal I/O, A2UI, Signal Rich Features & Multi-Surface Chat
 
-**Phase Kickoff:** Run **`/grill-me`** on Phase 8 details with the Principal first, then execute `M0` (sequential structural prep) → parallel **`/swarm` + Coordinator** waves across `M1`–`M4`.
+**Phase Kickoff:** Start fresh on **Neon High** → run **`/grill-me`** → **remind Principal to switch to `Orchestrator`** for sequential `M0` (`api.py`/`routing.py`/`ui_templates.py` split) → **remind Principal to open a fresh `Neon High` session** for parallel **`/swarm` + Coordinator** waves across `M1`–`M4`.
 
 ### Unified Principal I/O Contract
 
@@ -132,7 +143,7 @@ Zero-behavior-change structural split of the 3 swarm-blocking Gateway monoliths 
 
 ## Phase 9 — Dagu Modernization, `llm-call` Telemetry & Unified Principal Work Board
 
-**Phase Kickoff:** Run **`/grill-me`** on Phase 9 details with the Principal first, then execute via **`/swarm` + Coordinator** (Wave 1: `M1` wrappers / `codex-shim` / telemetry / DAGs; Wave 2: `M2`+`M3` Work Board + `peers-mcp` delegation to local `lifeos`).
+**Phase Kickoff:** Start fresh on **Neon High** → run **`/grill-me`** → stay on **Neon High** (Coordinator, pinning worker models explicitly) for **`/swarm`** (Wave 1: `M1` wrappers / `codex-shim` / telemetry / DAGs; Wave 2: `M2`+`M3` Work Board + `peers-mcp` delegation to local `lifeos`).
 
 Detailed Work Board architecture, Postgres DDL, 3-layer guardrails, and Evidence Pack specifications live in [Principal Work Board Plan Notes](principal-work-board-plan-notes.md).
 
@@ -203,7 +214,7 @@ Detailed Work Board architecture, Postgres DDL, 3-layer guardrails, and Evidence
 
 ## Phase 10 — Confined Local Inference, Sandbox Tightening, Strata `0.2.31`, Model Lineup & Streamlined Voice
 
-**Phase Kickoff:** Run **`/grill-me`** on Phase 10 details with the Principal first, then execute via **`/swarm` + Coordinator** (keeping live systemd/Strata upgrades Coordinator-only).
+**Phase Kickoff:** Start fresh on **Neon High** → run **`/grill-me`** → switch to **Orchestrator** for single-track confinement/Strata work or **Neon High** Coordinator for **`/swarm`** slices (keeping live systemd/Strata upgrades Coordinator-only).
 
 ### Roadmap Overview
 
