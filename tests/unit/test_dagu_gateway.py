@@ -129,8 +129,8 @@ async def test_dagu_list_trigger_status_and_resolve_step() -> None:
         assert "`daily-digest` (suspended)" in listed
 
         att = StagedAttachment(
-            id=1,
-            channel="signal",
+            id="AT-01945a2b-1111-7aaa-8bbb-00000011affe",
+            channel="messenger",
             envelope_ts=123456,
             file_path=Path("/home/wuxxin/agent-shared/inbox/signal/123_voice.ogg"),
             mime_type="audio/ogg",

@@ -429,7 +429,7 @@ class ApprovalService:
                     parked_expires_at = now() + make_interval(
                         secs => COALESCE(
                             max_parked_seconds,
-                            CASE WHEN risk = 'high' THEN $4 ELSE $5 END
+                            CASE WHEN risk = 'high' THEN $4::int ELSE $5::int END
                         )::double precision
                     ),
                     expires_at = NULL,
@@ -460,7 +460,7 @@ class ApprovalService:
                     parked_expires_at = now() + make_interval(
                         secs => COALESCE(
                             max_parked_seconds,
-                            CASE WHEN risk = 'high' THEN $3 ELSE $4 END
+                            CASE WHEN risk = 'high' THEN $3::int ELSE $4::int END
                         )::double precision
                     ),
                     expires_at = NULL,
@@ -714,7 +714,7 @@ class ApprovalService:
                 parked_expires_at = now() + make_interval(
                     secs => COALESCE(
                         max_parked_seconds,
-                        CASE WHEN risk = 'high' THEN $3 ELSE $4 END
+                        CASE WHEN risk = 'high' THEN $3::int ELSE $4::int END
                     )::double precision
                 ),
                 expires_at = NULL,

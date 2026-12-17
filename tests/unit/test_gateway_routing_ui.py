@@ -78,12 +78,18 @@ class _FakeDesktopBridge(DesktopBridgeClient):
         title: str,
         body: str,
         critical: bool = False,
+        urgency: Any = None,
         app_icon: str = "dialog-information",
         actions: list[tuple[str, str]] | None = None,
         request_id: str | None = None,
-        kind: str = "notify",
+        kind: str = "inform",
         options: list[str] | None = None,
         dialog: dict[str, Any] | None = None,
+        attachment_ids: list[str] | None = None,
+        preview_attachment_id: str | None = None,
+        replaces_id: int = 0,
+        resident: bool = False,
+        expire_timeout: int | None = None,
     ) -> int | None:
         nid = 100 + len(self.notifications)
         self.notifications.append(
@@ -92,11 +98,17 @@ class _FakeDesktopBridge(DesktopBridgeClient):
                 "title": title,
                 "body": body,
                 "critical": critical,
+                "urgency": urgency,
                 "actions": actions or [],
                 "request_id": request_id,
                 "kind": kind,
                 "options": options or [],
                 "dialog": dialog,
+                "attachment_ids": attachment_ids or [],
+                "preview_attachment_id": preview_attachment_id,
+                "replaces_id": replaces_id,
+                "resident": resident,
+                "expire_timeout": expire_timeout,
             }
         )
         return nid

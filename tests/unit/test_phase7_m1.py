@@ -490,32 +490,19 @@ async def test_principal_gateway_client_sends_session_attribution_explicit_and_e
     # 1. Env var fallback
     monkeypatch.setenv("MYPAI_SESSION_ID", "env-sid-1")
     monkeypatch.setenv("MYPAI_SESSION_TITLE", "Env   Session Title")
-    inform_fn = getattr(client, "inform", None)
-    if callable(inform_fn):
-        await inform_fn(body="Hello")
-    else:
-        await client.notify("Hello")
+    await client.inform(body="Hello")
     await client.ask_question(question="Continue?", options=["Yes", "No"])
 
     # 2. Explicit args override env vars
-    req_ap_fn = getattr(client, "request_approval", None)
-    if callable(req_ap_fn):
-        await req_ap_fn(
-            title="Deploy",
-            summary="Run deploy",
-            session_id="explicit-sid-2",
-            session_title="Explicit Approval Title",
-        )
-    else:
-        await client.ask_approval(
-            title="Deploy",
-            summary="Run deploy",
-            session_id="explicit-sid-2",
-            session_title="Explicit Approval Title",
-        )
+    await client.request_approval(
+        title="Deploy",
+        summary="Run deploy",
+        session_id="explicit-sid-2",
+        session_title="Explicit Approval Title",
+    )
 
     assert len(seen) == 3
-    assert seen[0][0] in ("/v1/informs", "/v1/notifications")
+    assert seen[0][0] == "/v1/informs"
     assert seen[0][1:3] == ("env-sid-1", "Env Session Title")
     assert seen[0][3]["session_id"] == "env-sid-1"
     assert seen[0][3]["session_title"] == "Env Session Title"

@@ -72,6 +72,9 @@ class _FakeDbus(DesktopDbusBackend):
         app_icon: str = "dialog-information",
         actions: list[tuple[str, str]] | None = None,
         replaces_id: int = 0,
+        image_path: str | None = None,
+        resident: bool = False,
+        expire_timeout: int | None = None,
     ) -> int:
         nid = self.next_nid
         self.next_nid += 1

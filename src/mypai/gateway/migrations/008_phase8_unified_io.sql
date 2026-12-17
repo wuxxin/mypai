@@ -242,7 +242,10 @@ BEGIN
 END
 $$;
 
-UPDATE principal_chat_turns SET source_channel = 'messenger' WHERE source_channel = 'signal';
+UPDATE principal_chat_turns
+    SET source_channel = 'messenger'
+    WHERE source_channel IS NULL
+       OR source_channel NOT IN ('messenger', 'ui', 'terminal');
 
 ALTER TABLE principal_chat_turns
     ALTER COLUMN source_channel DROP DEFAULT;
