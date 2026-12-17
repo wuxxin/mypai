@@ -34,6 +34,7 @@ from mypai.gateway.media import MediaPipeline
 from mypai.gateway.presence import PrincipalPresenceState
 from mypai.gateway.routing import PrincipalRoutingEngine
 from mypai.gateway.sessions import NamedSessionManager
+from mypai.gateway.status_pad import StatusPadController
 from mypai.gateway.workflow import DaguWorkflowTrigger
 
 log = logging.getLogger(__name__)
@@ -179,6 +180,25 @@ def build_app(
         on_storm=_handle_syncthing_storm,
     )
 
+    status_pad = StatusPadController(
+        cfg,
+        db,
+        routing.desktop_bridge,
+        attachments=attachments,
+        approvals=approvals,
+        asks=asks,
+        informs=informs,
+        presence=presence,
+        sessions=session_mgr,
+    )
+    event_bus.add_listener(
+        lambda ev: (
+            status_pad.schedule_refresh()
+            if ev.topic in ("approvals", "asks", "informs", "presence", "sessions")
+            else None
+        )
+    )
+
     router = InboundRouter(
         cfg,
         db,
@@ -217,11 +237,13 @@ def build_app(
         await syncthing_watcher.start()
         await lifecycle.start()
         await session_mgr.start()
+        status_pad.schedule_refresh()
         try:
             yield
         finally:
             log.info("Stopping mypai-principal-gateway")
             for name, fn in (
+                ("status_pad", status_pad.stop),
                 ("syncthing", syncthing_watcher.stop),
                 ("router", router.stop),
                 ("lifecycle", lifecycle.stop),
@@ -255,6 +277,7 @@ def build_app(
         workflows=workflows,
         media=media,
         event_bus=event_bus,
+        status_pad=status_pad,
         lifespan=lifespan,
     )
 

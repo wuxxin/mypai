@@ -27,6 +27,7 @@ from mypai.gateway.overview import build_overview
 from mypai.gateway.presence import PrincipalPresenceState
 from mypai.gateway.routing import PrincipalRoutingEngine
 from mypai.gateway.sessions import NamedSessionManager
+from mypai.gateway.status_pad import StatusPadController
 from mypai.gateway.ui_auth import UiAuthManager, UiSession, sanitize_next_path
 
 log = logging.getLogger(__name__)
@@ -61,6 +62,7 @@ class GatewayContext:
     ui_auth: UiAuthManager
     dagu_proxy: DaguReverseProxy
     started_at: datetime
+    status_pad: StatusPadController | None = None
     probe_external_overview: bool = True
     ui_sec_headers: dict[str, str] = field(default_factory=lambda: dict(UI_SECURITY_HEADERS))
 

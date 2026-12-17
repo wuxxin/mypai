@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -40,6 +40,7 @@ class UiEventBus:
     def __init__(self, *, max_queue_size: int = 64) -> None:
         self._max_queue_size = max(8, int(max_queue_size))
         self._subscribers: set[asyncio.Queue[UiEvent]] = set()
+        self._listeners: list[Callable[[UiEvent], Any]] = []
         self._seq: int = 0
         self._last_ts: str | None = None
 
@@ -54,6 +55,10 @@ class UiEventBus:
     @property
     def last_event_ts(self) -> str | None:
         return self._last_ts
+
+    def add_listener(self, callback: Callable[[UiEvent], Any]) -> None:
+        """Register an in-process synchronous callback invoked on each published event."""
+        self._listeners.append(callback)
 
     def publish(self, topic: str, data: dict[str, Any] | None = None) -> UiEvent:
         """Publish an event to all active SSE subscribers without blocking."""
@@ -75,6 +80,11 @@ class UiEventBus:
             try:
                 q.put_nowait(event)
             except asyncio.QueueFull:
+                pass
+        for listener in list(self._listeners):
+            try:
+                listener(event)
+            except Exception:
                 pass
         return event
 

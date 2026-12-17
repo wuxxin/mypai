@@ -622,12 +622,20 @@ def build_principal_io_routes(ctx: GatewayContext) -> list[Route]:
         return JSONResponse(snap)
 
     async def desktop_dismissed(request: Request) -> JSONResponse:
-        if ctx.routing is None:
-            return JSONResponse({"error": "Routing engine not configured"}, status_code=503)
         try:
             body = DesktopDismissedRequest.model_validate(await request.json())
         except (ValidationError, ValueError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=422)
+        if body.kind == "status_pad":
+            if ctx.status_pad is None:
+                return JSONResponse({"ok": True, "status_pad": "unconfigured"})
+            res = await ctx.status_pad.handle_dismissed(
+                reason=body.reason,
+                notification_id=body.notification_id,
+            )
+            return JSONResponse(res)
+        if ctx.routing is None:
+            return JSONResponse({"error": "Routing engine not configured"}, status_code=503)
         return JSONResponse(
             await ctx.routing.handle_desktop_dismissed(request_id=body.request_id, kind=body.kind)
         )

@@ -39,6 +39,7 @@ from mypai.gateway.routes import (
 from mypai.gateway.routing import PrincipalRoutingEngine
 from mypai.gateway.schemas import resolve_session_meta as _resolve_session_meta
 from mypai.gateway.sessions import NamedSessionManager
+from mypai.gateway.status_pad import StatusPadController
 from mypai.gateway.ui_auth import UiAuthManager
 
 __all__ = ["BearerAuthMiddleware", "_resolve_session_meta", "create_http_app"]
@@ -53,6 +54,8 @@ _BRIDGE_CALLBACK_PATTERNS: tuple[re.Pattern[str], ...] = (
 
 _DUAL_TOKEN_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("GET", re.compile(r"^/v1/attachments/[^/]+$")),
+    ("GET", re.compile(r"^/v1/presence$")),
+    ("POST", re.compile(r"^/v1/presence/dnd$")),
     ("POST", re.compile(r"^/v1/informs/[^/]+/read$")),
     ("POST", re.compile(r"^/v1/informs/[^/]+/react$")),
     ("POST", re.compile(r"^/v1/(?:park|unpark)$")),
@@ -167,6 +170,7 @@ def create_http_app(
     workflows: WorkflowTrigger | None = None,
     media: MediaPipeline | None = None,
     event_bus: UiEventBus | None = None,
+    status_pad: StatusPadController | None = None,
     ui_auth: UiAuthManager | None = None,
     dagu_proxy_transport: Any = None,
     probe_external_overview: bool = True,
@@ -208,6 +212,7 @@ def create_http_app(
         ui_auth=auth_mgr,
         dagu_proxy=dagu_proxy,
         started_at=datetime.now(timezone.utc),
+        status_pad=status_pad,
         probe_external_overview=probe_external_overview,
     )
     routes = [
