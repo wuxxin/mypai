@@ -114,6 +114,8 @@ class LocalMediaClient:
         output_dir: Path | None = None,
         http_client: httpx.AsyncClient | None = None,
         timeout_seconds: float = 120.0,
+        client_id: str | None = None,
+        call_id: str | None = None,
     ) -> None:
         raw_base = (
             base_url
@@ -124,15 +126,26 @@ class LocalMediaClient:
         self.output_dir = output_dir or _default_output_dir()
         self._external_client = http_client
         self._timeout = timeout_seconds
+        self.client_id = (
+            (client_id or "").strip()
+            or (os.environ.get("MYPAI_ROUTER_CLIENT_ID") or "").strip()
+            or "omp"
+        )
+        self.call_id = (call_id or "").strip() or None
 
     async def _request(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
         url = f"{self.base_url}/{path.lstrip('/')}"
+        headers = dict(kwargs.pop("headers", None) or {})
+        if not any(k.lower() == "x-client-id" for k in headers):
+            headers["X-Client-Id"] = self.client_id
+        if self.call_id and not any(k.lower() == "x-mypai-call-id" for k in headers):
+            headers["X-MyPAI-Call-Id"] = self.call_id
         if self._external_client is not None:
-            resp = await self._external_client.request(method, url, **kwargs)
+            resp = await self._external_client.request(method, url, headers=headers, **kwargs)
             resp.raise_for_status()
             return resp
         async with httpx.AsyncClient(timeout=self._timeout) as client:
-            resp = await client.request(method, url, **kwargs)
+            resp = await client.request(method, url, headers=headers, **kwargs)
             resp.raise_for_status()
             return resp
 
@@ -430,12 +443,14 @@ def create_server(
     base_url: str | None = None,
     output_dir: Path | None = None,
     http_client: httpx.AsyncClient | None = None,
+    client_id: str | None = None,
 ) -> MCPServer:
     """Create and configure the local-tools-mcp MCPServer instance."""
     media = LocalMediaClient(
         base_url=base_url,
         output_dir=output_dir,
         http_client=http_client,
+        client_id=client_id,
     )
     server = MCPServer(
         name="local-tools",

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -194,9 +195,12 @@ async def run_stateless_controller(
     if controller_runner is not None:
         return str(await asyncio.wait_for(controller_runner(cmd, sla), timeout=sla + 1.0))
 
+    child_env = dict(os.environ)
+    child_env["MYPAI_ROUTER_CLIENT_ID"] = "mypai"
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         cwd=str(ctrl.cwd) if ctrl.cwd.is_dir() else None,
+        env=child_env,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )

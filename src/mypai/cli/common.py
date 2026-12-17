@@ -7,7 +7,9 @@ import os
 import shutil
 import sys
 from pathlib import Path
-from typing import NoReturn
+from typing import Any, NoReturn
+
+from mypai.defaults import DEFAULT_ROUTER_BASE_URL
 
 
 def is_inside_sandbox(env: dict[str, str] | None = None) -> bool:
@@ -175,3 +177,83 @@ def extract_agy_stream_json_text(raw_output: str) -> str:
             if text:
                 last_text = text
     return last_text
+
+
+def normalize_router_base_url(raw: str | None = None, *, env: dict[str, str] | None = None) -> str:
+    """Normalize a local-router URL so it always ends with ``/v1`` (no trailing slash)."""
+    source = os.environ if env is None else env
+    candidate = (
+        (raw or "").strip()
+        or (source.get("LOCAL_ROUTER_BASE_URL") or "").strip()
+        or (source.get("OPENAI_BASE_URL") or "").strip()
+        or (source.get("LOCAL_ROUTER") or "").strip()
+        or DEFAULT_ROUTER_BASE_URL
+    ).rstrip("/")
+    if not candidate.endswith("/v1"):
+        candidate = f"{candidate}/v1"
+    return candidate
+
+
+def extract_agy_stream_json_meta(raw_output: str) -> dict[str, Any]:
+    """Best-effort extraction of model and token usage from `agy --output-format stream-json`."""
+    model: str | None = None
+    input_tokens: int | None = None
+    cached_input_tokens: int | None = None
+    output_tokens: int | None = None
+
+    def _as_int(val: Any) -> int | None:
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            return None
+        return max(0, int(val))
+
+    for line in raw_output.splitlines():
+        line = line.strip()
+        if not line or not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        containers: list[dict[str, Any]] = [obj]
+        for key in ("result", "stats", "usage", "message"):
+            sub = obj.get(key)
+            if isinstance(sub, dict):
+                containers.append(sub)
+                for nested in ("usage", "stats", "tokens"):
+                    sub2 = sub.get(nested)
+                    if isinstance(sub2, dict):
+                        containers.append(sub2)
+        for item in containers:
+            m = item.get("model")
+            if isinstance(m, str) and m.strip():
+                model = m.strip()
+            inp = _as_int(
+                item.get("input_tokens")
+                if "input_tokens" in item
+                else item.get("prompt_tokens", item.get("inputTokens"))
+            )
+            if inp is not None:
+                input_tokens = inp
+            cached = _as_int(
+                item.get("cached_input_tokens")
+                if "cached_input_tokens" in item
+                else item.get("cache_read_input_tokens", item.get("cachedTokens"))
+            )
+            if cached is not None:
+                cached_input_tokens = cached
+            out = _as_int(
+                item.get("output_tokens")
+                if "output_tokens" in item
+                else item.get("completion_tokens", item.get("outputTokens"))
+            )
+            if out is not None:
+                output_tokens = out
+
+    return {
+        "model": model,
+        "input_tokens": input_tokens,
+        "cached_input_tokens": cached_input_tokens,
+        "output_tokens": output_tokens,
+    }

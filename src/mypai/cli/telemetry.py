@@ -1,0 +1,260 @@
+"""Fail-open asynchronous turn telemetry emitter for MyPAI CLI wrappers.
+
+Mints RFC 9562 ``CL-<uuidv7>`` call IDs, links nested invocations via
+``MYPAI_PARENT_CALL_ID``, and posts non-blocking ``start`` / ``finish``
+UPSERTs to ``POST /v1/telemetry/turns`` on ``mypai-principal-gateway``.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import threading
+import time
+import urllib.request
+from collections.abc import Callable, Mapping
+from datetime import datetime, timezone
+from typing import Any, Literal
+
+from mypai.defaults import DEFAULT_GATEWAY_URL
+from mypai.gateway.ids import new_call_id
+
+PARENT_CALL_ID_ENV = "MYPAI_PARENT_CALL_ID"
+CALLER_SOURCE_ENV = "MYPAI_CALLER_SOURCE"
+CALLER_TYPE_ENV = "MYPAI_CALLER_TYPE"
+ROUTER_CLIENT_ID_ENV = "MYPAI_ROUTER_CLIENT_ID"
+
+DEFAULT_TELEMETRY_TIMEOUT_SECONDS = 0.8
+MAX_TELEMETRY_TIMEOUT_SECONDS = 1.0
+DEFAULT_FINISH_JOIN_SECONDS = 0.25
+
+TelemetryStatus = Literal["running", "done", "error", "cancelled"]
+TelemetryLane = Literal["local", "cloud"]
+
+PostFn = Callable[[str, dict[str, Any], str, float], None]
+
+
+def _iso_utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def resolve_parent_call_id(
+    explicit: str | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> str | None:
+    """Resolve parent call ID from explicit CLI flag or ``$MYPAI_PARENT_CALL_ID``."""
+    cleaned = (explicit or "").strip()
+    if cleaned:
+        return cleaned
+    env = os.environ if environ is None else environ
+    from_env = (env.get(PARENT_CALL_ID_ENV) or "").strip()
+    return from_env or None
+
+
+def resolve_telemetry_source(
+    explicit: str | None = None,
+    *,
+    runner: str,
+    environ: Mapping[str, str] | None = None,
+) -> str:
+    """Resolve provenance source from explicit flag, ``$MYPAI_CALLER_SOURCE``, or PID/runner."""
+    cleaned = (explicit or "").strip()
+    if cleaned:
+        return cleaned
+    env = os.environ if environ is None else environ
+    from_env = (env.get(CALLER_SOURCE_ENV) or "").strip()
+    if from_env:
+        return from_env
+    return f"{os.getpid()}/{runner}"
+
+
+def build_telemetry_child_env(
+    call_id: str,
+    base_env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Return a child environment dict exporting ``MYPAI_PARENT_CALL_ID=<call_id>``."""
+    env = dict(os.environ if base_env is None else base_env)
+    if call_id.strip():
+        env[PARENT_CALL_ID_ENV] = call_id.strip()
+    return env
+
+
+def _default_post_turn(url: str, payload: dict[str, Any], token: str, timeout: float) -> None:
+    body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {token}",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        resp.read()
+
+
+class TurnTelemetry:
+    """Fail-open, daemon-threaded start/finish turn telemetry emitter."""
+
+    def __init__(
+        self,
+        *,
+        runner: str,
+        lane: TelemetryLane,
+        source: str | None = None,
+        parent_call_id: str | None = None,
+        caller_type: str | None = None,
+        client_id: str | None = None,
+        model: str | None = None,
+        session_id: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        call_id: str | None = None,
+        gateway_url: str | None = None,
+        gateway_token: str | None = None,
+        timeout_seconds: float = DEFAULT_TELEMETRY_TIMEOUT_SECONDS,
+        environ: Mapping[str, str] | None = None,
+        post_fn: PostFn | None = None,
+    ) -> None:
+        env = os.environ if environ is None else environ
+        self.call_id: str = (call_id or "").strip() or new_call_id()
+        self.parent_call_id: str | None = resolve_parent_call_id(parent_call_id, environ=env)
+        self.source: str = resolve_telemetry_source(source, runner=runner, environ=env)
+        raw_caller_type = (caller_type or env.get(CALLER_TYPE_ENV) or "").strip()
+        self.caller_type: str | None = raw_caller_type or None
+        raw_client_id = (client_id or env.get(ROUTER_CLIENT_ID_ENV) or "").strip()
+        self.client_id: str | None = raw_client_id or None
+        self.lane: TelemetryLane = lane
+        self.runner: str = runner
+        self.model: str | None = (model or "").strip() or None
+        self.session_id: str | None = (
+            session_id or env.get("MYPAI_SESSION_ID") or ""
+        ).strip() or None
+        self.metadata: dict[str, Any] = dict(metadata) if metadata else {}
+
+        raw_url = (gateway_url or env.get("PRINCIPAL_GATEWAY_URL") or DEFAULT_GATEWAY_URL).strip()
+        self._endpoint: str = f"{raw_url.rstrip('/')}/v1/telemetry/turns"
+        if gateway_token is not None:
+            self._token: str = gateway_token.strip()
+        else:
+            self._token = (env.get("PRINCIPAL_GATEWAY_TOKEN") or "").strip()
+        self._timeout: float = min(max(0.05, float(timeout_seconds)), MAX_TELEMETRY_TIMEOUT_SECONDS)
+        self._post_fn: PostFn = post_fn or _default_post_turn
+
+        self.started_at: str = _iso_utc_now()
+        self._started_monotonic: float = time.monotonic()
+        self._threads: list[threading.Thread] = []
+
+    def child_env(self, base_env: Mapping[str, str] | None = None) -> dict[str, str]:
+        """Return a copy of *base_env* with ``MYPAI_PARENT_CALL_ID`` set to this call's ID."""
+        return build_telemetry_child_env(self.call_id, base_env=base_env)
+
+    def _build_payload(
+        self,
+        *,
+        status: TelemetryStatus,
+        input_tokens: int | None = None,
+        cached_input_tokens: int | None = None,
+        output_tokens: int | None = None,
+        duration_ms: int | None = None,
+        error_summary: str | None = None,
+        finished_at: str | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "call_id": self.call_id,
+            "parent_call_id": self.parent_call_id,
+            "source": self.source,
+            "caller_type": self.caller_type,
+            "client_id": self.client_id,
+            "lane": self.lane,
+            "runner": self.runner,
+            "model": self.model,
+            "session_id": self.session_id,
+            "status": status,
+            "input_tokens": input_tokens,
+            "cached_input_tokens": cached_input_tokens,
+            "output_tokens": output_tokens,
+            "duration_ms": duration_ms,
+            "error_summary": error_summary,
+            "metadata": dict(self.metadata),
+            "started_at": self.started_at,
+            "finished_at": finished_at,
+        }
+
+    def _dispatch(self, payload: dict[str, Any]) -> threading.Thread | None:
+        if not self._token:
+            return None
+
+        def _send() -> None:
+            try:
+                self._post_fn(self._endpoint, payload, self._token, self._timeout)
+            except Exception:
+                pass
+
+        thread = threading.Thread(
+            target=_send,
+            name=f"mypai-telemetry-{self.call_id[-6:]}",
+            daemon=True,
+        )
+        self._threads.append(thread)
+        thread.start()
+        return thread
+
+    def start(self) -> dict[str, Any]:
+        """Emit an asynchronous ``status="running"`` telemetry row (never blocks or raises)."""
+        self.started_at = _iso_utc_now()
+        self._started_monotonic = time.monotonic()
+        payload = self._build_payload(status="running")
+        self._dispatch(payload)
+        return payload
+
+    def finish(
+        self,
+        *,
+        status: Literal["done", "error", "cancelled"] = "done",
+        model: str | None = None,
+        session_id: str | None = None,
+        input_tokens: int | None = None,
+        cached_input_tokens: int | None = None,
+        output_tokens: int | None = None,
+        duration_ms: int | None = None,
+        error_summary: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        join_timeout: float = DEFAULT_FINISH_JOIN_SECONDS,
+    ) -> dict[str, Any]:
+        """Emit the terminal telemetry row and wait briefly for loopback flush."""
+        if model and model.strip():
+            self.model = model.strip()
+        if session_id and session_id.strip():
+            self.session_id = session_id.strip()
+        if metadata:
+            self.metadata.update(metadata)
+
+        elapsed_ms = (
+            max(0, int(duration_ms))
+            if duration_ms is not None
+            else max(0, int(round((time.monotonic() - self._started_monotonic) * 1000.0)))
+        )
+        clean_err = error_summary.strip()[:500] if error_summary and error_summary.strip() else None
+        payload = self._build_payload(
+            status=status,
+            input_tokens=input_tokens,
+            cached_input_tokens=cached_input_tokens,
+            output_tokens=output_tokens,
+            duration_ms=elapsed_ms,
+            error_summary=clean_err,
+            finished_at=_iso_utc_now(),
+        )
+        thread = self._dispatch(payload)
+        if thread is not None and join_timeout > 0:
+            thread.join(timeout=min(join_timeout, MAX_TELEMETRY_TIMEOUT_SECONDS))
+        return payload
+
+    def flush(self, timeout: float = 0.5) -> None:
+        """Wait up to *timeout* seconds for pending telemetry threads (mainly for tests)."""
+        deadline = time.monotonic() + max(0.0, timeout)
+        for thread in list(self._threads):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            thread.join(timeout=remaining)

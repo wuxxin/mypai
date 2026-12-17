@@ -198,6 +198,7 @@ class MediaPipeline:
                 url,
                 files=files,
                 data=data,
+                headers={"X-Client-Id": "mypai"},
                 timeout=self._cfg.whisper_timeout_seconds,
             )
             resp.raise_for_status()
@@ -251,6 +252,7 @@ class MediaPipeline:
         resp = await self._client.post(
             url,
             json=payload,
+            headers={"X-Client-Id": "mypai"},
             timeout=self._cfg.whisper_timeout_seconds,
         )
         resp.raise_for_status()

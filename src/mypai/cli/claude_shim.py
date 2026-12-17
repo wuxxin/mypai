@@ -3,48 +3,42 @@
 
 from __future__ import annotations
 
-import base64
-import binascii
 import json
 import os
-import shutil
-import signal
-import subprocess
 import sys
 import tempfile
-import threading
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from types import FrameType
 from typing import Any
+
+from mypai.cli.shim_common import (
+    CLOUD_PROVIDERS,
+    DEFAULT_EFFORT,
+    DEFAULT_MODEL,
+    EFFORT_MAP,
+    IMAGE_MEDIA_EXT,
+    LIFEOS_ROUTER_CLIENT_ID,
+    MAX_INLINE_PROMPT_BYTES,
+    MINIMAL_SYSTEM_PROMPT,
+    ROUTER_CLIENT_ID_ENV,
+    STOP_REASON_MAP,
+    OmpRunResult,
+    ParsedOmpResult,
+    ShimError,
+    TokenUsage,
+    build_isolated_omp_command,
+    find_omp_binary,
+    parse_omp_events,
+    resolve_effort,
+    resolve_model,
+    run_omp,
+    stage_base64_image,
+)
+from mypai.cli.telemetry import PARENT_CALL_ID_ENV, TurnTelemetry
 
 VERSION = "1.0.0"
 VERSION_BANNER = f"{VERSION} (claude-shim omp backend)"
-DEFAULT_MODEL = "llama.cpp/qwen3.8-flash-next"
-# Provider prefixes that must never reach a call: LifeOS names tiers ("sonnet", "haiku"), it does not
-# pick providers. An explicit id is honoured ONLY when its prefix is local, so a tier name can never
-# turn into a network call (the data-safety invariant this shim exists for).
-CLOUD_PROVIDERS: frozenset[str] = frozenset({"anthropic", "openai", "google", "gemini", "deepseek"})
-DEFAULT_EFFORT = "medium"
-MINIMAL_SYSTEM_PROMPT = "Follow the user prompt."
-MAX_INLINE_PROMPT_BYTES = 65_536
-
-EFFORT_MAP: dict[str, str] = {
-    "off": "off",
-    "none": "off",
-    "0": "off",
-    "minimal": "low",
-    "min": "low",
-    "low": "low",
-    "medium": "medium",
-    "med": "medium",
-    "high": "medium",
-    "xhigh": "xhigh",
-    "max": "xhigh",
-    "highest": "xhigh",
-    "auto": "auto",
-}
 
 TOOL_NAME_MAP: dict[str, str] = {
     "read": "read",
@@ -65,13 +59,6 @@ TOOL_NAME_MAP: dict[str, str] = {
     "askuserquestion": "ask",
 }
 
-IMAGE_MEDIA_EXT: dict[str, str] = {
-    "image/png": ".png",
-    "image/jpeg": ".jpg",
-    "image/gif": ".gif",
-    "image/webp": ".webp",
-}
-
 # LifeOS expects Claude Code's hook pipeline on calls that produce durable work. omp runs
 # every child with extension discovery off, so the bridge is offered per run instead: a
 # caller sets LIFEOS_BRIDGE=1 in its spawn environment and the shim appends an explicit
@@ -87,14 +74,6 @@ TRUTHY_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 # reads OMP_SESSION_ID; without one it reports the literal "omp"/"unknown" and LifeOS writes
 # land under STATE/*/unknown.json, so the shim mints a uuid per child.
 SESSION_ID_ENV = "OMP_SESSION_ID"
-
-STOP_REASON_MAP: dict[str, str] = {
-    "stop": "end_turn",
-    "length": "max_tokens",
-    "toolUse": "tool_use",
-    "error": "error",
-    "aborted": "aborted",
-}
 
 VALUE_FLAGS: frozenset[str] = frozenset(
     {
@@ -139,6 +118,8 @@ VALUE_FLAGS: frozenset[str] = frozenset(
         "--json-schema",
         "--system-prompt-snapshot",
         "--max-budget-usd",
+        "--source",
+        "--parent-call-id",
     }
 )
 
@@ -169,10 +150,6 @@ VALID_OUTPUT_FORMATS: frozenset[str] = frozenset({"json", "text", "stream-json"}
 VALID_INPUT_FORMATS: frozenset[str] = frozenset({"text", "stream-json"})
 
 
-class ShimError(Exception):
-    """Operational error surfaced as a Claude error envelope or stderr."""
-
-
 @dataclass
 class CliConfig:
     cli_model: str = ""
@@ -188,34 +165,11 @@ class CliConfig:
     disallowed_tools: list[str] = field(default_factory=list)
     session_id: str = ""
     agent_name: str = ""
+    source: str | None = None
+    parent_call_id: str | None = None
     positional_args: list[str] = field(default_factory=list)
     show_help: bool = False
     show_version: bool = False
-
-
-@dataclass
-class TokenUsage:
-    input_tokens: int = 0
-    cache_read_input_tokens: int = 0
-    cache_creation_input_tokens: int = 0
-    output_tokens: int = 0
-
-
-@dataclass
-class ParsedOmpResult:
-    assistant_text: str
-    model_name: str
-    stop_reason: str
-    found_assistant: bool
-    error_message: str
-    usage: TokenUsage
-
-
-@dataclass
-class OmpRunResult:
-    returncode: int
-    stdout: str
-    stderr: str
 
 
 def usage_text() -> str:
@@ -239,6 +193,8 @@ Options:
   --tools <tools>                           Tool allowlist (empty or "none" disables tools)
   --allowedTools <tools>                    Allowed tools list
   --disallowedTools <tools>                 Disallowed tools list
+  --source <str>                            Provenance source label
+  --parent-call-id <id>                     Parent turn telemetry call ID
   -h, --help                                Show this help message and exit
   -v, --version                             Show version and exit
 
@@ -281,6 +237,10 @@ def _apply_value_flag(config: CliConfig, flag: str, value: str) -> None:
         config.session_id = value.strip()
     elif flag in ("--agent", "--agent-type"):
         config.agent_name = value.strip()
+    elif flag == "--source":
+        config.source = value.strip() or None
+    elif flag == "--parent-call-id":
+        config.parent_call_id = value.strip() or None
 
 
 def parse_args(argv: list[str], *, stdin_is_tty: bool = True) -> CliConfig:
@@ -329,35 +289,6 @@ def parse_args(argv: list[str], *, stdin_is_tty: bool = True) -> CliConfig:
     return config
 
 
-def resolve_model(
-    cli_model: str = "", environ: dict[str, str] | os._Environ[str] | None = None
-) -> str:
-    """The model this run answers on.
-
-    Order: an explicit LOCAL provider id from --model (a caller that deliberately pinned one —
-    e.g. MemoryReviewer's `review_model`), then $LIFEOS_TOOLS_MODEL_NAME, then DEFAULT_MODEL.
-    Tier names and cloud prefixes never win: they stay role labels, so no LifeOS call can reach
-    a network lane from here.
-    """
-    env = os.environ if environ is None else environ
-    requested = (cli_model or "").strip()
-    if "/" in requested:
-        provider = requested.split("/", 1)[0].lower()
-        if provider not in CLOUD_PROVIDERS:
-            return requested
-    model = env.get("LIFEOS_TOOLS_MODEL_NAME", "").strip()
-    return model or DEFAULT_MODEL
-
-
-def resolve_effort(
-    cli_effort: str,
-    environ: dict[str, str] | os._Environ[str] | None = None,
-) -> str:
-    env = os.environ if environ is None else environ
-    raw = (env.get("LIFEOS_TOOLS_MODEL_EFFORT") or cli_effort or DEFAULT_EFFORT).strip().lower()
-    return EFFORT_MAP.get(raw, DEFAULT_EFFORT)
-
-
 def resolve_bridge_extension(
     environ: dict[str, str] | os._Environ[str] | None = None,
 ) -> str | None:
@@ -384,8 +315,10 @@ def new_session_id() -> str:
 def child_environment(
     session_id: str,
     environ: dict[str, str] | os._Environ[str] | None = None,
+    *,
+    call_id: str | None = None,
 ) -> dict[str, str]:
-    """The caller's environment (scrubbed keys stay scrubbed) plus the run's session id.
+    """The caller's environment (scrubbed keys stay scrubbed) plus session/router attribution.
 
     The bridge gate is deliberately NOT inherited. Inference hooks (`PromptProcessing`) call
     `Inference.ts`, which spawns `claude` again; inheriting the gate loads the bridge in every
@@ -398,6 +331,9 @@ def child_environment(
     env.pop(BRIDGE_PATH_ENV, None)
     env[SESSION_ID_ENV] = session_id
     env["OMP_EPHEMERAL"] = "1"
+    env[ROUTER_CLIENT_ID_ENV] = LIFEOS_ROUTER_CLIENT_ID
+    if call_id:
+        env[PARENT_CALL_ID_ENV] = call_id
     return env
 
 
@@ -583,20 +519,12 @@ def _decode_stream_json_stdin(stdin_text: str, temp_dir: Path) -> tuple[str, lis
                 if not isinstance(source, dict) or source.get("type") != "base64":
                     raise ShimError("Unsupported image block source in stream-json input")
                 media_type = str(source.get("media_type", "")).lower()
-                ext = IMAGE_MEDIA_EXT.get(media_type)
-                if not ext:
-                    raise ShimError(f"Unsupported inline image media type: {media_type}")
                 data_val = source.get("data")
                 if not isinstance(data_val, str) or not data_val:
                     raise ShimError("Missing base64 image payload in stream-json input")
-                try:
-                    raw_bytes = base64.b64decode(data_val, validate=True)
-                except (binascii.Error, ValueError) as exc:
-                    raise ShimError(f"Invalid base64 image payload: {exc}") from exc
-                img_path = temp_dir / f"image_{len(attachments)}{ext}"
-                img_path.write_bytes(raw_bytes)
-                img_path.chmod(0o600)
-                attachments.append(f"@{img_path}")
+                attachments.append(
+                    stage_base64_image(media_type, data_val, temp_dir, len(attachments))
+                )
 
         if line_texts:
             text_messages.append("".join(line_texts))
@@ -626,113 +554,6 @@ def prepare_prompt(
         raise ShimError("No prompt provided on stdin or positional arguments")
 
     return prompt_text, attachments
-
-
-def _to_nonneg_int(val: Any) -> int:
-    if isinstance(val, bool) or not isinstance(val, (int, float)):
-        return 0
-    return max(0, int(val))
-
-
-def parse_omp_events(raw_output: str, default_model: str) -> ParsedOmpResult:
-    assistant_text = ""
-    model_name = default_model
-    stop_reason = "end_turn"
-    found_assistant = False
-    error_message = ""
-    usage_totals = TokenUsage()
-
-    message_end_assistants: list[dict[str, Any]] = []
-    turn_end_assistants: list[dict[str, Any]] = []
-    agent_end_assistants: list[dict[str, Any]] = []
-
-    for raw_line in raw_output.splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(event, dict):
-            continue
-
-        event_type = event.get("type")
-        if event_type == "error":
-            err_val = event.get("error") or event.get("message") or "Unknown error"
-            error_message = str(err_val)
-        elif event_type == "message_end":
-            msg = event.get("message")
-            if isinstance(msg, dict) and msg.get("role") == "assistant":
-                message_end_assistants.append(msg)
-        elif event_type == "turn_end":
-            msg = event.get("message")
-            if isinstance(msg, dict) and msg.get("role") == "assistant":
-                turn_end_assistants.append(msg)
-        elif event_type == "agent_end":
-            msgs = event.get("messages")
-            if isinstance(msgs, list):
-                for item in msgs:
-                    if isinstance(item, dict) and item.get("role") == "assistant":
-                        agent_end_assistants.append(item)
-
-    assistant_messages = message_end_assistants or turn_end_assistants or agent_end_assistants
-
-    for msg in assistant_messages:
-        content = msg.get("content", [])
-        text_parts: list[str] = []
-        if isinstance(content, list):
-            for part in content:
-                if isinstance(part, dict):
-                    if part.get("type") == "text":
-                        text_parts.append(str(part.get("text", "")))
-                elif isinstance(part, str):
-                    text_parts.append(part)
-        elif isinstance(content, str):
-            text_parts.append(content)
-
-        if text_parts:
-            assistant_text = "".join(text_parts)
-            found_assistant = True
-
-        usage = msg.get("usage")
-        if isinstance(usage, dict):
-            usage_totals.input_tokens += _to_nonneg_int(
-                usage.get("input", usage.get("inputTokens", 0))
-            )
-            usage_totals.cache_read_input_tokens += _to_nonneg_int(
-                usage.get("cacheRead", usage.get("cacheReadInputTokens", 0))
-            )
-            usage_totals.cache_creation_input_tokens += _to_nonneg_int(
-                usage.get("cacheWrite", usage.get("cacheCreationInputTokens", 0))
-            )
-            usage_totals.output_tokens += _to_nonneg_int(
-                usage.get("output", usage.get("outputTokens", 0))
-            )
-
-        prov = msg.get("provider")
-        mod = msg.get("model")
-        if isinstance(prov, str) and prov and isinstance(mod, str) and mod and "/" not in mod:
-            model_name = f"{prov}/{mod}"
-        elif isinstance(mod, str) and mod:
-            model_name = mod
-
-        sr = msg.get("stopReason")
-        if isinstance(sr, str) and sr:
-            stop_reason = STOP_REASON_MAP.get(sr, sr)
-            if sr in ("error", "aborted"):
-                msg_err = msg.get("errorMessage")
-                if isinstance(msg_err, str) and msg_err and not error_message:
-                    error_message = msg_err
-
-    return ParsedOmpResult(
-        assistant_text=assistant_text,
-        model_name=model_name,
-        stop_reason=stop_reason,
-        found_assistant=found_assistant,
-        error_message=error_message,
-        usage=usage_totals,
-    )
 
 
 def build_success_envelope(
@@ -836,69 +657,6 @@ def emit_error(
     return 1
 
 
-def run_omp(
-    cmd: list[str],
-    prompt_text: str,
-    env: dict[str, str] | None = None,
-) -> OmpRunResult:
-    try:
-        proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=env,
-        )
-    except OSError as exc:
-        return OmpRunResult(returncode=127, stdout="", stderr=str(exc))
-
-    received_signal: int | None = None
-
-    def _terminate_child() -> None:
-        if proc.poll() is not None:
-            return
-        proc.terminate()
-        try:
-            proc.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
-
-    def _on_signal(signum: int, _frame: FrameType | None) -> None:
-        nonlocal received_signal
-        received_signal = signum
-        _terminate_child()
-
-    install_signals = threading.current_thread() is threading.main_thread()
-    prev_sigterm = signal.getsignal(signal.SIGTERM) if install_signals else None
-    prev_sigint = signal.getsignal(signal.SIGINT) if install_signals else None
-    if install_signals:
-        signal.signal(signal.SIGTERM, _on_signal)
-        signal.signal(signal.SIGINT, _on_signal)
-
-    try:
-        stdout, stderr = proc.communicate(input=prompt_text)
-    except BaseException:
-        _terminate_child()
-        raise
-    finally:
-        if install_signals:
-            signal.signal(signal.SIGTERM, prev_sigterm)
-            signal.signal(signal.SIGINT, prev_sigint)
-
-    if received_signal is not None:
-        return OmpRunResult(
-            returncode=128 + received_signal,
-            stdout=stdout,
-            stderr=stderr or f"Terminated by signal {received_signal}",
-        )
-
-    return OmpRunResult(returncode=proc.returncode, stdout=stdout, stderr=stderr)
-
-
 def build_omp_command(
     omp_bin: str,
     target_model: str,
@@ -911,37 +669,17 @@ def build_omp_command(
     session_id: str | None = None,
     agent_name: str | None = None,
 ) -> list[str]:
-    args = [
+    return build_isolated_omp_command(
         omp_bin,
-        "-p",
-        "--no-session",
-        "--no-skills",
-        "--no-rules",
-        "--no-title",
-        "--no-judge",
-        "--no-spotlight",
-        "--only-mcp=local-tools",
-        "--no-extensions",
-        "--no-context-files",
-        "--profile=isolated",
-        "--mode=json",
-        f"--model={target_model}",
-        f"--thinking={target_effort}",
-    ]
-    if session_id:
-        args.append(f"--session-id={session_id}")
-    if agent_name:
-        args.append(f"--agent-name={agent_name}")
-    if bridge_extension:
-        # omp honors an explicit -e with --no-extensions, so a caller's opt-in restores hook
-        # dispatch for this run alone; skills, rules, context files and session state stay off.
-        args += ["-e", bridge_extension]
-        if tool_args == ["--no-tools"]:
-            # omp refuses --no-tools together with -e: a --no-tools session loads no extensions,
-            # so an explicit one would be silently ignored (cli/args.ts). `--tools=` is the same
-            # empty built-in surface and pairs with -e; the bridge registers hooks only, no tools.
-            tool_args = ["--tools="]
-    return [*args, *tool_args, *prompt_flags, *attachment_args]
+        target_model,
+        target_effort,
+        tool_args,
+        prompt_flags,
+        attachment_args,
+        bridge_extension,
+        session_id=session_id,
+        agent_name=agent_name,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -974,13 +712,28 @@ def main(argv: list[str] | None = None) -> int:
     tool_args = resolve_tool_args(config.tools_flag, config.allowed_tools, config.disallowed_tools)
 
     stdin_text = "" if stdin_is_tty else sys.stdin.read()
+    sid = config.session_id or new_session_id()
+    telemetry = TurnTelemetry(
+        runner="claude-shim",
+        lane="local",
+        source=config.source,
+        parent_call_id=config.parent_call_id,
+        client_id=LIFEOS_ROUTER_CLIENT_ID,
+        model=target_model,
+        session_id=sid,
+        metadata={
+            "requested_model": config.cli_model or None,
+            "effort": target_effort,
+            "agent_name": config.agent_name or None,
+        },
+    )
 
     try:
         with tempfile.TemporaryDirectory(prefix="claude-shim-") as tmp:
             temp_dir = Path(tmp)
             prompt_flags = resolve_prompt_flags(config, temp_dir)
             prompt_text, attachment_args = prepare_prompt(config, stdin_text, temp_dir)
-            omp_bin = shutil.which("omp")
+            omp_bin = find_omp_binary()
             if not omp_bin:
                 return emit_error(
                     config.output_format,
@@ -989,8 +742,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
             # Opt-in hook bridge + a session id unified across omp (--session-id) and bridge env.
             bridge_extension = resolve_bridge_extension()
-            sid = config.session_id or new_session_id()
-            child_env = child_environment(sid)
+            child_env = child_environment(sid, call_id=telemetry.call_id)
             cmd = build_omp_command(
                 omp_bin,
                 target_model,
@@ -1002,6 +754,7 @@ def main(argv: list[str] | None = None) -> int:
                 session_id=sid,
                 agent_name=config.agent_name or None,
             )
+            telemetry.start()
             run_res = run_omp(cmd, prompt_text, child_env)
     except ShimError as exc:
         return emit_error(config.output_format, str(exc), model_name=target_model)
@@ -1020,7 +773,26 @@ def main(argv: list[str] | None = None) -> int:
             or stderr_text
             or f"omp process failed with exit code {run_res.returncode}"
         )
+        status = (
+            "cancelled" if run_res.returncode >= 128 or parsed.stop_reason == "aborted" else "error"
+        )
+        telemetry.finish(
+            status=status,
+            model=parsed.model_name,
+            input_tokens=parsed.usage.input_tokens,
+            cached_input_tokens=parsed.usage.cache_read_input_tokens,
+            output_tokens=parsed.usage.output_tokens,
+            error_summary=err,
+        )
         return emit_error(config.output_format, err, model_name=parsed.model_name)
+
+    telemetry.finish(
+        status="done",
+        model=parsed.model_name,
+        input_tokens=parsed.usage.input_tokens,
+        cached_input_tokens=parsed.usage.cache_read_input_tokens,
+        output_tokens=parsed.usage.output_tokens,
+    )
 
     if config.output_format == "text":
         print(parsed.assistant_text)
@@ -1031,6 +803,52 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(build_success_envelope(parsed)))
 
     return 0
+
+
+__all__ = [
+    "BOOL_FLAGS",
+    "BRIDGE_PATH_ENV",
+    "BRIDGE_REQUEST_ENV",
+    "CLOUD_PROVIDERS",
+    "CliConfig",
+    "DEFAULT_BRIDGE_EXTENSION",
+    "DEFAULT_EFFORT",
+    "DEFAULT_MODEL",
+    "EFFORT_MAP",
+    "IMAGE_MEDIA_EXT",
+    "MAX_INLINE_PROMPT_BYTES",
+    "MINIMAL_SYSTEM_PROMPT",
+    "OmpRunResult",
+    "ParsedOmpResult",
+    "SESSION_ID_ENV",
+    "STOP_REASON_MAP",
+    "ShimError",
+    "TOOL_NAME_MAP",
+    "TRUTHY_VALUES",
+    "TokenUsage",
+    "VALID_INPUT_FORMATS",
+    "VALID_OUTPUT_FORMATS",
+    "VALUE_FLAGS",
+    "VERSION",
+    "VERSION_BANNER",
+    "build_omp_command",
+    "build_success_envelope",
+    "child_environment",
+    "emit_error",
+    "format_stream_json_success",
+    "main",
+    "new_session_id",
+    "parse_args",
+    "parse_omp_events",
+    "prepare_prompt",
+    "resolve_bridge_extension",
+    "resolve_effort",
+    "resolve_model",
+    "resolve_prompt_flags",
+    "resolve_tool_args",
+    "run_omp",
+    "usage_text",
+]
 
 
 if __name__ == "__main__":

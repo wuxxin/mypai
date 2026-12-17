@@ -290,6 +290,7 @@ async def embed_text(
         resp = await client.post(
             url,
             json={"model": config.chat_embedding_model, "input": clean[:8000]},
+            headers={"X-Client-Id": "mypai"},
             timeout=10.0,
         )
         resp.raise_for_status()
@@ -370,6 +371,7 @@ async def summarize_transcript_via_router(
                     {"role": "user", "content": clean_transcript[:12000]},
                 ],
             },
+            headers={"X-Client-Id": "mypai"},
             timeout=DEFAULT_HTTP_TIMEOUT_SECONDS,
         )
         resp.raise_for_status()

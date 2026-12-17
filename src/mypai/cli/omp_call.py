@@ -24,6 +24,12 @@ from mypai.cli.common import (
     is_inside_sandbox,
     reexec_in_sandbox,
 )
+from mypai.cli.shim_common import (
+    LIFEOS_ROUTER_CLIENT_ID,
+    ROUTER_CLIENT_ID_ENV,
+    parse_omp_events,
+)
+from mypai.cli.telemetry import PARENT_CALL_ID_ENV, TurnTelemetry
 from mypai.defaults import default_lifeos_cwd, default_lifeos_dir
 
 _EPHEMERAL_SYMLINKS = (
@@ -64,6 +70,8 @@ Options:
   --append-prompt-text TEXT   Append inline text to system prompt (repeatable)
   --fallback TEXT             Fallback text for --workflow when assistant emits no text
   --trace FILE                Write raw JSONL output to FILE in --workflow mode
+  --source VAL                Provenance source label (default: $MYPAI_CALLER_SOURCE)
+  --parent-call-id VAL        Parent turn telemetry call ID (default: $MYPAI_PARENT_CALL_ID)
   --omp-arg ARG               Extra argument forwarded to omp (repeatable)
   -h, --help                  Show this help
 """
@@ -88,6 +96,8 @@ class OmpCallOptions:
     append_prompt_texts: list[str] = field(default_factory=list)
     fallback: str = ""
     trace_file: str | None = None
+    source: str | None = None
+    parent_call_id: str | None = None
     extra_omp_args: list[str] = field(default_factory=list)
     passthrough: list[str] = field(default_factory=list)
     show_help: bool = False
@@ -162,6 +172,14 @@ def parse_args(argv: list[str]) -> OmpCallOptions:
             opts.fallback = _need_val(arg)
         elif arg == "--trace":
             opts.trace_file = _need_val(arg)
+        elif arg == "--source":
+            opts.source = _need_val(arg).strip() or None
+        elif arg.startswith("--source="):
+            opts.source = arg.split("=", 1)[1].strip() or None
+        elif arg == "--parent-call-id":
+            opts.parent_call_id = _need_val(arg).strip() or None
+        elif arg.startswith("--parent-call-id="):
+            opts.parent_call_id = arg.split("=", 1)[1].strip() or None
         elif arg == "--omp-arg":
             opts.extra_omp_args.append(_need_val(arg))
         else:
@@ -282,6 +300,22 @@ _OMP_VALUE_FLAGS = frozenset(
 )
 
 
+def _extract_flag_value(args: list[str], names: tuple[str, ...]) -> str | None:
+    i = 0
+    n = len(args)
+    while i < n:
+        tok = args[i]
+        if tok == "--":
+            break
+        for name in names:
+            if tok == name and i + 1 < n:
+                return args[i + 1].strip() or None
+            if tok.startswith(f"{name}="):
+                return tok.split("=", 1)[1].strip() or None
+        i += 1
+    return None
+
+
 def _resolve_workflow_prompt(opts: OmpCallOptions) -> tuple[str, list[str]]:
     """Extract workflow prompt from positional args or stdin, preserving flag args."""
     flags: list[str] = list(opts.extra_omp_args)
@@ -380,7 +414,15 @@ def main(argv: list[str] | None = None) -> int:
         or "--print" in opts.passthrough
     )
     caller_type = infer_caller_type(workflow=opts.workflow, headless=headless_hint)
+    incoming_source = (env.get("MYPAI_CALLER_SOURCE") or "").strip()
     env.update(build_caller_env(harness="omp", caller_type=caller_type, llm=opts.llm_mode))
+    if opts.source:
+        env["MYPAI_CALLER_SOURCE"] = opts.source
+    telemetry_source = opts.source or incoming_source or env["MYPAI_CALLER_SOURCE"]
+    if opts.llm_mode == "local" and opts.lifeos:
+        current_client = (env.get(ROUTER_CLIENT_ID_ENV) or "").strip()
+        if not current_client or current_client == "omp":
+            env[ROUTER_CLIENT_ID_ENV] = LIFEOS_ROUTER_CLIENT_ID
     if opts.peers_role:
         env["PEERS_ROLE"] = opts.peers_role
     elif caller_type == "interactive-terminal":
@@ -427,9 +469,31 @@ def main(argv: list[str] | None = None) -> int:
                 prompt_file.write_text(prompt_text, encoding="utf-8")
                 cmd.extend(["--append-system-prompt", str(prompt_file)])
 
+            req_model = _extract_flag_value(
+                [*opts.extra_omp_args, *opts.passthrough], ("-m", "--model")
+            )
+            telemetry = TurnTelemetry(
+                runner="omp-call",
+                lane="local" if opts.llm_mode == "local" else "cloud",
+                source=telemetry_source,
+                parent_call_id=opts.parent_call_id,
+                caller_type=caller_type,
+                client_id=env.get(ROUTER_CLIENT_ID_ENV),
+                model=req_model,
+                session_id=opts.session_id,
+                metadata={
+                    "lifeos": opts.lifeos,
+                    "workflow": opts.workflow,
+                    "ephemeral": opts.ephemeral,
+                },
+                environ=env,
+            )
+            env[PARENT_CALL_ID_ENV] = telemetry.call_id
+
             if opts.workflow:
                 workflow_prompt, extra_flags = _resolve_workflow_prompt(opts)
                 cmd.extend(["-p", "--mode=json", *extra_flags])
+                telemetry.start()
                 proc = subprocess.run(
                     cmd,
                     input=workflow_prompt,
@@ -444,6 +508,19 @@ def main(argv: list[str] | None = None) -> int:
                     trace_path.write_text(proc.stdout, encoding="utf-8")
                 if proc.stderr:
                     sys.stderr.write(proc.stderr)
+                parsed = parse_omp_events(proc.stdout, req_model or "")
+                telemetry.finish(
+                    status="done" if proc.returncode == 0 else "error",
+                    model=parsed.model_name or req_model,
+                    input_tokens=parsed.usage.input_tokens,
+                    cached_input_tokens=parsed.usage.cache_read_input_tokens,
+                    output_tokens=parsed.usage.output_tokens,
+                    error_summary=(
+                        parsed.error_message or proc.stderr.strip() or f"exit {proc.returncode}"
+                    )
+                    if proc.returncode != 0
+                    else None,
+                )
                 if proc.returncode != 0:
                     return proc.returncode
                 extracted = extract_omp_json_text(proc.stdout)
@@ -455,7 +532,14 @@ def main(argv: list[str] | None = None) -> int:
 
             cmd.extend(opts.extra_omp_args)
             cmd.extend(opts.passthrough)
+            telemetry.start()
             proc = subprocess.run(cmd, env=env, check=False)
+            telemetry.finish(
+                status="done" if proc.returncode == 0 else "error",
+                error_summary=f"omp exited with code {proc.returncode}"
+                if proc.returncode != 0
+                else None,
+            )
             return proc.returncode
         except (FileNotFoundError, ValueError) as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
@@ -464,6 +548,8 @@ def main(argv: list[str] | None = None) -> int:
             shutil.rmtree(tmpdir, ignore_errors=True)
 
     # Non-ephemeral interactive or RPC mode: exec directly so parent gets the real omp PID.
+    if opts.parent_call_id:
+        env[PARENT_CALL_ID_ENV] = opts.parent_call_id
     if prompt_text:
         fd = os.memfd_create("mypai-omp-prompt")
         os.write(fd, prompt_text.encode("utf-8"))

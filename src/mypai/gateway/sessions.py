@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from mypai.gateway.backends import ChatController
@@ -25,6 +27,35 @@ if TYPE_CHECKING:
     from mypai.gateway.presence import PrincipalPresenceState
 
 log = logging.getLogger(__name__)
+
+GATEWAY_ROUTER_CLIENT_ID = "mypai"
+
+
+def _bind_router_client_id(
+    rpc: OmpRpcProcess,
+    client_id: str = GATEWAY_ROUTER_CLIENT_ID,
+) -> None:
+    """Ensure child processes spawned by *rpc* export ``MYPAI_ROUTER_CLIENT_ID=mypai``."""
+    transport = rpc._transport
+    orig_start = transport.start
+
+    async def _start_with_client_id(
+        cmd: list[str],
+        *,
+        cwd: str | Path | None = None,
+        env: dict[str, str] | None = None,
+        headless_notifications: bool = True,
+    ) -> asyncio.subprocess.Process:
+        child_env = dict(os.environ) if env is None else dict(env)
+        child_env["MYPAI_ROUTER_CLIENT_ID"] = client_id
+        return await orig_start(
+            cmd,
+            cwd=cwd,
+            env=child_env,
+            headless_notifications=headless_notifications,
+        )
+
+    setattr(transport, "start", _start_with_client_id)
 
 
 class SessionDisabledError(RuntimeError):
@@ -158,6 +189,7 @@ class ManagedAgentSession:
             on_unexpected_exit=self._on_unexpected_exit,
             on_idle=lambda: self.close_session(reason="idle"),
         )
+        _bind_router_client_id(self._rpc)
         self._rpc_seq: int = 0
         self._turn_done: asyncio.Future[dict[str, Any]] | None = None
         self._turn_req_id: str | None = None
@@ -403,6 +435,7 @@ class NamedSessionManager:
                     informs=informs,
                     presence=presence,
                 )
+                _bind_router_client_id(ctrl._rpc)
                 self._sessions[spec.name] = ctrl
                 self._primary_chat = ctrl
             else:

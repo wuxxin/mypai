@@ -5,7 +5,7 @@ set -euo pipefail
 # Usage: workflow-inform [--step STEP_NAME] [--title TITLE] [--body TEXT] [--voice-text TEXT] [principal-inform args...]
 
 step_name="inform"
-dag_name="${DAG_NAME:-dagu}"
+dag_name="${DAG_NAME:-workflow}"
 dag_run_id="${DAG_RUN_ID:-manual}"
 gateway_url="${PRINCIPAL_GATEWAY_URL:-http://127.0.0.1:22085}"
 pass_args=()
@@ -45,16 +45,16 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-export MYPAI_CALLER_SOURCE="$$/dagu"
+export MYPAI_CALLER_SOURCE="$$/workflow"
 export MYPAI_CALLER_TYPE="workflow"
-export MYPAI_SESSION_ID="${MYPAI_SESSION_ID:-dagu:${dag_name}:${dag_run_id}}"
+export MYPAI_SESSION_ID="${MYPAI_SESSION_ID:-workflow:${dag_name}:${dag_run_id}}"
 export MYPAI_SESSION_TITLE="${MYPAI_SESSION_TITLE:-${dag_name} (${step_name})}"
 
 cmd=(
     "${WORKFLOW_INFORM_BIN:-principal-inform}"
     --gateway-url "$gateway_url"
-    --source "dagu:${dag_name}"
-    --idempotency-key "dagu:${dag_name}:${dag_run_id}:${step_name}"
+    --source "workflow:${dag_name}"
+    --idempotency-key "workflow:${dag_name}:${dag_run_id}:${step_name}"
 )
 if [[ "$has_title" -eq 1 && -n "$dag_run_id" ]]; then
     cmd+=(--field "Run=${dag_run_id}")

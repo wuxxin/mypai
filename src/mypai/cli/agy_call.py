@@ -15,12 +15,14 @@ from pathlib import Path
 
 from mypai.cli.common import (
     build_caller_env,
+    extract_agy_stream_json_meta,
     extract_agy_stream_json_text,
     find_real_binary,
     infer_caller_type,
     is_inside_sandbox,
     reexec_in_sandbox,
 )
+from mypai.cli.telemetry import PARENT_CALL_ID_ENV, ROUTER_CLIENT_ID_ENV, TurnTelemetry
 
 _USAGE = """Usage: agy-call [options] [-- <agy-args...>]
 
@@ -32,6 +34,8 @@ Options:
   --dangerously-skip-permissions  Forward --dangerously-skip-permissions to agy
   --fallback TEXT                 Fallback text for --workflow when agy emits no result text
   --trace FILE                    Write raw JSONL output to FILE in --workflow mode
+  --source VAL                    Provenance source label (default: $MYPAI_CALLER_SOURCE)
+  --parent-call-id VAL            Parent turn telemetry call ID (default: $MYPAI_PARENT_CALL_ID)
   --agy-arg ARG                   Extra argument forwarded to agy (repeatable)
   -h, --help                      Show this help
 """
@@ -46,6 +50,8 @@ class AgyCallOptions:
     skip_permissions: bool = False
     fallback: str = ""
     trace_file: str | None = None
+    source: str | None = None
+    parent_call_id: str | None = None
     extra_agy_args: list[str] = field(default_factory=list)
     passthrough: list[str] = field(default_factory=list)
     show_help: bool = False
@@ -87,6 +93,14 @@ def parse_args(argv: list[str]) -> AgyCallOptions:
             opts.fallback = _need_val(arg)
         elif arg == "--trace":
             opts.trace_file = _need_val(arg)
+        elif arg == "--source":
+            opts.source = _need_val(arg).strip() or None
+        elif arg.startswith("--source="):
+            opts.source = arg.split("=", 1)[1].strip() or None
+        elif arg == "--parent-call-id":
+            opts.parent_call_id = _need_val(arg).strip() or None
+        elif arg.startswith("--parent-call-id="):
+            opts.parent_call_id = arg.split("=", 1)[1].strip() or None
         elif arg == "--agy-arg":
             opts.extra_agy_args.append(_need_val(arg))
         else:
@@ -120,6 +134,22 @@ _AGY_VALUE_FLAGS = frozenset(
         "--settings",
     }
 )
+
+
+def _extract_flag_value(args: list[str], names: tuple[str, ...]) -> str | None:
+    i = 0
+    n = len(args)
+    while i < n:
+        tok = args[i]
+        if tok == "--":
+            break
+        for name in names:
+            if tok == name and i + 1 < n:
+                return args[i + 1].strip() or None
+            if tok.startswith(f"{name}="):
+                return tok.split("=", 1)[1].strip() or None
+        i += 1
+    return None
 
 
 def _resolve_workflow_prompt(opts: AgyCallOptions) -> tuple[str, list[str]]:
@@ -203,7 +233,11 @@ def main(argv: list[str] | None = None) -> int:
         or "acp" in opts.passthrough
     )
     caller_type = infer_caller_type(workflow=opts.workflow, headless=headless_hint)
+    incoming_source = (env.get("MYPAI_CALLER_SOURCE") or "").strip()
     env.update(build_caller_env(harness="agy", caller_type=caller_type, llm="cloud"))
+    if opts.source:
+        env["MYPAI_CALLER_SOURCE"] = opts.source
+    telemetry_source = opts.source or incoming_source or env["MYPAI_CALLER_SOURCE"]
 
     cmd: list[str] = [agy_bin]
     if opts.ephemeral:
@@ -215,6 +249,19 @@ def main(argv: list[str] | None = None) -> int:
         except ValueError as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 2
+        req_model = _extract_flag_value(extra_flags, ("-m", "--model"))
+        telemetry = TurnTelemetry(
+            runner="agy-call",
+            lane="cloud",
+            source=telemetry_source,
+            parent_call_id=opts.parent_call_id,
+            caller_type=caller_type,
+            client_id=env.get(ROUTER_CLIENT_ID_ENV),
+            model=req_model,
+            metadata={"workflow": True, "ephemeral": opts.ephemeral},
+            environ=env,
+        )
+        env[PARENT_CALL_ID_ENV] = telemetry.call_id
         cmd.extend(
             [
                 "--output-format",
@@ -227,6 +274,7 @@ def main(argv: list[str] | None = None) -> int:
                 workflow_prompt,
             ]
         )
+        telemetry.start()
         proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
         if opts.trace_file:
             trace_path = Path(opts.trace_file).expanduser()
@@ -234,6 +282,17 @@ def main(argv: list[str] | None = None) -> int:
             trace_path.write_text(proc.stdout, encoding="utf-8")
         if proc.stderr:
             sys.stderr.write(proc.stderr)
+        meta = extract_agy_stream_json_meta(proc.stdout)
+        telemetry.finish(
+            status="done" if proc.returncode == 0 else "error",
+            model=meta["model"] or req_model,
+            input_tokens=meta["input_tokens"],
+            cached_input_tokens=meta["cached_input_tokens"],
+            output_tokens=meta["output_tokens"],
+            error_summary=(proc.stderr.strip() or f"agy exited with code {proc.returncode}")
+            if proc.returncode != 0
+            else None,
+        )
         if proc.returncode != 0:
             return proc.returncode
         extracted = extract_agy_stream_json_text(proc.stdout)
@@ -243,6 +302,8 @@ def main(argv: list[str] | None = None) -> int:
             print(opts.fallback)
         return 0
 
+    if opts.parent_call_id:
+        env[PARENT_CALL_ID_ENV] = opts.parent_call_id
     if opts.skip_permissions:
         cmd.append("--dangerously-skip-permissions")
     cmd.extend(opts.extra_agy_args)

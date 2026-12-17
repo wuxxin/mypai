@@ -5,7 +5,7 @@ providers:
     auth: none
     api: openai-completions
     headers:
-      x-client-id: oh-my-pi
+      x-client-id: MYPAI_ROUTER_CLIENT_ID
     models:
       - id: qwen3.8-flash-next
         name: qw3.8fn

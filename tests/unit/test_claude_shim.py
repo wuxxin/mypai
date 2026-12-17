@@ -703,3 +703,106 @@ def test_session_id_and_agent_name_forwarded() -> None:
     )
     assert "--session-id=custom-sid-123" in cmd
     assert "--agent-name=reviewer" in cmd
+
+
+def test_source_parent_call_id_router_client_id_and_telemetry(tmp_path: Path) -> None:
+    import http.server
+    import threading
+    from typing import Any
+
+    cfg = shim.parse_args(
+        ["--print", "--source", "lifeos:judge", "--parent-call-id", "CL-root-1", "hi"]
+    )
+    assert cfg.source == "lifeos:judge"
+    assert cfg.parent_call_id == "CL-root-1"
+
+    child_env = shim.child_environment("sid-abc", {"PATH": "/usr/bin"}, call_id="CL-child-1")
+    assert child_env["MYPAI_ROUTER_CLIENT_ID"] == "lifeos"
+    assert child_env["MYPAI_PARENT_CALL_ID"] == "CL-child-1"
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    capture_file = tmp_path / "captured.json"
+    _write_fake_omp(
+        bin_dir,
+        f"""#!/usr/bin/env python3
+import json, os, pathlib
+pathlib.Path({str(capture_file)!r}).write_text(json.dumps({{
+    "router_client_id": os.environ.get("MYPAI_ROUTER_CLIENT_ID"),
+    "parent_call_id": os.environ.get("MYPAI_PARENT_CALL_ID"),
+}}))
+print(json.dumps({{
+    "type": "message_end",
+    "message": {{
+        "role": "assistant",
+        "provider": "llama.cpp",
+        "model": "qwen3.8-flash-next",
+        "content": [{{"type": "text", "text": "telemetry ok"}}],
+        "usage": {{"input": 25, "cacheRead": 5, "cacheWrite": 0, "output": 10}},
+        "stopReason": "stop",
+    }},
+}}))
+""",
+    )
+
+    posts: list[dict[str, Any]] = []
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            posts.append(json.loads(self.rfile.read(length).decode("utf-8")))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        env = os.environ.copy()
+        env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+        env["PI_OMP_PATH"] = str(bin_dir / "omp")
+        env["PRINCIPAL_GATEWAY_URL"] = f"http://127.0.0.1:{port}"
+        env["PRINCIPAL_GATEWAY_TOKEN"] = "tok-claude"
+        res = subprocess.run(
+            [
+                sys.executable,
+                str(SHIM_PATH),
+                "--print",
+                "--output-format",
+                "text",
+                "--source",
+                "lifeos:judge",
+                "--parent-call-id",
+                "CL-root-1",
+                "hi",
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        assert res.returncode == 0, res.stderr
+        assert res.stdout.strip() == "telemetry ok"
+
+        cap = json.loads(capture_file.read_text(encoding="utf-8"))
+        assert cap["router_client_id"] == "lifeos"
+        assert cap["parent_call_id"].startswith("CL-")
+
+        done = [p for p in posts if p.get("status") == "done"]
+        assert len(done) == 1
+        assert done[0]["runner"] == "claude-shim"
+        assert done[0]["lane"] == "local"
+        assert done[0]["client_id"] == "lifeos"
+        assert done[0]["source"] == "lifeos:judge"
+        assert done[0]["parent_call_id"] == "CL-root-1"
+        assert done[0]["call_id"] == cap["parent_call_id"]
+        assert done[0]["input_tokens"] == 25
+        assert done[0]["cached_input_tokens"] == 5
+        assert done[0]["output_tokens"] == 10
+    finally:
+        server.shutdown()
+        server.server_close()

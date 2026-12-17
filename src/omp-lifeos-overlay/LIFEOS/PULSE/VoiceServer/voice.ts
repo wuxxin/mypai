@@ -441,7 +441,7 @@ async function generateLocalSpeech(text: string, entry: VoiceEntry | undefined):
   const plain = pronounce(stripVoiceTags(text).trim(), pronunciations())
   const res = await fetch(`${speechBaseUrl()}/audio/speech`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", "X-Client-Id": "pulse" },
     body: JSON.stringify({
       model: moduleConfig.speech_model || DEFAULT_SPEECH_MODEL,
       input: plain,
