@@ -49,6 +49,10 @@ class DesktopBridgeClient:
             log.debug("Desktop bridge GET %s unavailable: %s", path, exc)
             return None
 
+    async def get_presence(self) -> dict[str, Any] | None:
+        """Query `GET /v1/presence` on mypai-desktop-bridge to hydrate initial presence on gateway boot."""
+        return await self._get("/v1/presence")
+
     async def get_mypai_units(self) -> dict[str, Any] | None:
         """Query `GET /v1/mypai` on mypai-desktop-bridge for `mypai.target` units & timers."""
         return await self._get("/v1/mypai")

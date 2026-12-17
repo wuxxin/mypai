@@ -226,6 +226,18 @@ def build_app(
         )
         await db.connect()
         await presence.load_persisted_state()
+        try:
+            desktop_snap = await routing.desktop_bridge.get_presence()
+            if isinstance(desktop_snap, dict):
+                presence.update_desktop_state(
+                    active=bool(desktop_snap.get("active", False)),
+                    idle_ms=int(desktop_snap.get("idle_ms", 0)),
+                    locked=bool(desktop_snap.get("locked", False)),
+                    dnd=bool(desktop_snap.get("dnd", False)),
+                    connected=bool(desktop_snap.get("connected", True)),
+                )
+        except Exception:
+            log.debug("Initial desktop-bridge presence pull skipped", exc_info=True)
         await informs.load_state()
         try:
             await db.prune_expired_gateway_events()

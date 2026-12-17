@@ -1312,3 +1312,44 @@ async def test_desktop_inspector_units_and_proc_tree(tmp_path: Any) -> None:
     assert len(procs["tree"]) == 1
     assert procs["tree"][0]["pid"] == 100
     assert procs["tree"][0]["children"][0]["pid"] == 101
+
+
+@pytest.mark.asyncio
+async def test_desktop_bridge_startup_retry_and_client_get_presence(tmp_path: Path) -> None:
+    """When gateway starts after bridge, bounded startup retry succeeds and client can pull /v1/presence."""
+    attempts = {"count": 0}
+    pushed_payloads: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/presence/desktop":
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                return httpx.Response(503, json={"error": "gateway starting"})
+            pushed_payloads.append(json.loads(request.content))
+            return httpx.Response(200, json={"ok": True})
+        return httpx.Response(404)
+
+    dbus = FakeDbusBackend()
+    http_client = httpx.AsyncClient(
+        base_url="http://127.0.0.1:22085",
+        transport=httpx.MockTransport(handler),
+    )
+    bridge = DesktopBridgeService(
+        gateway_url="http://127.0.0.1:22085",
+        callback_token="cb-tok",
+        dbus_backend=dbus,
+        http_client=http_client,
+        attachments_dir=tmp_path / "att",
+    )
+    await bridge.sync_presence(force_push=True)
+    assert bridge._last_pushed is None  # first attempt failed with 503
+    await bridge._retry_initial_presence_push(delays=(0.01, 0.01))
+    assert bridge._last_pushed is not None
+    assert len(pushed_payloads) == 1
+    assert pushed_payloads[0]["connected"] is True
+    assert pushed_payloads[0]["active"] is True
+    await http_client.aclose()
+
+    # DesktopBridgeClient.get_presence() queries GET /v1/presence over UDS
+    client = DesktopBridgeClient(tmp_path / "missing.sock")
+    assert await client.get_presence() is None

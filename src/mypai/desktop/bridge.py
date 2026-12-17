@@ -187,6 +187,7 @@ class DesktopBridgeService:
         self._req_to_nid: dict[str, int] = {}
         self._open_dialog_procs: dict[str, asyncio.subprocess.Process] = {}
         self._open_dialog_tasks: dict[str, asyncio.Task[None]] = {}
+        self._startup_sync_task: asyncio.Task[None] | None = None
 
     @property
     def presence(self) -> DesktopPresenceSnapshot:
@@ -207,8 +208,30 @@ class DesktopBridgeService:
         connected = await self._dbus.connect()
         self._presence.connected = connected
         await self.sync_presence(force_push=True)
+        if self._last_pushed is None:
+            self._startup_sync_task = asyncio.create_task(
+                self._retry_initial_presence_push(),
+                name="desktop-bridge-initial-presence-sync",
+            )
+
+    async def _retry_initial_presence_push(
+        self, delays: tuple[float, ...] = (1.0, 2.0, 4.0, 8.0)
+    ) -> None:
+        """One-shot bounded backoff if gateway boots after bridge (zero ongoing polling)."""
+        for delay in delays:
+            await asyncio.sleep(delay)
+            if self._last_pushed is not None:
+                return
+            await self._push_presence(force=True)
+            if self._last_pushed is not None:
+                return
 
     async def stop(self) -> None:
+        if self._startup_sync_task is not None:
+            self._startup_sync_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._startup_sync_task
+            self._startup_sync_task = None
         for req_id in list(self._open_dialog_procs):
             await self.close_dialog(req_id)
 
