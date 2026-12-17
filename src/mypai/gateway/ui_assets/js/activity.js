@@ -73,19 +73,6 @@ function normalizeFields(rawFields) {
   return [];
 }
 
-function tierBadgeClass(tier) {
-  if (tier === "alert") return "badge bad";
-  if (tier === "work_complete") return "badge accent";
-  return "badge";
-}
-
-function deliveryBadgeClass(status) {
-  if (status === "delivered") return "badge ok";
-  if (status === "queued_desktop" || status === "queued_messenger") return "badge warn";
-  if (status === "failed") return "badge bad";
-  return "badge";
-}
-
 function renderAttachmentsNode(inf, el) {
   const list = normalizeAttachments(inf);
   if (!list.length) return null;
@@ -124,7 +111,52 @@ function renderAttachmentsNode(inf, el) {
   return wrap.childNodes.length ? wrap : null;
 }
 
-export function renderNews({ state, el, fmtTime, postAction, showToast, loadOverview, informsFilter = "unread" }) {
+const _perCardExpandOverrides = new Map();
+
+export function resetInformExpandOverrides() {
+  _perCardExpandOverrides.clear();
+}
+
+function buildSubtleMetaText(inf, handle, isUnread, fmtTime) {
+  const parts = [handle];
+  if (inf.tier && inf.tier !== "info") parts.push(String(inf.tier));
+  if (inf.delivery_status) {
+    parts.push(
+      String(inf.delivery_status) + (inf.routing_target ? " → " + String(inf.routing_target) : ""),
+    );
+  } else if (inf.routing_target) {
+    parts.push("→ " + String(inf.routing_target));
+  }
+  if (!isUnread) {
+    parts.push("✓ Read" + (inf.read_channel ? " (" + inf.read_channel + ")" : ""));
+  }
+  if (inf.reacted_emoji) parts.push("Reacted " + String(inf.reacted_emoji));
+  if (inf.source) parts.push(String(inf.source));
+  if (inf.created_at) parts.push(fmtTime(inf.created_at));
+  return parts.join(" · ");
+}
+
+function primaryInformTitle(inf, handle) {
+  const rawTitle = String(inf.title || "").trim();
+  if (rawTitle) return rawTitle;
+  const firstLine = String(inf.body || "")
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .find(Boolean);
+  if (firstLine) return firstLine.length > 120 ? firstLine.slice(0, 120) + "…" : firstLine;
+  return handle;
+}
+
+export function renderNews({
+  state,
+  el,
+  fmtTime,
+  postAction,
+  showToast,
+  loadOverview,
+  informsFilter = "unread",
+  informsCollapsed = false,
+}) {
   const toast = typeof showToast === "function" ? showToast : () => {};
   const refresh = typeof loadOverview === "function" ? loadOverview : () => {};
   const canAct = typeof postAction === "function";
@@ -139,6 +171,13 @@ export function renderNews({ state, el, fmtTime, postAction, showToast, loadOver
   if (allFilterBtn) {
     allFilterBtn.className = "btn" + (!showUnreadOnly ? " btn-accent" : "");
     allFilterBtn.setAttribute("aria-pressed", !showUnreadOnly ? "true" : "false");
+  }
+
+  const collapseBtn = document.getElementById("informs-collapse-toggle-btn");
+  if (collapseBtn) {
+    collapseBtn.textContent = informsCollapsed ? "⊞ Expand Details" : "⊟ Collapse Details";
+    collapseBtn.setAttribute("aria-pressed", informsCollapsed ? "true" : "false");
+    collapseBtn.className = "btn" + (informsCollapsed ? " btn-accent" : "");
   }
 
   const allInforms = state.informs || [];
@@ -167,80 +206,38 @@ export function renderNews({ state, el, fmtTime, postAction, showToast, loadOver
         el("div", {
           className: "empty",
           text: showUnreadOnly && allInforms.length > 0
-            ? "No unread informs. Switch to All to view read history."
-            : "No informs yet.",
+            ? "No unread information items. Switch to All to view read history."
+            : "No information items yet.",
         }),
       );
     } else {
       for (const inf of visibleInforms) {
         const isUnread = !inf.read_at;
         const handle = shortHandle(inf.id) || inf.id;
-        const card = el("article", { className: "inform-card" + (isUnread ? " unread" : "") });
+        const isCollapsed = _perCardExpandOverrides.has(inf.id)
+          ? !_perCardExpandOverrides.get(inf.id)
+          : Boolean(informsCollapsed);
 
-        const meta = el("div", { className: "inform-meta" },
-          el("span", { className: "badge accent", text: handle, title: inf.id }),
-          el("span", { className: tierBadgeClass(inf.tier), text: inf.tier || "info" }),
-          inf.delivery_status
-            ? el("span", { className: deliveryBadgeClass(inf.delivery_status), text: inf.delivery_status })
-            : null,
-          inf.routing_target
-            ? el("span", {
-                className: "badge",
-                text: "→ " + inf.routing_target,
-                title: inf.routing_reason ? "Reason: " + inf.routing_reason : "",
-              })
-            : null,
-          isUnread
-            ? el("span", { className: "badge accent", text: "Unread" })
-            : el("span", {
-                className: "badge ok",
-                text: "✓ Read" + (inf.read_channel ? " · " + inf.read_channel : ""),
-                title: fmtTime(inf.read_at),
-              }),
-          inf.reacted_emoji
-            ? el("span", { className: "badge ok", text: "Reacted " + inf.reacted_emoji })
-            : null,
-          inf.source ? el("span", { className: "muted", text: inf.source }) : null,
-          inf.created_at ? el("span", { className: "muted", text: fmtTime(inf.created_at) }) : null,
-        );
-        card.appendChild(meta);
+        const card = el("article", {
+          className:
+            "inform-card" +
+            (isUnread ? " unread" : "") +
+            (isCollapsed ? " collapsed" : ""),
+          "data-inform-id": inf.id,
+        });
 
-        if (inf.session_title || inf.session_id) {
-          const sText = (inf.session_title || "Session") + (inf.session_id ? " (" + inf.session_id + ")" : "");
-          card.appendChild(el("div", { className: "muted", text: "Session: " + sText }));
-        }
+        const titleText = primaryInformTitle(inf, handle);
+        const subtleMeta = buildSubtleMetaText(inf, handle, isUnread, fmtTime);
 
-        if (inf.title) {
-          card.appendChild(el("div", { className: "inform-title", text: String(inf.title) }));
-        }
-        if (inf.body) {
-          card.appendChild(el("div", { className: "inform-body", text: String(inf.body) }));
-        }
-
-        const fields = normalizeFields(inf.fields);
-        if (fields.length) {
-          const tbody = el("tbody");
-          for (const [k, v] of fields) {
-            tbody.appendChild(el("tr", null, el("th", { text: k }), el("td", { text: v })));
-          }
-          card.appendChild(el("table", { className: "a2ui-kv inform-fields" }, tbody));
-        }
-
-        const attNode = renderAttachmentsNode(inf, el);
-        if (attNode) card.appendChild(attNode);
-
-        if (inf.ui_surface && typeof inf.ui_surface === "object") {
-          const surfNode = renderUiSurface(inf.ui_surface, { el, readOnly: true });
-          if (surfNode) card.appendChild(surfNode);
-        }
-
-        const actions = el("div", { className: "inform-actions" });
+        const actions = el("div", { className: "inform-actions-inline" });
         if (isUnread && canAct) {
           actions.appendChild(el("button", {
             type: "button",
-            className: "btn btn-ok",
-            text: "✓ Mark Read",
-            onClick: async () => {
+            className: "btn btn-ok btn-compact",
+            text: "✓ Read",
+            title: "Mark as read",
+            onClick: async (ev) => {
+              ev.stopPropagation();
               const res = await postAction({ action: "mark_inform_read", inform_id: inf.id });
               if (res) {
                 toast("Marked " + handle + " read");
@@ -261,10 +258,11 @@ export function renderNews({ state, el, fmtTime, postAction, showToast, loadOver
             const active = inf.reacted_emoji === emoji;
             actions.appendChild(el("button", {
               type: "button",
-              className: "btn" + (active ? " btn-accent" : ""),
+              className: "btn btn-compact" + (active ? " btn-accent" : ""),
               text: emoji,
               title: "React " + emoji,
-              onClick: async () => {
+              onClick: async (ev) => {
+                ev.stopPropagation();
                 const res = await postAction({ action: "react_inform", inform_id: inf.id, emoji });
                 if (res) {
                   toast("Reacted " + emoji + " on " + handle);
@@ -277,9 +275,10 @@ export function renderNews({ state, el, fmtTime, postAction, showToast, loadOver
 
         actions.appendChild(el("button", {
           type: "button",
-          className: "btn btn-accent",
+          className: "btn btn-accent btn-compact",
           text: "💬 Reply in Chat",
-          onClick: () => {
+          onClick: (ev) => {
+            ev.stopPropagation();
             window.dispatchEvent(new CustomEvent("mypai:reply-inform", {
               detail: {
                 inform_id: inf.id,
@@ -290,7 +289,80 @@ export function renderNews({ state, el, fmtTime, postAction, showToast, loadOver
           },
         }));
 
-        card.appendChild(actions);
+        const headerMain = el(
+          "button",
+          {
+            type: "button",
+            className: "inform-header-toggle",
+            "aria-expanded": isCollapsed ? "false" : "true",
+            title: isCollapsed ? "Expand details" : "Collapse details",
+            onClick: () => {
+              _perCardExpandOverrides.set(inf.id, isCollapsed);
+              renderNews({
+                state,
+                el,
+                fmtTime,
+                postAction,
+                showToast,
+                loadOverview,
+                informsFilter,
+                informsCollapsed,
+              });
+            },
+          },
+          el("span", { className: "inform-chevron", "aria-hidden": "true", text: isCollapsed ? "▸" : "▾" }),
+          inf.tier === "alert"
+            ? el("span", { className: "badge bad inform-tier-dot", text: "alert" })
+            : null,
+          el("span", { className: "inform-title", text: titleText }),
+          isCollapsed && inf.created_at
+            ? el("span", { className: "inform-meta-inline", text: fmtTime(inf.created_at) })
+            : null,
+        );
+
+        const headerRow = el("div", { className: "inform-header-row" }, headerMain, actions);
+        card.appendChild(headerRow);
+
+        if (!isCollapsed) {
+          const details = el("div", { className: "inform-details" });
+
+          if (inf.body) {
+            details.appendChild(el("div", { className: "inform-body", text: String(inf.body) }));
+          }
+
+          const fields = normalizeFields(inf.fields);
+          if (fields.length) {
+            const tbody = el("tbody");
+            for (const [k, v] of fields) {
+              tbody.appendChild(el("tr", null, el("th", { text: k }), el("td", { text: v })));
+            }
+            details.appendChild(el("table", { className: "a2ui-kv inform-fields" }, tbody));
+          }
+
+          const attNode = renderAttachmentsNode(inf, el);
+          if (attNode) details.appendChild(attNode);
+
+          if (inf.ui_surface && typeof inf.ui_surface === "object") {
+            const surfNode = renderUiSurface(inf.ui_surface, { el, readOnly: true });
+            if (surfNode) details.appendChild(surfNode);
+          }
+
+          const footerParts = [subtleMeta];
+          if (inf.session_title || inf.session_id) {
+            const sText = (inf.session_title || "Session") + (inf.session_id ? " (" + inf.session_id + ")" : "");
+            footerParts.push("Session: " + sText);
+          }
+          details.appendChild(
+            el("div", {
+              className: "inform-meta-subtle",
+              text: footerParts.join(" · "),
+              title: inf.routing_reason ? "Routing: " + inf.routing_reason : inf.id,
+            }),
+          );
+
+          card.appendChild(details);
+        }
+
         informsBox.appendChild(card);
       }
     }

@@ -61,6 +61,7 @@ export function initChat({ el, fmtTime, csrfToken, showToast, activateChatTab })
 
   let pendingAttachments = [];
   let replyInform = null;
+  let replyInformInjected = false;
 
   const renderedTurnIds = new Set();
   const pendingOptimistic = [];
@@ -216,6 +217,7 @@ export function initChat({ el, fmtTime, csrfToken, showToast, activateChatTab })
 
   function clearReplyInform() {
     replyInform = null;
+    replyInformInjected = false;
     if (!replyBannerEl) return;
     replyBannerEl.replaceChildren();
     replyBannerEl.hidden = true;
@@ -232,6 +234,7 @@ export function initChat({ el, fmtTime, csrfToken, showToast, activateChatTab })
       title: String(detail.title || ""),
       body: String(detail.body || ""),
     };
+    replyInformInjected = false;
     if (replyBannerEl) {
       const snippetRaw = replyInform.body.replace(/\s+/g, " ").trim();
       const snippet = snippetRaw.length > 140 ? snippetRaw.slice(0, 140) + "…" : snippetRaw;
@@ -542,7 +545,7 @@ export function initChat({ el, fmtTime, csrfToken, showToast, activateChatTab })
     const attachmentIds = pendingAttachments.map((a) => a.id);
     const savedAttachments = pendingAttachments.slice();
     const savedInform = replyInform ? Object.assign({}, replyInform) : null;
-    const informId = savedInform ? savedInform.inform_id : null;
+    const informId = savedInform && !replyInformInjected ? savedInform.inform_id : null;
     const mode = modeSelectEl ? modeSelectEl.value || "prompt" : "prompt";
 
     if (!text && !attachmentIds.length && !informId) return;
@@ -550,7 +553,9 @@ export function initChat({ el, fmtTime, csrfToken, showToast, activateChatTab })
     if (inputEl) inputEl.value = "";
     pendingAttachments = [];
     renderPendingAttachments();
-    clearReplyInform();
+    if (informId) {
+      replyInformInjected = true;
+    }
 
     clearEmptyPlaceholder();
     const previewText = text || (informId ? "[Reply to " + shortInformHandle(informId) + "]" : "");
@@ -599,8 +604,8 @@ export function initChat({ el, fmtTime, csrfToken, showToast, activateChatTab })
           pendingAttachments = savedAttachments;
           renderPendingAttachments();
         }
-        if (!replyInform && savedInform) {
-          setReplyInform(savedInform);
+        if (informId && savedInform) {
+          replyInformInjected = false;
         }
         updateStreamStatus("Idle", "idle");
         if (showToast) showToast(data.error || "Chat send failed (HTTP " + resp.status + ")", true);

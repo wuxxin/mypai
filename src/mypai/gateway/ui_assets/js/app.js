@@ -1,7 +1,7 @@
 import { connectSse } from "./sse.js";
 import { renderApprovalsAndHistory } from "./requests.js";
 import { renderSessionsAndTelemetry } from "./sessions.js";
-import { renderNews } from "./activity.js";
+import { renderNews, resetInformExpandOverrides } from "./activity.js";
 import { renderProcesses, renderInference } from "./host.js";
 import { initChat } from "./chat.js";
 import { initBoard } from "./board.js";
@@ -15,6 +15,10 @@ let state = null;
 let activeTabId = "tab-news";
 let selectedSessionFilter = null;
 let informsFilter = "unread";
+let informsCollapsed = false;
+try {
+  informsCollapsed = localStorage.getItem("mypai-news-collapsed") === "1";
+} catch (e) {}
 let telemetryFilter = "all";
 let telemetryView = "flat";
 let refreshTimer = null;
@@ -320,6 +324,7 @@ function renderNewsTab() {
     showToast,
     loadOverview,
     informsFilter,
+    informsCollapsed,
   });
 }
 
@@ -495,6 +500,17 @@ document.getElementById("informs-filter-all").addEventListener("click", () => {
   informsFilter = "all";
   renderNewsTab();
 });
+const collapseToggleBtn = document.getElementById("informs-collapse-toggle-btn");
+if (collapseToggleBtn) {
+  collapseToggleBtn.addEventListener("click", () => {
+    informsCollapsed = !informsCollapsed;
+    resetInformExpandOverrides();
+    try {
+      localStorage.setItem("mypai-news-collapsed", informsCollapsed ? "1" : "0");
+    } catch (e) {}
+    renderNewsTab();
+  });
+}
 document.getElementById("mark-all-read-btn").addEventListener("click", async () => {
   if (!state) return;
   const unread = (state.informs || []).filter(
