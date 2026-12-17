@@ -1,31 +1,28 @@
-description: "Multimodal :21080 pipeline: Whisper STT -> Strata (concurrency=1) -> optional Kokoro TTS + Principal Gateway notify"
-queue: local
+description: "Multimodal local pipeline: local-media extract/transcribe -> llm-call --local -> optional local-media speak + workflow-inform"
+queue: exec-local
 worker_selector:
   lane: local
+  lifeos: "true"
+  tier: exec
 params:
   - INPUT_FILE: ""
   - MODE: "summary"
   - SPEAK: "false"
 
+preconditions:
+  - condition: 'test -n "${INPUT_FILE}" && test -f "${INPUT_FILE}"'
+
 steps:
   - name: extract
-    description: "Transcribe audio via Whisper (:20090) or read text document"
+    description: "Transcribe audio via local-media transcribe or extract document via local-media extract"
     run: |
       set -euo pipefail
-      if [ -z "${INPUT_FILE}" ] || [ ! -f "${INPUT_FILE}" ]; then
-        echo "Error: INPUT_FILE must point to an existing file (got: '${INPUT_FILE}')" >&2
-        exit 1
-      fi
       case "${INPUT_FILE,,}" in
         *.ogg|*.opus|*.mp3|*.wav|*.m4a|*.flac|*.webm)
-          http --check-status --body --form POST \
-            "${consts.LOCAL_ROUTER}/v1/audio/transcriptions" \
-            model=whisper-1 \
-            "file@${INPUT_FILE}" \
-            | jq -r '.text // ""'
+          local-media transcribe "${INPUT_FILE}" --source "workflow:multimodal-ingest"
           ;;
         *)
-          head -c 65536 "${INPUT_FILE}"
+          local-media extract "${INPUT_FILE}" --format markdown --max-chars 24000 --source "workflow:multimodal-ingest"
           ;;
       esac
     output: EXTRACTED_TEXT
@@ -33,33 +30,26 @@ steps:
   - name: summarize
     depends:
       - extract
-    description: "Summarize extracted content on local Strata (:20080 via :21080)"
+    description: "Summarize extracted content via llm-call --local"
     run: |
       set -euo pipefail
       if [ -z "${EXTRACTED_TEXT}" ]; then
         echo "No text extracted from input."
         exit 0
       fi
-      jq -n \
-        --arg mode "${MODE}" \
-        --arg text "${EXTRACTED_TEXT:0:24000}" \
-        '{
-          model: "qwen3.8-flash-next",
-          temperature: 0.2,
-          messages: [
-            {role: "system", content: "Produce a concise, structured \($mode) in bullet points. Keep it under 1200 characters."},
-            {role: "user", content: $text}
-          ]
-        }' \
-        | http --check-status --body --timeout=180 POST \
-            "${consts.LOCAL_ROUTER}/v1/chat/completions" \
-        | jq -r '.choices[0].message.content // ""'
+      printf '%s' "${EXTRACTED_TEXT:0:24000}" | llm-call --local \
+        --role chat \
+        --temperature 0.2 \
+        --timeout 180 \
+        --source "workflow:multimodal-ingest" \
+        --system "Produce a concise, structured ${MODE} in bullet points. Keep it under 1200 characters." \
+        -
     output: SUMMARY
 
   - name: deliver
     depends:
       - summarize
-    description: "Optional Kokoro TTS (:20095) and Principal Gateway inform (:22085)"
+    description: "Optional local-media speak TTS and Principal Gateway workflow-inform"
     run: |
       set -euo pipefail
       audio_out=""
@@ -67,16 +57,16 @@ steps:
       attach_args=()
       if [ "${SPEAK}" = "true" ]; then
         audio_out="/tmp/dagu-tts-${DAG_RUN_ID}.mp3"
-        jq -n --arg input "${SUMMARY:0:1500}" \
-          '{model: "kokoro", voice: "af_heart", input: $input}' \
-          | http --check-status --timeout=120 --download --output "${audio_out}" POST \
-              "${consts.LOCAL_ROUTER}/v1/audio/speech"
+        printf '%s' "${SUMMARY:0:1500}" | local-media speak - \
+          -o "${audio_out}" \
+          --voice af_heart \
+          --format mp3 \
+          --source "workflow:multimodal-ingest"
         attach_args+=(--attachment "${audio_out}")
       fi
-      workflow-inform \
+      printf '%s\n' "${SUMMARY}" | workflow-inform \
         --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
         --step deliver \
         --tier info \
         --title "📄 Multimodal Ingest (${MODE})" \
-        "${attach_args[@]}" \
-        --body "${SUMMARY}"
+        "${attach_args[@]}"

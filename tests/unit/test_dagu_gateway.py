@@ -17,8 +17,8 @@ from mypai.mcp.workflow import DaguMcpProxy
 
 
 def test_parse_dagu_callback_url() -> None:
-    assert parse_dagu_callback_url("dagu://hybrid-coding/run-123/request_approval") == (
-        "hybrid-coding",
+    assert parse_dagu_callback_url("dagu://daily-digest/run-123/request_approval") == (
+        "daily-digest",
         "run-123",
         "request_approval",
     )
@@ -46,10 +46,10 @@ async def test_dagu_list_trigger_status_and_resolve_step() -> None:
                 json={
                     "dags": [
                         {
-                            "fileName": "hybrid-coding",
+                            "fileName": "weekly-review",
                             "dag": {
-                                "name": "hybrid-coding",
-                                "description": "Hybrid omp+agy coding",
+                                "name": "weekly-review",
+                                "description": "Weekly LifeOS review",
                             },
                             "latestDAGRun": {"statusLabel": "succeeded"},
                             "suspended": False,
@@ -78,7 +78,7 @@ async def test_dagu_list_trigger_status_and_resolve_step() -> None:
                 json={
                     "dagRuns": [
                         {
-                            "name": "hybrid-coding",
+                            "name": "weekly-review",
                             "dagRunId": "run-wait-1",
                             "statusLabel": "waiting",
                         },
@@ -125,7 +125,7 @@ async def test_dagu_list_trigger_status_and_resolve_step() -> None:
     try:
         listed = await dagu.list_workflows()
         assert "⚡ **Workflows** · 2" in listed
-        assert "`hybrid-coding` [succeeded]" in listed
+        assert "`weekly-review` [succeeded]" in listed
         assert "`daily-digest` (suspended)" in listed
 
         att = StagedAttachment(
@@ -146,7 +146,7 @@ async def test_dagu_list_trigger_status_and_resolve_step() -> None:
 
         active = await dagu.active_runs()
         assert len(active) == 2
-        assert active[0] == {"name": "hybrid-coding", "dagRunId": "run-wait-1", "status": "waiting"}
+        assert active[0] == {"name": "weekly-review", "dagRunId": "run-wait-1", "status": "waiting"}
         assert active[1] == {
             "name": "multimodal-ingest",
             "dagRunId": "run-go-2",
@@ -154,13 +154,13 @@ async def test_dagu_list_trigger_status_and_resolve_step() -> None:
         }
 
         assert await dagu.resolve_step(
-            "hybrid-coding", "run-wait-1", "gate", decision="approved", note="ship it"
+            "weekly-review", "run-wait-1", "gate", decision="approved", note="ship it"
         )
         assert await dagu.resolve_step(
-            "hybrid-coding", "run-wait-1", "gate", decision="denied", note="needs tests"
+            "weekly-review", "run-wait-1", "gate", decision="denied", note="needs tests"
         )
         assert await dagu.resolve_step(
-            "hybrid-coding", "run-wait-1", "already_done", decision="approved"
+            "weekly-review", "run-wait-1", "already_done", decision="approved"
         )
 
         # Verify HTTP Basic Auth header was sent on every call and request bodies match Dagu v2 OpenAPI
@@ -332,7 +332,7 @@ def test_dagu_shell_helpers(tmp_path: Any) -> None:
     fake_echo.chmod(0o755)
     wf_env = {
         **os.environ,
-        "DAG_NAME": "hybrid-coding",
+        "DAG_NAME": "daily-digest",
         "DAG_RUN_ID": "run123",
         "WORKFLOW_APPROVAL_BIN": str(fake_echo),
         "WORKFLOW_INFORM_BIN": str(fake_echo),
@@ -357,8 +357,8 @@ def test_dagu_shell_helpers(tmp_path: Any) -> None:
     ap_lines = res_ap.stdout.splitlines()
     assert "--ttl-seconds" in ap_lines
     assert "1800" in ap_lines
-    assert "dagu://hybrid-coding/run123/gate1" in ap_lines
-    assert "dagu:hybrid-coding:run123:gate1" in ap_lines
+    assert "dagu://daily-digest/run123/gate1" in ap_lines
+    assert "dagu:daily-digest:run123:gate1" in ap_lines
 
     res_inf = subprocess.run(
         [
@@ -378,24 +378,32 @@ def test_dagu_shell_helpers(tmp_path: Any) -> None:
         check=True,
     )
     inf_lines = res_inf.stdout.splitlines()
-    assert "dagu:hybrid-coding" in inf_lines
+    assert "dagu:daily-digest" in inf_lines
     assert "Run=run123" in inf_lines
-    assert "dagu:hybrid-coding:run123:done" in inf_lines
+    assert "dagu:daily-digest:run123:done" in inf_lines
     assert "work_complete" in inf_lines
 
 
-def test_dagu_dags_use_unified_informs() -> None:
-    """All Dagu DAGs use /v1/informs and workflow-inform with zero retired notification/seed endpoints."""
+def test_dagu_dags_use_unified_informs_and_wrappers() -> None:
+    """All Dagu DAGs use workflow-inform, llm-call, local-media with zero raw :21080/:22085 HTTP calls."""
+    import yaml
+
     repo_root = Path(__file__).resolve().parents[2]
-    dags_dir = repo_root / "workflows" / "dagu" / "dags"
+    dagu_dir = repo_root / "workflows" / "dagu"
+    dags_dir = dagu_dir / "dags"
+    assert not (dags_dir / "hybrid-coding.yaml").exists()
     dag_files = sorted(dags_dir.glob("*.yaml"))
-    assert dag_files
+    assert len(dag_files) == 10
 
     retired = (
         "/v1/notifications",
         "/v1/conversations/start",
         "workflow-notify",
         "principal-notify",
+        "http ",
+        "jq ",
+        ":21080",
+        ":22085",
     )
     for dag in dag_files:
         text = dag.read_text(encoding="utf-8")
@@ -409,8 +417,30 @@ def test_dagu_dags_use_unified_informs() -> None:
         "monthly-review.yaml",
     ):
         text = (dags_dir / seed_dag).read_text(encoding="utf-8")
-        assert "/v1/informs" in text
-        assert "conversation_seed" in text
+        assert "workflow-inform" in text
+        assert "--conversation-seed" in text
 
-    assert "workflow-inform" in (dags_dir / "hybrid-coding.yaml").read_text(encoding="utf-8")
-    assert "workflow-inform" in (dags_dir / "multimodal-ingest.yaml").read_text(encoding="utf-8")
+    mm_text = (dags_dir / "multimodal-ingest.yaml").read_text(encoding="utf-8")
+    assert "workflow-inform" in mm_text
+    assert "local-media transcribe" in mm_text
+    assert "local-media extract" in mm_text
+    assert "llm-call --local" in mm_text
+    assert "local-media speak" in mm_text
+
+    cfg = yaml.safe_load((dagu_dir / "config.yaml").read_text(encoding="utf-8"))
+    assert cfg.get("experimental_connections") is False
+    queues = {
+        q["name"]: q["max_concurrency"] for q in (cfg.get("queues") or {}).get("config") or []
+    }
+    assert queues == {
+        "cron-local": 2,
+        "intake-local": 1,
+        "exec-local": 1,
+        "plan-cloud": 3,
+        "build-cloud": 3,
+        "verify-cloud": 3,
+        "ship-serial": 1,
+    }
+    base = yaml.safe_load((dagu_dir / "base.yaml").read_text(encoding="utf-8"))
+    assert "defaults" in base
+    assert {"MYPAI_ROUTER_CLIENT_ID": "dagu"} in (base.get("env") or [])

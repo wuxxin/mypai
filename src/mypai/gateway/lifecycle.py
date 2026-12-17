@@ -171,6 +171,16 @@ class LifecycleEngine:
                 except Exception:
                     log.debug("Gateway event/session pruning skipped", exc_info=True)
 
+        ticks_per_hour = max(
+            1, round(3600.0 / max(1.0, float(self._cfg.lifecycle_reaper_interval_seconds)))
+        )
+        if prune_housekeeping or (self._tick_count % ticks_per_hour == 0):
+            if self._db is not None and hasattr(self._db, "prune_expired_turn_telemetry"):
+                try:
+                    await self._db.prune_expired_turn_telemetry()
+                except Exception:
+                    log.debug("Turn telemetry expiry pruning skipped", exc_info=True)
+
         return summary
 
     async def _reaper_loop(self) -> None:

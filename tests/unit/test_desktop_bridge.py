@@ -1234,6 +1234,8 @@ def test_system_ops_detached_scripts_use_principal_inform(tmp_path: Path) -> Non
 
     # Wave 3 M3 retired mypai-signal-rest-api.service completely
     assert "mypai-signal-rest-api.service" not in ALLOWED_RESTART_UNITS
+    assert "mypai-dagu-cron.service" in ALLOWED_RESTART_UNITS
+    assert "mypai-dagu-cron.service" in UPGRADE_TARGET_PLAN["mypai"][1]
     assert UPGRADE_TARGET_PLAN["signal"][1] == ("mypai-signal-cli.service",)
 
 

@@ -5,6 +5,7 @@
 host: 127.0.0.1
 port: 22080
 base_path: "/dagu"
+experimental_connections: false
 
 coordinator:
   enabled: true
@@ -29,10 +30,20 @@ auth:
 queues:
   enabled: true
   config:
-    - name: local
-      max_concurrency: 1
-    - name: cloud
+    - name: cron-local
       max_concurrency: 2
+    - name: intake-local
+      max_concurrency: 1
+    - name: exec-local
+      max_concurrency: 1
+    - name: plan-cloud
+      max_concurrency: 3
+    - name: build-cloud
+      max_concurrency: 3
+    - name: verify-cloud
+      max_concurrency: 3
+    - name: ship-serial
+      max_concurrency: 1
 
 env_passthrough:
   - OPENAI_BASE_URL
@@ -43,3 +54,5 @@ env_passthrough:
   - XDG_RUNTIME_DIR
   - SANDBOX
   - SANDBOX_NAME
+  - MYPAI_ROUTER_CLIENT_ID
+  - MYPAI_PARENT_CALL_ID

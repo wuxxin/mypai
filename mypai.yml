@@ -73,6 +73,7 @@ general:
     LLAMA_CPP_BASE_URL: http://localhost:21080/v1
     OMP_PYTHON_VENV: $HOME/.omp/python-env
     HINDSIGHT_API_URL: http://localhost:28888
+    MYPAI_ROUTER_CLIENT_ID: omp
     SHELL: /usr/bin/bash
     PI_AGY_PATH: /usr/bin/agy
     LIFEOS_DIR: $HOME/.claude/LIFEOS
@@ -240,6 +241,7 @@ services:
       - mypai-dbus-secrets-proxy
     env:
       DBUS_SESSION_BUS_ADDRESS: "unix:path=$XDG_RUNTIME_DIR/mypai/dbus-secrets/dbus-secrets.sock"
+      MYPAI_ROUTER_CLIENT_ID: dagu
       LIFEOS_DIR: null
       LIFEOS_CWD: null
       LIFEOS_CONFIG_DIR: null
@@ -268,7 +270,7 @@ services:
 
   mypai-dagu-local:
     enabled: true
-    description: "MyPAI Dagu Local LifeOS Worker (lane=local, lifeos=true)"
+    description: "MyPAI Dagu Local Exec Worker (lane=local, lifeos=true, tier=exec)"
     cmd: /usr/bin/dagu
     args:
       - "worker"
@@ -279,7 +281,7 @@ services:
       - "--worker.id"
       - "local-lifeos"
       - "--worker.labels"
-      - "lane=local,lifeos=true"
+      - "lane=local,lifeos=true,tier=exec"
       - "--worker.max-active-runs"
       - "1"
       - "--worker.health-port"
@@ -292,6 +294,56 @@ services:
     mounts:
       private:
         - lifeos
+    env:
+      MYPAI_ROUTER_CLIENT_ID: dagu
+    secrets:
+      HF_TOKEN: null
+    unit:
+      after:
+        - mypai-dagu.service
+        - mypai-gateway.service
+      wants:
+        - mypai-dagu.service
+        - mypai-gateway.service
+      part_of:
+        - mypai-workflows.target
+      wanted_by:
+        - mypai-workflows.target
+    systemd:
+      restart: always
+      restart_sec: 5
+      timeout_stop_sec: 30
+      restrict_suidsgid: yes
+      system_call_architectures: native
+
+  mypai-dagu-cron:
+    enabled: true
+    description: "MyPAI Dagu Local Cron & Serial Ship Worker (lane=local, lifeos=true, tier=cron)"
+    cmd: /usr/bin/dagu
+    args:
+      - "worker"
+      - "--config"
+      - "$HOME/.config/dagu/config.yaml"
+      - "--worker.coordinators"
+      - "127.0.0.1:50055"
+      - "--worker.id"
+      - "local-cron"
+      - "--worker.labels"
+      - "lane=local,lifeos=true,tier=cron"
+      - "--worker.max-active-runs"
+      - "2"
+      - "--worker.health-port"
+      - "0"
+      - "--worker.shutdown-timeout"
+      - "15s"
+      - "--peer.insecure"
+    workdir: $LIFEOS_CWD
+    slice: mypai-workflows.slice
+    mounts:
+      private:
+        - lifeos
+    env:
+      MYPAI_ROUTER_CLIENT_ID: dagu
     secrets:
       HF_TOKEN: null
     unit:
@@ -345,14 +397,16 @@ profiles:
 hooks:
   run_uninstall_before_install: true
   host_uninstall:
-    - 'rm -f "$HOME/.local/bin/"{omp,agy,lifeos,omp-call,agy-call,mypai-desktop-bridge,mypai-dbus-secrets-proxy,mypai-ui-open,signal-ctl,principal-chat,principal-inform,principal-notify,principal-approval,principal-ask}'
+    - 'rm -f "$HOME/.local/bin/"{omp,agy,lifeos,omp-call,agy-call,llm-call,local-media,codex,mypai-desktop-bridge,mypai-dbus-secrets-proxy,mypai-ui-open,signal-ctl,principal-chat,principal-inform,principal-notify,principal-approval,principal-ask}'
     - 'rm -rf "$HOME/.local/share/mypai/src"'
   host_install:
     - 'mkdir -p "$HOME/.local/bin" "$HOME/.local/share/mypai/src"'
     - 'rm -rf "$HOME/.local/share/mypai/src/mypai" && cp -rf "${LAUNCHER_INSTALL_SOURCE:-.}/src/mypai" "$HOME/.local/share/mypai/src/mypai" && find "$HOME/.local/share/mypai/src/mypai" -type d -name __pycache__ -exec rm -rf {} +'
-    - 'for s in omp agy lifeos omp-call agy-call mypai-desktop-bridge mypai-dbus-secrets-proxy mypai-ui-open signal-ctl principal-chat principal-inform principal-approval principal-ask; do cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/$s" "$HOME/.local/bin/$s" && chmod +x "$HOME/.local/bin/$s"; done'
+    - 'cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/codex-shim" "$HOME/.local/bin/codex" && chmod +x "$HOME/.local/bin/codex"'
+    - 'mkdir -p "$HOME/.codex" && [ -e "$HOME/.codex/auth.json" ] || { printf "%s\n" "{\"auth_mode\":\"chatgpt\",\"tokens\":{\"access_token\":\"local-router\"}}" > "$HOME/.codex/auth.json" && chmod 0600 "$HOME/.codex/auth.json"; }'
+    - 'for s in omp agy lifeos omp-call agy-call llm-call local-media mypai-desktop-bridge mypai-dbus-secrets-proxy mypai-ui-open signal-ctl principal-chat principal-inform principal-approval principal-ask; do cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/$s" "$HOME/.local/bin/$s" && chmod +x "$HOME/.local/bin/$s"; done'
   uninstall:
-    - 'rm -f "$HOME/.local/bin/"{membank-ctl,claude,omp,agy,lifeos,omp-call,agy-call,lifeos-state-prune,local-tools-mcp,peers-mcp,mypai-principal-gateway,mypai-desktop-bridge,mypai-dbus-secrets-proxy,mypai-ui-open,principal-mcp,principal-chat,principal-inform,principal-notify,principal-approval,principal-ask,workflow-mcp,workflow-approval,workflow-inform,workflow-notify}'
+    - 'rm -f "$HOME/.local/bin/"{membank-ctl,claude,codex,omp,agy,lifeos,omp-call,agy-call,llm-call,local-media,lifeos-state-prune,local-tools-mcp,peers-mcp,mypai-principal-gateway,mypai-desktop-bridge,mypai-dbus-secrets-proxy,mypai-ui-open,principal-mcp,principal-chat,principal-inform,principal-notify,principal-approval,principal-ask,workflow-mcp,workflow-approval,workflow-inform,workflow-notify}'
     - 'rm -rf "$HOME/.local/share/mypai/src" "$OMP_PYTHON_VENV"'
   install:
     - 'mkdir -p "$HOME/.local/bin" "$HOME/.local/share/mypai/src" "$HOME/.omp/agent" "$HOME/.gemini/config" "$HOME/.gemini/antigravity" "$HOME/.config/dagu/dags" "$HOME/.config/mypai"'
@@ -375,7 +429,9 @@ hooks:
     - 'uv pip install --python "$OMP_PYTHON_VENV/bin/python" "openadapt[browser,capture]" "arbor-agent[mcp]"'
     - 'cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/membank-ctl" "$HOME/.local/bin/membank-ctl" && chmod +x "$HOME/.local/bin/membank-ctl"'
     - 'cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/claude-shim" "$HOME/.local/bin/claude" && chmod +x "$HOME/.local/bin/claude"'
-    - 'for s in omp agy lifeos omp-call agy-call lifeos-state-prune local-tools-mcp peers-mcp mypai-principal-gateway mypai-desktop-bridge mypai-dbus-secrets-proxy mypai-ui-open principal-mcp principal-chat principal-inform principal-approval principal-ask workflow-mcp workflow-approval workflow-inform; do cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/$s" "$HOME/.local/bin/$s" && chmod +x "$HOME/.local/bin/$s"; done'
+    - 'cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/codex-shim" "$HOME/.local/bin/codex" && chmod +x "$HOME/.local/bin/codex"'
+    - 'mkdir -p "$HOME/.codex" && printf "%s\n" "{\"auth_mode\":\"chatgpt\",\"tokens\":{\"access_token\":\"local-router\"}}" > "$HOME/.codex/auth.json" && chmod 0600 "$HOME/.codex/auth.json"'
+    - 'for s in omp agy lifeos omp-call agy-call llm-call local-media lifeos-state-prune local-tools-mcp peers-mcp mypai-principal-gateway mypai-desktop-bridge mypai-dbus-secrets-proxy mypai-ui-open principal-mcp principal-chat principal-inform principal-approval principal-ask workflow-mcp workflow-approval workflow-inform; do cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/$s" "$HOME/.local/bin/$s" && chmod +x "$HOME/.local/bin/$s"; done'
     - 'if [ -f "${LAUNCHER_INSTALL_SOURCE:-.}/config/gateway.yml" ]; then cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/config/gateway.yml" "$HOME/.config/mypai/gateway.yml"; fi'
     - 'if [ -f "${LAUNCHER_INSTALL_SOURCE:-.}/workflows/dagu/config.yaml" ]; then cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/workflows/dagu/config.yaml" "$HOME/.config/dagu/config.yaml"; fi'
     - 'if [ -f "${LAUNCHER_INSTALL_SOURCE:-.}/workflows/dagu/base.yaml" ]; then cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/workflows/dagu/base.yaml" "$HOME/.config/dagu/base.yaml"; fi'

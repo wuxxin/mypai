@@ -34,6 +34,7 @@ from mypai.gateway.routes import (
     build_principal_io_routes,
     build_session_routes,
     build_system_routes,
+    build_telemetry_routes,
     build_ui_routes,
 )
 from mypai.gateway.routing import PrincipalRoutingEngine
@@ -222,6 +223,7 @@ def create_http_app(
         *build_chat_routes(ctx),
         *build_principal_io_routes(ctx),
         *build_session_routes(ctx),
+        *build_telemetry_routes(ctx),
     ]
     effective_bridge_token_path = (
         bridge_callback_token_path

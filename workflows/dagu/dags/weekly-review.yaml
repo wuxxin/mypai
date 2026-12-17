@@ -2,16 +2,28 @@ description: "Scheduled Sunday 19:00 LifeOS Weekly Review (Review.ts weekly + op
 schedule: "0 19 * * 0"
 catchup_window: "6h"
 overlap_policy: "latest"
-queue: local
+queue: exec-local
 worker_selector:
   lane: local
   lifeos: "true"
+  tier: exec
 
 env:
   - LIFEOS_DIR: "${HOME}/.claude/LIFEOS"
   - LIFEOS_CWD: "${HOME}/agent-private/lifeos"
   - LIFEOS_CONFIG_DIR: "${HOME}/agent-private/lifeos"
   - LIFEOS_NOTIFICATION_CHANNEL: headless
+
+handler_on:
+  failure:
+    run: |
+      set -euo pipefail
+      workflow-inform \
+        --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
+        --step failure \
+        --tier alert \
+        --title "⚠️ Workflow Failed: ${DAG_NAME:-weekly-review}" \
+        --body "Scheduled DAG \`${DAG_NAME:-weekly-review}\` run \`${DAG_RUN_ID:-unknown}\` failed."
 
 steps:
   - name: run_weekly_review
@@ -27,29 +39,14 @@ steps:
   - name: seed_conversation
     depends:
       - run_weekly_review
-    description: "Post proactive Weekly Review inform with conversation seed to Principal Gateway (:22085)"
+    description: "Post proactive Weekly Review inform with conversation seed via workflow-inform"
     run: |
       set -euo pipefail
-      jq -n \
-        --arg run_id "${DAG_RUN_ID}" \
-        --arg msg "${WEEKLY_REPORT}" \
-        '{
-          source: "dagu:weekly-review",
-          tier: "info",
-          title: "Weekly LifeOS Review",
-          body: $msg,
-          conversation_seed: {
-            topic: "Weekly LifeOS Review",
-            context_ref: {dag: "weekly-review", run_id: $run_id}
-          },
-          idempotency_key: "dagu:weekly-review:\($run_id)",
-          caller_type: "workflow",
-          session_id: "dagu:weekly-review:\($run_id)",
-          session_title: "Weekly LifeOS Review"
-        }' \
-        | http --check-status --body --timeout=15 POST \
-            "${consts.PRINCIPAL_GATEWAY}/v1/informs" \
-            "Authorization:Bearer ${PRINCIPAL_GATEWAY_TOKEN}" \
-            "X-MyPAI-Caller-Type:workflow" \
-            "X-MyPAI-Session-Id:dagu:weekly-review:${DAG_RUN_ID}" \
-            "X-MyPAI-Session-Title:Weekly LifeOS Review"
+      SEED_JSON=$(python3 -c 'import json, os; print(json.dumps({"topic": "Weekly LifeOS Review", "context_ref": {"dag": "weekly-review", "run_id": os.environ.get("DAG_RUN_ID", "")}}))')
+      printf '%s\n' "${WEEKLY_REPORT}" | workflow-inform \
+        --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
+        --step seed_conversation \
+        --tier info \
+        --title "Weekly LifeOS Review" \
+        --session-title "Weekly LifeOS Review" \
+        --conversation-seed "${SEED_JSON}"

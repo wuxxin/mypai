@@ -22,6 +22,7 @@ from mypai.gateway.db import GatewayDatabase
 from mypai.gateway.informs import InformService
 from mypai.gateway.presence import PrincipalPresenceState
 from mypai.gateway.routing import PrincipalRoutingEngine
+from mypai.gateway.telemetry import TurnTelemetryService
 from mypai.gateway.ui_assets import (
     render_control_plane_html as render_control_plane_html,
 )
@@ -568,6 +569,46 @@ async def build_overview(
     recent_history = recent_history[:15]
 
     telemetry = sessions.telemetry(limit=25) if sessions is not None else []
+    oneoffs: list[dict[str, Any]] = []
+    if db is not None and hasattr(db, "list_turn_telemetry"):
+        try:
+            oneoffs = await TurnTelemetryService(db).list_turns(limit=50)
+        except Exception:
+            oneoffs = []
+
+    chat_turns_count: int | None = None
+    if db is not None:
+        count_fn = getattr(db, "count_chat_turns", None)
+        if callable(count_fn):
+            try:
+                raw_count = await count_fn()
+                chat_turns_count = int(raw_count)  # type: ignore[arg-type]
+            except Exception:
+                chat_turns_count = None
+        elif getattr(db, "_pool", None) is not None:
+            try:
+                val = await db.pool.fetchval(
+                    "SELECT COUNT(*) FROM principal_chat_turns WHERE role <> 'system'"
+                )
+                chat_turns_count = int(val or 0)
+            except Exception:
+                chat_turns_count = None
+
+    chat_status: dict[str, Any] = {}
+    if chat is not None:
+        try:
+            chat_status = dict(chat.status())
+        except Exception:
+            chat_status = {}
+    else:
+        for st in session_statuses:
+            if st.get("name") == "principal-chat":
+                chat_status = dict(st)
+                break
+    if chat_turns_count is None:
+        raw_tc = chat_status.get("turn_count")
+        chat_turns_count = int(raw_tc) if isinstance(raw_tc, int) else 0
+    chat_summary = {**chat_status, "turn_count": chat_turns_count}
     model_count = None
     inference_models: list[dict[str, Any]] = []
     if isinstance(router_probe.get("body"), dict) and isinstance(
@@ -642,6 +683,12 @@ async def build_overview(
     )
     status_ribbon = format_status_ribbon(status_summary)
     presence_snap = presence.snapshot(now) if presence is not None else {}
+    counts = {
+        **status_summary,
+        "unread_informs": len(unread_informs),
+        "oneoffs": len(oneoffs),
+        "chat_turns": chat_turns_count,
+    }
 
     return {
         "generated_at": iso_utc(now),
@@ -649,6 +696,8 @@ async def build_overview(
         "include_host": include_host,
         "status_summary": status_summary,
         "status_ribbon": status_ribbon,
+        "counts": counts,
+        "chat": chat_summary,
         "daemons": daemons,
         "inference": inference,
         "presence": presence_snap,
@@ -665,6 +714,7 @@ async def build_overview(
         "recent_history": recent_history,
         "events": recent_events,
         "telemetry": telemetry,
+        "oneoffs": oneoffs,
         "mypai_units": mypai_units,
         "mypai_procs": mypai_procs,
     }

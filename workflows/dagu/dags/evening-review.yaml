@@ -1,11 +1,12 @@
-description: "Scheduled 22:00 StateLog EveningReview prompt via proactive Principal Gateway conversation seed (0 LLM until reply)"
+description: "Scheduled 22:00 StateLog EveningReview prompt via proactive workflow-inform conversation seed (0 LLM until reply)"
 schedule: "0 22 * * *"
 catchup_window: "3h"
 overlap_policy: "latest"
-queue: local
+queue: exec-local
 worker_selector:
   lane: local
   lifeos: "true"
+  tier: exec
 
 env:
   - LIFEOS_DIR: "${HOME}/.claude/LIFEOS"
@@ -13,30 +14,28 @@ env:
   - LIFEOS_CONFIG_DIR: "${HOME}/agent-private/lifeos"
   - LIFEOS_NOTIFICATION_CHANNEL: headless
 
-steps:
-  - name: seed_evening_review
-    description: "Open interactive StateLog EveningReview inform with conversation seed via Principal Gateway (:22085)"
+handler_on:
+  failure:
     run: |
       set -euo pipefail
-      jq -n \
-        --arg run_id "${DAG_RUN_ID}" \
-        '{
-          source: "dagu:evening-review",
-          tier: "info",
-          title: "Evening Review (StateLog)",
-          body: "🌙 **Evening Review (22:00)** — Reply to start your StateLog EveningReview (3-block mood check-in & daily summary).",
-          conversation_seed: {
-            topic: "Evening Review (StateLog)",
-            context_ref: {dag: "evening-review", run_id: $run_id, intent: "StateLog/EveningReview"}
-          },
-          idempotency_key: "dagu:evening-review:\($run_id)",
-          caller_type: "workflow",
-          session_id: "dagu:evening-review:\($run_id)",
-          session_title: "Evening Review (StateLog)"
-        }' \
-        | http --check-status --body --timeout=15 POST \
-            "${consts.PRINCIPAL_GATEWAY}/v1/informs" \
-            "Authorization:Bearer ${PRINCIPAL_GATEWAY_TOKEN}" \
-            "X-MyPAI-Caller-Type:workflow" \
-            "X-MyPAI-Session-Id:dagu:evening-review:${DAG_RUN_ID}" \
-            "X-MyPAI-Session-Title:Evening Review (StateLog)"
+      workflow-inform \
+        --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
+        --step failure \
+        --tier alert \
+        --title "⚠️ Workflow Failed: ${DAG_NAME:-evening-review}" \
+        --body "Scheduled DAG \`${DAG_NAME:-evening-review}\` run \`${DAG_RUN_ID:-unknown}\` failed."
+
+steps:
+  - name: seed_evening_review
+    description: "Open interactive StateLog EveningReview inform with conversation seed via workflow-inform"
+    run: |
+      set -euo pipefail
+      SEED_JSON=$(python3 -c 'import json, os; print(json.dumps({"topic": "Evening Review (StateLog)", "context_ref": {"dag": "evening-review", "run_id": os.environ.get("DAG_RUN_ID", ""), "intent": "StateLog/EveningReview"}}))')
+      workflow-inform \
+        --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
+        --step seed_evening_review \
+        --tier info \
+        --title "Evening Review (StateLog)" \
+        --session-title "Evening Review (StateLog)" \
+        --conversation-seed "${SEED_JSON}" \
+        --body "🌙 **Evening Review (22:00)** — Reply to start your StateLog EveningReview (3-block mood check-in & daily summary)."

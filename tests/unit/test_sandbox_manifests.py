@@ -75,6 +75,8 @@ def test_mypai_signal_syncthing_v2_manifests_and_isolation(
         "mypai-dagu-secrets.service",
         "mypai-dagu-local.service",
         "mypai-dagu-local-secrets.service",
+        "mypai-dagu-cron.service",
+        "mypai-dagu-cron-secrets.service",
     }
     assert expected_mypai == mypai_units
 
@@ -83,6 +85,7 @@ def test_mypai_signal_syncthing_v2_manifests_and_isolation(
     pulse_text = (u_dir / "mypai-pulse.service").read_text(encoding="utf-8")
     dagu_text = (u_dir / "mypai-dagu.service").read_text(encoding="utf-8")
     dagu_local_text = (u_dir / "mypai-dagu-local.service").read_text(encoding="utf-8")
+    dagu_cron_text = (u_dir / "mypai-dagu-cron.service").read_text(encoding="utf-8")
     assert "mypai/desktop-bridge" in gw_text
     assert "mypai/dbus-secrets" not in gw_text
     assert "mypai/dbus-secrets" not in pulse_text
@@ -92,16 +95,25 @@ def test_mypai_signal_syncthing_v2_manifests_and_isolation(
     assert "--coordinator.host 127.0.0.1" in dagu_text
     assert "--coordinator.port 50055" in dagu_text
     assert "--peer.insecure" in dagu_text
+    assert "MYPAI_ROUTER_CLIENT_ID=dagu" in dagu_text
     assert "mypai/dbus-secrets" not in dagu_local_text
     assert "mypai/desktop-bridge" not in dagu_local_text
-    assert "--worker.labels lane=local,lifeos=true" in dagu_local_text
+    assert "--worker.labels lane=local,lifeos=true,tier=exec" in dagu_local_text
     assert "--worker.max-active-runs 1" in dagu_local_text
+    assert "MYPAI_ROUTER_CLIENT_ID=dagu" in dagu_local_text
+    assert "mypai/dbus-secrets" not in dagu_cron_text
+    assert "mypai/desktop-bridge" not in dagu_cron_text
+    assert "--worker.id local-cron" in dagu_cron_text
+    assert "--worker.labels lane=local,lifeos=true,tier=cron" in dagu_cron_text
+    assert "--worker.max-active-runs 2" in dagu_cron_text
+    assert "MYPAI_ROUTER_CLIENT_ID=dagu" in dagu_cron_text
 
-    # Kernel mount isolation: ~/agent-private/lifeos ONLY in local-lifeos, gateway, pulse, dagu-local
+    # Kernel mount isolation: ~/agent-private/lifeos ONLY in local-lifeos, gateway, pulse, dagu-local, dagu-cron
     lifeos_bind = f"BindPaths={home}/agent-private/lifeos:{home}/agent-private/lifeos"
     assert lifeos_bind in gw_text
     assert lifeos_bind in pulse_text
     assert lifeos_bind in dagu_local_text
+    assert lifeos_bind in dagu_cron_text
     assert lifeos_bind not in dagu_text
     assert "LIFEOS_CWD=" not in dagu_text
 
@@ -109,6 +121,7 @@ def test_mypai_signal_syncthing_v2_manifests_and_isolation(
     prof_default = sctl.build_effective_profile(mypai_cfg)
     assert prof_default.expose_sockets == []
     assert prof_default.mounts.private == []
+    assert prof_default.env.get("MYPAI_ROUTER_CLIENT_ID") == "omp"
     prof_gui = sctl.build_effective_profile(mypai_cfg, profile_name="antigravity-gui")
     assert prof_gui.mounts.private == []
     prof_headless = sctl.build_effective_profile(mypai_cfg, profile_name="headless-agy")
@@ -154,10 +167,11 @@ def test_mypai_signal_syncthing_v2_manifests_and_isolation(
     assert f"BindPaths={home}/.config/syncthing:{home}/.config/syncthing" in st_text
     assert f"BindPaths={home}/.local/state/syncthing:{home}/.local/state/syncthing" in st_text
 
-    # 4. Dagu config: preserve DBUS_SESSION_BUS_ADDRESS, enable coordinator, no global LIFEOS_ passthrough
+    # 4. Dagu config: preserve DBUS_SESSION_BUS_ADDRESS, disable experimental_connections, 7 queues, no LIFEOS_ passthrough
     dagu_cfg = sctl._yaml_load(
         (REPO_ROOT / "workflows" / "dagu" / "config.yaml").read_text("utf-8")
     )
+    assert dagu_cfg.get("experimental_connections") is False
     passthrough = set(dagu_cfg.get("env_passthrough") or [])
     assert "DBUS_SESSION_BUS_ADDRESS" in passthrough
     assert "XDG_RUNTIME_DIR" in passthrough
@@ -165,12 +179,26 @@ def test_mypai_signal_syncthing_v2_manifests_and_isolation(
     # already inside the mypai sandbox (no nested sandbox-ctl dispatch)
     assert "SANDBOX" in passthrough
     assert "SANDBOX_NAME" in passthrough
+    assert "MYPAI_ROUTER_CLIENT_ID" in passthrough
+    assert "MYPAI_PARENT_CALL_ID" in passthrough
     assert "LIFEOS_" not in (dagu_cfg.get("env_passthrough_prefixes") or [])
     assert (dagu_cfg.get("coordinator") or {}).get("port") == 50055
     assert (dagu_cfg.get("peer") or {}).get("insecure") is True
+    queue_cfg = {
+        q["name"]: q["max_concurrency"] for q in (dagu_cfg.get("queues") or {}).get("config") or []
+    }
+    assert queue_cfg == {
+        "cron-local": 2,
+        "intake-local": 1,
+        "exec-local": 1,
+        "plan-cloud": 3,
+        "build-cloud": 3,
+        "verify-cloud": 3,
+        "ship-serial": 1,
+    }
 
     # 5. D4-6 & D4-9 hardening assertions across generated units
-    for svc_text in (gw_text, pulse_text, dagu_text, dagu_local_text):
+    for svc_text in (gw_text, pulse_text, dagu_text, dagu_local_text, dagu_cron_text):
         assert "RestrictSUIDSGID=yes" in svc_text
         assert "SystemCallArchitectures=native" in svc_text
         assert "InaccessiblePaths=-/run/dbus/system_bus_socket" in svc_text
@@ -189,8 +217,9 @@ def test_mypai_signal_syncthing_v2_manifests_and_isolation(
 
 
 def test_dagu_dags_worker_selector_and_no_retired_wrappers() -> None:
-    """D4-8: Validate worker_selector boundary invariants and zero retired wrapper references in DAGs."""
+    """D4-8 / Phase 9 M1: Validate 7-queue worker_selector boundaries, failure alerts, and zero retired wrappers."""
     dags_dir = REPO_ROOT / "workflows" / "dagu" / "dags"
+    assert not (dags_dir / "hybrid-coding.yaml").exists()
     dag_files = sorted(dags_dir.glob("*.yaml"))
     assert dag_files, "Expected at least one DAG YAML in workflows/dagu/dags/"
 
@@ -205,6 +234,21 @@ def test_dagu_dags_worker_selector_and_no_retired_wrappers() -> None:
         "ephemeral-lifeos",
     )
 
+    cron_dags = {
+        "lifeos-vigil-tick.yaml",
+        "lifeos-cost-aggregation.yaml",
+        "lifeos-proposal-gc.yaml",
+        "lifeos-state-log-pruning.yaml",
+    }
+    exec_dags = {
+        "daily-digest.yaml",
+        "evening-review.yaml",
+        "weekly-review.yaml",
+        "monthly-review.yaml",
+        "lifeos-memory-consolidation.yaml",
+        "multimodal-ingest.yaml",
+    }
+
     for dag_path in dag_files:
         raw_text = dag_path.read_text(encoding="utf-8")
         for token in retired_tokens:
@@ -216,25 +260,26 @@ def test_dagu_dags_worker_selector_and_no_retired_wrappers() -> None:
         queue = doc.get("queue")
         ws = doc.get("worker_selector") or {}
 
-        if dag_path.name.startswith("lifeos-") or dag_path.name == "daily-digest.yaml":
-            assert queue == "local", f"{dag_path.name} must use queue: local"
-            assert ws.get("lane") == "local", f"{dag_path.name} must select lane: local"
-            assert str(ws.get("lifeos")).lower() == "true", (
-                f"{dag_path.name} must select lifeos: 'true'"
-            )
-        elif queue == "local":
-            assert ws.get("lane") == "local", f"{dag_path.name} (queue: local) must set lane: local"
-        elif queue == "cloud":
-            assert "lifeos" not in ws, (
-                f"{dag_path.name} (queue: cloud) must not require lifeos worker_selector"
-            )
-            # Any local sub-DAGs in a cloud DAG must declare worker_selector.lane: local
-            for subdoc in docs[1:]:
-                sub_ws = subdoc.get("worker_selector") or {}
-                if sub_ws:
-                    assert sub_ws.get("lane") == "local"
+        if dag_path.name in cron_dags:
+            assert queue == "cron-local", f"{dag_path.name} must use queue: cron-local"
+            assert ws.get("lane") == "local"
+            assert str(ws.get("lifeos")).lower() == "true"
+            assert ws.get("tier") == "cron"
+        elif dag_path.name in exec_dags:
+            assert queue == "exec-local", f"{dag_path.name} must use queue: exec-local"
+            assert ws.get("lane") == "local"
+            assert str(ws.get("lifeos")).lower() == "true"
+            assert ws.get("tier") == "exec"
 
-    # D4-9: multimodal-ingest.yaml cleans up temporary TTS audio via EXIT trap
+        if doc.get("schedule"):
+            failure_run = ((doc.get("handler_on") or {}).get("failure") or {}).get("run") or ""
+            assert "workflow-inform" in failure_run and "--tier alert" in failure_run, (
+                f"Scheduled DAG {dag_path.name} must define handler_on.failure with workflow-inform --tier alert"
+            )
+
+    # D4-9 & Phase 9 M1: multimodal-ingest.yaml validates INPUT_FILE preconditions and cleans up TTS audio via EXIT trap
+    mm_doc = sctl._yaml_load((dags_dir / "multimodal-ingest.yaml").read_text(encoding="utf-8"))
+    assert mm_doc.get("preconditions"), "multimodal-ingest.yaml must define preconditions"
     mm_text = (dags_dir / "multimodal-ingest.yaml").read_text(encoding="utf-8")
     assert "trap 'rm -f \"${audio_out:-}\"' EXIT" in mm_text
 
@@ -274,3 +319,18 @@ def test_mypai_install_hooks_binary_parity_with_bin_dir() -> None:
     assert "principal-notify" in host_uninstall_blob
     assert "principal-inform" in install_blob and "principal-inform" in host_install_blob
     assert "workflow-inform" in install_blob
+
+    # Phase 9 M1: llm-call, local-media, codex-shim -> ~/.local/bin/codex, and synthetic ~/.codex/auth.json
+    for bin_name in (
+        "llm-call",
+        "local-media",
+        "codex-shim",
+        ".local/bin/codex",
+        ".codex/auth.json",
+    ):
+        assert bin_name in install_blob, f"{bin_name} missing from hooks.install"
+        assert bin_name in host_install_blob, f"{bin_name} missing from hooks.host_install"
+    assert "chmod 0600" in install_blob and "chmod 0600" in host_install_blob
+    for cleanup_name in ("codex", "llm-call", "local-media"):
+        assert cleanup_name in uninstall_blob
+        assert cleanup_name in host_uninstall_blob
