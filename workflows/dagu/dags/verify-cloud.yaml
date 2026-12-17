@@ -1,0 +1,104 @@
+description: "Principal Work Board Stage — CLOUD Two-Step Evidence Pack Verification (queue: verify-cloud)"
+queue: verify-cloud
+params:
+  - CARD_ID: ""
+  - PLAN_ID: ""
+  - BUILD_COMMIT_SHA: ""
+  - LANE: "CLOUD"
+  - RUNNER: "agy"
+
+preconditions:
+  - condition: 'test -n "${CARD_ID}"'
+  - condition: 'test -n "${PLAN_ID}"'
+
+handler_on:
+  failure:
+    run: |
+      set -euo pipefail
+      board-stage complete \
+        --card-id "${CARD_ID}" \
+        --stage verify \
+        --lane CLOUD \
+        --run-id "${DAG_RUN_ID}" \
+        --outcome fail \
+        --error "Work Board verify-cloud failed in run ${DAG_RUN_ID}" \
+        --gateway-url "${consts.PRINCIPAL_GATEWAY}" || true
+      workflow-inform \
+        --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
+        --step failure \
+        --tier alert \
+        --title "⚠️ Work Board Stage Failed: ${DAG_NAME:-verify-cloud}" \
+        --body "Card \`${CARD_ID}\` (plan \`${PLAN_ID}\`) failed in \`verify-cloud\` (run \`${DAG_RUN_ID:-unknown}\`)."
+
+steps:
+  - name: guard_ready
+    description: "Fail-closed Postgres proof-of-dispatch authorization for CLOUD verify"
+    timeout_sec: 30
+    retry_policy:
+      limit: 0
+      interval_sec: 1
+    run: |
+      set -euo pipefail
+      board-stage authorize \
+        --card-id "${CARD_ID}" \
+        --stage verify \
+        --lane CLOUD \
+        --run-id "${DAG_RUN_ID}" \
+        --token "${BUILD_COMMIT_SHA:-${PLAN_ID}}" \
+        --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
+        --write-run-card \
+        --print-work-root
+    output: WORK_ROOT
+
+  - name: verify_deterministic
+    depends:
+      - guard_ready
+    description: "Step 1 deterministic tests, git diff changes.patch, and offline Diff2HtmlUI diff.html"
+    timeout_sec: 600
+    run: |
+      set -euo pipefail
+      board-stage verify-deterministic \
+        --card-id "${CARD_ID}" \
+        --lane CLOUD \
+        --work-root "${WORK_ROOT}" \
+        --plan-id "${PLAN_ID}" \
+        --attempt-no auto \
+        --build-sha "${BUILD_COMMIT_SHA}" \
+        --card-json "${WORK_ROOT}/.runs/${DAG_RUN_ID}/card.json" \
+        --print-evidence-dir
+    output: EVIDENCE_DIR
+
+  - name: verify_audit
+    depends:
+      - verify_deterministic
+    description: "Step 2 fresh-context acceptance-criteria audit via llm-call --cloud"
+    timeout_sec: 600
+    run: |
+      set -euo pipefail
+      board-stage verify-audit \
+        --card-id "${CARD_ID}" \
+        --lane CLOUD \
+        --runner "${RUNNER:-agy}" \
+        --work-root "${WORK_ROOT}" \
+        --plan-id "${PLAN_ID}" \
+        --attempt-no auto \
+        --evidence-dir "${EVIDENCE_DIR}" \
+        --build-sha "${BUILD_COMMIT_SHA}" \
+        --card-json "${WORK_ROOT}/.runs/${DAG_RUN_ID}/card.json" \
+        --output-payload "${WORK_ROOT}/.runs/${DAG_RUN_ID}/payload.json"
+
+  - name: report_complete
+    depends:
+      - verify_audit
+    description: "Report Evidence Pack payload to Gateway"
+    timeout_sec: 60
+    run: |
+      set -euo pipefail
+      board-stage complete \
+        --card-id "${CARD_ID}" \
+        --stage verify \
+        --lane CLOUD \
+        --run-id "${DAG_RUN_ID}" \
+        --outcome ok \
+        --payload-file "${WORK_ROOT}/.runs/${DAG_RUN_ID}/payload.json" \
+        --gateway-url "${consts.PRINCIPAL_GATEWAY}"

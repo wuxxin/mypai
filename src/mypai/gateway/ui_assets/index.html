@@ -50,6 +50,9 @@
     <button type="button" role="tab" id="tab-news" aria-selected="true" data-panel="panel-news">
       News <span id="badge-news" class="tab-badge">0</span>
     </button>
+    <button type="button" role="tab" id="tab-board" aria-selected="false" tabindex="-1" data-panel="panel-board">
+      Work Board <span id="badge-board" class="tab-badge">0</span>
+    </button>
     <button type="button" role="tab" id="tab-approvals" aria-selected="false" tabindex="-1" data-panel="panel-approvals">
       Approvals &amp; Questions <span id="badge-approvals" class="tab-badge">0</span>
     </button>
@@ -110,6 +113,83 @@
           </div>
         </div>
       </details>
+    </div>
+  </section>
+
+  <section id="panel-board" role="tabpanel" aria-labelledby="tab-board" hidden="until-found">
+    <div class="panel-inner">
+      <div class="card board-toolbar">
+        <div class="card-header">
+          <div class="brand">
+            <h2>Work Board</h2>
+            <div id="board-wip-bar" class="board-wip-bar"></div>
+          </div>
+          <div class="filter-bar">
+            <select id="board-lane-filter" class="select" aria-label="Filter board by lane">
+              <option value="all">All Lanes</option>
+              <option value="LOCAL">LOCAL</option>
+              <option value="CLOUD">CLOUD</option>
+            </select>
+            <button type="button" id="board-new-card-btn" class="btn btn-accent">+ New Card</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="board-columns" class="board-columns" aria-label="Work Board Columns">
+        <section class="board-col" data-col="ideas">
+          <header class="board-col-header">
+            <h3>Ideas</h3>
+            <span id="board-col-count-ideas" class="tab-badge">0</span>
+          </header>
+          <div id="board-col-ideas" class="board-col-list"></div>
+        </section>
+        <section class="board-col" data-col="backlog">
+          <header class="board-col-header">
+            <h3>Backlog</h3>
+            <span id="board-col-count-backlog" class="tab-badge">0</span>
+          </header>
+          <div id="board-col-backlog" class="board-col-list"></div>
+        </section>
+        <section class="board-col" data-col="planning">
+          <header class="board-col-header">
+            <h3>Planning</h3>
+            <span id="board-col-count-planning" class="tab-badge">0</span>
+          </header>
+          <div id="board-col-planning" class="board-col-list"></div>
+        </section>
+        <section class="board-col" data-col="building">
+          <header class="board-col-header">
+            <h3>Building</h3>
+            <span id="board-col-count-building" class="tab-badge">0</span>
+          </header>
+          <div id="board-col-building" class="board-col-list"></div>
+        </section>
+        <section class="board-col" data-col="review">
+          <header class="board-col-header">
+            <h3>Review</h3>
+            <span id="board-col-count-review" class="tab-badge">0</span>
+          </header>
+          <div id="board-col-review" class="board-col-list"></div>
+        </section>
+        <section class="board-col" data-col="done">
+          <header class="board-col-header">
+            <h3>Done</h3>
+            <span id="board-col-count-done" class="tab-badge">0</span>
+          </header>
+          <div id="board-col-done" class="board-col-list"></div>
+        </section>
+      </div>
+
+      <div class="card board-parked-shelf">
+        <div class="card-header">
+          <div class="brand">
+            <h2>Parked</h2>
+            <span id="board-parked-count" class="tab-badge">0</span>
+          </div>
+          <span class="muted">someday · blocked · paused-in-review</span>
+        </div>
+        <div id="board-parked-list" class="board-parked-list"></div>
+      </div>
     </div>
   </section>
 
@@ -315,6 +395,87 @@
       </div>
     </div>
   </section>
+
+  <dialog id="board-new-modal" class="board-dialog" aria-labelledby="board-new-modal-title">
+    <form id="board-new-form" class="board-modal-form">
+      <div class="card-header">
+        <h2 id="board-new-modal-title">New Work Board Card</h2>
+        <button type="button" id="board-new-cancel-top" class="btn" aria-label="Close modal">✕</button>
+      </div>
+      <label class="board-field">
+        <span class="board-field-label">Title</span>
+        <input id="board-new-title" class="input-inline" type="text" required maxlength="240" placeholder="Short card title…" />
+      </label>
+      <label class="board-field">
+        <span class="board-field-label">Description</span>
+        <textarea id="board-new-desc" class="input-inline" rows="4" required maxlength="20000" placeholder="Goal, context, and acceptance expectations…"></textarea>
+      </label>
+      <div class="board-form-grid">
+        <label class="board-field">
+          <span class="board-field-label">Lane</span>
+          <select id="board-new-lane" class="select">
+            <option value="LOCAL" selected>LOCAL (LifeOS / GPU)</option>
+            <option value="CLOUD">CLOUD</option>
+          </select>
+        </label>
+        <label class="board-field">
+          <span class="board-field-label">Runner</span>
+          <select id="board-new-runner" class="select">
+            <option value="lifeos-local" selected>lifeos-local</option>
+          </select>
+        </label>
+        <label class="board-field">
+          <span class="board-field-label">Initial Status</span>
+          <select id="board-new-status" class="select">
+            <option value="ideas" selected>ideas</option>
+            <option value="backlog">backlog</option>
+          </select>
+        </label>
+        <label class="board-field">
+          <span class="board-field-label">Risk Level</span>
+          <select id="board-new-risk" class="select">
+            <option value="low" selected>low</option>
+            <option value="high">high (requires Plan OK)</option>
+          </select>
+        </label>
+        <label class="board-field">
+          <span class="board-field-label">Priority</span>
+          <input id="board-new-priority" class="input-inline" type="number" min="0" max="10000" value="100" />
+        </label>
+        <label class="board-field">
+          <span class="board-field-label">Repo Path (optional)</span>
+          <input id="board-new-repo" class="input-inline" type="text" maxlength="1024" placeholder="/home/wuxxin/agent-shared/code/mypai" />
+        </label>
+      </div>
+      <div class="board-modal-actions">
+        <button type="button" id="board-new-cancel" class="btn">Cancel</button>
+        <button type="submit" id="board-new-submit" class="btn btn-accent">Create Card</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="board-detail-dialog" class="board-dialog board-drawer" aria-labelledby="board-detail-title">
+    <div class="board-drawer-shell">
+      <div class="card-header board-drawer-header">
+        <h2 id="board-detail-title">Card Details</h2>
+        <button type="button" id="board-detail-close" class="btn" aria-label="Close detail drawer">✕ Close</button>
+      </div>
+      <div id="board-detail-body" class="board-drawer-body"></div>
+    </div>
+  </dialog>
+
+  <dialog id="board-downgrade-dialog" class="board-dialog" aria-labelledby="board-downgrade-title">
+    <div class="board-modal-form">
+      <div class="card-header">
+        <h2 id="board-downgrade-title">Confirm LOCAL → CLOUD Lane Downgrade</h2>
+      </div>
+      <p id="board-downgrade-summary" class="board-downgrade-copy"></p>
+      <div class="board-modal-actions">
+        <button type="button" id="board-downgrade-cancel" class="btn">Cancel</button>
+        <button type="button" id="board-downgrade-confirm" class="btn btn-warn">Confirm Downgrade to CLOUD</button>
+      </div>
+    </div>
+  </dialog>
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 

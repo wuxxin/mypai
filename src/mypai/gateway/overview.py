@@ -16,8 +16,9 @@ import httpx
 from mypai.gateway.approvals import ApprovalService
 from mypai.gateway.asks import AskService
 from mypai.gateway.backends import ChatController, WorkflowTrigger
+from mypai.gateway.board_schemas import serialize_board_card
 from mypai.gateway.channels.base import ChannelAdapter
-from mypai.gateway.config import GatewayConfig
+from mypai.gateway.config import BoardConfig, GatewayConfig
 from mypai.gateway.db import GatewayDatabase
 from mypai.gateway.informs import InformService
 from mypai.gateway.presence import PrincipalPresenceState
@@ -204,6 +205,73 @@ def format_status_ribbon(summary: dict[str, int]) -> str:
         f"🤖 {running}({running_wf})/{idle} | "
         f"🔔 {unread_informs} · 🟡 {open_approvals} · ❓ {open_asks}"
     )
+
+
+def compute_board_summary(
+    cards: list[dict[str, Any]],
+    board_config: BoardConfig,
+) -> dict[str, Any]:
+    """Compute serialized Work Board cards, column counts, WIP counters, and attention count."""
+    serialized = [serialize_board_card(c) for c in cards]
+    board_counts: dict[str, int] = {
+        "ideas": 0,
+        "backlog": 0,
+        "planning": 0,
+        "planned": 0,
+        "needs_plan_ok": 0,
+        "building": 0,
+        "verifying": 0,
+        "review": 0,
+        "approved_to_ship": 0,
+        "shipping": 0,
+        "done": 0,
+        "parked": 0,
+    }
+    local_planning = 0
+    local_building = 0
+    cloud_planning = 0
+    cloud_building = 0
+    cloud_verifying = 0
+
+    for card in serialized:
+        st = str(card.get("status") or "")
+        lane = str(card.get("lane") or "").upper()
+        if st in board_counts:
+            board_counts[st] += 1
+        if st == "planned" and not bool(card.get("plan_approved", False)):
+            board_counts["needs_plan_ok"] += 1
+        if lane == "LOCAL":
+            if st == "planning":
+                local_planning += 1
+            elif st == "building":
+                local_building += 1
+        elif lane == "CLOUD":
+            if st == "planning":
+                cloud_planning += 1
+            elif st == "building":
+                cloud_building += 1
+            elif st == "verifying":
+                cloud_verifying += 1
+
+    wip = {
+        "local_planning": local_planning,
+        "local_building": local_building,
+        "local_planning_cap": int(board_config.wip_local_planning),
+        "local_building_cap": int(board_config.wip_local_building),
+        "cloud_planning": cloud_planning,
+        "cloud_building": cloud_building,
+        "cloud_verifying": cloud_verifying,
+        "cloud_planning_cap": int(board_config.wip_cloud_planning),
+        "cloud_building_cap": int(board_config.wip_cloud_building),
+        "cloud_verifying_cap": int(board_config.wip_cloud_verifying),
+    }
+    attention_count = board_counts["needs_plan_ok"] + board_counts["review"]
+    return {
+        "cards": serialized,
+        "counts": board_counts,
+        "wip": wip,
+        "attention_count": attention_count,
+    }
 
 
 async def build_overview(
@@ -683,11 +751,22 @@ async def build_overview(
     )
     status_ribbon = format_status_ribbon(status_summary)
     presence_snap = presence.snapshot(now) if presence is not None else {}
+
+    raw_board_cards: list[dict[str, Any]] = []
+    if db is not None and hasattr(db, "list_board_cards"):
+        try:
+            raw_board_cards = await db.list_board_cards(limit=200)
+        except Exception:
+            raw_board_cards = []
+    board_summary = compute_board_summary(raw_board_cards, config.board)
+
     counts = {
         **status_summary,
         "unread_informs": len(unread_informs),
         "oneoffs": len(oneoffs),
         "chat_turns": chat_turns_count,
+        "board_attention": board_summary["attention_count"],
+        "board_ideas": board_summary["counts"]["ideas"],
     }
 
     return {
@@ -697,6 +776,7 @@ async def build_overview(
         "status_summary": status_summary,
         "status_ribbon": status_ribbon,
         "counts": counts,
+        "board": board_summary,
         "chat": chat_summary,
         "daemons": daemons,
         "inference": inference,

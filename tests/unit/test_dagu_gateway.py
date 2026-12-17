@@ -385,8 +385,11 @@ def test_dagu_shell_helpers(tmp_path: Any) -> None:
     assert "work_complete" in inf_lines
 
 
-def test_dagu_dags_use_unified_informs_and_wrappers() -> None:
-    """All Dagu DAGs use workflow-inform, llm-call, local-media with zero raw :21080/:22085 HTTP calls."""
+def test_dagu_dags_use_unified_informs_and_wrappers(tmp_path: Path) -> None:
+    """All 18 Dagu DAGs use unified wrappers with zero raw :21080/:22085 HTTP calls and pass dagu validate."""
+    import shutil
+    import subprocess
+
     import yaml
 
     repo_root = Path(__file__).resolve().parents[2]
@@ -394,13 +397,14 @@ def test_dagu_dags_use_unified_informs_and_wrappers() -> None:
     dags_dir = dagu_dir / "dags"
     assert not (dags_dir / "hybrid-coding.yaml").exists()
     dag_files = sorted(dags_dir.glob("*.yaml"))
-    assert len(dag_files) == 10
+    assert len(dag_files) == 18
 
     retired = (
         "/v1/notifications",
         "/v1/conversations/start",
         "workflow-notify",
         "principal-notify",
+        "curl ",
         "http ",
         "jq ",
         ":21080",
@@ -420,6 +424,51 @@ def test_dagu_dags_use_unified_informs_and_wrappers() -> None:
         text = (dags_dir / seed_dag).read_text(encoding="utf-8")
         assert "workflow-inform" in text
         assert "--conversation-seed" in text
+
+    # daily-digest surfaces pending batched LOCAL ideas fail-open via board-stage list-ideas
+    dd_text = (dags_dir / "daily-digest.yaml").read_text(encoding="utf-8")
+    assert "board-stage list-ideas" in dd_text
+
+    # lifeos-memory-consolidation harvests 24h gateway signals BEFORE synthesize_learning_patterns
+    mc_doc = yaml.safe_load(
+        (dags_dir / "lifeos-memory-consolidation.yaml").read_text(encoding="utf-8")
+    )
+    mc_steps = {s["name"]: s for s in mc_doc.get("steps") or []}
+    assert "harvest_gateway_signals" in mc_steps
+    assert "lifeos-signal-harvest" in (mc_steps["harvest_gateway_signals"].get("run") or "")
+    assert "harvest_gateway_signals" in (
+        mc_steps["synthesize_learning_patterns"].get("depends") or []
+    )
+
+    # All 8 Work Board stage DAGs enforce preconditions, guard_ready, board-stage complete, and failure alerts
+    stage_dags = {
+        "intake-local.yaml": ("intake-local", True),
+        "plan-local.yaml": ("exec-local", True),
+        "build-local.yaml": ("exec-local", True),
+        "verify-local.yaml": ("exec-local", True),
+        "plan-cloud.yaml": ("plan-cloud", False),
+        "build-cloud.yaml": ("build-cloud", False),
+        "verify-cloud.yaml": ("verify-cloud", False),
+        "ship-serial.yaml": ("ship-serial", True),
+    }
+    for fname, (expected_queue, expects_worker_selector) in stage_dags.items():
+        doc = yaml.safe_load((dags_dir / fname).read_text(encoding="utf-8"))
+        assert doc.get("queue") == expected_queue, f"{fname} queue mismatch"
+        assert doc.get("preconditions"), f"{fname} must define preconditions"
+        if expects_worker_selector:
+            assert doc.get("worker_selector"), f"{fname} must set worker_selector"
+        else:
+            assert not doc.get("worker_selector"), (
+                f"{fname} must run on coordinator without worker_selector"
+            )
+        steps = doc.get("steps") or []
+        assert steps[0]["name"] == "guard_ready"
+        assert "board-stage authorize" in (steps[0].get("run") or "")
+        assert "board-stage complete" in (steps[-1].get("run") or "")
+        assert "--outcome ok" in (steps[-1].get("run") or "")
+        failure_run = ((doc.get("handler_on") or {}).get("failure") or {}).get("run") or ""
+        assert "board-stage complete" in failure_run and "--outcome fail" in failure_run
+        assert "workflow-inform" in failure_run and "--tier alert" in failure_run
 
     mm_text = (dags_dir / "multimodal-ingest.yaml").read_text(encoding="utf-8")
     assert "workflow-inform" in mm_text
@@ -445,3 +494,20 @@ def test_dagu_dags_use_unified_informs_and_wrappers() -> None:
     base = yaml.safe_load((dagu_dir / "base.yaml").read_text(encoding="utf-8"))
     assert "defaults" in base
     assert {"MYPAI_ROUTER_CLIENT_ID": "dagu"} in (base.get("env") or [])
+
+    dagu_bin = shutil.which("dagu")
+    if dagu_bin:
+        raw_cfg = (dagu_dir / "config.yaml").read_text(encoding="utf-8")
+        tmp_cfg = tmp_path / "dagu-validate.yaml"
+        tmp_cfg.write_text(
+            raw_cfg.replace("~/.config/dagu/base.yaml", str(dagu_dir / "base.yaml")).replace(
+                "~/.config/dagu/dags", str(dags_dir)
+            ),
+            encoding="utf-8",
+        )
+        res = subprocess.run(
+            [dagu_bin, "validate", "-c", str(tmp_cfg), str(dags_dir)],
+            capture_output=True,
+            text=True,
+        )
+        assert res.returncode == 0, f"dagu validate failed:\n{res.stdout}\n{res.stderr}"

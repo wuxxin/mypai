@@ -4,6 +4,7 @@ import { renderSessionsAndTelemetry } from "./sessions.js";
 import { renderNews } from "./activity.js";
 import { renderProcesses, renderInference } from "./host.js";
 import { initChat } from "./chat.js";
+import { initBoard } from "./board.js";
 
 const uiCfgNode = document.getElementById("mypai-ui-config");
 const uiCfg = uiCfgNode ? JSON.parse(uiCfgNode.textContent || "{}") : {};
@@ -21,6 +22,7 @@ let inFlight = false;
 let hostSnapshotLoaded = false;
 let chatInitialLoaded = false;
 let chatCtrl = null;
+let boardCtrl = null;
 let lastActivityIso = null;
 let lastActivityTopic = null;
 
@@ -400,6 +402,17 @@ function renderAll() {
     bNews.className = "tab-badge" + (unreadInforms > 0 ? " alert" : "");
   }
 
+  const boardAttention = state.board && typeof state.board.attention_count === "number"
+    ? state.board.attention_count
+    : ((state.counts && state.counts.board_attention) || 0);
+  const bBoard = document.getElementById("badge-board");
+  if (bBoard) {
+    bBoard.textContent = String(boardAttention);
+    bBoard.className = "tab-badge" + (boardAttention > 0 ? " alert" : "");
+    const boardTotal = state.board && Array.isArray(state.board.cards) ? state.board.cards.length : 0;
+    bBoard.title = `${boardAttention} needing attention, ${boardTotal} total card(s)`;
+  }
+
   const chatAgent = (state.agents || []).find(
     (a) => a.id === "session:principal-chat" || a.id === "session:chat",
   );
@@ -436,6 +449,7 @@ function renderAll() {
   });
   renderSessionsTab();
   renderNewsTab();
+  if (boardCtrl) boardCtrl.render(state);
   renderProcesses({ state, el, hostSnapshotLoaded });
   renderInference({ state, el });
   restoreFocus(focusSpot);
@@ -552,9 +566,18 @@ chatCtrl = initChat({
   activateChatTab: () => activateTab(document.getElementById("tab-chat"), false),
 });
 
-// Deep-link hash support (#news, #approvals, #sessions, #chat, #processes, #inference)
+boardCtrl = initBoard({
+  el,
+  fmtTime,
+  csrfToken: CSRF_TOKEN,
+  showToast,
+  loadOverview,
+});
+
+// Deep-link hash support (#news, #board, #approvals, #sessions, #chat, #processes, #inference)
 const hashMap = {
   "#news": "tab-news",
+  "#board": "tab-board",
   "#approvals": "tab-approvals",
   "#sessions": "tab-sessions",
   "#chat": "tab-chat",

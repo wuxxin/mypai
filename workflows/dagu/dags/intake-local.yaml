@@ -1,0 +1,86 @@
+description: "Principal Work Board Stage — LOCAL Idea Intake Classification (queue: intake-local)"
+queue: intake-local
+worker_selector:
+  lane: local
+  lifeos: "true"
+  tier: exec
+params:
+  - CARD_ID: ""
+  - LANE: "LOCAL"
+  - RUNNER: "lifeos-local"
+
+preconditions:
+  - condition: 'test -n "${CARD_ID}"'
+
+env:
+  - LIFEOS_DIR: "${HOME}/.claude/LIFEOS"
+  - LIFEOS_CWD: "${HOME}/agent-private/lifeos"
+  - LIFEOS_CONFIG_DIR: "${HOME}/agent-private/lifeos"
+  - LIFEOS_NOTIFICATION_CHANNEL: headless
+
+handler_on:
+  failure:
+    run: |
+      set -euo pipefail
+      board-stage complete \
+        --card-id "${CARD_ID}" \
+        --stage intake \
+        --lane LOCAL \
+        --run-id "${DAG_RUN_ID}" \
+        --outcome fail \
+        --error "Work Board intake-local failed in run ${DAG_RUN_ID}" \
+        --gateway-url "${consts.PRINCIPAL_GATEWAY}" || true
+      workflow-inform \
+        --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
+        --step failure \
+        --tier alert \
+        --title "⚠️ Work Board Stage Failed: ${DAG_NAME:-intake-local}" \
+        --body "Card \`${CARD_ID}\` failed in \`intake-local\` (run \`${DAG_RUN_ID:-unknown}\`)."
+
+steps:
+  - name: guard_ready
+    description: "Fail-closed Postgres proof-of-dispatch authorization for LOCAL intake"
+    timeout_sec: 30
+    retry_policy:
+      limit: 0
+      interval_sec: 1
+    run: |
+      set -euo pipefail
+      board-stage authorize \
+        --card-id "${CARD_ID}" \
+        --stage intake \
+        --lane LOCAL \
+        --run-id "${DAG_RUN_ID}" \
+        --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
+        --write-run-card \
+        --print-work-root
+    output: WORK_ROOT
+
+  - name: classify_idea
+    depends:
+      - guard_ready
+    description: "Classify raw idea card via local LLM JSON schema"
+    timeout_sec: 300
+    run: |
+      set -euo pipefail
+      board-stage intake \
+        --card-id "${CARD_ID}" \
+        --work-root "${WORK_ROOT}" \
+        --card-json "${WORK_ROOT}/.runs/${DAG_RUN_ID}/card.json" \
+        --output-payload "${WORK_ROOT}/.runs/${DAG_RUN_ID}/payload.json"
+
+  - name: report_complete
+    depends:
+      - classify_idea
+    description: "Report intake classification payload to Gateway"
+    timeout_sec: 60
+    run: |
+      set -euo pipefail
+      board-stage complete \
+        --card-id "${CARD_ID}" \
+        --stage intake \
+        --lane LOCAL \
+        --run-id "${DAG_RUN_ID}" \
+        --outcome ok \
+        --payload-file "${WORK_ROOT}/.runs/${DAG_RUN_ID}/payload.json" \
+        --gateway-url "${consts.PRINCIPAL_GATEWAY}"

@@ -247,6 +247,16 @@ def test_dagu_dags_worker_selector_and_no_retired_wrappers() -> None:
         "monthly-review.yaml",
         "lifeos-memory-consolidation.yaml",
         "multimodal-ingest.yaml",
+        "plan-local.yaml",
+        "build-local.yaml",
+        "verify-local.yaml",
+    }
+    intake_dags = {"intake-local.yaml"}
+    ship_dags = {"ship-serial.yaml"}
+    cloud_stage_dags = {
+        "plan-cloud.yaml": "plan-cloud",
+        "build-cloud.yaml": "build-cloud",
+        "verify-cloud.yaml": "verify-cloud",
     }
 
     for dag_path in dag_files:
@@ -270,6 +280,21 @@ def test_dagu_dags_worker_selector_and_no_retired_wrappers() -> None:
             assert ws.get("lane") == "local"
             assert str(ws.get("lifeos")).lower() == "true"
             assert ws.get("tier") == "exec"
+        elif dag_path.name in intake_dags:
+            assert queue == "intake-local", f"{dag_path.name} must use queue: intake-local"
+            assert ws.get("lane") == "local"
+            assert str(ws.get("lifeos")).lower() == "true"
+            assert ws.get("tier") == "exec"
+        elif dag_path.name in ship_dags:
+            assert queue == "ship-serial", f"{dag_path.name} must use queue: ship-serial"
+            assert ws.get("lane") == "local"
+            assert str(ws.get("lifeos")).lower() == "true"
+            assert ws.get("tier") == "cron"
+        elif dag_path.name in cloud_stage_dags:
+            assert queue == cloud_stage_dags[dag_path.name]
+            assert ws == {}, f"Cloud DAG {dag_path.name} must not select lifeos local workers"
+        else:
+            pytest.fail(f"Unclassified DAG file: {dag_path.name}")
 
         if doc.get("schedule"):
             failure_run = ((doc.get("handler_on") or {}).get("failure") or {}).get("run") or ""
@@ -320,17 +345,33 @@ def test_mypai_install_hooks_binary_parity_with_bin_dir() -> None:
     assert "principal-inform" in install_blob and "principal-inform" in host_install_blob
     assert "workflow-inform" in install_blob
 
-    # Phase 9 M1: llm-call, local-media, codex-shim -> ~/.local/bin/codex, and synthetic ~/.codex/auth.json
+    # Phase 9 M1 & M2/M3: wrappers, diff-renderer, board-stage, lifeos-signal-harvest, and uninstall cleanup
     for bin_name in (
         "llm-call",
         "local-media",
         "codex-shim",
         ".local/bin/codex",
         ".codex/auth.json",
+        "render-diff-html",
+        "board-stage",
+        "lifeos-signal-harvest",
+        "tools/diff-renderer",
+        ".local/share/mypai/diff-renderer",
+        "bun install --frozen-lockfile",
     ):
         assert bin_name in install_blob, f"{bin_name} missing from hooks.install"
         assert bin_name in host_install_blob, f"{bin_name} missing from hooks.host_install"
     assert "chmod 0600" in install_blob and "chmod 0600" in host_install_blob
-    for cleanup_name in ("codex", "llm-call", "local-media"):
-        assert cleanup_name in uninstall_blob
-        assert cleanup_name in host_uninstall_blob
+    for cleanup_name in (
+        "codex",
+        "llm-call",
+        "local-media",
+        "render-diff-html",
+        "board-stage",
+        "lifeos-signal-harvest",
+        ".local/share/mypai/diff-renderer",
+    ):
+        assert cleanup_name in uninstall_blob, f"{cleanup_name} missing from hooks.uninstall"
+        assert cleanup_name in host_uninstall_blob, (
+            f"{cleanup_name} missing from hooks.host_uninstall"
+        )

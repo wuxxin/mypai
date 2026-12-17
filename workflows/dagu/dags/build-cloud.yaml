@@ -1,0 +1,82 @@
+description: "Principal Work Board Stage — CLOUD Build Execution in Isolated Worktree (queue: build-cloud)"
+queue: build-cloud
+params:
+  - CARD_ID: ""
+  - PLAN_ID: ""
+  - LANE: "CLOUD"
+  - RUNNER: "agy"
+
+preconditions:
+  - condition: 'test -n "${CARD_ID}"'
+  - condition: 'test -n "${PLAN_ID}"'
+
+handler_on:
+  failure:
+    run: |
+      set -euo pipefail
+      board-stage complete \
+        --card-id "${CARD_ID}" \
+        --stage build \
+        --lane CLOUD \
+        --run-id "${DAG_RUN_ID}" \
+        --outcome fail \
+        --error "Work Board build-cloud failed in run ${DAG_RUN_ID}" \
+        --gateway-url "${consts.PRINCIPAL_GATEWAY}" || true
+      workflow-inform \
+        --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
+        --step failure \
+        --tier alert \
+        --title "⚠️ Work Board Stage Failed: ${DAG_NAME:-build-cloud}" \
+        --body "Card \`${CARD_ID}\` (plan \`${PLAN_ID}\`) failed in \`build-cloud\` (run \`${DAG_RUN_ID:-unknown}\`)."
+
+steps:
+  - name: guard_ready
+    description: "Fail-closed Postgres proof-of-dispatch authorization for CLOUD build"
+    timeout_sec: 30
+    retry_policy:
+      limit: 0
+      interval_sec: 1
+    run: |
+      set -euo pipefail
+      board-stage authorize \
+        --card-id "${CARD_ID}" \
+        --stage build \
+        --lane CLOUD \
+        --run-id "${DAG_RUN_ID}" \
+        --token "${PLAN_ID}" \
+        --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
+        --write-run-card \
+        --print-work-root
+    output: WORK_ROOT
+
+  - name: execute_build
+    depends:
+      - guard_ready
+    description: "Run agy-call or omp-call --cloud --workflow inside isolated worktree"
+    timeout_sec: 1800
+    run: |
+      set -euo pipefail
+      board-stage build \
+        --card-id "${CARD_ID}" \
+        --lane CLOUD \
+        --runner "${RUNNER:-agy}" \
+        --work-root "${WORK_ROOT}" \
+        --card-json "${WORK_ROOT}/.runs/${DAG_RUN_ID}/card.json" \
+        --plan-id "${PLAN_ID}" \
+        --output-payload "${WORK_ROOT}/.runs/${DAG_RUN_ID}/payload.json"
+
+  - name: report_complete
+    depends:
+      - execute_build
+    description: "Report build artifacts and commit SHA to Gateway"
+    timeout_sec: 60
+    run: |
+      set -euo pipefail
+      board-stage complete \
+        --card-id "${CARD_ID}" \
+        --stage build \
+        --lane CLOUD \
+        --run-id "${DAG_RUN_ID}" \
+        --outcome ok \
+        --payload-file "${WORK_ROOT}/.runs/${DAG_RUN_ID}/payload.json" \
+        --gateway-url "${consts.PRINCIPAL_GATEWAY}"

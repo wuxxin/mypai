@@ -6,6 +6,8 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from mypai.gateway.ids import short_handle
+
 UI_SURFACE_VERSION = "a2ui/0.8"
 
 TextTone = Literal["default", "muted", "accent", "ok", "warn", "bad"]
@@ -521,4 +523,115 @@ def build_evidence_pack_surface(
             )
         ],
         actions=parsed_actions,
+    )
+
+
+def build_board_card_evidence_surface(
+    card: dict[str, Any],
+    evidence_pack: dict[str, Any],
+) -> UiSurface:
+    """Build the canonical Evidence Pack header UiSurface shared by WebUI and Signal PNG cards."""
+    card_id = str(card.get("id") or evidence_pack.get("card_id") or "WK-unknown").strip()
+    card_short = str(card.get("short_id") or short_handle(card_id)).strip() or card_id
+    card_title = str(card.get("title") or card_short).strip() or card_short
+    lane = str(card.get("lane") or "LOCAL").strip().upper() or "LOCAL"
+    runner = str(card.get("runner") or "").strip()
+
+    pack_id = str(evidence_pack.get("id") or "").strip()
+    pack_short = str(
+        evidence_pack.get("short_id") or (short_handle(pack_id) if pack_id else "")
+    ).strip()
+    attempt_no = int(evidence_pack.get("attempt_no") or card.get("attempt_count") or 1)
+    plan_id = str(evidence_pack.get("plan_id") or card.get("plan_id") or "").strip()
+    plan_short = short_handle(plan_id) if plan_id else "—"
+    commit_sha = str(
+        evidence_pack.get("build_commit_sha") or card.get("build_commit_sha") or ""
+    ).strip()
+    commit_short = commit_sha[:12] if commit_sha else "—"
+
+    goal_status = str(evidence_pack.get("goal_status") or "fail").strip().lower()
+    test_status = str(evidence_pack.get("test_status") or "none").strip().lower()
+
+    raw_summary = evidence_pack.get("summary_json")
+    summary_json: dict[str, Any] = raw_summary if isinstance(raw_summary, dict) else {}
+    raw_goal = summary_json.get("goal")
+    if not isinstance(raw_goal, dict):
+        raw_goal = summary_json.get("goal_evidence")
+    goal_obj: dict[str, Any] = raw_goal if isinstance(raw_goal, dict) else summary_json
+
+    raw_test = summary_json.get("test")
+    if not isinstance(raw_test, dict):
+        raw_test = summary_json.get("test_evidence")
+    test_obj: dict[str, Any] = raw_test if isinstance(raw_test, dict) else summary_json
+
+    raw_criteria = goal_obj.get("criteria")
+    criteria_raw: list[Any] = raw_criteria if isinstance(raw_criteria, list) else []
+    pass_count = 0
+    fail_count = 0
+    unverified_count = 0
+    for item in criteria_raw:
+        if not isinstance(item, dict):
+            continue
+        verdict = str(item.get("verdict") or "").strip().upper()
+        if verdict == "PASS":
+            pass_count += 1
+        elif verdict == "FAIL":
+            fail_count += 1
+        else:
+            unverified_count += 1
+    if not criteria_raw:
+        pass_count = int(goal_obj.get("pass_count") or summary_json.get("pass_count") or 0)
+        fail_count = int(goal_obj.get("fail_count") or summary_json.get("fail_count") or 0)
+        unverified_count = int(
+            goal_obj.get("unverified_count") or summary_json.get("unverified_count") or 0
+        )
+
+    summary_text = str(goal_obj.get("summary") or summary_json.get("summary") or "").strip()
+
+    goal_tone: BadgeTone = (
+        "ok" if goal_status == "pass" else ("warn" if goal_status == "partial" else "bad")
+    )
+    test_tone: BadgeTone = (
+        "ok" if test_status == "pass" else ("bad" if test_status == "fail" else "default")
+    )
+    lane_tone: BadgeTone = "accent" if lane == "LOCAL" else "default"
+
+    badges: list[tuple[str, BadgeTone]] = [
+        (f"TESTS: {test_status.upper()}", test_tone),
+        (lane, lane_tone),
+        (f"Attempt #{attempt_no}", "default"),
+    ]
+    if unverified_count > 0:
+        badges.append((f"{unverified_count} UNVERIFIED", "warn"))
+
+    metadata_rows: list[tuple[str, str]] = [
+        ("Card", card_short),
+        ("Attempt", f"#{attempt_no}"),
+        ("Plan ID", plan_short),
+        ("Commit SHA", commit_short),
+        (
+            "Criteria",
+            f"{pass_count} pass / {fail_count} fail / {unverified_count} unverified",
+        ),
+    ]
+    if runner:
+        metadata_rows.append(("Runner", runner))
+    files_changed = test_obj.get("files_changed")
+    if isinstance(files_changed, int):
+        insertions = int(test_obj.get("insertions") or 0)
+        deletions = int(test_obj.get("deletions") or 0)
+        metadata_rows.append(("Diff", f"{files_changed} file(s) (+{insertions}/-{deletions})"))
+
+    surface_id = f"board-ev-{pack_short or card_short}-{attempt_no}"
+    subtitle = f"Evidence Pack {pack_short}" if pack_short else f"Evidence Attempt #{attempt_no}"
+
+    return build_evidence_pack_surface(
+        surface_id=surface_id,
+        title=f"{card_short} · {card_title}",
+        subtitle=subtitle,
+        summary=summary_text or None,
+        status=f"GOAL: {goal_status.upper()}",
+        status_tone=goal_tone,
+        badges=badges,
+        metadata=metadata_rows,
     )

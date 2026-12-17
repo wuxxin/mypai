@@ -1,0 +1,96 @@
+description: "Principal Work Board Stage — Serial 0-LLM Ship Merge, Worktree Cleanup & LOCAL Memory Note (queue: ship-serial)"
+queue: ship-serial
+worker_selector:
+  lane: local
+  lifeos: "true"
+  tier: cron
+params:
+  - CARD_ID: ""
+  - BUILD_COMMIT_SHA: ""
+  - APPROVAL_ID: ""
+  - LANE: ""
+
+preconditions:
+  - condition: 'test -n "${CARD_ID}"'
+  - condition: 'test -n "${APPROVAL_ID}"'
+
+env:
+  - LIFEOS_DIR: "${HOME}/.claude/LIFEOS"
+  - LIFEOS_CWD: "${HOME}/agent-private/lifeos"
+  - LIFEOS_CONFIG_DIR: "${HOME}/agent-private/lifeos"
+  - LIFEOS_NOTIFICATION_CHANNEL: headless
+
+handler_on:
+  failure:
+    run: |
+      set -euo pipefail
+      board-stage complete \
+        --card-id "${CARD_ID}" \
+        --stage ship \
+        --lane "${LANE:-auto}" \
+        --run-id "${DAG_RUN_ID}" \
+        --outcome fail \
+        --error "Work Board ship-serial failed in run ${DAG_RUN_ID}" \
+        --gateway-url "${consts.PRINCIPAL_GATEWAY}" || true
+      workflow-inform \
+        --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
+        --step failure \
+        --tier alert \
+        --title "⚠️ Work Board Stage Failed: ${DAG_NAME:-ship-serial}" \
+        --body "Card \`${CARD_ID}\` (approval \`${APPROVAL_ID}\`) failed in \`ship-serial\` (run \`${DAG_RUN_ID:-unknown}\`)."
+
+steps:
+  - name: guard_ready
+    description: "Fail-closed Postgres proof-of-dispatch authorization for approved ship"
+    timeout_sec: 30
+    retry_policy:
+      limit: 0
+      interval_sec: 1
+    run: |
+      set -euo pipefail
+      board-stage authorize \
+        --card-id "${CARD_ID}" \
+        --stage ship \
+        --lane "${LANE:-auto}" \
+        --run-id "${DAG_RUN_ID}" \
+        --token "${APPROVAL_ID}" \
+        --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
+        --write-run-card \
+        --print-work-root
+    output: WORK_ROOT
+
+  - name: apply_ship
+    depends:
+      - guard_ready
+    description: "0-LLM deterministic merge/apply, worktree removal, and LOCAL LifeOS completion note"
+    timeout_sec: 180
+    retry_policy:
+      limit: 0
+      interval_sec: 1
+    run: |
+      set -euo pipefail
+      board-stage ship \
+        --card-id "${CARD_ID}" \
+        --lane "${LANE:-auto}" \
+        --work-root "${WORK_ROOT}" \
+        --card-json "${WORK_ROOT}/.runs/${DAG_RUN_ID}/card.json" \
+        --approval-id "${APPROVAL_ID}" \
+        --build-sha "${BUILD_COMMIT_SHA}" \
+        --output-payload "${WORK_ROOT}/.runs/${DAG_RUN_ID}/payload.json"
+
+  - name: report_complete
+    depends:
+      - apply_ship
+    description: "Report ship completion to Gateway"
+    timeout_sec: 60
+    run: |
+      set -euo pipefail
+      board-stage complete \
+        --card-id "${CARD_ID}" \
+        --stage ship \
+        --lane "${LANE:-auto}" \
+        --run-id "${DAG_RUN_ID}" \
+        --outcome ok \
+        --card-json "${WORK_ROOT}/.runs/${DAG_RUN_ID}/card.json" \
+        --payload-file "${WORK_ROOT}/.runs/${DAG_RUN_ID}/payload.json" \
+        --gateway-url "${consts.PRINCIPAL_GATEWAY}"

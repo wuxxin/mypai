@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# lifeos-signal-harvest - Nightly local Gateway signal harvester for LifeOS memory consolidation.
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+XDG_DATA="${XDG_DATA_HOME:-${HOME}/.local/share}"
+
+EXTRA_PYTHONPATH=""
+for candidate in "${REPO_ROOT}/src" "${XDG_DATA}/mypai/src"; do
+    if [[ -d "${candidate}/mypai" ]]; then
+        EXTRA_PYTHONPATH="${EXTRA_PYTHONPATH:+${EXTRA_PYTHONPATH}:}${candidate}"
+    fi
+done
+
+if [[ -n "${EXTRA_PYTHONPATH}" ]]; then
+    export PYTHONPATH="${EXTRA_PYTHONPATH}${PYTHONPATH:+:${PYTHONPATH}}"
+fi
+
+exec python3 -m mypai.cli.signal_harvest "$@"
