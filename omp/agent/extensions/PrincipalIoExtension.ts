@@ -21,6 +21,8 @@ import {
   requestPrincipalApproval,
   requestPrincipalAsk,
   terminalIdleEscalateSeconds,
+  waitForParkedApproval,
+  waitForParkedAsk,
 } from "./lib/principal-client.ts";
 
 interface ExtensionAPI {
@@ -246,16 +248,29 @@ export default function (pi: ExtensionAPI): void {
           approval_id: approvalId,
           session_id: sessionId,
           session_title: sessionTitle,
+          caller_watch: true,
           mode: interactive ? "interactive_escalate" : "headless",
           ...(interactive ? { idle_escalate_seconds: idleSeconds } : {}),
         },
         signal: ac.signal,
-      }).then((res) => {
-        if (pendingApprovals.get(approvalId) === entry) {
-          pendingApprovals.delete(approvalId);
+      }).then(async (initialRes) => {
+        try {
+          if (ac.signal.aborted || extSignal?.aborted) return;
+          let finalRes = initialRes;
+          if (
+            finalRes &&
+            (finalRes.status === "parked" || finalRes.status === "pending") &&
+            finalRes.id
+          ) {
+            finalRes = await waitForParkedApproval(finalRes.id, ac.signal);
+          }
+          if (ac.signal.aborted || extSignal?.aborted) return;
+          resolveFn(approvalId, finalRes?.status === "approved" ? "once" : "deny");
+        } finally {
+          if (pendingApprovals.get(approvalId) === entry) {
+            pendingApprovals.delete(approvalId);
+          }
         }
-        if (ac.signal.aborted || extSignal?.aborted) return;
-        resolveFn(approvalId, res?.status === "approved" ? "once" : "deny");
       });
     };
 
@@ -410,23 +425,39 @@ export default function (pi: ExtensionAPI): void {
         tool_call_id: escalationId,
         session_id: sessionId,
         session_title: sessionTitle,
+        caller_watch: true,
         mode: "interactive_escalate",
         idle_escalate_seconds: idleSeconds,
       },
       signal: ac.signal,
-    }).then((res) => {
-      pendingAskEscalations.delete(escalationId);
-      if (ac.signal.aborted || !res) return;
-      const answer =
-        res.answer ||
-        (Array.isArray(res.selected_options) && res.selected_options.length > 0
-          ? res.selected_options.join(", ")
-          : null);
-      if (res.status === "answered" && answer && typeof pi.sendUserMessage === "function") {
-        pi.sendUserMessage(
-          `Principal answered escalated ask (${res.id ?? escalationId}): ${answer}`,
-          { deliverAs: "followUp" },
-        );
+    }).then(async (initialRes) => {
+      try {
+        if (ac.signal.aborted || !initialRes) return;
+        let finalRes: typeof initialRes | null = initialRes;
+        if (
+          (finalRes.status === "parked" ||
+            finalRes.status === "pending" ||
+            finalRes.async_follow_up) &&
+          finalRes.id
+        ) {
+          finalRes = await waitForParkedAsk(finalRes.id, ac.signal);
+        }
+        if (ac.signal.aborted || !finalRes) return;
+        const answer =
+          finalRes.answer ||
+          (Array.isArray(finalRes.selected_options) && finalRes.selected_options.length > 0
+            ? finalRes.selected_options.join(", ")
+            : null);
+        if (finalRes.status === "answered" && answer && typeof pi.sendUserMessage === "function") {
+          pi.sendUserMessage(
+            `Principal answered escalated ask (${finalRes.id ?? escalationId}): ${answer}`,
+            { deliverAs: "followUp" },
+          );
+        }
+      } finally {
+        if (pendingAskEscalations.get(escalationId) === ac) {
+          pendingAskEscalations.delete(escalationId);
+        }
       }
     });
 

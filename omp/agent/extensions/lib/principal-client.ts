@@ -134,6 +134,29 @@ export function terminalIdleEscalateSeconds(): number {
   return parsed;
 }
 
+export function parkedWatchIntervalMs(): number {
+  const raw = process.env.MYPAI_PARKED_WATCH_INTERVAL_MS;
+  if (raw === undefined || raw.trim() === "") return 2500;
+  const parsed = Number(raw.trim());
+  if (!Number.isFinite(parsed) || parsed <= 0) return 2500;
+  return Math.max(10, Math.round(parsed));
+}
+
+function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false);
+  return new Promise<boolean>((resolve) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve(true);
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 function defaultApprover(): string | null {
   const val = process.env.MYPAI_SESSION_APPROVER?.trim();
   return val ? val : null;
@@ -231,6 +254,9 @@ export async function requestPrincipalApproval(
   if (!token) return null;
   const ttl = opts.ttlSeconds ?? 300;
   const metadata: Record<string, unknown> = { ...(opts.metadata ?? {}) };
+  if (metadata.caller_pid === undefined && typeof process.pid === "number" && process.pid > 0) {
+    metadata.caller_pid = process.pid;
+  }
   const sessionName = opts.sessionName ?? process.env.MYPAI_PRINCIPAL_SOURCE?.trim();
   if (sessionName && !metadata.session) {
     metadata.session = sessionName;
@@ -287,6 +313,9 @@ export async function requestPrincipalAsk(
   }
   attachSessionHeaders(headers, session);
   const metadata: Record<string, unknown> = { ...(opts.metadata ?? {}) };
+  if (metadata.caller_pid === undefined && typeof process.pid === "number" && process.pid > 0) {
+    metadata.caller_pid = process.pid;
+  }
   const sessionName = opts.sessionName ?? process.env.MYPAI_PRINCIPAL_SOURCE?.trim();
   if (sessionName && !metadata.session) {
     metadata.session = sessionName;
@@ -319,4 +348,103 @@ export async function requestPrincipalAsk(
   } catch {
     return null;
   }
+}
+
+export async function fetchPrincipalApproval(
+  approvalId: string,
+  signal?: AbortSignal,
+): Promise<{ status: number; data: PrincipalApprovalResponse | null }> {
+  const token = process.env.PRINCIPAL_GATEWAY_TOKEN?.trim();
+  if (!token) return { status: 0, data: null };
+  try {
+    const resp = await fetch(
+      `${gatewayBaseUrl()}/v1/approvals/${encodeURIComponent(approvalId)}`,
+      {
+        method: "GET",
+        headers: { Authorization: `Bearer ${token}` },
+        signal: buildRequestSignal(10_000, signal),
+      },
+    );
+    if (!resp.ok) return { status: resp.status, data: null };
+    return { status: resp.status, data: (await resp.json()) as PrincipalApprovalResponse };
+  } catch {
+    return { status: 0, data: null };
+  }
+}
+
+export async function fetchPrincipalAsk(
+  askId: string,
+  signal?: AbortSignal,
+): Promise<{ status: number; data: PrincipalAskResponse | null }> {
+  const token = process.env.PRINCIPAL_GATEWAY_TOKEN?.trim();
+  if (!token) return { status: 0, data: null };
+  try {
+    const resp = await fetch(`${gatewayBaseUrl()}/v1/asks/${encodeURIComponent(askId)}`, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${token}` },
+      signal: buildRequestSignal(10_000, signal),
+    });
+    if (!resp.ok) return { status: resp.status, data: null };
+    return { status: resp.status, data: (await resp.json()) as PrincipalAskResponse };
+  } catch {
+    return { status: 0, data: null };
+  }
+}
+
+export async function waitForParkedApproval(
+  approvalId: string,
+  signal?: AbortSignal,
+): Promise<PrincipalApprovalResponse | null> {
+  const baseMs = parkedWatchIntervalMs();
+  const maxMs = Math.max(baseMs, 5000);
+  let delayMs = baseMs;
+  let consecutiveErrors = 0;
+
+  while (!signal?.aborted) {
+    const ok = await sleepWithSignal(delayMs, signal);
+    if (!ok || signal?.aborted) return null;
+    const { status, data } = await fetchPrincipalApproval(approvalId, signal);
+    if (status === 404 || status === 401 || status === 403) return null;
+    if (!data) {
+      consecutiveErrors += 1;
+      if (consecutiveErrors >= 60) return null;
+      delayMs = Math.min(maxMs, Math.round(delayMs * 1.5));
+      continue;
+    }
+    consecutiveErrors = 0;
+    if (data.status !== "parked" && data.status !== "pending") {
+      return data;
+    }
+    delayMs = Math.min(maxMs, Math.round(delayMs * 1.25));
+  }
+  return null;
+}
+
+export async function waitForParkedAsk(
+  askId: string,
+  signal?: AbortSignal,
+): Promise<PrincipalAskResponse | null> {
+  const baseMs = parkedWatchIntervalMs();
+  const maxMs = Math.max(baseMs, 5000);
+  let delayMs = baseMs;
+  let consecutiveErrors = 0;
+
+  while (!signal?.aborted) {
+    const ok = await sleepWithSignal(delayMs, signal);
+    if (!ok || signal?.aborted) return null;
+    const { status, data } = await fetchPrincipalAsk(askId, signal);
+    if (status === 404 || status === 401 || status === 403) return null;
+    if (!data) {
+      consecutiveErrors += 1;
+      if (consecutiveErrors >= 60) return null;
+      delayMs = Math.min(maxMs, Math.round(delayMs * 1.5));
+      continue;
+    }
+    consecutiveErrors = 0;
+    if (data.status !== "parked" && data.status !== "pending") {
+      return data;
+    }
+    delayMs = Math.min(maxMs, Math.round(delayMs * 1.25));
+  }
+  return null;
 }

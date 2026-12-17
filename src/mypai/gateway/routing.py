@@ -19,6 +19,7 @@ from mypai.gateway.channels.base import ChannelAdapter
 from mypai.gateway.config import GatewayConfig, StatelessControllerConfig
 from mypai.gateway.db import GatewayDatabase
 from mypai.gateway.formatting import format_for_gnome, resolve_gnome_icon
+from mypai.gateway.mesh_client import OmpMeshPusher, parse_caller_pid
 from mypai.gateway.polls import PollService
 from mypai.gateway.presence import PrincipalPresenceState
 from mypai.rpc.process import iso_utc
@@ -321,6 +322,7 @@ class PrincipalRoutingEngine:
         sessions: NamedSessionManager | None = None,
         desktop_bridge: DesktopBridgeClient | None = None,
         controller_runner: Any = None,
+        mesh_pusher: OmpMeshPusher | None = None,
     ) -> None:
         self._cfg = config
         self._db = db
@@ -331,6 +333,7 @@ class PrincipalRoutingEngine:
         self._sessions = sessions
         self._controller_runner = controller_runner
         self._desktop = desktop_bridge or DesktopBridgeClient(config.presence.desktop_bridge_socket)
+        self._mesh_pusher = mesh_pusher or OmpMeshPusher(config.omp_daemon_dir)
         self._dispatched_system_ops: set[str] = set()
         self._presence.set_return_callback(self._handle_presence_return)
         if hasattr(self._approvals, "set_on_resolved"):
@@ -349,16 +352,12 @@ class PrincipalRoutingEngine:
         if str(item.get("status") or "") == "approved":
             await self._dispatch_system_op_if_present(item)
 
-        # Deliver unparked ask answers asynchronously to their originating session
+        # Deliver unparked ask answers or approval decisions asynchronously to their originating caller
         raw_meta = item.get("metadata")
         meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
-        if (
-            item.get("status") == "answered"
-            and meta.get("was_parked") is True
-            and self._sessions is not None
-        ):
-            target_session = str(meta.get("session") or "").strip()
-            if target_session and self._sessions.get(target_session) is not None:
+        status = str(item.get("status") or "")
+        if meta.get("was_parked") is True and status in ("answered", "approved", "denied"):
+            if status == "answered":
                 ans = item.get("answer")
                 sel = item.get("selected_options") or []
                 desktop_ans = meta.get("desktop_answers")
@@ -372,6 +371,20 @@ class PrincipalRoutingEngine:
                     f'[Unparked ask answer for {req_id}: "{item.get("question", "")}"] '
                     f"Principal answered: {ans_text}"
                 )
+            else:
+                note_raw = str(item.get("note") or "").strip()
+                note_suffix = f" (note: {note_raw})" if note_raw else ""
+                msg = (
+                    f'[Unparked approval decision for {req_id}: "{item.get("title", "")}"] '
+                    f"Principal {status}{note_suffix}"
+                )
+
+            target_session = str(meta.get("session") or "").strip()
+            if (
+                self._sessions is not None
+                and target_session
+                and self._sessions.get(target_session) is not None
+            ):
                 try:
                     await self._sessions.send_session(
                         target_session,
@@ -381,10 +394,21 @@ class PrincipalRoutingEngine:
                     )
                 except Exception:
                     log.debug(
-                        "Could not deliver unparked ask follow_up to %s",
+                        "Could not deliver unparked resolution follow_up to %s",
                         target_session,
                         exc_info=True,
                     )
+            elif meta.get("caller_watch") is not True and self._mesh_pusher is not None:
+                caller_pid = parse_caller_pid(item.get("source"), meta)
+                if caller_pid is not None:
+                    try:
+                        await self._mesh_pusher.send_to_pid(caller_pid, body=msg)
+                    except Exception:
+                        log.debug(
+                            "Could not push unparked resolution to pid:%s",
+                            caller_pid,
+                            exc_info=True,
+                        )
 
     async def handle_desktop_dismissed(
         self, *, request_id: str, kind: str = "approval"
@@ -959,6 +983,7 @@ class PrincipalRoutingEngine:
         # Step 2: Interactive Presence & Silent-Hours Resolver
         target = self._presence.resolve_interactive_target(high_risk=(effective_risk == "high"))
         if target == "parked":
+            meta["was_parked"] = True
             approval = await self._approvals.create_approval(
                 source=source,
                 title=title,
@@ -1334,7 +1359,7 @@ class PrincipalRoutingEngine:
                         ask_id, timeout_seconds=float(ttl) + 2.0
                     )
                     final["kind"] = "ask"
-                    final["async_follow_up"] = False
+                    final["async_follow_up"] = final.get("status") == "parked"
                     return final
                 return out
 
@@ -1361,7 +1386,7 @@ class PrincipalRoutingEngine:
                     poll["id"], timeout_seconds=float(ttl) + 2.0
                 )
                 final["kind"] = "ask"
-                final["async_follow_up"] = False
+                final["async_follow_up"] = final.get("status") == "parked"
                 return final
             return poll
 

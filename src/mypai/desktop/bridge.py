@@ -588,6 +588,19 @@ class DesktopBridgeService:
             await self.open_control_plane_ui(next_path)
             return
 
+        if action_key.startswith("unpark:"):
+            sub = action_key.split(":", 1)[1].strip()
+            self._notifications.pop(notification_id, None)
+            await self._dbus.close_notification(notification_id)
+            if sub == "start":
+                await self.open_control_plane_ui("/ui")
+            elif sub == "later":
+                await self._gateway_post(
+                    "/v1/park",
+                    {"reason": "desktop_later"},
+                )
+            return
+
         if action_key.startswith(("details:", "answer:")):
             req_id = action_key.split(":", 1)[1]
             spec = dict(tracked.dialog) if (tracked and tracked.dialog) else {}

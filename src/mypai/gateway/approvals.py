@@ -329,7 +329,8 @@ class ApprovalService:
                     parked_at = now(),
                     expires_at = NULL,
                     routing_target = 'parked',
-                    note = COALESCE($2, note)
+                    note = COALESCE($2, note),
+                    metadata = COALESCE(metadata, '{}'::jsonb) || '{"was_parked": true}'::jsonb
                 WHERE id = $1 AND status = 'pending' AND expires_at > now()
                 RETURNING *
                 """,
@@ -349,7 +350,8 @@ class ApprovalService:
                     parked_at = now(),
                     expires_at = NULL,
                     routing_target = 'parked',
-                    note = COALESCE(note, $1)
+                    note = COALESCE(note, $1),
+                    metadata = COALESCE(metadata, '{}'::jsonb) || '{"was_parked": true}'::jsonb
                 WHERE status = 'pending' AND expires_at > now()
                 RETURNING *
                 """,

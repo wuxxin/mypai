@@ -206,7 +206,8 @@ class PollService:
                     ),
                     parked_at = now(),
                     expires_at = NULL,
-                    routing_target = 'parked'
+                    routing_target = 'parked',
+                    metadata = COALESCE(metadata, '{}'::jsonb) || '{"was_parked": true}'::jsonb
                 WHERE id = $1 AND status = 'pending' AND expires_at > now()
                 RETURNING *
                 """,
@@ -224,7 +225,8 @@ class PollService:
                     ),
                     parked_at = now(),
                     expires_at = NULL,
-                    routing_target = 'parked'
+                    routing_target = 'parked',
+                    metadata = COALESCE(metadata, '{}'::jsonb) || '{"was_parked": true}'::jsonb
                 WHERE status = 'pending' AND expires_at > now()
                 RETURNING *
                 """,

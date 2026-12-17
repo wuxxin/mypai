@@ -402,7 +402,7 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
         supplied = auth[len(prefix) :].strip()
         if hmac.compare_digest(supplied, self._token):
             return await call_next(request)
-        if path == "/v1/park" and request.method == "POST":
+        if path in ("/v1/park", "/v1/unpark") and request.method == "POST":
             bridge_tok = self._current_bridge_token()
             if bridge_tok and hmac.compare_digest(supplied, bridge_tok):
                 return await call_next(request)
@@ -1672,10 +1672,19 @@ def create_http_app(
             await routing.park_pending(reason=reason, request_id=request_id, note=note)
         )
 
-    async def unpark_requests(_request: Request) -> JSONResponse:
+    async def unpark_requests(request: Request) -> JSONResponse:
         if routing is None:
             return JSONResponse({"error": "Routing engine not configured"}, status_code=503)
-        return JSONResponse(await routing.unpark_all(trigger="api"))
+        trigger = "api"
+        try:
+            body = await request.json()
+            if isinstance(body, dict) and isinstance(body.get("trigger"), str):
+                cleaned = body["trigger"].strip()
+                if cleaned:
+                    trigger = cleaned[:64]
+        except Exception:
+            pass
+        return JSONResponse(await routing.unpark_all(trigger=trigger))
 
     async def list_deferred(request: Request) -> JSONResponse:
         if routing is None:
