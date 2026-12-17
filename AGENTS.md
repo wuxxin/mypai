@@ -33,7 +33,7 @@ Private, local-first **Personal AI Assistant**: **LifeOS** (intent/DA system) + 
 
 ## Roadmap Status
 
-Phases 0–6 are complete and archived in [`docs/history.md`](docs/history.md) (Phase 6 `M1–M4, M6, M7` delivered; `M5` local-inference migration deferred). Remaining Phase 7 work is tracked in [`docs/todo.md`](docs/todo.md).
+Phases 0–7 are complete and archived in [`docs/history.md`](docs/history.md) (Phase 6 `M5` local-inference migration scheduled in Phase 10). Upcoming Phases 8–10 work is tracked in [`docs/todo.md`](docs/todo.md).
 
 ## Docs
 
@@ -45,7 +45,7 @@ Phases 0–6 are complete and archived in [`docs/history.md`](docs/history.md) (
 - [`docs/omp-runtime.md`](docs/omp-runtime.md) — `omp` runtime, specialist subagents, skills/commands, `omp_rpc`, Mnemopi memory.
 - [`docs/lifeos-omp-architecture.md`](docs/lifeos-omp-architecture.md) / [`docs/lifeos-upgrade-runbook.md`](docs/lifeos-upgrade-runbook.md) — `OmpHooksBridge.ts`, `PrincipalIoExtension.ts`, `claude-shim.py`, guards & LifeOS overlay upgrade runbook.
 - [`docs/e2e-testing.md`](docs/e2e-testing.md) — Full interactive E2E battery; basis of the cumulative regression gate.
-- [`docs/history.md`](docs/history.md) / [`docs/todo.md`](docs/todo.md) — Condensed Phases 0–6 history & Phase 7 backlog.
+- [`docs/history.md`](docs/history.md) / [`docs/todo.md`](docs/todo.md) — Condensed Phases 0–7 history & Phases 8–10 roadmap.
 
 ## Code Style & CI
 

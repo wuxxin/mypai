@@ -1,220 +1,223 @@
 # TODO & Research Backlog
 
-Completed Phases 0–6 (`M1`–`M4`, `M6`, `M7`) are archived in [History](history.md).
+Completed Phases 0–7 are archived in [History](history.md).
 
-## Decisions from other completed phases
+## Standing Contracts & Decisions from Completed Phases
 
 - **Slim control plane:** every daemon must fit beside Strata's resident MoE; no Docker, JVM, or duplicate databases.
-- **Gateway-centric I/O:** agents never speak to Signal directly; channel-neutral `/v1/{notifications,approvals,asks,conversations}` routes unified `principal-notify`, `principal-approval`, and `principal-ask`.
+- **Gateway-centric I/O:** agents never speak to Signal directly; channel-neutral `/v1/{informs,approvals,asks}` routes unified principal I/O through `mypai-principal-gateway` (`:22085`).
 - **Dagu owns schedules and cron:** `lifeos-workflows-tick`, per-minute `statusline-refresh`, and Linux pagers were retired from Pulse.
-
-## Phase 7 — `omp` 19.6.1+, Authenticated Interactive Control Plane
-
-**Standing live-upgrade rule:** All host upgrades and service restarts go through Principal Gateway (`POST http://127.0.0.1:22085/v1/system/{upgrade,restart}`, `X-MyPAI-Peers-Role: admin`, `Bearer $PRINCIPAL_GATEWAY_TOKEN`).
-
-### Roadmap Overview
-
-| Milestone | Scope | Size | Est. Budget | Target | Depends On |
-| :--- | :--- | :---: | :---: | :--- | :--- |
-| **`M1`** | `omp` 19.6.1+ Full Upgrade, Session Attribution, Terminal Escalation & LifeOS Hygiene | **M** | ~0.50 window | **This Week** | None |
-| **`M2`** | Authenticated Interactive `:22085/ui` (5-Tab Layout), Seamless `/dagu/` Proxy & SSE Push | **M–L** | ~0.65 window | **This Week** | `M1` |
-| **Gate** | Phase 7 Cumulative Regression Gate (`Phases 0 → 7`) | **S** | ~0.20 window | **End of Phase 7** | `M1`–`M2` |
-
-Phase 7 has been shorted, M3,M4 are moved to phase 8
+- **Live-upgrade rule:** all host upgrades and service restarts go through Principal Gateway (`POST http://127.0.0.1:22085/v1/system/{upgrade,restart}`, `X-MyPAI-Peers-Role: admin`, `Bearer $PRINCIPAL_GATEWAY_TOKEN`).
+- **Phase Kickoff Protocol (Phases 8–10):** every phase begins with **(1) `/grill-me`** to lock in exact contracts, schemas, naming, and edge cases with the Principal, followed by **(2) `/swarm` + Coordinator execution** (fresh swarm session per phase, shared interfaces/migrations landed first, parallel `workspace: "share"` workers on disjoint modules, Coordinator-only merges, cumulative regression gates, and live upgrades).
 
 ---
 
-### `M1` — `omp` 19.6.1+ Full Upgrade, Session Attribution, Terminal Escalation & LifeOS Hygiene (`M`, ~0.50 window — **Done**)
+## Phase 8 — Unified Principal I/O, A2UI, Signal Rich Features & Multi-Surface Chat
 
-- [x] **Install & finalize `oh-my-pi-git` `19.6.1.r137.g53f784a`:** Refresh `.SRCINFO`, finalize the top entry in `submodules/aur-packages/research/oh-my-pi-status-summary.md`, commit `submodules/aur-packages` changes, and install the built package.
-- [x] **Breaking `omp` 19.6.1+ compatibility fixes:**
-  - Remove `bash.autoBackground` and `eval.autoBackground` from `omp/agent/config.yml`; keep `async.widgets: false` in `omp/agent/lifeos-config.yml`.
-  - Remove `out://` references from `omp/agent/config.yml` (`toolInterceptor` `evalWrite` rule), `omp/agent/LIFEOS_OMP_APPEND_SYSTEM.md`, and `omp/agent/agents/orchestrator.md`.
-  - Replace `async: true` guidance with `cmd &` (and `setsid -f` for detached jobs) across `LIFEOS_OMP_APPEND_SYSTEM.md`, `agents/orchestrator.md`, and `agents/task.md`.
-  - Audit `agents/orchestrator.md` and prompts for `sloppy` default edit mode, `git://show/<rev>:<path>` (replacing `read.rev`), `@int:` (replacing `@mcp:`), and `v19.6.1` shared subagent working trees.
-  - Audit `omp/agent/config.yml` & `lifeos-config.yml` `--config` layering for decoupled `modelPreset` vs. `modelRoles`, additive `disabledExtensions`, and lowered `mnemopi.denseMinCosine` (`0.65 → 0.5` for `qwen3-embedding`).
-  - Audit `omp/agent/extensions/` (`PrincipalIoExtension.ts`, `OmpHooksBridge.ts`, `EphemeralStatus.ts`, `LoopGuard.ts`) for `v19.4.10` conversation-scoped widgets/`onTerminalInput` (`session_switch` re-registration) and parallel tool execution (plus hook recursion guard stripping `LIFEOS_BRIDGE` / setting `OMP_BRIDGE_DISABLE=1` in `OmpHooksBridge.ts` & `bin/claude-shim.py`).
-- [x] **Full `omp` 19.6.1+ feature adoption & RPC hardening:**
-  - Handle `approval: true` on RPC `select` prompts (`src/mypai/rpc/process.py`, `src/mypai/gateway/rpc_process.py`) and verify 128 MiB stdout spool drain + `<30s` shutdown deadline.
-  - Adopt `omp -p --output-schema <json|path>` for strict JSON output in `peer-controller` (`config/gateway.yml`).
-  - Adopt `compaction.idleEnabled`, `task.agentMcp` / `skills` subagent allowlists where appropriate, and `ctx.ui.searchSelect` RPC fallback handling.
-- [x] **First-class Session Attribution & Session Titles:**
-  - Add `session_id` and `session_title` fields (plus `X-MyPAI-Session-Id` / `X-MyPAI-Session-Title` headers) to gateway request models, Postgres migration (`principal_approvals`, `principal_asks`, `principal_gateway_events`), and `principal-mcp`.
-  - Populate automatically from `PrincipalIoExtension.ts` (`pi.getSessionName()`), `NamedSessionManager` (`PI_RPC_EMIT_TITLE=1` + `history.db` `session_titles` lookup for active sessions & `daemon.sock` mesh peers), and Dagu workflow metadata.
-- [x] **Terminal inactivity escalation (`PrincipalIoExtension.ts`):**
-  - Add configurable idle timeout (e.g. 90 s) for unanswered interactive TTY tool approvals and `ask` prompts → escalate to Principal Gateway (GNOME Desktop / Signal / `:22085/ui`) and resolve the terminal prompt programmatically (`first answer wins`).
-- [x] **`~/agent-private/lifeos/AGENTS.md` cleanup:**
-  - Delegate via `peers-mcp` to a live local `lifeos` peer (preserving cloud privacy boundary) to audit and remove outdated rules so `lifeos` behaves consistently from `cwd=~/agent-private/lifeos` and any other directory.
-- **Upgrade & verify:** Run `POST /v1/system/upgrade` (`target="mypai"`); verify `make all`, `make bridge-test`, `make bridge-smoke`, `make docs`; smoke-test `omp` 19.6.1+ interactive & RPC sessions, `peer-controller` strict JSON, session title display in `/v1/overview`, and terminal inactivity escalation.
+**Phase Kickoff:** Run **`/grill-me`** on Phase 8 details with the Principal first, then execute `M0` (sequential structural prep) → parallel **`/swarm` + Coordinator** waves across `M1`–`M4`.
 
----
+### Unified Principal I/O Contract
 
-### `M2` — Authenticated Interactive `:22085/ui`, Seamless `/dagu/` Proxy & SSE Push (`M–L`, ~0.65 window — **Done**, depends on `M1`)
+All agent-to-principal communication consolidates onto three orthogonal, channel-neutral resources (retiring `v1/notifications` and absorbing `v1/conversations/start` into `v1/informs`):
 
-- [x] **Agent-proof authentication & CSRF hardening (`src/mypai/gateway/ui_auth.py`, [`007_ui_sessions.sql`](../src/mypai/gateway/migrations/007_ui_sessions.sql)):**
-  - Store gateway-only UI credential (`PRINCIPAL_GATEWAY_UI_PASSWORD: "kpxc://mypai/mypai@gateway-ui.localhost"`, injected strictly into `services.mypai-gateway.secrets` in `mypai.yml`, never into `general.secrets` or agent sandboxes; fails closed with `503` if unset).
-  - Persist Postgres-backed sessions in `principal_ui_sessions` (SHA-256 hashed opaque session tokens, per-session `csrf_token`, `pw_fingerprint` for automatic password-rotation invalidation, `auth_method` `password | ticket`, `24h` default TTL) behind `mypai_ui_session` (`HttpOnly; SameSite=Strict; Path=/`), with permanent Postgres row deletion on Sign Out (`POST /ui/logout`).
-  - Support both `GET/POST /ui/login` (KeePassXC autofill for `mypai@gateway-ui.localhost`) **and** 30 s single-use launch tickets (`bin/mypai-ui-open` / `mypai-control-plane.desktop` & GNOME `open_ui:` actions → `mypai-desktop-bridge` UDS `POST /v1/ui/open` → gateway `POST /v1/ui/tickets` guarded by `callback.token` ONLY → `xdg-open /ui/auth?ticket=...`).
-  - Guard all mutating UI routes (`POST /ui/actions`, `/ui/presence`, `/ui/digest/deliver`, `/ui/digest/mark-read`, `/ui/logout`) with valid session cookie + constant-time `X-UI-CSRF` + strict `Origin` / `Sec-Fetch-Site: same-origin` checks (`403` on failure), log every mutation to `principal_gateway_events` (`event_kind="ui_action"`, `source="ui"`, `channel="ui"`), and return `401` on `/ui*` & `/dagu*` and `403` on `/v1/ui/tickets` to agents carrying `PRINCIPAL_GATEWAY_TOKEN`.
-- [x] **Seamless authenticated Dagu proxy (`/dagu/*`, `src/mypai/gateway/dagu_proxy.py`):**
-  - Configure `base_path: "/dagu"` in `workflows/dagu/config.yaml` (`DEFAULT_DAGU_BASE_URL = "http://127.0.0.1:22080/dagu"`, `DEFAULT_DAGU_MCP_URL = "http://127.0.0.1:22080/dagu/mcp"`, `workflows/dagu/base.yaml` `DAGU_URL = "http://127.0.0.1:22080/dagu"`).
-  - Expose `/dagu` (`307 /dagu/`) and `/dagu/{path:path}` in `mypai-gateway`, injecting `Authorization: Basic` server-side, stripping gateway `Cookie` and upstream `WWW-Authenticate` (zero Basic Auth prompt), enforcing same-origin on mutating methods, and streaming SSE cleanly.
-- [x] **Zero-polling SSE push (`GET /ui/events`, `src/mypai/gateway/events.py`):**
-  - Replace the 5 s `setInterval` poller with in-process `UiEventBus` pushing SSE updates on state mutations (`approvals`, `asks`, `notifications`, `digest`, `presence`, `sessions`, `telemetry`, `events`, `dagu`) with 25 s keepalives.
-  - Refresh heavy host snapshots (`Processes` / `Inference`) on tab open + manual **Refresh** button, with opt-in `Auto-poll: Off (SSE) | 10s | 30s` active only when `document.visibilityState === "visible"`.
-- [x] **Approved 5-Tab Control Plane Layout (`src/mypai/gateway/ui.py` + `src/mypai/gateway/ui_templates.py`):**
-  - **Header:** `SSE Live` status + last event time, clickable **Presence / DND** toggle, `Auto-poll` selector (default `Off`), **Refresh**, **Theme** (`System/Light/Dark`), **Sign Out**, and compact service pills including authenticated **Workflows (Dagu) ↗**.
-  - **Tab 1 — `Approvals & Questions`:** Interactive **Pending & Parked** cards (`Approve Once` / `Deny` / `Answer` / `Park` / `Cancel`, each showing **Session Title + Session ID / LLM**) + filterable **Recent History** (last 15 resolved items with session attribution and resolution channel).
-  - **Tab 2 — `Sessions`:** Unified sessions/agents table (Session Title, type, LLM, status, PID, role/approver, turns, idle left, workspace) + clickable row filtering for **Recent RPC Turn Telemetry** folded beneath.
-  - **Tab 3 — `Activity`:** **Deferred Digest Queue** (with one-click **Deliver Digest Now** / **Mark Read**) + filterable **Routing & Notification Feed**.
-  - **Tab 4 — `Processes`:** `mypai.target` services & timers + `mypai.slice` process tree (extensible for Phase 8 `M1` `local-inference.target` & `local-inference.slice`).
-  - **Tab 5 — `Inference`:** Live `:21080` backend/model status + link to `:21080/ui`.
-- [x] **Upgrade & verify:** Upgraded via `POST /v1/system/upgrade` (`target="mypai"`), verified `kpxc://mypai/mypai@gateway-ui.localhost` injection (`GET /ui/login` → `200`, `X-Frame-Options: DENY`), verified sandboxed agent Bearer token strictly rejected (`401` on `/ui*` & `/dagu*`, `403` on `/v1/ui/tickets`), verified Dagu `:22080/dagu/api/v1/health` & `:22080/dagu/mcp`, ran `make all` & `make docs`, and briefed `session:principal-chat` via `peers-mcp`.
+| Primitive | Endpoint / MCP / CLI | Purpose | Lifecycle & Interaction |
+| :--- | :--- | :--- | :--- |
+| **Inform** | `POST /v1/informs` / `principal_inform` / `bin/principal-inform` | One-way or interactive notices, digest/review seeds, idea triage cards, media/attachments | Tiers (`work_complete` \| `alert` \| `info`), modes (`none` \| `confirm` 👍/👎 \| `reactions` emoji→action), optional `follow_up`/`seed`, cross-channel `read_at` sync, optional `unread_timeout_seconds` callback |
+| **Ask** | `POST /v1/asks` / `principal_ask_question` / `bin/principal-ask` | Structured single/multi-question prompts & interactive A2UI forms (`<form>`, `<booldeck>`) | Default `on_timeout="park"`, `max_parked_seconds=null`; resumes caller via `daemon.sock` push / watch |
+| **Approval** | `POST /v1/approvals` / `principal_ask_approval` / `bin/principal-approval` | Single-item security gates (never pooled) | Soft-wait → auto-park (`on_timeout="park"`, parked never approves, fail-closed `max_parked_seconds` default `86400`), or `on_timeout="expire"` for strict/`HIGH-RISK` gates (`preflight_digest` TOCTOU re-check) |
 
----
-
-### post M2 found things and new planning stuff for either fix before next phase or put into planning next phase
-
-+ dagu has new version: https://docs.dagu.sh/overview/changelog
-  + dagu and other should not call the llm api (either direct or via local-router) directly but should use a llm-call wrapper, so we can also make some visibility in sessions, and turn telemetry, and also make the dagu workflows try not to use some service directly that could be wrapped more cleary in a wrapper for more readable dagu workflows
-  + https://github.com/dagucloud/dagu/blob/main/README_SCHEMA.md
-  + use more buildin dagu features, if applicable, and if we need it different, make the function we need similar to dagus buildin, for more easy dagu workflow writing.
-+ llm-call should include --source and therelike (naming should follow other wrapper) so we get come meta information for the script that can forward it so turn telemetry gets it.
-+ use dagu to mimick a kanban board 
-+ lifeos: asking principals , when does lifeos ask the ideas bubbled up, and how to wire that into mypai
-+ lifeos and omp bridge and other signals: where do we, were can we, were lifeos or other would gather signals from our llm acitivity and extract information for later usage, what are our possibilities.
-+ **`bin/codex` shim — local `codex exec` for the LifeOS Inference `openai` lane:**
-  - Found while running Dagu `weekly-review` (2026-12-15, run `035FCXWdFH7938vc6PlfkE`): the weekly ranking call is pinned to `vendor: "openai", allowVendorFallback: false` (`REVIEW/Review.ts:125`), and LifeOS routes every OpenAI level through `codex exec` on a ChatGPT subscription (`TOOLS/Inference.ts` → `runCodexOnSubscription`, binary resolved as `Bun.which("codex") ?? ~/.bun/bin/codex`). No codex binary on this host → the single model call dies with `openai-codex: codex CLI not found`, so `bun Review.ts weekly` reports `pool 15 · slots 3 · accepted 0 · worked 0 · error: …` and the Sunday schedule can never produce recommendations.
-  - Ship a shim mypai installs on `PATH` (host, Dagu `lane=local lifeos="true"` worker, LifeOS sandboxes) implementing only the surface Inference calls: `codex exec --model <id> [-c model_reasoning_effort=<e>] --sandbox read-only --skip-git-repo-check --ephemeral --cd <dir> -o <finalFile> [-i <img>]… -`, prompt on stdin, answer written to the `-o` file, exit `0`.
-  - Serve it from local-router `:21080/v1` chat completions; map `TOOLS/models.ts` `CROSS_VENDOR.openaiLow|openaiMedium|openaiHigh|openaiMax` ids onto router roles (`chat`), accept and ignore `-c model_reasoning_effort`, `--sandbox`, `--ephemeral`, `--cd` (single turn, zero tools).
-  - The child env strips every `OPENAI_API_KEY*` and `OPENAI_BASE_URL` and points `CODEX_HOME` at a throwaway home — the shim must read its own config (router base URL defaulting to `http://127.0.0.1:21080/v1`), never inherited env.
-  - Pre-spawn gate to satisfy: `runCodexOnSubscription` refuses without `$HOME/.codex/auth.json` whose `auth_mode` matches `/^chatgpt/i`; install a synthetic local-login file (`{"auth_mode":"chatgpt","tokens":{"access_token":"local-router"}}`) so the subscription check passes with no real OpenAI credential, keeping weekly-review inference fully on-host.
-  - **Verify:** `bun ~/.claude/LIFEOS/REVIEW/Review.ts weekly --dry-run` prints a summary with no `error:` field; then start Dagu `weekly-review` manually and confirm the seeded report carries ranked recommendations (`Review.ts list`).
-
-+ make mypai principal v1/notifications to v1/inform or informations or something even more fitting, because more general: we inform the principal, ask for approval, ask questions. how this informing is played out, eg. as a desktop notification, is more specific.
-+ arque with me about a better naming and probably clarification for v1/conversation_start and notifications with route messenger
-+ **Notification routing has no caller-side channel intent — agents cannot address Signal:**
-  - Found while delivering a requested PDF to Signal on the principal's instruction (2026-12-16, source `863657/omp`): `POST /v1/notifications` accepts no channel/target field (`NotificationRequest`, `gateway/api.py:113`), so delivery is decided purely by presence in `resolve_notification_target()` (`docs/principal-gateway.md` §3). With the desktop present, every agent message lands on GNOME — an explicit "send it to my Signal" cannot be expressed through the API at all.
-  - The only forced-Signal path today is a side effect of an unrelated flag: `force_signal = attributed or has_voice` (`gateway/api.py:1115`, documented as TTS behaviour in `docs/principal-gateway.md:111`). To reach Signal I had to attach a TTS voice note (`voice_text`) — payload *shape*, not caller intent, selects the channel.
-  - Workarounds probed, all with side effects and none successful: `POST /v1/presence/desktop {active:false, idle_ms:400000}` is re-asserted by the desktop bridge within one report cycle (`preferred_channel` stays `desktop`); manual DND (`/v1/presence/dnd`) does flip `resolve_interactive_target()` away from desktop, but notifications under DND route to `deferred`, not Signal; `POST /v1/unpark` with target `desktop` only raises a "Items Waiting" GNOME banner and leaves the row counted-but-undelivered (`delivered_at IS NULL`).
-  - No retraction path for agent-created queue artifacts: `/v1/deferred` is list-only (no delete route in the table at `gateway/api.py:1864-1885`), and a direct SQL fix-up is unavailable to agents (`psql -d mypai` → `FATAL: Rolle »wuxxin« existiert nicht`).
-- fixes proposed from a subagent session: (probably outdated in a more general solution scope written further down)
-    - **Fix:** add `channel: Literal["auto","signal","desktop"]` (accept `target` as alias) to `NotificationRequest`, thread it into `PrincipalRoutingEngine.route_notification()` (`gateway/routing.py:660`) as an explicit override of the presence resolution — mirroring the existing `force_signal` parameter, which it should subsume rather than duplicate; keep silent-hours and mobile-silent rules authoritative (a caller asking for Signal must never break DND/silent hours, it must park instead); expose it in `principal-mcp` (`mcp/principal.py:218`) and `bin/principal-notify --channel`.
-    - **Fix (queue hygiene):** add `POST /v1/deferred/{id}/dismiss` (or `DELETE /v1/deferred/{id}`) that sets `delivered_at`, and make `unpark_all()` mark rows it counts as delivered when the banner is acknowledged, so a probe notification cannot sit in the digest forever.
-    - **Fix (observability):** return the routing decision with its reason (`routing_target` + `reason: desktop_present | dnd_deferred | voice_forced | channel_requested`) on `/v1/notifications`, and document the ladder in `docs/principal-gateway.md` §3, so agents stop discovering it by sending side-effect probes.
-    - **Verify:** unit tests that a `channel:"signal"` request with desktop present returns `routing_target="signal"`, `sent_ts` set, attachment (PDF) delivered as a Signal file; that the same request during silent hours parks instead of sending; that a `deferred` row created under DND disappears from `/v1/deferred?all=true` after dismiss; and that `principal-notify --channel signal` reproduces the curl path end-to-end.
-
-- PRINCIPAL-UPDATE: name the channels: auto, messenger, desktop, also the gateway should count where to route differently:
-  - if last real activity (aproval, ask, or gateway-chat (currently always from messenger)) did come from messrnger, auto should route it to messenger.
-  - add a optional target_channel parameter to notifications,  defaults to auto, can be set to messenger,desktop
-  - also, the chat context of principal-chat  should get the send notifications from other agents in its next turn as other information
-  - rethink inform: inform can be the end turn of a dagu cron job, that sends the principal the morning review, and once the principal answers, the chat bot get the morning review into its context, and removed from unread gatway commands and Notification Feed
-  - also in between as already is the case. rethink the session-summary and whats stored in gw db, ideally on eg. after an idle and therefore restart of session with new information without anything happend, the last x hours of gateway notification feed in an easy consumable list with timestamps generated from calculation, the last input and output, a pointer to the previous session that was replaced, and a skill that informs the agent how to use omp to efficient access last session if it has information missing to understand with confidence. and then there should be the session summary embedding magic, that should inform the agent abstract about the last decisions, facts, tasks, and open threads.
-  - we should think how this updates overwrites merges new information from session to session. we should not pollute the automatic gathered information into the embedding and session summary.
-  - inform principal: the desktop and the webui should also gain the same inform features as the messenger. for the gateway both desktop and webui this means sending files/attachments audio,video,whatever in the desktop a notification with a small preview picture if its one picture, a text and a way to click to open with default viewer, clicking on it counts as read. 
-  - also for messenger channel where we keep the id and state: look if the principal has read message, maybe make inform have an optional timeout where if not read, have a signal back to something
-  - also on the desktop there should be a permanent like a music player notification on the notification pad, of mypai with a small picture , and with inform, approval,ask waiting, and maybe running sessions, and inference queue, that should either open webui or the gnome embedded gui, im not sure what to do with webui with notifications turned on, and route through webui, or route through native gnome, and if we should add this as dedicated channel?
-  - read information on one channel should clear it on other channels
-  - make some gui suggestions
-  - try to track all information and asks and aprovals on signal, maybe it possible for the user to attach thumbsup or down on a dagu send principal_information, so if there where one or more informations send that include an eg. an write ok to start review, principal can just thumpsup on the msg to signal to agent as thumpsup for this information, so its a 1.) shortcut for acknowledge, i want the recommendation and 2.) a way to distinguish if more than one information or conversionation_start was send the agent has a clear knowledge what the user wants. also it should ask the user once a subquest (the answer thumbsup to a information and the followup) is done, ask if user want to also do x, by trying to use reply to the original ask. also: information to later react, modify, or other way get asyncronus feedback from the user on chat messages should try to make as most value from it. 
-  - split information into different tiers.
-      - work complete notices (global switchable)
-      - alerts/critical notices
-      - other notices
-  - information can specify if and how it can be interacted with it
-      - non interactable information
-      - thumbsup thumpsdown, maybe others, where a yes means a yes to the information followup
-      -  information with reasonable react emojis to it, and filled out what can be forwarded to followup offer
-  -  also if aprovals, asks or unread information, and user is afk or dnd, and silent hours (and not other override), gateway will as soon as dnd on desktop changes send to desktop notification, and if silent hours of phone are change to disabled, send all informations to messenger, and include a open aprovals,asks card that can be clicked to start aprovals or asks.
-  - show me a new all total workflow of principal_inform, principal_ask, principal_ui_ask and can i integrate conversation_start into them ?
-+ a way in mypai gui or a terminal possibility, another possibility to interface with the principal chat from the desktop, like from signal, and also having rpc the same session, or maybe different session but all principal-chat sessions get the injection what happend like the signal chat session, and somehow nows the timely sorted history that was interleaved in the other session
-+ find and argue how much architectural changes are needed and how hammering are any poll implementations we have
-
-+ **`:22085/ui` turn telemetry: `Turn` / `Elapsed` columns always empty — producer/consumer schema mismatch (Done):**
-  - Found while reading the Sessions tab turn table (2026-12-16, source `863657/omp`): every row showed `Turn` and `Elapsed` as `—`, while Status / Tools / Started rendered fine. The RPC collector (`begin_turn_telemetry()`, `src/mypai/rpc/process.py:598`) emits rows keyed `session, session_id, started_at, ttft_ms, duration_ms, *_tokens, tool_calls, …` with **no** turn ordinal and no seconds field; the UI consumer read `r.turn_id` (never produced) and `fmtDur(r.elapsed_seconds)` (`ui_templates.py:1310`) — `fmtDur(undefined)` returns `"—"`. Existing fixtures pinned the producer shape (`duration_ms` / `ttft_ms`, `tests/unit/test_gateway_routing_ui.py:234`), so the table was written against a schema that never shipped.
-  - **Done (2026-12-16):** emit `turn_id = turn_count + 1` at turn start (`rpc/process.py`; `turn_count` is incremented only after a completed turn, and resets to `0` on session restart, so IDs are per-process-lifetime ordinals); render Elapsed from `duration_ms / 1000`, counting live from `started_at` for a `running` row; removed the dead `Array.isArray(r.tools)` branch (the producer never emits a tool-name list — the column shows counts).
-  - **Verified:** new regression test `tests/unit/test_gateway_sessions.py::test_turn_telemetry_rows_carry_turn_id_and_duration` drives two prompts through the real RPC loop and asserts rows carry `turn_id` `1 → 2` (newest-first from `mgr.telemetry()`) plus integer `duration_ms`; `pytest tests/unit/test_gateway_sessions.py tests/unit/test_gateway_routing_ui.py` → 17 passed; `ruff check` + `ruff format --check` clean.
-  - **Host deploy (done):** applied through `POST /v1/system/upgrade` (`target="mypai"`) under HIGH-RISK approval `AP-140` — `scriptcopy` → `sandbox-ctl install mypai --new-config-from <repo>` → `systemctl --user restart mypai.target`. Verified post-restart: the installed copy at `~/.local/share/mypai/src/mypai/gateway/ui_templates.py` carries `turnElapsedSecs`, live `/v1/overview` telemetry rows carry `turn_id` + integer `duration_ms`, and running the shipped template JS against those live rows renders Turn / Elapsed / Tools (`3 | 49s | 4`, `2 | 2m 30s | 22`, `1 | 58s | 6`) with a live elapsed count for `running` rows.
-+ turn telemetry: we would like to also have information about epehermal or other oneshots into turn telemetry and session tab (oneoffs), so we have a good view there what calls are made, maybe even a switchable view with oneoffs and other parts accounted in subtrees of originating call tree, but not important, just like more visibility, without hampering lifeos or ompbridge or the host.
-
-+ 
-+ **`:22085/ui` Sessions tab: Idle Left column always empty — same key-mismatch class (Done):**
-  - Found while reading the Sessions table (2026-12-16, source `863657/omp`): `Idle Left` showed `—` for an active `session:principal-chat`, although the countdown is live data — `/v1/overview` returned `{"id":"session:principal-chat","status":"active","turn_count":3,"idle_remaining_s":2657.1}` (`unload_on_idle: 3600`, deployed at `~/.config/mypai/gateway.yml:104`). The consumer read a key that never exists — `fmtDur(ag.idle_remaining_seconds)` (`ui_templates.py:1283`) → `"—"`. Producer spelling `idle_remaining_s` is the pinned contract (`tests/unit/test_gateway_sessions.py:302,341`).
-  - **Done (2026-12-16):** bind `ag.idle_remaining_s`; drop the never-present fallbacks in the same row — `ag.name` → `ag.title`, `ag.role`, `ag.workspace` → `ag.cwd`; keep row-click telemetry filtering by additionally matching `"session:" + row.session` against the row key. Tests: `_FakeSessions.status()` now carries `idle_remaining_s` / `session_id`, `/v1/overview` asserts the producer key, and the served `/ui` HTML must contain `fmtDur(ag.idle_remaining_s)` and must not contain `ag.idle_remaining_seconds`.
-  - **Verified:** `pytest tests/unit/test_gateway_routing_ui.py tests/unit/test_gateway_sessions.py` → 17 passed, `ruff check` + `format --check` clean; a node run of the shipped cell expressions against the live agents payload renders `turns=3 | idleLeft=36m 52s | ws=/home/wuxxin/agent-private/lifeos`, and row-click telemetry filtering matches only the clicked session's rows (`principal-chat → true`, `peer-controller → false`).
-  - **Host deploy:** requested through `POST /v1/system/upgrade` (`target="mypai"`), HIGH-RISK approval `AP-141` pending (steps `scriptcopy` → `install` → `restart mypai.target`). Proof gate after approval: the installed `ui_templates.py` binds `fmtDur(ag.idle_remaining_s)` and the Sessions tab shows the countdown.
-
-+ **Answered escalated asks never reach the terminal that asked — parked → answered is a dead end:**
-  - Found while exercising the `ask` escalation path deliberately (2026-12-16, source `863657/omp`, session `c3988eb1-…`, ask idempotency `omp-ask-escalate:call_30cc5bd3b1454a4e9bb506eb`): the terminal `ask` timed out unanswered and escalated to Principal Gateway (delivered, GNOME notice emitted); it was then left to park, and answered from `:22085/ui` as "Fix right away". The answer resolved cleanly in Postgres and in the UI history — nothing ever arrived back in the originating terminal.
-  - Mechanism (`omp/agent/extensions/PrincipalIoExtension.ts:370-450`, `extensions/lib/principal-client.ts:274`): the escalation POSTs `/v1/asks` with `mode:"wait"`, `ttl_seconds: 300`, and delivery is a one-shot `.then(res => …)` that calls `pi.sendUserMessage("Principal answered escalated ask …", { deliverAs: "followUp" })` **only** when that same response carries `status === "answered"`. If the TTL expires first, the gateway returns `parked` / `async_follow_up` (`gateway/routing.py:1232`, `:1416`) → the promise resolves with a non-answered status and is dropped; a later `/ui/actions` resolution only updates the row. There is no gateway→terminal push channel for asks (no `daemon.sock` client anywhere in `src/mypai/gateway/`).
-  - Same shape on approval escalation (`omp-approval:${id}`): anything that parks before the principal decides has lost its caller by then.
-  - **Fix:** make `parked` resumable on the caller side instead of terminal — after `parked` / `async_follow_up`, keep watching the row (long-poll or subscribe `GET /v1/asks/{id}` until answered/expired) and deliver through the existing `pi.sendUserMessage(…, { deliverAs: "followUp" })`, attributing with `metadata.{tool_call_id, session_id}`. For headless callers whose process already exited, add a gateway-side steer over the omp `daemon.sock` mesh (`mcp/peers.py:1806 send_peer`, target `pid:<N>`, mode `follow_up`) — needs a mesh client inside the gateway, which does not exist today.
-  - **Verify:** unit tests that an escalated ask parked at TTL and answered later (UI action) triggers exactly one follow-up delivery to the originating session; that answering before the TTL keeps the single-delivery path (no duplicate); that expiring a parked ask sends nothing.
-
-+ **`:22085/ui` steals input focus every ~5 s — approval notes untypeable (Done):**
-  - Reported while writing an approval note in the browser (2026-12-16): keystrokes vanished because two defects stack up on a fixed 5-second cycle:
-    - Server noise: `mypai-desktop-bridge` reports desktop presence every `DEFAULT_DESKTOP_POLL_SECONDS = 5.0` (`src/mypai/defaults.py:54`, `desktop/bridge.py:455`) and `POST /v1/presence/desktop` published the `presence` SSE topic **unconditionally on every report**, changed or not (`gateway/api.py:1603`).
-    - Client fragility: any SSE topic → `scheduleLightweightRefresh()` → `renderAll()`, which rebuilds every table with `replaceChildren()`; the approval note input and the ask answer input are destroyed, so focus **and** typed text are lost on any event (approvals, notifications, presence).
-  - **Done (2026-12-16):** publish presence only on a routing transition — new `PrincipalPresenceState.routing_signature()` (`gateway/presence.py`: preferred channel, bridge-connected, desktop-available, locked/DND flags, silent-hours, notification/interactive targets) compared before/after in the route; explicitly-triggered UI actions (manual DND, digest) stay unconditional. Client: keep typed text per stable control id (`req-note-<id>`, `req-answer-<id>`), and `renderAll()` captures `{id, selectionStart, selectionEnd}` with `captureFocus()` / restores it with `restoreFocus()`, pruning the value map for requests that disappear.
-  - Latent mismatch worth a later pass: `active` in a desktop report is not an availability input — `is_desktop_available()` reads only `desktop_idle_ms` / `locked` / `dnd` / connected, so a bridge `active=false` alone changes nothing (callers such as tests assume it does).
-  - **Verified:** new `tests/unit/test_phase7_m2.py::test_unchanged_desktop_presence_report_publishes_no_sse_topic` — exactly one publish on the availability flip, zero across three identical reports, one on lock; `/ui` HTML contract assertions in `test_gateway_routing_ui.py`; real-browser run of the served page: focus stays on `req-note-AP-9`, typed text and caret `[9, 9]` survive a mid-typing `renderAll()`. `pytest tests/unit/test_phase7_m2.py tests/unit/test_gateway_routing_ui.py tests/unit/test_m7_security_and_hardening.py tests/unit/test_desktop_bridge.py` → 29 passed; `ruff check` + `format --check` clean.
-  - **Host deploy:** requested through `POST /v1/system/upgrade` (`target="mypai"`), HIGH-RISK approval `AP-142` pending. Proof gate after approval: the installed `api.py` compares `routing_signature()` before publishing, and typing a note in `:22085/ui` survives live updates.
-
-
-
-### old phase 7 `M3` — Interactive & Non-Interactive A2UI + Unified Smart Request Lifecycle 
-
-- [ ] **Unified smart request lifecycle (`on_timeout` + `max_parked_seconds`):**
-  - Unify timeout behavior across `POST /v1/approvals` and `POST /v1/asks` with explicit `on_timeout: "park" | "expire"` and `max_parked_seconds: int | null`:
-    - **Approvals (single-item security boundaries, never pooled):** Support `mode="wait"` soft-wait → **auto-park** (`on_timeout="park"`, parked never approves, action stays blocked), guarded by a fail-closed **`max_parked_seconds` safety ceiling** (default `86400` / 24 h) and `on_timeout="expire"` for strict / `HIGH-RISK` gates (with `system_ops` `preflight_digest` TOCTOU re-check preserved).
-    - **Asks & interactive A2UI (multi-question / multi-input):** Default `on_timeout="park"` and `max_parked_seconds=null` (`mode="async"` never expires; `mode="wait"` soft-timeouts into `parked` with `async_follow_up=true` instead of dropping multi-field forms).
-- [ ] **Zero-XSS A2UI client renderer inside `:22085/ui` ([A2UI Design Note](a2ui-design-note.md)):**
-  - Implement strict allowlist component registry (`card`, `section`, `text`, `badge`, `kv_table`, `list`, `choice_group`, `text_input`, `toggle`, `action_bar`, `divider`; zero `innerHTML` on untrusted strings; unknown types fail closed to compact read-only preview / plain text).
-  - **Interactive A2UI:** Render full multi-field A2UI forms inside `Approvals & Questions` with authenticated `POST /ui/actions` validation and `409 Conflict` on already-resolved/expired records.
-  - **Non-interactive A2UI notifications:** Render read-only A2UI primitives (`card`, `section`, `text`, `badge`, `kv_table`, `list`, `divider`, stripping interactive controls) inside the `Activity` tab (both Deferred Digest queue and Live Feed).
-- [ ] **`omp` HTML `<form>` & `<booldeck>` → A2UI bridge:**
-  - Extend `src/mypai/gateway/form_bridge.py` and `PrincipalIoExtension.ts` so multi-question `omp` `<form>` and `<booldeck>` swipe-deck asks translate cleanly into `ui_surface` for `:22085/ui`, while preserving deterministic GNOME Desktop (Libadwaita) and Signal fallbacks.
-- **Upgrade & verify:** Run `POST /v1/system/upgrade` (`target="mypai"`); unit-test XSS rejection, `409` idempotency, Approval soft-wait auto-park + 24 h ceiling, Ask auto-park, `<booldeck>` → A2UI round-trip, and non-interactive A2UI notifications; run `make all` & `make docs`.
-
----
-
-### old phase 7 `M4` — Signal Rich Features 
-
-- [ ] **Rich link previews & rendered preview cards (`link_preview` + PNG renderer):**
-  - Expose `link_preview` (`url`, `title`, `description`, `thumbnail_path` / `base64_thumbnail`) and optional `render_preview_card` on `POST /v1/notifications`, `principal-mcp` (`principal_notify`), and `SignalChannel.send_message()` (`/v2/send`).
-  - Build a lightweight pure-Python PNG/SVG card renderer (Pillow / SVG — zero headless browser bloat) to render A2UI `ui_surface` notifications or structured cards cleanly: attaches as `link_preview.base64_thumbnail` when a clickable URL is present, or as an inline image attachment (`base64_attachments`) when no URL is supplied.
-- [ ] **In-place message edits (`edit_timestamp`):**
-  - Wire `/v2/send` `edit_timestamp` in `SignalChannel` so Approvals and Asks resolved via `:22085/ui`, Desktop, or `peer-controller` update the original Signal message in place (e.g. `✅ Approved via UI`, `❌ Denied`) instead of leaving stale prompts or spamming extra messages.
-- [ ] **Full native `signal-cli` capabilities:**
-  - Wire JSON-RPC `--voice-note` for outbound TTS audio so Signal displays the native voice-note waveform player.
-  - Expose `view_once` (sensitive one-time images) and `--no-urgent` (quiet delivery flag).
-  - Parse inbound `dataMessage.previews` and `mentions` in `parse_signal_envelope()`.
-- **Upgrade & verify:** Run `POST /v1/system/upgrade` (`target="mypai"`); verify live Signal delivery of a clickable `link_preview` with rendered thumbnail, a standalone A2UI PNG card, an in-place `edit_timestamp` resolution update, and a native voice-note TTS message; run `make all` & `make docs`.
-
----
-
-## Phase 8 — Confined Local Inference, Sandbox Tightening, Strata `0.2.31` & Live Voice Streaming
-
-this is outdated and needs to be replanned with all other todos above.
+Routing channels are strictly **`auto | messenger | desktop`**. `:22085/ui` is the always-synced SSE control plane (not a delivery sink that drops alerts when tabs are closed).
 
 ### Roadmap Overview
 
 | Milestone | Scope | Size | Est. Budget | Depends On |
 | :--- | :--- | :---: | :---: | :--- |
-| **`M1`** | `local-inference.yml` Confined Migration, `:22085/ui` Inference Panel, Non-Polling `:21080/ui` & Multilingual Kokoro TTS | **L** | ~0.75 window | Phase 7 `M2` |
-| **`M2`** | Sandbox Tightening Audit (`mypai`, `signal`, `syncthing`, `local-inference`) & Strata `0.2.31` Submodule Maintenance | **M** | ~0.45 window | Phase 8 `M1` |
-| **`M3`** | Live Bidirectional Audio Voice Streaming (`local-router.py`) | **M–L** | ~0.65 window | Phase 8 `M1` |
-| **Gate** | Phase 8 Cumulative Regression Gate (`Phases 0 → 8`) | **S** | ~0.25 window | Phase 8 `M1`–`M3` |
+| **`M0`** | Pre-Swarm Gateway Modularization (`api.py` → `routes/`, `routing.py` split, `ui_templates.py` → `ui_assets/`) | **M** | ~0.40 window | Phase 7 `Gate` |
+| **`M1`** | Unified `v1/informs`, Channel Routing, Unified Lifecycle Engine & Event-Driven Desktop Bridge (`bridge.py` split) | **L** | ~0.70 window | Phase 8 `M0` |
+| **`M2`** | Unified `UiSurface` A2UI Renderer, Shared Pillow PNG Renderer & Native GNOME Status Pad | **M–L** | ~0.65 window | Phase 8 `M1` |
+| **`M3`** | Signal Rich Features (`edit_timestamp`, Read Sync, Reactions/Quotes, `link_preview`, Native Media; `router.py` split) | **M** | ~0.50 window | Phase 8 `M1`–`M2` |
+| **`M4`** | Multi-Surface `principal-chat` (Signal + WebUI + Terminal) & Unpolluted Restart Continuity (`chat.py` split) | **M** | ~0.55 window | Phase 8 `M1` |
+| **Gate** | Phase 8 Cumulative Regression Gate (`Phases 0 → 8`) | **S** | ~0.25 window | Phase 8 `M0`–`M4` |
 
 ---
 
-### Phase 8 `M1` — `local-inference.yml` Confined Migration, `:22085/ui` Inference Panel, Non-Polling `:21080/ui` & Multilingual Kokoro TTS (`L`, ~0.75 window)
+### Phase 8 `M0` — Pre-Swarm Gateway Modularization (`M`, ~0.40 window, depends on Phase 7 `Gate`)
 
-- [ ] check if https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B could be a replacement for q3.8-flash-next including dynamic steering (aka uncensor) is available for strata, and how good is it compared in coding and other to our running flash-next, which is much bigger.
-- [ ] ** add small fast fim to igpu, explain how to use it with zed or our stack
-- [ ] ** add small veryfast tiny llm for session title naming or other similar currently strata draining calls to igpu
-  - [ ] maybe not veryfast, but check https://huggingface.co/Nanbeige/Nanbeige4.3-3B as a gguf version, would it be a fit ?
-- [ ] integrate a decision model (in the igpu), eg a gguf of https://huggingface.co/Cloudflare/clef-2 and make mypai use it as fast judging extension, where we want quick checkups
+Zero-behavior-change structural split of the 3 swarm-blocking Gateway monoliths so parallel `/swarm` workers across Phases 8 & 9 own disjoint modules with minimal merge conflicts (all existing unit/TS tests stay green as the safety net):
+
+- [ ] **Split `src/mypai/gateway/api.py` (1,917 L) into `routes/` + `schemas.py`:**
+  - Extract Pydantic request/response models into `src/mypai/gateway/schemas.py` and replace the 1,506-line nested `create_http_app()` closures with a typed `GatewayContext` dataclass passed to focused route builders under `src/mypai/gateway/routes/{auth,ui,principal_io,sessions,system}.py`, leaving `api.py` as a ~100-line app assembler.
+- [ ] **Split `src/mypai/gateway/routing.py` (1,820 L) by responsibility:**
+  - Extract `DesktopBridgeClient` → `src/mypai/gateway/desktop_client.py`, stateless `peer-controller` delegation & verdict parsing → `src/mypai/gateway/delegation.py`, and atomic `system_ops` approval dispatch → `src/mypai/gateway/system_dispatch.py`, leaving `routing.py` as clean routing orchestration ready for `informs.py` and `lifecycle.py` in `M1`.
+- [ ] **Extract `src/mypai/gateway/ui_templates.py` (1,605 L raw string) into static `ui_assets/`:**
+  - Move inline HTML, CSS, and JS out of Python triple-quoted strings into packaged files under `src/mypai/gateway/ui_assets/{login.html,index.html,styles.css,js/{app,sse,requests,sessions,activity,host}.js}` (ready for `a2ui.js`, `chat.js`, and `board.js` in Phase 8/9), served cleanly with cache-busting asset hashes.
+- **Upgrade & verify:** Run `make all` & `make docs` (100% green, zero behavior change); optionally deploy via `POST /v1/system/upgrade` (`target="mypai"`) and confirm `:22085/ui`, `/dagu/`, and SSE behave identically.
+
+---
+
+### Phase 8 `M1` — Unified `v1/informs`, Channel Routing, Unified Lifecycle Engine & Event-Driven Desktop Bridge (`L`, ~0.70 window, depends on Phase 8 `M0`)
+
+- [ ] **Clean-break API & tool unification (`POST /v1/informs`):**
+  - Replace `POST /v1/notifications` and `POST /v1/conversations/start` with `POST /v1/informs` (`GET /v1/informs`, `DELETE /v1/informs/{id}`, `POST /v1/informs/{id}/read`), `principal_inform` in `principal-mcp`, and `bin/principal-inform` / `bin/workflow-inform` in one clean sweep (no dual-source legacy aliases).
+  - Replace `principal_deferred_notifications` with a first-class **`principal_informs`** Postgres table storing: `tier` (`work_complete` globally switchable via config/UI | `alert` | `info`), `interaction_mode` (`none` | `confirm` 👍/👎 | `reactions` custom emoji→action map), optional `follow_up` / `conversation_seed`, `attachments`, `target_channel`, `delivery_status`, `read_at`, `read_channel`, `unread_timeout_seconds`, and `on_unread_timeout` (`callback` | `escalate_messenger` | `noop`).
+- [ ] **Unified Smart Request Lifecycle (`approvals`, `asks`, `informs`):**
+  - Build one shared timeout/reaper engine across all three primitives with explicit `on_timeout: "park" | "expire"` and `max_parked_seconds: int | null` on approvals & asks, plus `unread_timeout_seconds` callback/escalation on informs (single migration, zero double rework).
+- [ ] **Channel taxonomy (`auto | messenger | desktop`), sticky `auto` & DND/silent-hours auto-flush:**
+  - Separate passive desktop presence (mouse/idle) from `last_interaction_channel` (last real approval, ask, chat turn, or inform reaction/read) so `auto` stays sticky on `messenger` after messenger activity instead of flipping on mouse movement.
+  - Add optional `target_channel: "auto" | "messenger" | "desktop"` (defaults to `auto`); explicit `target_channel` still respects DND and mobile silent hours unless `tier == "alert"` or `risk == "high"`. Return explicit `routing_target` + `reason` (`desktop_present | sticky_messenger | channel_requested | dnd_deferred | alert_bypass`).
+  - Auto-flush queued items when DND / silent hours lift: Desktop DND off → deliver waiting Desktop notifications; mobile silent hours disabled/ended → send unread informs to Messenger plus a clickable open approvals/asks summary card.
+  - Cross-channel read clearing: marking an inform read on Desktop, WebUI, or Messenger sets `read_at` and immediately closes any open GNOME notification via `CloseNotification`.
+- [ ] **Eliminate 5 s polling in `mypai-desktop-bridge`, modularize D-Bus backend & add Desktop/WebUI attachments:**
+  - Extract `DesktopDbusBackend` from `src/mypai/desktop/bridge.py` into `src/mypai/desktop/dbus_backend.py` while replacing `_presence_loop()` (`5s` `gsettings` subprocess spawn + D-Bus poll) with pure event-driven D-Bus (`ScreenSaver.ActiveChanged`, `Gio.Settings` `changed::show-banners`, Mutter `IdleMonitor.AddIdleWatch` / `AddUserActiveWatch`); fix `is_desktop_available()` to honor the `active` flag.
+  - Add attachment parity across Desktop and `:22085/ui` (files, images, audio, video): Desktop notifications render a thumbnail preview (`image-path`) when 1 image is attached and open attachments with the default viewer on click (clicking marks the inform read).
+- **Upgrade & verify:** Run `POST /v1/system/upgrade` (`target="mypai"`); unit-test sticky `messenger` routing, explicit `target_channel` under DND vs. alert bypass, unified lifecycle timeouts/ceilings, cross-channel read clearing, zero-polling D-Bus presence transitions, and Desktop/WebUI attachment rendering; run `make all` & `make docs`.
+
+---
+
+### Phase 8 `M2` — Unified `UiSurface` A2UI Renderer, Shared Pillow PNG Renderer & Native GNOME Status Pad (`M–L`, ~0.65 window, depends on Phase 8 `M1`)
+
+- [ ] **Canonical `UiSurface` schema & zero-XSS `:22085/ui` renderer ([A2UI Design Notes](a2ui-design-plan-notes.md)):**
+  - Define one canonical `UiSurface` JSON schema (`src/mypai/gateway/ui_surface.py`) with a strict allowlist DOM renderer in `:22085/ui` (`card`, `section`, `text`, `badge`, `kv_table`, `list`, `choice_group`, `text_input`, `toggle`, `action_bar`, `divider`; zero `innerHTML` on untrusted strings; unknown types fail closed to compact read-only plain text).
+  - Render interactive `UiSurface` forms in `Approvals & Questions` (`POST /ui/actions` validation + `409 Conflict` on already-resolved/expired records), non-interactive read-only `UiSurface` cards in `Activity` (stripping interactive controls), and reusable Evidence Pack header cards for Phase 9 Work Board.
+- [ ] **`omp` `<form>` & `<booldeck>` → `UiSurface` bridge:**
+  - Extend `src/mypai/gateway/form_bridge.py` and `PrincipalIoExtension.ts` so multi-question `omp` `<form>` and `<booldeck>` asks translate to standard `toggle` / `choice_group` `UiSurface` primitives (zero custom swipe-widget bloat) while preserving GNOME Libadwaita and Signal fallbacks.
+- [ ] **Shared pure-Python Pillow PNG card renderer (`src/mypai/gateway/card_renderer.py`):**
+  - Build one lightweight Pillow PNG renderer (zero headless browser) rendering any `UiSurface` or status summary to a crisp PNG, reused across Signal preview cards (`M3`), Desktop single-image previews, and the GNOME status pad.
+- [ ] **Native GNOME resident status-pad notification (zero GNOME Shell extension):**
+  - Maintain one resident notification (`resident: true`, `expire_timeout: 0`, updated in place via `replaces_id`) on the GNOME notification pad displaying a Pillow-rendered badge card (waiting `informs`, `approvals`, `asks`, active sessions, inference state) and up to 3 buttons (`Open UI`, `Unpark / Review`, `DND Toggle`).
+- **Upgrade & verify:** Run `POST /v1/system/upgrade` (`target="mypai"`); unit-test XSS rejection, `409` idempotency, `<form>`/`<booldeck>` → `UiSurface` round-trip, Pillow PNG output, and GNOME resident status-pad in-place updates; run `make all` & `make docs`.
+
+---
+
+### Phase 8 `M3` — Signal Rich Features & Cross-Channel Sync (`M`, ~0.50 window, depends on Phase 8 `M1`–`M2`)
+
+- [ ] **In-place edits (`edit_timestamp`) & non-destructive read sync:**
+  - Wire `/v2/send` `edit_timestamp` in `SignalChannel` so Approvals and Asks resolved via `:22085/ui`, Desktop, or `peer-controller` update the original Signal message in place (`✅ Approved via UI`, `❌ Denied`).
+  - Parse inbound Signal `receiptMessage` events to mark `principal_informs.read_at` and close corresponding GNOME notifications.
+  - Reflect Desktop/WebUI reads on Signal via configurable `signal.inform_read_action: edit | react | none` (default `edit`, appending `✓ Read` in place rather than leaving `remoteDelete` tombstone bubbles).
+- [ ] **Reactions, disambiguation, reply-to-original subquests & `router.py` split:**
+  - Extract Signal slash-command dispatch from `src/mypai/gateway/router.py` into `src/mypai/gateway/router_commands.py` as part of adding inbound reaction, quote, and read-receipt handling.
+  - Track Signal message timestamps for all `inform`, `ask`, and `approval` deliveries.
+  - Parse inbound `reactionMessage`: 👍 / 👎 (on `confirm` informs) or configured emoji keys (on `reactions` informs) act as a one-tap acknowledge/trigger and disambiguate when multiple informs are pending.
+  - When a 👍-triggered follow-up subquest completes and offers a next step, send it quoting (`dataMessage.quote`) the original message for clean async thread continuity.
+- [ ] **Rich previews & native `signal-cli` capabilities:**
+  - Expose `link_preview` (`url`, `title`, `description`, `thumbnail_path` / Pillow `base64_thumbnail`) and standalone `render_preview_card` PNG `base64_attachments` on `POST /v1/informs` and `SignalChannel.send_message()`.
+  - Wire JSON-RPC `--voice-note` (native waveform player), `view_once` (one-time sensitive images), `--no-urgent` (quiet delivery), and inbound `dataMessage.previews` / `mentions` in `parse_signal_envelope()`.
+- **Upgrade & verify:** Run `POST /v1/system/upgrade` (`target="mypai"`); verify live Signal delivery of clickable `link_preview` with Pillow thumbnail, standalone `UiSurface` PNG card, `edit_timestamp` resolution update, inbound read-receipt → GNOME close, 👍 reaction subquest + quoted follow-up, and `--voice-note`; run `make all` & `make docs`.
+
+---
+
+### Phase 8 `M4` — Multi-Surface `principal-chat` & Unpolluted Session Restart Continuity (`M`, ~0.55 window, depends on Phase 8 `M1`)
+
+- [ ] **Single shared `principal-chat` across Signal, `:22085/ui` & terminal:**
+  - Expose the single `principal-chat` RPC session identically across Signal, a new `:22085/ui` `Chat` tab (SSE-streamed responses + attachment upload/preview), and a thin `bin/mypai-chat` terminal CLI.
+  - Tag every turn in `principal_chat_turns` with `source_channel: signal | ui | terminal` so all surfaces share one time-sorted interleaved timeline with zero split-brain or duplicate VRAM.
+- [ ] **Unpolluted session restart context, `chat.py` split & `omp` history-recall skill:**
+  - Split `src/mypai/gateway/chat.py` (1,218 L) by extracting RRF recall, turn persistence, summary/orphan reconciliation, and `<gateway-context>` building into `src/mypai/gateway/chat_memory.py` and RPC form-bridge handling into `src/mypai/gateway/chat_forms.py`.
+  - Strictly separate injected ephemeral `<gateway-context>` preambles from persisted `principal_chat_turns` and `_summary_prompt()` / summary embeddings so auto-gathered gateway data never pollutes long-term memory or embeddings.
+  - On idle restart, inject: (1) compact summary/RRF recall of prior decisions, facts, tasks, and open threads, (2) easily consumable timestamped gateway `inform`/event feed for the last `X` hours, (3) last principal input + assistant output, and (4) `previous_session_id` pointer.
+  - Ship a dedicated `omp` history-lookup skill teaching `principal-chat` how to inspect the replaced previous session transcript efficiently when context is missing.
+- [ ] **`inform`-to-chat handoff:**
+  - When the principal replies to an `inform` (e.g. morning review from a Dagu cron), inject its full content into the next `principal-chat` turn and mark it read across all channels and feeds.
+- **Upgrade & verify:** Run `POST /v1/system/upgrade` (`target="mypai"`); test interleaved turns across Signal + `:22085/ui` + `bin/mypai-chat`, verify idle restart injects `<gateway-context>` without polluting `principal_chat_summaries` embeddings, and verify `inform` reply handoff; run `make all` & `make docs`.
+
+---
+
+### Phase 8 Closing Gate — Cumulative Regression Gate (`S`, ~0.25 window)
+
+- [ ] Re-run full `Phases 0 → 8` checks (`sandbox-ctl`, `local-tools-mcp`, `peers-mcp`, unified `/v1/{informs,approvals,asks}`, event-driven Desktop bridge + GNOME status pad, `UiSurface` A2UI + Pillow PNG cards, Signal rich sync/reactions/quotes, multi-surface `principal-chat`, `Dagu` + `workflow-mcp`, `make all`, `make docs`).
+- [ ] Archive completed Phase 8 summary into [History](history.md).
+
+---
+
+## Phase 9 — Dagu Modernization, `llm-call` Telemetry & Unified Principal Work Board
+
+**Phase Kickoff:** Run **`/grill-me`** on Phase 9 details with the Principal first, then execute via **`/swarm` + Coordinator** (Wave 1: `M1` wrappers / `codex-shim` / telemetry / DAGs; Wave 2: `M2`+`M3` Work Board + `peers-mcp` delegation to local `lifeos`).
+
+Detailed Work Board architecture, Postgres DDL, 3-layer guardrails, and Evidence Pack specifications live in [Principal Work Board Plan Notes](principal-work-board-plan-notes.md).
+
+### Roadmap Overview
+
+| Milestone | Scope | Size | Est. Budget | Depends On |
+| :--- | :--- | :---: | :---: | :--- |
+| **`M1`** | Dagu v2.x Upgrade, Clean Wrappers (`llm-call`, `codex-shim`, `local-media`), `src/` Layout Cleanup & One-Off Telemetry | **M–L** | ~0.65 window | Phase 8 `M1` |
+| **`M2`** | Principal Work Board Foundation, 7-Queue Dagu Topology, Stage DAGs & JIT Dispatcher | **M–L** | ~0.65 window | Phase 9 `M1` |
+| **`M3`** | Evidence Packs (`diff2html`), `:22085/ui` Work Board Tab, LifeOS Ideas & Signal Harvesting | **M–L** | ~0.65 window | Phase 9 `M2`, Phase 8 `M2`–`M3` |
+| **Gate** | Phase 9 Cumulative Regression Gate (`Phases 0 → 9`) | **S** | ~0.25 window | Phase 9 `M1`–`M3` |
+
+---
+
+### Phase 9 `M1` — Dagu v2.x Upgrade, Clean Wrappers, `src/` Layout Cleanup & One-Off Turn Telemetry (`M–L`, ~0.65 window, depends on Phase 8 `M1`)
+
+- [ ] **Consolidate all source under `src/` (`src/omp-extensions/` & thin `bin/` launchers):**
+  - Move `omp/agent/extensions/` (`*.ts`, `lib/`, `tests/`) to `src/omp-extensions/` so `omp/agent/` stays strictly declarative config/prompts/agents/skills and all TypeScript source lives under `src/` alongside `src/mypai/` and `src/omp-lifeos-overlay/`; update `mypai.yml` (`~/.omp/agent/extensions/` copy rule), `Makefile` (`ts-typecheck`, `bridge-test`), `AGENTS.md`, and `docs/host-topology.md`.
+  - Move non-trivial Python implementation files out of `bin/` into `src/mypai/cli/` (e.g. `bin/claude-shim.py` → `src/mypai/cli/claude_shim.py` alongside `codex_shim.py` & `llm_call.py`), keeping `bin/` strictly as thin executable launchers/wrappers (matching `bin/omp-call` / `bin/agy-call` and standard `PATH` / `sandbox-ctl` / AUR layout).
+- [ ] **Dagu v2.x upgrade & native structural adoption:**
+  - Review Dagu changelog (<https://docs.dagu.sh/overview/changelog>) and schema (<https://github.com/dagucloud/dagu/blob/main/README_SCHEMA.md>); upgrade `dagu` (`2.28.1` → latest v2.x) and adopt native structural features (`defaults`, `preconditions`, `handler_on`, `approval:` gates, sub-DAGs) while keeping LLM/service calls cleanly behind wrappers.
+- [ ] **Clean CLI wrapper layer (zero raw LLM/service HTTP calls in DAGs):**
+  - Ship `bin/llm-call` (stateless single-turn LLM wrapper: `--local|--cloud`, `--model`/`--role`, `--source`, `--parent-call-id`, `--json-schema`, `--image`) and `bin/local-media` (`transcribe`, `speak`, `embed`, `image`).
+  - Ship **`bin/codex-shim.py`** (installed to `~/.local/bin/codex` across host, `mypai-dagu-local`, and `local-lifeos` sandboxes) in the exact **`bin/claude-shim.py` architectural pattern**: backs the LifeOS `runCodexOnSubscription` `codex exec` surface (`--model`, `-c model_reasoning_effort`, `--sandbox read-only`, `--skip-git-repo-check`, `--ephemeral`, `--cd`, `-o <finalFile>`, `-i <img>`, stdin prompt) through isolated fail-local `omp -p` (`--no-session --no-skills --no-rules --no-title --no-judge --no-spotlight --only-mcp=local-tools --no-extensions --no-context-files --profile=isolated --mode=json`, mapping `CROSS_VENDOR.openai*` onto `$LIFEOS_TOOLS_MODEL_NAME` and emitting turn telemetry — never making raw ad-hoc `:21080` HTTP calls), alongside synthetic `$HOME/.codex/auth.json` (`{"auth_mode":"chatgpt","tokens":{"access_token":"local-router"}}`) so `REVIEW/Review.ts:125` (`weekly-review`) runs 100% on-host.
+  - Standardize `--source` and `--parent-call-id` across `llm-call`, `omp-call`, `agy-call`, `claude-shim.py`, and `codex-shim.py`.
+  - Refactor all 11 existing DAGs (`multimodal-ingest`, `daily-digest`, `evening-review`, `weekly-review`, `monthly-review`, etc.) to replace raw `http`/`jq` calls to `:21080` and `:22085` with `llm-call`, `local-media`, and `principal-inform`.
+- [ ] **Ephemeral / one-shot turn telemetry & call-tree view:**
+  - Add best-effort fire-and-forget `POST /v1/telemetry/turns` (`<=1s` timeout, never blocks or fails callers) backed by a TTL `principal_turn_telemetry` Postgres table, plus optional `X-MyPAI-Call-Id` catch-all emission on `:21080` for any unwrapped local stragglers.
+  - Surface `oneoffs` and an optional switchable originating call-tree view (`parent_call_id`) in the `:22085/ui` `Sessions` tab without hampering LifeOS, `OmpHooksBridge`, or host latency.
+- **Upgrade & verify:** Run `POST /v1/system/upgrade` (`target="mypai"`); verify upgraded Dagu server/worker + `/dagu/` proxy + MCP, verify `bun ~/.claude/LIFEOS/REVIEW/Review.ts weekly --dry-run` (zero `error:` field) + manual Dagu `weekly-review` run + `Review.ts list`, run refactored DAGs (`multimodal-ingest`, `daily-digest`), confirm one-off turns & call trees appear in `:22085/ui`, and run `make all` & `make docs`.
+
+---
+
+### Phase 9 `M2` — Principal Work Board Foundation, 7-Queue Dagu Topology, Stage DAGs & JIT Dispatcher (`M–L`, ~0.65 window, depends on Phase 9 `M1`)
+
+- [ ] **Postgres SoT schema & Gateway Board API:**
+  - Add migration for `board_cards`, `board_evidence_packs`, and `board_events` with `LOCAL`/`CLOUD` lane `CHECK` constraints (`chk_lane`, `chk_runner_lane`; only the Principal may downgrade `LOCAL -> CLOUD`).
+  - Expose internal guard routes (`/internal/board/cards/{id}/authorize-stage`, `/internal/board/cards/{id}/stage-complete`) and public `/v1/board/*` CRUD, reorder, promote, lane-change, and park endpoints.
+- [ ] **7-queue Dagu topology (zero cron starvation):**
+  - Update `workflows/dagu/config.yaml` with 7 queues: `cron-local` (0-LLM housekeeping crons: `lifeos-vigil-tick`, `lifeos-cost-aggregation`, `lifeos-proposal-gc`, `lifeos-state-log-pruning`), `intake-local` (`1`), `exec-local` (`1`, single-GPU mutex for `plan/build/verify-local`, `daily-digest`, `multimodal-ingest`), `plan-cloud` (`3`), `build-cloud` (`3`), `verify-cloud` (`3`), and `ship-serial` (`1`).
+- [ ] **8 stage DAGs & 3-layer safety guardrails:**
+  - Implement `intake-local`, `plan-local`, `build-local`, `verify-local`, `plan-cloud`, `build-cloud`, `verify-cloud`, and `ship-serial` with mandatory stage tokens (`CARD_ID`, `PLAN_ID`, `BUILD_COMMIT_SHA`, `APPROVAL_ID`) and fail-fast `<100ms` Step 1 `guard_ready` checks.
+  - Implement the Gateway JIT Dispatcher loop (`FOR UPDATE SKIP LOCKED`, event-driven wake-up on `stage-complete` + 10 s reconciliation fallback, strict `exec-local` priority `verify > build > plan`, hard refusal to dispatch `LOCAL` cards to `*-cloud`).
+- **Upgrade & verify:** Run `POST /v1/system/upgrade` (`target="mypai"`); run fail-fast unit/integration tests proving cross-lane refusal, out-of-order rejection, `exec-local` depth `<= 1`, non-starvation of `cron-local`, and clean crash reconciliation; run `make all` & `make docs`.
+
+---
+
+### Phase 9 `M3` — Evidence Packs (`diff2html`), `:22085/ui` Work Board Tab, LifeOS Ideas & Signal Harvesting (`M–L`, ~0.65 window, depends on Phase 9 `M2` & Phase 8 `M2`–`M3`)
+
+- [ ] **Evidence-first verification & `diff2html` artifacts:**
+  - Implement two-step `verify-local` / `verify-cloud`: (1) deterministic verification (tests, linters, schema checks, `git diff` → `diff2html-cli` side-by-side `diff.html`), and (2) fresh-context verifier LLM outputting per-criterion `PASS | FAIL | UNVERIFIED` JSON under `/var/lib/mypai/work/<card_id>/evidence/<attempt_no>/`.
+- [ ] **Unified `Work Board` tab in `:22085/ui` & Signal triage:**
+  - Add `Work Board` tab to `:22085/ui` (`Ideas | Backlog | Planning | Building | Review | Done` + persistent `Parked` shelf, `LOCAL`/`CLOUD` badges, WIP caps, `UiSurface` Evidence Pack summary card + collapsed read-only `diff.html` `<iframe>`, actions `Promote`, `OK Plan`, `Ship`, `Request Changes`, `Park`).
+  - Wire Signal interactive `inform` notifications for high-priority `Needs Plan OK` and `Review` gates.
+- [ ] **LifeOS idea-bubbling & cross-harness signal harvesting:**
+  - Wire LifeOS bubbled-up ideas into Work Board `Ideas` (`source="lifeos"`, `lane="LOCAL"`) surfaced via batched interactive `inform` (👍 Promote / 👎 Dismiss or daily/weekly digest — no mid-day spam).
+  - Extend nightly `lifeos-memory-consolidation` on `local-lifeos` to harvest bounded non-ephemeral Gateway events, completed board cards, and `OmpHooksBridge` transcripts into LifeOS learning patterns and candidate `Ideas` cards (zero extra live daemon; preserves cloud privacy boundary).
+- **Upgrade & verify:** Run `POST /v1/system/upgrade` (`target="mypai"`); walk one `LOCAL` card and one `CLOUD` card end-to-end (`Ideas → Backlog → Plan → Build → Verify Evidence Pack → Review → Ship → Done`), verify batched LifeOS idea triage + nightly signal harvesting, and run `make all` & `make docs`.
+
+---
+
+### Phase 9 Closing Gate — Cumulative Regression Gate (`S`, ~0.25 window)
+
+- [ ] Re-run full `Phases 0 → 9` checks (`sandbox-ctl`, `local-tools-mcp`, `peers-mcp`, Principal Gateway + `:22085/ui` + Work Board + `oneoffs` telemetry, Dagu v2.x + 7 queues + `llm-call` wrappers + `workflow-mcp`, LifeOS idea intake & consolidation, `make all`, `make docs`).
+- [ ] Archive completed Phase 9 summary into [History](history.md).
+
+---
+
+## Phase 10 — Confined Local Inference, Sandbox Tightening, Strata `0.2.31`, Model Lineup & Streamlined Voice
+
+**Phase Kickoff:** Run **`/grill-me`** on Phase 10 details with the Principal first, then execute via **`/swarm` + Coordinator** (keeping live systemd/Strata upgrades Coordinator-only).
+
+### Roadmap Overview
+
+| Milestone | Scope | Size | Est. Budget | Depends On |
+| :--- | :--- | :---: | :---: | :--- |
+| **`M1`** | `sandbox-ctl` Resource Limits, Confined `local-inference.yml`, Non-Polling `:21080/ui` & `:22085/ui` Telemetry | **L** | ~0.70 window | Phase 7 `M2` |
+| **`M2`** | Full 4-Manifest Sandbox Tightening Audit (`mypai`, `signal`, `syncthing`, `local-inference`) & Strata `0.2.31` Upgrade | **M** | ~0.50 window | Phase 10 `M1` |
+| **`M3`** | Model Lineup (`Nanbeige4.3-3B` Tiny/Judge, iGPU FIM, `Swift-Qwen4-35B-A3B` Eval) & Streamlined Voice (`Parakeet V3` / `PocketTTS`) | **M** | ~0.55 window | Phase 10 `M1`–`M2` |
+| **Gate** | Phase 10 Cumulative Regression Gate (`Phases 0 → 10`) | **S** | ~0.25 window | Phase 10 `M1`–`M3` |
+
+---
+
+### Phase 10 `M1` — `sandbox-ctl` Resource Limits, Confined `local-inference.yml`, Non-Polling `:21080/ui` & `:22085/ui` Telemetry (`L`, ~0.70 window, depends on Phase 7 `M2`)
+
 - [ ] **`sandbox-ctl` resource-limit knobs:** Add optional `limit_memlock`, `limit_as`, `limit_data`, and `limit_rss` directives to `sandbox-ctl` v2 `services:` so GPU/HIP inference engines run cleanly inside confined sandboxes.
 - [ ] **Code migration & confined `local-inference.yml`:**
   - Move `local-router.py`, `local-router-ui.html`, `strata-launcher.py`, `kokoro-ctl.py`, and active engine configs out of `submodules/agents-shared` into `mypai`.
@@ -225,13 +228,11 @@ this is outdated and needs to be replanned with all other todos above.
   - Default `refreshInterval` to **Off (Manual)** (never destroying/rebuilding charts when idle), add lightweight SSE `/v1/events` push on request completion or backend health flip, and keep 10 s / 30 s as opt-in.
 - [ ] **Complete `:22085/ui` `Processes` & `Inference` tabs:**
   - Parameterize `mypai-desktop-bridge` inspector (`src/mypai/desktop/inspector.py`) to report `local-inference.target` units, `local-inference.slice` process tree, live GPU VRAM & junction temperature, S3 sleep hook state, and `:21080` backend/model/slot telemetry.
-- [ ] **Upgrade `kokoro-ctl.py` (`:20095`, 0 MiB VRAM multilingual DE + EN):**
-  - Add automatic DE/EN text language detection, mixed-language DE+EN sentence splitting, unified German voice defaults (`df_kerstin` / `df_victoria`), and `mp3` (`audio/mpeg`) + `opus` output for universal Signal voice-note playback.
-- **Upgrade & verify:** Stop legacy `local-inference.sh` units; run `POST /v1/system/upgrade` (`target="local-inference"` and `target="mypai"`); verify all `:21080` endpoints, DE+EN mixed-language TTS via Signal & `local-tools-mcp`, S3 suspend/resume VRAM reclaim, non-polling `:21080/ui`, and `:22085/ui` `Processes` + `Inference` tabs.
+- **Upgrade & verify:** Stop legacy `local-inference.sh` units; run `POST /v1/system/upgrade` (`target="local-inference"` and `target="mypai"`); verify all `:21080` endpoints, S3 suspend/resume VRAM reclaim, non-polling `:21080/ui`, and `:22085/ui` `Processes` + `Inference` tabs; run `make all` & `make docs`.
 
 ---
 
-### Phase 8 `M2` — Sandbox Tightening Audit & Strata `0.2.31` Submodule Maintenance (`M`, ~0.45 window)
+### Phase 10 `M2` — Full 4-Manifest Sandbox Tightening Audit & Strata `0.2.31` Upgrade (`M`, ~0.50 window, depends on Phase 10 `M1`)
 
 - [ ] **Full sandbox tightening audit (`mypai.yml`, `signal.yml`, `syncthing.yml`, `local-inference.yml`):**
   - Audit every sandboxed service and profile to guarantee **zero real-`$HOME` visibility** and minimal mounts/capabilities.
@@ -245,31 +246,41 @@ this is outdated and needs to be replanned with all other todos above.
 
 ---
 
-### Phase 8 `M3` — Live Bidirectional Audio Voice Streaming (`M–L`, ~0.65 window)
+### Phase 10 `M3` — Model Lineup & Streamlined Voice (`M`, ~0.55 window, depends on Phase 10 `M1`–`M2`)
 
-- check aur package handy, it uses a very streamlined small STT models, check if we could use as our stt, but only if speech recog is equal or better to our whisper model version
-- the fdroid android app marmeladetts has pockettts german: thorsten and pockettts english/kathleen both work quite good, maybe check if we can do something more simply (as we do now) by looking how the android app uses it.
-- [ ] **Real-time voice streaming in `local-router.py`:**
-  - Add WebSocket / OpenAI-Realtime-compatible bidirectional voice endpoint combining streaming STT (`:20090`), VAD + barge-in cancellation, streaming LLM (`:20080`), and chunked low-latency TTS (`:20095`, `<250 ms` TTFA).
-- **Upgrade & verify:** Run `POST /v1/system/upgrade` (`target="local-inference"`); run automated WebSocket streaming & barge-in tests plus live DE/EN voice round-trip; run `make all` & `make docs`.
+- [ ] **iGPU tiny utility & fast judge (`Nanbeige/Nanbeige4.3-3B` GGUF, `:20081`):**
+  - Deploy `Nanbeige4.3-3B` GGUF on iGPU (`vulkan0`, `enable_thinking: false`) under `local-inference.yml` and wire a `tiny`/`fast` role in `local-router.py`.
+  - Re-point `omp` background utility roles (`tiny`, `smol`, `commit`, `widget`, session titles) off the `concurrency=1` dGPU Strata instance so routine calls never stall active turns.
+  - Expose a lightweight structured-JSON judging helper/extension backed by `Nanbeige4.3-3B` for fast checkups.
+- [ ] **Fast iGPU FIM (`:20083`):**
+  - Deploy a compact code-FIM GGUF (e.g., `Qwen2.5-Coder-1.5B` or `3B` FIM) on iGPU under `local-inference.yml` and document integration for Zed and the MyPAI stack.
+- [ ] **`ukisai/Swift-Qwen4-35B-A3B` dGPU benchmark (gated promotion):**
+  - Verify Strata `0.2.31` compatibility + dynamic steering / uncensor support and benchmark coding & LifeOS tasks head-to-head against `qwen3.8-flash-next`; promote in `omp/agent/models.yml` only if equal or better.
+- [ ] **Streamlined Voice A/B benchmark & rollout (`Parakeet V3` / `PocketTTS`):**
+  - **STT (`:20090`):** Benchmark **Parakeet V3** (the streamlined engine behind AUR `handy`, without pulling a Tauri GUI into the server) vs. `whisper-large-v3-turbo-q5_0` on DE/EN accuracy & latency; deploy the winner behind `/v1/audio/transcriptions`.
+  - **TTS (`:20095`, 0 MiB VRAM):** Benchmark **PocketTTS** (`thorsten` DE / `kathleen` EN, as used in F-Droid `marmeladetts`) vs. `kokoro-onnx` on DE/EN quality, latency, and simplicity; deploy the winner with automatic DE/EN language handling and `opus` + `mp3` output for Signal `--voice-note`.
+- **Upgrade & verify:** Run `POST /v1/system/upgrade` (`target="local-inference"` and `target="mypai"`); verify iGPU `Nanbeige4.3-3B` titles/judge + FIM latency with zero dGPU Strata stalls, confirm winning STT/TTS DE+EN round-trips via Signal & `local-tools-mcp`, and run `make all` & `make docs`.
 
 ---
 
-### Phase 8 Closing Gate — Cumulative Regression Gate (`S`, ~0.25 window)
+### Phase 10 Closing Gate — Cumulative Regression Gate (`S`, ~0.25 window)
 
-- [ ] Re-run full `Phases 0 → 8` checks (`sandbox-ctl` + confinement audit, `local-tools-mcp`, `peers-mcp`, `mypai-principal-gateway` + `:22085/ui` + `/dagu/` + A2UI + Signal rich features, `Dagu` + `workflow-mcp`, confined `local-inference.target` + Strata `0.2.31` + S3 sleep + multilingual Kokoro TTS + live voice streaming, `make all`, `make docs`).
-- [ ] Archive completed Phase 8 summary into [History](history.md).
+- [ ] Re-run full `Phases 0 → 10` checks (`sandbox-ctl` + 4-manifest confinement audit, `local-tools-mcp`, `peers-mcp`, Principal Gateway + `:22085/ui` + Work Board + `Processes`/`Inference`, Dagu v2.x + `workflow-mcp`, confined `local-inference.target` + Strata `0.2.31` + S3 sleep + iGPU `Nanbeige4.3-3B`/FIM + streamlined DE/EN Voice, `make all`, `make docs`).
+- [ ] Archive completed Phase 10 summary into [History](history.md).
 
 ---
 
-## Deferred Backlog (Phase 9+ / On-Demand)
+## Deferred Backlog (Phase 11+ / On-Demand)
 
-- **Calendar & Email Access for the Assistant Stack:** Give agents read access to calendar (CalDAV) and inbox (IMAP, lean skill over raw MCP): morning briefs and Dags ground on the real day's schedule; appointment confirmations, invoices, and lab reminders arrive without manual copy-paste. Write scopes (event creation, reply drafts via approval flow) as a later step.
+- **Optional `peers.py` package split (`src/mypai/mcp/peers/` + shared `omp_mesh.py`):** Split `src/mypai/mcp/peers.py` (2,234 L) into `src/mypai/mcp/peers/{policy,mesh,workers,discovery,server}.py` and unify the `daemon.sock` wire client across `peers`, `gateway/mesh_client.py`, and `gateway/ui.py` into a shared `src/mypai/omp_mesh.py` module whenever `peers` next receives feature work.
+- **Live Bidirectional Audio Voice Streaming (`local-router.py`):** WebSocket / OpenAI-Realtime-compatible endpoint combining streaming STT (`:20090`), VAD + barge-in cancellation, streaming LLM (`:20080`), and chunked low-latency TTS (`:20095`, `<250 ms` TTFA) — revisit once a concrete live voice client (desktop/mobile voice mode) exists.
+- **`Cloudflare/clef-2` RAM-Offloaded Decision-Model Spike:** 57B MoE (~3B active) with a custom joint schema classification head (~32–35 GiB RAM/VRAM quantized, unsuitable as a lightweight resident iGPU service); revisit only as an optional host-RAM experiment if `Nanbeige4.3-3B` structured JSON judging proves insufficient and `llama.cpp` supports its classification head cleanly.
+- **Calendar & Email Access for the Assistant Stack:** Give agents read access to calendar (CalDAV) and inbox (IMAP, lean skill over raw MCP): morning briefs and DAGs ground on the real day's schedule; appointment confirmations, invoices, and lab reminders arrive without manual copy-paste. Write scopes (event creation, reply drafts via approval flow) as a later step.
 - **A2A (Agent-to-Agent protocol):** Evaluate & add Agent Card (`/.well-known/agent.json`) and A2A task bridge once a concrete external A2A peer use case exists.
-- **AUR `mypai` PKGBUILD:** Package `mypai` (`pamac build mypai`) on top of the stabilized Phase 8 self-contained deployment layout.
+- **AUR `mypai` PKGBUILD:** Package `mypai` (`pamac build mypai`) on top of the stabilized Phase 10 self-contained deployment layout.
 - **Deferred tool / skill evaluations (prefer lean skills built from MCP source unless live MCP state is genuinely required):**
   - `storytold/figcraft` (`figcraft-cli` / MCP) — only if native vector/UI prototyping beyond `diagram-design-plugin` is needed.
-  - `souzatharsis/podcastfy` / `podcastfy-generator-skill` — revisit after Phase 8 `M1` multilingual Kokoro TTS upgrade (`:20095`) or extend `multimodal-ingest.yaml` locally.
+  - `souzatharsis/podcastfy` / `podcastfy-generator-skill` — revisit after Phase 10 `M3` streamlined DE/EN TTS rollout (`:20095`) or extend `multimodal-ingest.yaml` locally.
   - `storytold/craft-anything` — opt-in/on-demand reverse-engineering tooling (avoid global 320+ MCP tool bloat).
   - `slettmayer/geosphere-mcp-server` (Vienna / Austria AROME & INCA weather/storm/AQI) — build a lean shared skill using GeoSphere's public API / MCP source unless live MCP state is needed.
   - `Arize-ai/phoenix` — local OTel/OpenInference trace waterfalls & prompt/model regression evals (`:6006`) if needed beyond Pulse (`:31337`).
