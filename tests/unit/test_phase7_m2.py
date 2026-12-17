@@ -405,15 +405,17 @@ def test_login_logout_revocation_and_password_rotation() -> None:
     r_ui = client.get("/ui")
     assert r_ui.status_code == 200
     for tab_label in (
+        "News",
         "Approvals &amp; Questions",
         "Sessions",
-        "Activity",
+        "Chat",
         "Processes",
         "Inference",
     ):
         assert tab_label in r_ui.text
     assert "/ui/assets/js/app.js?v=" in r_ui.text
-    assert 'value="0" selected>Off (SSE)' in r_ui.text
+    assert "autopoll-select" not in r_ui.text
+    assert "refresh-btn" not in r_ui.text
     r_sse_js = client.get("/ui/assets/js/sse.js")
     assert r_sse_js.status_code == 200
     assert 'EventSource("/ui/events")' in r_sse_js.text

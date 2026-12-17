@@ -358,7 +358,8 @@ def test_dagu_shell_helpers(tmp_path: Any) -> None:
     assert "--ttl-seconds" in ap_lines
     assert "1800" in ap_lines
     assert "dagu://daily-digest/run123/gate1" in ap_lines
-    assert "dagu:daily-digest:run123:gate1" in ap_lines
+    assert "workflow:daily-digest" in ap_lines
+    assert "workflow:daily-digest:run123:gate1" in ap_lines
 
     res_inf = subprocess.run(
         [
@@ -378,9 +379,9 @@ def test_dagu_shell_helpers(tmp_path: Any) -> None:
         check=True,
     )
     inf_lines = res_inf.stdout.splitlines()
-    assert "dagu:daily-digest" in inf_lines
+    assert "workflow:daily-digest" in inf_lines
     assert "Run=run123" in inf_lines
-    assert "dagu:daily-digest:run123:done" in inf_lines
+    assert "workflow:daily-digest:run123:done" in inf_lines
     assert "work_complete" in inf_lines
 
 
