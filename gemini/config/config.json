@@ -15,14 +15,6 @@
       "projectId": "acfb5b62-fe7c-431b-bb49-befaafe287ed",
       "resolvedPermissions": {},
       "schemaVersion": 1
-    },
-    "update-aur-packages-weekly-devel-activity": {
-      "enabled": false,
-      "projectId": "81748edc-e69c-44f1-bd55-1d345ec797e2"
-    },
-    "update-weekly-devel-activity": {
-      "enabled": false,
-      "projectId": "27a77b91-41fc-4826-93ef-dc229828b80a"
     }
   },
   "userSettings": {
@@ -45,6 +37,9 @@
         "command(zfs)",
         "command(lscpu)",
         "command(ls)",
+        "command(echo)",
+        "command(makepkg)",
+        "command(make)",
         "read_url(ai.google.dev)",
         "read_url(antigravity.google)",
         "read_url(aur.archlinux.org)",
@@ -54,13 +49,7 @@
         "read_url(pypi.org)",
         "read_url(raw.githubusercontent.com)",
         "read_url(wikipedia.org)",
-        "read_url(ourlifeos.ai)",
-        "command(makepkg)",
-        "command(echo)",
-        "command(make docs)",
-        "read_file(/home/wuxxin/.omp)",
-        "read_file(/usr/share/oh-my-pi)",
-        "read_file(/usr/share/oh-my-pi/python/omp-rpc)"
+        "read_url(ourlifeos.ai)"
       ]
     },
     "nonWorkspaceFileAccessPolicy": "AGENT_SETTING_POLICY_ALLOW",
