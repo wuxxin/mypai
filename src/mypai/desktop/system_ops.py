@@ -7,7 +7,7 @@ Security boundary (Real):
 - Targets are strictly allowlisted (unit names for restart; manifest names for upgrade).
 - Approved restarts and upgrades run inside detached ``systemd-run --user`` transient units
   so restarting ``mypai-desktop-bridge.service``, ``mypai-gateway.service``, or ``mypai.target``
-  never kills the operation mid-flight, and completion is reported via ``principal-notify``.
+  never kills the operation mid-flight, and completion is reported via ``principal-inform``.
 """
 
 from __future__ import annotations
@@ -24,6 +24,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
+
+from mypai.defaults import DEFAULT_GATEWAY_URL
 
 log = logging.getLogger(__name__)
 
@@ -199,7 +201,7 @@ class SystemOpsManager:
 
     enabled: bool = False
     upgrade_source: Path | None = None
-    gateway_url: str = "http://127.0.0.1:22085"
+    gateway_url: str = DEFAULT_GATEWAY_URL
 
     def _require_enabled(self) -> None:
         if not self.enabled:
@@ -360,34 +362,34 @@ class SystemOpsManager:
         raise ValueError(f"Unsupported system action '{action}'")
 
     def _build_detached_restart_script(self, unit: str, approval_id: str) -> str:
-        notify_bin = shutil.which("principal-notify") or str(
-            Path.home() / ".local" / "bin" / "principal-notify"
+        inform_bin = shutil.which("principal-inform") or str(
+            Path.home() / ".local" / "bin" / "principal-inform"
         )
         q_unit = shlex.quote(unit)
-        q_notify = shlex.quote(notify_bin)
+        q_inform = shlex.quote(inform_bin)
         q_gw = shlex.quote(self.gateway_url)
         q_ap = shlex.quote(approval_id or "manual")
         return (
             "set -euo pipefail\n"
             f"UNIT={q_unit}\n"
-            f"NOTIFY={q_notify}\n"
+            f"INFORM={q_inform}\n"
             f"GW={q_gw}\n"
             f"AP={q_ap}\n"
-            "notify() {\n"
-            '  local icon="$1" status="$2" desc="$3"\n'
+            "inform() {\n"
+            '  local icon="$1" tier="$2" status="$3" desc="$4"\n'
             "  for _ in 1 2 3 4 5; do\n"
-            '    if "$NOTIFY" --gateway-url "$GW" --source "system-ops" '
-            '--title "System Restart" --icon "$icon" --description "$desc" '
+            '    if "$INFORM" --gateway-url "$GW" --source "system-ops" '
+            '--title "$icon System Restart" --tier "$tier" --body "$desc" '
             '--field "Unit=$UNIT" --field "Status=$status" --field "Approval=$AP" >/dev/null 2>&1; then\n'
             "      return 0\n"
             "    fi\n"
             "    sleep 2\n"
             "  done\n"
             "}\n"
-            'trap \'notify "❌" "failed" "systemctl --user restart $UNIT failed"\' ERR\n'
+            'trap \'inform "❌" "alert" "failed" "systemctl --user restart $UNIT failed"\' ERR\n'
             'systemctl --user restart "$UNIT"\n'
             "sleep 1\n"
-            'notify "✅" "ok" "Restarted $UNIT cleanly."\n'
+            'inform "✅" "info" "ok" "Restarted $UNIT cleanly."\n'
         )
 
     def _build_detached_upgrade_script(
@@ -402,12 +404,12 @@ class SystemOpsManager:
         sctl_bin = shutil.which("sandbox-ctl") or str(
             Path.home() / ".local" / "bin" / "sandbox-ctl"
         )
-        notify_bin = shutil.which("principal-notify") or str(
-            Path.home() / ".local" / "bin" / "principal-notify"
+        inform_bin = shutil.which("principal-inform") or str(
+            Path.home() / ".local" / "bin" / "principal-inform"
         )
         q_src = shlex.quote(str(source_dir))
         q_sctl = shlex.quote(sctl_bin)
-        q_notify = shlex.quote(notify_bin)
+        q_inform = shlex.quote(inform_bin)
         q_gw = shlex.quote(self.gateway_url)
         q_target = shlex.quote(target)
         q_ap = shlex.quote(approval_id or "manual")
@@ -426,24 +428,24 @@ class SystemOpsManager:
             "set -euo pipefail\n"
             f"cd {q_src}\n"
             f"TARGET={q_target}\n"
-            f"NOTIFY={q_notify}\n"
+            f"INFORM={q_inform}\n"
             f"GW={q_gw}\n"
             f"AP={q_ap}\n"
-            "notify() {\n"
-            '  local icon="$1" status="$2" desc="$3"\n'
+            "inform() {\n"
+            '  local icon="$1" tier="$2" status="$3" desc="$4"\n'
             "  for _ in 1 2 3 4 5 6 7 8 9 10; do\n"
-            '    if "$NOTIFY" --gateway-url "$GW" --source "system-ops" '
-            '--title "System Upgrade" --icon "$icon" --description "$desc" '
+            '    if "$INFORM" --gateway-url "$GW" --source "system-ops" '
+            '--title "$icon System Upgrade" --tier "$tier" --body "$desc" '
             '--field "Target=$TARGET" --field "Status=$status" --field "Approval=$AP" >/dev/null 2>&1; then\n'
             "      return 0\n"
             "    fi\n"
             "    sleep 2\n"
             "  done\n"
             "}\n"
-            'trap \'rc=$?; notify "❌" "failed" "Upgrade of $TARGET failed (rc=$rc at: $BASH_COMMAND)"\' ERR\n'
+            'trap \'rc=$?; inform "❌" "alert" "failed" "Upgrade of $TARGET failed (rc=$rc at: $BASH_COMMAND)"\' ERR\n'
             f"{steps_block}\n"
             "sleep 2\n"
-            'notify "✅" "ok" "Upgraded $TARGET and restarted services."\n'
+            'inform "✅" "info" "ok" "Upgraded $TARGET and restarted services."\n'
         )
 
     async def _launch_transient_unit(self, unit_prefix: str, script: str) -> str:

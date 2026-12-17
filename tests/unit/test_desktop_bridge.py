@@ -1,22 +1,50 @@
-"""Unit tests for M4 mypai-desktop-bridge and GTK4/Libadwaita dialog spec parsing."""
+"""Unit tests for Phase 8 mypai-desktop-bridge, event-driven D-Bus backend, attachments, and client."""
 
 from __future__ import annotations
 
+import ast
 import asyncio
+import inspect
+import json
+import os
+import time
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
 import pytest
+from dbus_fast import MessageType
 
-from mypai.desktop.bridge import DesktopBridgeService, DesktopDbusBackend, create_bridge_app
+from mypai.desktop import bridge as bridge_mod
+from mypai.desktop import dbus_backend as dbus_mod
+from mypai.desktop.bridge import (
+    DesktopBridgeService,
+    DesktopDbusBackend,
+    create_bridge_app,
+    sanitize_desktop_attachment_name,
+)
+from mypai.desktop.dbus_backend import (
+    DCONF_NOTIFY_MATCH_RULE,
+    DCONF_WRITER_INTERFACE,
+    DCONF_WRITER_PATH,
+    DesktopPresenceSnapshot,
+    dconf_notify_affects_key,
+)
 from mypai.desktop.dialog import parse_dialog_spec
+from mypai.desktop.system_ops import (
+    ALLOWED_RESTART_UNITS,
+    UPGRADE_TARGET_PLAN,
+    SystemOpsManager,
+)
+from mypai.gateway.desktop_client import DesktopBridgeClient
 
 
 class FakeDbusBackend(DesktopDbusBackend):
     """In-memory stub replacing python-dbus-fast for offline unit testing."""
 
-    def __init__(self) -> None:
-        super().__init__()
+    def __init__(self, *, afk_threshold_ms: int = 300_000) -> None:
+        super().__init__(afk_threshold_ms=afk_threshold_ms)
         self._connected = True
         self.idle_ms = 12_000
         self.locked = False
@@ -41,6 +69,28 @@ class FakeDbusBackend(DesktopDbusBackend):
     async def is_dnd(self) -> bool:
         return self.dnd
 
+    async def emit_presence(
+        self,
+        *,
+        active: bool | None = None,
+        idle_ms: int | None = None,
+        locked: bool | None = None,
+        dnd: bool | None = None,
+    ) -> None:
+        if idle_ms is not None:
+            self.idle_ms = idle_ms
+            self._idle_ms = idle_ms
+            self._is_afk = idle_ms >= self._afk_threshold_ms
+        if locked is not None:
+            self.locked = locked
+            self._locked = locked
+        if dnd is not None:
+            self.dnd = dnd
+            self._dnd = dnd
+        if active is not None:
+            self._is_afk = not active and not self._locked and not self._dnd
+        await self._emit_presence_if_changed(force=True)
+
     async def notify(
         self,
         *,
@@ -50,16 +100,25 @@ class FakeDbusBackend(DesktopDbusBackend):
         app_icon: str = "dialog-information",
         actions: list[tuple[str, str]] | None = None,
         replaces_id: int = 0,
+        image_path: str | None = None,
+        resident: bool = False,
+        expire_timeout: int | None = None,
     ) -> int:
-        nid = self.next_nid
-        self.next_nid += 1
+        nid = replaces_id if replaces_id > 0 else self.next_nid
+        if replaces_id <= 0:
+            self.next_nid += 1
         self.sent.append(
             {
                 "nid": nid,
                 "title": title,
                 "body": body,
                 "urgency": urgency,
+                "app_icon": app_icon,
                 "actions": list(actions or []),
+                "replaces_id": replaces_id,
+                "image_path": image_path,
+                "resident": resident,
+                "expire_timeout": expire_timeout,
             }
         )
         return nid
@@ -68,13 +127,174 @@ class FakeDbusBackend(DesktopDbusBackend):
         self.closed_nids.append(notification_id)
 
 
-def _mock_gateway_client(recorded: list[tuple[str, dict[str, Any], str]]) -> httpx.AsyncClient:
+class _MockNotifIface:
+    def __init__(self) -> None:
+        self.action_cb: Any = None
+        self.closed_cb: Any = None
+        self.notify_calls: list[dict[str, Any]] = []
+        self.closed_ids: list[int] = []
+        self.next_id = 10
+
+    def on_action_invoked(self, cb: Any) -> None:
+        self.action_cb = cb
+
+    def on_notification_closed(self, cb: Any) -> None:
+        self.closed_cb = cb
+
+    async def call_notify(
+        self,
+        app_name: str,
+        replaces_id: int,
+        app_icon: str,
+        summary: str,
+        body: str,
+        actions: list[str],
+        hints: dict[str, Any],
+        expire_timeout: int,
+    ) -> int:
+        nid = replaces_id if replaces_id > 0 else self.next_id
+        if replaces_id <= 0:
+            self.next_id += 1
+        self.notify_calls.append(
+            {
+                "app_name": app_name,
+                "replaces_id": replaces_id,
+                "app_icon": app_icon,
+                "summary": summary,
+                "body": body,
+                "actions": actions,
+                "hints": hints,
+                "expire_timeout": expire_timeout,
+            }
+        )
+        return nid
+
+    async def call_close_notification(self, nid: int) -> None:
+        self.closed_ids.append(nid)
+
+
+class _MockScreenSaverIface:
+    def __init__(self, *, active: bool = False) -> None:
+        self.active = active
+        self.active_cb: Any = None
+
+    def on_active_changed(self, cb: Any) -> None:
+        self.active_cb = cb
+
+    async def call_get_active(self) -> bool:
+        return self.active
+
+
+class _MockIdleMonitorIface:
+    def __init__(self, *, idle_ms: int = 500) -> None:
+        self.idle_ms = idle_ms
+        self.watch_cb: Any = None
+        self.next_watch_id = 1
+        self.idle_watches_added: list[tuple[int, int]] = []
+        self.active_watches_added: list[int] = []
+        self.removed_watches: list[int] = []
+
+    def on_watch_fired(self, cb: Any) -> None:
+        self.watch_cb = cb
+
+    async def call_get_idletime(self) -> int:
+        return self.idle_ms
+
+    async def call_add_idle_watch(self, interval_ms: int) -> int:
+        wid = self.next_watch_id
+        self.next_watch_id += 1
+        self.idle_watches_added.append((wid, interval_ms))
+        return wid
+
+    async def call_add_user_active_watch(self) -> int:
+        wid = self.next_watch_id
+        self.next_watch_id += 1
+        self.active_watches_added.append(wid)
+        return wid
+
+    async def call_remove_watch(self, watch_id: int) -> None:
+        self.removed_watches.append(watch_id)
+
+
+class _MockDBusIface:
+    def __init__(self) -> None:
+        self.added_matches: list[str] = []
+        self.removed_matches: list[str] = []
+
+    async def call_add_match(self, rule: str) -> None:
+        self.added_matches.append(rule)
+
+    async def call_remove_match(self, rule: str) -> None:
+        self.removed_matches.append(rule)
+
+
+class _MockProxy:
+    def __init__(self, ifaces: dict[str, Any]) -> None:
+        self._ifaces = ifaces
+
+    def get_interface(self, name: str) -> Any:
+        return self._ifaces[name]
+
+
+class _MockMessageBus:
+    def __init__(
+        self,
+        *,
+        notif: _MockNotifIface,
+        screensaver: _MockScreenSaverIface,
+        idle: _MockIdleMonitorIface,
+        dbus: _MockDBusIface,
+    ) -> None:
+        self.connected = True
+        self.disconnected = False
+        self.handlers: list[Any] = []
+        self._proxies = {
+            "org.freedesktop.Notifications": _MockProxy({"org.freedesktop.Notifications": notif}),
+            "org.gnome.ScreenSaver": _MockProxy({"org.gnome.ScreenSaver": screensaver}),
+            "org.gnome.Mutter.IdleMonitor": _MockProxy({"org.gnome.Mutter.IdleMonitor": idle}),
+            "org.freedesktop.DBus": _MockProxy({"org.freedesktop.DBus": dbus}),
+        }
+
+    async def introspect(self, bus_name: str, path: str) -> dict[str, str]:
+        return {"bus_name": bus_name, "path": path}
+
+    def get_proxy_object(self, bus_name: str, path: str, intro: Any) -> _MockProxy:
+        del path, intro
+        return self._proxies[bus_name]
+
+    def add_message_handler(self, handler: Any) -> None:
+        self.handlers.append(handler)
+
+    def remove_message_handler(self, handler: Any) -> None:
+        if handler in self.handlers:
+            self.handlers.remove(handler)
+
+    def disconnect(self) -> None:
+        self.connected = False
+        self.disconnected = True
+
+
+def _mock_gateway_client(
+    recorded: list[tuple[str, dict[str, Any], str]],
+    *,
+    attachments: dict[str, tuple[bytes, dict[str, str]]] | None = None,
+    attachment_requests: list[tuple[str, str]] | None = None,
+) -> httpx.AsyncClient:
     def _handler(request: httpx.Request) -> httpx.Response:
-        import json
+        auth = request.headers.get("authorization", "")
+        if request.method == "GET" and request.url.path.startswith("/v1/attachments/"):
+            att_id = request.url.path.rsplit("/", 1)[-1]
+            if attachment_requests is not None:
+                attachment_requests.append((att_id, auth))
+            if attachments and att_id in attachments:
+                data, headers = attachments[att_id]
+                return httpx.Response(200, content=data, headers=headers)
+            return httpx.Response(404, json={"error": "not found"})
 
         body = json.loads(request.content.decode("utf-8")) if request.content else {}
-        auth = request.headers.get("authorization", "")
         recorded.append((request.url.path, body, auth))
+        if request.url.path == "/v1/ui/tickets":
+            return httpx.Response(200, json={"url": "http://127.0.0.1:22085/ui/auth?ticket=t-1"})
         return httpx.Response(200, json={"ok": True})
 
     return httpx.AsyncClient(transport=httpx.MockTransport(_handler), base_url="http://gateway")
@@ -128,8 +348,231 @@ def test_parse_dialog_spec_variants() -> None:
     assert ask_multi.questions[1].free_text is True
 
 
+def test_dconf_notify_affects_key_variants() -> None:
+    assert dconf_notify_affects_key("/org/gnome/desktop/notifications/show-banners", [""]) is True
+    assert dconf_notify_affects_key("/org/gnome/desktop/notifications/show-banners", []) is True
+    assert dconf_notify_affects_key("/org/gnome/desktop/notifications/", ["show-banners"]) is True
+    assert dconf_notify_affects_key("/org/gnome/desktop/notifications/", [""]) is True
+    assert dconf_notify_affects_key("/org/gnome/desktop/", ["notifications/"]) is True
+    assert (
+        dconf_notify_affects_key("/org/gnome/desktop/notifications/", ["show-in-lock-screen"])
+        is False
+    )
+    assert dconf_notify_affects_key("/org/gnome/shell/", ["favorite-apps"]) is False
+
+
 @pytest.mark.asyncio
-async def test_desktop_bridge_presence_actions_dismiss_and_opt_in_dialog() -> None:
+async def test_event_driven_dbus_backend_signals_and_teardown() -> None:
+    notif = _MockNotifIface()
+    screensaver = _MockScreenSaverIface(active=False)
+    idle = _MockIdleMonitorIface(idle_ms=2_000)
+    dbus_iface = _MockDBusIface()
+    bus = _MockMessageBus(notif=notif, screensaver=screensaver, idle=idle, dbus=dbus_iface)
+
+    dnd_state = {"value": False}
+    events: list[DesktopPresenceSnapshot] = []
+
+    async def on_presence(snap: DesktopPresenceSnapshot) -> None:
+        events.append(snap)
+
+    backend = DesktopDbusBackend(
+        afk_threshold_ms=60_000,
+        on_presence_changed=on_presence,
+        dnd_reader=lambda: dnd_state["value"],
+    )
+
+    async def _create_bus() -> Any:
+        return bus
+
+    backend._create_message_bus = _create_bus  # type: ignore[method-assign]
+
+    assert await backend.connect() is True
+    assert backend.connected is True
+    assert dbus_iface.added_matches == [DCONF_NOTIFY_MATCH_RULE]
+    assert len(bus.handlers) == 1
+    assert idle.idle_watches_added == [(1, 60_000)]
+    assert idle.active_watches_added == []
+    assert backend.idle_watch_id == 1
+    assert backend.active_watch_id is None
+    assert backend.presence_snapshot().active is True
+
+    # 1. ScreenSaver.ActiveChanged(True) -> locked, active=False
+    screensaver.active_cb(True)
+    await asyncio.sleep(0.02)
+    assert events[-1].locked is True
+    assert events[-1].active is False
+
+    # ScreenSaver.ActiveChanged(False) -> unlocked, active=True
+    screensaver.active_cb(False)
+    await asyncio.sleep(0.02)
+    assert events[-1].locked is False
+    assert events[-1].active is True
+
+    # 2. IdleMonitor WatchFired(idle_watch_id=1) -> AFK + registers AddUserActiveWatch()
+    idle.watch_cb(1)
+    await asyncio.sleep(0.02)
+    assert 1 in idle.removed_watches
+    assert idle.active_watches_added == [2]
+    assert backend.idle_watch_id is None
+    assert backend.active_watch_id == 2
+    assert events[-1].active is False
+    assert events[-1].idle_ms == 60_000
+
+    # Stale/unknown watch ID is ignored cleanly
+    count_before = len(events)
+    idle.watch_cb(999)
+    await asyncio.sleep(0.02)
+    assert len(events) == count_before
+
+    # IdleMonitor WatchFired(active_watch_id=2) -> user active + re-arms AddIdleWatch(60_000)
+    idle.watch_cb(2)
+    await asyncio.sleep(0.02)
+    assert idle.idle_watches_added == [(1, 60_000), (3, 60_000)]
+    assert backend.idle_watch_id == 3
+    assert backend.active_watch_id is None
+    assert events[-1].active is True
+    assert events[-1].idle_ms == 0
+
+    # 3. dconf Notify D-Bus signal for show-banners (DND ON -> OFF)
+    dnd_state["value"] = True
+    unrelated_msg = SimpleNamespace(
+        message_type=MessageType.SIGNAL,
+        interface=DCONF_WRITER_INTERFACE,
+        member="Notify",
+        path=DCONF_WRITER_PATH,
+        body=["/org/gnome/shell/", ["favorite-apps"], "t0"],
+    )
+    bus.handlers[0](unrelated_msg)
+    await asyncio.sleep(0.02)
+    assert events[-1].dnd is False  # unrelated key ignored
+
+    dnd_on_msg = SimpleNamespace(
+        message_type=MessageType.SIGNAL,
+        interface=DCONF_WRITER_INTERFACE,
+        member="Notify",
+        path=DCONF_WRITER_PATH,
+        body=["/org/gnome/desktop/notifications/", ["show-banners"], "t1"],
+    )
+    bus.handlers[0](dnd_on_msg)
+    await asyncio.sleep(0.02)
+    assert events[-1].dnd is True
+    assert events[-1].active is False
+
+    dnd_state["value"] = False
+    dnd_off_msg = SimpleNamespace(
+        message_type=MessageType.SIGNAL,
+        interface=DCONF_WRITER_INTERFACE,
+        member="Notify",
+        path=DCONF_WRITER_PATH,
+        body=["/org/gnome/desktop/notifications/show-banners", [""], "t2"],
+    )
+    bus.handlers[0](dnd_off_msg)
+    await asyncio.sleep(0.02)
+    assert events[-1].dnd is False
+    assert events[-1].active is True
+
+    # 4. Clean teardown removes active idle watch, dconf match, and message handler
+    await backend.disconnect()
+    assert 3 in idle.removed_watches
+    assert dbus_iface.removed_matches == [DCONF_NOTIFY_MATCH_RULE]
+    assert bus.handlers == []
+    assert bus.disconnected is True
+    assert backend.connected is False
+
+
+@pytest.mark.asyncio
+async def test_event_driven_dbus_backend_connect_when_already_afk() -> None:
+    notif = _MockNotifIface()
+    screensaver = _MockScreenSaverIface(active=False)
+    idle = _MockIdleMonitorIface(idle_ms=400_000)
+    dbus_iface = _MockDBusIface()
+    bus = _MockMessageBus(notif=notif, screensaver=screensaver, idle=idle, dbus=dbus_iface)
+
+    backend = DesktopDbusBackend(afk_threshold_ms=300_000, dnd_reader=lambda: False)
+
+    async def _create_bus() -> Any:
+        return bus
+
+    backend._create_message_bus = _create_bus  # type: ignore[method-assign]
+
+    assert await backend.connect() is True
+    assert backend.presence_snapshot().active is False
+    assert idle.idle_watches_added == []
+    assert idle.active_watches_added == [1]
+    assert backend.active_watch_id == 1
+    await backend.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_dbus_backend_notify_hints_and_zero_polling() -> None:
+    notif = _MockNotifIface()
+    screensaver = _MockScreenSaverIface(active=False)
+    idle = _MockIdleMonitorIface(idle_ms=0)
+    dbus_iface = _MockDBusIface()
+    bus = _MockMessageBus(notif=notif, screensaver=screensaver, idle=idle, dbus=dbus_iface)
+
+    backend = DesktopDbusBackend(dnd_reader=lambda: False)
+
+    async def _create_bus() -> Any:
+        return bus
+
+    backend._create_message_bus = _create_bus  # type: ignore[method-assign]
+    await backend.connect()
+
+    # Low-urgency resident status pad with replaces_id, image-path, expire_timeout=0
+    nid1 = await backend.notify(
+        title="MyPAI Status",
+        body="2 pending",
+        urgency="low",
+        app_icon="dialog-information",
+        actions=[("open_ui:/ui", "Open UI")],
+        replaces_id=42,
+        image_path="/run/user/1000/mypai/desktop-bridge/attachments/AT-1-pad.png",
+        resident=True,
+        expire_timeout=0,
+    )
+    assert nid1 == 42
+    c1 = notif.notify_calls[-1]
+    assert c1["replaces_id"] == 42
+    assert c1["expire_timeout"] == 0
+    assert c1["hints"]["urgency"].value == 0
+    assert c1["hints"]["resident"].value is True
+    assert c1["hints"]["image-path"].value.endswith("AT-1-pad.png")
+    assert c1["hints"]["desktop-entry"].value == "mypai"
+
+    # Normal urgency with no resident hint
+    await backend.notify(title="Info", body="hello", urgency="normal")
+    c2 = notif.notify_calls[-1]
+    assert c2["hints"]["urgency"].value == 1
+    assert "resident" not in c2["hints"]
+    assert "image-path" not in c2["hints"]
+    assert c2["expire_timeout"] == 5000
+
+    # Critical urgency implies resident=True and expire_timeout=0
+    await backend.notify(title="Alert", body="boom", urgency="critical")
+    c3 = notif.notify_calls[-1]
+    assert c3["hints"]["urgency"].value == 2
+    assert c3["hints"]["resident"].value is True
+    assert c3["expire_timeout"] == 0
+
+    await backend.disconnect()
+
+    # Verify zero polling loop and zero gsettings subprocess calls in bridge & dbus_backend
+    assert not hasattr(DesktopBridgeService, "_presence_loop")
+    for mod in (bridge_mod, dbus_mod):
+        src = inspect.getsource(mod)
+        assert "DEFAULT_DESKTOP_POLL_SECONDS" not in src
+        assert "_presence_loop" not in src
+        tree = ast.parse(src)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                for arg in node.args:
+                    if isinstance(arg, ast.Constant) and arg.value == "gsettings":
+                        raise AssertionError(f"Found gsettings call in {mod.__name__}")
+
+
+@pytest.mark.asyncio
+async def test_desktop_bridge_presence_actions_dismiss_and_opt_in_dialog(tmp_path: Path) -> None:
     dbus = FakeDbusBackend()
     recorded: list[tuple[str, dict[str, Any], str]] = []
     client = _mock_gateway_client(recorded)
@@ -162,18 +605,19 @@ async def test_desktop_bridge_presence_actions_dismiss_and_opt_in_dialog() -> No
         dbus_backend=dbus,
         dialog_launcher=fake_dialog,
         http_client=client,
+        attachments_dir=tmp_path / "attachments",
     )
 
-    # 1. Presence push (active -> locked)
-    snap = await svc.poll_presence_once(force_push=True)
+    # 1. Event-driven initial presence sync + lock transition callback
+    snap = await svc.sync_presence(force_push=True)
     assert snap.active is True
     assert recorded[-1][0] == "/v1/presence/desktop"
     assert recorded[-1][1]["active"] is True
     assert recorded[-1][2] == "Bearer tok-123"
 
-    dbus.locked = True
-    snap2 = await svc.poll_presence_once()
-    assert snap2.active is False
+    await dbus.emit_presence(locked=True)
+    assert svc.presence.active is False
+    assert recorded[-1][0] == "/v1/presence/desktop"
     assert recorded[-1][1]["locked"] is True
 
     # 2. Direct Approve action button
@@ -210,7 +654,7 @@ async def test_desktop_bridge_presence_actions_dismiss_and_opt_in_dialog() -> No
         "Bearer tok-123",
     ) in recorded
 
-    # 4. Opt-in [Details…] dialog (NEVER opened unsolicited)
+    # 4. Opt-in [Details…] approval & [Answer…] ask dialog (form_answers payload!)
     nid3 = await svc.send_notification(
         title="AP-02",
         body="big diff",
@@ -234,7 +678,23 @@ async def test_desktop_bridge_presence_actions_dismiss_and_opt_in_dialog() -> No
         for p, body, _ in recorded
     )
 
-    # 5. User dismiss (reason=2) without acting -> Signal fallback callback
+    nid3b = await svc.send_notification(
+        title="AK-02",
+        body="structured form",
+        urgency="critical",
+        actions=[("answer:AK-02", "Answer…")],
+        request_id="AK-02",
+        kind="ask",
+        dialog={"kind": "ask", "request_id": "AK-02", "title": "Form", "options": ["Option B"]},
+    )
+    await svc.handle_action_invoked(nid3b, "answer:AK-02")
+    await asyncio.sleep(0.05)
+    ask_posts = [body for p, body, _ in recorded if p == "/v1/asks/AK-02/answer"]
+    assert len(ask_posts) == 1
+    assert ask_posts[0]["form_answers"] == {"q1": "Option B"}
+    assert "answers" not in ask_posts[0]
+
+    # 5. User dismiss (reason=2) without acting -> passes reason in /v1/desktop/dismissed
     nid4 = await svc.send_notification(
         title="AP-03",
         body="dismissed",
@@ -244,7 +704,42 @@ async def test_desktop_bridge_presence_actions_dismiss_and_opt_in_dialog() -> No
     )
     await svc.handle_notification_closed(nid4, 2)
     assert any(
-        p == "/v1/desktop/dismissed" and body.get("request_id") == "AP-03"
+        p == "/v1/desktop/dismissed"
+        and body.get("request_id") == "AP-03"
+        and body.get("kind") == "approval"
+        and body.get("reason") == 2
+        for p, body, _ in recorded
+    )
+
+    # Status pad dismiss also passes reason=2
+    nid5 = await svc.send_notification(
+        title="MyPAI Status",
+        body="idle",
+        urgency="low",
+        request_id="status-pad",
+        kind="status_pad",
+        resident=True,
+        expire_timeout=0,
+    )
+    await svc.handle_notification_closed(nid5, 2)
+    assert any(
+        p == "/v1/desktop/dismissed"
+        and body.get("request_id") == "status-pad"
+        and body.get("kind") == "status_pad"
+        and body.get("reason") == 2
+        for p, body, _ in recorded
+    )
+
+    # Dismissing an inform banner does NOT send /v1/desktop/dismissed fallback
+    nid6 = await svc.send_notification(
+        title="Build OK",
+        body="done",
+        request_id="IN-01",
+        kind="inform",
+    )
+    await svc.handle_notification_closed(nid6, 2)
+    assert not any(
+        p == "/v1/desktop/dismissed" and body.get("request_id") == "IN-01"
         for p, body, _ in recorded
     )
 
@@ -252,58 +747,15 @@ async def test_desktop_bridge_presence_actions_dismiss_and_opt_in_dialog() -> No
 
 
 @pytest.mark.asyncio
-async def test_desktop_bridge_http_routes() -> None:
-    dbus = FakeDbusBackend()
-    recorded: list[tuple[str, dict[str, Any], str]] = []
-    client = _mock_gateway_client(recorded)
-    svc = DesktopBridgeService(
-        gateway_url="http://gateway",
-        gateway_token="tok",
-        dbus_backend=dbus,
-        http_client=client,
-    )
-    app = create_bridge_app(svc)
-
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://bridge"
-    ) as api:
-        r_health = await api.get("/health")
-        assert r_health.status_code == 200
-        assert r_health.json()["ok"] is True
-
-        r_notify = await api.post(
-            "/v1/notifications",
-            json={
-                "title": "Hello",
-                "body": "World",
-                "urgency": "critical",
-                "request_id": "AP-99",
-                "kind": "approval",
-                "actions": [{"id": "approve:AP-99", "label": "Approve"}],
-            },
-        )
-        assert r_notify.status_code == 200
-        nid = r_notify.json()["notification_id"]
-        assert isinstance(nid, int)
-
-        r_close = await api.post("/v1/requests/AP-99/close")
-        assert r_close.status_code == 200
-        assert r_close.json()["closed"] is True
-        assert nid in dbus.closed_nids
-
-    await client.aclose()
-
-
-@pytest.mark.asyncio
-async def test_desktop_bridge_defer_actions() -> None:
+async def test_desktop_bridge_park_and_legacy_purge(tmp_path: Path) -> None:
     dbus = FakeDbusBackend()
     recorded: list[tuple[str, dict[str, Any], str]] = []
     client = _mock_gateway_client(recorded)
 
-    async def _defer_dialog(spec: dict[str, Any]) -> dict[str, Any]:
+    async def _park_dialog(spec: dict[str, Any]) -> dict[str, Any]:
         return {
             "submitted": True,
-            "action": "defer",
+            "action": "park",
             "kind": spec["kind"],
             "request_id": spec["request_id"],
             "note": "after lunch" if spec["kind"] == "approval" else None,
@@ -313,10 +765,12 @@ async def test_desktop_bridge_defer_actions() -> None:
         gateway_url="http://gateway",
         gateway_token="tok",
         dbus_backend=dbus,
-        dialog_launcher=_defer_dialog,
+        dialog_launcher=_park_dialog,
         http_client=client,
+        attachments_dir=tmp_path / "attachments",
     )
 
+    # 1. Dialog park action -> /v1/park with reason="desktop_park"
     nid1 = await svc.send_notification(
         title="AP-20",
         body="summary",
@@ -330,48 +784,461 @@ async def test_desktop_bridge_defer_actions() -> None:
     assert any(
         p == "/v1/park"
         and body.get("request_id") == "AP-20"
-        and body.get("reason") == "desktop_defer"
+        and body.get("reason") == "desktop_park"
         and body.get("note") == "after lunch"
         for p, body, _ in recorded
     )
     assert nid1 in dbus.closed_nids
 
+    # 2. Inline park: action key -> /v1/park
     nid2 = await svc.send_notification(
-        title="AK-21",
-        body="Pick one",
-        urgency="critical",
-        request_id="AK-21",
-        kind="ask",
-        dialog={"kind": "ask", "request_id": "AK-21", "title": "Pick one", "options": ["A", "B"]},
-    )
-    await svc.handle_action_invoked(nid2, "answer:AK-21")
-    await asyncio.sleep(0.05)
-    assert any(
-        p == "/v1/park"
-        and body.get("request_id") == "AK-21"
-        and body.get("reason") == "desktop_defer"
-        for p, body, _ in recorded
-    )
-    assert nid2 in dbus.closed_nids
-
-    nid3 = await svc.send_notification(
         title="AP-22",
-        body="inline defer",
+        body="inline park",
         urgency="critical",
         request_id="AP-22",
         kind="approval",
     )
-    await svc.handle_action_invoked(nid3, "defer:AP-22")
-    assert any(p == "/v1/park" and body.get("request_id") == "AP-22" for p, body, _ in recorded)
-    assert nid3 in dbus.closed_nids
+    await svc.handle_action_invoked(nid2, "park:AP-22")
+    assert any(
+        p == "/v1/park"
+        and body.get("request_id") == "AP-22"
+        and body.get("reason") == "desktop_park"
+        for p, body, _ in recorded
+    )
+    assert nid2 in dbus.closed_nids
+
+    # 3. Legacy defer: action key is NOT handled
+    nid3 = await svc.send_notification(
+        title="AP-23",
+        body="legacy defer",
+        urgency="critical",
+        request_id="AP-23",
+        kind="approval",
+    )
+    await svc.handle_action_invoked(nid3, "defer:AP-23")
+    assert not any(p == "/v1/park" and body.get("request_id") == "AP-23" for p, body, _ in recorded)
+    assert nid3 not in dbus.closed_nids
+
+    # 4. Legacy "poll" kind is rejected
+    with pytest.raises(ValueError, match="Unsupported notification kind"):
+        await svc.send_notification(title="Old", body="poll", kind="poll")
 
     await client.aclose()
 
 
 @pytest.mark.asyncio
-async def test_desktop_inspector_units_and_proc_tree(tmp_path: Any) -> None:
-    from pathlib import Path
+async def test_desktop_bridge_inform_reactions_and_read_callbacks(tmp_path: Path) -> None:
+    dbus = FakeDbusBackend()
+    recorded: list[tuple[str, dict[str, Any], str]] = []
+    client = _mock_gateway_client(recorded)
+    svc = DesktopBridgeService(
+        gateway_url="http://gateway",
+        callback_token="cb-tok",
+        dbus_backend=dbus,
+        http_client=client,
+        attachments_dir=tmp_path / "attachments",
+    )
 
+    # react:<emoji> (short form using tracked.request_id)
+    nid1 = await svc.send_notification(
+        title="Digest ready",
+        body="Click thumbs up to start",
+        request_id="IN-01",
+        kind="inform",
+        actions=[("react:👍", "👍"), ("react:👎", "👎")],
+    )
+    await svc.handle_action_invoked(nid1, "react:👍")
+    assert (
+        "/v1/informs/IN-01/react",
+        {"emoji": "👍", "channel": "desktop"},
+        "Bearer cb-tok",
+    ) in recorded
+    assert nid1 in dbus.closed_nids
+
+    # react:<inform_id>:<emoji> (explicit form)
+    nid2 = await svc.send_notification(
+        title="Digest 2",
+        body="body",
+        request_id="IN-02",
+        kind="inform",
+        actions=[("react:IN-02:👎", "👎")],
+    )
+    await svc.handle_action_invoked(nid2, "react:IN-02:👎")
+    assert (
+        "/v1/informs/IN-02/react",
+        {"emoji": "👎", "channel": "desktop"},
+        "Bearer cb-tok",
+    ) in recorded
+    assert nid2 in dbus.closed_nids
+
+    # read: action click (empty suffix falls back to tracked.request_id)
+    nid3 = await svc.send_notification(
+        title="Update",
+        body="Read me",
+        request_id="IN-03",
+        kind="inform",
+        actions=[("read:", "Mark Read")],
+    )
+    await svc.handle_action_invoked(nid3, "read:")
+    assert (
+        "/v1/informs/IN-03/read",
+        {"read_channel": "desktop"},
+        "Bearer cb-tok",
+    ) in recorded
+    assert nid3 in dbus.closed_nids
+
+    # default notification click marks inform read
+    nid4 = await svc.send_notification(
+        title="Summary",
+        body="Click banner",
+        request_id="IN-04",
+        kind="inform",
+    )
+    assert ("default", "Open") in dbus.sent[-1]["actions"]
+    await svc.handle_action_invoked(nid4, "default")
+    assert (
+        "/v1/informs/IN-04/read",
+        {"read_channel": "desktop"},
+        "Bearer cb-tok",
+    ) in recorded
+    assert nid4 in dbus.closed_nids
+
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_desktop_bridge_attachments_download_preview_open_and_prune(tmp_path: Path) -> None:
+    dbus = FakeDbusBackend()
+    recorded: list[tuple[str, dict[str, Any], str]] = []
+    att_reqs: list[tuple[str, str]] = []
+    opened_files: list[Path] = []
+
+    png_bytes = b"\x89PNG\r\n\x1a\nfake-png-payload"
+    pdf_bytes = b"%PDF-1.7\nfake-pdf"
+    huge_bytes = b"X" * 4096
+
+    client = _mock_gateway_client(
+        recorded,
+        attachments={
+            "AT-img1": (
+                png_bytes,
+                {
+                    "content-type": "image/png",
+                    "content-disposition": 'inline; filename="../../evil chart (1).png"',
+                },
+            ),
+            "AT-doc2": (
+                pdf_bytes,
+                {
+                    "content-type": "application/pdf",
+                    "content-disposition": 'attachment; filename="report.pdf"',
+                },
+            ),
+            "AT-huge": (
+                huge_bytes,
+                {
+                    "content-type": "application/octet-stream",
+                    "content-disposition": 'attachment; filename="too-big.bin"',
+                },
+            ),
+        },
+        attachment_requests=att_reqs,
+    )
+
+    att_dir = tmp_path / "desktop-attachments"
+    svc = DesktopBridgeService(
+        gateway_url="http://gateway",
+        callback_token="bridge-cb-secret",
+        dbus_backend=dbus,
+        http_client=client,
+        attachments_dir=att_dir,
+        max_attachment_bytes=2048,
+        attachment_ttl_seconds=60.0,
+    )
+    svc._file_opener = opened_files.append
+
+    # 1. Single-image preview sets GNOME image-path + sanitizes filename + enforces size cap
+    nid1 = await svc.send_notification(
+        title="Chart Ready",
+        body="See attached preview",
+        request_id="IN-ATT1",
+        kind="inform",
+        attachment_ids=["AT-img1", "AT-doc2", "AT-huge"],
+        preview_attachment_id="AT-img1",
+    )
+    assert ("AT-img1", "Bearer bridge-cb-secret") in att_reqs
+    assert ("AT-doc2", "Bearer bridge-cb-secret") in att_reqs
+
+    img_path = dbus.sent[-1]["image_path"]
+    assert img_path is not None
+    img_file = Path(img_path)
+    assert img_file.parent == att_dir.resolve()
+    assert img_file.name == "AT-img1-evil_chart_1_.png"
+    assert img_file.read_bytes() == png_bytes
+
+    doc_file = att_dir / "AT-doc2-report.pdf"
+    assert doc_file.is_file()
+    assert doc_file.read_bytes() == pdf_bytes
+
+    # Oversized attachment was rejected and left no file on disk
+    assert not any("AT-huge" in p.name for p in att_dir.iterdir())
+
+    # 2. Clicking open_attachment:AT-doc2 launches opener, marks inform read, spares opened file
+    await svc.handle_action_invoked(nid1, "open_attachment:AT-doc2")
+    assert opened_files == [doc_file.resolve()]
+    assert (
+        "/v1/informs/IN-ATT1/read",
+        {"read_channel": "desktop"},
+        "Bearer bridge-cb-secret",
+    ) in recorded
+    assert nid1 in dbus.closed_nids
+    assert doc_file.is_file()  # spared for xdg-open child viewer until TTL
+    assert not img_file.exists()  # unopened attachment pruned immediately on close
+
+    # 3. Clicking default on an inform with preview opens preview attachment and marks read
+    nid2 = await svc.send_notification(
+        title="Photo",
+        body="Click to view",
+        request_id="IN-ATT2",
+        kind="inform",
+        attachment_ids=["AT-img1"],
+        preview_attachment_id="AT-img1",
+    )
+    img_file2 = Path(dbus.sent[-1]["image_path"])
+    assert img_file2.is_file()
+    await svc.handle_action_invoked(nid2, "default")
+    assert opened_files[-1] == img_file2.resolve()
+    assert (
+        "/v1/informs/IN-ATT2/read",
+        {"read_channel": "desktop"},
+        "Bearer bridge-cb-secret",
+    ) in recorded
+
+    # 4. Closing an unopened notification immediately prunes its cached attachment
+    nid3 = await svc.send_notification(
+        title="Unopened",
+        body="Dismiss me",
+        request_id="IN-ATT3",
+        kind="inform",
+        attachment_ids=["AT-doc2"],
+    )
+    assert doc_file.is_file()
+    await svc.handle_notification_closed(nid3, 1)
+    assert not doc_file.exists()
+
+    # 5. Replacing notification with same replaces_id preserves shared attachment path
+    nid4 = await svc.send_notification(
+        title="Pad v1",
+        body="1 item",
+        urgency="low",
+        kind="status_pad",
+        request_id="status-pad",
+        preview_attachment_id="AT-img1",
+        resident=True,
+        expire_timeout=0,
+    )
+    pad_file = Path(dbus.sent[-1]["image_path"])
+    assert pad_file.is_file()
+    nid4_replaced = await svc.send_notification(
+        title="Pad v2",
+        body="2 items",
+        urgency="low",
+        kind="status_pad",
+        request_id="status-pad",
+        preview_attachment_id="AT-img1",
+        replaces_id=nid4,
+        resident=True,
+        expire_timeout=0,
+    )
+    assert nid4_replaced == nid4
+    assert pad_file.is_file()
+
+    # 6. TTL pruner removes stale files while sparing files used by active notifications
+    stale_file = att_dir / "AT-old-stale.txt"
+    stale_file.write_text("old", encoding="utf-8")
+    old_mtime = time.time() - 3600
+    os.utime(stale_file, (old_mtime, old_mtime))
+    os.utime(pad_file, (old_mtime, old_mtime))
+
+    removed = svc.prune_stale_attachments(max_age_seconds=60.0)
+    assert removed == 1
+    assert not stale_file.exists()
+    assert pad_file.is_file()  # spared because nid4 is still active
+
+    await svc.close_notification(nid4)
+    assert not pad_file.exists()
+
+    assert sanitize_desktop_attachment_name("../../a b/c?.png", "image/png") == "c_.png"
+    assert sanitize_desktop_attachment_name(None, "image/png") == "attachment.png"
+
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_desktop_bridge_http_routes(tmp_path: Path) -> None:
+    dbus = FakeDbusBackend()
+    recorded: list[tuple[str, dict[str, Any], str]] = []
+    client = _mock_gateway_client(
+        recorded,
+        attachments={
+            "AT-card": (
+                b"\x89PNG\r\n\x1a\ncard",
+                {"content-type": "image/png", "content-disposition": 'inline; filename="card.png"'},
+            )
+        },
+    )
+    svc = DesktopBridgeService(
+        gateway_url="http://gateway",
+        gateway_token="tok",
+        dbus_backend=dbus,
+        http_client=client,
+        attachments_dir=tmp_path / "attachments",
+    )
+    app = create_bridge_app(svc)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://bridge"
+    ) as api:
+        r_health = await api.get("/health")
+        assert r_health.status_code == 200
+        assert r_health.json()["ok"] is True
+
+        # Reject legacy kind="poll" with 400
+        r_poll = await api.post(
+            "/v1/notifications",
+            json={"title": "Old", "body": "Legacy", "kind": "poll"},
+        )
+        assert r_poll.status_code == 400
+
+        # Valid notification with attachment preview, replaces_id, resident, expire_timeout
+        r_notify = await api.post(
+            "/v1/notifications",
+            json={
+                "title": "Hello",
+                "body": "World",
+                "urgency": "low",
+                "request_id": "IN-99",
+                "kind": "inform",
+                "actions": [{"id": "react:👍", "label": "👍"}],
+                "attachment_ids": ["AT-card"],
+                "preview_attachment_id": "AT-card",
+                "replaces_id": 77,
+                "resident": True,
+                "expire_timeout": 0,
+            },
+        )
+        assert r_notify.status_code == 200
+        nid = r_notify.json()["notification_id"]
+        assert nid == 77
+        assert dbus.sent[-1]["urgency"] == "low"
+        assert dbus.sent[-1]["resident"] is True
+        assert dbus.sent[-1]["expire_timeout"] == 0
+        assert dbus.sent[-1]["image_path"].endswith("AT-card-card.png")
+
+        r_close = await api.post("/v1/requests/IN-99/close")
+        assert r_close.status_code == 200
+        assert r_close.json()["closed"] is True
+        assert nid in dbus.closed_nids
+
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_desktop_bridge_client_send_notification_payload(tmp_path: Path) -> None:
+    captured: list[tuple[str, dict[str, Any]]] = []
+    sock_path = tmp_path / "bridge.sock"
+    sock_path.write_text("", encoding="utf-8")
+
+    client = DesktopBridgeClient(sock_path)
+
+    async def fake_post(path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        captured.append((path, payload))
+        return {"ok": True, "notification_id": 55}
+
+    client._post = fake_post  # type: ignore[method-assign]
+
+    # 1. Default kind="inform", urgency="normal"
+    nid1 = await client.send_notification(title="Hi", body="There")
+    assert nid1 == 55
+    assert captured[-1] == (
+        "/v1/notifications",
+        {
+            "title": "Hi",
+            "body": "There",
+            "urgency": "normal",
+            "app_icon": "dialog-information",
+            "actions": [],
+            "kind": "inform",
+        },
+    )
+
+    # 2. critical=True resolves urgency="critical"
+    await client.send_notification(
+        title="AP-1",
+        body="Approve?",
+        critical=True,
+        kind="approval",
+        request_id="AP-1",
+        actions=[("approve:AP-1", "Approve"), ("park:AP-1", "Later")],
+    )
+    p2 = captured[-1][1]
+    assert p2["urgency"] == "critical"
+    assert p2["kind"] == "approval"
+    assert p2["request_id"] == "AP-1"
+    assert p2["actions"] == [
+        {"id": "approve:AP-1", "label": "Approve"},
+        {"id": "park:AP-1", "label": "Later"},
+    ]
+    assert "attachment_ids" not in p2
+    assert "replaces_id" not in p2
+    assert "resident" not in p2
+    assert "expire_timeout" not in p2
+
+    # 3. Explicit urgency="low" + attachments + resident status pad fields
+    await client.send_notification(
+        title="Status Pad",
+        body="3 items",
+        critical=True,
+        urgency="low",
+        kind="status_pad",
+        request_id="status-pad",
+        attachment_ids=["AT-1", "AT-2"],
+        preview_attachment_id="AT-1",
+        replaces_id=42,
+        resident=True,
+        expire_timeout=0,
+    )
+    p3 = captured[-1][1]
+    assert p3["urgency"] == "low"
+    assert p3["attachment_ids"] == ["AT-1", "AT-2"]
+    assert p3["preview_attachment_id"] == "AT-1"
+    assert p3["replaces_id"] == 42
+    assert p3["resident"] is True
+    assert p3["expire_timeout"] == 0
+
+
+def test_system_ops_detached_scripts_use_principal_inform(tmp_path: Path) -> None:
+    mgr = SystemOpsManager(enabled=True, upgrade_source=tmp_path)
+    restart_script = mgr._build_detached_restart_script("mypai-gateway.service", "AP-1234")
+    assert "principal-inform" in restart_script
+    assert "principal-notify" not in restart_script
+    assert '--tier "$tier"' in restart_script
+    assert '--body "$desc"' in restart_script
+
+    upgrade_script = mgr._build_detached_upgrade_script(
+        target="mypai", source_dir=tmp_path, approval_id="AP-5678"
+    )
+    assert "principal-inform" in upgrade_script
+    assert "principal-notify" not in upgrade_script
+    assert '--tier "$tier"' in upgrade_script
+
+    # Wave 3 M3 removes mypai-signal-rest-api.service — kept intact in M1
+    assert "mypai-signal-rest-api.service" in ALLOWED_RESTART_UNITS
+    assert "mypai-signal-rest-api.service" in UPGRADE_TARGET_PLAN["signal"][1]
+
+
+@pytest.mark.asyncio
+async def test_desktop_inspector_units_and_proc_tree(tmp_path: Any) -> None:
     from mypai.desktop.inspector import collect_mypai_procs, collect_mypai_units
 
     async def fake_runner(*args: str) -> tuple[int, str, str]:
