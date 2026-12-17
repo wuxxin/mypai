@@ -396,6 +396,7 @@ export function initBoard({
   let lastState = null;
   let laneFilter = "all";
   let currentCardDetail = null;
+  const triageFeedbackDrafts = new Map();
   let currentSubTab = "goal";
   let currentPackIndex = 0;
   let pendingDowngradeConfirm = null;
@@ -1037,6 +1038,184 @@ export function initBoard({
     }
   }
 
+  function renderTriage(state) {
+    const container = document.getElementById("triage-board-container");
+    if (!container) return;
+    const board = (state && state.board) || {};
+    const cards = Array.isArray(board.cards) ? board.cards : [];
+    const pending = cards.filter(
+      (c) => c && (c.needs_plan_approval || (c.status === "planned" && !c.plan_approved) || c.status === "review"),
+    );
+    const countBadge = document.getElementById("triage-board-count");
+    if (countBadge) {
+      countBadge.textContent = String(pending.length);
+      countBadge.className = "tab-badge" + (pending.length > 0 ? " alert" : "");
+    }
+    container.replaceChildren();
+    if (!pending.length) {
+      container.appendChild(
+        make("div", {
+          className: "muted",
+          text: "No work items awaiting plan approval or review.",
+        }),
+      );
+      return;
+    }
+
+    for (const card of pending) {
+      const cardId = String(card.id || "");
+      const handle = card.short_id || shortHandle(cardId);
+      const isReview = card.status === "review";
+      const gatePill = isReview
+        ? make("span", { className: "badge ok", text: "Open Review" })
+        : make("span", { className: "badge warn", text: "Needs Plan OK" });
+
+      const metaParts = [
+        card.runner ? `runner: ${card.runner}` : "",
+        card.plan_short_id ? `plan: ${card.plan_short_id}` : "",
+        card.latest_evidence_short_id ? `evidence: ${card.latest_evidence_short_id}` : "",
+        card.updated_at ? fmtTime(card.updated_at) : "",
+      ].filter(Boolean);
+
+      const actionButtons = [
+        make("button", {
+          type: "button",
+          className: "btn btn-accent",
+          text: isReview ? "Inspect Evidence & Diff" : "Inspect Plan & Details",
+          onClick: () => openCardDetail(cardId),
+        }),
+      ];
+
+      let feedbackRow = null;
+      if (!isReview) {
+        actionButtons.push(
+          make("button", {
+            type: "button",
+            className: "btn btn-ok",
+            text: "✓ OK Plan",
+            onClick: async () => {
+              const res = await apiRequest(`/ui/board/cards/${encodeURIComponent(cardId)}/approve-plan`, {
+                method: "POST",
+                body: {},
+              });
+              if (res) {
+                showToast("Approved plan for " + handle);
+                loadOverview(false);
+              }
+            },
+          }),
+          make("button", {
+            type: "button",
+            className: "btn btn-warn",
+            text: "⏸ Park",
+            onClick: async () => {
+              const res = await apiRequest(`/ui/board/cards/${encodeURIComponent(cardId)}/park`, {
+                method: "POST",
+                body: { reason: "paused-in-review" },
+              });
+              if (res) {
+                showToast("Parked " + handle);
+                loadOverview(false);
+              }
+            },
+          }),
+        );
+      } else {
+        const fbId = `triage-fb-${handle}`;
+        const fbInput = make("input", {
+          type: "text",
+          className: "input-inline",
+          id: fbId,
+          placeholder: "Change request feedback…",
+          "aria-label": `Feedback for ${handle}`,
+        });
+        if (triageFeedbackDrafts.has(fbId)) fbInput.value = triageFeedbackDrafts.get(fbId);
+        fbInput.addEventListener("input", () => triageFeedbackDrafts.set(fbId, fbInput.value));
+        actionButtons.push(
+          make("button", {
+            type: "button",
+            className: "btn btn-ok",
+            text: "🚀 Ship",
+            onClick: async () => {
+              const res = await apiRequest(`/ui/board/cards/${encodeURIComponent(cardId)}/ship`, {
+                method: "POST",
+                body: {},
+              });
+              if (res) {
+                showToast("Queued ship for " + handle);
+                loadOverview(false);
+              }
+            },
+          }),
+          make("button", {
+            type: "button",
+            className: "btn btn-warn",
+            text: "↩ Request Changes",
+            onClick: async () => {
+              const feedback = (fbInput.value || "").trim();
+              if (!feedback) {
+                showToast("Enter feedback before requesting changes", true);
+                fbInput.focus();
+                return;
+              }
+              const res = await apiRequest(`/ui/board/cards/${encodeURIComponent(cardId)}/request-changes`, {
+                method: "POST",
+                body: { feedback },
+              });
+              if (res) {
+                triageFeedbackDrafts.delete(fbId);
+                fbInput.value = "";
+                showToast("Requested changes on " + handle);
+                loadOverview(false);
+              }
+            },
+          }),
+          make("button", {
+            type: "button",
+            className: "btn",
+            text: "⏸ Park",
+            onClick: async () => {
+              const res = await apiRequest(`/ui/board/cards/${encodeURIComponent(cardId)}/park`, {
+                method: "POST",
+                body: { reason: "paused-in-review" },
+              });
+              if (res) {
+                showToast("Parked " + handle);
+                loadOverview(false);
+              }
+            },
+          }),
+        );
+        feedbackRow = make("div", { className: "req-actions" }, fbInput);
+      }
+
+      const itemNode = make(
+        "article",
+        { className: "req-card", "data-triage-card-id": cardId },
+        make(
+          "div",
+          { className: "req-top" },
+          make(
+            "div",
+            { className: "req-badges" },
+            make("span", { className: "badge mono", text: handle }),
+            make("span", { className: laneBadgeClass(card.lane), text: String(card.lane || "LOCAL") }),
+            gatePill,
+          ),
+          make("span", { className: "muted mono", text: metaParts.join(" · ") }),
+        ),
+        make("h3", { className: "req-title", text: card.title || handle }),
+        make("p", {
+          className: "req-body",
+          text: String(card.description || "").slice(0, 280),
+        }),
+        feedbackRow,
+        make("div", { className: "req-actions" }, ...actionButtons),
+      );
+      container.appendChild(itemNode);
+    }
+  }
+
   function render(state) {
     lastState = state;
     renderBoard({
@@ -1048,6 +1227,7 @@ export function initBoard({
       onReorderBacklog: reorderBacklog,
       onQuickResume: quickResume,
     });
+    renderTriage(state);
   }
 
   // Wire toolbar controls & + New Card modal

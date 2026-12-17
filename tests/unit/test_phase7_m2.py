@@ -406,9 +406,10 @@ def test_login_logout_revocation_and_password_rotation() -> None:
     assert r_ui.status_code == 200
     for tab_label in (
         "News",
-        "Approvals &amp; Questions",
-        "Sessions",
+        "Work Items",
+        "Triage",
         "Chat",
+        "Sessions",
         "Processes",
         "Inference",
     ):

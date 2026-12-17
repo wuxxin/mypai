@@ -49,8 +49,8 @@
     <button type="button" role="tab" id="tab-board" aria-selected="false" tabindex="-1" data-panel="panel-board">
       Work Items <span id="badge-board" class="tab-badge">0</span>
     </button>
-    <button type="button" role="tab" id="tab-approvals" aria-selected="false" tabindex="-1" data-panel="panel-approvals">
-      Approvals &amp; Questions <span id="badge-approvals" class="tab-badge">0</span>
+    <button type="button" role="tab" id="tab-triage" aria-selected="false" tabindex="-1" data-panel="panel-triage">
+      Triage <span id="badge-triage" class="tab-badge">0</span>
     </button>
     <button type="button" role="tab" id="tab-chat" aria-selected="false" tabindex="-1" data-panel="panel-chat">
       Chat <span id="badge-chat" class="tab-badge"></span>
@@ -189,11 +189,21 @@
     </div>
   </section>
 
-  <section id="panel-approvals" role="tabpanel" aria-labelledby="tab-approvals" hidden="until-found">
+  <section id="panel-triage" role="tabpanel" aria-labelledby="tab-triage" hidden="until-found">
     <div class="panel-inner">
       <div class="card">
         <div class="card-header">
-          <h2>Pending &amp; Parked Approvals / Questions</h2>
+          <div class="brand">
+            <h2>Work Items Awaiting Decision</h2>
+            <span id="triage-board-count" class="tab-badge">0</span>
+          </div>
+          <span class="muted">Needs Plan OK &amp; Open Reviews (also tracked in Work Items)</span>
+        </div>
+        <div id="triage-board-container" class="req-grid"></div>
+      </div>
+      <div class="card">
+        <div class="card-header">
+          <h2>Pending &amp; Parked Approvals &amp; Questions</h2>
           <div class="filter-bar">
             <button type="button" id="park-all-btn" class="btn btn-warn">⏸ Park All</button>
             <button type="button" id="unpark-all-btn" class="btn btn-accent">▶ Resume Parked</button>

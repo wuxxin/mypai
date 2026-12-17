@@ -93,7 +93,7 @@ curl http://127.0.0.1:21080/v1/models
 
 ### Signal 0-LLM Commands & Control Plane UI
 
-- **Control Plane UI:** `http://127.0.0.1:22085/ui` (`🏠 MyPAI Control Plane (:22085)`) — authenticated 7-tab interactive dashboard (`News` with `Unread|All` informs & collapsed audit drawer, `Work Items` Kanban with `LOCAL`/`CLOUD` WIP caps & sandboxed `Diff2HtmlUI` Evidence Packs, `Approvals & Questions` with A2UI `UiSurface`, `Chat [N]` multi-surface SSE transcript, `Sessions` with `All|RPC|One-Offs` & `Flat|Call Tree`, `Processes`, `Inference`), `/dagu/` reverse proxy, Light/Dark/System theme toggle, presence/DND control, and zero-polling SSE push.
+- **Control Plane UI:** `http://127.0.0.1:22085/ui` (`🏠 MyPAI Control Plane (:22085)`) — authenticated 7-tab interactive dashboard (`News` with `Unread|All` informs & collapsed audit drawer, `Work Items` Kanban with `LOCAL`/`CLOUD` WIP caps & sandboxed `Diff2HtmlUI` Evidence Packs, `Triage` unifying pending Approvals, Questions, and Work Items awaiting Plan OK / Review, `Chat [N]` multi-surface SSE transcript, `Sessions` with `All|RPC|One-Offs` & `Flat|Call Tree`, `Processes`, `Inference`), `/dagu/` reverse proxy, Light/Dark/System theme toggle, presence/DND control, and zero-polling SSE push.
 - **Signal slash commands:** `/board [promote|ok|ship|changes|park|resume]`, `/approve <handle|AP-ID> [note]`, `/deny <handle|AP-ID> [note]`, `/status`, `/workflow [list|<name> [params]]` (`/run`), `/abort` (`/stop`), `/close`, `/new`, `/queue <msg>`, `/dnd [on|off|30m|2h|status]`, `/park`, `/unpark`, `/approvals`, `/system restart <unit>`, `/system upgrade [target]`.
 
 ---

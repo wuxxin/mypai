@@ -80,7 +80,7 @@ principal-chat --once "Summarize unread informs from this morning"
 | Method & Path | Auth | Behavior / Status Codes |
 | :--- | :---: | :--- |
 | `GET /health` | None | Minimal probe returning `{ok, db, channel, sse_connected, chat_state}` (`200` if DB reachable, else `503`) |
-| `GET /ui` | UI Cookie | Serves 7-tab interactive Control Plane HTML (`News`, `Work Items`, `Approvals & Questions`, `Chat [N]`, `Sessions`, `Processes`, `Inference`) with embedded `csrf_token` (`303` → `/ui/login`, `401` API, `404` disabled, `503` unset) |
+| `GET /ui` | UI Cookie | Serves 7-tab interactive Control Plane HTML (`News`, `Work Items`, `Triage`, `Chat [N]`, `Sessions`, `Processes`, `Inference`) with embedded `csrf_token` (`303` → `/ui/login`, `401` API, `404` disabled, `503` unset) |
 | `GET /ui/login` | None | Serves KeePassXC-autofill login form for `mypai@gateway-ui.localhost` (`303` if already signed in, `404` / `503`) |
 | `POST /ui/login` | UI Password | Verifies username/password, inserts `principal_ui_sessions` row (`auth_method="password"`), sets `mypai_ui_session` cookie, logs `ui_action` (`200` JSON / `303` HTML, `401` invalid) |
 | `GET /ui/auth` | Launch Ticket | Consumes 30 s single-use `?ticket=...`, inserts `principal_ui_sessions` row (`auth_method="ticket"`), sets `mypai_ui_session` cookie, `303` redirect to `next` (`401` / `303` `?error=ticket_expired`) |

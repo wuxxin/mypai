@@ -376,9 +376,16 @@ function renderAll() {
   }
 
   const openReqs = state.open_requests || [];
-  const bApp = document.getElementById("badge-approvals");
-  bApp.textContent = String(openReqs.length);
-  bApp.className = "tab-badge" + (openReqs.length > 0 ? " alert" : "");
+  const boardAttention = state.board && typeof state.board.attention_count === "number"
+    ? state.board.attention_count
+    : ((state.counts && state.counts.board_attention) || 0);
+  const triageTotal = openReqs.length + boardAttention;
+  const bTriage = document.getElementById("badge-triage");
+  if (bTriage) {
+    bTriage.textContent = String(triageTotal);
+    bTriage.className = "tab-badge" + (triageTotal > 0 ? " alert" : "");
+    bTriage.title = `${openReqs.length} approval/question(s), ${boardAttention} work item(s) awaiting decision`;
+  }
 
   const agentCount = (state.agents || []).length;
   const runningOneoffs = (state.oneoffs || []).filter((o) => o && o.status === "running").length;
@@ -400,9 +407,6 @@ function renderAll() {
     bNews.className = "tab-badge" + (unreadInforms > 0 ? " alert" : "");
   }
 
-  const boardAttention = state.board && typeof state.board.attention_count === "number"
-    ? state.board.attention_count
-    : ((state.counts && state.counts.board_attention) || 0);
   const bBoard = document.getElementById("badge-board");
   if (bBoard) {
     bBoard.textContent = String(boardAttention);
@@ -572,13 +576,13 @@ boardCtrl = initBoard({
   loadOverview,
 });
 
-// Deep-link hash support (#news, #board, #approvals, #sessions, #chat, #processes, #inference)
+// Deep-link hash support (#news, #board, #triage, #chat, #sessions, #processes, #inference)
 const hashMap = {
   "#news": "tab-news",
   "#board": "tab-board",
-  "#approvals": "tab-approvals",
-  "#sessions": "tab-sessions",
+  "#triage": "tab-triage",
   "#chat": "tab-chat",
+  "#sessions": "tab-sessions",
   "#processes": "tab-processes",
   "#inference": "tab-inference",
 };

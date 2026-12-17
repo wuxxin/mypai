@@ -340,27 +340,30 @@ def test_phase9_ui_shell_header_tabs_and_clean_break() -> None:
     assert 'id="theme-select"' in html
     assert 'id="logout-btn"' in html
 
-    # 2. Canonical tab order: News (default) -> Work Items -> Approvals & Questions -> Chat -> Sessions -> Processes -> Inference
+    # 2. Canonical tab order: News (default) -> Work Items -> Triage -> Chat -> Sessions -> Processes -> Inference
     tab_ids = re.findall(r'role="tab"\s+id="(tab-[^"]+)"', html)
     assert tab_ids == [
         "tab-news",
         "tab-board",
-        "tab-approvals",
+        "tab-triage",
         "tab-chat",
         "tab-sessions",
         "tab-processes",
         "tab-inference",
     ]
     assert "Work Items" in html
+    assert "Triage" in html
+    assert 'id="triage-board-container"' in html
     assert "Gateway :22085" not in client.get("/ui/assets/js/app.js").text
     assert 'id="tab-news" aria-selected="true" data-panel="panel-news"' in html
     assert 'id="badge-news"' in html
+    assert 'id="badge-triage"' in html
     assert 'id="badge-chat"' in html
     assert (
         '<section id="panel-news" role="tabpanel" aria-labelledby="tab-news" tabindex="0">' in html
     )
     assert (
-        '<section id="panel-approvals" role="tabpanel" aria-labelledby="tab-approvals" hidden="until-found">'
+        '<section id="panel-triage" role="tabpanel" aria-labelledby="tab-triage" hidden="until-found">'
         in html
     )
 
