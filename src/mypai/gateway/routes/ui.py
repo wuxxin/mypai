@@ -9,6 +9,7 @@ from collections.abc import AsyncIterator
 from datetime import datetime, timezone
 from typing import Any
 
+from pydantic import ValidationError
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
@@ -17,6 +18,13 @@ from mypai.gateway.attachments import is_inline_safe_mime
 from mypai.gateway.context import GatewayContext
 from mypai.gateway.overview import render_control_plane_html
 from mypai.gateway.ui_assets import asset_content_type, asset_hash, resolve_asset_path
+from mypai.gateway.ui_surface import (
+    ChoiceGroupComponent,
+    collect_surface_actions,
+    collect_surface_controls,
+    parse_ui_surface,
+    validate_surface_submission,
+)
 
 log = logging.getLogger(__name__)
 
@@ -337,6 +345,304 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
             )
             ctx.event_bus.publish("presence", snap)
             return JSONResponse({"ok": True, "action": action, "presence": snap})
+
+        if action == "toggle_status_pad":
+            if "enabled" in body:
+                desired = bool(body["enabled"])
+            else:
+                current = ctx.config.presence.status_pad_enabled
+                if ctx.db is not None and hasattr(ctx.db, "get_state"):
+                    try:
+                        saved = await ctx.db.get_state("status_pad_enabled", current)
+                        if isinstance(saved, bool):
+                            current = saved
+                    except Exception:
+                        pass
+                desired = not bool(current)
+            status_pad = getattr(ctx, "status_pad", None)
+            if status_pad is not None and hasattr(status_pad, "set_enabled"):
+                effective = bool(await status_pad.set_enabled(desired))
+            else:
+                effective = desired
+                if ctx.db is not None and hasattr(ctx.db, "set_state"):
+                    await ctx.db.set_state("status_pad_enabled", effective)
+            await ctx.log_ui_mutation(
+                action,
+                f"status_pad_enabled set to {effective}",
+                {"status_pad_enabled": effective},
+            )
+            ctx.event_bus.publish("presence", {"status_pad_enabled": effective})
+            return JSONResponse({"ok": True, "action": action, "status_pad_enabled": effective})
+
+        if action == "submit_surface":
+            target_kind = str(body.get("target_kind") or "").strip().lower()
+            target_id = str(body.get("target_id") or "").strip()
+            action_id = str(body.get("action_id") or "").strip()
+            raw_values = body.get("values")
+            if raw_values is None:
+                raw_values = {}
+            if target_kind not in ("ask", "approval", "inform"):
+                return JSONResponse(
+                    {"error": "target_kind must be 'ask', 'approval', or 'inform'"},
+                    status_code=422,
+                )
+            if not target_id:
+                return JSONResponse({"error": "target_id is required"}, status_code=422)
+            if not action_id:
+                return JSONResponse({"error": "action_id is required"}, status_code=422)
+            if not isinstance(raw_values, dict):
+                return JSONResponse({"error": "values must be a JSON object"}, status_code=422)
+
+            if target_kind == "ask":
+                if ctx.asks is None:
+                    return JSONResponse({"error": "Ask service not configured"}, status_code=503)
+                target_rec = await ctx.asks.get_ask(target_id)
+                if target_rec is None:
+                    return JSONResponse({"error": "Ask not found"}, status_code=404)
+                if target_rec.get("status") not in ("pending", "parked"):
+                    return JSONResponse(
+                        {"error": "Ask already finalized", "ask": target_rec},
+                        status_code=409,
+                    )
+            elif target_kind == "approval":
+                target_rec = await ctx.approvals.get_approval(target_id)
+                if target_rec is None:
+                    return JSONResponse({"error": "Approval not found"}, status_code=404)
+                if target_rec.get("status") not in ("pending", "parked"):
+                    return JSONResponse(
+                        {"error": "Approval already finalized", "approval": target_rec},
+                        status_code=409,
+                    )
+            else:
+                if ctx.informs is None:
+                    return JSONResponse({"error": "Inform service not configured"}, status_code=503)
+                target_rec = await ctx.informs.get_inform(target_id)
+                if target_rec is None:
+                    return JSONResponse({"error": "Inform not found"}, status_code=404)
+
+            raw_surface = target_rec.get("ui_surface")
+            if not isinstance(raw_surface, dict):
+                return JSONResponse(
+                    {"error": f"{target_kind} {target_id} does not have a ui_surface"},
+                    status_code=422,
+                )
+            try:
+                surface = parse_ui_surface(raw_surface)
+                validated = validate_surface_submission(
+                    surface,
+                    action_id=action_id,
+                    values=raw_values,
+                )
+            except (ValidationError, ValueError) as exc:
+                return JSONResponse({"error": str(exc)}, status_code=422)
+
+            if target_kind == "ask":
+                assert ctx.asks is not None
+                if action_id.lower() == "cancel":
+                    closed = await ctx.asks.close_ask(
+                        target_id, status="cancelled", resolved_by="ui"
+                    )
+                    if closed is None:
+                        existing = await ctx.asks.get_ask(target_id)
+                        return JSONResponse(
+                            {"error": "Ask already finalized", "ask": existing},
+                            status_code=409,
+                        )
+                    if ctx.routing is not None:
+                        try:
+                            await ctx.routing.desktop_bridge.close_request(target_id)
+                        except Exception:
+                            pass
+                    await ctx.log_ui_mutation(
+                        action,
+                        f"cancelled ask {target_id} via surface ({action_id})",
+                        {
+                            "target_kind": "ask",
+                            "target_id": target_id,
+                            "action_id": action_id,
+                            "values": validated,
+                        },
+                    )
+                    ctx.event_bus.publish("asks", {"request_id": target_id, "status": "cancelled"})
+                    return JSONResponse(
+                        {
+                            "ok": True,
+                            "action": action,
+                            "target_kind": "ask",
+                            "target_id": target_id,
+                            "action_id": action_id,
+                            "values": validated,
+                            "ask": closed,
+                        }
+                    )
+
+                controls = collect_surface_controls(surface)
+                selected_opts: list[str] = []
+                for cid, ctrl in controls.items():
+                    if isinstance(ctrl, ChoiceGroupComponent) and cid in validated:
+                        val = validated[cid]
+                        if isinstance(val, list):
+                            selected_opts.extend(str(x) for x in val if str(x).strip())
+                        elif isinstance(val, str) and val.strip():
+                            selected_opts.append(val)
+
+                declared_acts = collect_surface_actions(surface)
+                act_obj = declared_acts.get(action_id)
+                if len(validated) == 1:
+                    only_val = next(iter(validated.values()))
+                    if isinstance(only_val, list):
+                        ans_summary = ", ".join(str(x) for x in only_val)
+                    elif only_val is None:
+                        ans_summary = act_obj.label if act_obj is not None else action_id
+                    else:
+                        ans_summary = str(only_val)
+                elif validated:
+                    ans_summary = json.dumps(validated, ensure_ascii=False)
+                else:
+                    ans_summary = act_obj.label if act_obj is not None else action_id
+
+                answered = await ctx.asks.answer_ask(
+                    target_id,
+                    selected_options=selected_opts or None,
+                    answer=ans_summary,
+                    form_answers=validated or None,
+                    resolved_by="ui",
+                )
+                if answered is None:
+                    existing = await ctx.asks.get_ask(target_id)
+                    return JSONResponse(
+                        {"error": "Ask already finalized", "ask": existing},
+                        status_code=409,
+                    )
+                if ctx.routing is not None:
+                    try:
+                        await ctx.routing.desktop_bridge.close_request(target_id)
+                    except Exception:
+                        pass
+                await ctx.log_ui_mutation(
+                    action,
+                    f"answered ask {target_id} via surface ({action_id})",
+                    {
+                        "target_kind": "ask",
+                        "target_id": target_id,
+                        "action_id": action_id,
+                        "values": validated,
+                    },
+                )
+                ctx.event_bus.publish("asks", {"request_id": target_id, "status": "answered"})
+                return JSONResponse(
+                    {
+                        "ok": True,
+                        "action": action,
+                        "target_kind": "ask",
+                        "target_id": target_id,
+                        "action_id": action_id,
+                        "values": validated,
+                        "ask": answered,
+                    }
+                )
+
+            if target_kind == "approval":
+                act_lower = action_id.lower()
+                if act_lower in ("approve", "approved", "confirm", "allow", "accept", "yes"):
+                    decision = "approved"
+                elif act_lower in ("deny", "denied", "reject", "no"):
+                    decision = "denied"
+                elif act_lower in ("cancel", "cancelled", "dismiss"):
+                    decision = "cancelled"
+                else:
+                    return JSONResponse(
+                        {"error": f"Unsupported approval surface action_id: {action_id!r}"},
+                        status_code=422,
+                    )
+                eff_note: str | None = note
+                if isinstance(validated.get("note"), str) and validated["note"].strip():
+                    eff_note = validated["note"].strip()
+                elif eff_note is None and validated:
+                    eff_note = json.dumps(validated, ensure_ascii=False)
+
+                resolved = await ctx.approvals.resolve_approval(
+                    target_id,
+                    decision=decision,
+                    resolved_by="ui",
+                    note=eff_note,
+                )
+                if resolved is None:
+                    existing = await ctx.approvals.get_approval(target_id)
+                    return JSONResponse(
+                        {"error": "Approval already finalized", "approval": existing},
+                        status_code=409,
+                    )
+                if ctx.routing is not None:
+                    try:
+                        await ctx.routing.desktop_bridge.close_request(target_id)
+                    except Exception:
+                        pass
+                await ctx.log_ui_mutation(
+                    action,
+                    f"{decision} approval {target_id} via surface ({action_id})",
+                    {
+                        "target_kind": "approval",
+                        "target_id": target_id,
+                        "action_id": action_id,
+                        "decision": decision,
+                        "values": validated,
+                    },
+                )
+                ctx.event_bus.publish("approvals", {"request_id": target_id, "status": decision})
+                return JSONResponse(
+                    {
+                        "ok": True,
+                        "action": action,
+                        "target_kind": "approval",
+                        "target_id": target_id,
+                        "action_id": action_id,
+                        "values": validated,
+                        "approval": resolved,
+                    }
+                )
+
+            # target_kind == "inform"
+            assert ctx.informs is not None
+            raw_reactions = target_rec.get("reaction_actions") or {}
+            reactions_map = raw_reactions if isinstance(raw_reactions, dict) else {}
+            chosen_emoji: str | None = None
+            if action_id in reactions_map:
+                chosen_emoji = action_id
+            elif target_rec.get("interaction_mode") == "confirm":
+                if action_id.lower() in ("confirm", "approve", "yes", "ok"):
+                    chosen_emoji = "👍"
+                elif action_id.lower() in ("dismiss", "deny", "no", "cancel"):
+                    chosen_emoji = "👎"
+
+            if chosen_emoji is not None:
+                react_res = await ctx.informs.react(target_id, emoji=chosen_emoji, channel="ui")
+                extra = react_res if isinstance(react_res, dict) else {}
+            else:
+                updated_inf = await ctx.informs.mark_read(target_id, read_channel="ui", actor="ui")
+                extra = {"inform": updated_inf}
+
+            await ctx.log_ui_mutation(
+                action,
+                f"submitted surface for inform {target_id} ({action_id})",
+                {
+                    "target_kind": "inform",
+                    "target_id": target_id,
+                    "action_id": action_id,
+                    "values": validated,
+                },
+            )
+            return JSONResponse(
+                {
+                    "ok": True,
+                    "action": action,
+                    "target_kind": "inform",
+                    "target_id": target_id,
+                    "action_id": action_id,
+                    "values": validated,
+                    **extra,
+                }
+            )
 
         return JSONResponse({"error": f"Unsupported UI action: {action!r}"}, status_code=422)
 

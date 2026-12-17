@@ -232,6 +232,19 @@ class DesktopBridgeService:
         token = self._callback_token or self._gateway_token
         return {"Authorization": f"Bearer {token}"} if token else {}
 
+    async def _gateway_get(self, path: str) -> dict[str, Any] | None:
+        if self._http_client is None:
+            return None
+        try:
+            resp = await self._http_client.get(path, headers=self._auth_headers())
+            if resp.status_code >= 400:
+                log.warning("Gateway GET %s returned %s", path, resp.status_code)
+                return None
+            return resp.json() if resp.content else None
+        except Exception as exc:
+            log.warning("Gateway GET %s failed: %s", path, exc)
+            return None
+
     async def _gateway_post(self, path: str, payload: dict[str, Any]) -> dict[str, Any] | None:
         if self._http_client is None:
             return None
@@ -454,6 +467,18 @@ class DesktopBridgeService:
                 f"expected one of {', '.join(sorted(VALID_NOTIFICATION_KINDS))}"
             )
 
+        eff_request_id = request_id
+        eff_urgency = urgency
+        eff_resident = resident
+        eff_timeout = expire_timeout
+        if norm_kind == "status_pad":
+            if not eff_request_id:
+                eff_request_id = "status_pad"
+            eff_urgency = "low"
+            eff_resident = True
+            if eff_timeout is None:
+                eff_timeout = 0
+
         att_id_list = [str(a).strip() for a in (attachment_ids or []) if str(a).strip()]
         norm_preview = (
             str(preview_attachment_id).strip()
@@ -468,7 +493,7 @@ class DesktopBridgeService:
         effective_actions = list(actions or [])
         if (
             norm_kind == "inform"
-            and (request_id or local_attachments)
+            and (eff_request_id or local_attachments)
             and not any(aid == "default" for aid, _ in effective_actions)
         ):
             effective_actions.append(("default", "Open"))
@@ -476,7 +501,7 @@ class DesktopBridgeService:
         notify_kwargs: dict[str, Any] = {
             "title": title,
             "body": body,
-            "urgency": urgency,
+            "urgency": eff_urgency,
             "app_icon": app_icon,
             "actions": effective_actions,
         }
@@ -484,10 +509,10 @@ class DesktopBridgeService:
             notify_kwargs["replaces_id"] = int(replaces_id)
         if preview_path is not None:
             notify_kwargs["image_path"] = str(preview_path)
-        if resident:
+        if eff_resident:
             notify_kwargs["resident"] = True
-        if expire_timeout is not None:
-            notify_kwargs["expire_timeout"] = int(expire_timeout)
+        if eff_timeout is not None:
+            notify_kwargs["expire_timeout"] = int(eff_timeout)
 
         try:
             nid = await self._dbus.notify(**notify_kwargs)
@@ -499,9 +524,14 @@ class DesktopBridgeService:
             raise
 
         previous = self._notifications.get(nid)
+        stale_by_req: TrackedNotification | None = None
+        if eff_request_id:
+            old_nid = self._req_to_nid.get(eff_request_id)
+            if old_nid is not None and old_nid != nid:
+                stale_by_req = self._notifications.pop(old_nid, None)
         tracked = TrackedNotification(
             notification_id=nid,
-            request_id=request_id,
+            request_id=eff_request_id,
             kind=norm_kind,
             title=title,
             body=body,
@@ -516,8 +546,12 @@ class DesktopBridgeService:
             self._prune_tracked_attachments(
                 previous, keep_paths=set(tracked.local_attachments.values())
             )
-        if request_id:
-            self._req_to_nid[request_id] = nid
+        if stale_by_req is not None:
+            self._prune_tracked_attachments(
+                stale_by_req, keep_paths=set(tracked.local_attachments.values())
+            )
+        if eff_request_id:
+            self._req_to_nid[eff_request_id] = nid
         return nid
 
     async def close_notification(self, notification_id: int) -> bool:
@@ -577,8 +611,21 @@ class DesktopBridgeService:
 
     async def handle_action_invoked(self, notification_id: int, action_key: str) -> None:
         tracked = self._notifications.get(notification_id)
-        if tracked is not None:
+        if tracked is not None and tracked.kind != "status_pad":
             tracked.acted = True
+
+        if action_key.startswith("status_pad:"):
+            sub = action_key.split(":", 1)[1].strip()
+            if sub == "open_ui":
+                await self.open_control_plane_ui("/ui")
+            elif sub == "unpark":
+                await self._gateway_post("/v1/unpark", {"trigger": "desktop:status_pad"})
+                await self.open_control_plane_ui("/ui")
+            elif sub == "toggle_dnd":
+                pres = await self._gateway_get("/v1/presence")
+                currently_dnd = bool(pres.get("manual_dnd")) if isinstance(pres, dict) else False
+                await self._gateway_post("/v1/presence/dnd", {"enabled": not currently_dnd})
+            return
 
         if action_key.startswith("approve:"):
             req_id = action_key.split(":", 1)[1]
@@ -673,6 +720,9 @@ class DesktopBridgeService:
 
         if action_key == "default":
             if tracked is None:
+                return
+            if tracked.kind == "status_pad":
+                await self.open_control_plane_ui("/ui")
                 return
             if tracked.local_attachments:
                 target_id = (
@@ -780,12 +830,23 @@ class DesktopBridgeService:
         if tracked.request_id and self._req_to_nid.get(tracked.request_id) == notification_id:
             self._req_to_nid.pop(tracked.request_id, None)
         self._prune_tracked_attachments(tracked)
+        if tracked.kind == "status_pad":
+            await self._gateway_post(
+                "/v1/desktop/dismissed",
+                {
+                    "request_id": tracked.request_id or "status_pad",
+                    "kind": "status_pad",
+                    "notification_id": notification_id,
+                    "reason": reason,
+                },
+            )
+            return
         # reason == 2 -> explicitly dismissed by user without clicking an action
         if (
             reason == 2
             and not tracked.acted
             and tracked.request_id
-            and tracked.kind in ("approval", "ask", "status_pad")
+            and tracked.kind in ("approval", "ask")
         ):
             await self._gateway_post(
                 "/v1/desktop/dismissed",

@@ -643,3 +643,117 @@ def build_ui_cancel_response(req_id: str, *, timed_out: bool = False) -> dict[st
     if timed_out:
         frame["timedOut"] = True
     return frame
+
+
+def to_ui_surface(
+    parsed: ParsedOmpForm,
+    *,
+    surface_id: str,
+    title: str | None = None,
+) -> dict[str, Any]:
+    """Convert a ``ParsedOmpForm`` (HTML ``<form>`` / ``<booldeck>``) to a canonical A2UI v0.8 dict."""
+    from mypai.gateway.ui_surface import (
+        ChoiceGroupComponent,
+        ChoiceOption,
+        TextComponent,
+        TextInputComponent,
+        ToggleComponent,
+        UiAction,
+        UiComponent,
+        UiSurface,
+    )
+
+    components: list[UiComponent] = []
+    field_questions = {fld.question.strip() for fld in parsed.fields if fld.question.strip()}
+    clean_title = title.strip() if isinstance(title, str) and title.strip() else None
+
+    for line in parsed.context_lines:
+        clean_line = line.strip()
+        if not clean_line or clean_line == clean_title or clean_line in field_questions:
+            continue
+        components.append(TextComponent(text=clean_line, tone="muted"))
+
+    seen_ids: set[str] = set()
+    for fld in parsed.fields:
+        ctrl_id = fld.name.strip()
+        if not ctrl_id or ctrl_id in seen_ids:
+            continue
+        seen_ids.add(ctrl_id)
+        label = fld.question.strip() or ctrl_id
+
+        if fld.kind == "bool":
+            default_bool = any(o.checked and o.value.lower() == "true" for o in fld.options)
+            has_custom_labels = (fld.yes_label, fld.no_label) != ("Yes", "No")
+            components.append(
+                ToggleComponent(
+                    id=ctrl_id,
+                    label=label,
+                    description=f"{fld.yes_label} / {fld.no_label}" if has_custom_labels else None,
+                    default=default_bool,
+                )
+            )
+            continue
+
+        if fld.kind == "choice":
+            enabled = fld.enabled_options()
+            deduped_opts: list[ChoiceOption] = []
+            seen_vals: set[str] = set()
+            for opt in enabled:
+                val = opt.value.strip() or opt.label.strip()
+                lbl = opt.label.strip() or val
+                if not val or val in seen_vals:
+                    continue
+                seen_vals.add(val)
+                deduped_opts.append(ChoiceOption(value=val, label=lbl))
+
+            if deduped_opts:
+                if fld.allow_multiple:
+                    checked_vals = [
+                        (o.value.strip() or o.label.strip())
+                        for o in enabled
+                        if o.checked and (o.value.strip() or o.label.strip()) in seen_vals
+                    ]
+                    default_choice: str | list[str] | None = checked_vals or None
+                else:
+                    checked_single = next(
+                        (
+                            (o.value.strip() or o.label.strip())
+                            for o in enabled
+                            if o.checked and (o.value.strip() or o.label.strip()) in seen_vals
+                        ),
+                        None,
+                    )
+                    default_choice = checked_single
+                components.append(
+                    ChoiceGroupComponent(
+                        id=ctrl_id,
+                        label=label,
+                        options=deduped_opts,
+                        multiple=fld.allow_multiple,
+                        required=fld.required,
+                        default=default_choice,
+                    )
+                )
+                continue
+
+        components.append(
+            TextInputComponent(
+                id=ctrl_id,
+                label=label,
+                multiline=(fld.input_type == "textarea"),
+                required=fld.required,
+                default=fld.default_value,
+            )
+        )
+
+    surface = UiSurface(
+        version="a2ui/0.8",
+        surface_id=surface_id.strip() or "form",
+        title=clean_title,
+        components=components,
+        actions=[
+            UiAction(id="submit", label="Submit", style="primary"),
+            UiAction(id="cancel", label="Cancel", style="default"),
+        ],
+    )
+    return surface.model_dump(mode="json")

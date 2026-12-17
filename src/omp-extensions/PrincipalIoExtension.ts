@@ -81,8 +81,514 @@ function formatAskAnswer(res: PrincipalAskResponse): string | null {
   return null;
 }
 
+export interface UiAction {
+  id: string;
+  label: string;
+  style?: "default" | "primary" | "ok" | "warn" | "danger";
+}
+
+export interface UiChoiceOption {
+  value: string;
+  label: string;
+}
+
+export type UiComponent =
+  | {
+      type: "text";
+      text: string;
+      tone?: "default" | "muted" | "accent" | "ok" | "warn" | "bad";
+      monospace?: boolean;
+    }
+  | {
+      type: "choice_group";
+      id: string;
+      label: string;
+      options: UiChoiceOption[];
+      multiple?: boolean;
+      required?: boolean;
+      default?: string | string[] | null;
+    }
+  | {
+      type: "text_input";
+      id: string;
+      label: string;
+      placeholder?: string;
+      multiline?: boolean;
+      required?: boolean;
+      default?: string;
+    }
+  | {
+      type: "toggle";
+      id: string;
+      label: string;
+      description?: string;
+      default?: boolean;
+    };
+
+export interface UiSurface extends Record<string, unknown> {
+  version: "a2ui/0.8";
+  surface_id: string;
+  title?: string;
+  components: UiComponent[];
+  actions: UiAction[];
+}
+
+export interface BoolDeckCardSpec {
+  id: string;
+  label: string;
+  yesLabel?: string;
+  noLabel?: string;
+  defaultValue?: boolean;
+}
+
+function defaultFormActions(): UiAction[] {
+  return [
+    { id: "submit", label: "Submit", style: "primary" },
+    { id: "cancel", label: "Cancel", style: "default" },
+  ];
+}
+
+function readHtmlAttr(tagAttrs: string, name: string): string | undefined {
+  const re = new RegExp(`(?:^|\\s)${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'>]+))`, "i");
+  const m = tagAttrs.match(re);
+  if (!m) return undefined;
+  return (m[1] ?? m[2] ?? m[3] ?? "").trim();
+}
+
+function hasHtmlBoolAttr(tagAttrs: string, name: string): boolean {
+  return new RegExp(`(?:^|\\s)${name}(?:\\s*=|\\s|$)`, "i").test(tagAttrs);
+}
+
 function stripHtmlTags(raw: string): string {
   return raw.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+}
+
+function parseBoolDeckCardsFromHtml(html: string): BoolDeckCardSpec[] {
+  const cards: BoolDeckCardSpec[] = [];
+  const deckRe = /<booldeck\b([^>]*)>([\s\S]*?)<\/booldeck>/gi;
+  for (const deckMatch of html.matchAll(deckRe)) {
+    const deckAttrs = deckMatch[1] ?? "";
+    const deckBody = deckMatch[2] ?? "";
+    const deckYes = readHtmlAttr(deckAttrs, "yes") || "Yes";
+    const deckNo = readHtmlAttr(deckAttrs, "no") || "No";
+
+    const cardRe = /<card\b([^>]*)>([\s\S]*?)<\/card>/gi;
+    for (const cardMatch of deckBody.matchAll(cardRe)) {
+      const cardAttrs = cardMatch[1] ?? "";
+      const cardName = readHtmlAttr(cardAttrs, "name") || "";
+      if (!cardName) continue;
+      const cardYes = readHtmlAttr(cardAttrs, "yes") || deckYes;
+      const cardNo = readHtmlAttr(cardAttrs, "no") || deckNo;
+      const label = stripHtmlTags(cardMatch[2] ?? "") || cardName;
+      cards.push({
+        id: cardName,
+        label,
+        yesLabel: cardYes,
+        noLabel: cardNo,
+        defaultValue: false,
+      });
+    }
+  }
+  return cards;
+}
+
+export function buildBoolDeckUiSurface(
+  source: string | BoolDeckCardSpec[],
+  opts?: { surfaceId?: string; title?: string },
+): UiSurface | undefined {
+  const cards = typeof source === "string" ? parseBoolDeckCardsFromHtml(source) : source;
+  if (!cards || cards.length === 0) return undefined;
+
+  const seen = new Set<string>();
+  const components: UiComponent[] = [];
+  for (const card of cards) {
+    const id = card.id.trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const yes = (card.yesLabel ?? "Yes").trim() || "Yes";
+    const no = (card.noLabel ?? "No").trim() || "No";
+    const comp: UiComponent = {
+      type: "toggle",
+      id,
+      label: card.label.trim() || id,
+      default: Boolean(card.defaultValue),
+    };
+    if (yes !== "Yes" || no !== "No") {
+      comp.description = `${yes} / ${no}`;
+    }
+    components.push(comp);
+  }
+  if (components.length === 0) return undefined;
+
+  const title = opts?.title?.trim() || undefined;
+  return {
+    version: "a2ui/0.8",
+    surface_id: opts?.surfaceId?.trim() || "booldeck",
+    ...(title ? { title } : {}),
+    components,
+    actions: defaultFormActions(),
+  };
+}
+
+function buildHtmlFormUiSurface(
+  html: string,
+  opts?: { surfaceId?: string; title?: string },
+): UiSurface | undefined {
+  const components: UiComponent[] = [];
+  const seenIds = new Set<string>();
+
+  // 1. Extract <booldeck><card> toggles first
+  const deckCards = parseBoolDeckCardsFromHtml(html);
+  for (const card of deckCards) {
+    const id = card.id.trim();
+    if (!id || seenIds.has(id)) continue;
+    seenIds.add(id);
+    const yes = (card.yesLabel ?? "Yes").trim() || "Yes";
+    const no = (card.noLabel ?? "No").trim() || "No";
+    const toggleComp: UiComponent = {
+      type: "toggle",
+      id,
+      label: card.label.trim() || id,
+      default: Boolean(card.defaultValue),
+    };
+    if (yes !== "Yes" || no !== "No") {
+      toggleComp.description = `${yes} / ${no}`;
+    }
+    components.push(toggleComp);
+  }
+
+  const legendMatch = html.match(/<legend[^>]*>([\s\S]*?)<\/legend>/i);
+  const headingMatch = html.match(/<(?:h[1-6]|p)[^>]*>([\s\S]*?)<\/(?:h[1-6]|p)>/i);
+  const fallbackQuestion = stripHtmlTags(legendMatch?.[1] ?? headingMatch?.[1] ?? "");
+
+  // 2. Collect radio & checkbox groups wrapped in <label>
+  const choiceGroups = new Map<
+    string,
+    {
+      id: string;
+      label: string;
+      multiple: boolean;
+      required: boolean;
+      options: UiChoiceOption[];
+      defaults: string[];
+    }
+  >();
+
+  // Map wrapping <label>text <select|textarea name="..."></label> labels by control name
+  const wrappedControlLabels = new Map<string, string>();
+  const labelRe = /<label\b([^>]*)>([\s\S]*?)<\/label>/gi;
+  for (const m of html.matchAll(labelRe)) {
+    const inner = m[2] ?? "";
+    const wrappedSelOrTa = inner.match(/<(select|textarea)\b([^>]*)>[\s\S]*?<\/\1>/i);
+    if (wrappedSelOrTa) {
+      const ctrlName = readHtmlAttr(wrappedSelOrTa[2] ?? "", "name") || "";
+      const outside = stripHtmlTags(inner.replace(wrappedSelOrTa[0], " "));
+      if (ctrlName && outside && !wrappedControlLabels.has(ctrlName)) {
+        wrappedControlLabels.set(ctrlName, outside);
+      }
+      continue;
+    }
+    const inputMatch = inner.match(/<input\b([^>]*)\/?>/i);
+    if (!inputMatch) continue;
+    const attrs = inputMatch[1] ?? "";
+    const inputType = (readHtmlAttr(attrs, "type") || "text").toLowerCase();
+    const name = readHtmlAttr(attrs, "name") || "";
+    if (!name || inputType === "hidden" || inputType === "submit" || inputType === "button") {
+      continue;
+    }
+    const labelText = stripHtmlTags(inner) || name;
+
+    if (inputType === "radio" || inputType === "checkbox") {
+      const value = readHtmlAttr(attrs, "value") ?? (labelText || "on");
+      const checked = hasHtmlBoolAttr(attrs, "checked");
+      const required = hasHtmlBoolAttr(attrs, "required");
+      let grp = choiceGroups.get(name);
+      if (!grp) {
+        grp = {
+          id: name,
+          label: fallbackQuestion || name.replace(/[_-]+/g, " "),
+          multiple: inputType === "checkbox",
+          required,
+          options: [],
+          defaults: [],
+        };
+        choiceGroups.set(name, grp);
+      } else if (required) {
+        grp.required = true;
+      }
+      if (!grp.options.some((o) => o.value === value)) {
+        grp.options.push({ value, label: labelText || value });
+      }
+      if (checked && !grp.defaults.includes(value)) {
+        grp.defaults.push(value);
+      }
+      continue;
+    }
+
+    if (!seenIds.has(name)) {
+      seenIds.add(name);
+      const placeholder = readHtmlAttr(attrs, "placeholder");
+      const defaultVal = readHtmlAttr(attrs, "value") ?? "";
+      const required = hasHtmlBoolAttr(attrs, "required");
+      components.push({
+        type: "text_input",
+        id: name,
+        label: labelText,
+        ...(placeholder ? { placeholder } : {}),
+        multiline: false,
+        required,
+        default: defaultVal,
+      });
+    }
+  }
+
+  for (const grp of choiceGroups.values()) {
+    if (seenIds.has(grp.id) || grp.options.length === 0) continue;
+    seenIds.add(grp.id);
+    const defaultVal = grp.multiple
+      ? grp.defaults.length > 0
+        ? grp.defaults
+        : null
+      : (grp.defaults[0] ?? null);
+    components.push({
+      type: "choice_group",
+      id: grp.id,
+      label: grp.label,
+      options: grp.options,
+      multiple: grp.multiple,
+      required: grp.required,
+      default: defaultVal,
+    });
+  }
+
+  // 3. Collect <select> elements
+  const selectRe = /<select\b([^>]*)>([\s\S]*?)<\/select>/gi;
+  for (const m of html.matchAll(selectRe)) {
+    const attrs = m[1] ?? "";
+    const inner = m[2] ?? "";
+    const name = readHtmlAttr(attrs, "name") || "";
+    if (!name || seenIds.has(name)) continue;
+    const multiple = hasHtmlBoolAttr(attrs, "multiple");
+    const required = hasHtmlBoolAttr(attrs, "required");
+    const options: UiChoiceOption[] = [];
+    const defaults: string[] = [];
+    const optRe = /<option\b([^>]*)>([\s\S]*?)<\/option>/gi;
+    for (const om of inner.matchAll(optRe)) {
+      const oAttrs = om[1] ?? "";
+      if (hasHtmlBoolAttr(oAttrs, "disabled")) continue;
+      const lbl = stripHtmlTags(om[2] ?? "");
+      const val = readHtmlAttr(oAttrs, "value") ?? lbl;
+      if (!val || options.some((o) => o.value === val)) continue;
+      options.push({ value: val, label: lbl || val });
+      if (hasHtmlBoolAttr(oAttrs, "selected")) defaults.push(val);
+    }
+    if (options.length === 0) continue;
+    seenIds.add(name);
+    const label =
+      wrappedControlLabels.get(name) ||
+      readHtmlAttr(attrs, "aria-label") ||
+      readHtmlAttr(attrs, "title") ||
+      fallbackQuestion ||
+      name.replace(/[_-]+/g, " ");
+    components.push({
+      type: "choice_group",
+      id: name,
+      label,
+      options,
+      multiple,
+      required,
+      default: multiple ? (defaults.length > 0 ? defaults : null) : (defaults[0] ?? null),
+    });
+  }
+
+  // 4. Collect <textarea> elements
+  const textareaRe = /<textarea\b([^>]*)>([\s\S]*?)<\/textarea>/gi;
+  for (const m of html.matchAll(textareaRe)) {
+    const attrs = m[1] ?? "";
+    const name = readHtmlAttr(attrs, "name") || "";
+    if (!name || seenIds.has(name)) continue;
+    seenIds.add(name);
+    const label =
+      wrappedControlLabels.get(name) ||
+      readHtmlAttr(attrs, "aria-label") ||
+      readHtmlAttr(attrs, "title") ||
+      fallbackQuestion ||
+      name.replace(/[_-]+/g, " ");
+    const placeholder = readHtmlAttr(attrs, "placeholder");
+    const required = hasHtmlBoolAttr(attrs, "required");
+    components.push({
+      type: "text_input",
+      id: name,
+      label,
+      ...(placeholder ? { placeholder } : {}),
+      multiline: true,
+      required,
+      default: (m[2] ?? "").replace(/^\r?\n/, ""),
+    });
+  }
+
+  // 5. Collect standalone text inputs not wrapped in <label>
+  const standaloneInputRe = /<input\b([^>]*)\/?>/gi;
+  for (const m of html.matchAll(standaloneInputRe)) {
+    const attrs = m[1] ?? "";
+    const inputType = (readHtmlAttr(attrs, "type") || "text").toLowerCase();
+    if (
+      inputType === "radio" ||
+      inputType === "checkbox" ||
+      inputType === "hidden" ||
+      inputType === "submit" ||
+      inputType === "button" ||
+      inputType === "reset"
+    ) {
+      continue;
+    }
+    const name = readHtmlAttr(attrs, "name") || "";
+    if (!name || seenIds.has(name)) continue;
+    seenIds.add(name);
+    const label =
+      readHtmlAttr(attrs, "aria-label") ||
+      readHtmlAttr(attrs, "title") ||
+      fallbackQuestion ||
+      name.replace(/[_-]+/g, " ");
+    const placeholder = readHtmlAttr(attrs, "placeholder");
+    const defaultVal = readHtmlAttr(attrs, "value") ?? "";
+    const required = hasHtmlBoolAttr(attrs, "required");
+    components.push({
+      type: "text_input",
+      id: name,
+      label,
+      ...(placeholder ? { placeholder } : {}),
+      multiline: false,
+      required,
+      default: defaultVal,
+    });
+  }
+
+  if (components.length === 0) return undefined;
+  const title = opts?.title?.trim() || fallbackQuestion || undefined;
+  return {
+    version: "a2ui/0.8",
+    surface_id: opts?.surfaceId?.trim() || "form",
+    ...(title ? { title } : {}),
+    components,
+    actions: defaultFormActions(),
+  };
+}
+
+export function buildFormUiSurface(
+  input: Record<string, unknown>,
+  opts?: { surfaceId?: string; title?: string },
+): UiSurface | undefined {
+  if (typeof input.html === "string" && input.html.trim()) {
+    return buildHtmlFormUiSurface(input.html, opts);
+  }
+
+  const surfaceId = opts?.surfaceId?.trim() || "ask";
+  const questions = Array.isArray(input.questions) ? input.questions : null;
+  if (questions && questions.length > 0) {
+    const components: UiComponent[] = [];
+    const seenIds = new Set<string>();
+    let firstTitle = opts?.title?.trim() || "";
+
+    for (let idx = 0; idx < questions.length; idx += 1) {
+      const rawItem = questions[idx];
+      if (!rawItem || typeof rawItem !== "object") continue;
+      const item = rawItem as Record<string, unknown>;
+      const qText = typeof item.question === "string" ? item.question.trim() : "";
+      if (!qText) continue;
+      if (!firstTitle) firstTitle = qText;
+      const rawId = typeof item.id === "string" && item.id.trim() ? item.id.trim() : `q_${idx}`;
+      const ctrlId = seenIds.has(rawId) ? `${rawId}_${idx}` : rawId;
+      seenIds.add(ctrlId);
+
+      const rawOpts = Array.isArray(item.options) ? item.options : [];
+      const options: UiChoiceOption[] = [];
+      const seenVals = new Set<string>();
+      for (const opt of rawOpts) {
+        let value = "";
+        let label = "";
+        if (typeof opt === "string") {
+          value = opt.trim();
+          label = value;
+        } else if (opt && typeof opt === "object") {
+          const obj = opt as Record<string, unknown>;
+          label = String(obj.label ?? obj.value ?? "").trim();
+          value = String(obj.value ?? obj.label ?? "").trim();
+        }
+        if (!value || seenVals.has(value)) continue;
+        seenVals.add(value);
+        options.push({ value, label: label || value });
+      }
+
+      if (options.length > 0) {
+        components.push({
+          type: "choice_group",
+          id: ctrlId,
+          label: qText,
+          options,
+          multiple: Boolean(item.multi ?? item.allow_multiple ?? item.allowMultiple),
+          required: item.required !== false,
+        });
+      } else {
+        components.push({
+          type: "text_input",
+          id: ctrlId,
+          label: qText,
+          multiline: Boolean(item.multiline),
+          required: item.required !== false,
+        });
+      }
+    }
+
+    if (components.length === 0) return undefined;
+    return {
+      version: "a2ui/0.8",
+      surface_id: surfaceId,
+      ...(firstTitle ? { title: firstTitle } : {}),
+      components,
+      actions: defaultFormActions(),
+    };
+  }
+
+  const directQ = typeof input.question === "string" ? input.question.trim() : "";
+  if (directQ) {
+    const rawOpts = Array.isArray(input.options) ? input.options : [];
+    const options: UiChoiceOption[] = [];
+    const seenVals = new Set<string>();
+    for (const opt of rawOpts) {
+      const text = String(opt).trim();
+      if (!text || seenVals.has(text)) continue;
+      seenVals.add(text);
+      options.push({ value: text, label: text });
+    }
+    const comp: UiComponent =
+      options.length > 0
+        ? {
+            type: "choice_group",
+            id: "answer",
+            label: directQ,
+            options,
+            multiple: Boolean(input.multi ?? input.allow_multiple ?? input.allowMultiple),
+            required: true,
+          }
+        : {
+            type: "text_input",
+            id: "answer",
+            label: directQ,
+            multiline: false,
+            required: true,
+          };
+    const title = opts?.title?.trim() || directQ;
+    return {
+      version: "a2ui/0.8",
+      surface_id: surfaceId,
+      title,
+      components: [comp],
+      actions: defaultFormActions(),
+    };
+  }
+
+  return undefined;
 }
 
 function extractAskPayloadFromHtml(html: string): {
@@ -93,7 +599,11 @@ function extractAskPayloadFromHtml(html: string): {
 } | null {
   const legendMatch = html.match(/<legend[^>]*>([\s\S]*?)<\/legend>/i);
   const labelHeading = html.match(/<(?:h[1-6]|p|label)[^>]*>([\s\S]*?)<\/(?:h[1-6]|p|label)>/i);
-  const question = stripHtmlTags(legendMatch?.[1] ?? labelHeading?.[1] ?? "");
+  const deckCards = parseBoolDeckCardsFromHtml(html);
+  let question = stripHtmlTags(legendMatch?.[1] ?? labelHeading?.[1] ?? "");
+  if (!question && deckCards.length > 0) {
+    question = deckCards.map((c) => c.label).join(" / ");
+  }
   if (!question) return null;
 
   const options: string[] = [];
@@ -113,6 +623,9 @@ function extractAskPayloadFromHtml(html: string): {
       const text = stripHtmlTags(m[1] ?? "");
       if (text) options.push(text);
     }
+  }
+  if (options.length === 0 && deckCards.length === 1) {
+    options.push(deckCards[0].yesLabel ?? "Yes", deckCards[0].noLabel ?? "No");
   }
   return {
     question,
@@ -341,12 +854,17 @@ export default function (pi: ExtensionAPI): void {
 
     const sessionId = resolveSessionId(ctx);
     const sessionTitle = resolveSessionTitle(pi, ctx);
+    const uiSurface = buildFormUiSurface(rawInput, {
+      surfaceId: `omp-ask:${callId}`,
+      title: extracted.question,
+    });
 
     const res = await requestPrincipalAsk({
       question: extracted.question,
       options: extracted.options,
       allowMultiple: extracted.allowMultiple,
       freeText: extracted.freeText,
+      uiSurface,
       idempotencyKey: `omp-ask:${callId}`,
       sessionId,
       sessionTitle,
@@ -415,6 +933,10 @@ export default function (pi: ExtensionAPI): void {
     const escalationId = callId ?? String(Date.now());
     const sessionId = resolveSessionId(ctx);
     const sessionTitle = resolveSessionTitle(pi, ctx);
+    const uiSurface = buildFormUiSurface(rawInput, {
+      surfaceId: `omp-ask-escalate:${escalationId}`,
+      title: extracted.question,
+    });
     const ac = new AbortController();
     pendingAskEscalations.set(escalationId, ac);
 
@@ -423,6 +945,7 @@ export default function (pi: ExtensionAPI): void {
       options: extracted.options,
       allowMultiple: extracted.allowMultiple,
       freeText: extracted.freeText,
+      uiSurface,
       idempotencyKey: `omp-ask-escalate:${escalationId}`,
       sessionId,
       sessionTitle,

@@ -1,5 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import principalIoExtension, { extractAskPayload } from "../PrincipalIoExtension.ts";
+import principalIoExtension, {
+  buildBoolDeckUiSurface,
+  buildFormUiSurface,
+  extractAskPayload,
+} from "../PrincipalIoExtension.ts";
 
 type Handler = (event: unknown, ctx?: unknown) => unknown;
 
@@ -1147,6 +1151,139 @@ describe("PrincipalIoExtension", () => {
           expect(out.block).toBe(true);
           expect(out.reason).toContain("AK-FORM-1");
           expect(out.reason).toContain('"env":"Staging"');
+        },
+      );
+    } finally {
+      srv.stop(true);
+    }
+  });
+
+  test("buildFormUiSurface emits valid a2ui/0.8 surface for HTML <form> controls", () => {
+    const surf = buildFormUiSurface(
+      {
+        html: `<form>
+          <fieldset>
+            <legend>Release target</legend>
+            <label><input type="radio" name="env" value="staging" checked required /> Staging</label>
+            <label><input type="radio" name="env" value="prod" /> Production</label>
+          </fieldset>
+          <label>Notes <textarea name="notes" placeholder="Optional notes">Initial</textarea></label>
+        </form>`,
+      },
+      { surfaceId: "surf-release" },
+    );
+
+    expect(surf).toBeDefined();
+    expect(surf?.version).toBe("a2ui/0.8");
+    expect(surf?.surface_id).toBe("surf-release");
+    expect(surf?.title).toBe("Release target");
+    expect(surf?.actions).toEqual([
+      { id: "submit", label: "Submit", style: "primary" },
+      { id: "cancel", label: "Cancel", style: "default" },
+    ]);
+    expect(surf?.components).toEqual([
+      {
+        type: "choice_group",
+        id: "env",
+        label: "Release target",
+        options: [
+          { value: "staging", label: "Staging" },
+          { value: "prod", label: "Production" },
+        ],
+        multiple: false,
+        required: true,
+        default: "staging",
+      },
+      {
+        type: "text_input",
+        id: "notes",
+        label: "Notes",
+        placeholder: "Optional notes",
+        multiline: true,
+        required: false,
+        default: "Initial",
+      },
+    ]);
+  });
+
+  test("buildBoolDeckUiSurface emits valid a2ui/0.8 toggles for <booldeck> cards", () => {
+    const surf = buildBoolDeckUiSurface(
+      `<form><booldeck yes="Allow" no="Block">
+        <card name="run_tests">Run full integration suite?</card>
+        <card name="push_tag" yes="Push" no="Skip">Push release git tag?</card>
+      </booldeck></form>`,
+      { surfaceId: "surf-deck", title: "Release Checks" },
+    );
+
+    expect(surf).toEqual({
+      version: "a2ui/0.8",
+      surface_id: "surf-deck",
+      title: "Release Checks",
+      components: [
+        {
+          type: "toggle",
+          id: "run_tests",
+          label: "Run full integration suite?",
+          description: "Allow / Block",
+          default: false,
+        },
+        {
+          type: "toggle",
+          id: "push_tag",
+          label: "Push release git tag?",
+          description: "Push / Skip",
+          default: false,
+        },
+      ],
+      actions: [
+        { id: "submit", label: "Submit", style: "primary" },
+        { id: "cancel", label: "Cancel", style: "default" },
+      ],
+    });
+  });
+
+  test("headless ask forwards a2ui/0.8 ui_surface alongside options fallback", async () => {
+    const calls: Array<{ path: string; body: Record<string, unknown> }> = [];
+    const srv = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        calls.push({ path: url.pathname, body: (await req.json()) as Record<string, unknown> });
+        return Response.json({ id: "AK-SURF-1", status: "answered", answer: "Staging" });
+      },
+    });
+    try {
+      await withEnv(
+        {
+          PRINCIPAL_GATEWAY_URL: `http://127.0.0.1:${srv.port}`,
+          PRINCIPAL_GATEWAY_TOKEN: "tok-123",
+          MYPAI_PRINCIPAL_ROUTING: "1",
+          MYPAI_PRINCIPAL_MODE: "headless",
+          OMP_EPHEMERAL: undefined,
+        },
+        async () => {
+          const mock = createMockPi();
+          await mock.fire(
+            "tool_call",
+            {
+              toolCallId: "tc-surf-1",
+              toolName: "ask",
+              input: {
+                html: `<form><booldeck><card name="deploy">Deploy staging?</card></booldeck></form>`,
+              },
+            },
+            { hasUI: false },
+          );
+          expect(calls).toHaveLength(1);
+          expect(calls[0].path).toBe("/v1/asks");
+          expect(calls[0].body.options).toEqual(["Yes", "No"]);
+          const uiSurface = calls[0].body.ui_surface as Record<string, unknown>;
+          expect(uiSurface.version).toBe("a2ui/0.8");
+          expect(uiSurface.surface_id).toBe("omp-ask:tc-surf-1");
+          const comps = uiSurface.components as Array<Record<string, unknown>>;
+          expect(comps).toHaveLength(1);
+          expect(comps[0].type).toBe("toggle");
+          expect(comps[0].id).toBe("deploy");
         },
       );
     } finally {

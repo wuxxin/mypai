@@ -544,10 +544,11 @@ class DesktopDbusBackend:
             if expire_timeout is not None
             else (0 if (norm_urgency == "critical" or eff_resident) else 5000)
         )
+        eff_replaces = max(0, int(replaces_id or 0))
         try:
             nid = await self._notif_iface.call_notify(
                 "MyPAI",
-                int(replaces_id),
+                eff_replaces,
                 app_icon or "dialog-information",
                 title,
                 body,
