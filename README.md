@@ -1,6 +1,6 @@
 # mypai — Private, Local-First Personal AI Assistant
 
-**MyPAI** unifies **LifeOS** (intent engineering & Digital Assistant), **Oh-My-Pi (`omp`)** (local-first agent harness), **Antigravity (`agy` / GUI)** (cloud coding harness), local GPU/iGPU inference (`local-router` `:21080`), declarative sandboxing (`sandbox-ctl` v2), a deterministic **Principal Gateway** (`:22085` + PostgreSQL `:5432` + GNOME Desktop + Signal), and the **Dagu** workflow engine (`:22080`) on bare-metal Arch/Manjaro Linux.
+**MyPAI** unifies **LifeOS** (intent engineering & Digital Assistant), **Oh-My-Pi (`omp`)** (local-first agent harness), **Antigravity (`agy` / GUI)** (cloud coding harness), local GPU/iGPU inference (`local-router` `:21080`), declarative sandboxing (`sandbox-ctl` v2), a deterministic **Principal Gateway** (`:22085` + PostgreSQL `:5432` + GNOME Desktop + Signal + Work Items Kanban), and the **Dagu `v2.29.2`** workflow engine (`:22080`, 7 queues, 18 DAGs) on bare-metal Arch/Manjaro Linux.
 
 **Status:** see [`docs/history.md`](docs/history.md) and [`docs/todo.md`](docs/todo.md).
 
@@ -40,8 +40,9 @@ For ongoing upgrades after repo edits, use the gateway-triggered `/system upgrad
 
 | Target Path | Canonical Source | Purpose |
 | :--- | :--- | :--- |
-| `~/.local/bin/` | `bin/` | Launchers (`omp-call`, `agy-call`, `omp`, `agy`, `lifeos`), `claude` shim, MCP servers (`*-mcp`), `principal-*`, `workflow-*`, `signal-ctl`, `mypai-{principal-gateway,desktop-bridge,dbus-secrets-proxy}`, `antigravity` wrapper |
+| `~/.local/bin/` | `bin/` | Launchers (`omp-call`, `agy-call`, `llm-call`, `local-media`, `omp`, `agy`, `lifeos`), `claude` / `codex` shims, `board-stage`, `render-diff-html`, `lifeos-signal-harvest`, MCP servers (`*-mcp`), `principal-*`, `workflow-*`, `signal-ctl`, `mypai-*`, `antigravity` wrapper |
 | `~/.local/share/mypai/src/mypai/` | `src/mypai/` | Self-contained Python package (`cli`, `desktop`, `gateway`, `mcp`, `rpc`) |
+| `~/.local/share/mypai/diff-renderer/` | `tools/diff-renderer/` | Offline pinned `Diff2HtmlUI` renderer (`diff2html` + `highlight.js`) |
 | `~/.omp/agent/` & `~/.omp/LIFEOS` | `omp/agent/`, `skills/`, `plugins/` | `omp` config, agents, commands, extensions, prompts, LifeOS overlay, `~/.claude -> .omp` symlink |
 | `~/.gemini/config/` & `~/.gemini/antigravity/` | `gemini/`, `skills/`, `plugins/` | Antigravity/Gemini config, `GEMINI.md`, `mcp_config.json` symlink |
 | `~/.config/mypai/gateway.yml` | [`config/gateway.yml`](config/gateway.yml) | Principal Gateway presence, routing, Signal, Syncthing, UI & `sessions[]` config |
@@ -59,8 +60,11 @@ For ongoing upgrades after repo edits, use the gateway-triggered `/system upgrad
 | `omp` / `lifeos` / `agy` | Thin interactive wrappers (`omp-call --local`, `omp-call --local --lifeos`, `agy-call`) |
 | `omp-call --local\|--cloud [--lifeos] [--ephemeral] [--silent] [--workflow]` | Unified `omp` runner (rejects `--cloud --lifeos`; `--ephemeral` disables history/transcripts/routing and restricts MCPs to `local-tools`) |
 | `agy-call [--ephemeral] [--silent] [--workflow]` | Unified headless `agy` runner inside `profiles.headless-agy` |
+| `llm-call --local\|--cloud` / `local-media` | Stateless single-turn LLM wrapper (direct `:21080` or `agy-call`/`omp-call`) and CLI counterpart to `local-tools-mcp` (`transcribe`, `speak`, `embed`, `image`, `extract`), both emitting `CL-<uuidv7>` turn telemetry |
+| `codex` (`codex-shim`) / `claude` (`claude-shim`) | Fail-local compatibility shims backed by isolated `omp -p` (`MYPAI_ROUTER_CLIENT_ID=lifeos`; `codex-shim` pairs with synthetic `~/.codex/auth.json`) |
+| `board-stage` / `lifeos-signal-harvest` | Work Board stage CLI (all 8 stage DAGs + `daily-digest` `list-ideas`) and nightly Gateway signal harvester (`lifeos-memory-consolidation`) |
 | `principal-inform` / `principal-approval` / `principal-ask` / `principal-chat` | CLI clients for unified gateway informs (incl. `--voice-text`), approvals, structured asks, and terminal `principal-chat` REPL |
-| `workflow-approval` / `workflow-inform` | Reusable Dagu step wrappers for `dagu://` callback approvals and informs (incl. `--voice-text`) |
+| `workflow-approval` / `workflow-inform` | Engine-neutral Dagu step wrappers (`workflow:` provenance, `dagu://` callback approvals, and informs) |
 
 ```bash
 # Ephemeral local query (no transcripts/history, local-tools MCP only)
@@ -89,8 +93,8 @@ curl http://127.0.0.1:21080/v1/models
 
 ### Signal 0-LLM Commands & Control Plane UI
 
-- **Control Plane UI:** `http://127.0.0.1:22085/ui` (`🏠 MyPAI Control Plane (:22085)`) — authenticated 6-tab interactive dashboard (`Approvals & Questions` with A2UI `UiSurface`, `Sessions`, `Activity` with unified `Informs Feed` + attachments, `Chat` multi-surface SSE transcript, `Processes`, `Inference`), `/dagu/` reverse proxy, Light/Dark/System theme toggle, presence/DND control, and zero-polling SSE push.
-- **Signal slash commands:** `/approve <handle|AP-ID> [note]`, `/deny <handle|AP-ID> [note]`, `/status`, `/workflow [list|<name> [params]]` (`/run`), `/abort` (`/stop`), `/close`, `/new`, `/queue <msg>`, `/dnd [on|off|30m|2h|status]`, `/park`, `/unpark`, `/approvals`, `/system restart <unit>`, `/system upgrade [target]`.
+- **Control Plane UI:** `http://127.0.0.1:22085/ui` (`🏠 MyPAI Control Plane (:22085)`) — authenticated 7-tab interactive dashboard (`News` with `Unread|All` informs & collapsed audit drawer, `Work Items` Kanban with `LOCAL`/`CLOUD` WIP caps & sandboxed `Diff2HtmlUI` Evidence Packs, `Approvals & Questions` with A2UI `UiSurface`, `Chat [N]` multi-surface SSE transcript, `Sessions` with `All|RPC|One-Offs` & `Flat|Call Tree`, `Processes`, `Inference`), `/dagu/` reverse proxy, Light/Dark/System theme toggle, presence/DND control, and zero-polling SSE push.
+- **Signal slash commands:** `/board [promote|ok|ship|changes|park|resume]`, `/approve <handle|AP-ID> [note]`, `/deny <handle|AP-ID> [note]`, `/status`, `/workflow [list|<name> [params]]` (`/run`), `/abort` (`/stop`), `/close`, `/new`, `/queue <msg>`, `/dnd [on|off|30m|2h|status]`, `/park`, `/unpark`, `/approvals`, `/system restart <unit>`, `/system upgrade [target]`.
 
 ---
 
@@ -126,5 +130,6 @@ Build locally with `make docs` (MkDocs Material, [`mkdocs.yml`](mkdocs.yml)) or 
 - [`docs/lifeos-upgrade-runbook.md`](docs/lifeos-upgrade-runbook.md) — LifeOS payload upgrade procedure and SHA-256 overlay workflow.
 - [`docs/e2e-testing.md`](docs/e2e-testing.md) — Full interactive E2E battery and cumulative regression gate.
 - [`docs/phase8-design-spec.md`](docs/phase8-design-spec.md) — Phase 8 locked design specification (unified I/O, A2UI, Signal JSON-RPC, multi-surface chat).
-- [`docs/history.md`](docs/history.md) — Condensed Phases 0–8 history and key decisions.
-- [`docs/todo.md`](docs/todo.md) — Phases 9–10 roadmap and MkDocs/Zensical notes.
+- [`docs/phase9-design-spec.md`](docs/phase9-design-spec.md) — Phase 9 locked design specification (Dagu `2.29.2`, unified wrappers, turn telemetry, Principal Work Board).
+- [`docs/history.md`](docs/history.md) — Condensed Phases 0–9 history and key decisions.
+- [`docs/todo.md`](docs/todo.md) — Phase 10 roadmap, deferred backlog, and MkDocs/Zensical notes.

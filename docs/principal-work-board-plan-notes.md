@@ -1,13 +1,19 @@
 # Principal Work Board & Dagu Queue Architecture Plan (`mypai` / LifeOS)
 
+> [!NOTE]
+> **Implemented Specification:** This document records the original architecture plan. For the locked Phase 9 implementation details (prefixed UUIDv7 IDs `WK-`/`EP-`/`PL-`, kernel-isolated dual roots `$LIFEOS_CWD/WORK/<card_id>/` and `$XDG_STATE_HOME/mypai/work/<card_id>/`, `cron-local` queue, `bin/board-stage`, `bin/render-diff-html`, Signal `/board` triage, and nightly `lifeos-signal-harvest`), see [Phase 9 Design Spec](phase9-design-spec.md) and [Principal Gateway](principal-gateway.md#8-principal-work-board-jit-dispatcher-evidence-packs).
+
 ## 1. Architectural Overview & Separation of Concerns
 
 This plan defines a **single unified Principal Work Board** supporting both **private local-only LifeOS tasks** and **cloud-backed tasks (`omp` cloud / `agy`)**, built on a strict separation between **state management** and **workflow execution**:
 
 * **PostgreSQL + Principal Gateway (`:22085` + Control Plane `/ui` + Signal)** is the **single source of truth**:
+
   * Owns all Kanban columns, card ordering/priority, privacy lanes (`LOCAL` vs `CLOUD`), WIP limits, review history, and versioned Evidence Packs.
   * Runs a **Just-In-Time (JIT) Controller / Dispatcher** that promotes cards across stages and calls Dagu’s REST API (`/api/v1`).
+
 * **Dagu (`:22080`)** is the **stateless, durable execution & concurrency engine**:
+
   * Executes discrete stage DAGs (`intake`, `plan`, `build`, `verify`, `ship`) with retry/logging/artifact durability.
   * **Not** used as a passive backlog store (Dagu queues cannot be configured with `max_concurrency: 0` and `dequeue` aborts runs).
   * **Not** used to hold long-lived paused runs for board-level `Review` (avoiding split-brain with Postgres, stale YAML snapshots, and hard-to-park runs). Dagu `human.task` / `workflow-approval` is reserved strictly for **in-flight micro-guardrails** (e.g., approving a sensitive tool call mid-step).
@@ -48,6 +54,7 @@ Every card has an explicit **Lane** (trust boundary) and **Runner**:
   * High-risk / ambiguous plans pause at `planned` (`plan_approved = false`) with a **`Needs Plan OK`** badge for quick Principal sign-off.
 * **`Building`** *(WIP cap: `CLOUD ≤ 3`, `LOCAL ≤ 1`)*: Agent executes in an isolated git worktree/sandbox (or LifeOS workspace), runs tests, iterates on failures, commits changes, and hands off to verification.
 * **`Review`** *(Zero compute — Human Gate)*: Displays the read-only **Evidence Pack** (Goal Evidence, Testing Evidence, optional collapsed Source Diff). Principal actions:
+
   * **Ship** -> enqueues `ship` on `ship-serial`
   * **Request Changes** -> appends feedback, returns card to `Building` reusing the same branch/worktree
   * **Re-plan** -> returns card to `Planning`
@@ -90,6 +97,7 @@ queues:
 
 ### Why Single `exec-local` Queue (`max_concurrency: 1`) Works Without Trade-Offs
 * **No FIFO clogging:** Postgres holds all waiting cards. The Controller only enqueues **1 job into `exec-local` when `running == 0 && queued == 0`**, picking the highest-priority ready local stage in strict order:
+
   1. `verify-local` (finish already-built work first)
   2. `build-local` (finish already-planned work next)
   3. `plan-local` (start new local planning only if idle and `Planning [LOCAL] < 1`)
@@ -153,7 +161,7 @@ CREATE TABLE board_evidence_packs (
     build_commit_sha    TEXT,
     goal_status         TEXT NOT NULL,              -- 'pass' | 'partial' | 'fail'
     test_status         TEXT NOT NULL,              -- 'pass' | 'fail' | 'none'
-    artifact_dir        TEXT NOT NULL,              -- e.g. /var/lib/mypai/work/<card_id>/evidence/<attempt_no>
+    artifact_dir        TEXT NOT NULL,              -- e.g. $LIFEOS_CWD/WORK/<card_id>/evidence/<attempt_no> (LOCAL) or $XDG_STATE_HOME/mypai/work/<card_id>/evidence/<attempt_no> (CLOUD)
     summary_json        JSONB NOT NULL,
     created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -192,6 +200,7 @@ LIMIT 1;
 
 ### Layer 2: Mandatory Stage Tokens as DAG Parameters
 Every stage DAG requires the immutable token emitted by the preceding stage:
+
 * `plan-*`: requires `CARD_ID`
 * `build-*`: requires `CARD_ID` + `PLAN_ID`
 * `verify-*`: requires `CARD_ID` + `PLAN_ID` + `BUILD_COMMIT_SHA`
@@ -212,8 +221,8 @@ steps:
     command: |
       set -euo pipefail
       test -n "${CARD_ID}" && test -n "${PLAN_ID}"
-      test -s "/var/lib/mypai/work/${CARD_ID}/plans/${PLAN_ID}.json"
-      curl -fsS "http://127.0.0.1:22085/internal/board/cards/${CARD_ID}/authorize-stage?stage=build&lane=LOCAL&token=${PLAN_ID}"
+      WORK_ROOT=$(board-stage authorize --card-id "${CARD_ID}" --stage build --lane LOCAL --run-id "${DAG_RUN_ID}" --token "${PLAN_ID}")
+      test -s "${WORK_ROOT}/plans/${PLAN_ID}.json"
 
   - id: execute_build
     depends: [guard_ready]
@@ -231,6 +240,7 @@ The Principal Gateway (`:22085`) runs a lightweight reconciliation tick (e.g., e
 3. **Dispatch `LOCAL` lane (JIT via `exec-local`):**
    * Query `GET /api/v1/queues/exec-local`.
    * Only if `running == 0 && queued == 0`, dispatch **1** card in strict priority order:
+
      1. `status = 'verifying'` (ready for `verify-local`)
      2. `status = 'planned' AND plan_approved = TRUE` (if `Building [LOCAL] < 1` -> `build-local`)
      3. `status = 'backlog'` (if `Planning [LOCAL] < 1` -> `plan-local`)
@@ -245,15 +255,20 @@ The Principal Gateway (`:22085`) runs a lightweight reconciliation tick (e.g., e
 ## 7. Evidence-First Read-Only `Review` & Local Verification
 
 ### 7.1 Artifact Layout per Attempt
-Every `verify-*` run writes a read-only bundle under `/var/lib/mypai/work/<card_id>/evidence/<attempt_no>/`:
+Every `verify-*` run writes a read-only bundle under `$LIFEOS_CWD/WORK/<card_id>/evidence/<attempt_no>/` (`LOCAL`) or `$XDG_STATE_HOME/mypai/work/<card_id>/evidence/<attempt_no>/` (`CLOUD`):
 
 1. **`goal-evidence.json` & `goal-evidence.md`**:
+
    * Original Principal goal + acceptance criteria from `plans/<plan_id>.json`.
    * Per-criterion verdict: `PASS | FAIL | UNVERIFIED` + 1-sentence concrete proof quote or gap.
    * Short risk/change summary.
+
 2. **`test-evidence.json` & `test-evidence.md`**:
+
    * Exact test/lint/validation commands run, exit codes, passed/failed/skipped counts, runtime, and raw output logs.
+
 3. **Source Diff (Optional / Collapsed Tab — Zero Custom Diff UI Code)**:
+
    * Generated directly from `omp`’s internal git:
      ```bash
      git diff "${BASE_COMMIT_SHA}..${BUILD_COMMIT_SHA}" > changes.patch
@@ -263,6 +278,7 @@ Every `verify-*` run writes a read-only bundle under `/var/lib/mypai/work/<card_
 
 ### 7.2 Making `verify-local` Reliable on Local Models
 Split `verify-local` into two steps so local model limitations do not compromise review quality:
+
 1. **Deterministic Verification (No LLM):** Run tests, linters, schema checks, file/LifeOS diff generation, and `diff2html` generation. Capture exact exit codes and outputs.
 2. **Fresh-Context Local LLM Audit:** Invoke a fresh local model session containing **only**: (a) the acceptance criteria checklist, (b) deterministic test results, and (c) the compact diff. Require strict JSON output per criterion (`PASS | FAIL | UNVERIFIED` + evidence quote). Anything marked `UNVERIFIED` is highlighted prominently in the read-only `Review` UI for quick Principal inspection.
 

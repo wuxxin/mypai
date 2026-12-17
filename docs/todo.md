@@ -1,6 +1,6 @@
 # TODO & Research Backlog
 
-Completed Phases 0–8 are archived in [History](history.md).
+Completed Phases 0–9 are archived in [History](history.md).
 
 ## Standing Contracts & Decisions from Completed Phases
 
@@ -29,73 +29,9 @@ Phase 8 (`M0`–`M4` + Closing Gate: pre-swarm modularization, unified `/v1/{inf
 
 ---
 
-## Phase 9 — Dagu Modernization, `llm-call` Telemetry & Unified Principal Work Board
+## Phase 9 — Completed & Archived
 
-**Phase Kickoff:** Start fresh on **Neon High** → run **`/grill-me`** *(complete — locked in [Phase 9 Design Spec](phase9-design-spec.md))* → stay on **Neon High** (Coordinator, pinning worker models explicitly) for **`/swarm`** (Wave 1: `M1` Dagu `2.29.2` / wrappers / `codex-shim` / `X-Client-Id` / telemetry / UI polish; Wave 2: `M2`+`M3` Work Board + Evidence Packs + `Diff2HtmlUI` + nightly harvesting).
-
-Detailed Work Board architecture, Postgres DDL, 3-layer guardrails, and Evidence Pack specifications live in [Principal Work Board Plan Notes](principal-work-board-plan-notes.md).
-
-### Roadmap Overview
-
-| Milestone | Scope | Size | Est. Budget | Depends On |
-| :--- | :--- | :---: | :---: | :--- |
-| **`M1`** | Dagu v2.x Upgrade, Clean Wrappers (`llm-call`, `codex-shim`, `local-media`), `src/` Layout Cleanup & One-Off Telemetry | **M–L** | ~0.65 window | Phase 8 `M1` |
-| **`M2`** | Principal Work Board Foundation, 7-Queue Dagu Topology, Stage DAGs & JIT Dispatcher | **M–L** | ~0.65 window | Phase 9 `M1` |
-| **`M3`** | Evidence Packs (`diff2html`), `:22085/ui` Work Board Tab, LifeOS Ideas & Signal Harvesting | **M–L** | ~0.65 window | Phase 9 `M2`, Phase 8 `M2`–`M3` |
-| **Gate** | Phase 9 Cumulative Regression Gate (`Phases 0 → 9`) | **S** | ~0.25 window | Phase 9 `M1`–`M3` |
-
----
-
-### Phase 9 `M1` — Dagu v2.x Upgrade, Clean Wrappers, `src/` Layout Cleanup & One-Off Turn Telemetry (`M–L`, ~0.65 window, depends on Phase 8 `M1`)
-
-- [x] **Consolidate all source under `src/` (`src/omp-extensions/` & `claude_shim.py` completed in Phase 8 `M0`; remaining `codex_shim.py` & `llm_call.py` below):**
-  - Done in Phase 8 `M0`: `omp/agent/extensions/` → `src/omp-extensions/` and `bin/claude-shim.py` → `src/mypai/cli/claude_shim.py` + thin `bin/claude-shim` launcher. Remaining here: move/place `codex_shim.py` & `llm_call.py` under `src/mypai/cli/` with thin `bin/` launchers.
-- [ ] **Dagu v2.x upgrade & native structural adoption:**
-  - Review Dagu changelog (<https://docs.dagu.sh/overview/changelog>) and schema (<https://github.com/dagucloud/dagu/blob/main/README_SCHEMA.md>); upgrade `dagu` (`2.28.1` → latest v2.x) and adopt native structural features (`defaults`, `preconditions`, `handler_on`, `approval:` gates, sub-DAGs) while keeping LLM/service calls cleanly behind wrappers.
-- [ ] **Clean CLI wrapper layer (zero raw LLM/service HTTP calls in DAGs):**
-  - Ship `bin/llm-call` (stateless single-turn LLM wrapper: `--local|--cloud`, `--model`/`--role`, `--source`, `--parent-call-id`, `--json-schema`, `--image`) and `bin/local-media` (`transcribe`, `speak`, `embed`, `image`).
-  - Ship **`bin/codex-shim.py`** (installed to `~/.local/bin/codex` across host, `mypai-dagu-local`, and `local-lifeos` sandboxes) in the exact **`bin/claude-shim.py` architectural pattern**: backs the LifeOS `runCodexOnSubscription` `codex exec` surface (`--model`, `-c model_reasoning_effort`, `--sandbox read-only`, `--skip-git-repo-check`, `--ephemeral`, `--cd`, `-o <finalFile>`, `-i <img>`, stdin prompt) through isolated fail-local `omp -p` (`--no-session --no-skills --no-rules --no-title --no-judge --no-spotlight --only-mcp=local-tools --no-extensions --no-context-files --profile=isolated --mode=json`, mapping `CROSS_VENDOR.openai*` onto `$LIFEOS_TOOLS_MODEL_NAME` and emitting turn telemetry — never making raw ad-hoc `:21080` HTTP calls), alongside synthetic `$HOME/.codex/auth.json` (`{"auth_mode":"chatgpt","tokens":{"access_token":"local-router"}}`) so `REVIEW/Review.ts:125` (`weekly-review`) runs 100% on-host.
-  - Standardize `--source` and `--parent-call-id` across `llm-call`, `omp-call`, `agy-call`, `claude-shim.py`, and `codex-shim.py`.
-  - Refactor all 11 existing DAGs (`multimodal-ingest`, `daily-digest`, `evening-review`, `weekly-review`, `monthly-review`, etc.) to replace raw `http`/`jq` calls to `:21080` and `:22085` with `llm-call`, `local-media`, and `principal-inform`.
-- [ ] **Ephemeral / one-shot turn telemetry & call-tree view:**
-  - Add best-effort fire-and-forget `POST /v1/telemetry/turns` (`<=1s` timeout, never blocks or fails callers) backed by a TTL `principal_turn_telemetry` Postgres table, plus optional `X-MyPAI-Call-Id` catch-all emission on `:21080` for any unwrapped local stragglers.
-  - Surface `oneoffs` and an optional switchable originating call-tree view (`parent_call_id`) in the `:22085/ui` `Sessions` tab without hampering LifeOS, `OmpHooksBridge`, or host latency.
-- **Upgrade & verify:** Run `POST /v1/system/upgrade` (`target="mypai"`); verify upgraded Dagu server/worker + `/dagu/` proxy + MCP, verify `bun ~/.claude/LIFEOS/REVIEW/Review.ts weekly --dry-run` (zero `error:` field) + manual Dagu `weekly-review` run + `Review.ts list`, run refactored DAGs (`multimodal-ingest`, `daily-digest`), confirm one-off turns & call trees appear in `:22085/ui`, and run `make all` & `make docs`.
-
----
-
-### Phase 9 `M2` — Principal Work Board Foundation, 7-Queue Dagu Topology, Stage DAGs & JIT Dispatcher (`M–L`, ~0.65 window, depends on Phase 9 `M1`)
-
-- [ ] **Postgres SoT schema & Gateway Board API:**
-  - Add migration for `board_cards`, `board_evidence_packs`, and `board_events` with `LOCAL`/`CLOUD` lane `CHECK` constraints (`chk_lane`, `chk_runner_lane`; only the Principal may downgrade `LOCAL -> CLOUD`).
-  - Expose internal guard routes (`/internal/board/cards/{id}/authorize-stage`, `/internal/board/cards/{id}/stage-complete`) and public `/v1/board/*` CRUD, reorder, promote, lane-change, and park endpoints.
-- [ ] **7-queue Dagu topology (zero cron starvation):**
-  - Update `workflows/dagu/config.yaml` with 7 queues: `cron-local` (0-LLM housekeeping crons: `lifeos-vigil-tick`, `lifeos-cost-aggregation`, `lifeos-proposal-gc`, `lifeos-state-log-pruning`), `intake-local` (`1`), `exec-local` (`1`, single-GPU mutex for `plan/build/verify-local`, `daily-digest`, `multimodal-ingest`), `plan-cloud` (`3`), `build-cloud` (`3`), `verify-cloud` (`3`), and `ship-serial` (`1`).
-- [ ] **8 stage DAGs & 3-layer safety guardrails:**
-  - Implement `intake-local`, `plan-local`, `build-local`, `verify-local`, `plan-cloud`, `build-cloud`, `verify-cloud`, and `ship-serial` with mandatory stage tokens (`CARD_ID`, `PLAN_ID`, `BUILD_COMMIT_SHA`, `APPROVAL_ID`) and fail-fast `<100ms` Step 1 `guard_ready` checks.
-  - Implement the Gateway JIT Dispatcher loop (`FOR UPDATE SKIP LOCKED`, event-driven wake-up on `stage-complete` + 10 s reconciliation fallback, strict `exec-local` priority `verify > build > plan`, hard refusal to dispatch `LOCAL` cards to `*-cloud`).
-- **Upgrade & verify:** Run `POST /v1/system/upgrade` (`target="mypai"`); run fail-fast unit/integration tests proving cross-lane refusal, out-of-order rejection, `exec-local` depth `<= 1`, non-starvation of `cron-local`, and clean crash reconciliation; run `make all` & `make docs`.
-
----
-
-### Phase 9 `M3` — Evidence Packs (`diff2html`), `:22085/ui` Work Board Tab, LifeOS Ideas & Signal Harvesting (`M–L`, ~0.65 window, depends on Phase 9 `M2` & Phase 8 `M2`–`M3`)
-
-- [ ] **Evidence-first verification & `diff2html` artifacts:**
-  - Implement two-step `verify-local` / `verify-cloud`: (1) deterministic verification (tests, linters, schema checks, `git diff` → `diff2html-cli` side-by-side `diff.html`), and (2) fresh-context verifier LLM outputting per-criterion `PASS | FAIL | UNVERIFIED` JSON under `/var/lib/mypai/work/<card_id>/evidence/<attempt_no>/`.
-- [ ] **Unified `Work Board` tab in `:22085/ui` & Signal triage:**
-  - Add `Work Board` tab to `:22085/ui` (`Ideas | Backlog | Planning | Building | Review | Done` + persistent `Parked` shelf, `LOCAL`/`CLOUD` badges, WIP caps, `UiSurface` Evidence Pack summary card + collapsed read-only `diff.html` `<iframe>`, actions `Promote`, `OK Plan`, `Ship`, `Request Changes`, `Park`).
-  - Wire Signal interactive `inform` notifications for high-priority `Needs Plan OK` and `Review` gates.
-- [ ] **LifeOS idea-bubbling & cross-harness signal harvesting:**
-  - Wire LifeOS bubbled-up ideas into Work Board `Ideas` (`source="lifeos"`, `lane="LOCAL"`) surfaced via batched interactive `inform` (👍 Promote / 👎 Dismiss or daily/weekly digest — no mid-day spam).
-  - Extend nightly `lifeos-memory-consolidation` on `local-lifeos` to harvest bounded non-ephemeral Gateway events, completed board cards, and `OmpHooksBridge` transcripts into LifeOS learning patterns and candidate `Ideas` cards (zero extra live daemon; preserves cloud privacy boundary).
-- **Upgrade & verify:** Run `POST /v1/system/upgrade` (`target="mypai"`); walk one `LOCAL` card and one `CLOUD` card end-to-end (`Ideas → Backlog → Plan → Build → Verify Evidence Pack → Review → Ship → Done`), verify batched LifeOS idea triage + nightly signal harvesting, and run `make all` & `make docs`.
-
----
-
-### Phase 9 Closing Gate — Cumulative Regression Gate (`S`, ~0.25 window)
-
-- [ ] Re-run full `Phases 0 → 9` checks (`sandbox-ctl`, `local-tools-mcp`, `peers-mcp`, Principal Gateway + `:22085/ui` + Work Board + `oneoffs` telemetry, Dagu v2.x + 7 queues + `llm-call` wrappers + `workflow-mcp`, LifeOS idea intake & consolidation, `make all`, `make docs`).
-- [ ] Archive completed Phase 9 summary into [History](history.md).
+Phase 9 (`M1`–`M3` + Closing Gate: Dagu `v2.29.2` + `mypai-dagu-cron` + 7-queue topology retiring `hybrid-coding`, unified `llm-call`/`local-media`/`codex-shim` wrappers + `:21080` `X-Client-Id` attribution + `oh-my-pi-git` STT patch, `009` turn telemetry + `:22085/ui` `News`/`Sessions` Call-Tree polish, Principal Work Board `010` + kernel-isolated dual storage roots + 8 stage DAGs + JIT `BoardDispatcher`, `Diff2HtmlUI` sandboxed iframe, `Work Items` tab, Signal `/board` triage, batched LifeOS `Ideas`, and nightly `lifeos-signal-harvest`) is complete and archived in [History — Phase 9 Highlights](history.md#phase-9-highlights-m1m3). Locked design reference: [Phase 9 Design Spec](phase9-design-spec.md).
 
 ---
 

@@ -11,14 +11,17 @@ Every config, script, prompt, and DAG has one canonical home in the repository. 
 | Canonical Source / Owner | Derived Live Path | Notes |
 | :--- | :--- | :--- |
 | `src/mypai/` | `~/.local/share/mypai/src/mypai/` | Installed Python package (`gateway`, `desktop`, `mcp`, `cli`, `rpc`); `__pycache__` stripped on copy |
-| `bin/*` | `~/.local/bin/*` | `omp`, `agy`, `lifeos`, `omp-call`, `agy-call`, `claude-shim` → `claude`, `membank-ctl`, `lifeos-state-prune`, `*-mcp`, `mypai-*`, `principal-*`, `workflow-{approval,notify}`, `signal-ctl`, plus `sandbox-ctl` (`scriptcopy`) |
-| `config/gateway.yml` | `~/.config/mypai/gateway.yml` | Runtime config for `mypai-principal-gateway` (`:22085`, `presence`, `routing`, `system_ops`, `sessions[]`) |
-| `workflows/dagu/` | `~/.config/dagu/` | `config.yaml`, `base.yaml`, and `dags/*.yaml` (replaced cleanly on install) |
+| `tools/diff-renderer/` | `~/.local/share/mypai/diff-renderer/` | Pinned offline Bun package (`diff2html` + `highlight.js`) installed with `bun install --frozen-lockfile` for `render-diff-html` |
+| `bin/*` | `~/.local/bin/*` | `omp`, `agy`, `lifeos`, `omp-call`, `agy-call`, `llm-call`, `local-media`, `claude-shim` → `claude`, `codex-shim` → `codex`, `board-stage`, `render-diff-html`, `lifeos-signal-harvest`, `membank-ctl`, `lifeos-state-prune`, `*-mcp`, `mypai-*`, `principal-*`, `workflow-{approval,inform}`, `signal-ctl`, plus `sandbox-ctl` (`scriptcopy`) |
+| `mypai.yml` (`install` / `host_install`) | `~/.codex/auth.json` | Synthetic `0600` JSON (`{"auth_mode":"chatgpt","tokens":{"access_token":"local-router"}}`) enabling on-host `codex-shim` runs (`REVIEW/Review.ts`) |
+| `config/gateway.yml` | `~/.config/mypai/gateway.yml` | Runtime config for `mypai-principal-gateway` (`:22085`, `presence`, `routing`, `system_ops`, `board`, `sessions[]`) |
+| `workflows/dagu/` | `~/.config/dagu/` | `config.yaml`, `base.yaml`, and 18 `dags/*.yaml` (replaced cleanly on install) |
 | `mypai.yml`, `signal.yml`, `syncthing.yml` | `~/.config/systemd/user/` | Installed `<name>.yml` manifests and generated `*.slice`, `*.target`, `*.timer`, `*.service` units |
 | `omp/agent/` + `src/omp-extensions/` + `skills/`, `plugins/` | `~/.omp/agent/` | Deployed `omp` config, overlays (`lifeos-config.yml`, `principal-chat.yml`), `agents/`, `extensions/` (from `src/omp-extensions/`), `prompts/`, `rules/`, and shared skills/plugins (`~/.claude` → `~/.omp`) |
 | `gemini/` + `skills/`, `plugins/` | `~/.gemini/` | Deployed Antigravity/Gemini config (`~/.gemini/config/`), `GEMINI.md`, shared skills/plugins, and symlinked `~/.gemini/antigravity/mcp_config.json` |
 | LifeOS upstream + `src/omp-lifeos-overlay/` | `~/.omp/LIFEOS/` | LifeOS vendor tree (`$HOME/.claude/LIFEOS`, untracked in `~/.omp` git; overlay drift checked via `tools/lifeos-diff.ts`) |
-| Host local git repo (no remote) | `~/agent-private/lifeos/` | Private `USER/`, `MEMORY/`, `TELOS.md`, `AGENTS.md`; kernel-mounted only into `local-lifeos`, `mypai-gateway`, `mypai-pulse`, `mypai-dagu-local` |
+| Host local git repo (no remote) | `~/agent-private/lifeos/` | Private `USER/`, `MEMORY/`, `TELOS.md`, `AGENTS.md`, `WORK/<card_id>/`; kernel-mounted only into `local-lifeos`, `mypai-gateway`, `mypai-pulse`, `mypai-dagu-local`, `mypai-dagu-cron` |
+| `CLOUD` Work Board storage root | `~/.local/state/mypai/work/<card_id>/` | `$XDG_STATE_HOME/mypai/work/<card_id>/` (`plans/`, `worktree/`, `evidence/`); accessible across all `mypai` sandboxes |
 | Sandbox persistent homes | `~/.local/sandbox/*` | Per-sandbox container homes (`mypai`, `signal-cli`, `syncthing`) |
 | Host companion runtime dir | `$XDG_RUNTIME_DIR/mypai/{desktop-bridge,dbus-secrets}/` | `desktop-bridge.sock` + `0600` `callback.token` (`mypai-gateway` only); `dbus-secrets.sock` (`mypai-dagu` & `headless-agy` only) |
 | Transient unit secrets | `%t/sandbox-ctl/*.env` | `0600` RAM-only env files populated from KeePassXC by `*-secrets.service` (`RemainAfterExit=yes`) |
@@ -33,7 +36,7 @@ flowchart LR
     Omp["$HOME/.omp\n(config root · settings.json)"]
     LifeOS["$HOME/.omp/LIFEOS\n(PULSE · TOOLS · WORKFLOWS · hooks · ALGORITHM)"]
     Skills["$HOME/.omp/skills\n(≡ ~/.claude/skills)"]
-    Private["$HOME/agent-private/lifeos\n(TELOS.md · AGENTS.md · local git, NO remote)"]
+    Private["$HOME/agent-private/lifeos\n(TELOS.md · AGENTS.md · WORK/ · local git, NO remote)"]
     UserDir["$HOME/agent-private/lifeos/USER"]
     MemDir["$HOME/agent-private/lifeos/USER/MEMORY\n(v8 layout)"]
 
@@ -54,7 +57,7 @@ flowchart LR
 | `$HOME/.omp/LIFEOS/MEMORY` | Symlink → `$HOME/agent-private/lifeos/USER/MEMORY` | LifeOS v8 memory layout |
 | `$HOME/.omp/settings.json` | Merged file | Hook registry (`settings.system.json ⊕ settings.user.json`) |
 | `$HOME/.omp/skills/` | Directory | Shared skills (`workdir .omp/skills → ~/.omp/skills ≡ ~/.claude/skills`) |
-| `$HOME/agent-private/lifeos` | Local git repo (no remote) | Private data repo of record (`USER/`, `MEMORY/`, `TELOS.md`, `AGENTS.md`) |
+| `$HOME/agent-private/lifeos` | Local git repo (no remote) | Private data repo of record (`USER/`, `MEMORY/`, `TELOS.md`, `AGENTS.md`, `WORK/`) |
 
 - **`LIFEOS_CONFIG_DIR=$HOME/agent-private/lifeos`** is exported by [`mypai.yml`](../mypai.yml) (`general.env`) and `bin/lifeos`. Without it, LifeOS tools (`LinkUser`, `ScaffoldUser`, `Migrate`, `Doctor`) default to `~/.config/LIFEOS` and report the real mounts as broken.
 - The `env` block inside `~/.claude/settings.json` is **not** applied to `omp` tool shells; treat it as decorative.
@@ -67,23 +70,23 @@ flowchart LR
 
 - **No `launchd`, no `cron` daemon, no macOS APIs** (`osascript`, `pbcopy`, Keychain, Seatbelt, iMessage, HealthKit, menubar).
 - **Systemd user bus boundary:** `sandbox-ctl` mounts a private `TemporaryFileSystem=/run/user/1000` exposing only named sockets (PipeWire, PulseAudio, Podman) — `/run/user/1000/bus` is absent *inside* interactive sessions, so `systemctl --user` fails there by design.
-- **Two process-visibility domains:** Every interactive `omp`/`agy` session runs in its own sandboxed transient unit, while persistent background services run in a **3-layer systemd `--user` split** managed by three declarative `sandbox-ctl` v2 YAML configs at the repo root (`mypai.yml`, `signal.yml` paired with thin host wrapper `bin/signal-ctl`, and `syncthing.yml` replacing `syncthing-ctl`). Interactive sandboxes and service units share files, logs, and localhost ports, but `/proc/<pid>/environ` returns `EACCES` across sandboxes. Anything keyed on `PI_SESSION_ID` env tags therefore runs **in-process** inside `OmpHooksBridge.ts` (the 120 s `SessionTree.ts` reaper loop).
+- **Two process-visibility domains:** Every interactive `omp`/`agy` session runs in its own sandboxed transient unit, while persistent background services run in a **3-layer systemd `--user` split** managed by three declarative `sandbox-ctl` v2 YAML configs at the repo root (`mypai.yml`, `signal.yml` paired with thin host wrapper `bin/signal-ctl`, and `syncthing.yml`). Interactive sandboxes and service units share files, logs, and localhost ports, but `/proc/<pid>/environ` returns `EACCES` across sandboxes. Anything keyed on `PI_SESSION_ID` env tags therefore runs **in-process** inside `OmpHooksBridge.ts` (the 120 s `SessionTree.ts` reaper loop).
 - **Secrets:** macOS Keychain is replaced by host-side KeePassXC injection (`sandbox-ctl secret` + per-unit `<unit>-secrets.service` with `--wait-unlock 120` → RAM-only `0600` `%t/sandbox-ctl/<unit>.env`, non-cmdline `--setenv=KEY` / child env for transient runs, never touching disk and never exposing KeePassXC inside sandboxes) + `omp` native `secrets.enabled` SIMD value redaction. Zero raw keys sit in `<configRoot>/.env`.
 - **Linux `seccomp` file-change tracking (`omp >=19.4.1.r122`):** Works out of the box under both `sandbox-ctl` engines (`systemd` and `bwrap`); keep `seccomp`/`process_vm_readv`/`ioctl` unblocked, avoid `ProtectProc=noaccess`/`ProcSubset=pid`, and keep host `kernel.yama.ptrace_scope <= 1`. See [`docs/omp-runtime.md`](omp-runtime.md#6-linux-seccomp-file-change-tracking-sandbox-requirements) for the full contract.
 
-### 3-Layer systemd `--user` Split & Least-Privilege Sockets (Phase 5 M4)
+### 3-Layer systemd `--user` Split & Least-Privilege Sockets
 
 `mypai.slice` / `mypai.target` coordinates three resource-isolated layers (`wants: [mypai-io.target, mypai-core.target, mypai-workflows.target]`):
 
-- **Boot delay vs. manual start/restart:** `mypai.timer` (`startup_delay: 60s`, `OnActiveSec=60s`) delays automatic login startup so KeePassXC unlocks cleanly before secret-bearing services initialize, while manual `systemctl --user start mypai.target` starts immediately (use `systemctl --user restart mypai.target`, `mypai-{io,core,workflows}.target`, or `mypai-gateway.service` to restart layers or services, and `bin/signal-ctl` for Signal health checks, logs, or device linking).
+- **Boot delay vs. manual start/restart:** `mypai.timer` (`startup_delay: 60s`, `OnActiveSec=60s`) delays automatic login startup so KeePassXC unlocks cleanly before secret-bearing services initialize, while manual `systemctl --user start mypai.target` starts immediately (use `systemctl --user restart mypai.target`, `mypai-{io,core,workflows}.target`, `mypai-gateway.service`, or `mypai-dagu-cron.service` to restart layers or services, and `bin/signal-ctl` for Signal health checks, logs, or device linking).
 - **`mypai-io.{slice,target}` (`CPUWeight=200`):** `mypai-gateway` (`mypai-principal-gateway --config $HOME/.config/mypai/gateway.yml`), `mypai-desktop-bridge` (host companion helper), `mypai-signal-cli` (`:20888`, `signal.yml`), and `syncthing` (`syncthing.yml`, keeping the exact unit name `syncthing.service` for GNOME `syncthing@gnome.2nv2u.com` applet compatibility).
 - **`mypai-core.{slice,target}` (`CPUWeight=100`):** `mypai-pulse` (Pulse `:31337`, hooks/observability HTTP server) and `mypai-dbus-secrets-proxy` (host companion helper).
-- **`mypai-workflows.{slice,target}` (`CPUWeight=50`, `MemoryHigh=4G`, `MemoryMax=8G`):** `mypai-dagu` (`dagu start-all --config $HOME/.config/dagu/config.yaml`, `:22080`).
+- **`mypai-workflows.{slice,target}` (`CPUWeight=50`, `MemoryHigh=4G`, `MemoryMax=8G`):** `mypai-dagu` (`dagu start-all --config $HOME/.config/dagu/config.yaml`, `:22080`), `mypai-dagu-local` (`tier=exec`, `max-active-runs=1` single-GPU mutex), and `mypai-dagu-cron` (`tier=cron`, `max-active-runs=2` for 0-LLM `cron-local` & `ship-serial`).
 
 Least-privilege socket mounting keeps helper sockets strictly scoped to the consumers that need them (`helpers:` opt-in):
 
 - **`desktop-bridge.sock` (`$XDG_RUNTIME_DIR/mypai/desktop-bridge/desktop-bridge.sock`):** Exposed by `mypai-desktop-bridge` (which has zero keyring or `org.freedesktop.secrets` access) inside a dedicated `RuntimeDirectory=mypai/desktop-bridge` directory (`expose_sockets` mounts `$XDG_RUNTIME_DIR/mypai/desktop-bridge` rather than the socket file directly, avoiding file-level `BindPaths` startup/restart races) and mounted **only** into `mypai-gateway`. In addition to GNOME presence and `Urgency.CRITICAL` / GTK4 interactive UI, it serves `GET /v1/mypai` (`mypai.target` units, timers, and slices) and `GET /v1/proc` (`mypai.slice` cgroup process tree), proxied at `:22085/v1/mypai` and `:22085/v1/proc` and rendered in the `🏠 MyPAI Control Plane (:22085)` Web UI.
-- **`dbus-secrets.sock` (`$XDG_RUNTIME_DIR/mypai/dbus-secrets/dbus-secrets.sock`):** Exposed by `mypai-dbus-secrets-proxy` inside `RuntimeDirectory=mypai/dbus-secrets` (`expose_sockets` mounts `$XDG_RUNTIME_DIR/mypai/dbus-secrets`) using upstream `xdg-dbus-proxy` strictly filtered to `org.freedesktop.Secret.*` (and `org.freedesktop.DBus.{Properties,Introspectable}.*` on `org.freedesktop.secrets`, blocking `org.gnome.keyring.*` and all other session bus services), and mounted **only** into `mypai-dagu` and `profiles.headless-agy`. [`workflows/dagu/config.yaml`](../workflows/dagu/config.yaml) includes `DBUS_SESSION_BUS_ADDRESS` and `XDG_RUNTIME_DIR` in `env_passthrough` so Dagu steps executing `agy-call --workflow` inherit the `mypai-dbus-secrets-proxy` socket address.
+- **`dbus-secrets.sock` (`$XDG_RUNTIME_DIR/mypai/dbus-secrets/dbus-secrets.sock`):** Exposed by `mypai-dbus-secrets-proxy` inside `RuntimeDirectory=mypai/dbus-secrets` (`expose_sockets` mounts `$XDG_RUNTIME_DIR/mypai/dbus-secrets`) using upstream `xdg-dbus-proxy` strictly filtered to `org.freedesktop.Secret.*` (and `org.freedesktop.DBus.{Properties,Introspectable}.*` on `org.freedesktop.secrets`, blocking `org.gnome.keyring.*` and all other session bus services), and mounted **only** into `mypai-dagu` and `profiles.headless-agy` (**never** `mypai-dagu-local` or `mypai-dagu-cron`). [`workflows/dagu/config.yaml`](../workflows/dagu/config.yaml) passes `DBUS_SESSION_BUS_ADDRESS`, `XDG_RUNTIME_DIR`, `MYPAI_ROUTER_CLIENT_ID`, and `MYPAI_PARENT_CALL_ID` in `env_passthrough` so Dagu steps executing `agy-call --workflow` inherit the `mypai-dbus-secrets-proxy` socket address.
 
 ---
 
@@ -96,9 +99,9 @@ All local services use unprivileged ports in **`20000`–`29000`** (below Linux'
 | Port | Service | Status | Role |
 | ---: | :--- | :--- | :--- |
 | [`31337`](http://localhost:31337) | Pulse (`bun`, `mypai-pulse.service`, `mypai-core.slice`) | Active | Strictly hooks/observability HTTP server (`observability.ts`, VoiceServer, telemetry; job clocks retired to Dagu) |
-| [`22085`](http://localhost:22085/health) | `mypai-principal-gateway` (`mypai-gateway.service`, `mypai-io.slice`) | Active | Deterministic Principal I/O (GNOME Desktop + Signal), desktop bridge client (`/v1/mypai`, `/v1/proc`), Track 2 presence/delegated routing, `PARKED` queue, read-only `🏠 MyPAI Control Plane (:22085)` (`/ui`), generic named sessions (`0 MiB` when `idle`) |
-| [`22080`](http://localhost:22080/dagu) | `Dagu` v2.28.1 (`mypai-dagu.service`, `mypai-workflows.slice`) | Active | Workflow engine with native `base_path: "/dagu"` (Web UI, REST `/dagu/api/v1`, built-in `/dagu/mcp`), LifeOS & user scheduler (`local`/`cloud` queues); proxied with gateway UI auth at `:22085/dagu/` |
-| `5432` | PostgreSQL 18 (`pgvector` + `pgroonga`) | Active | `mypai_gateway` state, approvals, dedup, hybrid RRF chat recall (TCP wire protocol) |
+| [`22085`](http://localhost:22085/health) | `mypai-principal-gateway` (`mypai-gateway.service`, `mypai-io.slice`) | Active | Deterministic Principal I/O (GNOME Desktop + Signal), desktop bridge client (`/v1/mypai`, `/v1/proc`), Track 2 presence/delegated routing, `PARKED` queue, Work Board JIT dispatcher, turn telemetry (`/v1/telemetry/turns`), `🏠 MyPAI Control Plane (:22085)` (`/ui`), generic named sessions (`0 MiB` when `idle`) |
+| [`22080`](http://localhost:22080/dagu) | `Dagu` `v2.29.2` (`mypai-dagu.service`, `mypai-dagu-local.service`, `mypai-dagu-cron.service`, `mypai-workflows.slice`) | Active | Workflow engine (`experimental_connections: false`) with native `base_path: "/dagu"` (Web UI, REST `/dagu/api/v1`, built-in `/dagu/mcp`), 7 queues (`cron-local`, `intake-local`, `exec-local`, `plan-cloud`, `build-cloud`, `verify-cloud`, `ship-serial`) across 18 DAGs; proxied with gateway UI auth at `:22085/dagu/` |
+| `5432` | PostgreSQL 18 (`pgvector` + `pgroonga`) | Active | `mypai_gateway` state (`001`–`010`: approvals, asks, informs, dedup, hybrid RRF chat recall, UI sessions, turn telemetry, Work Board cards/evidence/events) |
 
 ### Host Inference & Integration Plane (`submodules/agents-shared`)
 
@@ -140,18 +143,18 @@ Hardware: AMD Radeon RX 7900 XTX (**24,560 MiB / 24 GiB** dGPU VRAM, `gfx1100` /
 ## 5. Model & Voice Plumbing
 
 - **LifeOS config pin (arbitrary-CWD):** [`omp/agent/lifeos-config.yml`](../omp/agent/lifeos-config.yml) (deployed to `$HOME/.omp/agent/lifeos-config.yml` alongside `WATCHDOG.{yml,md}` and passed by `bin/lifeos` via `--config ~/.omp/agent/lifeos-config.yml`) deep-merges over `~/.omp/agent/config.yml` from any caller `--cwd` or `$PWD`. It enables `advisor.enabled: true` + `skills.customDirectories: ["~/.omp/skills"]` and pins **all** `modelRoles` and `task.agentModelOverrides` (including `librarian`) plus retry fallback chains to local `llama.cpp` (`qwen3.8-flash-next`), guaranteeing zero `/USER` data or secret leakage to cloud models.
-- **STT (live):** `stt.provider: local` → `:21080/v1/audio/transcriptions` → `:20090` (`whisper-server`).
+- **STT (live):** `stt.provider: local` → `:21080/v1/audio/transcriptions` → `:20090` (`whisper-server`). Built-in `omp` STT forwards `model.headers` (`x-client-id`).
 - **TTS (live):**
 
   - `tts` tool command → `modelRoles.speech: llama.cpp/kokoro` → `:21080/v1/audio/speech` → `:20095` (`kokoro-onnx`, en `af_heart`, de `df_victoria`; pass `voice_id` explicitly).
   - `say` builtin v2 (`omp >= 19.0.0`) resolves the `speech` role chain (with bundled Phonon 31M as fallback), though `say -v` is not plumbed for `openai-speech` — use the `tts` tool command when selecting German voices.
-  - `LIFEOS/PULSE/VoiceServer/voice.ts` (overlay) routes local speech via `:21080` and plays via `pw-play → paplay → ffplay` (`VoiceCompletion.hook.ts` reads the bridge transcript mirror; `OMP_VOICE=0` disables it per launch, and `OMP_EPHEMERAL=1` automatically silences unattended ephemeral/Dagu/Pulse runs).
+  - `LIFEOS/PULSE/VoiceServer/voice.ts` (overlay) routes local speech via `:21080` (with `X-Client-Id: pulse`) and plays via `pw-play → paplay → ffplay` (`VoiceCompletion.hook.ts` reads the bridge transcript mirror; `OMP_VOICE=0` disables it per launch, and `OMP_EPHEMERAL=1` automatically silences unattended ephemeral/Dagu/Pulse runs).
 
 ---
 
-## 6. Scheduling: Dagu (`:22080`) & Pulse Retirement (Phase 5 M3)
+## 6. Scheduling: Dagu (`:22080`) & Pulse Retirement
 
-Scheduled LifeOS clocks and maintenance pipelines run in **Dagu (`:22080`)** (`workflows/dagu/dags/`, `queue: local` dispatched via `worker_selector` to `mypai-dagu-local`), while **Pulse (`:31337`)** serves strictly as the hooks/observability HTTP server (`observability.ts`, VoiceServer, telemetry APIs).
+Scheduled LifeOS clocks, maintenance pipelines, and Work Board stage DAGs run in **Dagu `v2.29.2` (`:22080`)** (`workflows/dagu/dags/`, 7 queues dispatched via `worker_selector` to `mypai-dagu-local` `tier=exec`, `mypai-dagu-cron` `tier=cron`, or `mypai-dagu`), while **Pulse (`:31337`)** serves strictly as the hooks/observability HTTP server (`observability.ts`, VoiceServer, telemetry APIs).
 
 ### Retired Background Poll & Pager Loops
 
@@ -159,7 +162,7 @@ Scheduled LifeOS clocks and maintenance pipelines run in **Dagu (`:22080`)** (`w
 - **Per-minute `statusline-refresh`:** Retired; the compiled Rust `statusline-fast` binary (`LIFEOS/STATUSLINE/fast/`) is built and `.proven` for low-overhead statusline rendering.
 - **Linux `SchedulerWatch` / `CloudPager` pagers:** Retired in `LIFEOS/PULSE/pulse.ts` on Linux (macOS `launchd` freeze/cloud pagers run only on `darwin` or when `LIFEOS_PULSE_PAGER=1` is explicitly set).
 
-The canonical scheduled DAG roster (`lifeos-*`, `daily-digest`, `multimodal-ingest`, `hybrid-coding`) and Dagu workflow helpers (`omp-call --workflow`, `agy-call --workflow`, `workflow-approval`, `workflow-inform`) are documented in [Services — Dagu Worker Routing & Scheduled DAGs](services.md#dagu-worker-routing-scheduled-dags).
+The canonical 18-DAG roster (10 scheduled/on-demand DAGs + 8 Work Board stage DAGs) and workflow helpers (`omp-call --workflow`, `agy-call --workflow`, `llm-call`, `local-media`, `codex-shim`, `board-stage`, `render-diff-html`, `lifeos-signal-harvest`, `workflow-approval`, `workflow-inform`) are documented in [Services — Dagu Worker Routing & DAGs](services.md#dagu-v2292-worker-routing-7-queue-topology-18-canonical-dags).
 
 ---
 
@@ -167,6 +170,7 @@ The canonical scheduled DAG roster (`lifeos-*`, `daily-digest`, `multimodal-inge
 
 Declined in `USER/MEMORY/STATE/capabilities.json` (gitignored, disk-local):
 
-- `codex` (needs OpenAI login; local models handle audits), `cloudflare` (no `CLOUDFLARE_API_TOKEN`), `fabric` (`-y` fixCmd is macOS-only; patterns run natively via bun), `interceptor` (macOS `.pkg` only; replaced by `omp` internal `browser` + Chrome native messaging host).
+- `cloudflare` (no `CLOUDFLARE_API_TOKEN`), `fabric` (`-y` fixCmd is macOS-only; patterns run natively via bun), `interceptor` (macOS `.pkg` only; replaced by `omp` internal `browser` + Chrome native messaging host).
+- **Local `codex` capability (`codex-shim`):** `codex` is backed 100% locally on-host by `bin/codex-shim` (`~/.local/bin/codex`) and synthetic `~/.codex/auth.json` (`0600`), mapping LifeOS `codex exec` calls (`REVIEW/Review.ts` `weekly-review` / `monthly-review`) onto isolated fail-local `omp -p` (`$LIFEOS_TOOLS_MODEL_NAME`, `MYPAI_ROUTER_CLIENT_ID=lifeos`) with zero OpenAI login or cloud egress.
 - Active subsystems: Pulse, Conduit, Vigil (records only, `VIGIL_SEND=off`), Observability, Hooks (`OmpHooksBridge`), Memory (Mnemopi), Router (`:21080`), Algorithm/ISA/Assay, Skills, Config/Sessions.
 - Inactive/macOS-only: `pulse-menubar`, iMessage/Tex, HealthKit, Conduit `appFocus` (requires X11/Wayland socket pass-through), Bunker monitor (maintainer-private; `DeployRegistrationGate` ported).

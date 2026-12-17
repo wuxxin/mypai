@@ -1,10 +1,10 @@
 # Principal Gateway Reference (`:22085`)
 
-Pure reference tables and formatting contracts for `mypai-principal-gateway` (`127.0.0.1:22085`). For architecture, Track 2 routing, `NamedSessionManager`, Desktop Bridge, and Control Plane UI design, see [Principal Gateway](principal-gateway.md).
+Pure reference tables and formatting contracts for `mypai-principal-gateway` (`127.0.0.1:22085`). For architecture, Track 2 routing, `NamedSessionManager`, Turn Telemetry, Work Board orchestration, Desktop Bridge, and Control Plane UI design, see [Principal Gateway](principal-gateway.md).
 
 ---
 
-## 1. CLI Helpers (`bin/principal-*` & `bin/workflow-*`)
+## 1. CLI Helpers (`bin/principal-*`, `bin/workflow-*`, `bin/board-stage`, `bin/lifeos-signal-harvest`)
 
 All gateway CLIs read `PRINCIPAL_GATEWAY_URL` (default `http://127.0.0.1:22085`) and `PRINCIPAL_GATEWAY_TOKEN` from the environment, default `--source` to `$MYPAI_CALLER_SOURCE`, and forward first-class session attribution (`--session-id` / `--session-title` / `--session-name` or `MYPAI_SESSION_ID` / `MYPAI_SESSION_TITLE`) via top-level JSON fields and headers:
 
@@ -14,8 +14,11 @@ All gateway CLIs read `PRINCIPAL_GATEWAY_URL` (default `http://127.0.0.1:22085`)
 | [`bin/principal-approval`](../bin/principal-approval) | Approval request (`POST /v1/approvals`) | `--title` (required), `--summary` / `-f`/`--file`, `--risk normal\|high`, `--mode wait\|async`, `--target-channel`, `--ttl-seconds`/`--ttl`, `--on-timeout park\|expire`, `--max-parked-seconds`, `--callback-url`, `--session-id`/`--session-title`/`--session-name`, `-k`/`--idempotency-key`; exits `0` on `approved`, `3` on non-approved `wait` |
 | [`bin/principal-ask`](../bin/principal-ask) | Structured or free-text ask (`POST /v1/asks`) | `-q`/`--question` / `-f`/`--file`, repeatable `-o`/`--option`, `--multi`, `--free-text`, `--default`, `--mode wait\|async`, `--target-channel`, `--ttl-seconds`/`--ttl`, `--on-timeout park\|expire`, `--max-parked-seconds`, `--session-id`/`--session-title`/`--session-name`, `-k`/`--idempotency-key` |
 | [`bin/principal-chat`](../bin/principal-chat) | Multi-surface terminal `principal-chat` REPL (`GET/POST /v1/chat/turns`, `GET /v1/chat/stream`) | Interactive REPL or `--once "msg"`, `--inform-id`, `--attach`, `--mode prompt\|steer\|follow_up`, `--history N` |
-| [`bin/workflow-inform`](../bin/workflow-inform) | Dagu wrapper over `principal-inform` | Sets `MYPAI_CALLER_TYPE=workflow`, `MYPAI_SESSION_ID=dagu:${DAG_NAME}:${DAG_RUN_ID}`, `MYPAI_SESSION_TITLE=${DAG_NAME} (${step})`, `--source dagu:${DAG_NAME}`, `--idempotency-key dagu:${DAG_NAME}:${DAG_RUN_ID}:${step}`, and `--field Run=${DAG_RUN_ID}` when `--title` is set (`--step`, `--dag`, `--run-id`) |
-| [`bin/workflow-approval`](../bin/workflow-approval) | Dagu wrapper over `principal-approval` | Sets `MYPAI_CALLER_TYPE=workflow`, `MYPAI_SESSION_ID=dagu:${DAG_NAME}:${DAG_RUN_ID}`, `MYPAI_SESSION_TITLE=${DAG_NAME} (${step_name})`, `--mode async`, `--ttl 3600`, `--source dagu:${DAG_NAME}`, `--idempotency-key dagu:${DAG_NAME}:${DAG_RUN_ID}:${step}`, and `--callback-url dagu://${DAG_NAME}/${DAG_RUN_ID}/${step}` (`--step`, `--risk`, `--ttl`) |
+| [`bin/workflow-inform`](../bin/workflow-inform) | Engine-neutral workflow wrapper over `principal-inform` | Sets `MYPAI_CALLER_SOURCE="$$/workflow"`, `MYPAI_CALLER_TYPE=workflow`, `MYPAI_SESSION_ID=workflow:${DAG_NAME}:${DAG_RUN_ID}`, `MYPAI_SESSION_TITLE=${DAG_NAME} (${step})`, `--source workflow:${DAG_NAME}`, `--idempotency-key workflow:${DAG_NAME}:${DAG_RUN_ID}:${step}`, and `--field Run=${DAG_RUN_ID}` when `--title` is set (`--step`, `--dag`, `--run-id`) |
+| [`bin/workflow-approval`](../bin/workflow-approval) | Engine-neutral workflow wrapper over `principal-approval` | Sets `MYPAI_CALLER_SOURCE="$$/workflow"`, `MYPAI_CALLER_TYPE=workflow`, `MYPAI_SESSION_ID=workflow:${DAG_NAME}:${DAG_RUN_ID}`, `MYPAI_SESSION_TITLE=${DAG_NAME} (${step_name})`, `--mode async`, `--ttl 3600`, `--source workflow:${DAG_NAME}`, `--idempotency-key workflow:${DAG_NAME}:${DAG_RUN_ID}:${step}`, and preserves `--callback-url dagu://${DAG_NAME}/${DAG_RUN_ID}/${step}` (`--step`, `--risk`, `--ttl`) |
+| [`bin/board-stage`](../bin/board-stage) | Typed CLI for all 8 Work Board stage DAGs + `daily-digest` | Subcommands: `authorize`, `complete`, `intake`, `plan`, `build`, `verify-deterministic`, `verify-audit`, `ship`, `list-ideas` (eliminates raw `curl`/`jq` glue in stage YAML) |
+| [`bin/render-diff-html`](../bin/render-diff-html) | Offline `Diff2HtmlUI` renderer (`tools/diff-renderer/`) | Renders unified `changes.patch` into self-contained `diff.html` (`--title`, `--output`) |
+| [`bin/lifeos-signal-harvest`](../bin/lifeos-signal-harvest) | Nightly Gateway signal harvester | Queries bounded 24h non-ephemeral events/done cards, writes `$LIFEOS_CWD/MEMORY/HARVEST/YYYY-MM-DD.md`, proposes `<= 3` `LOCAL` `Ideas` cards (`--dry-run` supported) |
 
 ```bash
 # Unified informs (tiers, structured fields, attachments, TTS voice notes)
@@ -61,39 +64,64 @@ principal-chat --once "Summarize unread informs from this morning"
 `BearerAuthMiddleware` (`src/mypai/gateway/api.py`) and `UiAuthManager` (`src/mypai/gateway/ui_auth.py`) enforce four distinct access boundaries (all failing closed with `503` when the required server-side token/password is unconfigured, `401` on missing credentials, and `403` on token/CSRF/Origin mismatch):
 
 - **Public health probe:** `GET /health` is unauthenticated.
-- **Gateway-only UI sessions (`/ui*` and `/dagu*`):** Authenticate the human principal via `PRINCIPAL_GATEWAY_UI_PASSWORD` (`kpxc://mypai/mypai@gateway-ui.localhost`, injected strictly into `services.mypai-gateway.secrets` in `mypai.yml`, never into agent sandboxes). Sessions persist in PostgreSQL (`principal_ui_sessions`) behind the `mypai_ui_session` cookie (`HttpOnly; SameSite=Strict; Path=/`) and per-session `csrf_token`. Mutating UI routes (`/ui/actions`, `/ui/presence`, `/ui/digest/deliver`, `/ui/digest/mark-read`, `/ui/logout`) require valid session cookie + constant-time `X-UI-CSRF` + strict `Origin` / `Sec-Fetch-Site: same-origin` checks (`403` on failure) and log every mutation to `principal_gateway_events` (`event_kind="ui_action"`, `source="ui"`, `channel="ui"`). Sandboxed agents carrying `PRINCIPAL_GATEWAY_TOKEN` receive `401` on `/ui*` and `/dagu*`.
-- **Gateway Bearer token (`PRINCIPAL_GATEWAY_TOKEN`):** Standard `/v1/*` routes used by agents, CLIs, Dagu, and `peers-mcp`.
+- **Gateway-only UI sessions (`/ui*` and `/dagu*`):** Authenticate the human principal via `PRINCIPAL_GATEWAY_UI_PASSWORD` (`kpxc://mypai/mypai@gateway-ui.localhost`, injected strictly into `services.mypai-gateway.secrets` in `mypai.yml`, never into agent sandboxes). Sessions persist in PostgreSQL (`principal_ui_sessions`) behind the `mypai_ui_session` cookie (`HttpOnly; SameSite=Strict; Path=/`) and per-session `csrf_token`. Mutating UI routes (`/ui/actions`, `/ui/presence`, `/ui/board/*`, `/ui/chat/*`, `/ui/logout`) require valid session cookie + constant-time `X-UI-CSRF` + strict `Origin` / `Sec-Fetch-Site: same-origin` checks (`403` on failure) and log every mutation to `principal_gateway_events` (`event_kind="ui_action"`, `source="ui"`, `channel="ui"`). Sandboxed agents carrying `PRINCIPAL_GATEWAY_TOKEN` receive `401` on `/ui*` and `/dagu*`.
+- **Gateway Bearer token (`PRINCIPAL_GATEWAY_TOKEN`):** Standard `/v1/*` and `/internal/board/*` routes used by agents, CLIs, Dagu, and `peers-mcp`. Internal board routes (`/internal/board/cards/{id}/authorize-stage`, `/internal/board/cards/{id}/stage-complete`) additionally enforce transactional Postgres Proof-of-Dispatch checks (`card.lane == lane`, `active_dagu_run_id == dagu_run_id`, stage status, and stage token).
 - **Desktop-bridge `callback.token` ONLY (5 routes):** `mypai-desktop-bridge` generates an atomic `0600` `callback.token` next to `desktop-bridge.sock`. The 5 callback routes marked **`Bridge callback.token`** below (`/v1/approvals/{id}/resolve`, `/v1/asks/{id}/answer`, `/v1/presence/desktop`, `/v1/desktop/dismissed`, `/v1/ui/tickets`) reject `PRINCIPAL_GATEWAY_TOKEN` callers with HTTP `403` so agents cannot forge desktop presence, resolve their own approvals/asks, or mint UI launch tickets. (`POST /v1/park` accepts either `PRINCIPAL_GATEWAY_TOKEN` or `callback.token` so the GTK4 `Later` button can park a single request.)
-- **Input hardening (`src/mypai/gateway/schemas.py` & `routes/`):**
+- **Input hardening (`src/mypai/gateway/schemas.py`, `board_schemas.py` & `routes/`):**
 
-  - **Reserved metadata stripping (`strip_reserved_metadata`):** Strips `system_op`, `delegation_verdict`, `was_parked`, `desktop_answers`, and `approver` from inbound `metadata` on `POST /v1/approvals` and `POST /v1/asks` so callers cannot bypass policy or inject privileged routing state.
+  - **Reserved metadata stripping (`strip_reserved_metadata`):** Strips `system_op`, `delegation_verdict`, `was_parked`, `desktop_answers`, and `approver` from inbound `metadata` on `POST /v1/approvals` and `POST /v1/asks`.
   - **`callback_url` allowlist (`validate_callback_url`):** Accepts only `dagu://<dag>/<run>/<step>` (≥3 segments, no `.`/`..`) or loopback `http://` (`127.0.0.1`, `localhost`, `::1`).
   - **`attachments[]` root allowlist (`validate_local_attachment_path` in `attachments.py`):** Resolves symlinks strictly and requires every local path in `POST /v1/informs` to be a regular file `<= max_attachment_bytes` inside `~/agent-shared`, gateway `inbox_dir`, `syncthing.inbox_dir`, or `attachments_dir`, ingesting it into `AttachmentStore` (`AT-<uuidv7>`).
   - **First-class session attribution (`resolve_session_meta`):** `POST /v1/{informs,approvals,asks,system/restart,system/upgrade}` accept top-level `session_id`, `session_title`, and `session_name` (headers `X-MyPAI-Session-{Id,Title,Name}` as fallback only).
-  - **Overview enrichment (`build_overview()` in `src/mypai/gateway/overview.py`):** Populates `session_id` and `session_title` across `agents[]` and `open_requests[]` using `PI_RPC_EMIT_TITLE=1` `setTitle` frames for active managed sessions, read-only `history.db` `session_titles` lookups (`read_omp_session_titles()`) for active sessions and `daemon.sock` mesh peers, and Dagu run metadata (`dagu:<name>:<dagRunId>` / workflow name).
+  - **Overview enrichment (`build_overview()` in `src/mypai/gateway/overview.py`):** Populates `session_id` and `session_title` across `agents[]` and `open_requests[]` using `PI_RPC_EMIT_TITLE=1` `setTitle` frames for active managed sessions, read-only `history.db` `session_titles` lookups, and workflow metadata; includes `oneoffs` (recent 50 `principal_turn_telemetry` rows), `counts.oneoffs`, `counts.chat_turns`, and `board` summary counts/caps.
 
 ### Route Reference
 
 | Method & Path | Auth | Behavior / Status Codes |
 | :--- | :---: | :--- |
 | `GET /health` | None | Minimal probe returning `{ok, db, channel, sse_connected, chat_state}` (`200` if DB reachable, else `503`) |
-| `GET /ui` | UI Cookie | Serves 5-tab interactive Control Plane HTML with embedded per-session `csrf_token` (`303` → `/ui/login` for browser HTML, `401` API, `404` disabled, `503` unset) |
+| `GET /ui` | UI Cookie | Serves 7-tab interactive Control Plane HTML (`News`, `Work Items`, `Approvals & Questions`, `Chat [N]`, `Sessions`, `Processes`, `Inference`) with embedded `csrf_token` (`303` → `/ui/login`, `401` API, `404` disabled, `503` unset) |
 | `GET /ui/login` | None | Serves KeePassXC-autofill login form for `mypai@gateway-ui.localhost` (`303` if already signed in, `404` / `503`) |
 | `POST /ui/login` | UI Password | Verifies username/password, inserts `principal_ui_sessions` row (`auth_method="password"`), sets `mypai_ui_session` cookie, logs `ui_action` (`200` JSON / `303` HTML, `401` invalid) |
 | `GET /ui/auth` | Launch Ticket | Consumes 30 s single-use `?ticket=...`, inserts `principal_ui_sessions` row (`auth_method="ticket"`), sets `mypai_ui_session` cookie, `303` redirect to `next` (`401` / `303` `?error=ticket_expired`) |
 | `POST /ui/logout` | UI Cookie + CSRF + Origin | Permanently deletes session row in PostgreSQL, clears `mypai_ui_session` cookie, logs `ui_action` (`200` / `401` / `403`) |
 | `GET /ui/overview` | UI Cookie | Authenticated overview JSON for `/ui` (`?include_host=0` skips heavy host probes; `200` / `401` / `404` / `503`) |
-| `GET /ui/events` | UI Cookie | Zero-polling SSE stream (`UiEventBus`: `approvals`, `asks`, `informs`, `chat`, `presence`, `events`; `25 s` keepalives; `200` / `401`) |
+| `GET /ui/events` | UI Cookie | Zero-polling SSE stream (`UiEventBus`: `approvals`, `asks`, `informs`, `chat`, `telemetry`, `board`, `presence`, `events`; `25 s` keepalives; `200` / `401`) |
 | `GET /ui/attachments/{id}` | UI Cookie | Serves cross-sandbox attachments with `X-Content-Type-Options: nosniff`, `Content-Security-Policy: sandbox`, inline allowlist for raster images/audio/video, `attachment` otherwise (`200` / `401` / `404`) |
 | `GET/POST /ui/chat/turns` | UI Cookie (+ CSRF/Origin on POST) | Interleaved `principal-chat` history (`?limit=50&before_id=...&session_id=...&q=...`) and UI turn submission (`source_channel="ui"`; `200` / `401` / `403` / `422`) |
 | `POST /ui/chat/attachments` | UI Cookie + CSRF + Origin | Multipart attachment upload stored in `AttachmentStore` (`owner_kind="upload"`; `201` / `401` / `403` / `422`) |
-| `POST /ui/actions` | UI Cookie + CSRF + Origin | Executes UI actions (`approve`, `deny`, `cancel_approval`, `answer_ask`, `cancel_ask`, `submit_surface`, `mark_inform_read`, `react_inform`, `toggle_work_complete`, `toggle_status_pad`, `park`, `unpark`, `set_dnd`) and logs `ui_action` (`200` / `400` / `401` / `403` / `409` / `422`) |
+| `POST /ui/actions` | UI Cookie + CSRF + Origin | Executes UI actions (`approve`, `deny`, `cancel_approval`, `answer_ask`, `cancel_ask`, `submit_surface`, `mark_inform_read`, `mark_all_informs_read`, `react_inform`, `toggle_work_complete`, `toggle_status_pad`, `park`, `unpark`, `set_dnd`) and logs `ui_action` (`200` / `400` / `401` / `403` / `409` / `422`) |
 | `POST /ui/presence` | UI Cookie + CSRF + Origin | Toggles manual DND from UI header and logs `ui_action` (`200` / `400` / `401` / `403` / `422`) |
+| `GET/POST /ui/board/cards` | UI Cookie (+ CSRF/Origin on POST) | Lists board cards (`?status=&lane=&limit=`) or creates new Work Board card (`200` / `201` / `401` / `403` / `422`) |
+| `GET/PATCH/DELETE /ui/board/cards/{card_id}` | UI Cookie (+ CSRF/Origin on write) | Reads, edits, or deletes a Work Board card (`WK-<uuidv7>` or `WK-xxxx` handle) |
+| `POST /ui/board/reorder` | UI Cookie + CSRF + Origin | Re-assigns backlog priority (`{ordered_ids: [...]}`) |
+| `POST /ui/board/cards/{card_id}/{action}` | UI Cookie + CSRF + Origin | Dispatches principal board transitions: `promote`, `approve-plan`, `ship`, `request-changes`, `replan`, `park`, `resume`, `lane` (with `confirm_downgrade: true` for `LOCAL -> CLOUD`) |
+| `GET /ui/board/cards/{card_id}/evidence/{pack_id}/diff.html` | UI Cookie | Path-traversal-guarded offline `Diff2HtmlUI` bundle served with `X-Frame-Options: SAMEORIGIN` and opaque-origin `Content-Security-Policy: sandbox allow-scripts; default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; frame-ancestors 'self';` (`200` / `401` / `403` / `404`) |
 | `GET /dagu` | UI Cookie | `307` redirect to `/dagu/` (`303` → `/ui/login?next=/dagu/` for browser HTML, `401` otherwise) |
 | `ANY /dagu/{path:path}` | UI Cookie (+ Origin on writes) | Authenticated pass-through reverse proxy to `127.0.0.1:22080/dagu/*` injecting `Authorization: Basic` server-side, stripping gateway `Cookie` and upstream `WWW-Authenticate`, and streaming SSE cleanly |
 | `POST /v1/ui/tickets` | **Bridge `callback.token`** | Mints 30 s single-use launch URL (`http://127.0.0.1:22085/ui/auth?ticket=...`); rejects `PRINCIPAL_GATEWAY_TOKEN` with `403` (`200` / `400` / `403` / `404` / `503`) |
-| `GET /v1/overview` | Bearer | Authenticated control-plane snapshot (daemons, presence, agents/sessions, approvals/asks, `mypai_units`, `mypai_procs`, deferred digest, events, RPC telemetry; `200`) |
-| `GET /v1/mypai` | Bearer | Proxies `mypai-desktop-bridge` `GET /v1/mypai` (`mypai.target` slices, targets, timers, services; `200` / `503`) |
+| `GET /v1/overview` | Bearer | Authenticated control-plane snapshot (daemons, presence, agents/sessions, approvals/asks, `mypai_units`, `mypai_procs`, events, `oneoffs`, `chat_turns`, `board`, RPC telemetry; `200`) |
+| `POST /v1/telemetry/turns` | Bearer | Monotonic UPSERT on `call_id` (`CL-<uuidv7>`) for one-off wrapper turns; publishes `"telemetry"` SSE event (`200` / `422` / `503`) |
+| `GET /v1/telemetry/turns` | Bearer | Queries non-expired turn telemetry (`?limit=50&source=&parent_call_id=&since=`; `200` / `422`) |
+| `GET /v1/board/cards` | Bearer | Lists Work Board cards (`?status=&lane=&limit=`; `200`) |
+| `POST /v1/board/cards` | Bearer | Creates Work Board card in `ideas` or `backlog` (supports `idempotency_key`; `201` / `200` idempotent / `422`) |
+| `GET /v1/board/summary` | Bearer | Returns Work Board column/lane counts, WIP caps, and `attention_count` (`200`) |
+| `POST /v1/board/reorder` | Bearer | Re-assigns backlog card priorities (`{ordered_ids: [...]}`; `200` / `422`) |
+| `GET/PATCH/DELETE /v1/board/cards/{card_id}` | Bearer | Reads, updates, or deletes a Work Board card (`WK-<uuidv7>` or `WK-xxxx` handle; `200` / `404` / `409`) |
+| `POST /v1/board/cards/{card_id}/promote` | Bearer | Promotes `ideas -> backlog` with optional lane/priority (`LOCAL -> CLOUD` requires `actor="principal"` + `confirm_downgrade=true`; `200` / `403` / `409`) |
+| `POST /v1/board/cards/{card_id}/approve-plan` | Bearer | Sets `plan_approved=TRUE` on `planned` card and wakes dispatcher (`200` / `404` / `409`) |
+| `POST /v1/board/cards/{card_id}/ship` | Bearer | Mints `AP-<uuidv7>` `approval_id`, transitions `review -> approved_to_ship`, wakes `ship-serial` (`200` / `404` / `409`) |
+| `POST /v1/board/cards/{card_id}/request-changes` | Bearer | Appends feedback event and returns `review -> planned` (`plan_approved=TRUE`, reusing existing worktree/branch; `200` / `409`) |
+| `POST /v1/board/cards/{card_id}/replan` | Bearer | Clears `plan_approved` and returns `review\|planned -> backlog` (`200` / `409`) |
+| `POST /v1/board/cards/{card_id}/park` | Bearer | Parks card (`reason: someday\|blocked\|paused-in-review`), stores `resume_status`, frees WIP slot (`200` / `409`) |
+| `POST /v1/board/cards/{card_id}/resume` | Bearer | Restores `resume_status` (or `backlog`) and wakes dispatcher (`200` / `409`) |
+| `POST /v1/board/cards/{card_id}/lane` | Bearer | Switches lane (`CLOUD -> LOCAL` allowed for agents/principal; `LOCAL -> CLOUD` requires `actor="principal"` + `confirm_downgrade=true`; `200` / `403` / `409`) |
+| `GET /v1/board/cards/{card_id}/evidence` | Bearer | Lists Evidence Packs (`EP-<uuidv7>`) for card (`200` / `404`) |
+| `GET /v1/board/cards/{card_id}/evidence/{pack_id}` | Bearer | Fetches single Evidence Pack (`200` / `404`) |
+| `GET /v1/board/cards/{card_id}/events` | Bearer | Lists append-only `board_events` audit entries for card (`200` / `404`) |
+| `POST /internal/board/cards/{card_id}/authorize-stage` | Bearer + Proof-of-Dispatch | Verifies `lane`, `active_dagu_run_id`, stage status, and stage token inside Postgres; returns `{ok: true, card, work_root}` (`200` / `403` / `409` / `422`) |
+| `POST /internal/board/cards/{card_id}/stage-complete` | Bearer + Proof-of-Dispatch | Atomically advances stage state, clears `active_dagu_run_id`, records `board_evidence_packs`/`board_events`, sends gate inform, wakes dispatcher (`200` / `403` / `409` / `422`) |
+| `GET /v1/mypai` | Bearer | Proxies `mypai-desktop-bridge` `GET /v1/mypai` (`mypai.target` units, slices, timers; `200` / `503`) |
 | `GET /v1/proc` | Bearer | Proxies `mypai-desktop-bridge` `GET /v1/proc` (`mypai.slice` cgroup process tree; `200` / `503`) |
 | `POST /v1/system/restart` | Bearer + `admin` | Opt-in (`system_ops.allow_agent_requests: true` + `X-MyPAI-Peers-Role: admin`) host preflight + `HIGH-RISK` approval (`202` / `403` / `422` / `503`) |
 | `POST /v1/system/upgrade` | Bearer + `admin` | Opt-in (`system_ops.allow_agent_requests: true` + `X-MyPAI-Peers-Role: admin`) host preflight + `preflight_digest` + `HIGH-RISK` approval (`202` / `403` / `422` / `503`) |
@@ -112,7 +140,7 @@ principal-chat --once "Summarize unread informs from this morning"
 | `GET /v1/approvals/{approval_id}` | Bearer | Fetches single approval (`200` / `404`) |
 | `POST /v1/approvals/{approval_id}/resolve` | **Bridge `callback.token`** | Atomically resolves pending approval (`approved\|denied\|cancelled`; `200` / `403` / `404` / `409` / `422`) |
 | `DELETE /v1/approvals/{approval_id}` | Bearer | Cancels pending approval (`resolved_by="api:cancel"`; `200` / `404` / `409`) |
-| `POST /v1/asks` | Bearer | Routes structured or free-text ask (`AK-<8 hex>`) via controller, `PARKED` (`202` + `async_follow_up`), GNOME Desktop, or Signal poll (`200` / `202` / `422` / `503`) |
+| `POST /v1/asks` | Bearer | Routes structured or free-text ask (`AK-<uuidv7>`) via controller, `PARKED` (`202` + `async_follow_up`), GNOME Desktop, or Signal poll (`200` / `202` / `422` / `503`) |
 | `GET /v1/asks` | Bearer | Lists asks (optional `?status=...`, limit 50; `200`) |
 | `GET /v1/asks/{ask_id}` | Bearer | Fetches single ask (`200` / `404`) |
 | `POST /v1/asks/{ask_id}/answer` | **Bridge `callback.token`** | Records desktop quick-pick or GTK4 dialog answer and wakes waiters (`200` / `403` / `409` / `422` / `503`) |
@@ -138,14 +166,21 @@ principal-chat --once "Summarize unread informs from this morning"
 
 | Command | Behavior |
 | :--- | :--- |
-| `/approve <number\|AP-ID> [note]` | Resolves pending approval (shorthand `/approve 75` or `/approve AP-75`) with optional trailing `note`; prints status + Dagu URL if already finalized |
-| `/deny <number\|AP-ID> [note]` | Denies pending approval with optional trailing `note` |
+| `/board` | Compact Work Board summary grouped by `Ideas`, `Needs Plan OK`, `Review`, and `Active` WIP |
+| `/board promote <id> [local\|cloud]` | Promotes `ideas -> backlog` (passing `cloud` confirms `LOCAL -> CLOUD` downgrade as principal) |
+| `/board ok <id>` | Approves a high-risk plan (`plan_approved=TRUE`) and wakes the dispatcher |
+| `/board ship <id>` | Approves `review -> approved_to_ship` (`AP-<uuidv7>`) and wakes `ship-serial` |
+| `/board changes <id> <feedback...>` | Records review feedback and returns `review -> planned` reusing the existing worktree/branch |
+| `/board park <id> [someday\|blocked\|paused-in-review]` | Parks card and immediately frees its WIP slot |
+| `/board resume <id>` | Resumes parked card to `resume_status` (or `backlog`) |
+| `/approve <handle\|AP-ID> [note]` | Resolves pending approval (shorthand `/approve 75` or `/approve AP-75`) with optional trailing `note`; prints status + Dagu URL if already finalized |
+| `/deny <handle\|AP-ID> [note]` | Denies pending approval with optional trailing `note` |
 | `/status` | Deterministic status report headed by the 4-bucket ribbon (`🤖 running(workflows)/idle \| 🔔 notifications · 🟡 approvals · ❓ asks · 💬 conversations`), chat state, open approvals/asks, active Dagu runs, `daemon.sock` peers, and `http://127.0.0.1:22080/dagu/` |
 | `/dnd [on\|off\|30m\|2h\|status]` | Inspects or toggles manual DND (`PrincipalPresenceState`); turning DND off unparks waiting requests |
 | `/park` | Manually parks active pending approvals/asks with paused TTLs |
 | `/unpark` | Resumes `PARKED` approvals/asks with a consolidated return banner |
 | `/approvals` | Lists open pending and parked approvals |
-| `/workflow [list\|<name> [params]]` | Alias `/run`. Lists Dagu DAGs grouped by queue or enqueues `<name>` (passing accompanying/grace-absorbed attachments as `INPUT_FILE=` and `INPUT_FILES=`) |
+| `/workflow [list\|<name> [params]]` | Alias `/run` / `/workflows`. Lists Dagu DAGs grouped by queue or enqueues `<name>` (passing accompanying/grace-absorbed attachments as `INPUT_FILE=` and `INPUT_FILES=`) |
 | `/system restart <unit>` \| `/system upgrade [target]` | Runs host preflight on `mypai-desktop-bridge` and opens mandatory `HIGH-RISK` (`cc_both`) approval before detached execution |
 | `/new` | Closes and resets the active `principal-chat` session for a fresh start |
 | `/stop` | Alias for `/abort` — immediately cancels an in-flight `principal-chat` RPC turn |
@@ -157,7 +192,7 @@ principal-chat --once "Summarize unread informs from this morning"
 | Token | Meaning | Source / Condition |
 | :---: | :--- | :--- |
 | `💎` | LifeOS | `source` starts with `lifeos` (and auto-sanitized leading `◆`) |
-| `🏠` | Local `omp` | `source` starts with `omp`, `claude-shim`, or `pulse` |
+| `🏠` | Local `omp` | `source` starts with `omp`, `claude-shim`, `codex-shim`, or `pulse` |
 | `☁️` | Cloud `agy` | `source` starts with `agy` or `antigravity` |
 | `⚡` | Workflow (`Dagu`) | `source` starts with `dagu` or `workflow` |
 | `🟡` | Normal pending approval | `risk == "normal"` |
@@ -171,32 +206,28 @@ principal-chat --once "Summarize unread informs from this morning"
 
 ## 5. PostgreSQL Schema (`:5432`, `mypai_gateway`)
 
-`GatewayDatabase` (`src/mypai/gateway/db.py`) manages an `asyncpg` pool (`min_size=2`, `max_size=10`), applies migrations `001`–`007` idempotently (`schema_migrations`), and listens on `LISTEN principal_approval_resolved`:
+`GatewayDatabase` (`src/mypai/gateway/db.py`) manages an `asyncpg` pool (`min_size=2`, `max_size=10`), applies migrations `001`–`010` idempotently (`schema_migrations`), and listens on `LISTEN request_resolved`:
 
 | Migration / Table | Role & Key Columns |
 | :--- | :--- |
-| [`001_initial.sql`](../src/mypai/gateway/migrations/001_initial.sql) → `principal_approval_seq` | Sequence generating `AP-01`, `AP-02`, ... |
-| `principal_inbound_dedup` | PK `(channel, sender_id, envelope_ts, event_kind)` deduplicates SSE reconnects & Syncthing drops |
-| `principal_outbound_dedup` | Caches `idempotency_key` for `10m` (`600 s`) to suppress duplicate outbound sends |
-| `principal_approvals` | Approval state machine (`id`, `source`, `risk`, `title`, `summary`, `sent_ts`, `mode`, `callback_url`, `status`, `note`, `resolved_by`, `metadata`, `expires_at`, `resolved_at`) |
-| `principal_conversation_seeds` | Proactive openers (`sent_ts`, `source`, `topic`, `message`, `context_ref` JSONB, `24h` TTL, `consumed_at`) |
-| `principal_pending_attachments` | Staged attachments (`file_path`, `mime_type`, `size_bytes`, `15m` TTL, `consumed_at`) |
-| `principal_chat_turns` | Chat turn ledger with `vector(1024)` HNSW cosine index + conditional `pgroonga` index |
-| `principal_chat_summaries` | Session summaries with `vector(1024)` HNSW cosine index + conditional `pgroonga` index |
-| [`002_polls.sql`](../src/mypai/gateway/migrations/002_polls.sql) → `principal_polls` | Initial poll table (renamed to `principal_asks` in `005`) |
+| [`001_initial.sql`](../src/mypai/gateway/migrations/001_initial.sql) → `principal_approval_seq` | Initial tables + sequence (`principal_inbound_dedup`, `principal_outbound_dedup`, `principal_approvals`, `principal_chat_turns`, `principal_chat_summaries` with `vector(1024)` HNSW + `pgroonga`) |
+| [`002_polls.sql`](../src/mypai/gateway/migrations/002_polls.sql) | Initial `principal_polls` (renamed to `principal_asks` in `005`) |
 | [`003_gateway_events.sql`](../src/mypai/gateway/migrations/003_gateway_events.sql) → `principal_gateway_events` | Operational event ledger (`event_kind`, `source`, `channel`, `summary`, `payload` JSONB, `created_at`, `expires_at` with `14 d` default TTL) |
-| [`004_routing_parked_deferred.sql`](../src/mypai/gateway/migrations/004_routing_parked_deferred.sql) | Adds `parked` state + nullable `expires_at`, `ttl_remaining_seconds`, `parked_at`, `delegated_to`, `delegation_verdict` JSONB, `desktop_notification_id`, `routing_target`, `kind`, `answer`; creates `principal_deferred_notifications` (`source`, `title`, `body`, `priority`, `payload`, `created_at`, `delivered_at`) |
-| [`005_neutral_asks.sql`](../src/mypai/gateway/migrations/005_neutral_asks.sql) → `principal_asks` | Renames `principal_polls` → `principal_asks` (`idx_principal_asks_{status_expires,sent_ts,parked}`), defaults `kind` to `'ask'`, reserves `ui_surface JSONB` for Phase 7 A2UI, and adds `caller_type` & `llm` (`cloud\|local`) to `principal_gateway_events` |
-| [`006_session_attribution.sql`](../src/mypai/gateway/migrations/006_session_attribution.sql) | Adds `session_id TEXT` and `session_title TEXT` columns across `principal_approvals`, `principal_asks`, `principal_gateway_events`, and `principal_deferred_notifications`, plus partial `WHERE session_id IS NOT NULL` indexes on approvals, asks, and events |
-| [`007_ui_sessions.sql`](../src/mypai/gateway/migrations/007_ui_sessions.sql) → `principal_ui_sessions` | Persistent `:22085/ui` sessions (`session_hash` PK, `csrf_token`, `pw_fingerprint` for automatic password-rotation invalidation, `auth_method` `password\|ticket`, `created_at`, `last_seen_at`, `expires_at` with `24h` default TTL and `idx_principal_ui_sessions_expires`) |
+| [`004_routing_parked_deferred.sql`](../src/mypai/gateway/migrations/004_routing_parked_deferred.sql) | Adds `parked` state, `ttl_remaining_seconds`, `delegated_to`, `delegation_verdict` |
+| [`005_neutral_asks.sql`](../src/mypai/gateway/migrations/005_neutral_asks.sql) → `principal_asks` | Renames `principal_polls` → `principal_asks`, adds `ui_surface JSONB` and `caller_type`/`llm` columns |
+| [`006_session_attribution.sql`](../src/mypai/gateway/migrations/006_session_attribution.sql) | Adds `session_id` and `session_title` across approvals, asks, and events |
+| [`007_ui_sessions.sql`](../src/mypai/gateway/migrations/007_ui_sessions.sql) → `principal_ui_sessions` | Persistent `:22085/ui` sessions (`session_hash` PK, `csrf_token`, `pw_fingerprint`, `auth_method`, `expires_at`) |
+| [`008_phase8_unified_io.sql`](../src/mypai/gateway/migrations/008_phase8_unified_io.sql) | Creates `principal_informs` (`IN-`), `principal_attachments` (`AT-`), `principal_message_refs`, and `principal_gateway_state` (migrating & dropping legacy `principal_deferred_notifications` & `principal_conversation_seeds`); adds `source_channel` on `principal_chat_turns` |
+| [`009_phase9_turn_telemetry.sql`](../src/mypai/gateway/migrations/009_phase9_turn_telemetry.sql) → `principal_turn_telemetry` | Ephemeral wrapper turn telemetry (`call_id` `CL-<uuidv7>`, `parent_call_id`, `source`, `caller_type`, `client_id`, `lane`, `runner`, `model`, `session_id`, `status`, token counts, `duration_ms`, `expires_at` `7 days` TTL pruned hourly) |
+| [`010_phase9_work_board.sql`](../src/mypai/gateway/migrations/010_phase9_work_board.sql) | Creates `board_cards` (`WK-<uuidv7>`, `chk_lane`, `chk_runner_lane`, stage handoff tokens `plan_id` `PL-`, `latest_evidence_id` `EP-`, `approval_id` `AP-`, `active_dagu_run_id`), `board_evidence_packs` (`EP-<uuidv7>`), and `board_events` (`BIGSERIAL` append-only audit log) |
 
 ### Database Reset & Embedding Re-init
 
 ```bash
-# Quick wipe: keep schema & extensions, clear test rows, reset AP-1 sequence
+# Quick wipe: keep schema & extensions, clear test rows
 systemctl --user stop mypai-gateway.service
 psql -h 127.0.0.1 -p 5432 -U postgres -d mypai_gateway -c \
-  "TRUNCATE principal_approvals, principal_asks, principal_chat_turns, principal_chat_summaries, principal_conversation_seeds, principal_deferred_notifications, principal_gateway_events, principal_inbound_dedup, principal_outbound_dedup, principal_pending_attachments, principal_ui_sessions RESTART IDENTITY; ALTER SEQUENCE principal_approval_seq RESTART WITH 1;"
+  "TRUNCATE board_events, board_evidence_packs, board_cards, principal_turn_telemetry, principal_informs, principal_attachments, principal_message_refs, principal_approvals, principal_asks, principal_chat_turns, principal_chat_summaries, principal_gateway_events, principal_inbound_dedup, principal_outbound_dedup, principal_pending_attachments, principal_ui_sessions RESTART IDENTITY; ALTER SEQUENCE principal_approval_seq RESTART WITH 1;"
 systemctl --user start mypai-gateway.service
 
 # Full drop & recreate (required when changing vector(1024) dimension in 001_initial.sql)
@@ -204,32 +235,32 @@ systemctl --user stop mypai-gateway.service
 psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -c "DROP DATABASE IF EXISTS mypai_gateway;"
 psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -c "CREATE DATABASE mypai_gateway;"
 psql -h 127.0.0.1 -p 5432 -U postgres -d mypai_gateway -c "CREATE EXTENSION IF NOT EXISTS vector; CREATE EXTENSION IF NOT EXISTS pgroonga;"
-systemctl --user start mypai-gateway.service   # auto-applies 001..007 migrations
+systemctl --user start mypai-gateway.service   # auto-applies 001..010 migrations
 ```
 
 ---
 
 ## 6. Verified GNOME Shell 51.1 & Signal Formatting Limits
 
-### GNOME Shell 51.1 (`org.freedesktop.Notifications`) & `format_for_gnome()`
+### GNOME Shell 51.1 (`org.freedesktop.Notifications`) & `format_for_desktop()`
 
 Verified against GNOME Shell 51.1 (`messageList.js`, `notificationDaemon.js`, `util.js`):
 
-| Constraint / Rule | Upstream / `format_for_gnome()` Behavior |
+| Constraint / Rule | Upstream / `format_for_desktop()` Behavior |
 | :--- | :--- |
 | **Hard grapheme & button caps** | `MAX_TITLE_LENGTH = 150` graphemes, `MAX_BODY_LENGTH = 850` graphemes, `MAX_NOTIFICATION_BUTTONS = 3` action buttons |
 | **Banner width & expansion** | `.notification-banner { width: 34em; }` (`Pango.WrapMode.WORD_CHAR`, ~55–60 chars/line); collapsed shows **1 line** (`...`), expanded reveals up to `DEFAULT_EXPAND_LINES = 6` (~330–360 chars) |
 | **Newline flattening** | `Message.set title` and `Message.set body` replace every `\n` with `' '` |
 | **Markup asymmetry (`Util.fixMarkup`)** | `title` uses `fixMarkup(text, false)` (plain text only — never XML-escape `&`); `body` uses `fixMarkup(text, true)` (allows `<b>`, `<i>`, `<u>`, XML entities, and `URLHighlighter`) |
-| **Title & emoji safety** | `format_for_gnome()` (`src/mypai/gateway/formatting.py`) strips Markdown and leading color emojis from the `<= 40`-char unescaped title (`Noto Color Emoji` scales to ~96px in `.message-title`), mapping icons via `resolve_gnome_icon()` to native Adwaita `app_icon` names (`emblem-ok-symbolic`, `dialog-warning`, `dialog-error`, `dialog-question`, `mail-unread`, `dialog-information`) |
+| **Title & emoji safety** | `format_for_desktop()` (`src/mypai/gateway/formatting.py`) strips Markdown and leading color emojis from the `<= 40`-char unescaped title (`Noto Color Emoji` scales to ~96px in `.message-title`), mapping icons via `resolve_gnome_icon()` to native Adwaita `app_icon` names (`emblem-ok-symbolic`, `dialog-warning`, `dialog-error`, `dialog-question`, `mail-unread`, `dialog-information`) |
 | **Two-state body layout** | Line 1 holds a `<= 60`-char standalone punchline for the 1-line collapsed banner; lines 2+ use `• ` items so details stay delimited after `\n` → `' '` flattening; capped at `GNOME_BODY_MAX_CHARS = 360` and XML-escaped via `html.escape(..., quote=False)` |
 
-### Signal (`signal-cli-rest-api` v0.102)
+### Signal (`signal-cli` `0.14.10+` JSON-RPC + SSE)
 
 | Constraint / Feature | Gateway & Client Contract |
 | :--- | :--- |
 | **Fold & chunking** | Signal Desktop/Mobile fold messages behind "Weiterlesen" past ~`750–800` chars (~18 lines); gateway chunks outbound payloads at `3,500` chars on paragraph/newline/space boundaries (reopening ```` ``` ```` fences with `[i/n]`) |
-| **Styled text (`text_mode: "styled"`)** | UTF-16 parser (`textstyleparser.go`) supports `**bold**`, `*italic*`, `~strikethrough~`, `` `monospace` ``, and `||spoiler||`; `format_markdown_for_signal()` maps `#` headings → `**bold**`, lists → `•`, rules → `───`, `[label](url)` → `label (url)`, and `<details>` → `**Title**\n||Body||` (escaping embedded `||` as `¦¦`) |
+| **Styled text (`textStyle`)** | UTF-16 Markdown parser (`format_markdown_for_signal()`) supports `**bold**`, `*italic*`, `~strikethrough~`, `` `monospace` ``, and `||spoiler||`; maps `#` headings → `**bold**`, lists → `•`, rules → `───`, `[label](url)` → `label (url)`, and `<details>` → `**Title**\n||Body||` (escaping embedded `||` as `¦¦`) |
 | **URL linkification** | Signal Desktop linkifies `https://...`, bare domains, and `http://127.0.0.1:<port>/...` **but skips `http://localhost:<port>/...`** (Signal Mobile linkifies all) |
 | **Character sanitization** | `sanitize_signal_text()` replaces leading LifeOS Black Diamond `◆` (`U+25C6`) with `💎` |
-| **Polls, reactions & media** | JSON-RPC `sendPollCreate`/`sendPollTerminate` + `DELETE /v1/remote-delete/{account}`; `POST`/`DELETE /v1/reactions/{account}`; `PUT`/`DELETE /v1/typing-indicator/{account}`; `POST /v1/receipts/{account}`; `base64_attachments` (`data:<MIME>;filename=<NAME>;base64,<DATA>`); `mp3` (`audio/mpeg`) for universal TTS playback |
+| **Polls, reactions & media** | JSON-RPC `sendPollCreate`/`sendPollTerminate`/`remoteDelete`; `sendReaction`/`sendTyping`/`sendReceipt`; RFC 2397 `data:<MIME>;filename=<NAME>;base64,<DATA>` attachments; `mp3` (`audio/mpeg`) for universal TTS playback |
