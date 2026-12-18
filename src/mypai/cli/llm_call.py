@@ -26,6 +26,7 @@ from typing import Any
 import httpx
 
 from mypai.cli.common import normalize_router_base_url
+from mypai.cli.omp_call import resolve_omp_cloud_model
 from mypai.cli.shim_common import is_cloud_provider_prefix
 from mypai.cli.telemetry import TurnTelemetry, resolve_telemetry_source
 from mypai.defaults import DEFAULT_LOCAL_CHAT_MODEL
@@ -604,7 +605,7 @@ def _run_cloud(
             if not path.is_file():
                 raise LlmCallError(f"Image file not found: {path}")
             cmd.extend(["--omp-arg", f"@{path}"])
-        default_model = opts.model or "omp-cloud"
+        default_model = opts.model or resolve_omp_cloud_model(env)
 
     try:
         proc = subprocess.run(
@@ -663,7 +664,10 @@ def main(
         initial_model = (
             resolve_local_model(opts.model, opts.role, environ=env)
             if opts.lane == "local"
-            else (opts.model or opts.runner)
+            else (
+                opts.model
+                or (resolve_omp_cloud_model(env) if opts.runner == "omp" else opts.runner)
+            )
         )
     except LlmCallError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

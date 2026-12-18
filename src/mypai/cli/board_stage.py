@@ -159,6 +159,21 @@ def _normalize_lane(raw: str, *, allow_auto: bool = False) -> str:
     return cleaned
 
 
+def _resolve_stage_llm_lane(card_lane: BoardLane, requested_llm_lane: str | None) -> BoardLane:
+    """Resolve the LLM execution lane for plan/verify stages (fail-closed for LOCAL cards)."""
+    requested = _normalize_lane(requested_llm_lane or "AUTO", allow_auto=True)
+    if card_lane == "LOCAL":
+        if requested == "CLOUD":
+            raise BoardStageError(
+                "Refusing --llm-lane CLOUD for a LOCAL card "
+                "(private data must never leave local inference)"
+            )
+        return "LOCAL"
+    if requested == "LOCAL":
+        return "LOCAL"
+    return "CLOUD"
+
+
 def _read_json_file(path: Path) -> dict[str, Any]:
     if not path.is_file():
         raise BoardStageError(f"JSON file not found: {path}")
@@ -542,6 +557,8 @@ def cmd_plan(args: argparse.Namespace, *, env: Mapping[str, str]) -> dict[str, A
     lane = cast(BoardLane, _normalize_lane(args.lane))
     card = _read_json_file(Path(args.card_json))
     runner = validate_lane_runner(lane, args.runner or card.get("runner"))
+    effective_llm_lane = _resolve_stage_llm_lane(lane, getattr(args, "llm_lane", None))
+    effective_llm_runner = "lifeos-local" if effective_llm_lane == "LOCAL" else runner
     work_root = Path(args.work_root)
 
     feedback = ""
@@ -569,8 +586,8 @@ def cmd_plan(args: argparse.Namespace, *, env: Mapping[str, str]) -> dict[str, A
     plan_cwd = Path(repo_path_str).expanduser() if repo_path_str else None
     source = f"workflow:plan-{'local' if lane == 'LOCAL' else 'cloud'}"
     parsed = _run_llm_json(
-        lane=lane,
-        runner=runner,
+        lane=effective_llm_lane,
+        runner=effective_llm_runner,
         schema=PLAN_JSON_SCHEMA,
         system_prompt="You are a Principal Work Board planner. Return only strict JSON matching the schema. Do not modify files or run shell commands.",
         user_prompt=prompt,
@@ -600,6 +617,7 @@ def cmd_plan(args: argparse.Namespace, *, env: Mapping[str, str]) -> dict[str, A
         "card_id": args.card_id,
         "lane": lane,
         "runner": runner,
+        "plan_llm_lane": effective_llm_lane,
         "goal": goal,
         "acceptance_criteria": criteria,
         "test_commands": test_commands,
@@ -950,13 +968,6 @@ def cmd_verify_deterministic(args: argparse.Namespace, *, env: Mapping[str, str]
             )
         )
 
-    if not command_results:
-        test_status: TestStatus = "none"
-    elif all(r.exit_code == 0 for r in command_results):
-        test_status = "pass"
-    else:
-        test_status = "fail"
-
     patch_text = ""
     files_changed = 0
     insertions = 0
@@ -964,8 +975,9 @@ def cmd_verify_deterministic(args: argparse.Namespace, *, env: Mapping[str, str]
 
     base_sha = (args.base_sha or (card or {}).get("base_commit_sha") or "").strip()
     build_sha = (args.build_sha or (card or {}).get("build_commit_sha") or "").strip()
+    worktree_is_git = _is_git_dir(worktree_dir, env)
 
-    if _is_git_dir(worktree_dir, env):
+    if worktree_is_git:
         if base_sha and build_sha:
             diff_range = f"{base_sha}..{build_sha}"
             patch_text = _run_git(worktree_dir, ["diff", diff_range], env=env).stdout
@@ -977,6 +989,29 @@ def cmd_verify_deterministic(args: argparse.Namespace, *, env: Mapping[str, str]
                 worktree_dir, ["show", "--format=", "--numstat", build_sha], env=env
             ).stdout
             files_changed, insertions, deletions = _parse_numstat(numstat)
+
+    is_coding_card = bool(str((card or {}).get("repo_path") or "").strip()) or worktree_is_git
+    if is_coding_card and (not patch_text.strip() or files_changed == 0):
+        detail = (
+            "No code changes found in worktree diff "
+            f"(base_sha={base_sha or 'none'}, build_sha={build_sha or 'none'}, "
+            f"files_changed={files_changed})."
+        )
+        command_results.append(
+            TestCommandResult(
+                command="git diff (non-empty diff check)",
+                exit_code=1,
+                duration_ms=0,
+                output_excerpt=detail,
+            )
+        )
+
+    if not command_results:
+        test_status: TestStatus = "none"
+    elif all(r.exit_code == 0 for r in command_results):
+        test_status = "pass"
+    else:
+        test_status = "fail"
 
     patch_path = evidence_dir / "changes.patch"
     patch_path.write_text(patch_text, encoding="utf-8")
@@ -1042,6 +1077,8 @@ def cmd_verify_audit(args: argparse.Namespace, *, env: Mapping[str, str]) -> dic
         else None
     )
     runner = validate_lane_runner(lane, args.runner or (card or {}).get("runner"))
+    effective_llm_lane = _resolve_stage_llm_lane(lane, getattr(args, "llm_lane", None))
+    effective_llm_runner = "lifeos-local" if effective_llm_lane == "LOCAL" else runner
 
     plan = _read_json_file(work_root / "plans" / f"{args.plan_id}.json")
     test_raw = _read_json_file(evidence_dir / "test-evidence.json")
@@ -1071,7 +1108,8 @@ def cmd_verify_audit(args: argparse.Namespace, *, env: Mapping[str, str]) -> dic
     prompt = (
         f"You are an independent fresh-context verifier auditing Work Board card {short_handle(args.card_id)}.\n"
         f"Evaluate EVERY acceptance criterion strictly against the deterministic test evidence and diff/deliverable.\n"
-        f"NEVER mark PASS without direct supporting evidence; use UNVERIFIED when evidence is missing or inconclusive.\n\n"
+        f"NEVER mark PASS without direct supporting evidence; use UNVERIFIED when evidence is missing or inconclusive.\n"
+        f"If test_status is 'fail' or a coding card has an empty diff (files_changed == 0), goal_status MUST be 'fail'.\n\n"
         f"Goal:\n{plan.get('goal', '')}\n\n"
         f"Acceptance Criteria:\n{criteria_list}\n\n"
         f"Deterministic Test Evidence JSON:\n{json.dumps(test_payload.model_dump(), indent=2)}\n\n"
@@ -1082,8 +1120,8 @@ def cmd_verify_audit(args: argparse.Namespace, *, env: Mapping[str, str]) -> dic
 
     source = f"workflow:verify-{'local' if lane == 'LOCAL' else 'cloud'}"
     parsed = _run_llm_json(
-        lane=lane,
-        runner=runner,
+        lane=effective_llm_lane,
+        runner=effective_llm_runner,
         schema=GOAL_AUDIT_JSON_SCHEMA,
         system_prompt=(
             "You are a strict, independent Evidence Pack verifier. "
@@ -1102,6 +1140,26 @@ def cmd_verify_audit(args: argparse.Namespace, *, env: Mapping[str, str]) -> dic
         goal_payload.criteria,
     )
 
+    expected_criteria = [
+        str(c).strip() for c in (plan.get("acceptance_criteria") or []) if str(c).strip()
+    ]
+    if expected_criteria and not goal_payload.criteria:
+        goal_payload.goal_status = "fail"
+        empty_note = (
+            "Audit returned zero criteria verdicts despite plan acceptance_criteria; "
+            "goal_status hard-capped to 'fail'."
+        )
+        if empty_note not in goal_payload.notes:
+            goal_payload.notes.append(empty_note)
+    if test_payload.test_status == "fail":
+        goal_payload.goal_status = "fail"
+        fail_note = (
+            "Deterministic verification failed (test_status='fail'); "
+            "goal_status hard-capped to 'fail'."
+        )
+        if fail_note not in goal_payload.notes:
+            goal_payload.notes.append(fail_note)
+
     _write_json_file(evidence_dir / "goal-evidence.json", goal_payload.model_dump())
     (evidence_dir / "goal-evidence.md").write_text(
         _render_goal_evidence_md(args.card_id, attempt_no, goal_payload),
@@ -1112,6 +1170,7 @@ def cmd_verify_audit(args: argparse.Namespace, *, env: Mapping[str, str]) -> dic
     summary_json: dict[str, Any] = {
         "goal": goal_payload.model_dump(),
         "tests": test_payload.model_dump(),
+        "audit_llm_lane": effective_llm_lane,
         "summary": goal_payload.summary,
         "criteria": [c.model_dump() for c in goal_payload.criteria],
         "notes": list(goal_payload.notes),
@@ -1329,6 +1388,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_plan.add_argument("--work-root", required=True)
     p_plan.add_argument("--card-json", required=True)
     p_plan.add_argument("--runner", default=None)
+    p_plan.add_argument("--llm-lane", default="AUTO")
     p_plan.add_argument("--output-payload", default=None)
 
     p_build = sub.add_parser("build", help="Execute approved plan in isolated worktree")
@@ -1363,6 +1423,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_vaud.add_argument("--evidence-dir", required=True)
     p_vaud.add_argument("--build-sha", default=None)
     p_vaud.add_argument("--runner", default=None)
+    p_vaud.add_argument("--llm-lane", default="AUTO")
     p_vaud.add_argument("--card-json", default=None)
     p_vaud.add_argument("--output-payload", default=None)
 

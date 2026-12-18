@@ -823,3 +823,322 @@ def test_bin_board_stage_launcher_help() -> None:
     assert "authorize" in proc.stdout
     assert "verify-deterministic" in proc.stdout
     assert "verify-audit" in proc.stdout
+
+
+def test_verify_empty_diff_and_failing_tests_hard_cap_goal_status_fail(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo_dir = tmp_path / "repo"
+    base_sha = _init_git_repo(repo_dir)
+    card_id = new_work_card_id()
+    work_root = tmp_path / "cloud" / card_id
+    wt_dir = work_root / "worktree"
+    plan_id = "PL-01945a2b-3333-7aaa-8bbb-00000011c0de"
+    (work_root / "plans").mkdir(parents=True, exist_ok=True)
+    (work_root / "plans" / f"{plan_id}.json").write_text(
+        json.dumps(
+            {
+                "plan_id": plan_id,
+                "card_id": card_id,
+                "goal": "Modify app.txt",
+                "acceptance_criteria": ["app.txt has changes"],
+                "test_commands": ["true"],
+                "risk_level": "low",
+                "files_to_touch": ["app.txt"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo_dir),
+            "worktree",
+            "add",
+            "-b",
+            f"mypai/board/{short_handle(card_id)}",
+            str(wt_dir),
+            base_sha,
+        ],
+        check=True,
+        capture_output=True,
+    )
+
+    card_file = tmp_path / "card.json"
+    card_file.write_text(
+        json.dumps(
+            {
+                "id": card_id,
+                "title": "Empty diff coding card",
+                "lane": "CLOUD",
+                "runner": "omp-cloud",
+                "repo_path": str(repo_dir),
+                "base_commit_sha": base_sha,
+                "build_commit_sha": base_sha,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    fake_render = _make_executable(
+        tmp_path / "fake-render-diff-html",
+        "#!/usr/bin/env bash\n"
+        'out=""\n'
+        "while [[ $# -gt 0 ]]; do\n"
+        '  case "$1" in -o|--output) out="$2"; shift 2;; --title) shift 2;; *) shift;; esac\n'
+        "done\n"
+        'printf "<!doctype html><body>empty</body>\\n" > "$out"\n',
+    )
+    # Audit LLM falsely claims PASS despite empty diff / test_status == "fail"
+    fake_llm_overoptimistic = _make_executable(
+        tmp_path / "fake-llm-pass",
+        "#!/usr/bin/env bash\n"
+        "cat >/dev/null\n"
+        'printf \'%s\\n\' \'{"parsed":{"goal_status":"pass","summary":"Looks good","criteria":[{"criterion":"app.txt has changes","verdict":"PASS","evidence":"trust me"}],"notes":[]}}\'\n',
+    )
+    env = {
+        **os.environ,
+        "MYPAI_RENDER_DIFF_BIN": str(fake_render),
+        "MYPAI_LLM_CALL_BIN": str(fake_llm_overoptimistic),
+    }
+
+    rc_det = board_stage.main(
+        [
+            "verify-deterministic",
+            "--card-id",
+            card_id,
+            "--lane",
+            "CLOUD",
+            "--work-root",
+            str(work_root),
+            "--plan-id",
+            plan_id,
+            "--attempt-no",
+            "1",
+            "--base-sha",
+            base_sha,
+            "--build-sha",
+            base_sha,
+            "--card-json",
+            str(card_file),
+        ],
+        env=env,
+    )
+    assert rc_det == 0
+    det_out = json.loads(capsys.readouterr().out)
+    assert det_out["files_changed"] == 0
+    assert det_out["test_status"] == "fail"
+    assert any(
+        "non-empty diff check" in c["command"] and c["exit_code"] == 1 for c in det_out["commands"]
+    )
+
+    payload_out = tmp_path / "verify-payload.json"
+    rc_aud = board_stage.main(
+        [
+            "verify-audit",
+            "--card-id",
+            card_id,
+            "--lane",
+            "CLOUD",
+            "--runner",
+            "omp-cloud",
+            "--llm-lane",
+            "LOCAL",
+            "--work-root",
+            str(work_root),
+            "--plan-id",
+            plan_id,
+            "--attempt-no",
+            "1",
+            "--evidence-dir",
+            det_out["evidence_dir"],
+            "--build-sha",
+            base_sha,
+            "--card-json",
+            str(card_file),
+            "--output-payload",
+            str(payload_out),
+        ],
+        env=env,
+    )
+    assert rc_aud == 0
+    capsys.readouterr()
+    aud = json.loads(payload_out.read_text(encoding="utf-8"))
+    assert aud["test_status"] == "fail"
+    assert aud["goal_status"] == "fail"
+    assert aud["summary_json"]["audit_llm_lane"] == "LOCAL"
+    assert any("hard-capped to 'fail'" in n for n in aud["summary_json"]["notes"])
+
+
+def test_hybrid_local_plan_and_verify_for_cloud_card_and_local_privacy_guard(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    card_id = new_work_card_id()
+    work_root = tmp_path / "cloud" / card_id
+    card_file = tmp_path / "cloud-card.json"
+    card_file.write_text(
+        json.dumps(
+            {
+                "id": card_id,
+                "title": "Hybrid cloud build card",
+                "description": "Plan locally, build on cloud, verify locally",
+                "lane": "CLOUD",
+                "runner": "omp-cloud",
+                "risk_level": "low",
+            }
+        ),
+        encoding="utf-8",
+    )
+    llm_args_log = tmp_path / "llm-args.log"
+    fake_llm = _make_executable(
+        tmp_path / "fake-llm-record",
+        "#!/usr/bin/env bash\n"
+        f'printf "%s\\n" "$*" >> "{llm_args_log}"\n'
+        "cat >/dev/null\n"
+        'if [[ "$*" == *"workflow:plan-cloud"* ]]; then\n'
+        '  printf \'%s\\n\' \'{"parsed":{"goal":"Implement feature","acceptance_criteria":["Criterion 1"],"test_commands":[],"risk_level":"low","files_to_touch":[]}}\'\n'
+        "else\n"
+        '  printf \'%s\\n\' \'{"parsed":{"goal_status":"pass","summary":"Verified locally","criteria":[{"criterion":"Criterion 1","verdict":"PASS","evidence":"confirmed"}],"notes":[]}}\'\n'
+        "fi\n",
+    )
+    env = {**os.environ, "MYPAI_LLM_CALL_BIN": str(fake_llm)}
+
+    # 1. CLOUD card with --llm-lane LOCAL uses llm-call --local
+    plan_payload_path = tmp_path / "plan-payload.json"
+    rc_plan = board_stage.main(
+        [
+            "plan",
+            "--card-id",
+            card_id,
+            "--lane",
+            "CLOUD",
+            "--runner",
+            "omp-cloud",
+            "--llm-lane",
+            "LOCAL",
+            "--work-root",
+            str(work_root),
+            "--card-json",
+            str(card_file),
+            "--output-payload",
+            str(plan_payload_path),
+        ],
+        env=env,
+    )
+    assert rc_plan == 0
+    capsys.readouterr()
+    plan_payload = json.loads(plan_payload_path.read_text(encoding="utf-8"))
+    saved_plan = json.loads(Path(plan_payload["plan_path"]).read_text(encoding="utf-8"))
+    assert saved_plan["lane"] == "CLOUD"
+    assert saved_plan["runner"] == "omp-cloud"
+    assert saved_plan["plan_llm_lane"] == "LOCAL"
+
+    # Prepare passing deterministic evidence for verify-audit
+    ev_dir = work_root / "evidence" / "1"
+    ev_dir.mkdir(parents=True, exist_ok=True)
+    (ev_dir / "changes.patch").write_text("", encoding="utf-8")
+    (ev_dir / "test-evidence.json").write_text(
+        json.dumps(
+            {
+                "test_status": "none",
+                "commands": [],
+                "files_changed": 0,
+                "insertions": 0,
+                "deletions": 0,
+                "diff_html_path": str(ev_dir / "diff.html"),
+                "patch_path": str(ev_dir / "changes.patch"),
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc_aud = board_stage.main(
+        [
+            "verify-audit",
+            "--card-id",
+            card_id,
+            "--lane",
+            "CLOUD",
+            "--runner",
+            "omp-cloud",
+            "--llm-lane",
+            "LOCAL",
+            "--work-root",
+            str(work_root),
+            "--plan-id",
+            plan_payload["plan_id"],
+            "--attempt-no",
+            "1",
+            "--evidence-dir",
+            str(ev_dir),
+            "--card-json",
+            str(card_file),
+        ],
+        env=env,
+    )
+    assert rc_aud == 0
+    aud_out = json.loads(capsys.readouterr().out)
+    assert aud_out["goal_status"] == "pass"
+    assert aud_out["summary_json"]["audit_llm_lane"] == "LOCAL"
+
+    logged_calls = llm_args_log.read_text(encoding="utf-8").splitlines()
+    assert len(logged_calls) == 2
+    assert all("--local" in line and "--cloud" not in line for line in logged_calls)
+
+    # 2. LOCAL card MUST fail closed if --llm-lane CLOUD is ever passed
+    local_card_file = tmp_path / "local-card.json"
+    local_card_file.write_text(
+        json.dumps(
+            {
+                "id": card_id,
+                "title": "Private local card",
+                "description": "Private LifeOS data",
+                "lane": "LOCAL",
+                "runner": "lifeos-local",
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc_refuse_plan = board_stage.main(
+        [
+            "plan",
+            "--card-id",
+            card_id,
+            "--lane",
+            "LOCAL",
+            "--llm-lane",
+            "CLOUD",
+            "--work-root",
+            str(work_root),
+            "--card-json",
+            str(local_card_file),
+        ],
+        env=env,
+    )
+    assert rc_refuse_plan == 1
+    assert "Refusing --llm-lane CLOUD" in capsys.readouterr().err
+
+    rc_refuse_audit = board_stage.main(
+        [
+            "verify-audit",
+            "--card-id",
+            card_id,
+            "--lane",
+            "LOCAL",
+            "--llm-lane",
+            "CLOUD",
+            "--work-root",
+            str(work_root),
+            "--plan-id",
+            plan_payload["plan_id"],
+            "--attempt-no",
+            "1",
+            "--evidence-dir",
+            str(ev_dir),
+            "--card-json",
+            str(local_card_file),
+        ],
+        env=env,
+    )
+    assert rc_refuse_audit == 1
+    assert "Refusing --llm-lane CLOUD" in capsys.readouterr().err

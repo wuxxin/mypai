@@ -4,6 +4,7 @@ params:
   - CARD_ID: ""
   - LANE: "CLOUD"
   - RUNNER: "agy"
+  - PLAN_LANE: "LOCAL"
 
 preconditions:
   - condition: 'test -n "${CARD_ID}"'
@@ -49,7 +50,7 @@ steps:
   - name: generate_plan
     depends:
       - guard_ready
-    description: "Generate structured plan JSON under work_root/plans/PL-*.json"
+    description: "Generate structured plan JSON under work_root/plans/PL-*.json (default LOCAL planner)"
     timeout_sec: 300
     run: |
       set -euo pipefail
@@ -57,6 +58,7 @@ steps:
         --card-id "${CARD_ID}" \
         --lane CLOUD \
         --runner "${RUNNER:-agy}" \
+        --llm-lane "${PLAN_LANE:-LOCAL}" \
         --work-root "${WORK_ROOT}" \
         --card-json "${WORK_ROOT}/.runs/${DAG_RUN_ID}/card.json" \
         --output-payload "${WORK_ROOT}/.runs/${DAG_RUN_ID}/payload.json"

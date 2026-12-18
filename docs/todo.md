@@ -43,8 +43,6 @@ Phase 10 (`M0`–`M3` + Closing Gate: Strata `v0.2.33` + `wave32` + `strata-q4-l
 
 ## Phase 11 / Polish Follow-ups
 
-- **Work Board `park` Dagu abort:** `board.py` `park` should cleanly abort active Dagu `building`/`verifying` runs so crash-reconciliation does not fight manual Dagu aborts.
-- **Work Board `lane=cloud` default model selection:** When `lane=cloud` dispatches via `omp`, automatically select a cloud default model (e.g., DeepSeek / Flash) rather than falling back to local defaults.
 - **Optional AUR fixes if revisiting voice or model candidates:**
   - `parakeet.cpp`: wire `ggml_backend_load_all()` against `libggml-git-hip` dynamic backend loading.
   - `pocket-tts.cpp-git`: rebuild against `onnxruntime-opt-rocm 1.29.0`.

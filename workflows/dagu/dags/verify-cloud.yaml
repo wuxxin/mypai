@@ -6,6 +6,7 @@ params:
   - BUILD_COMMIT_SHA: ""
   - LANE: "CLOUD"
   - RUNNER: "agy"
+  - VERIFY_LANE: "LOCAL"
 
 preconditions:
   - condition: 'test -n "${CARD_ID}"'
@@ -71,7 +72,7 @@ steps:
   - name: verify_audit
     depends:
       - verify_deterministic
-    description: "Step 2 fresh-context acceptance-criteria audit via llm-call --cloud"
+    description: "Step 2 fresh-context acceptance-criteria audit (default LOCAL cross-model via llm-call)"
     timeout_sec: 600
     run: |
       set -euo pipefail
@@ -79,6 +80,7 @@ steps:
         --card-id "${CARD_ID}" \
         --lane CLOUD \
         --runner "${RUNNER:-agy}" \
+        --llm-lane "${VERIFY_LANE:-LOCAL}" \
         --work-root "${WORK_ROOT}" \
         --plan-id "${PLAN_ID}" \
         --attempt-no auto \

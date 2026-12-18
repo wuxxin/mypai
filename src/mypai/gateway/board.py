@@ -255,6 +255,7 @@ class BoardService:
         *,
         informs: InformService | None = None,
         channel: ChannelAdapter | None = None,
+        workflows: Any = None,
         event_bus: UiEventBus | None = None,
         on_wake_dispatcher: Callable[[], Any] | None = None,
     ) -> None:
@@ -262,6 +263,7 @@ class BoardService:
         self._db = db
         self._informs = informs
         self._channel = channel
+        self._workflows = workflows
         self._event_bus = event_bus
         self._on_wake_dispatcher = on_wake_dispatcher
         self._bg_tasks: set[asyncio.Task[Any]] = set()
@@ -910,12 +912,16 @@ class BoardService:
         req: BoardParkRequest,
         *,
         actor: str = "principal",
+        stop_active_run: bool = True,
     ) -> dict[str, Any]:
         row = await self._resolve_card_row(handle_or_id)
         card_id = str(row["id"])
         card_short = short_handle(card_id)
         if row["status"] == "done":
             raise BoardConflictError(f"Card {card_short} is already 'done' and cannot be parked")
+
+        prev_dag = str(row.get("active_dagu_dag") or "").strip()
+        prev_run_id = str(row.get("active_dagu_run_id") or "").strip()
 
         resume_status = _resume_status_for(str(row["status"]), row.get("resume_status"))
         updated = await self._db.update_board_card(
@@ -931,16 +937,42 @@ class BoardService:
         if updated is None:
             raise BoardNotFoundError(f"Work Board card not found: {card_id}")
 
+        aborted_dagu_run = False
+        abort_error: str | None = None
+        if stop_active_run and prev_dag and prev_run_id and self._workflows is not None:
+            stop_fn = getattr(self._workflows, "stop_dag_run", None)
+            if callable(stop_fn):
+                try:
+                    aborted_dagu_run = bool(await stop_fn(prev_dag, prev_run_id))
+                except Exception as exc:
+                    abort_error = str(exc)[:300]
+                    log.warning(
+                        "Failed to stop active Dagu run %s/%s while parking %s: %s",
+                        prev_dag,
+                        prev_run_id,
+                        card_short,
+                        exc,
+                    )
+
+        event_payload: dict[str, Any] = {
+            "from_status": row["status"],
+            "reason": req.reason,
+            "resume_status": resume_status,
+        }
+        if req.note:
+            event_payload["note"] = req.note
+        if prev_dag and prev_run_id:
+            event_payload["previous_dagu_dag"] = prev_dag
+            event_payload["previous_dagu_run_id"] = prev_run_id
+            event_payload["aborted_dagu_run"] = aborted_dagu_run
+            if abort_error:
+                event_payload["abort_error"] = abort_error
+
         await self._record_event(
             card_id,
             actor=actor,
             event_type="card_parked",
-            payload={
-                "from_status": row["status"],
-                "reason": req.reason,
-                "resume_status": resume_status,
-                **({"note": req.note} if req.note else {}),
-            },
+            payload=event_payload,
         )
         self._publish(
             {

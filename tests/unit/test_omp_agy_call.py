@@ -441,3 +441,87 @@ def test_models_yml_and_voice_ts_x_client_id_contracts() -> None:
         REPO_ROOT / "src" / "omp-lifeos-overlay" / "LIFEOS" / "PULSE" / "VoiceServer" / "voice.ts"
     ).read_text(encoding="utf-8")
     assert '"X-Client-Id": "pulse"' in voice_ts
+
+
+def test_omp_call_cloud_injects_default_model_and_respects_overrides(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    home, _ = _setup_fake_home_with_lifeos(tmp_path)
+    fake_omp = _make_fake_bin(tmp_path, "omp")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("SANDBOX_NAME", "mypai")
+    monkeypatch.setenv("PI_OMP_PATH", str(fake_omp))
+    monkeypatch.delenv("PRINCIPAL_GATEWAY_TOKEN", raising=False)
+    monkeypatch.delenv("MYPAI_OMP_CLOUD_MODEL", raising=False)
+
+    seen_cmds: list[list[str]] = []
+
+    def _fake_run(
+        cmd: list[str],
+        *,
+        input: str | None = None,
+        env: dict[str, str],
+        capture_output: bool = False,
+        text: bool = False,
+        check: bool = False,
+    ) -> subprocess.CompletedProcess[str]:
+        seen_cmds.append(list(cmd))
+        payload = json.dumps(
+            {
+                "type": "message_end",
+                "message": {
+                    "role": "assistant",
+                    "provider": "deepseek",
+                    "model": "deepseek-flash",
+                    "content": [{"type": "text", "text": "ok"}],
+                    "usage": {"input": 5, "cacheRead": 0, "cacheWrite": 0, "output": 2},
+                    "stopReason": "stop",
+                },
+            }
+        )
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=payload + "\n", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    # 1. --cloud without --model injects DEFAULT_OMP_CLOUD_MODEL (deepseek/deepseek-flash)
+    rc1 = omp_call.main(["--cloud", "--workflow", "Hello cloud"])
+    assert rc1 == 0, capsys.readouterr().err
+    capsys.readouterr()
+    assert "--model" in seen_cmds[-1]
+    assert seen_cmds[-1][seen_cmds[-1].index("--model") + 1] == "deepseek/deepseek-flash"
+
+    # 2. MYPAI_OMP_CLOUD_MODEL env override takes effect when caller omits --model
+    monkeypatch.setenv("MYPAI_OMP_CLOUD_MODEL", "deepseek/deepseek-v4-pro")
+    rc2 = omp_call.main(["--cloud", "--workflow", "Hello override"])
+    assert rc2 == 0, capsys.readouterr().err
+    capsys.readouterr()
+    assert seen_cmds[-1][seen_cmds[-1].index("--model") + 1] == "deepseek/deepseek-v4-pro"
+
+    # 3. Explicit --model or -m is preserved without injecting a duplicate --model
+    rc3 = omp_call.main(["--cloud", "--workflow", "--model", "deepseek/deepseek-v4-flash", "Hi"])
+    assert rc3 == 0, capsys.readouterr().err
+    capsys.readouterr()
+    assert seen_cmds[-1].count("--model") == 1
+    assert seen_cmds[-1][seen_cmds[-1].index("--model") + 1] == "deepseek/deepseek-v4-flash"
+
+    # 4. --local never injects the cloud default model
+    rc4 = omp_call.main(["--local", "--workflow", "Hello local"])
+    assert rc4 == 0, capsys.readouterr().err
+    capsys.readouterr()
+    assert "--model" not in seen_cmds[-1]
+
+    # 5. Interactive/RPC exec path also injects cloud default model
+    exec_args: list[str] = []
+
+    def _fake_execvpe(file: str, args: list[str], env: dict[str, str]) -> None:
+        exec_args.extend(args)
+        raise _ExecIntercepted
+
+    monkeypatch.delenv("MYPAI_OMP_CLOUD_MODEL", raising=False)
+    monkeypatch.setattr(os, "execvpe", _fake_execvpe)
+    with pytest.raises(_ExecIntercepted):
+        omp_call.main(["--cloud", "--rpc"])
+    assert "--model" in exec_args
+    assert exec_args[exec_args.index("--model") + 1] == "deepseek/deepseek-flash"

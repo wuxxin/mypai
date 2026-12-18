@@ -8,7 +8,12 @@ import logging
 from typing import TYPE_CHECKING, Any, cast
 
 from mypai.gateway.board import BoardService
-from mypai.gateway.board_schemas import STAGE_QUEUE_BY_DAG, BoardLane, BoardStage
+from mypai.gateway.board_schemas import (
+    STAGE_QUEUE_BY_DAG,
+    BoardLane,
+    BoardParkRequest,
+    BoardStage,
+)
 from mypai.gateway.config import GatewayConfig
 from mypai.gateway.db import GatewayDatabase
 from mypai.gateway.ids import generate_uuidv7
@@ -20,13 +25,13 @@ log = logging.getLogger(__name__)
 
 _LOCAL_EXEC_DAGS = frozenset({"verify-local", "build-local", "plan-local"})
 _ACTIVE_DAGU_STATUS_LABELS = frozenset({"running", "queued", "waiting", "not_started"})
-_TERMINAL_FAIL_STATUS_LABELS = frozenset(
-    {"failed", "error", "aborted", "cancelled", "canceled", "rejected"}
-)
+_TERMINAL_ABORT_STATUS_LABELS = frozenset({"aborted", "cancelled", "canceled"})
+_TERMINAL_FAIL_STATUS_LABELS = frozenset({"failed", "error", "rejected"})
 _TERMINAL_SUCCEED_STATUS_LABELS = frozenset({"succeeded", "success", "finished", "partial_success"})
 # Dagu v2 integer status codes: 0=not_started, 1=running, 2=failed, 3=aborted, 4=succeeded, 5=queued, 6=waiting, 7=rejected
 _ACTIVE_DAGU_STATUS_CODES = frozenset({0, 1, 5, 6})
-_FAIL_DAGU_STATUS_CODES = frozenset({2, 3, 7})
+_ABORT_DAGU_STATUS_CODES = frozenset({3})
+_FAIL_DAGU_STATUS_CODES = frozenset({2, 7})
 _SUCCEED_DAGU_STATUS_CODES = frozenset({4})
 
 
@@ -56,7 +61,7 @@ def _infer_stage_from_card(card: dict[str, Any]) -> BoardStage:
 
 
 def _classify_dagu_run_state(run_info: dict[str, Any] | None) -> tuple[str, str]:
-    """Return ('active'|'failed', reason) for a Dagu GET /api/v1/dag-runs/{name}/{id} response."""
+    """Return ('active'|'aborted'|'failed', reason) for a Dagu GET /api/v1/dag-runs/{name}/{id} response."""
     if run_info is None:
         return "failed", "Dagu run not found (HTTP 404)"
 
@@ -66,6 +71,8 @@ def _classify_dagu_run_state(run_info: dict[str, Any] | None) -> tuple[str, str]
 
     if label in _ACTIVE_DAGU_STATUS_LABELS:
         return "active", ""
+    if label in _TERMINAL_ABORT_STATUS_LABELS:
+        return "aborted", f"Dagu run aborted ('{label}')"
     if label in _TERMINAL_FAIL_STATUS_LABELS:
         return "failed", f"Dagu run ended with status '{label}'"
     if label in _TERMINAL_SUCCEED_STATUS_LABELS:
@@ -73,6 +80,8 @@ def _classify_dagu_run_state(run_info: dict[str, Any] | None) -> tuple[str, str]
 
     if code in _ACTIVE_DAGU_STATUS_CODES:
         return "active", ""
+    if code in _ABORT_DAGU_STATUS_CODES:
+        return "aborted", f"Dagu run aborted (status code {code})"
     if code in _FAIL_DAGU_STATUS_CODES:
         return "failed", f"Dagu run ended with status code {code}"
     if code in _SUCCEED_DAGU_STATUS_CODES:
@@ -198,7 +207,15 @@ class BoardDispatcher:
                 continue
 
             state, reason = _classify_dagu_run_state(run_info)
-            if state == "failed":
+            if state == "aborted":
+                await self._board.park_card(
+                    str(card["id"]),
+                    BoardParkRequest(reason="someday", note=reason),
+                    actor="dispatcher",
+                    stop_active_run=False,
+                )
+                reconciled += 1
+            elif state == "failed":
                 stage = _infer_stage_from_card(card)
                 await self._board.fail_active_stage(
                     card,

@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -30,7 +31,15 @@ from mypai.cli.shim_common import (
     parse_omp_events,
 )
 from mypai.cli.telemetry import PARENT_CALL_ID_ENV, TurnTelemetry
-from mypai.defaults import default_lifeos_cwd, default_lifeos_dir
+from mypai.defaults import DEFAULT_OMP_CLOUD_MODEL, default_lifeos_cwd, default_lifeos_dir
+
+
+def resolve_omp_cloud_model(env: Mapping[str, str] | None = None) -> str:
+    """Resolve the default cloud model for ``omp-call --cloud`` when caller omits ``-m``/``--model``."""
+    source = os.environ if env is None else env
+    override = (source.get("MYPAI_OMP_CLOUD_MODEL") or "").strip()
+    return override or DEFAULT_OMP_CLOUD_MODEL
+
 
 _EPHEMERAL_SYMLINKS = (
     "models.yml",
@@ -453,6 +462,14 @@ def main(argv: list[str] | None = None) -> int:
     if opts.session_id:
         cmd.append(f"--session-id={opts.session_id}")
 
+    explicit_model = _extract_flag_value(
+        [*opts.extra_omp_args, *opts.passthrough], ("-m", "--model")
+    )
+    resolved_model = explicit_model
+    if opts.llm_mode == "cloud" and not explicit_model:
+        resolved_model = resolve_omp_cloud_model(env)
+        cmd.extend(["--model", resolved_model])
+
     # Ephemeral or workflow mode uses a managed tempdir and subprocess.run so cleanup is guaranteed.
     if opts.ephemeral or opts.workflow:
         tmpdir = Path(tempfile.mkdtemp(prefix="omp-ephemeral-"))
@@ -469,9 +486,7 @@ def main(argv: list[str] | None = None) -> int:
                 prompt_file.write_text(prompt_text, encoding="utf-8")
                 cmd.extend(["--append-system-prompt", str(prompt_file)])
 
-            req_model = _extract_flag_value(
-                [*opts.extra_omp_args, *opts.passthrough], ("-m", "--model")
-            )
+            req_model = resolved_model
             telemetry = TurnTelemetry(
                 runner="omp-call",
                 lane="local" if opts.llm_mode == "local" else "cloud",

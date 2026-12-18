@@ -11,7 +11,7 @@ import pytest
 
 from mypai.gateway.board import BoardService
 from mypai.gateway.board_dispatcher import BoardDispatcher
-from mypai.gateway.board_schemas import BoardCardCreateRequest
+from mypai.gateway.board_schemas import BoardCardCreateRequest, BoardParkRequest
 from mypai.gateway.config import BoardConfig, GatewayConfig
 from mypai.gateway.events import UiEventBus
 from mypai.gateway.workflow import DaguWorkflowTrigger
@@ -29,8 +29,16 @@ class _FakeWorkflows:
         }
         self.dag_runs: dict[tuple[str, str], dict[str, Any] | None] = {}
         self.enqueued: list[dict[str, Any]] = []
+        self.stopped: list[tuple[str, str]] = []
         self.fail_enqueue: bool = False
         self.fail_list_queues: bool = False
+
+    async def stop_dag_run(self, name: str, run_id: str) -> bool:
+        self.stopped.append((name, run_id))
+        if (name, run_id) in self.dag_runs:
+            self.dag_runs[(name, run_id)] = {"statusLabel": "aborted", "status": 3}
+            return True
+        return False
 
     async def list_queues(self) -> dict[str, dict[str, int]]:
         if self.fail_list_queues:
@@ -90,8 +98,8 @@ def _make_stack(
     )
     db = InMemoryBoardDb()
     bus = UiEventBus()
-    board = BoardService(cfg, cast(Any, db), event_bus=bus)
     wf = _FakeWorkflows()
+    board = BoardService(cfg, cast(Any, db), workflows=wf, event_bus=bus)
     dispatcher = BoardDispatcher(cfg, cast(Any, db), board, wf, event_bus=bus)
     return dispatcher, board, db, wf
 
@@ -379,3 +387,121 @@ async def test_dispatcher_fails_closed_when_dagu_queues_unreachable(tmp_path: Pa
     assert out["dispatched"] == []
     assert (await board.get_card(card["id"]))["status"] == "backlog"
     assert (await board.get_card(card["id"]))["active_dagu_run_id"] is None
+
+
+@pytest.mark.asyncio
+async def test_dagu_stop_dag_run_and_park_card_aborts_active_run(tmp_path: Path) -> None:
+    seen: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.method, request.url.path))
+        if request.url.path == "/api/v1/dag-runs/build-cloud/wb-active/stop":
+            return httpx.Response(200, json={})
+        if request.url.path == "/api/v1/dag-runs/build-cloud/wb-gone/stop":
+            return httpx.Response(404, json={"message": "not found"})
+        return httpx.Response(500)
+
+    cfg = GatewayConfig(dagu_base_url="http://127.0.0.1:22080")
+    client = httpx.AsyncClient(
+        base_url=f"{cfg.dagu_base_url}/",
+        transport=httpx.MockTransport(handler),
+    )
+    dagu = DaguWorkflowTrigger(cfg, client=client)
+    try:
+        assert await dagu.stop_dag_run("build-cloud", "wb-active") is True
+        assert await dagu.stop_dag_run("build-cloud", "wb-gone") is False
+        assert seen == [
+            ("POST", "/api/v1/dag-runs/build-cloud/wb-active/stop"),
+            ("POST", "/api/v1/dag-runs/build-cloud/wb-gone/stop"),
+        ]
+    finally:
+        await client.aclose()
+
+    dispatcher, board, db, wf = _make_stack(tmp_path)
+    card = await board.create_card(
+        BoardCardCreateRequest(
+            title="Park active build", description="d", lane="CLOUD", status="backlog"
+        )
+    )
+    await db.update_board_card(
+        card["id"],
+        {
+            "status": "building",
+            "plan_id": "PL-1",
+            "plan_approved": True,
+            "active_dagu_dag": "build-cloud",
+            "active_dagu_run_id": "wb-run-park",
+        },
+    )
+    wf.dag_runs[("build-cloud", "wb-run-park")] = {"statusLabel": "running", "status": 1}
+
+    parked = await board.park_card(card["id"], BoardParkRequest(reason="someday", note="user stop"))
+    assert parked["status"] == "parked"
+    assert parked["park_reason"] == "someday"
+    assert parked["resume_status"] == "planned"
+    assert parked["active_dagu_run_id"] is None
+    assert wf.stopped == [("build-cloud", "wb-run-park")]
+
+    events = await board.list_events(card["id"])
+    park_ev = next(e for e in events if e["event_type"] == "card_parked")
+    assert park_ev["payload"]["aborted_dagu_run"] is True
+    assert park_ev["payload"]["previous_dagu_run_id"] == "wb-run-park"
+
+    # Subsequent dispatcher tick must NOT re-dispatch the parked card
+    tick_out = await dispatcher.tick()
+    assert tick_out["dispatched"] == []
+
+
+@pytest.mark.asyncio
+async def test_manual_dagu_abort_reconciles_to_parked_without_auto_restart(tmp_path: Path) -> None:
+    dispatcher, board, db, wf = _make_stack(tmp_path)
+
+    card1 = await board.create_card(
+        BoardCardCreateRequest(title="Abort label", description="d", lane="CLOUD", status="backlog")
+    )
+    await db.update_board_card(
+        card1["id"],
+        {
+            "status": "building",
+            "plan_id": "PL-1",
+            "plan_approved": True,
+            "active_dagu_dag": "build-cloud",
+            "active_dagu_run_id": "wb-aborted-1",
+        },
+    )
+    wf.dag_runs[("build-cloud", "wb-aborted-1")] = {"statusLabel": "aborted", "status": 3}
+
+    card2 = await board.create_card(
+        BoardCardCreateRequest(
+            title="Abort code 3", description="d", lane="CLOUD", status="backlog"
+        )
+    )
+    await db.update_board_card(
+        card2["id"],
+        {
+            "status": "verifying",
+            "plan_id": "PL-2",
+            "plan_approved": True,
+            "active_dagu_dag": "verify-cloud",
+            "active_dagu_run_id": "wb-aborted-2",
+        },
+    )
+    wf.dag_runs[("verify-cloud", "wb-aborted-2")] = {"status": 3}
+
+    out = await dispatcher.tick()
+    assert out["reconciled"] == 2
+    assert out["dispatched"] == []
+    # Already aborted in Dagu -> dispatcher should NOT call stop_dag_run again
+    assert wf.stopped == []
+
+    after1 = await board.get_card(card1["id"])
+    assert after1["status"] == "parked"
+    assert after1["park_reason"] == "someday"
+    assert after1["resume_status"] == "planned"
+    assert after1["attempt_count"] == 0
+
+    after2 = await board.get_card(card2["id"])
+    assert after2["status"] == "parked"
+    assert after2["park_reason"] == "someday"
+    assert after2["resume_status"] == "planned"
+    assert after2["attempt_count"] == 0

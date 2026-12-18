@@ -128,6 +128,7 @@ def build_app(
         db,
         informs=informs,
         channel=channel,
+        workflows=workflows,
         event_bus=event_bus,
     )
     board_dispatcher = BoardDispatcher(

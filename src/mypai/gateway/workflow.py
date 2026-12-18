@@ -356,6 +356,28 @@ class DaguWorkflowTrigger:
             return details
         return data
 
+    async def stop_dag_run(self, name: str, run_id: str) -> bool:
+        """Terminate an active Dagu run via POST /api/v1/dag-runs/{name}/{dagRunId}/stop.
+
+        Returns True when Dagu accepted the termination (2xx), or False when the run
+        was already finished or missing (HTTP 400/404/409). Raises on transient/5xx errors.
+        """
+        enc_name = quote(name.strip(), safe="")
+        enc_run = quote(run_id.strip(), safe="")
+        if not enc_name or not enc_run:
+            return False
+        resp = await self._client.post(f"api/v1/dag-runs/{enc_name}/{enc_run}/stop")
+        if resp.status_code in (400, 404, 409):
+            log.info(
+                "Dagu run %s/%s already stopped or missing (HTTP %d)",
+                name,
+                run_id,
+                resp.status_code,
+            )
+            return False
+        resp.raise_for_status()
+        return True
+
     async def list_queues(self) -> dict[str, dict[str, int]]:
         """Query Dagu's /api/v1/queues endpoint and return per-queue running/queued counts."""
         resp = await self._client.get("api/v1/queues")

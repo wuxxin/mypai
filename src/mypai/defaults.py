@@ -43,6 +43,9 @@ DEFAULT_TTS_VOICE = "af_heart"
 DEFAULT_EMBED_MODEL = "qwen3-embedding"
 DEFAULT_IMAGE_MODEL = "z-image-turbo"
 
+# Default cloud models
+DEFAULT_OMP_CLOUD_MODEL = "deepseek/deepseek-flash"
+
 # Operational timeouts, TTLs, and retry backoffs
 DEFAULT_HTTP_TIMEOUT_SECONDS = 30.0
 DEFAULT_APPROVAL_TTL_SECONDS = 300
