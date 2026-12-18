@@ -98,6 +98,10 @@ def build_board_routes(ctx: GatewayContext) -> list[Route]:
             )
         return None
 
+    def _ensure_board_publish(action: str, payload: dict[str, Any] | None = None) -> None:
+        if getattr(ctx.board, "_event_bus", None) is not ctx.event_bus:
+            ctx.event_bus.publish("board", {"action": action, **(payload or {})})
+
     async def list_cards(request: Request) -> JSONResponse:
         err = _require_board()
         if err is not None:
@@ -135,6 +139,7 @@ def build_board_routes(ctx: GatewayContext) -> list[Route]:
             card = await ctx.board.create_card(req, actor=_api_actor(request))
         except BoardError as exc:
             return _board_error_response(exc)
+        _ensure_board_publish("created", {"card_id": card.get("id")})
         return JSONResponse({"ok": True, "card": card}, status_code=201, headers=_NO_STORE)
 
     async def board_summary(_request: Request) -> JSONResponse:
@@ -161,6 +166,7 @@ def build_board_routes(ctx: GatewayContext) -> list[Route]:
             cards = await ctx.board.reorder_backlog(req.ordered_ids, actor=_api_actor(request))
         except BoardError as exc:
             return _board_error_response(exc)
+        _ensure_board_publish("reordered", {"ordered_ids": req.ordered_ids})
         return JSONResponse({"ok": True, "cards": cards}, headers=_NO_STORE)
 
     async def get_card(request: Request) -> JSONResponse:
@@ -192,6 +198,7 @@ def build_board_routes(ctx: GatewayContext) -> list[Route]:
             card = await ctx.board.patch_card(card_id, req, actor=_api_actor(request))
         except BoardError as exc:
             return _board_error_response(exc)
+        _ensure_board_publish("patched", {"card_id": card.get("id", card_id)})
         return JSONResponse({"ok": True, "card": card}, headers=_NO_STORE)
 
     async def delete_card(request: Request) -> JSONResponse:
@@ -204,6 +211,8 @@ def build_board_routes(ctx: GatewayContext) -> list[Route]:
             deleted = await ctx.board.delete_card(card_id, actor=_api_actor(request))
         except BoardError as exc:
             return _board_error_response(exc)
+        if deleted:
+            _ensure_board_publish("deleted", {"card_id": card_id})
         return JSONResponse({"ok": deleted, "card_id": card_id}, headers=_NO_STORE)
 
     async def promote_card(request: Request) -> JSONResponse:
@@ -223,6 +232,7 @@ def build_board_routes(ctx: GatewayContext) -> list[Route]:
             card = await ctx.board.promote_card(card_id, req, actor=_api_actor(request))
         except BoardError as exc:
             return _board_error_response(exc)
+        _ensure_board_publish("promoted", {"card_id": card.get("id", card_id)})
         return JSONResponse({"ok": True, "card": card}, headers=_NO_STORE)
 
     async def approve_plan(request: Request) -> JSONResponse:
@@ -235,6 +245,7 @@ def build_board_routes(ctx: GatewayContext) -> list[Route]:
             card = await ctx.board.approve_plan(card_id, actor=_api_actor(request))
         except BoardError as exc:
             return _board_error_response(exc)
+        _ensure_board_publish("plan_approved", {"card_id": card.get("id", card_id)})
         return JSONResponse({"ok": True, "card": card}, headers=_NO_STORE)
 
     async def ship_card(request: Request) -> JSONResponse:
@@ -247,6 +258,7 @@ def build_board_routes(ctx: GatewayContext) -> list[Route]:
             card = await ctx.board.ship_card(card_id, actor=_api_actor(request))
         except BoardError as exc:
             return _board_error_response(exc)
+        _ensure_board_publish("ship_approved", {"card_id": card.get("id", card_id)})
         return JSONResponse({"ok": True, "card": card}, headers=_NO_STORE)
 
     async def request_changes(request: Request) -> JSONResponse:
@@ -266,6 +278,7 @@ def build_board_routes(ctx: GatewayContext) -> list[Route]:
             card = await ctx.board.request_changes(card_id, req, actor=_api_actor(request))
         except BoardError as exc:
             return _board_error_response(exc)
+        _ensure_board_publish("changes_requested", {"card_id": card.get("id", card_id)})
         return JSONResponse({"ok": True, "card": card}, headers=_NO_STORE)
 
     async def replan_card(request: Request) -> JSONResponse:
@@ -278,6 +291,7 @@ def build_board_routes(ctx: GatewayContext) -> list[Route]:
             card = await ctx.board.replan_card(card_id, actor=_api_actor(request))
         except BoardError as exc:
             return _board_error_response(exc)
+        _ensure_board_publish("replanned", {"card_id": card.get("id", card_id)})
         return JSONResponse({"ok": True, "card": card}, headers=_NO_STORE)
 
     async def park_card(request: Request) -> JSONResponse:
@@ -297,6 +311,7 @@ def build_board_routes(ctx: GatewayContext) -> list[Route]:
             card = await ctx.board.park_card(card_id, req, actor=_api_actor(request))
         except BoardError as exc:
             return _board_error_response(exc)
+        _ensure_board_publish("parked", {"card_id": card.get("id", card_id)})
         return JSONResponse({"ok": True, "card": card}, headers=_NO_STORE)
 
     async def resume_card(request: Request) -> JSONResponse:
@@ -309,6 +324,7 @@ def build_board_routes(ctx: GatewayContext) -> list[Route]:
             card = await ctx.board.resume_card(card_id, actor=_api_actor(request))
         except BoardError as exc:
             return _board_error_response(exc)
+        _ensure_board_publish("resumed", {"card_id": card.get("id", card_id)})
         return JSONResponse({"ok": True, "card": card}, headers=_NO_STORE)
 
     async def change_lane(request: Request) -> JSONResponse:
@@ -328,6 +344,9 @@ def build_board_routes(ctx: GatewayContext) -> list[Route]:
             card = await ctx.board.change_lane(card_id, req, actor=_api_actor(request))
         except BoardError as exc:
             return _board_error_response(exc)
+        _ensure_board_publish(
+            "lane_changed", {"card_id": card.get("id", card_id), "lane": req.lane}
+        )
         return JSONResponse({"ok": True, "card": card}, headers=_NO_STORE)
 
     async def list_evidence(request: Request) -> JSONResponse:
@@ -390,6 +409,7 @@ def build_board_routes(ctx: GatewayContext) -> list[Route]:
             result = await ctx.board.authorize_stage(card_id, req)
         except BoardError as exc:
             return _board_error_response(exc)
+        _ensure_board_publish("stage_authorized", {"card_id": card_id, "stage": req.stage})
         return JSONResponse(result, headers=_NO_STORE)
 
     async def stage_complete(request: Request) -> JSONResponse:
@@ -409,6 +429,7 @@ def build_board_routes(ctx: GatewayContext) -> list[Route]:
             result = await ctx.board.complete_stage(card_id, req)
         except BoardError as exc:
             return _board_error_response(exc)
+        _ensure_board_publish("stage_completed", {"card_id": card_id, "stage": req.stage})
         return JSONResponse(result, headers=_NO_STORE)
 
     return [

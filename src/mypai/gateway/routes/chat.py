@@ -120,6 +120,15 @@ def build_chat_routes(ctx: GatewayContext) -> list[Route]:
                     inform_id=body.inform_id,
                     mode=body.mode,
                 )
+                if getattr(ctx.chat, "_event_bus", None) is not ctx.event_bus:
+                    ctx.event_bus.publish(
+                        "chat",
+                        {
+                            "action": "turn_complete",
+                            "source_channel": body.source_channel,
+                            "turn_id": res.get("turn_id") if isinstance(res, dict) else None,
+                        },
+                    )
             else:
                 from mypai.gateway.backends import ChatTurnInput
 
@@ -138,6 +147,14 @@ def build_chat_routes(ctx: GatewayContext) -> list[Route]:
                     "session_id": ctx.chat.status().get("session_id"),
                     "source_channel": body.source_channel,
                 }
+                ctx.event_bus.publish(
+                    "chat",
+                    {
+                        "action": "turn_complete",
+                        "source_channel": body.source_channel,
+                        "session_id": res["session_id"],
+                    },
+                )
             return JSONResponse(res, headers={"Cache-Control": "no-store"})
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=422)

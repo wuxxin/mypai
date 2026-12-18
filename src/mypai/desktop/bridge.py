@@ -41,7 +41,13 @@ from mypai.defaults import (
     default_desktop_bridge_socket,
 )
 from mypai.desktop.dbus_backend import DesktopDbusBackend, DesktopPresenceSnapshot
-from mypai.desktop.inspector import collect_mypai_procs, collect_mypai_units
+from mypai.desktop.inspector import (
+    collect_inference_host,
+    collect_local_inference_procs,
+    collect_local_inference_units,
+    collect_mypai_procs,
+    collect_mypai_units,
+)
 from mypai.desktop.system_ops import SystemOpsManager
 
 log = logging.getLogger("mypai.desktop.bridge")
@@ -643,7 +649,7 @@ class DesktopBridgeService:
                 await self.open_control_plane_ui("/ui")
             elif sub == "unpark":
                 await self._gateway_post("/v1/unpark", {"trigger": "desktop:status_pad"})
-                await self.open_control_plane_ui("/ui")
+                await self.open_control_plane_ui("/ui#triage")
             elif sub == "toggle_dnd":
                 pres = await self._gateway_get("/v1/presence")
                 currently_dnd = bool(pres.get("manual_dnd")) if isinstance(pres, dict) else False
@@ -1003,11 +1009,60 @@ def create_bridge_app(service: DesktopBridgeService) -> Starlette:
     async def get_presence(_request: Request) -> JSONResponse:
         return JSONResponse(service.presence.to_dict())
 
-    async def get_mypai(_request: Request) -> JSONResponse:
-        return JSONResponse(await collect_mypai_units())
+    async def get_mypai(request: Request) -> JSONResponse:
+        target = request.query_params.get("target", "mypai").strip().lower() or "mypai"
+        if target in ("mypai", "mypai.target"):
+            return JSONResponse(await collect_mypai_units())
+        if target in ("local-inference", "local-inference.target"):
+            return JSONResponse(await collect_local_inference_units())
+        if target == "all":
+            mypai_snap, inf_snap = await asyncio.gather(
+                collect_mypai_units(),
+                collect_local_inference_units(),
+            )
+            return JSONResponse(
+                {
+                    **mypai_snap,
+                    "mypai": mypai_snap,
+                    "local_inference": inf_snap,
+                }
+            )
+        return JSONResponse(
+            {
+                "ok": False,
+                "error": f"Unsupported target '{target}' (use mypai|local-inference|all)",
+            },
+            status_code=400,
+        )
 
-    async def get_proc(_request: Request) -> JSONResponse:
-        return JSONResponse(await asyncio.to_thread(collect_mypai_procs))
+    async def get_proc(request: Request) -> JSONResponse:
+        slice_q = request.query_params.get("slice", "mypai").strip().lower() or "mypai"
+        if slice_q in ("mypai", "mypai.slice"):
+            return JSONResponse(await asyncio.to_thread(collect_mypai_procs))
+        if slice_q in ("local-inference", "local-inference.slice"):
+            return JSONResponse(await asyncio.to_thread(collect_local_inference_procs))
+        if slice_q == "all":
+            mypai_procs, inf_procs = await asyncio.gather(
+                asyncio.to_thread(collect_mypai_procs),
+                asyncio.to_thread(collect_local_inference_procs),
+            )
+            return JSONResponse(
+                {
+                    **mypai_procs,
+                    "mypai": mypai_procs,
+                    "local_inference": inf_procs,
+                }
+            )
+        return JSONResponse(
+            {
+                "ok": False,
+                "error": f"Unsupported slice '{slice_q}' (use mypai|local-inference|all)",
+            },
+            status_code=400,
+        )
+
+    async def get_inference_host(_request: Request) -> JSONResponse:
+        return JSONResponse(await asyncio.to_thread(collect_inference_host))
 
     async def _json_object(request: Request) -> tuple[dict[str, Any] | None, JSONResponse | None]:
         try:
@@ -1175,6 +1230,7 @@ def create_bridge_app(service: DesktopBridgeService) -> Starlette:
         Route("/v1/presence", get_presence, methods=["GET"]),
         Route("/v1/mypai", get_mypai, methods=["GET"]),
         Route("/v1/proc", get_proc, methods=["GET"]),
+        Route("/v1/inference-host", get_inference_host, methods=["GET"]),
         Route("/v1/notifications", post_notify, methods=["POST"]),
         Route("/v1/notifications/{nid:int}/close", post_close_notification, methods=["POST"]),
         Route("/v1/requests/{request_id}/close", post_close_request, methods=["POST"]),

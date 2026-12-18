@@ -26,6 +26,7 @@ from mypai.gateway.context import GatewayContext
 from mypai.gateway.dagu_proxy import DaguReverseProxy
 from mypai.gateway.db import GatewayDatabase
 from mypai.gateway.events import UiEventBus
+from mypai.gateway.inference_bridge import InferenceEventBridge
 from mypai.gateway.informs import InformService
 from mypai.gateway.lifecycle import LifecycleEngine
 from mypai.gateway.media import MediaPipeline
@@ -177,6 +178,7 @@ def create_http_app(
     status_pad: StatusPadController | None = None,
     board: BoardService | None = None,
     board_dispatcher: BoardDispatcher | None = None,
+    inference_bridge: InferenceEventBridge | None = None,
     ui_auth: UiAuthManager | None = None,
     dagu_proxy_transport: Any = None,
     probe_external_overview: bool = True,
@@ -198,6 +200,14 @@ def create_http_app(
     dagu_proxy = DaguReverseProxy(config, auth_mgr, transport=dagu_proxy_transport)
     if db is not None and hasattr(db, "set_on_gateway_event"):
         db.set_on_gateway_event(lambda topic, data: bus.publish(topic, data))
+    if isinstance(informs, InformService) and getattr(informs, "_event_bus", None) is None:
+        informs._event_bus = bus
+    if isinstance(board, BoardService) and getattr(board, "_event_bus", None) is None:
+        board._event_bus = bus
+    if chat is not None and getattr(chat, "_event_bus", None) is None:
+        setter = getattr(chat, "set_event_bus", None)
+        if callable(setter):
+            setter(bus)
 
     ctx = GatewayContext(
         config=config,
@@ -221,6 +231,7 @@ def create_http_app(
         status_pad=status_pad,
         board=board,
         board_dispatcher=board_dispatcher,
+        inference_bridge=inference_bridge,
         probe_external_overview=probe_external_overview,
     )
     routes = [
@@ -249,4 +260,5 @@ def create_http_app(
     app = Starlette(routes=routes, middleware=middleware, lifespan=lifespan)
     app.state.event_bus = bus
     app.state.ui_auth = auth_mgr
+    app.state.inference_bridge = inference_bridge
     return app

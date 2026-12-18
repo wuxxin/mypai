@@ -33,6 +33,7 @@ from mypai.gateway.ui_auth import UiAuthManager, UiSession, sanitize_next_path
 if TYPE_CHECKING:
     from mypai.gateway.board import BoardService
     from mypai.gateway.board_dispatcher import BoardDispatcher
+    from mypai.gateway.inference_bridge import InferenceEventBridge
 
 log = logging.getLogger(__name__)
 
@@ -69,6 +70,7 @@ class GatewayContext:
     status_pad: StatusPadController | None = None
     board: BoardService | None = None
     board_dispatcher: BoardDispatcher | None = None
+    inference_bridge: InferenceEventBridge | None = None
     probe_external_overview: bool = True
     ui_sec_headers: dict[str, str] = field(default_factory=lambda: dict(UI_SECURITY_HEADERS))
 

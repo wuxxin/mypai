@@ -39,24 +39,51 @@ def build_system_routes(ctx: GatewayContext) -> list[Route]:
     async def api_overview(_request: Request) -> JSONResponse:
         return await ctx.overview_response(include_host=True)
 
-    async def api_mypai_units(_request: Request) -> JSONResponse:
+    async def api_mypai_units(request: Request) -> JSONResponse:
         if ctx.routing is None:
             return JSONResponse(
                 {"ok": False, "error": "Routing engine not configured"}, status_code=503
             )
-        data = await ctx.routing.desktop_bridge.get_mypai_units()
+        target = request.query_params.get("target", "").strip().lower()
+        bridge = ctx.routing.desktop_bridge
+        if target in ("local-inference", "local-inference.target", "all") and hasattr(
+            bridge, "_get"
+        ):
+            data = await bridge._get(f"/v1/mypai?target={target}")
+        else:
+            data = await bridge.get_mypai_units()
         if data is None:
             return JSONResponse(
                 {"ok": False, "error": "mypai-desktop-bridge unavailable"}, status_code=503
             )
         return JSONResponse(data)
 
-    async def api_mypai_procs(_request: Request) -> JSONResponse:
+    async def api_mypai_procs(request: Request) -> JSONResponse:
         if ctx.routing is None:
             return JSONResponse(
                 {"ok": False, "error": "Routing engine not configured"}, status_code=503
             )
-        data = await ctx.routing.desktop_bridge.get_mypai_procs()
+        slice_q = request.query_params.get("slice", "").strip().lower()
+        bridge = ctx.routing.desktop_bridge
+        if slice_q in ("local-inference", "local-inference.slice", "all") and hasattr(
+            bridge, "_get"
+        ):
+            data = await bridge._get(f"/v1/proc?slice={slice_q}")
+        else:
+            data = await bridge.get_mypai_procs()
+        if data is None:
+            return JSONResponse(
+                {"ok": False, "error": "mypai-desktop-bridge unavailable"}, status_code=503
+            )
+        return JSONResponse(data)
+
+    async def api_inference_host(_request: Request) -> JSONResponse:
+        if ctx.routing is None:
+            return JSONResponse(
+                {"ok": False, "error": "Routing engine not configured"}, status_code=503
+            )
+        bridge = ctx.routing.desktop_bridge
+        data = await bridge._get("/v1/inference-host") if hasattr(bridge, "_get") else None
         if data is None:
             return JSONResponse(
                 {"ok": False, "error": "mypai-desktop-bridge unavailable"}, status_code=503
@@ -110,6 +137,15 @@ def build_system_routes(ctx: GatewayContext) -> list[Route]:
             caller_type=eff_type,
             llm=eff_llm,
         )
+        if rc in (200, 201, 202):
+            ctx.event_bus.publish(
+                "approvals",
+                {
+                    "action": f"system_{action}",
+                    "target": target,
+                    "request_id": res.get("approval_id") if isinstance(res, dict) else None,
+                },
+            )
         return JSONResponse(res, status_code=rc)
 
     async def request_system_restart(request: Request) -> JSONResponse:
@@ -146,6 +182,7 @@ def build_system_routes(ctx: GatewayContext) -> list[Route]:
         Route("/v1/overview", api_overview, methods=["GET"]),
         Route("/v1/mypai", api_mypai_units, methods=["GET"]),
         Route("/v1/proc", api_mypai_procs, methods=["GET"]),
+        Route("/v1/inference-host", api_inference_host, methods=["GET"]),
         Route("/v1/system/restart", request_system_restart, methods=["POST"]),
         Route("/v1/system/upgrade", request_system_upgrade, methods=["POST"]),
     ]

@@ -265,12 +265,188 @@ def compute_board_summary(
         "cloud_building_cap": int(board_config.wip_cloud_building),
         "cloud_verifying_cap": int(board_config.wip_cloud_verifying),
     }
+    in_flight_count = (
+        board_counts["planning"]
+        + board_counts["building"]
+        + board_counts["verifying"]
+        + board_counts["shipping"]
+    )
     attention_count = board_counts["needs_plan_ok"] + board_counts["review"]
+    active_count = in_flight_count + attention_count
     return {
         "cards": serialized,
         "counts": board_counts,
         "wip": wip,
         "attention_count": attention_count,
+        "in_flight_count": in_flight_count,
+        "active_count": active_count,
+    }
+
+
+async def _bridge_optional_get(
+    bridge: Any,
+    method_name: str,
+    fallback_path: str,
+) -> dict[str, Any] | None:
+    fn = getattr(bridge, method_name, None)
+    if callable(fn):
+        res = await fn()
+        return res if isinstance(res, dict) else None
+    raw_get = getattr(bridge, "_get", None)
+    if callable(raw_get):
+        res = await raw_get(fallback_path)
+        return res if isinstance(res, dict) else None
+    return None
+
+
+def _parse_router_slots(status_probe: dict[str, Any]) -> dict[str, Any] | None:
+    if not status_probe.get("ok"):
+        return None
+    body = status_probe.get("body")
+    if not isinstance(body, dict):
+        return None
+
+    active: int | None = None
+    total: int | None = None
+    if isinstance(body.get("slots"), list):
+        slots_list = body["slots"]
+        total = len(slots_list)
+        active = sum(
+            1
+            for s in slots_list
+            if isinstance(s, dict)
+            and (
+                bool(s.get("is_processing"))
+                or str(s.get("state") or "").lower() in ("busy", "active", "processing")
+            )
+        )
+    else:
+        for k in ("active_slots", "slots_busy", "busy_slots", "active", "in_flight"):
+            val = body.get(k)
+            if isinstance(val, int) and not isinstance(val, bool):
+                active = val
+                break
+        for k in ("total_slots", "slots_total", "max_slots", "concurrency", "n_parallel"):
+            val = body.get(k)
+            if isinstance(val, int) and not isinstance(val, bool):
+                total = val
+                break
+
+    return {
+        "available": True,
+        "active": active if active is not None else 0,
+        "total": total if total is not None else 0,
+        "raw": body,
+    }
+
+
+def _as_dict(val: Any) -> dict[str, Any]:
+    return val if isinstance(val, dict) else {}
+
+
+def _build_inference_router_snapshot(
+    *,
+    router_probe: dict[str, Any],
+    router_health_probe: dict[str, Any],
+    router_usage_probe: dict[str, Any],
+    router_status_probe: dict[str, Any],
+    inference_models: list[dict[str, Any]],
+    router_ui_url: str,
+    router_base_url: str,
+) -> dict[str, Any]:
+    health_body = _as_dict(router_health_probe.get("body"))
+    usage_body = _as_dict(router_usage_probe.get("body"))
+    usage_services = _as_dict(usage_body.get("services"))
+    usage_totals = _as_dict(usage_body.get("totals"))
+
+    ok = bool(router_probe.get("ok") or router_health_probe.get("ok"))
+    skipped = bool(router_probe.get("skipped") and router_health_probe.get("skipped"))
+    services_health = _as_dict(health_body.get("services"))
+    degraded = bool(services_health.get("degraded")) or health_body.get("status") == "degraded"
+    status = "offline" if not ok else ("degraded" if degraded else "ok")
+
+    backends: list[dict[str, Any]] = []
+    backend_details = health_body.get("backend_details")
+    if isinstance(backend_details, dict) and backend_details:
+        for role, info in backend_details.items():
+            if not isinstance(info, dict):
+                continue
+            svc_u = _as_dict(usage_services.get(role))
+            backends.append(
+                {
+                    "role": str(info.get("role") or role),
+                    "status": str(
+                        info.get("status") or ("online" if info.get("online") else "offline")
+                    ),
+                    "enabled": bool(info.get("enabled", True)),
+                    "online": bool(info.get("online", False)),
+                    "port": info.get("port"),
+                    "alias": info.get("alias"),
+                    "active_calls": int(svc_u.get("calls_active") or 0),
+                    "calls_24h": int(svc_u.get("calls") or 0),
+                    "tokens_24h": int(svc_u.get("total_tokens") or 0),
+                }
+            )
+    elif isinstance(health_body.get("backends"), dict):
+        raw_backends: dict[str, Any] = health_body["backends"]
+        expected_set = set(services_health.get("expected") or [])
+        for role, state in raw_backends.items():
+            if role.endswith("_path"):
+                continue
+            state_str = str(state or "unknown")
+            enabled = state_str != "disabled" and (not expected_set or role in expected_set)
+            svc_u = _as_dict(usage_services.get(role))
+            backends.append(
+                {
+                    "role": str(role),
+                    "status": state_str,
+                    "enabled": enabled,
+                    "online": state_str == "online",
+                    "port": None,
+                    "alias": None,
+                    "active_calls": int(svc_u.get("calls_active") or 0),
+                    "calls_24h": int(svc_u.get("calls") or 0),
+                    "tokens_24h": int(svc_u.get("total_tokens") or 0),
+                }
+            )
+
+    err_count = 0
+    for err_map_key in ("errors_post", "errors_streaming"):
+        err_map = usage_totals.get(err_map_key)
+        if isinstance(err_map, dict):
+            for v in err_map.values():
+                if isinstance(v, (int, float)):
+                    err_count += int(v)
+
+    costs_map = _as_dict(usage_totals.get("costs"))
+    usage_24h = {
+        "calls": int(usage_totals.get("calls") or 0),
+        "calls_active": int(usage_totals.get("calls_active") or 0),
+        "input_tokens": int(usage_totals.get("input") or 0),
+        "cached_input_tokens": int(usage_totals.get("cached_input") or 0),
+        "output_tokens": int(usage_totals.get("output") or 0),
+        "total_tokens": int(usage_totals.get("total_tokens") or 0),
+        "cache_pct": round(float(usage_totals.get("cache_pct") or 0.0), 2),
+        "total_duration_s": round(float(usage_totals.get("total_duration") or 0.0), 2),
+        "estimated_cost_usd": round(
+            float(costs_map.get("total_cost", usage_totals.get("total_cost", 0.0)) or 0.0),
+            6,
+        ),
+        "errors": err_count,
+    }
+
+    return {
+        "ok": ok,
+        "skipped": skipped,
+        "status": status,
+        "degraded": degraded,
+        "latency_ms": router_probe.get("latency_ms"),
+        "ui_url": router_ui_url.rstrip("/") + "/ui",
+        "base_url": router_base_url,
+        "backends": backends,
+        "slots": _parse_router_slots(router_status_probe),
+        "models": inference_models,
+        "usage_24h": usage_24h,
     }
 
 
@@ -300,13 +476,19 @@ async def build_overview(
     sse_ok = bool(getattr(channel, "sse_connected", True))
 
     router_probe: dict[str, Any] = {"ok": False, "skipped": True}
+    router_health_probe: dict[str, Any] = {"ok": False, "skipped": True}
+    router_usage_probe: dict[str, Any] = {"ok": False, "skipped": True}
+    router_status_probe: dict[str, Any] = {"ok": False, "skipped": True}
     pulse_probe: dict[str, Any] = {"ok": False, "skipped": True}
     dagu_probe: dict[str, Any] = {"ok": False, "skipped": True}
     syncthing_probe: dict[str, Any] = {"ok": False, "skipped": True}
     mesh_peers: list[dict[str, Any]] = []
     active_runs: list[dict[str, Any]] = []
     mypai_units: dict[str, Any] | None = None
+    local_inference_units: dict[str, Any] | None = None
     mypai_procs: dict[str, Any] | None = None
+    local_inference_procs: dict[str, Any] | None = None
+    inference_host: dict[str, Any] | None = None
 
     if probe_external:
         dagu_auth = (
@@ -314,7 +496,11 @@ async def build_overview(
             if config.dagu_auth_password
             else None
         )
+        router_root = config.router_base_url.rstrip("/").removesuffix("/v1")
         router_url = f"{config.router_base_url.rstrip('/')}/models"
+        router_health_url = f"{router_root}/health"
+        router_usage_url = f"{router_root}/v1/usage?range=1d"
+        router_status_url = f"{router_root}/v1/status"
         pulse_url = f"{config.ui.pulse_url.rstrip('/')}/healthz"
         dagu_url = f"{config.dagu_base_url.rstrip('/')}/api/v1/health"
         syncthing_url = f"{config.ui.syncthing_url.rstrip('/')}/rest/noauth/health"
@@ -322,21 +508,33 @@ async def build_overview(
         async def _empty_none() -> None:
             return None
 
-        units_coro = (
-            routing.desktop_bridge.get_mypai_units()
-            if include_host and routing is not None and hasattr(routing, "desktop_bridge")
+        has_bridge = include_host and routing is not None and hasattr(routing, "desktop_bridge")
+        bridge = routing.desktop_bridge if has_bridge and routing is not None else None
+        units_coro = bridge.get_mypai_units() if bridge is not None else _empty_none()
+        inf_units_coro = (
+            _bridge_optional_get(
+                bridge, "get_local_inference_units", "/v1/mypai?target=local-inference"
+            )
+            if bridge is not None
             else _empty_none()
         )
-        procs_coro = (
-            routing.desktop_bridge.get_mypai_procs()
-            if include_host and routing is not None and hasattr(routing, "desktop_bridge")
+        procs_coro = bridge.get_mypai_procs() if bridge is not None else _empty_none()
+        inf_procs_coro = (
+            _bridge_optional_get(
+                bridge, "get_local_inference_procs", "/v1/proc?slice=local-inference"
+            )
+            if bridge is not None
             else _empty_none()
         )
-        router_coro = _probe_http_placeholder() if not include_host else None
+        inf_host_coro = (
+            _bridge_optional_get(bridge, "get_inference_host", "/v1/inference-host")
+            if bridge is not None
+            else _empty_none()
+        )
 
         async with httpx.AsyncClient(timeout=httpx.Timeout(1.5, connect=0.8)) as client:
             probes = await asyncio.gather(
-                router_coro if router_coro is not None else _probe_http(client, router_url),
+                _probe_http(client, router_url) if include_host else _probe_http_placeholder(),
                 _probe_http(client, pulse_url) if include_host else _probe_http_placeholder(),
                 _probe_http(client, dagu_url, auth=dagu_auth)
                 if include_host
@@ -346,6 +544,18 @@ async def build_overview(
                 workflows.active_runs() if workflows is not None else asyncio.sleep(0, result=[]),
                 units_coro,
                 procs_coro,
+                inf_units_coro,
+                inf_procs_coro,
+                inf_host_coro,
+                _probe_http(client, router_health_url)
+                if include_host
+                else _probe_http_placeholder(),
+                _probe_http(client, router_usage_url)
+                if include_host
+                else _probe_http_placeholder(),
+                _probe_http(client, router_status_url)
+                if include_host
+                else _probe_http_placeholder(),
                 return_exceptions=True,
             )
         if isinstance(probes[0], dict):
@@ -364,6 +574,18 @@ async def build_overview(
             mypai_units = probes[6]
         if isinstance(probes[7], dict):
             mypai_procs = probes[7]
+        if isinstance(probes[8], dict):
+            local_inference_units = probes[8]
+        if isinstance(probes[9], dict):
+            local_inference_procs = probes[9]
+        if isinstance(probes[10], dict):
+            inference_host = probes[10]
+        if isinstance(probes[11], dict):
+            router_health_probe = probes[11]
+        if isinstance(probes[12], dict):
+            router_usage_probe = probes[12]
+        if isinstance(probes[13], dict):
+            router_status_probe = probes[13]
 
     # Collect open approvals, asks, informs, and recent gateway events
     open_approvals: list[dict[str, Any]] = []
@@ -695,6 +917,19 @@ async def build_overview(
                 )
 
     router_ui_url = config.router_base_url.rstrip("/").removesuffix("/v1") + "/"
+    inference_router = (
+        _build_inference_router_snapshot(
+            router_probe=router_probe,
+            router_health_probe=router_health_probe,
+            router_usage_probe=router_usage_probe,
+            router_status_probe=router_status_probe,
+            inference_models=inference_models,
+            router_ui_url=router_ui_url,
+            router_base_url=config.router_base_url,
+        )
+        if include_host
+        else None
+    )
     inference = {
         "ok": bool(router_probe.get("ok")),
         "skipped": bool(router_probe.get("skipped")),
@@ -766,7 +1001,19 @@ async def build_overview(
         "oneoffs": len(oneoffs),
         "chat_turns": chat_turns_count,
         "board_attention": board_summary["attention_count"],
+        "board_in_flight": board_summary["in_flight_count"],
+        "board_active": board_summary["active_count"],
+        "board_badge_count": board_summary["active_count"],
         "board_ideas": board_summary["counts"]["ideas"],
+    }
+
+    host_payload = {
+        "mypai": mypai_units,
+        "local_inference": local_inference_units,
+        "procs": mypai_procs,
+        "local_inference_procs": local_inference_procs,
+        "inference_host": inference_host,
+        "inference_router": inference_router,
     }
 
     return {
@@ -780,6 +1027,7 @@ async def build_overview(
         "chat": chat_summary,
         "daemons": daemons,
         "inference": inference,
+        "host": host_payload,
         "presence": presence_snap,
         "last_interaction_channel": presence.last_interaction_channel
         if presence is not None

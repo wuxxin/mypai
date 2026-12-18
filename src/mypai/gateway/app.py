@@ -30,6 +30,7 @@ from mypai.gateway.db import GatewayDatabase
 from mypai.gateway.desktop_client import DesktopBridgeClient
 from mypai.gateway.events import UiEventBus
 from mypai.gateway.inbound import InboundRouter
+from mypai.gateway.inference_bridge import InferenceEventBridge
 from mypai.gateway.informs import InformService
 from mypai.gateway.lifecycle import LifecycleEngine
 from mypai.gateway.media import MediaPipeline
@@ -59,6 +60,10 @@ def build_app(
 
     db = GatewayDatabase(cfg.postgres_dsn)
     event_bus = UiEventBus()
+    inference_bridge = InferenceEventBridge(
+        router_base_url=cfg.router_base_url,
+        event_bus=event_bus,
+    )
     attachments = AttachmentStore(cfg, db)
     media = MediaPipeline(cfg, db, attachments=attachments)
     workflows = DaguWorkflowTrigger(cfg)
@@ -280,12 +285,14 @@ def build_app(
         await lifecycle.start()
         await session_mgr.start()
         await board_dispatcher.start()
+        await inference_bridge.start()
         status_pad.schedule_refresh()
         try:
             yield
         finally:
             log.info("Stopping mypai-principal-gateway")
             for name, fn in (
+                ("inference_bridge", inference_bridge.stop),
                 ("board_dispatcher", board_dispatcher.stop),
                 ("board", board.stop),
                 ("status_pad", status_pad.stop),
@@ -325,6 +332,7 @@ def build_app(
         status_pad=status_pad,
         board=board,
         board_dispatcher=board_dispatcher,
+        inference_bridge=inference_bridge,
         lifespan=lifespan,
     )
 
