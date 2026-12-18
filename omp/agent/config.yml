@@ -23,11 +23,11 @@ modelRoles:
   orchestrator: llama.cpp/qwen3.8-flash-next:xhigh
   advisor: llama.cpp/qwen3.8-flash-next:medium
   vision: llama.cpp/qwen3.8-flash-next
-  judge: llama.cpp/qwen3.8-flash-next:medium
-  tiny: llama.cpp/qwen3.8-flash-next:low
+  judge: llama.cpp/nanbeige4.3-3b
+  tiny: llama.cpp/nanbeige4.3-3b
   memory: llama.cpp/qwen3.8-flash-next:low
-  commit: llama.cpp/qwen3.8-flash-next:low
-  widget: llama.cpp/qwen3.8-flash-next:low
+  commit: llama.cpp/nanbeige4.3-3b
+  widget: llama.cpp/nanbeige4.3-3b
 
   image: llama.cpp/z-image-turbo
   speech: llama.cpp/kokoro

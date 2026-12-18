@@ -23,6 +23,19 @@ backends:
       - qwen3
     engine: strata
 
+  tiny:
+    host: 127.0.0.1
+    port: 20081
+    enabled: false
+    timeout_seconds: 120.0
+    alias: nanbeige4.3-3b
+    aliases:
+      - tiny
+      - fast
+      - nanbeige4.3-3b
+      - nanbeige
+    engine: llama.cpp
+
   embedding:
     host: 127.0.0.1
     port: 20082
@@ -66,3 +79,13 @@ backends:
     timeout_seconds: 900.0
     alias: z-image-turbo
     aliases: []
+
+voice:
+  default_language: en
+  auto_detect: true
+  de_voice: df_victoria
+  en_voice: af_heart
+  supported_formats:
+    - wav
+    - mp3
+    - opus

@@ -49,6 +49,17 @@ providers:
         thinking:
           mode: effort
           efforts: ["minimal", "low", "medium", "high"]
+      - id: nanbeige4.3-3b
+        name: nanbeige4.3-3b
+        reasoning: false
+        input: ["text"]
+        cost:
+          input: 0.05
+          output: 0.15
+          cacheRead: 0.001
+          cacheWrite: 0
+        contextWindow: 16384
+        maxTokens: 4096
       - id: z-image-turbo
         name: z-image-turbo
         api: openai-images
