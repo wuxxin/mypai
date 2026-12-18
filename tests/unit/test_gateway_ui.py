@@ -234,7 +234,7 @@ class MockNode {
     return true;
   }
   click() {
-    this.dispatchEvent({ type: "click", target: this, preventDefault() {} });
+    this.dispatchEvent({ type: "click", target: this, preventDefault() {}, stopPropagation() {} });
   }
   focus() { document.activeElement = this; }
   querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
@@ -899,3 +899,584 @@ console.log(JSON.stringify({{
     assert res["badgeClassWhileHidden"] == "tab-badge alert"
     assert res["badgeTextAfterSelect"] == "15"
     assert res["badgeClassAfterSelect"] == "tab-badge"
+
+
+def test_phase10_processes_inference_markup_and_sse_topics() -> None:
+    """Verify Phase 10 Processes filter pills, Inference tab markup, and SSE inference topic."""
+    client = _make_client()
+    html = client.get("/ui").text
+
+    # 7 canonical tabs
+    tab_ids = re.findall(r'role="tab"\s+id="(tab-[^"]+)"', html)
+    assert tab_ids == [
+        "tab-news",
+        "tab-board",
+        "tab-triage",
+        "tab-chat",
+        "tab-sessions",
+        "tab-processes",
+        "tab-inference",
+    ]
+
+    # Grouped Processes filter pills
+    for elem_id in (
+        "procs-filter-all",
+        "procs-filter-mypai",
+        "procs-filter-inference",
+        "units-tbody",
+        "procs-container",
+    ):
+        assert f'id="{elem_id}"' in html
+
+    # Full Inference tab markup
+    for elem_id in (
+        "inference-s3-status",
+        "inference-s3-details",
+        "inference-ui-link",
+        "inference-meta",
+        "inference-gpus",
+        "inference-backends-tbody",
+        "inference-tbody",
+        "inference-usage-summary",
+    ):
+        assert f'id="{elem_id}"' in html
+
+    sse_txt = (JS_DIR / "sse.js").read_text(encoding="utf-8")
+    assert '"inference"' in sse_txt
+    app_txt = (JS_DIR / "app.js").read_text(encoding="utf-8")
+    assert '"#triage": "tab-triage"' in app_txt
+    assert '"#processes": "tab-processes"' in app_txt
+    assert '"#inference": "tab-inference"' in app_txt
+
+
+def test_processes_grouped_and_filter_pills_in_node() -> None:
+    """Verify Processes tab groups mypai + local-inference units/trees and All|MyPAI|Inference filters."""
+    host_js_url = (JS_DIR / "host.js").resolve().as_uri()
+    script = (
+        _DOM_HARNESS_JS
+        + f"""
+const {{ renderProcesses }} = await import({json.dumps(host_js_url)});
+for (const [id, tag] of [
+  ["procs-filter-all", "button"],
+  ["procs-filter-mypai", "button"],
+  ["procs-filter-inference", "button"],
+  ["units-summary", "span"],
+  ["units-tbody", "tbody"],
+  ["procs-summary", "span"],
+  ["procs-container", "div"],
+]) {{
+  const n = document.createElement(tag);
+  n.setAttribute("id", id);
+  document.documentElement.appendChild(n);
+  registerTree(n);
+}}
+
+const state = {{
+  host: {{
+    mypai: {{
+      ok: true,
+      target: "mypai.target",
+      summary: {{ active_services: 1, total_services: 1, total_memory_mib: 120.5 }},
+      targets: [{{ id: "mypai.target", active_state: "active", sub_state: "active" }}],
+      services: [{{ id: "mypai-gateway.service", active_state: "active", sub_state: "running", main_pid: 101, memory_mib: 120.5, slice: "mypai-io.slice" }}],
+      timers: [],
+      slices: [],
+    }},
+    local_inference: {{
+      ok: true,
+      target: "local-inference.target",
+      summary: {{ active_services: 2, total_services: 2, total_memory_mib: 512.0 }},
+      targets: [{{ id: "local-inference.target", active_state: "active", sub_state: "active" }}],
+      services: [
+        {{ id: "local-router.service", active_state: "active", sub_state: "running", main_pid: 201, memory_mib: 64.0, slice: "local-inference.slice" }},
+        {{ id: "local-chat-strata.service", active_state: "active", sub_state: "running", main_pid: 202, memory_mib: 448.0, slice: "local-inference.slice" }},
+      ],
+      timers: [],
+      slices: [],
+    }},
+    procs: {{
+      ok: true,
+      slice: "mypai.slice",
+      summary: {{ total_processes: 1, unit_count: 1, total_rss_mib: 118.0 }},
+      tree: [{{ pid: 101, unit: "mypai-gateway.service", comm: "python3", cmdline: "mypai-principal-gateway", rss_mib: 118.0, children: [] }}],
+      by_unit: {{ "mypai-gateway.service": {{ count: 1, rss_mib: 118.0 }} }},
+    }},
+    local_inference_procs: {{
+      ok: true,
+      slice: "local-inference.slice",
+      summary: {{ total_processes: 2, unit_count: 2, total_rss_mib: 500.0 }},
+      tree: [
+        {{ pid: 201, unit: "local-router.service", comm: "uvicorn", cmdline: "local-router", rss_mib: 60.0, children: [] }},
+        {{ pid: 202, unit: "local-chat-strata.service", comm: "strata", cmdline: "strata-launcher <script>x</script>", rss_mib: 440.0, children: [] }},
+      ],
+      by_unit: {{
+        "local-router.service": {{ count: 1, rss_mib: 60.0 }},
+        "local-chat-strata.service": {{ count: 1, rss_mib: 440.0 }},
+      }},
+    }},
+  }},
+}};
+
+renderProcesses({{ state, el: makeEl, hostSnapshotLoaded: true, procsFilter: "all" }});
+const allUnitsText = document.getElementById("units-tbody").textContent;
+const allUnitsSummary = document.getElementById("units-summary").textContent;
+const allProcsText = document.getElementById("procs-container").textContent;
+const allProcsSummary = document.getElementById("procs-summary").textContent;
+const allBtnPressed = document.getElementById("procs-filter-all").getAttribute("aria-pressed");
+
+renderProcesses({{ state, el: makeEl, hostSnapshotLoaded: true, procsFilter: "mypai" }});
+const mypaiUnitsText = document.getElementById("units-tbody").textContent;
+const mypaiProcsText = document.getElementById("procs-container").textContent;
+const mypaiBtnPressed = document.getElementById("procs-filter-mypai").getAttribute("aria-pressed");
+
+renderProcesses({{ state, el: makeEl, hostSnapshotLoaded: true, procsFilter: "inference" }});
+const infUnitsText = document.getElementById("units-tbody").textContent;
+const infProcsText = document.getElementById("procs-container").textContent;
+const infBtnPressed = document.getElementById("procs-filter-inference").getAttribute("aria-pressed");
+
+console.log(JSON.stringify({{
+  allUnitsText,
+  allUnitsSummary,
+  allProcsText,
+  allProcsSummary,
+  allBtnPressed,
+  mypaiUnitsText,
+  mypaiProcsText,
+  mypaiBtnPressed,
+  infUnitsText,
+  infProcsText,
+  infBtnPressed,
+}}));
+"""
+    )
+    res = _run_node_module_test(script)
+    assert "mypai-gateway.service" in res["allUnitsText"]
+    assert "local-chat-strata.service" in res["allUnitsText"]
+    assert "3/3 active" in res["allUnitsSummary"]
+    assert "MyPAI (mypai.slice)" in res["allProcsText"]
+    assert "Local Inference (local-inference.slice)" in res["allProcsText"]
+    assert "3 procs · 3 units" in res["allProcsSummary"]
+    assert res["allBtnPressed"] == "true"
+
+    assert "mypai-gateway.service" in res["mypaiUnitsText"]
+    assert "local-chat-strata.service" not in res["mypaiUnitsText"]
+    assert "mypai.slice" in res["mypaiProcsText"]
+    assert "local-inference.slice" not in res["mypaiProcsText"]
+    assert res["mypaiBtnPressed"] == "true"
+
+    assert "local-chat-strata.service" in res["infUnitsText"]
+    assert "mypai-gateway.service" not in res["infUnitsText"]
+    assert "local-inference.slice" in res["infProcsText"]
+    assert "mypai.slice" not in res["infProcsText"]
+    assert res["infBtnPressed"] == "true"
+
+
+def test_inference_tab_gpu_s3_backends_models_usage_in_node() -> None:
+    """Verify Inference tab renders dGPU/iGPU sysfs cards, S3 hook badge, backends, models, and 24h usage."""
+    host_js_url = (JS_DIR / "host.js").resolve().as_uri()
+    script = (
+        _DOM_HARNESS_JS
+        + f"""
+const {{ renderInference }} = await import({json.dumps(host_js_url)});
+for (const [id, tag] of [
+  ["inference-ui-link", "a"],
+  ["inference-meta", "div"],
+  ["inference-s3-status", "span"],
+  ["inference-s3-details", "div"],
+  ["inference-gpu-summary", "span"],
+  ["inference-gpus", "div"],
+  ["inference-backends-summary", "span"],
+  ["inference-backends-tbody", "tbody"],
+  ["inference-models-summary", "span"],
+  ["inference-tbody", "tbody"],
+  ["inference-usage-period", "span"],
+  ["inference-usage-summary", "div"],
+]) {{
+  const n = document.createElement(tag);
+  n.setAttribute("id", id);
+  document.documentElement.appendChild(n);
+  registerTree(n);
+}}
+
+const state = {{
+  inference: {{ ok: true, skipped: false, latency_ms: 4, count: 2, ui_url: "http://127.0.0.1:21080/ui" }},
+  host: {{
+    inference_host: {{
+      ok: true,
+      gpus: [
+        {{
+          card: "card1",
+          name: "AMD Radeon RX 7900 XTX (gfx1100)",
+          role: "dgpu",
+          vendor_id: "0x1002",
+          device_id: "0x744c",
+          vram_used_mib: 18432,
+          vram_total_mib: 24576,
+          gpu_busy_percent: 62,
+          temp_edge_c: 54.0,
+          temp_junction_c: 68.5,
+        }},
+        {{
+          card: "card0",
+          name: "AMD Raphael iGPU (gfx1030)",
+          role: "igpu",
+          vendor_id: "0x1002",
+          device_id: "0x164e",
+          vram_used_mib: 512,
+          vram_total_mib: 2048,
+          gpu_busy_percent: 10,
+          temp_edge_c: 42.0,
+          temp_junction_c: 45.0,
+        }},
+      ],
+      s3_hook: {{
+        installed: true,
+        executable: true,
+        script_path: "/usr/lib/systemd/system-sleep/local-chat-strata.sh",
+        freeze_dropin_ok: true,
+        freeze_dropin_checked: 4,
+        freeze_dropin_ok_count: 4,
+        marker_dir: "/run/user/1000/local-inference",
+        marker_present: false,
+        last_reclaim_ts: "2026-12-17T19:30:00Z",
+      }},
+    }},
+    inference_router: {{
+      ok: true,
+      status: "ok",
+      degraded: false,
+      latency_ms: 3,
+      ui_url: "http://127.0.0.1:21080/ui",
+      backends: [
+        {{ role: "chat", status: "online", enabled: true, online: true, port: 20080, alias: "qwen3.8-flash-next", active_calls: 1, calls_24h: 42, tokens_24h: 125000 }},
+        {{ role: "tts", status: "online", enabled: true, online: true, port: 20095, alias: "kokoro", active_calls: 0, calls_24h: 5, tokens_24h: 1200 }},
+        {{ role: "image", status: "disabled", enabled: false, online: false, port: 20100, alias: "z-image-turbo", active_calls: 0, calls_24h: 0, tokens_24h: 0 }},
+      ],
+      slots: {{ available: 0, active: 1, total: 1 }},
+      models: [
+        {{ id: "qwen3.8-flash-next", owned_by: "strata", object: "model" }},
+        {{ id: "qwen3-embedding", owned_by: "llama.cpp", object: "model" }},
+      ],
+      usage_24h: {{
+        calls: 47,
+        calls_active: 1,
+        input_tokens: 90000,
+        cached_input_tokens: 60000,
+        output_tokens: 36200,
+        total_tokens: 126200,
+        cache_pct: 40.0,
+        total_duration_s: 123.4,
+        estimated_cost_usd: 0.0421,
+        errors: 0,
+      }},
+    }},
+  }},
+}};
+
+renderInference({{ state, el: makeEl, hostSnapshotLoaded: true, fmtTime: (x) => String(x || "") }});
+
+const gpuCards = document.getElementById("inference-gpus").querySelectorAll(".gpu-card");
+const progressBars = document.getElementById("inference-gpus").querySelectorAll(".vram-bar-fill");
+const gpuText = document.getElementById("inference-gpus").textContent;
+const s3StatusText = document.getElementById("inference-s3-status").textContent;
+const s3DetailsText = document.getElementById("inference-s3-details").textContent;
+const metaText = document.getElementById("inference-meta").textContent;
+const backendsText = document.getElementById("inference-backends-tbody").textContent;
+const modelsText = document.getElementById("inference-tbody").textContent;
+const usageText = document.getElementById("inference-usage-summary").textContent;
+const uiHref = document.getElementById("inference-ui-link").getAttribute("href");
+
+// Verify Partial S3 hook warning state when freeze drop-in missing
+state.host.inference_host.s3_hook.freeze_dropin_ok = false;
+renderInference({{ state, el: makeEl, hostSnapshotLoaded: true, fmtTime: (x) => String(x || "") }});
+const s3PartialText = document.getElementById("inference-s3-status").textContent;
+
+console.log(JSON.stringify({{
+  gpuCount: gpuCards.length,
+  firstBarStyle: progressBars[0] ? progressBars[0].getAttribute("style") : "",
+  gpuText,
+  s3StatusText,
+  s3DetailsText,
+  s3PartialText,
+  metaText,
+  backendsText,
+  modelsText,
+  usageText,
+  uiHref,
+}}));
+"""
+    )
+    res = _run_node_module_test(script)
+    assert res["gpuCount"] == 2
+    assert res["firstBarStyle"] == "width:75%"
+    assert "gfx1100" in res["gpuText"]
+    assert "gfx1030" in res["gpuText"]
+    assert "Busy: 62%" in res["gpuText"]
+    assert "Edge: 54°C" in res["gpuText"]
+    assert "Junction: 68.5°C" in res["gpuText"]
+    assert res["s3StatusText"] == "S3 Hook: Ready"
+    assert "Freeze drop-in: OK" in res["s3DetailsText"]
+    assert res["s3PartialText"] == "S3 Hook: Partial"
+    assert "Router: Online" in res["metaText"]
+    assert "Chat Slots: 1/1 active" in res["metaText"]
+    assert "qwen3.8-flash-next" in res["backendsText"]
+    assert "20080" in res["backendsText"]
+    assert "qwen3-embedding" in res["modelsText"]
+    assert "40.0% hit" in res["usageText"]
+    assert "$0.0421" in res["usageText"]
+    assert res["uiHref"] == "http://127.0.0.1:21080/ui"
+
+
+def test_app_active_tab_guard_sse_resync_visibility_triage_and_board_badge_in_node() -> None:
+    """Verify #triage hash routing, #badge-board active+awaiting, active-tab-only include_host=1, SSE & visibility resync."""
+    app_js_url = (JS_DIR / "app.js").resolve().as_uri()
+    html = (ASSETS_DIR / "index.html").read_text(encoding="utf-8")
+
+    # Extract all id="..." and tab/panel attributes from real index.html
+    tabs_found = re.findall(
+        r'<button[^>]*role="tab"[^>]*id="([^"]+)"[^>]*data-panel="([^"]+)"', html
+    )
+    all_ids = re.findall(r'id="([^"]+)"', html)
+
+    script = (
+        _DOM_HARNESS_JS
+        + f"""
+// Build DOM matching index.html IDs, tabs, and panels
+const tabSpecs = {json.dumps(tabs_found)};
+const allIds = {json.dumps(all_ids)};
+
+const docListeners = Object.create(null);
+const winListeners = Object.create(null);
+document.addEventListener = (type, fn) => {{
+  const k = String(type).toLowerCase();
+  if (!docListeners[k]) docListeners[k] = [];
+  docListeners[k].push(fn);
+}};
+document.dispatchEvent = (ev) => {{
+  const list = docListeners[String(ev.type || "").toLowerCase()] || [];
+  for (const fn of list) fn(ev);
+  return true;
+}};
+globalThis.window.location = {{ hash: "#triage", href: "/ui#triage" }};
+globalThis.window.history = {{
+  replaceState(_s, _t, url) {{
+    if (typeof url === "string" && url.includes("#")) {{
+      globalThis.window.location.hash = url.slice(url.indexOf("#"));
+    }}
+  }},
+}};
+globalThis.window.addEventListener = (type, fn) => {{
+  const k = String(type).toLowerCase();
+  if (!winListeners[k]) winListeners[k] = [];
+  winListeners[k].push(fn);
+}};
+globalThis.window.dispatchEvent = (ev) => {{
+  const list = winListeners[String(ev.type || "").toLowerCase()] || [];
+  for (const fn of list) fn(ev);
+  return true;
+}};
+globalThis.localStorage = {{ getItem: () => null, setItem: () => {{}}, removeItem: () => {{}} }};
+
+const tabPanelSet = new Map(tabSpecs);
+const panelToTab = new Map(tabSpecs.map(([t, p]) => [p, t]));
+
+for (const id of allIds) {{
+  if (byId.has(id)) continue;
+  let tag = "div";
+  if (id.startsWith("tab-")) tag = "button";
+  else if (id.startsWith("panel-")) tag = "section";
+  else if (id.endsWith("-tbody")) tag = "tbody";
+  else if (id.endsWith("-select") || id.endsWith("-filter") || id === "board-new-lane" || id === "board-new-runner" || id === "board-new-status" || id === "board-new-risk") tag = "select";
+  else if (id.includes("dialog") || id.includes("modal")) tag = "dialog";
+  else if (id.endsWith("-form")) tag = "form";
+  else if (id.endsWith("-input") || id.endsWith("-search") || id.endsWith("-title") || id.endsWith("-priority") || id.endsWith("-repo")) tag = "input";
+  else if (id.endsWith("-desc")) tag = "textarea";
+  else if (id === "mypai-ui-config") tag = "script";
+  const node = document.createElement(tag);
+  node.setAttribute("id", id);
+  if (tabPanelSet.has(id)) {{
+    node.setAttribute("role", "tab");
+    node.dataset.panel = tabPanelSet.get(id);
+    node.setAttribute("aria-selected", id === "tab-news" ? "true" : "false");
+  }}
+  if (panelToTab.has(id)) {{
+    node.setAttribute("role", "tabpanel");
+    if (id !== "panel-news") node.setAttribute("hidden", "until-found");
+  }}
+  if (id === "mypai-ui-config") {{
+    node.textContent = JSON.stringify({{ csrfToken: "tok-1", daguProxyPath: "/dagu" }});
+  }}
+  if (id === "history-filter") node.value = "all";
+  document.documentElement.appendChild(node);
+  registerTree(node);
+}}
+
+const fetchUrls = [];
+let overviewPayload = {{
+  status_ribbon: "ok",
+  presence: {{ desktop_available: true }},
+  daemons: {{}},
+  open_requests: [],
+  recent_history: [],
+  agents: [],
+  oneoffs: [],
+  informs: [],
+  events: [],
+  telemetry: [],
+  counts: {{ board_active: 3, board_in_flight: 2, board_attention: 1 }},
+  board: {{
+    attention_count: 1,
+    in_flight_count: 2,
+    active_count: 3,
+    cards: [
+      {{ id: "WK-1", short_id: "WK-1", title: "Building item", lane: "LOCAL", runner: "lifeos-local", status: "building" }},
+      {{ id: "WK-2", short_id: "WK-2", title: "Verifying item", lane: "CLOUD", runner: "omp-cloud", status: "verifying" }},
+      {{ id: "WK-3", short_id: "WK-3", title: "Review item", lane: "LOCAL", runner: "lifeos-local", status: "review" }},
+    ],
+    wip: {{}},
+  }},
+  host: {{
+    mypai: null,
+    local_inference: null,
+    procs: null,
+    local_inference_procs: null,
+    inference_host: null,
+    inference_router: null,
+  }},
+}};
+
+globalThis.fetch = async (url) => {{
+  fetchUrls.push(String(url));
+  return {{
+    ok: true,
+    status: 200,
+    json: async () => JSON.parse(JSON.stringify(overviewPayload)),
+  }};
+}};
+
+let activeEventSource = null;
+class MockEventSource {{
+  constructor(url) {{
+    this.url = url;
+    this.readyState = 1;
+    this.listeners = Object.create(null);
+    this.onerror = null;
+    activeEventSource = this;
+  }}
+  addEventListener(type, fn) {{
+    if (!this.listeners[type]) this.listeners[type] = [];
+    this.listeners[type].push(fn);
+  }}
+  emit(type, dataObj) {{
+    const ev = {{ type, data: JSON.stringify(dataObj || {{}}) }};
+    for (const fn of this.listeners[type] || []) fn(ev);
+  }}
+  close() {{ this.readyState = 2; }}
+}}
+globalThis.EventSource = MockEventSource;
+
+await import({json.dumps(app_js_url)});
+await new Promise((r) => setTimeout(r, 30));
+
+// 1. #triage deep link activated tab-triage and fetched include_host=0
+const triageSelected = document.getElementById("tab-triage").getAttribute("aria-selected");
+const triageHidden = document.getElementById("panel-triage").hidden;
+const newsHidden = document.getElementById("panel-news").hidden;
+const initialFetch = fetchUrls[0];
+
+// 2. #badge-board reflects active + awaiting count (3), NOT 0 or 1
+const badgeBoardText = document.getElementById("badge-board").textContent;
+const badgeBoardClass = document.getElementById("badge-board").className;
+
+// Verify local card-list fallback when counts.board_active is omitted
+delete overviewPayload.counts.board_active;
+delete overviewPayload.counts.board_in_flight;
+delete overviewPayload.board.active_count;
+delete overviewPayload.board.in_flight_count;
+
+// 3. Emit "inference" SSE while on Triage -> must NOT fetch include_host=1
+const countBeforeBgInfSse = fetchUrls.length;
+activeEventSource.emit("connected", {{ ts: "2026-12-17T20:00:00Z" }});
+activeEventSource.emit("inference", {{ ts: "2026-12-17T20:00:05Z", event: "request_done" }});
+await new Promise((r) => setTimeout(r, 240));
+const countAfterBgInfSse = fetchUrls.length;
+
+// 4. Click Inference tab -> must fetch include_host=1
+document.getElementById("tab-inference").click();
+await new Promise((r) => setTimeout(r, 30));
+const afterTabSwitchFetch = fetchUrls[fetchUrls.length - 1];
+const badgeBoardFallbackText = document.getElementById("badge-board").textContent;
+
+// 5. Emit "inference" SSE while on Inference tab -> must fetch include_host=1
+activeEventSource.emit("inference", {{ ts: "2026-12-17T20:00:10Z", event: "request_done" }});
+await new Promise((r) => setTimeout(r, 240));
+const afterActiveInfSseFetch = fetchUrls[fetchUrls.length - 1];
+
+// 6. Emit unrelated "informs" SSE while on Inference tab -> must fetch include_host=0 (no inspector hammer)
+activeEventSource.emit("informs", {{ ts: "2026-12-17T20:00:15Z" }});
+await new Promise((r) => setTimeout(r, 240));
+const afterUnrelatedSseFetch = fetchUrls[fetchUrls.length - 1];
+
+// 7. Reconnect after SSE drop -> triggers immediate resync
+const countBeforeReconnect = fetchUrls.length;
+if (activeEventSource.onerror) activeEventSource.onerror();
+activeEventSource.emit("connected", {{ ts: "2026-12-17T20:00:20Z" }});
+await new Promise((r) => setTimeout(r, 30));
+const countAfterReconnect = fetchUrls.length;
+const reconnectFetch = fetchUrls[fetchUrls.length - 1];
+
+// 8. visibilitychange to "visible" -> triggers immediate resync
+const countBeforeVisible = fetchUrls.length;
+document.visibilityState = "visible";
+document.dispatchEvent({{ type: "visibilitychange" }});
+await new Promise((r) => setTimeout(r, 30));
+const countAfterVisible = fetchUrls.length;
+const visibleFetch = fetchUrls[fetchUrls.length - 1];
+
+console.log(JSON.stringify({{
+  triageSelected,
+  triageHidden,
+  newsHidden,
+  initialFetch,
+  badgeBoardText,
+  badgeBoardClass,
+  badgeBoardFallbackText,
+  countBeforeBgInfSse,
+  countAfterBgInfSse,
+  afterTabSwitchFetch,
+  afterActiveInfSseFetch,
+  afterUnrelatedSseFetch,
+  countBeforeReconnect,
+  countAfterReconnect,
+  reconnectFetch,
+  countBeforeVisible,
+  countAfterVisible,
+  visibleFetch,
+}}));
+process.exit(0);
+"""
+    )
+    res = _run_node_module_test(script)
+    assert res["triageSelected"] == "true"
+    assert res["triageHidden"] is False
+    assert res["newsHidden"] is True
+    assert res["initialFetch"] == "/ui/overview?include_host=0"
+
+    assert res["badgeBoardText"] == "3"
+    assert res["badgeBoardClass"] == "tab-badge alert"
+    assert res["badgeBoardFallbackText"] == "3"
+
+    # Background tab ignores "inference" SSE event
+    assert res["countAfterBgInfSse"] == res["countBeforeBgInfSse"]
+    # Switching to Inference triggers include_host=1
+    assert res["afterTabSwitchFetch"] == "/ui/overview?include_host=1"
+    # Active Inference tab reacts to "inference" SSE with include_host=1
+    assert res["afterActiveInfSseFetch"] == "/ui/overview?include_host=1"
+    # Unrelated SSE event uses include_host=0
+    assert res["afterUnrelatedSseFetch"] == "/ui/overview?include_host=0"
+
+    # Reconnect and visibilitychange both resync immediately (include_host=1 since Inference tab is active)
+    assert res["countAfterReconnect"] == res["countBeforeReconnect"] + 1
+    assert res["reconnectFetch"] == "/ui/overview?include_host=1"
+    assert res["countAfterVisible"] == res["countBeforeVisible"] + 1
+    assert res["visibleFetch"] == "/ui/overview?include_host=1"

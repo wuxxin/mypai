@@ -21,12 +21,17 @@ try {
 } catch (e) {}
 let telemetryFilter = "all";
 let telemetryView = "flat";
+let procsFilter = "all";
 let refreshTimer = null;
+let hostRefreshTimer = null;
 let inFlight = false;
+let pendingHostRefresh = false;
+let initialLoadStarted = false;
 let hostSnapshotLoaded = false;
 let chatInitialLoaded = false;
 let chatCtrl = null;
 let boardCtrl = null;
+let sseCtrl = null;
 let lastActivityIso = null;
 let lastActivityTopic = null;
 
@@ -181,7 +186,31 @@ window.addEventListener("storage", (ev) => {
 const tabs = Array.from(document.querySelectorAll('[role="tab"]'));
 const panels = Array.from(document.querySelectorAll('[role="tabpanel"]'));
 
-function activateTab(tab, focusTab) {
+const hashMap = {
+  "#news": "tab-news",
+  "#board": "tab-board",
+  "#triage": "tab-triage",
+  "#chat": "tab-chat",
+  "#sessions": "tab-sessions",
+  "#processes": "tab-processes",
+  "#inference": "tab-inference",
+};
+const tabToHash = Object.fromEntries(
+  Object.entries(hashMap).map(([h, tid]) => [tid, h]),
+);
+
+function isHostTab(tabId) {
+  return tabId === "tab-processes" || tabId === "tab-inference";
+}
+
+function normalizeHash(raw) {
+  const cleaned = String(raw || "").trim().toLowerCase().split("?")[0];
+  if (!cleaned) return "";
+  return cleaned.startsWith("#") ? cleaned : "#" + cleaned;
+}
+
+function activateTab(tab, focusTab, { updateHash = true } = {}) {
+  if (!tab) return;
   activeTabId = tab.id;
   for (const t of tabs) {
     const selected = t === tab;
@@ -198,14 +227,34 @@ function activateTab(tab, focusTab) {
       p.removeAttribute("tabindex");
     }
   }
+  if (updateHash && tabToHash[tab.id]) {
+    const targetHash = tabToHash[tab.id];
+    if (normalizeHash(window.location.hash) !== targetHash) {
+      try {
+        if (window.history && typeof window.history.replaceState === "function") {
+          window.history.replaceState(null, "", targetHash);
+        }
+      } catch (e) {}
+    }
+  }
   if (focusTab) tab.focus();
-  if ((tab.id === "tab-processes" || tab.id === "tab-inference") && !hostSnapshotLoaded) {
+  if (initialLoadStarted && isHostTab(tab.id)) {
     loadOverview(true);
   }
   if (tab.id === "tab-chat" && chatCtrl && !chatInitialLoaded) {
     chatInitialLoaded = true;
     chatCtrl.loadTurns();
   }
+}
+
+function applyHashRoute(rawHash) {
+  const h = normalizeHash(rawHash);
+  const tabId = hashMap[h];
+  if (!tabId) return false;
+  const t = document.getElementById(tabId);
+  if (!t) return false;
+  activateTab(t, false, { updateHash: false });
+  return true;
 }
 
 for (const tab of tabs) {
@@ -250,9 +299,12 @@ async function postAction(payload, endpoint) {
 }
 
 async function loadOverview(includeHost) {
-  if (inFlight) return;
+  const wantHost = includeHost === true;
+  if (inFlight) {
+    if (wantHost) pendingHostRefresh = true;
+    return;
+  }
   inFlight = true;
-  const wantHost = includeHost === true || activeTabId === "tab-processes" || activeTabId === "tab-inference";
   try {
     const resp = await fetch("/ui/overview?include_host=" + (wantHost ? "1" : "0"), {
       credentials: "same-origin",
@@ -270,6 +322,22 @@ async function loadOverview(includeHost) {
       // Preserve cached host snapshots when doing lightweight SSE updates
       if (!next.mypai_units && state.mypai_units) next.mypai_units = state.mypai_units;
       if (!next.mypai_procs && state.mypai_procs) next.mypai_procs = state.mypai_procs;
+      if (state.host && typeof state.host === "object") {
+        const nextHost = next.host && typeof next.host === "object" ? { ...next.host } : {};
+        for (const key of [
+          "mypai",
+          "local_inference",
+          "procs",
+          "local_inference_procs",
+          "inference_host",
+          "inference_router",
+        ]) {
+          if ((nextHost[key] === null || nextHost[key] === undefined) && state.host[key]) {
+            nextHost[key] = state.host[key];
+          }
+        }
+        next.host = nextHost;
+      }
       if (next.inference && next.inference.skipped && state.inference && !state.inference.skipped) {
         next.inference = state.inference;
       }
@@ -287,12 +355,33 @@ async function loadOverview(includeHost) {
     showToast("Overview refresh failed: " + err.message, "bad");
   } finally {
     inFlight = false;
+    if (pendingHostRefresh) {
+      pendingHostRefresh = false;
+      loadOverview(true);
+    }
   }
 }
 
 function scheduleLightweightRefresh() {
   clearTimeout(refreshTimer);
   refreshTimer = setTimeout(() => loadOverview(false), 180);
+}
+
+function scheduleHostRefresh() {
+  clearTimeout(hostRefreshTimer);
+  hostRefreshTimer = setTimeout(() => loadOverview(true), 180);
+}
+
+function resyncOnWakeOrReconnect() {
+  clearTimeout(refreshTimer);
+  clearTimeout(hostRefreshTimer);
+  if (sseCtrl && typeof sseCtrl.ensureConnected === "function") {
+    sseCtrl.ensureConnected();
+  }
+  loadOverview(isHostTab(activeTabId));
+  if (activeTabId === "tab-chat" && chatCtrl && chatInitialLoaded) {
+    chatCtrl.loadTurns();
+  }
 }
 
 function renderPresencePill(p) {
@@ -314,6 +403,15 @@ function renderPresencePill(p) {
   }
 }
 
+function reviewBoardCard(cardId) {
+  if (!cardId) return;
+  const boardTab = document.getElementById("tab-board");
+  if (boardTab) activateTab(boardTab, false);
+  if (boardCtrl && typeof boardCtrl.openCardDetail === "function") {
+    boardCtrl.openCardDetail(cardId);
+  }
+}
+
 function renderNewsTab() {
   if (!state) return;
   renderNews({
@@ -325,7 +423,13 @@ function renderNewsTab() {
     loadOverview,
     informsFilter,
     informsCollapsed,
+    onReviewBoardCard: (cardId) => reviewBoardCard(cardId),
   });
+}
+
+function renderProcessesTab() {
+  if (!state) return;
+  renderProcesses({ state, el, hostSnapshotLoaded, procsFilter });
 }
 
 function renderSessionsTab() {
@@ -412,12 +516,30 @@ function renderAll() {
     bNews.className = "tab-badge" + (unreadInforms > 0 ? " alert" : "");
   }
 
+  const boardObj = state.board || {};
+  const boardCards = Array.isArray(boardObj.cards) ? boardObj.cards : null;
+  const boardCounts = boardObj.counts && typeof boardObj.counts === "object" ? boardObj.counts : null;
+  const localInFlight = boardCards
+    ? boardCards.filter((c) => c && ["planning", "building", "verifying", "shipping"].includes(c.status)).length
+    : (boardCounts
+      ? (Number(boardCounts.planning || 0) + Number(boardCounts.building || 0) + Number(boardCounts.verifying || 0) + Number(boardCounts.shipping || 0))
+      : 0);
+  const localAttention = boardCards
+    ? boardCards.filter((c) => c && ((c.status === "planned" && !c.plan_approved) || c.status === "review")).length
+    : boardAttention;
+  const boardInFlight = state.counts && typeof state.counts.board_in_flight === "number"
+    ? state.counts.board_in_flight
+    : (typeof boardObj.in_flight_count === "number" ? boardObj.in_flight_count : localInFlight);
+  const boardActive = state.counts && typeof state.counts.board_active === "number"
+    ? state.counts.board_active
+    : (typeof boardObj.active_count === "number" ? boardObj.active_count : (localInFlight + localAttention));
+
   const bBoard = document.getElementById("badge-board");
   if (bBoard) {
-    bBoard.textContent = String(boardAttention);
-    bBoard.className = "tab-badge" + (boardAttention > 0 ? " alert" : "");
-    const boardTotal = state.board && Array.isArray(state.board.cards) ? state.board.cards.length : 0;
-    bBoard.title = `${boardAttention} needing attention, ${boardTotal} total card(s)`;
+    bBoard.textContent = String(boardActive);
+    bBoard.className = "tab-badge" + (boardAttention > 0 ? " alert" : (boardActive > 0 ? " accent" : ""));
+    const boardTotal = boardCards ? boardCards.length : 0;
+    bBoard.title = `${boardInFlight} active in-flight, ${boardAttention} awaiting decision, ${boardTotal} total card(s)`;
   }
 
   const chatAgent = (state.agents || []).find(
@@ -439,9 +561,20 @@ function renderAll() {
     bChat.textContent = "";
   }
 
-  const svcCount = state.mypai_units && state.mypai_units.services ? state.mypai_units.services.length : 0;
-  document.getElementById("badge-processes").textContent = String(svcCount);
-  const modelCount = state.inference && state.inference.count !== null && state.inference.count !== undefined ? state.inference.count : 0;
+  const mypaiSvcs = (state.host && state.host.mypai && state.host.mypai.services)
+    || (state.mypai_units && state.mypai_units.services)
+    || [];
+  const infSvcs = (state.host && state.host.local_inference && state.host.local_inference.services)
+    || (state.local_inference_units && state.local_inference_units.services)
+    || [];
+  document.getElementById("badge-processes").textContent = String(mypaiSvcs.length + infSvcs.length);
+
+  const routerModels = state.host && state.host.inference_router && Array.isArray(state.host.inference_router.models)
+    ? state.host.inference_router.models.length
+    : null;
+  const modelCount = routerModels !== null
+    ? routerModels
+    : (state.inference && state.inference.count !== null && state.inference.count !== undefined ? state.inference.count : 0);
   document.getElementById("badge-inference").textContent = String(modelCount);
 
   renderApprovalsAndHistory({
@@ -457,8 +590,8 @@ function renderAll() {
   renderSessionsTab();
   renderNewsTab();
   if (boardCtrl) boardCtrl.render(state);
-  renderProcesses({ state, el, hostSnapshotLoaded });
-  renderInference({ state, el });
+  renderProcessesTab();
+  renderInference({ state, el, hostSnapshotLoaded, fmtTime });
   restoreFocus(focusSpot);
 }
 
@@ -576,6 +709,25 @@ document.getElementById("clear-session-filter").addEventListener("click", () => 
   renderSessionsTab();
 });
 
+for (const [btnId, mode] of [
+  ["procs-filter-all", "all"],
+  ["procs-filter-mypai", "mypai"],
+  ["procs-filter-inference", "inference"],
+]) {
+  const btn = document.getElementById(btnId);
+  if (btn) {
+    btn.addEventListener("click", () => {
+      procsFilter = mode;
+      renderProcessesTab();
+    });
+  }
+}
+
+window.addEventListener("mypai:review-board-card", (ev) => {
+  const cid = ev && ev.detail && ev.detail.card_id ? String(ev.detail.card_id) : "";
+  if (cid) reviewBoardCard(cid);
+});
+
 chatCtrl = initChat({
   el,
   fmtTime,
@@ -593,22 +745,22 @@ boardCtrl = initBoard({
 });
 
 // Deep-link hash support (#news, #board, #triage, #chat, #sessions, #processes, #inference)
-const hashMap = {
-  "#news": "tab-news",
-  "#board": "tab-board",
-  "#triage": "tab-triage",
-  "#chat": "tab-chat",
-  "#sessions": "tab-sessions",
-  "#processes": "tab-processes",
-  "#inference": "tab-inference",
-};
-if (hashMap[window.location.hash]) {
-  const t = document.getElementById(hashMap[window.location.hash]);
-  if (t) activateTab(t, false);
+applyHashRoute(window.location.hash);
+window.addEventListener("hashchange", () => {
+  applyHashRoute(window.location.hash);
+});
+
+if (typeof document.addEventListener === "function") {
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") {
+      resyncOnWakeOrReconnect();
+    }
+  });
 }
 
-loadOverview(true);
-connectSse({
+initialLoadStarted = true;
+loadOverview(isHostTab(activeTabId));
+sseCtrl = connectSse({
   onActivity: (ts, topic, initialOnly) => {
     if (initialOnly) {
       if (!lastActivityIso) {
@@ -621,6 +773,13 @@ connectSse({
     lastActivityTopic = topic;
     updateLastActivityLabel();
   },
-  onRefresh: scheduleLightweightRefresh,
+  onRefresh: (topic) => {
+    if (topic === "inference") {
+      if (isHostTab(activeTabId)) scheduleHostRefresh();
+      return;
+    }
+    scheduleLightweightRefresh();
+  },
+  onReconnect: () => resyncOnWakeOrReconnect(),
   onChatEvent: (ev) => chatCtrl.handleChatEvent(ev),
 });

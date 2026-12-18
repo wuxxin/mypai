@@ -1187,3 +1187,144 @@ tr.criterion-unverified {
     grid-template-columns: repeat(3, minmax(220px, 1fr));
   }
 }
+
+/* Grouped Processes & Inference Tabs */
+.procs-toolbar .card-header {
+  margin-bottom: 0;
+}
+.proc-group-row td {
+  background: var(--bg-subtle);
+  font-weight: 700;
+  font-size: 0.78rem;
+  color: var(--accent);
+  padding: 6px 10px;
+}
+.proc-slice-group {
+  margin-bottom: 14px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-subtle);
+}
+.proc-slice-group:last-child {
+  margin-bottom: 0;
+}
+.proc-slice-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-size: 0.84rem;
+  font-weight: 700;
+  padding-bottom: 6px;
+  margin-bottom: 8px;
+  border-bottom: 1px solid var(--border);
+}
+.s3-hook-details {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+.s3-hook-details:empty {
+  display: none;
+}
+.gpu-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  gap: 12px;
+}
+.gpu-card {
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.gpu-card-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.gpu-card-title {
+  font-weight: 600;
+  font-size: 0.92rem;
+}
+.gpu-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.vram-bar-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.vram-bar-label {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 0.78rem;
+}
+.vram-bar-track {
+  width: 100%;
+  height: 9px;
+  border-radius: 999px;
+  background: var(--pill-bg);
+  border: 1px solid var(--border);
+  overflow: hidden;
+}
+.vram-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--ok);
+  transition: width 0.2s ease;
+}
+.vram-bar-fill.warn {
+  background: var(--warn);
+}
+.vram-bar-fill.bad {
+  background: var(--bad);
+}
+.gpu-metrics-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+.usage-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 10px;
+}
+.usage-kpi-card {
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.usage-kpi-label {
+  font-size: 0.74rem;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+.usage-kpi-val {
+  font-size: 1.05rem;
+  font-weight: 700;
+}
+.usage-kpi-sub {
+  font-size: 0.74rem;
+  color: var(--muted);
+}
