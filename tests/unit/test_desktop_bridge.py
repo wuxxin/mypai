@@ -1355,3 +1355,227 @@ async def test_desktop_bridge_startup_retry_and_client_get_presence(tmp_path: Pa
     # DesktopBridgeClient.get_presence() queries GET /v1/presence over UDS
     client = DesktopBridgeClient(tmp_path / "missing.sock")
     assert await client.get_presence() is None
+
+
+def test_inspector_gpu_telemetry_and_s3_hook_status(tmp_path: Path) -> None:
+    from mypai.desktop.inspector import (
+        collect_gpu_telemetry,
+        collect_inference_host,
+        collect_s3_hook_status,
+    )
+
+    drm_root = tmp_path / "drm"
+    # Connector symlink-like directory should be ignored cleanly
+    (drm_root / "card1-DP-1" / "device").mkdir(parents=True)
+
+    # dGPU: RX 7900 XTX (gfx1100) with edge + junction temps
+    dgpu_dev = drm_root / "card1" / "device"
+    dgpu_hwmon = dgpu_dev / "hwmon" / "hwmon3"
+    dgpu_hwmon.mkdir(parents=True)
+    (dgpu_dev / "vendor").write_text("0x1002\n", encoding="utf-8")
+    (dgpu_dev / "device").write_text("0x744c\n", encoding="utf-8")
+    (dgpu_dev / "mem_info_vram_used").write_text(str(12 * 1024**3) + "\n", encoding="utf-8")
+    (dgpu_dev / "mem_info_vram_total").write_text(str(24 * 1024**3) + "\n", encoding="utf-8")
+    (dgpu_dev / "gpu_busy_percent").write_text("42\n", encoding="utf-8")
+    (dgpu_hwmon / "temp1_label").write_text("edge\n", encoding="utf-8")
+    (dgpu_hwmon / "temp1_input").write_text("51500\n", encoding="utf-8")
+    (dgpu_hwmon / "temp2_label").write_text("junction\n", encoding="utf-8")
+    (dgpu_hwmon / "temp2_input").write_text("63200\n", encoding="utf-8")
+
+    # iGPU: Raphael with edge temp only
+    igpu_dev = drm_root / "card2" / "device"
+    igpu_hwmon = igpu_dev / "hwmon" / "hwmon4"
+    igpu_hwmon.mkdir(parents=True)
+    (igpu_dev / "vendor").write_text("0x1002\n", encoding="utf-8")
+    (igpu_dev / "device").write_text("0x164e\n", encoding="utf-8")
+    (igpu_dev / "mem_info_vram_used").write_text(str(512 * 1024**2) + "\n", encoding="utf-8")
+    (igpu_dev / "mem_info_vram_total").write_text(str(8 * 1024**3) + "\n", encoding="utf-8")
+    (igpu_dev / "gpu_busy_percent").write_text("3\n", encoding="utf-8")
+    (igpu_hwmon / "temp1_label").write_text("edge\n", encoding="utf-8")
+    (igpu_hwmon / "temp1_input").write_text("38000\n", encoding="utf-8")
+
+    gpus = collect_gpu_telemetry(drm_root=drm_root)
+    assert len(gpus) == 2
+    assert gpus[0]["card"] == "card1"
+    assert gpus[0]["role"] == "dgpu"
+    assert "7900 XTX" in gpus[0]["name"]
+    assert gpus[0]["vram_used_mib"] == 12288.0
+    assert gpus[0]["vram_total_mib"] == 24576.0
+    assert gpus[0]["gpu_busy_percent"] == 42
+    assert gpus[0]["temp_edge_c"] == 51.5
+    assert gpus[0]["temp_junction_c"] == 63.2
+
+    assert gpus[1]["card"] == "card2"
+    assert gpus[1]["role"] == "igpu"
+    assert gpus[1]["vram_used_mib"] == 512.0
+    assert gpus[1]["temp_edge_c"] == 38.0
+    assert gpus[1]["temp_junction_c"] is None
+
+    # S3 sleep hook status: missing vs fully installed
+    script = tmp_path / "local-chat-strata.sh"
+    sys_dir = tmp_path / "systemd-system"
+    marker_dir = tmp_path / "run-local-inference"
+    missing_status = collect_s3_hook_status(
+        script_path=script,
+        systemd_system_dir=sys_dir,
+        marker_dir=marker_dir,
+    )
+    assert missing_status["installed"] is False
+    assert missing_status["executable"] is False
+    assert missing_status["freeze_dropin_ok"] is False
+    assert missing_status["marker_present"] is False
+    assert missing_status["last_reclaim_ts"] is None
+
+    script.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    os.chmod(script, 0o755)
+    for svc in (
+        "systemd-suspend",
+        "systemd-hibernate",
+        "systemd-hybrid-sleep",
+        "systemd-suspend-then-hibernate",
+    ):
+        d = sys_dir / f"{svc}.service.d"
+        d.mkdir(parents=True)
+        (d / "override.conf").write_text(
+            "[Service]\nEnvironment=SYSTEMD_SLEEP_FREEZE_USER_SESSIONS=false\n",
+            encoding="utf-8",
+        )
+    marker_dir.mkdir(parents=True)
+    (marker_dir / "strata-reclaimed").write_text("2026-12-17T22:15:00Z\n", encoding="utf-8")
+
+    ok_status = collect_s3_hook_status(
+        script_path=script,
+        systemd_system_dir=sys_dir,
+        marker_dir=marker_dir,
+    )
+    assert ok_status["installed"] is True
+    assert ok_status["executable"] is True
+    assert ok_status["freeze_dropin_ok"] is True
+    assert ok_status["freeze_dropin_ok_count"] == 4
+    assert ok_status["marker_present"] is True
+    assert ok_status["last_reclaim_ts"] == "2026-12-17T22:15:00Z"
+
+    combined = collect_inference_host(
+        drm_root=drm_root,
+        script_path=script,
+        systemd_system_dir=sys_dir,
+        marker_dir=marker_dir,
+    )
+    assert combined["ok"] is True
+    assert len(combined["gpus"]) == 2
+    assert combined["s3_hook"]["freeze_dropin_ok"] is True
+
+
+@pytest.mark.asyncio
+async def test_desktop_bridge_parameterized_mypai_proc_inference_host_and_unpark_triage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mypai.desktop import inspector as insp_mod
+
+    recorded: list[tuple[str, dict[str, Any], str]] = []
+    opened_urls: list[str] = []
+    dbus = FakeDbusBackend()
+    gw_client = _mock_gateway_client(recorded)
+    service = DesktopBridgeService(
+        gateway_url="http://gateway",
+        callback_token="cb-secret",
+        dbus_backend=dbus,
+        http_client=gw_client,
+        attachments_dir=tmp_path / "att",
+    )
+    service._url_opener = opened_urls.append  # type: ignore[assignment]
+
+    # 1. status_pad:unpark must POST /v1/unpark AND open /ui#triage!
+    await service.handle_action_invoked(1, "status_pad:unpark")
+    assert any(path == "/v1/unpark" for path, _, _ in recorded)
+    ticket_calls = [body for path, body, _ in recorded if path == "/v1/ui/tickets"]
+    assert ticket_calls and ticket_calls[-1]["next"] == "/ui#triage"
+    assert len(opened_urls) == 1
+
+    # 2. Parameterized /v1/mypai, /v1/proc, and /v1/inference-host routes
+    async def fake_mypai() -> dict[str, Any]:
+        return {"ok": True, "target": "mypai.target", "services": [{"id": "mypai-gateway.service"}]}
+
+    async def fake_inf_units() -> dict[str, Any]:
+        return {
+            "ok": True,
+            "target": "local-inference.target",
+            "services": [{"id": "local-router.service"}],
+        }
+
+    def fake_mypai_procs() -> dict[str, Any]:
+        return {"ok": True, "slice": "mypai.slice", "processes": [{"pid": 100}]}
+
+    def fake_inf_procs() -> dict[str, Any]:
+        return {"ok": True, "slice": "local-inference.slice", "processes": [{"pid": 200}]}
+
+    def fake_inf_host() -> dict[str, Any]:
+        return {
+            "ok": True,
+            "gpus": [{"card": "card1", "role": "dgpu"}],
+            "s3_hook": {"installed": True},
+        }
+
+    monkeypatch.setattr(bridge_mod, "collect_mypai_units", fake_mypai)
+    monkeypatch.setattr(bridge_mod, "collect_local_inference_units", fake_inf_units)
+    monkeypatch.setattr(bridge_mod, "collect_mypai_procs", fake_mypai_procs)
+    monkeypatch.setattr(bridge_mod, "collect_local_inference_procs", fake_inf_procs)
+    monkeypatch.setattr(bridge_mod, "collect_inference_host", fake_inf_host)
+
+    app = create_bridge_app(service)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://bridge"
+    ) as api:
+        r_default = await api.get("/v1/mypai")
+        assert r_default.status_code == 200
+        assert r_default.json()["target"] == "mypai.target"
+
+        r_inf = await api.get("/v1/mypai?target=local-inference")
+        assert r_inf.status_code == 200
+        assert r_inf.json()["target"] == "local-inference.target"
+
+        r_all = await api.get("/v1/mypai?target=all")
+        assert r_all.status_code == 200
+        assert r_all.json()["target"] == "mypai.target"
+        assert r_all.json()["local_inference"]["target"] == "local-inference.target"
+
+        assert (await api.get("/v1/mypai?target=invalid")).status_code == 400
+
+        r_proc_inf = await api.get("/v1/proc?slice=local-inference")
+        assert r_proc_inf.status_code == 200
+        assert r_proc_inf.json()["slice"] == "local-inference.slice"
+
+        r_proc_all = await api.get("/v1/proc?slice=all")
+        assert r_proc_all.status_code == 200
+        assert r_proc_all.json()["slice"] == "mypai.slice"
+        assert r_proc_all.json()["local_inference"]["slice"] == "local-inference.slice"
+
+        assert (await api.get("/v1/proc?slice=bad")).status_code == 400
+
+        r_ih = await api.get("/v1/inference-host")
+        assert r_ih.status_code == 200
+        assert r_ih.json()["gpus"][0]["card"] == "card1"
+        assert r_ih.json()["s3_hook"]["installed"] is True
+
+    # Also verify collect_local_inference_units passes local-inference.target to systemctl
+    seen_targets: list[str] = []
+
+    async def fake_runner(*args: str) -> tuple[int, str, str]:
+        if args[0] == "list-dependencies":
+            seen_targets.append(args[1])
+            return 0, "local-inference.target\n  local-router.service\n", ""
+        if args[0] == "show":
+            return (
+                0,
+                "Id=local-router.service\nDescription=Local Router\nLoadState=loaded\n"
+                "ActiveState=active\nSubState=running\nMainPID=555\nMemoryCurrent=52428800\n",
+                "",
+            )
+        return 1, "", "err"
+
+    inf_u = await insp_mod.collect_local_inference_units(runner=fake_runner)
+    assert seen_targets == ["local-inference.target"]
+    assert inf_u["ok"] is True
+    assert inf_u["services"][0]["id"] == "local-router.service"
+
+    await gw_client.aclose()

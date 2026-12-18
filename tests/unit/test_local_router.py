@@ -1,0 +1,341 @@
+"""Unit tests for declarative local-router config, /v1/events SSE, and non-polling router_ui.html."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+from pathlib import Path
+from typing import Any, cast
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from mypai.inference import router as router_mod
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+CANONICAL_ROUTER_YML = REPO_ROOT / "config" / "inference" / "router.yml"
+
+
+def test_canonical_router_yml_loads_all_backends(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert CANONICAL_ROUTER_YML.is_file()
+    monkeypatch.setenv("LOCAL_ROUTER_CONFIG", str(CANONICAL_ROUTER_YML))
+    for key in list(os.environ):
+        if key.startswith(("LROUT_", "LCHAT_", "LMBD_", "LRR_", "LSTT_", "LTTS_", "LIMG_")):
+            monkeypatch.delenv(key, raising=False)
+
+    cfg = router_mod.load_router_config()
+    assert cfg["listen"] == {"host": "127.0.0.1", "port": 21080}
+
+    resolved = router_mod.resolve_config()
+    assert resolved["chat"] == "http://127.0.0.1:20080"
+    assert resolved["embedding"] == "http://127.0.0.1:20082"
+    assert resolved["rerank"] == "http://127.0.0.1:20086"
+    assert resolved["stt"] == "http://127.0.0.1:20090"
+    assert resolved["tts"] == "http://127.0.0.1:20095"
+    assert resolved["image"] == "http://127.0.0.1:20100"
+    assert resolved["rerank_api_path"] == "/v1/rerank"
+    assert resolved["stt_api_path"] == "/v1/audio/transcriptions"
+
+    enabled = router_mod.get_enabled_services()
+    assert enabled == {
+        "chat": True,
+        "embedding": True,
+        "rerank": False,
+        "stt": True,
+        "tts": True,
+        "image": False,
+    }
+    assert router_mod.resolve_service_alias("chat") == "qwen3.8-flash-next"
+    assert router_mod.resolve_service_alias("embedding") == "qwen3-embedding"
+    assert router_mod.resolve_service_alias("tts") == "kokoro"
+    assert router_mod.resolve_service_timeout("image") == 900.0
+    assert router_mod.resolve_service_timeout("chat") == 600.0
+    assert router_mod.resolve_default_model() == "qwen3.8-flash-next"
+
+
+def test_router_yml_custom_file_and_env_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    custom = tmp_path / "router.yml"
+    custom.write_text(
+        """
+listen:
+  host: 127.0.0.1
+  port: 21080
+defaults:
+  model: custom-chat
+  connect_timeout_seconds: 3.5
+backends:
+  chat:
+    host: 127.0.0.1
+    port: 20180
+    enabled: true
+    timeout_seconds: 450.0
+    alias: custom-chat
+    aliases:
+      - custom-alias
+  tiny:
+    host: 127.0.0.1
+    port: 20081
+    enabled: true
+    timeout_seconds: 60.0
+    alias: nanbeige4.3-3b
+    aliases: []
+  image:
+    host: 127.0.0.1
+    port: 20100
+    enabled: false
+    timeout_seconds: 900.0
+    alias: z-image-turbo
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("LOCAL_ROUTER_CONFIG", str(custom))
+    for key in list(os.environ):
+        if key.startswith(("LROUT_", "LCHAT_", "LMBD_", "LRR_", "LSTT_", "LTTS_", "LIMG_")):
+            monkeypatch.delenv(key, raising=False)
+
+    resolved = router_mod.resolve_config()
+    assert resolved["chat"] == "http://127.0.0.1:20180"
+    assert resolved["tiny"] == "http://127.0.0.1:20081"
+    assert router_mod.get_enabled_services()["tiny"] is True
+    assert router_mod.get_enabled_services()["image"] is False
+    assert router_mod.resolve_service_timeout("chat") == 450.0
+    assert router_mod.resolve_connect_timeout() == 3.5
+    assert router_mod.resolve_service_alias("tiny") == "nanbeige4.3-3b"
+
+    # Explicit env overrides take precedence over YAML
+    monkeypatch.setenv("LROUT_CHAT_PORT", "29999")
+    monkeypatch.setenv("LROUT_IMAGE_ENABLED", "1")
+    assert router_mod.resolve_config()["chat"] == "http://127.0.0.1:29999"
+    assert router_mod.get_enabled_services()["image"] is True
+
+
+def test_router_ui_and_non_polling_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LOCAL_ROUTER_CONFIG", str(CANONICAL_ROUTER_YML))
+    monkeypatch.setattr(router_mod, "LROUT_MOCK_BACKENDS", True)
+
+    with TestClient(router_mod.app) as client:
+        r_root = client.get("/", follow_redirects=False)
+        assert r_root.status_code == 302
+        assert r_root.headers["location"] == "/ui"
+
+        r_ui = client.get("/ui")
+        assert r_ui.status_code == 200
+        html = r_ui.text
+        assert "Local Inference Router" in html
+        assert client.get("/routing/ui").status_code == 200
+
+        # Default refreshInterval must be Off (Manual), with 10s and 30s opt-in choices
+        assert '<option value="0" selected>Off (Manual)</option>' in html
+        assert '<option value="5000" selected>' not in html
+        assert '<option value="10000">10s</option>' in html
+        assert '<option value="30000">30s</option>' in html
+
+        # Subscribes to /v1/events via EventSource and updates charts in-place via update('none')
+        assert "EventSource(`${origin}/v1/events`)" in html
+        assert "addEventListener('request_done'" in html
+        assert "addEventListener('health_change'" in html
+        assert "visibilitychange" in html
+        assert "chartInstance.update('none')" in html
+        # Destroy only happens on metric switch, not unconditionally every render
+        assert re.search(
+            r"if\s*\(\s*chartInstance\s*&&\s*chartInstanceMetric\s*===\s*chartMetric\s*\)", html
+        )
+
+
+def test_router_health_exposes_backend_details_without_api_paths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LOCAL_ROUTER_CONFIG", str(CANONICAL_ROUTER_YML))
+    monkeypatch.setattr(router_mod, "LROUT_MOCK_BACKENDS", True)
+
+    with TestClient(router_mod.app) as client:
+        resp = client.get("/health")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert "rerank_api_path" not in body["backends"]
+        assert "stt_api_path" not in body["backends"]
+        details = body["backend_details"]
+        assert details["chat"]["port"] == 20080
+        assert details["chat"]["enabled"] is True
+        assert details["chat"]["alias"] == "qwen3.8-flash-next"
+        assert details["rerank"]["enabled"] is False
+        assert details["rerank"]["status"] == "disabled"
+        assert details["image"]["enabled"] is False
+        assert details["image"]["status"] == "disabled"
+
+
+@pytest.mark.asyncio
+async def test_router_event_bus_coalescing_and_health_transitions() -> None:
+    bus = router_mod.RouterEventBus(coalesce_interval_s=0.12, keepalive_interval_s=0.2)
+
+    async with bus.subscribe() as queue:
+        # Burst of 10 request_done completions inside < 20ms:
+        # 1st emits immediately, remaining 9 coalesce into 1 trailing event after 120ms.
+        for i in range(10):
+            bus.publish_request_done(
+                service="chat",
+                model="qwen3.8-flash-next",
+                agent="oh-my-pi",
+                status_code=200,
+                streaming=True,
+                duration_ms=40 + i,
+                input_tokens=100,
+                cached_input_tokens=50,
+                output_tokens=20,
+                active_calls=0,
+            )
+
+        seq1, ev1, p1 = await asyncio.wait_for(queue.get(), timeout=0.5)
+        assert ev1 == "request_done"
+        assert p1["coalesced_count"] == 1
+        assert p1["input_tokens"] == 100
+
+        # No second event should have fired yet before the coalesce window elapses
+        assert queue.empty()
+
+        seq2, ev2, p2 = await asyncio.wait_for(queue.get(), timeout=0.5)
+        assert seq2 > seq1
+        assert ev2 == "request_done"
+        assert p2["coalesced_count"] == 9
+        assert p2["input_tokens"] == 900
+        assert p2["output_tokens"] == 180
+        assert queue.empty()
+
+        # health_change emits immediately on up/down transitions
+        bus.publish_health_change(
+            service="chat",
+            online=False,
+            status={"expected": ["chat"], "online": [], "missing": ["chat"], "degraded": True},
+        )
+        _seq3, ev3, p3 = await asyncio.wait_for(queue.get(), timeout=0.5)
+        assert ev3 == "health_change"
+        assert p3["service"] == "chat"
+        assert p3["online"] is False
+        assert p3["degraded"] is True
+
+
+@pytest.mark.asyncio
+async def test_router_sse_events_localhost_only_no_payload_leakage_and_keepalive(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bus = router_mod.RouterEventBus(coalesce_interval_s=0.5, keepalive_interval_s=0.08)
+    monkeypatch.setattr(router_mod, "router_event_bus", bus)
+    monkeypatch.setattr(router_mod, "LROUT_MOCK_BACKENDS", True)
+    monkeypatch.setenv("LOCAL_ROUTER_CONFIG", str(CANONICAL_ROUTER_YML))
+
+    # 1. Non-localhost client is rejected with 403
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=router_mod.app, client=("192.168.1.50", 54321)),
+        base_url="http://127.0.0.1:21080",
+    ) as remote_client:
+        r_forbid = await remote_client.get("/v1/events")
+        assert r_forbid.status_code == 403
+
+    # 2. Localhost subscriber receives metadata-only request_done (zero prompt/response leakage),
+    # health_change, and : keepalive comments.
+    received_chunks: list[str] = []
+
+    class _FakeClient:
+        host = "127.0.0.1"
+
+    class _FakeRequest:
+        client = _FakeClient()
+
+        async def is_disconnected(self) -> bool:
+            return False
+
+    resp = await router_mod.route_events(cast(Any, _FakeRequest()))
+    assert resp.status_code == 200
+    assert resp.media_type == "text/event-stream"
+
+    async def _reader() -> None:
+        async for chunk in resp.body_iterator:
+            text = chunk.decode("utf-8") if isinstance(chunk, (bytes, bytearray)) else str(chunk)
+            received_chunks.append(text)
+            joined_now = "".join(received_chunks)
+            if (
+                ": keepalive" in joined_now
+                and "event: request_done" in joined_now
+                and "event: health_change" in joined_now
+            ):
+                break
+
+    reader_task = asyncio.create_task(_reader())
+    await asyncio.sleep(0.03)
+
+    secret_prompt = "TOP_SECRET_USER_PROMPT_9911"
+    secret_reply = "TOP_SECRET_ASSISTANT_REPLY_8822"
+    req_body = json.dumps(
+        {"model": "qwen3.8-flash-next", "messages": [{"role": "user", "content": secret_prompt}]}
+    ).encode("utf-8")
+    resp_body = json.dumps(
+        {
+            "choices": [{"message": {"role": "assistant", "content": secret_reply}}],
+            "usage": {"prompt_tokens": 12, "completion_tokens": 8},
+        }
+    ).encode("utf-8")
+    await router_mod.process_response_usage(
+        agent="oh-my-pi",
+        service="chat",
+        model="qwen3.8-flash-next",
+        is_sse=False,
+        response_body=resp_body,
+        request_body=req_body,
+        is_streaming=False,
+        status_code=200,
+        duration=0.125,
+    )
+
+    # Trigger a health transition down -> up
+    router_mod.available_services.add("tts")
+    router_mod._set_service_availability("tts", False)
+    # Redundant same-state call should not emit duplicate
+    before_seq = bus._seq
+    router_mod._set_service_availability("tts", False)
+    assert bus._seq == before_seq
+    router_mod._set_service_availability("tts", True)
+
+    await asyncio.wait_for(reader_task, timeout=2.0)
+
+    joined = "".join(received_chunks)
+    received_lines = joined.splitlines()
+    assert ": keepalive" in joined
+    assert "event: request_done" in joined
+    assert "event: health_change" in joined
+    # ZERO prompt/response text leakage in SSE payload!
+    assert secret_prompt not in joined
+    assert secret_reply not in joined
+
+    # Verify JSON payloads are strictly metadata
+    data_events: list[dict[str, Any]] = [
+        json.loads(line[5:].strip()) for line in received_lines if line.startswith("data:")
+    ]
+    req_events = [ev for ev in data_events if ev.get("event") == "request_done"]
+    assert len(req_events) == 1
+    assert req_events[0]["service"] == "chat"
+    assert req_events[0]["model"] == "qwen3.8-flash-next"
+    assert req_events[0]["input_tokens"] == 12
+    assert req_events[0]["output_tokens"] == 8
+    assert set(req_events[0].keys()).issubset(
+        {
+            "seq",
+            "event",
+            "ts",
+            "service",
+            "model",
+            "agent",
+            "status_code",
+            "streaming",
+            "duration_ms",
+            "input_tokens",
+            "cached_input_tokens",
+            "output_tokens",
+            "active_calls",
+            "coalesced_count",
+        }
+    )

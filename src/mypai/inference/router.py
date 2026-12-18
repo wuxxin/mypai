@@ -7,6 +7,7 @@
 import asyncio
 import atexit
 import datetime
+import importlib.resources
 import json
 import os
 import re
@@ -16,11 +17,14 @@ import sqlite3
 import sys
 import threading
 import time
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any, Mapping
 
 import httpx
 import tiktoken
+import yaml
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import (
     HTMLResponse,
@@ -45,6 +49,176 @@ model_to_service: dict[str, str] = {}
 
 # Backend availability tracking — services confirmed online by background discovery
 available_services: set[str] = set()
+
+# Localhost-only SSE event bus (:21080/v1/events)
+SSE_COALESCE_SECONDS = 0.5
+SSE_KEEPALIVE_SECONDS = 25.0
+_ALLOWED_SSE_HOSTS = frozenset({"127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost", "testclient"})
+
+
+class RouterEventBus:
+    """In-process metadata-only SSE event bus with burst coalescing for request_done."""
+
+    def __init__(
+        self,
+        *,
+        coalesce_interval_s: float = SSE_COALESCE_SECONDS,
+        keepalive_interval_s: float = SSE_KEEPALIVE_SECONDS,
+        max_queue_size: int = 64,
+    ) -> None:
+        self.coalesce_interval_s = max(0.0, float(coalesce_interval_s))
+        self.keepalive_interval_s = max(0.05, float(keepalive_interval_s))
+        self._max_queue_size = max(8, int(max_queue_size))
+        self._subscribers: set[asyncio.Queue[tuple[int, str, dict[str, Any]]]] = set()
+        self._seq: int = 0
+        self._last_request_emit: float = 0.0
+        self._pending_request: dict[str, Any] | None = None
+        self._flush_handle: asyncio.TimerHandle | None = None
+        self._lock = threading.Lock()
+
+    @property
+    def subscriber_count(self) -> int:
+        return len(self._subscribers)
+
+    def reset(self) -> None:
+        with self._lock:
+            if self._flush_handle is not None:
+                self._flush_handle.cancel()
+                self._flush_handle = None
+            self._pending_request = None
+            self._last_request_emit = 0.0
+            self._seq = 0
+
+    def _emit_now(self, event_type: str, payload: dict[str, Any]) -> int:
+        self._seq += 1
+        seq = self._seq
+        enriched = {
+            "seq": seq,
+            "event": event_type,
+            "ts": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
+            **payload,
+        }
+        item = (seq, event_type, enriched)
+        for q in list(self._subscribers):
+            if q.full():
+                try:
+                    q.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+            try:
+                q.put_nowait(item)
+            except asyncio.QueueFull:
+                pass
+        return seq
+
+    def _flush_pending_request(self) -> None:
+        with self._lock:
+            self._flush_handle = None
+            pending = self._pending_request
+            self._pending_request = None
+            if pending is None:
+                return
+            self._last_request_emit = time.monotonic()
+            self._emit_now("request_done", pending)
+
+    def publish_request_done(
+        self,
+        *,
+        service: str,
+        model: str,
+        agent: str,
+        status_code: int,
+        streaming: bool,
+        duration_ms: int,
+        input_tokens: int,
+        cached_input_tokens: int,
+        output_tokens: int,
+        active_calls: int,
+    ) -> None:
+        """Emit metadata-only request_done event, coalesced to <= 1 event per coalesce_interval_s."""
+        meta: dict[str, Any] = {
+            "service": str(service or "unknown"),
+            "model": str(model or "unknown"),
+            "agent": str(agent or "unknown"),
+            "status_code": int(status_code),
+            "streaming": bool(streaming),
+            "duration_ms": max(0, int(duration_ms)),
+            "input_tokens": max(0, int(input_tokens)),
+            "cached_input_tokens": max(0, int(cached_input_tokens)),
+            "output_tokens": max(0, int(output_tokens)),
+            "active_calls": max(0, int(active_calls)),
+            "coalesced_count": 1,
+        }
+        now = time.monotonic()
+        with self._lock:
+            elapsed = now - self._last_request_emit
+            if (
+                self._pending_request is None
+                and self._flush_handle is None
+                and (self._last_request_emit == 0.0 or elapsed >= self.coalesce_interval_s)
+            ):
+                self._last_request_emit = now
+                self._emit_now("request_done", meta)
+                return
+
+            if self._pending_request is None:
+                self._pending_request = meta
+            else:
+                prev = self._pending_request
+                prev["service"] = meta["service"]
+                prev["model"] = meta["model"]
+                prev["agent"] = meta["agent"]
+                prev["status_code"] = meta["status_code"]
+                prev["streaming"] = meta["streaming"]
+                prev["duration_ms"] = meta["duration_ms"]
+                prev["active_calls"] = meta["active_calls"]
+                prev["input_tokens"] += meta["input_tokens"]
+                prev["cached_input_tokens"] += meta["cached_input_tokens"]
+                prev["output_tokens"] += meta["output_tokens"]
+                prev["coalesced_count"] += 1
+
+            if self._flush_handle is None:
+                delay = max(0.01, self.coalesce_interval_s - elapsed)
+                try:
+                    loop = asyncio.get_running_loop()
+                    self._flush_handle = loop.call_later(delay, self._flush_pending_request)
+                except RuntimeError:
+                    # No running loop (e.g. direct sync call) — leave coalesced until next window
+                    pass
+
+    def publish_health_change(
+        self,
+        *,
+        service: str,
+        online: bool,
+        status: dict[str, Any],
+    ) -> None:
+        """Emit metadata-only health_change event immediately on backend up/down transitions."""
+        payload = {
+            "service": str(service),
+            "online": bool(online),
+            "status": "online" if online else "offline",
+            "expected": list(status.get("expected") or []),
+            "online_services": list(status.get("online") or []),
+            "missing": list(status.get("missing") or []),
+            "degraded": bool(status.get("degraded", False)),
+        }
+        with self._lock:
+            self._emit_now("health_change", payload)
+
+    @asynccontextmanager
+    async def subscribe(self) -> AsyncGenerator[asyncio.Queue[tuple[int, str, dict[str, Any]]]]:
+        q: asyncio.Queue[tuple[int, str, dict[str, Any]]] = asyncio.Queue(
+            maxsize=self._max_queue_size
+        )
+        self._subscribers.add(q)
+        try:
+            yield q
+        finally:
+            self._subscribers.discard(q)
+
+
+router_event_bus = RouterEventBus()
 
 # Check for mock backends mode
 LROUT_MOCK_BACKENDS = os.environ.get("LROUT_MOCK_BACKENDS", "") in (
@@ -244,12 +418,17 @@ DEFAULT_SERVICE_PORTS: dict[str, tuple[str, int]] = {
 }
 
 DEFAULT_SERVICE_ALIASES: dict[str, str] = {
-    "chat": "qwen3.6-35B-A3B",
+    "chat": "qwen3.8-flash-next",
     "embedding": "qwen3-embedding",
     "rerank": "qwen3-reranker",
     "stt": "whisper-1",
     "tts": "kokoro",
     "image": "z-image-turbo",
+}
+
+DEFAULT_SERVICE_SECONDARY_ALIASES: dict[str, list[str]] = {
+    "chat": ["qwen3.6-moe", "qwen3.6", "qwen3"],
+    "tts": ["kokoro-tts"],
 }
 
 SERVICE_ENV_PREFIXES: dict[str, list[str]] = {
@@ -270,16 +449,153 @@ SERVICE_TIMEOUT_DEFAULTS: dict[str, float] = {
     "rerank": 120.0,
 }
 
+_ROUTER_YAML_CACHE: tuple[str, int, int, dict[str, Any]] | None = None
+
+
+def resolve_router_config_path() -> Path | None:
+    """Resolve declarative router.yml from $LOCAL_ROUTER_CONFIG or ~/.config/mypai/inference/router.yml."""
+    env_override = os.environ.get("LOCAL_ROUTER_CONFIG", "").strip()
+    if env_override:
+        p = Path(env_override).expanduser()
+        if p.is_file():
+            return p
+        return None
+    xdg_cfg = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+    candidate = xdg_cfg / "mypai" / "inference" / "router.yml"
+    return candidate if candidate.is_file() else None
+
+
+def load_router_config(config_path: Path | str | None = None) -> dict[str, Any]:
+    """Load declarative config/inference/router.yml (cached by path + mtime + size)."""
+    global _ROUTER_YAML_CACHE
+    target = (
+        Path(config_path).expanduser() if config_path is not None else resolve_router_config_path()
+    )
+    if target is None or not target.is_file():
+        return {}
+    try:
+        st = target.stat()
+        key_path = str(target.resolve())
+        if (
+            _ROUTER_YAML_CACHE is not None
+            and _ROUTER_YAML_CACHE[0] == key_path
+            and _ROUTER_YAML_CACHE[1] == st.st_mtime_ns
+            and _ROUTER_YAML_CACHE[2] == st.st_size
+        ):
+            return _ROUTER_YAML_CACHE[3]
+        raw = yaml.safe_load(target.read_text(encoding="utf-8"))
+        parsed = raw if isinstance(raw, dict) else {}
+        _ROUTER_YAML_CACHE = (key_path, st.st_mtime_ns, st.st_size, parsed)
+        return parsed
+    except Exception as exc:
+        print(f"[ROUTER CONFIG] Failed to load {target}: {exc}", file=sys.stderr)
+        return {}
+
+
+def _configured_backends() -> dict[str, dict[str, Any]]:
+    """Return merged declarative backend specifications (built-in defaults overlaid by router.yml)."""
+    cfg = load_router_config()
+    raw_backends = cfg.get("backends")
+    yaml_backends = raw_backends if isinstance(raw_backends, dict) else {}
+
+    merged: dict[str, dict[str, Any]] = {}
+    all_names = list(DEFAULT_SERVICE_PORTS.keys())
+    for extra in yaml_backends:
+        if isinstance(extra, str) and extra not in merged and extra not in all_names:
+            all_names.append(extra)
+
+    for name in all_names:
+        def_host, def_port = DEFAULT_SERVICE_PORTS.get(name, ("127.0.0.1", 20080))
+        spec: dict[str, Any] = {
+            "host": def_host,
+            "port": def_port,
+            "enabled": True,
+            "timeout_seconds": SERVICE_TIMEOUT_DEFAULTS.get(name, 120.0),
+            "alias": DEFAULT_SERVICE_ALIASES.get(name, ""),
+            "aliases": list(DEFAULT_SERVICE_SECONDARY_ALIASES.get(name, [])),
+        }
+        entry = yaml_backends.get(name)
+        if isinstance(entry, dict):
+            if isinstance(entry.get("host"), str) and entry["host"].strip():
+                spec["host"] = entry["host"].strip()
+            if isinstance(entry.get("port"), int) and not isinstance(entry.get("port"), bool):
+                spec["port"] = entry["port"]
+            if isinstance(entry.get("enabled"), bool):
+                spec["enabled"] = entry["enabled"]
+            if isinstance(entry.get("timeout_seconds"), (int, float)) and not isinstance(
+                entry.get("timeout_seconds"), bool
+            ):
+                spec["timeout_seconds"] = float(entry["timeout_seconds"])
+            if isinstance(entry.get("alias"), str) and entry["alias"].strip():
+                spec["alias"] = entry["alias"].strip()
+            if isinstance(entry.get("aliases"), list):
+                spec["aliases"] = [str(a).strip() for a in entry["aliases"] if str(a).strip()]
+            if isinstance(entry.get("api_path"), str) and entry["api_path"].strip():
+                spec["api_path"] = entry["api_path"].strip()
+            if isinstance(entry.get("engine"), str) and entry["engine"].strip():
+                spec["engine"] = entry["engine"].strip()
+        merged[name] = spec
+    return merged
+
+
+def resolve_default_model() -> str:
+    """Resolve default model from env override, router.yml defaults.model, or chat alias."""
+    env_model = os.environ.get("LROUT_DEFAULT_MODEL", "").strip()
+    if env_model:
+        return env_model
+    defaults = load_router_config().get("defaults")
+    if isinstance(defaults, dict) and isinstance(defaults.get("model"), str):
+        val = defaults["model"].strip()
+        if val:
+            return val
+    return resolve_service_alias("chat") or "qwen3.8-flash-next"
+
+
+def resolve_service_timeout(service: str | None) -> float:
+    """Resolve read timeout seconds from env override, router.yml, or built-in defaults."""
+    backends = _configured_backends()
+    yaml_default = (
+        float(backends[service]["timeout_seconds"])
+        if service and service in backends
+        else SERVICE_TIMEOUT_DEFAULTS.get(service or "", 120.0)
+    )
+    env_var_name = f"LROUT_{service.upper()}_TIMEOUT" if service else "LROUT_DEFAULT_TIMEOUT"
+    raw = os.environ.get(env_var_name)
+    if raw is not None and raw.strip():
+        try:
+            return float(raw.strip())
+        except ValueError:
+            pass
+    return yaml_default
+
+
+def resolve_connect_timeout() -> float:
+    raw = os.environ.get("LROUT_CONNECT_TIMEOUT")
+    if raw is not None and raw.strip():
+        try:
+            return float(raw.strip())
+        except ValueError:
+            pass
+    defaults = load_router_config().get("defaults")
+    if isinstance(defaults, dict) and isinstance(
+        defaults.get("connect_timeout_seconds"), (int, float)
+    ):
+        return float(defaults["connect_timeout_seconds"])
+    return 5.0
+
 
 def resolve_service_alias(name: str) -> str:
-    """Resolve the alias for a service from environment variables or built-in defaults."""
+    """Resolve the primary model alias for a service from env overrides, router.yml, or defaults."""
+    backends = _configured_backends()
+    yaml_alias = str(backends.get(name, {}).get("alias") or DEFAULT_SERVICE_ALIASES.get(name, ""))
     if name == "chat":
         strata_val = os.environ.get("LCHAT_STRATA_ENABLED", "0")
         if strata_val.lower() not in ("0", "false", "no"):
-            return os.environ.get("LCHAT_STRATA_ALIAS", "qwen3.8-flash-next")
+            return os.environ.get("LCHAT_STRATA_ALIAS") or yaml_alias or "qwen3.8-flash-next"
         return (
             os.environ.get("LROUT_CHAT_ALIAS")
             or os.environ.get("LCHAT_ALIAS")
+            or yaml_alias
             or DEFAULT_SERVICE_ALIASES["chat"]
         )
 
@@ -288,7 +604,28 @@ def resolve_service_alias(name: str) -> str:
         val = os.environ.get(f"{pfx}_ALIAS")
         if val:
             return val
-    return DEFAULT_SERVICE_ALIASES.get(name, "")
+    return yaml_alias
+
+
+def resolve_service_secondary_aliases(name: str) -> list[str]:
+    """Resolve secondary model aliases from env overrides or router.yml."""
+    if name == "chat":
+        sec_str = (
+            os.environ.get("LROUT_CHAT_ALIASES")
+            or os.environ.get("LCHAT_STRATA_ALIASES")
+            or os.environ.get("LCHAT_ALIASES")
+        )
+        if sec_str is not None:
+            return [s.strip() for s in sec_str.split(",") if s.strip()]
+    else:
+        env_sec = os.environ.get(f"LROUT_{name.upper()}_ALIASES")
+        if env_sec is not None:
+            return [s.strip() for s in env_sec.split(",") if s.strip()]
+    backends = _configured_backends()
+    aliases = backends.get(name, {}).get("aliases")
+    if isinstance(aliases, list):
+        return [str(a).strip() for a in aliases if str(a).strip()]
+    return list(DEFAULT_SERVICE_SECONDARY_ALIASES.get(name, []))
 
 
 def resolve_service_from_model_id(model_id: str, default_svc: str) -> str:
@@ -308,33 +645,31 @@ def resolve_service_from_model_id(model_id: str, default_svc: str) -> str:
 
 
 def get_enabled_services() -> dict[str, bool]:
-    """Services expected online: LROUT_<SVC>_ENABLED overrides the coordinator toggle
-    from local-inference.env; both default to enabled."""
+    """Services expected online: env overrides > router.yml enabled flags > built-in defaults."""
 
-    def truthy(value):
+    def truthy(value: Any) -> bool | None:
         if value is None or not str(value).strip():
             return None
         return str(value).strip().lower() not in ("0", "false", "no", "off")
 
-    def resolve(keys):
+    def resolve(keys: list[str], default_val: bool) -> bool:
         for key in keys:
             decided = truthy(os.environ.get(key))
             if decided is not None:
                 return decided
-        return True
+        return default_val
 
-    enabled = {
-        "chat": resolve(["LROUT_CHAT_ENABLED", "LCHAT_ENABLED"]),
-        "embedding": resolve(["LROUT_EMBEDDING_ENABLED", "LMBD_ENABLED"]),
-        "rerank": resolve(["LROUT_RERANK_ENABLED", "LRR_ENABLED"]),
-        "stt": resolve(["LROUT_STT_ENABLED", "LSTT_ENABLED"]),
-        "tts": resolve(["LROUT_TTS_ENABLED", "LTTS_ENABLED"]),
-        "image": resolve(["LROUT_IMAGE_ENABLED", "LIMG_ENABLED"]),
-    }
+    backends = _configured_backends()
+    enabled: dict[str, bool] = {}
+    for name, spec in backends.items():
+        prefixes = SERVICE_ENV_PREFIXES.get(name, [f"LROUT_{name.upper()}"])
+        env_keys = [f"{pfx}_ENABLED" for pfx in prefixes]
+        enabled[name] = resolve(env_keys, bool(spec.get("enabled", True)))
 
     # Strata replaces local-chat on port 20080, so enabling it means chat is expected.
-    if truthy(os.environ.get("LCHAT_STRATA_ENABLED")) and not truthy(
-        os.environ.get("LROUT_CHAT_ENABLED")
+    if (
+        truthy(os.environ.get("LCHAT_STRATA_ENABLED"))
+        and truthy(os.environ.get("LROUT_CHAT_ENABLED")) is None
     ):
         enabled["chat"] = True
     return enabled
@@ -353,6 +688,21 @@ def get_service_status() -> dict[str, Any]:
         "missing": missing,
         "degraded": bool(missing),
     }
+
+
+def _set_service_availability(svc_name: str, online: bool) -> None:
+    """Update backend online set and emit health_change SSE event on up/down transitions."""
+    was_online = svc_name in available_services
+    if online:
+        available_services.add(svc_name)
+    else:
+        available_services.discard(svc_name)
+    if was_online != online:
+        router_event_bus.publish_health_change(
+            service=svc_name,
+            online=online,
+            status=get_service_status(),
+        )
 
 
 async def check_service(name: str, url: str) -> list[dict] | None:
@@ -450,7 +800,7 @@ def _init_fallback_inventory():
     model_inventory_list = []
     model_to_service = {}
 
-    for name in ["chat", "embedding", "rerank", "stt", "tts", "image"]:
+    for name in _configured_backends():
         alias = resolve_service_alias(name)
         if alias:
             true_svc = resolve_service_from_model_id(alias, name)
@@ -490,31 +840,26 @@ def _init_fallback_inventory():
                         legacy_entry["pricing"] = pricing
                     model_inventory_list.append(legacy_entry)
 
-                # Register secondary aliases from env
-                sec_str = (
-                    os.environ.get("LROUT_CHAT_ALIASES")
-                    or os.environ.get("LCHAT_STRATA_ALIASES")
-                    or os.environ.get("LCHAT_ALIASES", "qwen3.6-moe,qwen3.6,qwen3")
-                )
-                for sa in [s.strip() for s in sec_str.split(",") if s.strip()]:
-                    model_to_service[sa] = name
+            for sa in resolve_service_secondary_aliases(name):
+                model_to_service[sa] = name
+                if name == "chat":
                     model_to_service[f"{sa}-thinking"] = name
-                    if not any(m.get("id") == sa for m in model_inventory_list):
-                        sa_entry: dict[str, Any] = {
-                            "id": sa,
-                            "object": "model",
-                            "owned_by": "local-inference",
-                        }
-                        if pricing:
-                            sa_entry["pricing"] = pricing
-                        model_inventory_list.append(sa_entry)
+                if not any(m.get("id") == sa for m in model_inventory_list):
+                    sa_entry: dict[str, Any] = {
+                        "id": sa,
+                        "object": "model",
+                        "owned_by": "local-inference",
+                    }
+                    if pricing:
+                        sa_entry["pricing"] = pricing
+                    model_inventory_list.append(sa_entry)
 
 
 def _merge_discovered_models(svc_name: str, models: list[dict]):
     """Merge dynamically discovered models into the global inventory."""
     global model_inventory_list, model_to_service, available_services
 
-    available_services.add(svc_name)
+    _set_service_availability(svc_name, True)
 
     for model_data in models:
         m_id = model_data.get("id")
@@ -696,6 +1041,8 @@ async def discover_services_background():
                 res = await check_service(name, config[name])
                 if res is not None:
                     _merge_discovered_models(name, res)
+                else:
+                    _set_service_availability(name, False)
         except asyncio.CancelledError:
             break
         except Exception as exc:
@@ -706,7 +1053,7 @@ async def discover_services_background():
 def resolve_target_service(model_name: str) -> str:
     """Resolve the target service name ('chat', 'embedding', etc.) based on the requested model name."""
     if not model_name:
-        default_model = os.environ.get("LROUT_DEFAULT_MODEL", "").strip()
+        default_model = resolve_default_model()
         if default_model and default_model in model_to_service:
             return model_to_service[default_model]
         chat_alias = resolve_service_alias("chat")
@@ -736,8 +1083,7 @@ def resolve_target_service_and_model(model_name: str) -> tuple[str, str]:
     """Resolve both the target service name and normalized model name."""
     clean = model_name.strip() if isinstance(model_name, str) else ""
     if not clean:
-        default_model = os.environ.get("LROUT_DEFAULT_MODEL", "").strip()
-        resolved_model = default_model or resolve_service_alias("chat") or "qwen3"
+        resolved_model = resolve_default_model() or resolve_service_alias("chat") or "qwen3"
     else:
         resolved_model = clean
     return resolve_target_service(resolved_model), resolved_model
@@ -1668,14 +2014,16 @@ def mock_n_ctx() -> int:
 
 
 def resolve_config() -> dict[str, str]:
-    """Resolve routing destinations using standard default localhost ports with env variable overrides."""
-    lmbd_enabled = get_enabled_services()["embedding"]
+    """Resolve routing destinations from router.yml with env variable overrides."""
+    enabled_map = get_enabled_services()
+    lmbd_enabled = enabled_map.get("embedding", True)
+    backends = _configured_backends()
 
-    config = {}
-    for svc, (def_host, def_port) in DEFAULT_SERVICE_PORTS.items():
+    config: dict[str, str] = {}
+    for svc, spec in backends.items():
         prefixes = SERVICE_ENV_PREFIXES.get(svc, [f"LROUT_{svc.upper()}"])
-        host = def_host
-        port = def_port
+        host = str(spec.get("host") or "127.0.0.1")
+        port = int(spec.get("port") or 20080)
 
         for pfx in prefixes:
             h_val = os.environ.get(f"{pfx}_HOST")
@@ -1693,11 +2041,16 @@ def resolve_config() -> dict[str, str]:
 
         config[svc] = f"http://{host}:{port}"
 
-    if not lmbd_enabled:
+    if not lmbd_enabled and "chat" in config:
         config["embedding"] = config["chat"]
 
-    config["rerank_api_path"] = os.environ.get("LROUT_RERANK_PATH") or os.environ.get(
-        "LRR_API_PATH", "/v1/rerank"
+    yaml_rerank_path = str(backends.get("rerank", {}).get("api_path") or "/v1/rerank")
+    yaml_stt_path = str(backends.get("stt", {}).get("api_path") or "/v1/audio/transcriptions")
+    config["rerank_api_path"] = (
+        os.environ.get("LROUT_RERANK_PATH") or os.environ.get("LRR_API_PATH") or yaml_rerank_path
+    )
+    config["stt_api_path"] = (
+        os.environ.get("LROUT_STT_PATH") or os.environ.get("LSTT_INFERENCE_PATH") or yaml_stt_path
     )
     return config
 
@@ -1955,6 +2308,20 @@ async def process_response_usage(
         status_code=status_code,
         duration=duration,
     )
+    with active_calls_lock:
+        active_now = global_active_calls_post + global_active_calls_stream
+    router_event_bus.publish_request_done(
+        service=service or "unknown",
+        model=model or "unknown",
+        agent=agent or "unknown",
+        status_code=status_code,
+        streaming=is_streaming,
+        duration_ms=int(round(duration * 1000.0)),
+        input_tokens=uncached_input,
+        cached_input_tokens=cached_input,
+        output_tokens=completion_tokens,
+        active_calls=active_now,
+    )
 
     if is_verbose():
         status_info = (
@@ -2175,12 +2542,8 @@ async def proxy_request(
         }
 
         try:
-            default_svc_to = SERVICE_TIMEOUT_DEFAULTS.get(service or "", 120.0)
-            env_var_name = (
-                f"LROUT_{service.upper()}_TIMEOUT" if service else "LROUT_DEFAULT_TIMEOUT"
-            )
-            read_timeout_val = float(os.environ.get(env_var_name, str(default_svc_to)))
-            connect_timeout_val = float(os.environ.get("LROUT_CONNECT_TIMEOUT", "5.0"))
+            read_timeout_val = resolve_service_timeout(service)
+            connect_timeout_val = resolve_connect_timeout()
 
             req_timeout = httpx.Timeout(
                 timeout=read_timeout_val,
@@ -2403,15 +2766,66 @@ async def route_root():
     return RedirectResponse(url="/ui", status_code=302)
 
 
+def _load_router_ui_html() -> str | None:
+    """Locate router_ui.html via package path or importlib.resources."""
+    local_path = Path(__file__).with_name("router_ui.html")
+    if local_path.is_file():
+        return local_path.read_text(encoding="utf-8")
+    try:
+        res = importlib.resources.files("mypai.inference").joinpath("router_ui.html")
+        if res.is_file():
+            return res.read_text(encoding="utf-8")
+    except Exception:
+        pass
+    return None
+
+
 @app.get("/routing/ui", response_class=HTMLResponse)
 @app.get("/ui", response_class=HTMLResponse)
 async def route_ui():
-    ui_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "local-router-ui.html")
-    if not os.path.exists(ui_path):
-        return HTMLResponse("<h1>Error: local-router-ui.html not found</h1>", status_code=404)
-    with open(ui_path, "r", encoding="utf-8") as f:
-        content = f.read()
+    content = _load_router_ui_html()
+    if content is None:
+        return HTMLResponse("<h1>Error: router_ui.html not found</h1>", status_code=404)
     return HTMLResponse(content)
+
+
+@app.get("/v1/events")
+async def route_events(request: Request):
+    """Localhost-only metadata-only SSE event stream (request_done coalesced <=1/500ms, health_change, 25s keepalive)."""
+    client_host = (request.client.host if request.client else "").strip().lower()
+    if client_host not in _ALLOWED_SSE_HOSTS:
+        return JSONResponse(
+            status_code=403,
+            content={"error": "SSE stream /v1/events is restricted to localhost"},
+        )
+
+    async def event_stream() -> AsyncGenerator[str]:
+        yield ": connected\n\n"
+        async with router_event_bus.subscribe() as queue:
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    seq, ev_type, payload = await asyncio.wait_for(
+                        queue.get(),
+                        timeout=router_event_bus.keepalive_interval_s,
+                    )
+                    data_json = json.dumps(payload, separators=(",", ":"))
+                    yield f"id: {seq}\nevent: {ev_type}\ndata: {data_json}\n\n"
+                except TimeoutError:
+                    yield ": keepalive\n\n"
+                except asyncio.CancelledError:
+                    break
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 # --- Routes Mapping ---
@@ -2582,9 +2996,7 @@ async def route_rerank(request: Request):
 @app.post("/v1/audio/transcriptions")
 async def route_stt(request: Request):
     config = resolve_config()
-    inf_path = os.environ.get("LROUT_STT_PATH") or os.environ.get(
-        "LSTT_INFERENCE_PATH", "/v1/audio/transcriptions"
-    )
+    inf_path = config.get("stt_api_path", "/v1/audio/transcriptions")
     agent = extract_request_agent(request)
     model = "whisper-1"
     body_bytes = b""
@@ -2828,19 +3240,41 @@ async def route_detokenize(request: Request):
 async def route_health():
     """Aggregates router status and connection health checks to registered backends."""
     config = resolve_config()
-    res = {"status": "ok", "backends": {}}
+    enabled_map = get_enabled_services()
+    configured = _configured_backends()
+    res: dict[str, Any] = {"status": "ok", "backends": {}, "backend_details": {}}
 
-    for key, url in config.items():
-        match = re.search(r":(\d+)", url)
-        if match:
-            port = int(match.group(1))
+    for key in configured:
+        url = config.get(key, "")
+        enabled = bool(enabled_map.get(key, True))
+        alias = resolve_service_alias(key)
+        match = re.search(r"//([^/:]+):(\d+)", url)
+        host = match.group(1) if match else str(configured[key].get("host", "127.0.0.1"))
+        port = int(match.group(2)) if match else int(configured[key].get("port", 0))
+        if not enabled:
+            state = "disabled"
+            online = False
+        elif port > 0:
             try:
-                with socket.create_connection(("127.0.0.1", port), timeout=0.5):
-                    res["backends"][key] = "online"
+                with socket.create_connection((host, port), timeout=0.5):
+                    state = "online"
+                    online = True
             except Exception:
-                res["backends"][key] = "offline"
+                state = "offline"
+                online = False
         else:
-            res["backends"][key] = "unknown"
+            state = "unknown"
+            online = False
+        res["backends"][key] = state
+        res["backend_details"][key] = {
+            "role": key,
+            "host": host,
+            "port": port,
+            "enabled": enabled,
+            "online": online,
+            "status": state,
+            "alias": alias,
+        }
 
     status = get_service_status()
     if status["degraded"]:
@@ -2874,6 +3308,8 @@ async def route_catchall(path: str, request: Request):
 if __name__ == "__main__":
     import uvicorn
 
-    host = os.environ.get("LROUT_HOST", "127.0.0.1")
-    port = int(os.environ.get("LROUT_PORT", "21080"))
+    yaml_listen = load_router_config().get("listen")
+    listen_cfg = yaml_listen if isinstance(yaml_listen, dict) else {}
+    host = os.environ.get("LROUT_HOST") or str(listen_cfg.get("host") or "127.0.0.1")
+    port = int(os.environ.get("LROUT_PORT") or listen_cfg.get("port") or 21080)
     uvicorn.run(app, host=host, port=port)

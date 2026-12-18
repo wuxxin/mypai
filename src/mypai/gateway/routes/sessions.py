@@ -42,6 +42,10 @@ def build_session_routes(ctx: GatewayContext) -> list[Route]:
             return JSONResponse({"error": "Session manager not configured"}, status_code=503)
         try:
             res = await ctx.sessions.start_session(name)
+            ctx.event_bus.publish(
+                "sessions",
+                {"action": "start", "name": name, "status": res.get("state")},
+            )
             return JSONResponse(res)
         except KeyError:
             return JSONResponse({"error": f"Unknown session {name!r}"}, status_code=404)
@@ -56,6 +60,10 @@ def build_session_routes(ctx: GatewayContext) -> list[Route]:
             return JSONResponse({"error": "Session manager not configured"}, status_code=503)
         try:
             res = await ctx.sessions.stop_session(name, reason="api")
+            ctx.event_bus.publish(
+                "sessions",
+                {"action": "stop", "name": name, "status": res.get("state")},
+            )
             return JSONResponse(res)
         except KeyError:
             return JSONResponse({"error": f"Unknown session {name!r}"}, status_code=404)
@@ -76,6 +84,7 @@ def build_session_routes(ctx: GatewayContext) -> list[Route]:
                 wait_reply=body.wait_reply,
                 timeout_s=float(body.timeout_seconds),
             )
+            ctx.event_bus.publish("sessions", {"action": "send", "name": name})
             return JSONResponse(res)
         except KeyError:
             return JSONResponse({"error": f"Unknown session {name!r}"}, status_code=404)
@@ -90,6 +99,7 @@ def build_session_routes(ctx: GatewayContext) -> list[Route]:
             return JSONResponse({"error": "Session manager not configured"}, status_code=503)
         try:
             res = await ctx.sessions.abort_session(name)
+            ctx.event_bus.publish("sessions", {"action": "abort", "name": name})
             return JSONResponse(res)
         except KeyError:
             return JSONResponse({"error": f"Unknown session {name!r}"}, status_code=404)

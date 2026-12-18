@@ -270,6 +270,10 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
             if updated is None:
                 return JSONResponse({"error": "Inform not found"}, status_code=404)
             await ctx.log_ui_mutation(action, f"marked inform {req_id} read", {"inform_id": req_id})
+            if getattr(ctx.informs, "_event_bus", None) is not ctx.event_bus:
+                ctx.event_bus.publish(
+                    "informs", {"inform_id": req_id, "read": True, "channel": "ui"}
+                )
             return JSONResponse({"ok": True, "action": action, "inform": updated})
 
         if action == "react_inform":
@@ -286,6 +290,11 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
                 f"reacted {emoji} to inform {req_id}",
                 {"inform_id": req_id, "emoji": emoji},
             )
+            if getattr(ctx.informs, "_event_bus", None) is not ctx.event_bus:
+                ctx.event_bus.publish(
+                    "informs",
+                    {"inform_id": req_id, "reacted_emoji": emoji, "channel": "ui"},
+                )
             return JSONResponse({"ok": True, "action": action, **res})
 
         if action == "toggle_work_complete":
@@ -301,6 +310,8 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
                 f"work_complete_enabled set to {effective}",
                 {"work_complete_enabled": effective},
             )
+            if getattr(ctx.informs, "_event_bus", None) is not ctx.event_bus:
+                ctx.event_bus.publish("informs", {"work_complete_enabled": effective})
             return JSONResponse({"ok": True, "action": action, "work_complete_enabled": effective})
 
         if action == "park":
@@ -643,6 +654,11 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
                     "values": validated,
                 },
             )
+            if getattr(ctx.informs, "_event_bus", None) is not ctx.event_bus:
+                ctx.event_bus.publish(
+                    "informs",
+                    {"inform_id": target_id, "action_id": action_id, "channel": "ui"},
+                )
             return JSONResponse(
                 {
                     "ok": True,

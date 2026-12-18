@@ -560,8 +560,7 @@
         <div class="control-group">
           <span>Auto-Refresh:</span>
           <select id="refreshInterval" onchange="updateRefreshTimer()">
-            <option value="0">Off</option>
-            <option value="5000" selected>5s</option>
+            <option value="0" selected>Off (Manual)</option>
             <option value="10000">10s</option>
             <option value="30000">30s</option>
           </select>
@@ -743,8 +742,14 @@
     let currentRange = normalizeRange(localStorage.getItem('router_ui_range'));
     let chartMetric = normalizeChartMetric(localStorage.getItem('router_ui_chart_metric'));
     let chartInstance = null;
+    let chartInstanceMetric = null;
     let timerId = null;
     let cachedUsageData = null;
+    let sseSource = null;
+    let sseConnectedOnce = false;
+    let sseNeedsResync = false;
+    let sseFetchTimer = null;
+    let fetchInFlight = false;
 
     // Sticky sorting state
     let currentSortCol = localStorage.getItem('router_ui_sort_col') !== null
@@ -845,19 +850,81 @@
     }
 
     function updateRefreshTimer() {
-      if (timerId) clearInterval(timerId);
+      if (timerId) {
+        clearInterval(timerId);
+        timerId = null;
+      }
       const val = parseInt(document.getElementById('refreshInterval').value, 10);
       if (val > 0) {
         timerId = setInterval(fetchData, val);
       }
     }
 
+    function scheduleSseFetch(delayMs = 150) {
+      if (sseFetchTimer) return;
+      sseFetchTimer = setTimeout(() => {
+        sseFetchTimer = null;
+        fetchData();
+      }, delayMs);
+    }
+
+    function connectEventStream() {
+      if (typeof EventSource === 'undefined') return;
+      if (sseSource) {
+        try { sseSource.close(); } catch (_) {}
+        sseSource = null;
+      }
+      const origin = window.location.origin;
+      const es = new EventSource(`${origin}/v1/events`);
+      sseSource = es;
+
+      es.onopen = () => {
+        if (sseConnectedOnce && sseNeedsResync) {
+          sseNeedsResync = false;
+          scheduleSseFetch(50);
+        }
+        sseConnectedOnce = true;
+      };
+
+      es.onerror = () => {
+        if (sseConnectedOnce) {
+          sseNeedsResync = true;
+        }
+      };
+
+      es.addEventListener('request_done', () => {
+        scheduleSseFetch(150);
+      });
+
+      es.addEventListener('health_change', (evt) => {
+        try {
+          const payload = JSON.parse(evt.data);
+          if (payload && Array.isArray(payload.expected)) {
+            renderServiceHealth({
+              expected: payload.expected,
+              online: payload.online_services || [],
+              missing: payload.missing || [],
+              degraded: Boolean(payload.degraded),
+            });
+          }
+        } catch (_) {}
+        scheduleSseFetch(150);
+      });
+    }
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') {
+        scheduleSseFetch(50);
+      }
+    });
+
     async function fetchData() {
+      if (fetchInFlight) return;
+      fetchInFlight = true;
       try {
         const origin = window.location.origin;
         const data = await fetch(`${origin}/usage?range=${currentRange}`).then(r => r.json());
         cachedUsageData = data;
-
 
         renderKPIs(data.totals || {});
         renderChart(data.daily || {});
@@ -867,6 +934,8 @@
         renderServiceHealth(data.health);
       } catch (err) {
         console.error("Failed to fetch router usage statistics:", err);
+      } finally {
+        fetchInFlight = false;
       }
     }
 
@@ -1010,9 +1079,31 @@
 
       const savedVis = JSON.parse(localStorage.getItem('router_ui_chart_vis') || '{}');
 
+      if (chartInstance && chartInstanceMetric === chartMetric) {
+        chartInstance.data.labels = dates;
+        if (chartMetric === 'tokens') {
+          chartInstance.data.datasets[0].data = uncachedInput;
+          chartInstance.data.datasets[1].data = cachedInput;
+          chartInstance.data.datasets[2].data = outputTokens;
+          chartInstance.data.datasets[3].data = calls;
+        } else {
+          chartInstance.data.datasets[0].data = costs;
+        }
+        chartInstance.options.plugins.legend.labels.color = textColor;
+        chartInstance.options.scales.x.grid.color = gridColor;
+        chartInstance.options.scales.x.ticks.color = textColor;
+        chartInstance.options.scales.y.grid.color = gridColor;
+        chartInstance.options.scales.y.ticks.color = textColor;
+        chartInstance.options.scales.y.title.color = textColor;
+        chartInstance.update('none');
+        return;
+      }
+
       if (chartInstance) {
         chartInstance.destroy();
+        chartInstance = null;
       }
+      chartInstanceMetric = chartMetric;
 
       if (chartMetric === 'tokens') {
         const datasets = [
@@ -1371,6 +1462,7 @@
     syncChartMetricUI();
     fetchData();
     updateRefreshTimer();
+    connectEventStream();
   </script>
 </body>
 </html>

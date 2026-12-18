@@ -1,0 +1,68 @@
+# Canonical local inference router configuration (~/.config/mypai/inference/router.yml).
+# Single declarative backend & role registry for local-router (:21080).
+
+listen:
+  host: 127.0.0.1
+  port: 21080
+
+defaults:
+  model: qwen3.8-flash-next
+  connect_timeout_seconds: 5.0
+  log_level: info
+
+backends:
+  chat:
+    host: 127.0.0.1
+    port: 20080
+    enabled: true
+    timeout_seconds: 600.0
+    alias: qwen3.8-flash-next
+    aliases:
+      - qwen3.6-moe
+      - qwen3.6
+      - qwen3
+    engine: strata
+
+  embedding:
+    host: 127.0.0.1
+    port: 20082
+    enabled: true
+    timeout_seconds: 120.0
+    alias: qwen3-embedding
+    aliases: []
+
+  rerank:
+    host: 127.0.0.1
+    port: 20086
+    enabled: false
+    timeout_seconds: 120.0
+    alias: qwen3-reranker
+    aliases: []
+    api_path: /v1/rerank
+
+  stt:
+    host: 127.0.0.1
+    port: 20090
+    enabled: true
+    timeout_seconds: 300.0
+    alias: whisper-1
+    aliases: []
+    api_path: /v1/audio/transcriptions
+
+  tts:
+    host: 127.0.0.1
+    port: 20095
+    enabled: true
+    timeout_seconds: 300.0
+    alias: kokoro
+    aliases:
+      - kokoro-tts
+    engine: kokoro
+
+  image:
+    host: 127.0.0.1
+    port: 20100
+    enabled: false
+    timeout_seconds: 900.0
+    alias: z-image-turbo
+    aliases: []

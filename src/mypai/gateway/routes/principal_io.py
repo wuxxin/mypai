@@ -128,6 +128,14 @@ def build_principal_io_routes(ctx: GatewayContext) -> list[Route]:
             "attachment_ids": result["attachment_ids"],
             "deduplicated": result["deduplicated"],
         }
+        if getattr(ctx.informs, "_event_bus", None) is not ctx.event_bus:
+            ctx.event_bus.publish(
+                "informs",
+                {
+                    "inform_id": result["inform_id"],
+                    "delivery_status": result["delivery_status"],
+                },
+            )
         status_code = 200 if result.get("deduplicated") else 201
         return JSONResponse(payload, status_code=status_code)
 
@@ -165,6 +173,8 @@ def build_principal_io_routes(ctx: GatewayContext) -> list[Route]:
         deleted = await ctx.informs.delete_inform(inform_id)
         if not deleted:
             return JSONResponse({"error": "Not found"}, status_code=404)
+        if getattr(ctx.informs, "_event_bus", None) is not ctx.event_bus:
+            ctx.event_bus.publish("informs", {"inform_id": inform_id, "deleted": True})
         return JSONResponse({"ok": True, "inform_id": inform_id})
 
     async def mark_inform_read(request: Request) -> JSONResponse:
@@ -186,6 +196,11 @@ def build_principal_io_routes(ctx: GatewayContext) -> list[Route]:
         )
         if updated is None:
             return JSONResponse({"error": "Not found"}, status_code=404)
+        if getattr(ctx.informs, "_event_bus", None) is not ctx.event_bus:
+            ctx.event_bus.publish(
+                "informs",
+                {"inform_id": inform_id, "read": True, "channel": body.read_channel},
+            )
         return JSONResponse({"ok": True, "inform": updated})
 
     async def react_inform(request: Request) -> JSONResponse:
@@ -199,6 +214,11 @@ def build_principal_io_routes(ctx: GatewayContext) -> list[Route]:
         res = await ctx.informs.react(inform_id, emoji=body.emoji, channel=body.channel)
         if res is None:
             return JSONResponse({"error": "Not found"}, status_code=404)
+        if getattr(ctx.informs, "_event_bus", None) is not ctx.event_bus:
+            ctx.event_bus.publish(
+                "informs",
+                {"inform_id": inform_id, "reacted_emoji": body.emoji, "channel": body.channel},
+            )
         return JSONResponse(res)
 
     async def get_attachment(request: Request) -> Response:
@@ -633,12 +653,22 @@ def build_principal_io_routes(ctx: GatewayContext) -> list[Route]:
                 reason=body.reason,
                 notification_id=body.notification_id,
             )
+            ctx.event_bus.publish(
+                "presence",
+                {"action": "status_pad_dismissed", "notification_id": body.notification_id},
+            )
             return JSONResponse(res)
         if ctx.routing is None:
             return JSONResponse({"error": "Routing engine not configured"}, status_code=503)
-        return JSONResponse(
-            await ctx.routing.handle_desktop_dismissed(request_id=body.request_id, kind=body.kind)
+        dismissed_res = await ctx.routing.handle_desktop_dismissed(
+            request_id=body.request_id, kind=body.kind
         )
+        topic = "approvals" if body.kind == "approval" else "asks"
+        ctx.event_bus.publish(
+            topic,
+            {"action": "desktop_dismissed", "request_id": body.request_id, "kind": body.kind},
+        )
+        return JSONResponse(dismissed_res)
 
     async def park_requests(request: Request) -> JSONResponse:
         if ctx.routing is None:
@@ -660,9 +690,10 @@ def build_principal_io_routes(ctx: GatewayContext) -> list[Route]:
                 reason = str(data["reason"]).strip() or "api"
             if data.get("note"):
                 note = str(data["note"]).strip() or None
-        return JSONResponse(
-            await ctx.routing.park_pending(reason=reason, request_id=request_id, note=note)
-        )
+        park_res = await ctx.routing.park_pending(reason=reason, request_id=request_id, note=note)
+        ctx.event_bus.publish("approvals", {"action": "park", "request_id": request_id})
+        ctx.event_bus.publish("asks", {"action": "park", "request_id": request_id})
+        return JSONResponse(park_res)
 
     async def unpark_requests(request: Request) -> JSONResponse:
         if ctx.routing is None:
@@ -676,7 +707,10 @@ def build_principal_io_routes(ctx: GatewayContext) -> list[Route]:
                     trigger = cleaned[:64]
         except Exception:
             pass
-        return JSONResponse(await ctx.routing.unpark_all(trigger=trigger))
+        unpark_res = await ctx.routing.unpark_all(trigger=trigger)
+        ctx.event_bus.publish("approvals", {"action": "unpark", "trigger": trigger})
+        ctx.event_bus.publish("asks", {"action": "unpark", "trigger": trigger})
+        return JSONResponse(unpark_res)
 
     return [
         Route("/v1/informs", create_inform, methods=["POST"]),
