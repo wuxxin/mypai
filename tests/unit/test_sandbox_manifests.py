@@ -235,7 +235,7 @@ def test_mypai_signal_syncthing_v2_manifests_and_isolation(
         "local-rerank",
         "local-image",
     }
-    assert inf_cfg.services["local-tiny"].enabled is False
+    assert inf_cfg.services["local-tiny"].enabled is True
     assert inf_cfg.services["local-rerank"].enabled is False
     assert inf_cfg.services["local-image"].enabled is False
 
@@ -245,6 +245,7 @@ def test_mypai_signal_syncthing_v2_manifests_and_isolation(
         "local-inference.target",
         "local-router.service",
         "local-chat-strata.service",
+        "local-tiny.service",
         "local-embedding.service",
         "local-stt.service",
         "local-tts.service",

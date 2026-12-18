@@ -1,11 +1,11 @@
 # Full Interactive E2E Testing (Antigravity GUI + Principal)
 
-Repeatable live test that proves the whole stack from the principal's point of view (**Cumulative Phases 0–9 Live E2E & Regression Gate**). Antigravity-GUI (`agy`, cloud) drives the MCP spine, while the human principal answers on **Signal**, **GNOME Desktop**, and **`:22085/ui`**. Run it before signing off any change that touches the gateway, MCP servers, sandbox manifests, Work Board, or Dagu.
+Repeatable live test that proves the whole stack from the principal's point of view (**Cumulative Phases 0–10 Live E2E & Regression Gate**). Antigravity-GUI (`agy`, cloud) drives the MCP spine, while the human principal answers on **Signal**, **GNOME Desktop**, and **`:22085/ui`**. Run it before signing off any change that touches the gateway, MCP servers, sandbox manifests, local inference, Work Board, or Dagu.
 
 Offline gates run first (`make all`, `make docs`); this page covers what only a live system can verify.
 
 > [!IMPORTANT]
-> **Cumulative regression gate:** always run the whole battery (Parts 0 → 9), not just the area you changed. Ask the principal to start a `lifeos` terminal if none is running (Part 3 needs one), and to be at the phone and desktop for Parts 4–9.
+> **Cumulative regression gate:** always run the whole battery (Parts 0 → 10), not just the area you changed. Ask the principal to start a `lifeos` terminal if none is running (Part 3 needs one), and to be at the phone and desktop for Parts 4–10.
 
 ## Test Flow
 
@@ -33,11 +33,12 @@ sequenceDiagram
     P->>GW: Part 9 - Work Items E2E (LOCAL + CLOUD cards: Ideas -> Done + harvest)
     GW->>DA: JIT Dispatcher -> plan/build/verify/ship-serial
     P-->>GW: /board promote|ok|ship + Diff2HtmlUI iframe review
+    AG->>GW: Part 10 - Confined local-inference.target + Nanbeige4.3-3B + llm-judge + SSE telemetry
 ```
 
 ## Prerequisites
 
-1. Stack up: `systemctl --user is-active mypai.target mypai-io.target mypai-core.target mypai-workflows.target` all `active`, including `mypai-dagu-local.service` and `mypai-dagu-cron.service`; `:22085/ui` shows all inline daemon pills green (`Dagu ↗`, `Inference :21080 ↗`, `Pulse :31337 ↗`, `Syncthing :8384 ↗`).
+1. Stack up: `systemctl --user is-active mypai.target mypai-io.target mypai-core.target mypai-workflows.target local-inference.target` all `active`, including `mypai-dagu-local.service`, `mypai-dagu-cron.service`, `local-router.service`, `local-chat-strata.service`, `local-tiny.service`, `local-embedding.service`, `local-stt.service`, and `local-tts.service`; `:22085/ui` shows all inline daemon pills green (`Dagu ↗`, `Inference :21080 ↗`, `Pulse :31337 ↗`, `Syncthing :8384 ↗`).
 2. KeePassXC unlocked; `signal-ctl test` green.
 3. Antigravity started via the `antigravity` wrapper (`mypai` sandbox), `mcp_config.json` servers connected (`local-tools`, `peers`, `principal`, `workflow`).
 4. A terminal `lifeos` (or `omp`) session open; phone with Signal; desktop unlocked.
@@ -48,7 +49,7 @@ sequenceDiagram
 | :--- | :--- | :--- |
 | Unit + bridge + typecheck | `make all` | green |
 | Docs | `make docs` | strict build, 0 warnings |
-| Sandbox tests | `pytest tests/unit/test_sandbox_ctl.py` | green |
+| Sandbox & confinement tests | `pytest tests/unit/test_sandbox_ctl.py tests/unit/test_sandbox_confinement.py tests/unit/test_local_router.py` | green |
 | Dagu DAGs | `dagu validate workflows/dagu/dags/*.yaml` | all 18 valid |
 | LifeOS overlay | `bun src/omp-lifeos-overlay/tools/lifeos-diff.ts --check` and `lifeos-overlay.ts --privacy-scan` | `issues=0`, `0 hits` |
 | Shell | `shellcheck bin/*` | clean |
@@ -57,7 +58,7 @@ sequenceDiagram
 
 Ask the Antigravity agent to run, and report raw results:
 
-1. `local-tools:list_media_models` returns the router models (6 tools total in `local-tools-mcp`).
+1. `local-tools:list_media_models` returns the router models including `qwen3.8-flash-next`, `nanbeige4.3-3b`, `qwen3-embedding`, `whisper-1`, and `kokoro` (6 tools total in `local-tools-mcp`).
 2. `local-tools:extract_document` extracts clean text/metadata from a local PDF, Office, or HTML sample under `~/agent-shared/` without cloud calls.
 3. `principal:principal_gateway_health` returns `ok: true`, `db: true`, `sse_connected: true`.
 4. `workflow:dagu_read {"target": "dags"}` lists all 18 canonical DAGs (10 scheduled/on-demand including `daily-digest`, `multimodal-ingest`, and the five `lifeos-*`, plus the 8 Work Board stage DAGs); scheduled runs show `succeeded`.
@@ -87,7 +88,7 @@ Three sub-tests, each must report `outcome: "woken"` or an equivalent delivered 
 ## Part 4: Principal Informs, Approvals, Questions, TTS & `callback.token` Boundary
 
 1. **Inform & GNOME two-state banner:** `principal_inform` (with `fields` / `<details>` spoiler) appears on Desktop and Signal; Signal keeps the abstract above the "Weiterlesen" fold and detail inside `||spoiler||`; GNOME Shell 51.1 renders a clean `<= 40`-char plain title (Adwaita icon, no giant color emoji), a `<= 60`-char 1-line collapsed punchline, and `• `-delimited expanded details (`<= 360` chars).
-2. **Gateway-native TTS (`voice_text`):** `principal_inform` (or `principal-inform --voice-text "..."`) synthesizes MP3 via `:21080/v1/audio/speech` (`X-Client-Id: mypai`) and sends a playable audio note on Signal.
+2. **Gateway-native TTS (`voice_text`):** `principal_inform` (or `principal-inform --voice-text "..."`) synthesizes DE/EN audio (`opus`/`mp3` via `:21080/v1/audio/speech`, `X-Client-Id: mypai`, `kokoro-onnx`) and sends a playable audio note on Signal.
 3. **Normal approval (`wait`):** `principal_request_approval` → approve on Desktop; Signal shows `🟢` outcome; the tool returns `approved`.
 4. **Signal approval paths:** approve once via `👍`, once via swipe-reply `y`, once via `/approve <n>`; deny once via `👎` and via `/deny`. Each resolves exactly once (single winner) and closes the other channel.
 5. **HIGH-RISK:** `risk=high` → shows `🔴 High risk`, CC'd to both channels; bare `y` is **not** accepted.
@@ -155,6 +156,15 @@ Use two disposable git repositories under `scratch/` (e.g., `scratch/e2e-board-l
 
 4. **`CLOUD` card full lifecycle:** Repeat with a `CLOUD` card targeting `scratch/e2e-board-cloud`, verifying artifacts live under `$XDG_STATE_HOME/mypai/work/<card_id>/`, stages dispatch across `plan-cloud` → `build-cloud` → `verify-cloud` → `ship-serial`, and `done` merges cleanly.
 5. **Nightly signal harvesting:** Trigger `lifeos-memory-consolidation` (or run `lifeos-signal-harvest --dry-run` on `mypai-dagu-local`) and verify `$LIFEOS_CWD/MEMORY/HARVEST/YYYY-MM-DD.md` is written from non-ephemeral 24h Gateway events/`done` cards (excluding `principal_turn_telemetry` noise) and proposes at most 3 deduplicated `LOCAL` `Ideas`.
+
+## Part 10: Phase 10 E2E Battery (4-Manifest Confinement, Confined Inference, `Nanbeige4.3-3B` & 7-Tab Telemetry)
+
+1. **4-manifest confinement & `syncthing` `persistent_home`:** Run `sandbox-ctl render <manifest>` for all 4 manifests (`mypai`, `signal`, `syncthing`, `local-inference`), verify zero real-`$HOME` config/state bind mounts (`syncthing` uses `~/.local/sandbox/syncthing/.config/syncthing` and `.local/state/syncthing`), verify `ROCR_VISIBLE_DEVICES=""` / `HIP_VISIBLE_DEVICES=""` keep `local-tiny` and `local-stt` at `0 MiB` dGPU VRAM, and confirm zero `submodules/agents-shared` references remain.
+2. **Strata `v0.2.33` + S3 sleep hook:** Verify `strata --version` (`0.2.33`, `4f07a6b18`), `strata-sleep-hook status` green, `GET /v1/inference-host` returns pure-`sysfs` dGPU + iGPU VRAM/temps and S3 hook metadata, and host suspend/resume reclaims Strata VRAM cleanly via `/run/user/<uid>/local-inference/strata-reclaimed`.
+3. **iGPU `Nanbeige4.3-3B` (`:20081`) & `bin/llm-judge`:** Run `llm-judge --criterion "Reply is valid JSON" --input '{"ok":true}'`, verify deterministic `{verdict, confidence, reason, details}` output via `nanbeige4.3-3b` without touching dGPU Strata `:20080`.
+4. **DE/EN Voice routing (`whisper-server` + `kokoro-onnx`):** Transcribe short DE and EN clips via `:21080/v1/audio/transcriptions` (`Vulkan0` `whisper-server`) and synthesize DE (`df_victoria`) and EN (`af_heart`) `wav`/`mp3`/`opus` via `:21080/v1/audio/speech`.
+5. **Zero-polling SSE & Phase 9/10 UI polish:** Open `:21080/ui` (verify default `Off (Manual)` and live in-place Chart.js update on `/v1/events`), open `:22085/ui` (`Processes` `All | MyPAI | Inference` and `Inference` tab with `include_host=1` active-tab guard, `#badge-board` active+awaiting count, `Review` button on board-gate Information cards, `/ui#triage` deep link from GNOME Status Pad `Unpark / Review`, and automatic SSE reconnect / `visibilitychange` resync).
+6. **`/system upgrade local-inference` & `all`:** Trigger `/system upgrade local-inference` (or `all`) via Gateway (`X-MyPAI-Peers-Role: admin`), approve `HIGH-RISK`, and verify detached `sandbox-ctl scriptcopy` → `install` → restart completes cleanly.
 
 ## Recording Results
 

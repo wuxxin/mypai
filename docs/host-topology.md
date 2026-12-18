@@ -10,20 +10,21 @@ Every config, script, prompt, and DAG has one canonical home in the repository. 
 
 | Canonical Source / Owner | Derived Live Path | Notes |
 | :--- | :--- | :--- |
-| `src/mypai/` | `~/.local/share/mypai/src/mypai/` | Installed Python package (`gateway`, `desktop`, `mcp`, `cli`, `rpc`); `__pycache__` stripped on copy |
+| `src/mypai/` | `~/.local/share/mypai/src/mypai/` | Installed Python package (`gateway`, `desktop`, `inference`, `mcp`, `cli`, `rpc`, `omp_mesh.py`); `__pycache__` stripped on copy (mirrored into `~/.local/sandbox/local-inference/.local/share/mypai/src/mypai/`) |
 | `tools/diff-renderer/` | `~/.local/share/mypai/diff-renderer/` | Pinned offline Bun package (`diff2html` + `highlight.js`) installed with `bun install --frozen-lockfile` for `render-diff-html` |
-| `bin/*` | `~/.local/bin/*` | `omp`, `agy`, `lifeos`, `omp-call`, `agy-call`, `llm-call`, `local-media`, `claude-shim` → `claude`, `codex-shim` → `codex`, `board-stage`, `render-diff-html`, `lifeos-signal-harvest`, `membank-ctl`, `lifeos-state-prune`, `*-mcp`, `mypai-*`, `principal-*`, `workflow-{approval,inform}`, `signal-ctl`, plus `sandbox-ctl` (`scriptcopy`) |
+| `bin/*` | `~/.local/bin/*` | `omp`, `agy`, `lifeos`, `omp-call`, `agy-call`, `llm-call`, `llm-judge`, `local-media`, `claude-shim` → `claude`, `codex-shim` → `codex`, `board-stage`, `render-diff-html`, `lifeos-signal-harvest`, `membank-ctl`, `lifeos-state-prune`, `*-mcp`, `mypai-*`, `principal-*`, `workflow-{approval,inform}`, `signal-ctl`, `local-router`, `strata-launcher`, `kokoro-ctl`, `local-download`, `strata-sleep-hook`, plus `sandbox-ctl` (`scriptcopy`) |
 | `mypai.yml` (`install` / `host_install`) | `~/.codex/auth.json` | Synthetic `0600` JSON (`{"auth_mode":"chatgpt","tokens":{"access_token":"local-router"}}`) enabling on-host `codex-shim` runs (`REVIEW/Review.ts`) |
 | `config/gateway.yml` | `~/.config/mypai/gateway.yml` | Runtime config for `mypai-principal-gateway` (`:22085`, `presence`, `routing`, `system_ops`, `board`, `sessions[]`) |
-| `workflows/dagu/` | `~/.config/dagu/` | `config.yaml`, `base.yaml`, and 18 `dags/*.yaml` (replaced cleanly on install) |
-| `mypai.yml`, `signal.yml`, `syncthing.yml` | `~/.config/systemd/user/` | Installed `<name>.yml` manifests and generated `*.slice`, `*.target`, `*.timer`, `*.service` units |
+| `config/inference/` | `~/.config/mypai/inference/` | Canonical local-inference configs (`router.yml`, `strata.json`, `strata-hipblaslt.txt`; mirrored into `~/.local/sandbox/local-inference/.config/mypai/inference/`) |
+| `workflows/dagu/` | `~/.config/dagu/` | `config.yaml`, `base.yaml`, and 18 canonical `dags/*.yaml` (replaced cleanly on install) |
+| `mypai.yml`, `signal.yml`, `syncthing.yml`, `local-inference.yml` | `~/.config/systemd/user/` | Installed `<name>.yml` manifests and generated `*.slice`, `*.target`, `*.timer`, `*.service` units |
 | `omp/agent/` + `src/omp-extensions/` + `skills/`, `plugins/` | `~/.omp/agent/` | Deployed `omp` config, overlays (`lifeos-config.yml`, `principal-chat.yml`), `agents/`, `extensions/` (from `src/omp-extensions/`), `prompts/`, `rules/`, and shared skills/plugins (`~/.claude` → `~/.omp`) |
 | `gemini/` + `skills/`, `plugins/` | `~/.gemini/` | Deployed Antigravity/Gemini config (`~/.gemini/config/`), `GEMINI.md`, shared skills/plugins, and symlinked `~/.gemini/antigravity/mcp_config.json` |
 | LifeOS upstream + `src/omp-lifeos-overlay/` | `~/.omp/LIFEOS/` | LifeOS vendor tree (`$HOME/.claude/LIFEOS`, untracked in `~/.omp` git; overlay drift checked via `tools/lifeos-diff.ts`) |
 | Host local git repo (no remote) | `~/agent-private/lifeos/` | Private `USER/`, `MEMORY/`, `TELOS.md`, `AGENTS.md`, `WORK/<card_id>/`; kernel-mounted only into `local-lifeos`, `mypai-gateway`, `mypai-pulse`, `mypai-dagu-local`, `mypai-dagu-cron` |
 | `CLOUD` Work Board storage root | `~/.local/state/mypai/work/<card_id>/` | `$XDG_STATE_HOME/mypai/work/<card_id>/` (`plans/`, `worktree/`, `evidence/`); accessible across all `mypai` sandboxes |
-| Sandbox persistent homes | `~/.local/sandbox/*` | Per-sandbox container homes (`mypai`, `signal-cli`, `syncthing`) |
-| Host companion runtime dir | `$XDG_RUNTIME_DIR/mypai/{desktop-bridge,dbus-secrets}/` | `desktop-bridge.sock` + `0600` `callback.token` (`mypai-gateway` only); `dbus-secrets.sock` (`mypai-dagu` & `headless-agy` only) |
+| Sandbox persistent homes | `~/.local/sandbox/*` | Per-sandbox container homes (`mypai`, `signal-cli`, `syncthing` incl. `STCONFDIR`/`STDATADIR`, `local-inference` incl. `strata/spill`) |
+| Host companion runtime dir | `$XDG_RUNTIME_DIR/{mypai,local-inference}/` | `desktop-bridge.sock` + `0600` `callback.token` (`mypai-gateway` only); `dbus-secrets.sock` (`mypai-dagu` & `headless-agy` only); `local-inference/strata-reclaimed` (`local-chat-strata` S3 marker only) |
 | Transient unit secrets | `%t/sandbox-ctl/*.env` | `0600` RAM-only env files populated from KeePassXC by `*-secrets.service` (`RemainAfterExit=yes`) |
 
 ---
@@ -69,8 +70,8 @@ flowchart LR
 ## 2. OS Translation (macOS Stock LifeOS → Linux Sandbox)
 
 - **No `launchd`, no `cron` daemon, no macOS APIs** (`osascript`, `pbcopy`, Keychain, Seatbelt, iMessage, HealthKit, menubar).
-- **Systemd user bus boundary:** `sandbox-ctl` mounts a private `TemporaryFileSystem=/run/user/1000` exposing only named sockets (PipeWire, PulseAudio, Podman) — `/run/user/1000/bus` is absent *inside* interactive sessions, so `systemctl --user` fails there by design.
-- **Two process-visibility domains:** Every interactive `omp`/`agy` session runs in its own sandboxed transient unit, while persistent background services run in a **3-layer systemd `--user` split** managed by three declarative `sandbox-ctl` v2 YAML configs at the repo root (`mypai.yml`, `signal.yml` paired with thin host wrapper `bin/signal-ctl`, and `syncthing.yml`). Interactive sandboxes and service units share files, logs, and localhost ports, but `/proc/<pid>/environ` returns `EACCES` across sandboxes. Anything keyed on `PI_SESSION_ID` env tags therefore runs **in-process** inside `OmpHooksBridge.ts` (the 120 s `SessionTree.ts` reaper loop).
+- **Systemd user bus boundary:** `sandbox-ctl` mounts a private `TemporaryFileSystem=/run/user/1000` exposing only named sockets (PipeWire, PulseAudio, Podman) — `/run/user/1000/bus` is absent *inside* interactive sessions, so `systemctl --user` fails there by design. Daemon services across all 4 manifests set `xdg_runtime: false` (masking `/run/user/<uid>` completely, while `audio: true` exposes only PipeWire/PulseAudio sockets with `PIPEWIRE_RUNTIME_DIR`/`PULSE_RUNTIME_PATH`).
+- **Two process-visibility domains:** Every interactive `omp`/`agy` session runs in its own sandboxed transient unit, while persistent background services run in a **3-layer systemd `--user` split** plus a confined **local-inference** slice managed by four declarative `sandbox-ctl` v2 YAML configs at the repo root (`mypai.yml`, `signal.yml` paired with thin host wrapper `bin/signal-ctl`, `syncthing.yml`, and `local-inference.yml`). Interactive sandboxes and service units share files, logs, and localhost ports, but `/proc/<pid>/environ` returns `EACCES` across sandboxes. Anything keyed on `PI_SESSION_ID` env tags therefore runs **in-process** inside `OmpHooksBridge.ts` (the 120 s `SessionTree.ts` reaper loop).
 - **Secrets:** macOS Keychain is replaced by host-side KeePassXC injection (`sandbox-ctl secret` + per-unit `<unit>-secrets.service` with `--wait-unlock 120` → RAM-only `0600` `%t/sandbox-ctl/<unit>.env`, non-cmdline `--setenv=KEY` / child env for transient runs, never touching disk and never exposing KeePassXC inside sandboxes) + `omp` native `secrets.enabled` SIMD value redaction. Zero raw keys sit in `<configRoot>/.env`.
 - **Linux `seccomp` file-change tracking (`omp >=19.4.1.r122`):** Works out of the box under both `sandbox-ctl` engines (`systemd` and `bwrap`); keep `seccomp`/`process_vm_readv`/`ioctl` unblocked, avoid `ProtectProc=noaccess`/`ProcSubset=pid`, and keep host `kernel.yama.ptrace_scope <= 1`. See [`docs/omp-runtime.md`](omp-runtime.md#6-linux-seccomp-file-change-tracking-sandbox-requirements) for the full contract.
 
@@ -85,7 +86,7 @@ flowchart LR
 
 Least-privilege socket mounting keeps helper sockets strictly scoped to the consumers that need them (`helpers:` opt-in):
 
-- **`desktop-bridge.sock` (`$XDG_RUNTIME_DIR/mypai/desktop-bridge/desktop-bridge.sock`):** Exposed by `mypai-desktop-bridge` (which has zero keyring or `org.freedesktop.secrets` access) inside a dedicated `RuntimeDirectory=mypai/desktop-bridge` directory (`expose_sockets` mounts `$XDG_RUNTIME_DIR/mypai/desktop-bridge` rather than the socket file directly, avoiding file-level `BindPaths` startup/restart races) and mounted **only** into `mypai-gateway`. In addition to GNOME presence and `Urgency.CRITICAL` / GTK4 interactive UI, it serves `GET /v1/mypai` (`mypai.target` units, timers, and slices) and `GET /v1/proc` (`mypai.slice` cgroup process tree), proxied at `:22085/v1/mypai` and `:22085/v1/proc` and rendered in the `🏠 MyPAI Control Plane (:22085)` Web UI.
+- **`desktop-bridge.sock` (`$XDG_RUNTIME_DIR/mypai/desktop-bridge/desktop-bridge.sock`):** Exposed by `mypai-desktop-bridge` (which has zero keyring or `org.freedesktop.secrets` access) inside a dedicated `RuntimeDirectory=mypai/desktop-bridge` directory (`expose_sockets` mounts `$XDG_RUNTIME_DIR/mypai/desktop-bridge` rather than the socket file directly, avoiding file-level `BindPaths` startup/restart races) and mounted **only** into `mypai-gateway`. In addition to GNOME presence and `Urgency.CRITICAL` / GTK4 interactive UI, it serves `GET /v1/mypai` (`mypai.target` / `local-inference.target` units, timers, and slices), `GET /v1/proc` (`mypai.slice` / `local-inference.slice` cgroup process trees), and `GET /v1/inference-host` (pure-`sysfs` GPU VRAM/temp/busy + S3 sleep hook status), proxied at `:22085/v1/{mypai,proc,inference-host}` and rendered in the `🏠 MyPAI Control Plane (:22085)` Web UI.
 - **`dbus-secrets.sock` (`$XDG_RUNTIME_DIR/mypai/dbus-secrets/dbus-secrets.sock`):** Exposed by `mypai-dbus-secrets-proxy` inside `RuntimeDirectory=mypai/dbus-secrets` (`expose_sockets` mounts `$XDG_RUNTIME_DIR/mypai/dbus-secrets`) using upstream `xdg-dbus-proxy` strictly filtered to `org.freedesktop.Secret.*` (and `org.freedesktop.DBus.{Properties,Introspectable}.*` on `org.freedesktop.secrets`, blocking `org.gnome.keyring.*` and all other session bus services), and mounted **only** into `mypai-dagu` and `profiles.headless-agy` (**never** `mypai-dagu-local` or `mypai-dagu-cron`). [`workflows/dagu/config.yaml`](../workflows/dagu/config.yaml) passes `DBUS_SESSION_BUS_ADDRESS`, `XDG_RUNTIME_DIR`, `MYPAI_ROUTER_CLIENT_ID`, and `MYPAI_PARENT_CALL_ID` in `env_passthrough` so Dagu steps executing `agy-call --workflow` inherit the `mypai-dbus-secrets-proxy` socket address.
 
 ---
@@ -99,7 +100,7 @@ All local services use unprivileged ports in **`20000`–`29000`** (below Linux'
 | Port | Service | Status | Role |
 | ---: | :--- | :--- | :--- |
 | [`31337`](http://localhost:31337) | Pulse (`bun`, `mypai-pulse.service`, `mypai-core.slice`) | Active | Strictly hooks/observability HTTP server (`observability.ts`, VoiceServer, telemetry; job clocks retired to Dagu) |
-| [`22085`](http://localhost:22085/health) | `mypai-principal-gateway` (`mypai-gateway.service`, `mypai-io.slice`) | Active | Deterministic Principal I/O (GNOME Desktop + Signal), desktop bridge client (`/v1/mypai`, `/v1/proc`), Track 2 presence/delegated routing, `PARKED` queue, Work Board JIT dispatcher, turn telemetry (`/v1/telemetry/turns`), `🏠 MyPAI Control Plane (:22085)` (`/ui`), generic named sessions (`0 MiB` when `idle`) |
+| [`22085`](http://localhost:22085/health) | `mypai-principal-gateway` (`mypai-gateway.service`, `mypai-io.slice`) | Active | Deterministic Principal I/O (GNOME Desktop + Signal), desktop bridge client (`/v1/mypai`, `/v1/proc`, `/v1/inference-host`), `InferenceEventBridge` (`:21080/v1/events` → `"inference"` SSE), Track 2 presence/delegated routing, `PARKED` queue, Work Board JIT dispatcher, turn telemetry (`/v1/telemetry/turns`), `🏠 MyPAI Control Plane (:22085)` (7-tab `/ui`), generic named sessions (`0 MiB` when `idle`) |
 | [`22080`](http://localhost:22080/dagu) | `Dagu` `v2.29.2` (`mypai-dagu.service`, `mypai-dagu-local.service`, `mypai-dagu-cron.service`, `mypai-workflows.slice`) | Active | Workflow engine (`experimental_connections: false`) with native `base_path: "/dagu"` (Web UI, REST `/dagu/api/v1`, built-in `/dagu/mcp`), 7 queues (`cron-local`, `intake-local`, `exec-local`, `plan-cloud`, `build-cloud`, `verify-cloud`, `ship-serial`) across 18 DAGs; proxied with gateway UI auth at `:22085/dagu/` |
 | `5432` | PostgreSQL 18 (`pgvector` + `pgroonga`) | Active | `mypai_gateway` state (`001`–`010`: approvals, asks, informs, dedup, hybrid RRF chat recall, UI sessions, turn telemetry, Work Board cards/evidence/events) |
 
@@ -107,12 +108,13 @@ All local services use unprivileged ports in **`20000`–`29000`** (below Linux'
 
 | Port | Service | Status | Role |
 | ---: | :--- | :--- | :--- |
-| [`21080`](http://localhost:21080) | `local-router` | Active | Unified OpenAI-compatible gateway |
-| [`20080`](http://localhost:20080) | `local-chat-strata` (`strata-engine`) | Active | Chat & vision MoE (`qwen3.8-flash-next` via Strata HIP, strict `concurrency=1`; `qwen3.6-35B-A3B` fallback) |
-| [`20082`](http://localhost:20082) | `local-embedding` (`llama-server`) | Active | `Qwen3-Embedding-0.6B` (`Q8_0`, 8K ctx, `parallel=1`, iGPU `vulkan0`) |
-| [`20086`](http://localhost:20086) | `local-rerank` (`llama-server`/TEI) | Disabled | `Qwen3-Reranker-0.6B` / `ettin-reranker-400m-v1` |
-| [`20090`](http://localhost:20090) | `local-speech-to-text` (`whisper-server`) | Active | `ggml-large-v3-turbo-q5_0` (iGPU `vulkan0`) |
-| [`20095`](http://localhost:20095) | `local-text-to-speech` (`kokoro-onnx`) | Active | Kokoro-82M default (`CPU`; `af_heart`, `df_victoria`); `qwen3-tts` switchable via `TTS_ENGINE` |
+| [`21080`](http://localhost:21080) | `local-router` | Active | Confined OpenAI-compatible gateway + `/v1/events` SSE + non-polling Off/Manual `/ui` + DE/EN `/v1/audio/speech` (`wav`/`mp3`/`opus`) |
+| [`20080`](http://localhost:20080) | `local-chat-strata` (`strata` `v0.2.33`) | Active | Chat & vision MoE (`qwen3.8-flash-next` via Strata HIP `4f07a6b18`, ~70.7–74.4 tok/s decode, strict `concurrency=1`, S3 sleep `SIGUSR1`) |
+| [`20081`](http://localhost:20081) | `local-tiny` (`llama-server` `12554`) | Active | `Nanbeige4.3-3B-Q4_K_M` (`16K` ctx, `parallel=2`, `--no-jinja --reasoning-budget 0`, iGPU `Vulkan0` with ROCm/KFD hidden; `tiny`/`commit`/`widget`/`judge`) |
+| [`20082`](http://localhost:20082) | `local-embedding` (`llama-server`) | Active | `Qwen3-Embedding-0.6B` (`Q8_0`, 8K ctx, `parallel=1`, iGPU `Vulkan0` with ROCm/KFD hidden) |
+| [`20086`](http://localhost:20086) | `local-rerank` (`llama-server`/TEI) | Disabled | `Qwen3-Reranker-0.6B` (`Vulkan0`, inactive by default) |
+| [`20090`](http://localhost:20090) | `local-stt` (`whisper-server`) | Active | `ggml-large-v3-turbo-q5_0` (pinned strictly to iGPU `Vulkan0` with ROCm/KFD hidden, `0 MiB` dGPU) |
+| [`20095`](http://localhost:20095) | `local-tts` (`kokoro-ctl` / `kokoro-onnx`) | Active | Kokoro-82M (`CPU` 0 MiB VRAM; DE `df_victoria`, EN `af_heart`, auto DE/EN routing + `wav`/`mp3`/`opus`) |
 | [`20100`](http://localhost:20100) | `local-image` (`sd-server`) | Disabled | `z_image_turbo-Q8_0` + `ae.safetensors` + `Qwen3-4B` (on-demand `vulkan0,te=cpu`) |
 | `20887` / [`20888`](http://localhost:20888) | `signal-cli` (`mypai-signal-cli`, `signal.yml`) | Active | Pure Signal JSON-RPC + SSE daemon (`:20888` HTTP JSON-RPC/SSE, `mypai-io.slice`; `:20889` REST wrapper retired in Phase 8 M3) |
 | [`8384`](http://localhost:8384) / `22000` | Syncthing UI / Sync (`syncthing.service`, `syncthing.yml`) | Active | Peer-to-peer phone/host file sync (`:8384` Web UI, `22000` sync, `~/device/inbox` watched by `SyncthingInboxWatcher`, `mypai-io.slice`) |
@@ -128,10 +130,11 @@ Hardware: AMD Radeon RX 7900 XTX (**24,560 MiB / 24 GiB** dGPU VRAM, `gfx1100` /
 
 | Service | Backend / Device | dGPU VRAM (`hip0`/`vulkan1`) | iGPU (`vulkan0`) | System RAM (RSS) |
 | :--- | :--- | ---: | ---: | ---: |
-| **Chat + Vision** (`local-chat-strata`, `:20080`) | `strata` (`qwen3.8-flash-next` Swift 1.5 `IQ3_S`) + `strata-vision-hip` (`BF16`) on `hip0` (`concurrency=1`, `k8v4` `--kv-grow`, 240K ctx) | ~23,978 MiB *(22,734 engine + 1,244 vision)* | 0 MiB | ~89.0 GiB *(42,000 MiB expert arena + `mlock`ed PLE + up to 16 GiB conv cache)* |
-| **Embedding** (`local-embedding`, `:20082`) | `llama-server` (`Qwen3-Embedding-0.6B-Q8_0`, 8K ctx, `parallel=1`) on `vulkan0` (iGPU) | 0 MiB | ~2,010 MiB | ~37 MiB |
-| **Speech-to-Text** (`local-speech-to-text`, `:20090`) | `whisper-server` (`ggml-large-v3-turbo-q5_0`) on `vulkan0` (iGPU, `--device 0`) | 0 MiB | ~809 MiB | ~14 MiB |
-| **Text-to-Speech** (`local-text-to-speech`, `:20095`) | `kokoro-ctl.py` (`kokoro-onnx` 82M) on CPU (`LTTS_MODE="cpu"`) | 0 MiB | 0 MiB | ~84 MiB |
+| **Chat + Vision** (`local-chat-strata`, `:20080`) | `strata` `v0.2.33` (`qwen3.8-flash-next` Swift 1.5 `IQ3_S`) + `strata-vision-hip` (`BF16`) on `hip0` (`concurrency=1`, `k8v4` `--kv-grow`, 240K ctx) | ~23,978 MiB *(22,734 engine + 1,244 vision)* | 0 MiB | ~89.0 GiB *(42,000 MiB expert arena + `mlock`ed PLE + up to 16 GiB conv cache)* |
+| **Tiny / Judge** (`local-tiny`, `:20081`) | `llama-server` `12554` (`Nanbeige4.3-3B-Q4_K_M`, 16K ctx, `parallel=2`, `--no-jinja --reasoning-budget 0`) on `Vulkan0` (ROCm/KFD hidden) | 0 MiB | iGPU UMA | — |
+| **Embedding** (`local-embedding`, `:20082`) | `llama-server` (`Qwen3-Embedding-0.6B-Q8_0`, 8K ctx, `parallel=1`) on `Vulkan0` (ROCm/KFD hidden) | 0 MiB | ~2,010 MiB | ~37 MiB |
+| **Speech-to-Text** (`local-stt`, `:20090`) | `whisper-server` (`ggml-large-v3-turbo-q5_0`) on `Vulkan0` (iGPU, `--device 0`, ROCm/KFD hidden) | 0 MiB | ~573 MiB | ~14 MiB |
+| **Text-to-Speech** (`local-tts`, `:20095`) | `kokoro-ctl` (`kokoro-onnx` 82M) on CPU (`0 MiB` VRAM, DE RTF 0.313 / EN RTF 0.320) | 0 MiB | 0 MiB | ~84 MiB |
 | **Router** (`local-router`, `:21080`) | `uvicorn local-router:app` on CPU | 0 MiB | 0 MiB | ~39 MiB |
 | **Desktop Compositor & GUI** | GNOME / Mutter Wayland + Xwayland + Electron on `vulkan0` | 0 MiB | ~1,120 MiB | — |
 | **Rerank** (`local-rerank`, `:20086`, *Disabled*) | `Qwen3-Reranker-0.6B` (inactive by default) | 0 MiB *(~1.0–1.3 GiB if enabled)* | 0 MiB | 0 MiB |
@@ -142,11 +145,12 @@ Hardware: AMD Radeon RX 7900 XTX (**24,560 MiB / 24 GiB** dGPU VRAM, `gfx1100` /
 
 ## 5. Model & Voice Plumbing
 
+- **Base `omp` role split (`tiny` vs. `smol`):** [`omp/agent/config.yml`](../omp/agent/config.yml) routes `tiny`, `commit`, `widget`, and `judge` (plus [`bin/llm-judge`](../bin/llm-judge)) to `llama.cpp/nanbeige4.3-3b` (`:20081` on iGPU `Vulkan0`), offloading routine titles, commits, widgets, and structured checkups without touching `concurrency=1` dGPU Strata (`:20080`), while keeping `smol` (`scout`, `patcher`, `librarian`) on `llama.cpp/qwen3.8-flash-next:low`.
 - **LifeOS config pin (arbitrary-CWD):** [`omp/agent/lifeos-config.yml`](../omp/agent/lifeos-config.yml) (deployed to `$HOME/.omp/agent/lifeos-config.yml` alongside `WATCHDOG.{yml,md}` and passed by `bin/lifeos` via `--config ~/.omp/agent/lifeos-config.yml`) deep-merges over `~/.omp/agent/config.yml` from any caller `--cwd` or `$PWD`. It enables `advisor.enabled: true` + `skills.customDirectories: ["~/.omp/skills"]` and pins **all** `modelRoles` and `task.agentModelOverrides` (including `librarian`) plus retry fallback chains to local `llama.cpp` (`qwen3.8-flash-next`), guaranteeing zero `/USER` data or secret leakage to cloud models.
-- **STT (live):** `stt.provider: local` → `:21080/v1/audio/transcriptions` → `:20090` (`whisper-server`). Built-in `omp` STT forwards `model.headers` (`x-client-id`).
+- **STT (live):** `stt.provider: local` → `:21080/v1/audio/transcriptions` → `:20090` (`whisper-server` pinned strictly to iGPU `Vulkan0` with `ROCR_VISIBLE_DEVICES=""` / `HIP_VISIBLE_DEVICES=""`; `0 MiB` dGPU, 0.21–0.26 s, DE WER 0.050 / EN WER 0.026). Built-in `omp` STT forwards `model.headers` (`x-client-id`).
 - **TTS (live):**
 
-  - `tts` tool command → `modelRoles.speech: llama.cpp/kokoro` → `:21080/v1/audio/speech` → `:20095` (`kokoro-onnx`, en `af_heart`, de `df_victoria`; pass `voice_id` explicitly).
+  - `tts` tool command → `modelRoles.speech: llama.cpp/kokoro` → `:21080/v1/audio/speech` → `:20095` (`kokoro-onnx` CPU, DE `df_victoria`, EN `af_heart`, DE WER 0.050; `router.py` supports `wav`/`mp3`/`opus` pipe-only transcoding and automatic DE/EN voice routing).
   - `say` builtin v2 (`omp >= 19.0.0`) resolves the `speech` role chain (with bundled Phonon 31M as fallback), though `say -v` is not plumbed for `openai-speech` — use the `tts` tool command when selecting German voices.
   - `LIFEOS/PULSE/VoiceServer/voice.ts` (overlay) routes local speech via `:21080` (with `X-Client-Id: pulse`) and plays via `pw-play → paplay → ffplay` (`VoiceCompletion.hook.ts` reads the bridge transcript mirror; `OMP_VOICE=0` disables it per launch, and `OMP_EPHEMERAL=1` automatically silences unattended ephemeral/Dagu/Pulse runs).
 

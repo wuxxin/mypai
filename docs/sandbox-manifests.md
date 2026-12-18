@@ -13,7 +13,7 @@ The full schema reference (every key, systemd knobs, resource limits, secrets, K
 | [`mypai.yml`](../mypai.yml) | `~/.local/sandbox/mypai` | `mypai.{slice,target}` + `mypai.timer` (`60s`) → `mypai-{io,core,workflows}` | Helpers: `mypai-desktop-bridge`, `mypai-dbus-secrets-proxy`. Services: `mypai-gateway`, `mypai-pulse`, `mypai-dagu`, `mypai-dagu-local`, `mypai-dagu-cron`. Profiles: `antigravity-gui`, `headless-agy`, `local-lifeos`. |
 | [`signal.yml`](../signal.yml) | `~/.local/sandbox/signal-cli` | `mypai-io.{slice,target}` | `mypai-signal-cli` (`:20888` JSON-RPC + SSE). Zero extra host mounts; no `private_basepath` or `secrets_wait_unlock`. |
 | [`syncthing.yml`](../syncthing.yml) | `~/.local/sandbox/syncthing` | `mypai-io.{slice,target}` | `syncthing` (`:8384` UI / `22000` sync; keeps exact unit name `syncthing.service` for GNOME `syncthing@gnome.2nv2u.com` compatibility). Config and state live inside `persistent_home` (`STCONFDIR=$HOME/.config/syncthing`, `STDATADIR=$HOME/.local/state/syncthing`); mounts **only** sync roots (`~/agent-shared`, `~/device`, `~/public`). |
-| [`local-inference.yml`](../local-inference.yml) | `~/.local/sandbox/local-inference` | `local-inference.{slice,target}` | Enabled: `local-router` (`:21080`), `local-chat-strata` (`:20080`), `local-embedding` (`:20082`), `local-stt` (`:20090`), `local-tts` (`:20095`). Disabled by default: `local-tiny` (`:20081`, `Nanbeige4.3-3B` on iGPU `Vulkan0`, enabled after M3 model download), `local-rerank` (`:20086`), `local-image` (`:20100`). |
+| [`local-inference.yml`](../local-inference.yml) | `~/.local/sandbox/local-inference` | `local-inference.{slice,target}` | Enabled: `local-router` (`:21080`), `local-chat-strata` (`:20080`), `local-tiny` (`:20081`, `Nanbeige4.3-3B` on iGPU `Vulkan0`), `local-embedding` (`:20082`), `local-stt` (`:20090`), `local-tts` (`:20095`). Disabled by default: `local-rerank` (`:20086`), `local-image` (`:20100`). |
 
 Top-level keys used by [`mypai.yml`](../mypai.yml):
 
@@ -57,10 +57,10 @@ All four manifests explicitly declare every `sandbox-ctl` capability under `gene
 
 ### `local-tiny` (`:20081`, iGPU Utility & Judge Server)
 
-[`local-inference.yml`](../local-inference.yml) defines `local-tiny` (`enabled: false` initially until the model GGUF is downloaded in Phase 10 M3):
+[`local-inference.yml`](../local-inference.yml) enables `local-tiny` (`enabled: true`) on iGPU `Vulkan0`:
 
-- **Backend:** `/usr/bin/llama-server` on iGPU (`--device Vulkan0`, `--n-gpu-layers 999`) serving `/data/public/machine-learning/models/text/Nanbeige4.3-3B-Q4_K_M.gguf` as `--alias nanbeige4.3-3b` on `127.0.0.1:20081` (`--ctx-size 16384`, `--parallel 2`, `--chat-template-kwargs '{"enable_thinking":false}'`).
-- **Confinement:** `hardware: true`, `ipc_share: false`, `xdg_runtime: false`, read-only `/data/public/machine-learning`, and uniform systemd hardening (`ProtectProc=invisible`, `RestrictNamespaces=yes`, `RestrictSUIDSGID=yes`, `SystemCallArchitectures=native`).
+- **Backend:** `/usr/bin/llama-server` on iGPU (`--device Vulkan0`, `--n-gpu-layers 999`) serving `/data/public/machine-learning/models/text/Nanbeige4.3-3B-Q4_K_M.gguf` as `--alias nanbeige4.3-3b` on `127.0.0.1:20081` (`--ctx-size 16384`, `--parallel 2`, `--cache-type-k q8_0 --cache-type-v q8_0`, `--no-jinja --reasoning-budget 0`).
+- **Confinement:** `hardware: true`, `ipc_share: false`, `xdg_runtime: false`, ROCm/KFD hidden (`ROCR_VISIBLE_DEVICES=""`, `HIP_VISIBLE_DEVICES=""`, `GGML_VK_VISIBLE_DEVICES="0"`, `0 MiB` dGPU), read-only `/data/public/machine-learning`, and uniform systemd hardening (`ProtectProc=invisible`, `RestrictNamespaces=yes`, `RestrictSUIDSGID=yes`, `SystemCallArchitectures=native`).
 
 ## 3. Kernel Mount Isolation, `syncthing` `persistent_home` & Hardening
 

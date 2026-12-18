@@ -15,7 +15,7 @@ Project `<repo>/.omp/config.yml` deep-merges over `~/.omp/agent/config.yml` (arr
 - **`tools.commands` / `tools.commandDocs: inline`** (`19.1.0+`, replaced `tools.xdev*`): mounts discoverable tools as bash commands (`<tool> --help`, `<tool> <args>`, docs via `help://<tool>/<topic>`).
 - **`computer.takeover: fallback`** (`19.1.1+`, replaced `computer.backgroundFallback`).
 - **`mcp.shared: true` / `mcp.idleStopMinutes: 15`** (`19.1.0+` defaults): per-user `omp` daemon hosts MCP servers with lazy startup and cached discovery; `/mcp list`, `o2ctl mcp` (`19.4.0+` runtime mount/reconnect/unmount), and `omp ps` inspect and manage live state.
-- **`toolInterceptor.enabled: true`** (`19.4.1+`): pre-approval regex + `judge`-model tool steering (runs after extension `tool_call` hooks and before `tool_approval_requested`); uses `modelRoles.judge` (`llama.cpp/qwen3.8-flash-next:medium`).
+- **`toolInterceptor.enabled: true`** (`19.4.1+`): pre-approval regex + `judge`-model tool steering (runs after extension `tool_call` hooks and before `tool_approval_requested`); uses `modelRoles.judge` (`llama.cpp/nanbeige4.3-3b` on iGPU `Vulkan0` `:20081`), alongside `tiny`, `commit`, and `widget` (offloading routine titles, commits, widgets, and structured checkups via [`bin/llm-judge`](../bin/llm-judge) while keeping `smol` on `llama.cpp/qwen3.8-flash-next:low`).
 - **`task.crossInstance: true`** (`19.4.1+` includes `--mode rpc`): same-folder `omp` instances list via `agent://peers` and message each other via `agent://<pid>`.
 - **`task.maxRecursionDepth: 2`**: explicitly pinned in `omp/agent/config.yml` (upstream default changed to `1` in `19.4.0`).
 - **`eval.tools.enabled: true`**: explicitly enabled for the `omp_rpc` loopback bridge (upstream default flipped to `false` in `19.2.0`).
@@ -179,7 +179,7 @@ Avoid introducing the following if tightening `sandbox-ctl` or host sysctls (any
 
 ## 7. Agent Mesh (`daemon.sock`) Throughput, Injection & Sender Attribution
 
-Verified live on `omp 19.4.3` (`~/.omp/run/daemon/daemon.sock` v3 `agents/room`) between `antigravity-gui` (`peers-mcp`) and a live `lifeos` terminal backed by local Strata (`qwen3.8-flash-next`, `concurrency=1`):
+Verified live on `omp 19.4.3` (`~/.omp/run/daemon/daemon.sock` v3 `agents/room`) between `antigravity-gui` (`peers-mcp`, modularized under `src/mypai/mcp/peers/` sharing the unified `src/mypai/omp_mesh.py` client with `gateway/{mesh_client,overview,inbound}.py`) and a live `lifeos` terminal backed by local Strata (`qwen3.8-flash-next`, `concurrency=1`):
 
 ### Measured Throughput & Latency (Fixed `OK <ID>` Replies)
 

@@ -5,7 +5,7 @@ MyPAI exposes four Arch-Python stdio MCP servers (the **MCP spine**). Every entr
 | Key | Binary | Source | Backend | Tools |
 | :--- | :--- | :--- | :--- | :--- |
 | `local-tools` | `local-tools-mcp` | `src/mypai/mcp/local_tools.py` | `local-router` `:21080` + local `xberg` CLI | 6 |
-| `peers` | `peers-mcp` | `src/mypai/mcp/peers.py` | `daemon.sock`, Dagu, `omp --mode rpc`, `agy acp`, gateway `/v1/sessions` | 9 |
+| `peers` | `peers-mcp` | `src/mypai/mcp/peers/` + `src/mypai/omp_mesh.py` | `daemon.sock`, Dagu, `omp --mode rpc`, `agy acp`, gateway `/v1/sessions` | 9 |
 | `principal` | `principal-mcp` | `src/mypai/mcp/principal.py` | `mypai-principal-gateway` `:22085` (Bearer) | 6 |
 | `workflow` | `workflow-mcp` | `src/mypai/mcp/workflow.py` | Dagu `:22080/dagu/mcp` (Basic Auth) | 3 (Dagu native, enriched with examples) |
 

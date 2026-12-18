@@ -85,8 +85,8 @@ principal-chat --once "Summarize unread informs from this morning"
 | `POST /ui/login` | UI Password | Verifies username/password, inserts `principal_ui_sessions` row (`auth_method="password"`), sets `mypai_ui_session` cookie, logs `ui_action` (`200` JSON / `303` HTML, `401` invalid) |
 | `GET /ui/auth` | Launch Ticket | Consumes 30 s single-use `?ticket=...`, inserts `principal_ui_sessions` row (`auth_method="ticket"`), sets `mypai_ui_session` cookie, `303` redirect to `next` (`401` / `303` `?error=ticket_expired`) |
 | `POST /ui/logout` | UI Cookie + CSRF + Origin | Permanently deletes session row in PostgreSQL, clears `mypai_ui_session` cookie, logs `ui_action` (`200` / `401` / `403`) |
-| `GET /ui/overview` | UI Cookie | Authenticated overview JSON for `/ui` (`?include_host=0` skips heavy host probes; `200` / `401` / `404` / `503`) |
-| `GET /ui/events` | UI Cookie | Zero-polling SSE stream (`UiEventBus`: `approvals`, `asks`, `informs`, `chat`, `telemetry`, `board`, `presence`, `events`; `25 s` keepalives; `200` / `401`) |
+| `GET /ui/overview` | UI Cookie | Authenticated overview JSON for `/ui` (`?include_host=0\|1` skips heavy host probes unless `Processes`/`Inference` tab is active; `200` / `401` / `404` / `503`) |
+| `GET /ui/events` | UI Cookie | Zero-polling SSE stream (`UiEventBus`: `approvals`, `asks`, `informs`, `chat`, `telemetry`, `board`, `presence`, `inference`, `events`; `25 s` keepalives; `200` / `401`) |
 | `GET /ui/attachments/{id}` | UI Cookie | Serves cross-sandbox attachments with `X-Content-Type-Options: nosniff`, `Content-Security-Policy: sandbox`, inline allowlist for raster images/audio/video, `attachment` otherwise (`200` / `401` / `404`) |
 | `GET/POST /ui/chat/turns` | UI Cookie (+ CSRF/Origin on POST) | Interleaved `principal-chat` history (`?limit=50&before_id=...&session_id=...&q=...`) and UI turn submission (`source_channel="ui"`; `200` / `401` / `403` / `422`) |
 | `POST /ui/chat/attachments` | UI Cookie + CSRF + Origin | Multipart attachment upload stored in `AttachmentStore` (`owner_kind="upload"`; `201` / `401` / `403` / `422`) |
@@ -121,10 +121,11 @@ principal-chat --once "Summarize unread informs from this morning"
 | `GET /v1/board/cards/{card_id}/events` | Bearer | Lists append-only `board_events` audit entries for card (`200` / `404`) |
 | `POST /internal/board/cards/{card_id}/authorize-stage` | Bearer + Proof-of-Dispatch | Verifies `lane`, `active_dagu_run_id`, stage status, and stage token inside Postgres; returns `{ok: true, card, work_root}` (`200` / `403` / `409` / `422`) |
 | `POST /internal/board/cards/{card_id}/stage-complete` | Bearer + Proof-of-Dispatch | Atomically advances stage state, clears `active_dagu_run_id`, records `board_evidence_packs`/`board_events`, sends gate inform, wakes dispatcher (`200` / `403` / `409` / `422`) |
-| `GET /v1/mypai` | Bearer | Proxies `mypai-desktop-bridge` `GET /v1/mypai` (`mypai.target` units, slices, timers; `200` / `503`) |
-| `GET /v1/proc` | Bearer | Proxies `mypai-desktop-bridge` `GET /v1/proc` (`mypai.slice` cgroup process tree; `200` / `503`) |
-| `POST /v1/system/restart` | Bearer + `admin` | Opt-in (`system_ops.allow_agent_requests: true` + `X-MyPAI-Peers-Role: admin`) host preflight + `HIGH-RISK` approval (`202` / `403` / `422` / `503`) |
-| `POST /v1/system/upgrade` | Bearer + `admin` | Opt-in (`system_ops.allow_agent_requests: true` + `X-MyPAI-Peers-Role: admin`) host preflight + `preflight_digest` + `HIGH-RISK` approval (`202` / `403` / `422` / `503`) |
+| `GET /v1/mypai` | Bearer | Proxies `mypai-desktop-bridge` `GET /v1/mypai` (`?target=mypai\|local-inference\|all`; units, slices, timers; `200` / `503`) |
+| `GET /v1/proc` | Bearer | Proxies `mypai-desktop-bridge` `GET /v1/proc` (`?slice=mypai\|local-inference\|all`; cgroup process trees; `200` / `503`) |
+| `GET /v1/inference-host` | Bearer | Proxies `mypai-desktop-bridge` `GET /v1/inference-host` (pure-`sysfs` GPU VRAM/temp/busy + S3 sleep hook status; `200` / `503`) |
+| `POST /v1/system/restart` | Bearer + `admin` | Opt-in (`system_ops.allow_agent_requests: true` + `X-MyPAI-Peers-Role: admin`) host preflight + `HIGH-RISK` approval (`mypai*`, `signal`, `syncthing`, `local-inference.target`, `local-*.service`; `202` / `403` / `422` / `503`) |
+| `POST /v1/system/upgrade` | Bearer + `admin` | Opt-in (`system_ops.allow_agent_requests: true` + `X-MyPAI-Peers-Role: admin`) host preflight + `preflight_digest` + `HIGH-RISK` approval (`target`: `mypai\|signal\|syncthing\|local-inference\|all`; `202` / `403` / `422` / `503`) |
 | `POST /v1/informs` | Bearer | Creates unified `IN-<uuidv7>` inform (tiers, `confirm`/`reactions`, `follow_up`, `conversation_seed`, attachments, `ui_surface`, `link_preview`, `render_preview_card`, TTS `voice_text`, `target_channel`, `unread_timeout_seconds`; `200` / `422` / `502` / `503`) |
 | `GET /v1/informs` | Bearer | Lists `principal_informs` (`?unread_only=true`, `?tier=...`, limit 50; `200`) |
 | `GET /v1/informs/{id}` | Bearer | Fetches a single inform (`200` / `404`) |

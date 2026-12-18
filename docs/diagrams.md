@@ -12,10 +12,11 @@ flowchart TD
         KPXC["KeePassXC<br/>RAM-only %t/sandbox-ctl/*.env"]
         DBH["mypai-desktop-bridge<br/>(mypai-io.slice host helper)"]
         SPH["mypai-dbus-secrets-proxy<br/>(mypai-core.slice host helper)"]
-        subgraph LocalInf["local-inference.yml (Phase 7 sandbox-ctl v2 host helpers · local-inference.slice)"]
-            Inference["local-router :21080 → Strata :20080 (+ S3 hook)<br/>embed :20082 · rerank · STT :20090 · TTS :20095 · image :20100"]
-        end
         PGH[("PostgreSQL 18 :5432")]
+    end
+
+    subgraph LocalInfSB["local-inference sandbox (local-inference.yml · ~/.local/sandbox/local-inference · local-inference.slice)"]
+        Inference["local-router :21080 (/v1/events SSE)<br/>Strata :20080 (+ S3 hook) · tiny :20081 (iGPU)<br/>embed :20082 · STT :20090 (iGPU) · TTS :20095 (CPU)"]
     end
 
     subgraph MypaiSB["mypai sandbox (mypai.yml · ~/.local/sandbox/mypai)"]
@@ -34,10 +35,10 @@ flowchart TD
     end
 
     subgraph SignalSB["signal sandbox (signal.yml · mypai-io.slice · xdg_runtime/dbus: false · extra: [])"]
-        SIG["mypai-signal-cli :20888 · mypai-signal-rest-api :20889"]
+        SIG["mypai-signal-cli :20888 (JSON-RPC + SSE)"]
     end
 
-    subgraph SyncSB["syncthing sandbox (syncthing.yml · mypai-io.slice · xdg_runtime/dbus: false)"]
+    subgraph SyncSB["syncthing sandbox (syncthing.yml · mypai-io.slice · persistent_home · xdg_runtime/dbus: false)"]
         SYN["syncthing :8384 (~/device · ~/agent-shared · ~/public)"]
     end
 
@@ -83,7 +84,7 @@ Zero-LLM 7-level inbound routing in `mypai-principal-gateway` (`:22085`) paired 
 ```mermaid
 flowchart LR
     SSE["signal-cli (:20888 SSE)\nSIGNAL_OWNER_UUID allowlist + dedup"] --> Ladder
-    Agents["PrincipalIoExtension.ts & MCP/CLI\n/v1/approvals · /v1/asks · /v1/notifications"] --> Engine["Track 2 Routing Engine\n(routing.controller 30 s SLA · Presence)"]
+    Agents["PrincipalIoExtension.ts & MCP/CLI\n/v1/approvals · /v1/asks · /v1/informs"] --> Engine["Track 2 Routing Engine\n(routing.controller 30 s SLA · Presence)"]
     Bridge["mypai-desktop-bridge\n(0600 callback.token auth)"] -- "/v1/approvals/{id}/resolve\n/v1/asks/{id}/answer\n/v1/presence/desktop" --> Engine
 
     subgraph Ladder["InboundRouter 7-Level Priority Ladder (src/mypai/gateway/inbound.py)"]
@@ -103,12 +104,12 @@ flowchart LR
     subgraph Sessions["NamedSessionManager & OmpRpcProcess"]
         Cfg["~/.config/mypai/gateway.yml\n(sessions[] + routing.controller)"]
         NSM["NamedSessionManager\n(30 s supervisor · /v1/sessions* API)"]
-        Chat["LifeOSChatController (principal-chat)\nOmpRpcProcess (--rpc-ui · MYPAI_RPC_FORM_BRIDGE=1)"]
+        Chat["PrincipalChatController (principal-chat)\nOmpRpcProcess (--rpc-ui · MYPAI_RPC_FORM_BRIDGE=1)"]
         Ctrl["peer-controller (one-shot)\nomp-call --local --lifeos --ephemeral (30 s SLA)"]
-        Typing["10 s Typing Loop\nPUT/DELETE :20889/v1/typing-indicator"]
+        Typing["10 s Typing Loop\nsendTyping JSON-RPC (:20888)"]
     end
 
-    Outbound["Outbound Channels\nGNOME Desktop (bridge) + Signal REST (:20889)\n(250 ms pace · 3,500-char · ||spoiler|| · 127.0.0.1)"]
+    Outbound["Outbound Channels\nGNOME Desktop (bridge) + Signal JSON-RPC (:20888)\n(250 ms pace · 3,500-char · ||spoiler|| · 127.0.0.1)"]
 
     L1 & L2 & L4 <--> PG
     L3 -- "/approve /deny /status /park /unpark" --> PG
@@ -125,7 +126,7 @@ flowchart LR
 
     Cfg --> NSM --> Chat
     Chat <--> Typing
-    Chat -- "Direct final reply or principal_notify" --> Outbound
+    Chat -- "Direct final reply or principal_inform" --> Outbound
     L1 & L2 & L3 & L4 --> Outbound
 ```
 
@@ -133,7 +134,7 @@ flowchart LR
 
 ## 4. `OmpRpcProcess` & `principal-chat` Lifecycle State Machine
 
-`LifeOSChatController` keeps `omp` at `0 MiB` RAM while `IDLE`, shares the `OmpRpcProcess` subprocess engine (`16 MiB` `RPC_STREAM_LIMIT_BYTES` NDJSON buffer) with `ManagedAgentSession`, and persists warm summaries cleanly on teardown.
+`PrincipalChatController` keeps `omp` at `0 MiB` RAM while `IDLE`, shares the `OmpRpcProcess` subprocess engine (`16 MiB` `RPC_STREAM_LIMIT_BYTES` NDJSON buffer) with `ManagedAgentSession`, and persists warm summaries cleanly on teardown.
 
 ```mermaid
 stateDiagram-v2
@@ -175,7 +176,7 @@ sequenceDiagram
     participant Hooks as OmpHooksBridge (SessionEnd)
 
     Note over GW,PG: Continuous role='system' ledger while principal-chat is IDLE or busy
-    P->>GW: /approve, /status, /workflow, pollVote, POST /v1/{notifications,approvals,asks,conversations/start}
+    P->>GW: /approve, /status, /workflow, pollVote, POST /v1/{informs,approvals,asks}
     GW->>PG: INSERT principal_chat_turns (role='system', content=...)
 
     Note over P,RPC: Wake transition (IDLE -> WAKING)
@@ -188,7 +189,7 @@ sequenceDiagram
     GW->>RPC: Spawn bin/lifeos --rpc-ui --name principal-chat (MYPAI_RPC_FORM_BRIDGE=1)
     GW->>RPC: Send prompt with recalled context + system activity + seed/approval context
     GW->>PG: INSERT principal turn + async _embed_turn_bg()
-    RPC-->>P: Direct final reply (or principal_notify / principal_ask_question)
+    RPC-->>P: Direct final reply (or principal_inform / principal_ask_question)
     GW->>PG: INSERT assistant turn + async _embed_turn_bg()
 
     Note over GW,Hooks: Idle teardown (60m sliding timer, /close, or /new)
@@ -222,7 +223,7 @@ flowchart LR
 
     subgraph Spine["MCP spine"]
         LT["local-tools (6)"]
-        PE["peers (9)"]
+        PE["peers (9 · src/mypai/mcp/peers/ + omp_mesh)"]
         PR["principal (7)"]
         WF["workflow (3)"]
     end
@@ -233,7 +234,7 @@ flowchart LR
         Private["~/agent-private/lifeos<br/>(kernel-mounted only in local-lifeos, gateway, pulse, dagu-local;<br/>peers limited role blocks private peers)"]
         GWT["mypai-gateway :22085"]
         DaguT["mypai-dagu :22080/dagu/mcp"]
-        Router["local-router :21080 (host helper / local-inference.yml)"]
+        Router["local-router :21080 (confined local-inference.yml)"]
     end
 
     Local & Cloud & Chat --> LT & PE & PR & WF
@@ -298,7 +299,7 @@ sequenceDiagram
     Dagu->>LocalW: "dag.run review_and_verify_local (worker_selector: lane=local)"
     LocalW->>Strata: "omp-call --local --workflow (review + make all)"
     Strata-->>Dagu: "REVIEW_SUMMARY"
-    Dagu->>GW: "workflow-notify (completion card)"
+    Dagu->>GW: "workflow-inform (completion card)"
 ```
 
 ## 9. Kernel Mount & Secret Isolation Boundary Map
@@ -310,7 +311,6 @@ flowchart LR
         EnvFiles["%t/sandbox-ctl/*.env (0600 RAM-only)"]
         DB["mypai-desktop-bridge (mypai-io.slice)<br/>no keyring access · --enable-system-ops"]
         SP["mypai-dbus-secrets-proxy (mypai-core.slice)<br/>org.freedesktop.Secret.* only"]
-        LI["local-inference.yml (Phase 7 host helpers · local-inference.slice)<br/>:21080 router → Strata :20080 (+ S3 hook) · embed · STT · TTS · image"]
         PrivFS[("~/agent-private/lifeos")]
         SharedFS[("~/agent-shared · /data/download · ~/public")]
     end
@@ -328,9 +328,10 @@ flowchart LR
         DaguCloud["mypai-dagu (LIFEOS_* nulled)"]
     end
 
-    subgraph MinimalZone["Separate Hardened Sandboxes (xdg_runtime: false, dbus: false)"]
+    subgraph MinimalZone["Separate Hardened Sandboxes (deny-by-default · xdg_runtime: false · dbus: false)"]
         Sig["signal.yml (~/.local/sandbox/signal-cli · extra: [] · /run/user masked)"]
-        Syn["syncthing.yml (~/.local/sandbox/syncthing · ~/device, ~/agent-shared, ~/public)"]
+        Syn["syncthing.yml (~/.local/sandbox/syncthing · persistent_home · ~/device, ~/agent-shared, ~/public)"]
+        LI["local-inference.yml (~/.local/sandbox/local-inference · local-inference.slice)<br/>:21080 router · Strata :20080 (+ S3 marker) · tiny :20081 · embed :20082 · STT :20090 · TTS :20095"]
     end
 
     KPXC -. "in-memory secret-export" .-> EnvFiles
@@ -346,7 +347,7 @@ flowchart LR
 
 ```mermaid
 flowchart TD
-    In["Inbound notify / approval / ask"] --> HighCheck{"risk == high or\npriority == high?"}
+    In["Inbound inform / approval / ask"] --> HighCheck{"risk == high or\npriority == high?"}
     HighCheck -- "No (and approver set\nfor approval/ask)" --> Ctrl["Stateless routing.controller\n(peer-controller, 30 s SLA)"]
     Ctrl -- "approve / deny_adjust /\ndeny_violation" --> AutoRes["Auto-resolved + logged\n(asks require cited_rule + answer)"]
     Ctrl -- "escalate_high_risk" --> HighYes["effective_risk = high"]
@@ -359,7 +360,7 @@ flowchart TD
     HighMob -- "Yes" --> SigOnly["signal"]
     HighMob -- "No" --> HighDesk{"desktop_available?"}
     HighDesk -- "Yes" --> DeskOnly["desktop"]
-    HighDesk -- "No" --> ParkOrDef["notify: deferred\napproval/ask: PARKED (TTL paused)"]
+    HighDesk -- "No" --> ParkOrDef["inform: deferred\napproval/ask: PARKED (TTL paused)"]
 
     PresCheck --> NormDesk{"desktop_available and\n(preferred==desktop or mobile_silent)?"}
     NormDesk -- "Yes" --> DeskOnly
@@ -392,6 +393,6 @@ sequenceDiagram
     DB->>DB: "Recompute digest -> reject on TOCTOU mismatch"
     DB->>Unit: "systemd-run --user --no-block (--setenv=PRINCIPAL_GATEWAY_TOKEN)"
     Unit->>Unit: "scriptcopy -> sandbox-ctl install -> systemctl --user restart"
-    Unit->>GW: "principal-notify (✅ ok or ❌ failed)"
+    Unit->>GW: "principal-inform (✅ ok or ❌ failed)"
 ```
 
