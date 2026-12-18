@@ -6,7 +6,7 @@ Typed **Python 3** `sandbox-ctl` reading YAML manifests (`~/.config/systemd/user
 
 ## 1. Live v2 Manifest Layout (`mypai.yml`)
 
-The full schema reference (every key, systemd knobs, secrets, KeePassXC) is canonical in [`sandbox-ctl`](../submodules/agents-shared/docs/tools/sandbox-ctl.md#schema-v2-multi-service-layered-slicestargets-scoped-helpers); this page only describes how the mypai manifests use it.
+The full schema reference (every key, systemd knobs, secrets, KeePassXC) is canonical in [`sandbox-ctl`](sandbox-ctl.md#schema-v2-multi-service-layered-slicestargets-scoped-helpers); this page only describes how the mypai manifests use it.
 
 Top-level keys used by [`mypai.yml`](../mypai.yml):
 

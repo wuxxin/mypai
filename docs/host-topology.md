@@ -1,6 +1,6 @@
 # Linux Host Topology, Ports, VRAM Map & Scheduling
 
-Live host reference for running **MyPAI** (`omp` + LifeOS + `agents-shared` local inference) on bare-metal Linux (Manjaro/Arch x86_64, AMD RX 7900 XTX 24 GiB dGPU + integrated Radeon iGPU).
+Live host reference for running **MyPAI** (`omp` + LifeOS + confined local inference) on bare-metal Linux (Manjaro/Arch x86_64, AMD RX 7900 XTX 24 GiB dGPU + integrated Radeon iGPU).
 
 ---
 
@@ -92,7 +92,7 @@ Least-privilege socket mounting keeps helper sockets strictly scoped to the cons
 
 ## 3. Canonical Port Map (Unified Host + MyPAI Plane)
 
-All local services use unprivileged ports in **`20000`–`29000`** (below Linux's `32768–60999` ephemeral socket range) plus Pulse on `31337` and PostgreSQL on `5432`. Host inference & integration ports are owned by [`submodules/agents-shared/README.md`](../submodules/agents-shared/README.md#services); this table is the **complete unified map** including MyPAI's own control & workflow plane.
+All local services use unprivileged ports in **`20000`–`29000`** (below Linux's `32768–60999` ephemeral socket range) plus Pulse on `31337` and PostgreSQL on `5432`. Host inference ports are defined declaratively in [`local-inference.yml`](../local-inference.yml) and [`config/inference/router.yml`](../config/inference/router.yml) (see [`docs/inference/index.md`](inference/index.md)); this table is the **complete unified map** including MyPAI's own control & workflow plane.
 
 ### MyPAI Control, Gateway & Workflow Plane (`mypai-{io,core,workflows}.target` + PostgreSQL)
 
@@ -103,7 +103,7 @@ All local services use unprivileged ports in **`20000`–`29000`** (below Linux'
 | [`22080`](http://localhost:22080/dagu) | `Dagu` `v2.29.2` (`mypai-dagu.service`, `mypai-dagu-local.service`, `mypai-dagu-cron.service`, `mypai-workflows.slice`) | Active | Workflow engine (`experimental_connections: false`) with native `base_path: "/dagu"` (Web UI, REST `/dagu/api/v1`, built-in `/dagu/mcp`), 7 queues (`cron-local`, `intake-local`, `exec-local`, `plan-cloud`, `build-cloud`, `verify-cloud`, `ship-serial`) across 18 DAGs; proxied with gateway UI auth at `:22085/dagu/` |
 | `5432` | PostgreSQL 18 (`pgvector` + `pgroonga`) | Active | `mypai_gateway` state (`001`–`010`: approvals, asks, informs, dedup, hybrid RRF chat recall, UI sessions, turn telemetry, Work Board cards/evidence/events) |
 
-### Host Inference & Integration Plane (`submodules/agents-shared`)
+### Confined Local Inference & Integration Plane (`local-inference.yml`, `signal.yml`, `syncthing.yml`)
 
 | Port | Service | Status | Role |
 | ---: | :--- | :--- | :--- |

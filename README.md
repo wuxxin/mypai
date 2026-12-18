@@ -11,23 +11,24 @@
 - **OS & Packages:** Arch Linux / Manjaro / CachyOS (`git`, `python3`, `uv`, `bun`, `curl`, `jq`, `httpie`, GNU `make`, PostgreSQL 18 with `pgvector` + `pgroonga`, `signal-cli`, `xberg`).
 - **Hardware:** AMD RX 7900 XTX 24 GiB dGPU + Radeon iGPU (or supported ROCm/Vulkan/CPU inference host).
 
-Clone and deploy local inference + all three declarative `sandbox-ctl` v2 sandboxes:
+Clone and deploy local models + all four declarative `sandbox-ctl` v2 sandboxes:
 
 ```bash
 git clone --recursive https://github.com/wuxxin/mypai.git
 cd mypai
 
-# 1. Local models & inference services (:21080)
-./submodules/agents-shared/scripts/local-download.sh /data/public/machine-learning/models --all
-./submodules/agents-shared/assistants/local-inference.sh install --new-config
+# 1. Local models & Strata S3 sleep hook
+./bin/local-download /data/public/machine-learning/models --all
+sudo ./bin/strata-sleep-hook install
 
 # 2. Sandbox engine, sudoers, KeePassXC secrets & layered services
-./submodules/agents-shared/scripts/sandbox-ctl scriptcopy
-./submodules/agents-shared/scripts/sandbox-ctl system sandbox-sudo.rules install
-./submodules/agents-shared/scripts/sandbox-ctl secret install
-./submodules/agents-shared/scripts/sandbox-ctl install mypai --new-config-from .
-./submodules/agents-shared/scripts/sandbox-ctl install signal --new-config-from .
-./submodules/agents-shared/scripts/sandbox-ctl install syncthing --new-config-from .
+./bin/sandbox-ctl scriptcopy
+./bin/sandbox-ctl system sandbox-sudo.rules install
+./bin/sandbox-ctl secret install
+./bin/sandbox-ctl install local-inference --new-config-from .
+./bin/sandbox-ctl install mypai --new-config-from .
+./bin/sandbox-ctl install signal --new-config-from .
+./bin/sandbox-ctl install syncthing --new-config-from .
 ```
 
 For ongoing upgrades after repo edits, use the gateway-triggered `/system upgrade [target]` workflow (host preflight + `HIGH-RISK` approval) or re-run `sandbox-ctl install <name> --new-config-from .`.

@@ -66,7 +66,7 @@ Repeatable procedure for upgrading the **LifeOS payload** (`~/.claude/LIFEOS`) o
     From the `mypai` repo root:
 
     ```bash
-    ./submodules/agents-shared/scripts/sandbox-ctl install mypai --new-config-from .
+    ./bin/sandbox-ctl install mypai --new-config-from .
     ```
 
     *(Deploys `omp/agent/*`, `bin/*`, `skills/`, `plugins/`, and runs `cd "$HOME/.claude" && bun install`.)*

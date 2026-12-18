@@ -48,7 +48,7 @@ sequenceDiagram
 | :--- | :--- | :--- |
 | Unit + bridge + typecheck | `make all` | green |
 | Docs | `make docs` | strict build, 0 warnings |
-| Sandbox tests | `pytest submodules/agents-shared/tests/test_sandbox_ctl.py` | green |
+| Sandbox tests | `pytest tests/unit/test_sandbox_ctl.py` | green |
 | Dagu DAGs | `dagu validate workflows/dagu/dags/*.yaml` | all 18 valid |
 | LifeOS overlay | `bun src/omp-lifeos-overlay/tools/lifeos-diff.ts --check` and `lifeos-overlay.ts --privacy-scan` | `issues=0`, `0 hits` |
 | Shell | `shellcheck bin/*` | clean |

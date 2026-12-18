@@ -488,6 +488,8 @@ def test_resolve_config_file_never_falls_back_to_repo_source(
 def test_zero_runtime_repo_path_lookups_in_bin_and_src() -> None:
     """Scan all non-binary files under bin/ and src/mypai/ for forbidden repo-path lookups."""
     forbidden = ("LAUNCHER_INSTALL_SOURCE", "agent-shared/code/mypai")
+    # bin/sandbox-ctl is the installer engine itself and exports LAUNCHER_INSTALL_SOURCE to install hooks.
+    installer_allow_env = {Path("bin/sandbox-ctl")}
     violations: list[str] = []
 
     for root_dir in (REPO_ROOT / "bin", REPO_ROOT / "src" / "mypai"):
@@ -501,10 +503,12 @@ def test_zero_runtime_repo_path_lookups_in_bin_and_src() -> None:
             if b"\x00" in raw:
                 continue
             text = raw.decode("utf-8")
+            rel = path.relative_to(REPO_ROOT)
             for lineno, line in enumerate(text.splitlines(), start=1):
                 for needle in forbidden:
+                    if needle == "LAUNCHER_INSTALL_SOURCE" and rel in installer_allow_env:
+                        continue
                     if needle in line:
-                        rel = path.relative_to(REPO_ROOT)
                         violations.append(f"{rel}:{lineno}: contains {needle!r}")
 
     assert violations == [], "Forbidden runtime repo-path lookups found:\n" + "\n".join(violations)
