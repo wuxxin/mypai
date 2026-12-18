@@ -190,6 +190,10 @@ services:
     capabilities:
       hardware: true
       ipc_share: false
+    env:
+      ROCR_VISIBLE_DEVICES: ""
+      HIP_VISIBLE_DEVICES: ""
+      GGML_VK_VISIBLE_DEVICES: "0"
     mounts:
       extra:
         - src: /data/public/machine-learning
@@ -249,6 +253,10 @@ services:
     slice: local-inference.slice
     capabilities:
       hardware: true
+    env:
+      ROCR_VISIBLE_DEVICES: ""
+      HIP_VISIBLE_DEVICES: ""
+      GGML_VK_VISIBLE_DEVICES: "0"
     mounts:
       extra:
         - src: /data/public/machine-learning
