@@ -2570,6 +2570,8 @@ def build_systemd_properties(
             props.append("BindReadOnlyPaths=-/tmp/.X11-unix:/tmp/.X11-unix")
 
     def _has_runtime_mounts_under(rt_dir: str) -> bool:
+        if caps.get("audio", False) and is_under(xdg_run, rt_dir):
+            return True
         if caps.get("user_podman", False) and is_under(f"{host_run}/podman/podman.sock", rt_dir):
             return True
         if caps.get("keepassxc_browser_socket", False) and is_under(xdg_run, rt_dir):
@@ -2611,17 +2613,6 @@ def build_systemd_properties(
                     for auth_f in glob.glob(f"{xdg_run}/.mutter-Xwaylandauth*"):
                         if auth_f != xauth or not allow_xauth:
                             props.append(f"BindPaths=-{auth_f}:{auth_f}")
-            if caps.get("audio", False):
-                for item in (
-                    "pipewire-0",
-                    "pipewire-0.lock",
-                    "pipewire-0-manager",
-                    "pipewire-0-manager.lock",
-                    "pulse",
-                ):
-                    p = f"{xdg_run}/{item}"
-                    if static or os.path.exists(p):
-                        props.append(f"BindPaths=-{p}:{p}")
             if caps.get("dbus", False):
                 if static or os.path.exists(f"{xdg_run}/bus"):
                     props.append(f"BindPaths=-{xdg_run}/bus:{xdg_run}/bus")
@@ -2635,6 +2626,21 @@ def build_systemd_properties(
                     props.append(f"TemporaryFileSystem={rt_dir}")
             else:
                 props.append(f"InaccessiblePaths=-{rt_dir}")
+
+    if not profile.all_access and caps.get("audio", False) and (static or os.path.isdir(xdg_run)):
+        for item in (
+            "pipewire-0",
+            "pipewire-0.lock",
+            "pipewire-0-manager",
+            "pipewire-0-manager.lock",
+            "pulse",
+        ):
+            p = f"{xdg_run}/{item}"
+            if static or os.path.exists(p):
+                props.append(f"BindPaths=-{p}:{p}")
+        if not caps.get("xdg_runtime", True):
+            props.append(_format_systemd_env("PIPEWIRE_RUNTIME_DIR", xdg_run))
+            props.append(_format_systemd_env("PULSE_RUNTIME_PATH", f"{xdg_run}/pulse"))
 
     if caps.get("dbus", False):
         if os.path.exists("/run/dbus/system_bus_socket"):
@@ -2827,17 +2833,6 @@ def build_bwrap_args(
                     for auth_f in glob.glob(f"{xdg_run}/.mutter-Xwaylandauth*"):
                         if auth_f != xauth or not allow_xauth:
                             args.extend(["--bind", auth_f, auth_f])
-            if caps.get("audio", False):
-                for item in (
-                    "pipewire-0",
-                    "pipewire-0.lock",
-                    "pipewire-0-manager",
-                    "pipewire-0-manager.lock",
-                    "pulse",
-                ):
-                    p = f"{xdg_run}/{item}"
-                    if os.path.exists(p):
-                        args.extend(["--bind", p, p])
             if caps.get("dbus", False):
                 if os.path.exists(f"{xdg_run}/bus"):
                     args.extend(["--bind", f"{xdg_run}/bus", f"{xdg_run}/bus"])
@@ -2845,6 +2840,28 @@ def build_bwrap_args(
                     args.extend(["--bind", f"{xdg_run}/systemd", f"{xdg_run}/systemd"])
         elif not caps.get("xdg_runtime", True):
             args.extend(["--unsetenv", "XDG_RUNTIME_DIR"])
+        if caps.get("audio", False) and os.path.isdir(xdg_run):
+            for item in (
+                "pipewire-0",
+                "pipewire-0.lock",
+                "pipewire-0-manager",
+                "pipewire-0-manager.lock",
+                "pulse",
+            ):
+                p = f"{xdg_run}/{item}"
+                if os.path.exists(p):
+                    args.extend(["--bind", p, p])
+            if not caps.get("xdg_runtime", True):
+                args.extend(
+                    [
+                        "--setenv",
+                        "PIPEWIRE_RUNTIME_DIR",
+                        xdg_run,
+                        "--setenv",
+                        "PULSE_RUNTIME_PATH",
+                        f"{xdg_run}/pulse",
+                    ]
+                )
 
     if caps.get("dbus", False):
         if os.path.exists("/run/dbus/system_bus_socket"):

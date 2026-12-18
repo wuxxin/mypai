@@ -161,8 +161,9 @@ def test_mypai_signal_syncthing_v2_manifests_and_isolation(
     assert "SuccessExitStatus=3 4" in st_text
     assert "RestartForceExitStatus=3 4" in st_text
     assert "SyslogIdentifier=syncthing" in st_text
-    assert f"BindPaths={home}/.config/syncthing:{home}/.config/syncthing" in st_text
-    assert f"BindPaths={home}/.local/state/syncthing:{home}/.local/state/syncthing" in st_text
+    assert f"BindPaths={home}/.local/sandbox/syncthing:{home}" in st_text
+    assert f"BindPaths={home}/.config/syncthing:{home}/.config/syncthing" not in st_text
+    assert f"BindPaths={home}/.local/state/syncthing:{home}/.local/state/syncthing" not in st_text
 
     # 4. Dagu config: preserve DBUS_SESSION_BUS_ADDRESS, disable experimental_connections, 7 queues, no LIFEOS_ passthrough
     dagu_cfg = sctl._yaml_load(
@@ -194,10 +195,13 @@ def test_mypai_signal_syncthing_v2_manifests_and_isolation(
         "ship-serial": 1,
     }
 
-    # 5. D4-6 & D4-9 hardening assertions across generated units
+    # 5. D4-6, D4-9 & Phase 10 M2 uniform hardening assertions across generated units
     for svc_text in (gw_text, pulse_text, dagu_text, dagu_local_text, dagu_cron_text):
+        assert "ProtectProc=invisible" in svc_text
+        assert "RestrictNamespaces=yes" in svc_text
         assert "RestrictSUIDSGID=yes" in svc_text
         assert "SystemCallArchitectures=native" in svc_text
+        assert "UnsetEnvironment=XDG_RUNTIME_DIR" in svc_text
         assert "InaccessiblePaths=-/run/dbus/system_bus_socket" in svc_text
 
     assert "ProtectProc=invisible" in st_text
@@ -224,12 +228,14 @@ def test_mypai_signal_syncthing_v2_manifests_and_isolation(
     assert set(inf_cfg.services.keys()) == {
         "local-router",
         "local-chat-strata",
+        "local-tiny",
         "local-embedding",
         "local-stt",
         "local-tts",
         "local-rerank",
         "local-image",
     }
+    assert inf_cfg.services["local-tiny"].enabled is False
     assert inf_cfg.services["local-rerank"].enabled is False
     assert inf_cfg.services["local-image"].enabled is False
 
@@ -445,14 +451,16 @@ def test_mypai_install_hooks_binary_parity_with_bin_dir() -> None:
     # D4-9: hooks.install cleans stale DAGs before copying workflows/dagu/dags
     assert 'rm -rf "$HOME/.config/dagu/dags"' in install_blob
 
-    # Phase 8 M1: retired principal-notify / workflow-notify removed from install lists, kept in uninstall cleanup
+    # Phase 10 M2: retired principal-notify / workflow-notify purged from all hooks
     uninstall_blob = "\n".join(hooks.get("uninstall") or [])
     host_uninstall_blob = "\n".join(hooks.get("host_uninstall") or [])
     for retired in ("principal-notify", "workflow-notify"):
         assert retired not in install_blob, f"Retired {retired} still in hooks.install"
         assert retired not in host_install_blob, f"Retired {retired} still in hooks.host_install"
-        assert retired in uninstall_blob, f"Retired {retired} missing from hooks.uninstall cleanup"
-    assert "principal-notify" in host_uninstall_blob
+        assert retired not in uninstall_blob, f"Retired {retired} still in hooks.uninstall"
+        assert retired not in host_uninstall_blob, (
+            f"Retired {retired} still in hooks.host_uninstall"
+        )
     assert "principal-inform" in install_blob and "principal-inform" in host_install_blob
     assert "workflow-inform" in install_blob
 

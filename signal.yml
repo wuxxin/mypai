@@ -2,8 +2,6 @@ schema_version: 2
 name: signal
 engine: auto
 persistent_home: ~/.local/sandbox/signal-cli
-private_basepath: ~/agent-private
-secrets_wait_unlock: 120
 host_seeds: []
 
 general:

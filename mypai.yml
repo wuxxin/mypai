@@ -47,23 +47,20 @@ targets:
 general:
   capabilities:
     network: true
-    xdg_runtime: true
+    xdg_runtime: false
     ssh_auth: false
     wayland: false
     x11: false
-    audio: true
+    audio: false
     dbus: false
     systemd: false
-    hardware: true
+    hardware: false
     ipc_share: false
-    pid_share: true
+    pid_share: false
     keepassxc_browser_socket: false
     user_podman: false
     kvm: false
   mounts:
-    sandbox:
-      - deep-research/.cache/deep-research-profiles
-      - deep-research/.config/deep-research-profiles
     extra:
       - ~/agent-shared:agent-shared
       - /data/download:download
@@ -72,7 +69,6 @@ general:
     OPENAI_BASE_URL: http://localhost:21080/v1
     LLAMA_CPP_BASE_URL: http://localhost:21080/v1
     OMP_PYTHON_VENV: $HOME/.omp/python-env
-    HINDSIGHT_API_URL: http://localhost:28888
     MYPAI_ROUTER_CLIENT_ID: omp
     SHELL: /usr/bin/bash
     PI_AGY_PATH: /usr/bin/agy
@@ -187,6 +183,8 @@ services:
       restart: always
       restart_sec: 5
       timeout_stop_sec: 30
+      protect_proc: invisible
+      restrict_namespaces: yes
       restrict_suidsgid: yes
       system_call_architectures: native
 
@@ -201,6 +199,8 @@ services:
       - "pulse.ts"
     workdir: $LIFEOS_CWD
     slice: mypai-core.slice
+    capabilities:
+      audio: true
     mounts:
       private:
         - lifeos
@@ -217,6 +217,8 @@ services:
       restart: always
       restart_sec: 5
       timeout_stop_sec: 30
+      protect_proc: invisible
+      restrict_namespaces: yes
       restrict_suidsgid: yes
       system_call_architectures: native
 
@@ -265,6 +267,8 @@ services:
       restart: always
       restart_sec: 5
       timeout_stop_sec: 30
+      protect_proc: invisible
+      restrict_namespaces: yes
       restrict_suidsgid: yes
       system_call_architectures: native
 
@@ -313,6 +317,8 @@ services:
       restart: always
       restart_sec: 5
       timeout_stop_sec: 30
+      protect_proc: invisible
+      restrict_namespaces: yes
       restrict_suidsgid: yes
       system_call_architectures: native
 
@@ -361,18 +367,22 @@ services:
       restart: always
       restart_sec: 5
       timeout_stop_sec: 30
+      protect_proc: invisible
+      restrict_namespaces: yes
       restrict_suidsgid: yes
       system_call_architectures: native
 
 profiles:
   antigravity-gui:
     capabilities:
+      xdg_runtime: true
       wayland: true
       x11: true
       audio: true
+      dbus: true
       hardware: true
       ipc_share: true
-      dbus: true
+      pid_share: true
     mounts: {}
     env:
       BROWSER: librewolf
@@ -388,6 +398,9 @@ profiles:
     secrets: {}
 
   local-lifeos:
+    capabilities:
+      audio: true
+      pid_share: true
     mounts:
       private:
         - lifeos
@@ -397,7 +410,7 @@ profiles:
 hooks:
   run_uninstall_before_install: true
   host_uninstall:
-    - 'rm -f "$HOME/.local/bin/"{omp,agy,lifeos,omp-call,agy-call,llm-call,local-media,codex,render-diff-html,board-stage,lifeos-signal-harvest,mypai-desktop-bridge,mypai-dbus-secrets-proxy,mypai-ui-open,signal-ctl,principal-chat,principal-inform,principal-notify,principal-approval,principal-ask}'
+    - 'rm -f "$HOME/.local/bin/"{omp,agy,lifeos,omp-call,agy-call,llm-call,local-media,codex,render-diff-html,board-stage,lifeos-signal-harvest,mypai-desktop-bridge,mypai-dbus-secrets-proxy,mypai-ui-open,signal-ctl,principal-chat,principal-inform,principal-approval,principal-ask}'
     - 'rm -rf "$HOME/.local/share/mypai/src" "$HOME/.local/share/mypai/diff-renderer"'
   host_install:
     - 'mkdir -p "$HOME/.local/bin" "$HOME/.local/share/mypai/src"'
@@ -407,7 +420,7 @@ hooks:
     - 'mkdir -p "$HOME/.codex" && [ -e "$HOME/.codex/auth.json" ] || { printf "%s\n" "{\"auth_mode\":\"chatgpt\",\"tokens\":{\"access_token\":\"local-router\"}}" > "$HOME/.codex/auth.json" && chmod 0600 "$HOME/.codex/auth.json"; }'
     - 'for s in omp agy lifeos omp-call agy-call llm-call local-media render-diff-html board-stage lifeos-signal-harvest mypai-desktop-bridge mypai-dbus-secrets-proxy mypai-ui-open signal-ctl principal-chat principal-inform principal-approval principal-ask; do cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/$s" "$HOME/.local/bin/$s" && chmod +x "$HOME/.local/bin/$s"; done'
   uninstall:
-    - 'rm -f "$HOME/.local/bin/"{membank-ctl,claude,codex,omp,agy,lifeos,omp-call,agy-call,llm-call,local-media,render-diff-html,board-stage,lifeos-signal-harvest,lifeos-state-prune,local-tools-mcp,peers-mcp,mypai-principal-gateway,mypai-desktop-bridge,mypai-dbus-secrets-proxy,mypai-ui-open,principal-mcp,principal-chat,principal-inform,principal-notify,principal-approval,principal-ask,workflow-mcp,workflow-approval,workflow-inform,workflow-notify}'
+    - 'rm -f "$HOME/.local/bin/"{membank-ctl,claude,codex,omp,agy,lifeos,omp-call,agy-call,llm-call,local-media,render-diff-html,board-stage,lifeos-signal-harvest,lifeos-state-prune,local-tools-mcp,peers-mcp,mypai-principal-gateway,mypai-desktop-bridge,mypai-dbus-secrets-proxy,mypai-ui-open,principal-mcp,principal-chat,principal-inform,principal-approval,principal-ask,workflow-mcp,workflow-approval,workflow-inform}'
     - 'rm -rf "$HOME/.local/share/mypai/src" "$HOME/.local/share/mypai/diff-renderer" "$OMP_PYTHON_VENV"'
   install:
     - 'mkdir -p "$HOME/.local/bin" "$HOME/.local/share/mypai/src" "$HOME/.omp/agent" "$HOME/.gemini/config" "$HOME/.gemini/antigravity" "$HOME/.config/dagu/dags" "$HOME/.config/mypai"'

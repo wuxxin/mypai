@@ -2247,3 +2247,86 @@ def test_strata_launcher_defaults_and_configs(
     ]
     assert tuning_lines[0] == "STRATA_HIPBLASLT_TUNING_V1 gfx1100 100202"
     assert len(tuning_lines) == 49  # 1 header + 48 gfx1100 rows
+
+
+def test_audio_without_xdg_runtime_mounts_only_pipewire_and_sets_audio_env(
+    isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """audio=True + xdg_runtime=False must mask XDG_RUNTIME_DIR, mount only audio sockets, and set audio runtime env."""
+    xdg_run = isolated_home.parent / "run_audio"
+    xdg_run.mkdir(parents=True, exist_ok=True)
+    (xdg_run / "pipewire-0").write_text("", encoding="utf-8")
+    (xdg_run / "pulse").mkdir()
+    (xdg_run / "wayland-0").write_text("", encoding="utf-8")
+    (xdg_run / "bus").write_text("", encoding="utf-8")
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(xdg_run))
+
+    cfg = sctl.parse_yaml_config(
+        {
+            "schema_version": 2,
+            "name": "voice-only",
+            "general": {
+                "capabilities": {
+                    "network": True,
+                    "xdg_runtime": False,
+                    "audio": False,
+                    "hardware": False,
+                    "dbus": False,
+                    "wayland": False,
+                    "x11": False,
+                    "ssh_auth": False,
+                    "ipc_share": False,
+                    "pid_share": False,
+                    "systemd": False,
+                    "keepassxc_browser_socket": False,
+                    "user_podman": False,
+                    "kvm": False,
+                },
+            },
+            "services": {
+                "voice-svc": {
+                    "enabled": True,
+                    "cmd": "/usr/bin/true",
+                    "capabilities": {"audio": True},
+                }
+            },
+            "profiles": {
+                "voice-prof": {
+                    "capabilities": {"audio": True},
+                }
+            },
+        },
+        "voice-only",
+    )
+
+    # Static systemd unit
+    unit = sctl.render_service_unit(cfg, "voice-svc", dry_run=True)
+    assert "UnsetEnvironment=XDG_RUNTIME_DIR" in unit
+    assert f"TemporaryFileSystem={xdg_run}" in unit
+    assert f"InaccessiblePaths=-{xdg_run}" not in unit
+    assert f"BindPaths=-{xdg_run}/pipewire-0:{xdg_run}/pipewire-0" in unit
+    assert f"BindPaths=-{xdg_run}/pulse:{xdg_run}/pulse" in unit
+    assert f"BindPaths=-{xdg_run}/wayland-0" not in unit
+    assert f"BindPaths=-{xdg_run}/bus" not in unit
+    assert f"Environment=PIPEWIRE_RUNTIME_DIR={xdg_run}" in unit
+    assert f"Environment=PULSE_RUNTIME_PATH={xdg_run}/pulse" in unit
+
+    # Interactive transient systemd & bwrap builders
+    prof = sctl.build_effective_profile(cfg, profile_name="voice-prof")
+    sd_props = sctl.build_systemd_properties(prof, str(isolated_home), cfg.private_basepath, {})
+    assert "UnsetEnvironment=XDG_RUNTIME_DIR" in sd_props
+    assert f"TemporaryFileSystem={xdg_run}" in sd_props
+    assert f"BindPaths=-{xdg_run}/pipewire-0:{xdg_run}/pipewire-0" in sd_props
+    assert f"BindPaths=-{xdg_run}/pulse:{xdg_run}/pulse" in sd_props
+    assert f"Environment=PIPEWIRE_RUNTIME_DIR={xdg_run}" in sd_props
+    assert f"Environment=PULSE_RUNTIME_PATH={xdg_run}/pulse" in sd_props
+
+    bwrap_args = sctl.build_bwrap_args(prof, str(isolated_home), cfg.private_basepath, {})
+    assert "--unsetenv" in bwrap_args and "XDG_RUNTIME_DIR" in bwrap_args
+    assert "--tmpfs" in bwrap_args and str(xdg_run) in bwrap_args
+    assert f"{xdg_run}/pipewire-0" in bwrap_args
+    assert f"{xdg_run}/pulse" in bwrap_args
+    assert f"{xdg_run}/wayland-0" not in bwrap_args
+    assert f"{xdg_run}/bus" not in bwrap_args
+    assert "PIPEWIRE_RUNTIME_DIR" in bwrap_args
+    assert "PULSE_RUNTIME_PATH" in bwrap_args

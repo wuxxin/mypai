@@ -85,7 +85,13 @@ def _default_attachments_dir() -> Path:
 
 
 def _expand_path(value: str | Path) -> Path:
-    return Path(os.path.expandvars(str(value))).expanduser()
+    text = str(value)
+    if "XDG_RUNTIME_DIR" in text and not os.environ.get("XDG_RUNTIME_DIR"):
+        fallback_xdg = f"/run/user/{os.getuid()}"
+        text = text.replace("${XDG_RUNTIME_DIR}", fallback_xdg).replace(
+            "$XDG_RUNTIME_DIR", fallback_xdg
+        )
+    return Path(os.path.expandvars(text)).expanduser()
 
 
 def _env_optional_path(name: str) -> Path | None:

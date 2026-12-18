@@ -2,7 +2,6 @@ schema_version: 2
 name: syncthing
 engine: auto
 persistent_home: ~/.local/sandbox/syncthing
-private_basepath: ~/agent-private
 host_seeds: []
 
 general:
@@ -23,10 +22,6 @@ general:
     kvm: false
   mounts:
     extra:
-      - src: ~/.config/syncthing
-        dst: ~/.config/syncthing
-      - src: ~/.local/state/syncthing
-        dst: ~/.local/state/syncthing
       - ~/agent-shared:agent-shared
       - ~/device:device
       - ~/public:public

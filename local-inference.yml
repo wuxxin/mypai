@@ -155,6 +155,53 @@ services:
       restrict_suidsgid: yes
       system_call_architectures: native
 
+  local-tiny:
+    enabled: false
+    description: "Local Tiny Utility & Judge Server (Nanbeige4.3-3B, iGPU Vulkan0, :20081, disabled until M3 model download)"
+    cmd: /usr/bin/llama-server
+    args:
+      - "--model"
+      - "/data/public/machine-learning/models/text/Nanbeige4.3-3B-Q4_K_M.gguf"
+      - "--alias"
+      - "nanbeige4.3-3b"
+      - "--host"
+      - "127.0.0.1"
+      - "--port"
+      - "20081"
+      - "--device"
+      - "Vulkan0"
+      - "--n-gpu-layers"
+      - "999"
+      - "--ctx-size"
+      - "16384"
+      - "--parallel"
+      - "2"
+      - "--chat-template-kwargs"
+      - '{"enable_thinking":false}'
+    workdir: $HOME
+    slice: local-inference.slice
+    capabilities:
+      hardware: true
+      ipc_share: false
+    mounts:
+      extra:
+        - src: /data/public/machine-learning
+          dst: /data/public/machine-learning
+          ro: true
+    unit:
+      part_of:
+        - local-inference.target
+      wanted_by:
+        - local-inference.target
+    systemd:
+      restart: on-failure
+      restart_sec: "10"
+      timeout_stop_sec: "30"
+      protect_proc: invisible
+      restrict_namespaces: yes
+      restrict_suidsgid: yes
+      system_call_architectures: native
+
   local-embedding:
     enabled: true
     description: "Local Embedding Server (Qwen3-Embedding-0.6B, iGPU Vulkan0, :20082)"
