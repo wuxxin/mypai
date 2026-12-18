@@ -43,7 +43,7 @@ def test_canonical_router_yml_loads_all_backends(monkeypatch: pytest.MonkeyPatch
     enabled = router_mod.get_enabled_services()
     assert enabled == {
         "chat": True,
-        "tiny": False,
+        "tiny": True,
         "embedding": True,
         "rerank": False,
         "stt": True,
@@ -173,8 +173,8 @@ def test_router_health_exposes_backend_details_without_api_paths(
         assert details["chat"]["enabled"] is True
         assert details["chat"]["alias"] == "qwen3.8-flash-next"
         assert details["tiny"]["port"] == 20081
-        assert details["tiny"]["enabled"] is False
-        assert details["tiny"]["status"] == "disabled"
+        assert details["tiny"]["enabled"] is True
+        assert details["tiny"]["status"] in ("online", "offline")
         assert details["tiny"]["alias"] == "nanbeige4.3-3b"
         assert details["rerank"]["enabled"] is False
         assert details["rerank"]["status"] == "disabled"

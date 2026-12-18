@@ -32,6 +32,7 @@ LOCAL_INFERENCE_EXTRA_UNITS = (
     "local-inference.slice",
     "local-router.service",
     "local-chat-strata.service",
+    "local-tiny.service",
     "local-embedding.service",
     "local-stt.service",
     "local-tts.service",

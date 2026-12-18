@@ -49,6 +49,7 @@ ALLOWED_RESTART_UNITS: frozenset[str] = frozenset(
         "local-inference.target",
         "local-router.service",
         "local-chat-strata.service",
+        "local-tiny.service",
         "local-embedding.service",
         "local-stt.service",
         "local-tts.service",

@@ -52,7 +52,7 @@ JUDGE_RESPONSE_SCHEMA: dict[str, Any] = {
         "details": {"type": "object"},
     },
     "required": ["verdict", "confidence", "reason"],
-    "additionalProperties": True,
+    "additionalProperties": False,
 }
 
 _JUDGE_SYSTEM_PROMPT = (
@@ -394,7 +394,6 @@ def evaluate_judgment(
             "type": "json_schema",
             "json_schema": {
                 "name": "JudgeVerdict",
-                "strict": True,
                 "schema": JUDGE_RESPONSE_SCHEMA,
             },
         },

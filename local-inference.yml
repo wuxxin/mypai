@@ -69,11 +69,13 @@ services:
     unit:
       after:
         - local-chat-strata.service
+        - local-tiny.service
         - local-embedding.service
         - local-stt.service
         - local-tts.service
       wants:
         - local-chat-strata.service
+        - local-tiny.service
         - local-embedding.service
         - local-stt.service
         - local-tts.service
@@ -156,8 +158,8 @@ services:
       system_call_architectures: native
 
   local-tiny:
-    enabled: false
-    description: "Local Tiny Utility & Judge Server (Nanbeige4.3-3B, iGPU Vulkan0, :20081, disabled until M3 model download)"
+    enabled: true
+    description: "Local Tiny Utility & Judge Server (Nanbeige4.3-3B, iGPU Vulkan0, :20081)"
     cmd: /usr/bin/llama-server
     args:
       - "--model"
@@ -176,8 +178,13 @@ services:
       - "16384"
       - "--parallel"
       - "2"
-      - "--chat-template-kwargs"
-      - '{"enable_thinking":false}'
+      - "--cache-type-k"
+      - "q8_0"
+      - "--cache-type-v"
+      - "q8_0"
+      - "--no-jinja"
+      - "--reasoning-budget"
+      - "0"
     workdir: $HOME
     slice: local-inference.slice
     capabilities:

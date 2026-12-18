@@ -387,7 +387,7 @@ def test_mypai_legacy_sandbox_cleanup_and_local_tiny_service(
 
     _, inf_cfg = _load_manifest("local-inference.yml")
     tiny = inf_cfg.services["local-tiny"]
-    assert tiny.enabled is False
+    assert tiny.enabled is True
     assert tiny.cmd == "/usr/bin/llama-server"
     assert tiny.slice == "local-inference.slice"
     assert "/data/public/machine-learning/models/text/Nanbeige4.3-3B-Q4_K_M.gguf" in tiny.args
@@ -398,8 +398,8 @@ def test_mypai_legacy_sandbox_cleanup_and_local_tiny_service(
     assert "--n-gpu-layers" in tiny.args and "999" in tiny.args
     assert "--ctx-size" in tiny.args and "16384" in tiny.args
     assert "--parallel" in tiny.args and "2" in tiny.args
-    assert "--chat-template-kwargs" in tiny.args
-    assert '{"enable_thinking":false}' in tiny.args
+    assert "--no-jinja" in tiny.args
+    assert "--reasoning-budget" in tiny.args and "0" in tiny.args
 
     tiny_unit = sctl.render_service_unit(inf_cfg, "local-tiny", dry_run=True)
     assert "PrivateDevices=no" in tiny_unit

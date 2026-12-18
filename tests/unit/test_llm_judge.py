@@ -125,7 +125,10 @@ def test_llm_judge_pass_fail_uncertain_exit_codes_and_request_contract(
     assert seen[-1]["body"]["model"] == "nanbeige4.3-3b"
     assert seen[-1]["body"]["chat_template_kwargs"] == {"enable_thinking": False}
     assert seen[-1]["body"]["response_format"]["type"] == "json_schema"
-    assert seen[-1]["body"]["response_format"]["json_schema"]["strict"] is True
+    assert (
+        seen[-1]["body"]["response_format"]["json_schema"]["schema"]["additionalProperties"]
+        is False
+    )
 
     # 2. fail -> exit 1
     rc_fail = llm_judge.main(
