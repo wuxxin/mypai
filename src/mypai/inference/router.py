@@ -375,6 +375,12 @@ PRICING_REGISTRY: dict[str, dict[str, str]] = {
         "input_cache_read": "0.000000006",  # $0.006 per 1M tokens (DeepSeek Flash cache hit)
         "input_cache_write": "0.00000000",  # $0.00 per 1M tokens (no cache write fee)
     },
+    "tiny": {
+        "prompt": "0.00000005",  # $0.05 per 1M tokens (iGPU tiny utility model)
+        "completion": "0.00000015",  # $0.15 per 1M tokens
+        "input_cache_read": "0.000000001",
+        "input_cache_write": "0.00000000",
+    },
     "embedding": {
         "prompt": "0.00000015",  # $0.15 per 1M tokens (Gemini Embedding 001)
         "completion": "0.00000000",
@@ -410,6 +416,7 @@ PRICING_REGISTRY: dict[str, dict[str, str]] = {
 
 DEFAULT_SERVICE_PORTS: dict[str, tuple[str, int]] = {
     "chat": ("127.0.0.1", 20080),
+    "tiny": ("127.0.0.1", 20081),
     "embedding": ("127.0.0.1", 20082),
     "rerank": ("127.0.0.1", 20086),
     "stt": ("127.0.0.1", 20090),
@@ -417,8 +424,13 @@ DEFAULT_SERVICE_PORTS: dict[str, tuple[str, int]] = {
     "image": ("127.0.0.1", 20100),
 }
 
+DEFAULT_SERVICE_ENABLED: dict[str, bool] = {
+    "tiny": False,
+}
+
 DEFAULT_SERVICE_ALIASES: dict[str, str] = {
     "chat": "qwen3.8-flash-next",
+    "tiny": "nanbeige4.3-3b",
     "embedding": "qwen3-embedding",
     "rerank": "qwen3-reranker",
     "stt": "whisper-1",
@@ -428,11 +440,13 @@ DEFAULT_SERVICE_ALIASES: dict[str, str] = {
 
 DEFAULT_SERVICE_SECONDARY_ALIASES: dict[str, list[str]] = {
     "chat": ["qwen3.6-moe", "qwen3.6", "qwen3"],
+    "tiny": ["tiny", "fast", "nanbeige4.3-3b", "nanbeige"],
     "tts": ["kokoro-tts"],
 }
 
 SERVICE_ENV_PREFIXES: dict[str, list[str]] = {
     "chat": ["LROUT_CHAT", "LCHAT"],
+    "tiny": ["LROUT_TINY", "LTINY"],
     "embedding": ["LROUT_EMBEDDING", "LMBD"],
     "rerank": ["LROUT_RERANK", "LRR"],
     "stt": ["LROUT_STT", "LSTT"],
@@ -443,11 +457,132 @@ SERVICE_ENV_PREFIXES: dict[str, list[str]] = {
 SERVICE_TIMEOUT_DEFAULTS: dict[str, float] = {
     "image": 900.0,
     "chat": 600.0,
+    "tiny": 120.0,
     "tts": 300.0,
     "stt": 300.0,
     "embedding": 120.0,
     "rerank": 120.0,
 }
+
+DEFAULT_VOICE_CONFIG: dict[str, Any] = {
+    "default_language": "en",
+    "auto_detect": True,
+    "de_voice": "df_victoria",
+    "en_voice": "af_heart",
+    "supported_formats": ["wav", "mp3", "opus"],
+}
+
+SPEECH_FORMAT_MEDIA_TYPES: dict[str, str] = {
+    "wav": "audio/wav",
+    "mp3": "audio/mpeg",
+    "opus": "audio/ogg; codecs=opus",
+}
+
+_DE_UMLAUT_RE = re.compile(r"[äöüÄÖÜß]")
+_VOICE_WORD_RE = re.compile(r"[a-zäöüß]+")
+_DE_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "und",
+        "der",
+        "die",
+        "das",
+        "nicht",
+        "ist",
+        "ich",
+        "mit",
+        "für",
+        "auf",
+        "ein",
+        "eine",
+        "einen",
+        "einem",
+        "einer",
+        "es",
+        "sie",
+        "wir",
+        "ihr",
+        "den",
+        "dem",
+        "des",
+        "zu",
+        "zum",
+        "zur",
+        "von",
+        "vom",
+        "bei",
+        "nach",
+        "aus",
+        "als",
+        "auch",
+        "noch",
+        "nur",
+        "schon",
+        "aber",
+        "oder",
+        "wenn",
+        "weil",
+        "dass",
+        "wie",
+        "wer",
+        "wo",
+        "kann",
+        "wird",
+        "sind",
+        "haben",
+        "bitte",
+        "guten",
+        "hallo",
+        "danke",
+        "ja",
+        "nein",
+        "über",
+        "können",
+        "müssen",
+    }
+)
+_EN_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "the",
+        "and",
+        "is",
+        "are",
+        "were",
+        "to",
+        "of",
+        "for",
+        "on",
+        "with",
+        "at",
+        "by",
+        "from",
+        "this",
+        "that",
+        "it",
+        "not",
+        "you",
+        "we",
+        "they",
+        "have",
+        "has",
+        "will",
+        "can",
+        "please",
+        "hello",
+        "thanks",
+        "yes",
+        "no",
+        "as",
+        "or",
+        "but",
+        "if",
+        "when",
+        "what",
+        "which",
+        "would",
+        "could",
+        "should",
+    }
+)
 
 _ROUTER_YAML_CACHE: tuple[str, int, int, dict[str, Any]] | None = None
 
@@ -509,7 +644,7 @@ def _configured_backends() -> dict[str, dict[str, Any]]:
         spec: dict[str, Any] = {
             "host": def_host,
             "port": def_port,
-            "enabled": True,
+            "enabled": DEFAULT_SERVICE_ENABLED.get(name, True),
             "timeout_seconds": SERVICE_TIMEOUT_DEFAULTS.get(name, 120.0),
             "alias": DEFAULT_SERVICE_ALIASES.get(name, ""),
             "aliases": list(DEFAULT_SERVICE_SECONDARY_ALIASES.get(name, [])),
@@ -630,18 +765,208 @@ def resolve_service_secondary_aliases(name: str) -> list[str]:
 
 def resolve_service_from_model_id(model_id: str, default_svc: str) -> str:
     """Resolve the proper service name for a given model ID to apply correct pricing and mapping."""
-    model_lower = model_id.lower()
+    model_lower = model_id.strip().lower()
     if "embedding" in model_lower:
         return "embedding"
     elif "reranker" in model_lower or "rerank" in model_lower:
         return "rerank"
-    elif "tts" in model_lower or "kokoro" in model_lower:
+    elif "tts" in model_lower or "kokoro" in model_lower or "pocket" in model_lower:
         return "tts"
-    elif "whisper" in model_lower or "stt" in model_lower:
+    elif "whisper" in model_lower or "parakeet" in model_lower or "stt" in model_lower:
         return "stt"
     elif "image" in model_lower:
         return "image"
+    elif (
+        model_lower in ("tiny", "fast")
+        or "nanbeige" in model_lower
+        or model_lower == resolve_service_alias("tiny").lower()
+        or model_lower in [a.lower() for a in resolve_service_secondary_aliases("tiny")]
+    ):
+        return "tiny"
     return default_svc
+
+
+def normalize_speech_language(raw_lang: str | None) -> str | None:
+    """Normalize explicit language tags/names to 'de' or 'en', or return None."""
+    if not isinstance(raw_lang, str):
+        return None
+    low = raw_lang.strip().lower()
+    if not low or low == "auto":
+        return None
+    if low in ("de", "german", "deutsch") or low.startswith(("de-", "de_")):
+        return "de"
+    if low in ("en", "english") or low.startswith(("en-", "en_")):
+        return "en"
+    return None
+
+
+def resolve_voice_config() -> dict[str, Any]:
+    """Resolve declarative voice routing configuration from router.yml with env overrides."""
+    raw_voice = load_router_config().get("voice")
+    cfg_dict = raw_voice if isinstance(raw_voice, dict) else {}
+
+    raw_default_lang = os.environ.get("LROUT_VOICE_DEFAULT_LANGUAGE") or str(
+        cfg_dict.get("default_language") or DEFAULT_VOICE_CONFIG["default_language"]
+    )
+    default_lang = normalize_speech_language(raw_default_lang) or "en"
+
+    auto_raw = os.environ.get("LROUT_VOICE_AUTO_DETECT")
+    if auto_raw is not None and auto_raw.strip():
+        auto_detect = auto_raw.strip().lower() not in ("0", "false", "no", "off")
+    elif isinstance(cfg_dict.get("auto_detect"), bool):
+        auto_detect = bool(cfg_dict["auto_detect"])
+    else:
+        auto_detect = bool(DEFAULT_VOICE_CONFIG["auto_detect"])
+
+    de_voice = (
+        os.environ.get("LROUT_VOICE_DE")
+        or str(cfg_dict.get("de_voice") or DEFAULT_VOICE_CONFIG["de_voice"])
+    ).strip() or str(DEFAULT_VOICE_CONFIG["de_voice"])
+    en_voice = (
+        os.environ.get("LROUT_VOICE_EN")
+        or str(cfg_dict.get("en_voice") or DEFAULT_VOICE_CONFIG["en_voice"])
+    ).strip() or str(DEFAULT_VOICE_CONFIG["en_voice"])
+
+    raw_formats = cfg_dict.get("supported_formats")
+    if isinstance(raw_formats, list) and raw_formats:
+        supported_formats = [str(f).strip().lower() for f in raw_formats if str(f).strip()]
+    else:
+        supported_formats = list(DEFAULT_VOICE_CONFIG["supported_formats"])
+
+    return {
+        "default_language": default_lang,
+        "auto_detect": auto_detect,
+        "de_voice": de_voice,
+        "en_voice": en_voice,
+        "supported_formats": supported_formats,
+    }
+
+
+def detect_speech_language(
+    text: str,
+    *,
+    explicit_language: str | None = None,
+    default_language: str = "en",
+    auto_detect: bool = True,
+) -> str:
+    """Detect DE vs EN deterministically using explicit language first, then umlaut/stopword heuristic."""
+    norm_explicit = normalize_speech_language(explicit_language)
+    if norm_explicit is not None:
+        return norm_explicit
+
+    fallback = normalize_speech_language(default_language) or "en"
+    if not auto_detect or not text.strip():
+        return fallback
+
+    umlaut_count = len(_DE_UMLAUT_RE.findall(text))
+    words = _VOICE_WORD_RE.findall(text.lower())
+    de_hits = sum(1 for w in words if w in _DE_STOPWORDS)
+    en_hits = sum(1 for w in words if w in _EN_STOPWORDS)
+
+    de_score = umlaut_count * 2 + de_hits
+    en_score = en_hits
+    if de_score > en_score:
+        return "de"
+    if en_score > de_score:
+        return "en"
+    return fallback
+
+
+def resolve_speech_voice(
+    data: Mapping[str, Any] | None,
+    voice_cfg: dict[str, Any] | None = None,
+) -> tuple[str, str]:
+    """Resolve target TTS voice and language ('de' | 'en') from request payload & voice config."""
+    cfg = voice_cfg if voice_cfg is not None else resolve_voice_config()
+    payload = data if isinstance(data, Mapping) else {}
+    raw_voice = payload.get("voice")
+    voice_str = raw_voice.strip() if isinstance(raw_voice, str) else ""
+    explicit_lang = payload.get("language") if isinstance(payload.get("language"), str) else None
+    text = str(payload.get("input") or payload.get("text") or "")
+
+    lang = detect_speech_language(
+        text,
+        explicit_language=explicit_lang,
+        default_language=str(cfg["default_language"]),
+        auto_detect=bool(cfg["auto_detect"]),
+    )
+    if not voice_str or voice_str.lower() == "auto":
+        resolved = str(cfg["de_voice"] if lang == "de" else cfg["en_voice"])
+        return resolved, lang
+    return voice_str, lang
+
+
+async def transcode_wav_audio(wav_bytes: bytes, target_format: str) -> tuple[bytes, str]:
+    """Transcode backend WAV audio to ``wav``, ``mp3``, or ``opus`` via pipe-only ``ffmpeg``."""
+    fmt = target_format.strip().lower()
+    if fmt == "wav":
+        return wav_bytes, SPEECH_FORMAT_MEDIA_TYPES["wav"]
+    if fmt == "mp3":
+        if wav_bytes.startswith(b"ID3") or (
+            len(wav_bytes) >= 2 and wav_bytes[0] == 0xFF and (wav_bytes[1] & 0xE0) == 0xE0
+        ):
+            return wav_bytes, SPEECH_FORMAT_MEDIA_TYPES["mp3"]
+        ffmpeg_cmd = [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "wav",
+            "-i",
+            "pipe:0",
+            "-f",
+            "mp3",
+            "-codec:a",
+            "libmp3lame",
+            "-q:a",
+            "2",
+            "pipe:1",
+        ]
+    elif fmt == "opus":
+        if wav_bytes.startswith(b"OggS"):
+            return wav_bytes, SPEECH_FORMAT_MEDIA_TYPES["opus"]
+        ffmpeg_cmd = [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "wav",
+            "-i",
+            "pipe:0",
+            "-f",
+            "ogg",
+            "-codec:a",
+            "libopus",
+            "-b:a",
+            "64k",
+            "-vbr",
+            "on",
+            "pipe:1",
+        ]
+    else:
+        raise ValueError(f"Unsupported audio transcode format: {target_format!r}")
+
+    proc = await asyncio.create_subprocess_exec(
+        *ffmpeg_cmd,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        stdout, stderr = await asyncio.wait_for(proc.communicate(input=wav_bytes), timeout=60.0)
+    except TimeoutError as exc:
+        proc.kill()
+        await proc.wait()
+        raise RuntimeError(f"ffmpeg transcode to {fmt} timed out") from exc
+
+    if proc.returncode != 0 or not stdout:
+        err_detail = stderr.decode("utf-8", errors="replace").strip()[:300]
+        raise RuntimeError(
+            f"ffmpeg transcode to {fmt} failed (rc={proc.returncode}): {err_detail or 'empty output'}"
+        )
+    return stdout, SPEECH_FORMAT_MEDIA_TYPES[fmt]
 
 
 def get_enabled_services() -> dict[str, bool]:
@@ -724,7 +1049,7 @@ async def check_service(name: str, url: str) -> list[dict] | None:
     if is_debug():
         print(f"[ROUTER CHECK] Probing service '{name}' at {url}...", file=sys.stderr)
 
-    if name in ("chat", "embedding", "rerank", "tts"):
+    if name in ("chat", "tiny", "embedding", "rerank", "tts"):
         try:
             models_url = f"{url}/v1/models"
             if is_debug():
@@ -897,6 +1222,7 @@ async def discover_services_background():
 
     if LROUT_MOCK_BACKENDS:
         chat_alias = resolve_service_alias("chat") or "qwen3"
+        tiny_alias = resolve_service_alias("tiny") or "nanbeige4.3-3b"
         model_inventory_list = [
             {
                 "id": chat_alias,
@@ -909,6 +1235,12 @@ async def discover_services_background():
                 "object": "model",
                 "owned_by": "local-inference",
                 "pricing": PRICING_REGISTRY["chat"],
+            },
+            {
+                "id": tiny_alias,
+                "object": "model",
+                "owned_by": "local-inference",
+                "pricing": PRICING_REGISTRY["tiny"],
             },
             {
                 "id": "qwen3",
@@ -968,6 +1300,10 @@ async def discover_services_background():
         model_to_service = {
             chat_alias: "chat",
             f"{chat_alias}-thinking": "chat",
+            tiny_alias: "tiny",
+            "tiny": "tiny",
+            "fast": "tiny",
+            "nanbeige": "tiny",
             "qwen3": "chat",
             "qwen3-thinking": "chat",
             "qwen3-embedding": "embedding",
@@ -978,7 +1314,7 @@ async def discover_services_background():
             "qwen3-tts": "tts",
             "z-image-turbo": "image",
         }
-        for s in ["chat", "embedding", "rerank", "stt", "tts", "image"]:
+        for s in ["chat", "tiny", "embedding", "rerank", "stt", "tts", "image"]:
             available_services.add(s)
         return
 
@@ -1050,8 +1386,21 @@ async def discover_services_background():
         await asyncio.sleep(60.0)
 
 
+def _is_tiny_model_name(model_name: str) -> bool:
+    """Return True when *model_name* targets the configured ``tiny`` backend/aliases."""
+    low = model_name.strip().lower()
+    if not low:
+        return False
+    tiny_alias = resolve_service_alias("tiny").strip().lower()
+    tiny_aliases = {a.strip().lower() for a in resolve_service_secondary_aliases("tiny")}
+    if tiny_alias:
+        tiny_aliases.add(tiny_alias)
+    tiny_aliases.update({"tiny", "fast", "nanbeige"})
+    return low in tiny_aliases or "nanbeige" in low
+
+
 def resolve_target_service(model_name: str) -> str:
-    """Resolve the target service name ('chat', 'embedding', etc.) based on the requested model name."""
+    """Resolve the target service name ('chat', 'tiny', 'embedding', etc.) based on the requested model name."""
     if not model_name:
         default_model = resolve_default_model()
         if default_model and default_model in model_to_service:
@@ -1060,6 +1409,9 @@ def resolve_target_service(model_name: str) -> str:
         if chat_alias and chat_alias in model_to_service:
             return model_to_service[chat_alias]
         return "chat"
+
+    if _is_tiny_model_name(model_name):
+        return "tiny"
 
     # Exact match in inventory
     if model_name in model_to_service:
@@ -2102,7 +2454,7 @@ async def handle_mock_backend(
     if request.url.path in ("/detokenize", "/v1/detokenize"):
         return JSONResponse({"content": "mock detokenized text"})
 
-    if service == "chat":
+    if service in ("chat", "tiny"):
         if is_streaming:
 
             async def sse_gen():
@@ -2151,6 +2503,21 @@ async def handle_mock_backend(
             }
         )
     elif service == "tts":
+        req_fmt = "mp3"
+        if request_content:
+            try:
+                req_json = json.loads(request_content)
+                if isinstance(req_json, dict) and req_json.get("response_format"):
+                    req_fmt = str(req_json["response_format"]).strip().lower()
+            except Exception:
+                pass
+        if req_fmt == "wav":
+            return Response(content=b"RIFF\x24\x00\x00\x00WAVEfmt ", media_type="audio/wav")
+        if req_fmt == "opus":
+            return Response(
+                content=b"OggS_MOCK_OPUS_BYTES",
+                media_type=SPEECH_FORMAT_MEDIA_TYPES["opus"],
+            )
         return Response(content=b"MOCK_AUDIO_DATA_MP3_BYTES", media_type="audio/mpeg")
     elif service == "stt":
         return JSONResponse({"text": "Mock transcribed text."})
@@ -2889,58 +3256,82 @@ async def route_chat(request: Request):
     data: dict[str, Any] | None = None
     chat_alias = resolve_service_alias("chat") or "qwen3"
     model = chat_alias
+    target_svc = "chat"
     try:
-        data = json.loads(body)
-        model = data.get("model", chat_alias)
+        parsed = json.loads(body)
+        if isinstance(parsed, dict):
+            data = parsed
+            model = str(data.get("model") or chat_alias)
+            resolved_svc, _ = resolve_target_service_and_model(model)
+            target_svc = resolved_svc if resolved_svc in ("chat", "tiny") else "chat"
 
-        reasoning_effort = data.get("reasoning_effort")
-        thinking_dict = data.get("thinking")
-        chat_template_kwargs = data.get("chat_template_kwargs")
-        if not isinstance(chat_template_kwargs, dict):
-            chat_template_kwargs = {}
+            if target_svc == "tiny" and not get_enabled_services().get("tiny", False):
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "error": {
+                            "message": "Backend service 'tiny' is disabled in router configuration",
+                            "type": "service_unavailable",
+                        }
+                    },
+                    headers={"Retry-After": "5"},
+                )
 
-        explicit_disable = (
-            reasoning_effort == "none"
-            or chat_template_kwargs.get("enable_thinking") is False
-            or (isinstance(thinking_dict, dict) and thinking_dict.get("enabled") is False)
-        )
+            reasoning_effort = data.get("reasoning_effort")
+            thinking_dict = data.get("thinking")
+            chat_template_kwargs = data.get("chat_template_kwargs")
+            if not isinstance(chat_template_kwargs, dict):
+                chat_template_kwargs = {}
 
-        explicit_enable = (
-            model == "qwen3-thinking"
-            or (isinstance(model, str) and model.endswith("-thinking"))
-            or (
-                isinstance(reasoning_effort, str)
-                and reasoning_effort.lower()
-                in ["minimal", "low", "medium", "high", "xhigh", "true", "enabled"]
+            explicit_disable = (
+                reasoning_effort == "none"
+                or chat_template_kwargs.get("enable_thinking") is False
+                or (isinstance(thinking_dict, dict) and thinking_dict.get("enabled") is False)
             )
-            or (isinstance(thinking_dict, dict) and thinking_dict.get("enabled") is True)
-            or chat_template_kwargs.get("enable_thinking") is True
-        )
 
-        if explicit_disable:
-            chat_template_kwargs["enable_thinking"] = False
-        elif explicit_enable:
-            chat_template_kwargs["enable_thinking"] = True
-        else:
-            # Default to True for chat service routes so reasoning models retain CoT scratchpad
-            chat_template_kwargs["enable_thinking"] = True
+            explicit_enable = (
+                model == "qwen3-thinking"
+                or (isinstance(model, str) and model.endswith("-thinking"))
+                or (
+                    isinstance(reasoning_effort, str)
+                    and reasoning_effort.lower()
+                    in ["minimal", "low", "medium", "high", "xhigh", "true", "enabled"]
+                )
+                or (isinstance(thinking_dict, dict) and thinking_dict.get("enabled") is True)
+                or chat_template_kwargs.get("enable_thinking") is True
+            )
 
-        if model == "qwen3-thinking" or (isinstance(model, str) and model.endswith("-thinking")):
-            if model == "qwen3-thinking":
-                data["model"] = "qwen3"
+            if explicit_disable:
+                chat_template_kwargs["enable_thinking"] = False
+            elif explicit_enable:
+                chat_template_kwargs["enable_thinking"] = True
+            elif target_svc == "tiny":
+                # iGPU tiny utility model defaults thinking off unless explicitly enabled.
+                chat_template_kwargs["enable_thinking"] = False
             else:
-                data["model"] = model[:-9]
+                # Default to True for chat service routes so reasoning models retain CoT scratchpad
+                chat_template_kwargs["enable_thinking"] = True
 
-        data["chat_template_kwargs"] = chat_template_kwargs
-        body = json.dumps(data).encode("utf-8")
+            if target_svc == "tiny" and model.strip().lower() in ("tiny", "fast", "nanbeige"):
+                data["model"] = resolve_service_alias("tiny") or "nanbeige4.3-3b"
+            elif model == "qwen3-thinking" or (
+                isinstance(model, str) and model.endswith("-thinking")
+            ):
+                if model == "qwen3-thinking":
+                    data["model"] = "qwen3"
+                else:
+                    data["model"] = model[:-9]
+
+            data["chat_template_kwargs"] = chat_template_kwargs
+            body = json.dumps(data).encode("utf-8")
     except Exception:
         pass
     agent = extract_request_agent(request, data)
     return await proxy_request(
-        f"{config['chat']}/v1/chat/completions",
+        f"{config[target_svc]}/v1/chat/completions",
         request,
         content=body,
-        service="chat",
+        service=target_svc,
         model=model,
         agent=agent,
     )
@@ -2998,14 +3389,14 @@ async def route_stt(request: Request):
     config = resolve_config()
     inf_path = config.get("stt_api_path", "/v1/audio/transcriptions")
     agent = extract_request_agent(request)
-    model = "whisper-1"
+    model = resolve_service_alias("stt") or "whisper-1"
     body_bytes = b""
     try:
         body_bytes = await request.body()
         form = await request.form()
         model_form = form.get("model")
-        if isinstance(model_form, str):
-            model = model_form
+        if isinstance(model_form, str) and model_form.strip():
+            model = model_form.strip()
     except Exception:
         pass
     return await proxy_request(
@@ -3021,25 +3412,209 @@ async def route_stt(request: Request):
 @app.post("/v1/audio/speech")
 async def route_tts(request: Request):
     config = resolve_config()
+    voice_cfg = resolve_voice_config()
     default_model = resolve_service_alias("tts") or "kokoro"
     model = default_model
-    body = None
+    body = await request.body()
     data: dict[str, Any] | None = None
     try:
-        body = await request.body()
-        data = json.loads(body)
-        model = data.get("model") or default_model
+        parsed = json.loads(body)
+        if isinstance(parsed, dict):
+            data = parsed
+            model = str(data.get("model") or default_model)
     except Exception:
         pass
+
     agent = extract_request_agent(request, data)
-    return await proxy_request(
-        f"{config['tts']}/v1/audio/speech",
-        request,
-        content=body,
-        service="tts",
-        model=model,
-        agent=agent,
-    )
+    if not get_enabled_services().get("tts", True):
+        return JSONResponse(
+            status_code=503,
+            content={
+                "error": {
+                    "message": "Backend service 'tts' is disabled in router configuration",
+                    "type": "service_unavailable",
+                }
+            },
+            headers={"Retry-After": "5"},
+        )
+
+    if data is None:
+        return await proxy_request(
+            f"{config['tts']}/v1/audio/speech",
+            request,
+            content=body,
+            service="tts",
+            model=model,
+            agent=agent,
+        )
+
+    raw_fmt = data.get("response_format")
+    target_fmt = (str(raw_fmt).strip().lower() if raw_fmt is not None else "wav") or "wav"
+    supported = {
+        str(f).strip().lower()
+        for f in (voice_cfg.get("supported_formats") or ["wav", "mp3", "opus"])
+    }
+    if target_fmt not in supported or target_fmt not in SPEECH_FORMAT_MEDIA_TYPES:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "error": {
+                    "message": (
+                        f"Unsupported response_format {target_fmt!r}; "
+                        f"supported formats: {sorted(supported)}"
+                    ),
+                    "type": "invalid_request_error",
+                }
+            },
+        )
+
+    resolved_voice, _lang = resolve_speech_voice(data, voice_cfg)
+    data["voice"] = resolved_voice
+
+    if LROUT_MOCK_BACKENDS:
+        data["response_format"] = target_fmt
+        mock_body = json.dumps(data).encode("utf-8")
+        return await proxy_request(
+            f"{config['tts']}/v1/audio/speech",
+            request,
+            content=mock_body,
+            service="tts",
+            model=model,
+            agent=agent,
+        )
+
+    if "tts" not in available_services:
+        print(
+            "[ROUTER] Backend 'tts' not yet available — returning 503 (Retry-After: 5s)",
+            file=sys.stderr,
+        )
+        return JSONResponse(
+            status_code=503,
+            content={
+                "error": {
+                    "message": "Backend service 'tts' is not available yet — retry shortly",
+                    "type": "service_unavailable",
+                }
+            },
+            headers={"Retry-After": "5"},
+        )
+
+    # Always ask backend TTS for WAV when transcoding to mp3/opus so both
+    # WAV-only engines (pocket-tts-cpp) and multi-format engines behave identically.
+    forward_payload = dict(data)
+    forward_payload["response_format"] = "wav"
+    forward_body = json.dumps(forward_payload).encode("utf-8")
+    target_url = f"{config['tts']}/v1/audio/speech"
+
+    start_time = time.perf_counter()
+    _increment_active_call(agent, "tts", model, False)
+    try:
+        read_timeout_val = resolve_service_timeout("tts")
+        connect_timeout_val = resolve_connect_timeout()
+        req_timeout = httpx.Timeout(
+            timeout=read_timeout_val,
+            connect=connect_timeout_val,
+            read=read_timeout_val,
+            write=60.0,
+            pool=10.0,
+        )
+        headers = {
+            k: v
+            for k, v in request.headers.items()
+            if k.lower() not in ("host", "content-length", "accept-encoding")
+        }
+        headers["content-type"] = "application/json"
+        resp = await client.post(
+            target_url,
+            headers=headers,
+            content=forward_body,
+            params=request.query_params,
+            timeout=req_timeout,
+        )
+        if resp.status_code >= 400:
+            elapsed = time.perf_counter() - start_time
+            await process_response_usage(
+                agent=agent,
+                service="tts",
+                model=model,
+                is_sse=False,
+                response_body=resp.content,
+                request_body=forward_body,
+                is_streaming=False,
+                status_code=resp.status_code,
+                duration=elapsed,
+            )
+            return Response(
+                content=resp.content,
+                status_code=resp.status_code,
+                media_type=resp.headers.get("content-type"),
+            )
+
+        out_bytes, out_media = await transcode_wav_audio(resp.content, target_fmt)
+        elapsed = time.perf_counter() - start_time
+        await process_response_usage(
+            agent=agent,
+            service="tts",
+            model=model,
+            is_sse=False,
+            response_body=out_bytes,
+            request_body=forward_body,
+            is_streaming=False,
+            status_code=resp.status_code,
+            duration=elapsed,
+        )
+        return Response(
+            content=out_bytes,
+            status_code=resp.status_code,
+            media_type=out_media,
+        )
+    except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+        elapsed = time.perf_counter() - start_time
+        await process_response_usage(
+            agent=agent,
+            service="tts",
+            model=model,
+            is_sse=False,
+            response_body=b"",
+            request_body=forward_body,
+            is_streaming=False,
+            status_code=502,
+            duration=elapsed,
+        )
+        return JSONResponse(
+            status_code=502,
+            content={
+                "error": {
+                    "message": f"Local service backend ({target_url}) is currently offline or unreachable. {exc}",
+                    "type": "gateway_error",
+                    "code": 502,
+                }
+            },
+        )
+    except Exception as exc:
+        elapsed = time.perf_counter() - start_time
+        await process_response_usage(
+            agent=agent,
+            service="tts",
+            model=model,
+            is_sse=False,
+            response_body=b"",
+            request_body=forward_body,
+            is_streaming=False,
+            status_code=502,
+            duration=elapsed,
+        )
+        return JSONResponse(
+            status_code=502,
+            content={
+                "error": {
+                    "message": f"TTS synthesis/transcoding error: {exc}",
+                    "type": "tts_error",
+                }
+            },
+        )
+    finally:
+        _decrement_active_call(agent, "tts", model, False)
 
 
 @app.get("/v1/audio/voices")
@@ -3092,25 +3667,41 @@ async def route_image(request: Request):
 @app.post("/v1/completions")
 @app.post("/completion")
 async def route_completions(request: Request):
-    """Routes completions / completion requests to the chat service."""
+    """Routes completions / completion requests to the chat or tiny service."""
     config = resolve_config()
     path = request.url.path
     chat_alias = resolve_service_alias("chat") or "qwen3"
     model = chat_alias
+    target_svc = "chat"
     body = None
     data: dict[str, Any] | None = None
     try:
         body = await request.body()
-        data = json.loads(body)
-        model = data.get("model", chat_alias)
+        parsed = json.loads(body)
+        if isinstance(parsed, dict):
+            data = parsed
+            model = str(data.get("model") or chat_alias)
+            resolved_svc, _ = resolve_target_service_and_model(model)
+            target_svc = resolved_svc if resolved_svc in ("chat", "tiny") else "chat"
+            if target_svc == "tiny" and not get_enabled_services().get("tiny", False):
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "error": {
+                            "message": "Backend service 'tiny' is disabled in router configuration",
+                            "type": "service_unavailable",
+                        }
+                    },
+                    headers={"Retry-After": "5"},
+                )
     except Exception:
         pass
     agent = extract_request_agent(request, data)
     return await proxy_request(
-        f"{config['chat']}{path}",
+        f"{config[target_svc]}{path}",
         request,
         content=body,
-        service="chat",
+        service=target_svc,
         model=model,
         agent=agent,
     )

@@ -31,6 +31,7 @@ def test_canonical_router_yml_loads_all_backends(monkeypatch: pytest.MonkeyPatch
 
     resolved = router_mod.resolve_config()
     assert resolved["chat"] == "http://127.0.0.1:20080"
+    assert resolved["tiny"] == "http://127.0.0.1:20081"
     assert resolved["embedding"] == "http://127.0.0.1:20082"
     assert resolved["rerank"] == "http://127.0.0.1:20086"
     assert resolved["stt"] == "http://127.0.0.1:20090"
@@ -42,6 +43,7 @@ def test_canonical_router_yml_loads_all_backends(monkeypatch: pytest.MonkeyPatch
     enabled = router_mod.get_enabled_services()
     assert enabled == {
         "chat": True,
+        "tiny": False,
         "embedding": True,
         "rerank": False,
         "stt": True,
@@ -49,11 +51,18 @@ def test_canonical_router_yml_loads_all_backends(monkeypatch: pytest.MonkeyPatch
         "image": False,
     }
     assert router_mod.resolve_service_alias("chat") == "qwen3.8-flash-next"
+    assert router_mod.resolve_service_alias("tiny") == "nanbeige4.3-3b"
     assert router_mod.resolve_service_alias("embedding") == "qwen3-embedding"
     assert router_mod.resolve_service_alias("tts") == "kokoro"
     assert router_mod.resolve_service_timeout("image") == 900.0
     assert router_mod.resolve_service_timeout("chat") == 600.0
+    assert router_mod.resolve_service_timeout("tiny") == 120.0
     assert router_mod.resolve_default_model() == "qwen3.8-flash-next"
+
+    voice_cfg = router_mod.resolve_voice_config()
+    assert voice_cfg["default_language"] == "en"
+    assert voice_cfg["auto_detect"] is True
+    assert set(voice_cfg["supported_formats"]) >= {"wav", "mp3", "opus"}
 
 
 def test_router_yml_custom_file_and_env_override(
@@ -163,6 +172,10 @@ def test_router_health_exposes_backend_details_without_api_paths(
         assert details["chat"]["port"] == 20080
         assert details["chat"]["enabled"] is True
         assert details["chat"]["alias"] == "qwen3.8-flash-next"
+        assert details["tiny"]["port"] == 20081
+        assert details["tiny"]["enabled"] is False
+        assert details["tiny"]["status"] == "disabled"
+        assert details["tiny"]["alias"] == "nanbeige4.3-3b"
         assert details["rerank"]["enabled"] is False
         assert details["rerank"]["status"] == "disabled"
         assert details["image"]["enabled"] is False
