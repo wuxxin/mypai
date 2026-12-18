@@ -144,6 +144,17 @@ describe("moodTableMarkdown (the principal's table format)", () => {
     expect(lines[3]).toContain("-1");
     expect(md).not.toContain("| 4 |"); // the core H value never enters the table
   });
+  test("day attribution (2026-12-18): an evening review run past midnight lands on the day it reviews; ts stays true", () => {
+    const e = logEntry(parseEntry("PR+3") as never, "interview", "2026-11-30"); // --review evening before 06:00 → previous date
+    expect(e.day).toBe("2026-11-30");
+    expect(new Date(e.ts).toISOString().slice(0, 10)).not.toBe("2026-11-30"); // the true timestamp is untouched (freshness keeps reading it)
+    const md = moodTableMarkdown(readLog());
+    const row = md.split("\n").find((l) => l.startsWith("| 2026-11-30"));
+    expect(row).toBeDefined();
+    expect(row!.split("|").map((c) => c.trim())).toEqual([
+      "", "2026-11-30", "", "", "", "", "", "", "", "", "", "", "", "+3", "", "",
+    ]);
+  });
 });
 
 describe("migrateScale (the retired 1–5 journal)", () => {

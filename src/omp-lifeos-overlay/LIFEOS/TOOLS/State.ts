@@ -30,6 +30,9 @@
  *   bun State.ts log "H-1 slept badly"      # same scale on the core dimensions
  *   bun State.ts log "W"                    # reset workout freshness
  *   bun State.ts log "H+1" --source interview
+ *   bun State.ts log "E+1 M+2" --review evening   # journal attribution: an evening review run after
+ *                                       # 00:00 lands on the PREVIOUS day (the evening it reviews);
+ *                                       # --review morning is today. ts stays true — only mood-md uses `day`.
  *   bun State.ts migrate-scale              # one-time 1-5 → signed conversion of stored data
  *   bun State.ts reset W|K                  # same as bare-letter log
  *   bun State.ts current [--json]           # snapshot, human or JSON
@@ -121,6 +124,7 @@ export interface StateEntry {
   raw?: number; // pre-clamp value when it differed
   scale?: "signed"; // present once migrateScale converted this entry from the retired 1-5 journal
   note?: string;
+  day?: string; // journal date (YYYY-MM-DD) for an evening review run past midnight; ts stays true
   source: string; // manual | interview | signal | import
 }
 
@@ -270,7 +274,7 @@ export function freshnessTier(dim: string, ts: string, now: Date = new Date()): 
   return age <= (spec.freshH ?? 24) ? "fresh" : age <= (spec.staleH ?? 72) ? "aging" : "stale";
 }
 
-export function logEntry(parsed: ParsedEntry, source: string): StateEntry {
+export function logEntry(parsed: ParsedEntry, source: string, day?: string): StateEntry {
   const spec = DIMENSIONS[parsed.dim];
   invariant(spec, `dim ${parsed.dim} not in roster`);
   invariant(
@@ -288,6 +292,7 @@ export function logEntry(parsed: ParsedEntry, source: string): StateEntry {
     ...(spec.kind === "rating" ? { scale: "signed" as const } : {}), // the journal's scale, stated per entry
     ...(parsed.raw !== undefined ? { raw: parsed.raw } : {}),
     ...(parsed.note ? { note: parsed.note } : {}),
+    ...(day ? { day } : {}), // journal date for an evening review crossing midnight; ts stays true
     source,
   };
   appendFileSync(logPath(), JSON.stringify(entry) + "\n");
@@ -322,7 +327,7 @@ export function moodTableMarkdown(entries: StateEntry[]): string {
   const byDay = new Map<string, Record<string, number>>();
   for (const e of entries) {
     if (e.value === null || !(e.dim in MOOD_COLUMNS)) continue; // the twelve protocol columns only
-    const day = new Date(e.ts).toLocaleDateString("sv"); // local-time ISO date, as the protocol logs it
+    const day = e.day ?? new Date(e.ts).toLocaleDateString("sv"); // explicit attribution wins (evening review past midnight)
     const row = byDay.get(day) ?? {};
     row[e.dim] = e.value; // chronological log — last write per day wins
     byDay.set(day, row);
@@ -468,7 +473,21 @@ if (import.meta.main) {
   const [cmd, ...rest] = process.argv.slice(2);
   const srcIdx = rest.indexOf("--source");
   const source = srcIdx >= 0 ? rest[srcIdx + 1] : "manual";
-  const args = srcIdx >= 0 ? [...rest.slice(0, srcIdx), ...rest.slice(srcIdx + 2)] : rest;
+  let args = srcIdx >= 0 ? [...rest.slice(0, srcIdx), ...rest.slice(srcIdx + 2)] : rest;
+  // --review evening|morning: which calendar day the entry belongs to in mood-md. An evening review
+  // run after midnight reviews yesterday's evening, so it attributes to the previous local date
+  // (principal rule 2026-12-18); ts stays the true timestamp for freshness and statusline.
+  const revIdx = args.indexOf("--review");
+  let journalDay: string | undefined;
+  if (revIdx >= 0) {
+    const kind = args[revIdx + 1];
+    if (kind !== "evening" && kind !== "morning") {
+      console.error(`--review takes evening|morning, got "${kind ?? ""}"`);
+      process.exit(1);
+    }
+    if (kind === "evening" && new Date().getHours() < 6) journalDay = new Date(Date.now() - 86_400_000).toLocaleDateString("sv");
+    args = [...args.slice(0, revIdx), ...args.slice(revIdx + 2)];
+  }
 
   switch (cmd) {
     case "log": {
@@ -479,7 +498,7 @@ if (import.meta.main) {
         process.exit(1);
       }
       for (const p of parsed) {
-        const entry = logEntry(p, source);
+        const entry = logEntry(p, source, journalDay);
         const spec = DIMENSIONS[entry.dim];
         if (spec.kind === "freshness" && entry.value === null) {
           console.log(`${entry.dim} (${spec.name}) reset`);
