@@ -122,9 +122,9 @@ class InboundRouter:
 
     async def _read_live_mesh_peers(self) -> list[dict[str, Any]]:
         """Deterministic 0-LLM probe of omp daemon.sock roster for /status (never wakes an LLM)."""
-        from mypai.gateway.overview import read_omp_mesh_peers
+        from mypai.omp_mesh import probe_mesh_peers
 
-        return await read_omp_mesh_peers(self._cfg.omp_daemon_dir, build_label="gateway-status")
+        return await probe_mesh_peers(self._cfg.omp_daemon_dir, build_label="gateway-status")
 
     async def _lookup_messenger_ref(self, ts: int) -> dict[str, Any] | None:
         """Look up a Signal sent_ts in principal_message_refs across 'messenger' and 'signal'."""
