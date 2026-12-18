@@ -208,6 +208,15 @@ def _extra_units_for_target(target: str) -> tuple[str, ...]:
     return (target,)
 
 
+def _unit_belongs_to_target(uid: str, target: str) -> bool:
+    """Filter out transitive user-session units (basic.target, dbus.socket, gpg-agent.*, etc.)."""
+    if target == DEFAULT_TARGET:
+        return uid.startswith(("mypai", "syncthing"))
+    if target == LOCAL_INFERENCE_TARGET:
+        return uid.startswith("local-")
+    return True
+
+
 async def collect_mypai_units(
     *,
     target: str = DEFAULT_TARGET,
@@ -223,7 +232,11 @@ async def collect_mypai_units(
         "--plain",
         "--no-legend",
     )
-    discovered = parse_dependencies_output(out_dep) if rc_dep == 0 else []
+    discovered = [
+        uid
+        for uid in (parse_dependencies_output(out_dep) if rc_dep == 0 else [])
+        if _unit_belongs_to_target(uid, resolved_target)
+    ]
 
     ordered_ids: list[str] = []
     seen: set[str] = set()

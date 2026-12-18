@@ -1558,13 +1558,20 @@ async def test_desktop_bridge_parameterized_mypai_proc_inference_host_and_unpark
         assert r_ih.json()["s3_hook"]["installed"] is True
 
     # Also verify collect_local_inference_units passes local-inference.target to systemctl
+    # and filters out transitive session sockets/targets like dbus.socket / basic.target.
     seen_targets: list[str] = []
+    shown_units: list[str] = []
 
     async def fake_runner(*args: str) -> tuple[int, str, str]:
         if args[0] == "list-dependencies":
             seen_targets.append(args[1])
-            return 0, "local-inference.target\n  local-router.service\n", ""
+            return (
+                0,
+                "local-inference.target\n  local-router.service\n  basic.target\n  dbus.socket\n  pipewire.socket\n",
+                "",
+            )
         if args[0] == "show":
+            shown_units.extend(a for a in args[1:] if not a.startswith("--"))
             return (
                 0,
                 "Id=local-router.service\nDescription=Local Router\nLoadState=loaded\n"
@@ -1575,6 +1582,9 @@ async def test_desktop_bridge_parameterized_mypai_proc_inference_host_and_unpark
 
     inf_u = await insp_mod.collect_local_inference_units(runner=fake_runner)
     assert seen_targets == ["local-inference.target"]
+    assert "dbus.socket" not in shown_units
+    assert "pipewire.socket" not in shown_units
+    assert "basic.target" not in shown_units
     assert inf_u["ok"] is True
     assert inf_u["services"][0]["id"] == "local-router.service"
 
