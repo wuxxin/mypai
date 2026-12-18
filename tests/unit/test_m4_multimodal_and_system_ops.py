@@ -480,15 +480,35 @@ async def test_router_vision_adds_and_removes_eyes_for_signal_and_syncthing(tmp_
 
 
 def test_system_ops_allowlists_and_git_highlighting() -> None:
+    from mypai.desktop.system_ops import UPGRADE_TARGET_PLAN
+
     assert normalize_restart_unit("mypai-gateway") == "mypai-gateway.service"
     assert normalize_restart_unit("mypai.target") == "mypai.target"
-    assert "mypai-gateway.service" in ALLOWED_RESTART_UNITS
+    assert normalize_restart_unit("local-inference.target") == "local-inference.target"
+    assert normalize_restart_unit("local-chat-strata") == "local-chat-strata.service"
+    assert normalize_restart_unit("local-router") == "local-router.service"
+    for unit in (
+        "mypai-gateway.service",
+        "local-inference.target",
+        "local-router.service",
+        "local-chat-strata.service",
+        "local-embedding.service",
+        "local-stt.service",
+        "local-tts.service",
+        "local-rerank.service",
+        "local-image.service",
+    ):
+        assert unit in ALLOWED_RESTART_UNITS
     with pytest.raises(ValueError):
         normalize_restart_unit("sshd.service")
 
     assert normalize_upgrade_target(None) == "mypai"
+    assert normalize_upgrade_target("local-inference") == "local-inference"
     assert normalize_upgrade_target("ALL") == "all"
     assert "mypai" in ALLOWED_UPGRADE_TARGETS
+    assert "local-inference" in ALLOWED_UPGRADE_TARGETS
+    assert "local-inference" in UPGRADE_TARGET_PLAN["all"][0]
+    assert "local-inference.target" in UPGRADE_TARGET_PLAN["all"][1]
     with pytest.raises(ValueError):
         normalize_upgrade_target("../../etc")
 
@@ -496,7 +516,7 @@ def test_system_ops_allowlists_and_git_highlighting() -> None:
         [
             " M mypai.yml",
             " M src/mypai/gateway/api.py",
-            " M submodules/agents-shared/scripts/sandbox-ctl",
+            " M bin/sandbox-ctl",
             "?? config/gateway.yml",
         ]
     )
@@ -638,9 +658,8 @@ async def test_system_ops_manager_preflight_validates_repo_manifests(
     from mypai.desktop import system_ops as sysops_mod
 
     repo_root = Path(__file__).resolve().parent.parent.parent
-    repo_sctl = repo_root / "submodules" / "agents-shared" / "scripts" / "sandbox-ctl"
-    if not repo_sctl.is_file():
-        pytest.skip("submodules/agents-shared not checked out")
+    repo_sctl = repo_root / "bin" / "sandbox-ctl"
+    assert repo_sctl.is_file()
     monkeypatch.setattr(sysops_mod, "_find_host_sandbox_ctl", lambda _source_dir=None: repo_sctl)
     mgr = SystemOpsManager(enabled=True, upgrade_source=repo_root)
     pf = await mgr.preflight("upgrade", "mypai")
@@ -648,3 +667,18 @@ async def test_system_ops_manager_preflight_validates_repo_manifests(
     assert pf["target"] == "mypai"
     assert pf["valid"] is True
     assert "mypai.yml: OK" in pf["validate_output"]
+
+    pf_inf = await mgr.preflight("upgrade", "local-inference")
+    assert pf_inf["ok"] is True
+    assert pf_inf["target"] == "local-inference"
+    assert pf_inf["valid"] is True
+    assert "local-inference.yml: OK" in pf_inf["validate_output"]
+
+    script = mgr._build_detached_upgrade_script(
+        target="local-inference",
+        source_dir=repo_root,
+        approval_id="AP-INF",
+    )
+    assert f"{repo_sctl} scriptcopy" in script
+    assert "install local-inference" in script
+    assert "systemctl --user restart local-inference.target" in script

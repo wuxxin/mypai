@@ -31,9 +31,7 @@ except ImportError:
     gguf = None
 
 
-# ==============================================================================
-# DEFAULT CONFIGURATION FOR BENCHMARK CONTEXT
-# ==============================================================================
+# Default configuration for benchmark context
 DEFAULT_REPO = "https://github.com/NousResearch/hermes-agent.git"
 DEFAULT_COMMIT = "a91b1c8b318ed56cda41d9043b237144facc0e96"
 DEFAULT_TARGET_TOKENS = 44500
@@ -84,9 +82,7 @@ Examples:
     sys.exit(exit_code)
 
 
-# ==============================================================================
-# MTP MERGING LOGIC
-# ==============================================================================
+# MTP merging logic
 def run_merge_mtp(base_path: str, mtp_path: str, out_path: str) -> None:
     if gguf is None or np is None:
         print(
@@ -191,9 +187,7 @@ def run_merge_mtp(base_path: str, mtp_path: str, out_path: str) -> None:
     print(f"Successfully merged GGUF model written to: {out_path}")
 
 
-# ==============================================================================
-# BENCHMARK CONTEXT LOGIC
-# ==============================================================================
+# Benchmark context logic
 def setup_temp_repo(repo_url: str, commit_hash: str, temp_dir: str) -> None:
     if os.path.exists(temp_dir):
         shutil.rmtree(temp_dir, ignore_errors=True)
@@ -362,9 +356,7 @@ def run_benchmark_context(args: argparse.Namespace) -> None:
         cleanup_temp_repo(temp_dir)
 
 
-# ==============================================================================
-# HINDSIGHT CONTEXT LOGIC
-# ==============================================================================
+# Hindsight context logic
 def download_text(url: str) -> str:
     import urllib.request
 
@@ -422,9 +414,7 @@ def run_hindsight_context(output_path: str) -> None:
     )
 
 
-# ==============================================================================
-# MAIN ENTRYPOINT
-# ==============================================================================
+# Main entrypoint
 def main() -> None:
     if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help", "help"):
         print_usage(exit_code=0 if len(sys.argv) >= 2 and sys.argv[1] in ("-h", "--help") else 1)

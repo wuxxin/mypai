@@ -1,0 +1,400 @@
+schema_version: 2
+name: local-inference
+engine: auto
+persistent_home: ~/.local/sandbox/local-inference
+host_seeds: []
+
+slices:
+  local-inference:
+    description: "Local Inference Resource Envelope"
+
+targets:
+  local-inference:
+    description: "Local Inference Stack"
+    wanted_by:
+      - default.target
+
+general:
+  capabilities:
+    network: true
+    xdg_runtime: false
+    ssh_auth: false
+    wayland: false
+    x11: false
+    audio: false
+    dbus: false
+    systemd: false
+    hardware: false
+    ipc_share: false
+    pid_share: false
+    keepassxc_browser_socket: false
+    user_podman: false
+    kvm: false
+  mounts:
+    extra: []
+  env:
+    XDG_DATA_HOME: $HOME/.local/share
+    XDG_CONFIG_HOME: $HOME/.config
+    XDG_STATE_HOME: $HOME/.local/state
+    XDG_CACHE_HOME: $HOME/.cache
+
+hooks:
+  run_uninstall_before_install: false
+  host_install:
+    - 'mkdir -p "$HOME/.local/bin" "$HOME/.config/mypai/inference" "$HOME/.local/sandbox/local-inference/.local/bin" "$HOME/.local/sandbox/local-inference/.local/share/mypai/src" "$HOME/.local/sandbox/local-inference/.config/mypai/inference" "$HOME/.local/sandbox/local-inference/.local/state/local-router" "$HOME/.local/sandbox/local-inference/.local/state/strata/spill"'
+    - 'rm -rf "$HOME/.local/sandbox/local-inference/.local/share/mypai/src/mypai" && cp -rf "${LAUNCHER_INSTALL_SOURCE:-.}/src/mypai" "$HOME/.local/sandbox/local-inference/.local/share/mypai/src/mypai" && find "$HOME/.local/sandbox/local-inference/.local/share/mypai/src/mypai" -type d -name __pycache__ -exec rm -rf {} +'
+    - 'if [ -d "${LAUNCHER_INSTALL_SOURCE:-.}/config/inference" ]; then cp -rf "${LAUNCHER_INSTALL_SOURCE:-.}/config/inference/." "$HOME/.config/mypai/inference/" && cp -rf "${LAUNCHER_INSTALL_SOURCE:-.}/config/inference/." "$HOME/.local/sandbox/local-inference/.config/mypai/inference/"; fi'
+    - 'for s in local-router strata-launcher kokoro-ctl local-download; do if [ -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/$s" ]; then cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/$s" "$HOME/.local/bin/$s" && chmod +x "$HOME/.local/bin/$s" && cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/$s" "$HOME/.local/sandbox/local-inference/.local/bin/$s" && chmod +x "$HOME/.local/sandbox/local-inference/.local/bin/$s"; fi; done'
+    - 'if [ -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/strata-sleep-hook" ]; then cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/strata-sleep-hook" "$HOME/.local/bin/strata-sleep-hook" && chmod +x "$HOME/.local/bin/strata-sleep-hook"; fi'
+
+services:
+  local-router:
+    enabled: true
+    description: "Local Inference Router & Usage Gateway (:21080)"
+    cmd: $HOME/.local/bin/local-router
+    workdir: $HOME
+    slice: local-inference.slice
+    capabilities:
+      hardware: false
+      ipc_share: false
+    mounts:
+      extra:
+        - src: ~/.local/sandbox/local-inference/.config/mypai/inference
+          dst: ~/.config/mypai/inference
+          ro: true
+    env:
+      LOCAL_ROUTER_CONFIG: $HOME/.config/mypai/inference/router.yml
+      LROUT_HOST: "127.0.0.1"
+      LROUT_PORT: "21080"
+    unit:
+      after:
+        - local-chat-strata.service
+        - local-embedding.service
+        - local-stt.service
+        - local-tts.service
+      wants:
+        - local-chat-strata.service
+        - local-embedding.service
+        - local-stt.service
+        - local-tts.service
+      part_of:
+        - local-inference.target
+      wanted_by:
+        - local-inference.target
+    systemd:
+      restart: always
+      restart_sec: "5"
+      timeout_stop_sec: "30"
+      protect_proc: invisible
+      restrict_namespaces: yes
+      restrict_suidsgid: yes
+      system_call_architectures: native
+
+  local-chat-strata:
+    enabled: true
+    description: "Local Strata Chat & Vision Inference Service (Qwen3.8-Flash-Next, :20080)"
+    cmd: $HOME/.local/bin/strata-launcher
+    args:
+      - "--config"
+      - "$HOME/.config/mypai/inference/strata.json"
+      - "--host"
+      - "127.0.0.1"
+      - "--port"
+      - "20080"
+    workdir: $HOME
+    slice: local-inference.slice
+    capabilities:
+      hardware: true
+      ipc_share: true
+    mounts:
+      extra:
+        - src: ~/.local/sandbox/local-inference/.config/mypai/inference
+          dst: ~/.config/mypai/inference
+          ro: true
+        - src: /opt/rocm
+          dst: /opt/rocm
+          ro: true
+        - src: /data/public/machine-learning
+          dst: /data/public/machine-learning
+          ro: true
+        - src: $XDG_RUNTIME_DIR/local-inference
+          dst: $XDG_RUNTIME_DIR/local-inference
+          ro: false
+          create: true
+    env:
+      HIP_VISIBLE_DEVICES: "0"
+      STRATA_CONFIG: $HOME/.config/mypai/inference/strata.json
+      STRATA_HIPBLASLT_TUNING: $HOME/.config/mypai/inference/strata-hipblaslt.txt
+      STRATA_RECLAIM_MARKER: $XDG_RUNTIME_DIR/local-inference/strata-reclaimed
+      LCHAT_STRATA_IDLE_CACHE_CLEAR: "3600"
+    unit:
+      part_of:
+        - local-inference.target
+      wanted_by:
+        - local-inference.target
+      start_limit_interval_sec: "120"
+      start_limit_burst: 3
+    systemd:
+      restart: on-failure
+      restart_sec: "30"
+      timeout_start_sec: "600"
+      timeout_stop_sec: "60"
+      runtime_directory: local-inference
+      runtime_directory_preserve: yes
+      limit_memlock: infinity
+      limit_as: infinity
+      limit_data: infinity
+      limit_rss: infinity
+      limit_stack: infinity
+      memory_max: infinity
+      memory_high: infinity
+      memory_swap_max: infinity
+      tasks_max: infinity
+      protect_proc: invisible
+      restrict_namespaces: yes
+      restrict_suidsgid: yes
+      system_call_architectures: native
+
+  local-embedding:
+    enabled: true
+    description: "Local Embedding Server (Qwen3-Embedding-0.6B, iGPU Vulkan0, :20082)"
+    cmd: /usr/bin/llama-server
+    args:
+      - "--model"
+      - "/data/public/machine-learning/models/embedding/Qwen3-Embedding-0.6B-Q8_0.gguf"
+      - "--embeddings"
+      - "--pooling"
+      - "last"
+      - "--embd-normalize"
+      - "2"
+      - "--cache-type-k"
+      - "q8_0"
+      - "--cache-type-v"
+      - "q8_0"
+      - "--ctx-size"
+      - "8192"
+      - "--batch-size"
+      - "8192"
+      - "--ubatch-size"
+      - "1024"
+      - "--threads"
+      - "4"
+      - "--parallel"
+      - "1"
+      - "--n-gpu-layers"
+      - "999"
+      - "--alias"
+      - "qwen3-embedding"
+      - "--device"
+      - "Vulkan0"
+      - "--host"
+      - "127.0.0.1"
+      - "--port"
+      - "20082"
+    workdir: $HOME
+    slice: local-inference.slice
+    capabilities:
+      hardware: true
+    mounts:
+      extra:
+        - src: /data/public/machine-learning
+          dst: /data/public/machine-learning
+          ro: true
+    unit:
+      part_of:
+        - local-inference.target
+      wanted_by:
+        - local-inference.target
+    systemd:
+      restart: on-failure
+      restart_sec: "10"
+      timeout_stop_sec: "30"
+      protect_proc: invisible
+      restrict_namespaces: yes
+      restrict_suidsgid: yes
+      system_call_architectures: native
+
+  local-stt:
+    enabled: true
+    description: "Local Speech-to-Text Server (whisper-server, iGPU Vulkan0, :20090)"
+    cmd: /usr/bin/whisper-server
+    args:
+      - "--model"
+      - "/data/public/machine-learning/models/speech-to-text/ggml-large-v3-turbo-q5_0.bin"
+      - "--host"
+      - "127.0.0.1"
+      - "--port"
+      - "20090"
+      - "--threads"
+      - "8"
+      - "--inference-path"
+      - "/v1/audio/transcriptions"
+      - "--convert"
+      - "--flash-attn"
+      - "--language"
+      - "auto"
+      - "--device"
+      - "0"
+    workdir: $HOME
+    slice: local-inference.slice
+    capabilities:
+      hardware: true
+    mounts:
+      extra:
+        - src: /data/public/machine-learning
+          dst: /data/public/machine-learning
+          ro: true
+    unit:
+      part_of:
+        - local-inference.target
+      wanted_by:
+        - local-inference.target
+    systemd:
+      restart: on-failure
+      restart_sec: "10"
+      timeout_stop_sec: "30"
+      protect_proc: invisible
+      restrict_namespaces: yes
+      restrict_suidsgid: yes
+      system_call_architectures: native
+
+  local-tts:
+    enabled: true
+    description: "Local Text-to-Speech Server (kokoro-onnx CPU, :20095)"
+    cmd: $HOME/.local/bin/kokoro-ctl
+    args:
+      - "--server"
+      - "--model-dir"
+      - "/data/public/machine-learning/models/text-to-speech/kokoro-onnx"
+      - "--host"
+      - "127.0.0.1"
+      - "--port"
+      - "20095"
+      - "--threads"
+      - "8"
+      - "--default-voice"
+      - "df_victoria"
+      - "--default-voice-en"
+      - "af_heart"
+      - "--default-voice-de"
+      - "df_victoria"
+      - "--default-lang"
+      - "en"
+    workdir: $HOME
+    slice: local-inference.slice
+    capabilities:
+      hardware: false
+      ipc_share: false
+    mounts:
+      extra:
+        - src: /data/public/machine-learning
+          dst: /data/public/machine-learning
+          ro: true
+    unit:
+      part_of:
+        - local-inference.target
+      wanted_by:
+        - local-inference.target
+    systemd:
+      restart: on-failure
+      restart_sec: "10"
+      timeout_stop_sec: "30"
+      protect_proc: invisible
+      restrict_namespaces: yes
+      restrict_suidsgid: yes
+      system_call_architectures: native
+
+  local-rerank:
+    enabled: false
+    description: "Local Reranker Server (Qwen3-Reranker-0.6B, :20086, disabled by default)"
+    cmd: /usr/bin/llama-server
+    args:
+      - "--model"
+      - "/data/public/machine-learning/models/reranker/Qwen3-Reranker-0.6B.Q4_K_M.gguf"
+      - "--reranking"
+      - "--kv-unified"
+      - "--ctx-size"
+      - "12288"
+      - "--batch-size"
+      - "12288"
+      - "--ubatch-size"
+      - "12288"
+      - "--alias"
+      - "qwen3-reranker"
+      - "--threads"
+      - "4"
+      - "--parallel"
+      - "1"
+      - "--n-gpu-layers"
+      - "999"
+      - "--device"
+      - "Vulkan0"
+      - "--host"
+      - "127.0.0.1"
+      - "--port"
+      - "20086"
+    workdir: $HOME
+    slice: local-inference.slice
+    capabilities:
+      hardware: true
+    mounts:
+      extra:
+        - src: /data/public/machine-learning
+          dst: /data/public/machine-learning
+          ro: true
+    unit:
+      part_of:
+        - local-inference.target
+    systemd:
+      restart: on-failure
+      restart_sec: "10"
+      timeout_stop_sec: "30"
+      protect_proc: invisible
+      restrict_namespaces: yes
+      restrict_suidsgid: yes
+      system_call_architectures: native
+
+  local-image:
+    enabled: false
+    description: "Local Image Generation Server (sd-server, :20100, disabled by default)"
+    cmd: /usr/bin/sd-server
+    args:
+      - "--diffusion-model"
+      - "/data/public/machine-learning/models/image/z_image_turbo-Q8_0.gguf"
+      - "--vae"
+      - "/data/public/machine-learning/models/image/ae.safetensors"
+      - "--llm"
+      - "/data/public/machine-learning/models/image/Qwen3-4B-Q4_K_M.gguf"
+      - "--listen-ip"
+      - "127.0.0.1"
+      - "--listen-port"
+      - "20100"
+      - "--threads"
+      - "8"
+      - "--steps"
+      - "8"
+      - "--cfg-scale"
+      - "1.0"
+      - "--backend"
+      - "vulkan0,te=cpu"
+      - "-fa"
+    workdir: $HOME
+    slice: local-inference.slice
+    capabilities:
+      hardware: true
+    mounts:
+      extra:
+        - src: /data/public/machine-learning
+          dst: /data/public/machine-learning
+          ro: true
+    unit:
+      part_of:
+        - local-inference.target
+    systemd:
+      restart: on-failure
+      restart_sec: "10"
+      timeout_stop_sec: "30"
+      protect_proc: invisible
+      restrict_namespaces: yes
+      restrict_suidsgid: yes
+      system_call_architectures: native

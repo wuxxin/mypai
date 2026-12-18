@@ -46,6 +46,14 @@ ALLOWED_RESTART_UNITS: frozenset[str] = frozenset(
         "mypai-dbus-secrets-proxy.service",
         "mypai-signal-cli.service",
         "syncthing.service",
+        "local-inference.target",
+        "local-router.service",
+        "local-chat-strata.service",
+        "local-embedding.service",
+        "local-stt.service",
+        "local-tts.service",
+        "local-rerank.service",
+        "local-image.service",
     }
 )
 
@@ -54,7 +62,12 @@ UPGRADE_TARGET_PLAN: dict[str, tuple[tuple[str, ...], tuple[str, ...], bool]] = 
     "mypai": (("mypai",), ("mypai.target", "mypai-dagu-cron.service"), True),
     "signal": (("signal",), ("mypai-signal-cli.service",), False),
     "syncthing": (("syncthing",), ("syncthing.service",), False),
-    "all": (("mypai", "signal", "syncthing"), ("mypai.target",), True),
+    "local-inference": (("local-inference",), ("local-inference.target",), True),
+    "all": (
+        ("mypai", "signal", "syncthing", "local-inference"),
+        ("mypai.target", "local-inference.target"),
+        True,
+    ),
 }
 
 ALLOWED_UPGRADE_TARGETS: frozenset[str] = frozenset(UPGRADE_TARGET_PLAN.keys())
@@ -170,7 +183,7 @@ def _hash_upgrade_files(
     h.update(f"head:{head_sha.strip()}\n".encode())
     h.update(f"status:{porcelain}\n".encode())
     files_to_hash: list[Path] = [source_dir / f"{m}.yml" for m in sorted(manifests)]
-    files_to_hash.append(source_dir / "submodules" / "agents-shared" / "scripts" / "sandbox-ctl")
+    files_to_hash.append(source_dir / "bin" / "sandbox-ctl")
     for fp in files_to_hash:
         rel = fp.relative_to(source_dir).as_posix()
         h.update(f"file:{rel}:".encode())
@@ -400,7 +413,7 @@ class SystemOpsManager:
         approval_id: str,
     ) -> str:
         manifests, restart_units, run_scriptcopy = UPGRADE_TARGET_PLAN[target]
-        repo_sctl = source_dir / "submodules" / "agents-shared" / "scripts" / "sandbox-ctl"
+        repo_sctl = source_dir / "bin" / "sandbox-ctl"
         sctl_bin = shutil.which("sandbox-ctl") or str(
             Path.home() / ".local" / "bin" / "sandbox-ctl"
         )

@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Manage the systemd system-sleep hook and sleep service drop-ins that flush
+# Strata's parked RAM conversation cache and unload VRAM cleanly before S3 sleep.
+
+HOOK_PATH="/usr/lib/systemd/system-sleep/local-chat-strata.sh"
+SLEEP_SERVICES=(
+    "systemd-suspend"
+    "systemd-hibernate"
+    "systemd-hybrid-sleep"
+    "systemd-suspend-then-hibernate"
+)
+
+usage() {
+    echo "Usage: $0 {status|install|uninstall}" >&2
+}
+
+cmd_status() {
+    local ok=0
+    if [[ -x "${HOOK_PATH}" ]]; then
+        echo "Hook: installed and executable (${HOOK_PATH})"
+    elif [[ -f "${HOOK_PATH}" ]]; then
+        echo "Hook: present but NOT executable (${HOOK_PATH})"
+        ok=1
+    else
+        echo "Hook: NOT installed (${HOOK_PATH})"
+        ok=1
+    fi
+
+    local svc dropin
+    for svc in "${SLEEP_SERVICES[@]}"; do
+        dropin="/etc/systemd/system/${svc}.service.d/override.conf"
+        if [[ -f "${dropin}" ]] && grep -q 'SYSTEMD_SLEEP_FREEZE_USER_SESSIONS=false' "${dropin}"; then
+            echo "Drop-in: OK (${dropin})"
+        else
+            echo "Drop-in: MISSING or incomplete (${dropin})"
+            ok=1
+        fi
+    done
+
+    local uid marker_dir
+    uid="$(id -u)"
+    marker_dir="/run/user/${uid}/local-inference"
+    if [[ -d "${marker_dir}" ]]; then
+        echo "Marker dir: present (${marker_dir})"
+    else
+        echo "Marker dir: absent (${marker_dir})"
+    fi
+
+    return "${ok}"
+}
+
+cmd_install() {
+    echo "Installing Strata S3 sleep hook to ${HOOK_PATH} (requires sudo)..."
+    sudo tee "${HOOK_PATH}" >/dev/null <<'EOF'
+#!/bin/sh
+case "$1/$2" in
+pre/*)
+    # Safety fallback: unfreeze user.slice if frozen by cgroup freezer
+    echo 0 > /sys/fs/cgroup/user.slice/cgroup.freeze 2>/dev/null || true
+    pid=$(pgrep -f 'mypai\.inference\.strata_launcher|strata-launcher' | head -n 1)
+    [ -n "$pid" ] || exit 0
+    uid=$(ps -o uid= -p "$pid" 2>/dev/null | tr -d ' ')
+    [ -n "$uid" ] || exit 0
+    marker_dir="/run/user/${uid}/local-inference"
+    marker="${marker_dir}/strata-reclaimed"
+    if [ ! -d "$marker_dir" ]; then
+        mkdir -p "$marker_dir" 2>/dev/null || true
+        chown "${uid}:${uid}" "$marker_dir" 2>/dev/null || true
+        chmod 700 "$marker_dir" 2>/dev/null || true
+    fi
+    rm -f "$marker"
+    kill -USR1 "$pid" 2>/dev/null || true
+    # Wait up to 30 seconds for flush + unload barrier to complete
+    for _ in $(seq 1 300); do
+        [ -f "$marker" ] && break
+        sleep 0.1
+    done
+    rm -f "$marker"
+    ;;
+post/*)
+    pkill -USR2 -f 'mypai\.inference\.strata_launcher|strata-launcher' || true
+    ;;
+esac
+EOF
+    sudo chmod 755 "${HOOK_PATH}"
+
+    local svc dropin_dir
+    for svc in "${SLEEP_SERVICES[@]}"; do
+        dropin_dir="/etc/systemd/system/${svc}.service.d"
+        sudo mkdir -p "${dropin_dir}"
+        sudo tee "${dropin_dir}/override.conf" >/dev/null <<'EOF'
+[Service]
+Environment="SYSTEMD_SLEEP_FREEZE_USER_SESSIONS=false"
+EOF
+    done
+
+    sudo systemctl daemon-reload
+    echo "Installed ${HOOK_PATH} and systemd sleep overrides successfully."
+}
+
+cmd_uninstall() {
+    echo "Removing Strata S3 sleep hook and systemd sleep overrides (requires sudo)..."
+    if [[ -f "${HOOK_PATH}" ]]; then
+        sudo rm -f "${HOOK_PATH}"
+        echo "Removed ${HOOK_PATH}."
+    else
+        echo "${HOOK_PATH} was not present."
+    fi
+
+    local svc dropin_dir dropin
+    for svc in "${SLEEP_SERVICES[@]}"; do
+        dropin_dir="/etc/systemd/system/${svc}.service.d"
+        dropin="${dropin_dir}/override.conf"
+        if [[ -f "${dropin}" ]]; then
+            sudo rm -f "${dropin}"
+            sudo rmdir "${dropin_dir}" 2>/dev/null || true
+            echo "Removed ${dropin}."
+        fi
+    done
+
+    sudo systemctl daemon-reload
+    echo "Uninstall complete."
+}
+
+main() {
+    local subcmd="${1:-status}"
+    case "${subcmd}" in
+    status) cmd_status ;;
+    install) cmd_install ;;
+    uninstall) cmd_uninstall ;;
+    -h | --help | help) usage ;;
+    *)
+        usage
+        exit 1
+        ;;
+    esac
+}
+
+main "$@"

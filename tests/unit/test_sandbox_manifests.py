@@ -1,4 +1,4 @@
-"""Regression tests verifying mypai.yml, signal.yml, and syncthing.yml against sandbox-ctl v2."""
+"""Regression tests verifying mypai.yml, signal.yml, syncthing.yml, and local-inference.yml against sandbox-ctl v2."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from types import ModuleType
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-SANDBOX_CTL_PATH = REPO_ROOT / "submodules" / "agents-shared" / "scripts" / "sandbox-ctl"
+SANDBOX_CTL_PATH = REPO_ROOT / "bin" / "sandbox-ctl"
 
 
 def _load_sandbox_ctl() -> ModuleType:
@@ -23,9 +23,6 @@ def _load_sandbox_ctl() -> ModuleType:
     spec.loader.exec_module(mod)
     return mod
 
-
-if not SANDBOX_CTL_PATH.is_file():
-    pytest.skip("submodules/agents-shared not checked out", allow_module_level=True)
 
 sctl = _load_sandbox_ctl()
 
@@ -215,6 +212,99 @@ def test_mypai_signal_syncthing_v2_manifests_and_isolation(
     assert "InaccessiblePaths=-/run/dbus/system_bus_socket" in sc_text
     assert sctl.build_effective_profile(sig_cfg).mounts.extra == []
 
+    # 6. local-inference.yml (confined inference stack)
+    inf_raw = sctl._yaml_load((REPO_ROOT / "local-inference.yml").read_text(encoding="utf-8"))
+    inf_raw["install_source"] = str(REPO_ROOT)
+    inf_cfg = sctl.parse_yaml_config(inf_raw, "local-inference")
+    assert inf_cfg.schema_version == 2
+    assert inf_cfg.capabilities["network"] is True
+    for cap_name, cap_val in inf_cfg.capabilities.items():
+        if cap_name != "network":
+            assert cap_val is False, f"local-inference general capability {cap_name} must be False"
+    assert set(inf_cfg.services.keys()) == {
+        "local-router",
+        "local-chat-strata",
+        "local-embedding",
+        "local-stt",
+        "local-tts",
+        "local-rerank",
+        "local-image",
+    }
+    assert inf_cfg.services["local-rerank"].enabled is False
+    assert inf_cfg.services["local-image"].enabled is False
+
+    inf_units = set(sctl.write_units_and_desktops(inf_cfg))
+    assert inf_units == {
+        "local-inference.slice",
+        "local-inference.target",
+        "local-router.service",
+        "local-chat-strata.service",
+        "local-embedding.service",
+        "local-stt.service",
+        "local-tts.service",
+    }
+
+    router_text = (u_dir / "local-router.service").read_text(encoding="utf-8")
+    strata_text = (u_dir / "local-chat-strata.service").read_text(encoding="utf-8")
+    emb_text = (u_dir / "local-embedding.service").read_text(encoding="utf-8")
+    stt_text = (u_dir / "local-stt.service").read_text(encoding="utf-8")
+    tts_text = (u_dir / "local-tts.service").read_text(encoding="utf-8")
+
+    # CPU-only confinement on router & tts
+    for cpu_svc in (router_text, tts_text):
+        assert "Slice=local-inference.slice" in cpu_svc
+        assert "PrivateDevices=yes" in cpu_svc
+        assert "PrivateIPC=yes" in cpu_svc
+        assert "UnsetEnvironment=XDG_RUNTIME_DIR" in cpu_svc
+        assert f"InaccessiblePaths=-{xdg_run}" in cpu_svc
+        assert "InaccessiblePaths=-/run/dbus/system_bus_socket" in cpu_svc
+
+    assert (
+        f"BindReadOnlyPaths={home}/.local/sandbox/local-inference/.config/mypai/inference:{home}/.config/mypai/inference"
+        in router_text
+    )
+    assert (
+        "BindReadOnlyPaths=/data/public/machine-learning:/data/public/machine-learning" in tts_text
+    )
+
+    # GPU + IPC + all 9 infinity limits + isolated marker mount on local-chat-strata
+    assert "PrivateDevices=no" in strata_text
+    assert "PrivateIPC=no" in strata_text
+    assert "UnsetEnvironment=XDG_RUNTIME_DIR" in strata_text
+    assert f"TemporaryFileSystem={xdg_run}" in strata_text
+    assert f"BindPaths={xdg_run}/local-inference:{xdg_run}/local-inference" in strata_text
+    assert "RuntimeDirectory=local-inference" in strata_text
+    assert "BindReadOnlyPaths=/opt/rocm:/opt/rocm" in strata_text
+    assert (
+        "BindReadOnlyPaths=/data/public/machine-learning:/data/public/machine-learning"
+        in strata_text
+    )
+    for directive in (
+        "LimitMEMLOCK=infinity",
+        "LimitAS=infinity",
+        "LimitDATA=infinity",
+        "LimitRSS=infinity",
+        "LimitSTACK=infinity",
+        "MemoryMax=infinity",
+        "MemoryHigh=infinity",
+        "MemorySwapMax=infinity",
+        "TasksMax=infinity",
+    ):
+        assert directive in strata_text
+
+    # GPU without IPC on embedding & stt
+    for igpu_svc in (emb_text, stt_text):
+        assert "PrivateDevices=no" in igpu_svc
+        assert "PrivateIPC=yes" in igpu_svc
+        assert "UnsetEnvironment=XDG_RUNTIME_DIR" in igpu_svc
+        assert f"InaccessiblePaths=-{xdg_run}" in igpu_svc
+        assert (
+            "BindReadOnlyPaths=/data/public/machine-learning:/data/public/machine-learning"
+            in igpu_svc
+        )
+    assert "--device Vulkan0" in emb_text
+    assert "/usr/bin/whisper-server" in stt_text
+
 
 def test_dagu_dags_worker_selector_and_no_retired_wrappers() -> None:
     """D4-8 / Phase 9 M1: Validate 7-queue worker_selector boundaries, failure alerts, and zero retired wrappers."""
@@ -310,12 +400,16 @@ def test_dagu_dags_worker_selector_and_no_retired_wrappers() -> None:
 
 
 def test_mypai_install_hooks_binary_parity_with_bin_dir() -> None:
-    """D4-8: Every executable in bin/ must be installed by mypai.yml hooks.install / host_install."""
+    """D4-8 / Phase 10 M1: Every executable in bin/ must be installed by mypai.yml, local-inference.yml, or scriptcopy."""
     mypai_raw = sctl._yaml_load((REPO_ROOT / "mypai.yml").read_text(encoding="utf-8"))
     hooks = mypai_raw.get("hooks") or {}
     install_blob = "\n".join(hooks.get("install") or [])
     host_install_blob = "\n".join(hooks.get("host_install") or [])
     combined_blob = f"{install_blob}\n{host_install_blob}"
+
+    inf_raw = sctl._yaml_load((REPO_ROOT / "local-inference.yml").read_text(encoding="utf-8"))
+    inf_hooks = inf_raw.get("hooks") or {}
+    inf_host_install_blob = "\n".join(inf_hooks.get("host_install") or [])
 
     bin_dir = REPO_ROOT / "bin"
     bin_entries = sorted(
@@ -323,10 +417,27 @@ def test_mypai_install_hooks_binary_parity_with_bin_dir() -> None:
     )
     assert bin_entries, "Expected executables in bin/"
 
-    # signal-ctl is host-only (operates on the signal sandbox from the host); all other bin/ entries
-    # must appear in hooks.install (claude-shim is installed as ~/.local/bin/claude).
+    # - sandbox-ctl is self-installed via `bin/sandbox-ctl scriptcopy` (and `system_ops.py`).
+    # - Inference launchers/helpers are installed by local-inference.yml hooks.host_install.
+    # - signal-ctl is host-only (operates on the signal sandbox from the host).
+    # - All remaining bin/ entries must appear in mypai.yml hooks.install.
+    scriptcopy_bins = {"sandbox-ctl"}
+    inference_bins = {
+        "local-router",
+        "strata-launcher",
+        "kokoro-ctl",
+        "local-download",
+        "strata-sleep-hook",
+    }
     host_only = {"signal-ctl"}
     for name in bin_entries:
+        if name in scriptcopy_bins:
+            continue
+        if name in inference_bins:
+            assert name in inf_host_install_blob, (
+                f"bin/{name} missing from local-inference.yml hooks.host_install"
+            )
+            continue
         assert name in combined_blob, f"bin/{name} missing from mypai.yml hooks"
         if name not in host_only:
             assert name in install_blob, f"bin/{name} missing from mypai.yml hooks.install"

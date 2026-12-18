@@ -304,6 +304,93 @@ class UnitDepsConfig:
     start_limit_burst: int | None = None
 
 
+_SYSTEMD_RLIMIT_BYTE_TOKEN_RE = re.compile(r"\A(?:infinity|[0-9]+(?:[KMGTPE]|B)?)\Z")
+_SYSTEMD_MEMORY_SIZE_RE = re.compile(r"\A(?:infinity|[0-9]+(?:[KMGTPE]|B)?)\Z")
+_SYSTEMD_PERCENT_RE = re.compile(r"\A[0-9]+(?:\.[0-9]+)?%\Z")
+_SYSTEMD_COUNT_RE = re.compile(r"\A(?:infinity|[0-9]+)\Z")
+
+
+def _coerce_systemd_limit_str(raw: Any, field_name: str) -> str | None:
+    """Coerce a YAML resource-limit value to a clean string, rejecting control chars and bools."""
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise ValueError(
+            f"Invalid systemd resource limit for '{field_name}': boolean not allowed ({raw!r})."
+        )
+    if isinstance(raw, int):
+        if raw < 0:
+            raise ValueError(
+                f"Invalid systemd resource limit for '{field_name}': negative value {raw!r}."
+            )
+        return str(raw)
+    if not isinstance(raw, str):
+        raise ValueError(
+            f"Invalid systemd resource limit for '{field_name}': expected string or int, got {type(raw).__name__}."
+        )
+    if any(ch in raw for ch in ("\n", "\r", "\x00", "\t")):
+        raise ValueError(
+            f"Invalid systemd resource limit for '{field_name}': control characters not allowed ({raw!r})."
+        )
+    val = raw.strip()
+    if not val:
+        raise ValueError(f"Invalid systemd resource limit for '{field_name}': empty value.")
+    return val
+
+
+def _validate_systemd_percent(val: str, field_name: str) -> bool:
+    if not _SYSTEMD_PERCENT_RE.fullmatch(val):
+        return False
+    pct = float(val[:-1])
+    if pct < 0.0 or pct > 100.0:
+        raise ValueError(
+            f"Invalid systemd resource limit for '{field_name}': percentage {val!r} out of range 0%-100%."
+        )
+    return True
+
+
+def _validate_systemd_rlimit_bytes(raw: Any, field_name: str) -> str | None:
+    """Validate systemd byte-size Limit*= directives (infinity, non-negative integer[KMGTPE|B], or soft:hard)."""
+    val = _coerce_systemd_limit_str(raw, field_name)
+    if val is None:
+        return None
+    parts = val.split(":")
+    if len(parts) not in (1, 2) or not all(
+        _SYSTEMD_RLIMIT_BYTE_TOKEN_RE.fullmatch(p) for p in parts
+    ):
+        raise ValueError(
+            f"Invalid systemd resource limit for '{field_name}': {raw!r} "
+            "(expected 'infinity', non-negative bytes with optional K/M/G/T/P/E/B suffix, or soft:hard)."
+        )
+    return val
+
+
+def _validate_systemd_memory_limit(raw: Any, field_name: str) -> str | None:
+    """Validate systemd Memory*= directives (infinity, non-negative bytes[KMGTPE|B], or 0%-100%)."""
+    val = _coerce_systemd_limit_str(raw, field_name)
+    if val is None:
+        return None
+    if _SYSTEMD_MEMORY_SIZE_RE.fullmatch(val) or _validate_systemd_percent(val, field_name):
+        return val
+    raise ValueError(
+        f"Invalid systemd resource limit for '{field_name}': {raw!r} "
+        "(expected 'infinity', non-negative bytes with optional K/M/G/T/P/E/B suffix, or 0%-100%)."
+    )
+
+
+def _validate_systemd_tasks_max(raw: Any, field_name: str = "tasks_max") -> str | None:
+    """Validate systemd TasksMax= directive (infinity, non-negative integer count, or 0%-100%)."""
+    val = _coerce_systemd_limit_str(raw, field_name)
+    if val is None:
+        return None
+    if _SYSTEMD_COUNT_RE.fullmatch(val) or _validate_systemd_percent(val, field_name):
+        return val
+    raise ValueError(
+        f"Invalid systemd resource limit for '{field_name}': {raw!r} "
+        "(expected 'infinity', non-negative integer count, or 0%-100%)."
+    )
+
+
 @dataclass
 class SystemdKnobsConfig:
     """Explicit systemd [Service] lifecycle and hardening knobs."""
@@ -321,8 +408,15 @@ class SystemdKnobsConfig:
     restart_force_exit_status: str | None = None
     exec_start_pre: list[str] = field(default_factory=list)
     exec_stop_post: list[str] = field(default_factory=list)
+    limit_memlock: str | None = None
+    limit_as: str | None = None
+    limit_data: str | None = None
+    limit_rss: str | None = None
+    limit_stack: str | None = None
     memory_high: str | None = None
     memory_max: str | None = None
+    memory_swap_max: str | None = None
+    tasks_max: str | None = None
     cpu_weight: int | None = None
     runtime_directory: str | None = None
     runtime_directory_preserve: str | None = None
@@ -333,6 +427,19 @@ class SystemdKnobsConfig:
     system_call_architectures: str | None = None
     umask: str | None = None
     syslog_identifier: str | None = None
+
+    def __post_init__(self) -> None:
+        self.limit_memlock = _validate_systemd_rlimit_bytes(self.limit_memlock, "limit_memlock")
+        self.limit_as = _validate_systemd_rlimit_bytes(self.limit_as, "limit_as")
+        self.limit_data = _validate_systemd_rlimit_bytes(self.limit_data, "limit_data")
+        self.limit_rss = _validate_systemd_rlimit_bytes(self.limit_rss, "limit_rss")
+        self.limit_stack = _validate_systemd_rlimit_bytes(self.limit_stack, "limit_stack")
+        self.memory_high = _validate_systemd_memory_limit(self.memory_high, "memory_high")
+        self.memory_max = _validate_systemd_memory_limit(self.memory_max, "memory_max")
+        self.memory_swap_max = _validate_systemd_memory_limit(
+            self.memory_swap_max, "memory_swap_max"
+        )
+        self.tasks_max = _validate_systemd_tasks_max(self.tasks_max, "tasks_max")
 
 
 @dataclass
@@ -613,8 +720,17 @@ def _parse_systemd_knobs(
         restart_force_exit_status=_parse_exit_status(raw.get("restart_force_exit_status")),
         exec_start_pre=_parse_str_list(raw.get("exec_start_pre")),
         exec_stop_post=_parse_str_list(raw.get("exec_stop_post")),
-        memory_high=str(raw["memory_high"]) if raw.get("memory_high") is not None else None,
-        memory_max=str(raw["memory_max"]) if raw.get("memory_max") is not None else None,
+        limit_memlock=_validate_systemd_rlimit_bytes(raw.get("limit_memlock"), "limit_memlock"),
+        limit_as=_validate_systemd_rlimit_bytes(raw.get("limit_as"), "limit_as"),
+        limit_data=_validate_systemd_rlimit_bytes(raw.get("limit_data"), "limit_data"),
+        limit_rss=_validate_systemd_rlimit_bytes(raw.get("limit_rss"), "limit_rss"),
+        limit_stack=_validate_systemd_rlimit_bytes(raw.get("limit_stack"), "limit_stack"),
+        memory_high=_validate_systemd_memory_limit(raw.get("memory_high"), "memory_high"),
+        memory_max=_validate_systemd_memory_limit(raw.get("memory_max"), "memory_max"),
+        memory_swap_max=_validate_systemd_memory_limit(
+            raw.get("memory_swap_max"), "memory_swap_max"
+        ),
+        tasks_max=_validate_systemd_tasks_max(raw.get("tasks_max"), "tasks_max"),
         cpu_weight=int(raw["cpu_weight"]) if raw.get("cpu_weight") is not None else None,
         runtime_directory=(
             str(raw["runtime_directory"]) if raw.get("runtime_directory") is not None else None
@@ -690,9 +806,9 @@ def parse_yaml_config(
             name=str(sname),
             description=str(sdict.get("description") or ""),
             cpu_weight=int(sdict["cpu_weight"]) if sdict.get("cpu_weight") is not None else None,
-            memory_high=str(sdict["memory_high"]) if sdict.get("memory_high") is not None else None,
-            memory_max=str(sdict["memory_max"]) if sdict.get("memory_max") is not None else None,
-            tasks_max=str(sdict["tasks_max"]) if sdict.get("tasks_max") is not None else None,
+            memory_high=_validate_systemd_memory_limit(sdict.get("memory_high"), "memory_high"),
+            memory_max=_validate_systemd_memory_limit(sdict.get("memory_max"), "memory_max"),
+            tasks_max=_validate_systemd_tasks_max(sdict.get("tasks_max"), "tasks_max"),
             io_weight=int(sdict["io_weight"]) if sdict.get("io_weight") is not None else None,
         )
 
@@ -2318,6 +2434,8 @@ def build_systemd_properties(
     target_cwd: str,
     private_basepath: str,
     resolved_secrets: dict[str, str] | None = None,
+    *,
+    dry_run: bool = False,
 ) -> list[str]:
     """Build systemd unit / systemd-run -p property strings.
 
@@ -2400,10 +2518,18 @@ def build_systemd_properties(
             "KeyringMode=private",
             "RestrictRealtime=yes",
             f"UMask={umask_val}",
-            "LimitSTACK=infinity",
-            "TasksMax=infinity",
+            f"LimitSTACK={knobs.limit_stack or 'infinity'}",
+            f"TasksMax={knobs.tasks_max or 'infinity'}",
         ]
     )
+    if knobs.limit_memlock:
+        props.append(f"LimitMEMLOCK={knobs.limit_memlock}")
+    if knobs.limit_as:
+        props.append(f"LimitAS={knobs.limit_as}")
+    if knobs.limit_data:
+        props.append(f"LimitDATA={knobs.limit_data}")
+    if knobs.limit_rss:
+        props.append(f"LimitRSS={knobs.limit_rss}")
     if knobs.protect_proc:
         props.append(f"ProtectProc={knobs.protect_proc}")
     if knobs.restrict_namespaces:
@@ -2416,6 +2542,8 @@ def build_systemd_properties(
         props.append(f"MemoryHigh={knobs.memory_high}")
     if knobs.memory_max:
         props.append(f"MemoryMax={knobs.memory_max}")
+    if knobs.memory_swap_max:
+        props.append(f"MemorySwapMax={knobs.memory_swap_max}")
     if knobs.cpu_weight is not None:
         props.append(f"CPUWeight={knobs.cpu_weight}")
     if knobs.runtime_directory:
@@ -2545,7 +2673,8 @@ def build_systemd_properties(
 
     for m in profile.mounts.private:
         mp = _resolve_private_mount(m, private_basepath)
-        _ensure_mount_target(mp, mp, profile.persistent_home)
+        if not dry_run:
+            _ensure_mount_target(mp, mp, profile.persistent_home)
         props.append(f"BindPaths={mp}:{mp}")
 
     for m in profile.mounts.sandbox:
@@ -2553,13 +2682,17 @@ def build_systemd_properties(
             sb_name, subpath = m.split("/", 1)
             src = f"{home}/.local/sandbox/{sb_name}/{subpath}"
             dst = f"{home}/{subpath}"
-            _ensure_mount_target(src, dst, profile.persistent_home)
+            if not dry_run:
+                _ensure_mount_target(src, dst, profile.persistent_home)
             props.append(f"BindPaths={src}:{dst}")
 
     for item in profile.mounts.extra:
         spec = parse_extra_mount(item, profile.env)
         should_create = (not spec.ro) if spec.create is None else spec.create
-        _ensure_mount_target(spec.src, spec.dst, profile.persistent_home, create_host=should_create)
+        if not dry_run:
+            _ensure_mount_target(
+                spec.src, spec.dst, profile.persistent_home, create_host=should_create
+            )
         key = "BindReadOnlyPaths" if spec.ro else "BindPaths"
         opt_prefix = "-" if spec.optional else ""
         props.append(f"{key}={opt_prefix}{spec.src}:{spec.dst}")
@@ -3061,14 +3194,14 @@ def render_secrets_unit(
     )
 
 
-def render_service_unit(cfg: SandboxConfig, service_name: str) -> str:
+def render_service_unit(cfg: SandboxConfig, service_name: str, *, dry_run: bool = False) -> str:
     """Render ~/.config/systemd/user/<service_name>.service."""
     svc = cfg.services[service_name]
     unit_id = service_name
     profile = build_effective_profile(cfg, service_name=service_name)
 
     workdir = resolve_path(svc.workdir or profile.work_dir, profile.env)
-    props = build_systemd_properties(profile, workdir, cfg.private_basepath)
+    props = build_systemd_properties(profile, workdir, cfg.private_basepath, dry_run=dry_run)
     knobs = svc.systemd
     deps = svc.unit
 
@@ -3220,10 +3353,24 @@ def render_isolated_helper_unit(cfg: SandboxConfig, helper_name: str) -> str:
         svc_lines.append(f"RuntimeDirectory={knobs.runtime_directory}")
         if knobs.runtime_directory_preserve:
             svc_lines.append(f"RuntimeDirectoryPreserve={knobs.runtime_directory_preserve}")
+    if knobs.limit_memlock:
+        svc_lines.append(f"LimitMEMLOCK={knobs.limit_memlock}")
+    if knobs.limit_as:
+        svc_lines.append(f"LimitAS={knobs.limit_as}")
+    if knobs.limit_data:
+        svc_lines.append(f"LimitDATA={knobs.limit_data}")
+    if knobs.limit_rss:
+        svc_lines.append(f"LimitRSS={knobs.limit_rss}")
+    if knobs.limit_stack:
+        svc_lines.append(f"LimitSTACK={knobs.limit_stack}")
     if knobs.memory_high:
         svc_lines.append(f"MemoryHigh={knobs.memory_high}")
     if knobs.memory_max:
         svc_lines.append(f"MemoryMax={knobs.memory_max}")
+    if knobs.memory_swap_max:
+        svc_lines.append(f"MemorySwapMax={knobs.memory_swap_max}")
+    if knobs.tasks_max:
+        svc_lines.append(f"TasksMax={knobs.tasks_max}")
     if knobs.cpu_weight is not None:
         svc_lines.append(f"CPUWeight={knobs.cpu_weight}")
     for pre in knobs.exec_start_pre:
@@ -4438,7 +4585,7 @@ def main(argv: list[str] | None = None) -> int:
     if len(args) < 2 or args[1] in ("-h", "--help", "help"):
         print(
             "Usage: sandbox-ctl <command> [args...]\n"
-            "Commands: scriptcopy, install, uninstall, destroy, edit, cat, selftest,\n"
+            "Commands: scriptcopy, install, uninstall, destroy, edit, cat, render, selftest,\n"
             "          run, hotrun, shell, hotshell, start, stop, restart,\n"
             "          status, enable, disable, logs, secret, secret-run, secret-export, system\n"
             "Common flags on run/hotrun/shell/hotshell:\n"
@@ -4483,6 +4630,37 @@ def main(argv: list[str] | None = None) -> int:
             write_units_and_desktops(load_config(rest[0]))
             if is_systemd_running():
                 subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
+        return 0
+    if sub == "render" and rest:
+        target = rest[0]
+        cand = Path(target)
+        if cand.is_file() or target.endswith((".yml", ".yaml")):
+            if not cand.is_file():
+                print(f"Error: Manifest not found: {target}", file=sys.stderr)
+                return 1
+            raw = _yaml_load(cand.read_text(encoding="utf-8"))
+            cfg = parse_yaml_config(raw, cand.stem, config_path=cand.resolve())
+        else:
+            cfg = load_config(target)
+        for s_name, sl in cfg.slices.items():
+            print(f"=== {s_name}.slice ===")
+            print(render_slice_unit(sl))
+        for t_name, tgt in cfg.targets.items():
+            print(f"=== {t_name}.target ===")
+            print(render_target_unit(tgt))
+            if tgt.startup_delay:
+                print(f"=== {t_name}.timer ===")
+                print(render_target_timer_unit(tgt))
+        for h_name, hlp in cfg.helpers.items():
+            if not (hlp.enabled and hlp.cmd):
+                continue
+            print(f"=== {h_name}.service ===")
+            print(render_isolated_helper_unit(cfg, helper_name=h_name))
+        for s_name, svc in cfg.services.items():
+            if not (svc.enabled and svc.cmd):
+                continue
+            print(f"=== {s_name}.service ===")
+            print(render_service_unit(cfg, service_name=s_name, dry_run=True))
         return 0
     if sub == "cat" and rest:
         cfg = load_config(rest[0])

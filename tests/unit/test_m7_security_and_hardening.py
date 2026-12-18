@@ -355,19 +355,29 @@ async def test_d1_3_d1_6_d1_7_unpark_asks_only_public_verdict_and_idempotency(
 
 @pytest.mark.asyncio
 async def test_d2_1_d2_3_system_ops_host_sandbox_ctl_and_digest_toctou(tmp_path: Path) -> None:
+    from mypai.desktop.system_ops import compute_upgrade_digest
+
     # D2-1: _find_host_sandbox_ctl never returns a script inside upgrade_source
     fake_repo = tmp_path / "repo"
-    repo_sctl = fake_repo / "submodules" / "agents-shared" / "scripts" / "sandbox-ctl"
+    repo_sctl = fake_repo / "bin" / "sandbox-ctl"
     repo_sctl.parent.mkdir(parents=True)
     repo_sctl.write_text("#!/usr/bin/env python3\nprint('pwn')\n", encoding="utf-8")
     host_sctl = _find_host_sandbox_ctl(fake_repo)
     assert host_sctl is None or fake_repo.resolve() not in host_sctl.parents
 
-    # D2-3: execute_upgrade fails closed when expected_digest mismatches
+    # D2-3: execute_upgrade fails closed when expected_digest mismatches (incl. local-inference & bin/sandbox-ctl)
     (fake_repo / "mypai.yml").write_text("schema_version: 2\n", encoding="utf-8")
+    (fake_repo / "local-inference.yml").write_text("schema_version: 2\n", encoding="utf-8")
+    d1 = await compute_upgrade_digest(fake_repo, ("local-inference",))
+    repo_sctl.write_text("#!/usr/bin/env python3\nprint('changed')\n", encoding="utf-8")
+    d2 = await compute_upgrade_digest(fake_repo, ("local-inference",))
+    assert d1 != d2
+
     mgr = SystemOpsManager(enabled=True, upgrade_source=fake_repo)
     with pytest.raises(ValueError, match="changed after preflight"):
         await mgr.execute_upgrade("mypai", approval_id="AP-1", expected_digest="0" * 64)
+    with pytest.raises(ValueError, match="changed after preflight"):
+        await mgr.execute_upgrade("local-inference", approval_id="AP-2", expected_digest="0" * 64)
 
 
 @pytest.mark.asyncio

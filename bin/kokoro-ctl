@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Thin launcher for local-tts (:20095) -> mypai.inference.kokoro_ctl.
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+xdg_data="${XDG_DATA_HOME:-${HOME}/.local/share}"
+
+for candidate in "${xdg_data}/mypai/src" "${script_dir}/../src"; do
+    if [[ -d "${candidate}" ]]; then
+        case ":${PYTHONPATH:-}:" in
+        *":${candidate}:"*) ;;
+        *) export PYTHONPATH="${candidate}${PYTHONPATH:+:${PYTHONPATH}}" ;;
+        esac
+    fi
+done
+
+exec /usr/bin/python3 -m mypai.inference.kokoro_ctl "$@"

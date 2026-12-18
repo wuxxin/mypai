@@ -42,9 +42,7 @@ import time
 from pathlib import Path
 from typing import AsyncGenerator, Dict, Generator, List, Optional, Tuple
 
-# ------------------------------------------------------------------------------
 # Dependency Diagnostic & Arch Linux / AUR Package Mapping
-# ------------------------------------------------------------------------------
 ARCH_DEPS = {
     "numpy": ("python-numpy", "pacman", "Arch official repo", "Vector operations"),
     "onnxruntime": (
@@ -462,6 +460,7 @@ class KokoroPureEngine:
 
         if not self.model_en_path or not os.path.isfile(self.model_en_path):
             raise FileNotFoundError("Multilingual Kokoro ONNX model not found.")
+        self.model_path = self.model_en_path
         logger.info("Loading English/Multilingual ONNX model: %s", self.model_en_path)
         self.session_en = ort.InferenceSession(
             self.model_en_path, sess_opts, providers=["CPUExecutionProvider"]
@@ -665,7 +664,7 @@ class KokoroPureEngine:
                 "speed": speed_tensor,
             },
         )
-        return outputs[0].flatten()
+        return np.asarray(outputs[0]).flatten()
 
     def parse_utterance(self, text: str, default_voice: str) -> List[Tuple[str, str, str]]:
         tag_pattern = re.compile(r"\[(voice|pause):([^\]]+)\]", re.IGNORECASE)
