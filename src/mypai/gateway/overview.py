@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
-import os
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -30,6 +28,7 @@ from mypai.gateway.ui_assets import (
 from mypai.gateway.ui_assets import (
     render_login_html as render_login_html,
 )
+from mypai.omp_mesh import probe_mesh_peers
 from mypai.rpc.process import (
     extract_session_id_from_file,
     iso_utc,
@@ -72,61 +71,7 @@ async def read_omp_mesh_peers(
     daemon_dir: Path, *, build_label: str = "gateway-ui"
 ) -> list[dict[str, Any]]:
     """0-LLM Unix-socket probe of omp daemon.sock active agents room."""
-    sock_path = daemon_dir / "daemon.sock"
-    token_path = daemon_dir / "token"
-    if not sock_path.exists() or not token_path.is_file():
-        return []
-    writer: asyncio.StreamWriter | None = None
-    try:
-        token = token_path.read_text(encoding="utf-8").strip()
-        reader, writer = await asyncio.wait_for(
-            asyncio.open_unix_connection(str(sock_path)),
-            timeout=0.5,
-        )
-        hello = {
-            "v": 1,
-            "token": token,
-            "client": {
-                "pid": os.getpid(),
-                "build": build_label,
-                "exe": [],
-                "project": os.getcwd(),
-            },
-        }
-        writer.write((json.dumps(hello) + "\n").encode("utf-8"))
-        await writer.drain()
-        await asyncio.wait_for(reader.readline(), timeout=0.5)
-
-        attach = {
-            "id": "1",
-            "op": "attach",
-            "unit": {"kind": "agents", "scope": {"kind": "global"}, "key": "room"},
-        }
-        writer.write((json.dumps(attach) + "\n").encode("utf-8"))
-        await writer.drain()
-        ack_raw = await asyncio.wait_for(reader.readline(), timeout=0.5)
-        ack = json.loads(ack_raw.decode("utf-8", errors="replace"))
-        if not ack.get("ok"):
-            return []
-        try:
-            roster_raw = await asyncio.wait_for(reader.readline(), timeout=0.15)
-            msg = json.loads(roster_raw.decode("utf-8", errors="replace"))
-            if isinstance(msg, dict) and msg.get("t") == "roster":
-                peers = msg.get("peers")
-                if isinstance(peers, list):
-                    return [p for p in peers if isinstance(p, dict) and p.get("pid") != os.getpid()]
-        except TimeoutError:
-            pass
-        return []
-    except Exception:
-        return []
-    finally:
-        if writer is not None:
-            writer.close()
-            try:
-                await writer.wait_closed()
-            except Exception:
-                pass
+    return await probe_mesh_peers(daemon_dir, build_label=build_label)
 
 
 async def _read_omp_mesh_peers(config: GatewayConfig) -> list[dict[str, Any]]:

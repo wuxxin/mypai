@@ -1340,3 +1340,20 @@ for line in sys.stdin:
         assert r2["text"] == "reply:second"
     finally:
         await mgr.stop(worker.peer_id)
+
+
+def test_peers_package_split_and_shared_omp_mesh() -> None:
+    """Verify peers-mcp is a modular package delegating daemon.sock transport to mypai.omp_mesh."""
+    import mypai.mcp.peers as peers_pkg
+    from mypai.mcp.peers import discovery, mesh, policy, server, workers
+    from mypai.omp_mesh import OmpMeshClient as SharedOmpMeshClient
+
+    assert peers_pkg.__file__ is not None
+    assert Path(peers_pkg.__file__).name == "__init__.py"
+    assert issubclass(mesh.OmpMeshClient, SharedOmpMeshClient)
+    assert peers_pkg.PeersPolicy is policy.PeersPolicy
+    assert peers_pkg.OmpMeshClient is mesh.OmpMeshClient
+    assert peers_pkg.ManagedPeerManager is workers.ManagedPeerManager
+    assert peers_pkg._build_unified_agents is discovery._build_unified_agents
+    assert peers_pkg.create_server is server.create_server
+    assert peers_pkg.main is server.main
