@@ -212,7 +212,7 @@ def test_per_service_and_per_profile_capability_matrix() -> None:
         "local-chat-strata": {**all_false_except_net, "hardware": True, "ipc_share": True},
         "local-tiny": {**all_false_except_net, "hardware": True},
         "local-embedding": {**all_false_except_net, "hardware": True},
-        "local-stt": {**all_false_except_net, "hardware": True},
+        "local-stt": dict(all_false_except_net),
         "local-tts": dict(all_false_except_net),
         "local-rerank": {**all_false_except_net, "hardware": True},
         "local-image": {**all_false_except_net, "hardware": True},
@@ -224,8 +224,8 @@ def test_per_service_and_per_profile_capability_matrix() -> None:
             f"local-inference.yml services.{svc_name} capability mismatch: {prof.capabilities}"
         )
 
-    # Explicitly confirm zero hardware/ipc_share on CPU-only router and tts
-    for cpu_svc in ("local-router", "local-tts"):
+    # Explicitly confirm zero hardware/ipc_share on CPU-only router, stt, and tts
+    for cpu_svc in ("local-router", "local-stt", "local-tts"):
         prof = sctl.build_effective_profile(inf_cfg, service_name=cpu_svc)
         assert prof.capabilities["hardware"] is False
         assert prof.capabilities["ipc_share"] is False

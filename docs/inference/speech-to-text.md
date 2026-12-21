@@ -1,192 +1,92 @@
-# Local Speech-to-Text Management Guide
+# Local Speech-to-Text Service Guide (`sherpa-onnx` CPU)
 
-`local-speech-to-text.sh` manages a persistent `whisper-server` instance for speech-to-text (STT) transcription. It serves an OpenAI-compatible audio transcription endpoint, enabling local, private voice processing.
+`local-stt.service` (defined in `local-inference.yml`, served on `127.0.0.1:20090`) runs a CPU-only OpenAI-compatible Speech-to-Text (STT) server backed by [`sherpa-onnx`](https://github.com/k2-fsa/sherpa-onnx) and NVIDIA **Parakeet-TDT-0.6B-v3** (INT8 ONNX).
 
-- **Source Code**: [GitHub - ggerganov/whisper.cpp](https://github.com/ggerganov/whisper.cpp)
-- **Arch/AUR Package**:
+- **Launcher & Implementation:** `bin/sherpa-stt-ctl` → `src/mypai/inference/sherpa_stt_server.py` (mirrors `bin/kokoro-ctl` on `:20095`).
+- **Model Bundle:** `/data/public/machine-learning/models/speech-to-text/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8` (`csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8`, ~670 MB total across `encoder.int8.onnx`, `decoder.int8.onnx`, `joiner.int8.onnx`, `tokens.txt`).
+- **Arch Packages:** `sherpa-onnx`, `python-sherpa-onnx`, `python-onnxruntime-cpu`, `python-soundfile`, `python-starlette`, `python-uvicorn`, `python-multipart`, `ffmpeg`.
+- **Execution Profile:** Strictly CPU (`provider="cpu"`, `--threads 6`, `OMP_NUM_THREADS=6`, `OMP_WAIT_POLICY=PASSIVE`), `capabilities.hardware: false` (`PrivateDevices=yes`, `PrivateIPC=yes`), reclaiming iGPU `Vulkan0` VRAM while running **17–21× faster than real-time** on Ryzen 7 PRO 5750G without starving the desktop compositor.
 
-  - `whisper.cpp` (AUR, standard source package)
-  - `whisper.cpp-git` (AUR, latest git source build)
-  - `whisper.cpp-git-ggml-hip` (private package `libggml-git-hip` in repo https://github.com/wuxxin/aur-packages )
+## Architecture & Endpoints (Port `20090`)
 
-## Usage
+`local-router` (`:21080`) proxies `POST /v1/audio/transcriptions` transparently to `http://127.0.0.1:20090/v1/audio/transcriptions`. Direct endpoints exposed by `sherpa-stt-ctl --server`:
 
-| Command | Description |
-|---|---|
-| `install [--no-start] [--new-config]` | Sets up the service, generates default configuration env file (does not start if `--no-start` is specified, force overwrites with defaults if `--new-config` is specified). |
-| `uninstall` | Stops and removes the service. |
-| `edit` | Edit model selection and server parameters. |
-| `logs [args...]` | View the transcription server output. Pass `-f` to tail/follow. Supports any `journalctl` options. |
-| `exec [--env KEY=VAL]*` | Run `whisper-server` as a transient systemd user service with identical GPU sandbox settings. |
-| `run [--env KEY=VAL]* <cmd>` | Run a custom command inside the speech-to-text sandbox environment. |
-| `shell [--env KEY=VAL]*` | Spawn an interactive shell in the speech sandbox (useful for manual testing). |
-| `test` | Run API validation tests (downloads jfk.wav and verifies transcription). |
+| Endpoint | Method | Purpose |
+| :--- | :--- | :--- |
+| `/v1/audio/transcriptions` | `POST` | OpenAI-compatible multipart/form-data transcription (`file`, optional `model`, `language`, `prompt`, `response_format`) |
+| `/v1/models` | `GET` | OpenAI model list (`parakeet-tdt-0.6b-v3`, `parakeet-tdt-v3`, `whisper-1`) |
+| `/health` | `GET` | Health status, engine metadata, model directory, thread count, and chunk limit |
 
-### In-Memory Environment Overrides
+### Response Formats
 
-The `exec`, `run`, and `shell` subcommands support a repeatable `--env KEY=VALUE` parameter. When passed, these parameters:
+The `response_format` multipart field supports:
 
-1. Override the values loaded from the `.env` configuration file on disk.
-2. Are exported in the local shell environment in-memory for foreground execution.
-3. Are dynamically passed to `systemd-run` via `--setenv=KEY=VALUE` for transient background runs in systemd.
+- `json` (default): `{"text": "..."}`
+- `verbose_json`: `{"task": "transcribe", "language": "...", "duration": <seconds>, "text": "...", "segments": [{"id", "start", "end", "text"}]}` (used by `mypai-principal-gateway` Signal voice notes)
+- `text`: Plain UTF-8 transcript string
+- `srt`: SubRip subtitle format
+- `vtt`: WebVTT subtitle format
 
-These overrides are kept transient, keeping the main `.env` configuration file untouched. For example, to run the server temporarily on CPU without changing your permanent configuration:
-```bash
-./local-speech-to-text.sh exec --env LSTT_NO_GPU=true
-```
+### Supported Languages
 
-## Architecture
+NVIDIA Parakeet-TDT-0.6B-v3 natively transcribes and auto-handles **25 European languages** (including **German `de`** and **English `en`**) with automatic punctuation and capitalization—no per-request model swap is required.
 
-The service runs `whisper-server` which loads a GGML Whisper model and exposes a REST API. By default, it runs with Flash Attention and audio transcoding enabled.
+### Supported Audio Input Formats
 
-### Endpoints (all on port 20090)
+`sherpa_stt_server.py` decodes incoming uploads via a three-stage pipeline:
 
-| Endpoint | Purpose |
-|---|---|
-| `/v1/audio/transcriptions` | OpenAI-compatible audio transcription API (POST multipart/form-data) |
-| `/health` | Server health check endpoint |
+1. **Standard PCM WAV** (`RIFF`/`WAVE`): decoded directly in-process via Python stdlib `wave` (zero subprocess overhead).
+2. **WAV / FLAC / OGG / Opus**: decoded in-process via `python-soundfile` (`libsndfile`).
+3. **All other containers & codecs** (`.mp3`, `.m4a`, `.aac`, `.mp4`, `.webm`, `.mkv`, `.amr`, etc.): transcoded via host `ffmpeg` to 16 kHz mono 32-bit float PCM (`-ar 16000 -ac 1 -f f32le`) using a temporary file so non-seekable MP4/M4A containers (e.g. Signal voice notes) decode reliably.
 
-### Configuration Files
+### Automatic Long-Audio Chunking
 
-| File | Purpose |
-|---|---|
-| `~/.config/systemd/user/local-speech-to-text.env` | Model path, port, host, and thread configuration |
-| `~/.config/systemd/user/local-speech-to-text.service` | Auto-generated systemd unit |
+NeMo Conformer encoders have a finite relative-attention sequence limit (~400 seconds / 5,000 frames) and quadratic memory growth on very long recordings. To guarantee bounded RAM and linear latency on arbitrary audio lengths, `sherpa-stt-ctl` automatically splits recordings longer than `--max-chunk-seconds` (default `30` seconds) at the lowest-RMS 50 ms energy valley within the trailing 5-second search window, then stitches the chunk transcripts and timestamps together.
 
-
-## Supported Languages
-
-The default Whisper model (`ggml-large-v3-turbo`) supports transcribing and auto-detecting the following languages (using standard ISO 639-1 codes):
-
-| Code | Language | Code | Language | Code | Language | Code | Language |
-|---|---|---|---|---|---|---|---|
-| `af` | Afrikaans | `el` | Greek | `kn` | Kannada | `ro` | Romanian |
-| `ar` | Arabic | `en` | English | `ko` | Korean | `ru` | Russian |
-| `az` | Azerbaijani | `es` | Spanish | `lt` | Lithuanian | `sk` | Slovak |
-| `be` | Belarusian | `et` | Estonian | `lv` | Latvian | `sl` | Slovenian |
-| `bg` | Bulgarian | `fa` | Persian | `mk` | Macedonian | `sr` | Serbian |
-| `bs` | Bosnian | `fi` | Finnish | `mr` | Marathi | `sv` | Swedish |
-| `ca` | Catalan | `fr` | French | `ms` | Malay | `sw` | Swahili |
-| `cs` | Czech | `gl` | Galician | `ne` | Nepali | `ta` | Tamil |
-| `cy` | Welsh | `he` | Hebrew | `nl` | Dutch | `th` | Thai |
-| `da` | Danish | `hi` | Hindi | `no` | Norwegian | `tl` | Tagalog |
-| `de` | German | `hr` | Croatian | `pl` | Polish | `tr` | Turkish |
-| `id` | Indonesian | `hu` | Hungarian | `pt` | Portuguese | `uk` | Ukrainian |
-| `is` | Icelandic | `hy` | Armenian | `ur` | Urdu | `vi` | Vietnamese |
-| `it` | Italian | `ja` | Japanese | `zh` | Chinese | `kk` | Kazakh |
-
-*(Note: While other low-resource languages may also be transcribed, this list represents languages with high-to-medium transcription accuracy and reliability).*
-
-### Default Language Detection/Selection
-
-By default, the service uses automatic language detection. You can configure the target language using the `LSTT_LANG` environment variable. Run `./local-speech-to-text.sh edit` (or edit `~/.config/systemd/user/local-speech-to-text.env` directly) and configure the language:
+## CLI Usage
 
 ```bash
-# Spoken language ('auto' for auto-detect, or a language code like 'en', 'de', 'fr')
-# LSTT_LANG="auto"
+# Run as OpenAI-compatible HTTP server (systemd unit default)
+sherpa-stt-ctl --server --host 127.0.0.1 --port 20090 --threads 6
+
+# One-shot CLI transcription
+sherpa-stt-ctl /data/public/machine-learning/models/speech-to-text/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/test_wavs/de.wav
+
+# Verify Arch Linux Python & ffmpeg dependencies
+sherpa-stt-ctl --check-deps
 ```
 
-
-## Supported Audio Input Formats
-
-Since the service runs `whisper-server` with the `--convert` flag enabled by default in `assistants/local-speech-to-text.sh`, it leverages system-installed `ffmpeg` to dynamically transcode incoming audio files to the format expected by the whisper inference engine (16-bit PCM WAV, 16kHz, mono/stereo).
-
-Consequently, any audio format or container that can be demuxed and decoded by your host's `ffmpeg` installation is supported as an input format. This includes:
-
-- **MP3** (`.mp3`)
-- **AAC / MPEG-4 Audio** (`.aac`, `.m4a`, `.mp4`)
-- **Ogg / Vorbis / Opus** (`.ogg`, `.opus`)
-- **FLAC** (`.flac`)
-- **WAV / PCM** (`.wav`) (standardized to 16kHz during transcoding if not already)
-- **WebM / Matroska** (`.webm`, `.mka`, `.mkv`)
-- **Other formats** (such as WMA, AIFF, AMR, and others supported by the host's `ffmpeg` decoders)
-
-### Under the Hood: Transcoding Command
-
-When an audio file is uploaded to the server, it is temporarily stored and converted using the following `ffmpeg` call:
+### Quick API Verification
 
 ```bash
-ffmpeg -i "<input_file>" -y -ar 16000 -ac <channels> -c:a pcm_s16le "<output_file>.wav" 2>&1
+curl -sf http://127.0.0.1:20090/health
+
+curl -sf -X POST http://127.0.0.1:20090/v1/audio/transcriptions \
+  -F "file=@/data/public/machine-learning/models/speech-to-text/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/test_wavs/de.wav" \
+  -F "response_format=verbose_json"
 ```
 
-> [!NOTE]
-> Make sure `ffmpeg` is installed and available in the system's `PATH`. If running within the systemd sandbox, the service configures `BindPaths=%h` to ensure that any temporary files generated during transcoding can be written to the allowed directories in the home sandbox.
+## Security & Confinement
 
+Defined in `local-inference.yml` under `local-inference.slice`:
 
-### Switching between GPU and CPU Inference
+- **Zero GPU / Device Access:** `capabilities.hardware: false` and `capabilities.ipc_share: false` (`PrivateDevices=yes`, `PrivateIPC=yes`), with zero Vulkan/ROCm/HIP environment variables.
+- **CPU Threadpool Guardrail:** `OMP_NUM_THREADS=6` (matching `--threads 6`) and `OMP_WAIT_POLICY=PASSIVE` prevent OpenMP busy-spinning or desktop starvation while preserving 18–19× real-time DE/EN latency (`de.wav`: 152.5 ms, `en.wav`: 202.0 ms).
+- **Read-Only Model Mount:** `/data/public/machine-learning` is bind-mounted read-only (`BindReadOnlyPaths=`).
+- **Systemd Hardening:** `ProtectProc=invisible`, `RestrictNamespaces=yes`, `RestrictSUIDSGID=yes`, `SystemCallArchitectures=native`, `UnsetEnvironment=XDG_RUNTIME_DIR`, and masked system D-Bus socket.
 
-By default, the service runs the speech-to-text transcription engine on the GPU for maximum speed. If GPU resources are constrained, it can be run on the CPU instead.
+## Benchmark: CPU `sherpa-onnx` vs. Previous iGPU `whisper-server`
 
-To run the service on the CPU or GPU, run `./local-speech-to-text.sh edit` (or edit `~/.config/systemd/user/local-speech-to-text.env` directly) and change the `LSTT_NO_GPU` parameter:
+Measured on AMD Ryzen 7 PRO 5750G (8 cores / 16 threads, Radeon iGPU `Vulkan0`), 3-run averages comparing previous live iGPU `whisper-server` (`ggml-large-v3-turbo-q5_0.bin`) against CPU `sherpa-onnx` (`parakeet-tdt-0.6b-v3-int8`, `num_threads=8`, `provider="cpu"`):
 
-```bash
-# For CPU execution (uncomment to enable)
-LSTT_NO_GPU=true
+| Sample | Duration | Previous iGPU `whisper-server` | CPU `sherpa-onnx` (`t=8`) | Speedup | CPU Speed (×RT) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `test_de` (`de.wav`) | 2.75 s | 4,210 ms | **162 ms** | **26.0×** | 17.0× |
+| `test_en` (`en.wav`) | 3.85 s | 4,242 ms | **218 ms** | **19.5×** | 17.7× |
+| `de_short` (Kokoro DE) | 6.70 s | 4,341 ms | **330 ms** | **13.2×** | 20.3× |
+| `en_short` (Kokoro EN) | 9.45 s | 4,291 ms | **437 ms** | **9.8×** | 21.6× |
+| `de_long` (Kokoro DE) | 25.85 s | 4,899 ms | **1,195 ms** | **4.1×** | 21.6× |
+| `en_long` (Kokoro EN) | 31.07 s | 6,846 ms | **1,513 ms** | **4.5×** | 20.5× |
+| `en_real_45s` (1892 speech OGG) | 45.03 s | 7,147 ms | **2,404 ms** | **3.0×** | 18.7× |
 
-# For GPU execution (default, commented out)
-# LSTT_NO_GPU=true
-```
-
-### Backend Device Selection (Dynamic Backend Loading)
-
-When using a combined backend build (such as `whisper.cpp-git-ggml-hip`), the service supports dynamic loading of different acceleration backends (CPU, OpenBLAS, Vulkan, and HIP/ROCm) at runtime. 
-
-You can configure the target device using the `LSTT_DEVICE` environment variable. Run `./local-speech-to-text.sh edit` (or edit `~/.config/systemd/user/local-speech-to-text.env` directly) and configure the device:
-
-```bash
-# GPU/CPU backend device to use (e.g. hip, vulkan, cpu, openblas)
-# By default, whisper-server automatically selects the best available device.
-# To force a specific backend device, uncomment one of the options below:
-# LSTT_DEVICE="hip"
-# LSTT_DEVICE="vulkan"
-# LSTT_DEVICE="cpu"
-# LSTT_DEVICE="openblas"
-```
-
-
-## Implementation & Security Considerations
-
-### Centralized Sandboxing Configuration
-All systemd security and namespace options are centralized in the `get_shared_options` function within the control script. This ensures that the persistent background service (`local-speech-to-text.service`) and any transient runs (`exec` / `shell` commands) run with identical sandbox profiles, preventing configuration drift.
-
-### ROCm / GPU Access
-Because `whisper-server` requires direct access to GPU device nodes:
-
-- `PrivateDevices=no` is set in the systemd unit.
-- Access to `/dev/dri` and `/dev/kfd` is mandatory.
-- The user must be in the `render` and `video` groups.
-
-### Filesystem and Data Access
-- **Models**: Read-write access to `/data/public/machine-learning` is configured (required to read the GGML model).
-- **Sandboxing**: Uses `ProtectSystem=strict`.
-- **Audio Conversion**: The server automatically transcodes input audio files (e.g. MP3, AAC, FLAC) to the required format (16kHz WAV) using `ffmpeg`. Therefore, the script configures `BindPaths=%h` to allow the server to write transient temporary transcoded files in the home directory sandbox.
-- **Isolation**: The home directory (`%h` / `$HOME`) is bind-mounted, and system paths are kept read-only.
-
-### Configuration & Ports
-- **Default Port**: `20090`
-- **Configuration File**: Environment parameters are stored in `~/.config/systemd/user/local-speech-to-text.env`.
-
-## Verification & Test Results
-
-The speech-to-text service can be validated using the built-in test command:
-
-```bash
-./assistants/local-speech-to-text.sh test
-```
-
-This command downloads a test sample (`jfk.wav`), sends it to the running speech-to-text server, and verifies that the transcription succeeds and contains expected keywords.
-
-### Benchmarking Mode
-
-To benchmark transcription latency and throughput using a 45-second famous speech audio sample (President William McKinley's 1896 campaign address), run:
-
-```bash
-# Run speech-to-text benchmark (defaults to 10 runs)
-./assistants/local-speech-to-text.sh test --benchmark
-
-# Run speech-to-text benchmark for multiple repeats to compute cumulative averages (e.g. 5 runs)
-./assistants/local-speech-to-text.sh test --benchmark --repeat 5
-```
-
-This will automatically locate `speech-to-text.ogg` in the models directory or download it to `/tmp/speech-to-text.ogg` if the models directory is read-only.
-
+Model cold-load time is ~1.9 s with ~1.8 GiB peak host RAM and **0 MiB GPU VRAM**.

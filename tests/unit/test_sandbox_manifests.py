@@ -257,8 +257,8 @@ def test_mypai_signal_syncthing_v2_manifests_and_isolation(
     stt_text = (u_dir / "local-stt.service").read_text(encoding="utf-8")
     tts_text = (u_dir / "local-tts.service").read_text(encoding="utf-8")
 
-    # CPU-only confinement on router & tts
-    for cpu_svc in (router_text, tts_text):
+    # CPU-only confinement on router, stt & tts
+    for cpu_svc in (router_text, stt_text, tts_text):
         assert "Slice=local-inference.slice" in cpu_svc
         assert "PrivateDevices=yes" in cpu_svc
         assert "PrivateIPC=yes" in cpu_svc
@@ -271,8 +271,17 @@ def test_mypai_signal_syncthing_v2_manifests_and_isolation(
         in router_text
     )
     assert (
+        "BindReadOnlyPaths=/data/public/machine-learning:/data/public/machine-learning" in stt_text
+    )
+    assert (
         "BindReadOnlyPaths=/data/public/machine-learning:/data/public/machine-learning" in tts_text
     )
+    assert f"{home}/.local/bin/sherpa-stt-ctl" in stt_text
+    assert "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8" in stt_text
+    assert "/usr/bin/whisper-server" not in stt_text
+    assert "GGML_VK_VISIBLE_DEVICES" not in stt_text
+    assert "Environment=OMP_NUM_THREADS=6" in stt_text
+    assert "Environment=OMP_WAIT_POLICY=PASSIVE" in stt_text
 
     # GPU + IPC + all 9 infinity limits + isolated marker mount on local-chat-strata
     assert "PrivateDevices=no" in strata_text
@@ -299,18 +308,15 @@ def test_mypai_signal_syncthing_v2_manifests_and_isolation(
     ):
         assert directive in strata_text
 
-    # GPU without IPC on embedding & stt
-    for igpu_svc in (emb_text, stt_text):
-        assert "PrivateDevices=no" in igpu_svc
-        assert "PrivateIPC=yes" in igpu_svc
-        assert "UnsetEnvironment=XDG_RUNTIME_DIR" in igpu_svc
-        assert f"InaccessiblePaths=-{xdg_run}" in igpu_svc
-        assert (
-            "BindReadOnlyPaths=/data/public/machine-learning:/data/public/machine-learning"
-            in igpu_svc
-        )
+    # GPU without IPC on embedding (iGPU Vulkan0)
+    assert "PrivateDevices=no" in emb_text
+    assert "PrivateIPC=yes" in emb_text
+    assert "UnsetEnvironment=XDG_RUNTIME_DIR" in emb_text
+    assert f"InaccessiblePaths=-{xdg_run}" in emb_text
+    assert (
+        "BindReadOnlyPaths=/data/public/machine-learning:/data/public/machine-learning" in emb_text
+    )
     assert "--device Vulkan0" in emb_text
-    assert "/usr/bin/whisper-server" in stt_text
 
 
 def test_dagu_dags_worker_selector_and_no_retired_wrappers() -> None:
@@ -434,6 +440,7 @@ def test_mypai_install_hooks_binary_parity_with_bin_dir() -> None:
         "local-router",
         "strata-launcher",
         "kokoro-ctl",
+        "sherpa-stt-ctl",
         "local-download",
         "strata-sleep-hook",
     }

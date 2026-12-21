@@ -10,10 +10,10 @@ Input:
 |---------------|-----------------|------------------------|
 | **Local-Chat** | [20080](http://localhost:20080) | Llama-server serving OpenAI Chat/Vision LLM, FIM Code Completions (qwen-coder-fim), and optional text embeddings |
 | **Local-Chat-Strata** | [20080](http://localhost:20080) | Strata serving OpenAI Chat/Vision LLM (Qwen3.8-Flash-Next on RX 7900 XTX, alternative to local-chat) |
-| **Local-Embedding** | [20082](http://localhost:20082) | Llama-server serving OpenAI Text Embeddings |
-| **Local-Rerank** | [20086](http://localhost:20086) | Llama-server serving Document Reranking |
-| **Local-Speech-To-Text** | [20090](http://localhost:20090) | Whisper-server OpenAI audio transcription |
-| **Local-Text-to-Speech** | [20095](http://localhost:20095) | Qwen3-tts-server OpenAI audio synthesis |
+| **Local-Embedding** | [20082](http://localhost:20082) | `llama-server` serving OpenAI Text Embeddings (`Qwen3-Embedding-0.6B-Q8_0`, iGPU `Vulkan0`) |
+| **Local-Rerank** | [20086](http://localhost:20086) | `llama-server` serving Document Reranking (disabled by default) |
+| **Local-Speech-To-Text** | [20090](http://localhost:20090) | `sherpa-stt-ctl` (`sherpa-onnx` `parakeet-tdt-0.6b-v3` INT8, CPU-only) OpenAI audio transcription |
+| **Local-Text-to-Speech** | [20095](http://localhost:20095) | `kokoro-ctl` (`kokoro-onnx` CPU-only) OpenAI audio synthesis |
 | **Local-Image** | [20100](http://localhost:20100) | sd-server OpenAI and Automatic1111 compatible image generation|
 | **Local-Router** | [21080](http://localhost:21080) | combined service router / OpenAI proxy |
 
