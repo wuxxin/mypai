@@ -23,6 +23,24 @@ presence:
   messenger_sticky_ttl_seconds: 1800
   high_risk_bypass_silent_hours: true
   status_pad_enabled: true
+  call_hold_suppress_desktop_normal: true
+
+attention:
+  low:
+    interrupt_desktop: false
+    interrupt_messenger: false
+    cc_both: false
+    bypass_dnd_and_silent: false
+  normal:
+    interrupt_desktop: true
+    interrupt_messenger: true
+    cc_both: false
+    bypass_dnd_and_silent: false
+  urgent:
+    interrupt_desktop: true
+    interrupt_messenger: true
+    cc_both: true
+    bypass_dnd_and_silent: true
 
 routing:
   controller_sla_seconds: 30.0
@@ -83,6 +101,7 @@ signal:
 
 chat:
   restart_context_hours: 24
+  summary_model: nanbeige4.3-3b
 
 syncthing:
   enabled: true
@@ -113,6 +132,13 @@ board:
   high_priority_threshold: 200
   default_cloud_runner: agy
   max_attempts: 3
+  validity_gate:
+    enabled: true
+    auto_approve_low_risk: false
+    model: qwen3.8-flash-next
+    reasoning_effort: medium
+    max_tokens: 2048
+    timeout_seconds: 30.0
 
 # Generic gateway-managed named RPC sessions.
 # start:          on_demand | always
@@ -134,5 +160,20 @@ sessions:
     cwd: $LIFEOS_CWD
     peers_role: coordinator
     approver: null
+    quiet: true
+    restart_on_crash: false
+  - name: lifeos-ops
+    kind: agent
+    enabled: true
+    start: on_demand
+    unload_on_idle: 1800
+    bin: lifeos
+    preamble_file: ~/.omp/agent/prompts/lifeos-ops.md
+    tools: read,grep,glob,edit,write,bash
+    extra_args:
+      - "--no-lsp"
+    cwd: $LIFEOS_CWD
+    peers_role: peer
+    approver: peer-controller
     quiet: true
     restart_on_crash: false

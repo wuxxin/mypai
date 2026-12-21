@@ -12,6 +12,10 @@ from mypai.gateway.ids import short_handle
 
 BoardLane = Literal["LOCAL", "CLOUD"]
 BoardRunner = Literal["lifeos-local", "omp-cloud", "agy"]
+BoardPrivacyScope = Literal["non_private", "private_required"]
+BoardRevisionKind = Literal["adjust", "extend", "replan"]
+ValidityVerdict = Literal["approve", "needs_principal", "revise"]
+ValidityConfidence = Literal["high", "medium", "low"]
 BoardSource = Literal["lifeos", "principal"]
 BoardRiskLevel = Literal["low", "high"]
 BoardStatus = Literal[
@@ -119,6 +123,122 @@ def resolve_card_work_root(
     return base.expanduser().resolve() / clean_id
 
 
+def resolve_card_work_root_for_scope(
+    privacy_scope: BoardPrivacyScope,
+    card_id: str,
+    *,
+    local_work_root: Path,
+    cloud_work_root: Path,
+) -> Path:
+    """Resolve the kernel-isolated artifact & worktree directory from card privacy_scope."""
+    lane: BoardLane = "LOCAL" if privacy_scope == "private_required" else "CLOUD"
+    return resolve_card_work_root(
+        lane,
+        card_id,
+        local_work_root=local_work_root,
+        cloud_work_root=cloud_work_root,
+    )
+
+
+class StageRouteSpec(BaseModel):
+    """Execution lane and runner for one Work-Board lifecycle stage."""
+
+    lane: BoardLane
+    runner: BoardRunner
+
+    @model_validator(mode="after")
+    def _validate_pair(self) -> StageRouteSpec:
+        self.runner = validate_lane_runner(self.lane, self.runner)
+        return self
+
+
+class BoardStageRoutes(BaseModel):
+    """Per-stage hybrid routing map for a Work-Board card."""
+
+    intake: StageRouteSpec = Field(
+        default_factory=lambda: StageRouteSpec(lane="LOCAL", runner="lifeos-local")
+    )
+    plan: StageRouteSpec = Field(
+        default_factory=lambda: StageRouteSpec(lane="LOCAL", runner="lifeos-local")
+    )
+    build: StageRouteSpec = Field(
+        default_factory=lambda: StageRouteSpec(lane="LOCAL", runner="lifeos-local")
+    )
+    verify: StageRouteSpec = Field(
+        default_factory=lambda: StageRouteSpec(lane="LOCAL", runner="lifeos-local")
+    )
+    ship: StageRouteSpec = Field(
+        default_factory=lambda: StageRouteSpec(lane="LOCAL", runner="lifeos-local")
+    )
+
+    def for_stage(self, stage: BoardStage) -> StageRouteSpec:
+        return cast(StageRouteSpec, getattr(self, stage))
+
+    def enforce_privacy_scope(self, privacy_scope: BoardPrivacyScope) -> BoardStageRoutes:
+        if self.intake.lane != "LOCAL" or self.intake.runner != "lifeos-local":
+            raise ValueError("intake stage must always run LOCAL/lifeos-local")
+        if self.ship.lane != "LOCAL" or self.ship.runner != "lifeos-local":
+            raise ValueError("ship stage must always run LOCAL/lifeos-local")
+        if privacy_scope == "private_required":
+            for st in ("plan", "build", "verify"):
+                spec = self.for_stage(st)
+                if spec.lane != "LOCAL" or spec.runner != "lifeos-local":
+                    raise ValueError(
+                        f"privacy_scope='private_required' forbids CLOUD routing on stage {st!r}"
+                    )
+        return self
+
+
+def default_stage_routes(
+    privacy_scope: BoardPrivacyScope,
+    *,
+    cloud_runner: Literal["agy", "omp-cloud"] = "agy",
+) -> BoardStageRoutes:
+    """Build canonical per-stage hybrid routes for a given privacy_scope."""
+    local_spec = StageRouteSpec(lane="LOCAL", runner="lifeos-local")
+    if privacy_scope == "private_required":
+        return BoardStageRoutes(
+            intake=local_spec,
+            plan=local_spec,
+            build=local_spec,
+            verify=local_spec,
+            ship=local_spec,
+        )
+    cloud_spec = StageRouteSpec(lane="CLOUD", runner=cloud_runner)
+    return BoardStageRoutes(
+        intake=local_spec,
+        plan=cloud_spec,
+        build=cloud_spec,
+        verify=cloud_spec,
+        ship=local_spec,
+    )
+
+
+class BoardRevisionEntry(BaseModel):
+    """Structured Principal revision/extension record stored in board_cards.revisions_json."""
+
+    revision_no: int = Field(ge=1)
+    kind: BoardRevisionKind
+    feedback: str = Field(min_length=1, max_length=10000)
+    target_stage: Literal["plan", "build"]
+    requested_by: str = "principal"
+    base_commit_sha: str | None = None
+    created_at: str
+
+
+class ValidityGateResult(BaseModel):
+    """Structured Local LifeOS Validity Gate verdict stored on board_evidence_packs.validity_json."""
+
+    verdict: ValidityVerdict
+    confidence: ValidityConfidence
+    reasoning: str = ""
+    checks: list[str] = Field(default_factory=list)
+    model: str = ""
+    duration_ms: int = Field(default=0, ge=0)
+    shadow_mode: bool = True
+    auto_approved: bool = False
+
+
 class BoardCardCreateRequest(BaseModel):
     """Payload for POST /v1/board/cards."""
 
@@ -179,7 +299,9 @@ class BoardPromoteRequest(BaseModel):
 class BoardRequestChangesRequest(BaseModel):
     """Payload for POST /v1/board/cards/{id}/request-changes."""
 
+    kind: BoardRevisionKind = "adjust"
     feedback: str = Field(min_length=1, max_length=10000)
+    skip_replan: bool = False
 
     @field_validator("feedback")
     @classmethod

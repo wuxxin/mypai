@@ -186,6 +186,7 @@ class PresenceConfig(BaseModel):
     )
     high_risk_bypass_silent_hours: bool = True
     status_pad_enabled: bool = True
+    call_hold_suppress_desktop_normal: bool = True
 
     @field_validator("desktop_bridge_socket", mode="before")
     @classmethod
@@ -265,10 +266,56 @@ class SignalSectionConfig(BaseModel):
     inform_read_action: Literal["edit", "react", "none"] = "edit"
 
 
+class AttentionUrgencyRule(BaseModel):
+    """Channel interruption behavior for one urgency tier (low | normal | urgent)."""
+
+    interrupt_desktop: bool = True
+    interrupt_messenger: bool = True
+    cc_both: bool = False
+    bypass_dnd_and_silent: bool = False
+
+
+class AttentionPolicyConfig(BaseModel):
+    """Explicit Urgency x Channel interruption policy for the Principal Attention Contract."""
+
+    low: AttentionUrgencyRule = Field(
+        default_factory=lambda: AttentionUrgencyRule(
+            interrupt_desktop=False,
+            interrupt_messenger=False,
+            cc_both=False,
+            bypass_dnd_and_silent=False,
+        )
+    )
+    normal: AttentionUrgencyRule = Field(
+        default_factory=lambda: AttentionUrgencyRule(
+            interrupt_desktop=True,
+            interrupt_messenger=True,
+            cc_both=False,
+            bypass_dnd_and_silent=False,
+        )
+    )
+    urgent: AttentionUrgencyRule = Field(
+        default_factory=lambda: AttentionUrgencyRule(
+            interrupt_desktop=True,
+            interrupt_messenger=True,
+            cc_both=True,
+            bypass_dnd_and_silent=True,
+        )
+    )
+
+    def rule_for(self, urgency: Literal["low", "normal", "urgent"]) -> AttentionUrgencyRule:
+        if urgency == "low":
+            return self.low
+        if urgency == "urgent":
+            return self.urgent
+        return self.normal
+
+
 class ChatSectionConfig(BaseModel):
-    """Multi-surface principal-chat restart continuity knobs."""
+    """Multi-surface principal-chat restart continuity and summary model knobs."""
 
     restart_context_hours: int = Field(default=DEFAULT_CHAT_RESTART_CONTEXT_HOURS, ge=1, le=168)
+    summary_model: str = Field(default="nanbeige4.3-3b", min_length=1)
 
 
 class SyncthingConfig(BaseModel):
@@ -398,8 +445,19 @@ def _default_cloud_work_root() -> Path:
     return base / "mypai" / "work"
 
 
+class ValidityGateConfig(BaseModel):
+    """Synchronous Local LifeOS Validity Gate evaluator settings for Work-Board review."""
+
+    enabled: bool = True
+    auto_approve_low_risk: bool = False
+    model: str = Field(default="qwen3.8-flash-next", min_length=1)
+    reasoning_effort: Literal["minimal", "low", "medium", "high"] = "medium"
+    max_tokens: int = Field(default=2048, ge=512, le=8192)
+    timeout_seconds: float = Field(default=30.0, ge=5.0, le=120.0)
+
+
 class BoardConfig(BaseModel):
-    """Principal Work Board storage roots, WIP caps, and JIT Dispatcher knobs."""
+    """Principal Work Board storage roots, WIP caps, Validity Gate, and JIT Dispatcher knobs."""
 
     enabled: bool = True
     local_work_root: Path = Field(default_factory=_default_local_work_root)
@@ -413,6 +471,7 @@ class BoardConfig(BaseModel):
     high_priority_threshold: int = Field(default=200, ge=1, le=10000)
     default_cloud_runner: Literal["agy", "omp-cloud"] = "agy"
     max_attempts: int = Field(default=3, ge=1, le=20)
+    validity_gate: ValidityGateConfig = Field(default_factory=ValidityGateConfig)
 
     @field_validator("local_work_root", mode="before")
     @classmethod
@@ -434,6 +493,7 @@ class GatewayFileConfig(BaseModel):
 
     schema_version: int = 1
     presence: PresenceConfig = Field(default_factory=PresenceConfig)
+    attention: AttentionPolicyConfig = Field(default_factory=AttentionPolicyConfig)
     routing: RoutingConfig = Field(default_factory=RoutingConfig)
     signal: SignalSectionConfig = Field(default_factory=SignalSectionConfig)
     chat: ChatSectionConfig = Field(default_factory=ChatSectionConfig)
@@ -578,6 +638,7 @@ class GatewayConfig(BaseSettings):
 
     # Structured sections loaded from config/gateway.yml
     presence: PresenceConfig = Field(default_factory=PresenceConfig)
+    attention: AttentionPolicyConfig = Field(default_factory=AttentionPolicyConfig)
     routing: RoutingConfig = Field(default_factory=RoutingConfig)
     signal: SignalSectionConfig = Field(default_factory=SignalSectionConfig)
     chat: ChatSectionConfig = Field(default_factory=ChatSectionConfig)
@@ -589,9 +650,12 @@ class GatewayConfig(BaseSettings):
     def apply_file_config(self, file_cfg: GatewayFileConfig) -> None:
         """Hydrate structured sections from gateway.yml."""
         self.presence = file_cfg.presence
+        self.attention = file_cfg.attention
         self.routing = file_cfg.routing
         self.signal = file_cfg.signal
         self.chat = file_cfg.chat
+        if file_cfg.chat.summary_model:
+            self.chat_summary_model = file_cfg.chat.summary_model
         self.syncthing = file_cfg.syncthing
         self.ui = file_cfg.ui
         self.system_ops = file_cfg.system_ops

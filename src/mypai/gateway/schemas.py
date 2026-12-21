@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, Protocol
 from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -15,6 +15,9 @@ SourceChannel = Literal["messenger", "ui", "terminal", "api", "syncthing"]
 ChatSourceChannel = Literal["messenger", "ui", "terminal"]
 ReadChannel = Literal["desktop", "messenger", "ui", "terminal"]
 InformTier = Literal["work_complete", "alert", "info"]
+AttentionUrgency = Literal["low", "normal", "urgent"]
+CallState = Literal["idle", "ringing", "talking"]
+AttentionItemKind = Literal["approval", "ask", "board_plan", "board_review", "inform"]
 InformInteractionMode = Literal["none", "confirm", "reactions"]
 InformDeliveryStatus = Literal[
     "delivered", "queued_desktop", "queued_messenger", "suppressed", "failed"
@@ -127,6 +130,7 @@ class InformCreateRequest(BaseModel):
     title: str | None = None
     fields: list[tuple[str, str]] = Field(default_factory=list)
     tier: InformTier = "info"
+    urgency: AttentionUrgency | None = None
     interaction_mode: InformInteractionMode = "none"
     reaction_actions: dict[str, InformAction] = Field(default_factory=dict)
     follow_up: InformAction | None = None
@@ -213,6 +217,7 @@ class AskCreateRequest(BaseModel):
     allow_multiple: bool = False
     free_text: bool = False
     default_option: str | None = None
+    urgency: AttentionUrgency = "normal"
     mode: Literal["wait", "async"] = "wait"
     ttl_seconds: int | None = Field(default=None, ge=5, le=86400)
     target_channel: TargetChannel = "auto"
@@ -233,6 +238,7 @@ class ApprovalCreateRequest(BaseModel):
     title: str = Field(min_length=1)
     summary: str = Field(min_length=1)
     risk: Literal["normal", "high"] = "normal"
+    urgency: AttentionUrgency | None = None
     mode: Literal["wait", "async"] = "wait"
     ttl_seconds: int | None = Field(default=None, ge=5, le=86400)
     target_channel: TargetChannel = "auto"
@@ -292,6 +298,21 @@ class SessionSendRequest(BaseModel):
     mode: Literal["prompt", "steer", "follow_up"] = "prompt"
     wait_reply: bool = True
     timeout_seconds: int = Field(default=120, ge=5, le=1800)
+    sender: str | None = Field(default=None, max_length=160)
+
+
+class SessionTurnResponse(BaseModel):
+    """Tracked turn state for async/long-running named session dispatches."""
+
+    turn_id: str
+    session: str
+    status: Literal["running", "completed", "error", "aborted", "exited"]
+    mode: Literal["prompt", "steer", "follow_up"] = "prompt"
+    sender: str | None = None
+    text: str = ""
+    error: str | None = None
+    started_at: str
+    completed_at: str | None = None
 
 
 class DesktopPresenceUpdateRequest(BaseModel):
@@ -300,6 +321,71 @@ class DesktopPresenceUpdateRequest(BaseModel):
     locked: bool = False
     dnd: bool = False
     connected: bool = True
+
+
+class MobilePresenceUpdateRequest(BaseModel):
+    """Event-driven GSConnect mobile presence and call-state payload from desktop bridge."""
+
+    available: bool = True
+    connected_count: int = Field(default=0, ge=0)
+    lan_reachable: bool = False
+    device_id: str | None = Field(default=None, max_length=128)
+    device_name: str | None = Field(default=None, max_length=160)
+    battery_level: int | None = Field(default=None, ge=0, le=100)
+    battery_charging: bool | None = None
+    phone_call_active: bool = False
+    call_state: CallState = "idle"
+    call_id: str | None = Field(default=None, max_length=128)
+
+
+class CallHoldWriter(Protocol):
+    """Shared T1/T2 protocol for synchronizing GSConnect active phone calls with Pulse v10."""
+
+    def set_call_active(self, active: bool, *, call_id: str | None = None) -> bool: ...
+
+
+class AttentionItemResponse(BaseModel):
+    """Normalized item inside GET /v1/attention unified Principal Attention Queue."""
+
+    id: str
+    short_id: str
+    kind: AttentionItemKind
+    urgency: AttentionUrgency
+    title: str
+    summary: str = ""
+    source: str = ""
+    status: str = "pending"
+    risk: Literal["normal", "high"] | None = None
+    created_at: str | None = None
+    expires_at: str | None = None
+    tool_call_id: str | None = None
+    parent_tool_call_id: str | None = None
+    plan_file_path: str | None = None
+    options: list[str] = Field(default_factory=list)
+    allow_multiple: bool = False
+    free_text: bool = False
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class AttentionQueueResponse(BaseModel):
+    """Response payload for GET /v1/attention."""
+
+    count: int
+    urgent_count: int
+    normal_count: int
+    low_count: int
+    items: list[AttentionItemResponse] = Field(default_factory=list)
+
+
+class ApprovalPlanResponse(BaseModel):
+    """Safe read-only response payload for GET /v1/approvals/{id}/plan."""
+
+    id: str
+    short_id: str
+    plan_file_path: str
+    content: str
+    truncated: bool = False
+    content_type: str = "text/markdown; charset=utf-8"
 
 
 class ManualDndRequest(BaseModel):

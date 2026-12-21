@@ -134,8 +134,18 @@ def test_load_named_sessions_from_repo_gateway_yml(
     assert "--ephemeral" in file_cfg.routing.controller.command
     assert "--tools" in file_cfg.routing.controller.command
     sessions = file_cfg.sessions
-    assert len(sessions) == 1
+    assert len(sessions) == 2
+    assert {s.name for s in sessions} == {"principal-chat", "lifeos-ops"}
     assert all(s.name != "peer-controller" for s in sessions)
+
+    ops = next(s for s in sessions if s.name == "lifeos-ops")
+    assert ops.kind == "agent"
+    assert ops.enabled is True
+    assert ops.start == "on_demand"
+    assert ops.unload_on_idle == 1800.0
+    assert ops.peers_role == "peer"
+    assert ops.approver == "peer-controller"
+    assert ops.preamble_file is not None and ops.preamble_file.name == "lifeos-ops.md"
 
     chat = next(s for s in sessions if s.name == "principal-chat")
     assert chat.kind == "chat"
