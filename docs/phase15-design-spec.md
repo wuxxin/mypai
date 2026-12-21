@@ -362,9 +362,9 @@ Before live cutover, the Coordinator verifies every item below:
     - **WebUI interactive spot-checks:** Verify `:22085/ui` Chat **Live Trace** (`Tools & Thinking`), Silero VAD **Voice Mode** barge-in + **Continue in Chat**, and one live low-risk Work-Board card exercising `board.validity_gate.auto_approve_low_risk: true`.
     - **Conditional PIM activation (non-blocking):** If Principal supplies `$LIFEOS_CWD/PIM/config/` credentials + `?kpxc://` secrets during Phase 15 execution, run `pim-sync-local` and verify `:22085/ui` PIM Agenda/Inbox, calendar reminders, and soft `in_meeting` presence; otherwise record as cleanly deferred without blocking Phase 15 sign-off.
 
-5. **Cumulative `Phases 0 → 15` E2E Gate & SemVer `v0.4.0` Release:**
+5. **Streamlined Phase 15 Gate & SemVer `v0.4.0` Release (Combined Interactive E2E at Phase 16):**
 
-    - Pass the cumulative `Phases 0 → 15` regression battery ([Live E2E Testing](e2e-testing.md)) and append permanent Phase 15 checks.
-    - Archive `docs/phase15-design-spec.md` → `docs/archive/phase15-design-spec.md`, condense Phase 15 into [History & Decisions](history.md), update [Backlog & TODO](todo.md), bump `pyproject.toml` to `0.4.0`, and commit cleanly on `main`.
+    - Run automated non-interactive regression checks (Gateway `/healthz` + `/v1/overview`, `:21080/health`, Dagu workers, `signal-ctl test`, `make bridge-smoke`, plus all Phase 15 delta proofs above) without repeating the full manual click-through battery from Phase 14; the full interactive Principal E2E walkthrough (`Phases 0 → 16`) runs once cleanly at Phase 16 closeout alongside live Mood Review verification.
+    - Append permanent Phase 15 checks to [Live E2E Testing](e2e-testing.md), archive `docs/phase15-design-spec.md` → `docs/archive/phase15-design-spec.md`, condense Phase 15 into [History & Decisions](history.md), update [Backlog & TODO](todo.md), bump `pyproject.toml` to `0.4.0`, and commit cleanly on `main`.
     - Push to `origin/main` (if requested by Principal) or verify GitHub Actions `CI` (`ci.yml`) and `Docs` (`docs.yml`) both pass green (`✓`).
     - Create annotated tag `v0.4.0` on `main`, rebuild `submodules/aur-packages/mypai-git/` (`makepkg -C`, `.SRCINFO`, `namcap -i` 0 errors), confirm `vercmp` reports `0.4.0.r0.g... > 0.3.0.r668.g921aac3`, and commit the updated submodule pointer.

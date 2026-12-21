@@ -50,7 +50,29 @@ When working through Phases 8+ in Antigravity, **proactively remind the Principa
 - **T4 — Closed-Loop Ideas Rejection Feedback (`lifeos-signal-harvest`):** Feed open `ideas` + recently dismissed/cancelled Board cards (with rejection notes) into nightly `MEMORY/HARVEST/YYYY-MM-DD.md` and the harvest LLM prompt for deduplication, negative taste signal, and an advisory `stale_ideas` list (never silent auto-delete), plus a local `session:lifeos-ops` audit over the private ideas worklog.
 - **T5 — Zed FIM Tuning & Working-Spec Stress Benchmark:** Debug/tune `config/zed/settings.fim.json` against `local-fim` (`:20083`), and build permanent `tools/benchmarks/bench_working_spec.py` (context-size scaling + cold vs. hot-turn TTFT & sustained hot-turn rate for typical chat, coding, and Dagu workflow profiles + heterogeneous dGPU/iGPU/CPU contention + queue envelope → published in [Host Topology & Installed Files](host-topology.md)).
 - **T6 — GitHub CI Parity & SemVer Release Docs:** Fix failing `.github/workflows/ci.yml` (`pyproject.toml` missing core runtime deps `fastapi`/`numpy`/`prometheus-client`/`pynacl`/`tiktoken`, optional-import typing for clean Ubuntu Python 3.14, updated `ci.yml` paths + non-mutating `make ci` verified in `--no-system-site-packages` venv), and document monotonic SemVer tagging (`v0.4.0` annotated tag on `main`, `pyproject.toml`, `mypai-git` `PKGBUILD`/`.SRCINFO`, `vercmp` check) in [Core Upgrade & Packaging Flow](core-upgrade-flow.md).
-- **Step 4 Closing Gate & Interactive Spot-Checks:** Tier 1 boundary-delta & `--privacy-scan` check, live `POST /v1/system/upgrade`, live WebUI Chat Live Trace / Silero VAD / auto-approve low-risk Board verification, conditional non-blocking PIM activation (if credentials supplied), cumulative `Phases 0 → 15` gate, `v0.4.0` annotated tag, and `mypai-git` rebuild (`0.4.0.r0.g... > 0.3.0.r668.g...`).
+- **Step 4 Streamlined Phase 15 Gate:** Tier 1 boundary-delta & `--privacy-scan` check, live `POST /v1/system/upgrade`, automated non-interactive health checks + Phase 15 delta proofs (deferring the full interactive human click-through E2E battery to one combined `Phases 0 → 16` gate at Phase 16 closeout), `v0.4.0` annotated tag, and `mypai-git` rebuild (`0.4.0.r0.g... > 0.3.0.r668.g...`).
+
+### Phase 16 — Hybrid Zero-LLM Mood Review (Pre-`/grill-me` Draft)
+
+- **Gateway-Owned Zero-LLM `MoodReviewEngine` (`State.ts` + `MoodProtocol.md` SSOT):**
+
+    - Parse questions and `−`/`+` anchors dynamically at runtime from private `$LIFEOS_CWD/CUSTOMIZATIONS/SKILLS/Interview/MoodProtocol.md` (clean fallback to `State.ts`'s built-in signed `±3` roster when absent; zero private text in the public repo).
+    - Persist active in-progress review state in `mypai-principal-gateway` (Evening Review: 12 dims in 3 blocks of 4 `E MT FK PR` · `M UR TP AN` · `AU SE ST SZ` + habits `K`/`W`/`A` + verbatim notes; Morning Review: Sleep `S`/`SC` + Energy `E` + Affirmation `A` + note) so reviews can start on one surface and finish seamlessly on another.
+    - Persist completed ratings directly through `bun ~/.claude/LIFEOS/TOOLS/State.ts log "<CODE><±N> [note]" --source interview --review evening|morning`, `reset A|K|W`, and emit the exact `State.ts mood-md` row with **zero LLM calls**.
+    - Keep mood payloads strictly authenticated (UI-cookie + CSRF on `/ui/mood`, Bearer-authenticated host desktop applet access; never exposed unauthenticated or to cloud harnesses).
+
+- **Signal Self-Cleaning Single-Poll Wizard (`/mood` & 0-LLM `evening-review.yaml`):**
+
+    - Triggerable via `/mood` (`/mood evening`, `/mood morning`, `/mood cancel`), scheduled 22:00 `evening-review.yaml` (upgraded from LLM conversation seed to direct `POST /v1/mood/reviews`), or WebUI / GNOME `mypai-attention`.
+    - Sends one clean Signal poll at a time (`N/12 · <Dimension>` + anchors, options `["+3", "+2", "+1", "-1", "-2", "-3", "Skip"]`, zero excluded); on each inbound `poll_vote`, immediately `remoteDelete`s the answered poll (fallback `sendPollTerminate`) and posts the next dimension so chat stays clutter-free.
+    - Supports verbatim free-text note replies (attaching to the last/current dimension), compact shorthand parsing (`E+2 MT-1 ...`), and a final multi-select habits poll (`Walk`, `Workout`, `Affirmation`, `None`) before writing via `State.ts` and replying with the generated `mood-md` row.
+
+- **WebUI (`:22085/ui`) & Native GNOME `mypai-attention` Mood Form (Zero-LLM):**
+
+    - Dedicated full-form mood review interface in both the Svelte 5 SPA and GTK4/Libadwaita `mypai-attention` displaying all grouped dimensions at once (3×4 Evening blocks or Morning 2-question card), 6 tactile `-3 -2 -1 +1 +2 +3` toggle pills (never `0`, no preselection), per-dimension/session note fields, and habit toggles (`Walk`, `Workout`, `Affirmation`).
+    - Cross-surface live sync: pre-fills answers already tapped on Signal, and submitting from WebUI or `mypai-attention` writes via `State.ts` and immediately deletes/terminates any open Signal poll.
+
+- **Combined `Phases 0 → 16` Interactive Principal E2E Gate:** Run one consolidated interactive Principal walkthrough at Phase 16 closeout covering both Phase 15 surfaces and Phase 16 live hybrid Mood Review across Signal, WebUI, and GNOME `mypai-attention`.
 
 ---
 
