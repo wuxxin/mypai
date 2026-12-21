@@ -278,11 +278,11 @@
         </button>
       </div>
 
-      <!-- 3-State Color-Scheme Switcher: Auto | Light | Dark -->
+      <!-- Compact 3-State Color-Scheme Switcher: Auto | Light | Dark -->
       <div
         role="group"
         aria-label="Color scheme"
-        class="inline-flex items-center gap-0.5 rounded-lg border border-slate-300 bg-slate-100 p-0.5 dark:border-slate-700/90 dark:bg-slate-900"
+        class="inline-flex items-center rounded-lg border border-slate-300 bg-slate-100 p-0.5 dark:border-slate-700/90 dark:bg-slate-900"
       >
         {#each themeOptions as opt (opt.key)}
           <button
@@ -291,10 +291,10 @@
             aria-pressed={themeStore.preference === opt.key}
             aria-label={themeTooltip(opt.key)}
             title={themeTooltip(opt.key)}
-            class="inline-flex min-h-[28px] items-center gap-1.5 rounded-md px-2 py-1 text-[11px] font-medium transition {themeStore.preference ===
+            class="inline-flex h-6 w-6 items-center justify-center rounded-md transition {themeStore.preference ===
             opt.key
               ? 'bg-white text-sky-700 shadow-xs ring-1 ring-slate-200 dark:bg-slate-800 dark:text-sky-200 dark:ring-slate-700'
-              : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'}"
+              : 'text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'}"
           >
             {#if opt.key === 'system'}
               <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -319,7 +319,6 @@
                 <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
               </svg>
             {/if}
-            <span class="hidden xl:inline">{opt.label}</span>
           </button>
         {/each}
       </div>
