@@ -55,6 +55,7 @@ When working through Phases 8+ in Antigravity, **proactively remind the Principa
     - **Opt-In Desktop & Live PIM Activation:** Run `bin/mypai-hotkey-setup --install` (opt-in `Super+Shift+A` → `mypai-attention`) and populate live `$LIFEOS_CWD/PIM/config/` accounts when ready so `local-pim snapshot` lights up WebUI PIM Agenda/Inbox, calendar reminders, and soft `in_meeting` quiet presence.
 
 - **Phase 14 Pre-Packaging Gate (post-Phase 13, pre-AUR `mypai` PKGBUILD):** Dedicated read-only `security-arch-auditor` pass covering full-stack confinement & WebSocket/streaming audio audit, repo-wide dead script/config sweep, and `namcap`/FHS hygiene.
+- **Full Interactive Principal E2E Gate (`Phases 0 → 14`, post-cutover):** Run the complete live interactive battery together with the Principal across every interactive surface ([Live E2E Testing](e2e-testing.md)) — GNOME Desktop notifications, `mypai-attention` (+ Capture Screen & `Super+Shift+A` hotkey), `mypai-capture`, Signal (reactions, swipe-replies, polls, voice notes, image vision, `/board`, `/system`), Svelte 5 `:22085/ui` (Attention Plan Preview & Call-Tree, Work-Board + Validity Calibration + `diff.html` iframe, Chat + Capture + Voice Mode barge-in & Continue in Chat, Read-Only PIM, Activity, System Drawer + GSConnect Quick Actions, System/Light/Dark toggle), live `lifeos` terminal peer messaging (`peers-mcp`), Dagu workflows, `local-fim` + Zed, and AUR `mypai` package verification.
 
 ---
 
