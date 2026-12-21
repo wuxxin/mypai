@@ -20,6 +20,7 @@ TOOL_EXAMPLES: dict[str, str] = {
     "dagu_read": 'Example: {"target": "dags"} or {"target": "runs", "name": "morning-brief"}',
     "dagu_change": 'Example: {"type": "upsert_dag", "mode": "preview", "name": "daily-check", "spec": "steps:\\n  - name: ping\\n    command: echo ok"}',
     "dagu_execute": 'Example: {"action": "start", "name": "morning-brief", "wait": false}',
+    "dagu_watch": 'Example: {"target": "run", "name": "daily-digest", "dagRunId": "<run_id>", "waitTimeoutSeconds": 60}',
 }
 
 
@@ -98,7 +99,7 @@ class DaguMcpProxy:
         self._owns_client = client is None
         self._client = client or httpx.Client(
             auth=auth,
-            timeout=httpx.Timeout(60.0, connect=5.0),
+            timeout=httpx.Timeout(330.0, connect=5.0),
         )
 
     def close(self) -> None:

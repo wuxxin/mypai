@@ -137,11 +137,30 @@ class ChatRpcFormBridge:
             if option_labels:
                 summary += f"\nOptions: {', '.join(lbl for lbl in option_labels if lbl)}"
 
+            tool_call_id = str(frame.get("toolCallId") or "").strip()
+            parent_tool_call_id = str(frame.get("parentToolCallId") or "").strip()
+            plan_file_path = str(frame.get("planFilePath") or "").strip()
+            if plan_file_path:
+                summary += f"\nPlan: {plan_file_path}"
+
             raw_timeout = frame.get("timeout")
             if isinstance(raw_timeout, (int, float)) and raw_timeout > 0:
                 ttl_seconds = max(5, int(round(float(raw_timeout) / 1000.0)))
             else:
                 ttl_seconds = self._cfg.routing.default_approval_ttl_seconds
+
+            metadata: dict[str, Any] = {
+                "session": self._spec.name,
+                "session_id": self._rpc.session_id,
+                "rpc_ui_request_id": req_id,
+                "approver": self._spec.approver,
+            }
+            if tool_call_id:
+                metadata["tool_call_id"] = tool_call_id
+            if parent_tool_call_id:
+                metadata["parent_tool_call_id"] = parent_tool_call_id
+            if plan_file_path:
+                metadata["plan_file_path"] = plan_file_path
 
             result = await self._routing.route_approval(
                 source=self._spec.name,
@@ -151,12 +170,7 @@ class ChatRpcFormBridge:
                 mode="wait",
                 ttl_seconds=ttl_seconds,
                 idempotency_key=f"rpc-approval:{self._rpc.session_id or self._spec.name}:{req_id}",
-                metadata={
-                    "session": self._spec.name,
-                    "session_id": self._rpc.session_id,
-                    "rpc_ui_request_id": req_id,
-                    "approver": self._spec.approver,
-                },
+                metadata=metadata,
                 caller_type="headless-harness",
                 llm="local",
                 session_id=self._rpc.session_id,

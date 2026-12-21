@@ -38,6 +38,7 @@ class InboundEvent:
     read_timestamps: list[int] = field(default_factory=list)
     previews: list[dict[str, Any]] = field(default_factory=list)
     mentions: list[dict[str, Any]] = field(default_factory=list)
+    is_unidentified_sender: bool | None = None
 
 
 @dataclass(slots=True)

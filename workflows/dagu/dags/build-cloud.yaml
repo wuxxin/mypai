@@ -20,14 +20,14 @@ handler_on:
         --lane CLOUD \
         --run-id "${DAG_RUN_ID}" \
         --outcome fail \
-        --error "Work Board build-cloud failed in run ${DAG_RUN_ID}" \
+        --error "Work Board build-cloud failed in run ${DAG_RUN_ID} (steps: ${DAG_FAILED_STEPS:-unknown})" \
         --gateway-url "${consts.PRINCIPAL_GATEWAY}" || true
       workflow-inform \
         --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
         --step failure \
         --tier alert \
         --title "⚠️ Work Board Stage Failed: ${DAG_NAME:-build-cloud}" \
-        --body "Card \`${CARD_ID}\` (plan \`${PLAN_ID}\`) failed in \`build-cloud\` (run \`${DAG_RUN_ID:-unknown}\`)."
+        --body "Card \`${CARD_ID}\` (plan \`${PLAN_ID}\`) failed in \`build-cloud\` (run \`${DAG_RUN_ID:-unknown}\`, steps: \`${DAG_FAILED_STEPS:-unknown}\`)."
 
 steps:
   - name: guard_ready

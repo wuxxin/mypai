@@ -1,4 +1,4 @@
-"""Pure signal-cli 0.14.10 JSON-RPC (:20888/api/v1/rpc) + SSE (:20888/api/v1/events) adapter."""
+"""Pure signal-cli 0.14.11 JSON-RPC (:20888/api/v1/rpc) + SSE (:20888/api/v1/events) adapter."""
 
 from __future__ import annotations
 
@@ -31,11 +31,114 @@ log = logging.getLogger(__name__)
 
 _SAFE_URI_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _FENCE_OPEN_RE = re.compile(r"```[^\n]*\n")
+_VALID_SIGNAL_STYLES = frozenset({"BOLD", "ITALIC", "SPOILER", "STRIKETHROUGH", "MONOSPACE"})
+
+# Matches signal-cli 0.14.11 SendPollCreateCommand limits (measured in UTF-16 code units, #2174).
+SIGNAL_POLL_MAX_QUESTION_UTF16 = 200
+SIGNAL_POLL_MAX_OPTION_UTF16 = 100
+SIGNAL_POLL_MIN_OPTIONS = 2
+SIGNAL_POLL_MAX_OPTIONS = 10
 
 
 def _utf16_len(text: str) -> int:
     """Return exact UTF-16 code-unit length (handling multi-byte UTF-8 and surrogate pairs)."""
     return len(text.encode("utf-16-le")) // 2
+
+
+def _truncate_utf16(text: str, max_utf16: int) -> str:
+    """Truncate *text* cleanly to at most *max_utf16* UTF-16 code units without splitting surrogates."""
+    if max_utf16 <= 0:
+        return ""
+    if _utf16_len(text) <= max_utf16:
+        return text
+    if max_utf16 == 1:
+        return "…"
+    budget = max_utf16 - 1  # reserve 1 UTF-16 code unit for "…" (U+2026)
+    kept: list[str] = []
+    used = 0
+    for ch in text:
+        ch_u16 = _utf16_len(ch)
+        if used + ch_u16 > budget:
+            break
+        kept.append(ch)
+        used += ch_u16
+    return "".join(kept).rstrip() + "…"
+
+
+def validate_signal_text_styles(text: str, styles: list[str]) -> list[str]:
+    """Filter *styles* to those strictly within *text*'s UTF-16 code-unit bounds (signal-cli #2167)."""
+    if not styles:
+        return []
+    text_u16_len = _utf16_len(text)
+    valid: list[str] = []
+    for entry in styles:
+        parts = entry.split(":", 2)
+        if len(parts) != 3:
+            log.warning("Dropping malformed Signal textStyle %r", entry)
+            continue
+        start_s, length_s, style_name = parts
+        try:
+            start = int(start_s)
+            length = int(length_s)
+        except ValueError:
+            log.warning("Dropping non-integer Signal textStyle %r", entry)
+            continue
+        if (
+            style_name not in _VALID_SIGNAL_STYLES
+            or start < 0
+            or length <= 0
+            or start + length > text_u16_len
+        ):
+            log.warning(
+                "Dropping out-of-bounds Signal textStyle %r (message UTF-16 len=%d)",
+                entry,
+                text_u16_len,
+            )
+            continue
+        valid.append(entry)
+    return valid
+
+
+def prepare_signal_poll(question: str, options: list[str]) -> tuple[str, list[str]]:
+    """Sanitize and enforce signal-cli 0.14.11 poll limits (#2174) in UTF-16 code units."""
+    clean_q = sanitize_signal_text(question).strip()
+    if not clean_q:
+        raise ValueError("Signal poll question must not be empty")
+    if _utf16_len(clean_q) > SIGNAL_POLL_MAX_QUESTION_UTF16:
+        log.warning(
+            "Truncating Signal poll question from %d to %d UTF-16 code units",
+            _utf16_len(clean_q),
+            SIGNAL_POLL_MAX_QUESTION_UTF16,
+        )
+        clean_q = _truncate_utf16(clean_q, SIGNAL_POLL_MAX_QUESTION_UTF16)
+
+    clean_opts: list[str] = []
+    for raw_opt in options:
+        opt = sanitize_signal_text(str(raw_opt)).strip()
+        if not opt:
+            continue
+        if _utf16_len(opt) > SIGNAL_POLL_MAX_OPTION_UTF16:
+            log.warning(
+                "Truncating Signal poll option from %d to %d UTF-16 code units",
+                _utf16_len(opt),
+                SIGNAL_POLL_MAX_OPTION_UTF16,
+            )
+            opt = _truncate_utf16(opt, SIGNAL_POLL_MAX_OPTION_UTF16)
+        clean_opts.append(opt)
+
+    if len(clean_opts) > SIGNAL_POLL_MAX_OPTIONS:
+        log.warning(
+            "Capping Signal poll options from %d to %d",
+            len(clean_opts),
+            SIGNAL_POLL_MAX_OPTIONS,
+        )
+        clean_opts = clean_opts[:SIGNAL_POLL_MAX_OPTIONS]
+
+    if len(clean_opts) < SIGNAL_POLL_MIN_OPTIONS:
+        raise ValueError(
+            f"Signal poll requires at least {SIGNAL_POLL_MIN_OPTIONS} non-empty options"
+        )
+    return clean_q, clean_opts
 
 
 def _safe_data_uri_filename(name: str) -> str:
@@ -371,6 +474,9 @@ def parse_signal_envelope(
     if not owner_uuid or source_uuid.lower() != owner_uuid.lower():
         return None
 
+    raw_unidentified = envelope.get("isUnidentifiedSender")
+    is_unidentified_sender = bool(raw_unidentified) if raw_unidentified is not None else None
+
     # Inbound read receipts (receiptMessage with isRead=True -> read_receipt event)
     receipt = envelope.get("receiptMessage")
     if isinstance(receipt, dict):
@@ -389,6 +495,7 @@ def parse_signal_envelope(
                     envelope_ts=ev_ts,
                     event_kind="read_receipt",
                     read_timestamps=read_timestamps,
+                    is_unidentified_sender=is_unidentified_sender,
                 )
         return None
 
@@ -414,6 +521,7 @@ def parse_signal_envelope(
                         envelope_ts=ev_ts,
                         event_kind="read_receipt",
                         read_timestamps=sync_read_ts,
+                        is_unidentified_sender=is_unidentified_sender,
                     )
 
             # Allow syncMessage.sentMessage only if explicitly addressed to self (Note to Self)
@@ -454,6 +562,7 @@ def parse_signal_envelope(
             reaction_emoji=str(reaction["emoji"]),
             reaction_target_ts=int(target_ts) if target_ts is not None else None,
             reaction_is_remove=bool(reaction.get("isRemove", False)),
+            is_unidentified_sender=is_unidentified_sender,
         )
 
     # Native Signal poll vote event
@@ -470,6 +579,7 @@ def parse_signal_envelope(
                 event_kind="poll_vote",
                 poll_target_ts=int(target_ts),
                 poll_option_indexes=option_indexes,
+                is_unidentified_sender=is_unidentified_sender,
             )
 
     text = str(data_msg.get("message") or "").strip()
@@ -538,6 +648,7 @@ def parse_signal_envelope(
         attachments=attachments,
         previews=previews,
         mentions=mentions,
+        is_unidentified_sender=is_unidentified_sender,
     )
 
 
@@ -560,7 +671,7 @@ class _OutboundItem:
 
 
 class SignalChannel:
-    """Signal adapter: pure signal-cli 0.14.10 SSE (:20888/api/v1/events) + JSON-RPC (:20888/api/v1/rpc)."""
+    """Signal adapter: pure signal-cli 0.14.11 SSE (:20888/api/v1/events) + JSON-RPC (:20888/api/v1/rpc)."""
 
     name = "signal"
 
@@ -817,11 +928,12 @@ class SignalChannel:
         account = await self._resolve_account_if_unset()
         if not account or not self._cfg.signal_owner_uuid:
             raise RuntimeError("Signal account and owner UUID must be configured to send polls")
+        clean_question, clean_options = prepare_signal_poll(question, options)
         params = {
             "account": account,
             "recipient": [self._cfg.signal_owner_uuid],
-            "question": sanitize_signal_text(question),
-            "option": [sanitize_signal_text(opt) for opt in options],
+            "question": clean_question,
+            "option": clean_options,
             "noMulti": not allow_multiple,
         }
         result = await self._rpc_call("sendPollCreate", params, timeout=15.0)
@@ -951,7 +1063,8 @@ class SignalChannel:
                 await asyncio.sleep(self._cfg.outbound_pace_seconds - elapsed)
 
             if item.text_mode == "styled":
-                msg_text, text_styles = parse_markdown_to_signal_styles(chunk)
+                msg_text, raw_styles = parse_markdown_to_signal_styles(chunk)
+                text_styles = validate_signal_text_styles(msg_text, raw_styles)
             else:
                 msg_text, text_styles = chunk, []
 
