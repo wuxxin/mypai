@@ -602,7 +602,7 @@ def _build_ui_test_client() -> tuple[TestClient, _MemDb, _MemApprovals, _MemAsks
 
 def test_ui_actions_submit_surface_and_toggle_status_pad() -> None:
     client, db, approvals, asks, informs, csrf = _build_ui_test_client()
-    headers = {"X-UI-CSRF": csrf, "Origin": "http://testserver"}
+    headers = {"X-CSRF-Token": csrf, "Origin": "http://testserver"}
 
     # Seed an ask, an approval, and an inform with UiSurface payloads
     asks.items["AK-SURF-1"] = {

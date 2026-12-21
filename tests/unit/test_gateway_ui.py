@@ -336,7 +336,7 @@ def test_ui_capture_and_device_action_routes(tmp_path: Path) -> None:
     r_auth = client.post("/ui/login", json={"username": "mypai", "password": "ui-secret-password"})
     csrf = r_auth.json()["csrf_token"]
     ui_hdrs = {
-        "X-UI-CSRF": csrf,
+        "X-CSRF-Token": csrf,
         "Origin": "http://testserver",
         "Sec-Fetch-Site": "same-origin",
     }
@@ -421,7 +421,7 @@ def test_ui_mark_all_read_actions_endpoint(tmp_path: Path) -> None:
         r = client.post(
             "/ui/actions",
             json={"action": "mark_inform_read", "inform_id": item["id"]},
-            headers={"X-UI-CSRF": csrf, "Origin": "http://testserver"},
+            headers={"X-CSRF-Token": csrf, "Origin": "http://testserver"},
         )
         assert r.status_code == 200
         assert r.json()["ok"] is True

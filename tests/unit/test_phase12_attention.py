@@ -380,7 +380,7 @@ async def test_legacy_purge_http_signal_ui_and_presence() -> None:
     # UI /ui/actions rejects park & unpark with 422
     r_login = client.post("/ui/login", json={"username": "mypai", "password": "ui-pw"})
     csrf = r_login.json()["csrf_token"]
-    ui_hdrs = {"X-UI-CSRF": csrf, "Origin": "http://testserver", "Sec-Fetch-Site": "same-origin"}
+    ui_hdrs = {"X-CSRF-Token": csrf, "Origin": "http://testserver", "Sec-Fetch-Site": "same-origin"}
     assert client.post("/ui/actions", headers=ui_hdrs, json={"action": "park"}).status_code == 422
     assert client.post("/ui/actions", headers=ui_hdrs, json={"action": "unpark"}).status_code == 422
 

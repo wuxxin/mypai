@@ -60,7 +60,7 @@ def _sample_card(
         "id": card_id,
         "short_id": f"WK-{card_id[-4:]}",
         "title": "Harden gateway CSRF checks",
-        "description": "Ensure all UI mutations verify Origin and X-UI-CSRF.",
+        "description": "Ensure all UI mutations verify Origin and X-CSRF-Token.",
         "source": "principal",
         "privacy_scope": scope,
         "stage_routes": default_stage_routes(scope).model_dump(mode="json"),

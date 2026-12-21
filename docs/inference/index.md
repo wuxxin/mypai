@@ -10,12 +10,14 @@ Input:
 |---------------|-----------------|------------------------|
 | **Local-Chat** | [20080](http://localhost:20080) | Llama-server serving OpenAI Chat/Vision LLM, FIM Code Completions (qwen-coder-fim), and optional text embeddings |
 | **Local-Chat-Strata** | [20080](http://localhost:20080) | Strata serving OpenAI Chat/Vision LLM (Qwen3.8-Flash-Next on RX 7900 XTX, alternative to local-chat) |
+| **Local-Tiny** | [20081](http://localhost:20081) | `llama-server` serving `Nanbeige4.3-3B-Q4_K_M` (`Vulkan0`, dictation cleanup, summaries, judge, privacy classifier) |
 | **Local-Embedding** | [20082](http://localhost:20082) | `llama-server` serving OpenAI Text Embeddings (`Qwen3-Embedding-0.6B-Q8_0`, iGPU `Vulkan0`) |
+| **Local-FIM** | [20083](http://localhost:20083) | `llama-server` serving fast iGPU FIM code completions (`qwen2.5-coder-1.5b-instruct-q4_k_m.gguf`, `Vulkan0`, `/v1/completions` & `/infill`) |
 | **Local-Rerank** | [20086](http://localhost:20086) | `llama-server` serving Document Reranking (disabled by default) |
-| **Local-Speech-To-Text** | [20090](http://localhost:20090) | `sherpa-stt-ctl` (`sherpa-onnx` `parakeet-tdt-0.6b-v3` INT8, CPU-only) OpenAI audio transcription |
-| **Local-Text-to-Speech** | [20095](http://localhost:20095) | `kokoro-ctl` (`kokoro-onnx` CPU-only) OpenAI audio synthesis |
-| **Local-Image** | [20100](http://localhost:20100) | sd-server OpenAI and Automatic1111 compatible image generation|
-| **Local-Router** | [21080](http://localhost:21080) | combined service router / OpenAI proxy |
+| **Local-Speech-To-Text** | [20090](http://localhost:20090) | `sherpa-stt-ctl` (`sherpa-onnx` `parakeet-tdt-0.6b-v3` INT8, CPU-only, `OMP_WAIT_POLICY=PASSIVE`) OpenAI audio transcription |
+| **Local-Text-to-Speech** | [20095](http://localhost:20095) | `kokoro-ctl` (`kokoro-onnx` CPU-only, `OMP_NUM_THREADS=8`, `OMP_WAIT_POLICY=PASSIVE`) OpenAI audio synthesis & DE/EN briefings |
+| **Local-Image** | [20100](http://localhost:20100) | sd-server OpenAI and Automatic1111 compatible image generation |
+| **Local-Router** | [21080](http://localhost:21080) | Combined service router / OpenAI proxy (`/v1/audio/dictations`, loopback `WS /v1/realtime`, FIM `/infill`, `/v1/events` SSE) |
 
 
 ## Usage

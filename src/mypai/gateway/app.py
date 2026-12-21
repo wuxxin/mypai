@@ -35,6 +35,7 @@ from mypai.gateway.inference_bridge import InferenceEventBridge
 from mypai.gateway.informs import InformService
 from mypai.gateway.lifecycle import LifecycleEngine
 from mypai.gateway.media import MediaPipeline
+from mypai.gateway.pim import PimSnapshotReader
 from mypai.gateway.presence import PrincipalPresenceState
 from mypai.gateway.routing import PrincipalRoutingEngine
 from mypai.gateway.schemas import MobilePresenceUpdateRequest
@@ -77,6 +78,7 @@ def build_app(
         attention=cfg.attention,
         call_hold_writer=call_hold_writer,
     )
+    pim = PimSnapshotReader(cfg.pim)
     desktop_bridge = DesktopBridgeClient(cfg.presence.desktop_bridge_socket)
 
     router_holder: list[InboundRouter] = []
@@ -170,6 +172,7 @@ def build_app(
         attachments=attachments,
         presence=presence,
         event_bus=event_bus,
+        pim=pim,
     )
     routing_setter = getattr(chat, "set_routing_engine", None)
     if callable(routing_setter):
@@ -353,6 +356,7 @@ def build_app(
         board=board,
         board_dispatcher=board_dispatcher,
         inference_bridge=inference_bridge,
+        pim=pim,
         lifespan=lifespan,
     )
 

@@ -131,7 +131,7 @@ async def _maybe_pause_mobile_media(ctx: GatewayContext) -> None:
             if not connected:
                 continue
             if callable(action_fn):
-                await action_fn(device_id, "media_pause")
+                await action_fn(device_id, action="media_pause")
             elif callable(post_fn):
                 await post_fn(f"/v1/devices/{device_id}/action", {"action": "media_pause"})
     except Exception as exc:

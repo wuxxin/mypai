@@ -368,11 +368,12 @@ echo "pytest dsn=${{MYPAI_TEST_POSTGRES_DSN:-}} args=$*" >> "{log_file}"
     assert "extension 'pgroonga' is not available" in proc.stderr
 
     lines = log_file.read_text(encoding="utf-8").splitlines()
-    assert any(line == "createdb mypai_gateway_test" for line in lines)
+    assert any(line == "createdb -T template0 mypai_gateway_test" for line in lines)
     assert any("CREATE EXTENSION IF NOT EXISTS vector;" in line for line in lines)
     assert not any("CREATE EXTENSION IF NOT EXISTS pgroonga;" in line for line in lines)
     assert any(
-        line == "pytest dsn=postgresql:///mypai_gateway_test args=-m live_db -v --tb=short"
+        line
+        == "pytest dsn=postgresql://postgres@127.0.0.1:5432/mypai_gateway_test args=-m live_db -v --tb=short"
         for line in lines
     )
 
@@ -394,6 +395,7 @@ echo "pytest dsn=${{MYPAI_TEST_POSTGRES_DSN:-}} args=$*" >> "{log_file}"
     lines2 = log_file.read_text(encoding="utf-8").splitlines()
     assert not any(line.startswith("createdb ") for line in lines2)
     assert any(
-        line == "pytest dsn=postgresql:///custom_ci_test args=-m live_db -v -k approval"
+        line
+        == "pytest dsn=postgresql://postgres@127.0.0.1:5432/custom_ci_test args=-m live_db -v -k approval"
         for line in lines2
     )

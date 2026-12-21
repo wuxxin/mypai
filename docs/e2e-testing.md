@@ -1,6 +1,6 @@
 # Full Interactive E2E Testing (Antigravity GUI + Principal)
 
-Repeatable live test that proves the whole stack from the principal's point of view (**Cumulative Phases 0–12 Live E2E & Regression Gate**). Antigravity-GUI (`agy`, cloud) drives the MCP spine, while the human principal answers on **Signal**, **GNOME Desktop**, and **`:22085/ui`**. Run it before signing off any change that touches the gateway, MCP servers, sandbox manifests, local inference, Work Board, or Dagu.
+Repeatable live test that proves the whole stack from the principal's point of view (**Cumulative Phases 0–13 Live E2E & Regression Gate**). Antigravity-GUI (`agy`, cloud) drives the MCP spine, while the human principal answers on **Signal**, **GNOME Desktop**, and **`:22085/ui`**. Run it before signing off any change that touches the gateway, MCP servers, sandbox manifests, local inference, Work Board, or Dagu.
 
 Offline gates run first (`make all`, `make docs`); this page covers what only a live system can verify.
 
@@ -207,6 +207,33 @@ Use two disposable git repositories under `scratch/` (e.g., `scratch/e2e-board-l
 
    - Trigger `lifeos-memory-consolidation` on `mypai-dagu-local` and verify `memory_verify` (`bun run "$LIFEOS_DIR/TOOLS/MemoryVerify.ts" run`) passes green.
    - Smoke-test `lifeos-security-hygiene` (`SecretCanary.ts`) and `pim-sync-local` (`local-pim sync`) on `mypai-dagu-cron` and verify `bun run "$LIFEOS_DIR/REVIEW/Review.ts" prove` executes cleanly inside `verify-local`.
+
+## Part 13: Phase 13 E2E Battery (Svelte 5 SPA, PIM Split, Realtime Voice, FIM, `geosphere` & QoL)
+
+1. **Svelte 5 SPA, strict CSP & Validity Gate Calibration (`:22085/ui`):**
+
+   - Verify `GET /ui` redirects unauthenticated browsers (`303` → `/ui/login`), serves static `ui_login.py` with `script-src 'none'`, and after login serves the Svelte 5 SPA with strict `Content-Security-Policy` (`script-src 'self'`, zero inline scripts/meta CSRF) and `GET /ui/session` returning `csrf_token` (`Cache-Control: no-store`).
+   - Confirm all 5 views (`Attention`, `Board` + Validity Gate Calibration matrix, `Chat` + 1-click **Capture Screen** + **Voice Mode**, read-only `PIM`, `Activity`) and the **Slide-Over System Drawer** (`Sessions`, `Inference`, `Processes`, `Devices` Quick Actions, `System Ops`) update live over `/ui/events` SSE.
+   - Verify `GET /v1/board/validity-calibration` and `GET /ui/board/validity-calibration` return structured calibration totals, confusion matrix, and low-risk `approve` precision.
+
+2. **Zero-LLM PIM privacy split, reminders & `in_meeting` presence:**
+
+   - Confirm `GET /v1/pim/summary` (Bearer) and `/v1/overview` `pim` expose non-PII counts/status only (zero calendar titles, locations, descriptions, email subjects, or senders), while `GET /ui/pim` requires a UI cookie (`401` with Bearer).
+   - Verify `LifecycleEngine` calendar reminders dedup via `principal_gateway_state` (`pim_reminded_events`) and `in_meeting` soft quiet mode suppresses normal desktop banners without writing Pulse's `phoneCallFlagPath`.
+
+3. **Unified Voice Stack (`:21080` + `WS /ui/voice/realtime`):**
+
+   - Test `POST /v1/audio/dictations` (and `local-media dictate`) for DE/EN dictation cleanup via `sherpa-onnx` → `local-tiny` (`<think>`-free) with fail-safe fallback.
+   - Run `local-media briefing --lang de --style solo -o scratch/briefing.mp3` and verify clean audio output with passive CPU (`OMP_WAIT_POLICY=PASSIVE` on `local-tts`).
+   - Connect WebUI **Voice Mode** (`WS /ui/voice/realtime`), confirm unauthenticated/cross-origin WS rejections before accept, verify Silero VAD → STT → Strata → Kokoro streaming + barge-in cancellation + optional GSConnect `media_pause` + 1-click **Continue in Chat**.
+
+4. **Fast iGPU FIM (`local-fim` `:20083`), `geosphere`, GSConnect Quick Actions, `SecretCanary.ts` & QoL:**
+
+   - Verify `local-fim.service` runs on iGPU `Vulkan0` (`0 MiB` dGPU VRAM), responds via `:21080/v1/completions` and `/infill`, and passes `tools/benchmarks/bench_fim.py` alongside `config/zed/settings.fim.json`.
+   - Run `python3 skills/geosphere/geosphere.py summary --city vienna` and confirm live weather/warnings/AQI with zero API keys.
+   - Trigger allowlisted GSConnect Quick Actions (`ping`, `media_pause`) via WebUI System Drawer / `POST /ui/devices/{id}/action`.
+   - Verify `SecretCanary.ts` overlay (`tools/lifeos-overlay.ts --apply`) passes `lifeos-security-hygiene.yaml` with zero `E2BIG` and zero false alarms.
+   - Verify `mypai-attention` Capture Screen button, `bin/mypai-hotkey-setup --check`, and isolated `make test-pg` (`mypai_gateway_test`).
 
 ## Recording Results
 

@@ -131,6 +131,7 @@ async def live_db() -> Any:
     await db.close()
 
 
+@pytest.mark.live_db
 @pytest.mark.asyncio
 async def test_concurrent_double_tap_approval_race_fires_callback_once(
     live_db: GatewayDatabase,
@@ -172,6 +173,7 @@ async def test_concurrent_double_tap_approval_race_fires_callback_once(
         await client.aclose()
 
 
+@pytest.mark.live_db
 @pytest.mark.asyncio
 async def test_wait_mode_unblocks_via_listen_and_reaper_expires(live_db: GatewayDatabase) -> None:
     cfg = GatewayConfig(bearer_token="secret-tok")
@@ -219,6 +221,7 @@ async def test_wait_mode_unblocks_via_listen_and_reaper_expires(live_db: Gateway
         await svc.stop()
 
 
+@pytest.mark.live_db
 @pytest.mark.asyncio
 async def test_http_api_auth_informs_and_approvals(live_db: GatewayDatabase) -> None:
     cfg = GatewayConfig(bearer_token="super-secret-token")

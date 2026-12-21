@@ -740,7 +740,7 @@ def test_http_informs_and_attachment_security_headers(tmp_path: Path) -> None:
 
     # UI actions: toggle_work_complete, mark_inform_read, react_inform; purged digest routes 404
     ui_hdrs = {
-        "X-UI-CSRF": csrf,
+        "X-CSRF-Token": csrf,
         "Origin": "http://testserver",
         "Sec-Fetch-Site": "same-origin",
     }

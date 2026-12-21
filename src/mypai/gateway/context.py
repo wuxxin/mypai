@@ -166,6 +166,7 @@ class GatewayContext:
             routing=self.routing,
             workflows=self.workflows,
             started_at=self.started_at,
+            pim=self.pim,
             probe_external=self.probe_external_overview,
             include_host=include_host,
             last_event_ts=self.event_bus.last_event_ts,

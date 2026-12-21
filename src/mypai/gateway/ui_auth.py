@@ -305,13 +305,13 @@ class UiAuthManager:
         request: Request,
         session: UiSession,
     ) -> tuple[bool, str]:
-        """Enforce constant-time X-UI-CSRF + strict Origin / Sec-Fetch-Site: same-origin."""
+        """Enforce constant-time X-CSRF-Token + strict Origin / Sec-Fetch-Site: same-origin."""
         origin_ok, reason = cls.verify_same_origin(request)
         if not origin_ok:
             return False, reason
 
-        supplied_csrf = request.headers.get("x-ui-csrf", "").strip()
+        supplied_csrf = request.headers.get("x-csrf-token", "").strip()
         if not supplied_csrf or not hmac.compare_digest(supplied_csrf, session.csrf_token):
-            return False, "Invalid or missing X-UI-CSRF token"
+            return False, "Invalid or missing X-CSRF-Token"
 
         return True, ""

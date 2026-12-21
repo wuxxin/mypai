@@ -505,7 +505,7 @@ def test_dagu_dags_use_unified_informs_and_wrappers(tmp_path: Path) -> None:
     assert "local-media transcribe" in mm_text
     assert "local-media extract" in mm_text
     assert "llm-call --local" in mm_text
-    assert "local-media speak" in mm_text
+    assert "local-media briefing" in mm_text
 
     cfg = yaml.safe_load((dagu_dir / "config.yaml").read_text(encoding="utf-8"))
     assert cfg.get("experimental_connections") is False

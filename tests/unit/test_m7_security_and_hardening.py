@@ -252,13 +252,24 @@ def test_d1_2_d1_5_d1_8_d1_9_gateway_input_hardening(tmp_path: Path) -> None:
 
 
 def test_d2_6_ui_security_headers(tmp_path: Path) -> None:
-    client, _cfg = _make_stub_app(tmp_path, bridge_token="cb-secret")
+    dist_dir = tmp_path / "web-dist"
+    assets_dir = dist_dir / "assets"
+    assets_dir.mkdir(parents=True)
+    (dist_dir / "index.html").write_text(
+        '<!doctype html><html><head><script type="module" src="/ui/assets/index-abc.js"></script></head><body><div id="app"></div></body></html>',
+        encoding="utf-8",
+    )
+    (assets_dir / "index-abc.js").write_text("console.log('mypai-spa');", encoding="utf-8")
+
+    client, cfg = _make_stub_app(tmp_path, bridge_token="cb-secret")
+    cfg.ui.dist_dir = dist_dir
     login_page = client.get("/ui/login")
     assert login_page.status_code == 200
     assert login_page.headers.get("cache-control") == "no-store"
     assert login_page.headers.get("x-frame-options") == "DENY"
     assert login_page.headers.get("x-content-type-options") == "nosniff"
     assert login_page.headers.get("referrer-policy") == "no-referrer"
+    assert "script-src 'none'" in (login_page.headers.get("content-security-policy") or "")
 
     login_resp = client.post(
         "/ui/login",
@@ -271,10 +282,14 @@ def test_d2_6_ui_security_headers(tmp_path: Path) -> None:
     assert ui_resp.headers.get("x-frame-options") == "DENY"
     assert ui_resp.headers.get("x-content-type-options") == "nosniff"
     assert ui_resp.headers.get("referrer-policy") == "no-referrer"
-    assert "/ui/assets/js/app.js?v=" in ui_resp.text
-    sse_resp = client.get("/ui/assets/js/sse.js")
-    assert sse_resp.status_code == 200
-    assert 'EventSource("/ui/events")' in sse_resp.text
+    csp = ui_resp.headers.get("content-security-policy") or ""
+    assert "script-src 'self'" in csp
+    assert "frame-ancestors 'none'" in csp
+    assert "/ui/assets/index-abc.js" in ui_resp.text
+    asset_resp = client.get("/ui/assets/index-abc.js")
+    assert asset_resp.status_code == 200
+    assert asset_resp.headers.get("x-content-type-options") == "nosniff"
+    assert "immutable" in (asset_resp.headers.get("cache-control") or "")
 
 
 @pytest.mark.asyncio

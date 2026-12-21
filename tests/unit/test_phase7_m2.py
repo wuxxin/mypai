@@ -344,7 +344,7 @@ def _login(client: TestClient, password: str = "super-secret-ui-pw") -> str:
 
 def _same_origin_headers(csrf: str) -> dict[str, str]:
     return {
-        "X-UI-CSRF": csrf,
+        "X-CSRF-Token": csrf,
         "Origin": "http://testserver",
         "Sec-Fetch-Site": "same-origin",
     }
@@ -481,7 +481,7 @@ def test_csrf_origin_guards_and_ui_actions_audit_logging() -> None:
     assert (
         client.post(
             "/ui/actions",
-            headers={"X-UI-CSRF": csrf},
+            headers={"X-CSRF-Token": csrf},
             json={"action": "approve", "request_id": "AP-1"},
         ).status_code
         == 403
@@ -491,7 +491,7 @@ def test_csrf_origin_guards_and_ui_actions_audit_logging() -> None:
         client.post(
             "/ui/actions",
             headers={
-                "X-UI-CSRF": csrf,
+                "X-CSRF-Token": csrf,
                 "Origin": "http://evil.example",
                 "Sec-Fetch-Site": "cross-site",
             },

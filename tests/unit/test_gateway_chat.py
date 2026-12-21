@@ -588,6 +588,7 @@ async def test_chat_controller_steer_follow_up_abort_idle_and_crash(tmp_path: Pa
     await ctrl_crash.stop()
 
 
+@pytest.mark.live_db
 @pytest.mark.asyncio
 async def test_postgres_hybrid_rrf_recall_ledger_and_orphan_recovery(
     live_db: GatewayDatabase,
@@ -1553,7 +1554,7 @@ async def test_chat_http_and_ui_routes_pagination_upload_and_sse_stream(tmp_path
 
             raw_tok, ui_sess = await ui_auth.create_session(auth_method="password")
             csrf_headers = {
-                "X-UI-CSRF": ui_sess.csrf_token,
+                "X-CSRF-Token": ui_sess.csrf_token,
                 "Sec-Fetch-Site": "same-origin",
             }
             async with httpx.AsyncClient(

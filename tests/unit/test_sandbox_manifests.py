@@ -455,7 +455,7 @@ def test_mypai_install_hooks_binary_parity_with_bin_dir() -> None:
         "local-download",
         "strata-sleep-hook",
     }
-    host_only = {"signal-ctl", "mypai-attention", "mypai-capture"}
+    host_only = {"signal-ctl", "mypai-attention", "mypai-capture", "mypai-hotkey-setup"}
     for name in bin_entries:
         if name in scriptcopy_bins:
             continue
@@ -497,11 +497,12 @@ def test_mypai_install_hooks_binary_parity_with_bin_dir() -> None:
         "lifeos-signal-harvest",
         "tools/diff-renderer",
         ".local/share/mypai/diff-renderer",
+        ".local/share/mypai/web-dist",
         "bun install --frozen-lockfile",
     ):
         assert bin_name in install_blob, f"{bin_name} missing from hooks.install"
         assert bin_name in host_install_blob, f"{bin_name} missing from hooks.host_install"
-    for host_bin in ("mypai-attention", "mypai-capture"):
+    for host_bin in ("mypai-attention", "mypai-capture", "mypai-hotkey-setup"):
         assert host_bin in host_install_blob, f"{host_bin} missing from hooks.host_install"
         assert host_bin in host_uninstall_blob, f"{host_bin} missing from hooks.host_uninstall"
         assert host_bin not in install_blob, (
@@ -517,6 +518,7 @@ def test_mypai_install_hooks_binary_parity_with_bin_dir() -> None:
         "board-stage",
         "lifeos-signal-harvest",
         ".local/share/mypai/diff-renderer",
+        ".local/share/mypai/web-dist",
     ):
         assert cleanup_name in uninstall_blob, f"{cleanup_name} missing from hooks.uninstall"
         assert cleanup_name in host_uninstall_blob, (

@@ -10,6 +10,7 @@ from mypai.gateway.routes.sessions import build_session_routes
 from mypai.gateway.routes.system import build_system_routes
 from mypai.gateway.routes.telemetry import build_telemetry_routes
 from mypai.gateway.routes.ui import build_ui_routes
+from mypai.gateway.routes.voice import build_voice_routes, voice_routes
 
 __all__ = [
     "build_auth_routes",
@@ -20,4 +21,6 @@ __all__ = [
     "build_system_routes",
     "build_telemetry_routes",
     "build_ui_routes",
+    "build_voice_routes",
+    "voice_routes",
 ]

@@ -61,7 +61,7 @@ where = ["src"]
 include = ["mypai*"]
 
 [tool.setuptools.package-data]
-"mypai.gateway" = ["migrations/*.sql", "ui_assets/*", "ui_assets/**/*"]
+"mypai.gateway" = ["migrations/*.sql"]
 "mypai.inference" = ["router_ui.html"]
 
 [tool.pytest.ini_options]
@@ -69,6 +69,9 @@ testpaths = ["tests"]
 pythonpath = ["src", "."]
 addopts = "-v --strict-markers -p no:pylama"
 asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "live_db: tests requiring an isolated *_test Postgres database (run via make test-pg)",
+]
 
 [tool.ruff]
 line-length = 100

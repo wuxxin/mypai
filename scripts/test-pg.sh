@@ -30,10 +30,14 @@ for tool in psql createdb; do
     fi
 done
 
+export PGHOST="${PGHOST:-127.0.0.1}"
+export PGPORT="${PGPORT:-5432}"
+export PGUSER="${PGUSER:-postgres}"
+
 db_exists="$(psql -d postgres -Atqc "SELECT 1 FROM pg_database WHERE datname = '${DB_NAME}'")"
 if [[ "${db_exists}" != "1" ]]; then
     echo "==> Creating isolated test Postgres database '${DB_NAME}'..."
-    createdb "${DB_NAME}"
+    createdb -T template0 "${DB_NAME}"
 fi
 
 for ext in vector pgroonga; do
@@ -45,6 +49,6 @@ for ext in vector pgroonga; do
     fi
 done
 
-export MYPAI_TEST_POSTGRES_DSN="postgresql:///${DB_NAME}"
+export MYPAI_TEST_POSTGRES_DSN="postgresql://${PGUSER}@${PGHOST}:${PGPORT}/${DB_NAME}"
 echo "==> Running live_db suite against MYPAI_TEST_POSTGRES_DSN=${MYPAI_TEST_POSTGRES_DSN}"
 exec "${PYTEST_BIN}" -m live_db -v "$@"

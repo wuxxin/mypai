@@ -323,7 +323,7 @@ async def test_gateway_x_client_id_and_child_env_attribution(
 
     def router_handler(request: httpx.Request) -> httpx.Response:
         seen.append((request.url.path, request.headers.get("x-client-id")))
-        if request.url.path.endswith("/audio/transcriptions"):
+        if request.url.path.endswith(("/audio/dictations", "/audio/transcriptions")):
             return httpx.Response(200, json={"text": "voice note", "duration": 1.0})
         if request.url.path.endswith("/audio/speech"):
             return httpx.Response(200, content=b"ID3FAKE")
