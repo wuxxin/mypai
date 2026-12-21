@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -14,8 +16,10 @@ from mypai.desktop import attention_gui as ag_mod
 from mypai.desktop.attention_gui import (
     AttentionController,
     AttentionError,
+    copy_to_clipboard,
     group_items_by_urgency,
     resolve_attention_token,
+    run_attention_gui,
 )
 from mypai.desktop.attention_gui import main as attention_main
 
@@ -357,3 +361,312 @@ def test_attention_callback_token_through_real_bearer_auth_middleware() -> None:
     assert client.post("/v1/approvals/AP-1/resolve", headers=agent_hdr).status_code == 403
     assert client.post("/v1/asks/AK-1/answer", headers=agent_hdr).status_code == 403
     assert client.post("/v1/ui/tickets", headers=agent_hdr).status_code == 403
+
+
+def test_copy_to_clipboard_wl_copy_and_gdk_fallback() -> None:
+    calls: list[tuple[list[str], dict[str, Any]]] = []
+    gdk_calls: list[str] = []
+
+    def _ok_runner(cmd: list[str], **kwargs: Any) -> SimpleNamespace:
+        calls.append((cmd, kwargs))
+        return SimpleNamespace(returncode=0)
+
+    copied, backend = copy_to_clipboard(
+        "  AT-0199test  ",
+        gdk_setter=lambda t: gdk_calls.append(t) or True,
+        which=lambda name: "/usr/bin/wl-copy" if name == "wl-copy" else None,
+        runner=_ok_runner,
+    )
+    assert copied is True
+    assert backend == "wl-copy"
+    assert calls[0][0] == ["/usr/bin/wl-copy", "--", "AT-0199test"]
+    assert calls[0][1]["stdin"] is subprocess.DEVNULL
+    assert calls[0][1]["stdout"] is subprocess.DEVNULL
+    assert calls[0][1]["stderr"] is subprocess.DEVNULL
+    assert gdk_calls == []
+
+    # Falls back to GDK when wl-copy is missing or fails
+    def _fail_runner(cmd: list[str], **kwargs: Any) -> SimpleNamespace:
+        return SimpleNamespace(returncode=1)
+
+    copied2, backend2 = copy_to_clipboard(
+        "AT-0199gdk",
+        gdk_setter=lambda t: gdk_calls.append(t) or True,
+        which=lambda _n: "/usr/bin/wl-copy",
+        runner=_fail_runner,
+    )
+    assert copied2 is True
+    assert backend2 == "gdk"
+    assert gdk_calls == ["AT-0199gdk"]
+
+    # Missing both wl-copy and GDK returns (False, "unavailable")
+    assert copy_to_clipboard("AT-0199none", which=lambda _n: None) == (False, "unavailable")
+    assert copy_to_clipboard("   ", which=lambda _n: None) == (False, "empty")
+
+
+def test_attention_controller_capture_screen_success_cancel_and_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recorded_cmds: list[tuple[list[str], dict[str, Any]]] = []
+    copied_ids: list[str] = []
+
+    def _happy_runner(cmd: list[str], **kwargs: Any) -> SimpleNamespace:
+        recorded_cmds.append((cmd, kwargs))
+        return SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps(
+                {
+                    "ok": True,
+                    "interactive": True,
+                    "path": "/tmp/shot.png",
+                    "attachment_id": "AT-0199cap1",
+                }
+            ),
+            stderr="",
+        )
+
+    monkeypatch.setattr(
+        ag_mod.shutil, "which", lambda n: "/usr/bin/mypai-capture" if n == "mypai-capture" else None
+    )
+    ctrl = AttentionController(
+        gateway_url="http://127.0.0.1:22085",
+        token="secret-cb-tok",
+        capture_runner=_happy_runner,
+        clipboard_copier=lambda text: copied_ids.append(text) or (True, "wl-copy"),
+    )
+    res = ctrl.capture_screen()
+    assert res == {
+        "ok": True,
+        "cancelled": False,
+        "attachment_id": "AT-0199cap1",
+        "path": "/tmp/shot.png",
+        "copied": True,
+        "clipboard_backend": "wl-copy",
+    }
+    assert copied_ids == ["AT-0199cap1"]
+    cmd, kwargs = recorded_cmds[0]
+    assert cmd == ["/usr/bin/mypai-capture", "--upload", "--gateway-url", "http://127.0.0.1:22085"]
+    # Token must pass via env, never on CLI argv
+    assert "--token" not in cmd
+    assert "secret-cb-tok" not in cmd
+    assert kwargs["env"]["PRINCIPAL_GATEWAY_TOKEN"] == "secret-cb-tok"
+    ctrl.close()
+
+    # Principal cancellation (exit code 2) returns cancelled=True without raising or copying
+    cancel_ctrl = AttentionController(
+        capture_runner=lambda *_a, **_kw: SimpleNamespace(
+            returncode=2, stdout="", stderr="cancelled: Screenshot cancelled by Principal\n"
+        ),
+        clipboard_copier=lambda _t: pytest.fail("must not copy on cancel"),
+    )
+    cancel_res = cancel_ctrl.capture_screen()
+    assert cancel_res == {"ok": False, "cancelled": True, "error": "Screen capture cancelled"}
+    cancel_ctrl.close()
+
+    # Sandbox forbidden (exit code 3) and error cases raise AttentionError
+    for bad_rc, out, err, expected in [
+        (3, "", "forbidden: host-only", "host-only"),
+        (1, "", "error: portal missing", "portal missing"),
+        (0, "not-json", "", "Invalid JSON"),
+        (0, json.dumps({"ok": True}), "", "no attachment_id"),
+    ]:
+        bad_ctrl = AttentionController(
+            capture_runner=lambda *_a, _rc=bad_rc, _o=out, _e=err, **_kw: SimpleNamespace(
+                returncode=_rc, stdout=_o, stderr=_e
+            ),
+        )
+        with pytest.raises(AttentionError, match=expected):
+            bad_ctrl.capture_screen()
+        bad_ctrl.close()
+
+    def _timeout_runner(*_a: Any, **_kw: Any) -> Any:
+        raise subprocess.TimeoutExpired(cmd=["mypai-capture"], timeout=5)
+
+    timeout_ctrl = AttentionController(capture_runner=_timeout_runner)
+    with pytest.raises(AttentionError, match="timed out"):
+        timeout_ctrl.capture_screen()
+    timeout_ctrl.close()
+
+
+def test_run_attention_gui_capture_button_toast_and_clipboard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify GTK4 HeaderBar Capture Screen button wiring, toast banner, and GDK clipboard fallback."""
+    toasts: list[str] = []
+    gdk_clipboard_items: list[str] = []
+    buttons: list[Any] = []
+
+    class _FakeWidget:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+            self.label = kwargs.get("label", "")
+            self.sensitive = True
+            self.spinning = False
+            self.handlers: dict[str, list[Any]] = {}
+            self.children: list[Any] = []
+
+        def connect(self, sig: str, fn: Any) -> None:
+            self.handlers.setdefault(sig, []).append(fn)
+
+        def emit(self, sig: str) -> None:
+            for fn in self.handlers.get(sig, []):
+                fn(self)
+
+        def set_sensitive(self, val: bool) -> None:
+            self.sensitive = val
+
+        def start(self) -> None:
+            self.spinning = True
+
+        def stop(self) -> None:
+            self.spinning = False
+
+        def append(self, child: Any) -> None:
+            self.children.append(child)
+
+        def pack_start(self, child: Any) -> None:
+            self.children.append(child)
+
+        def pack_end(self, child: Any) -> None:
+            self.children.append(child)
+
+        def get_first_child(self) -> Any:
+            return None
+
+        def remove(self, _child: Any) -> None:
+            return None
+
+        def __getattr__(self, _name: str) -> Any:
+            return lambda *_a, **_kw: None
+
+    class _FakeButton(_FakeWidget):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            buttons.append(self)
+
+    class _FakeToastOverlay(_FakeWidget):
+        def add_toast(self, toast: Any) -> None:
+            toasts.append(toast.title)
+
+    class _FakeApplication:
+        def __init__(self, **_kwargs: Any) -> None:
+            self._win = None
+
+        def do_activate(self) -> None:
+            return None
+
+        def run(self, _argv: list[str]) -> int:
+            self.do_activate()
+            return 0
+
+    class _FakeThread:
+        def __init__(self, target: Any, daemon: bool = False) -> None:
+            self._target = target
+
+        def start(self) -> None:
+            # Execute synchronously in unit test so callbacks fire deterministically.
+            self._target()
+
+    fake_adw = SimpleNamespace(
+        Application=_FakeApplication,
+        ApplicationWindow=_FakeWidget,
+        HeaderBar=_FakeWidget,
+        WindowTitle=_FakeWidget,
+        ToastOverlay=_FakeToastOverlay,
+        Toast=SimpleNamespace(new=lambda msg: SimpleNamespace(title=msg)),
+        Clamp=_FakeWidget,
+        StatusPage=_FakeWidget,
+        Window=_FakeWidget,
+    )
+    fake_gtk = SimpleNamespace(
+        Box=_FakeWidget,
+        Button=_FakeButton,
+        Spinner=_FakeWidget,
+        ScrolledWindow=_FakeWidget,
+        Label=_FakeWidget,
+        Orientation=SimpleNamespace(VERTICAL=1, HORIZONTAL=0),
+        PolicyType=SimpleNamespace(NEVER=0, AUTOMATIC=1),
+        Align=SimpleNamespace(CENTER=1),
+    )
+    fake_gdk = SimpleNamespace(
+        Display=SimpleNamespace(
+            get_default=lambda: SimpleNamespace(
+                get_clipboard=lambda: SimpleNamespace(
+                    set=lambda text: gdk_clipboard_items.append(text)
+                )
+            )
+        )
+    )
+    fake_gio = SimpleNamespace(ApplicationFlags=SimpleNamespace(FLAGS_NONE=0))
+    fake_glib = SimpleNamespace(
+        PRIORITY_DEFAULT=0,
+        idle_add=lambda fn, *args: fn(*args),
+        unix_signal_add=lambda *_a, **_kw: None,
+    )
+    fake_gi = SimpleNamespace(require_version=lambda *_a: None)
+
+    modules = {
+        "gi": fake_gi,
+        "gi.repository.Adw": fake_adw,
+        "gi.repository.Gdk": fake_gdk,
+        "gi.repository.Gio": fake_gio,
+        "gi.repository.GLib": fake_glib,
+        "gi.repository.Gtk": fake_gtk,
+    }
+    orig_import = ag_mod.importlib.import_module
+    monkeypatch.setattr(
+        ag_mod.importlib,
+        "import_module",
+        lambda name: modules[name] if name in modules else orig_import(name),
+    )
+    monkeypatch.setattr(ag_mod.threading, "Thread", _FakeThread)
+
+    outcomes: list[tuple[int, str, str]] = [
+        (0, json.dumps({"ok": True, "attachment_id": "AT-0199gui1"}), ""),
+        (2, "", "cancelled: user aborted"),
+        (1, "", "error: portal crashed"),
+    ]
+
+    def _seq_runner(*_a: Any, **_kw: Any) -> SimpleNamespace:
+        rc, out, err = outcomes.pop(0)
+        return SimpleNamespace(returncode=rc, stdout=out, stderr=err)
+
+    def _queue_handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"count": 0, "urgent_count": 0, "normal_count": 0, "low_count": 0, "items": []},
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(_queue_handler), base_url="http://gateway")
+    ctrl = AttentionController(
+        gateway_url="http://gateway",
+        token="tok",
+        http_client=client,
+        capture_runner=_seq_runner,
+        # Simulate wl-copy unavailable so UI main thread uses GDK clipboard fallback.
+        clipboard_copier=lambda _t: (False, "unavailable"),
+    )
+
+    rc = run_attention_gui(ctrl)
+    assert rc == 0
+
+    cap_btns = [b for b in buttons if b.label == "Capture Screen"]
+    assert len(cap_btns) == 1
+    cap_btn = cap_btns[0]
+
+    # 1. Happy capture -> toast shows AT-ID and GDK clipboard receives it
+    cap_btn.emit("clicked")
+    assert cap_btn.sensitive is True
+    assert gdk_clipboard_items == ["AT-0199gui1"]
+    assert any("AT-0199gui1" in t and "clipboard" in t for t in toasts)
+
+    # 2. Cancel -> subtle cancel toast, button re-enabled
+    cap_btn.emit("clicked")
+    assert cap_btn.sensitive is True
+    assert "Screen capture cancelled" in toasts
+
+    # 3. Error -> error toast, button re-enabled
+    cap_btn.emit("clicked")
+    assert cap_btn.sensitive is True
+    assert any("Capture failed: portal crashed" in t for t in toasts)
+    client.close()

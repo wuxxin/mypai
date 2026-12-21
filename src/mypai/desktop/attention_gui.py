@@ -14,6 +14,7 @@ import importlib
 import json
 import logging
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -47,6 +48,7 @@ __all__ = [
     "AttentionController",
     "AttentionError",
     "URGENCY_ORDER",
+    "copy_to_clipboard",
     "group_items_by_urgency",
     "main",
     "resolve_attention_token",
@@ -134,6 +136,45 @@ def group_items_by_urgency(
     return grouped
 
 
+def copy_to_clipboard(
+    text: str,
+    *,
+    gdk_setter: Callable[[str], bool] | None = None,
+    which: Callable[[str], str | None] = shutil.which,
+    runner: Callable[..., Any] | None = None,
+) -> tuple[bool, str]:
+    """Copy text to the Wayland clipboard via ``wl-copy`` with optional GDK fallback."""
+    cleaned = text.strip()
+    if not cleaned:
+        return False, "empty"
+
+    wl_copy = which("wl-copy")
+    if wl_copy:
+        run_fn = runner or subprocess.run
+        try:
+            proc = run_fn(
+                [wl_copy, "--", cleaned],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5.0,
+                check=False,
+            )
+            if getattr(proc, "returncode", 1) == 0:
+                return True, "wl-copy"
+        except Exception as exc:
+            log.debug("wl-copy failed (%s); falling back to GDK clipboard", exc)
+
+    if gdk_setter is not None:
+        try:
+            if gdk_setter(cleaned):
+                return True, "gdk"
+        except Exception as exc:
+            log.debug("GDK clipboard copy failed: %s", exc)
+
+    return False, "unavailable"
+
+
 class AttentionController:
     """Headless HTTP controller backing the GTK4 Quick-Attention GUI."""
 
@@ -144,6 +185,8 @@ class AttentionController:
         token: str = "",
         http_client: httpx.Client | None = None,
         url_opener: Callable[[str], Any] | None = None,
+        capture_runner: Callable[..., Any] | None = None,
+        clipboard_copier: Callable[[str], tuple[bool, str]] | None = None,
         timeout: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
     ) -> None:
         self._gateway_url = gateway_url.rstrip("/")
@@ -155,6 +198,8 @@ class AttentionController:
             timeout=self._timeout,
         )
         self._url_opener = url_opener
+        self._capture_runner = capture_runner
+        self._clipboard_copier = clipboard_copier
 
     @property
     def gateway_url(self) -> str:
@@ -301,6 +346,89 @@ class AttentionController:
         except Exception as exc:
             return {"ok": False, "url": url, "error": str(exc)}
 
+    def _resolve_capture_command(self) -> list[str]:
+        bin_path = shutil.which("mypai-capture")
+        if not bin_path:
+            candidate = Path.home() / ".local" / "bin" / "mypai-capture"
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                bin_path = str(candidate)
+        base = [bin_path] if bin_path else [sys.executable, "-m", "mypai.desktop.capture"]
+        return [*base, "--upload", "--gateway-url", self._gateway_url]
+
+    def capture_screen(
+        self,
+        *,
+        timeout: float = 120.0,
+        copy_clipboard: bool = True,
+        gdk_clipboard_setter: Callable[[str], bool] | None = None,
+    ) -> dict[str, Any]:
+        """Invoke ``mypai-capture --upload`` and copy the returned ``AT-*`` ID to clipboard."""
+        cmd = self._resolve_capture_command()
+        env = dict(os.environ)
+        if self._token:
+            env["PRINCIPAL_GATEWAY_TOKEN"] = self._token
+        src_dir = str(Path(__file__).resolve().parent.parent.parent)
+        existing_py = env.get("PYTHONPATH", "")
+        if src_dir not in existing_py.split(os.pathsep):
+            env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{existing_py}" if existing_py else src_dir
+
+        run_fn = self._capture_runner or subprocess.run
+        try:
+            proc = run_fn(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=max(5.0, float(timeout)),
+                env=env,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise AttentionError("Screen capture timed out") from exc
+        except Exception as exc:
+            raise AttentionError(f"Failed to invoke mypai-capture: {exc}") from exc
+
+        if proc.returncode == 2:
+            return {"ok": False, "cancelled": True, "error": "Screen capture cancelled"}
+
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip()
+            for prefix in ("error:", "forbidden:"):
+                if detail.lower().startswith(prefix):
+                    detail = detail[len(prefix) :].strip()
+                    break
+            raise AttentionError(detail or f"mypai-capture exited with code {proc.returncode}")
+
+        try:
+            payload = json.loads(proc.stdout or "{}")
+        except json.JSONDecodeError as exc:
+            raise AttentionError(f"Invalid JSON from mypai-capture: {exc}") from exc
+
+        if not isinstance(payload, dict):
+            raise AttentionError("Unexpected non-object JSON from mypai-capture")
+
+        attachment_id = str(payload.get("attachment_id") or "").strip()
+        if not attachment_id:
+            raise AttentionError("mypai-capture --upload returned no attachment_id")
+
+        copied = False
+        clipboard_backend = "skipped"
+        if copy_clipboard:
+            if self._clipboard_copier is not None:
+                copied, clipboard_backend = self._clipboard_copier(attachment_id)
+            else:
+                copied, clipboard_backend = copy_to_clipboard(
+                    attachment_id, gdk_setter=gdk_clipboard_setter
+                )
+
+        return {
+            "ok": True,
+            "cancelled": False,
+            "attachment_id": attachment_id,
+            "path": str(payload.get("path") or ""),
+            "copied": copied,
+            "clipboard_backend": clipboard_backend,
+        }
+
 
 def _kind_label(kind: str) -> str:
     return {
@@ -324,12 +452,27 @@ def run_attention_gui(
 ) -> int:
     """Launch the native GTK4/Libadwaita Quick-Attention window."""
     gi: Any = importlib.import_module("gi")
+    gi.require_version("Gdk", "4.0")
     gi.require_version("Gtk", "4.0")
     gi.require_version("Adw", "1")
     Adw: Any = importlib.import_module("gi.repository.Adw")
+    Gdk: Any = importlib.import_module("gi.repository.Gdk")
     Gio: Any = importlib.import_module("gi.repository.Gio")
     GLib: Any = importlib.import_module("gi.repository.GLib")
     Gtk: Any = importlib.import_module("gi.repository.Gtk")
+
+    def _copy_via_gdk_clipboard(text: str) -> bool:
+        try:
+            display = Gdk.Display.get_default()
+            if display is None:
+                return False
+            clipboard = display.get_clipboard()
+            if clipboard is None:
+                return False
+            clipboard.set(text)
+            return True
+        except Exception:
+            return False
 
     class _AttentionApp(Adw.Application):
         def __init__(self) -> None:
@@ -342,6 +485,7 @@ def run_attention_gui(
             self._toast_overlay: Any = None
             self._content_box: Any = None
             self._spinner: Any = None
+            self._capture_btn: Any = None
 
         def do_activate(self) -> None:
             if self._win is not None:
@@ -375,6 +519,14 @@ def run_attention_gui(
             webui_btn.set_tooltip_text("Open Principal Gateway Control Plane in browser")
             webui_btn.connect("clicked", lambda _b: self._open_webui_async("/ui"))
             header.pack_end(webui_btn)
+
+            capture_btn = Gtk.Button(label="Capture Screen")
+            capture_btn.set_tooltip_text(
+                "Capture interactive screenshot (mypai-capture --upload) and copy AT-ID"
+            )
+            capture_btn.connect("clicked", lambda _b: self._capture_screen_async())
+            self._capture_btn = capture_btn
+            header.pack_end(capture_btn)
 
             root.append(header)
 
@@ -452,6 +604,42 @@ def run_attention_gui(
                     if not res.get("ok")
                     else None
                 ),
+            )
+
+        def _capture_screen_async(self) -> None:
+            if self._capture_btn is not None:
+                self._capture_btn.set_sensitive(False)
+            if self._spinner is not None:
+                self._spinner.start()
+
+            def _finish_ui() -> None:
+                if self._capture_btn is not None:
+                    self._capture_btn.set_sensitive(True)
+                if self._spinner is not None:
+                    self._spinner.stop()
+
+            def _ok(res: dict[str, Any]) -> None:
+                _finish_ui()
+                if res.get("cancelled"):
+                    self._toast("Screen capture cancelled")
+                    return
+                att_id = str(res.get("attachment_id") or "").strip()
+                copied = bool(res.get("copied"))
+                if att_id and not copied:
+                    copied = _copy_via_gdk_clipboard(att_id)
+                if copied:
+                    self._toast(f"Captured {att_id} (copied to clipboard)")
+                else:
+                    self._toast(f"Captured {att_id}")
+
+            def _err(exc: Exception) -> None:
+                _finish_ui()
+                self._toast(f"Capture failed: {exc}")
+
+            self._run_bg(
+                lambda: controller.capture_screen(copy_clipboard=True),
+                _ok,
+                _err,
             )
 
         def _refresh_async(self) -> None:
