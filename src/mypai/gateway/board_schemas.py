@@ -17,6 +17,7 @@ BoardPrivacyScope = Literal["non_private", "private_required"]
 BoardRevisionKind = Literal["adjust", "extend", "replan"]
 ValidityVerdict = Literal["approve", "needs_principal", "revise"]
 ValidityConfidence = Literal["high", "medium", "low"]
+BoardPrincipalOutcome = Literal["shipped", "adjusted", "extended", "replanned", "parked"]
 BoardSource = Literal["lifeos", "principal"]
 BoardRiskLevel = Literal["low", "high"]
 BoardStatus = Literal[
@@ -251,6 +252,54 @@ class ValidityGateResult(BaseModel):
     duration_ms: int = Field(default=0, ge=0)
     shadow_mode: bool = True
     auto_approved: bool = False
+
+
+class ValidityCalibrationTotals(BaseModel):
+    """Aggregate counts for Work-Board Validity Gate calibration."""
+
+    evaluated: int = 0
+    decided: int = 0
+    undecided: int = 0
+    auto_approved: int = 0
+
+
+class ValidityCalibrationLowRiskStats(BaseModel):
+    """Precision stats for low-risk Validity Gate 'approve' verdicts (Phase 14 flip gate)."""
+
+    total: int = 0
+    shipped: int = 0
+    overridden: int = 0
+    precision: float | None = None
+
+
+class ValidityCalibrationEntry(BaseModel):
+    """Single evaluated evidence pack row in calibration history."""
+
+    pack_id: str
+    pack_short_id: str
+    card_id: str
+    card_short_id: str
+    title: str
+    risk_level: BoardRiskLevel = "low"
+    verdict: ValidityVerdict
+    confidence: ValidityConfidence
+    shadow_mode: bool = True
+    auto_approved: bool = False
+    principal_outcome: BoardPrincipalOutcome | None = None
+    created_at: str | None = None
+    decided_at: str | None = None
+
+
+class ValidityCalibrationResponse(BaseModel):
+    """Response payload for GET /{v1,ui}/board/validity-calibration."""
+
+    auto_approve_low_risk: bool = False
+    totals: ValidityCalibrationTotals = Field(default_factory=ValidityCalibrationTotals)
+    matrix: dict[str, dict[str, int]] = Field(default_factory=dict)
+    low_risk_approve: ValidityCalibrationLowRiskStats = Field(
+        default_factory=ValidityCalibrationLowRiskStats
+    )
+    recent: list[ValidityCalibrationEntry] = Field(default_factory=list)
 
 
 class BoardCardCreateRequest(BaseModel):
@@ -505,6 +554,8 @@ def serialize_evidence_pack(row: dict[str, Any]) -> dict[str, Any]:
         "summary_json": dict(row.get("summary_json") or {}),
         "ui_surface": _parse_json_obj(row.get("ui_surface")),
         "validity_json": _parse_json_obj(row.get("validity_json")),
+        "principal_outcome": row.get("principal_outcome"),
+        "principal_decided_at": _iso(row.get("principal_decided_at")),
         "created_at": _iso(row.get("created_at")),
     }
 

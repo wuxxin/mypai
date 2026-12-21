@@ -37,6 +37,25 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
+UI_SPA_CSP = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "connect-src 'self'; "
+    "img-src 'self' data: blob:; "
+    "media-src 'self' blob:; "
+    "frame-src 'self'; "
+    "frame-ancestors 'none'"
+)
+
+UI_LOGIN_CSP = (
+    "default-src 'self'; "
+    "script-src 'none'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "form-action 'self'; "
+    "frame-ancestors 'none'"
+)
+
 UI_SECURITY_HEADERS: dict[str, str] = {
     "Cache-Control": "no-store",
     "X-Frame-Options": "DENY",
@@ -71,6 +90,7 @@ class GatewayContext:
     board: BoardService | None = None
     board_dispatcher: BoardDispatcher | None = None
     inference_bridge: InferenceEventBridge | None = None
+    pim: Any = None
     probe_external_overview: bool = True
     ui_sec_headers: dict[str, str] = field(default_factory=lambda: dict(UI_SECURITY_HEADERS))
 

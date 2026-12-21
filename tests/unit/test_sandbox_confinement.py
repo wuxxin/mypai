@@ -212,6 +212,7 @@ def test_per_service_and_per_profile_capability_matrix() -> None:
         "local-chat-strata": {**all_false_except_net, "hardware": True, "ipc_share": True},
         "local-tiny": {**all_false_except_net, "hardware": True},
         "local-embedding": {**all_false_except_net, "hardware": True},
+        "local-fim": {**all_false_except_net, "hardware": True},
         "local-stt": dict(all_false_except_net),
         "local-tts": dict(all_false_except_net),
         "local-rerank": {**all_false_except_net, "hardware": True},

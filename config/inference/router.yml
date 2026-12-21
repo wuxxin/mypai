@@ -44,6 +44,18 @@ backends:
     alias: qwen3-embedding
     aliases: []
 
+  fim:
+    host: 127.0.0.1
+    port: 20083
+    enabled: true
+    timeout_seconds: 30.0
+    alias: qwen2.5-coder-fim
+    aliases:
+      - fim
+      - autocomplete
+      - qwen2.5-coder-1.5b
+    engine: llama.cpp
+
   rerank:
     host: 127.0.0.1
     port: 20086
@@ -89,3 +101,13 @@ voice:
     - wav
     - mp3
     - opus
+  dictation_cleanup:
+    enabled: true
+    model: nanbeige4.3-3b
+    timeout_seconds: 15.0
+  realtime:
+    vad_model_path: /data/public/machine-learning/models/speech-to-text/silero-vad/silero_vad.onnx
+    vad_threshold: 0.5
+    silence_ms: 600
+    sample_rate_in: 16000
+    sample_rate_out: 24000

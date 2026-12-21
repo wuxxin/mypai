@@ -55,6 +55,7 @@ from mypai.defaults import (
     default_prompts_dir,
     default_signal_inbox_dir,
     default_syncthing_inbox_dir,
+    default_web_dist_dir,
 )
 
 log = logging.getLogger(__name__)
@@ -322,16 +323,55 @@ class SyncthingConfig(BaseModel):
         return _expand_path(v)
 
 
+def _default_pim_snapshot_path() -> Path:
+    return default_lifeos_cwd() / "PIM" / "state" / "latest.json"
+
+
 class UiConfig(BaseModel):
     """Interactive control-plane Web UI settings (:22085/ui)."""
 
     enabled: bool = True
+    dist_dir: Path = Field(default_factory=default_web_dist_dir)
     pulse_url: str = DEFAULT_PULSE_BASE_URL
     syncthing_url: str = DEFAULT_SYNCTHING_URL
     username: str = DEFAULT_UI_USERNAME
     session_ttl_seconds: int = Field(default=DEFAULT_UI_SESSION_TTL_SECONDS, ge=60, le=30 * 86400)
     ticket_ttl_seconds: int = Field(default=DEFAULT_UI_TICKET_TTL_SECONDS, ge=5, le=300)
     cookie_name: str = DEFAULT_UI_COOKIE_NAME
+
+    @field_validator("dist_dir", mode="before")
+    @classmethod
+    def _validate_dist_dir(cls, v: Any) -> Path:
+        if v is None or (isinstance(v, str) and not v.strip()):
+            return default_web_dist_dir()
+        return _expand_path(v)
+
+
+class PimConfig(BaseModel):
+    """Zero-LLM strictly read-only Gateway <-> local-pim snapshot integration settings."""
+
+    enabled: bool = True
+    snapshot_path: Path = Field(default_factory=_default_pim_snapshot_path)
+    stale_after_minutes: int = Field(default=90, ge=5, le=1440)
+    reminder_enabled: bool = True
+    reminder_lead_minutes: int = Field(default=15, ge=1, le=180)
+    in_meeting_quiet_presence: bool = True
+
+    @field_validator("snapshot_path", mode="before")
+    @classmethod
+    def _validate_snapshot_path(cls, v: Any) -> Path:
+        if v is None or (isinstance(v, str) and not v.strip()):
+            return _default_pim_snapshot_path()
+        return _expand_path(v)
+
+
+class VoiceConfig(BaseModel):
+    """WebUI Voice Mode and Gateway Realtime WS proxy settings."""
+
+    enabled: bool = True
+    auto_pause_mobile_media: bool = True
+    default_voice: str = Field(default="af_heart", min_length=1)
+    default_language: Literal["en", "de", "auto"] = "en"
 
 
 class NamedSessionConfig(BaseModel):
@@ -485,6 +525,8 @@ class GatewayFileConfig(BaseModel):
     chat: ChatSectionConfig = Field(default_factory=ChatSectionConfig)
     syncthing: SyncthingConfig = Field(default_factory=SyncthingConfig)
     ui: UiConfig = Field(default_factory=UiConfig)
+    pim: PimConfig = Field(default_factory=PimConfig)
+    voice: VoiceConfig = Field(default_factory=VoiceConfig)
     system_ops: SystemOpsConfig = Field(default_factory=SystemOpsConfig)
     board: BoardConfig = Field(default_factory=BoardConfig)
     sessions: list[NamedSessionConfig] = Field(default_factory=list)
@@ -630,6 +672,8 @@ class GatewayConfig(BaseSettings):
     chat: ChatSectionConfig = Field(default_factory=ChatSectionConfig)
     syncthing: SyncthingConfig = Field(default_factory=SyncthingConfig)
     ui: UiConfig = Field(default_factory=UiConfig)
+    pim: PimConfig = Field(default_factory=PimConfig)
+    voice: VoiceConfig = Field(default_factory=VoiceConfig)
     system_ops: SystemOpsConfig = Field(default_factory=SystemOpsConfig)
     board: BoardConfig = Field(default_factory=BoardConfig)
 
@@ -644,6 +688,8 @@ class GatewayConfig(BaseSettings):
             self.chat_summary_model = file_cfg.chat.summary_model
         self.syncthing = file_cfg.syncthing
         self.ui = file_cfg.ui
+        self.pim = file_cfg.pim
+        self.voice = file_cfg.voice
         self.system_ops = file_cfg.system_ops
         self.board = file_cfg.board
 

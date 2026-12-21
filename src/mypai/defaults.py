@@ -41,6 +41,7 @@ DEFAULT_STT_MODEL = "whisper-1"
 DEFAULT_TTS_MODEL = "kokoro"
 DEFAULT_TTS_VOICE = "af_heart"
 DEFAULT_EMBED_MODEL = "qwen3-embedding"
+DEFAULT_FIM_MODEL = "qwen2.5-coder-fim"
 DEFAULT_IMAGE_MODEL = "z-image-turbo"
 
 # Default cloud models
@@ -102,6 +103,13 @@ def default_attachments_dir() -> Path:
 
 def default_mypai_src_dir() -> Path:
     return default_xdg_data_home() / "mypai" / "src"
+
+
+def default_web_dist_dir() -> Path:
+    override = os.environ.get("MYPAI_UI_DIST_DIR", "").strip()
+    if override:
+        return Path(os.path.expandvars(override)).expanduser()
+    return default_xdg_data_home() / "mypai" / "web-dist"
 
 
 def default_prompts_dir() -> Path:

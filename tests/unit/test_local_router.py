@@ -33,6 +33,7 @@ def test_canonical_router_yml_loads_all_backends(monkeypatch: pytest.MonkeyPatch
     assert resolved["chat"] == "http://127.0.0.1:20080"
     assert resolved["tiny"] == "http://127.0.0.1:20081"
     assert resolved["embedding"] == "http://127.0.0.1:20082"
+    assert resolved["fim"] == "http://127.0.0.1:20083"
     assert resolved["rerank"] == "http://127.0.0.1:20086"
     assert resolved["stt"] == "http://127.0.0.1:20090"
     assert resolved["tts"] == "http://127.0.0.1:20095"
@@ -45,6 +46,7 @@ def test_canonical_router_yml_loads_all_backends(monkeypatch: pytest.MonkeyPatch
         "chat": True,
         "tiny": True,
         "embedding": True,
+        "fim": True,
         "rerank": False,
         "stt": True,
         "tts": True,

@@ -381,6 +381,12 @@ PRICING_REGISTRY: dict[str, dict[str, str]] = {
         "input_cache_read": "0.000000001",
         "input_cache_write": "0.00000000",
     },
+    "fim": {
+        "prompt": "0.00000003",  # $0.03 per 1M tokens (iGPU fast FIM autocomplete)
+        "completion": "0.00000010",  # $0.10 per 1M tokens
+        "input_cache_read": "0.000000001",
+        "input_cache_write": "0.00000000",
+    },
     "embedding": {
         "prompt": "0.00000015",  # $0.15 per 1M tokens (Gemini Embedding 001)
         "completion": "0.00000000",
@@ -418,6 +424,7 @@ DEFAULT_SERVICE_PORTS: dict[str, tuple[str, int]] = {
     "chat": ("127.0.0.1", 20080),
     "tiny": ("127.0.0.1", 20081),
     "embedding": ("127.0.0.1", 20082),
+    "fim": ("127.0.0.1", 20083),
     "rerank": ("127.0.0.1", 20086),
     "stt": ("127.0.0.1", 20090),
     "tts": ("127.0.0.1", 20095),
@@ -426,12 +433,14 @@ DEFAULT_SERVICE_PORTS: dict[str, tuple[str, int]] = {
 
 DEFAULT_SERVICE_ENABLED: dict[str, bool] = {
     "tiny": False,
+    "fim": False,
 }
 
 DEFAULT_SERVICE_ALIASES: dict[str, str] = {
     "chat": "qwen3.8-flash-next",
     "tiny": "nanbeige4.3-3b",
     "embedding": "qwen3-embedding",
+    "fim": "qwen2.5-coder-fim",
     "rerank": "qwen3-reranker",
     "stt": "whisper-1",
     "tts": "kokoro",
@@ -441,6 +450,7 @@ DEFAULT_SERVICE_ALIASES: dict[str, str] = {
 DEFAULT_SERVICE_SECONDARY_ALIASES: dict[str, list[str]] = {
     "chat": ["qwen3.6-moe", "qwen3.6", "qwen3"],
     "tiny": ["tiny", "fast", "nanbeige4.3-3b", "nanbeige"],
+    "fim": ["fim", "autocomplete", "qwen2.5-coder-1.5b"],
     "tts": ["kokoro-tts"],
 }
 
@@ -448,6 +458,7 @@ SERVICE_ENV_PREFIXES: dict[str, list[str]] = {
     "chat": ["LROUT_CHAT", "LCHAT"],
     "tiny": ["LROUT_TINY", "LTINY"],
     "embedding": ["LROUT_EMBEDDING", "LMBD"],
+    "fim": ["LROUT_FIM", "LFIM"],
     "rerank": ["LROUT_RERANK", "LRR"],
     "stt": ["LROUT_STT", "LSTT"],
     "tts": ["LROUT_TTS", "LTTS"],
@@ -458,6 +469,7 @@ SERVICE_TIMEOUT_DEFAULTS: dict[str, float] = {
     "image": 900.0,
     "chat": 600.0,
     "tiny": 120.0,
+    "fim": 30.0,
     "tts": 300.0,
     "stt": 300.0,
     "embedding": 120.0,
@@ -777,6 +789,15 @@ def resolve_service_from_model_id(model_id: str, default_svc: str) -> str:
     elif "image" in model_lower:
         return "image"
     elif (
+        model_lower in ("fim", "autocomplete")
+        or "fim" in model_lower
+        or "sweep-next-edit" in model_lower
+        or "mellum" in model_lower
+        or model_lower == resolve_service_alias("fim").lower()
+        or model_lower in [a.lower() for a in resolve_service_secondary_aliases("fim")]
+    ):
+        return "fim"
+    elif (
         model_lower in ("tiny", "fast")
         or "nanbeige" in model_lower
         or model_lower == resolve_service_alias("tiny").lower()
@@ -1049,7 +1070,7 @@ async def check_service(name: str, url: str) -> list[dict] | None:
     if is_debug():
         print(f"[ROUTER CHECK] Probing service '{name}' at {url}...", file=sys.stderr)
 
-    if name in ("chat", "tiny", "embedding", "rerank", "tts"):
+    if name in ("chat", "tiny", "fim", "embedding", "rerank", "tts"):
         try:
             models_url = f"{url}/v1/models"
             if is_debug():
@@ -1241,6 +1262,12 @@ async def discover_services_background():
                 "object": "model",
                 "owned_by": "local-inference",
                 "pricing": PRICING_REGISTRY["tiny"],
+            },
+            {
+                "id": resolve_service_alias("fim") or "qwen2.5-coder-fim",
+                "object": "model",
+                "owned_by": "local-inference",
+                "pricing": PRICING_REGISTRY["fim"],
             },
             {
                 "id": "qwen3",
@@ -3720,7 +3747,7 @@ async def route_image(request: Request):
 @app.post("/v1/completions")
 @app.post("/completion")
 async def route_completions(request: Request):
-    """Routes completions / completion requests to the chat or tiny service."""
+    """Routes completions / completion requests to the chat, tiny, or fim service."""
     config = resolve_config()
     path = request.url.path
     chat_alias = resolve_service_alias("chat") or "qwen3"
@@ -3735,13 +3762,13 @@ async def route_completions(request: Request):
             data = parsed
             model = str(data.get("model") or chat_alias)
             resolved_svc, _ = resolve_target_service_and_model(model)
-            target_svc = resolved_svc if resolved_svc in ("chat", "tiny") else "chat"
-            if target_svc == "tiny" and not get_enabled_services().get("tiny", False):
+            target_svc = resolved_svc if resolved_svc in ("chat", "tiny", "fim") else "chat"
+            if target_svc in ("tiny", "fim") and not get_enabled_services().get(target_svc, False):
                 return JSONResponse(
                     status_code=503,
                     content={
                         "error": {
-                            "message": "Backend service 'tiny' is disabled in router configuration",
+                            "message": f"Backend service '{target_svc}' is disabled in router configuration",
                             "type": "service_unavailable",
                         }
                     },
@@ -3755,6 +3782,44 @@ async def route_completions(request: Request):
         request,
         content=body,
         service=target_svc,
+        model=model,
+        agent=agent,
+    )
+
+
+@app.post("/infill")
+async def route_infill(request: Request):
+    """Routes llama.cpp native /infill FIM requests to the fim service."""
+    config = resolve_config()
+    if not get_enabled_services().get("fim", False):
+        return JSONResponse(
+            status_code=503,
+            content={
+                "error": {
+                    "message": "Backend service 'fim' is disabled in router configuration",
+                    "type": "service_unavailable",
+                }
+            },
+            headers={"Retry-After": "5"},
+        )
+    fim_alias = resolve_service_alias("fim") or "qwen2.5-coder-fim"
+    model = fim_alias
+    body = None
+    data: dict[str, Any] | None = None
+    try:
+        body = await request.body()
+        parsed = json.loads(body)
+        if isinstance(parsed, dict):
+            data = parsed
+            model = str(data.get("model") or fim_alias)
+    except Exception:
+        pass
+    agent = extract_request_agent(request, data)
+    return await proxy_request(
+        f"{config['fim']}/infill",
+        request,
+        content=body,
+        service="fim",
         model=model,
         agent=agent,
     )

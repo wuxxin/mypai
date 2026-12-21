@@ -79,7 +79,7 @@ def test_discover_active_models_from_canonical_manifest() -> None:
         strata_config_path=CANONICAL_STRATA,
     )
     roles = {a.role for a in artifacts}
-    assert roles == {"chat", "tiny", "embedding", "stt", "tts"}
+    assert roles == {"chat", "tiny", "embedding", "fim", "stt", "tts"}
     assert "rerank" not in roles
     assert "image" not in roles
 

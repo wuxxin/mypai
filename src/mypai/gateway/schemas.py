@@ -30,6 +30,7 @@ RoutingReason = Literal[
     "dnd_deferred",
     "silent_hours_deferred",
     "call_hold_deferred",
+    "in_meeting_deferred",
     "low_urgency_quiet",
     "alert_bypass",
     "work_complete_suppressed",
@@ -370,6 +371,117 @@ class CallHoldWriter(Protocol):
     """Shared T1/T2 protocol for synchronizing GSConnect active phone calls with Pulse v10."""
 
     def set_call_active(self, active: bool, *, call_id: str | None = None) -> bool: ...
+
+
+DeviceActionKind = Literal[
+    "ping",
+    "ring",
+    "share_url",
+    "share_text",
+    "share_file",
+    "media_pause",
+]
+
+
+class DeviceActionRequest(BaseModel):
+    """Allowlisted GSConnect Quick Action request for POST /{ui,v1}/devices/{id}/action."""
+
+    action: DeviceActionKind
+    url: str | None = Field(default=None, max_length=2048)
+    text: str | None = Field(default=None, max_length=4096)
+    file_path: str | None = Field(default=None, max_length=1024)
+    attachment_id: str | None = Field(default=None, max_length=128)
+
+    @model_validator(mode="after")
+    def _validate_action_payload(self) -> DeviceActionRequest:
+        if self.action == "share_url":
+            raw = (self.url or "").strip()
+            parsed = urlparse(raw)
+            if parsed.scheme not in ("http", "https") or not parsed.netloc:
+                raise ValueError("share_url requires a valid http:// or https:// url")
+            self.url = raw
+        elif self.action == "share_text":
+            raw_text = (self.text or "").strip()
+            if not raw_text:
+                raise ValueError("share_text requires non-empty text")
+            self.text = raw_text
+        elif self.action == "share_file":
+            has_path = bool((self.file_path or "").strip())
+            has_att = bool((self.attachment_id or "").strip())
+            if not has_path and not has_att:
+                raise ValueError("share_file requires file_path or attachment_id")
+        return self
+
+
+class DeviceActionResponse(BaseModel):
+    """Response payload for an allowlisted GSConnect Quick Action."""
+
+    ok: bool = True
+    device_id: str
+    action: DeviceActionKind
+    detail: str = ""
+
+
+class UiSessionResponse(BaseModel):
+    """Authenticated browser session bootstrap payload returned by GET /ui/session."""
+
+    ok: bool = True
+    username: str
+    csrf_token: str
+    auth_method: str
+    expires_at: str
+
+
+class UiCaptureResponse(BaseModel):
+    """Response payload for POST /ui/capture (host interactive GNOME portal capture)."""
+
+    ok: bool = True
+    attachment_id: str
+    filename: str | None = None
+    mime_type: str = "image/png"
+    size_bytes: int | None = None
+
+
+class PimSummaryResponse(BaseModel):
+    """Strictly non-PII PIM counts/status returned by Bearer GET /v1/pim/summary & /v1/overview."""
+
+    configured: bool = False
+    stale: bool = False
+    generated_at: str | None = None
+    today_event_count: int = 0
+    upcoming_event_count: int = 0
+    unread_count: int = 0
+    contacts_count: int = 0
+    in_meeting: bool = False
+    next_event_in_minutes: int | None = None
+
+
+class PimUiSnapshotResponse(BaseModel):
+    """Full read-only Agenda & Inbox projection served strictly via UI-cookie GET /ui/pim."""
+
+    configured: bool = False
+    stale: bool = False
+    generated_at: str | None = None
+    in_meeting: bool = False
+    active_event: dict[str, Any] | None = None
+    next_event: dict[str, Any] | None = None
+    next_event_in_minutes: int | None = None
+    calendar: dict[str, Any] = Field(
+        default_factory=lambda: {"configured": False, "today": [], "upcoming": []}
+    )
+    mail: dict[str, Any] = Field(
+        default_factory=lambda: {"configured": False, "unread_count": 0, "envelopes": []}
+    )
+    contacts: dict[str, Any] = Field(default_factory=lambda: {"configured": False, "count": 0})
+    errors: dict[str, str] = Field(default_factory=dict)
+
+
+class PimReader(Protocol):
+    """Shared protocol for mtime-cached zero-LLM PIM snapshot reading."""
+
+    def summary(self) -> PimSummaryResponse: ...
+
+    def ui_snapshot(self) -> PimUiSnapshotResponse: ...
 
 
 class AttentionItemResponse(BaseModel):

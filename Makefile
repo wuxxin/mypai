@@ -13,7 +13,7 @@ RUFF = $(if $(wildcard $(VENV_BIN)/ruff),$(VENV_BIN)/ruff,ruff)
 TY = $(if $(wildcard $(VENV_BIN)/ty),$(VENV_BIN)/ty,ty)
 TSC ?= $(if $(wildcard node_modules/.bin/tsc),node_modules/.bin/tsc,tsc)
 
-.PHONY: help buildenv test bridge-test ts-typecheck overlay-test bridge-smoke lint format typecheck docs docs-online-build docs-serve docs-clean clean cleanenv all
+.PHONY: help buildenv test test-pg bridge-test ts-typecheck web-build web-check web-test overlay-test bridge-smoke lint format typecheck docs docs-online-build docs-serve docs-clean clean cleanenv all
 
 ## Help & Target Reconstruction
 help: ## Show this help message and reconstruct all primary targets
@@ -44,6 +44,15 @@ test: ## Run Python unit test suite
 	@echo "==> Running Python unit test suite..."
 	@$(PYTEST) tests -v
 
+test-pg: ## Run isolated Postgres live_db tests against mypai_gateway_test
+	@echo "==> Running isolated Postgres live_db tests..."
+	@if [ -x scripts/test-pg.sh ]; then \
+		scripts/test-pg.sh $(PYTEST); \
+	else \
+		echo "scripts/test-pg.sh not installed yet (landed in Track T6)"; \
+		exit 1; \
+	fi
+
 bridge-test: ## Run TypeScript extension & overlay-tool tests (bun test, hermetic fixtures only)
 	@echo "==> Running TypeScript test suite (bun test)..."
 	@bun test src/omp-extensions/tests/ src/omp-lifeos-overlay/tests/overlay-tools.test.ts src/omp-lifeos-overlay/tests/transcribe.test.ts src/omp-lifeos-overlay/tests/State.signed.test.ts
@@ -51,6 +60,18 @@ bridge-test: ## Run TypeScript extension & overlay-tool tests (bun test, hermeti
 ts-typecheck: ## Run TypeScript compiler type checks (tsc --noEmit)
 	@echo "==> Running TypeScript type checks..."
 	@$(TSC) --noEmit
+
+web-build: ## Install frozen deps and build Svelte 5 + Tailwind v4 SPA into web/dist
+	@echo "==> Building Svelte 5 SPA (web/)..."
+	@cd web && bun install --frozen-lockfile && bun run build
+
+web-check: ## Run svelte-check + production Vite build check for web/
+	@echo "==> Type-checking & building Svelte 5 SPA (web/)..."
+	@cd web && bun install --frozen-lockfile && bun run check && bun run build
+
+web-test: ## Run Svelte 5 SPA unit tests (bun test)
+	@echo "==> Running Svelte 5 SPA unit tests..."
+	@cd web && bun run test
 
 overlay-test: ## Run the LifeOS overlay suites (State signed roster; runs against the live tree)
 	@echo "==> Running overlay tests..."
@@ -107,7 +128,7 @@ docs-clean: ## Remove generated MkDocs output
 	@rm -rf build/docs build/docs-online
 
 ## Pipeline Target
-all: format lint typecheck ts-typecheck test bridge-test ## Run complete CI pipeline (format, lint, typecheck, ts-typecheck, test, bridge-test)
+all: format lint typecheck ts-typecheck web-check web-test test bridge-test ## Run complete CI pipeline (format, lint, typecheck, ts-typecheck, web-check, web-test, test, bridge-test)
 	@echo "==> All CI checks and tests passed successfully!"
 
 ## Cleanup Targets

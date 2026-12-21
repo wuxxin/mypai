@@ -107,8 +107,23 @@ syncthing:
 
 ui:
   enabled: true
+  dist_dir: ~/.local/share/mypai/web-dist
   pulse_url: http://127.0.0.1:31337
   syncthing_url: http://127.0.0.1:8384
+
+pim:
+  enabled: true
+  snapshot_path: $LIFEOS_CWD/PIM/state/latest.json
+  stale_after_minutes: 90
+  reminder_enabled: true
+  reminder_lead_minutes: 15
+  in_meeting_quiet_presence: true
+
+voice:
+  enabled: true
+  auto_pause_mobile_media: true
+  default_voice: af_heart
+  default_language: en
 
 system_ops:
   # Opt-in: allow admin-role agents to submit /v1/system/{restart,upgrade} requests

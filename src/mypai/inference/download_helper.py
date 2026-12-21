@@ -60,6 +60,7 @@ SERVICE_TO_ROLE: dict[str, str] = {
     "local-chat": "chat",
     "local-tiny": "tiny",
     "local-embedding": "embedding",
+    "local-fim": "fim",
     "local-stt": "stt",
     "local-tts": "tts",
     "local-rerank": "rerank",
@@ -70,6 +71,7 @@ VALID_MODEL_ROLES: tuple[str, ...] = (
     "chat",
     "tiny",
     "embedding",
+    "fim",
     "stt",
     "tts",
     "rerank",
@@ -174,6 +176,22 @@ FILE_PROVENANCE_CATALOG: dict[str, ProvenanceSpec] = {
         remote_path="Qwen3-Embedding-0.6B-Q8_0.gguf",
         size_bytes=639150592,
         sha256="ee029816fb9615e361d9e444abc0059827322e665c3ed9e6bc0531efe20cddda",
+    ),
+    # Fast iGPU Code FIM (Qwen2.5-Coder-1.5B-Instruct Q4_K_M)
+    "qwen2.5-coder-1.5b-instruct-q4_k_m.gguf": ProvenanceSpec(
+        repo="Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF",
+        revision="main",
+        remote_path="qwen2.5-coder-1.5b-instruct-q4_k_m.gguf",
+        size_bytes=1117320768,
+        sha256="cc324af070c2ecbfd324a30884d2f951a7ff756aba85cb811a6ec436933bb046",
+    ),
+    # Voice Activity Detection (Silero VAD ONNX for Realtime Voice WS)
+    "silero_vad.onnx": ProvenanceSpec(
+        repo="onnx-community/silero-vad",
+        revision="e71cae966052b992a7eca6b17738916ce0eca4ec",
+        remote_path="onnx/model.onnx",
+        size_bytes=2243022,
+        sha256="a4a068cd6cf1ea8355b84327595838ca748ec29a25bc91fc82e6c299ccdc5808",
     ),
     # STT — Whisper large-v3-turbo Q5_0
     "ggml-large-v3-turbo-q5_0.bin": ProvenanceSpec(
@@ -718,7 +736,7 @@ def discover_active_models(
                         )
                     )
 
-        elif role in ("tiny", "embedding", "rerank"):
+        elif role in ("tiny", "fim", "embedding", "rerank"):
             for mpath in _extract_flag_values(args_list, ("--model", "-m")):
                 _add(
                     _artifact_from_file(
@@ -793,6 +811,25 @@ def discover_active_models(
                             hf_endpoint=hf_endpoint,
                         )
                     )
+
+            voice_cfg = router_data.get("voice") if isinstance(router_data, dict) else None
+            realtime_cfg = voice_cfg.get("realtime") if isinstance(voice_cfg, dict) else None
+            vad_raw = (
+                str(realtime_cfg.get("vad_model_path") or "").strip()
+                if isinstance(realtime_cfg, dict)
+                else ""
+            )
+            if vad_raw:
+                _add(
+                    _artifact_from_file(
+                        role="stt",
+                        service="local-router",
+                        raw_path=vad_raw,
+                        canonical_models_dir=canonical_models_dir,
+                        override_models_dir=override_models_dir,
+                        hf_endpoint=hf_endpoint,
+                    )
+                )
 
         elif role == "tts":
             tts_dirs = _extract_flag_values(args_list, ("--model-dir",))

@@ -183,6 +183,7 @@ def create_http_app(
     board: BoardService | None = None,
     board_dispatcher: BoardDispatcher | None = None,
     inference_bridge: InferenceEventBridge | None = None,
+    pim: Any = None,
     ui_auth: UiAuthManager | None = None,
     dagu_proxy_transport: Any = None,
     probe_external_overview: bool = True,
@@ -236,6 +237,7 @@ def create_http_app(
         board=board,
         board_dispatcher=board_dispatcher,
         inference_bridge=inference_bridge,
+        pim=pim,
         probe_external_overview=probe_external_overview,
     )
     routes = [

@@ -71,12 +71,14 @@ services:
         - local-chat-strata.service
         - local-tiny.service
         - local-embedding.service
+        - local-fim.service
         - local-stt.service
         - local-tts.service
       wants:
         - local-chat-strata.service
         - local-tiny.service
         - local-embedding.service
+        - local-fim.service
         - local-stt.service
         - local-tts.service
       part_of:
@@ -286,6 +288,62 @@ services:
       restrict_suidsgid: yes
       system_call_architectures: native
 
+  local-fim:
+    enabled: true
+    description: "Local Fast iGPU Code FIM Server (Qwen2.5-Coder-1.5B, iGPU Vulkan0, :20083)"
+    cmd: /usr/bin/llama-server
+    args:
+      - "--model"
+      - "/data/public/machine-learning/models/completion/qwen2.5-coder-1.5b-instruct-q4_k_m.gguf"
+      - "--alias"
+      - "qwen2.5-coder-fim"
+      - "--host"
+      - "127.0.0.1"
+      - "--port"
+      - "20083"
+      - "--device"
+      - "Vulkan0"
+      - "--n-gpu-layers"
+      - "999"
+      - "--ctx-size"
+      - "8192"
+      - "--parallel"
+      - "2"
+      - "--kv-unified"
+      - "--flash-attn"
+      - "on"
+      - "--cache-type-k"
+      - "q4_0"
+      - "--cache-type-v"
+      - "q4_0"
+    workdir: $HOME
+    slice: local-inference.slice
+    capabilities:
+      hardware: true
+      ipc_share: false
+    env:
+      ROCR_VISIBLE_DEVICES: ""
+      HIP_VISIBLE_DEVICES: ""
+      GGML_VK_VISIBLE_DEVICES: "0"
+    mounts:
+      extra:
+        - src: /data/public/machine-learning
+          dst: /data/public/machine-learning
+          ro: true
+    unit:
+      part_of:
+        - local-inference.target
+      wanted_by:
+        - local-inference.target
+    systemd:
+      restart: on-failure
+      restart_sec: "10"
+      timeout_stop_sec: "30"
+      protect_proc: invisible
+      restrict_namespaces: yes
+      restrict_suidsgid: yes
+      system_call_architectures: native
+
   local-stt:
     enabled: true
     description: "Local Speech-to-Text Server (sherpa-onnx parakeet-tdt-0.6b-v3 CPU, :20090)"
@@ -356,6 +414,9 @@ services:
     capabilities:
       hardware: false
       ipc_share: false
+    env:
+      OMP_NUM_THREADS: "8"
+      OMP_WAIT_POLICY: "PASSIVE"
     mounts:
       extra:
         - src: /data/public/machine-learning
