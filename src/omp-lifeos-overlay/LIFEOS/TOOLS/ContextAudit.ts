@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.3.10
+ * @version 1.0.3.11
  */
 // Normalize env path vars Claude Code may inject unexpanded — literal $HOME/${HOME}
 // in LIFEOS_DIR/LIFEOS_CONFIG_DIR/PROJECTS_DIR resolves to a shadow dir (#1404 / PR #1451, author jbmml).
@@ -99,8 +99,7 @@ function countMatches(text: string, pattern: RegExp): number {
 }
 
 function scanTbd(info: BodyInfo): Finding[] {
-  // "TBD detection" names the user-index module's feature (LifeosSystemArchitecture.md:441),
-  // not an open item — exclude it; real TBDs still flag.
+  // "TBD detection" names the user-index module's feature, not an open item.
   const count = countMatches(info.body, /\bTBD\b(?!\s+[Dd]etection)/g);
   if (count === 0) return [];
   const lines = lineNumbersForPattern(info.lines, info.startLine, /\bTBD\b(?!\s+[Dd]etection)/, 5);
@@ -207,8 +206,7 @@ function scanSystemPromptModel(info: BodyInfo): Finding[] {
   // bumping the registry on a model release fixes this check automatically.
   const latest = currentModel("opus");
   if (info.body.includes(latest)) return [];
-  // Alias-only prompts carry no dated model ID (constitutional convention, models.ts header):
-  // flag only when an older dated claude-opus-* appears.
+  // Alias-only prompts carry no dated model ID: flag only when an older dated claude-opus-* appears.
   if (!/claude-opus-\d/.test(info.body)) return [];
   return [{
     severity: "info",
@@ -316,7 +314,7 @@ function auditFile(entry: ContextFile): FileAudit {
     ...scanEmptySections(entry, info),
     ...(entry.slug === "principal_telos" ? scanPrincipalTelos(info) : []),
     ...(entry.slug === "projects" ? scanProjectsBudget(info) : []),
-    ...(entry.slug === "lifeos_system_prompt" ? scanSystemPromptModel(info) : []),
+    ...(entry.slug === "constitution" ? scanSystemPromptModel(info) : []),
     ...scanCrossRefs(info),
     ...scanPlaceholders(info),
   ];

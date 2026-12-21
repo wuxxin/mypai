@@ -8,24 +8,24 @@
  */
 
 import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Adapter } from "./types";
 import type { AnswerInput } from "../Store";
 import type { Question } from "../Registry";
-import { DIMENSIONS } from "../../TOOLS/State";
+import { DIMENSIONS, nudgedDims } from "../../TOOLS/State";
+import { getClaudeDir } from "../../TOOLS/Paths";
 
 const VERSION = "state/1.1.0";
-const CLAUDE = process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude");
+const CLAUDE = getClaudeDir();
 export const STATE_DIR = process.env.SOCRATES_STATE_DIR ?? join(CLAUDE, "LIFEOS/USER/STATE");
 
-const FRESHNESS_DIMS = ["W", "K"] as const;
-const SLOPE_DIMS = ["M", "E", "S"] as const;
+// Freshness dims come from the roster, and a slope dim the roster no longer has is skipped, so changing a letter
+// in State.ts never leaves this adapter looking up a missing DIMENSIONS entry (public issue #2627, @hjbrandt).
+const FRESHNESS_DIMS = nudgedDims();
+const SLOPE_DIMS = ["M", "E", "S"].filter((d) => DIMENSIONS[d]);
 const SLOPE_WINDOW_DAYS = 14;
 const SLOPE_MIN_POINTS = 4;
-/** Ratings are signed ±3 (zero refused; the scale unified on 2026-12-02). A drop steeper than this
- *  per week is the alarm — the same fraction of the range as the retired 1–5 rule (-0.5 over a span
- *  of 4 → -0.75 over a span of 6). */
+/** Ratings are signed ±3 (span 6, zero refused); -0.75/week matches the retired -0.5/week on 1–5. */
 const SLOPE_FAIL_PER_WEEK = -0.75;
 
 interface Current { updated: string; dims: Record<string, { value: number | null; ts: string }> }
@@ -57,7 +57,7 @@ export const state: Adapter = {
     for (const q of questions) {
       const ref = q.answerer?.ref ?? "freshness";
       if (ref === "freshness") {
-        const computed_from = { touched: ["state:current.json"], untouched: ["device data (Apple Health, PJ3)", "log.jsonl history"] };
+        const computed_from = { touched: ["state:current.json"], untouched: ["device data", "log.jsonl history"] };
         for (const dim of FRESHNESS_DIMS) {
           const target = DIMENSIONS[dim].targetDays ?? 1;
           const row = cur.dims[dim];
@@ -75,7 +75,7 @@ export const state: Adapter = {
           });
         }
       } else if (ref === "slope") {
-        const computed_from = { touched: ["state:log.jsonl (last 14d)"], untouched: ["device data (Apple Health, PJ3)", "notes text"] };
+        const computed_from = { touched: ["state:log.jsonl (last 14d)"], untouched: ["device data", "notes text"] };
         const entries: Entry[] = existsSync(logPath)
           ? readFileSync(logPath, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as Entry)
           : [];

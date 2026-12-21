@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.8
+ * @version 1.0.0.10
  */
 // Normalize env path vars Claude Code may inject unexpanded — literal $HOME/${HOME}
 // in LIFEOS_DIR/LIFEOS_CONFIG_DIR/PROJECTS_DIR resolves to a shadow dir (#1404 / PR #1451, author jbmml).
@@ -28,11 +28,11 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
  */
 
 import { readFileSync, readdirSync, existsSync, writeFileSync, renameSync, mkdirSync } from "fs";
-import type { Dirent } from "fs";
-import { join, basename } from "path";
+import { basename, join } from "path";
 import { homedir } from "node:os";
 import { execFileSync } from "node:child_process";
 import { getClaudeDir, getLifeosDir } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
+import { discoverEvidenceRepos, resolveEvidenceRoots } from "./lib/EvidenceRoots";
 
 // Normalize env path vars that Claude Code injects without shell expansion (LifeOS#1404)
 for (const k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
@@ -46,54 +46,14 @@ const CACHE_DIR = join(LIFEOS_DIR, "USER", "CACHE");
 export const EVIDENCE_CACHE_PATH = join(CACHE_DIR, "state-evidence.json");
 
 const OURA_DIR = join(LIFEOS_DIR, "USER", "HEALTH", "DATA", "oura");
+const APPLE_DIR = join(LIFEOS_DIR, "USER", "HEALTH", "DATA", "apple");
 const HEALTH_CURRENT = join(LIFEOS_DIR, "USER", "HEALTH", "current.json");
 const CONDUIT_DIR = join(LIFEOS_DIR, "USER", "CONDUIT", "daily");
 const WORK_STATE = join(LIFEOS_DIR, "USER", "MEMORY", "STATE", "work.json");
 const EXPENSES = join(LIFEOS_DIR, "USER", "FINANCES", "expenses.json");
 const STRIPE_MRR = join(LIFEOS_DIR, "USER", "FINANCES", "stripe-mrr.json");
 const CASHFLOW = join(LIFEOS_DIR, "USER", "FINANCES", "cashflow.json");
-// Commit cadence is measured where project work lands. Stock behaviour measures `getClaudeDir()`
-// (`~/.claude`), which on this host tracks only .gitignore — zero commits by design, so the source
-// reads "stale" forever. The host config (mypai.yml general.env: LIFEOS_EVIDENCE_ROOTS) points this at real
-// work trees; keeping that out of the code is deliberate, so an upstream re-shadow carries no
-// personal paths. Entries are roots, not repo lists: each root is walked (depth ≤ 3) and every
-// directory containing a `.git` is measured, so new repos need no config edit. Copies and vendored
-// history (`old-*`, `*archive*`, `submodules/`, `node_modules/`) are skipped — they double-count
-// work already counted in its own repo. The USER/ data tree is never a root: its commits are this
-// machinery's own writes, which would let the interview grade itself.
-const EVIDENCE_ROOTS: string[] = (process.env.LIFEOS_EVIDENCE_ROOTS ?? getClaudeDir())
-  .split(":")
-  .map((p) => p.trim())
-  .filter(Boolean);
-
-const SKIP_DIR = /^(?:\.git|node_modules|submodules|venv|__marimo__)$/;
-const isCopyDir = (name: string) => name.startsWith("old-") || name.includes("archive");
-
-/** Directories that are git repos, discovered under the configured roots. */
-export function discoverRepos(roots: string[] = EVIDENCE_ROOTS, maxDepth = 3): string[] {
-  const found: string[] = [];
-  const walk = (dir: string, depth: number) => {
-    let entries: Dirent[];
-    try {
-      entries = readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return; // unreadable root: contributes nothing
-    }
-    if (existsSync(join(dir, ".git"))) found.push(dir);
-    else if (depth < maxDepth) {
-      for (const e of entries) {
-        if (!e.isDirectory() || SKIP_DIR.test(e.name) || isCopyDir(e.name)) continue;
-        walk(join(dir, e.name), depth + 1);
-      }
-    }
-  };
-  for (const root of roots) {
-    const name = basename(root).replace(/\/$/, "");
-    if (SKIP_DIR.test(name) || isCopyDir(name)) continue;
-    walk(root, 0);
-  }
-  return found.sort();
-}
+const REPO_DIR = getClaudeDir();
 
 // ---------- types ----------
 
@@ -232,8 +192,7 @@ interface OuraDay {
 /**
  * True resting HR for a day: Oura's lowest_heart_rate from the raw sleep
  * periods (long_sleep preferred). Distinct from avg_sleep_hr — average HR
- * DURING sleep runs systematically higher than RHR, and conflating the two
- * was the apples-to-oranges Astra flagged (2026-08-11 review, finding 1).
+ * during sleep can run higher than resting heart rate. Compare each measurement against its own baseline.
  */
 function restingHr(m: OuraDay["metrics"]): number | null {
   const periods = m?.raw?.sleep ?? [];
@@ -246,14 +205,53 @@ function restingHr(m: OuraDay["metrics"]): number | null {
   return Math.min(...pool.map((p) => p.lowest_heart_rate as number));
 }
 
+/** One Apple Health day file (healthsync/store.ts, apple.ts): the same wrapper as an Oura
+ *  day but different metric keys, the ones Pulse's appleFill reads. */
+interface AppleDay {
+  metrics?: {
+    sleep_hours?: number | null;
+    steps?: number | null;
+    resting_hr?: number | null;
+    hrv_ms?: number | null;
+  };
+}
+
+/**
+ * Shape an Apple day like an Oura day so one aggregation serves both. Only the
+ * four keys Apple measures are mapped; efficiency, sleep HR, scores and readiness
+ * stay absent, so those aggregates are null rather than borrowed. Apple's HRV is
+ * SDNN and Oura's is rMSSD, so the two are never mixed: this runs only when Oura
+ * has no day files (public issue #2178, @jacobo-ortiz).
+ */
+function appleAsOuraDay(a: AppleDay): OuraDay {
+  const m = a.metrics ?? {};
+  const rhr = typeof m.resting_hr === "number" ? m.resting_hr : null;
+  return {
+    metrics: {
+      sleep_duration_h: m.sleep_hours ?? null,
+      steps: m.steps ?? null,
+      avg_sleep_hrv: m.hrv_ms ?? null,
+      ...(rhr !== null ? { raw: { sleep: [{ type: "long_sleep", lowest_heart_rate: rhr }] } } : {}),
+    },
+  };
+}
+
 interface HealthCurrent {
   sources?: Record<string, { status?: string; lastError?: string | null; note?: string; lastSuccess?: string | null }>;
 }
 
 export function gatherHealth(now: Date = new Date()): DomainEvidence {
-  const days = readDayFiles<OuraDay>(OURA_DIR);
+  const ouraDays = readDayFiles<OuraDay>(OURA_DIR);
+  const appleDays = readDayFiles<AppleDay>(APPLE_DIR);
+  // Oura wins whenever it has day files; Apple fills the metrics only on an
+  // install with no Oura (public issue #2178, @jacobo-ortiz).
+  const useApple = ouraDays.length === 0 && appleDays.length > 0;
+  const days: Array<{ day: string; data: OuraDay }> = useApple
+    ? appleDays.map((d) => ({ day: d.day, data: appleAsOuraDay(d.data) }))
+    : ouraDays;
   const sources: SourceStatus[] = [];
   const metrics: Record<string, MetricValue> = {};
+  metrics.health_metric_source = ouraDays.length ? "oura" : useApple ? "apple" : null;
 
   if (days.length === 0) {
     sources.push(unavailable("oura", "no oura day files"));
@@ -296,14 +294,17 @@ export function gatherHealth(now: Date = new Date()): DomainEvidence {
     metrics.newest_observation = days[days.length - 1].day;
     metrics.oldest_observation_30d = window30.length ? window30[0].day : null;
 
-    sources.push(liveness("oura", days[days.length - 1].day, 3, now));
+    sources.push(useApple ? unavailable("oura", "no oura day files") : liveness("oura", days[days.length - 1].day, 3, now));
   }
 
   const current = readJson<HealthCurrent>(HEALTH_CURRENT);
   for (const id of ["apple", "eightsleep", "function"]) {
     const entry = current?.sources?.[id];
     if (!entry) {
-      sources.push(unavailable(id, "not present in health current.json"));
+      // An Apple-only install (AppleHealthImport) has day files and no sync record.
+      sources.push(id === "apple" && appleDays.length
+        ? liveness("apple", appleDays[appleDays.length - 1].day, 3, now)
+        : unavailable(id, "not present in health current.json"));
       continue;
     }
     // Liveness comes from the sync record, the way oura gets it from its day
@@ -457,8 +458,9 @@ export function gatherWork(now: Date = new Date()): DomainEvidence {
     );
   }
 
-  // Local repo history. execFile with an argument array — never shell interpolation.
-  const repos = discoverRepos();
+  // Local repo history via LIFEOS_EVIDENCE_ROOTS (fallback: REPO_DIR). execFile with arg array only.
+  const evidenceRoots = resolveEvidenceRoots(REPO_DIR);
+  const repos = discoverEvidenceRepos(evidenceRoots);
   const perRepo = new Map<string, string[] | null>();
   for (const dir of repos) {
     try {
@@ -477,9 +479,8 @@ export function gatherWork(now: Date = new Date()): DomainEvidence {
   if (repos.length === 0) {
     metrics.commits_14d = null;
     metrics.commit_days_14d = null;
-    sources.push(unavailable("git", `no repo under ${EVIDENCE_ROOTS.join(", ")}`));
+    sources.push(unavailable("git", `no repo under ${evidenceRoots.join(", ")}`));
   } else {
-    // Where the work landed, not just how much: an aggregate alone hides a single-repo spike.
     const byRepo = [...perRepo.entries()]
       .filter(([, days]) => (days?.length ?? 0) > 0)
       .map(([dir, days]) => `${basename(dir)}=${days!.length}`);
@@ -579,8 +580,7 @@ export function gatherMoney(now: Date = new Date()): DomainEvidence {
     sources.push(unavailable("stripe_mrr", "stripe-mrr.json missing — run LIFEOS/TOOLS/StripeMrrSnapshot.ts"));
   }
 
-  // Books (QBO retired 2026-08-15): a private statement parser (USER/FINANCES/Tools) parses
-  // the statement PDFs/exports the principal already downloads into cashflow.json.
+  // Read cashflow.json, a statement summary supplied by the install's books integration.
   // Statements arrive monthly, so liveness tolerates 45 days.
   interface Cashflow { updated?: string; latest?: { month: string; ending_balance: number } | null; bank_months?: unknown[] }
   const cf = readJson<Cashflow>(CASHFLOW);

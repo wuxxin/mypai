@@ -298,7 +298,12 @@ with open({str(capture_file)!r}, "w", encoding="utf-8") as out:
     for d in (lifeos_dir, lifeos_cwd, caller_cwd, explicit_cwd):
         d.mkdir()
     (lifeos_cwd / ".mounted").write_text("ok", encoding="utf-8")
-    (lifeos_dir / "LIFEOS_SYSTEM_PROMPT.md").write_text("BASE_PROMPT", encoding="utf-8")
+    (lifeos_dir / "CONSTITUTION.md").write_text(
+        "---\nversion: 10\n---\nBASE_PROMPT", encoding="utf-8"
+    )
+    prefs_path = lifeos_dir / "USER" / "CONFIG" / "PREFERENCES.md"
+    prefs_path.parent.mkdir(parents=True, exist_ok=True)
+    prefs_path.write_text("PREFS_PROMPT", encoding="utf-8")
     omp_append = tmp_path / "LIFEOS_OMP_APPEND_SYSTEM.md"
     omp_append.write_text("OMP_APPEND", encoding="utf-8")
     lifeos_cfg = tmp_path / "lifeos-config.yml"
@@ -307,6 +312,7 @@ with open({str(capture_file)!r}, "w", encoding="utf-8") as out:
     env = dict(os.environ)
     env["SANDBOX"] = "mypai"
     env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+    env["PYTHONPATH"] = str(REPO_ROOT / "src")
     env["LIFEOS_DIR"] = str(lifeos_dir)
     env["LIFEOS_CWD"] = str(lifeos_cwd)
     env["LIFEOS_CONFIG_DIR"] = str(lifeos_cwd)
@@ -347,7 +353,10 @@ with open({str(capture_file)!r}, "w", encoding="utf-8") as out:
     assert "--no-title" in cap["args"]
     assert cap["OMP_VOICE"] == "0"
     assert cap["PEERS_ROLE"] == "coordinator"
+    assert "<!-- LIFEOS/CONSTITUTION.md -->" in cap["prompt"]
     assert "BASE_PROMPT" in cap["prompt"]
+    assert "version: 10" not in cap["prompt"]
+    assert "PREFS_PROMPT" in cap["prompt"]
     assert "OMP_APPEND" in cap["prompt"]
     assert "SIGNAL_PREAMBLE" in cap["prompt"]
 

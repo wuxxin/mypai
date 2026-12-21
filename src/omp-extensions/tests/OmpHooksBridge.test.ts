@@ -373,6 +373,31 @@ describe("context injection and failure synthesis", () => {
     await fire(pi, "session_stop", { messages: [], stop_hook_active: true }, {});
     expect(s.events()[1]!.stop_hook_active).toBe(true);
   });
+
+  test("v10 Stop payload forwards last_assistant_message and honors OMP_VOICE=0 for bun-prefixed VoiceCompletion", async () => {
+    const s = fixture((ev) => ({
+      Stop: [
+        { matcher: "", hooks: [{ type: "command", command: `${ev} # bun /hooks/PlainLead.hook.ts` }] },
+        { matcher: "", hooks: [{ type: "command", command: `${ev} # bun /hooks/VoiceCompletion.hook.ts` }] },
+      ],
+    }));
+    const pi = await bootAndLoad(s);
+    await fire(
+      pi,
+      "session_stop",
+      {
+        messages: [
+          { role: "user", content: "status?" },
+          { role: "assistant", content: [{ type: "text", text: "All checks passed.\n🗣️ Done." }] },
+        ],
+        stop_hook_active: false,
+      },
+      {},
+    );
+    const evs = s.events();
+    expect(evs.length).toBe(1);
+    expect(evs[0]!.last_assistant_message).toBe("All checks passed.\n🗣️ Done.");
+  });
 });
 
 describe("session stats rows (pi.sendMessage + excludeFromContext)", () => {

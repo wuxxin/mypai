@@ -32,6 +32,11 @@
  *                                              agent/src/extensibility/extensions/types.ts has no
  *                                              settings-change event; `mode_changed` is a harness
  *                                              mode switch, not a config edit. Left unmapped.)
+ *   —                      ✗ SubagentStart     (v10 `SubagentRules.hook.ts`: omp has no subagent_start
+ *                                              extension event; subagent constraints ride omp agent
+ *                                              definitions + LIFEOS_OMP_APPEND_SYSTEM.md. Accepted gap.)
+ *   PreToolUse updatedInput (v10 `BashRewrite.hook.ts`: `permissionDecision: "deny"` is enforced;
+ *                           `updatedInput` command rewriting is not supported by omp `tool_call`.)
  *
  * Hook output contract:
  *   { "hookSpecificOutput": { "permissionDecision": "allow|deny|ask",
@@ -823,6 +828,34 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
   // continuation contract ({ decision: "block", reason } / { continue: true, additionalContext })
   // plus real stop_hook_active propagation. Replaces the earlier agent_end mapping which could
   // not block turns and hardcoded stop_hook_active: true.
+  const lastAssistantMessage = (event: Record<string, unknown> | undefined, ctx?: unknown): string | undefined => {
+    const msgs = Array.isArray(event?.messages) ? event.messages : null;
+    if (msgs) {
+      for (let i = msgs.length - 1; i >= 0; i--) {
+        const m = msgs[i] as Record<string, unknown> | undefined;
+        if (m && m.role === "assistant") {
+          const text = messageText(m).trim();
+          if (text) return text;
+        }
+      }
+    }
+    const sm = ((ctx ?? lastCtx) as { sessionManager?: BridgeSessionManager } | null | undefined)?.sessionManager;
+    const branch = typeof sm?.getBranch === "function" ? sm.getBranch() : null;
+    if (Array.isArray(branch)) {
+      for (let i = branch.length - 1; i >= 0; i--) {
+        const raw = branch[i] as Record<string, unknown> | undefined;
+        const m = raw?.type === "message" && raw.message && typeof raw.message === "object"
+          ? (raw.message as Record<string, unknown>)
+          : null;
+        if (m && m.role === "assistant") {
+          const text = messageText(m).trim();
+          if (text) return text;
+        }
+      }
+    }
+    return undefined;
+  };
+
   pi.on("session_stop", async (event: unknown, ctx: unknown) => {
     captureCtx(ctx);
     const e = event as Record<string, unknown> | undefined;
@@ -830,6 +863,7 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
     log({ event: "session_stop", stop_hook_active: stopHookActive });
     const sid = resolveSessionId(ctx);
     const mirror = transcriptPathFor(ctx);
+    const lastAssistant = lastAssistantMessage(e, ctx);
     // Voice is owned by the stock chain: this Stop dispatch hands the session's transcript mirror
     // to VoiceCompletion.hook.ts, which speaks the closer. OMP_VOICE=0 keeps its per-launch
     // opt-out, and OMP_EPHEMERAL=1 automatically silences unattended ephemeral/Dagu/Pulse runs.
@@ -838,6 +872,7 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
     const results = await dispatch("Stop", stopRegs, {
       stop_hook_active: stopHookActive,
       transcript_path: mirror,
+      ...(lastAssistant ? { last_assistant_message: lastAssistant } : {}),
       cwd: process.cwd(),
       hook_event_name: "Stop",
       session_id: sid,

@@ -1,12 +1,11 @@
 #!/usr/bin/env bun
 
 /**
- * @version 1.5.0-overlay
+ * @version 1.0.4.7
  * ExtractTranscript.ts
  *
- * CLI tool for extracting transcripts from audio/video files using an
- * OpenAI-compatible Whisper API (defaults to local router http://localhost:21080/v1).
- * Part of LifeOS's extracttranscript skill.
+ * CLI tool for extracting transcripts from audio/video files using OpenAI Whisper API
+ * Part of LifeOS's extracttranscript skill
  *
  * Usage:
  *   bun ExtractTranscript.ts <file-or-folder> [options]
@@ -17,13 +16,17 @@
  *   bun ExtractTranscript.ts ~/Podcasts/ --batch
  */
 
-import { existsSync, statSync, readdirSync, mkdirSync, readFileSync } from "fs";
+import { existsSync, statSync, readdirSync, mkdirSync } from "fs";
 import { join, basename, extname, dirname } from "path";
 import { writeFile } from "fs/promises";
-import { CROSS_VENDOR } from "./models";
+import { transcriptionRequest } from "./SplitAndTranscribe";
+import {
+  resolveTranscribeConfig,
+  transcribeAudioHttp,
+  type TranscribeEndpointConfig,
+} from "./lib/LocalTranscribe";
 
-const DEFAULT_LOCAL_BASE_URL = "http://localhost:21080/v1";
-const DEFAULT_LOCAL_STT_MODEL = "whisper-1";
+export { resolveTranscribeConfig, transcribeAudioHttp, type TranscribeEndpointConfig };
 
 // Supported audio/video formats
 const SUPPORTED_FORMATS = [
@@ -41,89 +44,11 @@ const SUPPORTED_FORMATS = [
 // Output formats
 const OUTPUT_FORMATS = ["txt", "json", "srt", "vtt"];
 
-export interface Options {
+interface Options {
   format: string;
   batch: boolean;
   outputDir?: string;
   language?: string;
-  model?: string;
-  baseUrl?: string;
-}
-
-export interface TranscribeEndpointConfig {
-  baseUrl: string;
-  model: string;
-  apiKey?: string;
-  isLocal: boolean;
-}
-
-export function resolveTranscribeConfig(
-  env: Record<string, string | undefined> = process.env,
-  overrides: { baseUrl?: string; model?: string } = {},
-): TranscribeEndpointConfig {
-  const rawBase = (
-    overrides.baseUrl ||
-    env.LIFEOS_TRANSCRIBE_BASE_URL ||
-    env.LOCAL_ROUTER_BASE_URL ||
-    env.OPENAI_BASE_URL ||
-    DEFAULT_LOCAL_BASE_URL
-  ).replace(/\/+$/, "");
-  const isLocal = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(\/|$)/i.test(rawBase);
-  const model =
-    overrides.model ||
-    env.LIFEOS_TRANSCRIBE_MODEL ||
-    (isLocal ? DEFAULT_LOCAL_STT_MODEL : CROSS_VENDOR.openaiTranscribe);
-  const apiKey = env.OPENAI_API_KEY || undefined;
-  return { baseUrl: rawBase, model, apiKey, isLocal };
-}
-
-/**
- * Transcribe a single audio file against an OpenAI-compatible /audio/transcriptions endpoint
- * using Bun's native fetch + FormData (no external `openai` npm package required).
- */
-export async function transcribeAudioHttp(
-  filePath: string,
-  format: string,
-  config: TranscribeEndpointConfig,
-  opts: { language?: string; fetchImpl?: typeof fetch } = {},
-): Promise<string> {
-  const fetchFn = opts.fetchImpl ?? fetch;
-  const responseFormat = format === "txt" ? "text" : format;
-  const fileBuf = readFileSync(filePath);
-  const form = new FormData();
-  form.append("file", new File([fileBuf], basename(filePath)));
-  form.append("model", config.model);
-  form.append("response_format", responseFormat);
-  if (opts.language) {
-    form.append("language", opts.language);
-  }
-
-  const headers: Record<string, string> = {};
-  if (config.apiKey) {
-    headers.Authorization = `Bearer ${config.apiKey}`;
-  }
-
-  const url = `${config.baseUrl}/audio/transcriptions`;
-  const resp = await fetchFn(url, {
-    method: "POST",
-    headers,
-    body: form,
-  });
-
-  if (!resp.ok) {
-    const body = await resp.text().catch(() => "");
-    throw new Error(`HTTP ${resp.status} from ${url}: ${body || resp.statusText}`);
-  }
-
-  const contentType = resp.headers.get("content-type") ?? "";
-  if (contentType.includes("application/json")) {
-    const data = (await resp.json()) as Record<string, unknown>;
-    if (format === "txt" && typeof data.text === "string") {
-      return data.text;
-    }
-    return JSON.stringify(data, null, 2);
-  }
-  return await resp.text();
 }
 
 /**
@@ -134,17 +59,26 @@ function parseArgs(): { path: string; options: Options } {
 
   if (args.length === 0) {
     console.error("Error: No file or folder path provided");
-    console.log("\nUsage: bun ExtractTranscript.ts <file-or-folder> [options]");
+    console.log(
+      "\nUsage: bun ExtractTranscript.ts <file-or-folder> [options]"
+    );
     console.log("\nOptions:");
-    console.log("  --format <format>    Output format (txt, json, srt, vtt) [default: txt]");
-    console.log("  --language <lang>    Optional ISO-639-1 language hint (default: auto)");
-    console.log("  --model <model>      STT model id [default: whisper-1 on local router]");
-    console.log("  --base-url <url>     Override STT API base URL");
+    console.log(
+      "  --format <format>    Output format (txt, json, srt, vtt) [default: txt]"
+    );
     console.log("  --batch              Process all files in folder");
-    console.log("  --output <dir>       Output directory [default: same as input]");
+    console.log(
+      "  --language <code>    Language of the audio, ISO-639-1 (es, ru) [default: detected]"
+    );
+    console.log(
+      "  --output <dir>       Output directory [default: same as input]"
+    );
+    console.log("\nExamples:");
+    console.log("  bun ExtractTranscript.ts audio.m4a");
+    console.log("  bun ExtractTranscript.ts video.mp4 --format srt");
+    console.log("  bun ExtractTranscript.ts ~/Podcasts/ --batch");
     console.log("\nEnvironment:");
-    console.log("  LIFEOS_TRANSCRIBE_BASE_URL / OPENAI_BASE_URL  Base URL [default: http://localhost:21080/v1]");
-    console.log("  OPENAI_API_KEY                                Required only for remote OpenAI endpoints");
+    console.log("  OPENAI_API_KEY       Required - your OpenAI API key");
     process.exit(1);
   }
 
@@ -161,7 +95,7 @@ function parseArgs(): { path: string; options: Options } {
       const format = args[i + 1];
       if (!OUTPUT_FORMATS.includes(format)) {
         console.error(
-          `Error: Invalid format "${format}". Must be one of: ${OUTPUT_FORMATS.join(", ")}`,
+          `Error: Invalid format "${format}". Must be one of: ${OUTPUT_FORMATS.join(", ")}`
         );
         process.exit(1);
       }
@@ -169,17 +103,17 @@ function parseArgs(): { path: string; options: Options } {
       i++;
     } else if (arg === "--batch") {
       options.batch = true;
-    } else if (arg === "--output" && i + 1 < args.length) {
-      options.outputDir = args[i + 1];
-      i++;
     } else if (arg === "--language" && i + 1 < args.length) {
       options.language = args[i + 1];
+      try {
+        transcriptionRequest(null, options.format, options.language);
+      } catch (error: any) {
+        console.error(`Error: ${error.message}`);
+        process.exit(1);
+      }
       i++;
-    } else if (arg === "--model" && i + 1 < args.length) {
-      options.model = args[i + 1];
-      i++;
-    } else if (arg === "--base-url" && i + 1 < args.length) {
-      options.baseUrl = args[i + 1];
+    } else if (arg === "--output" && i + 1 < args.length) {
+      options.outputDir = args[i + 1];
       i++;
     }
   }
@@ -187,11 +121,17 @@ function parseArgs(): { path: string; options: Options } {
   return { path, options };
 }
 
+/**
+ * Check if path is a supported audio/video file
+ */
 function isSupportedFile(filePath: string): boolean {
   const ext = extname(filePath).toLowerCase();
   return SUPPORTED_FORMATS.includes(ext);
 }
 
+/**
+ * Get all supported files from a directory
+ */
 function getFilesFromDirectory(dirPath: string): string[] {
   const files: string[] = [];
 
@@ -214,87 +154,114 @@ function getFilesFromDirectory(dirPath: string): string[] {
   return files;
 }
 
+/**
+ * Get file size in MB
+ */
 function getFileSizeMB(filePath: string): number {
   const stats = statSync(filePath);
   return stats.size / (1024 * 1024);
 }
 
+/**
+ * Transcribe audio file using OpenAI Whisper API
+ * Automatically splits large files if needed
+ */
 async function transcribeFile(
   filePath: string,
   options: Options,
-  config: TranscribeEndpointConfig,
+  config: TranscribeEndpointConfig
 ): Promise<string> {
   console.log(`\nTranscribing: ${basename(filePath)}`);
 
   const fileSizeMB = getFileSizeMB(filePath);
   console.log(`File size: ${fileSizeMB.toFixed(2)} MB`);
 
+  // OpenAI has 25MB file size limit - use local split helper for large files
   if (fileSizeMB > 25) {
     throw new Error(
-      `File size (${fileSizeMB.toFixed(2)} MB) exceeds 25MB single-request limit. Run \`bun SplitAndTranscribe.ts "${filePath}" ${options.format}\`, which chunks the file and transcribes each part.`,
+      `File size (${fileSizeMB.toFixed(2)} MB) exceeds OpenAI's 25MB limit. Run \`bun SplitAndTranscribe.ts "${filePath}" ${options.format}${options.language ? ` --language ${options.language}` : ""}\`, which chunks the file and transcribes each part.`
     );
   }
 
   console.log(`Format: ${options.format}`);
-  console.log(`Endpoint: ${config.baseUrl} (model=${config.model})`);
+  console.log(`Uploading to ${config.baseUrl} (${config.model})...`);
 
   try {
-    const transcript = await transcribeAudioHttp(filePath, options.format, config, {
+    const transcription = await transcribeAudioHttp(filePath, options.format, config, {
       language: options.language,
     });
-    console.log("✓ Transcription complete");
-    return transcript;
-  } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : String(error);
-    throw new Error(`Transcription failed: ${message}`);
+
+    console.log(`✓ Transcription complete`);
+
+    return transcription;
+  } catch (error: any) {
+    throw new Error(`Transcription failed: ${error.message || error}`);
   }
 }
 
+/**
+ * Save transcript to file
+ */
 async function saveTranscript(
   filePath: string,
   transcript: string,
-  options: Options,
+  options: Options
 ): Promise<string> {
+  // Determine output directory
   const outputDir = options.outputDir || dirname(filePath);
+
+  // Create output directory if it doesn't exist
   if (!existsSync(outputDir)) {
     mkdirSync(outputDir, { recursive: true });
   }
+
+  // Generate output filename
   const baseName = basename(filePath, extname(filePath));
   const outputPath = join(outputDir, `${baseName}.${options.format}`);
+
+  // Save to file
   await writeFile(outputPath, transcript, "utf-8");
+
   return outputPath;
 }
 
-function calculateCost(fileSizeMB: number, isLocal: boolean): string {
-  if (isLocal) return "$0.000 (local)";
-  const estimatedCost = fileSizeMB * 0.006;
+/**
+ * Calculate estimated cost
+ */
+function calculateCost(fileSizeMB: number): string {
+  // Rough estimate: 1MB ≈ 1 minute of audio
+  // OpenAI charges $0.006 per minute
+  const estimatedMinutes = fileSizeMB;
+  const estimatedCost = estimatedMinutes * 0.006;
   return `$${estimatedCost.toFixed(3)}`;
 }
 
+/**
+ * Main execution
+ */
 async function main() {
   const { path, options } = parseArgs();
-  const config = resolveTranscribeConfig(process.env, {
-    baseUrl: options.baseUrl,
-    model: options.model,
-  });
+  const config = resolveTranscribeConfig();
 
   if (!config.isLocal && !config.apiKey) {
-    console.error(`Error: OPENAI_API_KEY is required for non-local endpoint ${config.baseUrl}`);
+    console.error("Error: OPENAI_API_KEY environment variable not set for remote endpoint");
     process.exit(1);
   }
 
+  // Check if path exists
   if (!existsSync(path)) {
     console.error(`Error: Path does not exist: ${path}`);
     process.exit(1);
   }
 
+  // Check if it's a file or directory
   const stat = statSync(path);
   let files: string[];
 
   if (stat.isDirectory()) {
     if (!options.batch) {
       console.error(
-        "Error: Path is a directory. Use --batch flag to process all files in folder.",
+        "Error: Path is a directory. Use --batch flag to process all files in folder."
       );
       process.exit(1);
     }
@@ -303,7 +270,7 @@ async function main() {
     files = getFilesFromDirectory(path);
 
     if (files.length === 0) {
-      console.error("Error: No supported audio/video files found in directory");
+      console.error(`Error: No supported audio/video files found in directory`);
       console.log(`Supported formats: ${SUPPORTED_FORMATS.join(", ")}`);
       process.exit(1);
     }
@@ -321,12 +288,15 @@ async function main() {
     process.exit(1);
   }
 
+  // Calculate total cost estimate
   const totalSizeMB = files.reduce((sum, file) => sum + getFileSizeMB(file), 0);
-  const estimatedCost = calculateCost(totalSizeMB, config.isLocal);
+  const estimatedCost = calculateCost(totalSizeMB);
 
   console.log(`\nTotal size: ${totalSizeMB.toFixed(2)} MB`);
-  console.log(`Estimated cost: ${estimatedCost}\n`);
+  console.log(`Estimated cost: ${estimatedCost}`);
+  console.log("");
 
+  // Process each file
   const results: Array<{ file: string; output: string }> = [];
   const errors: Array<{ file: string; error: string }> = [];
 
@@ -343,9 +313,12 @@ async function main() {
     }
   }
 
+  // Summary
   console.log(`\n${"=".repeat(60)}`);
-  console.log("Transcription complete!");
-  console.log(`Successfully processed: ${results.length}/${files.length} files`);
+  console.log(`Transcription complete!`);
+  console.log(
+    `Successfully processed: ${results.length}/${files.length} files`
+  );
   if (errors.length > 0) {
     console.log(`Failed: ${errors.length} files`);
   }
@@ -358,11 +331,13 @@ async function main() {
 
   if (errors.length > 0) {
     console.log("\nErrors:");
-    errors.forEach(({ file, error }) => console.log(`  - ${file}: ${error}`));
-    process.exit(1);
+    errors.forEach(({ file, error }) =>
+      console.log(`  - ${file}: ${error}`)
+    );
   }
 }
 
+// Run main function only when invoked directly (keeps helpers importable in tests).
 if (import.meta.main) {
   main().catch((error) => {
     console.error(`Fatal error: ${error}`);

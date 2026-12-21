@@ -1,58 +1,47 @@
 #!/usr/bin/env bun
 /**
- * @version 1.2.0
+ * @version 1.2.1-overlay
  * State.ts — short-form current-state journal (M+2 / MT-1 style entries).
  *
- * The grammar: <Letter(s)><Value> with an optional free-text note.
- * ONE rating scale, one direction: higher is better on every dimension.
+ * ONE rating scale, one direction: higher is better on every rated dimension.
  *   signed: -3 -2 -1 +1 +2 +3, zero excluded to force a directed choice — it is a refused value,
- *     never a midpoint (protocol: USER/KNOWLEDGE/mood_tracking.md, kept 2026-12-02). The scale
- *     replaced the classic 1-5 journal on 2026-12-02; legacy entries carry `scale:"signed"` once
- *     converted (see migrateScale) — a bare number in an unmarked entry predates that change.
- *   Rated roster: E energy · MT motivation · UR inner calm · TP temperament · AN fearlessness ·
- *     FK focus · M gluecklichkeit · AU outlook · SE self-worth · ST stability · SZ social drive ·
- *     PR productivity (the 12 mood-tracking questions), plus H overall · S sleep ·
- *     R relationships · F financial · C creativity · CF creative freedom.
- *   W workout · K walk  (W/K are freshness counters — a bare `W` resets them)
+ *   never a midpoint (MoodProtocol). Includes the 13 mood-tracking protocol dimensions (E..PR + SC)
+ *   plus core H/S/R/F/C/CF, and freshness counters W/K/A. Supports `--review evening|morning`,
+ *   `mood-md`, and idempotent `migrate-scale` alongside v10 custom roster & affirmation streak sync.
  * Freshness is per-dimension, three tiers (fresh/aging/stale) from windows
  * declared in DIMENSIONS; current.json mirrors the windows for jq consumers.
  *
  * Data lives in LIFEOS/USER/STATE/ (principal data, release-excluded):
  *   log.jsonl     — append-only journal, one entry per line
- *   current.json  — derived snapshot (latest value + ts per dimension; windows, labels and scales mirrored)
+ *   current.json  — derived snapshot (latest value + ts per dimension)
  *
  * Consumers: LIFEOS_StatusLine.sh (jq read of current.json — never spawns bun),
- * the state-logging skill, the Interview skill, Hermes.
+ * the state-logging skill, the Interview skill.
  *
  * Usage:
- *   bun State.ts log "M+2"                  # rate gluecklichkeit +2 (signed scale)
- *   bun State.ts log "MT-2 low drive"       # signed rating + note
- *   bun State.ts log "H-1 slept badly"      # same scale on the core dimensions
- *   bun State.ts log "W"                    # reset workout freshness
- *   bun State.ts log "H+1" --source interview
- *   bun State.ts log "E+1 M+2" --review evening   # journal attribution: an evening review run after
- *                                       # 00:00 lands on the PREVIOUS day (the evening it reviews);
- *                                       # --review morning is today. ts stays true — only mood-md uses `day`.
- *   bun State.ts migrate-scale              # one-time 1-5 → signed conversion of stored data
- *   bun State.ts reset W|K                  # same as bare-letter log
- *   bun State.ts current [--json]           # snapshot, human or JSON
- *   bun State.ts statusline                 # compact plain-text segment
+ *   bun State.ts log "M2"                  # rate mood 2
+ *   bun State.ts log "M1 slept badly"      # rating + note
+ *   bun State.ts log "W"                   # reset workout freshness
+ *   bun State.ts log "H3" --source interview
+ *   bun State.ts reset W                   # same as bare-letter log (any freshness letter)
+ *   bun State.ts current [--json]          # snapshot, human or JSON
+ *   bun State.ts statusline                # compact plain-text segment
  */
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
-import { dirname, join } from "path";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "fs";
+import { dirname, join, relative, resolve, isAbsolute } from "path";
 import { fileURLToPath } from "url";
-import { invariant } from "./Invariant";
+import { invariant, InvariantViolation } from "./Invariant";
+import { loadLifeosConfig } from "./LifeosConfig";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 // Resolved per call, never at import: bun test shares one process across files, so an import-time constant
-// would pin whichever LIFEOS_STATE_DIR the first importer saw (2026-09-05, found by bisecting a polluted run).
+// would pin whichever LIFEOS_STATE_DIR the first importer saw.
 const stateDir = (): string => process.env.LIFEOS_STATE_DIR || join(SCRIPT_DIR, "..", "USER", "STATE");
 const logPath = (): string => join(stateDir(), "log.jsonl");
 const currentPath = (): string => join(stateDir(), "current.json");
 
-// Every dimension reads the same direction: higher is better, on the one signed scale (−3…+3, zero
-// refused). Nothing on
+// Every dimension reads the same direction: higher is better, 1-5. Nothing on
 // the roster is inverted, so the statusline ramp never flips. Any dimension that
 // would rate a pressure's INTENSITY is expressed through CF instead, which reads
 // the same axis from the good end. Roster and its history:
@@ -68,7 +57,7 @@ const currentPath = (): string => join(stateDir(), "current.json");
 // Parser note: the shorthand regex takes letters greedily ({1,2}), so single-letter
 // C never shadows CF — "CF2" still parses as CF.
 //
-// Freshness model (v2, 2026-08-17): each dimension decays at its own rate, so
+// Each dimension decays at its own rate, so
 // staleness is per-dim, never a global constant. Rating dims carry freshH/staleH
 // (hours): age ≤ freshH → fresh · ≤ staleH → aging · beyond → stale. Freshness
 // dims carry targetDays (the cadence the counter exists to protect): days ≤
@@ -78,20 +67,33 @@ const currentPath = (): string => join(stateDir(), "current.json");
 // `label` is the DISPLAY name (statusline and any dashboard) — the input
 // grammar stays the single letters, but rendered output always uses words:
 // bare letters are not readable at a glance.
-export const DIMENSIONS: Record<
-  string,
-  {
-    name: string;
-    label: string;
-    kind: "rating" | "freshness";
-    scale?: "signed"; // -3..-1 +1..+3, zero excluded; the only rating scale since 2026-12-02
-    freshH?: number;
-    staleH?: number;
-    targetDays?: number;
+function habitTargets(): Record<string, number> {
+  try {
+    const { integrations } = loadLifeosConfig();
+    const targets = (integrations.state_log as { freshness_days?: unknown } | undefined)?.freshness_days;
+    if (!targets || typeof targets !== "object") return {};
+    return Object.fromEntries(Object.entries(targets).filter(([, days]) =>
+      typeof days === "number" && Number.isFinite(days) && days > 0
+    ));
+  } catch {
+    return {};
   }
-> = {
+}
+
+export interface DimensionSpec {
+  name: string;
+  label: string;
+  kind: "rating" | "freshness";
+  scale?: "signed";
+  freshH?: number;
+  staleH?: number;
+  targetDays?: number;
+  nudge?: boolean;
+}
+
+const builtInDimensions = (targets: Record<string, number>): Record<string, DimensionSpec> => ({
   H: { name: "overall", label: "OVR", kind: "rating", scale: "signed", freshH: 24, staleH: 72 },
-  // The signed mood-tracking roster (USER/KNOWLEDGE/mood_tracking.md), in the protocol's question order.
+  // The 13 signed mood-tracking protocol dimensions (MoodProtocol), in question order.
   E: { name: "energy", label: "ENRG", kind: "rating", scale: "signed", freshH: 12, staleH: 36 },
   MT: { name: "motivation", label: "MOTIV", kind: "rating", scale: "signed", freshH: 24, staleH: 72 },
   UR: { name: "inner calm", label: "UNRUH", kind: "rating", scale: "signed", freshH: 24, staleH: 72 },
@@ -110,10 +112,67 @@ export const DIMENSIONS: Record<
   F: { name: "financial", label: "FIN", kind: "rating", scale: "signed", freshH: 72, staleH: 168 },
   C: { name: "overall creativity", label: "CREAT", kind: "rating", scale: "signed", freshH: 24, staleH: 72 },
   CF: { name: "creative freedom", label: "FREE", kind: "rating", scale: "signed", freshH: 24, staleH: 72 },
-  W: { name: "workout", label: "WKOUT", kind: "freshness", targetDays: 2 },
-  K: { name: "walk", label: "WALK", kind: "freshness", targetDays: 1 },
-  A: { name: "affirmation", label: "AFFIRM", kind: "freshness", targetDays: 1 },
-};
+  W: { name: "workout", label: "WKOUT", kind: "freshness", targetDays: targets.W ?? 2, nudge: (targets.W ?? 2) !== undefined },
+  K: { name: "walk", label: "WALK", kind: "freshness", targetDays: targets.K ?? 1, nudge: (targets.K ?? 1) !== undefined },
+  A: { name: "affirmation", label: "AFFIRM", kind: "freshness", targetDays: targets.A ?? 1 },
+});
+
+/** Where an install keeps its own roster. LIFEOS_STATE_ROSTER points elsewhere (tests). */
+export const rosterPath = (): string =>
+  process.env.LIFEOS_STATE_ROSTER || join(SCRIPT_DIR, "..", "USER", "CONFIG", "state-dimensions.json");
+
+const positive = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v > 0;
+
+/**
+ * Parse a roster file: {"dimensions": {"<letter>": {name, label, kind, freshH, staleH} | {name, label,
+ * kind: "freshness", targetDays?, nudge?}}}, in display order. A freshness letter without targetDays takes
+ * the configured freshness_days target; nudge needs a target. Public issue #3086 (moved from #2627, @hjbrandt).
+ */
+export function parseRoster(text: string, targets: Record<string, number>): Record<string, DimensionSpec> | { error: string } {
+  let doc: unknown;
+  try { doc = JSON.parse(text); } catch (e) { return { error: `not JSON: ${(e as Error).message}` }; }
+  const dims = (doc as { dimensions?: unknown } | null)?.dimensions;
+  if (!dims || typeof dims !== "object" || Array.isArray(dims)) return { error: 'needs a "dimensions" object keyed by letter' };
+  const out: Record<string, DimensionSpec> = {};
+  for (const [letter, raw] of Object.entries(dims as Record<string, unknown>)) {
+    if (!/^[A-Z]{1,2}$/.test(letter)) return { error: `"${letter}" is not one or two capital letters` };
+    const s = raw as Partial<DimensionSpec> | null;
+    if (!s || typeof s.name !== "string" || !s.name || typeof s.label !== "string" || !s.label) return { error: `${letter} needs a name and a label` };
+    if (s.kind === "rating") {
+      if (!positive(s.freshH) || !positive(s.staleH) || s.freshH > s.staleH) return { error: `${letter} needs freshH ≤ staleH, both positive hours` };
+      out[letter] = { name: s.name, label: s.label, kind: "rating", scale: "signed", freshH: s.freshH, staleH: s.staleH };
+    } else if (s.kind === "freshness") {
+      if (s.targetDays !== undefined && !positive(s.targetDays)) return { error: `${letter} targetDays must be a positive number` };
+      if (s.nudge !== undefined && typeof s.nudge !== "boolean") return { error: `${letter} nudge must be true or false` };
+      const targetDays = s.targetDays ?? targets[letter];
+      out[letter] = { name: s.name, label: s.label, kind: "freshness", targetDays, ...(s.nudge ? { nudge: targetDays !== undefined } : {}) };
+    } else {
+      return { error: `${letter} kind must be "rating" or "freshness"` };
+    }
+  }
+  if (Object.keys(out).length === 0) return { error: "lists no dimensions" };
+  return out;
+}
+
+/** The install's roster when the file exists and parses, the built-in roster otherwise. A bad file warns and falls back. */
+export function loadRoster(path: string, targets: Record<string, number>): Record<string, DimensionSpec> {
+  if (!existsSync(path)) return builtInDimensions(targets);
+  const parsed = parseRoster(readFileSync(path, "utf8"), targets);
+  if ("error" in parsed && typeof parsed.error === "string") {
+    console.error(`State: ignoring ${path} (${parsed.error}); using the built-in dimensions`);
+    return builtInDimensions(targets);
+  }
+  return parsed as Record<string, DimensionSpec>;
+}
+
+export const DIMENSIONS: Record<string, DimensionSpec> = loadRoster(rosterPath(), habitTargets());
+
+// The statusline, Pulse and Socrates read the roster from here instead of keeping their own letter lists, so a
+// letter changed above reaches all of them. `nudge` marks a freshness habit the statusline names when due
+// when it has a configured target, which Socrates also uses. Affirmation is tracked without a nudge.
+// public issue #2627, @hjbrandt
+export const dimsOfKind = (kind: "rating" | "freshness"): string[] => Object.keys(DIMENSIONS).filter((d) => DIMENSIONS[d].kind === kind);
+export const nudgedDims = (): string[] => dimsOfKind("freshness").filter((d) => DIMENSIONS[d].nudge === true);
 
 export type FreshnessTier = "fresh" | "aging" | "stale";
 
@@ -122,7 +181,7 @@ export interface StateEntry {
   dim: string; // roster letter
   value: number | null; // signed ±3 (zero refused); null = freshness reset with no rating
   raw?: number; // pre-clamp value when it differed
-  scale?: "signed"; // present once migrateScale converted this entry from the retired 1-5 journal
+  scale?: "signed"; // present on signed entries and migrated legacy entries
   note?: string;
   day?: string; // journal date (YYYY-MM-DD) for an evening review run past midnight; ts stays true
   source: string; // manual | interview | signal | import
@@ -135,8 +194,7 @@ export interface ParsedEntry {
   note?: string;
 }
 
-/** Parse one shorthand entry: "M+2", "m-1 slept badly", "MT+3", bare "W". A bare positive reads as
- *  positive; a magnitude beyond ±3 clamps with `raw` kept (the retired scale's 4/5 land on +2/+3). */
+/** Parse one shorthand entry: "M+2", "m-1 slept badly", "MT+3", bare "W". */
 export function parseEntry(input: string): ParsedEntry | { error: string } {
   const trimmed = input.trim();
   const m = trimmed.match(/^([A-Za-z]{1,2})\s*([+-]?\d{1,2})?\s*(.*)$/s);
@@ -153,7 +211,7 @@ export function parseEntry(input: string): ParsedEntry | { error: string } {
     return { error: `${dim} (${spec.name}) needs a value -3..-1 or +1..+3, e.g. ${dim}-2` };
   }
   const raw = parseInt(m[2], 10);
-  // Zero is refused by the protocol — a directed choice, never a midpoint (mood_tracking.md).
+  // Zero is refused by the protocol — a directed choice, never a midpoint.
   if (raw === 0) return { error: `${dim} (${spec.name}): 0 ist ausgeschlossen — waehle -3..-1 oder +1..+3` };
   const value = Math.min(3, Math.max(-3, raw));
   return { dim, value, ...(value !== raw ? { raw } : {}), note };
@@ -161,10 +219,6 @@ export function parseEntry(input: string): ParsedEntry | { error: string } {
 
 /**
  * Parse a whole message, which may carry several entries: "m-2 e-1 sick", "e2 cf1", "W K".
- * A message made only of shorthand tokens is one entry per token. Otherwise the leading run
- * of letter+digit tokens are the entries and the rest is a note shared by all of them; a bare
- * freshness letter mid-message stays note text ("M2 a rough day" is never an affirmation).
- * Anything else falls through to parseEntry unchanged. Any bad entry fails the whole message.
  */
 export function parseEntries(input: string): ParsedEntry[] | { error: string } {
   const tokens = input.trim().split(/\s+/).filter(Boolean);
@@ -219,9 +273,7 @@ export interface CurrentState {
   windows?: Record<string, { fresh?: number; stale?: number; target?: number }>;
   /** Display labels mirrored from DIMENSIONS so render paths never show bare letters. */
   labels?: Record<string, string>;
-  /** Roster mirror for external renderers: rated dims report "signed", counters "classic". In-tree
-   *  consumers read the roster in this file, not this field — since the 2026-12-02 unification it
-   *  carries no information the roster doesn't. */
+  /** Per-dim rating scales mirrored from DIMENSIONS for external renderers. */
   scales?: Record<string, "signed" | "classic">;
 }
 
@@ -267,11 +319,87 @@ export function freshnessTier(dim: string, ts: string, now: Date = new Date()): 
   invariant(spec, `dim ${dim} not in roster`);
   if (spec.kind === "freshness") {
     const days = daysSince(ts, now);
-    const target = spec.targetDays ?? 2;
+    const target = spec.targetDays;
+    if (target === undefined) return "fresh";
     return days <= target ? "fresh" : days <= 2 * target ? "aging" : "stale";
   }
   const age = hoursSince(ts, now);
   return age <= (spec.freshH ?? 24) ? "fresh" : age <= (spec.staleH ?? 72) ? "aging" : "stale";
+}
+
+// ── Affirmation streak (public issue #2548, @hjbrandt) ───────────────────────
+// The streak line in the practice file is a view of the log: consecutive local calendar days with an A entry,
+// ending at the latest one. State.ts keeps it, so the Pulse check-in path (which never reads SKILL.md) bumps it too.
+
+const localDay = (d: Date): string => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+
+/** Consecutive local days with an A entry ending at the latest one; 0 when the latest is older than yesterday (the run is broken). */
+export function affirmationStreak(entries: StateEntry[], now: Date = new Date()): number {
+  const days = new Set<string>();
+  let latest: Date | null = null;
+  for (const e of entries) {
+    if (e.dim !== "A") continue;
+    const t = new Date(e.ts);
+    if (Number.isNaN(t.getTime())) continue;
+    days.add(localDay(t));
+    if (!latest || t > latest) latest = t;
+  }
+  if (!latest) return 0;
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  if (localDay(latest) < localDay(yesterday)) return 0;
+  let n = 0;
+  const cursor = new Date(latest.getFullYear(), latest.getMonth(), latest.getDate());
+  while (days.has(localDay(cursor))) {
+    n++;
+    cursor.setDate(cursor.getDate() - 1);
+  }
+  return n;
+}
+
+/** The practice file Config.md names, as an absolute path inside the install root, or null (not configured, not a .md, or escapes the root). */
+export function practiceFileFromConfig(configText: string, root: string): string | null {
+  const m = configText.match(/\*\*Affirmation practice file:\*\*\s*`?([^\s`]+?\.md)/);
+  if (!m) return null;
+  const abs = resolve(root, m[1]);
+  const rel = relative(resolve(root), abs);
+  if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) return null;
+  return abs;
+}
+
+/** Rewrite the first `Streak: N days` line (a list marker before it is kept). Returns the new text, or null when nothing changes. */
+export function withStreakLine(text: string, streak: number): string | null {
+  const re = /^(\s*(?:[-*]\s+)?)Streak: .*$/m;
+  if (!re.test(text)) return null;
+  const next = text.replace(re, `$1Streak: ${streak} ${streak === 1 ? "day" : "days"}`);
+  return next === text ? null : next;
+}
+
+/**
+ * Sync the practice file's streak line from the log. Never throws: the practice file can't break a log write.
+ * Skipped when LIFEOS_STATE_DIR is set, so tests never touch the real file. `opts` is the test seam.
+ */
+export function syncAffirmationStreak(
+  entries: StateEntry[],
+  opts: { configPath?: string; root?: string; now?: Date } = {},
+): boolean {
+  try {
+    if (!opts.configPath && process.env.LIFEOS_STATE_DIR) return false;
+    const root = opts.root ?? join(SCRIPT_DIR, "..", "..");
+    const configPath = opts.configPath ?? join(SCRIPT_DIR, "..", "USER", "CUSTOMIZATIONS", "SKILLS", "StateLog", "Config.md");
+    if (!existsSync(configPath)) return false;
+    const file = practiceFileFromConfig(readFileSync(configPath, "utf8"), root);
+    if (!file || !existsSync(file)) return false;
+    const target = realpathSync(file);
+    const streak = affirmationStreak(entries, opts.now);
+    invariant(Number.isInteger(streak) && streak >= 0, `streak ${streak} is not a count of days`);
+    const next = withStreakLine(readFileSync(target, "utf8"), streak);
+    if (next === null) return false;
+    writeFileSync(target, next);
+    return true;
+  } catch (e) {
+    if (e instanceof InvariantViolation) throw e; // an impossible state fails loud; only I/O trouble is swallowed
+    return false;
+  }
 }
 
 export function logEntry(parsed: ParsedEntry, source: string, day?: string): StateEntry {
@@ -289,15 +417,17 @@ export function logEntry(parsed: ParsedEntry, source: string, day?: string): Sta
     ts: new Date().toISOString(),
     dim: parsed.dim,
     value: parsed.value,
-    ...(spec.kind === "rating" ? { scale: "signed" as const } : {}), // the journal's scale, stated per entry
+    ...(spec.kind === "rating" ? { scale: "signed" as const } : {}),
     ...(parsed.raw !== undefined ? { raw: parsed.raw } : {}),
     ...(parsed.note ? { note: parsed.note } : {}),
-    ...(day ? { day } : {}), // journal date for an evening review crossing midnight; ts stays true
+    ...(day ? { day } : {}),
     source,
   };
   appendFileSync(logPath(), JSON.stringify(entry) + "\n");
-  const current = deriveCurrent(readLog());
+  const all = readLog();
+  const current = deriveCurrent(all);
   writeFileSync(currentPath(), JSON.stringify(current, null, 2) + "\n");
+  if (entry.dim === "A") syncAffirmationStreak(all);
   return entry;
 }
 
@@ -313,33 +443,6 @@ export function daysSince(iso: string, now: Date = new Date()): number {
 export function ageLabel(iso: string, now: Date = new Date()): string {
   const h = hoursSince(iso, now);
   return h < 48 ? `${Math.round(h)}h` : `${daysSince(iso, now)}d`;
-}
-
-/** The principal's mood-tracker table (USER/HEALTH/mood-tracker-log.md format), generated from the journal.
- *  The twelve protocol columns plus SC (subjective sleep quality) — core dims (H/S/R/F/C/CF) are rated on
- *  the same scale but are not part of this table. Newest day last, columns in the protocol's order; a day
- *  with no entry is absent. */
-const MOOD_COLUMNS: Record<string, string> = {
-  E: "Ene", MT: "Mot", UR: "Unr", TP: "Tem", AN: "Ang", FK: "Fok", M: "Glü", AU: "Aus", SE: "Sel", ST: "Sta", SZ: "Soz", PR: "Pro", SC: "SC",
-};
-
-export function moodTableMarkdown(entries: StateEntry[]): string {
-  const byDay = new Map<string, Record<string, number>>();
-  for (const e of entries) {
-    if (e.value === null || !(e.dim in MOOD_COLUMNS)) continue; // the twelve protocol columns only
-    const day = e.day ?? new Date(e.ts).toLocaleDateString("sv"); // explicit attribution wins (evening review past midnight)
-    const row = byDay.get(day) ?? {};
-    row[e.dim] = e.value; // chronological log — last write per day wins
-    byDay.set(day, row);
-  }
-  const cols = Object.keys(MOOD_COLUMNS).filter((d) => DIMENSIONS[d]); // keep protocol order, skip retired codes
-  const header = `| Datum | ${cols.map((d) => MOOD_COLUMNS[d]).join(" | ")} |`;
-  const rule = `| :--- |${" :-: |".repeat(cols.length)}`;
-  const fmt = (v: number | undefined) => (v === undefined ? "" : v > 0 ? `+${v}` : `${v}`);
-  const rows = [...byDay.entries()]
-    .sort((a, b) => a[0].localeCompare(b[0]))
-    .map(([day, row]) => `| ${day} | ${cols.map((d) => fmt(row[d])).join(" | ")} |`);
-  return [header, rule, ...rows].join("\n");
 }
 
 /**
@@ -399,31 +502,43 @@ function humanCurrent(current: CurrentState | null): string {
   return lines.join("\n");
 }
 
-// ── scale migration (one-time, 2026-12-02) ──────────────────────────────────
+/** The principal's mood-tracker table (12 protocol columns + SC), generated from the journal. */
+const MOOD_COLUMNS: Record<string, string> = {
+  E: "Ene", MT: "Mot", UR: "Unr", TP: "Tem", AN: "Ang", FK: "Fok", M: "Glü", AU: "Aus", SE: "Sel", ST: "Sta", SZ: "Soz", PR: "Pro", SC: "SC",
+};
 
-/** The ratified conversion table: the classic 1–5 journal became the signed scale. Monotone and
- *  zero-free — old "3 fine" lands on +1, old 5 is +3; nothing maps to the refused 0. */
+export function moodTableMarkdown(entries: StateEntry[]): string {
+  const byDay = new Map<string, Record<string, number>>();
+  for (const e of entries) {
+    if (e.value === null || !(e.dim in MOOD_COLUMNS)) continue;
+    const day = e.day ?? new Date(e.ts).toLocaleDateString("sv");
+    const row = byDay.get(day) ?? {};
+    row[e.dim] = e.value;
+    byDay.set(day, row);
+  }
+  const cols = Object.keys(MOOD_COLUMNS).filter((d) => DIMENSIONS[d]);
+  const header = `| Datum | ${cols.map((d) => MOOD_COLUMNS[d]).join(" | ")} |`;
+  const rule = `| :--- |${" :-: |".repeat(cols.length)}`;
+  const fmt = (v: number | undefined) => (v === undefined ? "" : v > 0 ? `+${v}` : `${v}`);
+  const rows = [...byDay.entries()]
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([day, row]) => `| ${day} | ${cols.map((d) => fmt(row[d])).join(" | ")} |`);
+  return [header, rule, ...rows].join("\n");
+}
+
+// ── scale migration (one-time, 1–5 → signed ±3) ──────────────────────────────
+
 export const CLASSIC_TO_SIGNED: Record<number, number> = { 1: -2, 2: -1, 3: 1, 4: 2, 5: 3 };
-
-/** The twelve mood-tracking dimensions are signed from this date on (protocol adoption); their
- *  earlier entries were recorded on 1–5 and convert too. Core dims (H/S/R/F/C/CF) stayed classic
- *  until the unification itself, so every core entry converts regardless of date. */
 const SIGNED_PROTOCOL_SINCE = "2026-11-30";
-
-/** The stable definition of "protocol dimension" is the mood-tracker column set. */
 const isProtocolDim = (dim: string) => dim in MOOD_COLUMNS;
 
 export interface ScaleMigrationReport {
   converted: number;
-  kept: number; // already signed, or outside the classic range — left byte-identical
-  counters: number; // freshness entries carry no rating
+  kept: number;
+  counters: number;
   by_dim: Record<string, number>;
 }
 
-/** Convert stored journal entries to the signed scale in place. Each converted entry is marked
- *  `scale:"signed"`, and that marker is what makes this idempotent — a converted +1 is textually an
- *  old 1, so values alone cannot tell the two apart. Untouched lines are rewritten byte-for-byte;
- *  timestamps never change. current.json is derived: run `rebuild` after migrating. */
 export function migrateScale(): ScaleMigrationReport {
   const report: ScaleMigrationReport = { converted: 0, kept: 0, counters: 0, by_dim: {} };
   if (!existsSync(logPath())) return report;
@@ -436,7 +551,7 @@ export function migrateScale(): ScaleMigrationReport {
       entry = JSON.parse(line) as StateEntry;
     } catch {
       report.kept++;
-      return line; // unparseable: not ours to rewrite
+      return line;
     }
     if (DIMENSIONS[entry.dim]?.kind !== "rating" || entry.value === null) {
       report.counters++;
@@ -474,9 +589,6 @@ if (import.meta.main) {
   const srcIdx = rest.indexOf("--source");
   const source = srcIdx >= 0 ? rest[srcIdx + 1] : "manual";
   let args = srcIdx >= 0 ? [...rest.slice(0, srcIdx), ...rest.slice(srcIdx + 2)] : rest;
-  // --review evening|morning: which calendar day the entry belongs to in mood-md. An evening review
-  // run after midnight reviews yesterday's evening, so it attributes to the previous local date
-  // (principal rule 2026-12-18); ts stays the true timestamp for freshness and statusline.
   const revIdx = args.indexOf("--review");
   let journalDay: string | undefined;
   if (revIdx >= 0) {
@@ -485,7 +597,9 @@ if (import.meta.main) {
       console.error(`--review takes evening|morning, got "${kind ?? ""}"`);
       process.exit(1);
     }
-    if (kind === "evening" && new Date().getHours() < 6) journalDay = new Date(Date.now() - 86_400_000).toLocaleDateString("sv");
+    if (kind === "evening" && new Date().getHours() < 6) {
+      journalDay = new Date(Date.now() - 86_400_000).toLocaleDateString("sv");
+    }
     args = [...args.slice(0, revIdx), ...args.slice(revIdx + 2)];
   }
 
@@ -503,7 +617,7 @@ if (import.meta.main) {
         if (spec.kind === "freshness" && entry.value === null) {
           console.log(`${entry.dim} (${spec.name}) reset`);
         } else {
-          const shown = entry.value !== null && entry.value > 0 ? `+${entry.value}` : `${entry.value}`; // signed echo: a bare number reads as the retired scale
+          const shown = entry.value !== null && entry.value > 0 ? `+${entry.value}` : `${entry.value}`;
           console.log(`${entry.dim}${shown} logged (${spec.name})`);
         }
       }
@@ -513,7 +627,7 @@ if (import.meta.main) {
       const dim = (args[0] || "").toUpperCase();
       const spec = DIMENSIONS[dim];
       if (!spec || spec.kind !== "freshness") {
-        console.error(`reset takes a freshness dimension (W or K), got "${args[0] ?? ""}"`);
+        console.error(`reset takes a freshness dimension (${dimsOfKind("freshness").join(", ")}), got "${args[0] ?? ""}"`);
         process.exit(1);
       }
       logEntry({ dim, value: null }, source === "manual" ? "signal" : source);
@@ -538,6 +652,7 @@ if (import.meta.main) {
       // Re-derive current.json from the full log — picks up window/schema changes.
       ensureDir();
       writeFileSync(currentPath(), JSON.stringify(deriveCurrent(readLog()), null, 2) + "\n");
+      syncAffirmationStreak(readLog());
       console.log(`current.json rebuilt (${Object.keys(readLog().reduce((a, e) => ({ ...a, [e.dim]: 1 }), {})).length} dims)`);
       break;
     }
@@ -549,7 +664,7 @@ if (import.meta.main) {
       break;
     }
     default:
-      console.log("usage: State.ts log <entry> [--source s] | reset W|K | current [--json] | statusline | mood-md | rebuild | migrate-scale");
+      console.log(`usage: State.ts log <entry> [--source s] [--review evening|morning] | reset ${dimsOfKind("freshness").join("|")} | current [--json] | statusline | mood-md | rebuild | migrate-scale`);
       process.exit(cmd ? 1 : 0);
   }
 }

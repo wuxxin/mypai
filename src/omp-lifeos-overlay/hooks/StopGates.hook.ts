@@ -1,93 +1,74 @@
 #!/usr/bin/env bun
 /**
- * @version 1.3.3
- * StopGates.hook.ts — the ONE Stop-event gate hook.
+ * @version 1.0.7.2-overlay
+ * StopGates.hook.ts — the ONE Stop-event gate hook: runs every per-turn gate in one process and returns one decision.
  *
- * Consolidation (2026-07-11, hooks BLE pass): merges the per-turn gate
- * spawns into one process, reading stdin ONCE. Each gate file remains the
- * owner of its logic (and stays runnable standalone via its own shim); this
- * hook imports their exported run() and evaluates in the old registration
- * order:
+ * Host overlay (Linux/omp — docs/lifeos-omp-architecture.md):
+ *   - IsaCodeSyncGate, DocSyncGate, VerificationGate, VoiceDraftGate are superseded by native omp WATCHDOG advisor.
+ *   - ISAGate is enforced pre-write by omp toolInterceptor (omp/agent/lifeos-config.yml).
+ *   - DeployRegistrationGate and IsaDeployMarkerGate are Cloudflare Workers-only.
+ *   - FormatGate (flag-only) and ISAFoldGate (advisory) remain active for turn-end telemetry.
  *
- *   0. FormatGate.run()
- *   1. ISAFoldGate.run()
+ * EVENT: Stop (a settings.json command hook; the Codex bridge re-runs it on Codex's Stop). Matching Stop hooks run
+ * in parallel, so this hook has no place in a sequence; the only fixed order is the gate order inside it.
  *
- * Retired for this host:
- *   - 2026-11-12: IsaCodeSyncGate and VerificationGate — replaced by omp's
- *     advisor subsystem (`advisor.enabled: true` + `.omp/WATCHDOG.md`/`WATCHDOG.yml`).
- *   - 2026-12-02: ISAGate — replaced with real pre-write blocking teeth by
- *     omp's hybrid `toolInterceptor` rule in `.omp/config.yml`; DeployRegistrationGate
- *     and IsaDeployMarkerGate — Cloudflare Workers-only and non-blocking on omp.
+ * Consolidation (2026-07-11, hooks BLE pass): one process reads stdin ONCE and imports each gate's exported run().
+ * Each gate file stays the owner of its logic and runnable standalone. The gates run in GATES order:
  *
- * On the omp harness OmpHooksBridge discards a Stop hook's `decision:"block"`
- * verdict, so retired gates ran every turn for latency only. Their logic files
- * stay untouched and runnable standalone. See docs/lifeos-omp-architecture.md.
+ *   1. IsaCodeSyncGate.run()         can block
+ *   2. DocSyncGate.run()             can block
+ *   3. VerificationGate.run()        can block
+ *   3b. VoiceDraftGate.run()         can block
+ *   4. FormatGate.run()              flags only; never blocks
+ *   5. ISAFoldGate.run()             advisory (ADVISORY_GATES)
+ *   6. ISAGate.run()                 advisory
+ *   7. DeployRegistrationGate.run()  advisory
+ *   8. IsaDeployMarkerGate.run()     advisory
  *
- * Decision semantics: the FIRST gate returning a `decision:"block"` wins and
- * is emitted; later gates are still evaluated for their telemetry EXCEPT after
- * a block (matching the old behavior closely enough — two simultaneous blocks
- * were never actionable, the harness takes one recovery turn anyway).
- * `{continue:true}` returns (stop_hook_active recovery) are emitted once.
+ * Decision semantics: every gate runs on every Stop; a block never skips the later gates, and each gate is passed
+ * the results so far. The blocks of the gates outside ADVISORY_GATES are combined into ONE `decision:"block"` whose
+ * reason lists each of them. A block from an ADVISORY_GATES member, any gate's systemMessage and any `deferred`
+ * result become display notes: handed to the LifeOSHooks plugin as band notices when it covers the session, else
+ * printed as one systemMessage (a Stop hook may only answer approve or block). With no block and no note it prints
+ * nothing.
  *
- * Failure mode (1.3.0, ISA 20261015-security-p1-batch1 C8): every Stop gate is an
- * ADVISE gate. Each gate, the private-gate registry load, the unreadable-input path
- * (hook-io gateInputFailureDecision) and the dispatcher itself run under
- * runGate("advise"): a failure lets the turn end, records one Vigil `hook-error`
- * event naming the gate, and prints one stderr line.
- * One gate's crash never silences the others, and the hook always exits 0. A gate
- * module that fails at static import is outside this wrapper: the process exits
- * non-zero and the harness shows that hook error itself.
+ * Failure mode (1.3.0, ISA 20261015-security-p1-batch1 C8): each gate, the unreadable-input path
+ * (hook-io gateInputFailureDecision) and the dispatcher itself run under runGate("advise"): a crash lets the turn
+ * end, records one Vigil `hook-error` event naming the gate, and prints one stderr line. One gate's crash never
+ * silences the others, and the hook always exits 0. A gate module that fails at static import is outside this
+ * wrapper: the process exits non-zero and the harness shows that hook error itself.
  */
 
 import { readHookInputResult, gateInputFailureDecision, type HookInput } from "./lib/hook-io";
 import { runGate, type GateDeps } from "./lib/gate-run";
 import { run as formatGate } from "./FormatGate.hook";
 import { run as isaFoldGate } from "./ISAFoldGate.hook";
-import { existsSync } from "fs";
-import { join } from "path";
 import { recordGateRun } from "../LIFEOS/TOOLS/GateReach";
+import { hookCovers } from "./lib/function-hooks";
+import { noticesOf, writeNotices, type HookNotice } from "./lib/hook-notice";
 
 export type GateResult = { name: string; decision?: string; reason?: string; message?: string };
 export type GateFn = (input: HookInput, results: readonly GateResult[]) => Promise<object | null>;
 /** gate-run's emitter and logger, plus the gate-reach recorder; tests stub all three. */
-export type StopGateDeps = GateDeps & { record?: (gate: string, meta: { result: string }) => void };
+export type StopGateDeps = GateDeps & {
+  record?: (gate: string, meta: { result: string }) => void;
+  /** F13: whether the loaded module draws notices, and where they go; tests stub both. */
+  covers?: (sessionId: string) => boolean;
+  writeNotices?: (sessionId: string, notices: readonly HookNotice[]) => void;
+};
 
 // OutputFormatGate (mode-banner telemetry) removed 2026-07-11; FormatGate is
-// its unified-format successor WITH TEETH (2026-07-11): deterministic
-// structural checks on the one LifeOS format — 🗣️ closer last,
-// 🧠 line when a delta arrived, ≤2 prose em-dashes. Voice/vocabulary drift
-// stays DriftReminder's job; this gate is structure only. First in order so a
-// format fix is the recovery turn's single clear instruction.
-// ORDER (2026-08-17, Max second-look): VerificationGate FIRST. FormatGate now
-// blocks on drift streaks, and a format-block manufactures a recovery turn on
-// which VerificationGate self-exempts (stop_hook_active) — evidence gaps must
-// outrank cosmetics, so the evidence gate gets first claim on the block slot.
+// its unified-format successor: deterministic structural checks on the one
+// LifeOS format — 🗣️ closer last, 🧠 line when a delta arrived, ≤2 prose
+// em-dashes. Voice/vocabulary drift stays DriftReminder's job; this gate is
+// structure only. It is flag-only since 2026-09-21 (FormatGate.hook.ts returns
+// null on every path and never blocks) and runs after the gates that can block
+// (IsaCodeSyncGate, DocSyncGate, VerificationGate, VoiceDraftGate) (public issue #2725, @drpaulobernardy).
 const GATES: Array<[string, GateFn]> = [
-  // Retired for this host: IsaCodeSyncGate & VerificationGate (2026-11-12, replaced by
-  // omp WATCHDOG advisor), ISAGate (2026-12-02, replaced pre-write by omp toolInterceptor),
-  // DeployRegistrationGate & IsaDeployMarkerGate (2026-12-02, Cloudflare Workers-only).
+  // Host overlay: keep telemetry/advisory gates only; blocking obligations live in omp WATCHDOG + toolInterceptor.
   ["FormatGate", formatGate],
-  // ISAFoldGate (2026-07-29, D-50 enforcement): prod mutated this turn + active run +
-  // ISA untouched + reply silent on ISA state → telemetry/advisory.
   ["ISAFoldGate", isaFoldGate],
-  // ArtQualityGate retired 2026-10-16 by principal decision.
 ];
-
-// Optional private gate registry — present only on the principal's private
-// install, release-zoned out of the public payload (see hooks/lib/private-gates.ts).
-// The existsSync guard skips it cleanly wherever the file is absent, so the public
-// build carries no reference to the private-only gates it registers. A registry that
-// exists but fails to load is an advise failure: the Stop hook still runs the public
-// gates, and a Vigil hook-error event records that the private ones did not run.
-const PRIVATE_GATES_PATH = join(import.meta.dir, "lib", "private-gates.ts");
-if (existsSync(PRIVATE_GATES_PATH)) {
-  const loaded = await runGate("advise", "StopGates:private-gates", async () => {
-    const mod = await import(PRIVATE_GATES_PATH);
-    if (!Array.isArray(mod.PRIVATE_GATES)) throw new Error("private-gates.ts exports no PRIVATE_GATES list");
-    return mod.PRIVATE_GATES as Array<[string, GateFn]>;
-  });
-  if (loaded.status === "ok") GATES.push(...loaded.value);
-}
 
 /**
  * Gates that advise and never refuse a stop (2026-10-15 native-unblock ISC-12): ISA and deploy bookkeeping is shown
@@ -109,12 +90,13 @@ export async function runGates(input: HookInput, gates: Array<[string, GateFn]> 
   // Separate blocks, deferred statuses and notes. An advisory gate's block and any gate's systemMessage are notes.
   const blocks = results.filter((r) => r.decision === "block" && !ADVISORY_GATES.has(r.name));
   const deferred = results.filter((r) => r.decision === "deferred");
-  const notes = results.flatMap((r) => {
+  const noteOf = (r: GateResult): string | null => {
     const sm = (r as { systemMessage?: unknown }).systemMessage;
-    if (typeof sm === "string" && sm.trim()) return [sm.trim()];
-    if (r.decision === "block" && ADVISORY_GATES.has(r.name)) return [`[${r.name}, advisory] ${r.reason || r.message || "flagged"}`];
-    return [];
-  });
+    if (typeof sm === "string" && sm.trim()) return sm.trim();
+    if (r.decision === "block" && ADVISORY_GATES.has(r.name)) return `[${r.name}, advisory] ${r.reason || r.message || "flagged"}`;
+    return null;
+  };
+  const notes = results.flatMap((r) => { const n = noteOf(r); return n ? [n] : []; });
 
   // Emit combined block if any gate blocked
   if (blocks.length > 0) {
@@ -124,7 +106,22 @@ export async function runGates(input: HookInput, gates: Array<[string, GateFn]> 
         decision: "block",
         reason: `The turn tried to end, but ${gateNames} still hold obligations that were not met. Resolve each item below, then restate the outcome before stopping.\n\n${reasons}`,
       };
-  } else if (deferred.length > 0) {
+  }
+  // F13: every display-only note becomes one HookNotice the module draws in the band, when it said it can.
+  // Blocks above are the model's to act on and stay as the engine prints them.
+  const sid = typeof input.session_id === "string" ? input.session_id : "";
+  const covers = deps.covers ?? ((id: string) => hookCovers(id, "notices"));
+  if (sid && (deferred.length > 0 || notes.length > 0) && covers(sid)) {
+    const notices = [
+      ...deferred.flatMap((d) => noticesOf(d.name, "deferred", d as Record<string, unknown>, `[${d.name}, deferred] ${d.message || "retries exhausted"}`)),
+      ...results.flatMap((r) => { const n = noteOf(r); return n ? noticesOf(r.name, "advisory", r as Record<string, unknown>, n) : []; }),
+    ];
+    if (notices.length > 0) {
+      try { (deps.writeNotices ?? writeNotices)(sid, notices); return null; }
+      catch { /* the handoff failed: fall through to the printed note, never lose it */ }
+    }
+  }
+  if (deferred.length > 0) {
     // No blocks but some deferred: show the note to the principal and let the turn end. The harness accepts only
     // decision approve|block on a Stop hook; a "deferred" decision fails its schema and prints a hook error every turn
     // (2026-10-16), so the note travels as systemMessage, which displays without blocking or continuing the turn.

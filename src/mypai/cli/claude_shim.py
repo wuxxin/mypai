@@ -141,6 +141,7 @@ BOOL_FLAGS: frozenset[str] = frozenset(
         "--strict-mcp-config",
         "--safe-mode",
         "--restricted",
+        "--bare",
         "--replay-user-messages",
         "--include-partial-messages",
     }
