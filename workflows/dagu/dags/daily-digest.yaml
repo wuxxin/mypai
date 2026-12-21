@@ -26,20 +26,91 @@ handler_on:
         --body "Scheduled DAG \`${DAG_NAME:-daily-digest}\` run \`${DAG_RUN_ID:-unknown}\` failed (steps: \`${DAG_FAILED_STEPS:-unknown}\`)."
 
 steps:
+  - name: fetch_pim_context
+    description: "Deterministically read pre-ingested PIM snapshot (or refresh via local-pim snapshot, 0 LLM)"
+    timeout_sec: 45
+    run: |
+      set -euo pipefail
+      SNAPSHOT_PATH="${LIFEOS_CWD:-$HOME/agent-private/lifeos}/PIM/state/latest.json"
+      SNAP_JSON=""
+      if command -v local-pim >/dev/null 2>&1; then
+          SNAP_JSON="$(local-pim snapshot --mail-limit 10 --json 2>/dev/null || true)"
+      fi
+      SNAP_JSON="${SNAP_JSON}" SNAPSHOT_PATH="${SNAPSHOT_PATH}" python3 -c '
+      import json, os
+      from pathlib import Path
+
+      snap = None
+      raw = os.environ.get("SNAP_JSON", "").strip()
+      if raw:
+          try:
+              snap = json.loads(raw)
+          except Exception:
+              snap = None
+      if snap is None:
+          p = Path(os.environ.get("SNAPSHOT_PATH", ""))
+          if p.is_file():
+              try:
+                  snap = json.loads(p.read_text(encoding="utf-8"))
+              except Exception:
+                  snap = None
+
+      if not isinstance(snap, dict) or not snap.get("configured"):
+          raise SystemExit(0)
+
+      sections = []
+      cal = snap.get("calendar") or {}
+      today_events = cal.get("today") or []
+      if today_events:
+          lines = ["Today calendar events:"]
+          for ev in today_events[:10]:
+              start = ev.get("start-long") or ""
+              end = ev.get("end-long") or ""
+              title = ev.get("title") or "(untitled)"
+              loc = f" @ {ev[\"location\"]}" if ev.get("location") else ""
+              lines.append(f"- {start} - {end}: {title}{loc}")
+          sections.append("\n".join(lines))
+
+      mail = snap.get("mail") or {}
+      envs = mail.get("envelopes") or []
+      if envs:
+          unread = mail.get("unread_count", 0)
+          lines = [f"Recent inbox envelopes ({len(envs)} listed, {unread} unread):"]
+          for item in envs[:10]:
+              subj = item.get("subject") or "(no subject)"
+              frm = item.get("from")
+              sender = ""
+              if isinstance(frm, list) and frm and isinstance(frm[0], dict):
+                  sender = frm[0].get("name") or frm[0].get("email") or ""
+              elif isinstance(frm, dict):
+                  sender = frm.get("name") or frm.get("email") or ""
+              lines.append(f"- {sender}: {subj}")
+          sections.append("\n".join(lines))
+
+      if sections:
+          print("\n\n".join(sections))
+      '
+    output: PIM_CONTEXT
+
   - name: synthesize_digest
+    depends:
+      - fetch_pim_context
     description: "Run silent ephemeral LifeOS synthesis on local Strata (queue: exec-local)"
     run: |
       set -euo pipefail
-      omp-call --local --lifeos --workflow --fallback "Daily digest ready. Reply to start your StateLog Morning Review." \
-        "Synthesize a concise morning digest from USER/ and recent MEMORY/ (priorities, open threads, reminders). Keep it under 1100 characters and end by inviting the principal to reply to start the StateLog MorningReview (morgen-review: sleep recovery, energy, affirmation check)."
+      PROMPT="Synthesize a concise morning digest from USER/ and recent MEMORY/ (priorities, open threads, reminders). Keep it under 1100 characters and end by inviting the principal to reply to start the StateLog MorningReview (morgen-review: sleep recovery, energy, affirmation check)."
+      if [[ -n "${PIM_CONTEXT:-}" ]]; then
+          PROMPT="$(printf '%s\n\nPre-ingested local PIM snapshot for today (do not re-poll PIM):\n%s' "${PROMPT}" "${PIM_CONTEXT}")"
+      fi
+      omp-call --local --lifeos --workflow --fallback "Daily digest ready. Reply to start your StateLog Morning Review." "${PROMPT}"
     output: DIGEST
 
   - name: fetch_pending_ideas
-    description: "Surface pending batched LOCAL Work Board Ideas without failing if none exist"
+    description: "Surface pending batched Work Board Ideas across privacy scopes without failing if none exist"
     timeout_sec: 30
     run: |
       set -euo pipefail
-      board-stage list-ideas --lane LOCAL --gateway-url "${consts.PRINCIPAL_GATEWAY}" || true
+      board-stage list-ideas --gateway-url "${consts.PRINCIPAL_GATEWAY}" || true
     output: PENDING_IDEAS
 
   - name: seed_conversation
@@ -51,8 +122,8 @@ steps:
       set -euo pipefail
       SEED_JSON=$(python3 -c 'import json, os; print(json.dumps({"topic": "Daily LifeOS Digest & Morning Review", "context_ref": {"dag": "daily-digest", "run_id": os.environ.get("DAG_RUN_ID", ""), "intent": "StateLog/MorningReview"}}))')
       BODY="${DIGEST}"
-      if [ -n "${PENDING_IDEAS:-}" ]; then
-        BODY=$(printf '%s\n\n%s' "${BODY}" "${PENDING_IDEAS}")
+      if [[ -n "${PENDING_IDEAS:-}" ]]; then
+          BODY=$(printf '%s\n\n%s' "${BODY}" "${PENDING_IDEAS}")
       fi
       printf '%s\n' "${BODY}" | workflow-inform \
         --gateway-url "${consts.PRINCIPAL_GATEWAY}" \

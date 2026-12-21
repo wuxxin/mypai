@@ -1,0 +1,1478 @@
+"""Strictly read-only local PIM CLI (``local-pim``) confined to ``$LIFEOS_CWD/PIM/``.
+
+Wraps the host-installed PIM toolchain with explicit read-only guardrails and
+zero implicit fallbacks to host ``~/.config`` defaults:
+
+- ``himalaya`` (v2.2.1): on-demand mail listing/search/reading (``--json``;
+  never passes ``--seen`` so IMAP ``\\Seen``/unread flags are never mutated;
+  blocks all write/send/delete/move/flag/compose verbs).
+- ``pimsync`` (v0.5.7): CalDAV/CardDAV/WebCal pull sync into local vdirs,
+  refusing to execute unless every remote storage in ``pimsync.conf`` declares
+  ``read_only`` (or is inherently read-only ``webcal``).
+- ``khal`` (v0.14.1): local calendar reading against ``$LIFEOS_CWD/PIM/config/khal.conf``.
+- ``khard`` (v0.22.0): optional local contacts search against ``$LIFEOS_CWD/PIM/config/khard.conf``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from mypai.defaults import default_lifeos_cwd
+
+PIM_SYNC_TIMEOUT_SECONDS = 120.0
+PIM_READ_TIMEOUT_SECONDS = 45.0
+DEFAULT_MAIL_LIMIT = 20
+MAX_MAIL_LIMIT = 200
+DEFAULT_CAL_LIST_DAYS = 7
+MAX_CAL_LIST_DAYS = 365
+
+KHAL_JSON_FIELDS: tuple[str, ...] = (
+    "title",
+    "start-long",
+    "end-long",
+    "calendar",
+    "location",
+    "all-day",
+    "description",
+)
+
+LOCAL_PIMSYNC_TYPES: frozenset[str] = frozenset({"vdir/icalendar", "vdir/vcard"})
+INHERENTLY_READ_ONLY_PIMSYNC_TYPES: frozenset[str] = frozenset({"webcal"})
+
+ALLOWED_HIMALAYA_SUBCOMMANDS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("envelope", "list"),
+        ("envelope", "search"),
+        ("message", "read"),
+    }
+)
+
+FORBIDDEN_HIMALAYA_FLAGS: frozenset[str] = frozenset({"--seen", "--preview"})
+
+FORBIDDEN_WRITE_VERBS: frozenset[str] = frozenset(
+    {
+        "add",
+        "compose",
+        "configure",
+        "copy",
+        "cp",
+        "create",
+        "del",
+        "delete",
+        "edit",
+        "flag",
+        "flags",
+        "forward",
+        "fwd",
+        "import",
+        "mark",
+        "merge",
+        "modify",
+        "move",
+        "mv",
+        "new",
+        "purge",
+        "remove",
+        "repair",
+        "reply",
+        "resolve-conflicts",
+        "rm",
+        "save",
+        "seen",
+        "send",
+        "set",
+        "update",
+        "wizard",
+        "write",
+    }
+)
+
+SubprocessRunner = Callable[..., subprocess.CompletedProcess[str]]
+WhichFn = Callable[[str], str | None]
+
+
+class PimError(RuntimeError):
+    """Operational error raised by local-pim."""
+
+
+class PimPolicyError(PimError):
+    """Security or read-only policy violation raised by local-pim."""
+
+
+@dataclass(frozen=True)
+class PimPaths:
+    """Canonical ``$LIFEOS_CWD/PIM/`` directory and config paths."""
+
+    root: Path
+    config_dir: Path
+    status_dir: Path
+    state_dir: Path
+    latest_snapshot: Path
+    calendars_dir: Path
+    contacts_dir: Path
+    himalaya_conf: Path
+    pimsync_conf: Path
+    khal_conf: Path
+    khard_conf: Path
+
+
+def resolve_pim_paths(env: Mapping[str, str] | None = None) -> PimPaths:
+    """Resolve ``$LIFEOS_CWD/PIM/`` layout strictly without touching ``~/.config``."""
+    if env is not None and env.get("LIFEOS_CWD", "").strip():
+        lifeos_cwd = Path(env["LIFEOS_CWD"].strip()).expanduser()
+    elif env is not None and env.get("HOME", "").strip():
+        lifeos_cwd = Path(env["HOME"].strip()).expanduser() / "agent-private" / "lifeos"
+    else:
+        lifeos_cwd = default_lifeos_cwd()
+
+    root = lifeos_cwd / "PIM"
+    config_dir = root / "config"
+    state_dir = root / "state"
+    return PimPaths(
+        root=root,
+        config_dir=config_dir,
+        status_dir=root / "status",
+        state_dir=state_dir,
+        latest_snapshot=state_dir / "latest.json",
+        calendars_dir=root / "calendars",
+        contacts_dir=root / "contacts",
+        himalaya_conf=config_dir / "himalaya.toml",
+        pimsync_conf=config_dir / "pimsync.conf",
+        khal_conf=config_dir / "khal.conf",
+        khard_conf=config_dir / "khard.conf",
+    )
+
+
+def _config_file_configured(path: Path) -> bool:
+    """Return True iff *path* exists as a regular file with non-comment content."""
+    if not path.is_file():
+        return False
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#"):
+            return True
+    return False
+
+
+def _strip_hash_comment(line: str) -> str:
+    """Strip unquoted ``#`` comments from a single ``pimsync.conf`` line."""
+    in_quotes = False
+    escaped = False
+    out: list[str] = []
+    for ch in line:
+        if escaped:
+            out.append(ch)
+            escaped = False
+            continue
+        if ch == "\\" and in_quotes:
+            out.append(ch)
+            escaped = True
+            continue
+        if ch == '"':
+            in_quotes = not in_quotes
+            out.append(ch)
+            continue
+        if ch == "#" and not in_quotes:
+            break
+        out.append(ch)
+    return "".join(out)
+
+
+def _extract_pimsync_storages(text: str) -> list[tuple[str, list[str]]]:
+    """Parse ``storage <name> { ... }`` blocks into ``(name, top_level_lines)`` pairs."""
+    cleaned = "\n".join(_strip_hash_comment(line) for line in text.splitlines())
+    storages: list[tuple[str, list[str]]] = []
+    header_re = re.compile(r"\bstorage\s+([^\s{}]+)\s*\{")
+
+    pos = 0
+    length = len(cleaned)
+    while pos < length:
+        match = header_re.search(cleaned, pos)
+        if not match:
+            break
+        name = match.group(1).strip().strip('"')
+        idx = match.end()
+        depth = 1
+        in_quotes = False
+        escaped = False
+        top_chars: list[str] = []
+        while idx < length and depth > 0:
+            ch = cleaned[idx]
+            if escaped:
+                if depth == 1:
+                    top_chars.append(ch)
+                escaped = False
+                idx += 1
+                continue
+            if ch == "\\" and in_quotes:
+                if depth == 1:
+                    top_chars.append(ch)
+                escaped = True
+                idx += 1
+                continue
+            if ch == '"':
+                in_quotes = not in_quotes
+                if depth == 1:
+                    top_chars.append(ch)
+                idx += 1
+                continue
+            if not in_quotes:
+                if ch == "{":
+                    depth += 1
+                    idx += 1
+                    continue
+                if ch == "}":
+                    depth -= 1
+                    if depth == 1:
+                        top_chars.append("\n")
+                    idx += 1
+                    continue
+            if depth == 1:
+                top_chars.append(ch)
+            idx += 1
+
+        if depth != 0:
+            raise PimPolicyError(f"Malformed pimsync.conf: unclosed storage block '{name}'.")
+
+        body_lines = [
+            stmt.strip()
+            for raw_line in "".join(top_chars).splitlines()
+            for stmt in raw_line.split(";")
+            if stmt.strip()
+        ]
+        storages.append((name, body_lines))
+        pos = idx
+
+    return storages
+
+
+def validate_pimsync_config_read_only(config_path: Path) -> tuple[bool, list[str]]:
+    """Verify every remote storage in ``pimsync.conf`` enforces ``read_only``.
+
+    Local vdir mirrors (``vdir/icalendar``, ``vdir/vcard``) receive pulled items
+    and do not require ``read_only``; ``webcal`` is inherently read-only. Every
+    other storage type (``caldav``, ``carddav``, ``jmap/*``, or any unknown
+    remote type) MUST explicitly declare the ``read_only`` directive (fail-closed).
+    """
+    if not config_path.is_file():
+        return False, [f"pimsync.conf not found at {config_path}"]
+    try:
+        text = config_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return False, [f"Unable to read {config_path}: {exc}"]
+
+    try:
+        storages = _extract_pimsync_storages(text)
+    except PimPolicyError as exc:
+        return False, [str(exc)]
+
+    if not storages:
+        return False, ["pimsync.conf defines no storage blocks."]
+
+    errors: list[str] = []
+    for name, directives in storages:
+        storage_type: str | None = None
+        has_read_only = False
+        for line in directives:
+            tokens = line.split()
+            if not tokens:
+                continue
+            key = tokens[0].lower()
+            if key == "type" and len(tokens) >= 2:
+                storage_type = tokens[1].strip().strip('"').lower()
+            elif key == "read_only":
+                if len(tokens) == 1 or tokens[1].strip().strip('"').lower() in {
+                    "true",
+                    "yes",
+                    "1",
+                }:
+                    has_read_only = True
+
+        if not storage_type:
+            errors.append(f"storage '{name}' is missing required 'type' directive.")
+            continue
+
+        if (
+            storage_type in LOCAL_PIMSYNC_TYPES
+            or storage_type in INHERENTLY_READ_ONLY_PIMSYNC_TYPES
+        ):
+            continue
+
+        if not has_read_only:
+            errors.append(
+                f"remote storage '{name}' (type '{storage_type}') must declare 'read_only'."
+            )
+
+    return len(errors) == 0, errors
+
+
+def validate_himalaya_command(cmd: Sequence[str]) -> None:
+    """Defense-in-depth validator ensuring ``himalaya`` is invoked strictly read-only."""
+    if not cmd or Path(cmd[0]).name != "himalaya":
+        raise PimPolicyError("Internal error: expected himalaya binary invocation.")
+
+    positionals: list[str] = []
+    opts_with_value = {
+        "-c",
+        "--config",
+        "-a",
+        "--account",
+        "-b",
+        "--backend",
+        "-m",
+        "--mailbox",
+        "-s",
+        "--page-size",
+        "-p",
+        "--page",
+        "--log-level",
+        "--log-file",
+    }
+    idx = 1
+    while idx < len(cmd):
+        tok = cmd[idx]
+        if tok == "--":
+            break
+        if tok in FORBIDDEN_HIMALAYA_FLAGS or any(
+            tok.startswith(f"{flag}=") for flag in FORBIDDEN_HIMALAYA_FLAGS
+        ):
+            raise PimPolicyError(
+                f"Forbidden himalaya flag '{tok}': local-pim never mutates IMAP \\Seen flags."
+            )
+        if tok in opts_with_value:
+            idx += 2
+            continue
+        if tok.startswith("-"):
+            idx += 1
+            continue
+        if len(positionals) < 2:
+            positionals.append(tok)
+        idx += 1
+
+    if len(positionals) < 2:
+        raise PimPolicyError("Incomplete himalaya subcommand.")
+    pair = (positionals[0], positionals[1])
+    if pair not in ALLOWED_HIMALAYA_SUBCOMMANDS:
+        raise PimPolicyError(
+            f"Forbidden himalaya subcommand '{pair[0]} {pair[1]}': read-only allowlist enforced."
+        )
+
+
+def _validate_no_forbidden_cli_tokens(argv: Sequence[str]) -> None:
+    """Reject mutating/write verbs and flag-mutating options before argument parsing."""
+    positionals: list[str] = []
+    for tok in argv:
+        if tok == "--":
+            break
+        if tok == "--seen" or tok.startswith("--seen="):
+            raise PimPolicyError(
+                "Flag '--seen' is forbidden: local-pim is strictly read-only and never mutates unread flags."
+            )
+        if tok.startswith("-"):
+            continue
+        positionals.append(tok)
+        if len(positionals) <= 2 and tok.lower() in FORBIDDEN_WRITE_VERBS:
+            raise PimPolicyError(
+                f"Write/mutating operation '{tok}' is strictly forbidden by local-pim (read-only)."
+            )
+
+
+def _parse_json_stdout(raw: str, *, context: str) -> Any:
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise PimError(f"Invalid JSON output from {context}: {exc}") from exc
+
+
+def parse_khal_json_output(raw: str) -> list[dict[str, Any]]:
+    """Parse ``khal --json`` multi-array output into a flat list of event dicts.
+
+    ``khal list --json`` emits one JSON array per day (and ``khal search --json``
+    may wrap long lines inside a single JSON array), so ``JSONDecoder.raw_decode``
+    is used iteratively across the entire stdout stream.
+    """
+    decoder = json.JSONDecoder()
+    events: list[dict[str, Any]] = []
+    idx = 0
+    length = len(raw)
+    while idx < length:
+        while idx < length and raw[idx].isspace():
+            idx += 1
+        if idx >= length:
+            break
+        try:
+            obj, next_idx = decoder.raw_decode(raw, idx)
+        except json.JSONDecodeError as exc:
+            raise PimError(f"Invalid JSON output from khal: {exc}") from exc
+        if isinstance(obj, list):
+            for item in obj:
+                if isinstance(item, dict):
+                    events.append(item)
+        elif isinstance(obj, dict):
+            events.append(obj)
+        idx = next_idx
+    return events
+
+
+def _parse_khard_multivalue(raw_field: str) -> list[str]:
+    """Convert khard's parsable dict/list field representation into a flat string list."""
+    val = raw_field.strip()
+    if not val or val in {"{}", "[]", "None"}:
+        return []
+    try:
+        parsed = ast.literal_eval(val)
+    except (ValueError, SyntaxError):
+        return [val]
+    results: list[str] = []
+    if isinstance(parsed, dict):
+        for entries in parsed.values():
+            if isinstance(entries, (list, tuple)):
+                for item in entries:
+                    s = str(item).strip()
+                    if s and s not in results:
+                        results.append(s)
+            elif entries is not None:
+                s = str(entries).strip()
+                if s and s not in results:
+                    results.append(s)
+    elif isinstance(parsed, (list, tuple)):
+        for item in parsed:
+            s = str(item).strip()
+            if s and s not in results:
+                results.append(s)
+    elif parsed is not None:
+        s = str(parsed).strip()
+        if s:
+            results.append(s)
+    return results
+
+
+def parse_khard_parsable_output(raw: str) -> list[dict[str, Any]]:
+    """Parse ``khard list --parsable -F uid,name,emails,phone_numbers,address_book`` output."""
+    contacts: list[dict[str, Any]] = []
+    for line in raw.splitlines():
+        if not line.strip():
+            continue
+        parts = line.split("\t")
+        if len(parts) < 2:
+            continue
+        uid = parts[0].strip()
+        name = parts[1].strip()
+        emails = _parse_khard_multivalue(parts[2]) if len(parts) > 2 else []
+        phones = _parse_khard_multivalue(parts[3]) if len(parts) > 3 else []
+        address_book = parts[4].strip() if len(parts) > 4 else ""
+        contacts.append(
+            {
+                "uid": uid,
+                "name": name,
+                "emails": emails,
+                "phone_numbers": phones,
+                "address_book": address_book,
+            }
+        )
+    return contacts
+
+
+def _run_subprocess(
+    cmd: list[str],
+    *,
+    env: Mapping[str, str],
+    timeout_s: float,
+    runner: SubprocessRunner,
+) -> subprocess.CompletedProcess[str]:
+    try:
+        return runner(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+            env=dict(env),
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise PimError(f"Command '{cmd[0]}' timed out after {int(timeout_s)}s.") from exc
+    except OSError as exc:
+        raise PimError(f"Failed to execute '{cmd[0]}': {exc}") from exc
+
+
+def _extract_himalaya_error(proc: subprocess.CompletedProcess[str]) -> str:
+    raw_out = (proc.stdout or "").strip()
+    if raw_out.startswith("{"):
+        try:
+            payload = json.loads(raw_out)
+            if isinstance(payload, dict) and payload.get("error"):
+                return str(payload["error"])
+        except json.JSONDecodeError:
+            pass
+    return (proc.stderr or raw_out or f"himalaya exited with status {proc.returncode}").strip()
+
+
+def cmd_status(
+    *,
+    paths: PimPaths,
+    which: WhichFn = shutil.which,
+) -> dict[str, Any]:
+    """Inspect ``$LIFEOS_CWD/PIM/`` configuration and installed binaries without side effects."""
+    himalaya_bin = which("himalaya")
+    pimsync_bin = which("pimsync")
+    khal_bin = which("khal")
+    khard_bin = which("khard")
+
+    mail_cfg = _config_file_configured(paths.himalaya_conf)
+    sync_cfg = _config_file_configured(paths.pimsync_conf)
+    cal_cfg = _config_file_configured(paths.khal_conf)
+    contacts_cfg = _config_file_configured(paths.khard_conf)
+
+    ro_valid: bool | None = None
+    ro_errors: list[str] = []
+    if sync_cfg:
+        ro_valid, ro_errors = validate_pimsync_config_read_only(paths.pimsync_conf)
+
+    any_configured = any((mail_cfg, sync_cfg, cal_cfg, contacts_cfg))
+    return {
+        "configured": any_configured,
+        "read_only": True,
+        "pim_root": str(paths.root),
+        "config_dir": str(paths.config_dir),
+        "domains": {
+            "mail": {
+                "configured": mail_cfg,
+                "config_path": str(paths.himalaya_conf),
+                "binary": himalaya_bin,
+                "available": bool(himalaya_bin),
+            },
+            "sync": {
+                "configured": sync_cfg,
+                "config_path": str(paths.pimsync_conf),
+                "binary": pimsync_bin,
+                "available": bool(pimsync_bin),
+                "read_only_valid": ro_valid,
+                "read_only_errors": ro_errors,
+            },
+            "calendar": {
+                "configured": cal_cfg,
+                "config_path": str(paths.khal_conf),
+                "binary": khal_bin,
+                "available": bool(khal_bin),
+            },
+            "contacts": {
+                "configured": contacts_cfg,
+                "config_path": str(paths.khard_conf),
+                "binary": khard_bin,
+                "available": bool(khard_bin),
+            },
+        },
+        "binaries": {
+            "himalaya": himalaya_bin,
+            "pimsync": pimsync_bin,
+            "khal": khal_bin,
+            "khard": khard_bin,
+        },
+    }
+
+
+def cmd_sync(
+    *,
+    paths: PimPaths,
+    dry_run: bool = False,
+    env: Mapping[str, str],
+    runner: SubprocessRunner = subprocess.run,
+    which: WhichFn = shutil.which,
+) -> dict[str, Any]:
+    """Run ``pimsync sync`` against ``$LIFEOS_CWD/PIM/config/pimsync.conf`` with read-only check."""
+    if not _config_file_configured(paths.pimsync_conf):
+        return {
+            "configured": False,
+            "synced": False,
+            "skipped": True,
+            "dry_run": dry_run,
+            "config_path": str(paths.pimsync_conf),
+            "reason": "pimsync.conf not configured",
+        }
+
+    ro_ok, ro_errors = validate_pimsync_config_read_only(paths.pimsync_conf)
+    if not ro_ok:
+        raise PimPolicyError(
+            "Refusing to run pimsync sync without remote read_only safeguard: "
+            + "; ".join(ro_errors)
+        )
+
+    pimsync_bin = which("pimsync")
+    if not pimsync_bin:
+        raise PimError("pimsync binary not found in PATH.")
+
+    cmd = [pimsync_bin, "-c", str(paths.pimsync_conf), "sync"]
+    if dry_run:
+        cmd.append("-n")
+
+    proc = _run_subprocess(cmd, env=env, timeout_s=PIM_SYNC_TIMEOUT_SECONDS, runner=runner)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or f"exit status {proc.returncode}").strip()
+        raise PimError(f"pimsync sync failed: {detail}")
+
+    return {
+        "configured": True,
+        "synced": not dry_run,
+        "skipped": False,
+        "dry_run": dry_run,
+        "config_path": str(paths.pimsync_conf),
+        "stdout": proc.stdout.strip(),
+        "stderr": proc.stderr.strip(),
+    }
+
+
+def _himalaya_base_cmd(
+    himalaya_bin: str,
+    config_path: Path,
+    *,
+    account: str | None = None,
+) -> list[str]:
+    cmd = [himalaya_bin, "-c", str(config_path)]
+    if account:
+        if account.startswith("-"):
+            raise PimPolicyError(f"Invalid account name '{account}'.")
+        cmd.extend(["-a", account])
+    cmd.append("--json")
+    return cmd
+
+
+def _himalaya_env(env: Mapping[str, str], config_path: Path) -> dict[str, str]:
+    sub_env = dict(env)
+    sub_env["HIMALAYA_CONFIG"] = str(config_path)
+    return sub_env
+
+
+def _validate_limit(limit: int) -> int:
+    if limit < 1 or limit > MAX_MAIL_LIMIT:
+        raise PimError(f"--limit must be between 1 and {MAX_MAIL_LIMIT} (got {limit}).")
+    return limit
+
+
+def _extract_envelopes(payload: Any) -> list[dict[str, Any]]:
+    if isinstance(payload, dict) and isinstance(payload.get("envelopes"), list):
+        return [e for e in payload["envelopes"] if isinstance(e, dict)]
+    if isinstance(payload, list):
+        return [e for e in payload if isinstance(e, dict)]
+    return []
+
+
+def cmd_mail_list(
+    *,
+    paths: PimPaths,
+    account: str | None = None,
+    folder: str | None = None,
+    limit: int = DEFAULT_MAIL_LIMIT,
+    env: Mapping[str, str],
+    runner: SubprocessRunner = subprocess.run,
+    which: WhichFn = shutil.which,
+) -> dict[str, Any]:
+    """List mail envelopes strictly read-only via ``himalaya envelope list``."""
+    _validate_limit(limit)
+    if not _config_file_configured(paths.himalaya_conf):
+        return {
+            "configured": False,
+            "account": account,
+            "folder": folder or "INBOX",
+            "envelopes": [],
+            "reason": "himalaya.toml not configured",
+        }
+
+    himalaya_bin = which("himalaya")
+    if not himalaya_bin:
+        raise PimError("himalaya binary not found in PATH.")
+
+    if folder and folder.startswith("-"):
+        raise PimPolicyError(f"Invalid folder name '{folder}'.")
+
+    cmd = _himalaya_base_cmd(himalaya_bin, paths.himalaya_conf, account=account)
+    cmd.extend(["envelope", "list"])
+    if folder:
+        cmd.extend(["-m", folder])
+    cmd.extend(["-s", str(limit)])
+    validate_himalaya_command(cmd)
+
+    proc = _run_subprocess(
+        cmd,
+        env=_himalaya_env(env, paths.himalaya_conf),
+        timeout_s=PIM_READ_TIMEOUT_SECONDS,
+        runner=runner,
+    )
+    if proc.returncode != 0:
+        raise PimError(f"himalaya envelope list failed: {_extract_himalaya_error(proc)}")
+
+    parsed = _parse_json_stdout(proc.stdout, context="himalaya envelope list")
+    return {
+        "configured": True,
+        "account": account,
+        "folder": folder or "INBOX",
+        "envelopes": _extract_envelopes(parsed),
+    }
+
+
+def cmd_mail_search(
+    *,
+    paths: PimPaths,
+    query: Sequence[str],
+    account: str | None = None,
+    folder: str | None = None,
+    limit: int = DEFAULT_MAIL_LIMIT,
+    env: Mapping[str, str],
+    runner: SubprocessRunner = subprocess.run,
+    which: WhichFn = shutil.which,
+) -> dict[str, Any]:
+    """Search mail envelopes strictly read-only via ``himalaya envelope search``."""
+    _validate_limit(limit)
+    tokens: list[str] = []
+    if len(query) == 1 and any(ch.isspace() for ch in query[0]):
+        try:
+            tokens = shlex.split(query[0])
+        except ValueError:
+            tokens = query[0].split()
+    else:
+        tokens = [t for t in query if t.strip()]
+    if not tokens:
+        raise PimError("Mail search query must not be empty.")
+
+    if not _config_file_configured(paths.himalaya_conf):
+        return {
+            "configured": False,
+            "account": account,
+            "folder": folder or "INBOX",
+            "query": " ".join(tokens),
+            "envelopes": [],
+            "reason": "himalaya.toml not configured",
+        }
+
+    himalaya_bin = which("himalaya")
+    if not himalaya_bin:
+        raise PimError("himalaya binary not found in PATH.")
+
+    if folder and folder.startswith("-"):
+        raise PimPolicyError(f"Invalid folder name '{folder}'.")
+
+    cmd = _himalaya_base_cmd(himalaya_bin, paths.himalaya_conf, account=account)
+    cmd.extend(["envelope", "search"])
+    if folder:
+        cmd.extend(["-m", folder])
+    cmd.extend(["-s", str(limit), "--", *tokens])
+    validate_himalaya_command(cmd)
+
+    proc = _run_subprocess(
+        cmd,
+        env=_himalaya_env(env, paths.himalaya_conf),
+        timeout_s=PIM_READ_TIMEOUT_SECONDS,
+        runner=runner,
+    )
+    if proc.returncode != 0:
+        raise PimError(f"himalaya envelope search failed: {_extract_himalaya_error(proc)}")
+
+    parsed = _parse_json_stdout(proc.stdout, context="himalaya envelope search")
+    return {
+        "configured": True,
+        "account": account,
+        "folder": folder or "INBOX",
+        "query": " ".join(tokens),
+        "envelopes": _extract_envelopes(parsed),
+    }
+
+
+def cmd_mail_read(
+    *,
+    paths: PimPaths,
+    message_id: str,
+    account: str | None = None,
+    folder: str | None = None,
+    env: Mapping[str, str],
+    runner: SubprocessRunner = subprocess.run,
+    which: WhichFn = shutil.which,
+) -> dict[str, Any]:
+    """Read a single mail message without mutating ``\\Seen``/unread flags.
+
+    On ``himalaya v2.2.1``, ``message read`` leaves flags untouched by default
+    and only marks ``\\Seen`` when ``--seen`` is passed. This function never
+    passes ``--seen`` and explicitly validates the command against the read-only
+    allowlist before execution.
+    """
+    clean_id = message_id.strip()
+    if not clean_id or clean_id.startswith("-"):
+        raise PimPolicyError(f"Invalid message ID '{message_id}'.")
+
+    if not _config_file_configured(paths.himalaya_conf):
+        raise PimError(f"himalaya.toml not configured at {paths.himalaya_conf}.")
+
+    himalaya_bin = which("himalaya")
+    if not himalaya_bin:
+        raise PimError("himalaya binary not found in PATH.")
+
+    if folder and folder.startswith("-"):
+        raise PimPolicyError(f"Invalid folder name '{folder}'.")
+
+    cmd = _himalaya_base_cmd(himalaya_bin, paths.himalaya_conf, account=account)
+    cmd.extend(["message", "read"])
+    if folder:
+        cmd.extend(["-m", folder])
+    cmd.extend(["--", clean_id])
+    validate_himalaya_command(cmd)
+
+    proc = _run_subprocess(
+        cmd,
+        env=_himalaya_env(env, paths.himalaya_conf),
+        timeout_s=PIM_READ_TIMEOUT_SECONDS,
+        runner=runner,
+    )
+    if proc.returncode != 0:
+        raise PimError(f"himalaya message read failed: {_extract_himalaya_error(proc)}")
+
+    parsed = _parse_json_stdout(proc.stdout, context="himalaya message read")
+    return {
+        "configured": True,
+        "account": account,
+        "folder": folder or "INBOX",
+        "id": clean_id,
+        "flags_preserved": True,
+        "message": parsed,
+    }
+
+
+def _khal_json_args() -> list[str]:
+    args: list[str] = []
+    for fld in KHAL_JSON_FIELDS:
+        args.extend(["--json", fld])
+    return args
+
+
+def cmd_cal(
+    *,
+    paths: PimPaths,
+    action: str,
+    query: str | None = None,
+    days: int = DEFAULT_CAL_LIST_DAYS,
+    env: Mapping[str, str],
+    runner: SubprocessRunner = subprocess.run,
+    which: WhichFn = shutil.which,
+) -> dict[str, Any]:
+    """Read local calendar events strictly via ``khal -c $LIFEOS_CWD/PIM/config/khal.conf``."""
+    if action not in {"today", "week", "list", "search"}:
+        raise PimPolicyError(f"Forbidden calendar subcommand '{action}'.")
+    if action == "list" and (days < 1 or days > MAX_CAL_LIST_DAYS):
+        raise PimError(f"--days must be between 1 and {MAX_CAL_LIST_DAYS} (got {days}).")
+    if action == "search" and not (query and query.strip()):
+        raise PimError("Calendar search query must not be empty.")
+
+    if not _config_file_configured(paths.khal_conf):
+        return {
+            "configured": False,
+            "action": action,
+            "events": [],
+            "reason": "khal.conf not configured",
+        }
+
+    khal_bin = which("khal")
+    if not khal_bin:
+        raise PimError("khal binary not found in PATH.")
+
+    cmd = [khal_bin, "-c", str(paths.khal_conf), "--no-color"]
+    if action == "today":
+        cmd.extend(["list", *_khal_json_args(), "today", "1d"])
+    elif action == "week":
+        cmd.extend(["list", *_khal_json_args(), "today", "7d"])
+    elif action == "list":
+        cmd.extend(["list", *_khal_json_args(), "today", f"{days}d"])
+    else:
+        assert query is not None
+        cmd.extend(["search", *_khal_json_args(), "--", query.strip()])
+
+    proc = _run_subprocess(cmd, env=env, timeout_s=PIM_READ_TIMEOUT_SECONDS, runner=runner)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or f"exit status {proc.returncode}").strip()
+        raise PimError(f"khal {action} failed: {detail}")
+
+    events = parse_khal_json_output(proc.stdout)
+    res: dict[str, Any] = {
+        "configured": True,
+        "action": action,
+        "events": events,
+    }
+    if action == "list":
+        res["days"] = days
+    if action == "search" and query is not None:
+        res["query"] = query.strip()
+    return res
+
+
+def cmd_contacts_search(
+    *,
+    paths: PimPaths,
+    query: str,
+    env: Mapping[str, str],
+    runner: SubprocessRunner = subprocess.run,
+    which: WhichFn = shutil.which,
+) -> dict[str, Any]:
+    """Search local contacts strictly read-only via ``khard -c $LIFEOS_CWD/PIM/config/khard.conf``."""
+    clean_query = query.strip()
+    if not clean_query:
+        raise PimError("Contacts search query must not be empty.")
+
+    khard_bin = which("khard")
+    if not khard_bin:
+        raise PimError("khard binary not found in PATH (optional contacts tool unavailable).")
+    if not _config_file_configured(paths.khard_conf):
+        raise PimError(f"khard.conf not configured at {paths.khard_conf}.")
+
+    cmd = [
+        khard_bin,
+        "-c",
+        str(paths.khard_conf),
+        "list",
+        "--parsable",
+        "-F",
+        "uid,name,emails,phone_numbers,address_book",
+        "--",
+        clean_query,
+    ]
+    proc = _run_subprocess(cmd, env=env, timeout_s=PIM_READ_TIMEOUT_SECONDS, runner=runner)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or f"exit status {proc.returncode}").strip()
+        raise PimError(f"khard search failed: {detail}")
+
+    return {
+        "configured": True,
+        "query": clean_query,
+        "contacts": parse_khard_parsable_output(proc.stdout),
+    }
+
+
+def _atomic_write_json_0600(target: Path, payload: Mapping[str, Any]) -> None:
+    """Atomically write *payload* as JSON to *target* with strict ``0600`` permissions."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(target.parent, 0o700)
+    except OSError:
+        pass
+    tmp_path = target.parent / f".{target.name}.{os.getpid()}.tmp"
+    serialized = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(serialized)
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, target)
+        os.chmod(target, 0o600)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _count_contacts_read_only(
+    *,
+    paths: PimPaths,
+    env: Mapping[str, str],
+    runner: SubprocessRunner,
+    which: WhichFn,
+) -> tuple[int, str | None]:
+    """Return ``(contacts_count, optional_error)`` strictly via read-only ``khard list``."""
+    khard_bin = which("khard")
+    if not khard_bin:
+        return 0, None
+    if not _config_file_configured(paths.khard_conf):
+        return 0, None
+    cmd = [khard_bin, "-c", str(paths.khard_conf), "list", "--parsable", "-F", "uid,name"]
+    proc = _run_subprocess(cmd, env=env, timeout_s=PIM_READ_TIMEOUT_SECONDS, runner=runner)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or f"exit status {proc.returncode}").strip()
+        return 0, f"khard list failed: {detail}"
+    count = sum(1 for line in proc.stdout.splitlines() if line.strip())
+    return count, None
+
+
+def cmd_snapshot(
+    *,
+    paths: PimPaths,
+    out_path: Path | None = None,
+    days: int = DEFAULT_CAL_LIST_DAYS,
+    mail_limit: int = DEFAULT_MAIL_LIMIT,
+    env: Mapping[str, str],
+    runner: SubprocessRunner = subprocess.run,
+    which: WhichFn = shutil.which,
+) -> dict[str, Any]:
+    """Deterministically ingest current PIM state to ``$LIFEOS_CWD/PIM/state/latest.json`` (0 LLM).
+
+    Captures status, today + upcoming calendar events, recent mail envelope headers
+    (with unread count), and contacts count. Atomically writes ``0600`` JSON to
+    *out_path* (default: ``$LIFEOS_CWD/PIM/state/latest.json``). When no PIM domain
+    is configured and *out_path* is omitted, returns a clean no-op without creating
+    spurious files on disk.
+    """
+    if days < 1 or days > MAX_CAL_LIST_DAYS:
+        raise PimError(f"--days must be between 1 and {MAX_CAL_LIST_DAYS} (got {days}).")
+    _validate_limit(mail_limit)
+
+    target_path = out_path.expanduser() if out_path is not None else paths.latest_snapshot
+    status = cmd_status(paths=paths, which=which)
+    generated_at = datetime.now(timezone.utc).isoformat()
+
+    if not status["configured"] and out_path is None:
+        return {
+            "schema_version": 1,
+            "generated_at": generated_at,
+            "configured": False,
+            "written": False,
+            "skipped": True,
+            "snapshot_path": str(target_path),
+            "status": status,
+            "calendar": {"configured": False, "days": days, "today": [], "upcoming": []},
+            "mail": {"configured": False, "limit": mail_limit, "envelopes": [], "unread_count": 0},
+            "contacts": {
+                "configured": False,
+                "available": status["domains"]["contacts"]["available"],
+                "count": 0,
+            },
+            "errors": {},
+        }
+
+    errors: dict[str, str] = {}
+
+    # 1. Calendar (today + upcoming N days)
+    cal_configured = bool(status["domains"]["calendar"]["configured"])
+    cal_today: list[dict[str, Any]] = []
+    cal_upcoming: list[dict[str, Any]] = []
+    if cal_configured:
+        try:
+            cal_today = cmd_cal(paths=paths, action="today", env=env, runner=runner, which=which)[
+                "events"
+            ]
+            cal_upcoming = cmd_cal(
+                paths=paths, action="list", days=days, env=env, runner=runner, which=which
+            )["events"]
+        except PimError as exc:
+            errors["calendar"] = str(exc)
+
+    # 2. Mail (recent envelope headers only — never mutating \Seen flags)
+    mail_configured = bool(status["domains"]["mail"]["configured"])
+    mail_envelopes: list[dict[str, Any]] = []
+    if mail_configured:
+        try:
+            mail_envelopes = cmd_mail_list(
+                paths=paths, limit=mail_limit, env=env, runner=runner, which=which
+            )["envelopes"]
+        except PimError as exc:
+            errors["mail"] = str(exc)
+    unread_count = sum(1 for item in mail_envelopes if "Seen" not in (item.get("flags") or []))
+
+    # 3. Contacts (count only — never dumping full directory into snapshot)
+    contacts_configured = bool(status["domains"]["contacts"]["configured"])
+    contacts_count = 0
+    if contacts_configured:
+        contacts_count, contacts_err = _count_contacts_read_only(
+            paths=paths, env=env, runner=runner, which=which
+        )
+        if contacts_err:
+            errors["contacts"] = contacts_err
+
+    snapshot: dict[str, Any] = {
+        "schema_version": 1,
+        "generated_at": generated_at,
+        "configured": bool(status["configured"]),
+        "written": True,
+        "skipped": False,
+        "snapshot_path": str(target_path),
+        "status": status,
+        "calendar": {
+            "configured": cal_configured,
+            "days": days,
+            "today": cal_today,
+            "upcoming": cal_upcoming,
+        },
+        "mail": {
+            "configured": mail_configured,
+            "limit": mail_limit,
+            "envelopes": mail_envelopes,
+            "unread_count": unread_count,
+        },
+        "contacts": {
+            "configured": contacts_configured,
+            "available": bool(status["domains"]["contacts"]["available"]),
+            "count": contacts_count,
+        },
+        "errors": errors,
+    }
+    _atomic_write_json_0600(target_path, snapshot)
+    return snapshot
+
+
+def _format_human_status(data: dict[str, Any]) -> str:
+    lines = [
+        f"Local PIM configured: {'yes' if data['configured'] else 'no'} (root: {data['pim_root']})"
+    ]
+    for domain, info in data["domains"].items():
+        cfg_state = "configured" if info["configured"] else "unconfigured"
+        bin_state = info["binary"] or "missing"
+        extra = ""
+        if domain == "sync" and info["configured"]:
+            extra = (
+                " [read_only OK]"
+                if info.get("read_only_valid")
+                else f" [read_only INVALID: {'; '.join(info.get('read_only_errors') or [])}]"
+            )
+        lines.append(f"- {domain}: {cfg_state} (bin={bin_state}){extra}")
+    return "\n".join(lines)
+
+
+def _format_human_envelopes(data: dict[str, Any]) -> str:
+    if not data.get("configured"):
+        return f"Mail unconfigured ({data.get('reason', 'missing himalaya.toml')})."
+    envs = data.get("envelopes") or []
+    if not envs:
+        return "No messages."
+    lines: list[str] = []
+    for env_item in envs:
+        mid = env_item.get("id", "?")
+        subj = env_item.get("subject") or "(no subject)"
+        date = env_item.get("date") or ""
+        raw_from = env_item.get("from")
+        sender = ""
+        if isinstance(raw_from, list) and raw_from:
+            first = raw_from[0]
+            if isinstance(first, dict):
+                sender = str(first.get("name") or first.get("email") or "")
+        elif isinstance(raw_from, dict):
+            sender = str(raw_from.get("name") or raw_from.get("email") or "")
+        elif raw_from:
+            sender = str(raw_from)
+        lines.append(f"[{mid}] {date} | {sender} | {subj}")
+    return "\n".join(lines)
+
+
+def _format_human_events(data: dict[str, Any]) -> str:
+    if not data.get("configured"):
+        return f"Calendar unconfigured ({data.get('reason', 'missing khal.conf')})."
+    events = data.get("events") or []
+    if not events:
+        return "No events."
+    lines: list[str] = []
+    for ev in events:
+        start = ev.get("start-long") or ""
+        end = ev.get("end-long") or ""
+        title = ev.get("title") or "(untitled)"
+        cal = ev.get("calendar") or ""
+        loc = ev.get("location") or ""
+        loc_suffix = f" @ {loc}" if loc else ""
+        cal_prefix = f"[{cal}] " if cal else ""
+        lines.append(f"{cal_prefix}{start} - {end}: {title}{loc_suffix}")
+    return "\n".join(lines)
+
+
+def _format_human_contacts(data: dict[str, Any]) -> str:
+    contacts = data.get("contacts") or []
+    if not contacts:
+        return "No contacts."
+    lines: list[str] = []
+    for item in contacts:
+        name = item.get("name") or "(unnamed)"
+        emails = ", ".join(item.get("emails") or [])
+        phones = ", ".join(item.get("phone_numbers") or [])
+        parts = [name]
+        if emails:
+            parts.append(emails)
+        if phones:
+            parts.append(phones)
+        lines.append(" | ".join(parts))
+    return "\n".join(lines)
+
+
+def _format_human_message(data: dict[str, Any]) -> str:
+    msg = data.get("message")
+    if isinstance(msg, dict):
+        parts = msg.get("parts")
+        if isinstance(parts, list) and parts:
+            out_lines: list[str] = []
+            for part in parts:
+                if not isinstance(part, dict):
+                    continue
+                body = part.get("body")
+                if isinstance(body, dict) and isinstance(body.get("Text"), str):
+                    out_lines.append(body["Text"].rstrip())
+            if out_lines:
+                return "\n\n".join(out_lines)
+    return json.dumps(msg, ensure_ascii=False, indent=2)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="local-pim",
+        description=(
+            "Strictly read-only local PIM reader (himalaya, pimsync, khal, khard) "
+            "confined to $LIFEOS_CWD/PIM/."
+        ),
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_status = sub.add_parser("status", help="Inspect PIM config and binary availability")
+    p_status.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    p_sync = sub.add_parser("sync", help="Run read-only pimsync pull sync")
+    p_sync.add_argument("--dry-run", action="store_true", help="Pass -n to pimsync sync")
+    p_sync.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    p_snap = sub.add_parser(
+        "snapshot",
+        help="Deterministically capture PIM state to $LIFEOS_CWD/PIM/state/latest.json (0 LLM)",
+    )
+    p_snap.add_argument(
+        "--out",
+        default=None,
+        help="Output JSON file path (default: $LIFEOS_CWD/PIM/state/latest.json)",
+    )
+    p_snap.add_argument(
+        "--days",
+        type=int,
+        default=DEFAULT_CAL_LIST_DAYS,
+        help="Upcoming calendar days to include (default: 7)",
+    )
+    p_snap.add_argument(
+        "--mail-limit",
+        type=int,
+        default=DEFAULT_MAIL_LIMIT,
+        help="Recent mail envelope header limit (default: 20)",
+    )
+    p_snap.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    p_mail = sub.add_parser("mail", help="Read-only mail queries via himalaya")
+    mail_sub = p_mail.add_subparsers(dest="mail_command", required=True)
+
+    p_mlist = mail_sub.add_parser("list", help="List recent mail envelopes")
+    p_mlist.add_argument("--account", default=None, help="Override configured himalaya account")
+    p_mlist.add_argument("--folder", default=None, help="Mailbox/folder name (default: inbox)")
+    p_mlist.add_argument("--limit", type=int, default=DEFAULT_MAIL_LIMIT, help="Max envelopes")
+    p_mlist.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    p_msearch = mail_sub.add_parser("search", help="Search mail envelopes")
+    p_msearch.add_argument("query", nargs="+", help="Search query")
+    p_msearch.add_argument("--account", default=None, help="Override configured himalaya account")
+    p_msearch.add_argument("--folder", default=None, help="Mailbox/folder name (default: inbox)")
+    p_msearch.add_argument("--limit", type=int, default=DEFAULT_MAIL_LIMIT, help="Max envelopes")
+    p_msearch.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    p_mread = mail_sub.add_parser("read", help="Read a message without mutating unread flags")
+    p_mread.add_argument("id", help="Message ID")
+    p_mread.add_argument("--account", default=None, help="Override configured himalaya account")
+    p_mread.add_argument("--folder", default=None, help="Mailbox/folder name (default: inbox)")
+    p_mread.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    p_cal = sub.add_parser("cal", help="Read-only calendar queries via khal")
+    cal_sub = p_cal.add_subparsers(dest="cal_command", required=True)
+
+    p_ctoday = cal_sub.add_parser("today", help="List today's calendar events")
+    p_ctoday.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    p_cweek = cal_sub.add_parser("week", help="List next 7 days of calendar events")
+    p_cweek.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    p_clist = cal_sub.add_parser("list", help="List upcoming calendar events")
+    p_clist.add_argument(
+        "--days", type=int, default=DEFAULT_CAL_LIST_DAYS, help="Number of days ahead (1-365)"
+    )
+    p_clist.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    p_csearch = cal_sub.add_parser("search", help="Search calendar events")
+    p_csearch.add_argument("query", help="Search string")
+    p_csearch.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    p_contacts = sub.add_parser("contacts", help="Read-only contact queries via khard")
+    contacts_sub = p_contacts.add_subparsers(dest="contacts_command", required=True)
+
+    p_ksearch = contacts_sub.add_parser("search", help="Search local contacts")
+    p_ksearch.add_argument("query", help="Search query")
+    p_ksearch.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    return parser
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+    runner: SubprocessRunner = subprocess.run,
+    which: WhichFn = shutil.which,
+) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    effective_env = os.environ if env is None else env
+    want_json = "--json" in raw_argv
+
+    try:
+        _validate_no_forbidden_cli_tokens(raw_argv)
+    except PimPolicyError as exc:
+        if want_json:
+            print(json.dumps({"error": str(exc), "policy_violation": True}, ensure_ascii=False))
+        else:
+            print(f"local-pim policy error: {exc}", file=sys.stderr)
+        return 2
+
+    parser = build_parser()
+    try:
+        args = parser.parse_args(raw_argv)
+    except SystemExit as exc:
+        return int(exc.code) if isinstance(exc.code, int) else 2
+
+    paths = resolve_pim_paths(effective_env)
+    use_json = bool(getattr(args, "json", False))
+
+    try:
+        if args.command == "status":
+            res = cmd_status(paths=paths, which=which)
+            print(json.dumps(res, ensure_ascii=False) if use_json else _format_human_status(res))
+            return 0
+
+        if args.command == "sync":
+            res = cmd_sync(
+                paths=paths,
+                dry_run=bool(args.dry_run),
+                env=effective_env,
+                runner=runner,
+                which=which,
+            )
+            if use_json:
+                print(json.dumps(res, ensure_ascii=False))
+            elif res.get("skipped"):
+                print(f"PIM sync skipped: {res['reason']}")
+            else:
+                mode = "dry-run" if res.get("dry_run") else "complete"
+                print(res.get("stdout") or f"PIM sync {mode}.")
+            return 0
+
+        if args.command == "snapshot":
+            out_path = Path(args.out) if args.out else None
+            res = cmd_snapshot(
+                paths=paths,
+                out_path=out_path,
+                days=args.days,
+                mail_limit=args.mail_limit,
+                env=effective_env,
+                runner=runner,
+                which=which,
+            )
+            if use_json:
+                print(json.dumps(res, ensure_ascii=False))
+            elif res.get("skipped"):
+                print(f"PIM snapshot skipped (unconfigured): {res['snapshot_path']}")
+            else:
+                cal_n = len(res["calendar"]["upcoming"])
+                mail_n = len(res["mail"]["envelopes"])
+                contacts_n = res["contacts"]["count"]
+                print(
+                    f"PIM snapshot written to {res['snapshot_path']} "
+                    f"(events={cal_n}, mail={mail_n}, contacts={contacts_n})"
+                )
+            return 0
+
+        if args.command == "mail":
+            if args.mail_command == "list":
+                res = cmd_mail_list(
+                    paths=paths,
+                    account=args.account,
+                    folder=args.folder,
+                    limit=args.limit,
+                    env=effective_env,
+                    runner=runner,
+                    which=which,
+                )
+                print(
+                    json.dumps(res, ensure_ascii=False)
+                    if use_json
+                    else _format_human_envelopes(res)
+                )
+                return 0
+            if args.mail_command == "search":
+                res = cmd_mail_search(
+                    paths=paths,
+                    query=args.query,
+                    account=args.account,
+                    folder=args.folder,
+                    limit=args.limit,
+                    env=effective_env,
+                    runner=runner,
+                    which=which,
+                )
+                print(
+                    json.dumps(res, ensure_ascii=False)
+                    if use_json
+                    else _format_human_envelopes(res)
+                )
+                return 0
+            if args.mail_command == "read":
+                res = cmd_mail_read(
+                    paths=paths,
+                    message_id=args.id,
+                    account=args.account,
+                    folder=args.folder,
+                    env=effective_env,
+                    runner=runner,
+                    which=which,
+                )
+                print(
+                    json.dumps(res, ensure_ascii=False) if use_json else _format_human_message(res)
+                )
+                return 0
+
+        if args.command == "cal":
+            res = cmd_cal(
+                paths=paths,
+                action=args.cal_command,
+                query=getattr(args, "query", None),
+                days=getattr(args, "days", DEFAULT_CAL_LIST_DAYS),
+                env=effective_env,
+                runner=runner,
+                which=which,
+            )
+            print(json.dumps(res, ensure_ascii=False) if use_json else _format_human_events(res))
+            return 0
+
+        if args.command == "contacts" and args.contacts_command == "search":
+            res = cmd_contacts_search(
+                paths=paths,
+                query=args.query,
+                env=effective_env,
+                runner=runner,
+                which=which,
+            )
+            print(json.dumps(res, ensure_ascii=False) if use_json else _format_human_contacts(res))
+            return 0
+
+        raise PimPolicyError(f"Unsupported command '{args.command}'.")
+    except PimPolicyError as exc:
+        if use_json:
+            print(json.dumps({"error": str(exc), "policy_violation": True}, ensure_ascii=False))
+        else:
+            print(f"local-pim policy error: {exc}", file=sys.stderr)
+        return 2
+    except PimError as exc:
+        if use_json:
+            print(json.dumps({"error": str(exc), "configured": False}, ensure_ascii=False))
+        else:
+            print(f"local-pim error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

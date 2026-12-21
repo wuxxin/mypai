@@ -1,0 +1,54 @@
+description: "Periodic deterministic read-only local PIM sync and snapshot ingestion (0 LLM; graceful no-op when unconfigured)"
+schedule: "*/30 * * * *"
+overlap_policy: "latest"
+queue: cron-local
+worker_selector:
+  lane: local
+  lifeos: "true"
+  tier: cron
+
+env:
+  - LIFEOS_DIR: "${HOME}/.claude/LIFEOS"
+  - LIFEOS_CWD: "${HOME}/agent-private/lifeos"
+  - LIFEOS_CONFIG_DIR: "${HOME}/agent-private/lifeos"
+  - LIFEOS_NOTIFICATION_CHANNEL: headless
+
+handler_on:
+  failure:
+    run: |
+      set -euo pipefail
+      workflow-inform \
+        --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
+        --step failure \
+        --tier alert \
+        --title "⚠️ Workflow Failed: ${DAG_NAME:-pim-sync-local}" \
+        --body "Scheduled DAG \`${DAG_NAME:-pim-sync-local}\` run \`${DAG_RUN_ID:-unknown}\` failed (steps: \`${DAG_FAILED_STEPS:-unknown}\`)."
+
+steps:
+  - name: sync_pim_local
+    description: "Run deterministic local-pim sync when pimsync.conf is configured, no-op exit 0 otherwise"
+    timeout_sec: 150
+    run: |
+      set -euo pipefail
+      STATUS_JSON="$(local-pim status --json)"
+      SYNC_CONFIGURED="$(printf '%s' "${STATUS_JSON}" | python3 -c 'import json, sys; d = json.load(sys.stdin); print("1" if d.get("configured") and (d.get("domains") or {}).get("sync", {}).get("configured") else "0")')"
+      if [[ "${SYNC_CONFIGURED}" != "1" ]]; then
+          echo "local-pim sync unconfigured; no-op."
+          exit 0
+      fi
+      local-pim sync --json
+
+  - name: snapshot_pim_local
+    depends:
+      - sync_pim_local
+    description: "Deterministically write pre-ingested PIM state to $LIFEOS_CWD/PIM/state/latest.json (0 LLM)"
+    timeout_sec: 90
+    run: |
+      set -euo pipefail
+      STATUS_JSON="$(local-pim status --json)"
+      ANY_CONFIGURED="$(printf '%s' "${STATUS_JSON}" | python3 -c 'import json, sys; d = json.load(sys.stdin); print("1" if d.get("configured") else "0")')"
+      if [[ "${ANY_CONFIGURED}" != "1" ]]; then
+          echo "local-pim unconfigured; snapshot no-op."
+          exit 0
+      fi
+      local-pim snapshot --json

@@ -485,3 +485,81 @@ def test_confined_services_resolve_runtime_sockets_with_xdg_runtime_unset(
     headless_prof = sctl.build_effective_profile(mypai_cfg, profile_name="headless-agy")
     assert headless_prof.env["DBUS_SESSION_BUS_ADDRESS"] == expected_dbus
     assert [s.dst for s in headless_prof.expose_sockets] == [f"{expected_rt}/mypai/dbus-secrets"]
+
+
+def test_local_pim_secret_skill_and_mount_confinement() -> None:
+    """Enforce Phase 12 local-only PIM secret, skill, and mount confinement invariants."""
+    pim_secret_keys = {
+        "PIM_IMAP_PASSWORD",
+        "PIM_CALDAV_PASSWORD",
+        "PIM_CARDDAV_PASSWORD",
+    }
+    raw, mypai_cfg = _load_manifest("mypai.yml")
+
+    # 1. Zero PIM secrets in general.secrets, helpers, cloud profiles, mypai-dagu, or mypai-pulse
+    general_secrets = set((raw.get("general") or {}).get("secrets") or {})
+    assert general_secrets.isdisjoint(pim_secret_keys), (
+        f"PIM secrets must NEVER appear in general.secrets: {general_secrets & pim_secret_keys}"
+    )
+
+    for helper_name, helper_cfg in mypai_cfg.helpers.items():
+        assert set(helper_cfg.secrets.keys()).isdisjoint(pim_secret_keys), (
+            f"PIM secrets must NEVER appear in helpers.{helper_name}"
+        )
+
+    for forbidden_profile in ("antigravity-gui", "headless-agy"):
+        prof = sctl.build_effective_profile(mypai_cfg, profile_name=forbidden_profile)
+        assert set(prof.secrets.keys()).isdisjoint(pim_secret_keys), (
+            f"PIM secrets leaked into cloud profile '{forbidden_profile}': "
+            f"{set(prof.secrets.keys()) & pim_secret_keys}"
+        )
+
+    for forbidden_svc in ("mypai-dagu", "mypai-pulse"):
+        prof = sctl.build_effective_profile(mypai_cfg, service_name=forbidden_svc)
+        assert set(prof.secrets.keys()).isdisjoint(pim_secret_keys), (
+            f"PIM secrets leaked into service '{forbidden_svc}': "
+            f"{set(prof.secrets.keys()) & pim_secret_keys}"
+        )
+
+    # 2. PIM secrets declared ONLY with optional '?kpxc://' syntax in the 4 local-only targets
+    allowed_services = ("mypai-gateway", "mypai-dagu-local", "mypai-dagu-cron")
+    for svc_name in allowed_services:
+        prof = sctl.build_effective_profile(mypai_cfg, service_name=svc_name)
+        assert pim_secret_keys.issubset(set(prof.secrets.keys())), (
+            f"Service '{svc_name}' missing PIM secret placeholders: "
+            f"{pim_secret_keys - set(prof.secrets.keys())}"
+        )
+        for key in pim_secret_keys:
+            uri = prof.secrets[key]
+            assert sctl.SecretResolver.is_optional_uri(uri), (
+                f"Service '{svc_name}' PIM secret '{key}' must be optional ('?kpxc://...'): {uri!r}"
+            )
+            assert sctl.SecretResolver.normalize_uri(uri).startswith("kpxc://")
+
+    local_lifeos_prof = sctl.build_effective_profile(mypai_cfg, profile_name="local-lifeos")
+    assert pim_secret_keys.issubset(set(local_lifeos_prof.secrets.keys()))
+    for key in pim_secret_keys:
+        uri = local_lifeos_prof.secrets[key]
+        assert sctl.SecretResolver.is_optional_uri(uri)
+        assert sctl.SecretResolver.normalize_uri(uri).startswith("kpxc://")
+
+    # 3. Zero new sandbox mounts added for PIM (inherits mounts.private: [lifeos])
+    assert local_lifeos_prof.mounts.private == ["lifeos"]
+    for item in local_lifeos_prof.mounts.extra:
+        assert "PIM" not in str(item) and "pim" not in str(item).lower()
+
+    # 4. local-pim skill exists STRICTLY in omp/agent/skills/ (NEVER shared skills/ or gemini/)
+    omp_skill = REPO_ROOT / "omp" / "agent" / "skills" / "local-pim" / "SKILL.md"
+    assert omp_skill.is_file(), "omp/agent/skills/local-pim/SKILL.md is missing"
+    assert not (REPO_ROOT / "skills" / "local-pim").exists(), (
+        "local-pim skill must NEVER live in shared skills/"
+    )
+    assert not list((REPO_ROOT / "gemini").rglob("*local-pim*")), (
+        "local-pim skill/config must NEVER live in gemini/"
+    )
+
+    # 5. daily-digest.yaml has zero legacy static --lane assumptions
+    digest_text = (REPO_ROOT / "workflows" / "dagu" / "dags" / "daily-digest.yaml").read_text(
+        encoding="utf-8"
+    )
+    assert "--lane" not in digest_text, "Legacy --lane flag must be purged from daily-digest.yaml"
