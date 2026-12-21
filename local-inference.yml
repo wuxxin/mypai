@@ -44,7 +44,7 @@ hooks:
     - 'mkdir -p "$HOME/.local/bin" "$HOME/.config/mypai/inference" "$HOME/.local/sandbox/local-inference/.local/bin" "$HOME/.local/sandbox/local-inference/.local/share/mypai/src" "$HOME/.local/sandbox/local-inference/.config/mypai/inference" "$HOME/.local/sandbox/local-inference/.local/state/local-router" "$HOME/.local/sandbox/local-inference/.local/state/strata/spill"'
     - 'rm -rf "$HOME/.local/sandbox/local-inference/.local/share/mypai/src/mypai" && cp -rf "${LAUNCHER_INSTALL_SOURCE:-.}/src/mypai" "$HOME/.local/sandbox/local-inference/.local/share/mypai/src/mypai" && find "$HOME/.local/sandbox/local-inference/.local/share/mypai/src/mypai" -type d -name __pycache__ -exec rm -rf {} +'
     - 'if [ -d "${LAUNCHER_INSTALL_SOURCE:-.}/config/inference" ]; then cp -rf "${LAUNCHER_INSTALL_SOURCE:-.}/config/inference/." "$HOME/.config/mypai/inference/" && cp -rf "${LAUNCHER_INSTALL_SOURCE:-.}/config/inference/." "$HOME/.local/sandbox/local-inference/.config/mypai/inference/"; fi'
-    - 'for s in local-router strata-launcher kokoro-ctl local-download; do if [ -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/$s" ]; then cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/$s" "$HOME/.local/bin/$s" && chmod +x "$HOME/.local/bin/$s" && cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/$s" "$HOME/.local/sandbox/local-inference/.local/bin/$s" && chmod +x "$HOME/.local/sandbox/local-inference/.local/bin/$s"; fi; done'
+    - 'for s in local-router strata-launcher kokoro-ctl sherpa-stt-ctl local-download; do if [ -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/$s" ]; then cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/$s" "$HOME/.local/bin/$s" && chmod +x "$HOME/.local/bin/$s" && cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/$s" "$HOME/.local/sandbox/local-inference/.local/bin/$s" && chmod +x "$HOME/.local/sandbox/local-inference/.local/bin/$s"; fi; done'
     - 'if [ -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/strata-sleep-hook" ]; then cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/strata-sleep-hook" "$HOME/.local/bin/strata-sleep-hook" && chmod +x "$HOME/.local/bin/strata-sleep-hook"; fi'
 
 services:
@@ -284,33 +284,28 @@ services:
 
   local-stt:
     enabled: true
-    description: "Local Speech-to-Text Server (whisper-server, iGPU Vulkan0, :20090)"
-    cmd: /usr/bin/whisper-server
+    description: "Local Speech-to-Text Server (sherpa-onnx parakeet-tdt-0.6b-v3 CPU, :20090)"
+    cmd: $HOME/.local/bin/sherpa-stt-ctl
     args:
-      - "--model"
-      - "/data/public/machine-learning/models/speech-to-text/ggml-large-v3-turbo-q5_0.bin"
+      - "--server"
+      - "--model-dir"
+      - "/data/public/machine-learning/models/speech-to-text/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8"
       - "--host"
       - "127.0.0.1"
       - "--port"
       - "20090"
       - "--threads"
-      - "8"
-      - "--inference-path"
-      - "/v1/audio/transcriptions"
-      - "--convert"
-      - "--flash-attn"
-      - "--language"
-      - "auto"
-      - "--device"
-      - "0"
+      - "6"
+      - "--max-chunk-seconds"
+      - "30"
     workdir: $HOME
     slice: local-inference.slice
     capabilities:
-      hardware: true
+      hardware: false
+      ipc_share: false
     env:
-      ROCR_VISIBLE_DEVICES: ""
-      HIP_VISIBLE_DEVICES: ""
-      GGML_VK_VISIBLE_DEVICES: "0"
+      OMP_NUM_THREADS: "6"
+      OMP_WAIT_POLICY: "PASSIVE"
     mounts:
       extra:
         - src: /data/public/machine-learning
