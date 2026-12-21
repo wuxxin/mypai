@@ -51,6 +51,7 @@ ALLOWED_RESTART_UNITS: frozenset[str] = frozenset(
         "local-chat-strata.service",
         "local-tiny.service",
         "local-embedding.service",
+        "local-fim.service",
         "local-stt.service",
         "local-tts.service",
         "local-rerank.service",
