@@ -86,8 +86,34 @@ flowchart LR
 
 Least-privilege socket mounting keeps helper sockets strictly scoped to the consumers that need them (`helpers:` opt-in):
 
-- **`desktop-bridge.sock` (`$XDG_RUNTIME_DIR/mypai/desktop-bridge/desktop-bridge.sock`):** Exposed by `mypai-desktop-bridge` (which has zero keyring or `org.freedesktop.secrets` access) inside a dedicated `RuntimeDirectory=mypai/desktop-bridge` directory (`expose_sockets` mounts `$XDG_RUNTIME_DIR/mypai/desktop-bridge` rather than the socket file directly, avoiding file-level `BindPaths` startup/restart races) and mounted **only** into `mypai-gateway`. In addition to GNOME presence and `Urgency.CRITICAL` / GTK4 interactive UI, it serves `GET /v1/mypai` (`mypai.target` / `local-inference.target` units, timers, and slices), `GET /v1/proc` (`mypai.slice` / `local-inference.slice` cgroup process trees), and `GET /v1/inference-host` (pure-`sysfs` GPU VRAM/temp/busy + S3 sleep hook status), proxied at `:22085/v1/{mypai,proc,inference-host}` and rendered in the `🏠 MyPAI Control Plane (:22085)` Web UI.
+- **`desktop-bridge.sock` (`$XDG_RUNTIME_DIR/mypai/desktop-bridge/desktop-bridge.sock`):** Exposed by `mypai-desktop-bridge` (which has zero keyring or `org.freedesktop.secrets` access) inside a dedicated `RuntimeDirectory=mypai/desktop-bridge` directory (`expose_sockets` mounts `$XDG_RUNTIME_DIR/mypai/desktop-bridge` rather than the socket file directly, avoiding file-level `BindPaths` startup/restart races) and mounted **only** into `mypai-gateway`. In addition to GNOME presence and `Urgency.CRITICAL` / GTK4 interactive UI, it serves `GET /v1/mypai` (`mypai.target` / `local-inference.target` units, timers, and slices), `GET /v1/proc` (`mypai.slice` / `local-inference.slice` cgroup process trees), `GET /v1/inference-host` (pure-`sysfs` GPU VRAM/temp/busy + S3 sleep hook status), and `GET /v1/devices` (read-only GSConnect mobile device reachability and battery over host session D-Bus), proxied at `:22085/v1/{mypai,proc,inference-host,devices}` and rendered in the `🏠 MyPAI Control Plane (:22085)` Web UI (including `host.mobile_devices` on `/v1/overview`).
 - **`dbus-secrets.sock` (`$XDG_RUNTIME_DIR/mypai/dbus-secrets/dbus-secrets.sock`):** Exposed by `mypai-dbus-secrets-proxy` inside `RuntimeDirectory=mypai/dbus-secrets` (`expose_sockets` mounts `$XDG_RUNTIME_DIR/mypai/dbus-secrets`) using upstream `xdg-dbus-proxy` strictly filtered to `org.freedesktop.Secret.*` (and `org.freedesktop.DBus.{Properties,Introspectable}.*` on `org.freedesktop.secrets`, blocking `org.gnome.keyring.*` and all other session bus services), and mounted **only** into `mypai-dagu` and `profiles.headless-agy` (**never** `mypai-dagu-local` or `mypai-dagu-cron`). [`workflows/dagu/config.yaml`](../workflows/dagu/config.yaml) passes `DBUS_SESSION_BUS_ADDRESS`, `XDG_RUNTIME_DIR`, `MYPAI_ROUTER_CLIENT_ID`, and `MYPAI_PARENT_CALL_ID` in `env_passthrough` so Dagu steps executing `agy-call --workflow` inherit the `mypai-dbus-secrets-proxy` socket address.
+
+### GSConnect Mobile Integration (`gnome-shell-extension-gsconnect`)
+
+Host mobile reachability and battery telemetry run natively through GNOME Shell's **GSConnect** extension (`gsconnect@andyholmes.github.io`, Arch package `gnome-shell-extension-gsconnect`) rather than standalone `kdeconnectd` (do **not** install or enable `kdeconnectd`, which conflicts on UDP/TCP `1714–1764`).
+
+- **Declarative host setup (zero re-pairing):**
+
+  ```bash
+  sudo pacman -S --needed gnome-shell-extension-gsconnect
+  gnome-extensions enable gsconnect@andyholmes.github.io
+  ```
+
+- **Zero re-pairing guarantee:** GSConnect persists paired device TLS certificates and trust state in host dconf (`/org/gnome/shell/extensions/gsconnect/`) and `~/.config/gsconnect/`, completely outside MyPAI's sandboxes. Upgrading or reinstalling MyPAI manifests never touches GSConnect pairing state.
+- **Read-only host D-Bus contract (`src/mypai/desktop/gsconnect.py`):** `mypai-desktop-bridge` queries `org.gnome.Shell.Extensions.GSConnect` over host session D-Bus (`org.freedesktop.DBus.ObjectManager.GetManagedObjects` at `/org/gnome/Shell/Extensions/GSConnect` plus `org.gtk.Actions.Describe("battery")` for connected devices) with `NO_AUTOSTART` so disabled GSConnect is never spawned and `org.freedesktop.secrets` is never touched. If GSConnect is disabled or no devices are paired, `GET /v1/devices` fails safely with `available: false` or an empty `devices: []` list.
+- **Verification helper (host session):**
+
+  ```bash
+  python3 -m mypai.desktop.gsconnect --check
+  ```
+
+  Exits `0` when `gsconnect@andyholmes.github.io` is enabled and `org.gnome.Shell.Extensions.GSConnect` is reachable on the host session bus (reporting paired/connected device counts and live D-Bus metadata). Through Principal Gateway, verify the proxied endpoint with:
+
+  ```bash
+  curl -sf -H "Authorization: Bearer $PRINCIPAL_GATEWAY_TOKEN" \
+      http://127.0.0.1:22085/v1/devices | jq
+  ```
 
 ---
 
@@ -100,7 +126,7 @@ All local services use unprivileged ports in **`20000`–`29000`** (below Linux'
 | Port | Service | Status | Role |
 | ---: | :--- | :--- | :--- |
 | [`31337`](http://localhost:31337) | Pulse (`bun`, `mypai-pulse.service`, `mypai-core.slice`) | Active | Strictly hooks/observability HTTP server (`observability.ts`, VoiceServer, telemetry; job clocks retired to Dagu) |
-| [`22085`](http://localhost:22085/health) | `mypai-principal-gateway` (`mypai-gateway.service`, `mypai-io.slice`) | Active | Deterministic Principal I/O (GNOME Desktop + Signal), desktop bridge client (`/v1/mypai`, `/v1/proc`, `/v1/inference-host`), `InferenceEventBridge` (`:21080/v1/events` → `"inference"` SSE), Track 2 presence/delegated routing, `PARKED` queue, Work Board JIT dispatcher, turn telemetry (`/v1/telemetry/turns`), `🏠 MyPAI Control Plane (:22085)` (7-tab `/ui`), generic named sessions (`0 MiB` when `idle`) |
+| [`22085`](http://localhost:22085/health) | `mypai-principal-gateway` (`mypai-gateway.service`, `mypai-io.slice`) | Active | Deterministic Principal I/O (GNOME Desktop + Signal), desktop bridge client (`/v1/mypai`, `/v1/proc`, `/v1/inference-host`, `/v1/devices`), `InferenceEventBridge` (`:21080/v1/events` → `"inference"` SSE), Track 2 presence/delegated routing, `PARKED` queue, Work Board JIT dispatcher, turn telemetry (`/v1/telemetry/turns`), `🏠 MyPAI Control Plane (:22085)` (7-tab `/ui`), generic named sessions (`0 MiB` when `idle`) |
 | [`22080`](http://localhost:22080/dagu) | `Dagu` `v2.29.2` (`mypai-dagu.service`, `mypai-dagu-local.service`, `mypai-dagu-cron.service`, `mypai-workflows.slice`) | Active | Workflow engine (`experimental_connections: false`) with native `base_path: "/dagu"` (Web UI, REST `/dagu/api/v1`, built-in `/dagu/mcp`), 7 queues (`cron-local`, `intake-local`, `exec-local`, `plan-cloud`, `build-cloud`, `verify-cloud`, `ship-serial`) across 18 DAGs; proxied with gateway UI auth at `:22085/dagu/` |
 | `5432` | PostgreSQL 18 (`pgvector` + `pgroonga`) | Active | `mypai_gateway` state (`001`–`010`: approvals, asks, informs, dedup, hybrid RRF chat recall, UI sessions, turn telemetry, Work Board cards/evidence/events) |
 

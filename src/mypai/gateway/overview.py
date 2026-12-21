@@ -434,6 +434,7 @@ async def build_overview(
     mypai_procs: dict[str, Any] | None = None
     local_inference_procs: dict[str, Any] | None = None
     inference_host: dict[str, Any] | None = None
+    mobile_devices: dict[str, Any] | None = None
 
     if probe_external:
         dagu_auth = (
@@ -476,6 +477,11 @@ async def build_overview(
             if bridge is not None
             else _empty_none()
         )
+        devices_coro = (
+            _bridge_optional_get(bridge, "get_devices", "/v1/devices")
+            if bridge is not None
+            else _empty_none()
+        )
 
         async with httpx.AsyncClient(timeout=httpx.Timeout(1.5, connect=0.8)) as client:
             probes = await asyncio.gather(
@@ -501,6 +507,7 @@ async def build_overview(
                 _probe_http(client, router_status_url)
                 if include_host
                 else _probe_http_placeholder(),
+                devices_coro,
                 return_exceptions=True,
             )
         if isinstance(probes[0], dict):
@@ -531,6 +538,8 @@ async def build_overview(
             router_usage_probe = probes[12]
         if isinstance(probes[13], dict):
             router_status_probe = probes[13]
+        if isinstance(probes[14], dict):
+            mobile_devices = probes[14]
 
     # Collect open approvals, asks, informs, and recent gateway events
     open_approvals: list[dict[str, Any]] = []
@@ -959,6 +968,7 @@ async def build_overview(
         "local_inference_procs": local_inference_procs,
         "inference_host": inference_host,
         "inference_router": inference_router,
+        "mobile_devices": mobile_devices,
     }
 
     return {
