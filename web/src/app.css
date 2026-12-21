@@ -1,13 +1,41 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
 @layer base {
   :root {
+    color-scheme: light dark;
+    --surface-page: light-dark(#f8fafc, #020617);
+    --surface-card: light-dark(#ffffff, #0f172a);
+    --text-primary: light-dark(#0f172a, #f1f5f9);
+    --text-heading: light-dark(#020617, #f8fafc);
+    --text-muted: light-dark(#475569, #94a3b8);
+    --prose-body: light-dark(#1e293b, #e2e8f0);
+    --prose-code-bg: light-dark(rgba(241, 245, 249, 0.95), rgba(30, 41, 59, 0.9));
+    --prose-code-border: light-dark(rgba(203, 213, 225, 0.9), rgba(51, 65, 85, 0.7));
+    --prose-code-text: light-dark(#0369a1, #7dd3fc);
+    --prose-pre-bg: light-dark(#f1f5f9, rgba(2, 6, 23, 0.9));
+    --prose-pre-border: light-dark(rgba(203, 213, 225, 0.95), rgba(51, 65, 85, 0.8));
+    --prose-pre-text: light-dark(#0f172a, #e2e8f0);
+    --prose-link: light-dark(#0284c7, #38bdf8);
+    --prose-th-bg: light-dark(#f1f5f9, rgba(15, 23, 42, 0.85));
+    --prose-th-text: light-dark(#334155, #cbd5e1);
+    --prose-cell-border: light-dark(rgba(203, 213, 225, 0.9), rgba(51, 65, 85, 0.8));
+    --scrollbar-track: transparent;
+    --scrollbar-thumb: light-dark(rgba(100, 116, 139, 0.45), rgba(71, 85, 105, 0.65));
+    --scrollbar-thumb-hover: light-dark(rgba(71, 85, 105, 0.7), rgba(100, 116, 139, 0.85));
+  }
+
+  html.light {
+    color-scheme: light;
+  }
+
+  html.dark {
     color-scheme: dark;
   }
 
   body {
-    background-color: #020617;
-    color: #f1f5f9;
+    background-color: var(--surface-page);
+    color: var(--text-primary);
     font-family:
       ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
       "Helvetica Neue", Arial, sans-serif;
@@ -26,14 +54,14 @@
 .md-prose {
   font-size: 0.875rem;
   line-height: 1.6;
-  color: #e2e8f0;
+  color: var(--prose-body);
   word-break: break-word;
 }
 .md-prose h1,
 .md-prose h2,
 .md-prose h3,
 .md-prose h4 {
-  color: #f8fafc;
+  color: var(--text-heading);
   font-weight: 600;
   margin-top: 1rem;
   margin-bottom: 0.4rem;
@@ -67,16 +95,16 @@
   margin-bottom: 0.2rem;
 }
 .md-prose code {
-  background: rgba(30, 41, 59, 0.9);
-  border: 1px solid rgba(51, 65, 85, 0.7);
+  background: var(--prose-code-bg);
+  border: 1px solid var(--prose-code-border);
   border-radius: 0.3rem;
   padding: 0.1rem 0.35rem;
   font-size: 0.8em;
-  color: #7dd3fc;
+  color: var(--prose-code-text);
 }
 .md-prose pre {
-  background: rgba(2, 6, 23, 0.9);
-  border: 1px solid rgba(51, 65, 85, 0.8);
+  background: var(--prose-pre-bg);
+  border: 1px solid var(--prose-pre-border);
   border-radius: 0.5rem;
   padding: 0.75rem 0.9rem;
   overflow-x: auto;
@@ -86,16 +114,16 @@
   background: transparent;
   border: none;
   padding: 0;
-  color: #e2e8f0;
+  color: var(--prose-pre-text);
 }
 .md-prose blockquote {
-  border-left: 3px solid #38bdf8;
+  border-left: 3px solid var(--prose-link);
   padding-left: 0.75rem;
-  color: #94a3b8;
+  color: var(--text-muted);
   margin: 0.5rem 0;
 }
 .md-prose a {
-  color: #38bdf8;
+  color: var(--prose-link);
   text-decoration: underline;
   text-underline-offset: 2px;
 }
@@ -107,27 +135,37 @@
 }
 .md-prose th,
 .md-prose td {
-  border: 1px solid rgba(51, 65, 85, 0.8);
+  border: 1px solid var(--prose-cell-border);
   padding: 0.35rem 0.55rem;
   text-align: left;
 }
 .md-prose th {
-  background: rgba(15, 23, 42, 0.85);
-  color: #cbd5e1;
+  background: var(--prose-th-bg);
+  color: var(--prose-th-text);
 }
 
 /* Custom subtle scrollbars for Kanban columns & panels */
-.thin-scroll::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+.thin-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
 }
-.thin-scroll::-webkit-scrollbar-track {
-  background: transparent;
-}
-.thin-scroll::-webkit-scrollbar-thumb {
-  background: rgba(71, 85, 105, 0.65);
-  border-radius: 9999px;
-}
-.thin-scroll::-webkit-scrollbar-thumb:hover {
-  background: rgba(100, 116, 139, 0.85);
+
+@supports not (scrollbar-color: auto) {
+  .thin-scroll {
+    scrollbar-width: auto;
+  }
+  .thin-scroll::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  .thin-scroll::-webkit-scrollbar-track {
+    background: var(--scrollbar-track);
+  }
+  .thin-scroll::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+    border-radius: 9999px;
+  }
+  .thin-scroll::-webkit-scrollbar-thumb:hover {
+    background: var(--scrollbar-thumb-hover);
+  }
 }

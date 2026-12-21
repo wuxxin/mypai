@@ -32,16 +32,16 @@
   <div class="flex flex-wrap items-center justify-between gap-3">
     <div>
       <div class="flex items-center gap-2">
-        <h1 class="text-lg font-semibold tracking-tight text-slate-100">
+        <h1 class="text-lg font-semibold tracking-tight text-slate-900 dark:text-slate-100">
           Personal Information (PIM)
         </h1>
         <span
-          class="rounded-full border border-slate-700 bg-slate-800/90 px-2 py-0.5 text-[10px] font-semibold tracking-wide text-slate-300 uppercase"
+          class="rounded-full border border-slate-300 bg-slate-100 px-2 py-0.5 text-[10px] font-semibold tracking-wide text-slate-700 uppercase dark:border-slate-700 dark:bg-slate-800/90 dark:text-slate-300"
         >
           Read-Only
         </span>
       </div>
-      <p class="text-xs text-slate-400">
+      <p class="text-xs text-slate-600 dark:text-slate-400">
         Zero-LLM local calendar agenda and inbox envelope headers via authenticated session.
       </p>
     </div>
@@ -49,27 +49,27 @@
     <div class="flex flex-wrap items-center gap-2 text-xs">
       {#if pim?.stale}
         <span
-          class="rounded-full border border-amber-500/50 bg-amber-500/15 px-2.5 py-1 font-semibold text-amber-200"
+          class="rounded-full border border-amber-500/50 bg-amber-500/15 px-2.5 py-1 font-semibold text-amber-800 dark:text-amber-200"
         >
           Snapshot Stale
         </span>
       {/if}
       {#if pim?.in_meeting}
         <span
-          class="rounded-full border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 font-medium text-amber-200"
+          class="rounded-full border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 font-medium text-amber-800 dark:text-amber-200"
         >
           In Meeting
         </span>
       {/if}
       {#if pim?.generated_at}
-        <span class="text-[11px] text-slate-400">
+        <span class="text-[11px] text-slate-600 dark:text-slate-400">
           Updated {fmtRelativeTime(pim.generated_at)}
         </span>
       {/if}
       <button
         type="button"
         onclick={() => void appStore.refreshPim()}
-        class="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800"
+        class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
       >
         {appStore.pimLoading ? 'Refreshing…' : 'Refresh'}
       </button>
@@ -77,13 +77,15 @@
   </div>
 
   {#if appStore.pimError}
-    <div class="rounded-xl border border-rose-500/40 bg-rose-500/10 p-4 text-xs text-rose-200">
+    <div class="rounded-xl border border-rose-500/40 bg-rose-500/10 p-4 text-xs text-rose-700 dark:text-rose-200">
       {appStore.pimError}
     </div>
   {:else if pim && !pim.configured}
-    <div class="rounded-xl border border-dashed border-slate-800 bg-slate-900/40 p-10 text-center">
-      <div class="text-sm font-medium text-slate-200">PIM snapshot not configured</div>
-      <p class="mt-1 text-xs text-slate-400">
+    <div class="rounded-xl border border-dashed border-slate-300 bg-white/70 p-10 text-center dark:border-slate-800 dark:bg-slate-900/40">
+      <div class="text-sm font-medium text-slate-800 dark:text-slate-200">
+        PIM snapshot not configured
+      </div>
+      <p class="mt-1 text-xs text-slate-600 dark:text-slate-400">
         Waiting for local-pim to publish <code>$LIFEOS_CWD/PIM/state/latest.json</code>.
       </p>
     </div>
@@ -93,13 +95,13 @@
       <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
         {#if pim.active_event}
           <div class="rounded-xl border border-amber-500/40 bg-amber-500/10 p-4">
-            <div class="text-[11px] font-semibold tracking-wide text-amber-300 uppercase">
+            <div class="text-[11px] font-semibold tracking-wide text-amber-800 uppercase dark:text-amber-300">
               Happening Now
             </div>
-            <div class="mt-1 text-sm font-semibold text-slate-100">
+            <div class="mt-1 text-sm font-semibold text-slate-900 dark:text-slate-100">
               {eventTitle(pim.active_event)}
             </div>
-            <div class="mt-1 text-xs text-amber-100/80">
+            <div class="mt-1 text-xs text-amber-900/80 dark:text-amber-100/80">
               {eventTimeRange(pim.active_event)}
               {#if pim.active_event.calendar}
                 · {pim.active_event.calendar}
@@ -114,19 +116,19 @@
         {#if pim.next_event}
           <div class="rounded-xl border border-sky-500/35 bg-sky-500/10 p-4">
             <div class="flex items-center justify-between">
-              <span class="text-[11px] font-semibold tracking-wide text-sky-300 uppercase">
+              <span class="text-[11px] font-semibold tracking-wide text-sky-700 uppercase dark:text-sky-300">
                 Up Next
               </span>
               {#if pim.next_event_in_minutes !== null && pim.next_event_in_minutes !== undefined}
-                <span class="rounded-full bg-sky-500/20 px-2 py-0.5 font-mono text-[11px] text-sky-200">
+                <span class="rounded-full bg-sky-500/20 px-2 py-0.5 font-mono text-[11px] text-sky-800 dark:text-sky-200">
                   in {pim.next_event_in_minutes}m
                 </span>
               {/if}
             </div>
-            <div class="mt-1 text-sm font-semibold text-slate-100">
+            <div class="mt-1 text-sm font-semibold text-slate-900 dark:text-slate-100">
               {eventTitle(pim.next_event)}
             </div>
-            <div class="mt-1 text-xs text-sky-100/80">
+            <div class="mt-1 text-xs text-sky-900/80 dark:text-sky-100/80">
               {eventTimeRange(pim.next_event)}
               {#if pim.next_event.calendar}
                 · {pim.next_event.calendar}
@@ -141,7 +143,7 @@
     {/if}
 
     {#if errorEntries.length > 0}
-      <div class="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-200">
+      <div class="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-200">
         {#each errorEntries as [source, msg] (source)}
           <div><strong>{source}:</strong> {msg}</div>
         {/each}
@@ -151,10 +153,10 @@
     <!-- Two-Column Agenda + Read-Only Inbox -->
     <div class="grid grid-cols-1 gap-5 lg:grid-cols-2">
       <!-- Agenda Panel -->
-      <div class="rounded-xl border border-slate-800 bg-slate-900/75 p-4">
+      <div class="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900/75">
         <div class="mb-3 flex items-center justify-between">
-          <h2 class="text-sm font-semibold text-slate-100">Agenda</h2>
-          <span class="text-[11px] text-slate-400">
+          <h2 class="text-sm font-semibold text-slate-900 dark:text-slate-100">Agenda</h2>
+          <span class="text-[11px] text-slate-600 dark:text-slate-400">
             {todayEvents.length} today · {upcomingEvents.length} next 7d
           </span>
         </div>
@@ -162,26 +164,28 @@
         <div class="space-y-4">
           <!-- Today -->
           <div>
-            <h3 class="mb-2 text-[11px] font-semibold tracking-wide text-slate-400 uppercase">
+            <h3 class="mb-2 text-[11px] font-semibold tracking-wide text-slate-600 uppercase dark:text-slate-400">
               Today
             </h3>
             {#if todayEvents.length === 0}
-              <p class="rounded-lg border border-dashed border-slate-800 py-4 text-center text-xs text-slate-500">
+              <p class="rounded-lg border border-dashed border-slate-300 py-4 text-center text-xs text-slate-500 dark:border-slate-800">
                 No events scheduled for today.
               </p>
             {:else}
               <div class="space-y-2">
                 {#each todayEvents as ev, idx (idx)}
-                  <div class="rounded-lg border border-slate-800 bg-slate-950/70 p-3">
+                  <div class="rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950/70">
                     <div class="flex items-start justify-between gap-2">
-                      <span class="text-xs font-semibold text-slate-100">{eventTitle(ev)}</span>
-                      <span class="shrink-0 font-mono text-[11px] text-sky-300">
+                      <span class="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                        {eventTitle(ev)}
+                      </span>
+                      <span class="shrink-0 font-mono text-[11px] text-sky-700 dark:text-sky-300">
                         {eventTimeRange(ev)}
                       </span>
                     </div>
-                    <div class="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-slate-400">
+                    <div class="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-slate-600 dark:text-slate-400">
                       {#if ev.calendar}
-                        <span class="rounded bg-slate-800 px-1.5 py-0.2 text-slate-300">
+                        <span class="rounded bg-slate-200 px-1.5 py-0.2 text-slate-700 dark:bg-slate-800 dark:text-slate-300">
                           {ev.calendar}
                         </span>
                       {/if}
@@ -197,26 +201,28 @@
 
           <!-- Next 7 Days -->
           <div>
-            <h3 class="mb-2 text-[11px] font-semibold tracking-wide text-slate-400 uppercase">
+            <h3 class="mb-2 text-[11px] font-semibold tracking-wide text-slate-600 uppercase dark:text-slate-400">
               Next 7 Days
             </h3>
             {#if upcomingEvents.length === 0}
-              <p class="rounded-lg border border-dashed border-slate-800 py-4 text-center text-xs text-slate-500">
+              <p class="rounded-lg border border-dashed border-slate-300 py-4 text-center text-xs text-slate-500 dark:border-slate-800">
                 No upcoming events in the next 7 days.
               </p>
             {:else}
               <div class="space-y-1.5">
                 {#each upcomingEvents as ev, idx (idx)}
                   <div
-                    class="flex items-start justify-between gap-3 rounded-lg border border-slate-800/80 bg-slate-950/50 px-3 py-2 text-xs"
+                    class="flex items-start justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs dark:border-slate-800/80 dark:bg-slate-950/50"
                   >
                     <div class="min-w-0">
-                      <div class="truncate font-medium text-slate-200">{eventTitle(ev)}</div>
-                      <div class="mt-0.5 text-[11px] text-slate-400">
+                      <div class="truncate font-medium text-slate-800 dark:text-slate-200">
+                        {eventTitle(ev)}
+                      </div>
+                      <div class="mt-0.5 text-[11px] text-slate-600 dark:text-slate-400">
                         {ev.calendar ?? 'Calendar'}{ev.location ? ` · ${ev.location}` : ''}
                       </div>
                     </div>
-                    <span class="shrink-0 font-mono text-[11px] text-slate-400">
+                    <span class="shrink-0 font-mono text-[11px] text-slate-600 dark:text-slate-400">
                       {ev.all_day ? fmtShortDateTime(ev.start).split(',')[0] : fmtShortDateTime(ev.start)}
                     </span>
                   </div>
@@ -227,42 +233,42 @@
         </div>
       </div>
 
-      <!-- Inbox Panel (Strictly Read-Only — ZERO reply/delete/flag buttons) -->
-      <div class="rounded-xl border border-slate-800 bg-slate-900/75 p-4">
+      <!-- Inbox Panel (Strictly Read-Only — ZERO action buttons) -->
+      <div class="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900/75">
         <div class="mb-3 flex items-center justify-between">
           <div class="flex items-center gap-2">
-            <h2 class="text-sm font-semibold text-slate-100">Inbox</h2>
+            <h2 class="text-sm font-semibold text-slate-900 dark:text-slate-100">Inbox</h2>
             <span
-              class="rounded-full border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 text-[11px] font-semibold text-sky-200"
+              class="rounded-full border border-sky-500/40 bg-sky-500/10 px-2 py-0.5 text-[11px] font-semibold text-sky-700 dark:bg-sky-500/15 dark:text-sky-200"
             >
               {pim.mail?.unread_count ?? 0} unread
             </span>
           </div>
           {#if pim.contacts?.count}
-            <span class="text-[11px] text-slate-400">{pim.contacts.count} contacts</span>
+            <span class="text-[11px] text-slate-600 dark:text-slate-400">{pim.contacts.count} contacts</span>
           {/if}
         </div>
 
         {#if envelopes.length === 0}
-          <p class="rounded-lg border border-dashed border-slate-800 py-8 text-center text-xs text-slate-500">
+          <p class="rounded-lg border border-dashed border-slate-300 py-8 text-center text-xs text-slate-500 dark:border-slate-800">
             No recent mail envelopes in snapshot.
           </p>
         {:else}
-          <div class="divide-y divide-slate-800/80 overflow-hidden rounded-lg border border-slate-800 bg-slate-950/60">
+          <div class="divide-y divide-slate-200 overflow-hidden rounded-lg border border-slate-200 bg-slate-50 dark:divide-slate-800/80 dark:border-slate-800 dark:bg-slate-950/60">
             {#each envelopes as env, idx (env.id ?? idx)}
               <div class="px-3.5 py-2.5">
                 <div class="flex items-start justify-between gap-2">
                   <div class="flex min-w-0 items-center gap-2">
                     {#if mailIsUnread(env)}
                       <span
-                        class="h-2 w-2 shrink-0 rounded-full bg-sky-400"
+                        class="h-2 w-2 shrink-0 rounded-full bg-sky-500 dark:bg-sky-400"
                         title="Unread"
                       ></span>
                     {/if}
                     <span
                       class="truncate text-xs {mailIsUnread(env)
-                        ? 'font-semibold text-slate-100'
-                        : 'font-medium text-slate-300'}"
+                        ? 'font-semibold text-slate-900 dark:text-slate-100'
+                        : 'font-medium text-slate-700 dark:text-slate-300'}"
                     >
                       {env.subject || '(No subject)'}
                     </span>
@@ -271,10 +277,10 @@
                     {fmtShortDateTime(env.date ?? env.received_at)}
                   </span>
                 </div>
-                <div class="mt-0.5 flex items-center justify-between gap-2 text-[11px] text-slate-400">
+                <div class="mt-0.5 flex items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-slate-400">
                   <span class="truncate">{env.from || env.sender || 'Unknown sender'}</span>
                   {#if env.folder || env.mailbox}
-                    <span class="shrink-0 rounded bg-slate-800 px-1.5 py-0.2 text-[10px] text-slate-400">
+                    <span class="shrink-0 rounded bg-slate-200 px-1.5 py-0.2 text-[10px] text-slate-600 dark:bg-slate-800 dark:text-slate-400">
                       {env.folder || env.mailbox}
                     </span>
                   {/if}

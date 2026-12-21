@@ -37,7 +37,6 @@
   // Sessions & Telemetry state
   let selectedSessionFilter = $state<string | null>(null);
   let telemetryFilter = $state<'all' | 'rpc' | 'oneoffs'>('all');
-  let telemetryView = $state<'flat' | 'tree'>('flat');
 
   // Processes filter
   let procsFilter = $state<'all' | 'mypai' | 'inference'>('all');
@@ -49,7 +48,7 @@
 
   $effect(() => {
     if (appStore.highlightCallId && appStore.drawerTab === 'sessions') {
-      telemetryView = 'tree';
+      appStore.drawerTelemetryView = 'tree';
       telemetryFilter = 'all';
     }
   });
@@ -82,6 +81,16 @@
   const gpus = $derived(infHost?.gpus ?? []);
   const devicesSnap = $derived(appStore.overview?.host?.mobile_devices ?? null);
   const devices = $derived(devicesSnap?.devices ?? []);
+
+  function isAgentRunning(ag: { busy?: boolean; status?: string }): boolean {
+    const st = String(ag.status ?? '').toLowerCase();
+    return Boolean(ag.busy) || st === 'running' || st === 'busy' || st === 'working';
+  }
+
+  function isAgentReady(ag: { status?: string }): boolean {
+    const st = String(ag.status ?? '').toLowerCase();
+    return st === 'active' || st === 'ready' || st === 'idle' || st === 'awake';
+  }
 
   function gpuVramStats(g: GpuTelemetry): { usedMib: number; totalMib: number; pct: number } {
     const usedMib =
@@ -174,19 +183,19 @@
     role="dialog"
     aria-modal="true"
     aria-label="System Diagnostics Drawer"
-    class="fixed inset-0 z-40 flex justify-end bg-slate-950/70 backdrop-blur-sm"
+    class="fixed inset-0 z-40 flex justify-end bg-slate-900/40 backdrop-blur-sm dark:bg-slate-950/70"
   >
     <div
-      class="flex h-full w-full max-w-4xl flex-col border-l border-slate-800 bg-slate-900 shadow-2xl"
+      class="flex h-full w-full max-w-4xl flex-col border-l border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-slate-900"
     >
       <!-- Drawer Header -->
-      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 px-4 py-3">
+      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-4 py-3 dark:border-slate-800">
         <div class="flex items-center gap-2">
-          <h2 class="text-sm font-semibold text-slate-100">System Drawer</h2>
+          <h2 class="text-sm font-semibold text-slate-900 dark:text-slate-100">System Drawer</h2>
           <button
             type="button"
             onclick={() => void appStore.refreshOverview(true)}
-            class="rounded-md border border-slate-700 bg-slate-950 px-2 py-0.5 text-[11px] text-slate-300 hover:bg-slate-800"
+            class="rounded-md border border-slate-300 bg-slate-50 px-2 py-0.5 text-[11px] text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:bg-slate-800"
           >
             Refresh Host
           </button>
@@ -194,24 +203,27 @@
         <button
           type="button"
           onclick={() => appStore.closeDrawer()}
-          class="rounded-lg border border-slate-700 px-2.5 py-1 text-xs text-slate-300 hover:bg-slate-800 hover:text-white"
+          class="rounded-lg border border-slate-300 px-2.5 py-1 text-xs text-slate-700 hover:bg-slate-100 hover:text-slate-950 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white"
         >
           Close
         </button>
       </div>
 
       <!-- Drawer Tabs -->
-      <div class="flex gap-1 overflow-x-auto border-b border-slate-800 bg-slate-950/60 px-4 py-2">
+      <div class="flex gap-1 overflow-x-auto border-b border-slate-200 bg-slate-50/90 px-4 py-2 dark:border-slate-800 dark:bg-slate-950/60">
         {#each tabs as tab (tab.key)}
           <button
             type="button"
             onclick={() => (appStore.drawerTab = tab.key)}
-            class="shrink-0 rounded-lg px-3 py-1.5 text-xs font-medium transition {appStore.drawerTab ===
+            class="inline-flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition {appStore.drawerTab ===
             tab.key
-              ? 'bg-sky-500/20 text-sky-100 ring-1 ring-sky-400/40'
-              : 'text-slate-400 hover:bg-slate-800 hover:text-slate-200'}"
+              ? 'bg-sky-500/15 text-sky-700 ring-1 ring-sky-500/40 dark:bg-sky-500/20 dark:text-sky-100 dark:ring-sky-400/40'
+              : 'text-slate-600 hover:bg-slate-200/70 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200'}"
           >
-            {tab.label}
+            <span>{tab.label}</span>
+            {#if tab.key === 'sessions' && appStore.activeRuns.total_running > 0}
+              <span class="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400"></span>
+            {/if}
           </button>
         {/each}
       </div>
@@ -221,16 +233,26 @@
         <!-- TAB 1: SESSIONS & TELEMETRY -->
         {#if appStore.drawerTab === 'sessions'}
           <div class="space-y-4">
-            <div class="rounded-xl border border-slate-800 bg-slate-950/60">
-              <div class="flex items-center justify-between border-b border-slate-800 px-3.5 py-2.5 text-xs">
-                <span class="font-semibold text-slate-200">
-                  Active Agents & Sessions ({appStore.overview?.agents.length ?? 0})
-                </span>
+            <div class="rounded-xl border border-slate-200 bg-slate-50/70 dark:border-slate-800 dark:bg-slate-950/60">
+              <div class="flex items-center justify-between border-b border-slate-200 px-3.5 py-2.5 text-xs dark:border-slate-800">
+                <div class="flex items-center gap-2">
+                  <span class="font-semibold text-slate-800 dark:text-slate-200">
+                    Active Agents & Sessions ({appStore.overview?.agents.length ?? 0})
+                  </span>
+                  {#if appStore.activeRuns.busy_sessions > 0}
+                    <span
+                      class="inline-flex items-center gap-1 rounded-full border border-emerald-500/60 bg-emerald-500/20 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 ring-1 ring-emerald-400/40 shadow-[0_0_12px_rgba(16,185,129,0.28)] dark:text-emerald-300"
+                    >
+                      <span class="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400"></span>
+                      <span>{appStore.activeRuns.busy_sessions} busy</span>
+                    </span>
+                  {/if}
+                </div>
                 {#if selectedSessionFilter}
                   <button
                     type="button"
                     onclick={() => (selectedSessionFilter = null)}
-                    class="text-sky-300 hover:underline"
+                    class="text-sky-700 hover:underline dark:text-sky-300"
                   >
                     Clear filter ({selectedSessionFilter})
                   </button>
@@ -239,7 +261,7 @@
 
               <div class="overflow-x-auto">
                 <table class="w-full text-left text-xs">
-                  <thead class="border-b border-slate-800 text-[11px] text-slate-400">
+                  <thead class="border-b border-slate-200 text-[11px] text-slate-500 dark:border-slate-800 dark:text-slate-400">
                     <tr>
                       <th class="px-3 py-2">Session</th>
                       <th class="px-3 py-2">Type</th>
@@ -249,7 +271,7 @@
                       <th class="px-3 py-2">Turns</th>
                     </tr>
                   </thead>
-                  <tbody class="divide-y divide-slate-800/70">
+                  <tbody class="divide-y divide-slate-200 dark:divide-slate-800/70">
                     {#if !appStore.overview?.agents.length}
                       <tr>
                         <td colspan="6" class="px-3 py-5 text-center text-slate-500">
@@ -264,33 +286,43 @@
                               selectedSessionFilter === (ag.session_id || ag.id)
                                 ? null
                                 : ag.session_id || ag.id)}
-                          class="cursor-pointer transition hover:bg-slate-800/50 {selectedSessionFilter ===
+                          class="cursor-pointer transition hover:bg-slate-100 dark:hover:bg-slate-800/50 {selectedSessionFilter ===
                           (ag.session_id || ag.id)
-                            ? 'bg-sky-500/15'
-                            : ''}"
+                            ? 'bg-sky-500/10 dark:bg-sky-500/15'
+                            : isAgentRunning(ag)
+                              ? 'bg-emerald-500/5 dark:bg-emerald-500/10'
+                              : ''}"
                         >
                           <td class="px-3 py-2">
-                            <div class="font-medium text-slate-100">
+                            <div class="font-medium text-slate-900 dark:text-slate-100">
                               {ag.session_title || ag.title || ag.id}
                             </div>
                             {#if ag.session_id}
                               <div class="font-mono text-[10px] text-slate-500">{ag.session_id}</div>
                             {/if}
                           </td>
-                          <td class="px-3 py-2 text-slate-300">{ag.type}</td>
-                          <td class="px-3 py-2 text-slate-400">{ag.llm || '—'}</td>
+                          <td class="px-3 py-2 text-slate-700 dark:text-slate-300">{ag.type}</td>
+                          <td class="px-3 py-2 text-slate-600 dark:text-slate-400">{ag.llm || '—'}</td>
                           <td class="px-3 py-2">
-                            <span
-                              class="rounded-full border px-1.5 py-0.2 text-[10px] {ag.status ===
-                                'active' || ag.status === 'running'
-                                ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-200'
-                                : 'border-slate-700 bg-slate-800 text-slate-300'}"
-                            >
-                              {ag.status}
-                            </span>
+                            {#if isAgentRunning(ag)}
+                              <span
+                                class="inline-flex items-center gap-1 rounded-full border border-emerald-500/60 bg-emerald-500/20 px-2 py-0.2 text-[10px] font-semibold text-emerald-700 ring-1 ring-emerald-400/40 shadow-[0_0_12px_rgba(16,185,129,0.28)] dark:text-emerald-300"
+                              >
+                                <span class="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400"></span>
+                                <span>{ag.status || 'running'}</span>
+                              </span>
+                            {:else}
+                              <span
+                                class="rounded-full border px-1.5 py-0.2 text-[10px] {isAgentReady(ag)
+                                  ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-200'
+                                  : 'border-slate-300 bg-slate-100 text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'}"
+                              >
+                                {ag.status}
+                              </span>
+                            {/if}
                           </td>
-                          <td class="px-3 py-2 font-mono text-slate-400">{ag.pid ?? '—'}</td>
-                          <td class="px-3 py-2 font-mono text-slate-400">{ag.turn_count ?? '—'}</td>
+                          <td class="px-3 py-2 font-mono text-slate-600 dark:text-slate-400">{ag.pid ?? '—'}</td>
+                          <td class="px-3 py-2 font-mono text-slate-600 dark:text-slate-400">{ag.turn_count ?? '—'}</td>
                         </tr>
                       {/each}
                     {/if}
@@ -300,20 +332,20 @@
             </div>
 
             <!-- Turn Telemetry -->
-            <div class="rounded-xl border border-slate-800 bg-slate-950/60 p-3.5">
+            <div class="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 dark:border-slate-800 dark:bg-slate-950/60">
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <div class="flex items-center gap-2">
-                  <span class="text-xs font-semibold text-slate-200">
+                  <span class="text-xs font-semibold text-slate-800 dark:text-slate-200">
                     Turn Telemetry ({normalizedTurns.length})
                   </span>
                   {#if appStore.highlightCallId}
-                    <span class="rounded bg-sky-500/20 px-1.5 py-0.5 font-mono text-[10px] text-sky-200">
+                    <span class="rounded bg-sky-500/15 px-1.5 py-0.5 font-mono text-[10px] text-sky-700 dark:bg-sky-500/20 dark:text-sky-200">
                       Focus: {appStore.highlightCallId}
                     </span>
                     <button
                       type="button"
                       onclick={() => (appStore.highlightCallId = null)}
-                      class="text-[11px] text-slate-400 hover:text-white"
+                      class="text-[11px] text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white"
                     >
                       ✕
                     </button>
@@ -321,36 +353,36 @@
                 </div>
 
                 <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
-                  <div class="inline-flex rounded-lg border border-slate-800 bg-slate-900 p-0.5">
+                  <div class="inline-flex rounded-lg border border-slate-300 bg-white p-0.5 dark:border-slate-800 dark:bg-slate-900">
                     {#each ['all', 'rpc', 'oneoffs'] as const as f (f)}
                       <button
                         type="button"
                         onclick={() => (telemetryFilter = f)}
                         class="rounded px-2 py-0.5 font-medium capitalize {telemetryFilter === f
-                          ? 'bg-sky-500/25 text-sky-100'
-                          : 'text-slate-400 hover:text-slate-200'}"
+                          ? 'bg-sky-500/15 text-sky-700 dark:bg-sky-500/25 dark:text-sky-100'
+                          : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'}"
                       >
                         {f === 'oneoffs' ? 'One-Offs' : f.toUpperCase()}
                       </button>
                     {/each}
                   </div>
 
-                  <div class="inline-flex rounded-lg border border-slate-800 bg-slate-900 p-0.5">
+                  <div class="inline-flex rounded-lg border border-slate-300 bg-white p-0.5 dark:border-slate-800 dark:bg-slate-900">
                     <button
                       type="button"
-                      onclick={() => (telemetryView = 'flat')}
-                      class="rounded px-2 py-0.5 font-medium {telemetryView === 'flat'
-                        ? 'bg-sky-500/25 text-sky-100'
-                        : 'text-slate-400 hover:text-slate-200'}"
+                      onclick={() => (appStore.drawerTelemetryView = 'flat')}
+                      class="rounded px-2 py-0.5 font-medium {appStore.drawerTelemetryView === 'flat'
+                        ? 'bg-sky-500/15 text-sky-700 dark:bg-sky-500/25 dark:text-sky-100'
+                        : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'}"
                     >
                       Flat
                     </button>
                     <button
                       type="button"
-                      onclick={() => (telemetryView = 'tree')}
-                      class="rounded px-2 py-0.5 font-medium {telemetryView === 'tree'
-                        ? 'bg-sky-500/25 text-sky-100'
-                        : 'text-slate-400 hover:text-slate-200'}"
+                      onclick={() => (appStore.drawerTelemetryView = 'tree')}
+                      class="rounded px-2 py-0.5 font-medium {appStore.drawerTelemetryView === 'tree'
+                        ? 'bg-sky-500/15 text-sky-700 dark:bg-sky-500/25 dark:text-sky-100'
+                        : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'}"
                     >
                       Call Tree
                     </button>
@@ -360,7 +392,7 @@
 
               {#if normalizedTurns.length === 0}
                 <p class="py-6 text-center text-xs text-slate-500">No recent turn telemetry.</p>
-              {:else if telemetryView === 'tree'}
+              {:else if appStore.drawerTelemetryView === 'tree'}
                 <div class="mt-3 space-y-1.5">
                   {#each callTreeRoots as root (root.turn.call_id)}
                     <CallTreeBranch node={root} highlightCallId={appStore.highlightCallId} />
@@ -369,7 +401,7 @@
               {:else}
                 <div class="mt-3 overflow-x-auto">
                   <table class="w-full text-left text-xs">
-                    <thead class="border-b border-slate-800 text-[11px] text-slate-400">
+                    <thead class="border-b border-slate-200 text-[11px] text-slate-500 dark:border-slate-800 dark:text-slate-400">
                       <tr>
                         <th class="px-2.5 py-1.5">ID</th>
                         <th class="px-2.5 py-1.5">Runner</th>
@@ -380,24 +412,35 @@
                         <th class="px-2.5 py-1.5">Status</th>
                       </tr>
                     </thead>
-                    <tbody class="divide-y divide-slate-800/60">
+                    <tbody class="divide-y divide-slate-200 dark:divide-slate-800/60">
                       {#each normalizedTurns as r (r.call_id)}
-                        <tr>
-                          <td class="px-2.5 py-1.5 font-mono text-[11px] text-sky-300" title={r.call_id}>
+                        <tr class={r.status === 'running' ? 'bg-emerald-500/5 dark:bg-emerald-500/10' : ''}>
+                          <td class="px-2.5 py-1.5 font-mono text-[11px] text-sky-700 dark:text-sky-300" title={r.call_id}>
                             {r.short_id}
                           </td>
-                          <td class="px-2.5 py-1.5 text-slate-300">{r.runner}</td>
-                          <td class="px-2.5 py-1.5 text-slate-200">{r.source}</td>
-                          <td class="px-2.5 py-1.5 font-mono text-[11px] text-slate-400">{r.model}</td>
-                          <td class="px-2.5 py-1.5 font-mono text-[11px] text-slate-400">
+                          <td class="px-2.5 py-1.5 text-slate-700 dark:text-slate-300">{r.runner}</td>
+                          <td class="px-2.5 py-1.5 text-slate-800 dark:text-slate-200">{r.source}</td>
+                          <td class="px-2.5 py-1.5 font-mono text-[11px] text-slate-600 dark:text-slate-400">{r.model}</td>
+                          <td class="px-2.5 py-1.5 font-mono text-[11px] text-slate-600 dark:text-slate-400">
                             {r.input_tokens !== null || r.output_tokens !== null
                               ? `${fmtCompactNumber(r.input_tokens ?? 0)}/${fmtCompactNumber(r.output_tokens ?? 0)}`
                               : '—'}
                           </td>
-                          <td class="px-2.5 py-1.5 text-slate-400">
+                          <td class="px-2.5 py-1.5 text-slate-600 dark:text-slate-400">
                             {fmtDuration(turnElapsedSeconds(r))}
                           </td>
-                          <td class="px-2.5 py-1.5 text-slate-300">{r.status}</td>
+                          <td class="px-2.5 py-1.5">
+                            {#if r.status === 'running'}
+                              <span
+                                class="inline-flex items-center gap-1 rounded-full border border-emerald-500/60 bg-emerald-500/20 px-2 py-0.2 text-[10px] font-semibold text-emerald-700 ring-1 ring-emerald-400/40 shadow-[0_0_12px_rgba(16,185,129,0.28)] dark:text-emerald-300"
+                              >
+                                <span class="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400"></span>
+                                <span>running</span>
+                              </span>
+                            {:else}
+                              <span class="text-slate-700 dark:text-slate-300">{r.status}</span>
+                            {/if}
+                          </td>
                         </tr>
                       {/each}
                     </tbody>
@@ -413,21 +456,30 @@
             <!-- Summary pills -->
             <div class="flex flex-wrap items-center gap-2 text-xs">
               <span
-                class="rounded-full border px-2.5 py-1 font-medium {infRouter?.ok
+                class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 font-medium {infRouter?.ok
                   ? infRouter.degraded
-                    ? 'border-amber-500/40 bg-amber-500/15 text-amber-200'
-                    : 'border-emerald-500/40 bg-emerald-500/15 text-emerald-200'
-                  : 'border-rose-500/40 bg-rose-500/15 text-rose-200'}"
+                    ? 'border-amber-500/40 bg-amber-500/15 text-amber-800 dark:text-amber-200'
+                    : (infRouter.slots?.active ?? 0) > 0
+                      ? 'border-emerald-500/60 bg-emerald-500/20 text-emerald-700 ring-1 ring-emerald-400/40 shadow-[0_0_12px_rgba(16,185,129,0.28)] dark:text-emerald-300'
+                      : 'border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-200'
+                  : 'border-rose-500/40 bg-rose-500/15 text-rose-700 dark:text-rose-200'}"
               >
-                Router: {infRouter?.ok ? (infRouter.degraded ? 'Degraded' : 'Online') : 'Offline'}
+                {#if infRouter?.ok && !infRouter.degraded && (infRouter.slots?.active ?? 0) > 0}
+                  <span class="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400"></span>
+                {/if}
+                <span>Router: {infRouter?.ok ? (infRouter.degraded ? 'Degraded' : 'Online') : 'Offline'}</span>
               </span>
               {#if infRouter?.latency_ms !== null && infRouter?.latency_ms !== undefined}
-                <span class="rounded-full border border-slate-800 bg-slate-950 px-2.5 py-1 text-slate-300">
+                <span class="rounded-full border border-slate-200 bg-slate-50 px-2.5 py-1 text-slate-700 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-300">
                   Latency: {infRouter.latency_ms}ms
                 </span>
               {/if}
               {#if infRouter?.slots}
-                <span class="rounded-full border border-slate-800 bg-slate-950 px-2.5 py-1 text-slate-300">
+                <span
+                  class="rounded-full border px-2.5 py-1 {infRouter.slots.active > 0
+                    ? 'border-emerald-500/60 bg-emerald-500/20 font-medium text-emerald-700 ring-1 ring-emerald-400/40 dark:text-emerald-300'
+                    : 'border-slate-200 bg-slate-50 text-slate-700 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-300'}"
+                >
                   Chat Slots: {infRouter.slots.active}/{infRouter.slots.total}
                 </span>
               {/if}
@@ -435,8 +487,8 @@
                 <span
                   class="rounded-full border px-2.5 py-1 {infHost.s3_hook.installed &&
                   infHost.s3_hook.freeze_dropin_ok
-                    ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-200'
-                    : 'border-amber-500/40 bg-amber-500/15 text-amber-200'}"
+                    ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-200'
+                    : 'border-amber-500/40 bg-amber-500/15 text-amber-800 dark:text-amber-200'}"
                 >
                   S3 Sleep Hook: {infHost.s3_hook.installed ? 'Installed' : 'Missing'}
                 </span>
@@ -446,44 +498,44 @@
             <!-- GPU VRAM & Thermal Cards -->
             <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
               {#if gpus.length === 0}
-                <div class="col-span-full rounded-xl border border-dashed border-slate-800 p-5 text-center text-xs text-slate-500">
+                <div class="col-span-full rounded-xl border border-dashed border-slate-300 p-5 text-center text-xs text-slate-500 dark:border-slate-800">
                   No GPU sysfs telemetry reported by host bridge.
                 </div>
               {:else}
                 {#each gpus.map((g) => ({ g, vram: gpuVramStats(g) })) as { g, vram }, idx (g.card ?? idx)}
-                  <div class="rounded-xl border border-slate-800 bg-slate-950/70 p-3.5">
+                  <div class="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 dark:border-slate-800 dark:bg-slate-950/70">
                     <div class="flex items-center justify-between gap-2">
-                      <span class="text-xs font-semibold text-slate-100">
+                      <span class="text-xs font-semibold text-slate-900 dark:text-slate-100">
                         {g.name || g.card || 'GPU'}
                       </span>
-                      <span class="rounded-full bg-sky-500/15 px-2 py-0.5 text-[10px] font-semibold text-sky-200 uppercase">
+                      <span class="rounded-full bg-sky-500/15 px-2 py-0.5 text-[10px] font-semibold text-sky-700 uppercase dark:text-sky-200">
                         {g.role || 'GPU'}
                       </span>
                     </div>
-                    <div class="mt-2.5 flex items-center justify-between text-[11px] text-slate-400">
+                    <div class="mt-2.5 flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
                       <span>VRAM</span>
-                      <span class="font-mono text-slate-200">
+                      <span class="font-mono text-slate-800 dark:text-slate-200">
                         {fmtMiB(vram.usedMib)} / {fmtMiB(vram.totalMib)} ({vram.pct}%)
                       </span>
                     </div>
-                    <div class="mt-1 h-2 w-full overflow-hidden rounded-full bg-slate-800">
+                    <div class="mt-1 h-2 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
                       <div
                         class="h-full rounded-full {vram.pct >= 90
                           ? 'bg-rose-500'
                           : vram.pct >= 75
                             ? 'bg-amber-400'
-                            : 'bg-sky-400'}"
+                            : 'bg-sky-500 dark:bg-sky-400'}"
                         style={`width: ${vram.pct}%`}
                       ></div>
                     </div>
                     <div class="mt-2.5 flex flex-wrap gap-1.5 text-[11px]">
-                      <span class="rounded bg-slate-800 px-2 py-0.5 text-slate-300">
+                      <span class="rounded bg-slate-200/80 px-2 py-0.5 text-slate-700 dark:bg-slate-800 dark:text-slate-300">
                         Busy: {g.gpu_busy_percent !== null && g.gpu_busy_percent !== undefined ? `${g.gpu_busy_percent}%` : '—'}
                       </span>
-                      <span class="rounded bg-slate-800 px-2 py-0.5 text-slate-300">
+                      <span class="rounded bg-slate-200/80 px-2 py-0.5 text-slate-700 dark:bg-slate-800 dark:text-slate-300">
                         Edge: {fmtTempC(g.temp_edge_c)}
                       </span>
-                      <span class="rounded bg-slate-800 px-2 py-0.5 text-slate-300">
+                      <span class="rounded bg-slate-200/80 px-2 py-0.5 text-slate-700 dark:bg-slate-800 dark:text-slate-300">
                         Junction: {fmtTempC(g.temp_junction_c)}
                       </span>
                     </div>
@@ -495,25 +547,27 @@
             <!-- 24h Usage KPIs -->
             {#if infRouter?.usage_24h}
               <div class="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
-                <div class="rounded-lg border border-slate-800 bg-slate-950/60 p-3">
-                  <div class="text-[11px] text-slate-400">Calls (24h)</div>
-                  <div class="mt-0.5 text-base font-semibold text-slate-100">
+                <div class="rounded-lg border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-950/60">
+                  <div class="text-[11px] text-slate-500 dark:text-slate-400">Calls (24h)</div>
+                  <div class="mt-0.5 text-base font-semibold text-slate-900 dark:text-slate-100">
                     {fmtCompactNumber(infRouter.usage_24h.calls)}
                   </div>
-                  <div class="text-[10px] text-slate-500">{infRouter.usage_24h.calls_active} active</div>
+                  <div class="text-[10px] {infRouter.usage_24h.calls_active > 0 ? 'font-semibold text-emerald-700 dark:text-emerald-300' : 'text-slate-500'}">
+                    {infRouter.usage_24h.calls_active} active
+                  </div>
                 </div>
-                <div class="rounded-lg border border-slate-800 bg-slate-950/60 p-3">
-                  <div class="text-[11px] text-slate-400">Tokens (24h)</div>
-                  <div class="mt-0.5 text-base font-semibold text-slate-100">
+                <div class="rounded-lg border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-950/60">
+                  <div class="text-[11px] text-slate-500 dark:text-slate-400">Tokens (24h)</div>
+                  <div class="mt-0.5 text-base font-semibold text-slate-900 dark:text-slate-100">
                     {fmtCompactNumber(infRouter.usage_24h.total_tokens)}
                   </div>
                   <div class="text-[10px] text-slate-500">
                     Cache hit: {infRouter.usage_24h.cache_pct.toFixed(1)}%
                   </div>
                 </div>
-                <div class="rounded-lg border border-slate-800 bg-slate-950/60 p-3">
-                  <div class="text-[11px] text-slate-400">Errors / Duration</div>
-                  <div class="mt-0.5 text-base font-semibold text-slate-100">
+                <div class="rounded-lg border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-950/60">
+                  <div class="text-[11px] text-slate-500 dark:text-slate-400">Errors / Duration</div>
+                  <div class="mt-0.5 text-base font-semibold text-slate-900 dark:text-slate-100">
                     {infRouter.usage_24h.errors}
                   </div>
                   <div class="text-[10px] text-slate-500">
@@ -525,12 +579,12 @@
 
             <!-- Backends table -->
             {#if infRouter?.backends && infRouter.backends.length > 0}
-              <div class="overflow-hidden rounded-xl border border-slate-800 bg-slate-950/60">
-                <div class="border-b border-slate-800 px-3.5 py-2 text-xs font-semibold text-slate-200">
+              <div class="overflow-hidden rounded-xl border border-slate-200 bg-slate-50/70 dark:border-slate-800 dark:bg-slate-950/60">
+                <div class="border-b border-slate-200 px-3.5 py-2 text-xs font-semibold text-slate-800 dark:border-slate-800 dark:text-slate-200">
                   Inference Backends (:21080)
                 </div>
                 <table class="w-full text-left text-xs">
-                  <thead class="border-b border-slate-800 text-[11px] text-slate-400">
+                  <thead class="border-b border-slate-200 text-[11px] text-slate-500 dark:border-slate-800 dark:text-slate-400">
                     <tr>
                       <th class="px-3 py-1.5">Role</th>
                       <th class="px-3 py-1.5">Status</th>
@@ -539,23 +593,36 @@
                       <th class="px-3 py-1.5">24h Calls</th>
                     </tr>
                   </thead>
-                  <tbody class="divide-y divide-slate-800/60">
+                  <tbody class="divide-y divide-slate-200 dark:divide-slate-800/60">
                     {#each infRouter.backends as b (b.role)}
-                      <tr>
-                        <td class="px-3 py-1.5 font-mono text-sky-300">{b.role}</td>
+                      <tr class={b.active_calls > 0 ? 'bg-emerald-500/5 dark:bg-emerald-500/10' : ''}>
+                        <td class="px-3 py-1.5 font-mono text-sky-700 dark:text-sky-300">{b.role}</td>
                         <td class="px-3 py-1.5">
-                          <span
-                            class="rounded-full border px-1.5 py-0.2 text-[10px] {b.online
-                              ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-200'
-                              : 'border-slate-700 bg-slate-800 text-slate-400'}"
-                          >
-                            {b.status}
-                          </span>
+                          {#if b.active_calls > 0}
+                            <span
+                              class="inline-flex items-center gap-1 rounded-full border border-emerald-500/60 bg-emerald-500/20 px-2 py-0.2 text-[10px] font-semibold text-emerald-700 ring-1 ring-emerald-400/40 shadow-[0_0_12px_rgba(16,185,129,0.28)] dark:text-emerald-300"
+                            >
+                              <span class="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400"></span>
+                              <span>{b.status}</span>
+                            </span>
+                          {:else}
+                            <span
+                              class="rounded-full border px-1.5 py-0.2 text-[10px] {b.online
+                                ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-200'
+                                : 'border-slate-300 bg-slate-100 text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-400'}"
+                            >
+                              {b.status}
+                            </span>
+                          {/if}
                         </td>
-                        <td class="px-3 py-1.5 font-mono text-slate-400">{b.port ?? '—'}</td>
-                        <td class="px-3 py-1.5 font-mono text-[11px] text-slate-300">{b.alias ?? '—'}</td>
-                        <td class="px-3 py-1.5 text-slate-300">
-                          {b.active_calls} active / {fmtCompactNumber(b.calls_24h)}
+                        <td class="px-3 py-1.5 font-mono text-slate-600 dark:text-slate-400">{b.port ?? '—'}</td>
+                        <td class="px-3 py-1.5 font-mono text-[11px] text-slate-700 dark:text-slate-300">{b.alias ?? '—'}</td>
+                        <td class="px-3 py-1.5 text-slate-700 dark:text-slate-300">
+                          <span class={b.active_calls > 0 ? 'font-semibold text-emerald-700 dark:text-emerald-300' : ''}>
+                            {b.active_calls} active
+                          </span>
+                          {' / '}
+                          {fmtCompactNumber(b.calls_24h)}
                         </td>
                       </tr>
                     {/each}
@@ -574,8 +641,8 @@
                   type="button"
                   onclick={() => (procsFilter = f)}
                   class="rounded-lg border px-2.5 py-1 font-medium capitalize {procsFilter === f
-                    ? 'border-sky-400 bg-sky-500/20 text-sky-100'
-                    : 'border-slate-700 bg-slate-950 text-slate-300'}"
+                    ? 'border-sky-500/60 bg-sky-500/15 text-sky-700 dark:border-sky-400 dark:bg-sky-500/20 dark:text-sky-100'
+                    : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:bg-slate-800'}"
                 >
                   {f}
                 </button>
@@ -591,10 +658,10 @@
                 ? [{ label: 'Local Inference (local-inference.target)', data: appStore.overview?.host?.local_inference, rows: collectUnits(appStore.overview?.host?.local_inference) }]
                 : []),
             ] as grp (grp.label)}
-              <div class="overflow-hidden rounded-xl border border-slate-800 bg-slate-950/60">
-                <div class="flex items-center justify-between border-b border-slate-800 px-3.5 py-2 text-xs">
-                  <span class="font-semibold text-slate-200">{grp.label}</span>
-                  <span class="text-[11px] text-slate-400">
+              <div class="overflow-hidden rounded-xl border border-slate-200 bg-slate-50/70 dark:border-slate-800 dark:bg-slate-950/60">
+                <div class="flex items-center justify-between border-b border-slate-200 px-3.5 py-2 text-xs dark:border-slate-800">
+                  <span class="font-semibold text-slate-800 dark:text-slate-200">{grp.label}</span>
+                  <span class="text-[11px] text-slate-500 dark:text-slate-400">
                     {grp.data?.summary?.active_services ?? grp.data?.summary?.active ?? 0}/{grp.data?.summary?.total_services ?? grp.rows.length} active · {Math.round(Number(grp.data?.summary?.total_memory_mib ?? 0))} MiB
                   </span>
                 </div>
@@ -605,7 +672,7 @@
                 {:else}
                   <div class="overflow-x-auto">
                     <table class="w-full text-left text-xs">
-                      <thead class="border-b border-slate-800 text-[11px] text-slate-400">
+                      <thead class="border-b border-slate-200 text-[11px] text-slate-500 dark:border-slate-800 dark:text-slate-400">
                         <tr>
                           <th class="px-3 py-1.5">Unit</th>
                           <th class="px-3 py-1.5">State</th>
@@ -613,26 +680,35 @@
                           <th class="px-3 py-1.5">RAM</th>
                         </tr>
                       </thead>
-                      <tbody class="divide-y divide-slate-800/60">
+                      <tbody class="divide-y divide-slate-200 dark:divide-slate-800/60">
                         {#each grp.rows as u, idx (u.id ?? u.name ?? idx)}
                           <tr>
-                            <td class="px-3 py-1.5 font-mono text-[11px] text-slate-200">
+                            <td class="px-3 py-1.5 font-mono text-[11px] text-slate-800 dark:text-slate-200">
                               {u.id || u.name}
                             </td>
                             <td class="px-3 py-1.5">
-                              <span
-                                class="rounded-full border px-1.5 py-0.2 text-[10px] {u.active_state ===
-                                'active'
-                                  ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-200'
-                                  : u.active_state === 'failed'
-                                    ? 'border-rose-500/40 bg-rose-500/15 text-rose-200'
-                                    : 'border-amber-500/40 bg-amber-500/15 text-amber-200'}"
-                              >
-                                {u.active_state}{u.sub_state ? ` (${u.sub_state})` : ''}
-                              </span>
+                              {#if u.active_state === 'active' && u.sub_state === 'running'}
+                                <span
+                                  class="inline-flex items-center gap-1 rounded-full border border-emerald-500/60 bg-emerald-500/20 px-2 py-0.2 text-[10px] font-semibold text-emerald-700 ring-1 ring-emerald-400/40 shadow-[0_0_12px_rgba(16,185,129,0.28)] dark:text-emerald-300"
+                                >
+                                  <span class="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400"></span>
+                                  <span>{u.active_state} ({u.sub_state})</span>
+                                </span>
+                              {:else}
+                                <span
+                                  class="rounded-full border px-1.5 py-0.2 text-[10px] {u.active_state ===
+                                  'active'
+                                    ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-200'
+                                    : u.active_state === 'failed'
+                                      ? 'border-rose-500/40 bg-rose-500/15 text-rose-700 dark:text-rose-200'
+                                      : 'border-amber-500/40 bg-amber-500/15 text-amber-800 dark:text-amber-200'}"
+                                >
+                                  {u.active_state}{u.sub_state ? ` (${u.sub_state})` : ''}
+                                </span>
+                              {/if}
                             </td>
-                            <td class="px-3 py-1.5 font-mono text-slate-400">{u.main_pid ?? '—'}</td>
-                            <td class="px-3 py-1.5 font-mono text-slate-400">
+                            <td class="px-3 py-1.5 font-mono text-slate-600 dark:text-slate-400">{u.main_pid ?? '—'}</td>
+                            <td class="px-3 py-1.5 font-mono text-slate-600 dark:text-slate-400">
                               {u.memory_mib !== null && u.memory_mib !== undefined ? `${u.memory_mib} MiB` : '—'}
                             </td>
                           </tr>
@@ -653,10 +729,10 @@
                 ? [{ label: 'local-inference.slice', data: appStore.overview?.host?.local_inference_procs, unitEntries: groupProcsByUnit(appStore.overview?.host?.local_inference_procs, 'local-inference.slice') }]
                 : []),
             ] as pgrp (pgrp.label)}
-              <div class="rounded-xl border border-slate-800 bg-slate-950/60 p-3.5">
+              <div class="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 dark:border-slate-800 dark:bg-slate-950/60">
                 <div class="mb-2 flex items-center justify-between text-xs">
-                  <span class="font-semibold text-slate-200">{pgrp.label}</span>
-                  <span class="text-[11px] text-slate-400">
+                  <span class="font-semibold text-slate-800 dark:text-slate-200">{pgrp.label}</span>
+                  <span class="text-[11px] text-slate-500 dark:text-slate-400">
                     {pgrp.data?.summary?.total_processes ?? pgrp.data?.summary?.process_count ?? 0} procs · {Math.round(Number(pgrp.data?.summary?.total_rss_mib ?? 0))} MiB RSS
                   </span>
                 </div>
@@ -666,7 +742,7 @@
                   <div class="space-y-2.5">
                     {#each pgrp.unitEntries as [unitName, nodes] (unitName)}
                       <div>
-                        <div class="mb-1 text-[11px] font-semibold text-sky-300">{unitName}</div>
+                        <div class="mb-1 text-[11px] font-semibold text-sky-700 dark:text-sky-300">{unitName}</div>
                         <ProcTreeBranch {nodes} />
                       </div>
                     {/each}
@@ -680,34 +756,34 @@
         {:else if appStore.drawerTab === 'devices'}
           <div class="space-y-4">
             <div class="flex items-center justify-between text-xs">
-              <span class="text-slate-300">
+              <span class="text-slate-700 dark:text-slate-300">
                 GSConnect Paired Devices ({devices.length})
               </span>
-              <span class="text-[11px] text-slate-400">
+              <span class="text-[11px] text-slate-500 dark:text-slate-400">
                 {devicesSnap?.available ? `${devicesSnap.connected_count} connected` : 'GSConnect unavailable'}
               </span>
             </div>
 
             {#if devices.length === 0}
-              <div class="rounded-xl border border-dashed border-slate-800 p-8 text-center text-xs text-slate-500">
+              <div class="rounded-xl border border-dashed border-slate-300 p-8 text-center text-xs text-slate-500 dark:border-slate-800">
                 {devicesSnap?.error || 'No paired GSConnect devices discovered.'}
               </div>
             {:else}
               {#each devices as dev (dev.id)}
-                <div class="space-y-3 rounded-xl border border-slate-800 bg-slate-950/70 p-4">
+                <div class="space-y-3 rounded-xl border border-slate-200 bg-slate-50/70 p-4 dark:border-slate-800 dark:bg-slate-950/70">
                   <div class="flex flex-wrap items-center justify-between gap-2">
                     <div>
                       <div class="flex items-center gap-2">
-                        <span class="text-sm font-semibold text-slate-100">{dev.name}</span>
+                        <span class="text-sm font-semibold text-slate-900 dark:text-slate-100">{dev.name}</span>
                         <span
                           class="rounded-full border px-2 py-0.2 text-[10px] font-semibold {dev.connected
-                            ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-200'
-                            : 'border-slate-700 bg-slate-800 text-slate-400'}"
+                            ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-200'
+                            : 'border-slate-300 bg-slate-100 text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-400'}"
                         >
                           {dev.connected ? 'Connected' : dev.reachable ? 'Reachable' : 'Offline'}
                         </span>
                         {#if dev.phone_call_active}
-                          <span class="rounded-full border border-rose-500/50 bg-rose-500/20 px-2 py-0.2 text-[10px] font-semibold text-rose-200">
+                          <span class="rounded-full border border-rose-500/50 bg-rose-500/20 px-2 py-0.2 text-[10px] font-semibold text-rose-700 dark:text-rose-200">
                             {dev.call_state || 'in_call'}
                           </span>
                         {/if}
@@ -718,7 +794,7 @@
                     </div>
 
                     {#if dev.battery_level !== null && dev.battery_level !== undefined}
-                      <span class="rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1 font-mono text-xs text-slate-200">
+                      <span class="rounded-lg border border-slate-200 bg-white px-2.5 py-1 font-mono text-xs text-slate-800 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200">
                         🔋 {dev.battery_level}%{dev.battery_charging ? ' ⚡' : ''}
                       </span>
                     {/if}
@@ -730,7 +806,7 @@
                       type="button"
                       disabled={!dev.connected || busyDeviceAction !== null}
                       onclick={() => void runDeviceAction(dev.id, 'ping')}
-                      class="rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-40"
+                      class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
                     >
                       Ping
                     </button>
@@ -738,7 +814,7 @@
                       type="button"
                       disabled={!dev.connected || busyDeviceAction !== null}
                       onclick={() => void runDeviceAction(dev.id, 'ring')}
-                      class="rounded-lg border border-amber-500/40 bg-amber-500/15 px-2.5 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-500/25 disabled:opacity-40"
+                      class="rounded-lg border border-amber-500/40 bg-amber-500/15 px-2.5 py-1.5 text-xs font-medium text-amber-800 hover:bg-amber-500/25 disabled:opacity-40 dark:text-amber-200"
                     >
                       Ring Phone
                     </button>
@@ -746,7 +822,7 @@
                       type="button"
                       disabled={!dev.connected || busyDeviceAction !== null}
                       onclick={() => void runDeviceAction(dev.id, 'media_pause')}
-                      class="rounded-lg border border-sky-500/40 bg-sky-500/15 px-2.5 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/25 disabled:opacity-40"
+                      class="rounded-lg border border-sky-500/40 bg-sky-500/10 px-2.5 py-1.5 text-xs font-medium text-sky-700 hover:bg-sky-500/20 disabled:opacity-40 dark:bg-sky-500/15 dark:text-sky-200 dark:hover:bg-sky-500/25"
                     >
                       Pause Media
                     </button>
@@ -765,13 +841,13 @@
                             [dev.id]: (e.currentTarget as HTMLInputElement).value,
                           };
                         }}
-                        class="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-slate-100 placeholder-slate-500"
+                        class="min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-900 placeholder-slate-400 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:placeholder-slate-500"
                       />
                       <button
                         type="button"
                         disabled={!dev.connected || busyDeviceAction !== null}
                         onclick={() => void runDeviceAction(dev.id, 'share_url')}
-                        class="shrink-0 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1 text-xs text-slate-200 hover:bg-slate-700 disabled:opacity-40"
+                        class="shrink-0 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-700 hover:bg-slate-100 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
                       >
                         Share URL
                       </button>
@@ -788,13 +864,13 @@
                             [dev.id]: (e.currentTarget as HTMLInputElement).value,
                           };
                         }}
-                        class="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-slate-100 placeholder-slate-500"
+                        class="min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-900 placeholder-slate-400 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:placeholder-slate-500"
                       />
                       <button
                         type="button"
                         disabled={!dev.connected || busyDeviceAction !== null}
                         onclick={() => void runDeviceAction(dev.id, 'share_text')}
-                        class="shrink-0 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1 text-xs text-slate-200 hover:bg-slate-700 disabled:opacity-40"
+                        class="shrink-0 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-700 hover:bg-slate-100 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
                       >
                         Share Text
                       </button>
@@ -814,16 +890,20 @@
                   href={appStore.overview.daemons.dagu.proxy_url || '/dagu'}
                   target="_blank"
                   rel="noopener noreferrer"
-                  class="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-950/70 p-3.5 hover:border-sky-500/50"
+                  class="flex items-center justify-between rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 hover:border-sky-500/50 dark:border-slate-800 dark:bg-slate-950/70"
                 >
                   <div>
-                    <div class="text-xs font-semibold text-slate-100">Dagu Workflows</div>
-                    <div class="text-[11px] text-slate-400">
+                    <div class="text-xs font-semibold text-slate-900 dark:text-slate-100">Dagu Workflows</div>
+                    <div class="text-[11px] text-slate-600 dark:text-slate-400">
                       {appStore.overview.daemons.dagu.active_runs ?? 0} active runs · /dagu
                     </div>
                   </div>
                   <span
-                    class="h-2.5 w-2.5 rounded-full {appStore.overview.daemons.dagu.ok ? 'bg-emerald-400' : 'bg-rose-500'}"
+                    class="h-2.5 w-2.5 rounded-full {(appStore.overview.daemons.dagu.active_runs ?? 0) > 0
+                      ? 'animate-pulse bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.75)]'
+                      : appStore.overview.daemons.dagu.ok
+                        ? 'bg-emerald-400'
+                        : 'bg-rose-500'}"
                   ></span>
                 </a>
 
@@ -831,11 +911,11 @@
                   href={appStore.overview.daemons.local_router.url}
                   target="_blank"
                   rel="noopener noreferrer"
-                  class="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-950/70 p-3.5 hover:border-sky-500/50"
+                  class="flex items-center justify-between rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 hover:border-sky-500/50 dark:border-slate-800 dark:bg-slate-950/70"
                 >
                   <div>
-                    <div class="text-xs font-semibold text-slate-100">Local Inference Router</div>
-                    <div class="text-[11px] text-slate-400">
+                    <div class="text-xs font-semibold text-slate-900 dark:text-slate-100">Local Inference Router</div>
+                    <div class="text-[11px] text-slate-600 dark:text-slate-400">
                       {appStore.overview.daemons.local_router.models ?? 0} models · :21080
                     </div>
                   </div>
@@ -850,11 +930,11 @@
                   href={appStore.overview.daemons.pulse.url}
                   target="_blank"
                   rel="noopener noreferrer"
-                  class="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-950/70 p-3.5 hover:border-sky-500/50"
+                  class="flex items-center justify-between rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 hover:border-sky-500/50 dark:border-slate-800 dark:bg-slate-950/70"
                 >
                   <div>
-                    <div class="text-xs font-semibold text-slate-100">Pulse Scheduler</div>
-                    <div class="text-[11px] text-slate-400">{appStore.overview.daemons.pulse.url}</div>
+                    <div class="text-xs font-semibold text-slate-900 dark:text-slate-100">Pulse Scheduler</div>
+                    <div class="text-[11px] text-slate-600 dark:text-slate-400">{appStore.overview.daemons.pulse.url}</div>
                   </div>
                   <span
                     class="h-2.5 w-2.5 rounded-full {appStore.overview.daemons.pulse.ok ? 'bg-emerald-400' : 'bg-rose-500'}"
@@ -865,11 +945,11 @@
                   href={appStore.overview.daemons.syncthing.url}
                   target="_blank"
                   rel="noopener noreferrer"
-                  class="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-950/70 p-3.5 hover:border-sky-500/50"
+                  class="flex items-center justify-between rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 hover:border-sky-500/50 dark:border-slate-800 dark:bg-slate-950/70"
                 >
                   <div>
-                    <div class="text-xs font-semibold text-slate-100">Syncthing</div>
-                    <div class="text-[11px] text-slate-400">{appStore.overview.daemons.syncthing.url}</div>
+                    <div class="text-xs font-semibold text-slate-900 dark:text-slate-100">Syncthing</div>
+                    <div class="text-[11px] text-slate-600 dark:text-slate-400">{appStore.overview.daemons.syncthing.url}</div>
                   </div>
                   <span
                     class="h-2.5 w-2.5 rounded-full {appStore.overview.daemons.syncthing.ok
@@ -881,13 +961,13 @@
             </div>
 
             <!-- Session & Sign Out -->
-            <div class="rounded-xl border border-slate-800 bg-slate-950/70 p-4">
+            <div class="rounded-xl border border-slate-200 bg-slate-50/70 p-4 dark:border-slate-800 dark:bg-slate-950/70">
               <div class="flex flex-wrap items-center justify-between gap-3">
                 <div class="text-xs">
-                  <div class="font-semibold text-slate-200">
-                    Signed in as <code class="text-sky-300">{appStore.session?.username ?? 'principal'}</code>
+                  <div class="font-semibold text-slate-800 dark:text-slate-200">
+                    Signed in as <code class="text-sky-700 dark:text-sky-300">{appStore.session?.username ?? 'principal'}</code>
                   </div>
-                  <div class="mt-0.5 text-[11px] text-slate-400">
+                  <div class="mt-0.5 text-[11px] text-slate-600 dark:text-slate-400">
                     Method: {appStore.session?.auth_method ?? 'session'} · Expires {fmtRelativeTime(
                       appStore.session?.expires_at,
                     )}
@@ -897,7 +977,7 @@
                 <button
                   type="button"
                   onclick={() => void appStore.logout()}
-                  class="rounded-lg border border-rose-500/50 bg-rose-500/15 px-3.5 py-1.5 text-xs font-semibold text-rose-200 hover:bg-rose-500/25"
+                  class="rounded-lg border border-rose-500/50 bg-rose-500/15 px-3.5 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-500/25 dark:text-rose-200"
                 >
                   Sign Out
                 </button>

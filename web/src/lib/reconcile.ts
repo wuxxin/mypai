@@ -1,5 +1,14 @@
 import type { SseTopic } from './sse';
-import type { ChatSseEvent, ChatTurn, OverviewResponse, PresenceSnapshot } from './types';
+import type { StorageLike } from './theme';
+import type {
+  ChatLiveTraceState,
+  ChatSseEvent,
+  ChatTurn,
+  LiveTraceToolEntry,
+  LiveTraceToolStatus,
+  OverviewResponse,
+  PresenceSnapshot,
+} from './types';
 
 export interface SseRefreshPlan {
   refreshOverview: boolean;
@@ -52,6 +61,7 @@ export function planRefreshForTopic(
       plan.includeHost = true;
       break;
     case 'telemetry':
+    case 'sessions':
     case 'events':
       plan.refreshOverview = true;
       break;
@@ -245,6 +255,229 @@ export function applyChatSseEvent(
       streamingText: '',
       streamStatus: payload.error ? `Error: ${payload.error}` : 'Error',
       streamTone: 'bad',
+    };
+  }
+
+  return state;
+}
+
+export const CHAT_TRACE_STORAGE_KEY = 'mypai-chat-trace';
+const MAX_THINKING_TRACE_CHARS = 32_768;
+
+export const INITIAL_LIVE_TRACE_STATE: ChatLiveTraceState = {
+  active: false,
+  sessionId: null,
+  turnId: null,
+  sourceChannel: null,
+  thinkingText: '',
+  tools: [],
+  startedAt: null,
+  finishedAt: null,
+  lastError: null,
+};
+
+export function createInitialLiveTraceState(): ChatLiveTraceState {
+  return {
+    ...INITIAL_LIVE_TRACE_STATE,
+    tools: [],
+  };
+}
+
+export function readChatTracePreference(storage?: StorageLike | null): boolean {
+  const target =
+    storage !== undefined
+      ? storage
+      : typeof window !== 'undefined'
+        ? window.localStorage
+        : null;
+  if (!target) return false;
+  try {
+    return target.getItem(CHAT_TRACE_STORAGE_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+export function writeChatTracePreference(enabled: boolean, storage?: StorageLike | null): void {
+  const target =
+    storage !== undefined
+      ? storage
+      : typeof window !== 'undefined'
+        ? window.localStorage
+        : null;
+  if (!target) return;
+  try {
+    target.setItem(CHAT_TRACE_STORAGE_KEY, enabled ? 'true' : 'false');
+  } catch {
+    // Ignore storage errors in restricted contexts.
+  }
+}
+
+export function isLiveTraceStreaming(state: ChatLiveTraceState): boolean {
+  return state.active || state.tools.some((t) => t.status === 'running');
+}
+
+function normalizeTraceToolStatus(raw: unknown): LiveTraceToolStatus {
+  const norm = String(raw ?? 'running').toLowerCase();
+  if (norm === 'error' || norm === 'failed') return 'error';
+  if (norm === 'done' || norm === 'completed' || norm === 'ok') return 'done';
+  return 'running';
+}
+
+function trimTraceThinking(text: string): string {
+  if (text.length <= MAX_THINKING_TRACE_CHARS) return text;
+  return text.slice(text.length - MAX_THINKING_TRACE_CHARS);
+}
+
+/**
+ * Pure reducer applying Gateway `chat` SSE events into Principal Chat Live Trace state.
+ * Resets thinking and tool trace entries cleanly when a new turn begins.
+ */
+export function applyLiveTraceSseEvent(
+  state: ChatLiveTraceState,
+  payload: ChatSseEvent,
+): ChatLiveTraceState {
+  const evType = String(payload.type ?? '');
+  const nowIso = payload.ts ?? new Date().toISOString();
+
+  if (evType === 'chat_turn_start') {
+    return {
+      active: true,
+      sessionId: payload.session_id ?? state.sessionId,
+      turnId: typeof payload.turn_id === 'number' ? payload.turn_id : null,
+      sourceChannel: payload.source_channel ?? null,
+      thinkingText: '',
+      tools: [],
+      startedAt: nowIso,
+      finishedAt: null,
+      lastError: null,
+    };
+  }
+
+  if (evType === 'chat_thinking_delta') {
+    const delta = typeof payload.delta === 'string' ? payload.delta : '';
+    return {
+      ...state,
+      active: true,
+      sessionId: payload.session_id ?? state.sessionId,
+      sourceChannel: payload.source_channel ?? state.sourceChannel,
+      thinkingText: delta ? trimTraceThinking(state.thinkingText + delta) : state.thinkingText,
+      finishedAt: null,
+      lastError: null,
+    };
+  }
+
+  if (evType === 'chat_delta') {
+    return {
+      ...state,
+      active: true,
+      sessionId: payload.session_id ?? state.sessionId,
+      sourceChannel: payload.source_channel ?? state.sourceChannel,
+      finishedAt: null,
+    };
+  }
+
+  if (evType === 'chat_tool_status') {
+    const tool = String(payload.tool ?? 'tool').trim() || 'tool';
+    const status = normalizeTraceToolStatus(payload.status);
+    const toolCallId =
+      typeof payload.tool_call_id === 'string' && payload.tool_call_id.trim()
+        ? payload.tool_call_id.trim()
+        : null;
+    const argsPreview =
+      typeof payload.args_preview === 'string' && payload.args_preview.length > 0
+        ? payload.args_preview
+        : null;
+    const partialOutput =
+      typeof payload.partial_output === 'string' && payload.partial_output.length > 0
+        ? payload.partial_output
+        : null;
+    const resultPreview =
+      typeof payload.result_preview === 'string' && payload.result_preview.length > 0
+        ? payload.result_preview
+        : null;
+    const durationMs =
+      typeof payload.duration_ms === 'number' && Number.isFinite(payload.duration_ms)
+        ? Math.max(0, Math.round(payload.duration_ms))
+        : null;
+
+    const nextTools = state.tools.slice();
+    let matchIdx = -1;
+    if (toolCallId !== null) {
+      matchIdx = nextTools.findIndex((t) => t.toolCallId === toolCallId);
+    } else {
+      for (let i = nextTools.length - 1; i >= 0; i -= 1) {
+        if (nextTools[i].toolCallId === null && nextTools[i].tool === tool && nextTools[i].status === 'running') {
+          matchIdx = i;
+          break;
+        }
+      }
+    }
+
+    if (matchIdx >= 0) {
+      const prev = nextTools[matchIdx];
+      nextTools[matchIdx] = {
+        ...prev,
+        tool,
+        status,
+        argsPreview: argsPreview ?? prev.argsPreview,
+        partialOutput: partialOutput ?? prev.partialOutput,
+        resultPreview: resultPreview ?? prev.resultPreview,
+        durationMs: durationMs ?? prev.durationMs,
+        updatedAt: nowIso,
+      };
+    } else {
+      const created: LiveTraceToolEntry = {
+        id: toolCallId ?? `tool-${nextTools.length + 1}-${tool}`,
+        toolCallId,
+        tool,
+        status,
+        argsPreview,
+        partialOutput,
+        resultPreview,
+        durationMs,
+        startedAt: nowIso,
+        updatedAt: nowIso,
+      };
+      nextTools.push(created);
+    }
+
+    return {
+      ...state,
+      active: true,
+      sessionId: payload.session_id ?? state.sessionId,
+      sourceChannel: payload.source_channel ?? state.sourceChannel,
+      tools: nextTools,
+      finishedAt: null,
+      lastError: null,
+    };
+  }
+
+  if (evType === 'chat_turn_done') {
+    const finalizedTools = state.tools.map((t) =>
+      t.status === 'running' ? { ...t, status: 'done' as const, updatedAt: nowIso } : t,
+    );
+    return {
+      ...state,
+      active: false,
+      sessionId: payload.session_id ?? state.sessionId,
+      turnId: typeof payload.turn_id === 'number' ? payload.turn_id : state.turnId,
+      sourceChannel: payload.source_channel ?? state.sourceChannel,
+      tools: finalizedTools,
+      finishedAt: nowIso,
+    };
+  }
+
+  if (evType === 'chat_error') {
+    const finalizedTools = state.tools.map((t) =>
+      t.status === 'running' ? { ...t, status: 'error' as const, updatedAt: nowIso } : t,
+    );
+    return {
+      ...state,
+      active: false,
+      tools: finalizedTools,
+      finishedAt: nowIso,
+      lastError: payload.error ? String(payload.error) : 'Turn error',
     };
   }
 

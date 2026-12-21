@@ -43,9 +43,13 @@
   }
 
   function tierBadge(tier: string): string {
-    if (tier === 'alert') return 'border-rose-500/40 bg-rose-500/15 text-rose-200';
-    if (tier === 'work_complete') return 'border-emerald-500/40 bg-emerald-500/15 text-emerald-200';
-    return 'border-slate-700 bg-slate-800 text-slate-300';
+    if (tier === 'alert') {
+      return 'border-rose-500/40 bg-rose-500/15 text-rose-700 dark:text-rose-200';
+    }
+    if (tier === 'work_complete') {
+      return 'border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-200';
+    }
+    return 'border-slate-300 bg-slate-100 text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300';
   }
 </script>
 
@@ -53,20 +57,34 @@
   <!-- Header -->
   <div class="flex flex-wrap items-center justify-between gap-3">
     <div>
-      <h1 class="text-lg font-semibold tracking-tight text-slate-100">Activity & News</h1>
-      <p class="text-xs text-slate-400">
+      <div class="flex flex-wrap items-center gap-2">
+        <h1 class="text-lg font-semibold tracking-tight text-slate-900 dark:text-slate-100">
+          Activity & News
+        </h1>
+        {#if appStore.activeRuns.total_running > 0}
+          <button
+            type="button"
+            onclick={() => appStore.openDrawer('sessions')}
+            class="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/60 bg-emerald-500/20 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 ring-1 ring-emerald-400/40 shadow-[0_0_12px_rgba(16,185,129,0.28)] dark:text-emerald-300"
+          >
+            <span class="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400"></span>
+            <span>{appStore.activeRuns.total_running} running</span>
+          </button>
+        {/if}
+      </div>
+      <p class="text-xs text-slate-600 dark:text-slate-400">
         Principal informs, calendar reminders, digest cards, and gateway audit log.
       </p>
     </div>
 
     <div class="flex flex-wrap items-center gap-2">
-      <div class="inline-flex rounded-lg border border-slate-800 bg-slate-900 p-0.5 text-xs">
+      <div class="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-xs dark:border-slate-800 dark:bg-slate-900">
         <button
           type="button"
           onclick={() => (filter = 'unread')}
           class="rounded-md px-3 py-1 font-medium transition {filter === 'unread'
-            ? 'bg-sky-500/20 text-sky-100'
-            : 'text-slate-400 hover:text-slate-200'}"
+            ? 'bg-white text-sky-700 shadow-xs dark:bg-sky-500/20 dark:text-sky-100'
+            : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'}"
         >
           Unread ({unreadInforms.length})
         </button>
@@ -74,8 +92,8 @@
           type="button"
           onclick={() => (filter = 'all')}
           class="rounded-md px-3 py-1 font-medium transition {filter === 'all'
-            ? 'bg-sky-500/20 text-sky-100'
-            : 'text-slate-400 hover:text-slate-200'}"
+            ? 'bg-white text-sky-700 shadow-xs dark:bg-sky-500/20 dark:text-sky-100'
+            : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'}"
         >
           All ({allInforms.length})
         </button>
@@ -87,8 +105,8 @@
         aria-pressed={Boolean(appStore.overview?.work_complete_enabled)}
         class="rounded-lg border px-2.5 py-1.5 text-xs font-medium transition {appStore.overview
           ?.work_complete_enabled
-          ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-200'
-          : 'border-slate-700 bg-slate-900 text-slate-400 hover:text-slate-200'}"
+          ? 'border-emerald-500/60 bg-emerald-500/20 text-emerald-700 ring-1 ring-emerald-400/40 shadow-[0_0_12px_rgba(16,185,129,0.28)] dark:text-emerald-300'
+          : 'border-slate-300 bg-white text-slate-600 hover:text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-400 dark:hover:text-slate-200'}"
       >
         Work Complete: {appStore.overview?.work_complete_enabled ? 'On' : 'Off'}
       </button>
@@ -96,7 +114,7 @@
       <button
         type="button"
         onclick={() => void appStore.refreshOverview(false)}
-        class="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-200 hover:bg-slate-800"
+        class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
       >
         Refresh
       </button>
@@ -106,16 +124,16 @@
   <!-- Informs Feed -->
   {#if visibleInforms.length === 0}
     <div
-      class="rounded-xl border border-dashed border-slate-800 bg-slate-900/40 px-6 py-12 text-center"
+      class="rounded-xl border border-dashed border-slate-300 bg-white/70 px-6 py-12 text-center dark:border-slate-800 dark:bg-slate-900/40"
     >
-      <div class="text-sm font-medium text-slate-200">
+      <div class="text-sm font-medium text-slate-800 dark:text-slate-200">
         {filter === 'unread' ? 'No unread informs' : 'No informs recorded yet'}
       </div>
       {#if filter === 'unread' && allInforms.length > 0}
         <button
           type="button"
           onclick={() => (filter = 'all')}
-          class="mt-2 text-xs text-sky-300 hover:underline"
+          class="mt-2 text-xs text-sky-700 hover:underline dark:text-sky-300"
         >
           View all {allInforms.length} recent informs
         </button>
@@ -125,30 +143,30 @@
     <div class="space-y-3">
       {#each visibleInforms as inf (inf.id)}
         <article
-          class="rounded-xl border p-4 transition {!inf.read_at
-            ? 'border-sky-500/35 bg-slate-900/90'
-            : 'border-slate-800/80 bg-slate-900/50'}"
+          class="rounded-xl border p-4 shadow-xs transition {!inf.read_at
+            ? 'border-sky-500/40 bg-white dark:border-sky-500/35 dark:bg-slate-900/90'
+            : 'border-slate-200 bg-white/80 dark:border-slate-800/80 dark:bg-slate-900/50'}"
         >
           <div class="flex flex-wrap items-start justify-between gap-2">
             <div class="min-w-0 flex-1">
               <div class="flex flex-wrap items-center gap-2">
                 {#if !inf.read_at}
-                  <span class="h-2 w-2 rounded-full bg-sky-400" title="Unread"></span>
+                  <span class="h-2 w-2 rounded-full bg-sky-500 dark:bg-sky-400" title="Unread"></span>
                 {/if}
-                <h2 class="text-sm font-semibold text-slate-100">
+                <h2 class="text-sm font-semibold text-slate-900 dark:text-slate-100">
                   {inf.title || inf.source || shortHandle(inf.id)}
                 </h2>
-                <code class="rounded bg-slate-800 px-1.5 py-0.5 text-[11px] text-sky-300">
+                <code class="rounded bg-slate-100 px-1.5 py-0.5 text-[11px] text-sky-700 dark:bg-slate-800 dark:text-sky-300">
                   {shortHandle(inf.id)}
                 </code>
               </div>
 
-              <div class="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400">
+              <div class="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-400">
                 <span class="rounded-full border px-2 py-0.2 font-medium {tierBadge(inf.tier)}">
                   {inf.tier}
                 </span>
                 {#if inf.source}
-                  <span>from <code class="text-slate-300">{inf.source}</code></span>
+                  <span>from <code class="text-slate-700 dark:text-slate-300">{inf.source}</code></span>
                 {/if}
                 {#if inf.created_at}
                   <span>· {fmtRelativeTime(inf.created_at)}</span>
@@ -161,7 +179,7 @@
                 <button
                   type="button"
                   onclick={() => void appStore.markInformRead(inf.id)}
-                  class="rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1 text-xs text-slate-200 hover:bg-slate-700"
+                  class="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
                 >
                   Mark Read
                 </button>
@@ -174,7 +192,7 @@
                     title: inf.title || inf.source || shortHandle(inf.id),
                     body: inf.body || '',
                   })}
-                class="rounded-lg border border-sky-500/40 bg-sky-500/15 px-2.5 py-1 text-xs text-sky-200 hover:bg-sky-500/25"
+                class="rounded-lg border border-sky-500/40 bg-sky-500/10 px-2.5 py-1 text-xs text-sky-700 hover:bg-sky-500/20 dark:bg-sky-500/15 dark:text-sky-200 dark:hover:bg-sky-500/25"
               >
                 Reply in Chat
               </button>
@@ -188,11 +206,11 @@
           {/if}
 
           {#if normalizeFields(inf).length > 0}
-            <dl class="mt-3 grid grid-cols-1 gap-1.5 rounded-lg border border-slate-800 bg-slate-950/60 p-2.5 text-xs sm:grid-cols-2">
+            <dl class="mt-3 grid grid-cols-1 gap-1.5 rounded-lg border border-slate-200 bg-slate-50 p-2.5 text-xs sm:grid-cols-2 dark:border-slate-800 dark:bg-slate-950/60">
               {#each normalizeFields(inf) as [k, v], idx (idx)}
                 <div class="flex gap-2">
-                  <dt class="font-medium text-slate-400">{k}:</dt>
-                  <dd class="font-mono text-slate-200">{v}</dd>
+                  <dt class="font-medium text-slate-600 dark:text-slate-400">{k}:</dt>
+                  <dd class="font-mono text-slate-800 dark:text-slate-200">{v}</dd>
                 </div>
               {/each}
             </dl>
@@ -209,14 +227,14 @@
           {/if}
 
           <!-- Emoji Reactions -->
-          <div class="mt-3 flex flex-wrap items-center gap-1.5 border-t border-slate-800/70 pt-2.5">
+          <div class="mt-3 flex flex-wrap items-center gap-1.5 border-t border-slate-200 pt-2.5 dark:border-slate-800/70">
             {#each emojisForInform(inf) as emoji (emoji)}
               <button
                 type="button"
                 onclick={() => void appStore.reactInform(inf.id, emoji)}
                 class="rounded-full border px-2 py-0.5 text-xs transition {inf.reacted_emoji === emoji
-                  ? 'border-sky-400 bg-sky-500/25 text-white'
-                  : 'border-slate-700/90 bg-slate-950/80 text-slate-300 hover:border-slate-500 hover:bg-slate-800'}"
+                  ? 'border-sky-500 bg-sky-500/20 text-sky-900 dark:border-sky-400 dark:bg-sky-500/25 dark:text-white'
+                  : 'border-slate-300 bg-slate-50 text-slate-700 hover:border-slate-400 hover:bg-slate-100 dark:border-slate-700/90 dark:bg-slate-950/80 dark:text-slate-300 dark:hover:border-slate-500 dark:hover:bg-slate-800'}"
               >
                 {emoji}
               </button>
@@ -228,32 +246,32 @@
   {/if}
 
   <!-- Collapsible Gateway Audit Log Drawer -->
-  <div class="rounded-xl border border-slate-800 bg-slate-900/60">
+  <div class="rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900/60">
     <button
       type="button"
       onclick={() => (showAuditLog = !showAuditLog)}
       aria-expanded={showAuditLog}
-      class="flex w-full items-center justify-between px-4 py-3 text-left text-xs font-semibold text-slate-200 hover:text-white"
+      class="flex w-full items-center justify-between px-4 py-3 text-left text-xs font-semibold text-slate-800 hover:text-slate-950 dark:text-slate-200 dark:hover:text-white"
     >
       <span>Gateway Audit Log ({auditEvents.length})</span>
       <span>{showAuditLog ? '▾' : '▸'}</span>
     </button>
 
     {#if showAuditLog}
-      <div class="border-t border-slate-800">
+      <div class="border-t border-slate-200 dark:border-slate-800">
         {#if auditEvents.length === 0}
           <div class="p-4 text-center text-xs text-slate-500">No gateway events recorded.</div>
         {:else}
-          <div class="divide-y divide-slate-800/70">
+          <div class="divide-y divide-slate-200 dark:divide-slate-800/70">
             {#each auditEvents as ev, idx (ev.id ?? idx)}
               <div class="flex flex-wrap items-center justify-between gap-2 px-4 py-2 text-xs">
                 <div class="min-w-0 flex-1">
-                  <span class="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-sky-300">
+                  <span class="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-sky-700 dark:bg-slate-800 dark:text-sky-300">
                     {ev.event_kind || 'event'}
                   </span>
-                  <span class="ml-2 text-slate-200">{ev.summary || '—'}</span>
+                  <span class="ml-2 text-slate-800 dark:text-slate-200">{ev.summary || '—'}</span>
                 </div>
-                <div class="flex items-center gap-2 text-[11px] text-slate-400">
+                <div class="flex items-center gap-2 text-[11px] text-slate-600 dark:text-slate-400">
                   {#if ev.source}
                     <code>{ev.source}</code>
                   {/if}

@@ -1,5 +1,5 @@
 import { shortHandle } from './format';
-import type { NormalizedTurn } from './types';
+import type { ActiveRunsSummary, NormalizedTurn, OverviewResponse } from './types';
 
 export interface CallTreeNode {
   turn: NormalizedTurn;
@@ -156,4 +156,109 @@ export function turnElapsedSeconds(turn: NormalizedTurn, nowMs: number = Date.no
     }
   }
   return null;
+}
+
+const INACTIVE_AGENT_STATUSES = new Set([
+  'stopped',
+  'offline',
+  'dead',
+  'error',
+  'disabled',
+  'asleep',
+]);
+
+const BUSY_AGENT_STATUSES = new Set(['running', 'busy', 'working']);
+const IN_FLIGHT_BOARD_STATUSES = new Set(['planning', 'building', 'verifying', 'shipping']);
+
+function clampNonNegInt(val: unknown): number {
+  const num = Number(val);
+  if (!Number.isFinite(num) || num < 0) return 0;
+  return Math.floor(num);
+}
+
+/**
+ * Consume `overview.active_runs` when provided by the Gateway, or derive an equivalent
+ * summary gracefully from `agents`, `rpc_turns`/`oneoffs`, and `board` when absent.
+ */
+export function deriveActiveRunsSummary(
+  overview: OverviewResponse | null | undefined,
+): ActiveRunsSummary {
+  if (!overview) {
+    return {
+      active_sessions: 0,
+      busy_sessions: 0,
+      running_turns: 0,
+      active_board_cards: 0,
+      total_running: 0,
+    };
+  }
+
+  const raw = overview.active_runs;
+  if (raw && typeof raw === 'object') {
+    const active_sessions = clampNonNegInt(raw.active_sessions);
+    const busy_sessions = clampNonNegInt(raw.busy_sessions);
+    const running_turns = clampNonNegInt(raw.running_turns);
+    const active_board_cards = clampNonNegInt(raw.active_board_cards);
+    const total_running =
+      raw.total_running !== undefined && raw.total_running !== null
+        ? clampNonNegInt(raw.total_running)
+        : Math.max(busy_sessions, running_turns) + active_board_cards;
+    return {
+      active_sessions,
+      busy_sessions,
+      running_turns,
+      active_board_cards,
+      total_running,
+    };
+  }
+
+  const agents = Array.isArray(overview.agents) ? overview.agents : [];
+  let activeSessions = 0;
+  let busySessions = 0;
+  for (const agent of agents) {
+    if (!agent || typeof agent !== 'object') continue;
+    if (String(agent.type ?? '') === 'workflow') continue;
+    const status = String(agent.status ?? '').toLowerCase();
+    const isBusy = Boolean(agent.busy) || BUSY_AGENT_STATUSES.has(status);
+    if (isBusy) {
+      busySessions += 1;
+      activeSessions += 1;
+    } else if (!INACTIVE_AGENT_STATUSES.has(status)) {
+      activeSessions += 1;
+    }
+  }
+
+  const rpcRows = Array.isArray(overview.rpc_turns)
+    ? overview.rpc_turns
+    : Array.isArray(overview.telemetry)
+      ? overview.telemetry
+      : [];
+  const oneOffRows = Array.isArray(overview.oneoffs) ? overview.oneoffs : [];
+  let runningTurns = 0;
+  for (const row of [...rpcRows, ...oneOffRows]) {
+    if (!row || typeof row !== 'object') continue;
+    const st = String((row as Record<string, unknown>).status ?? '').toLowerCase();
+    const activeFlag = Boolean((row as Record<string, unknown>).active);
+    if (st === 'running' || activeFlag) {
+      runningTurns += 1;
+    }
+  }
+
+  const boardCards = Array.isArray(overview.board?.cards) ? overview.board.cards : [];
+  const countedBoard = boardCards.filter((c) =>
+    IN_FLIGHT_BOARD_STATUSES.has(String(c.status ?? '').toLowerCase()),
+  ).length;
+  const activeBoardCards =
+    typeof overview.board?.in_flight_count === 'number'
+      ? clampNonNegInt(overview.board.in_flight_count)
+      : countedBoard;
+
+  const totalRunning = Math.max(busySessions, runningTurns) + activeBoardCards;
+  return {
+    active_sessions: activeSessions,
+    busy_sessions: busySessions,
+    running_turns: runningTurns,
+    active_board_cards: activeBoardCards,
+    total_running: totalRunning,
+  };
 }

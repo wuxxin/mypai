@@ -22,11 +22,16 @@ describe('Phase 13 SPA CSP & security invariants', () => {
   test('index.html has zero inline scripts and zero csrf-token meta tags', () => {
     const html = readFileSync(join(WEB_ROOT, 'index.html'), 'utf-8');
     expect(html).not.toMatch(/<meta[^>]+csrf-token/i);
+    expect(html).not.toMatch(/<html[^>]+class=["'][^"']*\bdark\b/i);
+    expect(html).toContain('<meta name="color-scheme" content="dark light"');
     // Only external module script tag allowed
     const scriptTags = html.match(/<script[\s\S]*?<\/script>/gi) ?? [];
     for (const tag of scriptTags) {
       expect(tag).toMatch(/<script\s+type="module"\s+src="\/src\/main\.ts"><\/script>/);
     }
+    const appCss = readFileSync(join(SRC_ROOT, 'app.css'), 'utf-8');
+    expect(appCss).toContain('@custom-variant dark');
+    expect(appCss).toContain('light-dark(');
   });
 
   test('src/** contains zero eval, Function constructor, or meta csrf-token reads', () => {

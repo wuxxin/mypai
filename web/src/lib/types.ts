@@ -673,10 +673,19 @@ export interface HistoryItem {
   note?: string | null;
 }
 
+export interface ActiveRunsSummary {
+  active_sessions: number;
+  busy_sessions: number;
+  running_turns: number;
+  active_board_cards: number;
+  total_running: number;
+}
+
 export interface OverviewResponse {
   generated_at: string;
   last_event_ts: string | null;
   include_host: boolean;
+  active_runs?: ActiveRunsSummary;
   status_summary: {
     running: number;
     running_workflows: number;
@@ -766,15 +775,48 @@ export interface ChatSseEvent {
   type?: string;
   action?: string;
   turn_id?: number | null;
+  session_id?: string | null;
   source_channel?: string;
   text?: string;
   delta?: string;
   reply?: string;
+  tool_call_id?: string | null;
   tool?: string;
   status?: string;
+  args_preview?: string | null;
+  partial_output?: string | null;
+  result_preview?: string | null;
+  duration_ms?: number | null;
   error?: string;
   attachments?: Array<AttachmentRecord | string>;
   ts?: string;
+}
+
+export type LiveTraceToolStatus = 'running' | 'done' | 'error';
+
+export interface LiveTraceToolEntry {
+  id: string;
+  toolCallId: string | null;
+  tool: string;
+  status: LiveTraceToolStatus;
+  argsPreview: string | null;
+  partialOutput: string | null;
+  resultPreview: string | null;
+  durationMs: number | null;
+  startedAt: string | null;
+  updatedAt: string | null;
+}
+
+export interface ChatLiveTraceState {
+  active: boolean;
+  sessionId: string | null;
+  turnId: number | null;
+  sourceChannel: string | null;
+  thinkingText: string;
+  tools: LiveTraceToolEntry[];
+  startedAt: string | null;
+  finishedAt: string | null;
+  lastError: string | null;
 }
 
 export interface ReplyInformContext {

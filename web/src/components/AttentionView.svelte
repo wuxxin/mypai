@@ -35,9 +35,13 @@
   }
 
   function urgencyBadge(urgency: AttentionItem['urgency']): string {
-    if (urgency === 'urgent') return 'border-rose-500/50 bg-rose-500/15 text-rose-200';
-    if (urgency === 'normal') return 'border-amber-500/40 bg-amber-500/15 text-amber-200';
-    return 'border-slate-700 bg-slate-800/80 text-slate-300';
+    if (urgency === 'urgent') {
+      return 'border-rose-500/50 bg-rose-500/15 text-rose-700 dark:text-rose-200';
+    }
+    if (urgency === 'normal') {
+      return 'border-amber-500/40 bg-amber-500/15 text-amber-800 dark:text-amber-200';
+    }
+    return 'border-slate-300 bg-slate-100 text-slate-700 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-300';
   }
 
   function kindLabel(kind: AttentionItem['kind']): string {
@@ -89,8 +93,10 @@
   <!-- Header & controls -->
   <div class="flex flex-wrap items-center justify-between gap-3">
     <div>
-      <h1 class="text-lg font-semibold tracking-tight text-slate-100">Attention Queue</h1>
-      <p class="text-xs text-slate-400">
+      <h1 class="text-lg font-semibold tracking-tight text-slate-900 dark:text-slate-100">
+        Attention Queue
+      </h1>
+      <p class="text-xs text-slate-600 dark:text-slate-400">
         Prioritized approvals, questions, and Work-Board gates requiring Principal review.
       </p>
     </div>
@@ -99,25 +105,25 @@
       {#if appStore.attention}
         <div class="flex items-center gap-1.5 text-[11px]">
           {#if appStore.attention.urgent_count > 0}
-            <span class="rounded-full border border-rose-500/40 bg-rose-500/15 px-2 py-0.5 font-medium text-rose-200">
+            <span class="rounded-full border border-rose-500/40 bg-rose-500/15 px-2 py-0.5 font-medium text-rose-700 dark:text-rose-200">
               {appStore.attention.urgent_count} urgent
             </span>
           {/if}
-          <span class="rounded-full border border-slate-700 bg-slate-900 px-2 py-0.5 text-slate-300">
+          <span class="rounded-full border border-slate-300 bg-white px-2 py-0.5 text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300">
             {appStore.attention.count} open
           </span>
         </div>
       {/if}
 
       <label
-        class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-300 hover:border-slate-700"
+        class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-700 hover:border-slate-300 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300 dark:hover:border-slate-700"
       >
         <input
           type="checkbox"
           checked={appStore.attentionIncludeInforms}
           onchange={(e) =>
             void appStore.setAttentionIncludeInforms((e.currentTarget as HTMLInputElement).checked)}
-          class="h-3.5 w-3.5 rounded border-slate-600 bg-slate-950 accent-sky-500"
+          class="h-3.5 w-3.5 rounded border-slate-400 bg-white accent-sky-500 dark:border-slate-600 dark:bg-slate-950"
         />
         <span>Include unread informs</span>
       </label>
@@ -125,7 +131,7 @@
       <button
         type="button"
         onclick={() => void appStore.refreshAttention()}
-        class="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800"
+        class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
       >
         Refresh
       </button>
@@ -135,10 +141,12 @@
   <!-- Queue List -->
   {#if items.length === 0}
     <div
-      class="flex flex-col items-center justify-center rounded-xl border border-dashed border-slate-800 bg-slate-900/40 px-6 py-14 text-center"
+      class="flex flex-col items-center justify-center rounded-xl border border-dashed border-slate-300 bg-white/70 px-6 py-14 text-center dark:border-slate-800 dark:bg-slate-900/40"
     >
-      <div class="text-sm font-medium text-slate-200">All clear — nothing waiting on you</div>
-      <p class="mt-1 text-xs text-slate-400">
+      <div class="text-sm font-medium text-slate-800 dark:text-slate-200">
+        All clear — nothing waiting on you
+      </div>
+      <p class="mt-1 text-xs text-slate-600 dark:text-slate-400">
         New approvals, questions, and Work-Board reviews appear here in real time via SSE.
       </p>
     </div>
@@ -146,41 +154,41 @@
     <div class="space-y-3">
       {#each items as item (item.id)}
         <article
-          class="rounded-xl border bg-slate-900/80 p-4 shadow-sm transition {item.urgency === 'urgent'
+          class="rounded-xl border bg-white p-4 shadow-sm transition dark:bg-slate-900/80 {item.urgency === 'urgent'
             ? 'border-rose-500/45 ring-1 ring-rose-500/20'
-            : 'border-slate-800 hover:border-slate-700'}"
+            : 'border-slate-200 hover:border-slate-300 dark:border-slate-800 dark:hover:border-slate-700'}"
         >
           <!-- Top row: Title + Short Handle + Badges -->
           <div class="flex flex-wrap items-start justify-between gap-2">
             <div class="min-w-0 flex-1">
               <div class="flex flex-wrap items-center gap-2">
-                <h2 class="text-base font-semibold tracking-tight text-slate-50">
+                <h2 class="text-base font-semibold tracking-tight text-slate-950 dark:text-slate-50">
                   {item.title}
                 </h2>
                 <code
-                  class="rounded bg-slate-800 px-1.5 py-0.5 text-[11px] font-semibold text-sky-300"
+                  class="rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-semibold text-sky-700 dark:bg-slate-800 dark:text-sky-300"
                   title={item.id}
                 >
                   {item.short_id || shortHandle(item.id)}
                 </code>
               </div>
 
-              <div class="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400">
+              <div class="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-400">
                 <span class="rounded-full border px-2 py-0.5 font-medium {urgencyBadge(item.urgency)}">
                   {item.urgency}
                 </span>
-                <span class="rounded-full border border-slate-700/80 bg-slate-800/80 px-2 py-0.5 text-slate-200">
+                <span class="rounded-full border border-slate-300 bg-slate-100 px-2 py-0.5 text-slate-700 dark:border-slate-700/80 dark:bg-slate-800/80 dark:text-slate-200">
                   {kindLabel(item.kind)}
                 </span>
                 {#if item.risk === 'high'}
                   <span
-                    class="rounded-full border border-rose-500/50 bg-rose-500/20 px-2 py-0.5 font-semibold text-rose-200"
+                    class="rounded-full border border-rose-500/50 bg-rose-500/15 px-2 py-0.5 font-semibold text-rose-700 dark:bg-rose-500/20 dark:text-rose-200"
                   >
                     HIGH RISK
                   </span>
                 {/if}
                 {#if item.source}
-                  <span>via <code class="text-slate-300">{item.source}</code></span>
+                  <span>via <code class="text-slate-700 dark:text-slate-300">{item.source}</code></span>
                 {/if}
                 {#if item.created_at}
                   <span>· {fmtRelativeTime(item.created_at)}</span>
@@ -197,7 +205,7 @@
                 <button
                   type="button"
                   onclick={() => void appStore.openPlanPreview(item.id)}
-                  class="inline-flex items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/15 px-2.5 py-1 text-xs font-medium text-sky-200 hover:bg-sky-500/25"
+                  class="inline-flex items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/10 px-2.5 py-1 text-xs font-medium text-sky-700 hover:bg-sky-500/20 dark:bg-sky-500/15 dark:text-sky-200 dark:hover:bg-sky-500/25"
                 >
                   <span>Plan Preview</span>
                 </button>
@@ -209,10 +217,10 @@
                   onclick={() =>
                     appStore.openCallTreeForId(item.tool_call_id || item.parent_tool_call_id || '')}
                   title={`Inspect call tree (${item.tool_call_id || item.parent_tool_call_id || ''})`}
-                  class="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800/90 px-2.5 py-1 font-mono text-[11px] text-slate-200 hover:border-sky-500/50 hover:text-sky-200"
+                  class="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-slate-50 px-2.5 py-1 font-mono text-[11px] text-slate-700 hover:border-sky-500/50 hover:text-sky-700 dark:border-slate-700 dark:bg-slate-800/90 dark:text-slate-200 dark:hover:text-sky-200"
                 >
                   <span>Call Tree</span>
-                  <span class="text-sky-300">
+                  <span class="text-sky-700 dark:text-sky-300">
                     {shortHandle(item.tool_call_id || item.parent_tool_call_id || '')}
                   </span>
                 </button>
@@ -222,7 +230,7 @@
 
           <!-- Summary body (sanitized markdown) -->
           {#if item.summary}
-            <div class="md-prose mt-3 rounded-lg border border-slate-800/80 bg-slate-950/50 p-3">
+            <div class="md-prose mt-3 rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-800/80 dark:bg-slate-950/50">
               {@html renderSafeMarkdown(item.summary)}
             </div>
           {/if}
@@ -245,7 +253,7 @@
 
           <!-- Inline Controls by Item Kind -->
           {#if item.kind === 'approval'}
-            <div class="mt-3.5 flex flex-wrap items-center gap-2 border-t border-slate-800/80 pt-3">
+            <div class="mt-3.5 flex flex-wrap items-center gap-2 border-t border-slate-200 pt-3 dark:border-slate-800/80">
               <input
                 type="text"
                 placeholder="Optional note…"
@@ -256,7 +264,7 @@
                     [item.id]: (e.currentTarget as HTMLInputElement).value,
                   };
                 }}
-                class="min-w-[180px] flex-1 rounded-lg border border-slate-700/90 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 placeholder-slate-500 focus:border-sky-500 focus:outline-none"
+                class="min-w-[180px] flex-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 placeholder-slate-400 focus:border-sky-500 focus:outline-none dark:border-slate-700/90 dark:bg-slate-950 dark:text-slate-100 dark:placeholder-slate-500"
               />
               <button
                 type="button"
@@ -276,13 +284,13 @@
                 type="button"
                 onclick={() =>
                   void appStore.resolveApproval(item.id, 'cancel_approval', approvalNotes[item.id])}
-                class="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-300 hover:bg-slate-700"
+                class="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
               >
                 Cancel
               </button>
             </div>
           {:else if item.kind === 'ask'}
-            <div class="mt-3.5 space-y-2.5 border-t border-slate-800/80 pt-3">
+            <div class="mt-3.5 space-y-2.5 border-t border-slate-200 pt-3 dark:border-slate-800/80">
               {#if item.options.length > 0}
                 <div class="flex flex-wrap gap-1.5">
                   {#each item.options as opt (opt)}
@@ -291,8 +299,8 @@
                       onclick={() => toggleAskOption(item, opt)}
                       aria-pressed={(askSelected[item.id] ?? []).includes(opt)}
                       class="rounded-lg border px-2.5 py-1 text-xs font-medium transition {(askSelected[item.id] ?? []).includes(opt)
-                        ? 'border-sky-400 bg-sky-500/20 text-sky-100'
-                        : 'border-slate-700 bg-slate-950 text-slate-300 hover:border-slate-500'}"
+                        ? 'border-sky-500 bg-sky-500/15 text-sky-800 dark:border-sky-400 dark:bg-sky-500/20 dark:text-sky-100'
+                        : 'border-slate-300 bg-white text-slate-700 hover:border-slate-400 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:border-slate-500'}"
                     >
                       {opt}
                     </button>
@@ -318,7 +326,7 @@
                         void submitAsk(item);
                       }
                     }}
-                    class="min-w-[200px] flex-1 rounded-lg border border-slate-700/90 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 placeholder-slate-500 focus:border-sky-500 focus:outline-none"
+                    class="min-w-[200px] flex-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 placeholder-slate-400 focus:border-sky-500 focus:outline-none dark:border-slate-700/90 dark:bg-slate-950 dark:text-slate-100 dark:placeholder-slate-500"
                   />
                 {/if}
                 <button
@@ -331,14 +339,14 @@
                 <button
                   type="button"
                   onclick={() => void appStore.cancelAsk(item.id)}
-                  class="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-300 hover:bg-slate-700"
+                  class="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
                 >
                   Dismiss
                 </button>
               </div>
             </div>
           {:else if item.kind === 'board_plan'}
-            <div class="mt-3.5 flex flex-wrap items-center gap-2 border-t border-slate-800/80 pt-3">
+            <div class="mt-3.5 flex flex-wrap items-center gap-2 border-t border-slate-200 pt-3 dark:border-slate-800/80">
               <button
                 type="button"
                 onclick={() => void appStore.approveCardPlan(item.id)}
@@ -349,20 +357,20 @@
               <button
                 type="button"
                 onclick={() => void appStore.replanCard(item.id)}
-                class="rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-500/25"
+                class="rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-xs font-medium text-amber-800 hover:bg-amber-500/25 dark:text-amber-200"
               >
                 Replan
               </button>
               <button
                 type="button"
                 onclick={() => appStore.navigate('board', { card: item.id })}
-                class="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700"
+                class="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
               >
                 Inspect on Board →
               </button>
             </div>
           {:else if item.kind === 'board_review'}
-            <div class="mt-3.5 space-y-2 border-t border-slate-800/80 pt-3">
+            <div class="mt-3.5 space-y-2 border-t border-slate-200 pt-3 dark:border-slate-800/80">
               <div class="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
@@ -374,14 +382,14 @@
                 <button
                   type="button"
                   onclick={() => appStore.navigate('board', { card: item.id })}
-                  class="rounded-lg border border-sky-500/40 bg-sky-500/15 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/25"
+                  class="rounded-lg border border-sky-500/40 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-700 hover:bg-sky-500/20 dark:bg-sky-500/15 dark:text-sky-200 dark:hover:bg-sky-500/25"
                 >
                   Inspect Diff & Evidence →
                 </button>
                 <button
                   type="button"
                   onclick={() => void appStore.parkCard(item.id, 'paused-in-review')}
-                  class="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-300 hover:bg-slate-700"
+                  class="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
                 >
                   Park
                 </button>
@@ -397,7 +405,7 @@
                       [item.id]: (e.currentTarget as HTMLSelectElement).value as BoardRevisionKind,
                     };
                   }}
-                  class="rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs text-slate-200"
+                  class="rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-800 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
                 >
                   <option value="adjust">Adjust</option>
                   <option value="extend">Extend</option>
@@ -413,23 +421,23 @@
                       [item.id]: (e.currentTarget as HTMLInputElement).value,
                     };
                   }}
-                  class="min-w-[200px] flex-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 placeholder-slate-500 focus:border-sky-500 focus:outline-none"
+                  class="min-w-[200px] flex-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 placeholder-slate-400 focus:border-sky-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder-slate-500"
                 />
                 <button
                   type="button"
                   onclick={() => void submitBoardRevision(item)}
-                  class="rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-500/25"
+                  class="rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-xs font-medium text-amber-800 hover:bg-amber-500/25 dark:text-amber-200"
                 >
                   Request Changes
                 </button>
               </div>
             </div>
           {:else if item.kind === 'inform'}
-            <div class="mt-3.5 flex flex-wrap items-center gap-2 border-t border-slate-800/80 pt-3">
+            <div class="mt-3.5 flex flex-wrap items-center gap-2 border-t border-slate-200 pt-3 dark:border-slate-800/80">
               <button
                 type="button"
                 onclick={() => void appStore.markInformRead(item.id)}
-                class="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700"
+                class="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
               >
                 Mark Read
               </button>
@@ -441,7 +449,7 @@
                     title: item.title,
                     body: item.summary,
                   })}
-                class="rounded-lg border border-sky-500/40 bg-sky-500/15 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/25"
+                class="rounded-lg border border-sky-500/40 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-700 hover:bg-sky-500/20 dark:bg-sky-500/15 dark:text-sky-200 dark:hover:bg-sky-500/25"
               >
                 Reply in Chat
               </button>
@@ -454,40 +462,40 @@
 
   <!-- Collapsible Recent History -->
   {#if recentHistory.length > 0}
-    <div class="rounded-xl border border-slate-800/90 bg-slate-900/50">
+    <div class="rounded-xl border border-slate-200 bg-white/80 dark:border-slate-800/90 dark:bg-slate-900/50">
       <button
         type="button"
         onclick={() => (showHistory = !showHistory)}
-        class="flex w-full items-center justify-between px-4 py-3 text-left text-xs font-semibold text-slate-300 hover:text-white"
+        class="flex w-full items-center justify-between px-4 py-3 text-left text-xs font-semibold text-slate-700 hover:text-slate-950 dark:text-slate-300 dark:hover:text-white"
       >
         <span>Recent Resolved Decisions ({recentHistory.length})</span>
         <span>{showHistory ? '▾' : '▸'}</span>
       </button>
 
       {#if showHistory}
-        <div class="divide-y divide-slate-800/80 border-t border-slate-800/80">
+        <div class="divide-y divide-slate-200 border-t border-slate-200 dark:divide-slate-800/80 dark:border-slate-800/80">
           {#each recentHistory as h (h.id)}
             <div class="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-xs">
               <div class="min-w-0 flex-1">
-                <span class="font-medium text-slate-200">{h.title}</span>
-                <code class="ml-2 text-[11px] text-slate-400">{shortHandle(h.id)}</code>
+                <span class="font-medium text-slate-800 dark:text-slate-200">{h.title}</span>
+                <code class="ml-2 text-[11px] text-slate-500 dark:text-slate-400">{shortHandle(h.id)}</code>
                 {#if h.note}
-                  <p class="mt-0.5 truncate text-[11px] text-slate-400">{h.note}</p>
+                  <p class="mt-0.5 truncate text-[11px] text-slate-600 dark:text-slate-400">{h.note}</p>
                 {/if}
               </div>
               <div class="flex items-center gap-2 text-[11px]">
                 <span
                   class="rounded-full border px-2 py-0.5 font-medium {h.status === 'approved' ||
                   h.status === 'answered'
-                    ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-200'
+                    ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-200'
                     : h.status === 'denied'
-                      ? 'border-rose-500/40 bg-rose-500/15 text-rose-200'
-                      : 'border-slate-700 bg-slate-800 text-slate-300'}"
+                      ? 'border-rose-500/40 bg-rose-500/15 text-rose-700 dark:text-rose-200'
+                      : 'border-slate-300 bg-slate-100 text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'}"
                 >
                   {h.status}
                 </span>
                 {#if h.resolved_by}
-                  <span class="text-slate-400">by {h.resolved_by}</span>
+                  <span class="text-slate-600 dark:text-slate-400">by {h.resolved_by}</span>
                 {/if}
                 {#if h.resolved_at}
                   <span class="text-slate-500">{fmtRelativeTime(h.resolved_at)}</span>

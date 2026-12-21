@@ -68,7 +68,8 @@ describe('SSE client & reconnect behavior', () => {
 
     sources[0].emit('approvals', { request_id: 'AP-1', status: 'approved' });
     sources[0].emit('board', { action: 'board_ship', card_id: 'WK-1' });
-    expect(receivedTopics).toEqual(['approvals', 'board']);
+    sources[0].emit('sessions', { session: 'principal-chat', busy: true });
+    expect(receivedTopics).toEqual(['approvals', 'board', 'sessions']);
 
     // Simulate hard disconnect (readyState === 2)
     sources[0].triggerDisconnect();
@@ -114,6 +115,14 @@ describe('SSE reconciliation & store reducers', () => {
     });
     expect(pimPlan.refreshPim).toBe(true);
     expect(pimPlan.refreshOverview).toBe(true);
+
+    const sessPlan = planRefreshForTopic('sessions', {
+      activeView: 'attention',
+      drawerOpen: false,
+      includeInformsInAttention: false,
+    });
+    expect(sessPlan.refreshOverview).toBe(true);
+    expect(sessPlan.refreshAttention).toBe(false);
   });
 
   test('patchPresenceFromSse updates manual_dnd, in_meeting, and phone_call_active', () => {

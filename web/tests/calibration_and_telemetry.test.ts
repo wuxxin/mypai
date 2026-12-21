@@ -2,11 +2,12 @@ import { describe, expect, test } from 'bun:test';
 import { summarizeCalibration } from '../src/lib/calibration';
 import {
   buildCallTree,
+  deriveActiveRunsSummary,
   matchesSessionFilter,
   normalizeOneOffTurn,
   normalizeRpcTurn,
 } from '../src/lib/telemetry';
-import type { ValidityCalibrationResponse } from '../src/lib/types';
+import type { OverviewResponse, ValidityCalibrationResponse } from '../src/lib/types';
 
 describe('Validity Gate calibration matrix helpers', () => {
   test('computes matrix row/column totals, precision, and Phase 14 flip readiness', () => {
@@ -120,5 +121,52 @@ describe('telemetry normalization and call-tree builder', () => {
     collect(tree);
     expect(allIds.has('CL-a')).toBe(true);
     expect(allIds.has('CL-b')).toBe(true);
+  });
+
+  test('derives active runs from overview.active_runs and falls back gracefully when missing', () => {
+    const empty = deriveActiveRunsSummary(null);
+    expect(empty).toEqual({
+      active_sessions: 0,
+      busy_sessions: 0,
+      running_turns: 0,
+      active_board_cards: 0,
+      total_running: 0,
+    });
+
+    const explicit = deriveActiveRunsSummary({
+      active_runs: {
+        active_sessions: 3,
+        busy_sessions: 2,
+        running_turns: 1,
+        active_board_cards: 2,
+        total_running: 4,
+      },
+    } as unknown as OverviewResponse);
+    expect(explicit).toEqual({
+      active_sessions: 3,
+      busy_sessions: 2,
+      running_turns: 1,
+      active_board_cards: 2,
+      total_running: 4,
+    });
+
+    const fallback = deriveActiveRunsSummary({
+      agents: [
+        { id: 'principal-chat', type: 'rpc', status: 'running', busy: true },
+        { id: 'lifeos-ops', type: 'rpc', status: 'idle', busy: false },
+        { id: 'old-agent', type: 'rpc', status: 'stopped', busy: false },
+      ],
+      rpc_turns: [{ call_id: 'rpc:1', status: 'running' }],
+      oneoffs: [{ call_id: 'CL-1', status: 'running' }, { call_id: 'CL-2', status: 'done' }],
+      board: {
+        cards: [{ status: 'building' }, { status: 'review' }],
+        in_flight_count: 1,
+      },
+    } as unknown as OverviewResponse);
+    expect(fallback.active_sessions).toBe(2);
+    expect(fallback.busy_sessions).toBe(1);
+    expect(fallback.running_turns).toBe(2);
+    expect(fallback.active_board_cards).toBe(1);
+    expect(fallback.total_running).toBe(3);
   });
 });

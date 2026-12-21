@@ -31,6 +31,17 @@
     BOARD_COLUMNS.filter((col) => !col.hideWhenEmpty || grouped[col.key].length > 0),
   );
 
+  const RUNNING_COLUMNS = new Set(['planning', 'building', 'verifying']);
+
+  function columnIsRunning(colKey: keyof typeof grouped): boolean {
+    return RUNNING_COLUMNS.has(colKey) && grouped[colKey].length > 0;
+  }
+
+  function isRunningCard(status: string): boolean {
+    const norm = String(status ?? '').toLowerCase();
+    return norm === 'planning' || norm === 'building' || norm === 'verifying' || norm === 'shipping';
+  }
+
   async function submitNewCard(ev: Event): Promise<void> {
     ev.preventDefault();
     if (!newTitle.trim() || !newDescription.trim()) {
@@ -64,20 +75,22 @@
   <div class="flex flex-wrap items-center justify-between gap-3">
     <div class="flex flex-wrap items-center gap-3">
       <div>
-        <h1 class="text-lg font-semibold tracking-tight text-slate-100">Hybrid Work Board</h1>
-        <p class="text-xs text-slate-400">
+        <h1 class="text-lg font-semibold tracking-tight text-slate-900 dark:text-slate-100">
+          Hybrid Work Board
+        </h1>
+        <p class="text-xs text-slate-600 dark:text-slate-400">
           Privacy-scoped Local/Cloud lifecycle pipeline & Validity Gate calibration.
         </p>
       </div>
 
       <!-- Sub-tab toggle -->
-      <div class="inline-flex rounded-lg border border-slate-800 bg-slate-900 p-0.5 text-xs">
+      <div class="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-xs dark:border-slate-800 dark:bg-slate-900">
         <button
           type="button"
           onclick={() => (subTab = 'kanban')}
           class="rounded-md px-3 py-1 font-medium transition {subTab === 'kanban'
-            ? 'bg-sky-500/20 text-sky-100'
-            : 'text-slate-400 hover:text-slate-200'}"
+            ? 'bg-white text-sky-700 shadow-xs dark:bg-sky-500/20 dark:text-sky-100'
+            : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'}"
         >
           Board ({cards.length})
         </button>
@@ -88,8 +101,8 @@
             void appStore.refreshCalibration();
           }}
           class="rounded-md px-3 py-1 font-medium transition {subTab === 'calibration'
-            ? 'bg-sky-500/20 text-sky-100'
-            : 'text-slate-400 hover:text-slate-200'}"
+            ? 'bg-white text-sky-700 shadow-xs dark:bg-sky-500/20 dark:text-sky-100'
+            : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'}"
         >
           Validity Calibration
         </button>
@@ -98,11 +111,11 @@
 
     <div class="flex flex-wrap items-center gap-2">
       <!-- WIP telemetry badges -->
-      <div class="hidden items-center gap-1.5 text-[11px] text-slate-400 xl:flex">
-        <span class="rounded-full border border-slate-800 bg-slate-900 px-2 py-0.5">
+      <div class="hidden items-center gap-1.5 text-[11px] text-slate-600 xl:flex dark:text-slate-400">
+        <span class="rounded-full border border-slate-200 bg-white px-2 py-0.5 dark:border-slate-800 dark:bg-slate-900">
           Local P:{wip.local_planning ?? 0}/{wip.local_planning_cap ?? 1} · B:{wip.local_building ?? 0}/{wip.local_building_cap ?? 1}
         </span>
-        <span class="rounded-full border border-slate-800 bg-slate-900 px-2 py-0.5">
+        <span class="rounded-full border border-slate-200 bg-white px-2 py-0.5 dark:border-slate-800 dark:bg-slate-900">
           Cloud P:{wip.cloud_planning ?? 0}/{wip.cloud_planning_cap ?? 2} · B:{wip.cloud_building ?? 0}/{wip.cloud_building_cap ?? 2} · V:{wip.cloud_verifying ?? 0}/{wip.cloud_verifying_cap ?? 2}
         </span>
       </div>
@@ -111,7 +124,7 @@
         <select
           aria-label="Filter by privacy scope"
           bind:value={scopeFilter}
-          class="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-200"
+          class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
         >
           <option value="all">All Scopes</option>
           <option value="private_required">Private Only</option>
@@ -136,12 +149,21 @@
     <div class="thin-scroll flex gap-3 overflow-x-auto pb-4">
       {#each visibleColumns as col (col.key)}
         <div
-          class="flex w-72 shrink-0 flex-col rounded-xl border border-slate-800/90 bg-slate-900/60"
+          class="flex w-72 shrink-0 flex-col rounded-xl border {columnIsRunning(col.key)
+            ? 'border-emerald-500/50 bg-emerald-500/[0.04] dark:bg-emerald-500/[0.06]'
+            : 'border-slate-200 bg-slate-100/75 dark:border-slate-800/90 dark:bg-slate-900/60'}"
         >
-          <div class="flex items-center justify-between border-b border-slate-800/80 px-3 py-2.5">
-            <span class="text-xs font-semibold text-slate-200">{col.label}</span>
+          <div class="flex items-center justify-between border-b border-slate-200/90 px-3 py-2.5 dark:border-slate-800/80">
+            <span class="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-800 dark:text-slate-200">
+              {#if columnIsRunning(col.key)}
+                <span class="h-2 w-2 animate-pulse rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.75)]"></span>
+              {/if}
+              <span>{col.label}</span>
+            </span>
             <span
-              class="rounded-full bg-slate-800 px-2 py-0.5 font-mono text-[11px] font-semibold text-slate-300"
+              class="rounded-full px-2 py-0.5 font-mono text-[11px] font-semibold {columnIsRunning(col.key)
+                ? 'border border-emerald-500/60 bg-emerald-500/20 text-emerald-700 ring-1 ring-emerald-400/40 dark:text-emerald-300'
+                : 'bg-slate-200 text-slate-700 dark:bg-slate-800 dark:text-slate-300'}"
             >
               {grouped[col.key].length}
             </span>
@@ -149,7 +171,7 @@
 
           <div class="thin-scroll flex max-h-[calc(100vh-230px)] flex-col gap-2 overflow-y-auto p-2.5">
             {#if grouped[col.key].length === 0}
-              <div class="rounded-lg border border-dashed border-slate-800/80 py-6 text-center text-[11px] text-slate-500">
+              <div class="rounded-lg border border-dashed border-slate-300 py-6 text-center text-[11px] text-slate-500 dark:border-slate-800/80">
                 Empty
               </div>
             {:else}
@@ -157,35 +179,54 @@
                 <button
                   type="button"
                   onclick={() => void appStore.openBoardCard(card.id)}
-                  class="group rounded-lg border border-slate-800 bg-slate-950/80 p-3 text-left transition hover:border-sky-500/50 hover:bg-slate-900"
+                  class="group rounded-lg border p-3 text-left transition {isRunningCard(card.status)
+                    ? 'border-emerald-500/60 bg-white ring-1 ring-emerald-400/40 shadow-[0_0_12px_rgba(16,185,129,0.22)] hover:border-emerald-400 dark:bg-slate-950/90'
+                    : 'border-slate-200 bg-white hover:border-sky-500/50 hover:bg-slate-50 dark:border-slate-800 dark:bg-slate-950/80 dark:hover:bg-slate-900'}"
                 >
                   <div class="flex items-center justify-between gap-1.5">
-                    <code class="text-[11px] font-semibold text-sky-300">{card.short_id}</code>
+                    <div class="flex items-center gap-1.5">
+                      {#if isRunningCard(card.status)}
+                        <span
+                          class="h-2 w-2 animate-pulse rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.75)]"
+                          title="Stage running"
+                        ></span>
+                      {/if}
+                      <code class="text-[11px] font-semibold text-sky-700 dark:text-sky-300">
+                        {card.short_id}
+                      </code>
+                    </div>
                     <span
                       class="rounded-full border px-1.5 py-0.2 text-[10px] font-semibold {card.privacy_scope ===
                       'private_required'
-                        ? 'border-sky-500/40 bg-sky-500/15 text-sky-200'
-                        : 'border-violet-500/40 bg-violet-500/15 text-violet-200'}"
+                        ? 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:bg-sky-500/15 dark:text-sky-200'
+                        : 'border-violet-500/40 bg-violet-500/10 text-violet-700 dark:bg-violet-500/15 dark:text-violet-200'}"
                     >
                       {card.privacy_scope === 'private_required' ? 'PRIVATE' : 'HYBRID'}
                     </span>
                   </div>
 
-                  <div class="mt-1.5 line-clamp-2 text-xs font-semibold text-slate-100 group-hover:text-white">
+                  <div class="mt-1.5 line-clamp-2 text-xs font-semibold text-slate-900 group-hover:text-slate-950 dark:text-slate-100 dark:group-hover:text-white">
                     {card.title}
                   </div>
 
-                  <div class="mt-2 flex flex-wrap items-center gap-1.5 text-[10px] text-slate-400">
-                    <span class="rounded bg-slate-800/90 px-1.5 py-0.5 font-mono text-slate-300">
+                  <div class="mt-2 flex flex-wrap items-center gap-1.5 text-[10px] text-slate-600 dark:text-slate-400">
+                    <span class="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-slate-700 dark:bg-slate-800/90 dark:text-slate-300">
                       {formatStageRouteSummary(card)}
                     </span>
+                    {#if isRunningCard(card.status)}
+                      <span
+                        class="rounded-full border border-emerald-500/60 bg-emerald-500/20 px-1.5 py-0.2 font-semibold text-emerald-700 dark:text-emerald-300"
+                      >
+                        {card.status}
+                      </span>
+                    {/if}
                     {#if card.risk_level === 'high'}
-                      <span class="rounded bg-rose-500/20 px-1.5 py-0.5 font-semibold text-rose-200">
+                      <span class="rounded bg-rose-500/15 px-1.5 py-0.5 font-semibold text-rose-700 dark:bg-rose-500/20 dark:text-rose-200">
                         HIGH
                       </span>
                     {/if}
                     {#if card.revision_count > 0}
-                      <span class="rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-200">
+                      <span class="rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-800 dark:text-amber-200">
                         rev {card.revision_count}
                       </span>
                     {/if}
@@ -214,51 +255,53 @@
     role="dialog"
     aria-modal="true"
     aria-labelledby="new-card-title"
-    class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-sm"
+    class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-4 backdrop-blur-sm dark:bg-slate-950/80"
   >
     <form
       onsubmit={submitNewCard}
-      class="w-full max-w-lg space-y-4 rounded-xl border border-slate-700 bg-slate-900 p-5 shadow-2xl"
+      class="w-full max-w-lg space-y-4 rounded-xl border border-slate-200 bg-white p-5 shadow-2xl dark:border-slate-700 dark:bg-slate-900"
     >
       <div class="flex items-center justify-between">
-        <h2 id="new-card-title" class="text-sm font-semibold text-slate-100">Create Board Card</h2>
+        <h2 id="new-card-title" class="text-sm font-semibold text-slate-900 dark:text-slate-100">
+          Create Board Card
+        </h2>
         <button
           type="button"
           onclick={() => (showNewCardModal = false)}
-          class="text-xs text-slate-400 hover:text-white"
+          class="text-xs text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white"
         >
           ✕
         </button>
       </div>
 
       <label class="block space-y-1 text-xs">
-        <span class="font-medium text-slate-300">Title</span>
+        <span class="font-medium text-slate-700 dark:text-slate-300">Title</span>
         <input
           type="text"
           required
           bind:value={newTitle}
           placeholder="Concise task title"
-          class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-slate-100 focus:border-sky-500 focus:outline-none"
+          class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-slate-900 focus:border-sky-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
         />
       </label>
 
       <label class="block space-y-1 text-xs">
-        <span class="font-medium text-slate-300">Description (Markdown)</span>
+        <span class="font-medium text-slate-700 dark:text-slate-300">Description (Markdown)</span>
         <textarea
           rows="4"
           required
           bind:value={newDescription}
           placeholder="Goal, acceptance criteria, and constraints…"
-          class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-slate-100 focus:border-sky-500 focus:outline-none"
+          class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-slate-900 focus:border-sky-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
         ></textarea>
       </label>
 
       <div class="grid grid-cols-3 gap-2 text-xs">
         <label class="space-y-1">
-          <span class="font-medium text-slate-300">Privacy Scope</span>
+          <span class="font-medium text-slate-700 dark:text-slate-300">Privacy Scope</span>
           <select
             bind:value={newScope}
-            class="w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100"
+            class="w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
           >
             <option value="private_required">Private (Local)</option>
             <option value="non_private">Non-Private</option>
@@ -266,10 +309,10 @@
         </label>
 
         <label class="space-y-1">
-          <span class="font-medium text-slate-300">Initial Column</span>
+          <span class="font-medium text-slate-700 dark:text-slate-300">Initial Column</span>
           <select
             bind:value={newStatus}
-            class="w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100"
+            class="w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
           >
             <option value="backlog">Backlog</option>
             <option value="ideas">Ideas</option>
@@ -277,10 +320,10 @@
         </label>
 
         <label class="space-y-1">
-          <span class="font-medium text-slate-300">Risk Level</span>
+          <span class="font-medium text-slate-700 dark:text-slate-300">Risk Level</span>
           <select
             bind:value={newRisk}
-            class="w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100"
+            class="w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
           >
             <option value="low">Low</option>
             <option value="high">High</option>
@@ -289,12 +332,12 @@
       </div>
 
       <label class="block space-y-1 text-xs">
-        <span class="font-medium text-slate-300">Repo Path (optional)</span>
+        <span class="font-medium text-slate-700 dark:text-slate-300">Repo Path (optional)</span>
         <input
           type="text"
           bind:value={newRepoPath}
           placeholder="/path/to/repo"
-          class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-slate-100 focus:border-sky-500 focus:outline-none"
+          class="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-slate-900 focus:border-sky-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
         />
       </label>
 
@@ -302,7 +345,7 @@
         <button
           type="button"
           onclick={() => (showNewCardModal = false)}
-          class="rounded-lg border border-slate-700 px-3 py-1.5 text-xs text-slate-300 hover:bg-slate-800"
+          class="rounded-lg border border-slate-300 px-3 py-1.5 text-xs text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
         >
           Cancel
         </button>

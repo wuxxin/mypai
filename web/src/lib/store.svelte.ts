@@ -32,14 +32,21 @@ import {
 import {
   DEFAULT_CHAT_SCROLL_MEMORY,
   applyChatSseEvent,
+  applyLiveTraceSseEvent,
   captureChatScroll,
+  createInitialLiveTraceState,
+  isLiveTraceStreaming,
   patchPresenceFromSse,
   planRefreshForTopic,
+  readChatTracePreference,
+  writeChatTracePreference,
   type ChatScrollMemory,
 } from './reconcile';
 import { buildHashRoute, parseHashRoute } from './router';
 import { createSseClient, type SseClientHandle, type SseStatus } from './sse';
+import { deriveActiveRunsSummary } from './telemetry';
 import type {
+  ActiveRunsSummary,
   ApprovalPlanResponse,
   AttachmentRecord,
   AttentionQueueResponse,
@@ -49,6 +56,7 @@ import type {
   BoardRevisionKind,
   BoardRiskLevel,
   BoardStageRoutes,
+  ChatLiveTraceState,
   ChatSseEvent,
   ChatTurn,
   DeviceActionRequest,
@@ -96,6 +104,8 @@ class AppStore {
   replyInform = $state<ReplyInformContext | null>(null);
   capturingScreen = $state<boolean>(false);
   chatScrollMemory: ChatScrollMemory = { ...DEFAULT_CHAT_SCROLL_MEMORY };
+  chatLiveTrace = $state<ChatLiveTraceState>(createInitialLiveTraceState());
+  liveTraceOpen = $state<boolean>(readChatTracePreference());
 
   // SSE status
   sseStatus = $state<SseStatus>('connecting');
@@ -104,6 +114,7 @@ class AppStore {
   // System Drawer & Modals
   drawerOpen = $state<boolean>(false);
   drawerTab = $state<DrawerTab>('sessions');
+  drawerTelemetryView = $state<'flat' | 'tree'>('flat');
   highlightCallId = $state<string | null>(null);
 
   planModalOpen = $state<boolean>(false);
@@ -142,6 +153,8 @@ class AppStore {
     ),
   );
   isManualDnd = $derived<boolean>(Boolean(this.overview?.presence?.manual_dnd));
+  activeRuns = $derived<ActiveRunsSummary>(deriveActiveRunsSummary(this.overview));
+  liveTraceStreaming = $derived<boolean>(isLiveTraceStreaming(this.chatLiveTrace));
 
   private sseHandle: SseClientHandle | null = null;
   private refreshTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -308,6 +321,7 @@ class AppStore {
         this.chatStreamStatus = next.streamStatus;
         this.chatStreamTone = next.streamTone;
         this.chatUnreadCount = next.unreadCount;
+        this.chatLiveTrace = applyLiveTraceSseEvent(this.chatLiveTrace, payload);
       },
     });
   }
@@ -418,10 +432,24 @@ class AppStore {
   }
 
   openCallTreeForId(callId: string): void {
-    this.highlightCallId = callId;
+    this.highlightCallId = callId || null;
     this.drawerTab = 'sessions';
+    this.drawerTelemetryView = 'tree';
     this.drawerOpen = true;
     void this.refreshOverview(true);
+  }
+
+  setLiveTraceOpen(open: boolean): void {
+    this.liveTraceOpen = open;
+    writeChatTracePreference(open);
+  }
+
+  toggleLiveTrace(): void {
+    this.setLiveTraceOpen(!this.liveTraceOpen);
+  }
+
+  clearLiveTrace(): void {
+    this.chatLiveTrace = createInitialLiveTraceState();
   }
 
   // Plan preview modal

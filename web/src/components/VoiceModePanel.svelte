@@ -117,7 +117,7 @@
   });
 </script>
 
-<div class="rounded-xl border border-sky-500/35 bg-slate-900/90 p-4 shadow-lg">
+<div class="rounded-xl border border-sky-500/35 bg-white p-4 shadow-lg dark:bg-slate-900/90">
   <div class="flex flex-wrap items-center justify-between gap-2">
     <div class="flex items-center gap-2">
       <span
@@ -125,16 +125,18 @@
           ? activity === 'speaking'
             ? 'bg-sky-400 animate-pulse'
             : activity === 'listening'
-              ? 'bg-emerald-400 animate-pulse'
+              ? 'bg-emerald-400 animate-pulse shadow-[0_0_8px_rgba(52,211,153,0.75)]'
               : 'bg-emerald-400'
           : connState === 'connecting'
             ? 'bg-amber-400 animate-pulse'
             : connState === 'error'
               ? 'bg-rose-500'
-              : 'bg-slate-500'}"
+              : 'bg-slate-400 dark:bg-slate-500'}"
       ></span>
-      <span class="text-sm font-semibold text-slate-100">Realtime Voice Mode</span>
-      <span class="rounded-full border border-slate-700 bg-slate-950 px-2 py-0.5 text-[11px] capitalize text-slate-300">
+      <span class="text-sm font-semibold text-slate-900 dark:text-slate-100">
+        Realtime Voice Mode
+      </span>
+      <span class="rounded-full border border-slate-300 bg-slate-100 px-2 py-0.5 text-[11px] capitalize text-slate-700 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300">
         {connState === 'connected' ? activity : connState}
       </span>
     </div>
@@ -144,7 +146,7 @@
         aria-label="Voice language"
         bind:value={language}
         onchange={applyConfigUpdate}
-        class="rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-200"
+        class="rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs text-slate-800 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
       >
         <option value="auto">Auto (DE/EN)</option>
         <option value="en">English</option>
@@ -155,7 +157,7 @@
         aria-label="Assistant voice"
         bind:value={voice}
         onchange={applyConfigUpdate}
-        class="rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-200"
+        class="rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs text-slate-800 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
       >
         <option value="af_heart">af_heart (EN)</option>
         <option value="am_adam">am_adam (EN)</option>
@@ -169,7 +171,7 @@
           stopVoiceSession();
           onClose();
         }}
-        class="rounded-lg border border-slate-700 px-2 py-1 text-xs text-slate-300 hover:bg-slate-800"
+        class="rounded-lg border border-slate-300 px-2 py-1 text-xs text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
       >
         Close
       </button>
@@ -177,23 +179,23 @@
   </div>
 
   {#if errorMsg}
-    <div class="mt-3 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+    <div class="mt-3 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-200">
       {errorMsg}
     </div>
   {/if}
 
   <!-- Waveform / VAD Meter + Controls -->
-  <div class="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-800 bg-slate-950/75 px-3.5 py-3">
+  <div class="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-3 dark:border-slate-800 dark:bg-slate-950/75">
     <div class="flex h-9 items-center gap-1" aria-label="Audio input level meter">
       {#each barMultipliers as mult, idx (idx)}
         <span
           class="w-1.5 rounded-full transition-all duration-75 {activity === 'speaking'
-            ? 'bg-sky-400'
+            ? 'bg-sky-500 dark:bg-sky-400'
             : activity === 'listening'
-              ? 'bg-emerald-400'
+              ? 'bg-emerald-500 dark:bg-emerald-400'
               : connState === 'connected'
-                ? 'bg-slate-500'
-                : 'bg-slate-700'}"
+                ? 'bg-slate-400 dark:bg-slate-500'
+                : 'bg-slate-300 dark:bg-slate-700'}"
           style={`height: ${Math.max(14, Math.min(100, Math.round((activity === 'speaking' ? 0.65 : micLevel) * mult * 100)))}%`}
         ></span>
       {/each}
@@ -214,8 +216,8 @@
           onclick={() => (muted = !muted)}
           aria-pressed={muted}
           class="rounded-lg border px-2.5 py-1.5 text-xs font-medium {muted
-            ? 'border-amber-500/50 bg-amber-500/20 text-amber-100'
-            : 'border-slate-700 bg-slate-800 text-slate-200 hover:bg-slate-700'}"
+            ? 'border-amber-500/50 bg-amber-500/20 text-amber-900 dark:text-amber-100'
+            : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700'}"
         >
           {muted ? 'Unmute Mic' : 'Mute Mic'}
         </button>
@@ -223,7 +225,7 @@
         <button
           type="button"
           onclick={handleBargeIn}
-          class="rounded-lg border border-amber-500/50 bg-amber-500/20 px-3 py-1.5 text-xs font-semibold text-amber-100 hover:bg-amber-500/30"
+          class="rounded-lg border border-amber-500/50 bg-amber-500/20 px-3 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-500/30 dark:text-amber-100"
         >
           Interrupt / Barge-In
         </button>
@@ -241,14 +243,14 @@
 
   <!-- Live Transcript -->
   <div class="mt-3 space-y-2">
-    <div class="flex items-center justify-between text-[11px] text-slate-400">
+    <div class="flex items-center justify-between text-[11px] text-slate-600 dark:text-slate-400">
       <span>Live Transcript ({entries.length})</span>
       <div class="flex items-center gap-2">
         {#if entries.length > 0}
           <button
             type="button"
             onclick={() => client.clearTranscript()}
-            class="text-slate-400 hover:text-slate-200"
+            class="text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200"
           >
             Clear
           </button>
@@ -264,7 +266,7 @@
       </div>
     </div>
 
-    <div class="thin-scroll max-h-48 space-y-1.5 overflow-y-auto rounded-lg border border-slate-800 bg-slate-950/60 p-2.5">
+    <div class="thin-scroll max-h-48 space-y-1.5 overflow-y-auto rounded-lg border border-slate-200 bg-slate-50 p-2.5 dark:border-slate-800 dark:bg-slate-950/60">
       {#if entries.length === 0}
         <p class="py-3 text-center text-xs text-slate-500">
           Start voice to talk over local Silero VAD → STT → Strata → Kokoro TTS.
@@ -273,15 +275,15 @@
         {#each entries as entry (entry.id)}
           <div
             class="rounded-lg px-2.5 py-1.5 text-xs {entry.role === 'user'
-              ? 'bg-sky-500/10 text-sky-100'
-              : 'bg-slate-800/80 text-slate-200'}"
+              ? 'bg-sky-500/10 text-sky-900 dark:text-sky-100'
+              : 'bg-white text-slate-800 dark:bg-slate-800/80 dark:text-slate-200'}"
           >
-            <span class="mr-1.5 font-semibold text-slate-400">
+            <span class="mr-1.5 font-semibold text-slate-600 dark:text-slate-400">
               {entry.role === 'user' ? 'You:' : 'Assistant:'}
             </span>
             <span>{entry.text}</span>
             {#if !entry.final}
-              <span class="ml-1 inline-block h-2 w-1 animate-pulse bg-sky-400 align-middle"></span>
+              <span class="ml-1 inline-block h-2 w-1 animate-pulse bg-sky-500 align-middle dark:bg-sky-400"></span>
             {/if}
           </div>
         {/each}

@@ -60,13 +60,13 @@
     if (style === 'ok') return 'bg-emerald-600 text-white hover:bg-emerald-500';
     if (style === 'warn') return 'bg-amber-600 text-white hover:bg-amber-500';
     if (style === 'danger') return 'bg-rose-600 text-white hover:bg-rose-500';
-    return 'border border-slate-700 bg-slate-800 text-slate-200 hover:bg-slate-700';
+    return 'border border-slate-300 bg-white text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700';
   }
 </script>
 
-<div class="mt-2.5 space-y-2.5 rounded-lg border border-slate-800 bg-slate-900/70 p-3">
+<div class="mt-2.5 space-y-2.5 rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-900/70">
   {#if surface.title}
-    <div class="text-xs font-semibold text-slate-200">{surface.title}</div>
+    <div class="text-xs font-semibold text-slate-800 dark:text-slate-200">{surface.title}</div>
   {/if}
 
   {#each surface.components ?? [] as comp, idx (idx)}
@@ -81,7 +81,7 @@
   {/each}
 
   {#if !readOnly && surface.actions && surface.actions.length > 0}
-    <div class="flex flex-wrap gap-2 border-t border-slate-800 pt-2.5">
+    <div class="flex flex-wrap gap-2 border-t border-slate-200 pt-2.5 dark:border-slate-800">
       {#each surface.actions as act (act.id)}
         <button
           type="button"

@@ -21,21 +21,21 @@
 </script>
 
 {#if appStore.bootstrapping}
-  <main class="flex min-h-screen items-center justify-center bg-slate-950 p-6">
+  <main class="flex min-h-screen items-center justify-center bg-slate-50 p-6 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
     <div class="flex flex-col items-center gap-3 text-center">
       <span
         class="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-sky-500 to-indigo-600 text-sm font-bold text-white shadow-lg"
       >
         MP
       </span>
-      <p class="text-sm font-medium text-slate-300">Connecting to MyPAI Control Plane…</p>
+      <p class="text-sm font-medium text-slate-600 dark:text-slate-300">Connecting to MyPAI Control Plane…</p>
     </div>
   </main>
 {:else if appStore.bootError}
-  <main class="flex min-h-screen items-center justify-center bg-slate-950 p-6">
-    <div class="max-w-md rounded-xl border border-rose-500/40 bg-slate-900 p-6 text-center">
-      <h1 class="text-base font-semibold text-rose-200">Session Bootstrap Failed</h1>
-      <p class="mt-2 text-xs text-slate-400">{appStore.bootError}</p>
+  <main class="flex min-h-screen items-center justify-center bg-slate-50 p-6 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+    <div class="max-w-md rounded-xl border border-rose-500/40 bg-white p-6 text-center shadow-lg dark:bg-slate-900">
+      <h1 class="text-base font-semibold text-rose-700 dark:text-rose-200">Session Bootstrap Failed</h1>
+      <p class="mt-2 text-xs text-slate-600 dark:text-slate-400">{appStore.bootError}</p>
       <div class="mt-4 flex justify-center gap-2">
         <button
           type="button"
@@ -46,7 +46,7 @@
         </button>
         <a
           href="/ui/login"
-          class="rounded-lg border border-slate-700 px-3.5 py-1.5 text-xs text-slate-200 hover:bg-slate-800"
+          class="rounded-lg border border-slate-300 px-3.5 py-1.5 text-xs text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
         >
           Sign In
         </a>
@@ -54,7 +54,7 @@
     </div>
   </main>
 {:else}
-  <div class="min-h-screen bg-slate-950 text-slate-100">
+  <div class="min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
     <HeaderBar />
 
     <main class="mx-auto max-w-[1600px] px-3 py-4 sm:px-5 sm:py-5">
