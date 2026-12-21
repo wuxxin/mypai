@@ -42,6 +42,8 @@ When working through Phases 8+ in Antigravity, **proactively remind the Principa
 
 ### Phase 13 — Clean-Slate Svelte 5 WebUI, Tight Gateway↔PIM, Unified Voice Stack & Dev QoL
 
+> **Design Spec Locked (2026-12-21):** See [Phase 13 Design Spec](phase13-design-spec.md) for locked contracts, trust-boundary review, disjoint `M0` + `T1`–`T6` file ownership, legacy-purge checklist, and pre-cutover Tier 2 `security-arch-auditor` gate.
+
 Merges the clean-slate Svelte 5 WebUI redesign, tighter zero-LLM Gateway↔PIM integration, unified dictation + live bidirectional voice streaming, daily signals, dev QoL, and all Phase 12 follow-up unlocks into one cohesive feature phase (split cleanly into disjoint parallel `/swarm` tracks after `/grill-me` + `M0`):
 
 1. **Clean-Slate Content-First Svelte 5 WebUI (`:22085/ui`):**
