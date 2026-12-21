@@ -268,7 +268,8 @@ def test_d2_6_ui_security_headers(tmp_path: Path) -> None:
     assert login_page.headers.get("cache-control") == "no-store"
     assert login_page.headers.get("x-frame-options") == "DENY"
     assert login_page.headers.get("x-content-type-options") == "nosniff"
-    assert login_page.headers.get("referrer-policy") == "no-referrer"
+    # /ui/login uses same-origin so Chromium/WebView form POSTs send real Origin (not `Origin: null`)
+    assert login_page.headers.get("referrer-policy") == "same-origin"
     assert "script-src 'none'" in (login_page.headers.get("content-security-policy") or "")
 
     login_resp = client.post(

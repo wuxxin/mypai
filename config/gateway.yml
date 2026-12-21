@@ -149,7 +149,7 @@ board:
     model: qwen3.8-flash-next
     reasoning_effort: medium
     max_tokens: 2048
-    timeout_seconds: 30.0
+    timeout_seconds: 90.0
 
 # Generic gateway-managed named RPC sessions.
 # start:          on_demand | always

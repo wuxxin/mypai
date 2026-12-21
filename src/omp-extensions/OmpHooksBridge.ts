@@ -158,7 +158,7 @@ interface HookOutput {
 const TOOL_UP: Record<string, string> = {
   bash: "Bash", read: "Read", write: "Write", edit: "Edit", glob: "Glob",
   grep: "Grep", task: "Task", todo: "Todo", ask: "AskUserQuestion",
-  web_search: "WebSearch", hub: "Hub", eval: "Eval", lsp: "Lsp",
+  fetch: "WebFetch", web_search: "WebSearch", hub: "Hub", eval: "Eval", lsp: "Lsp",
   debug: "Debug", browser: "Browser", inspect_image: "InspectImage",
 };
 

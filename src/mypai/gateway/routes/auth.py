@@ -19,7 +19,13 @@ from mypai.rpc.process import iso_utc
 def build_auth_routes(ctx: GatewayContext) -> list[Route]:
     """Build UI login, logout, ticket exchange, and bridge ticket-mint routes."""
 
-    login_headers = {**ctx.ui_sec_headers, "Content-Security-Policy": UI_LOGIN_CSP}
+    login_headers = {
+        **ctx.ui_sec_headers,
+        "Content-Security-Policy": UI_LOGIN_CSP,
+        # Chromium/WebView sends `Origin: null` on form POSTs from `no-referrer` documents;
+        # `same-origin` leaks zero external referrers while preserving real `Origin` for verify_same_origin().
+        "Referrer-Policy": "same-origin",
+    }
 
     async def ui_login_get(request: Request) -> Response:
         if not ctx.config.ui.enabled:

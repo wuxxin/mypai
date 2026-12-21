@@ -2,6 +2,8 @@
   import {
     BOARD_COLUMNS,
     formatStageRouteSummary,
+    getCardWaitBadge,
+    getColumnWaitSummary,
     groupCardsByColumn,
   } from '../lib/board';
   import { fmtRelativeTime } from '../lib/format';
@@ -13,6 +15,14 @@
   let subTab = $state<'kanban' | 'calibration'>('kanban');
   let scopeFilter = $state<'all' | BoardPrivacyScope>('all');
   let showNewCardModal = $state<boolean>(false);
+  let nowMs = $state<number>(Date.now());
+
+  $effect(() => {
+    const timer = setInterval(() => {
+      nowMs = Date.now();
+    }, 30_000);
+    return () => clearInterval(timer);
+  });
 
   // New card form state
   let newTitle = $state<string>('');
@@ -29,6 +39,17 @@
 
   const visibleColumns = $derived(
     BOARD_COLUMNS.filter((col) => !col.hideWhenEmpty || grouped[col.key].length > 0),
+  );
+  const columnWaitMap = $derived(
+    Object.fromEntries(
+      visibleColumns.map((col) => [
+        col.key,
+        getColumnWaitSummary(col.key, grouped[col.key], nowMs),
+      ]),
+    ),
+  );
+  const cardWaitMap = $derived(
+    Object.fromEntries(cards.map((card) => [card.id, getCardWaitBadge(card, nowMs)])),
   );
 
   const RUNNING_COLUMNS = new Set(['planning', 'building', 'verifying']);
@@ -151,22 +172,44 @@
         <div
           class="flex w-72 shrink-0 flex-col rounded-xl border {columnIsRunning(col.key)
             ? 'border-emerald-500/50 bg-emerald-500/[0.04] dark:bg-emerald-500/[0.06]'
-            : 'border-slate-200 bg-slate-100/75 dark:border-slate-800/90 dark:bg-slate-900/60'}"
+            : columnWaitMap[col.key]?.severity === 'rose'
+              ? 'border-rose-500/60 bg-rose-500/[0.04] dark:bg-rose-500/[0.06]'
+              : columnWaitMap[col.key]?.severity === 'amber'
+                ? 'border-amber-500/60 bg-amber-500/[0.04] dark:bg-amber-500/[0.06]'
+                : 'border-slate-200 bg-slate-100/75 dark:border-slate-800/90 dark:bg-slate-900/60'}"
         >
-          <div class="flex items-center justify-between border-b border-slate-200/90 px-3 py-2.5 dark:border-slate-800/80">
+          <div class="flex items-center justify-between gap-2 border-b border-slate-200/90 px-3 py-2.5 dark:border-slate-800/80">
             <span class="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-800 dark:text-slate-200">
               {#if columnIsRunning(col.key)}
                 <span class="h-2 w-2 animate-pulse rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.75)]"></span>
               {/if}
               <span>{col.label}</span>
             </span>
-            <span
-              class="rounded-full px-2 py-0.5 font-mono text-[11px] font-semibold {columnIsRunning(col.key)
-                ? 'border border-emerald-500/60 bg-emerald-500/20 text-emerald-700 ring-1 ring-emerald-400/40 dark:text-emerald-300'
-                : 'bg-slate-200 text-slate-700 dark:bg-slate-800 dark:text-slate-300'}"
-            >
-              {grouped[col.key].length}
-            </span>
+            <div class="flex items-center gap-1.5">
+              {#if columnWaitMap[col.key]}
+                <span
+                  class="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold {columnWaitMap[
+                    col.key
+                  ]?.severity === 'rose'
+                    ? 'border-rose-500/60 bg-rose-500/15 text-rose-800 dark:border-rose-400/50 dark:bg-rose-500/25 dark:text-rose-200'
+                    : 'border-amber-500/60 bg-amber-500/15 text-amber-800 dark:border-amber-400/50 dark:bg-amber-500/25 dark:text-amber-200'}"
+                >
+                  <span
+                    class="h-1.5 w-1.5 rounded-full {columnWaitMap[col.key]?.severity === 'rose'
+                      ? 'animate-pulse bg-rose-500 dark:bg-rose-400'
+                      : 'bg-amber-500 dark:bg-amber-400'}"
+                  ></span>
+                  <span>{columnWaitMap[col.key]?.label}</span>
+                </span>
+              {/if}
+              <span
+                class="rounded-full px-2 py-0.5 font-mono text-[11px] font-semibold {columnIsRunning(col.key)
+                  ? 'border border-emerald-500/60 bg-emerald-500/20 text-emerald-700 ring-1 ring-emerald-400/40 dark:text-emerald-300'
+                  : 'bg-slate-200 text-slate-700 dark:bg-slate-800 dark:text-slate-300'}"
+              >
+                {grouped[col.key].length}
+              </span>
+            </div>
           </div>
 
           <div class="thin-scroll flex max-h-[calc(100vh-230px)] flex-col gap-2 overflow-y-auto p-2.5">
@@ -181,7 +224,11 @@
                   onclick={() => void appStore.openBoardCard(card.id)}
                   class="group rounded-lg border p-3 text-left transition {isRunningCard(card.status)
                     ? 'border-emerald-500/60 bg-white ring-1 ring-emerald-400/40 shadow-[0_0_12px_rgba(16,185,129,0.22)] hover:border-emerald-400 dark:bg-slate-950/90'
-                    : 'border-slate-200 bg-white hover:border-sky-500/50 hover:bg-slate-50 dark:border-slate-800 dark:bg-slate-950/80 dark:hover:bg-slate-900'}"
+                    : cardWaitMap[card.id]?.severity === 'rose'
+                      ? 'border-rose-500/70 bg-rose-50/60 ring-1 ring-rose-500/35 shadow-[0_0_12px_rgba(244,63,94,0.18)] hover:border-rose-500 dark:border-rose-500/60 dark:bg-rose-950/25 dark:ring-rose-400/35 dark:hover:border-rose-400'
+                      : cardWaitMap[card.id]?.severity === 'amber'
+                        ? 'border-amber-500/70 bg-amber-50/60 ring-1 ring-amber-400/40 shadow-[0_0_12px_rgba(245,158,11,0.16)] hover:border-amber-500 dark:border-amber-500/60 dark:bg-amber-950/20 dark:ring-amber-400/30 dark:hover:border-amber-400'
+                        : 'border-slate-200 bg-white hover:border-sky-500/50 hover:bg-slate-50 dark:border-slate-800 dark:bg-slate-950/80 dark:hover:bg-slate-900'}"
                 >
                   <div class="flex items-center justify-between gap-1.5">
                     <div class="flex items-center gap-1.5">
@@ -208,6 +255,25 @@
                   <div class="mt-1.5 line-clamp-2 text-xs font-semibold text-slate-900 group-hover:text-slate-950 dark:text-slate-100 dark:group-hover:text-white">
                     {card.title}
                   </div>
+
+                  {#if cardWaitMap[card.id]}
+                    <div class="mt-2">
+                      <span
+                        class="inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-semibold {cardWaitMap[
+                          card.id
+                        ]?.severity === 'rose'
+                          ? 'border-rose-500/50 bg-rose-500/15 text-rose-800 dark:border-rose-400/50 dark:bg-rose-500/20 dark:text-rose-200'
+                          : 'border-amber-500/50 bg-amber-500/15 text-amber-800 dark:border-amber-400/50 dark:bg-amber-500/20 dark:text-amber-200'}"
+                      >
+                        <span
+                          class="h-1.5 w-1.5 rounded-full {cardWaitMap[card.id]?.severity === 'rose'
+                            ? 'animate-pulse bg-rose-500 dark:bg-rose-400'
+                            : 'bg-amber-500 dark:bg-amber-400'}"
+                        ></span>
+                        <span>{cardWaitMap[card.id]?.label}</span>
+                      </span>
+                    </div>
+                  {/if}
 
                   <div class="mt-2 flex flex-wrap items-center gap-1.5 text-[10px] text-slate-600 dark:text-slate-400">
                     <span class="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-slate-700 dark:bg-slate-800/90 dark:text-slate-300">

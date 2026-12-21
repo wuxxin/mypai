@@ -1,22 +1,28 @@
 <script lang="ts">
   import { boardEvidenceDiffUrl } from '../lib/api';
-  import { BOARD_STAGES, defaultStageRoutesForScope } from '../lib/board';
+  import {
+    BOARD_STAGES,
+    canSubmitBoardDecision,
+    defaultStageRoutesForScope,
+    getBoardDecisionOptions,
+    resolveBoardDecisionOption,
+    type BoardDecisionActionId,
+    type BoardDecisionTone,
+  } from '../lib/board';
   import { fmtRelativeTime, renderSafeMarkdown } from '../lib/format';
   import { appStore } from '../lib/store.svelte';
   import type {
-    BoardParkReason,
     BoardPrivacyScope,
-    BoardRevisionKind,
     BoardStage,
     BoardStageRoutes,
   } from '../lib/types';
   import UiSurfaceRenderer from './UiSurfaceRenderer.svelte';
 
-  let revisionKind = $state<BoardRevisionKind>('adjust');
-  let revisionFeedback = $state<string>('');
+  let selectedDecisionId = $state<BoardDecisionActionId>('ship');
+  let decisionNote = $state<string>('');
   let skipReplan = $state<boolean>(false);
-  let parkReason = $state<BoardParkReason>('someday');
-  let parkNote = $state<string>('');
+  let submittingDecision = $state<boolean>(false);
+  let lastDecisionKey = $state<string>('');
   let selectedPackId = $state<string | null>(null);
   let showDiffFrame = $state<boolean>(false);
   let editingRouting = $state<boolean>(false);
@@ -39,6 +45,11 @@
         ),
     ),
   );
+  const decisionOptions = $derived(card ? getBoardDecisionOptions(card) : []);
+  const activeDecision = $derived(resolveBoardDecisionOption(decisionOptions, selectedDecisionId));
+  const canSubmit = $derived(
+    canSubmitBoardDecision(activeDecision, decisionNote) && !submittingDecision,
+  );
 
   $effect(() => {
     if (card) {
@@ -47,8 +58,38 @@
       confirmDowngrade = false;
       selectedPackId = packs[0]?.id ?? null;
       showDiffFrame = false;
+      const nextKey = `${card.id}:${card.status}:${card.plan_approved}:${card.needs_plan_approval}`;
+      if (nextKey !== lastDecisionKey) {
+        lastDecisionKey = nextKey;
+        const opts = getBoardDecisionOptions(card);
+        selectedDecisionId = opts[0]?.id ?? 'ship';
+        decisionNote = '';
+        skipReplan = false;
+      }
+    } else {
+      lastDecisionKey = '';
     }
   });
+
+  function decisionSubmitButtonClasses(tone: BoardDecisionTone): string {
+    switch (tone) {
+      case 'emerald':
+        return 'bg-emerald-600 text-white hover:bg-emerald-500';
+      case 'amber':
+        return 'bg-amber-600 text-white hover:bg-amber-500';
+      case 'sky':
+        return 'bg-sky-600 text-white hover:bg-sky-500';
+      case 'slate':
+        return 'bg-slate-700 text-white hover:bg-slate-600 dark:bg-slate-600 dark:hover:bg-slate-500';
+    }
+  }
+
+  function handleDecisionChange(nextId: BoardDecisionActionId): void {
+    selectedDecisionId = nextId;
+    if (nextId !== 'request_adjust') {
+      skipReplan = false;
+    }
+  }
 
   function handleScopeDraftChange(nextScope: BoardPrivacyScope): void {
     draftScope = nextScope;
@@ -80,20 +121,59 @@
     editingRouting = false;
   }
 
-  async function submitRevision(): Promise<void> {
-    if (!card) return;
-    if (!revisionFeedback.trim()) {
-      appStore.pushToast('Please enter revision feedback', 'warn');
+  async function submitDecision(): Promise<void> {
+    if (!card || !activeDecision || submittingDecision) return;
+    const note = decisionNote.trim();
+    if (activeDecision.noteRequired && !note) {
+      appStore.pushToast('Please enter a note / feedback for this decision', 'warn');
       return;
     }
-    const ok = await appStore.requestCardChanges(card.id, {
-      kind: revisionKind,
-      feedback: revisionFeedback.trim(),
-      skip_replan: skipReplan,
-    });
-    if (ok) {
-      revisionFeedback = '';
-      skipReplan = false;
+    submittingDecision = true;
+    try {
+      switch (activeDecision.id) {
+        case 'promote':
+          await appStore.promoteCard(card.id);
+          decisionNote = '';
+          break;
+        case 'approve_plan':
+          await appStore.approveCardPlan(card.id);
+          decisionNote = '';
+          break;
+        case 'replan':
+          await appStore.replanCard(card.id);
+          decisionNote = '';
+          break;
+        case 'ship':
+          await appStore.shipCard(card.id);
+          decisionNote = '';
+          break;
+        case 'request_adjust':
+        case 'request_extend':
+        case 'request_replan': {
+          const ok = await appStore.requestCardChanges(card.id, {
+            kind: activeDecision.revisionKind!,
+            feedback: note,
+            skip_replan: activeDecision.showSkipReplan ? skipReplan : false,
+          });
+          if (ok) {
+            decisionNote = '';
+            skipReplan = false;
+          }
+          break;
+        }
+        case 'resume':
+          await appStore.resumeCard(card.id);
+          decisionNote = '';
+          break;
+        case 'park_paused_in_review':
+        case 'park_blocked':
+        case 'park_someday':
+          await appStore.parkCard(card.id, activeDecision.parkReason!, note || undefined);
+          decisionNote = '';
+          break;
+      }
+    } finally {
+      submittingDecision = false;
     }
   }
 
@@ -179,95 +259,107 @@
         {#if appStore.boardCardDetailLoading && !card}
           <p class="text-sm text-slate-600 dark:text-slate-400">Loading card details…</p>
         {:else if card}
-          <!-- Action Toolbar -->
-          <div class="flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950/60">
-            {#if card.status === 'ideas'}
-              <button
-                type="button"
-                onclick={() => void appStore.promoteCard(card.id)}
-                class="rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-500"
-              >
-                Promote to Backlog
-              </button>
-            {/if}
-
-            {#if card.needs_plan_approval || (card.status === 'planned' && !card.plan_approved)}
-              <button
-                type="button"
-                onclick={() => void appStore.approveCardPlan(card.id)}
-                class="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500"
-              >
-                Approve Plan
-              </button>
-              <button
-                type="button"
-                onclick={() => void appStore.replanCard(card.id)}
-                class="rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-xs font-medium text-amber-800 hover:bg-amber-500/25 dark:text-amber-200"
-              >
-                Replan
-              </button>
-            {/if}
-
-            {#if card.status === 'review'}
-              <button
-                type="button"
-                onclick={() => void appStore.shipCard(card.id)}
-                class="rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500"
-              >
-                Approve & Ship
-              </button>
-            {/if}
-
-            {#if card.status === 'parked'}
-              <button
-                type="button"
-                onclick={() => void appStore.resumeCard(card.id)}
-                class="rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-500"
-              >
-                Resume Card
-              </button>
-            {:else if card.status !== 'done' && card.status !== 'shipped'}
-              <div class="flex items-center gap-1.5">
-                <select
-                  aria-label="Park reason"
-                  bind:value={parkReason}
-                  class="rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
-                >
-                  <option value="someday">someday</option>
-                  <option value="blocked">blocked</option>
-                  <option value="paused-in-review">paused-in-review</option>
-                </select>
-                <input
-                  type="text"
-                  bind:value={parkNote}
-                  placeholder="Park note…"
-                  class="w-36 rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-900 placeholder-slate-400 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:placeholder-slate-500"
-                />
+          <!-- Unified Decision & Card Utilities -->
+          <div class="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-3.5 dark:border-slate-800 dark:bg-slate-950/60">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                {activeDecision ? 'Decision' : 'Card Actions'}
+              </div>
+              <div class="flex items-center gap-2">
                 <button
                   type="button"
-                  onclick={() => void appStore.parkCard(card.id, parkReason, parkNote)}
+                  onclick={() => (editingRouting = !editingRouting)}
                   class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
                 >
-                  Park
+                  {editingRouting ? 'Cancel Routing Edit' : 'Edit Privacy / Routes'}
+                </button>
+
+                <button
+                  type="button"
+                  onclick={() => void appStore.deleteCard(card.id)}
+                  class="rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1.5 text-xs text-rose-700 hover:bg-rose-500/20 dark:text-rose-200"
+                >
+                  Delete
                 </button>
               </div>
+            </div>
+
+            {#if activeDecision}
+              <div class="space-y-2.5 border-t border-slate-200/80 pt-3 dark:border-slate-800/80">
+                <div>
+                  <label
+                    for="board-decision-action"
+                    class="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-400"
+                  >
+                    Action
+                  </label>
+                  <select
+                    id="board-decision-action"
+                    aria-label="Decision action"
+                    value={activeDecision.id}
+                    onchange={(e) =>
+                      handleDecisionChange(
+                        (e.currentTarget as HTMLSelectElement).value as BoardDecisionActionId,
+                      )}
+                    class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-900 focus:border-sky-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                  >
+                    {#each decisionOptions as opt (opt.id)}
+                      <option value={opt.id}>{opt.label}</option>
+                    {/each}
+                  </select>
+                </div>
+
+                <div>
+                  <div class="mb-1 flex items-center justify-between gap-2">
+                    <label
+                      for="board-decision-note"
+                      class="text-[11px] font-medium text-slate-600 dark:text-slate-400"
+                    >
+                      Note / Feedback
+                    </label>
+                    <span
+                      class="rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide {activeDecision.noteRequired
+                        ? 'border-amber-500/50 bg-amber-500/15 text-amber-800 dark:border-amber-400/50 dark:bg-amber-500/20 dark:text-amber-200'
+                        : 'border-slate-300 bg-slate-100 text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'}"
+                    >
+                      {activeDecision.noteRequired ? 'Required' : 'Optional'}
+                    </span>
+                  </div>
+                  <textarea
+                    id="board-decision-note"
+                    rows="3"
+                    bind:value={decisionNote}
+                    placeholder={activeDecision.notePlaceholder}
+                    class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 placeholder-slate-400 focus:border-sky-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:placeholder-slate-500"
+                  ></textarea>
+                </div>
+
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    {#if activeDecision.showSkipReplan}
+                      <label class="flex items-center gap-1.5 text-xs text-slate-700 dark:text-slate-300">
+                        <input
+                          type="checkbox"
+                          bind:checked={skipReplan}
+                          class="accent-amber-500"
+                        />
+                        <span>Skip replan (go straight to Build)</span>
+                      </label>
+                    {/if}
+                  </div>
+                  <button
+                    type="button"
+                    disabled={!canSubmit}
+                    onclick={() => void submitDecision()}
+                    class="rounded-lg px-3.5 py-1.5 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-45 {decisionSubmitButtonClasses(
+                      activeDecision.tone,
+                    )}"
+                  >
+                    {submittingDecision ? 'Submitting…' : `Submit: ${activeDecision.submitLabel}`}
+                  </button>
+                </div>
+              </div>
             {/if}
-
-            <button
-              type="button"
-              onclick={() => (editingRouting = !editingRouting)}
-              class="ml-auto rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
-            >
-              {editingRouting ? 'Cancel Routing Edit' : 'Edit Privacy / Routes'}
-            </button>
-
-            <button
-              type="button"
-              onclick={() => void appStore.deleteCard(card.id)}
-              class="rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1.5 text-xs text-rose-700 hover:bg-rose-500/20 dark:text-rose-200"
-            >
-              Delete
-            </button>
           </div>
 
           <!-- Per-Stage Route Summary / Editor -->
@@ -394,48 +486,6 @@
             {/if}
           </div>
 
-          <!-- Structured Revision Form (adjust / extend / replan) -->
-          {#if card.status === 'review' || card.status === 'planned' || card.status === 'approved_to_ship'}
-            <div class="rounded-xl border border-slate-200 bg-slate-50/70 p-4 dark:border-slate-800 dark:bg-slate-950/60">
-              <div class="mb-2.5 text-xs font-semibold text-slate-800 dark:text-slate-200">
-                Request Structured Revision
-              </div>
-              <div class="flex flex-wrap items-center gap-2">
-                {#each ['adjust', 'extend', 'replan'] as const as kind (kind)}
-                  <button
-                    type="button"
-                    onclick={() => (revisionKind = kind)}
-                    class="rounded-lg border px-2.5 py-1 text-xs font-medium capitalize transition {revisionKind ===
-                    kind
-                      ? 'border-amber-500 bg-amber-500/15 text-amber-800 dark:border-amber-400 dark:bg-amber-500/20 dark:text-amber-100'
-                      : 'border-slate-300 bg-white text-slate-700 hover:border-slate-400 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:border-slate-500'}"
-                  >
-                    {kind}
-                  </button>
-                {/each}
-                <label class="ml-auto flex items-center gap-1.5 text-xs text-slate-700 dark:text-slate-300">
-                  <input type="checkbox" bind:checked={skipReplan} class="accent-sky-500" />
-                  <span>Skip replan (rebuild directly)</span>
-                </label>
-              </div>
-              <textarea
-                rows="3"
-                bind:value={revisionFeedback}
-                placeholder="Describe exact adjustments, extensions, or replan guidance…"
-                class="mt-2.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 placeholder-slate-400 focus:border-sky-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder-slate-500"
-              ></textarea>
-              <div class="mt-2 flex justify-end">
-                <button
-                  type="button"
-                  onclick={() => void submitRevision()}
-                  class="rounded-lg bg-amber-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-amber-500"
-                >
-                  Submit {revisionKind} Revision
-                </button>
-              </div>
-            </div>
-          {/if}
-
           <!-- Evidence Packs & Sandboxed diff.html Viewer -->
           <div class="rounded-xl border border-slate-200 bg-slate-50/70 p-4 dark:border-slate-800 dark:bg-slate-950/50">
             <div class="flex flex-wrap items-center justify-between gap-2">
@@ -464,7 +514,9 @@
             </div>
 
             {#if !activePack}
-              <p class="mt-2 text-xs text-slate-500">No evidence packs submitted yet.</p>
+              <p class="mt-2 text-xs text-slate-600 dark:text-slate-400">
+                No evidence packs submitted yet.
+              </p>
             {:else}
               <div class="mt-3 space-y-3">
                 <div class="flex flex-wrap items-center gap-2 text-[11px]">
@@ -500,13 +552,6 @@
                       Outcome: {activePack.principal_outcome}
                     </span>
                   {/if}
-                  <button
-                    type="button"
-                    onclick={() => (showDiffFrame = !showDiffFrame)}
-                    class="ml-auto rounded-lg border border-sky-500/50 bg-sky-500/10 px-2.5 py-1 text-xs font-medium text-sky-700 hover:bg-sky-500/20 dark:bg-sky-500/15 dark:text-sky-200 dark:hover:bg-sky-500/25"
-                  >
-                    {showDiffFrame ? 'Hide diff.html' : 'Inspect diff.html'}
-                  </button>
                 </div>
 
                 {#if activePack.validity_json?.reasoning}
@@ -520,8 +565,29 @@
                   <UiSurfaceRenderer surface={activePack.ui_surface} readOnly={true} />
                 {/if}
 
-                {#if showDiffFrame}
-                  <div class="overflow-hidden rounded-lg border border-slate-300 bg-white dark:border-slate-700 dark:bg-slate-950">
+                <div class="overflow-hidden rounded-lg border border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-950">
+                  <div
+                    class="flex items-center justify-between gap-2 bg-slate-50 px-3 py-2 dark:bg-slate-900 {showDiffFrame
+                      ? 'border-b border-slate-200 dark:border-slate-700'
+                      : ''}"
+                  >
+                    <div class="flex items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-200">
+                      <span>Diff Viewer</span>
+                      <code class="rounded bg-slate-200/70 px-1.5 py-0.5 text-[11px] text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                        diff.html
+                      </code>
+                    </div>
+                    <button
+                      type="button"
+                      onclick={() => (showDiffFrame = !showDiffFrame)}
+                      aria-expanded={showDiffFrame}
+                      class="rounded-lg border border-sky-500/50 bg-sky-500/10 px-2.5 py-1 text-xs font-medium text-sky-700 hover:bg-sky-500/20 dark:bg-sky-500/15 dark:text-sky-200 dark:hover:bg-sky-500/25"
+                    >
+                      {showDiffFrame ? 'Hide Diff' : 'Show Diff'}
+                    </button>
+                  </div>
+
+                  {#if showDiffFrame}
                     <iframe
                       title={`Evidence diff ${activePack.short_id}`}
                       src={boardEvidenceDiffUrl(card.id, activePack.id)}
@@ -529,8 +595,8 @@
                       referrerpolicy="no-referrer"
                       class="h-[520px] w-full border-0 bg-white dark:bg-slate-950"
                     ></iframe>
-                  </div>
-                {/if}
+                  {/if}
+                </div>
               </div>
             {/if}
           </div>
