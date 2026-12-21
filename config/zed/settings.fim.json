@@ -1,0 +1,12 @@
+{
+  "edit_predictions": {
+    "mode": "eager",
+    "provider": "open_ai_compatible_api",
+    "open_ai_compatible_api": {
+      "api_url": "http://127.0.0.1:21080/v1",
+      "model": "qwen2.5-coder-fim",
+      "prompt_format": "qwen",
+      "max_output_tokens": 128
+    }
+  }
+}
