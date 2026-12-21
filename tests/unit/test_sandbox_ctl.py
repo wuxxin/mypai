@@ -2245,7 +2245,7 @@ def test_strata_launcher_defaults_and_configs(
         .splitlines()
         if ln.strip() and not ln.strip().startswith("#")
     ]
-    assert tuning_lines[0] == "STRATA_HIPBLASLT_TUNING_V1 gfx1100 100202"
+    assert tuning_lines[0] == "STRATA_HIPBLASLT_TUNING_V1 gfx1100 100500"
     assert len(tuning_lines) == 49  # 1 header + 48 gfx1100 rows
 
 

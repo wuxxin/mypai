@@ -128,7 +128,7 @@ def default_hipblaslt_tuning_path() -> str:
     tuned_lt = os.path.expanduser(os.path.expandvars(explicit or DEFAULT_HIPBLASLT_TUNING_PATH))
     fallback_lt = os.path.join(
         os.environ.get("STRATA_TOOLS_DIR", f"{DEFAULT_STRATA_TERMINAL_DIR}/tools"),
-        "hip/gfx1100-hipblaslt-100202.txt",
+        "hip/gfx1100-hipblaslt-100500.txt",
     )
     if os.path.exists(tuned_lt):
         return tuned_lt
