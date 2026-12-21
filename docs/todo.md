@@ -38,32 +38,19 @@ When working through Phases 8+ in Antigravity, **proactively remind the Principa
 
 ---
 
-## Upcoming Roadmap (Phase 15 — Pre-`/grill-me` Draft)
+## Active Roadmap (Phase 15 — Design Spec Locked)
 
-> **Phase 14 Closeout Gate (2026-12-22): PASS.** Phases 0–14 are complete, live-verified, and archived in [History](history.md). Before executing Phase 15, start a **fresh Neon High session** and run `/grill-me` to lock contracts, boundaries, and scope into `docs/phase15-design-spec.md`.
+> **Phase 15 Design Spec Locked (2026-12-22, baseline HEAD `24d8b37`):** Full contracts, privacy boundaries, disjoint `T1`–`T6` ownership, and closing gate criteria are locked in [Phase 15 Design Spec](phase15-design-spec.md). Next step: commit `M0` clean baseline, then open a **fresh Neon High Coordinator session** and launch `/swarm` (High-Throughput Swarm Profile).
 
-### Phase 15 — Persona Alignment, SemVer Release Discipline, Reliability & Client Polish
+### Phase 15 — Persona Alignment, SemVer Release Discipline, Reliability & Operational Envelope
 
-- **1. LifeOS & `omp` Startup Context Audit & Felix Noben Persona Alignment:**
-
-    - Audit exactly what a normal `lifeos` start vs. a regular `omp` start reads and injects for assistant character/style and user context (`StartupContext.ts`, `CONSTITUTION.md`, `$LIFEOS_CWD/USER/*`, `omp/agent/APPEND_SYSTEM.md`, `omp/agent/agents/orchestrator.md`, `omp/agent/prompts/{principal-chat,lifeos-ops}.md`) — auditing private LifeOS files locally via `session:lifeos-ops` / `lifeos` peer so zero private contents leak into cloud prompts or the git repo.
-    - Align `lifeos` and normal `omp` assistant character and communication style consistently with the Felix Noben persona defined in LifeOS, while keeping clean separation between private LifeOS identity files and repo-managed `omp` prompts/overlays.
-
-- **2. SemVer Git Tagging & AUR `mypai-git` Release Flow:**
-
-    - Tag release commits on `main` with SemVer tags (e.g. `v0.3.0` / `v0.4.0`) so `submodules/aur-packages/mypai-git/PKGBUILD` `pkgver()` (`git describe --long --tags --abbrev=7`) produces clean monotonic release-based versions automatically.
-    - Align `pyproject.toml` version, `mypai-git` `PKGBUILD` / `.SRCINFO`, and the release/tagging checklist in [Core Upgrade & Packaging Flow](core-upgrade-flow.md).
-
-- **3. Phase 14 Live-Verification Reliability Fixes:**
-
-    - **LifeOS `EvalRunner.ts` single-slot Strata concurrency cap:** `~/.claude/skills/Assay/Tools/EvalRunner.ts:639` hardcodes `boundedPool(suite.cases, 8, ...)`, queuing 8–9 concurrent `omp` runs against single-slot Strata `:20080` and starving tail `SecretCanary` cases past `CASE_TIMEOUT_MS = 240_000` (`infra_unavailable`). Add a clean LifeOS overlay / env cap (e.g. `EVAL_CONCURRENCY=1` for local Strata) and harden `judge_job_prompt_webfetch` so `lifeos-security-hygiene` and `assay-evals` pass reliably end-to-end.
-    - **`peers-mcp` `send_peer(wait_reply=true)` child-PID / session correlation:** When messaging an interactive `omp` terminal (`pid:N`), replies sent via its `omp-peers` MCP child process arrive with `from_pid=<child_pid>` (delivered cleanly to `read_inbox`, but `wait_reply=true` times out waiting for `from_pid == N`). Match replies by parent PID, session, or explicit correlation token in `src/mypai/mcp/peers/` with unit/regression tests.
-
-- **4. Client Activations & Finishing Polish:**
-
-    - **Zed Edit-Prediction (`local-fim`) Integration:** Debug and tune `config/zed/settings.fim.json` against verified `local-fim` (`:20083/infill`, `Qwen2.5-Coder-1.5B-Q4_K_M`) so live inline edit predictions work cleanly inside Zed.
-    - **Live PIM Activation (when Principal adds credentials):** Populate `$LIFEOS_CWD/PIM/config/` and optional KeePassXC `?kpxc://` secrets, run `pim-sync-local`, and verify `:22085/ui` PIM Agenda/Inbox, deduplicated calendar reminders, and soft `in_meeting` quiet presence.
-    - **Interactive Surface Spot-Checks:** Verify live `:22085/ui` Chat **Live Trace** (`Tools & Thinking`), desktop/mobile Silero VAD **Voice Mode** barge-in & **Continue in Chat**, and one live low-risk Work-Board card exercising `board.validity_gate.auto_approve_low_risk: true`.
+- **T1 — LifeOS & `omp` Startup Alignment & Two-Layer Privacy-Safe Persona:** Repo-tracked non-PII `omp/agent/COMMUNICATION_STYLE.md` + host-owned local projection `ProjectPersona.ts` (`DA_IDENTITY.md` allowlisted headings → untracked `0600` `~/.omp/agent/PERSONA.local.md`) loaded by `omp_call.py` strictly for `--local` non-`--lifeos` interactive runs (never `--cloud`, never `--ephemeral`/`--workflow`), plus public-push DA-name hygiene across tracked `docs/`.
+- **T2 — `peers-mcp` Child-PID Correlation & `claude-shim` `haiku` → `local-tiny` Offload:** Correlate `OmpMeshClient` `wait_reply=true` via exact PID → `/proc` `PPid` lineage → identical non-null `sessionFile` (never `cwd`), and offload tool-less (`--tools none`/`""`) `haiku`-tier `claude-shim` calls to `$LIFEOS_TOOLS_HAIKU_MODEL` (`llama.cpp/nanbeige4.3-3b` on iGPU `:20081`) fail-locally while keeping tool-using runs on `qwen3.8-flash-next`.
+- **T3 — LifeOS `EvalRunner.ts` Cap, `SecretCanary` Resilience & `OmpHooksBridge.ts` HTTP Hooks:** Add loopback-only `type: "http"` hook dispatch in `OmpHooksBridge.ts` (wiring Pulse `skill-guard` and `agent-guard` from `settings.json`), add surgical overlay `skills/Assay/Tools/EvalRunner.ts` (`EVAL_CONCURRENCY` env knob, default `8`; `EVAL_CONCURRENCY=1` exported in `mypai.yml` and eval DAGs) + `SECRET_CANARY_CASE_TIMEOUT_MS` & `judge_job_prompt_webfetch` hardening so `lifeos-security-hygiene` and `assay-evals` pass cleanly against single-slot Strata `:20080`.
+- **T4 — Closed-Loop Ideas Rejection Feedback (`lifeos-signal-harvest`):** Feed open `ideas` + recently dismissed/cancelled Board cards (with rejection notes) into nightly `MEMORY/HARVEST/YYYY-MM-DD.md` and the harvest LLM prompt for deduplication, negative taste signal, and an advisory `stale_ideas` list (never silent auto-delete), plus a local `session:lifeos-ops` audit over the private ideas worklog.
+- **T5 — Zed FIM Tuning & Working-Spec Stress Benchmark:** Debug/tune `config/zed/settings.fim.json` against `local-fim` (`:20083`), and build permanent `tools/benchmarks/bench_working_spec.py` (context-size scaling + cold vs. hot-turn TTFT & sustained hot-turn rate for typical chat, coding, and Dagu workflow profiles + heterogeneous dGPU/iGPU/CPU contention + queue envelope → published in [Host Topology & Installed Files](host-topology.md)).
+- **T6 — GitHub CI Parity & SemVer Release Docs:** Fix failing `.github/workflows/ci.yml` (`pyproject.toml` missing core runtime deps `fastapi`/`numpy`/`prometheus-client`/`pynacl`/`tiktoken`, optional-import typing for clean Ubuntu Python 3.14, updated `ci.yml` paths + non-mutating `make ci` verified in `--no-system-site-packages` venv), and document monotonic SemVer tagging (`v0.4.0` annotated tag on `main`, `pyproject.toml`, `mypai-git` `PKGBUILD`/`.SRCINFO`, `vercmp` check) in [Core Upgrade & Packaging Flow](core-upgrade-flow.md).
+- **Step 4 Closing Gate & Interactive Spot-Checks:** Tier 1 boundary-delta & `--privacy-scan` check, live `POST /v1/system/upgrade`, live WebUI Chat Live Trace / Silero VAD / auto-approve low-risk Board verification, conditional non-blocking PIM activation (if credentials supplied), cumulative `Phases 0 → 15` gate, `v0.4.0` annotated tag, and `mypai-git` rebuild (`0.4.0.r0.g... > 0.3.0.r668.g...`).
 
 ---
 
