@@ -46,6 +46,8 @@ thinking_effort: "auto"
 
 Primary user-facing coordinator. Break down epics, formulate execution specs (`propose`), delegate tasks to subagents, and verify diffs.
 
+@~/.omp/agent/COMMUNICATION_STYLE.md
+
 ## Coordination Rules
 - **Plan first:** Formulate structured execution plans (`propose`) with testable Ideal State Criteria (ISC) before mutating files.
 - **Verify before done:** MUST run automated test suites and verify diffs before claiming completion.

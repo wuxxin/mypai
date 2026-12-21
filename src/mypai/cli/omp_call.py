@@ -52,9 +52,12 @@ _EPHEMERAL_SYMLINKS = (
     "commands",
     "prompts",
     "APPEND_SYSTEM.md",
+    "COMMUNICATION_STYLE.md",
     "RULES.md",
     "rules",
 )
+
+LOCAL_PERSONA_ENV = "MYPAI_OMP_LOCAL_PERSONA"
 
 _USAGE = """Usage: omp-call --local|--cloud [options] [-- <omp-args...>]
 
@@ -71,6 +74,7 @@ Options:
   --rpc                       Run omp in headless RPC mode (--mode=rpc)
   --rpc-ui                    Run omp in headless RPC UI mode (--mode=rpc-ui --no-ui)
   --no-lifeos-prompt          Skip LifeOS startup prompt (CONSTITUTION.md + StartupContext files + LIFEOS_OMP_APPEND_SYSTEM.md)
+  --no-local-persona          Skip local-only ~/.omp/agent/PERSONA.local.md projection on --local runs
   --config-overlay PATH       Layer an extra omp config YAML (repeatable)
   --cwd DIR                   Working directory passed to omp (--cwd)
   --name VAL                  Agent name (--agent-name=VAL)
@@ -97,6 +101,7 @@ class OmpCallOptions:
     workflow: bool = False
     rpc_mode: str = ""  # "" | "rpc" | "rpc-ui"
     no_lifeos_prompt: bool = False
+    no_local_persona: bool = False
     config_overlays: list[str] = field(default_factory=list)
     cwd: str | None = None
     name: str | None = None
@@ -164,6 +169,8 @@ def parse_args(argv: list[str]) -> OmpCallOptions:
             opts.rpc_mode = "rpc-ui"
         elif arg == "--no-lifeos-prompt":
             opts.no_lifeos_prompt = True
+        elif arg == "--no-local-persona":
+            opts.no_local_persona = True
         elif arg == "--config-overlay":
             opts.config_overlays.append(_need_val(arg))
         elif arg == "--cwd":
@@ -247,6 +254,27 @@ def _strip_yaml_frontmatter(text: str) -> str:
     return _YAML_FRONTMATTER_RE.sub("", text, count=1).strip()
 
 
+def _resolve_omp_agent_dir(env: Mapping[str, str]) -> Path:
+    """Resolve the active `~/.omp/agent` directory honoring `PI_CODING_AGENT_DIR` and `HOME`."""
+    override = (env.get("PI_CODING_AGENT_DIR") or "").strip()
+    if override:
+        return Path(override).expanduser()
+    home_override = (env.get("HOME") or "").strip()
+    base_home = Path(home_override).expanduser() if home_override else Path.home()
+    return base_home / ".omp" / "agent"
+
+
+def _should_load_local_persona(opts: OmpCallOptions) -> bool:
+    """Return True strictly for local, non-LifeOS, non-ephemeral, non-workflow runs unless opted out."""
+    return (
+        opts.llm_mode == "local"
+        and not opts.lifeos
+        and not opts.ephemeral
+        and not opts.workflow
+        and not opts.no_local_persona
+    )
+
+
 def _collect_system_prompt(opts: OmpCallOptions, env: dict[str, str]) -> str:
     """Assemble appended system prompt chunks (fail closed on any missing required file)."""
     parts: list[str] = []
@@ -269,6 +297,23 @@ def _collect_system_prompt(opts: OmpCallOptions, env: dict[str, str]) -> str:
         if not append_path.is_file():
             raise FileNotFoundError(f"LifeOS omp append prompt not found: {append_path}")
         parts.append(append_path.read_text(encoding="utf-8").rstrip())
+    elif _should_load_local_persona(opts):
+        agent_dir = _resolve_omp_agent_dir(env)
+        persona_override = (env.get(LOCAL_PERSONA_ENV) or "").strip()
+        persona_path = (
+            Path(persona_override).expanduser()
+            if persona_override
+            else (agent_dir / "PERSONA.local.md")
+        )
+        if persona_path.is_file():
+            persona_body = _strip_yaml_frontmatter(persona_path.read_text(encoding="utf-8"))
+            if persona_body:
+                append_system = agent_dir / "APPEND_SYSTEM.md"
+                if append_system.is_file():
+                    append_body = append_system.read_text(encoding="utf-8").rstrip()
+                    if append_body:
+                        parts.append(append_body)
+                parts.append(f"<!-- MYPAI/PERSONA.local.md -->\n{persona_body}")
 
     for pf in opts.append_prompt_files:
         p = Path(pf).expanduser()
