@@ -191,7 +191,10 @@ def test_dagu_mcp_proxy_json_sse_session_and_auth() -> None:
                 },
             )
         if method == "tools/list":
-            sse = 'event: message\ndata: {"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"dagu_read"}]}}\n\n'
+            sse = (
+                'event: message\ndata: {"jsonrpc":"2.0","id":2,"result":{"tools":['
+                '{"name":"dagu_read"},{"name":"dagu_watch"}]}}\n\n'
+            )
             return httpx.Response(
                 200,
                 headers={"Content-Type": "text/event-stream"},
@@ -213,8 +216,18 @@ def test_dagu_mcp_proxy_json_sse_session_and_auth() -> None:
 
         out2 = proxy.forward_line(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
         assert len(out2) == 1
-        assert json.loads(out2[0])["result"]["tools"][0]["name"] == "dagu_read"
+        tools = json.loads(out2[0])["result"]["tools"]
+        assert [t["name"] for t in tools] == ["dagu_read", "dagu_watch"]
+        assert "Example:" in tools[0]["description"]
+        assert "waitTimeoutSeconds" in tools[1]["description"]
         assert seen_headers[1].get("mcp-session-id") == "sess-42"
+
+        # Default proxy timeout accommodates max dagu_watch waitTimeoutSeconds (300 s)
+        default_proxy = DaguMcpProxy("http://127.0.0.1:22080/mcp")
+        try:
+            assert (default_proxy._client.timeout.read or 0.0) >= 300.0
+        finally:
+            default_proxy.close()
 
         out3 = proxy.forward_line(
             json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"})
@@ -414,6 +427,22 @@ def test_dagu_dags_use_unified_informs_and_wrappers(tmp_path: Path) -> None:
         text = dag.read_text(encoding="utf-8")
         for needle in retired:
             assert needle not in text, f"Retired '{needle}' found in {dag.name}"
+        # Keep bin/omp-call & bin/llm-call as sole canonical runners (no competing harness.run)
+        assert "harness.run" not in text, f"Competing harness.run found in {dag.name}"
+        # Clean for upcoming Dagu v2.32.0 projects -> namespaces rename
+        assert "/api/v2/projects" not in text, f"Legacy projects API found in {dag.name}"
+        doc = yaml.safe_load(text)
+        if doc.get("schedule"):
+            sched_fail = ((doc.get("handler_on") or {}).get("failure") or {}).get("run") or ""
+            assert "DAG_FAILED_STEPS" in sched_fail, f"{dag.name} missing DAG_FAILED_STEPS"
+
+    assay_doc = yaml.safe_load((dags_dir / "assay-evals.yaml").read_text(encoding="utf-8"))
+    assay_fail_run = ((assay_doc.get("handler_on") or {}).get("failure") or {}).get("run") or ""
+    assert "DAG_FAILED_STEPS" in assay_fail_run
+    assay_steps = {s["name"]: s for s in assay_doc.get("steps") or []}
+    assert '"no_latest":true' in (
+        (assay_steps["assay_evals"].get("fail_on") or {}).get("output") or []
+    )
 
     for seed_dag in (
         "daily-digest.yaml",
@@ -469,6 +498,7 @@ def test_dagu_dags_use_unified_informs_and_wrappers(tmp_path: Path) -> None:
         failure_run = ((doc.get("handler_on") or {}).get("failure") or {}).get("run") or ""
         assert "board-stage complete" in failure_run and "--outcome fail" in failure_run
         assert "workflow-inform" in failure_run and "--tier alert" in failure_run
+        assert "DAG_FAILED_STEPS" in failure_run
 
     mm_text = (dags_dir / "multimodal-ingest.yaml").read_text(encoding="utf-8")
     assert "workflow-inform" in mm_text
@@ -494,6 +524,9 @@ def test_dagu_dags_use_unified_informs_and_wrappers(tmp_path: Path) -> None:
     base = yaml.safe_load((dagu_dir / "base.yaml").read_text(encoding="utf-8"))
     assert "defaults" in base
     assert {"MYPAI_ROUTER_CLIENT_ID": "dagu"} in (base.get("env") or [])
+    base_fail_run = ((base.get("handler_on") or {}).get("failure") or {}).get("run") or ""
+    assert "workflow-inform" in base_fail_run
+    assert "DAG_FAILED_STEPS" in base_fail_run
 
     dagu_bin = shutil.which("dagu")
     if dagu_bin:

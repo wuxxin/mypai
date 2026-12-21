@@ -26,12 +26,15 @@ handler_on:
         --step failure \
         --tier alert \
         --title "⚠️ Workflow Failed: ${DAG_NAME:-assay-evals}" \
-        --body "Scheduled DAG \`${DAG_NAME:-assay-evals}\` run \`${DAG_RUN_ID:-unknown}\` failed. A suite ended with no verdict after 3 attempts (evaluator unavailable) — check local-router and per-suite logs under LIFEOS/MEMORY/STATE/Evals-Results/_assay-evals/."
+        --body "Scheduled DAG \`${DAG_NAME:-assay-evals}\` run \`${DAG_RUN_ID:-unknown}\` failed (steps: \`${DAG_FAILED_STEPS:-unknown}\`). A suite ended with no verdict after 3 attempts or missing latest.json — check local-router and per-suite logs under LIFEOS/MEMORY/STATE/Evals-Results/_assay-evals/."
 
 steps:
   - name: assay_evals
     description: "Run every SuiteManager suite via EvalRunner; score regressions are data (persisted for HillClimb), only no-verdict suites fail the step"
     timeout_sec: 14400
+    fail_on:
+      output:
+        - '"no_latest":true'
     run: |
       set -uo pipefail
       TOOLS="$HOME/.omp/skills/Assay/Tools"

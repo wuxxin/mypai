@@ -21,3 +21,14 @@ defaults:
     interval_sec: 10
     backoff: true
     max_interval_sec: 60
+
+handler_on:
+  failure:
+    run: |
+      set -euo pipefail
+      workflow-inform \
+        --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
+        --step failure \
+        --tier alert \
+        --title "⚠️ Workflow Failed: ${DAG_NAME:-unknown}" \
+        --body "DAG \`${DAG_NAME:-unknown}\` run \`${DAG_RUN_ID:-unknown}\` failed (steps: \`${DAG_FAILED_STEPS:-unknown}\`)."

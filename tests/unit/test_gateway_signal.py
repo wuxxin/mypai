@@ -13,11 +13,17 @@ import pytest
 
 from mypai.gateway.channels.base import InboundAttachment, InboundEvent
 from mypai.gateway.channels.signal import (
+    SIGNAL_POLL_MAX_OPTION_UTF16,
+    SIGNAL_POLL_MAX_OPTIONS,
+    SIGNAL_POLL_MAX_QUESTION_UTF16,
     SignalChannel,
+    _utf16_len,
     chunk_message,
     parse_markdown_to_signal_styles,
     parse_signal_envelope,
+    prepare_signal_poll,
     sanitize_signal_text,
+    validate_signal_text_styles,
 )
 from mypai.gateway.config import GatewayConfig
 
@@ -512,3 +518,223 @@ async def test_signal_channel_all_jsonrpc_methods_and_rich_send_params(tmp_path:
     finally:
         await ch.stop()
         await client.aclose()
+
+
+def _assert_all_styles_within_utf16_bounds(
+    plain: str, styles: list[str]
+) -> list[tuple[int, int, str, str]]:
+    """Verify signal-cli 0.14.11 (#2167) UTF-16 code-unit bounds and decode exact styled slices."""
+    u16 = plain.encode("utf-16-le")
+    total_u16 = len(u16) // 2
+    decoded: list[tuple[int, int, str, str]] = []
+    for entry in styles:
+        start_s, len_s, style = entry.split(":", 2)
+        start, length = int(start_s), int(len_s)
+        assert start >= 0
+        assert length > 0
+        assert start + length <= total_u16, f"{entry} exceeds UTF-16 length {total_u16}"
+        sub = u16[start * 2 : (start + length) * 2].decode("utf-16-le")
+        decoded.append((start, length, style, sub))
+    return decoded
+
+
+def test_signal_styles_utf16_multibyte_zwj_flags_and_sanitize() -> None:
+    """Regression suite for signal-cli 0.14.11 (#2167) UTF-16 offset validation."""
+    # sanitize_signal_text replaces U+25C6 (1 UTF-16 unit) with 💎 (2 UTF-16 units) before styling
+    raw = sanitize_signal_text(
+        "◆ **Familie 👨‍👩‍👧‍👦** · Flagge 🇩🇪 *Übersicht* · Keycap 1️⃣ ~~alt~~ · "
+        "`e\u0301 日本語 👩‍💻` · ||geheim 🔒||"
+    )
+    assert raw.startswith("💎 ")
+    plain, styles = parse_markdown_to_signal_styles(raw)
+    assert styles == validate_signal_text_styles(plain, styles)
+    decoded = _assert_all_styles_within_utf16_bounds(plain, styles)
+    by_style = {(style, sub) for _, _, style, sub in decoded}
+    assert ("BOLD", "Familie 👨‍👩‍👧‍👦") in by_style
+    assert ("ITALIC", "Übersicht") in by_style
+    assert ("STRIKETHROUGH", "alt") in by_style
+    assert ("MONOSPACE", "e\u0301 日本語 👩‍💻") in by_style
+    assert ("SPOILER", "geheim 🔒") in by_style
+
+    # Nested styles with surrogate-pair emojis and fenced code blocks
+    nested = "**Header 🚀 ||hidden 🇩🇪||** and\n```py\nmsg = '👨‍👩‍👧‍👦'\n```"
+    p_nest, s_nest = parse_markdown_to_signal_styles(nested)
+    dec_nest = _assert_all_styles_within_utf16_bounds(p_nest, s_nest)
+    nest_pairs = {(style, sub) for _, _, style, sub in dec_nest}
+    assert ("BOLD", "Header 🚀 hidden 🇩🇪") in nest_pairs
+    assert ("SPOILER", "hidden 🇩🇪") in nest_pairs
+    assert ("MONOSPACE", "msg = '👨‍👩‍👧‍👦'") in nest_pairs
+
+    # Multi-chunk messages preserve valid UTF-16 style bounds on every chunk
+    long_md = "\n\n".join(f"🚀 **Abschnitt {i} (🇩🇪)** mit `code_{i}`" for i in range(40))
+    chunks = chunk_message(sanitize_signal_text(long_md), max_chars=400)
+    assert len(chunks) >= 3
+    for chunk in chunks:
+        c_plain, c_styles = parse_markdown_to_signal_styles(chunk)
+        assert c_styles == validate_signal_text_styles(c_plain, c_styles)
+        _assert_all_styles_within_utf16_bounds(c_plain, c_styles)
+
+
+def test_validate_signal_text_styles_drops_out_of_bounds_and_malformed() -> None:
+    # "🚀a" has UTF-16 length 3 (2 + 1)
+    styles = [
+        "0:3:BOLD",  # valid
+        "2:1:ITALIC",  # valid
+        "0:4:BOLD",  # OOB (#2167)
+        "3:1:BOLD",  # OOB (#2167)
+        "4:0:BOLD",  # OOB + zero length (#2167)
+        "-1:2:BOLD",  # negative start
+        "0:0:BOLD",  # zero length
+        "0:2:UNDERLINE",  # unknown style
+        "bad:fmt",  # malformed
+    ]
+    assert validate_signal_text_styles("🚀a", styles) == ["0:3:BOLD", "2:1:ITALIC"]
+
+
+def test_prepare_signal_poll_validation_and_utf16_clamping() -> None:
+    """Regression suite for signal-cli 0.14.11 (#2174) poll question/option validation."""
+    # Exact 200 UTF-16 code units with surrogate-pair emojis (100 * 2 = 200) passes untouched
+    exact_q = "🚀" * 100
+    assert _utf16_len(exact_q) == SIGNAL_POLL_MAX_QUESTION_UTF16
+    q_ok, opts_ok = prepare_signal_poll(exact_q, ["Yes ✅", "No ❌"])
+    assert q_ok == exact_q
+    assert opts_ok == ["Yes ✅", "No ❌"]
+
+    # 101 emojis = 202 UTF-16 units (> 200): truncated cleanly without splitting surrogate pairs
+    over_q = "🚀" * 101
+    q_trunc, _ = prepare_signal_poll(over_q, ["A", "B"])
+    assert _utf16_len(q_trunc) <= SIGNAL_POLL_MAX_QUESTION_UTF16
+    assert q_trunc.endswith("…")
+    q_trunc.encode("utf-16-le")  # valid UTF-16 (no lone surrogate)
+
+    # Leading ◆ sanitized to 💎 (expands 1 -> 2 UTF-16 units) before length check
+    diamond_q = "◆" + ("a" * 199)
+    q_dia, _ = prepare_signal_poll(diamond_q, ["A", "B"])
+    assert q_dia.startswith("💎")
+    assert _utf16_len(q_dia) <= SIGNAL_POLL_MAX_QUESTION_UTF16
+
+    # Option > 100 UTF-16 units with emojis truncated cleanly; >10 options capped; blanks dropped
+    over_opt = "🔥" * 55  # 110 UTF-16 units
+    many_opts = [over_opt, "   ", *[f"Opt {i}" for i in range(12)]]
+    _, clean_opts = prepare_signal_poll("Pick one", many_opts)
+    assert len(clean_opts) == SIGNAL_POLL_MAX_OPTIONS
+    assert _utf16_len(clean_opts[0]) <= SIGNAL_POLL_MAX_OPTION_UTF16
+    assert clean_opts[0].endswith("…")
+
+    # Blank question or < 2 non-empty options rejected cleanly before hitting signal-cli
+    with pytest.raises(ValueError, match="question"):
+        prepare_signal_poll("   ", ["A", "B"])
+    with pytest.raises(ValueError, match="at least 2"):
+        prepare_signal_poll("Valid?", ["Only one", "   "])
+
+
+def test_parse_envelope_is_unidentified_sender_propagation() -> None:
+    """signal-cli 0.14.11 (#2172) includes isUnidentifiedSender in receive envelopes."""
+    ev_true = parse_signal_envelope(
+        {
+            "envelope": {
+                "sourceUuid": OWNER,
+                "timestamp": 3001,
+                "isUnidentifiedSender": True,
+                "dataMessage": {"timestamp": 3001, "message": "sealed"},
+            }
+        },
+        owner_uuid=OWNER,
+    )
+    assert ev_true is not None
+    assert ev_true.is_unidentified_sender is True
+
+    ev_false = parse_signal_envelope(
+        {
+            "envelope": {
+                "sourceUuid": OWNER,
+                "timestamp": 3002,
+                "isUnidentifiedSender": False,
+                "dataMessage": {
+                    "timestamp": 3002,
+                    "reaction": {"emoji": "👍", "targetSentTimestamp": 3001},
+                },
+            }
+        },
+        owner_uuid=OWNER,
+    )
+    assert ev_false is not None
+    assert ev_false.is_unidentified_sender is False
+
+    ev_absent = parse_signal_envelope(
+        {
+            "envelope": {
+                "sourceUuid": OWNER,
+                "timestamp": 3003,
+                "dataMessage": {"timestamp": 3003, "message": "legacy"},
+            }
+        },
+        owner_uuid=OWNER,
+    )
+    assert ev_absent is not None
+    assert ev_absent.is_unidentified_sender is None
+
+
+@pytest.mark.asyncio
+async def test_signal_sse_preconnect_replay_and_dedup() -> None:
+    """Verify signal-cli 0.14.11 (#2166) pre-connect SSE replay works with Last-Event-ID + DB dedup."""
+    cfg = GatewayConfig(signal_owner_uuid=OWNER, signal_account="+43123456789")
+    fake_db = _FakeDedupDB()
+    received: list[InboundEvent] = []
+
+    async def on_event(ev: InboundEvent) -> None:
+        received.append(ev)
+
+    seen_last_event_ids: list[str | None] = []
+    attempt = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempt["n"] += 1
+        seen_last_event_ids.append(request.headers.get("last-event-id"))
+        if attempt["n"] == 1:
+            body = (
+                "id: 1\n"
+                'data: {"envelope":{"sourceUuid":"'
+                + OWNER
+                + '","timestamp":4001,"isUnidentifiedSender":true,'
+                '"dataMessage":{"timestamp":4001,"message":"before-disconnect"}}}\n\n'
+            )
+            return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, text=body)
+        # Reconnect replay from signal-cli 0.14.11 pre-connect buffer: replays event 1 + new event 2
+        body = (
+            "id: 1\n"
+            'data: {"envelope":{"sourceUuid":"'
+            + OWNER
+            + '","timestamp":4001,"isUnidentifiedSender":true,'
+            '"dataMessage":{"timestamp":4001,"message":"before-disconnect"}}}\n\n'
+            "id: 2\n"
+            'data: {"envelope":{"sourceUuid":"'
+            + OWNER
+            + '","timestamp":4002,"isUnidentifiedSender":true,'
+            '"dataMessage":{"timestamp":4002,"message":"buffered-during-restart"}}}\n\n'
+        )
+        return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, text=body)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    cfg.sse_reconnect_min_seconds = 0.01
+    ch = SignalChannel(cfg, cast(Any, fake_db), on_event, http_client=client)
+    task = asyncio.create_task(ch._sse_loop())
+    try:
+        for _ in range(50):
+            if len(received) >= 2:
+                break
+            await asyncio.sleep(0.01)
+    finally:
+        ch._stop_event.set()
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        await client.aclose()
+
+    assert len(seen_last_event_ids) >= 2
+    assert seen_last_event_ids[0] is None
+    assert seen_last_event_ids[1] == "1"
+    assert [ev.text for ev in received] == ["before-disconnect", "buffered-during-restart"]
+    assert all(ev.is_unidentified_sender is True for ev in received)

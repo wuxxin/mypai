@@ -28,14 +28,14 @@ handler_on:
         --lane LOCAL \
         --run-id "${DAG_RUN_ID}" \
         --outcome fail \
-        --error "Work Board plan-local failed in run ${DAG_RUN_ID}" \
+        --error "Work Board plan-local failed in run ${DAG_RUN_ID} (steps: ${DAG_FAILED_STEPS:-unknown})" \
         --gateway-url "${consts.PRINCIPAL_GATEWAY}" || true
       workflow-inform \
         --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
         --step failure \
         --tier alert \
         --title "⚠️ Work Board Stage Failed: ${DAG_NAME:-plan-local}" \
-        --body "Card \`${CARD_ID}\` failed in \`plan-local\` (run \`${DAG_RUN_ID:-unknown}\`)."
+        --body "Card \`${CARD_ID}\` failed in \`plan-local\` (run \`${DAG_RUN_ID:-unknown}\`, steps: \`${DAG_FAILED_STEPS:-unknown}\`)."
 
 steps:
   - name: guard_ready

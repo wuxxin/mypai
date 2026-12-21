@@ -30,14 +30,14 @@ handler_on:
         --lane "${LANE:-auto}" \
         --run-id "${DAG_RUN_ID}" \
         --outcome fail \
-        --error "Work Board ship-serial failed in run ${DAG_RUN_ID}" \
+        --error "Work Board ship-serial failed in run ${DAG_RUN_ID} (steps: ${DAG_FAILED_STEPS:-unknown})" \
         --gateway-url "${consts.PRINCIPAL_GATEWAY}" || true
       workflow-inform \
         --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
         --step failure \
         --tier alert \
         --title "⚠️ Work Board Stage Failed: ${DAG_NAME:-ship-serial}" \
-        --body "Card \`${CARD_ID}\` (approval \`${APPROVAL_ID}\`) failed in \`ship-serial\` (run \`${DAG_RUN_ID:-unknown}\`)."
+        --body "Card \`${CARD_ID}\` (approval \`${APPROVAL_ID}\`) failed in \`ship-serial\` (run \`${DAG_RUN_ID:-unknown}\`, steps: \`${DAG_FAILED_STEPS:-unknown}\`)."
 
 steps:
   - name: guard_ready

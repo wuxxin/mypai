@@ -7,9 +7,9 @@ MyPAI exposes four Arch-Python stdio MCP servers (the **MCP spine**). Every entr
 | `local-tools` | `local-tools-mcp` | `src/mypai/mcp/local_tools.py` | `local-router` `:21080` + local `xberg` CLI | 6 |
 | `peers` | `peers-mcp` | `src/mypai/mcp/peers/` + `src/mypai/omp_mesh.py` | `daemon.sock`, Dagu, `omp --mode rpc`, `agy acp`, gateway `/v1/sessions` | 9 |
 | `principal` | `principal-mcp` | `src/mypai/mcp/principal.py` | `mypai-principal-gateway` `:22085` (Bearer) | 6 |
-| `workflow` | `workflow-mcp` | `src/mypai/mcp/workflow.py` | Dagu `:22080/dagu/mcp` (Basic Auth) | 3 (Dagu native, enriched with examples) |
+| `workflow` | `workflow-mcp` | `src/mypai/mcp/workflow.py` | Dagu `:22080/dagu/mcp` (Basic Auth) | 4 (Dagu native, enriched with examples) |
 
-Each server is a system-Python stdio process (no `uv` venv, no listening port). They are started lazily by the harness (`omp` hosts them in its per-user daemon with `mcp.shared: true`, `mcp.idleStopMinutes: 5`).
+Each server is a system-Python stdio process (no `uv` venv, no listening port). They are started lazily by the harness (`omp` hosts them in its per-user daemon with `mcp.shared: true`, `mcp.idleStopMinutes: 15`; `omp/agent/mcp.json` explicitly keys `peers` and `principal` on `PEERS_ROLE` / `MYPAI_CALLER_*` / `MYPAI_SESSION_*` so concurrent `omp` and `lifeos` sessions in the same `cwd` never share trust roles or attribution, while stateless `local-tools` and `workflow` remain shared).
 
 ```mermaid
 flowchart LR
@@ -92,13 +92,14 @@ Full parameters: [Gateway Reference](gateway-reference.md#2-principal-mcp-6-stdi
 
 ## `workflow` (`workflow-mcp`)
 
-Proxy for Dagu's built-in MCP (`dagu_read`, `dagu_change`, `dagu_execute`), with Basic Auth injected from `DAGU_AUTH_BASIC_PASSWORD` and usage examples added to `tools/list`.
+Proxy for Dagu's built-in MCP (`dagu_read`, `dagu_change`, `dagu_execute`, `dagu_watch` in Dagu `>=2.31.0`), with Basic Auth injected from `DAGU_AUTH_BASIC_PASSWORD`, read timeout sized (`330 s`) for long-polling `dagu_watch` waits (up to `waitTimeoutSeconds: 300`), and usage examples added to `tools/list`.
 
 | Tool | Example |
 | :--- | :--- |
 | `dagu_read` | `{"target": "dags"}` / `{"target": "runs", "name": "morning-brief"}` |
 | `dagu_change` | `{"type": "upsert_dag", "mode": "preview", "name": "...", "spec": "..."}` (preview before apply) |
 | `dagu_execute` | `{"action": "start", "name": "morning-brief", "wait": false}` |
+| `dagu_watch` | `{"target": "run", "name": "daily-digest", "dagRunId": "<run_id>", "waitTimeoutSeconds": 60}` (wait for run/DAG/spec state changes instead of polling `dagu_read`; pass returned `version` as `since`) |
 
 ## Recursion Guard and Per-Harness Exposure
 

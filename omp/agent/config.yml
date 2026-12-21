@@ -9,6 +9,8 @@ providers:
     []
 
 # Model ids live in omp/agent/models.yml (strata-engine routed via http://localhost:21080/v1); qwen3.8-flash-next efforts: low|medium|xhigh.
+# Scope /models role edits & preset switches to the active session so derived ~/.omp/agent/config.yml never drifts from repo SSOT (omp >=19.8.6/#23675).
+modelRoleStorage: session
 modelRoles:
   default: llama.cpp/qwen3.8-flash-next:medium
   smol: llama.cpp/qwen3.8-flash-next:low

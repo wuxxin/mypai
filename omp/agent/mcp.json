@@ -11,12 +11,27 @@
       "command": "peers-mcp",
       "args": [
         "--title=omp-peers"
-      ]
+      ],
+      "env": {
+        "PEERS_ROLE": "${PEERS_ROLE:-limited}",
+        "MYPAI_CALLER_SOURCE": "${MYPAI_CALLER_SOURCE:-}",
+        "MYPAI_CALLER_TYPE": "${MYPAI_CALLER_TYPE:-}",
+        "MYPAI_CALLER_LLM": "${MYPAI_CALLER_LLM:-}",
+        "MYPAI_SESSION_ID": "${MYPAI_SESSION_ID:-}"
+      }
     },
     "principal": {
       "type": "stdio",
       "command": "principal-mcp",
-      "args": []
+      "args": [],
+      "env": {
+        "MYPAI_CALLER_SOURCE": "${MYPAI_CALLER_SOURCE:-}",
+        "MYPAI_CALLER_TYPE": "${MYPAI_CALLER_TYPE:-}",
+        "MYPAI_CALLER_LLM": "${MYPAI_CALLER_LLM:-}",
+        "MYPAI_SESSION_ID": "${MYPAI_SESSION_ID:-}",
+        "MYPAI_SESSION_TITLE": "${MYPAI_SESSION_TITLE:-}",
+        "MYPAI_SESSION_NAME": "${MYPAI_SESSION_NAME:-}"
+      }
     },
     "workflow": {
       "type": "stdio",

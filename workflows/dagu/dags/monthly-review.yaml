@@ -23,7 +23,7 @@ handler_on:
         --step failure \
         --tier alert \
         --title "⚠️ Workflow Failed: ${DAG_NAME:-monthly-review}" \
-        --body "Scheduled DAG \`${DAG_NAME:-monthly-review}\` run \`${DAG_RUN_ID:-unknown}\` failed."
+        --body "Scheduled DAG \`${DAG_NAME:-monthly-review}\` run \`${DAG_RUN_ID:-unknown}\` failed (steps: \`${DAG_FAILED_STEPS:-unknown}\`)."
 
 steps:
   - name: run_monthly_review
