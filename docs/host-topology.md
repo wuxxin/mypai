@@ -29,7 +29,7 @@ Every config, script, prompt, and DAG has one canonical home in the repository. 
 
 ---
 
-## 1. Filesystem Topology & Data-Home Contract (LifeOS v8)
+## 1. Filesystem Topology & Data-Home Contract (LifeOS v10)
 
 ```mermaid
 flowchart LR
@@ -39,7 +39,7 @@ flowchart LR
     Skills["$HOME/.omp/skills\n(≡ ~/.claude/skills)"]
     Private["$HOME/agent-private/lifeos\n(TELOS.md · AGENTS.md · WORK/ · local git, NO remote)"]
     UserDir["$HOME/agent-private/lifeos/USER"]
-    MemDir["$HOME/agent-private/lifeos/USER/MEMORY\n(v8 layout)"]
+    MemDir["$HOME/agent-private/lifeos/USER/MEMORY\n(v10 layout)"]
 
     Claude -- "symlink" --> Omp
     Omp --> LifeOS
@@ -55,12 +55,12 @@ flowchart LR
 | `$HOME/.claude` | Symlink → `$HOME/.omp` | Config root inside `omp` sandbox |
 | `$HOME/.omp/LIFEOS/` | Directory (vendor tree, untracked in git) | Framework payload (`PULSE/`, `TOOLS/`, `WORKFLOWS/`, `hooks/`, `ALGORITHM/`, …) |
 | `$HOME/.omp/LIFEOS/USER` | Symlink → `$HOME/agent-private/lifeos/USER` | Private user state & configuration |
-| `$HOME/.omp/LIFEOS/MEMORY` | Symlink → `$HOME/agent-private/lifeos/USER/MEMORY` | LifeOS v8 memory layout |
-| `$HOME/.omp/settings.json` | Merged file | Hook registry (`settings.system.json ⊕ settings.user.json`) |
+| `$HOME/.omp/LIFEOS/MEMORY` | Symlink → `$HOME/agent-private/lifeos/USER/MEMORY` | LifeOS v10 memory layout |
+| `$HOME/.omp/settings.json` | Merged file | Hook registry (`settings.system.json ⊕ settings.user.json`; never hand-edit) |
 | `$HOME/.omp/skills/` | Directory | Shared skills (`workdir .omp/skills → ~/.omp/skills ≡ ~/.claude/skills`) |
 | `$HOME/agent-private/lifeos` | Local git repo (no remote) | Private data repo of record (`USER/`, `MEMORY/`, `TELOS.md`, `AGENTS.md`, `WORK/`) |
 
-- **`LIFEOS_CONFIG_DIR=$HOME/agent-private/lifeos`** is exported by [`mypai.yml`](../mypai.yml) (`general.env`) and `bin/lifeos`. Without it, LifeOS tools (`LinkUser`, `ScaffoldUser`, `Migrate`, `Doctor`) default to `~/.config/LIFEOS` and report the real mounts as broken.
+- **`LIFEOS_CONFIG_DIR=$HOME/agent-private/lifeos`** is exported by [`mypai.yml`](../mypai.yml) (`general.env`) and `bin/lifeos`. Without it, LifeOS tools (`LinkUser`, `ScaffoldUser`, `Migrate`, `Doctor`) default to `~/.config/LIFEOS` and report the real mounts as broken. For the end-to-end fresh install and upgrade procedure, see [LifeOS Fresh Install & Upgrade Runbook](lifeos-upgrade-runbook.md).
 - The `env` block inside `~/.claude/settings.json` is **not** applied to `omp` tool shells; treat it as decorative.
 - **Git reality of `~/.claude`:** tracks only `.gitignore`. Never commit vendor payload files there; source-owned divergences live in `src/omp-lifeos-overlay/` (`MANIFEST.md`).
 - **Root `node_modules`:** `<configRoot>/package.json` is the shared dependency root for `hooks/` and `LIFEOS/`. `mypai.yml` runs `bun install` inside `$HOME/.claude` on every apply (when `package.json` exists) so `yaml` and other shared deps never go missing.

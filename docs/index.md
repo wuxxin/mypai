@@ -29,7 +29,7 @@
 
 - **[OMP Runtime, Agents & Memory](omp-runtime.md)** — `omp` runtime layering, specialist subagents, shared skills/plugins/commands, `omp_rpc` SDK, and Mnemopi memory.
 - **[LifeOS on OMP](lifeos-omp-architecture.md)** — `OmpHooksBridge.ts`, `PrincipalIoExtension.ts`, `claude_shim.py`, and loop/routing guards.
-- **[LifeOS Upgrade Runbook](lifeos-upgrade-runbook.md)** — Upstream LifeOS overlay sync and SHA-256 canonical manifest verification.
+- **[LifeOS Fresh Install & Upgrade Runbook](lifeos-upgrade-runbook.md)** — Canonical `v10.0.311.1` + Phase 11 fresh install workflow, distribution upgrades, and SHA-256 overlay verification.
 
 ### Operations & Roadmap
 

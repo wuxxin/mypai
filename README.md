@@ -24,8 +24,8 @@ Clone and deploy local models + all four declarative `sandbox-ctl` v2 sandboxes:
 git clone --recursive https://github.com/wuxxin/mypai.git
 cd mypai
 
-# 1. Local models & Strata S3 sleep hook
-./bin/local-download /data/public/machine-learning/models --all
+# 1. Active local models (qwen3.8-flash-next, Nanbeige4.3-3B, Qwen3-Embedding-0.6B, sherpa-onnx parakeet-tdt-0.6b-v3-int8, kokoro-onnx) & Strata S3 sleep hook
+./bin/local-download active-models
 sudo ./bin/strata-sleep-hook install
 
 # 2. Sandbox engine, sudoers, KeePassXC secrets & layered services
@@ -36,7 +36,12 @@ sudo ./bin/strata-sleep-hook install
 ./bin/sandbox-ctl install mypai --new-config-from .
 ./bin/sandbox-ctl install signal --new-config-from .
 ./bin/sandbox-ctl install syncthing --new-config-from .
+
+# 3. Optional GNOME GSConnect check (after enabling gnome-shell-extension-gsconnect)
+python3 -m mypai.desktop.gsconnect --check
 ```
+
+For the complete **Fresh Install Workflow** — including LifeOS `v10.0.311.1` installation into `~/.claude` (`-> ~/.omp`) + `~/agent-private/lifeos`, mandatory v10 user-config invariants (`PREFERENCES.md` `subagentDigest` headings and `settings.user.json` append-merge), modular overlay application, Pulse Observability static export, and post-install verification — see [`docs/lifeos-upgrade-runbook.md`](docs/lifeos-upgrade-runbook.md#2-fresh-install-workflow-v1003111-phase-11).
 
 For ongoing upgrades after repo edits, use the gateway-triggered `/system upgrade [target]` workflow (host preflight + `HIGH-RISK` approval) or re-run `sandbox-ctl install <name> --new-config-from .`.
 
@@ -48,7 +53,7 @@ For ongoing upgrades after repo edits, use the gateway-triggered `/system upgrad
 
 | Target Path | Canonical Source | Purpose |
 | :--- | :--- | :--- |
-| `~/.local/bin/` | `bin/` | Launchers (`sandbox-ctl`, `omp-call`, `agy-call`, `llm-call`, `llm-judge`, `local-media`, `omp`, `agy`, `lifeos`), `claude` / `codex` shims, `board-stage`, `render-diff-html`, `lifeos-signal-harvest`, inference helpers (`local-router`, `strata-launcher`, `kokoro-ctl`, `local-download`, `strata-sleep-hook`), MCP servers (`*-mcp`), `principal-*`, `workflow-*`, `signal-ctl`, `mypai-*`, `antigravity` wrapper |
+| `~/.local/bin/` | `bin/` | Launchers (`sandbox-ctl`, `omp-call`, `agy-call`, `llm-call`, `llm-judge`, `local-media`, `omp`, `agy`, `lifeos`), `claude` / `codex` shims, `board-stage`, `render-diff-html`, `lifeos-signal-harvest`, inference helpers (`local-router`, `strata-launcher`, `kokoro-ctl`, `sherpa-stt-ctl`, `local-download`, `strata-sleep-hook`), MCP servers (`*-mcp`), `principal-*`, `workflow-*`, `signal-ctl`, `mypai-*`, `antigravity` wrapper |
 | `~/.local/share/mypai/src/mypai/` | `src/mypai/` | Self-contained Python package (`cli`, `desktop`, `gateway`, `inference`, `mcp/peers/`, `omp_mesh.py`, `rpc`) |
 | `~/.local/share/mypai/diff-renderer/` | `tools/diff-renderer/` | Offline pinned `Diff2HtmlUI` renderer (`diff2html` + `highlight.js`) |
 | `~/.omp/agent/` & `~/.omp/LIFEOS` | `omp/agent/`, `skills/`, `plugins/` | `omp` config, agents, commands, extensions, prompts, LifeOS overlay, `~/.claude -> .omp` symlink |
@@ -139,7 +144,7 @@ Build locally with `make docs` (MkDocs Material, [`mkdocs.yml`](mkdocs.yml)) or 
 - [`docs/gateway-reference.md`](docs/gateway-reference.md) — Gateway HTTP API, event schema, and GNOME/Signal formatting reference.
 - [`docs/omp-runtime.md`](docs/omp-runtime.md) — `omp` runtime layering, specialist subagents, skills/commands, `omp_rpc` SDK, and Mnemopi memory.
 - [`docs/lifeos-omp-architecture.md`](docs/lifeos-omp-architecture.md) — `OmpHooksBridge.ts`, `PrincipalIoExtension.ts`, `claude-shim.py`, and guards.
-- [`docs/lifeos-upgrade-runbook.md`](docs/lifeos-upgrade-runbook.md) — LifeOS payload upgrade procedure and SHA-256 overlay workflow.
+- [`docs/lifeos-upgrade-runbook.md`](docs/lifeos-upgrade-runbook.md) — LifeOS fresh install (`v10.0.311.1` + Phase 11), distribution upgrade procedure, and SHA-256 overlay workflow.
 - [`docs/core-upgrade-flow.md`](docs/core-upgrade-flow.md) — End-to-end core-technology update & feature integration flow (`oh-my-pi`, Strata, Dagu, Arch `ggml`/`llama-cpp`).
 - [`docs/e2e-testing.md`](docs/e2e-testing.md) — Full interactive E2E battery and cumulative regression gate.
 - [`docs/phase8-design-spec.md`](docs/phase8-design-spec.md) — Phase 8 locked design specification (unified I/O, A2UI, Signal JSON-RPC, multi-surface chat).

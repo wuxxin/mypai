@@ -52,7 +52,7 @@ nav:
   - Harnesses & LifeOS:
       - OMP Runtime, Agents & Memory: omp-runtime.md
       - LifeOS on OMP: lifeos-omp-architecture.md
-      - LifeOS Upgrade Runbook: lifeos-upgrade-runbook.md
+      - LifeOS Fresh Install & Upgrade Runbook: lifeos-upgrade-runbook.md
   - Operations & Roadmap:
       - Phase Design Playbook: phase-playbook.md
       - Core Upgrade & Integration Flow: core-upgrade-flow.md
