@@ -38,7 +38,7 @@ except ImportError:
     tiktoken = None
 
 try:
-    import gguf
+    import gguf  # ty: ignore[import-not-found]
     import numpy as np
 except ImportError:
     np = None

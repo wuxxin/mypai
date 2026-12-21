@@ -100,6 +100,18 @@ Audit every breaking item directly against canonical repo files (`omp/agent/`, `
 2. **Metadata & lint gates:** Regenerate `.SRCINFO` (`makepkg --printsrcinfo > .SRCINFO`) and verify `namcap -i PKGBUILD` and `namcap -i mypai-git-*.pkg.tar.zst` pass with zero errors.
 3. **Dual-mode upgrade behavior:** On AUR-installed hosts (`LAUNCHER_INSTALL_SOURCE=/usr/share/mypai`), `pacman -U` upgrades system binaries/assets and Gateway `POST /v1/system/upgrade` runs manifest-reinstall-only (updating user configs/units cleanly without git preflight or overwriting `~/.local` dev overrides); on dev-repo hosts, `POST /v1/system/upgrade` runs full `scriptcopy -> install -> restart`.
 
+### MyPAI SemVer Release & AUR `mypai-git` Tagging Checklist
+
+- **Versioning invariant (SSOT):** `[project].version` in `pyproject.toml` and annotated SemVer tags (`vX.Y.Z`) on `main` are the canonical release version. `submodules/aur-packages/mypai-git/PKGBUILD` `pkgver()` derives `<tag>.r<commits>.g<short7>` automatically via `git describe --long --tags --abbrev=7` without ever needing `epoch`.
+- **Monotonicity rule (`vercmp`):** Always verify `vercmp <new_pkgver> <prev_pkgver> > 0` before tagging or pushing. For example, Phase 14's fallback `pkgver` (`0.3.0.r668.g921aac3`) advances cleanly to Phase 15's tagged **`0.4.0.r0.g...`** via `v0.4.0` (`vercmp 0.4.0.r0.g0000000 0.3.0.r668.g921aac3` returns `> 0`) with zero `epoch` bump.
+
+Step-by-step release procedure:
+
+1. Bump `version` in `pyproject.toml` and the fallback `pkgver=` string in `submodules/aur-packages/mypai-git/PKGBUILD`.
+2. Run offline verification gates: `make all && make overlay-test && make docs`, plus the isolated `--no-system-site-packages` CI check (`uv venv scratch/ci-venv && uv pip install --python scratch/ci-venv/bin/python -e ".[test,docs]" && make VENV=scratch/ci-venv ci`, removing `scratch/ci-venv` afterwards).
+3. Commit cleanly on `main` and create an annotated SemVer tag: `git tag -a vX.Y.Z -m "Release vX.Y.Z — <phase summary>"`.
+4. Rebuild `submodules/aur-packages/mypai-git/` (`makepkg -C`, `makepkg --printsrcinfo > .SRCINFO`, `namcap -i PKGBUILD mypai-git-*.pkg.tar.zst`), verify `vercmp <new_pkgver> <prev_pkgver> > 0`, and commit the updated `PKGBUILD`/`.SRCINFO` plus submodule pointer.
+
 ---
 
 ## Stage 4: Install Binaries & Deploy Repo Configs

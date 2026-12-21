@@ -214,7 +214,7 @@ def _decode_wav_stdlib(data: bytes) -> tuple[np.ndarray, int]:
 
 def _decode_with_soundfile(data: bytes) -> tuple[np.ndarray, int]:
     """Decode WAV/FLAC/OGG/Opus in-process via ``soundfile`` (libsndfile)."""
-    import soundfile as sf  # type: ignore[import-untyped]
+    import soundfile as sf  # type: ignore[import-untyped]  # ty: ignore[import-not-found]
 
     samples, sample_rate = sf.read(io.BytesIO(data), dtype="float32", always_2d=False)
     return _to_mono_float32(samples), int(sample_rate)
@@ -387,7 +387,7 @@ class SherpaSttEngine:
 
         files = resolve_transducer_files(self.model_dir)
         try:
-            import sherpa_onnx  # type: ignore[import-untyped]
+            import sherpa_onnx  # type: ignore[import-untyped]  # ty: ignore[import-not-found]
         except ImportError as exc:
             raise RuntimeError(
                 "Missing 'sherpa_onnx' Python bindings (Arch package: python-sherpa-onnx)"

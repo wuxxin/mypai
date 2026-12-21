@@ -167,8 +167,8 @@ if _missing:
 
 import fastapi  # noqa: E402
 import numpy as np  # noqa: E402
-import onnxruntime as ort  # noqa: E402
-import soundfile as sf  # noqa: E402
+import onnxruntime as ort  # noqa: E402  # ty: ignore[import-not-found]
+import soundfile as sf  # noqa: E402  # ty: ignore[import-not-found]
 import uvicorn  # noqa: E402
 from fastapi.responses import Response, StreamingResponse  # noqa: E402
 
@@ -308,7 +308,7 @@ def convert_voice_file(src_path: str, dst_path: Optional[str] = None) -> str:
 
     if ext == ".gguf":
         try:
-            import gguf
+            import gguf  # ty: ignore[import-not-found]
         except ImportError:
             print("=" * 72, file=sys.stderr)
             print(" Error: Converting GGUF voicepacks requires 'python-gguf'", file=sys.stderr)
@@ -335,7 +335,7 @@ def convert_voice_file(src_path: str, dst_path: Optional[str] = None) -> str:
 
     elif ext == ".safetensors":
         try:
-            from safetensors.numpy import load_file
+            from safetensors.numpy import load_file  # ty: ignore[import-not-found]
         except ImportError:
             print("=" * 72, file=sys.stderr)
             print(
@@ -538,7 +538,7 @@ class KokoroPureEngine:
             for gguf_name in [f"kokoro-voice-{v_clean}.gguf", f"{v_clean}.gguf"]:
                 gguf_cand = os.path.join(v_dir, gguf_name)
                 if os.path.isfile(gguf_cand):
-                    import gguf
+                    import gguf  # ty: ignore[import-not-found]
 
                     reader = gguf.GGUFReader(gguf_cand)
                     for tensor in reader.tensors:
@@ -770,7 +770,7 @@ def list_available_voices() -> List[str]:
 def play_audio(pcm: np.ndarray, samplerate: int = 24000, max_seconds: float = 30.0):
     """Plays synthesized audio directly on host using python-sounddevice (PortAudio/PipeWire) with 0 subprocess exec."""
     try:
-        import sounddevice as sd
+        import sounddevice as sd  # ty: ignore[import-not-found]
     except ImportError:
         print("=" * 72, file=sys.stderr)
         print(" Error: In-process audio playback requires 'python-sounddevice'", file=sys.stderr)

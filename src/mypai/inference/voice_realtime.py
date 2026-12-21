@@ -215,7 +215,7 @@ class VoiceActivityDetector:
             self._backend = "energy"
             return
         try:
-            import onnxruntime as ort  # type: ignore[import-untyped]
+            import onnxruntime as ort  # type: ignore[import-untyped]  # ty: ignore[import-not-found]
 
             opts = ort.SessionOptions()
             opts.intra_op_num_threads = 1

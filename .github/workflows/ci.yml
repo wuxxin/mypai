@@ -8,7 +8,9 @@ on:
       - "bin/**"
       - "src/**"
       - "tests/**"
-      - "omp/agent/extensions/**"
+      - "src/omp-extensions/**"
+      - "web/**"
+      - "config/**"
       - "pyproject.toml"
       - "Makefile"
       - ".github/workflows/ci.yml"
@@ -19,7 +21,9 @@ on:
       - "bin/**"
       - "src/**"
       - "tests/**"
-      - "omp/agent/extensions/**"
+      - "src/omp-extensions/**"
+      - "web/**"
+      - "config/**"
       - "pyproject.toml"
       - "Makefile"
       - ".github/workflows/ci.yml"
@@ -53,8 +57,8 @@ jobs:
           make buildenv
           bun install
 
-      - name: Run CI pipeline (lint, typecheck, test, bridge-test)
-        run: make all
+      - name: Run CI pipeline (lint, typecheck, ts-typecheck, web-check, web-test, test, bridge-test)
+        run: make ci
 
       - name: Upload coverage report
         uses: actions/upload-artifact@v4

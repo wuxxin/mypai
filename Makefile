@@ -13,7 +13,7 @@ RUFF = $(if $(wildcard $(VENV_BIN)/ruff),$(VENV_BIN)/ruff,ruff)
 TY = $(if $(wildcard $(VENV_BIN)/ty),$(VENV_BIN)/ty,ty)
 TSC ?= $(if $(wildcard node_modules/.bin/tsc),node_modules/.bin/tsc,tsc)
 
-.PHONY: help buildenv test test-pg bridge-test ts-typecheck web-build web-check web-test overlay-test bridge-smoke lint format typecheck docs docs-online-build docs-serve docs-clean clean cleanenv all
+.PHONY: help buildenv test test-pg bridge-test ts-typecheck web-build web-check web-test overlay-test bridge-smoke lint format typecheck docs docs-online-build docs-serve docs-clean clean cleanenv ci all
 
 ## Help & Target Reconstruction
 help: ## Show this help message and reconstruct all primary targets
@@ -106,7 +106,7 @@ format: ## Automatically fix and format all Python code
 
 typecheck: ## Run ty type checker across codebase
 	@echo "==> Running ty type checks..."
-	@$(TY) check bin/ src/mypai/ tests/
+	@$(TY) check $(if $(wildcard $(VENV_BIN)/python),--python $(VENV),) bin/ src/mypai/ tests/
 
 ## Documentation Targets (MkDocs)
 docs: buildenv ## Build docs strictly for local file:// browsing
@@ -127,7 +127,10 @@ docs-serve: buildenv ## Rebuild and serve docs with autoreload
 docs-clean: ## Remove generated MkDocs output
 	@rm -rf build/docs build/docs-online
 
-## Pipeline Target
+## Pipeline Targets
+ci: lint typecheck ts-typecheck web-check web-test test bridge-test ## Run non-mutating CI pipeline (lint, typecheck, ts-typecheck, web-check, web-test, test, bridge-test)
+	@echo "==> All CI checks and tests passed successfully!"
+
 all: format lint typecheck ts-typecheck web-check web-test test bridge-test ## Run complete CI pipeline (format, lint, typecheck, ts-typecheck, web-check, web-test, test, bridge-test)
 	@echo "==> All CI checks and tests passed successfully!"
 
