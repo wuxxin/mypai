@@ -630,55 +630,6 @@ def test_agy_call_workflow_leading_dash_and_value_flags(
     assert recorded[-1][-1] == "-p=- item 1\n- item 2"
 
 
-def test_membank_ctl_exits_nonzero_on_write_failure(tmp_path: Path) -> None:
-    """D3-7: bin/membank-ctl logs write failures to stderr and exits non-zero."""
-    import http.server
-    import threading
-
-    bank_file = tmp_path / "test-bank.json"
-    bank_file.write_text(
-        '{"bank": {"id": "test-bank", "name": "Test"}, "mental_models": []}',
-        encoding="utf-8",
-    )
-
-    class _FailWriteHandler(http.server.BaseHTTPRequestHandler):
-        def do_GET(self) -> None:
-            self.send_response(404)
-            self.end_headers()
-
-        def do_PATCH(self) -> None:
-            self.send_response(500)
-            self.end_headers()
-            self.wfile.write(b"internal error")
-
-        def log_message(self, format: str, *args: Any) -> None:
-            return
-
-    server = http.server.HTTPServer(("127.0.0.1", 0), _FailWriteHandler)
-    port = server.server_address[1]
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        proc = subprocess.run(
-            [
-                str(REPO_ROOT / "bin" / "membank-ctl"),
-                "update",
-                f"http://127.0.0.1:{port}",
-                str(bank_file),
-                "--yes",
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=15,
-        )
-        assert proc.returncode != 0
-        assert "Config status error" in proc.stderr
-    finally:
-        server.shutdown()
-        server.server_close()
-
-
 def test_zero_legacy_principal_source_or_notify_refs_in_callers() -> None:
     """Phase 8 M1: callers consolidate on MYPAI_CALLER_SOURCE, /v1/informs, and principal-inform/workflow-inform."""
     forbidden = (

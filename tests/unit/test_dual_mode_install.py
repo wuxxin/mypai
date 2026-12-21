@@ -461,10 +461,34 @@ def test_mypai_hooks_system_package_mode_and_dev_missing_bun_fail_fast(tmp_path:
     assert not (sys_home / ".local" / "share" / "mypai" / "web-dist").exists()
     assert not (sys_home / ".local" / "share" / "mypai" / "diff-renderer").exists()
 
-    # 2. local-inference.yml host_install in system-package mode deploys configs only
+    # 2. local-inference.yml host_install in system-package mode deploys configs AND cleans stale dev copies
     inf_raw = sctl._yaml_load((REPO_ROOT / "local-inference.yml").read_text(encoding="utf-8"))
     (sys_src / "config" / "inference").mkdir(parents=True)
     (sys_src / "config" / "inference" / "router.yml").write_text("models: {}\n", encoding="utf-8")
+    # Pre-seed stale dev-repo copies that must be removed so AUR site-packages is never shadowed
+    stale_inf_src = (
+        sys_home / ".local" / "sandbox" / "local-inference" / ".local" / "share" / "mypai" / "src"
+    )
+    (stale_inf_src / "mypai").mkdir(parents=True)
+    (stale_inf_src / "mypai" / "__init__.py").write_text("# stale\n", encoding="utf-8")
+    stale_host_src = sys_home / ".local" / "share" / "mypai" / "src"
+    (stale_host_src / "mypai").mkdir(parents=True)
+    (stale_host_src / "mypai" / "__init__.py").write_text("# stale\n", encoding="utf-8")
+    stale_inf_bin = sys_home / ".local" / "sandbox" / "local-inference" / ".local" / "bin"
+    stale_inf_bin.mkdir(parents=True)
+    inf_host_bins = (
+        "local-router",
+        "strata-launcher",
+        "kokoro-ctl",
+        "sherpa-stt-ctl",
+        "local-download",
+        "strata-sleep-hook",
+    )
+    for b in inf_host_bins:
+        _make_executable(local_bin / b, "#!/bin/sh\n")
+        if b != "strata-sleep-hook":
+            _make_executable(stale_inf_bin / b, "#!/bin/sh\n")
+
     for cmd in inf_raw["hooks"]["host_install"]:
         res = subprocess.run(
             ["/bin/bash", "-euo", "pipefail", "-c", cmd],
@@ -475,11 +499,30 @@ def test_mypai_hooks_system_package_mode_and_dev_missing_bun_fail_fast(tmp_path:
         )
         assert res.returncode == 0, f"local-inference hook failed: {cmd}\n{res.stderr}"
     assert (sys_home / ".config" / "mypai" / "inference" / "router.yml").is_file()
-    assert not (
-        sys_home / ".local" / "sandbox" / "local-inference" / ".local" / "share" / "mypai" / "src"
-    ).exists()
+    assert not stale_inf_src.exists()
+    assert not stale_host_src.exists()
+    for b in inf_host_bins:
+        assert not (local_bin / b).exists(), f"Stale dev ~/.local/bin/{b} was not cleaned"
+        if b != "strata-sleep-hook":
+            assert not (stale_inf_bin / b).exists(), f"Stale sandbox bin {b} was not cleaned"
+    # Existing mypai wrappers {agy, codex, omp} remain intact
+    assert sorted(p.name for p in local_bin.iterdir()) == ["agy", "codex", "omp"]
 
-    # 3. Dev-repo mode: missing bun fails fast on web-dist build hook (both host_install and install)
+    # 3. Bash launchers check ${XDG_DATA}/mypai/src before ${REPO_ROOT}/src (matching _bootstrap_src)
+    for launcher_name in (
+        "board-stage",
+        "lifeos-signal-harvest",
+        "local-pim",
+        "mypai-attention",
+        "mypai-capture",
+        "mypai-hotkey-setup",
+    ):
+        text = (REPO_ROOT / "bin" / launcher_name).read_text(encoding="utf-8")
+        assert '"${XDG_DATA}/mypai/src" "${REPO_ROOT}/src"' in text, (
+            f"bin/{launcher_name} must prioritize XDG_DATA/mypai/src before REPO_ROOT/src"
+        )
+
+    # 4. Dev-repo mode: missing bun fails fast on web-dist build hook (both host_install and install)
     dev_src = tmp_path / "dev-repo"
     (dev_src / "web").mkdir(parents=True)
     dev_home = tmp_path / "dev-home"

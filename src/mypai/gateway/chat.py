@@ -76,7 +76,7 @@ _MAX_SANITIZE_ITEMS = 32
 
 _REDACTED = "[REDACTED]"
 _PEM_PRIVATE_KEY_RE = re.compile(
-    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)"
+    r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----|$)"
 )
 _AUTH_HEADER_SCHEME_RE = re.compile(
     r"(?i)\b(Authorization)(\s*[:=]\s*)(Bearer|Basic|Token|Digest|Bot|ApiKey)\s+"
@@ -100,36 +100,46 @@ _API_KEY_RE = re.compile(
     r"|pypi-[A-Za-z0-9_-]{10,}"
     r")(?![A-Za-z0-9_-])"
 )
-_KPXC_URI_RE = re.compile(r"(?i)(\??)kpxc://[^\s'\"`,;)}\]]+")
-_URL_CREDENTIALS_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://[^:\s/@'\"`]+):([^@\s/'\"`]+)@")
+_KPXC_URI_RE = re.compile(r"(?i)(\??)kpxc://(?!\[REDACTED\])[^\s'\"`,;)}\]]+")
+_URL_CREDENTIALS_RE = re.compile(
+    r"(?<![A-Za-z0-9+.-])([A-Za-z][A-Za-z0-9+.-]{0,31}://[^:\s/@'\"`]{1,128}):([^@\s/'\"`]{1,512})@"
+)
 _SENSITIVE_KEY_RE = re.compile(
     r"(?:password|passwd|secret|apikey|api[_-]?key|authorization|"
     r"private[_-]?key|access[_-]?key|credential|cookie|kpxc)|token$",
     re.IGNORECASE,
 )
-_KV_SECRET_RE = re.compile(
-    r"(?i)(^|[\s,{(\[&?;])"
-    r"(['\"]?)"
-    r"("
-    r"[A-Za-z0-9_.-]*(?:password|passwd|secret|apikey|api[_-]?key|authorization|"
-    r"private[_-]?key|access[_-]?key|credential|cookie|kpxc)[A-Za-z0-9_.-]*"
-    r"|(?:[A-Za-z0-9_.-]*[_-])?token"
+_SENSITIVE_KEY_PART = (
+    r"(?:"
+    r"[A-Za-z0-9_.-]{0,64}(?:password|passwd|secret|apikey|api[_-]?key|authorization|"
+    r"private[_-]?key|access[_-]?key|credential|cookie|kpxc)[A-Za-z0-9_.-]{0,64}"
+    r"|(?:[A-Za-z0-9_.-]{0,64}[_-])?token"
     r")"
-    r"\2"
-    r"(\s*[:=]\s*)"
-    r"("
-    r'"(?:\\.|[^"\\])*"'
-    r"|'(?:\\.|[^'\\])*'"
+)
+_KV_SECRET_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_.-])"
+    r"(?:"
+    r"(?P<q>['\"])(?P<qkey>" + _SENSITIVE_KEY_PART + r")(?P=q)"
+    r"|(?P<bkey>" + _SENSITIVE_KEY_PART + r")"
+    r")"
+    r"(?P<sep>\s*[:=]\s*)"
+    r"(?!//\[REDACTED\])"
+    r"(?P<val>"
+    r'"[^"\\]{0,512}(?:\\.[^"\\]{0,512}){0,8}"'
+    r"|'[^'\\]{0,512}(?:\\.[^'\\]{0,512}){0,8}'"
     r"|(?:Bearer|Basic|Token|Digest|Bot|ApiKey)\s+\[REDACTED\]"
     r"|\??kpxc://\[REDACTED\]"
     r"|\[REDACTED\]"
-    r"|[^\s,;&)}\]]+"
+    r"|['\"]?[^\s,;&)}\]\"']+"
     r")"
 )
 _CLI_SECRET_FLAG_RE = re.compile(
-    r"(?i)(--(?:[A-Za-z0-9_-]*-)?(?:password|passwd|secret|token|api-key|api_key|authorization))"
+    r"(?i)(?<![A-Za-z0-9_-])"
+    r"(--(?:[A-Za-z0-9_-]{0,48}-)?(?:password|passwd|secret|token|api-key|api_key|authorization))"
     r"(\s+)"
-    r'("(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|[^\s-][^\s]*)'
+    r'("[^"\\]{0,512}(?:\\.[^"\\]{0,512}){0,8}"'
+    r"|'[^'\\]{0,512}(?:\\.[^'\\]{0,512}){0,8}'"
+    r"|['\"]?[^\s\"'-][^\s\"']*)"
 )
 _UNQUOTED_BENIGN_VALUES = frozenset({"null", "none", "true", "false", "[redacted]"})
 _ALREADY_REDACTED_SCHEME_RE = re.compile(
@@ -159,7 +169,10 @@ def redact_trace_preview(text: str) -> str:
     out = _API_KEY_RE.sub(_REDACTED, out)
 
     def _replace_kv(match: re.Match[str]) -> str:
-        prefix, quote, key, sep, raw_val = match.groups()
+        quote = match.group("q") or ""
+        key = match.group("qkey") if quote else match.group("bkey")
+        sep = match.group("sep")
+        raw_val = match.group("val")
         val_stripped = raw_val.strip()
         if _ALREADY_REDACTED_SCHEME_RE.match(val_stripped):
             return match.group(0)
@@ -172,10 +185,10 @@ def redact_trace_preview(text: str) -> str:
             if not inner or _ALREADY_REDACTED_SCHEME_RE.match(inner):
                 return match.group(0)
             q = val_stripped[0]
-            return f"{prefix}{quote}{key}{quote}{sep}{q}{_REDACTED}{q}"
+            return f"{quote}{key}{quote}{sep}{q}{_REDACTED}{q}"
         if val_stripped.lower() in _UNQUOTED_BENIGN_VALUES:
             return match.group(0)
-        return f"{prefix}{quote}{key}{quote}{sep}{_REDACTED}"
+        return f"{quote}{key}{quote}{sep}{_REDACTED}"
 
     out = _KV_SECRET_RE.sub(_replace_kv, out)
 
@@ -226,7 +239,7 @@ def _sanitize_trace_value(value: Any, *, _depth: int = 0) -> Any:
     if isinstance(value, bytes):
         return f"<bytes len={len(value)}>"
     if isinstance(value, str):
-        return value[:_MAX_PRE_REDACT_CHARS]
+        return redact_trace_preview(value[:_MAX_PRE_REDACT_CHARS])
     if _depth >= _MAX_SANITIZE_DEPTH:
         return "…"
     if isinstance(value, dict):
@@ -248,7 +261,7 @@ def _sanitize_trace_value(value: Any, *, _depth: int = 0) -> Any:
         if len(value) > _MAX_SANITIZE_ITEMS:
             items.append(f"+{len(value) - _MAX_SANITIZE_ITEMS} more")
         return items
-    return str(value)[:_MAX_PRE_REDACT_CHARS]
+    return redact_trace_preview(str(value)[:_MAX_PRE_REDACT_CHARS])
 
 
 def _extract_tool_output_text(value: Any) -> str:
@@ -844,7 +857,8 @@ class PrincipalChatController:
                 if thinking:
                     remaining = MAX_THINKING_TURN_CHARS - self._turn_thinking_chars
                     if remaining > 0:
-                        scrubbed = redact_trace_preview(thinking)
+                        bounded = thinking[: min(remaining * 2, _MAX_PRE_REDACT_CHARS)]
+                        scrubbed = redact_trace_preview(bounded)
                         capped = scrubbed[:remaining]
                         if capped:
                             self._turn_thinking_chars += len(capped)

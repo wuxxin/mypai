@@ -472,6 +472,25 @@ def test_board_artifact_dir_root_containment_on_read_and_helper(tmp_path: Path) 
     )
     assert client.get("/ui/board/cards/WK-CLD/evidence/EP-RELATIVE/diff.html").status_code == 403
 
+    # Audit P3 #8: get_board_card() failure must fail closed (500) instead of widening privacy_scope to None
+    async def _boom(card_id: str) -> dict[str, Any] | None:
+        del card_id
+        raise RuntimeError("transient db error")
+
+    db.get_board_card = _boom
+    r_err = client.get("/ui/board/cards/WK-LOC/evidence/EP-OK-LOC/diff.html")
+    assert r_err.status_code == 500
+    assert "privacy scope" in r_err.json()["error"].lower()
+
+    # Missing card / privacy_scope also fails closed (403)
+    async def _missing(card_id: str) -> dict[str, Any] | None:
+        del card_id
+        return None
+
+    db.get_board_card = _missing
+    r_missing = client.get("/ui/board/cards/WK-LOC/evidence/EP-OK-LOC/diff.html")
+    assert r_missing.status_code == 403
+
 
 @pytest.mark.asyncio
 async def test_board_complete_stage_verify_rejects_escaped_artifact_dir(tmp_path: Path) -> None:

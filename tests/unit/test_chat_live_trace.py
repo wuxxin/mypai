@@ -511,3 +511,110 @@ for raw in sys.stdin:
         )
     finally:
         await ctrl.stop()
+
+
+def test_format_tool_args_preview_and_redact_scrub_json_wrapped_kv_secrets() -> None:
+    """Audit P1 #1: JSON strings starting with KEY=VALUE must never bypass secret redaction."""
+    cases = [
+        (
+            {"command": "PRINCIPAL_GATEWAY_TOKEN=supersecret12345 curl http://127.0.0.1:22085"},
+            "supersecret12345",
+            "PRINCIPAL_GATEWAY_TOKEN=[REDACTED]",
+        ),
+        (
+            {"command": "PASSWORD=my_secret_pw psql -U mypai"},
+            "my_secret_pw",
+            "PASSWORD=[REDACTED]",
+        ),
+        (
+            {"content": "secret_key=abcdef123456\nother=ok"},
+            "abcdef123456",
+            "secret_key=[REDACTED]",
+        ),
+    ]
+    for args, leaked, expected in cases:
+        preview = format_tool_args_preview(args)
+        assert leaked not in preview, f"Leaked {leaked!r} in preview: {preview!r}"
+        assert expected in preview, f"Expected {expected!r} in preview: {preview!r}"
+
+    # Direct redact_trace_preview() on already-serialized JSON strings must also redact cleanly
+    raw_json_cases = [
+        (
+            '{"command": "PRINCIPAL_GATEWAY_TOKEN=supersecret12345 curl http://127.0.0.1"}',
+            "supersecret12345",
+            "PRINCIPAL_GATEWAY_TOKEN=[REDACTED]",
+        ),
+        (
+            '{"command": "PASSWORD=my_secret_pw psql"}',
+            "my_secret_pw",
+            "PASSWORD=[REDACTED]",
+        ),
+        (
+            '{"content": "secret_key=abcdef123456\\nother=ok"}',
+            "abcdef123456",
+            "secret_key=[REDACTED]",
+        ),
+    ]
+    for raw_json, leaked, expected in raw_json_cases:
+        scrubbed = redact_trace_preview(raw_json)
+        assert leaked not in scrubbed, f"Leaked {leaked!r} in direct JSON: {scrubbed!r}"
+        assert expected in scrubbed, f"Expected {expected!r} in direct JSON: {scrubbed!r}"
+
+
+def test_redact_trace_preview_kpxc_uri_clean_and_idempotent() -> None:
+    """Audit P3 #7: kpxc:// URIs must redact cleanly to kpxc://[REDACTED] without bracket mangling."""
+    for sample, expected in (
+        ("kpxc://mypai/imap/password", "kpxc://[REDACTED]"),
+        ("?kpxc://mypai/imap/password", "?kpxc://[REDACTED]"),
+        ('{"uri": "kpxc://mypai/imap/password"}', '{"uri": "kpxc://[REDACTED]"}'),
+    ):
+        once = redact_trace_preview(sample)
+        assert once == expected, f"Unexpected kpxc redaction: {once!r}"
+        assert "kpxc:[REDACTED]]" not in once
+        assert "]]" not in once
+        # Strictly idempotent on repeated calls
+        assert redact_trace_preview(once) == once
+
+    preview = format_tool_args_preview({"uri": "kpxc://mypai/imap/password"})
+    assert preview == '{"uri": "kpxc://[REDACTED]"}'
+
+
+def test_redact_trace_preview_and_thinking_delta_resist_redos_within_50ms(tmp_path: Path) -> None:
+    """Audit P1 #2: 32k adversarial ReDoS inputs and oversized thinking frames stay < 50ms."""
+    adversarial_inputs = [
+        ("url_creds_32k", "https://" + ("a" * 32_000) + ":" + ("b" * 32_000)),
+        ("kv_prefix_32k", ("a" * 32_000) + "password=secret"),
+        ("kv_unclosed_quote_32k", 'password="' + ("a" * 32_000)),
+        ("cli_unclosed_quote_32k", '--token "' + ("a" * 32_000)),
+        ("cli_dashes_32k", "--" * 16_000),
+        ("pem_header_32k", "-----BEGIN " + ("A" * 32_000)),
+    ]
+    for label, payload in adversarial_inputs:
+        t0 = time.perf_counter()
+        out = redact_trace_preview(payload)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert elapsed_ms < 50.0, f"{label} took {elapsed_ms:.1f}ms (expected < 50ms)"
+        if label in ("kv_unclosed_quote_32k", "cli_unclosed_quote_32k"):
+            assert "[REDACTED]" in out
+
+    # Oversized thinking delta in _handle_rpc_frame is pre-bounded before redaction
+    bus = UiEventBus()
+    events: list[UiEvent] = []
+    bus.add_listener(events.append)
+    ctrl = _make_controller(tmp_path, bus=bus)
+    huge_thinking = "https://" + ("a" * 32_000) + ":" + ("b" * 32_000)
+    t0 = time.perf_counter()
+    ctrl._handle_rpc_frame(
+        {
+            "type": "message_update",
+            "assistantMessageEvent": {"type": "thinking_delta", "delta": huge_thinking},
+        }
+    )
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert elapsed_ms < 50.0, f"huge thinking frame took {elapsed_ms:.1f}ms (expected < 50ms)"
+    emitted = "".join(
+        str(e.data["delta"])
+        for e in events
+        if e.topic == "chat" and e.data.get("type") == "chat_thinking_delta"
+    )
+    assert len(emitted) <= 8_192

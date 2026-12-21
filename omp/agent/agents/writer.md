@@ -1,6 +1,6 @@
 ---
 name: writer
-description: Technical writer, OpenAPI schema author, documentation craftsman, changelog maintainer, and memorybank distiller.
+description: Technical writer, OpenAPI schema author, documentation craftsman, changelog maintainer, and memory distiller.
 tools:
   - read
   - edit

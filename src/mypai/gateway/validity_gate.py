@@ -144,8 +144,13 @@ def _extract_criteria(
             and "\x00" not in plan_id
         ):
             plans_dir = (work_root / "plans").resolve()
-            plan_file = (plans_dir / f"{plan_id}.json").resolve()
-            if plan_file.is_relative_to(plans_dir) and plan_file.is_file():
+            raw_plan_file = plans_dir / f"{plan_id}.json"
+            plan_file = raw_plan_file.resolve()
+            if (
+                not raw_plan_file.is_symlink()
+                and plan_file.is_relative_to(plans_dir)
+                and plan_file.is_file()
+            ):
                 try:
                     plan_doc = json.loads(plan_file.read_text(encoding="utf-8"))
                     if isinstance(plan_doc, dict):
@@ -173,23 +178,63 @@ def _extract_diff_stats(evidence_pack: dict[str, Any]) -> str:
     return "unknown"
 
 
+def _read_contained_text(base_dir: Path, filename: str, max_chars: int) -> str:
+    """Read ``base_dir / filename`` only if neither is a symlink and target stays inside ``base_dir``."""
+    try:
+        if base_dir.is_symlink():
+            return ""
+        resolved_base = base_dir.resolve()
+        candidate = base_dir / filename
+        if candidate.is_symlink():
+            return ""
+        resolved_candidate = candidate.resolve()
+        if not resolved_candidate.is_relative_to(resolved_base):
+            return ""
+        return _read_bounded_text(resolved_candidate, max_chars)
+    except OSError:
+        return ""
+
+
 def _read_patch_or_deliverable(
     evidence_pack: dict[str, Any],
     work_root: Path | None,
 ) -> tuple[str, str]:
     artifact_dir_raw = str(evidence_pack.get("artifact_dir") or "").strip()
     patch_excerpt = ""
-    if artifact_dir_raw:
-        patch_excerpt = _read_bounded_text(
-            Path(artifact_dir_raw) / "changes.patch",
-            MAX_PATCH_EXCERPT_CHARS,
-        )
+    if artifact_dir_raw and "\x00" not in artifact_dir_raw:
+        artifact_dir = Path(artifact_dir_raw)
+        if work_root is not None:
+            try:
+                if not artifact_dir.is_symlink() and artifact_dir.resolve().is_relative_to(
+                    work_root.resolve()
+                ):
+                    patch_excerpt = _read_contained_text(
+                        artifact_dir,
+                        "changes.patch",
+                        MAX_PATCH_EXCERPT_CHARS,
+                    )
+            except OSError:
+                patch_excerpt = ""
+        else:
+            patch_excerpt = _read_contained_text(
+                artifact_dir,
+                "changes.patch",
+                MAX_PATCH_EXCERPT_CHARS,
+            )
     deliverable_excerpt = ""
     if not patch_excerpt and work_root is not None:
-        deliverable_excerpt = _read_bounded_text(
-            work_root / "worktree" / "result.md",
-            MAX_DELIVERABLE_EXCERPT_CHARS,
-        )
+        worktree_dir = work_root / "worktree"
+        try:
+            if not worktree_dir.is_symlink() and worktree_dir.resolve().is_relative_to(
+                work_root.resolve()
+            ):
+                deliverable_excerpt = _read_contained_text(
+                    worktree_dir,
+                    "result.md",
+                    MAX_DELIVERABLE_EXCERPT_CHARS,
+                )
+        except OSError:
+            deliverable_excerpt = ""
     return patch_excerpt, deliverable_excerpt
 
 

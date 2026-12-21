@@ -369,3 +369,60 @@ async def test_board_service_validity_gate_auto_approve_and_low_urgency_inform(
     assert informs.created[0]["metadata"]["board_gate"] == "validity_auto_approved"
     assert informs.created[0]["tier"] == "work_complete"
     assert informs.created[0]["urgency"] == "low"
+
+
+def test_validity_gate_rejects_symlinked_patch_and_deliverable_files(tmp_path: Path) -> None:
+    """Audit P2 #3: symlinked changes.patch / result.md / dirs escaping workspace are never read."""
+    card, pack, work_root, lifeos_cwd = _sample_card_and_pack(tmp_path)
+    secret_file = lifeos_cwd / "USER" / "PRIVATE_DIARY.md"
+    secret_file.write_text("TOP_SECRET_LIFEOS_CONTENT_NEVER_LEAK", encoding="utf-8")
+
+    cfg = GatewayConfig()
+    evaluator = ValidityGateEvaluator(cfg, lifeos_cwd=lifeos_cwd)
+
+    # 1. Symlinked changes.patch pointing outside artifact_dir -> rejected
+    ev_dir = Path(pack["artifact_dir"])
+    (ev_dir / "changes.patch").unlink()
+    (ev_dir / "changes.patch").symlink_to(secret_file)
+    prompt1 = evaluator.build_user_prompt(card=card, evidence_pack=pack, work_root=work_root)
+    assert "TOP_SECRET_LIFEOS_CONTENT_NEVER_LEAK" not in prompt1
+    assert "Patch Excerpt (changes.patch)" not in prompt1
+
+    # 2. Symlinked worktree/result.md pointing outside worktree -> rejected
+    wt_dir = work_root / "worktree"
+    wt_dir.mkdir(parents=True)
+    (wt_dir / "result.md").symlink_to(secret_file)
+    prompt2 = evaluator.build_user_prompt(card=card, evidence_pack=pack, work_root=work_root)
+    assert "TOP_SECRET_LIFEOS_CONTENT_NEVER_LEAK" not in prompt2
+    assert "Deliverable Excerpt (result.md)" not in prompt2
+
+    # 3. Symlinked artifact_dir pointing outside work_root -> rejected
+    outside_dir = tmp_path / "outside-evil"
+    outside_dir.mkdir()
+    (outside_dir / "changes.patch").write_text("OUTSIDE_SECRET_PATCH", encoding="utf-8")
+    sym_ev_dir = work_root / "evidence" / "sym"
+    sym_ev_dir.symlink_to(outside_dir)
+    pack_sym_dir = {**pack, "artifact_dir": str(sym_ev_dir)}
+    prompt3 = evaluator.build_user_prompt(
+        card=card, evidence_pack=pack_sym_dir, work_root=work_root
+    )
+    assert "OUTSIDE_SECRET_PATCH" not in prompt3
+
+    # 4. Symlinked worktree dir pointing outside work_root -> rejected
+    (wt_dir / "result.md").unlink()
+    wt_dir.rmdir()
+    (outside_dir / "result.md").write_text("OUTSIDE_SECRET_RESULT", encoding="utf-8")
+    wt_dir.symlink_to(outside_dir)
+    prompt4 = evaluator.build_user_prompt(
+        card=card, evidence_pack=pack_sym_dir, work_root=work_root
+    )
+    assert "OUTSIDE_SECRET_RESULT" not in prompt4
+
+    # 5. Legitimate regular worktree/result.md inside work_root IS read when patch absent
+    wt_dir.unlink()
+    wt_dir.mkdir()
+    (wt_dir / "result.md").write_text("Legitimate bounded deliverable summary.", encoding="utf-8")
+    prompt5 = evaluator.build_user_prompt(
+        card=card, evidence_pack={**pack, "artifact_dir": ""}, work_root=work_root
+    )
+    assert "Legitimate bounded deliverable summary." in prompt5

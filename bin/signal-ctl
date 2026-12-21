@@ -54,7 +54,7 @@ cmd_test() {
     local rpc_out
     rpc_out="$(curl -sS -X POST -H "Content-Type: application/json" \
         -d '{"jsonrpc":"2.0","id":1,"method":"listAccounts"}' "${RPC_URL}" 2>/dev/null || true)"
-    if echo "${rpc_out}" | grep -q '"result"'; then
+    if grep -q '"result"' <<<"${rpc_out}"; then
         echo "OK"
         echo "Accounts: ${rpc_out}"
     else
@@ -65,7 +65,7 @@ cmd_test() {
     printf "Gateway health (%s/health)... " "${GATEWAY_URL}"
     local gw_out
     gw_out="$(curl -sS "${GATEWAY_URL}/health" 2>/dev/null || true)"
-    if echo "${gw_out}" | grep -q '"sse_connected":true'; then
+    if grep -q '"sse_connected":true' <<<"${gw_out}"; then
         echo "OK (${gw_out})"
     else
         echo "WARN (${gw_out:-unreachable})"
@@ -78,7 +78,7 @@ cmd_accounts() {
     local rpc_out
     rpc_out="$(curl -sS -X POST -H "Content-Type: application/json" \
         -d '{"jsonrpc":"2.0","id":1,"method":"listAccounts"}' "${RPC_URL}" 2>/dev/null || true)"
-    if echo "${rpc_out}" | grep -q '"result"'; then
+    if grep -q '"result"' <<<"${rpc_out}"; then
         echo "${rpc_out}"
         return 0
     fi

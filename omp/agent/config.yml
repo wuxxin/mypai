@@ -117,14 +117,6 @@ autolearn:
   autoContinue: false        # no automatic post-turn capture runs
 advisor:
   enabled: false             # WATCHDOG.{yml,md} live in ~/.omp/agent/ and are enabled only by lifeos-config.yml
-hindsight:
-  apiUrl: http://localhost:28888
-  bankId: oh-my-pi
-  scoping: per-project-tagged
-  autoRecall: false
-  autoRetain: false
-  mentalModelsEnabled: true
-  mentalModelAutoSeed: true
 mnemopi:
   # Recommended default scoping: project-local writes + global recall visibility
   scoping: per-project-tagged

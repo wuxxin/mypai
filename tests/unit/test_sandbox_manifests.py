@@ -474,7 +474,7 @@ def test_mypai_install_hooks_binary_parity_with_bin_dir() -> None:
     # Phase 10 M2: retired principal-notify / workflow-notify purged from all hooks
     uninstall_blob = "\n".join(hooks.get("uninstall") or [])
     host_uninstall_blob = "\n".join(hooks.get("host_uninstall") or [])
-    for retired in ("principal-notify", "workflow-notify"):
+    for retired in ("principal-notify", "workflow-notify", "membank-ctl"):
         assert retired not in install_blob, f"Retired {retired} still in hooks.install"
         assert retired not in host_install_blob, f"Retired {retired} still in hooks.host_install"
         assert retired not in uninstall_blob, f"Retired {retired} still in hooks.uninstall"

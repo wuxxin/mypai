@@ -1322,17 +1322,31 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
         if board is not None and hasattr(board, "get_card"):
             try:
                 card_rec = await board.get_card(str(pack.get("card_id") or card_id))
-                if isinstance(card_rec, dict) and card_rec.get("privacy_scope"):
-                    privacy_scope = str(card_rec["privacy_scope"])
             except Exception:
-                privacy_scope = None
+                return JSONResponse(
+                    {"error": "Unable to verify card privacy scope"},
+                    status_code=500,
+                )
+            if not isinstance(card_rec, dict) or not card_rec.get("privacy_scope"):
+                return JSONResponse(
+                    {"error": "Card privacy scope unavailable"},
+                    status_code=403,
+                )
+            privacy_scope = str(card_rec["privacy_scope"])
         elif ctx.db is not None and hasattr(ctx.db, "get_board_card"):
             try:
                 card_rec = await ctx.db.get_board_card(str(pack.get("card_id") or card_id))
-                if isinstance(card_rec, dict) and card_rec.get("privacy_scope"):
-                    privacy_scope = str(card_rec["privacy_scope"])
             except Exception:
-                privacy_scope = None
+                return JSONResponse(
+                    {"error": "Unable to verify card privacy scope"},
+                    status_code=500,
+                )
+            if not isinstance(card_rec, dict) or not card_rec.get("privacy_scope"):
+                return JSONResponse(
+                    {"error": "Card privacy scope unavailable"},
+                    status_code=403,
+                )
+            privacy_scope = str(card_rec["privacy_scope"])
 
         try:
             artifact_dir = validate_board_artifact_dir(

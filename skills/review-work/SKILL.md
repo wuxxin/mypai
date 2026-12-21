@@ -19,7 +19,6 @@ Use this skill when auditing uncommitted diffs, evaluating pull requests, or ver
    - **Test Coverage:** Are unit/integration tests included for new logic?
    - **Memory & Convention Audit:**
      - **Session Default Bank:** Use `tool.reflect()` to audit diffs against `project-conventions` and `lifeos-anti-criteria`.
-     - **Cross-Bank / Non-Default Bank:** Use `mypai_runtime.hindsight` (`HindsightClient.reflect()`).
 3. **Structured Finding Output:**
    Group all findings by severity:
    - **P0 (Critical / Blocker):** Crashes, data loss, security vulnerabilities.
