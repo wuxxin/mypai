@@ -1,4 +1,4 @@
-description: "Nightly LifeOS memory consolidation (SessionHarvester + LearningPatternSynthesis)"
+description: "Nightly LifeOS memory consolidation (SessionHarvester + LearningPatternSynthesis + MemoryVerify)"
 schedule: "0 3 * * *"
 catchup_window: "3h"
 overlap_policy: "latest"
@@ -50,3 +50,12 @@ steps:
     run: |
       set -euo pipefail
       bun run "${LIFEOS_DIR:-$HOME/.claude/LIFEOS}/TOOLS/LearningPatternSynthesis.ts" --week
+
+  - name: memory_verify
+    depends:
+      - synthesize_learning_patterns
+    description: "Verify LifeOS memory integrity after nightly consolidation"
+    timeout_sec: 300
+    run: |
+      set -euo pipefail
+      bun run "${LIFEOS_DIR:-$HOME/.claude/LIFEOS}/TOOLS/MemoryVerify.ts" run
