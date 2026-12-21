@@ -185,7 +185,11 @@ services:
       - "q4_0"
       - "--cache-type-v"
       - "q4_0"
-      - "--no-jinja"
+      - "--jinja"
+      - "--reasoning-format"
+      - "deepseek"
+      - "--reasoning"
+      - "auto"
       - "--reasoning-budget"
       - "0"
     workdir: $HOME

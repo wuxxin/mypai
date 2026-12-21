@@ -3249,6 +3249,104 @@ def extract_request_agent(request: Request, body_data: Mapping[str, Any] | None 
     return agent
 
 
+TINY_MAX_REASONING_BUDGET = 2048
+
+
+def _parse_tiny_reasoning_budget(
+    data: dict[str, Any],
+    chat_template_kwargs: dict[str, Any],
+) -> int | None:
+    """Extract and clamp an optional non-negative per-request reasoning_budget for local-tiny."""
+    raw: Any = None
+    if "reasoning_budget" in data and data["reasoning_budget"] is not None:
+        raw = data["reasoning_budget"]
+    elif (
+        "reasoning_budget" in chat_template_kwargs
+        and chat_template_kwargs["reasoning_budget"] is not None
+    ):
+        raw = chat_template_kwargs["reasoning_budget"]
+    elif (
+        isinstance(data.get("thinking"), dict) and data["thinking"].get("budget_tokens") is not None
+    ):
+        raw = data["thinking"]["budget_tokens"]
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return None
+    if val <= 0:
+        return 0
+    return min(val, TINY_MAX_REASONING_BUDGET)
+
+
+def _apply_chat_thinking_defaults(
+    data: dict[str, Any],
+    *,
+    target_svc: str,
+    model: str,
+) -> None:
+    """Normalize chat_template_kwargs and optional local-tiny reasoning_budget in place."""
+    reasoning_effort = data.get("reasoning_effort")
+    thinking_dict = data.get("thinking")
+    chat_template_kwargs = data.get("chat_template_kwargs")
+    if not isinstance(chat_template_kwargs, dict):
+        chat_template_kwargs = {}
+
+    explicit_disable = (
+        reasoning_effort == "none"
+        or chat_template_kwargs.get("enable_thinking") is False
+        or (isinstance(thinking_dict, dict) and thinking_dict.get("enabled") is False)
+    )
+
+    explicit_enable = (
+        model == "qwen3-thinking"
+        or (isinstance(model, str) and model.endswith("-thinking"))
+        or (
+            isinstance(reasoning_effort, str)
+            and reasoning_effort.lower()
+            in ["minimal", "low", "medium", "high", "xhigh", "true", "enabled"]
+        )
+        or (isinstance(thinking_dict, dict) and thinking_dict.get("enabled") is True)
+        or chat_template_kwargs.get("enable_thinking") is True
+    )
+
+    if target_svc == "tiny":
+        budget = _parse_tiny_reasoning_budget(data, chat_template_kwargs)
+        chat_template_kwargs.pop("reasoning_budget", None)
+        if explicit_disable or budget == 0:
+            chat_template_kwargs["enable_thinking"] = False
+            data["reasoning_budget"] = 0
+        elif budget is not None and budget > 0:
+            chat_template_kwargs["enable_thinking"] = True
+            data["reasoning_budget"] = budget
+        elif explicit_enable:
+            chat_template_kwargs["enable_thinking"] = True
+            data.pop("reasoning_budget", None)
+        else:
+            # Default tiny utility calls strictly stay zero-thinking when budget is omitted.
+            chat_template_kwargs["enable_thinking"] = False
+            data["reasoning_budget"] = 0
+    else:
+        if explicit_disable:
+            chat_template_kwargs["enable_thinking"] = False
+        elif explicit_enable:
+            chat_template_kwargs["enable_thinking"] = True
+        else:
+            # Default to True for chat service routes so reasoning models retain CoT scratchpad.
+            chat_template_kwargs["enable_thinking"] = True
+
+    if target_svc == "tiny" and model.strip().lower() in ("tiny", "fast", "nanbeige"):
+        data["model"] = resolve_service_alias("tiny") or "nanbeige4.3-3b"
+    elif model == "qwen3-thinking" or (isinstance(model, str) and model.endswith("-thinking")):
+        if model == "qwen3-thinking":
+            data["model"] = "qwen3"
+        else:
+            data["model"] = model[:-9]
+
+    data["chat_template_kwargs"] = chat_template_kwargs
+
+
 @app.post("/v1/chat/completions")
 async def route_chat(request: Request):
     config = resolve_config()
@@ -3277,52 +3375,7 @@ async def route_chat(request: Request):
                     headers={"Retry-After": "5"},
                 )
 
-            reasoning_effort = data.get("reasoning_effort")
-            thinking_dict = data.get("thinking")
-            chat_template_kwargs = data.get("chat_template_kwargs")
-            if not isinstance(chat_template_kwargs, dict):
-                chat_template_kwargs = {}
-
-            explicit_disable = (
-                reasoning_effort == "none"
-                or chat_template_kwargs.get("enable_thinking") is False
-                or (isinstance(thinking_dict, dict) and thinking_dict.get("enabled") is False)
-            )
-
-            explicit_enable = (
-                model == "qwen3-thinking"
-                or (isinstance(model, str) and model.endswith("-thinking"))
-                or (
-                    isinstance(reasoning_effort, str)
-                    and reasoning_effort.lower()
-                    in ["minimal", "low", "medium", "high", "xhigh", "true", "enabled"]
-                )
-                or (isinstance(thinking_dict, dict) and thinking_dict.get("enabled") is True)
-                or chat_template_kwargs.get("enable_thinking") is True
-            )
-
-            if explicit_disable:
-                chat_template_kwargs["enable_thinking"] = False
-            elif explicit_enable:
-                chat_template_kwargs["enable_thinking"] = True
-            elif target_svc == "tiny":
-                # iGPU tiny utility model defaults thinking off unless explicitly enabled.
-                chat_template_kwargs["enable_thinking"] = False
-            else:
-                # Default to True for chat service routes so reasoning models retain CoT scratchpad
-                chat_template_kwargs["enable_thinking"] = True
-
-            if target_svc == "tiny" and model.strip().lower() in ("tiny", "fast", "nanbeige"):
-                data["model"] = resolve_service_alias("tiny") or "nanbeige4.3-3b"
-            elif model == "qwen3-thinking" or (
-                isinstance(model, str) and model.endswith("-thinking")
-            ):
-                if model == "qwen3-thinking":
-                    data["model"] = "qwen3"
-                else:
-                    data["model"] = model[:-9]
-
-            data["chat_template_kwargs"] = chat_template_kwargs
+            _apply_chat_thinking_defaults(data, target_svc=target_svc, model=model)
             body = json.dumps(data).encode("utf-8")
     except Exception:
         pass

@@ -9,7 +9,7 @@ from starlette.routing import Route
 
 from mypai.gateway.context import GatewayContext
 from mypai.gateway.schemas import SessionSendRequest
-from mypai.gateway.sessions import SessionDisabledError
+from mypai.gateway.sessions import SessionDisabledError, sanitize_peer_sender
 
 
 def build_session_routes(ctx: GatewayContext) -> list[Route]:
@@ -76,6 +76,8 @@ def build_session_routes(ctx: GatewayContext) -> list[Route]:
             body = SessionSendRequest.model_validate(await request.json())
         except (ValidationError, ValueError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=422)
+        hdr_sender = sanitize_peer_sender(request.headers.get("x-mypai-peer-sender"))
+        eff_sender = hdr_sender or sanitize_peer_sender(body.sender)
         try:
             res = await ctx.sessions.send_session(
                 name,
@@ -83,15 +85,56 @@ def build_session_routes(ctx: GatewayContext) -> list[Route]:
                 mode=body.mode,
                 wait_reply=body.wait_reply,
                 timeout_s=float(body.timeout_seconds),
+                sender=eff_sender,
             )
-            ctx.event_bus.publish("sessions", {"action": "send", "name": name})
-            return JSONResponse(res)
+            ctx.event_bus.publish(
+                "sessions",
+                {
+                    "action": "send",
+                    "name": name,
+                    "turn_id": res.get("turn_id"),
+                    "status": res.get("status"),
+                },
+            )
+            status_code = 202 if res.get("status") == "running" else 200
+            return JSONResponse(res, status_code=status_code)
         except KeyError:
             return JSONResponse({"error": f"Unknown session {name!r}"}, status_code=404)
         except SessionDisabledError as exc:
             return JSONResponse({"error": str(exc)}, status_code=409)
         except (RuntimeError, TimeoutError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=502)
+
+    async def list_session_turns(request: Request) -> JSONResponse:
+        name = request.path_params["name"]
+        if ctx.sessions is None:
+            return JSONResponse({"error": "Session manager not configured"}, status_code=503)
+        raw_limit = request.query_params.get("limit", "20")
+        try:
+            limit = max(1, min(int(raw_limit), 100))
+        except ValueError:
+            return JSONResponse({"error": f"Invalid limit {raw_limit!r}"}, status_code=422)
+        try:
+            turns = ctx.sessions.list_turns(name, limit=limit)
+            return JSONResponse({"session": name, "turns": turns})
+        except KeyError:
+            return JSONResponse({"error": f"Unknown session {name!r}"}, status_code=404)
+
+    async def get_session_turn(request: Request) -> JSONResponse:
+        name = request.path_params["name"]
+        turn_id = request.path_params["turn_id"]
+        if ctx.sessions is None:
+            return JSONResponse({"error": "Session manager not configured"}, status_code=503)
+        try:
+            turn = ctx.sessions.get_turn(name, turn_id)
+        except KeyError:
+            return JSONResponse({"error": f"Unknown session {name!r}"}, status_code=404)
+        if turn is None:
+            return JSONResponse(
+                {"error": f"Unknown turn {turn_id!r} for session {name!r}"},
+                status_code=404,
+            )
+        return JSONResponse(turn)
 
     async def abort_session(request: Request) -> JSONResponse:
         name = request.path_params["name"]
@@ -110,5 +153,7 @@ def build_session_routes(ctx: GatewayContext) -> list[Route]:
         Route("/v1/sessions/{name}/start", start_session, methods=["POST"]),
         Route("/v1/sessions/{name}/stop", stop_session, methods=["POST"]),
         Route("/v1/sessions/{name}/send", send_session, methods=["POST"]),
+        Route("/v1/sessions/{name}/turns", list_session_turns, methods=["GET"]),
+        Route("/v1/sessions/{name}/turns/{turn_id}", get_session_turn, methods=["GET"]),
         Route("/v1/sessions/{name}/abort", abort_session, methods=["POST"]),
     ]

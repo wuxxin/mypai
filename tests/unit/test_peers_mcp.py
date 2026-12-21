@@ -1357,3 +1357,191 @@ def test_peers_package_split_and_shared_omp_mesh() -> None:
     assert peers_pkg._build_unified_agents is discovery._build_unified_agents
     assert peers_pkg.create_server is server.create_server
     assert peers_pkg.main is server.main
+
+
+@pytest.mark.asyncio
+async def test_send_peer_session_timeout_seconds_sender_202_and_read_inbox(tmp_path: Path) -> None:
+    """Phase 12 T5: timeout_seconds key, X-MyPAI-Peer-Sender + sender, 202 Accepted, read_inbox turns."""
+    captured: list[tuple[str, str, dict[str, str], dict[str, Any] | None]] = []
+    turn_id = "TN-01960000-0000-7000-8000-000000001234"
+
+    def gw_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8")) if req.content else None
+        captured.append((req.method, str(req.url), dict(req.headers), body))
+        if req.method == "POST" and req.url.path == "/v1/sessions/lifeos-ops/send":
+            assert "timeout_s" not in (body or {})
+            assert body is not None and body["timeout_seconds"] == 45
+            assert body["sender"] == "77701/antigravity-bridge"
+            assert req.headers.get("x-mypai-peer-sender") == "77701/antigravity-bridge"
+            return httpx.Response(
+                202,
+                json={
+                    "turn_id": turn_id,
+                    "session": "lifeos-ops",
+                    "name": "lifeos-ops",
+                    "status": "running",
+                    "mode": "prompt",
+                    "sender": "77701/antigravity-bridge",
+                    "text": "working...",
+                    "partial_text": "working...",
+                    "started_at": "2026-12-21T18:00:00Z",
+                    "completed_at": None,
+                },
+            )
+        if req.method == "GET" and req.url.path == f"/v1/sessions/lifeos-ops/turns/{turn_id}":
+            return httpx.Response(
+                200,
+                json={
+                    "turn_id": turn_id,
+                    "session": "lifeos-ops",
+                    "status": "completed",
+                    "mode": "prompt",
+                    "sender": "77701/antigravity-bridge",
+                    "text": "Updated LIFEOS_CONFIG.toml cleanly.",
+                    "error": None,
+                    "started_at": "2026-12-21T18:00:00Z",
+                    "completed_at": "2026-12-21T18:00:08Z",
+                },
+            )
+        if req.method == "GET" and req.url.path == "/v1/sessions/lifeos-ops/turns":
+            return httpx.Response(
+                200,
+                json={
+                    "session": "lifeos-ops",
+                    "turns": [
+                        {
+                            "turn_id": turn_id,
+                            "session": "lifeos-ops",
+                            "status": "completed",
+                            "text": "Updated LIFEOS_CONFIG.toml cleanly.",
+                        }
+                    ],
+                },
+            )
+        return httpx.Response(404)
+
+    mesh = OmpMeshClient(
+        daemon_dir=tmp_path / "no-daemon", title="antigravity-bridge", my_pid=77701
+    )
+    srv = create_server(
+        policy=PeersPolicy.load(role="admin", home_dir=tmp_path, environ={}),
+        mesh=mesh,
+        manager=ManagedPeerManager(),
+        gateway_token="gw-tok",
+        gateway_transport=httpx.MockTransport(gw_handler),
+    )
+
+    # HTTP 202 Accepted returns structured non-error payload with turn_id & partial_text
+    accepted = _tool_data(
+        await srv.call_tool(
+            "send_peer",
+            {
+                "target": "session:lifeos-ops",
+                "message": "Set followup_model = off",
+                "mode": "prompt",
+                "wait_reply": True,
+                "timeout_s": 45,
+            },
+        )
+    )
+    assert accepted["status"] == "running"
+    assert accepted["turn_id"] == turn_id
+    assert accepted["session"] == "lifeos-ops"
+    assert accepted["partial_text"] == "working..."
+
+    # read_inbox(peer_id="session:lifeos-ops", turn_id=...) fetches single tracked turn
+    one = _tool_data(
+        await srv.call_tool(
+            "read_inbox",
+            {"peer_id": "session:lifeos-ops", "turn_id": turn_id},
+        )
+    )
+    assert one["session"] == "lifeos-ops"
+    assert one["turn"]["status"] == "completed"
+    assert one["turn"]["text"] == "Updated LIFEOS_CONFIG.toml cleanly."
+    assert len(one["messages"]) == 1
+
+    # read_inbox(peer_id="session:lifeos-ops") fetches recent turns list
+    listed = _tool_data(
+        await srv.call_tool(
+            "read_inbox",
+            {"peer_id": "session:lifeos-ops", "limit": 5},
+        )
+    )
+    assert listed["session"] == "lifeos-ops"
+    assert len(listed["turns"]) == 1
+    assert listed["turns"][0]["turn_id"] == turn_id
+
+    # Path traversal in turn_id is rejected before HTTP dispatch
+    before_count = len(captured)
+    with pytest.raises(Exception):
+        await srv.call_tool(
+            "read_inbox",
+            {"peer_id": "session:lifeos-ops", "turn_id": "../other"},
+        )
+    assert len(captured) == before_count
+
+    # Limited role cannot read gateway session turns
+    srv_lim = create_server(
+        policy=PeersPolicy.load(role="limited", home_dir=tmp_path, environ={}),
+        mesh=OmpMeshClient(daemon_dir=tmp_path / "no-daemon", title="lim", my_pid=77702),
+        manager=ManagedPeerManager(),
+        gateway_token="gw-tok",
+        gateway_transport=httpx.MockTransport(gw_handler),
+    )
+    with pytest.raises(Exception, match="blocked for role 'limited'"):
+        await srv_lim.call_tool("read_inbox", {"peer_id": "session:lifeos-ops"})
+
+
+@pytest.mark.asyncio
+async def test_managed_worker_timeout_does_not_wedge_and_delivers_to_inbox(tmp_path: Path) -> None:
+    """Managed omp-rpc worker timeout returns status=running and delivers final text to inbox."""
+    work_dir = tmp_path / "agent-shared" / "proj"
+    work_dir.mkdir(parents=True)
+
+    slow_omp = _write_exec(
+        tmp_path / "fake-omp-slow",
+        """#!/usr/bin/env python3
+import json, sys, time
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    cmd = json.loads(line)
+    if cmd.get("type") in ("prompt", "steer", "follow_up"):
+        msg = cmd.get("message", "")
+        print(json.dumps({
+            "type": "message_end",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "partial"}]},
+        }), flush=True)
+        time.sleep(0.25)
+        print(json.dumps({
+            "type": "message_end",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": f"done:{msg}"}]},
+        }), flush=True)
+        print(json.dumps({"type": "prompt_result", "id": cmd.get("id"), "status": "completed"}), flush=True)
+""",
+    )
+
+    mgr = ManagedPeerManager(omp_bin=str(slow_omp))
+    worker = await mgr.spawn(harness="omp-rpc", cwd=work_dir)
+    try:
+        res = await mgr.send(
+            peer_id=worker.peer_id,
+            message="slow-job",
+            mode="prompt",
+            wait_reply=True,
+            timeout_s=0.08,
+        )
+        assert res["status"] == "running"
+        assert worker.status == "running"
+
+        for _ in range(30):
+            if worker.status == "idle":
+                break
+            await asyncio.sleep(0.03)
+        assert worker.status == "idle"
+        msgs = mgr.read_worker_messages(worker.peer_id, clear=True)
+        assert msgs and msgs[-1]["text"] == "done:slow-job"
+    finally:
+        await mgr.stop(worker.peer_id)
