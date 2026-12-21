@@ -12,10 +12,10 @@ Private, local-first **Personal AI Assistant**: **LifeOS** (intent/DA system) + 
 | `src/omp-extensions/` | Canonical `omp` TypeScript extensions (`OmpHooksBridge.ts`, `PrincipalIoExtension.ts`, `EphemeralStatus.ts`, `LoopGuard.ts`, `lib/`, `tests/`), deployed cleanly to `~/.omp/agent/extensions/`. |
 | `gemini/` | Canonical Antigravity/Gemini config (`config/config.json`, `config/mcp_config.json`, `GEMINI.md`, per-harness `skills/` & `plugins/`). Live `~/.gemini` is a derived copy. |
 | `skills/`, `plugins/` | Shared skills & plugin bundles deployed to both `~/.omp/agent/` and `~/.gemini/config/` (overlaid by per-harness dirs). |
-| `bin/`, `src/mypai/` | Launchers (`sandbox-ctl`, `local-router`, `strata-launcher`, `strata-sleep-hook`, `kokoro-ctl`, `local-download`, `omp-call`, `agy-call`, `llm-call`, `llm-judge`, `local-media`, `claude-shim`, `codex-shim`, `board-stage`, `render-diff-html`, `lifeos-signal-harvest`, thin wrappers `omp` / `agy` / `lifeos`, `lifeos-state-prune`, `signal-ctl`, `local-tools-mcp`, `peers-mcp`, `principal-mcp`, `workflow-mcp`, `principal-{inform,approval,ask,chat}`, `workflow-{approval,inform}`, `mypai-principal-gateway`, `mypai-desktop-bridge`, `mypai-dbus-secrets-proxy`) and Python `src/mypai/{cli,desktop,gateway,inference,mcp,rpc}/` packages (`omp_mesh.py`, `mcp/peers/`, `gateway/routes/`, `gateway/ui_assets/`). |
-| `workflows/dagu/` | Canonical Dagu `v2.29.2` server config (`config.yaml`, `base.yaml`, 7 queues) and 18 production DAGs (`dags/*.yaml`) synced to `~/.config/dagu/`. |
+| `bin/`, `src/mypai/` | Launchers (`sandbox-ctl`, `local-router`, `strata-launcher`, `strata-sleep-hook`, `kokoro-ctl`, `sherpa-stt-ctl`, `local-download`, `omp-call`, `agy-call`, `llm-call`, `llm-judge`, `local-media`, `claude-shim`, `codex-shim`, `board-stage`, `render-diff-html`, `lifeos-signal-harvest`, thin wrappers `omp` / `agy` / `lifeos`, `lifeos-state-prune`, `signal-ctl`, `local-tools-mcp`, `peers-mcp`, `principal-mcp`, `workflow-mcp`, `principal-{inform,approval,ask,chat}`, `workflow-{approval,inform}`, `mypai-principal-gateway`, `mypai-desktop-bridge`, `mypai-dbus-secrets-proxy`) and Python `src/mypai/{cli,desktop,gateway,inference,mcp,rpc}/` packages (`omp_mesh.py`, `mcp/peers/`, `gateway/routes/`, `gateway/ui_assets/`). |
+| `workflows/dagu/` | Canonical Dagu `v2.31.1` server config (`config.yaml`, `base.yaml`, 7 queues) and 19 production DAGs (`dags/*.yaml`) synced to `~/.config/dagu/`. |
 | `src/omp-lifeos-overlay/` | Shadow copies + `MANIFEST.md` + SHA-256 canonical manifest of host-owned LifeOS source edits (verified via `tools/`). |
-| `submodules/aur-packages` | Custom Arch PKGBUILDs (`oh-my-pi-git/src/oh-my-pi/` = installed `omp` source ground truth, `strata-engine-git-hip` `v0.2.33`). |
+| `submodules/aur-packages` | Custom Arch PKGBUILDs (`oh-my-pi-git/src/oh-my-pi/` = installed `omp` source ground truth, `strata-engine-git-hip` `v0.2.36.1`). |
 | `docs/` | Architecture, topology & installed-files map, gateway & API reference, runtime docs, runbooks. |
 
 ## Discipline & Hard Rules
@@ -34,7 +34,7 @@ Private, local-first **Personal AI Assistant**: **LifeOS** (intent/DA system) + 
 
 ## Roadmap Status
 
-Phases 0–10 are complete and archived in [`docs/history.md`](docs/history.md). Upcoming Phase 11+ polish follow-ups and deferred backlog items are tracked in [`docs/todo.md`](docs/todo.md).
+Phases 0–11 are complete and archived in [`docs/history.md`](docs/history.md). Upcoming Phase 12+ roadmap items and deferred backlog are tracked in [`docs/todo.md`](docs/todo.md).
 
 ## Docs
 
@@ -47,7 +47,7 @@ Phases 0–10 are complete and archived in [`docs/history.md`](docs/history.md).
 - [`docs/lifeos-omp-architecture.md`](docs/lifeos-omp-architecture.md) / [`docs/lifeos-upgrade-runbook.md`](docs/lifeos-upgrade-runbook.md) — `OmpHooksBridge.ts`, `PrincipalIoExtension.ts`, `claude_shim.py`, guards & LifeOS overlay upgrade runbook.
 - [`docs/e2e-testing.md`](docs/e2e-testing.md) — Full interactive E2E battery; basis of the cumulative regression gate.
 - [`docs/phase-playbook.md`](docs/phase-playbook.md) — Reusable phase design doctrine, `/grill-me` → `M0` → `/swarm` lifecycle, and execution-budget profiles.
-- [`docs/history.md`](docs/history.md) / [`docs/todo.md`](docs/todo.md) — Condensed Phases 0–10 history & Phase 11+ backlog.
+- [`docs/history.md`](docs/history.md) / [`docs/todo.md`](docs/todo.md) — Condensed Phases 0–11 history & Phase 12+ backlog.
 
 ## Code Style & CI
 
