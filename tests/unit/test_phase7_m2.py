@@ -401,25 +401,11 @@ def test_login_logout_revocation_and_password_rotation() -> None:
     csrf = resp.json()["csrf_token"]
     assert len(db.ui_sessions) == 1
 
-    # Authenticated /ui & /ui/overview succeed
-    r_ui = client.get("/ui")
-    assert r_ui.status_code == 200
-    for tab_label in (
-        "News",
-        "Work Items",
-        "Triage",
-        "Chat",
-        "Sessions",
-        "Processes",
-        "Inference",
-    ):
-        assert tab_label in r_ui.text
-    assert "/ui/assets/js/app.js?v=" in r_ui.text
-    assert "autopoll-select" not in r_ui.text
-    assert "refresh-btn" not in r_ui.text
-    r_sse_js = client.get("/ui/assets/js/sse.js")
-    assert r_sse_js.status_code == 200
-    assert 'EventSource("/ui/events")' in r_sse_js.text
+    # Authenticated /ui/session & /ui/overview succeed
+    r_sess = client.get("/ui/session")
+    assert r_sess.status_code == 200
+    assert r_sess.json()["csrf_token"] == csrf
+    assert r_sess.headers.get("cache-control") == "no-store"
 
     r_ov = client.get("/ui/overview?include_host=0")
     assert r_ov.status_code == 200

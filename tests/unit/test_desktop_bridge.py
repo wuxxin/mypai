@@ -1593,3 +1593,135 @@ async def test_desktop_bridge_parameterized_mypai_proc_inference_host_and_attent
     assert inf_u["services"][0]["id"] == "local-router.service"
 
     await gw_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_desktop_bridge_capture_and_device_action_rpcs(tmp_path: Path) -> None:
+    """Verify bridge POST /v1/capture and POST /v1/devices/{id}/action RPCs + DesktopBridgeClient."""
+    from mypai.desktop.gsconnect import GSConnectActionError
+
+    att_bytes = b"\x89PNG\r\n\x1a\nfake-png"
+
+    def gw_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/attachments/AT-share01":
+            return httpx.Response(
+                200,
+                content=att_bytes,
+                headers={
+                    "Content-Type": "image/png",
+                    "Content-Disposition": 'inline; filename="shot.png"',
+                },
+            )
+        return httpx.Response(200, json={"ok": True})
+
+    gw_client = httpx.AsyncClient(transport=httpx.MockTransport(gw_handler), base_url="http://gw")
+
+    capture_state: dict[str, Any] = {
+        "rc": 200,
+        "body": {
+            "ok": True,
+            "attachment_id": "AT-cap01",
+            "filename": "capture.png",
+            "mime_type": "image/png",
+            "size_bytes": 1234,
+        },
+    }
+
+    async def fake_capture() -> tuple[int, dict[str, Any]]:
+        return int(capture_state["rc"]), dict(capture_state["body"])
+
+    action_calls: list[dict[str, Any]] = []
+
+    async def fake_device_action(
+        device_id: str,
+        *,
+        action: str,
+        url: str | None = None,
+        text: str | None = None,
+        file_path: str | None = None,
+        allowed_share_roots: Any = None,
+    ) -> dict[str, Any]:
+        action_calls.append(
+            {
+                "device_id": device_id,
+                "action": action,
+                "url": url,
+                "text": text,
+                "file_path": file_path,
+                "allowed_share_roots": allowed_share_roots,
+            }
+        )
+        if action == "bad_verb":
+            raise GSConnectActionError("Action not allowed", status_code=400)
+        if file_path and "forbidden" in file_path:
+            raise GSConnectActionError("Outside allowed roots", status_code=403)
+        return {
+            "ok": True,
+            "device_id": device_id,
+            "action": action,
+            "detail": f"Ran {action}",
+        }
+
+    service = DesktopBridgeService(
+        gateway_url="http://gw",
+        gateway_token="tok",
+        dbus_backend=FakeDbusBackend(),
+        capture_runner=fake_capture,
+        device_action_runner=fake_device_action,
+        http_client=gw_client,
+        attachments_dir=tmp_path / "bridge-att",
+    )
+    app = create_bridge_app(service)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://bridge"
+    ) as api:
+        # 1. Interactive capture success
+        r_cap = await api.post("/v1/capture", json={})
+        assert r_cap.status_code == 200
+        assert r_cap.json()["attachment_id"] == "AT-cap01"
+
+        # 2. Interactive capture cancelled by user -> 409
+        capture_state["rc"] = 409
+        capture_state["body"] = {"ok": False, "cancelled": True, "error": "Cancelled"}
+        r_cancel = await api.post("/v1/capture", json={})
+        assert r_cancel.status_code == 409
+        assert r_cancel.json()["cancelled"] is True
+
+        # 3. Allowlisted device action ping
+        r_ping = await api.post("/v1/devices/phone_01/action", json={"action": "ping"})
+        assert r_ping.status_code == 200
+        assert r_ping.json()["ok"] is True
+        assert action_calls[-1]["action"] == "ping"
+
+        # 4. share_file with attachment_id downloads attachment into bridge cache and adds root
+        r_att_share = await api.post(
+            "/v1/devices/phone_01/action",
+            json={"action": "share_file", "attachment_id": "AT-share01"},
+        )
+        assert r_att_share.status_code == 200
+        shared_path = Path(action_calls[-1]["file_path"])
+        assert shared_path.is_file()
+        assert shared_path.read_bytes() == att_bytes
+        assert (tmp_path / "bridge-att").resolve() in action_calls[-1]["allowed_share_roots"]
+
+        # 5. Rejected action & forbidden path propagate HTTP 400 and 403
+        assert (
+            await api.post("/v1/devices/phone_01/action", json={"action": "bad_verb"})
+        ).status_code == 400
+        assert (
+            await api.post(
+                "/v1/devices/phone_01/action",
+                json={"action": "share_file", "file_path": "/etc/forbidden"},
+            )
+        ).status_code == 403
+
+    # 6. DesktopBridgeClient rejects path-traversal device_id before touching socket
+    client = DesktopBridgeClient(tmp_path / "missing.sock")
+    rc_bad, err_bad = await client.device_action("../evil", action="ping")
+    assert rc_bad == 400
+    assert err_bad["ok"] is False
+    rc_miss, _ = await client.capture_screen()
+    assert rc_miss == 503
+
+    await gw_client.aclose()

@@ -384,12 +384,10 @@ async def test_legacy_purge_http_signal_ui_and_presence() -> None:
     assert client.post("/ui/actions", headers=ui_hdrs, json={"action": "park"}).status_code == 422
     assert client.post("/ui/actions", headers=ui_hdrs, json={"action": "unpark"}).status_code == 422
 
-    # UI assets have zero unpark-all-btn / park-all-btn (Work-Board parked shelf stays intact)
-    r_ui = client.get("/ui")
-    assert r_ui.status_code == 200
-    assert "unpark-all-btn" not in r_ui.text
-    assert "park-all-btn" not in r_ui.text
-    assert "board-parked-shelf" in r_ui.text
+    # Legacy server-rendered ui_assets are completely purged; /ui/session succeeds with UI cookie
+    r_sess = client.get("/ui/session")
+    assert r_sess.status_code == 200
+    assert r_sess.json()["csrf_token"] == csrf
 
     # Signal /park and /unpark commands are unknown
     router = InboundRouter(

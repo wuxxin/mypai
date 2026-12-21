@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import quote
 
 import httpx
 
@@ -215,4 +216,39 @@ class DesktopBridgeClient:
             "/v1/system/upgrade",
             payload,
             timeout=20.0,
+        )
+
+    async def capture_screen(self, *, timeout: float = 130.0) -> tuple[int, dict[str, Any]]:
+        """Invoke interactive GNOME portal capture via host mypai-desktop-bridge (`POST /v1/capture`)."""
+        return await self._post_with_status("/v1/capture", {}, timeout=timeout)
+
+    async def device_action(
+        self,
+        device_id: str,
+        *,
+        action: str,
+        url: str | None = None,
+        text: str | None = None,
+        file_path: str | None = None,
+        attachment_id: str | None = None,
+        timeout: float = 10.0,
+    ) -> tuple[int, dict[str, Any]]:
+        """Invoke an allowlisted GSConnect Quick Action via host mypai-desktop-bridge."""
+        clean_id = device_id.strip()
+        if not clean_id or "/" in clean_id or "\\" in clean_id or ".." in clean_id:
+            return 400, {"ok": False, "error": f"Invalid device_id: {device_id!r}"}
+        payload: dict[str, Any] = {"action": action}
+        if url is not None:
+            payload["url"] = url
+        if text is not None:
+            payload["text"] = text
+        if file_path is not None:
+            payload["file_path"] = file_path
+        if attachment_id is not None:
+            payload["attachment_id"] = attachment_id
+        encoded_id = quote(clean_id, safe="")
+        return await self._post_with_status(
+            f"/v1/devices/{encoded_id}/action",
+            payload,
+            timeout=timeout,
         )

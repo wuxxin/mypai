@@ -59,7 +59,7 @@ _BOARD_CARD_JSONB_COLS: frozenset[str] = frozenset(
 _BOARD_EVIDENCE_COLS = (
     "id, card_id, attempt_no, dagu_run_id, plan_id, build_commit_sha, "
     "goal_status, test_status, artifact_dir, summary_json, ui_surface, "
-    "validity_json, created_at"
+    "validity_json, principal_outcome, principal_decided_at, created_at"
 )
 
 
@@ -521,6 +521,83 @@ class BoardDatabaseMixin:
             """,
             card_id,
         )
+        return [dict(r) for r in rows]
+
+    async def stamp_board_evidence_pack_outcome(
+        self,
+        card_id: str,
+        *,
+        principal_outcome: str,
+        pack_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Stamp principal_outcome & principal_decided_at on the card's latest pack if NULL."""
+        if pack_id:
+            row = await self.pool.fetchrow(
+                f"""
+                UPDATE board_evidence_packs
+                SET principal_outcome = $2,
+                    principal_decided_at = now()
+                WHERE id = $1
+                  AND card_id = $3
+                  AND principal_outcome IS NULL
+                RETURNING {_BOARD_EVIDENCE_COLS}
+                """,
+                pack_id,
+                principal_outcome,
+                card_id,
+            )
+            if row is not None:
+                return dict(row)
+        row = await self.pool.fetchrow(
+            f"""
+            UPDATE board_evidence_packs
+            SET principal_outcome = $2,
+                principal_decided_at = now()
+            WHERE id = (
+                SELECT id
+                FROM board_evidence_packs
+                WHERE card_id = $1
+                ORDER BY attempt_no DESC, created_at DESC
+                LIMIT 1
+            )
+              AND principal_outcome IS NULL
+            RETURNING {_BOARD_EVIDENCE_COLS}
+            """,
+            card_id,
+            principal_outcome,
+        )
+        return dict(row) if row is not None else None
+
+    async def list_validity_evaluated_packs(
+        self,
+        *,
+        limit: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """List board_evidence_packs with non-null validity_json joined with card metadata."""
+        if limit is not None:
+            rows = await self.pool.fetch(
+                """
+                SELECT p.id, p.card_id, c.title, c.risk_level, p.validity_json,
+                       p.principal_outcome, p.principal_decided_at, p.created_at
+                FROM board_evidence_packs p
+                JOIN board_cards c ON c.id = p.card_id
+                WHERE p.validity_json IS NOT NULL
+                ORDER BY p.created_at DESC
+                LIMIT $1
+                """,
+                max(1, int(limit)),
+            )
+        else:
+            rows = await self.pool.fetch(
+                """
+                SELECT p.id, p.card_id, c.title, c.risk_level, p.validity_json,
+                       p.principal_outcome, p.principal_decided_at, p.created_at
+                FROM board_evidence_packs p
+                JOIN board_cards c ON c.id = p.card_id
+                WHERE p.validity_json IS NOT NULL
+                ORDER BY p.created_at DESC
+                """
+            )
         return [dict(r) for r in rows]
 
     async def insert_board_event(

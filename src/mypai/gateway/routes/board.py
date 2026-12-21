@@ -164,6 +164,14 @@ def build_board_routes(ctx: GatewayContext) -> list[Route]:
         summary = await ctx.board.board_summary()
         return JSONResponse(summary, headers=_NO_STORE)
 
+    async def validity_calibration(_request: Request) -> JSONResponse:
+        err = _require_board()
+        if err is not None:
+            return err
+        assert ctx.board is not None
+        calibration = await ctx.board.get_validity_calibration()
+        return JSONResponse(calibration.model_dump(mode="json"), headers=_NO_STORE)
+
     async def reorder_backlog(request: Request) -> JSONResponse:
         err = _require_board()
         if err is not None:
@@ -451,6 +459,7 @@ def build_board_routes(ctx: GatewayContext) -> list[Route]:
         Route("/v1/board/cards", list_cards, methods=["GET"]),
         Route("/v1/board/cards", create_card, methods=["POST"]),
         Route("/v1/board/summary", board_summary, methods=["GET"]),
+        Route("/v1/board/validity-calibration", validity_calibration, methods=["GET"]),
         Route("/v1/board/reorder", reorder_backlog, methods=["POST"]),
         Route("/v1/board/cards/{card_id}", get_card, methods=["GET"]),
         Route("/v1/board/cards/{card_id}", patch_card, methods=["PATCH"]),

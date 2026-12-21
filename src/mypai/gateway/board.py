@@ -19,16 +19,24 @@ from mypai.gateway.board_schemas import (
     BoardCardCreateRequest,
     BoardCardPatchRequest,
     BoardParkRequest,
+    BoardPrincipalOutcome,
     BoardPrivacyScope,
     BoardPrivacyScopeUpdateRequest,
     BoardPromoteRequest,
     BoardRequestChangesRequest,
     BoardResumeStatus,
     BoardRevisionEntry,
+    BoardRiskLevel,
     BoardStage,
     BoardStageCompleteRequest,
     BoardStageRoutes,
+    ValidityCalibrationEntry,
+    ValidityCalibrationLowRiskStats,
+    ValidityCalibrationResponse,
+    ValidityCalibrationTotals,
+    ValidityConfidence,
     ValidityGateResult,
+    ValidityVerdict,
     default_stage_routes,
     parse_revisions_json,
     parse_stage_routes,
@@ -814,6 +822,29 @@ class BoardService:
         self._wake_dispatcher()
         return serialize_board_card(updated)
 
+    async def _stamp_review_outcome(
+        self,
+        row: dict[str, Any],
+        outcome: BoardPrincipalOutcome,
+    ) -> None:
+        """Stamp principal_outcome on the card's latest evidence pack when leaving 'review'."""
+        if str(row.get("status") or "") != "review":
+            return
+        stamp_fn = getattr(self._db, "stamp_board_evidence_pack_outcome", None)
+        if not callable(stamp_fn):
+            return
+        card_id = str(row["id"])
+        pack_id = str(row.get("latest_evidence_id") or "").strip() or None
+        try:
+            await stamp_fn(card_id, principal_outcome=outcome, pack_id=pack_id)
+        except Exception:
+            log.warning(
+                "Could not stamp principal_outcome=%s for card %s",
+                outcome,
+                card_id,
+                exc_info=True,
+            )
+
     async def ship_card(
         self,
         handle_or_id: str,
@@ -839,6 +870,8 @@ class BoardService:
         )
         if updated is None:
             raise BoardNotFoundError(f"Work Board card not found: {card_id}")
+
+        await self._stamp_review_outcome(row, "shipped")
 
         await self._record_event(
             card_id,
@@ -944,6 +977,13 @@ class BoardService:
         if updated is None:
             raise BoardNotFoundError(f"Work Board card not found: {card_id}")
 
+        outcome_map: dict[str, BoardPrincipalOutcome] = {
+            "adjust": "adjusted",
+            "extend": "extended",
+            "replan": "replanned",
+        }
+        await self._stamp_review_outcome(row, outcome_map[req.kind])
+
         await self._record_event(
             card_id,
             actor=actor,
@@ -998,6 +1038,8 @@ class BoardService:
         if updated is None:
             raise BoardNotFoundError(f"Work Board card not found: {card_id}")
 
+        await self._stamp_review_outcome(row, "replanned")
+
         await self._record_event(
             card_id,
             actor=actor,
@@ -1045,6 +1087,8 @@ class BoardService:
         )
         if updated is None:
             raise BoardNotFoundError(f"Work Board card not found: {card_id}")
+
+        await self._stamp_review_outcome(row, "parked")
 
         aborted_dagu_run = False
         abort_error: str | None = None
@@ -1295,6 +1339,146 @@ class BoardService:
         row = await self._resolve_card_row(handle_or_id)
         events = await self._db.list_board_events(str(row["id"]), limit=limit)
         return [serialize_board_event(e) for e in events]
+
+    async def get_validity_calibration(self) -> ValidityCalibrationResponse:
+        """Compute Validity Gate shadow calibration matrix, low-risk precision, and recent history."""
+        verdicts: tuple[ValidityVerdict, ...] = ("approve", "needs_principal", "revise")
+        outcomes: tuple[BoardPrincipalOutcome, ...] = (
+            "shipped",
+            "adjusted",
+            "extended",
+            "replanned",
+            "parked",
+        )
+        matrix: dict[str, dict[str, int]] = {v: {o: 0 for o in outcomes} for v in verdicts}
+
+        list_fn = getattr(self._db, "list_validity_evaluated_packs", None)
+        raw_rows: list[dict[str, Any]] = []
+        if callable(list_fn):
+            raw_rows = list(await list_fn())
+        else:
+            # Fallback for minimal test doubles implementing only BoardDbProtocol
+            cards = await self._db.list_board_cards(limit=500)
+            for card in cards:
+                cid = str(card["id"])
+                packs = await self._db.list_board_evidence_packs(cid)
+                for pack in packs:
+                    if pack.get("validity_json") is not None:
+                        raw_rows.append(
+                            {
+                                "id": pack["id"],
+                                "card_id": cid,
+                                "title": card.get("title") or "",
+                                "risk_level": card.get("risk_level") or "low",
+                                "validity_json": pack.get("validity_json"),
+                                "principal_outcome": pack.get("principal_outcome"),
+                                "principal_decided_at": pack.get("principal_decided_at"),
+                                "created_at": pack.get("created_at"),
+                            }
+                        )
+            raw_rows.sort(
+                key=lambda r: str(r.get("created_at") or ""),
+                reverse=True,
+            )
+
+        evaluated = 0
+        decided = 0
+        undecided = 0
+        auto_approved = 0
+        low_shipped = 0
+        low_overridden = 0
+        recent: list[ValidityCalibrationEntry] = []
+
+        for row in raw_rows:
+            raw_validity = row.get("validity_json")
+            if isinstance(raw_validity, str) and raw_validity.strip():
+                try:
+                    raw_validity = json.loads(raw_validity)
+                except json.JSONDecodeError:
+                    continue
+            if not isinstance(raw_validity, dict):
+                continue
+
+            verdict_raw = str(raw_validity.get("verdict") or "").strip()
+            if verdict_raw not in verdicts:
+                continue
+            verdict: ValidityVerdict = verdict_raw  # type: ignore[assignment]
+
+            conf_raw = str(raw_validity.get("confidence") or "low").strip()
+            confidence: ValidityConfidence = (
+                conf_raw if conf_raw in ("high", "medium", "low") else "low"  # type: ignore[assignment]
+            )
+            shadow_mode = bool(raw_validity.get("shadow_mode", True))
+            is_auto_approved = bool(raw_validity.get("auto_approved", False))
+            risk_raw = str(row.get("risk_level") or "low").strip()
+            risk_level: BoardRiskLevel = "high" if risk_raw == "high" else "low"
+
+            raw_outcome = row.get("principal_outcome")
+            outcome: BoardPrincipalOutcome | None = (
+                raw_outcome if isinstance(raw_outcome, str) and raw_outcome in outcomes else None  # type: ignore[assignment]
+            )
+
+            evaluated += 1
+            if is_auto_approved:
+                auto_approved += 1
+            if outcome is not None:
+                decided += 1
+                matrix[verdict][outcome] += 1
+                if risk_level == "low" and verdict == "approve":
+                    if outcome == "shipped":
+                        low_shipped += 1
+                    else:
+                        low_overridden += 1
+            else:
+                undecided += 1
+
+            if len(recent) < 25:
+                pack_id = str(row["id"])
+                card_id = str(row["card_id"])
+                created_val = row.get("created_at")
+                decided_val = row.get("principal_decided_at")
+                recent.append(
+                    ValidityCalibrationEntry(
+                        pack_id=pack_id,
+                        pack_short_id=short_handle(pack_id),
+                        card_id=card_id,
+                        card_short_id=short_handle(card_id),
+                        title=str(row.get("title") or ""),
+                        risk_level=risk_level,
+                        verdict=verdict,
+                        confidence=confidence,
+                        shadow_mode=shadow_mode,
+                        auto_approved=is_auto_approved,
+                        principal_outcome=outcome,
+                        created_at=created_val.isoformat()
+                        if isinstance(created_val, datetime)
+                        else (str(created_val) if created_val is not None else None),
+                        decided_at=decided_val.isoformat()
+                        if isinstance(decided_val, datetime)
+                        else (str(decided_val) if decided_val is not None else None),
+                    )
+                )
+
+        low_total = low_shipped + low_overridden
+        precision = round(low_shipped / low_total, 4) if low_total > 0 else None
+
+        return ValidityCalibrationResponse(
+            auto_approve_low_risk=bool(self._cfg.board.validity_gate.auto_approve_low_risk),
+            totals=ValidityCalibrationTotals(
+                evaluated=evaluated,
+                decided=decided,
+                undecided=undecided,
+                auto_approved=auto_approved,
+            ),
+            matrix=matrix,
+            low_risk_approve=ValidityCalibrationLowRiskStats(
+                total=low_total,
+                shipped=low_shipped,
+                overridden=low_overridden,
+                precision=precision,
+            ),
+            recent=recent,
+        )
 
     async def board_summary(self) -> dict[str, Any]:
         cards = await self.list_cards(limit=500)

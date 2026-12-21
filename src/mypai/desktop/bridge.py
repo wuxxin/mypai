@@ -43,9 +43,12 @@ from mypai.defaults import (
 )
 from mypai.desktop.dbus_backend import DesktopDbusBackend, DesktopPresenceSnapshot
 from mypai.desktop.gsconnect import (
+    GSConnectActionError,
     GSConnectMonitor,
     MobilePresenceSnapshot,
+    activate_gsconnect_action,
     collect_gsconnect_devices,
+    default_allowed_share_roots,
 )
 from mypai.desktop.inspector import (
     collect_inference_host,
@@ -162,6 +165,8 @@ class DesktopBridgeService:
         gsconnect_monitor: GSConnectMonitor | None = None,
         dialog_launcher: Callable[[dict[str, Any]], Awaitable[dict[str, Any] | None]] | None = None,
         attention_launcher: Callable[[], Any] | None = None,
+        capture_runner: Callable[[], Awaitable[tuple[int, dict[str, Any]]]] | None = None,
+        device_action_runner: Callable[..., Awaitable[dict[str, Any]]] | None = None,
         http_client: httpx.AsyncClient | None = None,
         system_ops: SystemOpsManager | None = None,
         attachments_dir: Path | None = None,
@@ -191,6 +196,8 @@ class DesktopBridgeService:
         self._gsconnect.set_callback(self._on_mobile_presence_changed)
         self._dialog_launcher = dialog_launcher
         self._attention_launcher = attention_launcher
+        self._capture_runner = capture_runner
+        self._device_action_runner = device_action_runner
         self._url_opener: Callable[[str], Any] | None = None
         self._file_opener: Callable[[Path], Any] | None = None
         self._http_client = http_client
@@ -932,6 +939,151 @@ class DesktopBridgeService:
             return {"ok": False, "error": f"xdg-open failed: {exc}", "url": url}
         return {"ok": True, "url": url, "expires_in": res.get("expires_in")}
 
+    async def capture_screen(self, *, timeout: float = 120.0) -> tuple[int, dict[str, Any]]:
+        """Invoke host ``mypai-capture --upload`` (unconditionally interactive GNOME portal)."""
+        if self._capture_runner is not None:
+            return await self._capture_runner()
+
+        env = dict(os.environ)
+        env["PRINCIPAL_GATEWAY_URL"] = self._gateway_url
+        if self._callback_token_path is not None:
+            env["MYPAI_BRIDGE_CALLBACK_TOKEN_PATH"] = str(self._callback_token_path)
+        src_dir = str(Path(__file__).resolve().parent.parent.parent)
+        existing_py = env.get("PYTHONPATH", "")
+        if src_dir not in existing_py.split(":"):
+            env["PYTHONPATH"] = f"{src_dir}:{existing_py}" if existing_py else src_dir
+
+        bin_path = shutil.which("mypai-capture")
+        eff_timeout = max(5.0, float(timeout))
+        if bin_path:
+            cmd = [
+                bin_path,
+                "--upload",
+                "--gateway-url",
+                self._gateway_url,
+                "--timeout",
+                str(eff_timeout),
+            ]
+        else:
+            cmd = [
+                sys.executable,
+                "-m",
+                "mypai.desktop.capture",
+                "--upload",
+                "--gateway-url",
+                self._gateway_url,
+                "--timeout",
+                str(eff_timeout),
+            ]
+
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=env,
+            )
+            stdout_b, stderr_b = await asyncio.wait_for(
+                proc.communicate(),
+                timeout=eff_timeout + 10.0,
+            )
+        except TimeoutError:
+            return 504, {"ok": False, "error": "Interactive screen capture timed out"}
+        except Exception as exc:
+            log.warning("Failed to invoke mypai-capture: %s", exc)
+            return 502, {"ok": False, "error": f"Failed to invoke mypai-capture: {exc}"}
+
+        rc = proc.returncode if proc.returncode is not None else 1
+        stderr_text = stderr_b.decode("utf-8", errors="replace").strip()
+        stdout_text = stdout_b.decode("utf-8", errors="replace").strip()
+        if rc == 2:
+            return 409, {
+                "ok": False,
+                "cancelled": True,
+                "error": stderr_text or "Screenshot cancelled by Principal",
+            }
+        if rc == 3:
+            return 403, {
+                "ok": False,
+                "error": stderr_text or "mypai-capture cannot run inside a sandbox",
+            }
+        if rc != 0:
+            return 502, {
+                "ok": False,
+                "error": stderr_text or f"mypai-capture exited with status {rc}",
+            }
+
+        try:
+            parsed = json.loads(stdout_text)
+        except ValueError:
+            return 502, {"ok": False, "error": "mypai-capture returned invalid JSON"}
+        if not isinstance(parsed, dict) or not parsed.get("attachment_id"):
+            return 502, {"ok": False, "error": "mypai-capture response missing attachment_id"}
+
+        att_obj = parsed.get("attachment") if isinstance(parsed.get("attachment"), dict) else {}
+        return 200, {
+            "ok": True,
+            "attachment_id": str(parsed["attachment_id"]),
+            "filename": att_obj.get("filename")
+            or Path(str(parsed.get("path") or "capture.png")).name,
+            "mime_type": str(att_obj.get("mime_type") or "image/png"),
+            "size_bytes": att_obj.get("size_bytes"),
+        }
+
+    async def execute_device_action(
+        self,
+        device_id: str,
+        *,
+        action: str,
+        url: str | None = None,
+        text: str | None = None,
+        file_path: str | None = None,
+        attachment_id: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        """Execute a strictly allowlisted GSConnect Quick Action on the host session D-Bus."""
+        eff_file_path = file_path
+        extra_roots: list[Path] = []
+        if action == "share_file" and not (eff_file_path or "").strip() and attachment_id:
+            downloaded = await self._download_attachment(attachment_id)
+            if downloaded is None:
+                return 404, {
+                    "ok": False,
+                    "error": f"Attachment {attachment_id} could not be fetched for share_file",
+                }
+            eff_file_path = str(downloaded)
+            extra_roots.append(self._attachments_dir)
+
+        allowed_roots = default_allowed_share_roots(extra_roots=extra_roots)
+        runner = self._device_action_runner
+        try:
+            if runner is not None:
+                res = await runner(
+                    device_id,
+                    action=action,
+                    url=url,
+                    text=text,
+                    file_path=eff_file_path,
+                    allowed_share_roots=allowed_roots,
+                )
+            else:
+                dbus_bus = getattr(self._dbus, "bus", None)
+                res = await activate_gsconnect_action(
+                    device_id,
+                    action=action,
+                    url=url,
+                    text=text,
+                    file_path=eff_file_path,
+                    allowed_share_roots=allowed_roots,
+                    bus=dbus_bus,
+                )
+            return 200, res
+        except GSConnectActionError as exc:
+            return exc.status_code, {"ok": False, "error": str(exc)}
+        except Exception as exc:
+            log.warning("GSConnect device action failed: %s", exc, exc_info=True)
+            return 503, {"ok": False, "error": str(exc)}
+
     async def handle_notification_closed(self, notification_id: int, reason: int) -> None:
         tracked = self._notifications.pop(notification_id, None)
         if tracked is None:
@@ -1306,6 +1458,34 @@ def create_bridge_app(service: DesktopBridgeService) -> Starlette:
         status = 200 if res.get("ok") else 502
         return JSONResponse(res, status_code=status)
 
+    async def post_capture(_request: Request) -> JSONResponse:
+        rc, res = await service.capture_screen()
+        return JSONResponse(res, status_code=rc)
+
+    async def post_device_action(request: Request) -> JSONResponse:
+        body, err_resp = await _json_object(request)
+        if err_resp is not None or body is None:
+            return err_resp or JSONResponse(
+                {"ok": False, "error": "Invalid JSON body"}, status_code=400
+            )
+        device_id = str(request.path_params["device_id"])
+        action = str(body.get("action") or "").strip().lower()
+        url = str(body["url"]) if body.get("url") is not None else None
+        text = str(body["text"]) if body.get("text") is not None else None
+        file_path = str(body["file_path"]) if body.get("file_path") is not None else None
+        attachment_id = (
+            str(body["attachment_id"]) if body.get("attachment_id") is not None else None
+        )
+        rc, res = await service.execute_device_action(
+            device_id,
+            action=action,
+            url=url,
+            text=text,
+            file_path=file_path,
+            attachment_id=attachment_id,
+        )
+        return JSONResponse(res, status_code=rc)
+
     routes = [
         Route("/health", health, methods=["GET"]),
         Route("/v1/presence", get_presence, methods=["GET"]),
@@ -1314,6 +1494,8 @@ def create_bridge_app(service: DesktopBridgeService) -> Starlette:
         Route("/v1/proc", get_proc, methods=["GET"]),
         Route("/v1/inference-host", get_inference_host, methods=["GET"]),
         Route("/v1/devices", get_devices, methods=["GET"]),
+        Route("/v1/devices/{device_id}/action", post_device_action, methods=["POST"]),
+        Route("/v1/capture", post_capture, methods=["POST"]),
         Route("/v1/notifications", post_notify, methods=["POST"]),
         Route("/v1/notifications/{nid:int}/close", post_close_notification, methods=["POST"]),
         Route("/v1/requests/{request_id}/close", post_close_request, methods=["POST"]),

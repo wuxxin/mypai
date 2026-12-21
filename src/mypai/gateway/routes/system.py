@@ -12,6 +12,8 @@ from starlette.routing import Route
 from mypai.gateway.context import GatewayContext
 from mypai.gateway.schemas import (
     CallerType,
+    DeviceActionRequest,
+    DeviceActionResponse,
     LlmOrigin,
     SystemRestartRequest,
     SystemUpgradeRequest,
@@ -108,6 +110,59 @@ def build_system_routes(ctx: GatewayContext) -> list[Route]:
             )
         return JSONResponse(data)
 
+    async def api_device_action(request: Request) -> JSONResponse:
+        eff_role = (request.headers.get("x-mypai-peers-role") or "").strip().lower()
+        if eff_role not in ("admin", "coordinator"):
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "error": (
+                        "GSConnect device actions require X-MyPAI-Peers-Role: admin or coordinator"
+                    ),
+                },
+                status_code=403,
+            )
+        if ctx.routing is None:
+            return JSONResponse(
+                {"ok": False, "error": "Routing engine not configured"}, status_code=503
+            )
+        try:
+            body = DeviceActionRequest.model_validate(await request.json())
+        except (ValidationError, ValueError) as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=422)
+        device_id = str(request.path_params["device_id"])
+        bridge = ctx.routing.desktop_bridge
+        if not hasattr(bridge, "device_action"):
+            return JSONResponse(
+                {"ok": False, "error": "Desktop bridge device_action RPC not available"},
+                status_code=503,
+            )
+        rc, data = await bridge.device_action(
+            device_id,
+            action=body.action,
+            url=body.url,
+            text=body.text,
+            file_path=body.file_path,
+            attachment_id=body.attachment_id,
+        )
+        if rc == 200 and isinstance(data, dict) and data.get("ok"):
+            resp = DeviceActionResponse(
+                ok=True,
+                device_id=str(data.get("device_id") or device_id),
+                action=body.action,
+                detail=str(data.get("detail") or ""),
+            )
+            return JSONResponse(
+                resp.model_dump(mode="json"),
+                headers={"Cache-Control": "no-store"},
+            )
+        status_code = rc if 400 <= rc < 600 else 502
+        return JSONResponse(
+            data if isinstance(data, dict) else {"ok": False, "error": "Device action failed"},
+            status_code=status_code,
+            headers={"Cache-Control": "no-store"},
+        )
+
     async def _handle_agent_system_op(
         request: Request,
         *,
@@ -202,6 +257,7 @@ def build_system_routes(ctx: GatewayContext) -> list[Route]:
         Route("/v1/proc", api_mypai_procs, methods=["GET"]),
         Route("/v1/inference-host", api_inference_host, methods=["GET"]),
         Route("/v1/devices", api_devices, methods=["GET"]),
+        Route("/v1/devices/{device_id}/action", api_device_action, methods=["POST"]),
         Route("/v1/system/restart", request_system_restart, methods=["POST"]),
         Route("/v1/system/upgrade", request_system_upgrade, methods=["POST"]),
     ]

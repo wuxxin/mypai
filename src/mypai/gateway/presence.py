@@ -48,6 +48,7 @@ ROUTING_SIGNATURE_KEYS: tuple[str, ...] = (
     "battery_charging",
     "phone_call_active",
     "call_state",
+    "in_meeting",
     "device_name",
     "inform_target",
     "interactive_target",
@@ -79,11 +80,13 @@ class PrincipalPresenceState:
         db: Any = None,
         attention: AttentionPolicyConfig | None = None,
         call_hold_writer: CallHoldWriter | None = None,
+        in_meeting_quiet_presence: bool = True,
     ) -> None:
         self._cfg = config
         self._db = db
         self._attention = attention or AttentionPolicyConfig()
         self._call_hold_writer: CallHoldWriter | None = call_hold_writer
+        self._in_meeting_quiet_presence: bool = bool(in_meeting_quiet_presence)
 
         self.last_messenger_input_at: datetime | None = None
         self.last_desktop_active_at: datetime | None = None
@@ -113,6 +116,9 @@ class PrincipalPresenceState:
         self.call_id: str | None = None
         self.mobile_updated_at: datetime | None = None
 
+        # PIM calendar meeting state (soft quiet presence only; never triggers Pulse call-hold)
+        self.in_meeting: bool = False
+
         self._desktop_was_available: bool = False
         self._was_in_silent_hours: bool = self.is_in_silent_hours()
         self._bg_tasks: set[asyncio.Task[Any]] = set()
@@ -125,6 +131,26 @@ class PrincipalPresenceState:
 
     def set_call_hold_writer(self, writer: CallHoldWriter | None) -> None:
         self._call_hold_writer = writer
+
+    def set_in_meeting_quiet_presence(self, enabled: bool) -> None:
+        self._in_meeting_quiet_presence = bool(enabled)
+
+    def update_meeting_state(
+        self,
+        in_meeting: bool,
+        *,
+        quiet_presence: bool | None = None,
+    ) -> bool:
+        """Update PIM calendar meeting state (soft quiet mode; NEVER writes Pulse call-hold).
+
+        Returns True when ``in_meeting`` changed state.
+        """
+        if quiet_presence is not None:
+            self._in_meeting_quiet_presence = bool(quiet_presence)
+        next_val = bool(in_meeting)
+        changed = next_val != self.in_meeting
+        self.in_meeting = next_val
+        return changed
 
     def _spawn_bg(self, coro: Awaitable[Any], *, name: str) -> None:
         try:
@@ -476,10 +502,16 @@ class PrincipalPresenceState:
         call_suppresses_normal = (
             self.phone_call_active and self._cfg.call_hold_suppress_desktop_normal
         )
+        meeting_suppresses_normal = self.in_meeting and self._in_meeting_quiet_presence
         messenger_silent = self.is_messenger_silent(cur)
         bypass_silent = rule.bypass_dnd_and_silent and self._cfg.high_risk_bypass_silent_hours
 
-        desktop_normal_ok = rule.interrupt_desktop and desktop_raw_ok and not call_suppresses_normal
+        desktop_normal_ok = (
+            rule.interrupt_desktop
+            and desktop_raw_ok
+            and not call_suppresses_normal
+            and not meeting_suppresses_normal
+        )
         desktop_urgent_ok = rule.interrupt_desktop and (
             desktop_raw_ok or (rule.bypass_dnd_and_silent and desktop_unlocked)
         )
@@ -499,6 +531,8 @@ class PrincipalPresenceState:
                 return "desktop", "channel_requested"
             if desktop_raw_ok and call_suppresses_normal:
                 return "attention_queue", "call_hold_deferred"
+            if desktop_raw_ok and meeting_suppresses_normal:
+                return "attention_queue", "in_meeting_deferred"
             return "attention_queue", "dnd_deferred"
 
         if target_channel == "messenger":
@@ -538,6 +572,8 @@ class PrincipalPresenceState:
             return "messenger", "sticky_messenger"
         if desktop_raw_ok and call_suppresses_normal:
             return "attention_queue", "call_hold_deferred"
+        if desktop_raw_ok and meeting_suppresses_normal:
+            return "attention_queue", "in_meeting_deferred"
         return "attention_queue", self._defer_reason(cur)
 
     def resolve_inform_target(
@@ -646,6 +682,8 @@ class PrincipalPresenceState:
             "high_risk_bypass_silent_hours": self._cfg.high_risk_bypass_silent_hours,
             "status_pad_enabled": self._cfg.status_pad_enabled,
             "call_hold_suppress_desktop_normal": self._cfg.call_hold_suppress_desktop_normal,
+            "in_meeting": self.in_meeting,
+            "in_meeting_quiet_presence": self._in_meeting_quiet_presence,
             "mobile_available": self.mobile_available,
             "mobile_connected_count": self.mobile_connected_count,
             "lan_reachable": self.lan_reachable,

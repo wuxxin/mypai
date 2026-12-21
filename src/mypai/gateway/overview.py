@@ -1,4 +1,4 @@
-"""Interactive control-plane overview collector and HTML dashboard re-exports (:22085/ui)."""
+"""Interactive control-plane overview collector (:22085/v1/overview and /ui/overview)."""
 
 from __future__ import annotations
 
@@ -21,13 +21,8 @@ from mypai.gateway.db import GatewayDatabase
 from mypai.gateway.informs import InformService
 from mypai.gateway.presence import PrincipalPresenceState
 from mypai.gateway.routing import PrincipalRoutingEngine
+from mypai.gateway.schemas import PimReader, PimSummaryResponse
 from mypai.gateway.telemetry import TurnTelemetryService
-from mypai.gateway.ui_assets import (
-    render_control_plane_html as render_control_plane_html,
-)
-from mypai.gateway.ui_assets import (
-    render_login_html as render_login_html,
-)
 from mypai.omp_mesh import probe_mesh_peers
 from mypai.rpc.process import (
     extract_session_id_from_file,
@@ -419,6 +414,7 @@ async def build_overview(
     presence: PrincipalPresenceState | None = None,
     routing: PrincipalRoutingEngine | None = None,
     workflows: WorkflowTrigger | None = None,
+    pim: PimReader | None = None,
     started_at: datetime,
     probe_external: bool = True,
     include_host: bool = True,
@@ -965,6 +961,20 @@ async def build_overview(
             raw_board_cards = []
     board_summary = compute_board_summary(raw_board_cards, config.board)
 
+    # Strictly non-PII PIM counts/status only (validated via PimSummaryResponse)
+    if pim is not None and hasattr(pim, "summary"):
+        try:
+            raw_pim = pim.summary()
+            pim_summary = (
+                raw_pim.model_dump(mode="json")
+                if isinstance(raw_pim, PimSummaryResponse)
+                else PimSummaryResponse.model_validate(raw_pim).model_dump(mode="json")
+            )
+        except Exception:
+            pim_summary = PimSummaryResponse().model_dump(mode="json")
+    else:
+        pim_summary = PimSummaryResponse().model_dump(mode="json")
+
     counts = {
         **status_summary,
         "unread_informs": len(unread_informs),
@@ -1000,6 +1010,7 @@ async def build_overview(
         "daemons": daemons,
         "inference": inference,
         "host": host_payload,
+        "pim": pim_summary,
         "presence": presence_snap,
         "mobile_presence": mobile_presence,
         "last_interaction_channel": presence.last_interaction_channel

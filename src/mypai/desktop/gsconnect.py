@@ -18,10 +18,14 @@ import contextlib
 import json
 import logging
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlparse
+
+from mypai.defaults import default_attachments_dir, default_syncthing_inbox_dir
 
 log = logging.getLogger("mypai.desktop.gsconnect")
 
@@ -36,8 +40,17 @@ DBUS_BUS_NAME = "org.freedesktop.DBus"
 DBUS_OBJECT_PATH = "/org/freedesktop/DBus"
 DBUS_INTERFACE = "org.freedesktop.DBus"
 GSCONNECT_EXTENSION_UUID = "gsconnect@andyholmes.github.io"
+MPRIS_GSCONNECT_PREFIX = "org.mpris.MediaPlayer2.GSConnect."
+MPRIS_OBJECT_PATH = "/org/mpris/MediaPlayer2"
+MPRIS_PLAYER_INTERFACE = "org.mpris.MediaPlayer2.Player"
 DEFAULT_GSCONNECT_TIMEOUT_SECONDS = 2.0
 DEFAULT_GSCONNECT_FALLBACK_POLL_SECONDS = 30.0
+MAX_SHARE_TEXT_CHARS = 4096
+
+ALLOWED_GSCONNECT_ACTIONS: frozenset[str] = frozenset(
+    {"ping", "ring", "share_url", "share_text", "share_file", "media_pause"}
+)
+_SAFE_DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 
 CallState = Literal["idle", "ringing", "talking"]
 
@@ -63,6 +76,7 @@ _TALKING_STATES: frozenset[str] = frozenset(
 )
 
 __all__ = [
+    "ALLOWED_GSCONNECT_ACTIONS",
     "CallState",
     "DEFAULT_GSCONNECT_FALLBACK_POLL_SECONDS",
     "DEFAULT_GSCONNECT_TIMEOUT_SECONDS",
@@ -72,21 +86,356 @@ __all__ = [
     "GSCONNECT_MATCH_RULES",
     "GSCONNECT_OBJECT_PATH",
     "GSCONNECT_TELEPHONY_INTERFACE",
+    "GSConnectActionError",
     "GSConnectMonitor",
     "GTK_ACTIONS_INTERFACE",
+    "MAX_SHARE_TEXT_CHARS",
+    "MPRIS_GSCONNECT_PREFIX",
+    "MPRIS_OBJECT_PATH",
+    "MPRIS_PLAYER_INTERFACE",
     "MobileDeviceInfo",
     "MobilePresenceSnapshot",
     "OBJECT_MANAGER_INTERFACE",
     "PROPERTIES_INTERFACE",
+    "activate_gsconnect_action",
     "check_gsconnect_setup",
     "collect_gsconnect_devices",
+    "default_allowed_share_roots",
     "main",
     "parse_battery_action_state",
     "parse_managed_device",
     "parse_telephony_from_interfaces",
     "parse_telephony_state",
+    "resolve_allowed_share_file",
     "summarize_mobile_presence",
 ]
+
+
+class GSConnectActionError(RuntimeError):
+    """Structured error raised when a GSConnect Quick Action fails validation or execution."""
+
+    def __init__(self, message: str, *, status_code: int = 400) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def default_allowed_share_roots(extra_roots: Sequence[Path] | None = None) -> tuple[Path, ...]:
+    """Return canonical allowed root directories for GSConnect ``share_file`` actions."""
+    roots: list[Path] = [
+        (Path.home() / "agent-shared").expanduser().resolve(),
+        default_attachments_dir().expanduser().resolve(),
+        default_syncthing_inbox_dir().expanduser().resolve(),
+        (Path.home() / "device" / "inbox").expanduser().resolve(),
+    ]
+    if extra_roots:
+        for root in extra_roots:
+            roots.append(Path(root).expanduser().resolve())
+    deduped: list[Path] = []
+    for r in roots:
+        if r not in deduped:
+            deduped.append(r)
+    return tuple(deduped)
+
+
+def resolve_allowed_share_file(
+    raw_path: str,
+    *,
+    allowed_roots: Sequence[Path] | None = None,
+) -> Path:
+    """Resolve a ``share_file`` path strictly inside allowed roots (rejects traversal/symlinks)."""
+    cleaned = (raw_path or "").strip()
+    if not cleaned or "\x00" in cleaned:
+        raise GSConnectActionError("share_file requires a valid file_path", status_code=400)
+    roots = tuple(
+        Path(r).expanduser().resolve()
+        for r in (allowed_roots if allowed_roots is not None else default_allowed_share_roots())
+    )
+    try:
+        candidate = Path(cleaned).expanduser().resolve(strict=True)
+    except OSError as exc:
+        raise GSConnectActionError(
+            f"share_file path not found: {cleaned}", status_code=404
+        ) from exc
+    if not candidate.is_file():
+        raise GSConnectActionError(
+            f"share_file target is not a regular file: {cleaned}", status_code=400
+        )
+    if not any(candidate.is_relative_to(root) for root in roots):
+        raise GSConnectActionError(
+            "share_file path is outside allowed share roots",
+            status_code=403,
+        )
+    return candidate
+
+
+def _validate_share_url(raw_url: str | None) -> str:
+    cleaned = (raw_url or "").strip()
+    parsed = urlparse(cleaned)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise GSConnectActionError(
+            "share_url requires a valid http:// or https:// URL",
+            status_code=400,
+        )
+    return cleaned
+
+
+def _validate_share_text(raw_text: str | None) -> str:
+    cleaned = (raw_text or "").strip()
+    if not cleaned:
+        raise GSConnectActionError("share_text requires non-empty text", status_code=400)
+    if len(cleaned) > MAX_SHARE_TEXT_CHARS:
+        raise GSConnectActionError(
+            f"share_text exceeds maximum length of {MAX_SHARE_TEXT_CHARS} characters",
+            status_code=400,
+        )
+    return cleaned
+
+
+async def _activate_media_pause(
+    bus: Any,
+    *,
+    device_name: str | None,
+    timeout: float,
+) -> dict[str, Any]:
+    """Pause active GSConnect MPRIS phone media players over host session D-Bus."""
+    from dbus_fast import Message, MessageFlag, MessageType
+
+    list_msg = Message(
+        destination=DBUS_BUS_NAME,
+        path=DBUS_OBJECT_PATH,
+        interface=DBUS_INTERFACE,
+        member="ListNames",
+        flags=MessageFlag.NO_AUTOSTART,
+    )
+    reply = await asyncio.wait_for(bus.call(list_msg), timeout=timeout)
+    if getattr(reply, "message_type", None) != MessageType.METHOD_RETURN:
+        err_name, detail = _reply_error_detail(reply)
+        raise GSConnectActionError(
+            f"D-Bus ListNames failed ({err_name or detail})",
+            status_code=503,
+        )
+
+    body = getattr(reply, "body", None) or []
+    raw_names = body[0] if body and isinstance(body[0], (list, tuple)) else []
+    gs_players = [
+        str(name)
+        for name in raw_names
+        if isinstance(name, str) and name.startswith(MPRIS_GSCONNECT_PREFIX)
+    ]
+
+    if device_name:
+        norm_prefix = re.sub(r"\W+", "", device_name).lower()
+        if norm_prefix:
+            filtered = [
+                n
+                for n in gs_players
+                if n[len(MPRIS_GSCONNECT_PREFIX) :].lower().startswith(norm_prefix)
+            ]
+            if filtered:
+                gs_players = filtered
+
+    paused: list[str] = []
+    for player_bus in gs_players:
+        pause_msg = Message(
+            destination=player_bus,
+            path=MPRIS_OBJECT_PATH,
+            interface=MPRIS_PLAYER_INTERFACE,
+            member="Pause",
+            flags=MessageFlag.NO_AUTOSTART,
+        )
+        p_reply = await asyncio.wait_for(bus.call(pause_msg), timeout=timeout)
+        if getattr(p_reply, "message_type", None) == MessageType.METHOD_RETURN:
+            paused.append(player_bus)
+
+    if not gs_players:
+        return {"ok": True, "paused_count": 0, "detail": "No active GSConnect media players"}
+    return {
+        "ok": True,
+        "paused_count": len(paused),
+        "detail": f"Paused {len(paused)}/{len(gs_players)} GSConnect media player(s)",
+    }
+
+
+async def activate_gsconnect_action(
+    device_id: str,
+    *,
+    action: str,
+    url: str | None = None,
+    text: str | None = None,
+    file_path: str | None = None,
+    allowed_share_roots: Sequence[Path] | None = None,
+    bus: Any | None = None,
+    bus_factory: Callable[[], Awaitable[Any]] | None = None,
+    timeout: float = DEFAULT_GSCONNECT_TIMEOUT_SECONDS,
+) -> dict[str, Any]:
+    """Execute a strictly allowlisted GSConnect Quick Action via ``org.gtk.Actions.Activate``.
+
+    Allowlist: ``ping``, ``ring``, ``share_url``, ``share_text``, ``share_file``, ``media_pause``.
+    Rejects arbitrary D-Bus action names, non-HTTP(S) URLs, oversized text, path traversal,
+    and files outside allowed share roots.
+    """
+    clean_action = (action or "").strip().lower()
+    if clean_action not in ALLOWED_GSCONNECT_ACTIONS:
+        raise GSConnectActionError(
+            f"Action {action!r} is not in the GSConnect allowlist",
+            status_code=400,
+        )
+
+    clean_dev_id = (device_id or "").strip()
+    is_broadcast_pause = clean_action == "media_pause" and clean_dev_id in ("all", "*")
+    if not is_broadcast_pause and not _SAFE_DEVICE_ID_RE.fullmatch(clean_dev_id):
+        raise GSConnectActionError(f"Invalid device_id: {device_id!r}", status_code=400)
+
+    # Validate payload strictly BEFORE touching D-Bus
+    validated_url: str | None = None
+    validated_text: str | None = None
+    validated_file: Path | None = None
+    if clean_action == "share_url":
+        validated_url = _validate_share_url(url)
+    elif clean_action == "share_text":
+        validated_text = _validate_share_text(text)
+    elif clean_action == "share_file":
+        validated_file = resolve_allowed_share_file(
+            file_path or "",
+            allowed_roots=allowed_share_roots,
+        )
+
+    try:
+        from dbus_fast import Message, MessageFlag, MessageType, Variant
+    except Exception as exc:
+        raise GSConnectActionError(f"dbus_fast unavailable: {exc}", status_code=503) from exc
+
+    eff_timeout = max(0.2, float(timeout))
+    active_bus = bus
+    owns_bus = False
+    try:
+        if active_bus is None:
+            factory = bus_factory or _connect_session_bus
+            active_bus = await asyncio.wait_for(factory(), timeout=eff_timeout)
+            owns_bus = True
+
+        if is_broadcast_pause:
+            pause_res = await _activate_media_pause(
+                active_bus, device_name=None, timeout=eff_timeout
+            )
+            return {
+                "ok": True,
+                "device_id": clean_dev_id,
+                "action": clean_action,
+                "detail": pause_res["detail"],
+            }
+
+        # Verify target device exists in GSConnect ManagedObjects (and obtain exact object path)
+        devices_res = await collect_gsconnect_devices(
+            bus=active_bus,
+            timeout=eff_timeout,
+            include_telephony=True,
+        )
+        if not devices_res.get("available"):
+            raise GSConnectActionError(
+                str(devices_res.get("error") or "GSConnect service unavailable"),
+                status_code=503,
+            )
+
+        matched: dict[str, Any] | None = None
+        for dev in devices_res.get("devices") or []:
+            if isinstance(dev, dict) and str(dev.get("id") or "") == clean_dev_id:
+                matched = dev
+                break
+        if matched is None:
+            raise GSConnectActionError(
+                f"GSConnect device not found: {clean_dev_id}",
+                status_code=404,
+            )
+
+        if clean_action == "media_pause":
+            pause_res = await _activate_media_pause(
+                active_bus,
+                device_name=str(matched.get("name") or "") or None,
+                timeout=eff_timeout,
+            )
+            return {
+                "ok": True,
+                "device_id": clean_dev_id,
+                "action": clean_action,
+                "detail": pause_res["detail"],
+            }
+
+        if not bool(matched.get("connected")):
+            raise GSConnectActionError(
+                f"GSConnect device {clean_dev_id} is not connected",
+                status_code=409,
+            )
+
+        obj_path = str(
+            matched.get("object_path") or f"{GSCONNECT_OBJECT_PATH}/Device/{clean_dev_id}"
+        )
+        if not obj_path.startswith(f"{GSCONNECT_OBJECT_PATH}/Device/"):
+            raise GSConnectActionError("Invalid GSConnect device object path", status_code=400)
+
+        # Map allowlisted verb strictly to GSConnect org.gtk.Actions name + GLib Variant parameter
+        gtk_action: str
+        params: list[Any]
+        if clean_action == "ping":
+            gtk_action = "ping"
+            params = [Variant("s", "")]
+        elif clean_action == "ring":
+            gtk_action = "ring"
+            params = []
+        elif clean_action == "share_url":
+            assert validated_url is not None
+            gtk_action = "shareUri"
+            params = [Variant("s", validated_url)]
+        elif clean_action == "share_text":
+            assert validated_text is not None
+            gtk_action = "shareText"
+            params = [Variant("s", validated_text)]
+        else:
+            # clean_action == "share_file"
+            assert validated_file is not None
+            gtk_action = "shareFile"
+            params = [Variant("(sb)", [validated_file.as_uri(), False])]
+
+        activate_msg = Message(
+            destination=GSCONNECT_BUS_NAME,
+            path=obj_path,
+            interface=GTK_ACTIONS_INTERFACE,
+            member="Activate",
+            signature="sava{sv}",
+            body=[gtk_action, params, {}],
+            flags=MessageFlag.NO_AUTOSTART,
+        )
+        reply = await asyncio.wait_for(active_bus.call(activate_msg), timeout=eff_timeout)
+        if getattr(reply, "message_type", None) != MessageType.METHOD_RETURN:
+            err_name, detail = _reply_error_detail(reply)
+            status = 503 if err_name in _SERVICE_ABSENT_ERRORS else 502
+            raise GSConnectActionError(
+                f"GSConnect action '{clean_action}' failed ({err_name or detail})",
+                status_code=status,
+            )
+
+        return {
+            "ok": True,
+            "device_id": clean_dev_id,
+            "action": clean_action,
+            "detail": f"Dispatched {clean_action} to {matched.get('name') or clean_dev_id}",
+        }
+    except GSConnectActionError:
+        raise
+    except TimeoutError as exc:
+        raise GSConnectActionError(
+            f"GSConnect action '{clean_action}' timed out after {eff_timeout:.1f}s",
+            status_code=504,
+        ) from exc
+    except Exception as exc:
+        raise GSConnectActionError(
+            f"GSConnect action '{clean_action}' failed: {exc}",
+            status_code=503,
+        ) from exc
+    finally:
+        if owns_bus and active_bus is not None:
+            with contextlib.suppress(Exception):
+                active_bus.disconnect()
 
 
 def _iso_now() -> str:

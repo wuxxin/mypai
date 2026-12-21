@@ -1,4 +1,4 @@
-"""Authentication routes for :22085/ui (/ui/login, /ui/auth, /ui/logout, /v1/ui/tickets)."""
+"""Authentication routes for :22085/ui (/ui/login, /ui/auth, /ui/session, /ui/logout, /v1/ui/tickets)."""
 
 from __future__ import annotations
 
@@ -9,13 +9,17 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
 
-from mypai.gateway.context import GatewayContext
-from mypai.gateway.overview import render_login_html
+from mypai.gateway.context import UI_LOGIN_CSP, GatewayContext
+from mypai.gateway.schemas import UiSessionResponse
 from mypai.gateway.ui_auth import sanitize_next_path
+from mypai.gateway.ui_login import render_login_page
+from mypai.rpc.process import iso_utc
 
 
 def build_auth_routes(ctx: GatewayContext) -> list[Route]:
     """Build UI login, logout, ticket exchange, and bridge ticket-mint routes."""
+
+    login_headers = {**ctx.ui_sec_headers, "Content-Security-Policy": UI_LOGIN_CSP}
 
     async def ui_login_get(request: Request) -> Response:
         if not ctx.config.ui.enabled:
@@ -33,12 +37,12 @@ def build_auth_routes(ctx: GatewayContext) -> list[Route]:
             else None
         )
         return HTMLResponse(
-            render_login_html(
+            render_login_page(
                 error=err_msg,
                 next_path=next_path,
                 default_username=ctx.ui_auth.username,
             ),
-            headers=ctx.ui_sec_headers,
+            headers=login_headers,
         )
 
     async def ui_login_post(request: Request) -> Response:
@@ -72,13 +76,13 @@ def build_auth_routes(ctx: GatewayContext) -> list[Route]:
             if "application/json" in content_type:
                 return JSONResponse({"error": "Invalid credentials"}, status_code=401)
             return HTMLResponse(
-                render_login_html(
+                render_login_page(
                     error="Invalid username or password.",
                     next_path=next_path,
                     default_username=ctx.ui_auth.username,
                 ),
                 status_code=401,
-                headers=ctx.ui_sec_headers,
+                headers=login_headers,
             )
 
         raw_token, session = await ctx.ui_auth.create_session(auth_method="password")
@@ -121,6 +125,22 @@ def build_auth_routes(ctx: GatewayContext) -> list[Route]:
         resp = RedirectResponse(url=next_path, status_code=303, headers=ctx.ui_sec_headers)
         ctx.ui_auth.set_session_cookie(resp, raw_token)
         return resp
+
+    async def ui_session(request: Request) -> Response:
+        session, err = await ctx.require_ui_session(request, allow_html_redirect=False)
+        if err is not None or session is None:
+            return err or JSONResponse({"error": "UI authentication required"}, status_code=401)
+        payload = UiSessionResponse(
+            ok=True,
+            username=ctx.ui_auth.username,
+            csrf_token=session.csrf_token,
+            auth_method=session.auth_method,
+            expires_at=iso_utc(session.expires_at) or session.expires_at.isoformat(),
+        )
+        return JSONResponse(
+            payload.model_dump(mode="json"),
+            headers=ctx.ui_sec_headers,
+        )
 
     async def ui_logout(request: Request) -> Response:
         session, err = await ctx.require_ui_mutation(request)
@@ -167,6 +187,7 @@ def build_auth_routes(ctx: GatewayContext) -> list[Route]:
         Route("/ui/login", ui_login_get, methods=["GET"]),
         Route("/ui/login", ui_login_post, methods=["POST"]),
         Route("/ui/auth", ui_auth_ticket, methods=["GET"]),
+        Route("/ui/session", ui_session, methods=["GET"]),
         Route("/ui/logout", ui_logout, methods=["POST"]),
         Route("/v1/ui/tickets", create_ui_ticket, methods=["POST"]),
     ]

@@ -1,10 +1,11 @@
-"""Control Plane Web UI routes (/ui, /ui/assets/*, /ui/attachments/*, /ui/overview, /ui/events, /ui/actions, /dagu/*)."""
+"""Control Plane Web UI routes (SPA static serving, PIM, capture, GSConnect actions, SSE, board, Dagu proxy)."""
 
 from __future__ import annotations
 
 import asyncio
 import json
 import logging
+import os
 from collections.abc import AsyncIterator
 from datetime import datetime, timezone
 from pathlib import Path
@@ -25,11 +26,15 @@ from mypai.gateway.board_schemas import (
     BoardReorderRequest,
     BoardRequestChangesRequest,
 )
-from mypai.gateway.context import GatewayContext
+from mypai.gateway.context import UI_SPA_CSP, GatewayContext
 from mypai.gateway.ids import short_handle
-from mypai.gateway.overview import render_control_plane_html
 from mypai.gateway.routes.principal_io import build_attention_queue, read_approval_plan
-from mypai.gateway.ui_assets import asset_content_type, asset_hash, resolve_asset_path
+from mypai.gateway.schemas import (
+    DeviceActionRequest,
+    DeviceActionResponse,
+    PimUiSnapshotResponse,
+    UiCaptureResponse,
+)
 from mypai.gateway.ui_surface import (
     ChoiceGroupComponent,
     collect_surface_actions,
@@ -40,39 +45,220 @@ from mypai.gateway.ui_surface import (
 
 log = logging.getLogger(__name__)
 
+_SPA_ASSET_CONTENT_TYPES: dict[str, str] = {
+    ".js": "application/javascript; charset=utf-8",
+    ".mjs": "application/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".ico": "image/x-icon",
+    ".woff": "font/woff",
+    ".woff2": "font/woff2",
+    ".ttf": "font/ttf",
+    ".json": "application/json; charset=utf-8",
+    ".wasm": "application/wasm",
+}
+
+
+def _resolve_ui_dist_dir(ctx: GatewayContext) -> Path:
+    env_override = os.environ.get("MYPAI_UI_DIST_DIR", "").strip()
+    if env_override:
+        return Path(os.path.expandvars(env_override)).expanduser()
+    return ctx.config.ui.dist_dir.expanduser()
+
+
+def _resolve_spa_asset_path(dist_dir: Path, rel_path: str) -> Path | None:
+    """Resolve a static asset strictly inside ``dist_dir/assets`` (rejects traversal & HTML)."""
+    cleaned = rel_path.strip().lstrip("/")
+    if not cleaned or "\\" in cleaned or "\x00" in cleaned or ".." in Path(cleaned).parts:
+        return None
+    assets_root = (dist_dir / "assets").resolve()
+    try:
+        candidate = (assets_root / cleaned).resolve()
+    except OSError:
+        return None
+    if not candidate.is_relative_to(assets_root) or not candidate.is_file():
+        return None
+    if candidate.suffix.lower() not in _SPA_ASSET_CONTENT_TYPES:
+        return None
+    return candidate
+
 
 def build_ui_routes(ctx: GatewayContext) -> list[Route]:
-    """Build Control Plane HTML, static asset, attachment, SSE, UI action, and Dagu proxy routes."""
+    """Build Control Plane SPA, static asset, PIM, capture, device, SSE, board, and Dagu proxy routes."""
+
+    spa_headers = {**ctx.ui_sec_headers, "Content-Security-Policy": UI_SPA_CSP}
 
     async def ui_page(request: Request) -> Response:
         session, err = await ctx.require_ui_session(request, allow_html_redirect=True)
         if err is not None or session is None:
             return err or JSONResponse({"error": "Unauthorized"}, status_code=401)
-        return HTMLResponse(
-            render_control_plane_html(session.csrf_token),
-            headers=ctx.ui_sec_headers,
-        )
+        dist_dir = _resolve_ui_dist_dir(ctx)
+        index_path = dist_dir / "index.html"
+        if not index_path.is_file():
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "error": "Control-plane UI bundle not built — run `make web-build`",
+                },
+                status_code=503,
+                headers={"Cache-Control": "no-store"},
+            )
+        try:
+            html_text = index_path.read_text(encoding="utf-8")
+        except OSError:
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "error": "Control-plane UI bundle unreadable — run `make web-build`",
+                },
+                status_code=503,
+                headers={"Cache-Control": "no-store"},
+            )
+        return HTMLResponse(html_text, headers=spa_headers)
 
     async def ui_asset(request: Request) -> Response:
-        if not ctx.config.ui.enabled:
-            return JSONResponse({"error": "Control-plane UI is disabled"}, status_code=404)
+        _session, err = await ctx.require_ui_session(request, allow_html_redirect=False)
+        if err is not None:
+            return err
         rel_path = str(request.path_params.get("path") or "")
-        target = resolve_asset_path(rel_path)
+        dist_dir = _resolve_ui_dist_dir(ctx)
+        target = _resolve_spa_asset_path(dist_dir, rel_path)
         if target is None:
             return JSONResponse({"error": "Asset not found"}, status_code=404)
-        ver = request.query_params.get("v", "").strip()
-        cache_hdr = (
-            "public, max-age=31536000, immutable"
-            if ver and ver == asset_hash(rel_path)
-            else "no-cache"
-        )
+        media_type = _SPA_ASSET_CONTENT_TYPES.get(target.suffix.lower(), "application/octet-stream")
         return Response(
             content=target.read_bytes(),
-            media_type=asset_content_type(target),
+            media_type=media_type,
             headers={
-                "Cache-Control": cache_hdr,
+                "Cache-Control": "public, max-age=31536000, immutable",
                 "X-Content-Type-Options": "nosniff",
             },
+        )
+
+    async def ui_pim(request: Request) -> Response:
+        _session, err = await ctx.require_ui_session(request, allow_html_redirect=False)
+        if err is not None:
+            return err
+        if ctx.pim is None or not hasattr(ctx.pim, "ui_snapshot"):
+            payload = PimUiSnapshotResponse()
+        else:
+            raw_snap = ctx.pim.ui_snapshot()
+            payload = (
+                raw_snap
+                if isinstance(raw_snap, PimUiSnapshotResponse)
+                else PimUiSnapshotResponse.model_validate(raw_snap)
+            )
+        return JSONResponse(
+            payload.model_dump(mode="json"),
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def ui_capture(request: Request) -> Response:
+        _session, err = await ctx.require_ui_mutation(request)
+        if err is not None:
+            return err
+        if ctx.routing is None:
+            return JSONResponse(
+                {"ok": False, "error": "Routing engine not configured"},
+                status_code=503,
+                headers={"Cache-Control": "no-store"},
+            )
+        bridge = ctx.routing.desktop_bridge
+        if not hasattr(bridge, "capture_screen"):
+            return JSONResponse(
+                {"ok": False, "error": "Desktop bridge capture RPC not available"},
+                status_code=503,
+                headers={"Cache-Control": "no-store"},
+            )
+        rc, data = await bridge.capture_screen()
+        if rc == 200 and isinstance(data, dict) and data.get("ok") and data.get("attachment_id"):
+            resp_model = UiCaptureResponse(
+                ok=True,
+                attachment_id=str(data["attachment_id"]),
+                filename=str(data["filename"]) if data.get("filename") else None,
+                mime_type=str(data.get("mime_type") or "image/png"),
+                size_bytes=int(data["size_bytes"])
+                if isinstance(data.get("size_bytes"), int)
+                else None,
+            )
+            if ctx.presence is not None:
+                ctx.presence.record_interaction("desktop")
+            await ctx.log_ui_mutation(
+                "capture_screen",
+                f"captured interactive screenshot ({resp_model.attachment_id})",
+                {"attachment_id": resp_model.attachment_id},
+            )
+            return JSONResponse(
+                resp_model.model_dump(mode="json"),
+                headers={"Cache-Control": "no-store"},
+            )
+        status_code = rc if 400 <= rc < 600 else 502
+        return JSONResponse(
+            data if isinstance(data, dict) else {"ok": False, "error": "Capture failed"},
+            status_code=status_code,
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def ui_device_action(request: Request) -> Response:
+        _session, err = await ctx.require_ui_mutation(request)
+        if err is not None:
+            return err
+        if ctx.routing is None:
+            return JSONResponse(
+                {"ok": False, "error": "Routing engine not configured"},
+                status_code=503,
+                headers={"Cache-Control": "no-store"},
+            )
+        body, j_err = await _read_json_obj(request)
+        if j_err is not None or body is None:
+            return j_err or JSONResponse({"error": "Invalid JSON body"}, status_code=400)
+        try:
+            req = DeviceActionRequest.model_validate(body)
+        except (ValidationError, ValueError) as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=422)
+        device_id = str(request.path_params["device_id"])
+        bridge = ctx.routing.desktop_bridge
+        if not hasattr(bridge, "device_action"):
+            return JSONResponse(
+                {"ok": False, "error": "Desktop bridge device_action RPC not available"},
+                status_code=503,
+                headers={"Cache-Control": "no-store"},
+            )
+        rc, data = await bridge.device_action(
+            device_id,
+            action=req.action,
+            url=req.url,
+            text=req.text,
+            file_path=req.file_path,
+            attachment_id=req.attachment_id,
+        )
+        if rc == 200 and isinstance(data, dict) and data.get("ok"):
+            resp_model = DeviceActionResponse(
+                ok=True,
+                device_id=str(data.get("device_id") or device_id),
+                action=req.action,
+                detail=str(data.get("detail") or ""),
+            )
+            if ctx.presence is not None:
+                ctx.presence.record_interaction("desktop")
+            await ctx.log_ui_mutation(
+                "device_action",
+                f"GSConnect {req.action} on {resp_model.device_id}",
+                {"device_id": resp_model.device_id, "action": req.action},
+            )
+            return JSONResponse(
+                resp_model.model_dump(mode="json"),
+                headers={"Cache-Control": "no-store"},
+            )
+        status_code = rc if 400 <= rc < 600 else 502
+        return JSONResponse(
+            data if isinstance(data, dict) else {"ok": False, "error": "Device action failed"},
+            status_code=status_code,
+            headers={"Cache-Control": "no-store"},
         )
 
     async def ui_attachment(request: Request) -> Response:
@@ -1083,6 +1269,24 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
         )
         return JSONResponse({"ok": True, "cards": cards})
 
+    async def ui_board_validity_calibration(request: Request) -> Response:
+        _session, err = await ctx.require_ui_session(request, allow_html_redirect=False)
+        if err is not None:
+            return err
+        board, b_err = _board_service()
+        if b_err is not None:
+            return b_err
+        try:
+            calibration = await board.get_validity_calibration()
+        except Exception as exc:
+            return _board_error_response(exc)
+        payload = (
+            calibration.model_dump(mode="json")
+            if hasattr(calibration, "model_dump")
+            else calibration
+        )
+        return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
     async def ui_board_evidence_diff_html(request: Request) -> Response:
         _session, err = await ctx.require_ui_session(request, allow_html_redirect=False)
         if err is not None:
@@ -1153,10 +1357,15 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
 
     return [
         Route("/ui", ui_page, methods=["GET"]),
+        Route("/ui/app", ui_page, methods=["GET"]),
+        Route("/ui/app/{path:path}", ui_page, methods=["GET"]),
         Route("/ui/assets/{path:path}", ui_asset, methods=["GET"]),
         Route("/ui/attachments/{attachment_id}", ui_attachment, methods=["GET"]),
         Route("/ui/overview", ui_overview, methods=["GET"]),
         Route("/ui/attention", ui_attention, methods=["GET"]),
+        Route("/ui/pim", ui_pim, methods=["GET"]),
+        Route("/ui/capture", ui_capture, methods=["POST"]),
+        Route("/ui/devices/{device_id}/action", ui_device_action, methods=["POST"]),
         Route("/ui/approvals/{approval_id}/plan", ui_approval_plan, methods=["GET"]),
         Route("/ui/events", ui_events, methods=["GET"]),
         Route("/ui/actions", ui_actions, methods=["POST"]),
@@ -1164,6 +1373,11 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
         Route("/ui/board/cards", ui_board_list_cards, methods=["GET"]),
         Route("/ui/board/cards", ui_board_create_card, methods=["POST"]),
         Route("/ui/board/reorder", ui_board_reorder, methods=["POST"]),
+        Route(
+            "/ui/board/validity-calibration",
+            ui_board_validity_calibration,
+            methods=["GET"],
+        ),
         Route("/ui/board/cards/{card_id}", ui_board_get_card, methods=["GET"]),
         Route("/ui/board/cards/{card_id}", ui_board_patch_card, methods=["PATCH"]),
         Route("/ui/board/cards/{card_id}", ui_board_delete_card, methods=["DELETE"]),

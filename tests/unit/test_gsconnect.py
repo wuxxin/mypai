@@ -1155,3 +1155,160 @@ async def test_gsconnect_monitor_fallback_poll_and_no_secrets_access() -> None:
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
             if id(node) not in docstring_nodes:
                 assert "org.freedesktop.secrets" not in node.value
+
+
+@pytest.mark.asyncio
+async def test_gsconnect_allowlisted_quick_actions_and_path_confinement(tmp_path: Path) -> None:
+    """Verify strictly allowlisted GSConnect Quick Actions, MPRIS media_pause, and share_file confinement."""
+    from dbus_fast import MessageType
+
+    from mypai.desktop.gsconnect import (
+        DBUS_INTERFACE,
+        GTK_ACTIONS_INTERFACE,
+        MPRIS_GSCONNECT_PREFIX,
+        MPRIS_OBJECT_PATH,
+        MPRIS_PLAYER_INTERFACE,
+        GSConnectActionError,
+        activate_gsconnect_action,
+        resolve_allowed_share_file,
+    )
+
+    path_phone = f"{GSCONNECT_OBJECT_PATH}/Device/phone_01"
+    path_offline = f"{GSCONNECT_OBJECT_PATH}/Device/tablet_02"
+    activated: list[tuple[str, str, list[Any]]] = []
+    paused_players: list[str] = []
+
+    class _ActionBus(_EventFakeSessionBus):
+        async def call(self, msg: Any) -> Any:
+            if msg.interface == GTK_ACTIONS_INTERFACE and msg.member == "Activate":
+                activated.append((msg.path, str(msg.body[0]), list(msg.body[1])))
+                return _FakeDbusReply(message_type=MessageType.METHOD_RETURN, body=[])
+            if msg.interface == DBUS_INTERFACE and msg.member == "ListNames":
+                return _FakeDbusReply(
+                    message_type=MessageType.METHOD_RETURN,
+                    body=[
+                        [
+                            "org.freedesktop.DBus",
+                            f"{MPRIS_GSCONNECT_PREFIX}PixelSpotify",
+                            "org.mpris.MediaPlayer2.firefox.instance123",
+                        ]
+                    ],
+                )
+            if (
+                msg.interface == MPRIS_PLAYER_INTERFACE
+                and msg.member == "Pause"
+                and msg.path == MPRIS_OBJECT_PATH
+            ):
+                paused_players.append(str(msg.destination))
+                return _FakeDbusReply(message_type=MessageType.METHOD_RETURN, body=[])
+            return await super().call(msg)
+
+    bus = _ActionBus(
+        managed_objects={
+            path_phone: _device_entry(
+                dev_id="phone_01", name="Pixel", dev_type="phone", connected=True
+            ),
+            path_offline: _device_entry(
+                dev_id="tablet_02", name="Tablet", dev_type="tablet", connected=False
+            ),
+        },
+        battery_by_path={path_phone: _battery_action(charging=False, level=80)},
+    )
+
+    # 1. ping & ring
+    res_ping = await activate_gsconnect_action("phone_01", action="ping", bus=bus)
+    assert res_ping["ok"] is True
+    assert activated[-1][0] == path_phone
+    assert activated[-1][1] == "ping"
+    assert activated[-1][2][0].value == ""
+
+    res_ring = await activate_gsconnect_action("phone_01", action="ring", bus=bus)
+    assert res_ring["ok"] is True
+    assert activated[-1][1] == "ring"
+    assert activated[-1][2] == []
+
+    # 2. share_url (http/https only) & share_text (<= 4096 chars)
+    res_url = await activate_gsconnect_action(
+        "phone_01", action="share_url", url="https://example.org/doc", bus=bus
+    )
+    assert res_url["ok"] is True
+    assert activated[-1][1] == "shareUri"
+    assert activated[-1][2][0].value == "https://example.org/doc"
+
+    with pytest.raises(GSConnectActionError) as bad_url:
+        await activate_gsconnect_action(
+            "phone_01", action="share_url", url="file:///etc/passwd", bus=bus
+        )
+    assert bad_url.value.status_code == 400
+
+    res_txt = await activate_gsconnect_action(
+        "phone_01", action="share_text", text="Hello phone", bus=bus
+    )
+    assert res_txt["ok"] is True
+    assert activated[-1][1] == "shareText"
+    assert activated[-1][2][0].value == "Hello phone"
+
+    with pytest.raises(GSConnectActionError) as big_txt:
+        await activate_gsconnect_action("phone_01", action="share_text", text="x" * 4097, bus=bus)
+    assert big_txt.value.status_code == 400
+
+    # 3. share_file inside allowed root succeeds; outside root or symlink escape rejected (403)
+    allowed_root = tmp_path / "agent-shared"
+    allowed_root.mkdir()
+    ok_file = allowed_root / "note.txt"
+    ok_file.write_text("safe", encoding="utf-8")
+
+    outside_file = tmp_path / "secret.txt"
+    outside_file.write_text("private", encoding="utf-8")
+    escape_link = allowed_root / "escape.txt"
+    escape_link.symlink_to(outside_file)
+
+    assert (
+        resolve_allowed_share_file(str(ok_file), allowed_roots=[allowed_root]) == ok_file.resolve()
+    )
+
+    res_file = await activate_gsconnect_action(
+        "phone_01",
+        action="share_file",
+        file_path=str(ok_file),
+        allowed_share_roots=[allowed_root],
+        bus=bus,
+    )
+    assert res_file["ok"] is True
+    assert activated[-1][1] == "shareFile"
+    assert activated[-1][2][0].value == [ok_file.resolve().as_uri(), False]
+
+    for bad_path in (str(outside_file), str(escape_link), str(allowed_root / ".." / "secret.txt")):
+        with pytest.raises(GSConnectActionError) as exc_info:
+            await activate_gsconnect_action(
+                "phone_01",
+                action="share_file",
+                file_path=bad_path,
+                allowed_share_roots=[allowed_root],
+                bus=bus,
+            )
+        assert exc_info.value.status_code == 403
+
+    # 4. media_pause pauses ONLY GSConnect MPRIS players (never Firefox/host browsers)
+    res_pause = await activate_gsconnect_action("phone_01", action="media_pause", bus=bus)
+    assert res_pause["ok"] is True
+    assert paused_players == [f"{MPRIS_GSCONNECT_PREFIX}PixelSpotify"]
+
+    # Broadcast media_pause with device_id="all" works too
+    paused_players.clear()
+    res_pause_all = await activate_gsconnect_action("all", action="media_pause", bus=bus)
+    assert res_pause_all["ok"] is True
+    assert paused_players == [f"{MPRIS_GSCONNECT_PREFIX}PixelSpotify"]
+
+    # 5. Disallowed actions, unknown devices, disconnected devices fail cleanly
+    with pytest.raises(GSConnectActionError) as bad_act:
+        await activate_gsconnect_action("phone_01", action="runCommand", bus=bus)
+    assert bad_act.value.status_code == 400
+
+    with pytest.raises(GSConnectActionError) as unknown_dev:
+        await activate_gsconnect_action("nonexistent", action="ping", bus=bus)
+    assert unknown_dev.value.status_code == 404
+
+    with pytest.raises(GSConnectActionError) as offline_dev:
+        await activate_gsconnect_action("tablet_02", action="ping", bus=bus)
+    assert offline_dev.value.status_code == 409
