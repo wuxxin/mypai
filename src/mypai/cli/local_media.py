@@ -9,9 +9,11 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import mimetypes
 import os
 import sys
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -26,7 +28,24 @@ from mypai.defaults import (
     DEFAULT_TTS_MODEL,
     DEFAULT_TTS_VOICE,
 )
-from mypai.mcp.local_tools import DEFAULT_DOCUMENT_MAX_CHARS, LocalMediaClient
+from mypai.inference.dictation import (
+    detect_transcript_language,
+    strip_thinking_tags,
+)
+from mypai.mcp.local_tools import (
+    DEFAULT_DOCUMENT_MAX_CHARS,
+    MAX_AUDIO_BYTES,
+    LocalMediaClient,
+)
+
+DEFAULT_BRIEFING_CHAT_MODEL = "qwen3.8-flash-next"
+BRIEFING_DEFAULT_VOICES: dict[tuple[str, str], list[str]] = {
+    ("de", "solo"): ["df_victoria"],
+    ("de", "dialogue"): ["df_victoria", "dm_martin"],
+    ("en", "solo"): ["af_heart"],
+    ("en", "dialogue"): ["af_heart", "am_adam"],
+}
+ALLOWED_BRIEFING_FORMATS: frozenset[str] = frozenset({"mp3", "opus", "wav"})
 
 
 def _add_common_flags(parser: argparse.ArgumentParser, *, suppress_defaults: bool = False) -> None:
@@ -77,6 +96,89 @@ def build_parser() -> argparse.ArgumentParser:
     p_transcribe.add_argument("--language", default=None)
     p_transcribe.add_argument("--prompt", default=None)
     p_transcribe.add_argument("--json", dest="json_output", action="store_true")
+
+    p_dictate = sub.add_parser(
+        "dictate",
+        help="Transcribe and clean dictation audio via /v1/audio/dictations (STT + local-tiny)",
+    )
+    _add_common_flags(p_dictate, suppress_defaults=True)
+    p_dictate.add_argument("audio", help="Path to local audio file (or '-' for stdin audio bytes)")
+    p_dictate.add_argument(
+        "--language",
+        choices=["en", "de", "auto"],
+        default="auto",
+        help="Dictation language hint (default: auto)",
+    )
+    p_dictate.add_argument(
+        "--style",
+        choices=["clean", "verbatim", "notes"],
+        default="clean",
+        help="Cleanup style (default: clean)",
+    )
+    p_dictate.add_argument(
+        "--vocabulary",
+        default=None,
+        help="Comma-separated preferred spellings / domain vocabulary terms",
+    )
+    p_dictate.add_argument("--model", default=DEFAULT_STT_MODEL)
+    p_dictate.add_argument(
+        "--filename",
+        default="stdin.wav",
+        help="Filename hint when reading audio from stdin '-' (default: stdin.wav)",
+    )
+    p_dictate.add_argument("--json", dest="json_output", action="store_true")
+
+    p_briefing = sub.add_parser(
+        "briefing",
+        help="Generate a native DE/EN spoken audio briefing via Strata + Kokoro TTS",
+    )
+    _add_common_flags(p_briefing, suppress_defaults=True)
+    p_briefing.add_argument(
+        "text", nargs="?", default=None, help="Markdown/text input (or '-' for stdin)"
+    )
+    p_briefing.add_argument(
+        "-f", "--file", dest="input_file", default=None, help="Read markdown/text from file"
+    )
+    p_briefing.add_argument(
+        "--lang",
+        choices=["de", "en", "auto"],
+        default="auto",
+        help="Briefing language (default: auto)",
+    )
+    p_briefing.add_argument(
+        "--style",
+        choices=["solo", "dialogue"],
+        default="solo",
+        help="Briefing delivery style: solo prose or two-host dialogue (default: solo)",
+    )
+    p_briefing.add_argument(
+        "--voices",
+        default=None,
+        help="Comma-separated Kokoro voice(s), e.g. df_victoria,dm_martin or af_heart,am_adam",
+    )
+    p_briefing.add_argument(
+        "--format",
+        dest="response_format",
+        choices=["mp3", "opus", "wav"],
+        default="mp3",
+        help="Output audio format (default: mp3)",
+    )
+    p_briefing.add_argument(
+        "-o", "--output", dest="output_path", default=None, help="Output audio path"
+    )
+    p_briefing.add_argument(
+        "--model",
+        default=DEFAULT_BRIEFING_CHAT_MODEL,
+        help="Strata chat model used to script the briefing (default: qwen3.8-flash-next)",
+    )
+    p_briefing.add_argument(
+        "--tts-model",
+        dest="tts_model",
+        default=DEFAULT_TTS_MODEL,
+        help="TTS model used to synthesize speech (default: kokoro)",
+    )
+    p_briefing.add_argument("--speed", type=float, default=1.0)
+    p_briefing.add_argument("--json", dest="json_output", action="store_true")
 
     p_speak = sub.add_parser("speak", help="Synthesize text to audio via Kokoro TTS")
     _add_common_flags(p_speak, suppress_defaults=True)
@@ -185,11 +287,211 @@ def _read_embed_inputs(
     raise ValueError("No text input provided (pass text(s), -f <file>, or stdin '-')")
 
 
+def _resolve_briefing_output_path(
+    output_path: str | None,
+    output_dir: Path,
+    extension: str,
+) -> Path:
+    if output_path:
+        target = Path(output_path).expanduser().resolve()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        return target
+    output_dir.mkdir(parents=True, exist_ok=True)
+    stamp = int(time.time())
+    short_id = uuid.uuid4().hex[:8]
+    return output_dir / f"briefing_{stamp}_{short_id}.{extension.lstrip('.')}"
+
+
+def _resolve_briefing_voices(voices_arg: str | None, *, lang: str, style: str) -> list[str]:
+    defaults = list(BRIEFING_DEFAULT_VOICES.get((lang, style), ["af_heart"]))
+    if not voices_arg or not voices_arg.strip():
+        return defaults
+    parsed = [v.strip() for v in voices_arg.split(",") if v.strip()]
+    if not parsed:
+        return defaults
+    if style == "dialogue" and len(parsed) == 1:
+        second = "dm_martin" if lang == "de" else "am_adam"
+        if second == parsed[0]:
+            second = "df_victoria" if lang == "de" else "af_heart"
+        parsed.append(second)
+    return parsed
+
+
+def _build_briefing_messages(
+    source_text: str,
+    *,
+    lang: str,
+    style: str,
+    voices: list[str],
+) -> list[dict[str, str]]:
+    lang_label = "German (Deutsch)" if lang == "de" else "English"
+    if style == "dialogue":
+        host_a = voices[0]
+        host_b = voices[1] if len(voices) > 1 else voices[0]
+        system_prompt = (
+            f"You are scripting a crisp, natural two-host spoken audio briefing in {lang_label}.\n"
+            f"Use Kokoro inline speaker tags strictly in the format [voice:{host_a}] and [voice:{host_b}] "
+            "before each speaker turn, and insert short [pause:350ms] transitions where natural.\n"
+            "Rules:\n"
+            "- Write pure spoken prose only: no markdown, no bullets, no headings, no URLs, no code blocks.\n"
+            "- Keep turns concise, engaging, and faithful to the facts in the source material.\n"
+            "- Output ONLY the tagged briefing script."
+        )
+    else:
+        system_prompt = (
+            f"You are scripting a clear, natural solo spoken audio briefing in {lang_label}.\n"
+            "Rules:\n"
+            "- Write pure spoken prose only: no markdown, no bullets, no headings, no URLs, no code blocks.\n"
+            "- You may insert short [pause:400ms] tags between major topics.\n"
+            "- Stay faithful to the facts in the source material and keep delivery crisp and pleasant.\n"
+            "- Output ONLY the spoken briefing text."
+        )
+    return [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": source_text.strip()},
+    ]
+
+
+async def _run_dictate(
+    args: argparse.Namespace,
+    client: LocalMediaClient,
+    *,
+    stdin_bytes: bytes | None = None,
+) -> tuple[dict[str, Any], str]:
+    audio_arg = str(args.audio)
+    if audio_arg == "-":
+        raw_audio = stdin_bytes if stdin_bytes is not None else sys.stdin.buffer.read()
+        filename = str(getattr(args, "filename", "stdin.wav") or "stdin.wav")
+        audio_path_str = "-"
+    else:
+        path = Path(audio_arg).expanduser().resolve()
+        if not path.exists():
+            raise ValueError(f"Audio file not found: {path}")
+        if not path.is_file():
+            raise ValueError(f"Path is not a regular file: {path}")
+        size = path.stat().st_size
+        if size == 0:
+            raise ValueError(f"Audio file is empty: {path}")
+        if size > MAX_AUDIO_BYTES:
+            raise ValueError(f"Audio file exceeds {MAX_AUDIO_BYTES} bytes limit: {size}")
+        raw_audio = path.read_bytes()
+        filename = path.name
+        audio_path_str = str(path)
+
+    if not raw_audio:
+        raise ValueError("Audio input is empty")
+    if len(raw_audio) > MAX_AUDIO_BYTES:
+        raise ValueError(f"Audio input exceeds {MAX_AUDIO_BYTES} bytes limit: {len(raw_audio)}")
+
+    mime, _ = mimetypes.guess_type(filename)
+    content_type = mime or "audio/wav"
+    data: dict[str, str] = {
+        "model": str(args.model),
+        "language": str(args.language),
+        "style": str(args.style),
+    }
+    if getattr(args, "vocabulary", None):
+        data["vocabulary"] = str(args.vocabulary)
+
+    files = {"file": (filename, raw_audio, content_type)}
+    resp = await client._request("POST", "/audio/dictations", data=data, files=files)
+    result = resp.json()
+    if not isinstance(result, dict):
+        raise RuntimeError("Dictation endpoint returned non-object JSON payload")
+    out = dict(result)
+    out.setdefault("audio_path", audio_path_str)
+    model_used = str(out.get("model_stt") or args.model)
+    return out, model_used
+
+
+async def _run_briefing(
+    args: argparse.Namespace,
+    client: LocalMediaClient,
+    *,
+    stdin_text: str | None = None,
+) -> tuple[dict[str, Any], str]:
+    source_text = _read_text_input(args.text, args.input_file, stdin_text=stdin_text)
+    if not source_text.strip():
+        raise ValueError("Briefing input text must not be empty")
+
+    fmt = str(args.response_format).strip().lower()
+    if fmt not in ALLOWED_BRIEFING_FORMATS:
+        raise ValueError(
+            f"Unsupported briefing format '{fmt}'; allowed: {sorted(ALLOWED_BRIEFING_FORMATS)}"
+        )
+    speed = float(args.speed)
+    if not (0.25 <= speed <= 4.0):
+        raise ValueError(f"speed must be between 0.25 and 4.0, got {speed}")
+
+    raw_lang = str(args.lang).strip().lower()
+    resolved_lang = (
+        raw_lang
+        if raw_lang in ("de", "en")
+        else detect_transcript_language(source_text, default="en")
+    )
+    style = str(args.style).strip().lower()
+    voices = _resolve_briefing_voices(args.voices, lang=resolved_lang, style=style)
+
+    chat_payload: dict[str, Any] = {
+        "model": str(args.model),
+        "messages": _build_briefing_messages(
+            source_text,
+            lang=resolved_lang,
+            style=style,
+            voices=voices,
+        ),
+        "temperature": 0.3,
+        "stream": False,
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
+    chat_resp = await client._request("POST", "/chat/completions", json=chat_payload)
+    chat_data = chat_resp.json()
+    choices = chat_data.get("choices") if isinstance(chat_data, dict) else None
+    script_raw = ""
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        msg = choices[0].get("message")
+        if isinstance(msg, dict) and isinstance(msg.get("content"), str):
+            script_raw = msg["content"]
+
+    script = strip_thinking_tags(script_raw)
+    if not script:
+        raise RuntimeError("Strata returned an empty briefing script")
+    if style == "dialogue" and "[voice:" not in script.lower():
+        script = f"[voice:{voices[0]}] {script}"
+
+    tts_payload: dict[str, Any] = {
+        "model": str(args.tts_model),
+        "input": script,
+        "voice": voices[0],
+        "language": resolved_lang,
+        "response_format": fmt,
+        "speed": speed,
+    }
+    tts_resp = await client._request("POST", "/audio/speech", json=tts_payload)
+    target = _resolve_briefing_output_path(args.output_path, client.output_dir, fmt)
+    target.write_bytes(tts_resp.content)
+
+    result: dict[str, Any] = {
+        "output_path": str(target),
+        "bytes": len(tts_resp.content),
+        "language": resolved_lang,
+        "style": style,
+        "voices": voices,
+        "response_format": fmt,
+        "script": script,
+        "model": str(args.model),
+        "tts_model": str(args.tts_model),
+        "usage": chat_data.get("usage") if isinstance(chat_data, dict) else None,
+    }
+    return result, str(args.model)
+
+
 async def _dispatch(
     args: argparse.Namespace,
     client: LocalMediaClient,
     *,
     stdin_text: str | None = None,
+    stdin_bytes: bytes | None = None,
 ) -> tuple[dict[str, Any], str]:
     subcmd = str(args.subcommand)
     if subcmd == "transcribe":
@@ -200,6 +502,12 @@ async def _dispatch(
             prompt=args.prompt,
         )
         return res, str(res.get("model") or args.model)
+
+    if subcmd == "dictate":
+        return await _run_dictate(args, client, stdin_bytes=stdin_bytes)
+
+    if subcmd == "briefing":
+        return await _run_briefing(args, client, stdin_text=stdin_text)
 
     if subcmd == "speak":
         text = _read_text_input(args.text, args.input_file, stdin_text=stdin_text)
@@ -254,9 +562,9 @@ async def _dispatch(
 
 
 def _format_plain_output(subcmd: str, result: dict[str, Any]) -> str:
-    if subcmd == "transcribe":
+    if subcmd in ("transcribe", "dictate"):
         return str(result.get("text") or "")
-    if subcmd == "speak":
+    if subcmd in ("speak", "briefing"):
         return str(result.get("output_path") or "")
     if subcmd == "image":
         files = result.get("files") or []
@@ -275,6 +583,7 @@ def main(
     http_client: httpx.AsyncClient | None = None,
     output_dir: Path | None = None,
     stdin_text: str | None = None,
+    stdin_bytes: bytes | None = None,
 ) -> int:
     parser = build_parser()
     try:
@@ -319,7 +628,9 @@ def main(
     t0 = time.monotonic()
     telemetry.start()
     try:
-        result, resolved_model = asyncio.run(_dispatch(args, media_client, stdin_text=stdin_text))
+        result, resolved_model = asyncio.run(
+            _dispatch(args, media_client, stdin_text=stdin_text, stdin_bytes=stdin_bytes)
+        )
     except Exception as exc:
         duration_ms = max(0, int(round((time.monotonic() - t0) * 1000.0)))
         telemetry.finish(status="error", duration_ms=duration_ms, error_summary=str(exc))

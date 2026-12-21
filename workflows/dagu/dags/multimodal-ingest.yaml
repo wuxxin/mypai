@@ -1,4 +1,4 @@
-description: "Multimodal local pipeline: local-media extract/transcribe -> llm-call --local -> optional local-media speak + workflow-inform"
+description: "Multimodal local pipeline: local-media extract/transcribe -> llm-call --local -> optional local-media briefing + workflow-inform"
 queue: exec-local
 worker_selector:
   lane: local
@@ -8,6 +8,8 @@ params:
   - INPUT_FILE: ""
   - MODE: "summary"
   - SPEAK: "false"
+  - LANG: "auto"
+  - BRIEFING_STYLE: "solo"
 
 preconditions:
   - condition: 'test -n "${INPUT_FILE}" && test -f "${INPUT_FILE}"'
@@ -49,17 +51,22 @@ steps:
   - name: deliver
     depends:
       - summarize
-    description: "Optional local-media speak TTS and Principal Gateway workflow-inform"
+    description: "Optional local-media briefing audio (MODE=briefing or SPEAK=true) and Principal Gateway workflow-inform"
     run: |
       set -euo pipefail
       audio_out=""
       trap 'rm -f "${audio_out:-}"' EXIT
       attach_args=()
-      if [ "${SPEAK}" = "true" ]; then
-        audio_out="/tmp/dagu-tts-${DAG_RUN_ID}.mp3"
-        printf '%s' "${SUMMARY:0:1500}" | local-media speak - \
+      if [ "${MODE}" = "briefing" ] || [ "${SPEAK}" = "true" ]; then
+        audio_out="/tmp/dagu-briefing-${DAG_RUN_ID}.mp3"
+        briefing_src="${SUMMARY}"
+        if [ "${MODE}" = "briefing" ] && [ -n "${EXTRACTED_TEXT:-}" ]; then
+          briefing_src="${EXTRACTED_TEXT:0:12000}"
+        fi
+        printf '%s' "${briefing_src}" | local-media briefing - \
           -o "${audio_out}" \
-          --voice af_heart \
+          --lang "${LANG}" \
+          --style "${BRIEFING_STYLE}" \
           --format mp3 \
           --source "workflow:multimodal-ingest"
         attach_args+=(--attachment "${audio_out}")

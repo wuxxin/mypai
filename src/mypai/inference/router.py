@@ -25,7 +25,7 @@ from typing import Any, Mapping
 import httpx
 import tiktoken
 import yaml
-from fastapi import FastAPI, Request, Response
+from fastapi import FastAPI, Request, Response, WebSocket
 from fastapi.responses import (
     HTMLResponse,
     JSONResponse,
@@ -38,6 +38,23 @@ from prometheus_client import (
     CollectorRegistry,
     Gauge,
     generate_latest,
+)
+from starlette.datastructures import UploadFile
+
+from mypai.inference.dictation import (
+    DEFAULT_DICTATION_CLEANUP_MODEL,
+    DEFAULT_DICTATION_CLEANUP_TIMEOUT,
+    DEFAULT_REPORTED_STT_MODEL,
+    run_dictation_pipeline,
+)
+from mypai.inference.voice_realtime import (
+    DEFAULT_SAMPLE_RATE_IN,
+    DEFAULT_SAMPLE_RATE_OUT,
+    DEFAULT_SILENCE_MS,
+    DEFAULT_VAD_MODEL_PATH,
+    DEFAULT_VAD_THRESHOLD,
+    RealtimeVoiceConfig,
+    handle_realtime_websocket,
 )
 
 # Global client for connection pooling
@@ -854,12 +871,72 @@ def resolve_voice_config() -> dict[str, Any]:
     else:
         supported_formats = list(DEFAULT_VOICE_CONFIG["supported_formats"])
 
+    raw_cleanup = cfg_dict.get("dictation_cleanup")
+    cleanup_dict = raw_cleanup if isinstance(raw_cleanup, dict) else {}
+    cleanup_enabled = (
+        bool(cleanup_dict["enabled"]) if isinstance(cleanup_dict.get("enabled"), bool) else True
+    )
+    cleanup_model = (
+        str(cleanup_dict.get("model") or DEFAULT_DICTATION_CLEANUP_MODEL).strip()
+        or DEFAULT_DICTATION_CLEANUP_MODEL
+    )
+    raw_cleanup_timeout = cleanup_dict.get("timeout_seconds")
+    cleanup_timeout = (
+        float(raw_cleanup_timeout)
+        if isinstance(raw_cleanup_timeout, (int, float))
+        and not isinstance(raw_cleanup_timeout, bool)
+        else DEFAULT_DICTATION_CLEANUP_TIMEOUT
+    )
+
+    raw_rt = cfg_dict.get("realtime")
+    rt_dict = raw_rt if isinstance(raw_rt, dict) else {}
+    vad_model_path = (
+        str(rt_dict.get("vad_model_path") or DEFAULT_VAD_MODEL_PATH).strip()
+        or DEFAULT_VAD_MODEL_PATH
+    )
+    raw_vad_thr = rt_dict.get("vad_threshold")
+    vad_threshold = (
+        float(raw_vad_thr)
+        if isinstance(raw_vad_thr, (int, float)) and not isinstance(raw_vad_thr, bool)
+        else DEFAULT_VAD_THRESHOLD
+    )
+    raw_sil = rt_dict.get("silence_ms")
+    silence_ms = (
+        int(raw_sil)
+        if isinstance(raw_sil, int) and not isinstance(raw_sil, bool)
+        else DEFAULT_SILENCE_MS
+    )
+    raw_sr_in = rt_dict.get("sample_rate_in")
+    sample_rate_in = (
+        int(raw_sr_in)
+        if isinstance(raw_sr_in, int) and not isinstance(raw_sr_in, bool)
+        else DEFAULT_SAMPLE_RATE_IN
+    )
+    raw_sr_out = rt_dict.get("sample_rate_out")
+    sample_rate_out = (
+        int(raw_sr_out)
+        if isinstance(raw_sr_out, int) and not isinstance(raw_sr_out, bool)
+        else DEFAULT_SAMPLE_RATE_OUT
+    )
+
     return {
         "default_language": default_lang,
         "auto_detect": auto_detect,
         "de_voice": de_voice,
         "en_voice": en_voice,
         "supported_formats": supported_formats,
+        "dictation_cleanup": {
+            "enabled": cleanup_enabled,
+            "model": cleanup_model,
+            "timeout_seconds": cleanup_timeout,
+        },
+        "realtime": {
+            "vad_model_path": vad_model_path,
+            "vad_threshold": vad_threshold,
+            "silence_ms": silence_ms,
+            "sample_rate_in": sample_rate_in,
+            "sample_rate_out": sample_rate_out,
+        },
     }
 
 
@@ -3464,6 +3541,215 @@ async def route_rerank(request: Request):
     )
 
 
+async def _execute_dictation_from_form(
+    request: Request,
+    form: Any,
+    *,
+    agent: str,
+    model_default: str,
+) -> tuple[dict[str, Any] | None, Response | None]:
+    """Shared dictation execution for ``/v1/audio/dictations`` and ``/v1/audio/transcriptions`` (cleanup=true)."""
+    config = resolve_config()
+    voice_cfg = resolve_voice_config()
+    cleanup_cfg = voice_cfg.get("dictation_cleanup") or {}
+
+    file_field = form.get("file")
+    if file_field is None or not isinstance(file_field, UploadFile):
+        return None, JSONResponse(
+            status_code=400,
+            content={
+                "error": {
+                    "message": "Missing required multipart field 'file'",
+                    "type": "invalid_request_error",
+                }
+            },
+        )
+
+    audio_bytes = await file_field.read()
+    if not audio_bytes:
+        return None, JSONResponse(
+            status_code=400,
+            content={
+                "error": {
+                    "message": "Uploaded audio file is empty",
+                    "type": "invalid_request_error",
+                }
+            },
+        )
+
+    raw_model = form.get("model")
+    stt_model = (
+        raw_model.strip() if isinstance(raw_model, str) and raw_model.strip() else model_default
+    )
+    raw_lang = form.get("language")
+    language = raw_lang.strip() if isinstance(raw_lang, str) and raw_lang.strip() else "auto"
+    raw_vocab = form.get("vocabulary")
+    vocabulary = raw_vocab if isinstance(raw_vocab, str) else None
+    raw_style = form.get("style")
+    style = raw_style.strip() if isinstance(raw_style, str) and raw_style.strip() else "clean"
+
+    if LROUT_MOCK_BACKENDS:
+        mock_payload: dict[str, Any] = {
+            "raw_text": "Mock transcribed text.",
+            "text": "Mock transcribed text.",
+            "language": "en" if language == "auto" else language,
+            "duration_s": 1.0,
+            "stt_ms": 5,
+            "cleanup_ms": 5,
+            "model_stt": DEFAULT_REPORTED_STT_MODEL,
+            "model_cleanup": str(cleanup_cfg.get("model") or DEFAULT_DICTATION_CLEANUP_MODEL),
+        }
+        return mock_payload, None
+
+    if not get_enabled_services().get("stt", True):
+        return None, JSONResponse(
+            status_code=503,
+            content={
+                "error": {
+                    "message": "Backend service 'stt' is disabled in router configuration",
+                    "type": "service_unavailable",
+                }
+            },
+            headers={"Retry-After": "5"},
+        )
+
+    if "stt" not in available_services:
+        return None, JSONResponse(
+            status_code=503,
+            content={
+                "error": {
+                    "message": "Backend service 'stt' is not available yet — retry shortly",
+                    "type": "service_unavailable",
+                }
+            },
+            headers={"Retry-After": "5"},
+        )
+
+    inf_path = config.get("stt_api_path", "/v1/audio/transcriptions")
+    stt_url = f"{config['stt']}{inf_path}"
+    tiny_url = config.get("tiny", "http://127.0.0.1:20081")
+    tiny_enabled = bool(get_enabled_services().get("tiny", False))
+    cleanup_enabled = bool(cleanup_cfg.get("enabled", True)) and tiny_enabled
+    cleanup_model = str(
+        cleanup_cfg.get("model") or resolve_service_alias("tiny") or DEFAULT_DICTATION_CLEANUP_MODEL
+    )
+    cleanup_timeout = float(cleanup_cfg.get("timeout_seconds") or DEFAULT_DICTATION_CLEANUP_TIMEOUT)
+
+    start_time = time.perf_counter()
+    _increment_active_call(agent, "stt", stt_model, False)
+    try:
+        result = await run_dictation_pipeline(
+            client,
+            stt_url=stt_url,
+            tiny_url=tiny_url,
+            audio_bytes=audio_bytes,
+            filename=file_field.filename or "audio.wav",
+            content_type=file_field.content_type or "audio/wav",
+            language=language,
+            vocabulary=vocabulary,
+            style=style,
+            stt_model=stt_model,
+            cleanup_model=cleanup_model,
+            cleanup_enabled=cleanup_enabled,
+            cleanup_timeout_seconds=cleanup_timeout,
+            stt_timeout_seconds=resolve_service_timeout("stt"),
+            agent=agent,
+            default_language=str(voice_cfg.get("default_language") or "en"),
+        )
+        payload = result.to_dict()
+        elapsed = time.perf_counter() - start_time
+        await process_response_usage(
+            agent=agent,
+            service="stt",
+            model=stt_model,
+            is_sse=False,
+            response_body=json.dumps(payload).encode("utf-8"),
+            request_body=None,
+            is_streaming=False,
+            status_code=200,
+            duration=elapsed,
+        )
+        return payload, None
+    except ValueError as exc:
+        return None, JSONResponse(
+            status_code=400,
+            content={"error": {"message": str(exc), "type": "invalid_request_error"}},
+        )
+    except httpx.HTTPStatusError as exc:
+        elapsed = time.perf_counter() - start_time
+        await process_response_usage(
+            agent=agent,
+            service="stt",
+            model=stt_model,
+            is_sse=False,
+            response_body=exc.response.content,
+            request_body=None,
+            is_streaming=False,
+            status_code=exc.response.status_code,
+            duration=elapsed,
+        )
+        return None, Response(
+            content=exc.response.content,
+            status_code=exc.response.status_code,
+            media_type=exc.response.headers.get("content-type"),
+        )
+    except Exception as exc:
+        elapsed = time.perf_counter() - start_time
+        await process_response_usage(
+            agent=agent,
+            service="stt",
+            model=stt_model,
+            is_sse=False,
+            response_body=b"",
+            request_body=None,
+            is_streaming=False,
+            status_code=502,
+            duration=elapsed,
+        )
+        return None, JSONResponse(
+            status_code=502,
+            content={
+                "error": {
+                    "message": f"Dictation pipeline failed: {exc}",
+                    "type": "gateway_error",
+                }
+            },
+        )
+    finally:
+        _decrement_active_call(agent, "stt", stt_model, False)
+
+
+@app.post("/v1/audio/dictations")
+async def route_dictations(request: Request):
+    """Unified dictation & transcript cleanup (CPU sherpa-onnx -> iGPU local-tiny)."""
+    agent = extract_request_agent(request)
+    model_default = resolve_service_alias("stt") or "whisper-1"
+    try:
+        form = await request.form()
+    except Exception as exc:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "error": {
+                    "message": f"Invalid multipart form-data: {exc}",
+                    "type": "invalid_request_error",
+                }
+            },
+        )
+    payload, err = await _execute_dictation_from_form(
+        request,
+        form,
+        agent=agent,
+        model_default=model_default,
+    )
+    if err is not None or payload is None:
+        return err or JSONResponse(
+            status_code=500,
+            content={"error": {"message": "Dictation failed", "type": "server_error"}},
+        )
+    return JSONResponse(payload)
+
+
 @app.post("/v1/audio/transcriptions")
 async def route_stt(request: Request):
     config = resolve_config()
@@ -3471,14 +3757,44 @@ async def route_stt(request: Request):
     agent = extract_request_agent(request)
     model = resolve_service_alias("stt") or "whisper-1"
     body_bytes = b""
+    form: Any = None
+    cleanup_requested = False
+    response_format = "json"
     try:
         body_bytes = await request.body()
         form = await request.form()
         model_form = form.get("model")
         if isinstance(model_form, str) and model_form.strip():
             model = model_form.strip()
+        cleanup_raw = form.get("cleanup")
+        if isinstance(cleanup_raw, str):
+            cleanup_requested = cleanup_raw.strip().lower() in ("1", "true", "yes", "on")
+        fmt_raw = form.get("response_format")
+        if isinstance(fmt_raw, str) and fmt_raw.strip():
+            response_format = fmt_raw.strip().lower()
     except Exception:
         pass
+
+    if cleanup_requested and form is not None:
+        payload, err = await _execute_dictation_from_form(
+            request,
+            form,
+            agent=agent,
+            model_default=model,
+        )
+        if err is not None or payload is None:
+            return err or JSONResponse(
+                status_code=500,
+                content={
+                    "error": {"message": "Transcription cleanup failed", "type": "server_error"}
+                },
+            )
+        if response_format == "text":
+            return PlainTextResponse(str(payload.get("text") or ""))
+        if response_format == "verbose_json":
+            return JSONResponse({**payload, "duration": payload.get("duration_s", 0.0)})
+        return JSONResponse(payload)
+
     return await proxy_request(
         f"{config['stt']}{inf_path}",
         request,
@@ -3487,6 +3803,35 @@ async def route_stt(request: Request):
         model=model,
         agent=agent,
     )
+
+
+@app.websocket("/v1/realtime")
+async def route_voice_realtime(websocket: WebSocket):
+    """Loopback-only OpenAI-Realtime bidirectional voice WebSocket (:21080/v1/realtime)."""
+    config = resolve_config()
+    voice_cfg = resolve_voice_config()
+    rt_cfg = voice_cfg.get("realtime") or {}
+    inf_path = config.get("stt_api_path", "/v1/audio/transcriptions")
+
+    rt_voice_config = RealtimeVoiceConfig(
+        stt_url=f"{config['stt']}{inf_path}",
+        chat_url=f"{config['chat']}/v1/chat/completions",
+        tts_url=f"{config['tts']}/v1/audio/speech",
+        chat_model=resolve_default_model() or resolve_service_alias("chat") or "qwen3.8-flash-next",
+        stt_model=resolve_service_alias("stt") or "whisper-1",
+        tts_model=resolve_service_alias("tts") or "kokoro",
+        default_voice=str(voice_cfg.get("en_voice") or "af_heart"),
+        en_voice=str(voice_cfg.get("en_voice") or "af_heart"),
+        de_voice=str(voice_cfg.get("de_voice") or "df_victoria"),
+        default_language="auto",
+        vad_model_path=str(rt_cfg.get("vad_model_path") or DEFAULT_VAD_MODEL_PATH),
+        vad_threshold=float(rt_cfg.get("vad_threshold") or DEFAULT_VAD_THRESHOLD),
+        silence_ms=int(rt_cfg.get("silence_ms") or DEFAULT_SILENCE_MS),
+        sample_rate_in=int(rt_cfg.get("sample_rate_in") or DEFAULT_SAMPLE_RATE_IN),
+        sample_rate_out=int(rt_cfg.get("sample_rate_out") or DEFAULT_SAMPLE_RATE_OUT),
+        client_id="voice-realtime",
+    )
+    await handle_realtime_websocket(websocket, rt_voice_config, http_client=client)
 
 
 @app.post("/v1/audio/speech")

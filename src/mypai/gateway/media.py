@@ -62,7 +62,7 @@ class StagedAttachment:
 
 @dataclass(slots=True)
 class TranscriptionResult:
-    """Result of Whisper voice note transcription."""
+    """Result of voice note dictation/transcription."""
 
     ok: bool
     formatted_text: str
@@ -70,6 +70,8 @@ class TranscriptionResult:
     duration_seconds: float | None
     file_path: Path
     error: str | None = None
+    stt_raw_text: str | None = None
+    cleanup_fallback: bool = False
 
 
 class MediaPipeline:
@@ -177,35 +179,77 @@ class MediaPipeline:
         *,
         envelope_ts: int,
     ) -> TranscriptionResult:
-        """Stage voice note and transcribe via local-router Whisper (:21080/v1/audio/transcriptions)."""
+        """Stage voice note and transcribe via local-router dictations (:21080/v1/audio/dictations)."""
         staged = await self.stage_attachment(
             channel,
             attachment,
             envelope_ts=envelope_ts,
             persist_pending=False,
         )
-        url = f"{self._cfg.router_base_url.rstrip('/')}/audio/transcriptions"
+        base = self._cfg.router_base_url.rstrip("/")
+        dictation_url = f"{base}/audio/dictations"
+        fallback_url = f"{base}/audio/transcriptions"
         try:
             audio_bytes = staged.file_path.read_bytes()
             files = {
                 "file": (staged.file_path.name, audio_bytes, staged.mime_type),
             }
-            data = {
+            dictation_data = {
                 "model": self._cfg.whisper_model,
-                "response_format": "verbose_json",
+                "language": "auto",
+                "style": "clean",
             }
             resp = await self._client.post(
-                url,
+                dictation_url,
                 files=files,
-                data=data,
+                data=dictation_data,
                 headers={"X-Client-Id": "mypai"},
                 timeout=self._cfg.whisper_timeout_seconds,
             )
+            used_legacy_stt = False
+            if resp.status_code in (404, 405, 501):
+                log.warning(
+                    "Router %s returned HTTP %s; falling back to %s",
+                    dictation_url,
+                    resp.status_code,
+                    fallback_url,
+                )
+                used_legacy_stt = True
+                resp = await self._client.post(
+                    fallback_url,
+                    files=files,
+                    data={
+                        "model": self._cfg.whisper_model,
+                        "response_format": "verbose_json",
+                    },
+                    headers={"X-Client-Id": "mypai"},
+                    timeout=self._cfg.whisper_timeout_seconds,
+                )
+
             resp.raise_for_status()
             body = resp.json()
             transcript = str(body.get("text") or "").strip()
-            duration = body.get("duration")
+            stt_raw = str(body.get("raw_text") or transcript).strip()
+            cleanup_fallback = bool(body.get("cleanup_fallback", False)) or used_legacy_stt
+            duration = (
+                body.get("duration_s")
+                if body.get("duration_s") is not None
+                else body.get("duration")
+            )
             dur_float = float(duration) if duration is not None else None
+            if stt_raw and stt_raw != transcript:
+                log.info(
+                    "Voice note %s cleaned via /v1/audio/dictations (raw=%r -> clean=%r)",
+                    staged.file_path.name,
+                    stt_raw[:200],
+                    transcript[:200],
+                )
+            elif cleanup_fallback:
+                log.info(
+                    "Voice note %s used raw STT transcript (cleanup_fallback=true): %r",
+                    staged.file_path.name,
+                    stt_raw[:200],
+                )
             header = f"[Dictated via Signal voice note ({format_duration_mmss(dur_float)}, Whisper transcript)]"
             return TranscriptionResult(
                 ok=True,
@@ -213,9 +257,11 @@ class MediaPipeline:
                 raw_text=transcript,
                 duration_seconds=dur_float,
                 file_path=staged.file_path,
+                stt_raw_text=stt_raw,
+                cleanup_fallback=cleanup_fallback,
             )
         except Exception as exc:
-            log.warning("Whisper transcription failed for %s: %s", staged.file_path, exc)
+            log.warning("Voice note transcription failed for %s: %s", staged.file_path, exc)
             return TranscriptionResult(
                 ok=False,
                 formatted_text="",

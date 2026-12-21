@@ -28,7 +28,16 @@ def test_local_media_bin_help() -> None:
         [sys.executable, str(LOCAL_MEDIA_BIN), "--help"], capture_output=True, text=True
     )
     assert res.returncode == 0
-    for sub in ("transcribe", "speak", "embed", "image", "extract", "models"):
+    for sub in (
+        "transcribe",
+        "dictate",
+        "briefing",
+        "speak",
+        "embed",
+        "image",
+        "extract",
+        "models",
+    ):
         assert sub in res.stdout
 
 
@@ -231,3 +240,181 @@ def test_local_media_cli_all_subcommands(
     )
     assert rc == 0
     assert capsys.readouterr().out.strip().splitlines() == ["whisper-1", "kokoro"]
+
+
+def test_local_media_dictate_file_and_stdin(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.delenv("PRINCIPAL_GATEWAY_TOKEN", raising=False)
+    audio = tmp_path / "dict.wav"
+    audio.write_bytes(b"RIFF....WAVEfmt ")
+    seen: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(
+            {
+                "path": request.url.path,
+                "client_id": request.headers.get("x-client-id"),
+                "body": request.content,
+            }
+        )
+        if request.url.path.endswith("/audio/dictations"):
+            return httpx.Response(
+                200,
+                json={
+                    "raw_text": "uh hello my pai",
+                    "text": "Hello MyPAI.",
+                    "language": "en",
+                    "duration_s": 1.2,
+                    "stt_ms": 45,
+                    "cleanup_ms": 80,
+                    "model_stt": "parakeet-tdt-0.6b-v3",
+                    "model_cleanup": "nanbeige4.3-3b",
+                },
+            )
+        return httpx.Response(404)
+
+    # 1. File input (plain output)
+    rc = local_media.main(
+        [
+            "dictate",
+            str(audio),
+            "--language",
+            "en",
+            "--style",
+            "clean",
+            "--vocabulary",
+            "MyPAI",
+            "--client-id",
+            "omp",
+        ],
+        http_client=_mock_async_client(handler),
+        output_dir=tmp_path,
+    )
+    assert rc == 0
+    assert capsys.readouterr().out.strip() == "Hello MyPAI."
+    assert seen[-1]["path"] == "/v1/audio/dictations"
+    assert b"MyPAI" in seen[-1]["body"]
+
+    # 2. Stdin '-' input with --json
+    rc = local_media.main(
+        ["dictate", "-", "--language", "de", "--style", "notes", "--json"],
+        http_client=_mock_async_client(handler),
+        output_dir=tmp_path,
+        stdin_bytes=b"RIFF....WAVEfmt ",
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["text"] == "Hello MyPAI."
+    assert payload["raw_text"] == "uh hello my pai"
+    assert payload["audio_path"] == "-"
+    assert payload["call_id"].startswith("CL-")
+
+
+def test_local_media_briefing_solo_and_dialogue_and_dag_wiring(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.delenv("PRINCIPAL_GATEWAY_TOKEN", raising=False)
+    chat_requests: list[dict[str, Any]] = []
+    tts_requests: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/chat/completions"):
+            body = json.loads(request.content.decode("utf-8"))
+            chat_requests.append(body)
+            is_dialogue = "[voice:" in body["messages"][0]["content"]
+            content = (
+                "[voice:df_victoria] Guten Morgen! [pause:350ms] [voice:dm_martin] Alles bereit."
+                if is_dialogue
+                else "<think>plan</think>Good morning. All systems are healthy."
+            )
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": {"role": "assistant", "content": content}}],
+                    "usage": {"prompt_tokens": 20, "completion_tokens": 15},
+                },
+            )
+        if request.url.path.endswith("/audio/speech"):
+            body = json.loads(request.content.decode("utf-8"))
+            tts_requests.append(body)
+            return httpx.Response(200, content=b"ID3_FAKE_BRIEFING_AUDIO")
+        return httpx.Response(404)
+
+    # 1. Solo EN briefing from markdown file
+    md_file = tmp_path / "digest.md"
+    md_file.write_text("# Morning Digest\n- All tests pass.\n", encoding="utf-8")
+    out_mp3 = tmp_path / "morning.mp3"
+    rc = local_media.main(
+        [
+            "briefing",
+            "-f",
+            str(md_file),
+            "--lang",
+            "en",
+            "--style",
+            "solo",
+            "--format",
+            "mp3",
+            "-o",
+            str(out_mp3),
+        ],
+        http_client=_mock_async_client(handler),
+        output_dir=tmp_path,
+    )
+    assert rc == 0
+    assert capsys.readouterr().out.strip() == str(out_mp3.resolve())
+    assert out_mp3.read_bytes() == b"ID3_FAKE_BRIEFING_AUDIO"
+    assert chat_requests[-1]["model"] == "qwen3.8-flash-next"
+    assert chat_requests[-1]["chat_template_kwargs"]["enable_thinking"] is False
+    assert tts_requests[-1]["voice"] == "af_heart"
+    assert tts_requests[-1]["response_format"] == "mp3"
+    assert "<think>" not in tts_requests[-1]["input"]
+
+    # 2. Dialogue DE briefing from stdin with --voices & --json
+    out_opus = tmp_path / "briefing_de.opus"
+    rc = local_media.main(
+        [
+            "briefing",
+            "-",
+            "--lang",
+            "de",
+            "--style",
+            "dialogue",
+            "--voices",
+            "df_victoria,dm_martin",
+            "--format",
+            "opus",
+            "-o",
+            str(out_opus),
+            "--json",
+        ],
+        http_client=_mock_async_client(handler),
+        output_dir=tmp_path,
+        stdin_text="Für heute stehen zwei wichtige Aufgaben an.",
+    )
+    assert rc == 0
+    res_json = json.loads(capsys.readouterr().out)
+    assert res_json["output_path"] == str(out_opus.resolve())
+    assert res_json["language"] == "de"
+    assert res_json["style"] == "dialogue"
+    assert res_json["voices"] == ["df_victoria", "dm_martin"]
+    assert res_json["response_format"] == "opus"
+    assert "[voice:df_victoria]" in res_json["script"]
+    assert "[voice:dm_martin]" in res_json["script"]
+    assert tts_requests[-1]["voice"] == "df_victoria"
+    assert tts_requests[-1]["language"] == "de"
+    assert tts_requests[-1]["response_format"] == "opus"
+
+    # 3. Verify Dagu multimodal-ingest.yaml wires MODE=briefing / SPEAK=true to local-media briefing (zero podcastfy)
+    dag_text = (REPO_ROOT / "workflows" / "dagu" / "dags" / "multimodal-ingest.yaml").read_text(
+        encoding="utf-8"
+    )
+    assert "local-media briefing" in dag_text
+    assert 'MODE}" = "briefing"' in dag_text
+    assert 'SPEAK}" = "true"' in dag_text
+    assert "podcastfy" not in dag_text.lower()
