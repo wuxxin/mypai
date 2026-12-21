@@ -12,7 +12,7 @@
   ];
 
   const themeOptions: Array<{ key: ColorSchemePreference; label: string }> = [
-    { key: 'system', label: 'System' },
+    { key: 'system', label: 'Auto' },
     { key: 'light', label: 'Light' },
     { key: 'dark', label: 'Dark' },
   ];
@@ -76,7 +76,7 @@
 
   function themeTooltip(key: ColorSchemePreference): string {
     if (key === 'system') {
-      return `System theme (currently ${themeStore.systemDark ? 'dark' : 'light'})`;
+      return `System theme (Auto — currently ${themeStore.systemDark ? 'dark' : 'light'})`;
     }
     return key === 'light' ? 'Light theme' : 'Dark theme';
   }
@@ -278,11 +278,11 @@
         </button>
       </div>
 
-      <!-- 3-State Color-Scheme Switcher: System | Light | Dark -->
+      <!-- 3-State Color-Scheme Switcher: Auto | Light | Dark -->
       <div
         role="group"
         aria-label="Color scheme"
-        class="inline-flex items-center rounded-lg border border-slate-300 bg-slate-100 p-0.5 dark:border-slate-700/90 dark:bg-slate-900"
+        class="inline-flex items-center gap-0.5 rounded-lg border border-slate-300 bg-slate-100 p-0.5 dark:border-slate-700/90 dark:bg-slate-900"
       >
         {#each themeOptions as opt (opt.key)}
           <button
@@ -291,7 +291,7 @@
             aria-pressed={themeStore.preference === opt.key}
             aria-label={themeTooltip(opt.key)}
             title={themeTooltip(opt.key)}
-            class="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[11px] font-medium transition {themeStore.preference ===
+            class="inline-flex min-h-[28px] items-center gap-1.5 rounded-md px-2 py-1 text-[11px] font-medium transition {themeStore.preference ===
             opt.key
               ? 'bg-white text-sky-700 shadow-xs ring-1 ring-slate-200 dark:bg-slate-800 dark:text-sky-200 dark:ring-slate-700'
               : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'}"
@@ -324,13 +324,14 @@
         {/each}
       </div>
 
-      <!-- System Drawer Toggle -->
+      <!-- Host & System Diagnostics Drawer Toggle -->
       <button
         type="button"
         onclick={() => (appStore.drawerOpen ? appStore.closeDrawer() : appStore.openDrawer())}
         aria-expanded={appStore.drawerOpen}
         aria-controls="system-drawer"
-        class="inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition {appStore.drawerOpen
+        title="Open Host & System Diagnostics Drawer"
+        class="inline-flex min-h-[28px] items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition {appStore.drawerOpen
           ? 'border-sky-500/60 bg-sky-500/15 text-sky-700 dark:bg-sky-500/20 dark:text-sky-100'
           : 'border-slate-300 bg-white text-slate-700 hover:border-slate-400 hover:bg-slate-100 dark:border-slate-700/90 dark:bg-slate-900 dark:text-slate-200 dark:hover:border-slate-600 dark:hover:bg-slate-800'}"
       >
@@ -344,10 +345,12 @@
           stroke-linejoin="round"
           aria-hidden="true"
         >
-          <rect width="18" height="18" x="3" y="3" rx="2" />
-          <path d="M15 3v18" />
+          <rect width="20" height="8" x="2" y="2" rx="2" ry="2" />
+          <rect width="20" height="8" x="2" y="14" rx="2" ry="2" />
+          <line x1="6" x2="6.01" y1="6" y2="6" />
+          <line x1="6" x2="6.01" y1="18" y2="18" />
         </svg>
-        <span class="hidden sm:inline">System</span>
+        <span class="hidden sm:inline">Host</span>
       </button>
     </div>
   </div>

@@ -5,6 +5,7 @@
     getCardWaitBadge,
     getColumnWaitSummary,
     groupCardsByColumn,
+    shouldCompactBoardColumn,
   } from '../lib/board';
   import { fmtRelativeTime } from '../lib/format';
   import { appStore } from '../lib/store.svelte';
@@ -15,6 +16,8 @@
   let subTab = $state<'kanban' | 'calibration'>('kanban');
   let scopeFilter = $state<'all' | BoardPrivacyScope>('all');
   let showNewCardModal = $state<boolean>(false);
+  let showEmptyColumns = $state<boolean>(false);
+  let expandedEmptyCols = $state<Record<string, boolean>>({});
   let nowMs = $state<number>(Date.now());
 
   $effect(() => {
@@ -40,6 +43,17 @@
   const visibleColumns = $derived(
     BOARD_COLUMNS.filter((col) => !col.hideWhenEmpty || grouped[col.key].length > 0),
   );
+  const compactColMap = $derived(
+    Object.fromEntries(
+      visibleColumns.map((col) => [
+        col.key,
+        shouldCompactBoardColumn(col.key, grouped[col.key].length, {
+          showAllEmpty: showEmptyColumns,
+          expandedEmptyCols,
+        }),
+      ]),
+    ),
+  );
   const columnWaitMap = $derived(
     Object.fromEntries(
       visibleColumns.map((col) => [
@@ -51,6 +65,30 @@
   const cardWaitMap = $derived(
     Object.fromEntries(cards.map((card) => [card.id, getCardWaitBadge(card, nowMs)])),
   );
+
+  function toggleEmptyColumn(colKey: string): void {
+    expandedEmptyCols = {
+      ...expandedEmptyCols,
+      [colKey]: !expandedEmptyCols[colKey],
+    };
+  }
+
+  function handleNewCardKeydown(ev: KeyboardEvent): void {
+    if (
+      ev.key === 'Escape' &&
+      showNewCardModal &&
+      !appStore.selectedBoardCardId &&
+      !appStore.planModalOpen
+    ) {
+      showNewCardModal = false;
+    }
+  }
+
+  function handleNewCardBackdropClick(ev: MouseEvent): void {
+    if (ev.target === ev.currentTarget) {
+      showNewCardModal = false;
+    }
+  }
 
   const RUNNING_COLUMNS = new Set(['planning', 'building', 'verifying']);
 
@@ -142,6 +180,18 @@
       </div>
 
       {#if subTab === 'kanban'}
+        <button
+          type="button"
+          onclick={() => (showEmptyColumns = !showEmptyColumns)}
+          aria-pressed={showEmptyColumns}
+          title={showEmptyColumns ? 'Auto-compact empty columns' : 'Expand all empty columns'}
+          class="rounded-lg border px-2.5 py-1.5 text-xs font-medium transition {showEmptyColumns
+            ? 'border-sky-500/60 bg-sky-500/10 text-sky-700 dark:bg-sky-500/20 dark:text-sky-200'
+            : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800'}"
+        >
+          {showEmptyColumns ? 'Compact Empty' : 'Show Empty'}
+        </button>
+
         <select
           aria-label="Filter by privacy scope"
           bind:value={scopeFilter}
@@ -169,6 +219,23 @@
     <!-- Horizontal Scrollable Kanban Columns -->
     <div class="thin-scroll flex gap-3 overflow-x-auto pb-4">
       {#each visibleColumns as col (col.key)}
+        {#if compactColMap[col.key]}
+          <button
+            type="button"
+            onclick={() => toggleEmptyColumn(col.key)}
+            title={`Expand empty ${col.label} column`}
+            aria-label={`Expand empty ${col.label} column`}
+            class="flex min-h-[220px] w-[52px] shrink-0 flex-col items-center justify-between rounded-xl border border-slate-200 bg-slate-100/65 px-1 py-3 text-slate-500 transition hover:border-sky-500/50 hover:bg-slate-100 hover:text-slate-800 dark:border-slate-800/80 dark:bg-slate-900/45 dark:text-slate-400 dark:hover:border-slate-700 dark:hover:bg-slate-900 dark:hover:text-slate-200"
+          >
+            <span class="rounded-full bg-slate-200/90 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-600 dark:bg-slate-800 dark:text-slate-400">
+              0
+            </span>
+            <span class="my-2 [writing-mode:vertical-rl] rotate-180 whitespace-nowrap text-[11px] font-medium tracking-wide">
+              {col.label}
+            </span>
+            <span class="text-[11px] opacity-60">+</span>
+          </button>
+        {:else}
         <div
           class="flex w-72 shrink-0 flex-col rounded-xl border {columnIsRunning(col.key)
             ? 'border-emerald-500/50 bg-emerald-500/[0.04] dark:bg-emerald-500/[0.06]'
@@ -186,6 +253,16 @@
               <span>{col.label}</span>
             </span>
             <div class="flex items-center gap-1.5">
+              {#if grouped[col.key].length === 0 && col.key !== 'review' && !showEmptyColumns}
+                <button
+                  type="button"
+                  onclick={() => toggleEmptyColumn(col.key)}
+                  title={`Collapse ${col.label}`}
+                  class="rounded px-1.5 py-0.5 text-[10px] text-slate-500 hover:bg-slate-200/80 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                >
+                  −
+                </button>
+              {/if}
               {#if columnWaitMap[col.key]}
                 <span
                   class="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold {columnWaitMap[
@@ -307,10 +384,13 @@
             {/if}
           </div>
         </div>
+        {/if}
       {/each}
     </div>
   {/if}
 </section>
+
+<svelte:window onkeydown={handleNewCardKeydown} />
 
 <!-- Card Detail Drawer/Modal -->
 <BoardCardDetailModal />
@@ -321,6 +401,9 @@
     role="dialog"
     aria-modal="true"
     aria-labelledby="new-card-title"
+    tabindex="-1"
+    onclick={handleNewCardBackdropClick}
+    onkeydown={handleNewCardKeydown}
     class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-4 backdrop-blur-sm dark:bg-slate-950/80"
   >
     <form

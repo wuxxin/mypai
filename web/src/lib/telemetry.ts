@@ -168,7 +168,20 @@ const INACTIVE_AGENT_STATUSES = new Set([
 ]);
 
 const BUSY_AGENT_STATUSES = new Set(['running', 'busy', 'working']);
+const ACTIVE_AGENT_STATUSES = new Set(['active', 'ready', 'awake']);
 const IN_FLIGHT_BOARD_STATUSES = new Set(['planning', 'building', 'verifying', 'shipping']);
+
+export type SessionStatusTone = 'running' | 'active' | 'idle';
+
+export function classifySessionStatus(ag: {
+  busy?: boolean;
+  status?: string | null;
+}): SessionStatusTone {
+  const st = String(ag.status ?? '').toLowerCase();
+  if (Boolean(ag.busy) || BUSY_AGENT_STATUSES.has(st)) return 'running';
+  if (ACTIVE_AGENT_STATUSES.has(st)) return 'active';
+  return 'idle';
+}
 
 function clampNonNegInt(val: unknown): number {
   const num = Number(val);

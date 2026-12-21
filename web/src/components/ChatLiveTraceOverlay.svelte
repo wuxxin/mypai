@@ -53,7 +53,7 @@
   >
     <div class="flex flex-wrap items-center gap-2">
       <span class="text-xs font-semibold text-slate-800 dark:text-slate-100">
-        Live Trace
+        Tools &amp; Thinking
       </span>
 
       {#if isStreaming}
@@ -135,7 +135,7 @@
     <div class="thin-scroll flex-1 space-y-2.5 overflow-y-auto p-3">
       {#if trace.tools.length === 0 && !trace.thinkingText}
         <div
-          class="rounded-lg border border-dashed border-slate-300 bg-slate-50 px-4 py-4 text-center text-xs text-slate-500 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-400"
+          class="rounded-lg border border-dashed border-slate-300 bg-slate-50 px-4 py-4 text-center text-xs text-slate-600 dark:border-slate-700/80 dark:bg-slate-950/60 dark:text-slate-300"
         >
           Waiting for active turn thinking or tool execution events…
         </div>

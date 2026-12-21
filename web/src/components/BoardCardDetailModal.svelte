@@ -9,7 +9,7 @@
     type BoardDecisionActionId,
     type BoardDecisionTone,
   } from '../lib/board';
-  import { fmtRelativeTime, renderSafeMarkdown } from '../lib/format';
+  import { fmtRelativeTime, renderSafeMarkdown, truncateAtWordBoundary } from '../lib/format';
   import { appStore } from '../lib/store.svelte';
   import type {
     BoardPrivacyScope,
@@ -25,7 +25,9 @@
   let lastDecisionKey = $state<string>('');
   let selectedPackId = $state<string | null>(null);
   let showDiffFrame = $state<boolean>(false);
+  let reasoningExpanded = $state<boolean>(false);
   let editingRouting = $state<boolean>(false);
+  let routingSectionEl = $state<HTMLDivElement | null>(null);
   let draftScope = $state<BoardPrivacyScope>('private_required');
   let draftRoutes = $state<BoardStageRoutes>(defaultStageRoutesForScope('private_required'));
   let confirmDowngrade = $state<boolean>(false);
@@ -50,6 +52,11 @@
   const canSubmit = $derived(
     canSubmitBoardDecision(activeDecision, decisionNote) && !submittingDecision,
   );
+  const activeReasoningPreview = $derived(
+    activePack?.validity_json?.reasoning
+      ? truncateAtWordBoundary(activePack.validity_json.reasoning, 260)
+      : null,
+  );
 
   $effect(() => {
     if (card) {
@@ -58,6 +65,7 @@
       confirmDowngrade = false;
       selectedPackId = packs[0]?.id ?? null;
       showDiffFrame = false;
+      reasoningExpanded = false;
       const nextKey = `${card.id}:${card.status}:${card.plan_approved}:${card.needs_plan_approval}`;
       if (nextKey !== lastDecisionKey) {
         lastDecisionKey = nextKey;
@@ -177,8 +185,21 @@
     }
   }
 
+  function toggleRoutingEditor(): void {
+    editingRouting = !editingRouting;
+    if (editingRouting) {
+      routingSectionEl?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+  }
+
   function handleKeydown(ev: KeyboardEvent): void {
-    if (ev.key === 'Escape' && appStore.selectedBoardCardId) {
+    if (ev.key === 'Escape' && appStore.selectedBoardCardId && !appStore.planModalOpen) {
+      appStore.closeBoardCard();
+    }
+  }
+
+  function handleBackdropClick(ev: MouseEvent): void {
+    if (ev.target === ev.currentTarget) {
       appStore.closeBoardCard();
     }
   }
@@ -191,10 +212,13 @@
     role="dialog"
     aria-modal="true"
     aria-label="Work Board card detail"
+    tabindex="-1"
+    onclick={handleBackdropClick}
+    onkeydown={handleKeydown}
     class="fixed inset-0 z-50 flex justify-end bg-slate-900/40 backdrop-blur-sm dark:bg-slate-950/75"
   >
     <div
-      class="flex h-full w-full max-w-4xl flex-col border-l border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-slate-900"
+      class="flex h-full w-full max-w-5xl flex-col border-l border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-slate-900"
     >
       <!-- Modal Header -->
       <div class="flex items-start justify-between gap-3 border-b border-slate-200 px-5 py-3.5 dark:border-slate-800">
@@ -259,33 +283,11 @@
         {#if appStore.boardCardDetailLoading && !card}
           <p class="text-sm text-slate-600 dark:text-slate-400">Loading card details…</p>
         {:else if card}
-          <!-- Unified Decision & Card Utilities -->
-          <div class="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-3.5 dark:border-slate-800 dark:bg-slate-950/60">
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              <div class="text-xs font-semibold text-slate-800 dark:text-slate-200">
-                {activeDecision ? 'Decision' : 'Card Actions'}
-              </div>
-              <div class="flex items-center gap-2">
-                <button
-                  type="button"
-                  onclick={() => (editingRouting = !editingRouting)}
-                  class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
-                >
-                  {editingRouting ? 'Cancel Routing Edit' : 'Edit Privacy / Routes'}
-                </button>
-
-                <button
-                  type="button"
-                  onclick={() => void appStore.deleteCard(card.id)}
-                  class="rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1.5 text-xs text-rose-700 hover:bg-rose-500/20 dark:text-rose-200"
-                >
-                  Delete
-                </button>
-              </div>
-            </div>
-
-            {#if activeDecision}
-              <div class="space-y-2.5 border-t border-slate-200/80 pt-3 dark:border-slate-800/80">
+          <!-- Unified Decision -->
+          {#if activeDecision}
+            <div class="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-3.5 dark:border-slate-800 dark:bg-slate-950/60">
+              <div class="text-xs font-semibold text-slate-800 dark:text-slate-200">Decision</div>
+              <div class="space-y-2.5">
                 <div>
                   <label
                     for="board-decision-action"
@@ -359,11 +361,14 @@
                   </button>
                 </div>
               </div>
-            {/if}
-          </div>
+            </div>
+          {/if}
 
           <!-- Per-Stage Route Summary / Editor -->
-          <div class="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 dark:border-slate-800 dark:bg-slate-950/50">
+          <div
+            bind:this={routingSectionEl}
+            class="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 dark:border-slate-800 dark:bg-slate-950/50"
+          >
             <div class="mb-2 text-xs font-semibold text-slate-700 dark:text-slate-300">
               Per-Stage Hybrid Routing
             </div>
@@ -500,6 +505,7 @@
                       onclick={() => {
                         selectedPackId = pack.id;
                         showDiffFrame = false;
+                        reasoningExpanded = false;
                       }}
                       class="rounded border px-2 py-0.5 font-mono text-[11px] {activePack?.id ===
                       pack.id
@@ -554,10 +560,23 @@
                   {/if}
                 </div>
 
-                {#if activePack.validity_json?.reasoning}
-                  <div class="rounded-lg border border-slate-200 bg-white p-2.5 text-xs text-slate-700 dark:border-slate-800 dark:bg-slate-900/70 dark:text-slate-300">
+                {#if activeReasoningPreview}
+                  <div class="rounded-lg border border-slate-200 bg-white p-2.5 text-xs leading-relaxed text-slate-700 dark:border-slate-800 dark:bg-slate-900/70 dark:text-slate-300">
                     <span class="font-semibold text-sky-700 dark:text-sky-300">Validity Gate Reasoning:</span>
-                    {activePack.validity_json.reasoning}
+                    <span>
+                      {reasoningExpanded
+                        ? activePack.validity_json?.reasoning
+                        : activeReasoningPreview.text}
+                    </span>
+                    {#if activeReasoningPreview.truncated}
+                      <button
+                        type="button"
+                        onclick={() => (reasoningExpanded = !reasoningExpanded)}
+                        class="ml-1.5 text-[11px] font-medium text-sky-700 hover:underline dark:text-sky-300"
+                      >
+                        {reasoningExpanded ? 'Show less' : 'Show more'}
+                      </button>
+                    {/if}
                   </div>
                 {/if}
 
@@ -593,7 +612,7 @@
                       src={boardEvidenceDiffUrl(card.id, activePack.id)}
                       sandbox="allow-scripts"
                       referrerpolicy="no-referrer"
-                      class="h-[520px] w-full border-0 bg-white dark:bg-slate-950"
+                      class="h-[560px] max-h-[68vh] w-full border-0 bg-white dark:bg-slate-950"
                     ></iframe>
                   {/if}
                 </div>
@@ -635,7 +654,9 @@
                       <code class="text-[11px] text-sky-700 dark:text-sky-300">{ev.event_type}</code>
                       <span class="ml-1.5 text-slate-500 dark:text-slate-400">by {ev.actor}</span>
                     </span>
-                    <span class="text-[11px] text-slate-500">{fmtRelativeTime(ev.created_at)}</span>
+                    <span class="text-[11px] text-slate-500 dark:text-slate-400">
+                      {fmtRelativeTime(ev.created_at)}
+                    </span>
                   </div>
                 {/each}
               </div>
@@ -643,6 +664,32 @@
           {/if}
         {/if}
       </div>
+
+      <!-- Dedicated Card Management Footer -->
+      {#if card}
+        <div class="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 bg-slate-50/90 px-5 py-2.5 dark:border-slate-800 dark:bg-slate-950/80">
+          <div class="flex flex-wrap items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+            <code class="font-mono">{card.id}</code>
+            <span>· updated {fmtRelativeTime(card.updated_at)}</span>
+          </div>
+          <div class="flex items-center gap-2">
+            <button
+              type="button"
+              onclick={toggleRoutingEditor}
+              class="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+            >
+              {editingRouting ? 'Cancel Routing Edit' : 'Edit Privacy / Routes'}
+            </button>
+            <button
+              type="button"
+              onclick={() => void appStore.deleteCard(card.id)}
+              class="rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1 text-xs font-medium text-rose-700 hover:bg-rose-500/20 dark:text-rose-200"
+            >
+              Delete
+            </button>
+          </div>
+        </div>
+      {/if}
     </div>
   </div>
 {/if}

@@ -345,7 +345,7 @@
           disabled={appStore.capturingScreen}
           onclick={() => void appStore.triggerCaptureScreen()}
           title="Capture interactive GNOME screenshot and attach AT-<id>"
-          class="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 px-2.5 py-1 text-xs font-medium text-sky-700 hover:bg-sky-500/20 disabled:opacity-50 dark:bg-sky-500/15 dark:text-sky-100 dark:hover:bg-sky-500/25"
+          class="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-slate-50 px-2.5 py-1 text-xs text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800/90 dark:text-slate-200 dark:hover:bg-slate-700"
         >
           <span>📷</span>
           <span>{appStore.capturingScreen ? 'Capturing…' : 'Capture Screen'}</span>

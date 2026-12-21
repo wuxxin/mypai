@@ -1,5 +1,10 @@
 <script lang="ts">
-  import { fmtRelativeTime, renderSafeMarkdown, shortHandle } from '../lib/format';
+  import {
+    fmtRelativeTime,
+    renderSafeMarkdown,
+    shortHandle,
+    truncateSafeMarkdown,
+  } from '../lib/format';
   import { appStore } from '../lib/store.svelte';
   import type { AttentionItem, BoardRevisionKind, UiSurface } from '../lib/types';
   import UiSurfaceRenderer from './UiSurfaceRenderer.svelte';
@@ -9,10 +14,16 @@
   let askSelected = $state<Record<string, string[]>>({});
   let boardFeedback = $state<Record<string, string>>({});
   let boardRevKind = $state<Record<string, BoardRevisionKind>>({});
+  let expandedSummaries = $state<Record<string, boolean>>({});
   let showHistory = $state<boolean>(false);
 
   const items = $derived(appStore.attention?.items ?? []);
   const recentHistory = $derived(appStore.overview?.recent_history ?? []);
+  const summaryPreviewMap = $derived(
+    Object.fromEntries(
+      items.map((item) => [item.id, truncateSafeMarkdown(item.summary ?? '', 420)]),
+    ),
+  );
 
   const surfaceByRequestId = $derived.by(() => {
     const map = new Map<string, UiSurface>();
@@ -228,10 +239,29 @@
             </div>
           </div>
 
-          <!-- Summary body (sanitized markdown) -->
+          <!-- Summary body (sanitized markdown with safe backtick-aware truncation) -->
           {#if item.summary}
-            <div class="md-prose mt-3 rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-800/80 dark:bg-slate-950/50">
-              {@html renderSafeMarkdown(item.summary)}
+            <div class="mt-3 rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-800/80 dark:bg-slate-950/50">
+              <div class="md-prose">
+                {@html renderSafeMarkdown(
+                  expandedSummaries[item.id]
+                    ? item.summary
+                    : (summaryPreviewMap[item.id]?.text ?? item.summary),
+                )}
+              </div>
+              {#if summaryPreviewMap[item.id]?.truncated}
+                <button
+                  type="button"
+                  onclick={() =>
+                    (expandedSummaries = {
+                      ...expandedSummaries,
+                      [item.id]: !expandedSummaries[item.id],
+                    })}
+                  class="mt-2 text-[11px] font-medium text-sky-700 hover:underline dark:text-sky-300"
+                >
+                  {expandedSummaries[item.id] ? 'Show less' : 'Show full summary'}
+                </button>
+              {/if}
             </div>
           {/if}
 

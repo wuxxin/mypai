@@ -428,3 +428,24 @@ export function getColumnWaitSummary(
   const label = anyError ? 'Needs Attention' : anyEscalated ? 'Hanging' : 'Waiting';
   return { count: cards.length, severity, label };
 }
+
+export function shouldCompactBoardColumn(
+  colKey: BoardColumnKey,
+  cardCount: number,
+  opts?: {
+    showAllEmpty?: boolean;
+    expandedEmptyCols?: ReadonlySet<string> | Record<string, boolean>;
+  },
+): boolean {
+  if (colKey === 'review' || cardCount > 0 || opts?.showAllEmpty) {
+    return false;
+  }
+  const expanded = opts?.expandedEmptyCols;
+  if (expanded && 'has' in expanded && typeof expanded.has === 'function') {
+    return !expanded.has(colKey);
+  }
+  if (expanded && typeof expanded === 'object') {
+    return !(expanded as Record<string, boolean>)[colKey];
+  }
+  return true;
+}

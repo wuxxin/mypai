@@ -6,6 +6,7 @@ import {
   getCardWaitBadge,
   getColumnWaitSummary,
   resolveBoardDecisionOption,
+  shouldCompactBoardColumn,
 } from '../src/lib/board';
 
 describe('board decision helpers', () => {
@@ -308,5 +309,19 @@ describe('board review & plan approval waiting badges', () => {
       nowMs,
     );
     expect(planSummary).toEqual({ count: 1, severity: 'amber', label: 'Waiting' });
+  });
+
+  test('shouldCompactBoardColumn compacts empty non-review columns unless expanded or showAllEmpty', () => {
+    expect(shouldCompactBoardColumn('backlog', 0)).toBe(true);
+    expect(shouldCompactBoardColumn('verifying', 0)).toBe(true);
+    expect(shouldCompactBoardColumn('review', 0)).toBe(false);
+    expect(shouldCompactBoardColumn('backlog', 2)).toBe(false);
+    expect(shouldCompactBoardColumn('backlog', 0, { showAllEmpty: true })).toBe(false);
+    expect(
+      shouldCompactBoardColumn('backlog', 0, { expandedEmptyCols: { backlog: true } }),
+    ).toBe(false);
+    expect(
+      shouldCompactBoardColumn('backlog', 0, { expandedEmptyCols: new Set(['backlog']) }),
+    ).toBe(false);
   });
 });

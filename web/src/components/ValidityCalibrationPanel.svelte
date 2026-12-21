@@ -118,7 +118,13 @@
   <div class="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900/70">
     <div class="flex items-center justify-between text-xs">
       <span class="font-medium text-slate-800 dark:text-slate-200">
-        Low-Risk `approve` Precision Progress
+        Low-Risk
+        <code
+          class="mx-0.5 rounded border border-slate-200 bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] text-sky-700 dark:border-slate-700 dark:bg-slate-800 dark:text-sky-300"
+        >
+          approve
+        </code>
+        Precision Progress
       </span>
       <span class="font-mono text-slate-700 dark:text-slate-300">
         {summary.lowRiskPrecisionPct !== null ? `${summary.lowRiskPrecisionPct}%` : 'No decided samples'}

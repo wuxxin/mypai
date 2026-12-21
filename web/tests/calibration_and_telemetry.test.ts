@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { summarizeCalibration } from '../src/lib/calibration';
 import {
   buildCallTree,
+  classifySessionStatus,
   deriveActiveRunsSummary,
   matchesSessionFilter,
   normalizeOneOffTurn,
@@ -168,5 +169,14 @@ describe('telemetry normalization and call-tree builder', () => {
     expect(fallback.running_turns).toBe(2);
     expect(fallback.active_board_cards).toBe(1);
     expect(fallback.total_running).toBe(3);
+  });
+
+  test('classifySessionStatus distinguishes running, active, and idle sessions cleanly', () => {
+    expect(classifySessionStatus({ busy: true, status: 'idle' })).toBe('running');
+    expect(classifySessionStatus({ busy: false, status: 'working' })).toBe('running');
+    expect(classifySessionStatus({ busy: false, status: 'active' })).toBe('active');
+    expect(classifySessionStatus({ busy: false, status: 'ready' })).toBe('active');
+    expect(classifySessionStatus({ busy: false, status: 'idle' })).toBe('idle');
+    expect(classifySessionStatus({ busy: false, status: 'stopped' })).toBe('idle');
   });
 });

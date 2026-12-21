@@ -115,8 +115,110 @@ export function fmtShortDateTime(iso: string | null | undefined): string {
   });
 }
 
-export function renderSafeMarkdown(markdown: string): string {
+interface MarkdownScanState {
+  openFenceStart: number | null;
+  openInlineStart: number | null;
+}
+
+function scanMarkdownBackticks(text: string, limit: number = text.length): MarkdownScanState {
+  let openFenceStart: number | null = null;
+  let openInlineStart: number | null = null;
+  const end = Math.min(limit, text.length);
+  let i = 0;
+  while (i < end) {
+    if (text.startsWith('```', i)) {
+      if (openInlineStart === null) {
+        openFenceStart = openFenceStart === null ? i : null;
+      }
+      i += 3;
+      continue;
+    }
+    if (text[i] === '`') {
+      if (openFenceStart === null) {
+        openInlineStart = openInlineStart === null ? i : null;
+      }
+      i += 1;
+      continue;
+    }
+    i += 1;
+  }
+  return { openFenceStart, openInlineStart };
+}
+
+/**
+ * Close dangling inline backticks or fenced code blocks left open by upstream truncation
+ * so markdown never leaks raw orphan backticks into rendered HTML.
+ */
+export function balanceMarkdownBackticks(markdown: string): string {
   const raw = String(markdown ?? '');
+  if (!raw) return '';
+  const { openFenceStart, openInlineStart } = scanMarkdownBackticks(raw);
+  let out = raw;
+  if (openInlineStart !== null) {
+    out += '`';
+  }
+  if (openFenceStart !== null) {
+    out += out.endsWith('\n') ? '```' : '\n```';
+  }
+  return out;
+}
+
+/**
+ * Truncate plain text cleanly at a word boundary without splitting words mid-token.
+ */
+export function truncateAtWordBoundary(
+  text: string,
+  maxChars: number,
+): { text: string; truncated: boolean } {
+  const raw = String(text ?? '').trim();
+  if (!raw || raw.length <= maxChars || maxChars <= 0) {
+    return { text: raw, truncated: false };
+  }
+  const slice = raw.slice(0, maxChars);
+  const lastSpace = Math.max(slice.lastIndexOf(' '), slice.lastIndexOf('\n'), slice.lastIndexOf('\t'));
+  const cutoff = lastSpace >= Math.floor(maxChars * 0.5) ? lastSpace : maxChars;
+  const trimmed = raw.slice(0, cutoff).replace(/[\s,;:.\-–—]+$/u, '');
+  return { text: `${trimmed || slice.trimEnd()}…`, truncated: true };
+}
+
+/**
+ * Truncate markdown safely without slicing inside inline backtick spans or fenced blocks,
+ * appending a clean ellipsis and balancing any upstream-truncated backticks.
+ */
+export function truncateSafeMarkdown(
+  markdown: string,
+  maxChars: number = 420,
+): { text: string; truncated: boolean } {
+  const raw = String(markdown ?? '').trim();
+  if (!raw || maxChars <= 0) return { text: '', truncated: false };
+  if (raw.length <= maxChars) {
+    return { text: balanceMarkdownBackticks(raw), truncated: false };
+  }
+
+  const { openFenceStart, openInlineStart } = scanMarkdownBackticks(raw, maxChars);
+  let cutIndex = maxChars;
+  if (openInlineStart !== null && openInlineStart >= Math.floor(maxChars * 0.35)) {
+    cutIndex = openInlineStart;
+  } else if (openFenceStart !== null && openFenceStart >= Math.floor(maxChars * 0.35)) {
+    cutIndex = openFenceStart;
+  } else {
+    const slice = raw.slice(0, maxChars);
+    const lastBreak = Math.max(slice.lastIndexOf(' '), slice.lastIndexOf('\n'), slice.lastIndexOf('\t'));
+    if (lastBreak >= Math.floor(maxChars * 0.55)) {
+      cutIndex = lastBreak;
+    }
+  }
+
+  let head = raw.slice(0, cutIndex).replace(/[\s,;:.\-–—]+$/u, '');
+  if (!head) {
+    head = raw.slice(0, maxChars).trimEnd();
+  }
+  head = balanceMarkdownBackticks(head);
+  return { text: `${head}…`, truncated: true };
+}
+
+export function renderSafeMarkdown(markdown: string): string {
+  const raw = balanceMarkdownBackticks(String(markdown ?? ''));
   if (!raw.trim()) return '';
   const html = marked.parse(raw, { async: false, gfm: true, breaks: true }) as string;
   if (typeof DOMPurify?.sanitize === 'function') {

@@ -9,6 +9,7 @@
   import { appStore } from '../lib/store.svelte';
   import {
     buildCallTree,
+    classifySessionStatus,
     matchesSessionFilter,
     normalizeOneOffTurn,
     normalizeRpcTurn,
@@ -83,13 +84,7 @@
   const devices = $derived(devicesSnap?.devices ?? []);
 
   function isAgentRunning(ag: { busy?: boolean; status?: string }): boolean {
-    const st = String(ag.status ?? '').toLowerCase();
-    return Boolean(ag.busy) || st === 'running' || st === 'busy' || st === 'working';
-  }
-
-  function isAgentReady(ag: { status?: string }): boolean {
-    const st = String(ag.status ?? '').toLowerCase();
-    return st === 'active' || st === 'ready' || st === 'idle' || st === 'awake';
+    return classifySessionStatus(ag) === 'running';
   }
 
   function gpuVramStats(g: GpuTelemetry): { usedMib: number; totalMib: number; pct: number } {
@@ -169,7 +164,18 @@
   }
 
   function handleKeydown(ev: KeyboardEvent): void {
-    if (ev.key === 'Escape' && appStore.drawerOpen) {
+    if (
+      ev.key === 'Escape' &&
+      appStore.drawerOpen &&
+      !appStore.planModalOpen &&
+      !appStore.selectedBoardCardId
+    ) {
+      appStore.closeDrawer();
+    }
+  }
+
+  function handleBackdropClick(ev: MouseEvent): void {
+    if (ev.target === ev.currentTarget) {
       appStore.closeDrawer();
     }
   }
@@ -183,6 +189,9 @@
     role="dialog"
     aria-modal="true"
     aria-label="System Diagnostics Drawer"
+    tabindex="-1"
+    onclick={handleBackdropClick}
+    onkeydown={handleKeydown}
     class="fixed inset-0 z-40 flex justify-end bg-slate-900/40 backdrop-blur-sm dark:bg-slate-950/70"
   >
     <div
@@ -190,23 +199,23 @@
     >
       <!-- Drawer Header -->
       <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-4 py-3 dark:border-slate-800">
+        <h2 class="text-sm font-semibold text-slate-900 dark:text-slate-100">Host &amp; System Drawer</h2>
         <div class="flex items-center gap-2">
-          <h2 class="text-sm font-semibold text-slate-900 dark:text-slate-100">System Drawer</h2>
           <button
             type="button"
             onclick={() => void appStore.refreshOverview(true)}
-            class="rounded-md border border-slate-300 bg-slate-50 px-2 py-0.5 text-[11px] text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:bg-slate-800"
+            class="rounded-lg border border-slate-300 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:bg-slate-800"
           >
             Refresh Host
           </button>
+          <button
+            type="button"
+            onclick={() => appStore.closeDrawer()}
+            class="rounded-lg border border-slate-300 px-2.5 py-1 text-xs text-slate-700 hover:bg-slate-100 hover:text-slate-950 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white"
+          >
+            Close
+          </button>
         </div>
-        <button
-          type="button"
-          onclick={() => appStore.closeDrawer()}
-          class="rounded-lg border border-slate-300 px-2.5 py-1 text-xs text-slate-700 hover:bg-slate-100 hover:text-slate-950 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white"
-        >
-          Close
-        </button>
       </div>
 
       <!-- Drawer Tabs -->
@@ -304,20 +313,24 @@
                           <td class="px-3 py-2 text-slate-700 dark:text-slate-300">{ag.type}</td>
                           <td class="px-3 py-2 text-slate-600 dark:text-slate-400">{ag.llm || '—'}</td>
                           <td class="px-3 py-2">
-                            {#if isAgentRunning(ag)}
+                            {#if classifySessionStatus(ag) === 'running'}
                               <span
-                                class="inline-flex items-center gap-1 rounded-full border border-emerald-500/60 bg-emerald-500/20 px-2 py-0.2 text-[10px] font-semibold text-emerald-700 ring-1 ring-emerald-400/40 shadow-[0_0_12px_rgba(16,185,129,0.28)] dark:text-emerald-300"
+                                class="inline-flex items-center gap-1 rounded-full border border-emerald-500/60 bg-emerald-500/20 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 ring-1 ring-emerald-400/40 shadow-[0_0_12px_rgba(16,185,129,0.28)] dark:text-emerald-300"
                               >
                                 <span class="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400"></span>
                                 <span>{ag.status || 'running'}</span>
                               </span>
-                            {:else}
+                            {:else if classifySessionStatus(ag) === 'active'}
                               <span
-                                class="rounded-full border px-1.5 py-0.2 text-[10px] {isAgentReady(ag)
-                                  ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-200'
-                                  : 'border-slate-300 bg-slate-100 text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'}"
+                                class="rounded-full border border-sky-500/30 bg-sky-500/15 px-2 py-0.5 text-[10px] font-medium text-sky-700 dark:text-sky-300"
                               >
                                 {ag.status}
+                              </span>
+                            {:else}
+                              <span
+                                class="rounded-full border border-slate-300/80 bg-slate-200/80 px-2 py-0.5 text-[10px] font-medium text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-400"
+                              >
+                                {ag.status || 'idle'}
                               </span>
                             {/if}
                           </td>

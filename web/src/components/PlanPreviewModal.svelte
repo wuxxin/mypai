@@ -11,6 +11,12 @@
       appStore.closePlanPreview();
     }
   }
+
+  function handleBackdropClick(ev: MouseEvent): void {
+    if (ev.target === ev.currentTarget) {
+      appStore.closePlanPreview();
+    }
+  }
 </script>
 
 <svelte:window onkeydown={handleKeydown} />
@@ -20,6 +26,9 @@
     role="dialog"
     aria-modal="true"
     aria-labelledby="plan-modal-title"
+    tabindex="-1"
+    onclick={handleBackdropClick}
+    onkeydown={handleKeydown}
     class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-4 backdrop-blur-sm dark:bg-slate-950/80"
   >
     <div

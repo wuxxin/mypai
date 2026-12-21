@@ -6,12 +6,15 @@ import {
   resolveCardColumn,
 } from '../src/lib/board';
 import {
+  balanceMarkdownBackticks,
   fmtCompactNumber,
   fmtDuration,
   fmtMiB,
   renderSafeMarkdown,
   safeAttachmentUrl,
   shortHandle,
+  truncateAtWordBoundary,
+  truncateSafeMarkdown,
 } from '../src/lib/format';
 import { buildHashRoute, buildLoginRedirectUrl, parseHashRoute } from '../src/lib/router';
 import type { BoardCard } from '../src/lib/types';
@@ -110,6 +113,25 @@ describe('formatters & markdown sanitization', () => {
     expect(html).toContain('<strong>world</strong>');
     expect(html).not.toContain('<script');
     expect(html).not.toContain('onerror');
+  });
+
+  test('balanceMarkdownBackticks and truncateSafeMarkdown prevent mid-backtick leakage', () => {
+    expect(balanceMarkdownBackticks('3. Run `python3 -m u')).toBe('3. Run `python3 -m u`');
+    expect(balanceMarkdownBackticks('```bash\nls -la')).toBe('```bash\nls -la\n```');
+
+    const html = renderSafeMarkdown('3. Run `python3 -m u');
+    expect(html).toContain('<code>python3 -m u</code>');
+    expect(html).not.toContain('`');
+
+    const sample = 'Check status then run `python3 -m unittest discover tests` and report back.';
+    const sliced = truncateSafeMarkdown(sample, 34);
+    expect(sliced.truncated).toBe(true);
+    expect(sliced.text).toBe('Check status then run…');
+    expect(sliced.text).not.toContain('`');
+
+    const wordClip = truncateAtWordBoundary('Alpha beta gamma delta epsilon', 18);
+    expect(wordClip.truncated).toBe(true);
+    expect(wordClip.text).toBe('Alpha beta gamma…');
   });
 
   test('compact numbers, MiB, and durations format cleanly', () => {
