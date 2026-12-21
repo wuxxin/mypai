@@ -1,4 +1,4 @@
-"""Security & guardrail tests for /v1/board/*, /internal/board/*, cross-lane & downgrade boundaries."""
+"""Security & guardrail tests for /v1/board/*, /internal/board/*, privacy_scope & downgrade boundaries."""
 
 from __future__ import annotations
 
@@ -13,10 +13,10 @@ from mypai.gateway.api import create_http_app
 from mypai.gateway.board import BoardForbiddenError, BoardService
 from mypai.gateway.board_schemas import (
     BoardCardCreateRequest,
-    BoardLaneChangeRequest,
+    BoardPrivacyScopeUpdateRequest,
     BoardStageCompleteRequest,
 )
-from mypai.gateway.config import BoardConfig, GatewayConfig
+from mypai.gateway.config import BoardConfig, GatewayConfig, ValidityGateConfig
 from mypai.gateway.events import UiEventBus
 from tests.unit.test_board import InMemoryBoardDb
 
@@ -37,11 +37,12 @@ def _build_client(
             local_work_root=tmp_path / "private-lifeos" / "WORK",
             cloud_work_root=tmp_path / "cloud-state" / "work",
             max_attempts=2,
+            validity_gate=ValidityGateConfig(enabled=False),
         ),
     )
     db = InMemoryBoardDb()
     bus = UiEventBus()
-    board = BoardService(cfg, cast(Any, db), event_bus=bus)
+    board = BoardService(cfg, db, event_bus=bus)
     app = create_http_app(
         config=cfg,
         db=cast(Any, db),
@@ -54,7 +55,7 @@ def _build_client(
     return TestClient(app), board, db
 
 
-def test_bearer_auth_enforced_on_v1_and_internal_board_routes(tmp_path: Path) -> None:
+def test_bearer_auth_and_legacy_lane_route_purged(tmp_path: Path) -> None:
     client, _board, _db = _build_client(tmp_path)
 
     # Missing Bearer token -> 401 on both /v1/board/* and /internal/board/*
@@ -74,11 +75,12 @@ def test_bearer_auth_enforced_on_v1_and_internal_board_routes(tmp_path: Path) ->
         == 403
     )
 
-    # Valid Bearer token -> 200
+    # Valid Bearer token -> 200; legacy /lane route is purged (404)
     good_hdr = {"Authorization": "Bearer gw-secret-token"}
     resp = client.get("/v1/board/cards", headers=good_hdr)
     assert resp.status_code == 200
     assert resp.json()["cards"] == []
+    assert client.post("/v1/board/cards/WK-1234/lane", headers=good_hdr, json={}).status_code == 404
 
 
 @pytest.mark.asyncio
@@ -90,7 +92,7 @@ async def test_authorize_stage_fail_fast_guards(tmp_path: Path) -> None:
         BoardCardCreateRequest(
             title="Private LifeOS task",
             description="Sensitive local data",
-            lane="LOCAL",
+            privacy_scope="private_required",
             status="backlog",
         )
     )
@@ -106,14 +108,15 @@ async def test_authorize_stage_fail_fast_guards(tmp_path: Path) -> None:
 
     # Claim card legitimately for plan-local
     await db.claim_next_dispatchable_card(
+        stage="plan",
         from_status="backlog",
         to_status="planning",
-        lane="LOCAL",
+        stage_lane="LOCAL",
         dagu_dag="plan-local",
         dagu_run_id="wb-plan-local-1",
     )
 
-    # 2. Cross-lane (LOCAL card requested by CLOUD DAG) -> hard 403 Forbidden!
+    # 2. Cross-lane (private_required card requested by CLOUD DAG) -> hard 403 Forbidden!
     r_cross = client.post(
         f"/internal/board/cards/{cid}/authorize-stage",
         headers=hdr,
@@ -146,7 +149,7 @@ async def test_authorize_stage_fail_fast_guards(tmp_path: Path) -> None:
     assert r_ok.status_code == 200
     body = r_ok.json()
     assert body["ok"] is True
-    assert str(tmp_path / "private-lifeos" / "WORK" / cid) == body["work_root"]
+    assert str((tmp_path / "private-lifeos" / "WORK" / cid).resolve()) == body["work_root"]
 
     # 6. Build stage checks plan_approved and plan_id token strictly
     await db.update_board_card(
@@ -220,16 +223,15 @@ async def test_authorize_stage_fail_fast_guards(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_local_to_cloud_downgrade_boundary_and_no_symlink_copy(tmp_path: Path) -> None:
+async def test_privacy_scope_downgrade_boundary_and_no_symlink_copy(tmp_path: Path) -> None:
     client, board, db = _build_client(tmp_path)
     hdr = {"Authorization": "Bearer gw-secret-token"}
 
-    # Create LOCAL card + local plan artifact
     local_card = await board.create_card(
         BoardCardCreateRequest(
             title="Private local card",
             description="Only approved spec may copy on downgrade",
-            lane="LOCAL",
+            privacy_scope="private_required",
             status="ideas",
         )
     )
@@ -241,38 +243,56 @@ async def test_local_to_cloud_downgrade_boundary_and_no_symlink_copy(tmp_path: P
     local_plan_path.parent.mkdir(parents=True, exist_ok=True)
     local_plan_path.write_text(json.dumps({"goal": "Test goal"}), encoding="utf-8")
 
-    # 1. Agent API /v1/board/cards/{id}/lane CANNOT downgrade LOCAL -> CLOUD even with confirm_downgrade + spoofed header!
+    # 1. Agent API /privacy-scope CANNOT downgrade private_required -> non_private even with spoofed header!
     r_spoof = client.post(
-        f"/v1/board/cards/{cid}/lane",
+        f"/v1/board/cards/{cid}/privacy-scope",
         headers={**hdr, "X-MyPAI-Source": "principal"},
-        json={"lane": "CLOUD", "confirm_downgrade": True},
+        json={"privacy_scope": "non_private", "confirm_downgrade": True},
     )
     assert r_spoof.status_code == 403
 
-    # 2. Agent API /v1/board/cards/{id}/promote CANNOT downgrade LOCAL -> CLOUD either!
+    # 2. Agent API /promote CANNOT downgrade private_required -> non_private either!
     r_prom_spoof = client.post(
         f"/v1/board/cards/{cid}/promote",
         headers={**hdr, "X-MyPAI-Source": "principal"},
-        json={"lane": "CLOUD", "confirm_downgrade": True},
+        json={"privacy_scope": "non_private", "confirm_downgrade": True},
     )
     assert r_prom_spoof.status_code == 403
 
     # 3. Principal without confirm_downgrade=True is STILL rejected with 403!
     with pytest.raises(BoardForbiddenError):
-        await board.change_lane(
+        await board.update_privacy_scope(
             cid,
-            BoardLaneChangeRequest(lane="CLOUD", confirm_downgrade=False),
+            BoardPrivacyScopeUpdateRequest(privacy_scope="non_private", confirm_downgrade=False),
             actor="principal",
         )
 
-    # 4. Principal WITH confirm_downgrade=True succeeds & copies plain JSON files (NO symlinks!)
-    downgraded = await board.change_lane(
+    # 4. private_required with CLOUD stage_routes rejected with 422!
+    r_bad_routes = client.post(
+        f"/v1/board/cards/{cid}/routing",
+        headers=hdr,
+        json={
+            "privacy_scope": "private_required",
+            "stage_routes": {
+                "intake": {"lane": "LOCAL", "runner": "lifeos-local"},
+                "plan": {"lane": "CLOUD", "runner": "agy"},
+                "build": {"lane": "LOCAL", "runner": "lifeos-local"},
+                "verify": {"lane": "LOCAL", "runner": "lifeos-local"},
+                "ship": {"lane": "LOCAL", "runner": "lifeos-local"},
+            },
+        },
+    )
+    assert r_bad_routes.status_code == 422
+
+    # 5. Principal WITH confirm_downgrade=True succeeds & copies plain JSON files (NO symlinks!)
+    downgraded = await board.update_privacy_scope(
         cid,
-        BoardLaneChangeRequest(lane="CLOUD", confirm_downgrade=True),
+        BoardPrivacyScopeUpdateRequest(privacy_scope="non_private", confirm_downgrade=True),
         actor="principal",
     )
-    assert downgraded["lane"] == "CLOUD"
-    assert downgraded["runner"] == "agy"
+    assert downgraded["privacy_scope"] == "non_private"
+    assert downgraded["stage_routes"]["plan"] == {"lane": "CLOUD", "runner": "agy"}
+    assert downgraded["stage_routes"]["ship"] == {"lane": "LOCAL", "runner": "lifeos-local"}
 
     cloud_root = tmp_path / "cloud-state" / "work" / cid
     cloud_spec = cloud_root / "card-spec.json"
@@ -281,34 +301,35 @@ async def test_local_to_cloud_downgrade_boundary_and_no_symlink_copy(tmp_path: P
     assert cloud_plan.is_file() and not cloud_plan.is_symlink()
     assert json.loads(cloud_plan.read_text(encoding="utf-8")) == {"goal": "Test goal"}
 
-    # 5. Agent API CAN escalate CLOUD -> LOCAL (flips runner to lifeos-local)
+    # 6. Agent API CAN escalate non_private -> private_required (forces ALL stages LOCAL/lifeos-local)
     r_esc = client.post(
-        f"/v1/board/cards/{cid}/lane",
+        f"/v1/board/cards/{cid}/privacy-scope",
         headers=hdr,
-        json={"lane": "LOCAL"},
+        json={"privacy_scope": "private_required"},
     )
     assert r_esc.status_code == 200
     esc_card = r_esc.json()["card"]
-    assert esc_card["lane"] == "LOCAL"
-    assert esc_card["runner"] == "lifeos-local"
+    assert esc_card["privacy_scope"] == "private_required"
+    for stage in ("intake", "plan", "build", "verify", "ship"):
+        assert esc_card["stage_routes"][stage] == {"lane": "LOCAL", "runner": "lifeos-local"}
 
 
 @pytest.mark.asyncio
-async def test_stage_complete_failure_and_intake_cannot_downgrade(tmp_path: Path) -> None:
+async def test_stage_complete_failure_and_intake_privacy_direction(tmp_path: Path) -> None:
     client, board, db = _build_client(tmp_path)
     hdr = {"Authorization": "Bearer gw-secret-token"}
 
-    card = await board.create_card(
+    priv_card = await board.create_card(
         BoardCardCreateRequest(
             title="Raw local idea",
             description="Needs intake classification",
-            lane="LOCAL",
+            privacy_scope="private_required",
             status="ideas",
         )
     )
-    cid = card["id"]
+    cid = priv_card["id"]
 
-    # Automated intake attempting lane="CLOUD" on a LOCAL card MUST keep lane="LOCAL"
+    # Automated intake attempting privacy_scope="non_private" on private_required MUST stay private_required
     await db.update_board_card(
         cid, {"active_dagu_run_id": "wb-intake-1", "active_dagu_dag": "intake-local"}
     )
@@ -321,16 +342,41 @@ async def test_stage_complete_failure_and_intake_cannot_downgrade(tmp_path: Path
             outcome="ok",
             artifacts={
                 "title": "Classified idea",
-                "lane": "CLOUD",
+                "privacy_scope": "non_private",
                 "priority": 180,
                 "risk_level": "high",
             },
         ),
     )
-    assert res_intake["card"]["lane"] == "LOCAL"
+    assert res_intake["card"]["privacy_scope"] == "private_required"
     assert res_intake["card"]["title"] == "Classified idea"
     assert res_intake["card"]["priority"] == 180
     assert res_intake["card"]["risk_level"] == "high"
+
+    # Automated intake CAN escalate non_private -> private_required (forcing all stages LOCAL)
+    pub_card = await board.create_card(
+        BoardCardCreateRequest(
+            title="Seemingly public idea",
+            description="Actually mentions private email",
+            privacy_scope="non_private",
+            status="ideas",
+        )
+    )
+    await db.update_board_card(
+        pub_card["id"], {"active_dagu_run_id": "wb-intake-2", "active_dagu_dag": "intake-local"}
+    )
+    res_esc = await board.complete_stage(
+        pub_card["id"],
+        BoardStageCompleteRequest(
+            stage="intake",
+            lane="LOCAL",
+            dagu_run_id="wb-intake-2",
+            outcome="ok",
+            artifacts={"privacy_scope": "private_required"},
+        ),
+    )
+    assert res_esc["card"]["privacy_scope"] == "private_required"
+    assert res_esc["card"]["stage_routes"]["build"] == {"lane": "LOCAL", "runner": "lifeos-local"}
 
     # Stage-complete failure over HTTP retries then parks blocked at max_attempts=2
     await db.update_board_card(
@@ -344,12 +390,13 @@ async def test_stage_complete_failure_and_intake_cannot_downgrade(tmp_path: Path
             "lane": "LOCAL",
             "dagu_run_id": "wb-fail-1",
             "outcome": "fail",
-            "error": "LLM timeout",
+            "error": "LLM timeout [failed_steps=generate_plan]",
         },
     )
     assert r1.status_code == 200
     assert r1.json()["card"]["status"] == "backlog"
     assert r1.json()["card"]["attempt_count"] == 1
+    assert "generate_plan" in r1.json()["card"]["last_error"]
 
     await db.update_board_card(cid, {"status": "planning", "active_dagu_run_id": "wb-fail-2"})
     r2 = client.post(

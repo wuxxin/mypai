@@ -1,4 +1,4 @@
-description: "Principal Work Board Stage — LOCAL Idea Intake Classification (queue: intake-local)"
+description: "Principal Work Board Stage — LOCAL Idea Intake Privacy Pre-Classification via local-tiny (queue: intake-local)"
 queue: intake-local
 worker_selector:
   lane: local
@@ -6,7 +6,8 @@ worker_selector:
   tier: exec
 params:
   - CARD_ID: ""
-  - LANE: "LOCAL"
+  - PRIVACY_SCOPE: "private_required"
+  - STAGE_LANE: "LOCAL"
   - RUNNER: "lifeos-local"
 
 preconditions:
@@ -25,9 +26,10 @@ handler_on:
       board-stage complete \
         --card-id "${CARD_ID}" \
         --stage intake \
-        --lane LOCAL \
+        --stage-lane LOCAL \
         --run-id "${DAG_RUN_ID}" \
         --outcome fail \
+        --failed-steps "${DAG_FAILED_STEPS:-}" \
         --error "Work Board intake-local failed in run ${DAG_RUN_ID} (steps: ${DAG_FAILED_STEPS:-unknown})" \
         --gateway-url "${consts.PRINCIPAL_GATEWAY}" || true
       workflow-inform \
@@ -49,7 +51,7 @@ steps:
       board-stage authorize \
         --card-id "${CARD_ID}" \
         --stage intake \
-        --lane LOCAL \
+        --stage-lane LOCAL \
         --run-id "${DAG_RUN_ID}" \
         --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
         --write-run-card \
@@ -59,7 +61,7 @@ steps:
   - name: classify_idea
     depends:
       - guard_ready
-    description: "Classify raw idea card via local LLM JSON schema"
+    description: "Fail-closed privacy pre-classification via local-tiny (nanbeige4.3-3b) and sanitized spec staging"
     timeout_sec: 300
     run: |
       set -euo pipefail
@@ -79,7 +81,7 @@ steps:
       board-stage complete \
         --card-id "${CARD_ID}" \
         --stage intake \
-        --lane LOCAL \
+        --stage-lane LOCAL \
         --run-id "${DAG_RUN_ID}" \
         --outcome ok \
         --payload-file "${WORK_ROOT}/.runs/${DAG_RUN_ID}/payload.json" \

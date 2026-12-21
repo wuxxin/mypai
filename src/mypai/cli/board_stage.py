@@ -2,14 +2,14 @@
 
 Eliminates raw HTTP/curl/jq glue in Dagu YAML by providing typed subcommands:
 - ``authorize``: fail-closed Postgres proof-of-dispatch check (<= 5s)
-- ``complete``: report stage outcome + typed artifacts back to Gateway
-- ``intake``: local LLM classification of raw idea cards
+- ``complete``: report stage outcome + typed artifacts (and ``DAG_FAILED_STEPS``) back to Gateway
+- ``intake``: fail-closed ``local-tiny`` (``nanbeige4.3-3b``) privacy pre-classification + sanitized spec staging
 - ``plan``: structured plan generation -> ``<work_root>/plans/<PL-uuidv7>.json``
-- ``build``: isolated git worktree (or non-coding deliverable) execution
-- ``verify-deterministic``: Step 1 tests + ``git diff`` -> ``changes.patch`` + ``diff.html``
+- ``build``: isolated git worktree (or non-coding deliverable) execution with revision context
+- ``verify-deterministic``: Step 1 tests (with empty-suite guard) + ``git diff`` -> ``changes.patch`` + ``diff.html``
 - ``verify-audit``: Step 2 fresh-context criterion audit -> ``goal-evidence.{json,md}``
 - ``ship``: 0-LLM deterministic merge, worktree cleanup, and LOCAL LifeOS memory note
-- ``list-ideas``: fail-open formatter for pending batched LOCAL Ideas (used by daily-digest)
+- ``list-ideas``: fail-open formatter for pending batched Ideas (used by daily-digest)
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -32,6 +33,7 @@ from mypai.defaults import DEFAULT_GATEWAY_URL, default_lifeos_cwd, default_xdg_
 from mypai.gateway.board_schemas import (
     BoardAuthorizeStageRequest,
     BoardLane,
+    BoardPrivacyScope,
     BoardStage,
     BoardStageCompleteRequest,
     GoalCriterionResult,
@@ -40,28 +42,44 @@ from mypai.gateway.board_schemas import (
     TestCommandResult,
     TestEvidencePayload,
     TestStatus,
-    resolve_card_work_root,
+    parse_revisions_json,
+    parse_stage_routes,
+    resolve_card_work_root_for_scope,
     validate_lane_runner,
 )
 from mypai.gateway.ids import new_plan_id, short_handle
 
 AUTHORIZE_TIMEOUT_SECONDS = 5.0
-COMPLETE_TIMEOUT_SECONDS = 15.0
+COMPLETE_TIMEOUT_SECONDS = 45.0
 DEFAULT_TEST_CMD_TIMEOUT_SECONDS = 300.0
 MAX_PATCH_AUDIT_CHARS = 24_000
 MAX_RESULT_AUDIT_CHARS = 16_000
 MAX_CMD_OUTPUT_EXCERPT_CHARS = 4_000
 
+_EMPTY_TEST_SUITE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bcollected 0 items\b", re.IGNORECASE),
+    re.compile(r"\bno tests ran\b", re.IGNORECASE),
+    re.compile(r"\b0 tests ran\b", re.IGNORECASE),
+    re.compile(r"\b0 passed,\s*\d+\s+skipped\b", re.IGNORECASE),
+)
+
+_PRIVATE_PATH_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?:~|/home/[^/\s]+)/agent-private/lifeos[^\s\"')]*", re.IGNORECASE),
+    re.compile(r"\$\{?LIFEOS_(?:CWD|CONFIG_DIR|DIR)\}?[^\s\"')]*", re.IGNORECASE),
+    re.compile(r"(?:^|\s)(?:LIFEOS/)?(?:USER|PIM|MEMORY|RELAY)/[^\s\"')]*", re.IGNORECASE),
+)
+
 INTAKE_JSON_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
         "title": {"type": "string", "minLength": 1, "maxLength": 240},
-        "lane": {"type": "string", "enum": ["LOCAL", "CLOUD"]},
+        "privacy_scope": {"type": "string", "enum": ["private_required", "non_private"]},
         "priority": {"type": "integer", "minimum": 0, "maximum": 10000},
         "risk_level": {"type": "string", "enum": ["low", "high"]},
         "summary": {"type": "string", "minLength": 1, "maxLength": 2000},
+        "sanitized_description": {"type": "string", "maxLength": 10000},
     },
-    "required": ["title", "lane", "priority", "risk_level", "summary"],
+    "required": ["title", "privacy_scope", "priority", "risk_level", "summary"],
     "additionalProperties": False,
 }
 
@@ -150,28 +168,97 @@ def _resolve_bin(name: str, env: Mapping[str, str], env_override: str | None = N
     return name
 
 
-def _normalize_lane(raw: str, *, allow_auto: bool = False) -> str:
+def _normalize_stage_lane(raw: str, *, allow_auto: bool = False) -> str:
     cleaned = raw.strip().upper()
     if allow_auto and cleaned in ("", "AUTO"):
         return "AUTO"
     if cleaned not in ("LOCAL", "CLOUD"):
-        raise BoardStageError(f"Invalid lane {raw!r}; expected LOCAL or CLOUD")
+        raise BoardStageError(f"Invalid stage lane {raw!r}; expected LOCAL or CLOUD")
     return cleaned
 
 
-def _resolve_stage_llm_lane(card_lane: BoardLane, requested_llm_lane: str | None) -> BoardLane:
-    """Resolve the LLM execution lane for plan/verify stages (fail-closed for LOCAL cards)."""
-    requested = _normalize_lane(requested_llm_lane or "AUTO", allow_auto=True)
-    if card_lane == "LOCAL":
+def _card_privacy_scope(card: Mapping[str, Any] | None) -> BoardPrivacyScope:
+    raw = str((card or {}).get("privacy_scope") or "private_required").strip().lower()
+    return "non_private" if raw == "non_private" else "private_required"
+
+
+def _card_stage_runner(
+    card: Mapping[str, Any] | None,
+    stage: BoardStage,
+    stage_lane: BoardLane,
+    explicit_runner: str | None = None,
+) -> str:
+    if explicit_runner and explicit_runner.strip():
+        return validate_lane_runner(stage_lane, explicit_runner)
+    if card is not None and isinstance(card.get("stage_routes"), dict):
+        scope = _card_privacy_scope(card)
+        routes = parse_stage_routes(card.get("stage_routes"), scope)
+        route = routes.for_stage(stage)
+        if route.lane == stage_lane:
+            return route.runner
+    return validate_lane_runner(stage_lane, None)
+
+
+def _resolve_stage_llm_lane(
+    privacy_scope: BoardPrivacyScope,
+    stage_lane: BoardLane,
+    requested_llm_lane: str | None,
+) -> BoardLane:
+    """Resolve LLM execution lane for plan/verify stages (strictly fail-closed for private/LOCAL)."""
+    requested = _normalize_stage_lane(requested_llm_lane or "AUTO", allow_auto=True)
+    if privacy_scope == "private_required" or stage_lane == "LOCAL":
         if requested == "CLOUD":
             raise BoardStageError(
-                "Refusing --llm-lane CLOUD for a LOCAL card "
+                "Refusing --llm-lane CLOUD for a private_required or LOCAL-routed stage "
                 "(private data must never leave local inference)"
             )
         return "LOCAL"
     if requested == "LOCAL":
         return "LOCAL"
     return "CLOUD"
+
+
+def _sanitize_non_private_text(text: str) -> str:
+    """Strip any private LifeOS/PIM paths from text before staging into non_private work root."""
+    cleaned = text
+    for pattern in _PRIVATE_PATH_PATTERNS:
+        cleaned = pattern.sub("[REDACTED_LOCAL_PATH]", cleaned)
+    return cleaned.strip()
+
+
+def _format_revision_context(card: Mapping[str, Any], *, for_stage: BoardStage) -> str:
+    """Format structured Principal revision feedback from revisions_json for plan/build prompts."""
+    revisions = parse_revisions_json(card.get("revisions_json"))
+    lines: list[str] = []
+    if revisions:
+        latest = revisions[-1]
+        rev_no = latest.get("revision_no", len(revisions))
+        kind = str(latest.get("kind") or "adjust")
+        fb = str(latest.get("feedback") or "").strip()
+        base_sha = str(latest.get("base_commit_sha") or "").strip()
+        lines.append(f"Principal Revision #{rev_no} (kind={kind}):")
+        if fb:
+            lines.append(fb)
+        if base_sha:
+            lines.append(f"Previous Build Commit SHA: {base_sha}")
+        if for_stage == "plan" and kind == "extend":
+            branch = str(card.get("branch_name") or "").strip()
+            wt = str(card.get("worktree_path") or "").strip()
+            lines.append(
+                f"Extension Context: preserve existing branch ({branch or 'none'}) "
+                f"and worktree ({wt or 'none'}) as the baseline."
+            )
+        elif for_stage == "build" and kind in ("adjust", "extend"):
+            lines.append(
+                "Build Instruction: apply this incremental revision directly on top of the "
+                "existing worktree commits without discarding prior verified work."
+            )
+        return "\n" + "\n".join(lines) + "\n"
+
+    meta = card.get("metadata")
+    if isinstance(meta, dict) and meta.get("latest_feedback"):
+        return f"\nPrincipal Feedback from Previous Attempt:\n{meta['latest_feedback']}\n"
+    return ""
 
 
 def _read_json_file(path: Path) -> dict[str, Any]:
@@ -201,42 +288,9 @@ def _default_work_roots(env: Mapping[str, str]) -> tuple[Path, Path]:
     return local_base, cloud_base
 
 
-def _fetch_card_lane(
-    client: httpx.Client,
-    gateway_url: str,
-    token: str,
-    card_id: str,
-) -> BoardLane:
-    try:
-        resp = client.get(
-            f"{gateway_url}/v1/board/cards/{card_id}",
-            headers={"Authorization": f"Bearer {token}"},
-            timeout=AUTHORIZE_TIMEOUT_SECONDS,
-        )
-    except httpx.HTTPError as exc:
-        raise BoardStageError(f"Failed to resolve lane for {card_id}: {exc}") from exc
-    if resp.status_code != 200:
-        raise BoardStageError(
-            f"Failed to resolve lane for {card_id}: HTTP {resp.status_code} {resp.text[:300]}"
-        )
-    try:
-        body = resp.json()
-    except ValueError as exc:
-        raise BoardStageError(f"Invalid JSON from GET /v1/board/cards/{card_id}") from exc
-    card_obj = (
-        body.get("card") if isinstance(body, dict) and isinstance(body.get("card"), dict) else body
-    )
-    if not isinstance(card_obj, dict):
-        raise BoardStageError(f"Unexpected response resolving lane for {card_id}")
-    lane = str(card_obj.get("lane") or "").strip().upper()
-    if lane not in ("LOCAL", "CLOUD"):
-        raise BoardStageError(f"Card {card_id} has invalid lane: {lane!r}")
-    return lane
-
-
 def _run_llm_json(
     *,
-    lane: BoardLane,
+    stage_lane: BoardLane,
     runner: str | None,
     schema: dict[str, Any],
     system_prompt: str,
@@ -245,11 +299,15 @@ def _run_llm_json(
     timeout: float,
     env: Mapping[str, str],
     cwd: Path | None = None,
+    local_role: str = "chat",
+    local_model: str | None = None,
 ) -> dict[str, Any]:
     llm_bin = _resolve_bin("llm-call", env, env_override="MYPAI_LLM_CALL_BIN")
     cmd: list[str] = [llm_bin]
-    if lane == "LOCAL":
-        cmd.extend(["--local", "--role", "chat"])
+    if stage_lane == "LOCAL":
+        cmd.extend(["--local", "--role", local_role])
+        if local_model:
+            cmd.extend(["--model", local_model])
     else:
         resolved_runner = validate_lane_runner("CLOUD", runner)
         llm_runner = "omp" if resolved_runner == "omp-cloud" else "agy"
@@ -334,22 +392,16 @@ def cmd_authorize(
     client: httpx.Client | None = None,
 ) -> dict[str, Any]:
     stage = cast(BoardStage, args.stage)
-    lane_raw = _normalize_lane(args.lane, allow_auto=(stage == "ship"))
+    stage_lane = cast(BoardLane, _normalize_stage_lane(args.stage_lane))
     gateway_url = _resolve_gateway_url(args.gateway_url, env)
     token = _require_gateway_token(env)
 
     owned_client = client is None
     http_client = client or httpx.Client(timeout=AUTHORIZE_TIMEOUT_SECONDS)
     try:
-        resolved_lane: BoardLane
-        if lane_raw == "AUTO":
-            resolved_lane = _fetch_card_lane(http_client, gateway_url, token, args.card_id)
-        else:
-            resolved_lane = cast(BoardLane, lane_raw)
-
         req_model = BoardAuthorizeStageRequest(
             stage=stage,
-            lane=resolved_lane,
+            lane=stage_lane,
             dagu_run_id=args.run_id,
             token=(args.token or "").strip() or None,
         )
@@ -382,18 +434,23 @@ def cmd_authorize(
         if not isinstance(card, dict):
             raise BoardStageError("authorize-stage response missing card payload")
 
-        card_lane = str(card.get("lane") or "").strip().upper()
-        if card_lane != resolved_lane:
+        scope = _card_privacy_scope(card)
+        routes = parse_stage_routes(card.get("stage_routes"), scope)
+        expected_route = routes.for_stage(stage)
+        if (scope == "private_required" and stage_lane != "LOCAL") or (
+            expected_route.lane != stage_lane
+        ):
             raise BoardStageError(
-                f"Cross-lane guard violation: expected {resolved_lane}, card has {card_lane!r}"
+                f"Cross-lane guard violation for stage {stage!r}: "
+                f"privacy_scope={scope}, expected {expected_route.lane}, requested {stage_lane!r}"
             )
 
         work_root_raw = str(body.get("work_root") or "").strip()
         if not work_root_raw:
             local_root, cloud_root = _default_work_roots(env)
             work_root_raw = str(
-                resolve_card_work_root(
-                    resolved_lane,
+                resolve_card_work_root_for_scope(
+                    scope,
                     str(card.get("id") or args.card_id),
                     local_work_root=local_root,
                     cloud_work_root=cloud_root,
@@ -409,12 +466,32 @@ def cmd_authorize(
         return {
             "ok": True,
             "card": card,
-            "lane": resolved_lane,
+            "privacy_scope": scope,
+            "stage_lane": stage_lane,
+            "stage_runner": expected_route.runner,
             "work_root": work_root_raw,
         }
     finally:
         if owned_client:
             http_client.close()
+
+
+def _format_failure_error(
+    raw_error: str | None,
+    failed_steps: str | None,
+    *,
+    env: Mapping[str, str],
+) -> str | None:
+    err_text = (raw_error or "").strip()
+    steps = (
+        failed_steps if failed_steps is not None else env.get("DAG_FAILED_STEPS") or ""
+    ).strip()
+    if steps and steps.lower() != "unknown" and steps not in err_text:
+        if err_text:
+            err_text = f"{err_text} [failed_steps={steps}]"
+        else:
+            err_text = f"Stage failed (failed_steps={steps})"
+    return err_text or None
 
 
 def cmd_complete(
@@ -424,7 +501,7 @@ def cmd_complete(
     client: httpx.Client | None = None,
 ) -> dict[str, Any]:
     stage = cast(BoardStage, args.stage)
-    lane_raw = _normalize_lane(args.lane, allow_auto=(stage == "ship" or args.outcome == "fail"))
+    stage_lane = cast(BoardLane, _normalize_stage_lane(args.stage_lane))
     gateway_url = _resolve_gateway_url(args.gateway_url, env)
     token = _require_gateway_token(env)
 
@@ -444,26 +521,26 @@ def cmd_complete(
             raise BoardStageError("--payload-json must decode to a JSON object")
         artifacts.update(parsed_inline)
 
+    error_msg: str | None = None
+    if args.outcome == "fail":
+        error_msg = _format_failure_error(
+            args.error,
+            getattr(args, "failed_steps", None),
+            env=env,
+        )
+    elif args.error:
+        error_msg = args.error.strip() or None
+
     owned_client = client is None
     http_client = client or httpx.Client(timeout=COMPLETE_TIMEOUT_SECONDS)
     try:
-        resolved_lane: BoardLane
-        if lane_raw == "AUTO":
-            if args.card_json and Path(args.card_json).is_file():
-                card_data = _read_json_file(Path(args.card_json))
-                resolved_lane = cast(BoardLane, _normalize_lane(str(card_data.get("lane") or "")))
-            else:
-                resolved_lane = _fetch_card_lane(http_client, gateway_url, token, args.card_id)
-        else:
-            resolved_lane = cast(BoardLane, lane_raw)
-
         req_model = BoardStageCompleteRequest(
             stage=stage,
-            lane=resolved_lane,
+            lane=stage_lane,
             dagu_run_id=args.run_id,
             outcome=args.outcome,
             artifacts=artifacts,
-            error=(args.error or "").strip() or None,
+            error=error_msg,
         )
         try:
             resp = http_client.post(
@@ -495,86 +572,151 @@ def cmd_complete(
 
 
 def cmd_intake(args: argparse.Namespace, *, env: Mapping[str, str]) -> dict[str, Any]:
+    """Fail-closed local-tiny (nanbeige4.3-3b) privacy pre-classification & sanitized spec staging."""
     card = _read_json_file(Path(args.card_json))
+    orig_scope = _card_privacy_scope(card)
+    orig_source = str(card.get("source") or "principal").strip().lower()
+    orig_risk = str(card.get("risk_level") or "low").strip().lower()
+    orig_priority = int(card.get("priority", 100))
+    orig_title = str(card.get("title") or args.card_id).strip()[:240]
+    orig_desc = str(card.get("description") or "").strip()
+
     prompt = (
-        f"Classify and normalize this raw Principal Work Board idea card.\n\n"
+        f"Classify the privacy scope, risk level, and priority of this Principal Work Board idea.\n\n"
         f"Card ID: {args.card_id}\n"
-        f"Original Title: {card.get('title', '')}\n"
-        f"Source: {card.get('source', 'principal')}\n"
-        f"Current Lane: {card.get('lane', 'LOCAL')}\n"
+        f"Original Title: {orig_title}\n"
+        f"Source: {orig_source}\n"
+        f"Current Privacy Scope: {orig_scope}\n"
         f"Repo Path: {card.get('repo_path') or 'none'}\n"
-        f"Description:\n{card.get('description', '')}\n\n"
-        f"Rules:\n"
-        f"- Keep private/LifeOS tasks strictly in lane LOCAL.\n"
-        f"- Only assign lane CLOUD if the task is explicitly non-private coding/research.\n"
-        f"- Mark risk_level 'high' if destructive, security-sensitive, or modifying core infra.\n"
+        f"Description:\n{orig_desc}\n\n"
+        f"Rules (FAIL CLOSED):\n"
+        f"- Return privacy_scope='private_required' if the task mentions personal/LifeOS/PIM data, "
+        f"emails, calendars, contacts, health, finances, private files, credentials, or is ambiguous.\n"
+        f"- Return privacy_scope='non_private' ONLY if the task is strictly public/generic coding or "
+        f"research with zero private LifeOS/PIM content.\n"
+        f"- When privacy_scope='non_private', also provide sanitized_description stripped of any private paths.\n"
+        f"- Mark risk_level='high' if destructive, security-sensitive, or modifying core infra.\n"
         f"- Priority is 0..10000 (default 100; >=200 is high urgency)."
     )
-    parsed = _run_llm_json(
-        lane="LOCAL",
-        runner="lifeos-local",
-        schema=INTAKE_JSON_SCHEMA,
-        system_prompt="You are a strict Work Board intake classifier. Return only JSON matching the schema.",
-        user_prompt=prompt,
-        source="workflow:intake-local",
-        timeout=180.0,
-        env=env,
-    )
 
-    orig_lane = str(card.get("lane") or "LOCAL").upper()
-    orig_source = str(card.get("source") or "principal").lower()
-    proposed_lane = str(parsed.get("lane") or orig_lane).upper()
-    # Automated intake must never downgrade a LOCAL or LifeOS card to CLOUD.
-    if orig_lane == "LOCAL" or orig_source == "lifeos":
-        proposed_lane = "LOCAL"
-    elif proposed_lane not in ("LOCAL", "CLOUD"):
-        proposed_lane = "LOCAL"
+    parsed: dict[str, Any] = {}
+    classifier_error: str | None = None
+    try:
+        parsed = _run_llm_json(
+            stage_lane="LOCAL",
+            runner="lifeos-local",
+            schema=INTAKE_JSON_SCHEMA,
+            system_prompt=(
+                "You are a fail-closed local Work Board privacy classifier (nanbeige4.3-3b). "
+                "When in doubt, always classify as private_required. Return only strict JSON."
+            ),
+            user_prompt=prompt,
+            source="workflow:intake-local",
+            timeout=90.0,
+            env=env,
+            local_role="tiny",
+            local_model="nanbeige4.3-3b",
+        )
+    except (BoardStageError, ValueError, OSError, subprocess.TimeoutExpired) as exc:
+        classifier_error = str(exc)[:300]
 
-    risk_level = str(parsed.get("risk_level") or card.get("risk_level") or "low").lower()
+    raw_proposed = str(parsed.get("privacy_scope") or "").strip().lower()
+    # Fail closed: error, ambiguous output, LifeOS source, or already private_required -> private_required
+    if (
+        classifier_error is not None
+        or orig_scope == "private_required"
+        or orig_source == "lifeos"
+        or raw_proposed != "non_private"
+    ):
+        proposed_scope: BoardPrivacyScope = "private_required"
+    else:
+        proposed_scope = "non_private"
+
+    risk_level = str(parsed.get("risk_level") or orig_risk or "low").strip().lower()
     if risk_level not in ("low", "high"):
         risk_level = "low"
-    if str(card.get("risk_level") or "").lower() == "high":
+    if orig_risk == "high":
         risk_level = "high"
 
-    priority_raw = parsed.get("priority", card.get("priority", 100))
-    priority = max(0, min(10000, int(priority_raw)))
-    title = str(parsed.get("title") or card.get("title") or args.card_id).strip()[:240]
-    summary = str(parsed.get("summary") or card.get("description") or title).strip()[:2000]
+    try:
+        priority = max(0, min(10000, int(parsed.get("priority", orig_priority))))
+    except (TypeError, ValueError):
+        priority = max(0, min(10000, orig_priority))
 
-    payload = {
+    title = str(parsed.get("title") or orig_title).strip()[:240]
+    if classifier_error is not None:
+        summary = f"Fail-closed private_required (classifier fallback: {classifier_error})"[:2000]
+    else:
+        summary = str(parsed.get("summary") or orig_desc or title).strip()[:2000]
+
+    sanitized_spec_path: str | None = None
+    if proposed_scope == "non_private":
+        sanitized_title = _sanitize_non_private_text(title) or args.card_id
+        raw_san_desc = str(parsed.get("sanitized_description") or orig_desc)
+        sanitized_desc = _sanitize_non_private_text(raw_san_desc)
+        sanitized_summary = _sanitize_non_private_text(summary)
+        _, cloud_root_base = _default_work_roots(env)
+        non_priv_root = cloud_root_base.expanduser().resolve() / args.card_id
+        spec_path = non_priv_root / "card-spec.json"
+        _write_json_file(
+            spec_path,
+            {
+                "id": args.card_id,
+                "title": sanitized_title,
+                "description": sanitized_desc,
+                "summary": sanitized_summary,
+                "privacy_scope": "non_private",
+                "priority": priority,
+                "risk_level": risk_level,
+                "repo_path": card.get("repo_path"),
+                "sanitized_at": _iso_utc_now(),
+            },
+        )
+        sanitized_spec_path = str(spec_path)
+        title = sanitized_title
+        summary = sanitized_summary
+
+    payload: dict[str, Any] = {
         "title": title,
-        "lane": proposed_lane,
+        "privacy_scope": proposed_scope,
         "priority": priority,
         "risk_level": risk_level,
         "summary": summary,
     }
+    if sanitized_spec_path is not None:
+        payload["sanitized_spec_path"] = sanitized_spec_path
+    if classifier_error is not None:
+        payload["classifier_fallback"] = True
     if args.output_payload:
         _write_json_file(Path(args.output_payload), payload)
     return payload
 
 
 def cmd_plan(args: argparse.Namespace, *, env: Mapping[str, str]) -> dict[str, Any]:
-    lane = cast(BoardLane, _normalize_lane(args.lane))
+    stage_lane = cast(BoardLane, _normalize_stage_lane(args.stage_lane))
     card = _read_json_file(Path(args.card_json))
-    runner = validate_lane_runner(lane, args.runner or card.get("runner"))
-    effective_llm_lane = _resolve_stage_llm_lane(lane, getattr(args, "llm_lane", None))
+    privacy_scope = _card_privacy_scope(card)
+    runner = _card_stage_runner(card, "plan", stage_lane, args.runner)
+    effective_llm_lane = _resolve_stage_llm_lane(
+        privacy_scope,
+        stage_lane,
+        getattr(args, "llm_lane", None),
+    )
     effective_llm_runner = "lifeos-local" if effective_llm_lane == "LOCAL" else runner
     work_root = Path(args.work_root)
 
-    feedback = ""
-    meta = card.get("metadata")
-    if isinstance(meta, dict) and meta.get("latest_feedback"):
-        feedback = f"\nPrincipal Feedback from Previous Attempt:\n{meta['latest_feedback']}\n"
+    revision_block = _format_revision_context(card, for_stage="plan")
 
     prompt = (
         f"Create a concise, concrete execution plan for this Work Board card.\n\n"
         f"Card ID: {args.card_id}\n"
-        f"Lane: {lane} (runner: {runner})\n"
+        f"Privacy Scope: {privacy_scope}\n"
+        f"Stage Lane: {stage_lane} (runner: {runner})\n"
         f"Title: {card.get('title', '')}\n"
         f"Repo Path: {card.get('repo_path') or 'none (non-coding deliverable)'}\n"
         f"Current Risk Level: {card.get('risk_level', 'low')}\n"
         f"Description:\n{card.get('description', '')}\n"
-        f"{feedback}\n"
+        f"{revision_block}\n"
         f"Requirements:\n"
         f"- Define a clear goal and verifiable acceptance_criteria (at least 1).\n"
         f"- Include deterministic test_commands (relative shell commands run directly inside the isolated worktree root; NEVER 'cd' to an absolute repo_path; empty list for non-coding cards).\n"
@@ -584,9 +726,9 @@ def cmd_plan(args: argparse.Namespace, *, env: Mapping[str, str]) -> dict[str, A
 
     repo_path_str = str(card.get("repo_path") or "").strip()
     plan_cwd = Path(repo_path_str).expanduser() if repo_path_str else None
-    source = f"workflow:plan-{'local' if lane == 'LOCAL' else 'cloud'}"
+    source = f"workflow:plan-{'local' if stage_lane == 'LOCAL' else 'cloud'}"
     parsed = _run_llm_json(
-        lane=effective_llm_lane,
+        stage_lane=effective_llm_lane,
         runner=effective_llm_runner,
         schema=PLAN_JSON_SCHEMA,
         system_prompt="You are a Principal Work Board planner. Return only strict JSON matching the schema. Do not modify files or run shell commands.",
@@ -615,7 +757,8 @@ def cmd_plan(args: argparse.Namespace, *, env: Mapping[str, str]) -> dict[str, A
     plan_doc = {
         "plan_id": plan_id,
         "card_id": args.card_id,
-        "lane": lane,
+        "privacy_scope": privacy_scope,
+        "stage_lane": stage_lane,
         "runner": runner,
         "plan_llm_lane": effective_llm_lane,
         "goal": goal,
@@ -640,14 +783,14 @@ def cmd_plan(args: argparse.Namespace, *, env: Mapping[str, str]) -> dict[str, A
 
 def _invoke_build_runner(
     *,
-    lane: BoardLane,
+    stage_lane: BoardLane,
     runner: str,
     worktree_dir: Path,
     prompt: str,
     env: Mapping[str, str],
 ) -> str:
-    source = f"workflow:build-{'local' if lane == 'LOCAL' else 'cloud'}"
-    if lane == "LOCAL":
+    source = f"workflow:build-{'local' if stage_lane == 'LOCAL' else 'cloud'}"
+    if stage_lane == "LOCAL":
         omp_bin = _resolve_bin("omp-call", env, env_override="MYPAI_OMP_CALL_BIN")
         cmd = [
             omp_bin,
@@ -698,9 +841,12 @@ def _invoke_build_runner(
 
 
 def cmd_build(args: argparse.Namespace, *, env: Mapping[str, str]) -> dict[str, Any]:
-    lane = cast(BoardLane, _normalize_lane(args.lane))
+    stage_lane = cast(BoardLane, _normalize_stage_lane(args.stage_lane))
     card = _read_json_file(Path(args.card_json))
-    runner = validate_lane_runner(lane, args.runner or card.get("runner"))
+    privacy_scope = _card_privacy_scope(card)
+    if privacy_scope == "private_required" and stage_lane != "LOCAL":
+        raise BoardStageError("Refusing CLOUD build for a private_required card")
+    runner = _card_stage_runner(card, "build", stage_lane, args.runner)
     work_root = Path(args.work_root)
     plan_path = work_root / "plans" / f"{args.plan_id}.json"
     plan = _read_json_file(plan_path)
@@ -709,10 +855,7 @@ def cmd_build(args: argparse.Namespace, *, env: Mapping[str, str]) -> dict[str, 
     short_id = short_handle(args.card_id)
     repo_raw = str(card.get("repo_path") or "").strip()
 
-    feedback_block = ""
-    meta = card.get("metadata")
-    if isinstance(meta, dict) and meta.get("latest_feedback"):
-        feedback_block = f"\nPrincipal Requested Changes:\n{meta['latest_feedback']}\n"
+    revision_block = _format_revision_context(card, for_stage="build")
 
     criteria_lines = "\n".join(f"- {c}" for c in (plan.get("acceptance_criteria") or []))
     test_lines = "\n".join(f"- {c}" for c in (plan.get("test_commands") or [])) or "- (none)"
@@ -754,11 +897,11 @@ def cmd_build(args: argparse.Namespace, *, env: Mapping[str, str]) -> dict[str, 
             f"Acceptance Criteria:\n{criteria_lines}\n\n"
             f"Planned Files:\n{files_lines}\n\n"
             f"Verification Commands:\n{test_lines}\n"
-            f"{feedback_block}\n"
+            f"{revision_block}\n"
             f"Make all required edits cleanly inside the current worktree and run relevant tests."
         )
         _invoke_build_runner(
-            lane=lane,
+            stage_lane=stage_lane,
             runner=runner,
             worktree_dir=worktree_dir,
             prompt=prompt,
@@ -798,11 +941,11 @@ def cmd_build(args: argparse.Namespace, *, env: Mapping[str, str]) -> dict[str, 
             f"Goal: {plan.get('goal', '')}\n"
             f"Description:\n{card.get('description', '')}\n\n"
             f"Acceptance Criteria:\n{criteria_lines}\n"
-            f"{feedback_block}\n"
+            f"{revision_block}\n"
             f"Write the complete deliverable to result.md (or emit it in your final response)."
         )
         runner_out = _invoke_build_runner(
-            lane=lane,
+            stage_lane=stage_lane,
             runner=runner,
             worktree_dir=worktree_dir,
             prompt=prompt,
@@ -859,6 +1002,14 @@ def _parse_numstat(numstat_output: str) -> tuple[int, int, int]:
     return files_changed, insertions, deletions
 
 
+def _detect_empty_test_suite(output: str) -> str | None:
+    for pat in _EMPTY_TEST_SUITE_PATTERNS:
+        m = pat.search(output)
+        if m:
+            return m.group(0)
+    return None
+
+
 def _render_test_evidence_md(card_id: str, attempt_no: int, payload: TestEvidencePayload) -> str:
     lines = [
         f"# Test Evidence — {short_handle(card_id)} (Attempt {attempt_no})",
@@ -910,7 +1061,7 @@ def _render_goal_evidence_md(card_id: str, attempt_no: int, payload: GoalEvidenc
 
 
 def cmd_verify_deterministic(args: argparse.Namespace, *, env: Mapping[str, str]) -> dict[str, Any]:
-    _normalize_lane(args.lane)
+    _normalize_stage_lane(args.stage_lane)
     work_root = Path(args.work_root)
     card = (
         _read_json_file(Path(args.card_json))
@@ -959,6 +1110,21 @@ def cmd_verify_deterministic(args: argparse.Namespace, *, env: Mapping[str, str]
             )
             combined = f"Command timed out after {int(DEFAULT_TEST_CMD_TIMEOUT_SECONDS)}s.\n{out_s}\n{err_s}".strip()
         dur_ms = max(0, int(round((time.monotonic() - t0) * 1000.0)))
+
+        # Catch silent exit-0 empty/skipped suites
+        if exit_code == 0:
+            empty_hit = _detect_empty_test_suite(combined)
+            if empty_hit is not None:
+                exit_code = 1
+                combined = (
+                    f"EMPTY_TEST_SUITE_DETECTED ({empty_hit}): command exited 0 without running tests.\n"
+                    f"{combined}"
+                ).strip()
+                print(
+                    f"EMPTY_TEST_SUITE_DETECTED in command {command!r}: {empty_hit}",
+                    file=sys.stderr,
+                )
+
         command_results.append(
             TestCommandResult(
                 command=command,
@@ -1068,7 +1234,7 @@ def _reconcile_goal_status(
 
 
 def cmd_verify_audit(args: argparse.Namespace, *, env: Mapping[str, str]) -> dict[str, Any]:
-    lane = cast(BoardLane, _normalize_lane(args.lane))
+    stage_lane = cast(BoardLane, _normalize_stage_lane(args.stage_lane))
     work_root = Path(args.work_root)
     evidence_dir = Path(args.evidence_dir)
     card = (
@@ -1076,8 +1242,13 @@ def cmd_verify_audit(args: argparse.Namespace, *, env: Mapping[str, str]) -> dic
         if args.card_json and Path(args.card_json).is_file()
         else None
     )
-    runner = validate_lane_runner(lane, args.runner or (card or {}).get("runner"))
-    effective_llm_lane = _resolve_stage_llm_lane(lane, getattr(args, "llm_lane", None))
+    privacy_scope = _card_privacy_scope(card)
+    runner = _card_stage_runner(card, "verify", stage_lane, args.runner)
+    effective_llm_lane = _resolve_stage_llm_lane(
+        privacy_scope,
+        stage_lane,
+        getattr(args, "llm_lane", None),
+    )
     effective_llm_runner = "lifeos-local" if effective_llm_lane == "LOCAL" else runner
 
     plan = _read_json_file(work_root / "plans" / f"{args.plan_id}.json")
@@ -1118,9 +1289,9 @@ def cmd_verify_audit(args: argparse.Namespace, *, env: Mapping[str, str]) -> dic
     if deliverable_excerpt:
         prompt += f"\nDeliverable Excerpt (result.md):\n```markdown\n{deliverable_excerpt}\n```\n"
 
-    source = f"workflow:verify-{'local' if lane == 'LOCAL' else 'cloud'}"
+    source = f"workflow:verify-{'local' if stage_lane == 'LOCAL' else 'cloud'}"
     parsed = _run_llm_json(
-        lane=effective_llm_lane,
+        stage_lane=effective_llm_lane,
         runner=effective_llm_runner,
         schema=GOAL_AUDIT_JSON_SCHEMA,
         system_prompt=(
@@ -1196,12 +1367,11 @@ def cmd_verify_audit(args: argparse.Namespace, *, env: Mapping[str, str]) -> dic
 
 
 def cmd_ship(args: argparse.Namespace, *, env: Mapping[str, str]) -> dict[str, Any]:
+    stage_lane = _normalize_stage_lane(args.stage_lane)
+    if stage_lane != "LOCAL":
+        raise BoardStageError("ship stage must always execute on stage_lane=LOCAL")
     card = _read_json_file(Path(args.card_json))
-    lane_arg = _normalize_lane(args.lane, allow_auto=True)
-    lane = cast(
-        BoardLane,
-        _normalize_lane(str(card.get("lane") or "")) if lane_arg == "AUTO" else lane_arg,
-    )
+    privacy_scope = _card_privacy_scope(card)
 
     card_approval = str(card.get("approval_id") or "").strip()
     if card_approval and card_approval != args.approval_id.strip():
@@ -1253,8 +1423,8 @@ def cmd_ship(args: argparse.Namespace, *, env: Mapping[str, str]) -> dict[str, A
         _run_git(repo_dir, ["branch", "-d", branch_name], env=env, check=False)
 
     memory_note_path: str | None = None
-    if lane == "LOCAL":
-        lifeos_raw = (env.get("LIFEOS_CWD") or "").strip()
+    lifeos_raw = (env.get("LIFEOS_CWD") or "").strip()
+    if privacy_scope == "private_required" or lifeos_raw:
         lifeos_cwd = Path(lifeos_raw).expanduser() if lifeos_raw else default_lifeos_cwd()
         note_path = lifeos_cwd / "MEMORY" / "WORK" / f"{args.card_id}.md"
         note_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1267,7 +1437,7 @@ def cmd_ship(args: argparse.Namespace, *, env: Mapping[str, str]) -> dict[str, A
             "",
             f"- **Card ID:** `{args.card_id}`",
             f"- **Title:** {card.get('title', '')}",
-            f"- **Lane:** `{lane}`",
+            f"- **Privacy Scope:** `{privacy_scope}`",
             f"- **Approval ID:** `{args.approval_id}`",
             f"- **Shipped At:** `{_iso_utc_now()}`",
         ]
@@ -1297,19 +1467,27 @@ def cmd_list_ideas(
     env: Mapping[str, str],
     client: httpx.Client | None = None,
 ) -> str:
-    """Fail-open helper for daily-digest to surface pending batched LOCAL Ideas."""
+    """Fail-open helper for daily-digest to surface pending batched Ideas."""
     gateway_url = _resolve_gateway_url(args.gateway_url, env)
     token = (env.get("PRINCIPAL_GATEWAY_TOKEN") or "").strip()
     if not token:
         return ""
-    lane = _normalize_lane(args.lane)
+    params: dict[str, str] = {"status": "ideas", "limit": str(args.limit)}
+    scope_filter = (args.privacy_scope or "").strip().lower() or None
+    if scope_filter:
+        if scope_filter not in ("private_required", "non_private"):
+            raise BoardStageError(
+                f"Invalid --privacy-scope {scope_filter!r}; expected private_required or non_private"
+            )
+        params["privacy_scope"] = scope_filter
+
     owned_client = client is None
     http_client = client or httpx.Client(timeout=AUTHORIZE_TIMEOUT_SECONDS)
     try:
         try:
             resp = http_client.get(
                 f"{gateway_url}/v1/board/cards",
-                params={"status": "ideas", "lane": lane, "limit": str(args.limit)},
+                params=params,
                 headers={"Authorization": f"Bearer {token}"},
                 timeout=AUTHORIZE_TIMEOUT_SECONDS,
             )
@@ -1324,14 +1502,16 @@ def cmd_list_ideas(
         cards = body.get("cards") if isinstance(body, dict) else body
         if not isinstance(cards, list) or not cards:
             return ""
-        lines = [f"### Pending Work Board Ideas ({len(cards)} {lane})", ""]
+        scope_heading = f" {scope_filter}" if scope_filter else ""
+        lines = [f"### Pending Work Board Ideas ({len(cards)}{scope_heading})", ""]
         for item in cards[: args.limit]:
             if not isinstance(item, dict):
                 continue
             cid = str(item.get("short_id") or short_handle(str(item.get("id") or "")))
             title = str(item.get("title") or "").strip()
             prio = item.get("priority", 100)
-            lines.append(f"- `{cid}` (p{prio}): {title}")
+            card_scope = str(item.get("privacy_scope") or "private_required")
+            lines.append(f"- `{cid}` [{card_scope}] (p{prio}): {title}")
         lines.append("")
         lines.append("Reply `/board promote <WK-xxxx>` to move an idea to Backlog.")
         return "\n".join(lines)
@@ -1352,7 +1532,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_auth.add_argument(
         "--stage", required=True, choices=["intake", "plan", "build", "verify", "ship"]
     )
-    p_auth.add_argument("--lane", required=True)
+    p_auth.add_argument("--stage-lane", required=True, choices=["LOCAL", "CLOUD"])
     p_auth.add_argument("--run-id", required=True)
     p_auth.add_argument("--token", default=None)
     p_auth.add_argument("--gateway-url", default=None)
@@ -1366,17 +1546,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_comp.add_argument(
         "--stage", required=True, choices=["intake", "plan", "build", "verify", "ship"]
     )
-    p_comp.add_argument("--lane", required=True)
+    p_comp.add_argument("--stage-lane", required=True, choices=["LOCAL", "CLOUD"])
     p_comp.add_argument("--run-id", required=True)
     p_comp.add_argument("--outcome", required=True, choices=["ok", "fail"])
     p_comp.add_argument("--payload-file", default=None)
     p_comp.add_argument("--payload-json", default=None)
     p_comp.add_argument("--card-json", default=None)
     p_comp.add_argument("--error", default=None)
+    p_comp.add_argument("--failed-steps", default=None)
     p_comp.add_argument("--gateway-url", default=None)
     p_comp.add_argument("--json", action="store_true")
 
-    p_intake = sub.add_parser("intake", help="Classify raw idea card via local LLM")
+    p_intake = sub.add_parser(
+        "intake",
+        help="Fail-closed privacy pre-classification via local-tiny and sanitized spec staging",
+    )
     p_intake.add_argument("--card-id", required=True)
     p_intake.add_argument("--work-root", required=True)
     p_intake.add_argument("--card-json", required=True)
@@ -1384,7 +1568,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_plan = sub.add_parser("plan", help="Generate structured plan JSON in work_root/plans/")
     p_plan.add_argument("--card-id", required=True)
-    p_plan.add_argument("--lane", required=True)
+    p_plan.add_argument("--stage-lane", required=True, choices=["LOCAL", "CLOUD"])
     p_plan.add_argument("--work-root", required=True)
     p_plan.add_argument("--card-json", required=True)
     p_plan.add_argument("--runner", default=None)
@@ -1393,7 +1577,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_build = sub.add_parser("build", help="Execute approved plan in isolated worktree")
     p_build.add_argument("--card-id", required=True)
-    p_build.add_argument("--lane", required=True)
+    p_build.add_argument("--stage-lane", required=True, choices=["LOCAL", "CLOUD"])
     p_build.add_argument("--work-root", required=True)
     p_build.add_argument("--card-json", required=True)
     p_build.add_argument("--plan-id", required=True)
@@ -1404,7 +1588,7 @@ def build_parser() -> argparse.ArgumentParser:
         "verify-deterministic", help="Step 1 deterministic tests, git diff, and diff.html render"
     )
     p_vdet.add_argument("--card-id", required=True)
-    p_vdet.add_argument("--lane", required=True)
+    p_vdet.add_argument("--stage-lane", required=True, choices=["LOCAL", "CLOUD"])
     p_vdet.add_argument("--work-root", required=True)
     p_vdet.add_argument("--plan-id", required=True)
     p_vdet.add_argument("--attempt-no", required=True)
@@ -1416,7 +1600,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_vaud = sub.add_parser("verify-audit", help="Step 2 fresh-context criterion verification")
     p_vaud.add_argument("--card-id", required=True)
-    p_vaud.add_argument("--lane", required=True)
+    p_vaud.add_argument("--stage-lane", required=True, choices=["LOCAL", "CLOUD"])
     p_vaud.add_argument("--work-root", required=True)
     p_vaud.add_argument("--plan-id", required=True)
     p_vaud.add_argument("--attempt-no", required=True)
@@ -1429,7 +1613,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_ship = sub.add_parser("ship", help="0-LLM deterministic merge, worktree cleanup, and note")
     p_ship.add_argument("--card-id", required=True)
-    p_ship.add_argument("--lane", required=True)
+    p_ship.add_argument("--stage-lane", default="LOCAL", choices=["LOCAL"])
     p_ship.add_argument("--work-root", required=True)
     p_ship.add_argument("--card-json", required=True)
     p_ship.add_argument("--approval-id", required=True)
@@ -1437,7 +1621,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_ship.add_argument("--output-payload", default=None)
 
     p_ideas = sub.add_parser("list-ideas", help="List pending batched Ideas for daily-digest")
-    p_ideas.add_argument("--lane", default="LOCAL")
+    p_ideas.add_argument(
+        "--privacy-scope",
+        default=None,
+        choices=["private_required", "non_private"],
+    )
     p_ideas.add_argument("--limit", type=int, default=10)
     p_ideas.add_argument("--gateway-url", default=None)
 

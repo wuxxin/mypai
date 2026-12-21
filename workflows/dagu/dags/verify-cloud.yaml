@@ -4,9 +4,10 @@ params:
   - CARD_ID: ""
   - PLAN_ID: ""
   - BUILD_COMMIT_SHA: ""
-  - LANE: "CLOUD"
+  - PRIVACY_SCOPE: "non_private"
+  - STAGE_LANE: "CLOUD"
   - RUNNER: "agy"
-  - VERIFY_LANE: "LOCAL"
+  - VERIFY_LANE: "AUTO"
 
 preconditions:
   - condition: 'test -n "${CARD_ID}"'
@@ -19,9 +20,10 @@ handler_on:
       board-stage complete \
         --card-id "${CARD_ID}" \
         --stage verify \
-        --lane CLOUD \
+        --stage-lane CLOUD \
         --run-id "${DAG_RUN_ID}" \
         --outcome fail \
+        --failed-steps "${DAG_FAILED_STEPS:-}" \
         --error "Work Board verify-cloud failed in run ${DAG_RUN_ID} (steps: ${DAG_FAILED_STEPS:-unknown})" \
         --gateway-url "${consts.PRINCIPAL_GATEWAY}" || true
       workflow-inform \
@@ -43,7 +45,7 @@ steps:
       board-stage authorize \
         --card-id "${CARD_ID}" \
         --stage verify \
-        --lane CLOUD \
+        --stage-lane CLOUD \
         --run-id "${DAG_RUN_ID}" \
         --token "${BUILD_COMMIT_SHA:-${PLAN_ID}}" \
         --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
@@ -56,11 +58,17 @@ steps:
       - guard_ready
     description: "Step 1 deterministic tests, git diff changes.patch, and offline Diff2HtmlUI diff.html"
     timeout_sec: 600
+    fail_on:
+      output:
+        - "collected 0 items"
+        - "no tests ran"
+        - "0 tests ran"
+        - "EMPTY_TEST_SUITE_DETECTED"
     run: |
       set -euo pipefail
       board-stage verify-deterministic \
         --card-id "${CARD_ID}" \
-        --lane CLOUD \
+        --stage-lane CLOUD \
         --work-root "${WORK_ROOT}" \
         --plan-id "${PLAN_ID}" \
         --attempt-no auto \
@@ -72,15 +80,15 @@ steps:
   - name: verify_audit
     depends:
       - verify_deterministic
-    description: "Step 2 fresh-context acceptance-criteria audit (default LOCAL cross-model via llm-call)"
+    description: "Step 2 fresh-context acceptance-criteria audit (followed synchronously by Gateway Local Validity Gate)"
     timeout_sec: 600
     run: |
       set -euo pipefail
       board-stage verify-audit \
         --card-id "${CARD_ID}" \
-        --lane CLOUD \
+        --stage-lane CLOUD \
         --runner "${RUNNER:-agy}" \
-        --llm-lane "${VERIFY_LANE:-LOCAL}" \
+        --llm-lane "${VERIFY_LANE:-AUTO}" \
         --work-root "${WORK_ROOT}" \
         --plan-id "${PLAN_ID}" \
         --attempt-no auto \
@@ -92,14 +100,14 @@ steps:
   - name: report_complete
     depends:
       - verify_audit
-    description: "Report Evidence Pack payload to Gateway"
-    timeout_sec: 60
+    description: "Report Evidence Pack payload to Gateway (triggers synchronous Local LifeOS Validity Gate)"
+    timeout_sec: 90
     run: |
       set -euo pipefail
       board-stage complete \
         --card-id "${CARD_ID}" \
         --stage verify \
-        --lane CLOUD \
+        --stage-lane CLOUD \
         --run-id "${DAG_RUN_ID}" \
         --outcome ok \
         --payload-file "${WORK_ROOT}/.runs/${DAG_RUN_ID}/payload.json" \

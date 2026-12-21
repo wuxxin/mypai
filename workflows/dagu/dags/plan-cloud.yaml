@@ -2,9 +2,10 @@ description: "Principal Work Board Stage — CLOUD Plan Generation (queue: plan-
 queue: plan-cloud
 params:
   - CARD_ID: ""
-  - LANE: "CLOUD"
+  - PRIVACY_SCOPE: "non_private"
+  - STAGE_LANE: "CLOUD"
   - RUNNER: "agy"
-  - PLAN_LANE: "LOCAL"
+  - PLAN_LANE: "AUTO"
 
 preconditions:
   - condition: 'test -n "${CARD_ID}"'
@@ -16,9 +17,10 @@ handler_on:
       board-stage complete \
         --card-id "${CARD_ID}" \
         --stage plan \
-        --lane CLOUD \
+        --stage-lane CLOUD \
         --run-id "${DAG_RUN_ID}" \
         --outcome fail \
+        --failed-steps "${DAG_FAILED_STEPS:-}" \
         --error "Work Board plan-cloud failed in run ${DAG_RUN_ID} (steps: ${DAG_FAILED_STEPS:-unknown})" \
         --gateway-url "${consts.PRINCIPAL_GATEWAY}" || true
       workflow-inform \
@@ -40,7 +42,7 @@ steps:
       board-stage authorize \
         --card-id "${CARD_ID}" \
         --stage plan \
-        --lane CLOUD \
+        --stage-lane CLOUD \
         --run-id "${DAG_RUN_ID}" \
         --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
         --write-run-card \
@@ -50,15 +52,15 @@ steps:
   - name: generate_plan
     depends:
       - guard_ready
-    description: "Generate structured plan JSON under work_root/plans/PL-*.json (default LOCAL planner)"
+    description: "Generate structured plan JSON under non_private work_root/plans/PL-*.json"
     timeout_sec: 300
     run: |
       set -euo pipefail
       board-stage plan \
         --card-id "${CARD_ID}" \
-        --lane CLOUD \
+        --stage-lane CLOUD \
         --runner "${RUNNER:-agy}" \
-        --llm-lane "${PLAN_LANE:-LOCAL}" \
+        --llm-lane "${PLAN_LANE:-AUTO}" \
         --work-root "${WORK_ROOT}" \
         --card-json "${WORK_ROOT}/.runs/${DAG_RUN_ID}/card.json" \
         --output-payload "${WORK_ROOT}/.runs/${DAG_RUN_ID}/payload.json"
@@ -73,7 +75,7 @@ steps:
       board-stage complete \
         --card-id "${CARD_ID}" \
         --stage plan \
-        --lane CLOUD \
+        --stage-lane CLOUD \
         --run-id "${DAG_RUN_ID}" \
         --outcome ok \
         --payload-file "${WORK_ROOT}/.runs/${DAG_RUN_ID}/payload.json" \

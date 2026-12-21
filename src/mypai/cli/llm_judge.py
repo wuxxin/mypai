@@ -82,6 +82,7 @@ Options:
   --timeout SEC               HTTP timeout in seconds (default: 60)
   --temperature FLOAT         Sampling temperature (default: 0.0)
   --max-tokens INT            Max output tokens (default: 512)
+  --reasoning-budget N        Optional bounded thinking token budget (>=0; default: off/0)
   --client-id STR             Router X-Client-Id header (default: $MYPAI_ROUTER_CLIENT_ID or omp)
   --source STR                Provenance source label (default: $MYPAI_CALLER_SOURCE)
   --parent-call-id ID         Parent telemetry call ID (default: $MYPAI_PARENT_CALL_ID)
@@ -108,6 +109,7 @@ class LlmJudgeOptions:
     timeout: float = DEFAULT_JUDGE_TIMEOUT
     temperature: float = 0.0
     max_tokens: int = 512
+    reasoning_budget: int | None = None
     client_id: str | None = None
     source: str | None = None
     parent_call_id: str | None = None
@@ -186,6 +188,17 @@ def parse_args(argv: list[str]) -> LlmJudgeOptions:
             if mt <= 0:
                 raise ValueError("--max-tokens must be a positive integer")
             opts.max_tokens = mt
+        elif flag == "--reasoning-budget":
+            raw_rb = _need_val(flag, inline)
+            try:
+                rb = int(raw_rb)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid --reasoning-budget {raw_rb!r}: expected non-negative integer"
+                ) from exc
+            if rb < 0:
+                raise ValueError("--reasoning-budget must be >= 0")
+            opts.reasoning_budget = rb
         elif flag == "--client-id":
             opts.client_id = _need_val(flag, inline).strip()
         elif flag == "--source":
@@ -365,6 +378,7 @@ def evaluate_judgment(
     timeout: float = DEFAULT_JUDGE_TIMEOUT,
     temperature: float = 0.0,
     max_tokens: int = 512,
+    reasoning_budget: int | None = None,
     client_id: str = "omp",
     call_id: str = "",
     environ: dict[str, str] | None = None,
@@ -381,6 +395,7 @@ def evaluate_judgment(
     url = f"{resolved_base}/chat/completions"
     user_prompt = build_judge_prompt(criterion, input_text, context)
 
+    enable_thinking = bool(reasoning_budget is not None and reasoning_budget > 0)
     body: dict[str, Any] = {
         "model": target_model,
         "messages": [
@@ -389,7 +404,7 @@ def evaluate_judgment(
         ],
         "temperature": temperature,
         "max_tokens": max_tokens,
-        "chat_template_kwargs": {"enable_thinking": False},
+        "chat_template_kwargs": {"enable_thinking": enable_thinking},
         "response_format": {
             "type": "json_schema",
             "json_schema": {
@@ -398,6 +413,8 @@ def evaluate_judgment(
             },
         },
     }
+    if reasoning_budget is not None:
+        body["reasoning_budget"] = int(reasoning_budget)
     headers: dict[str, str] = {
         "Content-Type": "application/json",
         "X-Client-Id": client_id,
@@ -475,6 +492,9 @@ def main(
             print(json.dumps(err_payload, ensure_ascii=False))
         return 0 if opts.always_zero else 2
 
+    telemetry_meta: dict[str, Any] = {"role": opts.role}
+    if opts.reasoning_budget is not None:
+        telemetry_meta["reasoning_budget"] = opts.reasoning_budget
     telemetry = TurnTelemetry(
         runner="llm-judge",
         lane="local",
@@ -482,7 +502,7 @@ def main(
         parent_call_id=opts.parent_call_id,
         client_id=client_id,
         model=initial_model,
-        metadata={"role": opts.role},
+        metadata=telemetry_meta,
         environ=env,
     )
     t0 = time.monotonic()
@@ -500,6 +520,7 @@ def main(
             timeout=opts.timeout,
             temperature=opts.temperature,
             max_tokens=opts.max_tokens,
+            reasoning_budget=opts.reasoning_budget,
             client_id=client_id,
             call_id=telemetry.call_id,
             environ=env,

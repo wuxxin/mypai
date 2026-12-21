@@ -1,4 +1,4 @@
-"""JIT Work Board Dispatcher: crash reconciliation + WIP-aware FOR UPDATE SKIP LOCKED dispatch."""
+"""JIT Work Board Dispatcher: crash reconciliation + per-stage hybrid WIP-aware dispatch."""
 
 from __future__ import annotations
 
@@ -8,14 +8,17 @@ import logging
 from typing import TYPE_CHECKING, Any, cast
 
 from mypai.gateway.board import BoardService
+from mypai.gateway.board_db import BoardDbProtocol
 from mypai.gateway.board_schemas import (
     STAGE_QUEUE_BY_DAG,
     BoardLane,
     BoardParkRequest,
+    BoardPrivacyScope,
     BoardStage,
+    StageRouteSpec,
+    parse_stage_routes,
 )
 from mypai.gateway.config import GatewayConfig
-from mypai.gateway.db import GatewayDatabase
 from mypai.gateway.ids import generate_uuidv7
 
 if TYPE_CHECKING:
@@ -91,13 +94,29 @@ def _classify_dagu_run_state(run_info: dict[str, Any] | None) -> tuple[str, str]
     return "active", ""
 
 
-def _build_stage_params(card: dict[str, Any], stage: BoardStage) -> dict[str, str]:
+def _resolve_card_stage_route(
+    card: dict[str, Any], stage: BoardStage
+) -> tuple[BoardPrivacyScope, StageRouteSpec]:
+    raw_scope = str(card.get("privacy_scope") or "private_required").strip()
+    scope: BoardPrivacyScope = "non_private" if raw_scope == "non_private" else "private_required"
+    routes = parse_stage_routes(card.get("stage_routes"), scope)
+    return scope, routes.for_stage(stage)
+
+
+def _build_stage_params(
+    card: dict[str, Any],
+    stage: BoardStage,
+    *,
+    privacy_scope: BoardPrivacyScope,
+    stage_route: StageRouteSpec,
+) -> dict[str, str]:
     params: dict[str, str] = {
         "CARD_ID": str(card["id"]),
-        "LANE": str(card["lane"]),
+        "PRIVACY_SCOPE": privacy_scope,
+        "STAGE_LANE": stage_route.lane,
     }
     if stage != "ship":
-        params["RUNNER"] = str(card["runner"])
+        params["RUNNER"] = stage_route.runner
     if stage in ("build", "verify"):
         if card.get("plan_id"):
             params["PLAN_ID"] = str(card["plan_id"])
@@ -111,19 +130,19 @@ def _build_stage_params(card: dict[str, Any], stage: BoardStage) -> dict[str, st
 
 
 class BoardDispatcher:
-    """Background JIT controller reconciling Dagu runs and dispatching Work Board stage DAGs."""
+    """Background JIT controller reconciling Dagu runs and dispatching hybrid Work Board stage DAGs."""
 
     def __init__(
         self,
         config: GatewayConfig,
-        db: GatewayDatabase,
+        db: BoardDbProtocol,
         board: BoardService,
         workflows: Any,
         *,
         event_bus: UiEventBus | None = None,
     ) -> None:
         self._cfg = config
-        self._db = db
+        self._db: BoardDbProtocol = db
         self._board = board
         self._workflows = workflows
         self._event_bus = event_bus
@@ -269,7 +288,7 @@ class BoardDispatcher:
         stage: BoardStage,
         from_status: str,
         to_status: str,
-        expected_lane: BoardLane | None,
+        expected_lane: BoardLane,
         dag_name: str,
         require_plan_approved: bool = False,
     ) -> dict[str, Any] | None:
@@ -279,9 +298,10 @@ class BoardDispatcher:
 
         pre_run_id = f"wb-{generate_uuidv7()}"
         claimed = await self._db.claim_next_dispatchable_card(
+            stage=stage,
             from_status=from_status,
             to_status=to_status,
-            lane=expected_lane,
+            stage_lane=expected_lane,
             dagu_dag=dag_name,
             dagu_run_id=pre_run_id,
             require_plan_approved=require_plan_approved,
@@ -290,13 +310,22 @@ class BoardDispatcher:
             return None
 
         card_id = str(claimed["id"])
-        card_lane = str(claimed["lane"])
+        try:
+            privacy_scope, stage_route = _resolve_card_stage_route(claimed, stage)
+        except ValueError as exc:
+            err = f"Hard stage_routes refusal on {card_id} ({stage}): {exc}"
+            log.error(err)
+            await self._rollback_claim(card_id, from_status=from_status, error=err)
+            return None
 
-        # Hard lane isolation assertion: refuse cross-lane dispatch before touching Dagu
-        if expected_lane is not None and card_lane != expected_lane:
+        # Hard privacy & stage-lane isolation assertion before touching Dagu
+        if stage_route.lane != expected_lane or (
+            privacy_scope == "private_required" and expected_lane != "LOCAL"
+        ):
             err = (
-                f"Hard lane refusal: DAG {dag_name} requires lane={expected_lane}, "
-                f"but claimed card {card_id} has lane={card_lane}"
+                f"Hard lane refusal: DAG {dag_name} requires stage_lane={expected_lane}, "
+                f"but claimed card {card_id} has privacy_scope={privacy_scope} "
+                f"and stage_route={stage_route.lane}/{stage_route.runner}"
             )
             log.error(err)
             await self._rollback_claim(card_id, from_status=from_status, error=err)
@@ -309,8 +338,18 @@ class BoardDispatcher:
             return None
 
         queue_name = STAGE_QUEUE_BY_DAG[dag_name]
-        params = _build_stage_params(claimed, stage)
-        labels = [f"card_id={card_id}", f"lane={card_lane}", f"stage={stage}"]
+        params = _build_stage_params(
+            claimed,
+            stage,
+            privacy_scope=privacy_scope,
+            stage_route=stage_route,
+        )
+        labels = [
+            f"card_id={card_id}",
+            f"privacy_scope={privacy_scope}",
+            f"stage_lane={stage_route.lane}",
+            f"stage={stage}",
+        ]
 
         try:
             enqueued = await enqueue_dag(
@@ -347,7 +386,9 @@ class BoardDispatcher:
                 "stage": stage,
                 "dag": dag_name,
                 "queue": queue_name,
-                "lane": card_lane,
+                "privacy_scope": privacy_scope,
+                "stage_lane": stage_route.lane,
+                "stage_runner": stage_route.runner,
                 "dagu_run_id": actual_run_id,
             },
         )
@@ -360,7 +401,8 @@ class BoardDispatcher:
                     "stage": stage,
                     "dag": dag_name,
                     "status": to_status,
-                    "lane": card_lane,
+                    "privacy_scope": privacy_scope,
+                    "stage_lane": stage_route.lane,
                 },
             )
         return {
@@ -368,7 +410,9 @@ class BoardDispatcher:
             "stage": stage,
             "dag": dag_name,
             "queue": queue_name,
-            "lane": card_lane,
+            "privacy_scope": privacy_scope,
+            "stage_lane": stage_route.lane,
+            "stage_runner": stage_route.runner,
             "dagu_run_id": actual_run_id,
         }
 
@@ -396,47 +440,48 @@ class BoardDispatcher:
             return []
 
         bcfg = self._cfg.board
-        counts_rows = await self._db.count_board_cards_by_status_lane()
+        counts_rows = await self._db.count_board_cards_by_status_stage_lane()
         active_cards = await self._db.list_active_board_cards()
 
-        def _status_lane_count(status: str, lane: BoardLane) -> int:
+        def _status_stage_lane_count(status: str, stage_lane: BoardLane) -> int:
             total = 0
             for row in counts_rows:
-                if row.get("status") == status and row.get("lane") == lane:
+                if row.get("status") == status and row.get("stage_lane") == stage_lane:
                     total += int(row.get("cnt", 0))
             return total
 
-        wip_local_planning = _status_lane_count("planning", "LOCAL")
-        wip_local_building = _status_lane_count("building", "LOCAL")
-        wip_cloud_planning = _status_lane_count("planning", "CLOUD")
-        wip_cloud_building = _status_lane_count("building", "CLOUD")
+        wip_local_planning = _status_stage_lane_count("planning", "LOCAL")
+        wip_local_building = _status_stage_lane_count("building", "LOCAL")
+        wip_cloud_planning = _status_stage_lane_count("planning", "CLOUD")
+        wip_cloud_building = _status_stage_lane_count("building", "CLOUD")
 
         active_local_exec = sum(
-            1
-            for c in active_cards
-            if c.get("lane") == "LOCAL" and str(c.get("active_dagu_dag") or "") in _LOCAL_EXEC_DAGS
+            1 for c in active_cards if str(c.get("active_dagu_dag") or "") in _LOCAL_EXEC_DAGS
         )
         active_cloud_verifying = sum(
-            1 for c in active_cards if c.get("lane") == "CLOUD" and c.get("status") == "verifying"
+            1
+            for c in active_cards
+            if c.get("status") == "verifying"
+            and str(c.get("active_dagu_dag") or "") == "verify-cloud"
         )
         active_shipping = sum(1 for c in active_cards if c.get("status") == "shipping")
 
         dispatched: list[dict[str, Any]] = []
 
-        # 1. ship-serial (serial deterministic merge/apply across both lanes)
+        # 1. ship-serial (serial deterministic merge/apply; ship stage is always LOCAL/lifeos-local)
         if queue_totals.get("ship-serial", 0) == 0 and active_shipping == 0:
             item = await self._claim_and_enqueue(
                 stage="ship",
                 from_status="approved_to_ship",
                 to_status="shipping",
-                expected_lane=None,
+                expected_lane=cast(BoardLane, "LOCAL"),
                 dag_name="ship-serial",
             )
             if item is not None:
                 dispatched.append(item)
                 queue_totals["ship-serial"] = queue_totals.get("ship-serial", 0) + 1
 
-        # 2. LOCAL lane (single-GPU JIT via exec-local; strict priority verify > build > plan)
+        # 2. LOCAL stage lane (single-GPU JIT via exec-local; strict priority verify > build > plan)
         if queue_totals.get("exec-local", 0) == 0 and active_local_exec == 0:
             local_item: dict[str, Any] | None = None
             local_item = await self._claim_and_enqueue(
@@ -467,7 +512,7 @@ class BoardDispatcher:
                 dispatched.append(local_item)
                 queue_totals["exec-local"] = queue_totals.get("exec-local", 0) + 1
 
-        # 3. CLOUD lane (parallel queues with independent WIP caps: verify > build > plan)
+        # 3. CLOUD stage lane (parallel queues with independent WIP caps: verify > build > plan)
         while (
             queue_totals.get("verify-cloud", 0) < bcfg.wip_cloud_verifying
             and active_cloud_verifying < bcfg.wip_cloud_verifying

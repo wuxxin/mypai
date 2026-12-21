@@ -1,18 +1,23 @@
-"""Unit tests for DaguWorkflowTrigger queue APIs and BoardDispatcher JIT scheduling & recovery."""
+"""Unit tests for DaguWorkflowTrigger queue APIs and hybrid BoardDispatcher JIT scheduling."""
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import httpx
 import pytest
 
 from mypai.gateway.board import BoardService
 from mypai.gateway.board_dispatcher import BoardDispatcher
-from mypai.gateway.board_schemas import BoardCardCreateRequest, BoardParkRequest
-from mypai.gateway.config import BoardConfig, GatewayConfig
+from mypai.gateway.board_schemas import (
+    BoardCardCreateRequest,
+    BoardParkRequest,
+    BoardStageRoutes,
+    StageRouteSpec,
+)
+from mypai.gateway.config import BoardConfig, GatewayConfig, ValidityGateConfig
 from mypai.gateway.events import UiEventBus
 from mypai.gateway.workflow import DaguWorkflowTrigger
 from tests.unit.test_board import InMemoryBoardDb
@@ -94,13 +99,14 @@ def _make_stack(
             wip_cloud_building=3,
             wip_cloud_verifying=3,
             max_attempts=max_attempts,
+            validity_gate=ValidityGateConfig(enabled=False),
         )
     )
     db = InMemoryBoardDb()
     bus = UiEventBus()
     wf = _FakeWorkflows()
-    board = BoardService(cfg, cast(Any, db), workflows=wf, event_bus=bus)
-    dispatcher = BoardDispatcher(cfg, cast(Any, db), board, wf, event_bus=bus)
+    board = BoardService(cfg, db, workflows=wf, event_bus=bus)
+    dispatcher = BoardDispatcher(cfg, db, board, wf, event_bus=bus)
     return dispatcher, board, db, wf
 
 
@@ -153,7 +159,7 @@ async def test_dagu_workflow_trigger_enqueue_get_run_and_queues() -> None:
         "build-cloud",
         queue="build-cloud",
         params={"CARD_ID": "WK-1", "PLAN_ID": "PL-1"},
-        labels=["card_id=WK-1", "lane=CLOUD", "stage=build"],
+        labels=["card_id=WK-1", "stage_lane=CLOUD", "stage=build"],
         dag_run_id="wb-123",
     )
     assert res["dagRunId"] == "wb-123"
@@ -161,7 +167,7 @@ async def test_dagu_workflow_trigger_enqueue_get_run_and_queues() -> None:
         "params": "CARD_ID=WK-1 PLAN_ID=PL-1",
         "queue": "build-cloud",
         "dagRunId": "wb-123",
-        "labels": ["card_id=WK-1", "lane=CLOUD", "stage=build"],
+        "labels": ["card_id=WK-1", "stage_lane=CLOUD", "stage=build"],
     }
 
     detail = await wf.get_dag_run("build-cloud", "wb-123")
@@ -181,12 +187,18 @@ async def test_local_strict_priority_verify_over_build_over_plan(tmp_path: Path)
 
     c_plan = await board.create_card(
         BoardCardCreateRequest(
-            title="Backlog local", description="d", lane="LOCAL", status="backlog"
+            title="Backlog local",
+            description="d",
+            privacy_scope="private_required",
+            status="backlog",
         )
     )
     c_build = await board.create_card(
         BoardCardCreateRequest(
-            title="Planned local", description="d", lane="LOCAL", status="backlog"
+            title="Planned local",
+            description="d",
+            privacy_scope="private_required",
+            status="backlog",
         )
     )
     await db.update_board_card(
@@ -195,7 +207,10 @@ async def test_local_strict_priority_verify_over_build_over_plan(tmp_path: Path)
     )
     c_verify = await board.create_card(
         BoardCardCreateRequest(
-            title="Verify local", description="d", lane="LOCAL", status="backlog"
+            title="Verify local",
+            description="d",
+            privacy_scope="private_required",
+            status="backlog",
         )
     )
     await db.update_board_card(
@@ -203,12 +218,14 @@ async def test_local_strict_priority_verify_over_build_over_plan(tmp_path: Path)
         {"status": "verifying", "plan_id": "PL-2", "build_commit_sha": "deadbeef"},
     )
 
-    # Tick 1: exec-local free -> MUST pick verify-local FIRST and dispatch ONLY 1 LOCAL card
+    # Tick 1: exec-local free -> picks verify-local FIRST and dispatches ONLY 1 LOCAL card
     out1 = await dispatcher.tick()
     assert len(out1["dispatched"]) == 1
     assert out1["dispatched"][0]["dag"] == "verify-local"
     assert out1["dispatched"][0]["card_id"] == c_verify["id"]
     assert wf.enqueued[-1]["params"]["BUILD_COMMIT_SHA"] == "deadbeef"
+    assert wf.enqueued[-1]["params"]["PRIVACY_SCOPE"] == "private_required"
+    assert wf.enqueued[-1]["params"]["STAGE_LANE"] == "LOCAL"
     assert (
         wf.enqueued[-1]["dagRunId"] == (await board.get_card(c_verify["id"]))["active_dagu_run_id"]
     )
@@ -217,7 +234,7 @@ async def test_local_strict_priority_verify_over_build_over_plan(tmp_path: Path)
     out2 = await dispatcher.tick()
     assert out2["dispatched"] == []
 
-    # Free exec-local & finish verify card -> next tick MUST pick build-local over plan-local
+    # Free exec-local & finish verify card -> next tick picks build-local over plan-local
     await db.update_board_card(
         c_verify["id"], {"status": "review", "active_dagu_run_id": None, "active_dagu_dag": None}
     )
@@ -241,36 +258,109 @@ async def test_local_strict_priority_verify_over_build_over_plan(tmp_path: Path)
 
 
 @pytest.mark.asyncio
+async def test_hybrid_stage_routes_dispatch_per_stage_lane(tmp_path: Path) -> None:
+    """A non_private card with custom stage_routes (plan=LOCAL, build=CLOUD, verify=LOCAL) dispatches each stage on its own lane."""
+    dispatcher, board, db, wf = _make_stack(tmp_path)
+
+    mixed_routes = BoardStageRoutes(
+        intake=StageRouteSpec(lane="LOCAL", runner="lifeos-local"),
+        plan=StageRouteSpec(lane="LOCAL", runner="lifeos-local"),
+        build=StageRouteSpec(lane="CLOUD", runner="omp-cloud"),
+        verify=StageRouteSpec(lane="LOCAL", runner="lifeos-local"),
+        ship=StageRouteSpec(lane="LOCAL", runner="lifeos-local"),
+    )
+    card = await board.create_card(
+        BoardCardCreateRequest(
+            title="Mixed hybrid card",
+            description="Plan local, build cloud (omp-cloud), verify local",
+            privacy_scope="non_private",
+            stage_routes=mixed_routes,
+            status="backlog",
+        )
+    )
+
+    # 1. Backlog -> plan-local (NOT plan-cloud!)
+    out_plan = await dispatcher.tick()
+    assert len(out_plan["dispatched"]) == 1
+    assert out_plan["dispatched"][0]["dag"] == "plan-local"
+    assert out_plan["dispatched"][0]["stage_lane"] == "LOCAL"
+    assert out_plan["dispatched"][0]["stage_runner"] == "lifeos-local"
+
+    # 2. Planned (approved) -> build-cloud with RUNNER=omp-cloud!
+    await db.update_board_card(
+        card["id"],
+        {
+            "status": "planned",
+            "plan_id": "PL-mix-1",
+            "plan_approved": True,
+            "active_dagu_dag": None,
+            "active_dagu_run_id": None,
+        },
+    )
+    wf.queues["exec-local"] = {"running": 0, "queued": 0, "total": 0, "max_concurrency": 1}
+    out_build = await dispatcher.tick()
+    assert len(out_build["dispatched"]) == 1
+    assert out_build["dispatched"][0]["dag"] == "build-cloud"
+    assert out_build["dispatched"][0]["stage_lane"] == "CLOUD"
+    assert out_build["dispatched"][0]["stage_runner"] == "omp-cloud"
+    assert wf.enqueued[-1]["params"]["RUNNER"] == "omp-cloud"
+
+    # 3. Verifying -> verify-local (NOT verify-cloud!)
+    await db.update_board_card(
+        card["id"],
+        {
+            "status": "verifying",
+            "build_commit_sha": "abc999",
+            "active_dagu_dag": None,
+            "active_dagu_run_id": None,
+        },
+    )
+    out_verify = await dispatcher.tick()
+    assert len(out_verify["dispatched"]) == 1
+    assert out_verify["dispatched"][0]["dag"] == "verify-local"
+    assert out_verify["dispatched"][0]["stage_lane"] == "LOCAL"
+
+
+@pytest.mark.asyncio
 async def test_cloud_parallel_wip_caps_unapproved_plan_gate_and_ship_serial(
     tmp_path: Path,
 ) -> None:
     dispatcher, board, db, wf = _make_stack(tmp_path)
 
-    # 4 CLOUD backlog cards -> cap 3 dispatched to plan-cloud
+    # 4 non_private backlog cards -> cap 3 dispatched to plan-cloud
     for i in range(4):
         await board.create_card(
             BoardCardCreateRequest(
                 title=f"Cloud backlog {i}",
                 description="desc",
-                lane="CLOUD",
+                privacy_scope="non_private",
                 status="backlog",
                 priority=100 + i,
             )
         )
 
-    # 1 unapproved planned CLOUD card -> MUST NOT dispatch to build-cloud
+    # 1 unapproved planned non_private card -> MUST NOT dispatch to build-cloud
     unapproved = await board.create_card(
-        BoardCardCreateRequest(title="Unapproved", description="d", lane="CLOUD", status="backlog")
+        BoardCardCreateRequest(
+            title="Unapproved",
+            description="d",
+            privacy_scope="non_private",
+            status="backlog",
+        )
     )
     await db.update_board_card(
         unapproved["id"],
         {"status": "planned", "plan_id": "PL-unapproved", "plan_approved": False},
     )
 
-    # 2 approved_to_ship cards -> ONLY 1 dispatched to ship-serial (serial queue)
+    # 2 approved_to_ship cards (one private, one non_private) -> ONLY 1 dispatched to ship-serial (LOCAL)
     ship1 = await board.create_card(
         BoardCardCreateRequest(
-            title="Ship 1", description="d", lane="LOCAL", status="backlog", priority=200
+            title="Ship 1",
+            description="d",
+            privacy_scope="private_required",
+            status="backlog",
+            priority=200,
         )
     )
     await db.update_board_card(
@@ -279,7 +369,11 @@ async def test_cloud_parallel_wip_caps_unapproved_plan_gate_and_ship_serial(
     )
     ship2 = await board.create_card(
         BoardCardCreateRequest(
-            title="Ship 2", description="d", lane="CLOUD", status="backlog", priority=100
+            title="Ship 2",
+            description="d",
+            privacy_scope="non_private",
+            status="backlog",
+            priority=100,
         )
     )
     await db.update_board_card(
@@ -297,7 +391,8 @@ async def test_cloud_parallel_wip_caps_unapproved_plan_gate_and_ship_serial(
     ship_call = next(e for e in wf.enqueued if e["name"] == "ship-serial")
     assert ship_call["params"]["APPROVAL_ID"] == "AP-111"
     assert ship_call["params"]["BUILD_COMMIT_SHA"] == "sha111"
-    assert ship_call["params"]["LANE"] == "LOCAL"
+    assert ship_call["params"]["STAGE_LANE"] == "LOCAL"
+    assert ship_call["params"]["PRIVACY_SCOPE"] == "private_required"
 
     assert len(plan_cloud_dispatched) == 3  # WIP cap = 3
     assert len(build_cloud_dispatched) == 0  # unapproved plan stays blocked
@@ -310,7 +405,10 @@ async def test_enqueue_failure_rolls_back_claim_cleanly(tmp_path: Path) -> None:
 
     card = await board.create_card(
         BoardCardCreateRequest(
-            title="Will rollback", description="d", lane="CLOUD", status="backlog"
+            title="Will rollback",
+            description="d",
+            privacy_scope="non_private",
+            status="backlog",
         )
     )
     out = await dispatcher.tick()
@@ -330,7 +428,12 @@ async def test_crash_reconciliation_retries_then_parks_blocked(tmp_path: Path) -
     dispatcher, board, db, wf = _make_stack(tmp_path, max_attempts=2)
 
     card = await board.create_card(
-        BoardCardCreateRequest(title="Crash test", description="d", lane="CLOUD", status="backlog")
+        BoardCardCreateRequest(
+            title="Crash test",
+            description="d",
+            privacy_scope="non_private",
+            status="backlog",
+        )
     )
     await db.update_board_card(
         card["id"],
@@ -341,9 +444,7 @@ async def test_crash_reconciliation_retries_then_parks_blocked(tmp_path: Path) -
             "attempt_count": 0,
         },
     )
-    # Dagu reports run failed -> attempt 1 -> reset to backlog (retryable)
     wf.dag_runs[("plan-cloud", "wb-dead-1")] = {"statusLabel": "failed", "status": 2}
-    # Block dispatch on this tick via full queue so we can inspect reconciled state cleanly
     wf.queues["plan-cloud"] = {"running": 3, "queued": 0, "total": 3, "max_concurrency": 3}
 
     out1 = await dispatcher.tick()
@@ -353,7 +454,6 @@ async def test_crash_reconciliation_retries_then_parks_blocked(tmp_path: Path) -
     assert after1["active_dagu_run_id"] is None
     assert after1["attempt_count"] == 1
 
-    # Second crash (404 missing in Dagu) -> reaches max_attempts=2 -> parked with blocked!
     await db.update_board_card(
         card["id"],
         {
@@ -380,7 +480,10 @@ async def test_dispatcher_fails_closed_when_dagu_queues_unreachable(tmp_path: Pa
 
     card = await board.create_card(
         BoardCardCreateRequest(
-            title="No blind claim", description="d", lane="CLOUD", status="backlog"
+            title="No blind claim",
+            description="d",
+            privacy_scope="non_private",
+            status="backlog",
         )
     )
     out = await dispatcher.tick()
@@ -420,7 +523,10 @@ async def test_dagu_stop_dag_run_and_park_card_aborts_active_run(tmp_path: Path)
     dispatcher, board, db, wf = _make_stack(tmp_path)
     card = await board.create_card(
         BoardCardCreateRequest(
-            title="Park active build", description="d", lane="CLOUD", status="backlog"
+            title="Park active build",
+            description="d",
+            privacy_scope="non_private",
+            status="backlog",
         )
     )
     await db.update_board_card(
@@ -447,7 +553,6 @@ async def test_dagu_stop_dag_run_and_park_card_aborts_active_run(tmp_path: Path)
     assert park_ev["payload"]["aborted_dagu_run"] is True
     assert park_ev["payload"]["previous_dagu_run_id"] == "wb-run-park"
 
-    # Subsequent dispatcher tick must NOT re-dispatch the parked card
     tick_out = await dispatcher.tick()
     assert tick_out["dispatched"] == []
 
@@ -457,7 +562,12 @@ async def test_manual_dagu_abort_reconciles_to_parked_without_auto_restart(tmp_p
     dispatcher, board, db, wf = _make_stack(tmp_path)
 
     card1 = await board.create_card(
-        BoardCardCreateRequest(title="Abort label", description="d", lane="CLOUD", status="backlog")
+        BoardCardCreateRequest(
+            title="Abort label",
+            description="d",
+            privacy_scope="non_private",
+            status="backlog",
+        )
     )
     await db.update_board_card(
         card1["id"],
@@ -473,7 +583,10 @@ async def test_manual_dagu_abort_reconciles_to_parked_without_auto_restart(tmp_p
 
     card2 = await board.create_card(
         BoardCardCreateRequest(
-            title="Abort code 3", description="d", lane="CLOUD", status="backlog"
+            title="Abort code 3",
+            description="d",
+            privacy_scope="non_private",
+            status="backlog",
         )
     )
     await db.update_board_card(
@@ -491,7 +604,6 @@ async def test_manual_dagu_abort_reconciles_to_parked_without_auto_restart(tmp_p
     out = await dispatcher.tick()
     assert out["reconciled"] == 2
     assert out["dispatched"] == []
-    # Already aborted in Dagu -> dispatcher should NOT call stop_dag_run again
     assert wf.stopped == []
 
     after1 = await board.get_card(card1["id"])

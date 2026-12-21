@@ -7,7 +7,8 @@ Runs strictly locally on `mypai-dagu-local` (mounts `private: [lifeos]`):
 2. Writes a compact local Markdown digest to
    `${LIFEOS_CWD:-$HOME/agent-private/lifeos}/MEMORY/HARVEST/YYYY-MM-DD.md`.
 3. Runs `llm-call --local --json-schema` over the digest to propose at most 3
-   deduplicated candidate `Ideas` cards (`source="lifeos"`, `lane="LOCAL"`,
+   deduplicated candidate `Ideas` cards (`source="lifeos"`,
+   `privacy_scope="private_required"`,
    `idempotency_key="harvest:<YYYY-MM-DD>:<slug>"`, `status="ideas"`) via
    `POST /v1/board/cards` (or prints them when `--dry-run` is passed).
 """
@@ -223,8 +224,8 @@ def render_harvest_digest(
         for card in done_cards:
             cid = str(card.get("short_id") or short_handle(str(card.get("id") or "")))
             title = str(card.get("title") or "").strip()
-            lane = str(card.get("lane") or "LOCAL").upper()
-            lines.append(f"- `{cid}` [{lane}] {title}")
+            scope = str(card.get("privacy_scope") or "private_required")
+            lines.append(f"- `{cid}` [{scope}] {title}")
 
     lines.extend(["", "## Gateway Events & Principal Decisions", ""])
     if not events:
@@ -341,8 +342,7 @@ def _propose_ideas_via_llm(
                 "description": desc,
                 "priority": prio,
                 "source": "lifeos",
-                "lane": "LOCAL",
-                "runner": "lifeos-local",
+                "privacy_scope": "private_required",
                 "status": "ideas",
                 "idempotency_key": f"harvest:{date_str}:{slug}",
             }
@@ -407,8 +407,7 @@ def run_harvest(
                     title=idea["title"],
                     description=idea["description"],
                     source="lifeos",
-                    lane="LOCAL",
-                    runner="lifeos-local",
+                    privacy_scope="private_required",
                     status="ideas",
                     priority=idea["priority"],
                     idempotency_key=idea["idempotency_key"],

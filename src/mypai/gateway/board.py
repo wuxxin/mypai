@@ -1,37 +1,43 @@
-"""Principal Work Board SoT engine, internal stage guardrails, lane transitions & triage."""
+"""Principal Work Board SoT engine: hybrid privacy_scope routing, revision loops & Validity Gate."""
 
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 from collections.abc import Callable
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal
 
+from mypai.gateway.board_db import BoardDbProtocol
 from mypai.gateway.board_schemas import (
     DEFAULT_RUNNER_BY_LANE,
     STAGE_EXPECTED_STATUS,
     BoardAuthorizeStageRequest,
     BoardCardCreateRequest,
     BoardCardPatchRequest,
-    BoardLane,
-    BoardLaneChangeRequest,
     BoardParkRequest,
+    BoardPrivacyScope,
+    BoardPrivacyScopeUpdateRequest,
     BoardPromoteRequest,
     BoardRequestChangesRequest,
     BoardResumeStatus,
+    BoardRevisionEntry,
     BoardStage,
     BoardStageCompleteRequest,
-    resolve_card_work_root,
+    BoardStageRoutes,
+    ValidityGateResult,
+    default_stage_routes,
+    parse_revisions_json,
+    parse_stage_routes,
+    resolve_card_work_root_for_scope,
     serialize_board_card,
     serialize_board_event,
     serialize_evidence_pack,
-    validate_lane_runner,
 )
 from mypai.gateway.config import GatewayConfig
-from mypai.gateway.db import GatewayDatabase
 from mypai.gateway.ids import (
     PREFIX_EVIDENCE_PACK,
     PREFIX_WORK_CARD,
@@ -43,7 +49,12 @@ from mypai.gateway.ids import (
     resolve_handle,
     short_handle,
 )
-from mypai.gateway.ui_surface import BadgeTone, build_evidence_pack_surface, parse_ui_surface
+from mypai.gateway.ui_surface import (
+    build_board_card_evidence_surface,
+    build_evidence_pack_surface,
+    parse_ui_surface,
+)
+from mypai.gateway.validity_gate import ValidityGateEvaluator, can_auto_approve
 
 if TYPE_CHECKING:
     from mypai.gateway.channels.base import ChannelAdapter
@@ -124,9 +135,13 @@ class BoardConflictError(BoardError):
 
 
 class BoardForbiddenError(BoardError):
-    """Raised on cross-lane authorization violations or unauthorized LOCAL -> CLOUD downgrades."""
+    """Raised on cross-lane authorization violations or unauthorized privacy_scope downgrades."""
 
     status_code: int = 403
+
+
+def _iso_utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 def _resume_status_for(
@@ -137,135 +152,86 @@ def _resume_status_for(
     return _RESUME_STATUS_MAP.get(current_status, "backlog")
 
 
-def _goal_badge_tone(goal_status: str) -> BadgeTone:
-    if goal_status == "pass":
-        return "ok"
-    if goal_status == "partial":
-        return "warn"
-    return "bad"
+def _card_privacy_scope(row: dict[str, Any]) -> BoardPrivacyScope:
+    raw = str(row.get("privacy_scope") or "private_required").strip()
+    return "non_private" if raw == "non_private" else "private_required"
 
 
-def _test_badge_tone(test_status: str) -> BadgeTone:
-    if test_status == "pass":
-        return "ok"
-    if test_status == "none":
-        return "default"
-    return "bad"
-
-
-def _build_evidence_surface_dict(
+def _card_stage_routes(
+    row: dict[str, Any],
     *,
-    card: dict[str, Any],
-    pack_id: str,
-    attempt_no: int,
-    plan_id: str,
-    build_commit_sha: str | None,
-    goal_status: str,
-    test_status: str,
-    summary_json: dict[str, Any],
-) -> dict[str, Any]:
-    card_id = str(card["id"])
-    card_short = short_handle(card_id)
-    pack_short = short_handle(pack_id)
-    lane = str(card.get("lane") or "LOCAL")
-
-    goal_block = summary_json.get("goal")
-    goal_dict = goal_block if isinstance(goal_block, dict) else summary_json
-    summary_text = str(goal_dict.get("summary") or summary_json.get("summary") or "").strip()
-    if not summary_text:
-        summary_text = (
-            f"Verification attempt #{attempt_no}: goal={goal_status}, tests={test_status}."
-        )
-
-    evidence_items: list[str] = []
-    raw_criteria = goal_dict.get("criteria")
-    if isinstance(raw_criteria, list):
-        for item in raw_criteria[:6]:
-            if not isinstance(item, dict):
-                continue
-            verdict = str(item.get("verdict") or "UNVERIFIED").upper()
-            criterion = str(item.get("criterion") or "").strip()
-            ev = str(item.get("evidence") or "").strip()
-            if criterion:
-                suffix = f" — {ev[:100]}" if ev else ""
-                evidence_items.append(f"[{verdict}] {criterion[:120]}{suffix}")
-
-    meta_rows: list[tuple[str, str]] = [
-        ("Card", card_short),
-        ("Pack", pack_short),
-        ("Lane", lane),
-        ("Plan", short_handle(plan_id) if plan_id else "none"),
-        ("Commit", build_commit_sha[:12] if build_commit_sha else "none"),
-        ("Attempt", f"#{attempt_no}"),
-    ]
-
-    surface = build_evidence_pack_surface(
-        surface_id=f"board-evidence-{pack_short}",
-        title=f"{card_short} · {str(card.get('title') or 'Work Card')[:80]}",
-        summary=summary_text[:600],
-        subtitle=f"{lane} · Attempt #{attempt_no}",
-        status=f"GOAL: {goal_status.upper()}",
-        status_tone=_goal_badge_tone(goal_status),
-        badges=[
-            (f"TESTS: {test_status.upper()}", _test_badge_tone(test_status)),
-            (lane, "ok" if lane == "LOCAL" else "accent"),
-        ],
-        metadata=meta_rows,
-        evidence_items=evidence_items or None,
+    default_cloud_runner: Literal["agy", "omp-cloud"] = "agy",
+) -> BoardStageRoutes:
+    scope = _card_privacy_scope(row)
+    return parse_stage_routes(
+        row.get("stage_routes"),
+        scope,
+        default_cloud_runner=default_cloud_runner,
     )
-    return surface.model_dump(mode="json")
 
 
 def _build_plan_approval_surface_dict(card: dict[str, Any]) -> dict[str, Any]:
     card_id = str(card["id"])
     card_short = short_handle(card_id)
     plan_id = str(card.get("plan_id") or "")
-    lane = str(card.get("lane") or "LOCAL")
+    scope = _card_privacy_scope(card)
+    routes = _card_stage_routes(card)
     meta = dict(card.get("metadata") or {})
     plan_summary = str(meta.get("plan_summary") or card.get("description") or "").strip()
+    scope_label = "PRIVATE (LOCAL)" if scope == "private_required" else "NON-PRIVATE"
+
+    metadata_rows: list[tuple[str, str]] = [
+        ("Card", card_short),
+        ("Privacy", scope),
+        ("Plan", short_handle(plan_id) if plan_id else "none"),
+        ("Build Route", f"{routes.build.lane}/{routes.build.runner}"),
+        ("Priority", str(card.get("priority", 100))),
+    ]
+    plan_file_path = str(meta.get("plan_file_path") or meta.get("plan_path") or "").strip()
+    if plan_file_path:
+        metadata_rows.append(("Plan File", plan_file_path))
 
     surface = build_evidence_pack_surface(
         surface_id=f"board-plan-{card_short}",
         title=f"{card_short} · {str(card.get('title') or 'Work Card')[:80]}",
         summary=plan_summary[:500] or "Plan ready for Principal approval.",
-        subtitle=f"Needs Plan OK · {lane}",
+        subtitle=f"Needs Plan OK · {scope_label}",
         status="NEEDS PLAN OK",
         status_tone="warn",
         badges=[
             (f"RISK: {str(card.get('risk_level') or 'high').upper()}", "bad"),
-            (lane, "ok" if lane == "LOCAL" else "accent"),
+            (scope_label, "ok" if scope == "private_required" else "accent"),
         ],
-        metadata=[
-            ("Card", card_short),
-            ("Plan", short_handle(plan_id) if plan_id else "none"),
-            ("Runner", str(card.get("runner") or "")),
-            ("Priority", str(card.get("priority", 100))),
-        ],
+        metadata=metadata_rows,
     )
     return surface.model_dump(mode="json")
 
 
 class BoardService:
-    """Principal Work Board state engine, internal stage guardrails & triage actions."""
+    """Principal Work Board state engine, internal stage guardrails, revision loops & Validity Gate."""
 
     def __init__(
         self,
         config: GatewayConfig,
-        db: GatewayDatabase,
+        db: BoardDbProtocol,
         *,
         informs: InformService | None = None,
         channel: ChannelAdapter | None = None,
         workflows: Any = None,
         event_bus: UiEventBus | None = None,
         on_wake_dispatcher: Callable[[], Any] | None = None,
+        validity_gate: ValidityGateEvaluator | None = None,
     ) -> None:
         self._cfg = config
-        self._db = db
+        self._db: BoardDbProtocol = db
         self._informs = informs
         self._channel = channel
         self._workflows = workflows
         self._event_bus = event_bus
         self._on_wake_dispatcher = on_wake_dispatcher
+        self._validity_gate = validity_gate
+        if self._validity_gate is None and config.board.validity_gate.enabled:
+            self._validity_gate = ValidityGateEvaluator(config)
         self._bg_tasks: set[asyncio.Task[Any]] = set()
 
     def set_wake_dispatcher(self, callback: Callable[[], Any] | None) -> None:
@@ -294,10 +260,10 @@ class BoardService:
             except Exception:
                 log.debug("Failed to publish board SSE event", exc_info=True)
 
-    def resolve_work_root(self, lane: BoardLane, card_id: str) -> Path:
-        """Resolve the kernel-isolated artifact & worktree directory for a card."""
-        return resolve_card_work_root(
-            lane,
+    def resolve_work_root(self, privacy_scope: BoardPrivacyScope, card_id: str) -> Path:
+        """Resolve the kernel-isolated artifact & worktree directory strictly from privacy_scope."""
+        return resolve_card_work_root_for_scope(
+            privacy_scope,
             card_id,
             local_work_root=self._cfg.board.local_work_root,
             cloud_work_root=self._cfg.board.cloud_work_root,
@@ -345,18 +311,18 @@ class BoardService:
         except Exception:
             log.debug("Could not insert board event %s for %s", event_type, card_id, exc_info=True)
 
-    def _copy_card_spec_for_lane_change(
+    def _copy_card_spec_for_scope_change(
         self,
         card: dict[str, Any],
         *,
-        from_lane: BoardLane,
-        to_lane: BoardLane,
-        new_runner: str,
+        from_scope: BoardPrivacyScope,
+        to_scope: BoardPrivacyScope,
+        stage_routes: BoardStageRoutes,
     ) -> None:
-        """Copy ONLY approved card spec/plan JSON cleanly to destination lane root (never symlinks)."""
+        """Copy ONLY approved card spec/plan JSON cleanly to destination scope root (never symlinks)."""
         card_id = str(card["id"])
-        src_root = self.resolve_work_root(from_lane, card_id)
-        dst_root = self.resolve_work_root(to_lane, card_id)
+        src_root = self.resolve_work_root(from_scope, card_id)
+        dst_root = self.resolve_work_root(to_scope, card_id)
 
         try:
             dst_root.mkdir(parents=True, exist_ok=True)
@@ -364,8 +330,8 @@ class BoardService:
                 "id": card_id,
                 "title": card["title"],
                 "description": card["description"],
-                "lane": to_lane,
-                "runner": new_runner,
+                "privacy_scope": to_scope,
+                "stage_routes": stage_routes.model_dump(mode="json"),
                 "priority": int(card.get("priority", 100)),
                 "risk_level": card.get("risk_level", "low"),
                 "repo_path": card.get("repo_path"),
@@ -387,10 +353,31 @@ class BoardService:
             log.warning(
                 "Could not sync card spec for %s (%s -> %s): %s",
                 card_id,
-                from_lane,
-                to_lane,
+                from_scope,
+                to_scope,
                 exc,
             )
+
+    async def _call_create_inform(
+        self,
+        *,
+        urgency: Literal["low", "normal", "urgent"] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any] | None:
+        if self._informs is None:
+            return None
+        fn = self._informs.create_inform
+        if urgency is not None:
+            try:
+                sig = inspect.signature(fn)
+                has_varkw = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+                if "urgency" in sig.parameters or has_varkw:
+                    kwargs["urgency"] = urgency
+            except (TypeError, ValueError):
+                pass
+        return await fn(**kwargs)
 
     async def _send_board_gate_inform(
         self,
@@ -399,14 +386,28 @@ class BoardService:
         gate: str,
         ui_surface: dict[str, Any] | None = None,
         extra_fields: list[tuple[str, str]] | None = None,
+        validity_result: ValidityGateResult | None = None,
     ) -> dict[str, Any] | None:
         if self._informs is None:
             return None
 
         card_id = str(card["id"])
         card_short = short_handle(card_id)
-        lane = str(card.get("lane") or "LOCAL")
+        scope = _card_privacy_scope(card)
         title_text = str(card.get("title") or "").strip()
+        meta = dict(card.get("metadata") or {})
+        plan_file_path = str(meta.get("plan_file_path") or meta.get("plan_path") or "").strip()
+
+        inform_tier: Literal["info", "work_complete", "alert"] = "info"
+        inform_urgency: Literal["low", "normal", "urgent"] = "normal"
+        interaction_mode: Literal["none", "confirm"] = "confirm"
+        inform_meta: dict[str, Any] = {
+            "board_card_id": card_id,
+            "board_gate": gate,
+            "privacy_scope": scope,
+        }
+        if plan_file_path:
+            inform_meta["plan_file_path"] = plan_file_path
 
         if gate == "plan_approval":
             inform_title = f"Needs Plan OK · {card_short}"
@@ -418,39 +419,76 @@ class BoardService:
             surface = ui_surface or _build_plan_approval_surface_dict(card)
             fields = [
                 ("Card", card_short),
-                ("Lane", lane),
+                ("Privacy", scope),
                 ("Risk", str(card.get("risk_level") or "high")),
                 *(extra_fields or []),
             ]
+            if plan_file_path:
+                fields.append(("Plan File", plan_file_path))
             render_preview = True
             idem_key = f"board:plan_approval:{card_id}:{card.get('plan_id') or 'plan'}"
         elif gate == "review_ship":
             inform_title = f"Review Ready · {card_short}"
+            validity_line = ""
+            if validity_result is not None:
+                mode_tag = "shadow" if validity_result.shadow_mode else "active"
+                validity_line = (
+                    f"\nValidity Gate ({mode_tag}): `{validity_result.verdict}` "
+                    f"({validity_result.confidence}) — {validity_result.reasoning[:200]}"
+                )
             body = (
                 f"**{title_text}**\n"
                 f"Verification completed. React 👍 to ship, 👎 to park, "
-                f"or reply `/board changes {card_short} <feedback>`."
+                f"or reply `/board changes {card_short} <feedback>`.{validity_line}"
             )
             surface = ui_surface
             fields = [
                 ("Card", card_short),
-                ("Lane", lane),
+                ("Privacy", scope),
                 ("Evidence", short_handle(str(card.get("latest_evidence_id") or ""))),
                 *(extra_fields or []),
             ]
+            if validity_result is not None:
+                fields.append(
+                    ("Validity", f"{validity_result.verdict} ({validity_result.confidence})")
+                )
             render_preview = True
             idem_key = f"board:review_ship:{card_id}:{card.get('latest_evidence_id') or 'rev'}"
+        elif gate == "validity_auto_approved":
+            inform_title = f"Auto-Approved to Ship · {card_short}"
+            reason = (
+                validity_result.reasoning[:240] if validity_result else "Low-risk checks passed"
+            )
+            body = (
+                f"**{title_text}**\n"
+                f"Local LifeOS Validity Gate auto-approved low-risk card (`{card_short}`) "
+                f"for `ship-serial`.\n{reason}"
+            )
+            surface = ui_surface
+            fields = [
+                ("Card", card_short),
+                ("Privacy", scope),
+                ("Approval", short_handle(str(card.get("approval_id") or ""))),
+                *(extra_fields or []),
+            ]
+            render_preview = False
+            inform_tier = "work_complete"
+            inform_urgency = "low"
+            interaction_mode = "none"
+            idem_key = (
+                f"board:validity_auto_approved:{card_id}:{card.get('latest_evidence_id') or 'rev'}"
+            )
         elif gate == "idea_promote":
             inform_title = f"High-Priority Idea · {card_short}"
             body = (
                 f"**{title_text}**\n"
                 f"{str(card.get('description') or '')[:320]}\n"
-                f"React 👍 to promote to Backlog (`LOCAL`) or 👎 to dismiss."
+                f"React 👍 to promote to Backlog (`{scope}`) or 👎 to dismiss."
             )
             surface = None
             fields = [
                 ("Card", card_short),
-                ("Lane", lane),
+                ("Privacy", scope),
                 ("Priority", str(card.get("priority", 100))),
                 *(extra_fields or []),
             ]
@@ -460,21 +498,18 @@ class BoardService:
             return None
 
         try:
-            return await self._informs.create_inform(
+            return await self._call_create_inform(
+                urgency=inform_urgency,
                 title=inform_title,
                 body=body,
                 fields=fields,
-                tier="info",
-                interaction_mode="confirm",
+                tier=inform_tier,
+                interaction_mode=interaction_mode,
                 ui_surface=surface,
                 render_preview_card=render_preview,
                 source="board",
                 idempotency_key=idem_key,
-                metadata={
-                    "board_card_id": card_id,
-                    "board_gate": gate,
-                    "board_lane": lane,
-                },
+                metadata=inform_meta,
             )
         except Exception:
             log.warning(
@@ -489,13 +524,13 @@ class BoardService:
         self,
         *,
         status: str | None = None,
-        lane: str | None = None,
+        privacy_scope: str | None = None,
         since: datetime | str | None = None,
         limit: int = 200,
     ) -> list[dict[str, Any]]:
         rows = await self._db.list_board_cards(
             status=status,
-            lane=lane,
+            privacy_scope=privacy_scope,
             since=since,
             limit=limit,
         )
@@ -512,11 +547,15 @@ class BoardService:
             if existing is not None:
                 return serialize_board_card(existing)
 
-        default_runner = (
-            self._cfg.board.default_cloud_runner if req.lane == "CLOUD" else "lifeos-local"
-        )
         try:
-            runner = validate_lane_runner(req.lane, req.runner or default_runner)
+            routes = (
+                req.stage_routes.enforce_privacy_scope(req.privacy_scope)
+                if req.stage_routes is not None
+                else default_stage_routes(
+                    req.privacy_scope,
+                    cloud_runner=self._cfg.board.default_cloud_runner,
+                )
+            )
         except ValueError as exc:
             raise BoardError(str(exc), status_code=422) from exc
 
@@ -526,8 +565,8 @@ class BoardService:
             title=req.title,
             description=req.description,
             source=req.source,
-            lane=req.lane,
-            runner=runner,
+            privacy_scope=req.privacy_scope,
+            stage_routes=routes.model_dump(mode="json"),
             status=req.status,
             priority=req.priority,
             risk_level=req.risk_level,
@@ -541,8 +580,8 @@ class BoardService:
             event_type="card_created",
             payload={
                 "source": req.source,
-                "lane": req.lane,
-                "runner": runner,
+                "privacy_scope": req.privacy_scope,
+                "stage_routes": routes.model_dump(mode="json"),
                 "status": req.status,
                 "priority": req.priority,
                 "risk_level": req.risk_level,
@@ -553,14 +592,14 @@ class BoardService:
                 "action": "created",
                 "card_id": card_id,
                 "status": row["status"],
-                "lane": row["lane"],
+                "privacy_scope": row["privacy_scope"],
             }
         )
 
-        # LifeOS LOCAL ideas stay batched in morning digest UNLESS priority >= high_priority_threshold
+        # LifeOS private ideas stay batched in morning digest UNLESS priority >= high_priority_threshold
         if (
             req.source == "lifeos"
-            and req.lane == "LOCAL"
+            and req.privacy_scope == "private_required"
             and req.status == "ideas"
             and req.priority >= self._cfg.board.high_priority_threshold
         ):
@@ -622,7 +661,7 @@ class BoardService:
                 "action": "patched",
                 "card_id": card_id,
                 "status": updated["status"],
-                "lane": updated["lane"],
+                "privacy_scope": updated["privacy_scope"],
             }
         )
         return serialize_board_card(updated)
@@ -655,44 +694,47 @@ class BoardService:
                 f"Card {card_short} must be in 'ideas' to promote (currently {row['status']!r})"
             )
 
-        old_lane = cast(BoardLane, row["lane"])
-        target_lane = req.lane or old_lane
+        old_scope = _card_privacy_scope(row)
+        target_scope = req.privacy_scope or old_scope
 
-        if old_lane == "LOCAL" and target_lane == "CLOUD":
+        if old_scope == "private_required" and target_scope == "non_private":
             if actor != "principal" or not req.confirm_downgrade:
                 raise BoardForbiddenError(
-                    f"Downgrading {card_short} from LOCAL to CLOUD requires Principal confirmation "
-                    "(actor='principal' and confirm_downgrade=true)"
+                    f"Downgrading {card_short} from private_required to non_private requires "
+                    "Principal confirmation (actor='principal' and confirm_downgrade=true)"
                 )
 
-        if target_lane != old_lane:
-            default_runner = (
-                self._cfg.board.default_cloud_runner if target_lane == "CLOUD" else "lifeos-local"
-            )
-            desired_runner = req.runner or default_runner
-        else:
-            desired_runner = req.runner or str(row["runner"])
-
         try:
-            target_runner = validate_lane_runner(target_lane, desired_runner)
+            if req.stage_routes is not None:
+                target_routes = req.stage_routes.enforce_privacy_scope(target_scope)
+            elif target_scope != old_scope:
+                target_routes = default_stage_routes(
+                    target_scope,
+                    cloud_runner=self._cfg.board.default_cloud_runner,
+                )
+            else:
+                target_routes = _card_stage_routes(
+                    row,
+                    default_cloud_runner=self._cfg.board.default_cloud_runner,
+                ).enforce_privacy_scope(target_scope)
         except ValueError as exc:
             raise BoardError(str(exc), status_code=422) from exc
 
         updates: dict[str, Any] = {
             "status": "backlog",
-            "lane": target_lane,
-            "runner": target_runner,
+            "privacy_scope": target_scope,
+            "stage_routes": target_routes.model_dump(mode="json"),
             "last_error": None,
         }
         if req.priority is not None:
             updates["priority"] = int(req.priority)
 
-        if target_lane != old_lane:
-            self._copy_card_spec_for_lane_change(
+        if target_scope != old_scope:
+            self._copy_card_spec_for_scope_change(
                 row,
-                from_lane=old_lane,
-                to_lane=target_lane,
-                new_runner=target_runner,
+                from_scope=old_scope,
+                to_scope=target_scope,
+                stage_routes=target_routes,
             )
 
         updated = await self._db.update_board_card(card_id, updates)
@@ -704,9 +746,9 @@ class BoardService:
             actor=actor,
             event_type="card_promoted",
             payload={
-                "from_lane": old_lane,
-                "to_lane": target_lane,
-                "runner": target_runner,
+                "from_privacy_scope": old_scope,
+                "to_privacy_scope": target_scope,
+                "stage_routes": target_routes.model_dump(mode="json"),
                 "priority": updated["priority"],
             },
         )
@@ -715,7 +757,7 @@ class BoardService:
                 "action": "promoted",
                 "card_id": card_id,
                 "status": "backlog",
-                "lane": target_lane,
+                "privacy_scope": target_scope,
             }
         )
         self._wake_dispatcher()
@@ -758,7 +800,7 @@ class BoardService:
                 "action": "plan_approved",
                 "card_id": card_id,
                 "status": updated["status"],
-                "lane": updated["lane"],
+                "privacy_scope": updated["privacy_scope"],
             }
         )
         self._wake_dispatcher()
@@ -804,7 +846,7 @@ class BoardService:
                 "action": "approved_to_ship",
                 "card_id": card_id,
                 "status": "approved_to_ship",
-                "lane": updated["lane"],
+                "privacy_scope": updated["privacy_scope"],
                 "approval_id": approval_id,
             }
         )
@@ -818,6 +860,7 @@ class BoardService:
         *,
         actor: str = "principal",
     ) -> dict[str, Any]:
+        """Structured Principal revision/extension loop (adjust | extend | replan)."""
         row = await self._resolve_card_row(handle_or_id)
         card_id = str(row["id"])
         card_short = short_handle(card_id)
@@ -826,22 +869,70 @@ class BoardService:
                 f"Card {card_short} must be in 'review' to request changes (currently {row['status']!r})"
             )
 
+        revisions = parse_revisions_json(row.get("revisions_json"))
+        next_revision_no = max(int(row.get("revision_count") or 0), len(revisions)) + 1
+
+        target_stage: Literal["plan", "build"]
+        next_status: str
+        next_plan_approved: bool
+
+        if req.kind == "adjust":
+            target_stage = "build"
+            next_status = "planned"
+            next_plan_approved = True
+        elif req.kind == "extend":
+            if req.skip_replan:
+                target_stage = "build"
+                next_status = "planned"
+                next_plan_approved = True
+            else:
+                target_stage = "plan"
+                next_status = "backlog"
+                next_plan_approved = False
+        else:
+            # req.kind == "replan"
+            target_stage = "plan"
+            next_status = "backlog"
+            next_plan_approved = False
+
+        entry = BoardRevisionEntry(
+            revision_no=next_revision_no,
+            kind=req.kind,
+            feedback=req.feedback,
+            target_stage=target_stage,
+            requested_by=actor,
+            base_commit_sha=row.get("build_commit_sha") or row.get("base_commit_sha"),
+            created_at=_iso_utc_now(),
+        )
+        entry_dict = entry.model_dump(mode="json")
+        revisions.append(entry_dict)
+
         meta = dict(row.get("metadata") or {})
         history = list(meta.get("feedback_history") or [])
-        history.append({"actor": actor, "feedback": req.feedback})
+        history.append(
+            {
+                "actor": actor,
+                "kind": req.kind,
+                "revision_no": next_revision_no,
+                "feedback": req.feedback,
+            }
+        )
         meta["latest_feedback"] = req.feedback
+        meta["latest_revision"] = entry_dict
         meta["feedback_history"] = history[-20:]
 
-        updated = await self._db.update_board_card(
-            card_id,
-            {
-                "status": "planned",
-                "plan_approved": True,
-                "approval_id": None,
-                "last_error": None,
-                "metadata": meta,
-            },
-        )
+        updates: dict[str, Any] = {
+            "status": next_status,
+            "plan_approved": next_plan_approved,
+            "approval_id": None,
+            "attempt_count": 0,
+            "revision_count": next_revision_no,
+            "revisions_json": revisions,
+            "last_error": None,
+            "metadata": meta,
+        }
+
+        updated = await self._db.update_board_card(card_id, updates)
         if updated is None:
             raise BoardNotFoundError(f"Work Board card not found: {card_id}")
 
@@ -849,14 +940,23 @@ class BoardService:
             card_id,
             actor=actor,
             event_type="changes_requested",
-            payload={"feedback": req.feedback},
+            payload={
+                "kind": req.kind,
+                "revision_no": next_revision_no,
+                "target_stage": target_stage,
+                "skip_replan": bool(req.skip_replan),
+                "to_status": next_status,
+                "feedback": req.feedback,
+            },
         )
         self._publish(
             {
                 "action": "changes_requested",
                 "card_id": card_id,
-                "status": "planned",
-                "lane": updated["lane"],
+                "kind": req.kind,
+                "revision_count": next_revision_no,
+                "status": next_status,
+                "privacy_scope": updated["privacy_scope"],
             }
         )
         self._wake_dispatcher()
@@ -883,6 +983,7 @@ class BoardService:
                 "status": "backlog",
                 "plan_approved": False,
                 "approval_id": None,
+                "attempt_count": 0,
                 "last_error": None,
             },
         )
@@ -900,7 +1001,7 @@ class BoardService:
                 "action": "replan",
                 "card_id": card_id,
                 "status": "backlog",
-                "lane": updated["lane"],
+                "privacy_scope": updated["privacy_scope"],
             }
         )
         self._wake_dispatcher()
@@ -980,7 +1081,7 @@ class BoardService:
                 "card_id": card_id,
                 "status": "parked",
                 "park_reason": req.reason,
-                "lane": updated["lane"],
+                "privacy_scope": updated["privacy_scope"],
             }
         )
         self._wake_dispatcher()
@@ -1025,55 +1126,65 @@ class BoardService:
                 "action": "resumed",
                 "card_id": card_id,
                 "status": target_status,
-                "lane": updated["lane"],
+                "privacy_scope": updated["privacy_scope"],
             }
         )
         self._wake_dispatcher()
         return serialize_board_card(updated)
 
-    async def change_lane(
+    async def update_privacy_scope(
         self,
         handle_or_id: str,
-        req: BoardLaneChangeRequest,
+        req: BoardPrivacyScopeUpdateRequest,
         *,
         actor: str = "principal",
     ) -> dict[str, Any]:
+        """Update card privacy_scope and per-stage routing with downgrade confirmation guard."""
         row = await self._resolve_card_row(handle_or_id)
         card_id = str(row["id"])
         card_short = short_handle(card_id)
         if row.get("active_dagu_run_id"):
             raise BoardConflictError(
-                f"Cannot change lane on {card_short} while stage run "
+                f"Cannot change privacy_scope on {card_short} while stage run "
                 f"{row['active_dagu_run_id']} is active"
             )
 
-        old_lane = cast(BoardLane, row["lane"])
-        new_lane = req.lane
-        default_runner = (
-            self._cfg.board.default_cloud_runner if new_lane == "CLOUD" else "lifeos-local"
-        )
+        old_scope = _card_privacy_scope(row)
+        new_scope = req.privacy_scope
+
+        if old_scope == "private_required" and new_scope == "non_private":
+            if actor != "principal" or not req.confirm_downgrade:
+                raise BoardForbiddenError(
+                    f"Downgrading {card_short} from private_required to non_private requires "
+                    "Principal confirmation (actor='principal' and confirm_downgrade=true)"
+                )
+
         try:
-            new_runner = validate_lane_runner(new_lane, req.runner or default_runner)
+            if req.stage_routes is not None:
+                new_routes = req.stage_routes.enforce_privacy_scope(new_scope)
+            elif new_scope != old_scope:
+                new_routes = default_stage_routes(
+                    new_scope,
+                    cloud_runner=self._cfg.board.default_cloud_runner,
+                )
+            else:
+                new_routes = _card_stage_routes(
+                    row,
+                    default_cloud_runner=self._cfg.board.default_cloud_runner,
+                ).enforce_privacy_scope(new_scope)
         except ValueError as exc:
             raise BoardError(str(exc), status_code=422) from exc
 
-        if old_lane == "LOCAL" and new_lane == "CLOUD":
-            if actor != "principal" or not req.confirm_downgrade:
-                raise BoardForbiddenError(
-                    f"Downgrading {card_short} from LOCAL to CLOUD requires Principal confirmation "
-                    "(actor='principal' and confirm_downgrade=true)"
-                )
-
         updates: dict[str, Any] = {
-            "lane": new_lane,
-            "runner": new_runner,
+            "privacy_scope": new_scope,
+            "stage_routes": new_routes.model_dump(mode="json"),
         }
-        if new_lane != old_lane:
-            self._copy_card_spec_for_lane_change(
+        if new_scope != old_scope:
+            self._copy_card_spec_for_scope_change(
                 row,
-                from_lane=old_lane,
-                to_lane=new_lane,
-                new_runner=new_runner,
+                from_scope=old_scope,
+                to_scope=new_scope,
+                stage_routes=new_routes,
             )
             # Clear worktree path tied to the previous sandbox mount namespace
             updates["worktree_path"] = None
@@ -1085,20 +1196,20 @@ class BoardService:
         await self._record_event(
             card_id,
             actor=actor,
-            event_type="lane_changed",
+            event_type="privacy_scope_changed",
             payload={
-                "from_lane": old_lane,
-                "to_lane": new_lane,
-                "runner": new_runner,
+                "from_privacy_scope": old_scope,
+                "to_privacy_scope": new_scope,
+                "stage_routes": new_routes.model_dump(mode="json"),
                 "confirm_downgrade": bool(req.confirm_downgrade),
             },
         )
         self._publish(
             {
-                "action": "lane_changed",
+                "action": "privacy_scope_changed",
                 "card_id": card_id,
                 "status": updated["status"],
-                "lane": new_lane,
+                "privacy_scope": new_scope,
             }
         )
         self._wake_dispatcher()
@@ -1191,26 +1302,30 @@ class BoardService:
 
         for card in cards:
             st = str(card["status"])
-            lane = str(card["lane"])
+            routes = _card_stage_routes(
+                card,
+                default_cloud_runner=self._cfg.board.default_cloud_runner,
+            )
             counts[st] = counts.get(st, 0) + 1
             if card.get("needs_plan_approval"):
                 counts["needs_plan_approval"] += 1
             if st == "parked" and card.get("park_reason") == "blocked":
                 blocked_count += 1
 
-            if lane == "LOCAL":
-                if st == "planning":
+            if st == "planning":
+                if routes.plan.lane == "LOCAL":
                     local_planning += 1
-                elif st == "building":
-                    local_building += 1
-                elif st == "verifying":
-                    local_verifying += 1
-            elif lane == "CLOUD":
-                if st == "planning":
+                else:
                     cloud_planning += 1
-                elif st == "building":
+            elif st == "building":
+                if routes.build.lane == "LOCAL":
+                    local_building += 1
+                else:
                     cloud_building += 1
-                elif st == "verifying":
+            elif st == "verifying":
+                if routes.verify.lane == "LOCAL":
+                    local_verifying += 1
+                else:
                     cloud_verifying += 1
 
         wip = {
@@ -1247,23 +1362,35 @@ class BoardService:
         row = await self._resolve_card_row(handle_or_id)
         card_id = str(row["id"])
         card_short = short_handle(card_id)
-        card_lane = cast(BoardLane, row["lane"])
+        scope = _card_privacy_scope(row)
+        try:
+            routes = _card_stage_routes(
+                row,
+                default_cloud_runner=self._cfg.board.default_cloud_runner,
+            )
+        except ValueError as exc:
+            raise BoardForbiddenError(
+                f"Invalid stage_routes on {card_short} for privacy_scope={scope!r}: {exc}"
+            ) from exc
 
-        if card_lane != req.lane:
+        stage_route = routes.for_stage(req.stage)
+        if (scope == "private_required" and req.lane != "LOCAL") or stage_route.lane != req.lane:
             await self._record_event(
                 card_id,
                 actor=f"dagu:{req.stage}",
                 event_type="stage_auth_denied",
                 payload={
                     "reason": "cross_lane",
-                    "card_lane": card_lane,
+                    "privacy_scope": scope,
+                    "expected_stage_lane": stage_route.lane,
                     "requested_lane": req.lane,
                     "dagu_run_id": req.dagu_run_id,
                 },
             )
             raise BoardForbiddenError(
-                f"Cross-lane authorization denied for {card_short}: "
-                f"card lane is {card_lane}, requested lane is {req.lane}"
+                f"Cross-lane authorization denied for {card_short} stage {req.stage!r}: "
+                f"privacy_scope={scope}, stage route lane is {stage_route.lane}, "
+                f"requested lane is {req.lane}"
             )
 
         active_run_id = row.get("active_dagu_run_id")
@@ -1351,14 +1478,16 @@ class BoardService:
                     f"Ship stage requires valid Principal approval_id token for {card_short}"
                 )
 
-        work_root = self.resolve_work_root(card_lane, card_id)
+        work_root = self.resolve_work_root(scope, card_id)
         await self._record_event(
             card_id,
             actor=f"dagu:{req.stage}",
             event_type="stage_authorized",
             payload={
                 "stage": req.stage,
-                "lane": card_lane,
+                "privacy_scope": scope,
+                "stage_lane": stage_route.lane,
+                "stage_runner": stage_route.runner,
                 "dagu_run_id": req.dagu_run_id,
                 "work_root": str(work_root),
             },
@@ -1367,6 +1496,7 @@ class BoardService:
             "ok": True,
             "card": serialize_board_card(row),
             "work_root": str(work_root),
+            "stage_route": stage_route.model_dump(mode="json"),
         }
 
     async def fail_active_stage(
@@ -1428,7 +1558,7 @@ class BoardService:
                 "action": event_type,
                 "card_id": card_id,
                 "status": updated["status"],
-                "lane": updated["lane"],
+                "privacy_scope": updated["privacy_scope"],
                 "parked_blocked": parked_blocked,
             }
         )
@@ -1440,16 +1570,22 @@ class BoardService:
         handle_or_id: str,
         req: BoardStageCompleteRequest,
     ) -> dict[str, Any]:
-        """Atomically advance or fail a card upon stage DAG completion."""
+        """Atomically advance or fail a card upon stage DAG completion (with Validity Gate on verify)."""
         row = await self._resolve_card_row(handle_or_id)
         card_id = str(row["id"])
         card_short = short_handle(card_id)
-        card_lane = cast(BoardLane, row["lane"])
+        scope = _card_privacy_scope(row)
+        routes = _card_stage_routes(
+            row,
+            default_cloud_runner=self._cfg.board.default_cloud_runner,
+        )
+        stage_route = routes.for_stage(req.stage)
 
-        if card_lane != req.lane:
+        if (scope == "private_required" and req.lane != "LOCAL") or stage_route.lane != req.lane:
             raise BoardForbiddenError(
-                f"Cross-lane stage-complete denied for {card_short}: "
-                f"card lane={card_lane}, requested lane={req.lane}"
+                f"Cross-lane stage-complete denied for {card_short} stage {req.stage!r}: "
+                f"privacy_scope={scope}, stage route lane={stage_route.lane}, "
+                f"requested lane={req.lane}"
             )
 
         active_run_id = row.get("active_dagu_run_id")
@@ -1490,6 +1626,8 @@ class BoardService:
         }
         created_pack: dict[str, Any] | None = None
         review_surface: dict[str, Any] | None = None
+        validity_result: ValidityGateResult | None = None
+        auto_approved_by_gate = False
 
         if req.stage == "intake":
             updates["status"] = "ideas"
@@ -1502,12 +1640,16 @@ class BoardService:
             raw_risk = artifacts.get("risk_level")
             if raw_risk in ("low", "high"):
                 updates["risk_level"] = raw_risk
-            # Automated intake may only escalate CLOUD -> LOCAL, never downgrade LOCAL -> CLOUD
-            if card_lane == "CLOUD" and artifacts.get("lane") == "LOCAL":
-                updates["lane"] = "LOCAL"
-                updates["runner"] = "lifeos-local"
+            # Automated intake may ONLY escalate non_private -> private_required, NEVER downgrade!
+            if scope == "non_private" and artifacts.get("privacy_scope") == "private_required":
+                updates["privacy_scope"] = "private_required"
+                updates["stage_routes"] = default_stage_routes("private_required").model_dump(
+                    mode="json"
+                )
             if artifacts.get("summary"):
                 meta["intake_summary"] = str(artifacts["summary"])
+            if artifacts.get("sanitized_spec_path"):
+                meta["sanitized_spec_path"] = str(artifacts["sanitized_spec_path"])
             updates["metadata"] = meta
 
         elif req.stage == "plan":
@@ -1522,7 +1664,9 @@ class BoardService:
             updates["risk_level"] = risk_level
             updates["plan_approved"] = auto_approve
             if artifacts.get("plan_path"):
-                meta["plan_path"] = str(artifacts["plan_path"])
+                plan_path_str = str(artifacts["plan_path"])
+                meta["plan_path"] = plan_path_str
+                meta["plan_file_path"] = plan_path_str
             plan_summary = artifacts.get("summary") or artifacts.get("goal")
             if plan_summary:
                 meta["plan_summary"] = str(plan_summary)
@@ -1560,7 +1704,7 @@ class BoardService:
             if test_status not in ("pass", "fail", "none"):
                 test_status = "fail"
 
-            work_root = self.resolve_work_root(card_lane, card_id)
+            work_root = self.resolve_work_root(scope, card_id)
             artifact_dir = str(
                 artifacts.get("artifact_dir") or (work_root / "evidence" / str(attempt_no))
             )
@@ -1568,23 +1712,32 @@ class BoardService:
             summary_json = dict(raw_summary) if isinstance(raw_summary, dict) else {}
 
             raw_surface = artifacts.get("ui_surface")
+            custom_surface_provided = False
             if isinstance(raw_surface, dict) and raw_surface:
                 try:
                     review_surface = parse_ui_surface(raw_surface).model_dump(mode="json")
+                    custom_surface_provided = True
                 except Exception:
                     review_surface = None
-            if review_surface is None:
-                review_surface = _build_evidence_surface_dict(
-                    card=row,
-                    pack_id=pack_id,
-                    attempt_no=attempt_no,
-                    plan_id=plan_id,
-                    build_commit_sha=build_commit_sha,
-                    goal_status=goal_status,
-                    test_status=test_status,
-                    summary_json=summary_json,
-                )
 
+            pack_preview_row: dict[str, Any] = {
+                "id": pack_id,
+                "card_id": card_id,
+                "attempt_no": attempt_no,
+                "plan_id": plan_id,
+                "build_commit_sha": build_commit_sha,
+                "goal_status": goal_status,
+                "test_status": test_status,
+                "artifact_dir": artifact_dir,
+                "summary_json": summary_json,
+                "validity_json": None,
+            }
+            if review_surface is None:
+                review_surface = build_board_card_evidence_surface(
+                    row, pack_preview_row
+                ).model_dump(mode="json")
+
+            # 1. Persist board_evidence_packs FIRST before running Validity Gate
             created_pack = await self._db.create_board_evidence_pack(
                 pack_id=pack_id,
                 card_id=card_id,
@@ -1597,12 +1750,74 @@ class BoardService:
                 artifact_dir=artifact_dir,
                 summary_json=summary_json,
                 ui_surface=review_surface,
+                validity_json=None,
             )
-            updates["status"] = "review"
+
+            # 2. Run synchronous bounded Local LifeOS Validity Gate (fail-closed)
+            vg_cfg = self._cfg.board.validity_gate
+            if vg_cfg.enabled and self._validity_gate is not None:
+                validity_result = await self._validity_gate.evaluate(
+                    card=row,
+                    evidence_pack=created_pack,
+                    work_root=work_root,
+                )
+                auto_approved_by_gate = can_auto_approve(
+                    config=vg_cfg,
+                    risk_level=str(row.get("risk_level") or "low"),
+                    goal_status=goal_status,
+                    test_status=test_status,
+                    result=validity_result,
+                )
+                if auto_approved_by_gate:
+                    validity_result = validity_result.model_copy(update={"auto_approved": True})
+
+                validity_dict = validity_result.model_dump(mode="json")
+                if not custom_surface_provided:
+                    pack_with_validity = {**created_pack, "validity_json": validity_dict}
+                    review_surface = build_board_card_evidence_surface(
+                        row, pack_with_validity
+                    ).model_dump(mode="json")
+
+                updated_pack = await self._db.update_board_evidence_pack_validity(
+                    pack_id,
+                    validity_json=validity_dict,
+                    ui_surface=review_surface,
+                )
+                if updated_pack is not None:
+                    created_pack = updated_pack
+                else:
+                    created_pack = {
+                        **created_pack,
+                        "validity_json": validity_dict,
+                        "ui_surface": review_surface,
+                    }
+
+                await self._record_event(
+                    card_id,
+                    actor="gateway:validity-gate",
+                    event_type="validity_gate_evaluated",
+                    payload={
+                        "evidence_pack_id": pack_id,
+                        "verdict": validity_result.verdict,
+                        "confidence": validity_result.confidence,
+                        "shadow_mode": validity_result.shadow_mode,
+                        "auto_approved": auto_approved_by_gate,
+                        "model": validity_result.model,
+                        "duration_ms": validity_result.duration_ms,
+                    },
+                )
+
             updates["latest_evidence_id"] = pack_id
             updates["attempt_count"] = max(int(row.get("attempt_count") or 0), attempt_no)
             if build_commit_sha:
                 updates["build_commit_sha"] = build_commit_sha
+
+            if auto_approved_by_gate:
+                approval_id = new_approval_id()
+                updates["status"] = "approved_to_ship"
+                updates["approval_id"] = approval_id
+            else:
+                updates["status"] = "review"
 
         elif req.stage == "ship":
             updates["status"] = "done"
@@ -1627,35 +1842,64 @@ class BoardService:
             event_type="stage_completed",
             payload={
                 "stage": req.stage,
-                "lane": updated["lane"],
+                "privacy_scope": updated["privacy_scope"],
+                "stage_lane": stage_route.lane,
                 "dagu_run_id": req.dagu_run_id,
                 "to_status": updated["status"],
                 **({"evidence_pack_id": created_pack["id"]} if created_pack else {}),
             },
         )
+        if auto_approved_by_gate and created_pack is not None and validity_result is not None:
+            await self._record_event(
+                card_id,
+                actor="gateway:validity-gate",
+                event_type="validity_gate_auto_approved",
+                payload={
+                    "evidence_pack_id": created_pack["id"],
+                    "approval_id": updated.get("approval_id"),
+                    "verdict": validity_result.verdict,
+                    "confidence": validity_result.confidence,
+                    "model": validity_result.model,
+                },
+            )
+
         self._publish(
             {
                 "action": "stage_completed",
                 "stage": req.stage,
                 "card_id": card_id,
                 "status": updated["status"],
-                "lane": updated["lane"],
+                "privacy_scope": updated["privacy_scope"],
+                **({"auto_approved": True} if auto_approved_by_gate else {}),
             }
         )
 
-        # Fire interactive Signal/Desktop informs on Principal decision gates
+        # Fire interactive Signal/Desktop informs on Principal decision gates (or low-urgency auto-approve inform)
         if req.stage == "plan" and updated["status"] == "planned" and not updated["plan_approved"]:
             await self._send_board_gate_inform(updated, gate="plan_approval")
-        elif req.stage == "verify" and updated["status"] == "review" and created_pack is not None:
-            await self._send_board_gate_inform(
-                updated,
-                gate="review_ship",
-                ui_surface=review_surface,
-                extra_fields=[
-                    ("Goal", str(created_pack["goal_status"]).upper()),
-                    ("Tests", str(created_pack["test_status"]).upper()),
-                ],
-            )
+        elif req.stage == "verify" and created_pack is not None:
+            if auto_approved_by_gate and updated["status"] == "approved_to_ship":
+                await self._send_board_gate_inform(
+                    updated,
+                    gate="validity_auto_approved",
+                    ui_surface=review_surface,
+                    validity_result=validity_result,
+                    extra_fields=[
+                        ("Goal", str(created_pack["goal_status"]).upper()),
+                        ("Tests", str(created_pack["test_status"]).upper()),
+                    ],
+                )
+            elif updated["status"] == "review":
+                await self._send_board_gate_inform(
+                    updated,
+                    gate="review_ship",
+                    ui_surface=review_surface,
+                    validity_result=validity_result,
+                    extra_fields=[
+                        ("Goal", str(created_pack["goal_status"]).upper()),
+                        ("Tests", str(created_pack["test_status"]).upper()),
+                    ],
+                )
 
         self._wake_dispatcher()
         result: dict[str, Any] = {
@@ -1665,6 +1909,8 @@ class BoardService:
         }
         if created_pack is not None:
             result["evidence_pack"] = serialize_evidence_pack(created_pack)
+        if validity_result is not None:
+            result["validity_gate"] = validity_result.model_dump(mode="json")
         return result
 
     async def handle_inform_reaction(
@@ -1734,7 +1980,7 @@ class BoardService:
                 card = await self.promote_card(card_id, BoardPromoteRequest(), actor=actor)
                 return (
                     f"⬆️ **Promoted** · `{card['short_id']}` {card['title']} "
-                    f"→ `backlog` (`{card['lane']}`)."
+                    f"→ `backlog` (`{card['privacy_scope']}`)."
                 )
             card = await self.park_card(
                 card_id,
