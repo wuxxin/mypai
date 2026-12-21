@@ -23,6 +23,7 @@ import shutil
 import subprocess
 import sys
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -34,7 +35,12 @@ from mypai.gateway.board_schemas import BoardCardCreateRequest
 from mypai.gateway.ids import short_handle
 
 MAX_HARVEST_IDEAS = 3
+MAX_STALE_IDEAS = 10
 MAX_EVENTS_IN_DIGEST = 50
+OPEN_IDEAS_LIMIT = 50
+DISMISSED_CANCELLED_LIMIT = 30
+DISMISSED_ARCHIVED_LIMIT = 20
+DISMISSED_WINDOW_DAYS = 30
 HTTP_TIMEOUT_SECONDS = 15.0
 
 _TELEMETRY_EXCLUDED_TOKENS = (
@@ -42,6 +48,17 @@ _TELEMETRY_EXCLUDED_TOKENS = (
     "turn_telemetry",
     "telemetry",
     "oneoff",
+)
+
+_CARD_NOTE_KEYS = (
+    "reason",
+    "rejection_reason",
+    "dismissal_reason",
+    "cancel_reason",
+    "notes",
+    "note",
+    "park_reason",
+    "last_error",
 )
 
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
@@ -63,11 +80,34 @@ HARVEST_IDEAS_SCHEMA: dict[str, Any] = {
                 "required": ["slug", "title", "description"],
                 "additionalProperties": False,
             },
-        }
+        },
+        "stale_ideas": {
+            "type": "array",
+            "maxItems": MAX_STALE_IDEAS,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "card_id": {"type": "string"},
+                    "reason": {"type": "string", "maxLength": 400},
+                },
+                "required": ["card_id", "reason"],
+                "additionalProperties": False,
+            },
+        },
     },
     "required": ["ideas"],
     "additionalProperties": False,
 }
+
+
+@dataclass(frozen=True)
+class HarvestSignals:
+    """Bounded Gateway signals collected for nightly LifeOS consolidation."""
+
+    events: list[dict[str, Any]]
+    done_cards: list[dict[str, Any]]
+    open_ideas: list[dict[str, Any]]
+    dismissed_cards: list[dict[str, Any]]
 
 
 class SignalHarvestError(RuntimeError):
@@ -111,6 +151,45 @@ def _sanitize_slug(raw: str, fallback_idx: int) -> str:
     return cleaned[:48].rstrip("-") or f"idea-{fallback_idx}"
 
 
+def _normalize_title(raw: str) -> str:
+    return " ".join(raw.strip().lower().split())
+
+
+def _card_handle(card: Mapping[str, Any]) -> str:
+    short_id = str(card.get("short_id") or "").strip()
+    if short_id:
+        return short_id
+    full_id = str(card.get("id") or "").strip()
+    if full_id:
+        return short_handle(full_id)
+    return "WK-unknown"
+
+
+def _extract_card_note(card: Mapping[str, Any]) -> str:
+    """Extract the first non-empty rejection/dismissal note or reason from a card."""
+    sources: list[Mapping[str, Any]] = [card]
+    meta = card.get("metadata")
+    if isinstance(meta, Mapping):
+        sources.append(meta)
+    for src in sources:
+        for key in _CARD_NOTE_KEYS:
+            val = src.get(key)
+            if isinstance(val, str) and val.strip():
+                return " ".join(val.split())[:240]
+    return ""
+
+
+def _format_card_age(card: Mapping[str, Any], reference_dt: datetime) -> str:
+    created = _parse_iso_dt(card.get("created_at") or card.get("updated_at"))
+    if created is None:
+        return "age unknown"
+    delta = max(timedelta(0), reference_dt - created)
+    if delta.days >= 1:
+        return f"{delta.days}d"
+    hours = int(delta.total_seconds() // 3600)
+    return f"{hours}h"
+
+
 def _resolve_llm_bin(env: Mapping[str, str]) -> str:
     override = (env.get("MYPAI_LLM_CALL_BIN") or "").strip()
     if override:
@@ -124,15 +203,79 @@ def _resolve_llm_bin(env: Mapping[str, str]) -> str:
     return "llm-call"
 
 
+def _fetch_board_cards(
+    client: httpx.Client,
+    *,
+    gateway_url: str,
+    headers: Mapping[str, str],
+    status: str,
+    limit: int,
+    since_dt: datetime | None = None,
+    allow_unavailable: bool = False,
+) -> list[dict[str, Any]]:
+    params: dict[str, str] = {"status": status, "limit": str(limit)}
+    if since_dt is not None:
+        params["since"] = since_dt.isoformat().replace("+00:00", "Z")
+
+    try:
+        resp = client.get(
+            f"{gateway_url}/v1/board/cards",
+            params=params,
+            headers=dict(headers),
+            timeout=HTTP_TIMEOUT_SECONDS,
+        )
+    except httpx.HTTPError as exc:
+        if allow_unavailable:
+            return []
+        raise SignalHarvestError(f"Failed to query GET /v1/board/cards: {exc}") from exc
+
+    if resp.status_code != 200:
+        unavailable_codes = (404, 422, 501, 503) if allow_unavailable else (404, 503)
+        if resp.status_code in unavailable_codes:
+            return []
+        raise SignalHarvestError(
+            f"GET /v1/board/cards failed (HTTP {resp.status_code}): {resp.text[:300]}"
+        )
+
+    try:
+        body = resp.json()
+    except ValueError as exc:
+        if allow_unavailable:
+            return []
+        raise SignalHarvestError("GET /v1/board/cards returned invalid JSON") from exc
+
+    raw_cards = body.get("cards") if isinstance(body, dict) else body
+    if not isinstance(raw_cards, list):
+        return []
+
+    cards: list[dict[str, Any]] = []
+    for card in raw_cards:
+        if not isinstance(card, dict):
+            continue
+        if str(card.get("status") or "").strip().lower() != status:
+            continue
+        if since_dt is not None:
+            ts = _parse_iso_dt(
+                card.get("updated_at")
+                or card.get("cancelled_at")
+                or card.get("archived_at")
+                or card.get("created_at")
+            )
+            if ts is not None and ts < since_dt:
+                continue
+        cards.append(card)
+    return cards
+
+
 def _fetch_gateway_signals(
     client: httpx.Client,
     *,
     gateway_url: str,
     token: str,
     since_dt: datetime,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    dismissed_since_dt: datetime | None = None,
+) -> HarvestSignals:
     headers = {"Authorization": f"Bearer {token}"}
-    since_iso = since_dt.isoformat().replace("+00:00", "Z")
 
     events: list[dict[str, Any]] = []
     try:
@@ -166,39 +309,61 @@ def _fetch_gateway_signals(
                 continue
             events.append(item)
 
-    done_cards: list[dict[str, Any]] = []
-    try:
-        cards_resp = client.get(
-            f"{gateway_url}/v1/board/cards",
-            params={"status": "done", "since": since_iso, "limit": "50"},
-            headers=headers,
-            timeout=HTTP_TIMEOUT_SECONDS,
-        )
-    except httpx.HTTPError as exc:
-        raise SignalHarvestError(f"Failed to query GET /v1/board/cards: {exc}") from exc
+    done_cards = _fetch_board_cards(
+        client,
+        gateway_url=gateway_url,
+        headers=headers,
+        status="done",
+        limit=50,
+        since_dt=since_dt,
+        allow_unavailable=False,
+    )
+    open_ideas = _fetch_board_cards(
+        client,
+        gateway_url=gateway_url,
+        headers=headers,
+        status="ideas",
+        limit=OPEN_IDEAS_LIMIT,
+        since_dt=None,
+        allow_unavailable=True,
+    )
 
-    if cards_resp.status_code == 200:
-        try:
-            body = cards_resp.json()
-        except ValueError as exc:
-            raise SignalHarvestError("GET /v1/board/cards returned invalid JSON") from exc
-        raw_cards = body.get("cards") if isinstance(body, dict) else body
-        if isinstance(raw_cards, list):
-            for card in raw_cards:
-                if not isinstance(card, dict):
-                    continue
-                if str(card.get("status") or "").lower() != "done":
-                    continue
-                updated = _parse_iso_dt(card.get("updated_at") or card.get("created_at"))
-                if updated is not None and updated < since_dt:
-                    continue
-                done_cards.append(card)
-    elif cards_resp.status_code not in (404, 503):
-        raise SignalHarvestError(
-            f"GET /v1/board/cards failed (HTTP {cards_resp.status_code}): {cards_resp.text[:300]}"
-        )
+    dismissed_cutoff = dismissed_since_dt or (since_dt - timedelta(days=DISMISSED_WINDOW_DAYS - 1))
+    cancelled_cards = _fetch_board_cards(
+        client,
+        gateway_url=gateway_url,
+        headers=headers,
+        status="cancelled",
+        limit=DISMISSED_CANCELLED_LIMIT,
+        since_dt=dismissed_cutoff,
+        allow_unavailable=True,
+    )
+    archived_cards = _fetch_board_cards(
+        client,
+        gateway_url=gateway_url,
+        headers=headers,
+        status="archived",
+        limit=DISMISSED_ARCHIVED_LIMIT,
+        since_dt=dismissed_cutoff,
+        allow_unavailable=True,
+    )
 
-    return events[:MAX_EVENTS_IN_DIGEST], done_cards
+    dismissed_cards: list[dict[str, Any]] = []
+    seen_dismissed_ids: set[str] = set()
+    for card in [*cancelled_cards, *archived_cards]:
+        dedup_key = str(card.get("id") or card.get("short_id") or "").strip()
+        if dedup_key:
+            if dedup_key in seen_dismissed_ids:
+                continue
+            seen_dismissed_ids.add(dedup_key)
+        dismissed_cards.append(card)
+
+    return HarvestSignals(
+        events=events[:MAX_EVENTS_IN_DIGEST],
+        done_cards=done_cards,
+        open_ideas=open_ideas,
+        dismissed_cards=dismissed_cards,
+    )
 
 
 def render_harvest_digest(
@@ -207,13 +372,20 @@ def render_harvest_digest(
     hours: int,
     events: Sequence[Mapping[str, Any]],
     done_cards: Sequence[Mapping[str, Any]],
+    open_ideas: Sequence[Mapping[str, Any]] = (),
+    dismissed_cards: Sequence[Mapping[str, Any]] = (),
+    stale_ideas: Sequence[Mapping[str, Any]] = (),
+    now_utc: datetime | None = None,
 ) -> str:
+    ref_dt = now_utc or datetime.now(timezone.utc)
     lines = [
         f"# Gateway Signal Harvest — {date_str}",
         "",
         f"- **Window:** last {hours}h",
         f"- **Completed Work Board Cards:** {len(done_cards)}",
         f"- **Non-Ephemeral Gateway Events:** {len(events)}",
+        f"- **Open Ideas Backlog:** {len(open_ideas)}",
+        f"- **Recently Dismissed / Rejected Cards:** {len(dismissed_cards)}",
         "",
         "## Completed Work Board Cards",
         "",
@@ -222,7 +394,7 @@ def render_harvest_digest(
         lines.append("_None in window._")
     else:
         for card in done_cards:
-            cid = str(card.get("short_id") or short_handle(str(card.get("id") or "")))
+            cid = _card_handle(card)
             title = str(card.get("title") or "").strip()
             scope = str(card.get("privacy_scope") or "private_required")
             lines.append(f"- `{cid}` [{scope}] {title}")
@@ -246,6 +418,55 @@ def render_harvest_digest(
                 line += f": {summary[:220]}"
             lines.append(line)
 
+    lines.extend(["", "## Open Ideas Backlog (Active)", ""])
+    if not open_ideas:
+        lines.append("_None currently open._")
+    else:
+        for card in open_ideas:
+            cid = _card_handle(card)
+            age = _format_card_age(card, ref_dt)
+            title = " ".join(str(card.get("title") or "").split())
+            lines.append(f"- `{cid}` ({age}) {title}")
+
+    lines.extend(["", "## Recently Dismissed / Rejected Ideas (Negative Signal)", ""])
+    if not dismissed_cards:
+        lines.append("_None in recent window._")
+    else:
+        for card in dismissed_cards:
+            cid = _card_handle(card)
+            status = str(card.get("status") or "dismissed").strip().lower()
+            source = str(card.get("source") or "unknown").strip()
+            title = " ".join(str(card.get("title") or "").split())
+            note = _extract_card_note(card)
+            line = f"- `{cid}` [{status}, source={source}] {title}"
+            if note:
+                line += f" — Reason/Notes: {note}"
+            lines.append(line)
+
+    if stale_ideas:
+        open_titles_by_id: dict[str, str] = {}
+        for card in open_ideas:
+            title = " ".join(str(card.get("title") or "").split())
+            if not title:
+                continue
+            for key_name in ("id", "short_id"):
+                val = str(card.get(key_name) or "").strip()
+                if val:
+                    open_titles_by_id[val] = title
+            open_titles_by_id[_card_handle(card)] = title
+
+        lines.extend(["", "## Stale / Potentially Invalid Open Ideas (Advisory)", ""])
+        for item in stale_ideas:
+            card_id = str(item.get("card_id") or "").strip()
+            reason = " ".join(str(item.get("reason") or "").split())
+            if not card_id or not reason:
+                continue
+            matched_title = open_titles_by_id.get(card_id, "")
+            if matched_title:
+                lines.append(f"- `{card_id}` ({matched_title}): {reason}")
+            else:
+                lines.append(f"- `{card_id}`: {reason}")
+
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -253,15 +474,26 @@ def _propose_ideas_via_llm(
     *,
     digest_text: str,
     date_str: str,
+    hours: int,
     max_ideas: int,
     env: Mapping[str, str],
-) -> list[dict[str, Any]]:
+    open_ideas: Sequence[Mapping[str, Any]] = (),
+    dismissed_cards: Sequence[Mapping[str, Any]] = (),
+) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
     llm_bin = _resolve_llm_bin(env)
     prompt = (
-        f"Review this 24h Gateway signal digest ({date_str}) and propose at most {max_ideas} "
+        f"Review this {hours}h Gateway signal digest ({date_str}) and propose at most {max_ideas} "
         f"high-signal, deduplicated, actionable Work Board Ideas for the Principal.\n"
-        f"Return an empty list if nothing warrants a concrete follow-up task.\n"
-        f"Keep slugs short lowercase kebab-case.\n\n"
+        f"Rules:\n"
+        f"- Do NOT propose any idea that duplicates or overlaps an existing card in "
+        f"'Open Ideas Backlog (Active)'.\n"
+        f"- Do NOT propose any idea that overlaps or repeats a theme from "
+        f"'Recently Dismissed / Rejected Ideas (Negative Signal)'.\n"
+        f"- Review 'Open Ideas Backlog (Active)' against completed cards and recent events: "
+        f"if any open idea appears superseded, already resolved, or no longer valid, flag it "
+        f"in `stale_ideas` as {{card_id, reason}} (advisory only).\n"
+        f"- Return an empty `ideas` list if nothing warrants a concrete new follow-up task.\n"
+        f"- Keep slugs short lowercase kebab-case.\n\n"
         f"{digest_text}"
     )
     cmd = [
@@ -272,7 +504,10 @@ def _propose_ideas_via_llm(
         "--json-schema",
         json.dumps(HARVEST_IDEAS_SCHEMA, separators=(",", ":"), ensure_ascii=False),
         "--system",
-        "You are a local LifeOS nightly signal harvester. Output only strict JSON matching the schema.",
+        (
+            "You are a local LifeOS nightly signal harvester. Output only strict JSON matching the schema. "
+            "Never duplicate open ideas or recently dismissed themes; flag obsolete open ideas advisably in stale_ideas."
+        ),
         "--timeout",
         "180",
         "--source",
@@ -295,7 +530,7 @@ def _propose_ideas_via_llm(
         )
     raw = proc.stdout.strip()
     if not raw:
-        return []
+        return [], []
     try:
         envelope = json.loads(raw)
     except json.JSONDecodeError as exc:
@@ -310,44 +545,79 @@ def _propose_ideas_via_llm(
         except json.JSONDecodeError as exc:
             raise SignalHarvestError(f"llm-call text field is invalid JSON: {exc}") from exc
 
-    raw_ideas = obj.get("ideas") if isinstance(obj, dict) else None
-    if not isinstance(raw_ideas, list):
-        return []
+    existing_titles = {
+        _normalize_title(str(card.get("title") or ""))
+        for card in [*open_ideas, *dismissed_cards]
+        if str(card.get("title") or "").strip()
+    }
+    open_idem_keys = {
+        str(card.get("idempotency_key") or "").strip()
+        for card in open_ideas
+        if str(card.get("idempotency_key") or "").strip()
+    }
 
-    cap = max(0, min(int(max_ideas), MAX_HARVEST_IDEAS))
-    seen_slugs: set[str] = set()
+    raw_ideas = obj.get("ideas") if isinstance(obj, dict) else None
     normalized: list[dict[str, Any]] = []
-    for idx, item in enumerate(raw_ideas, start=1):
-        if len(normalized) >= cap:
-            break
-        if not isinstance(item, dict):
-            continue
-        title = str(item.get("title") or "").strip()[:240]
-        desc = str(item.get("description") or "").strip()[:4000]
-        if not title or not desc:
-            continue
-        slug = _sanitize_slug(str(item.get("slug") or title), idx)
-        if slug in seen_slugs:
-            continue
-        seen_slugs.add(slug)
-        raw_prio = item.get("priority", 100)
-        try:
-            prio = max(0, min(199, int(raw_prio)))
-        except (TypeError, ValueError):
-            prio = 100
-        normalized.append(
-            {
-                "slug": slug,
-                "title": title,
-                "description": desc,
-                "priority": prio,
-                "source": "lifeos",
-                "privacy_scope": "private_required",
-                "status": "ideas",
-                "idempotency_key": f"harvest:{date_str}:{slug}",
-            }
-        )
-    return normalized
+    if isinstance(raw_ideas, list):
+        cap = max(0, min(int(max_ideas), MAX_HARVEST_IDEAS))
+        seen_slugs: set[str] = set()
+        seen_titles: set[str] = set()
+        for idx, item in enumerate(raw_ideas, start=1):
+            if len(normalized) >= cap:
+                break
+            if not isinstance(item, dict):
+                continue
+            title = str(item.get("title") or "").strip()[:240]
+            desc = str(item.get("description") or "").strip()[:4000]
+            if not title or not desc:
+                continue
+            norm_title = _normalize_title(title)
+            if norm_title in existing_titles or norm_title in seen_titles:
+                continue
+            slug = _sanitize_slug(str(item.get("slug") or title), idx)
+            idem_key = f"harvest:{date_str}:{slug}"
+            if slug in seen_slugs or idem_key in open_idem_keys:
+                continue
+            seen_slugs.add(slug)
+            seen_titles.add(norm_title)
+            raw_prio = item.get("priority", 100)
+            try:
+                prio = max(0, min(199, int(raw_prio)))
+            except (TypeError, ValueError):
+                prio = 100
+            normalized.append(
+                {
+                    "slug": slug,
+                    "title": title,
+                    "description": desc,
+                    "priority": prio,
+                    "source": "lifeos",
+                    "privacy_scope": "private_required",
+                    "status": "ideas",
+                    "idempotency_key": idem_key,
+                }
+            )
+
+    raw_stale = obj.get("stale_ideas") if isinstance(obj, dict) else None
+    stale_ideas: list[dict[str, str]] = []
+    if isinstance(raw_stale, list):
+        seen_stale_ids: set[str] = set()
+        for entry in raw_stale:
+            if len(stale_ideas) >= MAX_STALE_IDEAS:
+                break
+            if not isinstance(entry, dict):
+                continue
+            card_id = str(entry.get("card_id") or "").strip()
+            reason = " ".join(str(entry.get("reason") or "").split())[:400]
+            if not card_id or not reason:
+                continue
+            key = card_id.lower()
+            if key in seen_stale_ids:
+                continue
+            seen_stale_ids.add(key)
+            stale_ideas.append({"card_id": card_id, "reason": reason})
+
+    return normalized, stale_ideas
 
 
 def run_harvest(
@@ -366,35 +636,56 @@ def run_harvest(
     effective_env = os.environ if env is None else env
     now = now_utc or datetime.now(timezone.utc)
     since_dt = now - timedelta(hours=max(1, hours))
+    dismissed_since_dt = now - timedelta(days=DISMISSED_WINDOW_DAYS)
 
     owned_client = client is None
     http_client = client or httpx.Client(timeout=HTTP_TIMEOUT_SECONDS)
     try:
-        events, done_cards = _fetch_gateway_signals(
+        signals = _fetch_gateway_signals(
             http_client,
             gateway_url=gateway_url.rstrip("/"),
             token=token,
             since_dt=since_dt,
+            dismissed_since_dt=dismissed_since_dt,
         )
 
         digest_text = render_harvest_digest(
             date_str=date_str,
             hours=hours,
-            events=events,
-            done_cards=done_cards,
+            events=signals.events,
+            done_cards=signals.done_cards,
+            open_ideas=signals.open_ideas,
+            dismissed_cards=signals.dismissed_cards,
+            now_utc=now,
         )
         digest_path = lifeos_cwd / "MEMORY" / "HARVEST" / f"{date_str}.md"
         digest_path.parent.mkdir(parents=True, exist_ok=True)
         digest_path.write_text(digest_text, encoding="utf-8")
 
         proposed: list[dict[str, Any]] = []
-        if events or done_cards:
-            proposed = _propose_ideas_via_llm(
+        stale_ideas: list[dict[str, str]] = []
+        if signals.events or signals.done_cards:
+            proposed, stale_ideas = _propose_ideas_via_llm(
                 digest_text=digest_text,
                 date_str=date_str,
+                hours=hours,
                 max_ideas=max_ideas,
                 env=effective_env,
+                open_ideas=signals.open_ideas,
+                dismissed_cards=signals.dismissed_cards,
             )
+            if stale_ideas:
+                digest_text = render_harvest_digest(
+                    date_str=date_str,
+                    hours=hours,
+                    events=signals.events,
+                    done_cards=signals.done_cards,
+                    open_ideas=signals.open_ideas,
+                    dismissed_cards=signals.dismissed_cards,
+                    stale_ideas=stale_ideas,
+                    now_utc=now,
+                )
+                digest_path.write_text(digest_text, encoding="utf-8")
 
         created: list[dict[str, Any]] = []
         if not dry_run and proposed:
@@ -434,9 +725,12 @@ def run_harvest(
         return {
             "date": date_str,
             "digest_path": str(digest_path),
-            "events_count": len(events),
-            "done_cards_count": len(done_cards),
+            "events_count": len(signals.events),
+            "done_cards_count": len(signals.done_cards),
+            "open_ideas_count": len(signals.open_ideas),
+            "dismissed_cards_count": len(signals.dismissed_cards),
             "proposed_cards": proposed,
+            "stale_ideas": stale_ideas,
             "created_cards": created,
             "dry_run": dry_run,
         }
@@ -505,9 +799,11 @@ def main(
         print(json.dumps(result, ensure_ascii=False))
     else:
         print(
-            f"Harvested {result['events_count']} events & {result['done_cards_count']} done cards "
+            f"Harvested {result['events_count']} events, {result['done_cards_count']} done, "
+            f"{result['open_ideas_count']} open ideas, {result['dismissed_cards_count']} dismissed "
             f"-> {result['digest_path']} (proposed={len(result['proposed_cards'])}, "
-            f"created={len(result['created_cards'])}, dry_run={result['dry_run']})"
+            f"stale={len(result['stale_ideas'])}, created={len(result['created_cards'])}, "
+            f"dry_run={result['dry_run']})"
         )
     return 0
 
