@@ -22,7 +22,11 @@ from mypai.gateway.attachments import AttachmentStore
 from mypai.gateway.backends import ChatTurnInput
 from mypai.gateway.channels.base import InboundAttachment, InboundEvent, OutboundResult
 from mypai.gateway.chat import PrincipalChatController, _parse_summary_json
-from mypai.gateway.chat_memory import build_inform_handoff_prefix
+from mypai.gateway.chat_memory import (
+    build_inform_handoff_prefix,
+    resolve_summary_model,
+    summarize_transcript_via_router,
+)
 from mypai.gateway.config import GatewayConfig, NamedSessionConfig
 from mypai.gateway.db import GatewayDatabase
 from mypai.gateway.events import UiEventBus
@@ -1351,11 +1355,15 @@ async def test_multi_surface_routing_sse_events_and_inform_handoff(tmp_path: Pat
 
     cfg = GatewayConfig()
     spec = NamedSessionConfig(name="principal-chat", kind="chat", cwd=tmp_path)
+    offline_http = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _r: httpx.Response(503, json={"error": "offline"}))
+    )
     ctrl = PrincipalChatController(
         cfg,
         cast(Any, db),
         ch,
         session_config=spec,
+        http_client=offline_http,
         event_bus=bus,
         informs=cast(Any, informs),
         presence=presence,
@@ -1426,6 +1434,7 @@ async def test_multi_surface_routing_sse_events_and_inform_handoff(tmp_path: Pat
         assert "All tests passed on branch feat/m4." in first_prompt
     finally:
         await ctrl.stop()
+        await offline_http.aclose()
 
 
 @pytest.mark.asyncio
@@ -1460,11 +1469,15 @@ async def test_chat_http_and_ui_routes_pagination_upload_and_sse_stream(tmp_path
     att_store.get = _get_mem  # type: ignore[method-assign]
 
     spec = NamedSessionConfig(name="principal-chat", kind="chat", cwd=tmp_path)
+    offline_http = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _r: httpx.Response(503, json={"error": "offline"}))
+    )
     ctrl = PrincipalChatController(
         cfg,
         cast(Any, db),
         ch,
         session_config=spec,
+        http_client=offline_http,
         event_bus=bus,
         attachments=att_store,
         lifeos_cmd_override=[sys.executable, str(mock_script), str(rpc_log), "stream"],
@@ -1631,3 +1644,132 @@ async def test_chat_http_and_ui_routes_pagination_upload_and_sse_stream(tmp_path
             assert "event: presence" not in joined
     finally:
         await ctrl.stop()
+        await offline_http.aclose()
+
+
+@pytest.mark.asyncio
+async def test_principal_chat_send_message_non_wedging_and_peer_envelope(tmp_path: Path) -> None:
+    """Phase 12 T5: send_message timeout keeps busy=True, injects [peer:<caller>], never wedges."""
+    slow_script = tmp_path / "slow_chat_omp.py"
+    slow_script.write_text(
+        """#!/usr/bin/env python3
+import json, sys, time
+
+log_path = sys.argv[1]
+print(json.dumps({"type": "ready", "protocolVersion": 1}), flush=True)
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    cmd = json.loads(line)
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(cmd) + "\\n")
+    if cmd.get("type") == "prompt":
+        msg = cmd.get("message", "")
+        print(json.dumps({
+            "type": "message_update",
+            "assistantMessageEvent": {"type": "text_delta", "delta": "thinking..."},
+        }), flush=True)
+        if "SLOW" in msg:
+            time.sleep(0.3)
+        print(json.dumps({
+            "type": "message_end",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": f"chat:{msg}"}]},
+        }), flush=True)
+        print(json.dumps({"type": "prompt_result", "id": cmd.get("id"), "status": "completed"}), flush=True)
+""",
+        encoding="utf-8",
+    )
+    rpc_log = tmp_path / "chat_peer.jsonl"
+    presence = PrincipalPresenceState(GatewayConfig().presence)
+    presence.record_interaction("messenger")
+    cfg = GatewayConfig()
+    spec = NamedSessionConfig(name="principal-chat", kind="chat", cwd=tmp_path)
+    ctrl = PrincipalChatController(
+        cfg,
+        None,
+        _FakeChannel(),
+        session_config=spec,
+        presence=presence,
+        lifeos_cmd_override=[sys.executable, "-u", str(slow_script), str(rpc_log)],
+    )
+    try:
+        res = await ctrl.send_message(
+            "SLOW peer status",
+            mode="prompt",
+            wait_reply=True,
+            timeout_s=0.08,
+            sender="9001/antigravity-bridge",
+        )
+        assert res["status"] == "running"
+        assert res["turn_id"].startswith("TN-")
+        assert ctrl.is_busy is True
+        # Peer dispatch must not overwrite Principal sticky messenger channel with desktop
+        assert presence.last_interaction_channel == "messenger"
+
+        turn_id = res["turn_id"]
+        done: dict[str, Any] | None = None
+        for _ in range(40):
+            done = ctrl.get_turn(turn_id)
+            if done is not None and done["status"] == "completed":
+                break
+            await asyncio.sleep(0.03)
+        assert done is not None
+        assert done["status"] == "completed"
+        assert done["text"] == "chat:[peer:9001/antigravity-bridge] SLOW peer status"
+        assert ctrl.is_busy is False
+
+        # Subsequent send works cleanly (zero wedge) and never wraps peer prompt in [Principal message]
+        res2 = await ctrl.send_message(
+            "FAST ping",
+            mode="prompt",
+            wait_reply=True,
+            timeout_s=5.0,
+            sender="9001/antigravity-bridge",
+        )
+        assert res2["status"] == "completed"
+        assert res2["text"] == "chat:[peer:9001/antigravity-bridge] FAST ping"
+
+        recorded = [json.loads(ln) for ln in rpc_log.read_text(encoding="utf-8").splitlines()]
+        for frame in recorded:
+            if frame.get("type") == "prompt":
+                assert "[peer:9001/antigravity-bridge]" in frame["message"]
+                assert "[Principal message]" not in frame["message"]
+    finally:
+        await ctrl.stop()
+
+
+@pytest.mark.asyncio
+async def test_chat_memory_summary_uses_nanbeige_zero_thinking_and_strips_think() -> None:
+    """chat_memory.py defaults to cfg.chat.summary_model (nanbeige4.3-3b) with zero-thinking."""
+    seen_payloads: list[dict[str, Any]] = []
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        payload = json.loads(req.content.decode("utf-8"))
+        seen_payloads.append(payload)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": '<think>internal</think>{"summary": "- Synced", "topics": ["sync"]}'
+                        }
+                    }
+                ]
+            },
+        )
+
+    cfg = GatewayConfig()
+    assert resolve_summary_model(cfg) == "nanbeige4.3-3b"
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+        raw = await summarize_transcript_via_router(cfg, client, "principal: hello\nassistant: hi")
+    assert raw is not None
+    assert len(seen_payloads) == 1
+    assert seen_payloads[0]["model"] == "nanbeige4.3-3b"
+    assert seen_payloads[0]["reasoning_effort"] == "none"
+    assert seen_payloads[0]["reasoning_budget"] == 0
+    assert seen_payloads[0]["chat_template_kwargs"] == {"enable_thinking": False}
+
+    summary, topics = _parse_summary_json(raw)
+    assert summary == "- Synced"
+    assert topics == ["sync"]

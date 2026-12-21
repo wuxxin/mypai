@@ -89,17 +89,25 @@ def create_server(
         lifespan=_lifespan,
     )
 
-    async def _gateway_request(
+    def _peer_sender_identity() -> str:
+        pid = mesh.my_pid if getattr(mesh, "my_pid", None) else os.getpid()
+        title = (getattr(mesh, "title", "") or "peers-mcp").strip() or "peers-mcp"
+        return f"{pid}/{title}"
+
+    async def _gateway_request_raw(
         method: str,
         path: str,
         *,
         json_body: dict[str, Any] | None = None,
+        extra_headers: dict[str, str] | None = None,
         timeout: float = 30.0,
-    ) -> dict[str, Any]:
+    ) -> tuple[int, dict[str, Any]]:
         url = f"{gateway_url.rstrip('/')}{path}"
         headers: dict[str, str] = {"Content-Type": "application/json"}
         if gateway_token:
             headers["Authorization"] = f"Bearer {gateway_token}"
+        if extra_headers:
+            headers.update(extra_headers)
         async with httpx.AsyncClient(timeout=timeout, transport=gateway_transport) as client:
             try:
                 resp = await client.request(method, url, json=json_body, headers=headers)
@@ -108,7 +116,25 @@ def create_server(
         if resp.status_code >= 400:
             detail = resp.text.strip()[:400]
             raise ToolError(f"Principal gateway HTTP {resp.status_code}: {detail}")
-        return resp.json() if resp.content else {"ok": True}
+        payload = resp.json() if resp.content else {"ok": True}
+        return resp.status_code, payload if isinstance(payload, dict) else {"result": payload}
+
+    async def _gateway_request(
+        method: str,
+        path: str,
+        *,
+        json_body: dict[str, Any] | None = None,
+        extra_headers: dict[str, str] | None = None,
+        timeout: float = 30.0,
+    ) -> dict[str, Any]:
+        _, payload = await _gateway_request_raw(
+            method,
+            path,
+            json_body=json_body,
+            extra_headers=extra_headers,
+            timeout=timeout,
+        )
+        return payload
 
     async def _dagu_stop_run(dag_name: str, run_id: str) -> dict[str, Any]:
         encoded_dag = _validate_path_segment(dag_name, "dag name")
@@ -252,17 +278,33 @@ def create_server(
                     "Requires --role=peer, coordinator, or admin."
                 )
             sess_name = _validate_path_segment(sess_match.group(1), "session name")
-            return await _gateway_request(
+            sender_id = _peer_sender_identity()
+            status_code, data = await _gateway_request_raw(
                 "POST",
                 f"/v1/sessions/{sess_name}/send",
                 json_body={
                     "message": message,
                     "mode": mode,
                     "wait_reply": wait_reply,
-                    "timeout_s": int(bounded_timeout),
+                    "timeout_seconds": int(bounded_timeout),
+                    "sender": sender_id,
                 },
+                extra_headers={"X-MyPAI-Peer-Sender": sender_id},
                 timeout=bounded_timeout + 15.0 if wait_reply else 30.0,
             )
+            if status_code == 202 or data.get("status") == "running":
+                result = dict(data)
+                result["status"] = "running"
+                result.setdefault("session", result.get("name") or sess_name)
+                result.setdefault("name", result["session"])
+                result.setdefault("turn_id", None)
+                partial = result.get("partial_text")
+                if partial is None:
+                    partial = result.get("text", "")
+                result["partial_text"] = partial
+                result.setdefault("text", partial)
+                return result
+            return data
 
         m = PEER_ADDR_RE.match(target)
         if not m:
@@ -288,14 +330,56 @@ def create_server(
     @server.tool(
         name="read_inbox",
         description=(
-            "Read incoming mesh replies (default) or buffered messages from a managed worker.\n"
-            'Example: {"peer_id": "", "clear": true}'
+            "Read incoming mesh replies (default), buffered messages from a managed worker, "
+            "or tracked turn results from a gateway named session (`session:<name>`, optional `turn_id`).\n"
+            'Example: {"peer_id": "session:lifeos-ops", "turn_id": "TN-019..."}'
         ),
     )
-    async def read_inbox(peer_id: str = "", clear: bool = True) -> dict[str, Any]:
-        if peer_id.strip():
-            msgs = manager.read_worker_messages(peer_id.strip(), clear=clear)
-            return {"source": peer_id.strip(), "messages": msgs}
+    async def read_inbox(
+        peer_id: str = "",
+        clear: bool = True,
+        turn_id: str = "",
+        limit: int = 20,
+    ) -> dict[str, Any]:
+        target = peer_id.strip()
+        tid = turn_id.strip()
+        if target:
+            sess_match = SESSION_ADDR_RE.match(target)
+            if sess_match:
+                if not policy.is_lifeos_allowed():
+                    raise ToolError(
+                        f"Reading turns for gateway session '{target}' is blocked for role '{policy.role}'. "
+                        "Requires --role=peer, coordinator, or admin."
+                    )
+                sess_name = _validate_path_segment(sess_match.group(1), "session name")
+                if tid:
+                    encoded_tid = _validate_path_segment(tid, "turn id")
+                    turn = await _gateway_request(
+                        "GET",
+                        f"/v1/sessions/{sess_name}/turns/{encoded_tid}",
+                        timeout=15.0,
+                    )
+                    return {
+                        "source": target,
+                        "session": sess_name,
+                        "turn": turn,
+                        "messages": [turn],
+                    }
+                bounded_limit = max(1, min(int(limit), 100))
+                data = await _gateway_request(
+                    "GET",
+                    f"/v1/sessions/{sess_name}/turns?limit={bounded_limit}",
+                    timeout=15.0,
+                )
+                turns = data.get("turns", []) if isinstance(data, dict) else []
+                return {
+                    "source": target,
+                    "session": sess_name,
+                    "turns": turns,
+                    "messages": turns,
+                }
+            msgs = manager.read_worker_messages(target, clear=clear)
+            return {"source": target, "messages": msgs}
         return {"source": "omp-daemon-mesh", "messages": mesh.read_inbox(clear=clear)}
 
     @server.tool(

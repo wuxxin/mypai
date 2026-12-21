@@ -352,3 +352,86 @@ async def test_router_sse_events_localhost_only_no_payload_leakage_and_keepalive
             "coalesced_count",
         }
     )
+
+
+def test_local_inference_yml_tiny_uses_jinja_deepseek_reasoning_flags() -> None:
+    """Phase 12 T5: local-tiny uses --jinja --reasoning-format deepseek --reasoning auto --reasoning-budget 0."""
+    import yaml
+
+    manifest = yaml.safe_load((REPO_ROOT / "local-inference.yml").read_text(encoding="utf-8"))
+    tiny_args = manifest["services"]["local-tiny"]["args"]
+    assert "--no-jinja" not in tiny_args
+    assert "--jinja" in tiny_args
+    rf_idx = tiny_args.index("--reasoning-format")
+    assert tiny_args[rf_idx + 1] == "deepseek"
+    rea_idx = tiny_args.index("--reasoning")
+    assert tiny_args[rea_idx + 1] == "auto"
+    rb_idx = tiny_args.index("--reasoning-budget")
+    assert tiny_args[rb_idx + 1] == "0"
+
+
+def test_tiny_reasoning_budget_defaults_zero_and_supports_bounded_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Default tiny calls stay strictly reasoning_budget=0; optional positive budget is capped."""
+    monkeypatch.setenv("LOCAL_ROUTER_CONFIG", str(CANONICAL_ROUTER_YML))
+
+    # 1. Default tiny call (omitted reasoning_budget) -> enable_thinking=False, reasoning_budget=0
+    d_default: dict[str, Any] = {
+        "model": "tiny",
+        "messages": [{"role": "user", "content": "summarize"}],
+    }
+    router_mod._apply_chat_thinking_defaults(d_default, target_svc="tiny", model="tiny")
+    assert d_default["model"] == "nanbeige4.3-3b"
+    assert d_default["chat_template_kwargs"]["enable_thinking"] is False
+    assert d_default["reasoning_budget"] == 0
+
+    # 2. Explicit bounded reasoning_budget -> enable_thinking=True, reasoning_budget forwarded
+    d_bounded: dict[str, Any] = {
+        "model": "nanbeige4.3-3b",
+        "reasoning_budget": 256,
+        "messages": [{"role": "user", "content": "classify"}],
+    }
+    router_mod._apply_chat_thinking_defaults(d_bounded, target_svc="tiny", model="nanbeige4.3-3b")
+    assert d_bounded["chat_template_kwargs"]["enable_thinking"] is True
+    assert d_bounded["reasoning_budget"] == 256
+
+    # 3. Excessive reasoning_budget is clamped cleanly to TINY_MAX_REASONING_BUDGET
+    d_capped: dict[str, Any] = {
+        "model": "nanbeige4.3-3b",
+        "reasoning_budget": 999999,
+        "messages": [{"role": "user", "content": "classify"}],
+    }
+    router_mod._apply_chat_thinking_defaults(d_capped, target_svc="tiny", model="nanbeige4.3-3b")
+    assert d_capped["chat_template_kwargs"]["enable_thinking"] is True
+    assert d_capped["reasoning_budget"] == router_mod.TINY_MAX_REASONING_BUDGET
+
+    # 4. Negative or zero reasoning_budget stays strictly zero-thinking
+    d_neg: dict[str, Any] = {
+        "model": "nanbeige4.3-3b",
+        "reasoning_budget": -1,
+        "messages": [{"role": "user", "content": "classify"}],
+    }
+    router_mod._apply_chat_thinking_defaults(d_neg, target_svc="tiny", model="nanbeige4.3-3b")
+    assert d_neg["chat_template_kwargs"]["enable_thinking"] is False
+    assert d_neg["reasoning_budget"] == 0
+
+    # 5. Explicit disable overrides reasoning_budget
+    d_dis: dict[str, Any] = {
+        "model": "nanbeige4.3-3b",
+        "reasoning_effort": "none",
+        "reasoning_budget": 256,
+        "messages": [{"role": "user", "content": "classify"}],
+    }
+    router_mod._apply_chat_thinking_defaults(d_dis, target_svc="tiny", model="nanbeige4.3-3b")
+    assert d_dis["chat_template_kwargs"]["enable_thinking"] is False
+    assert d_dis["reasoning_budget"] == 0
+
+    # 6. Chat (Strata) requests keep enable_thinking=True and do NOT inject tiny reasoning_budget
+    d_chat: dict[str, Any] = {
+        "model": "qwen3.8-flash-next",
+        "messages": [{"role": "user", "content": "design"}],
+    }
+    router_mod._apply_chat_thinking_defaults(d_chat, target_svc="chat", model="qwen3.8-flash-next")
+    assert d_chat["chat_template_kwargs"]["enable_thinking"] is True
+    assert "reasoning_budget" not in d_chat

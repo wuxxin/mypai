@@ -38,6 +38,13 @@ from mypai.gateway.config import GatewayConfig, NamedSessionConfig
 from mypai.gateway.db import GatewayDatabase
 from mypai.gateway.formatting import format_markdown_for_signal
 from mypai.gateway.media import StagedAttachment
+from mypai.gateway.sessions import (
+    SessionTurnRecord,
+    SessionTurnTracker,
+    TurnStatus,
+    format_peer_envelope,
+    sanitize_peer_sender,
+)
 from mypai.rpc.process import (
     OmpRpcProcess,
     extract_assistant_text,
@@ -148,11 +155,15 @@ class PrincipalChatController:
         self._turn_done: asyncio.Future[dict[str, Any]] | None = None
         self._turn_req_id: str | None = None
         self._turn_assistant_text: str = ""
+        self._turn_stream_chunks: list[str] = []
         self._turn_notified: bool = False
         self._turn_notified_texts: list[str] = []
         self._turn_aborted: bool = False
         self._active_source_channel: ChatChannelName = "messenger"
         self._is_maintenance_turn: bool = False
+        self._turns = SessionTurnTracker()
+        self._active_tracked_turn_id: str | None = None
+        self._linked_turn_ids: list[str] = []
 
     @property
     def name(self) -> str:
@@ -205,6 +216,12 @@ class PrincipalChatController:
 
     def telemetry(self, *, limit: int = 20) -> list[dict[str, Any]]:
         return self._rpc.telemetry_snapshot(limit=limit)
+
+    def list_turns(self, *, limit: int = 20) -> list[dict[str, Any]]:
+        return self._turns.list_turns(limit=limit)
+
+    def get_turn(self, turn_id: str) -> dict[str, Any] | None:
+        return self._turns.get(turn_id)
 
     def record_restart(self) -> None:
         self._rpc.record_restart()
@@ -319,6 +336,64 @@ class PrincipalChatController:
                 self._rpc.reset_idle_timer()
             return self.status()
 
+    async def _run_tracked_send_turn(
+        self,
+        rec: SessionTurnRecord,
+        turn: ChatTurnInput,
+        peer_sender: str | None,
+    ) -> dict[str, Any]:
+        """Run a tracked /v1/sessions/{name}/send turn in the background without wedging RPC."""
+        try:
+            res = await self._execute_turn(
+                turn,
+                peer_sender=peer_sender,
+                tracked_turn_id=rec.turn_id,
+            )
+        except Exception as exc:
+            err_msg = str(exc)
+            self._turns.finish(
+                rec.turn_id,
+                status="error",
+                text=self._turn_assistant_text,
+                error=err_msg,
+            )
+            for linked_id in self._linked_turn_ids:
+                self._turns.finish(
+                    linked_id,
+                    status="error",
+                    text=self._turn_assistant_text,
+                    error=err_msg,
+                )
+            self._linked_turn_ids = []
+            raise
+
+        status: TurnStatus
+        if res.exited:
+            status = "exited"
+        elif res.aborted:
+            status = "aborted"
+        elif res.error is not None:
+            status = "error"
+        else:
+            status = "completed"
+
+        final_text = res.reply or ""
+        self._turns.finish(
+            rec.turn_id,
+            status=status,
+            text=final_text,
+            error=res.error,
+        )
+        for linked_id in self._linked_turn_ids:
+            self._turns.finish(
+                linked_id,
+                status=status,
+                text=final_text,
+                error=res.error,
+            )
+        self._linked_turn_ids = []
+        return rec.to_dict(dispatched="prompt")
+
     async def send_message(
         self,
         message: str,
@@ -326,29 +401,54 @@ class PrincipalChatController:
         mode: Literal["prompt", "steer", "follow_up"] = "prompt",
         wait_reply: bool = True,
         timeout_s: float = 120.0,
+        sender: str | None = None,
     ) -> dict[str, Any]:
-        """Uniform /v1/sessions/{name}/send entrypoint for chat sessions."""
-        if mode == "steer" and self.is_busy:
-            ok = await self.steer(message, source_channel="terminal")
-            return {"name": self.name, "dispatched": "steer", "status": "running" if ok else "idle"}
-        if mode == "follow_up" and self.is_busy:
-            ok = await self.follow_up(message, source_channel="terminal")
-            return {
-                "name": self.name,
-                "dispatched": "follow_up",
-                "status": "running" if ok else "idle",
-            }
+        """Uniform /v1/sessions/{name}/send entrypoint for chat sessions (non-wedging)."""
+        clean_sender = sanitize_peer_sender(sender)
+        wire_msg = format_peer_envelope(message, clean_sender)
+
+        if mode in ("steer", "follow_up") and self.is_active and self.is_busy:
+            rec = self._turns.create(self.name, mode=mode, sender=clean_sender)
+            ok = (
+                await self.steer(wire_msg, source_channel="terminal")
+                if mode == "steer"
+                else await self.follow_up(wire_msg, source_channel="terminal")
+            )
+            if ok:
+                self._linked_turn_ids.append(rec.turn_id)
+                return rec.to_dict(dispatched=mode, include_partial=True)
+            # Fall through to prompt dispatch if the active turn finished before steer/follow_up landed
+        else:
+            rec = self._turns.create(self.name, mode=mode, sender=clean_sender)
+
         turn = ChatTurnInput(text=message, source_channel="terminal")
+        task = asyncio.create_task(
+            self._run_tracked_send_turn(rec, turn, clean_sender),
+            name=f"{self.name}-send-{rec.turn_id}",
+        )
+        self._bg_tasks.add(task)
+
+        def _done(t: asyncio.Task[Any]) -> None:
+            self._bg_tasks.discard(t)
+            if not t.cancelled():
+                exc = t.exception()
+                if exc is not None:
+                    log.debug("%s send_message task ended with error: %s", self.name, exc)
+
+        task.add_done_callback(_done)
+
         if not wait_reply:
-            self._spawn_bg(self.handle_turn(turn))
-            return {"name": self.name, "dispatched": "prompt", "status": "running"}
-        reply = await asyncio.wait_for(self.handle_turn(turn), timeout=timeout_s)
-        return {
-            "name": self.name,
-            "dispatched": "prompt",
-            "status": "completed",
-            "text": reply or "",
-        }
+            return rec.to_dict(dispatched="prompt", include_partial=True)
+
+        try:
+            return await asyncio.wait_for(asyncio.shield(task), timeout=timeout_s)
+        except TimeoutError:
+            cur = self._turns.get(rec.turn_id)
+            if cur is not None:
+                cur["dispatched"] = "prompt"
+                cur.setdefault("partial_text", cur.get("text", ""))
+                return cur
+            return rec.to_dict(dispatched="prompt", include_partial=True)
 
     def _on_unexpected_exit(self, rc: int | None, prev_state: str) -> None:
         self._forms.cancel_all()
@@ -392,6 +492,11 @@ class PrincipalChatController:
             if not self._is_maintenance_turn:
                 delta = extract_text_delta(frame)
                 if delta:
+                    self._turn_stream_chunks.append(delta)
+                    self._turns.update_partial(
+                        self._active_tracked_turn_id,
+                        "".join(self._turn_stream_chunks),
+                    )
                     self._publish_chat(
                         {
                             "type": "chat_delta",
@@ -444,6 +549,7 @@ class PrincipalChatController:
                 text = extract_assistant_text(msg.get("content"))
                 if text:
                     self._turn_assistant_text = text
+                    self._turns.update_partial(self._active_tracked_turn_id, text)
             return
 
         if ftype == "prompt_result":
@@ -558,18 +664,24 @@ class PrincipalChatController:
         turn: ChatTurnInput,
         *,
         attachment_records: list[AttachmentRecord] | None = None,
+        peer_sender: str | None = None,
+        tracked_turn_id: str | None = None,
     ) -> ChatTurnExecutionResult:
         """Run one full multi-surface chat turn under lock, publishing live SSE events."""
         source_channel = normalize_source_channel(turn.source_channel)
-        self._record_presence_interaction(source_channel)
+        clean_sender = sanitize_peer_sender(peer_sender)
+        if clean_sender is None:
+            self._record_presence_interaction(source_channel)
 
         async with self._lock:
             self._active_source_channel = source_channel
+            self._active_tracked_turn_id = tracked_turn_id
+            self._turn_stream_chunks = []
             self._last_assistant_turn_id = None
             if turn.envelope_ts is not None:
                 self._last_inbound_envelope_ts = turn.envelope_ts
             self._rpc.cancel_idle_timer()
-            if source_channel == "messenger":
+            if source_channel == "messenger" and clean_sender is None:
                 await self._start_typing_loop()
 
             try:
@@ -635,12 +747,18 @@ class PrincipalChatController:
 
                 att_note = format_attachments_note(turn.attachments)
                 user_parts = [p for p in (turn.text.strip(), att_note) if p]
-                user_body = "\n\n".join(user_parts) or "(attachment)"
-                full_prompt = (
-                    "\n\n".join([*prefix_blocks, f"[Principal message]\n{user_body}"])
-                    if prefix_blocks
-                    else user_body
-                )
+                raw_user_body = "\n\n".join(user_parts) or "(attachment)"
+                user_body = format_peer_envelope(raw_user_body, clean_sender)
+                if clean_sender is not None:
+                    full_prompt = (
+                        "\n\n".join([*prefix_blocks, user_body]) if prefix_blocks else user_body
+                    )
+                else:
+                    full_prompt = (
+                        "\n\n".join([*prefix_blocks, f"[Principal message]\n{user_body}"])
+                        if prefix_blocks
+                        else user_body
+                    )
 
                 # Persist ONLY clean principal message (NEVER <gateway-context> or <inform-handoff>)
                 att_json = attachments_to_json(turn.attachments)
@@ -817,9 +935,11 @@ class PrincipalChatController:
                     attachments=att_json,
                 )
             finally:
-                self._rpc.busy = False
+                self._active_tracked_turn_id = None
+                if self._turn_done is None or self._turn_done.done() or not self.is_active:
+                    self._rpc.busy = False
                 await self._stop_typing_loop()
-                if self.is_active:
+                if self.is_active and not self._rpc.busy:
                     self._rpc.reset_idle_timer()
 
     async def handle_turn(self, turn: ChatTurnInput) -> str | None:
@@ -1093,6 +1213,19 @@ class PrincipalChatController:
 
     async def close_session(self, reason: str = "manual") -> dict[str, Any]:
         """Retain unpolluted summary, cleanly close stdin (SessionEnd), and return to IDLE (0 MiB)."""
+        if self._rpc.busy and self._turn_done is not None and not self._turn_done.done():
+            await self.abort()
+            try:
+                await asyncio.wait_for(asyncio.shield(self._turn_done), timeout=2.0)
+            except TimeoutError:
+                if self._turn_done is not None and not self._turn_done.done():
+                    self._turn_done.set_result(
+                        {
+                            "status": "aborted",
+                            "text": self._turn_assistant_text,
+                            "error": f"Closed ({reason})",
+                        }
+                    )
         async with self._lock:
             self._rpc.cancel_idle_timer()
             if self._rpc.proc is None or self._rpc.proc.returncode is not None:

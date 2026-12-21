@@ -334,6 +334,7 @@ class ManagedPeerManager:
                 return
             was_running = worker.status == "running"
             worker.status = "idle"
+            worker._turn_req_id = None
             raw_err = msg.get("error")
             err = str(raw_err.get("message") or raw_err) if isinstance(raw_err, dict) else raw_err
             entry: dict[str, Any] = {
@@ -352,6 +353,7 @@ class ManagedPeerManager:
                 return
             was_running = worker.status == "running"
             worker.status = "idle"
+            worker._turn_req_id = None
             entry = {
                 "text": worker.last_text,
                 "status": "completed",
@@ -365,6 +367,7 @@ class ManagedPeerManager:
             req_id = msg.get("id")
             if worker._turn_req_id and req_id == worker._turn_req_id:
                 worker.status = "idle"
+                worker._turn_req_id = None
                 entry = {
                     "text": worker.last_text,
                     "status": "error",
@@ -439,8 +442,10 @@ class ManagedPeerManager:
                 return {"target": peer_id, "dispatched": rpc_type, "status": "running"}
 
             assert worker._turn_done is not None
+            turn_done = worker._turn_done
+            timed_out = False
             try:
-                done = await asyncio.wait_for(worker._turn_done, timeout=timeout_s)
+                done = await asyncio.wait_for(asyncio.shield(turn_done), timeout=timeout_s)
                 resp: dict[str, Any] = {
                     "target": peer_id,
                     "dispatched": rpc_type,
@@ -450,13 +455,19 @@ class ManagedPeerManager:
                 if done.get("error"):
                     resp["error"] = done["error"]
                 return resp
-            except TimeoutError as exc:
-                raise ToolError(
-                    f"Timed out waiting for {worker.harness} worker {peer_id} after {timeout_s}s"
-                ) from exc
+            except TimeoutError:
+                timed_out = True
+                return {
+                    "target": peer_id,
+                    "dispatched": rpc_type,
+                    "status": "running",
+                    "partial_text": worker.last_text,
+                    "text": worker.last_text,
+                }
             finally:
                 worker._turn_done = None
-                worker._turn_req_id = None
+                if not timed_out:
+                    worker._turn_req_id = None
 
     async def abort(self, peer_id: str) -> dict[str, Any]:
         worker = self.workers.get(peer_id)

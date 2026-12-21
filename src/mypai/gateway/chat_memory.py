@@ -36,6 +36,7 @@ _INFORM_HANDOFF_RE = re.compile(
     r"<inform-handoff[^>]*>.*?</inform-handoff>\s*",
     re.DOTALL | re.IGNORECASE,
 )
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>\s*", re.DOTALL | re.IGNORECASE)
 
 
 def normalize_source_channel(raw: str | None) -> ChatChannelName:
@@ -76,7 +77,7 @@ def _summary_prompt() -> str:
 
 def parse_summary_json(raw: str) -> tuple[str, list[str]]:
     """Parse JSON summary output with graceful plain-text fallback."""
-    cleaned = raw.strip()
+    cleaned = _THINK_BLOCK_RE.sub("", raw).strip()
     if cleaned.startswith("```"):
         lines = cleaned.splitlines()
         if len(lines) >= 2:
@@ -96,7 +97,7 @@ def parse_summary_json(raw: str) -> tuple[str, list[str]]:
                 return summary, topics
     except json.JSONDecodeError:
         pass
-    return raw.strip() or "(empty session)", []
+    return cleaned or "(empty session)", []
 
 
 def encode_rpc_images(attachments: list[StagedAttachment] | None) -> list[dict[str, Any]]:
@@ -346,6 +347,18 @@ async def persist_chat_turn(
     )
 
 
+def resolve_summary_model(config: GatewayConfig) -> str:
+    """Resolve chat summarization model, preferring ``chat.summary_model`` (``nanbeige4.3-3b``)."""
+    fields_set = getattr(config, "model_fields_set", set())
+    if "chat_summary_model" in fields_set and config.chat_summary_model.strip():
+        raw = config.chat_summary_model.strip()
+    elif getattr(config, "chat", None) is not None and config.chat.summary_model.strip():
+        raw = config.chat.summary_model.strip()
+    else:
+        raw = config.chat_summary_model.strip() or "nanbeige4.3-3b"
+    return raw.removeprefix("llama.cpp/")
+
+
 async def summarize_transcript_via_router(
     config: GatewayConfig,
     client: httpx.AsyncClient,
@@ -356,13 +369,16 @@ async def summarize_transcript_via_router(
     if not clean_transcript:
         return None
     url = f"{config.router_base_url.rstrip('/')}/chat/completions"
-    model = config.chat_summary_model.removeprefix("llama.cpp/")
+    model = resolve_summary_model(config)
     try:
         resp = await client.post(
             url,
             json={
                 "model": model,
                 "temperature": 0.2,
+                "reasoning_effort": "none",
+                "reasoning_budget": 0,
+                "chat_template_kwargs": {"enable_thinking": False},
                 "messages": [
                     {
                         "role": "system",
