@@ -1,4 +1,4 @@
-"""Health, host inspector, and admin-gated system-op routes (/health, /v1/{overview,mypai,proc,system/*})."""
+"""Health, host inspector, and admin-gated system-op routes (/health, /v1/{overview,mypai,proc,inference-host,devices,system/*})."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ from mypai.gateway.schemas import (
 
 
 def build_system_routes(ctx: GatewayContext) -> list[Route]:
-    """Build /health, /v1/overview, /v1/mypai, /v1/proc, and /v1/system/* routes."""
+    """Build /health, /v1/overview, /v1/mypai, /v1/proc, /v1/inference-host, /v1/devices, and /v1/system/* routes."""
 
     async def health(_request: Request) -> JSONResponse:
         db_ok = await ctx.db.ping()
@@ -84,6 +84,24 @@ def build_system_routes(ctx: GatewayContext) -> list[Route]:
             )
         bridge = ctx.routing.desktop_bridge
         data = await bridge._get("/v1/inference-host") if hasattr(bridge, "_get") else None
+        if data is None:
+            return JSONResponse(
+                {"ok": False, "error": "mypai-desktop-bridge unavailable"}, status_code=503
+            )
+        return JSONResponse(data)
+
+    async def api_devices(_request: Request) -> JSONResponse:
+        if ctx.routing is None:
+            return JSONResponse(
+                {"ok": False, "error": "Routing engine not configured"}, status_code=503
+            )
+        bridge = ctx.routing.desktop_bridge
+        if hasattr(bridge, "get_devices"):
+            data = await bridge.get_devices()
+        elif hasattr(bridge, "_get"):
+            data = await bridge._get("/v1/devices")
+        else:
+            data = None
         if data is None:
             return JSONResponse(
                 {"ok": False, "error": "mypai-desktop-bridge unavailable"}, status_code=503
@@ -183,6 +201,7 @@ def build_system_routes(ctx: GatewayContext) -> list[Route]:
         Route("/v1/mypai", api_mypai_units, methods=["GET"]),
         Route("/v1/proc", api_mypai_procs, methods=["GET"]),
         Route("/v1/inference-host", api_inference_host, methods=["GET"]),
+        Route("/v1/devices", api_devices, methods=["GET"]),
         Route("/v1/system/restart", request_system_restart, methods=["POST"]),
         Route("/v1/system/upgrade", request_system_upgrade, methods=["POST"]),
     ]

@@ -61,6 +61,10 @@ class DesktopBridgeClient:
         """Query `GET /v1/proc` on mypai-desktop-bridge for the `mypai.slice` process tree."""
         return await self._get("/v1/proc")
 
+    async def get_devices(self) -> dict[str, Any] | None:
+        """Query `GET /v1/devices` on mypai-desktop-bridge for GSConnect mobile devices."""
+        return await self._get("/v1/devices")
+
     async def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any] | None:
         if not self.is_socket_present():
             log.warning("Desktop bridge socket %s missing; skipping %s", self._socket_path, path)

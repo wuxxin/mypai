@@ -50,7 +50,7 @@ flowchart TD
 | `local-chat-strata` | `strata-launcher` (`strata` `v0.2.33`) | yes (`local-inference`, `hardware: true`, `ipc_share: true`, `$XDG_RUNTIME_DIR/local-inference`) | — | Resident dGPU MoE (`qwen3.8-flash-next`, `:20080`, `concurrency=1`) + S3 sleep `SIGUSR1` VRAM reclaim |
 | `local-tiny` | `llama-server` (`Nanbeige4.3-3B-Q4_K_M.gguf`) | yes (`local-inference`, `hardware: true`, `Vulkan0`, ROCm/KFD hidden) | — | iGPU utility & judge server (`:20081`, `--no-jinja --reasoning-budget 0`, 0 MiB dGPU) |
 | `local-embedding` / `local-stt` / `local-tts` | `llama-server` / `whisper-server` / `kokoro-ctl` | yes (`local-inference`, iGPU `Vulkan0` for embed/STT, CPU-only for TTS) | — | `Qwen3-Embedding-0.6B` (`:20082`), `whisper-large-v3-turbo-q5_0` (`:20090`, ROCm/KFD hidden), `kokoro-onnx` (`:20095`, DE `df_victoria` / EN `af_heart`) |
-| `mypai-desktop-bridge` | `~/.local/bin/mypai-desktop-bridge` (host helper) | no | none (no keyring access) | GNOME presence/AFK, `Urgency.CRITICAL` actions (`open_ui:`), `POST /v1/ui/open` launch tickets, GTK4/Libadwaita dialogs, `GET /v1/mypai`, `GET /v1/proc`, `GET /v1/inference-host` (pure-`sysfs` GPU + S3 hook), `/system` preflight & detached upgrade/restart |
+| `mypai-desktop-bridge` | `~/.local/bin/mypai-desktop-bridge` (host helper) | no | none (no keyring access) | GNOME presence/AFK, `Urgency.CRITICAL` actions (`open_ui:`), `POST /v1/ui/open` launch tickets, GTK4/Libadwaita dialogs, `GET /v1/mypai`, `GET /v1/proc`, `GET /v1/inference-host` (pure-`sysfs` GPU + S3 hook), `GET /v1/devices` (read-only GSConnect mobile reachability & battery), `/system` preflight & detached upgrade/restart |
 | `mypai-dbus-secrets-proxy` | `~/.local/bin/mypai-dbus-secrets-proxy` (host helper, `xdg-dbus-proxy`) | no | none | Filtered `org.freedesktop.Secret.*` only |
 | PostgreSQL 18 | system service | no | — | `mypai_gateway` DB (`pgvector`, `pgroonga`) |
 
@@ -97,8 +97,16 @@ systemctl --user restart mypai-io.target         # gateway, bridge, signal, sync
 systemctl --user restart mypai-gateway.service
 systemctl --user restart mypai-dagu-cron.service
 signal-ctl test | status | logs | accounts | link
+python3 -m mypai.desktop.gsconnect --check       # verify GSConnect extension & D-Bus (zero re-pairing)
 sandbox-ctl install mypai --new-config-from .    # deploy repo configs (host, outside sandbox)
 ```
+
+### GSConnect Extension Check (`gnome-shell-extension-gsconnect`)
+
+`mypai-desktop-bridge` reads mobile device presence and battery state read-only from GNOME Shell's `org.gnome.Shell.Extensions.GSConnect` D-Bus service (no standalone `kdeconnectd`) and exposes it via Principal Gateway `GET /v1/devices` and `/v1/overview` (`host.mobile_devices`). Existing phone pairings stay intact in host dconf/`~/.config/gsconnect/` with zero re-pairing.
+
+- **Enable on host:** `gnome-extensions enable gsconnect@andyholmes.github.io` (package `gnome-shell-extension-gsconnect`).
+- **Verify zero-re-pairing health:** `python3 -m mypai.desktop.gsconnect --check` (checks extension state and live D-Bus `GetManagedObjects` without auto-starting a disabled extension). See [Host Topology — GSConnect Mobile Integration](host-topology.md#gsconnect-mobile-integration-gnome-shell-extension-gsconnect) for details.
 
 Control Plane UI: `http://127.0.0.1:22085/ui` (launch via `mypai-ui-open` for a 30 s desktop ticket or sign in at `/ui/login`; authenticated Dagu proxy at `http://127.0.0.1:22085/dagu/`). Direct Dagu UI: `http://127.0.0.1:22080/dagu/` (MCP: `http://127.0.0.1:22080/dagu/mcp`).
 

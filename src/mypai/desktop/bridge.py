@@ -41,6 +41,7 @@ from mypai.defaults import (
     default_desktop_bridge_socket,
 )
 from mypai.desktop.dbus_backend import DesktopDbusBackend, DesktopPresenceSnapshot
+from mypai.desktop.gsconnect import collect_gsconnect_devices
 from mypai.desktop.inspector import (
     collect_inference_host,
     collect_local_inference_procs,
@@ -1064,6 +1065,9 @@ def create_bridge_app(service: DesktopBridgeService) -> Starlette:
     async def get_inference_host(_request: Request) -> JSONResponse:
         return JSONResponse(await asyncio.to_thread(collect_inference_host))
 
+    async def get_devices(_request: Request) -> JSONResponse:
+        return JSONResponse(await collect_gsconnect_devices())
+
     async def _json_object(request: Request) -> tuple[dict[str, Any] | None, JSONResponse | None]:
         try:
             body = await request.json()
@@ -1231,6 +1235,7 @@ def create_bridge_app(service: DesktopBridgeService) -> Starlette:
         Route("/v1/mypai", get_mypai, methods=["GET"]),
         Route("/v1/proc", get_proc, methods=["GET"]),
         Route("/v1/inference-host", get_inference_host, methods=["GET"]),
+        Route("/v1/devices", get_devices, methods=["GET"]),
         Route("/v1/notifications", post_notify, methods=["POST"]),
         Route("/v1/notifications/{nid:int}/close", post_close_notification, methods=["POST"]),
         Route("/v1/requests/{request_id}/close", post_close_request, methods=["POST"]),
