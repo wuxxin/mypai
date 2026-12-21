@@ -8,10 +8,10 @@ mock.module("../LIFEOS/TOOLS/models", () => ({
 }));
 
 const { resolveTranscribeConfig, transcribeAudioHttp } = await import(
-  "../LIFEOS/TOOLS/ExtractTranscript.ts"
+  "../LIFEOS/TOOLS/lib/LocalTranscribe.ts"
 );
 
-describe("ExtractTranscript local Whisper routing", () => {
+describe("LocalTranscribe local Whisper routing", () => {
   test("resolveTranscribeConfig defaults to local :21080 whisper-1 without requiring OPENAI_API_KEY", () => {
     const cfg = resolveTranscribeConfig({});
     expect(cfg.baseUrl).toBe("http://localhost:21080/v1");
@@ -55,12 +55,16 @@ describe("ExtractTranscript local Whisper routing", () => {
       }) as typeof fetch;
 
       const cfg = resolveTranscribeConfig({});
-      const out = await transcribeAudioHttp(audio, "txt", cfg, { fetchImpl: mockFetch });
+      const out = await transcribeAudioHttp(audio, "txt", cfg, { language: "de", fetchImpl: mockFetch });
       expect(out).toBe("hello local whisper");
       expect(capturedUrl).toBe("http://localhost:21080/v1/audio/transcriptions");
       expect(capturedModel).toBe("whisper-1");
       expect(capturedFormat).toBe("text");
       expect(capturedAuth).toBeNull();
+
+      await expect(
+        transcribeAudioHttp(audio, "txt", cfg, { language: "invalid", fetchImpl: mockFetch }),
+      ).rejects.toThrow("ISO-639-1");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

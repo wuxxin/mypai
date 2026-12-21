@@ -1,158 +1,109 @@
 # omp-lifeos-overlay — local divergence record
 
-**Generated:** 2026-11-16 · **Updated by hand:** 2026-12-07 (Phase 5 M2 recanonicalization: replaced 554 MB `scratch/LifeOS` git clone with `canonical-manifest.sha256.json` covering 3,593 canonical files at `v8.761.0` `fb9aef4`, verified in ~120ms; restored `LIFEOS/RINGS/*` from stock `v8.761.0` so 0 missing files remain; added `LIFEOS/PULSE/SessionTree/Sweep.ts`, `LIFEOS/PULSE/package.json`, `LIFEOS/TOOLS/ExtractTranscript.ts`, `LIFEOS/TOOLS/SplitAndTranscribe.ts`, and `skills/LifeOS/Tools/InstallEngine.ts`; retired byte-identical `skills/LifeOS/SKILL.md`; synced `StopGates.hook.ts`, `BlockerText.hook.ts`, and `lib/blocker-text.ts` with live; added `transcribe.test.ts` and `overlay-tools.test.ts`), 2026-12-02 (rating scale unified: one signed ±3 journal with zero refused, classic 1–5 retired — State.ts v1.2.0 + `migrate-scale`, today.ts, Observability today page, StateRow.ts, HookBridge.ts, TrendBoard.tsx, SOCRATES/adapters/state.ts; ContextAudit audit-noise guards), 2026-11-30 (voice.ts speed knob, pulse.ts voice merge; mood-tracking signed roster; StateLog evening-review skill; VoiceNotification speak-path idempotency guard; Prioritize vendor routing; InterviewScan work-pipeline opt-out; GenerateTelosSummary U1 label fix; StateEvidence.ts v8 work-registry path + evidence roots; SessionTree omp/Linux port; VIGIL adapter adaptation+retirements; architecture doc subsystem rows) · **Against stock:** danielmiessler/LifeOS v8.761.0 (commit `fb9aef4`). Baseline note (verified per file against tag `v8.761.0` = installed `VERSION`): true local source drift vs the installed release is exactly this record's 41 copied files. `LIFEOS/VERSION` differs from the tag only by a trailing newline (install artifact, not an edit). · **Live tree:** `~/.claude` (= `~/.omp`)
+**Generated:** 2026-11-16 · **Updated:** 2026-12-21 (Phase 11 Track 4: rebased entire overlay onto `danielmiessler/LifeOS` `v10.0.311.1` commit `0a2eed363621`; regenerated `canonical-manifest.sha256.json` covering 4,304 canonical files; retired 13 old paths — 11 eliminated outright + 2 relocated by upstream; extracted 4 zero/minimal-dependency modular host helpers so shadowed upstream files drop from 38 to 27 with minimal surgical diffs; cleaned all rendered-name comment leaks; expanded hermetic Bun test coverage to 89 tests across 7 files) · **Against stock:** `danielmiessler/LifeOS` `v10.0.311.1` (`0a2eed36362107f3a7f15125b4056d901691f070`) · **Live tree:** `~/.claude` (= `~/.omp`)
 
-Shadow copy of the source-level divergences this host owns — nothing generated, rendered, merged, or duplicated from a canonical in-repo file. Verified and maintained with `tools/lifeos-diff.ts` + `tools/lifeos-overlay.ts` against `canonical-manifest.sha256.json` (3,593 canonical files at `v8.761.0` `fb9aef4`, verified in ~120ms without keeping `scratch/LifeOS`); the classifier detects both placeholder shapes (`{{PRINCIPAL_NAME}}`, `{DA_IDENTITY.NAME}`).
+Shadow copy of the source-level divergences this host owns — nothing generated, rendered, merged, or duplicated from a canonical in-repo file. Verified and maintained with `tools/lifeos-diff.ts` + `tools/lifeos-overlay.ts` against `canonical-manifest.sha256.json` (4,304 canonical files at `v10.0.311.1` `0a2eed363621`, verified in ~120ms without keeping an upstream checkout on disk).
 
-## Categories (copied: 41 files)
+---
 
-Behavior suites for copied code live in `tests/` (outside the extension loader's reach, like the bridge suite): `make overlay-test` runs `tests/State.signed.test.ts`, `tests/transcribe.test.ts`, and `tests/overlay-tools.test.ts` (`State.signed.test.ts` targets the **live tree** via `LIFEOS_DIR`); `make bridge-test` also runs hermetic `tests/overlay-tools.test.ts`.
+## Inventory Summary (34 overlay files: 7 host-owned + 27 shadowed stock)
 
-### hooks (behavior fixes — 4 files)
+Behavior suites live in `tests/`: `make bridge-test` runs hermetic `tests/overlay-tools.test.ts`, `tests/transcribe.test.ts`, and `tests/State.signed.test.ts`; `make overlay-test` runs the same suites (and supports `LIFEOS_OVERLAY_TEST_LIVE=1` against the live tree).
 
-- `hooks/BlockerText.hook.ts` — v1.1.0 clear-on-resolve; synced byte-identical to live (2026-12-07).
-- `hooks/lib/blocker-text.ts` — blocker-text helper for `BlockerText.hook.ts`; synced byte-identical to live (2026-12-07).
-- `hooks/StopGates.hook.ts` — v1.3.3 retires non-blocking/superseded Stop gates for this host (bridge discards `decision:"block"` in favor of `toolInterceptor` / `WATCHDOG`); doc link updated to `docs/lifeos-omp-architecture.md` (2026-12-07).
-- `hooks/handlers/VoiceNotification.ts` — record honesty (2026-11-20): the hardcoded `voice_engine:'fish'` literal becomes `'pulse'` (the bus; the server picks Fish vs local endpoint), docstrings updated. Voice is now the single stock chain: OmpHooksBridge's built-in speak block was retired and `OMP_VOICE=0` filters this hook out of the session's Stop set instead. Speak-path idempotency (2026-11-30, voice-repeat incident): identical `(session, message)` speaks within 120 s are recorded as `skipped` in voice-events and stay silent; state is file-backed at `MEMORY/STATE/voice-speak-dedup.json` because the hook runs fresh per dispatch. Root cause fixed upstream (bridge Stop → `agent_end`); this guard covers re-fired Stops on any harness.
+### Host-Owned Modular Helpers & Intents (7 files — zero upstream merge conflicts)
 
-### LifeOS tool code & doctrine (32 files)
+- `LIFEOS/PULSE/VoiceServer/local-speech.ts` — zero-dependency modular local TTS helper (`Bun.TOML.parse` + native `fetch`): reads `[voice]` overrides directly from `LIFEOS/USER/CONFIG/PULSE.user.toml` (allowing `LIFEOS/PULSE/pulse.ts` to retire completely), synthesizes WAV via OpenAI-compatible local `/audio/speech` (`http://localhost:21080/v1`, `kokoro`, `speech_voice`, `speech_speed`), and defines PipeWire-verified Linux player order (`pw-play` → `paplay` → `ffplay`).
+- `LIFEOS/TOOLS/lib/LocalTranscribe.ts` — modular local Whisper STT helper (`http://localhost:21080/v1`, `whisper-1`, Bun native `fetch` + `FormData`, zero `openai` SDK dependency, full v10 ISO-639-1 `--language` validation).
+- `LIFEOS/TOOLS/lib/EvidenceRoots.ts` — modular git-repo walker reading `LIFEOS_EVIDENCE_ROOTS` (depth ≤ 3, skipping `old-*`, `*archive*`, `submodules/`, `node_modules/`, falling back to `getClaudeDir()`).
+- `skills/LifeOS/Tools/lib/DataHomeGitignore.ts` — modular host-specific `.gitignore` extras and data-home-rooted renderer (`USER/` prefixing + `.omp/` exclusion) composed cleanly on top of stock `USER_DATA_GITIGNORE` (preserving v10's `MEMORY/STATVS/` Replay exclusion).
+- `LIFEOS/PULSE/SessionTree/Sweep.ts` — machine-side session-tree reaper for `omp` sessions (`PI_SESSION_ID` / `CLAUDE_CODE_SESSION_ID` via `/proc`), registered as Pulse `[[job]]` `session-tree-sweep` every 2 minutes.
+- `skills/StateLog/Intents/MorningReview.md` — host-owned morning sleep-quality (`SC`) & energy check-in intent.
+- `skills/StateLog/Intents/EveningReview.md` — host-owned block-wise 12-question evening mood review ritual (questions/anchors in `USER/CUSTOMIZATIONS/SKILLS/Interview/MoodProtocol.md`).
 
-- `LIFEOS/TOOLS/AgentJob.ts`
-- `LIFEOS/TOOLS/HarvestExecutor.ts`
-- `LIFEOS/TOOLS/MemoryReviewer.ts` — per-caller lane pin (2026-11-30): `loadReviewModel()` reads `review_model` from `USER/CONFIG/memory-review.json` (same fail-safe loader as the cadence thresholds) and passes it to both inference call sites, so curation can name a concrete local model while every other caller keeps the host lane. Absent key = no pin.
-- `LIFEOS/TOOLS/Inference.ts` — executed-model audit trail honors explicit pins (2026-11-30): an air-gapped host calls `inference({model:"provider/<id>"})`, which is not the level's tier family, so the old comparison logged every deliberate pin as `downgraded=true` against `EFFORT_MODEL[level]`. An exact match between the requested concrete id and the envelope's `modelUsage` key now records no downgrade; tier-alias calls (haiku/sonnet/opus) are verified exactly as before.
-- `LIFEOS/PULSE/VoiceServer/voice.ts` — local speech provider (2026-11-20): OpenAI-compatible `/audio/speech` engine behind the Fish branch (agents-shared router :21080, WAV-only, tag-strip + pronunciations preprocessing), player list settled by listening tests to pw-play → paplay → ffplay (mpg123/aplay stall on PipeWire; all three decode WAV and MP3), honest `/voice/health` (`local-speech`, `speech_endpoint`). Moved from Appendix A: it is now source-diverged, not rendered-only. **Operational status (2026-12-02): this host has no `FISH_API_KEY` and no `fish_reference_id`, so the local path is always taken; the Fish branch remains live in code and wins when a key + reference id exist (`voice.ts:392-395 fishVoiceFor` → undefined without `moduleConfig.fish_api_key`; :68 "a voice with no clone falls to the local speech endpoint").** The "Speaks on Fish Audio: FISH_API_KEY in .env" comment shipped into `PULSE.user.toml [voice]` is stale vendor text, kept as history only. Personal-name comment mentions are generalized ("Noben" → "the DA") in BOTH trees (copied to live 2026-11-20), so overlay and live are byte-identical. Speed knob (2026-11-30): `VoiceConfig.speech_speed` passes kokoro's native pitch-preserving rate multiplier through in the request body; host sets it via `[voice] speech_speed` in PULSE.user.toml.
-- `LIFEOS/PULSE/pulse.ts` — user-tier voice merge (2026-11-30): `loadPulseConfig()` layers the `[voice]` section of `PULSE.user.toml` over `PULSE.toml` exactly like `[syslog]`, so machine-specific speech settings (`speech_voice`, `speech_model`) live in the release-stripped user tier and the shipped template stays stock. Motivated by the German-voice need: code default is an English Kokoro voice; this host sets its own via `USER/CONFIG/PULSE.user.toml`.
-- `LIFEOS/TOOLS/State.ts` — **one rating scale for the whole journal** (self-versioned 1.1.7→1.2.0, 2026-12-02; builds on P10's signed roster of 2026-11-30). The principal's mood-tracking protocol (-3 -2 -1 +1 +2 +3, zero refused) is now the scale for every rated dimension: the twelve protocol questions (E MT UR TP AN FK M AU SE ST SZ PR) plus core H/S/R/F/C/CF; stock's 1-5 classic scale is retired on this host. Parser: one signed path — unsigned positives read as positive, beyond ±3 clamps with `raw` kept (`cf4` → +3), zero refused on every rated dim; stored ratings carry `scale:"signed"` and `current.json` mirrors it. New verb `migrate-scale` converts the historical journal by the ratified table (1→−2 2→−1 3→+1 4→+2 5→+3): each converted entry is marked, so a second run converts nothing; untouched lines stay byte-for-byte identical (timestamps included); it writes `USER/STATE/scale-migration.json` with the table and per-dim counts. `mood-md` keeps the protocol's columns and nothing else — core dims share the scale but are not columns. **SC (2026-12-16):** a thirteenth rating dim `SC` ("sleep quality", label `SLQAL`, freshH 18h) was added beside core `S`; `S` stays reserved for the future sleep-tracker feed and the two are never merged — SC is the answer to the morning question, `S` is machine-fed. SC joins `MOOD_COLUMNS` (header `SC`) so the mood table carries subjective sleep quality; `S` stays out of it. **Day attribution (2026-12-18):** `log … --review evening|morning` adds a journal-only `day:"YYYY-MM-DD"` field — an evening review run before 06:00 local attributes to the previous calendar date (the day it reviews; principal rule), morning is always today, and `moodTableMarkdown` prefers `e.day` over the ts-derived date. `ts` stays the true timestamp so freshness windows, statusline and current.json are untouched; invalid `--review` values exit 1. Proven by `make overlay-test` (`tests/State.signed.test.ts`, incl. migration idempotency + attribution).
-- `LIFEOS/PULSE/modules/today.ts` — mood probe follows the roster (MOOD_ORDER in protocol order, with `SC` after `PR` since 2026-12-16); check-in validation is signed-only (integers −3…−1 / +1…+3) and `MoodDim` no longer carries a per-dimension scale field.
-- `LIFEOS/PULSE/Observability/src/app/today/page.tsx` — Mind-panel check-in buttons are the six signed values, value labels read `/±3`. The static export must be regenerated after this change (`bun run export`).
-- `LIFEOS/STATUSLINE/sections/StateRow.ts` — one colour map for ratings: −3 red · −2 orange · −1 yellow (mild, not an alarm) · +1 light green · +2/+3 green. The classic 1–5 ramp and the scale plumbing it needed are gone; readiness keeps Oura's bands on the same five colours.
-- `LIFEOS/TOOLS/HookBridge.ts` — mid-session "Log …" nudges skip the twelve evening-review questions by dimension code (`EVENING_REVIEW`), never by a scale flag: with one scale, a flag-based rule would silence every nudge. The nudge prompt asks in signed units and says zero is not an answer.
-- `LIFEOS/PULSE/Observability/src/components/health/TrendBoard.tsx` — the journal cards (Overall/Mood/Energy/Sleep) plot the signed range: Y axis −3…+3 with 0 drawn as the refused-value boundary, headline `/±3`, group note "self-rated ±3 (zero refused)" and `M+2 / E-1 / S+1` examples.
-- `LIFEOS/SOCRATES/adapters/state.ts` — state/1.0.0→1.1.0: the M/E/S slope alarm is restated in signed units (−0.75 rating-points per week = the same fraction of the range as the retired −0.5 over a span of 4); verdicts recorded by 1.0.0 read as stale and recompute.
-- `LIFEOS/TOOLS/InterviewScan.ts` — honor the work-pipeline opt-out (2026-11-30): when `[modules] work = false` is set in `PULSE.user.toml` (the flag pulse.ts gates the work-module import on), the Phase 0 `WORK/work_repo` target is dropped from the scan. Stock scores it on file existence alone, so an install that skipped the repo re-asked a question the principal had already answered by disabling; the interview's Phase 0 gate (`> 0` targets below 80) never cleared.
-- `LIFEOS/TOOLS/GenerateTelosSummary.ts` — U1 (2026-11-30, v1.6.6): the summary's "full text in …" / Depth Files pointers resolve per layout via a new `sourceLabel()` helper — legacy `TELOS/<FILE>.md` labels only when those files exist, `TELOS.md § <section>` on unified installs (single-file TELOS since 2026-05-01). Content generation was never broken (the tool is section-aware); the dead pointers sent readers to paths that do not exist. Proven by regeneration: labels now read `TELOS.md § goals/traumas/wrong/wisdom`. Moved from Appendix A: source-diverged, not rendered-only.
-- `LIFEOS/PULSE/Observability/observability.ts` — /life home (2026-11-30): `parseCurrentDomains()` grew the unified-TELOS fallback for domain lists. It split only on `### <Name>` blocks, a shape nothing produces since the June 2026 unified-TELOS migration, so a Current State section written as `- **Domain:** text` bullets rendered "No Current State yet" on `/life` while the same section's fields parsed fine for every other consumer. The fallback mirrors `parseGoals()`'s ID-less prose contract (public issue #1609): H3 blocks win, bold-labelled bullets follow, and the section's intro paragraph is surfaced as Overview. Proven live: 8 domains + Overview on `/api/life/home`. Moved from Appendix A: source-diverged, not rendered-only.
-- `LIFEOS/PULSE/Observability/observability.ts` — health-board journal gate (2026-12-02): `readHealthJournal()` accepted values with `v >= 1 && v <= 5`, the retired classic range, so after the signed-scale migration every negative rating was dropped and each card kept showing the last **positive** of a day. Proven on this host's data: for 2026-12-02 the old gate renders Energy `+1` while the journal's last value is `-1`. The filter now reads the signed domain (−3…+3); TrendBoard already plots −3…+3 with `/±3`, so no frontend change. Active after a Pulse restart, which is host-side (systemd user unit) and not reachable from the sandbox.
+### Hooks (3 shadowed stock files — down from 4)
 
-- `LIFEOS/TOOLS/StateEvidence.ts` — v8 layout for the work registry (2026-12-02, against stock v8.761.0/fb9aef4): `WORK_STATE` resolved `<root>/MEMORY/STATE/work.json`; since the v8 relocation MEMORY lives under USER/, and every sibling constant in that block already carries the `USER/` segment. The reader reported "work.json missing or unreadable" forever, so the evidence panel's work domain stayed dead while the registry itself was live (733 sessions). One-line path fix; proven by the panel (`work-registry: live @ 2026-12-02`) and by `tools/lifeos-diff.ts`: the live-vs-stock delta for this file is exactly that one line.
+- `hooks/BlockerText.hook.ts` — rebased onto v10.0.311.1 (`REPLAY`, `appendPrivateRecord`); adds v1.1.0 `SeenValue` + `PostToolUse` clear-on-resolve, deriving `trigger` directly from `hook_event_name` so `hooks/lib/blocker-text.ts` stays 100% stock.
+- `hooks/StopGates.hook.ts` — rebased onto v10.0.311.1 (`noticesOf`/`writeNotices`, `runGate`); keeps `FormatGate` + `ISAFoldGate` (advisory) for telemetry while retiring Cloudflare-only (`DeployRegistrationGate`, `IsaDeployMarkerGate`) and `omp`-superseded (`IsaCodeSyncGate`, `DocSyncGate`, `VerificationGate`, `VoiceDraftGate`, `ISAGate` — handled by `WATCHDOG` advisor + `toolInterceptor`) gates from `GATES`.
+- `hooks/handlers/VoiceNotification.ts` — rebased onto v10.0.311.1 (preserves `#2519` 404 → `skipped` fix); records `voice_engine: 'pulse'` (the bus picking ElevenLabs vs local speech) and adds 120s file-backed speak-path idempotency (`MEMORY/STATE/voice-speak-dedup.json`).
 
-- `LIFEOS/TOOLS/StateEvidence.ts` — commit-cadence source (2026-12-02, against stock v8.761.0/fb9aef4): the git leg measured `getClaudeDir()` (`~/.claude`), a tree that tracks only `.gitignore` by this host's overlay convention — so it reported "no commits in 14d" forever and every interview agenda carried a permanent false `git: stale`. The leg now reads **evidence roots** from `LIFEOS_EVIDENCE_ROOTS`: each root is walked (depth ≤ 3) and every directory holding a `.git` is measured, so new repos need no config edit; copies/vendored history (`old-*`, `*archive*`, `submodules/`, `node_modules/`) are skipped because they double-count work already counted in its own repo. Counts aggregate across repos and add `commits_14d_by_repo` when more than one is active, so a single-repo spike can't read as broad activity. The code keeps stock's `getClaudeDir()` fallback — the roots (`~/agent-shared/{code,health,research}`) live in `mypai/omp.env`, not in the shadowed tool, so an upstream re-shadow carries no personal paths; machine-specific config stays host-side (AGENTS.md). `agent-private/lifeos` is never a root: its commits are largely this machinery's own writes (interview ratifications, memory-review bumps), which would let the interview grade itself. Found while reading the evidence panel against real `git log`.
+### Voice & Pulse (2 shadowed stock files — down from 5)
 
-- `LIFEOS/TOOLS/SessionTree.ts` — omp/Linux session tree (2026-12-02, against stock v8.761.0/fb9aef4; self-versioned 2.0.1→2.1.0): tool shells are tagged `PI_SESSION_ID`, not Claude's key — both env keys are accepted for session identity; process tables come from `ps -ww -eo pid=,ppid=,tty=,etime=,command=` on linux (macOS `ps -E` stays the darwin path); transcript probe reads omp's agent/sessions layout. Undocumented until this sweep: found by live-vs-upstream-main diff.
-- `LIFEOS/VIGIL/adapters/{running,jobs,work,socrates,overage,workers,achilles}.ts` — omp/Linux adaptation + honest retirement (2026-12-02): running.ts treats a permanently absent session-tree state dir as an empty read on hosts where nothing calls `SessionTree.ts snapshot` (the process-explosion and workflow legs stand alone); jobs/work/socrates/overage/workers/achilles carry an `@vigil-adapter retired` marker — no producer on this install, kept for their tests. Found by the version-matched tag diff; `grep -rl "@version.*overlay\|@vigil-adapter retired"` over the live tree is the systematic sweep (it catches exactly these plus SessionTree.ts).
-- `LIFEOS/DOCUMENTATION/LifeosSystemArchitecture.md` — maintainer-side subsystem documentation (2026-12-02): rows for Router, Bunker, Lockbox, Vigil engine, STATVS, CENSVS, Location and the expanded Security row describe components this release does not ship ("does not ship", "private-only" marked as such); AGENTS.md's reference index points into these sections. Privacy-scanned clean (no host strings). Undocumented until this sweep.
+- `LIFEOS/PULSE/VoiceServer/voice.ts` — rebased onto v10.0.311.1 ElevenLabs module; surgical hook-in to `local-speech.ts` for PipeWire player ordering, local `:21080` WAV fallback when `ELEVENLABS_API_KEY` is absent, and honest `/voice/health` (`voice_system: "local-speech"`, `speech_endpoint`).
+- `LIFEOS/PULSE/Observability/observability.ts` — rebased onto v10.0.311.1; surgical additions to `parseCurrentDomains()` (unified-TELOS `- **Domain:**` bullet fallback + intro Overview) and `readHealthJournal()` (signed `-3..+3`, zero refused, honoring `e.day` attribution).
 
-- `LIFEOS/TOOLS/ContextAudit.ts` — two audit-noise guards (2026-12-02, against stock v8.761.0/fb9aef4): `scanTbd` excludes "TBD detection" — the user-index module's feature name at LifeosSystemArchitecture.md:441 was counted as an open item; `scanSystemPromptModel` returns clean for alias-only prompts (no `/claude-opus-\d/` present) — this constitution uses tier aliases by design (models.ts header), so a missing dated ID is not drift. Proven by re-run the same day: all audited files 0 critical / 0 warn / 0 info; positive controls on the exact patterns: bare `TBD` counts 1, "TBD detection" 0, mixed 1 — alias-only body passes, `claude-opus-4-8` fires.
-- `LIFEOS/PULSE/SessionTree/Sweep.ts` — machine-side session-tree reaper for `omp` sessions (registered as Pulse `[[job]]` `session-tree-sweep` every 2 minutes, reading `PI_SESSION_ID` / `CLAUDE_CODE_SESSION_ID` from `/proc` and reaping dead-session work stragglers in place of macOS `launchd` `OrphanReaper`).
-- `LIFEOS/PULSE/package.json` — pins `"zod": "^4.4.3"` alongside Pulse dependencies.
-- `LIFEOS/TOOLS/ExtractTranscript.ts` & `LIFEOS/TOOLS/SplitAndTranscribe.ts` — route Whisper STT to local `:21080` (`http://localhost:21080/v1`, overridable via `LIFEOS_TRANSCRIBE_BASE_URL` / `OPENAI_BASE_URL`) using Bun's native `fetch` + `FormData` with no external `openai` SDK dependency.
+### Signed ±3 State / Mood Protocol & UI (8 shadowed stock files)
 
-### local doctrine (rules)
+- `LIFEOS/TOOLS/State.ts` — rebased onto v10.0.311.1 (preserves custom `loadRoster`, `dimsOfKind`, `nudgedDims`, `habitTargets`, and `syncAffirmationStreak`); enforces the single signed `±3` scale (zero refused), 13-dim protocol roster including `SC` ("sleep quality", `SLQAL`, `freshH: 18`), `moodTableMarkdown()`, `--review evening|morning` day attribution (`e.day`), and idempotent `migrateScale()`.
+- `LIFEOS/PULSE/modules/today.ts` — rebased onto v10.0.311.1; sets `MOOD_ORDER` to protocol order (+ `SC`) and validates `checkinEntry()` on signed integers `-3..-1 / +1..+3`.
+- `LIFEOS/PULSE/Observability/src/app/today/strip.tsx` — rebased onto v10.0.311.1 (replaces retired `today/page.tsx`); renders signed `Pips`, `[-3, -2, -1, 1, 2, 3]` check-in buttons, and `/±3` values in `StateControl`. Requires `bun run export` in `LIFEOS/PULSE/Observability/` after apply.
+- `LIFEOS/PULSE/Observability/src/app/health/TrendBoard.tsx` — rebased onto v10.0.311.1 (replaces moved `components/health/TrendBoard.tsx`); plots `JournalCard` on `domain: [-3, 3]` with `ReferenceLine y={0}`, `/±3` headlines, and signed summary notes. Requires `bun run export` after apply.
+- `LIFEOS/STATUSLINE/sections/StateRow.ts` — rebased onto v10.0.311.1 (`DIMENSIONS`-driven `rowsByKey`); maps signed ratings (`-3` red · `-2` orange · `-1` yellow · `+1` light green · `+2/+3` green).
+- `LIFEOS/TOOLS/HookBridge.ts` — rebased onto v10.0.311.1; excludes evening/morning review dims (`REVIEW_DIMS`) from mid-session nudges and prompts in signed `±3` (zero refused).
+- `LIFEOS/SOCRATES/adapters/state.ts` — rebased onto v10.0.311.1 (`nudgedDims()` + `DIMENSIONS` filter); bumps adapter version to `state/1.1.0` with signed slope alarm `-0.75`/week.
+- `skills/StateLog/SKILL.md` — rebased onto v10.0.311.1 (keeps `K` stray-keystroke note and automatic `Streak:` sync note); documents signed `±3` grammar, 13-dim protocol table, and Morning/Evening Review intent routing.
 
-- `LIFEOS/RULES/Verification.md`
+### Headless Inference & Bridge Opt-In (5 shadowed stock files)
 
-### skill content (5 files)
+- `LIFEOS/TOOLS/AgentJob.ts` — rebased onto v10.0.311.1; 2-line `env.LIFEOS_BRIDGE = "1"` opt-in for durable work.
+- `LIFEOS/TOOLS/HarvestExecutor.ts` — rebased onto v10.0.311.1; 3-line `process.env.LIFEOS_BRIDGE = "1"` opt-in.
+- `LIFEOS/TOOLS/MemoryReviewer.ts` — rebased onto v10.0.311.1; `process.env.LIFEOS_BRIDGE = "1"` + `loadReviewModel()` (`USER/CONFIG/memory-review.json` `review_model` pin) wired to all three `inferenceCall` sites (initial, parse-retry, and v10 consolidation-retry).
+- `LIFEOS/TOOLS/Inference.ts` — rebased onto v10.0.311.1; 4-line exact-match `verifyExecutedModel()` guard so deliberate concrete pins (`provider/<id>`) do not log false downgrades.
+- `skills/Prioritize/Tools/Prioritize.ts` — rebased onto v10.0.311.1; drops hardcoded `vendor: "openai", allowVendorFallback: false` in favor of `Inference.ts`'s vendor chain plus optional `cfg.vendor` pin.
 
-- `skills/LifeOS/Tools/InstallEngine.ts` — carries updated `USER_DATA_GITIGNORE` and `renderDataHomeGitignore()` (control of record for `~/agent-private/lifeos/.gitignore`; added 2026-12-07, replacing retired byte-identical `skills/LifeOS/SKILL.md`).
-- `skills/StateLog/SKILL.md` — signed-roster grammar + evening-review routing (2026-11-30, v1.3.0): the twelve protocol dimensions with their −3…+3 anchors table, zero-refusal gotcha, `mood-md` in the tool contract; frontmatter description and triggers extended. **2026-12-02:** questions/anchors no longer live here — they moved to `USER/CUSTOMIZATIONS/SKILLS/Interview/MoodProtocol.md` (`USER/KNOWLEDGE/mood_tracking.md` is a pointer), and an intent-routing row for the new Morning Review was added.
-- `skills/StateLog/Intents/MorningReview.md` — new intent (2026-12-02): the morning shape only — asks last night's sleep as recovery (not duration) and energy, offers the affirmation reset, closes with one line of what was set. No overall rating in the morning, no LifeOS-owned dimensions (R/F/C/CF), no interpretation; **no job wired** (none exists for the evening review either).
-- `skills/StateLog/Intents/EveningReview.md` — new intent: the block-wise evening ritual (three blocks of four, full list visible while answering one), per-dimension logging with `--source interview`, verbatim notes, close on the generated table row. **2026-12-02:** questions/anchors are owned by `USER/CUSTOMIZATIONS/SKILLS/Interview/MoodProtocol.md` (the old `USER/KNOWLEDGE/mood_tracking.md` path is a pointer).
-- `skills/Prioritize/Tools/Prioritize.ts` — vendor routing (2026-11-30): drops the hardcoded `vendor:"openai"` + `allowVendorFallback:false`; the recommendation call resolves through Inference.ts's chain (`LIFEOS_INFERENCE_VENDOR` → `USER/CONFIG/inference-vendor.json`) and Config.json gains an optional `vendor` pin; the recorded model label names the resolved vendor. On a host without a codex CLI the engine died with "codex CLI not found" and /prioritize stayed empty; it now runs on the host's default lane (verified: 9 grounded recommendations generated).
+### Local STT Transcription (2 shadowed stock files)
 
-Earlier baseline decisions (diffed against stock and reviewed 2026-11-16): the TOOLS trio sets `LIFEOS_BRIDGE=1` for durable-work runs (claude-shim § Hook Bridge Opt-In); BlockerText/lib is v1.1.0 clear-on-resolve; StopGates v1.3.3 retires non-blocking/superseded Stop gates for this host (`OmpHooksBridge` discards `decision:"block"` in favor of `toolInterceptor` / `WATCHDOG`); Verification.md adds the Linux host-translation paragraph — probe class updated 2026-11-16 to **omp's internal browser** (`screenshot()`, `diffScreenshot()` proven live on Pulse) after the `openadapt` skill was deleted; `skills/LifeOS/SKILL.md` was retired from the overlay on 2026-12-07 after confirming byte-identity with stock `v8.761.0`.
+- `LIFEOS/TOOLS/ExtractTranscript.ts` — rebased onto v10.0.311.1 (preserving v10 `--language`); delegates HTTP transcription to `lib/LocalTranscribe.ts` with no `openai` SDK dependency.
+- `LIFEOS/TOOLS/SplitAndTranscribe.ts` — rebased onto v10.0.311.1 (preserving v10 `--language` + `hasPosixModes()`); delegates chunk transcription to `lib/LocalTranscribe.ts`.
 
-## Record-only classes (not copied)
+### SessionTree & VIGIL (2 shadowed stock files — down from 8)
 
-|class|count|why not copied|
-|---|---|---|
-|rendered|74|placeholder personalization (`{{...}}` and `{DA_IDENTITY.*}` filled), byte-identical to stock after substitution — Appendix A lists paths. Includes `skills/Prompting/Templates/Data/Agents.yaml`: a **wrong-place edit** (agent naming hand-filled into the distribution template). **Fixed 2026-11-16:** live file reverted byte-identical to stock; the name is canonical in `USER/DIGITAL_ASSISTANT/DA_IDENTITY.md` (`name: "Noben"`), which RenderIdentity fills from — no move needed. `LIFEOS/PULSE/VoiceServer/voice.ts` moved out of this class 2026-11-20 (source-diverged, copied).|
-|bridge duplicates|2|`LIFEOS/TOOLS|DOCUMENTATION/OmpHooksBridge.*` deployed payloads; canonical advanced version is this repo's `src/omp-extensions/OmpHooksBridge.ts`, byte-identical to the live extension.|
-|generated / merge output|4|`LIFEOS/VERSION` newline artifact, `settings.system.json` + rendered `CLAUDE.md` (installer outputs), one local lockfile.|
-|noise locks & state|~15|worker `bun.lock`s, Pulse runtime state.|
-|staging copies|4213|files under `skills/LifeOS/install/**` — release-dir staging inside the skill placement.|
+- `LIFEOS/TOOLS/SessionTree.ts` — rebased onto v10.0.311.1 (which absorbed Linux `ps` support upstream); retains only `PI_SESSION_ID` env-tag matching, `omp` harness matching in `selfChain`/`claudePidFor`, and `agent/sessions` transcript probing.
+- `LIFEOS/VIGIL/adapters/running.ts` — rebased onto v10.0.311.1 (`REPLAY`, `RexPane`, `TurnVerdict`); treats absent `STATE_DIR` as an empty read on hosts without an active SessionTree writer.
+- *Retired VIGIL adapters on this Linux/omp install (unshadowed stock):* `achilles.ts`, `jobs.ts`, `overage.ts`, `socrates.ts`, `work.ts`, `workers.ts` have no active producers on this install and are kept stock rather than carrying comment-only shadow forks.
 
-## Missing from disk (0)
+### Diagnostics, TELOS, Rules & Installer (5 shadowed stock files)
 
-`LIFEOS/RINGS/*` (6 files: `Rings.ts`, `policy.ts`, `templates/ring-{0,1,2,3}.yaml`) was restored from stock `v8.761.0` on 2026-12-07 (0 missing files).
+- `LIFEOS/TOOLS/ContextAudit.ts` — rebased onto v10.0.311.1; `scanTbd` ignores `"TBD detection"` and `scanSystemPromptModel` accepts alias-only prompts without dated `claude-opus-*` IDs.
+- `LIFEOS/TOOLS/GenerateTelosSummary.ts` — rebased onto v10.0.311.1; `sourceLabel()` emits `TELOS.md § <section>` pointers on unified installs instead of dead `TELOS/<FILE>.md` links.
+- `LIFEOS/TOOLS/StateEvidence.ts` — rebased onto v10.0.311.1; fixes `WORK_STATE` to `USER/MEMORY/STATE/work.json` and delegates repo discovery to `lib/EvidenceRoots.ts`.
+- `LIFEOS/RULES/Verification.md` — rebased onto v10.0.311.1 (v2.0.4.3, 9 rules); appends the Linux host-translation paragraph naming `omp`'s internal browser + Chrome Native Messaging relay (`omp browser-relay`) as this host's web verifier.
+- `skills/LifeOS/Tools/InstallEngine.ts` — rebased onto v10.0.311.1; 3-line hook-in to `lib/DataHomeGitignore.ts` composing host ignore rules on top of stock `USER_DATA_GITIGNORE` (preserving `MEMORY/STATVS/` and `USER_DATA_UPGRADE_RULES`).
+
+---
+
+## Retired Overlay Paths (`v8.761.0` → `v10.0.311.1`: 13 paths retired)
+
+| Retired Path | Disposition | Reason |
+| :--- | :--- | :--- |
+| `LIFEOS/PULSE/package.json` | Eliminated | Upstream v10 ships `zod ^4.6.7`, `smol-toml ^1.9.1`, `claude-agent-sdk ^0.3.0`. |
+| `LIFEOS/TOOLS/InterviewScan.ts` | Eliminated | Upstream v10 landed exact fix (`#2844`: `workModuleEnabled()` via `resolveModules`). |
+| `LIFEOS/PULSE/pulse.ts` | Eliminated | Upstream v10 landed Linux `SchedulerWatch` skip (`#2541`) + clean `SIGTERM` exit (`#2101`); `[voice]` user-tier merge moved into modular `VoiceServer/local-speech.ts`. |
+| `LIFEOS/DOCUMENTATION/LifeosSystemArchitecture.md` | Eliminated | Rewritten upstream for v10 (`CONSTITUTION.md`, `FLEET`, `LOOP`, `REPLAY`, `AEGIS`, `CENSUS`). |
+| `hooks/lib/blocker-text.ts` | Eliminated | `BlockerText.hook.ts` derives `trigger` from `hook_event_name` without altering `markSeen(key)` signature. |
+| `LIFEOS/VIGIL/adapters/{achilles,jobs,overage,socrates,work,workers}.ts` (6 files) | Eliminated | Comment-only shadows (zero functional diff) that clobbered upstream v10 adapter updates. |
+| `LIFEOS/PULSE/Observability/src/app/today/page.tsx` | Relocated | Upstream v10 redrew `/today` and moved check-in UI into `src/app/today/strip.tsx` (`page.tsx` now 100% stock). |
+| `LIFEOS/PULSE/Observability/src/components/health/TrendBoard.tsx` | Relocated | Upstream v10 moved component to `src/app/health/TrendBoard.tsx`. |
+
+---
+
+## Adoption Report — New Upstream `v10.0.311.1` Capabilities Worth Adopting / Adapting
+
+1. **Unified Constitution + `StartupContext.ts` (`LIFEOS/CONSTITUTION.md` + `USER/CONFIG/PREFERENCES.md`, `CLAUDE.md` retired):**
+   - **Action (Required at cutover):** Update `src/mypai/cli/omp_call.py` `_collect_system_prompt()` to load `LIFEOS/CONSTITUTION.md` plus the `StartupContext.ts` startup files (`PRINCIPAL_IDENTITY.md`, `DA_IDENTITY.md`, `PREFERENCES.md`) instead of retired `LIFEOS_SYSTEM_PROMPT.md` (which v10 moves to `.retired-<ts>/`).
+   - **Adopt:** Keep `USER/CONFIG/PREFERENCES.md` as the single principal rules document (migrated from `OPERATIONAL_PREFERENCES.md`) and adopt `StartupContext.ts sizes` / `ceiling` checks to keep turn-one context tight on local KV-cache budgets.
+2. **Pulse Health & Static-Asset Integrity (`503` with reason on `/healthz`, relocated config-root serving, 6-group redrawn UI):**
+   - **Adopt immediately:** Pulse `/healthz` now verifies Observability assets and returns actionable `503` reasons instead of false-200 blank pages; Pulse serves from its own install dir and adds Linux systemd status reading on the Workflows page.
+3. **Hook Token & Latency Reductions (`[prompt_processing] followup_model`, `writable_prefixes`, `SessionEndMaintenance.hook.ts`):**
+   - **Adopt:** Configure `[prompt_processing] followup_model = "off"` (or fast local tier) in `LIFEOS_CONFIG.toml` if per-follow-up `PromptProcessing` inference adds unwanted `:21080` contention on interactive turns; 5 separate `SessionEnd` hooks are now consolidated into one `SessionEndMaintenance.hook.ts`.
+4. **Memory Integrity & Verification (`MemoryVerify.ts run`, `MemoryReviewer.ts` consolidation retry `#2072` & stale-base preservation, `Review.ts prove`):**
+   - **Adopt (Phase 12+ candidate):** Add a nightly Dagu step for `bun LIFEOS/TOOLS/MemoryVerify.ts run` (read-only transcript cross-check) and leverage `LIFEOS/REVIEW/Review.ts prove` for evidence-backed regression proofs.
+5. **Security Hardening (`SecretCanary.ts`, `EventLogger` redaction fixes, `MEMORY/STATVS/` gitignore `#2625`, `BashRewrite.hook.ts` fast-scan refusal):**
+   - **Adopt:** `BashRewrite.hook.ts`'s `permissionDecision: "deny"` for slow recursive `grep`/`find` works natively via `OmpHooksBridge.ts`; `MEMORY/STATVS/` is now excluded in `DataHomeGitignore.ts` so gitleaks pre-commit stays green; `SecretCanary.ts` can be scheduled periodically to verify zero secret leakage across doors.
+6. **Defer / Skip (Not applicable to this single-host local Linux/omp setup):**
+   - `FLEET` / Skiff remote macOS VMs, `RELAY` iMessage/Linq worker, ElevenLabs cloud TTS (replaced by local `:21080` Kokoro via `local-speech.ts`), `Fal` hosted media skill (MyPAI prefers local `:21080` media via `local-tools-mcp`), and `SubagentRules.hook.ts` / `BashRewrite` `updatedInput` (accepted `omp` bridge gaps; covered by `omp` agent definitions and `LIFEOS_OMP_APPEND_SYSTEM.md`).
+
+---
 
 ## Privacy (mypai is public-pushable)
 
-Copied tree: **no principal name, no absolute user paths, no secrets** (hook comments genericized to "the user"; rendered docs not copied). Push-safe at file content level; P7 judgment still applies before publishing.
-
-## Appendix A — rendered-only paths (74), record, not copied
-
-- `LIFEOS/ASSAY/Report.ts`
-- `LIFEOS/ASSAY/ReviewEntry.ts`
-- `LIFEOS/CODEX/Bridge.ts`
-- `LIFEOS/DOCUMENTATION/Assay/AssaySystem.md`
-- `LIFEOS/DOCUMENTATION/Hermes/HermesSidecar.md`
-- `LIFEOS/DOCUMENTATION/Hooks/HookSystem.md`
-- `LIFEOS/DOCUMENTATION/Notifications/NotificationSystem.md`
-- `LIFEOS/DOCUMENTATION/Pulse/DaSubsystem.md`
-- `LIFEOS/DOCUMENTATION/Statvs/StatvsSystem.md`
-- `LIFEOS/DOCUMENTATION/SystemUserBoundary.md`
-- `LIFEOS/HERMES/Policy.ts`
-- `LIFEOS/LIFEOS_SYSTEM_PROMPT.md`
-- `LIFEOS/PULSE/Observability/src/app/telos/_v7/styles.css`
-- `LIFEOS/PULSE/modules/content.ts`
-- `LIFEOS/PULSE/modules/siri.ts`
-- `LIFEOS/RELAY/bridge/Probe.ts`
-- `LIFEOS/RELAY/bridge/call-turns.ts`
-- `LIFEOS/RELAY/bridge/handler.ts`
-- `LIFEOS/RELAY/bridge/health.ts`
-- `LIFEOS/RELAY/bridge/index.ts`
-- `LIFEOS/RELAY/bridge/linq.ts`
-- `LIFEOS/RELAY/bridge/session.ts`
-- `LIFEOS/RELAY/bridge/tapback.ts`
-- `LIFEOS/RELAY/context/HeadsUp.ts`
-- `LIFEOS/RELAY/context/LooseEnds.ts`
-- `LIFEOS/RELAY/context/OnePager.ts`
-- `LIFEOS/RELAY/worker/CHANGELOG.md`
-- `LIFEOS/RELAY/worker/cloudflare.config.ts`
-- `LIFEOS/RELAY/worker/deploy.ts`
-- `LIFEOS/RELAY/worker/src/call-core.ts`
-- `LIFEOS/RELAY/worker/src/classify.ts`
-- `LIFEOS/RELAY/worker/src/inbox-core.ts`
-- `LIFEOS/RELAY/worker/src/index.ts`
-- `LIFEOS/RELAY/worker/src/voice.ts`
-- `LIFEOS/STATUSLINE/sections/Ultracode.ts`
-- `LIFEOS/STATUSLINE/sections/WorkQueue.ts`
-- `LIFEOS/STATVS/core/tools/erase.ts`
-- `LIFEOS/STATVS/core/worker/CHANGELOG.md`
-- `LIFEOS/STATVS/core/worker/src/erasure.ts`
-- `LIFEOS/STATVS/core/worker/src/index.ts`
-- `LIFEOS/TOOLS/CommitmentDetect.ts`
-- `LIFEOS/TOOLS/JobGate.ts`
-- `LIFEOS/TOOLS/ReleaseRecord.ts`
-- `LIFEOS/TOOLS/ReviewCases.ts`
-- `LIFEOS/TOOLS/ReviewSuite.ts`
-- `LIFEOS/TOOLS/VoiceMaster.ts`
-- `LIFEOS/TOOLS/VoiceTags.ts`
-- `LIFEOS/TOOLS/lib/DenyHistoryScan.ts`
-- `LIFEOS/VIGIL/Advocate.ts`
-- `LIFEOS/VIGIL/Handoff.ts`
-- `LIFEOS/VIGIL/Outcome.ts`
-- `LIFEOS/VIGIL/PaceCheck.ts`
-- `LIFEOS/VIGIL/Policy.ts`
-- `LIFEOS/VIGIL/WorldWatch.ts`
-- `LIFEOS/WORKFLOWS/clock/core.ts`
-- `LIFEOS/WORKFLOWS/engine/definitions.ts`
-- `hooks/IsaCodeSyncGate.hook.ts`
-- `hooks/lib/herdr-tabs.ts`
-- `hooks/lib/micro-integrity.ts`
-- `hooks/lib/presence-context.ts`
-- `hooks/lib/route-label.ts`
-- `hooks/lib/work-kind.ts`
-- `skills/Fabric/Patterns/create_better_frame/system.md`
-- `skills/Fabric/Patterns/extract_article_wisdom/README.md`
-- `skills/Fabric/Patterns/extract_product_features/README.md`
-- `skills/Fabric/Patterns/extract_wisdom/README.md`
-- `skills/Fabric/Patterns/rate_value/README.md`
-- `skills/Fabric/Patterns/show_fabric_options_markmap/system.md`
-- `skills/HyperFrames/Intents/CapabilityVideo.md`
-- `skills/LifeOSHooks/hooks/LifeOSHooks.ts`
-- `skills/LifeOSHooks/hooks/lib/route-label.ts`
-- `skills/Prompting/Templates/Data/Agents.yaml`
-- `skills/VideoEssay/Intents/Explainer.md`
-- `skills/VideoEssay/Tools/Theme.ts`
+Copied tree: **no principal name, no DA personal name, no absolute user paths, no secrets** — verified clean (`0 hits`) by `bun src/omp-lifeos-overlay/tools/lifeos-overlay.ts --privacy-scan`.

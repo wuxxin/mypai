@@ -280,9 +280,9 @@ export function diffAgainstManifest(opts: {
           rendered_paths.push(rel);
           continue;
         }
-        // Check if LIFEOS_SYSTEM_PROMPT.md differs only by frontmatter last_reviewed + placeholders.
+        // Check if CONSTITUTION.md / legacy LIFEOS_SYSTEM_PROMPT.md differs only by frontmatter last_reviewed + placeholders.
         if (
-          rel === "LIFEOS/LIFEOS_SYSTEM_PROMPT.md" &&
+          (rel === "LIFEOS/CONSTITUTION.md" || rel === "LIFEOS/LIFEOS_SYSTEM_PROMPT.md") &&
           existsSync(stockPath) &&
           isRenderedOnly(
             readFileSync(stockPath, "utf8").replace(/^last_reviewed:.*$/m, "last_reviewed: {{LAST_REVIEWED}}"),

@@ -806,3 +806,9 @@ print(json.dumps({{
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_parse_args_bare_bool_flag_does_not_swallow_prompt() -> None:
+    shim = load_shim_module()
+    cfg = shim.parse_args(["--print", "--bare", "hello from v10 worker"], stdin_is_tty=True)
+    assert cfg.positional_args == ["hello from v10 worker"]

@@ -26,7 +26,11 @@ if (process.env.LIFEOS_OVERLAY_TEST_LIVE === "1") {
   copyFileSync(overlayState, join(stagedDir, "State.ts"));
   writeFileSync(
     join(stagedDir, "Invariant.ts"),
-    `export function invariant(cond: unknown, msg: string): asserts cond { if (!cond) throw new Error(msg); }\n`,
+    `export class InvariantViolation extends Error {}\nexport function invariant(cond: unknown, msg: string): asserts cond { if (!cond) throw new InvariantViolation(msg); }\n`,
+  );
+  writeFileSync(
+    join(stagedDir, "LifeosConfig.ts"),
+    `export function loadLifeosConfig() { return { integrations: {} }; }\n`,
   );
   stateModulePath = join(stagedDir, "State.ts");
 }
