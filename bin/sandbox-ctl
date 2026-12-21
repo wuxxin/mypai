@@ -1066,6 +1066,10 @@ class KeystoreSocketError(RuntimeError):
     """Raised when the KeePassXC BrowserServer UNIX socket is unavailable."""
 
 
+class SecretNotFoundError(RuntimeError):
+    """Raised when a secret entry, field, or env var does not exist."""
+
+
 class KeePassXCError(RuntimeError):
     """Raised when KeePassXC returns a protocol error response."""
 
@@ -1750,9 +1754,22 @@ class SecretResolver:
         return self._client
 
     @staticmethod
-    def normalize_uri(uri: str) -> str:
-        """Accept full kpxc://, env://, cmd:// URIs or shorthand 'host/KPH: Field'."""
+    def is_optional_uri(uri: str) -> bool:
+        """Return True when a secret URI carries the optional '?' prefix."""
+        return uri.strip().startswith("?")
+
+    @staticmethod
+    def split_optional(uri: str) -> tuple[bool, str]:
+        """Split optional '?' prefix from a secret URI, returning (is_optional, inner_uri)."""
         raw = uri.strip()
+        if raw.startswith("?"):
+            return True, raw[1:].strip()
+        return False, raw
+
+    @classmethod
+    def normalize_uri(cls, uri: str) -> str:
+        """Accept full kpxc://, env://, cmd:// URIs (with optional '?' prefix) or shorthand 'host/KPH: Field'."""
+        _, raw = cls.split_optional(uri)
         if raw.startswith(("kpxc://", "env://", "cmd://")):
             return raw
         if "/KPH:" in raw:
@@ -1768,7 +1785,7 @@ class SecretResolver:
         if norm.startswith("env://"):
             var_name = norm[len("env://") :]
             if var_name not in os.environ:
-                raise RuntimeError(f"Secret env var '{var_name}' is not set.")
+                raise SecretNotFoundError(f"Secret env var '{var_name}' is not set.")
             val = os.environ[var_name]
         elif norm.startswith("cmd://"):
             cmd_str = norm[len("cmd://") :]
@@ -1782,6 +1799,20 @@ class SecretResolver:
             raise RuntimeError(f"Unsupported secret URI: '{uri}'")
         self._cache[norm] = val
         return val
+
+    def resolve_optional(self, uri: str) -> str | None:
+        """Resolve a secret URI; return None ONLY for '?' optional URIs when the entry is not found.
+
+        Locked databases, socket failures, protocol errors, and non-optional missing entries
+        always fail closed.
+        """
+        optional, inner = self.split_optional(uri)
+        try:
+            return self.resolve(inner)
+        except SecretNotFoundError:
+            if optional:
+                return None
+            raise
 
     @staticmethod
     def _is_locked_error(msg: str) -> bool:
@@ -1926,7 +1957,7 @@ class SecretResolver:
                 detail += f", group='{group}'"
             if username:
                 detail += f", username='{username}'"
-            raise RuntimeError(f"No matching KeePassXC entry found ({detail}).")
+            raise SecretNotFoundError(f"No matching KeePassXC entry found ({detail}).")
         return matches[0]
 
     def associate(self) -> dict[str, str]:
@@ -2059,7 +2090,7 @@ class SecretResolver:
                 return client.get_totp(uuid)
             val = self._extract_field(entry, field_name, query_url=query_url)
             if val is None:
-                raise RuntimeError(
+                raise SecretNotFoundError(
                     f"Field '{field_name}' not found in KeePassXC entry for '{target}'."
                 )
             return str(val)
@@ -2097,9 +2128,22 @@ class SecretResolver:
         return None
 
     def resolve_map(self, secrets: dict[str, str]) -> dict[str, str]:
-        """Resolve a dict of ENV_VAR -> URI into ENV_VAR -> plaintext value."""
+        """Resolve a dict of ENV_VAR -> URI into ENV_VAR -> plaintext value.
+
+        Optional URIs prefixed with '?' are omitted cleanly if not found; locked databases,
+        transport errors, and required secrets always fail closed.
+        """
         if not secrets:
             return {}
+
+        def _resolve_all() -> dict[str, str]:
+            out: dict[str, str] = {}
+            for k, v in secrets.items():
+                val = self.resolve_optional(v)
+                if val is not None:
+                    out[k] = val
+            return out
+
         if self._wait_unlock_s > 0 and any(
             self.normalize_uri(v).startswith("kpxc://") for v in secrets.values()
         ):
@@ -2111,10 +2155,10 @@ class SecretResolver:
             with open(lock_file, "a+", encoding="utf-8") as lf:
                 fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
                 try:
-                    return {k: self.resolve(v) for k, v in secrets.items()}
+                    return _resolve_all()
                 finally:
                     fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
-        return {k: self.resolve(v) for k, v in secrets.items()}
+        return _resolve_all()
 
 
 @dataclass
@@ -4369,9 +4413,13 @@ def _write_runtime_env_file(runtime_dir: Path, filename: str, resolved: dict[str
 
 
 def _existing_runtime_env_matches(
-    runtime_dir: Path, filename: str, expected_keys: set[str]
+    runtime_dir: Path,
+    filename: str,
+    expected_keys: set[str],
+    *,
+    allowed_keys: set[str] | None = None,
 ) -> bool:
-    """Return True if an existing 0600 RAM-only runtime env file has the exact expected keys."""
+    """Return True if an existing 0600 RAM-only runtime env file satisfies expected/allowed keys."""
     target = runtime_dir / filename
     try:
         st = target.lstat()
@@ -4393,7 +4441,9 @@ def _existing_runtime_env_matches(
         if not k or not v.strip():
             return False
         found.add(k)
-    return found == expected_keys
+    if allowed_keys is None:
+        return found == expected_keys
+    return expected_keys <= found <= allowed_keys
 
 
 def _export_unit_secrets(
@@ -4404,10 +4454,14 @@ def _export_unit_secrets(
     *,
     refresh: bool = False,
 ) -> None:
+    required_keys = {k for k, v in secrets_map.items() if not SecretResolver.is_optional_uri(v)}
+    all_keys = set(secrets_map.keys())
     if (
         not refresh
         and secrets_map
-        and _existing_runtime_env_matches(runtime_dir, filename, set(secrets_map.keys()))
+        and _existing_runtime_env_matches(
+            runtime_dir, filename, required_keys, allowed_keys=all_keys
+        )
     ):
         return
     resolved = resolver.resolve_map(secrets_map)

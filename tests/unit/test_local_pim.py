@@ -1,0 +1,664 @@
+"""Unit and offline integration tests for read-only ``local-pim`` CLI."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from mypai.cli import local_pim
+
+
+def _make_fake_env(tmp_path: Path) -> tuple[dict[str, str], Path]:
+    lifeos = tmp_path / "lifeos"
+    (lifeos / "PIM" / "config").mkdir(parents=True)
+    return {"HOME": str(tmp_path / "home"), "LIFEOS_CWD": str(lifeos)}, lifeos
+
+
+def _fake_which(available: dict[str, str | None]) -> Any:
+    return lambda name: available.get(name)
+
+
+def _ok_proc(
+    stdout: str = "", stderr: str = "", returncode: int = 0
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.CompletedProcess(args=[], returncode=returncode, stdout=stdout, stderr=stderr)
+
+
+def test_status_unconfigured_returns_zero_without_fallbacks(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env, lifeos = _make_fake_env(tmp_path)
+    rc = local_pim.main(
+        ["status", "--json"],
+        env=env,
+        which=_fake_which(
+            {
+                "himalaya": "/usr/bin/himalaya",
+                "pimsync": "/usr/bin/pimsync",
+                "khal": "/usr/bin/khal",
+                "khard": None,
+            }
+        ),
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["configured"] is False
+    assert payload["read_only"] is True
+    assert payload["pim_root"] == str(lifeos / "PIM")
+    assert payload["domains"]["mail"]["configured"] is False
+    assert payload["domains"]["sync"]["configured"] is False
+    assert payload["domains"]["calendar"]["configured"] is False
+    assert payload["domains"]["contacts"]["configured"] is False
+    assert payload["domains"]["contacts"]["available"] is False
+    assert payload["binaries"]["himalaya"] == "/usr/bin/himalaya"
+
+
+def test_status_ignores_comment_only_placeholder_configs(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env, lifeos = _make_fake_env(tmp_path)
+    (lifeos / "PIM" / "config" / "himalaya.toml").write_text(
+        "# placeholder only\n\n", encoding="utf-8"
+    )
+    (lifeos / "PIM" / "config" / "pimsync.conf").write_text("# empty\n", encoding="utf-8")
+
+    rc = local_pim.main(["status", "--json"], env=env, which=_fake_which({}))
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["configured"] is False
+    assert payload["domains"]["mail"]["configured"] is False
+    assert payload["domains"]["sync"]["configured"] is False
+
+
+def test_sync_unconfigured_skips_gracefully_with_exit_zero(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env, _ = _make_fake_env(tmp_path)
+    called: list[list[str]] = []
+
+    def _runner(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        called.append(cmd)
+        return _ok_proc()
+
+    rc = local_pim.main(["sync", "--json"], env=env, runner=_runner)
+    assert rc == 0
+    assert called == []
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["configured"] is False
+    assert payload["skipped"] is True
+    assert payload["synced"] is False
+
+
+@pytest.mark.parametrize(
+    "config_body,expected_fragment",
+    [
+        (
+            """
+            status_path "/tmp/status"
+            storage remote_cal {
+                type caldav
+                url "https://cal.example.org"
+                password {
+                    cmd sh -c 'printf "%s" "$PIM_CALDAV_PASSWORD"'
+                }
+            }
+            storage local_cal {
+                type vdir/icalendar
+                path "/tmp/cal"
+            }
+            """,
+            "remote storage 'remote_cal' (type 'caldav') must declare 'read_only'",
+        ),
+        (
+            """
+            storage remote_card {
+                type carddav
+                url "https://card.example.org"
+            }
+            """,
+            "remote storage 'remote_card' (type 'carddav') must declare 'read_only'",
+        ),
+        (
+            """
+            storage remote_jmap {
+                type jmap/icalendar
+                url "https://jmap.example.org"
+            }
+            """,
+            "remote storage 'remote_jmap' (type 'jmap/icalendar') must declare 'read_only'",
+        ),
+        (
+            """
+            storage tricky {
+                type caldav
+                # read_only commented out must NOT pass
+                url "https://cal.example.org"
+            }
+            """,
+            "must declare 'read_only'",
+        ),
+        (
+            """
+            storage nested_trick {
+                type caldav
+                password {
+                    read_only
+                    cmd echo x
+                }
+            }
+            """,
+            "must declare 'read_only'",
+        ),
+        (
+            """
+            status_path "/tmp/status"
+            """,
+            "defines no storage blocks",
+        ),
+    ],
+)
+def test_sync_refuses_pimsync_config_without_remote_read_only(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    config_body: str,
+    expected_fragment: str,
+) -> None:
+    env, lifeos = _make_fake_env(tmp_path)
+    (lifeos / "PIM" / "config" / "pimsync.conf").write_text(config_body, encoding="utf-8")
+    called: list[list[str]] = []
+
+    def _runner(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        called.append(cmd)
+        return _ok_proc()
+
+    rc = local_pim.main(
+        ["sync", "--json"],
+        env=env,
+        runner=_runner,
+        which=_fake_which({"pimsync": "/usr/bin/pimsync"}),
+    )
+    assert rc == 2
+    assert called == []
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["policy_violation"] is True
+    assert expected_fragment in payload["error"]
+
+
+def test_sync_allows_valid_read_only_remote_and_webcal_and_local_vdir(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env, lifeos = _make_fake_env(tmp_path)
+    conf = lifeos / "PIM" / "config" / "pimsync.conf"
+    conf.write_text(
+        """
+        status_path "/tmp/status"
+        storage remote_cal {
+            type caldav
+            url "https://cal.example.org"
+            read_only
+            password {
+                cmd sh -c 'printf "%s" "$PIM_CALDAV_PASSWORD"'
+            }
+        }
+        storage holidays {
+            type webcal
+            url "https://example.org/holidays.ics"
+            collection_id holidays
+        }
+        storage local_cal {
+            type vdir/icalendar
+            path "/tmp/calendars"
+        }
+        """,
+        encoding="utf-8",
+    )
+    seen_cmds: list[list[str]] = []
+
+    def _runner(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen_cmds.append(cmd)
+        return _ok_proc(stdout="synced 3 items\n")
+
+    rc = local_pim.main(
+        ["sync", "--dry-run", "--json"],
+        env=env,
+        runner=_runner,
+        which=_fake_which({"pimsync": "/usr/bin/pimsync"}),
+    )
+    assert rc == 0
+    assert seen_cmds == [["/usr/bin/pimsync", "-c", str(conf), "sync", "-n"]]
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["configured"] is True
+    assert payload["dry_run"] is True
+    assert payload["synced"] is False
+
+
+def test_mail_list_search_read_enforce_read_only_and_preserve_seen_flags(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env, lifeos = _make_fake_env(tmp_path)
+    hconf = lifeos / "PIM" / "config" / "himalaya.toml"
+    hconf.write_text("[accounts.work]\ndefault = true\n", encoding="utf-8")
+
+    captured: list[tuple[list[str], dict[str, str]]] = []
+
+    def _runner(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        captured.append((cmd, kwargs.get("env", {})))
+        if "list" in cmd:
+            return _ok_proc(
+                stdout=json.dumps({"queued": 0, "envelopes": [{"id": "42", "subject": "Hi"}]})
+            )
+        if "search" in cmd:
+            return _ok_proc(
+                stdout=json.dumps({"queued": 0, "envelopes": [{"id": "42", "subject": "Invoice"}]})
+            )
+        return _ok_proc(stdout=json.dumps({"parts": [{"body": {"Text": "Body text"}}]}))
+
+    which = _fake_which({"himalaya": "/usr/bin/himalaya"})
+
+    # 1. list
+    rc1 = local_pim.main(
+        ["mail", "list", "--account", "work", "--folder", "Archive", "--limit", "5", "--json"],
+        env=env,
+        runner=_runner,
+        which=which,
+    )
+    assert rc1 == 0
+    out1 = json.loads(capsys.readouterr().out)
+    assert out1["envelopes"][0]["id"] == "42"
+    assert captured[-1][0] == [
+        "/usr/bin/himalaya",
+        "-c",
+        str(hconf),
+        "-a",
+        "work",
+        "--json",
+        "envelope",
+        "list",
+        "-m",
+        "Archive",
+        "-s",
+        "5",
+    ]
+    assert captured[-1][1]["HIMALAYA_CONFIG"] == str(hconf)
+
+    # 2. search (uses -- separator against flag injection)
+    rc2 = local_pim.main(
+        ["mail", "search", "subject invoice", "--limit", "10", "--json"],
+        env=env,
+        runner=_runner,
+        which=which,
+    )
+    assert rc2 == 0
+    out2 = json.loads(capsys.readouterr().out)
+    assert out2["query"] == "subject invoice"
+    assert captured[-1][0] == [
+        "/usr/bin/himalaya",
+        "-c",
+        str(hconf),
+        "--json",
+        "envelope",
+        "search",
+        "-s",
+        "10",
+        "--",
+        "subject",
+        "invoice",
+    ]
+
+    # 3. read (NEVER passes --seen or --preview on himalaya v2.2.1; separates id with --)
+    rc3 = local_pim.main(
+        ["mail", "read", "42", "--account", "work", "--folder", "INBOX", "--json"],
+        env=env,
+        runner=_runner,
+        which=which,
+    )
+    assert rc3 == 0
+    out3 = json.loads(capsys.readouterr().out)
+    assert out3["flags_preserved"] is True
+    assert out3["id"] == "42"
+    read_cmd = captured[-1][0]
+    assert read_cmd == [
+        "/usr/bin/himalaya",
+        "-c",
+        str(hconf),
+        "-a",
+        "work",
+        "--json",
+        "message",
+        "read",
+        "-m",
+        "INBOX",
+        "--",
+        "42",
+    ]
+    assert "--seen" not in read_cmd
+    assert "--preview" not in read_cmd
+
+
+@pytest.mark.parametrize(
+    "bad_argv",
+    [
+        ["send"],
+        ["write"],
+        ["delete"],
+        ["mail", "send", "--json"],
+        ["mail", "delete", "1"],
+        ["mail", "move", "1", "Trash"],
+        ["mail", "flag", "1"],
+        ["mail", "compose"],
+        ["mail", "reply", "1"],
+        ["mail", "forward", "1"],
+        ["mail", "read", "--seen", "1"],
+        ["mail", "read", "1", "--seen"],
+        ["mail", "read", "-1"],
+        ["cal", "new", "Meeting"],
+        ["cal", "edit", "Meeting"],
+        ["cal", "import", "a.ics"],
+        ["contacts", "new"],
+        ["contacts", "remove", "Alice"],
+    ],
+)
+def test_write_verbs_and_seen_flag_rejected_before_execution(
+    tmp_path: Path, bad_argv: list[str]
+) -> None:
+    env, lifeos = _make_fake_env(tmp_path)
+    (lifeos / "PIM" / "config" / "himalaya.toml").write_text("[accounts.a]\n", encoding="utf-8")
+    (lifeos / "PIM" / "config" / "khal.conf").write_text("[calendars]\n", encoding="utf-8")
+    (lifeos / "PIM" / "config" / "khard.conf").write_text("[addressbooks]\n", encoding="utf-8")
+
+    called: list[list[str]] = []
+
+    def _runner(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        called.append(cmd)
+        return _ok_proc()
+
+    rc = local_pim.main(bad_argv, env=env, runner=_runner)
+    assert rc == 2
+    assert called == []
+
+
+def test_validate_himalaya_command_blocks_mutating_subcommands_and_flags() -> None:
+    for bad_cmd in (
+        ["himalaya", "--json", "message", "send"],
+        ["himalaya", "--json", "message", "delete", "1"],
+        ["himalaya", "--json", "flag", "add", "1", "seen"],
+        ["himalaya", "-c", "/tmp/h.toml", "--json", "message", "read", "--seen", "1"],
+        ["himalaya", "-c", "/tmp/h.toml", "--json", "message", "read", "--preview", "1"],
+    ):
+        with pytest.raises(local_pim.PimPolicyError):
+            local_pim.validate_himalaya_command(bad_cmd)
+
+
+def test_cal_invocations_and_multiday_json_parsing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env, lifeos = _make_fake_env(tmp_path)
+    kconf = lifeos / "PIM" / "config" / "khal.conf"
+    kconf.write_text("[calendars]\n", encoding="utf-8")
+
+    seen: list[list[str]] = []
+
+    def _runner(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen.append(cmd)
+        # Simulate khal's multi-day JSON arrays plus wrapped newline inside JSON
+        return _ok_proc(
+            stdout=(
+                '[{"title":\n"Standup", "start-long": "2026-12-21 09:00", "end-long": "2026-12-21 09:15"}]\n'
+                "[]\n"
+                '[{"title": "Dentist", "start-long": "2026-12-23 14:00", "end-long": "2026-12-23 15:00"}]\n'
+            )
+        )
+
+    which = _fake_which({"khal": "/usr/bin/khal"})
+
+    assert local_pim.main(["cal", "today", "--json"], env=env, runner=_runner, which=which) == 0
+    out_today = json.loads(capsys.readouterr().out)
+    assert len(out_today["events"]) == 2
+    assert out_today["events"][0]["title"] == "Standup"
+    assert seen[-1][:4] == ["/usr/bin/khal", "-c", str(kconf), "--no-color"]
+    assert seen[-1][-2:] == ["today", "1d"]
+
+    assert local_pim.main(["cal", "week", "--json"], env=env, runner=_runner, which=which) == 0
+    capsys.readouterr()
+    assert seen[-1][-2:] == ["today", "7d"]
+
+    assert (
+        local_pim.main(
+            ["cal", "list", "--days", "14", "--json"], env=env, runner=_runner, which=which
+        )
+        == 0
+    )
+    capsys.readouterr()
+    assert seen[-1][-2:] == ["today", "14d"]
+
+    assert (
+        local_pim.main(["cal", "search", "Dentist", "--json"], env=env, runner=_runner, which=which)
+        == 0
+    )
+    capsys.readouterr()
+    assert seen[-1][-2:] == ["--", "Dentist"]
+
+
+def test_contacts_search_parses_khard_and_handles_missing_gracefully(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env, lifeos = _make_fake_env(tmp_path)
+
+    # Missing binary -> clean non-zero error
+    rc_missing_bin = local_pim.main(
+        ["contacts", "search", "Ada", "--json"],
+        env=env,
+        which=_fake_which({"khard": None}),
+    )
+    assert rc_missing_bin == 1
+    assert "khard binary not found" in json.loads(capsys.readouterr().out)["error"]
+
+    # Binary present, config absent -> clean non-zero error
+    rc_missing_cfg = local_pim.main(
+        ["contacts", "search", "Ada", "--json"],
+        env=env,
+        which=_fake_which({"khard": "/usr/bin/khard"}),
+    )
+    assert rc_missing_cfg == 1
+    assert "khard.conf not configured" in json.loads(capsys.readouterr().out)["error"]
+
+    # Configured -> invokes khard -c <khard.conf> list --parsable ...
+    khard_conf = lifeos / "PIM" / "config" / "khard.conf"
+    khard_conf.write_text("[addressbooks]\n", encoding="utf-8")
+    seen: list[list[str]] = []
+
+    def _runner(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen.append(cmd)
+        return _ok_proc(
+            stdout="c-1\tAda Lovelace\t{'internet': ['ada@example.org']}\t{'voice': ['+123']}\tdefault\n"
+        )
+
+    rc_ok = local_pim.main(
+        ["contacts", "search", "Ada", "--json"],
+        env=env,
+        runner=_runner,
+        which=_fake_which({"khard": "/usr/bin/khard"}),
+    )
+    assert rc_ok == 0
+    assert seen[-1] == [
+        "/usr/bin/khard",
+        "-c",
+        str(khard_conf),
+        "list",
+        "--parsable",
+        "-F",
+        "uid,name,emails,phone_numbers,address_book",
+        "--",
+        "Ada",
+    ]
+    out = json.loads(capsys.readouterr().out)
+    assert out["contacts"] == [
+        {
+            "uid": "c-1",
+            "name": "Ada Lovelace",
+            "emails": ["ada@example.org"],
+            "phone_numbers": ["+123"],
+            "address_book": "default",
+        }
+    ]
+
+
+@pytest.mark.skipif(shutil.which("himalaya") is None, reason="himalaya not installed")
+def test_live_himalaya_maildir_read_preserves_unread_flags(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Live offline verification against installed himalaya v2.2.1 using a temp Maildir."""
+    env, lifeos = _make_fake_env(tmp_path)
+    md = lifeos / "PIM" / "maildir"
+    for sub in ("cur", "new", "tmp"):
+        (md / "inbox" / sub).mkdir(parents=True)
+    (md / "inbox" / "new" / "1700000001.M1P1.test").write_text(
+        "From: alice@example.org\r\n"
+        "To: bob@example.org\r\n"
+        "Subject: Unread Flag Check\r\n"
+        "Date: Mon, 21 Dec 2026 10:00:00 +0000\r\n"
+        "Message-ID: <m1@example.org>\r\n\r\n"
+        "Hello from Maildir.\r\n",
+        encoding="utf-8",
+    )
+    (lifeos / "PIM" / "config" / "himalaya.toml").write_text(
+        f'[accounts.local]\ndefault = true\nemail = "bob@example.org"\n\n'
+        f'[accounts.local.maildir]\nroot = "{md}"\n',
+        encoding="utf-8",
+    )
+
+    assert local_pim.main(["mail", "list", "--limit", "5", "--json"], env=env) == 0
+    listed = json.loads(capsys.readouterr().out)
+    assert len(listed["envelopes"]) == 1
+    mid = listed["envelopes"][0]["id"]
+    assert listed["envelopes"][0]["flags"] == []
+
+    assert local_pim.main(["mail", "read", mid, "--json"], env=env) == 0
+    read_out = json.loads(capsys.readouterr().out)
+    assert read_out["flags_preserved"] is True
+
+    # Confirm message remains unread (no Seen flag added)
+    assert local_pim.main(["mail", "list", "--limit", "5", "--json"], env=env) == 0
+    listed_after = json.loads(capsys.readouterr().out)
+    assert listed_after["envelopes"][0]["flags"] == []
+
+
+def test_snapshot_unconfigured_is_clean_noop_without_writing_file(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env, lifeos = _make_fake_env(tmp_path)
+    called: list[list[str]] = []
+
+    def _runner(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        called.append(cmd)
+        return _ok_proc()
+
+    rc = local_pim.main(["snapshot", "--json"], env=env, runner=_runner, which=_fake_which({}))
+    assert rc == 0
+    assert called == []
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["configured"] is False
+    assert payload["written"] is False
+    assert payload["skipped"] is True
+    assert not (lifeos / "PIM" / "state" / "latest.json").exists()
+
+
+def test_snapshot_writes_atomic_0600_json_and_handles_partial_errors(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import stat
+
+    env, lifeos = _make_fake_env(tmp_path)
+    (lifeos / "PIM" / "config" / "khal.conf").write_text("[calendars]\n", encoding="utf-8")
+    (lifeos / "PIM" / "config" / "himalaya.toml").write_text("[accounts.a]\n", encoding="utf-8")
+    (lifeos / "PIM" / "config" / "khard.conf").write_text("[addressbooks]\n", encoding="utf-8")
+
+    def _runner(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        exe = Path(cmd[0]).name
+        if exe == "khal":
+            if cmd[-1] == "1d":
+                return _ok_proc(stdout='[{"title": "Standup", "start-long": "2026-12-21 09:00"}]\n')
+            return _ok_proc(
+                stdout=(
+                    '[{"title": "Standup", "start-long": "2026-12-21 09:00"}]\n'
+                    '[{"title": "Dentist", "start-long": "2026-12-23 14:00"}]\n'
+                )
+            )
+        if exe == "himalaya":
+            return _ok_proc(
+                stdout=json.dumps(
+                    {
+                        "queued": 0,
+                        "envelopes": [
+                            {"id": "1", "subject": "Unread msg", "flags": []},
+                            {"id": "2", "subject": "Read msg", "flags": ["Seen"]},
+                        ],
+                    }
+                )
+            )
+        if exe == "khard":
+            return _ok_proc(stdout="c-1\tAda Lovelace\nc-2\tGrace Hopper\n")
+        return _ok_proc()
+
+    which = _fake_which(
+        {
+            "himalaya": "/usr/bin/himalaya",
+            "pimsync": "/usr/bin/pimsync",
+            "khal": "/usr/bin/khal",
+            "khard": "/usr/bin/khard",
+        }
+    )
+
+    rc = local_pim.main(
+        ["snapshot", "--days", "10", "--mail-limit", "15", "--json"],
+        env=env,
+        runner=_runner,
+        which=which,
+    )
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    snap_path = lifeos / "PIM" / "state" / "latest.json"
+    assert snap_path.is_file()
+    assert stat.S_IMODE(snap_path.stat().st_mode) == 0o600
+
+    disk_data = json.loads(snap_path.read_text(encoding="utf-8"))
+    assert disk_data == out
+    assert out["configured"] is True
+    assert out["written"] is True
+    assert out["skipped"] is False
+    assert out["calendar"]["days"] == 10
+    assert len(out["calendar"]["today"]) == 1
+    assert len(out["calendar"]["upcoming"]) == 2
+    assert out["mail"]["limit"] == 15
+    assert len(out["mail"]["envelopes"]) == 2
+    assert out["mail"]["unread_count"] == 1
+    assert out["contacts"]["count"] == 2
+    assert "contacts" not in out["contacts"]
+    assert out["errors"] == {}
+
+    # Partial failure (himalaya errors while khal succeeds) still writes snapshot cleanly to --out
+    custom_out = tmp_path / "custom" / "snap.json"
+
+    def _partial_fail_runner(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if Path(cmd[0]).name == "himalaya":
+            return _ok_proc(stdout='{"error":"IMAP auth failed"}', returncode=1)
+        return _runner(cmd)
+
+    rc2 = local_pim.main(
+        ["snapshot", "--out", str(custom_out), "--json"],
+        env=env,
+        runner=_partial_fail_runner,
+        which=which,
+    )
+    assert rc2 == 0
+    out2 = json.loads(capsys.readouterr().out)
+    assert custom_out.is_file()
+    assert stat.S_IMODE(custom_out.stat().st_mode) == 0o600
+    assert "IMAP auth failed" in out2["errors"]["mail"]
+    assert len(out2["calendar"]["today"]) == 1
+    assert out2["contacts"]["count"] == 2

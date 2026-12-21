@@ -26,16 +26,79 @@ handler_on:
         --body "Scheduled DAG \`${DAG_NAME:-evening-review}\` run \`${DAG_RUN_ID:-unknown}\` failed (steps: \`${DAG_FAILED_STEPS:-unknown}\`)."
 
 steps:
+  - name: fetch_pim_snapshot
+    description: "Deterministically read pre-ingested PIM snapshot (or refresh via local-pim snapshot, 0 LLM)"
+    timeout_sec: 45
+    run: |
+      set -euo pipefail
+      SNAPSHOT_PATH="${LIFEOS_CWD:-$HOME/agent-private/lifeos}/PIM/state/latest.json"
+      SNAP_JSON=""
+      if command -v local-pim >/dev/null 2>&1; then
+          SNAP_JSON="$(local-pim snapshot --mail-limit 10 --json 2>/dev/null || true)"
+      fi
+      SNAP_JSON="${SNAP_JSON}" SNAPSHOT_PATH="${SNAPSHOT_PATH}" python3 -c '
+      import json, os
+      from pathlib import Path
+
+      snap = None
+      raw = os.environ.get("SNAP_JSON", "").strip()
+      if raw:
+          try:
+              snap = json.loads(raw)
+          except Exception:
+              snap = None
+      if snap is None:
+          p = Path(os.environ.get("SNAPSHOT_PATH", ""))
+          if p.is_file():
+              try:
+                  snap = json.loads(p.read_text(encoding="utf-8"))
+              except Exception:
+                  snap = None
+
+      if not isinstance(snap, dict) or not snap.get("configured"):
+          raise SystemExit(0)
+
+      sections = []
+      cal = snap.get("calendar") or {}
+      today_events = cal.get("today") or []
+      if today_events:
+          lines = ["**Today calendar recap:**"]
+          for ev in today_events[:5]:
+              start = ev.get("start-long") or ""
+              title = ev.get("title") or "(untitled)"
+              lines.append(f"- {start}: {title}")
+          sections.append("\n".join(lines))
+
+      mail = snap.get("mail") or {}
+      envs = mail.get("envelopes") or []
+      if envs:
+          unread = mail.get("unread_count", 0)
+          lines = [f"**Recent mail:** {len(envs)} listed ({unread} unread)"]
+          for item in envs[:5]:
+              subj = item.get("subject") or "(no subject)"
+              lines.append(f"- {subj}")
+          sections.append("\n".join(lines))
+
+      if sections:
+          print("\n\n".join(sections))
+      '
+    output: PIM_SNAPSHOT
+
   - name: seed_evening_review
+    depends:
+      - fetch_pim_snapshot
     description: "Open interactive StateLog EveningReview inform with conversation seed via workflow-inform"
     run: |
       set -euo pipefail
       SEED_JSON=$(python3 -c 'import json, os; print(json.dumps({"topic": "Evening Review (StateLog)", "context_ref": {"dag": "evening-review", "run_id": os.environ.get("DAG_RUN_ID", ""), "intent": "StateLog/EveningReview"}}))')
-      workflow-inform \
+      BODY="🌙 **Evening Review (22:00)** — Reply to start your StateLog EveningReview (3-block mood check-in & daily summary)."
+      if [[ -n "${PIM_SNAPSHOT:-}" ]]; then
+          BODY=$(printf '%s\n\n%s' "${BODY}" "${PIM_SNAPSHOT}")
+      fi
+      printf '%s\n' "${BODY}" | workflow-inform \
         --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
         --step seed_evening_review \
         --tier info \
         --title "Evening Review (StateLog)" \
         --session-title "Evening Review (StateLog)" \
-        --conversation-seed "${SEED_JSON}" \
-        --body "🌙 **Evening Review (22:00)** — Reply to start your StateLog EveningReview (3-block mood check-in & daily summary)."
+        --conversation-seed "${SEED_JSON}"

@@ -2330,3 +2330,95 @@ def test_audio_without_xdg_runtime_mounts_only_pipewire_and_sets_audio_env(
     assert f"{xdg_run}/bus" not in bwrap_args
     assert "PIPEWIRE_RUNTIME_DIR" in bwrap_args
     assert "PULSE_RUNTIME_PATH" in bwrap_args
+
+
+def test_optional_secrets_skip_missing_and_fail_closed_on_locked_or_required(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify '?' optional secrets omit missing entries, while locked DBs and required secrets fail closed."""
+    sctl = load_sandbox_ctl()
+    home = tmp_path / "home"
+    xdg_run = tmp_path / "run"
+    home.mkdir()
+    xdg_run.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(xdg_run))
+    monkeypatch.setenv("PRESENT_ENV_SECRET", "env-val-1")
+    monkeypatch.delenv("MISSING_ENV_SECRET", raising=False)
+
+    assert sctl.SecretResolver.is_optional_uri("?kpxc://mypai/mypai@pim-imap.localhost") is True
+    assert sctl.SecretResolver.is_optional_uri("kpxc://mypai/mypai@dagu.localhost") is False
+    assert (
+        sctl.SecretResolver.normalize_uri("?kpxc://mypai/mypai@pim-imap.localhost")
+        == "kpxc://mypai/mypai@pim-imap.localhost"
+    )
+
+    resolver = sctl.SecretResolver()
+    resolved = resolver.resolve_map(
+        {
+            "REQ_ENV": "env://PRESENT_ENV_SECRET",
+            "OPT_PRESENT": "?env://PRESENT_ENV_SECRET",
+            "OPT_MISSING": "?env://MISSING_ENV_SECRET",
+        }
+    )
+    assert resolved == {"REQ_ENV": "env-val-1", "OPT_PRESENT": "env-val-1"}
+    assert "OPT_MISSING" not in resolved
+
+    # Required missing env secret still fails closed
+    with pytest.raises(sctl.SecretNotFoundError):
+        resolver.resolve_map({"REQ_MISSING": "env://MISSING_ENV_SECRET"})
+
+    # KeePassXC: optional entry-not-found skips cleanly; required entry-not-found raises;
+    # locked DB ALWAYS fails closed even for optional '?kpxc://' URIs!
+    def _fake_resolve_kpxc(spec: str) -> str:
+        if "present.localhost" in spec:
+            return "kpxc-secret-ok"
+        if "locked.localhost" in spec:
+            raise sctl.KeystoreLockedError("KeePassXC database is locked.")
+        raise sctl.SecretNotFoundError(f"No matching KeePassXC entry found ({spec}).")
+
+    monkeypatch.setattr(resolver, "_resolve_kpxc", _fake_resolve_kpxc)
+
+    kpxc_out = resolver.resolve_map(
+        {
+            "REQ": "kpxc://mypai/mypai@present.localhost",
+            "OPT_OK": "?kpxc://mypai/mypai@present.localhost",
+            "OPT_ABSENT": "?kpxc://mypai/mypai@pim-imap.localhost",
+        }
+    )
+    assert kpxc_out == {"REQ": "kpxc-secret-ok", "OPT_OK": "kpxc-secret-ok"}
+    assert "OPT_ABSENT" not in kpxc_out
+
+    with pytest.raises(sctl.SecretNotFoundError):
+        resolver.resolve_map({"REQ_ABSENT": "kpxc://mypai/mypai@pim-imap.localhost"})
+
+    with pytest.raises(sctl.KeystoreLockedError):
+        resolver.resolve_map({"OPT_LOCKED": "?kpxc://mypai/mypai@locked.localhost"})
+
+    # _export_unit_secrets writes only resolved keys and reuses cached file on repeat export
+    runtime_dir = xdg_run / "sandbox-ctl"
+    runtime_dir.mkdir(parents=True)
+    call_count = 0
+    orig_resolve_map = resolver.resolve_map
+
+    def _counting_resolve_map(secrets: dict[str, str]) -> dict[str, str]:
+        nonlocal call_count
+        call_count += 1
+        return orig_resolve_map(secrets)
+
+    monkeypatch.setattr(resolver, "resolve_map", _counting_resolve_map)
+    secrets_map = {
+        "REQ": "kpxc://mypai/mypai@present.localhost",
+        "OPT_ABSENT": "?kpxc://mypai/mypai@pim-imap.localhost",
+    }
+    sctl._export_unit_secrets(resolver, runtime_dir, "svc.env", secrets_map, refresh=False)
+    assert call_count == 1
+    assert (runtime_dir / "svc.env").read_text(encoding="utf-8").strip() == 'REQ="kpxc-secret-ok"'
+
+    # Second non-refresh call reuses cached 0600 file cleanly (required subset present, <= all keys)
+    sctl._export_unit_secrets(resolver, runtime_dir, "svc.env", secrets_map, refresh=False)
+    assert call_count == 1
+
+    # Explicit --refresh re-queries KeePassXC to pick up newly created optional entries
+    sctl._export_unit_secrets(resolver, runtime_dir, "svc.env", secrets_map, refresh=True)
+    assert call_count == 2
