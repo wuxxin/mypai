@@ -11,7 +11,6 @@ extra_css:
 
 plugins:
   - search
-  - include-markdown
 
 markdown_extensions:
   - smarty
@@ -65,5 +64,6 @@ nav:
       - Phase 11 Design Spec: phase11-design-spec.md
       - Phase 12 Design Spec: phase12-design-spec.md
       - Phase 13 Design Spec: phase13-design-spec.md
+      - Phase 14 Design Spec: phase14-design-spec.md
       - History & Decisions: history.md
       - Backlog & TODO: todo.md
