@@ -6,13 +6,16 @@ set -euo pipefail
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 xdg_data="${XDG_DATA_HOME:-${HOME}/.local/share}"
 
-for candidate in "${xdg_data}/mypai/src" "${script_dir}/../src"; do
-    if [[ -d "${candidate}" ]]; then
-        case ":${PYTHONPATH:-}:" in
-        *":${candidate}:"*) ;;
-        *) export PYTHONPATH="${candidate}${PYTHONPATH:+:${PYTHONPATH}}" ;;
-        esac
-    fi
-done
+if [[ -d "${xdg_data}/mypai/src/mypai" ]]; then
+    case ":${PYTHONPATH:-}:" in
+    *":${xdg_data}/mypai/src:"*) ;;
+    *) export PYTHONPATH="${xdg_data}/mypai/src${PYTHONPATH:+:${PYTHONPATH}}" ;;
+    esac
+elif [[ -d "${script_dir}/../src/mypai" ]]; then
+    case ":${PYTHONPATH:-}:" in
+    *":${script_dir}/../src:"*) ;;
+    *) export PYTHONPATH="${script_dir}/../src${PYTHONPATH:+:${PYTHONPATH}}" ;;
+    esac
+fi
 
 exec /usr/bin/python3 -m mypai.inference.sherpa_stt_server "$@"

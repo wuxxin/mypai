@@ -35,6 +35,8 @@ from typing import Any, TypeVar
 import yaml
 
 LAUNCHER_NAME = "sandbox-ctl"
+SYSTEM_SHARE_DIR = Path("/usr/share/mypai")
+SYSTEM_BIN_DIR = Path("/usr/bin")
 DEFAULT_CAPABILITIES: dict[str, bool] = {
     "network": True,
     "xdg_runtime": True,
@@ -112,6 +114,38 @@ def is_under(path: str, parent: str) -> bool:
     p = path.rstrip("/")
     par = parent.rstrip("/")
     return p == par or p.startswith(par + "/")
+
+
+def is_system_install_source(install_source: str) -> bool:
+    """Return True when install_source points at the system package share root (/usr/share/mypai)."""
+    clean = install_source.strip()
+    if not clean:
+        return False
+    try:
+        return Path(clean).resolve() == SYSTEM_SHARE_DIR.resolve()
+    except OSError:
+        return clean.rstrip("/") == str(SYSTEM_SHARE_DIR).rstrip("/")
+
+
+def launcher_bin_dir(cfg: SandboxConfig) -> str:
+    """Return /usr/bin in system-package mode, else $HOME/.local/bin."""
+    if is_system_install_source(cfg.install_source):
+        return str(SYSTEM_BIN_DIR)
+    return str(Path(host_home()) / ".local" / "bin")
+
+
+def _normalize_install_source_dir(manifest_file: Path) -> str:
+    """Normalize /usr/share/mypai/manifests/<app>.yml -> /usr/share/mypai."""
+    parent = manifest_file.parent.resolve()
+    sys_manifests = (SYSTEM_SHARE_DIR / "manifests").resolve()
+    if parent == sys_manifests:
+        return str(SYSTEM_SHARE_DIR)
+    return str(parent)
+
+
+def _is_system_launcher_path(script_path: Path) -> bool:
+    """Return True when sandbox-ctl is executed from a system-managed /usr prefix."""
+    return is_under(str(script_path.resolve()), "/usr")
 
 
 def is_systemd_running() -> bool:
@@ -2229,6 +2263,7 @@ def build_effective_profile(
 
     if cfg.install_source:
         env.setdefault("LAUNCHER_INSTALL_SOURCE", cfg.install_source)
+    env.setdefault("LAUNCHER_BIN_DIR", launcher_bin_dir(cfg))
 
     if service_name is not None:
         if service_name not in cfg.services:
@@ -3230,7 +3265,7 @@ def render_secrets_unit(
     """Render ~/.config/systemd/user/<unit>-secrets.service (host oneshot KeePassXC loader)."""
     target_unit = unit_name or service_name or helper_name or cfg.name
     wait_s = cfg.secrets_wait_unlock if wait_unlock is None else int(wait_unlock)
-    launcher_bin = str(Path(host_home()) / ".local" / "bin" / LAUNCHER_NAME)
+    launcher_bin = str(Path(launcher_bin_dir(cfg)) / LAUNCHER_NAME)
     cmd_parts = [launcher_bin, "secret-export", cfg.name]
     if service_name:
         cmd_parts.extend(["--service", service_name])
@@ -3364,9 +3399,10 @@ def render_isolated_helper_unit(cfg: SandboxConfig, helper_name: str) -> str:
     hlp = cfg.helpers[helper_name]
     unit_id = helper_name
 
-    env = merge_env(
-        {"LAUNCHER_INSTALL_SOURCE": cfg.install_source} if cfg.install_source else {}, hlp.env
-    )
+    base_env: dict[str, str] = {"LAUNCHER_BIN_DIR": launcher_bin_dir(cfg)}
+    if cfg.install_source:
+        base_env["LAUNCHER_INSTALL_SOURCE"] = cfg.install_source
+    env = merge_env(base_env, hlp.env)
     expanded_env: dict[str, str] = {}
     for k, v in env.items():
         expanded_env[k] = resolve_path(v, expanded_env)
@@ -3467,9 +3503,13 @@ def render_isolated_helper_unit(cfg: SandboxConfig, helper_name: str) -> str:
     return "\n".join(unit_lines) + "\n\n" + "\n".join(svc_lines) + install_block + "\n"
 
 
-def render_desktop_entry(entry: DesktopEntryConfig) -> str:
+def render_desktop_entry(
+    entry: DesktopEntryConfig, extra_vars: dict[str, str] | None = None
+) -> str:
     """Render a FreeDesktop .desktop entry file."""
-    exec_resolved = resolve_path(entry.exec_cmd)
+    vars_map = dict(extra_vars or {})
+    vars_map.setdefault("LAUNCHER_BIN_DIR", str(Path(host_home()) / ".local" / "bin"))
+    exec_resolved = resolve_path(entry.exec_cmd, vars_map)
     lines = [
         "[Desktop Entry]",
         "Type=Application",
@@ -3478,7 +3518,7 @@ def render_desktop_entry(entry: DesktopEntryConfig) -> str:
         f"Exec={exec_resolved}",
     ]
     if entry.try_exec:
-        lines.append(f"TryExec={resolve_path(entry.try_exec)}")
+        lines.append(f"TryExec={resolve_path(entry.try_exec, vars_map)}")
     if entry.icon:
         lines.append(f"Icon={entry.icon}")
     lines.append(f"Terminal={'true' if entry.terminal else 'false'}")
@@ -3567,9 +3607,12 @@ def write_units_and_desktops(cfg: SandboxConfig) -> list[str]:
     app_dir = Path(host_home()) / ".local" / "share" / "applications"
     app_dir.mkdir(parents=True, exist_ok=True)
     written_desktops: list[str] = []
+    desktop_vars: dict[str, str] = {"LAUNCHER_BIN_DIR": launcher_bin_dir(cfg)}
+    if cfg.install_source:
+        desktop_vars["LAUNCHER_INSTALL_SOURCE"] = cfg.install_source
     for entry in cfg.desktop:
         df = app_dir / f"{entry.id}.desktop"
-        df.write_text(render_desktop_entry(entry), encoding="utf-8")
+        df.write_text(render_desktop_entry(entry, extra_vars=desktop_vars), encoding="utf-8")
         os.chmod(df, 0o644)
         written_desktops.append(entry.id)
 
@@ -3734,12 +3777,16 @@ def cmd_install(args: list[str]) -> int:
         if src.is_dir():
             cand = src / f"{app_name}.yml"
             if not cand.is_file():
-                print(f"Error: '{src}' does not contain '{app_name}.yml'.", file=sys.stderr)
-                return 1
+                alt = src / "manifests" / f"{app_name}.yml"
+                if alt.is_file():
+                    cand = alt
+                else:
+                    print(f"Error: '{src}' does not contain '{app_name}.yml'.", file=sys.stderr)
+                    return 1
             src = cand
-            install_source_dir = str(src.parent.resolve())
+            install_source_dir = _normalize_install_source_dir(src)
         elif src.is_file():
-            install_source_dir = str(src.parent.resolve())
+            install_source_dir = _normalize_install_source_dir(src)
         else:
             print(f"Error: '{src}' not found.", file=sys.stderr)
             return 1
@@ -3748,7 +3795,13 @@ def cmd_install(args: list[str]) -> int:
         yml_target.write_text(_yaml_dump(data), encoding="utf-8")
         os.chmod(yml_target, 0o600)
     elif new_config or not yml_target.is_file():
-        yml_target.write_text(_yaml_dump(default_yaml_template(app_name)), encoding="utf-8")
+        sys_manifest = SYSTEM_SHARE_DIR / "manifests" / f"{app_name}.yml"
+        if not new_config and sys_manifest.is_file():
+            data = _yaml_load(sys_manifest.read_text(encoding="utf-8"))
+            data["install_source"] = str(SYSTEM_SHARE_DIR)
+            yml_target.write_text(_yaml_dump(data), encoding="utf-8")
+        else:
+            yml_target.write_text(_yaml_dump(default_yaml_template(app_name)), encoding="utf-8")
         os.chmod(yml_target, 0o600)
 
     cfg = load_config(app_name)
@@ -3772,9 +3825,11 @@ def cmd_install(args: list[str]) -> int:
     bin_dir.mkdir(parents=True, exist_ok=True)
     script_target = bin_dir / LAUNCHER_NAME
     cur_script = Path(__file__).resolve()
-    _atomic_copy_exec(cur_script, script_target)
+    if not _is_system_launcher_path(cur_script):
+        _atomic_copy_exec(cur_script, script_target)
 
-    stub_script = Path(host_home()) / ".local" / "bin" / LAUNCHER_NAME
+    local_sctl = str(Path(host_home()) / ".local" / "bin" / LAUNCHER_NAME)
+    system_sctl = str(SYSTEM_BIN_DIR / LAUNCHER_NAME)
     for w in cfg.wrapper:
         wrapper = bin_dir / w.name
         if wrapper.is_symlink():
@@ -3786,7 +3841,10 @@ def cmd_install(args: list[str]) -> int:
             wrapper.write_text(
                 f"#!/usr/bin/env bash\n"
                 f"# Generated by sandbox-ctl for sandbox: {cfg.name}\n"
-                f'exec {shlex.quote(str(stub_script))} run{prof_flag} {shlex.quote(cfg.name)} {shlex.quote(w.name)} "$@"\n',
+                f"if [[ -x {shlex.quote(local_sctl)} ]]; then\n"
+                f'    exec {shlex.quote(local_sctl)} run{prof_flag} {shlex.quote(cfg.name)} {shlex.quote(w.name)} "$@"\n'
+                f"fi\n"
+                f'exec {shlex.quote(system_sctl)} run{prof_flag} {shlex.quote(cfg.name)} {shlex.quote(w.name)} "$@"\n',
                 encoding="utf-8",
             )
             os.chmod(wrapper, 0o755)
@@ -3800,6 +3858,7 @@ def cmd_install(args: list[str]) -> int:
     ) or cfg.hooks.host_install:
         host_env = dict(os.environ)
         host_env["HOME"] = host_home()
+        host_env["LAUNCHER_BIN_DIR"] = launcher_bin_dir(cfg)
         if cfg.install_source:
             host_env["LAUNCHER_INSTALL_SOURCE"] = cfg.install_source
         if cfg.hooks.run_uninstall_before_install:
@@ -3883,6 +3942,7 @@ def cmd_uninstall(app_name: str) -> int:
     if cfg.hooks.host_uninstall:
         host_env = dict(os.environ)
         host_env["HOME"] = host_home()
+        host_env["LAUNCHER_BIN_DIR"] = launcher_bin_dir(cfg)
         if cfg.install_source:
             host_env["LAUNCHER_INSTALL_SOURCE"] = cfg.install_source
         for hook_cmd in cfg.hooks.host_uninstall:
@@ -4710,6 +4770,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"Error: Manifest not found: {target}", file=sys.stderr)
                 return 1
             raw = _yaml_load(cand.read_text(encoding="utf-8"))
+            if not raw.get("install_source"):
+                raw["install_source"] = _normalize_install_source_dir(cand.resolve())
             cfg = parse_yaml_config(raw, cand.stem, config_path=cand.resolve())
         else:
             cfg = load_config(target)

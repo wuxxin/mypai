@@ -188,7 +188,6 @@ class MediaPipeline:
         )
         base = self._cfg.router_base_url.rstrip("/")
         dictation_url = f"{base}/audio/dictations"
-        fallback_url = f"{base}/audio/transcriptions"
         try:
             audio_bytes = staged.file_path.read_bytes()
             files = {
@@ -206,31 +205,11 @@ class MediaPipeline:
                 headers={"X-Client-Id": "mypai"},
                 timeout=self._cfg.whisper_timeout_seconds,
             )
-            used_legacy_stt = False
-            if resp.status_code in (404, 405, 501):
-                log.warning(
-                    "Router %s returned HTTP %s; falling back to %s",
-                    dictation_url,
-                    resp.status_code,
-                    fallback_url,
-                )
-                used_legacy_stt = True
-                resp = await self._client.post(
-                    fallback_url,
-                    files=files,
-                    data={
-                        "model": self._cfg.whisper_model,
-                        "response_format": "verbose_json",
-                    },
-                    headers={"X-Client-Id": "mypai"},
-                    timeout=self._cfg.whisper_timeout_seconds,
-                )
-
             resp.raise_for_status()
             body = resp.json()
             transcript = str(body.get("text") or "").strip()
             stt_raw = str(body.get("raw_text") or transcript).strip()
-            cleanup_fallback = bool(body.get("cleanup_fallback", False)) or used_legacy_stt
+            cleanup_fallback = bool(body.get("cleanup_fallback", False))
             duration = (
                 body.get("duration_s")
                 if body.get("duration_s") is not None

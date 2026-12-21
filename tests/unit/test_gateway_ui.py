@@ -10,7 +10,9 @@ from starlette.testclient import TestClient
 
 from mypai.gateway import overview
 from mypai.gateway.api import create_http_app
-from mypai.gateway.config import GatewayConfig, UiConfig
+from mypai.gateway.board import BoardError, BoardService, validate_board_artifact_dir
+from mypai.gateway.board_schemas import BoardCardCreateRequest, BoardStageCompleteRequest
+from mypai.gateway.config import BoardConfig, GatewayConfig, UiConfig
 from mypai.gateway.context import UI_LOGIN_CSP, UI_SPA_CSP
 from mypai.gateway.presence import PrincipalPresenceState
 from mypai.gateway.routing import PrincipalRoutingEngine
@@ -77,9 +79,13 @@ class _FakeInforms:
 class _FakeDb:
     def __init__(self) -> None:
         self.evidence_packs: dict[str, dict[str, Any]] = {}
+        self.cards: dict[str, dict[str, Any]] = {}
 
     async def ping(self) -> bool:
         return True
+
+    async def get_board_card(self, card_id: str) -> dict[str, Any] | None:
+        return self.cards.get(card_id)
 
     async def get_board_evidence_pack(self, pack_id: str) -> dict[str, Any] | None:
         return self.evidence_packs.get(pack_id)
@@ -159,11 +165,13 @@ def _make_app_client(
     informs: _FakeInforms | None = None,
     db: _FakeDb | None = None,
     bridge: _StubDesktopBridge | None = None,
+    board_cfg: BoardConfig | None = None,
 ) -> tuple[TestClient, _StubDesktopBridge]:
     cfg = GatewayConfig(
         bearer_token="secret-bearer",
         ui_password="ui-secret-password",
         ui=UiConfig(enabled=True, dist_dir=dist_dir),
+        board=board_cfg or BoardConfig(),
     )
     pres = PrincipalPresenceState(cfg.presence)
     stub_bridge = bridge or _StubDesktopBridge()
@@ -298,17 +306,24 @@ def test_server_gated_login_session_and_spa_static_serving(
 def test_sandboxed_diff_iframe_csp_preserved(tmp_path: Path) -> None:
     dist_dir = tmp_path / "web-dist"
     _make_spa_dist(dist_dir)
-    ev_dir = tmp_path / "evidence"
-    ev_dir.mkdir()
+    local_root = tmp_path / "local-work"
+    cloud_root = tmp_path / "cloud-work"
+    ev_dir = cloud_root / "WK-001" / "evidence" / "1"
+    ev_dir.mkdir(parents=True)
     (ev_dir / "diff.html").write_text("<html><body>diff</body></html>", encoding="utf-8")
 
     db = _FakeDb()
+    db.cards["WK-001"] = {"id": "WK-001", "privacy_scope": "non_private"}
     db.evidence_packs["EP-001"] = {
         "id": "EP-001",
         "card_id": "WK-001",
         "artifact_dir": str(ev_dir),
     }
-    client, _bridge = _make_app_client(dist_dir=dist_dir, db=db)
+    client, _bridge = _make_app_client(
+        dist_dir=dist_dir,
+        db=db,
+        board_cfg=BoardConfig(local_work_root=local_root, cloud_work_root=cloud_root),
+    )
     assert (
         client.post(
             "/ui/login", json={"username": "mypai", "password": "ui-secret-password"}
@@ -322,6 +337,192 @@ def test_sandboxed_diff_iframe_csp_preserved(tmp_path: Path) -> None:
     assert "sandbox allow-scripts" in csp
     assert "frame-ancestors 'self'" in csp
     assert r_diff.headers["x-frame-options"] == "SAMEORIGIN"
+
+
+def test_board_artifact_dir_root_containment_on_read_and_helper(tmp_path: Path) -> None:
+    """Phase 14 P2-3: validate_board_artifact_dir and /diff.html enforce strict root containment."""
+    local_root = tmp_path / "local-work"
+    cloud_root = tmp_path / "cloud-work"
+    outside_dir = tmp_path / "outside"
+    local_ev = local_root / "WK-LOC" / "evidence" / "1"
+    cloud_ev = cloud_root / "WK-CLD" / "evidence" / "1"
+    local_ev.mkdir(parents=True)
+    cloud_ev.mkdir(parents=True)
+    outside_dir.mkdir(parents=True)
+    (local_ev / "diff.html").write_text("<html>local</html>", encoding="utf-8")
+    (cloud_ev / "diff.html").write_text("<html>cloud</html>", encoding="utf-8")
+    (outside_dir / "diff.html").write_text("<html>secret</html>", encoding="utf-8")
+
+    # Symlink inside cloud_root pointing outside
+    sym_ev = cloud_root / "WK-SYM" / "evidence"
+    sym_ev.parent.mkdir(parents=True)
+    sym_ev.symlink_to(outside_dir)
+
+    # Symlinked diff.html inside valid cloud evidence dir
+    sym_diff_ev = cloud_root / "WK-SYMDIFF" / "evidence" / "1"
+    sym_diff_ev.mkdir(parents=True)
+    (sym_diff_ev / "diff.html").symlink_to(outside_dir / "diff.html")
+
+    # Direct helper checks
+    assert (
+        validate_board_artifact_dir(
+            local_ev,
+            local_work_root=local_root,
+            cloud_work_root=cloud_root,
+            privacy_scope="private_required",
+        )
+        == local_ev.resolve()
+    )
+    assert (
+        validate_board_artifact_dir(
+            cloud_ev,
+            local_work_root=local_root,
+            cloud_work_root=cloud_root,
+            privacy_scope="non_private",
+        )
+        == cloud_ev.resolve()
+    )
+    assert (
+        validate_board_artifact_dir(
+            cloud_ev,
+            local_work_root=local_root,
+            cloud_work_root=cloud_root,
+            privacy_scope=None,
+        )
+        == cloud_ev.resolve()
+    )
+
+    for bad_path, scope in (
+        ("", None),
+        ("   ", None),
+        (f"{cloud_ev}\x00evil", "non_private"),
+        ("relative/evidence/1", "non_private"),
+        (str(outside_dir), None),
+        (str(local_root), "private_required"),
+        (str(cloud_root), "non_private"),
+        (str(cloud_ev / ".." / ".." / ".." / ".." / "outside"), "non_private"),
+        (str(sym_ev), "non_private"),
+        (str(local_ev), "non_private"),
+        (str(cloud_ev), "private_required"),
+        (str(cloud_ev), "invalid_scope"),
+    ):
+        with pytest.raises(ValueError):
+            validate_board_artifact_dir(
+                bad_path,
+                local_work_root=local_root,
+                cloud_work_root=cloud_root,
+                privacy_scope=scope,
+            )
+
+    # HTTP route checks (/ui/board/cards/{card_id}/evidence/{pack_id}/diff.html -> 403 on violations)
+    dist_dir = tmp_path / "web-dist"
+    _make_spa_dist(dist_dir)
+    db = _FakeDb()
+    db.cards["WK-LOC"] = {"id": "WK-LOC", "privacy_scope": "private_required"}
+    db.cards["WK-CLD"] = {"id": "WK-CLD", "privacy_scope": "non_private"}
+    db.evidence_packs["EP-OK-LOC"] = {
+        "id": "EP-OK-LOC",
+        "card_id": "WK-LOC",
+        "artifact_dir": str(local_ev),
+    }
+    db.evidence_packs["EP-OUTSIDE"] = {
+        "id": "EP-OUTSIDE",
+        "card_id": "WK-CLD",
+        "artifact_dir": str(outside_dir),
+    }
+    db.evidence_packs["EP-CROSS-SCOPE"] = {
+        "id": "EP-CROSS-SCOPE",
+        "card_id": "WK-CLD",
+        "artifact_dir": str(local_ev),
+    }
+    db.evidence_packs["EP-SYMLINK-DIR"] = {
+        "id": "EP-SYMLINK-DIR",
+        "card_id": "WK-CLD",
+        "artifact_dir": str(sym_ev),
+    }
+    db.evidence_packs["EP-SYMLINK-FILE"] = {
+        "id": "EP-SYMLINK-FILE",
+        "card_id": "WK-CLD",
+        "artifact_dir": str(sym_diff_ev),
+    }
+    db.evidence_packs["EP-RELATIVE"] = {
+        "id": "EP-RELATIVE",
+        "card_id": "WK-CLD",
+        "artifact_dir": "relative/path",
+    }
+
+    client, _bridge = _make_app_client(
+        dist_dir=dist_dir,
+        db=db,
+        board_cfg=BoardConfig(local_work_root=local_root, cloud_work_root=cloud_root),
+    )
+    assert (
+        client.post(
+            "/ui/login", json={"username": "mypai", "password": "ui-secret-password"}
+        ).status_code
+        == 200
+    )
+
+    assert client.get("/ui/board/cards/WK-LOC/evidence/EP-OK-LOC/diff.html").status_code == 200
+    assert client.get("/ui/board/cards/WK-CLD/evidence/EP-OUTSIDE/diff.html").status_code == 403
+    assert client.get("/ui/board/cards/WK-CLD/evidence/EP-CROSS-SCOPE/diff.html").status_code == 403
+    assert client.get("/ui/board/cards/WK-CLD/evidence/EP-SYMLINK-DIR/diff.html").status_code == 403
+    assert (
+        client.get("/ui/board/cards/WK-CLD/evidence/EP-SYMLINK-FILE/diff.html").status_code == 403
+    )
+    assert client.get("/ui/board/cards/WK-CLD/evidence/EP-RELATIVE/diff.html").status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_board_complete_stage_verify_rejects_escaped_artifact_dir(tmp_path: Path) -> None:
+    """Phase 14 P2-3: BoardService.complete_stage('verify') rejects invalid artifact_dir with 400."""
+    from tests.unit.test_board import InMemoryBoardDb
+
+    local_root = tmp_path / "local-work"
+    cloud_root = tmp_path / "cloud-work"
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir(parents=True)
+
+    cfg = GatewayConfig(
+        board=BoardConfig(
+            local_work_root=local_root,
+            cloud_work_root=cloud_root,
+        ),
+    )
+    cfg.board.validity_gate.enabled = False
+    db = InMemoryBoardDb()
+    board = BoardService(cfg, cast(Any, db))
+
+    card = await board.create_card(
+        BoardCardCreateRequest(
+            title="Verify containment",
+            description="Test artifact_dir write containment",
+            privacy_scope="non_private",
+            status="backlog",
+        )
+    )
+    await db.update_board_card(
+        card["id"],
+        {"status": "verifying", "active_dagu_run_id": "run-verify-1", "active_dagu_dag": "verify"},
+    )
+
+    for bad_dir in ("", "rel/dir", str(outside_dir), str(local_root / card["id"] / "evidence")):
+        with pytest.raises(BoardError) as exc_info:
+            await board.complete_stage(
+                card["id"],
+                BoardStageCompleteRequest(
+                    stage="verify",
+                    lane="CLOUD",
+                    dagu_run_id="run-verify-1",
+                    outcome="ok",
+                    artifacts={
+                        "goal_status": "pass",
+                        "test_status": "pass",
+                        "artifact_dir": bad_dir,
+                    },
+                ),
+            )
+        assert exc_info.value.status_code == 400
 
 
 def test_ui_capture_and_device_action_routes(tmp_path: Path) -> None:

@@ -81,6 +81,10 @@ DEFAULT_PRUNE_MAX_AGE_DAYS = 14.0
 DEFAULT_PRUNE_MAX_JSONL_LINES = 500
 
 
+# System package data root (Arch/AUR FHS install)
+SYSTEM_MYPAI_SHARE_DIR = Path("/usr/share/mypai")
+
+
 def default_xdg_config_home() -> Path:
     return Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
 
@@ -105,11 +109,30 @@ def default_mypai_src_dir() -> Path:
     return default_xdg_data_home() / "mypai" / "src"
 
 
-def default_web_dist_dir() -> Path:
+def default_web_dist_dir(configured: Path | str | None = None) -> Path:
+    """Resolve the WebUI ``web-dist`` directory deterministically.
+
+    Precedence:
+    1. ``MYPAI_UI_DIST_DIR`` environment variable (if non-empty)
+    2. Explicit ``configured`` path (e.g. ``config.ui.dist_dir`` when set)
+    3. ``${XDG_DATA_HOME:-~/.local/share}/mypai/web-dist`` if ``index.html`` exists (dev-repo mode)
+    4. ``/usr/share/mypai/web-dist`` if ``index.html`` exists (system-package mode)
+    5. Fallback ``${XDG_DATA_HOME:-~/.local/share}/mypai/web-dist`` (causes ``/ui`` to return HTTP 503)
+    """
     override = os.environ.get("MYPAI_UI_DIST_DIR", "").strip()
     if override:
         return Path(os.path.expandvars(override)).expanduser()
-    return default_xdg_data_home() / "mypai" / "web-dist"
+    if configured is not None:
+        text = str(configured).strip()
+        if text:
+            return Path(os.path.expandvars(text)).expanduser()
+    local_dist = default_xdg_data_home() / "mypai" / "web-dist"
+    if (local_dist / "index.html").is_file():
+        return local_dist
+    system_dist = SYSTEM_MYPAI_SHARE_DIR / "web-dist"
+    if (system_dist / "index.html").is_file():
+        return system_dist
+    return local_dist
 
 
 def default_prompts_dir() -> Path:

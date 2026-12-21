@@ -6,15 +6,18 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+XDG_DATA="${XDG_DATA_HOME:-${HOME}/.local/share}"
 
 RENDERER_DIR="${MYPAI_DIFF_RENDERER_DIR:-}"
 if [[ -z "${RENDERER_DIR}" ]]; then
-    if [[ -f "${HOME}/.local/share/mypai/diff-renderer/render.ts" && -d "${HOME}/.local/share/mypai/diff-renderer/node_modules" ]]; then
-        RENDERER_DIR="${HOME}/.local/share/mypai/diff-renderer"
+    if [[ -f "${XDG_DATA}/mypai/diff-renderer/render.ts" && -d "${XDG_DATA}/mypai/diff-renderer/node_modules" ]]; then
+        RENDERER_DIR="${XDG_DATA}/mypai/diff-renderer"
+    elif [[ -f "/usr/share/mypai/diff-renderer/render.ts" && -d "/usr/share/mypai/diff-renderer/node_modules" ]]; then
+        RENDERER_DIR="/usr/share/mypai/diff-renderer"
     elif [[ -f "${REPO_ROOT}/tools/diff-renderer/render.ts" ]]; then
         RENDERER_DIR="${REPO_ROOT}/tools/diff-renderer"
     else
-        echo "Error: diff-renderer not installed (expected ~/.local/share/mypai/diff-renderer or tools/diff-renderer)" >&2
+        echo "Error: diff-renderer not installed (expected ${XDG_DATA}/mypai/diff-renderer, /usr/share/mypai/diff-renderer, or tools/diff-renderer)" >&2
         exit 1
     fi
 fi

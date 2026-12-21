@@ -89,7 +89,7 @@ helpers:
   mypai-desktop-bridge:
     enabled: true
     description: "MyPAI GNOME Desktop Bridge (AFK/Lock/DND & Notifications)"
-    cmd: $HOME/.local/bin/mypai-desktop-bridge
+    cmd: ${LAUNCHER_BIN_DIR}/mypai-desktop-bridge
     args:
       - "--socket"
       - "$XDG_RUNTIME_DIR/mypai/desktop-bridge/desktop-bridge.sock"
@@ -97,7 +97,7 @@ helpers:
       - "http://127.0.0.1:22085"
       - "--enable-system-ops"
       - "--upgrade-source"
-      - "$HOME/agent-shared/code/mypai"
+      - "${LAUNCHER_INSTALL_SOURCE}"
     slice: mypai-io.slice
     expose_sockets:
       - src: $XDG_RUNTIME_DIR/mypai/desktop-bridge
@@ -122,7 +122,7 @@ helpers:
   mypai-dbus-secrets-proxy:
     enabled: true
     description: "MyPAI Filtered org.freedesktop.Secret D-Bus Proxy (Headless AGY)"
-    cmd: $HOME/.local/bin/mypai-dbus-secrets-proxy
+    cmd: ${LAUNCHER_BIN_DIR}/mypai-dbus-secrets-proxy
     args:
       - "$XDG_RUNTIME_DIR/mypai/dbus-secrets/dbus-secrets.sock"
     slice: mypai-core.slice
@@ -148,7 +148,7 @@ services:
   mypai-gateway:
     enabled: true
     description: "MyPAI Principal Gateway (:22085)"
-    cmd: $HOME/.local/bin/mypai-principal-gateway
+    cmd: ${LAUNCHER_BIN_DIR}/mypai-principal-gateway
     args:
       - "--config"
       - "$HOME/.config/mypai/gateway.yml"
@@ -425,25 +425,24 @@ hooks:
     - 'rm -f "$HOME/.local/bin/"{omp,agy,lifeos,omp-call,agy-call,llm-call,llm-judge,local-media,local-pim,codex,render-diff-html,board-stage,lifeos-signal-harvest,mypai-desktop-bridge,mypai-dbus-secrets-proxy,mypai-ui-open,mypai-attention,mypai-capture,mypai-hotkey-setup,signal-ctl,principal-chat,principal-inform,principal-approval,principal-ask}'
     - 'rm -rf "$HOME/.local/share/mypai/src" "$HOME/.local/share/mypai/diff-renderer" "$HOME/.local/share/mypai/web-dist"'
   host_install:
-    - 'mkdir -p "$HOME/.local/bin" "$HOME/.local/share/mypai/src"'
-    - 'rm -rf "$HOME/.local/share/mypai/src/mypai" && cp -rf "${LAUNCHER_INSTALL_SOURCE:-.}/src/mypai" "$HOME/.local/share/mypai/src/mypai" && find "$HOME/.local/share/mypai/src/mypai" -type d -name __pycache__ -exec rm -rf {} +'
-    - 'if [ -d "${LAUNCHER_INSTALL_SOURCE:-.}/tools/diff-renderer" ]; then rm -rf "$HOME/.local/share/mypai/diff-renderer" && mkdir -p "$HOME/.local/share/mypai/diff-renderer" && for f in package.json bun.lock render.ts; do cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/tools/diff-renderer/$f" "$HOME/.local/share/mypai/diff-renderer/$f"; done && if command -v bun >/dev/null 2>&1; then (cd "$HOME/.local/share/mypai/diff-renderer" && bun install --frozen-lockfile); fi; fi'
-    - 'if [ -d "${LAUNCHER_INSTALL_SOURCE:-.}/web" ] && command -v bun >/dev/null 2>&1; then stage="$HOME/.local/share/mypai/.web-build" && rm -rf "$stage" "$HOME/.local/share/mypai/web-dist" && mkdir -p "$stage" && for f in package.json bun.lock index.html svelte.config.js tsconfig.json vite.config.ts; do cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/web/$f" "$stage/$f"; done && cp -rf "${LAUNCHER_INSTALL_SOURCE:-.}/web/src" "$stage/src" && (cd "$stage" && bun install --frozen-lockfile && bun run build) && cp -rf "$stage/dist" "$HOME/.local/share/mypai/web-dist" && rm -rf "$stage"; fi'
-    - 'cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/codex-shim" "$HOME/.local/bin/codex" && chmod +x "$HOME/.local/bin/codex"'
+    - 'mkdir -p "$HOME/.local/bin"'
     - 'mkdir -p "$HOME/.codex" && [ -e "$HOME/.codex/auth.json" ] || { printf "%s\n" "{\"auth_mode\":\"chatgpt\",\"tokens\":{\"access_token\":\"local-router\"}}" > "$HOME/.codex/auth.json" && chmod 0600 "$HOME/.codex/auth.json"; }'
-    - 'for s in omp agy lifeos omp-call agy-call llm-call llm-judge local-media local-pim render-diff-html board-stage lifeos-signal-harvest mypai-desktop-bridge mypai-dbus-secrets-proxy mypai-ui-open mypai-attention mypai-capture mypai-hotkey-setup signal-ctl principal-chat principal-inform principal-approval principal-ask; do cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/$s" "$HOME/.local/bin/$s" && chmod +x "$HOME/.local/bin/$s"; done'
+    - 'SRC="${LAUNCHER_INSTALL_SOURCE:-.}"; if [ -d "${SRC}/web-dist" ] && [ -d "${SRC}/wrappers" ]; then for w in omp agy; do cp -f "${SRC}/wrappers/$w" "$HOME/.local/bin/$w" && chmod +x "$HOME/.local/bin/$w"; done && ln -sfn /usr/bin/codex-shim "$HOME/.local/bin/codex"; else mkdir -p "$HOME/.local/share/mypai/src" && rm -rf "$HOME/.local/share/mypai/src/mypai" && cp -rf "${SRC}/src/mypai" "$HOME/.local/share/mypai/src/mypai" && find "$HOME/.local/share/mypai/src/mypai" -type d -name __pycache__ -exec rm -rf {} +; fi'
+    - 'SRC="${LAUNCHER_INSTALL_SOURCE:-.}"; if ! ([ -d "${SRC}/web-dist" ] && [ -d "${SRC}/wrappers" ]); then if [ -d "${SRC}/tools/diff-renderer" ]; then rm -rf "$HOME/.local/share/mypai/diff-renderer" && mkdir -p "$HOME/.local/share/mypai/diff-renderer" && for f in package.json bun.lock render.ts; do cp -f "${SRC}/tools/diff-renderer/$f" "$HOME/.local/share/mypai/diff-renderer/$f"; done && if command -v bun >/dev/null 2>&1; then (cd "$HOME/.local/share/mypai/diff-renderer" && bun install --frozen-lockfile); fi; fi; fi'
+    - 'SRC="${LAUNCHER_INSTALL_SOURCE:-.}"; if [ ! -d "${SRC}/web-dist" ] && [ -d "${SRC}/web" ]; then command -v bun >/dev/null 2>&1 || { echo "Error: bun is required to build web-dist from source" >&2; exit 1; }; stage="$HOME/.local/share/mypai/.web-build" && rm -rf "$stage" "$HOME/.local/share/mypai/web-dist" && mkdir -p "$stage" && for f in package.json bun.lock index.html svelte.config.js tsconfig.json vite.config.ts; do cp -f "${SRC}/web/$f" "$stage/$f"; done && cp -rf "${SRC}/web/src" "$stage/src" && (cd "$stage" && bun install --frozen-lockfile && bun run build) && cp -rf "$stage/dist" "$HOME/.local/share/mypai/web-dist" && rm -rf "$stage"; fi'
+    - 'SRC="${LAUNCHER_INSTALL_SOURCE:-.}"; if ! ([ -d "${SRC}/web-dist" ] && [ -d "${SRC}/wrappers" ]); then cp -f "${SRC}/bin/codex-shim" "$HOME/.local/bin/codex" && chmod +x "$HOME/.local/bin/codex" && for s in omp agy lifeos omp-call agy-call llm-call llm-judge local-media local-pim render-diff-html board-stage lifeos-signal-harvest mypai-desktop-bridge mypai-dbus-secrets-proxy mypai-ui-open mypai-attention mypai-capture mypai-hotkey-setup signal-ctl principal-chat principal-inform principal-approval principal-ask; do cp -f "${SRC}/bin/$s" "$HOME/.local/bin/$s" && chmod +x "$HOME/.local/bin/$s"; done; fi'
   uninstall:
     - 'rm -f "$HOME/.local/bin/"{membank-ctl,claude,codex,omp,agy,lifeos,omp-call,agy-call,llm-call,llm-judge,local-media,local-pim,render-diff-html,board-stage,lifeos-signal-harvest,lifeos-state-prune,local-tools-mcp,peers-mcp,mypai-principal-gateway,mypai-desktop-bridge,mypai-dbus-secrets-proxy,mypai-ui-open,principal-mcp,principal-chat,principal-inform,principal-approval,principal-ask,workflow-mcp,workflow-approval,workflow-inform}'
     - 'rm -rf "$HOME/.local/share/mypai/src" "$HOME/.local/share/mypai/diff-renderer" "$HOME/.local/share/mypai/web-dist" "$OMP_PYTHON_VENV"'
   install:
-    - 'mkdir -p "$HOME/.local/bin" "$HOME/.local/share/mypai/src" "$HOME/.omp/agent" "$HOME/.gemini/config" "$HOME/.gemini/antigravity" "$HOME/.config/dagu/dags" "$HOME/.config/mypai"'
-    - 'rm -rf "$HOME/.local/share/mypai/src/mypai" && cp -rf "${LAUNCHER_INSTALL_SOURCE:-.}/src/mypai" "$HOME/.local/share/mypai/src/mypai" && find "$HOME/.local/share/mypai/src/mypai" -type d -name __pycache__ -exec rm -rf {} +'
+    - 'mkdir -p "$HOME/.local/bin" "$HOME/.omp/agent" "$HOME/.gemini/config" "$HOME/.gemini/antigravity" "$HOME/.config/dagu/dags" "$HOME/.config/mypai"'
+    - 'SRC="${LAUNCHER_INSTALL_SOURCE:-.}"; if ! ([ -d "${SRC}/web-dist" ] && [ -d "${SRC}/wrappers" ]); then mkdir -p "$HOME/.local/share/mypai/src" && rm -rf "$HOME/.local/share/mypai/src/mypai" && cp -rf "${SRC}/src/mypai" "$HOME/.local/share/mypai/src/mypai" && find "$HOME/.local/share/mypai/src/mypai" -type d -name __pycache__ -exec rm -rf {} +; fi'
     - '[ ! -L "$HOME/.claude" ] && [ ! -e "$HOME/.claude" ] && ln -sfn .omp "$HOME/.claude" || true'
     - '[ -e "$HOME/.claude/.env" ] || printf "# no keys on disk: secrets via kpxc (mypai.yml general.secrets), inference/TTS local\n" > "$HOME/.claude/.env"'
     - 'if [ -f "${LAUNCHER_INSTALL_SOURCE:-.}/.zshrc" ]; then [ -f "$HOME/.zshrc" ] && mv -f "$HOME/.zshrc" "$HOME/.zshrc.bak"; cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/.zshrc" "$HOME/.zshrc"; fi'
     - 'for f in "${LAUNCHER_INSTALL_SOURCE:-.}/omp/agent/"*; do [ -f "$f" ] && [ ! -L "$f" ] || continue; dst="$HOME/.omp/agent/$(basename "$f")"; [ -f "$dst" ] && mv -f "$dst" "$dst.bak"; cp -f "$f" "$dst"; done'
     - 'for d in agents commands memorybanks prompts rules; do src="${LAUNCHER_INSTALL_SOURCE:-.}/omp/agent/$d"; dst="$HOME/.omp/agent/$d"; if [ -d "$src" ]; then mkdir -p "$dst"; cp -rf "$src/." "$dst/"; rm -f "$dst/.gitkeep"; fi; done'
-    - 'rm -rf "$HOME/.omp/agent/extensions" && mkdir -p "$HOME/.omp/agent/extensions" && cp -rf "${LAUNCHER_INSTALL_SOURCE:-.}/src/omp-extensions/." "$HOME/.omp/agent/extensions/"'
+    - 'SRC="${LAUNCHER_INSTALL_SOURCE:-.}"; ext_src=""; if [ -d "${SRC}/omp-extensions" ]; then ext_src="${SRC}/omp-extensions"; elif [ -d "${SRC}/src/omp-extensions" ]; then ext_src="${SRC}/src/omp-extensions"; fi; if [ -n "$ext_src" ]; then rm -rf "$HOME/.omp/agent/extensions" && mkdir -p "$HOME/.omp/agent/extensions" && cp -rf "$ext_src/." "$HOME/.omp/agent/extensions/"; fi'
     - 'for f in "${LAUNCHER_INSTALL_SOURCE:-.}/gemini/"*; do [ -f "$f" ] && [ ! -L "$f" ] || continue; dst="$HOME/.gemini/$(basename "$f")"; [ -f "$dst" ] && mv -f "$dst" "$dst.bak"; cp -f "$f" "$dst"; done'
     - 'for f in "${LAUNCHER_INSTALL_SOURCE:-.}/gemini/config/"*; do [ -f "$f" ] && [ ! -L "$f" ] || continue; dst="$HOME/.gemini/config/$(basename "$f")"; [ -f "$dst" ] && mv -f "$dst" "$dst.bak"; cp -f "$f" "$dst"; done'
     - 'for d in skills plugins; do src="${LAUNCHER_INSTALL_SOURCE:-.}/$d"; if [ -d "$src" ]; then for base in "$HOME/.omp/agent" "$HOME/.gemini/config"; do mkdir -p "$base/$d"; cp -rf "$src/." "$base/$d/"; done; fi; done'
@@ -454,13 +453,10 @@ hooks:
     - 'uv venv --no-managed-python --system-site-packages "$OMP_PYTHON_VENV"'
     - 'uv pip install --python "$OMP_PYTHON_VENV/bin/python" /usr/share/oh-my-pi/python/omp-rpc/dist/*.whl 2>/dev/null || true'
     - 'uv pip install --python "$OMP_PYTHON_VENV/bin/python" "openadapt[browser,capture]" "arbor-agent[mcp]"'
-    - 'cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/membank-ctl" "$HOME/.local/bin/membank-ctl" && chmod +x "$HOME/.local/bin/membank-ctl"'
-    - 'cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/claude-shim" "$HOME/.local/bin/claude" && chmod +x "$HOME/.local/bin/claude"'
-    - 'cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/codex-shim" "$HOME/.local/bin/codex" && chmod +x "$HOME/.local/bin/codex"'
     - 'mkdir -p "$HOME/.codex" && printf "%s\n" "{\"auth_mode\":\"chatgpt\",\"tokens\":{\"access_token\":\"local-router\"}}" > "$HOME/.codex/auth.json" && chmod 0600 "$HOME/.codex/auth.json"'
-    - 'for s in omp agy lifeos omp-call agy-call llm-call llm-judge local-media local-pim render-diff-html board-stage lifeos-signal-harvest lifeos-state-prune local-tools-mcp peers-mcp mypai-principal-gateway mypai-desktop-bridge mypai-dbus-secrets-proxy mypai-ui-open principal-mcp principal-chat principal-inform principal-approval principal-ask workflow-mcp workflow-approval workflow-inform; do cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/$s" "$HOME/.local/bin/$s" && chmod +x "$HOME/.local/bin/$s"; done'
-    - 'if [ -d "${LAUNCHER_INSTALL_SOURCE:-.}/tools/diff-renderer" ]; then rm -rf "$HOME/.local/share/mypai/diff-renderer" && mkdir -p "$HOME/.local/share/mypai/diff-renderer" && for f in package.json bun.lock render.ts; do cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/tools/diff-renderer/$f" "$HOME/.local/share/mypai/diff-renderer/$f"; done && if command -v bun >/dev/null 2>&1; then (cd "$HOME/.local/share/mypai/diff-renderer" && bun install --frozen-lockfile); fi; fi'
-    - 'if [ -d "${LAUNCHER_INSTALL_SOURCE:-.}/web" ] && command -v bun >/dev/null 2>&1; then stage="$HOME/.local/share/mypai/.web-build" && rm -rf "$stage" "$HOME/.local/share/mypai/web-dist" && mkdir -p "$stage" && for f in package.json bun.lock index.html svelte.config.js tsconfig.json vite.config.ts; do cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/web/$f" "$stage/$f"; done && cp -rf "${LAUNCHER_INSTALL_SOURCE:-.}/web/src" "$stage/src" && (cd "$stage" && bun install --frozen-lockfile && bun run build) && cp -rf "$stage/dist" "$HOME/.local/share/mypai/web-dist" && rm -rf "$stage"; fi'
+    - 'SRC="${LAUNCHER_INSTALL_SOURCE:-.}"; if [ -d "${SRC}/web-dist" ] && [ -d "${SRC}/wrappers" ]; then for w in omp agy; do cp -f "${SRC}/wrappers/$w" "$HOME/.local/bin/$w" && chmod +x "$HOME/.local/bin/$w"; done && ln -sfn /usr/bin/claude-shim "$HOME/.local/bin/claude" && ln -sfn /usr/bin/codex-shim "$HOME/.local/bin/codex"; else cp -f "${SRC}/bin/membank-ctl" "$HOME/.local/bin/membank-ctl" && chmod +x "$HOME/.local/bin/membank-ctl" && cp -f "${SRC}/bin/claude-shim" "$HOME/.local/bin/claude" && chmod +x "$HOME/.local/bin/claude" && cp -f "${SRC}/bin/codex-shim" "$HOME/.local/bin/codex" && chmod +x "$HOME/.local/bin/codex" && for s in omp agy lifeos omp-call agy-call llm-call llm-judge local-media local-pim render-diff-html board-stage lifeos-signal-harvest lifeos-state-prune local-tools-mcp peers-mcp mypai-principal-gateway mypai-desktop-bridge mypai-dbus-secrets-proxy mypai-ui-open principal-mcp principal-chat principal-inform principal-approval principal-ask workflow-mcp workflow-approval workflow-inform; do cp -f "${SRC}/bin/$s" "$HOME/.local/bin/$s" && chmod +x "$HOME/.local/bin/$s"; done; fi'
+    - 'SRC="${LAUNCHER_INSTALL_SOURCE:-.}"; if ! ([ -d "${SRC}/web-dist" ] && [ -d "${SRC}/wrappers" ]); then if [ -d "${SRC}/tools/diff-renderer" ]; then rm -rf "$HOME/.local/share/mypai/diff-renderer" && mkdir -p "$HOME/.local/share/mypai/diff-renderer" && for f in package.json bun.lock render.ts; do cp -f "${SRC}/tools/diff-renderer/$f" "$HOME/.local/share/mypai/diff-renderer/$f"; done && if command -v bun >/dev/null 2>&1; then (cd "$HOME/.local/share/mypai/diff-renderer" && bun install --frozen-lockfile); fi; fi; fi'
+    - 'SRC="${LAUNCHER_INSTALL_SOURCE:-.}"; if [ ! -d "${SRC}/web-dist" ] && [ -d "${SRC}/web" ]; then command -v bun >/dev/null 2>&1 || { echo "Error: bun is required to build web-dist from source" >&2; exit 1; }; stage="$HOME/.local/share/mypai/.web-build" && rm -rf "$stage" "$HOME/.local/share/mypai/web-dist" && mkdir -p "$stage" && for f in package.json bun.lock index.html svelte.config.js tsconfig.json vite.config.ts; do cp -f "${SRC}/web/$f" "$stage/$f"; done && cp -rf "${SRC}/web/src" "$stage/src" && (cd "$stage" && bun install --frozen-lockfile && bun run build) && cp -rf "$stage/dist" "$HOME/.local/share/mypai/web-dist" && rm -rf "$stage"; fi'
     - 'if [ -f "${LAUNCHER_INSTALL_SOURCE:-.}/config/gateway.yml" ]; then cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/config/gateway.yml" "$HOME/.config/mypai/gateway.yml"; fi'
     - 'if [ -f "${LAUNCHER_INSTALL_SOURCE:-.}/workflows/dagu/config.yaml" ]; then cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/workflows/dagu/config.yaml" "$HOME/.config/dagu/config.yaml"; fi'
     - 'if [ -f "${LAUNCHER_INSTALL_SOURCE:-.}/workflows/dagu/base.yaml" ]; then cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/workflows/dagu/base.yaml" "$HOME/.config/dagu/base.yaml"; fi'
@@ -492,8 +488,8 @@ desktop:
   - id: mypai-control-plane
     name: "MyPAI Control Plane"
     comment: "Open the MyPAI Principal Gateway Control Plane (:22085/ui)"
-    exec: "~/.local/bin/mypai-ui-open"
-    try_exec: "~/.local/bin/mypai-ui-open"
+    exec: "${LAUNCHER_BIN_DIR}/mypai-ui-open"
+    try_exec: "${LAUNCHER_BIN_DIR}/mypai-ui-open"
     icon: preferences-system
     categories: "Utility;System;"
     terminal: false
@@ -501,8 +497,8 @@ desktop:
   - id: mypai-attention
     name: "MyPAI Attention Queue"
     comment: "Open the MyPAI Quick-Attention Queue (Approvals, Asks & Board Gates)"
-    exec: "~/.local/bin/mypai-attention"
-    try_exec: "~/.local/bin/mypai-attention"
+    exec: "${LAUNCHER_BIN_DIR}/mypai-attention"
+    try_exec: "${LAUNCHER_BIN_DIR}/mypai-attention"
     icon: dialog-information-symbolic
     categories: "Utility;System;"
     terminal: false

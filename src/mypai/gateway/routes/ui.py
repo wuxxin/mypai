@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 from collections.abc import AsyncIterator
 from datetime import datetime, timezone
 from pathlib import Path
@@ -16,7 +15,9 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
+from mypai.defaults import default_web_dist_dir
 from mypai.gateway.attachments import is_inline_safe_mime
+from mypai.gateway.board import validate_board_artifact_dir
 from mypai.gateway.board_schemas import (
     BoardCardCreateRequest,
     BoardCardPatchRequest,
@@ -64,10 +65,7 @@ _SPA_ASSET_CONTENT_TYPES: dict[str, str] = {
 
 
 def _resolve_ui_dist_dir(ctx: GatewayContext) -> Path:
-    env_override = os.environ.get("MYPAI_UI_DIST_DIR", "").strip()
-    if env_override:
-        return Path(os.path.expandvars(env_override)).expanduser()
-    return ctx.config.ui.dist_dir.expanduser()
+    return default_web_dist_dir(getattr(ctx.config.ui, "dist_dir", None))
 
 
 def _resolve_spa_asset_path(dist_dir: Path, rel_path: str) -> Path | None:
@@ -1320,15 +1318,35 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
         if pack is None:
             return JSONResponse({"error": "Evidence pack not found"}, status_code=404)
 
-        artifact_dir_raw = str(pack.get("artifact_dir") or "").strip()
-        if not artifact_dir_raw or "\x00" in artifact_dir_raw:
-            return JSONResponse({"error": "Evidence diff artifact not found"}, status_code=404)
+        privacy_scope: str | None = None
+        if board is not None and hasattr(board, "get_card"):
+            try:
+                card_rec = await board.get_card(str(pack.get("card_id") or card_id))
+                if isinstance(card_rec, dict) and card_rec.get("privacy_scope"):
+                    privacy_scope = str(card_rec["privacy_scope"])
+            except Exception:
+                privacy_scope = None
+        elif ctx.db is not None and hasattr(ctx.db, "get_board_card"):
+            try:
+                card_rec = await ctx.db.get_board_card(str(pack.get("card_id") or card_id))
+                if isinstance(card_rec, dict) and card_rec.get("privacy_scope"):
+                    privacy_scope = str(card_rec["privacy_scope"])
+            except Exception:
+                privacy_scope = None
 
         try:
-            artifact_dir = Path(artifact_dir_raw).resolve()
-            diff_path = (artifact_dir / "diff.html").resolve()
-        except OSError:
-            return JSONResponse({"error": "Invalid evidence artifact path"}, status_code=403)
+            artifact_dir = validate_board_artifact_dir(
+                pack.get("artifact_dir") or "",
+                local_work_root=ctx.config.board.local_work_root,
+                cloud_work_root=ctx.config.board.cloud_work_root,
+                privacy_scope=privacy_scope,
+            )
+            raw_diff_path = artifact_dir / "diff.html"
+            if raw_diff_path.is_symlink():
+                return JSONResponse({"error": "Symlinked diff.html rejected"}, status_code=403)
+            diff_path = raw_diff_path.resolve()
+        except (ValueError, OSError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=403)
 
         if diff_path.parent != artifact_dir:
             return JSONResponse({"error": "Path traversal rejected"}, status_code=403)

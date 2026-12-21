@@ -319,7 +319,7 @@ def test_router_transcriptions_opt_in_cleanup_flag(
 
 
 @pytest.mark.asyncio
-async def test_gateway_media_pipeline_uses_dictations_with_legacy_fallback(
+async def test_gateway_media_pipeline_uses_dictations_without_legacy_fallback(
     tmp_path: Path,
 ) -> None:
     class _FakeChan:
@@ -364,24 +364,21 @@ async def test_gateway_media_pipeline_uses_dictations_with_legacy_fallback(
     assert seen_paths == ["/v1/audio/dictations"]
     await http_client.aclose()
 
-    # 2. Fallback path: 404 on /audio/dictations falls back cleanly to /audio/transcriptions
-    fallback_paths: list[str] = []
+    # 2. Post-cutover: 404 on /audio/dictations fails cleanly with zero fallback to /audio/transcriptions
+    error_paths: list[str] = []
 
-    def fallback_handler(request: httpx.Request) -> httpx.Response:
-        fallback_paths.append(request.url.path)
-        if request.url.path.endswith("/audio/transcriptions"):
-            return httpx.Response(200, json={"text": "legacy transcript", "duration": 1.5})
+    def not_found_handler(request: httpx.Request) -> httpx.Response:
+        error_paths.append(request.url.path)
         return httpx.Response(404)
 
-    http_client2 = httpx.AsyncClient(transport=httpx.MockTransport(fallback_handler))
+    http_client2 = httpx.AsyncClient(transport=httpx.MockTransport(not_found_handler))
     pipeline2 = MediaPipeline(cfg, None, http_client=http_client2)
     res2 = await pipeline2.transcribe_voice_note(
         cast(Any, _FakeChan()),
         InboundAttachment(attachment_id="2", content_type="audio/wav", filename="vn2.wav"),
         envelope_ts=101,
     )
-    assert res2.ok is True
-    assert res2.raw_text == "legacy transcript"
-    assert res2.cleanup_fallback is True
-    assert fallback_paths == ["/v1/audio/dictations", "/v1/audio/transcriptions"]
+    assert res2.ok is False
+    assert res2.error is not None and "404" in res2.error
+    assert error_paths == ["/v1/audio/dictations"]
     await http_client2.aclose()

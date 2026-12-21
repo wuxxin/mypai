@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from mypai.defaults import DEFAULT_GATEWAY_URL
+from mypai.defaults import DEFAULT_GATEWAY_URL, SYSTEM_MYPAI_SHARE_DIR
 
 log = logging.getLogger(__name__)
 
@@ -153,6 +153,25 @@ def _git_safe_argv(source_dir: Path, *args: str) -> list[str]:
     ]
 
 
+def is_system_upgrade_source(source_dir: Path) -> bool:
+    """Return True when source_dir is the system-installed /usr/share/mypai data root."""
+    resolved = source_dir.expanduser().resolve()
+    if resolved == SYSTEM_MYPAI_SHARE_DIR.resolve():
+        return True
+    return (
+        (resolved / "manifests").is_dir()
+        and (resolved / "wrappers").is_dir()
+        and not (resolved / "mypai.yml").is_file()
+    )
+
+
+def _manifest_dir_for_source(source_dir: Path) -> Path:
+    """Return the directory containing ``<manifest>.yml`` files for *source_dir*."""
+    if is_system_upgrade_source(source_dir):
+        return source_dir / "manifests"
+    return source_dir
+
+
 def _find_host_sandbox_ctl(upgrade_source: Path | None = None) -> Path | None:
     """Locate the host-installed sandbox-ctl binary, never loading from sandbox-writable upgrade_source."""
     host_local = (Path.home() / ".local" / "bin" / "sandbox-ctl").expanduser()
@@ -174,6 +193,9 @@ def _find_host_sandbox_ctl(upgrade_source: Path | None = None) -> Path | None:
         cand = Path(which)
         if cand.is_file() and not _is_inside_source(cand):
             return cand.resolve()
+    system_bin = Path("/usr/bin/sandbox-ctl")
+    if system_bin.is_file() and not _is_inside_source(system_bin):
+        return system_bin.resolve()
     return None
 
 
@@ -181,11 +203,14 @@ def _hash_upgrade_files(
     source_dir: Path, manifests: tuple[str, ...], head_sha: str, porcelain: str
 ) -> str:
     """Compute a deterministic SHA-256 digest of the upgrade source state."""
+    system_mode = is_system_upgrade_source(source_dir)
+    manifest_dir = _manifest_dir_for_source(source_dir)
     h = hashlib.sha256()
     h.update(f"head:{head_sha.strip()}\n".encode())
     h.update(f"status:{porcelain}\n".encode())
-    files_to_hash: list[Path] = [source_dir / f"{m}.yml" for m in sorted(manifests)]
-    files_to_hash.append(source_dir / "bin" / "sandbox-ctl")
+    files_to_hash: list[Path] = [manifest_dir / f"{m}.yml" for m in sorted(manifests)]
+    if not system_mode:
+        files_to_hash.append(source_dir / "bin" / "sandbox-ctl")
     for fp in files_to_hash:
         rel = fp.relative_to(source_dir).as_posix()
         h.update(f"file:{rel}:".encode())
@@ -199,6 +224,8 @@ def _hash_upgrade_files(
 
 async def compute_upgrade_digest(source_dir: Path, manifests: tuple[str, ...]) -> str:
     """Compute preflight digest (HEAD + porcelain status + manifest & sandbox-ctl SHA-256)."""
+    if is_system_upgrade_source(source_dir):
+        return _hash_upgrade_files(source_dir, manifests, "SYSTEM_PACKAGE", "")
     head_rc, head_out, _ = await _run_cmd(
         _git_safe_argv(source_dir, "rev-parse", "HEAD"), timeout=10.0
     )
@@ -242,7 +269,8 @@ class SystemOpsManager:
         if sctl_path is None:
             return False, "host-installed sandbox-ctl binary not found in ~/.local/bin or PATH"
 
-        missing = [f"{m}.yml" for m in manifests if not (source_dir / f"{m}.yml").is_file()]
+        manifest_dir = _manifest_dir_for_source(source_dir)
+        missing = [f"{m}.yml" for m in manifests if not (manifest_dir / f"{m}.yml").is_file()]
         if missing:
             return False, f"Missing manifest file(s): {', '.join(missing)}"
 
@@ -271,7 +299,7 @@ class SystemOpsManager:
                 "-c",
                 validator_code,
                 str(sctl_path),
-                str(source_dir),
+                str(manifest_dir),
                 *manifests,
             ],
             cwd=None,
@@ -326,16 +354,23 @@ class SystemOpsManager:
         if action == "upgrade":
             norm_target = normalize_upgrade_target(target)
             source_dir = self._require_upgrade_source()
-            manifests, restart_units, run_scriptcopy = UPGRADE_TARGET_PLAN[norm_target]
+            manifests, restart_units, plan_scriptcopy = UPGRADE_TARGET_PLAN[norm_target]
+            system_mode = is_system_upgrade_source(source_dir)
+            run_scriptcopy = False if system_mode else plan_scriptcopy
 
             valid, validate_out = await self.validate_manifests(source_dir, manifests)
 
-            git_rc, git_out, git_err = await _run_cmd(
-                _git_safe_argv(source_dir, "status", "--short"),
-                timeout=10.0,
-            )
-            git_lines = [ln for ln in git_out.splitlines() if ln.strip()] if git_rc == 0 else []
-            highlighted = highlight_sensitive_git_edits(git_lines)
+            git_lines: list[str] = []
+            highlighted: list[str] = []
+            git_rc = 0
+            git_err = ""
+            if not system_mode:
+                git_rc, git_out, git_err = await _run_cmd(
+                    _git_safe_argv(source_dir, "status", "--short"),
+                    timeout=10.0,
+                )
+                git_lines = [ln for ln in git_out.splitlines() if ln.strip()] if git_rc == 0 else []
+                highlighted = highlight_sensitive_git_edits(git_lines)
             preflight_digest = await compute_upgrade_digest(source_dir, manifests)
 
             summary_lines = [
@@ -345,7 +380,11 @@ class SystemOpsManager:
                 f"Steps: {'scriptcopy -> ' if run_scriptcopy else ''}install -> restart {', '.join(restart_units)}",
                 f"Preflight digest: {preflight_digest[:12]}",
             ]
-            if git_rc != 0:
+            if system_mode:
+                summary_lines.append(
+                    "Mode: system-package (manifest reinstall only; system binaries upgraded via pacman)"
+                )
+            elif git_rc != 0:
                 summary_lines.append(
                     f"Git status: unavailable ({git_err.strip() or f'rc={git_rc}'})"
                 )
@@ -363,6 +402,7 @@ class SystemOpsManager:
                 "action": "upgrade",
                 "target": norm_target,
                 "source": str(source_dir),
+                "system_package_mode": system_mode,
                 "valid": valid,
                 "preflight_digest": preflight_digest,
                 "manifests": list(manifests),
@@ -414,15 +454,26 @@ class SystemOpsManager:
         source_dir: Path,
         approval_id: str,
     ) -> str:
-        manifests, restart_units, run_scriptcopy = UPGRADE_TARGET_PLAN[target]
+        manifests, restart_units, plan_scriptcopy = UPGRADE_TARGET_PLAN[target]
+        system_mode = is_system_upgrade_source(source_dir)
+        run_scriptcopy = False if system_mode else plan_scriptcopy
+        install_from = _manifest_dir_for_source(source_dir)
         repo_sctl = source_dir / "bin" / "sandbox-ctl"
-        sctl_bin = shutil.which("sandbox-ctl") or str(
-            Path.home() / ".local" / "bin" / "sandbox-ctl"
+        sctl_bin = str(
+            _find_host_sandbox_ctl(source_dir)
+            or (
+                Path("/usr/bin/sandbox-ctl")
+                if system_mode
+                else (Path.home() / ".local" / "bin" / "sandbox-ctl")
+            )
         )
         inform_bin = shutil.which("principal-inform") or str(
-            Path.home() / ".local" / "bin" / "principal-inform"
+            Path("/usr/bin/principal-inform")
+            if system_mode
+            else (Path.home() / ".local" / "bin" / "principal-inform")
         )
         q_src = shlex.quote(str(source_dir))
+        q_install_from = shlex.quote(str(install_from))
         q_sctl = shlex.quote(sctl_bin)
         q_inform = shlex.quote(inform_bin)
         q_gw = shlex.quote(self.gateway_url)
@@ -434,7 +485,9 @@ class SystemOpsManager:
             # Must invoke the repo script (not ~/.local/bin/sandbox-ctl, which raises SameFileError)
             step_lines.append(f"{shlex.quote(str(repo_sctl))} scriptcopy")
         for m in manifests:
-            step_lines.append(f"{q_sctl} install {shlex.quote(m)} --new-config-from {q_src}")
+            step_lines.append(
+                f"{q_sctl} install {shlex.quote(m)} --new-config-from {q_install_from}"
+            )
         for u in restart_units:
             step_lines.append(f"systemctl --user restart {shlex.quote(u)}")
 

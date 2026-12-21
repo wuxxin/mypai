@@ -107,7 +107,7 @@ syncthing:
 
 ui:
   enabled: true
-  dist_dir: ~/.local/share/mypai/web-dist
+  dist_dir: null
   pulse_url: http://127.0.0.1:31337
   syncthing_url: http://127.0.0.1:8384
 

@@ -515,7 +515,7 @@ def test_zero_runtime_repo_path_lookups_in_bin_and_src() -> None:
 
 
 def test_mypai_yml_helpers_use_local_bin_not_install_source() -> None:
-    """mypai.yml helpers: commands must use $HOME/.local/bin/ and never $LAUNCHER_INSTALL_SOURCE."""
+    """mypai.yml helpers: commands must use ${LAUNCHER_BIN_DIR}/ and never $LAUNCHER_INSTALL_SOURCE."""
     raw = yaml.safe_load((REPO_ROOT / "mypai.yml").read_text(encoding="utf-8"))
     helpers = raw.get("helpers")
     assert isinstance(helpers, dict) and helpers, "mypai.yml must define helpers:"
@@ -524,8 +524,8 @@ def test_mypai_yml_helpers_use_local_bin_not_install_source() -> None:
         assert isinstance(cfg, dict), f"helper {name!r} must be a mapping"
         cmd = cfg.get("cmd")
         assert isinstance(cmd, str), f"helper {name!r} must define cmd"
-        assert cmd.startswith("$HOME/.local/bin/"), (
-            f"helper {name!r} cmd must start with $HOME/.local/bin/, got {cmd!r}"
+        assert cmd.startswith("${LAUNCHER_BIN_DIR}/"), (
+            f"helper {name!r} cmd must start with ${{LAUNCHER_BIN_DIR}}/, got {cmd!r}"
         )
         assert "LAUNCHER_INSTALL_SOURCE" not in cmd
 

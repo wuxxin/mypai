@@ -1,3 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
-exec "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/omp-call" --local --lifeos "$@"
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -x "${SCRIPT_DIR}/omp-call" ]]; then
+    exec "${SCRIPT_DIR}/omp-call" --local --lifeos "$@"
+fi
+OMP_CALL="$(command -v omp-call || true)"
+if [[ -n "${OMP_CALL}" ]]; then
+    exec "${OMP_CALL}" --local --lifeos "$@"
+fi
+echo "Error: omp-call not found next to ${BASH_SOURCE[0]} or in PATH" >&2
+exit 127

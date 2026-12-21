@@ -41,17 +41,15 @@ general:
 hooks:
   run_uninstall_before_install: false
   host_install:
-    - 'mkdir -p "$HOME/.local/bin" "$HOME/.config/mypai/inference" "$HOME/.local/sandbox/local-inference/.local/bin" "$HOME/.local/sandbox/local-inference/.local/share/mypai/src" "$HOME/.local/sandbox/local-inference/.config/mypai/inference" "$HOME/.local/sandbox/local-inference/.local/state/local-router" "$HOME/.local/sandbox/local-inference/.local/state/strata/spill"'
-    - 'rm -rf "$HOME/.local/sandbox/local-inference/.local/share/mypai/src/mypai" && cp -rf "${LAUNCHER_INSTALL_SOURCE:-.}/src/mypai" "$HOME/.local/sandbox/local-inference/.local/share/mypai/src/mypai" && find "$HOME/.local/sandbox/local-inference/.local/share/mypai/src/mypai" -type d -name __pycache__ -exec rm -rf {} +'
+    - 'mkdir -p "$HOME/.config/mypai/inference" "$HOME/.local/sandbox/local-inference/.config/mypai/inference" "$HOME/.local/sandbox/local-inference/.local/state/local-router" "$HOME/.local/sandbox/local-inference/.local/state/strata/spill"'
     - 'if [ -d "${LAUNCHER_INSTALL_SOURCE:-.}/config/inference" ]; then cp -rf "${LAUNCHER_INSTALL_SOURCE:-.}/config/inference/." "$HOME/.config/mypai/inference/" && cp -rf "${LAUNCHER_INSTALL_SOURCE:-.}/config/inference/." "$HOME/.local/sandbox/local-inference/.config/mypai/inference/"; fi'
-    - 'for s in local-router strata-launcher kokoro-ctl sherpa-stt-ctl local-download; do if [ -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/$s" ]; then cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/$s" "$HOME/.local/bin/$s" && chmod +x "$HOME/.local/bin/$s" && cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/$s" "$HOME/.local/sandbox/local-inference/.local/bin/$s" && chmod +x "$HOME/.local/sandbox/local-inference/.local/bin/$s"; fi; done'
-    - 'if [ -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/strata-sleep-hook" ]; then cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/bin/strata-sleep-hook" "$HOME/.local/bin/strata-sleep-hook" && chmod +x "$HOME/.local/bin/strata-sleep-hook"; fi'
+    - 'SRC="${LAUNCHER_INSTALL_SOURCE:-.}"; if ! ([ -d "${SRC}/web-dist" ] && [ -d "${SRC}/wrappers" ]); then mkdir -p "$HOME/.local/bin" "$HOME/.local/sandbox/local-inference/.local/bin" "$HOME/.local/sandbox/local-inference/.local/share/mypai/src" && rm -rf "$HOME/.local/sandbox/local-inference/.local/share/mypai/src/mypai" && cp -rf "${SRC}/src/mypai" "$HOME/.local/sandbox/local-inference/.local/share/mypai/src/mypai" && find "$HOME/.local/sandbox/local-inference/.local/share/mypai/src/mypai" -type d -name __pycache__ -exec rm -rf {} + && for s in local-router strata-launcher kokoro-ctl sherpa-stt-ctl local-download; do if [ -f "${SRC}/bin/$s" ]; then cp -f "${SRC}/bin/$s" "$HOME/.local/bin/$s" && chmod +x "$HOME/.local/bin/$s" && cp -f "${SRC}/bin/$s" "$HOME/.local/sandbox/local-inference/.local/bin/$s" && chmod +x "$HOME/.local/sandbox/local-inference/.local/bin/$s"; fi; done && if [ -f "${SRC}/bin/strata-sleep-hook" ]; then cp -f "${SRC}/bin/strata-sleep-hook" "$HOME/.local/bin/strata-sleep-hook" && chmod +x "$HOME/.local/bin/strata-sleep-hook"; fi; fi'
 
 services:
   local-router:
     enabled: true
     description: "Local Inference Router & Usage Gateway (:21080)"
-    cmd: $HOME/.local/bin/local-router
+    cmd: ${LAUNCHER_BIN_DIR}/local-router
     workdir: $HOME
     slice: local-inference.slice
     capabilities:
@@ -100,7 +98,7 @@ services:
   local-chat-strata:
     enabled: true
     description: "Local Strata Chat & Vision Inference Service (Qwen3.8-Flash-Next, :20080)"
-    cmd: $HOME/.local/bin/strata-launcher
+    cmd: ${LAUNCHER_BIN_DIR}/strata-launcher
     args:
       - "--config"
       - "$HOME/.config/mypai/inference/strata.json"
@@ -350,7 +348,7 @@ services:
   local-stt:
     enabled: true
     description: "Local Speech-to-Text Server (sherpa-onnx parakeet-tdt-0.6b-v3 CPU, :20090)"
-    cmd: $HOME/.local/bin/sherpa-stt-ctl
+    cmd: ${LAUNCHER_BIN_DIR}/sherpa-stt-ctl
     args:
       - "--server"
       - "--model-dir"
@@ -393,7 +391,7 @@ services:
   local-tts:
     enabled: true
     description: "Local Text-to-Speech Server (kokoro-onnx CPU, :20095)"
-    cmd: $HOME/.local/bin/kokoro-ctl
+    cmd: ${LAUNCHER_BIN_DIR}/kokoro-ctl
     args:
       - "--server"
       - "--model-dir"

@@ -19,16 +19,21 @@ import httpx
 
 
 def _bootstrap_src() -> None:
+    xdg_data = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
+    local_src = xdg_data / "mypai" / "src"
+    if (local_src / "mypai").is_dir():
+        if str(local_src) not in sys.path:
+            sys.path.insert(0, str(local_src))
+        return
     try:
         import mypai  # noqa: F401
 
         return
     except ImportError:
         pass
-    xdg_data = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
-    for candidate in (xdg_data / "mypai" / "src", Path(__file__).resolve().parent.parent / "src"):
-        if candidate.is_dir() and str(candidate) not in sys.path:
-            sys.path.insert(0, str(candidate))
+    repo_src = Path(__file__).resolve().parent.parent / "src"
+    if (repo_src / "mypai").is_dir() and str(repo_src) not in sys.path:
+        sys.path.insert(0, str(repo_src))
 
 
 _bootstrap_src()

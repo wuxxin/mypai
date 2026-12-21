@@ -152,6 +152,58 @@ def _iso_utc_now() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+def validate_board_artifact_dir(
+    artifact_dir: str | Path,
+    *,
+    local_work_root: Path,
+    cloud_work_root: Path,
+    privacy_scope: str | None = None,
+) -> Path:
+    """Validate that *artifact_dir* is strictly contained inside the allowed Work Board root(s).
+
+    Rejects empty strings, NUL bytes, relative paths, symlinks, traversal outside
+    ``local_work_root.resolve()`` (for ``private_required``) or ``cloud_work_root.resolve()``
+    (for ``non_private``), or either configured root when ``privacy_scope`` is unspecified.
+    """
+    raw_str = str(artifact_dir)
+    if "\x00" in raw_str:
+        raise ValueError("artifact_dir must not contain NUL bytes")
+    cleaned = raw_str.strip()
+    if not cleaned:
+        raise ValueError("artifact_dir must not be empty")
+
+    raw_path = Path(cleaned)
+    if not raw_path.is_absolute():
+        raise ValueError(f"artifact_dir must be an absolute path: {cleaned!r}")
+    if raw_path.is_symlink():
+        raise ValueError(f"artifact_dir must not be a symlink: {cleaned!r}")
+
+    try:
+        resolved = raw_path.resolve()
+        local_root = local_work_root.expanduser().resolve()
+        cloud_root = cloud_work_root.expanduser().resolve()
+    except OSError as exc:
+        raise ValueError(f"Invalid artifact_dir {cleaned!r}: {exc}") from exc
+
+    if privacy_scope == "private_required":
+        allowed_roots: tuple[Path, ...] = (local_root,)
+    elif privacy_scope == "non_private":
+        allowed_roots = (cloud_root,)
+    elif privacy_scope is None or privacy_scope == "":
+        allowed_roots = (local_root, cloud_root)
+    else:
+        raise ValueError(f"Unsupported privacy_scope: {privacy_scope!r}")
+
+    for root in allowed_roots:
+        if resolved != root and resolved.is_relative_to(root):
+            return resolved
+
+    scope_label = privacy_scope or "local/cloud"
+    raise ValueError(
+        f"artifact_dir {str(resolved)!r} escapes allowed work root for scope {scope_label!r}"
+    )
+
+
 def _resume_status_for(
     current_status: str, existing_resume: str | None = None
 ) -> BoardResumeStatus:
@@ -1907,9 +1959,20 @@ class BoardService:
                 test_status = "fail"
 
             work_root = self.resolve_work_root(scope, card_id)
-            artifact_dir = str(
-                artifacts.get("artifact_dir") or (work_root / "evidence" / str(attempt_no))
-            )
+            if "artifact_dir" in artifacts and artifacts["artifact_dir"] is not None:
+                raw_artifact_dir: str | Path = str(artifacts["artifact_dir"])
+            else:
+                raw_artifact_dir = work_root / "evidence" / str(attempt_no)
+            try:
+                validated_artifact_dir = validate_board_artifact_dir(
+                    raw_artifact_dir,
+                    local_work_root=self._cfg.board.local_work_root,
+                    cloud_work_root=self._cfg.board.cloud_work_root,
+                    privacy_scope=scope,
+                )
+            except ValueError as exc:
+                raise BoardError(str(exc), status_code=400) from exc
+            artifact_dir = str(validated_artifact_dir)
             raw_summary = artifacts.get("summary_json")
             summary_json = dict(raw_summary) if isinstance(raw_summary, dict) else {}
 

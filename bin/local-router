@@ -7,15 +7,20 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 XDG_DATA_DIR="${XDG_DATA_HOME:-${HOME}/.local/share}"
 XDG_CONFIG_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}"
 
-for candidate in "${XDG_DATA_DIR}/mypai/src" "${SCRIPT_DIR}/../src"; do
-    if [[ -d "${candidate}" ]]; then
-        case ":${PYTHONPATH:-}:" in
-        *":${candidate}:"*) ;;
-        *) PYTHONPATH="${candidate}${PYTHONPATH:+:${PYTHONPATH}}" ;;
-        esac
-    fi
-done
-export PYTHONPATH
+if [[ -d "${XDG_DATA_DIR}/mypai/src/mypai" ]]; then
+    case ":${PYTHONPATH:-}:" in
+    *":${XDG_DATA_DIR}/mypai/src:"*) ;;
+    *) PYTHONPATH="${XDG_DATA_DIR}/mypai/src${PYTHONPATH:+:${PYTHONPATH}}" ;;
+    esac
+elif [[ -d "${SCRIPT_DIR}/../src/mypai" ]]; then
+    case ":${PYTHONPATH:-}:" in
+    *":${SCRIPT_DIR}/../src:"*) ;;
+    *) PYTHONPATH="${SCRIPT_DIR}/../src${PYTHONPATH:+:${PYTHONPATH}}" ;;
+    esac
+fi
+if [[ -n "${PYTHONPATH:-}" ]]; then
+    export PYTHONPATH
+fi
 
 if [[ -z "${LOCAL_ROUTER_CONFIG:-}" && -f "${XDG_CONFIG_DIR}/mypai/inference/router.yml" ]]; then
     export LOCAL_ROUTER_CONFIG="${XDG_CONFIG_DIR}/mypai/inference/router.yml"
