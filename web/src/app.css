@@ -1,1 +1,133 @@
 @import "tailwindcss";
+
+@layer base {
+  :root {
+    color-scheme: dark;
+  }
+
+  body {
+    background-color: #020617;
+    color: #f1f5f9;
+    font-family:
+      ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
+      "Helvetica Neue", Arial, sans-serif;
+  }
+
+  code,
+  pre,
+  kbd {
+    font-family:
+      ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New",
+      monospace;
+  }
+}
+
+/* Markdown prose rendering (strictly sanitized via DOMPurify) */
+.md-prose {
+  font-size: 0.875rem;
+  line-height: 1.6;
+  color: #e2e8f0;
+  word-break: break-word;
+}
+.md-prose h1,
+.md-prose h2,
+.md-prose h3,
+.md-prose h4 {
+  color: #f8fafc;
+  font-weight: 600;
+  margin-top: 1rem;
+  margin-bottom: 0.4rem;
+}
+.md-prose h1 {
+  font-size: 1.25rem;
+}
+.md-prose h2 {
+  font-size: 1.075rem;
+}
+.md-prose h3 {
+  font-size: 0.975rem;
+}
+.md-prose p {
+  margin-bottom: 0.55rem;
+}
+.md-prose p:last-child {
+  margin-bottom: 0;
+}
+.md-prose ul,
+.md-prose ol {
+  margin: 0.4rem 0 0.65rem 1.25rem;
+}
+.md-prose ul {
+  list-style-type: disc;
+}
+.md-prose ol {
+  list-style-type: decimal;
+}
+.md-prose li {
+  margin-bottom: 0.2rem;
+}
+.md-prose code {
+  background: rgba(30, 41, 59, 0.9);
+  border: 1px solid rgba(51, 65, 85, 0.7);
+  border-radius: 0.3rem;
+  padding: 0.1rem 0.35rem;
+  font-size: 0.8em;
+  color: #7dd3fc;
+}
+.md-prose pre {
+  background: rgba(2, 6, 23, 0.9);
+  border: 1px solid rgba(51, 65, 85, 0.8);
+  border-radius: 0.5rem;
+  padding: 0.75rem 0.9rem;
+  overflow-x: auto;
+  margin: 0.55rem 0;
+}
+.md-prose pre code {
+  background: transparent;
+  border: none;
+  padding: 0;
+  color: #e2e8f0;
+}
+.md-prose blockquote {
+  border-left: 3px solid #38bdf8;
+  padding-left: 0.75rem;
+  color: #94a3b8;
+  margin: 0.5rem 0;
+}
+.md-prose a {
+  color: #38bdf8;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.md-prose table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.6rem 0;
+  font-size: 0.82rem;
+}
+.md-prose th,
+.md-prose td {
+  border: 1px solid rgba(51, 65, 85, 0.8);
+  padding: 0.35rem 0.55rem;
+  text-align: left;
+}
+.md-prose th {
+  background: rgba(15, 23, 42, 0.85);
+  color: #cbd5e1;
+}
+
+/* Custom subtle scrollbars for Kanban columns & panels */
+.thin-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.thin-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+.thin-scroll::-webkit-scrollbar-thumb {
+  background: rgba(71, 85, 105, 0.65);
+  border-radius: 9999px;
+}
+.thin-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(100, 116, 139, 0.85);
+}

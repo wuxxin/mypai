@@ -1,0 +1,63 @@
+import type { RouteView } from './types';
+
+export const ROUTE_VIEWS: readonly RouteView[] = [
+  'attention',
+  'board',
+  'chat',
+  'pim',
+  'activity',
+] as const;
+
+export const DEFAULT_VIEW: RouteView = 'attention';
+
+export interface ParsedHashRoute {
+  view: RouteView;
+  params: URLSearchParams;
+}
+
+export function isRouteView(value: string): value is RouteView {
+  return (ROUTE_VIEWS as readonly string[]).includes(value);
+}
+
+/**
+ * Parse a client hash route (`#/attention`, `#/board?card=WK-1234`, etc.).
+ * Always falls back cleanly to `attention` for unknown or empty hashes.
+ */
+export function parseHashRoute(hash: string): ParsedHashRoute {
+  const trimmed = String(hash ?? '').trim();
+  const stripped = trimmed.replace(/^#\/?/, '');
+  if (!stripped) {
+    return { view: DEFAULT_VIEW, params: new URLSearchParams() };
+  }
+  const qIdx = stripped.indexOf('?');
+  const pathPart = (qIdx >= 0 ? stripped.slice(0, qIdx) : stripped).replace(/^\/+|\/+$/g, '');
+  const queryPart = qIdx >= 0 ? stripped.slice(qIdx + 1) : '';
+  const firstSegment = pathPart.split('/')[0]?.toLowerCase() ?? '';
+  const view: RouteView = isRouteView(firstSegment) ? firstSegment : DEFAULT_VIEW;
+  return { view, params: new URLSearchParams(queryPart) };
+}
+
+/**
+ * Build a canonical hash route (`#/attention`, `#/board?card=WK-1234`) under `/ui`.
+ */
+export function buildHashRoute(
+  view: RouteView,
+  params?: Record<string, string | null | undefined>,
+): string {
+  const qs = new URLSearchParams();
+  if (params) {
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== null && v !== undefined && String(v).trim() !== '') {
+        qs.set(k, String(v));
+      }
+    }
+  }
+  const suffix = qs.toString();
+  return suffix ? `#/${view}?${suffix}` : `#/${view}`;
+}
+
+export function buildLoginRedirectUrl(pathname: string, hash: string): string {
+  const safePath = pathname.startsWith('/ui') ? pathname : '/ui';
+  const next = hash && hash.startsWith('#/') ? `${safePath}${hash}` : safePath;
+  return `/ui/login?next=${encodeURIComponent(next)}`;
+}

@@ -1,0 +1,252 @@
+import type { SseTopic } from './sse';
+import type { ChatSseEvent, ChatTurn, OverviewResponse, PresenceSnapshot } from './types';
+
+export interface SseRefreshPlan {
+  refreshOverview: boolean;
+  refreshAttention: boolean;
+  refreshCalibration: boolean;
+  refreshPim: boolean;
+  includeHost: boolean;
+}
+
+/**
+ * Determine which stores should reconcile when an SSE event arrives on a given topic.
+ * Pure function for deterministic unit testing and minimal network traffic.
+ */
+export function planRefreshForTopic(
+  topic: SseTopic,
+  opts: { activeView: string; drawerOpen: boolean; includeInformsInAttention: boolean },
+): SseRefreshPlan {
+  const plan: SseRefreshPlan = {
+    refreshOverview: false,
+    refreshAttention: false,
+    refreshCalibration: false,
+    refreshPim: false,
+    includeHost: opts.drawerOpen,
+  };
+
+  switch (topic) {
+    case 'approvals':
+    case 'asks':
+      plan.refreshAttention = true;
+      plan.refreshOverview = true;
+      break;
+    case 'board':
+      plan.refreshAttention = true;
+      plan.refreshOverview = true;
+      plan.refreshCalibration = opts.activeView === 'board';
+      break;
+    case 'informs':
+      plan.refreshOverview = true;
+      plan.refreshAttention = opts.includeInformsInAttention;
+      break;
+    case 'presence':
+      plan.refreshOverview = true;
+      break;
+    case 'pim':
+      plan.refreshPim = true;
+      plan.refreshOverview = true;
+      break;
+    case 'inference':
+      plan.refreshOverview = true;
+      plan.includeHost = true;
+      break;
+    case 'telemetry':
+    case 'events':
+      plan.refreshOverview = true;
+      break;
+    case 'connected':
+      plan.refreshOverview = true;
+      plan.refreshAttention = true;
+      plan.refreshPim = opts.activeView === 'pim';
+      plan.refreshCalibration = opts.activeView === 'board';
+      break;
+    case 'chat':
+      // Chat events are applied incrementally via applyChatSseEvent
+      break;
+  }
+
+  return plan;
+}
+
+/**
+ * Optimistically patch overview presence snapshot in-place when a `presence` SSE event arrives.
+ */
+export function patchPresenceFromSse(
+  overview: OverviewResponse | null,
+  payload: Record<string, unknown>,
+): OverviewResponse | null {
+  if (!overview || !payload || typeof payload !== 'object') return overview;
+  const presenceKeys: Array<keyof PresenceSnapshot> = [
+    'preferred_channel',
+    'last_interaction_channel',
+    'desktop_bridge_connected',
+    'desktop_active',
+    'desktop_available',
+    'desktop_locked',
+    'desktop_dnd',
+    'manual_dnd',
+    'manual_dnd_until',
+    'burst_dnd',
+    'in_silent_hours',
+    'in_meeting',
+    'messenger_silent',
+    'mobile_available',
+    'mobile_connected_count',
+    'lan_reachable',
+    'device_id',
+    'device_name',
+    'battery_level',
+    'battery_charging',
+    'phone_call_active',
+    'call_state',
+    'call_id',
+    'status_pad_enabled',
+  ];
+  let changed = false;
+  const nextPresence: PresenceSnapshot = { ...overview.presence };
+  for (const k of presenceKeys) {
+    if (k in payload) {
+      (nextPresence as Record<string, unknown>)[k] = payload[k];
+      changed = true;
+    }
+  }
+  if (!changed) return overview;
+  return {
+    ...overview,
+    presence: nextPresence,
+    mobile_presence: {
+      ...overview.mobile_presence,
+      ...(typeof payload.phone_call_active === 'boolean'
+        ? { phone_call_active: payload.phone_call_active }
+        : {}),
+      ...(typeof payload.call_state === 'string'
+        ? { call_state: payload.call_state as PresenceSnapshot['call_state'] }
+        : {}),
+      ...(typeof payload.battery_level === 'number'
+        ? { battery_level: payload.battery_level }
+        : {}),
+    },
+  };
+}
+
+export interface ChatStreamState {
+  turns: ChatTurn[];
+  streamingText: string;
+  streamStatus: string;
+  streamTone: 'idle' | 'active' | 'warn' | 'bad';
+  unreadCount: number;
+}
+
+/**
+ * Pure state reducer applying a Gateway `chat` SSE event to the chat stream state.
+ */
+export function applyChatSseEvent(
+  state: ChatStreamState,
+  payload: ChatSseEvent,
+  opts: { isChatActive: boolean },
+): ChatStreamState {
+  const evType = String(payload.type ?? '');
+  const turnId = typeof payload.turn_id === 'number' ? payload.turn_id : null;
+  const hasTurn = (id: number | null) =>
+    id !== null && state.turns.some((t) => t.id === id);
+
+  if (evType === 'chat_turn_start') {
+    if (hasTurn(turnId)) {
+      return { ...state, streamStatus: 'Thinking…', streamTone: 'active' };
+    }
+    const ch = payload.source_channel ?? 'messenger';
+    // Match an optimistic UI turn if present
+    if (ch === 'ui') {
+      const optIdx = state.turns.findIndex((t) => t.optimistic && t.role === 'principal');
+      if (optIdx >= 0) {
+        const nextTurns = state.turns.slice();
+        nextTurns[optIdx] = {
+          ...nextTurns[optIdx],
+          id: turnId ?? nextTurns[optIdx].id,
+          created_at: payload.ts ?? nextTurns[optIdx].created_at,
+          optimistic: false,
+        };
+        return {
+          ...state,
+          turns: nextTurns,
+          streamStatus: 'Thinking…',
+          streamTone: 'active',
+        };
+      }
+    }
+    const added: ChatTurn = {
+      id: turnId,
+      role: 'principal',
+      source_channel: ch,
+      content: payload.text ?? '',
+      created_at: payload.ts ?? new Date().toISOString(),
+      attachments: Array.isArray(payload.attachments) ? payload.attachments : [],
+    };
+    return {
+      ...state,
+      turns: [...state.turns, added],
+      streamStatus: 'Thinking…',
+      streamTone: 'active',
+    };
+  }
+
+  if (evType === 'chat_delta') {
+    const delta = String(payload.delta ?? '');
+    return {
+      ...state,
+      streamingText: state.streamingText + delta,
+      streamStatus: 'Streaming…',
+      streamTone: 'active',
+    };
+  }
+
+  if (evType === 'chat_tool_status') {
+    const toolName = String(payload.tool ?? 'tool');
+    const st = String(payload.status ?? '');
+    return {
+      ...state,
+      streamStatus: st ? `Tool: ${toolName} (${st})` : `Tool: ${toolName}`,
+      streamTone: 'warn',
+    };
+  }
+
+  if (evType === 'chat_turn_done') {
+    const finalText =
+      payload.reply !== undefined && payload.reply !== null && payload.reply !== ''
+        ? String(payload.reply)
+        : state.streamingText;
+    const nextTurns = hasTurn(turnId)
+      ? state.turns
+      : [
+          ...state.turns,
+          {
+            id: turnId,
+            role: 'assistant',
+            source_channel: payload.source_channel ?? 'ui',
+            content: finalText,
+            created_at: payload.ts ?? new Date().toISOString(),
+            attachments: Array.isArray(payload.attachments) ? payload.attachments : [],
+          },
+        ];
+    return {
+      ...state,
+      turns: nextTurns,
+      streamingText: '',
+      streamStatus: 'Idle',
+      streamTone: 'idle',
+      unreadCount: opts.isChatActive ? 0 : state.unreadCount + 1,
+    };
+  }
+
+  if (evType === 'chat_error') {
+    return {
+      ...state,
+      streamingText: '',
+      streamStatus: payload.error ? `Error: ${payload.error}` : 'Error',
+      streamTone: 'bad',
+    };
+  }
+
+  return state;
+}

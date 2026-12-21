@@ -1,0 +1,367 @@
+import type {
+  ApprovalPlanResponse,
+  AttentionQueueResponse,
+  BoardCard,
+  BoardCardDetailResponse,
+  BoardParkReason,
+  BoardPrivacyScope,
+  BoardRevisionKind,
+  BoardRiskLevel,
+  BoardStageRoutes,
+  ChatTurnPostResponse,
+  ChatTurnsResponse,
+  DeviceActionRequest,
+  DeviceActionResponse,
+  OverviewResponse,
+  PimUiSnapshotResponse,
+  UiCaptureResponse,
+  UiSessionResponse,
+  ValidityCalibrationResponse,
+} from './types';
+import { buildLoginRedirectUrl } from './router';
+
+export class ApiError extends Error {
+  readonly status: number;
+  readonly body: unknown;
+
+  constructor(message: string, status: number, body?: unknown) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.body = body;
+  }
+}
+
+export class AuthRequiredError extends ApiError {
+  constructor(message = 'UI authentication required') {
+    super(message, 401);
+    this.name = 'AuthRequiredError';
+  }
+}
+
+const MUTATING_METHODS = new Set(['POST', 'PATCH', 'PUT', 'DELETE']);
+
+let inMemoryCsrfToken = '';
+
+export function setCsrfToken(token: string): void {
+  inMemoryCsrfToken = token.trim();
+}
+
+export function getCsrfToken(): string {
+  return inMemoryCsrfToken;
+}
+
+export function clearCsrfToken(): void {
+  inMemoryCsrfToken = '';
+}
+
+export function redirectToLogin(): void {
+  if (typeof window !== 'undefined' && window.location) {
+    const url = buildLoginRedirectUrl(window.location.pathname, window.location.hash);
+    window.location.assign(url);
+  }
+}
+
+export interface ApiFetchOptions {
+  method?: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE';
+  body?: unknown;
+  formData?: FormData;
+  redirectOn401?: boolean;
+  fetchImpl?: typeof fetch;
+}
+
+export async function apiFetch<T>(path: string, opts: ApiFetchOptions = {}): Promise<T> {
+  const method = (opts.method ?? 'GET').toUpperCase();
+  const headers: Record<string, string> = {};
+  const isMutating = MUTATING_METHODS.has(method);
+
+  if (isMutating) {
+    if (inMemoryCsrfToken) {
+      headers['X-CSRF-Token'] = inMemoryCsrfToken;
+    }
+  }
+
+  let bodyPayload: BodyInit | undefined;
+  if (opts.formData) {
+    bodyPayload = opts.formData;
+  } else if (opts.body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+    bodyPayload = JSON.stringify(opts.body);
+  }
+
+  const doFetch = opts.fetchImpl ?? fetch;
+  const resp = await doFetch(path, {
+    method,
+    credentials: 'include',
+    cache: 'no-store',
+    headers,
+    body: bodyPayload,
+  });
+
+  if (resp.status === 401) {
+    clearCsrfToken();
+    if (opts.redirectOn401 !== false) {
+      redirectToLogin();
+    }
+    throw new AuthRequiredError();
+  }
+
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    const msg =
+      typeof (data as { error?: unknown })?.error === 'string'
+        ? (data as { error: string }).error
+        : `Request failed (HTTP ${resp.status})`;
+    throw new ApiError(msg, resp.status, data);
+  }
+
+  return data as T;
+}
+
+export async function fetchSession(
+  opts?: Pick<ApiFetchOptions, 'redirectOn401' | 'fetchImpl'>,
+): Promise<UiSessionResponse> {
+  const session = await apiFetch<UiSessionResponse>('/ui/session', {
+    method: 'GET',
+    redirectOn401: opts?.redirectOn401 ?? true,
+    fetchImpl: opts?.fetchImpl,
+  });
+  if (session.csrf_token) {
+    setCsrfToken(session.csrf_token);
+  }
+  return session;
+}
+
+export async function postLogout(): Promise<{ ok: boolean }> {
+  const res = await apiFetch<{ ok: boolean }>('/ui/logout', { method: 'POST' });
+  clearCsrfToken();
+  return res;
+}
+
+export function fetchOverview(includeHost = true): Promise<OverviewResponse> {
+  return apiFetch<OverviewResponse>(`/ui/overview?include_host=${includeHost ? '1' : '0'}`);
+}
+
+export function fetchAttention(includeInforms = false): Promise<AttentionQueueResponse> {
+  const suffix = includeInforms ? '?include_informs=1' : '';
+  return apiFetch<AttentionQueueResponse>(`/ui/attention${suffix}`);
+}
+
+export function fetchApprovalPlan(approvalId: string): Promise<ApprovalPlanResponse> {
+  return apiFetch<ApprovalPlanResponse>(`/ui/approvals/${encodeURIComponent(approvalId)}/plan`);
+}
+
+export function postUiAction(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+  return apiFetch<Record<string, unknown>>('/ui/actions', {
+    method: 'POST',
+    body: payload,
+  });
+}
+
+export function setManualDnd(
+  enabled: boolean,
+  durationSeconds?: number,
+): Promise<Record<string, unknown>> {
+  const body: Record<string, unknown> = { enabled };
+  if (durationSeconds !== undefined) {
+    body.duration_seconds = durationSeconds;
+  }
+  return apiFetch<Record<string, unknown>>('/ui/presence', {
+    method: 'POST',
+    body,
+  });
+}
+
+export function fetchBoardCards(): Promise<{ cards: BoardCard[] }> {
+  return apiFetch<{ cards: BoardCard[] }>('/ui/board/cards');
+}
+
+export function fetchBoardCardDetail(cardId: string): Promise<BoardCardDetailResponse> {
+  return apiFetch<BoardCardDetailResponse>(`/ui/board/cards/${encodeURIComponent(cardId)}`);
+}
+
+export function createBoardCard(req: {
+  title: string;
+  description: string;
+  privacy_scope: BoardPrivacyScope;
+  status: 'ideas' | 'backlog';
+  risk_level: BoardRiskLevel;
+  priority?: number;
+  repo_path?: string | null;
+  stage_routes?: BoardStageRoutes;
+}): Promise<{ ok: boolean; card: BoardCard }> {
+  return apiFetch<{ ok: boolean; card: BoardCard }>('/ui/board/cards', {
+    method: 'POST',
+    body: req,
+  });
+}
+
+export function patchBoardCard(
+  cardId: string,
+  req: {
+    title?: string;
+    description?: string;
+    priority?: number;
+    risk_level?: BoardRiskLevel;
+    repo_path?: string | null;
+  },
+): Promise<{ ok: boolean; card: BoardCard }> {
+  return apiFetch<{ ok: boolean; card: BoardCard }>(
+    `/ui/board/cards/${encodeURIComponent(cardId)}`,
+    { method: 'PATCH', body: req },
+  );
+}
+
+export function deleteBoardCard(cardId: string): Promise<{ ok: boolean; deleted: boolean }> {
+  return apiFetch<{ ok: boolean; deleted: boolean }>(
+    `/ui/board/cards/${encodeURIComponent(cardId)}`,
+    { method: 'DELETE' },
+  );
+}
+
+export function promoteBoardCard(
+  cardId: string,
+  req: {
+    privacy_scope?: BoardPrivacyScope;
+    stage_routes?: BoardStageRoutes;
+    priority?: number;
+    confirm_downgrade?: boolean;
+  } = {},
+): Promise<{ ok: boolean; card: BoardCard }> {
+  return apiFetch<{ ok: boolean; card: BoardCard }>(
+    `/ui/board/cards/${encodeURIComponent(cardId)}/promote`,
+    { method: 'POST', body: req },
+  );
+}
+
+export function approveBoardPlan(cardId: string): Promise<{ ok: boolean; card: BoardCard }> {
+  return apiFetch<{ ok: boolean; card: BoardCard }>(
+    `/ui/board/cards/${encodeURIComponent(cardId)}/approve-plan`,
+    { method: 'POST', body: {} },
+  );
+}
+
+export function shipBoardCard(cardId: string): Promise<{ ok: boolean; card: BoardCard }> {
+  return apiFetch<{ ok: boolean; card: BoardCard }>(
+    `/ui/board/cards/${encodeURIComponent(cardId)}/ship`,
+    { method: 'POST', body: {} },
+  );
+}
+
+export function requestBoardChanges(
+  cardId: string,
+  req: { kind: BoardRevisionKind; feedback: string; skip_replan?: boolean },
+): Promise<{ ok: boolean; card: BoardCard }> {
+  return apiFetch<{ ok: boolean; card: BoardCard }>(
+    `/ui/board/cards/${encodeURIComponent(cardId)}/request-changes`,
+    { method: 'POST', body: req },
+  );
+}
+
+export function replanBoardCard(cardId: string): Promise<{ ok: boolean; card: BoardCard }> {
+  return apiFetch<{ ok: boolean; card: BoardCard }>(
+    `/ui/board/cards/${encodeURIComponent(cardId)}/replan`,
+    { method: 'POST', body: {} },
+  );
+}
+
+export function parkBoardCard(
+  cardId: string,
+  req: { reason: BoardParkReason; note?: string },
+): Promise<{ ok: boolean; card: BoardCard }> {
+  return apiFetch<{ ok: boolean; card: BoardCard }>(
+    `/ui/board/cards/${encodeURIComponent(cardId)}/park`,
+    { method: 'POST', body: req },
+  );
+}
+
+export function resumeBoardCard(cardId: string): Promise<{ ok: boolean; card: BoardCard }> {
+  return apiFetch<{ ok: boolean; card: BoardCard }>(
+    `/ui/board/cards/${encodeURIComponent(cardId)}/resume`,
+    { method: 'POST', body: {} },
+  );
+}
+
+export function updateBoardPrivacyScope(
+  cardId: string,
+  req: {
+    privacy_scope: BoardPrivacyScope;
+    stage_routes?: BoardStageRoutes;
+    confirm_downgrade?: boolean;
+  },
+): Promise<{ ok: boolean; card: BoardCard }> {
+  return apiFetch<{ ok: boolean; card: BoardCard }>(
+    `/ui/board/cards/${encodeURIComponent(cardId)}/privacy-scope`,
+    { method: 'POST', body: req },
+  );
+}
+
+export function fetchValidityCalibration(): Promise<ValidityCalibrationResponse> {
+  return apiFetch<ValidityCalibrationResponse>('/ui/board/validity-calibration');
+}
+
+export function boardEvidenceDiffUrl(cardId: string, packId: string): string {
+  return `/ui/board/cards/${encodeURIComponent(cardId)}/evidence/${encodeURIComponent(packId)}/diff.html`;
+}
+
+export function fetchChatTurns(opts?: {
+  limit?: number;
+  beforeId?: number | null;
+}): Promise<ChatTurnsResponse> {
+  const qs = new URLSearchParams();
+  qs.set('limit', String(opts?.limit ?? 50));
+  if (opts?.beforeId !== null && opts?.beforeId !== undefined) {
+    qs.set('before_id', String(opts.beforeId));
+  }
+  return apiFetch<ChatTurnsResponse>(`/ui/chat/turns?${qs.toString()}`);
+}
+
+export function sendChatTurn(req: {
+  text: string;
+  attachment_ids?: string[];
+  inform_id?: string | null;
+  mode?: 'prompt' | 'steer' | 'follow_up';
+}): Promise<ChatTurnPostResponse> {
+  return apiFetch<ChatTurnPostResponse>('/ui/chat/turns', {
+    method: 'POST',
+    body: {
+      text: req.text,
+      attachment_ids: req.attachment_ids ?? [],
+      source_channel: 'ui',
+      inform_id: req.inform_id ?? null,
+      mode: req.mode ?? 'prompt',
+    },
+  });
+}
+
+export function uploadChatAttachment(
+  file: File,
+): Promise<{ ok: boolean; attachment: { id: string; filename?: string; mime_type?: string } }> {
+  const fd = new FormData();
+  fd.append('file', file);
+  return apiFetch('/ui/chat/attachments', {
+    method: 'POST',
+    formData: fd,
+  });
+}
+
+export function captureScreen(): Promise<UiCaptureResponse> {
+  return apiFetch<UiCaptureResponse>('/ui/capture', {
+    method: 'POST',
+    body: {},
+  });
+}
+
+export function fetchPim(): Promise<PimUiSnapshotResponse> {
+  return apiFetch<PimUiSnapshotResponse>('/ui/pim');
+}
+
+export function sendDeviceAction(
+  deviceId: string,
+  req: DeviceActionRequest,
+): Promise<DeviceActionResponse> {
+  return apiFetch<DeviceActionResponse>(`/ui/devices/${encodeURIComponent(deviceId)}/action`, {
+    method: 'POST',
+    body: req,
+  });
+}

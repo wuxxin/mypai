@@ -1,12 +1,78 @@
 <script lang="ts">
-  const title = $state('MyPAI Control Plane');
+  import { onDestroy, onMount } from 'svelte';
+  import ActivityView from './components/ActivityView.svelte';
+  import AttentionView from './components/AttentionView.svelte';
+  import BoardView from './components/BoardView.svelte';
+  import ChatView from './components/ChatView.svelte';
+  import HeaderBar from './components/HeaderBar.svelte';
+  import PimView from './components/PimView.svelte';
+  import PlanPreviewModal from './components/PlanPreviewModal.svelte';
+  import SystemDrawer from './components/SystemDrawer.svelte';
+  import ToastContainer from './components/ToastContainer.svelte';
+  import { appStore } from './lib/store.svelte';
+
+  onMount(() => {
+    void appStore.bootstrap();
+  });
+
+  onDestroy(() => {
+    appStore.dispose();
+  });
 </script>
 
-<main class="min-h-screen flex items-center justify-center p-6">
-  <section class="max-w-md w-full rounded-xl border border-slate-800 bg-slate-900/80 p-6">
-    <h1 class="text-lg font-semibold text-slate-100">{title}</h1>
-    <p class="mt-2 text-sm text-slate-400">
-      Svelte 5 + Tailwind v4 SPA scaffold (M0 baseline).
-    </p>
-  </section>
-</main>
+{#if appStore.bootstrapping}
+  <main class="flex min-h-screen items-center justify-center bg-slate-950 p-6">
+    <div class="flex flex-col items-center gap-3 text-center">
+      <span
+        class="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-sky-500 to-indigo-600 text-sm font-bold text-white shadow-lg"
+      >
+        MP
+      </span>
+      <p class="text-sm font-medium text-slate-300">Connecting to MyPAI Control Plane…</p>
+    </div>
+  </main>
+{:else if appStore.bootError}
+  <main class="flex min-h-screen items-center justify-center bg-slate-950 p-6">
+    <div class="max-w-md rounded-xl border border-rose-500/40 bg-slate-900 p-6 text-center">
+      <h1 class="text-base font-semibold text-rose-200">Session Bootstrap Failed</h1>
+      <p class="mt-2 text-xs text-slate-400">{appStore.bootError}</p>
+      <div class="mt-4 flex justify-center gap-2">
+        <button
+          type="button"
+          onclick={() => void appStore.bootstrap()}
+          class="rounded-lg bg-sky-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-sky-500"
+        >
+          Retry
+        </button>
+        <a
+          href="/ui/login"
+          class="rounded-lg border border-slate-700 px-3.5 py-1.5 text-xs text-slate-200 hover:bg-slate-800"
+        >
+          Sign In
+        </a>
+      </div>
+    </div>
+  </main>
+{:else}
+  <div class="min-h-screen bg-slate-950 text-slate-100">
+    <HeaderBar />
+
+    <main class="mx-auto max-w-[1600px] px-3 py-4 sm:px-5 sm:py-5">
+      {#if appStore.activeView === 'attention'}
+        <AttentionView />
+      {:else if appStore.activeView === 'board'}
+        <BoardView />
+      {:else if appStore.activeView === 'chat'}
+        <ChatView />
+      {:else if appStore.activeView === 'pim'}
+        <PimView />
+      {:else if appStore.activeView === 'activity'}
+        <ActivityView />
+      {/if}
+    </main>
+
+    <SystemDrawer />
+    <PlanPreviewModal />
+    <ToastContainer />
+  </div>
+{/if}
