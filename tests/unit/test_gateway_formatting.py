@@ -140,11 +140,11 @@ def test_http_informs_formatting_modes() -> None:
     client = TestClient(app)
     headers = {"Authorization": "Bearer tok-123"}
 
-    # 1. Markdown body
+    # 1. Markdown body (normal urgency delivers to Signal)
     r1 = client.post(
         "/v1/informs",
         headers=headers,
-        json={"body": "# Heading\n- item"},
+        json={"body": "# Heading\n- item", "urgency": "normal"},
     )
     assert r1.status_code == 201
     text1, mode1 = chan.sent[-1]
@@ -158,6 +158,7 @@ def test_http_informs_formatting_modes() -> None:
         json={
             "title": "Deploy OK",
             "tier": "work_complete",
+            "urgency": "normal",
             "body": "All checks green",
             "fields": [["Env", "local"]],
         },

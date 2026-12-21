@@ -205,6 +205,7 @@ class PrincipalGatewayClient:
         title: str | None = None,
         fields: list[tuple[str, str]] | list[list[str]] | dict[str, str] | None = None,
         tier: Literal["work_complete", "alert", "info"] = "info",
+        urgency: Literal["low", "normal", "urgent"] | None = None,
         interaction_mode: Literal["none", "confirm", "reactions"] = "none",
         reaction_actions: dict[str, dict[str, Any]] | None = None,
         follow_up: dict[str, Any] | None = None,
@@ -243,6 +244,8 @@ class PrincipalGatewayClient:
             "source": source or _default_principal_source(),
             **_caller_meta_fields(),
         }
+        if urgency is not None:
+            payload["urgency"] = urgency
         if title is not None:
             payload["title"] = title
         norm_fields = _normalize_fields(fields)
@@ -305,11 +308,10 @@ class PrincipalGatewayClient:
         allow_multiple: bool = False,
         free_text: bool = False,
         default_option: str | None = None,
+        urgency: Literal["low", "normal", "urgent"] = "normal",
         mode: Literal["wait", "async"] = "wait",
         ttl_seconds: int = DEFAULT_APPROVAL_TTL_SECONDS,
         target_channel: Literal["auto", "messenger", "desktop"] = "auto",
-        on_timeout: Literal["park", "expire"] = "park",
-        max_parked_seconds: int | None = None,
         idempotency_key: str | None = None,
         source: str | None = None,
         ui_surface: dict[str, Any] | None = None,
@@ -330,15 +332,13 @@ class PrincipalGatewayClient:
             "allow_multiple": allow_multiple,
             "free_text": bool(free_text or not opts),
             "default_option": default_option,
+            "urgency": urgency,
             "mode": mode,
             "ttl_seconds": ttl_seconds,
             "target_channel": target_channel,
-            "on_timeout": on_timeout,
             "idempotency_key": idempotency_key,
             **_caller_meta_fields(),
         }
-        if max_parked_seconds is not None:
-            payload["max_parked_seconds"] = max_parked_seconds
         if ui_surface is not None:
             payload["ui_surface"] = ui_surface
         if metadata is not None:
@@ -366,14 +366,16 @@ class PrincipalGatewayClient:
         title: str,
         summary: str,
         risk: Literal["normal", "high"] = "normal",
+        urgency: Literal["low", "normal", "urgent"] | None = None,
         mode: Literal["wait", "async"] = "wait",
         ttl_seconds: int = DEFAULT_APPROVAL_TTL_SECONDS,
         target_channel: Literal["auto", "messenger", "desktop"] = "auto",
-        on_timeout: Literal["park", "expire"] | None = None,
-        max_parked_seconds: int | None = None,
         callback_url: str | None = None,
         action_hash: str | None = None,
         idempotency_key: str | None = None,
+        tool_call_id: str | None = None,
+        parent_tool_call_id: str | None = None,
+        plan_file_path: str | None = None,
         source: str | None = None,
         ui_surface: dict[str, Any] | None = None,
         session_id: str | None = None,
@@ -397,12 +399,16 @@ class PrincipalGatewayClient:
             "idempotency_key": idempotency_key,
             **_caller_meta_fields(),
         }
-        if on_timeout is not None:
-            payload["on_timeout"] = on_timeout
-        if max_parked_seconds is not None:
-            payload["max_parked_seconds"] = max_parked_seconds
+        if urgency is not None:
+            payload["urgency"] = urgency
         if action_hash is not None:
             payload["action_hash"] = action_hash
+        if tool_call_id is not None:
+            payload["tool_call_id"] = tool_call_id
+        if parent_tool_call_id is not None:
+            payload["parent_tool_call_id"] = parent_tool_call_id
+        if plan_file_path is not None:
+            payload["plan_file_path"] = plan_file_path
         if ui_surface is not None:
             payload["ui_surface"] = ui_surface
         if metadata is not None:
@@ -440,6 +446,7 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
         title: str | None = None,
         fields: list[tuple[str, str]] | list[list[str]] | dict[str, str] | None = None,
         tier: Literal["work_complete", "alert", "info"] = "info",
+        urgency: Literal["low", "normal", "urgent"] | None = None,
         interaction_mode: Literal["none", "confirm", "reactions"] = "none",
         reaction_actions: dict[str, dict[str, Any]] | None = None,
         follow_up: dict[str, Any] | None = None,
@@ -468,18 +475,20 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
         """Send a unified principal inform via mypai-principal-gateway (:22085/v1/informs).
 
         Supports plain/Markdown `body`, optional `title` and `fields` (`[["Key", "Value"], ...]`
-        or flat `{"Key": "Value"}`), `tier` (`work_complete`, `alert`, `info`), interactive
-        actions (`interaction_mode`, `reaction_actions`, `follow_up`), passive reply context
-        (`conversation_seed`), `attachments`, `ui_surface`, `link_preview`, `voice_text`/`voice`
-        TTS synthesis, `target_channel` (`auto`, `messenger`, `desktop`), and unread timeouts.
+        or flat `{"Key": "Value"}`), `tier` (`work_complete`, `alert`, `info`), `urgency`
+        (`low`, `normal`, `urgent`), interactive actions (`interaction_mode`, `reaction_actions`,
+        `follow_up`), passive reply context (`conversation_seed`), `attachments`, `ui_surface`,
+        `link_preview`, `voice_text`/`voice` TTS synthesis, `target_channel` (`auto`, `messenger`,
+        `desktop`), and unread timeouts.
         Leave `source` unset to inherit `$MYPAI_CALLER_SOURCE` cleanly.
-        Example: {"title": "Nightly Backup", "body": "Snapshot completed.", "fields": [["Status", "OK"]], "tier": "info"}
+        Example: {"title": "Nightly Backup", "body": "Snapshot completed.", "fields": [["Status", "OK"]], "tier": "info", "urgency": "low"}
         """
         return await gw.inform(
             body,
             title=title,
             fields=fields,
             tier=tier,
+            urgency=urgency,
             interaction_mode=interaction_mode,
             reaction_actions=reaction_actions,
             follow_up=follow_up,
@@ -513,11 +522,10 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
         allow_multiple: bool = False,
         free_text: bool = False,
         default_option: str | None = None,
+        urgency: Literal["low", "normal", "urgent"] = "normal",
         mode: Literal["wait", "async"] = "wait",
         ttl_seconds: int = DEFAULT_APPROVAL_TTL_SECONDS,
         target_channel: Literal["auto", "messenger", "desktop"] = "auto",
-        on_timeout: Literal["park", "expire"] = "park",
-        max_parked_seconds: int | None = None,
         idempotency_key: str | None = None,
         source: str | None = None,
         ui_surface: dict[str, Any] | None = None,
@@ -527,11 +535,11 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
     ) -> dict[str, Any]:
         """Ask the principal a structured or free-text question via mypai-principal-gateway (:22085).
 
-        The gateway routes to GNOME Desktop, Signal, or WebUI based on `target_channel` and
-        principal presence. Pass `options` as 2+ strings for multiple-choice, or omit `options`
-        for free-text. Prefer `mode='async'` from `principal-chat` so the answer arrives as the
-        next turn.
-        Example: {"question": "Deploy now?", "options": ["Deploy", "Wait"], "mode": "async", "ttl_seconds": 300}
+        The gateway routes to GNOME Desktop, Signal, or Attention Queue based on `urgency`,
+        `target_channel`, and principal presence. Pass `options` as 2+ strings for multiple-choice,
+        or omit `options` for free-text. Prefer `mode='async'` from `principal-chat` so the answer
+        arrives as the next turn.
+        Example: {"question": "Deploy now?", "options": ["Deploy", "Wait"], "urgency": "normal", "mode": "async", "ttl_seconds": 300}
         """
         normalized_options = list(options or [])
         if len(normalized_options) == 1 and normalized_options[0].strip().startswith("["):
@@ -547,11 +555,10 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
             allow_multiple=allow_multiple,
             free_text=bool(free_text or not normalized_options),
             default_option=default_option,
+            urgency=urgency,
             mode=mode,
             ttl_seconds=ttl_seconds,
             target_channel=target_channel,
-            on_timeout=on_timeout,
-            max_parked_seconds=max_parked_seconds,
             idempotency_key=idempotency_key,
             source=source,
             ui_surface=ui_surface,
@@ -565,13 +572,15 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
         title: str,
         summary: str,
         risk: Literal["normal", "high"] = "normal",
+        urgency: Literal["low", "normal", "urgent"] | None = None,
         mode: Literal["wait", "async"] = "wait",
         ttl_seconds: int = DEFAULT_APPROVAL_TTL_SECONDS,
         target_channel: Literal["auto", "messenger", "desktop"] = "auto",
-        on_timeout: Literal["park", "expire"] | None = None,
-        max_parked_seconds: int | None = None,
         callback_url: str | None = None,
         idempotency_key: str | None = None,
+        tool_call_id: str | None = None,
+        parent_tool_call_id: str | None = None,
+        plan_file_path: str | None = None,
         source: str | None = None,
         ui_surface: dict[str, Any] | None = None,
         session_id: str | None = None,
@@ -580,19 +589,21 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
     ) -> dict[str, Any]:
         """Request explicit principal approval via gateway; supports blocking wait or async webhook.
 
-        Example: {"title": "Push branch", "summary": "git push origin feature/m1", "risk": "normal", "mode": "wait", "ttl_seconds": 300}
+        Example: {"title": "Push branch", "summary": "git push origin feature/m1", "risk": "normal", "urgency": "normal", "mode": "wait", "ttl_seconds": 300}
         """
         return await gw.request_approval(
             title=title,
             summary=summary,
             risk=risk,
+            urgency=urgency,
             mode=mode,
             ttl_seconds=ttl_seconds,
             target_channel=target_channel,
-            on_timeout=on_timeout,
-            max_parked_seconds=max_parked_seconds,
             callback_url=callback_url,
             idempotency_key=idempotency_key,
+            tool_call_id=tool_call_id,
+            parent_tool_call_id=parent_tool_call_id,
+            plan_file_path=plan_file_path,
             source=source,
             ui_surface=ui_surface,
             session_id=session_id,
@@ -602,7 +613,7 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
 
     @mcp.tool()
     async def principal_list_approvals(status: str | None = None) -> dict[str, Any]:
-        """List principal approval requests (optionally filtered by status: pending|parked|approved|denied|expired).
+        """List principal approval requests (optionally filtered by status: pending|approved|denied|expired|cancelled).
 
         Example: {"status": "pending"}
         """

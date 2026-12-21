@@ -223,7 +223,9 @@ async def test_omp_mesh_pusher_round_trip_and_missing_socket(tmp_path: Path) -> 
 
 
 @pytest.mark.asyncio
-async def test_on_item_resolved_pushes_unparked_to_mesh_or_session_without_duplicates() -> None:
+async def test_on_item_resolved_pushes_async_follow_up_to_mesh_or_session_without_duplicates() -> (
+    None
+):
     cfg = GatewayConfig()
     channel = cast(Any, _DummyChannel())
     db = _FakeDb()
@@ -246,7 +248,7 @@ async def test_on_item_resolved_pushes_unparked_to_mesh_or_session_without_dupli
         mesh_pusher=cast(Any, mesh),
     )
 
-    # 1. Headless parked ask without caller_watch -> pushes once via daemon.sock to pid:863657
+    # 1. Async follow-up ask without caller_watch -> pushes once via daemon.sock to pid:863657
     await engine._on_item_resolved(
         {
             "id": "AK-MESH-1",
@@ -254,7 +256,7 @@ async def test_on_item_resolved_pushes_unparked_to_mesh_or_session_without_dupli
             "source": "863657/omp",
             "question": "Fix now?",
             "answer": "Fix right away",
-            "metadata": {"was_parked": True},
+            "metadata": {"async_follow_up": True},
         }
     )
     assert len(mesh.pushed) == 1
@@ -270,12 +272,12 @@ async def test_on_item_resolved_pushes_unparked_to_mesh_or_session_without_dupli
             "source": "863657/omp",
             "question": "Deploy?",
             "answer": "Yes",
-            "metadata": {"was_parked": True, "caller_watch": True},
+            "metadata": {"async_follow_up": True, "caller_watch": True},
         }
     )
     assert len(mesh.pushed) == 1
 
-    # 3. Non-parked ask -> skipped (caller receives synchronous HTTP response)
+    # 3. Synchronous wait ask -> skipped (caller receives synchronous HTTP response)
     await engine._on_item_resolved(
         {
             "id": "AK-SYNC-1",
@@ -288,7 +290,7 @@ async def test_on_item_resolved_pushes_unparked_to_mesh_or_session_without_dupli
     )
     assert len(mesh.pushed) == 1
 
-    # 4. Parked approval without caller_watch -> pushes decision via daemon.sock
+    # 4. Async follow-up approval without caller_watch -> pushes decision via daemon.sock
     await engine._on_item_resolved(
         {
             "id": "AP-MESH-1",
@@ -296,7 +298,7 @@ async def test_on_item_resolved_pushes_unparked_to_mesh_or_session_without_dupli
             "source": "omp",
             "title": "Run migration",
             "note": "looks good",
-            "metadata": {"was_parked": True, "caller_pid": 4242},
+            "metadata": {"async_follow_up": True, "caller_pid": 4242},
         }
     )
     assert len(mesh.pushed) == 2
@@ -304,7 +306,7 @@ async def test_on_item_resolved_pushes_unparked_to_mesh_or_session_without_dupli
     assert "Principal approved" in mesh.pushed[1][1]
     assert "looks good" in mesh.pushed[1][1]
 
-    # 5. Parked ask owned by gateway-managed session -> delivers via sessions only, not mesh
+    # 5. Async follow-up ask owned by gateway-managed session -> delivers via sessions only, not mesh
     await engine._on_item_resolved(
         {
             "id": "AK-SESS-1",
@@ -312,7 +314,11 @@ async def test_on_item_resolved_pushes_unparked_to_mesh_or_session_without_dupli
             "source": "principal-chat",
             "question": "Pick slot",
             "answer": "Tomorrow",
-            "metadata": {"was_parked": True, "session": "principal-chat", "caller_pid": 4242},
+            "metadata": {
+                "async_follow_up": True,
+                "session": "principal-chat",
+                "caller_pid": 4242,
+            },
         }
     )
     assert len(mesh.pushed) == 2
@@ -322,25 +328,7 @@ async def test_on_item_resolved_pushes_unparked_to_mesh_or_session_without_dupli
     assert "Tomorrow" in sessions.sent[0][1]
 
 
-@pytest.mark.asyncio
-async def test_park_pending_sql_sets_was_parked_metadata_for_approvals_and_asks() -> None:
-    cfg = GatewayConfig()
-    channel = cast(Any, _DummyChannel())
-    db = _FakeDb()
-    approvals = ApprovalService(cfg, cast(Any, db), channel)
-    asks = AskService(cfg, cast(Any, db), channel)
-
-    await approvals.park_pending(request_id="AP-1")
-    await approvals.park_pending()
-    await asks.park_pending(request_id="AK-1")
-    await asks.park_pending()
-
-    assert len(db.pool.queries) == 4
-    for sql, _args in db.pool.queries:
-        assert '{"was_parked": true}' in sql
-
-
-def test_unpark_endpoint_accepts_desktop_bridge_callback_token() -> None:
+def test_phase12_park_and_unpark_purged_from_services_and_http() -> None:
     cfg = GatewayConfig(bearer_token="agent-tok")
     channel = cast(Any, _DummyChannel())
     db = _FakeDb()
@@ -348,15 +336,9 @@ def test_unpark_endpoint_accepts_desktop_bridge_callback_token() -> None:
     asks = AskService(cfg, cast(Any, db), channel)
     presence = PrincipalPresenceState(cfg.presence)
 
-    class _FakeRouting:
-        def __init__(self) -> None:
-            self.triggers: list[str] = []
+    assert not hasattr(approvals, "park_pending")
+    assert not hasattr(asks, "park_pending")
 
-        async def unpark_all(self, *, trigger: str = "manual") -> dict[str, Any]:
-            self.triggers.append(trigger)
-            return {"ok": True, "trigger": trigger}
-
-    fake_routing = _FakeRouting()
     app = create_http_app(
         config=cfg,
         db=cast(Any, db),
@@ -365,22 +347,20 @@ def test_unpark_endpoint_accepts_desktop_bridge_callback_token() -> None:
         asks=asks,
         channel=channel,
         presence=presence,
-        routing=cast(Any, fake_routing),
         bridge_callback_token="bridge-tok",
     )
     client = TestClient(app)
 
-    resp_bad = client.post("/v1/unpark", headers={"Authorization": "Bearer wrong"})
-    assert resp_bad.status_code == 403
-
-    resp_bridge = client.post(
-        "/v1/unpark",
-        headers={"Authorization": "Bearer bridge-tok"},
-        json={"trigger": "desktop"},
+    # /v1/park and /v1/unpark are retired; /v1/attention accepts both bearer and bridge callback tokens
+    assert (
+        client.post("/v1/unpark", headers={"Authorization": "Bearer agent-tok"}).status_code == 404
     )
-    assert resp_bridge.status_code == 200
-    assert resp_bridge.json() == {"ok": True, "trigger": "desktop"}
-    assert fake_routing.triggers == ["desktop"]
+    assert client.post("/v1/park", headers={"Authorization": "Bearer agent-tok"}).status_code == 404
+    assert client.get("/v1/attention", headers={"Authorization": "Bearer wrong"}).status_code == 403
+    assert (
+        client.get("/v1/attention", headers={"Authorization": "Bearer bridge-tok"}).status_code
+        == 200
+    )
 
 
 @pytest.mark.asyncio

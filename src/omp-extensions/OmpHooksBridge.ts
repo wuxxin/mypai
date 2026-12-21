@@ -325,16 +325,31 @@ interface ToolCallInfo {
   name: string;
   input: unknown;
   toolCallId: string;
+  parentToolCallId?: string;
+  planFilePath?: string;
 }
 
 function readToolCall(v: unknown): ToolCallInfo | null {
   if (!v || typeof v !== "object") return null;
-  const name = "toolName" in v ? v.toolName : undefined;
+  const rec = v as Record<string, unknown>;
+  const name = rec.toolName;
   if (typeof name !== "string") return null;
+  const inputRec = rec.input && typeof rec.input === "object" ? (rec.input as Record<string, unknown>) : undefined;
+  const parentToolCallId =
+    typeof rec.parentToolCallId === "string" && rec.parentToolCallId.trim()
+      ? rec.parentToolCallId.trim()
+      : undefined;
+  const planFilePath =
+    (typeof rec.planFilePath === "string" && rec.planFilePath.trim() ? rec.planFilePath.trim() : undefined) ??
+    (typeof inputRec?.planFilePath === "string" && inputRec.planFilePath.trim()
+      ? inputRec.planFilePath.trim()
+      : undefined);
   return {
     name,
     input: "input" in v ? v.input : undefined,
-    toolCallId: "toolCallId" in v && typeof v.toolCallId === "string" ? v.toolCallId : "",
+    toolCallId: typeof rec.toolCallId === "string" ? rec.toolCallId : "",
+    parentToolCallId,
+    planFilePath,
   };
 }
 
@@ -758,6 +773,9 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
         title: `Headless tool approval: ${ccName}`,
         summary: ask.parsed.reason ?? `Allow headless tool call ${ccName}?`,
         idempotencyKey: `omp-pretool:${info.toolCallId || Date.now()}`,
+        toolCallId: info.toolCallId || undefined,
+        parentToolCallId: info.parentToolCallId,
+        planFilePath: info.planFilePath,
         sessionId: resolveSessionId(ctx),
         metadata: { tool: ccName, mode: "headless" },
       });

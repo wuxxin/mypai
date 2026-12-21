@@ -1,4 +1,4 @@
-"""Unified AskService: AK-<uuidv7> asks, Signal polls, form_answers, parking & lifecycle."""
+"""Unified AskService: AK-<uuidv7> asks, Signal polls, form_answers & single-TTL lifecycle."""
 
 from __future__ import annotations
 
@@ -7,12 +7,11 @@ import logging
 from datetime import datetime
 from typing import Any, Literal
 
-from mypai.defaults import DEFAULT_PARKED_FLOOR_SECONDS
 from mypai.gateway.channels.base import ChannelAdapter
 from mypai.gateway.config import GatewayConfig
 from mypai.gateway.db import GatewayDatabase
 from mypai.gateway.ids import new_ask_id, short_handle
-from mypai.gateway.schemas import OnTimeoutPolicy, TargetChannel
+from mypai.gateway.schemas import AttentionUrgency, TargetChannel, resolve_ask_urgency
 from mypai.rpc.process import iso_utc
 
 log = logging.getLogger(__name__)
@@ -20,7 +19,7 @@ log = logging.getLogger(__name__)
 
 def _row_to_dict(row: Any) -> dict[str, Any]:
     out = dict(row)
-    for key in ("created_at", "expires_at", "resolved_at", "parked_at", "parked_expires_at"):
+    for key in ("created_at", "expires_at", "resolved_at"):
         val = out.get(key)
         if isinstance(val, datetime):
             out[key] = iso_utc(val)
@@ -168,17 +167,15 @@ class AskService:
         allow_multiple: bool = False,
         free_text: bool = False,
         default_option: str | None = None,
+        urgency: AttentionUrgency = "normal",
         ttl_seconds: int | None = None,
         target_channel: TargetChannel = "auto",
         routing_target: str | None = None,
         routing_reason: str | None = None,
-        on_timeout: OnTimeoutPolicy = "park",
-        max_parked_seconds: int | None = None,
         idempotency_key: str | None = None,
         metadata: dict[str, Any] | None = None,
         ui_surface: dict[str, Any] | None = None,
         deliver: bool = True,
-        parked: bool = False,
         delegated_to: str | None = None,
         delegation_verdict: dict[str, Any] | None = None,
         desktop_notification_id: int | None = None,
@@ -186,7 +183,7 @@ class AskService:
         session_title: str | None = None,
         ask_id: str | None = None,
     ) -> dict[str, Any]:
-        """Create a pending or parked ask and optionally deliver it to messenger."""
+        """Create a pending ask with single-TTL lifecycle and optionally deliver it to messenger."""
         clean_options = [opt.strip() for opt in (options or []) if opt.strip()]
         if not free_text and clean_options and len(clean_options) < 2:
             raise ValueError("At least 2 non-empty ask options are required when options are given")
@@ -206,61 +203,14 @@ class AskService:
             if ttl_seconds is not None
             else self._cfg.routing.default_approval_ttl_seconds
         )
+        eff_urgency = resolve_ask_urgency(urgency)
         eff_id = ask_id or new_ask_id()
         meta = dict(metadata or {})
         if free_text:
             meta["free_text"] = True
 
-        if parked:
-            meta["was_parked"] = True
-            row = await self._db.pool.fetchrow(
-                """
-                INSERT INTO principal_asks (
-                    id, kind, source, question, options, allow_multiple, default_option,
-                    status, channel, idempotency_key, metadata, ui_surface,
-                    ttl_remaining_seconds, parked_at, parked_expires_at,
-                    delegated_to, delegation_verdict,
-                    target_channel, routing_target, routing_reason,
-                    on_timeout, max_parked_seconds,
-                    session_id, session_title, expires_at
-                )
-                VALUES (
-                    $1, 'ask', $2, $3, $4::jsonb, $5, $6,
-                    'parked', 'parked', $7, $8::jsonb, $9::jsonb,
-                    $10, now(),
-                    CASE WHEN $16::int IS NULL THEN NULL
-                         ELSE now() + make_interval(secs => $16::double precision) END,
-                    $11, $12::jsonb,
-                    $13, 'parked', $14,
-                    $15, $16,
-                    $17, $18, NULL
-                )
-                RETURNING *
-                """,
-                eff_id,
-                source,
-                question,
-                clean_options,
-                allow_multiple,
-                default_option,
-                idempotency_key,
-                meta,
-                ui_surface,
-                float(ttl),
-                delegated_to,
-                delegation_verdict,
-                target_channel,
-                routing_reason,
-                on_timeout,
-                max_parked_seconds,
-                session_id,
-                session_title,
-            )
-            assert row is not None
-            return _row_to_dict(row)
-
         sent_ts: int | None = None
-        eff_channel = "messenger" if deliver else (routing_target or "desktop")
+        eff_channel = "messenger" if deliver else (routing_target or "attention_queue")
         if deliver:
             if len(clean_options) >= 2 and not free_text:
                 sent = await self._channel.send_poll(
@@ -280,19 +230,19 @@ class AskService:
             """
             INSERT INTO principal_asks (
                 id, kind, source, question, options, allow_multiple, default_option,
-                status, sent_ts, channel, idempotency_key, metadata, ui_surface,
+                urgency, status, sent_ts, channel, idempotency_key, metadata, ui_surface,
                 delegated_to, delegation_verdict,
                 target_channel, routing_target, routing_reason,
-                on_timeout, max_parked_seconds, desktop_notification_id,
+                desktop_notification_id,
                 session_id, session_title, expires_at
             )
             VALUES (
                 $1, 'ask', $2, $3, $4::jsonb, $5, $6,
-                'pending', $7, $8, $9, $10::jsonb, $11::jsonb,
-                $12, $13::jsonb,
-                $14, $15, $16,
-                $17, $18, $19,
-                $20, $21, now() + make_interval(secs => $22)
+                $7, 'pending', $8, $9, $10, $11::jsonb, $12::jsonb,
+                $13, $14::jsonb,
+                $15, $16, $17,
+                $18,
+                $19, $20, now() + make_interval(secs => $21)
             )
             RETURNING *
             """,
@@ -302,6 +252,7 @@ class AskService:
             clean_options,
             allow_multiple,
             default_option,
+            eff_urgency,
             sent_ts,
             eff_channel,
             idempotency_key,
@@ -312,8 +263,6 @@ class AskService:
             target_channel,
             routing_target or eff_channel,
             routing_reason,
-            on_timeout,
-            max_parked_seconds,
             desktop_notification_id,
             session_id,
             session_title,
@@ -403,83 +352,9 @@ class AskService:
         rows = await self._db.pool.fetch(
             """
             SELECT * FROM principal_asks
-            WHERE (status = 'pending' AND (expires_at IS NULL OR expires_at > now()))
-               OR status = 'parked'
+            WHERE status = 'pending' AND (expires_at IS NULL OR expires_at > now())
             ORDER BY created_at ASC
             """
-        )
-        return [_row_to_dict(r) for r in rows]
-
-    async def park_pending(self, *, request_id: str | None = None) -> list[dict[str, Any]]:
-        if request_id:
-            rows = await self._db.pool.fetch(
-                """
-                UPDATE principal_asks
-                SET status = 'parked',
-                    ttl_remaining_seconds = GREATEST(
-                        $2,
-                        COALESCE(EXTRACT(EPOCH FROM (expires_at - now())), $2)
-                    ),
-                    parked_at = now(),
-                    parked_expires_at = CASE
-                        WHEN max_parked_seconds IS NULL THEN NULL
-                        ELSE now() + make_interval(secs => max_parked_seconds::double precision)
-                    END,
-                    expires_at = NULL,
-                    routing_target = 'parked',
-                    metadata = COALESCE(metadata, '{}'::jsonb) || '{"was_parked": true}'::jsonb
-                WHERE id = $1 AND status = 'pending'
-                RETURNING *
-                """,
-                request_id,
-                float(DEFAULT_PARKED_FLOOR_SECONDS),
-            )
-        else:
-            rows = await self._db.pool.fetch(
-                """
-                UPDATE principal_asks
-                SET status = 'parked',
-                    ttl_remaining_seconds = GREATEST(
-                        $1,
-                        COALESCE(EXTRACT(EPOCH FROM (expires_at - now())), $1)
-                    ),
-                    parked_at = now(),
-                    parked_expires_at = CASE
-                        WHEN max_parked_seconds IS NULL THEN NULL
-                        ELSE now() + make_interval(secs => max_parked_seconds::double precision)
-                    END,
-                    expires_at = NULL,
-                    routing_target = 'parked',
-                    metadata = COALESCE(metadata, '{}'::jsonb) || '{"was_parked": true}'::jsonb
-                WHERE status = 'pending' AND (expires_at IS NULL OR expires_at > now())
-                RETURNING *
-                """,
-                float(DEFAULT_PARKED_FLOOR_SECONDS),
-            )
-        parked = [_row_to_dict(r) for r in rows]
-        for item in parked:
-            await self._notify_waiters(str(item["id"]))
-        return parked
-
-    async def unpark_all(self, *, routing_target: str | None = None) -> list[dict[str, Any]]:
-        default_ttl = float(self._cfg.routing.default_approval_ttl_seconds)
-        target = routing_target or "messenger"
-        rows = await self._db.pool.fetch(
-            """
-            UPDATE principal_asks
-            SET status = 'pending',
-                expires_at = now() + make_interval(
-                    secs => GREATEST($3, COALESCE(ttl_remaining_seconds, $1))
-                ),
-                parked_at = NULL,
-                parked_expires_at = NULL,
-                routing_target = $2
-            WHERE status = 'parked'
-            RETURNING *
-            """,
-            default_ttl,
-            target,
-            float(DEFAULT_PARKED_FLOOR_SECONDS),
         )
         return [_row_to_dict(r) for r in rows]
 
@@ -582,7 +457,7 @@ class AskService:
         form_answers: dict[str, Any] | None = None,
         resolved_by: str = "desktop",
     ) -> dict[str, Any] | None:
-        """Resolve a pending or parked ask from desktop bridge, UI, or API."""
+        """Resolve a pending ask from desktop bridge, UI, or API."""
         clean_sel = [str(o) for o in (selected_options or []) if str(o).strip()]
         ans_text = answer if answer is not None else (", ".join(clean_sel) if clean_sel else None)
         eff_form = form_answers if form_answers else None
@@ -594,10 +469,8 @@ class AskService:
                 answer = COALESCE($3, answer),
                 form_answers = COALESCE($4::jsonb, form_answers),
                 resolved_by = $5,
-                resolved_at = now(),
-                parked_at = NULL,
-                parked_expires_at = NULL
-            WHERE id = $1 AND status IN ('pending', 'parked')
+                resolved_at = now()
+            WHERE id = $1 AND status = 'pending'
             RETURNING *
             """,
             ask_id,
@@ -629,10 +502,8 @@ class AskService:
             SET status = $2,
                 selected_options = COALESCE($3::jsonb, selected_options),
                 resolved_by = $4,
-                resolved_at = now(),
-                parked_at = NULL,
-                parked_expires_at = NULL
-            WHERE id = $1 AND status IN ('pending', 'parked')
+                resolved_at = now()
+            WHERE id = $1 AND status = 'pending'
             RETURNING *
             """,
             ask_id,
@@ -664,14 +535,6 @@ class AskService:
                 resolved_by=str(current.get("resolved_by") or "ttl:finalized"),
             )
             return closed or current
-
-        if str(current.get("on_timeout") or "park") == "park":
-            parked = await self.park_pending(request_id=ask_id)
-            if parked:
-                return parked[0]
-            latest = await self.get_ask(ask_id)
-            assert latest is not None
-            return latest
 
         default_opt = current.get("default_option")
         sel = [str(default_opt)] if default_opt else None
@@ -711,9 +574,8 @@ class AskService:
             self._db.unregister_request_waiter("ask", ask_id, event)
 
     async def reap_overdue(self) -> dict[str, list[dict[str, Any]]]:
-        """Process overdue pending asks (auto-park / finalize / expire) and parked ceilings."""
+        """Process overdue pending asks (finalize multi-select votes or expire with default_option)."""
         answered: list[dict[str, Any]] = []
-        parked: list[dict[str, Any]] = []
         expired: list[dict[str, Any]] = []
 
         # 1. Multi-select pending asks with partial votes finalize as answered
@@ -739,35 +601,7 @@ class AskService:
             if self._on_resolved is not None:
                 await self._on_resolved(item)
 
-        # 2. Overdue pending asks with on_timeout='park' -> auto-park
-        park_rows = await self._db.pool.fetch(
-            """
-            UPDATE principal_asks
-            SET status = 'parked',
-                ttl_remaining_seconds = GREATEST($1, COALESCE(ttl_remaining_seconds, $2)),
-                parked_at = now(),
-                parked_expires_at = CASE
-                    WHEN max_parked_seconds IS NULL THEN NULL
-                    ELSE now() + make_interval(secs => max_parked_seconds::double precision)
-                END,
-                expires_at = NULL,
-                routing_target = 'parked',
-                metadata = COALESCE(metadata, '{}'::jsonb) || '{"was_parked": true}'::jsonb
-            WHERE status = 'pending'
-              AND expires_at IS NOT NULL
-              AND expires_at <= now()
-              AND on_timeout = 'park'
-            RETURNING *
-            """,
-            float(DEFAULT_PARKED_FLOOR_SECONDS),
-            float(self._cfg.routing.default_approval_ttl_seconds),
-        )
-        for row in park_rows:
-            item = _row_to_dict(row)
-            parked.append(item)
-            await self._notify_waiters(str(item["id"]))
-
-        # 3. Overdue pending asks with on_timeout='expire' -> expire
+        # 2. Remaining overdue pending asks expire (preserving default_option if configured)
         exp_rows = await self._db.pool.fetch(
             """
             UPDATE principal_asks
@@ -782,7 +616,6 @@ class AskService:
             WHERE status = 'pending'
               AND expires_at IS NOT NULL
               AND expires_at <= now()
-              AND on_timeout = 'expire'
             RETURNING *
             """
         )
@@ -794,30 +627,7 @@ class AskService:
             if self._on_resolved is not None:
                 await self._on_resolved(item)
 
-        # 4. Parked ceiling expiry (only when max_parked_seconds / parked_expires_at is set)
-        ceil_rows = await self._db.pool.fetch(
-            """
-            UPDATE principal_asks
-            SET status = 'expired',
-                resolved_by = 'reaper:parked_ceiling',
-                resolved_at = now(),
-                parked_at = NULL,
-                parked_expires_at = NULL
-            WHERE status = 'parked'
-              AND parked_expires_at IS NOT NULL
-              AND parked_expires_at <= now()
-            RETURNING *
-            """
-        )
-        for row in ceil_rows:
-            item = _row_to_dict(row)
-            expired.append(item)
-            await self._sync_signal_resolution(item)
-            await self._notify_waiters(str(item["id"]))
-            if self._on_resolved is not None:
-                await self._on_resolved(item)
-
-        return {"answered": answered, "parked": parked, "expired": expired}
+        return {"answered": answered, "expired": expired}
 
     async def _notify_waiters(self, ask_id: str) -> None:
         try:

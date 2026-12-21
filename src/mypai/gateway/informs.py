@@ -1,4 +1,4 @@
-"""Unified InformService: informs, typed actions, attachments, TTS, work_complete switch & flush."""
+"""Unified InformService: informs, typed actions, attachments, TTS, work_complete switch & urgency routing."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import logging
 import shlex
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any
 
 import httpx
 
@@ -30,6 +30,7 @@ from mypai.gateway.media import MediaPipeline
 from mypai.gateway.mesh_client import OmpMeshPusher, parse_caller_pid
 from mypai.gateway.presence import PrincipalPresenceState
 from mypai.gateway.schemas import (
+    AttentionUrgency,
     InformAction,
     InformDeliveryStatus,
     InformInteractionMode,
@@ -37,6 +38,7 @@ from mypai.gateway.schemas import (
     OnUnreadTimeout,
     ReadChannel,
     TargetChannel,
+    resolve_inform_urgency,
     validate_callback_url,
 )
 from mypai.gateway.workflow import parse_dagu_callback_url
@@ -164,7 +166,7 @@ def format_inform_for_messenger(inform: dict[str, Any]) -> str:
 
 
 class InformService:
-    """Manages first-class informs, work_complete switch, typed reaction actions, and flush."""
+    """Manages first-class informs, work_complete switch, typed reaction actions, and urgency routing."""
 
     def __init__(
         self,
@@ -263,6 +265,7 @@ class InformService:
         title: str | None = None,
         fields: list[tuple[str, str]] | None = None,
         tier: InformTier = "info",
+        urgency: AttentionUrgency | None = None,
         interaction_mode: InformInteractionMode = "none",
         reaction_actions: dict[str, Any] | None = None,
         follow_up: InformAction | dict[str, Any] | None = None,
@@ -301,6 +304,7 @@ class InformService:
                 return {
                     "ok": True,
                     "inform_id": item["id"],
+                    "urgency": item.get("urgency", resolve_inform_urgency(tier, urgency)),
                     "routing_target": item["routing_target"],
                     "routing_reason": item["routing_reason"],
                     "delivery_status": item["delivery_status"],
@@ -310,6 +314,7 @@ class InformService:
                 }
 
         inform_id = new_inform_id()
+        meta_payload = dict(metadata or {})
         att_records: list[AttachmentRecord] = []
         if attachments:
             att_records = await self._attachments.resolve_attachments(
@@ -320,9 +325,17 @@ class InformService:
             )
 
         has_voice = bool(voice_text and voice_text.strip())
+        call_mutes_tts = bool(has_voice and getattr(self._presence, "phone_call_active", False))
         eff_voice_note = bool(voice_note)
+        tts_synthesized = False
         tts_path: Path | None = None
-        if has_voice:
+        if has_voice and call_mutes_tts:
+            meta_payload["tts_muted_call_active"] = True
+            log.info(
+                "Suppressing Gateway voice_text TTS for inform %s while phone_call_active=True",
+                inform_id,
+            )
+        elif has_voice:
             if self._media is None:
                 raise RuntimeError("Media pipeline not configured for voice_text")
             try:
@@ -342,6 +355,7 @@ class InformService:
                 )
                 att_records.insert(0, tts_rec)
                 eff_voice_note = True
+                tts_synthesized = True
             finally:
                 if tts_path is not None:
                     try:
@@ -379,10 +393,17 @@ class InformService:
         norm_fields = [[str(k), str(v)] for k, v in (fields or [])]
         attachment_ids = [r.id for r in att_records]
 
-        # Routing & work_complete suppression
+        # Urgency resolution & work_complete suppression
+        if urgency is not None:
+            eff_urgency: AttentionUrgency = urgency
+        elif force_messenger:
+            eff_urgency = "normal"
+        else:
+            eff_urgency = resolve_inform_urgency(tier, None)
+
         eff_target_channel: TargetChannel = (
             "messenger"
-            if (force_messenger or (has_voice and target_channel == "auto"))
+            if (force_messenger or (tts_synthesized and target_channel == "auto"))
             else target_channel
         )
         if tier == "work_complete" and not await self.is_work_complete_enabled():
@@ -393,8 +414,10 @@ class InformService:
             routing_target, routing_reason = self._presence.resolve_inform_target(
                 target_channel=eff_target_channel,
                 tier=tier,
+                urgency=eff_urgency,
+                attention=self._cfg.attention,
             )
-            if routing_target == "deferred":
+            if routing_target == "attention_queue":
                 delivery_status = self._queued_status_for(
                     target_channel=eff_target_channel,
                     routing_reason=routing_reason,
@@ -403,11 +426,14 @@ class InformService:
                 delivery_status = "delivered"
 
         # Persist inform row before outbound push so message_refs and callbacks always find it
-        meta_payload = dict(metadata or {})
         eff_body = (
             body
             if body.strip()
-            else (f"[voice note] {voice_text.strip()}" if has_voice and voice_text else "")
+            else (
+                voice_text.strip()
+                if call_mutes_tts and voice_text
+                else (f"[voice note] {voice_text.strip()}" if has_voice and voice_text else "")
+            )
         )
         inform: dict[str, Any]
         if self._db is not None:
@@ -415,7 +441,7 @@ class InformService:
                 """
                 INSERT INTO principal_informs (
                     id, idempotency_key, source, caller_type, llm, session_id, session_title,
-                    tier, title, body, fields, ui_surface,
+                    tier, urgency, title, body, fields, ui_surface,
                     interaction_mode, reaction_actions, follow_up, conversation_seed,
                     attachments, link_preview, render_preview_card,
                     voice_note, view_once, no_urgent,
@@ -425,15 +451,15 @@ class InformService:
                 )
                 VALUES (
                     $1, $2, $3, $4, $5, $6, $7,
-                    $8, $9, $10, $11::jsonb, $12::jsonb,
-                    $13, $14::jsonb, $15::jsonb, $16::jsonb,
-                    $17::jsonb, $18::jsonb, $19,
-                    $20, $21, $22,
-                    $23, $24, $25, $26,
-                    $27,
-                    CASE WHEN $27::int IS NULL THEN NULL
-                         ELSE now() + make_interval(secs => $27::double precision) END,
-                    $28, $29::jsonb, $30::jsonb
+                    $8, $9, $10, $11, $12::jsonb, $13::jsonb,
+                    $14, $15::jsonb, $16::jsonb, $17::jsonb,
+                    $18::jsonb, $19::jsonb, $20,
+                    $21, $22, $23,
+                    $24, $25, $26, $27,
+                    $28,
+                    CASE WHEN $28::int IS NULL THEN NULL
+                         ELSE now() + make_interval(secs => $28::double precision) END,
+                    $29, $30::jsonb, $31::jsonb
                 )
                 RETURNING *
                 """,
@@ -445,6 +471,7 @@ class InformService:
                 session_id,
                 session_title,
                 tier,
+                eff_urgency,
                 title,
                 eff_body,
                 norm_fields,
@@ -479,6 +506,7 @@ class InformService:
                 "session_id": session_id,
                 "session_title": session_title,
                 "tier": tier,
+                "urgency": eff_urgency,
                 "title": title,
                 "body": eff_body,
                 "fields": norm_fields,
@@ -534,10 +562,11 @@ class InformService:
             else ("inform_queued" if delivery_status.startswith("queued_") else "inform"),
             source=source,
             channel=routing_target,
-            summary=f"[inform:{short_handle(inform_id)}:{tier}] {(title or eff_body)[:240]}",
+            summary=f"[inform:{short_handle(inform_id)}:{tier}:{eff_urgency}] {(title or eff_body)[:240]}",
             payload={
                 "inform_id": inform_id,
                 "tier": tier,
+                "urgency": eff_urgency,
                 "routing_target": routing_target,
                 "routing_reason": routing_reason,
                 "delivery_status": delivery_status,
@@ -553,6 +582,7 @@ class InformService:
             {
                 "inform_id": inform_id,
                 "tier": tier,
+                "urgency": eff_urgency,
                 "delivery_status": delivery_status,
                 "routing_target": routing_target,
             },
@@ -560,6 +590,7 @@ class InformService:
         return {
             "ok": True,
             "inform_id": inform_id,
+            "urgency": eff_urgency,
             "routing_target": routing_target,
             "routing_reason": routing_reason,
             "delivery_status": delivery_status,
@@ -592,7 +623,7 @@ class InformService:
     ) -> int | None:
         inform_id = str(inform["id"])
         tier = str(inform.get("tier") or "info")
-        is_alert = tier == "alert"
+        is_urgent = str(inform.get("urgency") or "") == "urgent" or tier == "alert"
         raw_fields = inform.get("fields") or []
         fields_dict = (
             {str(k): str(v) for k, v in raw_fields}
@@ -605,7 +636,7 @@ class InformService:
             fields=fields_dict,
             source=str(inform.get("source") or "api"),
             kind="inform",
-            high_risk=is_alert,
+            high_risk=is_urgent,
         )
         att_ids = [r.id for r in att_records]
         image_atts = [r for r in att_records if r.to_dict().get("is_image")]
@@ -615,11 +646,11 @@ class InformService:
             self._desktop,
             title=g_title,
             body=g_body,
-            critical=is_alert,
+            critical=is_urgent,
             app_icon=resolve_desktop_icon(
                 title=str(inform.get("title") or ""),
                 kind="inform",
-                high_risk=is_alert,
+                high_risk=is_urgent,
             ),
             actions=actions or None,
             request_id=inform_id,
@@ -794,7 +825,7 @@ class InformService:
         idempotency_key: str | None = None,
     ) -> tuple[str, InformDeliveryStatus]:
         tier = str(inform.get("tier") or "info")
-        is_alert = tier == "alert"
+        is_urgent = str(inform.get("urgency") or "") == "urgent" or tier == "alert"
         desktop_ok = False
         messenger_ok = False
 
@@ -809,11 +840,11 @@ class InformService:
             if routing_target == "desktop" and not desktop_ok:
                 # Desktop bridge failed mid-flight: fall back to messenger unless silent
                 if (not self._presence.is_messenger_silent()) or (
-                    is_alert and self._cfg.presence.high_risk_bypass_silent_hours
+                    is_urgent and self._cfg.presence.high_risk_bypass_silent_hours
                 ):
                     routing_target = "messenger"
                 else:
-                    return "deferred", "queued_desktop"
+                    return "attention_queue", "queued_desktop"
 
         if routing_target in ("messenger", "cc_both"):
             try:
@@ -1221,103 +1252,12 @@ class InformService:
 
         return {"dispatched": False, "type": act_type, "error": f"Unknown action type: {act_type}"}
 
-    async def deliver_queued(
-        self,
-        channel: Literal["desktop", "messenger"],
-        *,
-        reason: str = "flush",
-    ) -> dict[str, Any]:
-        """Auto-flush queued_desktop or queued_messenger informs respecting flush_individual_cap."""
-        if self._db is None:
-            return {"flushed": 0, "batched": False, "channel": channel, "reason": reason}
-
-        target_status = f"queued_{channel}"
-        rows = await self._db.pool.fetch(
-            """
-            UPDATE principal_informs
-            SET delivery_status = 'delivered',
-                routing_target = $2
-            WHERE id IN (
-                SELECT id FROM principal_informs
-                WHERE delivery_status = $1 AND read_at IS NULL
-                ORDER BY created_at ASC
-            )
-            RETURNING *
-            """,
-            target_status,
-            channel,
-        )
-        items = [_row_to_dict(r) for r in rows]
-        if not items:
-            return {"flushed": 0, "batched": False, "channel": channel, "reason": reason}
-
-        cap = max(1, int(self._cfg.routing.flush_individual_cap))
-        batched = len(items) > cap
-
-        if not batched:
-            for item in items:
-                att_ids = list(item.get("attachments") or [])
-                att_records = await self._attachments.get_many(att_ids) if att_ids else []
-                try:
-                    if channel == "desktop":
-                        await self._send_to_desktop(item, att_records=att_records)
-                    else:
-                        await self._send_to_messenger(item, att_records=att_records)
-                except Exception:
-                    log.warning(
-                        "Failed to flush inform %s to %s", item.get("id"), channel, exc_info=True
-                    )
-        else:
-            if channel == "desktop":
-                preview_lines = [
-                    str(it.get("title") or it.get("body") or "")[:80] for it in items[:4]
-                ]
-                body = "\n".join(f"• {ln}" for ln in preview_lines if ln)
-                g_title, g_body = format_for_desktop(
-                    title=f"{len(items)} notifications arrived",
-                    body=body or f"{len(items)} unread notifications waiting in Control Plane UI.",
-                    kind="inform",
-                    high_risk=False,
-                )
-                await send_desktop_notification_compat(
-                    self._desktop,
-                    title=g_title,
-                    body=g_body,
-                    critical=False,
-                    app_icon="dialog-information",
-                    actions=[("open_ui", "Open UI")],
-                    kind="inform",
-                )
-            else:
-                lines = [f"📬 **{len(items)} queued notifications** ({reason})"]
-                for it in items[:15]:
-                    src = it.get("source") or "gateway"
-                    t = str(it.get("title") or "").strip()
-                    b = str(it.get("body") or "").strip()
-                    lbl = f"**{t}** — {b}" if t else b
-                    lines.append(f"• `[{src}]` {lbl[:160]}")
-                if len(items) > 15:
-                    lines.append(f"• *…and {len(items) - 15} more in Control Plane UI*")
-                await self._channel.send_message("\n".join(lines), text_mode="styled")
-
-        await self._log_event(
-            event_kind="inform_flush",
-            source="informs",
-            channel=channel,
-            summary=f"[flush:{channel}] Delivered {len(items)} queued inform(s) (batched={batched}, reason={reason})",
-            payload={"count": len(items), "batched": batched, "reason": reason},
-        )
-        self._publish(
-            "informs",
-            {"action": "flush", "channel": channel, "count": len(items), "batched": batched},
-        )
-        return {"flushed": len(items), "batched": batched, "channel": channel, "reason": reason}
-
     async def escalate_unread_inform(self, inform: dict[str, Any]) -> bool:
         """Escalate an unread inform to messenger (bypassing sticky/desktop unless silent)."""
         tier = str(inform.get("tier") or "info")
+        is_urgent = str(inform.get("urgency") or "") == "urgent" or tier == "alert"
         if self._presence.is_messenger_silent() and not (
-            tier == "alert" and self._cfg.presence.high_risk_bypass_silent_hours
+            is_urgent and self._cfg.presence.high_risk_bypass_silent_hours
         ):
             return False
         att_ids = list(inform.get("attachments") or [])

@@ -170,6 +170,9 @@ class ChatRpcFormBridge:
                 mode="wait",
                 ttl_seconds=ttl_seconds,
                 idempotency_key=f"rpc-approval:{self._rpc.session_id or self._spec.name}:{req_id}",
+                tool_call_id=tool_call_id or None,
+                parent_tool_call_id=parent_tool_call_id or None,
+                plan_file_path=plan_file_path or None,
                 metadata=metadata,
                 caller_type="headless-harness",
                 llm="local",
@@ -200,7 +203,7 @@ class ChatRpcFormBridge:
             self._active_ui_tasks.pop(req_id, None)
 
     async def _handle_form_ui_request(self, req_id: str, frame: dict[str, Any]) -> None:
-        """Bridge an omp ``formDialog`` HTML <form> to ``PrincipalRoutingEngine`` (Desktop / Signal / PARKED)."""
+        """Bridge an omp ``formDialog`` HTML <form> to ``PrincipalRoutingEngine`` (Desktop / Signal / Attention Queue)."""
         try:
             html = str(frame.get("html") or "")
             parsed = parse_omp_form_html(html)
@@ -223,7 +226,7 @@ class ChatRpcFormBridge:
             )
 
             answers: dict[str, Any] = {}
-            if len(parsed.fields) == 1 or desktop_ready or target == "parked":
+            if len(parsed.fields) == 1 or desktop_ready or target == "attention_queue":
                 first = parsed.fields[0]
                 is_single = len(parsed.fields) == 1
                 question_text = (
@@ -245,7 +248,6 @@ class ChatRpcFormBridge:
                         "session": self._spec.name,
                         "rpc_ui_id": req_id,
                         "questions": [f.to_dialog_dict() for f in parsed.fields],
-                        "parked_follow_up": True,
                     },
                     caller_type="headless-harness",
                     llm="local",
@@ -292,7 +294,6 @@ class ChatRpcFormBridge:
                             "rpc_ui_id": req_id,
                             "field": fld.name,
                             "questions": [fld.to_dialog_dict()],
-                            "parked_follow_up": True,
                         },
                         caller_type="headless-harness",
                         llm="local",

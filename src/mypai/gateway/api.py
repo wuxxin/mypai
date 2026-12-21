@@ -53,17 +53,20 @@ _BRIDGE_CALLBACK_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"^/v1/approvals/[^/]+/resolve$"),
     re.compile(r"^/v1/asks/[^/]+/answer$"),
     re.compile(r"^/v1/presence/desktop$"),
+    re.compile(r"^/v1/presence/mobile$"),
     re.compile(r"^/v1/desktop/dismissed$"),
     re.compile(r"^/v1/ui/tickets$"),
 )
 
 _DUAL_TOKEN_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("GET", re.compile(r"^/v1/attachments/[^/]+$")),
+    ("POST", re.compile(r"^/v1/attachments$")),
+    ("GET", re.compile(r"^/v1/attention$")),
+    ("GET", re.compile(r"^/v1/approvals/[^/]+/plan$")),
     ("GET", re.compile(r"^/v1/presence$")),
     ("POST", re.compile(r"^/v1/presence/dnd$")),
     ("POST", re.compile(r"^/v1/informs/[^/]+/read$")),
     ("POST", re.compile(r"^/v1/informs/[^/]+/react$")),
-    ("POST", re.compile(r"^/v1/(?:park|unpark)$")),
 )
 
 

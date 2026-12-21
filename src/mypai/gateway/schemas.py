@@ -23,13 +23,14 @@ InformDeliveryStatus = Literal[
     "delivered", "queued_desktop", "queued_messenger", "suppressed", "failed"
 ]
 OnUnreadTimeout = Literal["callback", "escalate_messenger", "noop"]
-OnTimeoutPolicy = Literal["park", "expire"]
 RoutingReason = Literal[
     "desktop_present",
     "sticky_messenger",
     "channel_requested",
     "dnd_deferred",
     "silent_hours_deferred",
+    "call_hold_deferred",
+    "low_urgency_quiet",
     "alert_bypass",
     "work_complete_suppressed",
     "controller_delegated",
@@ -39,12 +40,40 @@ _RESERVED_METADATA_KEYS: frozenset[str] = frozenset(
     {
         "system_op",
         "delegation_verdict",
-        "was_parked",
         "form_answers",
         "desktop_answers",
         "approver",
     }
 )
+
+
+def resolve_inform_urgency(
+    tier: InformTier = "info",
+    urgency: AttentionUrgency | None = None,
+) -> AttentionUrgency:
+    """Resolve effective inform urgency (work_complete->low, info->low, alert->urgent)."""
+    if urgency is not None:
+        return urgency
+    if tier == "alert":
+        return "urgent"
+    return "low"
+
+
+def resolve_ask_urgency(urgency: AttentionUrgency | None = None) -> AttentionUrgency:
+    """Resolve effective ask urgency (defaults to normal)."""
+    return urgency if urgency is not None else "normal"
+
+
+def resolve_approval_urgency(
+    risk: Literal["normal", "high"] = "normal",
+    urgency: AttentionUrgency | None = None,
+) -> AttentionUrgency:
+    """Resolve effective approval urgency (risk='high' always enforces 'urgent')."""
+    if risk == "high":
+        return "urgent"
+    return urgency if urgency is not None else "normal"
+
+
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 _VALID_CALLER_TYPES = frozenset(
     {"workflow", "interactive-terminal", "headless-harness", "interactive-gui"}
@@ -221,8 +250,6 @@ class AskCreateRequest(BaseModel):
     mode: Literal["wait", "async"] = "wait"
     ttl_seconds: int | None = Field(default=None, ge=5, le=86400)
     target_channel: TargetChannel = "auto"
-    on_timeout: OnTimeoutPolicy = "park"
-    max_parked_seconds: int | None = Field(default=None, ge=60, le=30 * 86400)
     idempotency_key: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
     ui_surface: dict[str, Any] | None = None
@@ -242,11 +269,12 @@ class ApprovalCreateRequest(BaseModel):
     mode: Literal["wait", "async"] = "wait"
     ttl_seconds: int | None = Field(default=None, ge=5, le=86400)
     target_channel: TargetChannel = "auto"
-    on_timeout: OnTimeoutPolicy | None = None
-    max_parked_seconds: int | None = Field(default=None, ge=60, le=7 * 86400)
     callback_url: str | None = None
     action_hash: str | None = None
     idempotency_key: str | None = None
+    tool_call_id: str | None = None
+    parent_tool_call_id: str | None = None
+    plan_file_path: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
     ui_surface: dict[str, Any] | None = None
     caller_type: CallerType | None = None

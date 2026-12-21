@@ -1,38 +1,378 @@
-"""Principal I/O routes: informs, attachments, reactions, approvals, asks, presence, park/unpark."""
+"""Principal I/O routes: informs, attachments, reactions, approvals, asks, attention, plan preview & presence."""
 
 from __future__ import annotations
 
 import json
 import logging
+import os
+import stat
+from pathlib import Path
+from typing import Any, Literal
 
 from pydantic import ValidationError
+from starlette.datastructures import UploadFile
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
+from mypai.defaults import default_lifeos_cwd
+from mypai.gateway.config import GatewayConfig
 from mypai.gateway.context import GatewayContext
+from mypai.gateway.ids import short_handle
 from mypai.gateway.schemas import (
     ApprovalCreateRequest,
+    ApprovalPlanResponse,
     ApprovalResolveRequest,
     AskAnswerRequest,
     AskCreateRequest,
+    AttentionItemResponse,
+    AttentionQueueResponse,
+    AttentionUrgency,
     DesktopDismissedRequest,
     DesktopPresenceUpdateRequest,
     InformCreateRequest,
     InformReactRequest,
     InformReadRequest,
     ManualDndRequest,
+    MobilePresenceUpdateRequest,
     ReactionRequest,
+    resolve_approval_urgency,
+    resolve_ask_urgency,
     resolve_caller_meta,
+    resolve_inform_urgency,
     resolve_session_meta,
     strip_reserved_metadata,
 )
 
 log = logging.getLogger(__name__)
 
+PLAN_PREVIEW_MAX_BYTES = 128 * 1024  # 128 KiB cap
+_URGENCY_RANK: dict[str, int] = {"urgent": 3, "normal": 2, "low": 1}
+
+
+def _allowed_plan_static_roots(config: GatewayConfig | None = None) -> list[Path]:
+    """Return canonical resolved static roots allowed for GET /v1/approvals/{id}/plan."""
+    raw_roots: list[Path] = [
+        Path.home() / "agent-shared",
+        default_lifeos_cwd() / "WORK",
+        Path.home() / ".local" / "state" / "mypai" / "work",
+    ]
+    if config is not None:
+        raw_roots.append(config.board.local_work_root)
+        raw_roots.append(config.board.cloud_work_root)
+    seen: set[Path] = set()
+    resolved: list[Path] = []
+    for candidate in raw_roots:
+        real = Path(os.path.realpath(str(candidate.expanduser())))
+        if real not in seen:
+            seen.add(real)
+            resolved.append(real)
+    return resolved
+
+
+def resolve_allowed_plan_path(
+    raw_path: str,
+    *,
+    config: GatewayConfig | None = None,
+) -> Path:
+    """Resolve *raw_path* via ``realpath()`` and verify strict containment inside allowed roots.
+
+    Allowed roots:
+    - ``$HOME/agent-shared``
+    - ``$LIFEOS_CWD/WORK`` (and ``config.board.local_work_root``)
+    - ``~/.local/state/mypai/work`` (and ``config.board.cloud_work_root``)
+    - ``/tmp/omp-*`` (direct child directories under ``/tmp`` matching ``omp-*``)
+
+    Raises ``ValueError`` for malformed paths and ``PermissionError`` for paths/symlinks outside
+    allowed roots.
+    """
+    cleaned = raw_path.strip()
+    if not cleaned or "\x00" in cleaned:
+        raise ValueError("Invalid plan_file_path")
+
+    expanded = os.path.expanduser(os.path.expandvars(cleaned))
+    resolved = Path(os.path.realpath(expanded))
+
+    for root in _allowed_plan_static_roots(config):
+        if resolved != root and resolved.is_relative_to(root):
+            return resolved
+
+    tmp_real = Path(os.path.realpath("/tmp"))
+    if resolved != tmp_real and resolved.is_relative_to(tmp_real):
+        rel = resolved.relative_to(tmp_real)
+        if len(rel.parts) >= 2:
+            top_dir_name = rel.parts[0]
+            if top_dir_name.startswith("omp-") and len(top_dir_name) > len("omp-"):
+                top_dir = tmp_real / top_dir_name
+                if top_dir.is_dir() and not top_dir.is_symlink():
+                    return resolved
+
+    raise PermissionError("plan_file_path is outside allowed roots")
+
+
+async def read_approval_plan(
+    ctx: GatewayContext,
+    approval_id: str,
+) -> tuple[int, dict[str, Any]]:
+    """Safely read the registered plan_file_path for *approval_id* (never client-supplied)."""
+    approval = await ctx.approvals.get_approval(approval_id)
+    if approval is None:
+        return 404, {"error": "Approval not found"}
+
+    raw_plan_path = approval.get("plan_file_path")
+    if not isinstance(raw_plan_path, str) or not raw_plan_path.strip():
+        meta = approval.get("metadata")
+        if isinstance(meta, dict) and isinstance(meta.get("plan_file_path"), str):
+            raw_plan_path = meta["plan_file_path"]
+        else:
+            return 404, {"error": "Approval has no registered plan_file_path"}
+
+    try:
+        resolved = resolve_allowed_plan_path(raw_plan_path, config=ctx.config)
+    except ValueError as exc:
+        return 400, {"error": str(exc)}
+    except PermissionError as exc:
+        return 403, {"error": str(exc)}
+
+    try:
+        st = resolved.stat()
+    except OSError:
+        return 404, {"error": "Plan file not found"}
+
+    if not stat.S_ISREG(st.st_mode):
+        return 403, {"error": "Plan path is not a regular file"}
+
+    try:
+        with resolved.open("rb") as fh:
+            raw_bytes = fh.read(PLAN_PREVIEW_MAX_BYTES + 1)
+    except OSError:
+        return 404, {"error": "Unable to read plan file"}
+
+    truncated = len(raw_bytes) > PLAN_PREVIEW_MAX_BYTES
+    content = raw_bytes[:PLAN_PREVIEW_MAX_BYTES].decode("utf-8", errors="replace")
+    resp = ApprovalPlanResponse(
+        id=str(approval["id"]),
+        short_id=short_handle(str(approval["id"])),
+        plan_file_path=str(raw_plan_path.strip()),
+        content=content,
+        truncated=truncated,
+        content_type="text/markdown; charset=utf-8",
+    )
+    return 200, resp.model_dump(mode="json")
+
+
+def _norm_urgency(val: Any, fallback: AttentionUrgency = "normal") -> AttentionUrgency:
+    if val in ("low", "normal", "urgent"):
+        return val
+    return fallback
+
+
+async def build_attention_queue(
+    ctx: GatewayContext,
+    *,
+    include_informs: bool = False,
+) -> AttentionQueueResponse:
+    """Build the unified Principal Attention Queue sorted by (urgency_rank DESC, created_at ASC)."""
+    items: list[AttentionItemResponse] = []
+
+    # 1. Open approvals (status='pending')
+    open_approvals: list[dict[str, Any]] = []
+    if hasattr(ctx.approvals, "list_open_approvals"):
+        try:
+            open_approvals = await ctx.approvals.list_open_approvals()
+        except Exception:
+            open_approvals = []
+    elif hasattr(ctx.approvals, "list_active_pending"):
+        try:
+            open_approvals = await ctx.approvals.list_active_pending()
+        except Exception:
+            open_approvals = []
+
+    for ap in open_approvals:
+        if str(ap.get("status") or "pending") != "pending":
+            continue
+        ap_id = str(ap["id"])
+        raw_risk = str(ap.get("risk") or "normal")
+        eff_risk: Literal["normal", "high"] = "high" if raw_risk == "high" else "normal"
+        raw_urg = ap.get("urgency")
+        eff_urg = resolve_approval_urgency(
+            eff_risk,
+            raw_urg if raw_urg in ("low", "normal", "urgent") else None,
+        )
+        raw_meta = ap.get("metadata")
+        meta = dict(raw_meta) if isinstance(raw_meta, dict) else {}
+        items.append(
+            AttentionItemResponse(
+                id=ap_id,
+                short_id=short_handle(ap_id),
+                kind="approval",
+                urgency=eff_urg,
+                title=str(ap.get("title") or ap_id),
+                summary=str(ap.get("summary") or ""),
+                source=str(ap.get("source") or ""),
+                status="pending",
+                risk=eff_risk,
+                created_at=str(ap["created_at"]) if ap.get("created_at") else None,
+                expires_at=str(ap["expires_at"]) if ap.get("expires_at") else None,
+                tool_call_id=ap.get("tool_call_id") or meta.get("tool_call_id"),
+                parent_tool_call_id=ap.get("parent_tool_call_id")
+                or meta.get("parent_tool_call_id"),
+                plan_file_path=ap.get("plan_file_path") or meta.get("plan_file_path"),
+                metadata=meta,
+            )
+        )
+
+    # 2. Open asks (status='pending')
+    open_asks: list[dict[str, Any]] = []
+    if ctx.asks is not None and hasattr(ctx.asks, "list_open_asks"):
+        try:
+            open_asks = await ctx.asks.list_open_asks()
+        except Exception:
+            open_asks = []
+
+    for ak in open_asks:
+        if str(ak.get("status") or "pending") != "pending":
+            continue
+        ak_id = str(ak["id"])
+        raw_urg = ak.get("urgency")
+        eff_urg = resolve_ask_urgency(raw_urg if raw_urg in ("low", "normal", "urgent") else None)
+        raw_meta = ak.get("metadata")
+        meta = dict(raw_meta) if isinstance(raw_meta, dict) else {}
+        opts = [str(o) for o in (ak.get("options") or [])]
+        items.append(
+            AttentionItemResponse(
+                id=ak_id,
+                short_id=short_handle(ak_id),
+                kind="ask",
+                urgency=eff_urg,
+                title=str(ak.get("question") or ak_id),
+                summary=str(ak.get("summary") or ""),
+                source=str(ak.get("source") or ""),
+                status="pending",
+                created_at=str(ak["created_at"]) if ak.get("created_at") else None,
+                expires_at=str(ak["expires_at"]) if ak.get("expires_at") else None,
+                options=opts,
+                allow_multiple=bool(ak.get("allow_multiple", False)),
+                free_text=bool(meta.get("free_text", len(opts) < 2)),
+                metadata=meta,
+            )
+        )
+
+    # 3. Open Work-Board gates (needs_plan_approval & review)
+    board_cards: list[dict[str, Any]] = []
+    board = getattr(ctx, "board", None)
+    if board is not None and hasattr(board, "list_cards"):
+        try:
+            board_cards = await board.list_cards(limit=200)
+        except Exception:
+            board_cards = []
+    elif ctx.db is not None and hasattr(ctx.db, "list_board_cards"):
+        try:
+            board_cards = await ctx.db.list_board_cards(limit=200)
+        except Exception:
+            board_cards = []
+
+    for card in board_cards:
+        st = str(card.get("status") or "")
+        needs_plan = (
+            st == "needs_plan_approval"
+            or bool(card.get("needs_plan_approval"))
+            or (st == "planned" and not bool(card.get("plan_approved", False)))
+        )
+        is_review = st == "review"
+        if not needs_plan and not is_review:
+            continue
+        card_id = str(card["id"])
+        raw_risk = str(card.get("risk_level") or "low").lower()
+        card_urg: AttentionUrgency = "urgent" if raw_risk == "high" else "normal"
+        card_risk: Literal["normal", "high"] = "high" if raw_risk == "high" else "normal"
+        raw_meta = card.get("metadata")
+        meta = dict(raw_meta) if isinstance(raw_meta, dict) else {}
+        meta["card_status"] = st
+        if card.get("privacy_scope"):
+            meta["privacy_scope"] = card["privacy_scope"]
+        if card.get("priority") is not None:
+            meta["priority"] = card["priority"]
+        if card.get("validity"):
+            meta["validity"] = card["validity"]
+        created_val = card.get("created_at")
+        created_str = (
+            created_val.isoformat()
+            if hasattr(created_val, "isoformat")
+            else (str(created_val) if created_val else None)
+        )
+        items.append(
+            AttentionItemResponse(
+                id=card_id,
+                short_id=str(card.get("short_id") or short_handle(card_id)),
+                kind="board_plan" if needs_plan else "board_review",
+                urgency=card_urg,
+                title=str(card.get("title") or card_id),
+                summary=str(card.get("description") or "")[:400],
+                source=str(card.get("source") or "board"),
+                status=st,
+                risk=card_risk,
+                created_at=created_str,
+                plan_file_path=meta.get("plan_file_path")
+                if isinstance(meta.get("plan_file_path"), str)
+                else None,
+                metadata=meta,
+            )
+        )
+
+    # 4. Optional unread normal/urgent informs
+    if include_informs and ctx.informs is not None and hasattr(ctx.informs, "list_informs"):
+        try:
+            unread = await ctx.informs.list_informs(unread_only=True, limit=100)
+        except Exception:
+            unread = []
+        for inf in unread:
+            if inf.get("delivery_status") == "suppressed":
+                continue
+            raw_tier = str(inf.get("tier") or "info")
+            eff_tier: Literal["work_complete", "alert", "info"] = (
+                "alert"
+                if raw_tier == "alert"
+                else ("work_complete" if raw_tier == "work_complete" else "info")
+            )
+            raw_urg = inf.get("urgency")
+            eff_urg = resolve_inform_urgency(
+                eff_tier,
+                raw_urg if raw_urg in ("low", "normal", "urgent") else None,
+            )
+            if eff_urg not in ("normal", "urgent"):
+                continue
+            inf_id = str(inf["id"])
+            raw_meta = inf.get("metadata")
+            meta = dict(raw_meta) if isinstance(raw_meta, dict) else {}
+            meta["tier"] = eff_tier
+            items.append(
+                AttentionItemResponse(
+                    id=inf_id,
+                    short_id=short_handle(inf_id),
+                    kind="inform",
+                    urgency=_norm_urgency(eff_urg, "normal"),
+                    title=str(inf.get("title") or inf.get("source") or inf_id),
+                    summary=str(inf.get("body") or "")[:400],
+                    source=str(inf.get("source") or "api"),
+                    status="unread",
+                    created_at=str(inf["created_at"]) if inf.get("created_at") else None,
+                    metadata=meta,
+                )
+            )
+
+    items.sort(key=lambda it: (-_URGENCY_RANK.get(it.urgency, 2), it.created_at or ""))
+    return AttentionQueueResponse(
+        count=len(items),
+        urgent_count=sum(1 for i in items if i.urgency == "urgent"),
+        normal_count=sum(1 for i in items if i.urgency == "normal"),
+        low_count=sum(1 for i in items if i.urgency == "low"),
+        items=items,
+    )
+
 
 def build_principal_io_routes(ctx: GatewayContext) -> list[Route]:
-    """Build /v1/{informs,attachments,reactions,approvals,asks,desktop,presence,park,unpark}."""
+    """Build /v1/{informs,attachments,reactions,approvals,asks,attention,desktop,presence}."""
 
     async def create_inform(request: Request) -> JSONResponse:
         if ctx.informs is None:
@@ -76,6 +416,7 @@ def build_principal_io_routes(ctx: GatewayContext) -> list[Route]:
                 title=body.title,
                 fields=body.fields,
                 tier=body.tier,
+                urgency=body.urgency,
                 interaction_mode=body.interaction_mode,
                 reaction_actions=body.reaction_actions,
                 follow_up=body.follow_up,
@@ -122,6 +463,7 @@ def build_principal_io_routes(ctx: GatewayContext) -> list[Route]:
         payload = {
             "ok": True,
             "inform_id": result["inform_id"],
+            "urgency": result.get("urgency"),
             "routing_target": result["routing_target"],
             "routing_reason": result["routing_reason"],
             "delivery_status": result["delivery_status"],
@@ -221,6 +563,50 @@ def build_principal_io_routes(ctx: GatewayContext) -> list[Route]:
             )
         return JSONResponse(res)
 
+    async def upload_attachment(request: Request) -> JSONResponse:
+        if ctx.attachments is None:
+            return JSONResponse({"error": "Attachment store not configured"}, status_code=503)
+        try:
+            form = await request.form()
+        except Exception as exc:
+            return JSONResponse({"error": f"Invalid multipart upload: {exc}"}, status_code=422)
+        upload: UploadFile | None = None
+        candidate = form.get("file")
+        if isinstance(candidate, UploadFile):
+            upload = candidate
+        else:
+            for val in form.values():
+                if isinstance(val, UploadFile):
+                    upload = val
+                    break
+        if upload is None:
+            return JSONResponse(
+                {"error": "Multipart form field 'file' is required"}, status_code=422
+            )
+        data = await upload.read()
+        if not data:
+            return JSONResponse({"error": "Uploaded file is empty"}, status_code=422)
+        if len(data) > ctx.config.max_attachment_bytes:
+            return JSONResponse(
+                {"error": f"Attachment exceeds max size ({ctx.config.max_attachment_bytes} bytes)"},
+                status_code=413,
+            )
+        try:
+            rec = await ctx.attachments.store_bytes(
+                data,
+                owner_kind="upload",
+                owner_id=None,
+                source_channel="api",
+                filename=upload.filename,
+                mime_type=upload.content_type,
+            )
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=422)
+        return JSONResponse(
+            {"ok": True, "attachment_id": rec.id, "attachment": rec.to_dict()},
+            status_code=201,
+        )
+
     async def get_attachment(request: Request) -> Response:
         if ctx.attachments is None:
             return JSONResponse({"error": "Attachment store not configured"}, status_code=503)
@@ -294,14 +680,16 @@ def build_principal_io_routes(ctx: GatewayContext) -> list[Route]:
                     title=body.title,
                     summary=body.summary,
                     risk=body.risk,
+                    urgency=body.urgency,
                     mode=body.mode,
                     ttl_seconds=body.ttl_seconds,
                     target_channel=body.target_channel,
-                    on_timeout=body.on_timeout,
-                    max_parked_seconds=body.max_parked_seconds,
                     callback_url=body.callback_url,
                     action_hash=body.action_hash,
                     idempotency_key=idem,
+                    tool_call_id=body.tool_call_id,
+                    parent_tool_call_id=body.parent_tool_call_id,
+                    plan_file_path=body.plan_file_path,
                     metadata=clean_metadata,
                     ui_surface=body.ui_surface,
                     caller_type=eff_type,
@@ -315,14 +703,16 @@ def build_principal_io_routes(ctx: GatewayContext) -> list[Route]:
                     title=body.title,
                     summary=body.summary,
                     risk=body.risk,
+                    urgency=body.urgency,
                     mode=body.mode,
                     ttl_seconds=body.ttl_seconds,
                     target_channel=body.target_channel,
-                    on_timeout=body.on_timeout,
-                    max_parked_seconds=body.max_parked_seconds,
                     callback_url=body.callback_url,
                     action_hash=body.action_hash,
                     idempotency_key=idem,
+                    tool_call_id=body.tool_call_id,
+                    parent_tool_call_id=body.parent_tool_call_id,
+                    plan_file_path=body.plan_file_path,
                     metadata=clean_metadata,
                     ui_surface=body.ui_surface,
                     session_id=eff_sid,
@@ -336,14 +726,16 @@ def build_principal_io_routes(ctx: GatewayContext) -> list[Route]:
                 await ctx.db.insert_gateway_event(
                     event_kind="approval",
                     source=eff_source,
-                    channel=str(approval.get("routing_target") or "messenger"),
+                    channel=str(approval.get("routing_target") or "attention_queue"),
                     summary=(
                         f"[approval:{approval['id']} pending] {body.title} "
-                        f"(source={eff_source}, risk={approval.get('risk', body.risk)})"
+                        f"(source={eff_source}, risk={approval.get('risk', body.risk)}, "
+                        f"urgency={approval.get('urgency', 'normal')})"
                     ),
                     payload={
                         "approval_id": approval["id"],
                         "risk": approval.get("risk", body.risk),
+                        "urgency": approval.get("urgency", "normal"),
                         "status": "pending",
                     },
                     caller_type=eff_type,
@@ -359,8 +751,7 @@ def build_principal_io_routes(ctx: GatewayContext) -> list[Route]:
             "approvals", {"request_id": approval.get("id"), "status": approval.get("status")}
         )
         if approval.get("status") != "pending":
-            status_code = 202 if approval.get("status") == "parked" else 200
-            return JSONResponse(approval, status_code=status_code)
+            return JSONResponse(approval, status_code=200)
 
         if body.mode == "wait":
             ttl = (
@@ -386,6 +777,15 @@ def build_principal_io_routes(ctx: GatewayContext) -> list[Route]:
         if item is None:
             return JSONResponse({"error": "Not found"}, status_code=404)
         return JSONResponse(item)
+
+    async def get_approval_plan(request: Request) -> JSONResponse:
+        approval_id = request.path_params["approval_id"]
+        status_code, payload = await read_approval_plan(ctx, approval_id)
+        return JSONResponse(
+            payload,
+            status_code=status_code,
+            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+        )
 
     async def resolve_approval(request: Request) -> JSONResponse:
         approval_id = request.path_params["approval_id"]
@@ -466,11 +866,10 @@ def build_principal_io_routes(ctx: GatewayContext) -> list[Route]:
                     allow_multiple=body.allow_multiple,
                     free_text=body.free_text,
                     default_option=body.default_option,
+                    urgency=body.urgency,
                     mode=body.mode,
                     ttl_seconds=body.ttl_seconds,
                     target_channel=body.target_channel,
-                    on_timeout=body.on_timeout,
-                    max_parked_seconds=body.max_parked_seconds,
                     idempotency_key=idem,
                     metadata=meta,
                     ui_surface=ui_surface,
@@ -486,7 +885,7 @@ def build_principal_io_routes(ctx: GatewayContext) -> list[Route]:
             ctx.event_bus.publish(
                 "asks", {"request_id": res.get("id"), "status": res.get("status")}
             )
-            code = 202 if res.get("status") in ("parked", "pending") else 200
+            code = 202 if res.get("status") == "pending" else 200
             return JSONResponse(res, status_code=code)
 
         if ctx.asks is None:
@@ -499,10 +898,9 @@ def build_principal_io_routes(ctx: GatewayContext) -> list[Route]:
                 allow_multiple=body.allow_multiple,
                 free_text=body.free_text or len(body.options) < 2,
                 default_option=body.default_option,
+                urgency=body.urgency,
                 ttl_seconds=body.ttl_seconds,
                 target_channel=body.target_channel,
-                on_timeout=body.on_timeout,
-                max_parked_seconds=body.max_parked_seconds,
                 idempotency_key=idem,
                 metadata={**meta, "mode": body.mode},
                 ui_surface=ui_surface,
@@ -604,6 +1002,18 @@ def build_principal_io_routes(ctx: GatewayContext) -> list[Route]:
         ctx.event_bus.publish("asks", {"request_id": ask_id, "status": "cancelled"})
         return JSONResponse(closed)
 
+    async def get_attention(request: Request) -> JSONResponse:
+        include_informs = request.query_params.get("include_informs", "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        queue = await build_attention_queue(ctx, include_informs=include_informs)
+        return JSONResponse(
+            queue.model_dump(mode="json"),
+            headers={"Cache-Control": "no-store"},
+        )
+
     async def get_presence(_request: Request) -> JSONResponse:
         if ctx.presence is None:
             return JSONResponse({"error": "Presence state not configured"}, status_code=503)
@@ -626,6 +1036,21 @@ def build_principal_io_routes(ctx: GatewayContext) -> list[Route]:
         )
         snap = ctx.presence.snapshot()
         snap["returned_from_afk"] = returned
+        if ctx.presence.routing_signature() != before:
+            ctx.event_bus.publish("presence", snap)
+        return JSONResponse(snap)
+
+    async def update_mobile_presence(request: Request) -> JSONResponse:
+        if ctx.presence is None:
+            return JSONResponse({"error": "Presence state not configured"}, status_code=503)
+        try:
+            body = MobilePresenceUpdateRequest.model_validate(await request.json())
+        except (ValidationError, ValueError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=422)
+        before = ctx.presence.routing_signature()
+        call_changed = ctx.presence.update_mobile_state(body)
+        snap = ctx.presence.snapshot()
+        snap["call_state_changed"] = call_changed
         if ctx.presence.routing_signature() != before:
             ctx.event_bus.publish("presence", snap)
         return JSONResponse(snap)
@@ -670,48 +1095,6 @@ def build_principal_io_routes(ctx: GatewayContext) -> list[Route]:
         )
         return JSONResponse(dismissed_res)
 
-    async def park_requests(request: Request) -> JSONResponse:
-        if ctx.routing is None:
-            return JSONResponse({"error": "Routing engine not configured"}, status_code=503)
-        request_id: str | None = None
-        reason = "api"
-        note: str | None = None
-        raw = await request.body()
-        if raw.strip():
-            try:
-                data = json.loads(raw.decode("utf-8"))
-                if not isinstance(data, dict):
-                    return JSONResponse({"error": "Expected JSON object"}, status_code=422)
-            except ValueError as exc:
-                return JSONResponse({"error": str(exc)}, status_code=422)
-            if data.get("request_id"):
-                request_id = str(data["request_id"]).strip() or None
-            if data.get("reason"):
-                reason = str(data["reason"]).strip() or "api"
-            if data.get("note"):
-                note = str(data["note"]).strip() or None
-        park_res = await ctx.routing.park_pending(reason=reason, request_id=request_id, note=note)
-        ctx.event_bus.publish("approvals", {"action": "park", "request_id": request_id})
-        ctx.event_bus.publish("asks", {"action": "park", "request_id": request_id})
-        return JSONResponse(park_res)
-
-    async def unpark_requests(request: Request) -> JSONResponse:
-        if ctx.routing is None:
-            return JSONResponse({"error": "Routing engine not configured"}, status_code=503)
-        trigger = "api"
-        try:
-            body = await request.json()
-            if isinstance(body, dict) and isinstance(body.get("trigger"), str):
-                cleaned = body["trigger"].strip()
-                if cleaned:
-                    trigger = cleaned[:64]
-        except Exception:
-            pass
-        unpark_res = await ctx.routing.unpark_all(trigger=trigger)
-        ctx.event_bus.publish("approvals", {"action": "unpark", "trigger": trigger})
-        ctx.event_bus.publish("asks", {"action": "unpark", "trigger": trigger})
-        return JSONResponse(unpark_res)
-
     return [
         Route("/v1/informs", create_inform, methods=["POST"]),
         Route("/v1/informs", list_informs, methods=["GET"]),
@@ -719,11 +1102,14 @@ def build_principal_io_routes(ctx: GatewayContext) -> list[Route]:
         Route("/v1/informs/{inform_id}", delete_inform, methods=["DELETE"]),
         Route("/v1/informs/{inform_id}/read", mark_inform_read, methods=["POST"]),
         Route("/v1/informs/{inform_id}/react", react_inform, methods=["POST"]),
+        Route("/v1/attachments", upload_attachment, methods=["POST"]),
         Route("/v1/attachments/{attachment_id}", get_attachment, methods=["GET"]),
         Route("/v1/reactions", send_reaction, methods=["POST"]),
+        Route("/v1/attention", get_attention, methods=["GET"]),
         Route("/v1/approvals", create_approval, methods=["POST"]),
         Route("/v1/approvals", list_approvals, methods=["GET"]),
         Route("/v1/approvals/{approval_id}", get_approval, methods=["GET"]),
+        Route("/v1/approvals/{approval_id}/plan", get_approval_plan, methods=["GET"]),
         Route("/v1/approvals/{approval_id}/resolve", resolve_approval, methods=["POST"]),
         Route("/v1/approvals/{approval_id}", cancel_approval, methods=["DELETE"]),
         Route("/v1/asks", create_ask, methods=["POST"]),
@@ -734,7 +1120,6 @@ def build_principal_io_routes(ctx: GatewayContext) -> list[Route]:
         Route("/v1/desktop/dismissed", desktop_dismissed, methods=["POST"]),
         Route("/v1/presence", get_presence, methods=["GET"]),
         Route("/v1/presence/desktop", update_desktop_presence, methods=["POST"]),
+        Route("/v1/presence/mobile", update_mobile_presence, methods=["POST"]),
         Route("/v1/presence/dnd", set_dnd, methods=["POST"]),
-        Route("/v1/park", park_requests, methods=["POST"]),
-        Route("/v1/unpark", unpark_requests, methods=["POST"]),
     ]

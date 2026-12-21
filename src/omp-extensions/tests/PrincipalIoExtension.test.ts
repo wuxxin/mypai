@@ -147,14 +147,14 @@ describe("PrincipalIoExtension", () => {
     }
   });
 
-  test("headless ask tool routes to /v1/asks and handles PARKED async follow_up cleanly", async () => {
+  test("headless ask tool routes to /v1/asks with urgency and handles expired single-TTL cleanly", async () => {
     const calls: Array<{ path: string; body: Record<string, unknown> }> = [];
     const srv = Bun.serve({
       port: 0,
       async fetch(req) {
         const url = new URL(req.url);
         calls.push({ path: url.pathname, body: (await req.json()) as Record<string, unknown> });
-        return Response.json({ id: "PL-PARK1", status: "parked", async_follow_up: true });
+        return Response.json({ id: "AK-EXP1", status: "expired" });
       },
     });
     try {
@@ -183,8 +183,11 @@ describe("PrincipalIoExtension", () => {
           )) as { block?: boolean; reason?: string };
           expect(calls).toHaveLength(1);
           expect(calls[0].path).toBe("/v1/asks");
+          expect(calls[0].body.urgency).toBe("normal");
+          expect(calls[0].body.on_timeout).toBeUndefined();
+          expect(calls[0].body.max_parked_seconds).toBeUndefined();
           expect(out.block).toBe(true);
-          expect(out.reason).toContain("PARKED");
+          expect(out.reason).toContain("expired");
         },
       );
     } finally {
@@ -231,7 +234,7 @@ describe("PrincipalIoExtension", () => {
     }
   });
 
-  test("headless tool_approval_requested fails closed (deny) on gateway error (null) and parked->expired", async () => {
+  test("headless tool_approval_requested fails closed (deny) on gateway error (null) and expired", async () => {
     let postNum = 0;
     const srv = Bun.serve({
       port: 0,
@@ -240,10 +243,7 @@ describe("PrincipalIoExtension", () => {
         if (req.method === "POST" && url.pathname === "/v1/approvals") {
           postNum += 1;
           if (postNum === 1) return new Response("gateway down", { status: 503 });
-          return Response.json({ id: "AP-PARK-EXP", status: "parked" });
-        }
-        if (req.method === "GET" && url.pathname === "/v1/approvals/AP-PARK-EXP") {
-          return Response.json({ id: "AP-PARK-EXP", status: "expired" });
+          return Response.json({ id: "AP-EXP-2", status: "expired" });
         }
         return new Response("not found", { status: 404 });
       },
@@ -255,7 +255,6 @@ describe("PrincipalIoExtension", () => {
           PRINCIPAL_GATEWAY_TOKEN: "tok-123",
           MYPAI_PRINCIPAL_ROUTING: "1",
           MYPAI_PRINCIPAL_MODE: "headless",
-          MYPAI_PARKED_WATCH_INTERVAL_MS: "15",
           OMP_EPHEMERAL: undefined,
         },
         async () => {
@@ -275,13 +274,13 @@ describe("PrincipalIoExtension", () => {
           );
           await mock.fire(
             "tool_approval_requested",
-            { approvalId: "ap-park-2", toolName: "bash", answerable: true },
+            { approvalId: "ap-exp-2", toolName: "bash", answerable: true },
             ctx,
           );
-          await Bun.sleep(80);
+          await Bun.sleep(60);
           expect(resolved).toEqual([
             ["ap-err-1", "deny"],
-            ["ap-park-2", "deny"],
+            ["ap-exp-2", "deny"],
           ]);
         },
       );
@@ -865,34 +864,14 @@ describe("PrincipalIoExtension", () => {
     }
   });
 
-  test("escalated ask parked at TTL watches GET /v1/asks/{id} and delivers followUp once on answer", async () => {
-    let pollCount = 0;
+  test("headless tool_approval_requested forwards top-level tool_call_id, parent_tool_call_id, and plan_file_path", async () => {
+    const calls: Array<{ path: string; body: Record<string, unknown> }> = [];
     const srv = Bun.serve({
       port: 0,
       async fetch(req) {
         const url = new URL(req.url);
-        if (req.method === "POST" && url.pathname === "/v1/asks") {
-          const body = (await req.json()) as Record<string, unknown>;
-          const meta = body.metadata as Record<string, unknown>;
-          expect(meta.caller_watch).toBe(true);
-          expect(typeof meta.caller_pid).toBe("number");
-          return Response.json(
-            { id: "AK-PARK-1", status: "parked", async_follow_up: true },
-            { status: 202 },
-          );
-        }
-        if (req.method === "GET" && url.pathname === "/v1/asks/AK-PARK-1") {
-          pollCount += 1;
-          if (pollCount < 3) {
-            return Response.json({ id: "AK-PARK-1", status: "parked" });
-          }
-          return Response.json({
-            id: "AK-PARK-1",
-            status: "answered",
-            answer: "Fix right away",
-          });
-        }
-        return new Response("not found", { status: 404 });
+        calls.push({ path: url.pathname, body: (await req.json()) as Record<string, unknown> });
+        return Response.json({ id: "AP-PLAN-1", status: "approved" });
       },
     });
     try {
@@ -901,39 +880,40 @@ describe("PrincipalIoExtension", () => {
           PRINCIPAL_GATEWAY_URL: `http://127.0.0.1:${srv.port}`,
           PRINCIPAL_GATEWAY_TOKEN: "tok-123",
           MYPAI_PRINCIPAL_ROUTING: "1",
-          MYPAI_PRINCIPAL_MODE: "interactive",
-          MYPAI_TERMINAL_IDLE_ESCALATE_SECONDS: "0.05",
-          MYPAI_PARKED_WATCH_INTERVAL_MS: "15",
+          MYPAI_PRINCIPAL_MODE: "headless",
           OMP_EPHEMERAL: undefined,
         },
         async () => {
-          const followUps: Array<{ content: string; options?: { deliverAs?: string } }> = [];
-          const mock = createMockPi({
-            sendUserMessage: (content, options) => followUps.push({ content, options }),
-          });
-          const ttyCtx = { hasUI: true, sessionId: "sid-park-ask" };
-
+          const mock = createMockPi();
+          const resolved: Array<[string, string]> = [];
           await mock.fire(
-            "tool_call",
+            "tool_approval_requested",
             {
-              toolCallId: "tc-park-1",
-              toolName: "ask",
-              input: { question: "Proceed?", options: ["Fix right away", "Later"] },
+              approvalId: "ap-plan-1",
+              toolName: "exit_plan_mode",
+              toolCallId: "tc-plan-1",
+              parentToolCallId: "tc-parent-0",
+              planFilePath: "/tmp/omp-plan-123/plan.md",
+              answerable: true,
+              prompt: { full: "Approve implementation plan" },
             },
-            ttyCtx,
+            {
+              hasUI: false,
+              resolveToolApproval: (id: string, answer: string) => {
+                resolved.push([id, answer]);
+                return true;
+              },
+            },
           );
-          await mock.fire(
-            "tool_result",
-            { toolCallId: "tc-park-1", toolName: "ask", details: { timedOut: true } },
-            ttyCtx,
-          );
-
-          await Bun.sleep(160);
-          expect(pollCount).toBe(3);
-          expect(followUps).toHaveLength(1);
-          expect(followUps[0].options).toEqual({ deliverAs: "followUp" });
-          expect(followUps[0].content).toContain("AK-PARK-1");
-          expect(followUps[0].content).toContain("Fix right away");
+          await Bun.sleep(40);
+          expect(calls).toHaveLength(1);
+          expect(calls[0].path).toBe("/v1/approvals");
+          expect(calls[0].body.tool_call_id).toBe("tc-plan-1");
+          expect(calls[0].body.parent_tool_call_id).toBe("tc-parent-0");
+          expect(calls[0].body.plan_file_path).toBe("/tmp/omp-plan-123/plan.md");
+          expect(calls[0].body.on_timeout).toBeUndefined();
+          expect(calls[0].body.max_parked_seconds).toBeUndefined();
+          expect(resolved).toEqual([["ap-plan-1", "once"]]);
         },
       );
     } finally {
@@ -941,24 +921,15 @@ describe("PrincipalIoExtension", () => {
     }
   });
 
-  test("escalated ask parked then expired sends zero followUp messages", async () => {
-    let pollCount = 0;
+  test("escalated ask expired at single TTL sends zero followUp messages", async () => {
+    let postCount = 0;
     const srv = Bun.serve({
       port: 0,
       fetch(req) {
         const url = new URL(req.url);
         if (req.method === "POST" && url.pathname === "/v1/asks") {
-          return Response.json(
-            { id: "AK-EXP-1", status: "parked", async_follow_up: true },
-            { status: 202 },
-          );
-        }
-        if (req.method === "GET" && url.pathname === "/v1/asks/AK-EXP-1") {
-          pollCount += 1;
-          return Response.json({
-            id: "AK-EXP-1",
-            status: pollCount >= 2 ? "expired" : "parked",
-          });
+          postCount += 1;
+          return Response.json({ id: "AK-EXP-1", status: "expired" });
         }
         return new Response("not found", { status: 404 });
       },
@@ -971,7 +942,6 @@ describe("PrincipalIoExtension", () => {
           MYPAI_PRINCIPAL_ROUTING: "1",
           MYPAI_PRINCIPAL_MODE: "interactive",
           MYPAI_TERMINAL_IDLE_ESCALATE_SECONDS: "0.05",
-          MYPAI_PARKED_WATCH_INTERVAL_MS: "15",
           OMP_EPHEMERAL: undefined,
         },
         async () => {
@@ -992,122 +962,9 @@ describe("PrincipalIoExtension", () => {
             ttyCtx,
           );
 
-          await Bun.sleep(120);
-          expect(pollCount).toBe(2);
+          await Bun.sleep(100);
+          expect(postCount).toBe(1);
           expect(followUps).toEqual([]);
-        },
-      );
-    } finally {
-      srv.stop(true);
-    }
-  });
-
-  test("escalated approval parked does not auto-deny and resolves once when later approved", async () => {
-    let pollCount = 0;
-    const srv = Bun.serve({
-      port: 0,
-      fetch(req) {
-        const url = new URL(req.url);
-        if (req.method === "POST" && url.pathname === "/v1/approvals") {
-          return Response.json({ id: "AP-PARK-1", status: "parked" }, { status: 202 });
-        }
-        if (req.method === "GET" && url.pathname === "/v1/approvals/AP-PARK-1") {
-          pollCount += 1;
-          return Response.json({
-            id: "AP-PARK-1",
-            status: pollCount >= 3 ? "approved" : "parked",
-          });
-        }
-        return new Response("not found", { status: 404 });
-      },
-    });
-    try {
-      await withEnv(
-        {
-          PRINCIPAL_GATEWAY_URL: `http://127.0.0.1:${srv.port}`,
-          PRINCIPAL_GATEWAY_TOKEN: "tok-123",
-          MYPAI_PRINCIPAL_ROUTING: "1",
-          MYPAI_PRINCIPAL_MODE: "headless",
-          MYPAI_PARKED_WATCH_INTERVAL_MS: "15",
-          OMP_EPHEMERAL: undefined,
-        },
-        async () => {
-          const mock = createMockPi();
-          const resolved: Array<[string, string]> = [];
-          await mock.fire(
-            "tool_approval_requested",
-            { approvalId: "ap-park-wait", toolName: "bash", answerable: true },
-            {
-              hasUI: false,
-              resolveToolApproval: (id: string, answer: string) => {
-                resolved.push([id, answer]);
-                return true;
-              },
-            },
-          );
-
-          // Should still be waiting (NOT auto-denied) while parked
-          await Bun.sleep(25);
-          expect(resolved).toEqual([]);
-
-          await Bun.sleep(120);
-          expect(pollCount).toBe(3);
-          expect(resolved).toEqual([["ap-park-wait", "once"]]);
-        },
-      );
-    } finally {
-      srv.stop(true);
-    }
-  });
-
-  test("local TUI tool_approval_resolved cancels active parked approval watch cleanly", async () => {
-    let pollCount = 0;
-    const srv = Bun.serve({
-      port: 0,
-      fetch(req) {
-        const url = new URL(req.url);
-        if (req.method === "POST" && url.pathname === "/v1/approvals") {
-          return Response.json({ id: "AP-PARK-LOCAL", status: "parked" }, { status: 202 });
-        }
-        if (req.method === "GET" && url.pathname === "/v1/approvals/AP-PARK-LOCAL") {
-          pollCount += 1;
-          return Response.json({ id: "AP-PARK-LOCAL", status: "parked" });
-        }
-        return new Response("not found", { status: 404 });
-      },
-    });
-    try {
-      await withEnv(
-        {
-          PRINCIPAL_GATEWAY_URL: `http://127.0.0.1:${srv.port}`,
-          PRINCIPAL_GATEWAY_TOKEN: "tok-123",
-          MYPAI_PRINCIPAL_ROUTING: "1",
-          MYPAI_PRINCIPAL_MODE: "headless",
-          MYPAI_PARKED_WATCH_INTERVAL_MS: "15",
-          OMP_EPHEMERAL: undefined,
-        },
-        async () => {
-          const mock = createMockPi();
-          const resolved: Array<[string, string]> = [];
-          await mock.fire(
-            "tool_approval_requested",
-            { approvalId: "ap-park-local-win", toolName: "bash", answerable: true },
-            {
-              hasUI: false,
-              resolveToolApproval: (id: string, answer: string) => {
-                resolved.push([id, answer]);
-                return true;
-              },
-            },
-          );
-
-          await Bun.sleep(35);
-          const countAtCancel = pollCount;
-          await mock.fire("tool_approval_resolved", { approvalId: "ap-park-local-win" });
-          await Bun.sleep(70);
-
-          expect(pollCount).toBeLessThanOrEqual(countAtCancel + 1);
-          expect(resolved).toEqual([]);
         },
       );
     } finally {

@@ -274,9 +274,11 @@ describe("PreToolUse decisions", () => {
     });
     const prevUrl = process.env.PRINCIPAL_GATEWAY_URL;
     const prevTok = process.env.PRINCIPAL_GATEWAY_TOKEN;
+    const prevMode = process.env.MYPAI_PRINCIPAL_MODE;
     try {
       const pi = await bootAndLoad(s);
       delete process.env.MYPAI_PRINCIPAL_ROUTING;
+      delete process.env.MYPAI_PRINCIPAL_MODE;
       process.env.PRINCIPAL_GATEWAY_URL = `http://127.0.0.1:${srv.port}`;
       process.env.PRINCIPAL_GATEWAY_TOKEN = "tok-headless-ask";
       let confirmCalls = 0;
@@ -290,17 +292,31 @@ describe("PreToolUse decisions", () => {
         },
       };
       // Empty toolCallId also verifies `info.toolCallId || Date.now()` produces a non-empty suffix
-      const res = await fire(pi, "tool_call", { toolName: "bash", input: { command: "rm -rf /tmp/x" }, toolCallId: "" }, headlessCtx);
+      const res = await fire(
+        pi,
+        "tool_call",
+        {
+          toolName: "bash",
+          input: { command: "rm -rf /tmp/x", planFilePath: "/tmp/omp-x/plan.md" },
+          toolCallId: "",
+          parentToolCallId: "tc-parent-7",
+        },
+        headlessCtx,
+      );
       expect(confirmCalls).toBe(0);
       expect(res).toBeUndefined();
       expect(received).toHaveLength(1);
       expect(String(received[0].idempotency_key)).toMatch(/^omp-pretool:\d+$/);
+      expect(received[0].parent_tool_call_id).toBe("tc-parent-7");
+      expect(received[0].plan_file_path).toBe("/tmp/omp-x/plan.md");
     } finally {
       srv.stop(true);
       if (prevUrl === undefined) delete process.env.PRINCIPAL_GATEWAY_URL;
       else process.env.PRINCIPAL_GATEWAY_URL = prevUrl;
       if (prevTok === undefined) delete process.env.PRINCIPAL_GATEWAY_TOKEN;
       else process.env.PRINCIPAL_GATEWAY_TOKEN = prevTok;
+      if (prevMode === undefined) delete process.env.MYPAI_PRINCIPAL_MODE;
+      else process.env.MYPAI_PRINCIPAL_MODE = prevMode;
     }
   });
 

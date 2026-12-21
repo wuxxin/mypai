@@ -188,13 +188,12 @@ async def test_wait_mode_unblocks_via_listen_and_reaper_expires(live_db: Gateway
         assert final["status"] == "approved"
         assert final["resolved_by"] == "signal:reaction"
 
-        # Test TTL reaper on an overdue expire-policy approval
+        # Test TTL reaper on an overdue pending approval
         ap2 = await svc.create_approval(
             source="test:reaper",
             title="Stale request",
             summary="Should expire",
             mode="async",
-            on_timeout="expire",
             ttl_seconds=1,
         )
         await live_db.pool.execute(

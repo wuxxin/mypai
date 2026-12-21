@@ -609,14 +609,6 @@ document.getElementById("logout-btn").addEventListener("click", async () => {
   await postAction({}, "/ui/logout");
   window.location.href = "/ui/login";
 });
-document.getElementById("park-all-btn").addEventListener("click", async () => {
-  const res = await postAction({ action: "park" });
-  if (res) { showToast("Parked all pending requests"); loadOverview(false); }
-});
-document.getElementById("unpark-all-btn").addEventListener("click", async () => {
-  const res = await postAction({ action: "unpark" });
-  if (res) { showToast("Resumed parked requests"); loadOverview(false); }
-});
 document.getElementById("work-complete-toggle-btn").addEventListener("click", async () => {
   const nextEnabled = !(state && state.work_complete_enabled);
   const res = await postAction({ action: "toggle_work_complete", enabled: nextEnabled });

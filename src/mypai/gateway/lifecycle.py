@@ -91,27 +91,23 @@ class LifecycleEngine:
         """Run one unified lifecycle sweep across approvals, asks, informs, and timers."""
         self._tick_count += 1
         summary: dict[str, int] = {
-            "approvals_parked": 0,
             "approvals_expired": 0,
             "asks_answered": 0,
-            "asks_parked": 0,
             "asks_expired": 0,
             "informs_timed_out": 0,
-            "presence_flushes": 0,
+            "presence_timers_cleared": 0,
             "attachments_pruned": 0,
         }
 
         if self._approvals is not None:
             try:
                 ap_res = await self._approvals.reap_overdue()
-                summary["approvals_parked"] = len(ap_res.get("parked", []))
                 summary["approvals_expired"] = len(ap_res.get("expired", []))
-                if summary["approvals_parked"] or summary["approvals_expired"]:
+                if summary["approvals_expired"]:
                     self._publish(
                         "approvals",
                         {
                             "action": "lifecycle_reap",
-                            "parked": summary["approvals_parked"],
                             "expired": summary["approvals_expired"],
                         },
                     )
@@ -122,15 +118,13 @@ class LifecycleEngine:
             try:
                 ask_res = await self._asks.reap_overdue()
                 summary["asks_answered"] = len(ask_res.get("answered", []))
-                summary["asks_parked"] = len(ask_res.get("parked", []))
                 summary["asks_expired"] = len(ask_res.get("expired", []))
-                if summary["asks_answered"] or summary["asks_parked"] or summary["asks_expired"]:
+                if summary["asks_answered"] or summary["asks_expired"]:
                     self._publish(
                         "asks",
                         {
                             "action": "lifecycle_reap",
                             "answered": summary["asks_answered"],
-                            "parked": summary["asks_parked"],
                             "expired": summary["asks_expired"],
                         },
                     )
@@ -151,9 +145,9 @@ class LifecycleEngine:
 
         if self._presence is not None:
             try:
-                triggered = self._presence.check_timers()
-                summary["presence_flushes"] = len(triggered)
-                if triggered:
+                cleared = self._presence.check_timers()
+                summary["presence_timers_cleared"] = len(cleared)
+                if cleared:
                     self._publish("presence", self._presence.snapshot())
             except Exception:
                 log.warning("Lifecycle presence timer check failed", exc_info=True)

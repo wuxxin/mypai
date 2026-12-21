@@ -56,9 +56,9 @@ async def request_system_op(
         title=f"System {action}: {norm_target}",
         summary=summary,
         risk="high",
+        urgency="urgent",
         mode="async",
         ttl_seconds=config.routing.default_approval_ttl_seconds,
-        on_timeout="expire",
         metadata=meta,
     )
     return 202, {

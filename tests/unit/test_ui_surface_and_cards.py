@@ -378,7 +378,6 @@ def test_pillow_card_renderer_outputs_valid_pngs_with_exact_widths() -> None:
         open_approvals=2,
         open_asks=1,
         unread_informs=4,
-        parked_count=3,
         active_sessions=2,
         inference_label="qwen3-30b",
         dnd_active=True,
@@ -394,7 +393,6 @@ def test_pillow_card_renderer_outputs_valid_pngs_with_exact_widths() -> None:
         open_approvals=0,
         open_asks=0,
         unread_informs=0,
-        parked_count=0,
         active_sessions=1,
         inference_label="local",
         dnd_active=False,
@@ -868,7 +866,6 @@ async def test_status_pad_controller_debounce_replaces_id_and_dismissal(tmp_path
         open_approvals=1,
         open_asks=0,
         unread_informs=2,
-        parked_count=1,
         active_sessions=1,
         inference_label="local",
         dnd_active=False,
@@ -916,7 +913,6 @@ async def test_status_pad_controller_debounce_replaces_id_and_dismissal(tmp_path
         open_approvals=2,
         open_asks=1,
         unread_informs=2,
-        parked_count=1,
         active_sessions=1,
         inference_label="local",
         dnd_active=False,
@@ -942,7 +938,6 @@ async def test_status_pad_controller_debounce_replaces_id_and_dismissal(tmp_path
         open_approvals=2,
         open_asks=1,
         unread_informs=2,
-        parked_count=1,
         active_sessions=1,
         inference_label="local",
         dnd_active=True,
@@ -1016,7 +1011,6 @@ async def test_desktop_bridge_status_pad_actions_and_closed(tmp_path: Path) -> N
         open_approvals=1,
         open_asks=0,
         unread_informs=1,
-        parked_count=1,
         active_sessions=1,
         inference_label="local",
         dnd_active=False,
@@ -1082,10 +1076,9 @@ async def test_desktop_bridge_status_pad_actions_and_closed(tmp_path: Path) -> N
     assert len(opened_urls) == 1
     assert "ticket=abc" in opened_urls[0]
 
-    # 2. status_pad:unpark -> POST /v1/unpark and opens UI
-    await svc.handle_action_invoked(nid, "status_pad:unpark")
-    assert any(m == "POST" and p == "/v1/unpark" for m, p, _ in calls)
-    assert len(opened_urls) == 2
+    # 2. STATUS_PAD_ACTIONS replaces legacy status_pad:unpark with attention:open
+    assert ("attention:open", "Attention") in STATUS_PAD_ACTIONS
+    assert all(aid != "status_pad:unpark" for aid, _ in STATUS_PAD_ACTIONS)
 
     # 3. status_pad:toggle_dnd -> reads /v1/presence and toggles /v1/presence/dnd
     await svc.handle_action_invoked(nid, "status_pad:toggle_dnd")

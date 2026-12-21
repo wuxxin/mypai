@@ -109,37 +109,6 @@ async def handle_slash_command(
         await _cmd_dnd(router, text=text, arg1=arg1)
         return
 
-    if cmd == "/park":
-        if router._routing is None:
-            await router._channel.send_message(
-                "⚠️ **Parking** is not configured on this gateway.", text_mode="styled"
-            )
-            return
-        res = await router._routing.park_pending(reason="signal:/park")
-        await router._channel.send_message(
-            f"🅿️ **Parked** · {res['parked_approvals']} approval(s), {res['parked_asks']} ask(s) (TTL paused).",
-            text_mode="styled",
-        )
-        return
-
-    if cmd == "/unpark":
-        if router._routing is None:
-            await router._channel.send_message(
-                "⚠️ **Unparking** is not configured on this gateway.", text_mode="styled"
-            )
-            return
-        res = await router._routing.unpark_all(trigger="signal:/unpark")
-        if (
-            res["resumed_approvals"] == 0
-            and res["resumed_asks"] == 0
-            and res.get("flushed_informs", 0) == 0
-        ):
-            await router._channel.send_message(
-                "ℹ️ **Nothing parked** · 0 parked requests, 0 queued informs.",
-                text_mode="styled",
-            )
-        return
-
     if cmd == "/approvals":
         await _cmd_approvals(router)
         return
@@ -157,7 +126,7 @@ async def handle_slash_command(
         return
 
     await router._channel.send_message(
-        f"⚠️ **Unknown command** `{cmd}` · try `/board`, `/ps`, `/system`, `/approvals`, `/approve`, `/deny`, `/park`, `/unpark`, `/dnd`, `/status`, `/workflows`, `/abort`, `/close`, `/new`, `/queue`.",
+        f"⚠️ **Unknown command** `{cmd}` · try `/board`, `/ps`, `/system`, `/approvals`, `/approve`, `/deny`, `/dnd`, `/status`, `/workflows`, `/abort`, `/close`, `/new`, `/queue`.",
         text_mode="styled",
     )
 
@@ -228,7 +197,6 @@ async def _cmd_status(router: InboundRouter) -> None:
     open_asks: list[dict[str, Any]] = []
     if router._asks is not None and hasattr(router._asks, "list_open_asks"):
         open_asks = await router._asks.list_open_asks()
-    parked_asks = [a for a in open_asks if a.get("status") == "parked"]
     unread_informs: list[dict[str, Any]] = []
     if router._informs is not None and hasattr(router._informs, "list_informs"):
         all_unread = await router._informs.list_informs(unread_only=True, limit=50)
@@ -278,7 +246,6 @@ async def _cmd_status(router: InboundRouter) -> None:
         unread_informs=len(unread_informs),
         open_approvals=len(open_approvals),
         open_asks=len(open_asks),
-        parked_asks=len(parked_asks),
     )
     ribbon = format_status_ribbon(status_summary)
 
@@ -411,8 +378,6 @@ async def _cmd_dnd(router: InboundRouter, *, text: str, arg1: str) -> None:
         await router._channel.send_message(
             "🔔 **DND disabled** · routing active.", text_mode="styled"
         )
-        if router._routing is not None:
-            await router._routing.unpark_all(trigger="signal:/dnd-off")
         return
     dur_s: float | None = None
     if arg not in ("on", "1", "true", "yes"):
@@ -426,7 +391,7 @@ async def _cmd_dnd(router: InboundRouter, *, text: str, arg1: str) -> None:
     snap = router._presence.set_manual_dnd(True, duration_seconds=dur_s)
     suffix = f" for `{arg}`" if dur_s is not None else ""
     await router._channel.send_message(
-        f"🌙 **DND enabled**{suffix} · non-high-risk alerts deferred/parked.",
+        f"🌙 **DND enabled**{suffix} · non-urgent alerts held quietly in Attention Queue.",
         text_mode="styled",
     )
     await router._log_system_event(
@@ -441,15 +406,11 @@ async def _cmd_approvals(router: InboundRouter) -> None:
         else await router._approvals.list_active_pending()
     )
     if not items:
-        await router._channel.send_message(
-            "✅ **Approvals** · none pending or parked.", text_mode="styled"
-        )
+        await router._channel.send_message("✅ **Approvals** · none pending.", text_mode="styled")
         return
     lines = [f"📋 **Open Approvals** · {len(items)}"]
     for ap in items[:10]:
-        st_tag = (
-            "🅿️" if ap.get("status") == "parked" else ("🔴" if ap.get("risk") == "high" else "🟡")
-        )
+        st_tag = "🔴" if ap.get("risk") == "high" else "🟡"
         lines.append(f"• {st_tag} `{format_approval_badge(ap)}` {ap['title']} ({ap.get('status')})")
     await router._channel.send_message("\n".join(lines), text_mode="styled")
 

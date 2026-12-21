@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """CLI helper to request explicit approval from the principal via mypai-principal-gateway (:22085).
 
-In ``--mode wait`` (default), blocks until approved/denied/expired/parked and exits 0 only on
-``approved`` (exits 3 on denied/expired/parked/cancelled). In ``--mode async``, returns immediately
+In ``--mode wait`` (default), blocks until approved/denied/expired/cancelled and exits 0 only on
+``approved`` (exits 3 on denied/expired/cancelled). In ``--mode async``, returns immediately
 with ``id`` and ``status: "pending"``.
 """
 
@@ -58,6 +58,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Read approval summary from UTF-8 file (avoids shell quoting issues)",
     )
     parser.add_argument("--risk", choices=("normal", "high"), default="normal")
+    parser.add_argument(
+        "--urgency",
+        choices=("low", "normal", "urgent"),
+        default=None,
+        help="Optional attention urgency (risk=high always enforces urgent)",
+    )
     parser.add_argument("--mode", choices=("wait", "async"), default="wait")
     parser.add_argument(
         "--ttl-seconds",
@@ -73,17 +79,12 @@ def main(argv: list[str] | None = None) -> int:
         default="auto",
         help="Target delivery channel (default: auto)",
     )
+    parser.add_argument("--tool-call-id", default=None, help="Optional originating tool_call_id")
     parser.add_argument(
-        "--on-timeout",
-        choices=("park", "expire"),
-        default=None,
-        help="Timeout policy when wait window expires (default: park for normal, expire for high risk)",
+        "--parent-tool-call-id", default=None, help="Optional originating parent_tool_call_id"
     )
     parser.add_argument(
-        "--max-parked-seconds",
-        type=int,
-        default=None,
-        help="Optional parked ceiling in seconds before expiry",
+        "--plan-file-path", default=None, help="Optional registered plan file path for preview"
     )
     parser.add_argument("--ui-surface", default=None, help="JSON UiSurface payload")
     parser.add_argument("--callback-url", default=None, help="Async callback URL (e.g. dagu://...)")
@@ -156,10 +157,14 @@ def main(argv: list[str] | None = None) -> int:
         "callback_url": args.callback_url,
         "idempotency_key": args.idempotency_key,
     }
-    if args.on_timeout is not None:
-        payload["on_timeout"] = args.on_timeout
-    if args.max_parked_seconds is not None:
-        payload["max_parked_seconds"] = args.max_parked_seconds
+    if args.urgency is not None:
+        payload["urgency"] = args.urgency
+    if args.tool_call_id is not None:
+        payload["tool_call_id"] = args.tool_call_id
+    if args.parent_tool_call_id is not None:
+        payload["parent_tool_call_id"] = args.parent_tool_call_id
+    if args.plan_file_path is not None:
+        payload["plan_file_path"] = args.plan_file_path
     if args.action_hash is not None:
         payload["action_hash"] = args.action_hash
     if ui_surface is not None:

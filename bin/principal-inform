@@ -91,6 +91,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Inform tier (default: info)",
     )
     parser.add_argument(
+        "--urgency",
+        choices=("low", "normal", "urgent"),
+        default=None,
+        help="Optional attention urgency override (low|normal|urgent)",
+    )
+    parser.add_argument(
         "--field",
         action="append",
         default=[],
@@ -150,7 +156,6 @@ def main(argv: list[str] | None = None) -> int:
         help="Unread timeout in seconds (unread_timeout_seconds)",
     )
     parser.add_argument(
-        "--on-timeout",
         "--on-unread-timeout",
         dest="on_unread_timeout",
         choices=("callback", "escalate_messenger", "noop"),
@@ -241,6 +246,8 @@ def main(argv: list[str] | None = None) -> int:
         "attachments": args.attachment,
         "source": args.source,
     }
+    if args.urgency is not None:
+        payload["urgency"] = args.urgency
     if args.title is not None:
         payload["title"] = args.title
     if fields:

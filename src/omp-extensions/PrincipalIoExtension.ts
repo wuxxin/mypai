@@ -10,8 +10,8 @@
  *   default 90 s, 0 disables) -> escalates unanswered approvals/asks to Principal Gateway
  *   and programmatically resolves the dialog (`first answer wins`).
  * - Non-interactive / RPC / background sessions: routes notifications, tool approvals,
- *   AND `ask` tool prompts directly through :22085 (supporting Track 2 presence resolution,
- *   delegated peer-controller review, and PARKED async follow_up suspension).
+ *   AND `ask` tool prompts directly through :22085 (single-TTL pending lifecycle with
+ *   Urgency x Channel attention policy and delegated peer-controller review).
  */
 
 import {
@@ -22,8 +22,6 @@ import {
   requestPrincipalApproval,
   requestPrincipalAsk,
   terminalIdleEscalateSeconds,
-  waitForParkedApproval,
-  waitForParkedAsk,
 } from "./lib/principal-client.ts";
 
 interface ExtensionAPI {
@@ -748,6 +746,19 @@ export default function (pi: ExtensionAPI): void {
       `Approve tool call: ${toolName}`;
 
     const risk = e?.risk === "high" ? "high" : "normal";
+    const toolCallId =
+      typeof e?.toolCallId === "string" && e.toolCallId.trim() ? e.toolCallId.trim() : undefined;
+    const parentToolCallId =
+      typeof e?.parentToolCallId === "string" && e.parentToolCallId.trim()
+        ? e.parentToolCallId.trim()
+        : undefined;
+    const planFilePath =
+      (typeof e?.planFilePath === "string" && e.planFilePath.trim()
+        ? e.planFilePath.trim()
+        : undefined) ??
+      (typeof promptObj?.planFilePath === "string" && promptObj.planFilePath.trim()
+        ? promptObj.planFilePath.trim()
+        : undefined);
     const sessionId = resolveSessionId(ctx);
     const sessionTitle = resolveSessionTitle(pi, ctx);
 
@@ -768,27 +779,20 @@ export default function (pi: ExtensionAPI): void {
         summary: summary.slice(0, 1200),
         risk,
         idempotencyKey: `omp-approval:${approvalId}`,
+        toolCallId,
+        parentToolCallId,
+        planFilePath,
         sessionId,
         sessionTitle,
         metadata: {
           tool: toolName,
           approval_id: approvalId,
-          caller_watch: true,
           mode: interactive ? "interactive_escalate" : "headless",
           ...(interactive ? { idle_escalate_seconds: idleSeconds } : {}),
         },
         signal: ac.signal,
-      }).then(async (initialRes) => {
+      }).then((finalRes) => {
         try {
-          if (ac.signal.aborted || extSignal?.aborted) return;
-          let finalRes = initialRes;
-          if (
-            finalRes &&
-            (finalRes.status === "parked" || finalRes.status === "pending") &&
-            finalRes.id
-          ) {
-            finalRes = await waitForParkedApproval(finalRes.id, ac.signal);
-          }
           if (ac.signal.aborted || extSignal?.aborted) return;
           resolveFn(approvalId, finalRes?.status === "approved" ? "once" : "deny");
         } finally {
@@ -882,15 +886,6 @@ export default function (pi: ExtensionAPI): void {
       };
     }
 
-    if (res.status === "parked" || res.async_follow_up) {
-      return {
-        block: true,
-        reason:
-          `Ask request ${res.id ?? ""} is PARKED (principal away/silent hours; TTL paused). ` +
-          "Do not spin-wait; pause this branch until the answer arrives via async follow_up.",
-      };
-    }
-
     const answer = formatAskAnswer(res);
 
     if (res.status === "answered" && answer) {
@@ -952,23 +947,12 @@ export default function (pi: ExtensionAPI): void {
       metadata: {
         tool: rawName,
         tool_call_id: escalationId,
-        caller_watch: true,
         mode: "interactive_escalate",
         idle_escalate_seconds: idleSeconds,
       },
       signal: ac.signal,
-    }).then(async (initialRes) => {
+    }).then((finalRes) => {
       try {
-        if (ac.signal.aborted || !initialRes) return;
-        let finalRes: typeof initialRes | null = initialRes;
-        if (
-          (finalRes.status === "parked" ||
-            finalRes.status === "pending" ||
-            finalRes.async_follow_up) &&
-          finalRes.id
-        ) {
-          finalRes = await waitForParkedAsk(finalRes.id, ac.signal);
-        }
         if (ac.signal.aborted || !finalRes) return;
         const answer = formatAskAnswer(finalRes);
         if (finalRes.status === "answered" && answer && typeof pi.sendUserMessage === "function") {
@@ -1016,10 +1000,15 @@ export default function (pi: ExtensionAPI): void {
       e?.targetChannel === "desktop"
         ? e.targetChannel
         : undefined;
+    const urgency =
+      e?.urgency === "low" || e?.urgency === "normal" || e?.urgency === "urgent"
+        ? e.urgency
+        : undefined;
     await postPrincipalInform({
       body,
       title: typeof e?.title === "string" ? e.title : undefined,
       tier,
+      urgency,
       targetChannel,
       idempotencyKey: typeof e?.idempotencyKey === "string" ? e.idempotencyKey : undefined,
       sessionId: resolveSessionId(ctx),

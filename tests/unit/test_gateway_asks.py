@@ -144,66 +144,33 @@ class _InMemoryAskDb:
                     return dict(r)
             return None
         if s.startswith("INSERT INTO principal_asks"):
-            if "'parked'" in s and "VALUES ($1, 'ask'" in s:
-                row = {
-                    "id": args[0],
-                    "kind": "ask",
-                    "source": args[1],
-                    "question": args[2],
-                    "options": list(args[3]),
-                    "allow_multiple": args[4],
-                    "default_option": args[5],
-                    "status": "parked",
-                    "selected_options": [],
-                    "answer": None,
-                    "form_answers": None,
-                    "sent_ts": None,
-                    "channel": "parked",
-                    "idempotency_key": args[6],
-                    "metadata": dict(args[7]),
-                    "ui_surface": args[8],
-                    "ttl_remaining_seconds": args[9],
-                    "delegated_to": args[10],
-                    "delegation_verdict": args[11],
-                    "target_channel": args[12],
-                    "routing_target": "parked",
-                    "routing_reason": args[13],
-                    "on_timeout": args[14],
-                    "max_parked_seconds": args[15],
-                    "parked_expires_at": "2026-12-18T00:00:00Z" if args[15] is not None else None,
-                    "session_id": args[16],
-                    "session_title": args[17],
-                }
-            else:
-                row = {
-                    "id": args[0],
-                    "kind": "ask",
-                    "source": args[1],
-                    "question": args[2],
-                    "options": list(args[3]),
-                    "allow_multiple": args[4],
-                    "default_option": args[5],
-                    "status": "pending",
-                    "selected_options": [],
-                    "answer": None,
-                    "form_answers": None,
-                    "sent_ts": args[6],
-                    "channel": args[7],
-                    "idempotency_key": args[8],
-                    "metadata": dict(args[9]),
-                    "ui_surface": args[10],
-                    "delegated_to": args[11],
-                    "delegation_verdict": args[12],
-                    "target_channel": args[13],
-                    "routing_target": args[14],
-                    "routing_reason": args[15],
-                    "on_timeout": args[16],
-                    "max_parked_seconds": args[17],
-                    "desktop_notification_id": args[18],
-                    "session_id": args[19],
-                    "session_title": args[20],
-                    "parked_expires_at": None,
-                }
+            row = {
+                "id": args[0],
+                "kind": "ask",
+                "source": args[1],
+                "question": args[2],
+                "options": list(args[3]),
+                "allow_multiple": args[4],
+                "default_option": args[5],
+                "urgency": args[6],
+                "status": "pending",
+                "selected_options": [],
+                "answer": None,
+                "form_answers": None,
+                "sent_ts": args[7],
+                "channel": args[8],
+                "idempotency_key": args[9],
+                "metadata": dict(args[10]),
+                "ui_surface": args[11],
+                "delegated_to": args[12],
+                "delegation_verdict": args[13],
+                "target_channel": args[14],
+                "routing_target": args[15],
+                "routing_reason": args[16],
+                "desktop_notification_id": args[17],
+                "session_id": args[18],
+                "session_title": args[19],
+            }
             self.rows[row["id"]] = row
             return dict(row)
         if "SET status = 'answered'" in s and "form_answers" in s:
@@ -312,7 +279,7 @@ def test_spoiler_formatting_and_details_conversion() -> None:
 
 
 @pytest.mark.asyncio
-async def test_ask_service_uuidv7_message_refs_form_answers_and_wait_auto_park() -> None:
+async def test_ask_service_uuidv7_message_refs_form_answers_and_wait_expiry() -> None:
     cfg = GatewayConfig(bearer_token="tok")
     ch = _FakeChannel()
     db = _InMemoryAskDb()
@@ -325,16 +292,14 @@ async def test_ask_service_uuidv7_message_refs_form_answers_and_wait_auto_park()
         source="omp",
         question="Pick deployment mode?",
         options=["Fast", "Thorough"],
+        urgency="normal",
         target_channel="messenger",
         routing_reason="channel_requested",
-        on_timeout="park",
-        max_parked_seconds=None,
     )
     assert is_valid_entity_id(ask["id"], prefix=PREFIX_ASK)
     assert ask["target_channel"] == "messenger"
     assert ask["routing_reason"] == "channel_requested"
-    assert ask["on_timeout"] == "park"
-    assert ask["max_parked_seconds"] is None
+    assert ask["urgency"] == "normal"
     assert any(r["target_id"] == ask["id"] and r["channel"] == "messenger" for r in db.refs)
 
     # Answering with form_answers stores directly in form_answers column & cleans up poll
@@ -350,23 +315,12 @@ async def test_ask_service_uuidv7_message_refs_form_answers_and_wait_auto_park()
     assert len(ch.remote_deleted) == 1
     assert ("ask", ask["id"]) in db.notified
 
-    # Soft timeout on on_timeout="park" returns status="parked" to mode="wait" callers
-    ask2 = await svc.create_ask(
-        source="omp",
-        question="Auto park check?",
-        options=["A", "B"],
-        on_timeout="park",
-    )
-    waited = await svc.wait_for_resolution(ask2["id"], timeout_seconds=0.1)
-    assert waited["status"] == "parked"
-
-    # Soft timeout on on_timeout="expire" expires with default_option
+    # Single-TTL timeout expires cleanly with default_option (no parked state)
     ask3 = await svc.create_ask(
         source="omp",
         question="Expire check?",
         options=["Keep", "Drop"],
         default_option="Keep",
-        on_timeout="expire",
     )
     waited3 = await svc.wait_for_resolution(ask3["id"], timeout_seconds=0.1)
     assert waited3["status"] == "expired"
@@ -400,7 +354,6 @@ async def test_ask_service_uuidv7_message_refs_form_answers_and_wait_auto_park()
         source="omp",
         question="Any extra notes?",
         free_text=True,
-        on_timeout="expire",
         target_channel="messenger",
     )
     exp_ts = text_ask_exp["sent_ts"]

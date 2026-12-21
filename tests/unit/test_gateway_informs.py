@@ -246,35 +246,36 @@ class _InMemoryInformDb:
                 "session_id": args[5],
                 "session_title": args[6],
                 "tier": args[7],
-                "title": args[8],
-                "body": args[9],
-                "fields": args[10],
-                "ui_surface": args[11],
-                "interaction_mode": args[12],
-                "reaction_actions": dict(args[13]),
-                "follow_up": args[14],
-                "conversation_seed": args[15],
-                "attachments": list(args[16]),
-                "link_preview": args[17],
-                "render_preview_card": args[18],
-                "voice_note": args[19],
-                "view_once": args[20],
-                "no_urgent": args[21],
-                "target_channel": args[22],
-                "routing_target": args[23],
-                "routing_reason": args[24],
-                "delivery_status": args[25],
+                "urgency": args[8],
+                "title": args[9],
+                "body": args[10],
+                "fields": args[11],
+                "ui_surface": args[12],
+                "interaction_mode": args[13],
+                "reaction_actions": dict(args[14]),
+                "follow_up": args[15],
+                "conversation_seed": args[16],
+                "attachments": list(args[17]),
+                "link_preview": args[18],
+                "render_preview_card": args[19],
+                "voice_note": args[20],
+                "view_once": args[21],
+                "no_urgent": args[22],
+                "target_channel": args[23],
+                "routing_target": args[24],
+                "routing_reason": args[25],
+                "delivery_status": args[26],
                 "read_at": None,
                 "read_channel": None,
                 "reacted_emoji": None,
                 "reacted_at": None,
                 "reacted_channel": None,
-                "unread_timeout_seconds": args[26],
-                "unread_expires_at": "2026-12-17T20:00:00Z" if args[26] is not None else None,
-                "on_unread_timeout": args[27],
-                "unread_timeout_action": args[28],
+                "unread_timeout_seconds": args[27],
+                "unread_expires_at": "2026-12-17T20:00:00Z" if args[27] is not None else None,
+                "on_unread_timeout": args[28],
+                "unread_timeout_action": args[29],
                 "unread_timeout_fired_at": None,
-                "metadata": dict(args[29]),
+                "metadata": dict(args[30]),
                 "created_at": datetime.now(timezone.utc),
             }
             self.informs[row["id"]] = row
@@ -469,6 +470,7 @@ async def test_inform_work_complete_switch_four_actions_read_clearing_and_delete
             body="Tests green",
             title="CI passed",
             tier="work_complete",
+            urgency="normal",
             source="omp",
             attachments=[str(img_file)],
             interaction_mode="reactions",
@@ -548,7 +550,7 @@ async def test_inform_work_complete_switch_four_actions_read_clearing_and_delete
 
 
 @pytest.mark.asyncio
-async def test_inform_auto_flush_individual_vs_batched_cap_and_tts_voice_note(
+async def test_inform_silent_hours_quiet_queue_and_tts_voice_note(
     tmp_path: Path,
 ) -> None:
     def _tts_handler(_req: httpx.Request) -> httpx.Response:
@@ -564,7 +566,6 @@ async def test_inform_auto_flush_individual_vs_batched_cap_and_tts_voice_note(
             )
         ),
     )
-    cfg.routing.flush_individual_cap = 3
     db = _InMemoryInformDb()
     ch = _FakeChannel()
     desktop = _FakeDesktopBridge()
@@ -583,25 +584,23 @@ async def test_inform_auto_flush_individual_vs_batched_cap_and_tts_voice_note(
         media=media,
     )
     try:
-        # Silent hours active & desktop offline -> queued_messenger
+        # Silent hours active & desktop offline -> quiet Attention Queue (no auto-flush!)
         for i in range(4):
-            r = await svc.create_inform(body=f"Update {i}", title=f"Item {i}", source="dagu")
+            r = await svc.create_inform(
+                body=f"Update {i}", title=f"Item {i}", urgency="normal", source="dagu"
+            )
+            assert r["routing_target"] == "attention_queue"
             assert r["delivery_status"] == "queued_messenger"
             assert r["routing_reason"] == "silent_hours_deferred"
         assert len(ch.messages) == 0
-
-        # 4 > flush_individual_cap (3) -> batched into ONE digest message
-        flush = await svc.deliver_queued("messenger", reason="silent_hours_ended")
-        assert flush["flushed"] == 4
-        assert flush["batched"] is True
-        assert len(ch.messages) == 1
-        assert "4 queued notifications" in ch.messages[0]["text"]
+        assert not hasattr(svc, "deliver_queued")
 
         # Disable silent hours and verify TTS voice_text synthesizes & stores in AttachmentStore
         cfg.presence.messenger_silent_hours.enabled = False
         r_tts = await svc.create_inform(
             voice_text="Good morning principal",
             voice="af_heart",
+            urgency="normal",
             source="lifeos",
         )
         assert r_tts["delivery_status"] == "delivered"
@@ -609,8 +608,8 @@ async def test_inform_auto_flush_individual_vs_batched_cap_and_tts_voice_note(
         assert len(r_tts["attachment_ids"]) == 1
         rec = await store.get(r_tts["attachment_ids"][0])
         assert rec is not None and rec.mime_type == "audio/mpeg"
-        assert len(ch.messages) == 2
-        assert len(ch.messages[1]["attachments"]) == 1
+        assert len(ch.messages) == 1
+        assert len(ch.messages[0]["attachments"]) == 1
     finally:
         await svc.stop()
         await media.close()
@@ -792,6 +791,7 @@ async def test_inform_m3_rich_previews_native_flags_read_modes_and_quote_subques
             body="Check out the new dashboard.",
             fields=[("Env", "prod"), ("Version", "8.3")],
             tier="info",
+            urgency="normal",
             target_channel="messenger",
             link_preview={
                 "url": "https://example.org/release",
@@ -844,7 +844,7 @@ async def test_inform_m3_rich_previews_native_flags_read_modes_and_quote_subques
         # 3. inform_read_action='react' sends ✅ reaction on Desktop/UI mark_read
         cfg.signal.inform_read_action = "react"
         inf_react = await svc.create_inform(
-            body="React read mode", target_channel="messenger", source="omp"
+            body="React read mode", urgency="normal", target_channel="messenger", source="omp"
         )
         react_ts = ch.messages[-1]["ts"]
         await svc.mark_read(inf_react["inform_id"], read_channel="desktop")
@@ -853,7 +853,7 @@ async def test_inform_m3_rich_previews_native_flags_read_modes_and_quote_subques
         # 4. inform_read_action='none' skips Signal sync completely
         cfg.signal.inform_read_action = "none"
         inf_none = await svc.create_inform(
-            body="No read sync", target_channel="messenger", source="omp"
+            body="No read sync", urgency="normal", target_channel="messenger", source="omp"
         )
         edits_before = len(ch.edited)
         reacts_before = len(ch.reactions)

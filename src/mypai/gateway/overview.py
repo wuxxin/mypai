@@ -111,7 +111,6 @@ def compute_status_summary(
     unread_informs: int = 0,
     open_approvals: int = 0,
     open_asks: int = 0,
-    parked_asks: int = 0,
 ) -> dict[str, int]:
     """Compute canonical status counts shared across /v1/overview, :22085/ui, and Signal /status."""
     running = 0
@@ -134,7 +133,6 @@ def compute_status_summary(
         "unread_informs": int(unread_informs),
         "open_approvals": int(open_approvals),
         "open_asks": int(open_asks),
-        "parked_asks": int(parked_asks),
     }
 
 
@@ -560,7 +558,6 @@ async def build_overview(
             open_asks = await asks.list_open_asks()
         except Exception:
             open_asks = []
-    parked_asks = [a for a in open_asks if a.get("status") == "parked"]
 
     recent_informs: list[dict[str, Any]] = []
     work_complete_enabled = bool(config.routing.work_complete_enabled)
@@ -702,7 +699,7 @@ async def build_overview(
             }
         )
 
-    # Combine pending & parked approvals + asks into one clean view
+    # Combine open pending approvals + asks into one clean view
     open_requests: list[dict[str, Any]] = []
     for ap in open_approvals:
         open_requests.append(
@@ -711,9 +708,14 @@ async def build_overview(
                 "kind": "approval",
                 "status": ap.get("status", "pending"),
                 "risk": ap.get("risk", "normal"),
+                "urgency": ap.get("urgency")
+                or ("urgent" if ap.get("risk") == "high" else "normal"),
                 "source": ap.get("source", ""),
                 "title": ap.get("title", ""),
                 "summary": ap.get("summary", ""),
+                "tool_call_id": ap.get("tool_call_id"),
+                "parent_tool_call_id": ap.get("parent_tool_call_id"),
+                "plan_file_path": ap.get("plan_file_path"),
                 "ui_surface": ap.get("ui_surface"),
                 "llm": (ap.get("metadata") or {}).get("llm")
                 if isinstance(ap.get("metadata"), dict)
@@ -725,8 +727,6 @@ async def build_overview(
                 "routing_reason": ap.get("routing_reason"),
                 "delegated_to": ap.get("delegated_to"),
                 "expires_at": ap.get("expires_at"),
-                "parked_expires_at": ap.get("parked_expires_at"),
-                "ttl_remaining_seconds": ap.get("ttl_remaining_seconds"),
                 "created_at": ap.get("created_at"),
             }
         )
@@ -737,6 +737,7 @@ async def build_overview(
                 "kind": ak.get("kind") or "ask",
                 "status": ak.get("status", "pending"),
                 "risk": "normal",
+                "urgency": ak.get("urgency") or "normal",
                 "source": ak.get("source", ""),
                 "title": ak.get("question", ""),
                 "summary": ak.get("summary", ""),
@@ -753,15 +754,13 @@ async def build_overview(
                 "routing_reason": ak.get("routing_reason"),
                 "delegated_to": ak.get("delegated_to"),
                 "expires_at": ak.get("expires_at"),
-                "parked_expires_at": ak.get("parked_expires_at"),
-                "ttl_remaining_seconds": ak.get("ttl_remaining_seconds"),
                 "created_at": ak.get("created_at"),
             }
         )
 
     # Collect last 15 resolved approvals & asks for Recent History
     recent_history: list[dict[str, Any]] = []
-    _open_statuses = {"pending", "parked"}
+    _open_statuses = {"pending"}
     if hasattr(approvals, "list_approvals"):
         try:
             all_aps = await approvals.list_approvals()
@@ -936,10 +935,14 @@ async def build_overview(
         unread_informs=len(unread_informs),
         open_approvals=len(open_approvals),
         open_asks=len(open_asks),
-        parked_asks=len(parked_asks),
     )
     status_ribbon = format_status_ribbon(status_summary)
     presence_snap = presence.snapshot(now) if presence is not None else {}
+    mobile_presence = (
+        presence.mobile_snapshot()
+        if presence is not None and hasattr(presence, "mobile_snapshot")
+        else {}
+    )
 
     raw_board_cards: list[dict[str, Any]] = []
     if db is not None and hasattr(db, "list_board_cards"):
@@ -969,6 +972,7 @@ async def build_overview(
         "inference_host": inference_host,
         "inference_router": inference_router,
         "mobile_devices": mobile_devices,
+        "mobile_presence": mobile_presence,
     }
 
     return {
@@ -984,6 +988,7 @@ async def build_overview(
         "inference": inference,
         "host": host_payload,
         "presence": presence_snap,
+        "mobile_presence": mobile_presence,
         "last_interaction_channel": presence.last_interaction_channel
         if presence is not None
         else "desktop",
@@ -991,7 +996,6 @@ async def build_overview(
         "agents": agents,
         "informs": recent_informs,
         "asks": open_asks,
-        "parked_asks": parked_asks,
         "approvals": open_approvals,
         "open_requests": open_requests,
         "recent_history": recent_history,

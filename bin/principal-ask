@@ -71,6 +71,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Include a free-text answer input (automatic when no --option is given)",
     )
     parser.add_argument("--default", dest="default_option", default=None, help="Default on timeout")
+    parser.add_argument(
+        "--urgency",
+        choices=("low", "normal", "urgent"),
+        default="normal",
+        help="Attention urgency level (default: normal)",
+    )
     parser.add_argument("--mode", choices=("wait", "async"), default="wait")
     parser.add_argument(
         "--ttl-seconds",
@@ -85,18 +91,6 @@ def main(argv: list[str] | None = None) -> int:
         choices=("auto", "messenger", "desktop"),
         default="auto",
         help="Target delivery channel (default: auto)",
-    )
-    parser.add_argument(
-        "--on-timeout",
-        choices=("park", "expire"),
-        default="park",
-        help="Timeout policy when wait window expires (default: park)",
-    )
-    parser.add_argument(
-        "--max-parked-seconds",
-        type=int,
-        default=None,
-        help="Optional parked ceiling in seconds before expiry",
     )
     parser.add_argument("--ui-surface", default=None, help="JSON UiSurface payload")
     parser.add_argument("-k", "--idempotency-key", default=None, help="Idempotency key")
@@ -171,14 +165,12 @@ def main(argv: list[str] | None = None) -> int:
         "allow_multiple": bool(args.multi),
         "free_text": bool(args.free_text or not options),
         "default_option": args.default_option,
+        "urgency": args.urgency,
         "mode": args.mode,
         "ttl_seconds": args.ttl_seconds,
         "target_channel": args.target_channel,
-        "on_timeout": args.on_timeout,
         "idempotency_key": args.idempotency_key,
     }
-    if args.max_parked_seconds is not None:
-        payload["max_parked_seconds"] = args.max_parked_seconds
     if ui_surface is not None:
         payload["ui_surface"] = ui_surface
     caller_type = os.environ.get("MYPAI_CALLER_TYPE", "").strip()

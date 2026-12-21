@@ -329,11 +329,8 @@ async def test_d1_3_d1_6_d1_7_unpark_asks_only_public_verdict_and_idempotency(
         desktop_bridge=desktop,
     )
 
-    # D1-3: unpark with 0 approvals and 1 ask on desktop must not raise UnboundLocalError
-    res = await routing.unpark_all(trigger="desktop_return")
-    assert res["resumed_approvals"] == 0
-    assert res["resumed_asks"] == 1
-    assert desktop.send_notification.await_count >= 1
+    # Phase 12: unpark_all is purged (single-TTL pending lifecycle only)
+    assert not hasattr(routing, "unpark_all")
 
     # D1-6: to_public_dict() strips raw
     v = ControllerVerdict(

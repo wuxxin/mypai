@@ -1,28 +1,36 @@
-"""Principal presence state: desktop availability, sticky messenger, silent hours, DND & auto-flush."""
+"""Principal presence state: desktop & mobile availability, sticky messenger, silent hours, DND & urgency routing."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
-from mypai.gateway.config import PresenceConfig
-from mypai.gateway.schemas import InformTier, RoutingReason, TargetChannel
+from mypai.gateway.config import AttentionPolicyConfig, PresenceConfig
+from mypai.gateway.schemas import (
+    AttentionUrgency,
+    CallHoldWriter,
+    CallState,
+    InformTier,
+    MobilePresenceUpdateRequest,
+    RoutingReason,
+    TargetChannel,
+    resolve_approval_urgency,
+    resolve_inform_urgency,
+)
 from mypai.rpc.process import iso_utc
 
 log = logging.getLogger(__name__)
 
-InformTarget = Literal["desktop", "messenger", "cc_both", "deferred"]
-InteractiveTarget = Literal["desktop", "messenger", "cc_both", "parked"]
+InformTarget = Literal["desktop", "messenger", "cc_both", "attention_queue"]
+InteractiveTarget = Literal["desktop", "messenger", "cc_both", "attention_queue"]
 InteractionChannel = Literal["desktop", "messenger"]
-PresenceReturnCallback = Callable[[str], Awaitable[Any]]
-PresenceFlushCallback = Callable[[InteractionChannel, str], Awaitable[Any]]
 
-# Snapshot fields that change only when a routing decision input flips.
+# Snapshot fields that change only when a routing decision input or mobile telemetry flips.
 ROUTING_SIGNATURE_KEYS: tuple[str, ...] = (
     "preferred_channel",
     "last_interaction_channel",
@@ -35,6 +43,12 @@ ROUTING_SIGNATURE_KEYS: tuple[str, ...] = (
     "burst_dnd",
     "in_silent_hours",
     "messenger_silent",
+    "lan_reachable",
+    "battery_level",
+    "battery_charging",
+    "phone_call_active",
+    "call_state",
+    "device_name",
     "inform_target",
     "interactive_target",
 )
@@ -56,20 +70,20 @@ def _normalize_interaction_channel(channel: str) -> InteractionChannel:
 
 
 class PrincipalPresenceState:
-    """Tracks desktop availability, sticky interaction channel, silent hours, DND, and auto-flush."""
+    """Tracks desktop & mobile availability, sticky interaction channel, silent hours, DND, and urgency routing."""
 
     def __init__(
         self,
         config: PresenceConfig,
         *,
         db: Any = None,
-        on_presence_return: PresenceReturnCallback | None = None,
-        on_auto_flush: PresenceFlushCallback | None = None,
+        attention: AttentionPolicyConfig | None = None,
+        call_hold_writer: CallHoldWriter | None = None,
     ) -> None:
         self._cfg = config
         self._db = db
-        self._on_presence_return = on_presence_return
-        self._on_auto_flush = on_auto_flush
+        self._attention = attention or AttentionPolicyConfig()
+        self._call_hold_writer: CallHoldWriter | None = call_hold_writer
 
         self.last_messenger_input_at: datetime | None = None
         self.last_desktop_active_at: datetime | None = None
@@ -86,27 +100,36 @@ class PrincipalPresenceState:
         self.burst_dnd_until: datetime | None = None
         self._messenger_outbound_ts: deque[datetime] = deque()
 
+        # GSConnect mobile presence & telephony state
+        self.mobile_available: bool = False
+        self.mobile_connected_count: int = 0
+        self.lan_reachable: bool = False
+        self.mobile_device_id: str | None = None
+        self.device_name: str | None = None
+        self.battery_level: int | None = None
+        self.battery_charging: bool | None = None
+        self.phone_call_active: bool = False
+        self.call_state: CallState = "idle"
+        self.call_id: str | None = None
+        self.mobile_updated_at: datetime | None = None
+
         self._desktop_was_available: bool = False
         self._was_in_silent_hours: bool = self.is_in_silent_hours()
-        self._return_task: asyncio.Task[None] | None = None
-        self._burst_expiry_task: asyncio.Task[None] | None = None
-        self._manual_dnd_expiry_task: asyncio.Task[None] | None = None
         self._bg_tasks: set[asyncio.Task[Any]] = set()
 
     def set_db(self, db: Any) -> None:
         self._db = db
 
-    def set_return_callback(self, callback: PresenceReturnCallback | None) -> None:
-        self._on_presence_return = callback
+    def set_attention_policy(self, attention: AttentionPolicyConfig) -> None:
+        self._attention = attention
 
-    def set_flush_callback(self, callback: PresenceFlushCallback | None) -> None:
-        self._on_auto_flush = callback
+    def set_call_hold_writer(self, writer: CallHoldWriter | None) -> None:
+        self._call_hold_writer = writer
 
     def _spawn_bg(self, coro: Awaitable[Any], *, name: str) -> None:
         try:
             asyncio.get_running_loop()
         except RuntimeError:
-            # Close coroutine cleanly if invoked outside a running loop (sync unit tests)
             close_fn = getattr(coro, "close", None)
             if callable(close_fn):
                 close_fn()
@@ -159,8 +182,6 @@ class PrincipalPresenceState:
                 if saved_dnd["enabled"] and (until_dt is None or until_dt > now):
                     self.manual_dnd = True
                     self.manual_dnd_until = until_dt
-                    if until_dt is not None:
-                        self._schedule_manual_dnd_expiry((until_dt - now).total_seconds())
                 else:
                     self.manual_dnd = False
                     self.manual_dnd_until = None
@@ -176,26 +197,12 @@ class PrincipalPresenceState:
 
         self._spawn_bg(_write(), name=f"presence-persist-{key}")
 
-    def _trigger_flush(self, channel: InteractionChannel, reason: str) -> None:
-        if self._on_auto_flush is None:
-            return
-        cb = self._on_auto_flush
-        self._spawn_bg(cb(channel, reason), name=f"presence-flush-{channel}-{reason}")
-
     async def stop(self) -> None:
-        tasks: list[asyncio.Task[Any]] = [
-            t
-            for t in (self._return_task, self._burst_expiry_task, self._manual_dnd_expiry_task)
-            if t is not None and not t.done()
-        ]
-        tasks.extend(t for t in list(self._bg_tasks) if not t.done())
+        tasks: list[asyncio.Task[Any]] = [t for t in list(self._bg_tasks) if not t.done()]
         for task in tasks:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
-        self._return_task = None
-        self._burst_expiry_task = None
-        self._manual_dnd_expiry_task = None
         self._bg_tasks.clear()
 
     def _now(self, now: datetime | None) -> datetime:
@@ -321,7 +328,6 @@ class PrincipalPresenceState:
             self.burst_dnd_until = (
                 max(self.burst_dnd_until, until) if self.burst_dnd_until is not None else until
             )
-            self._schedule_burst_dnd_expiry(cfg.dnd_minutes * 60.0)
             log.warning(
                 "Messenger burst DND engaged for %.1fm (> %d outbound msgs in %.1fm; until %s)",
                 cfg.dnd_minutes,
@@ -332,87 +338,22 @@ class PrincipalPresenceState:
             return True
         return False
 
-    def _schedule_burst_dnd_expiry(self, delay_seconds: float) -> None:
-        if self._on_presence_return is None and self._on_auto_flush is None:
-            return
-        try:
-            asyncio.get_running_loop()
-        except RuntimeError:
-            return
-        if self._burst_expiry_task is not None and not self._burst_expiry_task.done():
-            self._burst_expiry_task.cancel()
-
-        async def _expire() -> None:
-            try:
-                if delay_seconds > 0:
-                    await asyncio.sleep(delay_seconds)
-                cur = self._now(None)
-                self._clear_expired_dnd(cur)
-                if not self.is_messenger_silent(cur):
-                    if self._on_auto_flush is not None:
-                        await self._on_auto_flush("messenger", "burst_dnd_expired")
-                    if self._on_presence_return is not None:
-                        await self._on_presence_return("burst_dnd_expired")
-            except asyncio.CancelledError:
-                return
-            except Exception:
-                log.warning("Burst-DND expiry callback failed", exc_info=True)
-
-        self._burst_expiry_task = asyncio.create_task(_expire(), name="presence-burst-dnd-expiry")
-
-    def _schedule_manual_dnd_expiry(self, delay_seconds: float) -> None:
-        if self._on_auto_flush is None and self._on_presence_return is None:
-            return
-        try:
-            asyncio.get_running_loop()
-        except RuntimeError:
-            return
-        if self._manual_dnd_expiry_task is not None and not self._manual_dnd_expiry_task.done():
-            self._manual_dnd_expiry_task.cancel()
-
-        async def _expire() -> None:
-            try:
-                if delay_seconds > 0:
-                    await asyncio.sleep(delay_seconds)
-                cur = self._now(None)
-                self._clear_expired_dnd(cur)
-                if not self.is_messenger_silent(cur) and self._on_auto_flush is not None:
-                    await self._on_auto_flush("messenger", "manual_dnd_expired")
-                if self.is_desktop_available(cur) and self._on_auto_flush is not None:
-                    await self._on_auto_flush("desktop", "manual_dnd_expired")
-                if self._on_presence_return is not None:
-                    await self._on_presence_return("manual_dnd_expired")
-            except asyncio.CancelledError:
-                return
-            except Exception:
-                log.warning("Manual-DND expiry callback failed", exc_info=True)
-
-        self._manual_dnd_expiry_task = asyncio.create_task(
-            _expire(), name="presence-manual-dnd-expiry"
-        )
-
-    def check_timers(self, now: datetime | None = None) -> list[tuple[InteractionChannel, str]]:
-        """Check for expired DND timers or silent-hours lift; trigger async auto-flush callbacks."""
+    def check_timers(self, now: datetime | None = None) -> list[str]:
+        """Clear expired DND timers or track silent-hours transitions (zero auto-flush)."""
         cur = self._now(now)
         manual_expired, burst_expired = self._clear_expired_dnd(cur)
         in_silent = self.is_in_silent_hours(cur)
         silent_lifted = self._was_in_silent_hours and not in_silent
         self._was_in_silent_hours = in_silent
 
-        triggered: list[tuple[InteractionChannel, str]] = []
+        cleared: list[str] = []
         if manual_expired:
-            if not self.is_messenger_silent(cur):
-                triggered.append(("messenger", "manual_dnd_expired"))
-            if self.is_desktop_available(cur):
-                triggered.append(("desktop", "manual_dnd_expired"))
-        if burst_expired and not self.is_messenger_silent(cur):
-            triggered.append(("messenger", "burst_dnd_expired"))
-        if silent_lifted and not self.is_messenger_silent(cur):
-            triggered.append(("messenger", "silent_hours_ended"))
-
-        for ch, reason in triggered:
-            self._trigger_flush(ch, reason)
-        return triggered
+            cleared.append("manual_dnd_expired")
+        if burst_expired:
+            cleared.append("burst_dnd_expired")
+        if silent_lifted:
+            cleared.append("silent_hours_ended")
+        return cleared
 
     def set_manual_dnd(
         self,
@@ -422,35 +363,21 @@ class PrincipalPresenceState:
         now: datetime | None = None,
     ) -> dict[str, Any]:
         cur = self._now(now)
-        was_silent_dnd = self.manual_dnd or self.burst_dnd
         self.manual_dnd = enabled
         if enabled and duration_seconds is not None and duration_seconds > 0:
             self.manual_dnd_until = cur + timedelta(seconds=duration_seconds)
-            self._schedule_manual_dnd_expiry(duration_seconds)
         else:
             self.manual_dnd_until = None
-            if self._manual_dnd_expiry_task is not None and not self._manual_dnd_expiry_task.done():
-                self._manual_dnd_expiry_task.cancel()
-                self._manual_dnd_expiry_task = None
         if not enabled:
             # Explicit /dnd off clears burst auto-DND too so the principal always has full override
             self.burst_dnd = False
             self.burst_dnd_until = None
             self._messenger_outbound_ts.clear()
-            if self._burst_expiry_task is not None and not self._burst_expiry_task.done():
-                self._burst_expiry_task.cancel()
-                self._burst_expiry_task = None
 
         self._persist_state(
             STATE_KEY_MANUAL_DND,
             {"enabled": self.manual_dnd, "until": iso_utc(self.manual_dnd_until)},
         )
-
-        if was_silent_dnd and not enabled:
-            if not self.is_messenger_silent(cur):
-                self._trigger_flush("messenger", "manual_dnd_off")
-            if self.is_desktop_available(cur):
-                self._trigger_flush("desktop", "manual_dnd_off")
         return self.snapshot(cur)
 
     def update_desktop_state(
@@ -466,7 +393,6 @@ class PrincipalPresenceState:
         """Update desktop state from mypai-desktop-bridge. Returns True on AFK -> active flip."""
         cur = self._now(now)
         was_available = self._desktop_was_available
-        was_dnd = self.desktop_dnd
 
         self.desktop_bridge_connected = bool(connected)
         self.desktop_active = bool(active)
@@ -479,175 +405,219 @@ class PrincipalPresenceState:
             self.last_desktop_active_at = cur
 
         self._desktop_was_available = now_available
-        dnd_lifted = was_dnd and (not self.desktop_dnd) and now_available
-        returned = (not was_available) and now_available
+        return (not was_available) and now_available
 
-        if dnd_lifted:
-            self._trigger_flush("desktop", "desktop_dnd_off")
-        if returned:
-            self._schedule_presence_return("desktop_active")
-        elif not now_available and self._return_task is not None and not self._return_task.done():
-            self._return_task.cancel()
-            self._return_task = None
-        return returned
+    def update_mobile_state(
+        self,
+        payload: MobilePresenceUpdateRequest,
+        *,
+        now: datetime | None = None,
+    ) -> bool:
+        """Update GSConnect mobile presence and synchronize Pulse v10 call-hold flag.
 
-    def _schedule_presence_return(self, reason: str) -> None:
-        if self._on_presence_return is None and self._on_auto_flush is None:
-            return
-        try:
-            asyncio.get_running_loop()
-        except RuntimeError:
-            return
-        if self._return_task is not None and not self._return_task.done():
-            self._return_task.cancel()
-        delay = float(self._cfg.desktop_return_debounce_seconds)
+        Returns True when ``phone_call_active`` changed state.
+        """
+        cur = self._now(now)
+        prev_call_active = self.phone_call_active
+        prev_call_id = self.call_id
 
-        async def _debounced() -> None:
+        self.mobile_available = bool(payload.available)
+        self.mobile_connected_count = max(0, int(payload.connected_count))
+        self.lan_reachable = bool(payload.lan_reachable)
+        self.mobile_device_id = payload.device_id
+        self.device_name = payload.device_name
+        self.battery_level = payload.battery_level
+        self.battery_charging = payload.battery_charging
+        self.phone_call_active = bool(payload.phone_call_active)
+        self.call_state = payload.call_state
+        self.call_id = payload.call_id if self.phone_call_active else None
+        self.mobile_updated_at = cur
+
+        call_changed = self.phone_call_active != prev_call_active
+        should_sync_writer = call_changed or (
+            self.phone_call_active and self.call_id != prev_call_id
+        )
+        if should_sync_writer and self._call_hold_writer is not None:
             try:
-                if delay > 0:
-                    await asyncio.sleep(delay)
-                if self.is_desktop_available():
-                    if self._on_presence_return is not None:
-                        await self._on_presence_return(reason)
-                    elif self._on_auto_flush is not None:
-                        await self._on_auto_flush("desktop", reason)
-            except asyncio.CancelledError:
-                return
+                self._call_hold_writer.set_call_active(
+                    self.phone_call_active,
+                    call_id=self.call_id,
+                )
             except Exception:
-                log.warning("Presence-return callback failed", exc_info=True)
-
-        self._return_task = asyncio.create_task(_debounced(), name="presence-return-debounce")
+                log.warning("Failed to update Pulse call-hold flag", exc_info=True)
+        return call_changed
 
     def _defer_reason(self, cur: datetime) -> RoutingReason:
         if self.is_in_silent_hours(cur) and not self.manual_dnd and not self.burst_dnd:
             return "silent_hours_deferred"
         return "dnd_deferred"
 
+    def _resolve_attention_target(
+        self,
+        *,
+        target_channel: TargetChannel,
+        urgency: AttentionUrgency,
+        attention: AttentionPolicyConfig | None = None,
+        now: datetime | None = None,
+    ) -> tuple[InteractiveTarget, RoutingReason]:
+        """Apply the Urgency x Channel Policy Matrix against current desktop/mobile/silent state."""
+        cur = self._now(now)
+        policy = attention or self._attention
+        rule = policy.rule_for(urgency)
+
+        # Low urgency (or rules with both interruptions disabled): quiet Attention Queue only
+        if not rule.interrupt_desktop and not rule.interrupt_messenger:
+            return "attention_queue", "low_urgency_quiet"
+
+        desktop_raw_ok = self.is_desktop_available(cur)
+        desktop_unlocked = (
+            self.desktop_bridge_connected and self.desktop_active and not self.desktop_locked
+        )
+        call_suppresses_normal = (
+            self.phone_call_active and self._cfg.call_hold_suppress_desktop_normal
+        )
+        messenger_silent = self.is_messenger_silent(cur)
+        bypass_silent = rule.bypass_dnd_and_silent and self._cfg.high_risk_bypass_silent_hours
+
+        desktop_normal_ok = rule.interrupt_desktop and desktop_raw_ok and not call_suppresses_normal
+        desktop_urgent_ok = rule.interrupt_desktop and (
+            desktop_raw_ok or (rule.bypass_dnd_and_silent and desktop_unlocked)
+        )
+        messenger_normal_ok = rule.interrupt_messenger and not messenger_silent
+        messenger_urgent_ok = rule.interrupt_messenger and ((not messenger_silent) or bypass_silent)
+
+        is_urgent_rule = rule.cc_both or rule.bypass_dnd_and_silent
+
+        if target_channel == "desktop":
+            if not rule.interrupt_desktop:
+                return "attention_queue", "low_urgency_quiet"
+            if is_urgent_rule:
+                if desktop_urgent_ok:
+                    return "desktop", "channel_requested" if desktop_raw_ok else "alert_bypass"
+                return "attention_queue", "dnd_deferred"
+            if desktop_normal_ok:
+                return "desktop", "channel_requested"
+            if desktop_raw_ok and call_suppresses_normal:
+                return "attention_queue", "call_hold_deferred"
+            return "attention_queue", "dnd_deferred"
+
+        if target_channel == "messenger":
+            if not rule.interrupt_messenger:
+                return "attention_queue", "low_urgency_quiet"
+            if is_urgent_rule:
+                if messenger_urgent_ok:
+                    return (
+                        "messenger",
+                        "channel_requested" if not messenger_silent else "alert_bypass",
+                    )
+                return "attention_queue", self._defer_reason(cur)
+            if messenger_normal_ok:
+                return "messenger", "channel_requested"
+            return "attention_queue", self._defer_reason(cur)
+
+        # target_channel == "auto"
+        if is_urgent_rule:
+            if rule.cc_both and desktop_urgent_ok and messenger_urgent_ok:
+                return "cc_both", "alert_bypass"
+            if messenger_urgent_ok and not desktop_urgent_ok:
+                return "messenger", "alert_bypass"
+            if desktop_urgent_ok and not messenger_urgent_ok:
+                return "desktop", "alert_bypass"
+            if desktop_urgent_ok and messenger_urgent_ok:
+                pref = self.preferred_channel(cur)
+                if pref == "desktop":
+                    return "desktop", "desktop_present"
+                return "messenger", "sticky_messenger"
+            return "attention_queue", self._defer_reason(cur)
+
+        # Normal urgency: single active channel (no cc_both, no later presence auto-flush)
+        pref = self.preferred_channel(cur)
+        if desktop_normal_ok and (pref == "desktop" or not messenger_normal_ok):
+            return "desktop", "desktop_present"
+        if messenger_normal_ok:
+            return "messenger", "sticky_messenger"
+        if desktop_raw_ok and call_suppresses_normal:
+            return "attention_queue", "call_hold_deferred"
+        return "attention_queue", self._defer_reason(cur)
+
     def resolve_inform_target(
         self,
         *,
         target_channel: TargetChannel = "auto",
         tier: InformTier = "info",
+        urgency: AttentionUrgency | None = None,
+        attention: AttentionPolicyConfig | None = None,
         now: datetime | None = None,
     ) -> tuple[InformTarget, RoutingReason]:
-        """Resolve ``(routing_target, routing_reason)`` for an inform."""
-        cur = self._now(now)
-        is_alert = tier == "alert"
-        desktop_ok = self.is_desktop_available(cur)
-        desktop_alert_ok = desktop_ok or (
-            is_alert
-            and self.desktop_bridge_connected
-            and self.desktop_active
-            and not self.desktop_locked
+        """Resolve ``(routing_target, routing_reason)`` for an inform via the Urgency x Channel matrix."""
+        eff_urgency = resolve_inform_urgency(tier, urgency)
+        return self._resolve_attention_target(
+            target_channel=target_channel,
+            urgency=eff_urgency,
+            attention=attention,
+            now=now,
         )
-        messenger_silent = self.is_messenger_silent(cur)
-        messenger_alert_ok = (not messenger_silent) or (
-            is_alert and self._cfg.high_risk_bypass_silent_hours
-        )
-
-        if target_channel == "desktop":
-            if desktop_ok:
-                return "desktop", "channel_requested"
-            if is_alert and desktop_alert_ok:
-                return "desktop", "alert_bypass"
-            return "deferred", "dnd_deferred"
-
-        if target_channel == "messenger":
-            if not messenger_silent:
-                return "messenger", "channel_requested"
-            if is_alert and self._cfg.high_risk_bypass_silent_hours:
-                return "messenger", "alert_bypass"
-            return "deferred", self._defer_reason(cur)
-
-        # target_channel == "auto"
-        if is_alert:
-            if desktop_alert_ok and messenger_alert_ok:
-                return "cc_both", "alert_bypass"
-            if messenger_alert_ok:
-                return "messenger", "alert_bypass"
-            if desktop_alert_ok:
-                return "desktop", "alert_bypass"
-            return "deferred", self._defer_reason(cur)
-
-        pref = self.preferred_channel(cur)
-        if desktop_ok and (pref == "desktop" or messenger_silent):
-            return "desktop", "desktop_present"
-        if not messenger_silent:
-            return "messenger", "sticky_messenger"
-        return "deferred", self._defer_reason(cur)
 
     def resolve_interactive_target_with_reason(
         self,
         *,
         target_channel: TargetChannel = "auto",
         high_risk: bool = False,
+        urgency: AttentionUrgency | None = None,
+        attention: AttentionPolicyConfig | None = None,
         now: datetime | None = None,
     ) -> tuple[InteractiveTarget, RoutingReason]:
         """Resolve ``(routing_target, routing_reason)`` for an interactive ask or approval."""
-        cur = self._now(now)
-        desktop_ok = self.is_desktop_available(cur)
-        desktop_alert_ok = desktop_ok or (
-            high_risk
-            and self.desktop_bridge_connected
-            and self.desktop_active
-            and not self.desktop_locked
+        eff_urgency = resolve_approval_urgency("high" if high_risk else "normal", urgency)
+        return self._resolve_attention_target(
+            target_channel=target_channel,
+            urgency=eff_urgency,
+            attention=attention,
+            now=now,
         )
-        messenger_silent = self.is_messenger_silent(cur)
-        messenger_alert_ok = (not messenger_silent) or (
-            high_risk and self._cfg.high_risk_bypass_silent_hours
-        )
-
-        if target_channel == "desktop":
-            if desktop_ok:
-                return "desktop", "channel_requested"
-            if high_risk and desktop_alert_ok:
-                return "desktop", "alert_bypass"
-            return "parked", "dnd_deferred"
-
-        if target_channel == "messenger":
-            if not messenger_silent:
-                return "messenger", "channel_requested"
-            if high_risk and self._cfg.high_risk_bypass_silent_hours:
-                return "messenger", "alert_bypass"
-            return "parked", self._defer_reason(cur)
-
-        # target_channel == "auto"
-        if high_risk:
-            if desktop_alert_ok and messenger_alert_ok:
-                return "cc_both", "alert_bypass"
-            if messenger_alert_ok:
-                return "messenger", "alert_bypass"
-            if desktop_alert_ok:
-                return "desktop", "alert_bypass"
-            return "parked", self._defer_reason(cur)
-
-        pref = self.preferred_channel(cur)
-        if desktop_ok and (pref == "desktop" or messenger_silent):
-            return "desktop", "desktop_present"
-        if not messenger_silent:
-            return "messenger", "sticky_messenger"
-        return "parked", self._defer_reason(cur)
 
     def resolve_interactive_target(
         self,
         *,
         target_channel: TargetChannel = "auto",
         high_risk: bool = False,
+        urgency: AttentionUrgency | None = None,
+        attention: AttentionPolicyConfig | None = None,
         now: datetime | None = None,
     ) -> InteractiveTarget:
         target, _reason = self.resolve_interactive_target_with_reason(
             target_channel=target_channel,
             high_risk=high_risk,
+            urgency=urgency,
+            attention=attention,
             now=now,
         )
         return target
 
+    def mobile_snapshot(self) -> dict[str, Any]:
+        """Return structured GSConnect mobile presence telemetry."""
+        return {
+            "available": self.mobile_available,
+            "connected_count": self.mobile_connected_count,
+            "lan_reachable": self.lan_reachable,
+            "device_id": self.mobile_device_id,
+            "device_name": self.device_name,
+            "battery_level": self.battery_level,
+            "battery_charging": self.battery_charging,
+            "phone_call_active": self.phone_call_active,
+            "call_state": self.call_state,
+            "call_id": self.call_id,
+            "updated_at": iso_utc(self.mobile_updated_at),
+        }
+
     def snapshot(self, now: datetime | None = None) -> dict[str, Any]:
         cur = self._now(now)
         self._clear_expired_dnd(cur)
-        inform_target, inform_reason = self.resolve_inform_target(now=cur)
+        inform_target, inform_reason = self.resolve_inform_target(
+            tier="info", urgency="normal", now=cur
+        )
         interactive_target, interactive_reason = self.resolve_interactive_target_with_reason(
-            now=cur
+            urgency="normal", now=cur
         )
         return {
             "preferred_channel": self.preferred_channel(cur),
@@ -675,6 +645,18 @@ class PrincipalPresenceState:
             "messenger_sticky_ttl_seconds": self._cfg.messenger_sticky_ttl_seconds,
             "high_risk_bypass_silent_hours": self._cfg.high_risk_bypass_silent_hours,
             "status_pad_enabled": self._cfg.status_pad_enabled,
+            "call_hold_suppress_desktop_normal": self._cfg.call_hold_suppress_desktop_normal,
+            "mobile_available": self.mobile_available,
+            "mobile_connected_count": self.mobile_connected_count,
+            "lan_reachable": self.lan_reachable,
+            "device_id": self.mobile_device_id,
+            "device_name": self.device_name,
+            "battery_level": self.battery_level,
+            "battery_charging": self.battery_charging,
+            "phone_call_active": self.phone_call_active,
+            "call_state": self.call_state,
+            "call_id": self.call_id,
+            "mobile_updated_at": iso_utc(self.mobile_updated_at),
             "inform_target": inform_target,
             "inform_reason": inform_reason,
             "interactive_target": interactive_target,
@@ -682,6 +664,6 @@ class PrincipalPresenceState:
         }
 
     def routing_signature(self, now: datetime | None = None) -> dict[str, Any]:
-        """Routing-relevant subset of `snapshot()`; stable across unchanged desktop reports."""
+        """Routing-relevant subset of `snapshot()`; stable across unchanged desktop/mobile reports."""
         snap = self.snapshot(now)
         return {key: snap[key] for key in ROUTING_SIGNATURE_KEYS}

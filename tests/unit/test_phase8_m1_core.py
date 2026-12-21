@@ -139,18 +139,24 @@ def test_inform_and_unified_schemas_validation() -> None:
             },
         )
 
-    ask = AskCreateRequest(question="Continue?", on_timeout="park", target_channel="desktop")
+    ask = AskCreateRequest(question="Continue?", urgency="normal", target_channel="desktop")
     assert ask.target_channel == "desktop"
-    assert ask.on_timeout == "park"
+    assert ask.urgency == "normal"
 
     appr = ApprovalCreateRequest(
         title="Deploy",
         summary="Deploy service",
         risk="high",
-        on_timeout="expire",
+        urgency="urgent",
         target_channel="messenger",
+        tool_call_id="tc-1",
+        parent_tool_call_id="tc-0",
+        plan_file_path="/tmp/omp-1/plan.md",
     )
-    assert appr.on_timeout == "expire"
+    assert appr.urgency == "urgent"
+    assert appr.tool_call_id == "tc-1"
+    assert appr.parent_tool_call_id == "tc-0"
+    assert appr.plan_file_path == "/tmp/omp-1/plan.md"
 
     ans = AskAnswerRequest(form_answers={"k": "v"})
     assert ans.form_answers == {"k": "v"}

@@ -24,7 +24,7 @@ STATUS_PAD_CARD_TTL_SECONDS: int = 3600
 
 STATUS_PAD_ACTIONS: list[tuple[str, str]] = [
     ("status_pad:open_ui", "Open UI"),
-    ("status_pad:unpark", "Unpark / Review"),
+    ("attention:open", "Attention"),
     ("status_pad:toggle_dnd", "DND Toggle"),
 ]
 
@@ -36,17 +36,15 @@ class StatusPadState:
     open_approvals: int = 0
     open_asks: int = 0
     unread_informs: int = 0
-    parked_count: int = 0
     active_sessions: int = 0
     inference_label: str = "local"
     dnd_active: bool = False
 
-    def as_tuple(self) -> tuple[int, int, int, int, int, str, bool]:
+    def as_tuple(self) -> tuple[int, int, int, int, str, bool]:
         return (
             self.open_approvals,
             self.open_asks,
             self.unread_informs,
-            self.parked_count,
             self.active_sessions,
             self.inference_label,
             self.dnd_active,
@@ -60,7 +58,6 @@ def _format_status_pad_text(state: StatusPadState) -> tuple[str, str]:
         f"Approvals: {state.open_approvals}",
         f"Asks: {state.open_asks}",
         f"Informs: {state.unread_informs}",
-        f"Parked: {state.parked_count}",
         f"Sessions: {state.active_sessions}",
     ]
     body = f"{' · '.join(parts)}\nInference: {state.inference_label}"
@@ -110,9 +107,9 @@ class StatusPadController:
 
         self._cached_enabled: bool = bool(config.presence.status_pad_enabled)
         self._cached_nid: int = 0
-        self._last_pushed_tuple: tuple[int, int, int, int, int, str, bool] | None = None
+        self._last_pushed_tuple: tuple[int, int, int, int, str, bool] | None = None
         self._dismissed: bool = False
-        self._dismissed_tuple: tuple[int, int, int, int, int, str, bool] | None = None
+        self._dismissed_tuple: tuple[int, int, int, int, str, bool] | None = None
         self._last_attachment_id: str | None = None
         self._debounce_task: asyncio.Task[None] | None = None
         self._pending_force: bool = False
@@ -123,7 +120,7 @@ class StatusPadController:
         return self._dismissed
 
     @property
-    def last_pushed_tuple(self) -> tuple[int, int, int, int, int, str, bool] | None:
+    def last_pushed_tuple(self) -> tuple[int, int, int, int, str, bool] | None:
         return self._last_pushed_tuple
 
     @property
@@ -211,14 +208,13 @@ class StatusPadController:
                 await task
 
     async def compute_state(self) -> StatusPadState:
-        """Compute the compact 7-field status pad state tuple from live gateway services."""
+        """Compute the compact 6-field status pad state tuple from live gateway services."""
         if self._state_provider is not None:
             return await self._state_provider()
 
         open_approvals = 0
         open_asks = 0
         unread_informs = 0
-        parked_count = 0
         active_sessions = 0
         dnd_active = False
         inference_label = (self._cfg.chat_summary_model or "local").strip() or "local"
@@ -227,7 +223,6 @@ class StatusPadController:
             try:
                 ap_list = await self._approvals.list_open_approvals()
                 open_approvals = len(ap_list)
-                parked_count += sum(1 for a in ap_list if a.get("status") == "parked")
             except Exception:
                 log.debug("StatusPad failed to list open approvals", exc_info=True)
 
@@ -235,7 +230,6 @@ class StatusPadController:
             try:
                 ask_list = await self._asks.list_open_asks()
                 open_asks = len(ask_list)
-                parked_count += sum(1 for a in ask_list if a.get("status") == "parked")
             except Exception:
                 log.debug("StatusPad failed to list open asks", exc_info=True)
 
@@ -271,7 +265,6 @@ class StatusPadController:
             open_approvals=open_approvals,
             open_asks=open_asks,
             unread_informs=unread_informs,
-            parked_count=parked_count,
             active_sessions=active_sessions,
             inference_label=inference_label,
             dnd_active=dnd_active,
@@ -319,7 +312,6 @@ class StatusPadController:
                 open_approvals=state.open_approvals,
                 open_asks=state.open_asks,
                 unread_informs=state.unread_informs,
-                parked_count=state.parked_count,
                 active_sessions=state.active_sessions,
                 inference_label=state.inference_label,
                 dnd_active=state.dnd_active,

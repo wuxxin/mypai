@@ -1,4 +1,4 @@
-"""Lightweight Unix-socket mesh pusher for delivering unparked replies to omp peers via daemon.sock."""
+"""Lightweight Unix-socket mesh pusher for delivering async follow-up replies to omp peers via daemon.sock."""
 
 from __future__ import annotations
 

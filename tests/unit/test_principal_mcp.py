@@ -75,9 +75,11 @@ async def test_principal_mcp_tools_contract() -> None:
             summary="S",
             mode="wait",
             ttl_seconds=60,
+            urgency="normal",
             target_channel="messenger",
-            on_timeout="expire",
-            max_parked_seconds=3600,
+            tool_call_id="tc-1",
+            parent_tool_call_id="tc-0",
+            plan_file_path="/tmp/omp-1/plan.md",
         )
     )["status"] == "approved"
     assert len((await client.list_approvals(status="pending"))["approvals"]) == 1
@@ -85,8 +87,8 @@ async def test_principal_mcp_tools_contract() -> None:
         await client.ask_question(
             question="Proceed?",
             options=["Yes", "No"],
+            urgency="normal",
             target_channel="auto",
-            on_timeout="park",
         )
     )["id"] == "AK-01"
 
@@ -184,7 +186,7 @@ def test_principal_cli_stdin_file_uniform_flags_and_source_env(
     assert body["session_name"] == "principal-chat"
     assert hdrs["X-MyPAI-Session-Name"] == "principal-chat"
 
-    # 2. principal-inform: --file, --field, --voice-text, --voice, --ttl-seconds, --on-timeout
+    # 2. principal-inform: --file, --field, --urgency, --voice-text, --voice, --ttl-seconds, --on-unread-timeout
     body_file = tmp_path / "msg.md"
     body_file.write_text("From file `docs/todo.md`", encoding="utf-8")
     assert (
@@ -196,13 +198,15 @@ def test_principal_cli_stdin_file_uniform_flags_and_source_env(
                 str(body_file),
                 "--field",
                 "Run=42",
+                "--urgency",
+                "normal",
                 "--voice-text",
                 "Report ready",
                 "--voice",
                 "af_heart",
                 "--ttl-seconds",
                 "120",
-                "--on-timeout",
+                "--on-unread-timeout",
                 "escalate_messenger",
             ]
         )
@@ -211,13 +215,14 @@ def test_principal_cli_stdin_file_uniform_flags_and_source_env(
     _, body, _ = captured[-1]
     assert body["body"] == "From file `docs/todo.md`"
     assert body["fields"] == [["Run", "42"]]
+    assert body["urgency"] == "normal"
     assert body["voice_text"] == "Report ready"
     assert body["voice"] == "af_heart"
     assert body["unread_timeout_seconds"] == 120
     assert body["on_unread_timeout"] == "escalate_messenger"
     assert body["source"] == "principal-chat"
 
-    # 3. principal-approval: '-' stdin sentinel, -f/--file, --target-channel, --ttl-seconds, --on-timeout, --max-parked-seconds
+    # 3. principal-approval: '-' stdin sentinel, -f/--file, --urgency, --target-channel, --ttl-seconds
     approval_mod = _load_cli("principal-approval")
     monkeypatch.setattr("sys.stdin", io.StringIO("Approve `deploy.sh`"))
     assert (
@@ -229,14 +234,12 @@ def test_principal_cli_stdin_file_uniform_flags_and_source_env(
                 "-",
                 "--mode",
                 "async",
+                "--urgency",
+                "urgent",
                 "--target-channel",
                 "messenger",
                 "--ttl-seconds",
                 "180",
-                "--on-timeout",
-                "park",
-                "--max-parked-seconds",
-                "7200",
             ]
         )
         == 0
@@ -244,10 +247,11 @@ def test_principal_cli_stdin_file_uniform_flags_and_source_env(
     url, body, _ = captured[-1]
     assert url.endswith("/v1/approvals")
     assert body["summary"] == "Approve `deploy.sh`"
+    assert body["urgency"] == "urgent"
     assert body["target_channel"] == "messenger"
     assert body["ttl_seconds"] == 180
-    assert body["on_timeout"] == "park"
-    assert body["max_parked_seconds"] == 7200
+    assert "on_timeout" not in body
+    assert "max_parked_seconds" not in body
     assert body["source"] == "principal-chat"
     assert body["session_name"] == "principal-chat"
 
@@ -257,7 +261,7 @@ def test_principal_cli_stdin_file_uniform_flags_and_source_env(
     assert captured[-1][1]["summary"] == "Summary from -f"
     assert captured[-1][1]["ttl_seconds"] == 90
 
-    # 4. principal-ask: '-' stdin sentinel, -f/--file, uniform flags
+    # 4. principal-ask: '-' stdin sentinel, -f/--file, --urgency, uniform flags
     ask_mod = _load_cli("principal-ask")
     monkeypatch.setattr("sys.stdin", io.StringIO("Pick `mode`?"))
     assert (
@@ -271,14 +275,12 @@ def test_principal_cli_stdin_file_uniform_flags_and_source_env(
                 "B",
                 "--mode",
                 "async",
+                "--urgency",
+                "urgent",
                 "--target-channel",
                 "desktop",
                 "--ttl-seconds",
                 "240",
-                "--on-timeout",
-                "expire",
-                "--max-parked-seconds",
-                "3600",
             ]
         )
         == 0
@@ -287,10 +289,11 @@ def test_principal_cli_stdin_file_uniform_flags_and_source_env(
     assert url.endswith("/v1/asks")
     assert body["question"] == "Pick `mode`?"
     assert body["options"] == ["A", "B"]
+    assert body["urgency"] == "urgent"
     assert body["target_channel"] == "desktop"
     assert body["ttl_seconds"] == 240
-    assert body["on_timeout"] == "expire"
-    assert body["max_parked_seconds"] == 3600
+    assert "on_timeout" not in body
+    assert "max_parked_seconds" not in body
     assert body["source"] == "principal-chat"
     assert body["session_name"] == "principal-chat"
 
@@ -337,6 +340,7 @@ async def test_principal_mcp_unified_fields_and_caller_metadata(
             "title": "CI",
             "fields": {"Status": "OK"},
             "tier": "work_complete",
+            "urgency": "normal",
             "interaction_mode": "reactions",
             "reaction_actions": {"🚀": {"type": "workflow", "workflow": "deploy", "params": {}}},
             "voice_text": "  Build is green.  ",
@@ -355,9 +359,8 @@ async def test_principal_mcp_unified_fields_and_caller_metadata(
             "options": ["Yes", "No"],
             "mode": "async",
             "ttl_seconds": 120,
+            "urgency": "urgent",
             "target_channel": "desktop",
-            "on_timeout": "expire",
-            "max_parked_seconds": 900,
             "ui_surface": surface,
         },
     )
@@ -369,9 +372,11 @@ async def test_principal_mcp_unified_fields_and_caller_metadata(
             "summary": "Release v1",
             "mode": "async",
             "ttl_seconds": 180,
+            "urgency": "urgent",
             "target_channel": "messenger",
-            "on_timeout": "park",
-            "max_parked_seconds": 3600,
+            "tool_call_id": "tc-9",
+            "parent_tool_call_id": "tc-0",
+            "plan_file_path": "/tmp/omp-9/plan.md",
             "ui_surface": surface,
         },
     )
@@ -400,9 +405,10 @@ async def test_principal_mcp_unified_fields_and_caller_metadata(
     ask, _ = by_path["/v1/asks"]
     assert ask["caller_type"] == "workflow"
     assert ask["llm"] == "local"
+    assert ask["urgency"] == "urgent"
     assert ask["target_channel"] == "desktop"
-    assert ask["on_timeout"] == "expire"
-    assert ask["max_parked_seconds"] == 900
+    assert "on_timeout" not in ask
+    assert "max_parked_seconds" not in ask
     assert ask["ui_surface"] == surface
     assert ask["session_id"] == "sid-top"
     assert ask["session_name"] == "principal-chat"
@@ -413,9 +419,13 @@ async def test_principal_mcp_unified_fields_and_caller_metadata(
     ap, _ = by_path["/v1/approvals"]
     assert ap["caller_type"] == "workflow"
     assert ap["llm"] == "local"
+    assert ap["urgency"] == "urgent"
     assert ap["target_channel"] == "messenger"
-    assert ap["on_timeout"] == "park"
-    assert ap["max_parked_seconds"] == 3600
+    assert ap["tool_call_id"] == "tc-9"
+    assert ap["parent_tool_call_id"] == "tc-0"
+    assert ap["plan_file_path"] == "/tmp/omp-9/plan.md"
+    assert "on_timeout" not in ap
+    assert "max_parked_seconds" not in ap
     assert ap["ui_surface"] == surface
     assert ap["session_id"] == "sid-top"
     assert ap["session_name"] == "principal-chat"

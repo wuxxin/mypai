@@ -28,6 +28,7 @@ from mypai.gateway.board_schemas import (
 from mypai.gateway.context import GatewayContext
 from mypai.gateway.ids import short_handle
 from mypai.gateway.overview import render_control_plane_html
+from mypai.gateway.routes.principal_io import build_attention_queue, read_approval_plan
 from mypai.gateway.ui_assets import asset_content_type, asset_hash, resolve_asset_path
 from mypai.gateway.ui_surface import (
     ChoiceGroupComponent,
@@ -111,6 +112,33 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
         include_host_raw = request.query_params.get("include_host", "1").strip().lower()
         include_host = include_host_raw not in ("0", "false", "no")
         return await ctx.overview_response(include_host=include_host)
+
+    async def ui_attention(request: Request) -> Response:
+        _session, err = await ctx.require_ui_session(request, allow_html_redirect=False)
+        if err is not None:
+            return err
+        include_informs = request.query_params.get("include_informs", "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        queue = await build_attention_queue(ctx, include_informs=include_informs)
+        return JSONResponse(
+            queue.model_dump(mode="json"),
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def ui_approval_plan(request: Request) -> Response:
+        _session, err = await ctx.require_ui_session(request, allow_html_redirect=False)
+        if err is not None:
+            return err
+        approval_id = request.path_params["approval_id"]
+        status_code, payload = await read_approval_plan(ctx, approval_id)
+        return JSONResponse(
+            payload,
+            status_code=status_code,
+            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+        )
 
     async def ui_events(request: Request) -> Response:
         _session, err = await ctx.require_ui_session(request, allow_html_redirect=False)
@@ -314,45 +342,6 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
                 ctx.event_bus.publish("informs", {"work_complete_enabled": effective})
             return JSONResponse({"ok": True, "action": action, "work_complete_enabled": effective})
 
-        if action == "park":
-            if ctx.routing is not None:
-                res = await ctx.routing.park_pending(
-                    request_id=req_id or None,
-                    reason="ui_park",
-                    note=note,
-                )
-            else:
-                p_app = await ctx.approvals.park_pending(request_id=req_id or None)
-                p_ask = await ctx.asks.park_pending(request_id=req_id or None) if ctx.asks else []
-                res = {
-                    "ok": True,
-                    "request_id": req_id or None,
-                    "parked_approvals": len(p_app),
-                    "parked_asks": len(p_ask),
-                }
-            await ctx.log_ui_mutation(
-                action,
-                f"parked {req_id or 'all pending requests'}",
-                {"request_id": req_id or None},
-            )
-            ctx.event_bus.publish("approvals", {"action": "park", "request_id": req_id or None})
-            ctx.event_bus.publish("asks", {"action": "park", "request_id": req_id or None})
-            return JSONResponse({"ok": True, "action": action, "result": res})
-
-        if action == "unpark":
-            if ctx.routing is not None:
-                res = await ctx.routing.unpark_all(trigger="ui")
-            else:
-                u_app = await ctx.approvals.unpark_all()
-                u_ask = await ctx.asks.unpark_all() if ctx.asks else []
-                res = {"resumed_approvals": len(u_app), "resumed_asks": len(u_ask)}
-            await ctx.log_ui_mutation(
-                action, "resumed parked requests", res if isinstance(res, dict) else {}
-            )
-            ctx.event_bus.publish("approvals", {"action": "unpark"})
-            ctx.event_bus.publish("asks", {"action": "unpark"})
-            return JSONResponse({"ok": True, "action": action, "result": res})
-
         if action == "set_dnd":
             if ctx.presence is None:
                 return JSONResponse({"error": "Presence state not configured"}, status_code=503)
@@ -421,7 +410,7 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
                 target_rec = await ctx.asks.get_ask(target_id)
                 if target_rec is None:
                     return JSONResponse({"error": "Ask not found"}, status_code=404)
-                if target_rec.get("status") not in ("pending", "parked"):
+                if target_rec.get("status") != "pending":
                     return JSONResponse(
                         {"error": "Ask already finalized", "ask": target_rec},
                         status_code=409,
@@ -430,7 +419,7 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
                 target_rec = await ctx.approvals.get_approval(target_id)
                 if target_rec is None:
                     return JSONResponse({"error": "Approval not found"}, status_code=404)
-                if target_rec.get("status") not in ("pending", "parked"):
+                if target_rec.get("status") != "pending":
                     return JSONResponse(
                         {"error": "Approval already finalized", "approval": target_rec},
                         status_code=409,
@@ -1167,6 +1156,8 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
         Route("/ui/assets/{path:path}", ui_asset, methods=["GET"]),
         Route("/ui/attachments/{attachment_id}", ui_attachment, methods=["GET"]),
         Route("/ui/overview", ui_overview, methods=["GET"]),
+        Route("/ui/attention", ui_attention, methods=["GET"]),
+        Route("/ui/approvals/{approval_id}/plan", ui_approval_plan, methods=["GET"]),
         Route("/ui/events", ui_events, methods=["GET"]),
         Route("/ui/actions", ui_actions, methods=["POST"]),
         Route("/ui/presence", ui_presence, methods=["POST"]),

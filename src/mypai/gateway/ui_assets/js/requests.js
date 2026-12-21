@@ -36,16 +36,17 @@ export function renderApprovalsAndHistory({
   }
 
   if (!reqs.length) {
-    box.appendChild(el("div", { className: "empty", text: "No pending or parked approvals or questions." }));
+    box.appendChild(el("div", { className: "empty", text: "No pending approvals or questions." }));
   } else {
     for (const req of reqs) {
-      const isHigh = req.risk === "high";
+      const isHigh = req.risk === "high" || req.urgency === "urgent";
       const handle = shortHandle(req.id) || req.id;
       const card = el("article", { className: "req-card" + (isHigh ? " high-risk" : "") });
       const meta = el("div", { className: "req-meta" },
         el("span", { className: "badge accent", text: handle, title: req.id }),
-        el("span", { className: "badge " + (req.status === "parked" ? "warn" : "ok"), text: req.status }),
-        el("span", { className: "badge " + (isHigh ? "bad" : ""), text: req.kind + (isHigh ? " · HIGH-RISK" : "") }),
+        el("span", { className: "badge ok", text: req.status || "pending" }),
+        req.urgency ? el("span", { className: "badge " + (req.urgency === "urgent" ? "bad" : (req.urgency === "low" ? "" : "warn")), text: req.urgency }) : null,
+        el("span", { className: "badge " + (isHigh ? "bad" : ""), text: req.kind + (req.risk === "high" ? " · HIGH-RISK" : "") }),
         req.source ? el("span", { className: "muted", text: "from " + req.source }) : null,
         req.llm ? el("span", { className: "badge", text: req.llm }) : null,
       );
@@ -95,13 +96,6 @@ export function renderApprovalsAndHistory({
         if (surfNode) card.appendChild(surfNode);
 
         actions.appendChild(el("button", {
-          type: "button", className: "btn btn-warn", text: "⏸ Park",
-          onClick: async () => {
-            const res = await postAction({ action: "park", request_id: req.id });
-            if (res) { showToast("Parked " + handle); loadOverview(false); }
-          },
-        }));
-        actions.appendChild(el("button", {
           type: "button", className: "btn", text: "Cancel",
           onClick: async () => {
             const cancelAction = req.kind === "approval" ? "cancel_approval" : "cancel_ask";
@@ -124,13 +118,6 @@ export function renderApprovalsAndHistory({
           onClick: async () => {
             const res = await postAction({ action: "deny", request_id: req.id, note: noteInput.value || null });
             if (res) { showToast("Denied " + handle); loadOverview(false); }
-          },
-        }));
-        actions.appendChild(el("button", {
-          type: "button", className: "btn btn-warn", text: "⏸ Park",
-          onClick: async () => {
-            const res = await postAction({ action: "park", request_id: req.id });
-            if (res) { showToast("Parked " + handle); loadOverview(false); }
           },
         }));
         actions.appendChild(el("button", {
@@ -160,13 +147,6 @@ export function renderApprovalsAndHistory({
             if (!val) { showToast("Enter an answer first", true); return; }
             const res = await postAction({ action: "answer_ask", request_id: req.id, answer: val });
             if (res) { showToast("Answered " + handle); loadOverview(false); }
-          },
-        }));
-        actions.appendChild(el("button", {
-          type: "button", className: "btn btn-warn", text: "⏸ Park",
-          onClick: async () => {
-            const res = await postAction({ action: "park", request_id: req.id });
-            if (res) { showToast("Parked " + handle); loadOverview(false); }
           },
         }));
         actions.appendChild(el("button", {

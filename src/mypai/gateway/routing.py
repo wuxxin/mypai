@@ -1,4 +1,4 @@
-"""Unified principal routing engine: inform/ask/approval routing, controller delegation, parking & auto-flush."""
+"""Unified principal routing engine: inform/ask/approval routing, controller delegation & urgency dispatch."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import logging
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal
 
-from mypai.gateway.approvals import ApprovalService, format_approval_badge
+from mypai.gateway.approvals import ApprovalService
 from mypai.gateway.asks import AskService
 from mypai.gateway.channels.base import ChannelAdapter
 from mypai.gateway.config import GatewayConfig
@@ -27,8 +27,13 @@ from mypai.gateway.formatting import format_for_desktop, resolve_desktop_icon
 from mypai.gateway.ids import new_ask_id, short_handle
 from mypai.gateway.informs import InformService, send_desktop_notification_compat
 from mypai.gateway.mesh_client import OmpMeshPusher, parse_caller_pid
-from mypai.gateway.presence import InteractionChannel, PrincipalPresenceState
-from mypai.gateway.schemas import OnTimeoutPolicy, TargetChannel
+from mypai.gateway.presence import PrincipalPresenceState
+from mypai.gateway.schemas import (
+    AttentionUrgency,
+    TargetChannel,
+    resolve_approval_urgency,
+    resolve_ask_urgency,
+)
 from mypai.gateway.system_dispatch import (
     dispatch_system_op_if_present as _dispatch_system_op,
 )
@@ -52,7 +57,7 @@ __all__ = [
 
 def _row_to_dict(row: Any) -> dict[str, Any]:
     out = dict(row)
-    for key in ("created_at", "expires_at", "resolved_at", "parked_at", "parked_expires_at"):
+    for key in ("created_at", "expires_at", "resolved_at"):
         val = out.get(key)
         if isinstance(val, datetime):
             out[key] = iso_utc(val)
@@ -60,7 +65,7 @@ def _row_to_dict(row: Any) -> dict[str, Any]:
 
 
 class PrincipalRoutingEngine:
-    """Unified router coordinating presence, controller delegation, parking, and auto-flush."""
+    """Unified router coordinating presence, urgency policy, controller delegation, and system ops."""
 
     def __init__(
         self,
@@ -89,8 +94,8 @@ class PrincipalRoutingEngine:
         self._desktop = desktop_bridge or DesktopBridgeClient(config.presence.desktop_bridge_socket)
         self._mesh_pusher = mesh_pusher or OmpMeshPusher(config.omp_daemon_dir)
         self._dispatched_system_ops: set[str] = set()
-        self._presence.set_return_callback(self._handle_presence_return)
-        self._presence.set_flush_callback(self._handle_auto_flush)
+        if hasattr(self._presence, "set_attention_policy"):
+            self._presence.set_attention_policy(config.attention)
         if hasattr(self._approvals, "set_on_resolved"):
             self._approvals.set_on_resolved(self._on_item_resolved)
         if self._asks is not None and hasattr(self._asks, "set_on_resolved"):
@@ -118,14 +123,13 @@ class PrincipalRoutingEngine:
         await self._close_desktop_for_item(kind, item)
 
         # Unified atomic system_op dispatch for every approval resolution path
-        if str(item.get("status") or "") == "approved":
+        status = str(item.get("status") or "")
+        if status == "approved":
             await self._dispatch_system_op_if_present(item)
 
-        # Deliver unparked ask answers or approval decisions/expirations to originating caller
         raw_meta = item.get("metadata")
         meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
-        status = str(item.get("status") or "")
-        if meta.get("was_parked") is True and status in (
+        if meta.get("async_follow_up") is True and status in (
             "answered",
             "approved",
             "denied",
@@ -143,19 +147,19 @@ class PrincipalRoutingEngine:
                     else:
                         ans_text = ", ".join(str(x) for x in sel)
                     msg = (
-                        f'[Unparked ask answer for {req_id}: "{item.get("question", "")}"] '
+                        f'[Async ask answer for {req_id}: "{item.get("question", "")}"] '
                         f"Principal answered: {ans_text}"
                     )
                 else:
                     msg = (
-                        f'[Unparked ask expired for {req_id}: "{item.get("question", "")}"] '
+                        f'[Async ask expired for {req_id}: "{item.get("question", "")}"] '
                         f"Status: {status}"
                     )
             else:
                 note_raw = str(item.get("note") or "").strip()
                 note_suffix = f" (note: {note_raw})" if note_raw else ""
                 msg = (
-                    f'[Unparked approval decision for {req_id}: "{item.get("title", "")}"] '
+                    f'[Async approval decision for {req_id}: "{item.get("title", "")}"] '
                     f"Principal {status}{note_suffix}"
                 )
 
@@ -174,7 +178,7 @@ class PrincipalRoutingEngine:
                     )
                 except Exception:
                     log.debug(
-                        "Could not deliver unparked resolution follow_up to %s",
+                        "Could not deliver async resolution follow_up to %s",
                         target_session,
                         exc_info=True,
                     )
@@ -185,7 +189,7 @@ class PrincipalRoutingEngine:
                         await self._mesh_pusher.send_to_pid(caller_pid, body=msg)
                     except Exception:
                         log.debug(
-                            "Could not push unparked resolution to pid:%s",
+                            "Could not push async resolution to pid:%s",
                             caller_pid,
                             exc_info=True,
                         )
@@ -204,6 +208,12 @@ class PrincipalRoutingEngine:
                 and approval.get("status") == "pending"
                 and approval.get("sent_ts") is None
             ):
+                eff_urgency = str(approval.get("urgency") or "normal")
+                is_urgent = eff_urgency == "urgent" or approval.get("risk") == "high"
+                if self._presence.is_messenger_silent() and not (
+                    is_urgent and self._cfg.presence.high_risk_bypass_silent_hours
+                ):
+                    return {"ok": True, "fallback": "attention_queue", "request_id": request_id}
                 await self._approvals.deliver_to_channel(approval)
                 if self._db is not None:
                     await self._db.pool.execute(
@@ -223,6 +233,11 @@ class PrincipalRoutingEngine:
         if self._asks is not None:
             ask = await self._asks.get_ask(request_id)
             if ask is not None and ask.get("status") == "pending" and ask.get("sent_ts") is None:
+                is_urgent = str(ask.get("urgency") or "normal") == "urgent"
+                if self._presence.is_messenger_silent() and not (
+                    is_urgent and self._cfg.presence.high_risk_bypass_silent_hours
+                ):
+                    return {"ok": True, "fallback": "attention_queue", "request_id": request_id}
                 opts = list(ask.get("options") or [])
                 if len(opts) >= 2:
                     send_res = await self._channel.send_poll(
@@ -346,14 +361,16 @@ class PrincipalRoutingEngine:
         title: str,
         summary: str,
         risk: Literal["normal", "high"] = "normal",
+        urgency: AttentionUrgency | None = None,
         mode: Literal["wait", "async"] = "wait",
         ttl_seconds: int | None = None,
         target_channel: TargetChannel = "auto",
-        on_timeout: OnTimeoutPolicy | None = None,
-        max_parked_seconds: int | None = None,
         callback_url: str | None = None,
         action_hash: str | None = None,
         idempotency_key: str | None = None,
+        tool_call_id: str | None = None,
+        parent_tool_call_id: str | None = None,
+        plan_file_path: str | None = None,
         metadata: dict[str, Any] | None = None,
         ui_surface: dict[str, Any] | None = None,
         caller_type: str | None = None,
@@ -361,13 +378,9 @@ class PrincipalRoutingEngine:
         session_id: str | None = None,
         session_title: str | None = None,
     ) -> dict[str, Any]:
-        """Route an approval through HIGH-RISK guard, optional controller delegation, and presence."""
+        """Route an approval through HIGH-RISK guard, optional controller delegation, and urgency matrix."""
         effective_risk: Literal["normal", "high"] = risk
         meta = dict(metadata or {})
-        is_system_op = isinstance(meta.get("system_op"), dict)
-        if is_system_op and on_timeout == "park":
-            raise ValueError("system_ops approvals forbid on_timeout='park' (must expire)")
-        eff_on_timeout: OnTimeoutPolicy | None = "expire" if is_system_op else on_timeout
 
         verdict: ControllerVerdict | None = None
         delegated_to: str | None = None
@@ -387,20 +400,23 @@ class PrincipalRoutingEngine:
                 )
                 meta["delegation_verdict"] = verdict.to_dict()
                 if verdict.decision == "approve":
+                    eff_urgency = resolve_approval_urgency(effective_risk, urgency)
                     approval = await self._approvals.create_approval(
                         source=source,
                         title=title,
                         summary=summary,
                         risk=effective_risk,
+                        urgency=eff_urgency,
                         mode=mode,
                         ttl_seconds=ttl_seconds,
                         target_channel=target_channel,
                         routing_reason="controller_delegated",
-                        on_timeout=eff_on_timeout,
-                        max_parked_seconds=max_parked_seconds,
                         callback_url=callback_url,
                         action_hash=action_hash,
                         idempotency_key=idempotency_key,
+                        tool_call_id=tool_call_id,
+                        parent_tool_call_id=parent_tool_call_id,
+                        plan_file_path=plan_file_path,
                         metadata=meta,
                         ui_surface=ui_surface,
                         deliver=False,
@@ -434,20 +450,23 @@ class PrincipalRoutingEngine:
                     return final
 
                 if verdict.decision in ("deny_adjust", "deny_violation"):
+                    eff_urgency = resolve_approval_urgency(effective_risk, urgency)
                     approval = await self._approvals.create_approval(
                         source=source,
                         title=title,
                         summary=summary,
                         risk=effective_risk,
+                        urgency=eff_urgency,
                         mode=mode,
                         ttl_seconds=ttl_seconds,
                         target_channel=target_channel,
                         routing_reason="controller_delegated",
-                        on_timeout=eff_on_timeout,
-                        max_parked_seconds=max_parked_seconds,
                         callback_url=callback_url,
                         action_hash=action_hash,
                         idempotency_key=idempotency_key,
+                        tool_call_id=tool_call_id,
+                        parent_tool_call_id=parent_tool_call_id,
+                        plan_file_path=plan_file_path,
                         metadata=meta,
                         ui_surface=ui_surface,
                         deliver=False,
@@ -473,6 +492,7 @@ class PrincipalRoutingEngine:
                             title=f"Controller denied {short_handle(str(final['id']))}: {title}",
                             body=deny_body,
                             tier="info",
+                            urgency="normal",
                             source=f"controller:{approver_name}",
                             session_id=session_id,
                             session_title=session_title,
@@ -498,54 +518,14 @@ class PrincipalRoutingEngine:
                 if verdict.decision == "escalate_high_risk":
                     effective_risk = "high"
 
-        # Step 2: Interactive Presence & Silent-Hours Resolver
+        # Step 2: Urgency x Channel Policy Matrix (risk='high' always enforces urgency='urgent')
+        eff_urgency = resolve_approval_urgency(effective_risk, urgency)
         target, reason = self._presence.resolve_interactive_target_with_reason(
             target_channel=target_channel,
             high_risk=(effective_risk == "high"),
+            urgency=eff_urgency,
+            attention=self._cfg.attention,
         )
-        if target == "parked" and is_system_op:
-            # system_ops hard-forbids parking; deliver fail-closed on messenger
-            target = "messenger"
-            reason = "alert_bypass"
-
-        if target == "parked":
-            meta["was_parked"] = True
-            approval = await self._approvals.create_approval(
-                source=source,
-                title=title,
-                summary=summary,
-                risk=effective_risk,
-                mode=mode,
-                ttl_seconds=ttl_seconds,
-                target_channel=target_channel,
-                routing_reason=reason,
-                on_timeout=eff_on_timeout,
-                max_parked_seconds=max_parked_seconds,
-                callback_url=callback_url,
-                action_hash=action_hash,
-                idempotency_key=idempotency_key,
-                metadata=meta,
-                ui_surface=ui_surface,
-                deliver=False,
-                parked=True,
-                routing_target="parked",
-                delegated_to=delegated_to,
-                delegation_verdict=verdict.to_dict() if verdict else None,
-                session_id=session_id,
-                session_title=session_title,
-            )
-            await self._log_event(
-                "approval_parked",
-                source=source,
-                channel="parked",
-                summary=f"[approval:{short_handle(str(approval['id']))} PARKED] {title} (TTL paused)",
-                payload={"approval_id": approval["id"], "risk": effective_risk, "reason": reason},
-                caller_type=caller_type,
-                llm=llm,
-                session_id=session_id,
-                session_title=session_title,
-            )
-            return approval
 
         deliver_messenger = target in ("messenger", "cc_both")
         approval = await self._approvals.create_approval(
@@ -553,15 +533,17 @@ class PrincipalRoutingEngine:
             title=title,
             summary=summary,
             risk=effective_risk,
+            urgency=eff_urgency,
             mode=mode,
             ttl_seconds=ttl_seconds,
             target_channel=target_channel,
             routing_reason=reason,
-            on_timeout=eff_on_timeout,
-            max_parked_seconds=max_parked_seconds,
             callback_url=callback_url,
             action_hash=action_hash,
             idempotency_key=idempotency_key,
+            tool_call_id=tool_call_id,
+            parent_tool_call_id=parent_tool_call_id,
+            plan_file_path=plan_file_path,
             metadata=meta,
             ui_surface=ui_surface,
             deliver=deliver_messenger,
@@ -573,21 +555,36 @@ class PrincipalRoutingEngine:
         )
 
         if target in ("desktop", "cc_both"):
+            is_urgent = effective_risk == "high" or eff_urgency == "urgent"
             g_title, g_body = format_for_desktop(
                 title=f"{short_handle(str(approval['id']))} — {title}",
                 body=summary,
                 source=source,
                 kind="approval",
-                high_risk=effective_risk == "high",
+                high_risk=is_urgent,
             )
+            dialog_payload: dict[str, Any] = {
+                "kind": "approval",
+                "request_id": str(approval["id"]),
+                "title": title,
+                "summary": summary,
+                "source": source,
+                "risk": effective_risk,
+                "urgency": eff_urgency,
+            }
+            if approval.get("tool_call_id"):
+                dialog_payload["tool_call_id"] = approval["tool_call_id"]
+            if approval.get("parent_tool_call_id"):
+                dialog_payload["parent_tool_call_id"] = approval["parent_tool_call_id"]
+            if approval.get("plan_file_path"):
+                dialog_payload["plan_file_path"] = approval["plan_file_path"]
+
             desktop_notif_id = await send_desktop_notification_compat(
                 self._desktop,
                 title=g_title,
                 body=g_body,
-                critical=True,
-                app_icon=resolve_desktop_icon(
-                    title=title, kind="approval", high_risk=effective_risk == "high"
-                ),
+                critical=is_urgent,
+                app_icon=resolve_desktop_icon(title=title, kind="approval", high_risk=is_urgent),
                 actions=[
                     (f"approve:{approval['id']}", "Approve"),
                     (f"deny:{approval['id']}", "Deny"),
@@ -595,27 +592,30 @@ class PrincipalRoutingEngine:
                 ],
                 request_id=str(approval["id"]),
                 kind="approval",
-                dialog={
-                    "kind": "approval",
-                    "request_id": str(approval["id"]),
-                    "title": title,
-                    "summary": summary,
-                    "source": source,
-                    "risk": effective_risk,
-                },
+                dialog=dialog_payload,
             )
             if desktop_notif_id is not None and self._db is not None:
                 await self._approvals.set_desktop_notification_id(approval["id"], desktop_notif_id)
                 approval["desktop_notification_id"] = desktop_notif_id
             elif target == "desktop" and not deliver_messenger:
-                # Desktop bridge failed mid-flight: fall back to messenger cleanly
-                await self._approvals.deliver_to_channel(approval)
-                approval["routing_target"] = "messenger"
-                if self._db is not None:
-                    await self._db.pool.execute(
-                        "UPDATE principal_approvals SET routing_target = 'messenger' WHERE id = $1",
-                        approval["id"],
-                    )
+                # Desktop bridge failed mid-flight: fall back to messenger unless silent
+                if (not self._presence.is_messenger_silent()) or (
+                    is_urgent and self._cfg.presence.high_risk_bypass_silent_hours
+                ):
+                    await self._approvals.deliver_to_channel(approval)
+                    approval["routing_target"] = "messenger"
+                    if self._db is not None:
+                        await self._db.pool.execute(
+                            "UPDATE principal_approvals SET routing_target = 'messenger' WHERE id = $1",
+                            approval["id"],
+                        )
+                else:
+                    approval["routing_target"] = "attention_queue"
+                    if self._db is not None:
+                        await self._db.pool.execute(
+                            "UPDATE principal_approvals SET routing_target = 'attention_queue' WHERE id = $1",
+                            approval["id"],
+                        )
 
         return approval
 
@@ -628,11 +628,10 @@ class PrincipalRoutingEngine:
         allow_multiple: bool = False,
         free_text: bool = False,
         default_option: str | None = None,
+        urgency: AttentionUrgency = "normal",
         mode: Literal["wait", "async"] = "wait",
         ttl_seconds: int | None = None,
         target_channel: TargetChannel = "auto",
-        on_timeout: OnTimeoutPolicy = "park",
-        max_parked_seconds: int | None = None,
         idempotency_key: str | None = None,
         metadata: dict[str, Any] | None = None,
         ui_surface: dict[str, Any] | None = None,
@@ -641,7 +640,7 @@ class PrincipalRoutingEngine:
         session_id: str | None = None,
         session_title: str | None = None,
     ) -> dict[str, Any]:
-        """Route a structured `ask` through optional controller delegation, parking, desktop, or messenger."""
+        """Route a structured `ask` through optional controller delegation and the Urgency x Channel matrix."""
         if idempotency_key and self._db is not None:
             existing_ask = await self._db.pool.fetchrow(
                 "SELECT * FROM principal_asks WHERE idempotency_key = $1",
@@ -649,11 +648,12 @@ class PrincipalRoutingEngine:
             )
             if existing_ask is not None:
                 out_existing = _row_to_dict(existing_ask)
-                out_existing.setdefault("async_follow_up", out_existing.get("status") == "parked")
+                out_existing.setdefault("async_follow_up", mode == "async")
                 return out_existing
 
         clean_options = [o.strip() for o in (options or []) if o.strip()]
         meta = dict(metadata or {})
+        eff_urgency = resolve_ask_urgency(urgency)
         ttl = (
             ttl_seconds
             if ttl_seconds is not None
@@ -682,19 +682,17 @@ class PrincipalRoutingEngine:
                         """
                         INSERT INTO principal_asks (
                             id, kind, source, question, options, allow_multiple, default_option,
-                            status, selected_options, answer, resolved_by, channel,
+                            urgency, status, selected_options, answer, resolved_by, channel,
                             idempotency_key, metadata, ui_surface, delegated_to, delegation_verdict,
                             target_channel, routing_target, routing_reason,
-                            on_timeout, max_parked_seconds,
                             session_id, session_title, expires_at, resolved_at
                         )
                         VALUES (
                             $1, 'ask', $2, $3, $4::jsonb, $5, $6,
-                            'answered', $7::jsonb, $8, $9, $10,
-                            $11, $12::jsonb, $13::jsonb, $14, $15::jsonb,
-                            $16, $17, 'controller_delegated',
-                            $18, $19,
-                            $20, $21, now(), now()
+                            $7, 'answered', $8::jsonb, $9, $10, $11,
+                            $12, $13::jsonb, $14::jsonb, $15, $16::jsonb,
+                            $17, $18, 'controller_delegated',
+                            $19, $20, now(), now()
                         )
                         ON CONFLICT (idempotency_key) DO NOTHING
                         """,
@@ -704,6 +702,7 @@ class PrincipalRoutingEngine:
                         clean_options,
                         allow_multiple,
                         default_option,
+                        eff_urgency,
                         [verdict.answer],
                         verdict.answer,
                         f"controller:{approver_name}",
@@ -715,8 +714,6 @@ class PrincipalRoutingEngine:
                         verdict.to_public_dict(),
                         target_channel,
                         f"controller:{approver_name}",
-                        on_timeout,
-                        max_parked_seconds,
                         session_id,
                         session_title,
                     )
@@ -738,6 +735,7 @@ class PrincipalRoutingEngine:
                     "id": ask_id,
                     "kind": "ask",
                     "status": "answered",
+                    "urgency": eff_urgency,
                     "question": question,
                     "options": clean_options,
                     "selected_options": [verdict.answer],
@@ -753,10 +751,13 @@ class PrincipalRoutingEngine:
         target, reason = self._presence.resolve_interactive_target_with_reason(
             target_channel=target_channel,
             high_risk=False,
+            urgency=eff_urgency,
+            attention=self._cfg.attention,
         )
-        if target == "parked":
+
+        # Quiet Attention Queue only (status='pending', single TTL, zero interruption)
+        if target == "attention_queue":
             ask_id = new_ask_id()
-            meta["was_parked"] = True
             if self._asks is not None:
                 item = await self._asks.create_ask(
                     ask_id=ask_id,
@@ -766,54 +767,49 @@ class PrincipalRoutingEngine:
                     allow_multiple=allow_multiple,
                     free_text=free_text or not clean_options,
                     default_option=default_option,
+                    urgency=eff_urgency,
                     ttl_seconds=ttl,
                     target_channel=target_channel,
-                    routing_target="parked",
+                    routing_target="attention_queue",
                     routing_reason=reason,
-                    on_timeout=on_timeout,
-                    max_parked_seconds=max_parked_seconds,
                     idempotency_key=idempotency_key,
-                    metadata=meta,
+                    metadata={**meta, "mode": mode},
                     ui_surface=ui_surface,
                     deliver=False,
-                    parked=True,
                     delegated_to=delegated_to,
                     delegation_verdict=verdict.to_dict() if verdict else None,
                     session_id=session_id,
                     session_title=session_title,
                 )
-            else:
-                item = {
-                    "id": ask_id,
-                    "kind": "ask",
-                    "source": source,
-                    "question": question,
-                    "options": clean_options,
-                    "status": "parked",
-                    "ttl_remaining_seconds": float(ttl),
-                    "target_channel": target_channel,
-                    "routing_target": "parked",
-                    "routing_reason": reason,
-                    "on_timeout": on_timeout,
-                    "max_parked_seconds": max_parked_seconds,
-                    "session_id": session_id,
-                    "session_title": session_title,
-                }
-            item["async_follow_up"] = True
-            await self._log_event(
-                "ask_parked",
-                source=source,
-                channel="parked",
-                summary=f"[ask:{short_handle(ask_id)} PARKED] {question[:200]} (async follow_up)",
-                payload={"ask_id": ask_id, "options": clean_options, "reason": reason},
-                caller_type=caller_type,
-                llm=llm,
-                session_id=session_id,
-                session_title=session_title,
-            )
+                item["kind"] = "ask"
+                item["async_follow_up"] = mode == "async"
+                if mode == "wait":
+                    final = await self._asks.wait_for_resolution(
+                        str(item["id"]), timeout_seconds=float(ttl) + 2.0
+                    )
+                    final["kind"] = "ask"
+                    final["async_follow_up"] = False
+                    return final
+                return item
+
+            item = {
+                "id": ask_id,
+                "kind": "ask",
+                "source": source,
+                "question": question,
+                "options": clean_options,
+                "urgency": eff_urgency,
+                "status": "pending",
+                "target_channel": target_channel,
+                "routing_target": "attention_queue",
+                "routing_reason": reason,
+                "session_id": session_id,
+                "session_title": session_title,
+                "async_follow_up": mode == "async",
+            }
             return item
 
-        # Interactive delivery: desktop-first when desktop active (with messenger fallback on offline/dismiss)
+        # Interactive delivery: desktop-first when desktop active (with messenger fallback on offline)
         if target in ("desktop", "cc_both") and self._asks is not None:
             ask_id = new_ask_id()
             actions: list[tuple[str, str]] = []
@@ -824,13 +820,13 @@ class PrincipalRoutingEngine:
                 actions.append((f"answer:{ask_id}", "Answer on Desktop"))
             else:
                 actions.append((f"answer:{ask_id}", "Answer on Desktop"))
-                actions.append((f"park:{ask_id}", "Park"))
             dialog_spec: dict[str, Any] = {
                 "kind": "ask",
                 "request_id": ask_id,
                 "title": question[:120],
                 "question": question,
                 "source": source,
+                "urgency": eff_urgency,
                 "options": clean_options,
                 "allow_multiple": allow_multiple,
                 "free_text": free_text,
@@ -838,18 +834,20 @@ class PrincipalRoutingEngine:
             }
             if isinstance(meta.get("questions"), list):
                 dialog_spec["questions"] = meta["questions"]
+            is_urgent = eff_urgency == "urgent"
             g_title, g_body = format_for_desktop(
                 title=f"{short_handle(ask_id)} — {source}",
                 body=question,
                 source=source,
                 kind="ask",
+                high_risk=is_urgent,
             )
             desktop_nid = await send_desktop_notification_compat(
                 self._desktop,
                 title=g_title,
                 body=g_body,
-                critical=True,
-                app_icon=resolve_desktop_icon(title=question, kind="ask"),
+                critical=is_urgent,
+                app_icon=resolve_desktop_icon(title=question, kind="ask", high_risk=is_urgent),
                 actions=actions,
                 request_id=ask_id,
                 kind="ask",
@@ -865,12 +863,11 @@ class PrincipalRoutingEngine:
                     allow_multiple=allow_multiple,
                     free_text=free_text or not clean_options,
                     default_option=default_option,
+                    urgency=eff_urgency,
                     ttl_seconds=ttl,
                     target_channel=target_channel,
                     routing_target=target,
                     routing_reason=reason,
-                    on_timeout=on_timeout,
-                    max_parked_seconds=max_parked_seconds,
                     idempotency_key=idempotency_key,
                     metadata=meta,
                     ui_surface=ui_surface,
@@ -890,11 +887,47 @@ class PrincipalRoutingEngine:
                         ask_id, timeout_seconds=float(ttl) + 2.0
                     )
                     final["kind"] = "ask"
-                    final["async_follow_up"] = final.get("status") == "parked"
+                    final["async_follow_up"] = False
                     return final
                 return out
-            # Desktop bridge offline: fall back to messenger
-            target = "messenger"
+            # Desktop bridge offline: fall back to messenger unless silent
+            if (not self._presence.is_messenger_silent()) or (
+                is_urgent and self._cfg.presence.high_risk_bypass_silent_hours
+            ):
+                target = "messenger"
+            else:
+                out = await self._asks.create_ask(
+                    ask_id=ask_id,
+                    source=source,
+                    question=question,
+                    options=clean_options,
+                    allow_multiple=allow_multiple,
+                    free_text=free_text or not clean_options,
+                    default_option=default_option,
+                    urgency=eff_urgency,
+                    ttl_seconds=ttl,
+                    target_channel=target_channel,
+                    routing_target="attention_queue",
+                    routing_reason=reason,
+                    idempotency_key=idempotency_key,
+                    metadata=meta,
+                    ui_surface=ui_surface,
+                    deliver=False,
+                    delegated_to=delegated_to,
+                    delegation_verdict=verdict.to_dict() if verdict else None,
+                    session_id=session_id,
+                    session_title=session_title,
+                )
+                out["kind"] = "ask"
+                out["async_follow_up"] = mode == "async"
+                if mode == "wait":
+                    final = await self._asks.wait_for_resolution(
+                        ask_id, timeout_seconds=float(ttl) + 2.0
+                    )
+                    final["kind"] = "ask"
+                    final["async_follow_up"] = False
+                    return final
+                return out
 
         # Messenger delivery via AskService (native poll if >=2 options and not free_text, else text)
         if self._asks is not None:
@@ -905,12 +938,11 @@ class PrincipalRoutingEngine:
                 allow_multiple=allow_multiple,
                 free_text=free_text or len(clean_options) < 2,
                 default_option=default_option,
+                urgency=eff_urgency,
                 ttl_seconds=ttl,
                 target_channel=target_channel,
                 routing_target=target,
                 routing_reason=reason,
-                on_timeout=on_timeout,
-                max_parked_seconds=max_parked_seconds,
                 idempotency_key=idempotency_key,
                 metadata={**meta, "mode": mode},
                 ui_surface=ui_surface,
@@ -929,7 +961,7 @@ class PrincipalRoutingEngine:
                     str(ask["id"]), timeout_seconds=float(ttl) + 2.0
                 )
                 final["kind"] = "ask"
-                final["async_follow_up"] = final.get("status") == "parked"
+                final["async_follow_up"] = False
                 return final
             return ask
 
@@ -957,242 +989,16 @@ class PrincipalRoutingEngine:
             "kind": "ask",
             "source": source,
             "question": question,
+            "urgency": eff_urgency,
             "status": "pending",
             "sent_ts": send_res.sent_ts,
             "target_channel": target_channel,
             "routing_target": target,
             "routing_reason": reason,
-            "on_timeout": on_timeout,
-            "max_parked_seconds": max_parked_seconds,
             "session_id": session_id,
             "session_title": session_title,
-            "async_follow_up": True,
+            "async_follow_up": mode == "async",
         }
-
-    async def park_pending(
-        self,
-        *,
-        reason: str = "manual",
-        request_id: str | None = None,
-        note: str | None = None,
-    ) -> dict[str, Any]:
-        """Pause active pending approvals & asks (or a single request_id) into PARKED state."""
-        parked_approvals = await self._approvals.park_pending(
-            reason=reason, request_id=request_id, note=note
-        )
-        parked_asks: list[dict[str, Any]] = []
-        if self._asks is not None and hasattr(self._asks, "park_pending"):
-            parked_asks = await self._asks.park_pending(request_id=request_id)
-        for item in (*parked_approvals, *parked_asks):
-            item_id = str(item.get("id") or "")
-            if item_id:
-                await self._desktop.close_request(item_id)
-        scope = f"request={request_id}, reason={reason}" if request_id else f"reason={reason}"
-        await self._log_event(
-            "park",
-            source="router",
-            channel="parked",
-            summary=(
-                f"Parked {len(parked_approvals)} approval(s) and {len(parked_asks)} ask(s) ({scope})"
-            ),
-        )
-        return {
-            "ok": True,
-            "request_id": request_id,
-            "parked_approvals": len(parked_approvals),
-            "parked_asks": len(parked_asks),
-            "approvals": parked_approvals,
-            "asks": parked_asks,
-        }
-
-    async def _send_open_requests_summary_card(self, *, reason: str) -> bool:
-        """Send a clickable open approvals/asks summary card on messenger after silence lifts."""
-        open_aps = (
-            await self._approvals.list_open_approvals()
-            if hasattr(self._approvals, "list_open_approvals")
-            else []
-        )
-        open_asks = (
-            await self._asks.list_open_asks()
-            if self._asks is not None and hasattr(self._asks, "list_open_asks")
-            else []
-        )
-        if not open_aps and not open_asks:
-            return False
-        lines = [
-            f"📋 **Open Requests** ({reason}) · {len(open_aps)} approval(s), {len(open_asks)} ask(s)"
-        ]
-        for ap in open_aps[:5]:
-            lines.append(f"• 🟡 `{format_approval_badge(ap)}` {ap.get('title', '')}")
-        for ak in open_asks[:5]:
-            lines.append(
-                f"• ❓ `{short_handle(str(ak.get('id', '')))}` {str(ak.get('question', ''))[:100]}"
-            )
-        lines.append(f"*UI: http://{self._cfg.host}:{self._cfg.port}/ui*")
-        await self._channel.send_message("\n".join(lines), text_mode="styled")
-        return True
-
-    async def _handle_auto_flush(self, channel: InteractionChannel, reason: str) -> dict[str, Any]:
-        """Auto-flush queued informs when Desktop DND or Messenger silent-hours/DND lifts."""
-        flush_res: dict[str, Any] = {
-            "flushed": 0,
-            "batched": False,
-            "channel": channel,
-            "reason": reason,
-        }
-        if self._informs is not None:
-            flush_res = await self._informs.deliver_queued(channel, reason=reason)
-        if channel == "messenger":
-            try:
-                await self._send_open_requests_summary_card(reason=reason)
-            except Exception:
-                log.debug("Failed to send open requests summary card on flush", exc_info=True)
-        return flush_res
-
-    async def unpark_all(self, *, trigger: str = "manual") -> dict[str, Any]:
-        """Resume PARKED approvals & asks with paused TTLs and flush queued informs."""
-        target = self._presence.resolve_interactive_target(high_risk=False)
-        resumed_approvals = await self._approvals.unpark_all(routing_target=target)
-        resumed_asks: list[dict[str, Any]] = []
-        if self._asks is not None and hasattr(self._asks, "unpark_all"):
-            resumed_asks = await self._asks.unpark_all(routing_target=target)
-
-        flushed_informs = 0
-        if self._informs is not None:
-            flush_channel: InteractionChannel = (
-                "desktop"
-                if (target in ("desktop", "cc_both") and trigger != "signal:/unpark")
-                else "messenger"
-            )
-            flush_res = await self._informs.deliver_queued(flush_channel, reason=trigger)
-            flushed_informs = int(flush_res.get("flushed", 0))
-
-        for ap in resumed_approvals:
-            ap_risk = str(ap.get("risk") or "normal")
-            ap_title = str(ap.get("title") or ap["id"])
-            ap_summary = str(ap.get("summary") or "")
-            ap_source = str(ap.get("source") or "approval")
-            if target in ("messenger", "cc_both") or trigger == "signal:/unpark":
-                await self._approvals.deliver_to_channel(ap)
-            if target in ("desktop", "cc_both"):
-                g_title, g_body = format_for_desktop(
-                    title=f"{short_handle(str(ap['id']))} — {ap_title}",
-                    body=ap_summary,
-                    source=ap_source,
-                    kind="approval",
-                    high_risk=ap_risk == "high",
-                )
-                nid = await send_desktop_notification_compat(
-                    self._desktop,
-                    title=g_title,
-                    body=g_body,
-                    critical=True,
-                    app_icon=resolve_desktop_icon(
-                        title=ap_title, kind="approval", high_risk=ap_risk == "high"
-                    ),
-                    actions=[
-                        (f"approve:{ap['id']}", "Approve"),
-                        (f"deny:{ap['id']}", "Deny"),
-                        (f"details:{ap['id']}", "Details…"),
-                    ],
-                    request_id=str(ap["id"]),
-                    kind="approval",
-                    dialog={
-                        "kind": "approval",
-                        "request_id": str(ap["id"]),
-                        "title": ap_title,
-                        "summary": ap_summary,
-                        "source": ap_source,
-                        "risk": ap_risk,
-                    },
-                )
-                if nid is not None:
-                    await self._approvals.set_desktop_notification_id(ap["id"], nid)
-
-        for ak in resumed_asks:
-            opts = list(ak.get("options") or [])
-            raw_ak_meta = ak.get("metadata")
-            ak_meta: dict[str, Any] = raw_ak_meta if isinstance(raw_ak_meta, dict) else {}
-            if target in ("desktop", "cc_both"):
-                actions: list[tuple[str, str]] = []
-                if len(opts) == 2 and not ak.get("allow_multiple"):
-                    for idx, opt in enumerate(opts):
-                        actions.append((f"pick:{ak['id']}:{idx}", str(opt)[:32]))
-                    actions.append((f"answer:{ak['id']}", "Answer on Desktop"))
-                else:
-                    actions.append((f"answer:{ak['id']}", "Answer on Desktop"))
-                    actions.append((f"park:{ak['id']}", "Park"))
-                dialog_spec: dict[str, Any] = {
-                    "kind": "ask",
-                    "request_id": str(ak["id"]),
-                    "title": str(ak["question"])[:120],
-                    "question": str(ak["question"]),
-                    "source": str(ak.get("source") or "ask"),
-                    "options": opts,
-                    "allow_multiple": bool(ak.get("allow_multiple")),
-                    "free_text": not opts,
-                    "default_option": ak.get("default_option"),
-                }
-                if isinstance(ak_meta.get("questions"), list):
-                    dialog_spec["questions"] = ak_meta["questions"]
-                g_title, g_body = format_for_desktop(
-                    title=f"{short_handle(str(ak['id']))} — {ak.get('source', 'ask')}",
-                    body=str(ak["question"]),
-                    source=str(ak.get("source") or "ask"),
-                    kind="ask",
-                )
-                nid = await send_desktop_notification_compat(
-                    self._desktop,
-                    title=g_title,
-                    body=g_body,
-                    critical=True,
-                    app_icon=resolve_desktop_icon(title=str(ak["question"]), kind="ask"),
-                    actions=actions,
-                    request_id=str(ak["id"]),
-                    kind="ask",
-                    options=opts,
-                    dialog=dialog_spec,
-                )
-                if nid is not None and self._asks is not None:
-                    await self._asks.set_desktop_notification_id(str(ak["id"]), nid)
-            if target in ("messenger", "cc_both") or trigger == "signal:/unpark":
-                if len(opts) >= 2 and self._asks is not None:
-                    sent = await self._channel.send_poll(
-                        str(ak["question"]),
-                        opts,
-                        allow_multiple=bool(ak.get("allow_multiple")),
-                    )
-                    if sent.sent_ts is not None:
-                        await self._asks.record_messenger_sent_ts(str(ak["id"]), sent.sent_ts)
-                else:
-                    sent = await self._channel.send_message(
-                        f"❓ **{short_handle(str(ak['id']))}** ({ak.get('source', 'ask')})\n\n{ak['question']}",
-                        text_mode="styled",
-                    )
-                    if sent.sent_ts is not None and self._asks is not None:
-                        await self._asks.record_messenger_sent_ts(str(ak["id"]), sent.sent_ts)
-
-        total_parked = len(resumed_approvals) + len(resumed_asks)
-        if total_parked > 0 or flushed_informs > 0:
-            await self._log_event(
-                "unpark",
-                source="router",
-                channel=target,
-                summary=(
-                    f"Unparked {len(resumed_approvals)} approval(s), {len(resumed_asks)} ask(s), "
-                    f"flushed {flushed_informs} inform(s) (trigger={trigger})"
-                ),
-            )
-        return {
-            "ok": True,
-            "trigger": trigger,
-            "resumed_approvals": len(resumed_approvals),
-            "resumed_asks": len(resumed_asks),
-            "flushed_informs": flushed_informs,
-        }
-
-    async def _handle_presence_return(self, reason: str) -> None:
-        await self.unpark_all(trigger=reason)
 
     async def request_system_op(
         self,

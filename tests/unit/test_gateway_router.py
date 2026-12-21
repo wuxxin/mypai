@@ -660,6 +660,7 @@ async def test_m3_read_receipt_reaction_disambiguation_quoted_inform_and_command
         inf1 = await informs.create_inform(
             title="Build A",
             body="First build summary",
+            urgency="normal",
             target_channel="desktop",
             source="omp",
         )
@@ -670,6 +671,7 @@ async def test_m3_read_receipt_reaction_disambiguation_quoted_inform_and_command
         inf2 = await informs.create_inform(
             title="Build B",
             body="Second build summary",
+            urgency="normal",
             target_channel="messenger",
             interaction_mode="reactions",
             reaction_actions={
@@ -734,6 +736,7 @@ async def test_m3_read_receipt_reaction_disambiguation_quoted_inform_and_command
         inf3 = await informs.create_inform(
             title="Morning Brief",
             body="3 tasks overdue",
+            urgency="normal",
             target_channel="desktop",
             source="dagu",
         )

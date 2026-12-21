@@ -421,11 +421,11 @@ def test_signal_burst_auto_dnd_only_when_xyz_configured() -> None:
     assert p_on.record_messenger_outbound(now=base + timedelta(seconds=40)) is True
     assert p_on.burst_dnd is True
     assert p_on.is_messenger_silent(base + timedelta(minutes=5)) is True
-    assert p_on.resolve_inform_target(now=base + timedelta(minutes=5)) == (
-        "deferred",
+    assert p_on.resolve_inform_target(urgency="normal", now=base + timedelta(minutes=5)) == (
+        "attention_queue",
         "dnd_deferred",
     )
-    assert p_on.resolve_interactive_target(now=base + timedelta(minutes=5)) == "parked"
+    assert p_on.resolve_interactive_target(now=base + timedelta(minutes=5)) == "attention_queue"
     # High-risk / alert still bypasses if high_risk_bypass_silent_hours=True
     assert p_on.resolve_inform_target(tier="alert", now=base + timedelta(minutes=5)) == (
         "messenger",

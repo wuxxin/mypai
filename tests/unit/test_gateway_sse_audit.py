@@ -555,16 +555,13 @@ async def test_all_state_mutating_gateway_routes_publish_sse_events() -> None:
         assert "approvals" in _clear()
 
         assert (
-            await client.post("/v1/park", json={"reason": "api"}, headers=gw_hdr)
+            await client.post(
+                "/v1/presence/mobile",
+                json={"lan_reachable": True, "phone_call_active": True, "call_state": "talking"},
+                headers=cb_hdr,
+            )
         ).status_code == 200
-        park_topics = _clear()
-        assert "approvals" in park_topics and "asks" in park_topics
-
-        assert (
-            await client.post("/v1/unpark", json={"trigger": "api"}, headers=gw_hdr)
-        ).status_code == 200
-        unpark_topics = _clear()
-        assert "approvals" in unpark_topics and "asks" in unpark_topics
+        assert "presence" in _clear()
 
         assert (
             await client.post(

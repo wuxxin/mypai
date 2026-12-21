@@ -254,19 +254,29 @@ def _split_punchline(
     return f"{line[: max_chars - 1].rstrip()}…", line[max_chars - 1 :].strip()
 
 
+_DESKTOP_STRIP_EMOJI_RE = re.compile(r"(?:🔴|🟡|🟢|🅿️|🅿)\ufe0f?\s*")
+
 _EMOJI_TO_DESKTOP_ICON: dict[str, str] = {
     "✅": "emblem-ok-symbolic",
     "🟢": "emblem-ok-symbolic",
-    "⚠️": "dialog-warning",
-    "🚨": "dialog-warning",
-    "🔴": "dialog-error",
-    "❌": "dialog-error",
-    "🟡": "dialog-warning",
-    "❓": "dialog-question",
-    "💬": "mail-unread",
-    "🔔": "dialog-information",
-    "ℹ️": "dialog-information",
+    "⚠️": "dialog-warning-symbolic",
+    "🚨": "dialog-error-symbolic",
+    "🔴": "dialog-error-symbolic",
+    "❌": "dialog-error-symbolic",
+    "🟡": "dialog-warning-symbolic",
+    "❓": "dialog-question-symbolic",
+    "💬": "mail-unread-symbolic",
+    "🔔": "dialog-information-symbolic",
+    "ℹ️": "dialog-information-symbolic",
 }
+
+
+def strip_desktop_indicator_emojis(text: str) -> str:
+    """Remove color-circle / status indicator emojis that GNOME Shell magnifies in notifications."""
+    if not text:
+        return ""
+    cleaned = _DESKTOP_STRIP_EMOJI_RE.sub("", text)
+    return re.sub(r"[ \t]{2,}", " ", cleaned).strip()
 
 
 def resolve_desktop_icon(
@@ -276,13 +286,13 @@ def resolve_desktop_icon(
     kind: str = "notify",
     high_risk: bool = False,
 ) -> str:
-    """Map semantic emoji/kind to a native Freedesktop/Adwaita `app_icon` name.
+    """Map semantic emoji/kind to a native Freedesktop/Adwaita symbolic `app_icon` name.
 
     Avoids placing Noto Color Emoji glyphs inside GNOME Shell 51.1's `.message-title`
     (where Clutter/Pango scales bitmap color emoji strikes to ~96px).
     """
     if high_risk:
-        return "dialog-warning"
+        return "dialog-error-symbolic"
     chosen = icon.strip().split()[0] if icon.strip() else ""
     if chosen in _EMOJI_TO_DESKTOP_ICON:
         return _EMOJI_TO_DESKTOP_ICON[chosen]
@@ -292,10 +302,10 @@ def resolve_desktop_icon(
         if first_tok in _EMOJI_TO_DESKTOP_ICON:
             return _EMOJI_TO_DESKTOP_ICON[first_tok]
     return {
-        "approval": "dialog-warning",
-        "ask": "dialog-question",
-        "conversation": "mail-unread",
-    }.get(kind, "dialog-information")
+        "approval": "dialog-warning-symbolic",
+        "ask": "dialog-question-symbolic",
+        "conversation": "mail-unread-symbolic",
+    }.get(kind, "dialog-information-symbolic")
 
 
 def format_for_desktop(
@@ -313,9 +323,10 @@ def format_for_desktop(
 
     Verified against GNOME Shell 51.1 ``messageList.js`` / ``notificationDaemon.js`` and live UI:
     - Title: plain text (GNOME runs ``Util.fixMarkup(title, false)``, so do NOT XML-escape
-      the title or entities render literally). Leading color emoji glyphs are stripped so
-      Clutter/Pango does not render a ~96px Noto Color Emoji strike; semantic iconography is
-      carried via ``resolve_desktop_icon()`` -> ``app_icon``. Limited to <=40 chars.
+      the title or entities render literally). Color-circle emojis (``🔴``, ``🟡``, ``🟢``, ``🅿️``)
+      and leading emoji glyphs are stripped so Clutter/Pango does not render a ~96px Noto Color
+      Emoji strike; semantic iconography is carried via ``resolve_desktop_icon()`` -> symbolic
+      ``app_icon`` plus crisp text tags (``[HIGH]``, ``[ACTION]``). Limited to <=40 chars.
     - Body: ``useBodyMarkup=true`` (only ``<b>``, ``<i>``, ``<u>`` & XML entities allowed;
       all ``\\n`` are collapsed to ``' '`` by ``Message.set body``, wrapped at ``34em`` up to
       1 line collapsed / ``DEFAULT_EXPAND_LINES=6`` lines expanded, hard cap 850 graphemes).
@@ -323,7 +334,9 @@ def format_for_desktop(
       lines 2+ (which remain cleanly delimited even after GNOME flattens ``\\n`` -> ``' '``),
       cap unescaped body at 360 chars, and XML-escape ``&``, ``<``, ``>``.
     """
-    clean_title = strip_markdown_for_plain(title).replace("\n", " ").strip()
+    clean_title = strip_desktop_indicator_emojis(
+        strip_markdown_for_plain(title).replace("\n", " ").strip()
+    )
     while clean_title and _starts_with_emoji(clean_title):
         # Strip only the leading emoji grapheme (and any variation selector / ZWJ / whitespace)
         idx = 1
@@ -336,13 +349,19 @@ def format_for_desktop(
         clean_title = clean_title[idx:].strip()
     if not clean_title:
         clean_title = f"MyPAI ({source})" if source else "MyPAI"
-    if high_risk and not clean_title.upper().startswith("HIGH RISK"):
-        clean_title = f"HIGH RISK: {clean_title}"
+    upper_title = clean_title.upper()
+    if high_risk and not upper_title.startswith(("[HIGH]", "HIGH RISK")):
+        clean_title = f"[HIGH] {clean_title}"
+    elif kind in ("approval", "ask") and not upper_title.startswith(("[ACTION]", "[HIGH]")):
+        clean_title = f"[ACTION] {clean_title}"
 
     desktop_title = _truncate_clean(clean_title, DESKTOP_TITLE_MAX_CHARS)
 
     plain_body = strip_markdown_for_plain(body)
-    body_lines = [ln.strip() for ln in plain_body.splitlines() if ln.strip()]
+    body_lines = [
+        strip_desktop_indicator_emojis(ln.strip()) for ln in plain_body.splitlines() if ln.strip()
+    ]
+    body_lines = [ln for ln in body_lines if ln]
 
     # Drop a duplicate leading header line if it merely repeats the title
     norm_title = re.sub(r"^\W+", "", clean_title).lower()
@@ -362,12 +381,18 @@ def format_for_desktop(
 
     if fields:
         for k, v in fields.items():
-            ks = strip_markdown_for_plain(str(k)).replace("\n", " ").strip()
-            vs = strip_markdown_for_plain(str(v)).replace("\n", " ").strip()
+            ks = strip_desktop_indicator_emojis(
+                strip_markdown_for_plain(str(k)).replace("\n", " ").strip()
+            )
+            vs = strip_desktop_indicator_emojis(
+                strip_markdown_for_plain(str(v)).replace("\n", " ").strip()
+            )
             if ks and vs:
                 detail_lines.append(f"{ks}: {vs}")
 
-    clean_footer = strip_markdown_for_plain(footer).replace("\n", " ").strip()
+    clean_footer = strip_desktop_indicator_emojis(
+        strip_markdown_for_plain(footer).replace("\n", " ").strip()
+    )
     if clean_footer:
         detail_lines.append(clean_footer)
 

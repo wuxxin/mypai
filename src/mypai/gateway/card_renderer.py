@@ -701,7 +701,6 @@ def render_status_pad_png(
     open_approvals: int,
     open_asks: int,
     unread_informs: int,
-    parked_count: int,
     active_sessions: int,
     inference_label: str,
     dnd_active: bool,
@@ -764,12 +763,11 @@ def render_status_pad_png(
         )
         draw.text((inf_x0 + 8, top_y + 4), inf_text, font=font_pill, fill=PALETTE["accent"])
 
-    # 5 metric tiles across the middle
+    # 4 metric tiles across the middle
     tiles: list[tuple[str, int, str]] = [
         ("Approvals", open_approvals, PALETTE["warn"] if open_approvals > 0 else PALETTE["ok"]),
         ("Asks", open_asks, PALETTE["accent"] if open_asks > 0 else PALETTE["muted"]),
         ("Informs", unread_informs, PALETTE["accent"] if unread_informs > 0 else PALETTE["muted"]),
-        ("Parked", parked_count, PALETTE["warn"] if parked_count > 0 else PALETTE["muted"]),
         ("Sessions", active_sessions, PALETTE["ok"] if active_sessions > 0 else PALETTE["muted"]),
     ]
     tile_top = top_y + 34
@@ -808,10 +806,10 @@ def render_status_pad_png(
     foot_y = tile_top + tile_h + 14
     attention = open_approvals + open_asks
     if attention > 0:
-        footer = f"{attention} item(s) waiting · {unread_informs} unread · {parked_count} parked"
+        footer = f"{attention} item(s) awaiting attention · {unread_informs} unread"
         foot_color = PALETTE["warn"]
-    elif unread_informs > 0 or parked_count > 0:
-        footer = f"No blocking requests · {unread_informs} unread · {parked_count} parked"
+    elif unread_informs > 0:
+        footer = f"No blocking requests · {unread_informs} unread"
         foot_color = PALETTE["text"]
     else:
         footer = f"All clear · {active_sessions} active session(s) · {inf_text}"

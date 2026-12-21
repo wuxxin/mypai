@@ -298,17 +298,24 @@ def test_presence_silent_hours_and_desktop_messenger_resolution() -> None:
     day = datetime(2026, 12, 7, 14, 0, tzinfo=timezone.utc)
     night = datetime(2026, 12, 7, 23, 30, tzinfo=timezone.utc)
 
-    # Desktop offline: day -> messenger; night -> deferred/parked; high-risk -> messenger (bypass)
-    assert pres.resolve_inform_target(now=day) == ("messenger", "sticky_messenger")
+    # Desktop offline: day -> messenger; night -> quiet attention_queue; urgent/high-risk -> messenger (bypass)
+    assert pres.resolve_inform_target(urgency="normal", now=day) == (
+        "messenger",
+        "sticky_messenger",
+    )
+    assert pres.resolve_inform_target(now=day) == ("attention_queue", "low_urgency_quiet")
     assert pres.resolve_interactive_target(now=day) == "messenger"
-    assert pres.resolve_inform_target(now=night) == ("deferred", "silent_hours_deferred")
-    assert pres.resolve_interactive_target(now=night) == "parked"
+    assert pres.resolve_inform_target(urgency="normal", now=night) == (
+        "attention_queue",
+        "silent_hours_deferred",
+    )
+    assert pres.resolve_interactive_target(now=night) == "attention_queue"
     assert pres.resolve_interactive_target(high_risk=True, now=night) == "messenger"
 
     # Desktop becomes active -> AFK-to-active returns True and flips target to desktop; high-risk -> cc_both
     flipped = pres.update_desktop_state(active=True, idle_ms=5000, now=day)
     assert flipped is True
-    assert pres.resolve_inform_target(now=day) == ("desktop", "desktop_present")
+    assert pres.resolve_inform_target(urgency="normal", now=day) == ("desktop", "desktop_present")
     assert pres.resolve_interactive_target(now=day) == "desktop"
     assert pres.resolve_interactive_target(high_risk=True, now=day) == "cc_both"
 
@@ -318,10 +325,13 @@ def test_presence_silent_hours_and_desktop_messenger_resolution() -> None:
     assert pres.preferred_channel(now=later) == "messenger"
     assert pres.resolve_interactive_target(now=later) == "messenger"
 
-    # Manual DND parks normal items and defers normal informs
+    # Manual DND routes normal items quietly to attention_queue (no parked status)
     pres.set_manual_dnd(True, duration_seconds=600, now=later)
-    assert pres.resolve_inform_target(now=later) == ("deferred", "dnd_deferred")
-    assert pres.resolve_interactive_target(now=later) == "parked"
+    assert pres.resolve_inform_target(urgency="normal", now=later) == (
+        "attention_queue",
+        "dnd_deferred",
+    )
+    assert pres.resolve_interactive_target(now=later) == "attention_queue"
     assert pres.resolve_interactive_target(high_risk=True, now=later) == "cc_both"
 
 
@@ -440,24 +450,19 @@ async def test_routing_engine_delegation_high_risk_and_timeout_failsafe() -> Non
     )
     assert ap_esc["status"] == "pending"
 
-    # 5. Manual DND parks approval + parks ask with async_follow_up=True
+    # 5. Manual DND keeps approval + ask pending quietly in Attention Queue (no parked state)
     pres.set_manual_dnd(True)
-    ap_parked = await engine.route_approval(
+    ap_quiet = await engine.route_approval(
         source="api", title="Night task", summary="deploy?", risk="normal"
     )
-    assert ap_parked["status"] == "parked"
+    assert ap_quiet["status"] == "pending"
+    assert ap_quiet["routing_target"] == "attention_queue"
 
-    ask_parked = await engine.route_ask(
+    ask_quiet = await engine.route_ask(
         source="api", question="Choose tier?", options=["Fast", "Thorough"]
     )
-    assert ask_parked["status"] == "parked"
-    assert ask_parked["async_follow_up"] is True
-
-    # Unpark resumes parked approval
-    pres.set_manual_dnd(False)
-    unpark = await engine.unpark_all(trigger="signal:/unpark")
-    assert unpark["resumed_approvals"] == 1
-    assert approvals.items[ap_parked["id"]]["status"] == "pending"
+    assert ask_quiet["status"] == "pending"
+    assert ask_quiet["routing_target"] == "attention_queue"
 
 
 def test_control_plane_ui_and_overview_auth() -> None:
@@ -553,7 +558,7 @@ def test_control_plane_ui_and_overview_auth() -> None:
     assert r_dnd.json()["manual_dnd"] is True
 
 
-def test_single_item_park_api_and_unpark_details_dialog() -> None:
+def test_retired_park_and_unpark_endpoints_return_404() -> None:
     cfg = GatewayConfig(bearer_token="secret-bearer")
     ch = _MemChannel()
     db = _FakeDb()
@@ -597,37 +602,18 @@ def test_single_item_park_api_and_unpark_details_dialog() -> None:
         headers=hdrs,
         json={"source": "worker", "title": "First", "summary": "Body 1", "mode": "async"},
     )
-    r2 = client.post(
-        "/v1/approvals",
-        headers=hdrs,
-        json={"source": "worker", "title": "Second", "summary": "Body 2", "mode": "async"},
-    )
+    assert r1.status_code == 202
     id1 = r1.json()["id"]
-    id2 = r2.json()["id"]
+    notifs = [c for c in desktop_calls if c.get("request_id") == id1]
+    assert len(notifs) == 1
+    assert any(aid == f"details:{id1}" for aid, _ in notifs[0]["actions"])
+    assert not any(aid.startswith("park:") for aid, _ in notifs[0]["actions"])
+    assert notifs[0]["dialog"]["kind"] == "approval"
+    assert notifs[0]["dialog"]["summary"] == "Body 1"
 
-    # Park only id1 via Desktop Defer payload
-    r_park = client.post(
-        "/v1/park",
-        headers=hdrs,
-        json={"request_id": id1, "reason": "desktop_defer", "note": "check later"},
-    )
-    assert r_park.status_code == 200
-    assert r_park.json()["parked_approvals"] == 1
-    assert approvals.items[id1]["status"] == "parked"
-    assert approvals.items[id1]["note"] == "check later"
-    assert approvals.items[id2]["status"] == "pending"
-    assert {"closed": id1} in desktop_calls
-
-    desktop_calls.clear()
-    r_unpark = client.post("/v1/unpark", headers=hdrs)
-    assert r_unpark.status_code == 200
-    assert r_unpark.json()["resumed_approvals"] == 1
-    assert approvals.items[id1]["routing_target"] == "desktop"
-    resumed_notifs = [c for c in desktop_calls if c.get("request_id") == id1]
-    assert len(resumed_notifs) == 1
-    assert any(aid == f"details:{id1}" for aid, _ in resumed_notifs[0]["actions"])
-    assert resumed_notifs[0]["dialog"]["kind"] == "approval"
-    assert resumed_notifs[0]["dialog"]["summary"] == "Body 1"
+    # Retired park/unpark endpoints return 404
+    assert client.post("/v1/park", headers=hdrs, json={"request_id": id1}).status_code == 404
+    assert client.post("/v1/unpark", headers=hdrs).status_code == 404
 
 
 @pytest.mark.asyncio
@@ -823,7 +809,8 @@ def test_neutral_gateway_routes_a2ui_hook_and_status_ribbon() -> None:
     assert r_ov.status_code == 200
     ov = r_ov.json()
     assert "status_summary" in ov and "status_ribbon" in ov
-    assert "informs" in ov and "asks" in ov and "parked_asks" in ov
+    assert "informs" in ov and "asks" in ov and "parked_asks" not in ov
+    assert "mobile_presence" in ov
     assert "work_complete_enabled" in ov and "last_interaction_channel" in ov
     assert "deferred_notifications" not in ov and "open_conversations" not in ov
     assert ov["status_ribbon"] == format_status_ribbon(ov["status_summary"])

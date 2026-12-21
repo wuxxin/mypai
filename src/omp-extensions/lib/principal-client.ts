@@ -5,16 +5,18 @@
 
 export type TargetChannel = "auto" | "messenger" | "desktop";
 export type InformTier = "work_complete" | "alert" | "info";
-export type OnTimeoutPolicy = "park" | "expire";
+export type AttentionUrgency = "low" | "normal" | "urgent";
 
 export interface PrincipalApprovalRequest {
   title: string;
   summary: string;
   idempotencyKey: string;
   risk?: "normal" | "high";
+  urgency?: AttentionUrgency;
   targetChannel?: TargetChannel;
-  onTimeout?: OnTimeoutPolicy;
-  maxParkedSeconds?: number;
+  toolCallId?: string;
+  parentToolCallId?: string;
+  planFilePath?: string;
   uiSurface?: Record<string, unknown>;
   source?: string;
   sessionName?: string;
@@ -28,9 +30,13 @@ export interface PrincipalApprovalRequest {
 export interface PrincipalApprovalResponse {
   id?: string;
   status?: string;
+  urgency?: AttentionUrgency;
   note?: string;
   routing_target?: string;
   delegated_to?: string | null;
+  tool_call_id?: string | null;
+  parent_tool_call_id?: string | null;
+  plan_file_path?: string | null;
 }
 
 export interface PrincipalInformRequest {
@@ -38,6 +44,7 @@ export interface PrincipalInformRequest {
   title?: string;
   fields?: Array<[string, string]> | Record<string, string>;
   tier?: InformTier;
+  urgency?: AttentionUrgency;
   targetChannel?: TargetChannel;
   source?: string;
   sessionId?: string;
@@ -50,6 +57,7 @@ export interface PrincipalInformRequest {
 export interface PrincipalInformResponse {
   ok?: boolean;
   inform_id?: string;
+  urgency?: AttentionUrgency;
   routing_target?: string;
   routing_reason?: string;
   delivery_status?: string;
@@ -61,9 +69,8 @@ export interface PrincipalAskRequest {
   options?: string[];
   allowMultiple?: boolean;
   freeText?: boolean;
+  urgency?: AttentionUrgency;
   targetChannel?: TargetChannel;
-  onTimeout?: OnTimeoutPolicy;
-  maxParkedSeconds?: number;
   uiSurface?: Record<string, unknown>;
   source?: string;
   sessionName?: string;
@@ -149,29 +156,6 @@ export function terminalIdleEscalateSeconds(): number {
   const parsed = Number(raw.trim());
   if (!Number.isFinite(parsed) || parsed <= 0) return 0;
   return parsed;
-}
-
-export function parkedWatchIntervalMs(): number {
-  const raw = process.env.MYPAI_PARKED_WATCH_INTERVAL_MS;
-  if (raw === undefined || raw.trim() === "") return 2500;
-  const parsed = Number(raw.trim());
-  if (!Number.isFinite(parsed) || parsed <= 0) return 2500;
-  return Math.max(10, Math.round(parsed));
-}
-
-function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<boolean> {
-  if (signal?.aborted) return Promise.resolve(false);
-  return new Promise<boolean>((resolve) => {
-    const timer = setTimeout(() => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve(true);
-    }, ms);
-    const onAbort = () => {
-      clearTimeout(timer);
-      resolve(false);
-    };
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
 }
 
 function resolveSessionFields(
@@ -261,6 +245,7 @@ export async function postPrincipalInform(
     ...callerMetaFields(),
     ...sessionBodyFields(session),
   };
+  if (opts.urgency !== undefined) payload.urgency = opts.urgency;
   if (opts.title !== undefined) payload.title = opts.title;
   const normFields = normalizeInformFields(opts.fields);
   if (normFields && normFields.length > 0) payload.fields = normFields;
@@ -309,8 +294,10 @@ export async function requestPrincipalApproval(
     ...callerMetaFields(),
     ...sessionBodyFields(session),
   };
-  if (opts.onTimeout !== undefined) payload.on_timeout = opts.onTimeout;
-  if (opts.maxParkedSeconds !== undefined) payload.max_parked_seconds = opts.maxParkedSeconds;
+  if (opts.urgency !== undefined) payload.urgency = opts.urgency;
+  if (opts.toolCallId !== undefined) payload.tool_call_id = opts.toolCallId;
+  if (opts.parentToolCallId !== undefined) payload.parent_tool_call_id = opts.parentToolCallId;
+  if (opts.planFilePath !== undefined) payload.plan_file_path = opts.planFilePath;
   if (opts.uiSurface !== undefined) payload.ui_surface = opts.uiSurface;
   try {
     const resp = await fetch(`${gatewayBaseUrl()}/v1/approvals`, {
@@ -351,16 +338,15 @@ export async function requestPrincipalAsk(
     options: opts.options ?? [],
     allow_multiple: Boolean(opts.allowMultiple),
     free_text: Boolean(opts.freeText),
+    urgency: opts.urgency ?? "normal",
     mode: "wait",
     ttl_seconds: ttl,
     target_channel: opts.targetChannel ?? "auto",
-    on_timeout: opts.onTimeout ?? "park",
     idempotency_key: opts.idempotencyKey,
     metadata,
     ...callerMetaFields(),
     ...sessionBodyFields(session),
   };
-  if (opts.maxParkedSeconds !== undefined) payload.max_parked_seconds = opts.maxParkedSeconds;
   if (opts.uiSurface !== undefined) payload.ui_surface = opts.uiSurface;
   try {
     const resp = await fetch(`${gatewayBaseUrl()}/v1/asks`, {
@@ -415,62 +401,4 @@ export async function fetchPrincipalAsk(
   } catch {
     return { status: 0, data: null };
   }
-}
-
-export async function waitForParkedApproval(
-  approvalId: string,
-  signal?: AbortSignal,
-): Promise<PrincipalApprovalResponse | null> {
-  const baseMs = parkedWatchIntervalMs();
-  const maxMs = Math.max(baseMs, 5000);
-  let delayMs = baseMs;
-  let consecutiveErrors = 0;
-
-  while (!signal?.aborted) {
-    const ok = await sleepWithSignal(delayMs, signal);
-    if (!ok || signal?.aborted) return null;
-    const { status, data } = await fetchPrincipalApproval(approvalId, signal);
-    if (status === 404 || status === 401 || status === 403) return null;
-    if (!data) {
-      consecutiveErrors += 1;
-      if (consecutiveErrors >= 60) return null;
-      delayMs = Math.min(maxMs, Math.round(delayMs * 1.5));
-      continue;
-    }
-    consecutiveErrors = 0;
-    if (data.status !== "parked" && data.status !== "pending") {
-      return data;
-    }
-    delayMs = Math.min(maxMs, Math.round(delayMs * 1.25));
-  }
-  return null;
-}
-
-export async function waitForParkedAsk(
-  askId: string,
-  signal?: AbortSignal,
-): Promise<PrincipalAskResponse | null> {
-  const baseMs = parkedWatchIntervalMs();
-  const maxMs = Math.max(baseMs, 5000);
-  let delayMs = baseMs;
-  let consecutiveErrors = 0;
-
-  while (!signal?.aborted) {
-    const ok = await sleepWithSignal(delayMs, signal);
-    if (!ok || signal?.aborted) return null;
-    const { status, data } = await fetchPrincipalAsk(askId, signal);
-    if (status === 404 || status === 401 || status === 403) return null;
-    if (!data) {
-      consecutiveErrors += 1;
-      if (consecutiveErrors >= 60) return null;
-      delayMs = Math.min(maxMs, Math.round(delayMs * 1.5));
-      continue;
-    }
-    consecutiveErrors = 0;
-    if (data.status !== "parked" && data.status !== "pending") {
-      return data;
-    }
-    delayMs = Math.min(maxMs, Math.round(delayMs * 1.25));
-  }
-  return null;
 }
