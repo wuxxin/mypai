@@ -63,7 +63,8 @@ flowchart LR
 
 Run a focused `/grill-me` design session in a **fresh frontier session** before writing implementation code.
 
-- Interrogate every schema, API route, CLI flag, entity prefix, sandbox capability, and backward-compatibility question with the Principal until zero ambiguities remain.
+- Interrogate every schema, API route, CLI flag, entity prefix, sandbox capability, trust boundary, and backward-compatibility question with the Principal until zero ambiguities remain.
+- Perform the **upfront Architecture & Trust-Boundary Review** (Step 1 lightweight gate) before any parallel workers begin coding.
 - Record the locked contract in `docs/phaseN-design-spec.md` (following the pattern of [Phase 8](phase8-design-spec.md), [Phase 9](phase9-design-spec.md), [Phase 10](phase10-design-spec.md), and [Phase 11](phase11-design-spec.md)), including:
 
     - Locked architectural decisions, schemas, and naming tables.
@@ -87,18 +88,19 @@ Open a **fresh Coordinator session** and fan out independent tracks across `work
 - **Strict disjoint ownership:** Every editable file belongs to at most one worker in a wave. State both `You own` and explicit `Do NOT touch` boundaries in each worker brief.
 - **No overlapping edits:** Shared files (`mkdocs.yml`, `AGENTS.md`, `docs/todo.md`, `local-inference.yml`, `mypai.yml`) are either owned by one designated track in that wave or updated solely by the Coordinator between waves.
 - **Submodule discipline:** If a track modifies a submodule (such as `submodules/aur-packages`), the worker commits inside the submodule first, updates the submodule pointer in its `mypai` commit, and reports both SHAs and worktree path.
-- **Local worker verification:** Workers run relevant unit tests, linters, typechecks, and `make docs` (for doc tracks), commit cleanly in their `workspace: "share"` worktree without pushing, and report `@coordinator [done]` with commit SHA, worktree path, summary, and observed verification output.
-- **Coordinator-only merges:** Only the Coordinator merges worker branches into the integration tree, resolves any submodule pointer updates, kills completed helpers, and runs `make all && make docs` at every wave boundary.
+- **Local worker verification:** Workers run relevant unit tests, linters, typechecks, and `make docs` (for doc tracks), execute all required legacy deletions inside their replacing track, commit cleanly in their `workspace: "share"` worktree without pushing, and report `@coordinator [done]` with commit SHA, worktree path, summary, and observed verification output.
+- **Coordinator-only merges:** Only the Coordinator merges worker branches into the integration tree, resolves any submodule pointer updates, kills completed helpers, enforces the Step 3 → 4 legacy-deletion & boundary-delta check (rejecting orphaned shims, dead flags/routes, or stale docs), and runs `make all && make docs` at every wave boundary.
 
 ### Step 4 — Live Upgrade, Cumulative Verification & Archive
 
 Close the phase with full live verification and SSOT cleanup before starting the next phase.
 
 1. Run `make all && make docs` across the fully merged tree.
-2. Deploy config/manifest/script changes through Principal Gateway `POST /v1/system/upgrade` (and execute any Principal-approved host steps such as local `lifeos` peer cutovers via `peers-mcp` or live hardware recalibrations).
-3. Run live checks for every new Phase `N` capability, plus any required A/B quality or latency gates requiring Principal sign-off.
-4. Execute the **cumulative `Phases 0 → N` regression gate** ([Live E2E Testing](e2e-testing.md)) and add permanent Phase `N` live checks to `docs/e2e-testing.md` where applicable.
-5. Update [History & Decisions](history.md) (condensing delivered milestones and linking `docs/phaseN-design-spec.md`), update [Backlog & TODO](todo.md), verify `make all && make docs` one final time, and commit cleanly.
+2. **Milestone phases only — Deep Security, Architecture & Legacy-Sweep Gate:** Before live cutover on designated milestone phases (see [Section 4](#4-two-tier-security-architecture-legacy-sweep-cadence)), spawn a dedicated read-only `security-arch-auditor` worker over the merged tree and resolve any blocking findings before proceeding.
+3. Deploy config/manifest/script changes through Principal Gateway `POST /v1/system/upgrade` (and execute any Principal-approved host steps such as local `lifeos` peer cutovers via `peers-mcp` or live hardware recalibrations).
+4. Run live checks for every new Phase `N` capability, plus any required A/B quality or latency gates requiring Principal sign-off.
+5. Execute the **cumulative `Phases 0 → N` regression gate** ([Live E2E Testing](e2e-testing.md)) and add permanent Phase `N` live checks to `docs/e2e-testing.md` where applicable.
+6. Update [History & Decisions](history.md) (condensing delivered milestones and linking `docs/phaseN-design-spec.md`), update [Backlog & TODO](todo.md), verify `make all && make docs` one final time, and commit cleanly.
 
 ---
 
@@ -134,20 +136,42 @@ Optimized for multi-day sprint headroom without 5-hour throttling, maximizing wa
 
 ---
 
-## 4. Wave Launch & Closing Checklists
+## 4. Two-Tier Security, Architecture & Legacy-Sweep Cadence
+
+Balance fast phase velocity with rigorous security and architectural hygiene using two complementary tiers.
+
+### Tier 1 — Per-Phase Lightweight Checks (Every Phase)
+
+Embedded directly into every phase's normal workflow with minimal overhead:
+
+- **Upfront Architecture & Trust-Boundary Review (Step 1):** Inspect data flows, sandbox capabilities, secret access, and cross-harness boundaries during `/grill-me` before parallel tracks begin writing code.
+- **Mandatory Legacy Deletion + Step 3 → 4 Merge Gate:** Each replacing track must delete its superseded code, shims, flags, routes, and stale docs as part of the track itself; the Coordinator rejects any merged wave that leaves orphaned shims, dead routes/flags, or stale doc references behind.
+- **Boundary-Delta Check:** Review every diff introducing or modifying sandbox capabilities (`mypai.yml`, `local-inference.yml`, `signal.yml`, `syncthing.yml`), D-Bus endpoints, network listeners, or KeePassXC/secret touchpoints against deny-by-default confinement.
+
+### Tier 2 — Deep Security, Architecture & Legacy-Sweep Gates (Milestone Phases Only)
+
+Scheduled exclusively at major architectural inflection points — **after Step 3 merge and *before* Step 4 live cutover** — so newly introduced trust boundaries and surfaces are audited before the next layer cements on top.
+
+- **Dedicated read-only `security-arch-auditor` worker:** Inspects the merged tree read-only across trust boundaries, privilege separation, auth/CSP/XSS/iframe/WS surfaces, architectural uniformity, and full legacy/dead-code residue.
+- **High-ROI Roadmap Checkpoints:** Tracked explicitly in [Backlog & TODO](todo.md) at the **End of Phase 12** (pre-Phase 13 API freeze), **End of Phase 13** (post-Svelte 5 SPA cutover), and **Phase 16 Pre-Packaging Gate** (post-Phase 14/15 live voice WS, pre-AUR `mypai` PKGBUILD).
+
+---
+
+## 5. Wave Launch & Closing Checklists
 
 ### Wave Launch Checklist
 
-- [ ] `docs/phaseN-design-spec.md` locked via `/grill-me` with explicit disjoint file ownership per track.
+- [ ] `docs/phaseN-design-spec.md` locked via `/grill-me` (including upfront Architecture & Trust-Boundary Review) with explicit disjoint file ownership per track.
 - [ ] `M0` baseline committed with spotless `git status` (including any submodule pointers).
 - [ ] Fresh Coordinator session opened on a frontier model (not `Orchestrator`).
-- [ ] Every worker brief specifies exact `You own` files, `Do NOT touch` boundaries, verification commands, and commit-without-push rules.
+- [ ] Every worker brief specifies exact `You own` files, `Do NOT touch` boundaries, legacy deletion scope, verification commands, and commit-without-push rules.
 
 ### Phase Closing Gate Checklist
 
 - [ ] All wave worktrees merged cleanly by Coordinator and finished helpers killed.
+- [ ] Step 3 → 4 merge gate verified: zero orphaned shims, dead flags/routes, unreviewed boundary deltas, or stale doc references.
 - [ ] `make all && make docs` passes with zero errors or MkDocs warnings.
+- [ ] *(Milestone phases only)* Deep `security-arch-auditor` Tier 2 gate passed prior to live cutover.
 - [ ] Live cutover applied via Principal Gateway `POST /v1/system/upgrade` (and any Principal-approved host/LifeOS steps completed).
-- [ ] All superseded legacy code, manifests, wrappers, and doc references deleted.
 - [ ] Cumulative `Phases 0 → N` live regression gate passed ([Live E2E Testing](e2e-testing.md)).
 - [ ] [History & Decisions](history.md) and [Backlog & TODO](todo.md) updated and committed cleanly.

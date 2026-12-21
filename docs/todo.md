@@ -75,6 +75,8 @@ Locked design spec: [Phase 11 Design Spec](phase11-design-spec.md). Six disjoint
    - Build the automated **Low-Risk LifeOS Validity Gate** evaluator in **shadow/advisory mode** (verdict + reasoning shown on every review card) with a single `config/gateway.yml` flag to flip live low-risk auto-approval on once calibrated.
 3. **Calendar & Email Read Skills (Local-Only PIM):**
    - Wrap already-installed host CLIs (**`himalaya`** for IMAP, **`khal`** + **`pimsync`/`vdirsyncer`** for CalDAV, optional **`khard`** for CardDAV) in thin read-only local wrappers & lean `omp` skills (strictly local-only with KeePassXC creds; never exposed to cloud `agy`) so morning briefs & local Dagu DAGs ground on real schedule, confirmations, and invoices. *(Write/draft scopes behind Principal Approval deferred to a later follow-up.)*
+4. **Deep Security, Architecture & Legacy-Sweep Gate (End of Phase 12, pre-Phase 13 API freeze):**
+   - Dedicated read-only `security-arch-auditor` pass before live cutover: local-only PIM isolation, hybrid local ↔ cloud privacy classification, Validity Gate bypass checks, and full purge of legacy `parked`/`unparked` state & static card-level `lane`.
 
 ---
 
@@ -84,6 +86,7 @@ Isolated story built cleanly once Phase 11 telemetry and Phase 12 Attention + Hy
 
 - **Stack:** Clean-slate **Svelte 5 + Tailwind v4** TypeScript static SPA built via `bun` + Vite, served directly by Principal Gateway (`:22085`) — **zero extra daemon/RAM**, fine-grained reactivity (`$state`/`$derived`) over a typed SSE state store for rock-solid push refresh and future live streaming features.
 - **Content-First UX:** Redesign away from "diagnostic dashboard" (big status flags, tiny content) toward Principal-first hierarchy — prominent human titles next to short IDs, Attention Queue & Hybrid Work-Board review/revision flows front-and-center, compact health/diagnostic pills tucked cleanly in the header/system drawer.
+- **Deep Security, Architecture & Legacy-Sweep Gate (End of Phase 13, post-Svelte 5 SPA cutover):** Dedicated read-only `security-arch-auditor` pass before live cutover covering browser/gateway auth, CSP/XSS/iframe sandboxing, SSE auth, and full purge of superseded server-rendered `ui_assets/` & legacy HTML routes.
 
 ---
 
@@ -106,6 +109,7 @@ Isolated story built cleanly once Phase 11 telemetry and Phase 12 Attention + Hy
 
 - **AUR `mypai` PKGBUILD (`submodules/aur-packages/mypai/`):** FHS-clean Arch package bundling `bin/`, `src/mypai/`, manifests (`mypai.yml`, `signal.yml`, `syncthing.yml`, `local-inference.yml`), configs, skills, and the compiled Svelte 5 WebUI on top of the stabilized Phase 11–15 layout (`namcap` clean, `pamac build mypai` / `makepkg -si`).
 - **Full Docs Restructure & Cleanup (with optional Zensical cutover):** Archive completed phase design specs, prune/merge outdated overlapping pages, fix all broken nav/relative links to `0` strict-mode warnings, reorganize cleanly around *Operator / Architecture / Runbooks*, and optionally cut over from Material for MkDocs to **Zensical** in the same sweep.
+- **Phase 16 Pre-Packaging Gate (post-Phase 14/15 live voice WS, pre-AUR `mypai` PKGBUILD):** Dedicated read-only `security-arch-auditor` pass covering full-stack confinement & WebSocket/streaming audio audit, repo-wide dead script/config sweep, and `namcap`/FHS hygiene.
 
 ---
 
