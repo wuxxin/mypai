@@ -43,7 +43,7 @@ Every feature, edge case, and bug fix requires strong automated tests before mer
 Keep documentation accurate without bogging down active multi-phase architecture sprints in premature prose rewrites.
 
 - **During active churn (e.g., Phases 11–15):** Keep operational SSOT files strictly current — `AGENTS.md`, [Backlog & TODO](todo.md), the active `docs/phaseN-design-spec.md`, [History & Decisions](history.md), and any directly touched runbook or subsystem reference.
-- **Defer site-wide polish:** Save cross-cutting narrative restructures, overlapping-page merges, link sweeps, and static-site engine migrations (such as MkDocs → Zensical) for a dedicated stabilization cap once interfaces settle.
+- **Defer site-wide polish:** Save cross-cutting narrative restructures, overlapping-page merges, link sweeps, and static-site engine migrations (such as MkDocs → Zensical) for a dedicated stabilization cap once interfaces settle — centering that overhaul on **MyPAI's unique integration layer** (how LifeOS, `omp`, `agy`, local inference, Principal Gateway, Dagu workflows, and `sandbox-ctl` unify into one cohesive local-first platform, cutting redundant upstream tool prose in favor of integration flows, contracts, and operator runbooks).
 - **Harness-neutral repository docs:** Keep `AGENTS.md` and `docs/` harness-neutral; harness-specific rules live in `gemini/GEMINI.md` or `omp/agent/`.
 
 ---
