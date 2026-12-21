@@ -13,10 +13,27 @@ const COLUMN_DEFS = [
   { key: "done", label: "Done", statuses: new Set(["done"]) },
 ];
 
-const RUNNERS_BY_LANE = {
-  LOCAL: ["lifeos-local"],
-  CLOUD: ["agy", "omp-cloud"],
+const DEFAULT_LOCAL_ROUTES = {
+  intake: { lane: "LOCAL", runner: "lifeos-local" },
+  plan: { lane: "LOCAL", runner: "lifeos-local" },
+  build: { lane: "LOCAL", runner: "lifeos-local" },
+  verify: { lane: "LOCAL", runner: "lifeos-local" },
+  ship: { lane: "LOCAL", runner: "lifeos-local" },
 };
+
+function defaultRoutesForScope(scope, cloudRunner = "agy") {
+  if (scope === "non_private") {
+    const cr = cloudRunner === "omp-cloud" ? "omp-cloud" : "agy";
+    return {
+      intake: { lane: "LOCAL", runner: "lifeos-local" },
+      plan: { lane: "CLOUD", runner: cr },
+      build: { lane: "CLOUD", runner: cr },
+      verify: { lane: "CLOUD", runner: cr },
+      ship: { lane: "LOCAL", runner: "lifeos-local" },
+    };
+  }
+  return { ...DEFAULT_LOCAL_ROUTES };
+}
 
 function defaultEl(tag, attrs, ...children) {
   const node = document.createElement(tag);
@@ -81,8 +98,25 @@ function closeDialog(dlg) {
   dlg.hidden = true;
 }
 
-function laneBadgeClass(lane) {
-  return String(lane || "").toUpperCase() === "LOCAL" ? "badge accent" : "badge";
+function cardPrivacyScope(card) {
+  return String((card && card.privacy_scope) || "private_required") === "non_private"
+    ? "non_private"
+    : "private_required";
+}
+
+function privacyBadgeInfo(scope) {
+  if (scope === "non_private") {
+    return { text: "NON-PRIVATE", cls: "badge" };
+  }
+  return { text: "PRIVATE", cls: "badge accent" };
+}
+
+function cardBuildRouteLabel(card) {
+  const routes = card && typeof card.stage_routes === "object" && card.stage_routes
+    ? card.stage_routes
+    : defaultRoutesForScope(cardPrivacyScope(card));
+  const build = routes.build || { lane: "LOCAL", runner: "lifeos-local" };
+  return `${build.lane}/${build.runner}`;
 }
 
 function statusPillForCard(card) {
@@ -131,41 +165,33 @@ function extractEvidenceSections(pack) {
       : summaryJson);
   const testObj = summaryJson.test && typeof summaryJson.test === "object"
     ? summaryJson.test
-    : (summaryJson.test_evidence && typeof summaryJson.test_evidence === "object"
-      ? summaryJson.test_evidence
-      : summaryJson);
+    : (summaryJson.tests && typeof summaryJson.tests === "object"
+      ? summaryJson.tests
+      : (summaryJson.test_evidence && typeof summaryJson.test_evidence === "object"
+        ? summaryJson.test_evidence
+        : summaryJson));
   return { summaryJson, goalObj, testObj };
 }
 
 function verdictBadgeClass(verdict) {
   const v = String(verdict || "").toUpperCase();
-  if (v === "PASS") return "badge ok";
-  if (v === "FAIL") return "badge bad";
+  if (v === "PASS" || v === "APPROVE") return "badge ok";
+  if (v === "FAIL" || v === "REVISE") return "badge bad";
   return "badge warn";
 }
 
-function syncRunnerSelect(laneSelect, runnerSelect, preferredRunner) {
-  if (!laneSelect || !runnerSelect) return;
-  const lane = String(laneSelect.value || "LOCAL").toUpperCase();
-  const allowed = RUNNERS_BY_LANE[lane] || RUNNERS_BY_LANE.LOCAL;
-  runnerSelect.replaceChildren();
-  for (const r of allowed) {
-    const opt = document.createElement("option");
-    opt.value = r;
-    opt.textContent = r;
-    if (preferredRunner && r === preferredRunner) opt.selected = true;
-    runnerSelect.appendChild(opt);
-  }
-  if (!allowed.includes(runnerSelect.value)) {
-    runnerSelect.value = allowed[0];
-  }
+function normalizeScopeFilter(raw) {
+  const v = String(raw || "all").trim().toLowerCase();
+  if (v === "private_required" || v === "local") return "private_required";
+  if (v === "non_private" || v === "cloud") return "non_private";
+  return "all";
 }
 
 export function renderBoard({
   state,
   el = defaultEl,
   fmtTime = (x) => String(x || "—"),
-  laneFilter = "all",
+  scopeFilter = "all",
   onOpenCard = null,
   onReorderBacklog = null,
   onQuickResume = null,
@@ -193,8 +219,9 @@ export function renderBoard({
     );
   }
 
-  const visibleCards = laneFilter && laneFilter !== "all"
-    ? cards.filter((c) => String(c.lane || "").toUpperCase() === laneFilter)
+  const normalizedFilter = normalizeScopeFilter(scopeFilter);
+  const visibleCards = normalizedFilter !== "all"
+    ? cards.filter((c) => cardPrivacyScope(c) === normalizedFilter)
     : cards;
 
   const backlogCards = visibleCards.filter((c) => c.status === "backlog");
@@ -226,6 +253,8 @@ export function renderBoard({
       const card = colCards[idx];
       const handle = card.short_id || shortHandle(card.id) || card.id;
       const pill = statusPillForCard(card);
+      const scope = cardPrivacyScope(card);
+      const pBadge = privacyBadgeInfo(scope);
       const isAttention = (card.status === "planned" && !card.plan_approved) || card.status === "review";
       const cardNode = make("article", {
         className: "board-card" + (isAttention ? " attention" : "") + (card.risk_level === "high" ? " high-risk" : ""),
@@ -248,9 +277,12 @@ export function renderBoard({
         "div",
         { className: "board-card-meta" },
         make("span", { className: "badge accent", text: handle, title: card.id }),
-        make("span", { className: laneBadgeClass(card.lane), text: String(card.lane || "LOCAL") }),
+        make("span", { className: pBadge.cls, text: pBadge.text }),
         card.risk_level === "high" ? make("span", { className: "badge bad", text: "HIGH" }) : null,
         card.source === "lifeos" ? make("span", { className: "badge", text: "lifeos" }) : null,
+        card.revision_count > 0
+          ? make("span", { className: "badge", text: "rev " + card.revision_count })
+          : null,
       );
       cardNode.appendChild(meta);
 
@@ -271,7 +303,7 @@ export function renderBoard({
       }
 
       const footer = make("div", { className: "board-card-footer" });
-      footer.appendChild(make("span", { className: "muted", text: card.runner || "" }));
+      footer.appendChild(make("span", { className: "muted", text: cardBuildRouteLabel(card) }));
       if (col.key === "backlog" && typeof onReorderBacklog === "function" && backlogCards.length > 1) {
         const bIdx = backlogCards.findIndex((b) => b.id === card.id);
         const reorderWrap = make("span", { className: "board-reorder-btns" });
@@ -334,6 +366,7 @@ export function renderBoard({
     } else {
       for (const card of parkedCards) {
         const handle = card.short_id || shortHandle(card.id) || card.id;
+        const pBadge = privacyBadgeInfo(cardPrivacyScope(card));
         const pCard = make("article", {
           className: "board-card board-parked-card",
           tabIndex: 0,
@@ -354,7 +387,7 @@ export function renderBoard({
             "div",
             { className: "board-card-meta" },
             make("span", { className: "badge accent", text: handle, title: card.id }),
-            make("span", { className: laneBadgeClass(card.lane), text: String(card.lane || "LOCAL") }),
+            make("span", { className: pBadge.cls, text: pBadge.text }),
             make("span", { className: "badge warn", text: card.park_reason || "someday" }),
             card.resume_status
               ? make("span", { className: "muted", text: "→ " + card.resume_status })
@@ -394,7 +427,7 @@ export function initBoard({
 }) {
   const make = typeof el === "function" ? el : defaultEl;
   let lastState = null;
-  let laneFilter = "all";
+  let scopeFilter = "all";
   let currentCardDetail = null;
   const triageFeedbackDrafts = new Map();
   let currentSubTab = "goal";
@@ -463,6 +496,8 @@ export function initBoard({
     const events = Array.isArray(currentCardDetail.events) ? currentCardDetail.events : [];
     const handle = card.short_id || shortHandle(card.id) || card.id;
     const pill = statusPillForCard(card);
+    const scope = cardPrivacyScope(card);
+    const pBadge = privacyBadgeInfo(scope);
 
     if (titleNode) {
       titleNode.textContent = `${handle} · ${card.title || ""}`;
@@ -485,17 +520,20 @@ export function initBoard({
           "div",
           { className: "req-meta" },
           make("span", { className: "badge accent", text: handle, title: card.id }),
-          make("span", { className: laneBadgeClass(card.lane), text: card.lane }),
+          make("span", { className: pBadge.cls, text: pBadge.text }),
           make("span", { className: pill.cls, text: pill.text }),
           card.risk_level === "high" ? make("span", { className: "badge bad", text: "HIGH RISK" }) : null,
-          make("span", { className: "badge", text: card.runner || "" }),
+          make("span", { className: "badge", text: cardBuildRouteLabel(card) }),
           card.source ? make("span", { className: "muted", text: "source: " + card.source }) : null,
         ),
         make("div", { className: "board-detail-desc", text: card.description || "" }),
       );
       const kvRows = [
         ["Card ID", card.id],
+        ["Privacy Scope", scope],
+        ["Build Route", cardBuildRouteLabel(card)],
         ["Priority", String(card.priority ?? 100)],
+        ["Revisions", String(card.revision_count ?? 0)],
         ["Plan ID", card.plan_id ? (card.plan_short_id || shortHandle(card.plan_id)) : "—"],
         ["Build Commit", card.build_commit_sha ? String(card.build_commit_sha).slice(0, 12) : "—"],
         ["Branch", card.branch_name || "—"],
@@ -507,6 +545,32 @@ export function initBoard({
       }
       fallback.appendChild(make("table", { className: "a2ui-kv" }, kvTbody));
       headerWrap.appendChild(fallback);
+    }
+
+    if (activePack && activePack.validity_json && typeof activePack.validity_json === "object") {
+      const vg = activePack.validity_json;
+      const vgVerdict = String(vg.verdict || "needs_principal");
+      const vgConf = String(vg.confidence || "low");
+      const vgMode = vg.auto_approved ? "auto-approved" : (vg.shadow_mode ? "shadow" : "active");
+      headerWrap.appendChild(
+        make(
+          "div",
+          { className: "card board-validity-card" },
+          make(
+            "div",
+            { className: "req-meta" },
+            make("span", {
+              className: verdictBadgeClass(vgVerdict),
+              text: "Validity: " + vgVerdict.toUpperCase(),
+            }),
+            make("span", { className: "badge", text: "confidence: " + vgConf }),
+            make("span", { className: "muted", text: vgMode + (vg.model ? " · " + vg.model : "") }),
+          ),
+          vg.reasoning
+            ? make("p", { className: "board-validity-reason", text: String(vg.reasoning) })
+            : null,
+        ),
+      );
     }
 
     if (card.last_error) {
@@ -538,35 +602,43 @@ export function initBoard({
     };
 
     if (card.status === "ideas") {
-      const promoteLane = make(
+      const promoteScope = make(
         "select",
-        { className: "select", "aria-label": "Promote target lane" },
-        make("option", { value: "LOCAL", text: "Lane: LOCAL", selected: card.lane === "LOCAL" }),
-        make("option", { value: "CLOUD", text: "Lane: CLOUD", selected: card.lane === "CLOUD" }),
+        { className: "select", "aria-label": "Promote privacy scope" },
+        make("option", {
+          value: "private_required",
+          text: "Scope: private_required (LOCAL)",
+          selected: scope === "private_required",
+        }),
+        make("option", {
+          value: "non_private",
+          text: "Scope: non_private (Hybrid CLOUD)",
+          selected: scope === "non_private",
+        }),
       );
-      actionBar.appendChild(promoteLane);
+      actionBar.appendChild(promoteScope);
       actionBar.appendChild(
         make("button", {
           type: "button",
           className: "btn btn-ok",
           text: "Promote → Backlog",
           onClick: async () => {
-            const targetLane = promoteLane.value;
-            if (card.lane === "LOCAL" && targetLane === "CLOUD") {
+            const targetScope = promoteScope.value;
+            if (scope === "private_required" && targetScope === "non_private") {
               requestDowngradeConfirm(
-                `Downgrading ${handle} from LOCAL to CLOUD copies only the card spec/plan metadata to the cloud work root (never symlinking private LifeOS files).`,
+                `Downgrading ${handle} from private_required to non_private copies only the approved card spec/plan metadata to the non-private work root (never symlinking private LifeOS files).`,
                 () => runCardMutation(
                   "/promote",
-                  { lane: "CLOUD", confirm_downgrade: true },
-                  `Promoted ${handle} to CLOUD backlog`,
+                  { privacy_scope: "non_private", confirm_downgrade: true },
+                  `Promoted ${handle} to non_private backlog`,
                 ),
               );
               return;
             }
             await runCardMutation(
               "/promote",
-              { lane: targetLane },
-              `Promoted ${handle} to ${targetLane} backlog`,
+              { privacy_scope: targetScope },
+              `Promoted ${handle} to ${targetScope} backlog`,
             );
           },
         }),
@@ -637,42 +709,55 @@ export function initBoard({
       );
     }
 
-    // Change Lane controls
+    // Privacy Scope & Hybrid Routing controls
     if (card.status !== "done") {
-      const laneSel = make(
+      const scopeSel = make(
         "select",
-        { className: "select", "aria-label": "Target lane" },
-        make("option", { value: "LOCAL", text: "Lane: LOCAL", selected: card.lane === "LOCAL" }),
-        make("option", { value: "CLOUD", text: "Lane: CLOUD", selected: card.lane === "CLOUD" }),
+        { className: "select", "aria-label": "Privacy scope" },
+        make("option", {
+          value: "private_required",
+          text: "Scope: private_required (LOCAL)",
+          selected: scope === "private_required",
+        }),
+        make("option", {
+          value: "non_private",
+          text: "Scope: non_private (Hybrid)",
+          selected: scope === "non_private",
+        }),
       );
-      const runnerSel = make("select", { className: "select", "aria-label": "Target runner" });
-      syncRunnerSelect(laneSel, runnerSel, card.runner);
-      laneSel.addEventListener("change", () => syncRunnerSelect(laneSel, runnerSel));
-      actionBar.appendChild(laneSel);
-      actionBar.appendChild(runnerSel);
+      const cloudRunnerSel = make(
+        "select",
+        { className: "select", "aria-label": "Cloud stage runner" },
+        make("option", { value: "agy", text: "Cloud runner: agy" }),
+        make("option", { value: "omp-cloud", text: "Cloud runner: omp-cloud" }),
+      );
+      const existingBuildRunner = card.stage_routes && card.stage_routes.build && card.stage_routes.build.runner;
+      if (existingBuildRunner === "omp-cloud") cloudRunnerSel.value = "omp-cloud";
+      actionBar.appendChild(scopeSel);
+      actionBar.appendChild(cloudRunnerSel);
       actionBar.appendChild(
         make("button", {
           type: "button",
           className: "btn btn-accent",
-          text: "Change Lane",
+          text: "Update Privacy & Routing",
           onClick: async () => {
-            const targetLane = laneSel.value;
-            const targetRunner = runnerSel.value;
-            if (card.lane === "LOCAL" && targetLane === "CLOUD") {
+            const targetScope = scopeSel.value;
+            const routes = defaultRoutesForScope(targetScope, cloudRunnerSel.value);
+            if (scope === "private_required" && targetScope === "non_private") {
               requestDowngradeConfirm(
-                `Downgrading ${handle} from LOCAL to CLOUD copies ONLY the approved card spec/plan metadata cleanly to the cloud work root. Continue?`,
+                `Downgrading ${handle} from private_required to non_private copies ONLY the approved card spec/plan metadata cleanly to the non-private work root. Continue?`,
                 () => runCardMutation(
-                  "/lane",
-                  { lane: "CLOUD", runner: targetRunner, confirm_downgrade: true },
-                  `Moved ${handle} to CLOUD (${targetRunner})`,
+                  "/privacy-scope",
+                  { privacy_scope: "non_private", stage_routes: routes, confirm_downgrade: true },
+                  `Updated ${handle} to non_private (${cloudRunnerSel.value})`,
                 ),
               );
               return;
             }
             await runCardMutation(
-              "/lane",
-              { lane: targetLane, runner: targetRunner, confirm_downgrade: false },
-              `Updated lane for ${handle} to ${targetLane} (${targetRunner})`,
+              "/privacy-scope",
+              { privacy_scope: targetScope, stage_routes: routes, confirm_downgrade: false },
+              `Updated ${handle} privacy scope to ${targetScope}`,
             );
           },
         }),
@@ -693,15 +778,34 @@ export function initBoard({
     actionsCard.appendChild(actionBar);
 
     if (card.status === "review") {
+      const kindSel = make(
+        "select",
+        { id: "board-request-changes-kind", className: "select", "aria-label": "Revision kind" },
+        make("option", { value: "adjust", text: "Adjust (keep plan & worktree → build)" }),
+        make("option", { value: "extend", text: "Extend (keep branch → plan/build)" }),
+        make("option", { value: "replan", text: "Replan (fresh plan from backlog)" }),
+      );
+      const skipReplanCb = make("input", {
+        type: "checkbox",
+        id: "board-request-changes-skip-replan",
+      });
+      const skipReplanLbl = make(
+        "label",
+        { className: "muted" },
+        skipReplanCb,
+        " Skip replan (extend directly to build)",
+      );
       const feedbackBox = make("textarea", {
         id: "board-request-changes-input",
         className: "input-inline board-feedback-input",
         rows: 2,
-        placeholder: "Describe requested changes (sends card back to build reusing worktree)…",
+        placeholder: "Describe requested changes / extension feedback…",
       });
       const feedbackRow = make(
         "div",
         { className: "board-feedback-row" },
+        kindSel,
+        skipReplanLbl,
         feedbackBox,
         make("button", {
           type: "button",
@@ -716,8 +820,12 @@ export function initBoard({
             }
             await runCardMutation(
               "/request-changes",
-              { feedback },
-              `Requested changes on ${handle}`,
+              {
+                kind: kindSel.value || "adjust",
+                feedback,
+                skip_replan: Boolean(skipReplanCb.checked),
+              },
+              `Requested ${kindSel.value || "adjust"} on ${handle}`,
             );
           },
         }),
@@ -1066,12 +1174,13 @@ export function initBoard({
       const cardId = String(card.id || "");
       const handle = card.short_id || shortHandle(cardId);
       const isReview = card.status === "review";
+      const pBadge = privacyBadgeInfo(cardPrivacyScope(card));
       const gatePill = isReview
         ? make("span", { className: "badge ok", text: "Open Review" })
         : make("span", { className: "badge warn", text: "Needs Plan OK" });
 
       const metaParts = [
-        card.runner ? `runner: ${card.runner}` : "",
+        cardBuildRouteLabel(card),
         card.plan_short_id ? `plan: ${card.plan_short_id}` : "",
         card.latest_evidence_short_id ? `evidence: ${card.latest_evidence_short_id}` : "",
         card.updated_at ? fmtTime(card.updated_at) : "",
@@ -1160,7 +1269,7 @@ export function initBoard({
               }
               const res = await apiRequest(`/ui/board/cards/${encodeURIComponent(cardId)}/request-changes`, {
                 method: "POST",
-                body: { feedback },
+                body: { kind: "adjust", feedback },
               });
               if (res) {
                 triageFeedbackDrafts.delete(fbId);
@@ -1199,7 +1308,7 @@ export function initBoard({
             "div",
             { className: "req-badges" },
             make("span", { className: "badge mono", text: handle }),
-            make("span", { className: laneBadgeClass(card.lane), text: String(card.lane || "LOCAL") }),
+            make("span", { className: pBadge.cls, text: pBadge.text }),
             gatePill,
           ),
           make("span", { className: "muted mono", text: metaParts.join(" · ") }),
@@ -1222,7 +1331,7 @@ export function initBoard({
       state,
       el: make,
       fmtTime,
-      laneFilter,
+      scopeFilter,
       onOpenCard: openCardDetail,
       onReorderBacklog: reorderBacklog,
       onQuickResume: quickResume,
@@ -1231,30 +1340,23 @@ export function initBoard({
   }
 
   // Wire toolbar controls & + New Card modal
-  const laneFilterSel = document.getElementById("board-lane-filter");
-  if (laneFilterSel) {
-    laneFilterSel.addEventListener("change", () => {
-      laneFilter = laneFilterSel.value || "all";
+  const scopeFilterSel = document.getElementById("board-scope-filter") || document.getElementById("board-lane-filter");
+  if (scopeFilterSel) {
+    scopeFilterSel.addEventListener("change", () => {
+      scopeFilter = normalizeScopeFilter(scopeFilterSel.value);
       if (lastState) render(lastState);
     });
   }
 
   const newModal = document.getElementById("board-new-modal");
   const newBtn = document.getElementById("board-new-card-btn");
-  const newLane = document.getElementById("board-new-lane");
-  const newRunner = document.getElementById("board-new-runner");
   const newForm = document.getElementById("board-new-form");
   const newCancel = document.getElementById("board-new-cancel");
   const newCancelTop = document.getElementById("board-new-cancel-top");
 
-  if (newLane && newRunner) {
-    syncRunnerSelect(newLane, newRunner);
-    newLane.addEventListener("change", () => syncRunnerSelect(newLane, newRunner));
-  }
   if (newBtn) {
     newBtn.addEventListener("click", () => {
       if (newForm && typeof newForm.reset === "function") newForm.reset();
-      if (newLane && newRunner) syncRunnerSelect(newLane, newRunner);
       openDialog(newModal);
     });
   }
@@ -1265,8 +1367,12 @@ export function initBoard({
       ev.preventDefault();
       const title = (document.getElementById("board-new-title")?.value || "").trim();
       const description = (document.getElementById("board-new-desc")?.value || "").trim();
-      const lane = document.getElementById("board-new-lane")?.value || "LOCAL";
-      const runner = document.getElementById("board-new-runner")?.value || (lane === "LOCAL" ? "lifeos-local" : "agy");
+      const rawScope = document.getElementById("board-new-privacy-scope")?.value
+        || document.getElementById("board-new-lane")?.value
+        || "private_required";
+      const privacyScope = rawScope === "non_private" || rawScope === "CLOUD"
+        ? "non_private"
+        : "private_required";
       const status = document.getElementById("board-new-status")?.value || "ideas";
       const riskLevel = document.getElementById("board-new-risk")?.value || "low";
       const priority = Number(document.getElementById("board-new-priority")?.value || 100);
@@ -1281,8 +1387,7 @@ export function initBoard({
           title,
           description,
           source: "principal",
-          lane,
-          runner,
+          privacy_scope: privacyScope,
           status,
           risk_level: riskLevel,
           priority: Number.isFinite(priority) ? priority : 100,

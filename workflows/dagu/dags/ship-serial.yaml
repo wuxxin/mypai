@@ -8,7 +8,8 @@ params:
   - CARD_ID: ""
   - BUILD_COMMIT_SHA: ""
   - APPROVAL_ID: ""
-  - LANE: ""
+  - PRIVACY_SCOPE: ""
+  - STAGE_LANE: "LOCAL"
 
 preconditions:
   - condition: 'test -n "${CARD_ID}"'
@@ -27,9 +28,10 @@ handler_on:
       board-stage complete \
         --card-id "${CARD_ID}" \
         --stage ship \
-        --lane "${LANE:-auto}" \
+        --stage-lane LOCAL \
         --run-id "${DAG_RUN_ID}" \
         --outcome fail \
+        --failed-steps "${DAG_FAILED_STEPS:-}" \
         --error "Work Board ship-serial failed in run ${DAG_RUN_ID} (steps: ${DAG_FAILED_STEPS:-unknown})" \
         --gateway-url "${consts.PRINCIPAL_GATEWAY}" || true
       workflow-inform \
@@ -51,7 +53,7 @@ steps:
       board-stage authorize \
         --card-id "${CARD_ID}" \
         --stage ship \
-        --lane "${LANE:-auto}" \
+        --stage-lane LOCAL \
         --run-id "${DAG_RUN_ID}" \
         --token "${APPROVAL_ID}" \
         --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
@@ -71,7 +73,7 @@ steps:
       set -euo pipefail
       board-stage ship \
         --card-id "${CARD_ID}" \
-        --lane "${LANE:-auto}" \
+        --stage-lane LOCAL \
         --work-root "${WORK_ROOT}" \
         --card-json "${WORK_ROOT}/.runs/${DAG_RUN_ID}/card.json" \
         --approval-id "${APPROVAL_ID}" \
@@ -88,7 +90,7 @@ steps:
       board-stage complete \
         --card-id "${CARD_ID}" \
         --stage ship \
-        --lane "${LANE:-auto}" \
+        --stage-lane LOCAL \
         --run-id "${DAG_RUN_ID}" \
         --outcome ok \
         --card-json "${WORK_ROOT}/.runs/${DAG_RUN_ID}/card.json" \

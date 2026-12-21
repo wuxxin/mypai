@@ -19,8 +19,8 @@ from mypai.gateway.board_schemas import (
     BoardAuthorizeStageRequest,
     BoardCardCreateRequest,
     BoardCardPatchRequest,
-    BoardLaneChangeRequest,
     BoardParkRequest,
+    BoardPrivacyScopeUpdateRequest,
     BoardPromoteRequest,
     BoardReorderRequest,
     BoardRequestChangesRequest,
@@ -115,8 +115,22 @@ def build_board_routes(ctx: GatewayContext) -> list[Route]:
                 {"ok": False, "error": str(exc)}, status_code=422, headers=_NO_STORE
             )
         status = request.query_params.get("status", "").strip() or None
-        lane = request.query_params.get("lane", "").strip().upper() or None
-        cards = await ctx.board.list_cards(status=status, lane=lane, since=since, limit=limit)
+        privacy_scope = request.query_params.get("privacy_scope", "").strip().lower() or None
+        if privacy_scope is not None and privacy_scope not in ("private_required", "non_private"):
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "error": "Query parameter 'privacy_scope' must be 'private_required' or 'non_private'",
+                },
+                status_code=422,
+                headers=_NO_STORE,
+            )
+        cards = await ctx.board.list_cards(
+            status=status,
+            privacy_scope=privacy_scope,
+            since=since,
+            limit=limit,
+        )
         return JSONResponse({"cards": cards, "count": len(cards)}, headers=_NO_STORE)
 
     async def create_card(request: Request) -> JSONResponse:
@@ -327,7 +341,7 @@ def build_board_routes(ctx: GatewayContext) -> list[Route]:
         _ensure_board_publish("resumed", {"card_id": card.get("id", card_id)})
         return JSONResponse({"ok": True, "card": card}, headers=_NO_STORE)
 
-    async def change_lane(request: Request) -> JSONResponse:
+    async def update_privacy_scope(request: Request) -> JSONResponse:
         err = _require_board()
         if err is not None:
             return err
@@ -335,17 +349,18 @@ def build_board_routes(ctx: GatewayContext) -> list[Route]:
         card_id = request.path_params["card_id"]
         try:
             raw = await _read_json_dict(request)
-            req = BoardLaneChangeRequest.model_validate(raw)
+            req = BoardPrivacyScopeUpdateRequest.model_validate(raw)
         except (ValidationError, ValueError) as exc:
             return JSONResponse(
                 {"ok": False, "error": str(exc)}, status_code=422, headers=_NO_STORE
             )
         try:
-            card = await ctx.board.change_lane(card_id, req, actor=_api_actor(request))
+            card = await ctx.board.update_privacy_scope(card_id, req, actor=_api_actor(request))
         except BoardError as exc:
             return _board_error_response(exc)
         _ensure_board_publish(
-            "lane_changed", {"card_id": card.get("id", card_id), "lane": req.lane}
+            "privacy_scope_changed",
+            {"card_id": card.get("id", card_id), "privacy_scope": req.privacy_scope},
         )
         return JSONResponse({"ok": True, "card": card}, headers=_NO_STORE)
 
@@ -447,7 +462,16 @@ def build_board_routes(ctx: GatewayContext) -> list[Route]:
         Route("/v1/board/cards/{card_id}/replan", replan_card, methods=["POST"]),
         Route("/v1/board/cards/{card_id}/park", park_card, methods=["POST"]),
         Route("/v1/board/cards/{card_id}/resume", resume_card, methods=["POST"]),
-        Route("/v1/board/cards/{card_id}/lane", change_lane, methods=["POST"]),
+        Route(
+            "/v1/board/cards/{card_id}/privacy-scope",
+            update_privacy_scope,
+            methods=["POST"],
+        ),
+        Route(
+            "/v1/board/cards/{card_id}/routing",
+            update_privacy_scope,
+            methods=["POST"],
+        ),
         Route("/v1/board/cards/{card_id}/evidence", list_evidence, methods=["GET"]),
         Route("/v1/board/cards/{card_id}/evidence/{pack_id}", get_evidence, methods=["GET"]),
         Route("/v1/board/cards/{card_id}/events", list_events, methods=["GET"]),

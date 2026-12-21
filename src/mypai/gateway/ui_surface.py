@@ -526,6 +526,19 @@ def build_evidence_pack_surface(
     )
 
 
+def _validity_badge(validity_json: dict[str, Any]) -> tuple[str, BadgeTone]:
+    verdict = str(validity_json.get("verdict") or "needs_principal").strip().lower()
+    shadow = bool(validity_json.get("shadow_mode", True))
+    auto_approved = bool(validity_json.get("auto_approved", False))
+    if verdict == "approve":
+        if auto_approved:
+            return ("VALIDITY: AUTO-APPROVED", "ok")
+        return ("VALIDITY: APPROVE (SHADOW)" if shadow else "VALIDITY: APPROVE", "ok")
+    if verdict == "revise":
+        return ("VALIDITY: REVISE", "bad")
+    return ("VALIDITY: NEEDS PRINCIPAL", "warn")
+
+
 def build_board_card_evidence_surface(
     card: dict[str, Any],
     evidence_pack: dict[str, Any],
@@ -534,8 +547,15 @@ def build_board_card_evidence_surface(
     card_id = str(card.get("id") or evidence_pack.get("card_id") or "WK-unknown").strip()
     card_short = str(card.get("short_id") or short_handle(card_id)).strip() or card_id
     card_title = str(card.get("title") or card_short).strip() or card_short
-    lane = str(card.get("lane") or "LOCAL").strip().upper() or "LOCAL"
-    runner = str(card.get("runner") or "").strip()
+    privacy_scope = str(card.get("privacy_scope") or "private_required").strip()
+    raw_routes = card.get("stage_routes")
+    stage_routes: dict[str, Any] = raw_routes if isinstance(raw_routes, dict) else {}
+    raw_verify = stage_routes.get("verify")
+    verify_route: dict[str, Any] = raw_verify if isinstance(raw_verify, dict) else {}
+    raw_build = stage_routes.get("build")
+    build_route: dict[str, Any] = raw_build if isinstance(raw_build, dict) else {}
+    verify_lane = str(verify_route.get("lane") or "LOCAL").strip().upper() or "LOCAL"
+    build_runner = str(build_route.get("runner") or verify_route.get("runner") or "").strip()
 
     pack_id = str(evidence_pack.get("id") or "").strip()
     pack_short = str(
@@ -560,6 +580,8 @@ def build_board_card_evidence_surface(
     goal_obj: dict[str, Any] = raw_goal if isinstance(raw_goal, dict) else summary_json
 
     raw_test = summary_json.get("test")
+    if not isinstance(raw_test, dict):
+        raw_test = summary_json.get("tests")
     if not isinstance(raw_test, dict):
         raw_test = summary_json.get("test_evidence")
     test_obj: dict[str, Any] = raw_test if isinstance(raw_test, dict) else summary_json
@@ -594,18 +616,26 @@ def build_board_card_evidence_surface(
     test_tone: BadgeTone = (
         "ok" if test_status == "pass" else ("bad" if test_status == "fail" else "default")
     )
-    lane_tone: BadgeTone = "accent" if lane == "LOCAL" else "default"
+    scope_label = "PRIVATE (LOCAL)" if privacy_scope == "private_required" else "NON-PRIVATE"
+    scope_tone: BadgeTone = "accent" if privacy_scope == "private_required" else "default"
 
     badges: list[tuple[str, BadgeTone]] = [
         (f"TESTS: {test_status.upper()}", test_tone),
-        (lane, lane_tone),
+        (scope_label, scope_tone),
         (f"Attempt #{attempt_no}", "default"),
     ]
     if unverified_count > 0:
         badges.append((f"{unverified_count} UNVERIFIED", "warn"))
 
+    raw_validity = evidence_pack.get("validity_json")
+    validity_json: dict[str, Any] | None = raw_validity if isinstance(raw_validity, dict) else None
+    if validity_json is not None:
+        badges.append(_validity_badge(validity_json))
+
     metadata_rows: list[tuple[str, str]] = [
         ("Card", card_short),
+        ("Privacy", privacy_scope),
+        ("Verify Lane", verify_lane),
         ("Attempt", f"#{attempt_no}"),
         ("Plan ID", plan_short),
         ("Commit SHA", commit_short),
@@ -614,13 +644,32 @@ def build_board_card_evidence_surface(
             f"{pass_count} pass / {fail_count} fail / {unverified_count} unverified",
         ),
     ]
-    if runner:
-        metadata_rows.append(("Runner", runner))
+    if build_runner:
+        metadata_rows.append(("Runner", build_runner))
+    revision_count = int(card.get("revision_count") or 0)
+    if revision_count > 0:
+        metadata_rows.append(("Revisions", f"#{revision_count}"))
     files_changed = test_obj.get("files_changed")
     if isinstance(files_changed, int):
         insertions = int(test_obj.get("insertions") or 0)
         deletions = int(test_obj.get("deletions") or 0)
         metadata_rows.append(("Diff", f"{files_changed} file(s) (+{insertions}/-{deletions})"))
+
+    evidence_items: list[str] = []
+    if validity_json is not None:
+        v_verdict = str(validity_json.get("verdict") or "needs_principal")
+        v_conf = str(validity_json.get("confidence") or "low")
+        v_mode = (
+            "auto-approved"
+            if validity_json.get("auto_approved")
+            else ("shadow" if validity_json.get("shadow_mode", True) else "active")
+        )
+        v_model = str(validity_json.get("model") or "").strip()
+        v_summary = f"{v_verdict} ({v_conf}, {v_mode})" + (f" · {v_model}" if v_model else "")
+        metadata_rows.append(("Validity Gate", v_summary))
+        v_reason = str(validity_json.get("reasoning") or "").strip()
+        if v_reason:
+            evidence_items.append(f"Validity Gate [{v_verdict.upper()}]: {v_reason[:300]}")
 
     surface_id = f"board-ev-{pack_short or card_short}-{attempt_no}"
     subtitle = f"Evidence Pack {pack_short}" if pack_short else f"Evidence Attempt #{attempt_no}"
@@ -634,4 +683,8 @@ def build_board_card_evidence_surface(
         status_tone=goal_tone,
         badges=badges,
         metadata=metadata_rows,
+        evidence_items=evidence_items or None,
     )
+
+
+render_evidence_pack_surface = build_board_card_evidence_surface

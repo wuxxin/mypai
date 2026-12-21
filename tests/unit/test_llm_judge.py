@@ -42,6 +42,8 @@ def test_llm_judge_bin_help() -> None:
         ["--criterion", "ok?", "--timeout", "abc", "--input", "hello"],
         ["--criterion", "ok?", "--temperature", "nope", "--input", "hello"],
         ["--criterion", "ok?", "--max-tokens", "0", "--input", "hello"],
+        ["--criterion", "ok?", "--reasoning-budget", "-1", "--input", "hello"],
+        ["--criterion", "ok?", "--reasoning-budget", "abc", "--input", "hello"],
         ["--criterion", "ok?", "--unknown-flag", "x"],
         ["--criterion", "ok?", "unexpected-positional"],
     ],
@@ -277,4 +279,54 @@ def test_llm_judge_timeout_and_http_error_handling(
         http_client=_mock_sync_client(http_503_handler),
     )
     assert rc_az == 0
+    capsys.readouterr()
+
+
+def test_llm_judge_reasoning_budget_flag_forwarded_to_router(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.delenv("PRINCIPAL_GATEWAY_TOKEN", raising=False)
+    bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={
+                "model": "nanbeige4.3-3b",
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "verdict": "pass",
+                                    "confidence": 0.9,
+                                    "reason": "Checked with bounded thinking.",
+                                }
+                            )
+                        }
+                    }
+                ],
+            },
+        )
+
+    # 1. --reasoning-budget 256 -> reasoning_budget=256 and enable_thinking=True
+    rc_pos = llm_judge.main(
+        ["--criterion", "Check logic", "--input", "sample", "--reasoning-budget", "256"],
+        http_client=_mock_sync_client(handler),
+    )
+    assert rc_pos == 0
+    assert bodies[-1]["reasoning_budget"] == 256
+    assert bodies[-1]["chat_template_kwargs"] == {"enable_thinking": True}
+    capsys.readouterr()
+
+    # 2. --reasoning-budget 0 -> reasoning_budget=0 and enable_thinking=False
+    rc_zero = llm_judge.main(
+        ["--criterion", "Check logic", "--input", "sample", "--reasoning-budget=0"],
+        http_client=_mock_sync_client(handler),
+    )
+    assert rc_zero == 0
+    assert bodies[-1]["reasoning_budget"] == 0
+    assert bodies[-1]["chat_template_kwargs"] == {"enable_thinking": False}
     capsys.readouterr()

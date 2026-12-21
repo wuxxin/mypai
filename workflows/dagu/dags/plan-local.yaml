@@ -6,7 +6,8 @@ worker_selector:
   tier: exec
 params:
   - CARD_ID: ""
-  - LANE: "LOCAL"
+  - PRIVACY_SCOPE: "private_required"
+  - STAGE_LANE: "LOCAL"
   - RUNNER: "lifeos-local"
 
 preconditions:
@@ -25,9 +26,10 @@ handler_on:
       board-stage complete \
         --card-id "${CARD_ID}" \
         --stage plan \
-        --lane LOCAL \
+        --stage-lane LOCAL \
         --run-id "${DAG_RUN_ID}" \
         --outcome fail \
+        --failed-steps "${DAG_FAILED_STEPS:-}" \
         --error "Work Board plan-local failed in run ${DAG_RUN_ID} (steps: ${DAG_FAILED_STEPS:-unknown})" \
         --gateway-url "${consts.PRINCIPAL_GATEWAY}" || true
       workflow-inform \
@@ -49,7 +51,7 @@ steps:
       board-stage authorize \
         --card-id "${CARD_ID}" \
         --stage plan \
-        --lane LOCAL \
+        --stage-lane LOCAL \
         --run-id "${DAG_RUN_ID}" \
         --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
         --write-run-card \
@@ -65,7 +67,7 @@ steps:
       set -euo pipefail
       board-stage plan \
         --card-id "${CARD_ID}" \
-        --lane LOCAL \
+        --stage-lane LOCAL \
         --runner "${RUNNER:-lifeos-local}" \
         --work-root "${WORK_ROOT}" \
         --card-json "${WORK_ROOT}/.runs/${DAG_RUN_ID}/card.json" \
@@ -81,7 +83,7 @@ steps:
       board-stage complete \
         --card-id "${CARD_ID}" \
         --stage plan \
-        --lane LOCAL \
+        --stage-lane LOCAL \
         --run-id "${DAG_RUN_ID}" \
         --outcome ok \
         --payload-file "${WORK_ROOT}/.runs/${DAG_RUN_ID}/payload.json" \

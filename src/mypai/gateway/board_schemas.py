@@ -1,7 +1,8 @@
-"""Shared schemas, constants, lane/runner invariants, and serialization for the Principal Work Board."""
+"""Shared schemas, constants, hybrid stage-route invariants, and serialization for the Principal Work Board."""
 
 from __future__ import annotations
 
+import json
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -73,7 +74,6 @@ STAGE_DAG_BY_LANE: dict[tuple[BoardStage, BoardLane], str] = {
     ("verify", "LOCAL"): "verify-local",
     ("verify", "CLOUD"): "verify-cloud",
     ("ship", "LOCAL"): "ship-serial",
-    ("ship", "CLOUD"): "ship-serial",
 }
 
 STAGE_QUEUE_BY_DAG: dict[str, str] = {
@@ -98,7 +98,7 @@ ACTIVE_COLUMNS: tuple[str, ...] = (
 
 
 def validate_lane_runner(lane: BoardLane, runner: str | None) -> BoardRunner:
-    """Resolve and strictly enforce the (lane, runner) invariant matching chk_runner_lane."""
+    """Resolve and strictly enforce the per-stage (lane, runner) invariant."""
     resolved = (runner or DEFAULT_RUNNER_BY_LANE[lane]).strip()
     if resolved not in ALLOWED_RUNNERS_BY_LANE[lane]:
         allowed = ", ".join(sorted(ALLOWED_RUNNERS_BY_LANE[lane]))
@@ -108,21 +108,6 @@ def validate_lane_runner(lane: BoardLane, runner: str | None) -> BoardRunner:
     return cast(BoardRunner, resolved)
 
 
-def resolve_card_work_root(
-    lane: BoardLane,
-    card_id: str,
-    *,
-    local_work_root: Path,
-    cloud_work_root: Path,
-) -> Path:
-    """Resolve the kernel-isolated artifact & worktree directory for a card."""
-    clean_id = card_id.strip()
-    if not clean_id or "/" in clean_id or "\\" in clean_id or ".." in clean_id:
-        raise ValueError(f"Invalid card_id for work root: {card_id!r}")
-    base = local_work_root if lane == "LOCAL" else cloud_work_root
-    return base.expanduser().resolve() / clean_id
-
-
 def resolve_card_work_root_for_scope(
     privacy_scope: BoardPrivacyScope,
     card_id: str,
@@ -130,14 +115,12 @@ def resolve_card_work_root_for_scope(
     local_work_root: Path,
     cloud_work_root: Path,
 ) -> Path:
-    """Resolve the kernel-isolated artifact & worktree directory from card privacy_scope."""
-    lane: BoardLane = "LOCAL" if privacy_scope == "private_required" else "CLOUD"
-    return resolve_card_work_root(
-        lane,
-        card_id,
-        local_work_root=local_work_root,
-        cloud_work_root=cloud_work_root,
-    )
+    """Resolve the kernel-isolated artifact & worktree directory strictly from privacy_scope."""
+    clean_id = card_id.strip()
+    if not clean_id or "/" in clean_id or "\\" in clean_id or ".." in clean_id:
+        raise ValueError(f"Invalid card_id for work root: {card_id!r}")
+    base = local_work_root if privacy_scope == "private_required" else cloud_work_root
+    return base.expanduser().resolve() / clean_id
 
 
 class StageRouteSpec(BaseModel):
@@ -214,6 +197,37 @@ def default_stage_routes(
     )
 
 
+def parse_stage_routes(
+    raw: Any,
+    privacy_scope: BoardPrivacyScope = "private_required",
+    *,
+    default_cloud_runner: Literal["agy", "omp-cloud"] = "agy",
+) -> BoardStageRoutes:
+    """Parse stage_routes from dict/JSON/model and enforce privacy_scope invariants."""
+    if isinstance(raw, BoardStageRoutes):
+        return raw.enforce_privacy_scope(privacy_scope)
+    if isinstance(raw, str) and raw.strip():
+        try:
+            raw = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Invalid stage_routes JSON: {exc}") from exc
+    if isinstance(raw, dict) and raw:
+        return BoardStageRoutes.model_validate(raw).enforce_privacy_scope(privacy_scope)
+    return default_stage_routes(privacy_scope, cloud_runner=default_cloud_runner)
+
+
+def parse_revisions_json(raw: Any) -> list[dict[str, Any]]:
+    """Normalize revisions_json from DB/API payload into a list of dicts."""
+    if isinstance(raw, str) and raw.strip():
+        try:
+            raw = json.loads(raw)
+        except json.JSONDecodeError:
+            return []
+    if not isinstance(raw, list):
+        return []
+    return [dict(item) for item in raw if isinstance(item, dict)]
+
+
 class BoardRevisionEntry(BaseModel):
     """Structured Principal revision/extension record stored in board_cards.revisions_json."""
 
@@ -245,8 +259,8 @@ class BoardCardCreateRequest(BaseModel):
     title: str = Field(min_length=1, max_length=240)
     description: str = Field(min_length=1, max_length=20000)
     source: BoardSource = "principal"
-    lane: BoardLane = "LOCAL"
-    runner: BoardRunner | None = None
+    privacy_scope: BoardPrivacyScope = "private_required"
+    stage_routes: BoardStageRoutes | None = None
     status: Literal["ideas", "backlog"] = "ideas"
     priority: int = Field(default=100, ge=0, le=10000)
     risk_level: BoardRiskLevel = "low"
@@ -271,8 +285,9 @@ class BoardCardCreateRequest(BaseModel):
         return cleaned or None
 
     @model_validator(mode="after")
-    def _check_lane_runner(self) -> BoardCardCreateRequest:
-        self.runner = validate_lane_runner(self.lane, self.runner)
+    def _check_privacy_routes(self) -> BoardCardCreateRequest:
+        if self.stage_routes is not None:
+            self.stage_routes.enforce_privacy_scope(self.privacy_scope)
         return self
 
 
@@ -290,10 +305,29 @@ class BoardCardPatchRequest(BaseModel):
 class BoardPromoteRequest(BaseModel):
     """Payload for POST /v1/board/cards/{id}/promote (ideas -> backlog)."""
 
-    lane: BoardLane | None = None
-    runner: BoardRunner | None = None
+    privacy_scope: BoardPrivacyScope | None = None
+    stage_routes: BoardStageRoutes | None = None
     priority: int | None = Field(default=None, ge=0, le=10000)
     confirm_downgrade: bool = False
+
+
+class BoardPrivacyScopeUpdateRequest(BaseModel):
+    """Payload for POST /v1/board/cards/{id}/privacy-scope and /routing."""
+
+    privacy_scope: BoardPrivacyScope
+    stage_routes: BoardStageRoutes | None = None
+    confirm_downgrade: bool = False
+
+    @model_validator(mode="after")
+    def _check_privacy_routes(self) -> BoardPrivacyScopeUpdateRequest:
+        if self.stage_routes is not None:
+            self.stage_routes.enforce_privacy_scope(self.privacy_scope)
+        return self
+
+
+# Temporary import stub for untouchable routes/ui.py in isolated T3 worktree;
+# Coordinator purges this line during Step 3 merge alongside routes/ui.py.
+BoardLaneChangeRequest = BoardPrivacyScopeUpdateRequest
 
 
 class BoardRequestChangesRequest(BaseModel):
@@ -317,19 +351,6 @@ class BoardParkRequest(BaseModel):
 
     reason: BoardParkReason = "someday"
     note: str | None = Field(default=None, max_length=2000)
-
-
-class BoardLaneChangeRequest(BaseModel):
-    """Payload for POST /v1/board/cards/{id}/lane."""
-
-    lane: BoardLane
-    runner: BoardRunner | None = None
-    confirm_downgrade: bool = False
-
-    @model_validator(mode="after")
-    def _check_lane_runner(self) -> BoardLaneChangeRequest:
-        self.runner = validate_lane_runner(self.lane, self.runner)
-        return self
 
 
 class BoardReorderRequest(BaseModel):
@@ -404,12 +425,33 @@ def _iso(value: Any) -> str | None:
     return str(value)
 
 
+def _parse_json_obj(raw: Any) -> dict[str, Any] | None:
+    if raw is None:
+        return None
+    if isinstance(raw, dict):
+        return dict(raw)
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            return None
+    return None
+
+
 def serialize_board_card(row: dict[str, Any]) -> dict[str, Any]:
-    """Serialize a board_cards DB row to a JSON-safe API dict with short handles."""
+    """Serialize a hybrid board_cards DB row to a JSON-safe API dict with short handles."""
     card_id = str(row["id"])
     plan_id = row.get("plan_id")
     evidence_id = row.get("latest_evidence_id")
     approval_id = row.get("approval_id")
+    raw_scope = str(row.get("privacy_scope") or "private_required").strip()
+    privacy_scope: BoardPrivacyScope = (
+        "non_private" if raw_scope == "non_private" else "private_required"
+    )
+    routes = parse_stage_routes(row.get("stage_routes"), privacy_scope)
+    revisions = parse_revisions_json(row.get("revisions_json"))
     return {
         "id": card_id,
         "short_id": short_handle(card_id),
@@ -417,8 +459,8 @@ def serialize_board_card(row: dict[str, Any]) -> dict[str, Any]:
         "title": row["title"],
         "description": row["description"],
         "source": row["source"],
-        "lane": row["lane"],
-        "runner": row["runner"],
+        "privacy_scope": privacy_scope,
+        "stage_routes": routes.model_dump(mode="json"),
         "status": row["status"],
         "park_reason": row.get("park_reason"),
         "resume_status": row.get("resume_status"),
@@ -440,6 +482,8 @@ def serialize_board_card(row: dict[str, Any]) -> dict[str, Any]:
         "active_dagu_run_id": row.get("active_dagu_run_id"),
         "active_dagu_dag": row.get("active_dagu_dag"),
         "attempt_count": int(row.get("attempt_count", 0)),
+        "revision_count": int(row.get("revision_count", len(revisions))),
+        "revisions_json": revisions,
         "last_error": row.get("last_error"),
         "metadata": dict(row.get("metadata") or {}),
         "created_at": _iso(row.get("created_at")),
@@ -464,7 +508,8 @@ def serialize_evidence_pack(row: dict[str, Any]) -> dict[str, Any]:
         "test_status": row["test_status"],
         "artifact_dir": str(row["artifact_dir"]),
         "summary_json": dict(row.get("summary_json") or {}),
-        "ui_surface": row.get("ui_surface"),
+        "ui_surface": _parse_json_obj(row.get("ui_surface")),
+        "validity_json": _parse_json_obj(row.get("validity_json")),
         "created_at": _iso(row.get("created_at")),
     }
 

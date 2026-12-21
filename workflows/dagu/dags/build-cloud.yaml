@@ -3,7 +3,8 @@ queue: build-cloud
 params:
   - CARD_ID: ""
   - PLAN_ID: ""
-  - LANE: "CLOUD"
+  - PRIVACY_SCOPE: "non_private"
+  - STAGE_LANE: "CLOUD"
   - RUNNER: "agy"
 
 preconditions:
@@ -17,9 +18,10 @@ handler_on:
       board-stage complete \
         --card-id "${CARD_ID}" \
         --stage build \
-        --lane CLOUD \
+        --stage-lane CLOUD \
         --run-id "${DAG_RUN_ID}" \
         --outcome fail \
+        --failed-steps "${DAG_FAILED_STEPS:-}" \
         --error "Work Board build-cloud failed in run ${DAG_RUN_ID} (steps: ${DAG_FAILED_STEPS:-unknown})" \
         --gateway-url "${consts.PRINCIPAL_GATEWAY}" || true
       workflow-inform \
@@ -41,7 +43,7 @@ steps:
       board-stage authorize \
         --card-id "${CARD_ID}" \
         --stage build \
-        --lane CLOUD \
+        --stage-lane CLOUD \
         --run-id "${DAG_RUN_ID}" \
         --token "${PLAN_ID}" \
         --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
@@ -58,7 +60,7 @@ steps:
       set -euo pipefail
       board-stage build \
         --card-id "${CARD_ID}" \
-        --lane CLOUD \
+        --stage-lane CLOUD \
         --runner "${RUNNER:-agy}" \
         --work-root "${WORK_ROOT}" \
         --card-json "${WORK_ROOT}/.runs/${DAG_RUN_ID}/card.json" \
@@ -75,7 +77,7 @@ steps:
       board-stage complete \
         --card-id "${CARD_ID}" \
         --stage build \
-        --lane CLOUD \
+        --stage-lane CLOUD \
         --run-id "${DAG_RUN_ID}" \
         --outcome ok \
         --payload-file "${WORK_ROOT}/.runs/${DAG_RUN_ID}/payload.json" \

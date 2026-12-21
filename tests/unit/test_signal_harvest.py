@@ -73,7 +73,7 @@ def test_signal_harvest_filters_telemetry_caps_at_3_and_posts_cards(
                             "id": "WK-01945a2b-1111-7aaa-8bbb-00000011affe",
                             "short_id": "WK-affe",
                             "title": "Shipped Dagu cron worker",
-                            "lane": "LOCAL",
+                            "privacy_scope": "private_required",
                             "status": "done",
                             "updated_at": "2026-12-16T21:00:00Z",
                         }
@@ -140,8 +140,8 @@ def test_signal_harvest_filters_telemetry_caps_at_3_and_posts_cards(
     ]
     for card in posted:
         assert card["source"] == "lifeos"
-        assert card["lane"] == "LOCAL"
-        assert card["runner"] == "lifeos-local"
+        assert card["privacy_scope"] == "private_required"
+        assert "lane" not in card and "runner" not in card
         assert card["status"] == "ideas"
         assert card["priority"] <= 199
 
