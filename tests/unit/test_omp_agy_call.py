@@ -437,10 +437,11 @@ def test_models_yml_and_voice_ts_x_client_id_contracts() -> None:
     headers = models_cfg["providers"]["llama.cpp"]["headers"]
     assert headers["x-client-id"] == "MYPAI_ROUTER_CLIENT_ID"
 
-    voice_ts = (
-        REPO_ROOT / "src" / "omp-lifeos-overlay" / "LIFEOS" / "PULSE" / "VoiceServer" / "voice.ts"
-    ).read_text(encoding="utf-8")
-    assert '"X-Client-Id": "pulse"' in voice_ts
+    voice_dir = REPO_ROOT / "src" / "omp-lifeos-overlay" / "LIFEOS" / "PULSE" / "VoiceServer"
+    voice_ts = (voice_dir / "voice.ts").read_text(encoding="utf-8")
+    local_speech_ts = (voice_dir / "local-speech.ts").read_text(encoding="utf-8")
+    assert "generateLocalSpeech" in voice_ts
+    assert '"X-Client-Id": "pulse"' in local_speech_ts
 
 
 def test_omp_call_cloud_injects_default_model_and_respects_overrides(

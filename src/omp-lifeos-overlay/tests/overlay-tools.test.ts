@@ -229,14 +229,20 @@ describe("modular host-owned overlay helpers", () => {
       });
 
       let capturedBody: Record<string, unknown> | null = null;
+      let capturedHeaders: Record<string, string> | null = null;
       const wav = await generateLocalSpeech("[warm] Hello world", opts, {
         preprocess: (s) => s.replace(/\[[^\]]+\]\s*/g, ""),
         fetchImpl: (async (_url: string | URL | Request, init?: RequestInit) => {
           capturedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+          capturedHeaders = (init?.headers ?? null) as Record<string, string> | null;
           return new Response(new Uint8Array([82, 73, 70, 70]), { status: 200 });
         }) as typeof fetch,
       });
       expect(wav.byteLength).toBe(4);
+      expect(capturedHeaders).toEqual({
+        "Content-Type": "application/json",
+        "X-Client-Id": "pulse",
+      });
       expect(capturedBody).toEqual({
         model: "kokoro",
         input: "Hello world",

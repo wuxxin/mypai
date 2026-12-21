@@ -89,7 +89,7 @@ Behavior suites live in `tests/`: `make bridge-test` runs hermetic `tests/overla
 ## Adoption Report — New Upstream `v10.0.311.1` Capabilities Worth Adopting / Adapting
 
 1. **Unified Constitution + `StartupContext.ts` (`LIFEOS/CONSTITUTION.md` + `USER/CONFIG/PREFERENCES.md`, `CLAUDE.md` retired):**
-   - **Action (Required at cutover):** Update `src/mypai/cli/omp_call.py` `_collect_system_prompt()` to load `LIFEOS/CONSTITUTION.md` plus the `StartupContext.ts` startup files (`PRINCIPAL_IDENTITY.md`, `DA_IDENTITY.md`, `PREFERENCES.md`) instead of retired `LIFEOS_SYSTEM_PROMPT.md` (which v10 moves to `.retired-<ts>/`).
+   - **Done (Track 4):** Updated `src/mypai/cli/omp_call.py` `_collect_system_prompt()` for clean `v10.0.311.1` cutover — loads `LIFEOS/CONSTITUTION.md`, `USER/PRINCIPAL/PRINCIPAL_IDENTITY.md`, `USER/DIGITAL_ASSISTANT/DA_IDENTITY.md`, and `USER/CONFIG/PREFERENCES.md` in `StartupContext.ts` order with YAML frontmatter stripped and zero legacy `LIFEOS_SYSTEM_PROMPT.md` fallback.
    - **Adopt:** Keep `USER/CONFIG/PREFERENCES.md` as the single principal rules document (migrated from `OPERATIONAL_PREFERENCES.md`) and adopt `StartupContext.ts sizes` / `ceiling` checks to keep turn-one context tight on local KV-cache budgets.
 2. **Pulse Health & Static-Asset Integrity (`503` with reason on `/healthz`, relocated config-root serving, 6-group redrawn UI):**
    - **Adopt immediately:** Pulse `/healthz` now verifies Observability assets and returns actionable `503` reasons instead of false-200 blank pages; Pulse serves from its own install dir and adds Linux systemd status reading on the Workflows page.

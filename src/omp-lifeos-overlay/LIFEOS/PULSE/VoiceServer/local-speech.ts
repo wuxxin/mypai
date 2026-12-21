@@ -152,7 +152,10 @@ export async function generateLocalSpeech(
   const fetchFn = extras.fetchImpl ?? fetch;
   const res = await fetchFn(`${opts.baseUrl}/audio/speech`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      "X-Client-Id": "pulse",
+    },
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(SPEECH_TIMEOUT_MS),
   });

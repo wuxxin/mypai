@@ -7,6 +7,7 @@ and `dagu-lifeos` bash wrappers with a single fail-closed, sandbox-aware CLI.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -69,7 +70,7 @@ Options:
   --workflow                  Workflow mode (implies --ephemeral --silent, runs -p --mode=json, extracts final text)
   --rpc                       Run omp in headless RPC mode (--mode=rpc)
   --rpc-ui                    Run omp in headless RPC UI mode (--mode=rpc-ui --no-ui)
-  --no-lifeos-prompt          Skip LIFEOS_SYSTEM_PROMPT.md + LIFEOS_OMP_APPEND_SYSTEM.md
+  --no-lifeos-prompt          Skip LifeOS startup prompt (CONSTITUTION.md + StartupContext files + LIFEOS_OMP_APPEND_SYSTEM.md)
   --config-overlay PATH       Layer an extra omp config YAML (repeatable)
   --cwd DIR                   Working directory passed to omp (--cwd)
   --name VAL                  Agent name (--agent-name=VAL)
@@ -230,15 +231,36 @@ def _build_ephemeral_agent_dir(tmpdir: Path, omp_agent_dir: Path) -> Path:
     return tmpdir
 
 
+_YAML_FRONTMATTER_RE = re.compile(r"\A---\r?\n(?:.*?\r?\n)?---(?:\r?\n|\Z)", re.DOTALL)
+
+# Mirrors LifeOS v10 `LIFEOS/TOOLS/StartupContext.ts` (`STARTUP_FILES` order & required files).
+_LIFEOS_STARTUP_FILES: tuple[tuple[str, bool], ...] = (
+    ("CONSTITUTION.md", True),
+    ("USER/PRINCIPAL/PRINCIPAL_IDENTITY.md", False),
+    ("USER/DIGITAL_ASSISTANT/DA_IDENTITY.md", False),
+    ("USER/CONFIG/PREFERENCES.md", True),
+)
+
+
+def _strip_yaml_frontmatter(text: str) -> str:
+    """Return a markdown document's body with leading YAML frontmatter stripped."""
+    return _YAML_FRONTMATTER_RE.sub("", text, count=1).strip()
+
+
 def _collect_system_prompt(opts: OmpCallOptions, env: dict[str, str]) -> str:
-    """Assemble appended system prompt chunks (fail closed on any missing file)."""
+    """Assemble appended system prompt chunks (fail closed on any missing required file)."""
     parts: list[str] = []
     if opts.lifeos and not opts.no_lifeos_prompt:
         lifeos_dir = Path(env.get("LIFEOS_DIR") or str(default_lifeos_dir())).expanduser()
-        prompt_file = lifeos_dir / "LIFEOS_SYSTEM_PROMPT.md"
-        if not prompt_file.is_file():
-            raise FileNotFoundError(f"LifeOS system prompt not found: {prompt_file}")
-        parts.append(prompt_file.read_text(encoding="utf-8").rstrip())
+        for rel, required in _LIFEOS_STARTUP_FILES:
+            prompt_file = lifeos_dir / rel
+            if not prompt_file.is_file():
+                if required:
+                    raise FileNotFoundError(f"LifeOS startup prompt not found: {prompt_file}")
+                continue
+            body = _strip_yaml_frontmatter(prompt_file.read_text(encoding="utf-8"))
+            marker = f"<!-- LIFEOS/{rel} -->"
+            parts.append(f"{marker}\n{body}" if body else marker)
 
         append_path = Path(
             env.get("LIFEOS_OMP_APPEND_SYSTEM")
