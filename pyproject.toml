@@ -21,6 +21,7 @@ dependencies = [
     "starlette>=0.45.0",
     "uvicorn>=0.34.0",
     "watchfiles>=1.0.0",
+    "websockets>=14.0",
 ]
 
 [project.optional-dependencies]

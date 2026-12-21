@@ -62,6 +62,9 @@ services:
         - src: ~/.local/sandbox/local-inference/.config/mypai/inference
           dst: ~/.config/mypai/inference
           ro: true
+        - src: /data/public/machine-learning
+          dst: /data/public/machine-learning
+          ro: true
     env:
       LOCAL_ROUTER_CONFIG: $HOME/.config/mypai/inference/router.yml
       LROUT_HOST: "127.0.0.1"

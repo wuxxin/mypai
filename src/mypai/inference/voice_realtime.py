@@ -765,10 +765,18 @@ class RealtimeVoiceSession:
         if not isinstance(raw_b64, str) or not raw_b64:
             await self._send_error("input_audio_buffer.append requires non-empty base64 'audio'")
             return
+        max_frame_bytes = min(512 * 1024, MAX_INPUT_AUDIO_BYTES)
+        max_b64_chars = ((max_frame_bytes + 2) // 3) * 4 + 4
+        if len(raw_b64) > max_b64_chars:
+            await self._send_error(f"Audio frame exceeds per-frame limit ({max_frame_bytes} bytes)")
+            return
         try:
             pcm_bytes = base64.b64decode(raw_b64, validate=True)
         except Exception:
             await self._send_error("Invalid base64 payload in input_audio_buffer.append")
+            return
+        if len(pcm_bytes) > max_frame_bytes:
+            await self._send_error(f"Audio frame exceeds per-frame limit ({max_frame_bytes} bytes)")
             return
 
         if len(self._input_audio) + len(pcm_bytes) > MAX_INPUT_AUDIO_BYTES:
@@ -822,6 +830,8 @@ class RealtimeVoiceSession:
         text_prompt = resp_opts.get("text") or event.get("text")
         if isinstance(text_prompt, str) and text_prompt.strip():
             self._history.append({"role": "user", "content": text_prompt.strip()})
+            if len(self._history) > 20:
+                self._history = self._history[-20:]
         elif self._input_audio:
             pcm_bytes = bytes(self._input_audio)
             self._input_audio.clear()

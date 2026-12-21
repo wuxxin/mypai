@@ -53,6 +53,10 @@ def build_auth_routes(ctx: GatewayContext) -> list[Route]:
                 {"error": "Gateway UI password is not configured (fail closed)"},
                 status_code=503,
             )
+        if request.headers.get("origin") or request.headers.get("sec-fetch-site"):
+            origin_ok, origin_reason = ctx.ui_auth.verify_same_origin(request)
+            if not origin_ok:
+                return JSONResponse({"error": origin_reason}, status_code=403)
         content_type = request.headers.get("content-type", "").lower()
         username = ""
         password = ""
