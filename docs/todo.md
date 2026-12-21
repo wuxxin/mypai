@@ -72,7 +72,7 @@ When working through Phases 8+ in Antigravity, **proactively remind the Principa
     - Dedicated full-form mood review interface in both the Svelte 5 SPA and GTK4/Libadwaita `mypai-attention` displaying all grouped dimensions at once (3×4 Evening blocks or Morning 2-question card), 6 tactile `-3 -2 -1 +1 +2 +3` toggle pills (never `0`, no preselection), per-dimension/session note fields, and habit toggles (`Walk`, `Workout`, `Affirmation`).
     - Cross-surface live sync: pre-fills answers already tapped on Signal, and submitting from WebUI or `mypai-attention` writes via `State.ts` and immediately deletes/terminates any open Signal poll.
 
-- **Combined `Phases 0 → 16` Interactive Principal E2E Gate:** Run one consolidated interactive Principal walkthrough at Phase 16 closeout covering both Phase 15 surfaces and Phase 16 live hybrid Mood Review across Signal, WebUI, and GNOME `mypai-attention`.
+- **Combined `Phases 0 → 16` Closing Gate & Docs Overhaul:** Run one consolidated interactive Principal walkthrough at Phase 16 closeout covering both Phase 15 surfaces and Phase 16 live hybrid Mood Review across Signal, WebUI, and GNOME `mypai-attention`, plus a full site-wide docs overhaul (integration-centric polish, cross-page link/consistency sweep, fresh screenshots/diagrams with `mkdocs build --strict` at `0` warnings, and visual inspection of the rendered site via the built-in browser for usability, common-usage clarity, and good naming).
 
 ---
 

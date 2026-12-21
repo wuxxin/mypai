@@ -78,6 +78,8 @@ general:
     LIFEOS_EVIDENCE_ROOTS: $HOME/agent-shared/code:$HOME/agent-shared/health:$HOME/agent-shared/research
     LIFEOS_TOOLS_MODEL_NAME: llama.cpp/qwen3.8-flash-next
     LIFEOS_TOOLS_MODEL_EFFORT: medium
+    LIFEOS_TOOLS_HAIKU_MODEL: llama.cpp/nanbeige4.3-3b
+    EVAL_CONCURRENCY: "1"
     DAGU_AUTH_BASIC_USERNAME: mypai
   secrets:
     GH_TOKEN: "kpxc://mypai/mypai@github.com"
@@ -253,6 +255,7 @@ services:
       LIFEOS_EVIDENCE_ROOTS: null
       LIFEOS_TOOLS_MODEL_NAME: null
       LIFEOS_TOOLS_MODEL_EFFORT: null
+      LIFEOS_TOOLS_HAIKU_MODEL: null
     secrets:
       HF_TOKEN: null
     unit:

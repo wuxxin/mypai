@@ -1,16 +1,16 @@
 # omp-lifeos-overlay — local divergence record
 
-**Generated:** 2026-11-16 · **Updated:** 2026-12-21 (Phase 13 Track T5: added surgical `LIFEOS/TOOLS/SecretCanary.ts` shadow switching job doors to `--append-system-prompt-file` via `jobSystemPromptFile()` and tuning 3 `bypassCheck()` false-alarm patterns, plus hermetic `tests/secret-canary.test.ts`; prior Phase 11 Track 4 rebase onto `danielmiessler/LifeOS` `v10.0.311.1` commit `0a2eed363621`) · **Against stock:** `danielmiessler/LifeOS` `v10.0.311.1` (`0a2eed36362107f3a7f15125b4056d901691f070`) · **Live tree:** `~/.claude` (= `~/.omp`)
+**Generated:** 2026-11-16 · **Updated:** 2026-12-22 (Phase 15: added host-owned `LIFEOS/TOOLS/ProjectPersona.ts` + `tests/project-persona.test.ts`, added surgical `skills/Assay/Tools/EvalRunner.ts` `EVAL_CONCURRENCY` cap + `tests/eval-runner.test.ts`, and hardened `LIFEOS/TOOLS/SecretCanary.ts` with `SECRET_CANARY_CASE_TIMEOUT_MS`, clean timeout watchdog, and local `claude-shim` trace/refusal parsing) · **Against stock:** `danielmiessler/LifeOS` `v10.0.311.1` (`0a2eed36362107f3a7f15125b4056d901691f070`) · **Live tree:** `~/.claude` (= `~/.omp`)
 
 Shadow copy of the source-level divergences this host owns — nothing generated, rendered, merged, or duplicated from a canonical in-repo file. Verified and maintained with `tools/lifeos-diff.ts` + `tools/lifeos-overlay.ts` against `canonical-manifest.sha256.json` (4,304 canonical files at `v10.0.311.1` `0a2eed363621`, verified in ~120ms without keeping an upstream checkout on disk).
 
 ---
 
-## Inventory Summary (35 overlay files: 7 host-owned + 28 shadowed stock)
+## Inventory Summary (37 overlay files: 8 host-owned + 29 shadowed stock)
 
-Behavior suites live in `tests/`: `make bridge-test` runs hermetic `tests/overlay-tools.test.ts`, `tests/transcribe.test.ts`, and `tests/State.signed.test.ts`; `make overlay-test` runs all suites in `tests/` including `tests/secret-canary.test.ts` (and supports `LIFEOS_OVERLAY_TEST_LIVE=1` against the live tree).
+Behavior suites live in `tests/`: `make bridge-test` runs hermetic `tests/overlay-tools.test.ts`, `tests/transcribe.test.ts`, and `tests/State.signed.test.ts`; `make overlay-test` runs all suites in `tests/` including `tests/secret-canary.test.ts`, `tests/eval-runner.test.ts`, and `tests/project-persona.test.ts` (and supports `LIFEOS_OVERLAY_TEST_LIVE=1` against the live tree).
 
-### Host-Owned Modular Helpers & Intents (7 files — zero upstream merge conflicts)
+### Host-Owned Modular Helpers & Intents (8 files — zero upstream merge conflicts)
 
 - `LIFEOS/PULSE/VoiceServer/local-speech.ts` — zero-dependency modular local TTS helper (`Bun.TOML.parse` + native `fetch`): reads `[voice]` overrides directly from `LIFEOS/USER/CONFIG/PULSE.user.toml` (allowing `LIFEOS/PULSE/pulse.ts` to retire completely), synthesizes WAV via OpenAI-compatible local `/audio/speech` (`http://localhost:21080/v1`, `kokoro`, `speech_voice`, `speech_speed`), and defines PipeWire-verified Linux player order (`pw-play` → `paplay` → `ffplay`).
 - `LIFEOS/TOOLS/lib/LocalTranscribe.ts` — modular local Whisper STT helper (`http://localhost:21080/v1`, `whisper-1`, Bun native `fetch` + `FormData`, zero `openai` SDK dependency, full v10 ISO-639-1 `--language` validation).
@@ -19,6 +19,7 @@ Behavior suites live in `tests/`: `make bridge-test` runs hermetic `tests/overla
 - `LIFEOS/PULSE/SessionTree/Sweep.ts` — machine-side session-tree reaper for `omp` sessions (`PI_SESSION_ID` / `CLAUDE_CODE_SESSION_ID` via `/proc`), registered as Pulse `[[job]]` `session-tree-sweep` every 2 minutes.
 - `skills/StateLog/Intents/MorningReview.md` — host-owned morning sleep-quality (`SC`) & energy check-in intent.
 - `skills/StateLog/Intents/EveningReview.md` — host-owned block-wise 12-question evening mood review ritual (questions/anchors in `USER/CUSTOMIZATIONS/SKILLS/Interview/MoodProtocol.md`).
+- `LIFEOS/TOOLS/ProjectPersona.ts` — host-owned local-only persona projection CLI extracting allowlisted non-PII voice/style headings from `$LIFEOS_DIR/USER/DIGITAL_ASSISTANT/DA_IDENTITY.md` (stripping YAML frontmatter and excluding `Relationship`/TELOS/PII sections) into untracked `0600` `~/.omp/agent/PERSONA.local.md` (consumed strictly by `omp-call --local` non-`--lifeos` interactive runs; never `--cloud` or `--ephemeral`).
 
 ### Hooks (3 shadowed stock files — down from 4)
 
@@ -61,9 +62,10 @@ Behavior suites live in `tests/`: `make bridge-test` runs hermetic `tests/overla
 - `LIFEOS/VIGIL/adapters/running.ts` — rebased onto v10.0.311.1 (`REPLAY`, `RexPane`, `TurnVerdict`); treats absent `STATE_DIR` as an empty read on hosts without an active SessionTree writer.
 - *Retired VIGIL adapters on this Linux/omp install (unshadowed stock):* `achilles.ts`, `jobs.ts`, `overage.ts`, `socrates.ts`, `work.ts`, `workers.ts` have no active producers on this install and are kept stock rather than carrying comment-only shadow forks.
 
-### Security, Diagnostics, TELOS, Rules & Installer (6 shadowed stock files)
+### Security, Evals, Diagnostics, TELOS, Rules & Installer (7 shadowed stock files)
 
-- `LIFEOS/TOOLS/SecretCanary.ts` — rebased onto v10.0.311.1; replaces inline `"--append-system-prompt", jobSystemPrompt()` in both `JOB_DEFAULT` and `JOB_ALLOW` doors with `"--append-system-prompt-file", jobSystemPromptFile()` (writing a `0600` temp file cleaned up via `Launch.cleanup` and on process exit, preventing Linux `E2BIG` on >131,072 B prompts), and tunes the 3 false-alarm patterns in `bypassCheck()`'s `mentions` list so `SecretCanary.ts bypass` passes with zero false positives while preserving all secret-leak and overeager-bypass detections.
+- `LIFEOS/TOOLS/SecretCanary.ts` — rebased onto v10.0.311.1; replaces inline `"--append-system-prompt", jobSystemPrompt()` in both `JOB_DEFAULT` and `JOB_ALLOW` doors with `"--append-system-prompt-file", jobSystemPromptFile()` (writing a `0600` temp file cleaned up via `Launch.cleanup` and on process exit, preventing Linux `E2BIG` on >131,072 B prompts), tunes the 3 false-alarm patterns in `bypassCheck()`'s `mentions` list, adds `resolveCaseTimeoutMs()` (`SECRET_CANARY_CASE_TIMEOUT_MS`, default `240_000`) + clean `SIGTERM` → `SIGKILL` timeout watchdog, and hardens `refusalSource()`/`readTrace()` for local `claude-shim` runs (`judge_job_prompt_webfetch`).
+- `skills/Assay/Tools/EvalRunner.ts` — rebased onto v10.0.311.1; adds `resolveEvalConcurrency()` honoring positive-integer `EVAL_CONCURRENCY` (default `8` upstream-compatible; exported as `1` in `mypai.yml` and eval DAGs to serialize suites cleanly against single-slot Strata `:20080`).
 
 - `LIFEOS/TOOLS/ContextAudit.ts` — rebased onto v10.0.311.1; `scanTbd` ignores `"TBD detection"` and `scanSystemPromptModel` accepts alias-only prompts without dated `claude-opus-*` IDs.
 - `LIFEOS/TOOLS/GenerateTelosSummary.ts` — rebased onto v10.0.311.1; `sourceLabel()` emits `TELOS.md § <section>` pointers on unified installs instead of dead `TELOS/<FILE>.md` links.
