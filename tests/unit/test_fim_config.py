@@ -54,8 +54,8 @@ def test_local_fim_confinement_and_router_backend() -> None:
     assert "--device" in args and "Vulkan0" in args
     assert "--kv-unified" in args
     assert "--flash-attn" in args and "on" in args
-    assert "--cache-type-k" in args and "f16" in args
-    assert "--cache-type-v" in args and "f16" in args
+    assert "--cache-type-k" in args and "q8_0" in args
+    assert "--cache-type-v" in args and "q4_0" in args
     assert "qwen2.5-coder-fim" in args
 
     caps = fim_svc["capabilities"]
