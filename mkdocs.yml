@@ -49,6 +49,7 @@ nav:
           - Speech-to-Text (:20090): inference/speech-to-text.md
           - Text-to-Speech (:20095): inference/text-to-speech.md
           - Image Generation (:20100): inference/image.md
+          - Validity Gate & Controller Evals: inference/validity-gate-evals.md
   - Harnesses & LifeOS:
       - OMP Runtime, Agents & Memory: omp-runtime.md
       - LifeOS on OMP: lifeos-omp-architecture.md
@@ -62,5 +63,6 @@ nav:
       - Phase 9 Design Spec: phase9-design-spec.md
       - Phase 10 Design Spec: phase10-design-spec.md
       - Phase 11 Design Spec: phase11-design-spec.md
+      - Phase 12 Design Spec: phase12-design-spec.md
       - History & Decisions: history.md
       - Backlog & TODO: todo.md

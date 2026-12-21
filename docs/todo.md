@@ -41,6 +41,8 @@ When working through Phases 8+ in Antigravity, **proactively remind the Principa
 
 ### Phase 12 — Principal Attention Contract, Hybrid Work-Board & PIM Signals
 
+> **Design Spec Locked (2026-12-21):** Full contracts, schemas, trust-boundary review, disjoint `M0` + 6-track `/swarm` ownership, legacy purge checklist, and Tier 2 `security-arch-auditor` gate are locked in [Phase 12 Design Spec](phase12-design-spec.md).
+
 1. **Decoupled Principal Attention Contract:**
 
     - Eliminate presence-driven `parked`/`unparked` item-state churn and auto-flush noise completely.
