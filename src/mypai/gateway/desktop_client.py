@@ -53,6 +53,14 @@ class DesktopBridgeClient:
         """Query `GET /v1/presence` on mypai-desktop-bridge to hydrate initial presence on gateway boot."""
         return await self._get("/v1/presence")
 
+    async def get_mobile_presence(self) -> dict[str, Any] | None:
+        """Query `GET /v1/presence/mobile` on mypai-desktop-bridge for GSConnect mobile/call state."""
+        return await self._get("/v1/presence/mobile")
+
+    async def open_attention(self) -> dict[str, Any] | None:
+        """Ask mypai-desktop-bridge (`POST /v1/attention/open`) to launch the Quick-Attention GUI."""
+        return await self._post("/v1/attention/open", {})
+
     async def get_mypai_units(self) -> dict[str, Any] | None:
         """Query `GET /v1/mypai` on mypai-desktop-bridge for `mypai.target` units & timers."""
         return await self._get("/v1/mypai")

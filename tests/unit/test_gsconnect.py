@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,16 +19,25 @@ import mypai.desktop.gsconnect as gs_mod
 import mypai.gateway.overview as ov_mod
 from mypai.desktop.bridge import DesktopBridgeService, create_bridge_app
 from mypai.desktop.gsconnect import (
+    DBUS_INTERFACE,
     GSCONNECT_BUS_NAME,
     GSCONNECT_DEVICE_INTERFACE,
     GSCONNECT_EXTENSION_UUID,
+    GSCONNECT_MATCH_RULES,
     GSCONNECT_OBJECT_PATH,
+    GSCONNECT_TELEPHONY_INTERFACE,
     GTK_ACTIONS_INTERFACE,
     OBJECT_MANAGER_INTERFACE,
+    PROPERTIES_INTERFACE,
+    GSConnectMonitor,
+    MobilePresenceSnapshot,
     check_gsconnect_setup,
     collect_gsconnect_devices,
     parse_battery_action_state,
     parse_managed_device,
+    parse_telephony_from_interfaces,
+    parse_telephony_state,
+    summarize_mobile_presence,
 )
 from mypai.desktop.gsconnect import main as gsconnect_main
 from mypai.gateway.api import create_http_app
@@ -776,3 +786,372 @@ async def test_overview_exposes_host_mobile_devices(monkeypatch: pytest.MonkeyPa
     )
     assert bridge.calls == []
     assert snap_no_host["host"]["mobile_devices"] is None
+
+
+class _EventFakeSessionBus(_FakeSessionBus):
+    """Extends _FakeSessionBus with signal handler registration and AddMatch/RemoveMatch."""
+
+    def __init__(
+        self,
+        *,
+        managed_objects: dict[str, Any] | None = None,
+        battery_by_path: dict[str, Any] | None = None,
+        telephony_by_path: dict[str, Any] | None = None,
+        allow_match: bool = True,
+    ) -> None:
+        super().__init__(managed_objects=managed_objects, battery_by_path=battery_by_path)
+        self.telephony_by_path = telephony_by_path or {}
+        self.allow_match = allow_match
+        self.handlers: list[Any] = []
+        self.added_matches: list[str] = []
+        self.removed_matches: list[str] = []
+
+    def add_message_handler(self, handler: Any) -> None:
+        self.handlers.append(handler)
+
+    def remove_message_handler(self, handler: Any) -> None:
+        if handler in self.handlers:
+            self.handlers.remove(handler)
+
+    def emit_signal(self, msg: Any) -> None:
+        for h in list(self.handlers):
+            h(msg)
+
+    async def call(self, msg: Any) -> _FakeDbusReply:
+        if msg.interface == DBUS_INTERFACE and msg.member == "AddMatch":
+            self.calls.append(msg)
+            if not self.allow_match:
+                return _FakeDbusReply(
+                    message_type=MessageType.ERROR,
+                    error_name="org.freedesktop.DBus.Error.AccessDenied",
+                    body=["match denied"],
+                )
+            self.added_matches.append(str(msg.body[0]))
+            return _FakeDbusReply(body=[])
+
+        if msg.interface == DBUS_INTERFACE and msg.member == "RemoveMatch":
+            self.calls.append(msg)
+            self.removed_matches.append(str(msg.body[0]))
+            return _FakeDbusReply(body=[])
+
+        if (
+            msg.destination == GSCONNECT_BUS_NAME
+            and msg.interface == GTK_ACTIONS_INTERFACE
+            and msg.member == "Describe"
+            and msg.body == ["telephony"]
+        ):
+            self.calls.append(msg)
+            if msg.path in self.telephony_by_path:
+                return _FakeDbusReply(body=[self.telephony_by_path[msg.path]])
+            return _FakeDbusReply(
+                message_type=MessageType.ERROR,
+                error_name="org.freedesktop.DBus.Error.InvalidArgs",
+                body=["no telephony action"],
+            )
+
+        return await super().call(msg)
+
+
+def test_parse_telephony_state_and_summarize_mobile_presence() -> None:
+    assert parse_telephony_state(None) == ("idle", None)
+    assert parse_telephony_state("ringing") == ("ringing", None)
+    assert parse_telephony_state("talking") == ("talking", None)
+    assert parse_telephony_state("missedCall") == ("idle", None)
+    assert parse_telephony_state(
+        {"event": Variant("s", "talking"), "call_id": Variant("s", "c-7")}
+    ) == (
+        "talking",
+        "c-7",
+    )
+    assert parse_telephony_state({"event": "idle", "call_id": "stale-1"}) == ("idle", None)
+    assert parse_telephony_state((True, "(ss)", [Variant("(ss)", ["ringing", "+4912345"])])) == (
+        "ringing",
+        "+4912345",
+    )
+    assert parse_telephony_state((False, "(ss)", [Variant("(ss)", ["ringing", "+4912345"])])) == (
+        "idle",
+        None,
+    )
+
+    assert parse_telephony_from_interfaces(
+        {
+            GSCONNECT_TELEPHONY_INTERFACE: {
+                "CallState": Variant("s", "talking"),
+                "CallId": Variant("s", "c-9"),
+            }
+        }
+    ) == ("talking", "c-9")
+
+    summary = summarize_mobile_presence(
+        {
+            "available": True,
+            "connected_count": 2,
+            "devices": [
+                {
+                    "id": "tab1",
+                    "name": "Tablet",
+                    "type": "tablet",
+                    "connected": True,
+                    "reachable": True,
+                    "paired": True,
+                    "battery_level": 50,
+                    "battery_charging": False,
+                },
+                {
+                    "id": "phone1",
+                    "name": "Pixel",
+                    "type": "phone",
+                    "connected": True,
+                    "reachable": True,
+                    "paired": True,
+                    "battery_level": 82,
+                    "battery_charging": True,
+                },
+            ],
+        },
+        telephony_by_id={"phone1": ("talking", "call-1")},
+    )
+    assert summary.available is True
+    assert summary.lan_reachable is True
+    assert summary.device_id == "phone1"
+    assert summary.device_name == "Pixel"
+    assert summary.battery_level == 82
+    assert summary.battery_charging is True
+    assert summary.phone_call_active is True
+    assert summary.call_state == "talking"
+    assert summary.call_id == "call-1"
+
+
+@pytest.mark.asyncio
+async def test_gsconnect_monitor_event_driven_signals_and_bridge_push(tmp_path: Path) -> None:
+    path_phone = f"{GSCONNECT_OBJECT_PATH}/Device/phone_01"
+    bus = _EventFakeSessionBus(
+        managed_objects={
+            path_phone: _device_entry(
+                dev_id="phone_01", name="Pixel 9", dev_type="phone", connected=True
+            )
+        },
+        battery_by_path={path_phone: _battery_action(charging=False, level=76)},
+    )
+
+    emitted: list[MobilePresenceSnapshot] = []
+
+    async def _on_change(snap: MobilePresenceSnapshot) -> None:
+        emitted.append(snap)
+
+    monitor = GSConnectMonitor(on_changed=_on_change)
+    subscribed = await monitor.start(bus=bus)
+    assert subscribed is True
+    assert monitor.signals_subscribed is True
+    assert len(bus.added_matches) == len(GSCONNECT_MATCH_RULES)
+    assert all(m.flags == MessageFlag.NO_AUTOSTART for m in bus.calls)
+    assert monitor.snapshot.lan_reachable is True
+    assert monitor.snapshot.battery_level == 76
+    assert monitor.snapshot.phone_call_active is False
+
+    # 1. PropertiesChanged on Telephony interface -> ringing -> talking -> idle
+    bus.emit_signal(
+        SimpleNamespace(
+            message_type=MessageType.SIGNAL,
+            interface=PROPERTIES_INTERFACE,
+            member="PropertiesChanged",
+            path=path_phone,
+            body=[
+                GSCONNECT_TELEPHONY_INTERFACE,
+                {"CallState": Variant("s", "ringing"), "CallId": Variant("s", "call-42")},
+                [],
+            ],
+        )
+    )
+    await asyncio.sleep(0.02)
+    assert emitted[-1].phone_call_active is True
+    assert emitted[-1].call_state == "ringing"
+    assert emitted[-1].call_id == "call-42"
+
+    bus.emit_signal(
+        SimpleNamespace(
+            message_type=MessageType.SIGNAL,
+            interface=PROPERTIES_INTERFACE,
+            member="PropertiesChanged",
+            path=path_phone,
+            body=[
+                GSCONNECT_TELEPHONY_INTERFACE,
+                {"CallState": Variant("s", "talking"), "CallId": Variant("s", "call-42")},
+                [],
+            ],
+        )
+    )
+    await asyncio.sleep(0.02)
+    assert emitted[-1].phone_call_active is True
+    assert emitted[-1].call_state == "talking"
+
+    # 2. org.gtk.Actions.Changed updates battery and ends call
+    bus.emit_signal(
+        SimpleNamespace(
+            message_type=MessageType.SIGNAL,
+            interface=GTK_ACTIONS_INTERFACE,
+            member="Changed",
+            path=path_phone,
+            body=[
+                [],
+                {},
+                {
+                    "battery": Variant("(bsii)", [True, "battery-good-charging", 81, 1200]),
+                    "telephony": Variant("s", "idle"),
+                },
+                {},
+            ],
+        )
+    )
+    await asyncio.sleep(0.02)
+    assert emitted[-1].battery_level == 81
+    assert emitted[-1].battery_charging is True
+    assert emitted[-1].phone_call_active is False
+    assert emitted[-1].call_state == "idle"
+    assert emitted[-1].call_id is None
+
+    # 3. muteCall action enabled/disabled reflects ringing state cleanly
+    bus.emit_signal(
+        SimpleNamespace(
+            message_type=MessageType.SIGNAL,
+            interface=GTK_ACTIONS_INTERFACE,
+            member="Changed",
+            path=path_phone,
+            body=[[], {"muteCall": True}, {}, {}],
+        )
+    )
+    await asyncio.sleep(0.02)
+    assert emitted[-1].phone_call_active is True
+    assert emitted[-1].call_state == "ringing"
+
+    bus.emit_signal(
+        SimpleNamespace(
+            message_type=MessageType.SIGNAL,
+            interface=GTK_ACTIONS_INTERFACE,
+            member="Changed",
+            path=path_phone,
+            body=[[], {"muteCall": False}, {}, {}],
+        )
+    )
+    await asyncio.sleep(0.02)
+    assert emitted[-1].phone_call_active is False
+    assert emitted[-1].call_state == "idle"
+
+    # 4. NameOwnerChanged with empty new owner clears presence cleanly
+    bus.emit_signal(
+        SimpleNamespace(
+            message_type=MessageType.SIGNAL,
+            interface=DBUS_INTERFACE,
+            member="NameOwnerChanged",
+            path="/org/freedesktop/DBus",
+            body=[GSCONNECT_BUS_NAME, ":1.55", ""],
+        )
+    )
+    await asyncio.sleep(0.02)
+    assert emitted[-1].available is False
+    assert emitted[-1].lan_reachable is False
+
+    await monitor.stop()
+    assert bus.handlers == []
+    assert len(bus.removed_matches) == len(GSCONNECT_MATCH_RULES)
+
+    # 5. End-to-end DesktopBridgeService pushes mobile presence delta to POST /v1/presence/mobile
+    pushed: list[tuple[str, dict[str, Any], str]] = []
+
+    def _gw_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8")) if request.content else {}
+        pushed.append((request.url.path, body, request.headers.get("authorization", "")))
+        return httpx.Response(200, json={"ok": True})
+
+    gw_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(_gw_handler), base_url="http://gateway"
+    )
+    bus2 = _EventFakeSessionBus(
+        managed_objects={
+            path_phone: _device_entry(
+                dev_id="phone_01", name="Pixel 9", dev_type="phone", connected=True
+            )
+        },
+        battery_by_path={path_phone: _battery_action(charging=True, level=90)},
+    )
+    mon2 = GSConnectMonitor()
+    svc = DesktopBridgeService(
+        gateway_url="http://gateway",
+        callback_token="bridge-cb-tok",
+        dbus_backend=cast(Any, _FakeBridgeDbus()),
+        gsconnect_monitor=mon2,
+        http_client=gw_client,
+        attachments_dir=tmp_path / "att2",
+    )
+    await mon2.start(bus=bus2)
+    await svc._on_mobile_presence_changed(mon2.snapshot)
+    assert pushed[-1][0] == "/v1/presence/mobile"
+    assert pushed[-1][2] == "Bearer bridge-cb-tok"
+    assert pushed[-1][1]["lan_reachable"] is True
+    assert pushed[-1][1]["battery_level"] == 90
+    assert pushed[-1][1]["phone_call_active"] is False
+
+    # Trigger incoming call -> pushes immediately to /v1/presence/mobile
+    bus2.emit_signal(
+        SimpleNamespace(
+            message_type=MessageType.SIGNAL,
+            interface=PROPERTIES_INTERFACE,
+            member="PropertiesChanged",
+            path=path_phone,
+            body=[
+                GSCONNECT_TELEPHONY_INTERFACE,
+                {"CallState": Variant("s", "talking"), "CallId": Variant("s", "call-88")},
+                [],
+            ],
+        )
+    )
+    await asyncio.sleep(0.02)
+    assert pushed[-1][0] == "/v1/presence/mobile"
+    assert pushed[-1][1]["phone_call_active"] is True
+    assert pushed[-1][1]["call_state"] == "talking"
+    assert pushed[-1][1]["call_id"] == "call-88"
+
+    await mon2.stop()
+    await gw_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_gsconnect_monitor_fallback_poll_and_no_secrets_access() -> None:
+    path_phone = f"{GSCONNECT_OBJECT_PATH}/Device/phone_01"
+    bus = _EventFakeSessionBus(
+        managed_objects={
+            path_phone: _device_entry(
+                dev_id="phone_01", name="Pixel", dev_type="phone", connected=True
+            )
+        },
+        battery_by_path={path_phone: _battery_action(charging=False, level=60)},
+        allow_match=False,
+    )
+    monitor = GSConnectMonitor(poll_interval_seconds=1.0, enable_fallback_poll=True)
+    subscribed = await monitor.start(bus=bus)
+    assert subscribed is False
+    assert monitor.signals_subscribed is False
+    assert monitor._poll_task is not None
+    assert monitor.snapshot.battery_level == 60
+    await monitor.stop()
+    assert monitor._poll_task is None
+
+    # Security invariant: zero org.freedesktop.secrets access in executable code of gsconnect.py
+    import ast
+
+    src = inspect.getsource(gs_mod)
+    tree = ast.parse(src)
+    docstring_nodes: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            if (
+                node.body
+                and isinstance(node.body[0], ast.Expr)
+                and isinstance(node.body[0].value, ast.Constant)
+                and isinstance(node.body[0].value.value, str)
+            ):
+                docstring_nodes.add(id(node.body[0].value))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if id(node) not in docstring_nodes:
+                assert "org.freedesktop.secrets" not in node.value

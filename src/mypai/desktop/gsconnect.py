@@ -1,9 +1,10 @@
-"""Read-only GSConnect D-Bus collector for mypai-desktop-bridge.
+"""Read-only & event-driven GSConnect D-Bus collector and presence monitor for mypai-desktop-bridge.
 
-Queries ``org.gnome.Shell.Extensions.GSConnect`` over the host session D-Bus
-(without auto-starting the service and without touching ``org.freedesktop.secrets``)
-to report paired/reachable mobile devices and battery telemetry for Principal
-Gateway ``GET /v1/devices`` and ``GET /v1/overview`` (``host.mobile_devices``).
+Queries and monitors ``org.gnome.Shell.Extensions.GSConnect`` over the host
+session D-Bus (strictly ``NO_AUTOSTART``, zero ``org.freedesktop.secrets`` access)
+to report paired/reachable mobile devices, battery telemetry, and active phone
+call state for Principal Gateway ``GET /v1/devices``, ``GET /v1/overview``, and
+event-driven ``POST /v1/presence/mobile`` updates (including Pulse v10 call-hold).
 
 Also provides a standalone declarative setup verification helper runnable via:
 ``python3 -m mypai.desktop.gsconnect --check``.
@@ -20,17 +21,32 @@ import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
 
 log = logging.getLogger("mypai.desktop.gsconnect")
 
 GSCONNECT_BUS_NAME = "org.gnome.Shell.Extensions.GSConnect"
 GSCONNECT_OBJECT_PATH = "/org/gnome/Shell/Extensions/GSConnect"
 GSCONNECT_DEVICE_INTERFACE = "org.gnome.Shell.Extensions.GSConnect.Device"
+GSCONNECT_TELEPHONY_INTERFACE = "org.gnome.Shell.Extensions.GSConnect.Device.Telephony"
 OBJECT_MANAGER_INTERFACE = "org.freedesktop.DBus.ObjectManager"
+PROPERTIES_INTERFACE = "org.freedesktop.DBus.Properties"
 GTK_ACTIONS_INTERFACE = "org.gtk.Actions"
+DBUS_BUS_NAME = "org.freedesktop.DBus"
+DBUS_OBJECT_PATH = "/org/freedesktop/DBus"
+DBUS_INTERFACE = "org.freedesktop.DBus"
 GSCONNECT_EXTENSION_UUID = "gsconnect@andyholmes.github.io"
 DEFAULT_GSCONNECT_TIMEOUT_SECONDS = 2.0
+DEFAULT_GSCONNECT_FALLBACK_POLL_SECONDS = 30.0
+
+CallState = Literal["idle", "ringing", "talking"]
+
+GSCONNECT_MATCH_RULES: tuple[str, ...] = (
+    f"type='signal',sender='{GSCONNECT_BUS_NAME}',interface='{PROPERTIES_INTERFACE}',member='PropertiesChanged'",
+    f"type='signal',sender='{GSCONNECT_BUS_NAME}',interface='{OBJECT_MANAGER_INTERFACE}'",
+    f"type='signal',sender='{GSCONNECT_BUS_NAME}',interface='{GTK_ACTIONS_INTERFACE}',member='Changed'",
+    f"type='signal',sender='{DBUS_BUS_NAME}',interface='{DBUS_INTERFACE}',member='NameOwnerChanged',arg0='{GSCONNECT_BUS_NAME}'",
+)
 
 _SERVICE_ABSENT_ERRORS: frozenset[str] = frozenset(
     {
@@ -41,20 +57,35 @@ _SERVICE_ABSENT_ERRORS: frozenset[str] = frozenset(
     }
 )
 
+_RINGING_STATES: frozenset[str] = frozenset({"ringing", "incoming", "incoming_call"})
+_TALKING_STATES: frozenset[str] = frozenset(
+    {"talking", "answered", "active", "in_call", "in-call", "incall", "offhook", "connected"}
+)
+
 __all__ = [
+    "CallState",
+    "DEFAULT_GSCONNECT_FALLBACK_POLL_SECONDS",
     "DEFAULT_GSCONNECT_TIMEOUT_SECONDS",
     "GSCONNECT_BUS_NAME",
     "GSCONNECT_DEVICE_INTERFACE",
     "GSCONNECT_EXTENSION_UUID",
+    "GSCONNECT_MATCH_RULES",
     "GSCONNECT_OBJECT_PATH",
+    "GSCONNECT_TELEPHONY_INTERFACE",
+    "GSConnectMonitor",
     "GTK_ACTIONS_INTERFACE",
     "MobileDeviceInfo",
+    "MobilePresenceSnapshot",
     "OBJECT_MANAGER_INTERFACE",
+    "PROPERTIES_INTERFACE",
     "check_gsconnect_setup",
     "collect_gsconnect_devices",
     "main",
     "parse_battery_action_state",
     "parse_managed_device",
+    "parse_telephony_from_interfaces",
+    "parse_telephony_state",
+    "summarize_mobile_presence",
 ]
 
 
@@ -67,6 +98,14 @@ def _unwrap_variant(value: Any) -> Any:
     while hasattr(value, "signature") and hasattr(value, "value"):
         value = value.value
     return value
+
+
+def _clean_optional_str(value: Any, *, max_len: int = 128) -> str | None:
+    unwrapped = _unwrap_variant(value)
+    if unwrapped is None or isinstance(unwrapped, bool):
+        return None
+    text = str(unwrapped).strip()
+    return text[:max_len] if text else None
 
 
 @dataclass(frozen=True)
@@ -95,6 +134,50 @@ class MobileDeviceInfo:
         }
 
 
+@dataclass(frozen=True)
+class MobilePresenceSnapshot:
+    """Aggregated GSConnect mobile presence & telephony state matching MobilePresenceUpdateRequest."""
+
+    available: bool = False
+    connected_count: int = 0
+    lan_reachable: bool = False
+    device_id: str | None = None
+    device_name: str | None = None
+    battery_level: int | None = None
+    battery_charging: bool | None = None
+    phone_call_active: bool = False
+    call_state: CallState = "idle"
+    call_id: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "available": self.available,
+            "connected_count": self.connected_count,
+            "lan_reachable": self.lan_reachable,
+            "device_id": self.device_id,
+            "device_name": self.device_name,
+            "battery_level": self.battery_level,
+            "battery_charging": self.battery_charging,
+            "phone_call_active": self.phone_call_active,
+            "call_state": self.call_state,
+            "call_id": self.call_id,
+        }
+
+    def delta_key(self) -> tuple[Any, ...]:
+        return (
+            self.available,
+            self.connected_count,
+            self.lan_reachable,
+            self.device_id,
+            self.device_name,
+            self.battery_level,
+            self.battery_charging,
+            self.phone_call_active,
+            self.call_state,
+            self.call_id,
+        )
+
+
 def parse_battery_action_state(description: Any) -> tuple[int | None, bool | None]:
     """Parse GSConnect ``org.gtk.Actions.Describe('battery')`` result ``(bgav)``.
 
@@ -103,18 +186,28 @@ def parse_battery_action_state(description: Any) -> tuple[int | None, bool | Non
     using ``level == -1`` when the remote battery state is unknown or missing.
     """
     unwrapped = _unwrap_variant(description)
-    if not isinstance(unwrapped, (list, tuple)) or len(unwrapped) < 3:
+    if not isinstance(unwrapped, (list, tuple)):
         return None, None
 
-    enabled = bool(_unwrap_variant(unwrapped[0]))
-    if not enabled:
-        return None, None
+    # Support direct state tuple ``(charging, icon, level, time_s)`` as emitted in
+    # ``org.gtk.Actions.Changed`` ``state_changes['battery']`` as well as full ``Describe`` ``(bgav)``.
+    state_tuple: Any
+    if (
+        len(unwrapped) >= 3
+        and isinstance(_unwrap_variant(unwrapped[0]), bool)
+        and isinstance(_unwrap_variant(unwrapped[1]), str)
+        and isinstance(_unwrap_variant(unwrapped[2]), (list, tuple))
+    ):
+        enabled = bool(_unwrap_variant(unwrapped[0]))
+        if not enabled:
+            return None, None
+        raw_states = _unwrap_variant(unwrapped[2])
+        if not isinstance(raw_states, (list, tuple)) or not raw_states:
+            return None, None
+        state_tuple = _unwrap_variant(raw_states[0])
+    else:
+        state_tuple = unwrapped
 
-    raw_states = _unwrap_variant(unwrapped[2])
-    if not isinstance(raw_states, (list, tuple)) or not raw_states:
-        return None, None
-
-    state_tuple = _unwrap_variant(raw_states[0])
     if not isinstance(state_tuple, (list, tuple)) or len(state_tuple) < 3:
         return None, None
 
@@ -129,6 +222,159 @@ def parse_battery_action_state(description: Any) -> tuple[int | None, bool | Non
     level = min(100, level)
     charging = bool(raw_charging)
     return level, charging
+
+
+def parse_telephony_state(raw: Any) -> tuple[CallState, str | None]:
+    """Normalize GSConnect telephony state from D-Bus properties or ``org.gtk.Actions`` variants.
+
+    Returns ``(call_state, call_id)`` where ``call_state`` is ``idle | ringing | talking``.
+    """
+    unwrapped = _unwrap_variant(raw)
+    if unwrapped is None:
+        return "idle", None
+
+    if isinstance(unwrapped, bool):
+        return ("talking", None) if unwrapped else ("idle", None)
+
+    if isinstance(unwrapped, str):
+        norm = unwrapped.strip().lower()
+        if norm in _RINGING_STATES:
+            return "ringing", None
+        if norm in _TALKING_STATES:
+            return "talking", None
+        return "idle", None
+
+    if isinstance(unwrapped, dict):
+        # Extract optional call identifier first
+        call_id: str | None = None
+        for key in (
+            "call_id",
+            "CallId",
+            "callId",
+            "id",
+            "Id",
+            "phoneNumber",
+            "number",
+            "contactName",
+        ):
+            if key in unwrapped:
+                cand = _clean_optional_str(unwrapped[key])
+                if cand:
+                    call_id = cand
+                    break
+
+        for key in (
+            "call_state",
+            "CallState",
+            "callState",
+            "event",
+            "Event",
+            "telephony_event",
+            "TelephonyEvent",
+            "state",
+            "State",
+        ):
+            if key in unwrapped:
+                state, nested_id = parse_telephony_state(unwrapped[key])
+                if state == "idle":
+                    return "idle", None
+                return state, call_id or nested_id
+
+        # Boolean fallback keys
+        if bool(_unwrap_variant(unwrapped.get("talking") or unwrapped.get("Talking"))):
+            return "talking", call_id
+        if bool(_unwrap_variant(unwrapped.get("ringing") or unwrapped.get("Ringing"))):
+            return "ringing", call_id
+        for key in (
+            "phone_call_active",
+            "PhoneCallActive",
+            "in_call",
+            "InCall",
+            "active",
+            "Active",
+        ):
+            if key in unwrapped:
+                if bool(_unwrap_variant(unwrapped[key])):
+                    return "talking", call_id
+                return "idle", None
+        return "idle", None
+
+    if isinstance(unwrapped, (list, tuple)):
+        if not unwrapped:
+            return "idle", None
+        # org.gtk.Actions.Describe('telephony') -> (enabled: bool, param_type: str, states: [Variant])
+        if (
+            len(unwrapped) >= 3
+            and isinstance(_unwrap_variant(unwrapped[0]), bool)
+            and isinstance(_unwrap_variant(unwrapped[1]), str)
+            and isinstance(_unwrap_variant(unwrapped[2]), (list, tuple))
+        ):
+            enabled = bool(_unwrap_variant(unwrapped[0]))
+            if not enabled:
+                return "idle", None
+            raw_states = _unwrap_variant(unwrapped[2])
+            if not isinstance(raw_states, (list, tuple)) or not raw_states:
+                return "idle", None
+            return parse_telephony_state(raw_states[0])
+
+        # Direct tuple such as (event, call_id) or (active, event, call_id)
+        first = _unwrap_variant(unwrapped[0])
+        if isinstance(first, str):
+            state, nested_id = parse_telephony_state(first)
+            if state == "idle":
+                return "idle", None
+            second_id = _clean_optional_str(unwrapped[1]) if len(unwrapped) >= 2 else None
+            return state, second_id or nested_id
+        if isinstance(first, bool):
+            if not first:
+                return "idle", None
+            if len(unwrapped) >= 2:
+                state, nested_id = parse_telephony_state(unwrapped[1])
+                eff_state: CallState = state if state != "idle" else "talking"
+                third_id = _clean_optional_str(unwrapped[2]) if len(unwrapped) >= 3 else None
+                return eff_state, third_id or nested_id
+            return "talking", None
+
+    return "idle", None
+
+
+def parse_telephony_from_interfaces(interfaces: dict[str, Any]) -> tuple[CallState, str | None]:
+    """Extract telephony state from an ObjectManager device interface map, if present."""
+    if not isinstance(interfaces, dict):
+        return "idle", None
+
+    telephony_props = interfaces.get(GSCONNECT_TELEPHONY_INTERFACE)
+    if isinstance(telephony_props, dict):
+        return parse_telephony_state(telephony_props)
+
+    for iface_name, props in interfaces.items():
+        if (
+            isinstance(iface_name, str)
+            and iface_name.endswith(".Telephony")
+            and isinstance(props, dict)
+        ):
+            return parse_telephony_state(props)
+
+    dev_props = interfaces.get(GSCONNECT_DEVICE_INTERFACE)
+    if isinstance(dev_props, dict):
+        telephony_keys = {
+            k: v
+            for k, v in dev_props.items()
+            if k
+            in (
+                "CallState",
+                "call_state",
+                "TelephonyEvent",
+                "PhoneCallActive",
+                "phone_call_active",
+                "CallId",
+                "call_id",
+            )
+        }
+        if telephony_keys:
+            return parse_telephony_state(telephony_keys)
+
+    return "idle", None
 
 
 def parse_managed_device(
@@ -162,6 +408,87 @@ def parse_managed_device(
         paired=paired,
         battery_level=battery_level,
         battery_charging=battery_charging,
+    )
+
+
+def summarize_mobile_presence(
+    devices_snapshot: dict[str, Any],
+    *,
+    telephony_by_id: dict[str, tuple[CallState, str | None]] | None = None,
+) -> MobilePresenceSnapshot:
+    """Aggregate collected GSConnect devices and telephony states into a presence payload."""
+    available = bool(devices_snapshot.get("available"))
+    raw_devices = devices_snapshot.get("devices")
+    devices: list[dict[str, Any]] = (
+        [d for d in raw_devices if isinstance(d, dict)] if isinstance(raw_devices, list) else []
+    )
+    if not available:
+        return MobilePresenceSnapshot(available=False)
+
+    telephony_map = telephony_by_id or {}
+    connected_count = sum(1 for d in devices if bool(d.get("connected")))
+    lan_reachable = any(bool(d.get("connected")) or bool(d.get("reachable")) for d in devices)
+
+    def _dev_call(dev: dict[str, Any]) -> tuple[CallState, str | None]:
+        dev_id = str(dev.get("id") or "")
+        if dev_id in telephony_map:
+            return telephony_map[dev_id]
+        raw_state = dev.get("call_state")
+        if isinstance(raw_state, str):
+            st, _ = parse_telephony_state(raw_state)
+            cid = _clean_optional_str(dev.get("call_id")) if st != "idle" else None
+            return st, cid
+        return "idle", None
+
+    # Prioritize active call (talking > ringing), then connected phone, then connected device,
+    # then reachable paired device, then paired/any device.
+    def _rank(dev: dict[str, Any]) -> tuple[int, int, int, int, int, str]:
+        call_state, _ = _dev_call(dev)
+        call_rank = 0 if call_state == "talking" else (1 if call_state == "ringing" else 2)
+        conn_rank = 0 if bool(dev.get("connected")) else 1
+        phone_rank = 0 if str(dev.get("type") or "").lower() == "phone" else 1
+        reach_rank = 0 if bool(dev.get("reachable")) else 1
+        paired_rank = 0 if bool(dev.get("paired")) else 1
+        name_key = str(dev.get("name") or dev.get("id") or "").lower()
+        return (call_rank, conn_rank, phone_rank, reach_rank, paired_rank, name_key)
+
+    primary = min(devices, key=_rank) if devices else None
+    if primary is None:
+        return MobilePresenceSnapshot(
+            available=True,
+            connected_count=connected_count,
+            lan_reachable=lan_reachable,
+        )
+
+    call_state, call_id = _dev_call(primary)
+    # Also check if any telephony_by_id entry has an active call even if devices list is sparse
+    if call_state == "idle":
+        for _tid, (st, cid) in telephony_map.items():
+            if st == "talking":
+                call_state, call_id = st, cid
+                break
+            if st == "ringing" and call_state == "idle":
+                call_state, call_id = st, cid
+
+    batt_raw = primary.get("battery_level")
+    batt_level: int | None = None
+    if isinstance(batt_raw, int) and not isinstance(batt_raw, bool) and 0 <= batt_raw <= 100:
+        batt_level = batt_raw
+
+    charging_raw = primary.get("battery_charging")
+    batt_charging: bool | None = charging_raw if isinstance(charging_raw, bool) else None
+
+    return MobilePresenceSnapshot(
+        available=True,
+        connected_count=connected_count,
+        lan_reachable=lan_reachable,
+        device_id=_clean_optional_str(primary.get("id"), max_len=128),
+        device_name=_clean_optional_str(primary.get("name"), max_len=160),
+        battery_level=batt_level,
+        battery_charging=batt_charging,
+        phone_call_active=call_state in ("ringing", "talking"),
+        call_state=call_state,
+        call_id=call_id if call_state in ("ringing", "talking") else None,
     )
 
 
@@ -224,11 +551,45 @@ async def _query_device_battery(
     return parse_battery_action_state(body[0])
 
 
+async def _query_device_telephony(
+    bus: Any,
+    object_path: str,
+    *,
+    timeout: float,
+) -> tuple[CallState, str | None]:
+    """Query ``org.gtk.Actions.Describe('telephony')`` for one connected GSConnect device."""
+    from dbus_fast import Message, MessageFlag, MessageType
+
+    msg = Message(
+        destination=GSCONNECT_BUS_NAME,
+        path=object_path,
+        interface=GTK_ACTIONS_INTERFACE,
+        member="Describe",
+        signature="s",
+        body=["telephony"],
+        flags=MessageFlag.NO_AUTOSTART,
+    )
+    try:
+        reply = await asyncio.wait_for(bus.call(msg), timeout=timeout)
+    except Exception:
+        log.debug("GSConnect telephony query failed for %s", object_path, exc_info=True)
+        return "idle", None
+
+    if getattr(reply, "message_type", None) != MessageType.METHOD_RETURN:
+        return "idle", None
+
+    body = getattr(reply, "body", None) or []
+    if not body:
+        return "idle", None
+    return parse_telephony_state(body[0])
+
+
 async def collect_gsconnect_devices(
     *,
     bus: Any | None = None,
     bus_factory: Callable[[], Awaitable[Any]] | None = None,
     timeout: float = DEFAULT_GSCONNECT_TIMEOUT_SECONDS,
+    include_telephony: bool = False,
 ) -> dict[str, Any]:
     """Query GSConnect over host session D-Bus and return read-only mobile device metadata.
 
@@ -277,6 +638,7 @@ async def collect_gsconnect_devices(
                 raw_entries.append((obj_path, interfaces, parsed))
 
         battery_coros: list[Awaitable[tuple[int | None, bool | None]]] = []
+        telephony_coros: list[Awaitable[tuple[CallState, str | None]]] = []
         connected_indices: list[int] = []
         for idx, (obj_path, _interfaces, dev) in enumerate(raw_entries):
             if dev.connected:
@@ -284,6 +646,10 @@ async def collect_gsconnect_devices(
                 battery_coros.append(
                     _query_device_battery(active_bus, obj_path, timeout=eff_timeout)
                 )
+                if include_telephony:
+                    telephony_coros.append(
+                        _query_device_telephony(active_bus, obj_path, timeout=eff_timeout)
+                    )
 
         battery_by_idx: dict[int, tuple[int | None, bool | None]] = {}
         if battery_coros:
@@ -292,8 +658,15 @@ async def collect_gsconnect_devices(
                 if isinstance(res, tuple) and len(res) == 2:
                     battery_by_idx[idx] = res
 
-        devices: list[MobileDeviceInfo] = []
-        for idx, (_obj_path, _interfaces, dev) in enumerate(raw_entries):
+        telephony_by_idx: dict[int, tuple[CallState, str | None]] = {}
+        if telephony_coros:
+            tel_results = await asyncio.gather(*telephony_coros, return_exceptions=True)
+            for idx, res in zip(connected_indices, tel_results, strict=True):
+                if isinstance(res, tuple) and len(res) == 2:
+                    telephony_by_idx[idx] = res
+
+        devices: list[tuple[MobileDeviceInfo, str, tuple[CallState, str | None]]] = []
+        for idx, (obj_path, interfaces, dev) in enumerate(raw_entries):
             level, charging = battery_by_idx.get(idx, (None, None))
             if level is not None or charging is not None:
                 dev = MobileDeviceInfo(
@@ -306,10 +679,29 @@ async def collect_gsconnect_devices(
                     battery_level=level,
                     battery_charging=charging,
                 )
-            devices.append(dev)
+            iface_tel = parse_telephony_from_interfaces(interfaces)
+            queried_tel = telephony_by_idx.get(idx, ("idle", None))
+            eff_tel = queried_tel if queried_tel[0] != "idle" else iface_tel
+            devices.append((dev, obj_path, eff_tel))
 
-        devices.sort(key=lambda d: (not d.connected, not d.paired, d.name.lower(), d.id))
-        serialized = [d.to_dict() for d in devices]
+        devices.sort(
+            key=lambda item: (
+                not item[0].connected,
+                not item[0].paired,
+                item[0].name.lower(),
+                item[0].id,
+            )
+        )
+        serialized: list[dict[str, Any]] = []
+        for dev, obj_path, (call_state, call_id) in devices:
+            entry = dev.to_dict()
+            if include_telephony:
+                entry["object_path"] = obj_path
+                entry["call_state"] = call_state
+                entry["call_id"] = call_id
+                entry["phone_call_active"] = call_state in ("ringing", "talking")
+            serialized.append(entry)
+
         return {
             "ok": True,
             "available": True,
@@ -329,6 +721,542 @@ async def collect_gsconnect_devices(
         if owns_bus and active_bus is not None:
             with contextlib.suppress(Exception):
                 active_bus.disconnect()
+
+
+class GSConnectMonitor:
+    """Event-driven GSConnect presence and telephony monitor over host session D-Bus.
+
+    Subscribes to ``PropertiesChanged``, ``ObjectManager``, ``org.gtk.Actions.Changed``,
+    and ``NameOwnerChanged`` signals using ``NO_AUTOSTART`` (zero ``org.freedesktop.secrets``
+    access). Falls back to gentle bounded polling only when signal subscription is not active.
+    """
+
+    def __init__(
+        self,
+        *,
+        on_changed: Callable[[MobilePresenceSnapshot], Awaitable[None]] | None = None,
+        bus_factory: Callable[[], Awaitable[Any]] | None = None,
+        timeout: float = DEFAULT_GSCONNECT_TIMEOUT_SECONDS,
+        poll_interval_seconds: float = DEFAULT_GSCONNECT_FALLBACK_POLL_SECONDS,
+        enable_fallback_poll: bool = True,
+    ) -> None:
+        self._on_changed = on_changed
+        self._bus_factory = bus_factory
+        self._timeout = max(0.2, float(timeout))
+        self._poll_interval_seconds = max(1.0, float(poll_interval_seconds))
+        self._enable_fallback_poll = bool(enable_fallback_poll)
+
+        self._bus: Any = None
+        self._owns_bus: bool = False
+        self._dbus_iface: Any = None
+        self._match_adder: Callable[[str], Awaitable[bool]] | None = None
+        self._match_remover: Callable[[str], Awaitable[None]] | None = None
+        self._added_matches: list[str] = []
+        self._handler_attached: bool = False
+        self._signals_subscribed: bool = False
+
+        self._available: bool = False
+        self._devices_by_path: dict[str, dict[str, Any]] = {}
+        self._telephony_by_path: dict[str, tuple[CallState, str | None]] = {}
+        self._snapshot = MobilePresenceSnapshot()
+        self._last_emitted_key: tuple[Any, ...] | None = None
+
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._poll_task: asyncio.Task[None] | None = None
+        self._refresh_lock = asyncio.Lock()
+        self._started: bool = False
+
+    @property
+    def snapshot(self) -> MobilePresenceSnapshot:
+        return self._snapshot
+
+    @property
+    def signals_subscribed(self) -> bool:
+        return self._signals_subscribed
+
+    def set_callback(
+        self, on_changed: Callable[[MobilePresenceSnapshot], Awaitable[None]] | None
+    ) -> None:
+        self._on_changed = on_changed
+
+    def _spawn_task(self, coro: Awaitable[Any]) -> asyncio.Task[Any]:
+        async def _runner() -> None:
+            try:
+                await coro
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.debug("GSConnect monitor background task failed", exc_info=True)
+
+        task = asyncio.create_task(_runner())
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+        return task
+
+    async def _add_match_raw(self, rule: str) -> bool:
+        if self._match_adder is not None:
+            return await self._match_adder(rule)
+        if self._dbus_iface is not None and hasattr(self._dbus_iface, "call_add_match"):
+            try:
+                await self._dbus_iface.call_add_match(rule)
+                return True
+            except Exception as exc:
+                log.debug("GSConnect AddMatch failed for %s: %s", rule, exc)
+                return False
+        if self._bus is None or not hasattr(self._bus, "call"):
+            return False
+        try:
+            from dbus_fast import Message, MessageFlag, MessageType
+
+            msg = Message(
+                destination=DBUS_BUS_NAME,
+                path=DBUS_OBJECT_PATH,
+                interface=DBUS_INTERFACE,
+                member="AddMatch",
+                signature="s",
+                body=[rule],
+                flags=MessageFlag.NO_AUTOSTART,
+            )
+            reply = await asyncio.wait_for(self._bus.call(msg), timeout=self._timeout)
+            return getattr(reply, "message_type", None) == MessageType.METHOD_RETURN
+        except Exception as exc:
+            log.debug("GSConnect raw AddMatch failed for %s: %s", rule, exc)
+            return False
+
+    async def _remove_match_raw(self, rule: str) -> None:
+        if self._match_remover is not None:
+            with contextlib.suppress(Exception):
+                await self._match_remover(rule)
+            return
+        if self._dbus_iface is not None and hasattr(self._dbus_iface, "call_remove_match"):
+            with contextlib.suppress(Exception):
+                await self._dbus_iface.call_remove_match(rule)
+            return
+        if self._bus is None or not hasattr(self._bus, "call"):
+            return
+        with contextlib.suppress(Exception):
+            from dbus_fast import Message, MessageFlag
+
+            msg = Message(
+                destination=DBUS_BUS_NAME,
+                path=DBUS_OBJECT_PATH,
+                interface=DBUS_INTERFACE,
+                member="RemoveMatch",
+                signature="s",
+                body=[rule],
+                flags=MessageFlag.NO_AUTOSTART,
+            )
+            await asyncio.wait_for(self._bus.call(msg), timeout=self._timeout)
+
+    async def start(
+        self,
+        *,
+        bus: Any | None = None,
+        dbus_iface: Any | None = None,
+        match_adder: Callable[[str], Awaitable[bool]] | None = None,
+        match_remover: Callable[[str], Awaitable[None]] | None = None,
+        auto_connect: bool = False,
+    ) -> bool:
+        """Attach to session D-Bus, subscribe to GSConnect signals, and perform initial sync."""
+        self._started = True
+        self._dbus_iface = dbus_iface
+        self._match_adder = match_adder
+        self._match_remover = match_remover
+
+        if bus is not None:
+            self._bus = bus
+            self._owns_bus = False
+        elif self._bus_factory is not None:
+            try:
+                self._bus = await asyncio.wait_for(self._bus_factory(), timeout=self._timeout)
+                self._owns_bus = True
+            except Exception as exc:
+                log.debug("GSConnectMonitor bus_factory failed: %s", exc)
+                self._bus = None
+        elif auto_connect:
+            try:
+                self._bus = await asyncio.wait_for(_connect_session_bus(), timeout=self._timeout)
+                self._owns_bus = True
+            except Exception as exc:
+                log.debug("GSConnectMonitor session bus connection failed: %s", exc)
+                self._bus = None
+
+        self._signals_subscribed = False
+        if self._bus is not None and hasattr(self._bus, "add_message_handler"):
+            added_all = True
+            for rule in GSCONNECT_MATCH_RULES:
+                ok = await self._add_match_raw(rule)
+                if ok:
+                    self._added_matches.append(rule)
+                else:
+                    added_all = False
+            if added_all and self._added_matches:
+                self._bus.add_message_handler(self._handle_dbus_message)
+                self._handler_attached = True
+                self._signals_subscribed = True
+            else:
+                for rule in list(self._added_matches):
+                    await self._remove_match_raw(rule)
+                self._added_matches.clear()
+
+        if self._bus is not None:
+            await self.refresh(force_emit=False)
+
+        if not self._signals_subscribed and self._enable_fallback_poll and self._bus is not None:
+            self._poll_task = asyncio.create_task(
+                self._fallback_poll_loop(), name="gsconnect-fallback-poll"
+            )
+
+        return self._signals_subscribed
+
+    async def stop(self) -> None:
+        """Tear down signal subscriptions, fallback poll loop, and owned D-Bus connection."""
+        self._started = False
+        if self._poll_task is not None:
+            self._poll_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._poll_task
+            self._poll_task = None
+
+        for task in list(self._bg_tasks):
+            if not task.done():
+                task.cancel()
+        if self._bg_tasks:
+            with contextlib.suppress(Exception):
+                await asyncio.gather(*list(self._bg_tasks), return_exceptions=True)
+        self._bg_tasks.clear()
+
+        if self._bus is not None:
+            if self._handler_attached and hasattr(self._bus, "remove_message_handler"):
+                with contextlib.suppress(Exception):
+                    self._bus.remove_message_handler(self._handle_dbus_message)
+                self._handler_attached = False
+            for rule in list(self._added_matches):
+                await self._remove_match_raw(rule)
+            self._added_matches.clear()
+            if self._owns_bus and hasattr(self._bus, "disconnect"):
+                with contextlib.suppress(Exception):
+                    self._bus.disconnect()
+
+        self._bus = None
+        self._owns_bus = False
+        self._dbus_iface = None
+        self._signals_subscribed = False
+
+    async def _fallback_poll_loop(self) -> None:
+        while self._started and not self._signals_subscribed:
+            await asyncio.sleep(self._poll_interval_seconds)
+            if not self._started:
+                break
+            await self.refresh(force_emit=False)
+
+    def _rebuild_snapshot(self) -> MobilePresenceSnapshot:
+        if not self._available:
+            self._snapshot = MobilePresenceSnapshot(available=False)
+            return self._snapshot
+
+        devices = list(self._devices_by_path.values())
+        telephony_by_id: dict[str, tuple[CallState, str | None]] = {}
+        for path, (st, cid) in self._telephony_by_path.items():
+            dev = self._devices_by_path.get(path)
+            dev_id = str(dev.get("id") or "") if isinstance(dev, dict) else path.rsplit("/", 1)[-1]
+            if dev_id:
+                telephony_by_id[dev_id] = (st, cid)
+
+        devices_snapshot = {
+            "available": True,
+            "connected_count": sum(1 for d in devices if bool(d.get("connected"))),
+            "devices": devices,
+        }
+        self._snapshot = summarize_mobile_presence(
+            devices_snapshot, telephony_by_id=telephony_by_id
+        )
+        return self._snapshot
+
+    async def _emit_if_changed(self, *, force: bool = False) -> MobilePresenceSnapshot:
+        snap = self._rebuild_snapshot()
+        key = snap.delta_key()
+        if not force and key == self._last_emitted_key:
+            return snap
+        self._last_emitted_key = key
+        if self._on_changed is not None:
+            await self._on_changed(snap)
+        return snap
+
+    async def refresh(self, *, force_emit: bool = False) -> MobilePresenceSnapshot:
+        """Query GSConnect managed objects + battery + telephony and emit if state changed."""
+        if self._bus is None and self._bus_factory is None:
+            return await self._emit_if_changed(force=force_emit)
+
+        async with self._refresh_lock:
+            result = await collect_gsconnect_devices(
+                bus=self._bus,
+                bus_factory=self._bus_factory if self._bus is None else None,
+                timeout=self._timeout,
+                include_telephony=True,
+            )
+            if not result.get("available"):
+                self._available = False
+                self._devices_by_path.clear()
+                self._telephony_by_path.clear()
+                return await self._emit_if_changed(force=force_emit)
+
+            self._available = True
+            new_devices: dict[str, dict[str, Any]] = {}
+            new_telephony: dict[str, tuple[CallState, str | None]] = {}
+            for raw in result.get("devices") or []:
+                if not isinstance(raw, dict):
+                    continue
+                obj_path = str(
+                    raw.get("object_path") or f"{GSCONNECT_OBJECT_PATH}/Device/{raw.get('id', '')}"
+                )
+                dev_clean = {
+                    "id": str(raw.get("id") or ""),
+                    "name": str(raw.get("name") or raw.get("id") or ""),
+                    "type": str(raw.get("type") or "unknown"),
+                    "connected": bool(raw.get("connected")),
+                    "reachable": bool(raw.get("reachable")),
+                    "paired": bool(raw.get("paired")),
+                    "battery_level": raw.get("battery_level"),
+                    "battery_charging": raw.get("battery_charging"),
+                }
+                new_devices[obj_path] = dev_clean
+                queried_state = raw.get("call_state", "idle")
+                st, _ = parse_telephony_state(queried_state)
+                cid = _clean_optional_str(raw.get("call_id")) if st != "idle" else None
+                if st != "idle":
+                    new_telephony[obj_path] = (st, cid)
+                elif obj_path in self._telephony_by_path and dev_clean["connected"]:
+                    # Preserve active signal-driven telephony state if Describe('telephony') is unimplemented
+                    prev_st, prev_cid = self._telephony_by_path[obj_path]
+                    if prev_st != "idle":
+                        new_telephony[obj_path] = (prev_st, prev_cid)
+
+            self._devices_by_path = new_devices
+            self._telephony_by_path = new_telephony
+            return await self._emit_if_changed(force=force_emit)
+
+    async def _refresh_device_plugins(self, object_path: str) -> None:
+        if self._bus is None:
+            return
+        level, charging = await _query_device_battery(self._bus, object_path, timeout=self._timeout)
+        dev = self._devices_by_path.get(object_path)
+        if dev is not None and (level is not None or charging is not None):
+            dev["battery_level"] = level
+            dev["battery_charging"] = charging
+        tel_state, tel_id = await _query_device_telephony(
+            self._bus, object_path, timeout=self._timeout
+        )
+        if tel_state != "idle":
+            self._telephony_by_path[object_path] = (tel_state, tel_id)
+        await self._emit_if_changed(force=False)
+
+    def _handle_dbus_message(self, msg: Any) -> bool | None:
+        """Process GSConnect D-Bus signals without blocking the message bus loop."""
+        try:
+            from dbus_fast import MessageType
+
+            if getattr(msg, "message_type", None) != MessageType.SIGNAL:
+                return None
+
+            iface = str(getattr(msg, "interface", "") or "")
+            member = str(getattr(msg, "member", "") or "")
+            path = str(getattr(msg, "path", "") or "")
+            body = getattr(msg, "body", None) or []
+
+            if iface == DBUS_INTERFACE and member == "NameOwnerChanged":
+                if len(body) >= 3 and str(body[0]) == GSCONNECT_BUS_NAME:
+                    new_owner = str(body[2] or "").strip()
+                    if not new_owner:
+                        self._available = False
+                        self._devices_by_path.clear()
+                        self._telephony_by_path.clear()
+                        self._spawn_task(self._emit_if_changed(force=False))
+                    else:
+                        self._spawn_task(self.refresh(force_emit=False))
+                return None
+
+            if not path.startswith(GSCONNECT_OBJECT_PATH):
+                return None
+
+            if iface == OBJECT_MANAGER_INTERFACE and member in (
+                "InterfacesAdded",
+                "InterfacesRemoved",
+            ):
+                self._spawn_task(self.refresh(force_emit=False))
+                return None
+
+            if iface == PROPERTIES_INTERFACE and member == "PropertiesChanged":
+                if len(body) < 2 or not isinstance(body[1], dict):
+                    return None
+                target_iface = str(body[0] or "")
+                changed_props: dict[str, Any] = body[1]
+                self._process_properties_changed(path, target_iface, changed_props)
+                return None
+
+            if iface == GTK_ACTIONS_INTERFACE and member == "Changed":
+                if len(body) >= 4:
+                    self._process_actions_changed(path, body[0], body[1], body[2], body[3])
+                return None
+        except Exception:
+            log.debug("Failed to process GSConnect D-Bus signal", exc_info=True)
+        return None
+
+    def _ensure_device_entry(self, path: str) -> dict[str, Any]:
+        self._available = True
+        dev = self._devices_by_path.get(path)
+        if dev is None:
+            dev_id = path.rstrip("/").rsplit("/", 1)[-1]
+            dev = {
+                "id": dev_id,
+                "name": dev_id,
+                "type": "phone",
+                "connected": False,
+                "reachable": False,
+                "paired": True,
+                "battery_level": None,
+                "battery_charging": None,
+            }
+            self._devices_by_path[path] = dev
+        return dev
+
+    def _process_properties_changed(
+        self, path: str, target_iface: str, changed_props: dict[str, Any]
+    ) -> None:
+        if target_iface == GSCONNECT_DEVICE_INTERFACE:
+            dev = self._ensure_device_entry(path)
+            was_connected = bool(dev.get("connected"))
+            if "Id" in changed_props:
+                val = _clean_optional_str(changed_props["Id"])
+                if val:
+                    dev["id"] = val
+            if "Name" in changed_props:
+                val = _clean_optional_str(changed_props["Name"], max_len=160)
+                if val:
+                    dev["name"] = val
+            if "Type" in changed_props:
+                val = _clean_optional_str(changed_props["Type"])
+                if val:
+                    dev["type"] = val.lower()
+            if "Connected" in changed_props:
+                conn = bool(_unwrap_variant(changed_props["Connected"]))
+                dev["connected"] = conn
+                if "Reachable" not in changed_props:
+                    dev["reachable"] = conn
+                if not conn:
+                    dev["battery_level"] = None
+                    dev["battery_charging"] = None
+                    self._telephony_by_path.pop(path, None)
+            if "Reachable" in changed_props:
+                dev["reachable"] = bool(_unwrap_variant(changed_props["Reachable"]))
+            if "Paired" in changed_props:
+                dev["paired"] = bool(_unwrap_variant(changed_props["Paired"]))
+
+            # Also check inline telephony properties if exposed on Device interface
+            tel_subset = {
+                k: v
+                for k, v in changed_props.items()
+                if k
+                in (
+                    "CallState",
+                    "call_state",
+                    "TelephonyEvent",
+                    "PhoneCallActive",
+                    "phone_call_active",
+                    "CallId",
+                    "call_id",
+                )
+            }
+            if tel_subset:
+                st, cid = parse_telephony_state(tel_subset)
+                if st == "idle":
+                    self._telephony_by_path.pop(path, None)
+                else:
+                    self._telephony_by_path[path] = (st, cid)
+
+            self._spawn_task(self._emit_if_changed(force=False))
+            if bool(dev.get("connected")) and not was_connected:
+                self._spawn_task(self._refresh_device_plugins(path))
+            return
+
+        if target_iface == GSCONNECT_TELEPHONY_INTERFACE or target_iface.endswith(".Telephony"):
+            self._ensure_device_entry(path)
+            st, cid = parse_telephony_state(changed_props)
+            if st == "idle":
+                self._telephony_by_path.pop(path, None)
+            else:
+                self._telephony_by_path[path] = (st, cid)
+            self._spawn_task(self._emit_if_changed(force=False))
+
+    def _process_actions_changed(
+        self,
+        path: str,
+        removals: Any,
+        enabled_changes: Any,
+        state_changes: Any,
+        additions: Any,
+    ) -> None:
+        dev = self._ensure_device_entry(path)
+        changed = False
+
+        removals_list = [str(r) for r in removals] if isinstance(removals, (list, tuple)) else []
+        enabled_map = enabled_changes if isinstance(enabled_changes, dict) else {}
+        state_map = state_changes if isinstance(state_changes, dict) else {}
+        additions_map = additions if isinstance(additions, dict) else {}
+
+        # Battery updates
+        if "battery" in state_map:
+            lvl, chg = parse_battery_action_state(state_map["battery"])
+            dev["battery_level"] = lvl
+            dev["battery_charging"] = chg
+            changed = True
+        elif "battery" in additions_map:
+            lvl, chg = parse_battery_action_state(additions_map["battery"])
+            dev["battery_level"] = lvl
+            dev["battery_charging"] = chg
+            changed = True
+        elif "battery" in removals_list or enabled_map.get("battery") is False:
+            dev["battery_level"] = None
+            dev["battery_charging"] = None
+            changed = True
+
+        # Telephony updates
+        telephony_handled = False
+        if "telephony" in state_map:
+            st, cid = parse_telephony_state(state_map["telephony"])
+            if st == "idle":
+                self._telephony_by_path.pop(path, None)
+            else:
+                self._telephony_by_path[path] = (st, cid)
+            telephony_handled = True
+            changed = True
+        elif "telephony" in additions_map:
+            st, cid = parse_telephony_state(additions_map["telephony"])
+            if st == "idle":
+                self._telephony_by_path.pop(path, None)
+            else:
+                self._telephony_by_path[path] = (st, cid)
+            telephony_handled = True
+            changed = True
+        elif "telephony" in removals_list or enabled_map.get("telephony") is False:
+            if path in self._telephony_by_path:
+                self._telephony_by_path.pop(path, None)
+                changed = True
+            telephony_handled = True
+
+        # GSConnect muteCall action is enabled when a phone call is ringing
+        if not telephony_handled and "muteCall" in enabled_map:
+            mute_enabled = bool(_unwrap_variant(enabled_map["muteCall"]))
+            cur_st, _ = self._telephony_by_path.get(path, ("idle", None))
+            if mute_enabled and cur_st == "idle":
+                self._telephony_by_path[path] = ("ringing", None)
+                changed = True
+            elif not mute_enabled and cur_st == "ringing":
+                self._telephony_by_path.pop(path, None)
+                changed = True
+
+        if changed:
+            self._spawn_task(self._emit_if_changed(force=False))
 
 
 async def _run_gnome_extensions_info(uuid: str) -> tuple[int, str, str]:
