@@ -34,7 +34,7 @@ def test_zed_fim_settings_valid_and_matches_router() -> None:
     ep = data["edit_predictions"]
     assert ep["provider"] == "open_ai_compatible_api"
     oai = ep["open_ai_compatible_api"]
-    assert oai["api_url"] == "http://127.0.0.1:21080/v1"
+    assert oai["api_url"] == "http://127.0.0.1:21080/v1/completions"
     assert oai["model"] == "qwen2.5-coder-fim"
     assert oai["prompt_format"] in ("qwen", "infer")
     assert isinstance(oai["max_output_tokens"], int) and oai["max_output_tokens"] > 0

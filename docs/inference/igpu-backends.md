@@ -73,4 +73,15 @@ curl -sf http://127.0.0.1:21080/v1/completions \
   -d '{"model":"qwen2.5-coder-fim","prompt":"<|fim_prefix|>def add(a, b):\n    return <|fim_suffix|>\n<|fim_middle|>","max_tokens":16}' | jq
 ```
 
-Merge `config/zed/settings.fim.json` into your host Zed `settings.json` (`"provider": "open_ai_compatible_api"`, `"api_url": "http://127.0.0.1:21080/v1"`, `"model": "qwen2.5-coder-fim"`, `"prompt_format": "qwen"`, `"max_output_tokens": 128`) to drive eager FIM edit predictions locally through `local-router`.
+Merge `config/zed/settings.fim.json` into your host Zed `settings.json` (`"provider": "open_ai_compatible_api"`, `"api_url": "http://127.0.0.1:21080/v1/completions"`, `"model": "qwen2.5-coder-fim"`, `"prompt_format": "qwen"`, `"max_output_tokens": 128`) to drive eager FIM edit predictions locally through `local-router`.
+
+Zed `open_ai_compatible_api` notes:
+
+- **Full completions URL required:** Zed sends `POST` requests verbatim to `api_url` (unlike `ollama`, which appends `/api/generate`). Using bare `http://127.0.0.1:21080/v1` hits `local-router`'s catch-all `404`; keep the full `/v1/completions` path.
+- **Dummy API key (`ZED_OPEN_AI_COMPATIBLE_EDIT_PREDICTION_API_KEY`):** `local-router` accepts loopback FIM requests without enforcing a bearer token, but Zed requires a non-empty key for `open_ai_compatible_api` (via its credentials prompt or env var). Export a dummy value before launching Zed if not stored in Zed's keychain:
+
+  ```bash
+  export ZED_OPEN_AI_COMPATIBLE_EDIT_PREDICTION_API_KEY="local-router"
+  ```
+
+- **Qwen FIM stop tokens & KV cache:** With `"prompt_format": "qwen"`, Zed formats `<|fim_prefix|>...<|fim_suffix|>...<|fim_middle|>` prompts and sends Qwen stop tokens (`<|endoftext|>`, `<|fim_pad|>`, `<|file_sep|>`) directly to `:20083` (`Vulkan0`, `f16` KV cache, `0 MiB` dGPU usage).

@@ -1503,6 +1503,19 @@ def _is_tiny_model_name(model_name: str) -> bool:
     return low in tiny_aliases or "nanbeige" in low
 
 
+def _is_fim_model_name(model_name: str) -> bool:
+    """Return True when *model_name* targets the configured ``fim`` backend/aliases."""
+    low = model_name.strip().lower()
+    if not low:
+        return False
+    fim_alias = resolve_service_alias("fim").strip().lower()
+    fim_aliases = {a.strip().lower() for a in resolve_service_secondary_aliases("fim")}
+    if fim_alias:
+        fim_aliases.add(fim_alias)
+    fim_aliases.update({"fim", "autocomplete", "qwen2.5-coder-1.5b", "qwen2.5-coder-fim"})
+    return low in fim_aliases or "fim" in low or "sweep-next-edit" in low or "mellum" in low
+
+
 def resolve_target_service(model_name: str) -> str:
     """Resolve the target service name ('chat', 'tiny', 'embedding', etc.) based on the requested model name."""
     if not model_name:
@@ -1513,6 +1526,9 @@ def resolve_target_service(model_name: str) -> str:
         if chat_alias and chat_alias in model_to_service:
             return model_to_service[chat_alias]
         return "chat"
+
+    if _is_fim_model_name(model_name):
+        return "fim"
 
     if _is_tiny_model_name(model_name):
         return "tiny"
@@ -2623,6 +2639,34 @@ async def handle_mock_backend(
                 media_type=SPEECH_FORMAT_MEDIA_TYPES["opus"],
             )
         return Response(content=b"MOCK_AUDIO_DATA_MP3_BYTES", media_type="audio/mpeg")
+    elif service == "fim":
+        if request.url.path == "/infill":
+            if is_streaming:
+
+                async def fim_infill_sse():
+                    yield b'data: {"content": "a + b", "stop": false}\n\n'
+                    yield b'data: {"content": "", "stop": true, "tokens_predicted": 3}\n\n'
+                    yield b"data: [DONE]\n\n"
+
+                return StreamingResponse(fim_infill_sse(), media_type="text/event-stream")
+            return JSONResponse({"content": "a + b", "tokens_predicted": 3, "stop": True})
+        if is_streaming:
+
+            async def fim_sse():
+                yield b'data: {"id": "cmpl-mock", "object": "text_completion", "choices": [{"text": "a + ", "index": 0, "finish_reason": null}]}\n\n'
+                yield b'data: {"id": "cmpl-mock", "object": "text_completion", "choices": [{"text": "b", "index": 0, "finish_reason": "stop"}], "usage": {"prompt_tokens": 20, "completion_tokens": 3, "total_tokens": 23}}\n\n'
+                yield b"data: [DONE]\n\n"
+
+            return StreamingResponse(fim_sse(), media_type="text/event-stream")
+        return JSONResponse(
+            {
+                "id": "cmpl-mock",
+                "object": "text_completion",
+                "model": model,
+                "choices": [{"text": "a + b", "index": 0, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 3, "total_tokens": 23},
+            }
+        )
     elif service == "stt":
         return JSONResponse({"text": "Mock transcribed text."})
     elif service == "image":
@@ -2712,8 +2756,12 @@ async def process_response_usage(
                     choices = data_json.get("choices", [])
                     if choices:
                         delta = choices[0].get("delta", {})
-                        if "content" in delta:
+                        if isinstance(delta, dict) and "content" in delta:
                             generated_text += delta["content"]
+                        elif isinstance(choices[0], dict) and isinstance(
+                            choices[0].get("text"), str
+                        ):
+                            generated_text += choices[0]["text"]
                 except Exception:
                     pass
         if not found_usage:
@@ -2758,6 +2806,15 @@ async def process_response_usage(
                     except Exception:
                         pass
                     completion_tokens = n * 1117
+                elif service == "fim":
+                    prompt_tokens = estimated_input_tokens
+                    fim_text = ""
+                    choices = resp_data.get("choices")
+                    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+                        fim_text = str(choices[0].get("text") or "")
+                    elif isinstance(resp_data.get("content"), str):
+                        fim_text = resp_data["content"]
+                    completion_tokens = get_token_count(fim_text)
                 else:
                     prompt_tokens = estimated_input_tokens
                     completion_tokens = 0
