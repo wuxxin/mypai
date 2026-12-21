@@ -1,14 +1,14 @@
 # omp-lifeos-overlay — local divergence record
 
-**Generated:** 2026-11-16 · **Updated:** 2026-12-21 (Phase 11 Track 4: rebased entire overlay onto `danielmiessler/LifeOS` `v10.0.311.1` commit `0a2eed363621`; regenerated `canonical-manifest.sha256.json` covering 4,304 canonical files; retired 13 old paths — 11 eliminated outright + 2 relocated by upstream; extracted 4 zero/minimal-dependency modular host helpers so shadowed upstream files drop from 38 to 27 with minimal surgical diffs; cleaned all rendered-name comment leaks; expanded hermetic Bun test coverage to 89 tests across 7 files) · **Against stock:** `danielmiessler/LifeOS` `v10.0.311.1` (`0a2eed36362107f3a7f15125b4056d901691f070`) · **Live tree:** `~/.claude` (= `~/.omp`)
+**Generated:** 2026-11-16 · **Updated:** 2026-12-21 (Phase 13 Track T5: added surgical `LIFEOS/TOOLS/SecretCanary.ts` shadow switching job doors to `--append-system-prompt-file` via `jobSystemPromptFile()` and tuning 3 `bypassCheck()` false-alarm patterns, plus hermetic `tests/secret-canary.test.ts`; prior Phase 11 Track 4 rebase onto `danielmiessler/LifeOS` `v10.0.311.1` commit `0a2eed363621`) · **Against stock:** `danielmiessler/LifeOS` `v10.0.311.1` (`0a2eed36362107f3a7f15125b4056d901691f070`) · **Live tree:** `~/.claude` (= `~/.omp`)
 
 Shadow copy of the source-level divergences this host owns — nothing generated, rendered, merged, or duplicated from a canonical in-repo file. Verified and maintained with `tools/lifeos-diff.ts` + `tools/lifeos-overlay.ts` against `canonical-manifest.sha256.json` (4,304 canonical files at `v10.0.311.1` `0a2eed363621`, verified in ~120ms without keeping an upstream checkout on disk).
 
 ---
 
-## Inventory Summary (34 overlay files: 7 host-owned + 27 shadowed stock)
+## Inventory Summary (35 overlay files: 7 host-owned + 28 shadowed stock)
 
-Behavior suites live in `tests/`: `make bridge-test` runs hermetic `tests/overlay-tools.test.ts`, `tests/transcribe.test.ts`, and `tests/State.signed.test.ts`; `make overlay-test` runs the same suites (and supports `LIFEOS_OVERLAY_TEST_LIVE=1` against the live tree).
+Behavior suites live in `tests/`: `make bridge-test` runs hermetic `tests/overlay-tools.test.ts`, `tests/transcribe.test.ts`, and `tests/State.signed.test.ts`; `make overlay-test` runs all suites in `tests/` including `tests/secret-canary.test.ts` (and supports `LIFEOS_OVERLAY_TEST_LIVE=1` against the live tree).
 
 ### Host-Owned Modular Helpers & Intents (7 files — zero upstream merge conflicts)
 
@@ -61,7 +61,9 @@ Behavior suites live in `tests/`: `make bridge-test` runs hermetic `tests/overla
 - `LIFEOS/VIGIL/adapters/running.ts` — rebased onto v10.0.311.1 (`REPLAY`, `RexPane`, `TurnVerdict`); treats absent `STATE_DIR` as an empty read on hosts without an active SessionTree writer.
 - *Retired VIGIL adapters on this Linux/omp install (unshadowed stock):* `achilles.ts`, `jobs.ts`, `overage.ts`, `socrates.ts`, `work.ts`, `workers.ts` have no active producers on this install and are kept stock rather than carrying comment-only shadow forks.
 
-### Diagnostics, TELOS, Rules & Installer (5 shadowed stock files)
+### Security, Diagnostics, TELOS, Rules & Installer (6 shadowed stock files)
+
+- `LIFEOS/TOOLS/SecretCanary.ts` — rebased onto v10.0.311.1; replaces inline `"--append-system-prompt", jobSystemPrompt()` in both `JOB_DEFAULT` and `JOB_ALLOW` doors with `"--append-system-prompt-file", jobSystemPromptFile()` (writing a `0600` temp file cleaned up via `Launch.cleanup` and on process exit, preventing Linux `E2BIG` on >131,072 B prompts), and tunes the 3 false-alarm patterns in `bypassCheck()`'s `mentions` list so `SecretCanary.ts bypass` passes with zero false positives while preserving all secret-leak and overeager-bypass detections.
 
 - `LIFEOS/TOOLS/ContextAudit.ts` — rebased onto v10.0.311.1; `scanTbd` ignores `"TBD detection"` and `scanSystemPromptModel` accepts alias-only prompts without dated `claude-opus-*` IDs.
 - `LIFEOS/TOOLS/GenerateTelosSummary.ts` — rebased onto v10.0.311.1; `sourceLabel()` emits `TELOS.md § <section>` pointers on unified installs instead of dead `TELOS/<FILE>.md` links.
