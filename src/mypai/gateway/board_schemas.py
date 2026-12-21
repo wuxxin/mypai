@@ -325,11 +325,6 @@ class BoardPrivacyScopeUpdateRequest(BaseModel):
         return self
 
 
-# Temporary import stub for untouchable routes/ui.py in isolated T3 worktree;
-# Coordinator purges this line during Step 3 merge alongside routes/ui.py.
-BoardLaneChangeRequest = BoardPrivacyScopeUpdateRequest
-
-
 class BoardRequestChangesRequest(BaseModel):
     """Payload for POST /v1/board/cards/{id}/request-changes."""
 

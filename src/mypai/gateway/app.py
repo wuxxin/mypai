@@ -17,6 +17,7 @@ from mypai.gateway.asks import AskService
 from mypai.gateway.attachments import AttachmentStore
 from mypai.gateway.board import BoardService
 from mypai.gateway.board_dispatcher import BoardDispatcher
+from mypai.gateway.call_hold import PulseCallHoldWriter
 from mypai.gateway.channels.base import InboundEvent
 from mypai.gateway.channels.signal import SignalChannel
 from mypai.gateway.channels.syncthing import SyncthingInboxWatcher
@@ -36,8 +37,10 @@ from mypai.gateway.lifecycle import LifecycleEngine
 from mypai.gateway.media import MediaPipeline
 from mypai.gateway.presence import PrincipalPresenceState
 from mypai.gateway.routing import PrincipalRoutingEngine
+from mypai.gateway.schemas import MobilePresenceUpdateRequest
 from mypai.gateway.sessions import NamedSessionManager
 from mypai.gateway.status_pad import StatusPadController
+from mypai.gateway.validity_gate import ValidityGateEvaluator
 from mypai.gateway.workflow import DaguWorkflowTrigger
 
 log = logging.getLogger(__name__)
@@ -67,7 +70,13 @@ def build_app(
     attachments = AttachmentStore(cfg, db)
     media = MediaPipeline(cfg, db, attachments=attachments)
     workflows = DaguWorkflowTrigger(cfg)
-    presence = PrincipalPresenceState(cfg.presence, db=db)
+    call_hold_writer = PulseCallHoldWriter()
+    presence = PrincipalPresenceState(
+        cfg.presence,
+        db=db,
+        attention=cfg.attention,
+        call_hold_writer=call_hold_writer,
+    )
     desktop_bridge = DesktopBridgeClient(cfg.presence.desktop_bridge_socket)
 
     router_holder: list[InboundRouter] = []
@@ -123,6 +132,7 @@ def build_app(
         media=media,
         event_bus=event_bus,
     )
+    validity_gate = ValidityGateEvaluator(cfg)
     board = BoardService(
         cfg,
         db,
@@ -130,6 +140,7 @@ def build_app(
         channel=channel,
         workflows=workflows,
         event_bus=event_bus,
+        validity_gate=validity_gate,
     )
     board_dispatcher = BoardDispatcher(
         cfg,
@@ -274,6 +285,14 @@ def build_app(
                 )
         except Exception:
             log.debug("Initial desktop-bridge presence pull skipped", exc_info=True)
+        try:
+            mobile_snap = await routing.desktop_bridge.get_mobile_presence()
+            if isinstance(mobile_snap, dict):
+                presence.update_mobile_state(
+                    MobilePresenceUpdateRequest.model_validate(mobile_snap)
+                )
+        except Exception:
+            log.debug("Initial desktop-bridge mobile presence pull skipped", exc_info=True)
         await informs.load_state()
         try:
             await db.prune_expired_gateway_events()

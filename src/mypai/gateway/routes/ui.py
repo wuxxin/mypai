@@ -19,8 +19,8 @@ from mypai.gateway.attachments import is_inline_safe_mime
 from mypai.gateway.board_schemas import (
     BoardCardCreateRequest,
     BoardCardPatchRequest,
-    BoardLaneChangeRequest,
     BoardParkRequest,
+    BoardPrivacyScopeUpdateRequest,
     BoardPromoteRequest,
     BoardReorderRequest,
     BoardRequestChangesRequest,
@@ -757,7 +757,7 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
         if b_err is not None:
             return b_err
         status_q = request.query_params.get("status", "").strip() or None
-        lane_q = request.query_params.get("lane", "").strip() or None
+        scope_q = request.query_params.get("privacy_scope", "").strip() or None
         limit_raw = request.query_params.get("limit", "").strip()
         limit = 200
         if limit_raw:
@@ -778,7 +778,7 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
         try:
             cards = await board.list_cards(
                 status=status_q,
-                lane=lane_q,
+                privacy_scope=scope_q,
                 since=since_dt,
                 limit=limit,
             )
@@ -1032,7 +1032,7 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
         )
         return JSONResponse({"ok": True, "card": card})
 
-    async def ui_board_change_lane(request: Request) -> Response:
+    async def ui_board_update_privacy_scope(request: Request) -> Response:
         _session, err = await ctx.require_ui_mutation(request)
         if err is not None:
             return err
@@ -1043,18 +1043,18 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
         if j_err is not None or body is None:
             return j_err or JSONResponse({"error": "Invalid JSON body"}, status_code=400)
         try:
-            req = BoardLaneChangeRequest.model_validate(body)
+            req = BoardPrivacyScopeUpdateRequest.model_validate(body)
         except (ValidationError, ValueError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=422)
         card_id = str(request.path_params["card_id"])
         try:
-            card = await board.change_lane(card_id, req, actor="principal")
+            card = await board.update_privacy_scope(card_id, req, actor="principal")
         except Exception as exc:
             return _board_error_response(exc)
         await _after_board_mutation(
-            "board_lane",
-            f"changed lane for board card {card.get('id', card_id)} to {req.lane}",
-            {"card_id": card.get("id", card_id), "lane": req.lane},
+            "board_privacy_scope",
+            f"updated privacy_scope for board card {card.get('id', card_id)} to {req.privacy_scope}",
+            {"card_id": card.get("id", card_id), "privacy_scope": req.privacy_scope},
         )
         return JSONResponse({"ok": True, "card": card})
 
@@ -1178,7 +1178,16 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
         Route("/ui/board/cards/{card_id}/replan", ui_board_replan_card, methods=["POST"]),
         Route("/ui/board/cards/{card_id}/park", ui_board_park_card, methods=["POST"]),
         Route("/ui/board/cards/{card_id}/resume", ui_board_resume_card, methods=["POST"]),
-        Route("/ui/board/cards/{card_id}/lane", ui_board_change_lane, methods=["POST"]),
+        Route(
+            "/ui/board/cards/{card_id}/privacy-scope",
+            ui_board_update_privacy_scope,
+            methods=["POST"],
+        ),
+        Route(
+            "/ui/board/cards/{card_id}/routing",
+            ui_board_update_privacy_scope,
+            methods=["POST"],
+        ),
         Route(
             "/ui/board/cards/{card_id}/evidence/{pack_id}/diff.html",
             ui_board_evidence_diff_html,

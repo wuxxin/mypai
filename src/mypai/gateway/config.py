@@ -14,7 +14,6 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from mypai.defaults import (
-    DEFAULT_APPROVAL_MAX_PARKED_SECONDS,
     DEFAULT_APPROVAL_TTL_SECONDS,
     DEFAULT_ATTACHMENT_RETENTION_SECONDS,
     DEFAULT_ATTACHMENT_UPLOAD_TTL_SECONDS,
@@ -26,13 +25,10 @@ from mypai.defaults import (
     DEFAULT_DAGU_AUTH_USER,
     DEFAULT_DAGU_BASE_URL,
     DEFAULT_DESKTOP_IDLE_AFK_SECONDS,
-    DEFAULT_DESKTOP_RETURN_DEBOUNCE_SECONDS,
     DEFAULT_EMBED_MODEL,
-    DEFAULT_FLUSH_INDIVIDUAL_CAP,
     DEFAULT_GATEWAY_EVENT_TTL_SECONDS,
     DEFAULT_GATEWAY_HOST,
     DEFAULT_GATEWAY_PORT,
-    DEFAULT_HIGH_RISK_MAX_PARKED_SECONDS,
     DEFAULT_LIFECYCLE_REAPER_INTERVAL_SECONDS,
     DEFAULT_LOCAL_CHAT_MODEL,
     DEFAULT_MESSENGER_STICKY_TTL_SECONDS,
@@ -175,9 +171,6 @@ class PresenceConfig(BaseModel):
     """Presence resolution thresholds, sticky channel TTL, and desktop bridge settings."""
 
     desktop_idle_afk_seconds: int = Field(default=DEFAULT_DESKTOP_IDLE_AFK_SECONDS, ge=10, le=86400)
-    desktop_return_debounce_seconds: float = Field(
-        default=DEFAULT_DESKTOP_RETURN_DEBOUNCE_SECONDS, ge=0.0, le=300.0
-    )
     desktop_bridge_socket: Path = Field(default_factory=_default_desktop_bridge_socket)
     messenger_silent_hours: SilentHoursConfig = Field(default_factory=SilentHoursConfig)
     messenger_burst_dnd: MessengerBurstDndConfig = Field(default_factory=MessengerBurstDndConfig)
@@ -244,18 +237,11 @@ class StatelessControllerConfig(BaseModel):
 
 
 class RoutingConfig(BaseModel):
-    """Unified inform/ask/approval routing, flush, and lifecycle knobs."""
+    """Unified inform/ask/approval routing and lifecycle knobs."""
 
     controller_sla_seconds: float = Field(default=DEFAULT_CONTROLLER_SLA_SECONDS, ge=1.0, le=300.0)
     default_approval_ttl_seconds: int = Field(default=DEFAULT_APPROVAL_TTL_SECONDS, ge=5, le=86400)
-    default_approval_max_parked_seconds: int = Field(
-        default=DEFAULT_APPROVAL_MAX_PARKED_SECONDS, ge=60, le=7 * 86400
-    )
-    default_high_risk_max_parked_seconds: int = Field(
-        default=DEFAULT_HIGH_RISK_MAX_PARKED_SECONDS, ge=60, le=86400
-    )
     work_complete_enabled: bool = True
-    flush_individual_cap: int = Field(default=DEFAULT_FLUSH_INDIVIDUAL_CAP, ge=1, le=50)
     controller: StatelessControllerConfig | None = None
 
 

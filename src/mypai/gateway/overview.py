@@ -176,25 +176,38 @@ def compute_board_summary(
     cloud_building = 0
     cloud_verifying = 0
 
+    _status_stage_map = {
+        "planning": "plan",
+        "building": "build",
+        "verifying": "verify",
+    }
     for card in serialized:
         st = str(card.get("status") or "")
-        lane = str(card.get("lane") or "").upper()
         if st in board_counts:
             board_counts[st] += 1
         if st == "planned" and not bool(card.get("plan_approved", False)):
             board_counts["needs_plan_ok"] += 1
-        if lane == "LOCAL":
-            if st == "planning":
-                local_planning += 1
-            elif st == "building":
-                local_building += 1
-        elif lane == "CLOUD":
-            if st == "planning":
-                cloud_planning += 1
-            elif st == "building":
-                cloud_building += 1
-            elif st == "verifying":
-                cloud_verifying += 1
+        active_stage = _status_stage_map.get(st)
+        if active_stage is not None:
+            routes = card.get("stage_routes")
+            stage_spec = routes.get(active_stage) if isinstance(routes, dict) else None
+            stage_lane = (
+                str(stage_spec.get("lane") or "").upper()
+                if isinstance(stage_spec, dict)
+                else ("LOCAL" if card.get("privacy_scope") == "private_required" else "CLOUD")
+            )
+            if stage_lane == "LOCAL":
+                if st == "planning":
+                    local_planning += 1
+                elif st == "building":
+                    local_building += 1
+            elif stage_lane == "CLOUD":
+                if st == "planning":
+                    cloud_planning += 1
+                elif st == "building":
+                    cloud_building += 1
+                elif st == "verifying":
+                    cloud_verifying += 1
 
     wip = {
         "local_planning": local_planning,

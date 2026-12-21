@@ -11,8 +11,8 @@ from mypai.gateway.approvals import (
 )
 from mypai.gateway.board import BoardError, BoardService
 from mypai.gateway.board_schemas import (
-    BoardLane,
     BoardParkRequest,
+    BoardPrivacyScope,
     BoardPromoteRequest,
     BoardRequestChangesRequest,
 )
@@ -544,15 +544,18 @@ async def _cmd_board(router: InboundRouter, *, text: str, arg1: str, rest: str) 
         if needs_plan:
             lines.append(f"• **Needs Plan OK ({len(needs_plan)}):**")
             for c in needs_plan[:6]:
-                lines.append(f"  • `{c['short_id']}` [{c['lane']}] {c['title']}")
+                scope_tag = c.get("privacy_scope", "private_required")
+                lines.append(f"  • `{c['short_id']}` [{scope_tag}] {c['title']}")
         if in_review:
             lines.append(f"• **Review ({len(in_review)}):**")
             for c in in_review[:6]:
-                lines.append(f"  • `{c['short_id']}` [{c['lane']}] {c['title']}")
+                scope_tag = c.get("privacy_scope", "private_required")
+                lines.append(f"  • `{c['short_id']}` [{scope_tag}] {c['title']}")
         if active:
             lines.append(f"• **Active ({len(active)}):**")
             for c in active[:6]:
-                lines.append(f"  • `{c['short_id']}` [{c['lane']}] `{c['status']}` — {c['title']}")
+                scope_tag = c.get("privacy_scope", "private_required")
+                lines.append(f"  • `{c['short_id']}` [{scope_tag}] `{c['status']}` — {c['title']}")
         lines.append("*Commands: `/board promote|ok|ship|changes|park|resume <WK-xxxx>`*")
         msg = "\n".join(lines)
         await router._channel.send_message(msg, text_mode="styled")
@@ -569,30 +572,36 @@ async def _cmd_board(router: InboundRouter, *, text: str, arg1: str, rest: str) 
         if sub == "promote":
             if not target_id:
                 await router._channel.send_message(
-                    "⚠️ **Usage** · `/board promote <id> [local|cloud]`",
+                    "⚠️ **Usage** · `/board promote <id> [private_required|non_private]`",
                     text_mode="styled",
                 )
                 return
-            lane_arg: BoardLane | None = None
+            scope_arg: BoardPrivacyScope | None = None
             confirm_downgrade = False
             if tail:
-                upper_lane = tail.split()[0].upper()
-                if upper_lane not in ("LOCAL", "CLOUD"):
+                raw_scope = tail.split()[0].lower()
+                if raw_scope in ("private", "private_required", "local"):
+                    scope_arg = "private_required"
+                elif raw_scope in ("non_private", "hybrid", "cloud"):
+                    scope_arg = "non_private"
+                    confirm_downgrade = True
+                else:
                     await router._channel.send_message(
-                        "⚠️ **Usage** · `/board promote <id> [local|cloud]`",
+                        "⚠️ **Usage** · `/board promote <id> [private_required|non_private]`",
                         text_mode="styled",
                     )
                     return
-                lane_arg = upper_lane
-                confirm_downgrade = upper_lane == "CLOUD"
             card = await board.promote_card(
                 target_id,
-                BoardPromoteRequest(lane=lane_arg, confirm_downgrade=confirm_downgrade),
+                BoardPromoteRequest(
+                    privacy_scope=scope_arg,
+                    confirm_downgrade=confirm_downgrade,
+                ),
                 actor="principal",
             )
             msg = (
                 f"⬆️ **Promoted** · `{card['short_id']}` {card['title']} "
-                f"→ `backlog` (`{card['lane']}`)"
+                f"→ `backlog` (`{card['privacy_scope']}`)"
             )
 
         elif sub == "ok":

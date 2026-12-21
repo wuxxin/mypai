@@ -81,9 +81,10 @@ def test_canonical_gateway_yml_loads_phase8_config() -> None:
     assert file_cfg.presence.messenger_silent_hours.enabled is False
     assert file_cfg.presence.messenger_burst_dnd.active is False
     assert file_cfg.routing.work_complete_enabled is True
-    assert file_cfg.routing.flush_individual_cap == 5
-    assert file_cfg.routing.default_approval_max_parked_seconds == 86400
-    assert file_cfg.routing.default_high_risk_max_parked_seconds == 3600
+    assert not hasattr(file_cfg.routing, "flush_individual_cap")
+    assert not hasattr(file_cfg.routing, "default_approval_max_parked_seconds")
+    assert not hasattr(file_cfg.routing, "default_high_risk_max_parked_seconds")
+    assert not hasattr(file_cfg.presence, "desktop_return_debounce_seconds")
     assert file_cfg.signal.ask_cleanup == "remote_delete"
     assert file_cfg.signal.inform_read_action == "edit"
     assert file_cfg.chat.restart_context_hours == 24

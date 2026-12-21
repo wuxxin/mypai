@@ -348,6 +348,7 @@ def test_dagu_dags_worker_selector_and_no_retired_wrappers() -> None:
         "lifeos-cost-aggregation.yaml",
         "lifeos-proposal-gc.yaml",
         "lifeos-state-log-pruning.yaml",
+        "lifeos-security-hygiene.yaml",
         "pim-sync-local.yaml",
     }
     exec_dags = {

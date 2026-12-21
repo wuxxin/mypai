@@ -364,16 +364,14 @@ def test_phase12_park_and_unpark_purged_from_services_and_http() -> None:
 
 
 @pytest.mark.asyncio
-async def test_desktop_bridge_handles_unpark_start_and_later_actions() -> None:
+async def test_desktop_bridge_handles_attention_open_and_purges_unpark_actions() -> None:
     dbus = _FakeDbus()
     recorded: list[tuple[str, dict[str, Any]]] = []
-    opened_urls: list[str] = []
+    launched_attention: list[bool] = []
 
     def _handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8")) if request.content else {}
         recorded.append((request.url.path, body))
-        if request.url.path == "/v1/ui/tickets":
-            return httpx.Response(200, json={"url": "http://127.0.0.1:22085/ui/auth?ticket=t1"})
         return httpx.Response(200, json={"ok": True})
 
     http_client = httpx.AsyncClient(
@@ -386,24 +384,18 @@ async def test_desktop_bridge_handles_unpark_start_and_later_actions() -> None:
         dbus_backend=dbus,
         http_client=http_client,
     )
-    svc._url_opener = opened_urls.append  # type: ignore[attr-defined]
+    svc._attention_launcher = lambda: launched_attention.append(True) or True  # type: ignore[attr-defined]
 
-    nid_start = await svc.send_notification(
-        title="MyPAI — Items Waiting",
-        body="2 parked requests",
-        actions=[("unpark:start", "Start Now"), ("unpark:later", "Later")],
+    nid = await svc.send_notification(
+        title="MyPAI — Attention",
+        body="2 pending items",
+        actions=[("attention:open", "Attention")],
     )
-    await svc.handle_action_invoked(nid_start, "unpark:start")
-    assert nid_start in dbus.closed_nids
-    assert ("/v1/ui/tickets", {"next": "/ui"}) in recorded
-    assert opened_urls == ["http://127.0.0.1:22085/ui/auth?ticket=t1"]
+    await svc.handle_action_invoked(nid, "attention:open")
+    assert launched_attention == [True]
 
-    nid_later = await svc.send_notification(
-        title="MyPAI — Items Waiting",
-        body="2 parked requests",
-        actions=[("unpark:start", "Start Now"), ("unpark:later", "Later")],
-    )
-    await svc.handle_action_invoked(nid_later, "unpark:later")
-    assert nid_later in dbus.closed_nids
-    assert ("/v1/park", {"reason": "desktop_later"}) in recorded
+    # Legacy unpark/park notification actions are purged and must not call /v1/park or /v1/unpark
+    await svc.handle_action_invoked(nid, "unpark:start")
+    await svc.handle_action_invoked(nid, "unpark:later")
+    assert not any(path in ("/v1/park", "/v1/unpark") for path, _ in recorded)
     await http_client.aclose()

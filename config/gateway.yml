@@ -6,7 +6,6 @@ schema_version: 1
 
 presence:
   desktop_idle_afk_seconds: 300
-  desktop_return_debounce_seconds: 5.0
   desktop_bridge_socket: $XDG_RUNTIME_DIR/mypai/desktop-bridge/desktop-bridge.sock
   messenger_silent_hours:
     enabled: false
@@ -45,10 +44,7 @@ attention:
 routing:
   controller_sla_seconds: 30.0
   default_approval_ttl_seconds: 300
-  default_approval_max_parked_seconds: 86400
-  default_high_risk_max_parked_seconds: 3600
   work_complete_enabled: true
-  flush_individual_cap: 5
   controller:
     name: peer-controller
     enabled: true

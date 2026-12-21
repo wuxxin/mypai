@@ -58,8 +58,8 @@ def test_format_for_gnome_strips_markdown_and_escapes_body_only() -> None:
     assert "&" in title
     assert "**" not in title
     assert resolve_desktop_icon(icon="✅") == "emblem-ok-symbolic"
-    assert resolve_desktop_icon(kind="ask") == "dialog-question"
-    assert resolve_desktop_icon(high_risk=True) == "dialog-warning"
+    assert resolve_desktop_icon(kind="ask") == "dialog-question-symbolic"
+    assert resolve_desktop_icon(high_risk=True) == "dialog-error-symbolic"
 
     # Body: line 1 <= 60 chars, Markdown stripped, XML-escaped (&, <, >)
     lines = body.splitlines()
@@ -104,7 +104,7 @@ def test_format_for_gnome_high_risk_and_long_punchline_split() -> None:
         kind="approval",
         high_risk=True,
     )
-    assert title.startswith("HIGH RISK: ")
+    assert title.startswith("[HIGH] ")
     lines = body.splitlines()
     assert len(lines[0]) <= DESKTOP_PUNCHLINE_MAX_CHARS
     assert len(lines) >= 2
@@ -293,8 +293,12 @@ def test_post_informs_voice_only_and_audio_plus_text_with_attachment_store(tmp_p
     client, ch, _ = _build_test_gateway(tmp_path, media=media)
     headers = {"Authorization": "Bearer test-tok"}
 
-    # 1. Audio-only inform via POST /v1/informs
-    r1 = client.post("/v1/informs", json={"voice_text": "Hello from audio only"}, headers=headers)
+    # 1. Audio-only inform via POST /v1/informs (urgency=normal triggers Signal delivery)
+    r1 = client.post(
+        "/v1/informs",
+        json={"voice_text": "Hello from audio only", "urgency": "normal"},
+        headers=headers,
+    )
     assert r1.status_code == 201
     assert len(r1.json()["attachment_ids"]) == 1
     assert len(ch.sent) == 1
@@ -306,7 +310,12 @@ def test_post_informs_voice_only_and_audio_plus_text_with_attachment_store(tmp_p
     # 2. Atomic audio + text inform
     r2 = client.post(
         "/v1/informs",
-        json={"body": "Summary caption", "voice_text": "Spoken summary", "voice": "af_sky"},
+        json={
+            "body": "Summary caption",
+            "voice_text": "Spoken summary",
+            "voice": "af_sky",
+            "urgency": "normal",
+        },
         headers=headers,
     )
     assert r2.status_code == 201

@@ -479,8 +479,8 @@ async def test_all_state_mutating_gateway_routes_publish_sse_events() -> None:
         async def resume_card(self, cid: str, **_kwargs: Any) -> dict[str, Any]:
             return {"id": cid, "status": "backlog"}
 
-        async def change_lane(self, cid: str, _req: Any, **_kwargs: Any) -> dict[str, Any]:
-            return {"id": cid, "lane": "CLOUD"}
+        async def update_privacy_scope(self, cid: str, _req: Any, **_kwargs: Any) -> dict[str, Any]:
+            return {"id": cid, "privacy_scope": "non_private"}
 
         async def authorize_stage(self, cid: str, _req: Any) -> dict[str, Any]:
             return {"ok": True, "card_id": cid}
@@ -698,7 +698,11 @@ async def test_all_state_mutating_gateway_routes_publish_sse_events() -> None:
             ("POST", "/v1/board/cards/WB-1/replan", {}),
             ("POST", "/v1/board/cards/WB-1/park", {"reason": "someday"}),
             ("POST", "/v1/board/cards/WB-1/resume", {}),
-            ("POST", "/v1/board/cards/WB-1/lane", {"lane": "CLOUD"}),
+            (
+                "POST",
+                "/v1/board/cards/WB-1/privacy-scope",
+                {"privacy_scope": "non_private", "confirm_downgrade": True},
+            ),
             ("DELETE", "/v1/board/cards/WB-1", None),
             (
                 "POST",

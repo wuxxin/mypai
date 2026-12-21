@@ -889,7 +889,11 @@ async def test_board_database_mixin_sql_has_zero_legacy_lane_runner_columns() ->
 
     class _MixinHarness(BoardDatabaseMixin):
         def __init__(self) -> None:
-            self.pool = _FakePool()
+            self._fake_pool = _FakePool()
+
+        @property
+        def pool(self) -> Any:
+            return self._fake_pool
 
     mixin = _MixinHarness()
     await mixin.create_board_card(

@@ -173,7 +173,9 @@ class BoardDbProtocol(Protocol):
 class BoardDatabaseMixin:
     """Asyncpg Work-Board queries mixed into GatewayDatabase."""
 
-    pool: Any
+    @property
+    def pool(self) -> Any:
+        raise NotImplementedError
 
     async def create_board_card(
         self,
