@@ -43,7 +43,9 @@ from mypai.mcp.peers import (
 )
 from tests.unit.gateway_stubs import StubWorkflowTrigger
 
-TEST_DSN = "postgresql://mypai@127.0.0.1:5432/mypai_gateway"
+# Opt-in dedicated test DB only — NEVER connect unit tests to the live production
+# mypai_gateway DB (where run_migrations() could alter tables under a running gateway).
+TEST_DSN = os.environ.get("MYPAI_TEST_POSTGRES_DSN", "").strip()
 REPO_ROOT = Path(__file__).resolve().parents[2]
 OWNER = "11111111-2222-3333-4444-555555555555"
 
@@ -247,6 +249,10 @@ def _unit_vec(index: int, dims: int = 1024) -> list[float]:
 
 @pytest_asyncio.fixture
 async def live_db() -> Any:
+    if not TEST_DSN:
+        pytest.skip(
+            "Set MYPAI_TEST_POSTGRES_DSN to an isolated test Postgres DB to run live_db tests"
+        )
     db = GatewayDatabase(TEST_DSN, min_size=1, max_size=4)
     try:
         await db.connect()

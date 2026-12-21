@@ -1,6 +1,6 @@
 # Phase 12 Design Spec — Principal Attention Contract, Hybrid Work-Board & Local PIM Signals
 
-> **Status:** Spec Locked via `/grill-me` (2026-12-21) · **Execution Profile:** High-Throughput Swarm (`M0` single-threaded foundation + 6 disjoint parallel `workspace: "share"` tracks + Tier 2 `security-arch-auditor` gate before live cutover) · **API Freeze Target:** Pre-Phase 13 Svelte 5 WebUI.
+> **Status:** Complete & Archived (2026-12-21, Tier 2 `security-arch-auditor` `PASS` + cumulative `Phases 0 → 12` live gate green) · **Execution Profile:** High-Throughput Swarm (`M0` single-threaded foundation + 6 disjoint parallel `workspace: "share"` tracks + Tier 2 `security-arch-auditor` gate before live cutover) · **API Freeze Target:** Pre-Phase 13 Svelte 5 WebUI.
 
 ---
 
@@ -202,7 +202,7 @@ Pre-Phase-12 live intelligence & latency benchmark (2026-12-21) exposed a real b
 
 ### 3.5 LifeOS v10 Hygiene & Contention Tuning (Pillar 5)
 
-- **Contention tuning (live cutover via `session:lifeos-ops`):** Set `[prompt_processing] followup_model = "off"` in private `~/agent-private/lifeos/LIFEOS_CONFIG.toml` so follow-up prompt processing stops contending on `:21080`.
+- **Contention tuning (live cutover via `session:lifeos-ops`):** Set `[prompt_processing] followup_model = false` (boolean required by LifeOS v10 `LifeosConfig` schema) in private `~/agent-private/lifeos/USER/CONFIG/LIFEOS_CONFIG.toml` so follow-up prompt processing stops contending on `:21080`.
 - **Nightly memory integrity:** Add `memory_verify` step (`bun run "${LIFEOS_DIR}/TOOLS/MemoryVerify.ts" run`) to `workflows/dagu/dags/lifeos-memory-consolidation.yaml`.
 - **Periodic secret-leak verification:** Add `workflows/dagu/dags/lifeos-security-hygiene.yaml` (`cron-local`, daily) running `bun run "${LIFEOS_DIR}/TOOLS/SecretCanary.ts"` and alerting via `workflow-inform --tier alert` on any failure.
 - **Evidence-backed proofs:** Wire `bun run "${LIFEOS_DIR}/REVIEW/Review.ts" prove` into local Work-Board verification (`verify-local.yaml`) and the Phase 12 closing gate.

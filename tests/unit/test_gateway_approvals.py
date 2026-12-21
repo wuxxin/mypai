@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from typing import Any, cast
 
 import httpx
@@ -22,7 +23,9 @@ from mypai.gateway.informs import InformService
 from mypai.gateway.presence import PrincipalPresenceState
 from tests.unit.gateway_stubs import StubChatController
 
-TEST_DSN = "postgresql://mypai@127.0.0.1:5432/mypai_gateway"
+# Opt-in dedicated test DB only — NEVER connect unit tests to the live production
+# mypai_gateway DB (where run_migrations() could alter tables under a running gateway).
+TEST_DSN = os.environ.get("MYPAI_TEST_POSTGRES_DSN", "").strip()
 
 
 class _MockChannel:
@@ -104,6 +107,10 @@ class _MockChannel:
 
 @pytest_asyncio.fixture
 async def live_db() -> Any:
+    if not TEST_DSN:
+        pytest.skip(
+            "Set MYPAI_TEST_POSTGRES_DSN to an isolated test Postgres DB to run live_db tests"
+        )
     db = GatewayDatabase(TEST_DSN, min_size=1, max_size=4)
     try:
         await db.connect()
