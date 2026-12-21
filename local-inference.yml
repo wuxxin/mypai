@@ -316,9 +316,9 @@ services:
       - "--flash-attn"
       - "on"
       - "--cache-type-k"
-      - "q8_0"
+      - "f16"
       - "--cache-type-v"
-      - "q4_0"
+      - "f16"
     workdir: $HOME
     slice: local-inference.slice
     capabilities:
