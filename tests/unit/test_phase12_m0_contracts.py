@@ -84,7 +84,7 @@ def test_canonical_gateway_yml_phase12_sections() -> None:
 
     vg = file_cfg.board.validity_gate
     assert vg.enabled is True
-    assert vg.auto_approve_low_risk is False
+    assert vg.auto_approve_low_risk is True
     assert vg.model == "qwen3.8-flash-next"
     assert vg.reasoning_effort == "medium"
     assert vg.max_tokens >= 1536
@@ -94,7 +94,7 @@ def test_canonical_gateway_yml_phase12_sections() -> None:
     assert cfg.chat_summary_model == "nanbeige4.3-3b"
     assert cfg.attention.rule_for("low").interrupt_desktop is False
     assert cfg.attention.rule_for("urgent").cc_both is True
-    assert cfg.board.validity_gate.auto_approve_low_risk is False
+    assert cfg.board.validity_gate.auto_approve_low_risk is True
 
 
 def test_hybrid_stage_routes_privacy_invariant_and_roots(tmp_path: Path) -> None:

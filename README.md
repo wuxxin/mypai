@@ -10,7 +10,7 @@
 - a deterministic **Principal Gateway** (`:22085`, PostgreSQL `:5432`, Svelte 5 Control Plane `:22085/ui`, GNOME Desktop + GSConnect, Signal JSON-RPC `:20888`)
 - **Dagu `v2.31.1`** workflows (`:22080`, 7 queues, 20 DAGs)
 
-**Status:** see [`docs/history.md`](docs/history.md), [`docs/todo.md`](docs/todo.md), and [`docs/phase14-design-spec.md`](docs/phase14-design-spec.md).
+**Status:** Phases 0–14 complete — see [`docs/history.md`](docs/history.md) and [`docs/todo.md`](docs/todo.md).
 
 ---
 
@@ -187,10 +187,9 @@ Build strictly with `make docs` (`mkdocs build --strict`, [`mkdocs.yml`](mkdocs.
 - [`docs/core-upgrade-flow.md`](docs/core-upgrade-flow.md) — Core-technology update flow, `mypai-git` AUR PKGBUILD workflow, and Gateway `/v1/system/upgrade`.
 - [`docs/lifeos-upgrade-runbook.md`](docs/lifeos-upgrade-runbook.md) — LifeOS fresh install (`v10.0.311.1`), distribution upgrade, and SHA-256 overlay workflow.
 - [`docs/phase-playbook.md`](docs/phase-playbook.md) — Reusable phase design doctrine, `/grill-me` → `M0` → `/swarm` lifecycle, and Tier 1/2 security gates.
-- [`docs/history.md`](docs/history.md) — Condensed Phases 0–13 history and architectural decisions.
-- [`docs/todo.md`](docs/todo.md) — Phase 14 closeout status and parked backlog.
+- [`docs/history.md`](docs/history.md) — Condensed Phases 0–14 history and architectural decisions.
+- [`docs/todo.md`](docs/todo.md) — Post-Phase 14 follow-ups and parked backlog.
 
 ### Archive
 
-- [`docs/phase14-design-spec.md`](docs/phase14-design-spec.md) — Active Phase 14 locked specification.
-- [`docs/archive/`](docs/archive/phase13-design-spec.md) — Archived Phase 8–13 specifications (`phase8-design-spec.md` through `phase13-design-spec.md`).
+- [`docs/archive/`](docs/archive/phase14-design-spec.md) — Archived Phase 8–14 specifications (`phase8-design-spec.md` through `phase14-design-spec.md`).

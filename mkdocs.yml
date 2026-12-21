@@ -55,7 +55,7 @@ nav:
       - History & Decisions: history.md
       - Backlog & TODO: todo.md
   - Archive:
-      - Phase 14 Design Spec (Active): phase14-design-spec.md
+      - Phase 14 Design Spec: archive/phase14-design-spec.md
       - Phase 13 Design Spec: archive/phase13-design-spec.md
       - Phase 12 Design Spec: archive/phase12-design-spec.md
       - Phase 11 Design Spec: archive/phase11-design-spec.md

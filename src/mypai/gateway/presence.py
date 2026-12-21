@@ -81,6 +81,7 @@ class PrincipalPresenceState:
         attention: AttentionPolicyConfig | None = None,
         call_hold_writer: CallHoldWriter | None = None,
         in_meeting_quiet_presence: bool = True,
+        now: datetime | None = None,
     ) -> None:
         self._cfg = config
         self._db = db
@@ -120,7 +121,7 @@ class PrincipalPresenceState:
         self.in_meeting: bool = False
 
         self._desktop_was_available: bool = False
-        self._was_in_silent_hours: bool = self.is_in_silent_hours()
+        self._was_in_silent_hours: bool = self.is_in_silent_hours(now)
         self._bg_tasks: set[asyncio.Task[Any]] = set()
 
     def set_db(self, db: Any) -> None:

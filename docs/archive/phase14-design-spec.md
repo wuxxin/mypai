@@ -286,7 +286,7 @@ The Coordinator Step 3 → 4 merge gate and the Tier 2 `security-arch-auditor` m
 
 ## 6. Verification, Live Unlocks & Closing Gate (Cumulative `Phases 0 → 14`)
 
-Before Phase 14 is signed off and archived to [History](history.md):
+Before Phase 14 is signed off and archived to [History](../history.md):
 
 1. **Offline CI (`0` warnings):** `make all` (`format`, `lint`, `typecheck`, `ts-typecheck`, `web-check`, `web-test`, `test`, `bridge-test`), `make test-pg` (`mypai_gateway_test`), `shellcheck bin/*`, and `make docs` (`mkdocs build --strict`, `0` warnings) all pass cleanly.
 2. **Tier 2 `security-arch-auditor` Pre-Packaging Gate (Pre-`T5`):** Dedicated read-only audit passes with `0` blocking findings across:
@@ -314,6 +314,6 @@ Before Phase 14 is signed off and archived to [History](history.md):
 
 5. **Full Interactive Principal E2E Gate (`Phases 0 → 14`):**
 
-   - Execute the complete live interactive battery together with the Principal per [Live E2E Testing](e2e-testing.md) (**Parts 0 → 14**): GNOME notifications, `mypai-attention` (+ Capture Screen & `Super+Shift+A`), `mypai-capture`, Signal (reactions, swipe-replies, polls, voice notes, vision, `/board`, `/system`), Svelte 5 `:22085/ui` (`System | Light | Dark` toggle, 1-click HeaderBar Sessions pill & bright green running indicators, Chat `Live Trace` tools/thinking sub-overlay, Attention Plan Preview & Call-Tree, Work-Board + Validity Calibration + `diff.html` iframe, Chat + Capture + Voice Mode barge-in & Continue in Chat, live Read-Only PIM, Activity, System Drawer + GSConnect Quick Actions), live `lifeos` terminal peer messaging (`peers-mcp`), Dagu workflows, `local-fim` + Zed, and AUR `mypai-git` verification.
+   - Execute the complete live interactive battery together with the Principal per [Live E2E Testing](../e2e-testing.md) (**Parts 0 → 14**): GNOME notifications, `mypai-attention` (+ Capture Screen & `Super+Shift+A`), `mypai-capture`, Signal (reactions, swipe-replies, polls, voice notes, vision, `/board`, `/system`), Svelte 5 `:22085/ui` (`System | Light | Dark` toggle, 1-click HeaderBar Sessions pill & bright green running indicators, Chat `Live Trace` tools/thinking sub-overlay, Attention Plan Preview & Call-Tree, Work-Board + Validity Calibration + `diff.html` iframe, Chat + Capture + Voice Mode barge-in & Continue in Chat, live Read-Only PIM, Activity, System Drawer + GSConnect Quick Actions), live `lifeos` terminal peer messaging (`peers-mcp`), Dagu workflows, `local-fim` + Zed, and AUR `mypai-git` verification.
 
-6. **Final Archive & Closeout:** Move `docs/phase14-design-spec.md` → `docs/archive/phase14-design-spec.md`, update [History](history.md) and [Backlog & TODO](todo.md), re-verify `make all && make docs` (`--strict`, `0` warnings), and commit cleanly.
+6. **Final Archive & Closeout:** Move `docs/phase14-design-spec.md` → `docs/archive/phase14-design-spec.md`, update [History](../history.md) and [Backlog & TODO](../todo.md), re-verify `make all && make docs` (`--strict`, `0` warnings), and commit cleanly.

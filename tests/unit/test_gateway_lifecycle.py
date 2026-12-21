@@ -53,8 +53,8 @@ async def test_presence_sticky_channel_active_flag_and_zero_auto_flush() -> None
             enabled=True, timezone="UTC", start="23:00", end="07:00"
         ),
     )
-    pres = PrincipalPresenceState(cfg, db=_StateDb())
     t0 = datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc)
+    pres = PrincipalPresenceState(cfg, db=_StateDb(), now=t0)
 
     # Bridge active=False MUST make desktop unavailable even with idle_ms=0
     pres.update_desktop_state(

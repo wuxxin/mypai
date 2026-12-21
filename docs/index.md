@@ -54,10 +54,9 @@ MyPAI supports two explicit, deterministic install modes with zero implicit magi
 - **[Core Upgrade & Packaging Flow](core-upgrade-flow.md)** — Upstream tracking, `mypai-git` AUR PKGBUILD build/verification, and Gateway `/v1/system/{upgrade,restart}` flow.
 - **[LifeOS Fresh Install & Upgrade Runbook](lifeos-upgrade-runbook.md)** — Fresh LifeOS v10 install, distribution upgrades, and SHA-256 overlay verification.
 - **[Phase Design Playbook](phase-playbook.md)** — `/grill-me` → `M0` → `/swarm` lifecycle and Tier 1/2 security gates.
-- **[History & Decisions](history.md)** — Condensed Phases 0–13 build record and architectural decisions.
-- **[Backlog & TODO](todo.md)** — Phase 14 closeout status and parked backlog.
+- **[History & Decisions](history.md)** — Condensed Phases 0–14 build record and architectural decisions.
+- **[Backlog & TODO](todo.md)** — Post-Phase 14 follow-ups and parked backlog.
 
 ### 4. Archive
 
-- **[Phase 14 Design Spec (Active)](phase14-design-spec.md)** — Active Phase 14 stabilization, AUR packaging, WebUI polish, and docs overhaul contract.
-- **[Archived Design Specs (Phases 8–13)](archive/phase13-design-spec.md)** — [`Phase 8`](archive/phase8-design-spec.md) · [`Phase 9`](archive/phase9-design-spec.md) · [`Phase 10`](archive/phase10-design-spec.md) · [`Phase 11`](archive/phase11-design-spec.md) · [`Phase 12`](archive/phase12-design-spec.md) · [`Phase 13`](archive/phase13-design-spec.md).
+- **[Archived Design Specs (Phases 8–14)](archive/phase14-design-spec.md)** — [`Phase 8`](archive/phase8-design-spec.md) · [`Phase 9`](archive/phase9-design-spec.md) · [`Phase 10`](archive/phase10-design-spec.md) · [`Phase 11`](archive/phase11-design-spec.md) · [`Phase 12`](archive/phase12-design-spec.md) · [`Phase 13`](archive/phase13-design-spec.md) · [`Phase 14`](archive/phase14-design-spec.md).
