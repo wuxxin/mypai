@@ -1029,6 +1029,13 @@ def cmd_snapshot(
     _validate_limit(mail_limit)
 
     target_path = out_path.expanduser() if out_path is not None else paths.latest_snapshot
+    if out_path is not None:
+        pim_root_real = Path(os.path.realpath(paths.root))
+        target_real = Path(os.path.realpath(target_path))
+        if not target_real.is_relative_to(pim_root_real):
+            raise PimError(
+                f"Snapshot output path {target_path} must stay confined inside {paths.root}."
+            )
     status = cmd_status(paths=paths, which=which)
     generated_at = datetime.now(timezone.utc).isoformat()
 

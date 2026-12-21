@@ -91,16 +91,19 @@ class PulseCallHoldWriter:
         try:
             parent.mkdir(parents=True, exist_ok=True)
             fd, tmp_name = tempfile.mkstemp(prefix=".call-active.", dir=str(parent))
+            fd_owned = True
             try:
                 with contextlib.suppress(OSError):
                     os.fchmod(fd, 0o600)
+                fd_owned = False
                 with os.fdopen(fd, "w", encoding="utf-8") as fh:
                     fh.write(serialized)
                     fh.flush()
                     os.fsync(fh.fileno())
             except Exception:
-                with contextlib.suppress(OSError):
-                    os.close(fd)
+                if fd_owned:
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
                 raise
             os.replace(tmp_name, self._flag_path)
             tmp_name = None

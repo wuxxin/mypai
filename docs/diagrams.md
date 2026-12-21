@@ -79,18 +79,18 @@ flowchart LR
 
 ## 3. Principal Gateway Inbound Routing & `NamedSessionManager` Dispatch
 
-Zero-LLM 7-level inbound routing in `mypai-principal-gateway` (`:22085`) paired with `PrincipalIoExtension.ts`, declarative `sessions[]` (`~/.config/mypai/gateway.yml`), stateless `routing.controller:` (`peer-controller`, 30 s SLA), `PARKED` unpark, and the `callback.token` boundary.
+Zero-LLM 7-level inbound routing in `mypai-principal-gateway` (`:22085`) paired with `PrincipalIoExtension.ts`, declarative `sessions[]` (`~/.config/mypai/gateway.yml`), stateless `routing.controller:` (`peer-controller`, 30 s SLA), decoupled Attention Queue (`GET /v1/attention`), and the `callback.token` boundary.
 
 ```mermaid
 flowchart LR
     SSE["signal-cli (:20888 SSE)\nSIGNAL_OWNER_UUID allowlist + dedup"] --> Ladder
-    Agents["PrincipalIoExtension.ts & MCP/CLI\n/v1/approvals · /v1/asks · /v1/informs"] --> Engine["Track 2 Routing Engine\n(routing.controller 30 s SLA · Presence)"]
-    Bridge["mypai-desktop-bridge\n(0600 callback.token auth)"] -- "/v1/approvals/{id}/resolve\n/v1/asks/{id}/answer\n/v1/presence/desktop" --> Engine
+    Agents["PrincipalIoExtension.ts & MCP/CLI\n/v1/approvals · /v1/asks · /v1/informs"] --> Engine["Attention Routing Engine\n(Urgency x Channel · peer-controller 30 s SLA)"]
+    Bridge["mypai-desktop-bridge & mypai-attention\n(0600 callback.token auth)"] -- "/v1/approvals/{id}/resolve\n/v1/asks/{id}/answer\n/v1/presence/{desktop,mobile}" --> Engine
 
     subgraph Ladder["InboundRouter 7-Level Priority Ladder (src/mypai/gateway/inbound.py)"]
         L1["1 / 1b. Reactions & Polls (0 ms)\n👍/👎/✅/❌ on sent_ts · pollVote auto-close"]
         L2["2. Swipe-Reply on Approval (0 ms)\ny/n resolves · question forwards with context"]
-        L3["3. Slash Commands (0 ms)\n/approve /deny /status /workflow /system\n/abort /close /new /queue /dnd /park /unpark"]
+        L3["3. Slash Commands (0 ms)\n/approve /deny /status /workflow /system\n/abort /close /new /queue /dnd /board"]
         L4["4. Bare Single-Approval (0 ms)\nrisk=normal & age <= 300 s only"]
         L5["5. Voice Note audio/*\n🎵 -> Whisper :21080 -> re-enter router"]
         L6["6. Attachment-Only (5 s grace)\nStage ~/agent-shared/inbox/signal/ (50 MiB)"]
@@ -98,12 +98,12 @@ flowchart LR
         L1 --> L2 --> L3 --> L4 --> L5 --> L6 --> L7
     end
 
-    PG[("PostgreSQL 18 (:5432)\napprovals · asks · LISTEN/NOTIFY\ngateway events · deferred")]
+    PG[("PostgreSQL 18 (:5432)\napprovals · asks · board · LISTEN/NOTIFY\ngateway events")]
     Dagu["Dagu (:22080)\nPOST /api/v1/dags/{name}/enqueue"]
 
     subgraph Sessions["NamedSessionManager & OmpRpcProcess"]
         Cfg["~/.config/mypai/gateway.yml\n(sessions[] + routing.controller)"]
-        NSM["NamedSessionManager\n(30 s supervisor · /v1/sessions* API)"]
+        NSM["NamedSessionManager\n(30 s supervisor · /v1/sessions* async turns)"]
         Chat["PrincipalChatController (principal-chat)\nOmpRpcProcess (--rpc-ui · MYPAI_RPC_FORM_BRIDGE=1)"]
         Ctrl["peer-controller (one-shot)\nomp-call --local --lifeos --ephemeral (30 s SLA)"]
         Typing["10 s Typing Loop\nsendTyping JSON-RPC (:20888)"]
@@ -112,7 +112,7 @@ flowchart LR
     Outbound["Outbound Channels\nGNOME Desktop (bridge) + Signal JSON-RPC (:20888)\n(250 ms pace · 3,500-char · ||spoiler|| · 127.0.0.1)"]
 
     L1 & L2 & L4 <--> PG
-    L3 -- "/approve /deny /status /park /unpark" --> PG
+    L3 -- "/approve /deny /status /board" --> PG
     L3 -- "/workflow /status" --> Dagu
     L3 -- "/system" --> Engine
     L3 -- "non-blocking /abort /close /new" --> Chat
@@ -121,7 +121,6 @@ flowchart LR
 
     Engine <--> PG
     Engine -- "non-high-risk approver" --> Ctrl
-    Engine -- "unpark async_follow_up" --> Chat
     Engine --> Outbound
 
     Cfg --> NSM --> Chat
@@ -252,14 +251,11 @@ stateDiagram-v2
     [*] --> controller_check : "PrincipalIoExtension / MCP / Dagu\n(/v1/approvals or /v1/asks)"
     controller_check --> approved : "stateless peer-controller approve (non-high-risk, 30 s SLA)\n[asks require cited_rule + answer]"
     controller_check --> denied : "controller deny_adjust / deny_violation"
-    controller_check --> pending : "high-risk · approver=null · escalate / timeout -> Presence"
-    controller_check --> parked : "mobile silent & desktop unavailable (TTL paused)"
+    controller_check --> pending : "high-risk · approver=null · escalate / timeout -> Attention Queue"
 
-    pending --> approved : "Desktop (callback.token) · 👍 · y swipe · /approve n"
-    pending --> denied : "Desktop Deny (callback.token) · 👎 · /deny"
-    pending --> parked : "Later · /park · DND"
-    parked --> pending : "desktop active · burst expiry · /unpark\n(asks deliver async_follow_up on answer)"
-    pending --> expired : "TTL (300 s default)"
+    pending --> approved : "mypai-attention / Desktop (callback.token) · 👍 · y swipe · /approve"
+    pending --> denied : "mypai-attention / Desktop Deny (callback.token) · 👎 · /deny"
+    pending --> expired : "single TTL (300 s interactive / up to 86400 s async)"
     pending --> cancelled : "caller cancel"
     approved --> [*] : "wait: return · async: dagu:// callback"
     denied --> [*]
@@ -343,31 +339,32 @@ flowchart LR
     LifeOSZone & CloudZone -- "127.0.0.1:21080" --> LI
 ```
 
-## 10. Track 2 Unified Routing & Presence Decision Tree
+## 10. Decoupled Principal Attention Routing Decision Tree
 
 ```mermaid
 flowchart TD
-    In["Inbound inform / approval / ask"] --> HighCheck{"risk == high or\npriority == high?"}
+    In["Inbound inform / approval / ask\n(urgency: low | normal | urgent)"] --> HighCheck{"risk == high or\nurgency == urgent?"}
     HighCheck -- "No (and approver set\nfor approval/ask)" --> Ctrl["Stateless routing.controller\n(peer-controller, 30 s SLA)"]
     Ctrl -- "approve / deny_adjust /\ndeny_violation" --> AutoRes["Auto-resolved + logged\n(asks require cited_rule + answer)"]
-    Ctrl -- "escalate_high_risk" --> HighYes["effective_risk = high"]
-    Ctrl -- "escalate_principal /\ntimeout / error" --> PresCheck
-    HighCheck -- "No (no approver)" --> PresCheck["Evaluate PrincipalPresenceState"]
+    Ctrl -- "escalate_high_risk" --> HighYes["effective_urgency = urgent"]
+    Ctrl -- "escalate_principal /\ntimeout / error" --> LowCheck
+    HighCheck -- "No (no approver)" --> LowCheck{"urgency == low?"}
+    LowCheck -- "Yes" --> QuietQ["Attention Queue + Status Pad badge only\n(zero desktop banner, zero Signal ping)"]
+    LowCheck -- "No (normal)" --> PresCheck["Evaluate PrincipalPresenceState\n(desktop · DND · GSConnect call-hold · Signal silent)"]
     HighCheck -- "Yes" --> HighYes --> HighPres{"desktop_available and\n(!mobile_silent or bypass)?"}
 
-    HighPres -- "Yes" --> CCBoth["cc_both (GNOME CRITICAL + Signal)"]
+    HighPres -- "Yes" --> CCBoth["cc_both (GNOME visual + Signal;\nTTS muted while phone_call_active)"]
     HighPres -- "No" --> HighMob{"!mobile_silent or\nhigh_risk_bypass?"}
     HighMob -- "Yes" --> SigOnly["signal"]
     HighMob -- "No" --> HighDesk{"desktop_available?"}
     HighDesk -- "Yes" --> DeskOnly["desktop"]
-    HighDesk -- "No" --> ParkOrDef["inform: deferred\napproval/ask: PARKED (TTL paused)"]
+    HighDesk -- "No" --> QuietQ
 
-    PresCheck --> NormDesk{"desktop_available and\n(preferred==desktop or mobile_silent)?"}
+    PresCheck --> NormDesk{"desktop_available and !phone_call_active\nand (preferred==desktop or mobile_silent)?"}
     NormDesk -- "Yes" --> DeskOnly
     NormDesk -- "No" --> NormMob{"!mobile_silent?"}
     NormMob -- "Yes" --> SigOnly
-    NormMob -- "No" --> ParkOrDef
-    ParkOrDef -- "desktop_active · burst expiry · /unpark" --> Unpark["unpark_all() -> re-deliver\n(unparked ask -> async_follow_up)"]
+    NormMob -- "No" --> QuietQ
 ```
 
 ## 11. Gateway-Triggered `/system upgrade` & `/system restart` Flow

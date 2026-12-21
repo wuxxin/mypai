@@ -342,13 +342,21 @@ class BoardService:
                 encoding="utf-8",
             )
             plan_id = card.get("plan_id")
-            if isinstance(plan_id, str) and plan_id.strip():
-                src_plan = src_root / "plans" / f"{plan_id.strip()}.json"
-                if src_plan.is_file() and not src_plan.is_symlink():
-                    dst_plans = dst_root / "plans"
-                    dst_plans.mkdir(parents=True, exist_ok=True)
-                    dst_plan = dst_plans / f"{plan_id.strip()}.json"
-                    dst_plan.write_bytes(src_plan.read_bytes())
+            if isinstance(plan_id, str):
+                clean_plan_id = plan_id.strip()
+                if (
+                    clean_plan_id
+                    and "/" not in clean_plan_id
+                    and "\\" not in clean_plan_id
+                    and ".." not in clean_plan_id
+                    and "\x00" not in clean_plan_id
+                ):
+                    src_plan = src_root / "plans" / f"{clean_plan_id}.json"
+                    if src_plan.is_file() and not src_plan.is_symlink():
+                        dst_plans = dst_root / "plans"
+                        dst_plans.mkdir(parents=True, exist_ok=True)
+                        dst_plan = dst_plans / f"{clean_plan_id}.json"
+                        dst_plan.write_bytes(src_plan.read_bytes())
         except OSError as exc:
             log.warning(
                 "Could not sync card spec for %s (%s -> %s): %s",
@@ -1653,7 +1661,17 @@ class BoardService:
             updates["metadata"] = meta
 
         elif req.stage == "plan":
-            plan_id = str(artifacts.get("plan_id") or "").strip() or new_plan_id()
+            raw_plan_id = str(artifacts.get("plan_id") or "").strip()
+            if (
+                not raw_plan_id
+                or "/" in raw_plan_id
+                or "\\" in raw_plan_id
+                or ".." in raw_plan_id
+                or "\x00" in raw_plan_id
+            ):
+                plan_id = new_plan_id()
+            else:
+                plan_id = raw_plan_id
             raw_risk = str(artifacts.get("risk_level") or row.get("risk_level") or "low").strip()
             risk_level = (
                 raw_risk if raw_risk in ("low", "high") else str(row.get("risk_level") or "low")

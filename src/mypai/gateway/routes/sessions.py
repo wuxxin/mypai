@@ -77,7 +77,7 @@ def build_session_routes(ctx: GatewayContext) -> list[Route]:
         except (ValidationError, ValueError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=422)
         hdr_sender = sanitize_peer_sender(request.headers.get("x-mypai-peer-sender"))
-        eff_sender = hdr_sender or sanitize_peer_sender(body.sender)
+        eff_sender = hdr_sender or sanitize_peer_sender(body.sender) or "api"
         try:
             res = await ctx.sessions.send_session(
                 name,

@@ -50,19 +50,8 @@ def test_resolve_attention_token_precedence(
         == "explicit-tok"
     )
 
-    # 2. Env var wins over files
+    # 2. Runtime callback token file wins over env var PRINCIPAL_GATEWAY_TOKEN
     monkeypatch.setenv("PRINCIPAL_GATEWAY_TOKEN", "env-gw-tok")
-    assert (
-        resolve_attention_token(
-            "",
-            callback_token_paths=[rt_tok, st_tok],
-            allow_kpxc_fallback=False,
-        )
-        == "env-gw-tok"
-    )
-
-    # 3. Runtime callback token file beats state fallback
-    monkeypatch.delenv("PRINCIPAL_GATEWAY_TOKEN", raising=False)
     assert (
         resolve_attention_token(
             "",
@@ -72,7 +61,7 @@ def test_resolve_attention_token_precedence(
         == "runtime-cb-tok"
     )
 
-    # 4. State callback token file used when runtime missing
+    # 3. State callback token file still wins over env var when runtime missing
     rt_tok.unlink()
     assert (
         resolve_attention_token(
@@ -83,8 +72,19 @@ def test_resolve_attention_token_precedence(
         == "state-cb-tok"
     )
 
-    # 5. Returns empty string when nothing available and kpxc disabled
+    # 4. Env var fallback used only when no callback token file exists
     st_tok.unlink()
+    assert (
+        resolve_attention_token(
+            "",
+            callback_token_paths=[rt_tok, st_tok],
+            allow_kpxc_fallback=False,
+        )
+        == "env-gw-tok"
+    )
+
+    # 5. Returns empty string when nothing available and kpxc disabled
+    monkeypatch.delenv("PRINCIPAL_GATEWAY_TOKEN", raising=False)
     assert (
         resolve_attention_token(
             "",
@@ -301,3 +301,59 @@ def test_attention_cli_headless_json_mode(
     assert out["count"] == 4
     assert out["items"][0]["id"] == "AP-09"
     fake_client.close()
+
+
+def test_attention_callback_token_through_real_bearer_auth_middleware() -> None:
+    """Host callback.token works across ALL AttentionController endpoints while non-gate board routes stay 403."""
+    from starlette.applications import Starlette
+    from starlette.middleware import Middleware
+    from starlette.requests import Request
+    from starlette.responses import JSONResponse
+    from starlette.routing import Route
+    from starlette.testclient import TestClient
+
+    from mypai.gateway.api import BearerAuthMiddleware
+
+    async def _ok(_request: Request) -> JSONResponse:
+        return JSONResponse({"ok": True, "url": "http://127.0.0.1:22085/ui?ticket=t"})
+
+    app = Starlette(
+        routes=[
+            Route("/v1/attention", _ok, methods=["GET"]),
+            Route("/v1/approvals/{id}/plan", _ok, methods=["GET"]),
+            Route("/v1/approvals/{id}/resolve", _ok, methods=["POST"]),
+            Route("/v1/asks/{id}/answer", _ok, methods=["POST"]),
+            Route("/v1/board/cards/{id}/approve-plan", _ok, methods=["POST"]),
+            Route("/v1/board/cards/{id}/ship", _ok, methods=["POST"]),
+            Route("/v1/board/cards/{id}/privacy-scope", _ok, methods=["POST"]),
+            Route("/v1/ui/tickets", _ok, methods=["POST"]),
+        ],
+        middleware=[
+            Middleware(
+                BearerAuthMiddleware,
+                token="agent-gw-tok",
+                bridge_callback_token="host-cb-tok",
+            )
+        ],
+    )
+    client = TestClient(app)
+    cb_hdr = {"Authorization": "Bearer host-cb-tok"}
+    agent_hdr = {"Authorization": "Bearer agent-gw-tok"}
+
+    for method, path in (
+        ("GET", "/v1/attention"),
+        ("GET", "/v1/approvals/AP-1/plan"),
+        ("POST", "/v1/approvals/AP-1/resolve"),
+        ("POST", "/v1/asks/AK-1/answer"),
+        ("POST", "/v1/board/cards/WK-1/approve-plan"),
+        ("POST", "/v1/board/cards/WK-1/ship"),
+        ("POST", "/v1/ui/tickets"),
+    ):
+        assert client.request(method, path, headers=cb_hdr).status_code == 200, f"{method} {path}"
+
+    # Host callback.token must NOT gain arbitrary board downgrade/mutation rights
+    assert client.post("/v1/board/cards/WK-1/privacy-scope", headers=cb_hdr).status_code == 403
+    # Agent token must remain rejected on bridge-only approval/ask/ticket routes
+    assert client.post("/v1/approvals/AP-1/resolve", headers=agent_hdr).status_code == 403
+    assert client.post("/v1/asks/AK-1/answer", headers=agent_hdr).status_code == 403
+    assert client.post("/v1/ui/tickets", headers=agent_hdr).status_code == 403

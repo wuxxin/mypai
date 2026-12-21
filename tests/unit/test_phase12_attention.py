@@ -906,3 +906,21 @@ def test_principal_clis_accept_urgency_and_reject_legacy_timeout_flags() -> None
         with pytest.raises(SystemExit) as exc2:
             mod.main(["--max-parked-seconds", "3600"])
         assert exc2.value.code == 2
+
+
+def test_plan_path_does_not_expand_arbitrary_env_secrets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """resolve_allowed_plan_path must NOT expand arbitrary Gateway secret env vars."""
+    from mypai.gateway.routes.principal_io import resolve_allowed_plan_path
+
+    secret_dir = tmp_path / "supersecret"
+    secret_dir.mkdir()
+    secret_plan = secret_dir / "plan.md"
+    secret_plan.write_text("# secret", encoding="utf-8")
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("MYPAI_SECRET_DIR", "supersecret")
+    cfg = GatewayConfig()
+    with pytest.raises(PermissionError):
+        resolve_allowed_plan_path("$HOME/$MYPAI_SECRET_DIR/plan.md", config=cfg)

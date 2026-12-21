@@ -81,10 +81,10 @@ Reaches the principal through `mypai-principal-gateway`, which routes across GNO
 
 | Tool | Purpose |
 | :--- | :--- |
-| `principal_inform` | Unified one-way or interactive inform (`tier`, `interaction_mode`, `reaction_actions`, `follow_up`, `conversation_seed`, `attachments`, `ui_surface`, `link_preview`, `voice_text`, `target_channel`) |
-| `principal_request_approval` | Blocking (`mode=wait`) or async (`callback_url`) approval (`risk=normal\|high`, `on_timeout`, `max_parked_seconds`, `target_channel`, `ui_surface`) |
+| `principal_inform` | Unified one-way or interactive inform (`tier`, `urgency`, `interaction_mode`, `reaction_actions`, `follow_up`, `conversation_seed`, `attachments`, `ui_surface`, `link_preview`, `voice_text`, `target_channel`) |
+| `principal_request_approval` | Blocking (`mode=wait`) or async (`callback_url`) approval (`risk=normal\|high`, `urgency`, `ttl_seconds`, `tool_call_id`, `parent_tool_call_id`, `plan_file_path`, `target_channel`, `ui_surface`) |
 | `principal_list_approvals` | Query approvals by status |
-| `principal_ask_question` | Structured (poll/dialog/`UiSurface`) or free-text question (`on_timeout`, `max_parked_seconds`, `target_channel`) |
+| `principal_ask_question` | Structured (poll/dialog/`UiSurface`) or free-text question (`urgency`, `ttl_seconds`, `default_option`, `target_channel`) |
 | `principal_react` | Emoji reaction on a principal message (use sparingly) |
 | `principal_gateway_health` | Gateway, Postgres, SSE, and chat state |
 

@@ -63,6 +63,7 @@ _DUAL_TOKEN_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("POST", re.compile(r"^/v1/attachments$")),
     ("GET", re.compile(r"^/v1/attention$")),
     ("GET", re.compile(r"^/v1/approvals/[^/]+/plan$")),
+    ("POST", re.compile(r"^/v1/board/cards/[^/]+/(?:approve-plan|ship)$")),
     ("GET", re.compile(r"^/v1/presence$")),
     ("POST", re.compile(r"^/v1/presence/dnd$")),
     ("POST", re.compile(r"^/v1/informs/[^/]+/read$")),

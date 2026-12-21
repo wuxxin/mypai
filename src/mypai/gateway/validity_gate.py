@@ -136,9 +136,16 @@ def _extract_criteria(
 
     if not lines and work_root is not None:
         plan_id = str(evidence_pack.get("plan_id") or "").strip()
-        if plan_id:
-            plan_file = work_root / "plans" / f"{plan_id}.json"
-            if plan_file.is_file():
+        if (
+            plan_id
+            and "/" not in plan_id
+            and "\\" not in plan_id
+            and ".." not in plan_id
+            and "\x00" not in plan_id
+        ):
+            plans_dir = (work_root / "plans").resolve()
+            plan_file = (plans_dir / f"{plan_id}.json").resolve()
+            if plan_file.is_relative_to(plans_dir) and plan_file.is_file():
                 try:
                     plan_doc = json.loads(plan_file.read_text(encoding="utf-8"))
                     if isinstance(plan_doc, dict):

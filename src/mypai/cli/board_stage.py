@@ -621,11 +621,20 @@ def cmd_intake(args: argparse.Namespace, *, env: Mapping[str, str]) -> dict[str,
         classifier_error = str(exc)[:300]
 
     raw_proposed = str(parsed.get("privacy_scope") or "").strip().lower()
-    # Fail closed: error, ambiguous output, LifeOS source, or already private_required -> private_required
+    raw_repo_path = str(card.get("repo_path") or "").strip()
+    repo_is_private = bool(
+        raw_repo_path
+        and (
+            _sanitize_non_private_text(raw_repo_path) != raw_repo_path
+            or "agent-private" in raw_repo_path.lower()
+        )
+    )
+    # Fail closed: error, ambiguous output, LifeOS source, private repo_path, or already private_required
     if (
         classifier_error is not None
         or orig_scope == "private_required"
         or orig_source == "lifeos"
+        or repo_is_private
         or raw_proposed != "non_private"
     ):
         proposed_scope: BoardPrivacyScope = "private_required"

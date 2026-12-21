@@ -641,8 +641,8 @@ def test_snapshot_writes_atomic_0600_json_and_handles_partial_errors(
     assert "contacts" not in out["contacts"]
     assert out["errors"] == {}
 
-    # Partial failure (himalaya errors while khal succeeds) still writes snapshot cleanly to --out
-    custom_out = tmp_path / "custom" / "snap.json"
+    # Partial failure (himalaya errors while khal succeeds) still writes snapshot cleanly to --out inside PIM/
+    custom_out = lifeos / "PIM" / "state" / "custom-snap.json"
 
     def _partial_fail_runner(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
         if Path(cmd[0]).name == "himalaya":
@@ -662,3 +662,14 @@ def test_snapshot_writes_atomic_0600_json_and_handles_partial_errors(
     assert "IMAP auth failed" in out2["errors"]["mail"]
     assert len(out2["calendar"]["today"]) == 1
     assert out2["contacts"]["count"] == 2
+
+    # --out outside $LIFEOS_CWD/PIM/ must be rejected fail-closed
+    escaped_out = tmp_path / "escaped.json"
+    rc3 = local_pim.main(
+        ["snapshot", "--out", str(escaped_out), "--json"],
+        env=env,
+        runner=_runner,
+        which=which,
+    )
+    assert rc3 != 0
+    assert not escaped_out.exists()

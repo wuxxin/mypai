@@ -439,7 +439,7 @@ async def test_gateway_sessions_http_endpoints_and_peers_mcp_visibility(tmp_path
             json={"message": "ping-agent", "mode": "prompt", "wait_reply": True},
         )
         assert sent.status_code == 200
-        assert sent.json()["text"] == "echo:ping-agent"
+        assert sent.json()["text"] == "echo:[peer:api] ping-agent"
         assert sent.json()["status"] == "completed"
 
         aborted = client.post("/v1/sessions/principal-controller/abort", headers=headers)
@@ -779,6 +779,15 @@ for line in sys.stdin:
             assert r_sync.json()["status"] == "completed"
             assert r_sync.json()["text"] == "echo:[peer:4242/antigravity-bridge] FAST follow-on"
 
+            # Omitting X-MyPAI-Peer-Sender and body.sender must STILL inject [peer:api] server-side
+            r_anon = await client.post(
+                "/v1/sessions/lifeos-ops/send",
+                json={"message": "FAST anonymous check", "wait_reply": True, "timeout_seconds": 10},
+                headers={"Authorization": "Bearer secret-tok"},
+            )
+            assert r_anon.status_code == 200
+            assert r_anon.json()["text"] == "echo:[peer:api] FAST anonymous check"
+
             # List turns newest-first & 404 on unknown turn/session
             r_list = await client.get(
                 "/v1/sessions/lifeos-ops/turns?limit=5",
@@ -786,8 +795,8 @@ for line in sys.stdin:
             )
             assert r_list.status_code == 200
             turns = r_list.json()["turns"]
-            assert len(turns) == 3
-            assert turns[0]["turn_id"] == r_sync.json()["turn_id"]
+            assert len(turns) == 4
+            assert turns[0]["turn_id"] == r_anon.json()["turn_id"]
             assert (
                 await client.get(
                     "/v1/sessions/lifeos-ops/turns/TN-missing",

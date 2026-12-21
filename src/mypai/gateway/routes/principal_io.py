@@ -90,7 +90,17 @@ def resolve_allowed_plan_path(
     if not cleaned or "\x00" in cleaned:
         raise ValueError("Invalid plan_file_path")
 
-    expanded = os.path.expanduser(os.path.expandvars(cleaned))
+    # Expand ONLY explicitly allowed path variables (~, $HOME, $LIFEOS_CWD) —
+    # never arbitrary gateway process environment variables/secrets.
+    home_val = str(Path.home())
+    lifeos_val = str(default_lifeos_cwd())
+    expanded = (
+        cleaned.replace("${HOME}", home_val)
+        .replace("$HOME", home_val)
+        .replace("${LIFEOS_CWD}", lifeos_val)
+        .replace("$LIFEOS_CWD", lifeos_val)
+    )
+    expanded = os.path.expanduser(expanded)
     resolved = Path(os.path.realpath(expanded))
 
     for root in _allowed_plan_static_roots(config):

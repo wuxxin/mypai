@@ -75,14 +75,15 @@ def resolve_attention_token(
     callback_token_paths: list[Path] | None = None,
     allow_kpxc_fallback: bool = True,
 ) -> str:
-    """Resolve Gateway auth token from explicit arg, env var, desktop-bridge token file, or host kpxc."""
+    """Resolve Gateway auth token: explicit arg > host callback.token > env var > host kpxc.
+
+    Prefers the host-only ``0600`` desktop-bridge ``callback.token`` over
+    ``PRINCIPAL_GATEWAY_TOKEN`` because bridge-only routes (``/v1/approvals/{id}/resolve``,
+    ``/v1/asks/{id}/answer``, ``/v1/ui/tickets``) reject the general agent token with HTTP 403.
+    """
     cleaned = explicit_token.strip()
     if cleaned:
         return cleaned
-
-    env_tok = os.environ.get("PRINCIPAL_GATEWAY_TOKEN", "").strip()
-    if env_tok:
-        return env_tok
 
     candidates = (
         callback_token_paths
@@ -97,6 +98,10 @@ def resolve_attention_token(
                     return tok
         except OSError:
             continue
+
+    env_tok = os.environ.get("PRINCIPAL_GATEWAY_TOKEN", "").strip()
+    if env_tok:
+        return env_tok
 
     if allow_kpxc_fallback:
         return resolve_gateway_token()
