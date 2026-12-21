@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import re
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Literal
@@ -63,13 +66,315 @@ log = logging.getLogger(__name__)
 # Re-exported helper aliases for tests and sibling modules
 _parse_summary_json = parse_summary_json
 
+MAX_THINKING_CHUNK_CHARS = 1024
+MAX_THINKING_TURN_CHARS = 16_384
+MAX_TOOL_ARGS_PREVIEW_CHARS = 240
+MAX_TOOL_OUTPUT_PREVIEW_CHARS = 400
+_MAX_PRE_REDACT_CHARS = 8_192
+_MAX_SANITIZE_DEPTH = 6
+_MAX_SANITIZE_ITEMS = 32
+
+_REDACTED = "[REDACTED]"
+_PEM_PRIVATE_KEY_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)"
+)
+_AUTH_HEADER_SCHEME_RE = re.compile(
+    r"(?i)\b(Authorization)(\s*[:=]\s*)(Bearer|Basic|Token|Digest|Bot|ApiKey)\s+"
+    r"(?!\[REDACTED\])([^\s'\"`,;)}\]]+)"
+)
+_AUTH_SCHEME_RE = re.compile(r"(?i)\b(Bearer|Basic)\s+(?!\[REDACTED\])([A-Za-z0-9._~+/=-]{6,})")
+_JWT_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{4,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}(?![A-Za-z0-9_-])"
+)
+_API_KEY_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:"
+    r"sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{12,}"
+    r"|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{12,}"
+    r"|github_pat_[A-Za-z0-9_]{16,}"
+    r"|hf_[A-Za-z0-9]{10,}"
+    r"|AIza[0-9A-Za-z_-]{20,}"
+    r"|xox[baprs]-[0-9A-Za-z-]{10,}"
+    r"|(?:AKIA|ASIA)[0-9A-Z]{16}"
+    r"|(?:glpat|gldt)-[A-Za-z0-9_-]{10,}"
+    r"|npm_[A-Za-z0-9]{10,}"
+    r"|pypi-[A-Za-z0-9_-]{10,}"
+    r")(?![A-Za-z0-9_-])"
+)
+_KPXC_URI_RE = re.compile(r"(?i)(\??)kpxc://[^\s'\"`,;)}\]]+")
+_URL_CREDENTIALS_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://[^:\s/@'\"`]+):([^@\s/'\"`]+)@")
+_SENSITIVE_KEY_RE = re.compile(
+    r"(?:password|passwd|secret|apikey|api[_-]?key|authorization|"
+    r"private[_-]?key|access[_-]?key|credential|cookie|kpxc)|token$",
+    re.IGNORECASE,
+)
+_KV_SECRET_RE = re.compile(
+    r"(?i)(^|[\s,{(\[&?;])"
+    r"(['\"]?)"
+    r"("
+    r"[A-Za-z0-9_.-]*(?:password|passwd|secret|apikey|api[_-]?key|authorization|"
+    r"private[_-]?key|access[_-]?key|credential|cookie|kpxc)[A-Za-z0-9_.-]*"
+    r"|(?:[A-Za-z0-9_.-]*[_-])?token"
+    r")"
+    r"\2"
+    r"(\s*[:=]\s*)"
+    r"("
+    r'"(?:\\.|[^"\\])*"'
+    r"|'(?:\\.|[^'\\])*'"
+    r"|(?:Bearer|Basic|Token|Digest|Bot|ApiKey)\s+\[REDACTED\]"
+    r"|\??kpxc://\[REDACTED\]"
+    r"|\[REDACTED\]"
+    r"|[^\s,;&)}\]]+"
+    r")"
+)
+_CLI_SECRET_FLAG_RE = re.compile(
+    r"(?i)(--(?:[A-Za-z0-9_-]*-)?(?:password|passwd|secret|token|api-key|api_key|authorization))"
+    r"(\s+)"
+    r'("(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|[^\s-][^\s]*)'
+)
+_UNQUOTED_BENIGN_VALUES = frozenset({"null", "none", "true", "false", "[redacted]"})
+_ALREADY_REDACTED_SCHEME_RE = re.compile(
+    r"(?i)^(?:(?:bearer|basic|token|digest|bot|apikey)\s+|\??kpxc://)?\[redacted\]$"
+)
+
+
+def redact_trace_preview(text: str) -> str:
+    """Scrub tokens, API keys, kpxc:// URIs, URL creds, and secret assignments from trace text."""
+    if text is None:
+        return ""
+    if isinstance(text, bytes):
+        out = text.decode("utf-8", errors="replace")
+    elif isinstance(text, str):
+        out = text
+    else:
+        out = str(text)
+    if not out:
+        return ""
+
+    out = _PEM_PRIVATE_KEY_RE.sub(_REDACTED, out)
+    out = _KPXC_URI_RE.sub(rf"\1kpxc://{_REDACTED}", out)
+    out = _URL_CREDENTIALS_RE.sub(rf"\1:{_REDACTED}@", out)
+    out = _AUTH_HEADER_SCHEME_RE.sub(rf"\1\2\3 {_REDACTED}", out)
+    out = _AUTH_SCHEME_RE.sub(rf"\1 {_REDACTED}", out)
+    out = _JWT_RE.sub(_REDACTED, out)
+    out = _API_KEY_RE.sub(_REDACTED, out)
+
+    def _replace_kv(match: re.Match[str]) -> str:
+        prefix, quote, key, sep, raw_val = match.groups()
+        val_stripped = raw_val.strip()
+        if _ALREADY_REDACTED_SCHEME_RE.match(val_stripped):
+            return match.group(0)
+        if (
+            len(val_stripped) >= 2
+            and val_stripped[0] == val_stripped[-1]
+            and val_stripped[0] in ('"', "'")
+        ):
+            inner = val_stripped[1:-1].strip()
+            if not inner or _ALREADY_REDACTED_SCHEME_RE.match(inner):
+                return match.group(0)
+            q = val_stripped[0]
+            return f"{prefix}{quote}{key}{quote}{sep}{q}{_REDACTED}{q}"
+        if val_stripped.lower() in _UNQUOTED_BENIGN_VALUES:
+            return match.group(0)
+        return f"{prefix}{quote}{key}{quote}{sep}{_REDACTED}"
+
+    out = _KV_SECRET_RE.sub(_replace_kv, out)
+
+    def _replace_cli_flag(match: re.Match[str]) -> str:
+        flag, ws, raw_val = match.groups()
+        if raw_val.strip().lower() == _REDACTED.lower():
+            return match.group(0)
+        if len(raw_val) >= 2 and raw_val[0] == raw_val[-1] and raw_val[0] in ('"', "'"):
+            q = raw_val[0]
+            return f"{flag}{ws}{q}{_REDACTED}{q}"
+        return f"{flag}{ws}{_REDACTED}"
+
+    out = _CLI_SECRET_FLAG_RE.sub(_replace_cli_flag, out)
+    return out
+
+
+def extract_thinking_delta(frame: dict[str, Any]) -> str | None:
+    """Extract a streamed assistant thinking/reasoning delta from an omp RPC ``message_update`` frame."""
+    if frame.get("type") != "message_update":
+        return None
+    ev = frame.get("assistantMessageEvent")
+    if isinstance(ev, dict):
+        if ev.get("type") in ("thinking_delta", "reasoning_delta") and isinstance(
+            ev.get("delta"), str
+        ):
+            return ev["delta"] or None
+        return None
+    for key in ("thinking_delta", "thinkingDelta"):
+        raw = frame.get(key)
+        if isinstance(raw, str) and raw:
+            return raw
+    return None
+
+
+def _truncate_preview(text: str, max_chars: int) -> str:
+    if max_chars <= 0:
+        return ""
+    if len(text) <= max_chars:
+        return text
+    if max_chars == 1:
+        return "…"
+    return text[: max_chars - 1].rstrip() + "…"
+
+
+def _sanitize_trace_value(value: Any, *, _depth: int = 0) -> Any:
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, bytes):
+        return f"<bytes len={len(value)}>"
+    if isinstance(value, str):
+        return value[:_MAX_PRE_REDACT_CHARS]
+    if _depth >= _MAX_SANITIZE_DEPTH:
+        return "…"
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for idx, (k, v) in enumerate(value.items()):
+            if idx >= _MAX_SANITIZE_ITEMS:
+                out["…"] = f"+{len(value) - idx} more"
+                break
+            key_str = str(k)
+            if _SENSITIVE_KEY_RE.search(key_str) and v not in (None, "", False, True):
+                out[key_str] = _REDACTED
+            else:
+                out[key_str] = _sanitize_trace_value(v, _depth=_depth + 1)
+        return out
+    if isinstance(value, (list, tuple)):
+        items = [
+            _sanitize_trace_value(item, _depth=_depth + 1) for item in value[:_MAX_SANITIZE_ITEMS]
+        ]
+        if len(value) > _MAX_SANITIZE_ITEMS:
+            items.append(f"+{len(value) - _MAX_SANITIZE_ITEMS} more")
+        return items
+    return str(value)[:_MAX_PRE_REDACT_CHARS]
+
+
+def _extract_tool_output_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, bytes):
+        return f"<bytes len={len(value)}>"
+    if isinstance(value, dict):
+        content = value.get("content")
+        if isinstance(content, str) and content.strip():
+            return content
+        if isinstance(content, list):
+            parts: list[str] = []
+            for block in content:
+                if isinstance(block, dict):
+                    btype = block.get("type")
+                    if btype == "text" and isinstance(block.get("text"), str):
+                        parts.append(block["text"])
+                    elif btype == "image":
+                        parts.append("[image]")
+                elif isinstance(block, str):
+                    parts.append(block)
+            joined = "\n".join(p for p in parts if p)
+            if joined.strip():
+                return joined
+        stdout = value.get("stdout")
+        stderr = value.get("stderr")
+        if isinstance(stdout, str) or isinstance(stderr, str):
+            combined = "\n".join(
+                s.strip() for s in (stdout, stderr) if isinstance(s, str) and s.strip()
+            )
+            if combined:
+                return combined
+        for key in ("output", "text", "message", "error"):
+            candidate = value.get(key)
+            if isinstance(candidate, str) and candidate.strip():
+                return candidate
+        try:
+            return json.dumps(
+                _sanitize_trace_value(value),
+                ensure_ascii=False,
+                separators=(", ", ": "),
+                default=str,
+            )
+        except Exception:
+            return str(value)
+    if isinstance(value, list):
+        parts = []
+        for block in value:
+            if (
+                isinstance(block, dict)
+                and block.get("type") == "text"
+                and isinstance(block.get("text"), str)
+            ):
+                parts.append(block["text"])
+        if parts:
+            return "\n".join(parts)
+        try:
+            return json.dumps(
+                _sanitize_trace_value(value),
+                ensure_ascii=False,
+                separators=(", ", ": "),
+                default=str,
+            )
+        except Exception:
+            return str(value)
+    return str(value)
+
+
+def format_tool_args_preview(
+    args: Any,
+    *,
+    max_chars: int = MAX_TOOL_ARGS_PREVIEW_CHARS,
+) -> str:
+    """Build a bounded, secret-scrubbed single-line preview of tool execution args."""
+    if args is None or args == {} or args == [] or args == "":
+        return ""
+    if isinstance(args, str):
+        raw = args[:_MAX_PRE_REDACT_CHARS]
+    elif isinstance(args, bytes):
+        raw = f"<bytes len={len(args)}>"
+    else:
+        try:
+            raw = json.dumps(
+                _sanitize_trace_value(args),
+                ensure_ascii=False,
+                separators=(", ", ": "),
+                default=str,
+            )[:_MAX_PRE_REDACT_CHARS]
+        except Exception:
+            raw = str(args)[:_MAX_PRE_REDACT_CHARS]
+    scrubbed = redact_trace_preview(raw)
+    compact = " ".join(scrubbed.split())
+    return _truncate_preview(compact, max_chars)
+
+
+def format_tool_output_preview(
+    value: Any,
+    *,
+    max_chars: int = MAX_TOOL_OUTPUT_PREVIEW_CHARS,
+) -> str:
+    """Build a bounded, secret-scrubbed preview of tool partial/final output."""
+    raw = _extract_tool_output_text(value)
+    if not raw:
+        return ""
+    scrubbed = redact_trace_preview(raw[:_MAX_PRE_REDACT_CHARS]).strip()
+    return _truncate_preview(scrubbed, max_chars)
+
+
 __all__ = [
     "ChatTurnExecutionResult",
     "ChatTurnInput",
     "MAX_INLINE_IMAGE_BYTES",
+    "MAX_THINKING_CHUNK_CHARS",
+    "MAX_THINKING_TURN_CHARS",
+    "MAX_TOOL_ARGS_PREVIEW_CHARS",
+    "MAX_TOOL_OUTPUT_PREVIEW_CHARS",
     "PrincipalChatController",
     "_parse_summary_json",
     "_summary_prompt",
+    "extract_thinking_delta",
+    "format_tool_args_preview",
+    "format_tool_output_preview",
+    "redact_trace_preview",
 ]
 
 
@@ -156,6 +461,9 @@ class PrincipalChatController:
         self._turn_req_id: str | None = None
         self._turn_assistant_text: str = ""
         self._turn_stream_chunks: list[str] = []
+        self._turn_thinking_chars: int = 0
+        self._tool_start_times: dict[str, float] = {}
+        self._tool_names_by_id: dict[str, str] = {}
         self._turn_notified: bool = False
         self._turn_notified_texts: list[str] = []
         self._turn_aborted: bool = False
@@ -164,6 +472,7 @@ class PrincipalChatController:
         self._turns = SessionTurnTracker()
         self._active_tracked_turn_id: str | None = None
         self._linked_turn_ids: list[str] = []
+        self._last_published_session_state: tuple[str, bool, bool] | None = None
 
     @property
     def name(self) -> str:
@@ -266,6 +575,28 @@ class PrincipalChatController:
         except Exception:
             log.debug("Failed to publish chat SSE event", exc_info=True)
 
+    def _publish_session_state(self, *, reason: str | None = None) -> None:
+        if self._event_bus is None:
+            return
+        key = (self._rpc.state, self._rpc.is_active, self._rpc.busy)
+        if key == self._last_published_session_state:
+            return
+        self._last_published_session_state = key
+        payload: dict[str, Any] = {
+            "name": self._spec.name,
+            "kind": self._spec.kind,
+            "state": self._rpc.state,
+            "active": self._rpc.is_active,
+            "busy": self._rpc.busy,
+            "session_id": self._rpc.session_id,
+        }
+        if reason:
+            payload["reason"] = reason
+        try:
+            self._event_bus.publish("sessions", payload)
+        except Exception:
+            log.debug("Failed to publish sessions SSE event", exc_info=True)
+
     def _cancel_typing_keepalive(self) -> None:
         """Stop periodic typing refreshes after a reply has already been sent."""
         if self._typing_task is not None and not self._typing_task.done():
@@ -334,6 +665,7 @@ class PrincipalChatController:
             woke = await self._rpc.ensure_awake()
             if woke:
                 self._rpc.reset_idle_timer()
+                self._publish_session_state(reason="wake")
             return self.status()
 
     async def _run_tracked_send_turn(
@@ -452,12 +784,15 @@ class PrincipalChatController:
 
     def _on_unexpected_exit(self, rc: int | None, prev_state: str) -> None:
         self._forms.cancel_all()
+        self._tool_start_times.clear()
+        self._tool_names_by_id.clear()
         prev_sid = self._rpc.session_id
         prev_sfile = self._rpc.session_file
         if prev_sid:
             self._previous_session_id = prev_sid
         if prev_sfile:
             self._previous_session_file = prev_sfile
+        self._publish_session_state(reason="crash")
         if self._turn_done is not None and not self._turn_done.done():
             self._turn_done.set_result(
                 {
@@ -505,33 +840,92 @@ class PrincipalChatController:
                             "delta": delta,
                         }
                     )
+                thinking = extract_thinking_delta(frame)
+                if thinking:
+                    remaining = MAX_THINKING_TURN_CHARS - self._turn_thinking_chars
+                    if remaining > 0:
+                        scrubbed = redact_trace_preview(thinking)
+                        capped = scrubbed[:remaining]
+                        if capped:
+                            self._turn_thinking_chars += len(capped)
+                            for offset in range(0, len(capped), MAX_THINKING_CHUNK_CHARS):
+                                chunk = capped[offset : offset + MAX_THINKING_CHUNK_CHARS]
+                                self._publish_chat(
+                                    {
+                                        "type": "chat_thinking_delta",
+                                        "session_id": self._rpc.session_id,
+                                        "source_channel": self._active_source_channel,
+                                        "delta": chunk,
+                                    }
+                                )
             return
 
         if ftype == "tool_execution_start":
             tool_name = str(frame.get("toolName") or "")
+            tool_call_id = str(frame.get("toolCallId") or "")
+            if tool_call_id:
+                self._tool_start_times[tool_call_id] = time.monotonic()
+                if tool_name:
+                    self._tool_names_by_id[tool_call_id] = tool_name
             if tool_name and not self._is_maintenance_turn:
+                args_preview = format_tool_args_preview(frame.get("args"))
                 self._publish_chat(
                     {
                         "type": "chat_tool_status",
                         "session_id": self._rpc.session_id,
                         "source_channel": self._active_source_channel,
+                        "tool_call_id": tool_call_id,
                         "tool": tool_name,
                         "status": "running",
+                        "args_preview": args_preview,
+                    }
+                )
+            return
+
+        if ftype == "tool_execution_update":
+            tool_call_id = str(frame.get("toolCallId") or "")
+            tool_name = str(frame.get("toolName") or self._tool_names_by_id.get(tool_call_id) or "")
+            if tool_name and not self._is_maintenance_turn:
+                partial_output = format_tool_output_preview(frame.get("partialResult"))
+                self._publish_chat(
+                    {
+                        "type": "chat_tool_status",
+                        "session_id": self._rpc.session_id,
+                        "source_channel": self._active_source_channel,
+                        "tool_call_id": tool_call_id,
+                        "tool": tool_name,
+                        "status": "running",
+                        "partial_output": partial_output,
                     }
                 )
             return
 
         if ftype == "tool_execution_end":
-            tool_name = str(frame.get("toolName") or "")
+            tool_call_id = str(frame.get("toolCallId") or "")
+            tool_name = str(
+                frame.get("toolName") or self._tool_names_by_id.pop(tool_call_id, "") or ""
+            )
+            if tool_call_id:
+                self._tool_names_by_id.pop(tool_call_id, None)
+            started_mono = self._tool_start_times.pop(tool_call_id, None) if tool_call_id else None
+            duration_ms = (
+                int(round(max(0.0, (time.monotonic() - started_mono) * 1000.0)))
+                if started_mono is not None
+                else None
+            )
             is_error = bool(frame.get("isError"))
             if tool_name and not self._is_maintenance_turn:
+                result_preview = format_tool_output_preview(frame.get("result"))
                 self._publish_chat(
                     {
                         "type": "chat_tool_status",
                         "session_id": self._rpc.session_id,
                         "source_channel": self._active_source_channel,
+                        "tool_call_id": tool_call_id,
                         "tool": tool_name,
                         "status": "error" if is_error else "done",
+                        "duration_ms": duration_ms,
+                        "result_preview": result_preview,
                     }
                 )
             is_principal_reply_tool = tool_name in (
@@ -677,6 +1071,9 @@ class PrincipalChatController:
             self._active_source_channel = source_channel
             self._active_tracked_turn_id = tracked_turn_id
             self._turn_stream_chunks = []
+            self._turn_thinking_chars = 0
+            self._tool_start_times.clear()
+            self._tool_names_by_id.clear()
             self._last_assistant_turn_id = None
             if turn.envelope_ts is not None:
                 self._last_inbound_envelope_ts = turn.envelope_ts
@@ -687,6 +1084,8 @@ class PrincipalChatController:
             try:
                 just_woke = await self._rpc.ensure_awake()
                 assert self._rpc.session_id is not None
+                if just_woke:
+                    self._publish_session_state(reason="wake")
                 sid = self._rpc.session_id
 
                 # Build STRICTLY EPHEMERAL prompt prefix blocks (NEVER persisted or summarized).
@@ -936,8 +1335,11 @@ class PrincipalChatController:
                 )
             finally:
                 self._active_tracked_turn_id = None
+                self._tool_start_times.clear()
+                self._tool_names_by_id.clear()
                 if self._turn_done is None or self._turn_done.done() or not self.is_active:
                     self._rpc.busy = False
+                self._publish_session_state(reason="turn_end")
                 await self._stop_typing_loop()
                 if self.is_active and not self._rpc.busy:
                     self._rpc.reset_idle_timer()
@@ -1057,10 +1459,15 @@ class PrincipalChatController:
         req_id = f"req-{self._rpc_seq}"
         self._turn_req_id = req_id
         self._turn_assistant_text = ""
+        self._turn_thinking_chars = 0
+        self._tool_start_times.clear()
+        self._tool_names_by_id.clear()
         self._turn_notified = False
         self._turn_notified_texts.clear()
         self._turn_aborted = False
         self._rpc.busy = True
+        if not self._is_maintenance_turn:
+            self._publish_session_state(reason="turn_start")
         self._rpc.begin_turn_telemetry(req_id=req_id)
         self._turn_done = asyncio.get_running_loop().create_future()
 
@@ -1295,6 +1702,7 @@ class PrincipalChatController:
                             self._rpc.busy = False
             finally:
                 await self._rpc.shutdown_eof(reason=reason)
+                self._publish_session_state(reason=reason)
             return {
                 "closed": True,
                 "session_id": sid,

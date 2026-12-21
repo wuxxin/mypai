@@ -140,11 +140,13 @@ for raw in sys.stdin:
                 "type": "tool_execution_start",
                 "toolCallId": "tc-s1",
                 "toolName": "read",
+                "args": {"path": "/tmp/demo.md"},
             }), flush=True)
             print(json.dumps({
                 "type": "tool_execution_end",
                 "toolCallId": "tc-s1",
                 "toolName": "read",
+                "result": {"content": [{"type": "text", "text": "demo contents"}]},
                 "isError": False,
             }), flush=True)
             print(json.dumps({
@@ -1422,6 +1424,15 @@ async def test_multi_surface_routing_sse_events_and_inform_handoff(tmp_path: Pat
 
         deltas = [e.data.get("delta") for e in events if e.data.get("type") == "chat_delta"]
         assert deltas[:2] == ["Hello ", "world!"]
+
+        tool_events = [e.data for e in events if e.data.get("type") == "chat_tool_status"]
+        assert tool_events[0]["tool_call_id"] == "tc-s1"
+        assert tool_events[0]["status"] == "running"
+        assert "/tmp/demo.md" in tool_events[0]["args_preview"]
+        assert tool_events[1]["tool_call_id"] == "tc-s1"
+        assert tool_events[1]["status"] == "done"
+        assert tool_events[1]["result_preview"] == "demo contents"
+        assert isinstance(tool_events[1]["duration_ms"], int) and tool_events[1]["duration_ms"] >= 0
 
         # Verify source_channel tags on persisted DB turns & clean content (no <inform-handoff>)
         channels = [(t["role"], t["source_channel"]) for t in db.turns]

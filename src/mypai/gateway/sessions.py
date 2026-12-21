@@ -359,8 +359,11 @@ class ManagedAgentSession:
         session_config: NamedSessionConfig,
         *,
         cmd_override: list[str] | None = None,
+        event_bus: UiEventBus | None = None,
     ) -> None:
         self._cfg = config
+        self._event_bus: UiEventBus | None = event_bus
+        self._last_published_session_state: tuple[str, bool, bool] | None = None
         self._lock = asyncio.Lock()
         self._rpc = OmpRpcProcess(
             session_config,
@@ -439,7 +442,33 @@ class ManagedAgentSession:
     def record_restart(self) -> None:
         self._rpc.record_restart()
 
+    def set_event_bus(self, event_bus: UiEventBus | None) -> None:
+        self._event_bus = event_bus
+
+    def _publish_session_state(self, *, reason: str | None = None) -> None:
+        if self._event_bus is None:
+            return
+        key = (self._rpc.state, self._rpc.is_active, self._rpc.busy)
+        if key == self._last_published_session_state:
+            return
+        self._last_published_session_state = key
+        payload: dict[str, Any] = {
+            "name": self._rpc.name,
+            "kind": self._rpc.spec.kind,
+            "state": self._rpc.state,
+            "active": self._rpc.is_active,
+            "busy": self._rpc.busy,
+            "session_id": self._rpc.session_id,
+        }
+        if reason:
+            payload["reason"] = reason
+        try:
+            self._event_bus.publish("sessions", payload)
+        except Exception:
+            log.debug("Failed to publish sessions SSE event", exc_info=True)
+
     def _on_unexpected_exit(self, rc: int | None, _prev_state: str) -> None:
+        self._publish_session_state(reason="crash")
         if self._turn_done is not None and not self._turn_done.done():
             self._turn_done.set_result(
                 {
@@ -454,6 +483,7 @@ class ManagedAgentSession:
         ftype = frame.get("type")
         if ftype in ("agent_start", "message_start", "message_update", "tool_execution_start"):
             self._rpc.busy = True
+            self._publish_session_state(reason="busy")
             self._turn_saw_activity = True
             self._rpc.touch_activity()
             if ftype == "message_update":
@@ -473,6 +503,7 @@ class ManagedAgentSession:
                     self._turns.update_partial(self._active_turn_id, text)
         elif ftype == "aborted":
             self._rpc.busy = False
+            self._publish_session_state(reason="aborted")
             self._rpc.touch_activity()
             self._rpc.reset_idle_timer()
             if self._turn_done is not None and not self._turn_done.done():
@@ -482,6 +513,7 @@ class ManagedAgentSession:
             if self._turn_req_id and req_id and req_id != self._turn_req_id:
                 return
             self._rpc.busy = False
+            self._publish_session_state(reason="turn_end")
             self._rpc.touch_activity()
             self._rpc.reset_idle_timer()
             raw_err = frame.get("error")
@@ -503,6 +535,7 @@ class ManagedAgentSession:
             and self._turn_saw_activity
         ):
             self._rpc.busy = False
+            self._publish_session_state(reason="turn_end")
             self._rpc.touch_activity()
             self._rpc.reset_idle_timer()
             if self._turn_done is not None and not self._turn_done.done():
@@ -524,6 +557,7 @@ class ManagedAgentSession:
             req_id = frame.get("id")
             if self._turn_req_id and req_id == self._turn_req_id:
                 self._rpc.busy = False
+                self._publish_session_state(reason="error")
                 if self._turn_done is not None and not self._turn_done.done():
                     self._turn_done.set_result(
                         {
@@ -539,6 +573,7 @@ class ManagedAgentSession:
             woke = await self._rpc.ensure_awake()
             if woke:
                 self._rpc.reset_idle_timer()
+                self._publish_session_state(reason="wake")
             return self.status()
 
     async def _run_prompt_turn(
@@ -550,10 +585,12 @@ class ManagedAgentSession:
         async with self._lock:
             self._rpc.cancel_idle_timer()
             try:
-                await self._rpc.ensure_awake()
+                woke = await self._rpc.ensure_awake()
             except Exception as exc:
                 self._turns.finish(rec.turn_id, status="error", text="", error=str(exc))
                 raise
+            if woke:
+                self._publish_session_state(reason="wake")
 
             self._rpc_seq += 1
             req_id = f"req-{self._rpc_seq}"
@@ -565,6 +602,7 @@ class ManagedAgentSession:
             self._turn_saw_activity = False
             self._turn_aborted = False
             self._rpc.busy = True
+            self._publish_session_state(reason="turn_start")
             self._rpc.begin_turn_telemetry(req_id=req_id)
             done_fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
             self._turn_done = done_fut
@@ -620,6 +658,7 @@ class ManagedAgentSession:
                     self._active_turn_id = None
                     self._linked_turn_ids = []
                     self._rpc.busy = False
+                    self._publish_session_state(reason="turn_end")
                     if self.is_active:
                         self._rpc.reset_idle_timer()
 
@@ -696,6 +735,7 @@ class ManagedAgentSession:
             self._rpc.state = "retaining"
             self._rpc.last_outcome = "retaining"
             sid = await self._rpc.shutdown_eof(reason=reason)
+            self._publish_session_state(reason=reason)
             return {
                 "closed": sid is not None,
                 "name": self._rpc.name,
@@ -761,6 +801,7 @@ class NamedSessionManager:
                     config,
                     spec,
                     cmd_override=overrides.get(spec.name),
+                    event_bus=event_bus,
                 )
 
     @property

@@ -234,6 +234,45 @@ def compute_board_summary(
     }
 
 
+def compute_active_runs_summary(
+    *,
+    session_statuses: list[dict[str, Any]],
+    rpc_telemetry: list[dict[str, Any]],
+    oneoff_turns: list[dict[str, Any]],
+    board_summary: dict[str, Any],
+) -> dict[str, int]:
+    """Compute deterministic active session, turn, and board execution telemetry counts."""
+    active_sessions = 0
+    busy_sessions = 0
+    for st in session_statuses:
+        state = str(st.get("state") or "").lower()
+        is_busy = bool(st.get("busy")) or state in ("busy", "running")
+        is_active = bool(st.get("active")) or state in ("active", "waking", "running", "busy")
+        if is_active:
+            active_sessions += 1
+        if is_busy:
+            busy_sessions += 1
+
+    running_rpc_turns = sum(
+        1 for item in rpc_telemetry if str(item.get("status") or "").lower() == "running"
+    )
+    running_oneoff_turns = sum(
+        1 for item in oneoff_turns if str(item.get("status") or "").lower() == "running"
+    )
+    running_turns = running_rpc_turns + running_oneoff_turns
+    active_board_cards = int(board_summary.get("in_flight_count") or 0)
+    total_running = (
+        max(busy_sessions, running_rpc_turns) + running_oneoff_turns + active_board_cards
+    )
+    return {
+        "active_sessions": active_sessions,
+        "busy_sessions": busy_sessions,
+        "running_turns": running_turns,
+        "active_board_cards": active_board_cards,
+        "total_running": total_running,
+    }
+
+
 async def _bridge_optional_get(
     bridge: Any,
     method_name: str,
@@ -435,7 +474,7 @@ async def build_overview(
     dagu_probe: dict[str, Any] = {"ok": False, "skipped": True}
     syncthing_probe: dict[str, Any] = {"ok": False, "skipped": True}
     mesh_peers: list[dict[str, Any]] = []
-    active_runs: list[dict[str, Any]] = []
+    active_workflow_runs: list[dict[str, Any]] = []
     mypai_units: dict[str, Any] | None = None
     local_inference_units: dict[str, Any] | None = None
     mypai_procs: dict[str, Any] | None = None
@@ -528,7 +567,7 @@ async def build_overview(
         if isinstance(probes[4], list):
             mesh_peers = probes[4]
         if isinstance(probes[5], list):
-            active_runs = probes[5]
+            active_workflow_runs = probes[5]
         if isinstance(probes[6], dict):
             mypai_units = probes[6]
         if isinstance(probes[7], dict):
@@ -680,7 +719,7 @@ async def build_overview(
             }
         )
 
-    for run in active_runs:
+    for run in active_workflow_runs:
         full_run_id = str(run.get("dagRunId", "") or "")
         short_id = full_run_id[:8]
         wf_name = str(run.get("name") or "workflow")
@@ -820,7 +859,12 @@ async def build_overview(
     recent_history.sort(key=lambda item: str(item.get("resolved_at") or ""), reverse=True)
     recent_history = recent_history[:15]
 
-    telemetry = sessions.telemetry(limit=25) if sessions is not None else []
+    if sessions is not None:
+        telemetry = sessions.telemetry(limit=25)
+    elif chat is not None and callable(getattr(chat, "telemetry", None)):
+        telemetry = list(getattr(chat, "telemetry")(limit=25))
+    else:
+        telemetry = []
     oneoffs: list[dict[str, Any]] = []
     if db is not None and hasattr(db, "list_turn_telemetry"):
         try:
@@ -919,7 +963,7 @@ async def build_overview(
         "dagu": {
             "ok": bool(dagu_probe.get("ok")),
             "skipped": bool(dagu_probe.get("skipped")),
-            "active_runs": len(active_runs),
+            "active_runs": len(active_workflow_runs),
             "latency_ms": dagu_probe.get("latency_ms"),
             "url": config.dagu_base_url.rstrip("/"),
             "proxy_url": "/dagu",
@@ -940,7 +984,7 @@ async def build_overview(
 
     status_summary = compute_status_summary(
         agents=agents,
-        running_workflows=len(active_runs),
+        running_workflows=len(active_workflow_runs),
         unread_informs=len(unread_informs),
         open_approvals=len(open_approvals),
         open_asks=len(open_asks),
@@ -960,6 +1004,12 @@ async def build_overview(
         except Exception:
             raw_board_cards = []
     board_summary = compute_board_summary(raw_board_cards, config.board)
+    active_runs_summary = compute_active_runs_summary(
+        session_statuses=session_statuses,
+        rpc_telemetry=telemetry,
+        oneoff_turns=oneoffs,
+        board_summary=board_summary,
+    )
 
     # Strictly non-PII PIM counts/status only (validated via PimSummaryResponse)
     if pim is not None and hasattr(pim, "summary"):
@@ -1004,6 +1054,7 @@ async def build_overview(
         "include_host": include_host,
         "status_summary": status_summary,
         "status_ribbon": status_ribbon,
+        "active_runs": active_runs_summary,
         "counts": counts,
         "board": board_summary,
         "chat": chat_summary,
