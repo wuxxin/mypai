@@ -145,7 +145,7 @@ board:
   max_attempts: 3
   validity_gate:
     enabled: true
-    auto_approve_low_risk: false
+    auto_approve_low_risk: true
     model: qwen3.8-flash-next
     reasoning_effort: medium
     max_tokens: 2048
