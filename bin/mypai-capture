@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# mypai-capture - Host-only interactive GNOME Portal screenshot capture launcher.
+
+if [[ -n "${SANDBOX:-}" || -n "${SANDBOX_NAME:-}" ]]; then
+    echo "forbidden: mypai-capture is host-only and cannot run inside a sandbox" >&2
+    exit 3
+fi
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+XDG_DATA="${XDG_DATA_HOME:-${HOME}/.local/share}"
+
+EXTRA_PYTHONPATH=""
+for candidate in "${REPO_ROOT}/src" "${XDG_DATA}/mypai/src"; do
+    if [[ -d "${candidate}/mypai" ]]; then
+        EXTRA_PYTHONPATH="${EXTRA_PYTHONPATH:+${EXTRA_PYTHONPATH}:}${candidate}"
+    fi
+done
+
+if [[ -n "${EXTRA_PYTHONPATH}" ]]; then
+    export PYTHONPATH="${EXTRA_PYTHONPATH}${PYTHONPATH:+:${PYTHONPATH}}"
+fi
+
+exec /usr/bin/python3 -m mypai.desktop.capture "$@"

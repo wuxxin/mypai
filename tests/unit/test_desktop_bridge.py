@@ -747,81 +747,60 @@ async def test_desktop_bridge_presence_actions_dismiss_and_opt_in_dialog(tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_desktop_bridge_park_and_legacy_purge(tmp_path: Path) -> None:
+async def test_desktop_bridge_legacy_park_unpark_purge_and_attention_launch(
+    tmp_path: Path,
+) -> None:
+    from mypai.desktop import dialog as dialog_mod
+
     dbus = FakeDbusBackend()
     recorded: list[tuple[str, dict[str, Any], str]] = []
     client = _mock_gateway_client(recorded)
-
-    async def _park_dialog(spec: dict[str, Any]) -> dict[str, Any]:
-        return {
-            "submitted": True,
-            "action": "park",
-            "kind": spec["kind"],
-            "request_id": spec["request_id"],
-            "note": "after lunch" if spec["kind"] == "approval" else None,
-        }
+    attention_launches: list[str] = []
 
     svc = DesktopBridgeService(
         gateway_url="http://gateway",
         gateway_token="tok",
         dbus_backend=dbus,
-        dialog_launcher=_park_dialog,
+        attention_launcher=lambda: attention_launches.append("launched"),
         http_client=client,
         attachments_dir=tmp_path / "attachments",
     )
 
-    # 1. Dialog park action -> /v1/park with reason="desktop_park"
+    # 1. Legacy park:, unpark:, status_pad:unpark, and defer: actions are purged & ignored
     nid1 = await svc.send_notification(
-        title="AP-20",
-        body="summary",
-        urgency="critical",
-        request_id="AP-20",
-        kind="approval",
-        dialog={"kind": "approval", "request_id": "AP-20", "title": "AP-20", "summary": "summary"},
-    )
-    await svc.handle_action_invoked(nid1, "details:AP-20")
-    await asyncio.sleep(0.05)
-    assert any(
-        p == "/v1/park"
-        and body.get("request_id") == "AP-20"
-        and body.get("reason") == "desktop_park"
-        and body.get("note") == "after lunch"
-        for p, body, _ in recorded
-    )
-    assert nid1 in dbus.closed_nids
-
-    # 2. Inline park: action key -> /v1/park
-    nid2 = await svc.send_notification(
         title="AP-22",
-        body="inline park",
+        body="legacy actions ignored",
         urgency="critical",
         request_id="AP-22",
         kind="approval",
     )
-    await svc.handle_action_invoked(nid2, "park:AP-22")
-    assert any(
-        p == "/v1/park"
-        and body.get("request_id") == "AP-22"
-        and body.get("reason") == "desktop_park"
-        for p, body, _ in recorded
-    )
-    assert nid2 in dbus.closed_nids
+    for legacy_key in (
+        "park:AP-22",
+        "defer:AP-22",
+        "unpark:start",
+        "unpark:later",
+        "status_pad:unpark",
+    ):
+        await svc.handle_action_invoked(nid1, legacy_key)
+    assert not any(p in ("/v1/park", "/v1/unpark") for p, _, _ in recorded)
+    assert nid1 not in dbus.closed_nids
 
-    # 3. Legacy defer: action key is NOT handled
-    nid3 = await svc.send_notification(
-        title="AP-23",
-        body="legacy defer",
-        urgency="critical",
-        request_id="AP-23",
-        kind="approval",
-    )
-    await svc.handle_action_invoked(nid3, "defer:AP-23")
-    assert not any(p == "/v1/park" and body.get("request_id") == "AP-23" for p, body, _ in recorded)
-    assert nid3 not in dbus.closed_nids
+    # 2. status_pad:attention and attention:open launch the Quick-Attention GUI (<200ms)
+    await svc.handle_action_invoked(1, "status_pad:attention")
+    await svc.handle_action_invoked(1, "attention:open")
+    assert len(attention_launches) == 2
 
-    # 4. Legacy "poll" kind is rejected
+    # 3. Legacy "poll" kind is rejected
     with pytest.raises(ValueError, match="Unsupported notification kind"):
         await svc.send_notification(title="Old", body="poll", kind="poll")
+
+    # 4. Source-level check: zero /v1/park, /v1/unpark, or defer button remnants in bridge.py & dialog.py
+    for mod in (bridge_mod, dialog_mod):
+        src = inspect.getsource(mod)
+        assert "/v1/park" not in src
+        assert "/v1/unpark" not in src
+        assert "status_pad:unpark" not in src
+        assert "defer_btn" not in src
 
     await client.aclose()
 
@@ -1179,7 +1158,7 @@ async def test_desktop_bridge_client_send_notification_payload(tmp_path: Path) -
         critical=True,
         kind="approval",
         request_id="AP-1",
-        actions=[("approve:AP-1", "Approve"), ("park:AP-1", "Later")],
+        actions=[("approve:AP-1", "Approve"), ("deny:AP-1", "Deny")],
     )
     p2 = captured[-1][1]
     assert p2["urgency"] == "critical"
@@ -1187,7 +1166,7 @@ async def test_desktop_bridge_client_send_notification_payload(tmp_path: Path) -
     assert p2["request_id"] == "AP-1"
     assert p2["actions"] == [
         {"id": "approve:AP-1", "label": "Approve"},
-        {"id": "park:AP-1", "label": "Later"},
+        {"id": "deny:AP-1", "label": "Deny"},
     ]
     assert "attachment_ids" not in p2
     assert "replaces_id" not in p2
@@ -1215,6 +1194,23 @@ async def test_desktop_bridge_client_send_notification_payload(tmp_path: Path) -
     assert p3["replaces_id"] == 42
     assert p3["resident"] is True
     assert p3["expire_timeout"] == 0
+
+    # 4. open_attention() posts to /v1/attention/open and get_mobile_presence() queries /v1/presence/mobile
+    res_att = await client.open_attention()
+    assert res_att == {"ok": True, "notification_id": 55}
+    assert captured[-1] == ("/v1/attention/open", {})
+
+    seen_gets: list[str] = []
+
+    async def fake_get(path: str, *, timeout: float = 3.0) -> dict[str, Any]:
+        del timeout
+        seen_gets.append(path)
+        return {"available": True, "lan_reachable": True, "phone_call_active": False}
+
+    client._get = fake_get  # type: ignore[method-assign]
+    mob = await client.get_mobile_presence()
+    assert seen_gets == ["/v1/presence/mobile"]
+    assert mob == {"available": True, "lan_reachable": True, "phone_call_active": False}
 
 
 def test_system_ops_detached_scripts_use_principal_inform(tmp_path: Path) -> None:
@@ -1467,30 +1463,28 @@ def test_inspector_gpu_telemetry_and_s3_hook_status(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_desktop_bridge_parameterized_mypai_proc_inference_host_and_unpark_triage(
+async def test_desktop_bridge_parameterized_mypai_proc_inference_host_and_attention_route(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from mypai.desktop import inspector as insp_mod
 
     recorded: list[tuple[str, dict[str, Any], str]] = []
-    opened_urls: list[str] = []
+    attention_launches: list[str] = []
     dbus = FakeDbusBackend()
     gw_client = _mock_gateway_client(recorded)
     service = DesktopBridgeService(
         gateway_url="http://gateway",
         callback_token="cb-secret",
         dbus_backend=dbus,
+        attention_launcher=lambda: attention_launches.append("opened"),
         http_client=gw_client,
         attachments_dir=tmp_path / "att",
     )
-    service._url_opener = opened_urls.append  # type: ignore[assignment]
 
-    # 1. status_pad:unpark must POST /v1/unpark AND open /ui#triage!
-    await service.handle_action_invoked(1, "status_pad:unpark")
-    assert any(path == "/v1/unpark" for path, _, _ in recorded)
-    ticket_calls = [body for path, body, _ in recorded if path == "/v1/ui/tickets"]
-    assert ticket_calls and ticket_calls[-1]["next"] == "/ui#triage"
-    assert len(opened_urls) == 1
+    # 1. status_pad:attention launches Quick-Attention GUI (zero /v1/unpark calls)
+    await service.handle_action_invoked(1, "status_pad:attention")
+    assert attention_launches == ["opened"]
+    assert not any(path == "/v1/unpark" for path, _, _ in recorded)
 
     # 2. Parameterized /v1/mypai, /v1/proc, and /v1/inference-host routes
     async def fake_mypai() -> dict[str, Any]:
@@ -1556,6 +1550,16 @@ async def test_desktop_bridge_parameterized_mypai_proc_inference_host_and_unpark
         assert r_ih.status_code == 200
         assert r_ih.json()["gpus"][0]["card"] == "card1"
         assert r_ih.json()["s3_hook"]["installed"] is True
+
+        r_mob = await api.get("/v1/presence/mobile")
+        assert r_mob.status_code == 200
+        assert r_mob.json()["phone_call_active"] is False
+        assert r_mob.json()["call_state"] == "idle"
+
+        r_att = await api.post("/v1/attention/open")
+        assert r_att.status_code == 200
+        assert r_att.json()["ok"] is True
+        assert len(attention_launches) == 2
 
     # Also verify collect_local_inference_units passes local-inference.target to systemctl
     # and filters out transitive session sockets/targets like dbus.socket / basic.target.

@@ -220,8 +220,6 @@ def run_gtk_dialog(spec: DialogSpec) -> dict[str, Any] | None:
             bar.set_margin_end(18)
 
             cancel_btn = Gtk.Button(label="Cancel")
-            defer_btn = Gtk.Button(label="Later")
-            defer_btn.set_tooltip_text("Pause TTL and return to this later (/unpark)")
             spacer = Gtk.Box()
             spacer.set_hexpand(True)
             deny_btn = Gtk.Button(label="Deny")
@@ -240,23 +238,11 @@ def run_gtk_dialog(spec: DialogSpec) -> dict[str, Any] | None:
                 }
                 win.close()
 
-            def _defer(_b: Any) -> None:
-                result_holder["payload"] = {
-                    "submitted": True,
-                    "action": "defer",
-                    "kind": "approval",
-                    "request_id": spec.request_id,
-                    "note": note_entry.get_text().strip() or None,
-                }
-                win.close()
-
             cancel_btn.connect("clicked", lambda _b: win.close())
-            defer_btn.connect("clicked", _defer)
             deny_btn.connect("clicked", lambda _b: _finish("denied"))
             approve_btn.connect("clicked", lambda _b: _finish("approved"))
 
             bar.append(cancel_btn)
-            bar.append(defer_btn)
             bar.append(spacer)
             bar.append(deny_btn)
             bar.append(approve_btn)
@@ -313,8 +299,6 @@ def run_gtk_dialog(spec: DialogSpec) -> dict[str, Any] | None:
             bar.set_margin_end(18)
 
             cancel_btn = Gtk.Button(label="Cancel")
-            defer_btn = Gtk.Button(label="Later")
-            defer_btn.set_tooltip_text("Pause TTL and return to this later (/unpark)")
             spacer = Gtk.Box()
             spacer.set_hexpand(True)
             submit_btn = Gtk.Button(label="Submit")
@@ -348,20 +332,9 @@ def run_gtk_dialog(spec: DialogSpec) -> dict[str, Any] | None:
                 }
                 win.close()
 
-            def _defer(_b: Any) -> None:
-                result_holder["payload"] = {
-                    "submitted": True,
-                    "action": "defer",
-                    "kind": "ask",
-                    "request_id": spec.request_id,
-                }
-                win.close()
-
             cancel_btn.connect("clicked", lambda _b: win.close())
-            defer_btn.connect("clicked", _defer)
             submit_btn.connect("clicked", _submit)
             bar.append(cancel_btn)
-            bar.append(defer_btn)
             bar.append(spacer)
             bar.append(submit_btn)
             root.append(bar)

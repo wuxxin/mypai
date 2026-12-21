@@ -175,6 +175,46 @@ class DesktopDbusBackend:
         return True
 
     @property
+    def bus(self) -> Any:
+        return self._bus
+
+    @property
+    def dbus_iface(self) -> Any:
+        return self._dbus_iface
+
+    async def add_match(self, rule: str) -> bool:
+        """Register an additional D-Bus signal match rule on the persistent session bus."""
+        if self._dbus_iface is None:
+            return False
+        try:
+            await self._dbus_iface.call_add_match(rule)
+            return True
+        except Exception as exc:
+            log.debug("D-Bus AddMatch failed for %s: %s", rule, exc)
+            return False
+
+    async def remove_match(self, rule: str) -> None:
+        """Remove a previously registered D-Bus signal match rule."""
+        if self._dbus_iface is None:
+            return
+        with contextlib.suppress(Exception):
+            await self._dbus_iface.call_remove_match(rule)
+
+    def add_message_handler(self, handler: Callable[[Any], Any]) -> bool:
+        """Attach a low-level message handler to the persistent session bus."""
+        if self._bus is None or not hasattr(self._bus, "add_message_handler"):
+            return False
+        self._bus.add_message_handler(handler)
+        return True
+
+    def remove_message_handler(self, handler: Callable[[Any], Any]) -> None:
+        """Detach a low-level message handler from the persistent session bus."""
+        if self._bus is None or not hasattr(self._bus, "remove_message_handler"):
+            return
+        with contextlib.suppress(Exception):
+            self._bus.remove_message_handler(handler)
+
+    @property
     def idle_watch_id(self) -> int | None:
         return self._idle_watch_id
 

@@ -17,6 +17,7 @@ import mimetypes
 import os
 import re
 import secrets
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -41,7 +42,11 @@ from mypai.defaults import (
     default_desktop_bridge_socket,
 )
 from mypai.desktop.dbus_backend import DesktopDbusBackend, DesktopPresenceSnapshot
-from mypai.desktop.gsconnect import collect_gsconnect_devices
+from mypai.desktop.gsconnect import (
+    GSConnectMonitor,
+    MobilePresenceSnapshot,
+    collect_gsconnect_devices,
+)
 from mypai.desktop.inspector import (
     collect_inference_host,
     collect_local_inference_procs,
@@ -154,16 +159,20 @@ class DesktopBridgeService:
         callback_token: str = "",
         afk_threshold_ms: int = DEFAULT_DESKTOP_IDLE_AFK_SECONDS * 1000,
         dbus_backend: DesktopDbusBackend | None = None,
+        gsconnect_monitor: GSConnectMonitor | None = None,
         dialog_launcher: Callable[[dict[str, Any]], Awaitable[dict[str, Any] | None]] | None = None,
+        attention_launcher: Callable[[], Any] | None = None,
         http_client: httpx.AsyncClient | None = None,
         system_ops: SystemOpsManager | None = None,
         attachments_dir: Path | None = None,
+        callback_token_path: Path | None = None,
         max_attachment_bytes: int = DEFAULT_MAX_DESKTOP_ATTACHMENT_BYTES,
         attachment_ttl_seconds: float = float(DEFAULT_ATTACHMENT_UPLOAD_TTL_SECONDS),
     ) -> None:
         self._gateway_url = gateway_url.rstrip("/")
         self._gateway_token = gateway_token
         self._callback_token = callback_token or gateway_token
+        self._callback_token_path = callback_token_path
         self._afk_threshold_ms = max(1_000, int(afk_threshold_ms))
         self._dbus = dbus_backend or DesktopDbusBackend(
             afk_threshold_ms=self._afk_threshold_ms,
@@ -176,7 +185,12 @@ class DesktopBridgeService:
             on_closed=self.handle_notification_closed,
             on_presence_changed=self._on_presence_changed,
         )
+        self._gsconnect = gsconnect_monitor or GSConnectMonitor(
+            on_changed=self._on_mobile_presence_changed,
+        )
+        self._gsconnect.set_callback(self._on_mobile_presence_changed)
         self._dialog_launcher = dialog_launcher
+        self._attention_launcher = attention_launcher
         self._url_opener: Callable[[str], Any] | None = None
         self._file_opener: Callable[[Path], Any] | None = None
         self._http_client = http_client
@@ -189,7 +203,9 @@ class DesktopBridgeService:
         self._attachment_ttl_seconds = max(1.0, float(attachment_ttl_seconds))
 
         self._presence = DesktopPresenceSnapshot(connected=False)
+        self._mobile_presence = MobilePresenceSnapshot(available=False)
         self._last_pushed: dict[str, Any] | None = None
+        self._last_pushed_mobile: dict[str, Any] | None = None
         self._notifications: dict[int, TrackedNotification] = {}
         self._req_to_nid: dict[str, int] = {}
         self._open_dialog_procs: dict[str, asyncio.subprocess.Process] = {}
@@ -199,6 +215,14 @@ class DesktopBridgeService:
     @property
     def presence(self) -> DesktopPresenceSnapshot:
         return self._presence
+
+    @property
+    def mobile_presence(self) -> MobilePresenceSnapshot:
+        return self._mobile_presence
+
+    @property
+    def gsconnect_monitor(self) -> GSConnectMonitor:
+        return self._gsconnect
 
     @property
     def active_notifications(self) -> dict[int, TrackedNotification]:
@@ -215,6 +239,19 @@ class DesktopBridgeService:
         connected = await self._dbus.connect()
         self._presence.connected = connected
         await self.sync_presence(force_push=True)
+        dbus_bus = getattr(self._dbus, "bus", None)
+        dbus_iface = getattr(self._dbus, "dbus_iface", None)
+        add_match = getattr(self._dbus, "add_match", None)
+        remove_match = getattr(self._dbus, "remove_match", None)
+        if dbus_bus is not None or self._gsconnect._bus_factory is not None:
+            await self._gsconnect.start(
+                bus=dbus_bus,
+                dbus_iface=dbus_iface,
+                match_adder=add_match if callable(add_match) else None,
+                match_remover=remove_match if callable(remove_match) else None,
+            )
+            self._mobile_presence = self._gsconnect.snapshot
+            await self._push_mobile_presence(force=True)
         if self._last_pushed is None:
             self._startup_sync_task = asyncio.create_task(
                 self._retry_initial_presence_push(),
@@ -231,6 +268,8 @@ class DesktopBridgeService:
                 return
             await self._push_presence(force=True)
             if self._last_pushed is not None:
+                if self._mobile_presence.available and self._last_pushed_mobile is None:
+                    await self._push_mobile_presence(force=True)
                 return
 
     async def stop(self) -> None:
@@ -247,6 +286,9 @@ class DesktopBridgeService:
             if tracked is not None:
                 self._prune_tracked_attachments(tracked)
         self._req_to_nid.clear()
+
+        with contextlib.suppress(Exception):
+            await self._gsconnect.stop()
 
         self._presence.connected = False
         self._presence.active = False
@@ -291,6 +333,24 @@ class DesktopBridgeService:
     async def _on_presence_changed(self, snapshot: DesktopPresenceSnapshot) -> None:
         self._presence = snapshot
         await self._push_presence()
+
+    async def _on_mobile_presence_changed(self, snapshot: MobilePresenceSnapshot) -> None:
+        self._mobile_presence = snapshot
+        await self._push_mobile_presence()
+
+    async def sync_mobile_presence(self, *, force_push: bool = False) -> MobilePresenceSnapshot:
+        """Refresh GSConnect mobile presence and push delta to gateway ``POST /v1/presence/mobile``."""
+        self._mobile_presence = await self._gsconnect.refresh(force_emit=False)
+        await self._push_mobile_presence(force=force_push)
+        return self._mobile_presence
+
+    async def _push_mobile_presence(self, *, force: bool = False) -> None:
+        snap = self._mobile_presence.to_dict()
+        changed = self._last_pushed_mobile is None or snap != self._last_pushed_mobile
+        if force or changed:
+            res = await self._gateway_post("/v1/presence/mobile", snap)
+            if res is not None:
+                self._last_pushed_mobile = snap
 
     async def sync_presence(self, *, force_push: bool = False) -> DesktopPresenceSnapshot:
         """Read initial presence snapshot from the event-driven backend and push to gateway."""
@@ -648,13 +708,16 @@ class DesktopBridgeService:
             sub = action_key.split(":", 1)[1].strip()
             if sub == "open_ui":
                 await self.open_control_plane_ui("/ui")
-            elif sub == "unpark":
-                await self._gateway_post("/v1/unpark", {"trigger": "desktop:status_pad"})
-                await self.open_control_plane_ui("/ui#triage")
+            elif sub == "attention":
+                await self.open_attention_gui()
             elif sub == "toggle_dnd":
                 pres = await self._gateway_get("/v1/presence")
                 currently_dnd = bool(pres.get("manual_dnd")) if isinstance(pres, dict) else False
                 await self._gateway_post("/v1/presence/dnd", {"enabled": not currently_dnd})
+            return
+
+        if action_key == "attention:open" or action_key.startswith("attention:"):
+            await self.open_attention_gui()
             return
 
         if action_key.startswith("approve:"):
@@ -673,16 +736,6 @@ class DesktopBridgeService:
                 {"decision": "denied", "resolved_by": "desktop"},
             )
             await self.close_request(req_id)
-            return
-
-        if action_key.startswith("park:"):
-            req_id = action_key.split(":", 1)[1].strip()
-            if req_id:
-                await self._gateway_post(
-                    "/v1/park",
-                    {"request_id": req_id, "reason": "desktop_park"},
-                )
-                await self.close_request(req_id)
             return
 
         if action_key.startswith("react:"):
@@ -800,18 +853,6 @@ class DesktopBridgeService:
             await self.open_control_plane_ui(next_path)
             return
 
-        if action_key.startswith("unpark:"):
-            sub = action_key.split(":", 1)[1].strip()
-            await self.close_notification(notification_id)
-            if sub == "start":
-                await self.open_control_plane_ui("/ui")
-            elif sub == "later":
-                await self._gateway_post(
-                    "/v1/park",
-                    {"reason": "desktop_later"},
-                )
-            return
-
         if action_key.startswith(("details:", "answer:")):
             req_id = action_key.split(":", 1)[1]
             spec = dict(tracked.dialog) if (tracked and tracked.dialog) else {}
@@ -825,6 +866,44 @@ class DesktopBridgeService:
                 }
             spec.setdefault("request_id", req_id)
             self._spawn_dialog_task(req_id, spec)
+
+    async def open_attention_gui(self) -> dict[str, Any]:
+        """Launch the native GTK4/Libadwaita Quick-Attention GUI (``mypai-attention``) detached."""
+        try:
+            launcher = self._attention_launcher
+            if callable(launcher):
+                res = launcher()
+                if asyncio.iscoroutine(res):
+                    await res
+                return {"ok": True, "launched": True}
+
+            env = dict(os.environ)
+            env["PRINCIPAL_GATEWAY_URL"] = self._gateway_url
+            if self._callback_token_path is not None:
+                env["MYPAI_BRIDGE_CALLBACK_TOKEN_PATH"] = str(self._callback_token_path)
+            src_dir = str(Path(__file__).resolve().parent.parent.parent)
+            existing_py = env.get("PYTHONPATH", "")
+            if src_dir not in existing_py.split(":"):
+                env["PYTHONPATH"] = f"{src_dir}:{existing_py}" if existing_py else src_dir
+
+            bin_path = shutil.which("mypai-attention")
+            if bin_path:
+                cmd = [bin_path]
+            else:
+                cmd = [sys.executable, "-m", "mypai.desktop.attention_gui"]
+
+            await asyncio.create_subprocess_exec(
+                *cmd,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+                env=env,
+                start_new_session=True,
+            )
+            return {"ok": True, "launched": True}
+        except Exception as exc:
+            log.warning("Failed to launch mypai-attention GUI: %s", exc)
+            return {"ok": False, "launched": False, "error": str(exc)}
 
     async def open_control_plane_ui(self, next_path: str = "/ui") -> dict[str, Any]:
         """Mint a 30s one-time UI launch ticket via gateway callback.token and open in browser."""
@@ -900,18 +979,7 @@ class DesktopBridgeService:
                     result = await self._run_dialog_subprocess(request_id, spec)
                 if not result or not result.get("submitted"):
                     return
-                if result.get("action") in ("park", "defer") or result.get("decision") in (
-                    "park",
-                    "defer",
-                ):
-                    park_payload: dict[str, Any] = {
-                        "request_id": request_id,
-                        "reason": "desktop_park",
-                    }
-                    if result.get("note"):
-                        park_payload["note"] = result["note"]
-                    delivered = await self._gateway_post("/v1/park", park_payload)
-                elif result.get("kind") == "approval":
+                if result.get("kind") == "approval":
                     delivered = await self._gateway_post(
                         f"/v1/approvals/{request_id}/resolve",
                         {
@@ -1004,11 +1072,15 @@ def create_bridge_app(service: DesktopBridgeService) -> Starlette:
                 "active_notifications": len(service.active_notifications),
                 "system_ops_enabled": service.system_ops.enabled,
                 "presence": service.presence.to_dict(),
+                "mobile_presence": service.mobile_presence.to_dict(),
             }
         )
 
     async def get_presence(_request: Request) -> JSONResponse:
         return JSONResponse(service.presence.to_dict())
+
+    async def get_mobile_presence(_request: Request) -> JSONResponse:
+        return JSONResponse(service.mobile_presence.to_dict())
 
     async def get_mypai(request: Request) -> JSONResponse:
         target = request.query_params.get("target", "mypai").strip().lower() or "mypai"
@@ -1229,9 +1301,15 @@ def create_bridge_app(service: DesktopBridgeService) -> Starlette:
         status = 200 if res.get("ok") else 502
         return JSONResponse(res, status_code=status)
 
+    async def post_attention_open(_request: Request) -> JSONResponse:
+        res = await service.open_attention_gui()
+        status = 200 if res.get("ok") else 502
+        return JSONResponse(res, status_code=status)
+
     routes = [
         Route("/health", health, methods=["GET"]),
         Route("/v1/presence", get_presence, methods=["GET"]),
+        Route("/v1/presence/mobile", get_mobile_presence, methods=["GET"]),
         Route("/v1/mypai", get_mypai, methods=["GET"]),
         Route("/v1/proc", get_proc, methods=["GET"]),
         Route("/v1/inference-host", get_inference_host, methods=["GET"]),
@@ -1240,6 +1318,7 @@ def create_bridge_app(service: DesktopBridgeService) -> Starlette:
         Route("/v1/notifications/{nid:int}/close", post_close_notification, methods=["POST"]),
         Route("/v1/requests/{request_id}/close", post_close_request, methods=["POST"]),
         Route("/v1/ui/open", post_ui_open, methods=["POST"]),
+        Route("/v1/attention/open", post_attention_open, methods=["POST"]),
         Route("/v1/system/preflight", post_system_preflight, methods=["POST"]),
         Route("/v1/system/restart", post_system_restart, methods=["POST"]),
         Route("/v1/system/upgrade", post_system_upgrade, methods=["POST"]),
@@ -1281,7 +1360,7 @@ def main(argv: list[str] | None = None) -> int:
         sock_path.unlink()
 
     token = os.environ.get("PRINCIPAL_GATEWAY_TOKEN", "").strip()
-    _cb_path, cb_token = write_callback_token(sock_path)
+    cb_path, cb_token = write_callback_token(sock_path)
     sys_ops = SystemOpsManager(
         enabled=bool(args.enable_system_ops),
         upgrade_source=Path(args.upgrade_source) if args.upgrade_source else None,
@@ -1291,6 +1370,7 @@ def main(argv: list[str] | None = None) -> int:
         gateway_url=args.gateway_url,
         gateway_token=token,
         callback_token=cb_token,
+        callback_token_path=cb_path,
         afk_threshold_ms=args.afk_seconds * 1000,
         system_ops=sys_ops,
         attachments_dir=default_desktop_attachments_dir(sock_path),
