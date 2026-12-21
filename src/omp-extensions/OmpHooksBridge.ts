@@ -38,7 +38,7 @@
  *   PreToolUse updatedInput (v10 `BashRewrite.hook.ts`: `permissionDecision: "deny"` is enforced;
  *                           `updatedInput` command rewriting is not supported by omp `tool_call`.)
  *
- * Hook output contract:
+ * Hook output contract (shared across `type: "command"` and loopback-only `type: "http"` hooks):
  *   { "hookSpecificOutput": { "permissionDecision": "allow|deny|ask",
  *                             "permissionDecisionReason": "...",
  *                             "shouldBlockFurtherMessages": bool,
@@ -47,6 +47,9 @@
  *   - additionalContext → queued and injected as a system message before the
  *     next LLM call via the `context` event (replaces Claude Code's implicit
  *     injection). This is what carries memory/rule deltas to the model.
+ *   - type: "http" hooks enforce a strict loopback-only URL allowlist (`http:` +
+ *     127.0.0.1 / localhost / ::1 / [::1]) at registry load, POST the JSON
+ *     payload with AbortSignal.timeout(timeoutMs), and fail open on non-2xx/errors.
  *
  * Config:
  *   - LIFEOS_CONFIG_ROOT is the harness settings root holding the merged hook
@@ -126,12 +129,36 @@ const EXPLICIT_SESSION_ID = process.env.OMP_SESSION_ID?.trim() || "";
 // flagged excludeFromContext:true — on runtimes with #19550 payload support (upstream tip ≥ 19.0.0)
 // rows never enter model context; older runtimes ignore the field and the row lands in context.
 
-interface HookReg {
-  event: string;
-  matcher: string;
-  command: string;
-  /** Per-hook wall-clock cap in ms, from the settings.json `timeout` field (seconds). */
-  timeoutMs: number;
+type HookReg =
+  | {
+      type: "command";
+      event: string;
+      matcher: string;
+      command: string;
+      /** Per-hook wall-clock cap in ms, from the settings.json `timeout` field (seconds). */
+      timeoutMs: number;
+    }
+  | {
+      type: "http";
+      event: string;
+      matcher: string;
+      url: string;
+      /** Per-hook wall-clock cap in ms, from the settings.json `timeout` field (seconds). */
+      timeoutMs: number;
+    };
+
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+
+/** Strict loopback-only URL guard for `type: "http"` hooks (eliminates SSRF). */
+export function isAllowedLoopbackHookUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "http:") return false;
+    if (parsed.username || parsed.password) return false;
+    return LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
 }
 
 interface HookResult {
@@ -190,8 +217,16 @@ function matcherToRegex(matcher: string): RegExp {
   return new RegExp(`^(?:${body})$`);
 }
 
-function hookName(command: string): string {
-  return command.split("/").pop() ?? command;
+function hookName(reg: HookReg): string {
+  if (reg.type === "command") {
+    return reg.command.split("/").pop() ?? reg.command;
+  }
+  try {
+    const seg = new URL(reg.url).pathname.split("/").filter(Boolean).pop();
+    return seg || reg.url;
+  } catch {
+    return reg.url;
+  }
 }
 
 /** Load the hook registry from the first settings file that carries a `hooks` map. */
@@ -212,15 +247,29 @@ function parseRegistry(raw: unknown): HookReg[] {
       const matcher = rawMatcher === "" ? "*" : rawMatcher;
       if (!("hooks" in entry) || !Array.isArray(entry.hooks)) continue;
       for (const hk of entry.hooks) {
-        if (!hk || typeof hk !== "object") continue;
-        // v8 also registers `type: "http"` guards (Pulse /hooks/skill-guard, /hooks/agent-guard);
-        // omp has no native http hook transport, so command hooks are all this bridge can run.
-        if (!("type" in hk) || hk.type !== "command") continue;
-        if (!("command" in hk) || typeof hk.command !== "string" || !hk.command) continue;
+        if (!hk || typeof hk !== "object" || !("type" in hk)) continue;
         // Claude Code honors a per-hook `timeout` (seconds); MicroIntegrity runs 180, MemoryIndexRefresh 60.
         // The bridge capped everything at HOOK_TIMEOUT_MS, so long-but-legal hooks died with err:"timeout".
         const timeoutS = "timeout" in hk && typeof hk.timeout === "number" && hk.timeout > 0 ? hk.timeout : null;
-        out.push({ event: ev, matcher, command: expand(hk.command), timeoutMs: (timeoutS ?? HOOK_TIMEOUT_MS / 1000) * 1000 });
+        const timeoutMs = (timeoutS ?? HOOK_TIMEOUT_MS / 1000) * 1000;
+        if (hk.type === "command") {
+          if (!("command" in hk) || typeof hk.command !== "string" || !hk.command) continue;
+          out.push({ type: "command", event: ev, matcher, command: expand(hk.command), timeoutMs });
+        } else if (hk.type === "http") {
+          const rawUrl = "url" in hk && typeof hk.url === "string" ? hk.url.trim() : "";
+          if (!rawUrl || !isAllowedLoopbackHookUrl(rawUrl)) {
+            log({
+              event: "http_hook_rejected",
+              level: "warn",
+              cc: ev,
+              matcher,
+              url: rawUrl || null,
+              reason: "non_loopback_or_invalid_url",
+            });
+            continue;
+          }
+          out.push({ type: "http", event: ev, matcher, url: rawUrl, timeoutMs });
+        }
       }
     }
   }
@@ -246,8 +295,40 @@ function loadRegistry(): HookReg[] {
 
 const registry: HookReg[] = loadRegistry();
 
-/** Run one hook: `sh -c <command>` with the CC JSON payload on stdin. */
+/** Run one loopback-only HTTP hook: POST CC JSON payload, fail open on non-2xx/timeout/unreachable. */
+async function runHttpHook(reg: Extract<HookReg, { type: "http" }>, payload: Record<string, unknown>): Promise<HookResult> {
+  const t0 = Date.now();
+  if (!isAllowedLoopbackHookUrl(reg.url)) {
+    return { ok: false, out: "", err: "rejected non-loopback url", ms: 0, exit: null };
+  }
+  try {
+    const resp = await fetch(reg.url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      redirect: "manual",
+      signal: AbortSignal.timeout(reg.timeoutMs),
+    });
+    if (!resp.ok) {
+      return { ok: false, out: "", err: `http ${resp.status}`, ms: Date.now() - t0, exit: null };
+    }
+    const out = await resp.text();
+    return { ok: true, out, err: "", ms: Date.now() - t0, exit: 0 };
+  } catch (e) {
+    const isTimeout = e instanceof Error && (e.name === "TimeoutError" || e.name === "AbortError");
+    return {
+      ok: false,
+      out: "",
+      err: isTimeout ? "timeout" : String(e).slice(0, 300),
+      ms: Date.now() - t0,
+      exit: null,
+    };
+  }
+}
+
+/** Run one hook: `sh -c <command>` (stdin JSON) or loopback-only HTTP POST with the CC JSON payload. */
 async function runHook(reg: HookReg, payload: Record<string, unknown>): Promise<HookResult> {
+  if (reg.type === "http") return runHttpHook(reg, payload);
   const t0 = Date.now();
   try {
     const hookEnv: Record<string, string | undefined> = { ...process.env };
@@ -295,27 +376,38 @@ async function runHook(reg: HookReg, payload: Record<string, unknown>): Promise<
   }
 }
 
-/** Parse CC hook stdout → { permissionDecision, reason, additionalContext, block }. */
+function extractHookOutput(parsed: unknown): HookOutput | null {
+  if (!parsed || typeof parsed !== "object") return null;
+  const maybe = "hookSpecificOutput" in parsed ? parsed.hookSpecificOutput : parsed;
+  if (!maybe || typeof maybe !== "object") return null;
+  const out = maybe as Record<string, unknown>;
+  const context = "additionalContext" in out && typeof out.additionalContext === "string" ? out.additionalContext : undefined;
+  return {
+    decision: "permissionDecision" in out && typeof out.permissionDecision === "string" ? out.permissionDecision : undefined,
+    reason: "permissionDecisionReason" in out && typeof out.permissionDecisionReason === "string" ? out.permissionDecisionReason : undefined,
+    context,
+    block: "shouldBlockFurtherMessages" in out && out.shouldBlockFurtherMessages === true,
+    stopDecision: "decision" in out && out.decision === "block" ? "block" : undefined,
+    stopReason: "reason" in out && typeof out.reason === "string" ? out.reason : undefined,
+    cont: "continue" in out && out.continue === true,
+  };
+}
+
+/** Parse CC hook output (command stdout or HTTP 2xx JSON body) → { permissionDecision, reason, additionalContext, block }. */
 function parseOutput(raw: string): HookOutput {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+    try {
+      const extracted = extractHookOutput(JSON.parse(trimmed));
+      if (extracted) return extracted;
+    } catch { /* fall through to line scan */ }
+  }
   for (const line of raw.split("\n").reverse()) {
     const t = line.trim();
     if (!t.startsWith("{")) continue;
     try {
-      const parsed: unknown = JSON.parse(t);
-      if (!parsed || typeof parsed !== "object") continue;
-      const maybe = "hookSpecificOutput" in parsed ? parsed.hookSpecificOutput : parsed;
-      if (!maybe || typeof maybe !== "object") continue;
-      const out = maybe as Record<string, unknown>;
-      const context = "additionalContext" in out && typeof out.additionalContext === "string" ? out.additionalContext : undefined;
-      return {
-        decision: "permissionDecision" in out && typeof out.permissionDecision === "string" ? out.permissionDecision : undefined,
-        reason: "permissionDecisionReason" in out && typeof out.permissionDecisionReason === "string" ? out.permissionDecisionReason : undefined,
-        context,
-        block: "shouldBlockFurtherMessages" in out && out.shouldBlockFurtherMessages === true,
-        stopDecision: "decision" in out && out.decision === "block" ? "block" : undefined,
-        stopReason: "reason" in out && typeof out.reason === "string" ? out.reason : undefined,
-        cont: "continue" in out && out.continue === true,
-      };
+      const extracted = extractHookOutput(JSON.parse(t));
+      if (extracted) return extracted;
     } catch { /* keep scanning */ }
   }
   return {};
@@ -521,7 +613,7 @@ async function dispatch(cc: string, regs: HookReg[], payload: Record<string, unk
   const out = await Promise.all(regs.map(async (reg): Promise<Dispatched> => {
     const res = await runHook(reg, payload);
     const parsed = parseOutput(res.out);
-    log({ hook: hookName(reg.command), cc, ...extra, ok: res.ok, ms: res.ms, err: res.err || null, decision: parsed.decision ?? null, context: !!parsed.context });
+    log({ hook: hookName(reg), transport: reg.type, cc, ...extra, ok: res.ok, ms: res.ms, err: res.err || null, decision: parsed.decision ?? null, context: !!parsed.context });
     return { reg, res, parsed };
   }));
   for (const d of out) if (d.parsed.context) pendingContext.push(d.parsed.context);
@@ -757,7 +849,7 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
     const denied = results.find((d) => d.parsed.decision === "deny");
     if (denied) {
       tBlocked += 1;
-      return { block: true, reason: denied.parsed.reason || `blocked by LifeOS hook ${hookName(denied.reg.command)}` };
+      return { block: true, reason: denied.parsed.reason || `blocked by LifeOS hook ${hookName(denied.reg)}` };
     }
     const ask = results.find((d) => d.parsed.decision === "ask");
     if (!ask) return;
@@ -780,11 +872,11 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
         metadata: { tool: ccName, mode: "headless" },
       });
       if (remote?.status === "approved") {
-        log({ hook: hookName(ask.reg.command), cc: "PreToolUse", tool: info.name, note: "ask→approved (principal)" });
+        log({ hook: hookName(ask.reg), cc: "PreToolUse", tool: info.name, note: "ask→approved (principal)" });
         return;
       }
       log({
-        hook: hookName(ask.reg.command),
+        hook: hookName(ask.reg),
         cc: "PreToolUse",
         tool: info.name,
         note: `ask→deny (principal:${remote?.status ?? "unreachable"})`,
@@ -793,7 +885,7 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
       return { block: true, reason: ask.parsed.reason ?? "ask denied (principal)" };
     } else {
       // Claude Code headless behavior: ask → deny (fail closed)
-      log({ hook: hookName(ask.reg.command), cc: "PreToolUse", tool: info.name, note: "ask→deny (headless)" });
+      log({ hook: hookName(ask.reg), cc: "PreToolUse", tool: info.name, note: "ask→deny (headless)" });
       tBlocked += 1;
       return { block: true, reason: ask.parsed.reason ?? "ask denied (headless)" };
     }
@@ -886,7 +978,7 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
     // to VoiceCompletion.hook.ts, which speaks the closer. OMP_VOICE=0 keeps its per-launch
     // opt-out, and OMP_EPHEMERAL=1 automatically silences unattended ephemeral/Dagu/Pulse runs.
     const voiceOn = process.env.OMP_VOICE !== "0" && process.env.OMP_EPHEMERAL !== "1";
-    const stopRegs = forEvent("Stop").filter((r) => voiceOn || hookName(r.command) !== VOICE_HOOK);
+    const stopRegs = forEvent("Stop").filter((r) => voiceOn || r.type !== "command" || hookName(r) !== VOICE_HOOK);
     const results = await dispatch("Stop", stopRegs, {
       stop_hook_active: stopHookActive,
       transcript_path: mirror,
@@ -905,20 +997,20 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
           session_id: sid,
           cwd: process.cwd(),
           hook_event_name: "StopFailure",
-          error: `${hookName(d.reg.command)} (exit ${d.res.exit ?? "?"}): ${d.res.err.trim().split("\n")[0] || "no stderr"}`,
+          error: `${hookName(d.reg)} (exit ${d.res.exit ?? "?"}): ${d.res.err.trim().split("\n")[0] || "no stderr"}`,
         });
-        log({ hook: hookName(failReg.command), cc: "StopFailure", ok: fres.ok, ms: fres.ms, err: fres.err || null, cause: hookName(d.reg.command) });
+        log({ hook: hookName(failReg), transport: failReg.type, cc: "StopFailure", ok: fres.ok, ms: fres.ms, err: fres.err || null, cause: hookName(d.reg) });
       }
     }
     // Report the voice outcome from what actually ran, keeping the stats row honest.
     for (const d of results) {
-      if (hookName(d.reg.command) === VOICE_HOOK) tVoice = d.res.ok ? "sent" : "failed";
+      if (d.reg.type === "command" && hookName(d.reg) === VOICE_HOOK) tVoice = d.res.ok ? "sent" : "failed";
     }
     // Honor Claude Code Stop block/continue decisions so Stop gates can trigger a continuation turn.
     const blocker = results.find((d) => d.parsed.stopDecision === "block");
     if (blocker) {
       const reason = blocker.parsed.stopReason ?? blocker.parsed.context ?? "Blocked by Stop hook";
-      log({ event: "session_stop_block", hook: hookName(blocker.reg.command), reason });
+      log({ event: "session_stop_block", hook: hookName(blocker.reg), reason });
       tBlocked += 1;
       flushTurnRow();
       return { decision: "block" as const, reason };
@@ -926,7 +1018,7 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
     const continuer = results.find((d) => d.parsed.cont && (d.parsed.context || d.parsed.stopReason));
     if (continuer) {
       const additionalContext = continuer.parsed.context ?? continuer.parsed.stopReason;
-      log({ event: "session_stop_continue", hook: hookName(continuer.reg.command) });
+      log({ event: "session_stop_continue", hook: hookName(continuer.reg) });
       flushTurnRow();
       return { continue: true, additionalContext };
     }
@@ -1039,7 +1131,7 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
     }, { tool: toolName });
 
     const blockerClearRegs = forTool("PostToolUse", toolName).filter(
-      (r) => hookName(r.command) === "BlockerText.hook.ts",
+      (r) => r.type === "command" && hookName(r) === "BlockerText.hook.ts",
     );
     if (blockerClearRegs.length > 0) {
       await dispatch("PostToolUse", blockerClearRegs, {

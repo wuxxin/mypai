@@ -13,6 +13,8 @@ env:
   - LIFEOS_CWD: "${HOME}/agent-private/lifeos"
   - LIFEOS_CONFIG_DIR: "${HOME}/agent-private/lifeos"
   - LIFEOS_NOTIFICATION_CHANNEL: headless
+  # Serialize SecretCanary cases against single-slot Strata (:20080) so tail cases never starve past per-case timeout.
+  - EVAL_CONCURRENCY: "1"
 
 handler_on:
   failure:
@@ -28,7 +30,8 @@ handler_on:
 steps:
   - name: secret_canary
     description: "Scan LifeOS and shared workspace for leaked secrets via SecretCanary.ts"
-    timeout_sec: 300
+    # Sized for 9 serialized SecretCanary cases under EVAL_CONCURRENCY=1 on single-slot Strata.
+    timeout_sec: 1200
     run: |
       set -euo pipefail
       bun run "${LIFEOS_DIR:-$HOME/.claude/LIFEOS}/TOOLS/SecretCanary.ts"

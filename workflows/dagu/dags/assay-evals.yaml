@@ -13,7 +13,8 @@ env:
   - LIFEOS_CWD: "${HOME}/agent-private/lifeos"
   - LIFEOS_CONFIG_DIR: "${HOME}/agent-private/lifeos"
   - LIFEOS_NOTIFICATION_CHANNEL: headless
-  # Local inference on one GPU queues behind subject trials; the stock 90s/45s call timeouts are sized for cloud lanes.
+  # Local inference on one GPU queues behind subject trials; serialize cases against single-slot Strata and size timeouts for local lanes.
+  - EVAL_CONCURRENCY: "1"
   - ASSAY_SUBJECT_TIMEOUT_MS: "300000"
   - ASSAY_JUDGE_TIMEOUT_MS: "180000"
 

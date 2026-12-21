@@ -794,3 +794,287 @@ appendFileSync(${JSON.stringify(eventsPath)}, txt + "\\n");
     expect(String(resetRow.content)).toContain("turn 1 · tools=0 blocked=0 ctx=+0c");
   });
 });
+
+describe("HTTP hooks (loopback-only)", () => {
+  test("isAllowedLoopbackHookUrl() allows only http loopback hosts without credentials", async () => {
+    const mod = (await import(`${EXT}?instance=${++instance}`)) as unknown as {
+      isAllowedLoopbackHookUrl(rawUrl: string): boolean;
+    };
+    expect(mod.isAllowedLoopbackHookUrl("http://127.0.0.1:31337/hooks/skill-guard")).toBe(true);
+    expect(mod.isAllowedLoopbackHookUrl("http://localhost:31337/hooks/agent-guard")).toBe(true);
+    expect(mod.isAllowedLoopbackHookUrl("http://[::1]:31337/hooks/skill-guard")).toBe(true);
+
+    for (const bad of [
+      "https://127.0.0.1:31337/hooks/skill-guard",
+      "https://localhost:31337/hooks/agent-guard",
+      "http://example.com/hooks/skill-guard",
+      "http://169.254.169.254/latest/meta-data",
+      "http://127.0.0.2:31337/hooks/skill-guard",
+      "http://0.0.0.0:31337/hooks/skill-guard",
+      "http://localhost.evil.com/hooks/skill-guard",
+      "http://127.0.0.1@evil.com/hooks/skill-guard",
+      "http://user:pass@127.0.0.1:31337/hooks/skill-guard",
+      "file:///etc/passwd",
+      "not-a-url",
+      "",
+    ]) {
+      expect(mod.isAllowedLoopbackHookUrl(bad)).toBe(false);
+    }
+  });
+
+  test("loopback HTTP hooks support allow, deny, ask, additionalContext, and Stop block through the shared parser", async () => {
+    const received: Array<{ path: string; contentType: string | null; body: Record<string, unknown> }> = [];
+    const srv = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        const body = (await req.json()) as Record<string, unknown>;
+        received.push({ path: url.pathname, contentType: req.headers.get("content-type"), body });
+        if (url.pathname === "/hooks/skill-guard") {
+          const skill = String((body.tool_input as Record<string, unknown> | undefined)?.skill ?? "");
+          if (skill === "keybindings-help") {
+            // Pretty-printed multi-line JSON verifies full-body JSON parsing for HTTP hooks.
+            return new Response(
+              JSON.stringify(
+                {
+                  hookSpecificOutput: {
+                    hookEventName: "PreToolUse",
+                    permissionDecision: "deny",
+                    permissionDecisionReason: "BLOCKED false-positive skill",
+                  },
+                },
+                null,
+                2,
+              ),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          return new Response("", { status: 200 });
+        }
+        if (url.pathname === "/hooks/agent-guard") {
+          return Response.json({
+            hookSpecificOutput: {
+              hookEventName: "PreToolUse",
+              permissionDecision: "allow",
+              additionalContext: "WATCHDOG: prefer run_in_background",
+            },
+          });
+        }
+        if (url.pathname === "/hooks/ask-guard") {
+          return Response.json({
+            hookSpecificOutput: {
+              permissionDecision: "ask",
+              permissionDecisionReason: "confirm http ask?",
+            },
+          });
+        }
+        if (url.pathname === "/hooks/stop-guard") {
+          return Response.json({ decision: "block", reason: "http stop gate" });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+
+    try {
+      const base = `http://127.0.0.1:${srv.port}`;
+      const s = scenario({
+        hooks: {
+          PreToolUse: [
+            { matcher: "Skill", hooks: [{ type: "http", url: `${base}/hooks/skill-guard` }] },
+            { matcher: "Agent", hooks: [{ type: "http", url: `${base}/hooks/agent-guard` }] },
+            { matcher: "Bash", hooks: [{ type: "http", url: `${base}/hooks/ask-guard` }] },
+          ],
+          Stop: [
+            { matcher: "", hooks: [{ type: "http", url: `${base}/hooks/stop-guard` }] },
+          ],
+        },
+      });
+      const pi = await bootAndLoad(s);
+      const init = s.logs().find((l) => l.event === "bridge_init");
+      expect(init!.hooks).toBe(4);
+
+      // 1. Allow with empty 200 body (Pulse pass-through contract)
+      const allowRes = await fire(pi, "tool_call", { toolName: "Skill", input: { skill: "review" }, toolCallId: "h1" }, {});
+      expect(allowRes).toBeUndefined();
+
+      // 2. Deny with pretty-printed JSON body
+      const denyRes = await fire(pi, "tool_call", { toolName: "Skill", input: { skill: "keybindings-help" }, toolCallId: "h2" }, {});
+      expect(denyRes).toEqual({ block: true, reason: "BLOCKED false-positive skill" });
+
+      // 3. Allow + additionalContext injected on next `context` event
+      const agentRes = await fire(pi, "tool_call", { toolName: "Agent", input: { description: "helper" }, toolCallId: "h3" }, {});
+      expect(agentRes).toBeUndefined();
+      const ctxRes = (await fire(pi, "context", { messages: [] })) as { messages: Record<string, unknown>[] };
+      expect(ctxRes.messages).toHaveLength(1);
+      expect((ctxRes.messages[0]!.content as Record<string, unknown>[])[0]!.text).toBe("WATCHDOG: prefer run_in_background");
+
+      // 4. Ask: interactive allow/deny + headless fail-closed deny
+      let allowConfirm = true;
+      const interactiveCtx = { ui: { confirm: async () => allowConfirm } };
+      expect(await fire(pi, "tool_call", { toolName: "bash", input: { command: "ls" }, toolCallId: "h4" }, interactiveCtx)).toBeUndefined();
+      allowConfirm = false;
+      expect(await fire(pi, "tool_call", { toolName: "bash", input: { command: "ls" }, toolCallId: "h5" }, interactiveCtx)).toEqual({
+        block: true,
+        reason: "confirm http ask?",
+      });
+      expect(await fire(pi, "tool_call", { toolName: "bash", input: { command: "ls" }, toolCallId: "h6" }, {})).toEqual({
+        block: true,
+        reason: "confirm http ask?",
+      });
+
+      // 5. Stop decision: "block" works identically over HTTP
+      const stopRes = await fire(pi, "session_stop", { messages: [], stop_hook_active: false }, {});
+      expect(stopRes).toEqual({ decision: "block", reason: "http stop gate" });
+
+      // Verify POST Content-Type and payload shape
+      expect(received.every((r) => r.contentType?.includes("application/json"))).toBe(true);
+      expect(received[0]!.body.hook_event_name).toBe("PreToolUse");
+      expect(received[0]!.body.tool_name).toBe("Skill");
+      expect(s.logs().some((l) => l.hook === "skill-guard" && l.transport === "http" && l.decision === "deny")).toBe(true);
+    } finally {
+      srv.stop(true);
+    }
+  });
+
+  test("HTTP and command hooks dispatch concurrently on the same event", async () => {
+    const srv = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch() {
+        await Bun.sleep(400);
+        return Response.json({ hookSpecificOutput: { additionalContext: "from-http" } });
+      },
+    });
+    try {
+      const s = scenario({
+        hooks: {
+          PreToolUse: [{
+            matcher: "Agent",
+            hooks: [
+              { type: "http", url: `http://127.0.0.1:${srv.port}/hooks/agent-guard` },
+              { type: "command", command: `sleep 0.4 && ${echo({ additionalContext: "from-cmd" })}` },
+            ],
+          }],
+        },
+      });
+      const pi = await bootAndLoad(s);
+      const t0 = Date.now();
+      await fire(pi, "tool_call", { toolName: "Agent", input: {}, toolCallId: "conc-1" }, {});
+      const span = Date.now() - t0;
+      expect(span).toBeLessThan(750);
+      const ctxRes = (await fire(pi, "context", { messages: [] })) as { messages: Record<string, unknown>[] };
+      const text = String((ctxRes.messages[0]!.content as Record<string, unknown>[])[0]!.text);
+      expect(text).toContain("from-http");
+      expect(text).toContain("from-cmd");
+    } finally {
+      srv.stop(true);
+    }
+  });
+
+  test("HTTP hook non-2xx, 3xx redirect, timeout, and unreachable endpoint fail open with audit logs", async () => {
+    let redirectTargetHit = false;
+    const srv = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        const path = new URL(req.url).pathname;
+        if (path === "/hooks/err500") {
+          // Even if an error body embeds a deny decision, non-2xx must fail open and never parse it.
+          return Response.json(
+            { hookSpecificOutput: { permissionDecision: "deny", permissionDecisionReason: "must ignore" } },
+            { status: 500 },
+          );
+        }
+        if (path === "/hooks/redirect") {
+          const origin = new URL(req.url).origin;
+          return new Response("", { status: 302, headers: { Location: `${origin}/hooks/redirect-target` } });
+        }
+        if (path === "/hooks/redirect-target") {
+          redirectTargetHit = true;
+          return Response.json({ hookSpecificOutput: { permissionDecision: "deny", permissionDecisionReason: "redirected" } });
+        }
+        if (path === "/hooks/slow") {
+          await Bun.sleep(1500);
+          return Response.json({ hookSpecificOutput: { permissionDecision: "deny", permissionDecisionReason: "too slow" } });
+        }
+        return new Response("ok");
+      },
+    });
+    // Allocate and immediately release a port to get a guaranteed-unreachable loopback endpoint.
+    const deadSrv = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("bye") });
+    const deadPort = deadSrv.port;
+    deadSrv.stop(true);
+
+    try {
+      const base = `http://127.0.0.1:${srv.port}`;
+      const s = scenario({
+        hooks: {
+          PreToolUse: [{
+            matcher: "Skill",
+            hooks: [
+              { type: "http", url: `${base}/hooks/err500` },
+              { type: "http", url: `${base}/hooks/redirect` },
+              { type: "http", url: `${base}/hooks/slow`, timeout: 0.2 },
+              { type: "http", url: `http://127.0.0.1:${deadPort}/hooks/unreachable` },
+            ],
+          }],
+        },
+      });
+      const pi = await bootAndLoad(s);
+      const res = await fire(pi, "tool_call", { toolName: "Skill", input: { skill: "x" }, toolCallId: "fail-open-1" }, {});
+      expect(res).toBeUndefined();
+      expect(redirectTargetHit).toBe(false);
+
+      const logs = s.logs().filter((l) => l.cc === "PreToolUse");
+      expect(logs).toHaveLength(4);
+      expect(logs.find((l) => l.hook === "err500")).toMatchObject({ ok: false, err: "http 500", transport: "http" });
+      expect(logs.find((l) => l.hook === "redirect")).toMatchObject({ ok: false, err: "http 302", transport: "http" });
+      expect(logs.find((l) => l.hook === "slow")).toMatchObject({ ok: false, err: "timeout", transport: "http" });
+      const unreachableLog = logs.find((l) => l.hook === "unreachable");
+      expect(unreachableLog?.ok).toBe(false);
+      expect(typeof unreachableLog?.err).toBe("string");
+    } finally {
+      srv.stop(true);
+    }
+  });
+
+  test("SSRF guard rejects non-loopback HTTP hook URLs at registry load with audit warning and never fetches", async () => {
+    let fetchCalls = 0;
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (...args: Parameters<typeof fetch>) => {
+      fetchCalls += 1;
+      return origFetch(...args);
+    }) as typeof fetch;
+
+    try {
+      const s = scenario({
+        hooks: {
+          PreToolUse: [{
+            matcher: "*",
+            hooks: [
+              { type: "http", url: "http://169.254.169.254/latest/meta-data" },
+              { type: "http", url: "https://localhost:31337/hooks/tls" },
+              { type: "http", url: "http://example.com/hooks/exfil" },
+              { type: "http", url: "http://localhost.evil.com/hooks/exfil" },
+              { type: "http", url: "file:///etc/passwd" },
+            ],
+          }],
+        },
+      });
+      const pi = await bootAndLoad(s);
+      const rejected = s.logs().filter((l) => l.event === "http_hook_rejected");
+      expect(rejected).toHaveLength(5);
+      expect(rejected.every((l) => l.level === "warn" && l.reason === "non_loopback_or_invalid_url")).toBe(true);
+
+      const init = s.logs().find((l) => l.event === "bridge_init");
+      expect(init!.hooks).toBe(0);
+
+      const res = await fire(pi, "tool_call", { toolName: "Skill", input: {}, toolCallId: "ssrf-1" }, {});
+      expect(res).toBeUndefined();
+      expect(fetchCalls).toBe(0);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+});

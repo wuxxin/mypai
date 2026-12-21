@@ -9,7 +9,7 @@ What `OmpHooksBridge.ts` and `PrincipalIoExtension.ts` shim, how `src/mypai/cli/
 ## 1. Conceptual Model & Hook Registry Merge
 
 - **Claude Code** natively reads `${CLAUDE_CONFIG_DIR}/settings.json`, executes hook commands (JSON stdin → JSON stdout), enforces permission rules, and writes a JSONL transcript.
-- **`omp`** has no Claude Code code path. `~/.claude → ~/.omp` is a symlink so stock paths resolve and `DetectEnv` stays on the Claude Code registry path. `src/omp-extensions/OmpHooksBridge.ts` subscribes to the `omp` extension event bus and invokes each registered hook command (`sh -c <command>`) concurrently with Claude-shaped JSON payloads and per-hook `timeout` caps (30 s fallback).
+- **`omp`** has no Claude Code code path. `~/.claude → ~/.omp` is a symlink so stock paths resolve and `DetectEnv` stays on the Claude Code registry path. `src/omp-extensions/OmpHooksBridge.ts` subscribes to the `omp` extension event bus and invokes registered `type: "command"` (`sh -c <command>`) and loopback-only `type: "http"` (`POST` JSON) hooks concurrently with Claude-shaped JSON payloads and per-hook `timeout` caps (30 s fallback).
 - **Layered merge (`MergeSettings.ts`):** Live `~/.claude/settings.json` is `settings.system.json` (v10-managed, rewritten by `InstallAll`) ⊕ `LIFEOS/USER/CONFIG/settings.user.json`. `hooks`, `statusLine`, `spinnerVerbs`, and `spinnerTipsOverride` are **installer-owned keys**: a plain array replaces sibling arrays wholesale. Always use `{ "__merge": "append", "values": [...] }` for array keys in `USER/CONFIG/settings.user.json` (including `hooks`, `permissions.deny`, and `permissions.ask`), and never hand-edit `~/.claude/settings.json` directly or `MergeSettings` on `SessionStart` will refuse to overwrite it with a backport verification error.
 
 ---
@@ -34,6 +34,11 @@ What `OmpHooksBridge.ts` and `PrincipalIoExtension.ts` shim, how `src/mypai/cli/
 - **Incremental append-only transcript mirror:** `syncTranscriptMirror()` converts `ctx.sessionManager.getBranch()` into Claude Code JSONL (`toolCall` → `tool_use` with `TOOL_UP` PascalCase mapping; `toolResult` → `user` `tool_result` paired by `tool_use_id`) under `~/.claude/lifeos-bridge-transcripts/<sid>.jsonl` (shared across sandboxes via `~/.claude → ~/.omp`, overridable with `OMP_BRIDGE_TRANSCRIPT_DIR`; never `/tmp`, which is sandbox-private). Growing branches append only new entries in O(delta); `/rewind`, `/clear`, or branch switches trigger a clean rewrite. Every event (`UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Stop`, `SessionEnd`) receives a valid `transcript_path`.
 - **Per-session `session_id` & `session_title` resolution:** Headless `claude-shim` (`claude_shim.py`) runs export a fresh uuid4 via `OMP_SESSION_ID`. Interactive `omp` sessions resolve `session_id` from `ctx.sessionManager.getSessionId()` (falling back to `ctx.sessionId` / `MYPAI_SESSION_ID`), isolating parallel interactive terminals while preserving state across `omp --resume`, and resolve `session_title` via `pi.getSessionName()` (falling back to `ctx.sessionManager.getSessionName()` / `MYPAI_SESSION_TITLE`). `PrincipalIoExtension.ts` forwards both `session_id` and `session_title` in request bodies and `X-MyPAI-Session-Id` / `X-MyPAI-Session-Title` headers across approvals, asks, and notifications (including `session_stop`).
 - **Headless `PreToolUse` `"ask"` handling (`OmpHooksBridge.ts`, Phase 6 M7):** Uses `isInteractiveSession(ctx)` (checking `MYPAI_PRINCIPAL_MODE`, `ctx.hasUI`, `ctx.ui.confirm`, and `process.stdout.isTTY`) instead of relying solely on `ui?.ui?.confirm`. Interactive TTY sessions confirm via `ui.ui.confirm`; non-interactive / RPC / background sessions route `"ask"` decisions to `requestPrincipalApproval()` when `isPrincipalRoutingEnabled()` is true, and otherwise fail closed with `block: true` (`ask denied (headless)`).
+- **Loopback-only `type: "http"` hook dispatch (`OmpHooksBridge.ts`, Phase 15):** Recognizes `type: "http"` entries (`url`, optional `timeout` in seconds) alongside `type: "command"` in `<configRoot>/settings.json`, wiring LifeOS v10 Pulse HTTP guards (`PreToolUse`: `Skill` → `http://localhost:31337/hooks/skill-guard`, `Agent` → `http://localhost:31337/hooks/agent-guard`):
+
+  - **Strict loopback-only URL guard (SSRF protection):** `isAllowedLoopbackHookUrl()` accepts only `http:` URLs whose hostname is in `{"127.0.0.1", "localhost", "::1", "[::1]"}` with no embedded credentials, and dispatches with `redirect: "manual"`. Any non-loopback or invalid URL is rejected at registry-load time with an `http_hook_rejected` audit warning and is never fetched.
+  - **Shared parser & fail-open isolation:** Dispatches concurrently with command hooks via `POST` (`Content-Type: application/json`, `AbortSignal.timeout(timeoutMs)`), parses HTTP `2xx` JSON bodies through the exact same Claude hook output parser (`permissionDecision`, `additionalContext`, `decision: "block"`, `continue: true`), and logs non-`2xx`, redirect, timeout, or connection-refused responses cleanly to the audit log while failing open without crashing the session.
+
 - **Context injection:** Hook `additionalContext` is queued and injected as a system message via `pi.on("context")` before the next model call.
 - **Zero-context session stats rows:** Emits a registry-load row and one per-prompt counter row (`tools/blocked/ctx/voice`), flushed at the `agent_end` boundary via `pi.sendMessage(..., { excludeFromContext: true })` (zero model context cost on `omp >= 19.0.0`). Hidden by default; toggle with `/bridge-stats on|off` or start visible via `OMP_BRIDGE_STATS=1`.
 - **In-sandbox `SessionTree.ts` reaper:** Runs every 120 s via `ctx.setInterval`, feeding `ctx.getAsyncJobSnapshot()` to `LIFEOS/TOOLS/SessionTree.ts snapshot` so `PI_SESSION_ID`-tagged work processes are reaped inside the owning sandbox and `MEMORY/STATE/session-tree/<id>.json` stays fresh for Vigil.
@@ -98,7 +103,23 @@ Stock LifeOS's macOS-only **Interceptor** is replaced by:
 
 ---
 
-## 5. Remaining Accepted Gaps & History
+## 5. LifeOS v10 Operational Contract & Tools
+
+- **Explicit "wired = enabled" contract (`LIFEOS_CONFIG.toml` + Dagu / Pulse):** Every subsystem enabled in `LIFEOS_CONFIG.toml` must have an explicit, active execution path on this host (and unused macOS/cloud-only subsystems stay explicitly disabled rather than silently failing). Specifically:
+
+  - **Pulse (`mypai-pulse`, `:31337`)** owns live local HTTP guard hooks (`hooks = true` → `/hooks/skill-guard` and `/hooks/agent-guard`, now wired end-to-end via `OmpHooksBridge.ts` `type: "http"` dispatch) and lightweight in-sandbox state monitors.
+  - **Dagu (`mypai-dagu-local` / `mypai-dagu-cron`)** owns scheduled LifeOS hygiene, consolidation, and evaluation DAGs (`lifeos-memory-consolidation.yaml`, `lifeos-security-hygiene.yaml`, `assay-evals.yaml`), with `EVAL_CONCURRENCY=1` exported so `EvalRunner.ts` and `SecretCanary.ts` serialize cleanly against single-slot Strata (`:20080`) without starving tail cases past `SECRET_CANARY_CASE_TIMEOUT_MS` (default `240000` ms).
+  - **Zero implicit magic:** `src/omp-lifeos-overlay/skills/Assay/Tools/EvalRunner.ts` keeps upstream's default concurrency of `8` when `EVAL_CONCURRENCY` is unset, and `SecretCanary.ts` keeps its `240000` ms default unless `SECRET_CANARY_CASE_TIMEOUT_MS` is explicitly set.
+
+- **Available LifeOS v10 operational tools (run inside `local-lifeos` / `session:lifeos-ops`):**
+
+  - `bun ~/.claude/LIFEOS/TOOLS/StartupContext.ts sizes` — Audits the exact byte/token footprint of the 4 startup prompt files (`CONSTITUTION.md`, `PRINCIPAL_IDENTITY.md`, `DA_IDENTITY.md`, `PREFERENCES.md`) to keep interactive context lean.
+  - `bun ~/.claude/LIFEOS/REVIEW/Review.ts prove` — Runs LifeOS's proof-receipt verification checks against recorded Assay receipts and ISA/intent criteria.
+  - **`HillClimb` (unlocked by `assay-evals`):** Uses the persisted per-suite baseline history under `LIFEOS/MEMORY/STATE/Evals-Results/` generated by weekly `assay-evals.yaml` runs to survey capability suites and guide evidence-backed prompt/config hill-climbing.
+
+---
+
+## 6. Remaining Accepted Gaps & History
 
 - **Accepted gaps:** (1) `ConfigChange` has no `omp` event; (2) `PermissionRequest` lacks `tool_input` (`ToolApprovalRequestedEvent` omits it).
 - **Closed gaps & harness history:** Mid-turn `transcript_path`, `session_id` isolation, blocking `session_stop`, `tool_approval_resolved` clearing, and the `omp` `18.20 → 19.4.x` upgrade history are summarized in [History and Decisions](history.md).
