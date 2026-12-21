@@ -1,5 +1,7 @@
 # Local Inference Coordinator Guide
 
+> **System `llama-cpp` / `ggml` (Arch 1.x):** See [`llama-usage.md`](./llama-usage.md) for the transition from custom `libggml-git-hip` to official Arch `ggml` / `llama-cpp` / `whisper-cpp`, HIP/Vulkan/CPU usage on `gfx1100`, future `gfx1030` re-enablement steps, and restoration notes for retired packages (`stable-diffusion.cpp`, `acestep.cpp`, `qwen3-tts.cpp`, `parakeet.cpp`, `python-llama-cpp`).
+
 `local-inference.sh` is a wrapper and coordinator script designed to manage multiple local inference services collectively.  it simplifies lifecycle management (install, uninstall, start, stop, restart, logs, status) for all 7 underlying local services.
 
 Input:

@@ -56,6 +56,7 @@ task:
   maxConcurrency: 6
   maxRecursionDepth: 2
   maxEffort: max
+  capEffortAtParent: false   # allow :xhigh specialists (@slow/@review) when spawned by a :medium parent (omp >=19.8.5/#23614)
   agentIdleTtlMs: 420000
   prewalk: false
   enableLsp: true

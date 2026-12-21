@@ -86,8 +86,10 @@ task:
   maxConcurrency: 2
   # Allow orchestrator -> specialist delegation (matches base; overrides upstream 19.4.0 default of 1).
   maxRecursionDepth: 2
-  # Permit xhigh reasoning effort on heavy local roles (debugger, plan, review, orchestrator).
+  # Permit xhigh reasoning effort on heavy local roles (debugger, plan, review, orchestrator)
+  # even when spawned by a :medium parent (overrides upstream 19.8.5+ capEffortAtParent default of true).
   maxEffort: xhigh
+  capEffortAtParent: false
   # Skip periodic /btw completion-estimate side requests so local router slots stay free for real work.
   completionProbe: false
   # Steer subagents to wrap up at 80 requests and force-stop at 1.5x (120) instead of upstream's 200.

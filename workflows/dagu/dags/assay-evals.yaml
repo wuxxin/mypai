@@ -1,0 +1,67 @@
+description: "Weekly Assay eval baseline: runs every SuiteManager suite through EvalRunner (local inference only via local-router; no cloud model calls) and persists per-suite history under LIFEOS/MEMORY/STATE/Evals-Results for HillClimb survey."
+schedule: "30 23 * * 0"
+catchup_window: "6h"
+overlap_policy: "latest"
+queue: exec-local
+worker_selector:
+  lane: local
+  lifeos: "true"
+  tier: exec
+
+env:
+  - LIFEOS_DIR: "${HOME}/.claude/LIFEOS"
+  - LIFEOS_CWD: "${HOME}/agent-private/lifeos"
+  - LIFEOS_CONFIG_DIR: "${HOME}/agent-private/lifeos"
+  - LIFEOS_NOTIFICATION_CHANNEL: headless
+  # Local inference on one GPU queues behind subject trials; the stock 90s/45s call timeouts are sized for cloud lanes.
+  - ASSAY_SUBJECT_TIMEOUT_MS: "300000"
+  - ASSAY_JUDGE_TIMEOUT_MS: "180000"
+
+handler_on:
+  failure:
+    run: |
+      set -euo pipefail
+      workflow-inform \
+        --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
+        --step failure \
+        --tier alert \
+        --title "⚠️ Workflow Failed: ${DAG_NAME:-assay-evals}" \
+        --body "Scheduled DAG \`${DAG_NAME:-assay-evals}\` run \`${DAG_RUN_ID:-unknown}\` failed. A suite ended with no verdict after 3 attempts (evaluator unavailable) — check local-router and per-suite logs under LIFEOS/MEMORY/STATE/Evals-Results/_assay-evals/."
+
+steps:
+  - name: assay_evals
+    description: "Run every SuiteManager suite via EvalRunner; score regressions are data (persisted for HillClimb), only no-verdict suites fail the step"
+    timeout_sec: 14400
+    run: |
+      set -uo pipefail
+      TOOLS="$HOME/.omp/skills/Assay/Tools"
+      RESULTS="${LIFEOS_DIR:-$HOME/.claude/LIFEOS}/MEMORY/STATE/Evals-Results"
+      STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+      LOGDIR="$RESULTS/_assay-evals"
+      mkdir -p "$LOGDIR"
+      SUMMARY="$LOGDIR/$STAMP.jsonl"
+      : > "$SUMMARY"
+      NOVERDICT=""
+      INVENTORY="$LOGDIR/$STAMP-suites.tsv"
+      bun "$TOOLS/SuiteManager.ts" validate --json | bun -e 'const a = await Bun.stdin.json(); for (const s of a) console.log(`${s.name}\t${s.modality}`);' > "$INVENTORY"
+      while IFS=$'\t' read -r NAME MODALITY; do
+        RUNNER="EvalRunner.ts"
+        if [ "$MODALITY" = "image" ]; then RUNNER="ImageEvalRunner.ts"; fi
+        RC=2
+        ATTEMPT=0
+        while [ "$RC" -eq 2 ] && [ "$ATTEMPT" -lt 3 ]; do
+          ATTEMPT=$((ATTEMPT + 1))
+          bun "$TOOLS/$RUNNER" -s "$NAME" > "$LOGDIR/$STAMP-$NAME.log" 2>&1
+          RC=$?
+          if [ "$RC" -eq 2 ] && [ "$ATTEMPT" -lt 3 ]; then sleep 120; fi
+        done
+        REC="$(bun -e "const r = await Bun.file(process.argv[1]).json().catch(() => null); console.log(r ? JSON.stringify({ suite: r.suite, type: r.type, passed: r.passed, score: Number(r.score.toFixed(3)), pass_to_k: r.pass_to_k, infra_errors: r.infra_errors }) : JSON.stringify({ suite: process.argv[2], no_latest: true }))" "$RESULTS/$NAME/latest.json" "$NAME")"
+        echo "$REC" >> "$SUMMARY"
+        if [ "$RC" -eq 2 ]; then NOVERDICT="$NOVERDICT $NAME"; fi
+      done < "$INVENTORY"
+      echo "assay-evals summary: $SUMMARY"
+      cat "$SUMMARY"
+      if [ -n "$NOVERDICT" ]; then
+        echo "no-verdict suites after 3 attempts:$NOVERDICT" >&2
+        exit 1
+      fi

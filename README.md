@@ -1,6 +1,13 @@
 # mypai — Private, Local-First Personal AI Assistant
 
-**MyPAI** unifies **LifeOS** (intent engineering & Digital Assistant), **Oh-My-Pi (`omp`)** (local-first agent harness), **Antigravity (`agy` / GUI)** (cloud coding harness), confined local GPU/iGPU inference (`local-router` `:21080`, Strata `v0.2.33` `:20080`, iGPU `local-tiny` `Nanbeige4.3-3B` `:20081`), declarative sandboxing (`sandbox-ctl` v2 across 4 confined manifests), a deterministic **Principal Gateway** (`:22085` + PostgreSQL `:5432` + GNOME Desktop + Signal + Work Items Kanban), and the **Dagu `v2.29.2`** workflow engine (`:22080`, 7 queues, 18 canonical DAGs) on bare-metal Arch/Manjaro Linux.
+**MyPAI** unifies 
+
+- **LifeOS** (intent engineering & Digital Assistant)
+- **Oh-My-Pi (`omp`)** (agent harness)
+- confined **local GPU/iGPU inference**
+- declarative sandboxing (`sandbox-ctl`)
+- a deterministic **Principal Gateway**
+- optional **Oh-My-Pi** Cloud Models or **Antigravity (`agy` / GUI)** (cloud coding harness)
 
 **Status:** see [`docs/history.md`](docs/history.md) and [`docs/todo.md`](docs/todo.md).
 
@@ -123,6 +130,7 @@ Build locally with `make docs` (MkDocs Material, [`mkdocs.yml`](mkdocs.yml)) or 
 - [`docs/sandbox-manifests.md`](docs/sandbox-manifests.md) — `sandbox-ctl` v2 manifest schema (`mypai.yml`, `signal.yml`, `syncthing.yml`, `local-inference.yml`) and 4-manifest confinement matrix.
 - [`docs/sandbox-ctl.md`](docs/sandbox-ctl.md) — `sandbox-ctl` v2 engine reference, capabilities, resource limits, and CLI.
 - [`docs/inference/index.md`](docs/inference/index.md) — Local inference router (`:21080`), Strata (`:20080`), `local-tiny` (`:20081`), embeddings, STT, TTS, and image generation.
+- [`docs/inference/llama-usage.md`](docs/inference/llama-usage.md) — Official Arch `ggml` / `llama-cpp` / `whisper-cpp` 1.x usage, `gfx1100` & future `gfx1030` guide, and retired `libggml-git-hip` package restoration notes.
 - [`docs/host-topology.md`](docs/host-topology.md) — Data-home contract, unified port map, VRAM allocation, scheduling, and Installed-Files Single Source of Truth map.
 - [`docs/services.md`](docs/services.md) — Layered systemd units, host helpers, secrets, profiles, and Dagu workflows.
 - [`docs/mcp-servers.md`](docs/mcp-servers.md) — `local-tools`, `peers`, `principal`, and `workflow` MCP servers and trust roles.
@@ -132,6 +140,7 @@ Build locally with `make docs` (MkDocs Material, [`mkdocs.yml`](mkdocs.yml)) or 
 - [`docs/omp-runtime.md`](docs/omp-runtime.md) — `omp` runtime layering, specialist subagents, skills/commands, `omp_rpc` SDK, and Mnemopi memory.
 - [`docs/lifeos-omp-architecture.md`](docs/lifeos-omp-architecture.md) — `OmpHooksBridge.ts`, `PrincipalIoExtension.ts`, `claude-shim.py`, and guards.
 - [`docs/lifeos-upgrade-runbook.md`](docs/lifeos-upgrade-runbook.md) — LifeOS payload upgrade procedure and SHA-256 overlay workflow.
+- [`docs/core-upgrade-flow.md`](docs/core-upgrade-flow.md) — End-to-end core-technology update & feature integration flow (`oh-my-pi`, Strata, Dagu, Arch `ggml`/`llama-cpp`).
 - [`docs/e2e-testing.md`](docs/e2e-testing.md) — Full interactive E2E battery and cumulative regression gate.
 - [`docs/phase8-design-spec.md`](docs/phase8-design-spec.md) — Phase 8 locked design specification (unified I/O, A2UI, Signal JSON-RPC, multi-surface chat).
 - [`docs/phase9-design-spec.md`](docs/phase9-design-spec.md) — Phase 9 locked design specification (Dagu `2.29.2`, unified wrappers, turn telemetry, Principal Work Board).

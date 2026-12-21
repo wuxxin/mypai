@@ -338,6 +338,7 @@ def test_dagu_dags_worker_selector_and_no_retired_wrappers() -> None:
         "lifeos-state-log-pruning.yaml",
     }
     exec_dags = {
+        "assay-evals.yaml",
         "daily-digest.yaml",
         "evening-review.yaml",
         "weekly-review.yaml",

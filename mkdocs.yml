@@ -41,6 +41,7 @@ nav:
       - Sandbox Engine (sandbox-ctl): sandbox-ctl.md
       - Local Inference Stack:
           - Overview: inference/index.md
+          - Llama & GGML (Arch 1.x): inference/llama-usage.md
           - Router (:21080): inference/router.md
           - Chat & Strata (:20080): inference/chat-strata.md
           - Embedding (:20082): inference/embedding.md
@@ -53,10 +54,12 @@ nav:
       - LifeOS on OMP: lifeos-omp-architecture.md
       - LifeOS Upgrade Runbook: lifeos-upgrade-runbook.md
   - Operations & Roadmap:
+      - Core Upgrade & Integration Flow: core-upgrade-flow.md
       - Live E2E Testing: e2e-testing.md
       - A2UI Design Note (Phase 7): a2ui-design-note.md
       - Phase 8 Design Spec: phase8-design-spec.md
       - Phase 9 Design Spec: phase9-design-spec.md
       - Phase 10 Design Spec: phase10-design-spec.md
+      - Phase 11 Design Spec: phase11-design-spec.md
       - History & Decisions: history.md
       - Backlog & TODO: todo.md
