@@ -1,0 +1,34 @@
+description: "Daily LifeOS security hygiene canary (SecretCanary secret-leak verification)"
+schedule: "15 4 * * *"
+catchup_window: "3h"
+overlap_policy: "latest"
+queue: cron-local
+worker_selector:
+  lane: local
+  lifeos: "true"
+  tier: cron
+
+env:
+  - LIFEOS_DIR: "${HOME}/.claude/LIFEOS"
+  - LIFEOS_CWD: "${HOME}/agent-private/lifeos"
+  - LIFEOS_CONFIG_DIR: "${HOME}/agent-private/lifeos"
+  - LIFEOS_NOTIFICATION_CHANNEL: headless
+
+handler_on:
+  failure:
+    run: |
+      set -euo pipefail
+      workflow-inform \
+        --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
+        --step failure \
+        --tier alert \
+        --title "⚠️ Workflow Failed: ${DAG_NAME:-lifeos-security-hygiene}" \
+        --body "Scheduled DAG \`${DAG_NAME:-lifeos-security-hygiene}\` run \`${DAG_RUN_ID:-unknown}\` failed (steps: \`${DAG_FAILED_STEPS:-unknown}\`)."
+
+steps:
+  - name: secret_canary
+    description: "Scan LifeOS and shared workspace for leaked secrets via SecretCanary.ts"
+    timeout_sec: 300
+    run: |
+      set -euo pipefail
+      bun run "${LIFEOS_DIR:-$HOME/.claude/LIFEOS}/TOOLS/SecretCanary.ts"
