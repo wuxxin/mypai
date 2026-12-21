@@ -6,6 +6,8 @@ import asyncio
 import logging
 import os
 import re
+import time
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -48,7 +50,31 @@ S3_FREEZE_DROPIN_SERVICES = (
     "systemd-suspend-then-hibernate",
 )
 _CARD_NAME_RE = re.compile(r"^card(\d+)$")
+_RENDER_NAME_RE = re.compile(r"^renderD(\d+)$")
 _TEMP_LABEL_RE = re.compile(r"^temp(\d+)_label$")
+_PCI_SLOT_RE = re.compile(r"^[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-9a-fA-F]$")
+_DRM_MEM_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*([A-Za-z]*)$")
+_DRM_SIZE_UNITS: dict[str, int] = {
+    "": 1,
+    "b": 1,
+    "byte": 1,
+    "bytes": 1,
+    "k": 1024,
+    "kb": 1024,
+    "kib": 1024,
+    "m": 1024**2,
+    "mb": 1024**2,
+    "mib": 1024**2,
+    "g": 1024**3,
+    "gb": 1024**3,
+    "gib": 1024**3,
+    "t": 1024**4,
+    "tb": 1024**4,
+    "tib": 1024**4,
+}
+_PROC_CPU_SAMPLES: dict[tuple[str, int, int], tuple[float, float]] = {}
+_PROC_CPU_SAMPLE_MIN_DT = 0.05
+_PROC_CPU_SAMPLE_MAX_ENTRIES = 4096
 
 # Known PCI device lookup: (vendor_id_lower, device_id_lower) -> (display_name, role)
 _KNOWN_GPU_PCI_IDS: dict[tuple[str, str], tuple[str, str]] = {
@@ -309,13 +335,69 @@ async def collect_local_inference_units(*, runner: Any = None) -> dict[str, Any]
     return await collect_mypai_units(target=LOCAL_INFERENCE_TARGET, runner=runner)
 
 
+def _slice_hierarchy_relpath(slice_name: str) -> Path:
+    """Return systemd nested cgroup relative path for a slice unit.
+
+    In systemd, hyphenated slices form a hierarchy (e.g. ``local-inference.slice``
+    lives at ``local.slice/local-inference.slice``).
+    """
+    clean = slice_name.strip().strip("/")
+    if not clean.endswith(".slice"):
+        return Path(clean)
+    stem = clean[:-6]
+    parts = [p for p in stem.split("-") if p]
+    if len(parts) <= 1:
+        return Path(clean)
+    segs = [f"{'-'.join(parts[:i])}.slice" for i in range(1, len(parts) + 1)]
+    return Path(*segs)
+
+
+def _find_slice_under_user_service(
+    user_service_dir: Path,
+    slice_name: str,
+    *,
+    max_depth: int = 4,
+) -> Path | None:
+    """Resolve ``slice_name`` directly, via systemd nested hierarchy, or bounded walk."""
+    if not user_service_dir.is_dir():
+        return None
+    direct = user_service_dir / slice_name
+    if direct.is_dir():
+        return direct
+    nested = user_service_dir / _slice_hierarchy_relpath(slice_name)
+    if nested != direct and nested.is_dir():
+        return nested
+
+    # Bounded BFS across nested *.slice directories for non-standard hierarchies.
+    queue: list[tuple[Path, int]] = [(user_service_dir, 0)]
+    while queue:
+        cur, depth = queue.pop(0)
+        if depth >= max_depth:
+            continue
+        try:
+            entries = sorted(cur.iterdir(), key=lambda p: p.name)
+        except OSError:
+            continue
+        for entry in entries:
+            if not entry.is_dir() or not entry.name.endswith(".slice"):
+                continue
+            if entry.name == slice_name:
+                return entry
+            queue.append((entry, depth + 1))
+    return None
+
+
 def _find_mypai_slice_cgroup_dir(
     *,
     slice_name: str = DEFAULT_SLICE,
     proc_root: Path = Path("/proc"),
     cgroup_root: Path = Path("/sys/fs/cgroup"),
 ) -> Path | None:
-    """Locate `/sys/fs/cgroup/.../mypai.slice` for the current user session."""
+    """Locate a top-level or nested systemd user slice cgroup directory."""
+    clean_slice = slice_name.strip().strip("/")
+    if not clean_slice:
+        return None
+
     self_cg = proc_root / "self" / "cgroup"
     try:
         raw = self_cg.read_text(encoding="utf-8", errors="ignore")
@@ -326,21 +408,33 @@ def _find_mypai_slice_cgroup_dir(
         if len(parts) != 3:
             continue
         rel = parts[2].strip().lstrip("/")
-        if slice_name in rel:
-            idx = rel.find(slice_name)
-            candidate = cgroup_root / rel[: idx + len(slice_name)]
+        segs = [s for s in rel.split("/") if s]
+        if clean_slice in segs:
+            idx = segs.index(clean_slice)
+            candidate = cgroup_root.joinpath(*segs[: idx + 1])
             if candidate.is_dir():
                 return candidate
-        # Derive user@<uid>.service parent and check sibling slice_name
+        # Derive user@<uid>.service parent and check direct/nested slice_name
         m = re.search(r"(user\.slice/user-\d+\.slice/user@\d+\.service)", rel)
         if m:
-            candidate = cgroup_root / m.group(1) / slice_name
-            if candidate.is_dir():
-                return candidate
+            found = _find_slice_under_user_service(cgroup_root / m.group(1), clean_slice)
+            if found is not None:
+                return found
 
     uid = os.getuid()
-    fallback = cgroup_root / "user.slice" / f"user-{uid}.slice" / f"user@{uid}.service" / slice_name
-    return fallback if fallback.is_dir() else None
+    user_service_dir = cgroup_root / "user.slice" / f"user-{uid}.slice" / f"user@{uid}.service"
+    return _find_slice_under_user_service(user_service_dir, clean_slice)
+
+
+def _read_proc_uptime(proc_root: Path = Path("/proc")) -> float | None:
+    """Read system uptime in seconds from ``/proc/uptime``."""
+    try:
+        raw = (proc_root / "uptime").read_text(encoding="utf-8", errors="ignore").strip()
+        if not raw:
+            return None
+        return float(raw.split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
 
 
 def _extract_unit_from_cgroup(cgroup_text: str) -> str:
@@ -355,7 +449,49 @@ def _extract_unit_from_cgroup(cgroup_text: str) -> str:
     return "unknown"
 
 
-def _read_proc_entry(pid: int, *, proc_root: Path = Path("/proc")) -> dict[str, Any] | None:
+def _compute_proc_cpu_percent(
+    *,
+    proc_root: Path,
+    pid: int,
+    starttime_ticks: int | None,
+    cpu_seconds: float,
+    uptime_seconds: float | None,
+    now: float,
+    sample_cache: dict[tuple[str, int, int], tuple[float, float]] | None,
+) -> float:
+    """Estimate process CPU% from consecutive sample deltas or lifetime average fallback."""
+    cache = _PROC_CPU_SAMPLES if sample_cache is None else sample_cache
+    key = (str(proc_root), pid, starttime_ticks or 0)
+    prev = cache.get(key)
+    cpu_percent: float | None = None
+
+    if prev is not None:
+        prev_ts, prev_cpu = prev
+        dt = now - prev_ts
+        if dt >= _PROC_CPU_SAMPLE_MIN_DT:
+            cpu_percent = round(max(0.0, ((cpu_seconds - prev_cpu) / dt) * 100.0), 1)
+            cache[key] = (now, cpu_seconds)
+    else:
+        if len(cache) >= _PROC_CPU_SAMPLE_MAX_ENTRIES:
+            cache.clear()
+        cache[key] = (now, cpu_seconds)
+
+    if cpu_percent is None and uptime_seconds is not None and starttime_ticks is not None:
+        elapsed = uptime_seconds - (starttime_ticks / max(1, _CLK_TCK))
+        if elapsed > 0.0:
+            cpu_percent = round(max(0.0, (cpu_seconds / elapsed) * 100.0), 1)
+
+    return cpu_percent if cpu_percent is not None else 0.0
+
+
+def _read_proc_entry(
+    pid: int,
+    *,
+    proc_root: Path = Path("/proc"),
+    uptime_seconds: float | None = None,
+    now: float | None = None,
+    sample_cache: dict[tuple[str, int, int], tuple[float, float]] | None = None,
+) -> dict[str, Any] | None:
     pdir = proc_root / str(pid)
     try:
         stat_raw = (pdir / "stat").read_text(encoding="utf-8", errors="replace")
@@ -374,7 +510,17 @@ def _read_proc_entry(pid: int, *, proc_root: Path = Path("/proc")) -> dict[str, 
     ppid = int(fields[1]) if fields[1].lstrip("-").isdigit() else 0
     utime = int(fields[11]) if fields[11].isdigit() else 0
     stime = int(fields[12]) if fields[12].isdigit() else 0
+    starttime_ticks = int(fields[19]) if len(fields) > 19 and fields[19].isdigit() else None
     cpu_seconds = round((utime + stime) / max(1, _CLK_TCK), 2)
+    cpu_percent = _compute_proc_cpu_percent(
+        proc_root=proc_root,
+        pid=pid,
+        starttime_ticks=starttime_ticks,
+        cpu_seconds=cpu_seconds,
+        uptime_seconds=uptime_seconds,
+        now=time.monotonic() if now is None else now,
+        sample_cache=sample_cache,
+    )
 
     rss_mib = 0.0
     threads = 1
@@ -415,6 +561,7 @@ def _read_proc_entry(pid: int, *, proc_root: Path = Path("/proc")) -> dict[str, 
         "threads": threads,
         "rss_mib": rss_mib,
         "cpu_seconds": cpu_seconds,
+        "cpu_percent": cpu_percent,
     }
 
 
@@ -444,8 +591,10 @@ def collect_mypai_procs(
     slice_name: str = DEFAULT_SLICE,
     proc_root: Path = Path("/proc"),
     cgroup_root: Path = Path("/sys/fs/cgroup"),
+    now: float | None = None,
+    sample_cache: dict[tuple[str, int, int], tuple[float, float]] | None = None,
 ) -> dict[str, Any]:
-    """Collect the live process tree for all processes inside `mypai.slice` cgroups."""
+    """Collect the live process tree for all processes inside a systemd user slice."""
     slice_dir = _find_mypai_slice_cgroup_dir(
         slice_name=slice_name,
         proc_root=proc_root,
@@ -457,7 +606,14 @@ def collect_mypai_procs(
             "collected_at": _iso_now(),
             "slice": slice_name,
             "error": f"Cgroup directory for {slice_name} not found",
-            "summary": {"total_processes": 0, "total_rss_mib": 0.0, "unit_count": 0},
+            "summary": {
+                "total_processes": 0,
+                "total_rss_mib": 0.0,
+                "total_threads": 0,
+                "total_cpu_seconds": 0.0,
+                "total_cpu_percent": 0.0,
+                "unit_count": 0,
+            },
             "processes": [],
             "tree": [],
             "by_unit": {},
@@ -476,9 +632,17 @@ def collect_mypai_procs(
         except OSError:
             continue
 
+    uptime_seconds = _read_proc_uptime(proc_root)
+    sample_now = time.monotonic() if now is None else now
     processes: list[dict[str, Any]] = []
     for pid in sorted(pids):
-        entry = _read_proc_entry(pid, proc_root=proc_root)
+        entry = _read_proc_entry(
+            pid,
+            proc_root=proc_root,
+            uptime_seconds=uptime_seconds,
+            now=sample_now,
+            sample_cache=sample_cache,
+        )
         if entry is not None:
             processes.append(entry)
 
@@ -486,12 +650,28 @@ def collect_mypai_procs(
     by_unit: dict[str, dict[str, Any]] = {}
     for p in processes:
         u = str(p["unit"])
-        bucket = by_unit.setdefault(u, {"count": 0, "rss_mib": 0.0, "pids": []})
+        bucket = by_unit.setdefault(
+            u,
+            {
+                "count": 0,
+                "rss_mib": 0.0,
+                "threads": 0,
+                "cpu_seconds": 0.0,
+                "cpu_percent": 0.0,
+                "pids": [],
+            },
+        )
         bucket["count"] += 1
         bucket["rss_mib"] = round(bucket["rss_mib"] + float(p["rss_mib"]), 1)
+        bucket["threads"] += int(p["threads"])
+        bucket["cpu_seconds"] = round(bucket["cpu_seconds"] + float(p["cpu_seconds"]), 2)
+        bucket["cpu_percent"] = round(bucket["cpu_percent"] + float(p["cpu_percent"]), 1)
         bucket["pids"].append(int(p["pid"]))
 
     total_rss = round(sum(float(p["rss_mib"]) for p in processes), 1)
+    total_threads = sum(int(p["threads"]) for p in processes)
+    total_cpu_seconds = round(sum(float(p["cpu_seconds"]) for p in processes), 2)
+    total_cpu_percent = round(sum(float(p["cpu_percent"]) for p in processes), 1)
     return {
         "ok": True,
         "collected_at": _iso_now(),
@@ -500,6 +680,9 @@ def collect_mypai_procs(
         "summary": {
             "total_processes": len(processes),
             "total_rss_mib": total_rss,
+            "total_threads": total_threads,
+            "total_cpu_seconds": total_cpu_seconds,
+            "total_cpu_percent": total_cpu_percent,
             "unit_count": len(by_unit),
         },
         "processes": processes,
@@ -512,12 +695,16 @@ def collect_local_inference_procs(
     *,
     proc_root: Path = Path("/proc"),
     cgroup_root: Path = Path("/sys/fs/cgroup"),
+    now: float | None = None,
+    sample_cache: dict[tuple[str, int, int], tuple[float, float]] | None = None,
 ) -> dict[str, Any]:
     """Collect the live cgroup process tree for `local-inference.slice`."""
     return collect_mypai_procs(
         slice_name=LOCAL_INFERENCE_SLICE,
         proc_root=proc_root,
         cgroup_root=cgroup_root,
+        now=now,
+        sample_cache=sample_cache,
     )
 
 
@@ -618,8 +805,26 @@ def _read_gpu_hwmon_temps(device_dir: Path) -> tuple[float | None, float | None]
     return temp_edge, temp_junction
 
 
+def _read_gpu_pci_slot(device_dir: Path) -> str | None:
+    """Resolve normalized lowercase PCI slot (e.g. ``0000:03:00.0``) from sysfs device."""
+    uevent = _read_sysfs_text(device_dir / "uevent")
+    if uevent:
+        for line in uevent.splitlines():
+            if line.startswith("PCI_SLOT_NAME="):
+                slot = line.split("=", 1)[1].strip().lower()
+                if slot:
+                    return slot
+    try:
+        resolved_name = device_dir.resolve().name.lower()
+        if _PCI_SLOT_RE.match(resolved_name):
+            return resolved_name
+    except OSError:
+        pass
+    return None
+
+
 def collect_gpu_telemetry(*, drm_root: Path = Path("/sys/class/drm")) -> list[dict[str, Any]]:
-    """Read GPU VRAM, utilization, and temperatures directly from Linux sysfs (<1 ms, zero ioctls)."""
+    """Read GPU VRAM, GTT, utilization, and temperatures directly from Linux sysfs (<1 ms, zero ioctls)."""
     if not drm_root.is_dir():
         return []
 
@@ -642,6 +847,8 @@ def collect_gpu_telemetry(*, drm_root: Path = Path("/sys/class/drm")) -> list[di
         device_id = _read_sysfs_text(device_dir / "device")
         vram_used = _read_sysfs_int(device_dir / "mem_info_vram_used")
         vram_total = _read_sysfs_int(device_dir / "mem_info_vram_total")
+        gtt_used = _read_sysfs_int(device_dir / "mem_info_gtt_used")
+        gtt_total = _read_sysfs_int(device_dir / "mem_info_gtt_total")
         gpu_busy = _read_sysfs_int(device_dir / "gpu_busy_percent")
         product_name = _read_sysfs_text(device_dir / "product_name")
         if vendor_id is None and device_id is None and vram_total is None:
@@ -654,11 +861,13 @@ def collect_gpu_telemetry(*, drm_root: Path = Path("/sys/class/drm")) -> list[di
             product_name=product_name,
             vram_total_bytes=vram_total,
         )
+        pci_slot = _read_gpu_pci_slot(device_dir)
         gpus.append(
             {
                 "card": card_path.name,
                 "name": name,
                 "role": role,
+                "pci_slot": pci_slot,
                 "vendor_id": vendor_id,
                 "device_id": device_id,
                 "vram_used_bytes": vram_used,
@@ -669,12 +878,374 @@ def collect_gpu_telemetry(*, drm_root: Path = Path("/sys/class/drm")) -> list[di
                 "vram_total_mib": round(vram_total / (1024 * 1024), 1)
                 if vram_total is not None
                 else None,
+                "gtt_used_bytes": gtt_used,
+                "gtt_total_bytes": gtt_total,
+                "gtt_used_mib": round(gtt_used / (1024 * 1024), 1)
+                if gtt_used is not None
+                else None,
+                "gtt_total_mib": round(gtt_total / (1024 * 1024), 1)
+                if gtt_total is not None
+                else None,
                 "gpu_busy_percent": gpu_busy,
                 "temp_edge_c": temp_edge,
                 "temp_junction_c": temp_junction,
             }
         )
     return gpus
+
+
+def _parse_drm_size_bytes(raw: str | None) -> int | None:
+    """Parse Linux DRM fdinfo memory values (e.g. ``132752 KiB``, ``2 MiB``, ``4096``) to bytes."""
+    if not raw:
+        return None
+    m = _DRM_MEM_RE.match(raw.strip())
+    if not m:
+        return None
+    try:
+        value = float(m.group(1))
+    except ValueError:
+        return None
+    unit = m.group(2).lower()
+    mult = _DRM_SIZE_UNITS.get(unit)
+    if mult is None:
+        return None
+    return max(0, int(round(value * mult)))
+
+
+def _build_drm_device_lookup(
+    drm_root: Path,
+    gpus: list[dict[str, Any]],
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Map PCI slot names and ``/dev/dri/{cardN,renderDM}`` nodes to GPU metadata."""
+    by_slot: dict[str, dict[str, Any]] = {}
+    by_dev: dict[str, dict[str, Any]] = {}
+    by_resolved_dev: dict[Path, dict[str, Any]] = {}
+
+    for g in gpus:
+        card_name = str(g.get("card") or "")
+        slot = str(g.get("pci_slot") or "").strip().lower() or None
+        info = {
+            "card": card_name or None,
+            "role": str(g.get("role") or "unknown"),
+            "name": str(g.get("name") or card_name or "GPU"),
+            "pci_slot": slot,
+        }
+        if slot:
+            by_slot[slot] = info
+        if card_name:
+            by_dev[f"/dev/dri/{card_name}"] = info
+            by_dev[card_name] = info
+            dev_dir = drm_root / card_name / "device"
+            try:
+                if dev_dir.exists():
+                    by_resolved_dev[dev_dir.resolve()] = info
+            except OSError:
+                pass
+
+    if drm_root.is_dir():
+        try:
+            entries = sorted(drm_root.iterdir(), key=lambda p: p.name)
+        except OSError:
+            entries = []
+        for entry in entries:
+            if not _RENDER_NAME_RE.match(entry.name):
+                continue
+            dev_dir = entry / "device"
+            if not dev_dir.is_dir():
+                continue
+            slot = _read_gpu_pci_slot(dev_dir)
+            matched = by_slot.get(slot) if slot else None
+            if matched is None:
+                try:
+                    matched = by_resolved_dev.get(dev_dir.resolve())
+                except OSError:
+                    matched = None
+            if matched is not None:
+                by_dev[f"/dev/dri/{entry.name}"] = matched
+                by_dev[entry.name] = matched
+
+    return by_slot, by_dev
+
+
+def _read_proc_identity(
+    pid: int,
+    *,
+    proc_root: Path = Path("/proc"),
+) -> tuple[str, str, str, str]:
+    """Return ``(comm, cmdline, unit, group)`` for a process."""
+    pdir = proc_root / str(pid)
+    comm = ""
+    try:
+        comm = (pdir / "comm").read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        pass
+
+    cmdline = comm
+    try:
+        raw_cmd = (pdir / "cmdline").read_bytes()
+        if raw_cmd:
+            parts = [p.decode("utf-8", errors="replace") for p in raw_cmd.split(b"\x00") if p]
+            if parts:
+                cmdline = " ".join(parts)
+                if not comm:
+                    comm = Path(parts[0]).name
+    except OSError:
+        pass
+
+    if not comm:
+        comm = f"pid-{pid}"
+    if not cmdline:
+        cmdline = comm
+
+    cg_text = ""
+    try:
+        cg_text = (pdir / "cgroup").read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        pass
+    unit = _extract_unit_from_cgroup(cg_text) if cg_text else "unknown"
+    is_local_inference = LOCAL_INFERENCE_SLICE in cg_text or (
+        unit.startswith("local-") and unit.endswith(".service")
+    )
+    group = "local-inference" if is_local_inference else "desktop"
+    return comm, cmdline[:240], unit, group
+
+
+@dataclass
+class _DrmAccum:
+    pid: int
+    gpu_info: dict[str, Any]
+    vram_bytes: int = 0
+    gtt_bytes: int = 0
+    client_ids: list[str] = field(default_factory=list)
+
+
+def collect_drm_process_memory(
+    *,
+    proc_root: Path = Path("/proc"),
+    drm_root: Path = Path("/sys/class/drm"),
+    gpus: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Parse ``/proc/<pid>/fdinfo/*`` for per-process DRM VRAM and GTT usage.
+
+    Deduplicates shared DRM handles by ``(gpu, drm-client-id)`` (both duplicate FDs
+    within a process and inherited FDs across child processes), attributes memory to
+    ``dgpu`` vs. ``igpu`` via ``drm-pdev`` or ``/dev/dri/*`` fd symlinks, and groups
+    processes into ``local-inference`` services vs. ``desktop`` apps.
+    """
+    gpu_list = collect_gpu_telemetry(drm_root=drm_root) if gpus is None else gpus
+    by_slot, by_dev = _build_drm_device_lookup(drm_root, gpu_list)
+
+    pids: list[int] = []
+    if proc_root.is_dir():
+        try:
+            for entry in proc_root.iterdir():
+                if entry.name.isdigit() and entry.is_dir():
+                    pids.append(int(entry.name))
+        except OSError:
+            pids = []
+    pids.sort()
+
+    seen_clients: set[tuple[str, str]] = set()
+    accum: dict[tuple[int, str], _DrmAccum] = {}
+
+    for pid in pids:
+        fdinfo_dir = proc_root / str(pid) / "fdinfo"
+        try:
+            fd_entries = sorted(
+                fdinfo_dir.iterdir(),
+                key=lambda p: (0, int(p.name)) if p.name.isdigit() else (1, p.name),
+            )
+        except OSError:
+            continue
+
+        for fd_file in fd_entries:
+            try:
+                content = fd_file.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            if "drm-" not in content:
+                continue
+
+            kv: dict[str, str] = {}
+            for line in content.splitlines():
+                if ":" not in line:
+                    continue
+                k, v = line.split(":", 1)
+                key_l = k.strip().lower()
+                if key_l.startswith("drm-"):
+                    kv[key_l] = v.strip()
+
+            vram_raw = (
+                kv.get("drm-memory-vram") or kv.get("drm-resident-vram") or kv.get("drm-total-vram")
+            )
+            gtt_raw = (
+                kv.get("drm-memory-gtt") or kv.get("drm-resident-gtt") or kv.get("drm-total-gtt")
+            )
+            client_id = kv.get("drm-client-id")
+            pdev = kv.get("drm-pdev", "").lower() or None
+
+            if vram_raw is None and gtt_raw is None and client_id is None and pdev is None:
+                continue
+
+            vram_bytes = _parse_drm_size_bytes(vram_raw) or 0
+            gtt_bytes = _parse_drm_size_bytes(gtt_raw) or 0
+
+            gpu_info: dict[str, Any] | None = by_slot.get(pdev) if pdev else None
+            if gpu_info is None:
+                fd_link = proc_root / str(pid) / "fd" / fd_file.name
+                try:
+                    target = os.readlink(fd_link)
+                except OSError:
+                    target = ""
+                if target:
+                    gpu_info = by_dev.get(target) or by_dev.get(Path(target).name)
+
+            if gpu_info is None:
+                gpu_info = {
+                    "card": None,
+                    "role": "unknown",
+                    "name": "Unknown GPU",
+                    "pci_slot": pdev,
+                }
+
+            gpu_key = str(gpu_info.get("pci_slot") or gpu_info.get("card") or "unknown")
+            if client_id:
+                dedup_key = (gpu_key, client_id)
+                if dedup_key in seen_clients:
+                    continue
+                seen_clients.add(dedup_key)
+
+            bucket_key = (pid, gpu_key)
+            bucket = accum.get(bucket_key)
+            if bucket is None:
+                bucket = _DrmAccum(pid=pid, gpu_info=gpu_info)
+                accum[bucket_key] = bucket
+            bucket.vram_bytes += vram_bytes
+            bucket.gtt_bytes += gtt_bytes
+            if client_id and client_id not in bucket.client_ids:
+                bucket.client_ids.append(client_id)
+
+    identity_cache: dict[int, tuple[str, str, str, str]] = {}
+    entries: list[dict[str, Any]] = []
+    for (_pid, _gpu_key), bucket in accum.items():
+        vram_b = bucket.vram_bytes
+        gtt_b = bucket.gtt_bytes
+        if vram_b == 0 and gtt_b == 0:
+            continue
+        pid = bucket.pid
+        ident = identity_cache.get(pid)
+        if ident is None:
+            ident = _read_proc_identity(pid, proc_root=proc_root)
+            identity_cache[pid] = ident
+        comm, cmdline, unit, group = ident
+        gpu_info = bucket.gpu_info
+        entries.append(
+            {
+                "pid": pid,
+                "comm": comm,
+                "cmdline": cmdline,
+                "unit": unit,
+                "group": group,
+                "card": gpu_info["card"],
+                "gpu_role": gpu_info["role"],
+                "gpu_name": gpu_info["name"],
+                "pci_slot": gpu_info["pci_slot"],
+                "client_ids": sorted(
+                    bucket.client_ids,
+                    key=lambda cid: (0, int(cid)) if cid.isdigit() else (1, cid),
+                ),
+                "vram_bytes": vram_b,
+                "vram_mib": round(vram_b / (1024 * 1024), 1),
+                "gtt_bytes": gtt_b,
+                "gtt_mib": round(gtt_b / (1024 * 1024), 1),
+            }
+        )
+
+    entries.sort(
+        key=lambda e: (-(int(e["vram_bytes"]) + int(e["gtt_bytes"])), int(e["pid"]), str(e["card"]))
+    )
+
+    by_group: dict[str, list[dict[str, Any]]] = {
+        "local-inference": [],
+        "desktop": [],
+    }
+    by_gpu: dict[str, dict[str, Any]] = {}
+
+    def _empty_gpu_bucket() -> dict[str, Any]:
+        return {
+            "vram_bytes": 0,
+            "vram_mib": 0.0,
+            "gtt_bytes": 0,
+            "gtt_mib": 0.0,
+            "process_count": 0,
+            "by_group": {
+                "local-inference": {
+                    "vram_bytes": 0,
+                    "vram_mib": 0.0,
+                    "gtt_bytes": 0,
+                    "gtt_mib": 0.0,
+                    "process_count": 0,
+                },
+                "desktop": {
+                    "vram_bytes": 0,
+                    "vram_mib": 0.0,
+                    "gtt_bytes": 0,
+                    "gtt_mib": 0.0,
+                    "process_count": 0,
+                },
+            },
+        }
+
+    for g in gpu_list:
+        role_k = str(g.get("role") or "unknown")
+        by_gpu.setdefault(role_k, _empty_gpu_bucket())
+
+    for e in entries:
+        grp = str(e["group"])
+        by_group.setdefault(grp, []).append(e)
+        role_k = str(e["gpu_role"] or "unknown")
+        g_bucket = by_gpu.setdefault(role_k, _empty_gpu_bucket())
+        g_bucket["vram_bytes"] += int(e["vram_bytes"])
+        g_bucket["gtt_bytes"] += int(e["gtt_bytes"])
+        g_bucket["process_count"] += 1
+        grp_bucket = g_bucket["by_group"].setdefault(
+            grp,
+            {
+                "vram_bytes": 0,
+                "vram_mib": 0.0,
+                "gtt_bytes": 0,
+                "gtt_mib": 0.0,
+                "process_count": 0,
+            },
+        )
+        grp_bucket["vram_bytes"] += int(e["vram_bytes"])
+        grp_bucket["gtt_bytes"] += int(e["gtt_bytes"])
+        grp_bucket["process_count"] += 1
+
+    for g_bucket in by_gpu.values():
+        g_bucket["vram_mib"] = round(g_bucket["vram_bytes"] / (1024 * 1024), 1)
+        g_bucket["gtt_mib"] = round(g_bucket["gtt_bytes"] / (1024 * 1024), 1)
+        for grp_bucket in g_bucket["by_group"].values():
+            grp_bucket["vram_mib"] = round(grp_bucket["vram_bytes"] / (1024 * 1024), 1)
+            grp_bucket["gtt_mib"] = round(grp_bucket["gtt_bytes"] / (1024 * 1024), 1)
+
+    total_vram_bytes = sum(int(e["vram_bytes"]) for e in entries)
+    total_gtt_bytes = sum(int(e["gtt_bytes"]) for e in entries)
+    return {
+        "ok": True,
+        "processes": entries,
+        "by_group": by_group,
+        "by_gpu": by_gpu,
+        "summary": {
+            "total_processes": len(entries),
+            "local_inference_processes": len(by_group["local-inference"]),
+            "desktop_processes": len(by_group["desktop"]),
+            "total_vram_bytes": total_vram_bytes,
+            "total_vram_mib": round(total_vram_bytes / (1024 * 1024), 1),
+            "total_gtt_bytes": total_gtt_bytes,
+            "total_gtt_mib": round(total_gtt_bytes / (1024 * 1024), 1),
+        },
+    }
 
 
 def _dropin_disables_freeze(dropin_path: Path) -> bool:
@@ -755,15 +1326,22 @@ def collect_s3_hook_status(
 def collect_inference_host(
     *,
     drm_root: Path = Path("/sys/class/drm"),
+    proc_root: Path = Path("/proc"),
     script_path: Path = S3_SLEEP_HOOK_SCRIPT,
     systemd_system_dir: Path = S3_SYSTEMD_SYSTEM_DIR,
     marker_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Assemble pure-sysfs GPU telemetry + S3 sleep hook status for `GET /v1/inference-host`."""
+    """Assemble pure-sysfs GPU telemetry, DRM process memory, and S3 sleep hook status for `GET /v1/inference-host`."""
+    gpus = collect_gpu_telemetry(drm_root=drm_root)
     return {
         "ok": True,
         "collected_at": _iso_now(),
-        "gpus": collect_gpu_telemetry(drm_root=drm_root),
+        "gpus": gpus,
+        "drm_processes": collect_drm_process_memory(
+            proc_root=proc_root,
+            drm_root=drm_root,
+            gpus=gpus,
+        ),
         "s3_hook": collect_s3_hook_status(
             script_path=script_path,
             systemd_system_dir=systemd_system_dir,
