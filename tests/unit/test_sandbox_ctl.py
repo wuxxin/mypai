@@ -558,6 +558,32 @@ def test_bwrap_and_systemd_builders(isolated_home: Path) -> None:
     assert sctl.format_sandbox_caps(hot_prof).startswith("hotshell,sudo,all_access,")
 
 
+def test_run_sandbox_systemd_disables_env_expansion(
+    isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """systemd-run must pass --expand-environment=no so shell hooks like ${SRC} are not eaten by systemd."""
+    cfg = sctl.parse_yaml_config({"schema_version": 2, "name": "hooktest"}, "hooktest")
+    prof = sctl.build_effective_profile(cfg)
+    captured: dict[str, list[str]] = {}
+
+    monkeypatch.setattr(sctl, "is_systemd_running", lambda: True)
+
+    class _Done:
+        returncode = 0
+
+    def _fake_run(argv: list[str], **_kwargs: object) -> _Done:
+        captured["argv"] = list(argv)
+        return _Done()
+
+    monkeypatch.setattr(sctl.subprocess, "run", _fake_run)
+    hook_cmd = 'SRC="${LAUNCHER_INSTALL_SOURCE:-.}"; echo "${SRC}/src/mypai"'
+    rc = sctl.run_sandbox(cfg, prof, ["/bin/bash", "-c", hook_cmd], resolve_secrets=False)
+    assert rc == 0
+    assert captured["argv"][0] == "systemd-run"
+    assert "--expand-environment=no" in captured["argv"]
+    assert captured["argv"][-3:] == ["/bin/bash", "-c", hook_cmd]
+
+
 def test_units_and_desktops_generation(isolated_home: Path) -> None:
     """Verify systemd service, secrets RemainAfterExit, restart backoff, helper wiring, and multi-GUI .desktop files."""
     raw = {

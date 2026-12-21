@@ -3144,6 +3144,7 @@ def run_sandbox(
             "--wait",
             "--collect",
             "--quiet",
+            "--expand-environment=no",
             "-p",
             "Type=exec",
         ]
