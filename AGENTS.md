@@ -30,6 +30,7 @@ Private, local-first **Personal AI Assistant**: **LifeOS** (intent/DA system) + 
 - **Clear & consistent naming:** The principal values clear, self-explanatory, and uniform names across binaries, MCP server keys, services, config files, and modules. Quickly ask/confirm naming with the principal before building new components so naming stays consistent from the start.
 - **Test coverage & docs sync:** Maintain strong unit and regression test coverage for all new features, edge cases, and bug fixes (testing everything that can be verified offline without needing a live system). Always update relevant docs (`docs/`, `README.md`) afterwards and run `make docs` to verify clean builds.
 - **Cumulative phase regression gate:** Before signing off any roadmap phase, re-run all earlier phase checks (Phases 0 → N: `sandbox-ctl`, `local-tools-mcp`, `peers-mcp`, `mypai-principal-gateway` + `principal-mcp`, `Dagu` + `workflow-mcp`, and `make all`) to guarantee zero regressions.
+- **Phase execution & docs discipline:** Follow [`docs/phase-playbook.md`](docs/phase-playbook.md) — swift live cutovers with immediate legacy deletion (zero backward-compatibility shims or dead fallbacks), `/grill-me` → `M0` → disjoint parallel `/swarm` waves → cumulative `0 → N` gate, and keeping only operational SSOT docs current during rapid-churn phases.
 
 ## Roadmap Status
 
@@ -45,6 +46,7 @@ Phases 0–10 are complete and archived in [`docs/history.md`](docs/history.md).
 - [`docs/omp-runtime.md`](docs/omp-runtime.md) — `omp` runtime, specialist subagents, skills/commands, `omp_rpc`, Mnemopi memory.
 - [`docs/lifeos-omp-architecture.md`](docs/lifeos-omp-architecture.md) / [`docs/lifeos-upgrade-runbook.md`](docs/lifeos-upgrade-runbook.md) — `OmpHooksBridge.ts`, `PrincipalIoExtension.ts`, `claude_shim.py`, guards & LifeOS overlay upgrade runbook.
 - [`docs/e2e-testing.md`](docs/e2e-testing.md) — Full interactive E2E battery; basis of the cumulative regression gate.
+- [`docs/phase-playbook.md`](docs/phase-playbook.md) — Reusable phase design doctrine, `/grill-me` → `M0` → `/swarm` lifecycle, and execution-budget profiles.
 - [`docs/history.md`](docs/history.md) / [`docs/todo.md`](docs/todo.md) — Condensed Phases 0–10 history & Phase 11+ backlog.
 
 ## Code Style & CI
