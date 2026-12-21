@@ -16,7 +16,7 @@ flowchart TD
     end
 
     subgraph LocalInfSB["local-inference sandbox (local-inference.yml · ~/.local/sandbox/local-inference · local-inference.slice)"]
-        Inference["local-router :21080 (/v1/events SSE)<br/>Strata :20080 (+ S3 hook) · tiny :20081 (iGPU)<br/>embed :20082 · STT :20090 (iGPU) · TTS :20095 (CPU)"]
+        Inference["local-router :21080 (/v1/events · /v1/audio/dictations · WS /v1/realtime)<br/>Strata :20080 (+ S3 hook) · tiny :20081 · embed :20082 · fim :20083 (iGPU)<br/>sherpa STT :20090 · kokoro TTS :20095 (CPU)"]
     end
 
     subgraph MypaiSB["mypai sandbox (mypai.yml · ~/.local/sandbox/mypai)"]
@@ -223,8 +223,8 @@ flowchart LR
     subgraph Spine["MCP spine"]
         LT["local-tools (6)"]
         PE["peers (9 · src/mypai/mcp/peers/ + omp_mesh)"]
-        PR["principal (7)"]
-        WF["workflow (3)"]
+        PR["principal (6)"]
+        WF["workflow (4)"]
     end
 
     subgraph Targets
@@ -327,7 +327,7 @@ flowchart LR
     subgraph MinimalZone["Separate Hardened Sandboxes (deny-by-default · xdg_runtime: false · dbus: false)"]
         Sig["signal.yml (~/.local/sandbox/signal-cli · extra: [] · /run/user masked)"]
         Syn["syncthing.yml (~/.local/sandbox/syncthing · persistent_home · ~/device, ~/agent-shared, ~/public)"]
-        LI["local-inference.yml (~/.local/sandbox/local-inference · local-inference.slice)<br/>:21080 router · Strata :20080 (+ S3 marker) · tiny :20081 · embed :20082 · STT :20090 · TTS :20095"]
+        LI["local-inference.yml (~/.local/sandbox/local-inference · local-inference.slice)<br/>:21080 router · Strata :20080 (+ S3 marker) · tiny :20081 · embed :20082 · fim :20083 · STT :20090 · TTS :20095"]
     end
 
     KPXC -. "in-memory secret-export" .-> EnvFiles
@@ -391,5 +391,49 @@ sequenceDiagram
     DB->>Unit: "systemd-run --user --no-block (--setenv=PRINCIPAL_GATEWAY_TOKEN)"
     Unit->>Unit: "scriptcopy -> sandbox-ctl install -> systemctl --user restart"
     Unit->>GW: "principal-inform (✅ ok or ❌ failed)"
+```
+
+---
+
+## 12. Svelte 5 SPA, PIM Privacy Split, Chat Live Trace & Realtime Voice
+
+How `:22085/ui` keeps strict CSP (`script-src 'self'`), enforces the zero-LLM read-only PIM privacy boundary, streams `chat_thinking_delta` + secret-scrubbed `chat_tool_status`, and proxies `WS /ui/voice/realtime` to `local-router` `:21080`.
+
+```mermaid
+flowchart LR
+    Browser["Browser (:22085/ui Svelte 5 SPA)<br/>System|Light|Dark (localStorage + initTheme)<br/>HeaderBar active_runs pill · Chat Live Trace"]
+    Login["GET /ui/login (ui_login.py)<br/>script-src 'none' · light-dark() CSS"]
+    GW["mypai-principal-gateway (:22085)<br/>mypai_ui_session cookie + X-CSRF-Token + Same-Origin"]
+    PimR["PimSnapshotReader (pim.py)<br/>mtime-cached $LIFEOS_CWD/PIM/state/latest.json"]
+    ChatC["PrincipalChatController (chat.py)<br/>redact_trace_preview() + 16 KiB thinking cap"]
+    SSE["UiEventBus (/ui/events SSE)<br/>chat_thinking_delta · chat_tool_status · sessions · inference"]
+    VoiceGW["WS /ui/voice/realtime (voice.py)<br/>cookie + Origin check + GSConnect media_pause"]
+    Router["local-router (:21080)<br/>WS /v1/realtime (Silero VAD -> sherpa -> Strata -> Kokoro)<br/>/v1/completions + /infill -> local-fim (:20083)"]
+    Bearer["Bearer /v1/* Callers<br/>GET /v1/pim/summary (non-PII counts only)<br/>401 on GET /ui/pim"]
+
+    Browser -- "Unauthenticated" --> Login
+    Browser <-- "Cookie + CSRF" --> GW
+    GW --> PimR
+    PimR -- "Full Agenda + Inbox" --> Browser
+    PimR -- "Non-PII counts only" --> Bearer
+    ChatC --> SSE --> Browser
+    Browser <-- "WS /ui/voice/realtime" --> VoiceGW <-- "Loopback WS" --> Router
+```
+
+---
+
+## 13. Dual-Mode Packaging & Resolution (AUR `mypai-git` vs. Dev-Repo)
+
+`sandbox-ctl`, `defaults.py`, `bin/render-diff-html`, and `bin/*` launchers resolve code and static assets deterministically without implicit fallbacks.
+
+```mermaid
+flowchart TD
+    Mode{"LAUNCHER_INSTALL_SOURCE<br/>mode?"}
+    Dev["Dev-Repo Mode<br/>(git checkout)"]
+    AUR["AUR System Mode<br/>(/usr/share/mypai)"]
+
+    Mode --> Dev & AUR
+    Dev --> DevOut["~/.local/bin/* (bin/* + sandbox-ctl)<br/>~/.local/share/mypai/src/mypai (prepended to sys.path)<br/>~/.local/share/mypai/web-dist (bun build, fail-fast)<br/>~/.local/share/mypai/diff-renderer<br/>LAUNCHER_BIN_DIR = $HOME/.local/bin"]
+    AUR --> AUROut["/usr/bin/* (all launchers except omp/agy/claude/codex)<br/>/usr/lib/python*/site-packages/mypai<br/>/usr/share/mypai/{web-dist,diff-renderer,manifests,config,skills,plugins,workflows,wrappers}<br/>~/.local/bin/{omp,agy,claude,codex} user shadow wrappers<br/>LAUNCHER_BIN_DIR = /usr/bin"]
 ```
 

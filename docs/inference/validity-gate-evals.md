@@ -77,7 +77,7 @@ Measured live via `local-router` (`:21080`) on Arch Linux (`Strata 0.2.36.1` dGP
 
 ### Additional `local-tiny` Baseline Finding (Non-JSON Summary & Intake)
 
-- **Plain-text DE/EN summary (`--no-jinja` bug):** `nanbeige4.3-3b` leaked raw `<think> ...` into `message.content` and timed out at 256 tokens (`31.18 s`) because `--no-jinja` sets `reasoning_format: "none"`, silently disabling `--reasoning-budget 0`. Track 5 of [Phase 12](../phase12-design-spec.md) replaces `--no-jinja` with `--jinja --reasoning-format deepseek --reasoning auto --reasoning-budget 0` plus optional per-request bounded thinking.
+- **Plain-text DE/EN summary (`--no-jinja` bug):** `nanbeige4.3-3b` leaked raw `<think> ...` into `message.content` and timed out at 256 tokens (`31.18 s`) because `--no-jinja` sets `reasoning_format: "none"`, silently disabling `--reasoning-budget 0`. Track 5 of [Phase 12](../archive/phase12-design-spec.md) replaces `--no-jinja` with `--jinja --reasoning-format deepseek --reasoning auto --reasoning-budget 0` plus optional per-request bounded thinking.
 - **`intake-local` privacy classification (4 edge cases):** `nanbeige4.3-3b` scored **4/4** (`5.9–10.7 s`) and `qwen3.8-flash-next:medium` scored **4/4** (`3.1–3.9 s`).
 
 ---

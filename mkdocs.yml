@@ -26,44 +26,39 @@ markdown_extensions:
 
 nav:
   - Overview: index.md
-  - Architecture:
+  - Integration Architecture:
       - System Architecture: architecture.md
       - Diagrams: diagrams.md
       - Security & Sandbox Manifests: sandbox-manifests.md
       - Host Topology, Ports & Installed Files: host-topology.md
-  - Core Subsystems:
-      - Services & Dagu Workflows: services.md
-      - MCP Spine: mcp-servers.md
-      - Execution Tiers & CLIs: execution-tiers.md
+  - Subsystem Contracts:
       - Principal Gateway: principal-gateway.md
       - Gateway API & Formatting Reference: gateway-reference.md
+      - MCP Spine: mcp-servers.md
+      - Services & Dagu Workflows: services.md
+      - Execution Tiers & CLIs: execution-tiers.md
       - Sandbox Engine (sandbox-ctl): sandbox-ctl.md
+      - LifeOS on OMP: lifeos-omp-architecture.md
+      - OMP Runtime & Extensions: omp-runtime.md
       - Local Inference Stack:
-          - Overview: inference/index.md
-          - Llama & GGML (Arch 1.x): inference/llama-usage.md
+          - Overview & VRAM Budget: inference/index.md
           - Router (:21080): inference/router.md
           - Chat & Strata (:20080): inference/chat-strata.md
-          - Embedding (:20082): inference/embedding.md
-          - Rerank (:20086): inference/rerank.md
-          - Speech-to-Text (:20090): inference/speech-to-text.md
-          - Text-to-Speech (:20095): inference/text-to-speech.md
-          - Image Generation (:20100): inference/image.md
+          - iGPU Backends (:20081–:20083): inference/igpu-backends.md
+          - Voice & Audio (:20090 / :20095): inference/voice-audio.md
           - Validity Gate & Controller Evals: inference/validity-gate-evals.md
-  - Harnesses & LifeOS:
-      - OMP Runtime, Agents & Memory: omp-runtime.md
-      - LifeOS on OMP: lifeos-omp-architecture.md
-      - LifeOS Fresh Install & Upgrade Runbook: lifeos-upgrade-runbook.md
-  - Operations & Roadmap:
-      - Phase Design Playbook: phase-playbook.md
-      - Core Upgrade & Integration Flow: core-upgrade-flow.md
+  - Operator Runbooks & Lifecycle:
       - Live E2E Testing: e2e-testing.md
-      - A2UI Design Note (Phase 7): a2ui-design-note.md
-      - Phase 8 Design Spec: phase8-design-spec.md
-      - Phase 9 Design Spec: phase9-design-spec.md
-      - Phase 10 Design Spec: phase10-design-spec.md
-      - Phase 11 Design Spec: phase11-design-spec.md
-      - Phase 12 Design Spec: phase12-design-spec.md
-      - Phase 13 Design Spec: phase13-design-spec.md
-      - Phase 14 Design Spec: phase14-design-spec.md
+      - Core Upgrade & Packaging Flow: core-upgrade-flow.md
+      - LifeOS Fresh Install & Upgrade Runbook: lifeos-upgrade-runbook.md
+      - Phase Design Playbook: phase-playbook.md
       - History & Decisions: history.md
       - Backlog & TODO: todo.md
+  - Archive:
+      - Phase 14 Design Spec (Active): phase14-design-spec.md
+      - Phase 13 Design Spec: archive/phase13-design-spec.md
+      - Phase 12 Design Spec: archive/phase12-design-spec.md
+      - Phase 11 Design Spec: archive/phase11-design-spec.md
+      - Phase 10 Design Spec: archive/phase10-design-spec.md
+      - Phase 9 Design Spec: archive/phase9-design-spec.md
+      - Phase 8 Design Spec: archive/phase8-design-spec.md

@@ -1,11 +1,11 @@
 # Full Interactive E2E Testing (Antigravity GUI + Principal)
 
-Repeatable live test that proves the whole stack from the principal's point of view (**Cumulative Phases 0–13 Live E2E & Regression Gate**). Antigravity-GUI (`agy`, cloud) drives the MCP spine, while the human principal answers on **Signal**, **GNOME Desktop**, and **`:22085/ui`**. Run it before signing off any change that touches the gateway, MCP servers, sandbox manifests, local inference, Work Board, or Dagu.
+Repeatable live test that proves the whole stack from the principal's point of view (**Cumulative Phases 0–14 Live E2E & Regression Gate**). Antigravity-GUI (`agy`, cloud) drives the MCP spine, while the human principal answers on **Signal**, **GNOME Desktop**, and **`:22085/ui`**. Run it before signing off any change that touches the gateway, MCP servers, sandbox manifests, local inference, Work Board, or Dagu.
 
 Offline gates run first (`make all`, `make docs`); this page covers what only a live system can verify.
 
 > [!IMPORTANT]
-> **Cumulative regression gate:** always run the whole battery (Parts 0 → 12), not just the area you changed. Ask the principal to start a `lifeos` terminal if none is running (Part 3 needs one), and to be at the phone and desktop for Parts 4–12.
+> **Cumulative regression gate:** always run the whole battery (Parts 0 → 14), not just the area you changed. Ask the principal to start a `lifeos` terminal if none is running (Part 3 needs one), and to be at the phone and desktop for Parts 4–14.
 
 ## Test Flow
 
@@ -33,12 +33,12 @@ sequenceDiagram
     P->>GW: Part 9 - Work Items E2E (private_required + non_private cards + harvest)
     GW->>DA: JIT Dispatcher -> plan/build/verify/ship-serial
     P-->>GW: /board promote|ok|ship + Diff2HtmlUI iframe review
-    AG->>GW: Part 10 & 12 - Confined local-inference + Attention Queue + Validity Gate + local-pim + lifeos-ops + Security DAGs
+    AG->>GW: Part 10–14 - Confined inference, Attention, Validity Gate, PIM, Voice WS, Live Trace & AUR mypai-git
 ```
 
 ## Prerequisites
 
-1. Stack up: `systemctl --user is-active mypai.target mypai-io.target mypai-core.target mypai-workflows.target local-inference.target` all `active`, including `mypai-dagu-local.service`, `mypai-dagu-cron.service`, `local-router.service`, `local-chat-strata.service`, `local-tiny.service`, `local-embedding.service`, `local-stt.service`, and `local-tts.service`; `:22085/ui` shows all inline daemon pills green (`Dagu ↗`, `Inference :21080 ↗`, `Pulse :31337 ↗`, `Syncthing :8384 ↗`).
+1. Stack up: `systemctl --user is-active mypai.target mypai-io.target mypai-core.target mypai-workflows.target local-inference.target` all `active`, including `mypai-dagu-local.service`, `mypai-dagu-cron.service`, `local-router.service`, `local-chat-strata.service`, `local-tiny.service`, `local-embedding.service`, `local-fim.service`, `local-stt.service`, and `local-tts.service`; `:22085/ui` shows all inline daemon pills green (`Dagu ↗`, `Inference :21080 ↗`, `Pulse :31337 ↗`, `Syncthing :8384 ↗`).
 2. KeePassXC unlocked; `signal-ctl test` green.
 3. Antigravity started via the `antigravity` wrapper (`mypai` sandbox), `mcp_config.json` servers connected (`local-tools`, `peers`, `principal`, `workflow`).
 4. A terminal `lifeos` (or `omp`) session open; phone with Signal; desktop unlocked.
@@ -234,6 +234,39 @@ Use two disposable git repositories under `scratch/` (e.g., `scratch/e2e-board-l
    - Trigger allowlisted GSConnect Quick Actions (`ping`, `media_pause`) via WebUI System Drawer / `POST /ui/devices/{id}/action`.
    - Verify `SecretCanary.ts` overlay (`tools/lifeos-overlay.ts --apply`) passes `lifeos-security-hygiene.yaml` with zero `E2BIG` and zero false alarms.
    - Verify `mypai-attention` Capture Screen button, `bin/mypai-hotkey-setup --check`, and isolated `make test-pg` (`mypai_gateway_test`).
+
+## Part 14: Phase 14 E2E Battery (WebUI Theme/Telemetry/Live Trace, Silero VAD, Validity Gate Flip, Hotkey, FIM/Zed, PIM & AUR `mypai-git`)
+
+1. **WebUI `System | Light | Dark` Theme, HeaderBar Telemetry & Chat `Live Trace` (`:22085/ui`):**
+
+   - Verify `localStorage['mypai-color-scheme']` defaults to `'system'`, switching `System | Light | Dark` in `HeaderBar` updates both themes cleanly with crisp Light/Dark contrast, reloading produces zero FOUC, and `Content-Security-Policy` keeps `script-src 'self'` unchanged.
+   - Click the HeaderBar `Sessions · N running` (`active_runs`) pill and confirm `SystemDrawer` opens directly on `Sessions` (`Call Tree` / `One-Offs`), while actively running turns/cards/services render vivid emerald/green running indicators across all views.
+   - Toggle **Live Trace** (`Tools & Thinking`, `localStorage['mypai-chat-trace']`) inside `ChatView`, send a multi-tool `principal-chat` prompt, and confirm live `chat_thinking_delta` streaming and secret-scrubbed `chat_tool_status` (`args_preview`, `partial_output`, `result_preview`, `duration_ms`) appear in real time (and clicking **Open Call Tree ↗** opens `SystemDrawer` → `Sessions`).
+
+2. **`artifact_dir` Root Containment & Dictation Cleanup Purge:**
+
+   - Verify `GET /ui/board/cards/{id}/evidence/{pack_id}/diff.html` returns HTTP `403` for any out-of-root or symlink-escaping `artifact_dir`.
+   - Confirm `POST /v1/audio/dictations` (and `SyncthingInboxWatcher` audio drops) succeeds cleanly via `:21080/v1/audio/dictations` with zero legacy `/v1/audio/transcriptions` fallback code path.
+
+3. **Silero VAD (`silero_vad.onnx`) & Live Voice Mode Calibration:**
+
+   - Download `silero_vad.onnx` via `local-download active-models`, restart `local-router`, and confirm Silero ONNX VAD is active (not RMS energy fallback).
+   - Exercise desktop + mobile WebUI Voice Mode (`WS /ui/voice/realtime`) verifying `<250 ms` TTFA, barge-in speech cancellation, GSConnect `media_pause`, and 1-click **Continue in Chat**.
+
+4. **Work-Board Validity Gate Live Calibration & Opt-In Flip:**
+
+   - Inspect `GET /{v1,ui}/board/validity-calibration` (executing real disposable low-risk cards if needed); once low-risk `approve` precision meets `>= 90%` with zero false approves, flip `board.validity_gate.auto_approve_low_risk: true` in `config/gateway.yml`, upgrade `mypai` via `POST /v1/system/upgrade`, and verify a clean low-risk `verify` stage auto-approves while `high`-risk cards remain Principal-gated.
+
+5. **Opt-In GNOME Hotkey (`Super+Shift+A`), Live FIM/Zed & Live PIM Activation:**
+
+   - Install `bin/mypai-hotkey-setup --install` and press `Super+Shift+A` on GNOME to confirm `mypai-attention` opens immediately.
+   - Run `tools/benchmarks/bench_fim.py` and verify live Zed edit predictions via `config/zed/settings.fim.json` against `local-fim` (`:20083`).
+   - Populate `$LIFEOS_CWD/PIM/config/` accounts (via Principal + `session:lifeos-ops`), run `pim-sync-local`, and verify `:22085/ui` `PIM` Agenda/Inbox, calendar reminders, and soft `in_meeting` quiet presence; verify `lifeos-security-hygiene` (`SecretCanary.ts`) passes uninterrupted and stale pins in `$LIFEOS_CWD/AGENTS.md` are trimmed via `session:lifeos-ops`.
+
+6. **AUR `mypai-git` Packaging & Dual-Mode Verification:**
+
+   - Build `submodules/aur-packages/mypai-git/` (`makepkg`), verify `namcap -i PKGBUILD` and `namcap -i mypai-git-*.pkg.tar.zst` pass cleanly with zero `/usr/bin/{omp,agy,claude,codex}` conflicts and zero native `.node`/`.so` runtime blobs inside `web-dist`/`diff-renderer`.
+   - Smoke-test `/usr/bin/*`, `/usr/lib/python*/site-packages/mypai`, and `/usr/share/mypai/*` (`sandbox-ctl render`, `default_web_dist_dir`, `render-diff-html`) inside an isolated temp `$HOME` without disturbing the host dev-repo install.
 
 ## Recording Results
 

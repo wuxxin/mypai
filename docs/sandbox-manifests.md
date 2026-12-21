@@ -1,8 +1,8 @@
 # Sandbox Manifests & `sandbox-ctl`
 
-Reference for the four declarative `sandbox-ctl` v2 manifests ([`mypai.yml`](../mypai.yml), [`signal.yml`](../signal.yml), [`syncthing.yml`](../syncthing.yml), and [`local-inference.yml`](../local-inference.yml)) that define the confined MyPAI runtime, systemd `--user` services, host helpers, wrapper binaries, and desktop entries.
+Reference for the four declarative `sandbox-ctl` v2 manifests (`mypai.yml`, `signal.yml`, `syncthing.yml`, and `local-inference.yml`) that define the confined MyPAI runtime, systemd `--user` services, host helpers, wrapper binaries, and desktop entries.
 
-Typed **Python 3** [`bin/sandbox-ctl`](../bin/sandbox-ctl) reads YAML manifests (`~/.config/systemd/user/<name>.yml`, canonical sources `./mypai.yml`, `./signal.yml`, `./syncthing.yml`, `./local-inference.yml`).
+Typed **Python 3** `bin/sandbox-ctl` reads YAML manifests (`~/.config/systemd/user/<name>.yml`, canonical sources `mypai.yml`, `signal.yml`, `syncthing.yml`, `local-inference.yml`, or `/usr/share/mypai/manifests/<name>.yml` when installed via AUR `mypai-git`).
 
 ## 1. Live v2 Manifest Layout (4-Manifest Fleet)
 
@@ -10,12 +10,12 @@ The full schema reference (every key, systemd knobs, resource limits, secrets, K
 
 | Manifest | `persistent_home` | Slice / Target | Services / Profiles |
 | :--- | :--- | :--- | :--- |
-| [`mypai.yml`](../mypai.yml) | `~/.local/sandbox/mypai` | `mypai.{slice,target}` + `mypai.timer` (`60s`) → `mypai-{io,core,workflows}` | Helpers: `mypai-desktop-bridge`, `mypai-dbus-secrets-proxy`. Services: `mypai-gateway`, `mypai-pulse`, `mypai-dagu`, `mypai-dagu-local`, `mypai-dagu-cron`. Profiles: `antigravity-gui`, `headless-agy`, `local-lifeos`. |
-| [`signal.yml`](../signal.yml) | `~/.local/sandbox/signal-cli` | `mypai-io.{slice,target}` | `mypai-signal-cli` (`:20888` JSON-RPC + SSE). Zero extra host mounts; no `private_basepath` or `secrets_wait_unlock`. |
-| [`syncthing.yml`](../syncthing.yml) | `~/.local/sandbox/syncthing` | `mypai-io.{slice,target}` | `syncthing` (`:8384` UI / `22000` sync; keeps exact unit name `syncthing.service` for GNOME `syncthing@gnome.2nv2u.com` compatibility). Config and state live inside `persistent_home` (`STCONFDIR=$HOME/.config/syncthing`, `STDATADIR=$HOME/.local/state/syncthing`); mounts **only** sync roots (`~/agent-shared`, `~/device`, `~/public`). |
-| [`local-inference.yml`](../local-inference.yml) | `~/.local/sandbox/local-inference` | `local-inference.{slice,target}` | Enabled: `local-router` (`:21080`), `local-chat-strata` (`:20080`), `local-tiny` (`:20081`, `Nanbeige4.3-3B` on iGPU `Vulkan0`), `local-embedding` (`:20082`), `local-stt` (`:20090`), `local-tts` (`:20095`). Disabled by default: `local-rerank` (`:20086`), `local-image` (`:20100`). |
+| `mypai.yml` | `~/.local/sandbox/mypai` | `mypai.{slice,target}` + `mypai.timer` (`60s`) → `mypai-{io,core,workflows}` | Helpers: `mypai-desktop-bridge`, `mypai-dbus-secrets-proxy`. Services: `mypai-gateway`, `mypai-pulse`, `mypai-dagu`, `mypai-dagu-local`, `mypai-dagu-cron`. Profiles: `antigravity-gui`, `headless-agy`, `local-lifeos`. |
+| `signal.yml` | `~/.local/sandbox/signal-cli` | `mypai-io.{slice,target}` | `mypai-signal-cli` (`:20888` JSON-RPC + SSE). Zero extra host mounts; no `private_basepath` or `secrets_wait_unlock`. |
+| `syncthing.yml` | `~/.local/sandbox/syncthing` | `mypai-io.{slice,target}` | `syncthing` (`:8384` UI / `22000` sync; keeps exact unit name `syncthing.service` for GNOME `syncthing@gnome.2nv2u.com` compatibility). Config and state live inside `persistent_home` (`STCONFDIR=$HOME/.config/syncthing`, `STDATADIR=$HOME/.local/state/syncthing`); mounts **only** sync roots (`~/agent-shared`, `~/device`, `~/public`). |
+| `local-inference.yml` | `~/.local/sandbox/local-inference` | `local-inference.{slice,target}` | Enabled: `local-router` (`:21080`), `local-chat-strata` (`:20080`), `local-tiny` (`:20081`, `Nanbeige4.3-3B` on iGPU `Vulkan0`), `local-embedding` (`:20082`), `local-fim` (`:20083`, `Qwen2.5-Coder-1.5B` `f16` KV on `Vulkan0`), `local-stt` (`:20090`, CPU `sherpa-onnx`), `local-tts` (`:20095`, CPU `kokoro-onnx`). Disabled by default: `local-rerank` (`:20086`), `local-image` (`:20100`). |
 
-Top-level keys used by [`mypai.yml`](../mypai.yml):
+Top-level keys used by `mypai.yml`:
 
 | Key | Purpose in mypai |
 | :--- | :--- |
@@ -25,10 +25,10 @@ Top-level keys used by [`mypai.yml`](../mypai.yml):
 | `slices` | `mypai` parent plus `mypai-io`, `mypai-core`, `mypai-workflows` envelopes (`cpu_weight`, `memory_high`, `memory_max`). |
 | `targets` | `mypai.target` plus per-layer targets; `startup_delay: 60s` generates `mypai.timer` so KeePassXC unlocks first. |
 | `general` | Deny-by-default baseline inherited by services, profiles, and wrappers: `capabilities` (only `network: true`), `mounts` (`~/agent-shared`, `/data/download`, `~/public`; **no** `private: [lifeos]` and **no** real-`$HOME` config/state mounts), `env`, `secrets`. |
-| `helpers` | Unsandboxed host companions (`mypai-desktop-bridge`, `mypai-dbus-secrets-proxy`) running from `~/.local/bin/` with `expose_sockets`; sockets reach a consumer only if it lists the helper in `helpers: [...]`. |
+| `helpers` | Unsandboxed host companions (`mypai-desktop-bridge`, `mypai-dbus-secrets-proxy`) running from `${LAUNCHER_BIN_DIR}` (`/usr/bin` in system-package mode or `~/.local/bin` in dev-repo mode) with `expose_sockets`; sockets reach a consumer only if it lists the helper in `helpers: [...]`. |
 | `services` | Sandboxed daemons (`mypai-gateway`, `mypai-pulse`, `mypai-dagu`, `mypai-dagu-local`, `mypai-dagu-cron`). |
 | `profiles` | Named run profiles (`antigravity-gui`, `headless-agy`, `local-lifeos` — where `local-lifeos` explicitly adds `mounts.private: [lifeos]`). |
-| `hooks` | Host-side (`host_install` / `host_uninstall`) and sandboxed (`install` / `uninstall`) deployment hooks installing the self-contained runtime (`~/.local/share/mypai/src/mypai`, `~/.local/bin/*`, configs, DAGs) with zero repo-path lookups at runtime. |
+| `hooks` | Host-side (`host_install` / `host_uninstall`) and sandboxed (`install` / `uninstall`) deployment hooks supporting both dev-repo (`~/.local/share/mypai/src/mypai`, `~/.local/bin/*`, fail-fast `bun` `web-dist` build) and system-package (`/usr/share/mypai`, user-scoped `~/.local/bin/{omp,agy,claude,codex}` wrappers only) modes. |
 | `wrapper` | Binaries replaced by `~/.local/bin/<name>` symlinks to `sandbox-ctl` (`antigravity`; while `omp-call`, `agy-call`, `llm-call`, `local-media`, thin outer wrappers `omp` / `agy` / `lifeos`, and `workflow-{approval,inform}` are deployed to `~/.local/bin/` via hooks). |
 | `desktop` | Generated `.desktop` entries. |
 
@@ -53,20 +53,21 @@ All four manifests explicitly declare every `sandbox-ctl` capability under `gene
 | **`syncthing.yml` (`syncthing`)** | `false` | `false` | `false` | `false` | `false` | `false` | **0** (`persistent_home: ~/.local/sandbox/syncthing`; sync roots `~/agent-shared`, `~/device`, `~/public` only) |
 | **`local-inference.yml` (`local-router`, `local-tts`)** | `false` | `false` | `false` | `false` | `false` | `false` | **0** (CPU-only; RO config / model tree) |
 | **`local-inference.yml` (`local-chat-strata`)** | `false` | **`true`** | **`true`** | `false` | `false` *(marker dir `$XDG_RUNTIME_DIR/local-inference` only)* | `false` | **0** (RO `/opt/rocm` + `/data/public/machine-learning`) |
-| **`local-inference.yml` (`local-tiny`, `local-embedding`, `local-stt`, `local-rerank`, `local-image`)** | `false` | **`true`** | `false` | `false` | `false` | `false` | **0** (RO `/data/public/machine-learning`) |
+| **`local-inference.yml` (`local-tiny`, `local-embedding`, `local-fim`, `local-rerank`, `local-image`)** | `false` | **`true`** | `false` | `false` | `false` | `false` | **0** (RO `/data/public/machine-learning`) |
 
-### `local-tiny` (`:20081`, iGPU Utility & Judge Server)
+### Confined iGPU `Vulkan0` Services (`:20081`–`:20083`)
 
-[`local-inference.yml`](../local-inference.yml) enables `local-tiny` (`enabled: true`) on iGPU `Vulkan0`:
+`local-inference.yml` runs three auxiliary `llama-server` services pinned strictly to iGPU `Vulkan0` (`hardware: true`, `ipc_share: false`, `xdg_runtime: false`, `ROCR_VISIBLE_DEVICES=""`, `HIP_VISIBLE_DEVICES=""`, `GGML_VK_VISIBLE_DEVICES="0"`, `0 MiB` dGPU, RO `/data/public/machine-learning`, uniform systemd hardening):
 
-- **Backend:** `/usr/bin/llama-server` on iGPU (`--device Vulkan0`, `--n-gpu-layers 999`) serving `/data/public/machine-learning/models/text/Nanbeige4.3-3B-Q4_K_M.gguf` as `--alias nanbeige4.3-3b` on `127.0.0.1:20081` (`--ctx-size 16384`, `--parallel 2`, `--cache-type-k q8_0 --cache-type-v q8_0`, `--no-jinja --reasoning-budget 0`).
-- **Confinement:** `hardware: true`, `ipc_share: false`, `xdg_runtime: false`, ROCm/KFD hidden (`ROCR_VISIBLE_DEVICES=""`, `HIP_VISIBLE_DEVICES=""`, `GGML_VK_VISIBLE_DEVICES="0"`, `0 MiB` dGPU), read-only `/data/public/machine-learning`, and uniform systemd hardening (`ProtectProc=invisible`, `RestrictNamespaces=yes`, `RestrictSUIDSGID=yes`, `SystemCallArchitectures=native`).
+- **`local-tiny` (`:20081`):** `Nanbeige4.3-3B-Q4_K_M.gguf` (`--ctx-size 16384 --parallel 2 --kv-unified --flash-attn on --cache-type-k q4_0 --cache-type-v q4_0 --jinja --reasoning-format deepseek --reasoning auto --reasoning-budget 0`).
+- **`local-embedding` (`:20082`):** `Qwen3-Embedding-0.6B-Q8_0.gguf` (`--embeddings --pooling last --embd-normalize 2 --ctx-size 8192 --parallel 1 --cache-type-k q4_0 --cache-type-v q4_0`).
+- **`local-fim` (`:20083`):** `qwen2.5-coder-1.5b-instruct-q4_k_m.gguf` (`--alias qwen2.5-coder-fim --ctx-size 8192 --parallel 2 --kv-unified --flash-attn on --cache-type-k f16 --cache-type-v f16`).
 
 ## 3. Kernel Mount Isolation, `syncthing` `persistent_home` & Hardening
 
 ### Explicit `private: [lifeos]` Mounting
 
-`private: [lifeos]` (`~/agent-private/lifeos`) is **removed from `general.mounts`** in [`mypai.yml`](../mypai.yml) so interactive cloud harnesses (`antigravity`, `agy-call`, `omp-call --cloud`), plain `omp`, and Dagu cloud steps never have `~/agent-private/lifeos` mounted in their container namespace.
+`private: [lifeos]` (`~/agent-private/lifeos`) is **removed from `general.mounts`** in `mypai.yml` so interactive cloud harnesses (`antigravity`, `agy-call`, `omp-call --cloud`), plain `omp`, and Dagu cloud steps never have `~/agent-private/lifeos` mounted in their container namespace.
 
 It is mounted **explicitly and exclusively** on five entries:
 
@@ -82,7 +83,7 @@ The canonical classification of every Real, Convention, and Irrelevant boundary 
 
 ### `syncthing.yml` `persistent_home` Isolation
 
-[`syncthing.yml`](../syncthing.yml) stores Syncthing's configuration (`$HOME/.config/syncthing`) and database/state (`$HOME/.local/state/syncthing`) directly inside `persistent_home: ~/.local/sandbox/syncthing` with **zero** real-`$HOME` `~/.config/syncthing` or `~/.local/state/syncthing` bind mounts. Only the three explicit sync roots (`~/agent-shared`, `~/device`, `~/public`) are bind-mounted into the container.
+`syncthing.yml` stores Syncthing's configuration (`$HOME/.config/syncthing`) and database/state (`$HOME/.local/state/syncthing`) directly inside `persistent_home: ~/.local/sandbox/syncthing` with **zero** real-`$HOME` `~/.config/syncthing` or `~/.local/state/syncthing` bind mounts. Only the three explicit sync roots (`~/agent-shared`, `~/device`, `~/public`) are bind-mounted into the container.
 
 ### `sandbox-ctl` & Manifest Hardening
 
@@ -91,7 +92,7 @@ The canonical classification of every Real, Convention, and Irrelevant boundary 
 - **Uniform systemd service hardening:** Every daemon service across `mypai.yml`, `signal.yml`, `syncthing.yml`, and `local-inference.yml` enforces `ProtectProc=invisible` (compatible with `omp` `SECCOMP_RET_USER_NOTIF`; never `noaccess`), `RestrictNamespaces=yes`, `RestrictSUIDSGID=yes`, `SystemCallArchitectures=native`, and `InaccessiblePaths=-/run/dbus/system_bus_socket`.
 - **`persistent_home` symlink-escape guards:** `_ensure_mount_target`, `_validate_and_mkdir_under`, and `_safe_target_under` reject `..` components and symlink targets pointing outside `persistent_home` before creating mount points or copying `host_seeds`.
 - **Atomic executable updates & fail-closed install:** `_atomic_copy_exec` writes via temporary file + `fsync` + `os.replace` (`0755`, no-op when `src.resolve() == dst.resolve()`) across `scriptcopy`, `cmd_install`, and `initialize_sandbox`. `cmd_install` aborts immediately (returning non-zero) if any `host_install` or `install` hook fails.
-- **Automated confinement regression suite:** [`tests/unit/test_sandbox_confinement.py`](../tests/unit/test_sandbox_confinement.py) parses all four manifests via `bin/sandbox-ctl` on every CI run (`make all`) and enforces deny-by-default `general.capabilities`, zero real-`$HOME` config/state bind mounts, per-service/profile capability boundaries, zero `xdg_runtime: true` on daemons, uniform systemd hardening, zero unused `private_basepath`/`secrets_wait_unlock`, and zero legacy ghosts.
+- **Automated confinement regression suite:** `tests/unit/test_sandbox_confinement.py` parses all four manifests via `bin/sandbox-ctl` on every CI run (`make all`) and enforces deny-by-default `general.capabilities`, zero real-`$HOME` config/state bind mounts, per-service/profile capability boundaries, zero `xdg_runtime: true` on daemons, uniform systemd hardening, zero unused `private_basepath`/`secrets_wait_unlock`, and zero legacy ghosts.
 
 ## 4. CLI Extensions
 

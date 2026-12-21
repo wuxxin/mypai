@@ -1,6 +1,6 @@
 # Phase 8 Design Specification — Unified Principal I/O, A2UI, Signal JSON-RPC & Multi-Surface Chat
 
-Locked via `/grill-me` against [todo.md](todo.md), [a2ui-design-plan-notes.md](a2ui-design-plan-notes.md), and the live Phase 7 codebase.
+Locked via `/grill-me` against [todo.md](../todo.md), `a2ui-design-plan-notes.md` *(retired)*, and the live Phase 7 codebase.
 
 ---
 
@@ -138,7 +138,7 @@ Landed once at the start of `M1` before parallel `/swarm` waves. Idempotent in-p
   2. `{"type": "session", "session": "principal-chat", "prompt": "...", "session_id": null, "quote_original": true}` — send turn/follow-up to a gateway named session (default `principal-chat`, waking on demand) or active `daemon.sock` peer (`session_id`).
   3. `{"type": "workflow", "workflow": "<name>", "params": {}}` — start a new workflow run via `DaguWorkflowRunner`.
   4. `{"type": "callback", "callback_url": "dagu://...|http://127.0.0.1:...", "payload": {}}` — SSRF-guarded callback identical to `approvals`.
-- **`tier="work_complete"` switch:** Defaults to `routing.work_complete_enabled: true` in [gateway.yml](../config/gateway.yml), toggleable live in `:22085/ui` (persisted in `principal_gateway_state`). When OFF, `tier="work_complete"` informs still persist into `principal_informs` with `delivery_status="suppressed"` (visible in WebUI feed & restart context) without pushing to Desktop or Signal.
+- **`tier="work_complete"` switch:** Defaults to `routing.work_complete_enabled: true` in `config/gateway.yml`, toggleable live in `:22085/ui` (persisted in `principal_gateway_state`). When OFF, `tier="work_complete"` informs still persist into `principal_informs` with `delivery_status="suppressed"` (visible in WebUI feed & restart context) without pushing to Desktop or Signal.
 - **Response:** `{ok, inform_id, routing_target, routing_reason, delivery_status, attachment_ids, deduplicated}`.
 - **Read / React endpoints:**
   - `POST /v1/informs/{id}/read` (and UI action `mark_inform_read`): sets `read_at`, `read_channel`, closes any GNOME notification via `principal_message_refs`, and triggers Signal read sync (`signal.inform_read_action: edit | react | none`, default `edit`).
@@ -172,7 +172,7 @@ One shared reaper & Postgres `LISTEN/NOTIFY` engine (`request_resolved` channel 
 
 - Gateway stores all attachments under `$XDG_STATE_HOME/mypai/attachments/<id>` (50 MiB cap, 14-day default retention for inform/chat, 15-min TTL for unconsumed inbound/uploads) tracked in `principal_attachments`.
 - **WebUI (`:22085/ui`):** `GET /ui/attachments/{id}` (cookie-authenticated, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: sandbox`, inline allowlist for `image/*`, `audio/*`, `video/*`, `Content-Disposition: attachment` for other files); `POST /ui/chat/attachments` (CSRF-guarded multipart upload in `M4`).
-- **Host Desktop Bridge:** `GET /v1/attachments/{id}` accepts `callback.token` (and bearer token). Gateway sends `attachment_ids` + `preview_attachment_id` (when 1 image) in `POST /v1/notifications`; host bridge downloads into `$XDG_RUNTIME_DIR/mypai/desktop-bridge/attachments/<id>-<safe_name>` (pruned on close/TTL), passes local path to GNOME `image-path`, and opens with `xdg-open` on click (marking the inform read). Zero new sandbox mounts in [mypai.yml](../mypai.yml).
+- **Host Desktop Bridge:** `GET /v1/attachments/{id}` accepts `callback.token` (and bearer token). Gateway sends `attachment_ids` + `preview_attachment_id` (when 1 image) in `POST /v1/notifications`; host bridge downloads into `$XDG_RUNTIME_DIR/mypai/desktop-bridge/attachments/<id>-<safe_name>` (pruned on close/TTL), passes local path to GNOME `image-path`, and opens with `xdg-open` on click (marking the inform read). Zero new sandbox mounts in `mypai.yml`.
 
 ### E. `UiSurface`, Pillow Card Renderer & GNOME Resident Status Pad (`M2`)
 
@@ -182,7 +182,7 @@ One shared reaper & Postgres `LISTEN/NOTIFY` engine (`request_resolved` channel 
   - `{"action": "submit_surface", "target_kind": "ask" | "approval" | "inform", "target_id": "...", "action_id": "...", "values": {...}}`
   - Validates against stored `UiSurface` schema, returns `409 Conflict` if already resolved/expired, writes `principal_gateway_events` audit row (`source="ui"`, `channel="ui"`).
 - **`<form>` / `<booldeck>` Bridge:** `form_bridge.py` exports `to_ui_surface()` mapping `<booldeck>` → `toggle` list and `<form>` controls → `choice_group`/`text_input`/`toggle`; `PrincipalIoExtension.ts` passes `ui_surface` on structured asks while preserving Libadwaita and Signal fallbacks.
-- **Pillow PNG Renderer (`src/mypai/gateway/card_renderer.py`):** Add `"pillow>=11.0.0"` to [pyproject.toml](../pyproject.toml) (Arch `python-pillow 13.0.0` already installed). Discovers system sans/mono TTF fonts with `ImageFont.load_default(size=...)` fallback. Renders `UiSurface` cards (`720px` wide) and compact status-pad / link-preview cards (`540px` wide) in the `:22085/ui` dark palette.
+- **Pillow PNG Renderer (`src/mypai/gateway/card_renderer.py`):** Add `"pillow>=11.0.0"` to `pyproject.toml` (Arch `python-pillow 13.0.0` already installed). Discovers system sans/mono TTF fonts with `ImageFont.load_default(size=...)` fallback. Renders `UiSurface` cards (`720px` wide) and compact status-pad / link-preview cards (`540px` wide) in the `:22085/ui` dark palette.
 - **Native GNOME Resident Status Pad:** Enabled via `presence.status_pad_enabled: true` (persisted toggle in `principal_gateway_state`). Uses `urgency=0` (low), `resident=true`, `expire_timeout=0`, `replaces_id` (stored in `principal_gateway_state`), Pillow badge card via `image-path`, and 3 buttons (`Open UI`, `Unpark / Review`, `DND Toggle`). Debounced `1.5s` on state-tuple changes only; if user dismisses (`reason == 2`), stays dismissed until next meaningful state change or UI toggle.
 
 ### F. Pure `signal-cli` JSON-RPC (`:20888`) & Rich Sync (`M3`)
@@ -190,7 +190,7 @@ One shared reaper & Postgres `LISTEN/NOTIFY` engine (`request_resolved` channel 
 - **Retire `mypai-signal-rest-api` (`:20889`) & `SIGNAL_REST_TOKEN`:**
   - `SignalChannel` (`src/mypai/gateway/channels/signal.py`) switches completely to `signal-cli 0.14.10` JSON-RPC (`:20888/api/v1/rpc`) + SSE (`:20888/api/v1/events`): `listAccounts`, `send` (native RFC 2397 `data:<mime>;filename=...;base64,...` attachments, `editTimestamp`, `previewUrl`/`previewTitle`/`previewDescription`/`previewImage`, `voiceNote`, `viewOnce`, `noUrgent`, `quoteTimestamp`/`quoteAuthor`/`quoteMessage`, `textStyle`, `attachmentDimensions`), `sendReaction`, `sendTyping`, `sendReceipt`, `remoteDelete`, `getAttachment`, `sendPollCreate`, `sendPollTerminate`.
   - Add a unit-tested Python UTF-16 Markdown → `textStyle` (`start:length:STYLE`) parser replacing `signal-cli-rest-api`'s `text_mode: "styled"`.
-  - Remove `mypai-signal-rest-api` from [signal.yml](../signal.yml), update [signal-ctl](../bin/signal-ctl), and drop `SIGNAL_REST_TOKEN` from [mypai.yml](../mypai.yml) & `GatewayConfig`.
+  - Remove `mypai-signal-rest-api` from `signal.yml`, update `bin/signal-ctl`, and drop `SIGNAL_REST_TOKEN` from `mypai.yml` & `GatewayConfig`.
 - **Cross-Channel Sync & Disambiguation:**
   - Every outbound Signal `inform`, `ask`, `approval`, and `chat_turn` writes its `sent_ts` into `principal_message_refs`.
   - **In-place edits (`editTimestamp`):** Resolving an approval or ask via UI, Desktop, or `peer-controller` updates the original Signal message in place (`✅ Approved via UI`, `❌ Denied`, `⏱ Expired`).
@@ -208,7 +208,7 @@ One shared reaper & Postgres `LISTEN/NOTIFY` engine (`request_resolved` channel 
 - **Unpolluted Restart Context (`<gateway-context>`):**
   - Strictly ephemeral: never persisted in `principal_chat_turns`, never embedded, and never fed to `_summary_prompt()` / `principal_chat_summaries`.
   - On idle restart, `chat_memory.py` builds `<gateway-context>` with: (1) compact summary/RRF recall, (2) timestamped gateway `inform`/event feed for the last `chat.restart_context_hours` (default `24`, configurable in `gateway.yml`), (3) last principal + assistant turn, and (4) `previous_session_id` (plus optional `previous_session_file`).
-- **History-Recall Skill:** Ship `omp/agent/skills/chat-history-recall/SKILL.md` (enabled in [principal-chat.yml](../omp/agent/principal-chat.yml)): primary lookup via `GET /v1/chat/turns?session_id=<prev>&q=...`, optional secondary fallback to `previous_session_file` JSONL only when raw prior tool outputs are required.
+- **History-Recall Skill:** Ship `omp/agent/skills/chat-history-recall/SKILL.md` (enabled in `omp/agent/principal-chat.yml`): primary lookup via `GET /v1/chat/turns?session_id=<prev>&q=...`, optional secondary fallback to `previous_session_file` JSONL only when raw prior tool outputs are required.
 - **`inform`-to-Chat Handoff:** Replying to an `inform` (via Signal quote, UI "Reply in Chat", or `POST /v1/chat/turns` with `inform_id`) injects the inform's full body + `conversation_seed` into the turn and marks the inform read across all channels.
 
 ---
@@ -236,7 +236,7 @@ flowchart LR
 | **Wave 2C (`M4` Chat)** | `chat.py`, `chat_memory.py`, `chat_forms.py`, `routes/chat.py`, `bin/principal-chat`, `src/mypai/cli/principal_chat.py`, `mypai.yml`, `omp/agent/skills/chat-history-recall/SKILL.md`, `omp/agent/principal-chat.yml`, `tests/unit/test_gateway_chat.py` | **Neon High** |
 | **Wave 2D (`M4` WebUI)** | `ui_assets/js/{chat.js,sse.js,app.js}`, `ui_assets/index.html` (`Chat` tab) | **Hydrogen High** / **Flash** |
 | **Wave 3 (`M3` Signal)** | `channels/{base.py,signal.py}`, `inbound.py`, `inbound_commands.py`, `signal.yml`, `bin/signal-ctl`, `mypai.yml` (drop `SIGNAL_REST_TOKEN` & `mypai-signal-rest-api` deps), `src/mypai/desktop/system_ops.py` (drop `mypai-signal-rest-api.service` from allowlist & `UPGRADE_TARGET_PLAN`), unit tests | **Neon High** |
-| **Closing Gate** | Coordinator-only merge, `make all && make docs`, `POST /v1/system/upgrade` (`target="all"`), full `Phases 0 → 8` verification, update [history.md](history.md) & [todo.md](todo.md) | **Neon High** (Coordinator) |
+| **Closing Gate** | Coordinator-only merge, `make all && make docs`, `POST /v1/system/upgrade` (`target="all"`), full `Phases 0 → 8` verification, update [history.md](../history.md) & [todo.md](../todo.md) | **Neon High** (Coordinator) |
 
 ---
 

@@ -1,40 +1,63 @@
 # MyPAI Infrastructure Documentation
 
-**MyPAI** is a private, local-first Personal AI Assistant running on bare-metal Arch/Manjaro Linux. It integrates **LifeOS** (intent engineering & Digital Assistant), **Oh-My-Pi (`omp`)** (local agent harness), **Antigravity (`agy` / GUI)** (cloud coding harness), local GPU/iGPU inference (`:21080`), declarative sandboxing (`sandbox-ctl` v2), a deterministic **Principal Gateway** (`:22085` + PostgreSQL `:5432` + GNOME Desktop + Signal), and **Dagu** workflows (`:22080`).
+**MyPAI** is a private, local-first Personal AI Assistant running on bare-metal Arch Linux / Manjaro / CachyOS. Its unique value is the **integration layer** unifying **LifeOS** (intent engineering & Digital Assistant), **Oh-My-Pi (`omp`)** (local agent harness), **Antigravity (`agy` / GUI)** (cloud coding harness), confined **local GPU/iGPU/CPU inference** (`:21080`), declarative sandboxing (**`sandbox-ctl` v2**), a deterministic **Principal Gateway** (`:22085` + PostgreSQL `:5432` + Svelte 5 SPA + GNOME Desktop + Signal + GSConnect), and **Dagu** workflows (`:22080`).
 
 ![MyPAI Control Plane](assets/screenshots/control-plane.png)
 
 ---
 
+## Integration Quickstart (AUR `mypai-git` & Dev-Repo Modes)
+
+MyPAI supports two explicit, deterministic install modes with zero implicit magic:
+
+- **AUR System Package (`mypai-git`):** Installs binaries to `/usr/bin/*`, the Python package to `/usr/lib/python*/site-packages/mypai/`, and canonical assets (`manifests/`, `config/`, `skills/`, `plugins/`, `workflows/`, `omp/`, `gemini/`, `omp-extensions/`, `web-dist/`, `diff-renderer/`, `wrappers/`) to `/usr/share/mypai/`. Initialize user services with:
+
+  ```bash
+  local-download active-models
+  sudo strata-sleep-hook install
+  sandbox-ctl system sandbox-sudo.rules install
+  sandbox-ctl secret install
+  sandbox-ctl install local-inference --new-config-from /usr/share/mypai/manifests
+  sandbox-ctl install mypai --new-config-from /usr/share/mypai/manifests
+  sandbox-ctl install signal --new-config-from /usr/share/mypai/manifests
+  sandbox-ctl install syncthing --new-config-from /usr/share/mypai/manifests
+  ```
+
+- **Dev-Repo Checkout (`LAUNCHER_INSTALL_SOURCE`):** Installs editable overrides into `~/.local/bin/*`, `~/.local/share/mypai/{src,web-dist,diff-renderer}`, and `~/.config/{mypai,dagu,systemd/user}` via `./bin/sandbox-ctl scriptcopy` and `./bin/sandbox-ctl install <manifest> --new-config-from .` (taking explicit precedence over `/usr/share/mypai`). Subsequent repo updates deploy via Principal Gateway `POST /v1/system/upgrade`.
+
+---
+
 ## Documentation Map
 
-### Architecture & Host Layout
+### 1. Integration Architecture
 
-- **[System Architecture](architecture.md)** — Whole-system flow, design pillars, security boundaries (Real / Convention / Irrelevant matrix), and component map.
-- **[Diagrams](diagrams.md)** — Mermaid schematics for sandbox layering, execution tiers, gateway routing, `OmpRpcProcess` lifecycle, hybrid RRF, MCP roles, approvals, and Dagu workflows.
-- **[Security & Sandbox Manifests](sandbox-manifests.md)** — `sandbox-ctl` v2 schema (`mypai.yml`, `signal.yml`, `syncthing.yml`, `local-inference.yml`), 4-manifest deny-by-default matrix, and profile isolation.
-- **[Sandbox Engine (`sandbox-ctl`)](sandbox-ctl.md)** — `sandbox-ctl` v2 CLI, capabilities, systemd resource limits, and helper sockets.
-- **[Host Topology, Ports & Installed Files](host-topology.md)** — Data-home contract, unified port map, VRAM allocation, Dagu scheduling, and the Installed-Files Single Source of Truth map.
-- **[Local Inference Stack](inference/index.md)** — `local-router` (`:21080`), Strata `v0.2.33` (`:20080`), `local-tiny` (`:20081`), embeddings, STT, TTS, and image generation.
+- **[System Architecture](architecture.md)** — End-to-end integration flow, design pillars, security boundary matrix (Real / Convention / Irrelevant), and kernel mount isolation.
+- **[Diagrams](diagrams.md)** — Mermaid schematics for sandbox layering, execution tiers, Gateway routing, `OmpRpcProcess`, hybrid RRF, MCP roles, approvals, Dagu hybrid runs, Svelte 5 SPA / PIM / Realtime Voice, and dual-mode AUR/dev resolution.
+- **[Security & Sandbox Manifests](sandbox-manifests.md)** — 4-manifest deny-by-default confinement (`mypai.yml`, `signal.yml`, `syncthing.yml`, `local-inference.yml`), helper socket isolation, and CI confinement assertions.
+- **[Host Topology, Ports & Installed Files](host-topology.md)** — Unified port map, dGPU/iGPU/CPU VRAM budget, GSConnect mobile integration, and the Installed-Files SSOT Map across both dev-repo (`~/.local`) and AUR (`/usr/share/mypai`) layouts.
 
-### Core Subsystems
+### 2. Subsystem Contracts
 
-- **[Services & Dagu Workflows](services.md)** — Layered `mypai-{io,core,workflows}.target` systemd units, host helpers (`mypai-desktop-bridge`, `mypai-dbus-secrets-proxy`), secrets, and Dagu `local`/`cloud` workers.
+- **[Principal Gateway](principal-gateway.md)** — Deterministic I/O hub (`:22085`), Urgency × Channel Attention Contract, Svelte 5 SPA (`System | Light | Dark`, HeaderBar Telemetry, Chat `Live Trace`), Hybrid Work-Board + Validity Gate, zero-LLM PIM privacy split, Realtime Voice WS, and `/system` ops.
+- **[Gateway API & Formatting Reference](gateway-reference.md)** — HTTP/SSE/WS endpoints, `chat_thinking_delta` & `chat_tool_status` SSE events, `active_runs`, `artifact_dir` containment, Signal slash commands, Postgres `001`–`013` schema, and GNOME/Signal formatting rules.
 - **[MCP Spine](mcp-servers.md)** — `local-tools`, `peers`, `principal`, and `workflow` stdio MCP servers and the 4-tier monotonic `PEERS_ROLE` ladder.
-- **[Execution Tiers & CLIs](execution-tiers.md)** — Tier A/B/C calling contract (`omp-call`, `agy-call`, `workflow-approval`, `workflow-inform`) and fail-closed invariants.
-- **[Principal Gateway](principal-gateway.md)** — `mypai-principal-gateway` (`:22085`), Track 2 routing, stateless `peer-controller`, desktop & Signal UX, `principal-chat`, and `/system` ops.
-- **[Gateway API & Formatting Reference](gateway-reference.md)** — Channel-neutral HTTP API (`/v1/{informs,approvals,asks,board,chat,telemetry,system}`), event/status schema, and GNOME/Signal formatting limits.
+- **[Services & Dagu Workflows](services.md)** — 3-layer `mypai-{io,core,workflows}` split, `local-inference.slice`, host bridges, KeePassXC RAM secrets, and Dagu `v2.31.1` 7-queue / 20-DAG workflows.
+- **[Execution Tiers & CLIs](execution-tiers.md)** — Tier A/B/C calling contract (`omp-call`, `agy-call`, `llm-call`, `llm-judge`, `local-media`, `local-pim`, `board-stage`, `workflow-*`) and `X-Client-Id` telemetry.
+- **[Sandbox Engine (`sandbox-ctl`)](sandbox-ctl.md)** — `sandbox-ctl` v2 engine, dual-mode `LAUNCHER_INSTALL_SOURCE` / `/usr/share/mypai` + `${LAUNCHER_BIN_DIR}` resolution, KeePassXC BrowserServer secrets, and systemd/bwrap execution.
+- **[LifeOS on OMP](lifeos-omp-architecture.md)** — `OmpHooksBridge.ts`, `PrincipalIoExtension.ts`, `LoopGuard.ts`, `EphemeralStatus.ts`, `claude-shim`, and 3-layer guard enforcement.
+- **[OMP Runtime & Extensions](omp-runtime.md)** — MyPAI `omp` config layering, specialist roster, shared skills/plugins/commands, `omp_rpc` SDK, Mnemopi memory, `seccomp` tracking, and `daemon.sock` mesh.
+- **[Local Inference Stack](inference/index.md)** — [`Router (:21080)`](inference/router.md) · [`Chat & Strata (:20080)`](inference/chat-strata.md) · [`iGPU Backends (:20081–:20083)`](inference/igpu-backends.md) · [`Voice & Audio (:20090 / :20095)`](inference/voice-audio.md) · [`Validity Gate Evals`](inference/validity-gate-evals.md).
 
-### Harnesses & LifeOS
+### 3. Operator Runbooks & Lifecycle
 
-- **[OMP Runtime, Agents & Memory](omp-runtime.md)** — `omp` runtime layering, specialist subagents, shared skills/plugins/commands, `omp_rpc` SDK, and Mnemopi memory.
-- **[LifeOS on OMP](lifeos-omp-architecture.md)** — `OmpHooksBridge.ts`, `PrincipalIoExtension.ts`, `claude_shim.py`, and loop/routing guards.
-- **[LifeOS Fresh Install & Upgrade Runbook](lifeos-upgrade-runbook.md)** — Canonical `v10.0.311.1` + Phase 11 fresh install workflow, distribution upgrades, and SHA-256 overlay verification.
+- **[Live E2E Testing](e2e-testing.md)** — Cumulative interactive Principal E2E battery (`Parts 0 → 14`).
+- **[Core Upgrade & Packaging Flow](core-upgrade-flow.md)** — Upstream tracking, `mypai-git` AUR PKGBUILD build/verification, and Gateway `/v1/system/{upgrade,restart}` flow.
+- **[LifeOS Fresh Install & Upgrade Runbook](lifeos-upgrade-runbook.md)** — Fresh LifeOS v10 install, distribution upgrades, and SHA-256 overlay verification.
+- **[Phase Design Playbook](phase-playbook.md)** — `/grill-me` → `M0` → `/swarm` lifecycle and Tier 1/2 security gates.
+- **[History & Decisions](history.md)** — Condensed Phases 0–13 build record and architectural decisions.
+- **[Backlog & TODO](todo.md)** — Phase 14 closeout status and parked backlog.
 
-### Operations & Roadmap
+### 4. Archive
 
-- **[Live E2E Testing](e2e-testing.md)** — Interactive E2E verification battery and cumulative regression gate (`Parts 0 → 10`).
-- **[A2UI Design Note (Phase 7)](a2ui-design-note.md)** — Reserved interactive surface spec for `:22085/ui`.
-- **[Phase 8 Design Spec](phase8-design-spec.md)** · **[Phase 9 Design Spec](phase9-design-spec.md)** · **[Phase 10 Design Spec](phase10-design-spec.md)** — Locked phase specifications.
-- **[History & Decisions](history.md)** — Condensed Phases 0–10 history, architectural decisions, and security hardening record.
-- **[Backlog & TODO](todo.md)** — Phase 11+ polish follow-ups, deferred backlog, and MkDocs/Zensical migration notes.
+- **[Phase 14 Design Spec (Active)](phase14-design-spec.md)** — Active Phase 14 stabilization, AUR packaging, WebUI polish, and docs overhaul contract.
+- **[Archived Design Specs (Phases 8–13)](archive/phase13-design-spec.md)** — [`Phase 8`](archive/phase8-design-spec.md) · [`Phase 9`](archive/phase9-design-spec.md) · [`Phase 10`](archive/phase10-design-spec.md) · [`Phase 11`](archive/phase11-design-spec.md) · [`Phase 12`](archive/phase12-design-spec.md) · [`Phase 13`](archive/phase13-design-spec.md).

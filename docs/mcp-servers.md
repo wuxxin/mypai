@@ -1,6 +1,6 @@
 # MyPAI MCP Servers
 
-MyPAI exposes four Arch-Python stdio MCP servers (the **MCP spine**). Every entrypoint in `bin/` ends in `-mcp`; the `mcpServers` key drops the suffix. All four are configured identically in [`omp/agent/mcp.json`](../omp/agent/mcp.json) (`omp` / `lifeos`) and [`gemini/config/mcp_config.json`](../gemini/config/mcp_config.json) (Antigravity / `agy`), resolved via `PATH` (`~/.local/bin`, importing `mypai` from `~/.local/share/mypai/src`).
+MyPAI exposes four Arch-Python stdio MCP servers (the **MCP spine**). Every entrypoint in `bin/` ends in `-mcp`; the `mcpServers` key drops the suffix. All four are configured identically in `omp/agent/mcp.json` (`omp` / `lifeos`) and `gemini/config/mcp_config.json` (Antigravity / `agy`), resolved via `PATH` (`~/.local/bin` or `/usr/bin`, importing `mypai` from `~/.local/share/mypai/src` or system site-packages).
 
 | Key | Binary | Source | Backend | Tools |
 | :--- | :--- | :--- | :--- | :--- |
@@ -33,10 +33,10 @@ Thin wrappers over the unified OpenAI-compatible `local-router` (`http://127.0.0
 | Tool | Purpose | Backend / Model |
 | :--- | :--- | :--- |
 | `list_media_models` | List models currently served by `local-router` (`/v1/models`) | — |
-| `transcribe_audio` | Speech to text | `whisper-1` (`whisper-server` `:20090`) |
+| `transcribe_audio` | Speech to text | `whisper-1` (`local-stt` `:20090`, CPU `sherpa-onnx`) |
 | `speak_text` | Text to speech | `kokoro` (`:20095`; `af_heart`, `df_victoria`) |
 | `embed_text` | Embeddings | `qwen3-embedding` (`:20082`, 1024-dim) |
-| `generate_image` | Image generation | `z-image-turbo` (`:20100`, on demand) |
+| `generate_image` | Image generation | `z-image-turbo` (`:20100`, on-demand, disabled by default) |
 | `extract_document` | Extract clean text/tables/metadata from PDF, Office, HTML, email, archives, or scanned docs (auto-spills large outputs to `~/.cache/mypai-media/`) | Local `/usr/bin/xberg` CLI (pure-Rust formats + system Tesseract OCR) |
 
 ## `peers` (`peers-mcp`)
@@ -66,13 +66,13 @@ Cross-session visibility, steering, and delegation. Eager-connects to `~/.omp/ru
 | `coordinator` | Yes | Yes | Yes | No |
 | `admin` | Yes | Yes | Yes | Yes |
 
-- **Role assignments:** Interactive `antigravity` GUI (`--role=admin` in [`gemini/config/mcp_config.json`](../gemini/config/mcp_config.json)) and interactive `omp` / `lifeos` terminals (`PEERS_ROLE=admin` exported by `omp-call`) = `admin`; `principal-chat` = `coordinator` (`peers_role: coordinator` in [`config/gateway.yml`](../config/gateway.yml)); spawned `lifeos-rpc` workers = `peer` (while gateway policy delegation `routing.controller:` `peer-controller` runs stateless one-shot via `omp-call --local --lifeos --ephemeral`).
+- **Role assignments:** Interactive `antigravity` GUI (`--role=admin` in `gemini/config/mcp_config.json`) and interactive `omp` / `lifeos` terminals (`PEERS_ROLE=admin` exported by `omp-call`) = `admin`; `principal-chat` = `coordinator` (`peers_role: coordinator` in `config/gateway.yml`); `session:lifeos-ops` and spawned `lifeos-rpc` workers = `peer` (while gateway policy delegation `routing.controller:` `peer-controller` runs stateless one-shot via `omp-call --local --lifeos --ephemeral`).
 - **Fail-closed `limited` & role guards:**
 
   - `spawn_peer("lifeos-rpc")` and `send_peer` to `session:<name>` require `peer` or higher (`limited` is rejected).
   - `send_peer` to live mesh PIDs (`pid:<N>`) fails closed under `limited` whenever peer metadata is missing (`peer_info is None`), lacks a `cwd`, points outside `~/agent-shared` (including `~/agent-private/*`), or carries a `lifeos` title.
   - `abort_peer` / `stop_peer` are always allowed for workers spawned by the caller itself; gateway sessions (`session:<name>`) and running Dagu workflows (`dagu:<dag>/<run>`) require `coordinator` or `admin`; `stop_peer("pulse")` and external OS PIDs (`pid:<N>`) require `admin`. Dagu run listing uses the numeric filter `status=1`.
-- **CLI equivalents for headless & workflow callers:** Direct single-shot and workflow runs use [`bin/omp-call`](../bin/omp-call) (`--local|--cloud [--lifeos] --ephemeral|--workflow`), [`bin/agy-call`](../bin/agy-call) (`--ephemeral|--workflow`), [`bin/llm-call`](../bin/llm-call), and [`bin/local-media`](../bin/local-media) instead of `peers-mcp:run_once`; see [Execution Tiers](execution-tiers.md) and [Services](services.md#workflow-helpers).
+- **CLI equivalents for headless & workflow callers:** Direct single-shot and workflow runs use `bin/omp-call` (`--local|--cloud [--lifeos] --ephemeral|--workflow`), `bin/agy-call` (`--ephemeral|--workflow`), `bin/llm-call`, and `bin/local-media` instead of `peers-mcp:run_once`; see [Execution Tiers](execution-tiers.md) and [Services](services.md#workflow-helpers).
 - **Real vs. Convention on cloud ↔ local `lifeos` collaboration:** Kernel mount isolation (**Real** boundary) removes `~/agent-private/lifeos` from `antigravity`, `agy-call`, `omp-call --cloud`, and plain `omp` — cloud agents cannot read private LifeOS files directly. Cloud ↔ local `lifeos` collaboration via `peers-mcp` is a **Convention** boundary: `antigravity` runs with `--role=admin` so it can message live local `lifeos` peers (`session:principal-chat` or interactive `lifeos` terminals), and those local peers (pinned to local `llama.cpp`) return sanitized answers without exposing raw private files.
 
 ## `principal` (`principal-mcp`)
@@ -106,6 +106,6 @@ Proxy for Dagu's built-in MCP (`dagu_read`, `dagu_change`, `dagu_execute`, `dagu
 - Interactive `omp`/`lifeos` and Antigravity load all four servers.
 - Workers (`omp-call --local --ephemeral`, `omp-call --local --lifeos --ephemeral`, `claude-shim`) pin `--only-mcp=local-tools`. An **empty** `--only-mcp=` loads *all* servers, so use `--no-tools` to disable MCP entirely.
 - `agy-call --ephemeral` (and `--workflow`) exports `AGY_EPHEMERAL=1`; `peers-mcp`, `workflow-mcp`, and `principal-mcp` then exit `1` immediately, avoiding 90 s connect hangs and cross-harness recursion. `local-tools` stays usable.
-- Gateway named sessions get their role from `peers_role` in [`config/gateway.yml`](../config/gateway.yml) (`principal-chat` is `coordinator`). Gateway policy delegation (`routing.controller:` `peer-controller`) runs as a stateless one-shot `omp-call --local --lifeos --ephemeral` subprocess with `--tools read,grep,glob` (`0 MiB` retained RAM) rather than a persistent session.
+- Gateway named sessions get their role from `peers_role` in `config/gateway.yml` (`principal-chat` is `coordinator`, `lifeos-ops` is `peer`). Gateway policy delegation (`routing.controller:` `peer-controller`) runs as a stateless one-shot `omp-call --local --lifeos --ephemeral` subprocess with `--tools read,grep,glob` (`0 MiB` retained RAM) rather than a persistent session.
 
 See [Execution Tiers](execution-tiers.md) for the full caller matrix.

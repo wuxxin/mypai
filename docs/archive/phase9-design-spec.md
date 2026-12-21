@@ -1,6 +1,6 @@
 # Phase 9 Design Specification — Dagu v2.29.2, Unified Wrappers, Turn Telemetry & Principal Work Board
 
-Locked via `/grill-me` against [todo.md](todo.md), [principal-work-board-plan-notes.md](principal-work-board-plan-notes.md), [phase8-design-spec.md](phase8-design-spec.md), and the live Phase 8 codebase (`540f7bc`).
+Locked via `/grill-me` against [todo.md](../todo.md), `principal-work-board-plan-notes.md` *(retired)*, [phase8-design-spec.md](phase8-design-spec.md), and the live Phase 8 codebase (`540f7bc`).
 
 ---
 
@@ -20,7 +20,7 @@ Extend the Phase 8 RFC 9562 prefixed UUIDv7 scheme (trailing 4-hex random short 
 
 ### Kernel-Isolated Dual Storage Root (Work Board Artifacts)
 
-`/var/lib/mypai/work` (from early draft notes) is replaced with a **kernel-isolated dual root** aligned with our `sandbox-ctl` mount namespaces in [mypai.yml](../mypai.yml):
+`/var/lib/mypai/work` (from early draft notes) is replaced with a **kernel-isolated dual root** aligned with our `sandbox-ctl` mount namespaces in `mypai.yml`:
 
 | Card Lane | Artifact & Worktree Root | Mounted Sandboxes | Isolation Guarantee |
 | :--- | :--- | :--- | :--- |
@@ -47,7 +47,7 @@ Per-card directory layout (identical under both roots):
 
 ### Engine-Neutral Provenance & Full `:21080` `X-Client-Id` Attribution (`M1`)
 
-- **Workflow provenance normalization:** Update [bin/workflow-inform](../bin/workflow-inform) and [bin/workflow-approval](../bin/workflow-approval) from `dagu:*` to engine-neutral labels:
+- **Workflow provenance normalization:** Update `bin/workflow-inform` and `bin/workflow-approval` from `dagu:*` to engine-neutral labels:
   - `MYPAI_CALLER_SOURCE="$$/workflow"`
   - `--source "workflow:${dag_name}"`
   - `MYPAI_SESSION_ID="workflow:${dag_name}:${dag_run_id}"`
@@ -58,12 +58,12 @@ Per-card directory layout (identical under both roots):
 
 | Client ID | Callers & Mechanism |
 | :--- | :--- |
-| **`omp`** | Default `MYPAI_ROUTER_CLIENT_ID: omp` in [mypai.yml](../mypai.yml) `general.env`; [omp/agent/models.yml](../omp/agent/models.yml) sets `headers: { x-client-id: MYPAI_ROUTER_CLIENT_ID }` (replacing hardcoded `oh-my-pi`). |
+| **`omp`** | Default `MYPAI_ROUTER_CLIENT_ID: omp` in `mypai.yml` `general.env`; `omp/agent/models.yml` sets `headers: { x-client-id: MYPAI_ROUTER_CLIENT_ID }` (replacing hardcoded `oh-my-pi`). |
 | **`lifeos`** | `omp-call --local --lifeos`, `claude-shim`, and `codex-shim` export `MYPAI_ROUTER_CLIENT_ID=lifeos`. |
-| **`dagu`** | `mypai-dagu*` / [workflows/dagu/base.yaml](../workflows/dagu/base.yaml) export `MYPAI_ROUTER_CLIENT_ID=dagu`; `llm-call --local` and `local-media` send `X-Client-Id` from `--client-id` or `$MYPAI_ROUTER_CLIENT_ID`. |
-| **`mypai`** | [src/mypai/gateway/media.py](../src/mypai/gateway/media.py) (STT/TTS) and [src/mypai/gateway/chat_memory.py](../src/mypai/gateway/chat_memory.py) (embeddings) send `X-Client-Id: mypai`; [sessions.py](../src/mypai/gateway/sessions.py) (`principal-chat`) and [delegation.py](../src/mypai/gateway/delegation.py) (`peer-controller`) export `MYPAI_ROUTER_CLIENT_ID=mypai` to child processes. |
-| **`pulse`** | [src/omp-lifeos-overlay/LIFEOS/PULSE/VoiceServer/voice.ts](../src/omp-lifeos-overlay/LIFEOS/PULSE/VoiceServer/voice.ts) sends `X-Client-Id: pulse` on `/v1/audio/speech`. |
-| **Inherited (`local-tools-mcp`)** | [src/mypai/mcp/local_tools.py](../src/mypai/mcp/local_tools.py) (`LocalMediaClient`) reads `MYPAI_ROUTER_CLIENT_ID` (default `omp`) and sends `X-Client-Id` on all 4 endpoints (`transcriptions`, `speech`, `embeddings`, `images`). |
+| **`dagu`** | `mypai-dagu*` / `workflows/dagu/base.yaml` export `MYPAI_ROUTER_CLIENT_ID=dagu`; `llm-call --local` and `local-media` send `X-Client-Id` from `--client-id` or `$MYPAI_ROUTER_CLIENT_ID`. |
+| **`mypai`** | `src/mypai/gateway/media.py` (STT/TTS) and `src/mypai/gateway/chat_memory.py` (embeddings) send `X-Client-Id: mypai`; `src/mypai/gateway/sessions.py` (`principal-chat`) and `src/mypai/gateway/delegation.py` (`peer-controller`) export `MYPAI_ROUTER_CLIENT_ID=mypai` to child processes. |
+| **`pulse`** | `src/omp-lifeos-overlay/LIFEOS/PULSE/VoiceServer/voice.ts` sends `X-Client-Id: pulse` on `/v1/audio/speech`. |
+| **Inherited (`local-tools-mcp`)** | `src/mypai/mcp/local_tools.py` (`LocalMediaClient`) reads `MYPAI_ROUTER_CLIENT_ID` (default `omp`) and sends `X-Client-Id` on all 4 endpoints (`transcriptions`, `speech`, `embeddings`, `images`). |
 | **`omp` built-in STT fix** | Patch `packages/ai/src/transcription/openai-transcriptions.ts` in `submodules/aur-packages/oh-my-pi-git` (`headers: { ...model.headers, Authorization: ..., Accept: "application/json" }`) and rebuild/install so `omp` built-in STT forwards `x-client-id` instead of dropping `model.headers`. |
 | **`zed`** | External editor config (`settings.json` provider header `x-client-id: zed`; optional User-Agent fallback when `local-router.py` moves into `mypai` in Phase 10 `M1`). |
 
@@ -74,12 +74,12 @@ Per-card directory layout (identical under both roots):
 ### A. Dagu `2.28.1` → `2.29.2` & 7-Queue Worker Split
 
 - **Package upgrade (Coordinator-only):** Bump `submodules/aur-packages/dagu/PKGBUILD` from `2.28.1` to **`2.29.2`** (Go 1.27.5 security fixes), build, verify `dagu version`, and install.
-- **Disable server-side Connections store:** Explicitly set `experimental_connections: false` in [workflows/dagu/config.yaml](../workflows/dagu/config.yaml) so secrets remain strictly in KeePassXC (`kpxc://` via `sandbox-ctl`) and all LLM/service calls route through our sandboxed wrappers.
-- **Two-worker local split in [mypai.yml](../mypai.yml) (zero cron starvation + physical single-GPU mutex):**
+- **Disable server-side Connections store:** Explicitly set `experimental_connections: false` in `workflows/dagu/config.yaml` so secrets remain strictly in KeePassXC (`kpxc://` via `sandbox-ctl`) and all LLM/service calls route through our sandboxed wrappers.
+- **Two-worker local split in `mypai.yml` (zero cron starvation + physical single-GPU mutex):**
   - **`mypai-dagu-local`** (`--worker.id local-lifeos`, `--worker.labels lane=local,lifeos=true,tier=exec`, `--worker.max-active-runs 1`, `mounts.private: [lifeos]`): Dedicated single-GPU mutex for `exec-local` and `intake-local`.
   - **`mypai-dagu-cron`** *(new service in `mypai-workflows.slice` & `mypai-workflows.target`)* (`--worker.id local-cron`, `--worker.labels lane=local,lifeos=true,tier=cron`, `--worker.max-active-runs 2`, `mounts.private: [lifeos]`): Handles 0-LLM housekeeping crons (`cron-local`) and deterministic 0-LLM `ship-serial` merges/LifeOS memory writes (has both `~/agent-shared` and `~/agent-private/lifeos` without ever blocking `exec-local` GPU runs).
-  - Add `mypai-dagu-cron.service` to [src/mypai/desktop/system_ops.py](../src/mypai/desktop/system_ops.py) service allowlist and `UPGRADE_TARGET_PLAN["mypai"]`.
-- **7-Queue Topology ([workflows/dagu/config.yaml](../workflows/dagu/config.yaml)):** Retire legacy `local` and `cloud` queues cleanly:
+  - Add `mypai-dagu-cron.service` to `src/mypai/desktop/system_ops.py` service allowlist and `UPGRADE_TARGET_PLAN["mypai"]`.
+- **7-Queue Topology (`workflows/dagu/config.yaml`):** Retire legacy `local` and `cloud` queues cleanly:
 
 | Queue | `max_concurrency` | Worker / Coordinator | Assigned DAGs |
 | :--- | :---: | :--- | :--- |
@@ -93,7 +93,7 @@ Per-card directory layout (identical under both roots):
 
 - **Native structural adoption across existing DAGs:**
   - Retire and delete `workflows/dagu/dags/hybrid-coding.yaml` (superseded by Work Board stage DAGs; update tests/docs).
-  - Add shared `defaults:` (retry/timeout hygiene) and `env:` (`MYPAI_ROUTER_CLIENT_ID: "dagu"`) in [workflows/dagu/base.yaml](../workflows/dagu/base.yaml).
+  - Add shared `defaults:` (retry/timeout hygiene) and `env:` (`MYPAI_ROUTER_CLIENT_ID: "dagu"`) in `workflows/dagu/base.yaml`.
   - Add `preconditions:` for input validation (`multimodal-ingest.yaml` and stage DAGs).
   - Add `handler_on.failure:` firing `workflow-inform --tier alert` on scheduled DAGs.
   - Replace **all** raw `http`/`jq` calls to `:21080` and `:22085` across all 10 remaining DAGs (`daily-digest`, `evening-review`, `weekly-review`, `monthly-review`, `multimodal-ingest`, etc.) with `llm-call`, `local-media`, and `workflow-inform --conversation-seed ...`.
@@ -106,14 +106,14 @@ All implementation logic lives under `src/mypai/cli/` with thin executable launc
    - **Flags:** `--local | --cloud` (mutually exclusive, fail-closed), `--model <id>`, `--role <chat|fast|tiny>`, `--runner <agy|omp>` (for `--cloud`, default `agy`), `--system <text>`, `--system-file <path>`, `--prompt-file <path>` (or positional / stdin `-`), `--json-schema <path|json>`, `--image <path>` (repeatable), `--temperature <float>`, `--max-tokens <int>`, `--timeout <sec>`, `--source <str>`, `--parent-call-id <id>`, `--client-id <str>`, `--fallback <text>`, `--json` (structured envelope `{call_id, model, text, parsed?, usage, duration_ms}` instead of raw text).
    - **`--local` path:** Calls `:21080/v1/chat/completions` directly (fast, zero `omp` startup latency), passing `X-Client-Id` and `X-MyPAI-Call-Id`, native `response_format` JSON schema (`json_schema` / fallback validation), and base64 `image_url` blocks.
    - **`--cloud` path:** Delegates to `agy-call --workflow` (or `omp-call --cloud --workflow` when `--runner omp`), forwarding `--json-schema` and `--parent-call-id` so `llm-call` holds zero raw cloud API keys.
-2. **`bin/local-media` (`src/mypai/cli/local_media.py`):** CLI counterpart to `local-tools-mcp`, directly importing and reusing `LocalMediaClient` + `extract_document` (`xberg`) from [src/mypai/mcp/local_tools.py](../src/mypai/mcp/local_tools.py) (zero duplicated HTTP/xberg logic).
+2. **`bin/local-media` (`src/mypai/cli/local_media.py`):** CLI counterpart to `local-tools-mcp`, directly importing and reusing `LocalMediaClient` + `extract_document` (`xberg`) from `src/mypai/mcp/local_tools.py` (zero duplicated HTTP/xberg logic).
    - **Subcommands:** `transcribe <audio> [--model] [--language] [--json]`, `speak <text|-f file|-> [-o <out>] [--voice] [--model] [--format mp3|opus|wav]`, `embed <text|-f file|-> [--model] [--json]`, `image <prompt> [-o <out>] [--model] [--size] [--json]`, `extract <file> [--format markdown|plain|html|djot] [--ocr-lang] [--max-chars] [--json]`, `models [--json]`.
    - Common flags: `--router-url`, `--client-id`, `--source`, `--parent-call-id`, `--timeout`.
    - Upgrades `multimodal-ingest.yaml` to use `local-media extract` for PDFs/Office/HTML/OCR (replacing `head -c 65536`), `local-media transcribe`, `llm-call --local`, `local-media speak`, and `workflow-inform`.
 3. **`bin/codex-shim` (`src/mypai/cli/codex_shim.py` + `src/mypai/cli/shim_common.py`):**
-   - Installed to `~/.local/bin/codex` in both sandbox `install` and `host_install` hooks of [mypai.yml](../mypai.yml).
+   - Installed to `~/.local/bin/codex` in both sandbox `install` and `host_install` hooks of `mypai.yml`.
    - Synthetic `~/.codex/auth.json` (`{"auth_mode":"chatgpt","tokens":{"access_token":"local-router"}}`, mode `0600`): always written inside the sandbox `install` hook (strictly fail-local); seeded in `host_install` only when absent.
-   - Extracts shared `omp -p` invocation, effort mapping, image attachment staging, and JSONL parsing helpers into `src/mypai/cli/shim_common.py` shared with [claude_shim.py](../src/mypai/cli/claude_shim.py).
+   - Extracts shared `omp -p` invocation, effort mapping, image attachment staging, and JSONL parsing helpers into `src/mypai/cli/shim_common.py` shared with `src/mypai/cli/claude_shim.py`.
    - Implements the exact LifeOS `Inference.ts:796-850` `codex exec` CLI surface: `codex exec --model <m> [-c model_reasoning_effort=<e>] --sandbox read-only --skip-git-repo-check --ephemeral --cd <cwd> -o <finalFile> [-i <img>...] -` (stdin prompt), backed by isolated fail-local `omp -p` (`--no-session --no-skills --no-rules --no-title --no-judge --no-spotlight --only-mcp=local-tools --no-extensions --no-context-files --profile=isolated --mode=json`), forcing local `$LIFEOS_TOOLS_MODEL_NAME` (mapping `CROSS_VENDOR.openai*` / cloud prefixes onto local), exporting `MYPAI_ROUTER_CLIENT_ID=lifeos`, writing final assistant output to `-o <finalFile>`, and emitting turn telemetry.
 
 ### C. Ephemeral One-Off Turn Telemetry (`009_phase9_turn_telemetry.sql`)
@@ -244,7 +244,7 @@ Live Phase 8 UI shortcomings identified and fixed in `M1` (with `Work Board` tab
 
 ### A. Interactive `Diff2HtmlUI` Renderer (`tools/diff-renderer/` + `bin/render-diff-html`)
 
-- **Pinned local Bun tool (`tools/diff-renderer/`):** `package.json` + `bun.lock` pinning `diff2html` and `highlight.js`, installed to `$HOME/.local/share/mypai/diff-renderer` by [mypai.yml](../mypai.yml) `install` hook (zero global npm pollution, 100% offline).
+- **Pinned local Bun tool (`tools/diff-renderer/`):** `package.json` + `bun.lock` pinning `diff2html` and `highlight.js`, installed to `$HOME/.local/share/mypai/diff-renderer` by `mypai.yml` `install` hook (zero global npm pollution, 100% offline).
 - **`bin/render-diff-html`:** Reads unified `changes.patch` (stdin or file) and writes a single self-contained `diff.html` with inlined `diff2html.min.css`, `diff2html-ui` bundle, `highlight.js` dark/light styles, file list, word-level inline diffs, collapsible **Viewed** checkboxes, and a live **Side-by-Side ↔ Unified** toggle.
 - **Safe Serving (`GET /ui/board/cards/{id}/evidence/{pack_id}/diff.html`):**
   - Cookie-authenticated, path-traversal-guarded against `board_evidence_packs.artifact_dir`.
@@ -277,7 +277,7 @@ Live Phase 8 UI shortcomings identified and fixed in `M1` (with `Work Board` tab
 
 ### D. Nightly `lifeos-memory-consolidation` Signal Harvesting
 
-- Extend [workflows/dagu/dags/lifeos-memory-consolidation.yaml](../workflows/dagu/dags/lifeos-memory-consolidation.yaml) (running on `mypai-dagu-local`, `queue: exec-local`, which mounts `private: [lifeos]` and holds `PRINCIPAL_GATEWAY_TOKEN`) by inserting a step **`harvest_gateway_signals`** before `synthesize_learning_patterns`:
+- Extend `workflows/dagu/dags/lifeos-memory-consolidation.yaml` (running on `mypai-dagu-local`, `queue: exec-local`, which mounts `private: [lifeos]` and holds `PRINCIPAL_GATEWAY_TOKEN`) by inserting a step **`harvest_gateway_signals`** before `synthesize_learning_patterns`:
   - Invokes `bin/lifeos-signal-harvest` (`src/mypai/cli/signal_harvest.py`).
   - Queries bounded non-ephemeral Gateway history from `:22085` (last 24h `principal_gateway_events` + `board_cards?status=done&since=...`, explicitly excluding ephemeral `principal_turn_telemetry` noise).
   - Writes a compact local Markdown digest to `~/agent-private/lifeos/MEMORY/HARVEST/YYYY-MM-DD.md` so `LearningPatternSynthesis.ts` incorporates cross-harness lessons automatically.
@@ -317,9 +317,9 @@ flowchart LR
 **Principal directive — zero legacy retention:** Remove superseded code, queues, DAGs, wrappers, config keys, UI controls, and compatibility aliases immediately as soon as the replacement lands. Do not keep fallback shims, dual paths, or backwards-compat branches.
 
 - **`M1` purge (remove immediately upon landing replacements):**
-  - Delete `workflows/dagu/dags/hybrid-coding.yaml` and remove legacy `local` / `cloud` queue entries from [workflows/dagu/config.yaml](../workflows/dagu/config.yaml) (and any `hybrid-coding` references/tests/docs).
+  - Delete `workflows/dagu/dags/hybrid-coding.yaml` and remove legacy `local` / `cloud` queue entries from `workflows/dagu/config.yaml` (and any `hybrid-coding` references/tests/docs).
   - Remove all raw `http`/`jq` calls to `:21080` and `:22085` across all remaining DAGs (`daily-digest`, `evening-review`, `weekly-review`, `monthly-review`, `multimodal-ingest`).
-  - Remove hardcoded `x-client-id: oh-my-pi` in [omp/agent/models.yml](../omp/agent/models.yml) in favor of `MYPAI_ROUTER_CLIENT_ID`.
+  - Remove hardcoded `x-client-id: oh-my-pi` in `omp/agent/models.yml` in favor of `MYPAI_ROUTER_CLIENT_ID`.
   - Remove `dagu:` provenance literals in `bin/workflow-inform` and `bin/workflow-approval` (normalize cleanly to `workflow:` with no dual-accept aliases; keep `dagu://` callback URLs).
   - Remove `#autopoll-select`, `#refresh-btn`, old `#tab-activity` / `panel-activity` identifiers, and dead `autoPollTimer` polling logic from `src/mypai/gateway/ui_assets/{index.html,js/app.js}`.
 - **`M2`/`M3` purge (remove immediately upon landing replacements):**

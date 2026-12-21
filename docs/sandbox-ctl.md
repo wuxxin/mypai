@@ -154,8 +154,16 @@ Sets up:
 - the persistent sandbox home directory (`~/.local/sandbox/<app_name>`)
 - the workspace (`~/agent-private/<app_name>`)
 - creates/copies the configuration file (`~/.config/systemd/user/<app_name>.yml`), establishes wrapper symlinks in `~/.local/bin/`, generates the systemd user service unit file, and creates desktop entries.
-- `--new-config-from <path>` accepts a directory path (e.g. `--new-config-from ./`) and searches for `<dir>/<app_name>.yml`, or accepts an explicit file path.
-- Automatically inserts/updates `install_source` and exports `LAUNCHER_INSTALL_SOURCE` across hook scripts, container sessions, and services.
+- `--new-config-from <path>` accepts a directory path (e.g. `--new-config-from ./` or `--new-config-from /usr/share/mypai/manifests`) and searches for `<dir>/<app_name>.yml`, or accepts an explicit file path.
+- Automatically inserts/updates `install_source` and exports `LAUNCHER_INSTALL_SOURCE` and `LAUNCHER_BIN_DIR` across hook scripts, container sessions, and services.
+
+#### Dual-Mode Resolution (`LAUNCHER_INSTALL_SOURCE` / `/usr/share/mypai` & `${LAUNCHER_BIN_DIR}`)
+
+`sandbox-ctl` operates identically across editable dev-repo checkouts and system-wide AUR `mypai-git` installations without implicit fallbacks:
+
+- **Manifest source normalization:** When `--new-config-from` passes `/usr/share/mypai/manifests` (or `/usr/share/mypai/manifests/<app>.yml`), `sandbox-ctl` normalizes `install_source` to `/usr/share/mypai` (the parent asset root containing `config/`, `skills/`, `plugins/`, `workflows/`, `omp/`, `gemini/`, `omp-extensions/`, `web-dist/`, `diff-renderer/`, and `wrappers/`). When `--new-config-from` is omitted and `~/.config/systemd/user/<app>.yml` does not exist yet, `sandbox-ctl` checks `/usr/share/mypai/manifests/<app>.yml` before falling back to its built-in minimal template.
+- **`${LAUNCHER_BIN_DIR}` expansion:** `sandbox-ctl` exports and expands `${LAUNCHER_BIN_DIR}` in manifest `cmd:`, `args:`, `desktop:` `exec:`/`try_exec:`, and hooks — resolving to `/usr/bin` when `install_source == "/usr/share/mypai"` (AUR system-package mode) and `$HOME/.local/bin` in dev-repo mode.
+- **System binary preservation:** When `sandbox-ctl` itself is invoked from `/usr/bin/sandbox-ctl`, `cmd_install` does not overwrite `~/.local/bin/sandbox-ctl`, and generated wrapper stubs resolve `~/.local/bin/sandbox-ctl` if present (dev-repo override) else `/usr/bin/sandbox-ctl`.
 - **Host Seeds (`host_seeds`):** Copies configured relative files from host `$HOME` into the sandbox home (default: `[".gitconfig"]`). Entries can be bare relative paths (copy if missing, preserving sandbox edits) or `{ path: .config/mimeapps.list, overwrite: true }` (refresh from host on every install). Pass `--no-seeds` (`--no-git-config` alias) to skip seeding or `--refresh-seeds` to overwrite all seeded files from the host.
 - **Sandboxed Install Hooks**: Executes all commands listed in `hooks.install` sequentially **inside the sandbox**. Commands execute from first to last (logging warnings if an individual command fails) seeing only the sandboxed filesystem and environment.
 - Use `--no-start` to register files without automatically enabling/starting the service (for services with `enabled: true`).

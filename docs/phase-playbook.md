@@ -65,7 +65,7 @@ Run a focused `/grill-me` design session in a **fresh frontier session** before 
 
 - Interrogate every schema, API route, CLI flag, entity prefix, sandbox capability, trust boundary, and backward-compatibility question with the Principal until zero ambiguities remain.
 - Perform the **upfront Architecture & Trust-Boundary Review** (Step 1 lightweight gate) before any parallel workers begin coding.
-- Record the locked contract in `docs/phaseN-design-spec.md` (following the pattern of [Phase 8](phase8-design-spec.md), [Phase 9](phase9-design-spec.md), [Phase 10](phase10-design-spec.md), and [Phase 11](phase11-design-spec.md)), including:
+- Record the locked contract in `docs/phaseN-design-spec.md` (following the pattern of [Phase 8](archive/phase8-design-spec.md), [Phase 9](archive/phase9-design-spec.md), [Phase 10](archive/phase10-design-spec.md), and [Phase 11](archive/phase11-design-spec.md)), including:
 
     - Locked architectural decisions, schemas, and naming tables.
     - Wave / milestone topology and a **strictly disjoint file-ownership table**.

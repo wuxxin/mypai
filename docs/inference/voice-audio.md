@@ -1,0 +1,94 @@
+# Local Voice & Audio Stack (`local-stt` `:20090`, `local-tts` `:20095`, Dictation & Realtime Voice)
+
+MyPAI's voice pipeline executes speech-to-text, text-to-speech, transcript cleanup, audio briefings, and full-duplex WebUI Realtime Voice **100% locally on CPU (`0 MiB` GPU VRAM)** with `OMP_WAIT_POLICY=PASSIVE` so desktop rendering and dGPU Strata inference stay uncontended.
+
+---
+
+## 1. `local-stt` (`:20090`, CPU `sherpa-onnx` Parakeet-TDT-0.6B-v3)
+
+`local-stt.service` runs `bin/sherpa-stt-ctl --server` (`src/mypai/inference/sherpa_stt_server.py`) inside `local-inference.slice` with `capabilities.hardware: false` (`PrivateDevices=yes`, `PrivateIPC=yes`), `OMP_NUM_THREADS=6`, and `OMP_WAIT_POLICY=PASSIVE`.
+
+- **Model bundle:** `/data/public/machine-learning/models/speech-to-text/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8` (`encoder.int8.onnx`, `decoder.int8.onnx`, `joiner.int8.onnx`, `tokens.txt`), downloaded via `local-download active-models --only stt`.
+- **Capabilities:** Auto-detects and punctuates **25 European languages** (including German `de` and English `en`) at **17–21× real-time** on Ryzen 7 PRO 5750G (`~162–218 ms` on short clips, freeing `~791 MiB` iGPU VRAM compared to the retired `whisper-server`).
+- **3-stage audio decode:** In-process stdlib `wave` for PCM WAV → `python-soundfile` for FLAC/OGG/Opus → `ffmpeg` transcoding to 16 kHz mono `f32le` for `.mp3`, `.m4a`, `.aac`, `.mp4`, `.webm`, `.amr` (such as Signal voice notes).
+- **Valley-RMS auto-chunking:** Splits audio longer than `--max-chunk-seconds` (`30 s`) at the lowest-RMS 50 ms valley in the trailing 5 s window to avoid Conformer attention limits and stitch timestamps cleanly.
+- **Endpoints:** `POST /v1/audio/transcriptions` (`json`, `verbose_json`, `text`, `srt`, `vtt`), `GET /v1/models` (`parakeet-tdt-0.6b-v3`, `parakeet-tdt-v3`, `whisper-1`), and `GET /health`.
+
+```bash
+# Quick CLI and health verification
+sherpa-stt-ctl --check-deps
+curl -sf http://127.0.0.1:20090/health | jq
+```
+
+---
+
+## 2. `local-tts` (`:20095`, CPU `kokoro-onnx` 82M)
+
+`local-tts.service` runs `bin/kokoro-ctl --server` (`src/mypai/inference/kokoro_ctl.py`) inside `local-inference.slice` with `capabilities.hardware: false`, `OMP_NUM_THREADS=8`, and `OMP_WAIT_POLICY=PASSIVE` (`~84 MiB` RSS steady, `~4.6×` real-time, DE WER `0.050`).
+
+- **Model bundle:** `/data/public/machine-learning/models/text-to-speech/kokoro-onnx` (`model.onnx`, `tokenizer.json`, `voices/*.bin`), downloaded via `local-download active-models --only tts`.
+- **Automatic DE/EN routing & defaults (`config/inference/router.yml`):** When `voice` is omitted, `local-router` detects language (`de` → `df_victoria`, `en` → `af_heart`; supports `dm_martin`, `dm_heinrich`, `df_anna`, `df_kerstin`, `af_bella`, `af_sarah`, `bf_emma`, `am_adam`, `am_michael`, `bm_george`, plus OpenAI aliases `alloy`..`shimmer`).
+- **Advanced synthesis features:**
+
+  - **Voice blending:** `"voice": "df_kerstin(0.6)+dm_martin(0.4)"` or `POST /v1/audio/voices/combine`.
+  - **Multi-speaker & pause tags:** `[voice:df_victoria] ... [pause:600ms] [voice:dm_martin] ...` (used by `local-media briefing --style dialogue`).
+  - **Low-latency streaming & compression:** `stream: true` (`pcm`, `<250 ms` TTFA) and pipe-only `wav` / `mp3` / `opus` transcoding in `local-router` (`mp3` used for Signal voice notes; `pcm` 24 kHz used by Realtime Voice).
+
+```bash
+kokoro-ctl --check-deps
+kokoro-ctl --list-voices
+curl -sf http://127.0.0.1:20095/health | jq
+```
+
+---
+
+## 3. Integrated Voice Pipelines (`Dictations`, `Briefings`, `Realtime Voice`)
+
+### 1. Dictation & Cleanup (`POST /v1/audio/dictations`, `local-media dictate`)
+
+`src/mypai/inference/dictation.py` transcribes speech via CPU `sherpa-onnx` (`:20090`) and passes raw text to iGPU `local-tiny` (`:20081`, `nanbeige4.3-3b`, `reasoning_budget=0`) for punctuation, filler removal, and formatting (`style`: `clean | verbatim | notes`, `language`: `en | de | auto`, optional `vocabulary`).
+
+- **Fail-safe guarantee:** If `local-tiny` times out (`15 s`), is offline, or returns empty output, `/v1/audio/dictations` returns `raw_text` as `text` with `cleanup_fallback: true`.
+- **Legacy fallback purged:** Gateway `media.py` calls `:21080/v1/audio/dictations` directly (temporary `404/405/501` legacy fallback removed in Phase 14).
+
+### 2. Audio Briefings (`local-media briefing` & `multimodal-ingest`)
+
+`local-media briefing` summarizes documents or notes with Strata (`qwen3.8-flash-next`, or a passed `--script-file`) into natural spoken `solo` (`df_victoria` / `af_heart`) or `dialogue` (`df_victoria` + `dm_martin` / `af_heart` + `am_adam`) scripts rendered via Kokoro into `mp3` / `opus` / `wav`:
+
+```bash
+local-media briefing --lang de --style solo --input notes.md -o scratch/briefing.mp3
+```
+
+### 3. Bidirectional Realtime Voice (`WS /v1/realtime` ↔ Gateway `WS /ui/voice/realtime`)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor P as Principal (Svelte 5 Chat Voice Mode)
+    participant GW as Gateway WS /ui/voice/realtime (:22085)
+    participant GSC as GSConnect (Bridge D-Bus)
+    participant RT as Router WS /v1/realtime (:21080)
+    participant STT as sherpa-stt (:20090)
+    participant LLM as Strata (:20080)
+    participant TTS as kokoro-ctl (:20095)
+
+    P->>GW: WebSocket upgrade (UI Cookie + same-origin Origin)
+    GW->>GSC: media_pause (if voice.auto_pause_mobile_media=true)
+    GW->>RT: Loopback WS connect + initial session.update (read-only PIM + Attention context)
+    loop Full-Duplex PCM16 16 kHz Audio
+        P->>GW: input_audio_buffer.append (base64 PCM16 16 kHz)
+        GW->>RT: Forward frame (VAD: silero_vad.onnx 512-sample / 32 ms)
+        RT-->>GW: input_audio_buffer.speech_started (cancels active turn on barge-in!)
+        RT->>STT: Committed speech WAV
+        STT-->>RT: Transcript
+        RT->>LLM: Streaming chat completions (max 20 history msgs)
+        LLM-->>RT: Delta -> ClauseChunker
+        RT->>TTS: Clause PCM16 24 kHz stream
+        TTS-->>RT: Audio chunks
+        RT-->>GW: response.audio.delta + transcript deltas -> P
+    end
+```
+
+- **Silero VAD ONNX (`silero_vad.onnx`):** Configured at `/data/public/machine-learning/models/speech-to-text/silero-vad/silero_vad.onnx` (`local-download active-models` fetches it cleanly; if missing, `VoiceActivityDetector` falls back safely to RMS energy VAD).
+- **Auth & CSWSH boundary:** Gateway `WS /ui/voice/realtime` (`src/mypai/gateway/routes/voice.py`) validates both the `mypai_ui_session` cookie and strict same-origin `Origin` before `websocket.accept()`; router `WS /v1/realtime` validates loopback peer IP and loopback `Origin` before `websocket.accept()`.
+- **Instant barge-in & Chat handoff:** New user speech detected by VAD (or client `response.cancel`) cancels active Strata/Kokoro tasks immediately (`response.done` `status: "cancelled"`). WebUI Voice Mode provides a 1-click **Continue in Chat** action forwarding the spoken transcript into `principal-chat`.

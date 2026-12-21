@@ -109,16 +109,16 @@ typecheck: ## Run ty type checker across codebase
 	@$(TY) check bin/ src/mypai/ tests/
 
 ## Documentation Targets (MkDocs)
-docs: buildenv ## Build docs for local file:// browsing
-	@echo "==> Building MkDocs site for local usage..."
+docs: buildenv ## Build docs strictly for local file:// browsing
+	@echo "==> Building MkDocs site strictly for local usage..."
 	@mkdir -p build/docs
-	@$(VENV_BIN)/mkdocs build --no-directory-urls -d build/docs -f mkdocs.yml
+	@$(VENV_BIN)/mkdocs build --strict --no-directory-urls -d build/docs -f mkdocs.yml
 	@echo "Finished. Browse at file://$(CURDIR)/build/docs/index.html"
 
-docs-online-build: buildenv ## Build docs for HTTP serving
-	@echo "==> Building MkDocs site for HTTP serving..."
+docs-online-build: buildenv ## Build docs strictly for HTTP serving
+	@echo "==> Building MkDocs site strictly for HTTP serving..."
 	@mkdir -p build/docs-online
-	@$(VENV_BIN)/mkdocs build -d build/docs-online -f mkdocs.yml
+	@$(VENV_BIN)/mkdocs build --strict -d build/docs-online -f mkdocs.yml
 	@echo "Finished. Serve with: $(PYTHON) -m http.server --directory build/docs-online"
 
 docs-serve: buildenv ## Rebuild and serve docs with autoreload

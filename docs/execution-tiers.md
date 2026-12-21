@@ -67,7 +67,7 @@ All wrapper CLIs (`llm-call`, `local-media`, `omp-call`, `agy-call`, `claude-shi
 - **`--source <str>`** (fallback `$MYPAI_CALLER_SOURCE`): identifies the calling workflow, extension, or interactive command (for example `workflow:daily-digest` or `workflow:verify-local`).
 - **`--parent-call-id <id>`** (fallback `$MYPAI_PARENT_CALL_ID`): links nested sub-calls into a parent → child call tree.
 
-[`src/mypai/cli/telemetry.py`](../src/mypai/cli/telemetry.py) (`TurnTelemetry`) mints a prefixed UUIDv7 `call_id` (`CL-<uuidv7>`), exports `MYPAI_PARENT_CALL_ID=<call_id>` to child subprocesses so nested invocations link automatically, and dispatches **async non-blocking** `start` (`status="running"`) and `finish` (`status="done" | "error"`) UPSERTs to `POST /v1/telemetry/turns` on a daemon thread (`<= 1 s` timeout). Network, timeout, or auth failures are swallowed so telemetry never delays or breaks a caller.
+`src/mypai/cli/telemetry.py` (`TurnTelemetry`) mints a prefixed UUIDv7 `call_id` (`CL-<uuidv7>`), exports `MYPAI_PARENT_CALL_ID=<call_id>` to child subprocesses so nested invocations link automatically, and dispatches **async non-blocking** `start` (`status="running"`) and `finish` (`status="done" | "error"`) UPSERTs to `POST /v1/telemetry/turns` on a daemon thread (`<= 1 s` timeout). Network, timeout, or auth failures are swallowed so telemetry never delays or breaks a caller.
 
 ### Full `:21080` `X-Client-Id` Attribution
 
@@ -75,12 +75,12 @@ Every MyPAI component calling `local-router` (`:21080`) sets an explicit `X-Clie
 
 | Client ID | Callers & Mechanism |
 | :--- | :--- |
-| **`omp`** | Default `MYPAI_ROUTER_CLIENT_ID: omp` in [`mypai.yml`](../mypai.yml) `general.env`; [`omp/agent/models.yml`](../omp/agent/models.yml) sets `headers: { x-client-id: MYPAI_ROUTER_CLIENT_ID }`, and `submodules/aur-packages/oh-my-pi-git` preserves `model.headers` in built-in STT (`packages/ai/src/transcription/openai-transcriptions.ts`). |
+| **`omp`** | Default `MYPAI_ROUTER_CLIENT_ID: omp` in `mypai.yml` `general.env`; `omp/agent/models.yml` sets `headers: { x-client-id: MYPAI_ROUTER_CLIENT_ID }`, and `submodules/aur-packages/oh-my-pi-git` preserves `model.headers` in built-in STT (`packages/ai/src/transcription/openai-transcriptions.ts`). |
 | **`lifeos`** | `omp-call --local --lifeos`, `claude-shim`, and `codex-shim` export `MYPAI_ROUTER_CLIENT_ID=lifeos`. |
-| **`dagu`** | `mypai-dagu`, `mypai-dagu-local`, `mypai-dagu-cron`, and [`workflows/dagu/base.yaml`](../workflows/dagu/base.yaml) export `MYPAI_ROUTER_CLIENT_ID=dagu`; `llm-call --local` and `local-media` send `X-Client-Id` from `--client-id` or `$MYPAI_ROUTER_CLIENT_ID`. |
-| **`mypai`** | [`src/mypai/gateway/media.py`](../src/mypai/gateway/media.py) (STT/TTS) and [`src/mypai/gateway/chat_memory.py`](../src/mypai/gateway/chat_memory.py) (embeddings) send `X-Client-Id: mypai`; [`sessions.py`](../src/mypai/gateway/sessions.py) (`principal-chat`) and [`delegation.py`](../src/mypai/gateway/delegation.py) (`peer-controller`) export `MYPAI_ROUTER_CLIENT_ID=mypai` to child processes. |
-| **`pulse`** | [`src/omp-lifeos-overlay/LIFEOS/PULSE/VoiceServer/voice.ts`](../src/omp-lifeos-overlay/LIFEOS/PULSE/VoiceServer/voice.ts) sends `X-Client-Id: pulse` on `/v1/audio/speech`. |
-| **Inherited (`local-tools-mcp`)** | [`src/mypai/mcp/local_tools.py`](../src/mypai/mcp/local_tools.py) (`LocalMediaClient`) reads `MYPAI_ROUTER_CLIENT_ID` (default `omp`) and sends `X-Client-Id` on all 4 endpoints (`transcriptions`, `speech`, `embeddings`, `images`). |
+| **`dagu`** | `mypai-dagu`, `mypai-dagu-local`, `mypai-dagu-cron`, and `workflows/dagu/base.yaml` export `MYPAI_ROUTER_CLIENT_ID=dagu`; `llm-call --local` and `local-media` send `X-Client-Id` from `--client-id` or `$MYPAI_ROUTER_CLIENT_ID`. |
+| **`mypai`** | `src/mypai/gateway/media.py` (STT/TTS) and `src/mypai/gateway/chat_memory.py` (embeddings) send `X-Client-Id: mypai`; `src/mypai/gateway/sessions.py` (`principal-chat`) and `src/mypai/gateway/delegation.py` (`peer-controller`) export `MYPAI_ROUTER_CLIENT_ID=mypai` to child processes. |
+| **`pulse`** | `src/omp-lifeos-overlay/LIFEOS/PULSE/VoiceServer/voice.ts` sends `X-Client-Id: pulse` on `/v1/audio/speech`. |
+| **Inherited (`local-tools-mcp`)** | `src/mypai/mcp/local_tools.py` (`LocalMediaClient`) reads `MYPAI_ROUTER_CLIENT_ID` (default `omp`) and sends `X-Client-Id` on all 4 endpoints (`transcriptions`, `speech`, `embeddings`, `images`). |
 
 ---
 

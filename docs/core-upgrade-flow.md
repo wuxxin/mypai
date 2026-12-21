@@ -11,7 +11,8 @@ Repeatable operational workflow for tracking upstream releases of our core runti
 | **oh-my-pi (`omp`)** | Custom PKGBUILD (`submodules/aur-packages/oh-my-pi-git/`, `can1357/oh-my-pi`) | `python scripts/update-oh-my-pi-status.py --days 7 --write` | `research/oh-my-pi-status-summary.md` | Patch check → warm-cache `makepkg` → `namcap` → `pacman -U` → `mypai` gateway upgrade |
 | **Strata** | Custom PKGBUILD (`submodules/aur-packages/strata-engine-git-hip/`, `Niko1221/Strata`) | `python scripts/update-strata-status.py --days 7 --write` | `research/strata-status-summary.md` | Snapshot-chain patch regen → `AMDGPU_TARGETS="gfx1030;gfx1100" makepkg -C --nocheck` → `namcap` → `pacman -U` → `local-inference` restart |
 | **Dagu** | AUR `dagu` / local `submodules/aur-packages/dagu/` (`dagu-org/dagu`) | `python scripts/update-dagu-status.py --days 14 --write` | `research/dagu-status-summary.md` | AUR `dagu` (or local `makepkg -C`) → verify embedded Tailwind UI → restart `mypai-dagu*` via gateway |
-| **`ggml` / `llama-cpp` / `whisper-cpp`** | Official Arch `extra` (`ggml`, `ggml-{hip,vulkan,blas}`, `llama-cpp`, `whisper-cpp`) | `python scripts/update-llama-status.py --days 14 --write` | `research/llama-status-summary.md` & [Llama & GGML Usage](inference/llama-usage.md) | `sudo pacman -Syu` → verify `llama-cli --list-devices` → restart `local-tiny`, `local-embedding`, `local-stt` |
+| **`mypai-git` (AUR self-package)** | PKGBUILD (`submodules/aur-packages/mypai-git/`, `wuxxin/mypai`) | `makepkg` + `namcap -i` + isolated FHS staging test | `web-dist` + `diff-renderer` + `/usr/share/mypai` | `makepkg` → `namcap` → `pacman -U` → `sandbox-ctl install <app> --new-config-from /usr/share/mypai/manifests` |
+| **`ggml` / `llama-cpp` / `whisper-cpp`** | Official Arch `extra` (`ggml`, `ggml-{hip,vulkan,blas}`, `llama-cpp`, `whisper-cpp`) | `python scripts/update-llama-status.py --days 14 --write` | `research/llama-status-summary.md` & [Inference Overview](inference/index.md#4-system-ggml-llama-cpp-backend-notes) | `sudo pacman -Syu` → verify `llama-cli --list-devices` → restart `local-tiny`, `local-embedding`, `local-fim` |
 | **Signal (`signal-cli` & `libsignal-client`)** | AUR `libsignal-client` + `signal-cli` (`AsamK/signal-cli`, `signalapp/libsignal`) | `python scripts/update-signal-status.py --days 30 --write` | `research/signal-status-summary.md` | Upgrade `libsignal-client` first → rebuild/upgrade `signal-cli` against matching JNI JAR → restart `mypai-signal-cli` → `signal-ctl test` |
 
 > **LifeOS overlay updates** follow a separate dedicated procedure in the [LifeOS Upgrade Runbook](lifeos-upgrade-runbook.md).
@@ -90,8 +91,14 @@ Audit every breaking item directly against canonical repo files (`omp/agent/`, `
 ### System & AUR-Tracked Packages (`ggml`, `llama-cpp`, `whisper-cpp`, `dagu`)
 
 - Upgrade with `sudo pacman -Syu` (and AUR helper for `dagu`).
-- For `ggml` / `llama-cpp` / `whisper-cpp`, confirm `/usr/lib/ggml/` backends (`ROCm0`, `Vulkan0`, `BLAS`, CPU) with `llama-cli --list-devices` (see [Llama & GGML Usage](inference/llama-usage.md)).
+- For `ggml` / `llama-cpp` / `whisper-cpp`, confirm `/usr/lib/ggml/` backends (`ROCm0`, `Vulkan0`, `BLAS`, CPU) with `llama-cli --list-devices` (see [Inference Overview](inference/index.md#4-system-ggml-llama-cpp-backend-notes)).
 - For `dagu`, verify AUR's `PKGBUILD` includes the Tailwind v4 `source('..')` fix so embedded Web UI CSS is intact before restarting Dagu services.
+
+### MyPAI AUR Package (`submodules/aur-packages/mypai-git/`)
+
+1. **Build & FHS checks:** From `submodules/aur-packages/mypai-git/`, `makepkg` builds the Python wheel (`pyproject.toml`), compiles `web/` with `bun install --frozen-lockfile && bun run build`, and installs pure-JS `tools/diff-renderer` deps (`--production`), packing `/usr/bin/*` (never `omp`/`agy`/`claude`/`codex`), `/usr/lib/python*/site-packages/mypai/`, and `/usr/share/mypai/{manifests,config,skills,plugins,workflows,omp,gemini,omp-extensions,web-dist,diff-renderer,wrappers}`.
+2. **Metadata & lint gates:** Regenerate `.SRCINFO` (`makepkg --printsrcinfo > .SRCINFO`) and verify `namcap -i PKGBUILD` and `namcap -i mypai-git-*.pkg.tar.zst` pass with zero errors.
+3. **Dual-mode upgrade behavior:** On AUR-installed hosts (`LAUNCHER_INSTALL_SOURCE=/usr/share/mypai`), `pacman -U` upgrades system binaries/assets and Gateway `POST /v1/system/upgrade` runs manifest-reinstall-only (updating user configs/units cleanly without git preflight or overwriting `~/.local` dev overrides); on dev-repo hosts, `POST /v1/system/upgrade` runs full `scriptcopy -> install -> restart`.
 
 ---
 

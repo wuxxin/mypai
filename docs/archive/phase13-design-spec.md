@@ -250,7 +250,7 @@ The Coordinator Step 3 → 4 merge gate and the Tier 2 `security-arch-auditor` m
 
 ## 6. Verification & Closing Gate (Cumulative `Phases 0 → 13`)
 
-Before Phase 13 is signed off and archived to [History](history.md):
+Before Phase 13 is signed off and archived to [History](../history.md):
 
 1. **Offline CI:** `make all && make docs` passes with zero format, lint, `ty`, `tsc`, `web-check`, `web-test`, `pytest`, `bridge-test`, or MkDocs warnings.
 2. **Isolated Postgres CI:** `make test-pg` provisions/uses `mypai_gateway_test` cleanly and passes all `live_db` tests without touching the production gateway DB.
@@ -276,4 +276,4 @@ Before Phase 13 is signed off and archived to [History](history.md):
    - WebUI Voice Mode streams audio over `WS /ui/voice/realtime` (`Silero VAD → sherpa-onnx → Strata barge-in → kokoro-ctl` `<250 ms` TTFA), auto-pauses GSConnect phone media when enabled, and hands off transcripts via "Continue in Chat".
    - `geosphere` skill returns live Vienna weather/warnings/AQI; GSConnect Quick Actions (`ping`, `media_pause`) work via WebUI; `mypai-attention` Capture button + optional `bin/mypai-hotkey-setup --check` verified.
 
-6. **Cumulative Regression Gate:** Re-verify all Phases `0 → 12` checks per [Live E2E Testing](e2e-testing.md), update [History](history.md) and [Backlog & TODO](todo.md), and commit cleanly.
+6. **Cumulative Regression Gate:** Re-verify all Phases `0 → 12` checks per [Live E2E Testing](../e2e-testing.md), update [History](../history.md) and [Backlog & TODO](../todo.md), and commit cleanly.

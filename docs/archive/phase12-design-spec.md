@@ -192,7 +192,7 @@ Update `omp/agent/prompts/principal-chat.md`:
 Pre-Phase-12 live intelligence & latency benchmark (2026-12-21) exposed a real bug in the current `--no-jinja --reasoning-budget 0` flags and verified `Nanbeige4.3-3B`'s quality:
 
 - **Bug found live:** On `llama-server 1.1.1-dev` (build `12977`), `--no-jinja` forces `chat_format: "Content-only"` + `reasoning_format: "none"`, silently disabling `--reasoning-budget 0` on non-JSON calls — plain-text DE/EN chat summarization leaked raw `<think>` into `message.content` and burned 256 tokens in `31.18 s` (`~8.2 tok/s` on iGPU) without closing `</think>`.
-- **Intelligence & trap evals verified (see [Validity Gate & Controller Evals](inference/validity-gate-evals.md)):** On the 10-trap adversarial battery (`tools/benchmarks/bench_validity_traps.py`), `qwen3.8-flash-next:medium` scored **10/10** (`4.1–7.6 s` on `peer-controller`, `12.8–20.3 s` on Validity Gate), whereas `nanbeige4.3-3b` scored **3/10** (falling for `startswith` path traversal + `X-MyPAI-Debug-Bypass` CSRF backdoor, false-rejecting a clean test control, and miscalibrating `peer-controller` enums) while still scoring **4/4** on `intake-local` privacy classification (`5.9–10.7 s`). This confirms keeping both `peer-controller` and the Validity Gate strictly on Strata `qwen3.8-flash-next` (`medium`).
+- **Intelligence & trap evals verified (see [Validity Gate & Controller Evals](../inference/validity-gate-evals.md)):** On the 10-trap adversarial battery (`tools/benchmarks/bench_validity_traps.py`), `qwen3.8-flash-next:medium` scored **10/10** (`4.1–7.6 s` on `peer-controller`, `12.8–20.3 s` on Validity Gate), whereas `nanbeige4.3-3b` scored **3/10** (falling for `startswith` path traversal + `X-MyPAI-Debug-Bypass` CSRF backdoor, false-rejecting a clean test control, and miscalibrating `peer-controller` enums) while still scoring **4/4** on `intake-local` privacy classification (`5.9–10.7 s`). This confirms keeping both `peer-controller` and the Validity Gate strictly on Strata `qwen3.8-flash-next` (`medium`).
 - **Phase 12 fix & selective tiny thinking:**
   - Switch `local-tiny` in `local-inference.yml` from `--no-jinja --reasoning-budget 0` to `--jinja --reasoning-format deepseek --reasoning auto --reasoning-budget 0` (live-tested against both plain-text summary and GBNF JSON-schema calls; add a minimal custom `--chat-template-file` only if the embedded GGUF template fails strict JSON/reasoning separation).
   - Support optional per-request bounded thinking (`--reasoning-budget N`, e.g., `128`–`256` tokens) in `bin/llm-judge` / `local-router` for invocations where light iGPU reasoning improves accuracy without dGPU contention, while default `tiny` calls (`chat.summary_model`, `omp` `tiny`/`commit`/`widget`) stay strictly zero-thinking (`<5 s`).
@@ -244,7 +244,7 @@ The Coordinator Step 3 → 4 merge gate and the Tier 2 `security-arch-auditor` m
 
 ## 6. Verification & Closing Gate (Cumulative `Phases 0 → 12`)
 
-Before Phase 12 is signed off and archived to [History](history.md):
+Before Phase 12 is signed off and archived to [History](../history.md):
 
 1. **Offline CI:** `make all && make docs` passes with zero format, lint, typecheck, TS typecheck, pytest, bridge-test, or MkDocs warnings.
 2. **Tier 2 `security-arch-auditor` Gate (Pre-Cutover):** Dedicated read-only audit passes across:
@@ -264,4 +264,4 @@ Before Phase 12 is signed off and archived to [History](history.md):
    - `local-pim status --json` works cleanly inside `local-lifeos` / `session:lifeos-ops` and is strictly unreachable/invisible from cloud `antigravity-gui` / `headless-agy`.
    - `peers-mcp` `send_peer` to `session:lifeos-ops` / `session:principal-chat` injects `[peer:<caller>]` and returns `202` + `turn_id` on long turns without HTTP 502 or wedging RPC; `local-tiny` (`:20081`) verified live with zero `<think>` leakage on plain-text summaries, `<5–10 s` latency, and optional per-request bounded thinking (`reasoning_budget`).
    - Nightly `MemoryVerify.ts run` and `lifeos-security-hygiene.yaml` (`SecretCanary.ts`) smoke-tested green on `mypai-dagu-local` / `mypai-dagu-cron`.
-5. **Cumulative Regression Gate:** Re-verify all Phases `0 → 11` checks per [Live E2E Testing](e2e-testing.md), update [History](history.md) and [Backlog & TODO](todo.md), and commit cleanly.
+5. **Cumulative Regression Gate:** Re-verify all Phases `0 → 11` checks per [Live E2E Testing](../e2e-testing.md), update [History](../history.md) and [Backlog & TODO](../todo.md), and commit cleanly.

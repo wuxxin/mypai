@@ -21,7 +21,7 @@ Phase 11 executes in **three clean stages** under the **High-Throughput Swarm Pr
 | :--- | :--- | :--- |
 | **`M0` — Clean Baseline Checkpoint** | Coordinator (Neon High) | Review & commit the already live-verified pre-reboot binary-upgrade working tree in `submodules/aur-packages` and `mypai` so every `/swarm` worker branches from a spotless commit. |
 | **Wave 1 — 6 Parallel Tracks** | 6 disjoint `workspace: "share"` workers | **T1** Core Upgrades Adoption (Neon High) · **T2** Phase Playbook (Hydrogen High / Flash) · **T3** Telemetry & `local-download` (Neon High) · **T4** LifeOS Upstream Audit & Modular Overlay (Neon High) · **T5** CPU `sherpa-onnx` STT & CPU Embedding (Neon High) · **T6** GSConnect Bridge (Hydrogen High / Neon High). |
-| **Closing Gate & Live Cutover** | Coordinator (Neon High) | Merge all 6 worktrees, run `make all && make docs`, trigger live upgrades via `POST /v1/system/upgrade`, execute `strata-hipblaslt.txt` recalibration against ROCm `100500`, run Principal-approved live LifeOS cutover via local `lifeos` peer (`peers-mcp`), run cumulative Phases 0 → 11 regression gate, archive to [History](history.md), and commit. |
+| **Closing Gate & Live Cutover** | Coordinator (Neon High) | Merge all 6 worktrees, run `make all && make docs`, trigger live upgrades via `POST /v1/system/upgrade`, execute `strata-hipblaslt.txt` recalibration against ROCm `100500`, run Principal-approved live LifeOS cutover via local `lifeos` peer (`peers-mcp`), run cumulative Phases 0 → 11 regression gate, archive to [History](../history.md), and commit. |
 
 ---
 
@@ -29,7 +29,7 @@ Phase 11 executes in **three clean stages** under the **High-Throughput Swarm Pr
 
 ### Track 1 — Core Upgrades Adoption & Status Finalization
 
-Follows [Core Upgrade & Integration Flow](core-upgrade-flow.md) Stage 6 on top of the live-verified pre-reboot binary baseline (`Strata 0.2.36.1`, `oh-my-pi 19.8.6`, `Dagu 2.31.1`, Arch `ggml 1.2.0` / `llama-cpp 1.1.1` / `whisper-cpp 1.9.5`, `signal-cli 0.14.11` / `libsignal-client 0.108.8`, `groonga 16.1.4` / `pgroonga 4.0.4`):
+Follows [Core Upgrade & Integration Flow](../core-upgrade-flow.md) Stage 6 on top of the live-verified pre-reboot binary baseline (`Strata 0.2.36.1`, `oh-my-pi 19.8.6`, `Dagu 2.31.1`, Arch `ggml 1.2.0` / `llama-cpp 1.1.1` / `whisper-cpp 1.9.5`, `signal-cli 0.14.11` / `libsignal-client 0.108.8`, `groonga 16.1.4` / `pgroonga 4.0.4`):
 
 - **Dagu `2.31.1`:**
   - Keep `bin/omp-call` / `bin/llm-call` as the **single canonical runner** (do not introduce a competing Dagu `harness.run` path).
@@ -88,7 +88,7 @@ Create `docs/phase-playbook.md` (linked from `AGENTS.md`, `mkdocs.yml`, and `doc
   - Regenerate `src/omp-lifeos-overlay/canonical-manifest.sha256.json`, update `MANIFEST.md` and `tests/`, and pass `lifeos-overlay.ts --privacy-scan` + `make bridge-test`.
 - **Live Host Cutover (Closing Gate, via local `lifeos` peer + Principal Approval):**
   - Submit an explicit `HIGH-RISK` Principal Approval summarizing the upstream version delta, retired/modularized overlay files, and exact runbook steps.
-  - Upon approval, coordinate via `peers-mcp` with a local `lifeos` peer to execute [LifeOS Upgrade Runbook](lifeos-upgrade-runbook.md) (dereferenced `tar -hzcf` backup of `~/.claude` first → `install.sh` → `InstallAll.ts` → `LinkUser`/`ScaffoldUser`/`Migrate` against `~/agent-private/lifeos` → `mypai` upgrade → `lifeos-overlay.ts --apply`), then verify `make overlay-test` and `make bridge-smoke`.
+  - Upon approval, coordinate via `peers-mcp` with a local `lifeos` peer to execute [LifeOS Upgrade Runbook](../lifeos-upgrade-runbook.md) (dereferenced `tar -hzcf` backup of `~/.claude` first → `install.sh` → `InstallAll.ts` → `LinkUser`/`ScaffoldUser`/`Migrate` against `~/agent-private/lifeos` → `mypai` upgrade → `lifeos-overlay.ts --apply`), then verify `make overlay-test` and `make bridge-smoke`.
 
 ### Track 5 — Lighter CPU `local-stt` (`sherpa-onnx`) & CPU `local-embedding`
 
@@ -117,7 +117,7 @@ Host runs `gnome-shell-extension-gsconnect` inside GNOME Shell (no standalone `k
 
 ## 4. Verification & Closing Gate (Cumulative `Phases 0 → 11`)
 
-Before Phase 11 is signed off and archived to [History](history.md):
+Before Phase 11 is signed off and archived to [History](../history.md):
 
 1. **Offline CI:** `make all && make docs` passes with zero lint/type/test/MkDocs errors.
 2. **Live Rollout:** Apply repo updates via Principal Gateway `POST /v1/system/upgrade` (`target="mypai"` and `target="local-inference"`), recalibrate `config/inference/strata-hipblaslt.txt` against ROCm `100500`, and run Principal-approved LifeOS live cutover via local `lifeos` peer.
@@ -129,4 +129,4 @@ Before Phase 11 is signed off and archived to [History](history.md):
    - `local-download active-models --dry-run` lists exact active production models.
    - `make overlay-test` and `make bridge-smoke` PASS against upgraded LifeOS tree.
    - `signal-ctl test`, Dagu `2.31.1` smoke run (`DAG_FAILED_STEPS` / `fail_on`), and `peers-mcp` `list_peers` PASS.
-4. **Cumulative Regression Gate:** Re-verify Phases `0 → 10` checks per [Live E2E Testing](e2e-testing.md), update [History](history.md) and [Backlog & TODO](todo.md), and commit cleanly.
+4. **Cumulative Regression Gate:** Re-verify Phases `0 → 10` checks per [Live E2E Testing](../e2e-testing.md), update [History](../history.md) and [Backlog & TODO](../todo.md), and commit cleanly.

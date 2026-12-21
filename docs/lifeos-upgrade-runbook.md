@@ -271,7 +271,7 @@ Return to the `mypai` repository root and apply the MyPAI runtime layer, shared 
         bun src/omp-lifeos-overlay/tools/lifeos-diff.ts --check
         ```
 
-    Update [`src/omp-lifeos-overlay/MANIFEST.md`](../src/omp-lifeos-overlay/MANIFEST.md) for any newly diverged, absorbed, or retired files, then remove `/tmp/lifeos-v<VER>*`.
+    Update `src/omp-lifeos-overlay/MANIFEST.md` for any newly diverged, absorbed, or retired files, then remove `/tmp/lifeos-v<VER>*`.
 
 8. **Restart Pulse and verify end-to-end:**
 
@@ -296,7 +296,7 @@ Return to the `mypai` repository root and apply the MyPAI runtime layer, shared 
 
 ## 5. Private User Data Repo Ignore Rules (`USER_DATA_GITIGNORE`)
 
-[`src/omp-lifeos-overlay/skills/LifeOS/Tools/lib/DataHomeGitignore.ts`](../src/omp-lifeos-overlay/skills/LifeOS/Tools/lib/DataHomeGitignore.ts) + [`InstallEngine.ts`](../src/omp-lifeos-overlay/skills/LifeOS/Tools/InstallEngine.ts) are the control of record for `~/agent-private/lifeos/.gitignore`:
+`src/omp-lifeos-overlay/skills/LifeOS/Tools/lib/DataHomeGitignore.ts` + `src/omp-lifeos-overlay/skills/LifeOS/Tools/InstallEngine.ts` are the control of record for `~/agent-private/lifeos/.gitignore`:
 
 - `USER_DATA_GITIGNORE` merges stock v10 rules (including `MEMORY/STATVS/` for the Replay record, `CONFIG/CREDENTIALS/`, `*.env`, `MEMORY/STATE/*` except `!MEMORY/STATE/work.json`, and `MEMORY/WORK/*/*` except `!MEMORY/WORK/*/ISA.md`) with host-specific runtime/log exclusions in `MYPAI_USER_DATA_EXTRA_RULES`.
 - `renderDataHomeGitignore()` prefixes `USER/` onto those rules (keeping global patterns unprefixed and ignoring `.omp/`) to render the data-home-rooted `~/agent-private/lifeos/.gitignore`.

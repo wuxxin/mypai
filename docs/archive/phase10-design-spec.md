@@ -1,6 +1,6 @@
 # Phase 10 Design Specification — Self-Contained `mypai`, Latest Strata, 4-Manifest Tightening, `peers` Split, Model Lineup & Streamlined Voice
 
-Locked via `/grill-me` against [todo.md](todo.md), [AGENTS.md](../AGENTS.md), [phase9-design-spec.md](phase9-design-spec.md), [strata-status-summary.md](../submodules/aur-packages/research/strata-status-summary.md), and the live Phase 9 codebase (`dc2f8bc`).
+Locked via `/grill-me` against [todo.md](../todo.md), `AGENTS.md`, [phase9-design-spec.md](phase9-design-spec.md), `submodules/aur-packages/research/strata-status-summary.md`, and the live Phase 9 codebase (`dc2f8bc`).
 
 ---
 
@@ -12,7 +12,7 @@ All required `sandbox-ctl` and local-inference components move into canonical `m
 
 | Component | Canonical `mypai` Path | Notes |
 | :--- | :--- | :--- |
-| **`sandbox-ctl` Engine** | [`bin/sandbox-ctl`](../bin/sandbox-ctl) | Remains a **standalone single-file Python 3 + PyYAML script** (zero internal `mypai` imports) so `sandbox-ctl scriptcopy` installs it to `~/.local/bin/sandbox-ctl` and host `system_ops.py` executes it cleanly under `python3 -I`. |
+| **`sandbox-ctl` Engine** | `bin/sandbox-ctl` | Remains a **standalone single-file Python 3 + PyYAML script** (zero internal `mypai` imports) so `sandbox-ctl scriptcopy` installs it to `~/.local/bin/sandbox-ctl` and host `system_ops.py` executes it cleanly under `python3 -I`. |
 | **Inference Python Package** | `src/mypai/inference/` | `router.py`, `router_ui.html`, `strata_launcher.py`, `kokoro_ctl.py` *(until M3 winner retirement if PocketTTS wins)*, `download_helper.py`. |
 | **Inference Thin Launchers** | `bin/` | `bin/local-router`, `bin/strata-launcher`, `bin/kokoro-ctl`, `bin/local-download`, `bin/strata-sleep-hook` (all `set -euo pipefail`, 4-space indent, `shellcheck`/`shfmt` clean). |
 | **Declarative Inference Configs** | `config/inference/` | `router.yml`, `strata.json`, `strata-hipblaslt.txt` — synced to `~/.config/mypai/inference/` (single source of truth; zero `.env` or bash-heredoc config generation). |
@@ -24,7 +24,7 @@ All required `sandbox-ctl` and local-inference components move into canonical `m
 ### Scope Adjustments Locked During `/grill-me`
 
 - **Clean-break submodule retirement (`M1`):** Run `git rm submodules/agents-shared` and remove its `.gitmodules` entry right after `M1` absorption & cutover (zero dual-SoT retention). Drop external `*-ctl` wrappers (`hermes`/`ironclaw`/`librefang`/`nanobot`/`nanoclaw`/`picoclaw`/`zeroclaw`), legacy `assistants/local-*.sh` installers, Hindsight `local-memory.sh` + dead `HINDSIGHT_API_URL`, and unused `deep-research-profiles` mounts.
-- **iGPU FIM (`:20083`) deferred to Phase 11+:** Move fast iGPU FIM (`Qwen2.5-Coder` `:20083`) into the `Deferred Backlog` in [todo.md](todo.md).
+- **iGPU FIM (`:20083`) deferred to Phase 11+:** Move fast iGPU FIM (`Qwen2.5-Coder` `:20083`) into the `Deferred Backlog` in [todo.md](../todo.md).
 - **`peers.py` modularization pulled into Phase 10 Wave 2:** Split the 2,234-line `src/mypai/mcp/peers.py` monolith into `src/mypai/mcp/peers/` and deduplicate all 4 `daemon.sock` clients into a shared `src/mypai/omp_mesh.py` module as a completely disjoint parallel slice.
 
 ---

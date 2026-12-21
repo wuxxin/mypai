@@ -9,20 +9,20 @@ The principal talks to MyPAI through three surfaces. Everything routed by the ga
 ```mermaid
 flowchart TD
     subgraph Principal["Principal Surfaces"]
-        Phone["Signal phone<br/>text · voice · image · polls · reactions"]
-        Desk["GNOME desktop<br/>dialogs · notifications"]
-        WebUI["Web UIs<br/>Control Plane :22085/ui · Dagu :22080 · Pulse :31337"]
+        Phone["Signal phone + GSConnect<br/>text · voice · image · polls · reactions · quick actions"]
+        Desk["GNOME desktop<br/>notifications · mypai-attention · mypai-capture"]
+        WebUI["Web UIs<br/>Svelte 5 SPA :22085/ui · Dagu :22080 · Pulse :31337"]
     end
 
     subgraph Host["Host (unsandboxed)"]
         KPXC["KeePassXC + sandbox-ctl<br/>RAM-only %t/sandbox-ctl/*.env"]
-        DB["mypai-desktop-bridge (mypai-io.slice)<br/>presence · dialogs · /system ops · /v1/inference-host"]
+        DB["mypai-desktop-bridge (mypai-io.slice)<br/>presence · GSConnect · dialogs · /system ops · /v1/inference-host"]
         SP["mypai-dbus-secrets-proxy (mypai-core.slice)<br/>org.freedesktop.Secret.* only"]
         PG[("PostgreSQL 18 :5432<br/>pgvector · pgroonga")]
     end
 
     subgraph InfSB["local-inference sandbox (local-inference.yml · ~/.local/sandbox/local-inference · local-inference.slice)"]
-        Inf["local-router :21080 (/v1/events SSE)<br/>Strata :20080 (+ S3 hook) · tiny :20081 (iGPU)<br/>embed :20082 · STT :20090 (iGPU) · TTS :20095 (CPU)"]
+        Inf["local-router :21080 (/v1/events SSE · /v1/audio/dictations · WS /v1/realtime)<br/>Strata :20080 (+ S3 hook) · tiny :20081 · embed :20082 · fim :20083 (iGPU)<br/>sherpa STT :20090 · kokoro TTS :20095 (CPU)"]
     end
 
     subgraph SigSB["signal sandbox (signal.yml · mypai-io.slice · xdg_runtime/dbus: false · extra: [])"]
@@ -89,13 +89,13 @@ flowchart TD
 ## 2. Design Pillars
 
 1. **Lean RAM budget (~170–220 MiB for the whole control plane).** Strata holds the `qwen3.8-flash-next` MoE in RAM and page cache. New daemons must be slim: no Docker, no JVM, no duplicate databases. Gateway chat sessions are on demand (`0 MiB` when idle).
-2. **Strict single-slot dGPU inference + iGPU offload.** `local-router` (`:21080`) fronts dGPU Strata (`:20080`, `v0.2.33`, `concurrency=1`), while `local-tiny` (`:20081`, `Nanbeige4.3-3B` on iGPU `Vulkan0` with ROCm/KFD hidden) offloads `tiny`/`commit`/`widget`/`judge` (`bin/llm-judge`) utility traffic so routine calls never stall active dGPU turns. Cloud work is separated in Dagu (`plan-cloud`/`build-cloud`/`verify-cloud`), and VRAM co-running follows [Host Topology](host-topology.md#4-vram-ram-co-running-allocation-map).
+2. **Strict single-slot dGPU inference + iGPU/CPU offload.** `local-router` (`:21080`) fronts dGPU Strata (`:20080`, `v0.2.36.1`, `concurrency=1`), while iGPU `Vulkan0` (`ROCR_VISIBLE_DEVICES=""` / `HIP_VISIBLE_DEVICES=""`) hosts `local-tiny` (`:20081`, `Nanbeige4.3-3B`), `local-embedding` (`:20082`, `Qwen3-Embedding-0.6B`), and `local-fim` (`:20083`, `Qwen2.5-Coder-1.5B` `f16` KV), and CPU (`OMP_WAIT_POLICY=PASSIVE`) runs `sherpa-onnx` STT (`:20090`) and `kokoro-onnx` TTS (`:20095`). Cloud work is separated in Dagu (`plan-cloud`/`build-cloud`/`verify-cloud`), and VRAM co-running follows [Host Topology](host-topology.md#4-vram-ram-co-running-allocation-map).
 3. **Four dedicated sandboxes + host helpers (`sandbox-ctl` v2).** Interactive harnesses and core services (`omp`, `lifeos`, `agy`, `antigravity`, `omp-call`, `agy-call`, `mypai-gateway`, `mypai-pulse`, `mypai-dagu`, `mypai-dagu-local`, `mypai-dagu-cron`) run in the `mypai` sandbox (`mypai.yml`), where `private: [lifeos]` is excluded from `general.mounts` and mounted explicitly only on `profiles.local-lifeos`, `mypai-gateway`, `mypai-pulse`, `mypai-dagu-local`, and `mypai-dagu-cron`. Signal (`signal.yml`), Syncthing (`syncthing.yml`, config/state inside `persistent_home`), and Local Inference (`local-inference.yml`, `local-inference.{slice,target}`) run in their own deny-by-default minimal sandboxes (`general.capabilities` sets `network: true` only; `xdg_runtime: false` on all daemons; `protect_proc: invisible`). Only the two desktop/keyring bridges (`mypai-desktop-bridge`, `mypai-dbus-secrets-proxy`) stay unsandboxed on the host ([Sandbox Manifests](sandbox-manifests.md)).
-4. **Deterministic gateway first.** Reactions, swipe-replies, slash commands, polls, and attachments never wake an LLM; only plain chat does ([Principal Gateway](principal-gateway.md)).
+4. **Deterministic gateway first.** Reactions, swipe-replies, slash commands, polls, attachments, and read-only PIM projections (`src/mypai/gateway/pim.py`) never wake an LLM; only plain chat or explicit realtime voice does ([Principal Gateway](principal-gateway.md)).
 5. **Four-server MCP spine, no recursion.** Workers get only `local-tools` ([MCP Servers](mcp-servers.md), [Execution Tiers](execution-tiers.md)).
-6. **Dagu owns time and splits local vs. cloud.** All cron and multi-step workflows run in Dagu (`mypai-dagu` coordinator/cloud engine without a `lifeos` mount + `mypai-dagu-local` worker with `private: [lifeos]` and no keyring proxy); Pulse is only the hooks/observability HTTP server ([Services](services.md)).
-7. **Privacy firewall.** `~/agent-private/lifeos` (`USER`, `MEMORY`) is kernel-isolated (`sandbox-ctl` mounts) from cloud harnesses (`antigravity`, `agy-call`, `omp-call --cloud`, `mypai-dagu` cloud steps) and plain `omp`. `peers-mcp` uses a single monotonic 4-tier role ladder (`limited|peer|coordinator|admin`, no `--scope` or `--allow-lifeos-delegate`): interactive `antigravity` GUI and interactive `omp`/`lifeos` terminals run as `admin` (`principal-chat` = `coordinator`), allowing cloud agents to collaborate with live local `lifeos` peers without reading private files directly; gateway policy delegation (`routing.controller:` `peer-controller`) runs stateless one-shot via `omp-call --local --lifeos --ephemeral`. LifeOS sessions pin every model role to local `llama.cpp`. See [Security Boundaries & Local-vs-Cloud Matrix](#4-security-boundaries-local-vs-cloud-matrix).
-8. **One source of truth.** Every config, prompt, and manifest has one canonical home in the repo; live `~/.omp`, `~/.gemini`, `~/.config/{mypai,dagu,systemd/user}` (including `~/.config/mypai/inference/`) and `~/.local/bin` are derived copies deployed by `sandbox-ctl scriptcopy` and `sandbox-ctl install <manifest> --new-config-from .` (or `/system upgrade all`).
+6. **Dagu owns time and splits local vs. cloud.** All cron and multi-step workflows run in Dagu (`mypai-dagu` coordinator/cloud engine without a `lifeos` mount + `mypai-dagu-local` `tier=exec` and `mypai-dagu-cron` `tier=cron` workers with `private: [lifeos]` and no keyring proxy); Pulse is only the hooks/observability HTTP server ([Services](services.md)).
+7. **Privacy firewall.** `~/agent-private/lifeos` (`USER`, `MEMORY`, `PIM`) is kernel-isolated (`sandbox-ctl` mounts) from cloud harnesses (`antigravity`, `agy-call`, `omp-call --cloud`, `mypai-dagu` cloud steps) and plain `omp`. `peers-mcp` uses a single monotonic 4-tier role ladder (`limited|peer|coordinator|admin`): interactive `antigravity` GUI and interactive `omp`/`lifeos` terminals run as `admin` (`principal-chat` = `coordinator`, `lifeos-ops` = `peer`), allowing cloud agents to collaborate with live local `lifeos` peers without reading private files directly; gateway policy delegation (`routing.controller:` `peer-controller`) runs stateless one-shot via `omp-call --local --lifeos --ephemeral`. LifeOS sessions pin every model role to local inference. See [Security Boundaries & Local-vs-Cloud Matrix](#4-security-boundaries-local-vs-cloud-matrix).
+8. **One source of truth & explicit dual-mode packaging.** Every config, prompt, and manifest has one canonical home in the repo; in dev-repo mode (`LAUNCHER_INSTALL_SOURCE`), `sandbox-ctl scriptcopy` and `sandbox-ctl install` deploy derived copies into `~/.local/{bin,share/mypai}` and `~/.config/{mypai,dagu,systemd/user}` (taking precedence over `/usr/share/mypai`), while AUR `mypai-git` system-package mode consumes `/usr/bin/*`, `/usr/lib/python*/site-packages/mypai`, and `/usr/share/mypai/*` cleanly via `${LAUNCHER_BIN_DIR}` ([Host Topology](host-topology.md#installed-files-single-source-of-truth-map)).
 9. **Python governance.** Prefer Arch/AUR packages over `uv` venvs for any Python component; escalate dependency choices before implementing.
 
 ## 3. Component Map
@@ -103,12 +103,12 @@ flowchart TD
 | Area | Component | Page |
 | :--- | :--- | :--- |
 | Sandbox | `sandbox-ctl`, `mypai.yml`, `signal.yml`, `syncthing.yml`, `local-inference.yml` | [Sandbox Manifests](sandbox-manifests.md), [Sandbox Engine](sandbox-ctl.md) |
-| Inference | `local-router` (`:21080`), Strata (`:20080`), `local-tiny` (`:20081`), embed/STT/TTS | [Local Inference](inference/index.md), [Host Topology](host-topology.md) |
+| Inference | `local-router` (`:21080`), Strata (`:20080`), `local-tiny` (`:20081`), embed/FIM/STT/TTS | [Local Inference](inference/index.md), [Host Topology](host-topology.md) |
 | Runtime | `omp` config, `eval`, `omp_rpc`, Mnemopi, mesh | [OMP Runtime](omp-runtime.md) |
 | LifeOS | `OmpHooksBridge.ts`, `claude-shim`, guards, overlay | [LifeOS on OMP](lifeos-omp-architecture.md), [Upgrade Runbook](lifeos-upgrade-runbook.md) |
 | Invocation | Tier A/B/C callers, invariants | [Execution Tiers](execution-tiers.md) |
 | MCP | `local-tools`, `peers`, `principal`, `workflow` | [MCP Servers](mcp-servers.md) |
-| I/O | Gateway, Signal UX, routing, desktop bridge, Syncthing | [Principal Gateway](principal-gateway.md), [Gateway Reference](gateway-reference.md), [A2UI Design Note](a2ui-design-note.md) |
+| I/O | Gateway, Svelte 5 SPA, `UiSurface` (`a2ui/0.8`), Signal UX, PIM, Voice, desktop bridge | [Principal Gateway](principal-gateway.md), [Gateway Reference](gateway-reference.md) |
 | Services | systemd layers, helpers, secrets, DAGs | [Services](services.md) |
 | Host | ports, filesystem, VRAM, scheduling | [Host Topology](host-topology.md) |
 | Diagrams | focused schematics | [Diagrams](diagrams.md) |
@@ -135,7 +135,7 @@ Every boundary in MyPAI is explicitly classified as **Real** (kernel- or auth-en
 
 ### Kernel Mount Isolation, Dagu Split & `peers-mcp` Role Ladder
 
-- **Kernel mount isolation of `~/agent-private/lifeos`:** `private: [lifeos]` is excluded from `general.mounts` in [`mypai.yml`](../mypai.yml). Only `profiles.local-lifeos`, `mypai-gateway`, `mypai-pulse`, `mypai-dagu-local`, and `mypai-dagu-cron` mount `~/agent-private/lifeos`. Inside the sandbox, `omp-call --local --lifeos` checks that `$LIFEOS_CONFIG_DIR` is mounted and fails closed otherwise, while `omp-call --cloud --lifeos` is hard-rejected at argument parsing.
+- **Kernel mount isolation of `~/agent-private/lifeos`:** `private: [lifeos]` is excluded from `general.mounts` in `mypai.yml`. Only `profiles.local-lifeos`, `mypai-gateway`, `mypai-pulse`, `mypai-dagu-local`, and `mypai-dagu-cron` mount `~/agent-private/lifeos`. Inside the sandbox, `omp-call --local --lifeos` checks that `$LIFEOS_CONFIG_DIR` is mounted and fails closed otherwise, while `omp-call --cloud --lifeos` is hard-rejected at argument parsing.
 - **Dagu coordinator (`mypai-dagu`) vs. local workers (`mypai-dagu-local`, `mypai-dagu-cron`):** `mypai-dagu` runs `dagu start-all` plus the gRPC coordinator (`127.0.0.1:50055 --peer.insecure`), mounts `dbus-secrets.sock` for headless cloud `agy-call --workflow` steps, and has neither a `lifeos` mount nor global `LIFEOS_*` passthrough. LifeOS and local-only DAGs/sub-DAGs declare `worker_selector` (`tier: exec` or `tier: cron`, `lane: local, lifeos: "true"`) and dispatch over gRPC to `mypai-dagu-local` (`max-active-runs=1` GPU mutex) or `mypai-dagu-cron` (`max-active-runs=2` for 0-LLM cron & `ship-serial`), both of which mount `private: [lifeos]` and have zero `dbus-secrets-proxy` access.
 - **`peers-mcp` 4-tier monotonic role ladder (`--role` / `PEERS_ROLE`):** Replaces legacy `--scope` and `--allow-lifeos-delegate` with a single monotonic ladder: `limited` < `peer` < `coordinator` < `admin` (see [MCP Servers](mcp-servers.md#trust-roles-role-peers_role)). Interactive `antigravity` GUI and interactive `omp`/`lifeos` terminals run as `admin`, `principal-chat` runs as `coordinator`, and spawned `lifeos-rpc` workers run as `peer` (while `routing.controller:` `peer-controller` runs stateless one-shot via `omp-call --local --lifeos --ephemeral`).
 
