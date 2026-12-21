@@ -250,3 +250,50 @@ export function applyChatSseEvent(
 
   return state;
 }
+
+export interface ChatScrollMemory {
+  pinnedToBottom: boolean;
+  scrollTop: number | null;
+}
+
+export const DEFAULT_CHAT_SCROLL_MEMORY: ChatScrollMemory = {
+  pinnedToBottom: true,
+  scrollTop: null,
+};
+
+/**
+ * Snapshot the Chat timeline scroll position when the user scrolls.
+ * Near the bottom (`<= bottomThreshold`), keep pinned to the latest message so
+ * returning to Chat always lands on the newest turn even if new turns arrive.
+ */
+export function captureChatScroll(
+  scrollTop: number,
+  scrollHeight: number,
+  clientHeight: number,
+  bottomThreshold = 80,
+): ChatScrollMemory {
+  const maxScroll = Math.max(0, scrollHeight - clientHeight);
+  const clampedTop = Math.max(0, Math.min(scrollTop, maxScroll));
+  const distFromBottom = maxScroll - clampedTop;
+  if (distFromBottom <= bottomThreshold) {
+    return { pinnedToBottom: true, scrollTop: null };
+  }
+  return { pinnedToBottom: false, scrollTop: clampedTop };
+}
+
+/**
+ * Resolve the target `scrollTop` when mounting/entering ChatView:
+ * - Default / pinned -> `scrollHeight` (latest message)
+ * - Previously scrolled up -> restore saved `scrollTop` (clamped to scrollable range)
+ */
+export function resolveChatScrollTarget(
+  memory: ChatScrollMemory,
+  scrollHeight: number,
+  clientHeight: number,
+): number {
+  if (memory.pinnedToBottom || memory.scrollTop === null) {
+    return scrollHeight;
+  }
+  const maxScroll = Math.max(0, scrollHeight - clientHeight);
+  return Math.max(0, Math.min(memory.scrollTop, maxScroll));
+}

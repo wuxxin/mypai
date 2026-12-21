@@ -1,6 +1,7 @@
 <script lang="ts">
   import { tick } from 'svelte';
   import { fmtClockTime, renderSafeMarkdown, shortHandle } from '../lib/format';
+  import { resolveChatScrollTarget } from '../lib/reconcile';
   import { appStore } from '../lib/store.svelte';
   import AttachmentGallery from './AttachmentGallery.svelte';
   import VoiceModePanel from './VoiceModePanel.svelte';
@@ -10,20 +11,65 @@
   let voiceModeOpen = $state<boolean>(false);
   let messagesContainer = $state<HTMLDivElement | null>(null);
   let fileInputEl = $state<HTMLInputElement | null>(null);
+  let restoredInitialScroll = false;
+
+  function applySavedOrLatestScroll(): void {
+    const el = messagesContainer;
+    if (!el) return;
+    el.scrollTop = resolveChatScrollTarget(
+      appStore.chatScrollMemory,
+      el.scrollHeight,
+      el.clientHeight,
+    );
+  }
+
+  function handleMessagesScroll(): void {
+    const el = messagesContainer;
+    if (!el || !restoredInitialScroll) return;
+    appStore.saveChatScroll(el.scrollTop, el.scrollHeight, el.clientHeight);
+  }
+
+  async function handleLoadEarlier(): Promise<void> {
+    const el = messagesContainer;
+    const prevHeight = el ? el.scrollHeight : 0;
+    const prevTop = el ? el.scrollTop : 0;
+    await appStore.loadChatTurns({ append: true });
+    await tick();
+    if (messagesContainer && el === messagesContainer) {
+      const delta = messagesContainer.scrollHeight - prevHeight;
+      if (delta > 0) {
+        messagesContainer.scrollTop = prevTop + delta;
+        appStore.saveChatScroll(
+          messagesContainer.scrollTop,
+          messagesContainer.scrollHeight,
+          messagesContainer.clientHeight,
+        );
+      }
+    }
+  }
 
   $effect(() => {
-    const _len = appStore.chatTurns.length;
-    const _stream = appStore.chatStreamingText.length;
-    if (_len >= 0 && _stream >= 0 && messagesContainer) {
+    const loaded = appStore.chatLoaded;
+    const len = appStore.chatTurns.length;
+    const streamLen = appStore.chatStreamingText.length;
+    const el = messagesContainer;
+    if (!el) return;
+
+    if (!restoredInitialScroll) {
+      // Wait for initial chat turns to finish loading before restoring or defaulting to latest.
+      if (!loaded && len === 0 && streamLen === 0) return;
       void tick().then(() => {
         if (!messagesContainer) return;
-        const dist =
-          messagesContainer.scrollHeight -
-          messagesContainer.scrollTop -
-          messagesContainer.clientHeight;
-        if (dist < 180) {
-          messagesContainer.scrollTop = messagesContainer.scrollHeight;
-        }
+        applySavedOrLatestScroll();
+        restoredInitialScroll = true;
+      });
+      return;
+    }
+
+    if (len >= 0 && streamLen >= 0 && appStore.chatScrollMemory.pinnedToBottom) {
+      void tick().then(() => {
+        if (!messagesContainer) return;
+        messagesContainer.scrollTop = messagesContainer.scrollHeight;
       });
     }
   });
@@ -90,7 +136,7 @@
       <button
         type="button"
         disabled={appStore.chatLoading || !appStore.chatHasMore}
-        onclick={() => void appStore.loadChatTurns({ append: true })}
+        onclick={() => void handleLoadEarlier()}
         class="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-300 hover:bg-slate-800 disabled:opacity-40"
       >
         {appStore.chatLoading
@@ -125,6 +171,7 @@
   <!-- Messages Stream -->
   <div
     bind:this={messagesContainer}
+    onscroll={handleMessagesScroll}
     class="thin-scroll flex-1 space-y-3 overflow-y-auto rounded-xl border border-slate-800/90 bg-slate-900/50 p-4"
   >
     {#if appStore.chatTurns.length === 0 && !appStore.chatStreamingText}

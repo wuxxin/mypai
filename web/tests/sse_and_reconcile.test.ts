@@ -1,8 +1,11 @@
 import { describe, expect, test } from 'bun:test';
 import {
+  DEFAULT_CHAT_SCROLL_MEMORY,
   applyChatSseEvent,
+  captureChatScroll,
   patchPresenceFromSse,
   planRefreshForTopic,
+  resolveChatScrollTarget,
   type ChatStreamState,
 } from '../src/lib/reconcile';
 import { createSseClient, type EventSourceLike, type SseStatus } from '../src/lib/sse';
@@ -192,5 +195,22 @@ describe('SSE reconciliation & store reducers', () => {
     expect(state.turns[1].content).toBe('Hi there!');
     expect(state.streamingText).toBe('');
     expect(state.unreadCount).toBe(1);
+  });
+
+  test('chat scroll memory defaults to latest and preserves scrolled-up position across switches', () => {
+    // Fresh visit defaults to bottom (latest message)
+    expect(resolveChatScrollTarget(DEFAULT_CHAT_SCROLL_MEMORY, 2400, 600)).toBe(2400);
+
+    // User scrolls up to read older history -> exact scrollTop remembered
+    const scrolledUp = captureChatScroll(420, 2400, 600);
+    expect(scrolledUp).toEqual({ pinnedToBottom: false, scrollTop: 420 });
+    expect(resolveChatScrollTarget(scrolledUp, 2400, 600)).toBe(420);
+    // Clamps cleanly if scrollable range shrinks
+    expect(resolveChatScrollTarget(scrolledUp, 800, 600)).toBe(200);
+
+    // User scrolls back near bottom -> re-pins to latest even when new messages grow scrollHeight
+    const nearBottom = captureChatScroll(1760, 2400, 600);
+    expect(nearBottom).toEqual({ pinnedToBottom: true, scrollTop: null });
+    expect(resolveChatScrollTarget(nearBottom, 3100, 600)).toBe(3100);
   });
 });

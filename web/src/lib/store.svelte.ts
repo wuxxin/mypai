@@ -29,7 +29,14 @@ import {
   updateBoardPrivacyScope,
   uploadChatAttachment,
 } from './api';
-import { applyChatSseEvent, patchPresenceFromSse, planRefreshForTopic } from './reconcile';
+import {
+  DEFAULT_CHAT_SCROLL_MEMORY,
+  applyChatSseEvent,
+  captureChatScroll,
+  patchPresenceFromSse,
+  planRefreshForTopic,
+  type ChatScrollMemory,
+} from './reconcile';
 import { buildHashRoute, parseHashRoute } from './router';
 import { createSseClient, type SseClientHandle, type SseStatus } from './sse';
 import type {
@@ -88,6 +95,7 @@ class AppStore {
   pendingAttachments = $state<AttachmentRecord[]>([]);
   replyInform = $state<ReplyInformContext | null>(null);
   capturingScreen = $state<boolean>(false);
+  chatScrollMemory: ChatScrollMemory = { ...DEFAULT_CHAT_SCROLL_MEMORY };
 
   // SSE status
   sseStatus = $state<SseStatus>('connecting');
@@ -754,8 +762,17 @@ class AppStore {
   setReplyInform(ctx: ReplyInformContext | null): void {
     this.replyInform = ctx;
     if (ctx) {
+      this.pinChatToLatest();
       this.navigate('chat');
     }
+  }
+
+  saveChatScroll(scrollTop: number, scrollHeight: number, clientHeight: number): void {
+    this.chatScrollMemory = captureChatScroll(scrollTop, scrollHeight, clientHeight);
+  }
+
+  pinChatToLatest(): void {
+    this.chatScrollMemory = { ...DEFAULT_CHAT_SCROLL_MEMORY };
   }
 
   removePendingAttachment(id: string): void {
@@ -807,6 +824,7 @@ class AppStore {
     text: string,
     mode: 'prompt' | 'steer' | 'follow_up' = 'prompt',
   ): Promise<boolean> {
+    this.pinChatToLatest();
     const trimmed = text.trim();
     const attachments = this.pendingAttachments.slice();
     const attachmentIds = attachments.map((a) => a.id);
