@@ -45,20 +45,34 @@ def _write_fake_omp(bin_dir: Path, script_body: str) -> Path:
     return omp_path
 
 
-def test_cli_help_and_version() -> None:
+def _hermetic_shim_env(tmp_path: Path) -> dict[str, str]:
+    """Ensure `bin/claude-shim` subprocesses import this checkout's `src/`, not ~/.local/share/mypai/src."""
+    env = os.environ.copy()
+    env["XDG_DATA_HOME"] = str(tmp_path / "xdg-empty")
+    prev_pp = env.get("PYTHONPATH", "")
+    repo_src = str(REPO_ROOT / "src")
+    env["PYTHONPATH"] = f"{repo_src}{os.pathsep}{prev_pp}" if prev_pp else repo_src
+    return env
+
+
+def test_cli_help_and_version(tmp_path: Path) -> None:
+    env = _hermetic_shim_env(tmp_path)
     help_res = subprocess.run(
         [sys.executable, str(SHIM_PATH), "--help"],
         capture_output=True,
         text=True,
+        env=env,
     )
     assert help_res.returncode == 0
     assert "claude-shim" in help_res.stdout
     assert "--output-format" in help_res.stdout
+    assert "LIFEOS_TOOLS_HAIKU_MODEL" in help_res.stdout
 
     ver_res = subprocess.run(
         [sys.executable, str(SHIM_PATH), "--version"],
         capture_output=True,
         text=True,
+        env=env,
     )
     assert ver_res.returncode == 0
     first_line = ver_res.stdout.splitlines()[0].strip()
@@ -812,3 +826,187 @@ def test_parse_args_bare_bool_flag_does_not_swallow_prompt() -> None:
     shim = load_shim_module()
     cfg = shim.parse_args(["--print", "--bare", "hello from v10 worker"], stdin_is_tty=True)
     assert cfg.positional_args == ["hello from v10 worker"]
+
+
+def test_haiku_tier_detection_and_local_tiny_offload_resolution() -> None:
+    base_env = {
+        "LIFEOS_TOOLS_MODEL_NAME": "llama.cpp/qwen3.8-flash-next",
+        "LIFEOS_TOOLS_HAIKU_MODEL": "llama.cpp/nanbeige4.3-3b",
+    }
+
+    # Tier matching helper covers all documented haiku spellings and rejects non-haiku models
+    for model_name in (
+        "haiku",
+        "HAIKU",
+        "low",
+        "claude-haiku-4-5",
+        "claude-haiku-4-5-20251001",
+        "claude-3-haiku-20240307",
+        "claude-3-5-haiku-20241022",
+        "claude-3.5-haiku",
+        "claude-4-haiku-20251001",
+        "claude-4-5-haiku",
+    ):
+        assert shim._is_haiku_tier(model_name) is True
+        assert shim.resolve_model(model_name, base_env, tools_disabled=True) == (
+            "llama.cpp/nanbeige4.3-3b"
+        )
+
+    for non_haiku in (
+        "",
+        "sonnet",
+        "opus",
+        "medium",
+        "high",
+        "claude-sonnet-4-5",
+        "claude-opus-4-6",
+        "anthropic/claude-haiku-4-5",
+    ):
+        assert shim._is_haiku_tier(non_haiku) is False
+
+    # Case 2: haiku + tools enabled -> stays on $LIFEOS_TOOLS_MODEL_NAME
+    assert shim.resolve_model("haiku", base_env, tools_disabled=False) == (
+        "llama.cpp/qwen3.8-flash-next"
+    )
+    assert shim.resolve_model("claude-haiku-4-5", base_env) == "llama.cpp/qwen3.8-flash-next"
+
+    # Case 3: sonnet / opus + tools disabled -> stays on $LIFEOS_TOOLS_MODEL_NAME
+    assert shim.resolve_model("sonnet", base_env, tools_disabled=True) == (
+        "llama.cpp/qwen3.8-flash-next"
+    )
+    assert shim.resolve_model("opus", base_env, tools_disabled=True) == (
+        "llama.cpp/qwen3.8-flash-next"
+    )
+    assert shim.resolve_model("claude-sonnet-4-5", base_env, tools_disabled=True) == (
+        "llama.cpp/qwen3.8-flash-next"
+    )
+
+    # Case 4: Cloud prefix or invalid model id in LIFEOS_TOOLS_HAIKU_MODEL fails closed
+    for bad_haiku_env in (
+        "anthropic/claude-haiku-4-5",
+        "openai/gpt-4o-mini",
+        "CROSS_VENDOR.openai/gpt-4o",
+        "nanbeige4.3-3b",
+        "llama.cpp/",
+        "/nanbeige4.3-3b",
+    ):
+        env_bad = {
+            "LIFEOS_TOOLS_MODEL_NAME": "llama.cpp/qwen3.8-flash-next",
+            "LIFEOS_TOOLS_HAIKU_MODEL": bad_haiku_env,
+        }
+        assert shim.resolve_model("haiku", env_bad, tools_disabled=True) == (
+            "llama.cpp/qwen3.8-flash-next"
+        )
+
+    # Case 5: Unset / empty LIFEOS_TOOLS_HAIKU_MODEL preserves existing fallback behavior
+    assert (
+        shim.resolve_model(
+            "haiku",
+            {"LIFEOS_TOOLS_MODEL_NAME": "llama.cpp/qwen3.8-flash-next"},
+            tools_disabled=True,
+        )
+        == "llama.cpp/qwen3.8-flash-next"
+    )
+    assert shim.resolve_model("haiku", {}, tools_disabled=True) == shim.DEFAULT_MODEL
+
+    # Precedence 1: Explicit local provider/model in --model always wins over haiku offload
+    assert (
+        shim.resolve_model("llama.cpp/qwen3.6-35B-A3B", base_env, tools_disabled=True)
+        == "llama.cpp/qwen3.6-35B-A3B"
+    )
+
+    # Effort resolution forces thinking=off for non-reasoning local-tiny (nanbeige4.3-3b)
+    assert (
+        shim.resolve_effort(
+            "low",
+            {"LIFEOS_TOOLS_MODEL_EFFORT": "medium"},
+            model="llama.cpp/nanbeige4.3-3b",
+        )
+        == "off"
+    )
+    assert (
+        shim.resolve_effort(
+            "low",
+            {"LIFEOS_TOOLS_MODEL_EFFORT": "medium"},
+            model="llama.cpp/qwen3.8-flash-next",
+        )
+        == "medium"
+    )
+
+
+def test_subprocess_haiku_offload_tools_disabled_and_enabled(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    capture_file = tmp_path / "captured_haiku.json"
+
+    _write_fake_omp(
+        bin_dir,
+        f"""#!/usr/bin/env python3
+import json, pathlib, sys
+pathlib.Path({str(capture_file)!r}).write_text(json.dumps({{"args": sys.argv[1:]}}))
+print(json.dumps({{
+    "type": "message_end",
+    "message": {{
+        "role": "assistant",
+        "provider": "llama.cpp",
+        "model": "nanbeige4.3-3b",
+        "content": [{{"type": "text", "text": "fast-ok"}}],
+        "usage": {{"input": 10, "cacheRead": 0, "cacheWrite": 0, "output": 2}},
+        "stopReason": "stop",
+    }},
+}}))
+""",
+    )
+
+    def _run(cli_args: list[str], extra_env: dict[str, str] | None = None) -> list[str]:
+        env = _hermetic_shim_env(tmp_path)
+        env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+        env["PI_OMP_PATH"] = str(bin_dir / "omp")
+        env["LIFEOS_TOOLS_MODEL_NAME"] = "llama.cpp/qwen3.8-flash-next"
+        env["LIFEOS_TOOLS_MODEL_EFFORT"] = "medium"
+        env["LIFEOS_TOOLS_HAIKU_MODEL"] = "llama.cpp/nanbeige4.3-3b"
+        if extra_env:
+            env.update(extra_env)
+        res = subprocess.run(
+            [sys.executable, str(SHIM_PATH), "--print", "--output-format", "text", *cli_args],
+            input="classify this",
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        assert res.returncode == 0, res.stderr
+        return json.loads(capture_file.read_text(encoding="utf-8"))["args"]
+
+    # Tool-less haiku (--tools "" and --tools NONE) offloads to local-tiny with --thinking=off
+    args_empty = _run(["--model", "haiku", "--tools", ""])
+    assert "--model=llama.cpp/nanbeige4.3-3b" in args_empty
+    assert "--thinking=off" in args_empty
+    assert "--no-tools" in args_empty
+
+    args_none = _run(["--model", "claude-haiku-4-5", "--tools", "NONE"])
+    assert "--model=llama.cpp/nanbeige4.3-3b" in args_none
+    assert "--thinking=off" in args_none
+    assert "--no-tools" in args_none
+
+    # Tool-enabled haiku (--tools Read,Bash or omitted --tools) stays on qwen3.8-flash-next
+    args_tools = _run(["--model", "haiku", "--tools", "Read,Bash"])
+    assert "--model=llama.cpp/qwen3.8-flash-next" in args_tools
+    assert "--thinking=medium" in args_tools
+    assert "--tools=read,bash" in args_tools
+
+    args_default = _run(["--model", "haiku"])
+    assert "--model=llama.cpp/qwen3.8-flash-next" in args_default
+    assert "--thinking=medium" in args_default
+
+    # Sonnet with --tools none stays on qwen3.8-flash-next
+    args_sonnet = _run(["--model", "sonnet", "--tools", "none"])
+    assert "--model=llama.cpp/qwen3.8-flash-next" in args_sonnet
+    assert "--thinking=medium" in args_sonnet
+
+    # Cloud prefix in LIFEOS_TOOLS_HAIKU_MODEL fails closed to qwen3.8-flash-next
+    args_cloud = _run(
+        ["--model", "haiku", "--tools", "none"],
+        extra_env={"LIFEOS_TOOLS_HAIKU_MODEL": "anthropic/claude-haiku-4-5"},
+    )
+    assert "--model=llama.cpp/qwen3.8-flash-next" in args_cloud
+    assert "--thinking=medium" in args_cloud

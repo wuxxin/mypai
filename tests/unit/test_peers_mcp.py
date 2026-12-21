@@ -1545,3 +1545,135 @@ for line in sys.stdin:
         assert msgs and msgs[-1]["text"] == "done:slow-job"
     finally:
         await mgr.stop(worker.peer_id)
+
+
+@pytest.mark.asyncio
+async def test_send_peer_correlates_child_omp_peers_reply(tmp_path: Path) -> None:
+    """send_peer(target='pid:<N>', wait_reply=True) correlates child omp-peers replies inline."""
+    home = tmp_path / "home"
+    shared_dir = home / "agent-shared" / "code" / "mypai"
+    shared_dir.mkdir(parents=True)
+    daemon_dir = tmp_path / "daemon-child-pid"
+    daemon_dir.mkdir(parents=True)
+    (daemon_dir / "token").write_text("child-tok\n", encoding="utf-8")
+    sock_path = daemon_dir / "daemon.sock"
+
+    parent_pid = 61000
+    child_pid = 61042
+
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            await reader.readline()  # hello
+            writer.write(
+                (
+                    json.dumps({"v": 1, "daemon": {"pid": 99999}, "caps": {"agents": 3}}) + "\n"
+                ).encode("utf-8")
+            )
+            await writer.drain()
+            req = json.loads((await reader.readline()).decode("utf-8"))
+            writer.write((json.dumps({"id": req["id"], "ok": True}) + "\n").encode("utf-8"))
+            writer.write(
+                (
+                    json.dumps(
+                        {
+                            "t": "roster",
+                            "peers": [
+                                {
+                                    "pid": parent_pid,
+                                    "project": str(shared_dir),
+                                    "cwd": str(shared_dir),
+                                    "title": "omp-terminal",
+                                    "status": "idle",
+                                    "agents": [],
+                                },
+                                {
+                                    "pid": child_pid,
+                                    "project": str(shared_dir),
+                                    "cwd": str(shared_dir),
+                                    "title": "omp-peers",
+                                    "status": "idle",
+                                    "agents": [],
+                                },
+                            ],
+                        }
+                    )
+                    + "\n"
+                ).encode("utf-8")
+            )
+            await writer.drain()
+
+            while True:
+                raw = await reader.readline()
+                if not raw:
+                    break
+                msg = json.loads(raw.decode("utf-8"))
+                if msg.get("t") == "send":
+                    writer.write(
+                        (
+                            json.dumps(
+                                {
+                                    "t": "receipt",
+                                    "id": msg["id"],
+                                    "receipt": {"to": msg["to"], "outcome": "delivered"},
+                                }
+                            )
+                            + "\n"
+                        ).encode("utf-8")
+                    )
+                    writer.write(
+                        (
+                            json.dumps(
+                                {
+                                    "t": "deliver",
+                                    "id": "child-reply-1",
+                                    "fromPid": child_pid,
+                                    "from": f"{child_pid}/omp-peers",
+                                    "to": msg["from"],
+                                    "body": f"child-ack:{msg['body']}",
+                                }
+                            )
+                            + "\n"
+                        ).encode("utf-8")
+                    )
+                    await writer.drain()
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+    unix_srv = await asyncio.start_unix_server(handle, path=str(sock_path))
+    mesh = OmpMeshClient(
+        daemon_dir=daemon_dir,
+        title="antigravity-bridge",
+        my_pid=62000,
+        ancestor_pids_fn=lambda pid: {parent_pid} if pid == child_pid else set(),
+    )
+    mgr = ManagedPeerManager()
+    policy = PeersPolicy.load(role="admin", home_dir=home, environ={})
+    srv = create_server(policy=policy, mesh=mesh, manager=mgr)
+    try:
+        res = _tool_data(
+            await srv.call_tool(
+                "send_peer",
+                {
+                    "target": f"pid:{parent_pid}",
+                    "message": "ping terminal",
+                    "wait_reply": True,
+                    "timeout_s": 5,
+                },
+            )
+        )
+        assert res["status"] == "delivered"
+        assert res["matched_via"] == "ancestor_pid"
+        assert res["text"] == "child-ack:ping terminal"
+        assert res["reply"]["from_pid"] == child_pid
+
+        inbox = _tool_data(await srv.call_tool("read_inbox", {"clear": True}))
+        assert len(inbox["messages"]) == 1
+        assert inbox["messages"][0]["from_pid"] == child_pid
+    finally:
+        await mesh.close()
+        unix_srv.close()
+        await asyncio.wait_for(unix_srv.wait_closed(), timeout=2.0)

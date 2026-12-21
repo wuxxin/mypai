@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +30,7 @@ class OmpMeshClient(_BaseOmpMeshClient):
         title: str = "peers-mcp",
         project: str | None = None,
         my_pid: int | None = None,
+        ancestor_pids_fn: Callable[[int], set[int]] | None = None,
     ) -> None:
         super().__init__(
             daemon_dir=daemon_dir,
@@ -36,6 +38,7 @@ class OmpMeshClient(_BaseOmpMeshClient):
             build_label="peers-mcp",
             project=project,
             my_pid=my_pid,
+            ancestor_pids_fn=ancestor_pids_fn,
         )
 
     async def send(

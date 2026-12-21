@@ -6,6 +6,7 @@ import base64
 import binascii
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -19,6 +20,11 @@ from typing import Any
 from mypai.defaults import DEFAULT_LOCAL_CHAT_MODEL
 
 DEFAULT_MODEL = DEFAULT_LOCAL_CHAT_MODEL
+HAIKU_MODEL_ENV = "LIFEOS_TOOLS_HAIKU_MODEL"
+_HAIKU_MODEL_RE = re.compile(
+    r"^claude-(?:haiku(?:[-.].*)?|[34](?:[.-][a-z0-9]+)*-haiku(?:[-.].*)?)$"
+)
+_TINY_NON_REASONING_MODELS: frozenset[str] = frozenset({"tiny", "fast"})
 # Provider prefixes that must never reach a call from fail-local shims: LifeOS names tiers or
 # cross-vendor cloud labels, it does not pick providers. An explicit id is honoured ONLY when its
 # prefix is local, so a tier or cloud name can never turn into a network call.
@@ -118,22 +124,57 @@ def is_cloud_provider_prefix(provider: str) -> bool:
     return any(tok in low for tok in ("openai", "anthropic", "google", "gemini", "deepseek"))
 
 
+def _is_valid_local_model_id(model_id: str) -> bool:
+    """Return True if *model_id* is a non-empty local ``provider/model`` identifier."""
+    cleaned = (model_id or "").strip()
+    if "/" not in cleaned:
+        return False
+    provider, model_name = cleaned.split("/", 1)
+    if not provider.strip() or not model_name.strip():
+        return False
+    return not is_cloud_provider_prefix(provider)
+
+
+def _is_haiku_tier(cli_model: str) -> bool:
+    """Return True if *cli_model* requests the Claude haiku / low tier."""
+    low = (cli_model or "").strip().lower()
+    if not low:
+        return False
+    if low in ("haiku", "low"):
+        return True
+    return bool(_HAIKU_MODEL_RE.match(low))
+
+
+def _is_tiny_non_reasoning_model(model_id: str) -> bool:
+    """Return True if *model_id* targets the non-reasoning ``local-tiny`` utility model."""
+    leaf = (model_id or "").strip().rsplit("/", 1)[-1].strip().lower()
+    if not leaf:
+        return False
+    return leaf in _TINY_NON_REASONING_MODELS or "nanbeige" in leaf
+
+
 def resolve_model(
     cli_model: str = "",
     environ: Mapping[str, str] | None = None,
+    *,
+    tools_disabled: bool = False,
 ) -> str:
     """Resolve the fail-local model for a shim invocation.
 
-    Order: an explicit LOCAL provider id from --model (e.g. ``llama.cpp/qwen3.6-35B-A3B``),
-    then ``$LIFEOS_TOOLS_MODEL_NAME``, then ``DEFAULT_MODEL``.
-    Tier names, bare cloud model IDs, ``CROSS_VENDOR.openai*``, and cloud prefixes never win.
+    Order:
+    1. Explicit local ``provider/model`` from ``--model`` (e.g. ``llama.cpp/qwen3.6-35B-A3B``).
+    2. When *tools_disabled* is True and *cli_model* names a haiku tier, ``$LIFEOS_TOOLS_HAIKU_MODEL``
+       if set to a valid local ``provider/model`` (cloud prefixes fail closed).
+    3. ``$LIFEOS_TOOLS_MODEL_NAME``, then ``DEFAULT_MODEL``.
     """
     env = os.environ if environ is None else environ
     requested = (cli_model or "").strip()
-    if "/" in requested:
-        provider = requested.split("/", 1)[0]
-        if not is_cloud_provider_prefix(provider):
-            return requested
+    if _is_valid_local_model_id(requested):
+        return requested
+    if tools_disabled and _is_haiku_tier(requested):
+        haiku_model = (env.get(HAIKU_MODEL_ENV) or "").strip()
+        if _is_valid_local_model_id(haiku_model):
+            return haiku_model
     model = (env.get("LIFEOS_TOOLS_MODEL_NAME") or "").strip()
     return model or DEFAULT_MODEL
 
@@ -141,8 +182,16 @@ def resolve_model(
 def resolve_effort(
     cli_effort: str = "",
     environ: Mapping[str, str] | None = None,
+    *,
+    model: str = "",
 ) -> str:
-    """Resolve omp ``--thinking`` effort from ``$LIFEOS_TOOLS_MODEL_EFFORT`` or CLI effort."""
+    """Resolve omp ``--thinking`` effort from ``$LIFEOS_TOOLS_MODEL_EFFORT`` or CLI effort.
+
+    Non-reasoning ``local-tiny`` utility models (such as ``nanbeige4.3-3b``) always resolve to
+    ``"off"`` so ambient ``LIFEOS_TOOLS_MODEL_EFFORT`` never enables thinking tokens on them.
+    """
+    if _is_tiny_non_reasoning_model(model):
+        return "off"
     env = os.environ if environ is None else environ
     raw = (env.get("LIFEOS_TOOLS_MODEL_EFFORT") or cli_effort or DEFAULT_EFFORT).strip().lower()
     return EFFORT_MAP.get(raw, DEFAULT_EFFORT)

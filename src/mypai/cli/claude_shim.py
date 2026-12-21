@@ -17,6 +17,7 @@ from mypai.cli.shim_common import (
     DEFAULT_EFFORT,
     DEFAULT_MODEL,
     EFFORT_MAP,
+    HAIKU_MODEL_ENV,
     IMAGE_MEDIA_EXT,
     LIFEOS_ROUTER_CLIENT_ID,
     MAX_INLINE_PROMPT_BYTES,
@@ -27,6 +28,7 @@ from mypai.cli.shim_common import (
     ParsedOmpResult,
     ShimError,
     TokenUsage,
+    _is_haiku_tier,
     build_isolated_omp_command,
     find_omp_binary,
     parse_omp_events,
@@ -183,7 +185,8 @@ Usage:
 Options:
   -p, --print                               Non-interactive print mode
   --model <model>                           Requested model; a local provider id (e.g. llama.cpp/x) is honoured,
-                                            tier names are not — $LIFEOS_TOOLS_MODEL_NAME then wins
+                                            tool-less haiku-tier calls use $LIFEOS_TOOLS_HAIKU_MODEL when set,
+                                            otherwise $LIFEOS_TOOLS_MODEL_NAME wins
   --effort <effort>                         Thinking effort (overridden by $LIFEOS_TOOLS_MODEL_EFFORT)
   --output-format <json|text|stream-json>   Output format (default: json)
   --input-format <text|stream-json>         Input format (default: text)
@@ -201,6 +204,8 @@ Options:
 
 Environment:
   LIFEOS_TOOLS_MODEL_NAME                   Model every call runs on (overrides --model)
+  LIFEOS_TOOLS_HAIKU_MODEL                  Optional local provider/model for tool-less haiku-tier calls
+                                            (--tools "" or --tools none); cloud prefixes rejected fail-closed
   LIFEOS_TOOLS_MODEL_EFFORT                 Effort override (overrides --effort)
   LIFEOS_BRIDGE=1                           Load the LifeOS hook bridge for this run (-e);
                                             hooks fire only for calls that opt in
@@ -708,8 +713,9 @@ def main(argv: list[str] | None = None) -> int:
             f"Unsupported --input-format: {config.input_format}",
         )
 
-    target_model = resolve_model(config.cli_model)
-    target_effort = resolve_effort(config.cli_effort)
+    tools_disabled = config.tools_flag is not None and _is_disabled_tool_spec(config.tools_flag)
+    target_model = resolve_model(config.cli_model, tools_disabled=tools_disabled)
+    target_effort = resolve_effort(config.cli_effort, model=target_model)
     tool_args = resolve_tool_args(config.tools_flag, config.allowed_tools, config.disallowed_tools)
 
     stdin_text = "" if stdin_is_tty else sys.stdin.read()
@@ -816,6 +822,7 @@ __all__ = [
     "DEFAULT_EFFORT",
     "DEFAULT_MODEL",
     "EFFORT_MAP",
+    "HAIKU_MODEL_ENV",
     "IMAGE_MEDIA_EXT",
     "MAX_INLINE_PROMPT_BYTES",
     "MINIMAL_SYSTEM_PROMPT",
@@ -832,6 +839,7 @@ __all__ = [
     "VALUE_FLAGS",
     "VERSION",
     "VERSION_BANNER",
+    "_is_haiku_tier",
     "build_omp_command",
     "build_success_envelope",
     "child_environment",

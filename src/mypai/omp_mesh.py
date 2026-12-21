@@ -15,6 +15,7 @@ import logging
 import os
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -355,6 +356,64 @@ async def push_mesh_message(
         await close_stream_writer(writer)
 
 
+def _parse_ppid_from_proc_stat(stat_text: str) -> int | None:
+    """Extract PPid (field 4) from Linux ``/proc/<pid>/stat`` text.
+
+    Splits after the last ``)`` so process names containing spaces or
+    parentheses (for example ``(Web Content)`` or ``(omp (1))``) parse safely.
+    """
+    rparen = stat_text.rfind(")")
+    if rparen < 0:
+        return None
+    fields = stat_text[rparen + 1 :].split()
+    if len(fields) < 2:
+        return None
+    try:
+        ppid = int(fields[1])
+    except ValueError:
+        return None
+    return ppid if ppid > 0 else None
+
+
+def _ancestor_pids(
+    pid: int,
+    max_depth: int = 8,
+    *,
+    proc_root: Path = Path("/proc"),
+) -> set[int]:
+    """Walk up to *max_depth* PPid ancestors of *pid* via ``/proc/<pid>/stat``."""
+    if pid <= 0 or max_depth <= 0:
+        return set()
+    ancestors: set[int] = set()
+    current = pid
+    for _ in range(max_depth):
+        try:
+            raw = (proc_root / str(current) / "stat").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            break
+        ppid = _parse_ppid_from_proc_stat(raw)
+        if ppid is None or ppid == current or ppid == pid or ppid in ancestors:
+            break
+        ancestors.add(ppid)
+        current = ppid
+    return ancestors
+
+
+def _peer_session_file(peer: dict[str, Any] | None) -> str | None:
+    """Return the normalized non-empty ``sessionFile`` advertised by a roster entry, if any."""
+    if not isinstance(peer, dict):
+        return None
+    raw = peer.get("sessionFile")
+    if not isinstance(raw, str) or not raw.strip():
+        state = peer.get("state")
+        if isinstance(state, dict):
+            raw = state.get("sessionFile")
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        return cleaned or None
+    return None
+
+
 class OmpMeshClient:
     """Persistent async Unix-socket client for omp's daemon.sock global ``agents`` room (v3)."""
 
@@ -368,6 +427,7 @@ class OmpMeshClient:
         my_pid: int | None = None,
         connect_timeout_s: float = 3.0,
         advertise_state: bool = True,
+        ancestor_pids_fn: Callable[[int], set[int]] | None = None,
     ) -> None:
         self.daemon_dir = resolve_daemon_dir(daemon_dir)
         self.title = title
@@ -376,6 +436,7 @@ class OmpMeshClient:
         self.my_pid = my_pid if my_pid is not None else os.getpid()
         self._connect_timeout_s = connect_timeout_s
         self._advertise_state = advertise_state
+        self._ancestor_pids_fn = ancestor_pids_fn
 
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
@@ -390,7 +451,7 @@ class OmpMeshClient:
         self.inbox: list[dict[str, Any]] = []
 
         self._receipt_waiters: dict[str, asyncio.Future[dict[str, Any]]] = {}
-        self._reply_waiters: dict[int, list[asyncio.Future[dict[str, Any]]]] = {}
+        self._reply_waiters: dict[int, list[asyncio.Future[tuple[dict[str, Any], str]]]] = {}
 
     async def _send_frame(self, payload: dict[str, Any]) -> None:
         async with self._write_lock:
@@ -526,10 +587,104 @@ class OmpMeshClient:
                     await self._send_frame(ack)
                 except OmpMeshError:
                     pass
-            waiters = self._reply_waiters.pop(from_pid, [])
-            for w in waiters:
-                if not w.done():
-                    w.set_result(entry)
+            matched = self._match_reply_waiter(from_pid)
+            if matched is not None:
+                waiter_fut, matched_via = matched
+                if not waiter_fut.done():
+                    waiter_fut.set_result((entry, matched_via))
+
+    def _remove_reply_waiter(
+        self,
+        to_pid: int,
+        fut: asyncio.Future[tuple[dict[str, Any], str]],
+    ) -> None:
+        waiters = self._reply_waiters.get(to_pid)
+        if not waiters:
+            return
+        try:
+            waiters.remove(fut)
+        except ValueError:
+            pass
+        if not waiters:
+            self._reply_waiters.pop(to_pid, None)
+
+    def _has_pending_waiter(self, waiter_pid: int) -> bool:
+        waiters = self._reply_waiters.get(waiter_pid)
+        if not waiters:
+            self._reply_waiters.pop(waiter_pid, None)
+            return False
+        while waiters and waiters[0].done():
+            waiters.pop(0)
+        if not waiters:
+            self._reply_waiters.pop(waiter_pid, None)
+            return False
+        return True
+
+    def _pop_pending_waiter(
+        self,
+        waiter_pid: int,
+    ) -> asyncio.Future[tuple[dict[str, Any], str]] | None:
+        waiters = self._reply_waiters.get(waiter_pid)
+        if not waiters:
+            self._reply_waiters.pop(waiter_pid, None)
+            return None
+        while waiters:
+            fut = waiters.pop(0)
+            if not fut.done():
+                if not waiters:
+                    self._reply_waiters.pop(waiter_pid, None)
+                return fut
+        self._reply_waiters.pop(waiter_pid, None)
+        return None
+
+    def _match_reply_waiter(
+        self,
+        from_pid: int,
+    ) -> tuple[asyncio.Future[tuple[dict[str, Any], str]], str] | None:
+        """Correlate an incoming ``deliver`` from *from_pid* to one waiting future (FIFO).
+
+        Strict precedence:
+        1. Exact PID match (``exact_pid``)
+        2. Process-tree ancestry match via ``/proc/<pid>/stat`` (``ancestor_pid``)
+        3. Matching non-empty ``sessionFile`` on both roster peers (``session_file``)
+
+        Never correlates by ``cwd`` or ``project``.
+        """
+        if from_pid <= 0 or not self._reply_waiters:
+            return None
+
+        # 1. Exact PID match
+        if from_pid in self._reply_waiters:
+            fut = self._pop_pending_waiter(from_pid)
+            if fut is not None:
+                return fut, "exact_pid"
+
+        # 2. Process-tree ancestry match (e.g. child omp-peers subprocess replying for parent omp)
+        ancestors = (
+            self._ancestor_pids_fn(from_pid)
+            if self._ancestor_pids_fn is not None
+            else _ancestor_pids(from_pid)
+        )
+        if ancestors:
+            for waiter_pid in list(self._reply_waiters):
+                if waiter_pid in ancestors and self._has_pending_waiter(waiter_pid):
+                    fut = self._pop_pending_waiter(waiter_pid)
+                    if fut is not None:
+                        return fut, "ancestor_pid"
+
+        # 3. Matching non-empty sessionFile on both peers
+        sender_session = _peer_session_file(self.peers.get(from_pid))
+        if sender_session:
+            for waiter_pid in list(self._reply_waiters):
+                if not self._has_pending_waiter(waiter_pid):
+                    continue
+                waiter_session = _peer_session_file(self.peers.get(waiter_pid))
+                if waiter_session and waiter_session == sender_session:
+                    fut = self._pop_pending_waiter(waiter_pid)
+                    if fut is not None:
+                        return fut, "session_file"
+
+        return None
 
     async def list_peers(self, *, exclude_self: bool = True) -> list[dict[str, Any]]:
         """Return currently known roster peers (connecting first if needed)."""
@@ -559,7 +714,7 @@ class OmpMeshClient:
         receipt_fut: asyncio.Future[dict[str, Any]] = loop.create_future()
         self._receipt_waiters[req_id] = receipt_fut
 
-        reply_fut: asyncio.Future[dict[str, Any]] | None = None
+        reply_fut: asyncio.Future[tuple[dict[str, Any], str]] | None = None
         if wait_reply:
             reply_fut = loop.create_future()
             self._reply_waiters.setdefault(to_pid, []).append(reply_fut)
@@ -577,9 +732,7 @@ class OmpMeshClient:
         except BaseException:
             self._receipt_waiters.pop(req_id, None)
             if reply_fut is not None:
-                waiters = self._reply_waiters.get(to_pid, [])
-                if reply_fut in waiters:
-                    waiters.remove(reply_fut)
+                self._remove_reply_waiter(to_pid, reply_fut)
             raise
 
         try:
@@ -587,9 +740,7 @@ class OmpMeshClient:
         except TimeoutError as exc:
             self._receipt_waiters.pop(req_id, None)
             if reply_fut is not None:
-                waiters = self._reply_waiters.get(to_pid, [])
-                if reply_fut in waiters:
-                    waiters.remove(reply_fut)
+                self._remove_reply_waiter(to_pid, reply_fut)
             raise OmpMeshTimeoutError(
                 f"Timed out waiting for mesh delivery receipt from pid {to_pid}"
             ) from exc
@@ -601,20 +752,17 @@ class OmpMeshClient:
         }
         if receipt.get("outcome") == "failed":
             if reply_fut is not None:
-                waiters = self._reply_waiters.get(to_pid, [])
-                if reply_fut in waiters:
-                    waiters.remove(reply_fut)
+                self._remove_reply_waiter(to_pid, reply_fut)
             return result
 
         if reply_fut is not None:
             try:
-                reply = await asyncio.wait_for(reply_fut, timeout=timeout_s)
+                reply, matched_via = await asyncio.wait_for(reply_fut, timeout=timeout_s)
                 result["reply"] = reply
                 result["text"] = reply.get("body", "")
+                result["matched_via"] = matched_via
             except TimeoutError:
-                waiters = self._reply_waiters.get(to_pid, [])
-                if reply_fut in waiters:
-                    waiters.remove(reply_fut)
+                self._remove_reply_waiter(to_pid, reply_fut)
                 result["reply"] = None
                 result["reply_timed_out"] = True
         return result
