@@ -43,6 +43,7 @@ from mypai.gateway.routing import PrincipalRoutingEngine
 from mypai.gateway.schemas import MobilePresenceUpdateRequest
 from mypai.gateway.sessions import NamedSessionManager
 from mypai.gateway.status_pad import StatusPadController
+from mypai.gateway.telemetry import DEFAULT_STALE_RUNNING_TELEMETRY_SECONDS
 from mypai.gateway.validity_gate import ValidityGateEvaluator
 from mypai.gateway.workflow import DaguWorkflowTrigger
 
@@ -311,6 +312,14 @@ def build_app(
             await mood.expire_stale_reviews()
         except Exception:
             log.debug("Initial gateway pruning skipped", exc_info=True)
+        try:
+            reaped_turns = await db.reap_stale_running_turn_telemetry(
+                max_age_seconds=DEFAULT_STALE_RUNNING_TELEMETRY_SECONDS,
+            )
+            if reaped_turns > 0:
+                log.info("Reaped %d stale running turn telemetry row(s) on startup", reaped_turns)
+        except Exception:
+            log.debug("Initial stale turn telemetry reaping skipped", exc_info=True)
         await channel.start()
         await syncthing_watcher.start()
         await lifecycle.start()

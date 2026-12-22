@@ -21,6 +21,11 @@ log = logging.getLogger(__name__)
 TurnTelemetryLane = Literal["local", "cloud"]
 TurnTelemetryStatus = Literal["running", "done", "error", "cancelled"]
 
+DEFAULT_STALE_RUNNING_TELEMETRY_SECONDS: int = 900
+STALE_RUNNING_TELEMETRY_ERROR_SUMMARY = (
+    "Reaped stale running turn (process exited without finishing)"
+)
+
 _TURN_TELEMETRY_OPTIONAL_KEYS: tuple[str, ...] = (
     "parent_call_id",
     "caller_type",
@@ -220,3 +225,23 @@ class TurnTelemetryService:
             since=_ensure_utc(since),
         )
         return [serialize_turn_telemetry(r) for r in rows]
+
+    async def reap_stale_running(
+        self,
+        *,
+        max_age_seconds: int = DEFAULT_STALE_RUNNING_TELEMETRY_SECONDS,
+    ) -> int:
+        if self._db is None or not hasattr(self._db, "reap_stale_running_turn_telemetry"):
+            return 0
+        reaped = await self._db.reap_stale_running_turn_telemetry(
+            max_age_seconds=max_age_seconds,
+        )
+        if reaped > 0 and self._event_bus is not None:
+            try:
+                self._event_bus.publish(
+                    "telemetry",
+                    {"action": "stale_reap", "reaped": reaped},
+                )
+            except Exception:
+                log.debug("Failed to publish telemetry stale-reap SSE event", exc_info=True)
+        return reaped

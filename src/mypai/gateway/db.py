@@ -19,6 +19,7 @@ from mypai.defaults import (
 )
 from mypai.gateway.board_db import BoardDatabaseMixin
 from mypai.gateway.mood_db import MoodDatabaseMixin
+from mypai.gateway.telemetry import DEFAULT_STALE_RUNNING_TELEMETRY_SECONDS
 
 log = logging.getLogger(__name__)
 
@@ -1064,6 +1065,33 @@ class GatewayDatabase(BoardDatabaseMixin, MoodDatabaseMixin):
             *params,
         )
         return [dict(r) for r in rows]
+
+    async def reap_stale_running_turn_telemetry(
+        self,
+        *,
+        max_age_seconds: int = DEFAULT_STALE_RUNNING_TELEMETRY_SECONDS,
+    ) -> int:
+        """Mark orphaned running turn telemetry rows older than ``max_age_seconds`` as cancelled."""
+        bounded_age = max(0, int(max_age_seconds))
+        res = await self.pool.execute(
+            """
+            UPDATE principal_turn_telemetry
+            SET status = 'cancelled',
+                finished_at = now(),
+                duration_ms = GREATEST(0, (EXTRACT(EPOCH FROM (now() - started_at)) * 1000)::bigint),
+                error_summary = COALESCE(
+                    error_summary,
+                    'Reaped stale running turn (process exited without finishing)'
+                )
+            WHERE status = 'running'
+              AND started_at <= now() - ($1 * interval '1 second')
+            """,
+            bounded_age,
+        )
+        try:
+            return int(res.split()[-1])
+        except Exception:
+            return 0
 
     async def prune_expired_turn_telemetry(self) -> int:
         res = await self.pool.execute(

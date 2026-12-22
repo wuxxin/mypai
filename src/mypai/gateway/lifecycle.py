@@ -14,6 +14,7 @@ from mypai.gateway.config import GatewayConfig
 from mypai.gateway.db import GatewayDatabase
 from mypai.gateway.informs import InformService
 from mypai.gateway.presence import PrincipalPresenceState
+from mypai.gateway.telemetry import DEFAULT_STALE_RUNNING_TELEMETRY_SECONDS
 from mypai.rpc.process import iso_utc
 
 if TYPE_CHECKING:
@@ -333,6 +334,24 @@ class LifecycleEngine:
                     await self._db.prune_expired_ui_sessions()
                 except Exception:
                     log.debug("Gateway event/session pruning skipped", exc_info=True)
+
+        if self._db is not None and hasattr(self._db, "reap_stale_running_turn_telemetry"):
+            try:
+                reaped = await self._db.reap_stale_running_turn_telemetry(
+                    max_age_seconds=DEFAULT_STALE_RUNNING_TELEMETRY_SECONDS,
+                )
+                if reaped > 0:
+                    summary["telemetry_reaped"] = reaped
+                    log.info("Reaped %d stale running turn telemetry row(s)", reaped)
+                    self._publish(
+                        "telemetry",
+                        {
+                            "action": "stale_reap",
+                            "reaped": reaped,
+                        },
+                    )
+            except Exception:
+                log.debug("Stale running turn telemetry reaping skipped", exc_info=True)
 
         ticks_per_hour = max(
             1, round(3600.0 / max(1.0, float(self._cfg.lifecycle_reaper_interval_seconds)))
