@@ -399,7 +399,7 @@ def test_dagu_shell_helpers(tmp_path: Any) -> None:
 
 
 def test_dagu_dags_use_unified_informs_and_wrappers(tmp_path: Path) -> None:
-    """All 21 Dagu DAGs use unified wrappers with zero raw :21080/:22085 HTTP calls and pass dagu validate."""
+    """All 22 Dagu DAGs use unified wrappers with zero raw :21080/:22085 HTTP calls and pass dagu validate."""
     import shutil
     import subprocess
 
@@ -410,7 +410,7 @@ def test_dagu_dags_use_unified_informs_and_wrappers(tmp_path: Path) -> None:
     dags_dir = dagu_dir / "dags"
     assert not (dags_dir / "hybrid-coding.yaml").exists()
     dag_files = sorted(dags_dir.glob("*.yaml"))
-    assert len(dag_files) == 21
+    assert len(dag_files) == 22
 
     retired = (
         "/v1/notifications",
@@ -458,6 +458,18 @@ def test_dagu_dags_use_unified_informs_and_wrappers(tmp_path: Path) -> None:
     assert "/v1/mood/reviews/trigger" in er_text
     assert "--conversation-seed" not in er_text
     assert "seed_evening_review" not in er_text
+
+    # morning-review.yaml uses zero-LLM Morning Mood Review trigger on cron-local at 07:30
+    mr_text = (dags_dir / "morning-review.yaml").read_text(encoding="utf-8")
+    mr_doc = yaml.safe_load(mr_text)
+    assert mr_doc.get("schedule") == "30 7 * * *"
+    assert mr_doc.get("queue") == "cron-local"
+    assert "/v1/mood/reviews/trigger" in mr_text
+    assert '"kind": "morning"' in mr_text
+    assert '"source": "dagu:morning-review"' in mr_text
+    assert "--conversation-seed" not in mr_text
+    assert "omp-call" not in mr_text
+    assert "llm-call" not in mr_text
 
     # daily-digest surfaces pending batched LOCAL ideas fail-open via board-stage list-ideas
     dd_text = (dags_dir / "daily-digest.yaml").read_text(encoding="utf-8")

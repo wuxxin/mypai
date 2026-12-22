@@ -704,11 +704,21 @@ def render_status_pad_png(
     active_sessions: int,
     inference_label: str,
     dnd_active: bool,
+    active_mood_count: int = 0,
+    active_mood_kinds: tuple[str, ...] | list[str] = (),
     width: int = 540,
 ) -> bytes:
     """Render a compact dark-theme GNOME status pad PNG card (default 540px wide)."""
+    clean_mood_kinds = tuple(
+        k
+        for k in ("evening", "morning")
+        if k in {str(x).strip().lower() for x in active_mood_kinds}
+    )
+    mood_count = max(0, int(active_mood_count), len(clean_mood_kinds))
+    has_mood = mood_count > 0
+
     w = max(360, int(width))
-    h = 186
+    h = 218 if has_mood else 186
     img = Image.new("RGB", (w, h), PALETTE["bg"])
     draw = ImageDraw.Draw(img)
 
@@ -802,8 +812,27 @@ def render_status_pad_png(
             fill=PALETTE["muted"],
         )
 
-    # Compact footer summary
+    # Optional strictly non-PII active Mood Review badge row
     foot_y = tile_top + tile_h + 14
+    if has_mood:
+        mood_label = (
+            f"MOOD: {mood_count} ACTIVE ({', '.join(clean_mood_kinds).upper()})"
+            if clean_mood_kinds
+            else f"MOOD: {mood_count} ACTIVE"
+        )
+        pill_h = 24
+        pill_w = min(avail_w, int(_text_width(draw, mood_label, font_pill)) + 20)
+        draw.rounded_rectangle(
+            [inner_x, foot_y - 2, inner_x + pill_w, foot_y - 2 + pill_h],
+            radius=12,
+            fill=_BADGE_BG_COLORS["accent"],
+            outline=PALETTE["accent"],
+            width=1,
+        )
+        draw.text((inner_x + 10, foot_y + 3), mood_label, font=font_pill, fill=PALETTE["accent"])
+        foot_y += pill_h + 10
+
+    # Compact footer summary
     attention = open_approvals + open_asks
     if attention > 0:
         footer = f"{attention} item(s) awaiting attention · {unread_informs} unread"

@@ -1,0 +1,64 @@
+description: "Scheduled 07:30 zero-LLM Morning Mood Review trigger via Principal Gateway"
+schedule: "30 7 * * *"
+catchup_window: "3h"
+overlap_policy: "latest"
+queue: cron-local
+worker_selector:
+  lane: local
+  lifeos: "true"
+  tier: cron
+
+handler_on:
+  failure:
+    run: |
+      set -euo pipefail
+      workflow-inform \
+        --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
+        --step failure \
+        --tier alert \
+        --title "⚠️ Workflow Failed: ${DAG_NAME:-morning-review}" \
+        --body "Scheduled DAG \`${DAG_NAME:-morning-review}\` run \`${DAG_RUN_ID:-unknown}\` failed (steps: \`${DAG_FAILED_STEPS:-unknown}\`)."
+
+steps:
+  - name: trigger_morning_mood_review
+    description: "Trigger zero-LLM Morning Mood Review via Principal Gateway"
+    timeout_sec: 30
+    run: |
+      set -euo pipefail
+      GATEWAY_URL="${consts.PRINCIPAL_GATEWAY}" \
+      python3 -c '
+      import json, os, sys, urllib.error, urllib.request
+
+      gateway = os.environ["GATEWAY_URL"].rstrip("/")
+      token = os.environ.get("PRINCIPAL_GATEWAY_TOKEN", "").strip()
+      if not token:
+          print("PRINCIPAL_GATEWAY_TOKEN is not set", file=sys.stderr)
+          raise SystemExit(1)
+
+      payload = {
+          "kind": "morning",
+          "source": "dagu:morning-review",
+          "notify_signal": True,
+      }
+      data = json.dumps(payload).encode("utf-8")
+      req = urllib.request.Request(
+          f"{gateway}/v1/mood/reviews/trigger",
+          data=data,
+          method="POST",
+          headers={
+              "Authorization": f"Bearer {token}",
+              "Content-Type": "application/json",
+              "Accept": "application/json",
+          },
+      )
+      try:
+          with urllib.request.urlopen(req, timeout=20) as resp:
+              print(resp.read().decode("utf-8"))
+      except urllib.error.HTTPError as exc:
+          err_body = exc.read().decode("utf-8", errors="replace")
+          print(
+              f"Morning mood review trigger failed: HTTP {exc.code}: {err_body}",
+              file=sys.stderr,
+          )
+          raise SystemExit(1) from exc
+      '
