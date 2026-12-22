@@ -375,16 +375,52 @@ def _parse_ppid_from_proc_stat(stat_text: str) -> int | None:
     return ppid if ppid > 0 else None
 
 
+def _parse_owner_pid_from_proc_environ(raw_environ: bytes) -> int | None:
+    """Extract owning terminal PID from NUL-delimited Linux ``/proc/<pid>/environ`` bytes.
+
+    ``oh-my-pi`` shared stdio MCP servers (such as ``omp-peers``) are spawned under
+    ``omp __omp_worker_daemon`` rather than directly beneath the interactive ``omp``
+    terminal, so their ``PPid`` chain points to the worker daemon. ``omp`` exports
+    ``PI_TERMINAL_OWNER_PID=<pid>`` (and MyPAI exports ``MYPAI_CALLER_SOURCE=<pid>/omp``)
+    into the MCP subprocess environment to identify the owning terminal explicitly.
+    """
+    fallback_pid: int | None = None
+    for entry in raw_environ.split(b"\x00"):
+        if entry.startswith(b"PI_TERMINAL_OWNER_PID="):
+            raw_val = entry.split(b"=", 1)[1].decode("utf-8", errors="ignore").strip()
+            try:
+                pid = int(raw_val)
+            except ValueError:
+                continue
+            if pid > 0:
+                return pid
+        elif entry.startswith(b"MYPAI_CALLER_SOURCE=") and fallback_pid is None:
+            raw_val = entry.split(b"=", 1)[1].decode("utf-8", errors="ignore").strip()
+            prefix, _, suffix = raw_val.partition("/")
+            if suffix == "omp" and prefix.isdigit():
+                pid = int(prefix)
+                if pid > 0:
+                    fallback_pid = pid
+    return fallback_pid
+
+
 def _ancestor_pids(
     pid: int,
     max_depth: int = 8,
     *,
     proc_root: Path = Path("/proc"),
 ) -> set[int]:
-    """Walk up to *max_depth* PPid ancestors of *pid* via ``/proc/<pid>/stat``."""
+    """Walk up to *max_depth* PPid ancestors of *pid* via ``/proc/<pid>/stat`` and owner env."""
     if pid <= 0 or max_depth <= 0:
         return set()
     ancestors: set[int] = set()
+    try:
+        raw_env = (proc_root / str(pid) / "environ").read_bytes()
+    except OSError:
+        raw_env = b""
+    owner_pid = _parse_owner_pid_from_proc_environ(raw_env)
+    if owner_pid is not None and owner_pid != pid:
+        ancestors.add(owner_pid)
     current = pid
     for _ in range(max_depth):
         try:
@@ -397,6 +433,25 @@ def _ancestor_pids(
         ancestors.add(ppid)
         current = ppid
     return ancestors
+
+
+def _peer_owner_pid(peer: dict[str, Any] | None) -> int | None:
+    """Return a positive integer ``ownerPid`` advertised by a roster entry, if any."""
+    if not isinstance(peer, dict):
+        return None
+    raw = peer.get("ownerPid")
+    if raw is None:
+        state = peer.get("state")
+        if isinstance(state, dict):
+            raw = state.get("ownerPid")
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int) and raw > 0:
+        return raw
+    if isinstance(raw, str) and raw.strip().isdigit():
+        val = int(raw.strip())
+        return val if val > 0 else None
+    return None
 
 
 def _peer_session_file(peer: dict[str, Any] | None) -> str | None:
@@ -487,17 +542,21 @@ class OmpMeshClient:
 
             if self._advertise_state:
                 # Advertise ourselves so live omp/lifeos terminals see us in agent://peers
+                state_payload: dict[str, Any] = {
+                    "project": self.project,
+                    "cwd": self.project,
+                    "sessionFile": None,
+                    "status": "idle",
+                    "lastActivity": int(time.time() * 1000),
+                    "agents": [],
+                    "title": self.title,
+                }
+                raw_owner = (os.environ.get("PI_TERMINAL_OWNER_PID") or "").strip()
+                if raw_owner.isdigit() and int(raw_owner) > 0:
+                    state_payload["ownerPid"] = int(raw_owner)
                 state_msg = {
                     "t": "state",
-                    "state": {
-                        "project": self.project,
-                        "cwd": self.project,
-                        "sessionFile": None,
-                        "status": "idle",
-                        "lastActivity": int(time.time() * 1000),
-                        "agents": [],
-                        "title": self.title,
-                    },
+                    "state": state_payload,
                 }
                 await self._send_frame(state_msg)
 
@@ -659,12 +718,15 @@ class OmpMeshClient:
             if fut is not None:
                 return fut, "exact_pid"
 
-        # 2. Process-tree ancestry match (e.g. child omp-peers subprocess replying for parent omp)
-        ancestors = (
+        # 2. Process-tree ancestry / terminal-owner match (direct child or omp __omp_worker_daemon MCP)
+        ancestors = set(
             self._ancestor_pids_fn(from_pid)
             if self._ancestor_pids_fn is not None
             else _ancestor_pids(from_pid)
         )
+        owner_pid = _peer_owner_pid(self.peers.get(from_pid))
+        if owner_pid is not None and owner_pid != from_pid:
+            ancestors.add(owner_pid)
         if ancestors:
             for waiter_pid in list(self._reply_waiters):
                 if waiter_pid in ancestors and self._has_pending_waiter(waiter_pid):

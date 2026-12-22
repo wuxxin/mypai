@@ -790,3 +790,53 @@ async def test_omp_mesh_client_fifo_and_strict_precedence(tmp_path: Path) -> Non
     assert fifo_2.done() and fifo_2.result()[0]["body"] == "second"
     assert fifo_2.result()[1] == "ancestor_pid"
     assert client._reply_waiters == {}
+
+
+@pytest.mark.asyncio
+async def test_omp_mesh_client_worker_daemon_owner_pid_correlation(tmp_path: Path) -> None:
+    """omp-peers spawned under omp __omp_worker_daemon correlates via PI_TERMINAL_OWNER_PID / ownerPid."""
+    from mypai.omp_mesh import _ancestor_pids, _parse_owner_pid_from_proc_environ
+
+    fake_proc = tmp_path / "proc"
+    (fake_proc / "920065").mkdir(parents=True)
+    (fake_proc / "920065" / "stat").write_text("920065 (python3) S 46681 46681 46681 0 -1\n")
+    (fake_proc / "920065" / "environ").write_bytes(
+        b"PEERS_ROLE=admin\x00MYPAI_CALLER_SOURCE=919801/omp\x00PI_TERMINAL_OWNER_PID=919801\x00"
+    )
+    (fake_proc / "46681").mkdir(parents=True)
+    (fake_proc / "46681" / "stat").write_text("46681 (omp daemon) S 4005 4005 4005 0 -1\n")
+
+    assert _parse_owner_pid_from_proc_environ(b"MYPAI_CALLER_SOURCE=919801/omp\x00") == 919801
+    assert _parse_owner_pid_from_proc_environ(b"PI_TERMINAL_OWNER_PID=notanint\x00") is None
+    anc = _ancestor_pids(920065, proc_root=fake_proc)
+    assert 919801 in anc
+    assert 46681 in anc
+
+    # Also verify advertised state.ownerPid correlates when /proc environ is inaccessible
+    client = OmpMeshClient(
+        daemon_dir=tmp_path / "unused",
+        title="unit",
+        my_pid=9999,
+        ancestor_pids_fn=lambda _pid: {46681, 4005},
+    )
+    client.peers = {
+        919801: {"pid": 919801, "title": "pid:919801"},
+        920065: {"pid": 920065, "title": "omp-peers", "state": {"ownerPid": 919801}},
+    }
+    loop = asyncio.get_running_loop()
+    fut: asyncio.Future[tuple[dict[str, Any], str]] = loop.create_future()
+    client._reply_waiters = {919801: [fut]}
+
+    await client._handle_mesh_down(
+        {
+            "t": "deliver",
+            "id": "d-owner",
+            "fromPid": 920065,
+            "from": "omp-peers",
+            "to": "unit",
+            "body": "reply-from-worker-daemon-mcp",
+        }
+    )
+    assert fut.done()
+    assert fut.result()[0]["body"] == "reply-from-worker-daemon-mcp"
+    assert fut.result()[1] == "ancestor_pid"
