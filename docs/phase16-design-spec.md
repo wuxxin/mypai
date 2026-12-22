@@ -269,7 +269,7 @@ All wire request/response Pydantic models live in `src/mypai/gateway/mood_schema
 
 1. **Site-Wide Docs Overhaul (`T6` in Wave 2):**
 
-    - Audit and polish all active documentation pages for integration-centric clarity, common-usage discoverability, consistent naming, and zero stale Phase 14/15 references:
+    - Audit and polish the repository root `README.md` (overview, quickstart, daily CLIs including `/mood` and `mypai-attention --mood`, systemd/service map, and doc index) and all active MkDocs pages for integration-centric clarity, common-usage discoverability, consistent naming, and zero stale Phase 14/15 references:
       - `README.md`, `docs/index.md`, `docs/architecture.md`, `docs/diagrams.md`
       - `docs/principal-gateway.md`, `docs/gateway-reference.md` (document `/ui/mood/*`, bridge-only `/v1/mood/*`, trigger-only `/v1/mood/reviews/trigger`, Signal `/mood` wizard, `MR-` prefix, `014` migration, `gateway.yml` `mood:` block)
       - `docs/host-topology.md`, `docs/services.md`, `docs/execution-tiers.md`, `docs/lifeos-omp-architecture.md`, `docs/sandbox-manifests.md` (document `agy-telemetry-hook`, `gemini/config/hooks.json`, `evening-review.yaml` 0-LLM cutover, `MorningReview.md` `SC` alignment)
@@ -342,6 +342,6 @@ After merging `T1`–`T5` and killing finished Wave 1 helpers, the Coordinator:
 
 | Track | Model | Scope | Verification |
 | :--- | :--- | :--- | :--- |
-| **`T6` — Site-Wide Docs Overhaul & Sanitized Screenshots** | `Hydrogen High` | `README.md`, `docs/*.md`, `docs/inference/*.md`, `docs/assets/**`, `mkdocs.yml` (excluding `docs/history.md` & `docs/todo.md` archive closeout owned by Coordinator) | `make docs` (`mkdocs build --strict`, `0` warnings) + `lifeos-overlay.ts --privacy-scan` (`0` hits) |
+| **`T6` — Site-Wide Docs & `README.md` Overhaul + Sanitized Screenshots** | `Hydrogen High` | Root `README.md`, `docs/*.md`, `docs/inference/*.md`, `docs/assets/**`, `mkdocs.yml` (excluding `docs/history.md` & `docs/todo.md` archive closeout owned by Coordinator) | `make docs` (`mkdocs build --strict`, `0` warnings) + `lifeos-overlay.ts --privacy-scan` (`0` hits) |
 | **`security-arch-auditor` — Focused Tier 2 Gate (Read-Only)** | `Neon High` | Read-only audit across merged Wave 1 + `T6` tree (auth middleware, PII isolation, `State.ts` argv safety, `agy-telemetry-hook`, sanitized screenshots, legacy sweep) | Structured `PASS` / blocking-findings report before live cutover |
 | **Coordinator — Browser Visual Audit, Live Cutover, `Phases 0 → 16` Gate & `v0.5.0`** | `Neon High` | Inspect rendered MkDocs site via built-in `browser` subagent, resolve any findings, deploy via `POST /v1/system/upgrade`, run combined `Phases 0 → 16` gate, archive to `docs/history.md` + `docs/archive/phase16-design-spec.md`, bump `pyproject.toml` to `0.5.0`, tag `v0.5.0`, rebuild `submodules/aur-packages/mypai-git`. | `make all && make docs`, `namcap -i`, `vercmp`, live `Phases 0 → 16` `PASS` |

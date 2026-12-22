@@ -65,7 +65,7 @@ Locked via `/grill-me` in [Phase 16 Design Spec](phase16-design-spec.md) (`M0` c
 
 - **Wave 2 Docs Overhaul, Tier 2 Security Audit, Combined `Phases 0 → 16` Closing Gate & `v0.5.0` Release (`T6` + `security-arch-auditor` + Coordinator):**
 
-    - Site-wide integration-centric MkDocs overhaul (`mkdocs build --strict`, `0` warnings) with sanitized non-PII screenshots and built-in browser visual/UX inspection, focused Tier 2 read-only `security-arch-auditor` gate before live cutover, consolidated `Phases 0 → 16` interactive Principal walkthrough (including local-model 0-churn standard chat check and live 3-surface Mood Review), annotated `v0.5.0` tag, and `submodules/aur-packages/mypai-git` rebuild.
+    - Site-wide integration-centric `README.md` + MkDocs overhaul (`mkdocs build --strict`, `0` warnings) with sanitized non-PII screenshots and built-in browser visual/UX inspection, focused Tier 2 read-only `security-arch-auditor` gate before live cutover, consolidated `Phases 0 → 16` interactive Principal walkthrough (including local-model 0-churn standard chat check and live 3-surface Mood Review), annotated `v0.5.0` tag, and `submodules/aur-packages/mypai-git` rebuild.
 
 ---
 
