@@ -1,4 +1,4 @@
-description: "Scheduled 22:00 StateLog EveningReview prompt via proactive workflow-inform conversation seed (0 LLM until reply)"
+description: "Scheduled 22:00 zero-LLM Evening Mood Review trigger via Principal Gateway (with PIM recap)"
 schedule: "0 22 * * *"
 catchup_window: "3h"
 overlap_policy: "latest"
@@ -84,21 +84,46 @@ steps:
       '
     output: PIM_SNAPSHOT
 
-  - name: seed_evening_review
+  - name: trigger_mood_review
     depends:
       - fetch_pim_snapshot
-    description: "Open interactive StateLog EveningReview inform with conversation seed via workflow-inform"
+    description: "Trigger zero-LLM Evening Mood Review via Principal Gateway"
+    timeout_sec: 30
     run: |
       set -euo pipefail
-      SEED_JSON=$(python3 -c 'import json, os; print(json.dumps({"topic": "Evening Review (StateLog)", "context_ref": {"dag": "evening-review", "run_id": os.environ.get("DAG_RUN_ID", ""), "intent": "StateLog/EveningReview"}}))')
-      BODY="🌙 **Evening Review (22:00)** — Reply to start your StateLog EveningReview (3-block mood check-in & daily summary)."
-      if [[ -n "${PIM_SNAPSHOT:-}" ]]; then
-          BODY=$(printf '%s\n\n%s' "${BODY}" "${PIM_SNAPSHOT}")
-      fi
-      printf '%s\n' "${BODY}" | workflow-inform \
-        --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
-        --step seed_evening_review \
-        --tier info \
-        --title "Evening Review (StateLog)" \
-        --session-title "Evening Review (StateLog)" \
-        --conversation-seed "${SEED_JSON}"
+      GATEWAY_URL="${consts.PRINCIPAL_GATEWAY}" \
+      PIM_SNAPSHOT="${PIM_SNAPSHOT:-}" \
+      python3 -c '
+      import json, os, sys, urllib.error, urllib.request
+
+      gateway = os.environ["GATEWAY_URL"].rstrip("/")
+      token = os.environ.get("PRINCIPAL_GATEWAY_TOKEN", "").strip()
+      if not token:
+          print("PRINCIPAL_GATEWAY_TOKEN is not set", file=sys.stderr)
+          raise SystemExit(1)
+
+      payload = {
+          "kind": "evening",
+          "source": "dagu:evening-review",
+          "recap_markdown": os.environ.get("PIM_SNAPSHOT", "").strip(),
+          "notify_signal": True,
+      }
+      data = json.dumps(payload).encode("utf-8")
+      req = urllib.request.Request(
+          f"{gateway}/v1/mood/reviews/trigger",
+          data=data,
+          method="POST",
+          headers={
+              "Authorization": f"Bearer {token}",
+              "Content-Type": "application/json",
+              "Accept": "application/json",
+          },
+      )
+      try:
+          with urllib.request.urlopen(req, timeout=20) as resp:
+              print(resp.read().decode("utf-8"))
+      except urllib.error.HTTPError as exc:
+          err_body = exc.read().decode("utf-8", errors="replace")
+          print(f"Mood review trigger failed: HTTP {exc.code}: {err_body}", file=sys.stderr)
+          raise SystemExit(1) from exc
+      '

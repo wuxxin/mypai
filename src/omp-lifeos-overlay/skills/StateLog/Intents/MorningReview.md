@@ -4,9 +4,9 @@ Fragt den Schlaf der letzten Nacht und die Energie, bietet den Affirmations-Rese
 
 ## Ideal State
 
-- Zwei Fragen plus ein Angebot, in **einem** interaktiven Formular: Schlaf (S) mit seinen Polen („wie erholt bist du aufgewacht?"), Energie (E) mit den Protokollpolen, dazu eine Checkbox „Affirmation gemacht?" — mehr nicht, ein Morgen hat keine Zeit für Blöcke.
+- Zwei Fragen plus ein Angebot, in **einem** interaktiven Formular: Schlafqualität (SC) mit seinen Polen („wie erholt bist du aufgewacht?"), Energie (E) mit den Protokollpolen, dazu eine Checkbox „Affirmation gemacht?" — mehr nicht, ein Morgen hat keine Zeit für Blöcke.
 - Kein Rating wird erschlossen; keine Analyse im Lauf; keine der LifeOS-Eigenflächen (R, F, C, CF) wird gefragt — die gehören zu Pulse (`PREFERENCES.md` § Frageordnung).
-- Antworten landen als `bun LIFEOS/TOOLS/State.ts log "S+2 …" --source interview`; ein gemachtes „Ja" bei der Affirmation ist `reset A`, kein Rating. Notizen wörtlich aus seinen Worten.
+- Antworten landen als `bun LIFEOS/TOOLS/State.ts log "SC+2 …" --source interview --review morning`; ein gemachtes „Ja" bei der Affirmation ist `reset A`, kein Rating. Notizen wörtlich aus seinen Worten.
 - Der Schluss ist eine Zeile: was gesetzt wurde, was offen blieb. Kein Trend, keine Deutung, kein Graph.
 
 ## Anti-criteria
@@ -18,7 +18,7 @@ Fragt den Schlaf der letzten Nacht und die Energie, bietet den Affirmations-Rese
 ## Tool contract
 
 - Formular: eine Radio-Gruppe je Dimension mit genau den sechs Werten (−3 −2 −1 +1 +2 +3, nie 0, keine Vorauswahl), dazu die Checkbox für A und ein freies Notizfeld.
-- Pro Antwort ein Aufruf: `bun LIFEOS/TOOLS/State.ts log "<CODE><±N> [Notiz]" --source interview`; Reset: `bun LIFEOS/TOOLS/State.ts reset A`.
+- Pro Antwort ein Aufruf: `bun LIFEOS/TOOLS/State.ts log "<CODE><±N> [Notiz]" --source interview --review morning` (Codes: `SC`, `E` entsprechend `State.ts` `MOOD_COLUMNS`); Reset: `bun LIFEOS/TOOLS/State.ts reset A`.
 - Null-Antwort = diese eine Frage neu stellen, nie 0 schreiben, nie klemmen.
 
 ## Zeitplan
