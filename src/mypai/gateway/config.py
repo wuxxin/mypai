@@ -51,6 +51,7 @@ from mypai.defaults import (
     default_desktop_bridge_socket,
     default_gateway_config_path,
     default_lifeos_cwd,
+    default_lifeos_dir,
     default_omp_daemon_dir,
     default_prompts_dir,
     default_signal_inbox_dir,
@@ -365,6 +366,38 @@ class PimConfig(BaseModel):
         return _expand_path(v)
 
 
+def _default_mood_protocol_path() -> Path:
+    return default_lifeos_cwd() / "CUSTOMIZATIONS" / "SKILLS" / "Interview" / "MoodProtocol.md"
+
+
+def _default_mood_state_tool_path() -> Path:
+    return default_lifeos_dir() / "TOOLS" / "State.ts"
+
+
+class MoodConfig(BaseModel):
+    """Zero-LLM Hybrid Mood Review (State.ts + MoodProtocol.md) gateway settings."""
+
+    enabled: bool = True
+    protocol_path: Path = Field(default_factory=_default_mood_protocol_path)
+    state_tool_path: Path = Field(default_factory=_default_mood_state_tool_path)
+    review_ttl_hours: int = Field(default=12, ge=1, le=72)
+    signal_notify_on_trigger: bool = True
+
+    @field_validator("protocol_path", mode="before")
+    @classmethod
+    def _validate_protocol_path(cls, v: Any) -> Path:
+        if v is None or (isinstance(v, str) and not v.strip()):
+            return _default_mood_protocol_path()
+        return _expand_path(v)
+
+    @field_validator("state_tool_path", mode="before")
+    @classmethod
+    def _validate_state_tool_path(cls, v: Any) -> Path:
+        if v is None or (isinstance(v, str) and not v.strip()):
+            return _default_mood_state_tool_path()
+        return _expand_path(v)
+
+
 class VoiceConfig(BaseModel):
     """WebUI Voice Mode and Gateway Realtime WS proxy settings."""
 
@@ -526,6 +559,7 @@ class GatewayFileConfig(BaseModel):
     syncthing: SyncthingConfig = Field(default_factory=SyncthingConfig)
     ui: UiConfig = Field(default_factory=UiConfig)
     pim: PimConfig = Field(default_factory=PimConfig)
+    mood: MoodConfig = Field(default_factory=MoodConfig)
     voice: VoiceConfig = Field(default_factory=VoiceConfig)
     system_ops: SystemOpsConfig = Field(default_factory=SystemOpsConfig)
     board: BoardConfig = Field(default_factory=BoardConfig)
@@ -673,6 +707,7 @@ class GatewayConfig(BaseSettings):
     syncthing: SyncthingConfig = Field(default_factory=SyncthingConfig)
     ui: UiConfig = Field(default_factory=UiConfig)
     pim: PimConfig = Field(default_factory=PimConfig)
+    mood: MoodConfig = Field(default_factory=MoodConfig)
     voice: VoiceConfig = Field(default_factory=VoiceConfig)
     system_ops: SystemOpsConfig = Field(default_factory=SystemOpsConfig)
     board: BoardConfig = Field(default_factory=BoardConfig)
@@ -689,6 +724,7 @@ class GatewayConfig(BaseSettings):
         self.syncthing = file_cfg.syncthing
         self.ui = file_cfg.ui
         self.pim = file_cfg.pim
+        self.mood = file_cfg.mood
         self.voice = file_cfg.voice
         self.system_ops = file_cfg.system_ops
         self.board = file_cfg.board

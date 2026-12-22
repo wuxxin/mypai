@@ -39,31 +39,33 @@ When working through Phases 8+ in Antigravity, **proactively remind the Principa
 
 ---
 
-## Active Roadmap (Phase 16 — Pre-`/grill-me` Draft)
+## Active Roadmap (Phase 16 — Spec Locked, `M0` Ready)
 
-### Phase 16 — Hybrid Zero-LLM Mood Review (Pre-`/grill-me` Draft)
+### Phase 16 — Hybrid Zero-LLM Mood Review, Interactive `agy` Telemetry, Docs Overhaul & `v0.5.0` Release
 
-- **Gateway-Owned Zero-LLM `MoodReviewEngine` (`State.ts` + `MoodProtocol.md` SSOT):**
+Locked via `/grill-me` in [Phase 16 Design Spec](phase16-design-spec.md) (`M0` clean baseline + Wave 1 disjoint tracks `T1`–`T5` + Wave 2 `T6` site-wide browser-inspected docs overhaul + focused Tier 2 `security-arch-auditor` gate + combined `Phases 0 → 16` live gate + `v0.5.0` release):
 
-    - Parse questions and `−`/`+` anchors dynamically at runtime from private `$LIFEOS_CWD/CUSTOMIZATIONS/SKILLS/Interview/MoodProtocol.md` (clean fallback to `State.ts`'s built-in signed `±3` roster when absent; zero private text in the public repo).
-    - Persist active in-progress review state in `mypai-principal-gateway` (Evening Review: 12 dims in 3 blocks of 4 `E MT FK PR` · `M UR TP AN` · `AU SE ST SZ` + habits `K`/`W`/`A` + verbatim notes; Morning Review: Sleep `S`/`SC` + Energy `E` + Affirmation `A` + note) so reviews can start on one surface and finish seamlessly on another.
-    - Persist completed ratings directly through `bun ~/.claude/LIFEOS/TOOLS/State.ts log "<CODE><±N> [note]" --source interview --review evening|morning`, `reset A|K|W`, and emit the exact `State.ts mood-md` row with **zero LLM calls**.
-    - Keep mood payloads strictly authenticated (UI-cookie + CSRF on `/ui/mood`, Bearer-authenticated host desktop applet access; never exposed unauthenticated or to cloud harnesses).
+- **Gateway-Owned Zero-LLM `MoodReviewEngine` (`T1` — `State.ts` + `MoodProtocol.md` SSOT):**
 
-- **Signal Self-Cleaning Single-Poll Wizard (`/mood` & 0-LLM `evening-review.yaml`):**
+    - Runtime-parse questions and `−`/`+` anchors from `$LIFEOS_CWD/CUSTOMIZATIONS/SKILLS/Interview/MoodProtocol.md` (clean fallback to `State.ts`'s built-in signed `±3` roster when absent; zero private text in the public repo).
+    - Persist concurrent active Evening (3×4 blocks `E MT FK PR` · `M UR TP AN` · `AU SE ST SZ` + habits `K`/`W`/`A`) and Morning (`SC` + `E` + `A`) drafts in PostgreSQL (`014_phase16_mood_reviews.sql`, `MR-<uuidv7>`, 12h TTL) with atomic batch commit via `State.ts` on completion only.
+    - Fail-closed privacy boundaries: `/ui/mood/*` (UI cookie + CSRF), data-bearing `/v1/mood/*` strictly bridge-only (`0600` host `callback.token`), trigger-only `POST /v1/mood/reviews/trigger` (dual-token, strictly non-PII receipt), and non-PII `/v1/overview` summary.
 
-    - Triggerable via `/mood` (`/mood evening`, `/mood morning`, `/mood cancel`), scheduled 22:00 `evening-review.yaml` (upgraded from LLM conversation seed to direct `POST /v1/mood/reviews`), or WebUI / GNOME `mypai-attention`.
-    - Sends one clean Signal poll at a time (`N/12 · <Dimension>` + anchors, options `["+3", "+2", "+1", "-1", "-2", "-3", "Skip"]`, zero excluded); on each inbound `poll_vote`, immediately `remoteDelete`s the answered poll (fallback `sendPollTerminate`) and posts the next dimension so chat stays clutter-free.
-    - Supports verbatim free-text note replies (attaching to the last/current dimension), compact shorthand parsing (`E+2 MT-1 ...`), and a final multi-select habits poll (`Walk`, `Workout`, `Affirmation`, `None`) before writing via `State.ts` and replying with the generated `mood-md` row.
+- **Signal Self-Cleaning Single-Poll Wizard & 0-LLM `evening-review.yaml` (`T2`):**
 
-- **WebUI (`:22085/ui`) & Native GNOME `mypai-attention` Mood Form (Zero-LLM):**
+    - `/mood` (`/mood evening|morning|status|note|done|cancel|<shorthand>`), single-poll `remoteDelete` (fallback `sendPollTerminate`), multi-select Evening habits poll with `✅ Save & Finish` (single-select Morning `Affirmation`/`Skip`), swipe-reply verbatim notes + pure shorthand interception without hijacking normal unquoted `principal-chat`, 22:00 `evening-review.yaml` cutover to `POST /v1/mood/reviews/trigger`, and `MorningReview.md` alignment to `SC`.
 
-    - Dedicated full-form mood review interface in both the Svelte 5 SPA and GTK4/Libadwaita `mypai-attention` displaying all grouped dimensions at once (3×4 Evening blocks or Morning 2-question card), 6 tactile `-3 -2 -1 +1 +2 +3` toggle pills (never `0`, no preselection), per-dimension/session note fields, and habit toggles (`Walk`, `Workout`, `Affirmation`).
-    - Cross-surface live sync: pre-fills answers already tapped on Signal, and submitting from WebUI or `mypai-attention` writes via `State.ts` and immediately deletes/terminates any open Signal poll.
+- **WebUI `#/mood` Tab (`T3`) & Native GNOME GTK4 `mypai-attention` Mood Form (`T4`):**
 
-- **Optional Telemetry Enhancement (Triage in `/grill-me`):** Decide whether to add close-time `TurnTelemetry` (`model`, `input_tokens`, `cached_input_tokens`, `output_tokens`) for interactive `agy` CLI / Antigravity GUI sessions by summing native JSONL `PLANNER_RESPONSE` rows in `$ANTIGRAVITY_APP_DATA_DIR/brain/$CONVERSATION_ID/.system_generated/logs/transcript.jsonl` on `SessionEnd` / exit (matching existing `agy-call --workflow` telemetry with zero network/DOM dissection).
+    - 6th top-level WebUI `Mood` tab (`#/mood`, active badge + `AttentionView` banner) and GTK4 `Adw.ViewStack` (`Queue` | `Mood` + `--mood [evening|morning]` CLI flag), rendering all grouped dimensions at once with 6 tactile `-3..-1 +1..+3` pills (never `0`, no preselection), notes, habits, live cross-surface sync, and instant Signal poll cleanup on submit/cancel.
 
-- **Combined `Phases 0 → 16` Closing Gate, Docs Overhaul & `v0.5.0` Release:** Run one consolidated interactive Principal walkthrough at Phase 16 closeout covering Phases 0–16 (including Phase 15 surfaces, local-model standard chat efficiency with zero tool churn or unneeded retries/calls, and Phase 16 live hybrid Mood Review across Signal, WebUI, and GNOME `mypai-attention`), a full site-wide docs overhaul (integration-centric polish, cross-page link/consistency sweep, fresh screenshots/diagrams with `mkdocs build --strict` at `0` warnings, and visual inspection of the rendered site via the built-in browser for usability, common-usage clarity, and good naming), plus annotated SemVer tag `v0.5.0` and `submodules/aur-packages/mypai-git` rebuild.
+- **Interactive Antigravity `Stop`-Hook `TurnTelemetry` (`T5`):**
+
+    - Fail-silent stdlib-only `bin/agy-telemetry-hook` wired via `gemini/config/hooks.json` (`Stop` event), summing numeric `PLANNER_RESPONSE` token counts from `transcript.jsonl` (zero prompt/text reads, skips `AGY_EPHEMERAL=1`) and idempotently upserting `CL-<conversation_id>` to `POST /v1/telemetry/turns`.
+
+- **Wave 2 Docs Overhaul, Tier 2 Security Audit, Combined `Phases 0 → 16` Closing Gate & `v0.5.0` Release (`T6` + `security-arch-auditor` + Coordinator):**
+
+    - Site-wide integration-centric MkDocs overhaul (`mkdocs build --strict`, `0` warnings) with sanitized non-PII screenshots and built-in browser visual/UX inspection, focused Tier 2 read-only `security-arch-auditor` gate before live cutover, consolidated `Phases 0 → 16` interactive Principal walkthrough (including local-model 0-churn standard chat check and live 3-surface Mood Review), annotated `v0.5.0` tag, and `submodules/aur-packages/mypai-git` rebuild.
 
 ---
 
