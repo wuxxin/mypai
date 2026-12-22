@@ -336,7 +336,13 @@ const loadIssues: Loader = async (cfg, warn) => {
 };
 
 export const loadCaptures: Loader = async (cfg, warn) => {
-  const res = await fetch(`${PULSE}/api/synapse?fresh=1`, { headers: pulseAuthHeaders(), signal: AbortSignal.timeout(8000) });
+  const isLoopback = (() => {
+    try {
+      const u = new URL(PULSE);
+      return u.protocol === "http:" && !u.username && !u.password && ["127.0.0.1", "localhost", "::1", "[::1]"].includes(u.hostname.toLowerCase());
+    } catch { return false; }
+  })();
+  const res = await fetch(`${PULSE}/api/synapse?fresh=1`, { headers: isLoopback ? pulseAuthHeaders() : {}, redirect: "manual", signal: AbortSignal.timeout(8000) });
   if (!res.ok) throw new Error(`synapse api returned ${res.status}`);
   const d: any = await res.json();
   checkFresh(d.generated_at, "synapse mirror", cfg, warn);

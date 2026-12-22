@@ -264,6 +264,14 @@ def build_system_routes(ctx: GatewayContext) -> list[Route]:
             )
         raw_prefix = request.query_params.get("prefix")
         prefix = raw_prefix if raw_prefix else None
+        if prefix is not None and (
+            len(prefix) > 128 or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in prefix)
+        ):
+            return JSONResponse(
+                {"ok": False, "error": "prefix must be <= 128 printable characters"},
+                status_code=422,
+                headers={"Cache-Control": "no-store"},
+            )
         raw_per_page = request.query_params.get("per_page")
         per_page = 100
         if raw_per_page is not None and raw_per_page != "":

@@ -11,7 +11,7 @@
  */
 
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -19,6 +19,27 @@ export const PULSE_AUTH_COOKIE_NAME = "mypai_pulse_auth";
 export const PULSE_SESSION_LABEL = "mypai-pulse-session-v1";
 export const PULSE_SESSION_MAX_AGE = 2_592_000; // 30 days
 export const PULSE_AUTH_REALM = "mypai-pulse";
+export const MAX_LOGIN_BODY_BYTES = 4096;
+
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+const LOGIN_HTML_HEADERS = {
+  "Content-Type": "text/html; charset=utf-8",
+  "Cache-Control": "no-store",
+  "X-Frame-Options": "DENY",
+  "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
+} as const;
+
+/** Strict loopback-only HTTP URL guard (prevents SSRF and Bearer token exfiltration). */
+export function isAllowedLoopbackHttpUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "http:") return false;
+    if (parsed.username || parsed.password) return false;
+    return LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
 
 export interface PulseAuthOptions {
   env?: Record<string, string | undefined>;
@@ -80,7 +101,8 @@ export function readPulseAuthToken(opts: PulseAuthOptions = {}): string | null {
 
   const filePath = pulseAuthTokenPath(opts);
   try {
-    if (!existsSync(filePath)) return null;
+    const st = lstatSync(filePath);
+    if (!st.isFile()) return null;
     const raw = readFileSync(filePath, "utf8").trim();
     return raw.length > 0 ? raw : null;
   } catch {
@@ -100,7 +122,11 @@ export function ensurePulseAuthToken(opts: PulseAuthOptions = {}): string | null
 
   const filePath = pulseAuthTokenPath(opts);
   try {
-    if (existsSync(filePath)) {
+    const st = lstatSync(filePath);
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refusing symlink token path: ${filePath}`);
+    }
+    if (st.isFile()) {
       const existing = readFileSync(filePath, "utf8").trim();
       if (existing.length > 0) {
         try {
@@ -111,15 +137,18 @@ export function ensurePulseAuthToken(opts: PulseAuthOptions = {}): string | null
         return existing;
       }
     }
-  } catch {
-    // Fall through to generate a fresh token
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith("Refusing symlink")) {
+      throw err;
+    }
+    // Missing file: fall through to generate a fresh token
   }
 
   const token = randomBytes(32).toString("hex");
   const dir = dirname(filePath);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const tmpPath = `${filePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-  writeFileSync(tmpPath, `${token}\n`, { encoding: "utf8", mode: 0o600 });
+  const tmpPath = `${filePath}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
+  writeFileSync(tmpPath, `${token}\n`, { encoding: "utf8", mode: 0o600, flag: "wx" });
   try {
     chmodSync(tmpPath, 0o600);
   } catch {
@@ -167,28 +196,30 @@ export function parseCookieHeader(header: string | null, name: string): string |
   return null;
 }
 
-/** Validate a post-login redirect path: must be relative (`/...`), never protocol-relative (`//...`). */
+/** Validate and canonicalize a post-login redirect path: relative ByteString (`/...`), never `//...` or `/auth/*`. */
 export function sanitizeNextPath(raw: string | null | undefined): string {
   if (typeof raw !== "string") return "/";
   const trimmed = raw.trim();
   if (!trimmed.startsWith("/")) return "/";
   if (trimmed.startsWith("//") || trimmed.startsWith("/\\")) return "/";
   if (/[\x00-\x1f\x7f]/.test(trimmed)) return "/";
-  if (
-    trimmed === "/auth/login" ||
-    trimmed.startsWith("/auth/login?") ||
-    trimmed === "/auth/logout" ||
-    trimmed.startsWith("/auth/logout?")
-  ) {
+  try {
+    const u = new URL(trimmed, "http://pulse.local");
+    if (u.origin !== "http://pulse.local") return "/";
+    if (/^\/auth\/(?:login|logout)(?:\/|$)/i.test(u.pathname)) return "/";
+    const canonical = `${u.pathname}${u.search}${u.hash}`;
+    if (!canonical.startsWith("/") || canonical.startsWith("//")) return "/";
+    return canonical;
+  } catch {
     return "/";
   }
-  return trimmed;
 }
 
 function escapeHtmlAttr(value: string): string {
   return value
     .replaceAll("&", "&amp;")
     .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;");
 }
@@ -304,31 +335,83 @@ function buildClearCookie(): string {
   return `${PULSE_AUTH_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`;
 }
 
-async function parseLoginBody(
+async function readBoundedText(
   req: Request,
-): Promise<{ isJson: boolean; token: string; next: string } | null> {
+  maxBytes: number,
+): Promise<{ text: string } | { tooLarge: true }> {
+  const clHeader = req.headers.get("content-length");
+  if (clHeader !== null) {
+    const cl = Number(clHeader.trim());
+    if (Number.isFinite(cl) && cl > maxBytes) {
+      return { tooLarge: true };
+    }
+  }
+  if (!req.body) return { text: "" };
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          return { tooLarge: true };
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { text: new TextDecoder("utf-8").decode(merged) };
+}
+
+type ParsedLoginResult =
+  | { ok: true; isJson: boolean; token: string; next: string }
+  | { ok: false; status: 400 | 413; error: string };
+
+async function parseLoginBody(req: Request): Promise<ParsedLoginResult> {
   const ct = (req.headers.get("content-type") ?? "").toLowerCase();
-  if (ct.includes("application/json")) {
+  const isJson = ct.includes("application/json");
+  const isForm = ct.includes("application/x-www-form-urlencoded");
+  if (!isJson && !isForm) {
+    return {
+      ok: false,
+      status: 400,
+      error: "Expected application/x-www-form-urlencoded or application/json",
+    };
+  }
+  const body = await readBoundedText(req, MAX_LOGIN_BODY_BYTES);
+  if ("tooLarge" in body) {
+    return { ok: false, status: 413, error: "Login payload too large" };
+  }
+  if (isJson) {
     try {
-      const data = (await req.json()) as Record<string, unknown>;
+      const data = JSON.parse(body.text) as Record<string, unknown>;
       const token = typeof data?.token === "string" ? data.token.trim() : "";
       const next = sanitizeNextPath(typeof data?.next === "string" ? data.next : "/");
-      return { isJson: true, token, next };
+      return { ok: true, isJson: true, token, next };
     } catch {
-      return null;
+      return { ok: false, status: 400, error: "Invalid JSON body" };
     }
   }
-  if (ct.includes("application/x-www-form-urlencoded")) {
-    try {
-      const params = new URLSearchParams(await req.text());
-      const token = (params.get("token") ?? "").trim();
-      const next = sanitizeNextPath(params.get("next"));
-      return { isJson: false, token, next };
-    } catch {
-      return null;
-    }
+  try {
+    const params = new URLSearchParams(body.text);
+    const token = (params.get("token") ?? "").trim();
+    const next = sanitizeNextPath(params.get("next"));
+    return { ok: true, isJson: false, token, next };
+  } catch {
+    return { ok: false, status: 400, error: "Invalid form body" };
   }
-  return null;
 }
 
 /**
@@ -351,19 +434,16 @@ export async function pulseAuthGate(
     const next = sanitizeNextPath(url.searchParams.get("next"));
     return new Response(renderLoginHtml(next), {
       status: 200,
-      headers: {
-        "Content-Type": "text/html; charset=utf-8",
-        "Cache-Control": "no-store",
-      },
+      headers: LOGIN_HTML_HEADERS,
     });
   }
 
   if (pathname === "/auth/login" && method === "POST") {
     const parsed = await parseLoginBody(req);
-    if (!parsed) {
+    if (!parsed.ok) {
       return Response.json(
-        { ok: false, error: "Expected application/x-www-form-urlencoded or application/json" },
-        { status: 400, headers: { "Cache-Control": "no-store" } },
+        { ok: false, error: parsed.error },
+        { status: parsed.status, headers: { "Cache-Control": "no-store" } },
       );
     }
     if (!token || !timingSafeEqualStrings(parsed.token, token)) {
@@ -375,10 +455,7 @@ export async function pulseAuthGate(
       }
       return new Response(renderLoginHtml(parsed.next, "Invalid Pulse token."), {
         status: 401,
-        headers: {
-          "Content-Type": "text/html; charset=utf-8",
-          "Cache-Control": "no-store",
-        },
+        headers: LOGIN_HTML_HEADERS,
       });
     }
 

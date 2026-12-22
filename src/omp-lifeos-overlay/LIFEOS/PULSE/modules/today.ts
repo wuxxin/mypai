@@ -1,5 +1,6 @@
 import { PRIVATE_SKILL_NAMES } from "../../TOOLS/CodeDataBoundary.ts";
 import { DIMENSIONS, freshnessTier, readLog, deriveCurrent } from "../../TOOLS/State.ts";
+import { pulseAuthHeaders } from "../lib/pulse-auth.ts";
 /**
  * Today Pulse module — the daily front door (the `/` and `/today` pages).
  *
@@ -1476,7 +1477,7 @@ const SOURCE_COPY: Record<string, { absent: Omit<Unavailable, "state">; setup: O
 async function moduleSwitchedOff(path: string): Promise<boolean> {
   const key = path.replace(/^\/api\//, "").split(/[/?]/)[0];
   try {
-    const res = await fetch(`${pulseOrigin()}/api/config/modules`, { signal: AbortSignal.timeout(5_000), redirect: "error" });
+    const res = await fetch(`${pulseOrigin()}/api/config/modules`, { headers: pulseAuthHeaders(), signal: AbortSignal.timeout(5_000), redirect: "error" });
     const body = (await res.json()) as { modules?: Record<string, unknown> } | null;
     return res.ok && body?.modules?.[key] === false;
   } catch {
@@ -1485,7 +1486,7 @@ async function moduleSwitchedOff(path: string): Promise<boolean> {
 }
 
 export async function getJson<T>(path: string): Promise<T> {
-  const res = await fetch(`${pulseOrigin()}${path}`, { signal: AbortSignal.timeout(15_000), redirect: "error" });
+  const res = await fetch(`${pulseOrigin()}${path}`, { headers: pulseAuthHeaders(), signal: AbortSignal.timeout(15_000), redirect: "error" });
   let body: unknown = null;
   try { body = await res.json(); } catch { body = null; }
   const gone = unavailableFrom(body);

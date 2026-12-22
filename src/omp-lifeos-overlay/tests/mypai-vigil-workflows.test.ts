@@ -1,10 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import {
   cronPeriodMinutes,
+  hasWorkflowRunTransition,
   lateSeverity,
   liveDaguLifeosWorkflows,
   liveMypaiServiceExits,
   liveMypaiServices,
+  workflowRunOccurrence,
   type DaguDagItem,
 } from "../LIFEOS/VIGIL/adapters/lib/MyPaiAdapters.ts";
 import {
@@ -168,14 +170,14 @@ describe("Vigil MyPaiAdapters (services, services_exit, workflows)", () => {
       expect(svcSnap.loaded).toEqual(["mypai-gateway.service", "mypai-pulse.service"]);
 
       const exitSnap = await liveMypaiServiceExits({ env, now: NOW });
-      expect(exitSnap.jobs["mypai-gateway.service"]).toEqual({
+      expect(exitSnap.jobs["mypai-gateway"]).toEqual({
         pid: true,
         status: 0,
         title: "mypai-gateway",
         purpose: "MyPAI Principal Gateway",
       });
-      expect(exitSnap.jobs["mypai-pulse.service"]?.pid).toBe(true);
-      expect(exitSnap.jobs["mypai-dagu.service"]).toEqual({
+      expect(exitSnap.jobs["mypai-pulse"]?.pid).toBe(true);
+      expect(exitSnap.jobs["mypai-dagu"]).toEqual({
         pid: false,
         status: 1,
         title: "mypai-dagu",
@@ -213,11 +215,13 @@ describe("Vigil MyPaiAdapters (services, services_exit, workflows)", () => {
         status: "succeeded",
         at: "2026-12-22T07:01:30Z",
         runs: 1,
+        runId: "run-001",
       });
       expect(snap["lifeos-heartbeat"]).toEqual({
         status: "failed",
         at: "2026-12-22T10:00:10Z",
         runs: 1,
+        runId: "run-002",
         late: "high",
       });
       // Suspended DAG must never be marked late even with old finishedAt.
@@ -225,11 +229,13 @@ describe("Vigil MyPaiAdapters (services, services_exit, workflows)", () => {
         status: "failed",
         at: "2026-12-10T02:05:00Z",
         runs: 1,
+        runId: "run-003",
       });
       expect(snap["lifeos-active-sync"]).toEqual({
         status: "running",
         at: "2026-12-22T11:59:00Z",
         runs: 1,
+        runId: "run-004",
       });
       expect(snap["lifeos-manual-audit"]).toEqual({
         status: "succeeded",
@@ -412,12 +418,14 @@ describe("Pulse Workflows v2 DaguWorkflows read-only projection", () => {
       reason: DAGU_READ_ONLY_REASON,
     });
 
-    // Write routes targeting dagu:* or lifeos-* are refused with HTTP 403.
+    // Write routes targeting dagu:* or lifeos-* (incl. case-insensitive & after:) are refused with HTTP 403.
     for (const payload of [
       { id: "dagu:lifeos-morning-brief" },
       { name: "lifeos-heartbeat" },
+      { name: "LIFEOS-HEARTBEAT" },
       { workflow: "lifeos-morning-brief", input: {} },
       { upstream: "lifeos-a", downstream: "other" },
+      { name: "my-new-wf", template: "after-chain", after: "lifeos-cost-aggregation" },
     ]) {
       const res = daguReadOnlyRefusal(payload);
       expect(res?.status).toBe(403);
@@ -429,5 +437,49 @@ describe("Pulse Workflows v2 DaguWorkflows read-only projection", () => {
     // Non-Dagu workflow writes pass through (null).
     expect(daguReadOnlyRefusal({ name: "my-custom-workflow" })).toBeNull();
     expect(daguReadOnlyRefusal({ id: "systemd:com.lifeos.pulse" })).toBeNull();
+  });
+
+  test("security & diff regressions: SSRF guard, cron weekday guard, services_exit label, and repeat Dagu failures", async () => {
+    // 1. Non-loopback PRINCIPAL_GATEWAY_URL rejected fail-closed (no Bearer exfiltration).
+    await expect(
+      liveMypaiServices({
+        env: { PRINCIPAL_GATEWAY_URL: "https://evil.example", PRINCIPAL_GATEWAY_TOKEN: "secret" },
+      }),
+    ).rejects.toThrow("Refusing non-loopback");
+    const emptySnap = await fetchDaguLifeosSnapshot({
+      env: { PRINCIPAL_GATEWAY_URL: "http://169.254.169.254", PRINCIPAL_GATEWAY_TOKEN: "secret" },
+      fetchImpl: (() => { throw new Error("should not fetch non-loopback"); }) as unknown as typeof fetch,
+    });
+    expect(emptySnap.records).toEqual([]);
+
+    // 2. Weekday-constrained minute-step cron does not falsely report 15m period.
+    expect(cronPeriodMinutes("*/15 * * * 1-5")).toBeNull();
+    expect(parseDaguSchedule("*/15 * * * 1-5").periodMinutes).toBeNull();
+
+    // 3. services_exit strips .service so diff() hint never says .service.service.
+    const exits = await liveMypaiServiceExits({
+      env: { PRINCIPAL_GATEWAY_TOKEN: "tok" },
+      fetchImpl: (async () =>
+        new Response(
+          JSON.stringify({
+            services: [
+              { id: "mypai-gateway.service", load_state: "loaded", active_state: "failed", description: "Gateway" },
+            ],
+          }),
+          { status: 200 },
+        )) as unknown as typeof fetch,
+    });
+    expect(exits.jobs["mypai-gateway"]).toBeDefined();
+    expect(exits.jobs["mypai-gateway.service"]).toBeUndefined();
+
+    // 4. Vigil workflows transition helper detects post-initial Dagu failures via runId even when runs stays 1.
+    const prevRow = { status: "succeeded", at: "2026-12-22T01:00:00Z", runs: 1, runId: "run-1" };
+    const nextFail = { status: "failed", at: "2026-12-22T01:15:00Z", runs: 1, runId: "run-2" };
+    const sameFail = { status: "failed", at: "2026-12-22T01:15:00Z", runs: 1, runId: "run-2" };
+    const runningToFail = { status: "failed", at: "2026-12-22T01:16:00Z", runs: 1, runId: "run-3" };
+    expect(hasWorkflowRunTransition(prevRow, nextFail)).toBe(true);
+    expect(hasWorkflowRunTransition(nextFail, sameFail)).toBe(false);
+    expect(hasWorkflowRunTransition({ status: "running", at: "2026-12-22T01:15:00Z", runs: 1, runId: "run-3" }, runningToFail)).toBe(true);
+    expect(workflowRunOccurrence(nextFail)).toBe("run-2:failed");
   });
 });

@@ -169,12 +169,11 @@ const POLICY_REFUSAL_PATTERNS: readonly RegExp[] = [
   /^\[policy-refusal\](?:\s|$)/i,
   /\buse the [a-z0-9_-]+ tool instead\b/i,
   /\b(?:bash|tool)Interceptor\b/i,
-  /\bblocked by\b/i,
-  /\bpermission denied by\b/i,
-  /\brefused by\b/i,
+  /^(?:blocked|refused|permission denied) by (?:LifeOS|hook|policy|SecurityValidator|bashInterceptor|toolInterceptor|PreToolUse|user|principal)\b/i,
+  /\bblocked by LifeOS hook\b/i,
   /\bpolicy[- ]refusal\b/i,
-  /\bdenied by user\b/i,
-  /\bask denied\b/i,
+  /^denied by user\b/i,
+  /^ask denied\b/i,
 ];
 
 export type ToolFailureKind = "policy_refusal" | "tool_error";
@@ -204,9 +203,14 @@ export function classifyToolFailure(rawContent: string, wasPolicyBlocked: boolea
 
 /** Resolve the local Pulse Bearer token from PULSE_AUTH_TOKEN or $LIFEOS_DIR/USER/MEMORY/STATE/pulse-auth.token. */
 export function resolvePulseHttpAuthToken(): string | null {
+  if ((process.env.PULSE_AUTH_DISABLED ?? "").trim() === "1") return null;
   const envToken = process.env.PULSE_AUTH_TOKEN?.trim();
   if (envToken) return envToken;
-  const payloadDir = process.env.LIFEOS_DIR?.trim() || PAYLOAD_DIR;
+  const payloadDir = process.env.CLAUDE_PLUGIN_ROOT?.trim()
+    ? join(process.env.CLAUDE_PLUGIN_ROOT.trim(), "LIFEOS")
+    : process.env.CLAUDE_CONFIG_DIR?.trim()
+      ? join(process.env.CLAUDE_CONFIG_DIR.trim(), "LIFEOS")
+      : process.env.LIFEOS_DIR?.trim() || PAYLOAD_DIR;
   try {
     const token = readFileSync(join(payloadDir, ...PULSE_AUTH_TOKEN_REL), "utf8").trim();
     return token || null;
@@ -216,6 +220,7 @@ export function resolvePulseHttpAuthToken(): string | null {
 }
 
 function isPulseHookUrl(rawUrl: string): boolean {
+  if (!isAllowedLoopbackHookUrl(rawUrl)) return false;
   try {
     const parsed = new URL(rawUrl);
     const pulsePort = process.env.PULSE_PORT?.trim() || "31337";

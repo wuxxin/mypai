@@ -294,10 +294,17 @@ describe("explicit --note flag (parseLogArgs / attachExplicitNote / CLI)", () =>
       );
       expect(ok2.exitCode).toBe(0);
 
+      const ok3 = Bun.spawnSync(
+        ["bun", stateModulePath, "log", "M+1", "--note", "--source evil --review evening", "--source", "interview"],
+        { env },
+      );
+      expect(ok3.exitCode).toBe(0);
+
       const lines = readFileSync(join(cliDir, "log.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
-      expect(lines).toHaveLength(2);
+      expect(lines).toHaveLength(3);
       expect(lines[0]).toMatchObject({ dim: "E", value: 2, note: "M1 MacBook", source: "interview" });
       expect(lines[1]).toMatchObject({ dim: "SC", value: 1, note: "A good day", source: "interview" });
+      expect(lines[2]).toMatchObject({ dim: "M", value: 1, note: "--source evil --review evening", source: "interview" });
 
       const fail = Bun.spawnSync(["bun", stateModulePath, "log", "E+2", "--note"], { env });
       expect(fail.exitCode).toBe(1);

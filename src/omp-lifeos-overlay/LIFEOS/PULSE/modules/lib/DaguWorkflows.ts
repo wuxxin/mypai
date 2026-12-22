@@ -242,13 +242,18 @@ export function parseDaguSchedule(schedule: unknown): DaguTrigger {
   if (parts.every((p) => p === "*")) {
     return { kind: "schedule", expr, display: "every minute", periodMinutes: 1 };
   }
-  if (/^\*\/\d+$/.test(m) && h === "*") {
+  if (/^\*\/\d+$/.test(m) && h === "*" && dom === "*" && mon === "*" && dow === "*") {
     const minutes = Number(m.slice(2));
-    return { kind: "schedule", expr, display: formatEveryMinutes(minutes), periodMinutes: minutes };
+    if (minutes > 0) {
+      return { kind: "schedule", expr, display: formatEveryMinutes(minutes), periodMinutes: minutes };
+    }
   }
   if (/^\*\/\d+$/.test(h) && dom === "*" && mon === "*" && dow === "*") {
-    const minutes = Number(h.slice(2)) * 60;
-    return { kind: "schedule", expr, display: formatEveryMinutes(minutes), periodMinutes: minutes };
+    const step = Number(h.slice(2));
+    if (step > 0) {
+      const minutes = step * 60;
+      return { kind: "schedule", expr, display: formatEveryMinutes(minutes), periodMinutes: minutes };
+    }
   }
   if (/^\d+(,\d+)+$/.test(m) && h === "*" && dom === "*" && mon === "*" && dow === "*") {
     const mins = m.split(",").map(Number).sort((a, b) => a - b);
@@ -420,6 +425,19 @@ export function projectDaguDagToRecord(item: DaguDagItem): DaguWorkflowRecord | 
   };
 }
 
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+
+export function isLoopbackGatewayUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "http:") return false;
+    if (parsed.username || parsed.password) return false;
+    return LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
 /** Fetch `lifeos-*` DAGs from Principal Gateway with graceful empty fallback if unreachable. */
 export async function fetchDaguLifeosSnapshot(
   opts: DaguFetchOptions = {},
@@ -429,6 +447,7 @@ export async function fetchDaguLifeosSnapshot(
   if (!token) return { items: [], records: [] };
 
   const gw = (env.PRINCIPAL_GATEWAY_URL?.trim() || DEFAULT_GATEWAY_URL).replace(/\/+$/, "");
+  if (!isLoopbackGatewayUrl(gw)) return { items: [], records: [] };
   const fetchFn = opts.fetchImpl ?? fetch;
 
   try {
@@ -438,6 +457,7 @@ export async function fetchDaguLifeosSnapshot(
         Authorization: `Bearer ${token}`,
         Accept: "application/json",
       },
+      redirect: "manual",
       signal: AbortSignal.timeout(DAGU_FETCH_TIMEOUT_MS),
     });
     if (!res.ok) return { items: [], records: [] };
@@ -564,6 +584,11 @@ export function mergeDaguInventory<T extends InventoryLike>(
       ? inv.errors.filter((e) => e.source !== "launchd")
       : inv.errors;
 
+  const slots = scheduledRecords.reduce((n, r) => {
+    const undeclared = (r as { card?: { undeclared?: unknown[] } }).card?.undeclared;
+    return n + Math.max(0, 6 - (Array.isArray(undeclared) ? undeclared.length : 6));
+  }, 0);
+
   return {
     ...inv,
     records,
@@ -577,6 +602,7 @@ export function mergeDaguInventory<T extends InventoryLike>(
       onDemand: records.filter((r) => r.trigger.kind === "on-demand").length,
       healthy: scheduledRecords.filter((r) => !afflicted.has(r.id)).length,
       attention: findings.filter((f) => !f.acknowledged).length,
+      cardCoverage: scheduledRecords.length ? slots / (6 * scheduledRecords.length) : 0,
     },
   };
 }
@@ -649,7 +675,7 @@ export function applyDaguLiveState<T extends LiveStateLike>(
 
 function isDaguTargetName(value: unknown): boolean {
   if (typeof value !== "string") return false;
-  const trimmed = value.trim();
+  const trimmed = value.trim().toLowerCase();
   return (
     trimmed.startsWith("dagu:") ||
     trimmed.startsWith("lifeos-") ||
@@ -666,7 +692,8 @@ export function isDaguReadOnlyTarget(body: unknown): boolean {
     isDaguTargetName(obj.name) ||
     isDaguTargetName(obj.workflow) ||
     isDaguTargetName(obj.upstream) ||
-    isDaguTargetName(obj.downstream)
+    isDaguTargetName(obj.downstream) ||
+    isDaguTargetName(obj.after)
   );
 }
 

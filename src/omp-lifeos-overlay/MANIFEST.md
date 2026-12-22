@@ -91,7 +91,6 @@ Behavior suites live in `tests/`: `make bridge-test` runs all 9 hermetic overlay
 | :--- | :--- | :--- |
 | `LIFEOS/PULSE/package.json` | Eliminated | Upstream v10 ships `zod ^4.6.7`, `smol-toml ^1.9.1`, `claude-agent-sdk ^0.3.0`. |
 | `LIFEOS/TOOLS/InterviewScan.ts` | Eliminated | Upstream v10 landed exact fix (`#2844`: `workModuleEnabled()` via `resolveModules`). |
-| `LIFEOS/PULSE/pulse.ts` | Eliminated | Upstream v10 landed Linux `SchedulerWatch` skip (`#2541`) + clean `SIGTERM` exit (`#2101`); `[voice]` user-tier merge moved into modular `VoiceServer/local-speech.ts`. |
 | `LIFEOS/DOCUMENTATION/LifeosSystemArchitecture.md` | Eliminated | Rewritten upstream for v10 (`CONSTITUTION.md`, `FLEET`, `LOOP`, `REPLAY`, `AEGIS`, `CENSUS`). |
 | `hooks/lib/blocker-text.ts` | Eliminated | `BlockerText.hook.ts` derives `trigger` from `hook_event_name` without altering `markSeen(key)` signature. |
 | `LIFEOS/VIGIL/adapters/{achilles,jobs,overage,socrates,work,workers}.ts` (6 files) | Eliminated | Comment-only shadows (zero functional diff) that clobbered upstream v10 adapter updates. |

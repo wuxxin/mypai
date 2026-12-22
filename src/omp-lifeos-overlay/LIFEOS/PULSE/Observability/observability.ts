@@ -2,6 +2,7 @@ import { PRIVATE_SKILL_NAMES } from "../../TOOLS/CodeDataBoundary.ts";
 import { documentDateEntry } from "../lib/generated-date.ts";
 import { isSampleEntry, scaffoldOnly } from "../lib/scaffold.ts";
 import { loadRecoverySummary } from "./recovery-summary.ts";
+import { pulseAuthHeaders } from "../lib/pulse-auth.ts";
 // Normalize env path vars Claude Code may inject unexpanded — literal $HOME/${HOME}
 // in LIFEOS_DIR/LIFEOS_CONFIG_DIR/PROJECTS_DIR resolves to a shadow dir.
 for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
@@ -4805,7 +4806,7 @@ export function summarizeWorkColumns(cols: Record<string, WorkCol> | undefined |
 
 async function buildWorkNarrative(): Promise<WorkNarrative | null> {
   try {
-    const res = await fetch(`${PULSE_BASE}/api/work`)
+    const res = await fetch(`${PULSE_BASE}/api/work`, { headers: pulseAuthHeaders(), redirect: "manual" })
     if (!res.ok) return null
     const data = await res.json() as { columns?: Record<string, WorkCol> }
     return summarizeWorkColumns(data.columns)
@@ -5351,7 +5352,7 @@ interface WorkApiItem { title?: string; column?: string; slug?: string; number?:
 
 async function fetchWorkItems(): Promise<WorkApiItem[]> {
   try {
-    const res = await fetch(`${PULSE_BASE}/api/work`)
+    const res = await fetch(`${PULSE_BASE}/api/work`, { headers: pulseAuthHeaders(), redirect: "manual" })
     if (!res.ok) return []
     const data = await res.json()
     return Array.isArray(data?.items) ? data.items : []

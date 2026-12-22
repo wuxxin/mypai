@@ -665,11 +665,25 @@ export async function probeLocalVoice(opts: {
     env.LOCAL_ROUTER_URL?.trim() ||
     (userCfg.speech_base_url ? speechOpts.baseUrl.replace(/\/v1\/?$/, '') : 'http://127.0.0.1:21080')
   ).replace(/\/+$/, '');
+  const isLoopback = (() => {
+    try {
+      const u = new URL(routerBase);
+      return u.protocol === 'http:' && !u.username && !u.password && ['127.0.0.1', 'localhost', '::1', '[::1]'].includes(u.hostname.toLowerCase());
+    } catch { return false; }
+  })();
+  if (!isLoopback) {
+    return {
+      ok: false,
+      detail: `Refusing non-loopback local speech router URL: ${routerBase}`,
+      fixCmd: 'Configure LOCAL_ROUTER_URL / [voice].speech_base_url to http://127.0.0.1:21080',
+    };
+  }
   const fetchFn = opts.fetchImpl ?? fetch;
   try {
     const res = await fetchFn(`${routerBase}/healthz`, {
       method: 'GET',
       headers: { Accept: 'application/json' },
+      redirect: 'manual',
       signal: AbortSignal.timeout(3_000),
     });
     if (!res.ok) {

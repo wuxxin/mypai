@@ -64,6 +64,7 @@ export type VigilWorkflowsSnapshot = Record<
     status: VigilWorkflowStatus;
     at: string;
     runs: number;
+    runId?: string;
     late?: "medium" | "high";
   }
 >;
@@ -90,10 +91,27 @@ export interface DaguDagItem {
   latestDAGRun?: DaguLatestRun | null;
 }
 
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+
+export function isLoopbackHttpUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "http:") return false;
+    if (parsed.username || parsed.password) return false;
+    return LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
 export function gatewayBaseUrl(
   env: Record<string, string | undefined> = process.env,
 ): string {
-  return (env.PRINCIPAL_GATEWAY_URL?.trim() || DEFAULT_GATEWAY_URL).replace(/\/+$/, "");
+  const base = (env.PRINCIPAL_GATEWAY_URL?.trim() || DEFAULT_GATEWAY_URL).replace(/\/+$/, "");
+  if (!isLoopbackHttpUrl(base)) {
+    throw new Error(`Refusing non-loopback PRINCIPAL_GATEWAY_URL: ${base}`);
+  }
+  return base;
 }
 
 export function gatewayToken(
@@ -126,6 +144,7 @@ async function fetchGatewayJson<T>(
       Authorization: `Bearer ${token}`,
       Accept: "application/json",
     },
+    redirect: "manual",
     signal: AbortSignal.timeout(GATEWAY_TIMEOUT_MS),
   });
   if (!res.ok) {
@@ -207,7 +226,7 @@ export function cronPeriodMinutes(schedule: unknown): number | null {
   const [m, h, dom, mon, dow] = parts as [string, string, string, string, string];
 
   if (parts.every((p) => p === "*")) return 1;
-  if (/^\*\/\d+$/.test(m) && h === "*") {
+  if (/^\*\/\d+$/.test(m) && h === "*" && dom === "*" && mon === "*" && dow === "*") {
     const step = Number(m.slice(2));
     return step > 0 ? step : null;
   }
@@ -324,10 +343,11 @@ export async function liveMypaiServiceExits(
   const jobs: VigilServiceExitsSnapshot["jobs"] = {};
   for (const s of services) {
     if (typeof s?.id !== "string" || !s.id) continue;
-    jobs[s.id] = {
+    const label = s.id.replace(/\.service$/, "");
+    jobs[label] = {
       pid: s.active_state === "active" || s.active_state === "activating",
       status: s.active_state === "failed" ? 1 : 0,
-      title: s.id.replace(/\.service$/, ""),
+      title: label,
       ...(s.description ? { purpose: s.description } : {}),
     };
   }
@@ -380,6 +400,7 @@ export async function liveDaguLifeosWorkflows(
     const status = mapDaguStatusToVigil(run?.statusLabel, hasRun);
     const at = run?.finishedAt || run?.startedAt || "";
     const runs = hasRun ? 1 : 0;
+    const runId = typeof run?.dagRunId === "string" && run.dagRunId.trim() ? run.dagRunId.trim() : undefined;
     const late =
       !item.suspended && run?.finishedAt
         ? lateSeverity(cronPeriodMinutes(item.dag?.schedule), run.finishedAt, now)
@@ -389,9 +410,36 @@ export async function liveDaguLifeosWorkflows(
       status,
       at,
       runs,
+      ...(runId ? { runId } : {}),
       ...(late ? { late } : {}),
     };
   }
 
   return snapshot;
+}
+
+export interface WorkflowRowLike {
+  status: string;
+  at: string;
+  runs: number;
+  runId?: string;
+}
+
+/** True when a workflow row represents a new or newly-finished run relative to the previous cursor. */
+export function hasWorkflowRunTransition(
+  was: WorkflowRowLike | undefined,
+  row: WorkflowRowLike,
+): boolean {
+  const added = row.runs - (was?.runs ?? 0);
+  return Boolean(
+    added > 0 ||
+      (row.runId && row.runId !== was?.runId) ||
+      (was?.status === "running" && row.status !== "running") ||
+      (row.at && row.at !== was?.at && row.runs > 0),
+  );
+}
+
+/** Stable Vigil occurrence key for a workflow run event (prefers Dagu dagRunId when present). */
+export function workflowRunOccurrence(row: WorkflowRowLike): string {
+  return row.runId ? `${row.runId}:${row.status}` : `${row.runs}:${row.at}`;
 }

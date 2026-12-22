@@ -1398,4 +1398,20 @@ describe("PostToolUseFailure error field and policy-refusal classification", () 
       failure_kind: "policy_refusal",
     });
   });
+
+  test("real tool errors mentioning 'blocked by' or 'refused by' stay tool_error (no false policy_refusal)", async () => {
+    const mod = await import(`${EXT}?instance=${++instance}`);
+    expect(mod.classifyToolFailure("remote: error: GH013: Repository rule violations found: push blocked by push protection", false)).toEqual({
+      error: "remote: error: GH013: Repository rule violations found: push blocked by push protection",
+      failureKind: "tool_error",
+    });
+    expect(mod.classifyToolFailure("curl: (7) Connection refused by peer", false)).toEqual({
+      error: "curl: (7) Connection refused by peer",
+      failureKind: "tool_error",
+    });
+    expect(mod.classifyToolFailure("blocked by LifeOS hook SecurityValidator.hook.ts", false)).toEqual({
+      error: "[policy-refusal] blocked by LifeOS hook SecurityValidator.hook.ts",
+      failureKind: "policy_refusal",
+    });
+  });
 });

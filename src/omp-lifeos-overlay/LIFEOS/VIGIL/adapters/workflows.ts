@@ -3,8 +3,8 @@ import type { VigilEvent } from "../../REPLAY/lib/refuse"; import { clock, event
 import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { ledgerEvidence, type RunStatus, type WorkflowEvidence } from "../../WORKFLOWS/engine/ledger"; import { DEFINITION_SUFFIX, definitionsDir, ledgerPath } from "../../WORKFLOWS/engine/paths";
-import { loadDefinitionFile } from "../../WORKFLOWS/engine/format"; import { isPaused, triggerOf } from "../../WORKFLOWS/sources/v2"; import { lateSeverity } from "../../WORKFLOWS/sources/shared"; import { hasGatewayToken, liveDaguLifeosWorkflows } from "./lib/MyPaiAdapters";
-export type Snapshot = Record<string, { status: RunStatus | "running"; at: string; runs: number; late?: "medium" | "high" }>;
+import { loadDefinitionFile } from "../../WORKFLOWS/engine/format"; import { isPaused, triggerOf } from "../../WORKFLOWS/sources/v2"; import { lateSeverity } from "../../WORKFLOWS/sources/shared"; import { hasGatewayToken, hasWorkflowRunTransition, liveDaguLifeosWorkflows, workflowRunOccurrence } from "./lib/MyPaiAdapters";
+export type Snapshot = Record<string, { status: RunStatus | "running"; at: string; runs: number; runId?: string; late?: "medium" | "high" }>;
 const look = "Look: bun LIFEOS/WORKFLOWS/workflow.ts runs";
 /** A workflow with more runs than the cursor remembers gets one event for the newest run; how many runs it covers is in the summary. A failed or abandoned last run is medium; a batch whose newest run succeeded emits nothing. */
 export function diff(prev: Snapshot | undefined, next: Snapshot): VigilEvent[] {
@@ -23,9 +23,10 @@ function runEvents(prev: Snapshot | undefined, next: Snapshot): VigilEvent[] {
   return Object.entries(next).flatMap(([name, row]) => {
     const was = prev[name], added = row.runs - (was?.runs ?? 0);
     // Successful runs already appear in the workflow ledger. Report batches whose newest run needs attention.
-    if (added <= 0 || row.status === "succeeded" || row.status === "running") return [];
-    const bad = true, occurrence = `${row.runs}:${row.at}`;
-    const batch = added === 1 ? "1 new run" : `${added} new runs`;
+    if (!hasWorkflowRunTransition(was, row) || row.status === "succeeded" || row.status === "running") return [];
+    const bad = true, occurrence = workflowRunOccurrence(row);
+    const count = added > 0 ? added : 1;
+    const batch = count === 1 ? "1 new run" : `${count} new runs`;
     const detail = `${batch} since the last read; ${row.runs} in the ledger. Newest finished ${clock(row.at)} with status ${row.status}${was ? `; the run before it was ${was.status}` : "; first run on record"}. ${look} ${name}`;
     return [event("workflows", name, bad ? row.status : "succeeded", bad ? "medium" : "info", bad ? `${name} run ${row.status}` : `${name} ran`, detail, "infra", null, occurrence)];
   });

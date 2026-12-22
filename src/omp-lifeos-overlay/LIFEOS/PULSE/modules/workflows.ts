@@ -635,14 +635,16 @@ export async function handleRequest(req: Request, pathname: string, peerAddress?
   if (pathname === "/api/workflows/run") {
     try {
       if (req.method === "POST" && (req.headers.get("content-type") ?? "").toLowerCase().startsWith("application/json")) {
+        const cl = Number(req.headers.get("content-length") ?? "0");
+        if (Number.isFinite(cl) && cl > MAX_WRITE_BODY_BYTES) return refuse(413, "The request body is too large.");
         const peek = await req.clone().text();
+        if (peek.length > MAX_WRITE_BODY_BYTES) return refuse(413, "The request body is too large.");
         let body: unknown = null;
         try { body = JSON.parse(peek); } catch { body = null; }
         const daguRefusal = daguReadOnlyRefusal(body);
         if (daguRefusal) return daguRefusal;
         if (parseV2RunBody(body) !== null) {
           if (!sameOrigin(req)) return refuse(403, "Writes are accepted from this page's own origin only.");
-          if (peek.length > MAX_WRITE_BODY_BYTES) return refuse(413, "The request body is too large.");
           return (await handleV2Run(body, writeDeps)) as Response;
         }
       }
@@ -855,22 +857,25 @@ export async function activityCounts(
     runLogs.set(r.id, log && "text" in log ? { ...parseRunLog(log.text, r.id, log.path, src.now.getTime()), path: log.path, cut: log.cut } : log);
   }
   let ledger: { byRecord: Map<string, StatusCounts>; path: string } | null = null;
+  const byRecord = new Map<string, StatusCounts>();
+  const visibleIds = onlyInventoryRecords ? new Set(inv.records.map((r) => r.id)) : null;
+  const bump = (id: string, status: ActivityStatus) => {
+    if (visibleIds && !visibleIds.has(id)) return;
+    let c = byRecord.get(id);
+    if (!c) { c = emptyCounts(); byRecord.set(id, c); }
+    c[status]++;
+  };
+  let hasLedgerOrDagu = false;
   try {
-    const byRecord = new Map<string, StatusCounts>();
-    const visibleIds = onlyInventoryRecords ? new Set(inv.records.map((r) => r.id)) : null;
-    const bump = (id: string, status: ActivityStatus) => {
-      if (visibleIds && !visibleIds.has(id)) return;
-      let c = byRecord.get(id);
-      if (!c) { c = emptyCounts(); byRecord.set(id, c); }
-      c[status]++;
-    };
     await scanJsonlWindow(LEDGER_RUNS, src.ledger, sinceMs, (id, status) => bump(id, status as ActivityStatus));
     for (const row of src.claims(tilde(src.ledger))) if (Date.parse(row.at) >= sinceMs) bump(row.recordId, row.status);
-    for (const row of daguActivityRows(state.daguItems)) if (Date.parse(row.at) >= sinceMs) bump(row.recordId, row.status);
-    ledger = { byRecord, path: tilde(src.ledger) };
+    hasLedgerOrDagu = true;
   } catch (e) {
     console.warn(`[workflows] ledger unreadable at ${tilde(src.ledger)}: ${String(e)}`);
   }
+  const daguRows = daguActivityRows(state.daguItems);
+  for (const row of daguRows) if (Date.parse(row.at) >= sinceMs) { bump(row.recordId, row.status); hasLedgerOrDagu = true; }
+  if (hasLedgerOrDagu) ledger = { byRecord, path: tilde(src.ledger) };
   return countActivity(inv, runLogs, src.now, sinceMs, ledger);
 }
 

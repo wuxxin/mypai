@@ -823,7 +823,7 @@ function dashboardHealth(config: PulseConfig): DashboardHealth {
   return dashboardHealthAt(dashboardDir(config), observabilityModule !== null, config.observability?.enabled === false)
 }
 
-function buildHealthResponse(state: DaemonState, config: PulseConfig, req: Request, peerAddress?: string | null): Response {
+function buildHealthResponse(state: DaemonState, config: PulseConfig, req: Request, peerAddress?: string | null, pulseAuthToken?: string | null): Response {
   const subsystems: Record<string, unknown> = {}
 
   // Cron jobs
@@ -850,7 +850,7 @@ function buildHealthResponse(state: DaemonState, config: PulseConfig, req: Reque
   if (voiceModule && config.modules.voice) {
     subsystems.voice = moduleCallerRefusal(req, peerAddress)
       ? { status: "withheld", reason: "caller check" }
-      : !isPulseAuthenticated(req)
+      : !isPulseAuthenticated(req, { token: pulseAuthToken })
         ? { status: "withheld", reason: "auth required" }
         : voiceModule.voiceHealth()
   }
@@ -1269,7 +1269,7 @@ async function main() {
 
       // Health (unified) — moved to /api/pulse/health to avoid conflict with Life Dashboard /health page
       if (req.method === "GET" && (pathname === "/api/pulse/health" || pathname === "/healthz")) {
-        return buildHealthResponse(state, config, req, peerAddress)
+        return buildHealthResponse(state, config, req, peerAddress, pulseAuthToken)
       }
 
       const authResponse = await pulseAuthGate(req, pathname, { token: pulseAuthToken })

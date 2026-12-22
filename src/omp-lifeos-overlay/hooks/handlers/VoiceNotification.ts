@@ -147,10 +147,17 @@ async function sendNotification(payload: NotificationPayload, sessionId: string,
   }
 
   try {
-    // Use the voice server /notify endpoint
+    // Use the voice server /notify endpoint (only attach Pulse Bearer token on loopback)
+    const isLoopback = (() => {
+      try {
+        const u = new URL(PULSE_BASE);
+        return u.protocol === 'http:' && !u.username && !u.password && ['127.0.0.1', 'localhost', '::1', '[::1]'].includes(u.hostname.toLowerCase());
+      } catch { return false; }
+    })();
     const response = await fetch(`${PULSE_BASE}/notify`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...pulseAuthHeaders() },
+      headers: { 'Content-Type': 'application/json', ...(isLoopback ? pulseAuthHeaders() : {}) },
+      redirect: 'manual',
       body: JSON.stringify(payload),
       // 40s for a non-interruptible line: the server answers only after it has generated and played the clip, so a long closer
       // outlasts 10s. An interruptible clip is answered once queued, but a 480-char spoken field takes longer to generate

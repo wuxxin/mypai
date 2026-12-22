@@ -235,4 +235,31 @@ describe("pulseAuthGate HTTP auth, cookies & open-redirect protection", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("POST /auth/login rejects oversize bodies with 413 and safely percent-encodes non-ASCII next", async () => {
+    const token = "f".repeat(64);
+    const bigReq = new Request("http://127.0.0.1:31337/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token, pad: "x".repeat(5000) }),
+    });
+    const bigRes = await pulseAuthGate(bigReq, "/auth/login", { token });
+    expect(bigRes?.status).toBe(413);
+
+    const unicodeReq = new Request("http://127.0.0.1:31337/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ token, next: "/€?a=1" }).toString(),
+    });
+    const unicodeRes = await pulseAuthGate(unicodeReq, "/auth/login", { token });
+    expect(unicodeRes?.status).toBe(303);
+    expect(unicodeRes?.headers.get("location")).toBe("/%E2%82%AC?a=1");
+
+    const loginPage = await pulseAuthGate(new Request("http://127.0.0.1:31337/auth/login?next=/auth/login%23loop"), "/auth/login", { token });
+    expect(loginPage?.status).toBe(200);
+    expect(loginPage?.headers.get("x-frame-options")).toBe("DENY");
+    expect(loginPage?.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
+    expect(sanitizeNextPath("/auth/login#x")).toBe("/");
+    expect(sanitizeNextPath("/auth/login/")).toBe("/");
+  });
 });
