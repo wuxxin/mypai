@@ -84,7 +84,7 @@ Allowlisted restart units: `mypai.target`, `mypai-{io,core,workflows}.target`, `
 
 - **Surfaces:** Signal `/mood [evening|morning|status|note|done|cancel|<shorthand>]` (self-cleaning single-poll wizard; never hijacks normal unquoted chat), WebUI `http://127.0.0.1:22085/ui#/mood`, native host GTK4 `mypai-attention --mood [evening|morning]`.
 - **Scale & commit:** Signed ratings strictly in `{-3, -2, -1, 1, 2, 3}` (`0` rejected `422`); drafts live in Postgres (`MR-<uuidv7>`, 12h TTL, concurrent Morning & Evening allowed) and commit atomically via `State.ts` on submit only.
-- **Trigger endpoint (non-PII):** `POST /v1/mood/reviews/trigger` (Bearer or `callback.token`, used by 22:00 `evening-review.yaml`) returns strictly non-PII `{ok, id, kind, status, journal_day, created, signal_sent}`.
+- **Trigger endpoint (non-PII):** `POST /v1/mood/reviews/trigger` (Bearer or `callback.token`, used by 07:30 `morning-review.yaml` and 22:00 `evening-review.yaml`) returns strictly non-PII `{ok, id, kind, status, journal_day, created, signal_sent}`.
 - **Strict privacy boundary:** Data-bearing `/v1/mood` and `/v1/mood/reviews*` require host `callback.token` (`403` to `PRINCIPAL_GATEWAY_TOKEN`); `/ui/mood*` requires UI cookie. Cloud agents NEVER read `MoodProtocol.md`, ratings, notes, or `mood-md`.
 
 ## MCP Spine (4 Stdio Servers)

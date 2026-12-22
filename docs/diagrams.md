@@ -140,7 +140,7 @@ stateDiagram-v2
     [*] --> IDLE : "Startup (start=on_demand, 0 MiB omp RAM)"
     [*] --> WAKING : "start=always via NamedSessionManager"
 
-    IDLE --> WAKING : "Inbound turn / POST /v1/sessions/{name}/start"
+    IDLE --> WAKING : "Inbound turn / start"
     WAKING --> ACTIVE : "Hybrid RRF + system ledger injected · ready frame received"
     WAKING --> IDLE : "Spawn or handshake failure (crash notice if unexpected)"
 

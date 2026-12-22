@@ -4,8 +4,7 @@ Repeatable live test that proves the whole stack from the principal's point of v
 
 Offline gates run first (`make all`, `make docs`); this page covers what only a live system can verify.
 
-> [!IMPORTANT]
-> **Cumulative regression gate:** always run the whole battery (Parts 0 → 16), not just the area you changed. Ask the principal to start a `lifeos` terminal if none is running (Part 3 needs one), and to be at the phone and desktop for Parts 4–16.
+> **Important — Cumulative regression gate:** always run the whole battery (Parts 0 → 16), not just the area you changed. Ask the principal to start a `lifeos` terminal if none is running (Part 3 needs one), and to be at the phone and desktop for Parts 4–16.
 
 ## Test Flow
 
@@ -311,7 +310,7 @@ Use two disposable git repositories under `scratch/` (e.g., `scratch/e2e-board-l
    - On Signal: run `/mood status`, swipe-reply a note onto the active poll (`📝` reaction, never routed to `principal-chat`), vote on a dimension poll (confirming immediate `remoteDelete` / `terminate_poll` cleanup and advancement to the next unanswered dim), send pure signed shorthand (`E+2 MT-1`, `✅` reaction), and send unquoted normal prose (confirming normal routing to `principal-chat` with zero hijacking).
    - Open `:22085/ui#/mood` (and the `Attention` active-mood banner): verify Signal answers sync live over SSE `"mood"`, click rating pills (`-3..-1, +1..+3`; confirm `0` is absent/rejected `422`), and watch Signal advance/clean up automatically.
    - Launch `mypai-attention --mood` (`Adw.ViewStack`: `Queue` | `Mood`): confirm live parity via bridge-only `/v1/mood`, toggle a habit (`K`/`W`/`A`), click **Save Review**, and verify atomic `State.ts` commit (generated `mood-md` row returned + open Signal poll cleaned up via `remoteDelete` + recent `mood-md` history refreshed across WebUI and GTK4).
-   - Confirm concurrent `evening` and `morning` (`SC`, `E`, `A`) drafts work cleanly (including `< 06:00` local previous-day `journal_day` attribution on `evening`).
+   - Confirm concurrent `evening` and `morning` (`SC`, `E`, `A`) drafts work cleanly (including `< 06:00` local previous-day `journal_day` attribution on `evening`), `morning-review.yaml` (`07:30`) validates cleanly (`22` DAGs total), `bin/mypai-hotkey-setup --install` binds both `Super+Shift+A` and `Super+Shift+M` (`mypai-attention --mood`), and the GNOME Status Pad displays the non-PII active Mood indicator + `Mood Check-In` action when a review is active.
 
 2. **Fail-Closed `403` Auth Isolation on `/v1/mood*`:**
 

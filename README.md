@@ -61,7 +61,7 @@ sudo ./bin/strata-sleep-hook install
 ./bin/sandbox-ctl install signal --new-config-from .
 ./bin/sandbox-ctl install syncthing --new-config-from .
 
-# 3. Optional GNOME GSConnect & opt-in Super+Shift+A hotkey
+# 3. Optional GNOME GSConnect & opt-in Super+Shift+A / Super+Shift+M hotkeys
 python3 -m mypai.desktop.gsconnect --check
 ./bin/mypai-hotkey-setup --install
 ```
