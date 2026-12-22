@@ -2,6 +2,7 @@ import {
   ApiError,
   AuthRequiredError,
   approveBoardPlan,
+  cancelMoodReview,
   captureScreen,
   createBoardCard,
   deleteBoardCard,
@@ -9,12 +10,14 @@ import {
   fetchAttention,
   fetchBoardCardDetail,
   fetchChatTurns,
+  fetchMoodState,
   fetchOverview,
   fetchPim,
   fetchSession,
   fetchValidityCalibration,
   parkBoardCard,
   patchBoardCard,
+  patchMoodReview,
   postLogout,
   postUiAction,
   promoteBoardCard,
@@ -26,6 +29,8 @@ import {
   sendDeviceAction,
   setManualDnd,
   shipBoardCard,
+  startMoodReview,
+  submitMoodReview,
   updateBoardPrivacyScope,
   uploadChatAttachment,
 } from './api';
@@ -43,7 +48,7 @@ import {
   type ChatScrollMemory,
 } from './reconcile';
 import { buildHashRoute, parseHashRoute } from './router';
-import { createSseClient, type SseClientHandle, type SseStatus } from './sse';
+import { createSseClient, type EventSourceLike, type SseClientHandle, type SseStatus } from './sse';
 import { deriveActiveRunsSummary } from './telemetry';
 import type {
   ActiveRunsSummary,
@@ -61,6 +66,13 @@ import type {
   ChatTurn,
   DeviceActionRequest,
   DrawerTab,
+  MoodAnswerValue,
+  MoodHabitCode,
+  MoodPatchRequest,
+  MoodReviewKind,
+  MoodReviewResponse,
+  MoodStateResponse,
+  MoodSubmitResponse,
   OverviewResponse,
   PimUiSnapshotResponse,
   ReplyInformContext,
@@ -69,6 +81,15 @@ import type {
   UiSessionResponse,
   ValidityCalibrationResponse,
 } from './types';
+
+function defaultMoodKindForHour(hour = new Date().getHours()): MoodReviewKind {
+  return hour >= 16 || hour < 6 ? 'evening' : 'morning';
+}
+
+function parseMoodKindParam(raw: string | null): MoodReviewKind | null {
+  if (raw === 'evening' || raw === 'morning') return raw;
+  return null;
+}
 
 class AppStore {
   // Auth bootstrap state
@@ -89,6 +110,16 @@ class AppStore {
   pimError = $state<string | null>(null);
   calibration = $state<ValidityCalibrationResponse | null>(null);
   calibrationLoading = $state<boolean>(false);
+
+  // Mood Review state
+  moodState = $state<MoodStateResponse | null>(null);
+  moodLoading = $state<boolean>(false);
+  moodError = $state<string | null>(null);
+  moodSaving = $state<boolean>(false);
+  moodSubmitting = $state<boolean>(false);
+  moodSelectedKind = $state<MoodReviewKind>(defaultMoodKindForHour());
+  moodLastSubmit = $state<MoodSubmitResponse | null>(null);
+  moodLastSyncedAt = $state<string | null>(null);
 
   // Chat state
   chatTurns = $state<ChatTurn[]>([]);
@@ -155,12 +186,22 @@ class AppStore {
   isManualDnd = $derived<boolean>(Boolean(this.overview?.presence?.manual_dnd));
   activeRuns = $derived<ActiveRunsSummary>(deriveActiveRunsSummary(this.overview));
   liveTraceStreaming = $derived<boolean>(isLiveTraceStreaming(this.chatLiveTrace));
+  moodActiveReviews = $derived<Record<string, MoodReviewResponse>>(
+    this.moodState?.active_reviews ?? {},
+  );
+  moodActiveCount = $derived<number>(
+    this.moodState
+      ? Object.keys(this.moodState.active_reviews ?? {}).length
+      : (this.overview?.mood?.active_count ?? 0),
+  );
 
   private sseHandle: SseClientHandle | null = null;
   private refreshTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private toastSeq = 0;
   private hashListener: (() => void) | null = null;
   private visibilityListener: (() => void) | null = null;
+  private moodKindExplicit = false;
+  private moodStartInflight = new Map<MoodReviewKind, Promise<MoodReviewResponse | null>>();
 
   pushToast(message: string, tone: ToastItem['tone'] = 'info', durationMs = 4500): void {
     this.toastSeq += 1;
@@ -187,6 +228,12 @@ class AppStore {
     if (parsed.view === 'board' && cardParam && cardParam !== this.selectedBoardCardId) {
       void this.openBoardCard(cardParam);
     }
+    if (parsed.view === 'mood') {
+      const kindParam = parseMoodKindParam(parsed.params.get('kind'));
+      if (kindParam) {
+        this.selectMoodKind(kindParam);
+      }
+    }
     void this.onViewActivated(parsed.view);
   }
 
@@ -197,6 +244,12 @@ class AppStore {
     if (view === 'chat') {
       this.chatUnreadCount = 0;
     }
+    if (view === 'mood') {
+      const kindParam = parseMoodKindParam(this.routeParams.get('kind'));
+      if (kindParam) {
+        this.selectMoodKind(kindParam);
+      }
+    }
     if (typeof window !== 'undefined' && window.location.hash !== targetHash) {
       window.location.hash = targetHash;
     }
@@ -206,7 +259,7 @@ class AppStore {
   private async onViewActivated(view: RouteView): Promise<void> {
     if (!this.session) return;
     if (view === 'attention') {
-      await this.refreshAttention();
+      await Promise.all([this.refreshAttention(), this.refreshMood({ silent: true })]);
     } else if (view === 'board') {
       await Promise.all([this.refreshOverview(false), this.refreshCalibration()]);
     } else if (view === 'chat') {
@@ -218,6 +271,8 @@ class AppStore {
       await this.refreshPim();
     } else if (view === 'activity') {
       await this.refreshOverview(false);
+    } else if (view === 'mood') {
+      await this.refreshMood();
     }
   }
 
@@ -250,6 +305,13 @@ class AppStore {
         void this.refreshCalibration();
       } else if (this.activeView === 'chat') {
         void this.loadChatTurns();
+      } else if (this.activeView === 'mood') {
+        void this.refreshMood();
+      } else if (
+        this.activeView === 'attention' ||
+        (this.overview?.mood?.active_count ?? 0) > 0
+      ) {
+        void this.refreshMood({ silent: true });
       }
 
       this.startSse();
@@ -280,9 +342,18 @@ class AppStore {
     }
   }
 
-  private startSse(): void {
+  private startSse(eventSourceFactoryOverride?: (url: string) => EventSourceLike): void {
     this.sseHandle?.close();
     this.sseHandle = createSseClient({
+      eventSourceFactory: (url: string) => {
+        const es = eventSourceFactoryOverride
+          ? eventSourceFactoryOverride(url)
+          : (new EventSource(url, { withCredentials: true }) as unknown as EventSourceLike);
+        es.addEventListener('mood', (ev: MessageEvent) => {
+          this.handleMoodSseRaw(ev.data);
+        });
+        return es;
+      },
       onStatusChange: (status) => {
         this.sseStatus = status;
       },
@@ -290,6 +361,13 @@ class AppStore {
         if (payload.ts) this.lastEventTs = payload.ts;
         if (isReconnect) {
           this.scheduleReconcile('connected');
+          if (
+            this.moodState !== null ||
+            this.activeView === 'mood' ||
+            this.activeView === 'attention'
+          ) {
+            this.debounceTask('mood', 150, () => this.refreshMood({ silent: true }));
+          }
         }
       },
       onTopicEvent: (topic, payload) => {
@@ -957,6 +1035,247 @@ class AppStore {
     if (err instanceof ApiError) return err.message;
     if (err instanceof Error && err.message) return err.message;
     return fallback;
+  }
+
+  // Mood Review actions & live sync
+  private handleMoodSseRaw(raw: unknown): void {
+    let payload: Record<string, unknown> = {};
+    if (typeof raw === 'string' && raw.trim()) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') {
+          payload = parsed as Record<string, unknown>;
+        }
+      } catch {
+        payload = {};
+      }
+    }
+    this.handleMoodSsePayload(payload);
+  }
+
+  handleMoodSsePayload(payload: Record<string, unknown>): void {
+    if (typeof payload.ts === 'string') {
+      this.lastEventTs = payload.ts;
+    }
+    this.sseStatus = 'live';
+    this.debounceTask('overview', 150, () => this.refreshOverview(false));
+    if (
+      this.moodState !== null ||
+      this.activeView === 'mood' ||
+      this.activeView === 'attention'
+    ) {
+      this.debounceTask('mood', 120, () => this.refreshMood({ silent: true }));
+    }
+  }
+
+  selectMoodKind(kind: MoodReviewKind): void {
+    this.moodSelectedKind = kind;
+    this.moodKindExplicit = true;
+  }
+
+  openMoodForm(kind?: MoodReviewKind): void {
+    if (kind) {
+      this.selectMoodKind(kind);
+    }
+    this.navigate('mood', kind ? { kind } : undefined);
+  }
+
+  dismissMoodLastSubmit(): void {
+    this.moodLastSubmit = null;
+  }
+
+  private syncOverviewMoodCounts(): void {
+    if (!this.overview || !this.moodState) return;
+    const activeEntries = Object.values(this.moodState.active_reviews ?? {}).filter(
+      (r) => r.status === 'active',
+    );
+    const activeKinds = activeEntries.map((r) => r.kind);
+    this.overview = {
+      ...this.overview,
+      mood: {
+        enabled: this.moodState.enabled,
+        active_count: activeEntries.length,
+        active_kinds: activeKinds,
+      },
+    };
+  }
+
+  private applyMoodReviewSnapshot(review: MoodReviewResponse): void {
+    if (!this.moodState) return;
+    const nextActive = { ...(this.moodState.active_reviews ?? {}) };
+    if (review.status === 'active') {
+      nextActive[review.kind] = review;
+    } else {
+      delete nextActive[review.kind];
+    }
+    this.moodState = {
+      ...this.moodState,
+      active_reviews: nextActive,
+    };
+    this.moodLastSyncedAt = new Date().toISOString();
+    this.syncOverviewMoodCounts();
+  }
+
+  async refreshMood(opts?: { silent?: boolean }): Promise<void> {
+    if (!opts?.silent) {
+      this.moodLoading = true;
+    }
+    this.moodError = null;
+    try {
+      const next = await fetchMoodState();
+      this.moodState = next;
+      this.moodLastSyncedAt = new Date().toISOString();
+      this.syncOverviewMoodCounts();
+      if (!this.moodKindExplicit) {
+        const hasEvening = Boolean(next.active_reviews?.evening);
+        const hasMorning = Boolean(next.active_reviews?.morning);
+        if (hasEvening && !hasMorning) {
+          this.moodSelectedKind = 'evening';
+        } else if (hasMorning && !hasEvening) {
+          this.moodSelectedKind = 'morning';
+        }
+      }
+    } catch (err) {
+      if (!(err instanceof AuthRequiredError)) {
+        const msg = this.formatError(err, 'Failed to load Mood Review state');
+        this.moodError = msg;
+        if (!opts?.silent) {
+          this.pushToast(msg, 'bad');
+        }
+      }
+    } finally {
+      if (!opts?.silent) {
+        this.moodLoading = false;
+      }
+    }
+  }
+
+  async startMood(
+    kind: MoodReviewKind,
+    opts?: { notifySignal?: boolean; silent?: boolean },
+  ): Promise<MoodReviewResponse | null> {
+    const existing = this.moodState?.active_reviews?.[kind];
+    if (existing && existing.status === 'active') {
+      return existing;
+    }
+    const inflight = this.moodStartInflight.get(kind);
+    if (inflight) {
+      return inflight;
+    }
+
+    const promise = (async (): Promise<MoodReviewResponse | null> => {
+      this.moodSaving = true;
+      try {
+        const review = await startMoodReview({
+          kind,
+          notify_signal: opts?.notifySignal ?? false,
+          source: 'ui',
+        });
+        if (!this.moodState) {
+          await this.refreshMood({ silent: true });
+        } else {
+          this.applyMoodReviewSnapshot(review);
+        }
+        return review;
+      } catch (err) {
+        if (!(err instanceof AuthRequiredError)) {
+          this.pushToast(this.formatError(err, `Failed to start ${kind} review`), 'bad');
+        }
+        return null;
+      } finally {
+        this.moodSaving = false;
+        this.moodStartInflight.delete(kind);
+      }
+    })();
+
+    this.moodStartInflight.set(kind, promise);
+    return promise;
+  }
+
+  async patchMood(kind: MoodReviewKind, patch: MoodPatchRequest): Promise<MoodReviewResponse | null> {
+    const active = await this.startMood(kind, { notifySignal: false, silent: true });
+    if (!active) return null;
+    this.moodSaving = true;
+    try {
+      const updated = await patchMoodReview(active.id, patch);
+      this.applyMoodReviewSnapshot(updated);
+      return updated;
+    } catch (err) {
+      if (!(err instanceof AuthRequiredError)) {
+        this.pushToast(this.formatError(err, 'Failed to sync mood update'), 'bad');
+      }
+      return null;
+    } finally {
+      this.moodSaving = false;
+    }
+  }
+
+  async toggleMoodRating(
+    kind: MoodReviewKind,
+    code: string,
+    value: MoodAnswerValue,
+  ): Promise<void> {
+    if ((value as unknown) === 0) return;
+    const current = this.moodState?.active_reviews?.[kind]?.answers?.[code] ?? null;
+    const next: MoodAnswerValue | null = current === value ? null : value;
+    await this.patchMood(kind, { answers: { [code]: next } });
+  }
+
+  async toggleMoodHabit(kind: MoodReviewKind, habit: MoodHabitCode): Promise<void> {
+    const current = this.moodState?.active_reviews?.[kind]?.habits ?? [];
+    const next = current.includes(habit)
+      ? current.filter((h) => h !== habit)
+      : [...current, habit];
+    await this.patchMood(kind, { habits: next });
+  }
+
+  async saveMoodNote(kind: MoodReviewKind, code: string, note: string): Promise<void> {
+    const trimmed = note.replace(/\0/g, '').trim();
+    await this.patchMood(kind, { notes: { [code]: trimmed || null } });
+  }
+
+  async saveMoodSessionNote(kind: MoodReviewKind, sessionNote: string): Promise<void> {
+    const trimmed = sessionNote.replace(/\0/g, '').trim();
+    await this.patchMood(kind, { session_note: trimmed });
+  }
+
+  async submitMood(kind: MoodReviewKind): Promise<MoodSubmitResponse | null> {
+    const active = this.moodState?.active_reviews?.[kind];
+    if (!active) return null;
+    this.moodSubmitting = true;
+    try {
+      const res = await submitMoodReview(active.id);
+      this.moodLastSubmit = res;
+      this.pushToast(`${kind === 'evening' ? 'Evening' : 'Morning'} review saved`, 'ok');
+      await Promise.all([this.refreshMood({ silent: true }), this.refreshOverview(false)]);
+      return res;
+    } catch (err) {
+      if (!(err instanceof AuthRequiredError)) {
+        this.pushToast(this.formatError(err, 'Failed to save mood review'), 'bad');
+      }
+      return null;
+    } finally {
+      this.moodSubmitting = false;
+    }
+  }
+
+  async cancelMood(kind: MoodReviewKind): Promise<boolean> {
+    const active = this.moodState?.active_reviews?.[kind];
+    if (!active) return false;
+    this.moodSubmitting = true;
+    try {
+      await cancelMoodReview(active.id);
+      this.pushToast(`${kind === 'evening' ? 'Evening' : 'Morning'} review cancelled`, 'info');
+      await Promise.all([this.refreshMood({ silent: true }), this.refreshOverview(false)]);
+      return true;
+    } catch (err) {
+      if (!(err instanceof AuthRequiredError)) {
+        this.pushToast(this.formatError(err, 'Failed to cancel mood review'), 'bad');
+      }
+      return false;
+    } finally {
+      this.moodSubmitting = false;
+    }
   }
 }
 

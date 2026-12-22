@@ -9,6 +9,7 @@
     { key: 'chat', label: 'Chat' },
     { key: 'pim', label: 'PIM' },
     { key: 'activity', label: 'Activity' },
+    { key: 'mood', label: 'Mood' },
   ];
 
   const themeOptions: Array<{ key: ColorSchemePreference; label: string }> = [
@@ -63,6 +64,9 @@
     }
     if (view === 'pim') {
       return { count: appStore.pimUnreadCount, urgent: false };
+    }
+    if (view === 'mood') {
+      return { count: appStore.moodActiveCount, urgent: false };
     }
     return { count: appStore.unreadInformsCount, urgent: false };
   }
@@ -125,7 +129,7 @@
       </span>
     </div>
 
-    <!-- Center: 5-view switcher -->
+    <!-- Center: 6-view switcher -->
     <nav
       aria-label="Primary views"
       class="order-3 flex w-full items-center gap-1 overflow-x-auto pb-0.5 sm:order-2 sm:w-auto sm:pb-0"
