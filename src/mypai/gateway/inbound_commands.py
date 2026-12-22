@@ -704,6 +704,6 @@ async def _cmd_mood(
             text_mode="styled",
         )
         return
-    summary = await wizard.handle_command(text, envelope_ts=envelope_ts)
-    if summary:
-        await router._log_system_event(f"Principal ran `{text}` -> {summary[:240]}")
+    # Never log raw `/mood` arguments or replies into gateway_events (which are
+    # surfaced in GET /v1/overview to Bearer callers including cloud agents).
+    await wizard.handle_command(text, envelope_ts=envelope_ts)

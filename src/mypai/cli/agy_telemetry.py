@@ -362,8 +362,9 @@ def post_turn_telemetry(
             "Authorization": f"Bearer {token}",
         },
     )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             resp.read()
         return True
     except Exception:

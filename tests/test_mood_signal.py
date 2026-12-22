@@ -1148,3 +1148,43 @@ def test_morning_review_overlay_uses_canonical_sc_code() -> None:
     assert "MOOD_COLUMNS" in text
     assert "Schlaf (S)" not in text
     assert 'log "S+2' not in text
+
+
+@pytest.mark.asyncio
+async def test_mood_commands_never_log_pii_into_gateway_events(tmp_path: Path) -> None:
+    """P0 regression: /mood note and /mood shorthand must never write to gateway_events."""
+    router, _wizard, _engine, _ch, _chat, db = _make_router_with_mood(tmp_path, now_hour=18)
+    logged_events: list[dict[str, Any]] = []
+
+    async def _capture_event(**kwargs: Any) -> None:
+        logged_events.append(kwargs)
+
+    setattr(db, "insert_gateway_event", _capture_event)
+    try:
+        for idx, cmd in enumerate(
+            (
+                "/mood evening",
+                "/mood note ULTRA_PRIVATE_MOOD_DIARY_ENTRY",
+                "/mood E-3 MT-2 ANOTHER_PRIVATE_NOTE",
+                "/mood status",
+                "/mood cancel evening",
+            ),
+            start=900,
+        ):
+            await router.handle_event(
+                InboundEvent(
+                    channel="signal",
+                    sender_id=OWNER,
+                    envelope_ts=idx,
+                    event_kind="message",
+                    text=cmd,
+                )
+            )
+    finally:
+        await router.stop()
+
+    serialized = json.dumps(logged_events)
+    assert "ULTRA_PRIVATE_MOOD_DIARY_ENTRY" not in serialized
+    assert "ANOTHER_PRIVATE_NOTE" not in serialized
+    assert "E-3" not in serialized
+    assert logged_events == []

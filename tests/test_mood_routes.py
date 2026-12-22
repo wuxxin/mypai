@@ -395,3 +395,17 @@ def test_overview_exposes_only_non_pii_mood_summary(tmp_path: Path) -> None:
         "active_count": 2,
         "active_kinds": ["evening", "morning"],
     }
+
+
+def test_head_v1_mood_cannot_bypass_bridge_only_auth(tmp_path: Path) -> None:
+    """P1 regression: Starlette auto-serves HEAD for GET /v1/mood; must enforce bridge token."""
+    client, _mood, _adapter, _db = _build_test_app(tmp_path)
+    agent_headers = {"Authorization": "Bearer agent-gateway-token"}
+    bridge_headers = {"Authorization": "Bearer bridge-secret-token"}
+
+    for path in ("/v1/mood", "/v1/mood/"):
+        assert client.head(path).status_code == 401
+        assert client.head(path, headers=agent_headers).status_code == 403
+
+    head_ok = client.head("/v1/mood", headers=bridge_headers)
+    assert head_ok.status_code == 200

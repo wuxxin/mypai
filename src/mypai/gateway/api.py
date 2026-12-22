@@ -127,8 +127,12 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
         ):
             return await call_next(request)
 
+        # Starlette automatically serves HEAD for GET routes; normalize so HEAD
+        # cannot bypass method-scoped bridge-only or dual-token rules.
+        effective_method = "GET" if request.method == "HEAD" else request.method
+
         is_bridge_only = any(
-            request.method == method and pat.match(path) for method, pat in _BRIDGE_ONLY_RULES
+            effective_method == method and pat.match(path) for method, pat in _BRIDGE_ONLY_RULES
         )
         if is_bridge_only:
             bridge_tok = self._current_bridge_token()
@@ -150,7 +154,7 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
             return await call_next(request)
 
         is_dual = any(
-            request.method == method and pat.match(path) for method, pat in _DUAL_TOKEN_RULES
+            effective_method == method and pat.match(path) for method, pat in _DUAL_TOKEN_RULES
         )
         bridge_tok = self._current_bridge_token() if is_dual else ""
         if not self._token and not bridge_tok:

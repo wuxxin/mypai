@@ -1390,12 +1390,15 @@ class MoodReviewEngine:
         ):
             try:
                 await self._signal_adapter.cleanup_review_poll(updated)
+                advance_view = updated.model_copy(
+                    update={"signal_poll_ts": None, "signal_step": None}
+                )
                 (
                     next_poll_ts,
                     next_step,
                     next_header_ts,
                 ) = await self._signal_adapter.send_or_advance_poll(
-                    updated,
+                    advance_view,
                     send_recap=False,
                 )
                 sig_updated = await self.set_signal_state(
