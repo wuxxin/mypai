@@ -690,6 +690,152 @@ def test_build_verify_and_ship_full_git_lifecycle(
     assert "private_required" in note_path.read_text(encoding="utf-8")
 
 
+def test_build_adopts_existing_worktree_after_lane_change(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A card moved to the CLOUD lane must reuse its existing checkout, not stall on rc=128.
+
+    Miss (WK-4517, 2026-12-18T02:03Z x2): the LOCAL build checked out ``mypai/board/WK-4517``
+    under $LIFEOS_CWD/WORK; after the lane change, build-cloud resolved its work root to
+    XDG_STATE_HOME/mypai/work and ``git worktree add`` failed with rc=128 on every attempt.
+    """
+    repo_dir = tmp_path / "repo"
+    base_sha = _init_git_repo(repo_dir)
+
+    card_id = new_work_card_id()
+    plan_id = "PL-01945a2b-2222-7aaa-8bbb-00000011c0de"
+    lifeos_cwd = tmp_path / "lifeos"
+    state_home = tmp_path / "state"
+    local_root = lifeos_cwd / "WORK" / card_id
+    cloud_root = state_home / "mypai" / "work" / card_id
+
+    plan_json = json.dumps(
+        {
+            "plan_id": plan_id,
+            "card_id": card_id,
+            "goal": "Append line2 then line3 to app.txt",
+            "acceptance_criteria": ["app.txt contains line3"],
+            "test_commands": ["grep -q line3 app.txt"],
+            "risk_level": "low",
+            "files_to_touch": ["app.txt"],
+        }
+    )
+    for root in (local_root, cloud_root):
+        (root / "plans").mkdir(parents=True, exist_ok=True)
+        (root / "plans" / f"{plan_id}.json").write_text(plan_json, encoding="utf-8")
+
+    card_data: dict[str, Any] = {
+        "id": card_id,
+        "title": "Append line2 and line3 to app.txt",
+        "description": "Two-line append",
+        "privacy_scope": "non_private",
+        "stage_routes": default_stage_routes("non_private").model_dump(mode="json"),
+        "repo_path": str(repo_dir),
+    }
+    card_file = tmp_path / "card.json"
+    card_file.write_text(json.dumps(card_data), encoding="utf-8")
+
+    fake_omp = _make_executable(
+        tmp_path / "fake-omp-call",
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        'cwd=""\n'
+        "while [[ $# -gt 0 ]]; do\n"
+        '  if [[ "$1" == "--cwd" ]]; then cwd="$2"; shift 2; else shift; fi\n'
+        "done\n"
+        'printf "line2\\n" >> "${cwd}/app.txt"\n',
+    )
+    fake_agy = _make_executable(
+        tmp_path / "fake-agy-call",
+        '#!/usr/bin/env bash\nset -euo pipefail\nprintf "line3\\n" >> app.txt\n',
+    )
+    env = {
+        **os.environ,
+        "LIFEOS_CWD": str(lifeos_cwd),
+        "XDG_STATE_HOME": str(state_home),
+        "MYPAI_OMP_CALL_BIN": str(fake_omp),
+        "MYPAI_AGY_CALL_BIN": str(fake_agy),
+    }
+
+    # 1. LOCAL build creates the card's worktree and checks out its branch there.
+    local_payload_path = tmp_path / "build-local.json"
+    rc_local = board_stage.main(
+        [
+            "build",
+            "--card-id",
+            card_id,
+            "--stage-lane",
+            "LOCAL",
+            "--work-root",
+            str(local_root),
+            "--card-json",
+            str(card_file),
+            "--plan-id",
+            plan_id,
+            "--output-payload",
+            str(local_payload_path),
+        ],
+        env=env,
+    )
+    assert rc_local == 0
+    local_payload = json.loads(local_payload_path.read_text(encoding="utf-8"))
+    local_worktree = Path(local_payload["worktree_path"])
+    assert local_worktree == local_root / "worktree"
+    assert local_payload["base_commit_sha"] == base_sha
+    assert local_payload["build_commit_sha"] != base_sha
+
+    card_data.update(local_payload)
+    card_file.write_text(json.dumps(card_data), encoding="utf-8")
+
+    # 2. CLOUD build (lane change): same branch, work root on the other base.
+    capsys.readouterr()
+    cloud_payload_path = tmp_path / "build-cloud.json"
+    rc_cloud = board_stage.main(
+        [
+            "build",
+            "--card-id",
+            card_id,
+            "--stage-lane",
+            "CLOUD",
+            "--runner",
+            "agy",
+            "--work-root",
+            str(cloud_root),
+            "--card-json",
+            str(card_file),
+            "--plan-id",
+            plan_id,
+            "--output-payload",
+            str(cloud_payload_path),
+        ],
+        env=env,
+    )
+    assert rc_cloud == 0, capsys.readouterr().err
+
+    cloud_payload = json.loads(cloud_payload_path.read_text(encoding="utf-8"))
+    assert cloud_payload["worktree_adopted"] is True
+    assert Path(cloud_payload["worktree_path"]) == local_worktree
+    assert not (cloud_root / "worktree").exists()
+    # Prior verified work is kept, and the new commit lands on top of it.
+    assert cloud_payload["base_commit_sha"] == base_sha
+    assert cloud_payload["build_commit_sha"] != local_payload["build_commit_sha"]
+    ancestry = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(local_worktree),
+            "merge-base",
+            "--is-ancestor",
+            local_payload["build_commit_sha"],
+            cloud_payload["build_commit_sha"],
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert ancestry.returncode == 0
+    assert "line2\nline3\n" in (local_worktree / "app.txt").read_text(encoding="utf-8")
+
+
 def test_verify_deterministic_catches_silent_exit_zero_empty_suite(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

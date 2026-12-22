@@ -385,6 +385,51 @@ def _is_git_dir(path: Path, env: Mapping[str, str]) -> bool:
     return proc.returncode == 0 and proc.stdout.strip().lower() == "true"
 
 
+def _registered_worktree_for_branch(
+    repo_dir: Path, branch_name: str, env: Mapping[str, str]
+) -> Path | None:
+    """Path of the worktree that has *branch_name* checked out in *repo_dir*, if any."""
+    proc = _run_git(repo_dir, ["worktree", "list", "--porcelain"], env=env, check=False)
+    if proc.returncode != 0:
+        return None
+    current: Path | None = None
+    for line in proc.stdout.splitlines():
+        if line.startswith("worktree "):
+            current = Path(line[len("worktree ") :].strip())
+        elif line == f"branch refs/heads/{branch_name}" and current is not None:
+            return current
+    return None
+
+
+def _adopt_existing_worktree(
+    repo_dir: Path, branch_name: str, target: Path, env: Mapping[str, str]
+) -> Path | None:
+    """Return the card's existing checkout of *branch_name* when one is registered.
+
+    A git branch can only be checked out in one worktree at a time. The Work Board work root
+    is derived from ``privacy_scope``, so moving a card between lanes (LOCAL <-> CLOUD) points
+    ``build`` at a second base directory; creating a worktree there for the branch an earlier
+    lane already checked out fails with rc=128, and every re-trigger stalls identically. The
+    card's own checkout is adopted instead — same card, same branch, prior verified commits kept.
+    A registration whose directory is gone is pruned so a fresh worktree can be created.
+    """
+    registered = _registered_worktree_for_branch(repo_dir, branch_name, env)
+    if registered is None or registered.resolve() == target.resolve():
+        return None
+    if not _is_git_dir(registered, env):
+        _run_git(repo_dir, ["worktree", "prune"], env=env, check=False)
+        return None
+    local_base, cloud_base = _default_work_roots(env)
+    allowed = tuple(root.expanduser().resolve() for root in (local_base, cloud_base))
+    resolved = registered.resolve()
+    if not any(resolved == root or resolved.is_relative_to(root) for root in allowed):
+        raise BoardStageError(
+            f"branch {branch_name!r} is checked out at {resolved}, which sits outside the "
+            f"Work Board roots ({', '.join(str(root) for root in allowed)})"
+        )
+    return resolved
+
+
 def cmd_authorize(
     args: argparse.Namespace,
     *,
@@ -878,6 +923,10 @@ def cmd_build(args: argparse.Namespace, *, env: Mapping[str, str]) -> dict[str, 
         branch_name = str(card.get("branch_name") or f"mypai/board/{short_id}")
         base_commit_sha = str(card.get("base_commit_sha") or "").strip()
 
+        adopted_worktree = _adopt_existing_worktree(repo_dir, branch_name, worktree_dir, env)
+        if adopted_worktree is not None:
+            worktree_dir = adopted_worktree
+
         if not _is_git_dir(worktree_dir, env):
             if not base_commit_sha:
                 base_commit_sha = _run_git(repo_dir, ["rev-parse", "HEAD"], env=env).stdout.strip()
@@ -941,6 +990,7 @@ def cmd_build(args: argparse.Namespace, *, env: Mapping[str, str]) -> dict[str, 
             "branch_name": branch_name,
             "base_commit_sha": base_commit_sha,
             "build_commit_sha": build_commit_sha,
+            "worktree_adopted": adopted_worktree is not None,
         }
     else:
         worktree_dir.mkdir(parents=True, exist_ok=True)
