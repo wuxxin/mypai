@@ -28,17 +28,9 @@ When working through Phases 8+ in Antigravity, **proactively remind the Principa
 
 ## Active Roadmap & Follow-Up Backlog (Post-Phase 16)
 
-Next phase candidates (run `/grill-me` before promoting into a numbered phase):
+All post-Phase 16 backlog items (`claude-shim` direct `:21080` fast-path + stale telemetry reaper, `State.ts --note` verbatim mood notes, Pulse kernel-isolated token/cookie auth, Vigil MyPAI adapters, Pulse Workflows v2 `lifeos-*` read-only Dagu projection, `Doctor.ts` local `:21080` voice probe, and `OmpHooksBridge.ts` `PostToolUseFailure` policy-refusal classification) are complete, audited (`PASS`), and archived in [History](history.md).
 
-- **Pulse Vigil, Workflows v2 & Doctor Overlay Alignment (`src/omp-lifeos-overlay/`):**
-
-    - Re-point Pulse Vigil service/scheduler adapters (`LIFEOS/VIGIL/adapters/*`) away from confined `systemctl --user` (`Operation not permitted`) + retired macOS `com.lifeos.*` + retired `pulse-cron` heartbeats toward Principal Gateway `GET /v1/mypai` and Dagu `:22080`.
-    - Wire Pulse Workflows v2 inventory (`/api/workflows/summary`) to read live Dagu DAGs (`lifeos-*`) rather than retired pulse-cron counters.
-    - Update `Doctor.ts` voice probe to recognize local `:21080` TTS (`healthz` `voice.initialized: true`) instead of reporting ElevenLabs-off as a warning, and classify tool-policy refusals separately from `"unknown error"` in LifeOS observability failure metrics.
-
-- **State.ts `--note` Flag for Verbatim Mood Notes (Phase 16 Tier 2 P2 Advisory):**
-
-    - Add a dedicated `--note <text>` / `--single` mode to `src/omp-lifeos-overlay/LIFEOS/TOOLS/State.ts` (`log`) and pass verbatim notes via `--note` from `MoodReviewEngine.submit_review()` so free-form notes beginning with rating/habit tokens (e.g., `"M1 MacBook"` or `"A ..."`) are never re-tokenized by `parseEntries()`.
+Next phase candidates will be promoted from the parked list below via `/grill-me` when triggered.
 
 ---
 
