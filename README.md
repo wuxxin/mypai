@@ -199,6 +199,3 @@ Build strictly with `make docs` (`mkdocs build --strict`, [`mkdocs.yml`](mkdocs.
 - [`docs/history.md`](docs/history.md) — Condensed build history and architectural decisions.
 - [`docs/todo.md`](docs/todo.md) — Roadmap backlog and parked follow-ups.
 
-### Archive
-
-- [`docs/archive/`](docs/archive/phase15-design-spec.md) — Archived Phase 8–15 specifications (`phase8-design-spec.md` through `phase15-design-spec.md`).
