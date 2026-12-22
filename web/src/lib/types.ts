@@ -1,4 +1,4 @@
-export type RouteView = 'attention' | 'board' | 'chat' | 'pim' | 'activity';
+export type RouteView = 'attention' | 'board' | 'chat' | 'pim' | 'activity' | 'mood';
 
 export type DrawerTab = 'sessions' | 'inference' | 'processes' | 'devices' | 'ops';
 
@@ -757,6 +757,7 @@ export interface OverviewResponse {
     in_meeting: boolean;
     next_event_in_minutes: number | null;
   };
+  mood?: MoodOverviewSummary;
   last_interaction_channel: string;
   work_complete_enabled: boolean;
   agents: AgentSession[];
@@ -829,4 +830,127 @@ export interface ToastItem {
   id: number;
   message: string;
   tone: 'info' | 'ok' | 'warn' | 'bad';
+}
+
+export type MoodReviewKind = 'evening' | 'morning';
+export type MoodReviewStatus = 'active' | 'completed' | 'cancelled' | 'expired';
+export type MoodHabitCode = 'K' | 'W' | 'A';
+export type MoodSignedRating = -3 | -2 | -1 | 1 | 2 | 3;
+export type MoodAnswerValue = MoodSignedRating | 'skip';
+
+export interface MoodDimensionSpec {
+  code: string;
+  name: string;
+  label: string;
+  question: string;
+  neg_anchor: string;
+  pos_anchor: string;
+}
+
+export interface MoodBlockSpec {
+  id: string;
+  title: string;
+  dimensions: MoodDimensionSpec[];
+}
+
+export interface MoodHabitSpec {
+  code: MoodHabitCode;
+  name: string;
+  label: string;
+}
+
+export interface MoodProtocolKindSpec {
+  kind: MoodReviewKind;
+  title: string;
+  blocks: MoodBlockSpec[];
+  habits: MoodHabitSpec[];
+}
+
+export interface MoodProtocolSpec {
+  source: 'protocol_file' | 'builtin_fallback';
+  scale: number[];
+  evening: MoodProtocolKindSpec;
+  morning: MoodProtocolKindSpec;
+}
+
+export interface MoodReviewResponse {
+  id: string;
+  short_id: string;
+  kind: MoodReviewKind;
+  status: MoodReviewStatus;
+  journal_day: string;
+  answers: Record<string, MoodAnswerValue>;
+  notes: Record<string, string>;
+  session_note: string;
+  habits: MoodHabitCode[];
+  answered_count: number;
+  total_dimensions: number;
+  signal_poll_ts: number | null;
+  signal_header_ts: number | null;
+  signal_step: string | null;
+  recap_markdown: string;
+  mood_md_row: string;
+  source: string;
+  created_at: string;
+  updated_at: string;
+  completed_at: string | null;
+  expires_at: string;
+}
+
+export interface MoodHistoryEntry {
+  day: string;
+  markdown_row: string;
+  values: Record<string, number>;
+}
+
+export interface MoodStateResponse {
+  enabled: boolean;
+  state_tool_available: boolean;
+  protocol_loaded: boolean;
+  protocol: MoodProtocolSpec;
+  active_reviews: Record<string, MoodReviewResponse>;
+  recent_reviews: MoodReviewResponse[];
+  mood_md_header: string;
+  mood_md_rule: string;
+  recent_history: MoodHistoryEntry[];
+}
+
+export interface MoodStartRequest {
+  kind?: MoodReviewKind;
+  notify_signal?: boolean;
+  recap_markdown?: string;
+  source?: string;
+}
+
+export interface MoodPatchRequest {
+  answers?: Record<string, MoodAnswerValue | null> | null;
+  notes?: Record<string, string | null> | null;
+  session_note?: string | null;
+  habits?: MoodHabitCode[] | null;
+}
+
+export interface MoodSubmitResponse {
+  ok: boolean;
+  review: MoodReviewResponse;
+  mood_md_header: string;
+  mood_md_rule: string;
+  mood_md_row: string;
+  logged_dims: string[];
+  skipped_dims: string[];
+  reset_habits: MoodHabitCode[];
+  signal_cleaned: boolean;
+}
+
+export interface MoodCancelResponse {
+  ok: boolean;
+  id: string;
+  kind: MoodReviewKind;
+  status: 'cancelled';
+  signal_cleaned: boolean;
+}
+
+export interface MoodOverviewSummary {
+  enabled: boolean;
+  active_count: number;
+  active_kinds: MoodReviewKind[];
 }
