@@ -122,6 +122,7 @@
         localSessionNote = rev.session_note ?? '';
       } else {
         localNotes = {};
+        expandedNotes = {};
         localSessionNote = '';
       }
       return;

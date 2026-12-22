@@ -89,9 +89,9 @@
 <header
   class="sticky top-0 z-30 border-b border-slate-200/90 bg-white/90 backdrop-blur-md dark:border-slate-800/90 dark:bg-slate-950/90"
 >
-  <div class="mx-auto flex max-w-[1600px] flex-wrap items-center justify-between gap-2 px-3 py-2 sm:px-4">
+  <div class="mx-auto flex max-w-[1600px] flex-wrap lg:flex-nowrap items-center justify-between gap-1.5 px-3 py-2 sm:px-4">
     <!-- Left: Brand + SSE live dot -->
-    <div class="flex items-center gap-2.5">
+    <div class="flex shrink-0 items-center gap-2">
       <a
         href="#/attention"
         onclick={(e) => {
@@ -132,7 +132,7 @@
     <!-- Center: 6-view switcher -->
     <nav
       aria-label="Primary views"
-      class="order-3 flex w-full items-center gap-1 overflow-x-auto pb-0.5 sm:order-2 sm:w-auto sm:pb-0"
+      class="order-3 flex w-full items-center gap-0.5 overflow-x-auto pb-0.5 sm:order-2 sm:w-auto sm:pb-0"
     >
       {#each navItems as item (item.key)}
         <a
@@ -142,7 +142,7 @@
             e.preventDefault();
             appStore.navigate(item.key);
           }}
-          class="inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition {appStore.activeView ===
+          class="inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium transition {appStore.activeView ===
           item.key
             ? 'bg-sky-500/15 text-sky-700 ring-1 ring-inset ring-sky-500/40 dark:bg-sky-500/20 dark:text-sky-200 dark:ring-sky-400/40'
             : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800/70 dark:hover:text-slate-200'}"
@@ -164,13 +164,13 @@
     </nav>
 
     <!-- Right: Sessions Telemetry Pill, Presence/DND, Health dots, Theme Switcher, System Drawer -->
-    <div class="order-2 flex items-center gap-1.5 sm:order-3">
+    <div class="order-2 flex shrink-0 items-center gap-1 sm:order-3">
       <!-- 1-click Sessions / Running Telemetry Pill -->
       <button
         type="button"
         onclick={() => appStore.openDrawer('sessions')}
         title={`Active sessions: ${activeRuns.active_sessions} · Busy: ${activeRuns.busy_sessions} · Running turns: ${activeRuns.running_turns} · Board in-flight: ${activeRuns.active_board_cards}`}
-        class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold transition {hasRunningTelemetry
+        class="inline-flex items-center gap-1.5 rounded-full border px-2 py-1 text-[11px] font-semibold transition {hasRunningTelemetry
           ? 'border-emerald-500/60 bg-emerald-500/20 text-emerald-700 ring-1 ring-emerald-400/40 shadow-[0_0_12px_rgba(16,185,129,0.28)] hover:bg-emerald-500/30 dark:text-emerald-300'
           : 'border-slate-300 bg-white text-slate-700 hover:border-slate-400 hover:bg-slate-100 dark:border-slate-700/80 dark:bg-slate-900 dark:text-slate-300 dark:hover:border-slate-600 dark:hover:text-white'}"
       >
@@ -218,7 +218,7 @@
         onclick={() => void appStore.toggleManualDnd()}
         aria-pressed={appStore.isManualDnd}
         title={appStore.isManualDnd ? 'Disable Do Not Disturb' : 'Enable Do Not Disturb'}
-        class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium transition {appStore.isManualDnd
+        class="inline-flex items-center gap-1.5 rounded-full border px-2 py-1 text-[11px] font-medium transition {appStore.isManualDnd
           ? 'border-amber-500/50 bg-amber-500/20 text-amber-900 hover:bg-amber-500/30 dark:text-amber-100'
           : 'border-slate-300 bg-white text-slate-700 hover:border-slate-400 hover:text-slate-950 dark:border-slate-700/80 dark:bg-slate-900 dark:text-slate-300 dark:hover:border-slate-600 dark:hover:text-white'}"
       >
