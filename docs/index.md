@@ -2,7 +2,7 @@
 
 **MyPAI** is a private, local-first Personal AI Assistant running on bare-metal Arch Linux / Manjaro / CachyOS. Its unique value is the **integration layer** unifying **LifeOS** (intent engineering & Digital Assistant), **Oh-My-Pi (`omp`)** (local agent harness), **Antigravity (`agy` / GUI)** (cloud coding harness), confined **local GPU/iGPU/CPU inference** (`:21080`), declarative sandboxing (**`sandbox-ctl` v2**), a deterministic **Principal Gateway** (`:22085` + PostgreSQL `:5432` + Svelte 5 SPA + GNOME Desktop + Signal + GSConnect), and **Dagu** workflows (`:22080`).
 
-![MyPAI Control Plane](assets/screenshots/control-plane.png)
+![MyPAI Control Plane — Attention Queue & Active Mood Review Banner](assets/screenshots/webui-attention-dark.png)
 
 ---
 

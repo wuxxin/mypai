@@ -252,7 +252,7 @@ The clean-slate **Svelte 5 + Tailwind v4** TypeScript SPA (`web/`, compiled via 
   6. **`Mood` (`#/mood`, `MoodView.svelte`)** — Hybrid Zero-LLM Mood Review with `Evening Review` (12 dimensions in 3×4 blocks: `E·MT·FK·PR`, `M·UR·TP·AN`, `AU·SE·ST·SZ` + habits `K`, `W`, `A`) and `Morning Review` (2 dimensions: `SC`, `E` + habit `A`), collapsible PIM recap, 6 tactile toggle pills (`-3..-1, +1..+3`, never `0`, clicking active pill clears), per-dimension & session notes, live SSE `"mood"` sync (without clobbering focused inputs), copyable `mood-md` commit result, and read-only recent `mood-md` history.
   7. **Slide-Over System Drawer** — **Sessions** (`All | RPC | One-Offs` + `Flat | Call Tree`), **Inference** (GPU VRAM/thermals, backends, S3 hook, 24h KPIs), **Processes** (systemd units + cgroup trees), **Devices** (GSConnect paired devices + allowlisted Quick Actions: Ping, Ring, Pause Media, Share URL/Text via `POST /ui/devices/{id}/action`), and **System Ops** (`/dagu`, Router, Pulse, Syncthing links, Sign Out).
 
-![MyPAI Control Plane](assets/screenshots/control-plane.png)
+![MyPAI Control Plane — Attention Queue & Active Mood Review Banner](assets/screenshots/webui-attention-dark.png)
 
 ---
 
@@ -264,3 +264,7 @@ The clean-slate **Svelte 5 + Tailwind v4** TypeScript SPA (`web/`, compiled via 
 - **PostgreSQL draft lifecycle (`014_phase16_mood_reviews.sql`, `MR-<uuidv7>`):** Active drafts live in `mood_reviews` with a partial unique index allowing concurrent active `evening` and `morning` reviews (`12 h` TTL, `< 06:00` local previous-day `journal_day` attribution on evening reviews). Ratings strictly enforce `{-3, -2, -1, 1, 2, 3}` (`0` rejected with `422`), empty submits are rejected (`422`), and `submit` commits atomically via `asyncio.create_subprocess_exec` (`bun <state_tool_path> log|reset|mood-md`, `timeout=15.0`, strict code allowlists, NUL/newline-sanitized notes).
 - **Self-cleaning Signal `/mood` wizard & 22:00 DAG trigger:** Signal posts one dimension poll (`["+3", "+2", "+1", "-1", "-2", "-3", "Skip"]`) at a time, immediately `remoteDelete`s (fallback `terminate_poll`) the answered poll before advancing, and uses a multi-select Habits poll with `✅ Save & Finish` for Evening (`allow_multiple=True`) and single-select for Morning. Quote-replies on the active poll attach notes/shorthand and pure shorthand lines (`E+2 MT-1`) merge directly without hijacking unquoted `principal-chat` prose. At 22:00, `workflows/dagu/dags/evening-review.yaml` deterministically snapshots PIM (`fetch_pim_snapshot`) and calls trigger-only `POST /v1/mood/reviews/trigger` (DND/silent-hours-aware; returns strictly non-PII `MoodTriggerResponse`).
 - **Fail-closed privacy isolation:** Data-bearing `/v1/mood*` routes require host `0600` `callback.token` (`PRINCIPAL_GATEWAY_TOKEN` receives `403`, unauthenticated receives `401`); `/ui/mood*` requires UI cookie (+ CSRF on writes); `/v1/overview` exposes only non-PII `mood: {enabled, active_count, active_kinds}`. Cross-surface edits broadcast SSE topic `"mood"` and automatically advance or clean up open Signal polls.
+
+![MyPAI Hybrid Mood Review — Dark Theme](assets/screenshots/webui-mood-dark.png)
+
+![MyPAI Hybrid Mood Review — Light Theme](assets/screenshots/webui-mood-light.png)
