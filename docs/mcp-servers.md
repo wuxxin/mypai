@@ -103,7 +103,7 @@ Proxy for Dagu's built-in MCP (`dagu_read`, `dagu_change`, `dagu_execute`, `dagu
 
 ## Recursion Guard and Per-Harness Exposure
 
-- Interactive `omp`/`lifeos` and Antigravity load all four servers.
+- Interactive `omp`/`lifeos` and Antigravity load all four servers (with interactive `agy` also firing `gemini/config/hooks.json` → `bin/agy-telemetry-hook` on `Stop` for numeric `CL-<conversation_id>` telemetry, and loading shared `skills/mypai/SKILL.md` + `skills/sandbox-ctl/SKILL.md`).
 - Workers (`omp-call --local --ephemeral`, `omp-call --local --lifeos --ephemeral`, `claude-shim`) pin `--only-mcp=local-tools`. An **empty** `--only-mcp=` loads *all* servers, so use `--no-tools` to disable MCP entirely.
 - `agy-call --ephemeral` (and `--workflow`) exports `AGY_EPHEMERAL=1`; `peers-mcp`, `workflow-mcp`, and `principal-mcp` then exit `1` immediately, avoiding 90 s connect hangs and cross-harness recursion. `local-tools` stays usable.
 - Gateway named sessions get their role from `peers_role` in `config/gateway.yml` (`principal-chat` is `coordinator`, `lifeos-ops` is `peer`). Gateway policy delegation (`routing.controller:` `peer-controller`) runs as a stateless one-shot `omp-call --local --lifeos --ephemeral` subprocess with `--tools read,grep,glob` (`0 MiB` retained RAM) rather than a persistent session.

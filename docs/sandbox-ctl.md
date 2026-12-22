@@ -180,35 +180,38 @@ Beyond ephemeral `systemd-run` transient units, `sandbox-ctl` installs persisten
 - **GUI in a static unit**: enable `capabilities.wayland` / `capabilities.x11` to embed fixed Wayland/X11 sockets (`wayland-0`, `/tmp/.X11-unix`, `DISPLAY`) in the unit; per-session `.mutter-Xwaylandauth.*` files can never be embedded statically.
 - **Lifecycle**: `install` generates the units, reloads systemd, and enables + starts every service with `enabled: true` (`--no-start` registers without starting). `edit` regenerates the units and reloads systemd. Control with `start`, `stop`, `restart`, `status`, `enable` (login autostart), `disable`, `logs`; `uninstall` stops, disables and removes the unit files.
 
-Example (condensed from `signal.yml`; complete manifests: `mypai.yml`, `signal.yml`, `syncthing.yml` in the mypai repo):
+Example (condensed from `signal.yml`; complete manifests: `mypai.yml`, `signal.yml`, `syncthing.yml`, `local-inference.yml` in the mypai repo):
 
 ```yaml
 schema_version: 2
 name: signal
+engine: auto
 persistent_home: ~/.local/sandbox/signal-cli
+general:
+  capabilities:
+    network: true
+    xdg_runtime: false
 services:
-  mypai-signal-rest-api:
+  mypai-signal-cli:
     enabled: true
-    cmd: /usr/bin/signal-cli-rest-api
-    args: ["--signal-cli-config", "$HOME/.local/share/signal-cli"]
+    description: "MyPAI Signal CLI JSON-RPC & SSE Daemon (:20888)"
+    cmd: /usr/bin/bash
+    args:
+      - "-c"
+      - 'rm -f "$HOME/signal.sock"; exec /usr/bin/signal-cli daemon --socket "$HOME/signal.sock" --http 127.0.0.1:20888 --receive-mode on-start --no-receive-stdout --ignore-stories --ignore-stickers'
+    workdir: /tmp
     slice: mypai-io.slice
-    env:
-      PORT: "20889"
-    secrets:
-      AUTH_TOKEN: "kpxc://mypai/mypai@signal-rest-api.localhost"
     unit:
-      after: [mypai-signal-cli.service]
-      wants: [mypai-signal-cli.service]
       part_of: [mypai-io.target]
       wanted_by: [mypai-io.target]
     systemd:
       restart: always
-      restart_sec: 5
+      restart_sec: 10
 ```
 
 ```bash
 sandbox-ctl edit signal                       # edit manifest, regenerate units
-sandbox-ctl restart mypai-signal-rest-api
+sandbox-ctl restart mypai-signal-cli
 sandbox-ctl logs signal --since 10m
 ```
 
@@ -327,6 +330,7 @@ sandbox-ctl system sandbox-sudo.rules uninstall
 ```
 
 ##### How the Sliding Window Rule Works:
+
 1. **Zero Disk Footprint**: Maintains an in-memory dictionary resident in `polkitd` RAM (`sandbox_sudo_cache[sessionKey]`). Nothing is written to `/run/sudo/ts` or disk.
 2. **Sliding Window (5 Minutes from Last Access)**:
 
