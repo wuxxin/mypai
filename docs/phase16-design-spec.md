@@ -8,7 +8,7 @@
 
 Phase 16 delivers a zero-LLM, cross-surface **Hybrid Mood Review** system owned by `mypai-principal-gateway` (`:22085`), adds lightweight native `Stop`-hook telemetry for interactive Antigravity (`agy`) sessions, completes a site-wide browser-inspected MkDocs overhaul, verifies the entire system via a combined `Phases 0 → 16` live gate, and cuts `v0.5.0`:
 
-- **Single Source of Truth (`State.ts` + `MoodProtocol.md`):** Questions and `−`/`+` anchors are parsed dynamically at runtime from private `$LIFEOS_CWD/CUSTOMIZATIONS/SKILLS/Interview/MoodProtocol.md` (configurable via `config/gateway.yml`), falling back cleanly to `State.ts`'s built-in 13-dimension signed `±3` roster when absent. Zero private protocol wording or personal notes ever enter the public repository.
+- **Single Source of Truth (`State.ts` + `MoodProtocol.md`):** Questions and `−`/`+` anchors are parsed dynamically at runtime from private `$LIFEOS_CWD/USER/CUSTOMIZATIONS/SKILLS/Interview/MoodProtocol.md` (configurable via `config/gateway.yml`), falling back cleanly to `State.ts`'s built-in 13-dimension signed `±3` roster when absent. Zero private protocol wording or personal notes ever enter the public repository.
 - **Zero-LLM Execution & Atomic `State.ts` Commits:** Starting, answering, editing, syncing, and completing a Morning or Evening review executes with **zero LLM calls**. Active drafts persist in PostgreSQL (`mood_reviews`, `MR-<uuidv7>`, 12h TTL) allowing **concurrent active Morning and Evening reviews** (at most one active review per `kind`) and cross-surface edits before committing atomically to `bun ~/.claude/LIFEOS/TOOLS/State.ts` on completion only.
 - **Fail-Closed Auth & Privacy Isolation:** Private mood payloads (questions, anchors, ratings, verbatim notes, `mood-md` history) are strictly confined to UI-cookie + CSRF (`/ui/mood/*`) and host-only `0600` desktop-bridge `callback.token` (`/v1/mood/*`). Sandboxed agents holding `PRINCIPAL_GATEWAY_TOKEN` (including cloud `agy`) can **never** read or edit mood data; Dagu's 22:00 `evening-review.yaml` uses a dedicated trigger-only endpoint (`POST /v1/mood/reviews/trigger`) that returns a strictly non-PII receipt.
 - **Self-Cleaning Signal Wizard + Seamless 3-Surface Live Sync:** Signal runs a clutter-free single-poll wizard (`remoteDelete` with `sendPollTerminate` fallback) that never hijacks normal unquoted `principal-chat`, while WebUI (`#/mood`) and native GTK4/Libadwaita `mypai-attention` render the full grouped form at once and synchronize instantaneously across all surfaces via SSE + automatic Signal poll advancement/cleanup.
@@ -48,7 +48,7 @@ Phase 16 introduces **zero** new network listeners, systemd services, or sandbox
 
 2. **Dynamic Runtime `MoodProtocol.md` Parsing:**
 
-    - Read at runtime (mtime-cached, strictly read-only) from `config.mood.protocol_path` (default `$LIFEOS_CWD/CUSTOMIZATIONS/SKILLS/Interview/MoodProtocol.md`).
+    - Read at runtime (mtime-cached, strictly read-only) from `config.mood.protocol_path` (default `$LIFEOS_CWD/USER/CUSTOMIZATIONS/SKILLS/Interview/MoodProtocol.md`).
     - Extract per-dimension title/question wording and negative (`−`) / positive (`+`) anchor labels dynamically by matching canonical dimension codes (`E`, `MT`, `FK`, `PR`, `M`, `UR`, `TP`, `AN`, `AU`, `SE`, `ST`, `SZ`, `SC`) in tables, headings, or bullet definitions.
     - **Clean fallback when `MoodProtocol.md` is absent or missing a code:** fall back to generic public-safe English metadata derived from `State.ts`'s built-in `DIMENSIONS` (`name`, `label`, generic `−3 .. +3` anchor labels). Never embed private `MoodProtocol.md` prose in the repo.
 
@@ -76,7 +76,7 @@ Phase 16 introduces **zero** new network listeners, systemd services, or sandbox
     ```yaml
     mood:
       enabled: true
-      protocol_path: $LIFEOS_CWD/CUSTOMIZATIONS/SKILLS/Interview/MoodProtocol.md
+      protocol_path: $LIFEOS_CWD/USER/CUSTOMIZATIONS/SKILLS/Interview/MoodProtocol.md
       state_tool_path: $LIFEOS_DIR/TOOLS/State.ts
       review_ttl_hours: 12
       signal_notify_on_trigger: true

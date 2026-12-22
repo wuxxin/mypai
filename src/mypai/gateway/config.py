@@ -367,7 +367,14 @@ class PimConfig(BaseModel):
 
 
 def _default_mood_protocol_path() -> Path:
-    return default_lifeos_cwd() / "CUSTOMIZATIONS" / "SKILLS" / "Interview" / "MoodProtocol.md"
+    return (
+        default_lifeos_cwd()
+        / "USER"
+        / "CUSTOMIZATIONS"
+        / "SKILLS"
+        / "Interview"
+        / "MoodProtocol.md"
+    )
 
 
 def _default_mood_state_tool_path() -> Path:

@@ -270,7 +270,7 @@ principal-chat --once "Summarize unread informs from this morning"
 ```yaml
 mood:
   enabled: true
-  protocol_path: $LIFEOS_CWD/CUSTOMIZATIONS/SKILLS/Interview/MoodProtocol.md
+  protocol_path: $LIFEOS_CWD/USER/CUSTOMIZATIONS/SKILLS/Interview/MoodProtocol.md
   state_tool_path: $LIFEOS_DIR/TOOLS/State.ts
   review_ttl_hours: 12
   signal_notify_on_trigger: true
