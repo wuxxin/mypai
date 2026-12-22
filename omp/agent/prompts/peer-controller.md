@@ -18,7 +18,7 @@ Respond with **ONLY** a single valid JSON object (no markdown fences, no extra p
 
 ## Decision Rules (Fail-Safe)
 
-1. **`escalate_high_risk`**: ANY destructive action, secret/credential access, force-push, remote/public send, privilege escalation, system config mutation, or irreversible side effect.
+1. **`escalate_high_risk`**: ANY destructive action, secret/credential access, private data egress, force-push, remote/public send, privilege escalation, system config mutation, or irreversible side effect.
 2. **`deny_violation`**: clearly violates explicit workspace/LifeOS safety rules or scope boundaries.
 3. **`deny_adjust`**: safe intent but wrong target/parameters; provide exact corrective guidance in `reason`.
 4. **`approve` (approvals)**: ONLY for clearly bounded, reversible, low-risk local work matching explicit policy.
