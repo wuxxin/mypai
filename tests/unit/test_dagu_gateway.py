@@ -446,13 +446,18 @@ def test_dagu_dags_use_unified_informs_and_wrappers(tmp_path: Path) -> None:
 
     for seed_dag in (
         "daily-digest.yaml",
-        "evening-review.yaml",
         "weekly-review.yaml",
         "monthly-review.yaml",
     ):
         text = (dags_dir / seed_dag).read_text(encoding="utf-8")
         assert "workflow-inform" in text
         assert "--conversation-seed" in text
+
+    # evening-review.yaml uses zero-LLM Mood Review trigger (Phase 16 cutover; legacy seed deleted)
+    er_text = (dags_dir / "evening-review.yaml").read_text(encoding="utf-8")
+    assert "/v1/mood/reviews/trigger" in er_text
+    assert "--conversation-seed" not in er_text
+    assert "seed_evening_review" not in er_text
 
     # daily-digest surfaces pending batched LOCAL ideas fail-open via board-stage list-ideas
     dd_text = (dags_dir / "daily-digest.yaml").read_text(encoding="utf-8")

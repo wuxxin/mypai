@@ -36,6 +36,7 @@ from mypai.gateway.informs import InformService
 from mypai.gateway.lifecycle import LifecycleEngine
 from mypai.gateway.media import MediaPipeline
 from mypai.gateway.mood import MoodReviewEngine
+from mypai.gateway.mood_signal import MoodSignalWizard
 from mypai.gateway.pim import PimSnapshotReader
 from mypai.gateway.presence import PrincipalPresenceState
 from mypai.gateway.routing import PrincipalRoutingEngine
@@ -90,6 +91,8 @@ def build_app(
             await router_holder[0].handle_event(event)
 
     channel = SignalChannel(cfg, db, _dispatch_event)
+    mood_wizard = MoodSignalWizard(mood, channel)
+    mood.set_signal_adapter(mood_wizard)
 
     async def _on_messenger_outbound() -> None:
         triggered = presence.record_messenger_outbound()
@@ -263,6 +266,7 @@ def build_app(
         sessions=session_mgr,
         presence=presence,
         routing=routing,
+        mood_wizard=mood_wizard,
     )
     setattr(router, "_board", board)
     router_holder.append(router)
