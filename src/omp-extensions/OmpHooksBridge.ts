@@ -93,7 +93,14 @@ const HOME = homedir();
 const PAYLOAD_DIR = process.env.LIFEOS_DIR ?? join(HOME, ".claude", "LIFEOS");
 const CONFIG_ROOT = process.env.LIFEOS_CONFIG_ROOT ?? join(HOME, ".claude");
 const RAW_SETTINGS_PIN = process.env.OMP_BRIDGE_SETTINGS?.trim();
+const RAW_BRIDGE_DISABLE = process.env.OMP_BRIDGE_DISABLE?.trim().toLowerCase();
+const BRIDGE_DISABLE_ENV =
+  RAW_BRIDGE_DISABLE === "1" ||
+  RAW_BRIDGE_DISABLE === "true" ||
+  RAW_BRIDGE_DISABLE === "yes" ||
+  RAW_BRIDGE_DISABLE === "on";
 const BRIDGE_DISABLED =
+  BRIDGE_DISABLE_ENV ||
   RAW_SETTINGS_PIN === "/dev/null" ||
   RAW_SETTINGS_PIN === "none" ||
   RAW_SETTINGS_PIN === "off" ||
@@ -115,6 +122,10 @@ const LOG_PATH = process.env.OMP_BRIDGE_LOG;
 // (VoiceCompletion.hook.ts reads the transcript mirror this bridge dispatches); OMP_VOICE=0 keeps
 // its per-launch meaning by dropping this hook from the session's Stop set. (2026-11-20)
 const VOICE_HOOK = "VoiceCompletion.hook.ts";
+// PromptProcessing runs on every UserPromptSubmit + Stop to generate a 40-token JSON tab title /
+// session name. Disabling reasoning keeps it at ~2.3 s via claude-shim's direct router fast-path
+// instead of burning 300-700 thinking tokens on single-slot Strata.
+const PROMPT_PROCESSING_HOOK = "PromptProcessing.hook.ts";
 // Fallback cap for hooks with no settings.json `timeout` field; registered hooks carry their own.
 const HOOK_TIMEOUT_MS = 30_000;
 // Claude Code gives every run a session id, and LifeOS hooks key their state files on it
@@ -354,6 +365,9 @@ async function runHook(reg: HookReg, payload: Record<string, unknown>): Promise<
     delete hookEnv.LIFEOS_BRIDGE;
     delete hookEnv.LIFEOS_BRIDGE_EXTENSION;
     hookEnv.OMP_BRIDGE_DISABLE = "1";
+    if (hookName(reg) === PROMPT_PROCESSING_HOOK) {
+      hookEnv.LIFEOS_TOOLS_MODEL_EFFORT = "off";
+    }
     const proc = Bun.spawn(["sh", "-c", reg.command], {
       cwd: CONFIG_ROOT,
       env: hookEnv,
@@ -689,7 +703,12 @@ function messageText(msg: unknown): string {
 
 export default function lifeosBridge(pi: ExtensionAPI): void {
   if (BRIDGE_DISABLED) {
-    log({ event: "bridge_disabled", reason: `OMP_BRIDGE_SETTINGS=${RAW_SETTINGS_PIN}` });
+    log({
+      event: "bridge_disabled",
+      reason: BRIDGE_DISABLE_ENV
+        ? `OMP_BRIDGE_DISABLE=${process.env.OMP_BRIDGE_DISABLE}`
+        : `OMP_BRIDGE_SETTINGS=${RAW_SETTINGS_PIN}`,
+    });
     return;
   }
   log({ event: "bridge_init", hooks: registry.length, settings: registrySource || null, configRoot: CONFIG_ROOT });

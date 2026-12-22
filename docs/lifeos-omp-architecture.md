@@ -62,19 +62,21 @@ What `OmpHooksBridge.ts` and `PrincipalIoExtension.ts` shim, how `src/mypai/cli/
 - **Signed `State.ts` / `StateLog` mood & sleep-quality dimension (`SC`):** `src/omp-lifeos-overlay/LIFEOS/TOOLS/State.ts` implements the unified signed `±3` journal (`-3..-1, +1..+3`, zero refused) across the 13-dimension `StateLog` mood-tracking roster (`12` Evening dimensions in 3×4 blocks + `SC` `sleep quality` & `E` in `MorningReview.md`, aligned with `State.ts` `MOOD_COLUMNS` and `freshH: 18` / `staleH: 36`). Principal Gateway's Hybrid Zero-LLM Mood Review (`MoodReviewEngine`) executes `bun <state_tool_path> log|reset|mood-md` atomically on review submit.
 - **Config & logging env vars:**
 
-  - `LIFEOS_CONFIG_ROOT` (default `~/.claude`), `LIFEOS_DIR` (payload `~/.claude/LIFEOS`), `OMP_BRIDGE_SETTINGS` (pass `/dev/null`, `none`, or `off` to disable completely).
+  - `LIFEOS_CONFIG_ROOT` (default `~/.claude`), `LIFEOS_DIR` (payload `~/.claude/LIFEOS`), `OMP_BRIDGE_DISABLE=1` (`1|true|yes|on`) or `OMP_BRIDGE_SETTINGS` (`/dev/null`, `none`, or `off`) to disable completely (non-LifeOS `omp-call --ephemeral` runs export `OMP_BRIDGE_DISABLE=1` automatically).
+  - `PromptProcessing.hook.ts` receives `LIFEOS_TOOLS_MODEL_EFFORT=off` from `runHook()` so per-prompt tab/session naming completes in ~2.3 s via `claude-shim`'s direct fast-path without burning Strata reasoning tokens.
   - Audit logs are silent by default (clean TUI): `OMP_BRIDGE_STDERR=1` for journald capture, `OMP_BRIDGE_LOG=<path>` for JSONL file logging.
 
 - **Verification:** `make bridge-test` (hermetic Bun unit tests in `src/omp-extensions/tests/OmpHooksBridge.test.ts` & `PrincipalIoExtension.test.ts`), `make overlay-test`, and `make bridge-smoke`.
 
 ---
 
-## 3. `claude-shim` (`bin/claude-shim.py`)
+## 3. `claude-shim` (`bin/claude-shim`)
 
-Installed to `~/.local/bin/claude` by `mypai.yml`. Intercepts every headless `claude` subprocess spawned by LifeOS (`Inference.ts`, `PULSE/lib.ts`, `AgentJob.ts`, `HarvestExecutor.ts`, `MemoryReviewer.ts`, `RELAY/bridge/session.ts`) and routes it to `omp -p --mode=json --profile=isolated --no-session`:
+Installed to `~/.local/bin/claude` by `mypai.yml`. Intercepts every headless `claude` subprocess spawned by LifeOS (`Inference.ts`, `PULSE/lib.ts`, `AgentJob.ts`, `HarvestExecutor.ts`, `MemoryReviewer.ts`, `RELAY/bridge/session.ts`):
 
-- **Data-safety invariant:** Ignores `--model`/`-m` tier names (`haiku`, `sonnet`, `opus`, `fable`, `claude-*`) and forces `$LIFEOS_TOOLS_MODEL_NAME` (`llama.cpp/qwen3.8-flash-next` via `local-router` `:21080`). Compatible with LifeOS's Anthropic credential scrubbing — zero cloud billing or personal-context leakage.
-- **Contracts supported:** `--output-format <json|text|stream-json>`, `--input-format <text|stream-json>` (including inline base64 image blocks), `--version` (`1.0.0 (claude-shim omp backend)`), `SIGTERM`/`SIGINT` forwarding with 2 s `SIGKILL` fallback.
+- **Direct loopback router fast-path (`LIFEOS_CLAUDE_SHIM_DIRECT=1`, default):** Tool-less (`--tools none`/`""` or omitted), bridge-less, image-less calls POST directly to loopback `local-router` (`http://127.0.0.1:21080/v1/chat/completions`, `ProxyHandler({})`, `X-Client-Id: lifeos`), skipping `omp -p` startup and its ~350-token workspace boilerplate (eliminating `<tool_call>` hallucinations on `local-tiny` `nanbeige4.3-3b`, cutting simple calls from ~15–19 s to ~0.7 s). When `target_effort == "off"`, both `reasoning_budget: 0` and `chat_template_kwargs: {"enable_thinking": false}` are sent so both `local-tiny` and Strata disable reasoning. Calls requiring tools, `LIFEOS_BRIDGE=1`, or image attachments route to `omp -p --mode=json --profile=isolated --no-session`.
+- **Data-safety invariant:** Ignores `--model`/`-m` tier names (`haiku`, `sonnet`, `opus`, `fable`, `claude-*`) and forces `$LIFEOS_TOOLS_MODEL_NAME` (`llama.cpp/qwen3.8-flash-next`, or `$LIFEOS_TOOLS_HAIKU_MODEL` for tool-less `haiku`-tier calls via `local-tiny` `:20081`). Compatible with LifeOS's Anthropic credential scrubbing — zero cloud billing or personal-context leakage.
+- **Contracts supported:** `--output-format <json|text|stream-json>`, `--input-format <text|stream-json>` (including inline base64 image blocks), `--max-tokens`, `--temperature`, `--timeout`, `--version` (`1.0.0 (claude-shim omp backend)`), `SIGTERM`/`SIGINT` handling with guaranteed `TurnTelemetry` `cancelled` finalization, and accurate HTTP error status classification (`400`/`404`/`5xx`).
 - **Bridge opt-in (`LIFEOS_BRIDGE=1`):** Isolated shim calls run with the hooks bridge **off** by default (so judges and Pulse text jobs pay zero hook overhead). Durable-work callers (`AgentJob`, `HarvestExecutor`, `MemoryReviewer`) opt in with `LIFEOS_BRIDGE=1`, which appends `-e ~/.omp/agent/extensions/OmpHooksBridge.ts` and exports a per-child uuid4 `OMP_SESSION_ID`.
 - **`omp 19.1.0` RPC `ask` change:** Unaffected because `claude-shim.py` uses `--mode=json`, not `--mode=rpc`.
 

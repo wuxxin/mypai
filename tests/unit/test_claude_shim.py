@@ -1278,6 +1278,7 @@ def test_direct_fast_path_end_to_end_request_response_and_telemetry(tmp_path: Pa
         assert req0["call_id"].startswith("CL-")
         assert req0["body"]["model"] == "nanbeige4.3-3b"
         assert req0["body"]["reasoning_budget"] == 0
+        assert req0["body"]["chat_template_kwargs"] == {"enable_thinking": False}
         assert req0["body"]["max_tokens"] == 128
         assert req0["body"]["temperature"] == pytest.approx(0.1)
         assert req0["body"]["messages"] == [
@@ -1319,6 +1320,7 @@ def test_direct_fast_path_end_to_end_request_response_and_telemetry(tmp_path: Pa
         req1 = router_reqs[1]
         assert req1["body"]["model"] == "qwen3.8-flash-next"
         assert "reasoning_budget" not in req1["body"]
+        assert "chat_template_kwargs" not in req1["body"]
         assert req1["body"]["messages"] == [
             {"role": "system", "content": "Be terse.\n\nOne word."},
             {"role": "user", "content": "Ping"},

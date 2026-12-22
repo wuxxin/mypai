@@ -67,7 +67,7 @@ async function fire(pi: MockPi, event: string, payload: unknown, ctx?: unknown):
 }
 
 let instance = 0;
-const envKeys = ["OMP_BRIDGE_SETTINGS", "LIFEOS_CONFIG_ROOT", "OMP_BRIDGE_LOG", "OMP_SESSION_ID", "OMP_VOICE", "OMP_EPHEMERAL", "OMP_BRIDGE_STDERR", "OMP_BRIDGE_STATS", "MYPAI_PRINCIPAL_ROUTING"];
+const envKeys = ["OMP_BRIDGE_SETTINGS", "OMP_BRIDGE_DISABLE", "LIFEOS_CONFIG_ROOT", "OMP_BRIDGE_LOG", "OMP_SESSION_ID", "OMP_VOICE", "OMP_EPHEMERAL", "OMP_BRIDGE_STDERR", "OMP_BRIDGE_STATS", "MYPAI_PRINCIPAL_ROUTING"];
 
 interface Scenario {
   dir: string;
@@ -160,6 +160,58 @@ describe("registry and init", () => {
     mod.default(pi);
     expect(pi.handlers.size).toBe(0);
     expect(s.logs().some((l) => l.event === "bridge_disabled")).toBe(true);
+  });
+
+  test("OMP_BRIDGE_DISABLE=1 registers nothing even when settings file is present", async () => {
+    const s = fixture((ev) => ({ UserPromptSubmit: [{ matcher: "", hooks: [{ type: "command", command: ev }] }] }));
+    for (const k of envKeys) delete process.env[k];
+    process.env.OMP_BRIDGE_SETTINGS = join(s.dir, "settings.json");
+    process.env.OMP_BRIDGE_DISABLE = "1";
+    process.env.OMP_BRIDGE_LOG = s.logPath;
+    const mod = await import(`${EXT}?instance=${++instance}`);
+    const pi = makePi();
+    mod.default(pi);
+    expect(pi.handlers.size).toBe(0);
+    const disabled = s.logs().find((l) => l.event === "bridge_disabled");
+    expect(disabled).toBeTruthy();
+    expect(disabled!.reason).toBe("OMP_BRIDGE_DISABLE=1");
+  });
+
+  test("PromptProcessing.hook.ts receives LIFEOS_TOOLS_MODEL_EFFORT=off while sibling hooks keep inherited effort", async () => {
+    const s = scenarioIn(mkdtempSync(join(tmpdir(), "bridge-test-")));
+    const ppOut = join(s.dir, "pp-effort.txt");
+    const otherOut = join(s.dir, "other-effort.txt");
+    const ppScript = join(s.dir, "PromptProcessing.hook.ts");
+    const otherScript = join(s.dir, "Other.hook.ts");
+    writeFileSync(ppScript, `#!/bin/sh\necho "$LIFEOS_TOOLS_MODEL_EFFORT" > "${ppOut}"\n`, { mode: 0o755 });
+    writeFileSync(otherScript, `#!/bin/sh\necho "$LIFEOS_TOOLS_MODEL_EFFORT" > "${otherOut}"\n`, { mode: 0o755 });
+    writeFileSync(
+      join(s.dir, "settings.json"),
+      JSON.stringify({
+        hooks: {
+          UserPromptSubmit: [
+            {
+              matcher: "",
+              hooks: [
+                { type: "command", command: ppScript },
+                { type: "command", command: otherScript },
+              ],
+            },
+          ],
+        },
+      }),
+    );
+    const prevEffort = process.env.LIFEOS_TOOLS_MODEL_EFFORT;
+    process.env.LIFEOS_TOOLS_MODEL_EFFORT = "medium";
+    try {
+      const pi = await bootAndLoad(s);
+      await fire(pi, "message_start", { message: { role: "user", content: [{ type: "text", text: "effort probe" }] } });
+      expect(readFileSync(ppOut, "utf8").trim()).toBe("off");
+      expect(readFileSync(otherOut, "utf8").trim()).toBe("medium");
+    } finally {
+      if (prevEffort === undefined) delete process.env.LIFEOS_TOOLS_MODEL_EFFORT;
+      else process.env.LIFEOS_TOOLS_MODEL_EFFORT = prevEffort;
+    }
   });
 });
 

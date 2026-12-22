@@ -1040,6 +1040,7 @@ def run_direct_router(
     }
     if target_effort == "off":
         body["reasoning_budget"] = 0
+        body["chat_template_kwargs"] = {"enable_thinking": False}
     if max_tokens is not None:
         body["max_tokens"] = max_tokens
     if temperature is not None:
