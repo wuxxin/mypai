@@ -65,7 +65,21 @@ Locked via `/grill-me` in [Phase 16 Design Spec](phase16-design-spec.md) (`M0` c
 
 - **Wave 2 Docs Overhaul, Tier 2 Security Audit, Combined `Phases 0 → 16` Closing Gate & `v0.5.0` Release (`T6` + `security-arch-auditor` + Coordinator):**
 
-    - Site-wide integration-centric `README.md` + MkDocs overhaul (`mkdocs build --strict`, `0` warnings) with sanitized non-PII screenshots and built-in browser visual/UX inspection, focused Tier 2 read-only `security-arch-auditor` gate before live cutover, consolidated `Phases 0 → 16` interactive Principal walkthrough (including local-model 0-churn standard chat check and live 3-surface Mood Review), annotated `v0.5.0` tag, and `submodules/aur-packages/mypai-git` rebuild.
+    - Site-wide integration-centric root `README.md` + MkDocs overhaul (`mkdocs build --strict`, `0` warnings) with sanitized non-PII screenshots and built-in browser visual/UX inspection, focused Tier 2 read-only `security-arch-auditor` gate before live cutover, consolidated `Phases 0 → 16` interactive Principal walkthrough (including local-model 0-churn standard chat check and live 3-surface Mood Review), annotated `v0.5.0` tag, and `submodules/aur-packages/mypai-git` rebuild.
+
+#### Phase 16 `/swarm` Execution Checklist (High-Throughput Swarm Profile)
+
+1. **Wave 1 — Fan out 5 strictly disjoint `workspace: "share"` tracks in parallel** (exact ownership & exclusions in [Phase 16 Design Spec — Section 5](phase16-design-spec.md#5-high-throughput-swarm-execution-plan-strictly-disjoint-file-ownership)):
+
+    - **`T1` (`Neon High`):** Gateway `MoodReviewEngine`, `MoodDatabaseMixin`, `/ui/mood/*`, bridge-only `/v1/mood/*`, trigger-only non-PII `POST /v1/mood/reviews/trigger`, and non-PII `/v1/overview` summary.
+    - **`T2` (`Neon High`):** Signal `/mood` self-cleaning single-poll wizard, 0-LLM `evening-review.yaml` cutover (deleting legacy conversation seed), and `MorningReview.md` `SC` alignment.
+    - **`T3` (`Hydrogen High`):** WebUI 6th `Mood` tab (`#/mood`), `AttentionView` active-review banner, live SSE cross-surface sync, and `web/` tests & build.
+    - **`T4` (`Hydrogen High`):** Native GTK4/Libadwaita `mypai-attention` `Adw.ViewStack` (`Queue` | `Mood`), `--mood [evening|morning]` CLI flag, and headless controller tests.
+    - **`T5` (`Hydrogen High`):** Antigravity `Stop`-hook interactive telemetry (`bin/agy-telemetry-hook`, `src/mypai/cli/agy_telemetry.py`, `gemini/config/hooks.json`, unit tests).
+
+2. **Coordinator Wave 1 Merge & Glue:** Merge `T1`–`T5`, kill finished helpers, wire `MoodSignalWizard` into `src/mypai/gateway/app.py` and `bin/agy-telemetry-hook` into `mypai.yml`, and verify `make all && make docs` green.
+3. **Wave 2 — Docs Overhaul, Browser Audit & Focused Tier 2 Security Gate:** Run `T6` (`Hydrogen High`) for the site-wide root `README.md` + MkDocs overhaul & sanitized non-PII screenshots (`mkdocs build --strict`, `0` warnings) plus a focused Tier 2 read-only `security-arch-auditor` (`Neon High`) before live cutover; visually inspect the rendered MkDocs site via the built-in `browser` subagent and fix any usability/layout rough edges.
+4. **Live Cutover, Combined `Phases 0 → 16` Gate & `v0.5.0` Release:** Deploy via Principal Gateway `POST /v1/system/upgrade`, execute the consolidated `Phases 0 → 16` interactive gate (including local-model 0-churn chat efficiency, live 3-surface Mood Review sync, and `agy-telemetry-hook`), archive Phase 16 into [History](history.md) + `docs/archive/phase16-design-spec.md`, bump `pyproject.toml` to `0.5.0`, tag annotated `v0.5.0` on `main`, and rebuild `submodules/aur-packages/mypai-git`.
 
 ---
 
