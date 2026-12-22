@@ -18,6 +18,7 @@ from mypai.defaults import (
     DEFAULT_GATEWAY_EVENT_TTL_SECONDS,
 )
 from mypai.gateway.board_db import BoardDatabaseMixin
+from mypai.gateway.mood_db import MoodDatabaseMixin
 
 log = logging.getLogger(__name__)
 
@@ -65,7 +66,7 @@ def _waiter_key(kind: str, item_id: str) -> str:
     return f"{kind}:{item_id}"
 
 
-class GatewayDatabase(BoardDatabaseMixin):
+class GatewayDatabase(BoardDatabaseMixin, MoodDatabaseMixin):
     """Manages asyncpg pool, idempotent SQL migrations, LISTEN/NOTIFY, state, and message refs."""
 
     def __init__(self, dsn: str, *, min_size: int = 2, max_size: int = 10) -> None:

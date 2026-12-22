@@ -35,6 +35,7 @@ from mypai.gateway.inference_bridge import InferenceEventBridge
 from mypai.gateway.informs import InformService
 from mypai.gateway.lifecycle import LifecycleEngine
 from mypai.gateway.media import MediaPipeline
+from mypai.gateway.mood import MoodReviewEngine
 from mypai.gateway.pim import PimSnapshotReader
 from mypai.gateway.presence import PrincipalPresenceState
 from mypai.gateway.routing import PrincipalRoutingEngine
@@ -79,6 +80,7 @@ def build_app(
         call_hold_writer=call_hold_writer,
     )
     pim = PimSnapshotReader(cfg.pim)
+    mood = MoodReviewEngine(cfg, db, event_bus=event_bus, presence=presence)
     desktop_bridge = DesktopBridgeClient(cfg.presence.desktop_bridge_socket)
 
     router_holder: list[InboundRouter] = []
@@ -301,11 +303,13 @@ def build_app(
             await db.prune_expired_gateway_events()
             await db.prune_expired_ui_sessions()
             await attachments.prune_expired()
+            await mood.expire_stale_reviews()
         except Exception:
             log.debug("Initial gateway pruning skipped", exc_info=True)
         await channel.start()
         await syncthing_watcher.start()
         await lifecycle.start()
+        await mood.start()
         await session_mgr.start()
         await board_dispatcher.start()
         await inference_bridge.start()
@@ -321,6 +325,7 @@ def build_app(
                 ("status_pad", status_pad.stop),
                 ("syncthing", syncthing_watcher.stop),
                 ("router", router.stop),
+                ("mood", mood.stop),
                 ("lifecycle", lifecycle.stop),
                 ("presence", presence.stop),
                 ("sessions", session_mgr.stop),
@@ -357,6 +362,7 @@ def build_app(
         board_dispatcher=board_dispatcher,
         inference_bridge=inference_bridge,
         pim=pim,
+        mood=mood,
         lifespan=lifespan,
     )
 

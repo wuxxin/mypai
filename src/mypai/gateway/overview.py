@@ -19,6 +19,7 @@ from mypai.gateway.channels.base import ChannelAdapter
 from mypai.gateway.config import BoardConfig, GatewayConfig
 from mypai.gateway.db import GatewayDatabase
 from mypai.gateway.informs import InformService
+from mypai.gateway.mood_schemas import MoodOverviewSummary
 from mypai.gateway.presence import PrincipalPresenceState
 from mypai.gateway.routing import PrincipalRoutingEngine
 from mypai.gateway.schemas import PimReader, PimSummaryResponse
@@ -454,6 +455,7 @@ async def build_overview(
     routing: PrincipalRoutingEngine | None = None,
     workflows: WorkflowTrigger | None = None,
     pim: PimReader | None = None,
+    mood: Any = None,
     started_at: datetime,
     probe_external: bool = True,
     include_host: bool = True,
@@ -1025,6 +1027,41 @@ async def build_overview(
     else:
         pim_summary = PimSummaryResponse().model_dump(mode="json")
 
+    # Strictly non-PII mood review active summary (zero ratings, notes, or protocol text)
+    if mood is not None and hasattr(mood, "get_overview_summary"):
+        try:
+            raw_mood = await mood.get_overview_summary()
+            mood_summary = (
+                raw_mood.model_dump(mode="json")
+                if isinstance(raw_mood, MoodOverviewSummary)
+                else MoodOverviewSummary.model_validate(raw_mood).model_dump(mode="json")
+            )
+        except Exception:
+            mood_summary = MoodOverviewSummary(enabled=bool(config.mood.enabled)).model_dump(
+                mode="json"
+            )
+    elif db is not None and hasattr(db, "list_active_mood_reviews") and config.mood.enabled:
+        try:
+            active_mood_rows = await db.list_active_mood_reviews()
+            active_kinds = [
+                k
+                for k in ("evening", "morning")
+                if any(str(r.get("kind")) == k for r in active_mood_rows)
+            ]
+            mood_summary = MoodOverviewSummary.model_validate(
+                {
+                    "enabled": True,
+                    "active_count": len(active_kinds),
+                    "active_kinds": active_kinds,
+                }
+            ).model_dump(mode="json")
+        except Exception:
+            mood_summary = MoodOverviewSummary(enabled=True).model_dump(mode="json")
+    else:
+        mood_summary = MoodOverviewSummary(enabled=bool(config.mood.enabled)).model_dump(
+            mode="json"
+        )
+
     counts = {
         **status_summary,
         "unread_informs": len(unread_informs),
@@ -1062,6 +1099,7 @@ async def build_overview(
         "inference": inference,
         "host": host_payload,
         "pim": pim_summary,
+        "mood": mood_summary,
         "presence": presence_snap,
         "mobile_presence": mobile_presence,
         "last_interaction_channel": presence.last_interaction_channel
