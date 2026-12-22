@@ -85,20 +85,20 @@ Zero-LLM 7-level inbound routing in `mypai-principal-gateway` (`:22085`) paired 
 flowchart LR
     SSE["signal-cli (:20888 SSE)\nSIGNAL_OWNER_UUID allowlist + dedup"] --> Ladder
     Agents["PrincipalIoExtension.ts & MCP/CLI\n/v1/approvals · /v1/asks · /v1/informs"] --> Engine["Attention Routing Engine\n(Urgency x Channel · peer-controller 30 s SLA)"]
-    Bridge["mypai-desktop-bridge & mypai-attention\n(0600 callback.token auth)"] -- "/v1/approvals/{id}/resolve\n/v1/asks/{id}/answer\n/v1/presence/{desktop,mobile}" --> Engine
+    Bridge["mypai-desktop-bridge & mypai-attention (--mood)\n(0600 callback.token auth)"] -- "/v1/approvals/{id}/resolve\n/v1/asks/{id}/answer\n/v1/mood* · /v1/presence/*" --> Engine
 
     subgraph Ladder["InboundRouter 7-Level Priority Ladder (src/mypai/gateway/inbound.py)"]
-        L1["1 / 1b. Reactions & Polls (0 ms)\n👍/👎/✅/❌ on sent_ts · pollVote auto-close"]
-        L2["2. Swipe-Reply on Approval (0 ms)\ny/n resolves · question forwards with context"]
-        L3["3. Slash Commands (0 ms)\n/approve /deny /status /workflow /system\n/abort /close /new /queue /dnd /board"]
-        L4["4. Bare Single-Approval (0 ms)\nrisk=normal & age <= 300 s only"]
+        L1["1 / 1b. Reactions & Polls (0 ms)\n👍/👎/✅/❌ on sent_ts · pollVote auto-close & /mood wizard"]
+        L2["2. Swipe-Reply on Approval or Mood Poll (0 ms)\ny/n resolves approval · mood poll quote attaches note/shorthand"]
+        L3["3. Slash Commands (0 ms)\n/mood /approve /deny /status /ps /workflow /system\n/abort /close /new /queue /dnd /board"]
+        L4["4. Bare Shortcut / Pure Mood Shorthand (0 ms)\nnormal<=300s approval · E+2 MT-1 (never hijacks normal chat)"]
         L5["5. Voice Note audio/*\n🎵 -> Whisper :21080 -> re-enter router"]
         L6["6. Attachment-Only (5 s grace)\nStage ~/agent-shared/inbox/signal/ (50 MiB)"]
         L7["7. Chat & Seed Quote\n2.5 s sliding / 8 s hard-cap coalescer"]
         L1 --> L2 --> L3 --> L4 --> L5 --> L6 --> L7
     end
 
-    PG[("PostgreSQL 18 (:5432)\napprovals · asks · board · LISTEN/NOTIFY\ngateway events")]
+    PG[("PostgreSQL 18 (:5432)\napprovals · asks · mood_reviews · board\ngateway events · LISTEN/NOTIFY")]
     Dagu["Dagu (:22080)\nPOST /api/v1/dags/{name}/enqueue"]
 
     subgraph Sessions["NamedSessionManager & OmpRpcProcess"]
@@ -395,28 +395,39 @@ sequenceDiagram
 
 ---
 
-## 12. Svelte 5 SPA, PIM Privacy Split, Chat Live Trace & Realtime Voice
+## 12. 6-View Svelte 5 SPA, Hybrid Zero-LLM Mood Review, PIM Split & `agy` Telemetry
 
-How `:22085/ui` keeps strict CSP (`script-src 'self'`), enforces the zero-LLM read-only PIM privacy boundary, streams `chat_thinking_delta` + secret-scrubbed `chat_tool_status`, and proxies `WS /ui/voice/realtime` to `local-router` `:21080`.
+How `:22085/ui` keeps strict CSP (`script-src 'self'`), enforces the zero-LLM read-only PIM privacy boundary, isolates private Mood Review data from Bearer callers while syncing live across Signal `/mood` + WebUI `#/mood` + GTK4 `mypai-attention --mood`, streams `chat_thinking_delta` + `chat_tool_status`, records `agy-telemetry-hook` `Stop` telemetry, and proxies `WS /ui/voice/realtime` to `local-router` `:21080`.
 
 ```mermaid
 flowchart LR
-    Browser["Browser (:22085/ui Svelte 5 SPA)<br/>System|Light|Dark (localStorage + initTheme)<br/>HeaderBar active_runs pill · Chat Live Trace"]
+    Browser["Browser (:22085/ui 6-View Svelte 5 SPA)<br/>Attention · Board · Chat · PIM · Activity · Mood (#/mood)<br/>System|Light|Dark · HeaderBar active_runs · Live Trace"]
     Login["GET /ui/login (ui_login.py)<br/>script-src 'none' · light-dark() CSS"]
-    GW["mypai-principal-gateway (:22085)<br/>mypai_ui_session cookie + X-CSRF-Token + Same-Origin"]
+    GTK4["mypai-attention --mood (GTK4/Libadwaita)<br/>Adw.ViewStack (Queue | Mood) · 0600 callback.token"]
+    SignalW["Signal /mood Wizard (MoodSignalWizard)<br/>Single-poll remoteDelete + multi-select habits"]
+    DaguMood["Dagu 22:00 evening-review.yaml (0 LLM)<br/>POST /v1/mood/reviews/trigger (non-PII)"]
+    AgyHook["agy-telemetry-hook (hooks.json Stop)<br/>Numeric PLANNER_RESPONSE -> CL-uuid"]
+    GW["mypai-principal-gateway (:22085)<br/>mypai_ui_session + CSRF · callback.token · Bearer"]
+    MoodE["MoodReviewEngine (mood.py)<br/>mtime MoodProtocol.md · MR-uuidv7 -> State.ts"]
     PimR["PimSnapshotReader (pim.py)<br/>mtime-cached $LIFEOS_CWD/PIM/state/latest.json"]
     ChatC["PrincipalChatController (chat.py)<br/>redact_trace_preview() + 16 KiB thinking cap"]
-    SSE["UiEventBus (/ui/events SSE)<br/>chat_thinking_delta · chat_tool_status · sessions · inference"]
+    SSE["UiEventBus (/ui/events SSE)<br/>mood · chat_thinking_delta · chat_tool_status · telemetry"]
     VoiceGW["WS /ui/voice/realtime (voice.py)<br/>cookie + Origin check + GSConnect media_pause"]
     Router["local-router (:21080)<br/>WS /v1/realtime (Silero VAD -> sherpa -> Strata -> Kokoro)<br/>/v1/completions + /infill -> local-fim (:20083)"]
-    Bearer["Bearer /v1/* Callers<br/>GET /v1/pim/summary (non-PII counts only)<br/>401 on GET /ui/pim"]
+    Bearer["Bearer /v1/* Callers (PRINCIPAL_GATEWAY_TOKEN)<br/>403 on /v1/mood* · non-PII /v1/pim/summary & /v1/overview"]
 
     Browser -- "Unauthenticated" --> Login
-    Browser <-- "Cookie + CSRF" --> GW
-    GW --> PimR
+    Browser <-- "Cookie + CSRF (/ui/mood*)" --> GW
+    GTK4 <-- "callback.token (/v1/mood*)" --> GW
+    SignalW <--> MoodE
+    DaguMood -- "Dual-token trigger" --> GW
+    AgyHook -- "POST /v1/telemetry/turns" --> GW
+    GW --> MoodE & PimR
     PimR -- "Full Agenda + Inbox" --> Browser
     PimR -- "Non-PII counts only" --> Bearer
-    ChatC --> SSE --> Browser
+    MoodE -- "Private protocol/drafts" --> Browser & GTK4
+    MoodE -- "403 on /v1/mood*" --> Bearer
+    MoodE & ChatC --> SSE --> Browser
     Browser <-- "WS /ui/voice/realtime" --> VoiceGW <-- "Loopback WS" --> Router
 ```
 

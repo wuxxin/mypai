@@ -7,10 +7,10 @@
 - **Antigravity (`agy` / GUI)** (optional cloud coding harness, kernel-isolated from private LifeOS data)
 - confined **local GPU/iGPU/CPU inference** (`:21080` router, Strata `:20080`, `Vulkan0` tiny/embed/FIM `:20081–:20083`, CPU `sherpa-onnx` STT `:20090` & `kokoro-onnx` TTS `:20095`)
 - declarative sandboxing (`sandbox-ctl` v2 across 4 deny-by-default manifests)
-- a deterministic **Principal Gateway** (`:22085`, PostgreSQL `:5432`, Svelte 5 Control Plane `:22085/ui`, GNOME Desktop + GSConnect, Signal JSON-RPC `:20888`)
+- a deterministic **Principal Gateway** (`:22085`, PostgreSQL `:5432`, 6-view Svelte 5 Control Plane `:22085/ui`, zero-LLM Hybrid Mood Review, GNOME Desktop + GSConnect, Signal JSON-RPC `:20888`)
 - **Dagu `v2.31.1`** workflows (`:22080`, 7 queues, 20 DAGs)
 
-**Status:** Phases 0–14 complete — see [`docs/history.md`](docs/history.md) and [`docs/todo.md`](docs/todo.md).
+**Status:** Phases 0–16 implemented (Phase 16 `v0.5.0` Hybrid Zero-LLM Mood Review, interactive `agy` telemetry & consolidated skills) — see [`docs/history.md`](docs/history.md) and [`docs/todo.md`](docs/todo.md).
 
 ---
 
@@ -78,12 +78,12 @@ For ongoing upgrades after repo edits, use the gateway-triggered `/system upgrad
 
 | Target Path (Dev-Repo / User) | AUR System Path | Canonical Source | Purpose |
 | :--- | :--- | :--- | :--- |
-| `~/.local/bin/` | `/usr/bin/` *(except `omp`, `agy`, `claude`, `codex`)* | `bin/` | Launchers (`sandbox-ctl`, `omp-call`, `agy-call`, `llm-call`, `llm-judge`, `local-media`, `local-pim`), `claude-shim` → `~/.local/bin/claude`, `codex-shim` → `~/.local/bin/codex`, `board-stage`, `render-diff-html`, `lifeos-signal-harvest`, inference helpers (`local-router`, `strata-launcher`, `kokoro-ctl`, `sherpa-stt-ctl`, `local-download`, `strata-sleep-hook`), MCP servers (`*-mcp`), `principal-*`, `workflow-*`, `signal-ctl`, `mypai-*` |
+| `~/.local/bin/` | `/usr/bin/` *(except `omp`, `agy`, `claude`, `codex`)* | `bin/` | Launchers (`sandbox-ctl`, `omp-call`, `agy-call`, `agy-telemetry-hook`, `llm-call`, `llm-judge`, `local-media`, `local-pim`), `claude-shim` → `~/.local/bin/claude`, `codex-shim` → `~/.local/bin/codex`, `board-stage`, `render-diff-html`, `lifeos-signal-harvest`, inference helpers (`local-router`, `strata-launcher`, `kokoro-ctl`, `sherpa-stt-ctl`, `local-download`, `strata-sleep-hook`), MCP servers (`*-mcp`), `principal-*`, `workflow-*`, `signal-ctl`, `mypai-*` |
 | `~/.local/share/mypai/src/mypai/` | `/usr/lib/python*/site-packages/mypai/` | `src/mypai/` | Self-contained Python package (`cli`, `desktop`, `gateway`, `inference`, `mcp/peers/`, `omp_mesh.py`, `rpc`) |
-| `~/.local/share/mypai/web-dist/` | `/usr/share/mypai/web-dist/` | `web/` | Compiled Svelte 5 + Tailwind v4 SPA served by `mypai-principal-gateway` (`:22085/ui`) |
+| `~/.local/share/mypai/web-dist/` | `/usr/share/mypai/web-dist/` | `web/` | Compiled Svelte 5 + Tailwind v4 SPA served by `mypai-principal-gateway` (`:22085/ui`, 6 views + System Drawer) |
 | `~/.local/share/mypai/diff-renderer/` | `/usr/share/mypai/diff-renderer/` | `tools/diff-renderer/` | Offline pinned `Diff2HtmlUI` renderer (`diff2html` + `highlight.js`) |
-| `~/.omp/agent/` & `~/.omp/LIFEOS` | `/usr/share/mypai/{omp/agent,omp-extensions}` | `omp/agent/`, `src/omp-extensions/`, `skills/`, `plugins/` | `omp` config, agents, commands, extensions, prompts, LifeOS overlay, `~/.claude -> .omp` symlink |
-| `~/.gemini/config/` & `~/.gemini/antigravity/` | `/usr/share/mypai/gemini/` | `gemini/`, `skills/`, `plugins/` | Antigravity/Gemini config, `GEMINI.md`, `mcp_config.json` symlink |
+| `~/.omp/agent/` & `~/.omp/LIFEOS` | `/usr/share/mypai/{omp/agent,omp-extensions}` | `omp/agent/`, `src/omp-extensions/`, `skills/`, `plugins/` | `omp` config, agents, commands, extensions, prompts, local-only skills (`local-pim`, `chat-history-recall`), shared skills (`mypai`, `sandbox-ctl`), LifeOS overlay, `~/.claude -> .omp` symlink |
+| `~/.gemini/config/` & `~/.gemini/antigravity/` | `/usr/share/mypai/gemini/` | `gemini/`, `skills/`, `plugins/` | Antigravity/Gemini config, `GEMINI.md`, `hooks.json` (`Stop` telemetry hook), shared skills (`mypai`, `sandbox-ctl`) & plugins, `mcp_config.json` symlink |
 | `~/.config/mypai/` | `/usr/share/mypai/config/` | `config/` (`gateway.yml`, `inference/`, `zed/`) | Principal Gateway runtime config, local-inference configs (`router.yml`, `strata.json`, `strata-hipblaslt.txt`), and `zed/settings.fim.json` |
 | `~/.config/dagu/` | `/usr/share/mypai/workflows/dagu/` | `workflows/dagu/` | Dagu server config (`config.yaml`, `base.yaml`, 20 `dags/*.yaml`) |
 | `~/.config/systemd/user/` & `~/.local/share/applications/` | `/usr/share/mypai/manifests/` | `mypai.yml`, `signal.yml`, `syncthing.yml`, `local-inference.yml` | Layered `mypai.{slice,target,timer}`, confined `local-inference.{slice,target}`, services, helpers & `.desktop` entries |
@@ -99,10 +99,12 @@ For ongoing upgrades after repo edits, use the gateway-triggered `/system upgrad
 | `omp` / `lifeos` / `agy` | Thin interactive wrappers (`omp-call --local`, `omp-call --local --lifeos`, `agy-call`) |
 | `omp-call --local\|--cloud [--lifeos] [--ephemeral] [--silent] [--workflow]` | Unified `omp` runner (rejects `--cloud --lifeos`; `--ephemeral` disables history/transcripts/routing and restricts MCPs to `local-tools`) |
 | `agy-call [--ephemeral] [--silent] [--workflow]` | Unified headless `agy` runner inside `profiles.headless-agy` |
+| `agy-telemetry-hook` | Native Antigravity `Stop` hook (`gemini/config/hooks.json`) aggregating numeric `PLANNER_RESPONSE` token counters from `transcript.jsonl` into `CL-<conversation_id>` (`:22085/v1/telemetry/turns`; skips `AGY_EPHEMERAL=1`, fail-silent) |
 | `llm-call --local\|--cloud` / `llm-judge` / `local-media` | Stateless single-turn LLM wrapper, structured-JSON verdict helper (`nanbeige4.3-3b` `:20081`), and CLI counterpart to `local-tools-mcp` (`transcribe`, `dictate`, `briefing`, `speak`, `embed`, `image`, `extract`), emitting `CL-<uuidv7>` turn telemetry |
 | `local-pim` | Strictly read-only local PIM CLI (`status`, `snapshot`, `cal`, `mail`, `contacts`, `sync`) inside `$LIFEOS_CWD/PIM/` |
-| `codex` (`codex-shim`) / `claude` (`claude-shim`) | Fail-local compatibility shims backed by isolated `omp -p` (`MYPAI_ROUTER_CLIENT_ID=lifeos`) |
+| `codex` (`codex-shim`) / `claude` (`claude-shim`) | Fail-local compatibility shims backed by isolated `omp -p` (`MYPAI_ROUTER_CLIENT_ID=lifeos`; `claude-shim` maps `haiku` + no tools to `local-tiny`) |
 | `board-stage` / `lifeos-signal-harvest` | Work Board stage CLI (all 8 stage DAGs + `daily-digest` `list-ideas`) and nightly Gateway signal harvester (`lifeos-memory-consolidation`) |
+| `mypai-attention [--mood [evening\|morning]]` | Native host `<200 ms` GTK4/Libadwaita Quick-Attention Queue & grouped Mood Review form (`Adw.ViewStack`: `Queue` \| `Mood`) |
 | `principal-inform` / `principal-approval` / `principal-ask` / `principal-chat` | CLI clients for unified gateway informs (incl. `--voice-text`), approvals, structured asks, and terminal `principal-chat` REPL |
 | `workflow-approval` / `workflow-inform` | Engine-neutral Dagu step wrappers (`workflow:` provenance, `dagu://` callback approvals, and informs) |
 
@@ -132,12 +134,19 @@ curl http://127.0.0.1:21080/v1/models
 
 > **Pulse caveat:** `pulse.ts` (`mypai-pulse.service`) ignores `SIGTERM`/`SIGINT` (manual restart requires confirming the old PID on `:31337` is gone).
 
-### Signal 0-LLM Commands & Control Plane UI
+### Signal 0-LLM Commands, Hybrid Mood Review & Control Plane UI
 
 - **Control Plane UI:** `http://127.0.0.1:22085/ui` (`🏠 MyPAI Control Plane (:22085)`) — authenticated Svelte 5 + Tailwind v4 SPA (`script-src 'self'`, `System | Light | Dark` theme switcher, 1-click HeaderBar active sessions/telemetry pill, vivid emerald running indicators, zero-polling SSE):
-  - **5 Content-First Views:** `Attention` (prioritized triage + inline forms + Plan Preview), `Board` (Hybrid Work-Board + Validity Gate Calibration + sandboxed `Diff2HtmlUI` iframe), `Chat` (multi-surface SSE + 1-click Capture Screen + toggleable **Live Trace** tools/thinking sub-overlay + **Voice Mode** `WS /ui/voice/realtime` with Silero VAD, barge-in & Continue in Chat), `PIM` (strictly read-only Agenda + Inbox), and `Activity` (`Unread|All` informs + Audit drawer).
+
+  - **6 Content-First Views:** `Attention` (prioritized triage + active mood banner + inline forms + Plan Preview), `Board` (Hybrid Work-Board + Validity Gate Calibration + sandboxed `Diff2HtmlUI` iframe), `Chat` (multi-surface SSE + 1-click Capture Screen + toggleable **Live Trace** tools/thinking sub-overlay + **Voice Mode** `WS /ui/voice/realtime` with Silero VAD, barge-in & Continue in Chat), `PIM` (strictly read-only Agenda + Inbox), `Activity` (`Unread|All` informs + Audit drawer), and `Mood` (`#/mood` — zero-LLM 12-dim Evening + 2-dim Morning Mood Review + habits + `mood-md` history synced live with Signal and GTK4 `mypai-attention`).
   - **Slide-Over System Drawer:** `Sessions` (`All|RPC|One-Offs`, `Flat|Call Tree`), `Inference`, `Processes`, `Devices` (GSConnect Quick Actions), and `System Ops` (`/dagu/` reverse proxy).
-- **Signal slash commands:** `/board [promote|ok|ship|changes|park|resume]`, `/approve <handle|AP-ID> [note]`, `/deny <handle|AP-ID> [note]`, `/status`, `/workflow [list|<name> [params]]` (`/run`), `/abort` (`/stop`), `/close`, `/new`, `/queue <msg>`, `/dnd [on|off|30m|2h|status]`, `/approvals`, `/system restart <unit>`, `/system upgrade [target]`.
+
+- **Signal slash commands (0 LLM):** `/mood [evening|morning|status|note|done|cancel|<shorthand>]` (self-cleaning single-poll wizard; never hijacks normal unquoted chat), `/board [promote|ok|ship|changes|park|resume]`, `/approve <handle|AP-ID> [note]`, `/deny <handle|AP-ID> [note]`, `/status`, `/ps`, `/workflow [list|<name> [params]]` (`/run`), `/abort` (`/stop`), `/close`, `/new`, `/queue <msg>`, `/dnd [on|off|30m|2h|status]`, `/approvals`, `/system restart <unit>`, `/system upgrade [target]`.
+
+### Consolidated Agent Skills
+
+- **Shared skills (`skills/` → `~/.omp/agent/skills/` & `~/.gemini/config/skills/`):** [`skills/mypai/SKILL.md`](skills/mypai/SKILL.md) (authoritative operational guide across harnesses: ports, Gateway `/v1/system/{upgrade,restart}`, MCP spine, CLIs, privacy rules) and [`skills/sandbox-ctl/SKILL.md`](skills/sandbox-ctl/SKILL.md) (`SANDBOX_CAPS` self-check, v2 manifests, KeePassXC `kpxc://` secrets).
+- **Local-only `omp` skills (`omp/agent/skills/`, never deployed to `~/.gemini/`):** [`omp/agent/skills/local-pim/SKILL.md`](omp/agent/skills/local-pim/SKILL.md) (read-only `$LIFEOS_CWD/PIM/` snapshot & CLI) and [`omp/agent/skills/chat-history-recall/SKILL.md`](omp/agent/skills/chat-history-recall/SKILL.md) (`principal-chat` turn recall via `GET /v1/chat/turns`).
 
 ---
 
@@ -165,31 +174,31 @@ Build strictly with `make docs` (`mkdocs build --strict`, [`mkdocs.yml`](mkdocs.
 
 - [`docs/index.md`](docs/index.md) — Platform overview, integration quickstart (AUR & dev-repo), and documentation map.
 - [`docs/architecture.md`](docs/architecture.md) — Whole-system flow, design pillars, security boundary matrix, and kernel mount isolation.
-- [`docs/diagrams.md`](docs/diagrams.md) — Mermaid schematics across sandbox layers, execution tiers, gateway routing, `OmpRpcProcess`, hybrid RRF, Svelte 5 SPA / PIM / Realtime Voice, and dual-mode packaging.
+- [`docs/diagrams.md`](docs/diagrams.md) — Mermaid schematics across sandbox layers, execution tiers, gateway routing, `OmpRpcProcess`, hybrid RRF, 6-view Svelte 5 SPA / Hybrid Mood Review / `agy` telemetry / Realtime Voice, and dual-mode packaging.
 - [`docs/sandbox-manifests.md`](docs/sandbox-manifests.md) — `sandbox-ctl` v2 manifest schema (`mypai.yml`, `signal.yml`, `syncthing.yml`, `local-inference.yml`) and 4-manifest confinement matrix.
 - [`docs/host-topology.md`](docs/host-topology.md) — Unified port map, VRAM/iGPU budget, GSConnect integration, and Installed-Files SSOT Map (dev-repo & AUR `/usr/share/mypai`).
 
 ### Subsystem Contracts
 
-- [`docs/principal-gateway.md`](docs/principal-gateway.md) — `mypai-principal-gateway` (`:22085`), Attention Contract, Svelte 5 SPA, Hybrid Work-Board + Validity Gate, PIM split, Realtime Voice, and `/system` ops.
-- [`docs/gateway-reference.md`](docs/gateway-reference.md) — Gateway HTTP/SSE/WS API reference (`chat_thinking_delta`, `chat_tool_status`, `active_runs`, `artifact_dir` containment), Postgres `001`–`013` schema, and GNOME/Signal formatting.
+- [`docs/principal-gateway.md`](docs/principal-gateway.md) — `mypai-principal-gateway` (`:22085`), Attention Contract, 6-view Svelte 5 SPA (`#/mood`), Hybrid Zero-LLM Mood Review, Hybrid Work-Board + Validity Gate, PIM split, Realtime Voice, and `/system` ops.
+- [`docs/gateway-reference.md`](docs/gateway-reference.md) — Gateway HTTP/SSE/WS API reference (incl. `/ui/mood*`, bridge-only `/v1/mood*`, trigger-only `/v1/mood/reviews/trigger`, `chat_thinking_delta`, `chat_tool_status`, `active_runs`, `artifact_dir` containment), Signal `/mood` wizard, Postgres `001`–`014` schema, and GNOME/Signal formatting.
 - [`docs/mcp-servers.md`](docs/mcp-servers.md) — `local-tools`, `peers`, `principal`, and `workflow` MCP servers and 4-tier `PEERS_ROLE` ladder.
 - [`docs/services.md`](docs/services.md) — Layered systemd units, host bridges, KeePassXC secrets, and Dagu `v2.31.1` 7-queue / 20-DAG workflows.
-- [`docs/execution-tiers.md`](docs/execution-tiers.md) — Tier A/B/C calling contract (`omp-call`, `agy-call`, `llm-call`, `local-media`, `board-stage`, `workflow-*`) and `X-Client-Id` telemetry.
+- [`docs/execution-tiers.md`](docs/execution-tiers.md) — Tier A/B/C calling contract (`omp-call`, `agy-call`, `agy-telemetry-hook`, `llm-call`, `local-media`, `board-stage`, `workflow-*`) and `X-Client-Id` telemetry.
 - [`docs/sandbox-ctl.md`](docs/sandbox-ctl.md) — `sandbox-ctl` v2 engine reference, dual-mode `LAUNCHER_INSTALL_SOURCE` / `${LAUNCHER_BIN_DIR}` resolution, and KeePassXC BrowserServer secrets.
-- [`docs/lifeos-omp-architecture.md`](docs/lifeos-omp-architecture.md) — `OmpHooksBridge.ts`, `PrincipalIoExtension.ts`, `claude-shim`, and 3-layer guards.
-- [`docs/omp-runtime.md`](docs/omp-runtime.md) — MyPAI `omp` config layering, specialist subagents, shared skills/plugins, `omp_rpc` integration, Mnemopi memory, and `daemon.sock` mesh.
+- [`docs/lifeos-omp-architecture.md`](docs/lifeos-omp-architecture.md) — `OmpHooksBridge.ts` (incl. loopback HTTP hooks), `PrincipalIoExtension.ts`, `claude-shim`, and 3-layer guards.
+- [`docs/omp-runtime.md`](docs/omp-runtime.md) — MyPAI `omp` config layering, specialist subagents, consolidated shared/local-only skills, `omp_rpc` integration, Mnemopi memory, and `daemon.sock` mesh.
 - [`docs/inference/index.md`](docs/inference/index.md) — Local Inference Stack ([`Router :21080`](docs/inference/router.md), [`Chat & Strata :20080`](docs/inference/chat-strata.md), [`iGPU Backends :20081–:20083`](docs/inference/igpu-backends.md), [`Voice & Audio :20090 / :20095`](docs/inference/voice-audio.md), [`Validity Gate Evals`](docs/inference/validity-gate-evals.md)).
 
 ### Operator Runbooks & Lifecycle
 
-- [`docs/e2e-testing.md`](docs/e2e-testing.md) — Cumulative interactive Principal E2E battery (`Parts 0 → 14`).
+- [`docs/e2e-testing.md`](docs/e2e-testing.md) — Cumulative interactive Principal E2E battery (`Parts 0 → 16`).
 - [`docs/core-upgrade-flow.md`](docs/core-upgrade-flow.md) — Core-technology update flow, `mypai-git` AUR PKGBUILD workflow, and Gateway `/v1/system/upgrade`.
 - [`docs/lifeos-upgrade-runbook.md`](docs/lifeos-upgrade-runbook.md) — LifeOS fresh install (`v10.0.311.1`), distribution upgrade, and SHA-256 overlay workflow.
 - [`docs/phase-playbook.md`](docs/phase-playbook.md) — Reusable phase design doctrine, `/grill-me` → `M0` → `/swarm` lifecycle, and Tier 1/2 security gates.
-- [`docs/history.md`](docs/history.md) — Condensed Phases 0–14 history and architectural decisions.
-- [`docs/todo.md`](docs/todo.md) — Post-Phase 14 follow-ups and parked backlog.
+- [`docs/history.md`](docs/history.md) — Condensed build history and architectural decisions.
+- [`docs/todo.md`](docs/todo.md) — Roadmap backlog and parked follow-ups.
 
 ### Archive
 
-- [`docs/archive/`](docs/archive/phase14-design-spec.md) — Archived Phase 8–14 specifications (`phase8-design-spec.md` through `phase14-design-spec.md`).
+- [`docs/archive/`](docs/archive/phase15-design-spec.md) — Archived Phase 8–15 specifications (`phase8-design-spec.md` through `phase15-design-spec.md`).

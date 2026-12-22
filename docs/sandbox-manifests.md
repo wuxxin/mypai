@@ -28,7 +28,7 @@ Top-level keys used by `mypai.yml`:
 | `helpers` | Unsandboxed host companions (`mypai-desktop-bridge`, `mypai-dbus-secrets-proxy`) running from `${LAUNCHER_BIN_DIR}` (`/usr/bin` in system-package mode or `~/.local/bin` in dev-repo mode) with `expose_sockets`; sockets reach a consumer only if it lists the helper in `helpers: [...]`. |
 | `services` | Sandboxed daemons (`mypai-gateway`, `mypai-pulse`, `mypai-dagu`, `mypai-dagu-local`, `mypai-dagu-cron`). |
 | `profiles` | Named run profiles (`antigravity-gui`, `headless-agy`, `local-lifeos` — where `local-lifeos` explicitly adds `mounts.private: [lifeos]`). |
-| `hooks` | Host-side (`host_install` / `host_uninstall`) and sandboxed (`install` / `uninstall`) deployment hooks supporting both dev-repo (`~/.local/share/mypai/src/mypai`, `~/.local/bin/*`, fail-fast `bun` `web-dist` build) and system-package (`/usr/share/mypai`, user-scoped `~/.local/bin/{omp,agy,claude,codex}` wrappers only) modes. |
+| `hooks` | Host-side (`host_install` / `host_uninstall`) and sandboxed (`install` / `uninstall`) deployment hooks supporting both dev-repo (`~/.local/share/mypai/src/mypai`, `~/.local/bin/*` incl. `agy-telemetry-hook`, `~/.gemini/config/hooks.json`, fail-fast `bun` `web-dist` build) and system-package (`/usr/share/mypai`, user-scoped `~/.local/bin/{omp,agy,claude,codex}` wrappers only) modes. |
 | `wrapper` | Binaries replaced by `~/.local/bin/<name>` symlinks to `sandbox-ctl` (`antigravity`; while `omp-call`, `agy-call`, `llm-call`, `local-media`, thin outer wrappers `omp` / `agy` / `lifeos`, and `workflow-{approval,inform}` are deployed to `~/.local/bin/` via hooks). |
 | `desktop` | Generated `.desktop` entries. |
 

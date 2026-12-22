@@ -1,11 +1,11 @@
 # Full Interactive E2E Testing (Antigravity GUI + Principal)
 
-Repeatable live test that proves the whole stack from the principal's point of view (**Cumulative Phases 0–15 Live E2E & Regression Gate**). Antigravity-GUI (`agy`, cloud) drives the MCP spine, while the human principal answers on **Signal**, **GNOME Desktop**, and **`:22085/ui`**. Run it before signing off any change that touches the gateway, MCP servers, sandbox manifests, local inference, Work Board, or Dagu.
+Repeatable live test that proves the whole stack from the principal's point of view (**Cumulative Phases 0–16 Live E2E & Regression Gate**). Antigravity-GUI (`agy`, cloud) drives the MCP spine, while the human principal answers on **Signal**, **GNOME Desktop**, and **`:22085/ui`**. Run it before signing off any change that touches the gateway, MCP servers, sandbox manifests, local inference, Work Board, or Dagu.
 
 Offline gates run first (`make all`, `make docs`); this page covers what only a live system can verify.
 
 > [!IMPORTANT]
-> **Cumulative regression gate:** always run the whole battery (Parts 0 → 15), not just the area you changed. Ask the principal to start a `lifeos` terminal if none is running (Part 3 needs one), and to be at the phone and desktop for Parts 4–15.
+> **Cumulative regression gate:** always run the whole battery (Parts 0 → 16), not just the area you changed. Ask the principal to start a `lifeos` terminal if none is running (Part 3 needs one), and to be at the phone and desktop for Parts 4–16.
 
 ## Test Flow
 
@@ -34,6 +34,7 @@ sequenceDiagram
     GW->>DA: JIT Dispatcher -> plan/build/verify/ship-serial
     P-->>GW: /board promote|ok|ship + Diff2HtmlUI iframe review
     AG->>GW: Part 10–14 - Confined inference, Attention, Validity Gate, PIM, Voice WS, Live Trace & AUR mypai-git
+    P->>GW: Part 15–16 - Persona isolation, HTTP hooks, Hybrid Mood Review (/mood · #/mood · --mood) & agy Stop telemetry
 ```
 
 ## Prerequisites
@@ -131,7 +132,7 @@ Three sub-tests, each must report `outcome: "woken"` or an equivalent delivered 
 ### 9A. Dagu `2.31.1`, Two Local Workers & 20 DAGs
 
 1. Verify `dagu version` reports **`2.31.1`**, `experimental_connections: false` is active in `~/.config/dagu/config.yaml`, and both `mypai-dagu-local` (`tier=exec`, `max-active-runs=1`) and `mypai-dagu-cron` (`tier=cron`, `max-active-runs=2`) are connected over `127.0.0.1:50055`.
-2. Call `workflow:dagu_read {"target": "dags"}` and confirm all **20 canonical DAGs** are registered across the **7 queues** (`cron-local`, `intake-local`, `exec-local`, `plan-cloud`, `build-cloud`, `verify-cloud`, `ship-serial`) with zero legacy `local`, `cloud`, or `hybrid-coding` entries.
+2. Call `workflow:dagu_read {"target": "dags"}` and confirm all **20 canonical DAGs** are registered across the **7 queues** (`cron-local`, `intake-local`, `exec-local`, `plan-cloud`, `build-cloud`, `verify-cloud`, `ship-serial`) with zero legacy `local` or `cloud` single-lane queue entries.
 
 ### 9B. Unified Wrappers, `X-Client-Id` Attribution & Turn Telemetry Call-Tree
 
@@ -213,7 +214,7 @@ Use two disposable git repositories under `scratch/` (e.g., `scratch/e2e-board-l
 1. **Svelte 5 SPA, strict CSP & Validity Gate Calibration (`:22085/ui`):**
 
    - Verify `GET /ui` redirects unauthenticated browsers (`303` → `/ui/login`), serves static `ui_login.py` with `script-src 'none'`, and after login serves the Svelte 5 SPA with strict `Content-Security-Policy` (`script-src 'self'`, zero inline scripts/meta CSRF) and `GET /ui/session` returning `csrf_token` (`Cache-Control: no-store`).
-   - Confirm all 5 views (`Attention`, `Board` + Validity Gate Calibration matrix, `Chat` + 1-click **Capture Screen** + **Voice Mode**, read-only `PIM`, `Activity`) and the **Slide-Over System Drawer** (`Sessions`, `Inference`, `Processes`, `Devices` Quick Actions, `System Ops`) update live over `/ui/events` SSE.
+   - Confirm all 6 views (`Attention`, `Board` + Validity Gate Calibration matrix, `Chat` + 1-click **Capture Screen** + **Voice Mode**, read-only `PIM`, `Activity`, `Mood`) and the **Slide-Over System Drawer** (`Sessions`, `Inference`, `Processes`, `Devices` Quick Actions, `System Ops`) update live over `/ui/events` SSE.
    - Verify `GET /v1/board/validity-calibration` and `GET /ui/board/validity-calibration` return structured calibration totals, confusion matrix, and low-risk `approve` precision.
 
 2. **Zero-LLM PIM privacy split, reminders & `in_meeting` presence:**
@@ -288,7 +289,7 @@ Use two disposable git repositories under `scratch/` (e.g., `scratch/e2e-board-l
 
 4. **Loopback-Only `OmpHooksBridge.ts` HTTP Hooks & `EVAL_CONCURRENCY=1`:**
 
-   - Probe live Pulse `:31337/hooks/{skill-guard,agent-guard}` and `make bridge-smoke`, confirming `0` hook failures and incremented `subsystems.hooks.stats` on `:31337/healthz`.
+   - Probe live Pulse `:31337/hooks/{skill-guard,agent-guard}` and `make bridge-smoke`, confirming `0` hook failures, rejection of non-loopback `type: "http"` URLs (`http_hook_rejected`), and incremented `subsystems.hooks.stats` on `:31337/healthz`.
    - Run `SecretCanary.ts` / `lifeos-security-hygiene` and `assay-evals` with `EVAL_CONCURRENCY=1` exported and confirm zero single-slot Strata `infra_unavailable` starvation.
 
 5. **Closed-Loop Ideas Rejection Feedback, Zed FIM & Working-Spec Envelope:**
@@ -301,6 +302,28 @@ Use two disposable git repositories under `scratch/` (e.g., `scratch/e2e-board-l
 
    - Verify `make ci` passes inside a clean isolated venv (`uv venv scratch/ci-venv`, `include-system-site-packages = false`, `ty check` `0` diagnostics).
    - Verify annotated SemVer tag `vX.Y.Z` on `main`, `vercmp <new_pkgver> <prev_pkgver> > 0`, and `namcap -i` clean on `submodules/aur-packages/mypai-git/`.
+
+## Part 16: Phase 16 E2E Battery (Hybrid Zero-LLM Mood Review, `agy` Stop Telemetry & 0-Churn Chat)
+
+1. **Hybrid 3-Surface Mood Review (`Signal /mood` ↔ `WebUI #/mood` ↔ `GTK4 mypai-attention --mood`):**
+
+   - Trigger `evening-review.yaml` (`workflow:dagu_execute` `start` or `POST /v1/mood/reviews/trigger`), verify strictly non-PII `MoodTriggerResponse` (`ok`, `id: MR-...`, `kind`, `status`, `journal_day`, `created`, `signal_sent`), and verify `GET /v1/overview` exposes only non-PII `mood: {enabled, active_count, active_kinds}`.
+   - On Signal: run `/mood status`, swipe-reply a note onto the active poll (`📝` reaction, never routed to `principal-chat`), vote on a dimension poll (confirming immediate `remoteDelete` / `terminate_poll` cleanup and advancement to the next unanswered dim), send pure signed shorthand (`E+2 MT-1`, `✅` reaction), and send unquoted normal prose (confirming normal routing to `principal-chat` with zero hijacking).
+   - Open `:22085/ui#/mood` (and the `Attention` active-mood banner): verify Signal answers sync live over SSE `"mood"`, click rating pills (`-3..-1, +1..+3`; confirm `0` is absent/rejected `422`), and watch Signal advance/clean up automatically.
+   - Launch `mypai-attention --mood` (`Adw.ViewStack`: `Queue` | `Mood`): confirm live parity via bridge-only `/v1/mood`, toggle a habit (`K`/`W`/`A`), click **Save Review**, and verify atomic `State.ts` commit (generated `mood-md` row returned + open Signal poll cleaned up via `remoteDelete` + recent `mood-md` history refreshed across WebUI and GTK4).
+   - Confirm concurrent `evening` and `morning` (`SC`, `E`, `A`) drafts work cleanly (including `< 06:00` local previous-day `journal_day` attribution on `evening`).
+
+2. **Fail-Closed `403` Auth Isolation on `/v1/mood*`:**
+
+   - Send `GET /v1/mood`, `POST /v1/mood/reviews`, `PATCH /v1/mood/reviews/<id>`, and `POST /v1/mood/reviews/<id>/submit` with `Authorization: Bearer $PRINCIPAL_GATEWAY_TOKEN` and confirm **HTTP `403`** (`401` unauthenticated), while host `callback.token` succeeds and `/ui/mood*` rejects Bearer tokens (`401`).
+
+3. **Interactive `agy` `Stop`-Hook Telemetry (`bin/agy-telemetry-hook`):**
+
+   - Complete an interactive `agy` turn (non-ephemeral) and confirm `gemini/config/hooks.json` fires `agy-telemetry-hook`, idempotently upserting `CL-<conversation_id>` (`source="agy:interactive"`, `caller_type="interactive"`, numeric `PLANNER_RESPONSE` token sums only) in `GET /v1/telemetry/turns` and `:22085/ui` → `Sessions` → `One-Offs`, while `AGY_EPHEMERAL=1` skips the hook so `agy-call --workflow` turns never double-count.
+
+4. **Local-Model 0-Churn Standard Conversational Efficiency Check:**
+
+   - Send a standard conversational prompt on `principal-chat` (`principal-chat --once "..."` or Signal) and `omp-call --local --ephemeral -p "..."` and confirm a clean single-turn completion with **zero unnecessary tool calls, zero retries, and zero redundant `:21080` backend requests** (verified via `:21080/v1/usage` and `/v1/telemetry/turns`).
 
 ## Recording Results
 
