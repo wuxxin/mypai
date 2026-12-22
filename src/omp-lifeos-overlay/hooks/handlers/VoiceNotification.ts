@@ -24,6 +24,7 @@ import { stripPrivateContent } from '../../LIFEOS/TOOLS/CaptureEnvelope';
 
 import type { ParsedTranscript } from '../../LIFEOS/TOOLS/TranscriptParser';
 import { PULSE_BASE } from '../../LIFEOS/PULSE/endpoint';
+import { pulseAuthHeaders } from '../../LIFEOS/PULSE/lib/pulse-auth';
 
 const DA_IDENTITY = getIdentity();
 
@@ -149,7 +150,7 @@ async function sendNotification(payload: NotificationPayload, sessionId: string,
     // Use the voice server /notify endpoint
     const response = await fetch(`${PULSE_BASE}/notify`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...pulseAuthHeaders() },
       body: JSON.stringify(payload),
       // 40s for a non-interruptible line: the server answers only after it has generated and played the clip, so a long closer
       // outlasts 10s. An interruptible clip is answered once queued, but a 480-char spoken field takes longer to generate

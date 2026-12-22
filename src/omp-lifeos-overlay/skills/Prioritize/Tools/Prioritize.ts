@@ -28,6 +28,7 @@ import { invariant } from "../../../LIFEOS/TOOLS/Invariant.ts";
 import { isIdle } from "../../../LIFEOS/TOOLS/lib/CurrentWork.ts";
 import { inference, resolveVendor } from "../../../LIFEOS/TOOLS/Inference.ts";
 import { CROSS_VENDOR } from "../../../LIFEOS/TOOLS/models.ts";
+import { pulseAuthHeaders } from "../../../LIFEOS/PULSE/lib/pulse-auth.ts";
 
 // ── Types ──────────────────────────────────────────────────────────────────
 
@@ -335,7 +336,7 @@ const loadIssues: Loader = async (cfg, warn) => {
 };
 
 export const loadCaptures: Loader = async (cfg, warn) => {
-  const res = await fetch(`${PULSE}/api/synapse?fresh=1`, { signal: AbortSignal.timeout(8000) });
+  const res = await fetch(`${PULSE}/api/synapse?fresh=1`, { headers: pulseAuthHeaders(), signal: AbortSignal.timeout(8000) });
   if (!res.ok) throw new Error(`synapse api returned ${res.status}`);
   const d: any = await res.json();
   checkFresh(d.generated_at, "synapse mirror", cfg, warn);
