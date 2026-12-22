@@ -1493,10 +1493,12 @@ class MoodReviewEngine:
             note = clean_notes.get(code, "")
             if not note and idx == 0 and clean_session_note and not has_per_dim_notes:
                 note = clean_session_note
-            entry_text = f"{code}{rating:+d} {note}" if note else f"{code}{rating:+d}"
-            log_commands.append(
-                ["log", entry_text, "--source", "interview", "--review", current.kind]
-            )
+            val_str = f"{rating:+d}"
+            argv = ["log", f"{code}{val_str}"]
+            if note:
+                argv.extend(["--note", note])
+            argv.extend(["--source", "interview", "--review", current.kind])
+            log_commands.append(argv)
 
         reset_commands: list[list[str]] = [
             ["reset", habit, "--source", "interview"] for habit in checked_habits

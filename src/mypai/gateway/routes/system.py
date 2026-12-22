@@ -1,9 +1,11 @@
-"""Health, host inspector, and admin-gated system-op routes (/health, /v1/{overview,mypai,proc,inference-host,devices,system/*})."""
+"""Health, host inspector, read-only workflow listing, and admin-gated system-op routes."""
 
 from __future__ import annotations
 
-from typing import Literal
+import logging
+from typing import Any, Literal, cast
 
+import httpx
 from pydantic import ValidationError
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -19,6 +21,8 @@ from mypai.gateway.schemas import (
     SystemUpgradeRequest,
     resolve_caller_meta,
 )
+
+log = logging.getLogger(__name__)
 
 
 def build_system_routes(ctx: GatewayContext) -> list[Route]:
@@ -250,6 +254,75 @@ def build_system_routes(ctx: GatewayContext) -> list[Route]:
             llm=body.llm,
         )
 
+    async def api_workflow_dags(request: Request) -> JSONResponse:
+        list_dags_fn = getattr(ctx.workflows, "list_dags", None)
+        if ctx.workflows is None or not callable(list_dags_fn):
+            return JSONResponse(
+                {"ok": False, "error": "Workflow engine (Dagu) is not configured"},
+                status_code=503,
+                headers={"Cache-Control": "no-store"},
+            )
+        raw_prefix = request.query_params.get("prefix")
+        prefix = raw_prefix if raw_prefix else None
+        raw_per_page = request.query_params.get("per_page")
+        per_page = 100
+        if raw_per_page is not None and raw_per_page != "":
+            try:
+                per_page = int(raw_per_page)
+            except ValueError:
+                return JSONResponse(
+                    {"ok": False, "error": "per_page must be an integer between 1 and 500"},
+                    status_code=422,
+                    headers={"Cache-Control": "no-store"},
+                )
+            if per_page < 1 or per_page > 500:
+                return JSONResponse(
+                    {"ok": False, "error": "per_page must be between 1 and 500"},
+                    status_code=422,
+                    headers={"Cache-Control": "no-store"},
+                )
+        try:
+            dags: list[dict[str, Any]] = await cast(Any, list_dags_fn)(
+                prefix=prefix,
+                per_page=per_page,
+            )
+        except httpx.HTTPStatusError as exc:
+            log.warning("Dagu GET /api/v1/dags returned HTTP %d", exc.response.status_code)
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "error": f"Dagu upstream returned HTTP {exc.response.status_code}",
+                },
+                status_code=502,
+                headers={"Cache-Control": "no-store"},
+            )
+        except httpx.HTTPError as exc:
+            log.warning("Dagu GET /api/v1/dags failed: %s", type(exc).__name__)
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "error": f"Dagu upstream unavailable ({type(exc).__name__})",
+                },
+                status_code=503,
+                headers={"Cache-Control": "no-store"},
+            )
+        except ValueError:
+            log.warning("Dagu GET /api/v1/dags returned invalid JSON")
+            return JSONResponse(
+                {"ok": False, "error": "Invalid JSON response from Dagu upstream"},
+                status_code=502,
+                headers={"Cache-Control": "no-store"},
+            )
+        return JSONResponse(
+            {
+                "ok": True,
+                "prefix": prefix,
+                "count": len(dags),
+                "dags": dags,
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
     return [
         Route("/health", health, methods=["GET"]),
         Route("/v1/overview", api_overview, methods=["GET"]),
@@ -258,6 +331,7 @@ def build_system_routes(ctx: GatewayContext) -> list[Route]:
         Route("/v1/inference-host", api_inference_host, methods=["GET"]),
         Route("/v1/devices", api_devices, methods=["GET"]),
         Route("/v1/devices/{device_id}/action", api_device_action, methods=["POST"]),
+        Route("/v1/workflows/dags", api_workflow_dags, methods=["GET"]),
         Route("/v1/system/restart", request_system_restart, methods=["POST"]),
         Route("/v1/system/upgrade", request_system_upgrade, methods=["POST"]),
     ]

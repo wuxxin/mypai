@@ -124,6 +124,31 @@ class DaguWorkflowTrigger:
             pass
         return "default"
 
+    async def list_dags(
+        self,
+        *,
+        prefix: str | None = None,
+        per_page: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Query Dagu's read-only GET /api/v1/dags endpoint, optionally filtering by name prefix."""
+        resp = await self._client.get("api/v1/dags", params={"perPage": per_page})
+        resp.raise_for_status()
+        data = resp.json() if resp.content else {}
+        raw_dags = data.get("dags") if isinstance(data, dict) else None
+        if not isinstance(raw_dags, list):
+            return []
+        items = [item for item in raw_dags if isinstance(item, dict)]
+        if not prefix:
+            return items
+        filtered: list[dict[str, Any]] = []
+        for item in items:
+            raw_dag = item.get("dag")
+            dag_meta = raw_dag if isinstance(raw_dag, dict) else {}
+            candidate = str(item.get("fileName") or dag_meta.get("name") or "")
+            if candidate.startswith(prefix):
+                filtered.append(item)
+        return filtered
+
     async def list_workflows(self) -> str:
         """List available Dagu DAG definitions grouped by queue, formatted for Signal styled mode."""
         try:

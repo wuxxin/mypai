@@ -35,7 +35,7 @@ if (process.env.LIFEOS_OVERLAY_TEST_LIVE === "1") {
   stateModulePath = join(stagedDir, "State.ts");
 }
 
-const { CLASSIC_TO_SIGNED, DIMENSIONS, deriveCurrent, logEntry, migrateScale, moodTableMarkdown, parseEntries, parseEntry, readLog } =
+const { CLASSIC_TO_SIGNED, DIMENSIONS, attachExplicitNote, deriveCurrent, logEntry, migrateScale, moodTableMarkdown, parseEntries, parseEntry, parseLogArgs, readLog } =
   await import(stateModulePath);
 
 afterAll(() => {
@@ -220,5 +220,90 @@ describe("migrateScale (the retired 1–5 journal)", () => {
   test("an empty journal migrates cleanly", () => {
     rmSync(LOG, { force: true });
     expect(migrateScale().converted).toBe(0);
+  });
+});
+
+describe("explicit --note flag (parseLogArgs / attachExplicitNote / CLI)", () => {
+  test("attachExplicitNote preserves verbatim notes starting with dimension or habit codes", () => {
+    const base = parseEntries("E+2");
+    expect(Array.isArray(base)).toBe(true);
+    for (const note of ["M1 MacBook", "A good day", "SC+2", "E-3 test", "A", "-2 rough start"]) {
+      const out = attachExplicitNote(base as never, note);
+      expect(out).toEqual([{ dim: "E", value: 2, note }]);
+    }
+    // Empty or whitespace-only note leaves entries untouched
+    expect(attachExplicitNote(base as never, "   ")).toEqual([{ dim: "E", value: 2 }]);
+    expect(attachExplicitNote(base as never, undefined)).toEqual([{ dim: "E", value: 2 }]);
+  });
+
+  test("parseLogArgs extracts --note, --source, --review without re-tokenizing note text", () => {
+    for (const verbatim of ["M1 MacBook", "A good day", "SC+2", "E-3 test"]) {
+      const res = parseLogArgs(["M+2", "--note", verbatim, "--source", "interview", "--review", "evening"]);
+      expect("error" in res).toBe(false);
+      if (!("error" in res)) {
+        expect(res.source).toBe("interview");
+        expect(res.note).toBe(verbatim);
+        expect(res.entries).toEqual([{ dim: "M", value: 2, note: verbatim }]);
+      }
+    }
+
+    // Multiple positional entries receive the verbatim note; flag order does not matter
+    const multi = parseLogArgs(["--note", "SC+2 after travel", "E+1", "MT-1", "--source", "manual"]);
+    expect("error" in multi).toBe(false);
+    if (!("error" in multi)) {
+      expect(multi.entries).toEqual([
+        { dim: "E", value: 1, note: "SC+2 after travel" },
+        { dim: "MT", value: -1, note: "SC+2 after travel" },
+      ]);
+    }
+
+    // Before 06:00 local time, --review evening attributes journalDay to previous day
+    const lateNight = parseLogArgs(
+      ["E+2", "--note", "M1 MacBook", "--review", "evening"],
+      new Date(2026, 11, 22, 2, 30),
+    );
+    expect("error" in lateNight).toBe(false);
+    if (!("error" in lateNight)) {
+      expect(lateNight.journalDay).toBe("2026-12-21");
+      expect(lateNight.entries).toEqual([{ dim: "E", value: 2, note: "M1 MacBook" }]);
+    }
+  });
+
+  test("parseLogArgs fails cleanly when --note or --source is missing its argument", () => {
+    const missingNote = parseLogArgs(["E+2", "--note"]);
+    expect("error" in missingNote && missingNote.error).toContain("--note");
+    const missingSrc = parseLogArgs(["E+2", "--source"]);
+    expect("error" in missingSrc && missingSrc.error).toContain("--source");
+    const badRev = parseLogArgs(["E+2", "--review", "noon"]);
+    expect("error" in badRev && badRev.error).toContain("--review");
+  });
+
+  test("CLI `log` persists --note verbatim without creating phantom entries and exits 1 if missing arg", () => {
+    const cliDir = mkdtempSync(join(tmpdir(), "lifeos-state-cli-note-"));
+    try {
+      const env = { ...process.env, LIFEOS_STATE_DIR: cliDir };
+      const ok = Bun.spawnSync(
+        ["bun", stateModulePath, "log", "E+2", "--note", "M1 MacBook", "--source", "interview", "--review", "evening"],
+        { env },
+      );
+      expect(ok.exitCode).toBe(0);
+
+      const ok2 = Bun.spawnSync(
+        ["bun", stateModulePath, "log", "SC+1", "--note", "A good day", "--source", "interview", "--review", "morning"],
+        { env },
+      );
+      expect(ok2.exitCode).toBe(0);
+
+      const lines = readFileSync(join(cliDir, "log.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+      expect(lines).toHaveLength(2);
+      expect(lines[0]).toMatchObject({ dim: "E", value: 2, note: "M1 MacBook", source: "interview" });
+      expect(lines[1]).toMatchObject({ dim: "SC", value: 1, note: "A good day", source: "interview" });
+
+      const fail = Bun.spawnSync(["bun", stateModulePath, "log", "E+2", "--note"], { env });
+      expect(fail.exitCode).toBe(1);
+      expect(fail.stderr.toString()).toContain("--note");
+    } finally {
+      rmSync(cliDir, { recursive: true, force: true });
+    }
   });
 });

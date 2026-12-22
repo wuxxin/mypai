@@ -610,14 +610,16 @@ async def test_submit_empty_guard_argv_safety_session_note_and_signal_cleanup(
     assert res.mood_md_row.startswith("| 2026-12-22 | +2 | -1 |")
     assert res.signal_cleaned is True
 
-    # Verify exact argv order, sanitized session_note attached ONLY on first rated dim
+    # Verify exact argv order, sanitized session_note passed via --note ONLY on first rated dim
     state_ts = str(cfg.mood.state_tool_path)
     assert recorded_argv == [
         (
             "bun",
             state_ts,
             "log",
-            "E+2 focused $(rm -rf /); echo hi next line",
+            "E+2",
+            "--note",
+            "focused $(rm -rf /); echo hi next line",
             "--source",
             "interview",
             "--review",
@@ -770,10 +772,21 @@ async def test_real_bun_state_ts_integration_hermetic(
     assert "-1" in result.mood_md_row
 
     # Verify State.ts journal actually wrote both ratings and the habit reset
+    import json
+
     log_file = state_dir / "log.jsonl"
     assert log_file.is_file()
     lines = log_file.read_text(encoding="utf-8").splitlines()
     assert len(lines) == 3
+    parsed_lines = [json.loads(line) for line in lines]
+    assert parsed_lines[0]["dim"] == "SC"
+    assert parsed_lines[0]["value"] == 2
+    assert parsed_lines[0]["note"] == "quiet night"
+    assert parsed_lines[1]["dim"] == "E"
+    assert parsed_lines[1]["value"] == -1
+    assert "note" not in parsed_lines[1]
+    assert parsed_lines[2]["dim"] == "A"
+    assert parsed_lines[2]["value"] is None
 
     # get_state reads back mood-md history cleanly
     state = await engine.get_state()
@@ -781,6 +794,159 @@ async def test_real_bun_state_ts_integration_hermetic(
     assert len(state.recent_history) == 1
     assert state.recent_history[0].values["SC"] == 2
     assert state.recent_history[0].values["E"] == -1
+
+
+@pytest.mark.asyncio
+async def test_submit_verbatim_notes_starting_with_dimension_codes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Per-dimension notes starting with rating/habit codes pass via --note and never re-tokenize."""
+    cfg = _make_config(tmp_path)
+    engine = MoodReviewEngine(cfg, InMemoryMoodDB(), local_tz=timezone.utc)
+    review, _, _ = await engine.start_or_resume_review("evening")
+    await engine.patch_review(
+        review.id,
+        MoodPatchRequest(
+            answers={"E": 2, "MT": -1, "FK": 3, "M": 1},
+            notes={
+                "E": "M1 MacBook",
+                "MT": "A good day",
+                "FK": "SC+2",
+                "M": "E-3 test",
+            },
+        ),
+        from_signal=True,
+    )
+
+    recorded_argv: list[tuple[str, ...]] = []
+
+    async def _fake_exec(*argv: str, **kwargs: Any) -> FakeSubprocess:
+        assert "shell" not in kwargs
+        recorded_argv.append(argv)
+        return FakeSubprocess(returncode=0, stdout="")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+    res = await engine.submit_review(review.id)
+    assert res.ok is True
+    state_ts = str(cfg.mood.state_tool_path)
+    assert recorded_argv[:4] == [
+        (
+            "bun",
+            state_ts,
+            "log",
+            "E+2",
+            "--note",
+            "M1 MacBook",
+            "--source",
+            "interview",
+            "--review",
+            "evening",
+        ),
+        (
+            "bun",
+            state_ts,
+            "log",
+            "MT-1",
+            "--note",
+            "A good day",
+            "--source",
+            "interview",
+            "--review",
+            "evening",
+        ),
+        (
+            "bun",
+            state_ts,
+            "log",
+            "FK+3",
+            "--note",
+            "SC+2",
+            "--source",
+            "interview",
+            "--review",
+            "evening",
+        ),
+        (
+            "bun",
+            state_ts,
+            "log",
+            "M+1",
+            "--note",
+            "E-3 test",
+            "--source",
+            "interview",
+            "--review",
+            "evening",
+        ),
+    ]
+
+    if shutil.which("bun") is None:
+        return
+    overlay_state = REPO_ROOT / "src" / "omp-lifeos-overlay" / "LIFEOS" / "TOOLS" / "State.ts"
+    if not overlay_state.is_file():
+        return
+
+    # Real bun round-trip: verify zero phantom entries and exact verbatim notes in log.jsonl
+    monkeypatch.undo()
+    tools_dir = tmp_path / "TOOLS_VERBATIM"
+    tools_dir.mkdir(parents=True)
+    staged_state = tools_dir / "State.ts"
+    shutil.copy2(overlay_state, staged_state)
+    (tools_dir / "Invariant.ts").write_text(
+        "export class InvariantViolation extends Error {}\n"
+        "export function invariant(cond: unknown, msg: string): asserts cond {\n"
+        "  if (!cond) throw new InvariantViolation(msg);\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (tools_dir / "LifeosConfig.ts").write_text(
+        "export function loadLifeosConfig() { return { integrations: {} }; }\n",
+        encoding="utf-8",
+    )
+    state_dir = tmp_path / "state_verbatim"
+    monkeypatch.setenv("LIFEOS_STATE_DIR", str(state_dir))
+    monkeypatch.setenv("LIFEOS_STATE_ROSTER", str(tmp_path / "no-roster.json"))
+
+    real_cfg = GatewayConfig(
+        bearer_token="agent-tok",
+        mood=MoodConfig(
+            enabled=True,
+            protocol_path=tmp_path / "missing.md",
+            state_tool_path=staged_state,
+        ),
+    )
+    real_engine = MoodReviewEngine(real_cfg, InMemoryMoodDB(), local_tz=timezone.utc)
+    rev2, _, _ = await real_engine.start_or_resume_review("evening")
+    await real_engine.patch_review(
+        rev2.id,
+        MoodPatchRequest(
+            answers={"E": 2, "MT": -1, "FK": 3, "M": 1},
+            notes={
+                "E": "M1 MacBook",
+                "MT": "A good day",
+                "FK": "SC+2",
+                "M": "E-3 test",
+            },
+        ),
+        from_signal=True,
+    )
+    res2 = await real_engine.submit_review(rev2.id)
+    assert res2.ok is True
+
+    import json
+
+    rows = [
+        json.loads(line)
+        for line in (state_dir / "log.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(rows) == 4
+    assert [(r["dim"], r["value"], r["note"]) for r in rows] == [
+        ("E", 2, "M1 MacBook"),
+        ("MT", -1, "A good day"),
+        ("FK", 3, "SC+2"),
+        ("M", 1, "E-3 test"),
+    ]
 
 
 @pytest.mark.asyncio

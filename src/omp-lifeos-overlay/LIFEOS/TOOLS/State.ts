@@ -21,6 +21,7 @@
  * Usage:
  *   bun State.ts log "M2"                  # rate mood 2
  *   bun State.ts log "M1 slept badly"      # rating + note
+ *   bun State.ts log "M+2" --note "M1 MacBook" --source interview
  *   bun State.ts log "W"                   # reset workout freshness
  *   bun State.ts log "H3" --source interview
  *   bun State.ts reset W                   # same as bare-letter log (any freshness letter)
@@ -154,6 +155,73 @@ export function parseRoster(text: string, targets: Record<string, number>): Reco
   return out;
 }
 
+export interface ParsedLogArgs {
+  entries: ParsedEntry[];
+  source: string;
+  journalDay?: string;
+  note?: string;
+}
+
+/**
+ * Attach an explicit verbatim note (trimmed, non-empty) to parsed entries without
+ * running the note text through `parseEntries()`.
+ */
+export function attachExplicitNote(entries: ParsedEntry[], note: string | undefined): ParsedEntry[] {
+  const trimmed = note?.trim();
+  if (!trimmed) return entries;
+  return entries.map((entry) => ({ ...entry, note: trimmed }));
+}
+
+/**
+ * Parse CLI arguments for `State.ts log`, extracting `--source`, `--review`, and `--note`
+ * before parsing positional tokens so explicit `--note` text is preserved verbatim.
+ */
+export function parseLogArgs(
+  argv: string[],
+  now: Date = new Date(),
+): ParsedLogArgs | { error: string } {
+  let source = "manual";
+  let journalDay: string | undefined;
+  let explicitNote: string | undefined;
+  const positional: string[] = [];
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--source") {
+      if (i + 1 >= argv.length) return { error: "--source requires a value" };
+      source = argv[++i];
+    } else if (arg === "--review") {
+      const kind = argv[++i];
+      if (kind !== "evening" && kind !== "morning") {
+        return { error: `--review takes evening|morning, got "${kind ?? ""}"` };
+      }
+      if (kind === "evening" && now.getHours() < 6) {
+        journalDay = new Date(now.getTime() - 86_400_000).toLocaleDateString("sv");
+      }
+    } else if (arg === "--note") {
+      if (i + 1 >= argv.length) return { error: "--note requires a text argument" };
+      explicitNote = argv[++i];
+    } else {
+      positional.push(arg);
+    }
+  }
+
+  const input = positional.join(" ").trim();
+  if (!input) return { error: "log requires an entry (e.g. M+2)" };
+
+  const parsed = parseEntries(input);
+  if ("error" in parsed) return parsed;
+
+  const trimmedNote = explicitNote?.trim() || undefined;
+  const entries = attachExplicitNote(parsed, trimmedNote);
+  return {
+    entries,
+    source,
+    ...(journalDay ? { journalDay } : {}),
+    ...(trimmedNote ? { note: trimmedNote } : {}),
+  };
+}
+
 /** The install's roster when the file exists and parses, the built-in roster otherwise. A bad file warns and falls back. */
 export function loadRoster(path: string, targets: Record<string, number>): Record<string, DimensionSpec> {
   if (!existsSync(path)) return builtInDimensions(targets);
@@ -252,6 +320,73 @@ export function parseEntries(input: string): ParsedEntry[] | { error: string } {
     out.push(note ? { ...parsed, note } : parsed);
   }
   return out;
+}
+
+export interface ParsedLogArgs {
+  entries: ParsedEntry[];
+  source: string;
+  journalDay?: string;
+  note?: string;
+}
+
+/**
+ * Attach an explicit verbatim note (trimmed, non-empty) to parsed entries without
+ * running the note text through `parseEntries()`.
+ */
+export function attachExplicitNote(entries: ParsedEntry[], note: string | undefined): ParsedEntry[] {
+  const trimmed = note?.trim();
+  if (!trimmed) return entries;
+  return entries.map((entry) => ({ ...entry, note: trimmed }));
+}
+
+/**
+ * Parse CLI arguments for `State.ts log`, extracting `--source`, `--review`, and `--note`
+ * before parsing positional tokens so explicit `--note` text is preserved verbatim.
+ */
+export function parseLogArgs(
+  argv: string[],
+  now: Date = new Date(),
+): ParsedLogArgs | { error: string } {
+  let source = "manual";
+  let journalDay: string | undefined;
+  let explicitNote: string | undefined;
+  const positional: string[] = [];
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--source") {
+      if (i + 1 >= argv.length) return { error: "--source requires a value" };
+      source = argv[++i];
+    } else if (arg === "--review") {
+      const kind = argv[++i];
+      if (kind !== "evening" && kind !== "morning") {
+        return { error: `--review takes evening|morning, got "${kind ?? ""}"` };
+      }
+      if (kind === "evening" && now.getHours() < 6) {
+        journalDay = new Date(now.getTime() - 86_400_000).toLocaleDateString("sv");
+      }
+    } else if (arg === "--note") {
+      if (i + 1 >= argv.length) return { error: "--note requires a text argument" };
+      explicitNote = argv[++i];
+    } else {
+      positional.push(arg);
+    }
+  }
+
+  const input = positional.join(" ").trim();
+  if (!input) return { error: "log requires an entry (e.g. M+2)" };
+
+  const parsed = parseEntries(input);
+  if ("error" in parsed) return parsed;
+
+  const trimmedNote = explicitNote?.trim() || undefined;
+  const entries = attachExplicitNote(parsed, trimmedNote);
+  return {
+    entries,
+    source,
+    ...(journalDay ? { journalDay } : {}),
+    ...(trimmedNote ? { note: trimmedNote } : {}),
+  };
 }
 
 function ensureDir(): void {
@@ -586,85 +721,81 @@ export function migrateScale(): ScaleMigrationReport {
 
 if (import.meta.main) {
   const [cmd, ...rest] = process.argv.slice(2);
-  const srcIdx = rest.indexOf("--source");
-  const source = srcIdx >= 0 ? rest[srcIdx + 1] : "manual";
-  let args = srcIdx >= 0 ? [...rest.slice(0, srcIdx), ...rest.slice(srcIdx + 2)] : rest;
-  const revIdx = args.indexOf("--review");
-  let journalDay: string | undefined;
-  if (revIdx >= 0) {
-    const kind = args[revIdx + 1];
-    if (kind !== "evening" && kind !== "morning") {
-      console.error(`--review takes evening|morning, got "${kind ?? ""}"`);
+
+  if (cmd === "log") {
+    const parsedArgs = parseLogArgs(rest);
+    if ("error" in parsedArgs) {
+      console.error(parsedArgs.error);
       process.exit(1);
     }
-    if (kind === "evening" && new Date().getHours() < 6) {
-      journalDay = new Date(Date.now() - 86_400_000).toLocaleDateString("sv");
+    for (const p of parsedArgs.entries) {
+      const entry = logEntry(p, parsedArgs.source, parsedArgs.journalDay);
+      const spec = DIMENSIONS[entry.dim];
+      if (spec.kind === "freshness" && entry.value === null) {
+        console.log(`${entry.dim} (${spec.name}) reset`);
+      } else {
+        const shown = entry.value !== null && entry.value > 0 ? `+${entry.value}` : `${entry.value}`;
+        console.log(`${entry.dim}${shown} logged (${spec.name})`);
+      }
     }
-    args = [...args.slice(0, revIdx), ...args.slice(revIdx + 2)];
-  }
+  } else {
+    const srcIdx = rest.indexOf("--source");
+    const source = srcIdx >= 0 ? rest[srcIdx + 1] : "manual";
+    let args = srcIdx >= 0 ? [...rest.slice(0, srcIdx), ...rest.slice(srcIdx + 2)] : rest;
+    const revIdx = args.indexOf("--review");
+    if (revIdx >= 0) {
+      const kind = args[revIdx + 1];
+      if (kind !== "evening" && kind !== "morning") {
+        console.error(`--review takes evening|morning, got "${kind ?? ""}"`);
+        process.exit(1);
+      }
+      args = [...args.slice(0, revIdx), ...args.slice(revIdx + 2)];
+    }
 
-  switch (cmd) {
-    case "log": {
-      const input = args.join(" ");
-      const parsed = parseEntries(input);
-      if ("error" in parsed) {
-        console.error(parsed.error);
-        process.exit(1);
-      }
-      for (const p of parsed) {
-        const entry = logEntry(p, source, journalDay);
-        const spec = DIMENSIONS[entry.dim];
-        if (spec.kind === "freshness" && entry.value === null) {
-          console.log(`${entry.dim} (${spec.name}) reset`);
-        } else {
-          const shown = entry.value !== null && entry.value > 0 ? `+${entry.value}` : `${entry.value}`;
-          console.log(`${entry.dim}${shown} logged (${spec.name})`);
+    switch (cmd) {
+      case "reset": {
+        const dim = (args[0] || "").toUpperCase();
+        const spec = DIMENSIONS[dim];
+        if (!spec || spec.kind !== "freshness") {
+          console.error(`reset takes a freshness dimension (${dimsOfKind("freshness").join(", ")}), got "${args[0] ?? ""}"`);
+          process.exit(1);
         }
+        logEntry({ dim, value: null }, source === "manual" ? "signal" : source);
+        console.log(`${dim} (${spec.name}) reset`);
+        break;
       }
-      break;
-    }
-    case "reset": {
-      const dim = (args[0] || "").toUpperCase();
-      const spec = DIMENSIONS[dim];
-      if (!spec || spec.kind !== "freshness") {
-        console.error(`reset takes a freshness dimension (${dimsOfKind("freshness").join(", ")}), got "${args[0] ?? ""}"`);
-        process.exit(1);
+      case "current": {
+        const current = readCurrent();
+        if (args.includes("--json")) console.log(JSON.stringify(current, null, 2));
+        else console.log(humanCurrent(current));
+        break;
       }
-      logEntry({ dim, value: null }, source === "manual" ? "signal" : source);
-      console.log(`${dim} (${spec.name}) reset`);
-      break;
+      case "statusline": {
+        console.log(statuslineSegment(readCurrent()));
+        break;
+      }
+      case "mood-md": {
+        console.log(moodTableMarkdown(readLog()));
+        break;
+      }
+      case "rebuild": {
+        // Re-derive current.json from the full log — picks up window/schema changes.
+        ensureDir();
+        writeFileSync(currentPath(), JSON.stringify(deriveCurrent(readLog()), null, 2) + "\n");
+        syncAffirmationStreak(readLog());
+        console.log(`current.json rebuilt (${Object.keys(readLog().reduce((a, e) => ({ ...a, [e.dim]: 1 }), {})).length} dims)`);
+        break;
+      }
+      case "migrate-scale": {
+        const report = migrateScale();
+        const perDim = Object.entries(report.by_dim).map(([d, n]) => `${d}:${n}`).join(" ") || "none";
+        console.log(`converted ${report.converted} entries (${perDim}); left as-is ${report.kept}; freshness ${report.counters}`);
+        if (report.converted) console.log("next: `bun State.ts rebuild` re-derives current.json from the migrated log");
+        break;
+      }
+      default:
+        console.log(`usage: State.ts log <entry> [--note text] [--source s] [--review evening|morning] | reset ${dimsOfKind("freshness").join("|")} | current [--json] | statusline | mood-md | rebuild | migrate-scale`);
+        process.exit(cmd ? 1 : 0);
     }
-    case "current": {
-      const current = readCurrent();
-      if (args.includes("--json")) console.log(JSON.stringify(current, null, 2));
-      else console.log(humanCurrent(current));
-      break;
-    }
-    case "statusline": {
-      console.log(statuslineSegment(readCurrent()));
-      break;
-    }
-    case "mood-md": {
-      console.log(moodTableMarkdown(readLog()));
-      break;
-    }
-    case "rebuild": {
-      // Re-derive current.json from the full log — picks up window/schema changes.
-      ensureDir();
-      writeFileSync(currentPath(), JSON.stringify(deriveCurrent(readLog()), null, 2) + "\n");
-      syncAffirmationStreak(readLog());
-      console.log(`current.json rebuilt (${Object.keys(readLog().reduce((a, e) => ({ ...a, [e.dim]: 1 }), {})).length} dims)`);
-      break;
-    }
-    case "migrate-scale": {
-      const report = migrateScale();
-      const perDim = Object.entries(report.by_dim).map(([d, n]) => `${d}:${n}`).join(" ") || "none";
-      console.log(`converted ${report.converted} entries (${perDim}); left as-is ${report.kept}; freshness ${report.counters}`);
-      if (report.converted) console.log("next: `bun State.ts rebuild` re-derives current.json from the migrated log");
-      break;
-    }
-    default:
-      console.log(`usage: State.ts log <entry> [--source s] [--review evening|morning] | reset ${dimsOfKind("freshness").join("|")} | current [--json] | statusline | mood-md | rebuild | migrate-scale`);
-      process.exit(cmd ? 1 : 0);
   }
 }
