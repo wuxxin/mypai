@@ -176,11 +176,14 @@ def _setup_mock_gsettings_env(
 # Unlock 1: Desktop Hotkey for 1-Keystroke Mood Check-In
 
 
-def test_unlock1_hotkey_setup_help_mentions_mood_and_status() -> None:
+def test_unlock1_hotkey_setup_help_mentions_mood_and_status(tmp_path: Path) -> None:
     assert HOTKEY_WRAPPER.is_file()
     assert os.access(HOTKEY_WRAPPER, os.X_OK)
+    env = {**os.environ, "XDG_DATA_HOME": str(tmp_path / "empty-xdg")}
+    env.pop("PYTHONPATH", None)
     proc = subprocess.run(
         [str(HOTKEY_WRAPPER), "--help"],
+        env=env,
         capture_output=True,
         text=True,
         check=False,

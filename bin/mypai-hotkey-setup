@@ -9,7 +9,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 XDG_DATA="${XDG_DATA_HOME:-${HOME}/.local/share}"
 
 EXTRA_PYTHONPATH=""
-for candidate in "${REPO_ROOT}/src" "${XDG_DATA}/mypai/src"; do
+for candidate in "${XDG_DATA}/mypai/src" "${REPO_ROOT}/src"; do
     if [[ -d "${candidate}/mypai" ]]; then
         EXTRA_PYTHONPATH="${EXTRA_PYTHONPATH:+${EXTRA_PYTHONPATH}:}${candidate}"
     fi
