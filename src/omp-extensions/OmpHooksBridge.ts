@@ -163,6 +163,68 @@ type HookReg =
     };
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+const PULSE_AUTH_TOKEN_REL = ["USER", "MEMORY", "STATE", "pulse-auth.token"] as const;
+const POLICY_REFUSAL_PREFIX = "[policy-refusal]";
+const POLICY_REFUSAL_PATTERNS: readonly RegExp[] = [
+  /^\[policy-refusal\](?:\s|$)/i,
+  /\buse the [a-z0-9_-]+ tool instead\b/i,
+  /\b(?:bash|tool)Interceptor\b/i,
+  /\bblocked by\b/i,
+  /\bpermission denied by\b/i,
+  /\brefused by\b/i,
+  /\bpolicy[- ]refusal\b/i,
+  /\bdenied by user\b/i,
+  /\bask denied\b/i,
+];
+
+export type ToolFailureKind = "policy_refusal" | "tool_error";
+
+export interface ClassifiedToolFailure {
+  error: string;
+  failureKind: ToolFailureKind;
+}
+
+/** Classify a failed tool result as either a policy/interceptor refusal or a real tool error. */
+export function classifyToolFailure(rawContent: string, wasPolicyBlocked: boolean): ClassifiedToolFailure {
+  const trimmed = rawContent.trim();
+  const isPolicyRefusal = wasPolicyBlocked || POLICY_REFUSAL_PATTERNS.some((re) => re.test(trimmed));
+  if (isPolicyRefusal) {
+    const stripped = trimmed.replace(/^(?:\[policy-refusal\]\s*)+/i, "").trim();
+    const detail = stripped || "blocked by policy";
+    return {
+      error: `${POLICY_REFUSAL_PREFIX} ${detail}`,
+      failureKind: "policy_refusal",
+    };
+  }
+  return {
+    error: trimmed || "tool execution failed (no error detail)",
+    failureKind: "tool_error",
+  };
+}
+
+/** Resolve the local Pulse Bearer token from PULSE_AUTH_TOKEN or $LIFEOS_DIR/USER/MEMORY/STATE/pulse-auth.token. */
+export function resolvePulseHttpAuthToken(): string | null {
+  const envToken = process.env.PULSE_AUTH_TOKEN?.trim();
+  if (envToken) return envToken;
+  const payloadDir = process.env.LIFEOS_DIR?.trim() || PAYLOAD_DIR;
+  try {
+    const token = readFileSync(join(payloadDir, ...PULSE_AUTH_TOKEN_REL), "utf8").trim();
+    return token || null;
+  } catch {
+    return null;
+  }
+}
+
+function isPulseHookUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    const pulsePort = process.env.PULSE_PORT?.trim() || "31337";
+    const effectivePort = parsed.port || (parsed.protocol === "http:" ? "80" : "");
+    return effectivePort === pulsePort;
+  } catch {
+    return false;
+  }
+}
 
 /** Strict loopback-only URL guard for `type: "http"` hooks (eliminates SSRF). */
 export function isAllowedLoopbackHookUrl(rawUrl: string): boolean {
@@ -331,10 +393,17 @@ async function runHttpHook(reg: Extract<HookReg, { type: "http" }>, payload: Rec
   if (!isAllowedLoopbackHookUrl(reg.url)) {
     return { ok: false, out: "", err: "rejected non-loopback url", ms: 0, exit: null };
   }
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (isPulseHookUrl(reg.url)) {
+    const token = resolvePulseHttpAuthToken();
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+  }
   try {
     const resp = await fetch(reg.url, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers,
       body: JSON.stringify(payload),
       redirect: "manual",
       signal: AbortSignal.timeout(reg.timeoutMs),
@@ -503,8 +572,10 @@ function readToolResult(v: unknown): ToolResultInfo | null {
       .join("\n");
   } else if (typeof contentRaw === "string") {
     contentText = contentRaw;
+  } else if (contentRaw == null) {
+    contentText = "";
   } else {
-    contentText = JSON.stringify(contentRaw ?? "");
+    contentText = JSON.stringify(contentRaw);
   }
   return {
     name,
@@ -822,6 +893,20 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
     return EXPLICIT_SESSION_ID || liveSessionId || "omp";
   };
   const mirrorState: MirrorState = { file: null, branchLen: 0 };
+  const MAX_BLOCKED_TOOL_IDS = 512;
+  const policyBlockedToolCallIds = new Set<string>();
+  const markPolicyBlocked = (toolCallId: string): void => {
+    if (!toolCallId || policyBlockedToolCallIds.has(toolCallId)) return;
+    if (policyBlockedToolCallIds.size >= MAX_BLOCKED_TOOL_IDS) {
+      const oldest = policyBlockedToolCallIds.values().next().value;
+      if (oldest !== undefined) policyBlockedToolCallIds.delete(oldest);
+    }
+    policyBlockedToolCallIds.add(toolCallId);
+  };
+  const consumePolicyBlocked = (toolCallId: string): boolean => {
+    if (!toolCallId) return false;
+    return policyBlockedToolCallIds.delete(toolCallId);
+  };
   const transcriptPathFor = (ctx?: unknown): string =>
     syncTranscriptMirror(ctx ?? lastCtx, mirrorState, resolveSessionId(ctx));
   const armSweep = (ctx: unknown): void => {
@@ -912,6 +997,7 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
     const denied = results.find((d) => d.parsed.decision === "deny");
     if (denied) {
       tBlocked += 1;
+      markPolicyBlocked(info.toolCallId);
       return { block: true, reason: denied.parsed.reason || `blocked by LifeOS hook ${hookName(denied.reg)}` };
     }
     const ask = results.find((d) => d.parsed.decision === "ask");
@@ -921,6 +1007,7 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
       const allow = await ui.ui.confirm("LifeOS hook", ask.parsed.reason ?? "allow this tool call?");
       if (!allow) {
         tBlocked += 1;
+        markPolicyBlocked(info.toolCallId);
         return { block: true, reason: ask.parsed.reason ?? "denied by user" };
       }
     } else if (isPrincipalRoutingEnabled()) {
@@ -945,11 +1032,13 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
         note: `ask→deny (principal:${remote?.status ?? "unreachable"})`,
       });
       tBlocked += 1;
+      markPolicyBlocked(info.toolCallId);
       return { block: true, reason: ask.parsed.reason ?? "ask denied (principal)" };
     } else {
       // Claude Code headless behavior: ask → deny (fail closed)
       log({ hook: hookName(ask.reg), cc: "PreToolUse", tool: info.name, note: "ask→deny (headless)" });
       tBlocked += 1;
+      markPolicyBlocked(info.toolCallId);
       return { block: true, reason: ask.parsed.reason ?? "ask denied (headless)" };
     }
   });
@@ -958,14 +1047,22 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
     captureCtx(ctx);
     const info = readToolResult(event);
     if (!info) return;
+    const wasPolicyBlocked = consumePolicyBlocked(info.toolCallId);
     const ccEvent = info.isError ? "PostToolUseFailure" : "PostToolUse";
-    log({ event: "tool_result", tool: info.name, isError: info.isError });
+    const classified = info.isError ? classifyToolFailure(info.content, wasPolicyBlocked) : null;
+    log(
+      classified
+        ? { event: "tool_result", tool: info.name, isError: true, failure_kind: classified.failureKind }
+        : { event: "tool_result", tool: info.name, isError: false },
+    );
     const sid = resolveSessionId(ctx);
     const mirror = transcriptPathFor(ctx);
-    await dispatch(ccEvent, forTool(ccEvent, toolCcName(info.name)), info.isError
+    await dispatch(ccEvent, forTool(ccEvent, toolCcName(info.name)), classified
       ? {
           tool_name: toolCcName(info.name),
           tool_input: info.input ?? {},
+          error: classified.error,
+          failure_kind: classified.failureKind,
           tool_response_error: info.content,
           session_id: sid,
           transcript_path: mirror,
@@ -1108,6 +1205,7 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
     log({ event: "session_clear" });
     lastUserPrompt = "";
     mirrorState.branchLen = 0;
+    policyBlockedToolCallIds.clear();
   });
 
   // omp >= 19.4.10 emits session_switch on /new, /resume, and /fork. Unlike session_clear
@@ -1120,6 +1218,7 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
     pendingContext = [];
     mirrorState.file = null;
     mirrorState.branchLen = 0;
+    policyBlockedToolCallIds.clear();
     turnSeq = 0;
     tTools = 0;
     tBlocked = 0;
@@ -1180,11 +1279,15 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
     log({ event: "tool_approval_resolved", tool: toolName, approved });
     if (approved) return;
 
+    if (toolUseId) consumePolicyBlocked(toolUseId);
+    const classified = classifyToolFailure(reason, true);
     const sid = resolveSessionId(ctx);
     const mirror = transcriptPathFor(ctx);
     await dispatch("PostToolUseFailure", forTool("PostToolUseFailure", toolName), {
       tool_name: toolName,
       tool_input: {},
+      error: classified.error,
+      failure_kind: classified.failureKind,
       tool_response_error: reason,
       session_id: sid,
       transcript_path: mirror,

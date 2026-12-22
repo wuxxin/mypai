@@ -8,7 +8,7 @@
 // `cat >> events.jsonl` records the payload the bridge sent; echo of a JSON line exercises the output parser.
 
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, writeFileSync, readFileSync, existsSync } from "fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 
@@ -67,7 +67,7 @@ async function fire(pi: MockPi, event: string, payload: unknown, ctx?: unknown):
 }
 
 let instance = 0;
-const envKeys = ["OMP_BRIDGE_SETTINGS", "OMP_BRIDGE_DISABLE", "LIFEOS_CONFIG_ROOT", "OMP_BRIDGE_LOG", "OMP_SESSION_ID", "OMP_VOICE", "OMP_EPHEMERAL", "OMP_BRIDGE_STDERR", "OMP_BRIDGE_STATS", "MYPAI_PRINCIPAL_ROUTING"];
+const envKeys = ["OMP_BRIDGE_SETTINGS", "OMP_BRIDGE_DISABLE", "LIFEOS_CONFIG_ROOT", "LIFEOS_DIR", "OMP_BRIDGE_LOG", "OMP_SESSION_ID", "OMP_VOICE", "OMP_EPHEMERAL", "OMP_BRIDGE_STDERR", "OMP_BRIDGE_STATS", "MYPAI_PRINCIPAL_ROUTING", "PULSE_AUTH_TOKEN", "PULSE_PORT"];
 
 interface Scenario {
   dir: string;
@@ -91,6 +91,7 @@ function scenarioIn(dir: string, settings?: unknown): Scenario {
       for (const k of envKeys) delete process.env[k];
       process.env.OMP_BRIDGE_SETTINGS = settingsPath;
       process.env.LIFEOS_CONFIG_ROOT = dir;
+      process.env.LIFEOS_DIR = dir;
       process.env.OMP_BRIDGE_LOG = logPath;
       process.env.OMP_SESSION_ID = "test-session";
       process.env.OMP_VOICE = "0";
@@ -658,6 +659,8 @@ appendFileSync(${JSON.stringify(eventsPath)}, JSON.stringify({ ...d, _hook: "Oth
     const evs = s.events();
     expect(evs).toHaveLength(2);
     expect(evs[0]!.hook_event_name).toBe("PostToolUseFailure");
+    expect(evs[0]!.error).toBe("[policy-refusal] user cancelled");
+    expect(evs[0]!.failure_kind).toBe("policy_refusal");
     expect(evs[0]!.tool_response_error).toBe("user cancelled");
     expect(evs[0]!.tool_use_id).toBe("c2");
     expect(evs[1]!.hook_event_name).toBe("PostToolUse");
@@ -1169,5 +1172,230 @@ describe("HTTP hooks (loopback-only)", () => {
     const asyncLog = s.logs().find((l) => l.cc === "UserPromptSubmit" && l.async === true);
     expect(asyncLog).toBeDefined();
     expect(asyncLog!.ok).toBe(true);
+  });
+
+  test("runHttpHook() attaches Pulse Bearer token from PULSE_AUTH_TOKEN and pulse-auth.token file, only on Pulse port", async () => {
+    const pulseAuthHeaders: Array<string | null> = [];
+    const otherAuthHeaders: Array<string | null> = [];
+    const pulseSrv = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        pulseAuthHeaders.push(req.headers.get("authorization"));
+        return new Response("", { status: 200 });
+      },
+    });
+    const otherSrv = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        otherAuthHeaders.push(req.headers.get("authorization"));
+        return new Response("", { status: 200 });
+      },
+    });
+
+    try {
+      const s = scenario({
+        hooks: {
+          PreToolUse: [
+            {
+              matcher: "Skill",
+              hooks: [
+                { type: "http", url: `http://127.0.0.1:${pulseSrv.port}/hooks/skill-guard` },
+                { type: "http", url: `http://127.0.0.1:${otherSrv.port}/hooks/other-guard` },
+              ],
+            },
+          ],
+        },
+      });
+      const pi = await bootAndLoad(s);
+      process.env.PULSE_PORT = String(pulseSrv.port);
+
+      // 1. Missing token (no env, no file): sends no Authorization header and fails open silently
+      const mod = (await import(`${EXT}?instance=${++instance}`)) as unknown as {
+        resolvePulseHttpAuthToken(): string | null;
+      };
+      expect(mod.resolvePulseHttpAuthToken()).toBeNull();
+      await fire(pi, "tool_call", { toolName: "Skill", input: { skill: "a" }, toolCallId: "pa-1" }, {});
+      expect(pulseAuthHeaders).toEqual([null]);
+      expect(otherAuthHeaders).toEqual([null]);
+
+      // 2. Token from $LIFEOS_DIR/USER/MEMORY/STATE/pulse-auth.token (with trailing newline)
+      const stateDir = join(s.dir, "USER", "MEMORY", "STATE");
+      mkdirSync(stateDir, { recursive: true });
+      writeFileSync(join(stateDir, "pulse-auth.token"), "file-pulse-secret\n", "utf8");
+      expect(mod.resolvePulseHttpAuthToken()).toBe("file-pulse-secret");
+      await fire(pi, "tool_call", { toolName: "Skill", input: { skill: "b" }, toolCallId: "pa-2" }, {});
+      expect(pulseAuthHeaders).toEqual([null, "Bearer file-pulse-secret"]);
+      expect(otherAuthHeaders).toEqual([null, null]);
+
+      // 3. PULSE_AUTH_TOKEN env overrides the file token, still never sent to unrelated loopback ports
+      process.env.PULSE_AUTH_TOKEN = "  env-pulse-secret  ";
+      expect(mod.resolvePulseHttpAuthToken()).toBe("env-pulse-secret");
+      await fire(pi, "tool_call", { toolName: "Skill", input: { skill: "c" }, toolCallId: "pa-3" }, {});
+      expect(pulseAuthHeaders).toEqual([null, "Bearer file-pulse-secret", "Bearer env-pulse-secret"]);
+      expect(otherAuthHeaders).toEqual([null, null, null]);
+    } finally {
+      pulseSrv.stop(true);
+      otherSrv.stop(true);
+    }
+  });
+});
+
+describe("PostToolUseFailure error field and policy-refusal classification", () => {
+  test("classifyToolFailure distinguishes tool errors, empty errors, and policy/interceptor refusals without double-prefixing", async () => {
+    const mod = (await import(`${EXT}?instance=${++instance}`)) as unknown as {
+      classifyToolFailure(rawContent: string, wasPolicyBlocked: boolean): { error: string; failureKind: "policy_refusal" | "tool_error" };
+    };
+
+    expect(mod.classifyToolFailure("  ENOENT: no such file '/tmp/missing'  ", false)).toEqual({
+      error: "ENOENT: no such file '/tmp/missing'",
+      failureKind: "tool_error",
+    });
+    expect(mod.classifyToolFailure("   ", false)).toEqual({
+      error: "tool execution failed (no error detail)",
+      failureKind: "tool_error",
+    });
+    // OS-level EACCES is a real tool error, NOT a policy refusal
+    expect(mod.classifyToolFailure("EACCES: permission denied, open '/etc/shadow'", false)).toEqual({
+      error: "EACCES: permission denied, open '/etc/shadow'",
+      failureKind: "tool_error",
+    });
+    expect(mod.classifyToolFailure("custom guard message", true)).toEqual({
+      error: "[policy-refusal] custom guard message",
+      failureKind: "policy_refusal",
+    });
+    expect(mod.classifyToolFailure("", true)).toEqual({
+      error: "[policy-refusal] blocked by policy",
+      failureKind: "policy_refusal",
+    });
+    expect(mod.classifyToolFailure("[policy-refusal] already prefixed", true)).toEqual({
+      error: "[policy-refusal] already prefixed",
+      failureKind: "policy_refusal",
+    });
+    expect(mod.classifyToolFailure("Use the edit tool instead of sed for file edits", false)).toEqual({
+      error: "[policy-refusal] Use the edit tool instead of sed for file edits",
+      failureKind: "policy_refusal",
+    });
+    expect(mod.classifyToolFailure("Permission denied by SecurityValidator", false)).toEqual({
+      error: "[policy-refusal] Permission denied by SecurityValidator",
+      failureKind: "policy_refusal",
+    });
+  });
+
+  test("PostToolUseFailure sends error + failure_kind: tool_error for real tool failures and never leaves error empty", async () => {
+    const s = fixture((ev) => ({
+      PostToolUseFailure: [{ matcher: "Bash", hooks: [{ type: "command", command: ev }] }],
+    }));
+    const pi = await bootAndLoad(s);
+
+    await fire(pi, "tool_result", {
+      toolName: "bash",
+      toolCallId: "err-1",
+      input: { command: "cat /no/such/file" },
+      content: "cat: /no/such/file: No such file or directory",
+      isError: true,
+    });
+    await fire(pi, "tool_result", {
+      toolName: "bash",
+      toolCallId: "err-2",
+      input: { command: "false" },
+      content: "",
+      isError: true,
+    });
+
+    const evs = s.events();
+    expect(evs).toHaveLength(2);
+    expect(evs[0]).toMatchObject({
+      hook_event_name: "PostToolUseFailure",
+      tool_name: "Bash",
+      error: "cat: /no/such/file: No such file or directory",
+      failure_kind: "tool_error",
+      tool_response_error: "cat: /no/such/file: No such file or directory",
+    });
+    expect(evs[1]).toMatchObject({
+      hook_event_name: "PostToolUseFailure",
+      tool_name: "Bash",
+      error: "tool execution failed (no error detail)",
+      failure_kind: "tool_error",
+      tool_response_error: "",
+    });
+
+    const resultLogs = s.logs().filter((l) => l.event === "tool_result");
+    expect(resultLogs).toHaveLength(2);
+    expect(resultLogs[0]).toMatchObject({ isError: true, failure_kind: "tool_error" });
+    expect(resultLogs[1]).toMatchObject({ isError: true, failure_kind: "tool_error" });
+  });
+
+  test("PreToolUse deny followed by tool_result(isError:true) classifies as policy_refusal with [policy-refusal] prefix", async () => {
+    const s = fixture((ev) => ({
+      PreToolUse: [{
+        matcher: "Bash",
+        hooks: [{ type: "command", command: echo({ permissionDecision: "deny", permissionDecisionReason: "destructive command forbidden" }) }],
+      }],
+      PostToolUseFailure: [{ matcher: "Bash", hooks: [{ type: "command", command: ev }] }],
+    }));
+    const pi = await bootAndLoad(s);
+
+    const callRes = await fire(pi, "tool_call", {
+      toolName: "bash",
+      toolCallId: "blocked-tc-1",
+      input: { command: "rm -rf /" },
+    }, {});
+    expect(callRes).toEqual({ block: true, reason: "destructive command forbidden" });
+
+    // Even if the tool_result message has no policy keyword of its own, tracking toolCallId classifies it as policy_refusal
+    await fire(pi, "tool_result", {
+      toolName: "bash",
+      toolCallId: "blocked-tc-1",
+      input: { command: "rm -rf /" },
+      content: "destructive command forbidden",
+      isError: true,
+    });
+
+    const evs = s.events();
+    expect(evs).toHaveLength(1);
+    expect(evs[0]).toMatchObject({
+      hook_event_name: "PostToolUseFailure",
+      tool_name: "Bash",
+      tool_use_id: "blocked-tc-1",
+      error: "[policy-refusal] destructive command forbidden",
+      failure_kind: "policy_refusal",
+      tool_response_error: "destructive command forbidden",
+    });
+
+    const resultLog = s.logs().find((l) => l.event === "tool_result");
+    expect(resultLog).toMatchObject({ isError: true, failure_kind: "policy_refusal" });
+  });
+
+  test("bashInterceptor-style refusal text in tool_result classifies as policy_refusal", async () => {
+    const s = fixture((ev) => ({
+      PostToolUseFailure: [{ matcher: "Bash", hooks: [{ type: "command", command: ev }] }],
+    }));
+    const pi = await bootAndLoad(s);
+
+    const refusalText = "Use the edit tool instead of running sed -i on source files.";
+    await fire(pi, "tool_result", {
+      toolName: "bash",
+      toolCallId: "intercept-1",
+      input: { command: "sed -i s/a/b/ foo.ts" },
+      content: [{ type: "text", text: refusalText }],
+      isError: true,
+    });
+
+    const evs = s.events();
+    expect(evs).toHaveLength(1);
+    expect(evs[0]).toMatchObject({
+      hook_event_name: "PostToolUseFailure",
+      tool_name: "Bash",
+      tool_use_id: "intercept-1",
+      error: `[policy-refusal] ${refusalText}`,
+      failure_kind: "policy_refusal",
+      tool_response_error: refusalText,
+    });
+    expect(s.logs().find((l) => l.event === "tool_result")).toMatchObject({
+      isError: true,
+      failure_kind: "policy_refusal",
+    });
   });
 });
