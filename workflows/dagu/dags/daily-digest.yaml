@@ -67,7 +67,8 @@ steps:
               start = ev.get("start-long") or ""
               end = ev.get("end-long") or ""
               title = ev.get("title") or "(untitled)"
-              loc = f" @ {ev[\"location\"]}" if ev.get("location") else ""
+              location = ev.get("location") or ""
+              loc = f" @ {location}" if location else ""
               lines.append(f"- {start} - {end}: {title}{loc}")
           sections.append("\n".join(lines))
 
