@@ -35,7 +35,7 @@ Private, local-first **Personal AI Assistant**: **LifeOS** (intent/DA system) + 
 
 ## Roadmap Status
 
-Phases 0–15 are complete and archived in [`docs/history.md`](docs/history.md). Post-Phase 15 roadmap (Phase 16) and deferred backlog are tracked in [`docs/todo.md`](docs/todo.md).
+Phases 0–16 are complete and archived in [`docs/history.md`](docs/history.md). Post-Phase 16 backlog items are tracked in [`docs/todo.md`](docs/todo.md).
 
 ## Docs
 
