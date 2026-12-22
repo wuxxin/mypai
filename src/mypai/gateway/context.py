@@ -34,6 +34,7 @@ if TYPE_CHECKING:
     from mypai.gateway.board import BoardService
     from mypai.gateway.board_dispatcher import BoardDispatcher
     from mypai.gateway.inference_bridge import InferenceEventBridge
+    from mypai.gateway.mood import MoodReviewEngine
 
 log = logging.getLogger(__name__)
 
@@ -91,6 +92,7 @@ class GatewayContext:
     board_dispatcher: BoardDispatcher | None = None
     inference_bridge: InferenceEventBridge | None = None
     pim: Any = None
+    mood: MoodReviewEngine | None = None
     probe_external_overview: bool = True
     ui_sec_headers: dict[str, str] = field(default_factory=lambda: dict(UI_SECURITY_HEADERS))
 
@@ -167,6 +169,7 @@ class GatewayContext:
             workflows=self.workflows,
             started_at=self.started_at,
             pim=self.pim,
+            mood=self.mood,
             probe_external=self.probe_external_overview,
             include_host=include_host,
             last_event_ts=self.event_bus.last_event_ts,

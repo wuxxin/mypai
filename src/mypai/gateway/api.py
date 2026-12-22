@@ -30,11 +30,13 @@ from mypai.gateway.inference_bridge import InferenceEventBridge
 from mypai.gateway.informs import InformService
 from mypai.gateway.lifecycle import LifecycleEngine
 from mypai.gateway.media import MediaPipeline
+from mypai.gateway.mood import MoodReviewEngine
 from mypai.gateway.presence import PrincipalPresenceState
 from mypai.gateway.routes import (
     build_auth_routes,
     build_board_routes,
     build_chat_routes,
+    build_mood_routes,
     build_principal_io_routes,
     build_session_routes,
     build_system_routes,
@@ -50,13 +52,17 @@ from mypai.gateway.ui_auth import UiAuthManager
 
 __all__ = ["BearerAuthMiddleware", "_resolve_session_meta", "create_http_app"]
 
-_BRIDGE_CALLBACK_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"^/v1/approvals/[^/]+/resolve$"),
-    re.compile(r"^/v1/asks/[^/]+/answer$"),
-    re.compile(r"^/v1/presence/desktop$"),
-    re.compile(r"^/v1/presence/mobile$"),
-    re.compile(r"^/v1/desktop/dismissed$"),
-    re.compile(r"^/v1/ui/tickets$"),
+_BRIDGE_ONLY_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("POST", re.compile(r"^/v1/approvals/[^/]+/resolve$")),
+    ("POST", re.compile(r"^/v1/asks/[^/]+/answer$")),
+    ("POST", re.compile(r"^/v1/presence/desktop$")),
+    ("POST", re.compile(r"^/v1/presence/mobile$")),
+    ("POST", re.compile(r"^/v1/desktop/dismissed$")),
+    ("POST", re.compile(r"^/v1/ui/tickets$")),
+    ("GET", re.compile(r"^/v1/mood/?$")),
+    ("POST", re.compile(r"^/v1/mood/reviews/?$")),
+    ("PATCH", re.compile(r"^/v1/mood/reviews/[^/]+/?$")),
+    ("POST", re.compile(r"^/v1/mood/reviews/[^/]+/(?:submit|cancel)/?$")),
 )
 
 _DUAL_TOKEN_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -69,6 +75,7 @@ _DUAL_TOKEN_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("POST", re.compile(r"^/v1/presence/dnd$")),
     ("POST", re.compile(r"^/v1/informs/[^/]+/read$")),
     ("POST", re.compile(r"^/v1/informs/[^/]+/react$")),
+    ("POST", re.compile(r"^/v1/mood/reviews/trigger/?$")),
 )
 
 
@@ -120,8 +127,8 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
         ):
             return await call_next(request)
 
-        is_bridge_only = request.method == "POST" and any(
-            pat.match(path) for pat in _BRIDGE_CALLBACK_PATTERNS
+        is_bridge_only = any(
+            request.method == method and pat.match(path) for method, pat in _BRIDGE_ONLY_RULES
         )
         if is_bridge_only:
             bridge_tok = self._current_bridge_token()
@@ -185,6 +192,7 @@ def create_http_app(
     board_dispatcher: BoardDispatcher | None = None,
     inference_bridge: InferenceEventBridge | None = None,
     pim: Any = None,
+    mood: MoodReviewEngine | None = None,
     ui_auth: UiAuthManager | None = None,
     dagu_proxy_transport: Any = None,
     probe_external_overview: bool = True,
@@ -210,6 +218,8 @@ def create_http_app(
         informs._event_bus = bus
     if isinstance(board, BoardService) and getattr(board, "_event_bus", None) is None:
         board._event_bus = bus
+    if isinstance(mood, MoodReviewEngine) and getattr(mood, "_event_bus", None) is None:
+        mood.set_event_bus(bus)
     if chat is not None and getattr(chat, "_event_bus", None) is None:
         setter = getattr(chat, "set_event_bus", None)
         if callable(setter):
@@ -239,12 +249,14 @@ def create_http_app(
         board_dispatcher=board_dispatcher,
         inference_bridge=inference_bridge,
         pim=pim,
+        mood=mood,
         probe_external_overview=probe_external_overview,
     )
     routes = [
         *build_system_routes(ctx),
         *build_auth_routes(ctx),
         *build_ui_routes(ctx),
+        *build_mood_routes(ctx),
         *build_chat_routes(ctx),
         *build_principal_io_routes(ctx),
         *build_session_routes(ctx),
@@ -269,4 +281,5 @@ def create_http_app(
     app.state.event_bus = bus
     app.state.ui_auth = auth_mgr
     app.state.inference_bridge = inference_bridge
+    app.state.mood = mood
     return app
