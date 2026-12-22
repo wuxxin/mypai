@@ -232,12 +232,13 @@ def build_app(
         informs=informs,
         presence=presence,
         sessions=session_mgr,
+        mood=mood,
     )
 
     def _on_gateway_bus_event(ev: object) -> None:
         topic = getattr(ev, "topic", "")
         data = getattr(ev, "data", None)
-        if topic in ("approvals", "asks", "informs", "presence", "sessions", "board"):
+        if topic in ("approvals", "asks", "informs", "presence", "sessions", "board", "mood"):
             status_pad.schedule_refresh()
         if (
             topic == "informs"

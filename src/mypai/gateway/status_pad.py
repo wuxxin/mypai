@@ -5,14 +5,17 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from mypai.gateway.attachments import AttachmentStore
 from mypai.gateway.card_renderer import render_status_pad_png
 from mypai.gateway.config import GatewayConfig
 from mypai.gateway.desktop_client import DesktopBridgeClient
+
+if TYPE_CHECKING:
+    from mypai.gateway.mood import MoodReviewEngine
 
 log = logging.getLogger(__name__)
 
@@ -27,6 +30,31 @@ STATUS_PAD_ACTIONS: list[tuple[str, str]] = [
     ("attention:open", "Attention"),
     ("status_pad:toggle_dnd", "DND Toggle"),
 ]
+STATUS_PAD_MOOD_ACTION: tuple[str, str] = ("status_pad:open_mood", "Mood Check-In")
+
+_ALLOWED_MOOD_KINDS: tuple[str, ...] = ("evening", "morning")
+
+StatusPadStateTuple = tuple[int, int, int, int, str, bool, int, tuple[str, ...]]
+
+
+def _sanitize_mood_kinds(raw_kinds: Iterable[object] | None) -> tuple[str, ...]:
+    """Keep only canonical non-PII mood review kind labels in stable order."""
+    if not raw_kinds:
+        return ()
+    seen = {str(item).strip().lower() for item in raw_kinds}
+    return tuple(kind for kind in _ALLOWED_MOOD_KINDS if kind in seen)
+
+
+def format_mood_indicator(active_mood_count: int, active_mood_kinds: tuple[str, ...]) -> str:
+    """Format a strictly non-PII Mood status line (empty string when no reviews are active)."""
+    count = max(0, int(active_mood_count))
+    clean_kinds = _sanitize_mood_kinds(active_mood_kinds)
+    effective_count = max(count, len(clean_kinds))
+    if effective_count <= 0:
+        return ""
+    if clean_kinds:
+        return f"Mood: {effective_count} active ({', '.join(clean_kinds)})"
+    return f"Mood: {effective_count} active"
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,8 +67,12 @@ class StatusPadState:
     active_sessions: int = 0
     inference_label: str = "local"
     dnd_active: bool = False
+    active_mood_count: int = 0
+    active_mood_kinds: tuple[str, ...] = ()
 
-    def as_tuple(self) -> tuple[int, int, int, int, str, bool]:
+    def as_tuple(self) -> StatusPadStateTuple:
+        clean_kinds = _sanitize_mood_kinds(self.active_mood_kinds)
+        clean_count = max(0, int(self.active_mood_count), len(clean_kinds))
         return (
             self.open_approvals,
             self.open_asks,
@@ -48,7 +80,20 @@ class StatusPadState:
             self.active_sessions,
             self.inference_label,
             self.dnd_active,
+            clean_count,
+            clean_kinds,
         )
+
+
+def _actions_for_state(state: StatusPadState) -> list[tuple[str, str]]:
+    if state.active_mood_count > 0 or state.active_mood_kinds:
+        return [
+            STATUS_PAD_ACTIONS[0],
+            STATUS_PAD_ACTIONS[1],
+            STATUS_PAD_MOOD_ACTION,
+            STATUS_PAD_ACTIONS[2],
+        ]
+    return list(STATUS_PAD_ACTIONS)
 
 
 def _format_status_pad_text(state: StatusPadState) -> tuple[str, str]:
@@ -60,7 +105,12 @@ def _format_status_pad_text(state: StatusPadState) -> tuple[str, str]:
         f"Informs: {state.unread_informs}",
         f"Sessions: {state.active_sessions}",
     ]
-    body = f"{' · '.join(parts)}\nInference: {state.inference_label}"
+    lines = [" · ".join(parts)]
+    mood_line = format_mood_indicator(state.active_mood_count, state.active_mood_kinds)
+    if mood_line:
+        lines.append(mood_line)
+    lines.append(f"Inference: {state.inference_label}")
+    body = "\n".join(lines)
     return title, body
 
 
@@ -88,6 +138,7 @@ class StatusPadController:
         informs: Any = None,
         presence: Any = None,
         sessions: Any = None,
+        mood: MoodReviewEngine | None = None,
         state_provider: Callable[[], Awaitable[StatusPadState]] | None = None,
         debounce_seconds: float = DEFAULT_STATUS_PAD_DEBOUNCE_SECONDS,
         card_width: int = 540,
@@ -101,15 +152,16 @@ class StatusPadController:
         self._informs = informs
         self._presence = presence
         self._sessions = sessions
+        self._mood = mood
         self._state_provider = state_provider
         self._debounce_seconds = max(0.0, float(debounce_seconds))
         self._card_width = max(360, int(card_width))
 
         self._cached_enabled: bool = bool(config.presence.status_pad_enabled)
         self._cached_nid: int = 0
-        self._last_pushed_tuple: tuple[int, int, int, int, str, bool] | None = None
+        self._last_pushed_tuple: StatusPadStateTuple | None = None
         self._dismissed: bool = False
-        self._dismissed_tuple: tuple[int, int, int, int, str, bool] | None = None
+        self._dismissed_tuple: StatusPadStateTuple | None = None
         self._last_attachment_id: str | None = None
         self._debounce_task: asyncio.Task[None] | None = None
         self._pending_force: bool = False
@@ -120,7 +172,7 @@ class StatusPadController:
         return self._dismissed
 
     @property
-    def last_pushed_tuple(self) -> tuple[int, int, int, int, str, bool] | None:
+    def last_pushed_tuple(self) -> StatusPadStateTuple | None:
         return self._last_pushed_tuple
 
     @property
@@ -208,7 +260,7 @@ class StatusPadController:
                 await task
 
     async def compute_state(self) -> StatusPadState:
-        """Compute the compact 6-field status pad state tuple from live gateway services."""
+        """Compute the compact status pad state tuple from live gateway services."""
         if self._state_provider is not None:
             return await self._state_provider()
 
@@ -217,6 +269,8 @@ class StatusPadController:
         unread_informs = 0
         active_sessions = 0
         dnd_active = False
+        active_mood_count = 0
+        active_mood_kinds: tuple[str, ...] = ()
         inference_label = (self._cfg.chat_summary_model or "local").strip() or "local"
 
         if self._approvals is not None and hasattr(self._approvals, "list_open_approvals"):
@@ -261,6 +315,25 @@ class StatusPadController:
             except Exception:
                 log.debug("StatusPad failed to read presence snapshot", exc_info=True)
 
+        if self._mood is not None and hasattr(self._mood, "get_overview_summary"):
+            try:
+                summary = await self._mood.get_overview_summary()
+                if isinstance(summary, dict):
+                    enabled = bool(summary.get("enabled", True))
+                    raw_kinds = summary.get("active_kinds") or ()
+                    raw_count = summary.get("active_count", 0)
+                else:
+                    enabled = bool(getattr(summary, "enabled", True))
+                    raw_kinds = getattr(summary, "active_kinds", ()) or ()
+                    raw_count = getattr(summary, "active_count", 0)
+                if enabled:
+                    clean_kinds = _sanitize_mood_kinds(raw_kinds)
+                    parsed_count = max(0, int(raw_count or 0))
+                    active_mood_kinds = clean_kinds
+                    active_mood_count = max(parsed_count, len(clean_kinds))
+            except Exception:
+                log.debug("StatusPad failed to read mood overview summary", exc_info=True)
+
         return StatusPadState(
             open_approvals=open_approvals,
             open_asks=open_asks,
@@ -268,6 +341,8 @@ class StatusPadController:
             active_sessions=active_sessions,
             inference_label=inference_label,
             dnd_active=dnd_active,
+            active_mood_count=active_mood_count,
+            active_mood_kinds=active_mood_kinds,
         )
 
     def schedule_refresh(self, *, force: bool = False) -> None:
@@ -315,6 +390,8 @@ class StatusPadController:
                 active_sessions=state.active_sessions,
                 inference_label=state.inference_label,
                 dnd_active=state.dnd_active,
+                active_mood_count=state.active_mood_count,
+                active_mood_kinds=state.active_mood_kinds,
                 width=self._card_width,
             )
 
@@ -341,7 +418,7 @@ class StatusPadController:
                 body=body,
                 urgency="low",
                 app_icon="mypai",
-                actions=list(STATUS_PAD_ACTIONS),
+                actions=_actions_for_state(state),
                 request_id=STATUS_PAD_REQUEST_ID,
                 kind="status_pad",
                 preview_attachment_id=preview_att_id,
