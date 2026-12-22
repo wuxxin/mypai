@@ -1,16 +1,16 @@
 # omp-lifeos-overlay — local divergence record
 
-**Generated:** 2026-11-16 · **Updated:** 2026-12-22 (Phase 15: added host-owned `LIFEOS/TOOLS/ProjectPersona.ts` + `tests/project-persona.test.ts`, added surgical `skills/Assay/Tools/EvalRunner.ts` `EVAL_CONCURRENCY` cap + `tests/eval-runner.test.ts`, and hardened `LIFEOS/TOOLS/SecretCanary.ts` with `SECRET_CANARY_CASE_TIMEOUT_MS`, clean timeout watchdog, and local `claude-shim` trace/refusal parsing) · **Against stock:** `danielmiessler/LifeOS` `v10.0.311.1` (`0a2eed36362107f3a7f15125b4056d901691f070`) · **Live tree:** `~/.claude` (= `~/.omp`)
+**Generated:** 2026-11-16 · **Updated:** 2026-12-22 (Post-Phase 16: added kernel-isolated Pulse auth `LIFEOS/PULSE/lib/pulse-auth.ts` + 4-line `pulse.ts` gate, Vigil MyPAI adapters `LIFEOS/VIGIL/adapters/lib/MyPaiAdapters.ts` + hook-ins in `services`/`services_exit`/`workflows`, Pulse Workflows v2 read-only `lifeos-*` Dagu projection `LIFEOS/PULSE/modules/lib/DaguWorkflows.ts` + `modules/workflows.ts`, `Doctor.ts` local `:21080` voice probe, and `State.ts --note <text>` verbatim note flag) · **Against stock:** `danielmiessler/LifeOS` `v10.0.311.1` (`0a2eed36362107f3a7f15125b4056d901691f070`) · **Live tree:** `~/.claude` (= `~/.omp`)
 
 Shadow copy of the source-level divergences this host owns — nothing generated, rendered, merged, or duplicated from a canonical in-repo file. Verified and maintained with `tools/lifeos-diff.ts` + `tools/lifeos-overlay.ts` against `canonical-manifest.sha256.json` (4,304 canonical files at `v10.0.311.1` `0a2eed363621`, verified in ~120ms without keeping an upstream checkout on disk).
 
 ---
 
-## Inventory Summary (37 overlay files: 8 host-owned + 29 shadowed stock)
+## Inventory Summary (46 overlay files: 11 host-owned + 35 shadowed stock)
 
-Behavior suites live in `tests/`: `make bridge-test` runs hermetic `tests/overlay-tools.test.ts`, `tests/transcribe.test.ts`, and `tests/State.signed.test.ts`; `make overlay-test` runs all suites in `tests/` including `tests/secret-canary.test.ts`, `tests/eval-runner.test.ts`, and `tests/project-persona.test.ts` (and supports `LIFEOS_OVERLAY_TEST_LIVE=1` against the live tree).
+Behavior suites live in `tests/`: `make bridge-test` runs all 9 hermetic overlay suites (`overlay-tools`, `transcribe`, `State.signed`, `secret-canary`, `eval-runner`, `project-persona`, `pulse-auth`, `mypai-vigil-workflows`, `doctor-voice`) alongside `src/omp-extensions/tests/`; `make overlay-test` runs all suites in `tests/` (and supports `LIFEOS_OVERLAY_TEST_LIVE=1` against the live tree).
 
-### Host-Owned Modular Helpers & Intents (8 files — zero upstream merge conflicts)
+### Host-Owned Modular Helpers & Intents (11 files — zero upstream merge conflicts)
 
 - `LIFEOS/PULSE/VoiceServer/local-speech.ts` — zero-dependency modular local TTS helper (`Bun.TOML.parse` + native `fetch`): reads `[voice]` overrides directly from `LIFEOS/USER/CONFIG/PULSE.user.toml` (allowing `LIFEOS/PULSE/pulse.ts` to retire completely), synthesizes WAV via OpenAI-compatible local `/audio/speech` (`http://localhost:21080/v1`, `kokoro`, `speech_voice`, `speech_speed`), and defines PipeWire-verified Linux player order (`pw-play` → `paplay` → `ffplay`).
 - `LIFEOS/TOOLS/lib/LocalTranscribe.ts` — modular local Whisper STT helper (`http://localhost:21080/v1`, `whisper-1`, Bun native `fetch` + `FormData`, zero `openai` SDK dependency, full v10 ISO-639-1 `--language` validation).
@@ -20,21 +20,26 @@ Behavior suites live in `tests/`: `make bridge-test` runs hermetic `tests/overla
 - `skills/StateLog/Intents/MorningReview.md` — host-owned morning sleep-quality (`SC`) & energy check-in intent.
 - `skills/StateLog/Intents/EveningReview.md` — host-owned block-wise 12-question evening mood review ritual (questions/anchors in `USER/CUSTOMIZATIONS/SKILLS/Interview/MoodProtocol.md`).
 - `LIFEOS/TOOLS/ProjectPersona.ts` — host-owned local-only persona projection CLI extracting allowlisted non-PII voice/style headings from `$LIFEOS_DIR/USER/DIGITAL_ASSISTANT/DA_IDENTITY.md` (stripping YAML frontmatter and excluding `Relationship`/TELOS/PII sections) into untracked `0600` `~/.omp/agent/PERSONA.local.md` (consumed strictly by `omp-call --local` non-`--lifeos` interactive runs; never `--cloud` or `--ephemeral`).
+- `LIFEOS/PULSE/lib/pulse-auth.ts` — kernel-isolated Pulse `:31337` authentication (`0600` 32-byte random hex token at `$LIFEOS_DIR/USER/MEMORY/STATE/pulse-auth.token` inside `~/agent-private/lifeos`, constant-time `timingSafeEqual` Bearer / `X-Pulse-Token` / HMAC-SHA256 `HttpOnly; SameSite=Strict` cookie login at `GET/POST /auth/login` + `/auth/logout`, non-PII `/healthz` exemption, `pulseAuthHeaders()` client helper).
+- `LIFEOS/VIGIL/adapters/lib/MyPaiAdapters.ts` — Linux MyPAI Vigil adapter helpers querying Principal Gateway `GET :22085/v1/mypai` (`mypai.target` 15 units) and read-only `GET :22085/v1/workflows/dags?prefix=lifeos-` (Dagu schedules & latest runs) using `PRINCIPAL_GATEWAY_TOKEN`.
+- `LIFEOS/PULSE/modules/lib/DaguWorkflows.ts` — read-only Pulse Workflows v2 projection for `lifeos-*` Dagu DAGs via Gateway `GET /v1/workflows/dags?prefix=lifeos-` (`inventory`, `summary`, `activity`, `live`, and HTTP `403` read-only write guard).
 
 ### Hooks (3 shadowed stock files — down from 4)
 
 - `hooks/BlockerText.hook.ts` — rebased onto v10.0.311.1 (`REPLAY`, `appendPrivateRecord`); adds v1.1.0 `SeenValue` + `PostToolUse` clear-on-resolve, deriving `trigger` directly from `hook_event_name` so `hooks/lib/blocker-text.ts` stays 100% stock.
 - `hooks/StopGates.hook.ts` — rebased onto v10.0.311.1 (`noticesOf`/`writeNotices`, `runGate`); keeps `FormatGate` + `ISAFoldGate` (advisory) for telemetry while retiring Cloudflare-only (`DeployRegistrationGate`, `IsaDeployMarkerGate`) and `omp`-superseded (`IsaCodeSyncGate`, `DocSyncGate`, `VerificationGate`, `VoiceDraftGate`, `ISAGate` — handled by `WATCHDOG` advisor + `toolInterceptor`) gates from `GATES`.
-- `hooks/handlers/VoiceNotification.ts` — rebased onto v10.0.311.1 (preserves `#2519` 404 → `skipped` fix); records `voice_engine: 'pulse'` (the bus picking ElevenLabs vs local speech) and adds 120s file-backed speak-path idempotency (`MEMORY/STATE/voice-speak-dedup.json`).
+- `hooks/handlers/VoiceNotification.ts` — rebased onto v10.0.311.1 (preserves `#2519` 404 → `skipped` fix); records `voice_engine: 'pulse'` (the bus picking ElevenLabs vs local speech), adds 120s file-backed speak-path idempotency (`MEMORY/STATE/voice-speak-dedup.json`), and attaches `pulseAuthHeaders()` when calling Pulse `:31337`.
 
-### Voice & Pulse (2 shadowed stock files — down from 5)
+### Voice & Pulse (4 shadowed stock files)
 
+- `LIFEOS/PULSE/pulse.ts` — rebased onto v10.0.311.1; 4-line hook-in delegating all non-`/healthz` routes to `lib/pulse-auth.ts` (`pulseAuthGate`) and withholding `subsystems.voice` on unauthenticated `/healthz`.
+- `LIFEOS/PULSE/modules/workflows.ts` — rebased onto v10.0.311.1; surgical hook-in to `lib/DaguWorkflows.ts` merging read-only `lifeos-*` Dagu DAGs into `inventory()`, `/api/workflows/summary`, `/api/workflows/activity`, and `/api/workflows/live` while refusing writes (`403`) on Dagu-owned records.
 - `LIFEOS/PULSE/VoiceServer/voice.ts` — rebased onto v10.0.311.1 ElevenLabs module; surgical hook-in to `local-speech.ts` for PipeWire player ordering, local `:21080` WAV fallback when `ELEVENLABS_API_KEY` is absent, and honest `/voice/health` (`voice_system: "local-speech"`, `speech_endpoint`).
 - `LIFEOS/PULSE/Observability/observability.ts` — rebased onto v10.0.311.1; surgical additions to `parseCurrentDomains()` (unified-TELOS `- **Domain:**` bullet fallback + intro Overview) and `readHealthJournal()` (signed `-3..+3`, zero refused, honoring `e.day` attribution).
 
 ### Signed ±3 State / Mood Protocol & UI (8 shadowed stock files)
 
-- `LIFEOS/TOOLS/State.ts` — rebased onto v10.0.311.1 (preserves custom `loadRoster`, `dimsOfKind`, `nudgedDims`, `habitTargets`, and `syncAffirmationStreak`); enforces the single signed `±3` scale (zero refused), 13-dim protocol roster including `SC` ("sleep quality", `SLQAL`, `freshH: 18`), `moodTableMarkdown()`, `--review evening|morning` day attribution (`e.day`), and idempotent `migrateScale()`.
+- `LIFEOS/TOOLS/State.ts` — rebased onto v10.0.311.1 (preserves custom `loadRoster`, `dimsOfKind`, `nudgedDims`, `habitTargets`, and `syncAffirmationStreak`); enforces the single signed `±3` scale (zero refused), 13-dim protocol roster including `SC` ("sleep quality", `SLQAL`, `freshH: 18`), `moodTableMarkdown()`, `--review evening|morning` day attribution (`e.day`), `--note <text>` verbatim note flag (`parseLogArgs`/`attachExplicitNote`), and idempotent `migrateScale()`.
 - `LIFEOS/PULSE/modules/today.ts` — rebased onto v10.0.311.1; sets `MOOD_ORDER` to protocol order (+ `SC`) and validates `checkinEntry()` on signed integers `-3..-1 / +1..+3`.
 - `LIFEOS/PULSE/Observability/src/app/today/strip.tsx` — rebased onto v10.0.311.1 (replaces retired `today/page.tsx`); renders signed `Pips`, `[-3, -2, -1, 1, 2, 3]` check-in buttons, and `/±3` values in `StateControl`. Requires `bun run export` in `LIFEOS/PULSE/Observability/` after apply.
 - `LIFEOS/PULSE/Observability/src/app/health/TrendBoard.tsx` — rebased onto v10.0.311.1 (replaces moved `components/health/TrendBoard.tsx`); plots `JournalCard` on `domain: [-3, 3]` with `ReferenceLine y={0}`, `/±3` headlines, and signed summary notes. Requires `bun run export` after apply.
@@ -49,20 +54,25 @@ Behavior suites live in `tests/`: `make bridge-test` runs hermetic `tests/overla
 - `LIFEOS/TOOLS/HarvestExecutor.ts` — rebased onto v10.0.311.1; 3-line `process.env.LIFEOS_BRIDGE = "1"` opt-in.
 - `LIFEOS/TOOLS/MemoryReviewer.ts` — rebased onto v10.0.311.1; `process.env.LIFEOS_BRIDGE = "1"` + `loadReviewModel()` (`USER/CONFIG/memory-review.json` `review_model` pin) wired to all three `inferenceCall` sites (initial, parse-retry, and v10 consolidation-retry).
 - `LIFEOS/TOOLS/Inference.ts` — rebased onto v10.0.311.1; 4-line exact-match `verifyExecutedModel()` guard so deliberate concrete pins (`provider/<id>`) do not log false downgrades.
-- `skills/Prioritize/Tools/Prioritize.ts` — rebased onto v10.0.311.1; drops hardcoded `vendor: "openai", allowVendorFallback: false` in favor of `Inference.ts`'s vendor chain plus optional `cfg.vendor` pin.
+- `skills/Prioritize/Tools/Prioritize.ts` — rebased onto v10.0.311.1; drops hardcoded `vendor: "openai", allowVendorFallback: false` in favor of `Inference.ts`'s vendor chain plus optional `cfg.vendor` pin, and attaches `pulseAuthHeaders()` when calling Pulse `:31337`.
 
 ### Local STT Transcription (2 shadowed stock files)
 
 - `LIFEOS/TOOLS/ExtractTranscript.ts` — rebased onto v10.0.311.1 (preserving v10 `--language`); delegates HTTP transcription to `lib/LocalTranscribe.ts` with no `openai` SDK dependency.
 - `LIFEOS/TOOLS/SplitAndTranscribe.ts` — rebased onto v10.0.311.1 (preserving v10 `--language` + `hasPosixModes()`); delegates chunk transcription to `lib/LocalTranscribe.ts`.
 
-### SessionTree & VIGIL (2 shadowed stock files — down from 8)
+### SessionTree & VIGIL (5 shadowed stock files)
 
 - `LIFEOS/TOOLS/SessionTree.ts` — rebased onto v10.0.311.1 (which absorbed Linux `ps` support upstream); retains only `PI_SESSION_ID` env-tag matching, `omp` harness matching in `selfChain`/`claudePidFor`, and `agent/sessions` transcript probing.
 - `LIFEOS/VIGIL/adapters/running.ts` — rebased onto v10.0.311.1 (`REPLAY`, `RexPane`, `TurnVerdict`); treats absent `STATE_DIR` as an empty read on hosts without an active SessionTree writer.
+- `LIFEOS/VIGIL/adapters/services.ts` — rebased onto v10.0.311.1; 3-line Linux hook-in delegating to `lib/MyPaiAdapters.ts` (`GET :22085/v1/mypai`) when `PRINCIPAL_GATEWAY_TOKEN` is set.
+- `LIFEOS/VIGIL/adapters/services_exit.ts` — rebased onto v10.0.311.1; 3-line Linux hook-in delegating to `lib/MyPaiAdapters.ts` (`GET :22085/v1/mypai`) when `PRINCIPAL_GATEWAY_TOKEN` is set.
+- `LIFEOS/VIGIL/adapters/workflows.ts` — rebased onto v10.0.311.1; 3-line hook-in merging `lib/MyPaiAdapters.ts` (`GET :22085/v1/workflows/dags?prefix=lifeos-`) into the Vigil workflow snapshot when `PRINCIPAL_GATEWAY_TOKEN` is set.
 - *Retired VIGIL adapters on this Linux/omp install (unshadowed stock):* `achilles.ts`, `jobs.ts`, `overage.ts`, `socrates.ts`, `work.ts`, `workers.ts` have no active producers on this install and are kept stock rather than carrying comment-only shadow forks.
 
-### Security, Evals, Diagnostics, TELOS, Rules & Installer (7 shadowed stock files)
+### Security, Evals, Diagnostics, TELOS, Rules & Installer (8 shadowed stock files)
+
+- `LIFEOS/TOOLS/Doctor.ts` — rebased onto v10.0.311.1; updates the `voice` capability probe to detect and verify local `:21080/healthz` TTS (`voice.initialized: true` / `backends.tts`) when `ELEVENLABS_API_KEY` is absent while preserving ElevenLabs checks when configured.
 
 - `LIFEOS/TOOLS/SecretCanary.ts` — rebased onto v10.0.311.1; replaces inline `"--append-system-prompt", jobSystemPrompt()` in both `JOB_DEFAULT` and `JOB_ALLOW` doors with `"--append-system-prompt-file", jobSystemPromptFile()` (writing a `0600` temp file cleaned up via `Launch.cleanup` and on process exit, preventing Linux `E2BIG` on >131,072 B prompts), tunes the 3 false-alarm patterns in `bypassCheck()`'s `mentions` list, adds `resolveCaseTimeoutMs()` (`SECRET_CANARY_CASE_TIMEOUT_MS`, default `240_000`) + clean `SIGTERM` → `SIGKILL` timeout watchdog, and hardens `refusalSource()`/`readTrace()` for local `claude-shim` runs (`judge_job_prompt_webfetch`).
 - `skills/Assay/Tools/EvalRunner.ts` — rebased onto v10.0.311.1; adds `resolveEvalConcurrency()` honoring positive-integer `EVAL_CONCURRENCY` (default `8` upstream-compatible; exported as `1` in `mypai.yml` and eval DAGs to serialize suites cleanly against single-slot Strata `:20080`).
