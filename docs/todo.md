@@ -38,6 +38,11 @@ Next phase candidates will be promoted from the parked list below via `/grill-me
 
 
 - **A2A (Agent-to-Agent Protocol):** Agent Card (`/.well-known/agent.json`) and JSON-RPC/SSE task bridge on `:22085` — revisit once a concrete external A2A peer/client use case exists.
+- **Work Board: cloud-build liveness + plan/story visibility & editing (observed 2026-12-22, WK-d350):**
+    - Suspected root cause of repeated `build-cloud` failures: the `agy` runner is not actually running/usable, so `execute_build` sits idle and dies at the agy print timeout (`rc=3`, `DEADLINE_EXCEEDED` after 5m). Add a pre-dispatch runner liveness probe (fail fast with an explicit "runner unavailable" stage error instead of burning a 5m timeout), plus a Doctor/health check for headless-agy availability.
+    - Board UI gap: cards in `planned`/`building` show no planned story — surface the plan artifact (`PL-…`) read-only in `BoardCardDetailModal`.
+    - No way to edit/change the plan from the board view — expose the existing `/board changes <id> <feedback>` (request-changes) and replan routes as UI actions on the card.
+    - Stage failure + automatic retry invisible in the board view: `stage_failed` / re-authorized retry events exist in card events but render nothing. Show a failure/retry badge on the card (last stage error, retry count, current run link to Dagu).
 - **MkDocs → Zensical Migration:** Material for MkDocs EOL is **May 5, 2027**. Phase 14 keeps Material for MkDocs with `mkdocs build --strict` (`0` warnings, unused `include-markdown` dropped); Zensical cutover remains parked closer to EOL.
 - **`Cloudflare/clef-2` RAM-Offloaded Decision-Model Spike:** 57B MoE (~3B active, ~32–35 GiB RAM/VRAM quantized) — revisit only if `Nanbeige4.3-3B` structured JSON judging proves insufficient and `llama.cpp` supports its classification head cleanly.
 - **Optional AUR Builds & Model Benchmarks (only if pulled by future voice/model work):**
