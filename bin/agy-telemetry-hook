@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# agy-telemetry-hook - Fail-silent Stop-hook telemetry emitter for interactive Antigravity sessions.
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+XDG_DATA="${XDG_DATA_HOME:-${HOME}/.local/share}"
+
+EXTRA_PYTHONPATH=""
+for candidate in "${XDG_DATA}/mypai/src" "/usr/share/mypai/src" "${REPO_ROOT}/src"; do
+    if [[ -d "${candidate}/mypai" ]]; then
+        EXTRA_PYTHONPATH="${EXTRA_PYTHONPATH:+${EXTRA_PYTHONPATH}:}${candidate}"
+    fi
+done
+
+if [[ -n "${EXTRA_PYTHONPATH}" ]]; then
+    export PYTHONPATH="${EXTRA_PYTHONPATH}${PYTHONPATH:+:${PYTHONPATH}}"
+fi
+
+python3 -m mypai.cli.agy_telemetry "$@" >/dev/null 2>&1 || true
+exit 0

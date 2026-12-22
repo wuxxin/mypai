@@ -1,0 +1,11 @@
+{
+  "mypai-telemetry": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "agy-telemetry-hook",
+        "timeout": 5
+      }
+    ]
+  }
+}
