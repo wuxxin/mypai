@@ -4,13 +4,22 @@
 from __future__ import annotations
 
 import json
+import math
 import os
+import re
+import signal
 import sys
 import tempfile
+import threading
+import urllib.error
+import urllib.parse
+import urllib.request
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from types import FrameType
+from typing import Any, Literal
 
 from mypai.cli.shim_common import (
     CLOUD_PROVIDERS,
@@ -71,6 +80,16 @@ BRIDGE_REQUEST_ENV = "LIFEOS_BRIDGE"
 BRIDGE_PATH_ENV = "LIFEOS_BRIDGE_EXTENSION"
 DEFAULT_BRIDGE_EXTENSION = "~/.omp/agent/extensions/OmpHooksBridge.ts"
 TRUTHY_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
+FALSY_VALUES: frozenset[str] = frozenset({"0", "false", "no", "off"})
+
+# Direct fast-path to local-router for tool-less, bridge-less, image-less one-shot calls.
+# Avoids spawning `omp -p` (which adds ~350 tokens of coding-agent workspace boilerplate that
+# causes local-tiny utility models to hallucinate fake tool calls).
+DIRECT_FAST_PATH_ENV = "LIFEOS_CLAUDE_SHIM_DIRECT"
+LOCAL_ROUTER_URL_ENV = "LOCAL_ROUTER_URL"
+DEFAULT_LOCAL_ROUTER_URL = "http://127.0.0.1:21080"
+DEFAULT_DIRECT_TIMEOUT_SECONDS = 300.0
+_LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 
 # Claude Code gives every run a session id and its hooks key state files on it. The bridge
 # reads OMP_SESSION_ID; without one it reports the literal "omp"/"unknown" and LifeOS writes
@@ -170,6 +189,10 @@ class CliConfig:
     agent_name: str = ""
     source: str | None = None
     parent_call_id: str | None = None
+    max_tokens: int | None = None
+    temperature: float | None = None
+    timeout_seconds: float | None = None
+    validation_errors: list[str] = field(default_factory=list)
     positional_args: list[str] = field(default_factory=list)
     show_help: bool = False
     show_version: bool = False
@@ -199,6 +222,9 @@ Options:
   --disallowedTools <tools>                 Disallowed tools list
   --source <str>                            Provenance source label
   --parent-call-id <id>                     Parent turn telemetry call ID
+  --max-tokens <int>                        Maximum output tokens (direct fast-path)
+  --temperature <float>                     Sampling temperature (direct fast-path)
+  --timeout <sec>                           HTTP timeout in seconds (direct fast-path, default: 300)
   -h, --help                                Show this help message and exit
   -v, --version                             Show version and exit
 
@@ -207,6 +233,9 @@ Environment:
   LIFEOS_TOOLS_HAIKU_MODEL                  Optional local provider/model for tool-less haiku-tier calls
                                             (--tools "" or --tools none); cloud prefixes rejected fail-closed
   LIFEOS_TOOLS_MODEL_EFFORT                 Effort override (overrides --effort)
+  LIFEOS_CLAUDE_SHIM_DIRECT                 Set to 0/false/no/off to disable the direct :21080 fast-path
+                                            for tool-less, bridge-less, image-less calls (default: 1)
+  LOCAL_ROUTER_URL                          Loopback base URL for local-router (default: http://127.0.0.1:21080)
   LIFEOS_BRIDGE=1                           Load the LifeOS hook bridge for this run (-e);
                                             hooks fire only for calls that opt in
   LIFEOS_BRIDGE_EXTENSION                   Bridge path (default ~/.omp/agent/extensions/OmpHooksBridge.ts)"""
@@ -247,6 +276,49 @@ def _apply_value_flag(config: CliConfig, flag: str, value: str) -> None:
         config.source = value.strip() or None
     elif flag == "--parent-call-id":
         config.parent_call_id = value.strip() or None
+    elif flag == "--max-tokens":
+        raw = value.strip()
+        try:
+            parsed_int = int(raw)
+        except ValueError:
+            config.validation_errors.append(
+                f"Invalid --max-tokens {value!r}: expected positive integer"
+            )
+        else:
+            if parsed_int <= 0:
+                config.validation_errors.append(
+                    f"Invalid --max-tokens {value!r}: must be a positive integer"
+                )
+            else:
+                config.max_tokens = parsed_int
+    elif flag == "--temperature":
+        raw = value.strip()
+        try:
+            parsed_float = float(raw)
+        except ValueError:
+            config.validation_errors.append(
+                f"Invalid --temperature {value!r}: expected finite float"
+            )
+        else:
+            if not math.isfinite(parsed_float):
+                config.validation_errors.append(
+                    f"Invalid --temperature {value!r}: expected finite float"
+                )
+            else:
+                config.temperature = parsed_float
+    elif flag == "--timeout":
+        raw = value.strip()
+        try:
+            parsed_timeout = float(raw)
+        except ValueError:
+            config.validation_errors.append(
+                f"Invalid --timeout {value!r}: expected positive number"
+            )
+        else:
+            if not math.isfinite(parsed_timeout) or parsed_timeout <= 0:
+                config.validation_errors.append(f"Invalid --timeout {value!r}: must be > 0")
+            else:
+                config.timeout_seconds = parsed_timeout
 
 
 def parse_args(argv: list[str], *, stdin_is_tty: bool = True) -> CliConfig:
@@ -632,18 +704,73 @@ def format_stream_json_success(
     ]
 
 
+def classify_error_status(err: str, *, status_code: int | None = None) -> int:
+    """Resolve an HTTP-style ``api_error_status`` for *err* without misclassifying 4xx as 500."""
+    if status_code is not None and 100 <= status_code <= 599:
+        return status_code
+    low = (err or "").lower()
+    http_match = re.search(r"\b(?:http|status)\s*[:=]?\s*([45]\d\d)\b", low)
+    if http_match:
+        return int(http_match.group(1))
+    if any(
+        needle in low
+        for needle in (
+            "not found",
+            "does not exist",
+            "unknown model",
+            "no such model",
+            "model_not_found",
+        )
+    ):
+        return 404
+    if any(
+        needle in low
+        for needle in (
+            "unsupported",
+            "invalid",
+            "bad request",
+            "no prompt provided",
+            "missing base64",
+            "expected json object",
+            "must be",
+        )
+    ):
+        return 400
+    if any(needle in low for needle in ("unauthorized", "authentication", "invalid api key")):
+        return 401
+    if "forbidden" in low:
+        return 403
+    if any(needle in low for needle in ("rate limit", "too many requests")):
+        return 429
+    if any(needle in low for needle in ("timed out", "timeout", "deadline exceeded")):
+        return 504
+    if any(
+        needle in low
+        for needle in (
+            "unreachable",
+            "connection refused",
+            "service unavailable",
+            "failed to reach",
+        )
+    ):
+        return 503
+    return 500
+
+
 def emit_error(
     output_format: str,
     err: str,
     *,
     model_name: str = DEFAULT_MODEL,
     session_id: str | None = None,
+    status_code: int | None = None,
 ) -> int:
+    resolved_status = classify_error_status(err, status_code=status_code)
     if output_format == "json":
         envelope = {
             "type": "error",
             "is_error": True,
-            "api_error_status": 500,
+            "api_error_status": resolved_status,
             "result": err,
             "error": err,
         }
@@ -662,7 +789,7 @@ def emit_error(
             "subtype": "error_during_execution",
             "session_id": sid,
             "is_error": True,
-            "api_error_status": 500,
+            "api_error_status": resolved_status,
             "result": err,
             "error": err,
         }
@@ -671,6 +798,365 @@ def emit_error(
     else:
         print(err, file=sys.stderr)
     return 1
+
+
+class _SignalTerminated(BaseException):
+    """Raised by the main-thread signal handler to interrupt direct HTTP calls cleanly."""
+
+    def __init__(self, signum: int) -> None:
+        super().__init__(f"Terminated by signal {signum}")
+        self.signum = signum
+
+
+@dataclass
+class DirectRunResult:
+    parsed: ParsedOmpResult
+    ok: bool
+    status_code: int
+    cancelled: bool = False
+    error_message: str = ""
+
+
+def is_direct_fast_path_enabled(environ: Mapping[str, str] | None = None) -> bool:
+    """Return True unless ``LIFEOS_CLAUDE_SHIM_DIRECT`` is explicitly disabled."""
+    env = os.environ if environ is None else environ
+    return (env.get(DIRECT_FAST_PATH_ENV, "1") or "").strip().lower() not in FALSY_VALUES
+
+
+def should_use_direct_fast_path(
+    *,
+    tool_args: list[str],
+    bridge_extension: str | None,
+    attachment_args: list[str],
+    environ: Mapping[str, str] | None = None,
+) -> bool:
+    """Return True when the call can hit local-router directly without spawning ``omp``."""
+    return (
+        tool_args == ["--no-tools"]
+        and bridge_extension is None
+        and not attachment_args
+        and is_direct_fast_path_enabled(environ)
+    )
+
+
+def resolve_local_router_url(environ: Mapping[str, str] | None = None) -> str:
+    """Return loopback ``LOCAL_ROUTER_URL`` (without trailing ``/v1``) or default ``http://127.0.0.1:21080``."""
+    env = os.environ if environ is None else environ
+    raw = (env.get(LOCAL_ROUTER_URL_ENV) or "").strip()
+    if not raw:
+        return DEFAULT_LOCAL_ROUTER_URL
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+        port = parsed.port
+    except ValueError:
+        return DEFAULT_LOCAL_ROUTER_URL
+
+    if parsed.scheme.lower() not in ("http", "https"):
+        return DEFAULT_LOCAL_ROUTER_URL
+    if parsed.username is not None or parsed.password is not None:
+        return DEFAULT_LOCAL_ROUTER_URL
+    if parsed.query or parsed.fragment:
+        return DEFAULT_LOCAL_ROUTER_URL
+    host = (parsed.hostname or "").lower()
+    if host not in _LOOPBACK_HOSTS:
+        return DEFAULT_LOCAL_ROUTER_URL
+    if port is not None and port <= 0:
+        return DEFAULT_LOCAL_ROUTER_URL
+
+    path = parsed.path.rstrip("/")
+    if path.endswith("/v1"):
+        path = path[:-3].rstrip("/")
+    return f"{parsed.scheme.lower()}://{parsed.netloc}{path}"
+
+
+def strip_local_provider_prefix(model_id: str) -> str:
+    """Strip a local ``provider/`` prefix for the OpenAI wire ``model`` field."""
+    cleaned = (model_id or "").strip()
+    if "/" in cleaned:
+        _, leaf = cleaned.split("/", 1)
+        if leaf.strip():
+            return leaf.strip()
+    return cleaned
+
+
+def resolve_direct_system_prompt(config: CliConfig) -> str:
+    """Assemble the clean system message for direct fast-path calls (zero workspace boilerplate)."""
+    if config.system_prompt_file is not None:
+        text = _read_prompt_file(config.system_prompt_file, "system-prompt-file")
+        base = text if text else MINIMAL_SYSTEM_PROMPT
+    elif config.system_prompt is not None:
+        base = config.system_prompt if config.system_prompt else MINIMAL_SYSTEM_PROMPT
+    else:
+        base = MINIMAL_SYSTEM_PROMPT
+
+    if config.append_system_prompt_file is not None:
+        append_text = _read_prompt_file(
+            config.append_system_prompt_file, "append-system-prompt-file"
+        )
+    elif config.append_system_prompt:
+        append_text = config.append_system_prompt
+    else:
+        append_text = ""
+
+    return f"{base}\n\n{append_text}" if append_text else base
+
+
+def _to_nonneg_int(val: Any) -> int:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return 0
+    return max(0, int(val))
+
+
+def parse_chat_completion_response(payload: Any, canonical_model: str) -> ParsedOmpResult:
+    """Parse an OpenAI ``chat.completions`` JSON object into ``ParsedOmpResult``."""
+    if not isinstance(payload, dict):
+        return ParsedOmpResult(
+            assistant_text="",
+            model_name=canonical_model,
+            stop_reason="error",
+            found_assistant=False,
+            error_message="Local router returned unexpected non-object JSON response",
+            usage=TokenUsage(),
+        )
+
+    usage = TokenUsage()
+    raw_usage = payload.get("usage")
+    if isinstance(raw_usage, dict):
+        details = raw_usage.get("prompt_tokens_details")
+        cached = 0
+        if isinstance(details, dict):
+            cached = _to_nonneg_int(details.get("cached_tokens", 0))
+        if cached == 0:
+            cached = _to_nonneg_int(
+                raw_usage.get("cached_tokens", raw_usage.get("cache_read_input_tokens", 0))
+            )
+        usage.input_tokens = _to_nonneg_int(
+            raw_usage.get("prompt_tokens", raw_usage.get("input_tokens", 0))
+        )
+        usage.cache_read_input_tokens = cached
+        usage.cache_creation_input_tokens = _to_nonneg_int(
+            raw_usage.get("cache_creation_input_tokens", 0)
+        )
+        usage.output_tokens = _to_nonneg_int(
+            raw_usage.get("completion_tokens", raw_usage.get("output_tokens", 0))
+        )
+
+    choices = payload.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        return ParsedOmpResult(
+            assistant_text="",
+            model_name=canonical_model,
+            stop_reason="error",
+            found_assistant=False,
+            error_message="Local router response missing choices",
+            usage=usage,
+        )
+
+    choice = choices[0]
+    msg = choice.get("message")
+    assistant_text = ""
+    found_assistant = False
+    if isinstance(msg, dict):
+        content = msg.get("content")
+        if isinstance(content, str):
+            assistant_text = content
+            found_assistant = True
+        elif isinstance(content, list):
+            parts = [
+                str(part.get("text", ""))
+                for part in content
+                if isinstance(part, dict) and part.get("type") == "text"
+            ]
+            if parts:
+                assistant_text = "".join(parts)
+                found_assistant = True
+
+    raw_finish = choice.get("finish_reason")
+    if isinstance(raw_finish, str) and raw_finish:
+        if raw_finish == "tool_calls":
+            stop_reason = "tool_use"
+        else:
+            stop_reason = STOP_REASON_MAP.get(raw_finish, raw_finish)
+    else:
+        stop_reason = "end_turn"
+
+    return ParsedOmpResult(
+        assistant_text=assistant_text,
+        model_name=canonical_model,
+        stop_reason=stop_reason,
+        found_assistant=found_assistant,
+        error_message="",
+        usage=usage,
+    )
+
+
+def _extract_http_error_detail(raw_body: str, fallback_reason: str) -> str:
+    text = raw_body.strip()
+    if text:
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            return text[:300]
+        if isinstance(parsed, dict):
+            err_obj = parsed.get("error")
+            if isinstance(err_obj, dict):
+                msg = err_obj.get("message")
+                if isinstance(msg, str) and msg.strip():
+                    return msg.strip()[:300]
+            elif isinstance(err_obj, str) and err_obj.strip():
+                return err_obj.strip()[:300]
+            detail = parsed.get("detail")
+            if isinstance(detail, str) and detail.strip():
+                return detail.strip()[:300]
+        return text[:300]
+    return fallback_reason or "HTTP error"
+
+
+def run_direct_router(
+    *,
+    target_model: str,
+    target_effort: str,
+    system_prompt: str,
+    prompt_text: str,
+    max_tokens: int | None = None,
+    temperature: float | None = None,
+    timeout_seconds: float | None = None,
+    call_id: str | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> DirectRunResult:
+    """Invoke local-router ``/v1/chat/completions`` directly via stdlib urllib (no proxy, loopback-only)."""
+    router_base = resolve_local_router_url(environ)
+    endpoint = f"{router_base}/v1/chat/completions"
+    effective_timeout = (
+        timeout_seconds if timeout_seconds is not None else DEFAULT_DIRECT_TIMEOUT_SECONDS
+    )
+
+    body: dict[str, Any] = {
+        "model": strip_local_provider_prefix(target_model),
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": prompt_text},
+        ],
+    }
+    if target_effort == "off":
+        body["reasoning_budget"] = 0
+    if max_tokens is not None:
+        body["max_tokens"] = max_tokens
+    if temperature is not None:
+        body["temperature"] = temperature
+
+    headers: dict[str, str] = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "X-Client-Id": LIFEOS_ROUTER_CLIENT_ID,
+    }
+    if call_id:
+        headers["X-MyPAI-Call-Id"] = call_id
+
+    raw_body = json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(endpoint, data=raw_body, method="POST", headers=headers)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    empty_error = ParsedOmpResult(
+        assistant_text="",
+        model_name=target_model,
+        stop_reason="error",
+        found_assistant=False,
+        error_message="",
+        usage=TokenUsage(),
+    )
+
+    def _on_signal(signum: int, _frame: FrameType | None) -> None:
+        raise _SignalTerminated(signum)
+
+    install_signals = threading.current_thread() is threading.main_thread()
+    prev_sigterm = signal.getsignal(signal.SIGTERM) if install_signals else None
+    prev_sigint = signal.getsignal(signal.SIGINT) if install_signals else None
+    if install_signals:
+        signal.signal(signal.SIGTERM, _on_signal)
+        signal.signal(signal.SIGINT, _on_signal)
+
+    try:
+        with opener.open(req, timeout=effective_timeout) as resp:
+            resp_bytes = resp.read()
+        data = json.loads(resp_bytes.decode("utf-8", errors="replace"))
+    except _SignalTerminated as sig:
+        msg = f"Terminated by signal {sig.signum}"
+        return DirectRunResult(
+            parsed=ParsedOmpResult(
+                assistant_text="",
+                model_name=target_model,
+                stop_reason="aborted",
+                found_assistant=False,
+                error_message=msg,
+                usage=TokenUsage(),
+            ),
+            ok=False,
+            status_code=499,
+            cancelled=True,
+            error_message=msg,
+        )
+    except urllib.error.HTTPError as exc:
+        try:
+            err_body = exc.read().decode("utf-8", errors="replace")
+        except Exception:
+            err_body = ""
+        detail = _extract_http_error_detail(err_body, str(exc.reason))
+        msg = f"Local router returned HTTP {exc.code}: {detail}"
+        empty_error.error_message = msg
+        return DirectRunResult(
+            parsed=empty_error,
+            ok=False,
+            status_code=int(exc.code),
+            error_message=msg,
+        )
+    except TimeoutError as exc:
+        msg = f"Local router request timed out after {effective_timeout:g}s: {exc}"
+        empty_error.error_message = msg
+        return DirectRunResult(
+            parsed=empty_error,
+            ok=False,
+            status_code=504,
+            error_message=msg,
+        )
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, TimeoutError):
+            msg = f"Local router request timed out after {effective_timeout:g}s: {exc.reason}"
+            code = 504
+        else:
+            msg = f"Failed to reach local router ({endpoint}): {exc.reason}"
+            code = 503
+        empty_error.error_message = msg
+        return DirectRunResult(
+            parsed=empty_error,
+            ok=False,
+            status_code=code,
+            error_message=msg,
+        )
+    except (ValueError, json.JSONDecodeError) as exc:
+        msg = f"Local router returned invalid JSON: {exc}"
+        empty_error.error_message = msg
+        return DirectRunResult(
+            parsed=empty_error,
+            ok=False,
+            status_code=502,
+            error_message=msg,
+        )
+    finally:
+        if install_signals:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+            signal.signal(signal.SIGINT, prev_sigint)
+
+    parsed = parse_chat_completion_response(data, target_model)
+    if parsed.stop_reason == "error" or (not parsed.found_assistant and not parsed.assistant_text):
+        msg = parsed.error_message or "Local router returned empty assistant response"
+        return DirectRunResult(
+            parsed=parsed,
+            ok=False,
+            status_code=502,
+            error_message=msg,
+        )
+    return DirectRunResult(parsed=parsed, ok=True, status_code=200)
 
 
 def build_omp_command(
@@ -715,18 +1201,28 @@ def main(argv: list[str] | None = None) -> int:
         return emit_error(
             "text",
             f"Unsupported --output-format: {config.output_format}",
+            status_code=400,
         )
 
     if config.input_format not in VALID_INPUT_FORMATS:
         return emit_error(
             config.output_format,
             f"Unsupported --input-format: {config.input_format}",
+            status_code=400,
+        )
+
+    if config.validation_errors:
+        return emit_error(
+            config.output_format,
+            config.validation_errors[0],
+            status_code=400,
         )
 
     tools_disabled = config.tools_flag is not None and _is_disabled_tool_spec(config.tools_flag)
     target_model = resolve_model(config.cli_model, tools_disabled=tools_disabled)
     target_effort = resolve_effort(config.cli_effort, model=target_model)
     tool_args = resolve_tool_args(config.tools_flag, config.allowed_tools, config.disallowed_tools)
+    bridge_extension = resolve_bridge_extension()
 
     stdin_text = "" if stdin_is_tty else sys.stdin.read()
     sid = config.session_id or new_session_id()
@@ -745,76 +1241,157 @@ def main(argv: list[str] | None = None) -> int:
         },
     )
 
+    telemetry_started = False
+    telemetry_finished = False
     try:
         with tempfile.TemporaryDirectory(prefix="claude-shim-") as tmp:
             temp_dir = Path(tmp)
-            prompt_flags = resolve_prompt_flags(config, temp_dir, tools_disabled=tools_disabled)
             prompt_text, attachment_args = prepare_prompt(config, stdin_text, temp_dir)
-            omp_bin = find_omp_binary()
-            if not omp_bin:
-                return emit_error(
-                    config.output_format,
-                    "omp executable not found on PATH",
-                    model_name=target_model,
-                )
-            # Opt-in hook bridge + a session id unified across omp (--session-id) and bridge env.
-            bridge_extension = resolve_bridge_extension()
-            child_env = child_environment(sid, call_id=telemetry.call_id)
-            cmd = build_omp_command(
-                omp_bin,
-                target_model,
-                target_effort,
-                tool_args,
-                prompt_flags,
-                attachment_args,
-                bridge_extension,
-                session_id=sid,
-                agent_name=config.agent_name or None,
+            use_direct = should_use_direct_fast_path(
+                tool_args=tool_args,
+                bridge_extension=bridge_extension,
+                attachment_args=attachment_args,
             )
-            telemetry.start()
-            run_res = run_omp(cmd, prompt_text, child_env)
-    except ShimError as exc:
-        return emit_error(config.output_format, str(exc), model_name=target_model)
 
-    parsed = parse_omp_events(run_res.stdout, target_model)
-    stderr_text = run_res.stderr.strip()
+            if use_direct:
+                direct_system_prompt = resolve_direct_system_prompt(config)
+                telemetry.metadata["transport"] = "direct"
+                telemetry.start()
+                telemetry_started = True
+                direct_res = run_direct_router(
+                    target_model=target_model,
+                    target_effort=target_effort,
+                    system_prompt=direct_system_prompt,
+                    prompt_text=prompt_text,
+                    max_tokens=config.max_tokens,
+                    temperature=config.temperature,
+                    timeout_seconds=config.timeout_seconds,
+                    call_id=telemetry.call_id,
+                )
+                parsed = direct_res.parsed
+                failed = (
+                    not direct_res.ok
+                    or parsed.stop_reason in ("error", "aborted")
+                    or (not parsed.found_assistant and not parsed.assistant_text)
+                )
+                if failed:
+                    err = (
+                        direct_res.error_message
+                        or parsed.error_message
+                        or "Local router returned empty assistant response"
+                    )
+                    status: Literal["error", "cancelled"] = (
+                        "cancelled"
+                        if direct_res.cancelled or parsed.stop_reason == "aborted"
+                        else "error"
+                    )
+                    err_status = (
+                        direct_res.status_code
+                        if not direct_res.ok
+                        else (499 if status == "cancelled" else 502)
+                    )
+                    telemetry.finish(
+                        status=status,
+                        model=parsed.model_name,
+                        input_tokens=parsed.usage.input_tokens,
+                        cached_input_tokens=parsed.usage.cache_read_input_tokens,
+                        output_tokens=parsed.usage.output_tokens,
+                        error_summary=err,
+                    )
+                    telemetry_finished = True
+                    return emit_error(
+                        config.output_format,
+                        err,
+                        model_name=parsed.model_name,
+                        session_id=sid,
+                        status_code=err_status,
+                    )
+            else:
+                prompt_flags = resolve_prompt_flags(config, temp_dir, tools_disabled=tools_disabled)
+                omp_bin = find_omp_binary()
+                if not omp_bin:
+                    return emit_error(
+                        config.output_format,
+                        "omp executable not found on PATH",
+                        model_name=target_model,
+                        session_id=sid,
+                        status_code=500,
+                    )
+                # Opt-in hook bridge + a session id unified across omp (--session-id) and bridge env.
+                child_env = child_environment(sid, call_id=telemetry.call_id)
+                cmd = build_omp_command(
+                    omp_bin,
+                    target_model,
+                    target_effort,
+                    tool_args,
+                    prompt_flags,
+                    attachment_args,
+                    bridge_extension,
+                    session_id=sid,
+                    agent_name=config.agent_name or None,
+                )
+                telemetry.metadata["transport"] = "omp"
+                telemetry.start()
+                telemetry_started = True
+                run_res = run_omp(cmd, prompt_text, child_env)
+                parsed = parse_omp_events(run_res.stdout, target_model)
+                stderr_text = run_res.stderr.strip()
 
-    failed = (
-        run_res.returncode != 0
-        or parsed.stop_reason in ("error", "aborted")
-        or (not parsed.found_assistant and not parsed.assistant_text)
-    )
-    if failed:
-        err = (
-            parsed.error_message
-            or stderr_text
-            or f"omp process failed with exit code {run_res.returncode}"
-        )
-        status = (
-            "cancelled" if run_res.returncode >= 128 or parsed.stop_reason == "aborted" else "error"
-        )
+                failed = (
+                    run_res.returncode != 0
+                    or parsed.stop_reason in ("error", "aborted")
+                    or (not parsed.found_assistant and not parsed.assistant_text)
+                )
+                if failed:
+                    err = (
+                        parsed.error_message
+                        or stderr_text
+                        or f"omp process failed with exit code {run_res.returncode}"
+                    )
+                    status = (
+                        "cancelled"
+                        if run_res.returncode >= 128 or parsed.stop_reason == "aborted"
+                        else "error"
+                    )
+                    telemetry.finish(
+                        status=status,
+                        model=parsed.model_name,
+                        input_tokens=parsed.usage.input_tokens,
+                        cached_input_tokens=parsed.usage.cache_read_input_tokens,
+                        output_tokens=parsed.usage.output_tokens,
+                        error_summary=err,
+                    )
+                    telemetry_finished = True
+                    return emit_error(
+                        config.output_format,
+                        err,
+                        model_name=parsed.model_name,
+                        session_id=sid,
+                        status_code=499 if status == "cancelled" else None,
+                    )
+
         telemetry.finish(
-            status=status,
+            status="done",
             model=parsed.model_name,
             input_tokens=parsed.usage.input_tokens,
             cached_input_tokens=parsed.usage.cache_read_input_tokens,
             output_tokens=parsed.usage.output_tokens,
-            error_summary=err,
         )
-        return emit_error(config.output_format, err, model_name=parsed.model_name)
-
-    telemetry.finish(
-        status="done",
-        model=parsed.model_name,
-        input_tokens=parsed.usage.input_tokens,
-        cached_input_tokens=parsed.usage.cache_read_input_tokens,
-        output_tokens=parsed.usage.output_tokens,
-    )
+        telemetry_finished = True
+    except ShimError as exc:
+        return emit_error(config.output_format, str(exc), model_name=target_model, session_id=sid)
+    finally:
+        if telemetry_started and not telemetry_finished:
+            telemetry.finish(
+                status="cancelled",
+                model=target_model,
+                error_summary="Interrupted before completion",
+            )
 
     if config.output_format == "text":
         print(parsed.assistant_text)
     elif config.output_format == "stream-json":
-        for line in format_stream_json_success(parsed):
+        for line in format_stream_json_success(parsed, session_id=sid):
             print(line)
     else:
         print(json.dumps(build_success_envelope(parsed)))
@@ -829,11 +1406,17 @@ __all__ = [
     "CLOUD_PROVIDERS",
     "CliConfig",
     "DEFAULT_BRIDGE_EXTENSION",
+    "DEFAULT_DIRECT_TIMEOUT_SECONDS",
     "DEFAULT_EFFORT",
+    "DEFAULT_LOCAL_ROUTER_URL",
     "DEFAULT_MODEL",
+    "DIRECT_FAST_PATH_ENV",
+    "DirectRunResult",
     "EFFORT_MAP",
+    "FALSY_VALUES",
     "HAIKU_MODEL_ENV",
     "IMAGE_MEDIA_EXT",
+    "LOCAL_ROUTER_URL_ENV",
     "MAX_INLINE_PROMPT_BYTES",
     "MINIMAL_SYSTEM_PROMPT",
     "OmpRunResult",
@@ -853,19 +1436,27 @@ __all__ = [
     "build_omp_command",
     "build_success_envelope",
     "child_environment",
+    "classify_error_status",
     "emit_error",
     "format_stream_json_success",
+    "is_direct_fast_path_enabled",
     "main",
     "new_session_id",
     "parse_args",
+    "parse_chat_completion_response",
     "parse_omp_events",
     "prepare_prompt",
     "resolve_bridge_extension",
+    "resolve_direct_system_prompt",
     "resolve_effort",
+    "resolve_local_router_url",
     "resolve_model",
     "resolve_prompt_flags",
     "resolve_tool_args",
+    "run_direct_router",
     "run_omp",
+    "should_use_direct_fast_path",
+    "strip_local_provider_prefix",
     "usage_text",
 ]
 

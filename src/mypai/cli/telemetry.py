@@ -23,6 +23,8 @@ PARENT_CALL_ID_ENV = "MYPAI_PARENT_CALL_ID"
 CALLER_SOURCE_ENV = "MYPAI_CALLER_SOURCE"
 CALLER_TYPE_ENV = "MYPAI_CALLER_TYPE"
 ROUTER_CLIENT_ID_ENV = "MYPAI_ROUTER_CLIENT_ID"
+TELEMETRY_DISABLE_ENV = "MYPAI_TELEMETRY_DISABLE"
+_TRUTHY_DISABLE_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 
 DEFAULT_TELEMETRY_TIMEOUT_SECONDS = 0.8
 MAX_TELEMETRY_TIMEOUT_SECONDS = 1.0
@@ -36,6 +38,12 @@ PostFn = Callable[[str, dict[str, Any], str, float], None]
 
 def _iso_utc_now() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def is_telemetry_disabled(environ: Mapping[str, str] | None = None) -> bool:
+    """Return True when ``MYPAI_TELEMETRY_DISABLE`` is set to a truthy value."""
+    env = os.environ if environ is None else environ
+    return (env.get(TELEMETRY_DISABLE_ENV) or "").strip().lower() in _TRUTHY_DISABLE_VALUES
 
 
 def resolve_parent_call_id(
@@ -140,6 +148,7 @@ class TurnTelemetry:
             self._token = (env.get("PRINCIPAL_GATEWAY_TOKEN") or "").strip()
         self._timeout: float = min(max(0.05, float(timeout_seconds)), MAX_TELEMETRY_TIMEOUT_SECONDS)
         self._post_fn: PostFn = post_fn or _default_post_turn
+        self._disabled: bool = is_telemetry_disabled(env)
 
         self.started_at: str = _iso_utc_now()
         self._started_monotonic: float = time.monotonic()
@@ -182,7 +191,7 @@ class TurnTelemetry:
         }
 
     def _dispatch(self, payload: dict[str, Any]) -> threading.Thread | None:
-        if not self._token:
+        if self._disabled or not self._token:
             return None
 
         def _send() -> None:
@@ -205,6 +214,8 @@ class TurnTelemetry:
         self.started_at = _iso_utc_now()
         self._started_monotonic = time.monotonic()
         payload = self._build_payload(status="running")
+        if self._disabled:
+            return payload
         self._dispatch(payload)
         return payload
 
@@ -245,6 +256,8 @@ class TurnTelemetry:
             error_summary=clean_err,
             finished_at=_iso_utc_now(),
         )
+        if self._disabled:
+            return payload
         thread = self._dispatch(payload)
         if thread is not None and join_timeout > 0:
             thread.join(timeout=min(join_timeout, MAX_TELEMETRY_TIMEOUT_SECONDS))

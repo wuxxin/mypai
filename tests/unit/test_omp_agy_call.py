@@ -111,6 +111,7 @@ def test_omp_call_source_parent_call_id_lifeos_client_id_and_telemetry(
         return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=payload + "\n", stderr="")
 
     monkeypatch.setattr(subprocess, "run", _fake_run)
+    monkeypatch.delenv("MYPAI_TELEMETRY_DISABLE", raising=False)
     monkeypatch.setenv("PRINCIPAL_GATEWAY_URL", f"http://127.0.0.1:{port}")
     monkeypatch.setenv("PRINCIPAL_GATEWAY_TOKEN", "tok-omp")
 
@@ -214,6 +215,7 @@ def test_agy_call_source_parent_call_id_and_telemetry(
         return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=payload + "\n", stderr="")
 
     monkeypatch.setattr(subprocess, "run", _fake_run)
+    monkeypatch.delenv("MYPAI_TELEMETRY_DISABLE", raising=False)
     monkeypatch.setenv("PRINCIPAL_GATEWAY_URL", f"http://127.0.0.1:{port}")
     monkeypatch.setenv("PRINCIPAL_GATEWAY_TOKEN", "tok-agy")
 

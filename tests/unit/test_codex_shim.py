@@ -147,6 +147,7 @@ print(json.dumps({{
 
     try:
         env = os.environ.copy()
+        env.pop("MYPAI_TELEMETRY_DISABLE", None)
         env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
         env["PI_OMP_PATH"] = str(bin_dir / "omp")
         env["LIFEOS_TOOLS_MODEL_NAME"] = "llama.cpp/qwen3.8-flash-next"

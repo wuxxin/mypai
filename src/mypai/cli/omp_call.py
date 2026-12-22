@@ -15,6 +15,7 @@ import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
 import yaml
 
@@ -547,6 +548,9 @@ def main(argv: list[str] | None = None) -> int:
             env["PI_CODING_AGENT_DIR"] = str(tmpdir)
             env["OMP_EPHEMERAL"] = "1"
             env["MYPAI_PRINCIPAL_ROUTING"] = "0"
+            if opts.ephemeral and not opts.lifeos:
+                # Non-LifeOS ephemeral runs must not fire LifeOS hooks via OmpHooksBridge.
+                env.setdefault("OMP_BRIDGE_DISABLE", "1")
 
             if prompt_text:
                 prompt_file = tmpdir / "append-system-prompt.md"
@@ -575,34 +579,53 @@ def main(argv: list[str] | None = None) -> int:
             if opts.workflow:
                 workflow_prompt, extra_flags = _resolve_workflow_prompt(opts)
                 cmd.extend(["-p", "--mode=json", *extra_flags])
+                telemetry_finished = False
                 telemetry.start()
-                proc = subprocess.run(
-                    cmd,
-                    input=workflow_prompt,
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                if opts.trace_file:
-                    trace_path = Path(opts.trace_file).expanduser()
-                    trace_path.parent.mkdir(parents=True, exist_ok=True)
-                    trace_path.write_text(proc.stdout, encoding="utf-8")
-                if proc.stderr:
-                    sys.stderr.write(proc.stderr)
-                parsed = parse_omp_events(proc.stdout, req_model or "")
-                telemetry.finish(
-                    status="done" if proc.returncode == 0 else "error",
-                    model=parsed.model_name or req_model,
-                    input_tokens=parsed.usage.input_tokens,
-                    cached_input_tokens=parsed.usage.cache_read_input_tokens,
-                    output_tokens=parsed.usage.output_tokens,
-                    error_summary=(
-                        parsed.error_message or proc.stderr.strip() or f"exit {proc.returncode}"
+                try:
+                    proc = subprocess.run(
+                        cmd,
+                        input=workflow_prompt,
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        check=False,
                     )
-                    if proc.returncode != 0
-                    else None,
-                )
+                    if opts.trace_file:
+                        trace_path = Path(opts.trace_file).expanduser()
+                        trace_path.parent.mkdir(parents=True, exist_ok=True)
+                        trace_path.write_text(proc.stdout, encoding="utf-8")
+                    if proc.stderr:
+                        sys.stderr.write(proc.stderr)
+                    parsed = parse_omp_events(proc.stdout, req_model or "")
+                    wf_status: Literal["done", "error", "cancelled"] = (
+                        "done"
+                        if proc.returncode == 0
+                        else (
+                            "cancelled"
+                            if proc.returncode >= 128 or proc.returncode < 0
+                            else "error"
+                        )
+                    )
+                    telemetry.finish(
+                        status=wf_status,
+                        model=parsed.model_name or req_model,
+                        input_tokens=parsed.usage.input_tokens,
+                        cached_input_tokens=parsed.usage.cache_read_input_tokens,
+                        output_tokens=parsed.usage.output_tokens,
+                        error_summary=(
+                            parsed.error_message or proc.stderr.strip() or f"exit {proc.returncode}"
+                        )
+                        if proc.returncode != 0
+                        else None,
+                    )
+                    telemetry_finished = True
+                finally:
+                    if not telemetry_finished:
+                        telemetry.finish(
+                            status="cancelled",
+                            model=req_model,
+                            error_summary="omp-call interrupted before completion",
+                        )
                 if proc.returncode != 0:
                     return proc.returncode
                 extracted = extract_omp_json_text(proc.stdout)
@@ -614,15 +637,30 @@ def main(argv: list[str] | None = None) -> int:
 
             cmd.extend(opts.extra_omp_args)
             cmd.extend(opts.passthrough)
+            telemetry_finished = False
             telemetry.start()
-            proc = subprocess.run(cmd, env=env, check=False)
-            telemetry.finish(
-                status="done" if proc.returncode == 0 else "error",
-                error_summary=f"omp exited with code {proc.returncode}"
-                if proc.returncode != 0
-                else None,
-            )
-            return proc.returncode
+            try:
+                proc = subprocess.run(cmd, env=env, check=False)
+                ephem_status: Literal["done", "error", "cancelled"] = (
+                    "done"
+                    if proc.returncode == 0
+                    else ("cancelled" if proc.returncode >= 128 or proc.returncode < 0 else "error")
+                )
+                telemetry.finish(
+                    status=ephem_status,
+                    error_summary=f"omp exited with code {proc.returncode}"
+                    if proc.returncode != 0
+                    else None,
+                )
+                telemetry_finished = True
+                return proc.returncode
+            finally:
+                if not telemetry_finished:
+                    telemetry.finish(
+                        status="cancelled",
+                        model=req_model,
+                        error_summary="omp-call interrupted before completion",
+                    )
         except (FileNotFoundError, ValueError) as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 1

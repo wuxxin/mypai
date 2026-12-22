@@ -421,3 +421,145 @@ def test_repo_communication_style_and_orchestrator_at_import_contract() -> None:
 
     assert append_link.is_symlink()
     assert os.readlink(append_link) == "agents/orchestrator.md"
+
+
+def test_ephemeral_disables_bridge_for_non_lifeos_and_preserves_lifeos_and_override(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home, _, fake_omp = _make_fake_omp_env(tmp_path)
+    lifeos_cfg = tmp_path / "lifeos-private"
+    lifeos_cfg.mkdir()
+    (lifeos_cfg / "sentinel").write_text("ok", encoding="utf-8")
+
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("SANDBOX_NAME", "mypai")
+    monkeypatch.setenv("PI_OMP_PATH", str(fake_omp))
+    monkeypatch.setenv("LIFEOS_CONFIG_DIR", str(lifeos_cfg))
+    monkeypatch.setenv("LIFEOS_CWD", str(lifeos_cfg))
+    monkeypatch.delenv("OMP_BRIDGE_DISABLE", raising=False)
+
+    captured_envs: list[dict[str, str]] = []
+
+    def _fake_run(
+        cmd: list[str],
+        *,
+        input: str | None = None,
+        env: dict[str, str],
+        capture_output: bool = False,
+        text: bool = False,
+        check: bool = False,
+    ) -> subprocess.CompletedProcess[str]:
+        captured_envs.append(dict(env))
+        payload = json.dumps(
+            {
+                "type": "message_end",
+                "message": {
+                    "role": "assistant",
+                    "provider": "llama.cpp",
+                    "model": "qwen3.8-flash-next",
+                    "content": [{"type": "text", "text": "ok"}],
+                    "usage": {"input": 5, "cacheRead": 0, "cacheWrite": 0, "output": 2},
+                    "stopReason": "stop",
+                },
+            }
+        )
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=payload + "\n", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    # 1. Non-LifeOS --ephemeral sets OMP_BRIDGE_DISABLE=1
+    assert main(["--local", "--ephemeral", "-p", "hi"]) == 0
+    assert captured_envs[-1].get("OMP_BRIDGE_DISABLE") == "1"
+
+    # 2. Non-LifeOS --workflow (implies --ephemeral) sets OMP_BRIDGE_DISABLE=1
+    assert main(["--local", "--workflow", "hi"]) == 0
+    assert captured_envs[-1].get("OMP_BRIDGE_DISABLE") == "1"
+
+    # 3. Caller explicit OMP_BRIDGE_DISABLE=0 is preserved via setdefault
+    monkeypatch.setenv("OMP_BRIDGE_DISABLE", "0")
+    assert main(["--local", "--ephemeral", "-p", "hi"]) == 0
+    assert captured_envs[-1].get("OMP_BRIDGE_DISABLE") == "0"
+    monkeypatch.delenv("OMP_BRIDGE_DISABLE", raising=False)
+
+    # 4. --lifeos --ephemeral does NOT inject OMP_BRIDGE_DISABLE=1
+    assert main(["--local", "--lifeos", "--ephemeral", "--no-lifeos-prompt", "-p", "hi"]) == 0
+    assert "OMP_BRIDGE_DISABLE" not in captured_envs[-1]
+
+
+def test_ephemeral_and_workflow_telemetry_try_finally_cancels_on_interrupt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from typing import Any
+
+    from mypai.cli.telemetry import TurnTelemetry
+
+    home, _, fake_omp = _make_fake_omp_env(tmp_path)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("SANDBOX_NAME", "mypai")
+    monkeypatch.setenv("PI_OMP_PATH", str(fake_omp))
+
+    finish_calls: list[dict[str, Any]] = []
+    orig_finish = TurnTelemetry.finish
+
+    def _spy_finish(self: TurnTelemetry, **kwargs: Any) -> dict[str, Any]:
+        finish_calls.append(dict(kwargs))
+        return orig_finish(self, **kwargs)
+
+    def _interrupt_run(*_args: Any, **_kwargs: Any) -> Any:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(TurnTelemetry, "finish", _spy_finish)
+    monkeypatch.setattr(subprocess, "run", _interrupt_run)
+
+    # 1. --workflow interrupted -> telemetry.finish(status="cancelled") guaranteed
+    with pytest.raises(KeyboardInterrupt):
+        main(["--local", "--workflow", "interrupted workflow"])
+    assert len(finish_calls) == 1
+    assert finish_calls[0]["status"] == "cancelled"
+
+    # 2. --ephemeral interrupted -> telemetry.finish(status="cancelled") guaranteed
+    finish_calls.clear()
+    with pytest.raises(KeyboardInterrupt):
+        main(["--local", "--ephemeral", "-p", "interrupted ephemeral"])
+    assert len(finish_calls) == 1
+    assert finish_calls[0]["status"] == "cancelled"
+
+
+def test_telemetry_disable_env_and_conftest_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    from typing import Any
+
+    from mypai.cli.telemetry import TELEMETRY_DISABLE_ENV, TurnTelemetry, is_telemetry_disabled
+
+    # conftest autouse fixture sets MYPAI_TELEMETRY_DISABLE=1 for offline pytest runs
+    assert os.environ.get(TELEMETRY_DISABLE_ENV) == "1"
+    assert is_telemetry_disabled() is True
+
+    posted: list[Any] = []
+    disabled_tel = TurnTelemetry(
+        runner="omp-call",
+        lane="local",
+        gateway_token="tok-live",
+        post_fn=lambda *a: posted.append(a),
+    )
+    start_payload = disabled_tel.start()
+    finish_payload = disabled_tel.finish(status="done")
+    disabled_tel.flush(timeout=0.2)
+    assert start_payload["status"] == "running"
+    assert finish_payload["status"] == "done"
+    assert posted == []
+
+    # Unsetting MYPAI_TELEMETRY_DISABLE re-enables dispatch cleanly
+    monkeypatch.delenv(TELEMETRY_DISABLE_ENV, raising=False)
+    assert is_telemetry_disabled() is False
+    enabled_tel = TurnTelemetry(
+        runner="omp-call",
+        lane="local",
+        gateway_token="tok-live",
+        post_fn=lambda *a: posted.append(a),
+    )
+    enabled_tel.start()
+    enabled_tel.finish(status="done")
+    enabled_tel.flush(timeout=0.5)
+    assert len(posted) == 2

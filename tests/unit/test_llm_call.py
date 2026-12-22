@@ -303,7 +303,8 @@ def test_llm_call_cloud_delegates_to_agy_and_omp_with_parent_call_id(
     assert "--parent-call-id" in omp_cmd
 
 
-def test_turn_telemetry_http_roundtrip_and_fail_open() -> None:
+def test_turn_telemetry_http_roundtrip_and_fail_open(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("MYPAI_TELEMETRY_DISABLE", raising=False)
     received: list[tuple[str, str | None, dict[str, Any]]] = []
 
     class _Handler(http.server.BaseHTTPRequestHandler):

@@ -386,8 +386,9 @@ print(json.dumps({{
         + "\n"
     )
 
-    env = os.environ.copy()
+    env = _hermetic_shim_env(tmp_path)
     env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+    env["PI_OMP_PATH"] = str(bin_dir / "omp")
     env["LIFEOS_TOOLS_MODEL_NAME"] = "llama.cpp/qwen3.8-flash-next"
     env["LIFEOS_TOOLS_MODEL_EFFORT"] = "low"
 
@@ -462,8 +463,10 @@ print(json.dumps({
 sys.exit(1)
 """,
     )
-    env = os.environ.copy()
+    env = _hermetic_shim_env(tmp_path)
     env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+    env["PI_OMP_PATH"] = str(bin_dir / "omp")
+    env["LIFEOS_CLAUDE_SHIM_DIRECT"] = "0"
 
     res_json = subprocess.run(
         [sys.executable, str(SHIM_PATH), "--print", "--output-format", "json", "hi"],
@@ -519,8 +522,10 @@ pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()))
 time.sleep(30)
 """,
     )
-    env = os.environ.copy()
+    env = _hermetic_shim_env(tmp_path)
     env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+    env["PI_OMP_PATH"] = str(bin_dir / "omp")
+    env["LIFEOS_CLAUDE_SHIM_DIRECT"] = "0"
 
     proc = subprocess.Popen(
         [sys.executable, str(SHIM_PATH), "--print", "sleep"],
@@ -668,8 +673,9 @@ print(json.dumps({{
     )
 
     def run(extra_env: dict[str, str]) -> dict:
-        env = os.environ.copy()
+        env = _hermetic_shim_env(tmp_path)
         env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+        env["PI_OMP_PATH"] = str(bin_dir / "omp")
         env["LIFEOS_TOOLS_MODEL_NAME"] = "llama.cpp/qwen3.8-flash-next"
         env.update(extra_env)
         res = subprocess.run(
@@ -682,18 +688,25 @@ print(json.dumps({{
         assert res.returncode == 0, res.stderr
         return json.loads(capture_file.read_text(encoding="utf-8"))
 
-    plain = run({})
+    plain = run({"LIFEOS_CLAUDE_SHIM_DIRECT": "0"})
     assert "-e" not in plain["args"], "default path must stay hook-free"
     # Every child carries a session id, gated or not: hooks key state on it.
     uuidlib.UUID(plain["session_id"])
 
+    # Bridged runs always route through omp even when direct fast-path is enabled.
     gated = run({"LIFEOS_BRIDGE": "1", "LIFEOS_BRIDGE_EXTENSION": str(ext)})
     idx = gated["args"].index("-e")
     assert gated["args"][idx + 1] == str(ext)
     uuidlib.UUID(gated["session_id"])
 
     # Missing bridge file: call succeeds, no -e appended.
-    absent = run({"LIFEOS_BRIDGE": "1", "LIFEOS_BRIDGE_EXTENSION": str(tmp_path / "gone.ts")})
+    absent = run(
+        {
+            "LIFEOS_BRIDGE": "1",
+            "LIFEOS_BRIDGE_EXTENSION": str(tmp_path / "gone.ts"),
+            "LIFEOS_CLAUDE_SHIM_DIRECT": "0",
+        }
+    )
     assert "-e" not in absent["args"]
     # Session id is unified across --session-id flag and OMP_SESSION_ID env.
     assert f"--session-id={plain['session_id']}" in plain["args"]
@@ -777,9 +790,11 @@ print(json.dumps({{
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        env = os.environ.copy()
+        env = _hermetic_shim_env(tmp_path)
         env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
         env["PI_OMP_PATH"] = str(bin_dir / "omp")
+        env["LIFEOS_CLAUDE_SHIM_DIRECT"] = "0"
+        env.pop("MYPAI_TELEMETRY_DISABLE", None)
         env["PRINCIPAL_GATEWAY_URL"] = f"http://127.0.0.1:{port}"
         env["PRINCIPAL_GATEWAY_TOKEN"] = "tok-claude"
         res = subprocess.run(
@@ -962,6 +977,7 @@ print(json.dumps({{
         env = _hermetic_shim_env(tmp_path)
         env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
         env["PI_OMP_PATH"] = str(bin_dir / "omp")
+        env["LIFEOS_CLAUDE_SHIM_DIRECT"] = "0"
         env["LIFEOS_TOOLS_MODEL_NAME"] = "llama.cpp/qwen3.8-flash-next"
         env["LIFEOS_TOOLS_MODEL_EFFORT"] = "medium"
         env["LIFEOS_TOOLS_HAIKU_MODEL"] = "llama.cpp/nanbeige4.3-3b"
@@ -1013,3 +1029,520 @@ print(json.dumps({{
     )
     assert "--model=llama.cpp/qwen3.8-flash-next" in args_cloud
     assert "--thinking=medium" in args_cloud
+
+
+def test_direct_fast_path_gating_loopback_guard_and_helpers(tmp_path: Path) -> None:
+    # Default gating: tool-less, bridge-less, image-less -> direct fast-path
+    assert (
+        shim.should_use_direct_fast_path(
+            tool_args=["--no-tools"],
+            bridge_extension=None,
+            attachment_args=[],
+            environ={},
+        )
+        is True
+    )
+    # Opt-out spellings disable direct fast-path
+    for disabled in ("0", "false", "FALSE", "no", "off", " Off "):
+        assert (
+            shim.should_use_direct_fast_path(
+                tool_args=["--no-tools"],
+                bridge_extension=None,
+                attachment_args=[],
+                environ={"LIFEOS_CLAUDE_SHIM_DIRECT": disabled},
+            )
+            is False
+        )
+    # Tools enabled, bridge active, or attachments present -> omp path
+    assert (
+        shim.should_use_direct_fast_path(
+            tool_args=["--tools=read,bash"],
+            bridge_extension=None,
+            attachment_args=[],
+            environ={},
+        )
+        is False
+    )
+    assert (
+        shim.should_use_direct_fast_path(
+            tool_args=["--no-tools"],
+            bridge_extension="/ext/OmpHooksBridge.ts",
+            attachment_args=[],
+            environ={},
+        )
+        is False
+    )
+    assert (
+        shim.should_use_direct_fast_path(
+            tool_args=["--no-tools"],
+            bridge_extension=None,
+            attachment_args=["@/tmp/image_0.png"],
+            environ={},
+        )
+        is False
+    )
+
+    # Loopback guard enforces loopback-only LOCAL_ROUTER_URL and strips trailing /v1
+    assert shim.resolve_local_router_url({}) == "http://127.0.0.1:21080"
+    assert (
+        shim.resolve_local_router_url({"LOCAL_ROUTER_URL": "http://127.0.0.1:21999"})
+        == "http://127.0.0.1:21999"
+    )
+    assert (
+        shim.resolve_local_router_url({"LOCAL_ROUTER_URL": "http://localhost:21080/v1/"})
+        == "http://localhost:21080"
+    )
+    assert (
+        shim.resolve_local_router_url({"LOCAL_ROUTER_URL": "http://[::1]:21080"})
+        == "http://[::1]:21080"
+    )
+    for bad_url in (
+        "https://evil.example.com:21080",
+        "http://192.168.1.50:21080",
+        "http://user:pass@127.0.0.1:21080",
+        "http://127.0.0.1@evil.example.com:21080",
+        "ftp://127.0.0.1:21080",
+        "http://127.0.0.1:21080?q=1",
+        "http://127.0.0.1:21080#frag",
+    ):
+        assert shim.resolve_local_router_url({"LOCAL_ROUTER_URL": bad_url}) == (
+            "http://127.0.0.1:21080"
+        )
+
+    # Wire model stripping preserves leaf model
+    assert shim.strip_local_provider_prefix("llama.cpp/nanbeige4.3-3b") == "nanbeige4.3-3b"
+    assert shim.strip_local_provider_prefix("llama.cpp/qwen3.8-flash-next") == "qwen3.8-flash-next"
+    assert shim.strip_local_provider_prefix("tiny") == "tiny"
+
+    # Direct system prompt assembly (zero boilerplate)
+    assert shim.resolve_direct_system_prompt(shim.CliConfig()) == shim.MINIMAL_SYSTEM_PROMPT
+    assert (
+        shim.resolve_direct_system_prompt(shim.CliConfig(system_prompt=""))
+        == shim.MINIMAL_SYSTEM_PROMPT
+    )
+    sp_file = tmp_path / "sys.md"
+    sp_file.write_text("Classify intent.", encoding="utf-8")
+    ap_file = tmp_path / "append.md"
+    ap_file.write_text("Return JSON only.", encoding="utf-8")
+    assert (
+        shim.resolve_direct_system_prompt(
+            shim.CliConfig(system_prompt_file=str(sp_file), append_system_prompt_file=str(ap_file))
+        )
+        == "Classify intent.\n\nReturn JSON only."
+    )
+    assert (
+        shim.resolve_direct_system_prompt(
+            shim.CliConfig(system_prompt="System A", append_system_prompt="Tail B")
+        )
+        == "System A\n\nTail B"
+    )
+
+    # Numeric CLI flags parsing & validation
+    cfg = shim.parse_args(
+        ["--print", "--max-tokens", "256", "--temperature", "0.25", "--timeout", "15", "hi"]
+    )
+    assert cfg.max_tokens == 256
+    assert cfg.temperature == pytest.approx(0.25)
+    assert cfg.timeout_seconds == pytest.approx(15.0)
+    assert cfg.validation_errors == []
+
+    bad_cfg = shim.parse_args(["--max-tokens", "0", "--temperature", "nan", "--timeout", "-2"])
+    assert len(bad_cfg.validation_errors) == 3
+
+
+def test_direct_fast_path_end_to_end_request_response_and_telemetry(tmp_path: Path) -> None:
+    import http.server
+    import threading
+    from typing import Any
+
+    router_reqs: list[dict[str, Any]] = []
+    telemetry_posts: list[dict[str, Any]] = []
+
+    class _RouterHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length).decode("utf-8")
+            body = json.loads(raw)
+            router_reqs.append(
+                {
+                    "path": self.path,
+                    "client_id": self.headers.get("X-Client-Id"),
+                    "call_id": self.headers.get("X-MyPAI-Call-Id"),
+                    "body": body,
+                }
+            )
+            resp = {
+                "id": "chatcmpl-test",
+                "object": "chat.completion",
+                "model": body["model"],
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "OK"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 18,
+                    "completion_tokens": 2,
+                    "prompt_tokens_details": {"cached_tokens": 6},
+                },
+            }
+            payload = json.dumps(resp).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    class _GatewayHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            telemetry_posts.append(json.loads(self.rfile.read(length).decode("utf-8")))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    router_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RouterHandler)
+    gw_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _GatewayHandler)
+    router_thread = threading.Thread(target=router_srv.serve_forever, daemon=True)
+    gw_thread = threading.Thread(target=gw_srv.serve_forever, daemon=True)
+    router_thread.start()
+    gw_thread.start()
+    try:
+        router_port = router_srv.server_address[1]
+        gw_port = gw_srv.server_address[1]
+
+        env = _hermetic_shim_env(tmp_path)
+        # Deliberately omit omp from PATH to prove direct fast-path never spawns omp
+        env["PATH"] = str(tmp_path / "empty-bin")
+        env.pop("PI_OMP_PATH", None)
+        env.pop("MYPAI_TELEMETRY_DISABLE", None)
+        env["LOCAL_ROUTER_URL"] = f"http://127.0.0.1:{router_port}"
+        env["LIFEOS_TOOLS_MODEL_NAME"] = "llama.cpp/qwen3.8-flash-next"
+        env["LIFEOS_TOOLS_MODEL_EFFORT"] = "medium"
+        env["LIFEOS_TOOLS_HAIKU_MODEL"] = "llama.cpp/nanbeige4.3-3b"
+        env["PRINCIPAL_GATEWAY_URL"] = f"http://127.0.0.1:{gw_port}"
+        env["PRINCIPAL_GATEWAY_TOKEN"] = "tok-direct"
+
+        # 1. Tool-less haiku -> local-tiny direct with reasoning_budget=0 and canonical modelUsage
+        res = subprocess.run(
+            [
+                sys.executable,
+                str(SHIM_PATH),
+                "-p",
+                "--model",
+                "haiku",
+                "--tools",
+                "none",
+                "--output-format",
+                "json",
+                "--max-tokens",
+                "128",
+                "--temperature",
+                "0.1",
+                "--timeout",
+                "15",
+                "--source",
+                "lifeos:hook",
+                "Reply OK",
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        assert res.returncode == 0, res.stderr
+        envelope = json.loads(res.stdout)
+        assert envelope["is_error"] is False
+        assert envelope["result"] == "OK"
+        assert envelope["stop_reason"] == "end_turn"
+        assert envelope["usage"] == {
+            "input_tokens": 18,
+            "cache_read_input_tokens": 6,
+            "cache_creation_input_tokens": 0,
+            "output_tokens": 2,
+        }
+        assert "llama.cpp/nanbeige4.3-3b" in envelope["modelUsage"]
+        assert envelope["modelUsage"]["llama.cpp/nanbeige4.3-3b"]["outputTokens"] == 2
+
+        assert len(router_reqs) == 1
+        req0 = router_reqs[0]
+        assert req0["path"] == "/v1/chat/completions"
+        assert req0["client_id"] == "lifeos"
+        assert req0["call_id"].startswith("CL-")
+        assert req0["body"]["model"] == "nanbeige4.3-3b"
+        assert req0["body"]["reasoning_budget"] == 0
+        assert req0["body"]["max_tokens"] == 128
+        assert req0["body"]["temperature"] == pytest.approx(0.1)
+        assert req0["body"]["messages"] == [
+            {"role": "system", "content": shim.MINIMAL_SYSTEM_PROMPT},
+            {"role": "user", "content": "Reply OK"},
+        ]
+
+        done_rows = [p for p in telemetry_posts if p.get("status") == "done"]
+        assert len(done_rows) == 1
+        assert done_rows[0]["model"] == "llama.cpp/nanbeige4.3-3b"
+        assert done_rows[0]["metadata"]["transport"] == "direct"
+        assert done_rows[0]["input_tokens"] == 18
+        assert done_rows[0]["cached_input_tokens"] == 6
+        assert done_rows[0]["output_tokens"] == 2
+
+        # 2. Tool-less sonnet -> qwen3.8-flash-next direct (effort=medium => no reasoning_budget=0)
+        res2 = subprocess.run(
+            [
+                sys.executable,
+                str(SHIM_PATH),
+                "-p",
+                "--model",
+                "sonnet",
+                "--tools",
+                "",
+                "--system-prompt",
+                "Be terse.",
+                "--append-system-prompt",
+                "One word.",
+                "--output-format",
+                "stream-json",
+                "Ping",
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        assert res2.returncode == 0, res2.stderr
+        req1 = router_reqs[1]
+        assert req1["body"]["model"] == "qwen3.8-flash-next"
+        assert "reasoning_budget" not in req1["body"]
+        assert req1["body"]["messages"] == [
+            {"role": "system", "content": "Be terse.\n\nOne word."},
+            {"role": "user", "content": "Ping"},
+        ]
+        stream_events = [json.loads(ln) for ln in res2.stdout.splitlines() if ln.strip()]
+        assert len(stream_events) == 3
+        assert stream_events[0]["model"] == "llama.cpp/qwen3.8-flash-next"
+        assert stream_events[2]["result"] == "OK"
+        assert "llama.cpp/qwen3.8-flash-next" in stream_events[2]["modelUsage"]
+    finally:
+        router_srv.shutdown()
+        router_srv.server_close()
+        gw_srv.shutdown()
+        gw_srv.server_close()
+
+
+def test_http_error_status_mapping_and_direct_router_errors(tmp_path: Path) -> None:
+    import http.server
+    import threading
+    from typing import Any
+
+    # Unit checks for classify_error_status
+    assert shim.classify_error_status("Model 'dead-id' not found") == 404
+    assert shim.classify_error_status("Unknown model foo") == 404
+    assert shim.classify_error_status("Unsupported --output-format: xml") == 400
+    assert shim.classify_error_status("Invalid JSON on stdin") == 400
+    assert shim.classify_error_status("Local router returned HTTP 429: slow down") == 429
+    assert shim.classify_error_status("backend unreachable") == 503
+    assert shim.classify_error_status("Request timed out") == 504
+    assert shim.classify_error_status("unexpected crash") == 500
+    assert shim.classify_error_status("omp executable not found on PATH", status_code=500) == 500
+    assert shim.classify_error_status("generic", status_code=404) == 404
+
+    next_status: dict[str, Any] = {
+        "code": 404,
+        "body": {"error": {"message": "model 'dead' not found"}},
+    }
+
+    class _ErrRouter(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(length)
+            payload = json.dumps(next_status["body"]).encode("utf-8")
+            self.send_response(int(next_status["code"]))
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _ErrRouter)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        env = _hermetic_shim_env(tmp_path)
+        env["LOCAL_ROUTER_URL"] = f"http://127.0.0.1:{srv.server_address[1]}"
+
+        # HTTP 404 propagates exact api_error_status=404
+        res_404 = subprocess.run(
+            [
+                sys.executable,
+                str(SHIM_PATH),
+                "-p",
+                "--model",
+                "llama.cpp/dead",
+                "--tools",
+                "none",
+                "--output-format",
+                "json",
+                "hi",
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        assert res_404.returncode == 1
+        err_404 = json.loads(res_404.stdout)
+        assert err_404["is_error"] is True
+        assert err_404["api_error_status"] == 404
+        assert "not found" in err_404["error"]
+
+        # HTTP 400 propagates exact api_error_status=400 in stream-json too
+        next_status["code"] = 400
+        next_status["body"] = {"error": "invalid max_tokens"}
+        res_400 = subprocess.run(
+            [
+                sys.executable,
+                str(SHIM_PATH),
+                "-p",
+                "--tools",
+                "none",
+                "--output-format",
+                "stream-json",
+                "hi",
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        assert res_400.returncode == 1
+        lines = [json.loads(ln) for ln in res_400.stdout.splitlines() if ln.strip()]
+        assert lines[1]["api_error_status"] == 400
+
+        # Invalid CLI numeric flag fails fast with api_error_status=400
+        res_bad_flag = subprocess.run(
+            [
+                sys.executable,
+                str(SHIM_PATH),
+                "-p",
+                "--max-tokens",
+                "0",
+                "--output-format",
+                "json",
+                "hi",
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        assert res_bad_flag.returncode == 1
+        assert json.loads(res_bad_flag.stdout)["api_error_status"] == 400
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_direct_fast_path_sigterm_and_try_finally_telemetry_cancellation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import http.server
+    import threading
+    from typing import Any
+
+    # 1. Subprocess SIGTERM during blocking direct HTTP call exits promptly and posts cancelled telemetry
+    req_started = threading.Event()
+    release_server = threading.Event()
+    telemetry_posts: list[dict[str, Any]] = []
+
+    class _SlowRouter(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(length)
+            req_started.set()
+            release_server.wait(timeout=10.0)
+            try:
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"{}")
+            except OSError:
+                pass
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    class _GatewayHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            telemetry_posts.append(json.loads(self.rfile.read(length).decode("utf-8")))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    router_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _SlowRouter)
+    gw_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _GatewayHandler)
+    threading.Thread(target=router_srv.serve_forever, daemon=True).start()
+    threading.Thread(target=gw_srv.serve_forever, daemon=True).start()
+    try:
+        env = _hermetic_shim_env(tmp_path)
+        env.pop("MYPAI_TELEMETRY_DISABLE", None)
+        env["LOCAL_ROUTER_URL"] = f"http://127.0.0.1:{router_srv.server_address[1]}"
+        env["PRINCIPAL_GATEWAY_URL"] = f"http://127.0.0.1:{gw_srv.server_address[1]}"
+        env["PRINCIPAL_GATEWAY_TOKEN"] = "tok-cancel"
+
+        proc = subprocess.Popen(
+            [sys.executable, str(SHIM_PATH), "-p", "--tools", "none", "wait"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        try:
+            assert req_started.wait(timeout=5.0), "direct HTTP request never reached slow router"
+            proc.send_signal(signal.SIGTERM)
+            proc.wait(timeout=5.0)
+            assert proc.returncode != 0
+        finally:
+            release_server.set()
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+        cancelled_rows = [p for p in telemetry_posts if p.get("status") == "cancelled"]
+        assert len(cancelled_rows) == 1
+        assert cancelled_rows[0]["runner"] == "claude-shim"
+        assert "signal" in (cancelled_rows[0]["error_summary"] or "").lower()
+    finally:
+        router_srv.shutdown()
+        router_srv.server_close()
+        gw_srv.shutdown()
+        gw_srv.server_close()
+
+    # 2. In-process KeyboardInterrupt inside main() still invokes telemetry.finish(status="cancelled")
+    finish_calls: list[dict[str, Any]] = []
+    orig_finish = shim.TurnTelemetry.finish
+
+    def _spy_finish(self: Any, **kwargs: Any) -> dict[str, Any]:
+        finish_calls.append(dict(kwargs))
+        return orig_finish(self, **kwargs)
+
+    def _raise_kb_interrupt(**_kwargs: Any) -> Any:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(shim.TurnTelemetry, "finish", _spy_finish)
+    monkeypatch.setattr(shim, "run_direct_router", _raise_kb_interrupt)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+
+    with pytest.raises(KeyboardInterrupt):
+        shim.main(["-p", "--tools", "none", "interrupt me"])
+    assert len(finish_calls) == 1
+    assert finish_calls[0]["status"] == "cancelled"
