@@ -174,6 +174,39 @@ Hardware: AMD Radeon RX 7900 XTX (**24,560 MiB / 24 GiB** dGPU VRAM, `gfx1100` /
 | **Image** (`local-image`, `:20100`, *Disabled*) | `sd-server` (`z_image_turbo-Q8_0`, `vulkan0,te=cpu`, on-demand only) | 0 MiB | 0 MiB *(~6,368 MiB if enabled)* | 0 MiB *(~3,812 MiB if enabled)* |
 | **Live Total (Active)** | Measured via `rocm-smi` / `sysfs` | **~24,116 MiB** *(23.55 GiB, 98%; ~444 MiB free, `--vram-reserve-mib 576`)* | **~3.8 GiB used** *(~3,937–3,970 MiB of 8,192 MiB UMA: compositor + active iGPU inference)* | **~89.2 GiB inference RSS** *(~113 GiB host used / ~4–4.6 GiB headroom + 24 GiB NVMe spill)* |
 
+### Working Specification & Performance Envelope
+
+Measured live via `python3 tools/benchmarks/bench_working_spec.py --mode live` (`2026-12-22`, loopback `:21080` → Strata `:20080` + iGPU `:20081–:20083` + CPU `:20095`, `64` max output tokens per scaling turn):
+
+#### Context-Size Scaling & Cold vs. Hot-Turn Rate (`local-chat-strata` `:20080`)
+
+| Tier | Profile | Cold Tokens | Cold TTFT (ms) | `pp` (tok/s) | Hot TTFT p50/p95 (ms) | Hot E2E (s) | `tg` (tok/s) | Hot Rate (turns/min) | Budget |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| `2k` | Light / Workflow | 2,243 | 2,517.7 | 890.9 | 464.4 / 483.7 | 1.12 | 96.1 | 53.6 | PASS |
+| `8k` | Light / Workflow | 8,917 | 4,028.4 | 2,213.5 | 399.9 / 466.4 | 1.07 | 96.8 | 56.3 | PASS |
+| `12k` | Typical Chat | 13,367 | 5,345.9 | 2,500.4 | 414.0 / 480.4 | 1.11 | 93.1 | 54.1 | PASS |
+| `16k` | Typical Chat | 17,816 | 6,953.6 | 2,562.1 | 401.5 / 462.9 | 1.11 | 92.6 | 54.3 | PASS |
+| `32k` | Interactive Coding | 35,614 | 13,575.7 | 2,623.4 | 447.5 / 492.5 | 1.13 | 92.2 | 53.0 | PASS |
+| `48k` | Interactive Coding | 53,406 | 20,447.9 | 2,611.8 | 426.6 / 536.7 | 1.20 | 86.8 | 50.1 | OVER |
+| `64k` | High-Fill / Pre-Compaction | 71,205 | 26,863.2 | 2,650.7 | 490.4 / 502.0 | 1.31 | 79.2 | 45.8 | OVER |
+
+- **Empirical recommended context ceiling:** **`32k`** for interactive `<15 s` cold-prefill budgets (`cold_ttft_ms <= 15000`, `hot_ttft_p95 <= 3000`, `tg >= 10 tok/s`). Hot KV-cache reuse stays sub-500 ms TTFT (`45.8–56.3 turns/min`, `79.2–96.8 tok/s`) all the way through `64k` (`71k` tokens).
+
+#### Representative MyPAI Workflow Profiles & Parallel Contention
+
+| Workload / Concurrent Stream | Backend / Device | Runs | p50 (ms) | p95 (ms) | Sustained / Notes |
+| :--- | :--- | ---: | ---: | ---: | :--- |
+| `workflow_json_chat` | `chat` (`qwen3.8-flash-next`, dGPU `:20080`) | 3/3 | 1,580.2 | 2,746.9 | `30.0 runs/min` |
+| `tiny_judge_haiku` | `tiny` (`nanbeige4.3-3b`, iGPU `:20081`) | 3/3 | 5,885.6 | 6,014.2 | `10.1 runs/min` |
+| `fim_inline_edit` | `fim` (`qwen2.5-coder-fim`, iGPU `:20083`) | 3/3 | 146.7 | 153.5 | `406.1 runs/min` |
+| Parallel `dgpu_strata` | `hip0` (`:20080`) | 2/2 | 1,446.8 | 1,892.4 | `0.0 MiB` dGPU VRAM delta (`24,392.5 / 24,560.0 MiB`) |
+| Parallel `igpu_tiny` | `Vulkan0` (`:20081`) | 4/4 | 2,413.5 | 4,104.5 | Concurrent with dGPU + iGPU + CPU |
+| Parallel `igpu_embedding` | `Vulkan0` (`:20082`) | 4/4 | 232.3 | 258.1 | Concurrent with dGPU + iGPU + CPU |
+| Parallel `igpu_fim` | `Vulkan0` (`:20083`) | 4/4 | 1,324.9 | 2,031.9 | Concurrent with dGPU + iGPU + CPU |
+| Parallel `cpu_tts` | CPU (`:20095`) | 2/2 | 1,149.6 | 1,247.3 | iGPU UMA `6,745.4 / 8,192.0 MiB` (within budget) |
+
+- **Strata queue envelope (`concurrency=1` vs. `2`):** `concurrency=1` achieves `538.1 ms` p50 / `610.1 ms` p95 (`110.4 runs/min`), while `concurrency=2` inflates p95 latency by **`1.52x`** (`+316.8 ms` queue wait), confirming `EVAL_CONCURRENCY=1`, Dagu `exec-local` `maxConcurrency=1`, and `task.maxConcurrency=2`.
+
 ---
 
 ## 5. Model & Voice Plumbing

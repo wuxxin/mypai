@@ -52,10 +52,10 @@ nav:
       - Core Upgrade & Packaging Flow: core-upgrade-flow.md
       - LifeOS Fresh Install & Upgrade Runbook: lifeos-upgrade-runbook.md
       - Phase Design Playbook: phase-playbook.md
-      - Phase 15 Design Spec: phase15-design-spec.md
       - History & Decisions: history.md
       - Backlog & TODO: todo.md
   - Archive:
+      - Phase 15 Design Spec: archive/phase15-design-spec.md
       - Phase 14 Design Spec: archive/phase14-design-spec.md
       - Phase 13 Design Spec: archive/phase13-design-spec.md
       - Phase 12 Design Spec: archive/phase12-design-spec.md

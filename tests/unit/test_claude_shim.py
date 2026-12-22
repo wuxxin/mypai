@@ -978,15 +978,18 @@ print(json.dumps({{
         return json.loads(capture_file.read_text(encoding="utf-8"))["args"]
 
     # Tool-less haiku (--tools "" and --tools NONE) offloads to local-tiny with --thinking=off
+    # and strips omp's coding-agent prompt via MINIMAL_SYSTEM_PROMPT when --system-prompt is omitted
     args_empty = _run(["--model", "haiku", "--tools", ""])
     assert "--model=llama.cpp/nanbeige4.3-3b" in args_empty
     assert "--thinking=off" in args_empty
     assert "--no-tools" in args_empty
+    assert f"--system-prompt={shim.MINIMAL_SYSTEM_PROMPT}" in args_empty
 
     args_none = _run(["--model", "claude-haiku-4-5", "--tools", "NONE"])
     assert "--model=llama.cpp/nanbeige4.3-3b" in args_none
     assert "--thinking=off" in args_none
     assert "--no-tools" in args_none
+    assert f"--system-prompt={shim.MINIMAL_SYSTEM_PROMPT}" in args_none
 
     # Tool-enabled haiku (--tools Read,Bash or omitted --tools) stays on qwen3.8-flash-next
     args_tools = _run(["--model", "haiku", "--tools", "Read,Bash"])

@@ -1077,4 +1077,45 @@ describe("HTTP hooks (loopback-only)", () => {
       globalThis.fetch = origFetch;
     }
   });
+
+  test("async: true hooks run detached without blocking message_start while sync hooks await", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "bridge-async-"));
+    const asyncMarker = join(dir, "async-done.txt");
+    const syncMarker = join(dir, "sync-done.txt");
+    const s = scenarioIn(dir, {
+      hooks: {
+        UserPromptSubmit: [{
+          matcher: "",
+          hooks: [
+            {
+              type: "command",
+              command: `sleep 0.45 && echo done > ${asyncMarker}`,
+              timeout: 5,
+              async: true,
+            },
+            {
+              type: "command",
+              command: `echo sync > ${syncMarker}`,
+              timeout: 5,
+            },
+          ],
+        }],
+      },
+    });
+    const pi = await bootAndLoad(s);
+    const t0 = Date.now();
+    await fire(pi, "message_start", { message: { role: "user", content: "non-blocking prompt" } }, {});
+    const elapsedMs = Date.now() - t0;
+
+    // Sync hook finished before message_start returned, but slow async hook did NOT block it
+    expect(existsSync(syncMarker)).toBe(true);
+    expect(elapsedMs).toBeLessThan(350);
+
+    // Async hook still completes cleanly in the background and logs with async: true
+    await Bun.sleep(600);
+    expect(existsSync(asyncMarker)).toBe(true);
+    const asyncLog = s.logs().find((l) => l.cc === "UserPromptSubmit" && l.async === true);
+    expect(asyncLog).toBeDefined();
+    expect(asyncLog!.ok).toBe(true);
+  });
 });

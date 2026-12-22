@@ -137,6 +137,8 @@ type HookReg =
       command: string;
       /** Per-hook wall-clock cap in ms, from the settings.json `timeout` field (seconds). */
       timeoutMs: number;
+      /** Claude Code `async: true`: run non-blocking in the background without stalling the turn. */
+      async?: boolean;
     }
   | {
       type: "http";
@@ -145,6 +147,8 @@ type HookReg =
       url: string;
       /** Per-hook wall-clock cap in ms, from the settings.json `timeout` field (seconds). */
       timeoutMs: number;
+      /** Claude Code `async: true`: run non-blocking in the background without stalling the turn. */
+      async?: boolean;
     };
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
@@ -252,9 +256,17 @@ function parseRegistry(raw: unknown): HookReg[] {
         // The bridge capped everything at HOOK_TIMEOUT_MS, so long-but-legal hooks died with err:"timeout".
         const timeoutS = "timeout" in hk && typeof hk.timeout === "number" && hk.timeout > 0 ? hk.timeout : null;
         const timeoutMs = (timeoutS ?? HOOK_TIMEOUT_MS / 1000) * 1000;
+        const isAsync = "async" in hk && hk.async === true;
         if (hk.type === "command") {
           if (!("command" in hk) || typeof hk.command !== "string" || !hk.command) continue;
-          out.push({ type: "command", event: ev, matcher, command: expand(hk.command), timeoutMs });
+          out.push({
+            type: "command",
+            event: ev,
+            matcher,
+            command: expand(hk.command),
+            timeoutMs,
+            ...(isAsync ? { async: true } : {}),
+          });
         } else if (hk.type === "http") {
           const rawUrl = "url" in hk && typeof hk.url === "string" ? hk.url.trim() : "";
           if (!rawUrl || !isAllowedLoopbackHookUrl(rawUrl)) {
@@ -268,7 +280,14 @@ function parseRegistry(raw: unknown): HookReg[] {
             });
             continue;
           }
-          out.push({ type: "http", event: ev, matcher, url: rawUrl, timeoutMs });
+          out.push({
+            type: "http",
+            event: ev,
+            matcher,
+            url: rawUrl,
+            timeoutMs,
+            ...(isAsync ? { async: true } : {}),
+          });
         }
       }
     }
@@ -610,7 +629,32 @@ interface Dispatched { reg: HookReg; res: HookResult; parsed: HookOutput }
  *  per-subagent session fan-out. Logs land in registration order as calls complete; queued
  *  additionalContext is drained in registration order after all calls finish. */
 async function dispatch(cc: string, regs: HookReg[], payload: Record<string, unknown>, extra?: Record<string, unknown>): Promise<Dispatched[]> {
-  const out = await Promise.all(regs.map(async (reg): Promise<Dispatched> => {
+  // Honor Claude Code's `async: true` flag on non-shutdown events so slow background hooks
+  // (e.g. PromptProcessing, SatisfactionCapture, TurnRecord) never stall interactive turns
+  // past omp's 30 s extension handler timeout.
+  const syncRegs: HookReg[] = [];
+  const asyncRegs: HookReg[] = [];
+  for (const reg of regs) {
+    if (reg.async && cc !== "SessionEnd") {
+      asyncRegs.push(reg);
+    } else {
+      syncRegs.push(reg);
+    }
+  }
+
+  for (const reg of asyncRegs) {
+    void runHook(reg, payload)
+      .then((res) => {
+        const parsed = parseOutput(res.out);
+        log({ hook: hookName(reg), transport: reg.type, async: true, cc, ...extra, ok: res.ok, ms: res.ms, err: res.err || null, decision: parsed.decision ?? null, context: !!parsed.context });
+        if (parsed.context) pendingContext.push(parsed.context);
+      })
+      .catch((err) => {
+        log({ hook: hookName(reg), transport: reg.type, async: true, cc, ...extra, ok: false, err: String(err) });
+      });
+  }
+
+  const out = await Promise.all(syncRegs.map(async (reg): Promise<Dispatched> => {
     const res = await runHook(reg, payload);
     const parsed = parseOutput(res.out);
     log({ hook: hookName(reg), transport: reg.type, cc, ...extra, ok: res.ok, ms: res.ms, err: res.err || null, decision: parsed.decision ?? null, context: !!parsed.context });

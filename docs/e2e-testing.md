@@ -1,11 +1,11 @@
 # Full Interactive E2E Testing (Antigravity GUI + Principal)
 
-Repeatable live test that proves the whole stack from the principal's point of view (**Cumulative Phases 0–14 Live E2E & Regression Gate**). Antigravity-GUI (`agy`, cloud) drives the MCP spine, while the human principal answers on **Signal**, **GNOME Desktop**, and **`:22085/ui`**. Run it before signing off any change that touches the gateway, MCP servers, sandbox manifests, local inference, Work Board, or Dagu.
+Repeatable live test that proves the whole stack from the principal's point of view (**Cumulative Phases 0–15 Live E2E & Regression Gate**). Antigravity-GUI (`agy`, cloud) drives the MCP spine, while the human principal answers on **Signal**, **GNOME Desktop**, and **`:22085/ui`**. Run it before signing off any change that touches the gateway, MCP servers, sandbox manifests, local inference, Work Board, or Dagu.
 
 Offline gates run first (`make all`, `make docs`); this page covers what only a live system can verify.
 
 > [!IMPORTANT]
-> **Cumulative regression gate:** always run the whole battery (Parts 0 → 14), not just the area you changed. Ask the principal to start a `lifeos` terminal if none is running (Part 3 needs one), and to be at the phone and desktop for Parts 4–14.
+> **Cumulative regression gate:** always run the whole battery (Parts 0 → 15), not just the area you changed. Ask the principal to start a `lifeos` terminal if none is running (Part 3 needs one), and to be at the phone and desktop for Parts 4–15.
 
 ## Test Flow
 
@@ -100,7 +100,7 @@ Three sub-tests, each must report `outcome: "woken"` or an equivalent delivered 
 
 ## Part 5: Principal Chat, Multimodal & `/system upgrade`
 
-1. Send a short text from Signal; expect a silent read receipt and native typing indicator after the 5 s delay, then a direct final reply, with the cold-wake from `idle` visible in `/v1/sessions`.
+1. Send a short text from Signal; expect a silent read receipt and native typing indicator after the 5 s delay, then a direct final reply, with the cold-wake from `idle` visible in `/v1/sessions`. Verify standard single-turn local chat completes cleanly with **no tool churn, no unneeded retries, and no redundant LLM calls** (single model request delta on `:21080/v1/usage` and clean turn telemetry).
 2. While generating, send another message (reacts `👀` and steers via RPC `steer`); send `/queue <text>` (follow-up) and `/abort`.
 3. Send a **voice note**: `🎵` reaction, Whisper `:21080/v1/audio/transcriptions` transcript, then a normal reply.
 4. Send an **image + caption**: inline `ImageContent`, gateway adds `👀` and silently removes it on completion, reply reads the image content.
@@ -267,6 +267,40 @@ Use two disposable git repositories under `scratch/` (e.g., `scratch/e2e-board-l
 
    - Build `submodules/aur-packages/mypai-git/` (`makepkg`), verify `namcap -i PKGBUILD` and `namcap -i mypai-git-*.pkg.tar.zst` pass cleanly with zero `/usr/bin/{omp,agy,claude,codex}` conflicts and zero native `.node`/`.so` runtime blobs inside `web-dist`/`diff-renderer`.
    - Smoke-test `/usr/bin/*`, `/usr/lib/python*/site-packages/mypai`, and `/usr/share/mypai/*` (`sandbox-ctl render`, `default_web_dist_dir`, `render-diff-html`) inside an isolated temp `$HOME` without disturbing the host dev-repo install.
+
+## Part 15: Phase 15 E2E Battery (Persona Alignment, SemVer, Reliability & Operational Envelope)
+
+1. **Two-Layer Privacy-Safe Persona Alignment (`COMMUNICATION_STYLE.md` + `PERSONA.local.md`):**
+
+   - Verify `bun src/omp-lifeos-overlay/tools/lifeos-overlay.ts --privacy-scan` reports `0 hits` and zero personal DA names appear in tracked `docs/`, `omp/`, `src/`, `config/`, or `workflows/`.
+   - Run `bun ~/.claude/LIFEOS/TOOLS/ProjectPersona.ts --check` (via local `lifeos` / `session:lifeos-ops`) and confirm `~/.omp/agent/PERSONA.local.md` has mode `0600`.
+   - Confirm `omp-call --local` composes `APPEND_SYSTEM.md` + `PERSONA.local.md`, while `--cloud`, `--ephemeral`, `--workflow`, `--lifeos`, and `--no-local-persona` never read `PERSONA.local.md`.
+
+2. **Standard Local Chat Efficiency (Zero Churn / Zero Unneeded Retries):**
+
+   - Run a standard local chat turn on `qwen3.8-flash-next` (`omp-call --local --ephemeral` / `principal-chat`) and confirm it completes cleanly without tool churn, unneeded retries, or redundant backend calls (verify request count delta on `:21080/v1/usage` and turn telemetry).
+
+3. **`peers-mcp` Child-PID / Worker-Daemon Correlation & `haiku` → `local-tiny` Offload:**
+
+   - Confirm `OmpMeshClient` correlates replies from `omp-peers` (including under `omp __omp_worker_daemon` via `PI_TERMINAL_OWNER_PID` / `state.ownerPid`) back to the owning `pid:<N>` terminal without matching sibling terminals by `cwd`.
+   - Confirm `~/.omp/profiles/isolated/agent/models.yml` symlinks to `~/.omp/agent/models.yml`.
+   - Run `claude -p --model haiku --tools none "Reply OK"` and verify it routes cleanly to `llama.cpp/nanbeige4.3-3b` (`:20081`), while `claude -p --model haiku --tools Read "..."` stays on `llama.cpp/qwen3.8-flash-next` (`:20080`).
+
+4. **Loopback-Only `OmpHooksBridge.ts` HTTP Hooks & `EVAL_CONCURRENCY=1`:**
+
+   - Probe live Pulse `:31337/hooks/{skill-guard,agent-guard}` and `make bridge-smoke`, confirming `0` hook failures and incremented `subsystems.hooks.stats` on `:31337/healthz`.
+   - Run `SecretCanary.ts` / `lifeos-security-hygiene` and `assay-evals` with `EVAL_CONCURRENCY=1` exported and confirm zero single-slot Strata `infra_unavailable` starvation.
+
+5. **Closed-Loop Ideas Rejection Feedback, Zed FIM & Working-Spec Envelope:**
+
+   - Run `lifeos-signal-harvest --dry-run` (local) and verify `## Open Ideas Backlog (Active)`, `## Recently Dismissed / Rejected Ideas (Negative Signal)`, and advisory stale ideas render cleanly with zero mutations to existing Board cards.
+   - Replay Zed's FIM payload (`POST http://127.0.0.1:21080/v1/completions`, `model: qwen2.5-coder-fim`) and verify `HTTP 200` on `:20083` (`0 MiB` dGPU).
+   - Run `python3 tools/benchmarks/bench_working_spec.py --mode live` and confirm context tiers, parallel contention (`0.0 MiB` dGPU delta, iGPU UMA within `8,192 MiB`), and queue envelope stay within the baseline in [Host Topology](host-topology.md#working-specification-performance-envelope).
+
+6. **Clean Isolated CI Parity & Monotonic SemVer `mypai-git` Release:**
+
+   - Verify `make ci` passes inside a clean isolated venv (`uv venv scratch/ci-venv`, `include-system-site-packages = false`, `ty check` `0` diagnostics).
+   - Verify annotated SemVer tag `vX.Y.Z` on `main`, `vercmp <new_pkgver> <prev_pkgver> > 0`, and `namcap -i` clean on `submodules/aur-packages/mypai-git/`.
 
 ## Recording Results
 

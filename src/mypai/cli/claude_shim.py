@@ -435,7 +435,12 @@ def _write_temp_text(temp_dir: Path, filename: str, content: str) -> Path:
     return target
 
 
-def resolve_prompt_flags(config: CliConfig, temp_dir: Path) -> list[str]:
+def resolve_prompt_flags(
+    config: CliConfig,
+    temp_dir: Path,
+    *,
+    tools_disabled: bool = False,
+) -> list[str]:
     flags: list[str] = []
 
     if config.system_prompt_file is not None:
@@ -454,6 +459,11 @@ def resolve_prompt_flags(config: CliConfig, temp_dir: Path) -> list[str]:
             flags.append(f"--system-prompt={sp_file}")
         else:
             flags.append(f"--system-prompt={config.system_prompt}")
+    elif tools_disabled:
+        # Tool-less one-shot calls (e.g. haiku -> local-tiny classification/extraction) do not need
+        # omp's ~3.3k-token coding-agent system prompt; using the minimal prompt keeps iGPU prefill
+        # sub-second and prevents hook/eval timeouts.
+        flags.append(f"--system-prompt={MINIMAL_SYSTEM_PROMPT}")
 
     if config.append_system_prompt_file is not None:
         append_text = _read_prompt_file(
@@ -738,7 +748,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         with tempfile.TemporaryDirectory(prefix="claude-shim-") as tmp:
             temp_dir = Path(tmp)
-            prompt_flags = resolve_prompt_flags(config, temp_dir)
+            prompt_flags = resolve_prompt_flags(config, temp_dir, tools_disabled=tools_disabled)
             prompt_text, attachment_args = prepare_prompt(config, stdin_text, temp_dir)
             omp_bin = find_omp_binary()
             if not omp_bin:

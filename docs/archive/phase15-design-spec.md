@@ -9,10 +9,10 @@
 Phase 15 hardens day-to-day operational reliability, aligns assistant communication style cleanly across `lifeos` and normal `omp` without compromising public-repo privacy, formalizes monotonic SemVer releases for AUR `mypai-git`, closes the LifeOS Ideas feedback loop, offloads short tool-less `haiku`-tier `claude-shim` calls to iGPU `local-tiny`, and empirically documents the system's working specification envelope:
 
 - **Two-layer privacy-safe persona alignment (`lifeos` vs. normal `omp`):** Preserve a hard boundary between the public-pushable `mypai` repository (zero Principal PII, zero personal Digital Assistant names, zero secrets) and private LifeOS (`~/agent-private/lifeos`). Ship a clean, public-safe communication style contract in `omp/agent/COMMUNICATION_STYLE.md`, and add an opt-in local-only projection tool (`ProjectPersona.ts`) that extracts allowlisted non-PII persona sections from `DA_IDENTITY.md` into untracked `~/.omp/agent/PERSONA.local.md` (`0600`) consumed **strictly** by `omp-call --local` (never `--cloud`, never `--ephemeral`/`--workflow`).
-- **Monotonic SemVer git tagging & AUR `mypai-git` release discipline:** Adopt annotated SemVer tags (`vX.Y.Z`) on `main` aligned with `pyproject.toml` and `submodules/aur-packages/mypai-git/PKGBUILD`. Because the Phase 14 fallback `pkgver` was `0.3.0.r668.g921aac3`, tag Phase 15 closeout cleanly as **`v0.4.0`** (`0.4.0.r0.g... > 0.3.0.r668.g...` in Arch `vercmp`) with zero `epoch` bump, and codify the repeatable release checklist in [Core Upgrade & Packaging Flow](core-upgrade-flow.md).
+- **Monotonic SemVer git tagging & AUR `mypai-git` release discipline:** Adopt annotated SemVer tags (`vX.Y.Z`) on `main` aligned with `pyproject.toml` and `submodules/aur-packages/mypai-git/PKGBUILD`. Because the Phase 14 fallback `pkgver` was `0.3.0.r668.g921aac3`, tag Phase 15 closeout cleanly as **`v0.4.0`** (`0.4.0.r0.g... > 0.3.0.r668.g...` in Arch `vercmp`) with zero `epoch` bump, and codify the repeatable release checklist in [Core Upgrade & Packaging Flow](../core-upgrade-flow.md).
 - **Zero-implicit-magic reliability, LifeOS HTTP hook wiring & local-tier offload:** Cap `EvalRunner.ts` concurrency explicitly via `EVAL_CONCURRENCY` (default `8` upstream-compatible; `EVAL_CONCURRENCY=1` exported in `mypai.yml` and eval DAGs so single-slot Strata `:20080` never starves `SecretCanary` / `Assay` suites), add loopback-only `type: "http"` hook dispatch in `OmpHooksBridge.ts` (wiring LifeOS v10 Pulse `skill-guard` and `agent-guard` hooks registered in `settings.json`), correlate `peers-mcp` `send_peer(wait_reply=true)` across `omp-peers` child processes via exact PID → `/proc` `PPid` lineage → identical non-null `sessionFile`, and map tool-less (`--tools none`/`""`) `haiku`-tier `claude-shim` calls to `$LIFEOS_TOOLS_HAIKU_MODEL` (`llama.cpp/nanbeige4.3-3b` on iGPU `:20081`) while keeping tool-using runs safely on `qwen3.8-flash-next`.
 - **Green GitHub Actions CI & clean `pyproject.toml` dependency parity:** Fix the failing `.github/workflows/ci.yml` pipeline (currently failing with 29 `ty` `import-not-found` diagnostics on clean Ubuntu Python 3.14 because `--system-site-packages` hid 5 missing core runtime dependencies and 6 optional media/download imports), modernize stale `ci.yml` path filters (`src/omp-extensions/**`, `web/**`, `config/**`), and switch CI to a non-mutating validation command verified locally in a clean `--no-system-site-packages` venv.
-- **Closed-loop Ideas hygiene & measured operational envelope:** Feed open `ideas` and recently dismissed/cancelled Work-Board cards (with rejection notes) into nightly `lifeos-signal-harvest` so LifeOS learns Principal taste, stops re-proposing dismissed themes, and flags stale ideas advisably (never silent auto-deletion). Debug and tune Zed `local-fim` (`config/zed/settings.fim.json`), build a repeatable `tools/benchmarks/bench_working_spec.py` stress suite to publish the measured operational envelope in [Host Topology & Installed Files](host-topology.md), verify live interactive surfaces (WebUI Chat Live Trace, Silero VAD voice mode, auto-approve low-risk Board card), and keep live PIM activation conditional/non-blocking unless Principal credentials are supplied during execution.
+- **Closed-loop Ideas hygiene & measured operational envelope:** Feed open `ideas` and recently dismissed/cancelled Work-Board cards (with rejection notes) into nightly `lifeos-signal-harvest` so LifeOS learns Principal taste, stops re-proposing dismissed themes, and flags stale ideas advisably (never silent auto-deletion). Debug and tune Zed `local-fim` (`config/zed/settings.fim.json`), build a repeatable `tools/benchmarks/bench_working_spec.py` stress suite to publish the measured operational envelope in [Host Topology & Installed Files](../host-topology.md), verify live interactive surfaces (WebUI Chat Live Trace, Silero VAD voice mode, auto-approve low-risk Board card), and keep live PIM activation conditional/non-blocking unless Principal credentials are supplied during execution.
 
 ---
 
@@ -139,7 +139,7 @@ Locked changes:
     - Enforce a strict **loopback-only URL guard** (`new URL(url)` must use `http:` protocol and hostname in `{"127.0.0.1", "localhost", "::1", "[::1]"}`; any other URL is rejected at registry-load time with an audit-log warning and never fetched).
     - Dispatch HTTP hooks concurrently with command hooks via `fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload), signal: AbortSignal.timeout(timeoutMs) })`. Parse HTTP `2xx` JSON bodies through the exact same Claude hook output parser (`hookSpecificOutput.permissionDecision`, `additionalContext`, `decision: "block"`, etc.) as command hooks; non-`2xx` / connection-refused / timeout responses log cleanly to the audit log and fail open without crashing the session (matching command hook failure isolation).
     - Add hermetic Bun unit tests in `src/omp-extensions/tests/OmpHooksBridge.test.ts` covering loopback HTTP `allow`/`deny`/`ask`/`additionalContext` responses, timeout/unreachable isolation, and SSRF rejection of non-loopback URLs.
-    - Update [LifeOS on OMP](lifeos-omp-architecture.md) to document `type: "http"` hook support, note the explicit "wired = enabled" contract for `LIFEOS_CONFIG.toml` + Dagu/Pulse, and record available v10 operational tools (`StartupContext.ts sizes`, `LIFEOS/REVIEW/Review.ts prove`, `HillClimb` unlocked by `assay-evals`).
+    - Update [LifeOS on OMP](../lifeos-omp-architecture.md) to document `type: "http"` hook support, note the explicit "wired = enabled" contract for `LIFEOS_CONFIG.toml` + Dagu/Pulse, and record available v10 operational tools (`StartupContext.ts sizes`, `LIFEOS/REVIEW/Review.ts prove`, `HillClimb` unlocked by `assay-evals`).
 
 2. **New surgical LifeOS overlay (`src/omp-lifeos-overlay/skills/Assay/Tools/EvalRunner.ts`):**
 
@@ -214,7 +214,7 @@ Extend `src/mypai/cli/signal_harvest.py` so Principal rejections on the Work Boa
   - Verify exact HTTP path (`/v1/completions` vs. `/v1/chat/completions`), request JSON keys (`prompt`, `suffix`, `max_tokens`, `stop`, `stream`), auth header handling (Zed sends `Authorization: Bearer ...` from env or blank; `local-router` accepts loopback requests cleanly), and Qwen FIM stop tokens (`<|endoftext|>`, `<|fim_pad|>`, `<|file_sep|>`).
   - Fix any mismatch in `config/zed/settings.fim.json` and/or `src/mypai/inference/router.py` (preserving `local-fim`'s `f16` KV cache on `:20083` `Vulkan0` and `0 MiB` dGPU usage).
   - Add hermetic regression tests in `tests/test_router_fim.py` replaying Zed's exact FIM request payload through `local-router` to `:20083` (mocked backend), verifying status `200`, SSE/non-SSE response framing, and model routing.
-  - Update [iGPU Backends](inference/igpu-backends.md) with verified Zed setup instructions (including any required `ZED_PREDICT_EDITS_API_KEY` env var if Zed demands a non-empty dummy key).
+  - Update [iGPU Backends](../inference/igpu-backends.md) with verified Zed setup instructions (including any required `ZED_PREDICT_EDITS_API_KEY` env var if Zed demands a non-empty dummy key).
 
 #### 2. Repeatable Working-Spec Stress Benchmark (`tools/benchmarks/bench_working_spec.py`)
 
@@ -238,7 +238,7 @@ Create a permanent, repeatable stdlib/`httpx` Python benchmark CLI (`tools/bench
 
 4. **Queue & Concurrency Envelope:**
 
-    - Measure Strata single-slot queueing latency at `concurrency=1` vs. `2` (confirming why `EVAL_CONCURRENCY=1`, `task.maxConcurrency=2`, and Dagu `local` queue `maxConcurrency=1` are the exact working spec) and emit a permanent Markdown **Working Specification & Performance Envelope** table snippet (context tiers, cold TTFT, hot-turn TTFT, hot-turn rate, `tg tok/s`, and workflow budgets) ready for [Host Topology & Installed Files](host-topology.md).
+    - Measure Strata single-slot queueing latency at `concurrency=1` vs. `2` (confirming why `EVAL_CONCURRENCY=1`, `task.maxConcurrency=2`, and Dagu `local` queue `maxConcurrency=1` are the exact working spec) and emit a permanent Markdown **Working Specification & Performance Envelope** table snippet (context tiers, cold TTFT, hot-turn TTFT, hot-turn rate, `tg tok/s`, and workflow budgets) ready for [Host Topology & Installed Files](../host-topology.md).
 
 5. **Hermetic Unit Tests (`tests/test_bench_working_spec.py`):**
 
@@ -270,7 +270,7 @@ Locked changes:
 
 #### 2. SemVer Git Tagging & AUR `mypai-git` Release Flow (`docs/core-upgrade-flow.md`)
 
-Add a dedicated **MyPAI SemVer Release & AUR `mypai-git` Tagging Checklist** subsection to [Core Upgrade & Packaging Flow](core-upgrade-flow.md):
+Add a dedicated **MyPAI SemVer Release & AUR `mypai-git` Tagging Checklist** subsection to [Core Upgrade & Packaging Flow](../core-upgrade-flow.md):
 
 - **Versioning invariant:** `pyproject.toml` (`[project].version`) and annotated git tags (`vX.Y.Z`) on `main` are the canonical release version; `submodules/aur-packages/mypai-git/PKGBUILD` `pkgver()` derives `<tag>.r<commits>.g<short7>` automatically via `git describe --long --tags --abbrev=7` without ever needing `epoch`.
 - **Monotonicity rule:** Always verify `vercmp <new_pkgver> <prev_pkgver> > 0` before tagging or pushing (specifically documenting the Phase 14 → Phase 15 jump from fallback `0.3.0.r668.g921aac3` to tagged **`0.4.0.r0.g...`** via `v0.4.0`).
@@ -284,7 +284,7 @@ Add a dedicated **MyPAI SemVer Release & AUR `mypai-git` Tagging Checklist** sub
 
 ## 4. Wave Topology & Strictly Disjoint File Ownership
 
-Execution follows the **High-Throughput Swarm Profile** ([Phase Design Playbook](phase-playbook.md)):
+Execution follows the **High-Throughput Swarm Profile** ([Phase Design Playbook](../phase-playbook.md)):
 
 ```mermaid
 flowchart LR
@@ -343,7 +343,7 @@ Before live cutover, the Coordinator verifies every item below:
 1. **Principal-approved live upgrade:** Deploy via `POST http://127.0.0.1:22085/v1/system/upgrade` (`target: "mypai"`, `X-MyPAI-Peers-Role: admin`).
 2. **Local LifeOS overlay apply, persona projection & ideas worklog audit (via `session:lifeos-ops`):**
 
-    - Apply updated overlay (`EvalRunner.ts`, `SecretCanary.ts`, `ProjectPersona.ts`) with dereferenced backup per [LifeOS Upgrade Runbook](lifeos-upgrade-runbook.md).
+    - Apply updated overlay (`EvalRunner.ts`, `SecretCanary.ts`, `ProjectPersona.ts`) with dereferenced backup per [LifeOS Upgrade Runbook](../lifeos-upgrade-runbook.md).
     - Run `ProjectPersona.ts` locally to materialize `~/.omp/agent/PERSONA.local.md` (`0600`) and verify normal `omp --local` receives aligned style/persona while `omp --cloud` sees only repo `COMMUNICATION_STYLE.md` (zero local persona leak).
     - Run local `session:lifeos-ops` audit over the Principal's private ideas worklog and present valid vs. obsolete items locally for Principal triage.
 
@@ -358,13 +358,13 @@ Before live cutover, the Coordinator verifies every item below:
 4. **Client polish & interactive spot-checks:**
 
     - **Zed FIM:** Verify live inline edit predictions in Zed against `local-fim` (`:20083` via `:21080`) with `0 MiB` dGPU usage.
-    - **Working-Spec Stress Benchmark:** Run `python3 tools/benchmarks/bench_working_spec.py --mode live` and publish the measured operational envelope table (context-size tiers, cold vs. hot-turn TTFT & sustained hot-turn rate for typical chat/coding/workflow profiles, heterogeneous dGPU/iGPU/CPU contention, and recommended context ceilings) in [Host Topology & Installed Files](host-topology.md).
+    - **Working-Spec Stress Benchmark:** Run `python3 tools/benchmarks/bench_working_spec.py --mode live` and publish the measured operational envelope table (context-size tiers, cold vs. hot-turn TTFT & sustained hot-turn rate for typical chat/coding/workflow profiles, heterogeneous dGPU/iGPU/CPU contention, and recommended context ceilings) in [Host Topology & Installed Files](../host-topology.md).
     - **WebUI interactive spot-checks:** Verify `:22085/ui` Chat **Live Trace** (`Tools & Thinking`), Silero VAD **Voice Mode** barge-in + **Continue in Chat**, and one live low-risk Work-Board card exercising `board.validity_gate.auto_approve_low_risk: true`.
     - **Conditional PIM activation (non-blocking):** If Principal supplies `$LIFEOS_CWD/PIM/config/` credentials + `?kpxc://` secrets during Phase 15 execution, run `pim-sync-local` and verify `:22085/ui` PIM Agenda/Inbox, calendar reminders, and soft `in_meeting` presence; otherwise record as cleanly deferred without blocking Phase 15 sign-off.
 
 5. **Streamlined Phase 15 Gate & SemVer `v0.4.0` Release (Combined Interactive E2E at Phase 16):**
 
     - Run automated non-interactive regression checks (Gateway `/healthz` + `/v1/overview`, `:21080/health`, Dagu workers, `signal-ctl test`, `make bridge-smoke`, plus all Phase 15 delta proofs above) without repeating the full manual click-through battery from Phase 14; the full interactive Principal E2E walkthrough (`Phases 0 → 16`) runs once cleanly at Phase 16 closeout alongside live Mood Review verification.
-    - Append permanent Phase 15 checks to [Live E2E Testing](e2e-testing.md), archive `docs/phase15-design-spec.md` → `docs/archive/phase15-design-spec.md`, condense Phase 15 into [History & Decisions](history.md), update [Backlog & TODO](todo.md), bump `pyproject.toml` to `0.4.0`, and commit cleanly on `main`.
+    - Append permanent Phase 15 checks to [Live E2E Testing](../e2e-testing.md), archive `docs/phase15-design-spec.md` → `docs/archive/phase15-design-spec.md`, condense Phase 15 into [History & Decisions](../history.md), update [Backlog & TODO](../todo.md), bump `pyproject.toml` to `0.4.0`, and commit cleanly on `main`.
     - Push to `origin/main` (if requested by Principal) or verify GitHub Actions `CI` (`ci.yml`) and `Docs` (`docs.yml`) both pass green (`✓`).
     - Create annotated tag `v0.4.0` on `main`, rebuild `submodules/aur-packages/mypai-git/` (`makepkg -C`, `.SRCINFO`, `namcap -i` 0 errors), confirm `vercmp` reports `0.4.0.r0.g... > 0.3.0.r668.g921aac3`, and commit the updated submodule pointer.
