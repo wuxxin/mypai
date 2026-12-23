@@ -475,7 +475,7 @@ wrapper:
         - "--disable-chromium-sandbox"
 
 desktop:
-  - id: antigravity
+  - id: "antigravity-app"
     name: "Antigravity-mypai"
     comment: "Sandboxed Antigravity IDE"
     exec: "~/.local/bin/antigravity %F"
