@@ -131,7 +131,7 @@ Optimized for multi-day sprint headroom without 5-hour throttling, maximizing wa
 | :--- | :--- | :--- | :--- |
 | **1. Phase Planning (`/grill-me`)** | Frontier model (fresh session) | Frontier model (fresh session) | Keep full reasoning until schemas, APIs, naming, and disjoint track boundaries are locked in `docs/phaseN-design-spec.md`. |
 | **2. Single-Threaded Prep (`M0`)** | **Orchestrator** | Frontier model (`pro` / Neon High) | Verify `make all && make docs` green and commit cleanly before starting any `/swarm` workers. |
-| **3. Parallel Waves (`/swarm`)** | Frontier Coordinator + lean 2–3 workers (`flash` / Hydrogen High on mechanical slices) | Frontier Coordinator + 4–6 parallel `workspace: "share"` workers (frontier on core, Hydrogen High / `flash` on docs/UI) | **Never launch `/swarm` while on `Orchestrator`** (workers inherit the coordinator's model by default). Open a fresh Coordinator session after `M0`. |
+| **3. Parallel Waves (`/swarm`)** | Frontier Coordinator + lean 2–3 workers (`flash` / Hydrogen High on mechanical slices) | Frontier Coordinator + 4–9 parallel `workspace: "share"` workers (frontier on core, Hydrogen High / `flash` on docs/UI) | **Never launch `/swarm` while on `Orchestrator`** (workers inherit the coordinator's model by default). Open a fresh Coordinator session after `M0`. |
 | **4. Merge, Live Upgrade & Gate** | Frontier Coordinator only | Frontier Coordinator only | Only the Coordinator merges worktrees, runs `make all && make docs`, triggers `POST /v1/system/upgrade`, verifies `Phases 0 → N`, and updates `history.md` / `todo.md`. |
 
 ---
