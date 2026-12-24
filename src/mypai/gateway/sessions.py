@@ -348,12 +348,12 @@ class ManagedAgentSession(BaseRpcSession):
             self._turn_aborted = False
             self._rpc.busy = True
             self._publish_session_state(reason="turn_start")
-            self._rpc.begin_turn_telemetry(req_id=req_id)
-            self._start_live_trace_turn(rec.turn_id)
-            await self._begin_durable_turn_telemetry(
+            durable_call_id = await self._begin_durable_turn_telemetry(
                 turn_id=rec.turn_id,
                 metadata={"mode": rec.mode, "sender": rec.sender},
             )
+            self._rpc.begin_turn_telemetry(req_id=req_id, call_id=durable_call_id)
+            self._start_live_trace_turn(rec.turn_id)
             done_fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
             self._turn_done = done_fut
 

@@ -610,12 +610,19 @@ class OmpRpcProcess:
             "idle_remaining_s": idle_remaining_s,
         }
 
-    def begin_turn_telemetry(self, *, req_id: str | None = None) -> None:
+    def begin_turn_telemetry(
+        self,
+        *,
+        req_id: str | None = None,
+        call_id: str | None = None,
+    ) -> None:
         """Start collecting per-turn latency, token, and tool metrics for the next RPC prompt."""
         now = datetime.now(timezone.utc)
+        cleaned_cid = call_id.strip() if isinstance(call_id, str) and call_id.strip() else None
         self._active_turn = {
             "session": self.spec.name,
             "session_id": self.session_id,
+            "call_id": cleaned_cid,
             "turn_id": self.turn_count + 1,
             "started_at": iso_utc(now),
             "_start_ts": now.timestamp(),

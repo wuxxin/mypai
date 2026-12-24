@@ -117,21 +117,37 @@ export function normalizeUnifiedTurn(raw: Record<string, unknown>): NormalizedTu
  */
 export function getUnifiedTurns(overview: OverviewResponse | null | undefined): NormalizedTurn[] {
   if (!overview) return [];
+  let rawNormalized: NormalizedTurn[];
   if (Array.isArray(overview.turns)) {
-    return overview.turns
+    rawNormalized = overview.turns
       .filter((r): r is Record<string, unknown> => Boolean(r) && typeof r === 'object')
       .map(normalizeUnifiedTurn);
+  } else {
+    const list: NormalizedTurn[] = [];
+    const rpcRaw = Array.isArray(overview.rpc_turns) ? overview.rpc_turns : overview.telemetry ?? [];
+    for (const r of rpcRaw) {
+      if (r && typeof r === 'object') list.push(normalizeRpcTurn(r));
+    }
+    const oneOffRaw = Array.isArray(overview.oneoffs) ? overview.oneoffs : [];
+    for (const r of oneOffRaw) {
+      if (r && typeof r === 'object') list.push(normalizeOneOffTurn(r));
+    }
+    rawNormalized = list;
   }
-  const list: NormalizedTurn[] = [];
-  const rpcRaw = Array.isArray(overview.rpc_turns) ? overview.rpc_turns : overview.telemetry ?? [];
-  for (const r of rpcRaw) {
-    if (r && typeof r === 'object') list.push(normalizeRpcTurn(r));
+
+  // Guarantee unique non-empty call_id keys so keyed Svelte {#each} blocks never throw each_key_duplicate
+  const seen = new Set<string>();
+  const deduped: NormalizedTurn[] = [];
+  for (let i = 0; i < rawNormalized.length; i += 1) {
+    const row = rawNormalized[i];
+    const baseKey = row.call_id.trim() || `turn:${row.source}:${row.started_at ?? i}`;
+    if (seen.has(baseKey)) {
+      continue;
+    }
+    seen.add(baseKey);
+    deduped.push(baseKey === row.call_id ? row : { ...row, call_id: baseKey });
   }
-  const oneOffRaw = Array.isArray(overview.oneoffs) ? overview.oneoffs : [];
-  for (const r of oneOffRaw) {
-    if (r && typeof r === 'object') list.push(normalizeOneOffTurn(r));
-  }
-  return list;
+  return deduped;
 }
 
 export function extractRouterHierarchy(

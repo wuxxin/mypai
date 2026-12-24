@@ -1082,7 +1082,7 @@ class PrincipalChatController(BaseRpcSession):
         self._rpc.busy = True
         if not self._is_maintenance_turn:
             self._publish_session_state(reason="turn_start")
-        self._rpc.begin_turn_telemetry(req_id=req_id)
+        self._rpc.begin_turn_telemetry(req_id=req_id, call_id=self._durable_call_id)
         self._turn_done = asyncio.get_running_loop().create_future()
 
         cmd: dict[str, Any] = {

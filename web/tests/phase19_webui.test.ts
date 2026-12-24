@@ -37,6 +37,7 @@ import {
   formatCacheHitRate,
   formatLocalRatioPct,
   formatSuccessRatePct,
+  getUnifiedTurns,
 } from '../src/lib/telemetry';
 import type { StorageLike } from '../src/lib/theme';
 import type {
@@ -648,6 +649,39 @@ describe('Phase 19 Sessions Total MyPAI Usage strip', () => {
     expect(body).toContain('omp (Local Inference)');
     expect(body).toContain('session:principal-chat');
     expect(body).toContain('local');
+  });
+
+  test('getUnifiedTurns deduplicates colliding call_ids so SessionsView never throws each_key_duplicate', () => {
+    const turns = getUnifiedTurns({
+      turns: [
+        {
+          call_id: 'rpc:principal-chat:1',
+          source: 'session:principal-chat',
+          caller_type: 'session',
+          status: 'done',
+          started_at: '2026-12-24T21:26:13.019643Z',
+        },
+        {
+          call_id: 'rpc:principal-chat:1',
+          source: 'session:principal-chat',
+          caller_type: 'session',
+          status: 'done',
+          started_at: '2026-12-24T21:14:15.421216Z',
+        },
+        {
+          call_id: 'CL-01a2a9f2-8516-77ef-adcb-bcf705bd36ee',
+          source: 'session:principal-chat',
+          caller_type: 'session',
+          status: 'done',
+          started_at: '2026-12-24T21:26:13.014819Z',
+        },
+      ],
+    } as unknown as Parameters<typeof getUnifiedTurns>[0]);
+
+    expect(turns.map((t) => t.call_id)).toEqual([
+      'rpc:principal-chat:1',
+      'CL-01a2a9f2-8516-77ef-adcb-bcf705bd36ee',
+    ]);
   });
 });
 

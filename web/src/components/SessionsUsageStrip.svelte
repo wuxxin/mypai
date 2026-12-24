@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { fmtCompactNumber, fmtCostUsd, fmtDuration } from '../lib/format';
   import {
     TELEMETRY_SUMMARY_RANGES,
@@ -33,16 +34,8 @@
     onRangeChange,
   }: Props = $props();
 
-  let breakdownOpen = $state<boolean>(true);
-  let collapsedKeys = $state<Set<string>>(new Set());
-
-  $effect(() => {
-    breakdownOpen = initialBreakdownOpen;
-  });
-
-  $effect(() => {
-    collapsedKeys = new Set(initialCollapsedKeys);
-  });
+  let breakdownOpen = $state<boolean>(untrack(() => initialBreakdownOpen));
+  let collapsedKeys = $state<Set<string>>(new Set(untrack(() => initialCollapsedKeys)));
 
   const activeRange = $derived(summary?.range ?? range);
   const retentionDays = $derived(summary?.retention_days ?? 30);
@@ -197,8 +190,8 @@
 
     <!-- Collapsible Hierarchical Harness -> Model -> Agent Table -->
     {#if breakdownOpen}
-      <div class="thin-scroll overflow-x-auto border-t border-slate-200 dark:border-slate-800">
-        <div class="grid min-w-[780px] grid-cols-[minmax(250px,1.9fr)_72px_84px_84px_84px_84px_76px_88px] items-center gap-x-2 border-b border-slate-200 bg-slate-50 px-4 py-2 text-[10px] font-semibold tracking-wider text-slate-500 uppercase dark:border-slate-800 dark:bg-slate-950/70 dark:text-slate-400">
+      <div class="thin-scroll max-h-[380px] overflow-auto border-t border-slate-200 dark:border-slate-800">
+        <div class="sticky top-0 z-10 grid min-w-[780px] grid-cols-[minmax(250px,1.9fr)_72px_84px_84px_84px_84px_76px_88px] items-center gap-x-2 border-b border-slate-200 bg-slate-50 px-4 py-2 text-[10px] font-semibold tracking-wider text-slate-500 uppercase dark:border-slate-800 dark:bg-slate-950/95 dark:text-slate-400">
           <div>Harness / Model / Agent</div>
           <div class="text-right">Turns</div>
           <div class="text-right">In</div>

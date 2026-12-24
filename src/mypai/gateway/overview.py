@@ -358,6 +358,19 @@ def compute_board_summary(
     }
 
 
+def _parse_iso_epoch(raw: Any) -> float | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
 def _normalize_unpersisted_rpc_turn(item: dict[str, Any]) -> dict[str, Any]:
     sess_name = str(item.get("session") or "session").strip() or "session"
     raw_status = str(item.get("status") or "done").lower()
@@ -365,7 +378,17 @@ def _normalize_unpersisted_rpc_turn(item: dict[str, Any]) -> dict[str, Any]:
     raw_in = item.get("input_tokens")
     raw_cached = item.get("cached_input_tokens", item.get("cached_tokens"))
     raw_out = item.get("output_tokens")
-    call_id = str(item.get("call_id") or f"rpc:{sess_name}:{item.get('turn_id', '')}")
+    raw_cid = str(item.get("call_id") or "").strip()
+    if raw_cid:
+        call_id = raw_cid
+    else:
+        sid_part = str(item.get("session_id") or "").strip()[:8]
+        tid_part = str(item.get("turn_id") or "").strip()
+        started_part = str(item.get("started_at") or "").strip()
+        parts = [p for p in (sid_part, tid_part) if p]
+        if not parts and started_part:
+            parts.append(started_part)
+        call_id = f"rpc:{sess_name}:{':'.join(parts) if parts else 'turn'}"
     out: dict[str, Any] = {
         "call_id": call_id,
         "short_id": call_id[-8:] if len(call_id) > 8 else call_id,
@@ -406,35 +429,52 @@ def _merge_unified_turns(
     rpc_telemetry: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
     """Build one unified turns list from durable PG telemetry + any unpersisted in-memory RPC turns."""
-    unified = list(db_turns)
+    unified: list[dict[str, Any]] = []
     persisted_running_sources: set[str] = set()
     persisted_started: set[tuple[str, str]] = set()
-    persisted_call_ids: set[str] = set()
+    persisted_session_epochs: dict[tuple[str, str], list[float]] = {}
+    seen_call_ids: set[str] = set()
 
     for row in db_turns:
-        cid = str(row.get("call_id") or "")
+        cid = str(row.get("call_id") or "").strip()
         if cid:
-            persisted_call_ids.add(cid)
+            if cid in seen_call_ids:
+                continue
+            seen_call_ids.add(cid)
+        unified.append(row)
         src = str(row.get("source") or "")
         ctype = str(row.get("caller_type") or "")
         if ctype == "session" or src.startswith("session:"):
             started = str(row.get("started_at") or "")
             if started:
                 persisted_started.add((src, started))
+            sid = str(row.get("session_id") or "").strip()
+            ep = _parse_iso_epoch(started)
+            if sid and ep is not None:
+                persisted_session_epochs.setdefault((src, sid), []).append(ep)
             if str(row.get("status") or "").lower() == "running":
                 persisted_running_sources.add(src)
 
     for raw in rpc_telemetry:
         norm = _normalize_unpersisted_rpc_turn(raw)
-        cid = str(norm.get("call_id") or "")
+        cid = str(norm.get("call_id") or "").strip()
         src = str(norm.get("source") or "")
         started = str(norm.get("started_at") or "")
-        if cid and cid in persisted_call_ids:
+        if cid and cid in seen_call_ids:
             continue
         if started and (src, started) in persisted_started:
             continue
+        sid = str(norm.get("session_id") or "").strip()
+        ep = _parse_iso_epoch(started)
+        if sid and ep is not None:
+            if any(
+                abs(ep - db_ep) <= 5.0 for db_ep in persisted_session_epochs.get((src, sid), ())
+            ):
+                continue
         if norm.get("status") == "running" and src in persisted_running_sources:
             continue
+        if cid:
+            seen_call_ids.add(cid)
         unified.append(norm)
 
     unified.sort(key=lambda item: str(item.get("started_at") or ""), reverse=True)
