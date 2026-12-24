@@ -79,6 +79,12 @@ When working through Phases in Antigravity, **proactively remind the Principal b
     - **Fullscreen WebUI chat mode:** Add a clean fullscreen/focus mode toggle on `#/chat` that feels like a normal dedicated chat app (full viewport height, streamlined message stream, live trace/chrome tucked away until requested).
     - **Interactive Terminal (`TTY`) Principal Chat:** Extend `bin/principal-chat` with an interactive streaming terminal chat mode (attaching to the same durable `session:principal-chat` via Gateway HTTP/SSE) so you can chat naturally from a terminal with full shared history, Signal/WebUI continuity, and unified `/` commands.
 
+- **Dogfooding Phase Execution on MyPAI (Work Board + Swarms + Planning):**
+    - Target end-to-end usability so we can begin migrating our current Antigravity GUI phase workflow (interactive planning, parallel swarm/stage execution, review & evidence inspection, and live upgrades) onto MyPAI's own Work Board & Dagu pipelines — starting with small, bounded real tasks first so we eat our own dogfood and surface real friction quickly.
+
+- **Full Documentation Rewrite (`docs/` & `README.md`):**
+    - Clean-slate rewrite of the entire documentation set to eliminate accumulated phase-by-phase drift and produce concise, operator- and user-first guides, architecture overview, and SSOT references.
+
 ---
 
 ## Parked / Revisit When Triggered
