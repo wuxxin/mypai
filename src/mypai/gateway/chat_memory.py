@@ -11,12 +11,14 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
 
-from mypai.defaults import DEFAULT_HTTP_TIMEOUT_SECONDS, default_prompts_dir
+from mypai.defaults import DEFAULT_HTTP_TIMEOUT_SECONDS
 from mypai.gateway.attachments import is_inline_safe_mime
 from mypai.gateway.config import GatewayConfig
 from mypai.gateway.db import GatewayDatabase
 from mypai.gateway.ids import short_handle
 from mypai.gateway.media import StagedAttachment
+from mypai.http_clients import strip_code_fence
+from mypai.prompts import load_prompt_asset
 from mypai.rpc.process import iso_utc
 
 if TYPE_CHECKING:
@@ -56,20 +58,6 @@ def strip_ephemeral_context(text: str) -> str:
     return cleaned.strip()
 
 
-def load_prompt_asset(filename: str) -> str:
-    """Load a canonical prompt file from ~/.omp/agent/prompts/ (fail closed if missing or empty)."""
-    path = default_prompts_dir() / filename
-    if not path.is_file():
-        raise FileNotFoundError(
-            f"Canonical prompt asset not found: {path} "
-            "(deploy via `sandbox-ctl install mypai --new-config-from .` or set MYPAI_PROMPTS_DIR)"
-        )
-    text = path.read_text(encoding="utf-8").strip()
-    if not text:
-        raise ValueError(f"Canonical prompt asset is empty: {path}")
-    return text
-
-
 def _summary_prompt() -> str:
     """Return the canonical session summarization prompt."""
     return load_prompt_asset("session-summary.md")
@@ -77,12 +65,7 @@ def _summary_prompt() -> str:
 
 def parse_summary_json(raw: str) -> tuple[str, list[str]]:
     """Parse JSON summary output with graceful plain-text fallback."""
-    cleaned = _THINK_BLOCK_RE.sub("", raw).strip()
-    if cleaned.startswith("```"):
-        lines = cleaned.splitlines()
-        if len(lines) >= 2:
-            cleaned = "\n".join(lines[1:-1] if lines[-1].strip().startswith("```") else lines[1:])
-            cleaned = cleaned.strip()
+    cleaned = strip_code_fence(_THINK_BLOCK_RE.sub("", raw))
     try:
         parsed = json.loads(cleaned)
         if isinstance(parsed, dict) and isinstance(parsed.get("summary"), str):
@@ -348,14 +331,14 @@ async def persist_chat_turn(
 
 
 def resolve_summary_model(config: GatewayConfig) -> str:
-    """Resolve chat summarization model, preferring ``chat.summary_model`` (``nanbeige4.3-3b``)."""
+    """Resolve chat summarization model, preferring ``chat.summary_model`` (``tiny``)."""
     fields_set = getattr(config, "model_fields_set", set())
     if "chat_summary_model" in fields_set and config.chat_summary_model.strip():
         raw = config.chat_summary_model.strip()
     elif getattr(config, "chat", None) is not None and config.chat.summary_model.strip():
         raw = config.chat.summary_model.strip()
     else:
-        raw = config.chat_summary_model.strip() or "nanbeige4.3-3b"
+        raw = config.chat_summary_model.strip() or "tiny"
     return raw.removeprefix("llama.cpp/")
 
 

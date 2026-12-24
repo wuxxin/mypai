@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from pydantic import BaseModel, Field, field_validator
 
 from mypai.gateway.ids import new_call_id, short_handle
+from mypai.gateway.schemas import CallerType
 from mypai.rpc.process import iso_utc
 
 if TYPE_CHECKING:
@@ -65,7 +66,7 @@ class TurnTelemetryUpsertRequest(BaseModel):
     call_id: str | None = None
     parent_call_id: str | None = None
     source: str = Field(min_length=1)
-    caller_type: str | None = None
+    caller_type: CallerType | None = None
     client_id: str | None = None
     lane: TurnTelemetryLane | None = None
     runner: str | None = None

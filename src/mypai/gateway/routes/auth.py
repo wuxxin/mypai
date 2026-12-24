@@ -1,4 +1,4 @@
-"""Authentication routes for :22085/ui (/ui/login, /ui/auth, /ui/session, /ui/logout, /v1/ui/tickets)."""
+"""Authentication routes for WebUI (/ui/login, /ui/auth, /ui/session, /ui/logout, /v1/ui/tickets)."""
 
 from __future__ import annotations
 

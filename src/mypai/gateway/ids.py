@@ -37,10 +37,6 @@ VALID_PREFIXES: frozenset[str] = frozenset(
     }
 )
 
-_UUID_RE = re.compile(
-    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
-    re.IGNORECASE,
-)
 _PREFIXED_ID_RE = re.compile(
     r"^(IN|AK|AP|AT|CL|WK|EP|PL|TN|MR)-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$",
     re.IGNORECASE,
@@ -133,17 +129,12 @@ def is_valid_entity_id(value: str, *, prefix: EntityPrefix | None = None) -> boo
 
 
 def short_suffix(entity_id: str, *, chars: int = 4) -> str:
-    """Return the trailing *chars* random hex characters of a UUIDv7 entity ID.
-
-    For legacy non-UUID IDs (e.g. ``AP-75``), returns the unprefixed body unchanged.
-    """
+    """Return the trailing *chars* random hex characters of a UUIDv7 entity ID."""
     if chars < 1:
         raise ValueError("chars must be >= 1")
     _prefix, body = split_entity_id(entity_id)
-    if _UUID_RE.match(body):
-        hex_body = body.replace("-", "").lower()
-        return hex_body[-chars:]
-    return body.lower()
+    hex_body = body.replace("-", "").lower()
+    return hex_body[-chars:]
 
 
 def short_handle(entity_id: str, *, chars: int = 4) -> str:
@@ -196,12 +187,8 @@ def resolve_handle(
     matches: list[str] = []
     for cid in filtered:
         _, c_body = split_entity_id(cid)
-        c_body_lower = c_body.lower()
-        if _UUID_RE.match(c_body):
-            c_hex = c_body_lower.replace("-", "")
-            if c_hex.endswith(body_hex):
-                matches.append(cid)
-        elif c_body_lower == handle_body.lower():
+        c_hex = c_body.replace("-", "").lower()
+        if c_hex.endswith(body_hex):
             matches.append(cid)
 
     if len(matches) == 1:

@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 from typing import Any, cast
 
-import httpx
 import pytest
 
 from mypai.gateway.asks import AskService
@@ -18,7 +17,6 @@ from mypai.gateway.formatting import (
     format_structured_card,
 )
 from mypai.gateway.ids import PREFIX_ASK, is_valid_entity_id
-from mypai.mcp.peers import _query_running_dagu_llm_calls_async
 
 
 class _FakeChannel:
@@ -360,62 +358,3 @@ async def test_ask_service_uuidv7_message_refs_form_answers_and_wait_expiry() ->
     waited_exp = await svc.wait_for_resolution(text_ask_exp["id"], timeout_seconds=0.1)
     assert waited_exp["status"] == "expired"
     assert any(m.get("edit_timestamp") == exp_ts and "⏱ Expired" in m["text"] for m in ch.sent)
-
-
-@pytest.mark.asyncio
-async def test_query_running_dagu_llm_calls_formats_uniform_ids() -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/api/v1/dag-runs":
-            return httpx.Response(
-                200,
-                json={
-                    "dagRuns": [
-                        {
-                            "name": "hybrid-coding",
-                            "dagRunId": "run-abc",
-                            "statusLabel": "running",
-                            "startedAt": "2026-12-06T12:00:00Z",
-                        }
-                    ]
-                },
-            )
-        if request.url.path == "/api/v1/dag-runs/hybrid-coding/run-abc":
-            return httpx.Response(
-                200,
-                json={
-                    "dagRunDetails": {
-                        "nodes": [
-                            {
-                                "statusLabel": "running",
-                                "startedAt": "2026-12-06T12:00:05Z",
-                                "step": {
-                                    "name": "implement_agy",
-                                    "script": "ephemeral-agy --mode accept-edits -p hello",
-                                },
-                            },
-                            {
-                                "statusLabel": "running",
-                                "step": {
-                                    "name": "plain_shell",
-                                    "script": "echo hi",
-                                },
-                            },
-                        ]
-                    }
-                },
-            )
-        return httpx.Response(404)
-
-    calls = await _query_running_dagu_llm_calls_async(
-        "http://127.0.0.1:22080",
-        username="mypai",
-        password="pw",
-        transport=httpx.MockTransport(handler),
-    )
-    assert len(calls) == 1
-    item: dict[str, Any] = calls[0]
-    assert item["id"] == "dagu:hybrid-coding/run-abc/implement_agy"
-    assert item["dag"] == "hybrid-coding"
-    assert item["run_id"] == "run-abc"
-    assert item["step"] == "implement_agy"
-    assert item["harness"] == "agy"

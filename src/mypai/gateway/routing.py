@@ -1,31 +1,37 @@
-"""Unified principal routing engine: inform/ask/approval routing, controller delegation & urgency dispatch."""
+"""Unified principal routing engine: inform/ask/approval routing, DecisionEngine & urgency dispatch."""
 
 from __future__ import annotations
 
 import json
 import logging
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from mypai.gateway.approvals import ApprovalService
 from mypai.gateway.asks import AskService
 from mypai.gateway.channels.base import ChannelAdapter
-from mypai.gateway.config import GatewayConfig
+from mypai.gateway.config import (
+    DecisionOriginType,
+    DecisionRiskLevel,
+    GatewayConfig,
+)
 from mypai.gateway.db import GatewayDatabase
-from mypai.gateway.delegation import (
-    ControllerVerdict,
-    parse_controller_verdict,
+from mypai.gateway.decisions import (
+    DecisionEngine,
+    DecisionEvaluation,
+    DecisionRequest,
+    DecisionVerdict,
+    derive_presence_state,
 )
-from mypai.gateway.delegation import (
-    delegate_to_controller as _delegate_to_controller,
-)
-from mypai.gateway.delegation import (
-    resolve_session_approver as _resolve_session_approver,
+from mypai.gateway.delivery import (
+    close_desktop_for_entity,
+    deliver_with_desktop_fallback,
+    should_fallback_to_messenger,
 )
 from mypai.gateway.desktop_client import DesktopBridgeClient
 from mypai.gateway.formatting import format_for_desktop, resolve_desktop_icon
 from mypai.gateway.ids import new_ask_id, short_handle
-from mypai.gateway.informs import InformService, send_desktop_notification_compat
+from mypai.gateway.informs import InformService
 from mypai.gateway.mesh_client import OmpMeshPusher, parse_caller_pid
 from mypai.gateway.presence import PrincipalPresenceState
 from mypai.gateway.schemas import (
@@ -48,11 +54,17 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 __all__ = [
-    "ControllerVerdict",
+    "DecisionEngine",
+    "DecisionEvaluation",
+    "DecisionRequest",
+    "DecisionVerdict",
     "DesktopBridgeClient",
     "PrincipalRoutingEngine",
-    "parse_controller_verdict",
 ]
+
+_VALID_ORIGIN_TYPES: frozenset[str] = frozenset(
+    {"session", "terminal_escalate", "mcp", "workflow", "board"}
+)
 
 
 def _row_to_dict(row: Any) -> dict[str, Any]:
@@ -64,8 +76,54 @@ def _row_to_dict(row: Any) -> dict[str, Any]:
     return out
 
 
+def _infer_decision_origin(
+    *,
+    source: str,
+    metadata: dict[str, Any],
+    origin_type: DecisionOriginType | None = None,
+    caller_type: str | None = None,
+) -> DecisionOriginType:
+    if origin_type is not None:
+        return origin_type
+    raw_meta_origin = str(metadata.get("origin_type") or "").strip().lower()
+    if raw_meta_origin in _VALID_ORIGIN_TYPES:
+        return cast(DecisionOriginType, raw_meta_origin)
+    if metadata.get("terminal_escalate") is True:
+        return "terminal_escalate"
+    src_low = source.strip().lower()
+    if src_low.startswith("session:") or metadata.get("session"):
+        return "session"
+    if caller_type == "workflow" or src_low.startswith(("workflow:", "dagu:")):
+        return "workflow"
+    if src_low.startswith("board"):
+        return "board"
+    return "mcp"
+
+
+def _normalize_decision_source(source: str, metadata: dict[str, Any]) -> str:
+    clean_src = source.strip()
+    if clean_src.startswith("session:"):
+        return clean_src
+    sess_name = str(metadata.get("session") or "").strip()
+    if sess_name:
+        return f"session:{sess_name}"
+    return clean_src or "api"
+
+
+def _resolve_decision_risk(
+    risk: Literal["normal", "high"],
+    metadata: dict[str, Any],
+) -> DecisionRiskLevel:
+    if risk == "high":
+        return "high"
+    raw_meta_risk = str(metadata.get("risk_level") or "").strip().lower()
+    if raw_meta_risk == "low":
+        return "low"
+    return "normal"
+
+
 class PrincipalRoutingEngine:
-    """Unified router coordinating presence, urgency policy, controller delegation, and system ops."""
+    """Unified router coordinating presence, urgency policy, DecisionEngine, and system ops."""
 
     def __init__(
         self,
@@ -79,7 +137,8 @@ class PrincipalRoutingEngine:
         informs: InformService | None = None,
         sessions: NamedSessionManager | None = None,
         desktop_bridge: DesktopBridgeClient | None = None,
-        controller_runner: Any = None,
+        decision_engine: DecisionEngine | None = None,
+        tool_runner: Any = None,
         mesh_pusher: OmpMeshPusher | None = None,
     ) -> None:
         self._cfg = config
@@ -90,7 +149,11 @@ class PrincipalRoutingEngine:
         self._informs = informs
         self._presence = presence
         self._sessions = sessions
-        self._controller_runner = controller_runner
+        self._decisions = decision_engine or DecisionEngine(
+            config,
+            db=db,
+            tool_runner=tool_runner,
+        )
         self._desktop = desktop_bridge or DesktopBridgeClient(config.presence.desktop_bridge_socket)
         self._mesh_pusher = mesh_pusher or OmpMeshPusher(config.omp_daemon_dir)
         self._dispatched_system_ops: set[str] = set()
@@ -102,20 +165,14 @@ class PrincipalRoutingEngine:
             self._asks.set_on_resolved(self._on_item_resolved)
 
     async def _close_desktop_for_item(self, kind: str, item: dict[str, Any]) -> None:
-        req_id = str(item.get("id") or "").strip()
-        if req_id:
-            await self._desktop.close_request(req_id)
-            if self._db is not None and hasattr(self._db, "list_message_refs"):
-                try:
-                    refs = await self._db.list_message_refs(kind, req_id, channel="desktop")
-                    for ref in refs:
-                        ext = str(ref.get("external_id") or "")
-                        if ext.isdigit():
-                            await self._desktop.close_notification(int(ext))
-                except Exception:
-                    pass
-        elif isinstance(item.get("desktop_notification_id"), int):
-            await self._desktop.close_notification(int(item["desktop_notification_id"]))
+        raw_nid = item.get("desktop_notification_id")
+        await close_desktop_for_entity(
+            self._desktop,
+            self._db,
+            kind=kind,
+            entity_id=str(item.get("id") or ""),
+            desktop_notification_id=int(raw_nid) if isinstance(raw_nid, int) else None,
+        )
 
     async def _on_item_resolved(self, item: dict[str, Any]) -> None:
         req_id = str(item.get("id") or "").strip()
@@ -210,9 +267,7 @@ class PrincipalRoutingEngine:
             ):
                 eff_urgency = str(approval.get("urgency") or "normal")
                 is_urgent = eff_urgency == "urgent" or approval.get("risk") == "high"
-                if self._presence.is_messenger_silent() and not (
-                    is_urgent and self._cfg.presence.high_risk_bypass_silent_hours
-                ):
+                if not should_fallback_to_messenger(self._presence, self._cfg, is_urgent=is_urgent):
                     return {"ok": True, "fallback": "attention_queue", "request_id": request_id}
                 await self._approvals.deliver_to_channel(approval)
                 if self._db is not None:
@@ -234,9 +289,7 @@ class PrincipalRoutingEngine:
             ask = await self._asks.get_ask(request_id)
             if ask is not None and ask.get("status") == "pending" and ask.get("sent_ts") is None:
                 is_urgent = str(ask.get("urgency") or "normal") == "urgent"
-                if self._presence.is_messenger_silent() and not (
-                    is_urgent and self._cfg.presence.high_risk_bypass_silent_hours
-                ):
+                if not should_fallback_to_messenger(self._presence, self._cfg, is_urgent=is_urgent):
                     return {"ok": True, "fallback": "attention_queue", "request_id": request_id}
                 opts = list(ask.get("options") or [])
                 if len(opts) >= 2:
@@ -278,44 +331,9 @@ class PrincipalRoutingEngine:
     def informs(self) -> InformService | None:
         return self._informs
 
-    def resolve_session_approver(
-        self,
-        *,
-        source: str,
-        metadata: dict[str, Any] | None = None,
-    ) -> str | None:
-        """Resolve the configured approver strictly from server-side session config."""
-        return _resolve_session_approver(
-            config=self._cfg,
-            sessions=self._sessions,
-            source=source,
-            metadata=metadata,
-        )
-
-    async def delegate_to_controller(
-        self,
-        approver_name: str,
-        *,
-        kind: Literal["approval", "ask"],
-        source: str,
-        title: str,
-        summary: str,
-        options: list[str] | None = None,
-        metadata: dict[str, Any] | None = None,
-    ) -> ControllerVerdict:
-        """Run delegated policy review against stateless routing.controller or a named session."""
-        return await _delegate_to_controller(
-            config=self._cfg,
-            sessions=self._sessions,
-            controller_runner=self._controller_runner,
-            approver_name=approver_name,
-            kind=kind,
-            source=source,
-            title=title,
-            summary=summary,
-            options=options,
-            metadata=metadata,
-        )
+    @property
+    def decision_engine(self) -> DecisionEngine:
+        return self._decisions
 
     async def _log_event(
         self,
@@ -373,34 +391,46 @@ class PrincipalRoutingEngine:
         plan_file_path: str | None = None,
         metadata: dict[str, Any] | None = None,
         ui_surface: dict[str, Any] | None = None,
+        origin_type: DecisionOriginType | None = None,
         caller_type: str | None = None,
         llm: str | None = None,
         session_id: str | None = None,
         session_title: str | None = None,
     ) -> dict[str, Any]:
-        """Route an approval through HIGH-RISK guard, optional controller delegation, and urgency matrix."""
+        """Route an approval through DecisionEngine (with hard HIGH-RISK floor) and urgency matrix."""
         effective_risk: Literal["normal", "high"] = risk
         meta = dict(metadata or {})
 
-        verdict: ControllerVerdict | None = None
-        delegated_to: str | None = None
+        # Step 1: Unified DecisionEngine policy evaluation
+        eff_origin = _infer_decision_origin(
+            source=source,
+            metadata=meta,
+            origin_type=origin_type,
+            caller_type=caller_type,
+        )
+        decision_req = DecisionRequest(
+            kind="approval",
+            source=_normalize_decision_source(source, meta),
+            origin_type=eff_origin,
+            risk_level=_resolve_decision_risk(effective_risk, meta),
+            presence_state=derive_presence_state(self._presence),
+            title=title,
+            summary=summary,
+            context_artifacts={"metadata": meta} if meta else {},
+        )
+        evaluation = await self._decisions.evaluate(decision_req)
+        verdict = evaluation.verdict
+        delegated_to = evaluation.judge_name
+        verdict_dict = verdict.to_public_dict() if verdict is not None else None
 
-        # Step 1: Non-high-risk optional controller delegation
-        if effective_risk != "high":
-            approver_name = self.resolve_session_approver(source=source, metadata=meta)
-            if approver_name is not None:
-                delegated_to = approver_name
-                verdict = await self.delegate_to_controller(
-                    approver_name,
-                    kind="approval",
-                    source=source,
-                    title=title,
-                    summary=summary,
-                    metadata=meta,
-                )
-                meta["delegation_verdict"] = verdict.to_dict()
+        if verdict is not None and verdict_dict is not None:
+            meta["delegation_verdict"] = verdict_dict
+            if evaluation.policy_mode == "advisory":
+                meta["decision_advisory"] = verdict_dict
+
+            if evaluation.auto_resolved and delegated_to and effective_risk != "high":
+                eff_urgency = resolve_approval_urgency(effective_risk, urgency)
                 if verdict.decision == "approve":
-                    eff_urgency = resolve_approval_urgency(effective_risk, urgency)
                     approval = await self._approvals.create_approval(
                         source=source,
                         title=title,
@@ -410,7 +440,7 @@ class PrincipalRoutingEngine:
                         mode=mode,
                         ttl_seconds=ttl_seconds,
                         target_channel=target_channel,
-                        routing_reason="controller_delegated",
+                        routing_reason="decision_delegated",
                         callback_url=callback_url,
                         action_hash=action_hash,
                         idempotency_key=idempotency_key,
@@ -420,28 +450,28 @@ class PrincipalRoutingEngine:
                         metadata=meta,
                         ui_surface=ui_surface,
                         deliver=False,
-                        routing_target=f"controller:{approver_name}",
-                        delegated_to=approver_name,
-                        delegation_verdict=verdict.to_dict(),
+                        routing_target=f"decision:{delegated_to}",
+                        delegated_to=delegated_to,
+                        delegation_verdict=verdict_dict,
                         session_id=session_id,
                         session_title=session_title,
                     )
                     resolved = await self._approvals.resolve_approval(
                         approval["id"],
                         decision="approved",
-                        resolved_by=f"controller:{approver_name}",
+                        resolved_by=f"decision:{delegated_to}",
                         note=verdict.reason,
                     )
                     final = resolved or approval
                     await self._log_event(
                         "approval_delegated",
                         source=source,
-                        channel=f"controller:{approver_name}",
+                        channel=f"decision:{delegated_to}",
                         summary=(
-                            f"[approval:{short_handle(str(final['id']))} auto-approved by {approver_name}] "
+                            f"[approval:{short_handle(str(final['id']))} auto-approved by {delegated_to}] "
                             f"{title}: {verdict.reason[:200]}"
                         ),
-                        payload={"approval_id": final["id"], "verdict": verdict.to_dict()},
+                        payload={"approval_id": final["id"], "verdict": verdict_dict},
                         caller_type=caller_type,
                         llm=llm,
                         session_id=session_id,
@@ -449,8 +479,7 @@ class PrincipalRoutingEngine:
                     )
                     return final
 
-                if verdict.decision in ("deny_adjust", "deny_violation"):
-                    eff_urgency = resolve_approval_urgency(effective_risk, urgency)
+                if verdict.decision in ("revise", "deny"):
                     approval = await self._approvals.create_approval(
                         source=source,
                         title=title,
@@ -460,7 +489,7 @@ class PrincipalRoutingEngine:
                         mode=mode,
                         ttl_seconds=ttl_seconds,
                         target_channel=target_channel,
-                        routing_reason="controller_delegated",
+                        routing_reason="decision_delegated",
                         callback_url=callback_url,
                         action_hash=action_hash,
                         idempotency_key=idempotency_key,
@@ -470,30 +499,30 @@ class PrincipalRoutingEngine:
                         metadata=meta,
                         ui_surface=ui_surface,
                         deliver=False,
-                        routing_target=f"controller:{approver_name}",
-                        delegated_to=approver_name,
-                        delegation_verdict=verdict.to_dict(),
+                        routing_target=f"decision:{delegated_to}",
+                        delegated_to=delegated_to,
+                        delegation_verdict=verdict_dict,
                         session_id=session_id,
                         session_title=session_title,
                     )
                     resolved = await self._approvals.resolve_approval(
                         approval["id"],
                         decision="denied",
-                        resolved_by=f"controller:{approver_name}",
+                        resolved_by=f"decision:{delegated_to}",
                         note=f"[{verdict.decision}] {verdict.reason}",
                     )
                     final = resolved or approval
                     deny_body = (
-                        f"⛔ **{short_handle(str(final['id']))}** denied by `{approver_name}` "
+                        f"⛔ **{short_handle(str(final['id']))}** denied by `{delegated_to}` "
                         f"({verdict.decision})\n{verdict.reason}"
                     )
                     if self._informs is not None:
                         await self._informs.create_inform(
-                            title=f"Controller denied {short_handle(str(final['id']))}: {title}",
+                            title=f"Judge denied {short_handle(str(final['id']))}: {title}",
                             body=deny_body,
                             tier="info",
                             urgency="normal",
-                            source=f"controller:{approver_name}",
+                            source=f"decision:{delegated_to}",
                             session_id=session_id,
                             session_title=session_title,
                         )
@@ -502,12 +531,12 @@ class PrincipalRoutingEngine:
                     await self._log_event(
                         "approval_delegated",
                         source=source,
-                        channel=f"controller:{approver_name}",
+                        channel=f"decision:{delegated_to}",
                         summary=(
-                            f"[approval:{short_handle(str(final['id']))} {verdict.decision} by {approver_name}] "
+                            f"[approval:{short_handle(str(final['id']))} {verdict.decision} by {delegated_to}] "
                             f"{title}: {verdict.reason[:200]}"
                         ),
-                        payload={"approval_id": final["id"], "verdict": verdict.to_dict()},
+                        payload={"approval_id": final["id"], "verdict": verdict_dict},
                         caller_type=caller_type,
                         llm=llm,
                         session_id=session_id,
@@ -515,8 +544,8 @@ class PrincipalRoutingEngine:
                     )
                     return final
 
-                if verdict.decision == "escalate_high_risk":
-                    effective_risk = "high"
+            if verdict.decision == "escalate_high_risk":
+                effective_risk = "high"
 
         # Step 2: Urgency x Channel Policy Matrix (risk='high' always enforces urgency='urgent')
         eff_urgency = resolve_approval_urgency(effective_risk, urgency)
@@ -549,7 +578,7 @@ class PrincipalRoutingEngine:
             deliver=deliver_messenger,
             routing_target=target,
             delegated_to=delegated_to,
-            delegation_verdict=verdict.to_dict() if verdict else None,
+            delegation_verdict=verdict_dict,
             session_id=session_id,
             session_title=session_title,
         )
@@ -579,43 +608,52 @@ class PrincipalRoutingEngine:
             if approval.get("plan_file_path"):
                 dialog_payload["plan_file_path"] = approval["plan_file_path"]
 
-            desktop_notif_id = await send_desktop_notification_compat(
-                self._desktop,
-                title=g_title,
-                body=g_body,
-                critical=is_urgent,
-                app_icon=resolve_desktop_icon(title=title, kind="approval", high_risk=is_urgent),
-                actions=[
-                    (f"approve:{approval['id']}", "Approve"),
-                    (f"deny:{approval['id']}", "Deny"),
-                    (f"details:{approval['id']}", "Details…"),
-                ],
-                request_id=str(approval["id"]),
-                kind="approval",
-                dialog=dialog_payload,
+            async def _send_desktop_approval() -> bool:
+                nid = await self._desktop.send_notification(
+                    title=g_title,
+                    body=g_body,
+                    critical=is_urgent,
+                    app_icon=resolve_desktop_icon(
+                        title=title, kind="approval", high_risk=is_urgent
+                    ),
+                    actions=[
+                        (f"approve:{approval['id']}", "Approve"),
+                        (f"deny:{approval['id']}", "Deny"),
+                        (f"details:{approval['id']}", "Details…"),
+                    ],
+                    request_id=str(approval["id"]),
+                    kind="approval",
+                    dialog=dialog_payload,
+                )
+                if nid is not None:
+                    approval["desktop_notification_id"] = nid
+                    if self._db is not None:
+                        await self._approvals.set_desktop_notification_id(approval["id"], nid)
+                    return True
+                return False
+
+            async def _send_messenger_fallback() -> bool:
+                if deliver_messenger:
+                    return True
+                await self._approvals.deliver_to_channel(approval)
+                return True
+
+            final_target, _d_ok, _m_ok = await deliver_with_desktop_fallback(
+                routing_target=target,
+                presence=self._presence,
+                config=self._cfg,
+                is_urgent=is_urgent,
+                send_desktop=_send_desktop_approval,
+                send_messenger=_send_messenger_fallback,
             )
-            if desktop_notif_id is not None and self._db is not None:
-                await self._approvals.set_desktop_notification_id(approval["id"], desktop_notif_id)
-                approval["desktop_notification_id"] = desktop_notif_id
-            elif target == "desktop" and not deliver_messenger:
-                # Desktop bridge failed mid-flight: fall back to messenger unless silent
-                if (not self._presence.is_messenger_silent()) or (
-                    is_urgent and self._cfg.presence.high_risk_bypass_silent_hours
-                ):
-                    await self._approvals.deliver_to_channel(approval)
-                    approval["routing_target"] = "messenger"
-                    if self._db is not None:
-                        await self._db.pool.execute(
-                            "UPDATE principal_approvals SET routing_target = 'messenger' WHERE id = $1",
-                            approval["id"],
-                        )
-                else:
-                    approval["routing_target"] = "attention_queue"
-                    if self._db is not None:
-                        await self._db.pool.execute(
-                            "UPDATE principal_approvals SET routing_target = 'attention_queue' WHERE id = $1",
-                            approval["id"],
-                        )
+            if final_target != target:
+                approval["routing_target"] = final_target
+                if self._db is not None:
+                    await self._db.pool.execute(
+                        "UPDATE principal_approvals SET routing_target = $2 WHERE id = $1",
+                        approval["id"],
+                        final_target,
+                    )
 
         return approval
 
@@ -635,12 +673,13 @@ class PrincipalRoutingEngine:
         idempotency_key: str | None = None,
         metadata: dict[str, Any] | None = None,
         ui_surface: dict[str, Any] | None = None,
+        origin_type: DecisionOriginType | None = None,
         caller_type: str | None = None,
         llm: str | None = None,
         session_id: str | None = None,
         session_title: str | None = None,
     ) -> dict[str, Any]:
-        """Route a structured `ask` through optional controller delegation and the Urgency x Channel matrix."""
+        """Route a structured `ask` through DecisionEngine and the Urgency x Channel matrix."""
         if idempotency_key and self._db is not None:
             existing_ask = await self._db.pool.fetchrow(
                 "SELECT * FROM principal_asks WHERE idempotency_key = $1",
@@ -659,23 +698,41 @@ class PrincipalRoutingEngine:
             if ttl_seconds is not None
             else self._cfg.routing.default_approval_ttl_seconds
         )
-        delegated_to: str | None = None
-        verdict: ControllerVerdict | None = None
 
-        approver_name = self.resolve_session_approver(source=source, metadata=meta)
-        if approver_name is not None:
-            delegated_to = approver_name
-            verdict = await self.delegate_to_controller(
-                approver_name,
-                kind="ask",
-                source=source,
-                title=question[:120],
-                summary=question,
-                options=clean_options,
-                metadata=meta,
-            )
-            meta["delegation_verdict"] = verdict.to_public_dict()
-            if verdict.decision == "approve" and verdict.cited_rule and verdict.answer:
+        eff_origin = _infer_decision_origin(
+            source=source,
+            metadata=meta,
+            origin_type=origin_type,
+            caller_type=caller_type,
+        )
+        decision_req = DecisionRequest(
+            kind="ask",
+            source=_normalize_decision_source(source, meta),
+            origin_type=eff_origin,
+            risk_level=_resolve_decision_risk("normal", meta),
+            presence_state=derive_presence_state(self._presence),
+            title=question[:120],
+            summary=question,
+            options=clean_options,
+            context_artifacts={"metadata": meta} if meta else {},
+        )
+        evaluation = await self._decisions.evaluate(decision_req)
+        verdict = evaluation.verdict
+        delegated_to = evaluation.judge_name
+        verdict_dict = verdict.to_public_dict() if verdict is not None else None
+
+        if verdict is not None and verdict_dict is not None:
+            meta["delegation_verdict"] = verdict_dict
+            if evaluation.policy_mode == "advisory":
+                meta["decision_advisory"] = verdict_dict
+
+            if (
+                evaluation.auto_resolved
+                and delegated_to
+                and verdict.decision == "approve"
+                and verdict.cited_rule
+                and verdict.answer
+            ):
                 ask_id = new_ask_id()
                 if self._db is not None:
                     await self._db.pool.execute(
@@ -691,7 +748,7 @@ class PrincipalRoutingEngine:
                             $1, 'ask', $2, $3, $4::jsonb, $5, $6,
                             $7, 'answered', $8::jsonb, $9, $10, $11,
                             $12, $13::jsonb, $14::jsonb, $15, $16::jsonb,
-                            $17, $18, 'controller_delegated',
+                            $17, $18, 'decision_delegated',
                             $19, $20, now(), now()
                         )
                         ON CONFLICT (idempotency_key) DO NOTHING
@@ -705,27 +762,27 @@ class PrincipalRoutingEngine:
                         eff_urgency,
                         [verdict.answer],
                         verdict.answer,
-                        f"controller:{approver_name}",
-                        f"controller:{approver_name}",
+                        f"decision:{delegated_to}",
+                        f"decision:{delegated_to}",
                         idempotency_key,
                         meta,
                         ui_surface,
-                        approver_name,
-                        verdict.to_public_dict(),
+                        delegated_to,
+                        verdict_dict,
                         target_channel,
-                        f"controller:{approver_name}",
+                        f"decision:{delegated_to}",
                         session_id,
                         session_title,
                     )
                 await self._log_event(
                     "ask_delegated",
                     source=source,
-                    channel=f"controller:{approver_name}",
+                    channel=f"decision:{delegated_to}",
                     summary=(
-                        f"[ask:{short_handle(ask_id)} answered by {approver_name} ({verdict.cited_rule})] "
+                        f"[ask:{short_handle(ask_id)} answered by {delegated_to} ({verdict.cited_rule})] "
                         f"{question[:160]} -> {verdict.answer[:160]}"
                     ),
-                    payload={"ask_id": ask_id, "verdict": verdict.to_dict()},
+                    payload={"ask_id": ask_id, "verdict": verdict_dict},
                     caller_type=caller_type,
                     llm=llm,
                     session_id=session_id,
@@ -741,10 +798,10 @@ class PrincipalRoutingEngine:
                     "selected_options": [verdict.answer],
                     "answer": verdict.answer,
                     "cited_rule": verdict.cited_rule,
-                    "resolved_by": f"controller:{approver_name}",
+                    "resolved_by": f"decision:{delegated_to}",
                     "target_channel": target_channel,
-                    "routing_target": f"controller:{approver_name}",
-                    "routing_reason": "controller_delegated",
+                    "routing_target": f"decision:{delegated_to}",
+                    "routing_reason": "decision_delegated",
                     "async_follow_up": False,
                 }
 
@@ -777,7 +834,7 @@ class PrincipalRoutingEngine:
                     ui_surface=ui_surface,
                     deliver=False,
                     delegated_to=delegated_to,
-                    delegation_verdict=verdict.to_dict() if verdict else None,
+                    delegation_verdict=verdict_dict,
                     session_id=session_id,
                     session_title=session_title,
                 )
@@ -792,7 +849,7 @@ class PrincipalRoutingEngine:
                     return final
                 return item
 
-            item = {
+            return {
                 "id": ask_id,
                 "kind": "ask",
                 "source": source,
@@ -807,7 +864,6 @@ class PrincipalRoutingEngine:
                 "session_title": session_title,
                 "async_follow_up": mode == "async",
             }
-            return item
 
         # Interactive delivery: desktop-first when desktop active (with messenger fallback on offline)
         if target in ("desktop", "cc_both") and self._asks is not None:
@@ -842,19 +898,35 @@ class PrincipalRoutingEngine:
                 kind="ask",
                 high_risk=is_urgent,
             )
-            desktop_nid = await send_desktop_notification_compat(
-                self._desktop,
-                title=g_title,
-                body=g_body,
-                critical=is_urgent,
-                app_icon=resolve_desktop_icon(title=question, kind="ask", high_risk=is_urgent),
-                actions=actions,
-                request_id=ask_id,
-                kind="ask",
-                options=clean_options,
-                dialog=dialog_spec,
+            desktop_nid_holder: list[int | None] = [None]
+
+            async def _send_desktop_ask() -> bool:
+                nid = await self._desktop.send_notification(
+                    title=g_title,
+                    body=g_body,
+                    critical=is_urgent,
+                    app_icon=resolve_desktop_icon(title=question, kind="ask", high_risk=is_urgent),
+                    actions=actions,
+                    request_id=ask_id,
+                    kind="ask",
+                    options=clean_options,
+                    dialog=dialog_spec,
+                )
+                desktop_nid_holder[0] = nid
+                return nid is not None
+
+            async def _noop_messenger() -> bool:
+                return True
+
+            final_target, desktop_ok, _m_ok = await deliver_with_desktop_fallback(
+                routing_target=target,
+                presence=self._presence,
+                config=self._cfg,
+                is_urgent=is_urgent,
+                send_desktop=_send_desktop_ask,
+                send_messenger=_noop_messenger,
             )
-            if desktop_nid is not None:
+            if desktop_ok:
                 out = await self._asks.create_ask(
                     ask_id=ask_id,
                     source=source,
@@ -872,9 +944,9 @@ class PrincipalRoutingEngine:
                     metadata=meta,
                     ui_surface=ui_surface,
                     deliver=(target == "cc_both"),
-                    desktop_notification_id=desktop_nid,
+                    desktop_notification_id=desktop_nid_holder[0],
                     delegated_to=delegated_to,
-                    delegation_verdict=verdict.to_dict() if verdict else None,
+                    delegation_verdict=verdict_dict,
                     session_id=session_id,
                     session_title=session_title,
                 )
@@ -890,12 +962,8 @@ class PrincipalRoutingEngine:
                     final["async_follow_up"] = False
                     return final
                 return out
-            # Desktop bridge offline: fall back to messenger unless silent
-            if (not self._presence.is_messenger_silent()) or (
-                is_urgent and self._cfg.presence.high_risk_bypass_silent_hours
-            ):
-                target = "messenger"
-            else:
+
+            if final_target == "attention_queue":
                 out = await self._asks.create_ask(
                     ask_id=ask_id,
                     source=source,
@@ -914,7 +982,7 @@ class PrincipalRoutingEngine:
                     ui_surface=ui_surface,
                     deliver=False,
                     delegated_to=delegated_to,
-                    delegation_verdict=verdict.to_dict() if verdict else None,
+                    delegation_verdict=verdict_dict,
                     session_id=session_id,
                     session_title=session_title,
                 )
@@ -928,6 +996,8 @@ class PrincipalRoutingEngine:
                     final["async_follow_up"] = False
                     return final
                 return out
+
+            target = "messenger"
 
         # Messenger delivery via AskService (native poll if >=2 options and not free_text, else text)
         if self._asks is not None:
@@ -948,7 +1018,7 @@ class PrincipalRoutingEngine:
                 ui_surface=ui_surface,
                 deliver=True,
                 delegated_to=delegated_to,
-                delegation_verdict=verdict.to_dict() if verdict else None,
+                delegation_verdict=verdict_dict,
                 session_id=session_id,
                 session_title=session_title,
             )

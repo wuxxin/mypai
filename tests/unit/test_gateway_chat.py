@@ -34,13 +34,7 @@ from mypai.gateway.inbound import InboundRouter
 from mypai.gateway.media import MediaPipeline, StagedAttachment
 from mypai.gateway.presence import PrincipalPresenceState
 from mypai.gateway.ui_auth import UiAuthManager
-from mypai.mcp.peers import (
-    ManagedPeerManager,
-    OmpMeshClient,
-    PeersPolicy,
-    _query_gateway_sessions_async,
-    create_server,
-)
+from mypai.mcp.peers import _query_gateway_sessions_async
 from tests.unit.gateway_stubs import StubWorkflowTrigger
 
 # Opt-in dedicated test DB only — NEVER connect unit tests to the live production
@@ -839,34 +833,6 @@ async def test_api_reactions_status_zero_llm_and_peers_visibility(tmp_path: Path
     assert reachable is True
     assert auth_err is None
     assert len(named) == 1 and named[0]["name"] == "principal-chat"
-
-    # Full peers-mcp server list_peers exposes unified flat agents[] table
-    policy = PeersPolicy.load(role="peer")
-    mesh = OmpMeshClient(daemon_dir=tmp_path / "no-daemon")
-    server = create_server(
-        policy=policy,
-        mesh=mesh,
-        manager=ManagedPeerManager(),
-        gateway_token="tok-p4",
-        gateway_transport=httpx.MockTransport(gw_sessions_handler),
-        dagu_transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"dagRuns": []})),
-        pulse_transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"status": "ok"})),
-    )
-    tools = await server.list_tools()
-    assert any(t.name == "list_peers" for t in tools)
-    raw_res = await server.call_tool("list_peers", {})
-    payload = (
-        dict(raw_res.structured_content)
-        if getattr(raw_res, "structured_content", None) is not None
-        else json.loads(raw_res.content[0].text)
-    )
-    assert payload["caller"]["role"] == "peer"
-    pc_agent = next(a for a in payload["agents"] if a["id"] == "session:principal-chat")
-    assert pc_agent["type"] == "headless-harness"
-    assert pc_agent["llm"] == "local"
-    assert pc_agent["source"] == "session/principal-chat"
-    assert pc_agent["status"] == "idle"
-    assert pc_agent["actions"] == ["send"]
 
     # Empty sessions -> [] (no fabricated default); 401 -> auth_error
     ok_empty, empty_named, err_empty = await _query_gateway_sessions_async(
@@ -1757,8 +1723,8 @@ for line in sys.stdin:
 
 
 @pytest.mark.asyncio
-async def test_chat_memory_summary_uses_nanbeige_zero_thinking_and_strips_think() -> None:
-    """chat_memory.py defaults to cfg.chat.summary_model (nanbeige4.3-3b) with zero-thinking."""
+async def test_chat_memory_summary_uses_tiny_zero_thinking_and_strips_think() -> None:
+    """chat_memory.py defaults to cfg.chat.summary_model (tiny) with zero-thinking."""
     seen_payloads: list[dict[str, Any]] = []
 
     def _handler(req: httpx.Request) -> httpx.Response:
@@ -1778,12 +1744,12 @@ async def test_chat_memory_summary_uses_nanbeige_zero_thinking_and_strips_think(
         )
 
     cfg = GatewayConfig()
-    assert resolve_summary_model(cfg) == "nanbeige4.3-3b"
+    assert resolve_summary_model(cfg) == "tiny"
     async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
         raw = await summarize_transcript_via_router(cfg, client, "principal: hello\nassistant: hi")
     assert raw is not None
     assert len(seen_payloads) == 1
-    assert seen_payloads[0]["model"] == "nanbeige4.3-3b"
+    assert seen_payloads[0]["model"] == "tiny"
     assert seen_payloads[0]["reasoning_effort"] == "none"
     assert seen_payloads[0]["reasoning_budget"] == 0
     assert seen_payloads[0]["chat_template_kwargs"] == {"enable_thinking": False}
@@ -1791,3 +1757,50 @@ async def test_chat_memory_summary_uses_nanbeige_zero_thinking_and_strips_think(
     summary, topics = _parse_summary_json(raw)
     assert summary == "- Synced"
     assert topics == ["sync"]
+
+
+@pytest.mark.asyncio
+async def test_chat_turn_timeout_surfaces_actionable_delegation_message(tmp_path: Path) -> None:
+    """Hitting the interactive chat turn timeout cap surfaces explicit delegation guidance."""
+    hanging_script = tmp_path / "hanging_chat_rpc.py"
+    hanging_script.write_text(
+        """#!/usr/bin/env python3
+import json, sys, time
+print(json.dumps({"type": "ready", "protocolVersion": 1}), flush=True)
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    req = json.loads(line)
+    if req.get("type") == "abort":
+        print(json.dumps({"type": "aborted"}), flush=True)
+    elif req.get("type") == "prompt":
+        time.sleep(10)
+""",
+        encoding="utf-8",
+    )
+    hanging_script.chmod(0o755)
+
+    cfg = GatewayConfig(chat_turn_timeout_seconds=0.4)
+    spec = NamedSessionConfig(
+        name="principal-chat",
+        kind="chat",
+        enabled=True,
+        start="on_demand",
+        cwd=tmp_path,
+        preamble="test preamble",
+        turn_timeout_seconds=0.4,
+    )
+    ctrl = PrincipalChatController(
+        cfg,
+        None,
+        cast(Any, _FakeChannel()),
+        session_config=spec,
+        lifeos_cmd_override=[sys.executable, "-u", str(hanging_script)],
+    )
+    try:
+        res = await ctrl.submit_surface_turn(text="run massive job", source_channel="ui")
+        assert res["ok"] is False
+        assert "workflow-mcp dagu_execute" in str(res.get("error") or "")
+        assert "board_create" in str(res.get("error") or "")
+    finally:
+        await ctrl.stop()

@@ -1,0 +1,203 @@
+"""Unified delivery fallback, callback retry, desktop-close, SSE publish & resolved-via helpers."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections.abc import Awaitable, Callable
+from typing import TYPE_CHECKING, Any
+
+import httpx
+
+from mypai.defaults import DEFAULT_RETRY_BACKOFFS
+from mypai.gateway.backends import WorkflowTrigger
+from mypai.gateway.config import GatewayConfig
+from mypai.gateway.desktop_client import DesktopBridgeClient
+from mypai.gateway.presence import PrincipalPresenceState
+from mypai.gateway.workflow import parse_dagu_callback_url
+
+if TYPE_CHECKING:
+    from mypai.gateway.db import GatewayDatabase
+    from mypai.gateway.events import UiEventBus
+
+log = logging.getLogger(__name__)
+
+
+def format_resolved_via(resolved_by: str | None) -> str:
+    """Format a compact ``via <surface>`` attribution suffix for edited Signal cards."""
+    raw = str(resolved_by or "").strip()
+    if not raw:
+        return ""
+    lower = raw.lower()
+    if lower == "ui" or lower.startswith("ui:"):
+        return "via UI"
+    if lower == "desktop" or lower.startswith("desktop:"):
+        return "via Desktop"
+    if lower.startswith(("controller:", "decision:")):
+        judge_name = raw.split(":", 1)[1].strip() or "judge"
+        return f"via {judge_name}"
+    if lower == "dagu" or lower.startswith("dagu:"):
+        return "via Dagu"
+    if lower == "terminal" or lower.startswith("terminal:"):
+        return "via Terminal"
+    if lower == "api" or lower.startswith("api:"):
+        return "via API"
+    return ""
+
+
+def should_fallback_to_messenger(
+    presence: PrincipalPresenceState,
+    config: GatewayConfig,
+    *,
+    is_urgent: bool,
+) -> bool:
+    """Return True if messenger fallback is permitted when desktop delivery fails or is dismissed."""
+    return (not presence.is_messenger_silent()) or (
+        is_urgent and config.presence.high_risk_bypass_silent_hours
+    )
+
+
+async def deliver_with_desktop_fallback(
+    *,
+    routing_target: str,
+    presence: PrincipalPresenceState,
+    config: GatewayConfig,
+    is_urgent: bool,
+    send_desktop: Callable[[], Awaitable[bool]],
+    send_messenger: Callable[[], Awaitable[bool]],
+) -> tuple[str, bool, bool]:
+    """Unified desktop -> quiet-check -> messenger-fallback -> attention_queue delivery flow.
+
+    Returns ``(final_routing_target, desktop_ok, messenger_ok)``.
+    """
+    desktop_ok = False
+    messenger_ok = False
+    eff_target = routing_target
+
+    if eff_target in ("desktop", "cc_both"):
+        try:
+            desktop_ok = bool(await send_desktop())
+        except Exception:
+            log.warning("Desktop delivery failed during unified dispatch", exc_info=True)
+            desktop_ok = False
+
+        if eff_target == "desktop" and not desktop_ok:
+            if should_fallback_to_messenger(presence, config, is_urgent=is_urgent):
+                eff_target = "messenger"
+            else:
+                return "attention_queue", False, False
+
+    if eff_target in ("messenger", "cc_both"):
+        try:
+            messenger_ok = bool(await send_messenger())
+        except Exception:
+            log.warning("Messenger delivery failed during unified dispatch", exc_info=True)
+            messenger_ok = False
+
+    return eff_target, desktop_ok, messenger_ok
+
+
+async def deliver_callback_with_retry(
+    *,
+    url: str,
+    payload: dict[str, Any],
+    http_client: httpx.AsyncClient,
+    workflows: WorkflowTrigger | None = None,
+    dagu_decision: str = "approved",
+    dagu_note: str | None = None,
+    log_label: str = "callback",
+    backoffs: tuple[float, ...] = DEFAULT_RETRY_BACKOFFS,
+) -> tuple[bool, str | None]:
+    """Deliver a ``dagu://`` or loopback HTTP POST callback with exponential backoff retries.
+
+    Returns ``(delivered, last_error)``.
+    """
+    dagu_target = parse_dagu_callback_url(url)
+    last_err: str | None = None
+    for attempt, delay in enumerate((0.0, *backoffs)):
+        if delay > 0:
+            await asyncio.sleep(delay)
+        try:
+            if dagu_target is not None:
+                if workflows is None:
+                    raise RuntimeError("Dagu workflow backend not configured for dagu:// callback")
+                dag_name, dag_run_id, step_name = dagu_target
+                await workflows.resolve_step(
+                    dag_name,
+                    dag_run_id,
+                    step_name,
+                    decision=dagu_decision,
+                    note=dagu_note,
+                )
+            else:
+                resp = await http_client.post(url, json=payload)
+                resp.raise_for_status()
+            return True, None
+        except Exception as exc:
+            last_err = str(exc)
+            log.warning("%s attempt %d failed: %s", log_label, attempt + 1, exc)
+    return False, last_err
+
+
+async def close_desktop_for_entity(
+    desktop: DesktopBridgeClient,
+    db: GatewayDatabase | None,
+    *,
+    kind: str,
+    entity_id: str,
+    desktop_notification_id: int | None = None,
+) -> None:
+    """Close GNOME desktop notification(s) and request dialog associated with an entity."""
+    clean_id = entity_id.strip()
+    if clean_id:
+        if db is not None and hasattr(db, "list_message_refs"):
+            try:
+                refs = await db.list_message_refs(kind, clean_id, channel="desktop")
+                for ref in refs:
+                    ext = str(ref.get("external_id") or "")
+                    if ext.isdigit():
+                        await desktop.close_notification(int(ext))
+            except Exception:
+                log.debug(
+                    "Failed to close desktop notification refs for %s %s",
+                    kind,
+                    clean_id,
+                    exc_info=True,
+                )
+        try:
+            await desktop.close_request(clean_id)
+        except Exception:
+            log.debug("Failed to close desktop request %s", clean_id, exc_info=True)
+    elif isinstance(desktop_notification_id, int):
+        try:
+            await desktop.close_notification(desktop_notification_id)
+        except Exception:
+            log.debug(
+                "Failed to close desktop notification %s",
+                desktop_notification_id,
+                exc_info=True,
+            )
+
+
+def publish_event_safe(
+    event_bus: UiEventBus | None,
+    topic: str,
+    data: dict[str, Any],
+) -> None:
+    """Best-effort SSE publication helper owned by gateway services."""
+    if event_bus is None:
+        return
+    try:
+        event_bus.publish(topic, data)
+    except Exception:
+        log.debug("Failed to publish SSE event on topic %s", topic, exc_info=True)
+
+
+__all__ = [
+    "close_desktop_for_entity",
+    "deliver_callback_with_retry",
+    "deliver_with_desktop_fallback",
+    "format_resolved_via",
+    "publish_event_safe",
+    "should_fallback_to_messenger",
+]

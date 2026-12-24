@@ -33,6 +33,7 @@ from mypai.gateway.ui_auth import UiAuthManager, UiSession, sanitize_next_path
 if TYPE_CHECKING:
     from mypai.gateway.board import BoardService
     from mypai.gateway.board_dispatcher import BoardDispatcher
+    from mypai.gateway.decisions import DecisionEngine
     from mypai.gateway.inference_bridge import InferenceEventBridge
     from mypai.gateway.mood import MoodReviewEngine
 
@@ -88,6 +89,8 @@ class GatewayContext:
     dagu_proxy: DaguReverseProxy
     started_at: datetime
     status_pad: StatusPadController | None = None
+    decision_engine: DecisionEngine | None = None
+    hitl_bridge: Any | None = None
     board: BoardService | None = None
     board_dispatcher: BoardDispatcher | None = None
     inference_bridge: InferenceEventBridge | None = None

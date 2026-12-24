@@ -3,21 +3,28 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
+import hashlib
 import logging
 import shlex
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import httpx
 
-from mypai.defaults import DEFAULT_RETRY_BACKOFFS
 from mypai.gateway.attachments import AttachmentRecord, AttachmentStore
 from mypai.gateway.backends import WorkflowTrigger
 from mypai.gateway.channels.base import ChannelAdapter
 from mypai.gateway.config import GatewayConfig
 from mypai.gateway.db import GatewayDatabase
+from mypai.gateway.delivery import (
+    close_desktop_for_entity,
+    deliver_callback_with_retry,
+    deliver_with_desktop_fallback,
+    publish_event_safe,
+    should_fallback_to_messenger,
+)
 from mypai.gateway.desktop_client import DesktopBridgeClient
 from mypai.gateway.formatting import (
     format_for_desktop,
@@ -41,7 +48,6 @@ from mypai.gateway.schemas import (
     resolve_inform_urgency,
     validate_callback_url,
 )
-from mypai.gateway.workflow import parse_dagu_callback_url
 from mypai.rpc.process import iso_utc
 
 if TYPE_CHECKING:
@@ -101,22 +107,51 @@ def _format_workflow_params(params: dict[str, Any]) -> str:
     return " ".join(tokens)
 
 
-async def send_desktop_notification_compat(
-    desktop: DesktopBridgeClient,
-    **kwargs: Any,
-) -> int | None:
-    """Invoke ``desktop.send_notification`` passing optional Phase 8 kwargs only when supported."""
-    fn = desktop.send_notification
-    try:
-        sig = inspect.signature(fn)
-        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
-        if has_var_kw:
-            filtered = kwargs
-        else:
-            filtered = {k: v for k, v in kwargs.items() if k in sig.parameters}
-    except (TypeError, ValueError):
-        filtered = kwargs
-    return await fn(**filtered)
+def _detect_workflow_failure_dag(
+    *,
+    source: str,
+    caller_type: str | None,
+    tier: InformTier,
+    title: str | None,
+    idempotency_key: str | None,
+    metadata: dict[str, Any],
+) -> str | None:
+    """Return the DAG name if this inform represents a Dagu workflow failure, else None."""
+    meta_dag = str(metadata.get("dag_name") or "").strip()
+    dag_name = meta_dag
+    if not dag_name:
+        src = source.strip()
+        if src.startswith("workflow:"):
+            dag_name = src.split(":", 1)[1].strip()
+        elif src.startswith("dagu:"):
+            dag_name = src.split(":", 1)[1].split("/", 1)[0].strip()
+    if not dag_name:
+        return None
+    is_workflow = (
+        caller_type == "workflow"
+        or bool(metadata.get("from_dagu"))
+        or source.strip().startswith(("workflow:", "dagu:"))
+    )
+    if not is_workflow:
+        return None
+    idem_lower = (idempotency_key or "").strip().lower()
+    step_lower = str(metadata.get("step") or metadata.get("step_name") or "").strip().lower()
+    title_lower = (title or "").strip().lower()
+    is_failure = (
+        bool(metadata.get("workflow_failure"))
+        or str(metadata.get("event") or "").strip().lower() == "failure"
+        or step_lower in ("failure", "on_failure", "handler_on_failure", "fail")
+        or idem_lower.endswith((":failure", ":on_failure", ":fail"))
+        or tier == "alert"
+        or "failed" in title_lower
+        or "failure" in title_lower
+    )
+    return dag_name if is_failure else None
+
+
+def _workflow_failure_error_hash(title: str | None, body: str) -> str:
+    raw = f"{(title or '').strip()}\n{body.strip()}".encode()
+    return hashlib.sha256(raw).hexdigest()[:32]
 
 
 def format_inform_for_messenger(inform: dict[str, Any]) -> str:
@@ -199,6 +234,8 @@ class InformService:
         self._event_bus = event_bus
         self._work_complete_enabled: bool = bool(config.routing.work_complete_enabled)
         self._bg_tasks: set[asyncio.Task[Any]] = set()
+        # In-memory fallback for workflow failure cooldowns when DB is unavailable (unit tests)
+        self._workflow_cooldowns: dict[str, tuple[str, float, int]] = {}
 
     async def stop(self) -> None:
         for task in list(self._bg_tasks):
@@ -211,11 +248,39 @@ class InformService:
             await self._client.aclose()
 
     def _publish(self, topic: str, data: dict[str, Any]) -> None:
-        if self._event_bus is not None:
+        publish_event_safe(self._event_bus, topic, data)
+
+    async def _check_workflow_failure_cooldown(
+        self,
+        *,
+        dag_name: str,
+        error_hash: str,
+        cooldown_seconds: int,
+    ) -> tuple[bool, int]:
+        if self._db is not None and hasattr(self._db, "check_and_record_workflow_failure_cooldown"):
             try:
-                self._event_bus.publish(topic, data)
+                return await self._db.check_and_record_workflow_failure_cooldown(
+                    dag_name=dag_name,
+                    error_hash=error_hash,
+                    cooldown_seconds=cooldown_seconds,
+                )
             except Exception:
-                pass
+                log.debug(
+                    "Workflow cooldown DB check failed for %s; falling back to in-memory cache",
+                    dag_name,
+                    exc_info=True,
+                )
+        now = time.monotonic()
+        if cooldown_seconds > 0:
+            prev = self._workflow_cooldowns.get(dag_name)
+            if prev is not None:
+                prev_hash, prev_ts, prev_suppressed = prev
+                if prev_hash == error_hash and (now - prev_ts) < float(cooldown_seconds):
+                    new_count = prev_suppressed + 1
+                    self._workflow_cooldowns[dag_name] = (prev_hash, prev_ts, new_count)
+                    return True, new_count
+        self._workflow_cooldowns[dag_name] = (error_hash, now, 0)
+        return False, 0
 
     async def load_state(self) -> None:
         """Hydrate persisted work_complete_enabled toggle from principal_gateway_state."""
@@ -393,9 +458,23 @@ class InformService:
         norm_fields = [[str(k), str(v)] for k, v in (fields or [])]
         attachment_ids = [r.id for r in att_records]
 
-        # Urgency resolution & work_complete suppression
+        # Urgency resolution, workflow failure quietness/cooldown & work_complete suppression
+        wf_failure_dag = _detect_workflow_failure_dag(
+            source=source,
+            caller_type=caller_type,
+            tier=tier,
+            title=title,
+            idempotency_key=idempotency_key,
+            metadata=meta_payload,
+        )
         if urgency is not None:
             eff_urgency: AttentionUrgency = urgency
+        elif wf_failure_dag is not None:
+            wf_notif_cfg = self._cfg.notifications.workflows
+            if wf_failure_dag in wf_notif_cfg.urgent_dags:
+                eff_urgency = "urgent"
+            else:
+                eff_urgency = wf_notif_cfg.default_failure_urgency
         elif force_messenger:
             eff_urgency = "normal"
         else:
@@ -406,10 +485,39 @@ class InformService:
             if (force_messenger or (tts_synthesized and target_channel == "auto"))
             else target_channel
         )
-        if tier == "work_complete" and not await self.is_work_complete_enabled():
+        eff_body = (
+            body
+            if body.strip()
+            else (
+                voice_text.strip()
+                if call_mutes_tts and voice_text
+                else (f"[voice note] {voice_text.strip()}" if has_voice and voice_text else "")
+            )
+        )
+
+        cooldown_suppressed = False
+        if wf_failure_dag is not None:
+            wf_notif_cfg = self._cfg.notifications.workflows
+            if wf_notif_cfg.failure_cooldown_seconds > 0:
+                err_hash = _workflow_failure_error_hash(title, eff_body)
+                cooldown_suppressed, suppressed_count = await self._check_workflow_failure_cooldown(
+                    dag_name=wf_failure_dag,
+                    error_hash=err_hash,
+                    cooldown_seconds=wf_notif_cfg.failure_cooldown_seconds,
+                )
+                meta_payload["dag_name"] = wf_failure_dag
+                if cooldown_suppressed:
+                    meta_payload["workflow_cooldown_suppressed"] = True
+                    meta_payload["suppressed_count"] = suppressed_count
+
+        if cooldown_suppressed:
+            routing_target = "suppressed"
+            routing_reason = "workflow_cooldown_suppressed"
+            delivery_status: InformDeliveryStatus = "suppressed"
+        elif tier == "work_complete" and not await self.is_work_complete_enabled():
             routing_target = "suppressed"
             routing_reason = "work_complete_suppressed"
-            delivery_status: InformDeliveryStatus = "suppressed"
+            delivery_status = "suppressed"
         else:
             routing_target, routing_reason = self._presence.resolve_inform_target(
                 target_channel=eff_target_channel,
@@ -426,15 +534,6 @@ class InformService:
                 delivery_status = "delivered"
 
         # Persist inform row before outbound push so message_refs and callbacks always find it
-        eff_body = (
-            body
-            if body.strip()
-            else (
-                voice_text.strip()
-                if call_mutes_tts and voice_text
-                else (f"[voice note] {voice_text.strip()}" if has_voice and voice_text else "")
-            )
-        )
         inform: dict[str, Any]
         if self._db is not None:
             row = await self._db.pool.fetchrow(
@@ -642,8 +741,7 @@ class InformService:
         image_atts = [r for r in att_records if r.to_dict().get("is_image")]
         preview_att_id = image_atts[0].id if len(image_atts) == 1 else None
         actions = self._build_desktop_actions(inform)
-        nid = await send_desktop_notification_compat(
-            self._desktop,
+        nid = await self._desktop.send_notification(
             title=g_title,
             body=g_body,
             critical=is_urgent,
@@ -826,41 +924,32 @@ class InformService:
     ) -> tuple[str, InformDeliveryStatus]:
         tier = str(inform.get("tier") or "info")
         is_urgent = str(inform.get("urgency") or "") == "urgent" or tier == "alert"
-        desktop_ok = False
-        messenger_ok = False
 
-        if routing_target in ("desktop", "cc_both"):
-            try:
-                nid = await self._send_to_desktop(inform, att_records=att_records)
-                desktop_ok = nid is not None
-            except Exception:
-                log.warning("Desktop delivery failed for inform %s", inform["id"], exc_info=True)
-                desktop_ok = False
+        async def _send_desktop() -> bool:
+            nid = await self._send_to_desktop(inform, att_records=att_records)
+            return nid is not None
 
-            if routing_target == "desktop" and not desktop_ok:
-                # Desktop bridge failed mid-flight: fall back to messenger unless silent
-                if (not self._presence.is_messenger_silent()) or (
-                    is_urgent and self._cfg.presence.high_risk_bypass_silent_hours
-                ):
-                    routing_target = "messenger"
-                else:
-                    return "attention_queue", "queued_desktop"
+        async def _send_messenger() -> bool:
+            sent_ts = await self._send_to_messenger(
+                inform,
+                att_records=att_records,
+                idempotency_key=idempotency_key,
+            )
+            return sent_ts is not None
 
-        if routing_target in ("messenger", "cc_both"):
-            try:
-                sent_ts = await self._send_to_messenger(
-                    inform,
-                    att_records=att_records,
-                    idempotency_key=idempotency_key,
-                )
-                messenger_ok = sent_ts is not None
-            except Exception:
-                log.warning("Messenger delivery failed for inform %s", inform["id"], exc_info=True)
-                messenger_ok = False
-
+        final_target, desktop_ok, messenger_ok = await deliver_with_desktop_fallback(
+            routing_target=routing_target,
+            presence=self._presence,
+            config=self._cfg,
+            is_urgent=is_urgent,
+            send_desktop=_send_desktop,
+            send_messenger=_send_messenger,
+        )
+        if final_target == "attention_queue":
+            return "attention_queue", "queued_desktop"
         if desktop_ok or messenger_ok:
-            return routing_target, "delivered"
-        return routing_target, "failed"
+            return final_target, "delivered"
+        return final_target, "failed"
 
     async def list_informs(
         self,
@@ -917,21 +1006,12 @@ class InformService:
         return await self.get_inform(str(ref["target_id"]))
 
     async def _close_desktop_notifications(self, inform_id: str) -> None:
-        if self._db is not None and hasattr(self._db, "list_message_refs"):
-            try:
-                refs = await self._db.list_message_refs("inform", inform_id, channel="desktop")
-                for ref in refs:
-                    ext = str(ref.get("external_id") or "")
-                    if ext.isdigit():
-                        await self._desktop.close_notification(int(ext))
-            except Exception:
-                log.debug(
-                    "Failed to close desktop notification refs for %s", inform_id, exc_info=True
-                )
-        try:
-            await self._desktop.close_request(inform_id)
-        except Exception:
-            log.debug("Failed to close desktop request %s", inform_id, exc_info=True)
+        await close_desktop_for_entity(
+            self._desktop,
+            self._db,
+            kind="inform",
+            entity_id=inform_id,
+        )
 
     async def _lookup_messenger_sent_ts(self, inform_id: str) -> int | None:
         if self._db is None or not hasattr(self._db, "list_message_refs"):
@@ -1218,31 +1298,15 @@ class InformService:
                 "reacted_emoji": inform.get("reacted_emoji"),
                 "payload": action.get("payload") or {},
             }
-            dagu_target = parse_dagu_callback_url(url)
-            delivered = False
-            last_err: str | None = None
-            for delay in (0.0, *DEFAULT_RETRY_BACKOFFS):
-                if delay > 0:
-                    await asyncio.sleep(delay)
-                try:
-                    if dagu_target is not None:
-                        if self._workflows is None:
-                            raise RuntimeError("Dagu workflow backend not configured")
-                        dag_name, dag_run_id, step_name = dagu_target
-                        await self._workflows.resolve_step(
-                            dag_name,
-                            dag_run_id,
-                            step_name,
-                            decision="approved",
-                            note=f"inform:{inform_id}:{trigger}",
-                        )
-                    else:
-                        resp = await self._client.post(url, json=payload)
-                        resp.raise_for_status()
-                    delivered = True
-                    break
-                except Exception as exc:
-                    last_err = str(exc)
+            delivered, last_err = await deliver_callback_with_retry(
+                url=url,
+                payload=payload,
+                http_client=self._client,
+                workflows=self._workflows,
+                dagu_decision="approved",
+                dagu_note=f"inform:{inform_id}:{trigger}",
+                log_label=f"Inform callback {inform_id}",
+            )
             return {
                 "dispatched": delivered,
                 "type": "callback",
@@ -1256,9 +1320,7 @@ class InformService:
         """Escalate an unread inform to messenger (bypassing sticky/desktop unless silent)."""
         tier = str(inform.get("tier") or "info")
         is_urgent = str(inform.get("urgency") or "") == "urgent" or tier == "alert"
-        if self._presence.is_messenger_silent() and not (
-            is_urgent and self._cfg.presence.high_risk_bypass_silent_hours
-        ):
+        if not should_fallback_to_messenger(self._presence, self._cfg, is_urgent=is_urgent):
             return False
         att_ids = list(inform.get("attachments") or [])
         att_records = await self._attachments.get_many(att_ids) if att_ids else []

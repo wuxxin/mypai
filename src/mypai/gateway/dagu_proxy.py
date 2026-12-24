@@ -1,4 +1,4 @@
-"""Authenticated pass-through reverse proxy for Dagu (/dagu/* -> 127.0.0.1:22080/dagu/*)."""
+"""Authenticated pass-through reverse proxy for Dagu (/dagu/* -> configured Dagu upstream)."""
 
 from __future__ import annotations
 
@@ -38,13 +38,13 @@ def _build_basic_auth_header(username: str, password: str) -> str:
 
 
 def _dagu_origin(dagu_base_url: str) -> str:
-    """Return scheme://netloc of Dagu upstream (e.g. http://127.0.0.1:22080)."""
+    """Return scheme://netloc of the configured Dagu upstream."""
     parsed = urlparse(dagu_base_url)
     return f"{parsed.scheme}://{parsed.netloc}"
 
 
 class DaguReverseProxy:
-    """Forwards /dagu/* requests to Dagu (:22080/dagu/*) with server-side Basic Auth."""
+    """Forwards /dagu/* requests to the configured Dagu upstream with server-side Basic Auth."""
 
     def __init__(
         self,

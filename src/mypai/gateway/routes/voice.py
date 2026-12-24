@@ -8,7 +8,7 @@ Security invariants:
 - Optionally pauses connected phone media via GSConnect ``media_pause`` when
   ``config.voice.auto_pause_mobile_media`` is enabled.
 - Injects concise read-only LifeOS/PIM/attention context into the initial
-  upstream ``session.update`` sent to loopback ``ws://127.0.0.1:21080/v1/realtime``.
+  upstream ``session.update`` sent to the configured loopback ``local-router`` realtime endpoint.
 - Relays text and binary WebSocket frames bidirectionally with clean close propagation.
 """
 
@@ -25,14 +25,11 @@ from urllib.parse import urlparse
 from starlette.routing import Route, WebSocketRoute
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
+from mypai.defaults import DEFAULT_ROUTER_BASE_URL, normalize_router_base_url
 from mypai.gateway.context import GatewayContext
+from mypai.prompts import load_prompt_asset
 
 log = logging.getLogger(__name__)
-
-_DEFAULT_VOICE_PROMPT = (
-    "You are MyPAI, the Principal's local voice assistant. "
-    "Answer concisely in natural spoken sentences without markdown formatting or code fences."
-)
 
 
 def verify_ws_same_origin(websocket: WebSocket) -> tuple[bool, str]:
@@ -68,11 +65,12 @@ def verify_ws_same_origin(websocket: WebSocket) -> tuple[bool, str]:
 
 
 def resolve_realtime_upstream_url(router_base_url: str) -> str:
-    """Convert ``http(s)://127.0.0.1:21080/v1`` into ``ws(s)://127.0.0.1:21080/v1/realtime``."""
-    raw = (router_base_url or "http://127.0.0.1:21080/v1").strip().rstrip("/")
+    """Convert a configured ``local-router`` HTTP(S) base URL into its ``ws(s)://.../v1/realtime`` URL."""
+    raw = normalize_router_base_url(router_base_url or DEFAULT_ROUTER_BASE_URL)
     parsed = urlparse(raw)
     ws_scheme = "wss" if parsed.scheme == "https" else "ws"
-    netloc = parsed.netloc or "127.0.0.1:21080"
+    default_netloc = urlparse(DEFAULT_ROUTER_BASE_URL).netloc
+    netloc = parsed.netloc or default_netloc
     path = parsed.path.rstrip("/")
     if not path.endswith("/v1"):
         path = f"{path}/v1"
@@ -140,7 +138,7 @@ async def _maybe_pause_mobile_media(ctx: GatewayContext) -> None:
 
 async def _build_voice_context_instructions(ctx: GatewayContext) -> str:
     """Build concise read-only LifeOS/PIM & Attention context for initial ``session.update``."""
-    parts: list[str] = [_DEFAULT_VOICE_PROMPT]
+    parts: list[str] = [load_prompt_asset("voice-assistant.md")]
     context_bits: list[str] = []
 
     pim = getattr(ctx, "pim", None)
@@ -232,7 +230,7 @@ async def _build_voice_context_instructions(ctx: GatewayContext) -> str:
 
 
 async def _default_upstream_connect(url: str) -> Any:
-    """Open loopback WebSocket client connection to ``local-router`` (:21080/v1/realtime)."""
+    """Open loopback WebSocket client connection to ``local-router`` ``/v1/realtime``."""
     from websockets.asyncio.client import connect as ws_connect
 
     return await ws_connect(

@@ -5,19 +5,21 @@ from __future__ import annotations
 import asyncio
 import logging
 from datetime import datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
 import httpx
 
-from mypai.defaults import (
-    DEFAULT_DAGU_BASE_URL,
-    DEFAULT_RETRY_BACKOFFS,
-)
+from mypai.defaults import DEFAULT_DAGU_BASE_URL
 from mypai.gateway.backends import WorkflowTrigger
 from mypai.gateway.channels.base import ChannelAdapter
 from mypai.gateway.config import GatewayConfig
 from mypai.gateway.db import GatewayDatabase
+from mypai.gateway.delivery import (
+    deliver_callback_with_retry,
+    format_resolved_via,
+    publish_event_safe,
+)
 from mypai.gateway.formatting import format_markdown_for_signal
 from mypai.gateway.ids import new_approval_id, short_handle, short_suffix
 from mypai.gateway.schemas import (
@@ -27,6 +29,9 @@ from mypai.gateway.schemas import (
 )
 from mypai.gateway.workflow import parse_dagu_callback_url
 from mypai.rpc.process import iso_utc
+
+if TYPE_CHECKING:
+    from mypai.gateway.events import UiEventBus
 
 log = logging.getLogger(__name__)
 
@@ -124,33 +129,14 @@ def format_approval_outcome(
     return line
 
 
-def _format_resolved_via(resolved_by: str | None) -> str:
-    raw = str(resolved_by or "").strip()
-    if not raw:
-        return ""
-    lower = raw.lower()
-    if lower == "ui" or lower.startswith("ui:"):
-        return "via UI"
-    if lower == "desktop" or lower.startswith("desktop:"):
-        return "via Desktop"
-    if lower.startswith("controller:"):
-        ctrl_name = raw.split(":", 1)[1].strip() or "controller"
-        return f"via {ctrl_name}"
-    if lower == "terminal" or lower.startswith("terminal:"):
-        return "via Terminal"
-    if lower == "api" or lower.startswith("api:"):
-        return "via API"
-    return ""
-
-
 def format_approval_edit_text(
     approval: dict[str, Any],
     *,
     dagu_base_url: str = DEFAULT_DAGU_BASE_URL,
 ) -> str:
-    """Format in-place Signal edit text when an approval resolves via UI/Desktop/controller/expiry."""
+    """Format in-place Signal edit text when an approval resolves via UI/Desktop/judge/expiry."""
     status = str(approval.get("status") or "").strip().lower()
-    via = _format_resolved_via(approval.get("resolved_by"))
+    via = format_resolved_via(approval.get("resolved_by"))
     via_suffix = f" {via}" if via else ""
     badge = format_approval_badge(approval)
 
@@ -193,11 +179,13 @@ class ApprovalService:
         *,
         http_client: httpx.AsyncClient | None = None,
         workflows: WorkflowTrigger | None = None,
+        event_bus: UiEventBus | None = None,
     ) -> None:
         self._cfg = config
         self._db = db
         self._channel = channel
         self._workflows = workflows
+        self._event_bus = event_bus
         self._owns_client = http_client is None
         self._client = http_client or httpx.AsyncClient(timeout=15.0)
         self._bg_tasks: set[asyncio.Task[Any]] = set()
@@ -345,6 +333,11 @@ class ApprovalService:
         if deliver:
             await self.deliver_to_channel(approval)
 
+        publish_event_safe(
+            self._event_bus,
+            "approvals",
+            {"request_id": approval.get("id"), "status": approval.get("status")},
+        )
         return approval
 
     async def deliver_to_channel(self, approval: dict[str, Any]) -> None:
@@ -526,6 +519,11 @@ class ApprovalService:
         resolved = _row_to_dict(row)
         await self._db.notify_request_resolved("approval", approval_id)
         await self._sync_signal_resolution(resolved)
+        publish_event_safe(
+            self._event_bus,
+            "approvals",
+            {"request_id": approval_id, "status": resolved.get("status")},
+        )
 
         if self._on_resolved is not None:
             self._spawn_bg(self._on_resolved(resolved))
@@ -646,37 +644,15 @@ class ApprovalService:
             "action_hash": approval.get("action_hash"),
             "metadata": approval.get("metadata", {}),
         }
-        dagu_target = parse_dagu_callback_url(url)
-        delivered = False
-        for attempt, delay in enumerate((0.0, *DEFAULT_RETRY_BACKOFFS)):
-            if delay > 0:
-                await asyncio.sleep(delay)
-            try:
-                if dagu_target is not None:
-                    if self._workflows is None:
-                        raise RuntimeError(
-                            "Dagu workflow backend not configured for dagu:// callback"
-                        )
-                    dag_name, dag_run_id, step_name = dagu_target
-                    await self._workflows.resolve_step(
-                        dag_name,
-                        dag_run_id,
-                        step_name,
-                        decision=str(approval["status"]),
-                        note=approval.get("note"),
-                    )
-                else:
-                    resp = await self._client.post(url, json=payload)
-                    resp.raise_for_status()
-                delivered = True
-                break
-            except Exception as exc:
-                log.warning(
-                    "Approval callback %s attempt %d failed: %s",
-                    approval["id"],
-                    attempt + 1,
-                    exc,
-                )
+        delivered, _last_err = await deliver_callback_with_retry(
+            url=str(url),
+            payload=payload,
+            http_client=self._client,
+            workflows=self._workflows,
+            dagu_decision=str(approval["status"]),
+            dagu_note=approval.get("note"),
+            log_label=f"Approval callback {approval['id']}",
+        )
         status = "delivered" if delivered else "failed"
         try:
             await self._db.pool.execute(

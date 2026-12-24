@@ -314,6 +314,22 @@ def test_telemetry_routes_auth_upsert_filter_and_sse() -> None:
         ).status_code
         == 422
     )
+    # Strict CallerType validation: allow interactive-gui, reject invalid values with 422
+    r_gui = client.post(
+        "/v1/telemetry/turns",
+        headers=hdrs,
+        json={"source": "antigravity", "caller_type": "interactive-gui", "status": "done"},
+    )
+    assert r_gui.status_code == 200
+    assert r_gui.json()["turn"]["caller_type"] == "interactive-gui"
+    assert (
+        client.post(
+            "/v1/telemetry/turns",
+            headers=hdrs,
+            json={"source": "antigravity", "caller_type": "invalid-caller"},
+        ).status_code
+        == 422
+    )
     assert client.get("/v1/telemetry/turns?limit=abc", headers=hdrs).status_code == 422
     assert client.get("/v1/telemetry/turns?since=not-a-date", headers=hdrs).status_code == 422
 

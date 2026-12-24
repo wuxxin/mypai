@@ -862,3 +862,69 @@ async def test_inform_m3_rich_previews_native_flags_read_modes_and_quote_subques
         assert len(ch.reactions) == reacts_before
     finally:
         await svc.stop()
+
+
+@pytest.mark.asyncio
+async def test_workflow_failure_quietness_and_cooldown_deduplication(tmp_path: Path) -> None:
+    """General Dagu failures default to normal urgency (urgent_dags stay urgent) and honor cooldown."""
+    cfg = GatewayConfig(attachments_dir=tmp_path / "att", inbox_dir=tmp_path / "inbox")
+    cfg.notifications.workflows.default_failure_urgency = "normal"
+    cfg.notifications.workflows.urgent_dags = ["lifeos-security-hygiene"]
+    cfg.notifications.workflows.failure_cooldown_seconds = 3600
+
+    ch = _FakeChannel()
+    pres = PrincipalPresenceState(cfg.presence)
+    pres.update_desktop_state(active=False, locked=True)
+    svc = InformService(cfg, None, cast(Any, ch), AttachmentStore(cfg, None), pres)
+    try:
+        # 1. Routine DAG failure (even with tier="alert") downgrades urgency to default_failure_urgency="normal"
+        r1 = await svc.create_inform(
+            title="DAG daily-digest failed",
+            body="Step fetch returned rc=1",
+            tier="alert",
+            source="workflow:daily-digest",
+            caller_type="workflow",
+            idempotency_key="workflow:daily-digest:run-1:failure",
+        )
+        assert r1["urgency"] == "normal"
+        assert r1["delivery_status"] == "delivered"
+        assert len(ch.messages) == 1
+
+        # 2. Identical failure on a later run within cooldown is suppressed cleanly
+        r2 = await svc.create_inform(
+            title="DAG daily-digest failed",
+            body="Step fetch returned rc=1",
+            tier="alert",
+            source="workflow:daily-digest",
+            caller_type="workflow",
+            idempotency_key="workflow:daily-digest:run-2:failure",
+        )
+        assert r2["delivery_status"] == "suppressed"
+        assert r2["routing_reason"] == "workflow_cooldown_suppressed"
+        assert len(ch.messages) == 1
+
+        # 3. Different error body for same DAG bypasses identical-error cooldown
+        r3 = await svc.create_inform(
+            title="DAG daily-digest failed",
+            body="Step render returned rc=2",
+            tier="alert",
+            source="workflow:daily-digest",
+            caller_type="workflow",
+            idempotency_key="workflow:daily-digest:run-3:failure",
+        )
+        assert r3["delivery_status"] == "delivered"
+        assert len(ch.messages) == 2
+
+        # 4. Urgent DAG (lifeos-security-hygiene) remains urgency="urgent"
+        r4 = await svc.create_inform(
+            title="DAG lifeos-security-hygiene failed",
+            body="Audit check failed",
+            tier="alert",
+            source="workflow:lifeos-security-hygiene",
+            caller_type="workflow",
+            idempotency_key="workflow:lifeos-security-hygiene:run-1:failure",
+        )
+        assert r4["urgency"] == "urgent"
+        assert r4["delivery_status"] == "delivered"
+    finally:
+        await svc.stop()
