@@ -352,13 +352,11 @@ def test_dagu_dags_worker_selector_and_no_retired_wrappers() -> None:
         "lifeos-proposal-gc.yaml",
         "lifeos-state-log-pruning.yaml",
         "lifeos-security-hygiene.yaml",
-        "morning-review.yaml",
         "pim-sync-local.yaml",
     }
     exec_dags = {
         "assay-evals.yaml",
         "daily-digest.yaml",
-        "evening-review.yaml",
         "weekly-review.yaml",
         "monthly-review.yaml",
         "lifeos-memory-consolidation.yaml",
@@ -491,19 +489,17 @@ def test_mypai_install_hooks_binary_parity_with_bin_dir() -> None:
             f"Retired {retired} still in hooks.host_uninstall"
         )
     assert "principal-inform" in install_blob and "principal-inform" in host_install_blob
-    assert "principal-mood" in install_blob and "principal-mood" in host_install_blob
     assert "mypai-gateway" in install_blob
-    for phase17_retired in (
+    for retired_bin in (
         "workflow-inform",
         "workflow-approval",
         "llm-judge",
         "mypai-principal-gateway",
+        "principal-mood",
     ):
-        assert phase17_retired not in install_blob, (
-            f"Retired {phase17_retired} still in hooks.install"
-        )
-        assert phase17_retired not in host_install_blob, (
-            f"Retired {phase17_retired} still in hooks.host_install"
+        assert retired_bin not in install_blob, f"Retired {retired_bin} still in hooks.install"
+        assert retired_bin not in host_install_blob, (
+            f"Retired {retired_bin} still in hooks.host_install"
         )
 
     # Phase 9 M1 & M2/M3: wrappers, diff-renderer, board-stage, lifeos-signal-harvest, and uninstall cleanup

@@ -18,7 +18,6 @@ from mypai.defaults import (
     DEFAULT_GATEWAY_EVENT_TTL_SECONDS,
 )
 from mypai.gateway.board_db import BoardDatabaseMixin
-from mypai.gateway.mood_db import MoodDatabaseMixin
 from mypai.gateway.telemetry import DEFAULT_STALE_RUNNING_TELEMETRY_SECONDS
 
 log = logging.getLogger(__name__)
@@ -67,7 +66,7 @@ def _waiter_key(kind: str, item_id: str) -> str:
     return f"{kind}:{item_id}"
 
 
-class GatewayDatabase(BoardDatabaseMixin, MoodDatabaseMixin):
+class GatewayDatabase(BoardDatabaseMixin):
     """Manages asyncpg pool, idempotent SQL migrations, LISTEN/NOTIFY, state, and message refs."""
 
     def __init__(self, dsn: str, *, min_size: int = 2, max_size: int = 10) -> None:
@@ -929,10 +928,15 @@ class GatewayDatabase(BoardDatabaseMixin, MoodDatabaseMixin):
         lane: str | None = None,
         runner: str | None = None,
         model: str | None = None,
+        resolved_model: str | None = None,
         session_id: str | None = None,
+        title: str | None = None,
+        harness_call: str | None = None,
+        session_size_bytes: int | None = None,
         input_tokens: int | None = None,
         cached_input_tokens: int | None = None,
         output_tokens: int | None = None,
+        cost_usd: float | None = None,
         duration_ms: int | None = None,
         error_summary: str | None = None,
         metadata: dict[str, Any] | None = None,
@@ -945,20 +949,22 @@ class GatewayDatabase(BoardDatabaseMixin, MoodDatabaseMixin):
             """
             INSERT INTO principal_turn_telemetry (
                 call_id, parent_call_id, source, caller_type, client_id, lane, runner,
-                model, session_id, status, input_tokens, cached_input_tokens, output_tokens,
+                model, resolved_model, session_id, title, harness_call, session_size_bytes,
+                status, input_tokens, cached_input_tokens, output_tokens, cost_usd,
                 duration_ms, error_summary, metadata, started_at, finished_at, expires_at
             )
             VALUES (
                 $1, $2, $3, $4, $5, $6, $7,
                 $8, $9, $10, $11, $12, $13,
-                $14, $15, $16::jsonb,
-                COALESCE($17::timestamptz, now()),
+                $14, $15, $16, $17, $18,
+                $19, $20, $21::jsonb,
+                COALESCE($22::timestamptz, now()),
                 CASE
-                    WHEN $18::timestamptz IS NOT NULL THEN $18::timestamptz
-                    WHEN $10 IN ('done', 'error', 'cancelled') THEN now()
+                    WHEN $23::timestamptz IS NOT NULL THEN $23::timestamptz
+                    WHEN $14 IN ('done', 'error', 'cancelled') THEN now()
                     ELSE NULL
                 END,
-                now() + make_interval(days => $19)
+                now() + make_interval(days => $24)
             )
             ON CONFLICT (call_id) DO UPDATE SET
                 parent_call_id = COALESCE(EXCLUDED.parent_call_id, principal_turn_telemetry.parent_call_id),
@@ -971,7 +977,13 @@ class GatewayDatabase(BoardDatabaseMixin, MoodDatabaseMixin):
                 lane = COALESCE(EXCLUDED.lane, principal_turn_telemetry.lane),
                 runner = COALESCE(EXCLUDED.runner, principal_turn_telemetry.runner),
                 model = COALESCE(EXCLUDED.model, principal_turn_telemetry.model),
+                resolved_model = COALESCE(EXCLUDED.resolved_model, principal_turn_telemetry.resolved_model),
                 session_id = COALESCE(EXCLUDED.session_id, principal_turn_telemetry.session_id),
+                title = COALESCE(EXCLUDED.title, principal_turn_telemetry.title),
+                harness_call = COALESCE(EXCLUDED.harness_call, principal_turn_telemetry.harness_call),
+                session_size_bytes = COALESCE(
+                    EXCLUDED.session_size_bytes, principal_turn_telemetry.session_size_bytes
+                ),
                 status = CASE
                     WHEN principal_turn_telemetry.status IN ('done', 'error', 'cancelled')
                          AND EXCLUDED.status = 'running'
@@ -983,6 +995,7 @@ class GatewayDatabase(BoardDatabaseMixin, MoodDatabaseMixin):
                     EXCLUDED.cached_input_tokens, principal_turn_telemetry.cached_input_tokens
                 ),
                 output_tokens = COALESCE(EXCLUDED.output_tokens, principal_turn_telemetry.output_tokens),
+                cost_usd = COALESCE(EXCLUDED.cost_usd, principal_turn_telemetry.cost_usd),
                 duration_ms = COALESCE(EXCLUDED.duration_ms, principal_turn_telemetry.duration_ms),
                 error_summary = COALESCE(EXCLUDED.error_summary, principal_turn_telemetry.error_summary),
                 metadata = principal_turn_telemetry.metadata || EXCLUDED.metadata,
@@ -990,7 +1003,8 @@ class GatewayDatabase(BoardDatabaseMixin, MoodDatabaseMixin):
                 finished_at = COALESCE(principal_turn_telemetry.finished_at, EXCLUDED.finished_at),
                 expires_at = GREATEST(principal_turn_telemetry.expires_at, EXCLUDED.expires_at)
             RETURNING call_id, parent_call_id, source, caller_type, client_id, lane, runner,
-                      model, session_id, status, input_tokens, cached_input_tokens, output_tokens,
+                      model, resolved_model, session_id, title, harness_call, session_size_bytes,
+                      status, input_tokens, cached_input_tokens, output_tokens, cost_usd,
                       duration_ms, error_summary, metadata, started_at, finished_at, expires_at
             """,
             call_id,
@@ -1001,11 +1015,16 @@ class GatewayDatabase(BoardDatabaseMixin, MoodDatabaseMixin):
             lane,
             runner,
             model,
+            resolved_model,
             session_id,
+            title,
+            harness_call,
+            session_size_bytes,
             status,
             input_tokens,
             cached_input_tokens,
             output_tokens,
+            cost_usd,
             duration_ms,
             error_summary,
             metadata or {},
@@ -1020,7 +1039,8 @@ class GatewayDatabase(BoardDatabaseMixin, MoodDatabaseMixin):
         row = await self.pool.fetchrow(
             """
             SELECT call_id, parent_call_id, source, caller_type, client_id, lane, runner,
-                   model, session_id, status, input_tokens, cached_input_tokens, output_tokens,
+                   model, resolved_model, session_id, title, harness_call, session_size_bytes,
+                   status, input_tokens, cached_input_tokens, output_tokens, cost_usd,
                    duration_ms, error_summary, metadata, started_at, finished_at, expires_at
             FROM principal_turn_telemetry
             WHERE call_id = $1 AND expires_at > now()
@@ -1055,7 +1075,8 @@ class GatewayDatabase(BoardDatabaseMixin, MoodDatabaseMixin):
         rows = await self.pool.fetch(
             f"""
             SELECT call_id, parent_call_id, source, caller_type, client_id, lane, runner,
-                   model, session_id, status, input_tokens, cached_input_tokens, output_tokens,
+                   model, resolved_model, session_id, title, harness_call, session_size_bytes,
+                   status, input_tokens, cached_input_tokens, output_tokens, cost_usd,
                    duration_ms, error_summary, metadata, started_at, finished_at, expires_at
             FROM principal_turn_telemetry
             WHERE {where}

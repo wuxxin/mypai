@@ -37,14 +37,11 @@ from mypai.gateway.inference_bridge import InferenceEventBridge
 from mypai.gateway.informs import InformService
 from mypai.gateway.lifecycle import LifecycleEngine
 from mypai.gateway.media import MediaPipeline
-from mypai.gateway.mood import MoodReviewEngine
-from mypai.gateway.mood_signal import MoodSignalWizard
 from mypai.gateway.pim import PimSnapshotReader
 from mypai.gateway.presence import PrincipalPresenceState
 from mypai.gateway.routing import PrincipalRoutingEngine
 from mypai.gateway.schemas import MobilePresenceUpdateRequest
 from mypai.gateway.sessions import NamedSessionManager
-from mypai.gateway.status_pad import StatusPadController
 from mypai.gateway.telemetry import DEFAULT_STALE_RUNNING_TELEMETRY_SECONDS
 from mypai.gateway.workflow import DaguWorkflowTrigger
 
@@ -83,7 +80,6 @@ def build_app(
         call_hold_writer=call_hold_writer,
     )
     pim = PimSnapshotReader(cfg.pim)
-    mood = MoodReviewEngine(cfg, db, event_bus=event_bus, presence=presence)
     desktop_bridge = DesktopBridgeClient(cfg.presence.desktop_bridge_socket)
 
     router_holder: list[InboundRouter] = []
@@ -93,8 +89,6 @@ def build_app(
             await router_holder[0].handle_event(event)
 
     channel = SignalChannel(cfg, db, _dispatch_event)
-    mood_wizard = MoodSignalWizard(mood, channel)
-    mood.set_signal_adapter(mood_wizard)
 
     async def _on_messenger_outbound() -> None:
         triggered = presence.record_messenger_outbound()
@@ -234,24 +228,9 @@ def build_app(
         on_storm=_handle_syncthing_storm,
     )
 
-    status_pad = StatusPadController(
-        cfg,
-        db,
-        routing.desktop_bridge,
-        attachments=attachments,
-        approvals=approvals,
-        asks=asks,
-        informs=informs,
-        presence=presence,
-        sessions=session_mgr,
-        mood=mood,
-    )
-
     def _on_gateway_bus_event(ev: object) -> None:
         topic = getattr(ev, "topic", "")
         data = getattr(ev, "data", None)
-        if topic in ("approvals", "asks", "informs", "presence", "sessions", "board", "mood"):
-            status_pad.schedule_refresh()
         if (
             topic == "informs"
             and isinstance(data, dict)
@@ -279,7 +258,6 @@ def build_app(
         sessions=session_mgr,
         presence=presence,
         routing=routing,
-        mood_wizard=mood_wizard,
     )
     setattr(router, "_board", board)
     router_holder.append(router)
@@ -320,7 +298,6 @@ def build_app(
             await db.prune_expired_gateway_events()
             await db.prune_expired_ui_sessions()
             await attachments.prune_expired()
-            await mood.expire_stale_reviews()
         except Exception:
             log.debug("Initial gateway pruning skipped", exc_info=True)
         try:
@@ -334,12 +311,10 @@ def build_app(
         await channel.start()
         await syncthing_watcher.start()
         await lifecycle.start()
-        await mood.start()
         await session_mgr.start()
         await board_dispatcher.start()
         await hitl_bridge.start()
         await inference_bridge.start()
-        status_pad.schedule_refresh()
         try:
             yield
         finally:
@@ -349,10 +324,8 @@ def build_app(
                 ("hitl_bridge", hitl_bridge.stop),
                 ("board_dispatcher", board_dispatcher.stop),
                 ("board", board.stop),
-                ("status_pad", status_pad.stop),
                 ("syncthing", syncthing_watcher.stop),
                 ("router", router.stop),
-                ("mood", mood.stop),
                 ("lifecycle", lifecycle.stop),
                 ("presence", presence.stop),
                 ("sessions", session_mgr.stop),
@@ -384,14 +357,12 @@ def build_app(
         workflows=workflows,
         media=media,
         event_bus=event_bus,
-        status_pad=status_pad,
         decision_engine=decision_engine,
         hitl_bridge=hitl_bridge,
         board=board,
         board_dispatcher=board_dispatcher,
         inference_bridge=inference_bridge,
         pim=pim,
-        mood=mood,
         lifespan=lifespan,
     )
 

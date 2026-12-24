@@ -77,7 +77,7 @@ def test_canonical_gateway_yml_loads_phase8_config() -> None:
     file_cfg = load_gateway_file(repo_root / "config" / "gateway.yml")
 
     assert file_cfg.presence.messenger_sticky_ttl_seconds == 1800
-    assert file_cfg.presence.status_pad_enabled is True
+    assert file_cfg.presence.routing_mode == "auto"
     assert file_cfg.presence.messenger_silent_hours.enabled is False
     assert file_cfg.presence.messenger_burst_dnd.active is False
     assert file_cfg.routing.work_complete_enabled is True

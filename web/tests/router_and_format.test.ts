@@ -77,14 +77,11 @@ describe('hash router', () => {
     expect(parseHashRoute('#/chat').view).toBe('chat');
     expect(parseHashRoute('#/pim').view).toBe('pim');
     expect(parseHashRoute('#/activity').view).toBe('activity');
-    expect(parseHashRoute('#/mood').view).toBe('mood');
-    expect(parseHashRoute('#/mood?kind=morning').params.get('kind')).toBe('morning');
   });
 
   test('builds canonical hash routes and safe login redirect URLs', () => {
     expect(buildHashRoute('board', { card: 'WK-99', empty: '' })).toBe('#/board?card=WK-99');
     expect(buildHashRoute('pim')).toBe('#/pim');
-    expect(buildHashRoute('mood', { kind: 'evening' })).toBe('#/mood?kind=evening');
     expect(buildLoginRedirectUrl('/ui', '#/board')).toBe(
       `/ui/login?next=${encodeURIComponent('/ui#/board')}`,
     );

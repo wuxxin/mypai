@@ -29,13 +29,11 @@ from mypai.gateway.inference_bridge import InferenceEventBridge
 from mypai.gateway.informs import InformService
 from mypai.gateway.lifecycle import LifecycleEngine
 from mypai.gateway.media import MediaPipeline
-from mypai.gateway.mood import MoodReviewEngine
 from mypai.gateway.presence import PrincipalPresenceState
 from mypai.gateway.routes import (
     build_auth_routes,
     build_board_routes,
     build_chat_routes,
-    build_mood_routes,
     build_principal_io_routes,
     build_session_routes,
     build_system_routes,
@@ -46,7 +44,6 @@ from mypai.gateway.routes import (
 from mypai.gateway.routing import PrincipalRoutingEngine
 from mypai.gateway.schemas import resolve_session_meta as _resolve_session_meta
 from mypai.gateway.sessions import NamedSessionManager
-from mypai.gateway.status_pad import StatusPadController
 from mypai.gateway.ui_auth import UiAuthManager
 
 if TYPE_CHECKING:
@@ -62,10 +59,6 @@ _BRIDGE_ONLY_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("POST", re.compile(r"^/v1/presence/mobile$")),
     ("POST", re.compile(r"^/v1/desktop/dismissed$")),
     ("POST", re.compile(r"^/v1/ui/tickets$")),
-    ("GET", re.compile(r"^/v1/mood/?$")),
-    ("POST", re.compile(r"^/v1/mood/reviews/?$")),
-    ("PATCH", re.compile(r"^/v1/mood/reviews/[^/]+/?$")),
-    ("POST", re.compile(r"^/v1/mood/reviews/[^/]+/(?:submit|cancel)/?$")),
 )
 
 _DUAL_TOKEN_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -76,9 +69,9 @@ _DUAL_TOKEN_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("POST", re.compile(r"^/v1/board/cards/[^/]+/(?:approve-plan|ship)$")),
     ("GET", re.compile(r"^/v1/presence$")),
     ("POST", re.compile(r"^/v1/presence/dnd$")),
+    ("POST", re.compile(r"^/v1/presence/routing$")),
     ("POST", re.compile(r"^/v1/informs/[^/]+/read$")),
     ("POST", re.compile(r"^/v1/informs/[^/]+/react$")),
-    ("POST", re.compile(r"^/v1/mood/reviews/trigger/?$")),
 )
 
 
@@ -194,14 +187,12 @@ def create_http_app(
     workflows: WorkflowTrigger | None = None,
     media: MediaPipeline | None = None,
     event_bus: UiEventBus | None = None,
-    status_pad: StatusPadController | None = None,
     decision_engine: DecisionEngine | None = None,
     hitl_bridge: Any | None = None,
     board: BoardService | None = None,
     board_dispatcher: BoardDispatcher | None = None,
     inference_bridge: InferenceEventBridge | None = None,
     pim: Any = None,
-    mood: MoodReviewEngine | None = None,
     ui_auth: UiAuthManager | None = None,
     dagu_proxy_transport: Any = None,
     probe_external_overview: bool = True,
@@ -235,8 +226,6 @@ def create_http_app(
         and getattr(board, "_event_bus", None) is None
     ):
         board._event_bus = bus
-    if isinstance(mood, MoodReviewEngine) and getattr(mood, "_event_bus", None) is None:
-        mood.set_event_bus(bus)
     if chat is not None and getattr(chat, "_event_bus", None) is None:
         setter = getattr(chat, "set_event_bus", None)
         if callable(setter):
@@ -267,21 +256,18 @@ def create_http_app(
         ui_auth=auth_mgr,
         dagu_proxy=dagu_proxy,
         started_at=datetime.now(timezone.utc),
-        status_pad=status_pad,
         decision_engine=eff_decision_engine,
         hitl_bridge=hitl_bridge,
         board=board,
         board_dispatcher=board_dispatcher,
         inference_bridge=inference_bridge,
         pim=pim,
-        mood=mood,
         probe_external_overview=probe_external_overview,
     )
     routes = [
         *build_system_routes(ctx),
         *build_auth_routes(ctx),
         *build_ui_routes(ctx),
-        *build_mood_routes(ctx),
         *build_chat_routes(ctx),
         *build_principal_io_routes(ctx),
         *build_session_routes(ctx),
@@ -306,7 +292,6 @@ def create_http_app(
     app.state.event_bus = bus
     app.state.ui_auth = auth_mgr
     app.state.inference_bridge = inference_bridge
-    app.state.mood = mood
     app.state.decision_engine = eff_decision_engine
     app.state.hitl_bridge = hitl_bridge
     return app

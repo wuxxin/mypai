@@ -54,8 +54,6 @@ from mypai.defaults import (
     default_gateway_config_path,
     default_lifeos_cwd,
     default_local_work_root,
-    default_mood_protocol_path,
-    default_mood_state_tool_path,
     default_omp_daemon_dir,
     default_pim_snapshot_path,
     default_signal_inbox_dir,
@@ -75,6 +73,7 @@ DecisionAction = Literal["approve", "revise", "deny", "escalate_human", "escalat
 DecisionConfidence = Literal["high", "medium", "low"]
 DecisionPresenceState = Literal["active", "afk", "dnd"]
 DecisionRunnerKind = Literal["direct_llm", "tool_agent"]
+RoutingMode = Literal["auto", "desktop", "mobile", "dnd"]
 
 DECISION_ACTIONS: frozenset[str] = frozenset(
     {"approve", "revise", "deny", "escalate_human", "escalate_high_risk"}
@@ -195,7 +194,7 @@ class PresenceConfig(BaseModel):
         default=DEFAULT_MESSENGER_STICKY_TTL_SECONDS, ge=60, le=86400
     )
     high_risk_bypass_silent_hours: bool = True
-    status_pad_enabled: bool = True
+    routing_mode: RoutingMode = "auto"
     call_hold_suppress_desktop_normal: bool = True
 
     @field_validator("desktop_bridge_socket", mode="before")
@@ -441,38 +440,6 @@ class PimConfig(BaseModel):
         return _expand_path(v)
 
 
-def _default_mood_protocol_path() -> Path:
-    return default_mood_protocol_path()
-
-
-def _default_mood_state_tool_path() -> Path:
-    return default_mood_state_tool_path()
-
-
-class MoodConfig(BaseModel):
-    """Zero-LLM Hybrid Mood Review (State.ts + MoodProtocol.md) gateway settings."""
-
-    enabled: bool = True
-    protocol_path: Path = Field(default_factory=_default_mood_protocol_path)
-    state_tool_path: Path = Field(default_factory=_default_mood_state_tool_path)
-    review_ttl_hours: int = Field(default=12, ge=1, le=72)
-    signal_notify_on_trigger: bool = True
-
-    @field_validator("protocol_path", mode="before")
-    @classmethod
-    def _validate_protocol_path(cls, v: Any) -> Path:
-        if v is None or (isinstance(v, str) and not v.strip()):
-            return _default_mood_protocol_path()
-        return _expand_path(v)
-
-    @field_validator("state_tool_path", mode="before")
-    @classmethod
-    def _validate_state_tool_path(cls, v: Any) -> Path:
-        if v is None or (isinstance(v, str) and not v.strip()):
-            return _default_mood_state_tool_path()
-        return _expand_path(v)
-
-
 class VoiceConfig(BaseModel):
     """WebUI Voice Mode and Gateway Realtime WS proxy settings."""
 
@@ -628,7 +595,6 @@ class GatewayFileConfig(BaseModel):
     syncthing: SyncthingConfig = Field(default_factory=SyncthingConfig)
     ui: UiConfig = Field(default_factory=UiConfig)
     pim: PimConfig = Field(default_factory=PimConfig)
-    mood: MoodConfig = Field(default_factory=MoodConfig)
     voice: VoiceConfig = Field(default_factory=VoiceConfig)
     system_ops: SystemOpsConfig = Field(default_factory=SystemOpsConfig)
     board: BoardConfig = Field(default_factory=BoardConfig)
@@ -772,7 +738,6 @@ class GatewayConfig(BaseSettings):
     syncthing: SyncthingConfig = Field(default_factory=SyncthingConfig)
     ui: UiConfig = Field(default_factory=UiConfig)
     pim: PimConfig = Field(default_factory=PimConfig)
-    mood: MoodConfig = Field(default_factory=MoodConfig)
     voice: VoiceConfig = Field(default_factory=VoiceConfig)
     system_ops: SystemOpsConfig = Field(default_factory=SystemOpsConfig)
     board: BoardConfig = Field(default_factory=BoardConfig)
@@ -791,7 +756,6 @@ class GatewayConfig(BaseSettings):
         self.syncthing = file_cfg.syncthing
         self.ui = file_cfg.ui
         self.pim = file_cfg.pim
-        self.mood = file_cfg.mood
         self.voice = file_cfg.voice
         self.system_ops = file_cfg.system_ops
         self.board = file_cfg.board

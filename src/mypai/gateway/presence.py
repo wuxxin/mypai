@@ -681,7 +681,7 @@ class PrincipalPresenceState:
             },
             "messenger_sticky_ttl_seconds": self._cfg.messenger_sticky_ttl_seconds,
             "high_risk_bypass_silent_hours": self._cfg.high_risk_bypass_silent_hours,
-            "status_pad_enabled": self._cfg.status_pad_enabled,
+            "routing_mode": self._cfg.routing_mode,
             "call_hold_suppress_desktop_normal": self._cfg.call_hold_suppress_desktop_normal,
             "in_meeting": self.in_meeting,
             "in_meeting_quiet_presence": self._in_meeting_quiet_presence,

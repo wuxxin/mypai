@@ -61,7 +61,7 @@ from mypai.desktop.system_ops import SystemOpsManager
 
 log = logging.getLogger("mypai.desktop.bridge")
 
-VALID_NOTIFICATION_KINDS: frozenset[str] = frozenset({"inform", "ask", "approval", "status_pad"})
+VALID_NOTIFICATION_KINDS: frozenset[str] = frozenset({"inform", "ask", "approval"})
 DEFAULT_MAX_DESKTOP_ATTACHMENT_BYTES = 50 * 1024 * 1024
 _SAFE_ATTACHMENT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{3,80}$")
 _SAFE_ATTACHMENT_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -165,7 +165,6 @@ class DesktopBridgeService:
         gsconnect_monitor: GSConnectMonitor | None = None,
         dialog_launcher: Callable[[dict[str, Any]], Awaitable[dict[str, Any] | None]] | None = None,
         attention_launcher: Callable[[], Any] | None = None,
-        mood_launcher: Callable[[], Any] | None = None,
         capture_runner: Callable[[], Awaitable[tuple[int, dict[str, Any]]]] | None = None,
         device_action_runner: Callable[..., Awaitable[dict[str, Any]]] | None = None,
         http_client: httpx.AsyncClient | None = None,
@@ -197,7 +196,6 @@ class DesktopBridgeService:
         self._gsconnect.set_callback(self._on_mobile_presence_changed)
         self._dialog_launcher = dialog_launcher
         self._attention_launcher = attention_launcher
-        self._mood_launcher = mood_launcher
         self._capture_runner = capture_runner
         self._device_action_runner = device_action_runner
         self._url_opener: Callable[[str], Any] | None = None
@@ -570,13 +568,6 @@ class DesktopBridgeService:
         eff_urgency = urgency
         eff_resident = resident
         eff_timeout = expire_timeout
-        if norm_kind == "status_pad":
-            if not eff_request_id:
-                eff_request_id = "status_pad"
-            eff_urgency = "low"
-            eff_resident = True
-            if eff_timeout is None:
-                eff_timeout = 0
 
         att_id_list = [str(a).strip() for a in (attachment_ids or []) if str(a).strip()]
         norm_preview = (
@@ -710,22 +701,8 @@ class DesktopBridgeService:
 
     async def handle_action_invoked(self, notification_id: int, action_key: str) -> None:
         tracked = self._notifications.get(notification_id)
-        if tracked is not None and tracked.kind != "status_pad":
+        if tracked is not None:
             tracked.acted = True
-
-        if action_key.startswith("status_pad:"):
-            sub = action_key.split(":", 1)[1].strip()
-            if sub == "open_ui":
-                await self.open_control_plane_ui("/ui")
-            elif sub == "attention":
-                await self.open_attention_gui()
-            elif sub == "open_mood":
-                await self.open_attention_gui(mood=True)
-            elif sub == "toggle_dnd":
-                pres = await self._gateway_get("/v1/presence")
-                currently_dnd = bool(pres.get("manual_dnd")) if isinstance(pres, dict) else False
-                await self._gateway_post("/v1/presence/dnd", {"enabled": not currently_dnd})
-            return
 
         if action_key == "attention:open" or action_key.startswith("attention:"):
             await self.open_attention_gui()
@@ -815,9 +792,6 @@ class DesktopBridgeService:
         if action_key == "default":
             if tracked is None:
                 return
-            if tracked.kind == "status_pad":
-                await self.open_control_plane_ui("/ui")
-                return
             if tracked.local_attachments:
                 target_id = (
                     tracked.preview_attachment_id
@@ -878,19 +852,15 @@ class DesktopBridgeService:
             spec.setdefault("request_id", req_id)
             self._spawn_dialog_task(req_id, spec)
 
-    async def open_attention_gui(self, *, mood: bool = False) -> dict[str, Any]:
+    async def open_attention_gui(self) -> dict[str, Any]:
         """Launch the native GTK4/Libadwaita Quick-Attention GUI (``mypai-attention``) detached."""
         try:
-            launcher = (
-                self._mood_launcher
-                if mood and callable(self._mood_launcher)
-                else self._attention_launcher
-            )
+            launcher = self._attention_launcher
             if callable(launcher):
                 res = launcher()
                 if asyncio.iscoroutine(res):
                     await res
-                return {"ok": True, "launched": True, "mood": mood}
+                return {"ok": True, "launched": True}
 
             env = dict(os.environ)
             env["PRINCIPAL_GATEWAY_URL"] = self._gateway_url
@@ -906,8 +876,6 @@ class DesktopBridgeService:
                 cmd = [bin_path]
             else:
                 cmd = [sys.executable, "-m", "mypai.desktop.attention_gui"]
-            if mood:
-                cmd.append("--mood")
 
             await asyncio.create_subprocess_exec(
                 *cmd,
@@ -917,7 +885,7 @@ class DesktopBridgeService:
                 env=env,
                 start_new_session=True,
             )
-            return {"ok": True, "launched": True, "mood": mood}
+            return {"ok": True, "launched": True}
         except Exception as exc:
             log.warning("Failed to launch mypai-attention GUI: %s", exc)
             return {"ok": False, "launched": False, "error": str(exc)}
@@ -1101,17 +1069,6 @@ class DesktopBridgeService:
         if tracked.request_id and self._req_to_nid.get(tracked.request_id) == notification_id:
             self._req_to_nid.pop(tracked.request_id, None)
         self._prune_tracked_attachments(tracked)
-        if tracked.kind == "status_pad":
-            await self._gateway_post(
-                "/v1/desktop/dismissed",
-                {
-                    "request_id": tracked.request_id or "status_pad",
-                    "kind": "status_pad",
-                    "notification_id": notification_id,
-                    "reason": reason,
-                },
-            )
-            return
         # reason == 2 -> explicitly dismissed by user without clicking an action
         if (
             reason == 2

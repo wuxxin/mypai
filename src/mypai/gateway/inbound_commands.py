@@ -125,12 +125,8 @@ async def handle_slash_command(
         await _cmd_board(router, text=text, arg1=arg1, rest=rest)
         return
 
-    if cmd == "/mood":
-        await _cmd_mood(router, text=text, envelope_ts=envelope_ts)
-        return
-
     await router._channel.send_message(
-        f"⚠️ **Unknown command** `{cmd}` · try `/mood`, `/board`, `/ps`, `/system`, `/approvals`, `/approve`, `/deny`, `/dnd`, `/status`, `/workflows`, `/abort`, `/close`, `/new`, `/queue`.",
+        f"⚠️ **Unknown command** `{cmd}` · try `/board`, `/ps`, `/system`, `/approvals`, `/approve`, `/deny`, `/dnd`, `/status`, `/workflows`, `/abort`, `/close`, `/new`, `/queue`.",
         text_mode="styled",
     )
 
@@ -701,21 +697,3 @@ async def _cmd_board(router: InboundRouter, *, text: str, arg1: str, rest: str) 
 
     await router._channel.send_message(msg, text_mode="styled")
     await router._log_system_event(f"Principal ran `{text}` -> {msg}")
-
-
-async def _cmd_mood(
-    router: InboundRouter,
-    *,
-    text: str,
-    envelope_ts: int | None,
-) -> None:
-    wizard = getattr(router, "_mood_wizard", None)
-    if wizard is None:
-        await router._channel.send_message(
-            "⚠️ **Mood Review** is not configured on this gateway.",
-            text_mode="styled",
-        )
-        return
-    # Never log raw `/mood` arguments or replies into gateway_events (which are
-    # surfaced in GET /v1/overview to Bearer callers including cloud agents).
-    await wizard.handle_command(text, envelope_ts=envelope_ts)

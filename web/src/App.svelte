@@ -5,7 +5,6 @@
   import BoardView from './components/BoardView.svelte';
   import ChatView from './components/ChatView.svelte';
   import HeaderBar from './components/HeaderBar.svelte';
-  import MoodView from './components/MoodView.svelte';
   import PimView from './components/PimView.svelte';
   import PlanPreviewModal from './components/PlanPreviewModal.svelte';
   import SystemDrawer from './components/SystemDrawer.svelte';
@@ -69,8 +68,6 @@
         <PimView />
       {:else if appStore.activeView === 'activity'}
         <ActivityView />
-      {:else if appStore.activeView === 'mood'}
-        <MoodView />
       {/if}
     </main>
 

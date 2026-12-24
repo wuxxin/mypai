@@ -1,26 +1,19 @@
-"""Unit tests for Phase 8 M2: UiSurface schema, Pillow card renderer, form_bridge, UI actions, and StatusPad."""
+"""Unit tests for Phase 8 M2: UiSurface schema, Pillow card renderer, form_bridge, and UI actions."""
 
 from __future__ import annotations
 
-import asyncio
 import io
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any, cast
 
-import httpx
 import pytest
 from PIL import Image
 from pydantic import ValidationError
 from starlette.testclient import TestClient
 
-from mypai.desktop.bridge import DesktopBridgeService
-from mypai.desktop.dbus_backend import DesktopDbusBackend
 from mypai.gateway.api import create_http_app
-from mypai.gateway.attachments import AttachmentRecord, AttachmentStore
 from mypai.gateway.card_renderer import (
     render_link_preview_png,
-    render_status_pad_png,
     render_ui_surface_png,
 )
 from mypai.gateway.channels.base import OutboundResult
@@ -28,13 +21,6 @@ from mypai.gateway.config import GatewayConfig
 from mypai.gateway.events import UiEventBus
 from mypai.gateway.form_bridge import build_form_data, parse_omp_form_html, to_ui_surface
 from mypai.gateway.presence import PrincipalPresenceState
-from mypai.gateway.status_pad import (
-    DEFAULT_STATUS_PAD_DEBOUNCE_SECONDS,
-    STATUS_PAD_ACTIONS,
-    STATUS_PAD_REQUEST_ID,
-    StatusPadController,
-    StatusPadState,
-)
 from mypai.gateway.ui_auth import UiAuthManager
 from mypai.gateway.ui_surface import (
     ALLOWED_COMPONENT_TYPES,
@@ -374,31 +360,6 @@ def test_pillow_card_renderer_outputs_valid_pngs_with_exact_widths() -> None:
     assert img_surf.width == 720
     assert img_surf.height >= 200
 
-    pad_png = render_status_pad_png(
-        open_approvals=2,
-        open_asks=1,
-        unread_informs=4,
-        active_sessions=2,
-        inference_label="qwen3-30b",
-        dnd_active=True,
-        width=540,
-    )
-    assert pad_png.startswith(PNG_MAGIC)
-    img_pad = Image.open(io.BytesIO(pad_png))
-    assert img_pad.format == "PNG"
-    assert img_pad.width == 540
-    assert img_pad.height >= 140
-
-    pad_idle_png = render_status_pad_png(
-        open_approvals=0,
-        open_asks=0,
-        unread_informs=0,
-        active_sessions=1,
-        inference_label="local",
-        dnd_active=False,
-    )
-    assert Image.open(io.BytesIO(pad_idle_png)).width == 540
-
     link_png = render_link_preview_png(
         title="MyPAI Control Plane Documentation",
         url="https://example.local/docs/phase8/a2ui-surfaces",
@@ -600,7 +561,7 @@ def _build_ui_test_client() -> tuple[TestClient, _MemDb, _MemApprovals, _MemAsks
     return client, db, approvals, asks, informs, csrf
 
 
-def test_ui_actions_submit_surface_and_toggle_status_pad() -> None:
+def test_ui_actions_submit_surface() -> None:
     client, db, approvals, asks, informs, csrf = _build_ui_test_client()
     headers = {"X-CSRF-Token": csrf, "Origin": "http://testserver"}
 
@@ -770,331 +731,3 @@ def test_ui_actions_submit_surface_and_toggle_status_pad() -> None:
     )
     assert r_inf.status_code == 200
     assert informs.items["IN-SURF-1"]["reacted_emoji"] == "👍"
-
-    # 7. toggle_status_pad persists status_pad_enabled in principal_gateway_state
-    r_off = client.post(
-        "/ui/actions",
-        headers=headers,
-        json={"action": "toggle_status_pad", "enabled": False},
-    )
-    assert r_off.status_code == 200
-    assert r_off.json()["status_pad_enabled"] is False
-    assert db.state["status_pad_enabled"] is False
-
-    r_toggle = client.post(
-        "/ui/actions",
-        headers=headers,
-        json={"action": "toggle_status_pad"},
-    )
-    assert r_toggle.status_code == 200
-    assert r_toggle.json()["status_pad_enabled"] is True
-    assert db.state["status_pad_enabled"] is True
-
-
-class _FakeAttachmentStore:
-    def __init__(self, root: Path) -> None:
-        self._root = root
-        self.records: dict[str, AttachmentRecord] = {}
-        self.deleted: list[str] = []
-        self._seq = 0
-
-    async def store_bytes(
-        self,
-        data: bytes,
-        *,
-        owner_kind: str,
-        owner_id: str | None,
-        source_channel: str,
-        filename: str | None = None,
-        mime_type: str | None = None,
-        ttl_seconds: int | None = None,
-    ) -> AttachmentRecord:
-        self._seq += 1
-        att_id = f"AT-card-{self._seq}"
-        self._root.mkdir(parents=True, exist_ok=True)
-        path = self._root / att_id
-        path.write_bytes(data)
-        rec = AttachmentRecord(
-            id=att_id,
-            owner_kind=owner_kind,
-            owner_id=owner_id,
-            source_channel=source_channel,
-            filename=filename or "status-pad.png",
-            mime_type=mime_type or "image/png",
-            size_bytes=len(data),
-            sha256="0" * 64,
-            storage_path=att_id,
-        )
-        self.records[att_id] = rec
-        return rec
-
-    async def delete(self, attachment_id: str) -> bool:
-        self.deleted.append(attachment_id)
-        self.records.pop(attachment_id, None)
-        return True
-
-
-class _FakeDesktopClient:
-    def __init__(self) -> None:
-        self.calls: list[dict[str, Any]] = []
-        self.closed: list[int] = []
-        self._next_nid = 50
-
-    async def send_notification(self, **kwargs: Any) -> int:
-        replaces_id = int(kwargs.get("replaces_id") or 0)
-        nid = replaces_id if replaces_id > 0 else self._next_nid
-        if replaces_id <= 0:
-            self._next_nid += 1
-        self.calls.append({"nid": nid, **kwargs})
-        return nid
-
-    async def close_notification(self, notification_id: int) -> bool:
-        self.closed.append(notification_id)
-        return True
-
-
-@pytest.mark.asyncio
-async def test_status_pad_controller_debounce_replaces_id_and_dismissal(tmp_path: Path) -> None:
-    assert DEFAULT_STATUS_PAD_DEBOUNCE_SECONDS == 1.5
-
-    cfg = GatewayConfig()
-    db = _MemDb()
-    desktop = _FakeDesktopClient()
-    att_store = _FakeAttachmentStore(tmp_path / "att")
-
-    current_state = StatusPadState(
-        open_approvals=1,
-        open_asks=0,
-        unread_informs=2,
-        active_sessions=1,
-        inference_label="local",
-        dnd_active=False,
-    )
-
-    async def _provider() -> StatusPadState:
-        return current_state
-
-    ctrl = StatusPadController(
-        cfg,
-        db,
-        cast(Any, desktop),
-        attachments=cast(AttachmentStore, att_store),
-        state_provider=_provider,
-        debounce_seconds=0.04,
-    )
-
-    # 1. Rapid burst of schedule_refresh calls coalesces into ONE push
-    for _ in range(5):
-        ctrl.schedule_refresh()
-        await asyncio.sleep(0.005)
-    await asyncio.sleep(0.08)
-
-    assert len(desktop.calls) == 1
-    first = desktop.calls[0]
-    assert first["kind"] == "status_pad"
-    assert first["urgency"] == "low"
-    assert first["resident"] is True
-    assert first["expire_timeout"] == 0
-    assert first["replaces_id"] == 0
-    assert first["request_id"] == STATUS_PAD_REQUEST_ID
-    assert first["actions"] == STATUS_PAD_ACTIONS
-    assert first["preview_attachment_id"] == "AT-card-1"
-    assert att_store.records["AT-card-1"].owner_kind == "surface_card"
-    assert (tmp_path / "att" / "AT-card-1").read_bytes().startswith(PNG_MAGIC)
-    assert db.state["status_pad_nid"] == 50
-
-    # 2. Unchanged state tuple does NOT push again
-    pushed_same = await ctrl.refresh()
-    assert pushed_same is False
-    assert len(desktop.calls) == 1
-
-    # 3. Changed state tuple pushes using replaces_id=50 and deletes old card attachment
-    current_state = StatusPadState(
-        open_approvals=2,
-        open_asks=1,
-        unread_informs=2,
-        active_sessions=1,
-        inference_label="local",
-        dnd_active=False,
-    )
-    pushed_changed = await ctrl.refresh()
-    assert pushed_changed is True
-    assert len(desktop.calls) == 2
-    assert desktop.calls[1]["replaces_id"] == 50
-    assert desktop.calls[1]["preview_attachment_id"] == "AT-card-2"
-    assert "AT-card-1" in att_store.deleted
-
-    # 4. User dismisses notification (reason == 2) -> stays suppressed while state unchanged
-    dismiss_res = await ctrl.handle_dismissed(reason=2, notification_id=50)
-    assert dismiss_res["status_pad"] == "dismissed"
-    assert ctrl.is_dismissed is True
-    assert db.state["status_pad_nid"] == 0
-
-    assert await ctrl.refresh() is False
-    assert len(desktop.calls) == 2
-
-    # 5. Meaningful state change lifts dismissal and pushes fresh notification (replaces_id=0)
-    current_state = StatusPadState(
-        open_approvals=2,
-        open_asks=1,
-        unread_informs=2,
-        active_sessions=1,
-        inference_label="local",
-        dnd_active=True,
-    )
-    assert await ctrl.refresh() is True
-    assert ctrl.is_dismissed is False
-    assert len(desktop.calls) == 3
-    assert desktop.calls[2]["replaces_id"] == 0
-    assert db.state["status_pad_nid"] == 51
-
-    # 6. Dismiss again, then explicit UI toggle ON forces re-show even without state change
-    await ctrl.handle_dismissed(reason=2, notification_id=51)
-    assert await ctrl.refresh() is False
-    assert await ctrl.set_enabled(True) is True
-    assert len(desktop.calls) == 4
-
-    # 7. Disabling closes active notification and suppresses future pushes
-    assert await ctrl.set_enabled(False) is False
-    assert db.state["status_pad_enabled"] is False
-    assert desktop.closed[-1] == 52
-    assert await ctrl.refresh() is False
-    await ctrl.stop()
-
-
-class _StubDbus(DesktopDbusBackend):
-    def __init__(self) -> None:
-        super().__init__()
-        self._connected = True
-        self.sent: list[dict[str, Any]] = []
-        self.next_nid = 200
-
-    async def notify(
-        self,
-        *,
-        title: str,
-        body: str,
-        urgency: str = "normal",
-        app_icon: str = "dialog-information",
-        actions: list[tuple[str, str]] | None = None,
-        replaces_id: int = 0,
-        image_path: str | None = None,
-        resident: bool = False,
-        expire_timeout: int | None = None,
-    ) -> int:
-        nid = replaces_id if replaces_id > 0 else self.next_nid
-        if replaces_id <= 0:
-            self.next_nid += 1
-        self.sent.append(
-            {
-                "nid": nid,
-                "title": title,
-                "body": body,
-                "urgency": urgency,
-                "actions": list(actions or []),
-                "replaces_id": replaces_id,
-                "image_path": image_path,
-                "resident": resident,
-                "expire_timeout": expire_timeout,
-            }
-        )
-        return nid
-
-
-@pytest.mark.asyncio
-async def test_desktop_bridge_status_pad_actions_and_closed(tmp_path: Path) -> None:
-    dbus = _StubDbus()
-    calls: list[tuple[str, str, Any]] = []
-    opened_urls: list[str] = []
-    dnd_state = {"manual_dnd": False}
-    png_card = render_status_pad_png(
-        open_approvals=1,
-        open_asks=0,
-        unread_informs=1,
-        active_sessions=1,
-        inference_label="local",
-        dnd_active=False,
-    )
-
-    def _handler(request: httpx.Request) -> httpx.Response:
-        path = request.url.path
-        if request.method == "GET" and path == "/v1/attachments/AT-pad-1":
-            calls.append(("GET", path, None))
-            return httpx.Response(
-                200,
-                content=png_card,
-                headers={
-                    "content-type": "image/png",
-                    "content-disposition": 'attachment; filename="status-pad.png"',
-                },
-            )
-        if request.method == "GET" and path == "/v1/presence":
-            calls.append(("GET", path, None))
-            return httpx.Response(200, json={"manual_dnd": dnd_state["manual_dnd"]})
-        payload = request.read().decode("utf-8")
-        body = httpx.Response(200, content=payload).json() if payload else {}
-        calls.append((request.method, path, body))
-        if path == "/v1/ui/tickets":
-            return httpx.Response(
-                200,
-                json={"url": "http://127.0.0.1:22085/ui/login?ticket=abc", "expires_in": 30},
-            )
-        if path == "/v1/presence/dnd":
-            dnd_state["manual_dnd"] = bool(body.get("enabled"))
-            return httpx.Response(200, json={"manual_dnd": dnd_state["manual_dnd"]})
-        return httpx.Response(200, json={"ok": True})
-
-    http_client = httpx.AsyncClient(
-        transport=httpx.MockTransport(_handler),
-        base_url="http://127.0.0.1:22085",
-    )
-    svc = DesktopBridgeService(
-        gateway_url="http://127.0.0.1:22085",
-        callback_token="cb-tok",
-        dbus_backend=dbus,
-        http_client=http_client,
-        attachments_dir=tmp_path / "desktop-att",
-    )
-    svc._url_opener = opened_urls.append
-
-    nid = await svc.send_notification(
-        title="MyPAI Status",
-        body="Approvals: 1",
-        kind="status_pad",
-        actions=list(STATUS_PAD_ACTIONS),
-        preview_attachment_id="AT-pad-1",
-    )
-    assert nid == 200
-    assert dbus.sent[-1]["urgency"] == "low"
-    assert dbus.sent[-1]["resident"] is True
-    assert dbus.sent[-1]["expire_timeout"] == 0
-    assert dbus.sent[-1]["image_path"] is not None
-    assert Path(dbus.sent[-1]["image_path"]).read_bytes().startswith(PNG_MAGIC)
-
-    # 1. status_pad:open_ui -> opens UI via ticket
-    await svc.handle_action_invoked(nid, "status_pad:open_ui")
-    assert len(opened_urls) == 1
-    assert "ticket=abc" in opened_urls[0]
-
-    # 2. STATUS_PAD_ACTIONS replaces legacy status_pad:unpark with attention:open
-    assert ("attention:open", "Attention") in STATUS_PAD_ACTIONS
-    assert all(aid != "status_pad:unpark" for aid, _ in STATUS_PAD_ACTIONS)
-
-    # 3. status_pad:toggle_dnd -> reads /v1/presence and toggles /v1/presence/dnd
-    await svc.handle_action_invoked(nid, "status_pad:toggle_dnd")
-    assert dnd_state["manual_dnd"] is True
-    await svc.handle_action_invoked(nid, "status_pad:toggle_dnd")
-    assert dnd_state["manual_dnd"] is False
-
-    # 4. Clicking resident status pad buttons does NOT suppress later reason == 2 dismissal
-    await svc.handle_notification_closed(nid, 2)
-    dismissed_posts = [body for m, p, body in calls if m == "POST" and p == "/v1/desktop/dismissed"]
-    assert len(dismissed_posts) == 1
-    assert dismissed_posts[0] == {
-        "request_id": "status_pad",
-        "kind": "status_pad",
-        "notification_id": nid,
-        "reason": 2,
-    }
-
-    await http_client.aclose()

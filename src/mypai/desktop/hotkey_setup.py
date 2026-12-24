@@ -1,11 +1,10 @@
 """Explicit opt-in GNOME global hotkey helper for ``mypai-attention``.
 
-Idempotently registers both MyPAI GNOME custom shortcuts inside
+Idempotently registers MyPAI GNOME custom shortcuts inside
 ``org.gnome.settings-daemon.plugins.media-keys`` ``custom-keybindings``
 using ``gsettings``, without clobbering existing user shortcuts:
 
 - ``Super+Shift+A`` (``<Super><Shift>a``) -> ``~/.local/bin/mypai-attention``
-- ``Super+Shift+M`` (``<Super><Shift>m``) -> ``~/.local/bin/mypai-attention --mood``
 """
 
 from __future__ import annotations
@@ -33,14 +32,7 @@ DEFAULT_ENTRY_PATH = (
 DEFAULT_NAME = "MyPAI Quick Attention"
 DEFAULT_BINDING = "<Super><Shift>a"
 
-DEFAULT_MOOD_ENTRY_PATH = (
-    "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/mypai-mood/"
-)
-DEFAULT_MOOD_NAME = "MyPAI Mood Check-In"
-DEFAULT_MOOD_BINDING = "<Super><Shift>m"
-
 ENV_ATTENTION_HOTKEY = "MYPAI_ATTENTION_HOTKEY"
-ENV_MOOD_HOTKEY = "MYPAI_MOOD_HOTKEY"
 
 EXIT_OK = 0
 EXIT_NOT_CONFIGURED_OR_CONFLICT = 1
@@ -51,12 +43,8 @@ __all__ = [
     "CUSTOM_KEYBINDING_SCHEMA",
     "DEFAULT_BINDING",
     "DEFAULT_ENTRY_PATH",
-    "DEFAULT_MOOD_BINDING",
-    "DEFAULT_MOOD_ENTRY_PATH",
-    "DEFAULT_MOOD_NAME",
     "DEFAULT_NAME",
     "ENV_ATTENTION_HOTKEY",
-    "ENV_MOOD_HOTKEY",
     "EXIT_ENV_ERROR",
     "EXIT_NOT_CONFIGURED_OR_CONFLICT",
     "EXIT_OK",
@@ -69,7 +57,6 @@ __all__ = [
     "check_hotkeys",
     "default_attention_command",
     "default_hotkey_specs",
-    "default_mood_command",
     "format_gvariant_str",
     "format_gvariant_str_list",
     "install_hotkey",
@@ -122,12 +109,6 @@ def default_attention_command() -> str:
     return str(Path.home() / ".local" / "bin" / "mypai-attention")
 
 
-def default_mood_command(attention_command: str | None = None) -> str:
-    """Return the canonical host command for 1-keystroke Mood Check-In."""
-    base = (attention_command or default_attention_command()).strip()
-    return f"{base} --mood"
-
-
 def _command_executable_exists(command: str) -> bool:
     """Check whether the executable referenced by a shortcut command exists."""
     cleaned = command.strip()
@@ -151,20 +132,12 @@ def default_hotkey_specs(
     attention_command: str | None = None,
     attention_name: str = DEFAULT_NAME,
     attention_path: str = DEFAULT_ENTRY_PATH,
-    mood_binding: str | None = None,
-    mood_command: str | None = None,
-    mood_name: str = DEFAULT_MOOD_NAME,
-    mood_path: str = DEFAULT_MOOD_ENTRY_PATH,
 ) -> list[HotkeySpec]:
-    """Build the canonical pair of MyPAI GNOME custom shortcut specs."""
+    """Build the canonical MyPAI GNOME custom shortcut specs."""
     eff_att_binding = (
         attention_binding or os.environ.get(ENV_ATTENTION_HOTKEY, "").strip() or DEFAULT_BINDING
     ).strip()
-    eff_mood_binding = (
-        mood_binding or os.environ.get(ENV_MOOD_HOTKEY, "").strip() or DEFAULT_MOOD_BINDING
-    ).strip()
     eff_att_cmd = (attention_command or default_attention_command()).strip()
-    eff_mood_cmd = (mood_command or default_mood_command(eff_att_cmd)).strip()
     return [
         HotkeySpec(
             slot="attention",
@@ -172,13 +145,6 @@ def default_hotkey_specs(
             name=attention_name,
             binding=eff_att_binding,
             command=eff_att_cmd,
-        ),
-        HotkeySpec(
-            slot="mood",
-            entry_path=mood_path,
-            name=mood_name,
-            binding=eff_mood_binding,
-            command=eff_mood_cmd,
         ),
     ]
 
@@ -697,13 +663,11 @@ def remove_hotkeys(
 def build_arg_parser() -> argparse.ArgumentParser:
     """Build CLI argument parser for ``mypai-hotkey-setup``."""
     default_att_binding = os.environ.get(ENV_ATTENTION_HOTKEY, "").strip() or DEFAULT_BINDING
-    default_mood_binding = os.environ.get(ENV_MOOD_HOTKEY, "").strip() or DEFAULT_MOOD_BINDING
 
     parser = argparse.ArgumentParser(
         description=(
             "Explicit opt-in GNOME custom shortcut helper for mypai-attention "
-            "(Super+Shift+A) and mypai-attention --mood (Super+Shift+M); "
-            "defaults to --install"
+            "(Super+Shift+A); defaults to --install"
         )
     )
     mode = parser.add_mutually_exclusive_group()
@@ -726,7 +690,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--only",
-        choices=("all", "attention", "mood"),
+        choices=("all", "attention"),
         default=None,
         help="Limit operation to a single hotkey slot (default: all)",
     )
@@ -759,32 +723,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=f"GNOME custom-keybinding dconf subpath for Quick Attention (default: {DEFAULT_ENTRY_PATH})",
     )
     parser.add_argument(
-        "--mood-binding",
-        default=default_mood_binding,
-        help=(
-            "GTK accelerator for 1-keystroke Mood Check-In "
-            f"(default: ${ENV_MOOD_HOTKEY} or {DEFAULT_MOOD_BINDING})"
-        ),
-    )
-    parser.add_argument(
-        "--mood-command",
-        default="",
-        help="Command for Mood Check-In (default: <attention-command> --mood)",
-    )
-    parser.add_argument(
-        "--mood-name",
-        default=DEFAULT_MOOD_NAME,
-        help=f"GNOME display name for Mood Check-In (default: {DEFAULT_MOOD_NAME!r})",
-    )
-    parser.add_argument(
-        "--mood-path",
-        default=DEFAULT_MOOD_ENTRY_PATH,
-        help=(
-            "GNOME custom-keybinding dconf subpath for Mood Check-In "
-            f"(default: {DEFAULT_MOOD_ENTRY_PATH})"
-        ),
-    )
-    parser.add_argument(
         "--json",
         action="store_true",
         dest="as_json",
@@ -799,22 +737,8 @@ def _select_specs(args: argparse.Namespace) -> list[HotkeySpec]:
         attention_command=args.command.strip() or None,
         attention_name=args.name,
         attention_path=args.path,
-        mood_binding=args.mood_binding,
-        mood_command=args.mood_command.strip() or None,
-        mood_name=args.mood_name,
-        mood_path=args.mood_path,
     )
     if args.only == "attention":
-        return [all_specs[0]]
-    if args.only == "mood":
-        return [all_specs[1]]
-    # Preserve single-slot behavior when a caller targets an explicit custom --path
-    # without passing --only all or --mood-path.
-    if (
-        args.only is None
-        and args.path != DEFAULT_ENTRY_PATH
-        and args.mood_path == DEFAULT_MOOD_ENTRY_PATH
-    ):
         return [all_specs[0]]
     return all_specs
 
@@ -833,7 +757,6 @@ def _aggregate_json_payload(
 
     primary = statuses[0]
     conflict_path = next((s.conflict_path for s in statuses if s.conflict_path), None)
-    by_slot = {spec.slot: asdict(st) for spec, st in zip(specs, statuses, strict=True)}
     return {
         "ok": all(s.ok for s in statuses),
         "action": action,
@@ -851,7 +774,6 @@ def _aggregate_json_payload(
         "hotkeys": [
             {"slot": spec.slot, **asdict(st)} for spec, st in zip(specs, statuses, strict=True)
         ],
-        "mood": by_slot.get("mood"),
     }
 
 

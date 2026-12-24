@@ -9,7 +9,7 @@ import uuid
 from collections.abc import Sequence
 from typing import Literal
 
-EntityPrefix = Literal["IN", "AK", "AP", "AT", "CL", "WK", "EP", "PL", "TN", "MR"]
+EntityPrefix = Literal["IN", "AK", "AP", "AT", "CL", "WK", "EP", "PL", "TN"]
 
 PREFIX_INFORM: EntityPrefix = "IN"
 PREFIX_ASK: EntityPrefix = "AK"
@@ -20,7 +20,6 @@ PREFIX_WORK_CARD: EntityPrefix = "WK"
 PREFIX_EVIDENCE_PACK: EntityPrefix = "EP"
 PREFIX_PLAN: EntityPrefix = "PL"
 PREFIX_TURN: EntityPrefix = "TN"
-PREFIX_MOOD_REVIEW: EntityPrefix = "MR"
 
 VALID_PREFIXES: frozenset[str] = frozenset(
     {
@@ -33,12 +32,11 @@ VALID_PREFIXES: frozenset[str] = frozenset(
         PREFIX_EVIDENCE_PACK,
         PREFIX_PLAN,
         PREFIX_TURN,
-        PREFIX_MOOD_REVIEW,
     }
 )
 
 _PREFIXED_ID_RE = re.compile(
-    r"^(IN|AK|AP|AT|CL|WK|EP|PL|TN|MR)-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$",
+    r"^(IN|AK|AP|AT|CL|WK|EP|PL|TN)-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$",
     re.IGNORECASE,
 )
 
@@ -101,10 +99,6 @@ def new_plan_id() -> str:
 
 def new_turn_id() -> str:
     return new_entity_id(PREFIX_TURN)
-
-
-def new_mood_review_id() -> str:
-    return new_entity_id(PREFIX_MOOD_REVIEW)
 
 
 def split_entity_id(entity_id: str) -> tuple[str | None, str]:

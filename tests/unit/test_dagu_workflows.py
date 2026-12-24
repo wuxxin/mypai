@@ -128,7 +128,7 @@ def _steps_by_key(doc: dict[str, Any]) -> dict[str, dict[str, Any]]:
 
 def test_all_dagu_yaml_files_valid_and_free_of_retired_refs() -> None:
     yaml_paths = _all_yaml_paths()
-    assert len(yaml_paths) >= 25, "Expected config.yaml, base.yaml, and 23 DAG definitions"
+    assert len(yaml_paths) >= 23, "Expected config.yaml, base.yaml, and 21 DAG definitions"
     assert not (DAGS_DIR / "work-board-pipeline.yaml").exists()
 
     for path in yaml_paths:
@@ -194,18 +194,13 @@ def test_no_redundant_lifeos_env_or_general_failure_handlers() -> None:
             )
 
 
-def test_mood_and_pim_dags_use_consolidated_clis_without_long_inline_python() -> None:
-    morning = (DAGS_DIR / "morning-review.yaml").read_text(encoding="utf-8")
-    evening = (DAGS_DIR / "evening-review.yaml").read_text(encoding="utf-8")
+def test_pim_dags_use_consolidated_clis_without_long_inline_python() -> None:
     digest = (DAGS_DIR / "daily-digest.yaml").read_text(encoding="utf-8")
 
-    assert "principal-mood trigger" in morning
-    assert "--period morning" in morning
-    assert "principal-mood trigger" in evening
-    assert "--period evening" in evening
-    assert "local-pim recap" in evening
     assert "local-pim recap" in digest
     assert "principal-inform --from-dagu" in digest
+    assert not (DAGS_DIR / "morning-review.yaml").exists()
+    assert not (DAGS_DIR / "evening-review.yaml").exists()
 
     # Assert no DAG embeds a 30+ line inline `python3 -c` script block
     for dag_path in sorted(DAGS_DIR.glob("*.yaml")):
@@ -338,8 +333,6 @@ def test_dagu_cli_validate_and_dry_run_all_workflows(tmp_path: Path) -> None:
         ("build-local.yaml", ["--", "CARD_ID=WK-test", "PLAN_ID=PL-test"]),
         ("verify-local.yaml", ["--", "CARD_ID=WK-test", "PLAN_ID=PL-test"]),
         ("verify-cloud.yaml", ["--", "CARD_ID=WK-test", "PLAN_ID=PL-test"]),
-        ("morning-review.yaml", []),
-        ("evening-review.yaml", []),
         ("daily-digest.yaml", []),
         ("lifeos-security-hygiene.yaml", []),
     ]

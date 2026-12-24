@@ -34,10 +34,15 @@ _TURN_TELEMETRY_OPTIONAL_KEYS: tuple[str, ...] = (
     "lane",
     "runner",
     "model",
+    "resolved_model",
     "session_id",
+    "title",
+    "harness_call",
+    "session_size_bytes",
     "input_tokens",
     "cached_input_tokens",
     "output_tokens",
+    "cost_usd",
     "duration_ms",
     "error_summary",
     "started_at",
@@ -71,11 +76,16 @@ class TurnTelemetryUpsertRequest(BaseModel):
     lane: TurnTelemetryLane | None = None
     runner: str | None = None
     model: str | None = None
+    resolved_model: str | None = None
     session_id: str | None = None
+    title: str | None = None
+    harness_call: str | None = None
+    session_size_bytes: int | None = Field(default=None, ge=0)
     status: TurnTelemetryStatus = "running"
     input_tokens: int | None = Field(default=None, ge=0)
     cached_input_tokens: int | None = Field(default=None, ge=0)
     output_tokens: int | None = Field(default=None, ge=0)
+    cost_usd: float | None = Field(default=None, ge=0.0)
     duration_ms: int | None = Field(default=None, ge=0)
     error_summary: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
@@ -90,7 +100,10 @@ class TurnTelemetryUpsertRequest(BaseModel):
         "client_id",
         "runner",
         "model",
+        "resolved_model",
         "session_id",
+        "title",
+        "harness_call",
         "error_summary",
         mode="before",
     )
@@ -181,11 +194,16 @@ class TurnTelemetryService:
             lane=req.lane,
             runner=req.runner,
             model=req.model,
+            resolved_model=req.resolved_model,
             session_id=req.session_id,
+            title=req.title,
+            harness_call=req.harness_call,
+            session_size_bytes=req.session_size_bytes,
             status=req.status,
             input_tokens=req.input_tokens,
             cached_input_tokens=req.cached_input_tokens,
             output_tokens=req.output_tokens,
+            cost_usd=req.cost_usd,
             duration_ms=req.duration_ms,
             error_summary=req.error_summary,
             metadata=req.metadata,

@@ -200,7 +200,7 @@ def test_python_launchers_bootstrap_local_src_before_site_packages(tmp_path: Pat
         for p in (REPO_ROOT / "bin").iterdir()
         if p.is_file() and "_bootstrap_src" in p.read_text(encoding="utf-8", errors="ignore")
     )
-    assert len(bootstrap_scripts) >= 18
+    assert len(bootstrap_scripts) >= 17
 
     for script in bootstrap_scripts:
         text = script.read_text(encoding="utf-8")

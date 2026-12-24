@@ -543,34 +543,6 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
             ctx.event_bus.publish("presence", snap)
             return JSONResponse({"ok": True, "action": action, "presence": snap})
 
-        if action == "toggle_status_pad":
-            if "enabled" in body:
-                desired = bool(body["enabled"])
-            else:
-                current = ctx.config.presence.status_pad_enabled
-                if ctx.db is not None and hasattr(ctx.db, "get_state"):
-                    try:
-                        saved = await ctx.db.get_state("status_pad_enabled", current)
-                        if isinstance(saved, bool):
-                            current = saved
-                    except Exception:
-                        pass
-                desired = not bool(current)
-            status_pad = getattr(ctx, "status_pad", None)
-            if status_pad is not None and hasattr(status_pad, "set_enabled"):
-                effective = bool(await status_pad.set_enabled(desired))
-            else:
-                effective = desired
-                if ctx.db is not None and hasattr(ctx.db, "set_state"):
-                    await ctx.db.set_state("status_pad_enabled", effective)
-            await ctx.log_ui_mutation(
-                action,
-                f"status_pad_enabled set to {effective}",
-                {"status_pad_enabled": effective},
-            )
-            ctx.event_bus.publish("presence", {"status_pad_enabled": effective})
-            return JSONResponse({"ok": True, "action": action, "status_pad_enabled": effective})
-
         if action == "submit_surface":
             target_kind = str(body.get("target_kind") or "").strip().lower()
             target_id = str(body.get("target_id") or "").strip()

@@ -9,7 +9,6 @@
     { key: 'chat', label: 'Chat' },
     { key: 'pim', label: 'PIM' },
     { key: 'activity', label: 'Activity' },
-    { key: 'mood', label: 'Mood' },
   ];
 
   const themeOptions: Array<{ key: ColorSchemePreference; label: string }> = [
@@ -64,9 +63,6 @@
     }
     if (view === 'pim') {
       return { count: appStore.pimUnreadCount, urgent: false };
-    }
-    if (view === 'mood') {
-      return { count: appStore.moodActiveCount, urgent: false };
     }
     return { count: appStore.unreadInformsCount, urgent: false };
   }

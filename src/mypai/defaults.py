@@ -72,7 +72,6 @@ DEFAULT_LIFECYCLE_REAPER_INTERVAL_SECONDS = 10.0
 DEFAULT_CONTROLLER_SLA_SECONDS = 30.0
 DEFAULT_DESKTOP_IDLE_AFK_SECONDS = 300
 DEFAULT_MESSENGER_STICKY_TTL_SECONDS = 1800
-DEFAULT_STATUS_PAD_DEBOUNCE_SECONDS = 1.5
 DEFAULT_SESSION_UNLOAD_IDLE_SECONDS = 3600.0
 DEFAULT_SESSION_TURN_TIMEOUT_SECONDS = 300.0
 DEFAULT_RPC_REQUEST_TIMEOUT_SECONDS = 120.0
@@ -284,21 +283,6 @@ def default_cloud_work_root(*, env: Mapping[str, str] | None = None) -> Path:
 
 def default_pim_snapshot_path(*, env: Mapping[str, str] | None = None) -> Path:
     return default_lifeos_cwd(env=env) / "PIM" / "state" / "latest.json"
-
-
-def default_mood_protocol_path(*, env: Mapping[str, str] | None = None) -> Path:
-    return (
-        default_lifeos_cwd(env=env)
-        / "USER"
-        / "CUSTOMIZATIONS"
-        / "SKILLS"
-        / "Interview"
-        / "MoodProtocol.md"
-    )
-
-
-def default_mood_state_tool_path(*, env: Mapping[str, str] | None = None) -> Path:
-    return default_lifeos_dir(env=env) / "TOOLS" / "State.ts"
 
 
 def default_signal_inbox_dir() -> Path:

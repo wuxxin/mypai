@@ -111,7 +111,7 @@ export function patchPresenceFromSse(
     'phone_call_active',
     'call_state',
     'call_id',
-    'status_pad_enabled',
+    'routing_mode',
   ];
   let changed = false;
   const nextPresence: PresenceSnapshot = { ...overview.presence };

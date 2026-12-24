@@ -76,7 +76,6 @@ class InboundRouter:
         sessions: NamedSessionManager | None = None,
         presence: PrincipalPresenceState | None = None,
         routing: PrincipalRoutingEngine | None = None,
-        mood_wizard: Any = None,
     ) -> None:
         self._cfg = config
         self._db = db
@@ -90,7 +89,6 @@ class InboundRouter:
         self._sessions = sessions
         self._presence = presence
         self._routing = routing
-        self._mood_wizard = mood_wizard
 
         # 5s attachment-only grace state
         self._grace_task: asyncio.Task[None] | None = None
@@ -106,10 +104,6 @@ class InboundRouter:
         self._coalesce_envelope_ts: int | None = None
         self._coalesce_channel: str = "messenger"
         self._bg_tasks: set[asyncio.Task[Any]] = set()
-
-    def set_mood_wizard(self, mood_wizard: Any) -> None:
-        """Attach or replace the MoodSignalWizard after router construction."""
-        self._mood_wizard = mood_wizard
 
     async def _log_system_event(self, content: str) -> None:
         """Persist a gateway-handled operational event so principal-chat never loses context."""
@@ -201,27 +195,19 @@ class InboundRouter:
             await self._handle_reaction(event)
             return
 
-        # Priority 1b: Native Signal poll vote (0 ms) — Mood Review wizard first, then Asks
+        # Priority 1b: Native Signal poll vote (0 ms) -> Asks
         if event.event_kind == "poll_vote":
-            if event.poll_target_ts is not None:
-                if self._mood_wizard is not None:
-                    handled = await self._mood_wizard.handle_poll_vote(
-                        event.poll_target_ts,
-                        event.poll_option_indexes,
+            if event.poll_target_ts is not None and self._asks is not None:
+                voted = await self._asks.handle_vote(
+                    poll_target_ts=event.poll_target_ts,
+                    option_indexes=event.poll_option_indexes,
+                )
+                if voted is not None:
+                    await self._handle_ask_resolved_ux(
+                        voted,
+                        channel=event.channel,
+                        envelope_ts=event.envelope_ts,
                     )
-                    if handled:
-                        return
-                if self._asks is not None:
-                    voted = await self._asks.handle_vote(
-                        poll_target_ts=event.poll_target_ts,
-                        option_indexes=event.poll_option_indexes,
-                    )
-                    if voted is not None:
-                        await self._handle_ask_resolved_ux(
-                            voted,
-                            channel=event.channel,
-                            envelope_ts=event.envelope_ts,
-                        )
             return
 
         # Priority 1c: Syncthing inbox file drops (debounced local files, no Signal reactions)
@@ -295,16 +281,6 @@ class InboundRouter:
                 )
                 return
 
-            # Priority 2b: Swipe-reply (quote) targeting an active Mood Review poll (0 ms)
-            if self._mood_wizard is not None and not text.startswith("/"):
-                handled = await self._mood_wizard.handle_quote_reply(
-                    event.quote_target_ts,
-                    text,
-                    envelope_ts=event.envelope_ts,
-                )
-                if handled:
-                    return
-
         # Priority 3: Slash command (0 ms, deterministic)
         if text.startswith("/"):
             await self._handle_slash_command(text, all_attachments, envelope_ts=event.envelope_ts)
@@ -317,15 +293,6 @@ class InboundRouter:
                 handled = await self._try_bare_approval(bare)
                 if handled:
                     return
-
-        # Priority 4b: Pure signed mood shorthand while an active review exists (never hijacks prose)
-        if self._mood_wizard is not None and not all_attachments and event.quote_target_ts is None:
-            handled = await self._mood_wizard.handle_shorthand_message(
-                text,
-                envelope_ts=event.envelope_ts,
-            )
-            if handled:
-                return
 
         # Check if quoting an inform (inform-to-chat handoff + immediate cross-channel read sync)
         inform_id: str | None = None

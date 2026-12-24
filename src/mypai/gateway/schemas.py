@@ -8,9 +8,11 @@ from urllib.parse import urlparse
 from pydantic import BaseModel, Field, field_validator, model_validator
 from starlette.requests import Request
 
-from mypai.gateway.config import DecisionOriginType
+from mypai.gateway.config import DecisionOriginType, RoutingMode
 
-CallerType = Literal["workflow", "interactive-terminal", "headless-harness", "interactive-gui"]
+CallerType = Literal[
+    "workflow", "interactive-terminal", "headless-harness", "interactive-gui", "session"
+]
 LlmOrigin = Literal["cloud", "local"]
 TargetChannel = Literal["auto", "messenger", "desktop"]
 SourceChannel = Literal["messenger", "ui", "terminal", "api", "syncthing"]
@@ -81,7 +83,7 @@ def resolve_approval_urgency(
 
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 _VALID_CALLER_TYPES = frozenset(
-    {"workflow", "interactive-terminal", "headless-harness", "interactive-gui"}
+    {"workflow", "interactive-terminal", "headless-harness", "interactive-gui", "session"}
 )
 _VALID_LLM_ORIGINS = frozenset({"cloud", "local"})
 
@@ -539,6 +541,13 @@ class ManualDndRequest(BaseModel):
     duration_seconds: float | None = Field(default=None, ge=1.0, le=86400.0)
 
 
+class RoutingModeUpdateRequest(BaseModel):
+    """Explicit 4-mode routing override for POST /{v1,ui}/presence/routing."""
+
+    mode: RoutingMode
+    duration_seconds: float | None = Field(default=None, ge=1.0, le=86400.0)
+
+
 class AskAnswerRequest(BaseModel):
     selected_options: list[str] = Field(default_factory=list)
     answer: str | None = None
@@ -548,7 +557,7 @@ class AskAnswerRequest(BaseModel):
 
 class DesktopDismissedRequest(BaseModel):
     request_id: str = Field(min_length=1)
-    kind: Literal["approval", "ask", "inform", "status_pad"] = "approval"
+    kind: Literal["approval", "ask", "inform"] = "approval"
     notification_id: int | None = None
     reason: int | None = None
 

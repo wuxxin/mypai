@@ -9,8 +9,6 @@
   import type {
     AttentionItem,
     BoardRevisionKind,
-    MoodReviewKind,
-    MoodReviewResponse,
     UiSurface,
   } from '../lib/types';
   import UiSurfaceRenderer from './UiSurfaceRenderer.svelte';
@@ -73,30 +71,6 @@
           : null,
     })),
   );
-  const activeMoodBanners = $derived.by(() => {
-    const detailed = Object.values(appStore.moodState?.active_reviews ?? {}).filter(
-      (r): r is MoodReviewResponse => r.status === 'active',
-    );
-    if (detailed.length > 0) {
-      return detailed.map((r) => ({
-        id: r.id,
-        kind: r.kind,
-        label: r.kind === 'evening' ? 'Evening Review active' : 'Morning Review active',
-        progress: `${r.answered_count}/${r.total_dimensions} answered`,
-        journalDay: r.journal_day,
-        hasSignalPoll: r.signal_poll_ts !== null,
-      }));
-    }
-    const overviewKinds = appStore.overview?.mood?.active_kinds ?? [];
-    return overviewKinds.map((kind: MoodReviewKind) => ({
-      id: `overview-${kind}`,
-      kind,
-      label: kind === 'evening' ? 'Evening Review active' : 'Morning Review active',
-      progress: null as string | null,
-      journalDay: null as string | null,
-      hasSignalPoll: false,
-    }));
-  });
   const summaryPreviewMap = $derived(
     Object.fromEntries(
       items.map((item) => [item.id, truncateSafeMarkdown(item.summary ?? '', 420)]),
@@ -226,42 +200,6 @@
       </button>
     </div>
   </div>
-
-  <!-- Active Mood Review Callout Banner -->
-  {#if activeMoodBanners.length > 0}
-    <div class="space-y-2" data-testid="mood-active-banner">
-      {#each activeMoodBanners as banner (banner.id)}
-        <div
-          class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-sky-500/40 bg-sky-500/10 px-4 py-2.5 text-xs dark:border-sky-400/35 dark:bg-sky-500/15"
-        >
-          <div class="flex flex-wrap items-center gap-2 text-slate-900 dark:text-slate-100">
-            <span class="h-2 w-2 rounded-full bg-sky-500 dark:bg-sky-400"></span>
-            <span class="font-semibold">{banner.label}</span>
-            {#if banner.progress}
-              <span class="text-slate-600 dark:text-slate-300">· {banner.progress}</span>
-            {/if}
-            {#if banner.journalDay}
-              <code class="rounded bg-white/80 px-1.5 py-0.5 text-[11px] text-slate-700 dark:bg-slate-900/80 dark:text-slate-300">
-                {banner.journalDay}
-              </code>
-            {/if}
-            {#if banner.hasSignalPoll}
-              <span class="rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-200">
-                Signal synced
-              </span>
-            {/if}
-          </div>
-          <button
-            type="button"
-            onclick={() => appStore.openMoodForm(banner.kind)}
-            class="rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-sky-500"
-          >
-            Open Mood Form
-          </button>
-        </div>
-      {/each}
-    </div>
-  {/if}
 
   <!-- Queue List -->
   {#if items.length === 0}

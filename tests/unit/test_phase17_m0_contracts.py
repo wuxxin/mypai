@@ -26,8 +26,6 @@ from mypai.defaults import (
     LOGICAL_MODEL_ALIASES,
     default_cloud_work_root,
     default_local_work_root,
-    default_mood_protocol_path,
-    default_mood_state_tool_path,
     default_pim_snapshot_path,
     env_optional_path,
     expand_env_path,
@@ -150,11 +148,6 @@ def test_defaults_centralized_url_and_path_helpers(tmp_path: Path) -> None:
     assert (
         default_pim_snapshot_path(env=env_map)
         == tmp_path / "lifeos" / "PIM" / "state" / "latest.json"
-    )
-    assert default_mood_protocol_path(env=env_map).name == "MoodProtocol.md"
-    assert (
-        default_mood_state_tool_path(env=env_map)
-        == tmp_path / "lifeos-runtime" / "TOOLS" / "State.ts"
     )
     assert env_optional_path("MISSING", env=env_map) is None
     assert env_optional_path("LIFEOS_DIR", env=env_map) == tmp_path / "lifeos-runtime"

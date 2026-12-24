@@ -711,25 +711,6 @@ async def test_desktop_bridge_presence_actions_dismiss_and_opt_in_dialog(tmp_pat
         for p, body, _ in recorded
     )
 
-    # Status pad dismiss also passes reason=2
-    nid5 = await svc.send_notification(
-        title="MyPAI Status",
-        body="idle",
-        urgency="low",
-        request_id="status-pad",
-        kind="status_pad",
-        resident=True,
-        expire_timeout=0,
-    )
-    await svc.handle_notification_closed(nid5, 2)
-    assert any(
-        p == "/v1/desktop/dismissed"
-        and body.get("request_id") == "status-pad"
-        and body.get("kind") == "status_pad"
-        and body.get("reason") == 2
-        for p, body, _ in recorded
-    )
-
     # Dismissing an inform banner does NOT send /v1/desktop/dismissed fallback
     nid6 = await svc.send_notification(
         title="Build OK",
@@ -785,14 +766,14 @@ async def test_desktop_bridge_legacy_park_unpark_purge_and_attention_launch(
     assert not any(p in ("/v1/park", "/v1/unpark") for p, _, _ in recorded)
     assert nid1 not in dbus.closed_nids
 
-    # 2. status_pad:attention and attention:open launch the Quick-Attention GUI (<200ms)
-    await svc.handle_action_invoked(1, "status_pad:attention")
+    # 2. attention:open launches the Quick-Attention GUI (<200ms)
     await svc.handle_action_invoked(1, "attention:open")
-    assert len(attention_launches) == 2
+    assert len(attention_launches) == 1
 
-    # 3. Legacy "poll" kind is rejected
-    with pytest.raises(ValueError, match="Unsupported notification kind"):
-        await svc.send_notification(title="Old", body="poll", kind="poll")
+    # 3. Legacy "poll" and retired "status_pad" kinds are rejected
+    for retired_kind in ("poll", "status_pad"):
+        with pytest.raises(ValueError, match="Unsupported notification kind"):
+            await svc.send_notification(title="Old", body=retired_kind, kind=retired_kind)
 
     # 4. Source-level check: zero /v1/park, /v1/unpark, or defer button remnants in bridge.py & dialog.py
     for mod in (bridge_mod, dialog_mod):
@@ -1007,11 +988,11 @@ async def test_desktop_bridge_attachments_download_preview_open_and_prune(tmp_pa
 
     # 5. Replacing notification with same replaces_id preserves shared attachment path
     nid4 = await svc.send_notification(
-        title="Pad v1",
+        title="Preview v1",
         body="1 item",
         urgency="low",
-        kind="status_pad",
-        request_id="status-pad",
+        kind="inform",
+        request_id="IN-preview",
         preview_attachment_id="AT-img1",
         resident=True,
         expire_timeout=0,
@@ -1019,11 +1000,11 @@ async def test_desktop_bridge_attachments_download_preview_open_and_prune(tmp_pa
     pad_file = Path(dbus.sent[-1]["image_path"])
     assert pad_file.is_file()
     nid4_replaced = await svc.send_notification(
-        title="Pad v2",
+        title="Preview v2",
         body="2 items",
         urgency="low",
-        kind="status_pad",
-        request_id="status-pad",
+        kind="inform",
+        request_id="IN-preview",
         preview_attachment_id="AT-img1",
         replaces_id=nid4,
         resident=True,
@@ -1173,14 +1154,14 @@ async def test_desktop_bridge_client_send_notification_payload(tmp_path: Path) -
     assert "resident" not in p2
     assert "expire_timeout" not in p2
 
-    # 3. Explicit urgency="low" + attachments + resident status pad fields
+    # 3. Explicit urgency="low" + attachments + resident notification fields
     await client.send_notification(
-        title="Status Pad",
+        title="Inform Card",
         body="3 items",
         critical=True,
         urgency="low",
-        kind="status_pad",
-        request_id="status-pad",
+        kind="inform",
+        request_id="IN-card",
         attachment_ids=["AT-1", "AT-2"],
         preview_attachment_id="AT-1",
         replaces_id=42,
@@ -1481,8 +1462,8 @@ async def test_desktop_bridge_parameterized_mypai_proc_inference_host_and_attent
         attachments_dir=tmp_path / "att",
     )
 
-    # 1. status_pad:attention launches Quick-Attention GUI (zero /v1/unpark calls)
-    await service.handle_action_invoked(1, "status_pad:attention")
+    # 1. attention:open launches Quick-Attention GUI (zero /v1/unpark calls)
+    await service.handle_action_invoked(1, "attention:open")
     assert attention_launches == ["opened"]
     assert not any(path == "/v1/unpark" for path, _, _ in recorded)
 

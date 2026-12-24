@@ -18,12 +18,6 @@ import type {
   ChatTurnsResponse,
   DeviceActionRequest,
   DeviceActionResponse,
-  MoodCancelResponse,
-  MoodPatchRequest,
-  MoodReviewResponse,
-  MoodStartRequest,
-  MoodStateResponse,
-  MoodSubmitResponse,
   OverviewResponse,
   PimUiSnapshotResponse,
   UiCaptureResponse,
@@ -441,40 +435,5 @@ export function sendDeviceAction(
   return apiFetch<DeviceActionResponse>(`/ui/devices/${encodeURIComponent(deviceId)}/action`, {
     method: 'POST',
     body: req,
-  });
-}
-
-export function fetchMoodState(): Promise<MoodStateResponse> {
-  return apiFetch<MoodStateResponse>('/ui/mood');
-}
-
-export function startMoodReview(body: MoodStartRequest = {}): Promise<MoodReviewResponse> {
-  return apiFetch<MoodReviewResponse>('/ui/mood/reviews', {
-    method: 'POST',
-    body,
-  });
-}
-
-export function patchMoodReview(
-  id: string,
-  patch: MoodPatchRequest,
-): Promise<MoodReviewResponse> {
-  return apiFetch<MoodReviewResponse>(`/ui/mood/reviews/${encodeURIComponent(id)}`, {
-    method: 'PATCH',
-    body: patch,
-  });
-}
-
-export function submitMoodReview(id: string): Promise<MoodSubmitResponse> {
-  return apiFetch<MoodSubmitResponse>(`/ui/mood/reviews/${encodeURIComponent(id)}/submit`, {
-    method: 'POST',
-    body: {},
-  });
-}
-
-export function cancelMoodReview(id: string): Promise<MoodCancelResponse> {
-  return apiFetch<MoodCancelResponse>(`/ui/mood/reviews/${encodeURIComponent(id)}/cancel`, {
-    method: 'POST',
-    body: {},
   });
 }

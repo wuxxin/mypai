@@ -257,7 +257,7 @@ class PrincipalRoutingEngine:
         self, *, request_id: str, kind: str = "approval"
     ) -> dict[str, Any]:
         """Fall back to messenger when the user dismisses a desktop approval/ask without answering."""
-        if kind in ("inform", "status_pad"):
+        if kind == "inform":
             return {"ok": True, "fallback": "noop", "request_id": request_id}
 
         if kind == "approval":

@@ -342,14 +342,6 @@ async def test_app_lifespan_startup_calls_stale_telemetry_reaper(
         async def get_mobile_presence(self) -> None:
             return None
 
-    class _FakeMood(_NoopComponent):
-        def set_signal_adapter(self, _adapter: Any) -> None:
-            pass
-
-        async def expire_stale_reviews(self) -> int:
-            events.append(("mood.expire_stale_reviews", None))
-            return 0
-
     class _FakeAttachments(_NoopComponent):
         async def prune_expired(self) -> int:
             return 0
@@ -370,10 +362,6 @@ async def test_app_lifespan_startup_calls_stale_telemetry_reaper(
         def wake(self) -> None:
             pass
 
-    class _FakeStatusPad(_NoopComponent):
-        def schedule_refresh(self, *, force: bool = False) -> None:
-            del force
-
     class _FakeRouting(_NoopComponent):
         def __init__(self, *args: Any, desktop_bridge: Any = None, **kwargs: Any) -> None:
             del args, kwargs
@@ -386,8 +374,6 @@ async def test_app_lifespan_startup_calls_stale_telemetry_reaper(
     monkeypatch.setattr("mypai.gateway.app.DaguWorkflowTrigger", _NoopComponent)
     monkeypatch.setattr("mypai.gateway.app.DesktopBridgeClient", _FakeDesktopBridge)
     monkeypatch.setattr("mypai.gateway.app.SignalChannel", _FakeChannel)
-    monkeypatch.setattr("mypai.gateway.app.MoodReviewEngine", _FakeMood)
-    monkeypatch.setattr("mypai.gateway.app.MoodSignalWizard", _NoopComponent)
     monkeypatch.setattr("mypai.gateway.app.NamedSessionManager", _FakeSessions)
     monkeypatch.setattr("mypai.gateway.app.ApprovalService", _NoopComponent)
     monkeypatch.setattr("mypai.gateway.app.AskService", _NoopComponent)
@@ -397,7 +383,6 @@ async def test_app_lifespan_startup_calls_stale_telemetry_reaper(
     monkeypatch.setattr("mypai.gateway.app.PrincipalRoutingEngine", _FakeRouting)
     monkeypatch.setattr("mypai.gateway.app.LifecycleEngine", _FakeLifecycle)
     monkeypatch.setattr("mypai.gateway.app.SyncthingInboxWatcher", _NoopComponent)
-    monkeypatch.setattr("mypai.gateway.app.StatusPadController", _FakeStatusPad)
     monkeypatch.setattr("mypai.gateway.app.InboundRouter", _NoopComponent)
 
     app = build_app(GatewayConfig(), sessions=[])

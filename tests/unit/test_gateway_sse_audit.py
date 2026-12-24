@@ -416,10 +416,6 @@ async def test_all_state_mutating_gateway_routes_publish_sse_events() -> None:
         async def request_system_op(self, **_kwargs: Any) -> tuple[int, dict[str, Any]]:
             return 202, {"ok": True, "approval_id": "AP-SYS"}
 
-    class _StubStatusPad:
-        async def handle_dismissed(self, **_kwargs: Any) -> dict[str, Any]:
-            return {"ok": True}
-
     class _StubSessions:
         def status(self) -> list[dict[str, Any]]:
             return [{"name": "worker", "state": "idle"}]
@@ -505,7 +501,6 @@ async def test_all_state_mutating_gateway_routes_publish_sse_events() -> None:
         sessions=cast(Any, _StubSessions()),
         chat=cast(Any, _StubChat()),
         board=cast(Any, _StubBoard()),
-        status_pad=cast(Any, _StubStatusPad()),
         event_bus=bus,
         bridge_callback_token="cb-tok",
         probe_external_overview=False,
@@ -571,20 +566,6 @@ async def test_all_state_mutating_gateway_routes_publish_sse_events() -> None:
             )
         ).status_code == 200
         assert "approvals" in _clear()
-
-        assert (
-            await client.post(
-                "/v1/desktop/dismissed",
-                json={
-                    "request_id": "status_pad",
-                    "kind": "status_pad",
-                    "notification_id": 2,
-                    "reason": 2,
-                },
-                headers=cb_hdr,
-            )
-        ).status_code == 200
-        assert "presence" in _clear()
 
         assert (
             await client.post(

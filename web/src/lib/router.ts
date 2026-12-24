@@ -6,7 +6,6 @@ export const ROUTE_VIEWS: readonly RouteView[] = [
   'chat',
   'pim',
   'activity',
-  'mood',
 ] as const;
 
 export const DEFAULT_VIEW: RouteView = 'attention';

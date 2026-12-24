@@ -70,9 +70,7 @@ _CLOUD_PRIVACY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     (
         "invokes private lifeos helper CLI",
-        re.compile(
-            r"(?i)\b(?:local-pim|principal-mood|lifeos-(?:signal-harvest|state-prune|overlay|diff|rpc))\b"
-        ),
+        re.compile(r"(?i)\b(?:local-pim|lifeos-(?:signal-harvest|state-prune|overlay|diff|rpc))\b"),
     ),
     (
         "references private agent-private path",
@@ -114,8 +112,6 @@ _CLOUD_BLOCKED_QUEUES: frozenset[str] = frozenset(
 )
 _CLOUD_BLOCKED_EXACT_DAGS: frozenset[str] = frozenset(
     {
-        "morning-review",
-        "evening-review",
         "daily-digest",
         "weekly-review",
         "monthly-review",

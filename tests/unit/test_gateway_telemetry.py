@@ -77,10 +77,15 @@ class _StubTelemetryDb:
         lane: str | None = None,
         runner: str | None = None,
         model: str | None = None,
+        resolved_model: str | None = None,
         session_id: str | None = None,
+        title: str | None = None,
+        harness_call: str | None = None,
+        session_size_bytes: int | None = None,
         input_tokens: int | None = None,
         cached_input_tokens: int | None = None,
         output_tokens: int | None = None,
+        cost_usd: float | None = None,
         duration_ms: int | None = None,
         error_summary: str | None = None,
         metadata: dict[str, Any] | None = None,
@@ -101,11 +106,16 @@ class _StubTelemetryDb:
                 "lane": lane,
                 "runner": runner,
                 "model": model,
+                "resolved_model": resolved_model,
                 "session_id": session_id,
+                "title": title,
+                "harness_call": harness_call,
+                "session_size_bytes": session_size_bytes,
                 "status": status,
                 "input_tokens": input_tokens,
                 "cached_input_tokens": cached_input_tokens,
                 "output_tokens": output_tokens,
+                "cost_usd": cost_usd,
                 "duration_ms": duration_ms,
                 "error_summary": error_summary,
                 "metadata": dict(metadata or {}),
@@ -131,7 +141,15 @@ class _StubTelemetryDb:
             "lane": lane or existing["lane"],
             "runner": runner or existing["runner"],
             "model": model or existing["model"],
+            "resolved_model": resolved_model or existing["resolved_model"],
             "session_id": session_id or existing["session_id"],
+            "title": title or existing["title"],
+            "harness_call": harness_call or existing["harness_call"],
+            "session_size_bytes": (
+                session_size_bytes
+                if session_size_bytes is not None
+                else existing["session_size_bytes"]
+            ),
             "status": next_status,
             "input_tokens": input_tokens if input_tokens is not None else existing["input_tokens"],
             "cached_input_tokens": (
@@ -142,6 +160,7 @@ class _StubTelemetryDb:
             "output_tokens": (
                 output_tokens if output_tokens is not None else existing["output_tokens"]
             ),
+            "cost_usd": cost_usd if cost_usd is not None else existing["cost_usd"],
             "duration_ms": duration_ms if duration_ms is not None else existing["duration_ms"],
             "error_summary": error_summary or existing["error_summary"],
             "metadata": {**existing["metadata"], **(metadata or {})},

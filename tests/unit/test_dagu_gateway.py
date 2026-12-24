@@ -359,7 +359,7 @@ def test_dagu_dags_use_unified_informs_and_wrappers(tmp_path: Path) -> None:
     assert not (dags_dir / "hybrid-coding.yaml").exists()
     assert not (dags_dir / "work-board-pipeline.yaml").exists()
     dag_files = sorted(dags_dir.glob("*.yaml"))
-    assert len(dag_files) == 23
+    assert len(dag_files) == 21
 
     retired = (
         "/v1/notifications",
@@ -400,23 +400,9 @@ def test_dagu_dags_use_unified_informs_and_wrappers(tmp_path: Path) -> None:
         assert "principal-inform --from-dagu" in text
         assert "--conversation-seed" in text
 
-    # evening-review.yaml uses zero-LLM Mood Review trigger via principal-mood + local-pim recap
-    er_text = (dags_dir / "evening-review.yaml").read_text(encoding="utf-8")
-    assert "principal-mood trigger" in er_text
-    assert "local-pim recap" in er_text
-    assert "--conversation-seed" not in er_text
-    assert "seed_evening_review" not in er_text
-
-    # morning-review.yaml uses zero-LLM Morning Mood Review trigger on cron-local at 07:30
-    mr_text = (dags_dir / "morning-review.yaml").read_text(encoding="utf-8")
-    mr_doc = yaml.safe_load(mr_text)
-    assert mr_doc.get("schedule") == "30 7 * * *"
-    assert mr_doc.get("queue") == "cron-local"
-    assert "principal-mood trigger" in mr_text
-    assert "--period morning" in mr_text
-    assert "--conversation-seed" not in mr_text
-    assert "omp-call" not in mr_text
-    assert "llm-call" not in mr_text
+    # Retired bespoke Mood review DAGs are purged in Phase 18 M0
+    assert not (dags_dir / "evening-review.yaml").exists()
+    assert not (dags_dir / "morning-review.yaml").exists()
 
     # daily-digest surfaces pending batched LOCAL ideas fail-open via board-stage list-ideas
     dd_text = (dags_dir / "daily-digest.yaml").read_text(encoding="utf-8")
