@@ -227,7 +227,7 @@ class SyncthingInboxWatcher:
                     except Exception:
                         log.warning("Syncthing storm handler failed", exc_info=True)
             else:
-                log.info(
+                log.debug(
                     "Suppressed repeated Syncthing storm notice (%d files within cooldown)",
                     len(fresh),
                 )

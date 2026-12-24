@@ -1185,6 +1185,7 @@ class SignalChannel:
 
     async def _sse_loop(self) -> None:
         backoff = self._cfg.sse_reconnect_min_seconds
+        announce_connect = True
         while not self._stop_event.is_set():
             try:
                 sse_headers: dict[str, str] = {}
@@ -1199,13 +1200,15 @@ class SignalChannel:
                 ) as event_source:
                     self._sse_connected = True
                     backoff = self._cfg.sse_reconnect_min_seconds
-                    log.info(
+                    connect_log = log.info if announce_connect else log.debug
+                    connect_log(
                         "Connected to signal-cli SSE at %s%s",
                         self._cfg.signal_sse_url,
                         f" (Last-Event-ID={self._last_sse_event_id})"
                         if self._last_sse_event_id
                         else "",
                     )
+                    announce_connect = False
                     async for sse in event_source.aiter_sse():
                         if self._stop_event.is_set():
                             break
@@ -1234,6 +1237,7 @@ class SignalChannel:
                 raise
             except Exception as exc:
                 self._sse_connected = False
+                announce_connect = True
                 jitter = random.uniform(0.0, min(1.0, backoff * 0.25))
                 sleep_s = min(self._cfg.sse_reconnect_max_seconds, backoff) + jitter
                 log.warning("Signal SSE disconnected (%s); reconnecting in %.1fs", exc, sleep_s)

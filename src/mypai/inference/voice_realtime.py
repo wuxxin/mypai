@@ -246,7 +246,7 @@ class VoiceActivityDetector:
             self._ort_session = sess
             self._backend = "silero"
         except Exception as exc:
-            log.info("Silero VAD ONNX unavailable (%s); falling back to energy VAD", exc)
+            log.debug("Silero VAD ONNX unavailable (%s); falling back to energy VAD", exc)
             self._ort_session = None
             self._backend = "energy"
 

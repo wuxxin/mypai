@@ -92,3 +92,55 @@ sequenceDiagram
 - **Silero VAD ONNX (`silero_vad.onnx`):** Configured at `/data/public/machine-learning/models/speech-to-text/silero-vad/silero_vad.onnx` (`local-download active-models` fetches it cleanly; if missing, `VoiceActivityDetector` falls back safely to RMS energy VAD).
 - **Auth & CSWSH boundary:** Gateway `WS /ui/voice/realtime` (`src/mypai/gateway/routes/voice.py`) validates both the `mypai_ui_session` cookie and strict same-origin `Origin` before `websocket.accept()`; router `WS /v1/realtime` validates loopback peer IP and loopback `Origin` before `websocket.accept()`.
 - **Instant barge-in & Chat handoff:** New user speech detected by VAD (or client `response.cancel`) cancels active Strata/Kokoro tasks immediately (`response.done` `status: "cancelled"`). WebUI Voice Mode provides a 1-click **Continue in Chat** action forwarding the spoken transcript into `principal-chat`.
+
+---
+
+## 4. German TTS Evaluation: Marmalade TTS / Thorsten vs. `kokoro-onnx` (Phase 19)
+
+Phase 19 evaluated F-Droid **Marmalade TTS** and the **Thorsten-Voice** German voice ecosystem as candidates against the active CPU `kokoro-onnx` backend (`:20095`, logical alias `tts`).
+
+### Architecture & Licensing Findings
+
+- **Marmalade TTS (`maxwhipw/marmalade-tts-android` on F-Droid, `maxwhipw/marmalade-tts` CLI):** GPL-3.0-or-later open-source Android drop-in TTS replacement and companion desktop CLI wrapping local offline neural engines (**Pocket TTS**, **Kokoro**, **Piper**, **Matcha**, **Coqui**). As of Marmalade v2.0.0, **Pocket TTS** became the primary on-device mobile engine and phased out unofficial Kokoro German voice clones in favor of explicitly consented speakers — using **Thorsten** (`Thorsten-Voice`, 44.1 kHz recordings with treble tuning) for German.
+- **Thorsten-Voice German VITS Models (`de_DE-thorsten`):** Created by Thorsten Müller under permissive **CC0 / MIT** licensing (safe for both private and commercial use), exported as Piper VITS ONNX models and supported in **sherpa-onnx** (Apache-2.0):
+
+  - `de_DE-thorsten-low` (`~22–25 MiB` ONNX, lightweight / IoT)
+  - `de_DE-thorsten-medium` (`~60–65 MiB` ONNX, `22.05 kHz`)
+  - `de_DE-thorsten-high` (`~108.6 MiB` ONNX, `22.05 kHz`, **already staged locally** at `/data/public/machine-learning/models/text-to-speech/piper/de_DE-thorsten-high.onnx` + `.onnx.json`)
+  - `de_DE-thorsten_emotional-medium` (`~60–65 MiB` ONNX, multi-emotion style tags)
+
+- **Host Runtime Note (`sherpa-onnx` v2.0.4):** The installed Arch `sherpa-onnx-offline-tts` v2.0.4 binary deprecated `--vits-data-dir` / bundled `espeak-ng` phonemization in favor of explicit lexicons or `GenerationConfig.phoneme_codepoints`. For direct reproducible benchmarking of Piper VITS ONNX models without extra dependencies, `tools/benchmarks/bench_tts_de.py` encodes German IPA via system `espeak-ng --ipa=3 -v de` and runs `onnxruntime` CPU inference directly against `de_DE-thorsten-high.onnx` (and also exposes `--candidate-cli` for `piper` / `marmalade-tts` / `sherpa-onnx` comparisons).
+
+### Trade-Off Matrix
+
+| Dimension | `kokoro-onnx` (Current `local-tts`) | Piper / Thorsten `high` (VITS ONNX) | Marmalade Pocket TTS (German Thorsten) |
+| :--- | :--- | :--- | :--- |
+| **Voice License** | Apache-2.0 weights (community DE fine-tunes) | **CC0 / MIT** (`Thorsten-Voice`) | **CC0 / MIT** speaker + GPL-3.0 app wrapper |
+| **Sample Rate** | `24 kHz` | `22.05 kHz` | `24 kHz` (44.1 kHz source training) |
+| **Voices (DE)** | Multiple (`df_victoria`, `dm_martin`, `df_kerstin`, `dm_heinrich`, `df_anna`, `df_eva`, `dm_bernd`) + blending | Single male speaker (`thorsten`; separate `emotional` model) | Single consented male speaker (`thorsten`) |
+| **Streaming / Pause Tags** | Built-in `stream: true` (`<250 ms` TTFA) + `[voice:...]` / `[pause:...]` | Non-streaming per sentence (fast CPU VITS) | Mobile-first; desktop server still experimental |
+| **Model Footprint** | `~310–321 MiB` ONNX + `voices/*.bin` | **`~108.6 MiB` ONNX** (medium `~63 MiB`) | Compact on-device pack |
+| **Bilingual EN/DE** | Single server routes both DE and EN (`af_heart`, `df_victoria`, ...) | Separate English Piper model required | Per-language engine download |
+
+### Reproducible Benchmark (`tools/benchmarks/bench_tts_de.py`)
+
+The Phase 19 benchmark evaluates a 6-item German corpus (greetings/time, umlauts/`ß`, numbers/HTTP codes, prosody/questions, LifeOS reflection tone, and bilingual tech code-switching) and saves labeled WAV listening samples for Wave 2 Principal A/B review.
+
+```bash
+# Hermetic dry-run (CI / offline verification — zero network or model access)
+uv run python tools/benchmarks/bench_tts_de.py --dry-run --out-dir scratch/bench-tts-de
+
+# Live Wave 2 A/B comparison against local-router Kokoro + round-trip STT WER
+/usr/bin/python3 tools/benchmarks/bench_tts_de.py \
+    --router-url http://127.0.0.1:21080 \
+    --kokoro-voices df_victoria,dm_martin \
+    --thorsten-model /data/public/machine-learning/models/text-to-speech/piper/de_DE-thorsten-high.onnx \
+    --with-stt \
+    --out-dir scratch/bench-tts-de
+```
+
+Output artifacts in `--out-dir`:
+
+- `summary.json`: machine-readable metrics (`mean_ttfb_ms`, `mean_total_ms`, `mean_cpu_ms`, `mean_rtf`, `mean_speedup_x_rt`, `rss_mib`, and optional `mean_wer` / `mean_cer`).
+- `report.md`: Markdown comparison table ready for Wave 2 Principal A/B sign-off.
+- `samples/<engine>/<id>.wav`: per-prompt listening WAVs for blind prosody/naturalness comparison.

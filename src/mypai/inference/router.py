@@ -9,6 +9,7 @@ import atexit
 import datetime
 import importlib.resources
 import json
+import logging
 import os
 import re
 import signal
@@ -70,6 +71,7 @@ from mypai.inference.voice_realtime import (
 )
 
 # Global client for connection pooling
+log = logging.getLogger("mypai.inference.router")
 client: httpx.AsyncClient = None  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
 
 # Global model inventory
@@ -712,7 +714,7 @@ def load_router_config(config_path: Path | str | None = None) -> dict[str, Any]:
         _ROUTER_YAML_CACHE = (key_path, st.st_mtime_ns, st.st_size, parsed)
         return parsed
     except Exception as exc:
-        print(f"[ROUTER CONFIG] Failed to load {target}: {exc}", file=sys.stderr)
+        log.warning("Failed to load router config %s: %s", target, exc)
         return {}
 
 
@@ -1430,7 +1432,7 @@ async def discover_services_background():
 
     # Seed inventory from configured aliases so the router works immediately
     _init_fallback_inventory()
-    print(f"[DISCOVERY] Fallback inventory seeded: {[m['id'] for m in model_inventory_list]}")
+    log.debug("Fallback inventory seeded: %s", [m["id"] for m in model_inventory_list])
 
     enabled_services = get_enabled_services()
     expected_services = [
@@ -1438,7 +1440,7 @@ async def discover_services_background():
         for name, enabled in enabled_services.items()
         if enabled and not (name == "embedding" and not enabled_services["embedding"])
     ]
-    print(f"[DISCOVERY] Async startup service detection (timeout 120s): {expected_services}")
+    log.debug("Async startup service detection (timeout 120s): %s", expected_services)
 
     # Phase 1: Async startup synchronization (up to 120s timeout)
     start_time = asyncio.get_event_loop().time()
@@ -1456,18 +1458,20 @@ async def discover_services_background():
 
             missing = [s for s in expected_services if s not in available_services]
             if not missing:
-                print(
-                    f"[DISCOVERY] All expected inference services are online and ready! ({expected_services})"
+                log.info(
+                    "All expected inference services are online and ready (%s)",
+                    expected_services,
                 )
                 break
 
             elapsed = asyncio.get_event_loop().time() - start_time
             if elapsed >= timeout:
-                print(
-                    f"WARNING: Not all expected inference services came online within {int(timeout)} seconds. "
-                    f"Missing services: {', '.join(missing)}. Continuing in degraded mode; "
-                    f"requests routed to them will fail until they come up.",
-                    file=sys.stderr,
+                log.warning(
+                    "Not all expected inference services came online within %ds. "
+                    "Missing services: %s. Continuing in degraded mode; "
+                    "requests routed to them will fail until they come up.",
+                    int(timeout),
+                    ", ".join(missing),
                 )
                 break
 
@@ -1475,7 +1479,7 @@ async def discover_services_background():
         except asyncio.CancelledError:
             return
         except Exception as exc:
-            print(f"[DISCOVERY] Startup probe error: {exc}", file=sys.stderr)
+            log.warning("Startup discovery probe error: %s", exc)
             await asyncio.sleep(poll_interval)
 
     # Phase 2: Ongoing background polling loop (default 60s; configurable via LROUT_DISCOVERY_INTERVAL)
@@ -1483,7 +1487,7 @@ async def discover_services_background():
         steady_interval = max(5.0, float(os.environ.get("LROUT_DISCOVERY_INTERVAL", "60.0")))
     except ValueError:
         steady_interval = 60.0
-    print(f"[DISCOVERY] Transitioning to periodic background polling every {steady_interval:g}s...")
+    log.debug("Transitioning to periodic background polling every %gs", steady_interval)
     while True:
         try:
             config = resolve_config()
@@ -1496,7 +1500,7 @@ async def discover_services_background():
         except asyncio.CancelledError:
             break
         except Exception as exc:
-            print(f"[DISCOVERY] Error: {exc}", file=sys.stderr)
+            log.warning("Background discovery error: %s", exc)
         await asyncio.sleep(steady_interval)
 
 
@@ -2873,11 +2877,35 @@ app = FastAPI(
 )
 
 
+def resolve_router_log_level() -> str:
+    """Resolve effective uvicorn/Python log level from CLI, env, and router.yml (default: info)."""
+    if "--debug" in sys.argv:
+        return "debug"
+    for env_key in ("MYPAI_DEBUG", "LROUT_DEBUG"):
+        if os.environ.get(env_key, "").strip().lower() in ("1", "true", "yes"):
+            return "debug"
+    for env_key in ("LROUT_LOG_LEVEL", "LOG_LEVEL"):
+        raw = os.environ.get(env_key, "").strip().lower()
+        if raw in ("critical", "error", "warning", "info", "debug"):
+            return raw
+    defaults = load_router_config().get("defaults")
+    if isinstance(defaults, dict):
+        raw_yaml = str(defaults.get("log_level") or "").strip().lower()
+        if raw_yaml in ("critical", "error", "warning", "info", "debug"):
+            return raw_yaml
+    return "info"
+
+
 def get_log_config() -> tuple[bool, bool]:
     """Resolve fused verbose and debug settings from CLI args and environment variables."""
-    log_level = os.environ.get("LROUT_LOG_LEVEL", "").lower()
+    log_level = (
+        os.environ.get("LROUT_LOG_LEVEL", "").strip().lower()
+        or os.environ.get("LOG_LEVEL", "").strip().lower()
+    )
     env_verbose = os.environ.get("LROUT_VERBOSE", "").lower() in ("1", "true", "yes")
-    env_debug = os.environ.get("LROUT_DEBUG", "").lower() in ("1", "true", "yes")
+    env_debug = os.environ.get("LROUT_DEBUG", "").lower() in ("1", "true", "yes") or os.environ.get(
+        "MYPAI_DEBUG", ""
+    ).lower() in ("1", "true", "yes")
 
     cli_verbose = "--verbose" in sys.argv
     cli_debug = "--debug" in sys.argv
@@ -3959,9 +3987,13 @@ def extract_request_agent(request: Request, body_data: Mapping[str, Any] | None 
         path = request.url.path
         method = request.method
         ua = request.headers.get("user-agent", "")
-        print(
-            f"[UNMAPPED CLIENT] Path: {method} {path} | User-Agent: '{ua or '<missing>'}' | Custom Identifier: '{custom or '<none>'}' | IP: {client_host}",
-            file=sys.stderr,
+        log.debug(
+            "Unmapped client: %s %s | User-Agent: '%s' | Custom Identifier: '%s' | IP: %s",
+            method,
+            path,
+            ua or "<missing>",
+            custom or "<none>",
+            client_host,
         )
     return agent
 
@@ -5130,4 +5162,15 @@ if __name__ == "__main__":
         listen_cfg.get("host") or default_listen.hostname or "127.0.0.1"
     )
     port = int(os.environ.get("LROUT_PORT") or listen_cfg.get("port") or default_listen.port or 0)
-    uvicorn.run(app, host=host, port=port)
+    eff_log_level = resolve_router_log_level()
+    logging.basicConfig(
+        level=getattr(logging, eff_log_level.upper(), logging.INFO),
+        format="%(levelname)s %(name)s: %(message)s",
+    )
+    uvicorn.run(
+        app,
+        host=host,
+        port=port,
+        log_level=eff_log_level,
+        access_log=(eff_log_level == "debug"),
+    )
