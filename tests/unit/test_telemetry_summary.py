@@ -346,3 +346,45 @@ def test_merge_unified_turns_never_emits_duplicate_call_ids_across_session_resta
         "CL-01a2a9f2-8516-77ef-adcb-bcf705bd36ee",
         "rpc:principal-chat:0d30cd52:1",
     ]
+
+
+def test_aggregate_telemetry_summary_zeroes_local_lane_costs() -> None:
+    """Local GPU turns must never pollute Est. Cloud Cost even if legacy rows had synthetic cost_usd."""
+    from mypai.gateway.telemetry import aggregate_telemetry_summary
+
+    since = datetime(2026, 12, 17, 0, 0, tzinfo=timezone.utc)
+    summary = aggregate_telemetry_summary(
+        [
+            {
+                "harness_call": "lifeos --rpc --name principal-chat",
+                "runner": "omp-rpc",
+                "caller_type": "session",
+                "model": "chat",
+                "source": "session:principal-chat",
+                "lane": "local",
+                "status": "done",
+                "input_tokens": 20000,
+                "output_tokens": 300,
+                "cost_usd": 0.075,
+            },
+            {
+                "harness_call": "agy:interactive",
+                "runner": "agy",
+                "caller_type": "interactive-gui",
+                "model": "gemini-4-neon-high",
+                "source": "agy:interactive",
+                "lane": "cloud",
+                "status": "done",
+                "input_tokens": 50000,
+                "output_tokens": 1000,
+                "cost_usd": 0.42,
+            },
+        ],
+        range_key="7d",
+        retention_days=30,
+        since=since,
+    )
+    assert summary.cost_usd == 0.42
+    by_key = {b.key: b for b in summary.buckets}
+    assert by_key["lifeos"].cost_usd == 0.0
+    assert by_key["agy"].cost_usd == 0.42

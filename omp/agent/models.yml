@@ -12,9 +12,9 @@ providers:
         reasoning: true
         input: ["text", "image"]
         cost:
-          input: 0.30
-          output: 1.20
-          cacheRead: 0.006
+          input: 0
+          output: 0
+          cacheRead: 0
           cacheWrite: 0
         contextWindow: 240384
         maxTokens: 65536
@@ -26,9 +26,9 @@ providers:
         reasoning: false
         input: ["text"]
         cost:
-          input: 0.05
-          output: 0.15
-          cacheRead: 0.001
+          input: 0
+          output: 0
+          cacheRead: 0
           cacheWrite: 0
         contextWindow: 16384
         maxTokens: 4096

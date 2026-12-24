@@ -59,10 +59,19 @@ When working through Phases in Antigravity, **proactively remind the Principal b
 
 ## Active Phase — Phase 19 Wave 2 Live Sign-Off Remaining
 
-- **Design Spec:** [Phase 19 Design Spec](phase19-design-spec.md) — Wave 1 (`T1`–`T6`), Tier 2 `security-arch-auditor` `PASS`, live `mypai` upgrade, `local-router` restart, `BioFeedback.ts` LifeOS install, `SkillCatalogExtension` live verification, and German TTS A/B decision (**Keep Kokoro**) are complete.
+- **Design Spec:** [Phase 19 Design Spec](phase19-design-spec.md) — Wave 1 (`T1`–`T6`), Tier 2 `security-arch-auditor` `PASS`, live `mypai` upgrade, `local-router` restart, `BioFeedback.ts` LifeOS install, `SkillCatalogExtension` live verification, German TTS A/B decision (**Keep Kokoro**), and `$LIFEOS_CWD` `.gitignore` / orphan cleanup + `USER/MEMORY/{HARVEST,WORK}` relocation are complete.
 - **Remaining Interactive Principal Wave 2 Sign-Offs:**
-    1. Confirm `$LIFEOS_CWD` `.gitignore` / cleanup disposition for the 4 unignored trees surfaced by `session:lifeos-ops` (`.lifeos-migration-backups/`, `USER/MEMORY/STATVS/`, root `MEMORY/`, root `WORK/WK-*`).
-    2. Live dogfood GUI polish pass (`mypai-attention` "Wish" + `mypai-ui-reviewer` `aux_pane`), interactive `Super+Shift+Y` Bio-Feedback check-in, manual `morning-brief` / `evening-review` trial, live Realtime Audio (`WS /ui/voice/realtime`) check, and gated `antigravity-gui` sandbox trial.
+
+    1. Live dogfood GUI polish pass (`mypai-attention` "Wish" + `mypai-ui-reviewer` `aux_pane`), interactive `Super+Shift+Y` Bio-Feedback check-in, manual `morning-brief` / `evening-review` trial, live Realtime Audio (`WS /ui/voice/realtime`) check, and gated `antigravity-gui` sandbox trial.
+
+---
+
+## Next Phase Candidates (Phase 20+)
+
+- **Telemetry Attribution, Hook Call-Tree Parentage & Caller-Type Hygiene (`#/sessions`):**
+    - **End-to-end hook parentage (`omp-rpc` → `OmpHooksBridge.ts` → `claude-shim`):** Propagate the active RPC turn's `CL-*` `call_id` (and `LIFEOS_HOOK_NAME`, e.g., `PromptProcessing.hook.ts`, `Stop` hooks) from `rpc_session_base.py` through `OmpHooksBridge.ts` into child hook env (`MYPAI_PARENT_CALL_ID`, `MYPAI_CALL_TITLE`) so `#/sessions` Call Tree nests every hook-triggered `claude-shim` call cleanly under its parent `session:principal-chat` / `session:lifeos-ops` turn instead of orphaned `<pid>/omp` rows.
+    - **`caller_type` detection in `claude_shim.py`:** Fix inherited GUI env vars (`DISPLAY` / `WAYLAND_DISPLAY`) causing headless hook/subshell `claude-shim` calls to be mislabeled `interactive-gui` (534+ rows in 7d) instead of `headless-harness` / `hook`.
+    - **Harness, model & agent grouping in `telemetry.py`:** Normalize `llama.cpp/<model>` vs `<model>` (`chat` vs `llama.cpp/chat`), group ephemeral `<pid>/omp` / `<pid>/claude-shim` hook leaves under their stable role/hook name instead of 600+ per-PID buckets in `SessionsUsageStrip`, and distinguish cloud Abo-quota (`agy`, `$0` API bill) from metered API costs cleanly.
 
 ---
 

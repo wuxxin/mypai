@@ -506,6 +506,9 @@ def aggregate_telemetry_summary(
         if turns <= 0:
             continue
 
+        if (lane_raw or "").lower() == "local":
+            cost = 0.0
+
         total_turns += turns
         success_turns += succ
         if (lane_raw or "").lower() == "local":
@@ -608,7 +611,7 @@ SELECT
     COALESCE(SUM(GREATEST(COALESCE(input_tokens, 0), 0)), 0)::bigint AS input_tokens,
     COALESCE(SUM(GREATEST(COALESCE(cached_input_tokens, 0), 0)), 0)::bigint AS cached_input_tokens,
     COALESCE(SUM(GREATEST(COALESCE(output_tokens, 0), 0)), 0)::bigint AS output_tokens,
-    COALESCE(SUM(GREATEST(COALESCE(cost_usd, 0), 0)), 0)::double precision AS cost_usd,
+    COALESCE(SUM(CASE WHEN LOWER(COALESCE(lane, '')) = 'local' THEN 0 ELSE GREATEST(COALESCE(cost_usd, 0), 0) END), 0)::double precision AS cost_usd,
     COALESCE(SUM(GREATEST(COALESCE(duration_ms, 0), 0)) FILTER (WHERE duration_ms IS NOT NULL), 0)::bigint AS duration_ms_sum,
     COUNT(*) FILTER (WHERE duration_ms IS NOT NULL)::bigint AS duration_count
 FROM principal_turn_telemetry
