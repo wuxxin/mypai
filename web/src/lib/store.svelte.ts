@@ -7,12 +7,15 @@ import {
   deleteBoardCard,
   fetchApprovalPlan,
   fetchAttention,
+  fetchBioFeedback,
   fetchBoardCardDetail,
   fetchChatTurns,
   fetchOverview,
   fetchPim,
   fetchSession,
+  fetchTelemetrySummary,
   fetchValidityCalibration,
+  mergeBoardCard,
   parkBoardCard,
   patchBoardCard,
   postLogout,
@@ -26,6 +29,7 @@ import {
   sendDeviceAction,
   setRoutingMode,
   shipBoardCard,
+  triggerBioFeedbackCheckin,
   updateBoardPrivacyScope,
   uploadChatAttachment,
 } from './api';
@@ -45,7 +49,7 @@ import {
   writeChatTracePreference,
   type ChatScrollMemory,
 } from './reconcile';
-import { buildHashRoute, parseHashRoute } from './router';
+import { buildHashRoute, buildPimTabHash, parseHashRoute } from './router';
 import { createSseClient, type EventSourceLike, type SseClientHandle, type SseStatus } from './sse';
 import {
   computeHostHealth,
@@ -57,6 +61,7 @@ import type {
   ApprovalPlanResponse,
   AttachmentRecord,
   AttentionQueueResponse,
+  BioFeedbackUiSnapshotResponse,
   BoardCardDetailResponse,
   BoardParkReason,
   BoardPrivacyScope,
@@ -70,11 +75,14 @@ import type {
   DeviceActionRequest,
   DrawerTab,
   OverviewResponse,
+  PimSubTab,
   PimUiSnapshotResponse,
   ReplyInformContext,
   RouteView,
   RoutingMode,
   SessionLiveRpcResponse,
+  TelemetrySummaryRange,
+  TelemetrySummaryResponse,
   ToastItem,
   UiSessionResponse,
   ValidityCalibrationResponse,
@@ -97,6 +105,14 @@ class AppStore {
   pim = $state<PimUiSnapshotResponse | null>(null);
   pimLoading = $state<boolean>(false);
   pimError = $state<string | null>(null);
+  bioFeedback = $state<BioFeedbackUiSnapshotResponse | null>(null);
+  bioFeedbackLoading = $state<boolean>(false);
+  bioFeedbackError = $state<string | null>(null);
+  bioCheckinBusy = $state<boolean>(false);
+  telemetrySummary = $state<TelemetrySummaryResponse | null>(null);
+  telemetrySummaryRange = $state<TelemetrySummaryRange>('7d');
+  telemetrySummaryLoading = $state<boolean>(false);
+  telemetrySummaryError = $state<string | null>(null);
   calibration = $state<ValidityCalibrationResponse | null>(null);
   calibrationLoading = $state<boolean>(false);
 
@@ -158,6 +174,7 @@ class AppStore {
   boardAttentionCount = $derived<number>(this.overview?.board?.attention_count ?? 0);
   boardActiveCount = $derived<number>(this.overview?.board?.active_count ?? 0);
   unreadInformsCount = $derived<number>(this.overview?.status_summary?.unread_informs ?? 0);
+  pimTab = $derived<PimSubTab>(this.routeParams.get('tab') === 'bio' ? 'bio' : 'agenda');
   pimUnreadCount = $derived<number>(
     this.pim?.mail?.unread_count ?? this.overview?.pim?.unread_count ?? 0,
   );
@@ -245,9 +262,13 @@ class AppStore {
         await this.loadChatTurns();
       }
     } else if (view === 'pim') {
-      await this.refreshPim();
+      if (this.routeParams.get('tab') === 'bio') {
+        await this.refreshBioFeedback();
+      } else {
+        await this.refreshPim();
+      }
     } else if (view === 'sessions') {
-      await this.refreshOverview(true);
+      await Promise.all([this.refreshOverview(true), this.refreshTelemetrySummary()]);
     }
   }
 
@@ -275,7 +296,13 @@ class AppStore {
 
       await Promise.all([this.refreshOverview(true), this.refreshAttention()]);
       if (this.activeView === 'pim') {
-        void this.refreshPim();
+        if (this.routeParams.get('tab') === 'bio') {
+          void this.refreshBioFeedback();
+        } else {
+          void this.refreshPim();
+        }
+      } else if (this.activeView === 'sessions') {
+        void this.refreshTelemetrySummary();
       } else if (this.activeView === 'board') {
         void this.refreshCalibration();
       } else if (this.activeView === 'chat') {
@@ -440,6 +467,67 @@ class AppStore {
       }
     } finally {
       this.pimLoading = false;
+    }
+  }
+
+  async refreshBioFeedback(): Promise<void> {
+    this.bioFeedbackLoading = true;
+    this.bioFeedbackError = null;
+    try {
+      this.bioFeedback = await fetchBioFeedback();
+    } catch (err) {
+      if (!(err instanceof AuthRequiredError)) {
+        this.bioFeedbackError = this.formatError(err, 'Failed to load Bio-Feedback snapshot');
+      }
+    } finally {
+      this.bioFeedbackLoading = false;
+    }
+  }
+
+  async startBioFeedbackCheckin(): Promise<boolean> {
+    if (this.bioCheckinBusy) return false;
+    this.bioCheckinBusy = true;
+    try {
+      const res = await triggerBioFeedbackCheckin();
+      this.pushToast(res.detail || 'Check-in prompt sent to Attention queue', 'ok');
+      void this.refreshAttention();
+      return true;
+    } catch (err) {
+      if (!(err instanceof AuthRequiredError)) {
+        this.pushToast(this.formatError(err, 'Failed to start Bio-Feedback check-in'), 'bad');
+      }
+      return false;
+    } finally {
+      this.bioCheckinBusy = false;
+    }
+  }
+
+  navigateToPimTab(tab: PimSubTab): void {
+    const targetHash = buildPimTabHash(tab);
+    this.activeView = 'pim';
+    this.routeParams = parseHashRoute(targetHash).params;
+    if (typeof window !== 'undefined' && window.location.hash !== targetHash) {
+      window.location.hash = targetHash;
+    }
+    void this.onViewActivated('pim');
+  }
+
+  async refreshTelemetrySummary(range?: TelemetrySummaryRange): Promise<void> {
+    const targetRange = range ?? this.telemetrySummaryRange;
+    this.telemetrySummaryRange = targetRange;
+    this.telemetrySummaryLoading = true;
+    this.telemetrySummaryError = null;
+    try {
+      this.telemetrySummary = await fetchTelemetrySummary(targetRange);
+    } catch (err) {
+      if (!(err instanceof AuthRequiredError)) {
+        this.telemetrySummaryError = this.formatError(
+          err,
+          'Failed to load MyPAI usage telemetry summary',
+        );
+      }
+    } finally {
+      this.telemetrySummaryLoading = false;
     }
   }
 
@@ -620,6 +708,48 @@ class AppStore {
     } catch (err) {
       this.pushToast(this.formatError(err, 'Failed to cancel question'), 'bad');
     }
+  }
+
+  async approveDedupMerge(
+    askId: string,
+    targetId: string,
+    sourceId: string,
+  ): Promise<{ ok: boolean; status?: number; error?: string }> {
+    try {
+      await mergeBoardCard(targetId, sourceId);
+    } catch (err) {
+      const status = err instanceof ApiError ? err.status : undefined;
+      const msg = this.formatError(
+        err,
+        status === 409
+          ? 'Merge blocked by privacy or lane conflict (HTTP 409)'
+          : 'Failed to merge duplicate card',
+      );
+      this.pushToast(msg, 'bad');
+      return { ok: false, status, error: msg };
+    }
+
+    // Resolve the advisory ask cleanly after the atomic merge succeeds
+    try {
+      await postUiAction({
+        action: 'answer_ask',
+        request_id: askId,
+        selected_options: ['Approve Merge'],
+        answer: `Merged ${sourceId} into ${targetId}`,
+      });
+    } catch (err) {
+      // If the backend already closed the ask during merge, treat merge as succeeded
+      if (!(err instanceof ApiError && (err.status === 404 || err.status === 409))) {
+        this.pushToast(
+          this.formatError(err, 'Cards merged, but could not close advisory prompt'),
+          'warn',
+        );
+      }
+    }
+
+    this.pushToast(`Merged ${sourceId} into ${targetId}`, 'ok');
+    await Promise.all([this.refreshAttention(), this.refreshOverview(false)]);
+    return { ok: true };
   }
 
   async submitUiSurface(

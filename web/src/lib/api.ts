@@ -1,6 +1,8 @@
 import type {
   ApprovalPlanResponse,
   AttentionQueueResponse,
+  BioFeedbackCheckinResponse,
+  BioFeedbackUiSnapshotResponse,
   BoardArtifactContentResponse,
   BoardArtifactsResponse,
   BoardCard,
@@ -23,6 +25,8 @@ import type {
   RoutingMode,
   SessionLiveDaguResponse,
   SessionLiveRpcResponse,
+  TelemetrySummaryRange,
+  TelemetrySummaryResponse,
   TurnRouterRequestsResponse,
   UiCaptureResponse,
   UiSessionResponse,
@@ -484,6 +488,41 @@ export function captureScreen(): Promise<UiCaptureResponse> {
 
 export function fetchPim(): Promise<PimUiSnapshotResponse> {
   return apiFetch<PimUiSnapshotResponse>('/ui/pim');
+}
+
+export function fetchBioFeedback(
+  opts?: Pick<ApiFetchOptions, 'fetchImpl' | 'redirectOn401'>,
+): Promise<BioFeedbackUiSnapshotResponse> {
+  return apiFetch<BioFeedbackUiSnapshotResponse>('/ui/biofeedback', {
+    method: 'GET',
+    fetchImpl: opts?.fetchImpl,
+    redirectOn401: opts?.redirectOn401,
+  });
+}
+
+export function triggerBioFeedbackCheckin(
+  opts?: Pick<ApiFetchOptions, 'fetchImpl' | 'redirectOn401'>,
+): Promise<BioFeedbackCheckinResponse> {
+  return apiFetch<BioFeedbackCheckinResponse>('/ui/biofeedback/checkin', {
+    method: 'POST',
+    body: {},
+    fetchImpl: opts?.fetchImpl,
+    redirectOn401: opts?.redirectOn401,
+  });
+}
+
+export function fetchTelemetrySummary(
+  range: TelemetrySummaryRange = '7d',
+  opts?: Pick<ApiFetchOptions, 'fetchImpl' | 'redirectOn401'>,
+): Promise<TelemetrySummaryResponse> {
+  return apiFetch<TelemetrySummaryResponse>(
+    `/ui/telemetry/summary?range=${encodeURIComponent(range)}`,
+    {
+      method: 'GET',
+      fetchImpl: opts?.fetchImpl,
+      redirectOn401: opts?.redirectOn401,
+    },
+  );
 }
 
 export function sendDeviceAction(

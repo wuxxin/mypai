@@ -6,21 +6,38 @@
     getCardWaitBadge,
     getColumnWaitSummary,
     groupCardsByColumn,
+    readCollapsedBoardColumns,
     shouldCompactBoardColumn,
+    toggleCollapsedBoardColumn,
+    writeCollapsedBoardColumns,
   } from '../lib/board';
   import { clockStore } from '../lib/clock.svelte';
   import { fmtRelativeTime } from '../lib/format';
   import { appStore } from '../lib/store.svelte';
-  import type { BoardPrivacyScope, BoardRiskLevel } from '../lib/types';
+  import type { BoardCard, BoardPrivacyScope, BoardRiskLevel } from '../lib/types';
   import BoardCardDetailModal from './BoardCardDetailModal.svelte';
   import ValidityCalibrationPanel from './ValidityCalibrationPanel.svelte';
+
+  interface Props {
+    initialCards?: BoardCard[];
+    initialCollapsedCols?: string[];
+  }
+
+  let { initialCards, initialCollapsedCols }: Props = $props();
 
   let subTab = $state<'kanban' | 'calibration'>('kanban');
   let scopeFilter = $state<'all' | BoardPrivacyScope>('all');
   let showNewCardModal = $state<boolean>(false);
   let showEmptyColumns = $state<boolean>(false);
   let expandedEmptyCols = $state<Record<string, boolean>>({});
+  let collapsedCols = $state<Set<string>>(readCollapsedBoardColumns());
   const nowMs = $derived(clockStore.nowMs);
+
+  $effect(() => {
+    if (initialCollapsedCols) {
+      collapsedCols = new Set(initialCollapsedCols);
+    }
+  });
 
   // New card form state
   let newTitle = $state<string>('');
@@ -31,12 +48,15 @@
   let newRepoPath = $state<string>('');
   let creating = $state<boolean>(false);
 
-  const cards = $derived(appStore.overview?.board?.cards ?? []);
+  const cards = $derived(initialCards ?? appStore.overview?.board?.cards ?? []);
   const wip = $derived(appStore.overview?.board?.wip ?? {});
   const grouped = $derived(groupCardsByColumn(cards, scopeFilter));
 
   const visibleColumns = $derived(
     BOARD_COLUMNS.filter((col) => !col.hideWhenEmpty || grouped[col.key].length > 0),
+  );
+  const effectiveCollapsedCols = $derived(
+    initialCollapsedCols ? new Set(initialCollapsedCols) : collapsedCols,
   );
   const compactColMap = $derived(
     Object.fromEntries(
@@ -45,9 +65,22 @@
         shouldCompactBoardColumn(col.key, grouped[col.key].length, {
           showAllEmpty: showEmptyColumns,
           expandedEmptyCols,
+          collapsedCols: effectiveCollapsedCols,
         }),
       ]),
     ),
+  );
+  const visibleColumnRows = $derived(
+    visibleColumns.map((col) => ({
+      col,
+      count: grouped[col.key].length,
+      isCompact: compactColMap[col.key],
+      isRunning: columnIsRunning(col.key),
+      wait: columnWaitMap[col.key],
+    })),
+  );
+  const cardWaitMap = $derived(
+    Object.fromEntries(cards.map((card) => [card.id, getCardWaitBadge(card, nowMs)])),
   );
   const columnWaitMap = $derived(
     Object.fromEntries(
@@ -57,18 +90,31 @@
       ]),
     ),
   );
-  const cardWaitMap = $derived(
-    Object.fromEntries(cards.map((card) => [card.id, getCardWaitBadge(card, nowMs)])),
-  );
   const cardFailureMap = $derived(
     Object.fromEntries(cards.map((card) => [card.id, getCardFailureBadge(card, { nowMs })])),
   );
 
-  function toggleEmptyColumn(colKey: string): void {
-    expandedEmptyCols = {
-      ...expandedEmptyCols,
-      [colKey]: !expandedEmptyCols[colKey],
-    };
+  function collapseColumn(colKey: string): void {
+    const next = toggleCollapsedBoardColumn(collapsedCols, colKey);
+    if (!next.has(colKey)) {
+      next.add(colKey);
+    }
+    collapsedCols = next;
+    writeCollapsedBoardColumns(next);
+  }
+
+  function expandColumn(colKey: string, cardCount: number): void {
+    if (collapsedCols.has(colKey)) {
+      const next = toggleCollapsedBoardColumn(collapsedCols, colKey);
+      collapsedCols = next;
+      writeCollapsedBoardColumns(next);
+    }
+    if (cardCount === 0) {
+      expandedEmptyCols = {
+        ...expandedEmptyCols,
+        [colKey]: true,
+      };
+    }
   }
 
   function handleNewCardKeydown(ev: KeyboardEvent): void {
@@ -216,22 +262,37 @@
   {:else}
     <!-- Horizontal Scrollable Kanban Columns -->
     <div class="thin-scroll flex gap-3 overflow-x-auto pb-4">
-      {#each visibleColumns as col (col.key)}
-        {#if compactColMap[col.key]}
+      {#each visibleColumnRows as { col, count, isCompact, isRunning, wait } (col.key)}
+        {#if isCompact}
           <button
             type="button"
-            onclick={() => toggleEmptyColumn(col.key)}
-            title={`Expand empty ${col.label} column`}
-            aria-label={`Expand empty ${col.label} column`}
-            class="flex min-h-[220px] w-[52px] shrink-0 flex-col items-center justify-between rounded-xl border border-slate-200 bg-slate-100/65 px-1 py-3 text-slate-500 transition hover:border-sky-500/50 hover:bg-slate-100 hover:text-slate-800 dark:border-slate-800/80 dark:bg-slate-900/45 dark:text-slate-400 dark:hover:border-slate-700 dark:hover:bg-slate-900 dark:hover:text-slate-200"
+            onclick={() => expandColumn(col.key, count)}
+            title={`Expand ${col.label} column (${count})`}
+            aria-label={`Expand ${col.label} column`}
+            aria-expanded="false"
+            class="flex min-h-[220px] w-[52px] shrink-0 flex-col items-center justify-between rounded-xl border px-1 py-3 transition {isRunning
+              ? 'border-emerald-500/50 bg-emerald-500/[0.06] text-emerald-700 hover:border-emerald-400 dark:text-emerald-300'
+              : wait?.severity === 'rose'
+                ? 'border-rose-500/60 bg-rose-500/[0.06] text-rose-700 hover:border-rose-400 dark:text-rose-300'
+                : wait?.severity === 'amber'
+                  ? 'border-amber-500/60 bg-amber-500/[0.06] text-amber-800 hover:border-amber-400 dark:text-amber-300'
+                  : 'border-slate-200 bg-slate-100/65 text-slate-500 hover:border-sky-500/50 hover:bg-slate-100 hover:text-slate-800 dark:border-slate-800/80 dark:bg-slate-900/45 dark:text-slate-400 dark:hover:border-slate-700 dark:hover:bg-slate-900 dark:hover:text-slate-200'}"
           >
-            <span class="rounded-full bg-slate-200/90 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-600 dark:bg-slate-800 dark:text-slate-400">
-              0
+            <span
+              class="rounded-full px-1.5 py-0.5 font-mono text-[10px] font-semibold {isRunning
+                ? 'border border-emerald-500/50 bg-emerald-500/20 text-emerald-700 dark:text-emerald-300'
+                : wait?.severity === 'rose'
+                  ? 'bg-rose-500/20 text-rose-700 dark:text-rose-200'
+                  : wait?.severity === 'amber'
+                    ? 'bg-amber-500/20 text-amber-800 dark:text-amber-200'
+                    : 'bg-slate-200/90 text-slate-600 dark:bg-slate-800 dark:text-slate-400'}"
+            >
+              {count}
             </span>
             <span class="my-2 [writing-mode:vertical-rl] rotate-180 whitespace-nowrap text-[11px] font-medium tracking-wide">
               {col.label}
             </span>
-            <span class="text-[11px] opacity-60">+</span>
+            <span class="text-[11px] font-semibold opacity-75">+</span>
           </button>
         {:else}
         <div
@@ -251,16 +312,16 @@
               <span>{col.label}</span>
             </span>
             <div class="flex items-center gap-1.5">
-              {#if grouped[col.key].length === 0 && col.key !== 'review' && !showEmptyColumns}
-                <button
-                  type="button"
-                  onclick={() => toggleEmptyColumn(col.key)}
-                  title={`Collapse ${col.label}`}
-                  class="rounded px-1.5 py-0.5 text-[10px] text-slate-500 hover:bg-slate-200/80 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
-                >
-                  −
-                </button>
-              {/if}
+              <button
+                type="button"
+                onclick={() => collapseColumn(col.key)}
+                title={`Collapse ${col.label} column`}
+                aria-label={`Collapse ${col.label} column`}
+                aria-expanded="true"
+                class="rounded px-1.5 py-0.5 text-[11px] font-medium text-slate-500 hover:bg-slate-200/80 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+              >
+                −
+              </button>
               {#if columnWaitMap[col.key]}
                 <span
                   class="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold {columnWaitMap[

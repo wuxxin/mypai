@@ -1,4 +1,11 @@
-import type { AttentionItem, DecisionAuditEntry, GatewayAuditEvent, InformItem } from './types';
+import type {
+  AttentionItem,
+  BoardDedupAskMetadata,
+  BoardPrivacyScope,
+  DecisionAuditEntry,
+  GatewayAuditEvent,
+  InformItem,
+} from './types';
 
 export interface CorrelatedInformEntry {
   inform: InformItem;
@@ -267,4 +274,46 @@ export function filterGatewayAuditEvents(
     }
     return true;
   });
+}
+
+function parsePrivacyScope(val: unknown): BoardPrivacyScope | null {
+  if (val === 'private_required' || val === 'non_private') return val;
+  return null;
+}
+
+/**
+ * Parse structured metadata from an advisory `board:dedup` ask.
+ * Returns null for non-dedup items or malformed metadata missing source/target IDs.
+ */
+export function parseBoardDedupMeta(item: AttentionItem): BoardDedupAskMetadata | null {
+  if (String(item.source ?? '').trim() !== 'board:dedup') return null;
+  const meta = item.metadata;
+  if (!meta || typeof meta !== 'object') return null;
+  const sourceId = nonEmptyString(meta.source_id);
+  const targetId = nonEmptyString(meta.target_id) ?? nonEmptyString(meta.recommended_target_id);
+  if (!sourceId || !targetId || sourceId === targetId) return null;
+
+  const rawSim = meta.similarity;
+  const similarity =
+    typeof rawSim === 'number' && Number.isFinite(rawSim)
+      ? Math.max(0, Math.min(1, rawSim))
+      : null;
+
+  return {
+    source_id: sourceId,
+    target_id: targetId,
+    similarity,
+    reason: nonEmptyString(meta.reason) ?? item.summary ?? 'Candidate duplicate idea detected.',
+    lane: nonEmptyString(meta.lane),
+    confidence: nonEmptyString(meta.confidence),
+    source_title: nonEmptyString(meta.source_title),
+    target_title: nonEmptyString(meta.target_title),
+    source_scope: parsePrivacyScope(meta.source_scope),
+    target_scope: parsePrivacyScope(meta.target_scope),
+  };
+}
+
+export function formatSimilarityPct(similarity: number | null | undefined): string | null {
+  if (similarity === null || similarity === undefined || !Number.isFinite(similarity)) return null;
+  return `${Math.round(Math.max(0, Math.min(1, similarity)) * 100)}%`;
 }

@@ -7,6 +7,8 @@ import type {
   RouterHierarchyModel,
   SessionLiveTarget,
   SystemdUnit,
+  TelemetrySummaryRange,
+  TelemetryUsageBucket,
   UnitsGroup,
 } from './types';
 
@@ -538,4 +540,83 @@ export function deriveActiveRunsSummary(
     active_board_cards: activeBoardCards,
     total_running: totalRunning,
   };
+}
+
+export const TELEMETRY_SUMMARY_RANGES: readonly TelemetrySummaryRange[] = [
+  '24h',
+  '7d',
+  '30d',
+] as const;
+
+export function formatCacheHitRate(inputTokens: number, cachedInputTokens: number): string {
+  const denom = Math.max(0, inputTokens);
+  const cached = Math.max(0, cachedInputTokens);
+  if (denom <= 0) return '0%';
+  const pct = Math.min(100, (cached / Math.max(denom, cached)) * 100);
+  return `${pct.toFixed(1).replace(/\.0$/, '')}%`;
+}
+
+export function formatSuccessRatePct(turns: number, successTurns: number): string {
+  if (turns <= 0) return '—';
+  const pct = Math.min(100, Math.max(0, (successTurns / turns) * 100));
+  return `${pct.toFixed(1).replace(/\.0$/, '')}%`;
+}
+
+export function formatLocalRatioPct(ratio: number): string {
+  const pct = Math.min(100, Math.max(0, Math.round(ratio * 100)));
+  return `${pct}%`;
+}
+
+export interface FlattenedTelemetryBucketRow {
+  rowKey: string;
+  bucket: TelemetryUsageBucket;
+  depth: 0 | 1 | 2;
+  hasChildren: boolean;
+  isExpanded: boolean;
+  isLastChild: boolean;
+}
+
+/**
+ * Flatten hierarchical `Harness -> Model -> Agent` telemetry buckets into renderable rows,
+ * honoring per-node expansion state. Roots default to expanded unless explicitly collapsed.
+ */
+export function flattenTelemetryBuckets(
+  buckets: readonly TelemetryUsageBucket[],
+  collapsedKeys: ReadonlySet<string> | Record<string, boolean>,
+): FlattenedTelemetryBucketRow[] {
+  const isCollapsed = (key: string): boolean => {
+    if ('has' in collapsedKeys && typeof collapsedKeys.has === 'function') {
+      return collapsedKeys.has(key);
+    }
+    return Boolean((collapsedKeys as Record<string, boolean>)[key]);
+  };
+
+  const out: FlattenedTelemetryBucketRow[] = [];
+
+  function walk(
+    nodes: readonly TelemetryUsageBucket[],
+    depth: 0 | 1 | 2,
+    parentKey: string,
+  ): void {
+    nodes.forEach((bucket, idx) => {
+      const rowKey = parentKey ? `${parentKey}::${bucket.key}` : bucket.key;
+      const children = Array.isArray(bucket.children) ? bucket.children : [];
+      const hasChildren = children.length > 0;
+      const isExpanded = hasChildren && !isCollapsed(rowKey);
+      out.push({
+        rowKey,
+        bucket,
+        depth,
+        hasChildren,
+        isExpanded,
+        isLastChild: idx === nodes.length - 1,
+      });
+      if (isExpanded && depth < 2) {
+        walk(children, (depth + 1) as 1 | 2, rowKey);
+      }
+    });
+  }
+
+  walk(buckets, 0, '');
+  return out;
 }

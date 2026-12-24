@@ -1,9 +1,32 @@
 <script lang="ts">
   import { fmtClockTime, fmtRelativeTime, fmtShortDateTime } from '../lib/format';
   import { appStore } from '../lib/store.svelte';
-  import type { PimCalendarEvent, PimMailEnvelope } from '../lib/types';
+  import type {
+    BioFeedbackUiSnapshotResponse,
+    PimCalendarEvent,
+    PimMailEnvelope,
+    PimSubTab,
+  } from '../lib/types';
+  import BioFeedbackPanel from './BioFeedbackPanel.svelte';
 
+  interface Props {
+    initialSubTab?: PimSubTab;
+    initialBioFeedback?: BioFeedbackUiSnapshotResponse | null;
+    initialBioFeedbackError?: string | null;
+  }
+
+  let {
+    initialSubTab,
+    initialBioFeedback,
+    initialBioFeedbackError = null,
+  }: Props = $props();
+
+  const activeSubTab = $derived<PimSubTab>(initialSubTab ?? appStore.pimTab);
   const pim = $derived(appStore.pim);
+  const bioData = $derived(
+    initialBioFeedback !== undefined ? initialBioFeedback : appStore.bioFeedback,
+  );
+  const bioError = $derived(initialBioFeedbackError ?? appStore.bioFeedbackError);
   const todayEvents = $derived(pim?.calendar?.today ?? []);
   const upcomingEvents = $derived(pim?.calendar?.upcoming ?? []);
   const envelopes = $derived(pim?.mail?.envelopes ?? []);
@@ -25,58 +48,135 @@
     if (typeof env.seen === 'boolean') return !env.seen;
     return false;
   }
+
+  function handleRefresh(): void {
+    if (activeSubTab === 'bio') {
+      void appStore.refreshBioFeedback();
+    } else {
+      void appStore.refreshPim();
+    }
+  }
 </script>
 
 <section class="mx-auto max-w-6xl space-y-5">
-  <!-- Header -->
+  <!-- Header with Segmented Sub-Tabs (Agenda & Mail | Bio-Feedback) -->
   <div class="flex flex-wrap items-center justify-between gap-3">
     <div>
-      <div class="flex items-center gap-2">
+      <div class="flex flex-wrap items-center gap-2">
         <h1 class="text-lg font-semibold tracking-tight text-slate-900 dark:text-slate-100">
           Personal Information (PIM)
         </h1>
         <span
           class="rounded-full border border-slate-300 bg-slate-100 px-2 py-0.5 text-[10px] font-semibold tracking-wide text-slate-700 uppercase dark:border-slate-700 dark:bg-slate-800/90 dark:text-slate-300"
         >
-          Read-Only
+          Read-Only · Cookie-Only
         </span>
+        {#if activeSubTab === 'bio'}
+          <span
+            class="rounded-full border border-sky-500/40 bg-sky-500/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-sky-700 dark:bg-sky-500/15 dark:text-sky-300"
+          >
+            #/bio
+          </span>
+        {/if}
       </div>
       <p class="text-xs text-slate-600 dark:text-slate-400">
-        Zero-LLM local calendar agenda and inbox envelope headers via authenticated session.
+        {#if activeSubTab === 'bio'}
+          Zero-LLM local snapshot of Mind/Mood (<code>State.ts</code>) and Body/Pain (WellTrack 0–5 model) · {bioData?.day_start || '05:00'} day boundary.
+        {:else}
+          Zero-LLM local calendar agenda and inbox envelope headers via authenticated session.
+        {/if}
       </p>
     </div>
 
     <div class="flex flex-wrap items-center gap-2 text-xs">
-      {#if pim?.stale}
-        <span
-          class="rounded-full border border-amber-500/50 bg-amber-500/15 px-2.5 py-1 font-semibold text-amber-800 dark:text-amber-200"
+      <!-- Segmented Sub-Tab Switch -->
+      <div
+        role="tablist"
+        aria-label="PIM sections"
+        class="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 dark:border-slate-800 dark:bg-slate-900"
+      >
+        <a
+          href="#/pim"
+          role="tab"
+          aria-selected={activeSubTab === 'agenda'}
+          onclick={(e) => {
+            e.preventDefault();
+            appStore.navigateToPimTab('agenda');
+          }}
+          class="rounded-md px-3 py-1 font-medium transition {activeSubTab === 'agenda'
+            ? 'bg-white text-sky-700 shadow-xs ring-1 ring-slate-200/80 dark:bg-sky-500/20 dark:text-sky-200 dark:ring-sky-400/40'
+            : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'}"
         >
-          Snapshot Stale
-        </span>
-      {/if}
-      {#if pim?.in_meeting}
-        <span
-          class="rounded-full border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 font-medium text-amber-800 dark:text-amber-200"
+          Agenda &amp; Mail
+        </a>
+        <a
+          href="#/bio"
+          role="tab"
+          aria-selected={activeSubTab === 'bio'}
+          onclick={(e) => {
+            e.preventDefault();
+            appStore.navigateToPimTab('bio');
+          }}
+          class="rounded-md px-3 py-1 font-medium transition {activeSubTab === 'bio'
+            ? 'bg-white text-sky-700 shadow-xs ring-1 ring-slate-200/80 dark:bg-sky-500/20 dark:text-sky-200 dark:ring-sky-400/40'
+            : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'}"
         >
-          In Meeting
-        </span>
+          Bio-Feedback
+        </a>
+      </div>
+
+      {#if activeSubTab === 'agenda'}
+        {#if pim?.stale}
+          <span
+            class="rounded-full border border-amber-500/50 bg-amber-500/15 px-2.5 py-1 font-semibold text-amber-800 dark:text-amber-200"
+          >
+            Snapshot Stale
+          </span>
+        {/if}
+        {#if pim?.in_meeting}
+          <span
+            class="rounded-full border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 font-medium text-amber-800 dark:text-amber-200"
+          >
+            In Meeting
+          </span>
+        {/if}
+        {#if pim?.generated_at}
+          <span class="text-[11px] text-slate-600 dark:text-slate-400">
+            Updated {fmtRelativeTime(pim.generated_at)}
+          </span>
+        {/if}
       {/if}
-      {#if pim?.generated_at}
-        <span class="text-[11px] text-slate-600 dark:text-slate-400">
-          Updated {fmtRelativeTime(pim.generated_at)}
-        </span>
-      {/if}
+
       <button
         type="button"
-        onclick={() => void appStore.refreshPim()}
+        onclick={handleRefresh}
         class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
       >
-        {appStore.pimLoading ? 'Refreshing…' : 'Refresh'}
+        {(activeSubTab === 'bio' ? appStore.bioFeedbackLoading : appStore.pimLoading)
+          ? 'Refreshing…'
+          : 'Refresh'}
       </button>
+
+      {#if activeSubTab === 'bio'}
+        <button
+          type="button"
+          disabled={appStore.bioCheckinBusy}
+          onclick={() => void appStore.startBioFeedbackCheckin()}
+          class="rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-sky-500 disabled:opacity-50"
+        >
+          {appStore.bioCheckinBusy ? 'Starting…' : '+ Start Check-In (Super+Shift+Y)'}
+        </button>
+      {/if}
     </div>
   </div>
 
-  {#if appStore.pimError}
+  {#if activeSubTab === 'bio'}
+    <BioFeedbackPanel
+      data={bioData}
+      loading={appStore.bioFeedbackLoading}
+      error={bioError}
+    />
+  {:else if appStore.pimError}
     <div class="rounded-xl border border-rose-500/40 bg-rose-500/10 p-4 text-xs text-rose-700 dark:text-rose-200">
       {appStore.pimError}
     </div>

@@ -20,6 +20,7 @@
   import type { RouterSubRequest, SessionLiveTarget } from '../lib/types';
   import CallTreeBranch from './CallTreeBranch.svelte';
   import SessionLiveModal from './SessionLiveModal.svelte';
+  import SessionsUsageStrip from './SessionsUsageStrip.svelte';
 
   let selectedSessionFilter = $state<string | null>(null);
   let kindFilter = $state<'all' | 'sessions' | 'oneoffs'>('all');
@@ -132,6 +133,15 @@
 </script>
 
 <section class="mx-auto max-w-[1600px] space-y-5">
+  <!-- Compact Top Total MyPAI Usage Strip (24h | 7d | 30d + Harness -> Model -> Agent) -->
+  <SessionsUsageStrip
+    summary={appStore.telemetrySummary}
+    range={appStore.telemetrySummaryRange}
+    loading={appStore.telemetrySummaryLoading}
+    error={appStore.telemetrySummaryError}
+    onRangeChange={(nextRange) => void appStore.refreshTelemetrySummary(nextRange)}
+  />
+
   <!-- Top Strip: Active Agents & Runs | Last 5 Finished Agents -->
   <div class="grid grid-cols-1 gap-4 xl:grid-cols-2">
     <!-- Active Agents & Runs -->

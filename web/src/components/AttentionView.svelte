@@ -12,15 +12,18 @@
     filterDecisionAudit,
     filterGatewayAuditEvents,
     groupInformsWithActionable,
+    parseBoardDedupMeta,
   } from '../lib/inbox';
   import { appStore } from '../lib/store.svelte';
   import type {
     AttentionItem,
+    BoardCard,
     BoardRevisionKind,
     InformItem,
     UiSurface,
   } from '../lib/types';
   import AttachmentGallery from './AttachmentGallery.svelte';
+  import BoardDedupCard from './BoardDedupCard.svelte';
   import UiSurfaceRenderer from './UiSurfaceRenderer.svelte';
 
   let approvalNotes = $state<Record<string, string>>({});
@@ -28,6 +31,8 @@
   let askSelected = $state<Record<string, string[]>>({});
   let boardFeedback = $state<Record<string, string>>({});
   let boardRevKind = $state<Record<string, BoardRevisionKind>>({});
+  let dedupBusyIds = $state<Record<string, boolean>>({});
+  let dedupErrors = $state<Record<string, string>>({});
   let expandedSummaries = $state<Record<string, boolean>>({});
   let expandedContextIds = $state<Record<string, boolean>>({});
 
@@ -54,13 +59,28 @@
   const auditEvents = $derived(appStore.overview?.events ?? []);
   const recentHistory = $derived(appStore.overview?.recent_history ?? []);
 
+  const boardCardsById = $derived.by(() => {
+    const map = new Map<string, BoardCard>();
+    for (const c of appStore.overview?.board?.cards ?? []) {
+      map.set(c.id, c);
+      if (c.short_id) map.set(c.short_id, c);
+    }
+    return map;
+  });
+
   const groupedInbox = $derived(groupInformsWithActionable(items, allInforms));
   const actionableViewRows = $derived(
-    groupedInbox.actionable.map((group) => ({
-      item: group.item,
-      related: group.relatedInforms,
-      contextOpen: isContextExpanded(group.item),
-    })),
+    groupedInbox.actionable.map((group) => {
+      const dedup = parseBoardDedupMeta(group.item);
+      return {
+        item: group.item,
+        related: group.relatedInforms,
+        contextOpen: isContextExpanded(group.item),
+        dedup,
+        dedupSourceCard: dedup ? (boardCardsById.get(dedup.source_id) ?? null) : null,
+        dedupTargetCard: dedup ? (boardCardsById.get(dedup.target_id) ?? null) : null,
+      };
+    }),
   );
   const urgentPinnedCount = $derived(
     groupedInbox.actionable.filter((g) => g.item.urgency === 'urgent').length,
@@ -237,6 +257,32 @@
     }
   }
 
+  async function handleApproveDedupMerge(
+    item: AttentionItem,
+    sourceId: string,
+    targetId: string,
+  ): Promise<void> {
+    dedupBusyIds = { ...dedupBusyIds, [item.id]: true };
+    const nextErrs = { ...dedupErrors };
+    delete nextErrs[item.id];
+    dedupErrors = nextErrs;
+    try {
+      const res = await appStore.approveDedupMerge(item.id, targetId, sourceId);
+      if (!res.ok) {
+        dedupErrors = {
+          ...dedupErrors,
+          [item.id]:
+            res.error ||
+            (res.status === 409
+              ? 'Merge blocked by privacy or lane conflict (HTTP 409).'
+              : 'Failed to merge duplicate card.'),
+        };
+      }
+    } finally {
+      dedupBusyIds = { ...dedupBusyIds, [item.id]: false };
+    }
+  }
+
   function emojisForInform(inf: InformItem): string[] {
     const set = new Set<string>();
     if (inf.reaction_actions && typeof inf.reaction_actions === 'object') {
@@ -319,7 +365,7 @@
       </div>
     {:else}
       <div class="space-y-3">
-        {#each actionableViewRows as { item, related, contextOpen } (item.id)}
+        {#each actionableViewRows as { item, related, contextOpen, dedup, dedupSourceCard, dedupTargetCard } (item.id)}
           <article
             class="rounded-xl border bg-white p-4 shadow-sm transition dark:bg-slate-900/85 {item.urgency === 'urgent'
               ? 'border-rose-500/50 ring-1 ring-rose-500/20'
@@ -519,6 +565,18 @@
                   Cancel
                 </button>
               </div>
+            {:else if dedup}
+              <BoardDedupCard
+                {item}
+                {dedup}
+                sourceCard={dedupSourceCard}
+                targetCard={dedupTargetCard}
+                busy={Boolean(dedupBusyIds[item.id])}
+                errorMessage={dedupErrors[item.id] ?? null}
+                onApproveMerge={() =>
+                  void handleApproveDedupMerge(item, dedup.source_id, dedup.target_id)}
+                onDismiss={() => void appStore.cancelAsk(item.id)}
+              />
             {:else if item.kind === 'ask'}
               <div class="mt-3 space-y-2 border-t border-slate-200 pt-3 dark:border-slate-800/80">
                 {#if item.options.length > 0}

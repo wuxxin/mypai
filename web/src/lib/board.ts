@@ -1,4 +1,5 @@
 import { fmtRelativeTime, truncateAtWordBoundary } from './format';
+import type { StorageLike } from './theme';
 import type {
   BoardCard,
   BoardErrorClass,
@@ -439,14 +440,81 @@ export function getColumnWaitSummary(
   return { count: cards.length, severity, label };
 }
 
+export const BOARD_COLLAPSED_COLS_STORAGE_KEY = 'mypai-board-collapsed-cols';
+
+export function readCollapsedBoardColumns(storage?: StorageLike | null): Set<string> {
+  const target =
+    storage !== undefined
+      ? storage
+      : typeof window !== 'undefined'
+        ? window.localStorage
+        : null;
+  if (!target) return new Set();
+  try {
+    const raw = target.getItem(BOARD_COLLAPSED_COLS_STORAGE_KEY);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return new Set();
+    const validKeys = new Set<string>(BOARD_COLUMNS.map((c) => c.key));
+    return new Set(
+      parsed.filter((k): k is string => typeof k === 'string' && validKeys.has(k)),
+    );
+  } catch {
+    return new Set();
+  }
+}
+
+export function writeCollapsedBoardColumns(
+  collapsed: ReadonlySet<string> | readonly string[],
+  storage?: StorageLike | null,
+): void {
+  const target =
+    storage !== undefined
+      ? storage
+      : typeof window !== 'undefined'
+        ? window.localStorage
+        : null;
+  if (!target) return;
+  try {
+    const arr = [...new Set(collapsed)].sort();
+    target.setItem(BOARD_COLLAPSED_COLS_STORAGE_KEY, JSON.stringify(arr));
+  } catch {
+    // Ignore storage quota / privacy mode errors.
+  }
+}
+
+export function toggleCollapsedBoardColumn(
+  collapsed: ReadonlySet<string>,
+  colKey: string,
+): Set<string> {
+  const next = new Set(collapsed);
+  if (next.has(colKey)) {
+    next.delete(colKey);
+  } else {
+    next.add(colKey);
+  }
+  return next;
+}
+
 export function shouldCompactBoardColumn(
   colKey: BoardColumnKey,
   cardCount: number,
   opts?: {
     showAllEmpty?: boolean;
     expandedEmptyCols?: ReadonlySet<string> | Record<string, boolean>;
+    collapsedCols?: ReadonlySet<string> | Record<string, boolean>;
   },
 ): boolean {
+  const collapsed = opts?.collapsedCols;
+  if (collapsed) {
+    const isUserCollapsed =
+      'has' in collapsed && typeof collapsed.has === 'function'
+        ? collapsed.has(colKey)
+        : Boolean((collapsed as Record<string, boolean>)[colKey]);
+    if (isUserCollapsed) {
+      return true;
+    }
+  }
   if (colKey === 'review' || cardCount > 0 || opts?.showAllEmpty) {
     return false;
   }

@@ -41,8 +41,23 @@ export function parseHashRoute(hash: string): ParsedHashRoute {
     }
     return { view: 'attention', params };
   }
+  // Deep-link alias for PIM Bio-Feedback sub-tab keeping HeaderBar at 4 center items
+  if (firstSegment === 'bio') {
+    const params = new URLSearchParams(queryPart);
+    if (!params.has('tab')) {
+      params.set('tab', 'bio');
+    }
+    return { view: 'pim', params };
+  }
   const view: RouteView = isRouteView(firstSegment) ? firstSegment : DEFAULT_VIEW;
   return { view, params: new URLSearchParams(queryPart) };
+}
+
+/**
+ * Build a canonical hash route for PIM sub-tabs (`#/pim` or `#/bio`).
+ */
+export function buildPimTabHash(tab: 'agenda' | 'bio'): string {
+  return tab === 'bio' ? '#/bio' : '#/pim';
 }
 
 /**

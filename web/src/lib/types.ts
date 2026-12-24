@@ -1089,3 +1089,104 @@ export interface ToastItem {
   message: string;
   tone: 'info' | 'ok' | 'warn' | 'bad';
 }
+
+export type PimSubTab = 'agenda' | 'bio';
+
+export interface BioFeedbackMindDimension {
+  key: string;
+  label: string;
+  code: string;
+  value: number | null;
+  updated_at: string | null;
+  stale: boolean;
+}
+
+export interface BioFeedbackBodyEntry {
+  body_part: string;
+  label: string;
+  level: number;
+  level_label: string;
+  updated_at: string | null;
+}
+
+export interface BioFeedbackHistoryEntry {
+  ts: string;
+  day: string;
+  kind: 'mind' | 'pain_free' | 'pain';
+  summary: Record<string, unknown>;
+  entries: BioFeedbackBodyEntry[];
+  note: string;
+  source: string;
+}
+
+export interface BioFeedbackUiSnapshotResponse {
+  configured: boolean;
+  available: boolean;
+  day_start: string;
+  current_day: string | null;
+  generated_at: string | null;
+  last_mind_at: string | null;
+  last_body_at: string | null;
+  stale_dimensions_count: number;
+  mind_dimensions: BioFeedbackMindDimension[];
+  latest_mind_note: string | null;
+  body_active_regions: BioFeedbackBodyEntry[];
+  body_pain_free_today: boolean | null;
+  body_pain_free_days_14d: number;
+  body_logged_days_14d: number;
+  history_14d: BioFeedbackHistoryEntry[];
+  errors: Record<string, string>;
+}
+
+export interface BioFeedbackCheckinResponse {
+  ok: boolean;
+  detail?: string;
+  ask_id?: string | null;
+}
+
+export type TelemetrySummaryRange = '24h' | '7d' | '30d';
+export type TelemetryBucketLevel = 'harness' | 'model' | 'agent';
+
+export interface TelemetryUsageBucket {
+  key: string;
+  label: string;
+  level: TelemetryBucketLevel;
+  lane: 'local' | 'cloud' | 'mixed' | null;
+  turns: number;
+  input_tokens: number;
+  cached_input_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  cost_usd: number;
+  avg_duration_ms: number | null;
+  children: TelemetryUsageBucket[];
+}
+
+export interface TelemetrySummaryResponse {
+  range: TelemetrySummaryRange;
+  retention_days: number;
+  since: string | null;
+  turns: number;
+  success_turns: number;
+  input_tokens: number;
+  cached_input_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  cost_usd: number;
+  avg_duration_ms: number | null;
+  local_turn_ratio: number;
+  buckets: TelemetryUsageBucket[];
+}
+
+export interface BoardDedupAskMetadata {
+  source_id: string;
+  target_id: string;
+  similarity: number | null;
+  reason: string;
+  lane: string | null;
+  confidence: string | null;
+  source_title: string | null;
+  target_title: string | null;
+  source_scope: BoardPrivacyScope | null;
+  target_scope: BoardPrivacyScope | null;
+}
