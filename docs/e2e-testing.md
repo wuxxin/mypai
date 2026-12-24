@@ -306,9 +306,9 @@ Use two disposable git repositories under `scratch/` (e.g., `scratch/e2e-board-l
 
 *(Obsolete Phase 16 bespoke Mood checks retired in Phase 18 — see Part 18 for `/v1/mood*` `404` verification.)*
 
-1. **Interactive `agy` `Stop`-Hook Telemetry (`bin/agy-telemetry-hook`):**
+1. **Interactive `agy` Lifecycle & Telemetry (`bin/agy-hook`, expanded in Phase 19):**
 
-   - Complete an interactive `agy` turn (non-ephemeral) and confirm `gemini/config/hooks.json` fires `agy-telemetry-hook`, idempotently upserting `CL-<conversation_id>` (`source="agy:interactive"`, `caller_type="interactive-gui"`, numeric `PLANNER_RESPONSE` token sums only) in `GET /v1/telemetry/turns` and `:22085/ui#/sessions` → `One-Offs`, while `AGY_EPHEMERAL=1` skips the hook so `agy-call --workflow` turns never double-count.
+   - Complete an interactive `agy` turn (non-ephemeral) and confirm `gemini/config/hooks.json` fires `agy-hook` across `SessionStart`, `PreInvocation` (`running`), and `Stop` (`done`, numeric `PLANNER_RESPONSE` token sums only), upserting `CL-<conversation_id>` (`harness_call="agy:interactive"`, `caller_type="interactive-gui"`) in `GET /v1/telemetry/turns` and `:22085/ui#/sessions`, while `AGY_EPHEMERAL=1` skips cleanly.
 
 2. **Local-Model 0-Churn Standard Conversational Efficiency Check:**
 
@@ -374,8 +374,34 @@ Use two disposable git repositories under `scratch/` (e.g., `scratch/e2e-board-l
     - Verify GSConnect shows a connected-idle phone without any false `IN CALL` pill/flag, while real `ringing` / `talking` events still activate `In Call`.
     - Switch `Auto | Desktop | Mobile | DND` in WebUI and confirm live radio-item sync in the GNOME Freedesktop SNI symbolic tray icon (and vice versa, plus `mypai-attention` HeaderBar pill).
     - Trigger a GNOME notification and confirm **zero** `Inference: <model>` model label appears in title, body, or footer.
-    - Press left-hand German QWERTZ shortcuts (`Super+Shift+{A,S,W,D,X}`) to open `mypai-attention`, `mypai-capture`, `#/board`, `#/chat`, and `#/sessions` (`Super+Shift+Y` unregistered for Phase 19).
+    - Press left-hand German QWERTZ shortcuts (`Super+Shift+{A,S,W,D,X,Y}`) to open `mypai-attention`, `mypai-capture`, `#/board`, `#/chat`, `#/sessions`, and on-demand `(Bio)-Feedback` check-in (`Super+Shift+Y` promoted in Phase 19).
     - Press `Ctrl+Alt+Space` while desktop media is playing: confirm MPRIS pauses and PipeWire sink mutes during recording (tray icon `recording`), press again to stop, verify media/mute restore cleanly, `/v1/audio/dictations` transcribes & cleans up, and text auto-pastes (or falls back to clipboard notification).
+
+## Part 19: Phase 19 E2E Battery (Wish-Queue & `mypai-ui-reviewer`, `VoiceNoteRouter`, `(Bio)-Feedback` & Conversational Rituals, `agy-hook` & Total Usage, `SkillCatalogExtension`, Presence-Gated Decisions & Quiet Logs)
+
+1. **Shared Visual Feedback / Wish-Queue (`FB-`) & `mypai-ui-reviewer`:**
+
+    - Capture a UI wish via GTK4 `mypai-attention` **"Wish"** or SNI tray **"Capture UI Wish"** (`mypai-capture` portal → `~/agent-shared/ui-feedback/`), confirm atomic `FB-<uuidv7>` + `0600` PNG write and refusal of private LifeOS path cues (`USER/`, `MEMORY/`, `PIM/`, `MoodProtocol.md`).
+    - Open dev-only `MyPAI UI Reviewer` `aux_pane` in Antigravity, annotate a screenshot (Rect/Arrow), launch `:22085/ui` via native `browserView` (confirming `X-Frame-Options: DENY` and `frame-ancestors 'none'` stay intact), and flush a batch via `updateModelContext` / `sendMessage` or promote to a `non_private` Work Board idea.
+
+2. **Contextual `VoiceNoteRouter` (`POST /{v1,ui}/voice-notes`, Syncthing, Signal & Desktop):**
+
+    - Verify HTTP `POST /v1/voice-notes` rejects `audio_path` unconditionally with **HTTP `400`** and bounded multipart uploads enforce `max_attachment_bytes` (`413`).
+    - Send a high-confidence wish/board transcript to `POST /v1/voice-notes` and confirm `tiny` JSON auto-filing + quiet `low`-urgency inform receipt (with `board` cards defaulting to `private_required`, `note` routing locally to `session:lifeos-ops`, and low-confidence falling back to `principal-chat`).
+    - Drop multiple audio clips into `~/device/inbox/` (incl. subfolders) and confirm all clips are processed (no `voice_atts[0]` limit); verify Signal voice notes route directly to `principal-chat` unless an explicit routing cue matches with `confidence == "high"`.
+
+3. **Generalized `(Bio)-Feedback` (`#/bio`, `Super+Shift+Y`) & Conversational Rituals:**
+
+    - Confirm `GET /ui/biofeedback` and `POST /ui/biofeedback/checkin` reject Bearer tokens with **HTTP `401`** while `GET /v1/biofeedback/summary` returns strictly non-PII availability/timestamps/stale counts (`200`).
+    - Press `Left Super + Left Shift + Y` (or click **Start Check-In** in `#/bio`) to launch the English-labelled A2UI `(Bio)-Feedback` check-in (`0 Pain-Free`..`5 Excruciating`, canonical 43 WellTrack `body_part` IDs, Mind delegated to `State.ts`), log an entry, and confirm live rendering under `PIM → Bio-Feedback` (`#/bio`) with `HeaderBar` kept at 4 center items.
+    - Verify `daily-digest.yaml` is absent and trigger `morning-brief.yaml` (`08:30`) / `evening-review.yaml` (`21:30`), confirming natural conversational openers in `session:principal-chat` and fail-closed cloud blocking in `workflow-mcp`.
+
+4. **`bin/agy-hook`, Total MyPAI Usage (`#/sessions`), `SkillCatalogExtension`, Presence-Gated Decisions, Dedup & Quiet Logs:**
+
+    - Verify `GET /ui/telemetry/summary?range=24h|7d|30d` rejects Bearer tokens (`401`) and renders the `#/sessions` Total MyPAI Usage strip (`Harness -> Model -> Agent`) backed by 30-day retention.
+    - Confirm interactive `agy` turns flip `running` (`SessionStart` / `PreInvocation`) → `done` (`Stop`) with zero prompt reads, and `peers-mcp` `list_peers` contains zero `ps`-scraped `antigravity-gui` entries.
+    - Verify `omp` / `lifeos` hides non-`hotSkills` at `session_start` via `SkillCatalogExtension.ts` and `find_skills` locates cold skills in-process in `<2 ms`.
+    - Verify `#/board` columns collapse/expand independently with `localStorage` persistence, `board-stage dedup-ideas` surfaces advisory `board:dedup` merge proposals in `#/attention` (never auto-merging), `DecisionEngine` `when_presence: [afk, dnd]` fails closed while preserving the hard `risk == high` floor, and idle `journald` output across MyPAI + `local-router` stays quiet at `INFO`.
 
 ## Recording Results
 

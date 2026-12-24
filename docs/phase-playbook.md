@@ -125,6 +125,7 @@ Optimized for multi-day sprint headroom without 5-hour throttling, maximizing wa
 - **Planning & Coordinator:** Frontier model (`pro` / Neon High) throughout `/grill-me`, wave coordination, merges, and closing gates.
 - **Parallel `/swarm` waves:** Fan out **4–9 disjoint `workspace: "share"` workers** simultaneously after `M0`.
 - **Worker model pinning:** Pin core architecture, security, inference, and backend tracks to the frontier model; pin documentation, UI, and cleanly bounded mechanical slices to Helium High or `flash` / `flash_lite`.
+- **Empirical weekly budget calibration:** Full end-to-end phases (from `/grill-me` preplanning through `M0`, parallel `/swarm` implementation, Tier 2 audit, live cutover, and next-phase prep) consume roughly **~10% of weekly budget per phase** (~18% for two phases, ~30% for three — sustaining **~10 full phases/week** under the High-Throughput Swarm profile).
 
 ### Stage-by-Stage Cadence Guardrails
 

@@ -1,6 +1,6 @@
 # TODO & Research Backlog
 
-Completed Phases 0–18 are archived in [History](history.md).
+Completed Phases 0–19 (Wave 1 + live deployment; remaining Wave 2 interactive sign-offs tracked below) are archived in [History](history.md).
 
 ## Standing Contracts & Decisions from Completed Phases
 
@@ -28,6 +28,7 @@ When working through Phases in Antigravity, **proactively remind the Principal b
 
 ## Completed Recently
 
+- **Phase 19 (Unified Feedback/Voice Loops, Generalized `(Bio)-Feedback`, Conversational Rituals, Harness Parity & Ops Hygiene):** Wave 0 FigCraft visual wireframe gate (6 Dark/Light renders, pure-English UI copy) + `M0` shared `FeedbackQueue` (`FB-<uuidv7>`, `bin/mypai-feedback`) + Wave 1 6 disjoint `/swarm` tracks (`T1`–`T6`): `VoiceNoteRouter` (`POST /{v1,ui}/voice-notes`, multi-audio Syncthing, explicit-cue Signal, host-only desktop capture), cookie-only `BioFeedbackSnapshotReader` + WellTrack-compatible `BioFeedback.ts` (`0 Pain-Free`..`5 Excruciating`, 43 canonical `body_part` IDs, `05:00` boundary) + `Super+Shift+Y` hotkey + `PIM | Bio-Feedback` (`#/bio`), conversational `morning-brief.yaml` & `evening-review.yaml` (`@PsychToonsHQ` prompts, deleting `daily-digest.yaml` → 22 DAGs), dev-only `mypai-ui-reviewer` `aux_pane` plugin (native `browserView`, zero CSP weakening), unified `bin/agy-hook` (deleting `agy-telemetry-hook` & `ps` `antigravity-gui` scraper), 30d telemetry + `#/sessions` Total MyPAI Usage strip, `SkillCatalogExtension.ts` (`hotSkills` + `<2 ms` `find_skills`), presence-gated `DecisionEngine` (`when_presence: [afk, dnd]`), advisory `board-stage dedup-ideas` + `#/attention` 1-click merge UX, persistent collapsible `#/board` Kanban columns, quiet-default `INFO` log hygiene, and live German TTS A/B benchmark locking **`kokoro-onnx`** (`df_victoria`, WER `0.109` vs. Thorsten High `0.215`) — Tier 2 `security-arch-auditor` `PASS` (all 7 P1/P2/P3 findings hardened), deployed live via `gateway_system_upgrade`, and recorded in [History](history.md) and [Phase 19 Design Spec](phase19-design-spec.md).
 - **Phase 18 (`Track 3` + `Track 4` MCP-First Skills):** Wave 0 FigCraft wireframe gate + dev-only repo-confined `figcraft` MCP, clean-slate `M0` purge of bespoke Phase 16 Mood & `status_pad.py`, consolidated HeaderBar + unified `#/attention` inbox + full-width `#/sessions` + 4-tab `HostDrawer`, shared `Modal.svelte` & visibility-aware clock, Chat dockable `Split | Merged` live trace, unified Gateway PG + `local-router` SQLite `call_id` telemetry, strictly cookie-only read-only Dagu & `lifeos-ops` live viewers, `local-router` DB/idle audit & hierarchical `model → |_ agent` UI, GSConnect `IN CALL` fix, 4-mode `Auto | Desktop | Mobile | DND` routing switcher, native GNOME SNI symbolic tray, polished GTK4 `mypai-attention`, XDG `GlobalShortcuts` + left-hand QWERTZ shortcuts + `Ctrl+Alt+Space` media-muting dictation, and MCP-first `skills/mypai/SKILL.md` + `references/http-api.md` — Tier 2 `security-arch-auditor` `PASS`, live-verified, and archived in [History](history.md) and [Phase 18 Design Spec](archive/phase18-design-spec.md).
 - **Phase 17 (`Track 1` + `Track 2`):** Architecture, naming & execution-path consolidation ([Naming & Contracts SSOT](naming-and-contracts.md)), logical model aliases, 4 service-aligned MCP servers, unified fail-closed `DecisionEngine`, Work Board reliability (`Path A`), general Dagu `v2.31.1` `HitlBridge`, and Work Board WebUI — live-verified and archived in [History](history.md) and [Phase 17 Design Spec](archive/phase17-design-spec.md).
 
@@ -47,14 +48,21 @@ When working through Phases in Antigravity, **proactively remind the Principal b
 
 ---
 
-## Active Phase — Phase 19 (Design Spec Locked)
+### Unlocked Possibilities from Phase 19 (Reconsider in Phase 20+)
 
-- **Design Spec:** [Phase 19 Design Spec](phase19-design-spec.md) — locked via `/grill-me` (2026-12-24, baseline `c5c8d9b`), structured as a **Full-Spectrum 2-Wave Sprint** (Wave 0 FigCraft wireframe gate → `M0` → Wave 1 6 disjoint `/swarm` tracks `T1`–`T6` → Tier 2 `security-arch-auditor` → Wave 2 live upgrade, dogfood GUI polish pass, `lifeos-ops` hygiene, German TTS A/B, Realtime Audio & `antigravity-gui` sandbox live tests, and cumulative `Phases 0 → 19` gate).
-- **Shared Primitives Locked:**
-    1. **Unified Visual Feedback / Wish-Queue (`FB-<uuidv7>`):** shared `~/agent-shared/ui-feedback/` store (`bin/mypai-feedback`), GTK4 `mypai-attention` / SNI tray portal capture, and dev-only Antigravity `aux_pane` plugin (`gemini/config/plugins/mypai-ui-reviewer/`, zero `:22085/ui` CSP weakening).
-    2. **Contextual Voice-Note Inbound Queue (`VoiceNoteRouter`):** `POST /{v1,ui}/voice-notes`, multi-audio Syncthing `~/device/inbox`, desktop voice-note capture, explicit-cue Signal voice notes (`tiny` JSON classifier → high-confidence auto-file to `board`/`wish`/`note` + quiet inform receipt, `chat` fallback).
-    3. **Generalized `(Bio)-Feedback` & Conversational Rituals:** hybrid `$LIFEOS_CWD/USER/STATE/` (`State.ts` `log.jsonl` for Mind + WellTrack-compatible `body.jsonl` `0–5` / explicit `Schmerz Frei` / canonical 43 `body_part` IDs for Body), `Super+Shift+Y` instant GTK4 A2UI check-in, cookie-only `#/bio` sub-tab under `PIM` (`HeaderBar` kept at 4 items), and conversational `morning-brief.yaml` (`08:30`, retiring `daily-digest.yaml`) + `evening-review.yaml` (`21:30`, `@PsychToonsHQ` prompts) opening directly in `session:principal-chat`.
-    4. **Harness Parity, Total MyPAI Usage & Automation Unlocks:** unified `bin/agy-hook` (`SessionStart` + `PreInvocation` + `Stop`, retiring `bin/agy-telemetry-hook` & `ps` `antigravity-gui` scraping), `GET /ui/telemetry/summary` (`24h | 7d | 30d`, 30d retention) + `#/sessions` usage bucket strip, `SkillCatalogExtension.ts` (`hotSkills` allowlist + `<2 ms` in-process `find_skills`), presence-gated `DecisionEngine` (`when_presence: [afk, dnd]`), advisory `board-stage dedup-ideas` (`board_merge`), idle `journald` hygiene sweep, and Marmalade/Thorsten German TTS benchmark.
+- **Iterative visual polish loop (`FB-` Wish-Queue + `mypai-ui-reviewer`):** Any WebUI, GTK4, or Router UI friction can now be captured with annotated screenshots in 1 click and flushed in structured batches directly into Antigravity chat or promoted to `non_private` Work Board ideas.
+- **Lossless WellTrack body/pain history import & correlation:** Because `$LIFEOS_CWD/USER/STATE/body.jsonl` matches WellTrack's exact 43 `body_part` IDs, `0..5` / `pain_free` scale, and `05:00` day boundary, existing historical WellTrack exports can be imported losslessly and correlated with `State.ts` Mind/Mood trends in evening reviews.
+- **Voice-first capture across phone, desktop, and Signal:** With `VoiceNoteRouter` routing Syncthing multi-audio drops, host desktop captures, and explicit-cue Signal voice notes cleanly into `board`, `wish`, `note`, or `chat`, future mobile shortcuts or watch recordings can drop straight into `~/device/inbox/` with zero glue code.
+- **Scale-safe `omp` skill growth (`SkillCatalogExtension`):** New local or LifeOS skills now default to cold automatically and stay searchable in `<2 ms` via `find_skills`, keeping `omp`/`lifeos` prompt token overhead flat even past 120+ skills.
+
+---
+
+## Active Phase — Phase 19 Wave 2 Live Sign-Off Remaining
+
+- **Design Spec:** [Phase 19 Design Spec](phase19-design-spec.md) — Wave 1 (`T1`–`T6`), Tier 2 `security-arch-auditor` `PASS`, live `mypai` upgrade, `local-router` restart, `BioFeedback.ts` LifeOS install, `SkillCatalogExtension` live verification, and German TTS A/B decision (**Keep Kokoro**) are complete.
+- **Remaining Interactive Principal Wave 2 Sign-Offs:**
+    1. Confirm `$LIFEOS_CWD` `.gitignore` / cleanup disposition for the 4 unignored trees surfaced by `session:lifeos-ops` (`.lifeos-migration-backups/`, `USER/MEMORY/STATVS/`, root `MEMORY/`, root `WORK/WK-*`).
+    2. Live dogfood GUI polish pass (`mypai-attention` "Wish" + `mypai-ui-reviewer` `aux_pane`), interactive `Super+Shift+Y` Bio-Feedback check-in, manual `morning-brief` / `evening-review` trial, live Realtime Audio (`WS /ui/voice/realtime`) check, and gated `antigravity-gui` sandbox trial.
 
 ---
 

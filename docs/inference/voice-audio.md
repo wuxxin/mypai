@@ -144,3 +144,14 @@ Output artifacts in `--out-dir`:
 - `summary.json`: machine-readable metrics (`mean_ttfb_ms`, `mean_total_ms`, `mean_cpu_ms`, `mean_rtf`, `mean_speedup_x_rt`, `rss_mib`, and optional `mean_wer` / `mean_cer`).
 - `report.md`: Markdown comparison table ready for Wave 2 Principal A/B sign-off.
 - `samples/<engine>/<id>.wav`: per-prompt listening WAVs for blind prosody/naturalness comparison.
+
+### Phase 19 Wave 2 Live A/B Decision (2026-12-24)
+
+Head-to-head live benchmark across the 6-prompt German corpus (round-trip STT via `local-stt` `parakeet-tdt-0.6b-v3-int8`):
+
+| Engine / Voice | Mean TTFB (ms) | Mean Total (ms) | RTF | Speed | RSS (MiB) | Round-Trip WER | Round-Trip CER |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `kokoro_df_victoria` (`local-router` `kokoro-onnx`) | 1910.1 | 1910.7 | 0.2681 | 3.75x | resident | **0.1089** | **0.0416** |
+| `piper_de_DE-thorsten-high` (`espeak-ng` + ONNX) | 1537.0 | 1537.0 | 0.2066 | 4.84x | 451.4 | **0.2150** | **0.0873** |
+
+- **Principal decision:** **Keep `kokoro-onnx` (`local-tts` `:20095`)** behind logical alias `tts`. While Thorsten High was ~23% faster on raw CPU synthesis, Kokoro `df_victoria` delivered ~2x better German round-trip intelligibility (WER `0.109` vs. `0.215`, CER `0.042` vs. `0.087`) and keeps EN + DE inside a single resident service with zero `espeak-ng` runtime dependency. Temporary Thorsten ONNX weights and WAV samples in `scratch/tts-bench-de/` were deleted immediately after sign-off.
