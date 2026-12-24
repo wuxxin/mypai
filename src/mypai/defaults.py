@@ -204,6 +204,14 @@ def default_gateway_config_path(*, env: Mapping[str, str] | None = None) -> Path
     return default_xdg_config_home(env=env) / "mypai" / "gateway.yml"
 
 
+def default_pricing_config_path(*, env: Mapping[str, str] | None = None) -> Path:
+    source = os.environ if env is None else env
+    override = (source.get("MYPAI_PRICING_CONFIG") or "").strip()
+    if override:
+        return expand_env_path(override, env=source)
+    return default_xdg_config_home(env=source) / "mypai" / "pricing.yml"
+
+
 def default_attachments_dir(*, env: Mapping[str, str] | None = None) -> Path:
     return default_xdg_state_home(env=env) / "mypai" / "attachments"
 

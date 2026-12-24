@@ -764,3 +764,144 @@ def test_recap_unconfigured_compact_detailed_and_cached_fallback(
     assert lim_payload["calendar_count"] == 2
     assert lim_payload["mail_count"] == 1
     assert lim_payload["unread_count"] == 2
+
+
+def test_init_templates_creates_strict_permissions_and_preserves_existing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    lifeos = tmp_path / "lifeos"
+    env = {"HOME": str(tmp_path / "home"), "LIFEOS_CWD": str(lifeos)}
+
+    rc = local_pim.main(["init-templates", "--json"], env=env)
+    assert rc == 0
+    res = json.loads(capsys.readouterr().out)
+    assert res["ok"] is True
+    assert len(res["written"]) == 4
+    assert res["skipped"] == []
+
+    cfg_dir = lifeos / "PIM" / "config"
+    assert (cfg_dir.stat().st_mode & 0o777) == 0o700
+    for name in ("himalaya.toml", "pimsync.conf", "khal.conf", "khard.conf"):
+        f = cfg_dir / name
+        assert f.is_file()
+        assert (f.stat().st_mode & 0o777) == 0o600
+        assert not local_pim._config_file_configured(f)
+
+    # Custom user edit is preserved without --force
+    himalaya_path = cfg_dir / "himalaya.toml"
+    himalaya_path.write_text("[accounts.me]\ndefault = true\n", encoding="utf-8")
+    rc2 = local_pim.main(["init-templates", "--json"], env=env)
+    assert rc2 == 0
+    res2 = json.loads(capsys.readouterr().out)
+    assert res2["written"] == []
+    assert len(res2["skipped"]) == 4
+    assert "[accounts.me]" in himalaya_path.read_text(encoding="utf-8")
+
+    # --force overwrites templates cleanly
+    rc3 = local_pim.main(["init-templates", "--force", "--json"], env=env)
+    assert rc3 == 0
+    res3 = json.loads(capsys.readouterr().out)
+    assert len(res3["written"]) == 4
+    assert "[accounts.me]" not in himalaya_path.read_text(encoding="utf-8")
+
+
+def test_doctor_zero_secret_health_check_and_failure_modes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env, lifeos = _make_fake_env(tmp_path)
+    secret_imap = "SUPER_SECRET_IMAP_TOKEN_98765"
+    secret_cal = "SUPER_SECRET_CALDAV_TOKEN_43210"
+    env["PIM_IMAP_PASSWORD"] = secret_imap
+    env["PIM_CALDAV_PASSWORD"] = secret_cal
+
+    cfg_dir = lifeos / "PIM" / "config"
+    (cfg_dir / "himalaya.toml").write_text("[accounts.me]\ndefault = true\n", encoding="utf-8")
+    (cfg_dir / "himalaya.toml").chmod(0o600)
+    (cfg_dir / "pimsync.conf").write_text(
+        "storage local_cal { type vdir/icalendar; path /tmp/cal }\n"
+        "storage remote_cal { type caldav; read_only; url https://cal.example.test/ }\n",
+        encoding="utf-8",
+    )
+    (cfg_dir / "pimsync.conf").chmod(0o600)
+    (cfg_dir / "khal.conf").write_text("[calendars]\n", encoding="utf-8")
+    (cfg_dir / "khal.conf").chmod(0o600)
+
+    snap_path = lifeos / "PIM" / "state" / "latest.json"
+    snap_path.parent.mkdir(parents=True, exist_ok=True)
+    snap_path.write_text(
+        json.dumps(
+            {
+                "configured": True,
+                "generated_at": "2026-12-24T23:50:00Z",
+                "calendar": {"today": [{"title": "Standup"}], "upcoming": [{"title": "Standup"}]},
+                "mail": {"envelopes": [{"subject": "Hello"}], "unread_count": 1},
+                "contacts": {"count": 3},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    all_bins: dict[str, str | None] = {
+        "himalaya": "/usr/bin/himalaya",
+        "pimsync": "/usr/bin/pimsync",
+        "khal": "/usr/bin/khal",
+        "khard": "/usr/bin/khard",
+    }
+
+    def fake_gw_ok(url: str, headers: Any, timeout_s: float) -> tuple[int, dict[str, Any] | None]:
+        assert url.endswith("/v1/pim/summary")
+        assert timeout_s > 0
+        return 200, {"configured": True, "unread_mail_count": 1}
+
+    rc_ok = local_pim.main(
+        ["doctor", "--json"],
+        env=env,
+        which=_fake_which(all_bins),
+        http_get=fake_gw_ok,
+    )
+    assert rc_ok == 0
+    raw_out = capsys.readouterr().out
+    assert secret_imap not in raw_out
+    assert secret_cal not in raw_out
+    payload = json.loads(raw_out)
+    assert payload["ok"] is True
+    assert payload["fail_count"] == 0
+    assert payload["secrets"] == {
+        "PIM_IMAP_PASSWORD": True,
+        "PIM_CALDAV_PASSWORD": True,
+        "PIM_CARDDAV_PASSWORD": False,
+    }
+    assert payload["snapshot"]["valid"] is True
+    assert payload["snapshot"]["counts"]["today_events"] == 1
+    assert payload["gateway"]["reachable"] is True
+    assert payload["gateway"]["configured"] is True
+
+    # Human output must also never echo secret values
+    rc_human = local_pim.main(
+        ["doctor"],
+        env=env,
+        which=_fake_which(all_bins),
+        http_get=fake_gw_ok,
+    )
+    assert rc_human == 0
+    human_out = capsys.readouterr().out
+    assert "local-pim doctor [PASS]" in human_out
+    assert secret_imap not in human_out
+    assert secret_cal not in human_out
+
+    # Read-only policy violation in pimsync.conf must fail doctor with exit 1
+    (cfg_dir / "pimsync.conf").write_text(
+        "storage remote_cal { type caldav; url https://cal.example.test/ }\n",
+        encoding="utf-8",
+    )
+    rc_fail = local_pim.main(
+        ["doctor", "--json"],
+        env=env,
+        which=_fake_which(all_bins),
+        http_get=fake_gw_ok,
+    )
+    assert rc_fail == 1
+    fail_payload = json.loads(capsys.readouterr().out)
+    assert fail_payload["ok"] is False
+    assert fail_payload["fail_count"] >= 1
+    assert fail_payload["configs"]["sync"]["read_only_valid"] is False

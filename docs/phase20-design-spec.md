@@ -81,8 +81,8 @@ Phase 20 adds **zero** new systemd units, **zero** new network listeners, **zero
 Before launching `M0` / Wave 1 UI work, generate `.figcraft` wireframes and 2× PNG renders (Dark + Light, pure-English UI copy) via `/usr/bin/figcraft-cli` for Principal sign-off:
 
 1. **`#/chat` Fullscreen Focus Mode & `/` Autocomplete Popover (Dark + Light):** Full-viewport (`100dvh`) toggle hiding outer chrome, live trace drawer tucked away until toggled, floating `/` command picker showing command, args, and one-line summary from `GET /ui/chat/commands`, and styled inline command-response cards.
-2. **`#/board` Search, Quick Actions & Backlog Reorder Toolbar (Dark + Light):** Compact filter/search bar (text/ID search, sort selector, scope filter), inline card-level quick buttons (`Promote`, `Approve`, `Ship`, `Park`), and subtle backlog move-up/down reorder controls wired to `POST /ui/board/reorder`.
-3. **`#/sessions` API-Equivalent Pricing Strip & `"Steer…"` Row Popover (Dark + Light):** Updated `Total MyPAI Usage` cards showing both `Actual Spend ($0.00)` and `API-Equiv Value ($X.XX)` (with staleness/unmapped-model warning pill when triggered), nested `hook:<Name>` Call-Tree children, and an explicit `"Steer…"` popover on steerable `session:*` / `omp` rows (live trace modal clearly badged `Read-Only`).
+2. **`#/board` Search, Quick Actions & Backlog Reorder Toolbar (Dark + Light):** Compact filter/search bar (text/ID search, sort selector, scope filter), whole-header click-to-collapse/uncollapse on every queue header area without another action, inline card-level quick buttons (`Promote`, `Approve`, `Ship`, `Park`), and subtle backlog move-up/down reorder controls wired to `POST /ui/board/reorder`.
+3. **`#/sessions` Estimated API Price Strip & `"Steer…"` Row Popover (Dark + Light):** Updated `Total MyPAI Usage` KPI card titled **`Estimated API Price`** (showing `$X.XX` with `$0.00 actual spend` subline, plus staleness/unmapped-model warning pill when triggered), nested `hook:<Name>` Call-Tree children, and an explicit `"Steer…"` popover on steerable `session:*` / `omp` rows (live trace modal clearly badged `Read-Only`).
 
 ---
 
@@ -250,13 +250,14 @@ cloud_models:
 
 - **`#/sessions` (`web/src/components/SessionsView.svelte`, `SessionsUsageStrip.svelte`, `CallTreeBranch.svelte`):**
 
-    - Render **`Actual Spend ($0.00)`** alongside **`API-Equiv Value ($X.XX)`** (Gemini API for cloud plan, DeepSeek Flash/media refs for local) per harness/model/agent bucket and grand total, plus subtle amber warning badge when `pricing_meta.stale` or `pricing_meta.unmapped_models` is non-empty.
+    - Render **`Estimated API Price`** (`$X.XX` with `$0.00 actual spend` subline; Gemini API for cloud plan, DeepSeek Flash/media refs for local) on the top usage KPI card and per harness/model/agent bucket, plus subtle amber warning badge when `pricing_meta.stale` or `pricing_meta.unmapped_models` is non-empty.
     - Render nested `hook:<HookName>` child turns cleanly under parent `session:*` turns in Call Tree mode.
     - Add explicit `"Steer…"` button/popover on steerable live `session:*` and `omp` `pid:*` rows wired to `POST /ui/sessions/steer` (with CSRF header and inline feedback). Keep live trace modals (`SessionLiveModal`) strictly read-only.
 
 - **`#/board` (`web/src/components/BoardView.svelte`, `BoardCardDetailModal.svelte`):**
 
     - Add top filter/search bar: instant text/ID search (`WK-` or title/summary), sort selector (priority/rank, newest, updated), alongside existing privacy-scope filter.
+    - Make every queue column header toggle collapse/uncollapse wherever the header has no other interactive action.
     - Add inline quick-action buttons on cards (`Promote` in `ideas`, `Approve Plan` in `needs_plan_approval`, `Ship` in `review`, `Park`) with confirmation where appropriate so common transitions take 1 click instead of opening modals.
     - Wire backlog/column move-up & move-down reorder controls directly to existing `POST /ui/board/reorder`.
 

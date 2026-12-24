@@ -30,7 +30,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from mypai.defaults import default_lifeos_cwd
+import httpx
+
+from mypai.defaults import default_lifeos_cwd, resolve_gateway_token, resolve_gateway_url
 
 PIM_SYNC_TIMEOUT_SECONDS = 120.0
 PIM_READ_TIMEOUT_SECONDS = 45.0
@@ -102,6 +104,14 @@ FORBIDDEN_WRITE_VERBS: frozenset[str] = frozenset(
 
 SubprocessRunner = Callable[..., subprocess.CompletedProcess[str]]
 WhichFn = Callable[[str], str | None]
+DoctorHttpGetFn = Callable[[str, Mapping[str, str], float], tuple[int, dict[str, Any] | None]]
+
+PIM_SECRET_ENV_VARS: tuple[str, ...] = (
+    "PIM_IMAP_PASSWORD",
+    "PIM_CALDAV_PASSWORD",
+    "PIM_CARDDAV_PASSWORD",
+)
+PIM_DOCTOR_HTTP_TIMEOUT_SECONDS = 3.0
 
 
 class PimError(RuntimeError):
@@ -1269,6 +1279,469 @@ def cmd_recap(
     )
 
 
+def _render_starter_templates(paths: PimPaths) -> dict[Path, str]:
+    """Build strictly read-only, commented starter templates for ``$LIFEOS_CWD/PIM/config/*``.
+
+    Templates are commented out by default so ``local-pim status`` and ``pim-sync-local``
+    stay cleanly unconfigured until the Principal fills in provider details.
+    """
+    himalaya_tpl = (
+        "# MyPAI read-only Himalaya v2 configuration ($LIFEOS_CWD/PIM/config/himalaya.toml)\n"
+        "# Fill in your IMAP server/email and uncomment the lines below.\n"
+        "# Secrets stay in KeePassXC (kpxc://mypai/mypai@pim-imap.localhost -> PIM_IMAP_PASSWORD).\n"
+        "# local-pim never passes --seen or write verbs.\n"
+        "#\n"
+        "# [accounts.primary]\n"
+        "# default = true\n"
+        '# email = "you@example.com"\n'
+        '# display-name = "Your Name"\n'
+        '# backend.type = "imap"\n'
+        '# backend.host = "imap.example.com"\n'
+        "# backend.port = 993\n"
+        '# backend.encryption.type = "tls"\n'
+        '# backend.login = "you@example.com"\n'
+        '# backend.auth.type = "password"\n'
+        '# backend.auth.cmd = "printenv PIM_IMAP_PASSWORD"\n'
+    )
+    pimsync_tpl = (
+        "# MyPAI strictly read-only pimsync v0.5 configuration ($LIFEOS_CWD/PIM/config/pimsync.conf)\n"
+        "# Every remote storage (caldav / carddav) MUST keep the `read_only` directive.\n"
+        "# Secrets stay in KeePassXC (PIM_CALDAV_PASSWORD / PIM_CARDDAV_PASSWORD).\n"
+        "#\n"
+        f"# status_path {paths.status_dir}\n"
+        "#\n"
+        "# storage local_cal {\n"
+        "#     type vdir/icalendar\n"
+        f"#     path {paths.calendars_dir}\n"
+        "#     fileext ics\n"
+        "# }\n"
+        "#\n"
+        "# storage remote_cal {\n"
+        "#     type caldav\n"
+        "#     read_only\n"
+        "#     url https://caldav.example.com/\n"
+        "#     username you@example.com\n"
+        "#     password {\n"
+        "#         cmd printenv PIM_CALDAV_PASSWORD\n"
+        "#     }\n"
+        "# }\n"
+        "#\n"
+        "# pair calendars {\n"
+        "#     storage_a local_cal\n"
+        "#     storage_b remote_cal\n"
+        "#     collections all\n"
+        "# }\n"
+        "#\n"
+        "# Optional read-only CardDAV contacts mirror:\n"
+        "# storage local_contacts {\n"
+        "#     type vdir/vcard\n"
+        f"#     path {paths.contacts_dir}\n"
+        "#     fileext vcf\n"
+        "# }\n"
+        "#\n"
+        "# storage remote_contacts {\n"
+        "#     type carddav\n"
+        "#     read_only\n"
+        "#     url https://carddav.example.com/\n"
+        "#     username you@example.com\n"
+        "#     password {\n"
+        "#         cmd printenv PIM_CARDDAV_PASSWORD\n"
+        "#     }\n"
+        "# }\n"
+        "#\n"
+        "# pair contacts {\n"
+        "#     storage_a local_contacts\n"
+        "#     storage_b remote_contacts\n"
+        "#     collections all\n"
+        "# }\n"
+    )
+    khal_tpl = (
+        "# MyPAI read-only khal configuration ($LIFEOS_CWD/PIM/config/khal.conf)\n"
+        "# Uncomment once pimsync populates $LIFEOS_CWD/PIM/calendars/.\n"
+        "#\n"
+        "# [calendars]\n"
+        "# [[synced]]\n"
+        f"# path = {paths.calendars_dir}/*\n"
+        "# type = discover\n"
+        "# readonly = True\n"
+        "#\n"
+        "# [locale]\n"
+        "# timeformat = %H:%M\n"
+        "# dateformat = %Y-%m-%d\n"
+        "# longdateformat = %Y-%m-%d\n"
+        "# datetimeformat = %Y-%m-%d %H:%M\n"
+        "# longdatetimeformat = %Y-%m-%d %H:%M\n"
+        "# firstweekday = 0\n"
+    )
+    khard_tpl = (
+        "# MyPAI optional read-only khard configuration ($LIFEOS_CWD/PIM/config/khard.conf)\n"
+        "# Uncomment once pimsync populates $LIFEOS_CWD/PIM/contacts/.\n"
+        "#\n"
+        "# [addressbooks]\n"
+        "# [[synced]]\n"
+        f"# path = {paths.contacts_dir}/default\n"
+        "#\n"
+        "# [general]\n"
+        "# default_action = list\n"
+        "# show_nicknames = yes\n"
+    )
+    return {
+        paths.himalaya_conf: himalaya_tpl,
+        paths.pimsync_conf: pimsync_tpl,
+        paths.khal_conf: khal_tpl,
+        paths.khard_conf: khard_tpl,
+    }
+
+
+def _chmod_strict(path: Path, mode: int) -> None:
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
+
+
+def cmd_init_templates(
+    *,
+    paths: PimPaths,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Create ``$LIFEOS_CWD/PIM/`` dirs (0700) and commented read-only config templates (0600)."""
+    for directory in (
+        paths.root,
+        paths.config_dir,
+        paths.status_dir,
+        paths.state_dir,
+        paths.calendars_dir,
+        paths.contacts_dir,
+    ):
+        directory.mkdir(parents=True, exist_ok=True)
+        _chmod_strict(directory, 0o700)
+
+    written: list[str] = []
+    skipped: list[str] = []
+    for target, content in _render_starter_templates(paths).items():
+        if target.exists() and not force:
+            skipped.append(str(target))
+            continue
+        target.write_text(content, encoding="utf-8")
+        _chmod_strict(target, 0o600)
+        written.append(str(target))
+
+    return {
+        "ok": True,
+        "pim_root": str(paths.root),
+        "config_dir": str(paths.config_dir),
+        "forced": force,
+        "written": written,
+        "skipped": skipped,
+    }
+
+
+def _default_doctor_http_get(
+    url: str,
+    headers: Mapping[str, str],
+    timeout_s: float,
+) -> tuple[int, dict[str, Any] | None]:
+    with httpx.Client(timeout=timeout_s) as client:
+        resp = client.get(url, headers=dict(headers))
+    payload: dict[str, Any] | None = None
+    try:
+        parsed = resp.json()
+        if isinstance(parsed, dict):
+            payload = parsed
+    except Exception:
+        payload = None
+    return int(resp.status_code), payload
+
+
+def _parse_iso_ts(raw: Any) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+
+def cmd_doctor(
+    *,
+    paths: PimPaths,
+    env: Mapping[str, str],
+    which: WhichFn = shutil.which,
+    http_get: DoctorHttpGetFn = _default_doctor_http_get,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Deterministic zero-secret PIM health check (binaries, configs, secrets, snapshot, gateway)."""
+    ref_now = now or datetime.now(timezone.utc)
+    status = cmd_status(paths=paths, which=which)
+    checks: list[dict[str, Any]] = []
+
+    # 1. Host binaries
+    for binary in ("himalaya", "pimsync", "khal", "khard"):
+        bin_path = status["binaries"].get(binary)
+        is_optional = binary == "khard"
+        if bin_path:
+            checks.append({"name": f"bin:{binary}", "status": "ok", "detail": bin_path})
+        else:
+            checks.append(
+                {
+                    "name": f"bin:{binary}",
+                    "status": "warn" if is_optional else "fail",
+                    "detail": "not found in PATH",
+                }
+            )
+
+    # 2. Config files, permissions, and pimsync read-only policy
+    config_details: dict[str, dict[str, Any]] = {}
+    for domain, cfg_path in (
+        ("mail", paths.himalaya_conf),
+        ("sync", paths.pimsync_conf),
+        ("calendar", paths.khal_conf),
+        ("contacts", paths.khard_conf),
+    ):
+        exists = cfg_path.is_file()
+        configured = _config_file_configured(cfg_path)
+        perm_ok = True
+        mode_octal: str | None = None
+        if exists:
+            try:
+                mode = cfg_path.stat().st_mode & 0o777
+                mode_octal = oct(mode)
+                perm_ok = (mode & 0o077) == 0
+            except OSError:
+                perm_ok = False
+        ro_valid: bool | None = None
+        ro_errors: list[str] = []
+        if domain == "sync" and configured:
+            ro_valid, ro_errors = validate_pimsync_config_read_only(cfg_path)
+
+        config_details[domain] = {
+            "path": str(cfg_path),
+            "exists": exists,
+            "configured": configured,
+            "mode": mode_octal,
+            "permissions_ok": perm_ok,
+            **(
+                {"read_only_valid": ro_valid, "read_only_errors": ro_errors}
+                if domain == "sync"
+                else {}
+            ),
+        }
+
+        if domain == "sync" and configured and not ro_valid:
+            checks.append(
+                {
+                    "name": f"config:{domain}",
+                    "status": "fail",
+                    "detail": "; ".join(ro_errors) or "pimsync.conf read_only policy failed",
+                }
+            )
+        elif configured and not perm_ok:
+            checks.append(
+                {
+                    "name": f"config:{domain}",
+                    "status": "warn",
+                    "detail": f"configured but overly permissive mode {mode_octal} (expected 0600)",
+                }
+            )
+        elif configured:
+            checks.append(
+                {
+                    "name": f"config:{domain}",
+                    "status": "ok",
+                    "detail": f"configured ({cfg_path.name})",
+                }
+            )
+        else:
+            checks.append(
+                {
+                    "name": f"config:{domain}",
+                    "status": "warn",
+                    "detail": "template only"
+                    if exists
+                    else "missing (run `local-pim init-templates`)",
+                }
+            )
+
+    # 3. KeePassXC secret env vars (strictly boolean presence — NEVER values or lengths)
+    secrets_presence: dict[str, bool] = {}
+    for var_name in PIM_SECRET_ENV_VARS:
+        present = bool((env.get(var_name) or "").strip())
+        secrets_presence[var_name] = present
+        checks.append(
+            {
+                "name": f"secret:{var_name}",
+                "status": "ok" if present else "warn",
+                "detail": "present in env" if present else "not set in current env",
+            }
+        )
+
+    # 4. Latest snapshot ($LIFEOS_CWD/PIM/state/latest.json)
+    snap_info: dict[str, Any] = {
+        "path": str(paths.latest_snapshot),
+        "exists": paths.latest_snapshot.is_file(),
+        "valid": False,
+        "age_seconds": None,
+        "counts": {},
+    }
+    if not paths.latest_snapshot.is_file():
+        checks.append(
+            {
+                "name": "snapshot:latest",
+                "status": "warn",
+                "detail": "not generated yet (run `local-pim snapshot`)",
+            }
+        )
+    else:
+        snap = _load_cached_snapshot(paths.latest_snapshot)
+        if snap is None:
+            checks.append(
+                {
+                    "name": "snapshot:latest",
+                    "status": "fail",
+                    "detail": f"unreadable or invalid JSON at {paths.latest_snapshot}",
+                }
+            )
+        else:
+            snap_info["valid"] = True
+            gen_dt = _parse_iso_ts(snap.get("generated_at"))
+            age_s = max(0, int((ref_now - gen_dt).total_seconds())) if gen_dt else None
+            cal_raw = snap.get("calendar")
+            cal: dict[str, Any] = cal_raw if isinstance(cal_raw, dict) else {}
+            mail_raw = snap.get("mail")
+            mail: dict[str, Any] = mail_raw if isinstance(mail_raw, dict) else {}
+            contacts_raw = snap.get("contacts")
+            contacts: dict[str, Any] = contacts_raw if isinstance(contacts_raw, dict) else {}
+            counts = {
+                "today_events": len(cal.get("today") or [])
+                if isinstance(cal.get("today"), list)
+                else 0,
+                "upcoming_events": len(cal.get("upcoming") or [])
+                if isinstance(cal.get("upcoming"), list)
+                else 0,
+                "mail_envelopes": len(mail.get("envelopes") or [])
+                if isinstance(mail.get("envelopes"), list)
+                else 0,
+                "unread_mail": int(mail.get("unread_count") or 0),
+                "contacts": int(contacts.get("count") or 0),
+            }
+            snap_info["age_seconds"] = age_s
+            snap_info["counts"] = counts
+            checks.append(
+                {
+                    "name": "snapshot:latest",
+                    "status": "ok",
+                    "detail": (
+                        f"age={age_s}s events={counts['today_events']}/{counts['upcoming_events']} "
+                        f"mail={counts['mail_envelopes']} (unread={counts['unread_mail']})"
+                    ),
+                }
+            )
+
+    # 5. Gateway /v1/pim/summary reachability
+    gw_url = f"{resolve_gateway_url(env=env)}/v1/pim/summary"
+    gw_headers: dict[str, str] = {}
+    gw_token = resolve_gateway_token(env=env)
+    if gw_token:
+        gw_headers["Authorization"] = f"Bearer {gw_token}"
+    gateway_info: dict[str, Any] = {
+        "url": gw_url,
+        "reachable": False,
+        "status_code": None,
+        "configured": None,
+        "error": None,
+    }
+    try:
+        code, payload = http_get(gw_url, gw_headers, PIM_DOCTOR_HTTP_TIMEOUT_SECONDS)
+        gateway_info["status_code"] = code
+        if code == 200 and isinstance(payload, dict):
+            gateway_info["reachable"] = True
+            gateway_info["configured"] = bool(payload.get("configured", False))
+            checks.append(
+                {
+                    "name": "gateway:pim_summary",
+                    "status": "ok",
+                    "detail": f"HTTP 200 (configured={gateway_info['configured']})",
+                }
+            )
+        elif code in (401, 403):
+            gateway_info["reachable"] = True
+            gateway_info["error"] = f"HTTP {code} (missing/invalid Bearer token)"
+            checks.append(
+                {
+                    "name": "gateway:pim_summary",
+                    "status": "warn",
+                    "detail": gateway_info["error"],
+                }
+            )
+        else:
+            gateway_info["error"] = f"HTTP {code}"
+            checks.append(
+                {
+                    "name": "gateway:pim_summary",
+                    "status": "warn",
+                    "detail": f"unexpected HTTP {code}",
+                }
+            )
+    except Exception as exc:
+        gateway_info["error"] = str(exc)[:180]
+        checks.append(
+            {
+                "name": "gateway:pim_summary",
+                "status": "warn",
+                "detail": f"unreachable ({gateway_info['error']})",
+            }
+        )
+
+    fail_count = sum(1 for c in checks if c["status"] == "fail")
+    warn_count = sum(1 for c in checks if c["status"] == "warn")
+    return {
+        "ok": fail_count == 0,
+        "read_only": True,
+        "pim_root": str(paths.root),
+        "configured": status["configured"],
+        "fail_count": fail_count,
+        "warn_count": warn_count,
+        "binaries": status["binaries"],
+        "configs": config_details,
+        "secrets": secrets_presence,
+        "snapshot": snap_info,
+        "gateway": gateway_info,
+        "checks": checks,
+    }
+
+
+def _format_human_init_templates(data: dict[str, Any]) -> str:
+    lines = [f"PIM config directory: {data['config_dir']} (0700)"]
+    for p in data.get("written") or []:
+        lines.append(f"  + wrote {p} (0600)")
+    for p in data.get("skipped") or []:
+        lines.append(f"  = skipped existing {p} (use --force to overwrite)")
+    lines.append(
+        "Next: uncomment and populate provider settings, add KeePassXC entries "
+        "(PIM_IMAP_PASSWORD / PIM_CALDAV_PASSWORD / PIM_CARDDAV_PASSWORD), "
+        "then run `local-pim doctor`."
+    )
+    return "\n".join(lines)
+
+
+def _format_human_doctor(data: dict[str, Any]) -> str:
+    badge = "PASS" if data["ok"] else "FAIL"
+    lines = [
+        f"local-pim doctor [{badge}] root={data['pim_root']} "
+        f"(configured={'yes' if data['configured'] else 'no'}, "
+        f"fails={data['fail_count']}, warns={data['warn_count']})"
+    ]
+    for chk in data.get("checks") or []:
+        tag = str(chk["status"]).upper().ljust(4)
+        lines.append(f"  [{tag}] {chk['name']}: {chk['detail']}")
+    return "\n".join(lines)
+
+
 def _format_human_status(data: dict[str, Any]) -> str:
     lines = [
         f"Local PIM configured: {'yes' if data['configured'] else 'no'} (root: {data['pim_root']})"
@@ -1378,6 +1851,19 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_status = sub.add_parser("status", help="Inspect PIM config and binary availability")
     p_status.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    p_init = sub.add_parser(
+        "init-templates",
+        help="Write commented read-only starter templates to $LIFEOS_CWD/PIM/config/",
+    )
+    p_init.add_argument("--force", action="store_true", help="Overwrite existing config files")
+    p_init.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    p_doctor = sub.add_parser(
+        "doctor",
+        help="Run zero-secret PIM health check (binaries, configs, secrets, snapshot, gateway)",
+    )
+    p_doctor.add_argument("--json", action="store_true", help="Emit JSON output")
 
     p_sync = sub.add_parser("sync", help="Run read-only pimsync pull sync")
     p_sync.add_argument("--dry-run", action="store_true", help="Pass -n to pimsync sync")
@@ -1492,6 +1978,7 @@ def main(
     env: Mapping[str, str] | None = None,
     runner: SubprocessRunner = subprocess.run,
     which: WhichFn = shutil.which,
+    http_get: DoctorHttpGetFn = _default_doctor_http_get,
 ) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     effective_env = os.environ if env is None else env
@@ -1520,6 +2007,20 @@ def main(
             res = cmd_status(paths=paths, which=which)
             print(json.dumps(res, ensure_ascii=False) if use_json else _format_human_status(res))
             return 0
+
+        if args.command == "init-templates":
+            res = cmd_init_templates(paths=paths, force=bool(args.force))
+            print(
+                json.dumps(res, ensure_ascii=False)
+                if use_json
+                else _format_human_init_templates(res)
+            )
+            return 0
+
+        if args.command == "doctor":
+            res = cmd_doctor(paths=paths, env=effective_env, which=which, http_get=http_get)
+            print(json.dumps(res, ensure_ascii=False) if use_json else _format_human_doctor(res))
+            return 0 if res["ok"] else 1
 
         if args.command == "sync":
             res = cmd_sync(

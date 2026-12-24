@@ -1,4 +1,5 @@
 <script lang="ts">
+  import mypaiLogo from '../assets/mypai.svg';
   import { appStore } from '../lib/store.svelte';
   import { deriveSessionsPillState } from '../lib/telemetry';
   import { themeStore, type ColorSchemePreference } from '../lib/theme.svelte';
@@ -125,11 +126,13 @@
         }}
         class="flex items-center gap-2 rounded-lg px-1.5 py-1 text-slate-900 transition hover:bg-slate-100 dark:text-slate-100 dark:hover:bg-slate-800/70"
       >
-        <span
-          class="flex h-7 w-7 items-center justify-center rounded-lg bg-gradient-to-br from-sky-500 to-indigo-600 text-xs font-bold tracking-tight text-white shadow-sm"
-        >
-          MP
-        </span>
+        <img
+          src={mypaiLogo}
+          alt=""
+          width="28"
+          height="28"
+          class="h-7 w-7 rounded-lg shadow-sm"
+        />
         <span class="hidden text-sm font-semibold tracking-tight sm:inline">MyPAI</span>
       </a>
 

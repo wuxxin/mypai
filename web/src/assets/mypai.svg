@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="mypai-bg" x1="6" y1="6" x2="58" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#082f49"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#mypai-bg)"/>
+  <rect x="3" y="3" width="58" height="58" rx="14" stroke="#38bdf8" stroke-opacity="0.3" stroke-width="1.5"/>
+  <circle cx="32" cy="32" r="19" stroke="#38bdf8" stroke-width="4"/>
+  <circle cx="32" cy="32" r="6.5" fill="#f8fafc"/>
+  <circle cx="45.5" cy="18.5" r="5.2" fill="#34d399" stroke="#0f172a" stroke-width="2.2"/>
+</svg>

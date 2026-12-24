@@ -738,6 +738,67 @@ class BoardDedupProposal(BaseModel):
     ask_id: str | None = None
 
 
+SlashCommandSurface = Literal["signal", "ui", "tty"]
+
+
+def _default_slash_surfaces() -> list[SlashCommandSurface]:
+    return ["signal", "ui", "tty"]
+
+
+class SlashCommandSpec(BaseModel):
+    """Metadata descriptor for one unified Gateway slash command."""
+
+    name: str = Field(min_length=2, max_length=64)
+    aliases: list[str] = Field(default_factory=list)
+    usage: str = Field(min_length=2, max_length=200)
+    summary: str = Field(min_length=1, max_length=300)
+    category: str = Field(min_length=1, max_length=64)
+    surfaces: list[SlashCommandSurface] = Field(default_factory=_default_slash_surfaces)
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned.startswith("/") or len(cleaned) < 2:
+            raise ValueError("SlashCommandSpec.name must start with '/'")
+        return cleaned
+
+    @field_validator("aliases")
+    @classmethod
+    def _validate_aliases(cls, v: list[str]) -> list[str]:
+        out: list[str] = []
+        for alias in v:
+            cleaned = str(alias).strip()
+            if not cleaned.startswith("/") or len(cleaned) < 2:
+                raise ValueError("Each slash command alias must start with '/'")
+            out.append(cleaned)
+        return out
+
+
+class SessionSteerRequest(BaseModel):
+    """Explicit one-shot Principal steering payload for ``POST /ui/sessions/steer``."""
+
+    target: str = Field(min_length=1, max_length=128)
+    message: str = Field(min_length=1, max_length=4000)
+    mode: Literal["steer", "follow_up"] = "steer"
+
+    @field_validator("target")
+    @classmethod
+    def _normalize_target(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("target must not be blank")
+        return cleaned
+
+    @field_validator("message")
+    @classmethod
+    def _normalize_message(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("message must not be blank")
+        return cleaned
+
+
 def resolve_caller_meta(
     request: Request,
     *,

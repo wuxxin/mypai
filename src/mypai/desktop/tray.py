@@ -42,9 +42,9 @@ SNI_WATCHER_MATCH_RULE = (
 TrayVisualState = Literal["idle", "attention_pending", "urgent", "dnd", "recording"]
 RoutingMode = Literal["auto", "desktop", "mobile", "dnd"]
 
-# Monochrome Freedesktop/Adwaita -symbolic icon names verified in Adwaita icon theme
+# Monochrome Freedesktop/Adwaita -symbolic icon names (mypai-symbolic installed to hicolor)
 TRAY_STATE_ICONS: dict[TrayVisualState, str] = {
-    "idle": "radio-symbolic",
+    "idle": "mypai-symbolic",
     "attention_pending": "mail-unread-symbolic",
     "urgent": "dialog-warning-symbolic",
     "dnd": "notifications-disabled-symbolic",
@@ -223,7 +223,7 @@ def build_menu_items(state: TrayState) -> list[tuple[int, dict[str, Any]]]:
                 "visible": True,
                 "icon-name": "dialog-warning-symbolic"
                 if state.urgent_count > 0
-                else ("mail-unread-symbolic" if state.attention_count > 0 else "radio-symbolic"),
+                else ("mail-unread-symbolic" if state.attention_count > 0 else "mypai-symbolic"),
             },
         ),
         (

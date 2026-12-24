@@ -163,6 +163,8 @@ services:
         - lifeos
       extra:
         - ~/device:device
+    env:
+      MYPAI_PRICING_CONFIG: $HOME/.config/mypai/pricing.yml
     secrets:
       GH_TOKEN: null
       HF_TOKEN: null
@@ -434,6 +436,7 @@ hooks:
     - 'SRC="${LAUNCHER_INSTALL_SOURCE:-.}"; if ! ([ -d "${SRC}/web-dist" ] && [ -d "${SRC}/wrappers" ]); then if [ -d "${SRC}/tools/diff-renderer" ]; then rm -rf "$HOME/.local/share/mypai/diff-renderer" && mkdir -p "$HOME/.local/share/mypai/diff-renderer" && for f in package.json bun.lock render.ts; do cp -f "${SRC}/tools/diff-renderer/$f" "$HOME/.local/share/mypai/diff-renderer/$f"; done && if command -v bun >/dev/null 2>&1; then (cd "$HOME/.local/share/mypai/diff-renderer" && bun install --frozen-lockfile); fi; fi; fi'
     - 'SRC="${LAUNCHER_INSTALL_SOURCE:-.}"; if [ ! -d "${SRC}/web-dist" ] && [ -d "${SRC}/web" ]; then command -v bun >/dev/null 2>&1 || { echo "Error: bun is required to build web-dist from source" >&2; exit 1; }; stage="$HOME/.local/share/mypai/.web-build" && rm -rf "$stage" "$HOME/.local/share/mypai/web-dist" && mkdir -p "$stage" && for f in package.json bun.lock index.html svelte.config.js tsconfig.json vite.config.ts; do cp -f "${SRC}/web/$f" "$stage/$f"; done && cp -rf "${SRC}/web/src" "$stage/src" && (cd "$stage" && bun install --frozen-lockfile && bun run build) && cp -rf "$stage/dist" "$HOME/.local/share/mypai/web-dist" && rm -rf "$stage"; fi'
     - 'SRC="${LAUNCHER_INSTALL_SOURCE:-.}"; if ! ([ -d "${SRC}/web-dist" ] && [ -d "${SRC}/wrappers" ]); then cp -f "${SRC}/bin/codex-shim" "$HOME/.local/bin/codex" && chmod +x "$HOME/.local/bin/codex" && for s in omp agy lifeos omp-call agy-call agy-hook llm-call local-media local-pim render-diff-html board-stage lifeos-signal-harvest mypai-desktop-bridge mypai-dbus-secrets-proxy mypai-ui-open mypai-attention mypai-capture mypai-feedback mypai-hotkey-setup signal-ctl principal-chat principal-inform principal-approval principal-ask; do cp -f "${SRC}/bin/$s" "$HOME/.local/bin/$s" && chmod +x "$HOME/.local/bin/$s"; done; fi'
+    - 'SRC="${LAUNCHER_INSTALL_SOURCE:-.}"; if [ -f "${SRC}/assets/icons/mypai.svg" ]; then mkdir -p "$HOME/.local/share/icons/hicolor/scalable/apps" "$HOME/.local/share/icons/hicolor/scalable/status" && cp -f "${SRC}/assets/icons/mypai.svg" "$HOME/.local/share/icons/hicolor/scalable/apps/mypai.svg" && if [ -f "${SRC}/assets/icons/mypai-symbolic.svg" ]; then cp -f "${SRC}/assets/icons/mypai-symbolic.svg" "$HOME/.local/share/icons/hicolor/scalable/status/mypai-symbolic.svg"; fi && if command -v gtk-update-icon-cache >/dev/null 2>&1; then gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor" >/dev/null 2>&1 || true; fi; fi'
   uninstall:
     - 'rm -f "$HOME/.local/bin/"{claude,codex,omp,agy,lifeos,omp-call,agy-call,agy-hook,agy-telemetry-hook,llm-call,llm-judge,local-media,local-pim,render-diff-html,board-stage,lifeos-signal-harvest,lifeos-state-prune,local-tools-mcp,peers-mcp,mypai-gateway,mypai-principal-gateway,mypai-desktop-bridge,mypai-dbus-secrets-proxy,mypai-ui-open,mypai-feedback,principal-mcp,principal-chat,principal-inform,principal-approval,principal-ask,principal-mood,workflow-mcp,workflow-approval,workflow-inform}'
     - 'rm -rf "$HOME/.local/share/mypai/src" "$HOME/.local/share/mypai/diff-renderer" "$HOME/.local/share/mypai/web-dist" "$OMP_PYTHON_VENV"'
@@ -462,6 +465,7 @@ hooks:
     - 'SRC="${LAUNCHER_INSTALL_SOURCE:-.}"; if ! ([ -d "${SRC}/web-dist" ] && [ -d "${SRC}/wrappers" ]); then if [ -d "${SRC}/tools/diff-renderer" ]; then rm -rf "$HOME/.local/share/mypai/diff-renderer" && mkdir -p "$HOME/.local/share/mypai/diff-renderer" && for f in package.json bun.lock render.ts; do cp -f "${SRC}/tools/diff-renderer/$f" "$HOME/.local/share/mypai/diff-renderer/$f"; done && if command -v bun >/dev/null 2>&1; then (cd "$HOME/.local/share/mypai/diff-renderer" && bun install --frozen-lockfile); fi; fi; fi'
     - 'SRC="${LAUNCHER_INSTALL_SOURCE:-.}"; if [ ! -d "${SRC}/web-dist" ] && [ -d "${SRC}/web" ]; then command -v bun >/dev/null 2>&1 || { echo "Error: bun is required to build web-dist from source" >&2; exit 1; }; stage="$HOME/.local/share/mypai/.web-build" && rm -rf "$stage" "$HOME/.local/share/mypai/web-dist" && mkdir -p "$stage" && for f in package.json bun.lock index.html svelte.config.js tsconfig.json vite.config.ts; do cp -f "${SRC}/web/$f" "$stage/$f"; done && cp -rf "${SRC}/web/src" "$stage/src" && (cd "$stage" && bun install --frozen-lockfile && bun run build) && cp -rf "$stage/dist" "$HOME/.local/share/mypai/web-dist" && rm -rf "$stage"; fi'
     - 'if [ -f "${LAUNCHER_INSTALL_SOURCE:-.}/config/gateway.yml" ]; then cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/config/gateway.yml" "$HOME/.config/mypai/gateway.yml"; fi'
+    - 'if [ -f "${LAUNCHER_INSTALL_SOURCE:-.}/config/pricing.yml" ]; then cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/config/pricing.yml" "$HOME/.config/mypai/pricing.yml"; fi'
     - 'if [ -f "${LAUNCHER_INSTALL_SOURCE:-.}/workflows/dagu/config.yaml" ]; then cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/workflows/dagu/config.yaml" "$HOME/.config/dagu/config.yaml"; fi'
     - 'if [ -f "${LAUNCHER_INSTALL_SOURCE:-.}/workflows/dagu/base.yaml" ]; then cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/workflows/dagu/base.yaml" "$HOME/.config/dagu/base.yaml"; fi'
     - 'if [ -d "${LAUNCHER_INSTALL_SOURCE:-.}/workflows/dagu/dags" ]; then rm -rf "$HOME/.config/dagu/dags" && mkdir -p "$HOME/.config/dagu/dags" && cp -rf "${LAUNCHER_INSTALL_SOURCE:-.}/workflows/dagu/dags/." "$HOME/.config/dagu/dags/"; fi'
@@ -494,7 +498,7 @@ desktop:
     comment: "Open the MyPAI Principal Gateway Control Plane (:22085/ui)"
     exec: "${LAUNCHER_BIN_DIR}/mypai-ui-open"
     try_exec: "${LAUNCHER_BIN_DIR}/mypai-ui-open"
-    icon: preferences-system
+    icon: mypai
     categories: "Utility;System;"
     terminal: false
     startup_notify: false

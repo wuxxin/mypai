@@ -1,0 +1,53 @@
+schema_version: 1
+updated_at: "2026-12-24"
+stale_after_days: 90
+source_urls:
+  gemini_api: "https://ai.google.dev/gemini-api/docs/pricing"
+  deepseek_api: "https://api-docs.deepseek.com/quick_start/pricing"
+# Rates in USD per 1,000,000 tokens
+local_services:
+  chat:      { reference: "deepseek-flash", input: 0.30, cache_read: 0.006, cache_write: 0.0, output: 1.20 }
+  tiny:      { reference: "igpu-tiny",      input: 0.05, cache_read: 0.001, cache_write: 0.0, output: 0.15 }
+  fim:       { reference: "igpu-fim",       input: 0.03, cache_read: 0.001, cache_write: 0.0, output: 0.10 }
+  embedding: { reference: "gemini-embed",   input: 0.15, cache_read: 0.0,   cache_write: 0.0, output: 0.00 }
+  rerank:    { reference: "rerank-ref",     input: 0.15, cache_read: 0.0,   cache_write: 0.0, output: 0.00 }
+  image:     { reference: "gemini-image",   input: 0.50, cache_read: 0.0,   cache_write: 0.0, output: 60.00 }
+  tts:       { reference: "gemini-tts",     input: 1.00, cache_read: 0.0,   cache_write: 0.0, output: 20.00 }
+  stt:       { reference: "whisper-ref",    input: 0.00, cache_read: 0.0,   cache_write: 0.0, output: 30.00 }
+cloud_models:
+  - match: "gemini-4-neon*"
+    reference: "gemini-pro-api"
+    input: 1.25
+    cache_read: 0.3125
+    cache_write: 0.0
+    output: 10.00
+  - match: "gemini-pro*"
+    reference: "gemini-pro-api"
+    input: 1.25
+    cache_read: 0.3125
+    cache_write: 0.0
+    output: 10.00
+  - match: "gemini-4-hydrogen*"
+    reference: "gemini-flash-api"
+    input: 0.30
+    cache_read: 0.075
+    cache_write: 0.0
+    output: 2.50
+  - match: "gemini-helium*"
+    reference: "gemini-flash-api"
+    input: 0.30
+    cache_read: 0.075
+    cache_write: 0.0
+    output: 2.50
+  - match: "gemini-flash-lite*"
+    reference: "gemini-flash-lite-api"
+    input: 0.10
+    cache_read: 0.025
+    cache_write: 0.0
+    output: 0.40
+  - match: "gemini-flash*"
+    reference: "gemini-flash-api"
+    input: 0.30
+    cache_read: 0.075
+    cache_write: 0.0
+    output: 2.50
