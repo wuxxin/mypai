@@ -26,6 +26,17 @@ from mypai.defaults import (
 
 RESOLVED_MODEL_HEADER = "X-MyPAI-Resolved-Model"
 
+# Verified Dagu v2.31.1 numeric run/step status codes (from /dagu/api/v1/openapi.json)
+DAGU_STATUS_NOT_STARTED = 0
+DAGU_STATUS_RUNNING = 1
+DAGU_STATUS_FAILED = 2
+DAGU_STATUS_ABORTED = 3
+DAGU_STATUS_SUCCESS = 4
+DAGU_STATUS_QUEUED = 5
+DAGU_STATUS_PARTIAL_SUCCESS = 6
+DAGU_STATUS_WAITING = 7
+DAGU_STATUS_REJECTED = 8
+
 
 def strip_code_fence(text: str) -> str:
     """Remove a single outer Markdown code fence (if present) and trim whitespace."""
@@ -544,16 +555,13 @@ class DaguClient(_AsyncHttpBase):
         step_name: str,
         *,
         inputs: Mapping[str, Any] | None = None,
-        attempt_id: str | None = None,
     ) -> httpx.Response:
         enc_name = quote(name.strip(), safe="")
         enc_run = quote(run_id.strip(), safe="")
         enc_step = quote(step_name.strip(), safe="")
         body: dict[str, Any] = {}
         if inputs is not None:
-            body["inputs"] = dict(inputs)
-        if attempt_id:
-            body["attemptId"] = attempt_id
+            body["inputs"] = {str(k): str(v) for k, v in inputs.items()}
         return await self.request(
             "POST",
             f"api/v1/dag-runs/{enc_name}/{enc_run}/steps/{enc_step}/approve",
@@ -567,14 +575,11 @@ class DaguClient(_AsyncHttpBase):
         step_name: str,
         *,
         reason: str = "",
-        attempt_id: str | None = None,
     ) -> httpx.Response:
         enc_name = quote(name.strip(), safe="")
         enc_run = quote(run_id.strip(), safe="")
         enc_step = quote(step_name.strip(), safe="")
         body: dict[str, Any] = {"reason": reason} if reason else {}
-        if attempt_id:
-            body["attemptId"] = attempt_id
         return await self.request(
             "POST",
             f"api/v1/dag-runs/{enc_name}/{enc_run}/steps/{enc_step}/reject",
@@ -589,22 +594,72 @@ class DaguClient(_AsyncHttpBase):
         *,
         feedback: str = "",
         inputs: Mapping[str, Any] | None = None,
-        attempt_id: str | None = None,
     ) -> httpx.Response:
         enc_name = quote(name.strip(), safe="")
         enc_run = quote(run_id.strip(), safe="")
         enc_step = quote(step_name.strip(), safe="")
-        body: dict[str, Any] = {}
-        if feedback:
-            body["feedback"] = feedback
-        if inputs is not None:
-            body["inputs"] = dict(inputs)
-        if attempt_id:
-            body["attemptId"] = attempt_id
+        merged_inputs: dict[str, str] = (
+            {str(k): str(v) for k, v in inputs.items()} if inputs is not None else {}
+        )
+        if feedback and "feedback" not in merged_inputs:
+            merged_inputs["feedback"] = feedback
+        body: dict[str, Any] = {"inputs": merged_inputs} if merged_inputs else {}
         return await self.request(
             "POST",
             f"api/v1/dag-runs/{enc_name}/{enc_run}/steps/{enc_step}/push-back",
             json_body=body,
+        )
+
+    async def complete_human_task(
+        self,
+        name: str,
+        run_id: str,
+        step_id: str,
+        *,
+        inputs: Mapping[str, Any] | None = None,
+    ) -> httpx.Response:
+        """POST ``api/v1/dag-runs/{name}/{dagRunId}/human-tasks/{stepId}/complete``."""
+        enc_name = quote(name.strip(), safe="")
+        enc_run = quote(run_id.strip(), safe="")
+        enc_step = quote(step_id.strip(), safe="")
+        body: dict[str, Any] = dict(inputs) if inputs is not None else {}
+        return await self.request(
+            "POST",
+            f"api/v1/dag-runs/{enc_name}/{enc_run}/human-tasks/{enc_step}/complete",
+            json_body=body,
+        )
+
+    async def push_back_human_task(
+        self,
+        name: str,
+        run_id: str,
+        step_id: str,
+        *,
+        inputs: Mapping[str, Any] | None = None,
+        expected_iteration: int | None = None,
+    ) -> httpx.Response:
+        """POST ``api/v1/dag-runs/{name}/{dagRunId}/human-tasks/{stepId}/push-back``."""
+        enc_name = quote(name.strip(), safe="")
+        enc_run = quote(run_id.strip(), safe="")
+        enc_step = quote(step_id.strip(), safe="")
+        params: dict[str, Any] | None = None
+        if expected_iteration is not None:
+            params = {"expectedIteration": int(expected_iteration)}
+        body: dict[str, Any] = dict(inputs) if inputs is not None else {}
+        return await self.request(
+            "POST",
+            f"api/v1/dag-runs/{enc_name}/{enc_run}/human-tasks/{enc_step}/push-back",
+            json_body=body,
+            params=params,
+        )
+
+    async def resume_human_tasks(self, name: str, run_id: str) -> httpx.Response:
+        """POST ``api/v1/dag-runs/{name}/{dagRunId}/human-tasks/resume``."""
+        enc_name = quote(name.strip(), safe="")
+        enc_run = quote(run_id.strip(), safe="")
+        return await self.request(
+            "POST",
+            f"api/v1/dag-runs/{enc_name}/{enc_run}/human-tasks/resume",
         )
 
     async def get_step_log(
@@ -614,16 +669,29 @@ class DaguClient(_AsyncHttpBase):
         step_name: str,
         *,
         tail: int | None = None,
+        head: int | None = None,
+        offset: int | None = None,
+        limit: int | None = None,
+        stream: str | None = None,
     ) -> dict[str, Any] | None:
+        """GET ``api/v1/dag-runs/{name}/{dagRunId}/steps/{stepName}/log``."""
         enc_name = quote(name.strip(), safe="")
         enc_run = quote(run_id.strip(), safe="")
         enc_step = quote(step_name.strip(), safe="")
         params: dict[str, Any] = {}
         if tail is not None:
             params["tail"] = max(1, int(tail))
+        if head is not None:
+            params["head"] = max(1, int(head))
+        if offset is not None:
+            params["offset"] = max(0, int(offset))
+        if limit is not None:
+            params["limit"] = max(1, int(limit))
+        if stream and stream.strip() in ("stdout", "stderr"):
+            params["stream"] = stream.strip()
         resp = await self.request(
             "GET",
-            f"api/v1/dag-runs/{enc_name}/{enc_run}/logs/steps/{enc_step}",
+            f"api/v1/dag-runs/{enc_name}/{enc_run}/steps/{enc_step}/log",
             params=params or None,
         )
         if resp.status_code == 404:
@@ -634,6 +702,15 @@ class DaguClient(_AsyncHttpBase):
 
 
 __all__ = [
+    "DAGU_STATUS_ABORTED",
+    "DAGU_STATUS_FAILED",
+    "DAGU_STATUS_NOT_STARTED",
+    "DAGU_STATUS_PARTIAL_SUCCESS",
+    "DAGU_STATUS_QUEUED",
+    "DAGU_STATUS_REJECTED",
+    "DAGU_STATUS_RUNNING",
+    "DAGU_STATUS_SUCCESS",
+    "DAGU_STATUS_WAITING",
     "RESOLVED_MODEL_HEADER",
     "DaguClient",
     "GatewayClient",

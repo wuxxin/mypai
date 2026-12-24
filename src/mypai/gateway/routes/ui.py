@@ -17,10 +17,10 @@ from starlette.routing import Route
 
 from mypai.defaults import default_web_dist_dir
 from mypai.gateway.attachments import is_inline_safe_mime
-from mypai.gateway.board import validate_board_artifact_dir
 from mypai.gateway.board_schemas import (
     BoardCardCreateRequest,
     BoardCardPatchRequest,
+    BoardMergeRequest,
     BoardParkRequest,
     BoardPrivacyScopeUpdateRequest,
     BoardPromoteRequest,
@@ -28,7 +28,8 @@ from mypai.gateway.board_schemas import (
     BoardRequestChangesRequest,
 )
 from mypai.gateway.context import UI_SPA_CSP, GatewayContext
-from mypai.gateway.ids import short_handle
+from mypai.gateway.routes.board import serve_evidence_diff_html
+from mypai.gateway.routes.common import NO_STORE_HEADERS, read_json_dict
 from mypai.gateway.routes.principal_io import build_attention_queue, read_approval_plan
 from mypai.gateway.schemas import (
     DeviceActionRequest,
@@ -211,9 +212,10 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
                 status_code=503,
                 headers={"Cache-Control": "no-store"},
             )
-        body, j_err = await _read_json_obj(request)
-        if j_err is not None or body is None:
-            return j_err or JSONResponse({"error": "Invalid JSON body"}, status_code=400)
+        try:
+            body = await read_json_dict(request)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
         try:
             req = DeviceActionRequest.model_validate(body)
         except (ValidationError, ValueError) as exc:
@@ -851,11 +853,9 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
         if err is not None:
             return err
         try:
-            body = await request.json()
-        except Exception:
-            return JSONResponse({"error": "Invalid JSON body"}, status_code=400)
-        if not isinstance(body, dict):
-            return JSONResponse({"error": "JSON body must be an object"}, status_code=400)
+            body = await read_json_dict(request)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
         return await _execute_ui_action(body)
 
     async def ui_presence(request: Request) -> Response:
@@ -863,11 +863,9 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
         if err is not None:
             return err
         try:
-            body = await request.json()
-        except Exception:
-            return JSONResponse({"error": "Invalid JSON body"}, status_code=400)
-        if not isinstance(body, dict):
-            return JSONResponse({"error": "JSON body must be an object"}, status_code=400)
+            body = await read_json_dict(request)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
         return await _execute_ui_action({"action": "set_dnd", **body})
 
     async def dagu_proxy_handler(request: Request) -> Response:
@@ -897,22 +895,6 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
             else:
                 status_code = 422
         return JSONResponse({"error": str(exc)}, status_code=status_code)
-
-    async def _read_json_obj(
-        request: Request, *, allow_empty: bool = False
-    ) -> tuple[dict[str, Any] | None, JSONResponse | None]:
-        raw_bytes = await request.body()
-        if not raw_bytes.strip():
-            if allow_empty:
-                return {}, None
-            return None, JSONResponse({"error": "Invalid JSON body"}, status_code=400)
-        try:
-            body = json.loads(raw_bytes.decode("utf-8"))
-        except Exception:
-            return None, JSONResponse({"error": "Invalid JSON body"}, status_code=400)
-        if not isinstance(body, dict):
-            return None, JSONResponse({"error": "JSON body must be an object"}, status_code=400)
-        return body, None
 
     async def _after_board_mutation(
         action: str, summary: str, payload: dict[str, Any] | None = None
@@ -977,9 +959,10 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
         board, b_err = _board_service()
         if b_err is not None:
             return b_err
-        body, j_err = await _read_json_obj(request)
-        if j_err is not None or body is None:
-            return j_err or JSONResponse({"error": "Invalid JSON body"}, status_code=400)
+        try:
+            body = await read_json_dict(request)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
         try:
             req = BoardCardCreateRequest.model_validate(body)
         except (ValidationError, ValueError) as exc:
@@ -1022,9 +1005,10 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
         board, b_err = _board_service()
         if b_err is not None:
             return b_err
-        body, j_err = await _read_json_obj(request)
-        if j_err is not None or body is None:
-            return j_err or JSONResponse({"error": "Invalid JSON body"}, status_code=400)
+        try:
+            body = await read_json_dict(request)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
         try:
             req = BoardCardPatchRequest.model_validate(body)
         except (ValidationError, ValueError) as exc:
@@ -1069,9 +1053,10 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
         board, b_err = _board_service()
         if b_err is not None:
             return b_err
-        body, j_err = await _read_json_obj(request, allow_empty=True)
-        if j_err is not None or body is None:
-            return j_err or JSONResponse({"error": "Invalid JSON body"}, status_code=400)
+        try:
+            body = await read_json_dict(request, allow_empty=True)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
         try:
             req = BoardPromoteRequest.model_validate(body)
         except (ValidationError, ValueError) as exc:
@@ -1133,9 +1118,10 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
         board, b_err = _board_service()
         if b_err is not None:
             return b_err
-        body, j_err = await _read_json_obj(request)
-        if j_err is not None or body is None:
-            return j_err or JSONResponse({"error": "Invalid JSON body"}, status_code=400)
+        try:
+            body = await read_json_dict(request)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
         try:
             req = BoardRequestChangesRequest.model_validate(body)
         except (ValidationError, ValueError) as exc:
@@ -1178,9 +1164,10 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
         board, b_err = _board_service()
         if b_err is not None:
             return b_err
-        body, j_err = await _read_json_obj(request, allow_empty=True)
-        if j_err is not None or body is None:
-            return j_err or JSONResponse({"error": "Invalid JSON body"}, status_code=400)
+        try:
+            body = await read_json_dict(request, allow_empty=True)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
         try:
             req = BoardParkRequest.model_validate(body)
         except (ValidationError, ValueError) as exc:
@@ -1223,9 +1210,10 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
         board, b_err = _board_service()
         if b_err is not None:
             return b_err
-        body, j_err = await _read_json_obj(request)
-        if j_err is not None or body is None:
-            return j_err or JSONResponse({"error": "Invalid JSON body"}, status_code=400)
+        try:
+            body = await read_json_dict(request)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
         try:
             req = BoardPrivacyScopeUpdateRequest.model_validate(body)
         except (ValidationError, ValueError) as exc:
@@ -1249,9 +1237,10 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
         board, b_err = _board_service()
         if b_err is not None:
             return b_err
-        body, j_err = await _read_json_obj(request)
-        if j_err is not None or body is None:
-            return j_err or JSONResponse({"error": "Invalid JSON body"}, status_code=400)
+        try:
+            body = await read_json_dict(request)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
         try:
             req = BoardReorderRequest.model_validate(body)
         except (ValidationError, ValueError) as exc:
@@ -1285,107 +1274,110 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
         )
         return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 
+    async def ui_board_merge_card(request: Request) -> Response:
+        _session, err = await ctx.require_ui_mutation(request)
+        if err is not None:
+            return err
+        board, b_err = _board_service()
+        if b_err is not None:
+            return b_err
+        try:
+            body = await read_json_dict(request)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        try:
+            req = BoardMergeRequest.model_validate(body)
+        except (ValidationError, ValueError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=422)
+        target_id = str(request.path_params["card_id"])
+        try:
+            card = await board.merge_cards(req.source_id, target_id, actor="principal")
+        except Exception as exc:
+            return _board_error_response(exc)
+        await _after_board_mutation(
+            "board_merge",
+            f"merged board card {req.source_id} into {card.get('id', target_id)}",
+            {"card_id": card.get("id", target_id), "source_id": req.source_id},
+        )
+        return JSONResponse({"ok": True, "card": card, "merged_source_id": req.source_id})
+
+    async def ui_board_get_plan(request: Request) -> Response:
+        _session, err = await ctx.require_ui_session(request, allow_html_redirect=False)
+        if err is not None:
+            return err
+        board, b_err = _board_service()
+        if b_err is not None:
+            return b_err
+        card_id = str(request.path_params["card_id"])
+        try:
+            payload = await board.get_card_plan(card_id)
+        except Exception as exc:
+            return _board_error_response(exc)
+        return JSONResponse(payload, headers=NO_STORE_HEADERS)
+
+    async def ui_board_list_artifacts(request: Request) -> Response:
+        _session, err = await ctx.require_ui_session(request, allow_html_redirect=False)
+        if err is not None:
+            return err
+        board, b_err = _board_service()
+        if b_err is not None:
+            return b_err
+        card_id = str(request.path_params["card_id"])
+        try:
+            artifacts = await board.list_card_artifacts(card_id)
+        except Exception as exc:
+            return _board_error_response(exc)
+        return JSONResponse(
+            {"artifacts": artifacts, "count": len(artifacts)},
+            headers=NO_STORE_HEADERS,
+        )
+
+    async def ui_board_read_artifact(request: Request) -> Response:
+        _session, err = await ctx.require_ui_session(request, allow_html_redirect=False)
+        if err is not None:
+            return err
+        board, b_err = _board_service()
+        if b_err is not None:
+            return b_err
+        card_id = str(request.path_params["card_id"])
+        name = str(request.path_params["name"])
+        try:
+            artifact = await board.read_card_artifact(card_id, name)
+        except Exception as exc:
+            return _board_error_response(exc)
+        return JSONResponse(artifact, headers=NO_STORE_HEADERS)
+
+    async def ui_board_get_run(request: Request) -> Response:
+        _session, err = await ctx.require_ui_session(request, allow_html_redirect=False)
+        if err is not None:
+            return err
+        board, b_err = _board_service()
+        if b_err is not None:
+            return b_err
+        card_id = str(request.path_params["card_id"])
+        tail_raw = request.query_params.get("tail", "").strip()
+        tail = 80
+        if tail_raw:
+            try:
+                tail = max(1, min(int(tail_raw), 500))
+            except ValueError:
+                return JSONResponse(
+                    {"error": "Query parameter 'tail' must be an integer"},
+                    status_code=422,
+                )
+        try:
+            run_data = await board.get_card_run(card_id, tail=tail)
+        except Exception as exc:
+            return _board_error_response(exc)
+        return JSONResponse(run_data, headers=NO_STORE_HEADERS)
+
     async def ui_board_evidence_diff_html(request: Request) -> Response:
         _session, err = await ctx.require_ui_session(request, allow_html_redirect=False)
         if err is not None:
             return err
         card_id = str(request.path_params["card_id"])
         pack_id = str(request.path_params["pack_id"])
-
-        board = getattr(ctx, "board", None)
-        pack: dict[str, Any] | None = None
-        if board is not None and hasattr(board, "get_evidence_pack"):
-            try:
-                pack = await board.get_evidence_pack(card_id, pack_id)
-            except Exception as exc:
-                return _board_error_response(exc)
-        elif ctx.db is not None and hasattr(ctx.db, "get_board_evidence_pack"):
-            pack = await ctx.db.get_board_evidence_pack(pack_id)
-            if pack is None:
-                return JSONResponse({"error": "Evidence pack not found"}, status_code=404)
-            pack_card_id = str(pack.get("card_id") or "")
-            if (
-                pack_card_id != card_id
-                and short_handle(pack_card_id).upper() != card_id.strip().upper()
-            ):
-                return JSONResponse(
-                    {"error": "Evidence pack does not belong to card"},
-                    status_code=404,
-                )
-        else:
-            return JSONResponse({"error": "Work Board service not configured"}, status_code=503)
-
-        if pack is None:
-            return JSONResponse({"error": "Evidence pack not found"}, status_code=404)
-
-        privacy_scope: str | None = None
-        if board is not None and hasattr(board, "get_card"):
-            try:
-                card_rec = await board.get_card(str(pack.get("card_id") or card_id))
-            except Exception:
-                return JSONResponse(
-                    {"error": "Unable to verify card privacy scope"},
-                    status_code=500,
-                )
-            if not isinstance(card_rec, dict) or not card_rec.get("privacy_scope"):
-                return JSONResponse(
-                    {"error": "Card privacy scope unavailable"},
-                    status_code=403,
-                )
-            privacy_scope = str(card_rec["privacy_scope"])
-        elif ctx.db is not None and hasattr(ctx.db, "get_board_card"):
-            try:
-                card_rec = await ctx.db.get_board_card(str(pack.get("card_id") or card_id))
-            except Exception:
-                return JSONResponse(
-                    {"error": "Unable to verify card privacy scope"},
-                    status_code=500,
-                )
-            if not isinstance(card_rec, dict) or not card_rec.get("privacy_scope"):
-                return JSONResponse(
-                    {"error": "Card privacy scope unavailable"},
-                    status_code=403,
-                )
-            privacy_scope = str(card_rec["privacy_scope"])
-
-        try:
-            artifact_dir = validate_board_artifact_dir(
-                pack.get("artifact_dir") or "",
-                local_work_root=ctx.config.board.local_work_root,
-                cloud_work_root=ctx.config.board.cloud_work_root,
-                privacy_scope=privacy_scope,
-            )
-            raw_diff_path = artifact_dir / "diff.html"
-            if raw_diff_path.is_symlink():
-                return JSONResponse({"error": "Symlinked diff.html rejected"}, status_code=403)
-            diff_path = raw_diff_path.resolve()
-        except (ValueError, OSError) as exc:
-            return JSONResponse({"error": str(exc)}, status_code=403)
-
-        if diff_path.parent != artifact_dir:
-            return JSONResponse({"error": "Path traversal rejected"}, status_code=403)
-        if not diff_path.is_file():
-            return JSONResponse({"error": "diff.html not found"}, status_code=404)
-        try:
-            html_text = diff_path.read_text(encoding="utf-8")
-        except OSError:
-            return JSONResponse({"error": "Unable to read diff.html"}, status_code=404)
-
-        return HTMLResponse(
-            html_text,
-            headers={
-                "Content-Type": "text/html; charset=utf-8",
-                "X-Content-Type-Options": "nosniff",
-                "Cache-Control": "no-store",
-                "Referrer-Policy": "no-referrer",
-                "X-Frame-Options": "SAMEORIGIN",
-                "Content-Security-Policy": (
-                    "sandbox allow-scripts; default-src 'none'; "
-                    "style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
-                    "img-src data:; frame-ancestors 'self';"
-                ),
-            },
-        )
+        return await serve_evidence_diff_html(ctx, card_id, pack_id)
 
     return [
         Route("/ui", ui_page, methods=["GET"]),
@@ -1429,11 +1421,15 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
             ui_board_update_privacy_scope,
             methods=["POST"],
         ),
+        Route("/ui/board/cards/{card_id}/merge", ui_board_merge_card, methods=["POST"]),
+        Route("/ui/board/cards/{card_id}/plan", ui_board_get_plan, methods=["GET"]),
+        Route("/ui/board/cards/{card_id}/artifacts", ui_board_list_artifacts, methods=["GET"]),
         Route(
-            "/ui/board/cards/{card_id}/routing",
-            ui_board_update_privacy_scope,
-            methods=["POST"],
+            "/ui/board/cards/{card_id}/artifacts/{name:path}",
+            ui_board_read_artifact,
+            methods=["GET"],
         ),
+        Route("/ui/board/cards/{card_id}/run", ui_board_get_run, methods=["GET"]),
         Route(
             "/ui/board/cards/{card_id}/evidence/{pack_id}/diff.html",
             ui_board_evidence_diff_html,

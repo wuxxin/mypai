@@ -1,10 +1,11 @@
-"""JIT Work Board Dispatcher: crash reconciliation + per-stage hybrid WIP-aware dispatch."""
+"""JIT Work Board Dispatcher: stuck-card/staleness reconciliation + per-stage & pipeline dispatch."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import logging
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, cast
 
 from mypai.gateway.board import BoardService
@@ -20,6 +21,17 @@ from mypai.gateway.board_schemas import (
 )
 from mypai.gateway.config import GatewayConfig
 from mypai.gateway.ids import generate_uuidv7
+from mypai.http_clients import (
+    DAGU_STATUS_ABORTED,
+    DAGU_STATUS_FAILED,
+    DAGU_STATUS_NOT_STARTED,
+    DAGU_STATUS_PARTIAL_SUCCESS,
+    DAGU_STATUS_QUEUED,
+    DAGU_STATUS_REJECTED,
+    DAGU_STATUS_RUNNING,
+    DAGU_STATUS_SUCCESS,
+    DAGU_STATUS_WAITING,
+)
 
 if TYPE_CHECKING:
     from mypai.gateway.events import UiEventBus
@@ -27,15 +39,64 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 _LOCAL_EXEC_DAGS = frozenset({"verify-local", "build-local", "plan-local"})
+_ACTIVE_CARD_STATUSES = frozenset({"planning", "building", "verifying", "shipping"})
+_ORPHAN_IMMEDIATE_STATUSES = frozenset({"planning", "building", "shipping"})
 _ACTIVE_DAGU_STATUS_LABELS = frozenset({"running", "queued", "waiting", "not_started"})
+_WAITING_DAGU_STATUS_LABELS = frozenset({"waiting"})
 _TERMINAL_ABORT_STATUS_LABELS = frozenset({"aborted", "cancelled", "canceled"})
 _TERMINAL_FAIL_STATUS_LABELS = frozenset({"failed", "error", "rejected"})
 _TERMINAL_SUCCEED_STATUS_LABELS = frozenset({"succeeded", "success", "finished", "partial_success"})
-# Dagu v2 integer status codes: 0=not_started, 1=running, 2=failed, 3=aborted, 4=succeeded, 5=queued, 6=waiting, 7=rejected
-_ACTIVE_DAGU_STATUS_CODES = frozenset({0, 1, 5, 6})
-_ABORT_DAGU_STATUS_CODES = frozenset({3})
-_FAIL_DAGU_STATUS_CODES = frozenset({2, 7})
-_SUCCEED_DAGU_STATUS_CODES = frozenset({4})
+
+# Verified Dagu v2.31.1 numeric status codes:
+# 0=NotStarted, 1=Running, 2=Failed, 3=Aborted, 4=Success, 5=Queued, 6=PartialSuccess, 7=Waiting, 8=Rejected
+_ACTIVE_DAGU_STATUS_CODES = frozenset(
+    {
+        DAGU_STATUS_NOT_STARTED,
+        DAGU_STATUS_RUNNING,
+        DAGU_STATUS_QUEUED,
+        DAGU_STATUS_WAITING,
+    }
+)
+_ABORT_DAGU_STATUS_CODES = frozenset({DAGU_STATUS_ABORTED})
+_FAIL_DAGU_STATUS_CODES = frozenset({DAGU_STATUS_FAILED, DAGU_STATUS_REJECTED})
+_SUCCEED_DAGU_STATUS_CODES = frozenset({DAGU_STATUS_SUCCESS, DAGU_STATUS_PARTIAL_SUCCESS})
+
+
+def _parse_utc_dt(raw: Any) -> datetime | None:
+    if raw is None:
+        return None
+    if isinstance(raw, datetime):
+        return raw if raw.tzinfo is not None else raw.replace(tzinfo=timezone.utc)
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+        return (
+            dt.astimezone(timezone.utc)
+            if dt.tzinfo is not None
+            else dt.replace(tzinfo=timezone.utc)
+        )
+    return None
+
+
+def _is_waiting_run(run_info: dict[str, Any] | None) -> bool:
+    if not isinstance(run_info, dict):
+        return False
+    label = str(run_info.get("statusLabel") or run_info.get("status_label") or "").strip().lower()
+    if label in _WAITING_DAGU_STATUS_LABELS:
+        return True
+    raw_code = run_info.get("status")
+    return (
+        isinstance(raw_code, int)
+        and not isinstance(raw_code, bool)
+        and raw_code == DAGU_STATUS_WAITING
+    )
 
 
 def _infer_stage_from_card(card: dict[str, Any]) -> BoardStage:
@@ -129,8 +190,32 @@ def _build_stage_params(
     return params
 
 
+def build_pipeline_params(card: dict[str, Any]) -> dict[str, str]:
+    """Build parameters for enqueuing root ``work-board-pipeline`` DAG."""
+    raw_scope = str(card.get("privacy_scope") or "private_required").strip()
+    scope: BoardPrivacyScope = "non_private" if raw_scope == "non_private" else "private_required"
+    routes = parse_stage_routes(card.get("stage_routes"), scope)
+    params: dict[str, str] = {
+        "CARD_ID": str(card["id"]),
+        "PRIVACY_SCOPE": scope,
+        "PLAN_LANE": routes.plan.lane,
+        "PLAN_RUNNER": routes.plan.runner,
+        "BUILD_LANE": routes.build.lane,
+        "BUILD_RUNNER": routes.build.runner,
+        "VERIFY_LANE": routes.verify.lane,
+        "VERIFY_RUNNER": routes.verify.runner,
+    }
+    if card.get("plan_id"):
+        params["PLAN_ID"] = str(card["plan_id"])
+    if card.get("build_commit_sha"):
+        params["BUILD_COMMIT_SHA"] = str(card["build_commit_sha"])
+    if card.get("approval_id"):
+        params["APPROVAL_ID"] = str(card["approval_id"])
+    return params
+
+
 class BoardDispatcher:
-    """Background JIT controller reconciling Dagu runs and dispatching hybrid Work Board stage DAGs."""
+    """Background JIT controller reconciling Dagu runs and dispatching hybrid Work Board DAGs."""
 
     def __init__(
         self,
@@ -192,7 +277,7 @@ class BoardDispatcher:
                 raise
 
     async def tick(self) -> dict[str, Any]:
-        """Run one crash-reconciliation + JIT dispatch pass (serialized by _tick_lock)."""
+        """Run one crash/staleness-reconciliation + JIT dispatch pass (serialized by _tick_lock)."""
         if not self._cfg.board.enabled or self._workflows is None:
             return {"reconciled": 0, "dispatched": []}
 
@@ -201,24 +286,74 @@ class BoardDispatcher:
             dispatched = await self._dispatch_pending()
             return {"reconciled": reconciled, "dispatched": dispatched}
 
+    def _stage_wall_limit_seconds(self, stage: BoardStage) -> float:
+        base_timeout = int(self._cfg.board.stage_timeouts.for_stage(stage))
+        grace = int(self._cfg.board.stage_grace_seconds)
+        return float(base_timeout + grace)
+
     async def _reconcile_active_runs(self) -> int:
         get_dag_run = getattr(self._workflows, "get_dag_run", None)
-        if not callable(get_dag_run):
-            return 0
+        stop_dag_run = getattr(self._workflows, "stop_dag_run", None)
+        now = datetime.now(timezone.utc)
 
         active_cards = await self._db.list_active_board_cards()
         reconciled = 0
         for card in active_cards:
+            card_id = str(card["id"])
+            status = str(card.get("status") or "")
             run_id = str(card.get("active_dagu_run_id") or "").strip()
             dag_name = str(card.get("active_dagu_dag") or "").strip()
-            if not run_id or not dag_name:
+            stage = _infer_stage_from_card(card)
+
+            # Respect active exponential backoff window before touching card
+            backoff_dt = _parse_utc_dt(card.get("backoff_until"))
+            if backoff_dt is not None and backoff_dt > now:
                 continue
+
+            # Case 1: Active status with NULL active_dagu_run_id (orphaned / stuck card)
+            if not run_id or not dag_name:
+                if status in _ORPHAN_IMMEDIATE_STATUSES:
+                    await self._board.fail_active_stage(
+                        card,
+                        stage=stage,
+                        dagu_run_id=run_id,
+                        error=f"Card stuck in {status!r} with missing active_dagu_run_id",
+                        error_class="unknown",
+                        actor="dispatcher",
+                        event_type="run_reconciled_orphaned",
+                    )
+                    reconciled += 1
+                elif status == "verifying":
+                    # Freshly built cards intentionally wait in 'verifying' with NULL run_id
+                    # until _dispatch_pending claims them; only reconcile if stage_started_at is stale.
+                    started_dt = _parse_utc_dt(card.get("stage_started_at"))
+                    if started_dt is not None:
+                        limit_s = self._stage_wall_limit_seconds("verify")
+                        if (now - started_dt).total_seconds() > limit_s:
+                            await self._board.fail_active_stage(
+                                card,
+                                stage="verify",
+                                dagu_run_id="",
+                                error=(
+                                    f"Card stuck in 'verifying' with no active run for "
+                                    f">{int(limit_s)}s"
+                                ),
+                                error_class="timeout",
+                                actor="dispatcher",
+                                event_type="run_reconciled_timeout",
+                            )
+                            reconciled += 1
+                continue
+
+            if not callable(get_dag_run):
+                continue
+
             try:
                 run_info = await get_dag_run(dag_name, run_id)
             except Exception as exc:
                 log.debug(
                     "Skipping reconciliation for %s (%s/%s): Dagu query failed: %s",
-                    card["id"],
+                    card_id,
                     dag_name,
                     run_id,
                     exc,
@@ -226,26 +361,131 @@ class BoardDispatcher:
                 continue
 
             state, reason = _classify_dagu_run_state(run_info)
-            if state == "aborted":
+            if state == "active":
+                # Wall-clock staleness guard (skip while paused on human.task / waiting step)
+                if not _is_waiting_run(run_info):
+                    dagu_started = (
+                        _parse_utc_dt(run_info.get("startedAt") or run_info.get("started_at"))
+                        if isinstance(run_info, dict)
+                        else None
+                    )
+                    card_started = _parse_utc_dt(card.get("stage_started_at"))
+                    started_ref = dagu_started or card_started
+                    if started_ref is not None:
+                        limit_s = self._stage_wall_limit_seconds(stage)
+                        elapsed_s = (now - started_ref).total_seconds()
+                        if elapsed_s > limit_s:
+                            if callable(stop_dag_run):
+                                try:
+                                    await stop_dag_run(dag_name, run_id)
+                                except Exception as exc:
+                                    log.warning(
+                                        "Could not stop stale Dagu run %s/%s for %s: %s",
+                                        dag_name,
+                                        run_id,
+                                        card_id,
+                                        exc,
+                                    )
+                            await self._board.fail_active_stage(
+                                card,
+                                stage=stage,
+                                dagu_run_id=run_id,
+                                error=(
+                                    f"Stage {stage} exceeded wall-clock timeout "
+                                    f"({int(elapsed_s)}s > {int(limit_s)}s)"
+                                ),
+                                error_class="timeout",
+                                actor="dispatcher",
+                                event_type="run_reconciled_timeout",
+                            )
+                            reconciled += 1
+            elif state == "aborted":
                 await self._board.park_card(
-                    str(card["id"]),
+                    card_id,
                     BoardParkRequest(reason="someday", note=reason),
                     actor="dispatcher",
                     stop_active_run=False,
                 )
                 reconciled += 1
             elif state == "failed":
-                stage = _infer_stage_from_card(card)
                 await self._board.fail_active_stage(
                     card,
                     stage=stage,
                     dagu_run_id=run_id,
                     error=reason,
+                    error_class="unknown",
                     actor="dispatcher",
                     event_type="run_reconciled_failed",
                 )
                 reconciled += 1
         return reconciled
+
+    async def dispatch_pipeline(self, card: dict[str, Any]) -> dict[str, Any] | None:
+        """Enqueue root ``work-board-pipeline`` (``dagRunId = wb-<uuidv7>``) for a promoted card."""
+        enqueue_dag = getattr(self._workflows, "enqueue_dag", None)
+        if not callable(enqueue_dag):
+            return None
+
+        card_id = str(card["id"])
+        raw_scope = str(card.get("privacy_scope") or "private_required").strip()
+        scope: BoardPrivacyScope = (
+            "non_private" if raw_scope == "non_private" else "private_required"
+        )
+        params = build_pipeline_params(card)
+        pre_run_id = f"wb-{generate_uuidv7()}"
+        labels = [
+            f"card_id={card_id}",
+            f"privacy_scope={scope}",
+            "pipeline=work-board-pipeline",
+        ]
+
+        enqueued = await enqueue_dag(
+            "work-board-pipeline",
+            params=params,
+            labels=labels,
+            dag_run_id=pre_run_id,
+        )
+        actual_run_id = (
+            str(enqueued.get("dagRunId") or pre_run_id)
+            if isinstance(enqueued, dict)
+            else pre_run_id
+        )
+        await self._db.update_board_card(
+            card_id,
+            {
+                "dagu_pipeline_run_id": actual_run_id,
+                "stage_started_at": datetime.now(timezone.utc),
+            },
+        )
+        await self._db.insert_board_event(
+            card_id=card_id,
+            actor="dispatcher",
+            event_type="pipeline_dispatched",
+            stage="plan",
+            payload={
+                "dag": "work-board-pipeline",
+                "dagu_pipeline_run_id": actual_run_id,
+                "privacy_scope": scope,
+            },
+        )
+        if self._event_bus is not None:
+            self._event_bus.publish(
+                "board",
+                {
+                    "action": "pipeline_dispatched",
+                    "card_id": card_id,
+                    "dag": "work-board-pipeline",
+                    "dagu_pipeline_run_id": actual_run_id,
+                    "privacy_scope": scope,
+                },
+            )
+        return {
+            "card_id": card_id,
+            "dag": "work-board-pipeline",
+            "dagu_pipeline_run_id": actual_run_id,
+            "privacy_scope": scope,
+            "params": params,
+        }
 
     async def _fetch_queue_totals(self) -> dict[str, int] | None:
         list_queues = getattr(self._workflows, "list_queues", None)
@@ -382,6 +622,7 @@ class BoardDispatcher:
             card_id=card_id,
             actor="dispatcher",
             event_type="stage_dispatched",
+            stage=stage,
             payload={
                 "stage": stage,
                 "dag": dag_name,
@@ -423,6 +664,7 @@ class BoardDispatcher:
                 "status": from_status,
                 "active_dagu_run_id": None,
                 "active_dagu_dag": None,
+                "stage_started_at": None,
                 "last_error": error[:4000],
             },
         )
@@ -456,15 +698,21 @@ class BoardDispatcher:
         wip_cloud_building = _status_stage_lane_count("building", "CLOUD")
 
         active_local_exec = sum(
-            1 for c in active_cards if str(c.get("active_dagu_dag") or "") in _LOCAL_EXEC_DAGS
+            1
+            for c in active_cards
+            if c.get("active_dagu_run_id")
+            and str(c.get("active_dagu_dag") or "") in _LOCAL_EXEC_DAGS
         )
         active_cloud_verifying = sum(
             1
             for c in active_cards
-            if c.get("status") == "verifying"
+            if c.get("active_dagu_run_id")
+            and c.get("status") == "verifying"
             and str(c.get("active_dagu_dag") or "") == "verify-cloud"
         )
-        active_shipping = sum(1 for c in active_cards if c.get("status") == "shipping")
+        active_shipping = sum(
+            1 for c in active_cards if c.get("active_dagu_run_id") and c.get("status") == "shipping"
+        )
 
         dispatched: list[dict[str, Any]] = []
 

@@ -15,7 +15,7 @@ from starlette.testclient import TestClient
 from mypai.gateway.board import BoardService
 from mypai.gateway.board_schemas import default_stage_routes
 from mypai.gateway.card_renderer import render_ui_surface_png
-from mypai.gateway.config import BoardConfig, GatewayConfig, ValidityGateConfig
+from mypai.gateway.config import BoardConfig, GatewayConfig
 from mypai.gateway.context import GatewayContext
 from mypai.gateway.dagu_proxy import DaguReverseProxy
 from mypai.gateway.events import UiEventBus
@@ -185,7 +185,6 @@ def test_board_v1_routes_crud_revision_and_privacy_scope(tmp_path: Path) -> None
         board=BoardConfig(
             local_work_root=tmp_path / "local-work",
             cloud_work_root=tmp_path / "cloud-work",
-            validity_gate=ValidityGateConfig(enabled=False),
         ),
     )
     db = InMemoryBoardDb()
@@ -259,5 +258,20 @@ def test_board_v1_routes_crud_revision_and_privacy_scope(tmp_path: Path) -> None
     assert card_after["revision_count"] == 1
     assert card_after["revisions_json"][0]["kind"] == "extend"
 
-    # Legacy /lane route returns 404
+    # Legacy /lane and /routing routes return 404
     assert client.post(f"/v1/board/cards/{cid}/lane", json={}).status_code == 404
+    assert client.post(f"/v1/board/cards/{cid}/routing", json={}).status_code == 404
+
+    # Plan-stage request-changes on planned card works cleanly
+    r_plan_rc = client.post(
+        f"/v1/board/cards/{cid}/request-changes",
+        json={"feedback": "Tighten plan scope"},
+    )
+    assert r_plan_rc.status_code == 200
+    assert r_plan_rc.json()["card"]["status"] == "backlog"
+
+    # Plan, artifacts, and strictly read-only run endpoints work
+    assert client.get(f"/v1/board/cards/{cid}/plan").status_code == 200
+    assert client.get(f"/v1/board/cards/{cid}/artifacts").status_code == 200
+    assert client.get(f"/v1/board/cards/{cid}/run").status_code == 200
+    assert client.post(f"/v1/board/cards/{cid}/run", json={}).status_code == 405

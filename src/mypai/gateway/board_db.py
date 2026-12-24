@@ -14,7 +14,9 @@ _BOARD_CARD_COLS = (
     "park_reason, resume_status, priority, risk_level, repo_path, plan_id, "
     "plan_approved, worktree_path, branch_name, base_commit_sha, build_commit_sha, "
     "latest_evidence_id, approval_id, active_dagu_run_id, active_dagu_dag, "
-    "attempt_count, revision_count, revisions_json, last_error, metadata, "
+    "attempt_count, infra_retry_count, backoff_until, stage_started_at, "
+    "dagu_pipeline_run_id, dagu_hitl_step, dagu_hitl_attempt_id, merged_from_ids, "
+    "revision_count, revisions_json, last_error, error_class, error_detail, metadata, "
     "created_at, updated_at"
 )
 
@@ -41,9 +43,18 @@ _BOARD_CARD_UPDATABLE_COLS: frozenset[str] = frozenset(
         "active_dagu_run_id",
         "active_dagu_dag",
         "attempt_count",
+        "infra_retry_count",
+        "backoff_until",
+        "stage_started_at",
+        "dagu_pipeline_run_id",
+        "dagu_hitl_step",
+        "dagu_hitl_attempt_id",
+        "merged_from_ids",
         "revision_count",
         "revisions_json",
         "last_error",
+        "error_class",
+        "error_detail",
         "metadata",
     }
 )
@@ -52,6 +63,7 @@ _BOARD_CARD_JSONB_COLS: frozenset[str] = frozenset(
     {
         "stage_routes",
         "revisions_json",
+        "merged_from_ids",
         "metadata",
     }
 )
@@ -163,6 +175,8 @@ class BoardDbProtocol(Protocol):
         actor: str,
         event_type: str,
         payload: dict[str, Any] | None = None,
+        stage: str | None = None,
+        error_class: str | None = None,
     ) -> dict[str, Any]: ...
 
     async def list_board_events(
@@ -334,6 +348,60 @@ class BoardDatabaseMixin:
                         updated.append(dict(row))
         return updated
 
+    async def get_board_card_by_pipeline_run_id(
+        self, pipeline_run_id: str
+    ) -> dict[str, Any] | None:
+        row = await self.pool.fetchrow(
+            f"SELECT {_BOARD_CARD_COLS} FROM board_cards WHERE dagu_pipeline_run_id = $1",
+            pipeline_run_id,
+        )
+        return dict(row) if row is not None else None
+
+    async def merge_board_cards_atomic(
+        self,
+        *,
+        source_id: str,
+        target_id: str,
+        target_updates: dict[str, Any],
+        actor: str,
+        event_payload: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """Atomically update target card, insert card_merged event, and hard-delete source card."""
+        sets: list[str] = []
+        params: list[Any] = [target_id]
+        for key, value in target_updates.items():
+            if key not in _BOARD_CARD_UPDATABLE_COLS:
+                raise ValueError(f"Column {key!r} is not updatable on board_cards")
+            params.append(value)
+            cast = "::jsonb" if key in _BOARD_CARD_JSONB_COLS else ""
+            sets.append(f"{key} = ${len(params)}{cast}")
+        sets.append("updated_at = now()")
+        async with self.pool.acquire() as conn:
+            async with conn.transaction():
+                row = await conn.fetchrow(
+                    f"""
+                    UPDATE board_cards
+                    SET {", ".join(sets)}
+                    WHERE id = $1
+                    RETURNING {_BOARD_CARD_COLS}
+                    """,
+                    *params,
+                )
+                if row is None:
+                    return None
+                await conn.fetchrow(
+                    """
+                    INSERT INTO board_events (card_id, actor, event_type, stage, error_class, payload)
+                    VALUES ($1, $2, 'card_merged', NULL, NULL, $3::jsonb)
+                    RETURNING id
+                    """,
+                    target_id,
+                    actor,
+                    event_payload,
+                )
+                await conn.execute("DELETE FROM board_cards WHERE id = $1", source_id)
+                return dict(row)
+
     async def claim_next_dispatchable_card(
         self,
         *,
@@ -346,7 +414,11 @@ class BoardDatabaseMixin:
         require_plan_approved: bool = False,
     ) -> dict[str, Any] | None:
         """Atomically claim the highest-priority idle card for a stage lane via FOR UPDATE SKIP LOCKED."""
-        clauses = ["status = $1", "active_dagu_run_id IS NULL"]
+        clauses = [
+            "status = $1",
+            "active_dagu_run_id IS NULL",
+            "(backoff_until IS NULL OR backoff_until <= now())",
+        ]
         params: list[Any] = [from_status]
         if stage_lane is not None:
             params.append(stage)
@@ -380,6 +452,8 @@ class BoardDatabaseMixin:
                     SET status = $2,
                         active_dagu_dag = $3,
                         active_dagu_run_id = $4,
+                        stage_started_at = now(),
+                        backoff_until = NULL,
                         last_error = NULL,
                         updated_at = now()
                     WHERE id = $1
@@ -398,6 +472,7 @@ class BoardDatabaseMixin:
             SELECT {_BOARD_CARD_COLS}
             FROM board_cards
             WHERE active_dagu_run_id IS NOT NULL
+               OR status IN ('planning', 'building', 'verifying', 'shipping')
             ORDER BY updated_at ASC
             """
         )
@@ -607,16 +682,20 @@ class BoardDatabaseMixin:
         actor: str,
         event_type: str,
         payload: dict[str, Any] | None = None,
+        stage: str | None = None,
+        error_class: str | None = None,
     ) -> dict[str, Any]:
         row = await self.pool.fetchrow(
             """
-            INSERT INTO board_events (card_id, actor, event_type, payload)
-            VALUES ($1, $2, $3, $4::jsonb)
-            RETURNING id, card_id, actor, event_type, payload, created_at
+            INSERT INTO board_events (card_id, actor, event_type, stage, error_class, payload)
+            VALUES ($1, $2, $3, $4, $5, $6::jsonb)
+            RETURNING id, card_id, actor, event_type, stage, error_class, payload, created_at
             """,
             card_id,
             actor,
             event_type,
+            stage,
+            error_class,
             payload or {},
         )
         assert row is not None
@@ -625,7 +704,7 @@ class BoardDatabaseMixin:
     async def list_board_events(self, card_id: str, *, limit: int = 100) -> list[dict[str, Any]]:
         rows = await self.pool.fetch(
             """
-            SELECT id, card_id, actor, event_type, payload, created_at
+            SELECT id, card_id, actor, event_type, stage, error_class, payload, created_at
             FROM board_events
             WHERE card_id = $1
             ORDER BY id DESC

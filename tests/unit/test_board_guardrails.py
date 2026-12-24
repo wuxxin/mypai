@@ -16,7 +16,7 @@ from mypai.gateway.board_schemas import (
     BoardPrivacyScopeUpdateRequest,
     BoardStageCompleteRequest,
 )
-from mypai.gateway.config import BoardConfig, GatewayConfig, ValidityGateConfig
+from mypai.gateway.config import BoardConfig, GatewayConfig
 from mypai.gateway.events import UiEventBus
 from tests.unit.test_board import InMemoryBoardDb
 
@@ -37,7 +37,6 @@ def _build_client(
             local_work_root=tmp_path / "private-lifeos" / "WORK",
             cloud_work_root=tmp_path / "cloud-state" / "work",
             max_attempts=2,
-            validity_gate=ValidityGateConfig(enabled=False),
         ),
     )
     db = InMemoryBoardDb()
@@ -75,12 +74,15 @@ def test_bearer_auth_and_legacy_lane_route_purged(tmp_path: Path) -> None:
         == 403
     )
 
-    # Valid Bearer token -> 200; legacy /lane route is purged (404)
+    # Valid Bearer token -> 200; legacy /lane and /routing aliases are purged (404)
     good_hdr = {"Authorization": "Bearer gw-secret-token"}
     resp = client.get("/v1/board/cards", headers=good_hdr)
     assert resp.status_code == 200
     assert resp.json()["cards"] == []
     assert client.post("/v1/board/cards/WK-1234/lane", headers=good_hdr, json={}).status_code == 404
+    assert (
+        client.post("/v1/board/cards/WK-1234/routing", headers=good_hdr, json={}).status_code == 404
+    )
 
 
 @pytest.mark.asyncio
@@ -267,9 +269,9 @@ async def test_privacy_scope_downgrade_boundary_and_no_symlink_copy(tmp_path: Pa
             actor="principal",
         )
 
-    # 4. private_required with CLOUD stage_routes rejected with 422!
+    # 4. private_required with CLOUD stage_routes rejected with 422 on canonical /privacy-scope!
     r_bad_routes = client.post(
-        f"/v1/board/cards/{cid}/routing",
+        f"/v1/board/cards/{cid}/privacy-scope",
         headers=hdr,
         json={
             "privacy_scope": "private_required",
@@ -414,3 +416,62 @@ async def test_stage_complete_failure_and_intake_privacy_direction(tmp_path: Pat
     assert r2.json()["card"]["status"] == "parked"
     assert r2.json()["card"]["park_reason"] == "blocked"
     assert r2.json()["card"]["attempt_count"] == 2
+
+
+@pytest.mark.asyncio
+async def test_v1_board_parity_routes_diff_html_readonly_run_and_merge_409(tmp_path: Path) -> None:
+    client, board, db = _build_client(tmp_path)
+    hdr = {"Authorization": "Bearer gw-secret-token"}
+
+    priv = await board.create_card(
+        BoardCardCreateRequest(
+            title="Private Card",
+            description="Sensitive",
+            privacy_scope="private_required",
+            status="ideas",
+        )
+    )
+    pub = await board.create_card(
+        BoardCardCreateRequest(
+            title="Public Card",
+            description="Open",
+            privacy_scope="non_private",
+            status="ideas",
+        )
+    )
+
+    # POST /v1/board/cards/{target}/merge hard-refuses private_required -> non_private with 409!
+    r_priv_merge = client.post(
+        f"/v1/board/cards/{pub['id']}/merge",
+        headers=hdr,
+        json={"source_id": priv["id"]},
+    )
+    assert r_priv_merge.status_code == 409
+
+    # GET /v1/board/cards/{id}/run is strictly GET-only (POST -> 405)
+    assert client.get(f"/v1/board/cards/{pub['id']}/run", headers=hdr).status_code == 200
+    assert client.post(f"/v1/board/cards/{pub['id']}/run", headers=hdr, json={}).status_code == 405
+
+    # /v1/board/cards/{id}/evidence/{pack_id}/diff.html parity + symlink 403
+    ev_dir = tmp_path / "cloud-state" / "work" / pub["id"] / "evidence" / "1"
+    ev_dir.mkdir(parents=True)
+    (ev_dir / "diff.html").write_text("<html><body>v1 diff</body></html>", encoding="utf-8")
+    await db.create_board_evidence_pack(
+        pack_id="EP-v1-ok",
+        card_id=pub["id"],
+        attempt_no=1,
+        dagu_run_id="r-1",
+        plan_id="PL-1",
+        build_commit_sha="abc",
+        goal_status="pass",
+        test_status="pass",
+        artifact_dir=str(ev_dir),
+        summary_json={},
+    )
+    r_diff = client.get(
+        f"/v1/board/cards/{pub['id']}/evidence/EP-v1-ok/diff.html",
+        headers=hdr,
+    )
+    assert r_diff.status_code == 200
+    assert "v1 diff" in r_diff.text
+    assert "sandbox allow-scripts" in r_diff.headers["content-security-policy"]

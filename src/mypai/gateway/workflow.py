@@ -1,11 +1,11 @@
-"""Dagu (:22080) HTTP API v1 client and bidirectional approval callback adapter."""
+"""Dagu HTTP API v1 workflow adapter backed by the shared ``DaguClient``."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
 import shlex
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 from urllib.parse import quote, unquote, urlparse
 
@@ -13,6 +13,7 @@ import httpx
 
 from mypai.gateway.config import GatewayConfig
 from mypai.gateway.media import StagedAttachment
+from mypai.http_clients import DaguClient
 
 log = logging.getLogger(__name__)
 
@@ -29,21 +30,6 @@ def parse_dagu_callback_url(url: str) -> tuple[str, str, str] | None:
     if not dag_name or len(parts) != 2:
         return None
     return dag_name, parts[0], parts[1]
-
-
-def _format_enqueue_params(params: str | dict[str, Any] | None) -> str:
-    """Format dict or string DAG parameters for Dagu's v1 enqueue endpoint."""
-    if params is None:
-        return ""
-    if isinstance(params, str):
-        return params.strip()
-    tokens: list[str] = []
-    for key, value in params.items():
-        clean_key = str(key).strip()
-        if not clean_key or value is None:
-            continue
-        tokens.append(f"{clean_key}={shlex.quote(str(value))}")
-    return " ".join(tokens)
 
 
 def _extract_queue_counts(item: dict[str, Any]) -> dict[str, int]:
@@ -78,7 +64,6 @@ def _build_params_string(params: str, attachments: list[StagedAttachment] | None
     if params.strip():
         tokens.append(params.strip())
     if attachments:
-        # Expose the primary staged file as INPUT_FILE=... and all files as INPUT_FILES=...
         primary = str(attachments[0].file_path)
         tokens.append(f"INPUT_FILE={shlex.quote(primary)}")
         if len(attachments) > 1:
@@ -88,38 +73,40 @@ def _build_params_string(params: str, attachments: list[StagedAttachment] | None
 
 
 class DaguWorkflowTrigger:
-    """Phase 3 WorkflowTrigger backed by Dagu's v1 REST API (:22080)."""
+    """WorkflowTrigger backed by Dagu's v1 REST API via ``DaguClient``."""
 
     def __init__(
         self,
         config: GatewayConfig,
         *,
         client: httpx.AsyncClient | None = None,
+        dagu_client: DaguClient | None = None,
     ) -> None:
         self._cfg = config
         self._base = config.dagu_base_url.rstrip("/")
-        auth: httpx.BasicAuth | None = None
-        if config.dagu_auth_password:
-            auth = httpx.BasicAuth(config.dagu_auth_user, config.dagu_auth_password)
-        self._owns_client = client is None
-        self._client = client or httpx.AsyncClient(
-            base_url=f"{self._base}/",
-            auth=auth,
-            timeout=httpx.Timeout(15.0, connect=5.0),
+        self._owns_dagu = dagu_client is None
+        self._dagu = dagu_client or DaguClient(
+            base_url=self._base,
+            username=config.dagu_auth_user,
+            password=config.dagu_auth_password,
+            timeout=15.0,
+            client=client,
         )
 
+    @property
+    def dagu_client(self) -> DaguClient:
+        return self._dagu
+
     async def close(self) -> None:
-        if self._owns_client:
-            await self._client.aclose()
+        if self._owns_dagu:
+            await self._dagu.close()
 
     async def _fetch_dag_queue(self, name: str) -> str:
         try:
-            resp = await self._client.get(f"api/v1/dags/{quote(name, safe='')}")
-            if resp.status_code == 200:
-                detail = resp.json()
-                dag_obj = detail.get("dag") if isinstance(detail, dict) else None
-                if isinstance(dag_obj, dict) and dag_obj.get("queue"):
-                    return str(dag_obj["queue"]).strip()
+            detail = await self._dagu.get_dag(name)
+            dag_obj = detail.get("dag") if isinstance(detail, dict) else None
+            if isinstance(dag_obj, dict) and dag_obj.get("queue"):
+                return str(dag_obj["queue"]).strip()
         except Exception:
             pass
         return "default"
@@ -131,13 +118,7 @@ class DaguWorkflowTrigger:
         per_page: int = 100,
     ) -> list[dict[str, Any]]:
         """Query Dagu's read-only GET /api/v1/dags endpoint, optionally filtering by name prefix."""
-        resp = await self._client.get("api/v1/dags", params={"perPage": per_page})
-        resp.raise_for_status()
-        data = resp.json() if resp.content else {}
-        raw_dags = data.get("dags") if isinstance(data, dict) else None
-        if not isinstance(raw_dags, list):
-            return []
-        items = [item for item in raw_dags if isinstance(item, dict)]
+        items = await self._dagu.list_dags(per_page=per_page)
         if not prefix:
             return items
         filtered: list[dict[str, Any]] = []
@@ -152,24 +133,20 @@ class DaguWorkflowTrigger:
     async def list_workflows(self) -> str:
         """List available Dagu DAG definitions grouped by queue, formatted for Signal styled mode."""
         try:
-            resp = await self._client.get("api/v1/dags", params={"perPage": 50})
-            resp.raise_for_status()
-            data = resp.json()
+            dags = await self._dagu.list_dags(per_page=50)
         except httpx.HTTPError as exc:
             log.warning("Dagu list_workflows failed: %s", exc)
             return f"⚠️ **Dagu unreachable** · {self._base}: {exc}"
 
-        dags = data.get("dags") if isinstance(data, dict) else None
-        if not isinstance(dags, list) or not dags:
+        if not dags:
             return "⚡ **Workflows** · none found"
 
         parsed: list[dict[str, str]] = []
         missing_queue_idxs: list[int] = []
         for item in dags[:25]:
-            if not isinstance(item, dict):
-                continue
             file_name = str(item.get("fileName") or "")
-            dag_meta = item.get("dag") if isinstance(item.get("dag"), dict) else {}
+            raw_dag = item.get("dag")
+            dag_meta: dict[str, Any] = raw_dag if isinstance(raw_dag, dict) else {}
             name = str(dag_meta.get("name") or file_name)
             desc = str(dag_meta.get("description") or "").strip()
             queue = str(dag_meta.get("queue") or "").strip()
@@ -217,51 +194,50 @@ class DaguWorkflowTrigger:
         params: str = "",
         attachments: list[StagedAttachment] | None = None,
     ) -> str:
-        """Enqueue a Dagu workflow run so global queues (e.g. local, cloud) are strictly respected."""
+        """Enqueue a Dagu workflow run so global queues are strictly respected."""
         clean_name = name.strip()
         if not clean_name:
             return await self.list_workflows()
 
         param_str = _build_params_string(params, attachments)
-        body: dict[str, Any] = {}
-        if param_str:
-            body["params"] = param_str
-
         encoded = quote(clean_name, safe="")
         try:
-            resp = await self._client.post(f"api/v1/dags/{encoded}/enqueue", json=body)
-            if resp.status_code == 404:
+            enqueued = await self._dagu.enqueue_dag(clean_name, params=param_str)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 404:
                 return f"⛔ **Not found** · workflow `{clean_name}` (use `/workflow list`)"
-            resp.raise_for_status()
-            payload = resp.json()
+            log.warning("Dagu trigger '%s' failed: %s", clean_name, exc)
+            return f"⚠️ **Trigger failed** · `{clean_name}`: {exc}"
         except httpx.HTTPError as exc:
             log.warning("Dagu trigger '%s' failed: %s", clean_name, exc)
             return f"⚠️ **Trigger failed** · `{clean_name}`: {exc}"
 
-        run_id = str(payload.get("dagRunId") or "unknown")
+        run_id = str(enqueued.get("dagRunId") or "unknown")
         short_id = run_id[:8]
         run_url = f"{self._base}/dag-runs/{encoded}/{quote(run_id, safe='')}"
         param_note = f"\n• **Params:** `{param_str}`" if param_str else ""
         return f"⚡ **Started** `{clean_name}` · `{short_id}` ({run_url}){param_note}"
 
+    async def list_dag_runs(
+        self,
+        *,
+        status: int | None = None,
+        name: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        """Query Dagu ``GET /api/v1/dag-runs`` (Dagu requires numeric ``status`` codes)."""
+        return await self._dagu.list_dag_runs(status=status, name=name, limit=limit)
+
     async def active_runs(self) -> list[dict[str, Any]]:
         """Return currently running, waiting, or queued DAG runs for /status."""
         try:
-            resp = await self._client.get("api/v1/dag-runs", params={"limit": 20})
-            resp.raise_for_status()
-            data = resp.json()
+            runs = await self._dagu.list_dag_runs(limit=20)
         except httpx.HTTPError as exc:
             log.debug("Dagu active_runs query failed: %s", exc)
             return []
 
-        runs = data.get("dagRuns") if isinstance(data, dict) else None
-        if not isinstance(runs, list):
-            return []
-
         active: list[dict[str, Any]] = []
         for item in runs:
-            if not isinstance(item, dict):
-                continue
             label = str(item.get("statusLabel") or "").lower()
             if label in ACTIVE_STATUS_LABELS:
                 active.append(
@@ -282,25 +258,19 @@ class DaguWorkflowTrigger:
         decision: str,
         note: str | None = None,
     ) -> bool:
-        """Resolve a waiting Dagu approval gate from Signal.
+        """Resolve a waiting Dagu approval gate from Signal or UI.
 
         Returns True when Dagu accepted the resolution OR when the step was already
         resolved (e.g. via the Dagu Web UI first — HTTP 400/409). Raises on transient
         errors so ApprovalService's retry loop can retry.
         """
-        enc_name = quote(dag_name, safe="")
-        enc_run = quote(dag_run_id, safe="")
-        enc_step = quote(step_name, safe="")
-
         if decision == "approved":
-            path = f"api/v1/dag-runs/{enc_name}/{enc_run}/steps/{enc_step}/approve"
-            body: dict[str, Any] = {"inputs": {"note": note}} if note else {}
+            inputs = {"note": note} if note else None
+            resp = await self._dagu.approve_step(dag_name, dag_run_id, step_name, inputs=inputs)
         else:
-            path = f"api/v1/dag-runs/{enc_name}/{enc_run}/steps/{enc_step}/reject"
             reason = note or f"Resolved via Principal Gateway ({decision})"
-            body = {"reason": reason}
+            resp = await self._dagu.reject_step(dag_name, dag_run_id, step_name, reason=reason)
 
-        resp = await self._client.post(path, json=body)
         if resp.status_code in (400, 409):
             log.info(
                 "Dagu step %s/%s/%s already resolved (HTTP %d); treating callback as idempotent.",
@@ -318,103 +288,136 @@ class DaguWorkflowTrigger:
         name: str,
         *,
         queue: str | None = None,
-        params: str | dict[str, Any] = "",
+        params: str | Mapping[str, Any] = "",
         labels: Sequence[str] | str | None = None,
         dag_run_id: str | None = None,
     ) -> dict[str, Any]:
         """Enqueue a DAG run with explicit queue, params, labels, and optional dagRunId."""
-        clean_name = name.strip()
-        if not clean_name:
-            raise ValueError("DAG name is required")
-
-        body: dict[str, Any] = {}
-        param_str = _format_enqueue_params(params)
-        if param_str:
-            body["params"] = param_str
-        if queue and queue.strip():
-            body["queue"] = queue.strip()
-        if dag_run_id and dag_run_id.strip():
-            body["dagRunId"] = dag_run_id.strip()
-        if labels:
-            if isinstance(labels, str):
-                clean_labels = [part.strip() for part in labels.split(",") if part.strip()]
-            else:
-                clean_labels = [str(lbl).strip() for lbl in labels if str(lbl).strip()]
-            if clean_labels:
-                body["labels"] = clean_labels
-
-        encoded = quote(clean_name, safe="")
-        resp = await self._client.post(f"api/v1/dags/{encoded}/enqueue", json=body)
-        if resp.status_code >= 400:
-            detail = resp.text.strip()[:400]
+        try:
+            return await self._dagu.enqueue_dag(
+                name,
+                queue=queue,
+                params=params,
+                labels=labels,
+                dag_run_id=dag_run_id,
+            )
+        except httpx.HTTPStatusError as exc:
+            detail = exc.response.text.strip()[:400]
             log.warning(
                 "Dagu enqueue %s failed (HTTP %d): %s",
-                clean_name,
-                resp.status_code,
+                name,
+                exc.response.status_code,
                 detail,
             )
-        resp.raise_for_status()
-        payload = resp.json() if resp.content else {}
-        if not isinstance(payload, dict):
-            payload = {}
-        resolved_run_id = str(payload.get("dagRunId") or dag_run_id or "")
-        return {
-            "dagRunId": resolved_run_id,
-            "name": clean_name,
-            "queue": queue,
-            "raw": payload,
-        }
+            raise
 
     async def get_dag_run(self, name: str, run_id: str) -> dict[str, Any] | None:
         """Fetch a single DAG run detail dict from Dagu, returning None on HTTP 404."""
-        enc_name = quote(name.strip(), safe="")
-        enc_run = quote(run_id.strip(), safe="")
-        resp = await self._client.get(f"api/v1/dag-runs/{enc_name}/{enc_run}")
-        if resp.status_code == 404:
-            return None
-        resp.raise_for_status()
-        data = resp.json() if resp.content else {}
-        if not isinstance(data, dict):
-            return None
-        details = data.get("dagRunDetails")
-        if isinstance(details, dict):
-            return details
-        return data
+        return await self._dagu.get_dag_run(name, run_id)
+
+    async def get_step_log(
+        self,
+        name: str,
+        run_id: str,
+        step_name: str,
+        *,
+        tail: int | None = None,
+        head: int | None = None,
+        offset: int | None = None,
+        limit: int | None = None,
+        stream: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Read bounded step stdout/stderr logs via Dagu's read-only step log endpoint."""
+        return await self._dagu.get_step_log(
+            name,
+            run_id,
+            step_name,
+            tail=tail,
+            head=head,
+            offset=offset,
+            limit=limit,
+            stream=stream,
+        )
 
     async def stop_dag_run(self, name: str, run_id: str) -> bool:
-        """Terminate an active Dagu run via POST /api/v1/dag-runs/{name}/{dagRunId}/stop.
+        """Terminate an active Dagu run via POST /api/v1/dag-runs/{name}/{dagRunId}/stop."""
+        return await self._dagu.stop_dag_run(name, run_id)
 
-        Returns True when Dagu accepted the termination (2xx), or False when the run
-        was already finished or missing (HTTP 400/404/409). Raises on transient/5xx errors.
-        """
-        enc_name = quote(name.strip(), safe="")
-        enc_run = quote(run_id.strip(), safe="")
-        if not enc_name or not enc_run:
-            return False
-        resp = await self._client.post(f"api/v1/dag-runs/{enc_name}/{enc_run}/stop")
-        if resp.status_code in (400, 404, 409):
-            log.info(
-                "Dagu run %s/%s already stopped or missing (HTTP %d)",
-                name,
-                run_id,
-                resp.status_code,
-            )
-            return False
-        resp.raise_for_status()
-        return True
+    async def complete_human_task(
+        self,
+        name: str,
+        run_id: str,
+        step_id: str,
+        *,
+        inputs: Mapping[str, Any] | None = None,
+    ) -> httpx.Response:
+        """Complete a Dagu ``action: human.task`` step with flat JSON inputs."""
+        return await self._dagu.complete_human_task(name, run_id, step_id, inputs=inputs)
+
+    async def push_back_human_task(
+        self,
+        name: str,
+        run_id: str,
+        step_id: str,
+        *,
+        inputs: Mapping[str, Any] | None = None,
+        expected_iteration: int | None = None,
+    ) -> httpx.Response:
+        """Push back a Dagu ``action: human.task`` step with optional optimistic iteration guard."""
+        return await self._dagu.push_back_human_task(
+            name,
+            run_id,
+            step_id,
+            inputs=inputs,
+            expected_iteration=expected_iteration,
+        )
+
+    async def resume_human_tasks(self, name: str, run_id: str) -> httpx.Response:
+        """Resume pending human tasks on a Dagu run."""
+        return await self._dagu.resume_human_tasks(name, run_id)
+
+    async def approve_step(
+        self,
+        name: str,
+        run_id: str,
+        step_name: str,
+        *,
+        inputs: Mapping[str, Any] | None = None,
+    ) -> httpx.Response:
+        return await self._dagu.approve_step(name, run_id, step_name, inputs=inputs)
+
+    async def reject_step(
+        self,
+        name: str,
+        run_id: str,
+        step_name: str,
+        *,
+        reason: str = "",
+    ) -> httpx.Response:
+        return await self._dagu.reject_step(name, run_id, step_name, reason=reason)
+
+    async def push_back_step(
+        self,
+        name: str,
+        run_id: str,
+        step_name: str,
+        *,
+        feedback: str = "",
+        inputs: Mapping[str, Any] | None = None,
+    ) -> httpx.Response:
+        return await self._dagu.push_back_step(
+            name,
+            run_id,
+            step_name,
+            feedback=feedback,
+            inputs=inputs,
+        )
 
     async def list_queues(self) -> dict[str, dict[str, int]]:
         """Query Dagu's /api/v1/queues endpoint and return per-queue running/queued counts."""
-        resp = await self._client.get("api/v1/queues")
-        resp.raise_for_status()
-        data = resp.json() if resp.content else {}
-        raw_queues = data.get("queues") if isinstance(data, dict) else None
-        if not isinstance(raw_queues, list):
-            return {}
+        raw_queues = await self._dagu.list_queues()
         out: dict[str, dict[str, int]] = {}
         for item in raw_queues:
-            if not isinstance(item, dict):
-                continue
             qname = str(item.get("name") or "").strip()
             if not qname:
                 continue

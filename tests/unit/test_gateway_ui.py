@@ -508,7 +508,6 @@ async def test_board_complete_stage_verify_rejects_escaped_artifact_dir(tmp_path
             cloud_work_root=cloud_root,
         ),
     )
-    cfg.board.validity_gate.enabled = False
     db = InMemoryBoardDb()
     board = BoardService(cfg, cast(Any, db))
 
@@ -646,3 +645,103 @@ def test_ui_mark_all_read_actions_endpoint(tmp_path: Path) -> None:
         assert r.status_code == 200
         assert r.json()["ok"] is True
     assert all(it["read_at"] is not None for it in informs.items)
+
+
+def test_ui_board_phase17_parity_routes_and_deleted_routing_alias(tmp_path: Path) -> None:
+    """Verify /ui/board/* plan, artifacts, read-only run, merge (incl. 409) & deleted /routing."""
+    from tests.unit.test_board import InMemoryBoardDb
+
+    dist_dir = tmp_path / "web-dist"
+    _make_spa_dist(dist_dir)
+    local_root = tmp_path / "local-work"
+    cloud_root = tmp_path / "cloud-work"
+
+    cfg = GatewayConfig(
+        bearer_token="secret-bearer",
+        ui_password="ui-secret-password",
+        ui=UiConfig(enabled=True, dist_dir=dist_dir),
+        board=BoardConfig(local_work_root=local_root, cloud_work_root=cloud_root),
+    )
+    db = InMemoryBoardDb()
+    board = BoardService(cfg, db)
+    app = create_http_app(
+        config=cfg,
+        db=cast(Any, db),
+        channel=cast(Any, _FakeChannel()),
+        approvals=cast(Any, _FakeApprovals()),
+        informs=cast(Any, _FakeInforms()),
+        chat=StubChatController(),
+        board=board,
+        probe_external_overview=False,
+    )
+    client = TestClient(app)
+
+    r_auth = client.post("/ui/login", json={"username": "mypai", "password": "ui-secret-password"})
+    assert r_auth.status_code == 200
+    csrf = r_auth.json()["csrf_token"]
+    ui_hdrs = {"X-CSRF-Token": csrf, "Origin": "http://testserver"}
+
+    # Create two cards in ideas (one private, one public)
+    c_priv = client.post(
+        "/ui/board/cards",
+        json={"title": "Priv", "description": "secret", "privacy_scope": "private_required"},
+        headers=ui_hdrs,
+    ).json()["card"]
+    c_pub = client.post(
+        "/ui/board/cards",
+        json={"title": "Pub", "description": "open", "privacy_scope": "non_private"},
+        headers=ui_hdrs,
+    ).json()["card"]
+
+    # Deleted /ui/board/cards/{id}/routing returns 404
+    assert (
+        client.post(
+            f"/ui/board/cards/{c_pub['id']}/routing",
+            json={"privacy_scope": "private_required"},
+            headers=ui_hdrs,
+        ).status_code
+        == 404
+    )
+
+    # Plan, artifacts, and read-only run viewer under /ui/board/*
+    work_root = cloud_root / c_pub["id"]
+    (work_root / "plans").mkdir(parents=True)
+    plan_file = work_root / "plans" / "PL-ui.json"
+    plan_file.write_text('{"goal": "UI goal"}', encoding="utf-8")
+    db.cards[c_pub["id"]]["plan_id"] = "PL-ui"
+    db.cards[c_pub["id"]]["metadata"] = {"plan_path": str(plan_file)}
+
+    r_plan = client.get(f"/ui/board/cards/{c_pub['id']}/plan")
+    assert r_plan.status_code == 200
+    assert r_plan.json()["plan"]["goal"] == "UI goal"
+
+    r_arts = client.get(f"/ui/board/cards/{c_pub['id']}/artifacts")
+    assert r_arts.status_code == 200
+    assert any(a["name"] == "plans/PL-ui.json" for a in r_arts.json()["artifacts"])
+
+    r_art = client.get(f"/ui/board/cards/{c_pub['id']}/artifacts/plans/PL-ui.json")
+    assert r_art.status_code == 200
+    assert "UI goal" in r_art.json()["content"]
+
+    assert client.get(f"/ui/board/cards/{c_pub['id']}/run").status_code == 200
+    assert (
+        client.post(f"/ui/board/cards/{c_pub['id']}/run", json={}, headers=ui_hdrs).status_code
+        == 405
+    )
+
+    # Merge private -> non_private fails with 409 Conflict; non_private -> private succeeds
+    assert (
+        client.post(
+            f"/ui/board/cards/{c_pub['id']}/merge",
+            json={"source_id": c_priv["id"]},
+            headers=ui_hdrs,
+        ).status_code
+        == 409
+    )
+    r_ok = client.post(
+        f"/ui/board/cards/{c_priv['id']}/merge",
+        json={"source_id": c_pub["id"]},
+        headers=ui_hdrs,
+    )
+    assert r_ok.status_code == 200
+    assert c_pub["id"] in r_ok.json()["card"]["merged_from_ids"]

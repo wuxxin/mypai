@@ -310,7 +310,7 @@ async def test_shared_router_gateway_and_dagu_clients() -> None:
         dagu_seen.append(request)
         if request.url.path.endswith("/dag-runs"):
             return httpx.Response(200, json={"dagRuns": [{"dagRunId": "wb-1"}]})
-        if request.url.path.endswith("/logs/steps/build"):
+        if request.url.path.endswith("/steps/build/log"):
             return httpx.Response(200, json={"content": "line 1"})
         return httpx.Response(200, json={"ok": True})
 
@@ -326,31 +326,52 @@ async def test_shared_router_gateway_and_dagu_clients() -> None:
             "work-board-pipeline",
             "wb-1",
             "plan_review",
-            inputs={"approved": True},
-            attempt_id="att-1",
+            inputs={"approved": "true"},
         )
         await dagu.push_back_step(
             "work-board-pipeline",
             "wb-1",
             "plan_review",
             feedback="tighten tests",
-            attempt_id="att-2",
         )
         await dagu.reject_step(
             "work-board-pipeline",
             "wb-1",
             "ship_review",
             reason="unsafe",
-            attempt_id="att-3",
         )
-        step_log = await dagu.get_step_log("work-board-pipeline", "wb-1", "build", tail=50)
+        await dagu.complete_human_task(
+            "work-board-pipeline",
+            "wb-1",
+            "plan_review",
+            inputs={"approved": True},
+        )
+        await dagu.push_back_human_task(
+            "work-board-pipeline",
+            "wb-1",
+            "plan_review",
+            inputs={"feedback": "add edge test"},
+            expected_iteration=2,
+        )
+        await dagu.resume_human_tasks("work-board-pipeline", "wb-1")
+        step_log = await dagu.get_step_log(
+            "work-board-pipeline", "wb-1", "build", tail=50, stream="stderr"
+        )
     assert step_log == {"content": "line 1"}
     assert dagu_seen[0].url.params["status"] == "1"
     assert dagu_seen[0].headers["authorization"].startswith("Basic ")
-    assert json.loads(dagu_seen[1].content) == {"inputs": {"approved": True}, "attemptId": "att-1"}
-    assert json.loads(dagu_seen[2].content) == {"feedback": "tighten tests", "attemptId": "att-2"}
-    assert json.loads(dagu_seen[3].content) == {"reason": "unsafe", "attemptId": "att-3"}
-    assert dagu_seen[4].url.params["tail"] == "50"
+    assert json.loads(dagu_seen[1].content) == {"inputs": {"approved": "true"}}
+    assert json.loads(dagu_seen[2].content) == {"inputs": {"feedback": "tighten tests"}}
+    assert json.loads(dagu_seen[3].content) == {"reason": "unsafe"}
+    assert dagu_seen[4].url.path.endswith("/human-tasks/plan_review/complete")
+    assert json.loads(dagu_seen[4].content) == {"approved": True}
+    assert dagu_seen[5].url.path.endswith("/human-tasks/plan_review/push-back")
+    assert dagu_seen[5].url.params["expectedIteration"] == "2"
+    assert json.loads(dagu_seen[5].content) == {"feedback": "add edge test"}
+    assert dagu_seen[6].url.path.endswith("/human-tasks/resume")
+    assert dagu_seen[7].url.path.endswith("/steps/build/log")
+    assert dagu_seen[7].url.params["tail"] == "50"
+    assert dagu_seen[7].url.params["stream"] == "stderr"
 
 
 def test_migration_015_and_board_schemas_phase17_contracts() -> None:
