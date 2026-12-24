@@ -14,6 +14,13 @@ const GLOBAL_PATTERNS = new Set([
   "*.log",
   "*.bak",
   ".DS_Store",
+  // Editor and temp junk: never authored content, so global (no `USER/` prefix).
+  "*.tmp",
+  "*~",
+  "*.swp",
+  "\\#*\\#",
+  "__pycache__/",
+  "Thumbs.db",
 ]);
 
 /** Extra ephemeral/runtime patterns specific to this host's LifeOS data-home layout. */
@@ -32,7 +39,15 @@ MEMORY/UPGRADES/.state.json
 MEMORY/UPGRADES/.stale-cache.json
 MEMORY/UPGRADES/records/
 *.bak
+# --- Editor & temp junk (global) ---
+*.tmp
+*~
+*.swp
+\\#*\\#
+__pycache__/
+Thumbs.db
 `;
+// `#` at the start of a gitignore line is a comment, so autosave files need escaped hashes.
 
 /** Merge stock `USER_DATA_GITIGNORE` with MyPAI host extras (deduplicating identical rules). */
 export function buildUserDataGitignore(stockRules: string): string {
@@ -75,6 +90,11 @@ export function renderDataHomeGitignore(combinedRules: string): string {
     "",
     "# --- Harness profile overlay copies (canonical in ~/.omp/agent/) ---",
     ".omp/",
+    "",
+    "# --- Root-level runtime, migration backup & local Work Board artifacts ---",
+    ".lifeos-migration-backups/",
+    "WORK/",
+    "RELAY/bridge/",
     "",
     ...lines,
     "",
