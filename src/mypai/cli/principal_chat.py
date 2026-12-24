@@ -1,4 +1,4 @@
-"""Thin terminal CLI & interactive REPL for multi-surface principal-chat (:22085/v1/chat/*)."""
+"""Thin terminal CLI & interactive REPL for multi-surface principal-chat (/v1/chat/*)."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from typing import Any, TextIO
 import httpx
 from httpx_sse import aconnect_sse
 
-from mypai.defaults import DEFAULT_GATEWAY_URL, resolve_gateway_token
+from mypai.defaults import resolve_gateway_token, resolve_gateway_url
 from mypai.gateway.ids import PREFIX_ATTACHMENT, is_valid_entity_id
 
 _CHANNEL_LABELS: dict[str, str] = {
@@ -26,7 +26,7 @@ _CHANNEL_LABELS: dict[str, str] = {
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="principal-chat",
-        description="Terminal chat client (interactive REPL & --once) for mypai-principal-gateway.",
+        description="Terminal chat client (interactive REPL & --once) for mypai-gateway.",
     )
     parser.add_argument(
         "--once",
@@ -61,8 +61,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--gateway-url",
-        default=DEFAULT_GATEWAY_URL,
-        help=f"Gateway base URL (default: {DEFAULT_GATEWAY_URL}).",
+        default=None,
+        help="Gateway base URL (default: $PRINCIPAL_GATEWAY_URL or canonical default).",
     )
     parser.add_argument(
         "--token",
@@ -426,7 +426,7 @@ async def run_cli(
     timeout = httpx.Timeout(connect=10.0, read=None, write=30.0, pool=10.0)
 
     async with httpx.AsyncClient(
-        base_url=args.gateway_url.rstrip("/"),
+        base_url=resolve_gateway_url(args.gateway_url),
         headers=headers,
         timeout=timeout,
         transport=transport,

@@ -19,15 +19,9 @@ from typing import Any
 
 import httpx
 
-from mypai.cli.common import normalize_router_base_url
 from mypai.cli.telemetry import TurnTelemetry, resolve_telemetry_source
-from mypai.defaults import (
-    DEFAULT_EMBED_MODEL,
-    DEFAULT_IMAGE_MODEL,
-    DEFAULT_STT_MODEL,
-    DEFAULT_TTS_MODEL,
-    DEFAULT_TTS_VOICE,
-)
+from mypai.defaults import DEFAULT_TTS_VOICE, normalize_router_base_url
+from mypai.http_clients import extract_openai_choice_text
 from mypai.inference.dictation import (
     detect_transcript_language,
     strip_thinking_tags,
@@ -37,8 +31,13 @@ from mypai.mcp.local_tools import (
     MAX_AUDIO_BYTES,
     LocalMediaClient,
 )
+from mypai.prompts import render_prompt_asset
 
-DEFAULT_BRIEFING_CHAT_MODEL = "qwen3.8-flash-next"
+DEFAULT_BRIEFING_CHAT_MODEL = "chat"
+DEFAULT_CLI_STT_MODEL = "stt"
+DEFAULT_CLI_TTS_MODEL = "tts"
+DEFAULT_CLI_EMBED_MODEL = "embedding"
+DEFAULT_CLI_IMAGE_MODEL = "image"
 BRIEFING_DEFAULT_VOICES: dict[tuple[str, str], list[str]] = {
     ("de", "solo"): ["df_victoria"],
     ("de", "dialogue"): ["df_victoria", "dm_martin"],
@@ -53,7 +52,7 @@ def _add_common_flags(parser: argparse.ArgumentParser, *, suppress_defaults: boo
     parser.add_argument(
         "--router-url",
         default=default,
-        help="local-router base URL (default: $LOCAL_ROUTER_BASE_URL or http://127.0.0.1:21080/v1)",
+        help="local-router base URL (default: $LOCAL_ROUTER_BASE_URL or canonical default)",
     )
     parser.add_argument(
         "--client-id",
@@ -81,18 +80,16 @@ def _add_common_flags(parser: argparse.ArgumentParser, *, suppress_defaults: boo
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="local-media",
-        description="Local media & document extraction CLI backed by LocalMediaClient (:21080 + xberg).",
+        description="Local media & document extraction CLI backed by LocalMediaClient (local-router + xberg).",
     )
     _add_common_flags(parser, suppress_defaults=False)
 
     sub = parser.add_subparsers(dest="subcommand", required=True)
 
-    p_transcribe = sub.add_parser(
-        "transcribe", help="Transcribe a local audio file via Whisper STT"
-    )
+    p_transcribe = sub.add_parser("transcribe", help="Transcribe a local audio file via local STT")
     _add_common_flags(p_transcribe, suppress_defaults=True)
     p_transcribe.add_argument("audio", help="Path to local audio file")
-    p_transcribe.add_argument("--model", default=DEFAULT_STT_MODEL)
+    p_transcribe.add_argument("--model", default=DEFAULT_CLI_STT_MODEL)
     p_transcribe.add_argument("--language", default=None)
     p_transcribe.add_argument("--prompt", default=None)
     p_transcribe.add_argument("--json", dest="json_output", action="store_true")
@@ -120,7 +117,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Comma-separated preferred spellings / domain vocabulary terms",
     )
-    p_dictate.add_argument("--model", default=DEFAULT_STT_MODEL)
+    p_dictate.add_argument("--model", default=DEFAULT_CLI_STT_MODEL)
     p_dictate.add_argument(
         "--filename",
         default="stdin.wav",
@@ -169,18 +166,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_briefing.add_argument(
         "--model",
         default=DEFAULT_BRIEFING_CHAT_MODEL,
-        help="Strata chat model used to script the briefing (default: qwen3.8-flash-next)",
+        help=f"Chat model used to script the briefing (default: {DEFAULT_BRIEFING_CHAT_MODEL})",
     )
     p_briefing.add_argument(
         "--tts-model",
         dest="tts_model",
-        default=DEFAULT_TTS_MODEL,
-        help="TTS model used to synthesize speech (default: kokoro)",
+        default=DEFAULT_CLI_TTS_MODEL,
+        help=f"TTS model used to synthesize speech (default: {DEFAULT_CLI_TTS_MODEL})",
     )
     p_briefing.add_argument("--speed", type=float, default=1.0)
     p_briefing.add_argument("--json", dest="json_output", action="store_true")
 
-    p_speak = sub.add_parser("speak", help="Synthesize text to audio via Kokoro TTS")
+    p_speak = sub.add_parser("speak", help="Synthesize text to audio via local TTS")
     _add_common_flags(p_speak, suppress_defaults=True)
     p_speak.add_argument("text", nargs="?", default=None, help="Text to speak (or '-' for stdin)")
     p_speak.add_argument(
@@ -190,18 +187,18 @@ def build_parser() -> argparse.ArgumentParser:
         "-o", "--output", dest="output_path", default=None, help="Output audio path"
     )
     p_speak.add_argument("--voice", default=DEFAULT_TTS_VOICE)
-    p_speak.add_argument("--model", default=DEFAULT_TTS_MODEL)
+    p_speak.add_argument("--model", default=DEFAULT_CLI_TTS_MODEL)
     p_speak.add_argument("--format", dest="response_format", default="wav")
     p_speak.add_argument("--speed", type=float, default=1.0)
     p_speak.add_argument("--json", dest="json_output", action="store_true")
 
-    p_embed = sub.add_parser("embed", help="Generate vector embeddings via Qwen3-Embedding")
+    p_embed = sub.add_parser("embed", help="Generate vector embeddings via local embedding model")
     _add_common_flags(p_embed, suppress_defaults=True)
     p_embed.add_argument("texts", nargs="*", help="Input text(s) (or '-' for stdin)")
     p_embed.add_argument(
         "-f", "--file", dest="input_file", default=None, help="Read text from file"
     )
-    p_embed.add_argument("--model", default=DEFAULT_EMBED_MODEL)
+    p_embed.add_argument("--model", default=DEFAULT_CLI_EMBED_MODEL)
     p_embed.add_argument("--query-prefix", action="store_true")
     p_embed.add_argument("--json", dest="json_output", action="store_true")
 
@@ -209,7 +206,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common_flags(p_image, suppress_defaults=True)
     p_image.add_argument("prompt", help="Image generation prompt")
     p_image.add_argument("-o", "--output", dest="output_path", default=None, help="Output PNG path")
-    p_image.add_argument("--model", default=DEFAULT_IMAGE_MODEL)
+    p_image.add_argument("--model", default=DEFAULT_CLI_IMAGE_MODEL)
     p_image.add_argument("--size", default="1024x1024")
     p_image.add_argument("-n", type=int, default=1)
     p_image.add_argument("--json", dest="json_output", action="store_true")
@@ -328,8 +325,8 @@ def _build_briefing_messages(
     if style == "dialogue":
         host_a = voices[0]
         host_b = voices[1] if len(voices) > 1 else voices[0]
-        system_prompt = (
-            f"You are scripting a crisp, natural two-host spoken audio briefing in {lang_label}.\n"
+        role_line = "You are scripting a crisp, natural two-host spoken audio briefing"
+        mode_rules = (
             f"Use Kokoro inline speaker tags strictly in the format [voice:{host_a}] and [voice:{host_b}] "
             "before each speaker turn, and insert short [pause:350ms] transitions where natural.\n"
             "Rules:\n"
@@ -338,14 +335,22 @@ def _build_briefing_messages(
             "- Output ONLY the tagged briefing script."
         )
     else:
-        system_prompt = (
-            f"You are scripting a clear, natural solo spoken audio briefing in {lang_label}.\n"
+        role_line = "You are scripting a clear, natural solo spoken audio briefing"
+        mode_rules = (
             "Rules:\n"
             "- Write pure spoken prose only: no markdown, no bullets, no headings, no URLs, no code blocks.\n"
             "- You may insert short [pause:400ms] tags between major topics.\n"
             "- Stay faithful to the facts in the source material and keep delivery crisp and pleasant.\n"
             "- Output ONLY the spoken briefing text."
         )
+    system_prompt = render_prompt_asset(
+        "media-briefing.md",
+        {
+            "role_line": role_line,
+            "language_label": lang_label,
+            "mode_rules": mode_rules,
+        },
+    )
     return [
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": source_text.strip()},
@@ -446,12 +451,7 @@ async def _run_briefing(
     }
     chat_resp = await client._request("POST", "/chat/completions", json=chat_payload)
     chat_data = chat_resp.json()
-    choices = chat_data.get("choices") if isinstance(chat_data, dict) else None
-    script_raw = ""
-    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
-        msg = choices[0].get("message")
-        if isinstance(msg, dict) and isinstance(msg.get("content"), str):
-            script_raw = msg["content"]
+    script_raw = extract_openai_choice_text(chat_data) if isinstance(chat_data, dict) else ""
 
     script = strip_thinking_tags(script_raw)
     if not script:

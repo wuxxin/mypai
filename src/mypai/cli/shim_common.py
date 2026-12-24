@@ -4,10 +4,8 @@ from __future__ import annotations
 
 import base64
 import binascii
-import json
 import os
 import re
-import shutil
 import signal
 import subprocess
 import threading
@@ -15,7 +13,6 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import FrameType
-from typing import Any
 
 from mypai.defaults import DEFAULT_LOCAL_CHAT_MODEL
 
@@ -74,35 +71,9 @@ IMAGE_MEDIA_EXT: dict[str, str] = {
     "image/webp": ".webp",
 }
 
-STOP_REASON_MAP: dict[str, str] = {
-    "stop": "end_turn",
-    "length": "max_tokens",
-    "toolUse": "tool_use",
-    "error": "error",
-    "aborted": "aborted",
-}
-
 
 class ShimError(Exception):
     """Operational error raised by a fail-local CLI shim."""
-
-
-@dataclass
-class TokenUsage:
-    input_tokens: int = 0
-    cache_read_input_tokens: int = 0
-    cache_creation_input_tokens: int = 0
-    output_tokens: int = 0
-
-
-@dataclass
-class ParsedOmpResult:
-    assistant_text: str
-    model_name: str
-    stop_reason: str
-    found_assistant: bool
-    error_message: str
-    usage: TokenUsage
 
 
 @dataclass
@@ -162,7 +133,7 @@ def resolve_model(
     """Resolve the fail-local model for a shim invocation.
 
     Order:
-    1. Explicit local ``provider/model`` from ``--model`` (e.g. ``llama.cpp/qwen3.6-35B-A3B``).
+    1. Explicit local ``provider/model`` from ``--model`` (e.g. ``llama.cpp/chat``).
     2. When *tools_disabled* is True and *cli_model* names a haiku tier, ``$LIFEOS_TOOLS_HAIKU_MODEL``
        if set to a valid local ``provider/model`` (cloud prefixes fail closed).
     3. ``$LIFEOS_TOOLS_MODEL_NAME``, then ``DEFAULT_MODEL``.
@@ -187,7 +158,7 @@ def resolve_effort(
 ) -> str:
     """Resolve omp ``--thinking`` effort from ``$LIFEOS_TOOLS_MODEL_EFFORT`` or CLI effort.
 
-    Non-reasoning ``local-tiny`` utility models (such as ``nanbeige4.3-3b``) always resolve to
+    Non-reasoning ``local-tiny`` utility models (such as logical ``tiny``) always resolve to
     ``"off"`` so ambient ``LIFEOS_TOOLS_MODEL_EFFORT`` never enables thinking tokens on them.
     """
     if _is_tiny_non_reasoning_model(model):
@@ -231,145 +202,6 @@ def stage_image_paths(image_paths: Sequence[str]) -> list[str]:
             raise ShimError(f"Image file not found: {path}")
         attachments.append(f"@{path}")
     return attachments
-
-
-def find_omp_binary(environ: Mapping[str, str] | None = None) -> str | None:
-    """Locate the real ``omp`` binary, honoring ``PI_OMP_PATH`` and skipping ``~/.local/bin``."""
-    env = os.environ if environ is None else environ
-    override = (env.get("PI_OMP_PATH") or "").strip()
-    if override:
-        cand = Path(override).expanduser()
-        if cand.is_file() and os.access(cand, os.X_OK):
-            return str(cand)
-        resolved_override = shutil.which(override, path=env.get("PATH"))
-        if resolved_override:
-            return resolved_override
-
-    local_bin = (Path.home() / ".local" / "bin").resolve()
-    raw_path = env.get("PATH", os.defpath)
-    filtered: list[str] = []
-    for entry in raw_path.split(os.pathsep):
-        if not entry:
-            continue
-        try:
-            if Path(entry).resolve() == local_bin:
-                continue
-        except OSError:
-            pass
-        filtered.append(entry)
-
-    resolved = shutil.which("omp", path=os.pathsep.join(filtered))
-    if resolved:
-        return resolved
-    return shutil.which("omp", path=raw_path)
-
-
-def _to_nonneg_int(val: Any) -> int:
-    if isinstance(val, bool) or not isinstance(val, (int, float)):
-        return 0
-    return max(0, int(val))
-
-
-def parse_omp_events(raw_output: str, default_model: str) -> ParsedOmpResult:
-    """Parse ``omp -p --mode=json`` JSONL output without double-counting turn/agent summaries."""
-    assistant_text = ""
-    model_name = default_model
-    stop_reason = "end_turn"
-    found_assistant = False
-    error_message = ""
-    usage_totals = TokenUsage()
-
-    message_end_assistants: list[dict[str, Any]] = []
-    turn_end_assistants: list[dict[str, Any]] = []
-    agent_end_assistants: list[dict[str, Any]] = []
-
-    for raw_line in raw_output.splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(event, dict):
-            continue
-
-        event_type = event.get("type")
-        if event_type == "error":
-            err_val = event.get("error") or event.get("message") or "Unknown error"
-            error_message = str(err_val)
-        elif event_type == "message_end":
-            msg = event.get("message")
-            if isinstance(msg, dict) and msg.get("role") == "assistant":
-                message_end_assistants.append(msg)
-        elif event_type == "turn_end":
-            msg = event.get("message")
-            if isinstance(msg, dict) and msg.get("role") == "assistant":
-                turn_end_assistants.append(msg)
-        elif event_type == "agent_end":
-            msgs = event.get("messages")
-            if isinstance(msgs, list):
-                for item in msgs:
-                    if isinstance(item, dict) and item.get("role") == "assistant":
-                        agent_end_assistants.append(item)
-
-    assistant_messages = message_end_assistants or turn_end_assistants or agent_end_assistants
-
-    for msg in assistant_messages:
-        content = msg.get("content", [])
-        text_parts: list[str] = []
-        if isinstance(content, list):
-            for part in content:
-                if isinstance(part, dict):
-                    if part.get("type") == "text":
-                        text_parts.append(str(part.get("text", "")))
-                elif isinstance(part, str):
-                    text_parts.append(part)
-        elif isinstance(content, str):
-            text_parts.append(content)
-
-        if text_parts:
-            assistant_text = "".join(text_parts)
-            found_assistant = True
-
-        usage = msg.get("usage")
-        if isinstance(usage, dict):
-            usage_totals.input_tokens += _to_nonneg_int(
-                usage.get("input", usage.get("inputTokens", 0))
-            )
-            usage_totals.cache_read_input_tokens += _to_nonneg_int(
-                usage.get("cacheRead", usage.get("cacheReadInputTokens", 0))
-            )
-            usage_totals.cache_creation_input_tokens += _to_nonneg_int(
-                usage.get("cacheWrite", usage.get("cacheCreationInputTokens", 0))
-            )
-            usage_totals.output_tokens += _to_nonneg_int(
-                usage.get("output", usage.get("outputTokens", 0))
-            )
-
-        prov = msg.get("provider")
-        mod = msg.get("model")
-        if isinstance(prov, str) and prov and isinstance(mod, str) and mod and "/" not in mod:
-            model_name = f"{prov}/{mod}"
-        elif isinstance(mod, str) and mod:
-            model_name = mod
-
-        sr = msg.get("stopReason")
-        if isinstance(sr, str) and sr:
-            stop_reason = STOP_REASON_MAP.get(sr, sr)
-            if sr in ("error", "aborted"):
-                msg_err = msg.get("errorMessage")
-                if isinstance(msg_err, str) and msg_err and not error_message:
-                    error_message = msg_err
-
-    return ParsedOmpResult(
-        assistant_text=assistant_text,
-        model_name=model_name,
-        stop_reason=stop_reason,
-        found_assistant=found_assistant,
-        error_message=error_message,
-        usage=usage_totals,
-    )
 
 
 def run_omp(

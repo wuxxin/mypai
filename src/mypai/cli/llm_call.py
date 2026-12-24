@@ -1,7 +1,7 @@
 """Stateless single-turn LLM completion wrapper (`llm-call`).
 
 Supports:
-- ``--local``: direct HTTP call to local-router (``:21080/v1/chat/completions``)
+- ``--local``: direct HTTP call to local-router (``/v1/chat/completions``)
   with ``X-Client-Id`` and ``X-MyPAI-Call-Id``, native JSON schema
   ``response_format`` + local schema validation, and base64 ``image_url`` blocks.
 - ``--cloud``: delegates to ``agy-call --workflow`` (default) or
@@ -25,11 +25,16 @@ from typing import Any
 
 import httpx
 
-from mypai.cli.common import normalize_router_base_url
 from mypai.cli.omp_call import resolve_omp_cloud_model
 from mypai.cli.shim_common import is_cloud_provider_prefix
 from mypai.cli.telemetry import TurnTelemetry, resolve_telemetry_source
-from mypai.defaults import DEFAULT_LOCAL_CHAT_MODEL
+from mypai.defaults import normalize_router_base_url
+from mypai.http_clients import (
+    build_router_headers,
+    extract_openai_choice_text,
+    extract_openai_usage,
+    strip_code_fence,
+)
 
 VALID_ROLES: frozenset[str] = frozenset({"chat", "fast", "tiny"})
 VALID_RUNNERS: frozenset[str] = frozenset({"agy", "omp"})
@@ -38,7 +43,7 @@ MAX_IMAGE_BYTES = 25 * 1024 * 1024  # 25 MiB
 _USAGE = """Usage: llm-call --local|--cloud [options] [prompt | -]
 
 Required lane (mutually exclusive):
-  --local                     Direct completion against local-router (:21080/v1/chat/completions)
+  --local                     Direct completion against local-router (/v1/chat/completions)
   --cloud                     Delegate to agy-call --workflow (or omp-call --cloud --workflow)
 
 Options:
@@ -213,15 +218,17 @@ def resolve_local_model(
         return cleaned
 
     role_env_key = f"MYPAI_LLM_MODEL_{role.upper()}"
-    for candidate in (
-        env.get(role_env_key, ""),
-        env.get("LIFEOS_TOOLS_MODEL_NAME", ""),
-        DEFAULT_LOCAL_CHAT_MODEL,
-    ):
-        cleaned = candidate.strip()
-        if cleaned:
-            return cleaned.removeprefix("llama.cpp/")
-    return DEFAULT_LOCAL_CHAT_MODEL.removeprefix("llama.cpp/")
+    role_override = env.get(role_env_key, "").strip()
+    if role_override:
+        return role_override.removeprefix("llama.cpp/")
+
+    if role in ("tiny", "fast"):
+        return "tiny"
+
+    lifeos_default = env.get("LIFEOS_TOOLS_MODEL_NAME", "").strip()
+    if lifeos_default:
+        return lifeos_default.removeprefix("llama.cpp/")
+    return "chat"
 
 
 def load_json_schema(raw: str) -> tuple[dict[str, Any], str]:
@@ -247,16 +254,6 @@ def load_json_schema(raw: str) -> tuple[dict[str, Any], str]:
         raise LlmCallError("JSON schema must be a JSON object")
     compact = json.dumps(parsed, separators=(",", ":"), ensure_ascii=False)
     return parsed, compact
-
-
-def _strip_code_fence(text: str) -> str:
-    cleaned = text.strip()
-    if cleaned.startswith("```"):
-        lines = cleaned.splitlines()
-        if len(lines) >= 2:
-            inner = lines[1:-1] if lines[-1].strip().startswith("```") else lines[1:]
-            return "\n".join(inner).strip()
-    return cleaned
 
 
 def _matches_schema_type(value: Any, expected: str) -> bool:
@@ -326,7 +323,7 @@ def validate_against_schema(value: Any, schema: dict[str, Any], path: str = "$")
 
 def parse_and_validate_json_response(raw_text: str, schema: dict[str, Any]) -> Any:
     """Parse assistant JSON text and validate against *schema*."""
-    candidate = _strip_code_fence(raw_text)
+    candidate = strip_code_fence(raw_text)
     try:
         parsed = json.loads(candidate)
     except json.JSONDecodeError as exc:
@@ -399,50 +396,6 @@ def encode_image_data_url(image_path: str) -> str:
     return f"data:{mime};base64,{b64}"
 
 
-def _extract_choice_text(payload: dict[str, Any]) -> str:
-    choices = payload.get("choices")
-    if not isinstance(choices, list) or not choices:
-        return ""
-    msg = choices[0].get("message") if isinstance(choices[0], dict) else None
-    if not isinstance(msg, dict):
-        return ""
-    content = msg.get("content")
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        parts = [
-            str(part.get("text", ""))
-            for part in content
-            if isinstance(part, dict) and part.get("type") == "text"
-        ]
-        return "".join(parts)
-    return ""
-
-
-def _extract_openai_usage(payload: dict[str, Any]) -> dict[str, int]:
-    usage = payload.get("usage")
-    if not isinstance(usage, dict):
-        return {"input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0}
-
-    def _int(val: Any) -> int:
-        if isinstance(val, bool) or not isinstance(val, (int, float)):
-            return 0
-        return max(0, int(val))
-
-    details = usage.get("prompt_tokens_details")
-    cached = 0
-    if isinstance(details, dict):
-        cached = _int(details.get("cached_tokens", 0))
-    if cached == 0:
-        cached = _int(usage.get("cached_tokens", usage.get("cache_read_input_tokens", 0)))
-
-    return {
-        "input_tokens": _int(usage.get("prompt_tokens", usage.get("input_tokens", 0))),
-        "cached_input_tokens": cached,
-        "output_tokens": _int(usage.get("completion_tokens", usage.get("output_tokens", 0))),
-    }
-
-
 def _resolve_delegate_cmd(name: str, module_name: str) -> list[str]:
     found = shutil.which(name)
     if found:
@@ -504,11 +457,12 @@ def _run_local(
             },
         }
 
-    headers = {
-        "Content-Type": "application/json",
-        "X-Client-Id": client_id,
-        "X-MyPAI-Call-Id": call_id,
-    }
+    headers = build_router_headers(
+        client_id=client_id,
+        call_id=call_id,
+        extra={"Content-Type": "application/json"},
+        env=env,
+    )
 
     try:
         if http_client is not None:
@@ -531,9 +485,9 @@ def _run_local(
     if not isinstance(payload, dict):
         raise LlmCallError("Local router returned unexpected non-object response")
 
-    text = _extract_choice_text(payload)
+    text = extract_openai_choice_text(payload)
     resolved_model = str(payload.get("model") or target_model).strip() or target_model
-    usage = _extract_openai_usage(payload)
+    usage = extract_openai_usage(payload)
     return text, resolved_model, usage
 
 

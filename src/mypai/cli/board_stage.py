@@ -3,7 +3,7 @@
 Eliminates raw HTTP/curl/jq glue in Dagu YAML by providing typed subcommands:
 - ``authorize``: fail-closed Postgres proof-of-dispatch check (<= 5s)
 - ``complete``: report stage outcome + typed artifacts (and ``DAG_FAILED_STEPS``) back to Gateway
-- ``intake``: fail-closed ``local-tiny`` (``nanbeige4.3-3b``) privacy pre-classification + sanitized spec staging
+- ``intake``: fail-closed ``tiny`` privacy pre-classification + sanitized spec staging
 - ``plan``: structured plan generation -> ``<work_root>/plans/<PL-uuidv7>.json``
 - ``build``: isolated git worktree (or non-coding deliverable) execution with revision context
 - ``verify-deterministic``: Step 1 tests (with empty-suite guard) + ``git diff`` -> ``changes.patch`` + ``diff.html``
@@ -29,13 +29,21 @@ from typing import Any, cast
 
 import httpx
 
-from mypai.defaults import DEFAULT_GATEWAY_URL, default_lifeos_cwd, default_xdg_state_home
+from mypai.defaults import (
+    DEFAULT_BUILD_PRINT_TIMEOUT,
+    default_cloud_work_root,
+    default_lifeos_cwd,
+    default_local_work_root,
+    resolve_gateway_url,
+)
 from mypai.gateway.board_schemas import (
+    ERROR_CLASSES,
     BoardAuthorizeStageRequest,
     BoardLane,
     BoardPrivacyScope,
     BoardStage,
     BoardStageCompleteRequest,
+    ErrorClass,
     GoalCriterionResult,
     GoalEvidencePayload,
     GoalStatus,
@@ -48,13 +56,17 @@ from mypai.gateway.board_schemas import (
     validate_lane_runner,
 )
 from mypai.gateway.ids import new_plan_id, short_handle
+from mypai.prompts import load_prompt_asset
 
 AUTHORIZE_TIMEOUT_SECONDS = 5.0
 COMPLETE_TIMEOUT_SECONDS = 45.0
 DEFAULT_TEST_CMD_TIMEOUT_SECONDS = 300.0
+AGY_PROBE_TIMEOUT_SECONDS = 20.0
 MAX_PATCH_AUDIT_CHARS = 24_000
 MAX_RESULT_AUDIT_CHARS = 16_000
+MAX_PROVE_AUDIT_CHARS = 8_000
 MAX_CMD_OUTPUT_EXCERPT_CHARS = 4_000
+MAX_ERROR_DETAIL_CHARS = 7_500
 
 _EMPTY_TEST_SUITE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bcollected 0 items\b", re.IGNORECASE),
@@ -137,14 +149,17 @@ GOAL_AUDIT_JSON_SCHEMA: dict[str, Any] = {
 class BoardStageError(RuntimeError):
     """Fail-closed operational error raised by board-stage subcommands."""
 
+    def __init__(self, message: str, *, error_class: ErrorClass | None = None) -> None:
+        super().__init__(message)
+        self.error_class: ErrorClass | None = error_class
+
 
 def _iso_utc_now() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 def _resolve_gateway_url(explicit: str | None, env: Mapping[str, str]) -> str:
-    raw = (explicit or env.get("PRINCIPAL_GATEWAY_URL") or DEFAULT_GATEWAY_URL).strip()
-    return raw.rstrip("/")
+    return resolve_gateway_url(explicit, env=env)
 
 
 def _require_gateway_token(env: Mapping[str, str]) -> str:
@@ -279,13 +294,7 @@ def _write_json_file(path: Path, payload: dict[str, Any]) -> None:
 
 
 def _default_work_roots(env: Mapping[str, str]) -> tuple[Path, Path]:
-    lifeos_raw = (env.get("LIFEOS_CWD") or "").strip()
-    local_base = (Path(lifeos_raw).expanduser() if lifeos_raw else default_lifeos_cwd()) / "WORK"
-    state_raw = (env.get("XDG_STATE_HOME") or "").strip()
-    cloud_base = (
-        (Path(state_raw).expanduser() if state_raw else default_xdg_state_home()) / "mypai" / "work"
-    )
-    return local_base, cloud_base
+    return default_local_work_root(env=env), default_cloud_work_root(env=env)
 
 
 def _run_llm_json(
@@ -539,6 +548,40 @@ def _format_failure_error(
     return err_text or None
 
 
+def _read_bounded_error_tail(path: Path, *, max_chars: int = MAX_ERROR_DETAIL_CHARS) -> str:
+    """Read the bounded UTF-8 tail of a stage error log file (returns '' if missing/unreadable)."""
+    if not path.is_file():
+        return ""
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+    if not raw:
+        return ""
+    if len(raw) <= max_chars:
+        return raw
+    return raw[-max_chars:]
+
+
+def _infer_error_class(
+    explicit: str | None,
+    *,
+    error_msg: str | None,
+    error_detail: str | None,
+) -> ErrorClass | None:
+    if explicit and explicit.strip():
+        cleaned = explicit.strip()
+        if cleaned not in ERROR_CLASSES:
+            raise BoardStageError(
+                f"Invalid --error-class {cleaned!r}; expected one of: {', '.join(sorted(ERROR_CLASSES))}"
+            )
+        return cast(ErrorClass, cleaned)
+    combined = f"{error_msg or ''}\n{error_detail or ''}".lower()
+    if "runner unavailable: headless-agy probe failed" in combined:
+        return "infra_unavailable"
+    return None
+
+
 def cmd_complete(
     args: argparse.Namespace,
     *,
@@ -576,6 +619,25 @@ def cmd_complete(
     elif args.error:
         error_msg = args.error.strip() or None
 
+    detail_parts: list[str] = []
+    raw_error_detail = getattr(args, "error_detail", None)
+    if isinstance(raw_error_detail, str) and raw_error_detail.strip():
+        detail_parts.append(raw_error_detail.strip())
+    raw_error_file = getattr(args, "error_file", None)
+    if isinstance(raw_error_file, str) and raw_error_file.strip():
+        tail = _read_bounded_error_tail(Path(raw_error_file).expanduser())
+        if tail:
+            detail_parts.append(tail)
+    error_detail: str | None = (
+        "\n\n".join(detail_parts)[-MAX_ERROR_DETAIL_CHARS:] if detail_parts else None
+    )
+
+    error_class = _infer_error_class(
+        getattr(args, "error_class", None),
+        error_msg=error_msg,
+        error_detail=error_detail,
+    )
+
     owned_client = client is None
     http_client = client or httpx.Client(timeout=COMPLETE_TIMEOUT_SECONDS)
     try:
@@ -586,6 +648,8 @@ def cmd_complete(
             outcome=args.outcome,
             artifacts=artifacts,
             error=error_msg,
+            error_class=error_class,
+            error_detail=error_detail,
         )
         try:
             resp = http_client.post(
@@ -617,7 +681,7 @@ def cmd_complete(
 
 
 def cmd_intake(args: argparse.Namespace, *, env: Mapping[str, str]) -> dict[str, Any]:
-    """Fail-closed local-tiny (nanbeige4.3-3b) privacy pre-classification & sanitized spec staging."""
+    """Fail-closed ``tiny`` privacy pre-classification & sanitized spec staging."""
     card = _read_json_file(Path(args.card_json))
     orig_scope = _card_privacy_scope(card)
     orig_source = str(card.get("source") or "principal").strip().lower()
@@ -647,20 +711,18 @@ def cmd_intake(args: argparse.Namespace, *, env: Mapping[str, str]) -> dict[str,
     parsed: dict[str, Any] = {}
     classifier_error: str | None = None
     try:
+        system_prompt = load_prompt_asset("board-privacy-classifier.md")
         parsed = _run_llm_json(
             stage_lane="LOCAL",
             runner="lifeos-local",
             schema=INTAKE_JSON_SCHEMA,
-            system_prompt=(
-                "You are a fail-closed local Work Board privacy classifier (nanbeige4.3-3b). "
-                "When in doubt, always classify as private_required. Return only strict JSON."
-            ),
+            system_prompt=system_prompt,
             user_prompt=prompt,
             source="workflow:intake-local",
             timeout=90.0,
             env=env,
             local_role="tiny",
-            local_model="nanbeige4.3-3b",
+            local_model="tiny",
         )
     except (BoardStageError, ValueError, OSError, subprocess.TimeoutExpired) as exc:
         classifier_error = str(exc)[:300]
@@ -785,7 +847,7 @@ def cmd_plan(args: argparse.Namespace, *, env: Mapping[str, str]) -> dict[str, A
         stage_lane=effective_llm_lane,
         runner=effective_llm_runner,
         schema=PLAN_JSON_SCHEMA,
-        system_prompt="You are a Principal Work Board planner. Return only strict JSON matching the schema. Do not modify files or run shell commands.",
+        system_prompt=load_prompt_asset("board-planner.md"),
         user_prompt=prompt,
         source=source,
         timeout=240.0,
@@ -835,6 +897,60 @@ def cmd_plan(args: argparse.Namespace, *, env: Mapping[str, str]) -> dict[str, A
     return payload
 
 
+def _parse_duration_seconds(raw: str, *, default_seconds: float = 1200.0) -> float:
+    cleaned = raw.strip().lower()
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(s|m|h)?", cleaned)
+    if not m:
+        return default_seconds
+    val = float(m.group(1))
+    unit = m.group(2) or "s"
+    if unit == "h":
+        return val * 3600.0
+    if unit == "m":
+        return val * 60.0
+    return val
+
+
+def _probe_agy_runner(agy_bin: str, *, env: Mapping[str, str]) -> None:
+    """Run ``agy-call --probe`` before dispatching a CLOUD agy build; fail fast with infra_unavailable."""
+    try:
+        proc = subprocess.run(
+            [agy_bin, "--probe"],
+            capture_output=True,
+            text=True,
+            env=dict(env),
+            timeout=AGY_PROBE_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise BoardStageError(
+            f"runner unavailable: headless-agy probe failed (timed out after {AGY_PROBE_TIMEOUT_SECONDS:g}s)",
+            error_class="infra_unavailable",
+        ) from exc
+    except OSError as exc:
+        raise BoardStageError(
+            f"runner unavailable: headless-agy probe failed ({exc})",
+            error_class="infra_unavailable",
+        ) from exc
+
+    if proc.returncode != 0:
+        detail = ""
+        raw_out = proc.stdout.strip()
+        if raw_out.startswith("{"):
+            try:
+                parsed = json.loads(raw_out)
+                if isinstance(parsed, dict) and isinstance(parsed.get("error"), str):
+                    detail = parsed["error"].strip()
+            except json.JSONDecodeError:
+                pass
+        if not detail:
+            detail = (proc.stderr or proc.stdout).strip()[:300] or f"rc={proc.returncode}"
+        raise BoardStageError(
+            f"runner unavailable: headless-agy probe failed ({detail})",
+            error_class="infra_unavailable",
+        )
+
+
 def _invoke_build_runner(
     *,
     stage_lane: BoardLane,
@@ -842,8 +958,16 @@ def _invoke_build_runner(
     worktree_dir: Path,
     prompt: str,
     env: Mapping[str, str],
+    print_timeout: str | None = None,
 ) -> str:
     source = f"workflow:build-{'local' if stage_lane == 'LOCAL' else 'cloud'}"
+    resolved_print_timeout = (
+        (print_timeout or "").strip()
+        or (env.get("MYPAI_BOARD_BUILD_PRINT_TIMEOUT") or "").strip()
+        or DEFAULT_BUILD_PRINT_TIMEOUT
+    )
+    proc_timeout = max(1800.0, _parse_duration_seconds(resolved_print_timeout) + 120.0)
+
     if stage_lane == "LOCAL":
         omp_bin = _resolve_bin("omp-call", env, env_override="MYPAI_OMP_CALL_BIN")
         cmd = [
@@ -871,26 +995,38 @@ def _invoke_build_runner(
         ]
     else:
         agy_bin = _resolve_bin("agy-call", env, env_override="MYPAI_AGY_CALL_BIN")
+        _probe_agy_runner(agy_bin, env=env)
         cmd = [
             agy_bin,
             "--workflow",
             "--dangerously-skip-permissions",
+            "--print-timeout",
+            resolved_print_timeout,
             "--source",
             source,
             prompt,
         ]
 
-    proc = subprocess.run(
-        cmd,
-        cwd=str(worktree_dir),
-        capture_output=True,
-        text=True,
-        env=dict(env),
-        timeout=1800.0,
-    )
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(worktree_dir),
+            capture_output=True,
+            text=True,
+            env=dict(env),
+            timeout=proc_timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise BoardStageError(
+            f"Build runner ({runner}) timed out after {proc_timeout:g}s",
+            error_class="timeout",
+        ) from exc
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout).strip()[:600]
-        raise BoardStageError(f"Build runner ({runner}) failed (rc={proc.returncode}): {detail}")
+        raise BoardStageError(
+            f"Build runner ({runner}) failed (rc={proc.returncode}): {detail}",
+            error_class="build_error",
+        )
     return proc.stdout
 
 
@@ -964,6 +1100,7 @@ def cmd_build(args: argparse.Namespace, *, env: Mapping[str, str]) -> dict[str, 
             worktree_dir=worktree_dir,
             prompt=prompt,
             env=env,
+            print_timeout=getattr(args, "print_timeout", None),
         )
 
         status_out = _run_git(worktree_dir, ["status", "--porcelain"], env=env).stdout.strip()
@@ -1009,6 +1146,7 @@ def cmd_build(args: argparse.Namespace, *, env: Mapping[str, str]) -> dict[str, 
             worktree_dir=worktree_dir,
             prompt=prompt,
             env=env,
+            print_timeout=getattr(args, "print_timeout", None),
         )
         result_file = worktree_dir / "result.md"
         if not result_file.is_file() or not result_file.read_text(encoding="utf-8").strip():
@@ -1334,6 +1472,13 @@ def cmd_verify_audit(args: argparse.Namespace, *, env: Mapping[str, str]) -> dic
             :MAX_RESULT_AUDIT_CHARS
         ]
 
+    prove_path = evidence_dir / "lifeos-review-prove.txt"
+    prove_excerpt = ""
+    if prove_path.is_file():
+        prove_excerpt = prove_path.read_text(encoding="utf-8", errors="replace").strip()[
+            :MAX_PROVE_AUDIT_CHARS
+        ]
+
     criteria_list = "\n".join(f"- {c}" for c in (plan.get("acceptance_criteria") or []))
     prompt = (
         f"You are an independent fresh-context verifier auditing Work Board card {short_handle(args.card_id)}.\n"
@@ -1347,17 +1492,18 @@ def cmd_verify_audit(args: argparse.Namespace, *, env: Mapping[str, str]) -> dic
     )
     if deliverable_excerpt:
         prompt += f"\nDeliverable Excerpt (result.md):\n```markdown\n{deliverable_excerpt}\n```\n"
+    if prove_excerpt:
+        prompt += (
+            f"\nLifeOS Review Prove Output (lifeos-review-prove.txt):\n"
+            f"```text\n{prove_excerpt}\n```\n"
+        )
 
     source = f"workflow:verify-{'local' if stage_lane == 'LOCAL' else 'cloud'}"
     parsed = _run_llm_json(
         stage_lane=effective_llm_lane,
         runner=effective_llm_runner,
         schema=GOAL_AUDIT_JSON_SCHEMA,
-        system_prompt=(
-            "You are a strict, independent Evidence Pack verifier. "
-            "Return only JSON matching the schema with truthful PASS/FAIL/UNVERIFIED verdicts. "
-            "Do not modify files or run shell commands."
-        ),
+        system_prompt=load_prompt_asset("board-verifier.md"),
         user_prompt=prompt,
         source=source,
         timeout=240.0,
@@ -1411,6 +1557,9 @@ def cmd_verify_audit(args: argparse.Namespace, *, env: Mapping[str, str]) -> dic
         "diff_html_path": test_payload.diff_html_path,
         "patch_path": test_payload.patch_path,
     }
+    if prove_excerpt:
+        summary_json["lifeos_review_prove_path"] = str(prove_path.resolve())
+        summary_json["lifeos_review_prove_excerpt"] = prove_excerpt
     complete_payload: dict[str, Any] = {
         "attempt_no": attempt_no,
         "plan_id": args.plan_id,
@@ -1612,13 +1761,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_comp.add_argument("--payload-json", default=None)
     p_comp.add_argument("--card-json", default=None)
     p_comp.add_argument("--error", default=None)
+    p_comp.add_argument(
+        "--error-class",
+        default=None,
+        choices=sorted(ERROR_CLASSES),
+        help="Structured failure taxonomy class for deterministic Gateway routing",
+    )
+    p_comp.add_argument(
+        "--error-file",
+        default=None,
+        help="Read bounded tail from PATH into error_detail",
+    )
+    p_comp.add_argument(
+        "--error-detail",
+        default=None,
+        help="Optional structured error detail string",
+    )
     p_comp.add_argument("--failed-steps", default=None)
     p_comp.add_argument("--gateway-url", default=None)
     p_comp.add_argument("--json", action="store_true")
 
     p_intake = sub.add_parser(
         "intake",
-        help="Fail-closed privacy pre-classification via local-tiny and sanitized spec staging",
+        help="Fail-closed privacy pre-classification via logical tiny model and sanitized spec staging",
     )
     p_intake.add_argument("--card-id", required=True)
     p_intake.add_argument("--work-root", required=True)
@@ -1641,6 +1806,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_build.add_argument("--card-json", required=True)
     p_build.add_argument("--plan-id", required=True)
     p_build.add_argument("--runner", default=None)
+    p_build.add_argument(
+        "--print-timeout",
+        default=None,
+        help=(
+            f"Explicit --print-timeout passed to agy-call during build "
+            f"(default: $MYPAI_BOARD_BUILD_PRINT_TIMEOUT or {DEFAULT_BUILD_PRINT_TIMEOUT})"
+        ),
+    )
     p_build.add_argument("--output-payload", default=None)
 
     p_vdet = sub.add_parser(
@@ -1741,7 +1914,13 @@ def main(
                 print(text)
         else:
             raise BoardStageError(f"Unknown subcommand: {args.subcommand}")
-    except (BoardStageError, ValueError) as exc:
+    except BoardStageError as exc:
+        if exc.error_class:
+            print(f"board-stage error ({exc.error_class}): {exc}", file=sys.stderr)
+        else:
+            print(f"board-stage error: {exc}", file=sys.stderr)
+        return 1
+    except ValueError as exc:
         print(f"board-stage error: {exc}", file=sys.stderr)
         return 1
     return 0

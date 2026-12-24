@@ -21,7 +21,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, TextIO
 
-DEFAULT_GATEWAY_URL = "http://127.0.0.1:22085"
+from mypai.defaults import DEFAULT_GATEWAY_URL
+
 DEFAULT_TIMEOUT_SECONDS = 2.0
 
 _DEFAULT_APP_DATA_DIR = "~/.gemini/antigravity"
@@ -325,7 +326,7 @@ def build_telemetry_payload(
     return {
         "call_id": f"CL-{conversation_id.lower()}",
         "source": "agy:interactive",
-        "caller_type": "interactive",
+        "caller_type": "interactive-gui",
         "client_id": "agy",
         "lane": "cloud",
         "runner": "agy",

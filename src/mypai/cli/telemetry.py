@@ -2,7 +2,7 @@
 
 Mints RFC 9562 ``CL-<uuidv7>`` call IDs, links nested invocations via
 ``MYPAI_PARENT_CALL_ID``, and posts non-blocking ``start`` / ``finish``
-UPSERTs to ``POST /v1/telemetry/turns`` on ``mypai-principal-gateway``.
+UPSERTs to ``POST /v1/telemetry/turns`` on ``mypai-gateway``.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from typing import Any, Literal
 
-from mypai.defaults import DEFAULT_GATEWAY_URL
+from mypai.defaults import resolve_gateway_url
 from mypai.gateway.ids import new_call_id
 
 PARENT_CALL_ID_ENV = "MYPAI_PARENT_CALL_ID"
@@ -140,8 +140,8 @@ class TurnTelemetry:
         ).strip() or None
         self.metadata: dict[str, Any] = dict(metadata) if metadata else {}
 
-        raw_url = (gateway_url or env.get("PRINCIPAL_GATEWAY_URL") or DEFAULT_GATEWAY_URL).strip()
-        self._endpoint: str = f"{raw_url.rstrip('/')}/v1/telemetry/turns"
+        raw_url = resolve_gateway_url(gateway_url, env=env)
+        self._endpoint: str = f"{raw_url}/v1/telemetry/turns"
         if gateway_token is not None:
             self._token: str = gateway_token.strip()
         else:

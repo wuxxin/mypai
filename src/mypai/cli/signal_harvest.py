@@ -1,7 +1,7 @@
 """Nightly Gateway signal harvester (`lifeos-signal-harvest`) for `lifeos-memory-consolidation`.
 
 Runs strictly locally on `mypai-dagu-local` (mounts `private: [lifeos]`):
-1. Queries bounded last-24h non-ephemeral Gateway history from `:22085`
+1. Queries bounded last-24h non-ephemeral Gateway history from ``mypai-gateway``
    (`GET /v1/overview?include_host=false` events + `GET /v1/board/cards?status=done&since=<24h>`),
    explicitly excluding ephemeral `principal_turn_telemetry` / `oneoffs` noise.
 2. Writes a compact local Markdown digest to
@@ -30,9 +30,10 @@ from typing import Any
 
 import httpx
 
-from mypai.defaults import DEFAULT_GATEWAY_URL, default_lifeos_cwd
+from mypai.defaults import default_lifeos_cwd, resolve_gateway_url
 from mypai.gateway.board_schemas import BoardCardCreateRequest
 from mypai.gateway.ids import short_handle
+from mypai.prompts import load_prompt_asset
 
 MAX_HARVEST_IDEAS = 3
 MAX_STALE_IDEAS = 10
@@ -496,6 +497,7 @@ def _propose_ideas_via_llm(
         f"- Keep slugs short lowercase kebab-case.\n\n"
         f"{digest_text}"
     )
+    system_prompt = load_prompt_asset("signal-harvester.md")
     cmd = [
         llm_bin,
         "--local",
@@ -504,10 +506,7 @@ def _propose_ideas_via_llm(
         "--json-schema",
         json.dumps(HARVEST_IDEAS_SCHEMA, separators=(",", ":"), ensure_ascii=False),
         "--system",
-        (
-            "You are a local LifeOS nightly signal harvester. Output only strict JSON matching the schema. "
-            "Never duplicate open ideas or recently dismissed themes; flag obsolete open ideas advisably in stale_ideas."
-        ),
+        system_prompt,
         "--timeout",
         "180",
         "--source",
@@ -772,9 +771,7 @@ def main(
         print("lifeos-signal-harvest error: PRINCIPAL_GATEWAY_TOKEN is not set", file=sys.stderr)
         return 1
 
-    gateway_url = (
-        args.gateway_url or effective_env.get("PRINCIPAL_GATEWAY_URL") or DEFAULT_GATEWAY_URL
-    ).strip()
+    gateway_url = resolve_gateway_url(args.gateway_url, env=effective_env)
     lifeos_raw = (args.lifeos_cwd or effective_env.get("LIFEOS_CWD") or "").strip()
     lifeos_cwd = Path(lifeos_raw).expanduser() if lifeos_raw else default_lifeos_cwd()
     date_str = (args.date or datetime.now(timezone.utc).strftime("%Y-%m-%d")).strip()

@@ -673,3 +673,94 @@ def test_snapshot_writes_atomic_0600_json_and_handles_partial_errors(
     )
     assert rc3 != 0
     assert not escaped_out.exists()
+
+
+def test_recap_unconfigured_compact_detailed_and_cached_fallback(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env, lifeos = _make_fake_env(tmp_path)
+
+    # 1. Unconfigured -> exits 0 with empty stdout (plain) and configured=False (--json)
+    rc_empty = local_pim.main(["recap"], env=env, which=_fake_which({}))
+    assert rc_empty == 0
+    assert capsys.readouterr().out == ""
+
+    rc_empty_json = local_pim.main(["recap", "--json"], env=env, which=_fake_which({}))
+    assert rc_empty_json == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "configured": False,
+        "style": "compact",
+        "markdown": "",
+        "calendar_count": 0,
+        "mail_count": 0,
+        "unread_count": 0,
+    }
+
+    # 2. Configured cached snapshot -> compact (evening-review) & detailed (daily-digest)
+    snap_path = lifeos / "PIM" / "state" / "latest.json"
+    snap_path.parent.mkdir(parents=True, exist_ok=True)
+    snap_data = {
+        "configured": True,
+        "calendar": {
+            "today": [
+                {
+                    "start-long": f"2026-12-24 0{i}:00",
+                    "end-long": f"2026-12-24 0{i}:30",
+                    "title": f"Meeting {i}",
+                    "location": f"Room {i}" if i == 1 else "",
+                }
+                for i in range(1, 8)
+            ]
+        },
+        "mail": {
+            "unread_count": 2,
+            "envelopes": [
+                {
+                    "id": str(i),
+                    "subject": f"Subject {i}",
+                    "from": [{"name": f"Sender {i}", "email": f"s{i}@example.org"}],
+                }
+                for i in range(1, 8)
+            ],
+        },
+    }
+    snap_path.write_text(json.dumps(snap_data), encoding="utf-8")
+
+    # Compact default: bold markdown headers, max 5 calendar & 5 mail
+    rc_compact = local_pim.main(["recap", "--no-refresh"], env=env, which=_fake_which({}))
+    assert rc_compact == 0
+    out_compact = capsys.readouterr().out
+    assert "**Today calendar recap:**" in out_compact
+    assert "- 2026-12-24 01:00: Meeting 1" in out_compact
+    assert "Meeting 6" not in out_compact
+    assert "**Recent mail:** 7 listed (2 unread)" in out_compact
+    assert "- Subject 5" in out_compact
+    assert "Subject 6" not in out_compact
+
+    # Detailed style: includes end-long, @ location, sender, and default 10 cap
+    rc_detailed = local_pim.main(
+        ["recap", "--style", "detailed", "--no-refresh"],
+        env=env,
+        which=_fake_which({}),
+    )
+    assert rc_detailed == 0
+    out_detailed = capsys.readouterr().out
+    assert "Today calendar events:" in out_detailed
+    assert "- 2026-12-24 01:00 - 2026-12-24 01:30: Meeting 1 @ Room 1" in out_detailed
+    assert "Meeting 7" in out_detailed
+    assert "Recent inbox envelopes (7 listed, 2 unread):" in out_detailed
+    assert "- Sender 1: Subject 1" in out_detailed
+    assert "- Sender 7: Subject 7" in out_detailed
+
+    # Custom limits + JSON envelope
+    rc_lim = local_pim.main(
+        ["recap", "--no-refresh", "--calendar-limit", "2", "--mail-limit", "1", "--json"],
+        env=env,
+        which=_fake_which({}),
+    )
+    assert rc_lim == 0
+    lim_payload = json.loads(capsys.readouterr().out)
+    assert lim_payload["configured"] is True
+    assert lim_payload["calendar_count"] == 2
+    assert lim_payload["mail_count"] == 1
+    assert lim_payload["unread_count"] == 2

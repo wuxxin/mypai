@@ -349,7 +349,7 @@ def test_intake_uses_local_tiny_fails_closed_and_sanitizes_non_private_spec(
     data = json.loads(out_priv.read_text(encoding="utf-8"))
     assert data["privacy_scope"] == "private_required"
     assert "--role tiny" in llm_args_log.read_text(encoding="utf-8")
-    assert "--model nanbeige4.3-3b" in llm_args_log.read_text(encoding="utf-8")
+    assert "--model tiny" in llm_args_log.read_text(encoding="utf-8")
     capsys.readouterr()
 
     # 2. non_private card with private path leaked in description gets sanitized into cloud work root!
@@ -745,9 +745,17 @@ def test_build_adopts_existing_worktree_after_lane_change(
         "done\n"
         'printf "line2\\n" >> "${cwd}/app.txt"\n',
     )
+    agy_calls_log = tmp_path / "agy-calls.log"
     fake_agy = _make_executable(
         tmp_path / "fake-agy-call",
-        '#!/usr/bin/env bash\nset -euo pipefail\nprintf "line3\\n" >> app.txt\n',
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f'printf "%s\\n" "$*" >> "{agy_calls_log}"\n'
+        'if [[ "${1:-}" == "--probe" ]]; then\n'
+        '  printf \'{"ok":true,"models_count":3}\\n\'\n'
+        "  exit 0\n"
+        "fi\n"
+        'printf "line3\\n" >> app.txt\n',
     )
     env = {
         **os.environ,
@@ -834,6 +842,9 @@ def test_build_adopts_existing_worktree_after_lane_change(
     )
     assert ancestry.returncode == 0
     assert "line2\nline3\n" in (local_worktree / "app.txt").read_text(encoding="utf-8")
+    agy_log_lines = agy_calls_log.read_text(encoding="utf-8").splitlines()
+    assert agy_log_lines[0] == "--probe"
+    assert "--print-timeout 20m" in agy_log_lines[1]
 
 
 def test_verify_deterministic_catches_silent_exit_zero_empty_suite(
@@ -985,3 +996,268 @@ def test_all_eight_work_board_dags_phase12_contracts() -> None:
             assert "lifeos_review_prove" in steps
             assert "Review.ts" in str(steps["lifeos_review_prove"].get("run") or "")
             assert "prove" in str(steps["lifeos_review_prove"].get("run") or "")
+
+
+def test_build_agy_probe_failure_fails_fast_with_infra_unavailable_and_custom_print_timeout(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo_dir = tmp_path / "repo"
+    _init_git_repo(repo_dir)
+    card_id = new_work_card_id()
+    plan_id = "PL-01945a2b-5555-7aaa-8bbb-00000011c0de"
+    work_root = tmp_path / "cloud" / card_id
+    (work_root / "plans").mkdir(parents=True, exist_ok=True)
+    (work_root / "plans" / f"{plan_id}.json").write_text(
+        json.dumps(
+            {
+                "plan_id": plan_id,
+                "goal": "Implement feature",
+                "acceptance_criteria": ["Done"],
+                "test_commands": [],
+                "risk_level": "low",
+                "files_to_touch": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    card_file = tmp_path / "card.json"
+    card_file.write_text(
+        json.dumps(
+            {
+                "id": card_id,
+                "title": "Cloud card",
+                "description": "Public repo edit",
+                "privacy_scope": "non_private",
+                "stage_routes": default_stage_routes("non_private").model_dump(mode="json"),
+                "repo_path": str(repo_dir),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. Failing probe aborts immediately before build turn and reports infra_unavailable
+    invocations = tmp_path / "invocations.log"
+    broken_agy = _make_executable(
+        tmp_path / "broken-agy",
+        "#!/usr/bin/env bash\n"
+        f'printf "%s\\n" "$*" >> "{invocations}"\n'
+        'printf \'{"ok":false,"error":"DEADLINE_EXCEEDED: auth expired"}\\n\'\n'
+        "exit 3\n",
+    )
+    rc_fail = board_stage.main(
+        [
+            "build",
+            "--card-id",
+            card_id,
+            "--stage-lane",
+            "CLOUD",
+            "--runner",
+            "agy",
+            "--work-root",
+            str(work_root),
+            "--card-json",
+            str(card_file),
+            "--plan-id",
+            plan_id,
+        ],
+        env={**os.environ, "MYPAI_AGY_CALL_BIN": str(broken_agy)},
+    )
+    assert rc_fail == 1
+    err = capsys.readouterr().err
+    assert "infra_unavailable" in err
+    assert "runner unavailable: headless-agy probe failed (DEADLINE_EXCEEDED: auth expired)" in err
+    assert invocations.read_text(encoding="utf-8").splitlines() == ["--probe"]
+
+    # 2. Custom --print-timeout is forwarded to agy-call --workflow
+    ok_invocations = tmp_path / "ok-invocations.log"
+    ok_agy = _make_executable(
+        tmp_path / "ok-agy",
+        "#!/usr/bin/env bash\n"
+        f'printf "%s\\n" "$*" >> "{ok_invocations}"\n'
+        'if [[ "${1:-}" == "--probe" ]]; then printf \'{"ok":true}\\n\'; exit 0; fi\n'
+        'printf "built\\n" >> app.txt\n',
+    )
+    rc_ok = board_stage.main(
+        [
+            "build",
+            "--card-id",
+            card_id,
+            "--stage-lane",
+            "CLOUD",
+            "--runner",
+            "agy",
+            "--print-timeout",
+            "30m",
+            "--work-root",
+            str(work_root),
+            "--card-json",
+            str(card_file),
+            "--plan-id",
+            plan_id,
+        ],
+        env={**os.environ, "MYPAI_AGY_CALL_BIN": str(ok_agy)},
+    )
+    assert rc_ok == 0, capsys.readouterr().err
+    capsys.readouterr()
+    lines = ok_invocations.read_text(encoding="utf-8").splitlines()
+    assert lines[0] == "--probe"
+    assert "--print-timeout 30m" in lines[1]
+
+
+def test_complete_sends_error_class_and_bounded_error_file_tail(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    card_id = new_work_card_id()
+    err_log = tmp_path / "stage-stderr.log"
+    err_log.write_text(("x" * 9000) + "\nROOT_CAUSE_TAIL_MARKER\n", encoding="utf-8")
+
+    probe_log = tmp_path / "probe-stderr.log"
+    probe_log.write_text(
+        "board-stage error (infra_unavailable): runner unavailable: headless-agy probe failed (auth down)\n",
+        encoding="utf-8",
+    )
+
+    seen: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, json={"ok": True})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    try:
+        rc1 = board_stage.main(
+            [
+                "complete",
+                "--card-id",
+                card_id,
+                "--stage",
+                "verify",
+                "--stage-lane",
+                "LOCAL",
+                "--run-id",
+                "run-err-1",
+                "--outcome",
+                "fail",
+                "--error",
+                "Tests failed",
+                "--error-class",
+                "verify_error",
+                "--error-file",
+                str(err_log),
+            ],
+            env={"PRINCIPAL_GATEWAY_TOKEN": "tok"},
+            client=client,
+        )
+        assert rc1 == 0
+        rc2 = board_stage.main(
+            [
+                "complete",
+                "--card-id",
+                card_id,
+                "--stage",
+                "build",
+                "--stage-lane",
+                "CLOUD",
+                "--run-id",
+                "run-err-2",
+                "--outcome",
+                "fail",
+                "--error",
+                "Build failed",
+                "--error-file",
+                str(probe_log),
+            ],
+            env={"PRINCIPAL_GATEWAY_TOKEN": "tok"},
+            client=client,
+        )
+        assert rc2 == 0
+    finally:
+        client.close()
+    capsys.readouterr()
+
+    assert seen[0]["error_class"] == "verify_error"
+    assert len(seen[0]["error_detail"]) <= board_stage.MAX_ERROR_DETAIL_CHARS
+    assert seen[0]["error_detail"].endswith("ROOT_CAUSE_TAIL_MARKER")
+    assert seen[1]["error_class"] == "infra_unavailable"
+    assert "headless-agy probe failed" in seen[1]["error_detail"]
+
+
+def test_verify_audit_reads_lifeos_review_prove_and_uses_external_prompt_assets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    card_id = new_work_card_id()
+    plan_id = "PL-01945a2b-6666-7aaa-8bbb-00000011c0de"
+    work_root = tmp_path / "work" / card_id
+    ev_dir = work_root / "evidence" / "1"
+    (work_root / "plans").mkdir(parents=True, exist_ok=True)
+    ev_dir.mkdir(parents=True, exist_ok=True)
+    (work_root / "plans" / f"{plan_id}.json").write_text(
+        json.dumps(
+            {
+                "plan_id": plan_id,
+                "goal": "Verify prove log",
+                "acceptance_criteria": ["Prove checks pass"],
+                "test_commands": [],
+                "risk_level": "low",
+                "files_to_touch": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (ev_dir / "test-evidence.json").write_text(
+        json.dumps({"test_status": "pass", "commands": [], "files_changed": 1}),
+        encoding="utf-8",
+    )
+    (ev_dir / "changes.patch").write_text("diff --git a/a b/a\n+ok\n", encoding="utf-8")
+    (ev_dir / "lifeos-review-prove.txt").write_text(
+        "Review.ts prove: ALL_PROOFS_GREEN\n", encoding="utf-8"
+    )
+
+    captured_prompt = tmp_path / "verify-prompt.txt"
+    captured_args = tmp_path / "verify-args.txt"
+    fake_llm = _make_executable(
+        tmp_path / "fake-llm-verify",
+        "#!/usr/bin/env bash\n"
+        f'printf "%s\\n" "$*" > "{captured_args}"\n'
+        f'cat > "{captured_prompt}"\n'
+        'printf \'%s\\n\' \'{"parsed":{"goal_status":"pass","summary":"Verified with prove","criteria":[{"criterion":"Prove checks pass","verdict":"PASS","evidence":"ALL_PROOFS_GREEN"}],"notes":[]}}\'\n',
+    )
+
+    custom_prompts = tmp_path / "prompts"
+    custom_prompts.mkdir()
+    (custom_prompts / "board-verifier.md").write_text(
+        "EXTERNAL_VERIFIER_PROMPT_MARKER", encoding="utf-8"
+    )
+    monkeypatch.setenv("MYPAI_PROMPTS_DIR", str(custom_prompts))
+
+    out_payload = tmp_path / "verify-out.json"
+    rc = board_stage.main(
+        [
+            "verify-audit",
+            "--card-id",
+            card_id,
+            "--stage-lane",
+            "LOCAL",
+            "--work-root",
+            str(work_root),
+            "--plan-id",
+            plan_id,
+            "--attempt-no",
+            "1",
+            "--evidence-dir",
+            str(ev_dir),
+            "--output-payload",
+            str(out_payload),
+        ],
+        env={**os.environ, "MYPAI_LLM_CALL_BIN": str(fake_llm)},
+    )
+    assert rc == 0, capsys.readouterr().err
+    capsys.readouterr()
+
+    assert "ALL_PROOFS_GREEN" in captured_prompt.read_text(encoding="utf-8")
+    assert "EXTERNAL_VERIFIER_PROMPT_MARKER" in captured_args.read_text(encoding="utf-8")
+    payload = json.loads(out_payload.read_text(encoding="utf-8"))
+    assert payload["summary_json"]["lifeos_review_prove_path"] == str(
+        (ev_dir / "lifeos-review-prove.txt").resolve()
+    )
+    assert "ALL_PROOFS_GREEN" in payload["summary_json"]["lifeos_review_prove_excerpt"]

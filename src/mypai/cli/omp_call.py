@@ -25,12 +25,12 @@ from mypai.cli.common import (
     find_real_binary,
     infer_caller_type,
     is_inside_sandbox,
+    parse_omp_events,
     reexec_in_sandbox,
 )
 from mypai.cli.shim_common import (
     LIFEOS_ROUTER_CLIENT_ID,
     ROUTER_CLIENT_ID_ENV,
-    parse_omp_events,
 )
 from mypai.cli.telemetry import PARENT_CALL_ID_ENV, TurnTelemetry
 from mypai.defaults import DEFAULT_OMP_CLOUD_MODEL, default_lifeos_cwd, default_lifeos_dir

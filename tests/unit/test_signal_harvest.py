@@ -602,3 +602,42 @@ def test_auxiliary_http_error_degrades_gracefully(tmp_path: Path) -> None:
     assert res["events_count"] == 1
     assert res["open_ideas_count"] == 0
     assert res["dismissed_cards_count"] == 0
+
+
+def test_signal_harvest_loads_external_prompt_asset_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    custom_prompts = tmp_path / "prompts"
+    custom_prompts.mkdir()
+    (custom_prompts / "signal-harvester.md").write_text(
+        "EXTERNAL_SIGNAL_HARVESTER_MARKER", encoding="utf-8"
+    )
+    monkeypatch.setenv("MYPAI_PROMPTS_DIR", str(custom_prompts))
+
+    args_capture = tmp_path / "llm-args.txt"
+    fake_llm = _make_executable(
+        tmp_path / "fake-llm",
+        "#!/usr/bin/env bash\n"
+        f'printf "%s\\n" "$*" > "{args_capture}"\n'
+        "cat >/dev/null\n"
+        "printf '%s\\n' '{\"parsed\":{\"ideas\":[]}}'\n",
+    )
+    ideas, stale = signal_harvest._propose_ideas_via_llm(
+        digest_text="# Digest",
+        date_str="2026-12-24",
+        hours=24,
+        max_ideas=3,
+        env={"MYPAI_LLM_CALL_BIN": str(fake_llm)},
+    )
+    assert ideas == [] and stale == []
+    assert "EXTERNAL_SIGNAL_HARVESTER_MARKER" in args_capture.read_text(encoding="utf-8")
+
+    (custom_prompts / "signal-harvester.md").unlink()
+    with pytest.raises(FileNotFoundError, match="signal-harvester.md"):
+        signal_harvest._propose_ideas_via_llm(
+            digest_text="# Digest",
+            date_str="2026-12-24",
+            hours=24,
+            max_ideas=3,
+            env={"MYPAI_LLM_CALL_BIN": str(fake_llm)},
+        )

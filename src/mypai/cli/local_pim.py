@@ -1128,6 +1128,147 @@ def cmd_snapshot(
     return snapshot
 
 
+def format_pim_recap(
+    snapshot: Mapping[str, Any] | None,
+    *,
+    style: str = "compact",
+    calendar_limit: int | None = None,
+    mail_limit: int | None = None,
+) -> dict[str, Any]:
+    """Render a deterministic Markdown/text PIM recap from a snapshot dict (0 LLM)."""
+    if not isinstance(snapshot, Mapping) or not snapshot.get("configured"):
+        return {
+            "configured": False,
+            "style": style,
+            "markdown": "",
+            "calendar_count": 0,
+            "mail_count": 0,
+            "unread_count": 0,
+        }
+
+    detailed = style == "detailed"
+    cal_cap = calendar_limit if calendar_limit is not None else (10 if detailed else 5)
+    mail_cap = mail_limit if mail_limit is not None else (10 if detailed else 5)
+
+    sections: list[str] = []
+    cal = snapshot.get("calendar") or {}
+    today_events = cal.get("today") if isinstance(cal, Mapping) else []
+    if not isinstance(today_events, list):
+        today_events = []
+
+    shown_events = [ev for ev in today_events[: max(0, cal_cap)] if isinstance(ev, Mapping)]
+    if shown_events:
+        if detailed:
+            lines = ["Today calendar events:"]
+            for ev in shown_events:
+                start = str(ev.get("start-long") or "")
+                end = str(ev.get("end-long") or "")
+                title = str(ev.get("title") or "(untitled)")
+                location = str(ev.get("location") or "")
+                loc = f" @ {location}" if location else ""
+                lines.append(f"- {start} - {end}: {title}{loc}")
+        else:
+            lines = ["**Today calendar recap:**"]
+            for ev in shown_events:
+                start = str(ev.get("start-long") or "")
+                title = str(ev.get("title") or "(untitled)")
+                lines.append(f"- {start}: {title}")
+        sections.append("\n".join(lines))
+
+    mail = snapshot.get("mail") or {}
+    envelopes = mail.get("envelopes") if isinstance(mail, Mapping) else []
+    if not isinstance(envelopes, list):
+        envelopes = []
+    unread = int(mail.get("unread_count", 0)) if isinstance(mail, Mapping) else 0
+
+    shown_mail = [item for item in envelopes[: max(0, mail_cap)] if isinstance(item, Mapping)]
+    if shown_mail:
+        if detailed:
+            lines = [f"Recent inbox envelopes ({len(envelopes)} listed, {unread} unread):"]
+            for item in shown_mail:
+                subj = str(item.get("subject") or "(no subject)")
+                frm = item.get("from")
+                sender = ""
+                if isinstance(frm, list) and frm and isinstance(frm[0], Mapping):
+                    sender = str(frm[0].get("name") or frm[0].get("email") or "")
+                elif isinstance(frm, Mapping):
+                    sender = str(frm.get("name") or frm.get("email") or "")
+                elif frm:
+                    sender = str(frm)
+                lines.append(f"- {sender}: {subj}")
+        else:
+            lines = [f"**Recent mail:** {len(envelopes)} listed ({unread} unread)"]
+            for item in shown_mail:
+                subj = str(item.get("subject") or "(no subject)")
+                lines.append(f"- {subj}")
+        sections.append("\n".join(lines))
+
+    return {
+        "configured": True,
+        "style": style,
+        "markdown": "\n\n".join(sections),
+        "calendar_count": len(shown_events),
+        "mail_count": len(shown_mail),
+        "unread_count": unread,
+    }
+
+
+def _load_cached_snapshot(path: Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def cmd_recap(
+    *,
+    paths: PimPaths,
+    style: str = "compact",
+    calendar_limit: int | None = None,
+    mail_limit: int | None = None,
+    refresh: bool = True,
+    env: Mapping[str, str],
+    runner: SubprocessRunner = subprocess.run,
+    which: WhichFn = shutil.which,
+) -> dict[str, Any]:
+    """Refresh or read the local PIM snapshot and return a concise recap (0 LLM)."""
+    if style not in {"compact", "detailed"}:
+        raise PimError(f"Unsupported recap --style '{style}' (expected compact or detailed).")
+    if calendar_limit is not None and calendar_limit < 0:
+        raise PimError(f"--calendar-limit must be >= 0 (got {calendar_limit}).")
+    if mail_limit is not None and (mail_limit < 0 or mail_limit > MAX_MAIL_LIMIT):
+        raise PimError(f"--mail-limit must be between 0 and {MAX_MAIL_LIMIT} (got {mail_limit}).")
+
+    snapshot: dict[str, Any] | None = None
+    if refresh:
+        fetch_mail_limit = max(10, mail_limit or 10)
+        try:
+            snapshot = cmd_snapshot(
+                paths=paths,
+                mail_limit=fetch_mail_limit,
+                env=env,
+                runner=runner,
+                which=which,
+            )
+        except PimError:
+            snapshot = None
+
+    if snapshot is None or not snapshot.get("configured"):
+        cached = _load_cached_snapshot(paths.latest_snapshot)
+        if cached is not None and cached.get("configured"):
+            snapshot = cached
+
+    return format_pim_recap(
+        snapshot,
+        style=style,
+        calendar_limit=calendar_limit,
+        mail_limit=mail_limit,
+    )
+
+
 def _format_human_status(data: dict[str, Any]) -> str:
     lines = [
         f"Local PIM configured: {'yes' if data['configured'] else 'no'} (root: {data['pim_root']})"
@@ -1265,6 +1406,35 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_snap.add_argument("--json", action="store_true", help="Emit JSON output")
 
+    p_recap = sub.add_parser(
+        "recap",
+        help="Render a concise Markdown/text PIM recap from live or cached snapshot (0 LLM)",
+    )
+    p_recap.add_argument(
+        "--style",
+        choices=["compact", "detailed"],
+        default="compact",
+        help="Output style: compact (evening review) or detailed (daily digest)",
+    )
+    p_recap.add_argument(
+        "--calendar-limit",
+        type=int,
+        default=None,
+        help="Max today calendar events to include (default: 5 compact / 10 detailed)",
+    )
+    p_recap.add_argument(
+        "--mail-limit",
+        type=int,
+        default=None,
+        help="Max recent mail envelopes to include (default: 5 compact / 10 detailed)",
+    )
+    p_recap.add_argument(
+        "--no-refresh",
+        action="store_true",
+        help="Read cached $LIFEOS_CWD/PIM/state/latest.json without running snapshot refresh",
+    )
+    p_recap.add_argument("--json", action="store_true", help="Emit JSON output")
+
     p_mail = sub.add_parser("mail", help="Read-only mail queries via himalaya")
     mail_sub = p_mail.add_subparsers(dest="mail_command", required=True)
 
@@ -1391,6 +1561,23 @@ def main(
                     f"PIM snapshot written to {res['snapshot_path']} "
                     f"(events={cal_n}, mail={mail_n}, contacts={contacts_n})"
                 )
+            return 0
+
+        if args.command == "recap":
+            res = cmd_recap(
+                paths=paths,
+                style=args.style,
+                calendar_limit=args.calendar_limit,
+                mail_limit=args.mail_limit,
+                refresh=not bool(args.no_refresh),
+                env=effective_env,
+                runner=runner,
+                which=which,
+            )
+            if use_json:
+                print(json.dumps(res, ensure_ascii=False))
+            elif res.get("markdown"):
+                print(res["markdown"])
             return 0
 
         if args.command == "mail":

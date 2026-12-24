@@ -21,6 +21,13 @@ from pathlib import Path
 from types import FrameType
 from typing import Any, Literal
 
+from mypai.cli.common import (
+    STOP_REASON_MAP,
+    ParsedOmpResult,
+    TokenUsage,
+    find_real_binary,
+    parse_omp_events,
+)
 from mypai.cli.shim_common import (
     CLOUD_PROVIDERS,
     DEFAULT_EFFORT,
@@ -32,21 +39,17 @@ from mypai.cli.shim_common import (
     MAX_INLINE_PROMPT_BYTES,
     MINIMAL_SYSTEM_PROMPT,
     ROUTER_CLIENT_ID_ENV,
-    STOP_REASON_MAP,
     OmpRunResult,
-    ParsedOmpResult,
     ShimError,
-    TokenUsage,
     _is_haiku_tier,
     build_isolated_omp_command,
-    find_omp_binary,
-    parse_omp_events,
     resolve_effort,
     resolve_model,
     run_omp,
     stage_base64_image,
 )
 from mypai.cli.telemetry import PARENT_CALL_ID_ENV, TurnTelemetry
+from mypai.defaults import DEFAULT_ROUTER_BASE_URL
 
 VERSION = "1.0.0"
 VERSION_BANNER = f"{VERSION} (claude-shim omp backend)"
@@ -86,8 +89,8 @@ FALSY_VALUES: frozenset[str] = frozenset({"0", "false", "no", "off"})
 # Avoids spawning `omp -p` (which adds ~350 tokens of coding-agent workspace boilerplate that
 # causes local-tiny utility models to hallucinate fake tool calls).
 DIRECT_FAST_PATH_ENV = "LIFEOS_CLAUDE_SHIM_DIRECT"
-LOCAL_ROUTER_URL_ENV = "LOCAL_ROUTER_URL"
-DEFAULT_LOCAL_ROUTER_URL = "http://127.0.0.1:21080"
+LOCAL_ROUTER_BASE_URL_ENV = "LOCAL_ROUTER_BASE_URL"
+DEFAULT_ROUTER_ORIGIN = DEFAULT_ROUTER_BASE_URL.removesuffix("/v1")
 DEFAULT_DIRECT_TIMEOUT_SECONDS = 300.0
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 
@@ -233,9 +236,9 @@ Environment:
   LIFEOS_TOOLS_HAIKU_MODEL                  Optional local provider/model for tool-less haiku-tier calls
                                             (--tools "" or --tools none); cloud prefixes rejected fail-closed
   LIFEOS_TOOLS_MODEL_EFFORT                 Effort override (overrides --effort)
-  LIFEOS_CLAUDE_SHIM_DIRECT                 Set to 0/false/no/off to disable the direct :21080 fast-path
+  LIFEOS_CLAUDE_SHIM_DIRECT                 Set to 0/false/no/off to disable the direct local-router fast-path
                                             for tool-less, bridge-less, image-less calls (default: 1)
-  LOCAL_ROUTER_URL                          Loopback base URL for local-router (default: http://127.0.0.1:21080)
+  LOCAL_ROUTER_BASE_URL                     Loopback base URL for local-router (falls back to OPENAI_BASE_URL)
   LIFEOS_BRIDGE=1                           Load the LifeOS hook bridge for this run (-e);
                                             hooks fire only for calls that opt in
   LIFEOS_BRIDGE_EXTENSION                   Bridge path (default ~/.omp/agent/extensions/OmpHooksBridge.ts)"""
@@ -840,28 +843,28 @@ def should_use_direct_fast_path(
 
 
 def resolve_local_router_url(environ: Mapping[str, str] | None = None) -> str:
-    """Return loopback ``LOCAL_ROUTER_URL`` (without trailing ``/v1``) or default ``http://127.0.0.1:21080``."""
+    """Return loopback ``LOCAL_ROUTER_BASE_URL`` (or ``OPENAI_BASE_URL``) without trailing ``/v1``."""
     env = os.environ if environ is None else environ
-    raw = (env.get(LOCAL_ROUTER_URL_ENV) or "").strip()
+    raw = (env.get(LOCAL_ROUTER_BASE_URL_ENV) or env.get("OPENAI_BASE_URL") or "").strip()
     if not raw:
-        return DEFAULT_LOCAL_ROUTER_URL
+        return DEFAULT_ROUTER_ORIGIN
     try:
         parsed = urllib.parse.urlsplit(raw)
         port = parsed.port
     except ValueError:
-        return DEFAULT_LOCAL_ROUTER_URL
+        return DEFAULT_ROUTER_ORIGIN
 
     if parsed.scheme.lower() not in ("http", "https"):
-        return DEFAULT_LOCAL_ROUTER_URL
+        return DEFAULT_ROUTER_ORIGIN
     if parsed.username is not None or parsed.password is not None:
-        return DEFAULT_LOCAL_ROUTER_URL
+        return DEFAULT_ROUTER_ORIGIN
     if parsed.query or parsed.fragment:
-        return DEFAULT_LOCAL_ROUTER_URL
+        return DEFAULT_ROUTER_ORIGIN
     host = (parsed.hostname or "").lower()
     if host not in _LOOPBACK_HOSTS:
-        return DEFAULT_LOCAL_ROUTER_URL
+        return DEFAULT_ROUTER_ORIGIN
     if port is not None and port <= 0:
-        return DEFAULT_LOCAL_ROUTER_URL
+        return DEFAULT_ROUTER_ORIGIN
 
     path = parsed.path.rstrip("/")
     if path.endswith("/v1"):
@@ -1309,8 +1312,11 @@ def main(argv: list[str] | None = None) -> int:
                     )
             else:
                 prompt_flags = resolve_prompt_flags(config, temp_dir, tools_disabled=tools_disabled)
-                omp_bin = find_omp_binary()
-                if not omp_bin:
+                try:
+                    omp_bin = find_real_binary(
+                        "omp", env_override="PI_OMP_PATH", default_path="/usr/bin/omp"
+                    )
+                except FileNotFoundError:
                     return emit_error(
                         config.output_format,
                         "omp executable not found on PATH",
@@ -1409,15 +1415,15 @@ __all__ = [
     "DEFAULT_BRIDGE_EXTENSION",
     "DEFAULT_DIRECT_TIMEOUT_SECONDS",
     "DEFAULT_EFFORT",
-    "DEFAULT_LOCAL_ROUTER_URL",
     "DEFAULT_MODEL",
+    "DEFAULT_ROUTER_ORIGIN",
     "DIRECT_FAST_PATH_ENV",
     "DirectRunResult",
     "EFFORT_MAP",
     "FALSY_VALUES",
     "HAIKU_MODEL_ENV",
     "IMAGE_MEDIA_EXT",
-    "LOCAL_ROUTER_URL_ENV",
+    "LOCAL_ROUTER_BASE_URL_ENV",
     "MAX_INLINE_PROMPT_BYTES",
     "MINIMAL_SYSTEM_PROMPT",
     "OmpRunResult",

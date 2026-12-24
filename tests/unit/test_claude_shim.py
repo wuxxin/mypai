@@ -155,21 +155,18 @@ def test_parse_args_unknown_flag_heuristic() -> None:
 
 
 def test_model_and_effort_precedence() -> None:
-    assert shim.resolve_model("", {}) == "llama.cpp/qwen3.8-flash-next"
-    assert (
-        shim.resolve_model("", {"LIFEOS_TOOLS_MODEL_NAME": "llama.cpp/qwen3.6-35B-A3B"})
-        == "llama.cpp/qwen3.6-35B-A3B"
-    )
+    assert shim.resolve_model("", {}) == shim.DEFAULT_MODEL
+    assert shim.resolve_model("", {"LIFEOS_TOOLS_MODEL_NAME": "llama.cpp/chat"}) == "llama.cpp/chat"
     # Explicit local provider overrides env/default; cloud providers and bare tiers do not
     assert (
         shim.resolve_model(
-            "llama.cpp/qwen3.6-35B-A3B",
-            {"LIFEOS_TOOLS_MODEL_NAME": "llama.cpp/qwen3.8-flash-next"},
+            "llama.cpp/tiny",
+            {"LIFEOS_TOOLS_MODEL_NAME": "llama.cpp/chat"},
         )
-        == "llama.cpp/qwen3.6-35B-A3B"
+        == "llama.cpp/tiny"
     )
-    assert shim.resolve_model("anthropic/claude-opus-4", {}) == "llama.cpp/qwen3.8-flash-next"
-    assert shim.resolve_model("opus", {}) == "llama.cpp/qwen3.8-flash-next"
+    assert shim.resolve_model("anthropic/claude-opus-4", {}) == shim.DEFAULT_MODEL
+    assert shim.resolve_model("opus", {}) == shim.DEFAULT_MODEL
 
     assert shim.resolve_effort("", {}) == "medium"
     assert shim.resolve_effort("min", {}) == "low"
@@ -1082,19 +1079,24 @@ def test_direct_fast_path_gating_loopback_guard_and_helpers(tmp_path: Path) -> N
         is False
     )
 
-    # Loopback guard enforces loopback-only LOCAL_ROUTER_URL and strips trailing /v1
+    # Loopback guard enforces loopback-only LOCAL_ROUTER_BASE_URL / OPENAI_BASE_URL and strips trailing /v1
     assert shim.resolve_local_router_url({}) == "http://127.0.0.1:21080"
     assert (
-        shim.resolve_local_router_url({"LOCAL_ROUTER_URL": "http://127.0.0.1:21999"})
+        shim.resolve_local_router_url({"LOCAL_ROUTER_BASE_URL": "http://127.0.0.1:21999"})
         == "http://127.0.0.1:21999"
     )
     assert (
-        shim.resolve_local_router_url({"LOCAL_ROUTER_URL": "http://localhost:21080/v1/"})
+        shim.resolve_local_router_url({"LOCAL_ROUTER_BASE_URL": "http://localhost:21080/v1/"})
         == "http://localhost:21080"
     )
     assert (
-        shim.resolve_local_router_url({"LOCAL_ROUTER_URL": "http://[::1]:21080"})
+        shim.resolve_local_router_url({"OPENAI_BASE_URL": "http://[::1]:21080/v1"})
         == "http://[::1]:21080"
+    )
+    # Retired LOCAL_ROUTER_URL is no longer honored
+    assert (
+        shim.resolve_local_router_url({"LOCAL_ROUTER_URL": "http://127.0.0.1:29999"})
+        == "http://127.0.0.1:21080"
     )
     for bad_url in (
         "https://evil.example.com:21080",
@@ -1105,7 +1107,7 @@ def test_direct_fast_path_gating_loopback_guard_and_helpers(tmp_path: Path) -> N
         "http://127.0.0.1:21080?q=1",
         "http://127.0.0.1:21080#frag",
     ):
-        assert shim.resolve_local_router_url({"LOCAL_ROUTER_URL": bad_url}) == (
+        assert shim.resolve_local_router_url({"LOCAL_ROUTER_BASE_URL": bad_url}) == (
             "http://127.0.0.1:21080"
         )
 
@@ -1224,7 +1226,7 @@ def test_direct_fast_path_end_to_end_request_response_and_telemetry(tmp_path: Pa
         env["PATH"] = str(tmp_path / "empty-bin")
         env.pop("PI_OMP_PATH", None)
         env.pop("MYPAI_TELEMETRY_DISABLE", None)
-        env["LOCAL_ROUTER_URL"] = f"http://127.0.0.1:{router_port}"
+        env["LOCAL_ROUTER_BASE_URL"] = f"http://127.0.0.1:{router_port}/v1"
         env["LIFEOS_TOOLS_MODEL_NAME"] = "llama.cpp/qwen3.8-flash-next"
         env["LIFEOS_TOOLS_MODEL_EFFORT"] = "medium"
         env["LIFEOS_TOOLS_HAIKU_MODEL"] = "llama.cpp/nanbeige4.3-3b"
@@ -1378,7 +1380,7 @@ def test_http_error_status_mapping_and_direct_router_errors(tmp_path: Path) -> N
     thread.start()
     try:
         env = _hermetic_shim_env(tmp_path)
-        env["LOCAL_ROUTER_URL"] = f"http://127.0.0.1:{srv.server_address[1]}"
+        env["LOCAL_ROUTER_BASE_URL"] = f"http://127.0.0.1:{srv.server_address[1]}/v1"
 
         # HTTP 404 propagates exact api_error_status=404
         res_404 = subprocess.run(
@@ -1496,7 +1498,7 @@ def test_direct_fast_path_sigterm_and_try_finally_telemetry_cancellation(
     try:
         env = _hermetic_shim_env(tmp_path)
         env.pop("MYPAI_TELEMETRY_DISABLE", None)
-        env["LOCAL_ROUTER_URL"] = f"http://127.0.0.1:{router_srv.server_address[1]}"
+        env["LOCAL_ROUTER_BASE_URL"] = f"http://127.0.0.1:{router_srv.server_address[1]}/v1"
         env["PRINCIPAL_GATEWAY_URL"] = f"http://127.0.0.1:{gw_srv.server_address[1]}"
         env["PRINCIPAL_GATEWAY_TOKEN"] = "tok-cancel"
 

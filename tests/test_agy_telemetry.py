@@ -239,7 +239,7 @@ def test_multi_turn_aggregation_zero_leakage_and_gateway_schema(tmp_path: Path) 
     assert is_valid_entity_id(expected_call_id, prefix="CL")
     assert payload["call_id"] == expected_call_id
     assert payload["source"] == "agy:interactive"
-    assert payload["caller_type"] == "interactive"
+    assert payload["caller_type"] == "interactive-gui"
     assert payload["client_id"] == "agy"
     assert payload["lane"] == "cloud"
     assert payload["runner"] == "agy"
@@ -433,6 +433,7 @@ def test_bin_wrapper_posts_to_loopback_gateway_end_to_end(tmp_path: Path) -> Non
     body = received[0]["body"]
     validated = TurnTelemetryUpsertRequest.model_validate(body)
     assert validated.call_id == f"CL-{SAMPLE_UUID}"
+    assert validated.caller_type == "interactive-gui"
     assert validated.input_tokens == 320
     assert validated.cached_input_tokens == 100
     assert validated.output_tokens == 100

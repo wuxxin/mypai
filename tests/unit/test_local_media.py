@@ -369,8 +369,9 @@ def test_local_media_briefing_solo_and_dialogue_and_dag_wiring(
     assert rc == 0
     assert capsys.readouterr().out.strip() == str(out_mp3.resolve())
     assert out_mp3.read_bytes() == b"ID3_FAKE_BRIEFING_AUDIO"
-    assert chat_requests[-1]["model"] == "qwen3.8-flash-next"
+    assert chat_requests[-1]["model"] == "chat"
     assert chat_requests[-1]["chat_template_kwargs"]["enable_thinking"] is False
+    assert tts_requests[-1]["model"] == "tts"
     assert tts_requests[-1]["voice"] == "af_heart"
     assert tts_requests[-1]["response_format"] == "mp3"
     assert "<think>" not in tts_requests[-1]["input"]
@@ -418,3 +419,34 @@ def test_local_media_briefing_solo_and_dialogue_and_dag_wiring(
     assert 'MODE}" = "briefing"' in dag_text
     assert 'SPEAK}" = "true"' in dag_text
     assert "podcastfy" not in dag_text.lower()
+
+
+def test_local_media_logical_model_defaults_and_externalized_briefing_prompt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    parser = local_media.build_parser()
+    assert parser.parse_args(["transcribe", "a.wav"]).model == "stt"
+    assert parser.parse_args(["dictate", "a.wav"]).model == "stt"
+    assert parser.parse_args(["speak", "hi"]).model == "tts"
+    assert parser.parse_args(["briefing", "hi"]).model == "chat"
+    assert parser.parse_args(["briefing", "hi"]).tts_model == "tts"
+    assert parser.parse_args(["embed", "hi"]).model == "embedding"
+    assert parser.parse_args(["image", "cat"]).model == "image"
+
+    # Externalized media-briefing.md is loaded fail-closed from MYPAI_PROMPTS_DIR
+    custom_prompts = tmp_path / "prompts"
+    custom_prompts.mkdir()
+    (custom_prompts / "media-briefing.md").write_text(
+        "CUSTOM_MARKER {{role_line}} in {{language_label}}.\n{{mode_rules}}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("MYPAI_PROMPTS_DIR", str(custom_prompts))
+    msgs = local_media._build_briefing_messages(
+        "hello", lang="en", style="solo", voices=["af_heart"]
+    )
+    assert msgs[0]["content"].startswith("CUSTOM_MARKER ")
+
+    (custom_prompts / "media-briefing.md").unlink()
+    with pytest.raises(FileNotFoundError, match="media-briefing.md"):
+        local_media._build_briefing_messages("hello", lang="en", style="solo", voices=["af_heart"])
