@@ -1,12 +1,18 @@
 import type {
   ApprovalPlanResponse,
   AttentionQueueResponse,
+  BoardArtifactContentResponse,
+  BoardArtifactsResponse,
   BoardCard,
   BoardCardDetailResponse,
+  BoardCardPatchRequest,
+  BoardMergeResponse,
   BoardParkReason,
+  BoardPlanResponse,
   BoardPrivacyScope,
   BoardRevisionKind,
   BoardRiskLevel,
+  BoardRunResponse,
   BoardStageRoutes,
   ChatTurnPostResponse,
   ChatTurnsResponse,
@@ -204,17 +210,12 @@ export function createBoardCard(req: {
 
 export function patchBoardCard(
   cardId: string,
-  req: {
-    title?: string;
-    description?: string;
-    priority?: number;
-    risk_level?: BoardRiskLevel;
-    repo_path?: string | null;
-  },
+  req: BoardCardPatchRequest,
+  opts?: Pick<ApiFetchOptions, 'fetchImpl' | 'redirectOn401'>,
 ): Promise<{ ok: boolean; card: BoardCard }> {
   return apiFetch<{ ok: boolean; card: BoardCard }>(
     `/ui/board/cards/${encodeURIComponent(cardId)}`,
-    { method: 'PATCH', body: req },
+    { method: 'PATCH', body: req, fetchImpl: opts?.fetchImpl, redirectOn401: opts?.redirectOn401 },
   );
 }
 
@@ -308,6 +309,77 @@ export function fetchValidityCalibration(): Promise<ValidityCalibrationResponse>
 
 export function boardEvidenceDiffUrl(cardId: string, packId: string): string {
   return `/ui/board/cards/${encodeURIComponent(cardId)}/evidence/${encodeURIComponent(packId)}/diff.html`;
+}
+
+export function fetchBoardCardPlan(
+  cardId: string,
+  opts?: Pick<ApiFetchOptions, 'fetchImpl' | 'redirectOn401'>,
+): Promise<BoardPlanResponse> {
+  return apiFetch<BoardPlanResponse>(`/ui/board/cards/${encodeURIComponent(cardId)}/plan`, {
+    method: 'GET',
+    fetchImpl: opts?.fetchImpl,
+    redirectOn401: opts?.redirectOn401,
+  });
+}
+
+export function fetchBoardCardArtifacts(
+  cardId: string,
+  opts?: Pick<ApiFetchOptions, 'fetchImpl' | 'redirectOn401'>,
+): Promise<BoardArtifactsResponse> {
+  return apiFetch<BoardArtifactsResponse>(
+    `/ui/board/cards/${encodeURIComponent(cardId)}/artifacts`,
+    {
+      method: 'GET',
+      fetchImpl: opts?.fetchImpl,
+      redirectOn401: opts?.redirectOn401,
+    },
+  );
+}
+
+export function fetchBoardCardArtifact(
+  cardId: string,
+  name: string,
+  opts?: Pick<ApiFetchOptions, 'fetchImpl' | 'redirectOn401'>,
+): Promise<BoardArtifactContentResponse> {
+  return apiFetch<BoardArtifactContentResponse>(
+    `/ui/board/cards/${encodeURIComponent(cardId)}/artifacts/${encodeURIComponent(name)}`,
+    {
+      method: 'GET',
+      fetchImpl: opts?.fetchImpl,
+      redirectOn401: opts?.redirectOn401,
+    },
+  );
+}
+
+export function boardCardArtifactUrl(cardId: string, name: string): string {
+  return `/ui/board/cards/${encodeURIComponent(cardId)}/artifacts/${encodeURIComponent(name)}`;
+}
+
+export function fetchBoardCardRun(
+  cardId: string,
+  opts?: Pick<ApiFetchOptions, 'fetchImpl' | 'redirectOn401'>,
+): Promise<BoardRunResponse> {
+  return apiFetch<BoardRunResponse>(`/ui/board/cards/${encodeURIComponent(cardId)}/run`, {
+    method: 'GET',
+    fetchImpl: opts?.fetchImpl,
+    redirectOn401: opts?.redirectOn401,
+  });
+}
+
+export function mergeBoardCard(
+  targetId: string,
+  sourceId: string,
+  opts?: Pick<ApiFetchOptions, 'fetchImpl' | 'redirectOn401'>,
+): Promise<BoardMergeResponse> {
+  return apiFetch<BoardMergeResponse>(
+    `/ui/board/cards/${encodeURIComponent(targetId)}/merge`,
+    {
+      method: 'POST',
+      body: { source_id: sourceId },
+      fetchImpl: opts?.fetchImpl,
+      redirectOn401: opts?.redirectOn401,
+    },
+  );
 }
 
 export function fetchChatTurns(opts?: {

@@ -79,12 +79,18 @@ describe('board decision helpers', () => {
     });
     expect(planApprovalOpts.map((o) => o.id)).toEqual([
       'approve_plan',
+      'request_adjust',
+      'request_extend',
+      'request_replan',
       'replan',
       'park_blocked',
       'park_someday',
     ]);
     expect(planApprovalOpts[0].tone).toBe('emerald');
     expect(planApprovalOpts[0].noteRequired).toBe(false);
+    expect(planApprovalOpts[1].noteRequired).toBe(true);
+    expect(planApprovalOpts[2].noteRequired).toBe(true);
+    expect(planApprovalOpts[3].noteRequired).toBe(true);
 
     const unapprovedPlannedOpts = getBoardDecisionOptions({
       status: 'planned',
@@ -93,6 +99,9 @@ describe('board decision helpers', () => {
     });
     expect(unapprovedPlannedOpts.map((o) => o.id)).toEqual([
       'approve_plan',
+      'request_adjust',
+      'request_extend',
+      'request_replan',
       'replan',
       'park_blocked',
       'park_someday',
@@ -104,6 +113,9 @@ describe('board decision helpers', () => {
       plan_approved: true,
     });
     expect(approvedPlannedOpts.map((o) => o.id)).toEqual([
+      'request_adjust',
+      'request_extend',
+      'request_replan',
       'replan',
       'park_someday',
       'park_blocked',

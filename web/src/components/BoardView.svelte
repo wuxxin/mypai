@@ -2,6 +2,7 @@
   import {
     BOARD_COLUMNS,
     formatStageRouteSummary,
+    getCardFailureBadge,
     getCardWaitBadge,
     getColumnWaitSummary,
     groupCardsByColumn,
@@ -64,6 +65,9 @@
   );
   const cardWaitMap = $derived(
     Object.fromEntries(cards.map((card) => [card.id, getCardWaitBadge(card, nowMs)])),
+  );
+  const cardFailureMap = $derived(
+    Object.fromEntries(cards.map((card) => [card.id, getCardFailureBadge(card, { nowMs })])),
   );
 
   function toggleEmptyColumn(colKey: string): void {
@@ -352,6 +356,31 @@
                     </div>
                   {/if}
 
+                  {#if cardFailureMap[card.id]}
+                    <div
+                      class="mt-2 space-y-1 rounded-md border px-2 py-1 text-[10px] {cardFailureMap[
+                        card.id
+                      ]?.tone === 'violet'
+                        ? 'border-violet-500/40 bg-violet-500/10 text-violet-800 dark:text-violet-200'
+                        : cardFailureMap[card.id]?.tone === 'amber'
+                          ? 'border-amber-500/45 bg-amber-500/10 text-amber-800 dark:text-amber-200'
+                          : 'border-rose-500/45 bg-rose-500/10 text-rose-800 dark:text-rose-200'}"
+                    >
+                      <div class="flex flex-wrap items-center justify-between gap-1 font-semibold">
+                        <code class="font-mono text-[10px]">{cardFailureMap[card.id]?.label}</code>
+                        <span class="font-mono opacity-90">
+                          {cardFailureMap[card.id]?.attemptText}{#if cardFailureMap[card.id]?.retryText} · {cardFailureMap[card.id]?.retryText}{/if}
+                        </span>
+                      </div>
+                      {#if cardFailureMap[card.id]?.backoffText}
+                        <div class="font-mono text-[9px] opacity-85">{cardFailureMap[card.id]?.backoffText}</div>
+                      {/if}
+                      {#if cardFailureMap[card.id]?.snippet}
+                        <div class="line-clamp-2 text-[10px] opacity-90">{cardFailureMap[card.id]?.snippet}</div>
+                      {/if}
+                    </div>
+                  {/if}
+
                   <div class="mt-2 flex flex-wrap items-center gap-1.5 text-[10px] text-slate-600 dark:text-slate-400">
                     <span class="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-slate-700 dark:bg-slate-800/90 dark:text-slate-300">
                       {formatStageRouteSummary(card)}
@@ -371,6 +400,11 @@
                     {#if card.revision_count > 0}
                       <span class="rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-800 dark:text-amber-200">
                         rev {card.revision_count}
+                      </span>
+                    {/if}
+                    {#if (card.merged_from_ids?.length ?? 0) > 0}
+                      <span class="rounded bg-sky-500/15 px-1.5 py-0.5 text-sky-800 dark:text-sky-200">
+                        +{card.merged_from_ids?.length} merged
                       </span>
                     {/if}
                   </div>

@@ -161,6 +161,14 @@ export type BoardPrincipalOutcome = 'shipped' | 'adjusted' | 'extended' | 'repla
 export type BoardRiskLevel = 'low' | 'high';
 export type BoardParkReason = 'someday' | 'blocked' | 'paused-in-review';
 export type BoardStage = 'intake' | 'plan' | 'build' | 'verify' | 'ship';
+export type BoardErrorClass =
+  | 'infra_unavailable'
+  | 'timeout'
+  | 'build_error'
+  | 'verify_error'
+  | 'policy_violation'
+  | 'unknown';
+export type BoardMergeLane = 'ideas' | 'blocked' | 'someday';
 
 export interface StageRouteSpec {
   lane: BoardLane;
@@ -226,9 +234,18 @@ export interface BoardCard {
   active_dagu_run_id: string | null;
   active_dagu_dag: string | null;
   attempt_count: number;
+  infra_retry_count?: number;
+  backoff_until?: string | null;
+  stage_started_at?: string | null;
+  dagu_pipeline_run_id?: string | null;
+  dagu_hitl_step?: string | null;
+  dagu_hitl_attempt_id?: string | null;
+  merged_from_ids?: string[];
   revision_count: number;
   revisions_json: BoardRevisionEntry[];
   last_error: string | null;
+  error_class?: BoardErrorClass | null;
+  error_detail?: string;
   metadata: Record<string, unknown>;
   created_at: string | null;
   updated_at: string | null;
@@ -260,6 +277,8 @@ export interface BoardEvent {
   card_id: string;
   actor: string;
   event_type: string;
+  stage?: string | null;
+  error_class?: BoardErrorClass | null;
   payload: Record<string, unknown>;
   created_at: string | null;
 }
@@ -268,6 +287,77 @@ export interface BoardCardDetailResponse {
   card: BoardCard;
   evidence_packs: BoardEvidencePack[];
   events: BoardEvent[];
+}
+
+export interface BoardCardPatchRequest {
+  title?: string;
+  description?: string;
+  priority?: number;
+  risk_level?: BoardRiskLevel;
+  repo_path?: string | null;
+}
+
+export interface BoardPlanResponse {
+  card_id?: string;
+  short_id?: string;
+  plan_id: string | null;
+  plan_short_id?: string | null;
+  plan_path: string | null;
+  plan_summary?: string | null;
+  plan: Record<string, unknown> | null;
+  truncated?: boolean;
+}
+
+export interface BoardArtifactItem {
+  name: string;
+  kind?: string | null;
+  size_bytes?: number | null;
+  content_type?: string | null;
+  modified_at?: string | null;
+  path?: string | null;
+}
+
+export interface BoardArtifactsResponse {
+  artifacts: BoardArtifactItem[];
+  count?: number;
+}
+
+export interface BoardArtifactContentResponse {
+  name: string;
+  kind?: string | null;
+  content: string;
+  content_type?: string | null;
+  size_bytes?: number | null;
+  truncated?: boolean;
+  download_url?: string | null;
+}
+
+export interface BoardRunStep {
+  name: string;
+  status: string;
+  started_at?: string | null;
+  finished_at?: string | null;
+  stdout_tail?: string | null;
+  stderr_tail?: string | null;
+  exit_code?: number | null;
+}
+
+export interface BoardRunResponse {
+  card_id?: string;
+  dag_name: string | null;
+  run_id: string | null;
+  status: string | null;
+  started_at?: string | null;
+  finished_at?: string | null;
+  steps: BoardRunStep[];
+  dagu_url?: string | null;
+  error?: string | null;
+}
+
+export interface BoardMergeResponse {
+  ok: boolean;
+  card: BoardCard;
+  merged_source_id?: string;
 }
 
 export interface ValidityCalibrationTotals {
