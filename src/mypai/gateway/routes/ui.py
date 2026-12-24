@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from collections.abc import AsyncIterator
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import httpx
 from pydantic import ValidationError
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
@@ -31,12 +33,17 @@ from mypai.gateway.context import UI_SPA_CSP, GatewayContext
 from mypai.gateway.routes.board import serve_evidence_diff_html
 from mypai.gateway.routes.common import NO_STORE_HEADERS, read_json_dict
 from mypai.gateway.routes.principal_io import build_attention_queue, read_approval_plan
+from mypai.gateway.rpc_session_base import redact_trace_preview
 from mypai.gateway.schemas import (
     DeviceActionRequest,
     DeviceActionResponse,
+    ManualDndRequest,
     PimUiSnapshotResponse,
+    RoutingModeUpdateRequest,
     UiCaptureResponse,
 )
+from mypai.gateway.telemetry import sanitize_call_id
+from mypai.gateway.ui_auth import UiAuthManager
 from mypai.gateway.ui_surface import (
     ChoiceGroupComponent,
     collect_surface_actions,
@@ -44,8 +51,48 @@ from mypai.gateway.ui_surface import (
     parse_ui_surface,
     validate_surface_submission,
 )
+from mypai.http_clients import DaguClient
 
 log = logging.getLogger(__name__)
+
+_LIVE_DAGU_IDENT_RE = re.compile(r"^[A-Za-z0-9._:@-]{1,128}$")
+_LIVE_SESSION_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_MAX_DAGU_STEP_LOG_CHARS = 16_384
+
+
+async def _fetch_router_turn_requests(
+    router_base_url: str,
+    *,
+    call_id: str,
+    limit: int = 50,
+) -> dict[str, Any]:
+    """Proxy ``local-router`` ``GET /v1/usage/requests`` fail-soft for UI turn drill-down."""
+    router_root = router_base_url.rstrip("/").removesuffix("/v1")
+    url = f"{router_root}/v1/usage/requests"
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(3.0, connect=1.0)) as client:
+            resp = await client.get(url, params={"call_id": call_id, "limit": limit})
+        if resp.status_code >= 400:
+            return {
+                "call_id": call_id,
+                "requests": [],
+                "error": f"local-router returned HTTP {resp.status_code}",
+            }
+        data = resp.json() if resp.content else {}
+        raw_reqs = data.get("requests") if isinstance(data, dict) else None
+        requests = (
+            [item for item in raw_reqs if isinstance(item, dict)]
+            if isinstance(raw_reqs, list)
+            else []
+        )
+        return {"call_id": call_id, "requests": requests}
+    except Exception as exc:
+        return {
+            "call_id": call_id,
+            "requests": [],
+            "error": f"local-router unreachable: {str(exc)[:160]}",
+        }
+
 
 _SPA_ASSET_CONTENT_TYPES: dict[str, str] = {
     ".js": "application/javascript; charset=utf-8",
@@ -533,7 +580,7 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
                 return JSONResponse({"error": "Presence state not configured"}, status_code=503)
             enabled = bool(body.get("enabled"))
             dur_raw = body.get("duration_seconds")
-            duration_s = int(dur_raw) if dur_raw is not None else None
+            duration_s = float(dur_raw) if dur_raw is not None else None
             snap = ctx.presence.set_manual_dnd(enabled, duration_seconds=duration_s)
             await ctx.log_ui_mutation(
                 action,
@@ -542,6 +589,22 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
             )
             ctx.event_bus.publish("presence", snap)
             return JSONResponse({"ok": True, "action": action, "presence": snap})
+
+        if action == "set_routing_mode":
+            if ctx.presence is None:
+                return JSONResponse({"error": "Presence state not configured"}, status_code=503)
+            try:
+                req = RoutingModeUpdateRequest.model_validate(body)
+            except (ValidationError, ValueError) as exc:
+                return JSONResponse({"error": str(exc)}, status_code=422)
+            snap = ctx.presence.set_routing_mode(req.mode, duration_seconds=req.duration_seconds)
+            await ctx.log_ui_mutation(
+                action,
+                f"routing mode set to {req.mode}",
+                {"mode": req.mode, "duration_seconds": req.duration_seconds},
+            )
+            ctx.event_bus.publish("presence", snap)
+            return JSONResponse({"ok": True, "action": action, "presence": snap, **snap})
 
         if action == "submit_surface":
             target_kind = str(body.get("target_kind") or "").strip().lower()
@@ -839,6 +902,277 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
         return await _execute_ui_action({"action": "set_dnd", **body})
+
+    async def ui_presence_dnd(request: Request) -> Response:
+        _session, err = await ctx.require_ui_mutation(request)
+        if err is not None:
+            return err
+        if ctx.presence is None:
+            return JSONResponse({"error": "Presence state not configured"}, status_code=503)
+        try:
+            body = await read_json_dict(request)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        try:
+            req = ManualDndRequest.model_validate(body)
+        except (ValidationError, ValueError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=422)
+        snap = ctx.presence.set_manual_dnd(req.enabled, duration_seconds=req.duration_seconds)
+        await ctx.log_ui_mutation(
+            "set_dnd",
+            f"manual DND {'enabled' if req.enabled else 'disabled'}",
+            {"enabled": req.enabled, "duration_seconds": req.duration_seconds},
+        )
+        ctx.event_bus.publish("presence", snap)
+        return JSONResponse(
+            {"ok": True, "presence": snap, **snap},
+            headers=NO_STORE_HEADERS,
+        )
+
+    async def ui_presence_routing(request: Request) -> Response:
+        _session, err = await ctx.require_ui_mutation(request)
+        if err is not None:
+            return err
+        if ctx.presence is None:
+            return JSONResponse({"error": "Presence state not configured"}, status_code=503)
+        try:
+            body = await read_json_dict(request)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        try:
+            req = RoutingModeUpdateRequest.model_validate(body)
+        except (ValidationError, ValueError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=422)
+        snap = ctx.presence.set_routing_mode(req.mode, duration_seconds=req.duration_seconds)
+        await ctx.log_ui_mutation(
+            "set_routing_mode",
+            f"routing mode set to {req.mode}",
+            {"mode": req.mode, "duration_seconds": req.duration_seconds},
+        )
+        ctx.event_bus.publish("presence", snap)
+        return JSONResponse(
+            {"ok": True, "presence": snap, **snap},
+            headers=NO_STORE_HEADERS,
+        )
+
+    async def ui_telemetry_turn_requests(request: Request) -> Response:
+        _session, err = await ctx.require_ui_session(request, allow_html_redirect=False)
+        if err is not None:
+            return err
+        raw_call_id = str(request.path_params.get("call_id") or "")
+        call_id = sanitize_call_id(raw_call_id)
+        if call_id is None:
+            return JSONResponse(
+                {"error": "Invalid call_id (must match ^[A-Za-z0-9._:-]{1,128}$)"},
+                status_code=422,
+                headers=NO_STORE_HEADERS,
+            )
+        limit_raw = request.query_params.get("limit", "").strip()
+        limit = 50
+        if limit_raw:
+            try:
+                limit = max(1, min(int(limit_raw), 200))
+            except ValueError:
+                return JSONResponse(
+                    {"error": "Query parameter 'limit' must be an integer"},
+                    status_code=422,
+                    headers=NO_STORE_HEADERS,
+                )
+        payload = await _fetch_router_turn_requests(
+            ctx.config.router_base_url,
+            call_id=call_id,
+            limit=limit,
+        )
+        return JSONResponse(payload, headers=NO_STORE_HEADERS)
+
+    async def _require_cookie_same_origin(request: Request) -> Response | None:
+        _session, err = await ctx.require_ui_session(request, allow_html_redirect=False)
+        if err is not None:
+            return err
+        origin_ok, reason = UiAuthManager.verify_same_origin(request)
+        if not origin_ok:
+            return JSONResponse({"error": reason}, status_code=403, headers=NO_STORE_HEADERS)
+        return None
+
+    async def ui_session_live_dagu(request: Request) -> Response:
+        err = await _require_cookie_same_origin(request)
+        if err is not None:
+            return err
+        dag_name = str(request.path_params.get("dag_name") or "").strip()
+        run_id = str(request.path_params.get("run_id") or "").strip()
+        if not _LIVE_DAGU_IDENT_RE.match(dag_name) or not _LIVE_DAGU_IDENT_RE.match(run_id):
+            return JSONResponse(
+                {"error": "Invalid dag_name or run_id"},
+                status_code=422,
+                headers=NO_STORE_HEADERS,
+            )
+        tail_raw = request.query_params.get("tail", "").strip()
+        tail = 80
+        if tail_raw:
+            try:
+                tail = max(1, min(int(tail_raw), 500))
+            except ValueError:
+                return JSONResponse(
+                    {"error": "Query parameter 'tail' must be an integer"},
+                    status_code=422,
+                    headers=NO_STORE_HEADERS,
+                )
+
+        owned_dagu: DaguClient | None = None
+        workflows = ctx.workflows
+        get_dag_run_fn = getattr(workflows, "get_dag_run", None) if workflows is not None else None
+        get_step_log_fn = (
+            getattr(workflows, "get_step_log", None) if workflows is not None else None
+        )
+        if not callable(get_dag_run_fn):
+            dagu_attr = getattr(workflows, "dagu_client", None) if workflows is not None else None
+            dagu_get = getattr(dagu_attr, "get_dag_run", None) if dagu_attr is not None else None
+            if callable(dagu_get):
+                get_dag_run_fn = dagu_get
+                get_step_log_fn = getattr(dagu_attr, "get_step_log", None)
+            else:
+                owned_dagu = DaguClient(
+                    base_url=ctx.config.dagu_base_url,
+                    username=ctx.config.dagu_auth_user,
+                    password=ctx.config.dagu_auth_password,
+                    timeout=10.0,
+                )
+                get_dag_run_fn = owned_dagu.get_dag_run
+                get_step_log_fn = owned_dagu.get_step_log
+
+        assert callable(get_dag_run_fn)
+        try:
+            run_info = await get_dag_run_fn(dag_name, run_id)
+        except Exception as exc:
+            if owned_dagu is not None:
+                await owned_dagu.close()
+            return JSONResponse(
+                {
+                    "dag_name": dag_name,
+                    "run_id": run_id,
+                    "status": "unreachable",
+                    "started_at": None,
+                    "finished_at": None,
+                    "steps": [],
+                    "read_only": True,
+                    "error": f"Unable to reach Dagu: {str(exc)[:160]}",
+                },
+                status_code=502,
+                headers=NO_STORE_HEADERS,
+            )
+
+        if not isinstance(run_info, dict):
+            if owned_dagu is not None:
+                await owned_dagu.close()
+            return JSONResponse(
+                {"error": f"DAG run {dag_name}/{run_id} not found"},
+                status_code=404,
+                headers=NO_STORE_HEADERS,
+            )
+
+        try:
+            raw_nodes = run_info.get("nodes")
+            nodes = raw_nodes if isinstance(raw_nodes, list) else []
+            steps: list[dict[str, Any]] = []
+            for node in nodes[:20]:
+                if not isinstance(node, dict):
+                    continue
+                step_meta = node.get("step") if isinstance(node.get("step"), dict) else {}
+                step_name = str(step_meta.get("name") or node.get("name") or "").strip()
+                if not step_name:
+                    continue
+                step_status = str(
+                    node.get("statusLabel") or node.get("status_label") or node.get("status") or ""
+                ).lower()
+                stdout_tail = ""
+                stderr_tail = ""
+                if callable(get_step_log_fn):
+                    try:
+                        out_doc = await get_step_log_fn(
+                            dag_name, run_id, step_name, tail=tail, stream="stdout"
+                        )
+                        if isinstance(out_doc, dict):
+                            stdout_tail = str(out_doc.get("content") or out_doc.get("log") or "")
+                    except Exception:
+                        pass
+                    try:
+                        err_doc = await get_step_log_fn(
+                            dag_name, run_id, step_name, tail=tail, stream="stderr"
+                        )
+                        if isinstance(err_doc, dict):
+                            stderr_tail = str(err_doc.get("content") or err_doc.get("log") or "")
+                    except Exception:
+                        pass
+                if stdout_tail and stderr_tail:
+                    raw_log = f"{stdout_tail.rstrip()}\n--- stderr ---\n{stderr_tail.rstrip()}"
+                else:
+                    raw_log = stdout_tail or stderr_tail
+                scrubbed_log = redact_trace_preview(raw_log[:_MAX_DAGU_STEP_LOG_CHARS])
+                steps.append(
+                    {
+                        "name": step_name,
+                        "status": step_status,
+                        "started_at": node.get("startedAt") or node.get("started_at"),
+                        "finished_at": node.get("finishedAt") or node.get("finished_at"),
+                        "log_tail": scrubbed_log,
+                    }
+                )
+        finally:
+            if owned_dagu is not None:
+                await owned_dagu.close()
+
+        status_label = str(
+            run_info.get("statusLabel")
+            or run_info.get("status_label")
+            or run_info.get("status")
+            or "unknown"
+        ).lower()
+        return JSONResponse(
+            {
+                "dag_name": dag_name,
+                "run_id": run_id,
+                "status": status_label,
+                "started_at": run_info.get("startedAt") or run_info.get("started_at"),
+                "finished_at": run_info.get("finishedAt") or run_info.get("finished_at"),
+                "steps": steps,
+                "read_only": True,
+            },
+            headers=NO_STORE_HEADERS,
+        )
+
+    async def ui_session_live_rpc(request: Request) -> Response:
+        err = await _require_cookie_same_origin(request)
+        if err is not None:
+            return err
+        session_name = str(request.path_params.get("session_name") or "").strip()
+        if not _LIVE_SESSION_NAME_RE.match(session_name):
+            return JSONResponse(
+                {"error": "Invalid session_name"},
+                status_code=422,
+                headers=NO_STORE_HEADERS,
+            )
+
+        snapshot: dict[str, Any] | None = None
+        if ctx.sessions is not None and hasattr(ctx.sessions, "get_live_trace"):
+            try:
+                snapshot = ctx.sessions.get_live_trace(session_name)
+            except KeyError:
+                snapshot = None
+        elif ctx.chat is not None and getattr(ctx.chat, "name", None) == session_name:
+            live_fn = getattr(ctx.chat, "live_trace_snapshot", None)
+            if callable(live_fn):
+                raw_snap = live_fn()
+                if isinstance(raw_snap, dict):
+                    snapshot = raw_snap
+
+        if snapshot is None:
+            return JSONResponse(
+                {"error": f"Unknown session {session_name!r}"},
+                status_code=404,
+                headers=NO_STORE_HEADERS,
+            )
+        snapshot = {**snapshot, "read_only": True}
+        return JSONResponse(snapshot, headers=NO_STORE_HEADERS)
 
     async def dagu_proxy_handler(request: Request) -> Response:
         return await ctx.dagu_proxy.handle(request)
@@ -1366,6 +1700,23 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
         Route("/ui/events", ui_events, methods=["GET"]),
         Route("/ui/actions", ui_actions, methods=["POST"]),
         Route("/ui/presence", ui_presence, methods=["POST"]),
+        Route("/ui/presence/dnd", ui_presence_dnd, methods=["POST"]),
+        Route("/ui/presence/routing", ui_presence_routing, methods=["POST"]),
+        Route(
+            "/ui/telemetry/turns/{call_id}/requests",
+            ui_telemetry_turn_requests,
+            methods=["GET"],
+        ),
+        Route(
+            "/ui/sessions/live/dagu/{dag_name}/{run_id}",
+            ui_session_live_dagu,
+            methods=["GET"],
+        ),
+        Route(
+            "/ui/sessions/live/rpc/{session_name}",
+            ui_session_live_rpc,
+            methods=["GET"],
+        ),
         Route("/ui/board/cards", ui_board_list_cards, methods=["GET"]),
         Route("/ui/board/cards", ui_board_create_card, methods=["POST"]),
         Route("/ui/board/reorder", ui_board_reorder, methods=["POST"]),

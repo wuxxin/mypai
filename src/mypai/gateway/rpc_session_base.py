@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import re
-from collections import OrderedDict
+import time
+from collections import OrderedDict, deque
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -14,15 +16,22 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from mypai.gateway.config import GatewayConfig, NamedSessionConfig
-from mypai.gateway.ids import new_turn_id
+from mypai.gateway.ids import new_call_id, new_turn_id
+from mypai.gateway.telemetry import (
+    TurnTelemetryService,
+    TurnTelemetryStatus,
+    TurnTelemetryUpsertRequest,
+)
 from mypai.rpc.process import (
     OmpRpcProcess,
     extract_assistant_text,
     extract_text_delta,
     iso_utc,
+    read_omp_session_titles,
 )
 
 if TYPE_CHECKING:
+    from mypai.gateway.db import GatewayDatabase
     from mypai.gateway.events import UiEventBus
 
 log = logging.getLogger(__name__)
@@ -34,6 +43,525 @@ _SENDER_ALLOWED_RE = re.compile(r"[^A-Za-z0-9_./:@ -]+")
 
 TurnStatus = Literal["running", "completed", "error", "aborted", "exited"]
 TurnMode = Literal["prompt", "steer", "follow_up"]
+
+MAX_THINKING_CHUNK_CHARS = 1024
+MAX_THINKING_TURN_CHARS = 16_384
+MAX_TOOL_ARGS_PREVIEW_CHARS = 240
+MAX_TOOL_OUTPUT_PREVIEW_CHARS = 400
+MAX_LIVE_TRACE_EVENTS = 120
+MAX_LIVE_TRACE_TOOLS = 50
+_MAX_PRE_REDACT_CHARS = 8_192
+_MAX_SANITIZE_DEPTH = 6
+_MAX_SANITIZE_ITEMS = 32
+
+_REDACTED = "[REDACTED]"
+_PEM_PRIVATE_KEY_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----|$)"
+)
+_AUTH_HEADER_SCHEME_RE = re.compile(
+    r"(?i)\b(Authorization)(\s*[:=]\s*)(Bearer|Basic|Token|Digest|Bot|ApiKey)\s+"
+    r"(?!\[REDACTED\])([^\s'\"`,;)}\]]+)"
+)
+_AUTH_SCHEME_RE = re.compile(r"(?i)\b(Bearer|Basic)\s+(?!\[REDACTED\])([A-Za-z0-9._~+/=-]{6,})")
+_JWT_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{4,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}(?![A-Za-z0-9_-])"
+)
+_API_KEY_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:"
+    r"sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{12,}"
+    r"|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{12,}"
+    r"|github_pat_[A-Za-z0-9_]{16,}"
+    r"|hf_[A-Za-z0-9]{10,}"
+    r"|AIza[0-9A-Za-z_-]{20,}"
+    r"|xox[baprs]-[0-9A-Za-z-]{10,}"
+    r"|(?:AKIA|ASIA)[0-9A-Z]{16}"
+    r"|(?:glpat|gldt)-[A-Za-z0-9_-]{10,}"
+    r"|npm_[A-Za-z0-9]{10,}"
+    r"|pypi-[A-Za-z0-9_-]{10,}"
+    r")(?![A-Za-z0-9_-])"
+)
+_KPXC_URI_RE = re.compile(r"(?i)(\??)kpxc://(?!\[REDACTED\])[^\s'\"`,;)}\]]+")
+_URL_CREDENTIALS_RE = re.compile(
+    r"(?<![A-Za-z0-9+.-])([A-Za-z][A-Za-z0-9+.-]{0,31}://[^:\s/@'\"`]{1,128}):([^@\s/'\"`]{1,512})@"
+)
+_SENSITIVE_KEY_RE = re.compile(
+    r"(?:password|passwd|secret|apikey|api[_-]?key|authorization|"
+    r"private[_-]?key|access[_-]?key|credential|cookie|kpxc)|token$",
+    re.IGNORECASE,
+)
+_SENSITIVE_KEY_PART = (
+    r"(?:"
+    r"[A-Za-z0-9_.-]{0,64}(?:password|passwd|secret|apikey|api[_-]?key|authorization|"
+    r"private[_-]?key|access[_-]?key|credential|cookie|kpxc)[A-Za-z0-9_.-]{0,64}"
+    r"|(?:[A-Za-z0-9_.-]{0,64}[_-])?token"
+    r")"
+)
+_KV_SECRET_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_.-])"
+    r"(?:"
+    r"(?P<q>['\"])(?P<qkey>" + _SENSITIVE_KEY_PART + r")(?P=q)"
+    r"|(?P<bkey>" + _SENSITIVE_KEY_PART + r")"
+    r")"
+    r"(?P<sep>\s*[:=]\s*)"
+    r"(?!//\[REDACTED\])"
+    r"(?P<val>"
+    r'"[^"\\]{0,512}(?:\\.[^"\\]{0,512}){0,8}"'
+    r"|'[^'\\]{0,512}(?:\\.[^'\\]{0,512}){0,8}'"
+    r"|(?:Bearer|Basic|Token|Digest|Bot|ApiKey)\s+\[REDACTED\]"
+    r"|\??kpxc://\[REDACTED\]"
+    r"|\[REDACTED\]"
+    r"|['\"]?[^\s,;&)}\]\"']+"
+    r")"
+)
+_CLI_SECRET_FLAG_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_-])"
+    r"(--(?:[A-Za-z0-9_-]{0,48}-)?(?:password|passwd|secret|token|api-key|api_key|authorization))"
+    r"(\s+)"
+    r'("[^"\\]{0,512}(?:\\.[^"\\]{0,512}){0,8}"'
+    r"|'[^'\\]{0,512}(?:\\.[^'\\]{0,512}){0,8}'"
+    r"|['\"]?[^\s\"'-][^\s\"']*)"
+)
+_UNQUOTED_BENIGN_VALUES = frozenset({"null", "none", "true", "false", "[redacted]"})
+_ALREADY_REDACTED_SCHEME_RE = re.compile(
+    r"(?i)^(?:(?:bearer|basic|token|digest|bot|apikey)\s+|\??kpxc://)?\[redacted\]$"
+)
+
+
+def redact_trace_preview(text: str) -> str:
+    """Scrub tokens, API keys, kpxc:// URIs, URL creds, and secret assignments from trace text."""
+    if text is None:
+        return ""
+    if isinstance(text, bytes):
+        out = text.decode("utf-8", errors="replace")
+    elif isinstance(text, str):
+        out = text
+    else:
+        out = str(text)
+    if not out:
+        return ""
+
+    out = _PEM_PRIVATE_KEY_RE.sub(_REDACTED, out)
+    out = _KPXC_URI_RE.sub(rf"\1kpxc://{_REDACTED}", out)
+    out = _URL_CREDENTIALS_RE.sub(rf"\1:{_REDACTED}@", out)
+    out = _AUTH_HEADER_SCHEME_RE.sub(rf"\1\2\3 {_REDACTED}", out)
+    out = _AUTH_SCHEME_RE.sub(rf"\1 {_REDACTED}", out)
+    out = _JWT_RE.sub(_REDACTED, out)
+    out = _API_KEY_RE.sub(_REDACTED, out)
+
+    def _replace_kv(match: re.Match[str]) -> str:
+        quote = match.group("q") or ""
+        key = match.group("qkey") if quote else match.group("bkey")
+        sep = match.group("sep")
+        raw_val = match.group("val")
+        val_stripped = raw_val.strip()
+        if _ALREADY_REDACTED_SCHEME_RE.match(val_stripped):
+            return match.group(0)
+        if (
+            len(val_stripped) >= 2
+            and val_stripped[0] == val_stripped[-1]
+            and val_stripped[0] in ('"', "'")
+        ):
+            inner = val_stripped[1:-1].strip()
+            if not inner or _ALREADY_REDACTED_SCHEME_RE.match(inner):
+                return match.group(0)
+            q = val_stripped[0]
+            return f"{quote}{key}{quote}{sep}{q}{_REDACTED}{q}"
+        if val_stripped.lower() in _UNQUOTED_BENIGN_VALUES:
+            return match.group(0)
+        return f"{quote}{key}{quote}{sep}{_REDACTED}"
+
+    out = _KV_SECRET_RE.sub(_replace_kv, out)
+
+    def _replace_cli_flag(match: re.Match[str]) -> str:
+        flag, ws, raw_val = match.groups()
+        if raw_val.strip().lower() == _REDACTED.lower():
+            return match.group(0)
+        if len(raw_val) >= 2 and raw_val[0] == raw_val[-1] and raw_val[0] in ('"', "'"):
+            q = raw_val[0]
+            return f"{flag}{ws}{q}{_REDACTED}{q}"
+        return f"{flag}{ws}{_REDACTED}"
+
+    out = _CLI_SECRET_FLAG_RE.sub(_replace_cli_flag, out)
+    return out
+
+
+def extract_thinking_delta(frame: dict[str, Any]) -> str | None:
+    """Extract a streamed assistant thinking/reasoning delta from an omp RPC ``message_update`` frame."""
+    if frame.get("type") != "message_update":
+        return None
+    ev = frame.get("assistantMessageEvent")
+    if isinstance(ev, dict):
+        if ev.get("type") in ("thinking_delta", "reasoning_delta") and isinstance(
+            ev.get("delta"), str
+        ):
+            return ev["delta"] or None
+        return None
+    for key in ("thinking_delta", "thinkingDelta"):
+        raw = frame.get(key)
+        if isinstance(raw, str) and raw:
+            return raw
+    return None
+
+
+def _truncate_preview(text: str, max_chars: int) -> str:
+    if max_chars <= 0:
+        return ""
+    if len(text) <= max_chars:
+        return text
+    if max_chars == 1:
+        return "…"
+    return text[: max_chars - 1].rstrip() + "…"
+
+
+def _sanitize_trace_value(value: Any, *, _depth: int = 0) -> Any:
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, bytes):
+        return f"<bytes len={len(value)}>"
+    if isinstance(value, str):
+        return redact_trace_preview(value[:_MAX_PRE_REDACT_CHARS])
+    if _depth >= _MAX_SANITIZE_DEPTH:
+        return "…"
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for idx, (k, v) in enumerate(value.items()):
+            if idx >= _MAX_SANITIZE_ITEMS:
+                out["…"] = f"+{len(value) - idx} more"
+                break
+            key_str = str(k)
+            if _SENSITIVE_KEY_RE.search(key_str) and v not in (None, "", False, True):
+                out[key_str] = _REDACTED
+            else:
+                out[key_str] = _sanitize_trace_value(v, _depth=_depth + 1)
+        return out
+    if isinstance(value, (list, tuple)):
+        items = [
+            _sanitize_trace_value(item, _depth=_depth + 1) for item in value[:_MAX_SANITIZE_ITEMS]
+        ]
+        if len(value) > _MAX_SANITIZE_ITEMS:
+            items.append(f"+{len(value) - _MAX_SANITIZE_ITEMS} more")
+        return items
+    return redact_trace_preview(str(value)[:_MAX_PRE_REDACT_CHARS])
+
+
+def _extract_tool_output_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, bytes):
+        return f"<bytes len={len(value)}>"
+    if isinstance(value, dict):
+        content = value.get("content")
+        if isinstance(content, str) and content.strip():
+            return content
+        if isinstance(content, list):
+            parts: list[str] = []
+            for block in content:
+                if isinstance(block, dict):
+                    btype = block.get("type")
+                    if btype == "text" and isinstance(block.get("text"), str):
+                        parts.append(block["text"])
+                    elif btype == "image":
+                        parts.append("[image]")
+                elif isinstance(block, str):
+                    parts.append(block)
+            joined = "\n".join(p for p in parts if p)
+            if joined.strip():
+                return joined
+        stdout = value.get("stdout")
+        stderr = value.get("stderr")
+        if isinstance(stdout, str) or isinstance(stderr, str):
+            combined = "\n".join(
+                s.strip() for s in (stdout, stderr) if isinstance(s, str) and s.strip()
+            )
+            if combined:
+                return combined
+        for key in ("output", "text", "message", "error"):
+            candidate = value.get(key)
+            if isinstance(candidate, str) and candidate.strip():
+                return candidate
+        try:
+            return json.dumps(
+                _sanitize_trace_value(value),
+                ensure_ascii=False,
+                separators=(", ", ": "),
+                default=str,
+            )
+        except Exception:
+            return str(value)
+    if isinstance(value, list):
+        parts = []
+        for block in value:
+            if (
+                isinstance(block, dict)
+                and block.get("type") == "text"
+                and isinstance(block.get("text"), str)
+            ):
+                parts.append(block["text"])
+        if parts:
+            return "\n".join(parts)
+        try:
+            return json.dumps(
+                _sanitize_trace_value(value),
+                ensure_ascii=False,
+                separators=(", ", ": "),
+                default=str,
+            )
+        except Exception:
+            return str(value)
+    return str(value)
+
+
+def format_tool_args_preview(
+    args: Any,
+    *,
+    max_chars: int = MAX_TOOL_ARGS_PREVIEW_CHARS,
+) -> str:
+    """Build a bounded, secret-scrubbed single-line preview of tool execution args."""
+    if args is None or args == {} or args == [] or args == "":
+        return ""
+    if isinstance(args, str):
+        raw = args[:_MAX_PRE_REDACT_CHARS]
+    elif isinstance(args, bytes):
+        raw = f"<bytes len={len(args)}>"
+    else:
+        try:
+            raw = json.dumps(
+                _sanitize_trace_value(args),
+                ensure_ascii=False,
+                separators=(", ", ": "),
+                default=str,
+            )[:_MAX_PRE_REDACT_CHARS]
+        except Exception:
+            raw = str(args)[:_MAX_PRE_REDACT_CHARS]
+    scrubbed = redact_trace_preview(raw)
+    compact = " ".join(scrubbed.split())
+    return _truncate_preview(compact, max_chars)
+
+
+def format_tool_output_preview(
+    value: Any,
+    *,
+    max_chars: int = MAX_TOOL_OUTPUT_PREVIEW_CHARS,
+) -> str:
+    """Build a bounded, secret-scrubbed preview of tool partial/final output."""
+    raw = _extract_tool_output_text(value)
+    if not raw:
+        return ""
+    scrubbed = redact_trace_preview(raw[:_MAX_PRE_REDACT_CHARS]).strip()
+    return _truncate_preview(scrubbed, max_chars)
+
+
+def _map_turn_status_to_telemetry(status: TurnStatus) -> TurnTelemetryStatus:
+    if status == "completed":
+        return "done"
+    if status == "aborted":
+        return "cancelled"
+    return "error"
+
+
+class SessionLiveTraceBuffer:
+    """Strictly in-memory bounded ring buffer for cookie-only read-only live RPC traces."""
+
+    def __init__(
+        self,
+        *,
+        max_events: int = MAX_LIVE_TRACE_EVENTS,
+        max_tools: int = MAX_LIVE_TRACE_TOOLS,
+        max_thinking_chars: int = MAX_THINKING_TURN_CHARS,
+    ) -> None:
+        self._max_events = max(1, int(max_events))
+        self._max_tools = max(1, int(max_tools))
+        self._max_thinking_chars = max(64, int(max_thinking_chars))
+        self.active_turn_id: str | None = None
+        self.started_at: str | None = None
+        self.status: str = "idle"
+        self._thinking_chunks: list[str] = []
+        self._thinking_len: int = 0
+        self._tools: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._events: deque[dict[str, Any]] = deque(maxlen=self._max_events)
+
+    def clear(self) -> None:
+        self.active_turn_id = None
+        self.started_at = None
+        self.status = "idle"
+        self._thinking_chunks.clear()
+        self._thinking_len = 0
+        self._tools.clear()
+        self._events.clear()
+
+    def begin_turn(self, turn_id: str, *, started_at: str | None = None) -> dict[str, Any]:
+        ts = started_at or iso_utc(datetime.now(timezone.utc)) or ""
+        self.active_turn_id = turn_id
+        self.started_at = ts
+        self.status = "running"
+        self._thinking_chunks.clear()
+        self._thinking_len = 0
+        self._tools.clear()
+        self._events.clear()
+        ev = {
+            "ts": ts,
+            "kind": "turn_start",
+            "text": "",
+            "tool_name": None,
+            "status": "running",
+            "duration_ms": None,
+        }
+        self._events.append(ev)
+        return ev
+
+    def record_thinking(self, raw_delta: str) -> tuple[str, dict[str, Any] | None]:
+        remaining = self._max_thinking_chars - self._thinking_len
+        if remaining <= 0 or not raw_delta:
+            return "", None
+        bounded = raw_delta[: min(remaining * 2, _MAX_PRE_REDACT_CHARS)]
+        scrubbed = redact_trace_preview(bounded)[:remaining]
+        if not scrubbed:
+            return "", None
+        self._thinking_chunks.append(scrubbed)
+        self._thinking_len += len(scrubbed)
+        ev = {
+            "ts": iso_utc(datetime.now(timezone.utc)) or "",
+            "kind": "thinking",
+            "text": scrubbed,
+            "tool_name": None,
+            "status": "running",
+            "duration_ms": None,
+        }
+        self._events.append(ev)
+        return scrubbed, ev
+
+    def record_tool_start(
+        self,
+        *,
+        tool_id: str,
+        tool_name: str,
+        raw_args: Any,
+    ) -> dict[str, Any]:
+        preview = redact_trace_preview(format_tool_args_preview(raw_args))
+        entry = {
+            "id": tool_id,
+            "name": tool_name,
+            "status": "running",
+            "duration_ms": None,
+            "preview": preview,
+        }
+        self._tools[tool_id] = entry
+        while len(self._tools) > self._max_tools:
+            self._tools.popitem(last=False)
+        ev = {
+            "ts": iso_utc(datetime.now(timezone.utc)) or "",
+            "kind": "tool_start",
+            "text": preview,
+            "tool_name": tool_name,
+            "status": "running",
+            "duration_ms": None,
+        }
+        self._events.append(ev)
+        return ev
+
+    def record_tool_update(
+        self,
+        *,
+        tool_id: str,
+        tool_name: str,
+        raw_partial: Any,
+    ) -> dict[str, Any]:
+        preview = redact_trace_preview(format_tool_output_preview(raw_partial))
+        existing = self._tools.get(tool_id)
+        if existing is None:
+            existing = {
+                "id": tool_id,
+                "name": tool_name,
+                "status": "running",
+                "duration_ms": None,
+                "preview": preview,
+            }
+            self._tools[tool_id] = existing
+            while len(self._tools) > self._max_tools:
+                self._tools.popitem(last=False)
+        elif preview:
+            existing["preview"] = preview
+        ev = {
+            "ts": iso_utc(datetime.now(timezone.utc)) or "",
+            "kind": "tool_update",
+            "text": preview,
+            "tool_name": tool_name,
+            "status": "running",
+            "duration_ms": None,
+        }
+        self._events.append(ev)
+        return ev
+
+    def record_tool_end(
+        self,
+        *,
+        tool_id: str,
+        tool_name: str,
+        raw_result: Any,
+        is_error: bool,
+        duration_ms: int | None,
+    ) -> dict[str, Any]:
+        preview = redact_trace_preview(format_tool_output_preview(raw_result))
+        status = "error" if is_error else "done"
+        existing = self._tools.get(tool_id)
+        if existing is None:
+            existing = {
+                "id": tool_id,
+                "name": tool_name,
+                "status": status,
+                "duration_ms": duration_ms,
+                "preview": preview,
+            }
+            self._tools[tool_id] = existing
+            while len(self._tools) > self._max_tools:
+                self._tools.popitem(last=False)
+        else:
+            existing["status"] = status
+            existing["duration_ms"] = duration_ms
+            if preview:
+                existing["preview"] = preview
+        ev = {
+            "ts": iso_utc(datetime.now(timezone.utc)) or "",
+            "kind": "tool_end",
+            "text": preview,
+            "tool_name": tool_name,
+            "status": status,
+            "duration_ms": duration_ms,
+        }
+        self._events.append(ev)
+        return ev
+
+    def finish_turn(self, status: str, *, duration_ms: int | None = None) -> dict[str, Any]:
+        self.status = status
+        ev = {
+            "ts": iso_utc(datetime.now(timezone.utc)) or "",
+            "kind": "turn_end",
+            "text": "",
+            "tool_name": None,
+            "status": status,
+            "duration_ms": duration_ms,
+        }
+        self._events.append(ev)
+        return ev
+
+    def snapshot(
+        self,
+        session_name: str,
+        *,
+        status_override: str | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "session_name": session_name,
+            "status": status_override or self.status,
+            "active_turn_id": self.active_turn_id if self.status == "running" else None,
+            "started_at": self.started_at,
+            "thinking_preview": "".join(self._thinking_chunks),
+            "tools": [dict(t) for t in self._tools.values()],
+            "events": [dict(e) for e in self._events],
+            "read_only": True,
+        }
 
 
 def sanitize_peer_sender(raw: str | None) -> str | None:
@@ -227,6 +755,7 @@ class BaseRpcSession:
         config: GatewayConfig,
         session_config: NamedSessionConfig,
         *,
+        db: GatewayDatabase | None = None,
         default_preamble: str = "",
         cmd_override: list[str] | None = None,
         event_bus: UiEventBus | None = None,
@@ -234,6 +763,7 @@ class BaseRpcSession:
     ) -> None:
         self._cfg = config
         self._spec = session_config
+        self._db: GatewayDatabase | None = db
         self._event_bus: UiEventBus | None = event_bus
         self._lock = asyncio.Lock()
         self._last_published_session_state: tuple[str, bool, bool] | None = None
@@ -257,6 +787,24 @@ class BaseRpcSession:
         self._turns = SessionTurnTracker()
         self._linked_turn_ids: list[str] = []
         self._bg_tasks: set[asyncio.Task[Any]] = set()
+
+        # Strictly in-memory bounded ring buffer for cookie-only live views (zero disk persistence)
+        self._live_trace = SessionLiveTraceBuffer()
+        self._live_tool_starts: dict[str, float] = {}
+        self._live_tool_names: dict[str, str] = {}
+        self._live_tool_seq: int = 0
+
+        # Durable principal_turn_telemetry state for the active RPC turn
+        self._durable_call_id: str | None = None
+        self._durable_started_at: datetime | None = None
+        self._durable_start_mono: float | None = None
+        self._durable_input_tokens: int = 0
+        self._durable_cached_tokens: int = 0
+        self._durable_output_tokens: int = 0
+        self._durable_cost_usd: float | None = None
+        self._durable_model: str | None = None
+        self._durable_resolved_model: str | None = None
+        self._durable_metadata: dict[str, Any] = {}
 
     @property
     def name(self) -> str:
@@ -299,6 +847,302 @@ class BaseRpcSession:
 
     def set_event_bus(self, event_bus: UiEventBus | None) -> None:
         self._event_bus = event_bus
+
+    def live_trace_snapshot(self) -> dict[str, Any]:
+        """Return bounded, redacted, strictly in-memory live trace snapshot for cookie-only UI."""
+        status_override = "running" if self._rpc.busy else self._rpc.state
+        return self._live_trace.snapshot(self.name, status_override=status_override)
+
+    def _publish_session_live(self, event: dict[str, Any]) -> None:
+        if self._event_bus is None:
+            return
+        safe_text = redact_trace_preview(str(event.get("text") or ""))
+        payload: dict[str, Any] = {
+            "session_name": self.name,
+            "active_turn_id": self._live_trace.active_turn_id,
+            "kind": str(event.get("kind") or ""),
+            "text": safe_text,
+            "tool_name": event.get("tool_name"),
+            "status": event.get("status"),
+            "duration_ms": event.get("duration_ms"),
+        }
+        try:
+            self._event_bus.publish("session_live", payload)
+        except Exception:
+            log.debug("Failed to publish session_live SSE event", exc_info=True)
+
+    def _start_live_trace_turn(self, turn_id: str) -> None:
+        self._live_tool_starts.clear()
+        self._live_tool_names.clear()
+        ev = self._live_trace.begin_turn(turn_id)
+        self._publish_session_live(ev)
+
+    def _finish_live_trace_turn(
+        self,
+        status: TurnStatus,
+        *,
+        duration_ms: int | None = None,
+    ) -> None:
+        self._live_tool_starts.clear()
+        self._live_tool_names.clear()
+        ev = self._live_trace.finish_turn(status, duration_ms=duration_ms)
+        self._publish_session_live(ev)
+
+    def _observe_live_trace_frame(self, frame: dict[str, Any], *, skip: bool = False) -> None:
+        """Capture redacted thinking deltas & tool lifecycle into in-memory ring buffer + SSE."""
+        if skip:
+            return
+        ftype = frame.get("type")
+        if ftype == "message_update":
+            thinking = extract_thinking_delta(frame)
+            if thinking:
+                _scrubbed, ev = self._live_trace.record_thinking(thinking)
+                if ev is not None:
+                    self._publish_session_live(ev)
+            return
+        if ftype == "tool_execution_start":
+            tool_name = str(frame.get("toolName") or "").strip()
+            if not tool_name:
+                return
+            tool_call_id = str(frame.get("toolCallId") or "").strip()
+            if not tool_call_id:
+                self._live_tool_seq += 1
+                tool_call_id = f"tool-{self._live_tool_seq}"
+            self._live_tool_starts[tool_call_id] = time.monotonic()
+            self._live_tool_names[tool_call_id] = tool_name
+            ev = self._live_trace.record_tool_start(
+                tool_id=tool_call_id,
+                tool_name=tool_name,
+                raw_args=frame.get("args"),
+            )
+            self._publish_session_live(ev)
+            return
+        if ftype == "tool_execution_update":
+            tool_call_id = str(frame.get("toolCallId") or "").strip()
+            tool_name = str(
+                frame.get("toolName") or self._live_tool_names.get(tool_call_id) or ""
+            ).strip()
+            if not tool_name:
+                return
+            if not tool_call_id:
+                self._live_tool_seq += 1
+                tool_call_id = f"tool-{self._live_tool_seq}"
+            ev = self._live_trace.record_tool_update(
+                tool_id=tool_call_id,
+                tool_name=tool_name,
+                raw_partial=frame.get("partialResult"),
+            )
+            self._publish_session_live(ev)
+            return
+        if ftype == "tool_execution_end":
+            tool_call_id = str(frame.get("toolCallId") or "").strip()
+            tool_name = str(
+                frame.get("toolName") or self._live_tool_names.pop(tool_call_id, "") or ""
+            ).strip()
+            if tool_call_id:
+                self._live_tool_names.pop(tool_call_id, None)
+            started_mono = self._live_tool_starts.pop(tool_call_id, None) if tool_call_id else None
+            duration_ms = (
+                int(round(max(0.0, (time.monotonic() - started_mono) * 1000.0)))
+                if started_mono is not None
+                else None
+            )
+            if not tool_name:
+                return
+            ev = self._live_trace.record_tool_end(
+                tool_id=tool_call_id or tool_name,
+                tool_name=tool_name,
+                raw_result=frame.get("result"),
+                is_error=bool(frame.get("isError")),
+                duration_ms=duration_ms,
+            )
+            self._publish_session_live(ev)
+
+    def _session_file_size_bytes(self) -> int | None:
+        sfile = self._rpc.session_file
+        if not sfile:
+            return None
+        try:
+            return Path(sfile).stat().st_size
+        except OSError:
+            return None
+
+    def _session_harness_call(self) -> str:
+        bin_name = Path(self._spec.resolved_bin()).name or "omp"
+        return f"{bin_name} --rpc --name {self._spec.name}"
+
+    def _session_title(self) -> str:
+        if self._rpc.session_title:
+            return self._rpc.session_title
+        if self._rpc.session_id:
+            try:
+                title = read_omp_session_titles().get(self._rpc.session_id)
+                if title:
+                    return title
+            except Exception:
+                pass
+        return self._spec.name
+
+    def _reset_durable_telemetry_state(self) -> None:
+        self._durable_call_id = None
+        self._durable_started_at = None
+        self._durable_start_mono = None
+        self._durable_input_tokens = 0
+        self._durable_cached_tokens = 0
+        self._durable_output_tokens = 0
+        self._durable_cost_usd = None
+        self._durable_model = None
+        self._durable_resolved_model = None
+        self._durable_metadata = {}
+
+    async def _begin_durable_turn_telemetry(
+        self,
+        *,
+        turn_id: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> str:
+        """Persist the start of a managed RPC session turn into ``principal_turn_telemetry``."""
+        call_id = new_call_id()
+        now = datetime.now(timezone.utc)
+        self._durable_call_id = call_id
+        self._durable_started_at = now
+        self._durable_start_mono = time.monotonic()
+        self._durable_input_tokens = 0
+        self._durable_cached_tokens = 0
+        self._durable_output_tokens = 0
+        self._durable_cost_usd = None
+        self._durable_model = None
+        self._durable_resolved_model = None
+        meta = dict(metadata or {})
+        meta.setdefault("session", self.name)
+        if turn_id:
+            meta["turn_id"] = turn_id
+        self._durable_metadata = meta
+
+        if self._db is None or not hasattr(self._db, "upsert_turn_telemetry"):
+            return call_id
+        try:
+            svc = TurnTelemetryService(self._db, event_bus=self._event_bus)
+            await svc.upsert_turn(
+                TurnTelemetryUpsertRequest(
+                    call_id=call_id,
+                    source=f"session:{self.name}",
+                    caller_type="session",
+                    client_id=GATEWAY_ROUTER_CLIENT_ID,
+                    lane="local",
+                    runner="omp-rpc",
+                    session_id=self._rpc.session_id,
+                    title=self._session_title(),
+                    harness_call=self._session_harness_call(),
+                    session_size_bytes=self._session_file_size_bytes(),
+                    status="running",
+                    metadata=meta,
+                    started_at=now,
+                )
+            )
+        except Exception:
+            log.debug("Failed to persist RPC turn telemetry start for %s", self.name, exc_info=True)
+        return call_id
+
+    def _observe_frame_durable_telemetry(self, frame: dict[str, Any]) -> None:
+        """Extract assistant token usage, cost, and model info from RPC frames."""
+        if self._durable_call_id is None:
+            return
+        if frame.get("type") != "message_end":
+            return
+        msg = frame.get("message")
+        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+            return
+        raw_model = msg.get("model")
+        if isinstance(raw_model, str) and raw_model.strip():
+            self._durable_model = raw_model.strip()
+        raw_resolved = msg.get("resolvedModel") or msg.get("resolved_model") or raw_model
+        if isinstance(raw_resolved, str) and raw_resolved.strip():
+            self._durable_resolved_model = raw_resolved.strip()
+        usage = msg.get("usage")
+        if isinstance(usage, dict):
+            inp = int(usage.get("input") or usage.get("inputTokens") or 0)
+            cache_read = int(usage.get("cacheRead") or usage.get("cachedInputTokens") or 0)
+            cache_write = int(usage.get("cacheWrite") or 0)
+            out = int(usage.get("output") or usage.get("outputTokens") or 0)
+            self._durable_input_tokens += max(0, inp) + max(0, cache_read) + max(0, cache_write)
+            self._durable_cached_tokens += max(0, cache_read)
+            self._durable_output_tokens += max(0, out)
+            raw_cost = usage.get("cost")
+            cost_val: float | None = None
+            if isinstance(raw_cost, dict):
+                total = raw_cost.get("total")
+                if isinstance(total, (int, float)) and not isinstance(total, bool):
+                    cost_val = float(total)
+            elif isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool):
+                cost_val = float(raw_cost)
+            elif isinstance(usage.get("costUsd"), (int, float)):
+                cost_val = float(usage["costUsd"])
+            elif isinstance(usage.get("cost_usd"), (int, float)):
+                cost_val = float(usage["cost_usd"])
+            if cost_val is not None and cost_val >= 0.0:
+                self._durable_cost_usd = round((self._durable_cost_usd or 0.0) + cost_val, 8)
+
+    async def _finish_durable_turn_telemetry(
+        self,
+        *,
+        status: TurnStatus,
+        error_summary: str | None = None,
+    ) -> int | None:
+        """Persist terminal status, tokens, duration, model, and size into ``principal_turn_telemetry``."""
+        call_id = self._durable_call_id
+        if call_id is None:
+            return None
+        now = datetime.now(timezone.utc)
+        start_mono = self._durable_start_mono
+        duration_ms = (
+            int(round(max(0.0, (time.monotonic() - start_mono) * 1000.0)))
+            if start_mono is not None
+            else None
+        )
+        started_at = self._durable_started_at
+        in_tok = self._durable_input_tokens
+        cached_tok = self._durable_cached_tokens
+        out_tok = self._durable_output_tokens
+        cost_usd = self._durable_cost_usd
+        model = self._durable_model
+        resolved_model = self._durable_resolved_model or model
+        meta = dict(self._durable_metadata)
+        self._reset_durable_telemetry_state()
+
+        if self._db is None or not hasattr(self._db, "upsert_turn_telemetry"):
+            return duration_ms
+        try:
+            svc = TurnTelemetryService(self._db, event_bus=self._event_bus)
+            await svc.upsert_turn(
+                TurnTelemetryUpsertRequest(
+                    call_id=call_id,
+                    source=f"session:{self.name}",
+                    caller_type="session",
+                    client_id=GATEWAY_ROUTER_CLIENT_ID,
+                    lane="local",
+                    runner="omp-rpc",
+                    model=model,
+                    resolved_model=resolved_model,
+                    session_id=self._rpc.session_id,
+                    title=self._session_title(),
+                    harness_call=self._session_harness_call(),
+                    session_size_bytes=self._session_file_size_bytes(),
+                    status=_map_turn_status_to_telemetry(status),
+                    input_tokens=in_tok,
+                    cached_input_tokens=cached_tok,
+                    output_tokens=out_tok,
+                    cost_usd=cost_usd,
+                    duration_ms=duration_ms,
+                    error_summary=(error_summary[:500] if error_summary else None),
+                    metadata=meta,
+                    started_at=started_at,
+                    finished_at=now,
+                )
+            )
+        except Exception:
+            log.debug("Failed to persist RPC turn telemetry end for %s", self.name, exc_info=True)
+        return duration_ms
 
     def _publish_session_state(self, *, reason: str | None = None) -> None:
         if self._event_bus is None:
@@ -445,13 +1289,24 @@ class BaseRpcSession:
 __all__ = [
     "DEFAULT_MAX_TRACKED_TURNS",
     "GATEWAY_ROUTER_CLIENT_ID",
+    "MAX_LIVE_TRACE_EVENTS",
+    "MAX_LIVE_TRACE_TOOLS",
+    "MAX_THINKING_CHUNK_CHARS",
+    "MAX_THINKING_TURN_CHARS",
+    "MAX_TOOL_ARGS_PREVIEW_CHARS",
+    "MAX_TOOL_OUTPUT_PREVIEW_CHARS",
     "BaseRpcSession",
+    "SessionLiveTraceBuffer",
     "SessionTurnRecord",
     "SessionTurnTracker",
     "TurnMode",
     "TurnStatus",
     "bind_router_client_id",
+    "extract_thinking_delta",
     "format_peer_envelope",
+    "format_tool_args_preview",
+    "format_tool_output_preview",
     "normalize_turn_status",
+    "redact_trace_preview",
     "sanitize_peer_sender",
 ]

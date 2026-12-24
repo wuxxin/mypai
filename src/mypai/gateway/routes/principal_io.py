@@ -37,6 +37,7 @@ from mypai.gateway.schemas import (
     MobilePresenceUpdateRequest,
     PimSummaryResponse,
     ReactionRequest,
+    RoutingModeUpdateRequest,
     resolve_approval_urgency,
     resolve_ask_urgency,
     resolve_caller_meta,
@@ -1102,7 +1103,18 @@ def build_principal_io_routes(ctx: GatewayContext) -> list[Route]:
             return JSONResponse({"error": str(exc)}, status_code=422)
         snap = ctx.presence.set_manual_dnd(body.enabled, duration_seconds=body.duration_seconds)
         ctx.event_bus.publish("presence", snap)
-        return JSONResponse(snap)
+        return JSONResponse(snap, headers={"Cache-Control": "no-store"})
+
+    async def set_routing_mode(request: Request) -> JSONResponse:
+        if ctx.presence is None:
+            return JSONResponse({"error": "Presence state not configured"}, status_code=503)
+        try:
+            body = RoutingModeUpdateRequest.model_validate(await request.json())
+        except (ValidationError, ValueError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=422)
+        snap = ctx.presence.set_routing_mode(body.mode, duration_seconds=body.duration_seconds)
+        ctx.event_bus.publish("presence", snap)
+        return JSONResponse(snap, headers={"Cache-Control": "no-store"})
 
     async def desktop_dismissed(request: Request) -> JSONResponse:
         try:
@@ -1149,4 +1161,5 @@ def build_principal_io_routes(ctx: GatewayContext) -> list[Route]:
         Route("/v1/presence/desktop", update_desktop_presence, methods=["POST"]),
         Route("/v1/presence/mobile", update_mobile_presence, methods=["POST"]),
         Route("/v1/presence/dnd", set_dnd, methods=["POST"]),
+        Route("/v1/presence/routing", set_routing_mode, methods=["POST"]),
     ]

@@ -25,7 +25,10 @@ from mypai.gateway.informs import InformService
 from mypai.gateway.presence import PrincipalPresenceState
 from mypai.gateway.routing import PrincipalRoutingEngine
 from mypai.gateway.schemas import PimReader, PimSummaryResponse
-from mypai.gateway.telemetry import TurnTelemetryService
+from mypai.gateway.telemetry import (
+    TurnTelemetryService,
+    compute_finished_agents,
+)
 from mypai.omp_mesh import probe_mesh_peers
 from mypai.rpc.process import (
     extract_session_id_from_file,
@@ -355,11 +358,95 @@ def compute_board_summary(
     }
 
 
+def _normalize_unpersisted_rpc_turn(item: dict[str, Any]) -> dict[str, Any]:
+    sess_name = str(item.get("session") or "session").strip() or "session"
+    raw_status = str(item.get("status") or "done").lower()
+    norm_status = "done" if raw_status == "completed" else raw_status
+    raw_in = item.get("input_tokens")
+    raw_cached = item.get("cached_input_tokens", item.get("cached_tokens"))
+    raw_out = item.get("output_tokens")
+    call_id = str(item.get("call_id") or f"rpc:{sess_name}:{item.get('turn_id', '')}")
+    out: dict[str, Any] = {
+        "call_id": call_id,
+        "short_id": call_id[-8:] if len(call_id) > 8 else call_id,
+        "parent_call_id": None,
+        "source": f"session:{sess_name}",
+        "caller_type": "session",
+        "client_id": "mypai",
+        "lane": "local",
+        "runner": "omp-rpc",
+        "model": item.get("model"),
+        "resolved_model": item.get("resolved_model") or item.get("model"),
+        "session_id": item.get("session_id"),
+        "title": item.get("title") or sess_name,
+        "harness_call": item.get("harness_call") or f"omp --rpc --name {sess_name}",
+        "session_size_bytes": item.get("session_size_bytes"),
+        "status": norm_status,
+        "input_tokens": int(raw_in) if isinstance(raw_in, (int, float)) else 0,
+        "cached_input_tokens": int(raw_cached) if isinstance(raw_cached, (int, float)) else 0,
+        "output_tokens": int(raw_out) if isinstance(raw_out, (int, float)) else 0,
+        "cost_usd": item.get("cost_usd"),
+        "duration_ms": item.get("duration_ms"),
+        "error_summary": item.get("error_summary"),
+        "metadata": dict(item.get("metadata") or {})
+        if isinstance(item.get("metadata"), dict)
+        else {},
+        "started_at": item.get("started_at"),
+        "finished_at": item.get("finished_at"),
+    }
+    if "ttft_ms" in item:
+        out["ttft_ms"] = item["ttft_ms"]
+    if "turn_id" in item:
+        out["turn_id"] = item["turn_id"]
+    return out
+
+
+def _merge_unified_turns(
+    db_turns: list[dict[str, Any]],
+    rpc_telemetry: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Build one unified turns list from durable PG telemetry + any unpersisted in-memory RPC turns."""
+    unified = list(db_turns)
+    persisted_running_sources: set[str] = set()
+    persisted_started: set[tuple[str, str]] = set()
+    persisted_call_ids: set[str] = set()
+
+    for row in db_turns:
+        cid = str(row.get("call_id") or "")
+        if cid:
+            persisted_call_ids.add(cid)
+        src = str(row.get("source") or "")
+        ctype = str(row.get("caller_type") or "")
+        if ctype == "session" or src.startswith("session:"):
+            started = str(row.get("started_at") or "")
+            if started:
+                persisted_started.add((src, started))
+            if str(row.get("status") or "").lower() == "running":
+                persisted_running_sources.add(src)
+
+    for raw in rpc_telemetry:
+        norm = _normalize_unpersisted_rpc_turn(raw)
+        cid = str(norm.get("call_id") or "")
+        src = str(norm.get("source") or "")
+        started = str(norm.get("started_at") or "")
+        if cid and cid in persisted_call_ids:
+            continue
+        if started and (src, started) in persisted_started:
+            continue
+        if norm.get("status") == "running" and src in persisted_running_sources:
+            continue
+        unified.append(norm)
+
+    unified.sort(key=lambda item: str(item.get("started_at") or ""), reverse=True)
+    return unified
+
+
 def compute_active_runs_summary(
     *,
     session_statuses: list[dict[str, Any]],
-    rpc_telemetry: list[dict[str, Any]],
-    oneoff_turns: list[dict[str, Any]],
+    rpc_telemetry: list[dict[str, Any]] | None = None,
+    oneoff_turns: list[dict[str, Any]] | None = None,
+    turns: list[dict[str, Any]] | None = None,
     board_summary: dict[str, Any],
 ) -> dict[str, int]:
     """Compute deterministic active session, turn, and board execution telemetry counts."""
@@ -374,17 +461,40 @@ def compute_active_runs_summary(
         if is_busy:
             busy_sessions += 1
 
-    running_rpc_turns = sum(
-        1 for item in rpc_telemetry if str(item.get("status") or "").lower() == "running"
-    )
-    running_oneoff_turns = sum(
-        1 for item in oneoff_turns if str(item.get("status") or "").lower() == "running"
-    )
-    running_turns = running_rpc_turns + running_oneoff_turns
-    active_board_cards = int(board_summary.get("in_flight_count") or 0)
-    total_running = (
-        max(busy_sessions, running_rpc_turns) + running_oneoff_turns + active_board_cards
-    )
+    if turns is not None:
+        running_session_turns = 0
+        running_non_session_turns = 0
+        for item in turns:
+            if str(item.get("status") or "").lower() != "running":
+                continue
+            ctype = str(item.get("caller_type") or "")
+            src = str(item.get("source") or "")
+            if ctype == "session" or src.startswith("session:"):
+                running_session_turns += 1
+            else:
+                running_non_session_turns += 1
+        running_turns = running_session_turns + running_non_session_turns
+        active_board_cards = int(board_summary.get("in_flight_count") or 0)
+        total_running = (
+            max(busy_sessions, running_session_turns)
+            + running_non_session_turns
+            + active_board_cards
+        )
+    else:
+        running_rpc_turns = sum(
+            1
+            for item in (rpc_telemetry or [])
+            if str(item.get("status") or "").lower() == "running"
+        )
+        running_oneoff_turns = sum(
+            1 for item in (oneoff_turns or []) if str(item.get("status") or "").lower() == "running"
+        )
+        running_turns = running_rpc_turns + running_oneoff_turns
+        active_board_cards = int(board_summary.get("in_flight_count") or 0)
+        total_running = (
+            max(busy_sessions, running_rpc_turns) + running_oneoff_turns + active_board_cards
+        )
+
     return {
         "active_sessions": active_sessions,
         "busy_sessions": busy_sessions,
@@ -546,6 +656,13 @@ def _build_inference_router_snapshot(
         "errors": err_count,
     }
 
+    raw_hierarchy = usage_body.get("models_hierarchy")
+    models_hierarchy: list[dict[str, Any]] = (
+        [item for item in raw_hierarchy if isinstance(item, dict)]
+        if isinstance(raw_hierarchy, list)
+        else []
+    )
+
     return {
         "ok": ok,
         "skipped": skipped,
@@ -558,6 +675,7 @@ def _build_inference_router_snapshot(
         "slots": _parse_router_slots(router_status_probe),
         "models": inference_models,
         "usage_24h": usage_24h,
+        "models_hierarchy": models_hierarchy,
     }
 
 
@@ -992,17 +1110,25 @@ async def build_overview(
     recent_history = recent_history[:15]
 
     if sessions is not None:
-        telemetry = sessions.telemetry(limit=25)
+        rpc_telemetry = sessions.telemetry(limit=25)
     elif chat is not None and callable(getattr(chat, "telemetry", None)):
-        telemetry = list(getattr(chat, "telemetry")(limit=25))
+        rpc_telemetry = list(getattr(chat, "telemetry")(limit=25))
     else:
-        telemetry = []
-    oneoffs: list[dict[str, Any]] = []
+        rpc_telemetry = []
+    db_turns: list[dict[str, Any]] = []
     if db is not None and hasattr(db, "list_turn_telemetry"):
         try:
-            oneoffs = await TurnTelemetryService(db).list_turns(limit=50)
+            db_turns = await TurnTelemetryService(db).list_turns(limit=100)
         except Exception:
-            oneoffs = []
+            db_turns = []
+    unified_turns = _merge_unified_turns(db_turns, rpc_telemetry)
+    finished_agents = compute_finished_agents(db_turns, active_agents=agents, limit=5)
+    oneoffs = [
+        t
+        for t in db_turns
+        if str(t.get("caller_type") or "") != "session"
+        and not str(t.get("source") or "").startswith("session:")
+    ]
 
     decision_audit: list[dict[str, Any]] = []
     if db is not None and hasattr(db, "list_decision_audit"):
@@ -1190,8 +1316,7 @@ async def build_overview(
     board_summary = compute_board_summary(raw_board_cards, config.board)
     active_runs_summary = compute_active_runs_summary(
         session_statuses=session_statuses,
-        rpc_telemetry=telemetry,
-        oneoff_turns=oneoffs,
+        turns=unified_turns,
         board_summary=board_summary,
     )
 
@@ -1212,6 +1337,7 @@ async def build_overview(
     counts = {
         **status_summary,
         "unread_informs": len(unread_informs),
+        "turns": len(unified_turns),
         "oneoffs": len(oneoffs),
         "chat_turns": chat_turns_count,
         "board_attention": board_summary["attention_count"],
@@ -1220,6 +1346,15 @@ async def build_overview(
         "board_badge_count": board_summary["active_count"],
         "board_ideas": board_summary["counts"]["ideas"],
     }
+
+    router_usage = (
+        {
+            **inference_router["usage_24h"],
+            "models_hierarchy": inference_router["models_hierarchy"],
+        }
+        if inference_router is not None
+        else None
+    )
 
     host_payload = {
         "mypai": mypai_units,
@@ -1244,6 +1379,7 @@ async def build_overview(
         "chat": chat_summary,
         "daemons": daemons,
         "inference": inference,
+        "router_usage": router_usage,
         "host": host_payload,
         "pim": pim_summary,
         "presence": presence_snap,
@@ -1253,6 +1389,7 @@ async def build_overview(
         else "desktop",
         "work_complete_enabled": work_complete_enabled,
         "agents": agents,
+        "finished_agents": finished_agents,
         "informs": recent_informs,
         "asks": open_asks,
         "approvals": open_approvals,
@@ -1260,7 +1397,8 @@ async def build_overview(
         "recent_history": recent_history,
         "decision_audit": decision_audit,
         "events": recent_events,
-        "telemetry": telemetry,
+        "turns": unified_turns,
+        "telemetry": unified_turns,
         "oneoffs": oneoffs,
         "mypai_units": mypai_units,
         "mypai_procs": mypai_procs,

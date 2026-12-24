@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
-from mypai.gateway.config import AttentionPolicyConfig, PresenceConfig
+from mypai.gateway.config import AttentionPolicyConfig, PresenceConfig, RoutingMode
 from mypai.gateway.schemas import (
     AttentionUrgency,
     CallHoldWriter,
@@ -32,6 +32,7 @@ InteractionChannel = Literal["desktop", "messenger"]
 
 # Snapshot fields that change only when a routing decision input or mobile telemetry flips.
 ROUTING_SIGNATURE_KEYS: tuple[str, ...] = (
+    "routing_mode",
     "preferred_channel",
     "last_interaction_channel",
     "desktop_bridge_connected",
@@ -56,6 +57,8 @@ ROUTING_SIGNATURE_KEYS: tuple[str, ...] = (
 
 STATE_KEY_LAST_INTERACTION = "last_interaction_channel"
 STATE_KEY_MANUAL_DND = "manual_dnd"
+STATE_KEY_ROUTING_MODE = "routing_mode"
+_VALID_ROUTING_MODES: frozenset[str] = frozenset({"auto", "desktop", "mobile", "dnd"})
 
 
 def _parse_minutes(hhmm: str) -> int:
@@ -98,7 +101,8 @@ class PrincipalPresenceState:
         self.desktop_idle_ms: int = 0
         self.desktop_locked: bool = False
         self.desktop_dnd: bool = False
-        self.manual_dnd: bool = False
+        self.routing_mode: RoutingMode = config.routing_mode
+        self.manual_dnd: bool = self.routing_mode == "dnd"
         self.manual_dnd_until: datetime | None = None
         self.burst_dnd: bool = False
         self.burst_dnd_until: datetime | None = None
@@ -174,7 +178,7 @@ class PrincipalPresenceState:
             log.warning("Presence background task %s failed", name, exc_info=True)
 
     async def load_persisted_state(self) -> None:
-        """Restore durable last_interaction_channel and manual_dnd from principal_gateway_state."""
+        """Restore durable last_interaction_channel, routing_mode, and manual_dnd from principal_gateway_state."""
         if self._db is None or not hasattr(self._db, "get_state"):
             return
         try:
@@ -194,10 +198,26 @@ class PrincipalPresenceState:
                             self.last_messenger_input_at = parsed
                     except ValueError:
                         pass
-            saved_dnd = await self._db.get_state(STATE_KEY_MANUAL_DND)
-            if isinstance(saved_dnd, dict) and isinstance(saved_dnd.get("enabled"), bool):
+
+            now = self._now(None)
+            restored_routing_mode = False
+            saved_mode = await self._db.get_state(STATE_KEY_ROUTING_MODE)
+            if isinstance(saved_mode, str) and saved_mode in _VALID_ROUTING_MODES:
+                saved_mode = {"mode": saved_mode, "until": None}
+            if isinstance(saved_mode, dict) and saved_mode.get("mode") in _VALID_ROUTING_MODES:
+                restored_routing_mode = True
+                raw_mode = saved_mode["mode"]
+                mode_val: RoutingMode = (
+                    "desktop"
+                    if raw_mode == "desktop"
+                    else "mobile"
+                    if raw_mode == "mobile"
+                    else "dnd"
+                    if raw_mode == "dnd"
+                    else "auto"
+                )
                 until_dt: datetime | None = None
-                until_raw = saved_dnd.get("until")
+                until_raw = saved_mode.get("until")
                 if isinstance(until_raw, str) and until_raw.strip():
                     try:
                         until_dt = datetime.fromisoformat(until_raw)
@@ -205,13 +225,39 @@ class PrincipalPresenceState:
                             until_dt = until_dt.replace(tzinfo=timezone.utc)
                     except ValueError:
                         until_dt = None
-                now = self._now(None)
-                if saved_dnd["enabled"] and (until_dt is None or until_dt > now):
-                    self.manual_dnd = True
-                    self.manual_dnd_until = until_dt
+                if mode_val == "dnd":
+                    if until_dt is None or until_dt > now:
+                        self.routing_mode = "dnd"
+                        self.manual_dnd = True
+                        self.manual_dnd_until = until_dt
+                    else:
+                        self.routing_mode = "auto"
+                        self.manual_dnd = False
+                        self.manual_dnd_until = None
                 else:
+                    self.routing_mode = mode_val
                     self.manual_dnd = False
                     self.manual_dnd_until = None
+
+            if not restored_routing_mode:
+                saved_dnd = await self._db.get_state(STATE_KEY_MANUAL_DND)
+                if isinstance(saved_dnd, dict) and isinstance(saved_dnd.get("enabled"), bool):
+                    until_dt = None
+                    until_raw = saved_dnd.get("until")
+                    if isinstance(until_raw, str) and until_raw.strip():
+                        try:
+                            until_dt = datetime.fromisoformat(until_raw)
+                            if until_dt.tzinfo is None:
+                                until_dt = until_dt.replace(tzinfo=timezone.utc)
+                        except ValueError:
+                            until_dt = None
+                    if saved_dnd["enabled"] and (until_dt is None or until_dt > now):
+                        self.routing_mode = "dnd"
+                        self.manual_dnd = True
+                        self.manual_dnd_until = until_dt
+                    else:
+                        self.manual_dnd = False
+                        self.manual_dnd_until = None
         except Exception:
             log.debug("Could not restore persisted presence state", exc_info=True)
 
@@ -244,6 +290,9 @@ class PrincipalPresenceState:
             self.manual_dnd = False
             self.manual_dnd_until = None
             manual_expired = True
+            if self.routing_mode == "dnd":
+                self.routing_mode = "auto"
+                self._persist_state(STATE_KEY_ROUTING_MODE, {"mode": "auto", "until": None})
             self._persist_state(STATE_KEY_MANUAL_DND, {"enabled": False, "until": None})
         if self.burst_dnd and self.burst_dnd_until is not None and now >= self.burst_dnd_until:
             self.burst_dnd = False
@@ -294,13 +343,18 @@ class PrincipalPresenceState:
         return (now - ref).total_seconds() < float(ttl)
 
     def preferred_channel(self, now: datetime | None = None) -> InteractionChannel:
-        """Resolve sticky ``auto`` channel preference (``desktop`` or ``messenger``).
+        """Resolve effective channel preference respecting 4-mode routing (auto|desktop|mobile|dnd).
 
-        Passive desktop mouse/idle never overrides ``sticky_messenger``; return to ``desktop``
-        happens on real desktop/UI/terminal interaction or after ``messenger_sticky_ttl_seconds``
-        of messenger silence while desktop is active.
+        In ``auto`` mode, passive desktop mouse/idle never overrides ``sticky_messenger``; return to
+        ``desktop`` happens on real desktop/UI/terminal interaction or after
+        ``messenger_sticky_ttl_seconds`` of messenger silence while desktop is active.
         """
         cur = self._now(now)
+        self._clear_expired_dnd(cur)
+        if self.routing_mode == "desktop":
+            return "desktop"
+        if self.routing_mode == "mobile":
+            return "messenger"
         if not self.is_desktop_available(cur):
             return "messenger"
         if self._is_messenger_sticky_active(cur):
@@ -382,6 +436,43 @@ class PrincipalPresenceState:
             cleared.append("silent_hours_ended")
         return cleared
 
+    def set_routing_mode(
+        self,
+        mode: RoutingMode,
+        *,
+        duration_seconds: float | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Set explicit 4-mode routing override (``auto | desktop | mobile | dnd``)."""
+        if mode not in _VALID_ROUTING_MODES:
+            raise ValueError(f"Invalid routing mode: {mode!r}")
+        cur = self._now(now)
+        self.routing_mode = mode
+        if mode == "dnd":
+            self.manual_dnd = True
+            if duration_seconds is not None and duration_seconds > 0:
+                self.manual_dnd_until = cur + timedelta(seconds=duration_seconds)
+            else:
+                self.manual_dnd_until = None
+        else:
+            self.manual_dnd = False
+            self.manual_dnd_until = None
+            # Switching out of DND clears burst auto-DND too so the principal always has full override
+            self.burst_dnd = False
+            self.burst_dnd_until = None
+            self._messenger_outbound_ts.clear()
+
+        until_iso = iso_utc(self.manual_dnd_until)
+        self._persist_state(
+            STATE_KEY_ROUTING_MODE,
+            {"mode": self.routing_mode, "until": until_iso},
+        )
+        self._persist_state(
+            STATE_KEY_MANUAL_DND,
+            {"enabled": self.manual_dnd, "until": until_iso},
+        )
+        return self.snapshot(cur)
+
     def set_manual_dnd(
         self,
         enabled: bool,
@@ -389,23 +480,12 @@ class PrincipalPresenceState:
         duration_seconds: float | None = None,
         now: datetime | None = None,
     ) -> dict[str, Any]:
-        cur = self._now(now)
-        self.manual_dnd = enabled
-        if enabled and duration_seconds is not None and duration_seconds > 0:
-            self.manual_dnd_until = cur + timedelta(seconds=duration_seconds)
-        else:
-            self.manual_dnd_until = None
-        if not enabled:
-            # Explicit /dnd off clears burst auto-DND too so the principal always has full override
-            self.burst_dnd = False
-            self.burst_dnd_until = None
-            self._messenger_outbound_ts.clear()
-
-        self._persist_state(
-            STATE_KEY_MANUAL_DND,
-            {"enabled": self.manual_dnd, "until": iso_utc(self.manual_dnd_until)},
+        """Delegate DND toggle cleanly to ``routing_mode = 'dnd' | 'auto'``."""
+        return self.set_routing_mode(
+            "dnd" if enabled else "auto",
+            duration_seconds=duration_seconds if enabled else None,
+            now=now,
         )
-        return self.snapshot(cur)
 
     def update_desktop_state(
         self,
@@ -551,6 +631,44 @@ class PrincipalPresenceState:
             return "attention_queue", self._defer_reason(cur)
 
         # target_channel == "auto"
+        if self.routing_mode == "desktop":
+            if is_urgent_rule:
+                if desktop_urgent_ok:
+                    return "desktop", "channel_requested" if desktop_raw_ok else "alert_bypass"
+                if messenger_urgent_ok:
+                    return "messenger", "alert_bypass"
+                return "attention_queue", self._defer_reason(cur)
+            if not rule.interrupt_desktop:
+                return "attention_queue", "low_urgency_quiet"
+            desktop_forced_ok = (
+                self.desktop_bridge_connected and not self.desktop_dnd and not self.manual_dnd
+            )
+            if desktop_forced_ok:
+                if call_suppresses_normal:
+                    return "attention_queue", "call_hold_deferred"
+                if meeting_suppresses_normal:
+                    return "attention_queue", "in_meeting_deferred"
+                return "desktop", "channel_requested"
+            return "attention_queue", "dnd_deferred"
+
+        if self.routing_mode == "mobile":
+            if is_urgent_rule:
+                if rule.cc_both and desktop_urgent_ok and messenger_urgent_ok:
+                    return "cc_both", "alert_bypass"
+                if messenger_urgent_ok:
+                    return (
+                        "messenger",
+                        "channel_requested" if not messenger_silent else "alert_bypass",
+                    )
+                if desktop_urgent_ok:
+                    return "desktop", "alert_bypass"
+                return "attention_queue", self._defer_reason(cur)
+            if not rule.interrupt_messenger:
+                return "attention_queue", "low_urgency_quiet"
+            if messenger_normal_ok:
+                return "messenger", "channel_requested"
+            return "attention_queue", self._defer_reason(cur)
+
         if is_urgent_rule:
             if rule.cc_both and desktop_urgent_ok and messenger_urgent_ok:
                 return "cc_both", "alert_bypass"
@@ -681,7 +799,7 @@ class PrincipalPresenceState:
             },
             "messenger_sticky_ttl_seconds": self._cfg.messenger_sticky_ttl_seconds,
             "high_risk_bypass_silent_hours": self._cfg.high_risk_bypass_silent_hours,
-            "routing_mode": self._cfg.routing_mode,
+            "routing_mode": self.routing_mode,
             "call_hold_suppress_desktop_normal": self._cfg.call_hold_suppress_desktop_normal,
             "in_meeting": self.in_meeting,
             "in_meeting_quiet_presence": self._in_meeting_quiet_presence,

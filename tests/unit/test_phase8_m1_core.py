@@ -30,6 +30,7 @@ from mypai.gateway.schemas import (
     AskCreateRequest,
     ChatTurnCreateRequest,
     InformCreateRequest,
+    RoutingModeUpdateRequest,
     SessionSendRequest,
 )
 
@@ -169,6 +170,12 @@ def test_inform_and_unified_schemas_validation() -> None:
         ChatTurnCreateRequest(text="  ")
     turn = ChatTurnCreateRequest(text="hi", source_channel="terminal")
     assert turn.source_channel == "terminal"
+
+    for valid_mode in ("auto", "desktop", "mobile", "dnd"):
+        rm = RoutingModeUpdateRequest.model_validate({"mode": valid_mode})
+        assert rm.mode == valid_mode
+    with pytest.raises(ValidationError):
+        RoutingModeUpdateRequest.model_validate({"mode": "invalid"})
 
 
 @pytest.mark.asyncio

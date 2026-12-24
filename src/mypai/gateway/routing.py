@@ -269,7 +269,11 @@ class PrincipalRoutingEngine:
             ):
                 eff_urgency = str(approval.get("urgency") or "normal")
                 is_urgent = eff_urgency == "urgent" or approval.get("risk") == "high"
-                if not should_fallback_to_messenger(self._presence, self._cfg, is_urgent=is_urgent):
+                if (
+                    not is_urgent and self._presence.routing_mode == "desktop"
+                ) or not should_fallback_to_messenger(
+                    self._presence, self._cfg, is_urgent=is_urgent
+                ):
                     return {"ok": True, "fallback": "attention_queue", "request_id": request_id}
                 await self._approvals.deliver_to_channel(approval)
                 if self._db is not None:
@@ -291,7 +295,11 @@ class PrincipalRoutingEngine:
             ask = await self._asks.get_ask(request_id)
             if ask is not None and ask.get("status") == "pending" and ask.get("sent_ts") is None:
                 is_urgent = str(ask.get("urgency") or "normal") == "urgent"
-                if not should_fallback_to_messenger(self._presence, self._cfg, is_urgent=is_urgent):
+                if (
+                    not is_urgent and self._presence.routing_mode == "desktop"
+                ) or not should_fallback_to_messenger(
+                    self._presence, self._cfg, is_urgent=is_urgent
+                ):
                     return {"ok": True, "fallback": "attention_queue", "request_id": request_id}
                 opts = list(ask.get("options") or [])
                 if len(opts) >= 2:
@@ -646,14 +654,18 @@ class PrincipalRoutingEngine:
                 await self._approvals.deliver_to_channel(approval)
                 return True
 
-            final_target, _d_ok, _m_ok = await deliver_with_desktop_fallback(
-                routing_target=target,
-                presence=self._presence,
-                config=self._cfg,
-                is_urgent=is_urgent,
-                send_desktop=_send_desktop_approval,
-                send_messenger=_send_messenger_fallback,
-            )
+            if not is_urgent and self._presence.routing_mode == "desktop" and target == "desktop":
+                d_ok = await _send_desktop_approval()
+                final_target = "desktop" if d_ok else "attention_queue"
+            else:
+                final_target, _d_ok, _m_ok = await deliver_with_desktop_fallback(
+                    routing_target=target,
+                    presence=self._presence,
+                    config=self._cfg,
+                    is_urgent=is_urgent,
+                    send_desktop=_send_desktop_approval,
+                    send_messenger=_send_messenger_fallback,
+                )
             if final_target != target:
                 approval["routing_target"] = final_target
                 if self._db is not None:
@@ -930,14 +942,18 @@ class PrincipalRoutingEngine:
             async def _noop_messenger() -> bool:
                 return True
 
-            final_target, desktop_ok, _m_ok = await deliver_with_desktop_fallback(
-                routing_target=target,
-                presence=self._presence,
-                config=self._cfg,
-                is_urgent=is_urgent,
-                send_desktop=_send_desktop_ask,
-                send_messenger=_noop_messenger,
-            )
+            if not is_urgent and self._presence.routing_mode == "desktop" and target == "desktop":
+                desktop_ok = await _send_desktop_ask()
+                final_target = "desktop" if desktop_ok else "attention_queue"
+            else:
+                final_target, desktop_ok, _m_ok = await deliver_with_desktop_fallback(
+                    routing_target=target,
+                    presence=self._presence,
+                    config=self._cfg,
+                    is_urgent=is_urgent,
+                    send_desktop=_send_desktop_ask,
+                    send_messenger=_noop_messenger,
+                )
             if desktop_ok:
                 out = await self._asks.create_ask(
                     ask_id=ask_id,

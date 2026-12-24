@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -26,6 +27,8 @@ DEFAULT_STALE_RUNNING_TELEMETRY_SECONDS: int = 900
 STALE_RUNNING_TELEMETRY_ERROR_SUMMARY = (
     "Reaped stale running turn (process exited without finishing)"
 )
+CALL_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+_MAX_METADATA_TEXT_LEN = 256
 
 _TURN_TELEMETRY_OPTIONAL_KEYS: tuple[str, ...] = (
     "parent_call_id",
@@ -63,6 +66,16 @@ def _clean_optional_str(value: Any) -> str | None:
         return None
     text = str(value).strip()
     return text or None
+
+
+def sanitize_call_id(raw: Any) -> str | None:
+    """Validate and return a strict ASCII call_id matching ``^[A-Za-z0-9._:-]{1,128}$``."""
+    cleaned = _clean_optional_str(raw)
+    if cleaned is None:
+        return None
+    if not CALL_ID_RE.match(cleaned):
+        return None
+    return cleaned
 
 
 class TurnTelemetryUpsertRequest(BaseModel):
@@ -130,6 +143,22 @@ class TurnTelemetryUpsertRequest(BaseModel):
             return dict(v)
         raise ValueError("metadata must be a JSON object")
 
+    @field_validator("call_id", "parent_call_id", mode="after")
+    @classmethod
+    def _validate_call_ids(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        if not CALL_ID_RE.match(v):
+            raise ValueError("call_id must match ^[A-Za-z0-9._:-]{1,128}$")
+        return v
+
+    @field_validator("title", "harness_call", mode="after")
+    @classmethod
+    def _cap_short_metadata(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        return " ".join(v.split())[:_MAX_METADATA_TEXT_LEN] or None
+
     @field_validator("started_at", "finished_at", mode="after")
     @classmethod
     def _normalize_timestamps(cls, v: datetime | None) -> datetime | None:
@@ -166,6 +195,117 @@ def serialize_turn_telemetry(row: dict[str, Any]) -> dict[str, Any]:
         out.setdefault(key, None)
 
     return out
+
+
+def compute_finished_agents(
+    turns: list[dict[str, Any]],
+    *,
+    active_agents: list[dict[str, Any]] | None = None,
+    limit: int = 5,
+) -> list[dict[str, Any]]:
+    """Return the most recent *limit* distinct completed/errored sessions/agents, excluding running ones."""
+    capped_limit = max(1, min(int(limit), 50))
+    running_session_ids: set[str] = set()
+    running_sources: set[str] = set()
+    running_call_ids: set[str] = set()
+
+    for turn in turns:
+        if str(turn.get("status") or "").lower() != "running":
+            continue
+        cid = _clean_optional_str(turn.get("call_id"))
+        if cid:
+            running_call_ids.add(cid)
+        sid = _clean_optional_str(turn.get("session_id"))
+        if sid:
+            running_session_ids.add(sid)
+        src = _clean_optional_str(turn.get("source"))
+        ctype = _clean_optional_str(turn.get("caller_type"))
+        if src and (ctype == "session" or src.startswith("session:")):
+            running_sources.add(src)
+
+    for agent in active_agents or []:
+        st = str(agent.get("status") or "").lower()
+        is_running = bool(agent.get("busy")) or st in ("running", "busy", "working")
+        if not is_running:
+            continue
+        sid = _clean_optional_str(agent.get("session_id"))
+        if sid:
+            running_session_ids.add(sid)
+        aid = _clean_optional_str(agent.get("id"))
+        if aid:
+            running_sources.add(aid)
+        src = _clean_optional_str(agent.get("source"))
+        if src:
+            running_sources.add(src)
+
+    terminal_turns = [
+        t for t in turns if str(t.get("status") or "").lower() in ("done", "completed", "error")
+    ]
+    terminal_turns.sort(
+        key=lambda t: str(t.get("finished_at") or t.get("started_at") or ""),
+        reverse=True,
+    )
+
+    finished: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    for turn in terminal_turns:
+        call_id = str(turn.get("call_id") or "")
+        source = str(turn.get("source") or "")
+        session_id = _clean_optional_str(turn.get("session_id"))
+        parent_call_id = _clean_optional_str(turn.get("parent_call_id"))
+        caller_type = _clean_optional_str(turn.get("caller_type"))
+        is_session = caller_type == "session" or source.startswith("session:")
+
+        if call_id and call_id in running_call_ids:
+            continue
+        if session_id and session_id in running_session_ids:
+            continue
+        if is_session and source in running_sources:
+            continue
+
+        if session_id:
+            dedupe_key = f"session:{session_id}"
+            agent_id = session_id
+        elif is_session and source:
+            dedupe_key = f"src:{source}"
+            agent_id = source
+        else:
+            root_id = parent_call_id or call_id or source
+            dedupe_key = f"call:{root_id}"
+            agent_id = call_id or source
+
+        if dedupe_key in seen_keys:
+            continue
+        seen_keys.add(dedupe_key)
+
+        raw_in = turn.get("input_tokens")
+        raw_out = turn.get("output_tokens")
+        in_tok = int(raw_in) if isinstance(raw_in, (int, float)) else 0
+        out_tok = int(raw_out) if isinstance(raw_out, (int, float)) else 0
+        raw_status = str(turn.get("status") or "done").lower()
+        norm_status = "done" if raw_status == "completed" else raw_status
+
+        finished.append(
+            {
+                "agent_id": agent_id,
+                "source": source,
+                "harness_call": turn.get("harness_call"),
+                "title": turn.get("title"),
+                "session_size_bytes": turn.get("session_size_bytes"),
+                "model": turn.get("model"),
+                "resolved_model": turn.get("resolved_model"),
+                "status": norm_status,
+                "duration_ms": turn.get("duration_ms"),
+                "finished_at": turn.get("finished_at") or turn.get("started_at"),
+                "total_tokens": max(0, in_tok) + max(0, out_tok),
+                "cost_usd": turn.get("cost_usd"),
+                "call_id": call_id,
+            }
+        )
+        if len(finished) >= capped_limit:
+            break
+
+    return finished
 
 
 class TurnTelemetryService:

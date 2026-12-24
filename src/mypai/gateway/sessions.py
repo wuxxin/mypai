@@ -92,6 +92,8 @@ class ManagedSession(Protocol):
 
     def get_turn(self, turn_id: str) -> dict[str, Any] | None: ...
 
+    def live_trace_snapshot(self) -> dict[str, Any]: ...
+
     async def abort(self) -> bool: ...
 
     def record_restart(self) -> None: ...
@@ -168,6 +170,18 @@ class DisabledSessionEntry:
     def get_turn(self, turn_id: str) -> dict[str, Any] | None:
         return None
 
+    def live_trace_snapshot(self) -> dict[str, Any]:
+        return {
+            "session_name": self._spec.name,
+            "status": "disabled",
+            "active_turn_id": None,
+            "started_at": None,
+            "thinking_preview": "",
+            "tools": [],
+            "events": [],
+            "read_only": True,
+        }
+
     async def abort(self) -> bool:
         return False
 
@@ -186,12 +200,14 @@ class ManagedAgentSession(BaseRpcSession):
         config: GatewayConfig,
         session_config: NamedSessionConfig,
         *,
+        db: GatewayDatabase | None = None,
         cmd_override: list[str] | None = None,
         event_bus: UiEventBus | None = None,
     ) -> None:
         super().__init__(
             config,
             session_config,
+            db=db,
             cmd_override=cmd_override,
             event_bus=event_bus,
             bind_client_id=True,
@@ -222,6 +238,8 @@ class ManagedAgentSession(BaseRpcSession):
         )
 
     def _handle_rpc_frame(self, frame: dict[str, Any]) -> None:
+        self._observe_frame_durable_telemetry(frame)
+        self._observe_live_trace_frame(frame)
         ftype = frame.get("type")
         if ftype in ("agent_start", "message_start", "message_update", "tool_execution_start"):
             self._rpc.busy = True
@@ -331,6 +349,11 @@ class ManagedAgentSession(BaseRpcSession):
             self._rpc.busy = True
             self._publish_session_state(reason="turn_start")
             self._rpc.begin_turn_telemetry(req_id=req_id)
+            self._start_live_trace_turn(rec.turn_id)
+            await self._begin_durable_turn_telemetry(
+                turn_id=rec.turn_id,
+                metadata={"mode": rec.mode, "sender": rec.sender},
+            )
             done_fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
             self._turn_done = done_fut
 
@@ -341,6 +364,11 @@ class ManagedAgentSession(BaseRpcSession):
                 rpc_settled = True
             except Exception as exc:
                 err_text = str(exc)
+                dur_ms = await self._finish_durable_turn_telemetry(
+                    status="error",
+                    error_summary=err_text,
+                )
+                self._finish_live_trace_turn("error", duration_ms=dur_ms)
                 self._turns.finish(
                     rec.turn_id,
                     status="error",
@@ -358,6 +386,11 @@ class ManagedAgentSession(BaseRpcSession):
                 if norm_status != "exited":
                     self._rpc.turn_count += 1
                     self._rpc.touch_activity()
+                dur_ms = await self._finish_durable_turn_telemetry(
+                    status=norm_status,
+                    error_summary=err_str,
+                )
+                self._finish_live_trace_turn(norm_status, duration_ms=dur_ms)
                 self._turns.finish(
                     rec.turn_id,
                     status=norm_status,
@@ -418,6 +451,7 @@ class ManagedAgentSession(BaseRpcSession):
             self._rpc.state = "retaining"
             self._rpc.last_outcome = "retaining"
             sid = await self._rpc.shutdown_eof(reason=reason)
+            self._live_trace.clear()
             self._publish_session_state(reason=reason)
             return {
                 "closed": sid is not None,
@@ -483,6 +517,7 @@ class NamedSessionManager:
                 self._sessions[spec.name] = ManagedAgentSession(
                     config,
                     spec,
+                    db=db,
                     cmd_override=overrides.get(spec.name),
                     event_bus=event_bus,
                 )
@@ -638,6 +673,13 @@ class NamedSessionManager:
         if sess is None:
             raise KeyError(name)
         return sess.get_turn(turn_id)
+
+    def get_live_trace(self, name: str) -> dict[str, Any]:
+        """Return strictly in-memory, redacted live trace snapshot for a managed session."""
+        sess = self._sessions.get(name)
+        if sess is None:
+            raise KeyError(name)
+        return sess.live_trace_snapshot()
 
     async def abort_session(self, name: str) -> dict[str, Any]:
         sess = self._sessions.get(name)
