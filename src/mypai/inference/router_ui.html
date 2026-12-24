@@ -154,6 +154,52 @@
       color: var(--text-dim);
     }
 
+    .header-badges {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      margin-top: 4px;
+    }
+
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 10px;
+      border-radius: 999px;
+      font-size: 0.72rem;
+      font-weight: 600;
+      font-family: 'JetBrains Mono', monospace;
+      border: 1px solid var(--card-border);
+      background: var(--row-bg);
+      color: var(--text-muted);
+    }
+
+    .status-pill.sse-live {
+      color: var(--accent-cyan);
+      border-color: rgba(6, 182, 212, 0.35);
+      background: rgba(6, 182, 212, 0.1);
+    }
+
+    .status-pill.sse-warn {
+      color: var(--accent-amber);
+      border-color: rgba(245, 158, 11, 0.35);
+      background: rgba(245, 158, 11, 0.1);
+    }
+
+    .status-pill.unknown-ok {
+      color: var(--accent-green);
+      border-color: rgba(16, 185, 129, 0.35);
+      background: rgba(16, 185, 129, 0.12);
+    }
+
+    .status-pill.unknown-warn {
+      color: var(--accent-amber);
+      border-color: rgba(245, 158, 11, 0.4);
+      background: rgba(245, 158, 11, 0.12);
+    }
+
     /* Controls Styling */
     .controls-bar {
       display: flex;
@@ -436,53 +482,108 @@
       font-weight: 600;
     }
 
-    /* Collapsible Tree Rows */
-    .tree-row-agent {
-      background: rgba(99, 102, 241, 0.09);
+    /* Hierarchical Models -> |_ Agent Table Rows */
+    .model-parent-row td {
+      background: rgba(56, 189, 248, 0.08);
+      border-top: 1px solid rgba(56, 189, 248, 0.18);
+      border-bottom: 1px solid var(--card-border);
       font-weight: 700;
-      cursor: pointer;
+      color: var(--text-main);
+      padding-top: 9px;
+      padding-bottom: 9px;
     }
-    .tree-row-agent:hover td {
-      background: rgba(99, 102, 241, 0.16) !important;
+    html.theme-light .model-parent-row td {
+      background: rgba(79, 70, 229, 0.07);
+      border-top: 1px solid rgba(79, 70, 229, 0.18);
     }
-
-    .tree-row-service {
-      background: rgba(6, 182, 212, 0.05);
-      font-weight: 600;
-      cursor: pointer;
+    .model-parent-row:hover td {
+      background: rgba(56, 189, 248, 0.14) !important;
     }
-    .tree-row-service:hover td {
-      background: rgba(6, 182, 212, 0.12) !important;
-    }
-
-    .tree-row-model {
-      background: transparent;
+    html.theme-light .model-parent-row:hover td {
+      background: rgba(79, 70, 229, 0.12) !important;
     }
 
-    .tree-toggle-icon {
-      display: inline-block;
-      width: 16px;
-      text-align: center;
-      font-size: 0.75rem;
-      margin-right: 4px;
+    .model-parent-label {
+      color: #38bdf8;
+      font-family: 'JetBrains Mono', monospace;
+      font-weight: 700;
+    }
+    html.theme-light .model-parent-label {
       color: var(--accent-primary);
+    }
+
+    .model-parent-sub {
+      color: #7dd3fc;
+      font-weight: 500;
+    }
+    html.theme-light .model-parent-sub {
+      color: var(--text-muted);
+    }
+
+    .model-agent-row td {
+      background: transparent;
+      color: var(--text-muted);
+      font-weight: 400;
+      padding-top: 7px;
+      padding-bottom: 7px;
+    }
+
+    .model-agent-cell {
+      padding-left: 24px !important;
+      font-family: 'JetBrains Mono', monospace;
+      color: var(--text-muted);
+    }
+
+    .tree-branch {
+      color: var(--text-dim);
+      margin-right: 6px;
       user-select: none;
     }
 
-    .btn-tree-toggle {
-      background: var(--row-bg);
-      border: 1px solid var(--card-border);
-      color: var(--text-muted);
-      padding: 5px 12px;
-      border-radius: 8px;
-      font-size: 0.8rem;
-      font-weight: 600;
-      cursor: pointer;
-      transition: all 0.2s ease;
+    .col-cached {
+      color: var(--accent-green);
     }
-    .btn-tree-toggle:hover {
-      color: var(--text-main);
-      background: rgba(99, 102, 241, 0.15);
+
+    .col-tps {
+      color: #34d399;
+    }
+    html.theme-light .col-tps {
+      color: var(--accent-green);
+    }
+
+    .col-err-zero {
+      color: var(--text-dim);
+    }
+
+    .col-err-nonzero {
+      color: var(--accent-rose);
+      font-weight: 700;
+    }
+
+    .table-subtitle {
+      font-size: 0.76rem;
+      color: var(--text-dim);
+      margin-left: 12px;
+      font-weight: 400;
+    }
+
+    .sort-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 4px 12px;
+      border-radius: 999px;
+      font-size: 0.75rem;
+      font-weight: 600;
+      font-family: 'JetBrains Mono', monospace;
+      color: #38bdf8;
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      background: rgba(56, 189, 248, 0.1);
+    }
+    html.theme-light .sort-badge {
+      color: var(--accent-primary);
+      border-color: rgba(79, 70, 229, 0.35);
+      background: rgba(79, 70, 229, 0.08);
     }
 
     /* Detailed Table Section */
@@ -507,21 +608,6 @@
       align-items: center;
       gap: 12px;
     }
-
-    .search-box {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      background: var(--row-bg);
-      padding: 6px 12px;
-      border-radius: 8px;
-      border: 1px solid var(--card-border);
-      width: 260px;
-    }
-
-    .search-box input {
-      width: 100%;
-    }
   </style>
 </head>
 <body>
@@ -539,6 +625,10 @@
             <span class="origin-sep">|</span>
             <span id="routerOrigin">http://localhost:21080</span>
           </p>
+          <div class="header-badges">
+            <span class="status-pill" id="sseStatusPill" title="Real-time update mode">SSE Push · Connecting…</span>
+            <span class="status-pill unknown-ok" id="unknownClientsPill" title="Requests lacking X-Client-Id attribution in selected range">Unknown Clients: 0</span>
+          </div>
         </div>
       </div>
       <div class="controls-bar">
@@ -690,38 +780,27 @@
       </table>
     </div>
 
-    <!-- Detailed Models Table -->
+    <!-- Hierarchical Models & Agent Breakdown Table -->
     <div class="table-container">
       <div class="table-header-tools">
-        <div class="section-title" style="margin:0;">Models Breakdown</div>
-        <div style="display:flex; align-items:center; gap:8px;">
-          <div class="search-box">
-            <span>🔍</span>
-            <input type="text" id="searchInput" onkeyup="filterTable()" placeholder="Filter model, service, or agent...">
-          </div>
+        <div style="display:flex; flex-wrap:wrap; align-items:baseline; gap:4px;">
+          <div class="section-title" style="margin:0;">Models &amp; Agent Breakdown</div>
+          <span class="table-subtitle">(sorted by parent column total first, then child within parent)</span>
         </div>
+        <span class="sort-badge" id="modelsSortBadge">Sort: Calls ▼</span>
       </div>
       <table id="modelsTable">
         <thead>
           <tr>
-            <th onclick="handleHeaderClick(0)">Agent/Model <span class="sort-indicator" id="sort-ind-0"></span></th>
-            <th class="num-col" onclick="handleHeaderClick(1)">ActP <span class="sort-indicator" id="sort-ind-1"></span></th>
-            <th class="num-col" onclick="handleHeaderClick(2)">ActS <span class="sort-indicator" id="sort-ind-2"></span></th>
-            <th class="num-col" onclick="handleHeaderClick(3)">ReqP <span class="sort-indicator" id="sort-ind-3"></span></th>
-            <th class="num-col" onclick="handleHeaderClick(4)">ReqS <span class="sort-indicator" id="sort-ind-4"></span></th>
-            <th class="num-col" onclick="handleHeaderClick(5)">TOKEN IN <span class="sort-indicator" id="sort-ind-5"></span></th>
-            <th class="num-col" onclick="handleHeaderClick(6)">In MED <span class="sort-indicator" id="sort-ind-6"></span></th>
-            <th class="num-col" onclick="handleHeaderClick(7)">In MAX <span class="sort-indicator" id="sort-ind-7"></span></th>
-            <th class="num-col" onclick="handleHeaderClick(8)">% CACHED <span class="sort-indicator" id="sort-ind-8"></span></th>
-            <th class="num-col" onclick="handleHeaderClick(9)">CIn MED <span class="sort-indicator" id="sort-ind-9"></span></th>
-            <th class="num-col" onclick="handleHeaderClick(10)">CIn MAX <span class="sort-indicator" id="sort-ind-10"></span></th>
-            <th class="num-col" onclick="handleHeaderClick(11)">TOKEN OUT <span class="sort-indicator" id="sort-ind-11"></span></th>
-            <th class="num-col" onclick="handleHeaderClick(12)">Out MED <span class="sort-indicator" id="sort-ind-12"></span></th>
-            <th class="num-col" onclick="handleHeaderClick(13)">Out MAX <span class="sort-indicator" id="sort-ind-13"></span></th>
-            <th class="num-col" onclick="handleHeaderClick(14)">p.TimeT <span class="sort-indicator" id="sort-ind-14"></span></th>
-            <th class="num-col" onclick="handleHeaderClick(15)">COST <span class="sort-indicator" id="sort-ind-15"></span></th>
-            <th class="num-col" onclick="handleHeaderClick(16)">ErrP <span class="sort-indicator" id="sort-ind-16"></span></th>
-            <th class="num-col" onclick="handleHeaderClick(17)">ErrS <span class="sort-indicator" id="sort-ind-17"></span></th>
+            <th data-sort-key="name" onclick="handleHeaderClick('name')">MODEL / |_ AGENT <span class="sort-indicator" id="sort-ind-name"></span></th>
+            <th class="num-col" data-sort-key="calls" onclick="handleHeaderClick('calls')">CALLS <span class="sort-indicator" id="sort-ind-calls"></span></th>
+            <th class="num-col" data-sort-key="stream_calls" onclick="handleHeaderClick('stream_calls')">STREAM <span class="sort-indicator" id="sort-ind-stream_calls"></span></th>
+            <th class="num-col" data-sort-key="input_tokens" onclick="handleHeaderClick('input_tokens')">IN <span class="sort-indicator" id="sort-ind-input_tokens"></span></th>
+            <th class="num-col" data-sort-key="cached_tokens" onclick="handleHeaderClick('cached_tokens')">CACHED <span class="sort-indicator" id="sort-ind-cached_tokens"></span></th>
+            <th class="num-col" data-sort-key="output_tokens" onclick="handleHeaderClick('output_tokens')">OUT <span class="sort-indicator" id="sort-ind-output_tokens"></span></th>
+            <th class="num-col" data-sort-key="avg_tok_per_sec" onclick="handleHeaderClick('avg_tok_per_sec')">AVG TOK/S <span class="sort-indicator" id="sort-ind-avg_tok_per_sec"></span></th>
+            <th class="num-col" data-sort-key="avg_duration_ms" onclick="handleHeaderClick('avg_duration_ms')">DUR <span class="sort-indicator" id="sort-ind-avg_duration_ms"></span></th>
+            <th class="num-col" data-sort-key="error_calls" onclick="handleHeaderClick('error_calls')">ERR <span class="sort-indicator" id="sort-ind-error_calls"></span></th>
           </tr>
         </thead>
         <tbody id="modelsTableBody"></tbody>
@@ -746,27 +825,48 @@
     let timerId = null;
     let cachedUsageData = null;
     let sseSource = null;
+    let sseConnected = false;
     let sseConnectedOnce = false;
     let sseNeedsResync = false;
+    let pendingVisibleRefresh = false;
     let sseFetchTimer = null;
     let fetchInFlight = false;
 
-    // Sticky sorting state
-    let currentSortCol = localStorage.getItem('router_ui_sort_col') !== null
-      ? parseInt(localStorage.getItem('router_ui_sort_col'), 10)
-      : 15;
-    let currentSortDir = localStorage.getItem('router_ui_sort_dir') !== null
-      ? localStorage.getItem('router_ui_sort_dir')
-      : 'desc';
+    const SORT_COLUMNS = {
+      name: 'Model / Agent',
+      calls: 'Calls',
+      stream_calls: 'Stream',
+      input_tokens: 'In',
+      cached_tokens: 'Cached',
+      output_tokens: 'Out',
+      avg_tok_per_sec: 'Avg tok/s',
+      avg_duration_ms: 'Dur',
+      error_calls: 'Err',
+    };
 
-    // Collapsible tree state dictionary
-    let treeState = JSON.parse(localStorage.getItem('router_ui_tree_state') || '{}');
-    let globalAllCollapsed = false;
+    function normalizeSortKey(key) {
+      return typeof key === 'string' && Object.prototype.hasOwnProperty.call(SORT_COLUMNS, key)
+        ? key
+        : 'calls';
+    }
+
+    // Sticky sorting state for hierarchical Models -> |_ Agent table
+    let currentSortKey = normalizeSortKey(localStorage.getItem('router_ui_sort_key'));
+    let currentSortDir = localStorage.getItem('router_ui_sort_dir') === 'asc' ? 'asc' : 'desc';
 
     // Theme state
     let currentTheme = localStorage.getItem('router_ui_theme') || 'system';
 
     document.getElementById('routerOrigin').innerText = window.location.origin;
+
+    function escapeHtml(val) {
+      return String(val ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
 
     function fmtNum(n) {
       if (n === undefined || n === null || isNaN(n)) return '0';
@@ -776,10 +876,26 @@
     function shortNum(n) {
       if (n === undefined || n === null || isNaN(n)) return '0';
       const abs = Math.abs(n);
-      if (abs >= 1073741824) return (n / 1073741824).toFixed(1) + 'g';
-      if (abs >= 1048576) return (n / 1048576).toFixed(1) + 'm';
-      if (abs >= 1024) return (n / 1024).toFixed(1) + 'k';
+      if (abs >= 1e9) return (n / 1e9).toFixed(2).replace(/\.00$/, '') + 'B';
+      if (abs >= 1e6) return (n / 1e6).toFixed(2).replace(/\.00$/, '') + 'M';
+      if (abs >= 1e3) return (n / 1e3).toFixed(abs >= 1e5 ? 0 : 1).replace(/\.0$/, '') + 'k';
       return Math.round(n).toString();
+    }
+
+    function fmtTokensCell(n) {
+      if (!n || isNaN(n) || n <= 0) return '—';
+      return shortNum(n);
+    }
+
+    function fmtTokPerSec(val) {
+      if (!val || isNaN(val) || val <= 0) return '—';
+      return Number(val).toFixed(1);
+    }
+
+    function fmtDurationMs(ms) {
+      if (ms === undefined || ms === null || isNaN(ms) || ms <= 0) return '—';
+      if (ms >= 100) return (ms / 1000.0).toFixed(1) + 's';
+      return Math.round(ms) + 'ms';
     }
 
     function arrayMedian(arr) {
@@ -849,21 +965,70 @@
       }
     }
 
+    function updateSseStatusPill() {
+      const pill = document.getElementById('sseStatusPill');
+      if (!pill) return;
+      pill.classList.remove('sse-live', 'sse-warn');
+      if (document.hidden) {
+        pill.innerText = 'SSE Push · Tab Hidden';
+        return;
+      }
+      if (sseConnected) {
+        const activeCalls = Number(cachedUsageData?.totals?.calls_active || 0);
+        pill.innerText = activeCalls > 0 ? `SSE Push · ${activeCalls} Active` : 'SSE Push · Idle-Paused';
+        pill.classList.add('sse-live');
+      } else if (sseConnectedOnce) {
+        pill.innerText = 'SSE Reconnecting…';
+        pill.classList.add('sse-warn');
+      } else {
+        pill.innerText = 'SSE Push · Connecting…';
+      }
+    }
+
+    function updateUnknownClientsPill(data) {
+      const pill = document.getElementById('unknownClientsPill');
+      if (!pill) return;
+      const count = Number(
+        data?.unknown_client_calls !== undefined
+          ? data.unknown_client_calls
+          : (data?.agents?.unknown?.calls || 0)
+      );
+      pill.innerText = `Unknown Clients: ${fmtNum(count)}`;
+      pill.classList.toggle('unknown-ok', count === 0);
+      pill.classList.toggle('unknown-warn', count > 0);
+    }
+
     function updateRefreshTimer() {
       if (timerId) {
         clearInterval(timerId);
         timerId = null;
       }
+      // Pause periodic timers whenever tab is hidden or SSE push is connected
+      if (document.hidden || sseConnected) {
+        return;
+      }
       const val = parseInt(document.getElementById('refreshInterval').value, 10);
       if (val > 0) {
-        timerId = setInterval(fetchData, val);
+        timerId = setInterval(() => {
+          if (!document.hidden && !sseConnected) {
+            fetchData();
+          }
+        }, val);
       }
     }
 
     function scheduleSseFetch(delayMs = 150) {
+      if (document.hidden) {
+        pendingVisibleRefresh = true;
+        return;
+      }
       if (sseFetchTimer) return;
       sseFetchTimer = setTimeout(() => {
         sseFetchTimer = null;
+        if (document.hidden) {
+          pendingVisibleRefresh = true;
+          return;
+        }
         fetchData();
       }, delayMs);
     }
@@ -879,17 +1044,23 @@
       sseSource = es;
 
       es.onopen = () => {
+        sseConnected = true;
+        updateRefreshTimer();
         if (sseConnectedOnce && sseNeedsResync) {
           sseNeedsResync = false;
           scheduleSseFetch(50);
         }
         sseConnectedOnce = true;
+        updateSseStatusPill();
       };
 
       es.onerror = () => {
+        sseConnected = false;
         if (sseConnectedOnce) {
           sseNeedsResync = true;
         }
+        updateRefreshTimer();
+        updateSseStatusPill();
       };
 
       es.addEventListener('request_done', () => {
@@ -914,7 +1085,32 @@
 
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') {
-        scheduleSseFetch(50);
+        updateRefreshTimer();
+        updateSseStatusPill();
+        if (pendingVisibleRefresh || sseNeedsResync) {
+          pendingVisibleRefresh = false;
+          sseNeedsResync = false;
+          scheduleSseFetch(50);
+        }
+      } else {
+        if (timerId) {
+          clearInterval(timerId);
+          timerId = null;
+        }
+        if (sseFetchTimer) {
+          clearTimeout(sseFetchTimer);
+          sseFetchTimer = null;
+        }
+        updateSseStatusPill();
+      }
+    });
+
+    window.addEventListener('beforeunload', () => {
+      if (timerId) clearInterval(timerId);
+      if (sseFetchTimer) clearTimeout(sseFetchTimer);
+      if (sseSource) {
+        try { sseSource.close(); } catch (_) {}
+        sseSource = null;
       }
     });
 
@@ -930,8 +1126,10 @@
         renderChart(data.daily || {});
         renderAgents(data.agents || {});
         renderServices(data.services || {});
-        renderTable(data.models || {});
+        renderTable(data.models_hierarchy || buildHierarchyFallback(data.models || {}));
         renderServiceHealth(data.health);
+        updateUnknownClientsPill(data);
+        updateSseStatusPill();
       } catch (err) {
         console.error("Failed to fetch router usage statistics:", err);
       } finally {
@@ -1316,144 +1514,210 @@
       });
     }
 
-    function renderTable(modelsData) {
-      const tbody = document.getElementById('modelsTableBody');
-      tbody.innerHTML = '';
-
-      const modelKeys = Object.keys(modelsData);
-      if (modelKeys.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="18" style="color: var(--text-dim);">No model activity recorded in this range.</td></tr>';
-        return;
-      }
-
-      modelKeys.forEach(key => {
-        const item = modelsData[key];
+    function buildHierarchyFallback(modelsData) {
+      const groups = new Map();
+      Object.entries(modelsData || {}).forEach(([key, item]) => {
         const parts = key.split(':');
-        let ag = 'unknown', md = key, svc = 'unknown';
-        if (parts.length >= 3) {
-          ag = parts[0];
-          md = parts[1];
-          svc = parts[2];
+        const ag = parts.length >= 3 ? parts[0] : 'unknown';
+        const md = parts.length >= 3 ? parts[1] : key;
+        const svc = parts.length >= 3 ? parts[2] : 'unknown';
+        let errs = 0;
+        Object.values(item.errors_streaming || {}).forEach(v => errs += Number(v || 0));
+        Object.values(item.errors_post || {}).forEach(v => errs += Number(v || 0));
+        const calls = Number(item.calls || 0);
+        const streamCalls = Number(item.streaming_calls || 0);
+        const inputTokens = Number(item.input || 0) + Number(item.cached_input || 0);
+        const cachedTokens = Number(item.cached_input || 0);
+        const outputTokens = Number(item.output || 0);
+        const durSec = Number(item.total_duration || 0);
+
+        if (!groups.has(md)) {
+          groups.set(md, {
+            model: md,
+            service: svc,
+            calls: 0,
+            stream_calls: 0,
+            input_tokens: 0,
+            cached_tokens: 0,
+            output_tokens: 0,
+            _durSec: 0,
+            error_calls: 0,
+            _agents: new Map(),
+          });
         }
+        const g = groups.get(md);
+        g.calls += calls;
+        g.stream_calls += streamCalls;
+        g.input_tokens += inputTokens;
+        g.cached_tokens += cachedTokens;
+        g.output_tokens += outputTokens;
+        g._durSec += durSec;
+        g.error_calls += errs;
 
-        let strErr = 0, postErr = 0;
-        Object.values(item.errors_streaming || {}).forEach(v => strErr += v);
-        Object.values(item.errors_post || {}).forEach(v => postErr += v);
-
-        const timeMins = ((item.total_duration || 0) / 60.0).toFixed(2);
-        const actPost = item.calls_active_post || 0;
-        const actStream = item.calls_active_stream || 0;
-        const rs = item.req_stats || {};
-        const totalInStats = rs.total_input || rs.input || {};
-        const cachedInStats = rs.cached_input || rs.input_read || {};
-        const outputStats = rs.output || {};
-
-        const totIn = (item.input || 0) + (item.cached_input || 0);
-        const inSize = shortNum(totalInStats.median || 0);
-        const inMax = shortNum(totalInStats.max || 0);
-        const cInSize = shortNum(cachedInStats.median || 0);
-        const cInMax = shortNum(cachedInStats.max || 0);
-        const outSize = shortNum(outputStats.median || 0);
-        const outMax = shortNum(outputStats.max || 0);
-
-        const formattedAgent = ag ? (ag.charAt(0).toUpperCase() + ag.slice(1)) : 'Unknown';
-        const label = `${formattedAgent}: ${md}`;
-
-        const trM = document.createElement('tr');
-        trM.innerHTML = `
-          <td class="text-cell" style="color: var(--text-main);">${label}</td>
-          <td class="num-col">${actPost}</td>
-          <td class="num-col">${actStream}</td>
-          <td class="num-col">${fmtNum(item.calls_post || 0)}</td>
-          <td class="num-col">${fmtNum(item.streaming_calls || 0)}</td>
-          <td class="num-col">${shortNum(totIn)}</td>
-          <td class="num-col">${inSize}</td>
-          <td class="num-col">${inMax}</td>
-          <td class="num-col" style="color: var(--accent-green);">${(item.cache_pct || 0).toFixed(2)}%</td>
-          <td class="num-col">${cInSize}</td>
-          <td class="num-col">${cInMax}</td>
-          <td class="num-col">${shortNum(item.output || 0)}</td>
-          <td class="num-col">${outSize}</td>
-          <td class="num-col">${outMax}</td>
-          <td class="num-col">${timeMins}</td>
-          <td class="num-col" style="color: var(--accent-cyan);">$${(item.costs?.total_cost || 0).toFixed(4)}</td>
-          <td class="num-col"><span class="${postErr > 0 ? 'badge-error' : 'badge-success'}">${postErr}</span></td>
-          <td class="num-col"><span class="${strErr > 0 ? 'badge-error' : 'badge-success'}">${strErr}</span></td>
-        `;
-        tbody.appendChild(trM);
+        if (!g._agents.has(ag)) {
+          g._agents.set(ag, {
+            agent: ag,
+            calls: 0,
+            stream_calls: 0,
+            input_tokens: 0,
+            cached_tokens: 0,
+            output_tokens: 0,
+            _durSec: 0,
+            error_calls: 0,
+          });
+        }
+        const a = g._agents.get(ag);
+        a.calls += calls;
+        a.stream_calls += streamCalls;
+        a.input_tokens += inputTokens;
+        a.cached_tokens += cachedTokens;
+        a.output_tokens += outputTokens;
+        a._durSec += durSec;
+        a.error_calls += errs;
       });
 
-      applyTableSort();
-      filterTable();
+      const finalize = (row) => ({
+        calls: row.calls,
+        stream_calls: row.stream_calls,
+        input_tokens: row.input_tokens,
+        cached_tokens: row.cached_tokens,
+        output_tokens: row.output_tokens,
+        avg_tok_per_sec: row._durSec > 0 && row.output_tokens > 0 ? Number((row.output_tokens / row._durSec).toFixed(2)) : 0,
+        avg_duration_ms: row.calls > 0 ? Math.round((row._durSec * 1000) / row.calls) : 0,
+        error_calls: row.error_calls,
+      });
+
+      return Array.from(groups.values()).map(g => ({
+        model: g.model,
+        service: g.service,
+        ...finalize(g),
+        agents: Array.from(g._agents.values()).map(a => ({ agent: a.agent, ...finalize(a) })),
+      }));
     }
 
-    function handleHeaderClick(colIndex) {
-      if (currentSortCol === colIndex) {
-        currentSortDir = currentSortDir === 'asc' ? 'desc' : 'asc';
-      } else {
-        currentSortCol = colIndex;
-        currentSortDir = 'desc';
+    function compareHierarchyEntries(a, b, key, dir, nameField) {
+      const mul = dir === 'asc' ? 1 : -1;
+      if (key === 'name') {
+        const na = String(a[nameField] || '').toLowerCase();
+        const nb = String(b[nameField] || '').toLowerCase();
+        return mul * na.localeCompare(nb);
       }
-      localStorage.setItem('router_ui_sort_col', currentSortCol);
-      localStorage.setItem('router_ui_sort_dir', currentSortDir);
-      applyTableSort();
+      const va = Number(a[key] || 0);
+      const vb = Number(b[key] || 0);
+      if (va !== vb) {
+        return mul * (va - vb);
+      }
+      const na = String(a[nameField] || '').toLowerCase();
+      const nb = String(b[nameField] || '').toLowerCase();
+      return na.localeCompare(nb);
     }
 
-    function applyTableSort() {
+    function sortModelsHierarchy(hierarchy, key, dir) {
+      return (Array.isArray(hierarchy) ? hierarchy : [])
+        .map(group => ({
+          ...group,
+          agents: (Array.isArray(group.agents) ? group.agents : [])
+            .slice()
+            .sort((a, b) => compareHierarchyEntries(a, b, key, dir, 'agent')),
+        }))
+        .sort((a, b) => compareHierarchyEntries(a, b, key, dir, 'model'));
+    }
+
+    function updateSortIndicators() {
       const table = document.getElementById('modelsTable');
-      const ths = table.querySelectorAll('th');
-      
-      ths.forEach((th, idx) => {
-        const ind = document.getElementById(`sort-ind-${idx}`);
-        if (idx === currentSortCol) {
+      if (!table) return;
+      const ths = table.querySelectorAll('th[data-sort-key]');
+      const arrow = currentSortDir === 'asc' ? '▲' : '▼';
+      ths.forEach(th => {
+        const k = th.dataset.sortKey;
+        const ind = document.getElementById(`sort-ind-${k}`);
+        if (k === currentSortKey) {
           th.classList.add('sort-active');
-          if (ind) ind.innerText = currentSortDir === 'asc' ? '▲' : '▼';
+          if (ind) ind.innerText = arrow;
         } else {
           th.classList.remove('sort-active');
           if (ind) ind.innerText = '';
         }
       });
-
-      const tbody = table.querySelector('tbody');
-      const rows = Array.from(tbody.querySelectorAll('tr'));
-      if (rows.length === 0) return;
-      
-      const isAsc = currentSortDir === 'asc';
-
-      rows.sort((a, b) => {
-        if (!a.children[currentSortCol] || !b.children[currentSortCol]) return 0;
-        let valA = a.children[currentSortCol].innerText.trim();
-        let valB = b.children[currentSortCol].innerText.trim();
-
-        valA = valA.replace(/[\$,%\s]/g, '');
-        valB = valB.replace(/[\$,%\s]/g, '');
-
-        const numA = parseFloat(valA);
-        const numB = parseFloat(valB);
-
-        if (!isNaN(numA) && !isNaN(numB)) {
-          return isAsc ? numA - numB : numB - numA;
-        }
-        return isAsc ? valA.localeCompare(valB) : valB.localeCompare(valA);
-      });
-
-      tbody.innerHTML = '';
-      rows.forEach(r => tbody.appendChild(r));
+      const badge = document.getElementById('modelsSortBadge');
+      if (badge) {
+        badge.innerText = `Sort: ${SORT_COLUMNS[currentSortKey] || 'Calls'} ${arrow}`;
+      }
     }
 
-    function filterTable() {
-      const query = document.getElementById('searchInput').value.toLowerCase().trim();
+    function renderTable(hierarchyData) {
       const tbody = document.getElementById('modelsTableBody');
-      const rows = tbody.querySelectorAll('tr');
+      tbody.innerHTML = '';
+      updateSortIndicators();
 
-      if (!query) {
+      const sortedGroups = sortModelsHierarchy(hierarchyData, currentSortKey, currentSortDir);
+      if (sortedGroups.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="9" style="color: var(--text-dim);">No model activity recorded in this range.</td></tr>';
         return;
       }
 
-      rows.forEach(row => {
-        const text = row.innerText.toLowerCase();
-        row.style.display = text.includes(query) ? '' : 'none';
+      sortedGroups.forEach(group => {
+        const svc = group.service && group.service !== 'unknown' && group.service !== group.model
+          ? group.service
+          : '';
+        const modelLabel = svc
+          ? `<span class="model-parent-label">${escapeHtml(svc)}</span> <span class="model-parent-sub">(${escapeHtml(group.model)})</span>`
+          : `<span class="model-parent-label">${escapeHtml(group.model)}</span>`;
+        const parentErrCls = Number(group.error_calls || 0) > 0 ? 'col-err-nonzero' : 'col-err-zero';
+
+        const trParent = document.createElement('tr');
+        trParent.className = 'model-parent-row';
+        trParent.dataset.model = String(group.model || '');
+        trParent.innerHTML = `
+          <td class="text-cell">${modelLabel}</td>
+          <td class="num-col">${fmtNum(group.calls)}</td>
+          <td class="num-col">${fmtNum(group.stream_calls)}</td>
+          <td class="num-col">${fmtTokensCell(group.input_tokens)}</td>
+          <td class="num-col col-cached">${fmtTokensCell(group.cached_tokens)}</td>
+          <td class="num-col">${fmtTokensCell(group.output_tokens)}</td>
+          <td class="num-col col-tps">${fmtTokPerSec(group.avg_tok_per_sec)}</td>
+          <td class="num-col">${fmtDurationMs(group.avg_duration_ms)}</td>
+          <td class="num-col ${parentErrCls}">${fmtNum(group.error_calls)}</td>
+        `;
+        tbody.appendChild(trParent);
+
+        (group.agents || []).forEach(ag => {
+          const agErrCls = Number(ag.error_calls || 0) > 0 ? 'col-err-nonzero' : 'col-err-zero';
+          const trChild = document.createElement('tr');
+          trChild.className = 'model-agent-row';
+          trChild.dataset.model = String(group.model || '');
+          trChild.dataset.agent = String(ag.agent || '');
+          trChild.innerHTML = `
+            <td class="text-cell model-agent-cell"><span class="tree-branch">|_</span>${escapeHtml(ag.agent)}</td>
+            <td class="num-col">${fmtNum(ag.calls)}</td>
+            <td class="num-col">${fmtNum(ag.stream_calls)}</td>
+            <td class="num-col">${fmtTokensCell(ag.input_tokens)}</td>
+            <td class="num-col col-cached">${fmtTokensCell(ag.cached_tokens)}</td>
+            <td class="num-col">${fmtTokensCell(ag.output_tokens)}</td>
+            <td class="num-col col-tps">${fmtTokPerSec(ag.avg_tok_per_sec)}</td>
+            <td class="num-col">${fmtDurationMs(ag.avg_duration_ms)}</td>
+            <td class="num-col ${agErrCls}">${fmtNum(ag.error_calls)}</td>
+          `;
+          tbody.appendChild(trChild);
+        });
       });
+    }
+
+    function handleHeaderClick(sortKey) {
+      const nextKey = normalizeSortKey(sortKey);
+      if (currentSortKey === nextKey) {
+        currentSortDir = currentSortDir === 'asc' ? 'desc' : 'asc';
+      } else {
+        currentSortKey = nextKey;
+        currentSortDir = nextKey === 'name' ? 'asc' : 'desc';
+      }
+      localStorage.setItem('router_ui_sort_key', currentSortKey);
+      localStorage.setItem('router_ui_sort_dir', currentSortDir);
+      if (cachedUsageData) {
+        renderTable(cachedUsageData.models_hierarchy || buildHierarchyFallback(cachedUsageData.models || {}));
+      } else {
+        updateSortIndicators();
+      }
     }
 
     // Initial setup

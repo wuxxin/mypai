@@ -210,10 +210,18 @@ def _format_utc(dt: datetime) -> str:
     return utc_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _non_neg_float(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value) if float(value) >= 0.0 else None
+    return None
+
+
 def _extract_planner_metrics(
     row: Mapping[str, Any],
-) -> tuple[str | None, int, int, int, datetime | None]:
-    """Extract only model, token counters, and timestamp from a PLANNER_RESPONSE row."""
+) -> tuple[str | None, int, int, int, float | None, datetime | None]:
+    """Extract only model, numeric counters, cost, and timestamp from a PLANNER_RESPONSE row."""
     response_obj = row.get("response")
     response_map: Mapping[str, Any] = response_obj if isinstance(response_obj, Mapping) else {}
     usage_obj = row.get("usage")
@@ -243,6 +251,12 @@ def _extract_planner_metrics(
     if raw_output is None:
         raw_output = usage_map.get("output_tokens")
 
+    raw_cost = row.get("cost_usd")
+    if raw_cost is None:
+        raw_cost = usage_map.get("cost_usd")
+    if raw_cost is None:
+        raw_cost = response_map.get("cost_usd")
+
     raw_created_at = row.get("created_at")
     if raw_created_at is None:
         raw_created_at = response_map.get("created_at")
@@ -252,6 +266,7 @@ def _extract_planner_metrics(
         _non_neg_int(raw_input),
         _non_neg_int(raw_cached),
         _non_neg_int(raw_output),
+        _non_neg_float(raw_cost),
         _parse_created_at(raw_created_at),
     )
 
@@ -265,11 +280,14 @@ def aggregate_planner_responses(transcript_path: Path) -> dict[str, Any] | None:
     input_tokens = 0
     cached_input_tokens = 0
     output_tokens = 0
+    total_cost_usd: float | None = None
     last_model: str | None = None
     first_ts: datetime | None = None
     last_ts: datetime | None = None
+    session_size_bytes: int | None = None
 
     try:
+        session_size_bytes = max(0, int(transcript_path.stat().st_size))
         with transcript_path.open("r", encoding="utf-8", errors="replace") as fh:
             for line in fh:
                 stripped = line.strip()
@@ -283,10 +301,12 @@ def aggregate_planner_responses(transcript_path: Path) -> dict[str, Any] | None:
                     continue
 
                 planner_turns += 1
-                model, in_tok, cache_tok, out_tok, ts = _extract_planner_metrics(row)
+                model, in_tok, cache_tok, out_tok, row_cost, ts = _extract_planner_metrics(row)
                 input_tokens += in_tok
                 cached_input_tokens += cache_tok
                 output_tokens += out_tok
+                if row_cost is not None:
+                    total_cost_usd = (total_cost_usd or 0.0) + row_cost
                 if model:
                     last_model = model
                 if ts is not None:
@@ -310,6 +330,8 @@ def aggregate_planner_responses(transcript_path: Path) -> dict[str, Any] | None:
         "input_tokens": input_tokens,
         "cached_input_tokens": cached_input_tokens,
         "output_tokens": output_tokens,
+        "cost_usd": round(total_cost_usd, 6) if total_cost_usd is not None else None,
+        "session_size_bytes": session_size_bytes,
         "model": last_model,
         "started_at": _format_utc(first_ts) if first_ts is not None else None,
         "finished_at": _format_utc(last_ts) if last_ts is not None else None,
@@ -321,8 +343,11 @@ def build_telemetry_payload(
     *,
     conversation_id: str,
     summary: Mapping[str, Any],
+    title: str | None = None,
 ) -> dict[str, Any]:
     """Build a ``TurnTelemetryUpsertRequest``-compatible JSON payload."""
+    clean_title = _non_empty_str(title)
+    model_val = summary.get("model")
     return {
         "call_id": f"CL-{conversation_id.lower()}",
         "source": "agy:interactive",
@@ -330,12 +355,17 @@ def build_telemetry_payload(
         "client_id": "agy",
         "lane": "cloud",
         "runner": "agy",
-        "model": summary.get("model"),
+        "model": model_val,
+        "resolved_model": model_val,
         "session_id": conversation_id,
+        "title": clean_title,
+        "harness_call": "agy",
+        "session_size_bytes": summary.get("session_size_bytes"),
         "status": "done",
         "input_tokens": summary["input_tokens"],
         "cached_input_tokens": summary["cached_input_tokens"],
         "output_tokens": summary["output_tokens"],
+        "cost_usd": summary.get("cost_usd"),
         "duration_ms": summary.get("duration_ms"),
         "metadata": {
             "hook": "Stop",
@@ -398,7 +428,11 @@ def run_hook(
     if summary is None:
         return 0
 
-    payload = build_telemetry_payload(conversation_id=conversation_id, summary=summary)
+    payload = build_telemetry_payload(
+        conversation_id=conversation_id,
+        summary=summary,
+        title=_non_empty_str(env.get("ANTIGRAVITY_CONVERSATION_TITLE")),
+    )
     endpoint = f"{resolve_gateway_url(env)}/v1/telemetry/turns"
     sender = post_turn_telemetry if post_fn is None else post_fn
     try:

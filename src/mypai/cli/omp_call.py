@@ -15,7 +15,7 @@ import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import yaml
 
@@ -59,6 +59,42 @@ _EPHEMERAL_SYMLINKS = (
 )
 
 LOCAL_PERSONA_ENV = "MYPAI_OMP_LOCAL_PERSONA"
+
+
+class _RichTurnTelemetry(TurnTelemetry):
+    """TurnTelemetry subclass adding Phase 18 top-level metadata columns."""
+
+    def __init__(
+        self,
+        *,
+        title: str | None = None,
+        harness_call: str | None = None,
+        session_size_bytes: int | None = None,
+        cost_usd: float | None = None,
+        resolved_model: str | None = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(**kwargs)
+        self.title: str | None = title
+        self.harness_call: str | None = harness_call
+        self.session_size_bytes: int | None = session_size_bytes
+        self.cost_usd: float | None = cost_usd
+        self.resolved_model: str | None = resolved_model
+
+    def _build_payload(self, **kwargs: Any) -> dict[str, Any]:
+        payload = super()._build_payload(**kwargs)
+        if self.title is not None:
+            payload["title"] = self.title
+        if self.harness_call is not None:
+            payload["harness_call"] = self.harness_call
+        if self.session_size_bytes is not None:
+            payload["session_size_bytes"] = self.session_size_bytes
+        if self.cost_usd is not None:
+            payload["cost_usd"] = self.cost_usd
+        if self.resolved_model is not None:
+            payload["resolved_model"] = self.resolved_model
+        return payload
+
 
 _USAGE = """Usage: omp-call --local|--cloud [options] [-- <omp-args...>]
 
@@ -496,6 +532,8 @@ def main(argv: list[str] | None = None) -> int:
     if opts.source:
         env["MYPAI_CALLER_SOURCE"] = opts.source
     telemetry_source = opts.source or incoming_source or env["MYPAI_CALLER_SOURCE"]
+    if not (env.get(ROUTER_CLIENT_ID_ENV) or "").strip():
+        env[ROUTER_CLIENT_ID_ENV] = "omp"
     if opts.llm_mode == "local" and opts.lifeos:
         current_client = (env.get(ROUTER_CLIENT_ID_ENV) or "").strip()
         if not current_client or current_client == "omp":
@@ -558,7 +596,15 @@ def main(argv: list[str] | None = None) -> int:
                 cmd.extend(["--append-system-prompt", str(prompt_file)])
 
             req_model = resolved_model
-            telemetry = TurnTelemetry(
+            harness_flags = ["omp-call", f"--{opts.llm_mode}"]
+            if opts.lifeos:
+                harness_flags.append("--lifeos")
+            if opts.workflow:
+                harness_flags.append("--workflow")
+            elif opts.ephemeral:
+                harness_flags.append("--ephemeral")
+            telemetry_title = (opts.name or (env.get("MYPAI_SESSION_TITLE") or "")).strip() or None
+            telemetry = _RichTurnTelemetry(
                 runner="omp-call",
                 lane="local" if opts.llm_mode == "local" else "cloud",
                 source=telemetry_source,
@@ -567,6 +613,9 @@ def main(argv: list[str] | None = None) -> int:
                 client_id=env.get(ROUTER_CLIENT_ID_ENV),
                 model=req_model,
                 session_id=opts.session_id,
+                title=telemetry_title,
+                harness_call=" ".join(harness_flags),
+                resolved_model=req_model,
                 metadata={
                     "lifeos": opts.lifeos,
                     "workflow": opts.workflow,
@@ -574,6 +623,7 @@ def main(argv: list[str] | None = None) -> int:
                 },
                 environ=env,
             )
+            env["MYPAI_CALL_ID"] = telemetry.call_id
             env[PARENT_CALL_ID_ENV] = telemetry.call_id
 
             if opts.workflow:
@@ -606,6 +656,8 @@ def main(argv: list[str] | None = None) -> int:
                             else "error"
                         )
                     )
+                    telemetry.resolved_model = parsed.model_name or req_model
+                    telemetry.session_size_bytes = len(proc.stdout.encode("utf-8"))
                     telemetry.finish(
                         status=wf_status,
                         model=parsed.model_name or req_model,

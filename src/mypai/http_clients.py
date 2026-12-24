@@ -8,6 +8,7 @@ gateway modules never drift on headers, auth, or parsing.
 from __future__ import annotations
 
 import os
+import re
 import shlex
 from collections.abc import Mapping, Sequence
 from typing import Any, TypeVar
@@ -25,6 +26,11 @@ from mypai.defaults import (
 )
 
 RESOLVED_MODEL_HEADER = "X-MyPAI-Resolved-Model"
+CLIENT_ID_HEADER = "X-Client-Id"
+CALL_ID_HEADER = "X-MyPAI-Call-Id"
+PARENT_CALL_ID_HEADER = "X-MyPAI-Parent-Call-Id"
+MAX_CALL_ID_LENGTH = 128
+_CALL_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$", re.ASCII)
 
 # Verified Dagu v2.31.1 numeric run/step status codes (from /dagu/api/v1/openapi.json)
 DAGU_STATUS_NOT_STARTED = 0
@@ -99,10 +105,23 @@ def _ascii_header_value(value: str) -> str:
     return value.encode("ascii", errors="ignore").decode("ascii").strip()
 
 
+def sanitize_call_id(raw: str | None) -> str | None:
+    """Strictly validate an ASCII call/parent call ID (<=128 chars, ``^[A-Za-z0-9._:-]+$``)."""
+    if not isinstance(raw, str):
+        return None
+    val = raw.strip()
+    if not val or len(val) > MAX_CALL_ID_LENGTH:
+        return None
+    if not _CALL_ID_RE.fullmatch(val):
+        return None
+    return val
+
+
 def build_router_headers(
     *,
     client_id: str | None = None,
     call_id: str | None = None,
+    parent_call_id: str | None = None,
     extra: Mapping[str, str] | None = None,
     env: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
@@ -115,12 +134,17 @@ def build_router_headers(
         (client_id or "").strip() or (source.get("MYPAI_ROUTER_CLIENT_ID") or "").strip() or "mypai"
     )
     if not any(k.lower() == "x-client-id" for k in headers):
-        headers["X-Client-Id"] = _ascii_header_value(resolved_client_id) or "mypai"
-    resolved_call_id = (call_id or "").strip()
-    if resolved_call_id and not any(k.lower() == "x-mypai-call-id" for k in headers):
-        ascii_cid = _ascii_header_value(resolved_call_id)
-        if ascii_cid:
-            headers["X-MyPAI-Call-Id"] = ascii_cid
+        headers[CLIENT_ID_HEADER] = _ascii_header_value(resolved_client_id) or "mypai"
+    raw_call_id = (call_id or "").strip() or (source.get("MYPAI_CALL_ID") or "").strip()
+    clean_call_id = sanitize_call_id(raw_call_id)
+    if clean_call_id and not any(k.lower() == "x-mypai-call-id" for k in headers):
+        headers[CALL_ID_HEADER] = clean_call_id
+    raw_parent_id = (parent_call_id or "").strip() or (
+        source.get("MYPAI_PARENT_CALL_ID") or ""
+    ).strip()
+    clean_parent_id = sanitize_call_id(raw_parent_id)
+    if clean_parent_id and not any(k.lower() == "x-mypai-parent-call-id" for k in headers):
+        headers[PARENT_CALL_ID_HEADER] = clean_parent_id
     return headers
 
 
@@ -221,6 +245,7 @@ class RouterClient(_AsyncHttpBase):
         base_url: str | None = None,
         client_id: str | None = None,
         call_id: str | None = None,
+        parent_call_id: str | None = None,
         timeout: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
         client: httpx.AsyncClient | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
@@ -233,6 +258,7 @@ class RouterClient(_AsyncHttpBase):
         self._env = dict(env) if env is not None else None
         self.client_id = client_id
         self.call_id = call_id
+        self.parent_call_id = parent_call_id
 
     async def request(
         self,
@@ -240,12 +266,15 @@ class RouterClient(_AsyncHttpBase):
         path: str,
         *,
         headers: Mapping[str, str] | None = None,
+        call_id: str | None = None,
+        parent_call_id: str | None = None,
         timeout: float | None = None,
         **kwargs: Any,
     ) -> httpx.Response:
         merged_headers = build_router_headers(
             client_id=self.client_id,
-            call_id=self.call_id,
+            call_id=call_id if call_id is not None else self.call_id,
+            parent_call_id=parent_call_id if parent_call_id is not None else self.parent_call_id,
             extra=headers,
             env=self._env,
         )
@@ -702,6 +731,8 @@ class DaguClient(_AsyncHttpBase):
 
 
 __all__ = [
+    "CALL_ID_HEADER",
+    "CLIENT_ID_HEADER",
     "DAGU_STATUS_ABORTED",
     "DAGU_STATUS_FAILED",
     "DAGU_STATUS_NOT_STARTED",
@@ -711,6 +742,8 @@ __all__ = [
     "DAGU_STATUS_RUNNING",
     "DAGU_STATUS_SUCCESS",
     "DAGU_STATUS_WAITING",
+    "MAX_CALL_ID_LENGTH",
+    "PARENT_CALL_ID_HEADER",
     "RESOLVED_MODEL_HEADER",
     "DaguClient",
     "GatewayClient",
@@ -720,5 +753,6 @@ __all__ = [
     "extract_openai_choice_text",
     "extract_openai_usage",
     "format_dagu_params",
+    "sanitize_call_id",
     "strip_code_fence",
 ]

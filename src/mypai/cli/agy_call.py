@@ -48,6 +48,41 @@ Options:
 DEFAULT_PROBE_TIMEOUT_SECONDS = 15.0
 
 
+class _RichTurnTelemetry(TurnTelemetry):
+    """TurnTelemetry subclass adding Phase 18 top-level metadata columns."""
+
+    def __init__(
+        self,
+        *,
+        title: str | None = None,
+        harness_call: str | None = None,
+        session_size_bytes: int | None = None,
+        cost_usd: float | None = None,
+        resolved_model: str | None = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(**kwargs)
+        self.title: str | None = title
+        self.harness_call: str | None = harness_call
+        self.session_size_bytes: int | None = session_size_bytes
+        self.cost_usd: float | None = cost_usd
+        self.resolved_model: str | None = resolved_model
+
+    def _build_payload(self, **kwargs: Any) -> dict[str, Any]:
+        payload = super()._build_payload(**kwargs)
+        if self.title is not None:
+            payload["title"] = self.title
+        if self.harness_call is not None:
+            payload["harness_call"] = self.harness_call
+        if self.session_size_bytes is not None:
+            payload["session_size_bytes"] = self.session_size_bytes
+        if self.cost_usd is not None:
+            payload["cost_usd"] = self.cost_usd
+        if self.resolved_model is not None:
+            payload["resolved_model"] = self.resolved_model
+        return payload
+
+
 @dataclass
 class AgyCallOptions:
     probe: bool = False
@@ -395,6 +430,8 @@ def main(argv: list[str] | None = None) -> int:
     if opts.source:
         env["MYPAI_CALLER_SOURCE"] = opts.source
     telemetry_source = opts.source or incoming_source or env["MYPAI_CALLER_SOURCE"]
+    if not (env.get(ROUTER_CLIENT_ID_ENV) or "").strip():
+        env[ROUTER_CLIENT_ID_ENV] = "agy"
 
     cmd: list[str] = [agy_bin]
     if opts.ephemeral:
@@ -407,7 +444,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 2
         req_model = _extract_flag_value(extra_flags, ("-m", "--model"))
-        telemetry = TurnTelemetry(
+        telemetry_title = (env.get("MYPAI_SESSION_TITLE") or "").strip() or None
+        telemetry = _RichTurnTelemetry(
             runner="agy-call",
             lane="cloud",
             source=telemetry_source,
@@ -415,9 +453,13 @@ def main(argv: list[str] | None = None) -> int:
             caller_type=caller_type,
             client_id=env.get(ROUTER_CLIENT_ID_ENV),
             model=req_model,
+            title=telemetry_title,
+            harness_call="agy-call --workflow",
+            resolved_model=req_model,
             metadata={"workflow": True, "ephemeral": opts.ephemeral},
             environ=env,
         )
+        env["MYPAI_CALL_ID"] = telemetry.call_id
         env[PARENT_CALL_ID_ENV] = telemetry.call_id
         cmd.extend(
             [
@@ -438,6 +480,11 @@ def main(argv: list[str] | None = None) -> int:
         if proc.stderr:
             sys.stderr.write(proc.stderr)
         meta = extract_agy_stream_json_meta(proc.stdout)
+        telemetry.resolved_model = meta["model"] or req_model
+        telemetry.session_size_bytes = len(proc.stdout.encode("utf-8"))
+        raw_cost = meta.get("cost_usd")
+        if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool) and raw_cost >= 0:
+            telemetry.cost_usd = float(raw_cost)
         telemetry.finish(
             status="done" if proc.returncode == 0 else "error",
             model=meta["model"] or req_model,
