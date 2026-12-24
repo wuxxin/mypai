@@ -1,0 +1,310 @@
+description: "Principal Work Board root HITL pipeline (plan -> plan_review -> build -> verify -> ship_review -> ship)"
+type: graph
+params:
+  - CARD_ID: ""
+  - PRIVACY_SCOPE: "private_required"
+  - PLAN_LANE: "LOCAL"
+  - PLAN_RUNNER: "lifeos-local"
+  - BUILD_LANE: "LOCAL"
+  - BUILD_RUNNER: "lifeos-local"
+  - VERIFY_LANE: "LOCAL"
+  - VERIFY_RUNNER: "lifeos-local"
+  - PLAN_ID: ""
+  - BUILD_COMMIT_SHA: ""
+  - APPROVAL_ID: ""
+
+preconditions:
+  - condition: 'test -n "${CARD_ID}"'
+
+# Override base.yaml failure handler so Work Board pipeline failures stay quiet:
+# failing stage sub-DAGs already report structured error_class/error_detail via board-stage complete.
+handler_on:
+  failure:
+    run: |
+      set -euo pipefail
+      echo "work-board-pipeline failed for card ${CARD_ID} (run=${DAG_RUN_ID:-unknown}, steps=${DAG_FAILED_STEPS:-unknown})" >&2
+
+steps:
+  - id: resolve_routes
+    description: "Enforce privacy_scope fail-closed invariant and validate stage lanes"
+    timeout_sec: 15
+    retry_policy:
+      limit: 0
+      interval_sec: 1
+    run: |
+      set -euo pipefail
+      if [[ "${PRIVACY_SCOPE}" == "private_required" ]]; then
+        if [[ "${PLAN_LANE}" != "LOCAL" || "${BUILD_LANE}" != "LOCAL" || "${VERIFY_LANE}" != "LOCAL" ]]; then
+          echo "policy_violation: private_required card ${CARD_ID} forbids CLOUD stage routing" >&2
+          exit 1
+        fi
+      fi
+      for lane in "${PLAN_LANE}" "${BUILD_LANE}" "${VERIFY_LANE}"; do
+        if [[ "${lane}" != "LOCAL" && "${lane}" != "CLOUD" ]]; then
+          echo "policy_violation: invalid stage lane '${lane}' for card ${CARD_ID}" >&2
+          exit 1
+        fi
+      done
+      echo "ok"
+
+  - id: resolve_plan_dag
+    depends:
+      - resolve_routes
+    description: "Select plan-local or plan-cloud sub-DAG"
+    timeout_sec: 15
+    run: |
+      set -euo pipefail
+      if [[ "${PLAN_LANE}" == "CLOUD" ]]; then echo "plan-cloud"; else echo "plan-local"; fi
+    output: PLAN_DAG
+
+  - id: resolve_build_dag
+    depends:
+      - resolve_routes
+    description: "Select build-local or build-cloud sub-DAG"
+    timeout_sec: 15
+    run: |
+      set -euo pipefail
+      if [[ "${BUILD_LANE}" == "CLOUD" ]]; then echo "build-cloud"; else echo "build-local"; fi
+    output: BUILD_DAG
+
+  - id: resolve_verify_dag
+    depends:
+      - resolve_routes
+    description: "Select verify-local or verify-cloud sub-DAG"
+    timeout_sec: 15
+    run: |
+      set -euo pipefail
+      if [[ "${VERIFY_LANE}" == "CLOUD" ]]; then echo "verify-cloud"; else echo "verify-local"; fi
+    output: VERIFY_DAG
+
+  - id: plan
+    depends:
+      - resolve_plan_dag
+    description: "Execute plan stage sub-DAG (plan-local or plan-cloud)"
+    action: dag.run
+    with:
+      dag: "${PLAN_DAG}"
+      params:
+        CARD_ID: "${CARD_ID}"
+        PRIVACY_SCOPE: "${PRIVACY_SCOPE}"
+        STAGE_LANE: "${PLAN_LANE}"
+        RUNNER: "${PLAN_RUNNER}"
+        PLAN_FEEDBACK: "${DAG_PUSHBACK:-}"
+
+  - id: stage_plan_review
+    depends:
+      - plan
+    description: "Fetch resolved plan_id and stage plan.json artifact for processless plan_review"
+    timeout_sec: 30
+    run: |
+      set -euo pipefail
+      RESOLVED="${PLAN_ID:-}"
+      if [[ -n "${PRINCIPAL_GATEWAY_TOKEN:-}" ]]; then
+        CARD_JSON="$(curl -fsS -H "Authorization: Bearer ${PRINCIPAL_GATEWAY_TOKEN}" "${consts.PRINCIPAL_GATEWAY}/v1/board/cards/${CARD_ID}" 2>/dev/null || true)"
+        if [[ -n "${CARD_JSON}" ]]; then
+          FETCHED_ID="$(printf '%s' "${CARD_JSON}" | jq -r '.card.plan_id // .plan_id // empty')"
+          if [[ -n "${FETCHED_ID}" ]]; then
+            RESOLVED="${FETCHED_ID}"
+          fi
+        fi
+        if [[ -n "${DAG_RUN_ARTIFACTS_DIR:-}" ]]; then
+          mkdir -p "${DAG_RUN_ARTIFACTS_DIR}"
+          curl -fsS -H "Authorization: Bearer ${PRINCIPAL_GATEWAY_TOKEN}" \
+            "${consts.PRINCIPAL_GATEWAY}/v1/board/cards/${CARD_ID}/plan" \
+            -o "${DAG_RUN_ARTIFACTS_DIR}/plan.json" 2>/dev/null || printf '{}\n' > "${DAG_RUN_ARTIFACTS_DIR}/plan.json"
+        fi
+      fi
+      printf '%s\n' "${RESOLVED}"
+    output: RESOLVED_PLAN_ID
+
+  - id: plan_review
+    depends:
+      - stage_plan_review
+    description: "Processless HITL gate for plan approval or push_back rewind to plan"
+    action: human.task
+    with:
+      prompt: |
+        Review the generated implementation plan (`${RESOLVED_PLAN_ID}`) for Work Board card `${CARD_ID}`.
+
+        Approve to proceed to `build`, or push back with `PLAN_FEEDBACK` to rewind to `plan`.
+      artifacts:
+        - plan.json
+      form:
+        type: object
+        properties:
+          approved:
+            type: boolean
+            title: Approve Plan
+            default: true
+          note:
+            type: string
+            title: Review Note
+          plan_id:
+            type: string
+            title: Plan ID
+        required:
+          - approved
+        additionalProperties: false
+      push_back:
+        rewind_to: plan
+        form:
+          type: object
+          properties:
+            PLAN_FEEDBACK:
+              type: string
+              title: Plan Revision Feedback
+              minLength: 1
+            feedback:
+              type: string
+              title: Additional Feedback
+          required:
+            - PLAN_FEEDBACK
+          additionalProperties: false
+
+  - id: build
+    depends:
+      - plan_review
+      - resolve_build_dag
+    description: "Execute build stage sub-DAG (build-local or build-cloud)"
+    action: dag.run
+    with:
+      dag: "${BUILD_DAG}"
+      params:
+        CARD_ID: "${CARD_ID}"
+        PLAN_ID: "${RESOLVED_PLAN_ID}"
+        PRIVACY_SCOPE: "${PRIVACY_SCOPE}"
+        STAGE_LANE: "${BUILD_LANE}"
+        RUNNER: "${BUILD_RUNNER}"
+        REVIEW_FEEDBACK: "${DAG_PUSHBACK:-}"
+
+  - id: stage_build_context
+    depends:
+      - build
+    description: "Fetch latest build_commit_sha from Gateway for verify stage"
+    timeout_sec: 30
+    run: |
+      set -euo pipefail
+      RESOLVED="${BUILD_COMMIT_SHA:-}"
+      if [[ -n "${PRINCIPAL_GATEWAY_TOKEN:-}" ]]; then
+        CARD_JSON="$(curl -fsS -H "Authorization: Bearer ${PRINCIPAL_GATEWAY_TOKEN}" "${consts.PRINCIPAL_GATEWAY}/v1/board/cards/${CARD_ID}" 2>/dev/null || true)"
+        if [[ -n "${CARD_JSON}" ]]; then
+          FETCHED_SHA="$(printf '%s' "${CARD_JSON}" | jq -r '.card.build_commit_sha // .build_commit_sha // empty')"
+          if [[ -n "${FETCHED_SHA}" ]]; then
+            RESOLVED="${FETCHED_SHA}"
+          fi
+        fi
+      fi
+      printf '%s\n' "${RESOLVED}"
+    output: RESOLVED_BUILD_SHA
+
+  - id: verify
+    depends:
+      - stage_build_context
+      - resolve_verify_dag
+    description: "Execute verify stage sub-DAG (verify-local or verify-cloud; verify_error triggers deterministic Gateway rewind to build)"
+    action: dag.run
+    with:
+      dag: "${VERIFY_DAG}"
+      params:
+        CARD_ID: "${CARD_ID}"
+        PLAN_ID: "${RESOLVED_PLAN_ID}"
+        BUILD_COMMIT_SHA: "${RESOLVED_BUILD_SHA}"
+        PRIVACY_SCOPE: "${PRIVACY_SCOPE}"
+        STAGE_LANE: "${VERIFY_LANE}"
+        RUNNER: "${VERIFY_RUNNER}"
+
+  - id: stage_ship_review
+    depends:
+      - verify
+    description: "Stage Evidence Pack review artifacts for processless ship_review"
+    timeout_sec: 30
+    run: |
+      set -euo pipefail
+      if [[ -n "${DAG_RUN_ARTIFACTS_DIR:-}" && -n "${PRINCIPAL_GATEWAY_TOKEN:-}" ]]; then
+        mkdir -p "${DAG_RUN_ARTIFACTS_DIR}/evidence"
+        curl -fsS -H "Authorization: Bearer ${PRINCIPAL_GATEWAY_TOKEN}" \
+          "${consts.PRINCIPAL_GATEWAY}/v1/board/cards/${CARD_ID}/artifacts/goal-evidence.md" \
+          -o "${DAG_RUN_ARTIFACTS_DIR}/evidence/goal-evidence.md" 2>/dev/null || true
+        curl -fsS -H "Authorization: Bearer ${PRINCIPAL_GATEWAY_TOKEN}" \
+          "${consts.PRINCIPAL_GATEWAY}/v1/board/cards/${CARD_ID}/artifacts/diff.html" \
+          -o "${DAG_RUN_ARTIFACTS_DIR}/evidence/diff.html" 2>/dev/null || true
+      fi
+
+  - id: ship_review
+    depends:
+      - stage_ship_review
+    description: "Processless HITL gate for ship approval or push_back rewind to build"
+    action: human.task
+    with:
+      prompt: |
+        Review the Verification Evidence Pack for Work Board card `${CARD_ID}` (plan `${RESOLVED_PLAN_ID}`, commit `${RESOLVED_BUILD_SHA}`).
+
+        Approve to execute serial `ship-serial`, or push back with `REVIEW_FEEDBACK` to rewind to `build`.
+      artifacts:
+        - evidence/goal-evidence.md
+        - evidence/diff.html
+      form:
+        type: object
+        properties:
+          approved:
+            type: boolean
+            title: Approve Ship
+            default: true
+          note:
+            type: string
+            title: Ship Note
+          approval_id:
+            type: string
+            title: Approval ID
+        required:
+          - approved
+        additionalProperties: false
+      push_back:
+        rewind_to: build
+        form:
+          type: object
+          properties:
+            REVIEW_FEEDBACK:
+              type: string
+              title: Review Revision Feedback
+              minLength: 1
+            feedback:
+              type: string
+              title: Additional Feedback
+          required:
+            - REVIEW_FEEDBACK
+          additionalProperties: false
+
+  - id: stage_ship_context
+    depends:
+      - ship_review
+    description: "Fetch resolved approval_id from Gateway for serial ship stage"
+    timeout_sec: 30
+    run: |
+      set -euo pipefail
+      RESOLVED="${APPROVAL_ID:-}"
+      if [[ -n "${PRINCIPAL_GATEWAY_TOKEN:-}" ]]; then
+        CARD_JSON="$(curl -fsS -H "Authorization: Bearer ${PRINCIPAL_GATEWAY_TOKEN}" "${consts.PRINCIPAL_GATEWAY}/v1/board/cards/${CARD_ID}" 2>/dev/null || true)"
+        if [[ -n "${CARD_JSON}" ]]; then
+          FETCHED_APPROVAL="$(printf '%s' "${CARD_JSON}" | jq -r '.card.approval_id // .approval_id // empty')"
+          if [[ -n "${FETCHED_APPROVAL}" ]]; then
+            RESOLVED="${FETCHED_APPROVAL}"
+          fi
+        fi
+      fi
+      printf '%s\n' "${RESOLVED}"
+    output: RESOLVED_APPROVAL_ID
+
+  - id: ship
+    depends:
+      - stage_ship_context
+    description: "Execute serial 0-LLM ship-serial sub-DAG"
+    action: dag.run
+    with:
+      dag: ship-serial
+      params:
+        CARD_ID: "${CARD_ID}"
+        BUILD_COMMIT_SHA: "${RESOLVED_BUILD_SHA}"
+        APPROVAL_ID: "${RESOLVED_APPROVAL_ID}"
+        PRIVACY_SCOPE: "${PRIVACY_SCOPE}"
+        STAGE_LANE: "LOCAL"

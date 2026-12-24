@@ -13,6 +13,10 @@ secrets:
 
 env:
   - MYPAI_ROUTER_CLIENT_ID: "dagu"
+  - LIFEOS_DIR: "${HOME}/.claude/LIFEOS"
+  - LIFEOS_CWD: "${HOME}/agent-private/lifeos"
+  - LIFEOS_CONFIG_DIR: "${HOME}/agent-private/lifeos"
+  - LIFEOS_NOTIFICATION_CHANNEL: headless
 
 defaults:
   timeout_sec: 300
@@ -26,9 +30,10 @@ handler_on:
   failure:
     run: |
       set -euo pipefail
-      workflow-inform \
+      principal-inform --from-dagu \
         --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
         --step failure \
         --tier alert \
+        --urgency normal \
         --title "⚠️ Workflow Failed: ${DAG_NAME:-unknown}" \
         --body "DAG \`${DAG_NAME:-unknown}\` run \`${DAG_RUN_ID:-unknown}\` failed (steps: \`${DAG_FAILED_STEPS:-unknown}\`)."
