@@ -35,7 +35,7 @@ Private, local-first **Personal AI Assistant**: **LifeOS** (intent/DA system) + 
 
 ## Roadmap Status
 
-Phases 0–17 are complete and archived in [`docs/history.md`](docs/history.md). Post-Phase 17 backlog items are tracked in [`docs/todo.md`](docs/todo.md).
+Phases 0–18 are complete and archived in [`docs/history.md`](docs/history.md). Post-Phase 18 backlog items are tracked in [`docs/todo.md`](docs/todo.md).
 
 ## Docs
 
@@ -49,7 +49,7 @@ Phases 0–17 are complete and archived in [`docs/history.md`](docs/history.md).
 - [`docs/lifeos-omp-architecture.md`](docs/lifeos-omp-architecture.md) / [`docs/lifeos-upgrade-runbook.md`](docs/lifeos-upgrade-runbook.md) — `OmpHooksBridge.ts`, `PrincipalIoExtension.ts`, `claude_shim.py`, guards & LifeOS overlay upgrade runbook.
 - [`docs/e2e-testing.md`](docs/e2e-testing.md) — Full interactive E2E battery; basis of the cumulative regression gate.
 - [`docs/phase-playbook.md`](docs/phase-playbook.md) — Reusable phase design doctrine, `/grill-me` → `M0` → `/swarm` lifecycle, and execution-budget profiles.
-- [`docs/history.md`](docs/history.md) / [`docs/todo.md`](docs/todo.md) — Condensed Phases 0–14 history & post-Phase 14 backlog.
+- [`docs/history.md`](docs/history.md) / [`docs/todo.md`](docs/todo.md) — Condensed Phases 0–18 history & post-Phase 18 backlog.
 
 ## Code Style & CI
 
