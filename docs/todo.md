@@ -93,6 +93,11 @@ When working through Phases in Antigravity, **proactively remind the Principal b
 - **Retire `claude-shim` (Optional / Low-Priority Entrypoint-Slimming Idea):**
     - Once `OmpHooksBridge.ts` routes hook calls onto standard logical LLM aliases (`llm-call` / `local-router`), evaluate whether a slim LifeOS `Inference.ts` overlay removes the last remaining dependency on `bin/claude-shim` (`src/mypai/cli/claude_shim.py`) — not strictly required, but slims down the entrypoint surface and retires the Claude CLI compatibility shim layer cleanly.
 
+- **Principal-to-Session Steering / Messaging (`#/sessions` vs. `#/chat` — Design Question for `/grill-me`):**
+    - **Case for:** Agents can already message the Principal (`principal-mcp`) and steer each other (`peers-mcp` `send_peer`); giving the Principal symmetric ability to send a `steer` / `follow_up` message into a live `session:*` or `omp` `pid:<N>` peer (especially when spotting drift in a live trace) avoids terminal-switching.
+    - **Case against putting a full chat box inside `#/sessions`:** `#/sessions` and `/ui/sessions/live/*` are intentionally read-only observability views; turning them into multi-session chat boxes risks split-brain context across sessions and blurs `session:principal-chat` as the single human hub (and `agy:*` GUI sessions are not `daemon.sock`-steerable).
+    - **Recommended direction to evaluate:** Expose steering primarily via a unified `/steer <target> <msg>` (or `/msg`) slash command in `#/chat` + Signal + TTY chat (single hub + audit trail), plus an optional explicit, CSRF-gated `"Send / Steer…"` popover on steerable `session:*` / `omp` rows in `#/sessions` while keeping live trace modals read-only.
+
 ---
 
 ## Parked / Revisit When Triggered
