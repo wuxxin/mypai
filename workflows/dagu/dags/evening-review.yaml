@@ -1,0 +1,72 @@
+description: "Scheduled 21:30 conversational Evening Review gathering deterministic State/BioFeedback, day Board/gateway summary, and compact PIM recap into session:principal-chat"
+schedule: "30 21 * * *"
+catchup_window: "6h"
+overlap_policy: "latest"
+queue: exec-local
+worker_selector:
+  lane: local
+  lifeos: "true"
+  tier: exec
+
+steps:
+  - name: gather_day_context
+    description: "Deterministically gather Mind/Body state, Work Board/gateway day summary, and compact PIM recap (0 LLM)"
+    timeout_sec: 60
+    run: |
+      set -euo pipefail
+      MIND_JSON="{}"
+      if [[ -f "${LIFEOS_DIR}/TOOLS/State.ts" ]]; then
+          MIND_JSON=$(bun run "${LIFEOS_DIR}/TOOLS/State.ts" current --json 2>/dev/null || echo "{}")
+      fi
+      BODY_JSON="{}"
+      if [[ -f "${LIFEOS_DIR}/TOOLS/BioFeedback.ts" ]]; then
+          BODY_JSON=$(bun run "${LIFEOS_DIR}/TOOLS/BioFeedback.ts" current --json 2>/dev/null || echo "{}")
+      fi
+      BOARD_JSON="{}"
+      if [[ -n "${PRINCIPAL_GATEWAY_TOKEN:-}" ]] && command -v curl >/dev/null 2>&1; then
+          BOARD_JSON=$(curl -fsS --max-time 10 \
+            -H "Authorization: Bearer ${PRINCIPAL_GATEWAY_TOKEN}" \
+            "${consts.PRINCIPAL_GATEWAY}/v1/board/summary" 2>/dev/null || echo "{}")
+      fi
+      PIM_RECAP=""
+      if command -v local-pim >/dev/null 2>&1; then
+          PIM_RECAP=$(local-pim recap --style compact || true)
+      fi
+      printf '### Mind State (State.ts)\n```json\n%s\n```\n\n### Body State (BioFeedback.ts)\n```json\n%s\n```\n\n### Work Board & Gateway Summary\n```json\n%s\n```\n' "${MIND_JSON}" "${BODY_JSON}" "${BOARD_JSON}"
+      if [[ -n "${PIM_RECAP}" ]]; then
+          printf '\n### PIM Look-Ahead\n%s\n' "${PIM_RECAP}"
+      fi
+    output: DAY_CONTEXT
+
+  - name: open_evening_conversation
+    depends:
+      - gather_day_context
+    description: "Post assembled Evening Review context and prompt SSOT to session:principal-chat (POST /v1/chat/turns)"
+    timeout_sec: 180
+    run: |
+      set -euo pipefail
+      export EVENING_CONTEXT="${DAY_CONTEXT:-}"
+      export GATEWAY_URL="${consts.PRINCIPAL_GATEWAY}"
+      python3 -c '
+      import json, os, pathlib, urllib.request
+      prompt_path = pathlib.Path.home() / ".omp" / "agent" / "prompts" / "evening-review.md"
+      prompt = prompt_path.read_text(encoding="utf-8").strip() if prompt_path.is_file() else "Open the Evening Review warmly."
+      parts = [prompt, "---", "## Pre-Assembled Local Day Context"]
+      if os.environ.get("EVENING_CONTEXT", "").strip():
+          parts.append(os.environ["EVENING_CONTEXT"].strip())
+      payload = json.dumps({
+          "text": "\n\n".join(parts),
+          "source_channel": "ui",
+          "source": "workflow:evening-review",
+          "mode": "prompt",
+      }).encode("utf-8")
+      headers = {
+          "Content-Type": "application/json",
+          "Authorization": "Bearer " + os.environ.get("PRINCIPAL_GATEWAY_TOKEN", ""),
+          "X-MyPAI-Caller-Source": "workflow:evening-review",
+          "X-MyPAI-Caller-Type": "workflow",
+      }
+      req = urllib.request.Request(os.environ["GATEWAY_URL"].rstrip("/") + "/v1/chat/turns", data=payload, headers=headers, method="POST")
+      with urllib.request.urlopen(req, timeout=150) as resp:
+          print(resp.read().decode("utf-8", errors="replace"))
+      '

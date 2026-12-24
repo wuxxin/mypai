@@ -1,16 +1,16 @@
 # omp-lifeos-overlay — local divergence record
 
-**Generated:** 2026-11-16 · **Updated:** 2026-12-22 (Post-Phase 16: added kernel-isolated Pulse auth `LIFEOS/PULSE/lib/pulse-auth.ts` + 4-line `pulse.ts` gate, Vigil MyPAI adapters `LIFEOS/VIGIL/adapters/lib/MyPaiAdapters.ts` + hook-ins in `services`/`services_exit`/`workflows`, Pulse Workflows v2 read-only `lifeos-*` Dagu projection `LIFEOS/PULSE/modules/lib/DaguWorkflows.ts` + `modules/workflows.ts`, `Doctor.ts` local `:21080` voice probe, and `State.ts --note <text>` verbatim note flag) · **Against stock:** `danielmiessler/LifeOS` `v10.0.311.1` (`0a2eed36362107f3a7f15125b4056d901691f070`) · **Live tree:** `~/.claude` (= `~/.omp`)
+**Generated:** 2026-11-16 · **Updated:** 2026-12-24 (Phase 19 Track T4: added WellTrack-compatible `(Bio)-Feedback` journal CLI `LIFEOS/TOOLS/BioFeedback.ts` + `skills/BioFeedback/SKILL.md`; Post-Phase 16: kernel-isolated Pulse auth `LIFEOS/PULSE/lib/pulse-auth.ts` + 4-line `pulse.ts` gate, Vigil MyPAI adapters `LIFEOS/VIGIL/adapters/lib/MyPaiAdapters.ts` + hook-ins in `services`/`services_exit`/`workflows`, Pulse Workflows v2 read-only `lifeos-*` Dagu projection `LIFEOS/PULSE/modules/lib/DaguWorkflows.ts` + `modules/workflows.ts`, `Doctor.ts` local `:21080` voice probe, and `State.ts --note <text>` verbatim note flag) · **Against stock:** `danielmiessler/LifeOS` `v10.0.311.1` (`0a2eed36362107f3a7f15125b4056d901691f070`) · **Live tree:** `~/.claude` (= `~/.omp`)
 
 Shadow copy of the source-level divergences this host owns — nothing generated, rendered, merged, or duplicated from a canonical in-repo file. Verified and maintained with `tools/lifeos-diff.ts` + `tools/lifeos-overlay.ts` against `canonical-manifest.sha256.json` (4,304 canonical files at `v10.0.311.1` `0a2eed363621`, verified in ~120ms without keeping an upstream checkout on disk).
 
 ---
 
-## Inventory Summary (46 overlay files: 11 host-owned + 35 shadowed stock)
+## Inventory Summary (48 overlay files: 13 host-owned + 35 shadowed stock)
 
 Behavior suites live in `tests/`: `make bridge-test` runs all 9 hermetic overlay suites (`overlay-tools`, `transcribe`, `State.signed`, `secret-canary`, `eval-runner`, `project-persona`, `pulse-auth`, `mypai-vigil-workflows`, `doctor-voice`) alongside `src/omp-extensions/tests/`; `make overlay-test` runs all suites in `tests/` (and supports `LIFEOS_OVERLAY_TEST_LIVE=1` against the live tree).
 
-### Host-Owned Modular Helpers & Intents (11 files — zero upstream merge conflicts)
+### Host-Owned Modular Helpers & Intents (13 files — zero upstream merge conflicts)
 
 - `LIFEOS/PULSE/VoiceServer/local-speech.ts` — zero-dependency modular local TTS helper (`Bun.TOML.parse` + native `fetch`): reads `[voice]` overrides directly from `LIFEOS/USER/CONFIG/PULSE.user.toml` (keeping voice config overrides out of `LIFEOS/PULSE/pulse.ts`), resolves canonical `LOCAL_ROUTER_BASE_URL` → `OPENAI_BASE_URL` → `http://localhost:21080/v1`, synthesizes WAV via OpenAI-compatible local `/audio/speech` (default model `tts`, `speech_voice`, `speech_speed`), and defines PipeWire-verified Linux player order (`pw-play` → `paplay` → `ffplay`).
 - `LIFEOS/TOOLS/lib/LocalTranscribe.ts` — modular local Whisper STT helper (`http://localhost:21080/v1`, `whisper-1`, Bun native `fetch` + `FormData`, zero `openai` SDK dependency, full v10 ISO-639-1 `--language` validation).
@@ -23,6 +23,8 @@ Behavior suites live in `tests/`: `make bridge-test` runs all 9 hermetic overlay
 - `LIFEOS/PULSE/lib/pulse-auth.ts` — kernel-isolated Pulse `:31337` authentication (`0600` 32-byte random hex token at `$LIFEOS_DIR/USER/MEMORY/STATE/pulse-auth.token` inside `~/agent-private/lifeos`, constant-time `timingSafeEqual` Bearer / `X-Pulse-Token` / HMAC-SHA256 `HttpOnly; SameSite=Strict` cookie login at `GET/POST /auth/login` + `/auth/logout`, non-PII `/healthz` exemption, `pulseAuthHeaders()` client helper).
 - `LIFEOS/VIGIL/adapters/lib/MyPaiAdapters.ts` — Linux MyPAI Vigil adapter helpers querying Principal Gateway `GET :22085/v1/mypai` (`mypai.target` 15 units) and read-only `GET :22085/v1/workflows/dags?prefix=lifeos-` (Dagu schedules & latest runs) using `PRINCIPAL_GATEWAY_TOKEN`.
 - `LIFEOS/PULSE/modules/lib/DaguWorkflows.ts` — read-only Pulse Workflows v2 projection for `lifeos-*` Dagu DAGs via Gateway `GET /v1/workflows/dags?prefix=lifeos-` (`inventory`, `summary`, `activity`, `live`, and HTTP `403` read-only write guard).
+- `LIFEOS/TOOLS/BioFeedback.ts` — WellTrack-compatible Body/Pain journal (`$LIFEOS_CWD/USER/STATE/body.jsonl` + derived `body-current.json`, `05:00` day boundary, `0–5` intensity scale with explicit `0 Pain-Free` distinct from no entry, all 43 canonical front/back `body_part` IDs, lossless `export-welltrack`) and on-demand A2UI `a2ui/0.8` `principal-ask` check-in CLI (`checkin`) that delegates Mind/Mood (`-3..+3`, no zero) strictly to `State.ts`.
+- `skills/BioFeedback/SKILL.md` — host-owned `(Bio)-Feedback` LifeOS skill documenting unified Mind/Mood + WellTrack Body/Pain capture, English UI labels, and A2UI check-in triggers.
 
 ### Hooks (3 shadowed stock files — down from 4)
 

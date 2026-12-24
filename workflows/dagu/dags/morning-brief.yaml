@@ -1,0 +1,77 @@
+description: "Scheduled 08:30 conversational Morning Brief gathering deterministic PIM, State/BioFeedback, and Work Board ideas into session:principal-chat"
+schedule: "30 8 * * *"
+catchup_window: "12h"
+overlap_policy: "latest"
+queue: exec-local
+worker_selector:
+  lane: local
+  lifeos: "true"
+  tier: exec
+
+steps:
+  - name: fetch_pim_context
+    description: "Deterministically render detailed PIM recap via local-pim recap (0 LLM)"
+    timeout_sec: 45
+    run: |
+      set -euo pipefail
+      if command -v local-pim >/dev/null 2>&1; then
+          local-pim recap --style detailed --mail-limit 10 || true
+      fi
+    output: PIM_CONTEXT
+
+  - name: fetch_state_and_ideas
+    description: "Deterministically gather Mind (State.ts), Body (BioFeedback.ts), and pending Work Board ideas (0 LLM)"
+    timeout_sec: 45
+    run: |
+      set -euo pipefail
+      MIND_JSON="{}"
+      if [[ -f "${LIFEOS_DIR}/TOOLS/State.ts" ]]; then
+          MIND_JSON=$(bun run "${LIFEOS_DIR}/TOOLS/State.ts" current --json 2>/dev/null || echo "{}")
+      fi
+      BODY_JSON="{}"
+      if [[ -f "${LIFEOS_DIR}/TOOLS/BioFeedback.ts" ]]; then
+          BODY_JSON=$(bun run "${LIFEOS_DIR}/TOOLS/BioFeedback.ts" current --json 2>/dev/null || echo "{}")
+      fi
+      IDEAS=$(board-stage list-ideas --gateway-url "${consts.PRINCIPAL_GATEWAY}" 2>/dev/null || true)
+      printf '### Mind State (State.ts)\n```json\n%s\n```\n\n### Body State (BioFeedback.ts)\n```json\n%s\n```\n' "${MIND_JSON}" "${BODY_JSON}"
+      if [[ -n "${IDEAS}" ]]; then
+          printf '\n%s\n' "${IDEAS}"
+      fi
+    output: STATE_AND_IDEAS
+
+  - name: open_morning_conversation
+    depends:
+      - fetch_pim_context
+      - fetch_state_and_ideas
+    description: "Post assembled Morning Brief bundle and prompt SSOT to session:principal-chat (POST /v1/chat/turns)"
+    timeout_sec: 180
+    run: |
+      set -euo pipefail
+      export MORNING_PIM="${PIM_CONTEXT:-}"
+      export MORNING_STATE="${STATE_AND_IDEAS:-}"
+      export GATEWAY_URL="${consts.PRINCIPAL_GATEWAY}"
+      python3 -c '
+      import json, os, pathlib, urllib.request
+      prompt_path = pathlib.Path.home() / ".omp" / "agent" / "prompts" / "morning-brief.md"
+      prompt = prompt_path.read_text(encoding="utf-8").strip() if prompt_path.is_file() else "Open the Morning Brief warmly."
+      parts = [prompt, "---", "## Pre-Assembled Local Context"]
+      if os.environ.get("MORNING_PIM", "").strip():
+          parts.append("### PIM Recap\n" + os.environ["MORNING_PIM"].strip())
+      if os.environ.get("MORNING_STATE", "").strip():
+          parts.append(os.environ["MORNING_STATE"].strip())
+      payload = json.dumps({
+          "text": "\n\n".join(parts),
+          "source_channel": "ui",
+          "source": "workflow:morning-brief",
+          "mode": "prompt",
+      }).encode("utf-8")
+      headers = {
+          "Content-Type": "application/json",
+          "Authorization": "Bearer " + os.environ.get("PRINCIPAL_GATEWAY_TOKEN", ""),
+          "X-MyPAI-Caller-Source": "workflow:morning-brief",
+          "X-MyPAI-Caller-Type": "workflow",
+      }
+      req = urllib.request.Request(os.environ["GATEWAY_URL"].rstrip("/") + "/v1/chat/turns", data=payload, headers=headers, method="POST")
+      with urllib.request.urlopen(req, timeout=150) as resp:
+          print(resp.read().decode("utf-8", errors="replace"))
+      '

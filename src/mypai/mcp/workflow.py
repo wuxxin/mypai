@@ -50,7 +50,7 @@ TOOL_EXAMPLES: dict[str, str] = {
     "dagu_read": 'Example: {"target": "dags"} or {"target": "runs", "name": "morning-brief"}',
     "dagu_change": 'Example: {"type": "upsert_dag", "mode": "preview", "name": "daily-check", "spec": "steps:\\n  - name: ping\\n    command: echo ok"}',
     "dagu_execute": 'Example: {"action": "start", "name": "morning-brief", "wait": false}',
-    "dagu_watch": 'Example: {"target": "run", "name": "daily-digest", "dagRunId": "<run_id>", "waitTimeoutSeconds": 60}',
+    "dagu_watch": 'Example: {"target": "run", "name": "morning-brief", "dagRunId": "<run_id>", "waitTimeoutSeconds": 60}',
 }
 
 _CLOUD_PRIVACY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -112,7 +112,8 @@ _CLOUD_BLOCKED_QUEUES: frozenset[str] = frozenset(
 )
 _CLOUD_BLOCKED_EXACT_DAGS: frozenset[str] = frozenset(
     {
-        "daily-digest",
+        "morning-brief",
+        "evening-review",
         "weekly-review",
         "monthly-review",
         "ship-serial",

@@ -118,7 +118,7 @@ def test_workflow_mcp_role_tier_limited() -> None:
     for idx, (tool, args) in enumerate(
         [
             ("dagu_read", {"target": "dags"}),
-            ("dagu_watch", {"target": "run", "name": "daily-digest", "dagRunId": "r1"}),
+            ("dagu_watch", {"target": "run", "name": "morning-brief", "dagRunId": "r1"}),
         ],
         start=1,
     ):
@@ -129,7 +129,7 @@ def test_workflow_mcp_role_tier_limited() -> None:
     # Execute and change blocked before HTTP dispatch
     for idx, (tool, args) in enumerate(
         [
-            ("dagu_execute", {"action": "start", "name": "daily-digest"}),
+            ("dagu_execute", {"action": "start", "name": "morning-brief"}),
             (
                 "dagu_change",
                 {"type": "upsert_dag", "mode": "preview", "name": "x", "spec": "steps: []"},
@@ -153,7 +153,7 @@ def test_workflow_mcp_role_tier_peer() -> None:
     # Named non-admin DAG execute allowed
     resp = json.loads(
         proxy.forward_line(
-            _rpc_call(1, "dagu_execute", {"action": "start", "name": "daily-digest"})
+            _rpc_call(1, "dagu_execute", {"action": "start", "name": "morning-brief"})
         )[0]
     )
     assert resp["result"].get("isError") is not True
@@ -471,7 +471,14 @@ def test_workflow_mcp_role_tier_coordinator_and_admin() -> None:
             "dagu_execute",
             {
                 "action": "start",
-                "dagName": "daily-digest",
+                "dagName": "morning-brief",
+            },
+        ),
+        (
+            "dagu_execute",
+            {
+                "action": "start",
+                "dagName": "evening-review",
             },
         ),
         (

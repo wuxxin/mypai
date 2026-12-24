@@ -127,8 +127,9 @@ def _steps_by_key(doc: dict[str, Any]) -> dict[str, dict[str, Any]]:
 
 def test_all_dagu_yaml_files_valid_and_free_of_retired_refs() -> None:
     yaml_paths = _all_yaml_paths()
-    assert len(yaml_paths) >= 23, "Expected config.yaml, base.yaml, and 21 DAG definitions"
+    assert len(yaml_paths) >= 24, "Expected config.yaml, base.yaml, and 22 DAG definitions"
     assert not (DAGS_DIR / "work-board-pipeline.yaml").exists()
+    assert not (DAGS_DIR / "daily-digest.yaml").exists()
 
     for path in yaml_paths:
         text = path.read_text(encoding="utf-8")
@@ -194,12 +195,39 @@ def test_no_redundant_lifeos_env_or_general_failure_handlers() -> None:
 
 
 def test_pim_dags_use_consolidated_clis_without_long_inline_python() -> None:
-    digest = (DAGS_DIR / "daily-digest.yaml").read_text(encoding="utf-8")
-
-    assert "local-pim recap" in digest
-    assert "principal-inform --from-dagu" in digest
+    assert not (DAGS_DIR / "daily-digest.yaml").exists()
     assert not (DAGS_DIR / "morning-review.yaml").exists()
-    assert not (DAGS_DIR / "evening-review.yaml").exists()
+
+    morning_path = DAGS_DIR / "morning-brief.yaml"
+    evening_path = DAGS_DIR / "evening-review.yaml"
+    assert morning_path.is_file()
+    assert evening_path.is_file()
+
+    morning_doc = _load_yaml(morning_path)
+    morning_text = morning_path.read_text(encoding="utf-8")
+    assert morning_doc.get("schedule") == "30 8 * * *"
+    assert morning_doc.get("queue") == "exec-local"
+    assert (morning_doc.get("worker_selector") or {}).get("lifeos") == "true"
+    assert "local-pim recap --style detailed" in morning_text
+    assert "State.ts" in morning_text
+    assert "BioFeedback.ts" in morning_text
+    assert "board-stage list-ideas" in morning_text
+    assert "/v1/chat/turns" in morning_text
+    assert "workflow:morning-brief" in morning_text
+    assert "--lane" not in morning_text
+
+    evening_doc = _load_yaml(evening_path)
+    evening_text = evening_path.read_text(encoding="utf-8")
+    assert evening_doc.get("schedule") == "30 21 * * *"
+    assert evening_doc.get("queue") == "exec-local"
+    assert (evening_doc.get("worker_selector") or {}).get("lifeos") == "true"
+    assert "local-pim recap --style compact" in evening_text
+    assert "State.ts" in evening_text
+    assert "BioFeedback.ts" in evening_text
+    assert "/v1/board/summary" in evening_text
+    assert "/v1/chat/turns" in evening_text
+    assert "workflow:evening-review" in evening_text
+    assert "--lane" not in evening_text
 
     # Assert no DAG embeds a 30+ line inline `python3 -c` script block
     for dag_path in sorted(DAGS_DIR.glob("*.yaml")):
@@ -332,7 +360,8 @@ def test_dagu_cli_validate_and_dry_run_all_workflows(tmp_path: Path) -> None:
         ("build-local.yaml", ["--", "CARD_ID=WK-test", "PLAN_ID=PL-test"]),
         ("verify-local.yaml", ["--", "CARD_ID=WK-test", "PLAN_ID=PL-test"]),
         ("verify-cloud.yaml", ["--", "CARD_ID=WK-test", "PLAN_ID=PL-test"]),
-        ("daily-digest.yaml", []),
+        ("morning-brief.yaml", []),
+        ("evening-review.yaml", []),
         ("lifeos-security-hygiene.yaml", []),
     ]
     for dag_name, extra_args in dry_cases:
