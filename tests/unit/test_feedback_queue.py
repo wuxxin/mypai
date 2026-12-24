@@ -249,14 +249,36 @@ def test_feedback_cli_subcommands_and_promote(
     assert cleared["removed"] == [fb_id]
 
 
-def test_private_path_cue_guard_blocks_promote(tmp_path: Path) -> None:
-    assert contains_private_path_cue("Check ~/agent-private/lifeos/USER/STATE")
+def test_private_path_cue_guard_blocks_store_and_promote(tmp_path: Path) -> None:
+    for marker in (
+        "Check ~/agent-private/lifeos/USER/STATE",
+        "Read USER/profile.md",
+        "Inspect MEMORY/notes.md",
+        "Check PIM/calendar.ics",
+        "Inspect $LIFEOS_DIR/TOOLS",
+        "Read MoodProtocol.md here",
+    ):
+        assert contains_private_path_cue(marker), marker
     assert not contains_private_path_cue("Align 24h/7d/30d buttons on #/sessions")
 
     queue = FeedbackQueue(tmp_path / "ui-feedback")
-    item = queue.add_item(title="Leaky wish", note="Read MoodProtocol.md here")
+    # 1. Centrally blocked on add_item (title, note, route, annotation label)
     with pytest.raises(ValueError, match="private LifeOS path"):
-        queue.promote_item(item.id, dry_run=True)
+        queue.add_item(title="Leaky wish", note="Read MoodProtocol.md here")
+    with pytest.raises(ValueError, match="private LifeOS path"):
+        queue.add_item(title="Clean title", route="/USER/STATE/log.jsonl")
+
+    # 2. Centrally blocked on annotate_item
+    clean = queue.add_item(title="Clean wish", note="Fix button padding")
+    with pytest.raises(ValueError, match="private LifeOS path"):
+        queue.annotate_item(clean.id, note="Check MEMORY/notes.md")
+
+    # 3. Defense-in-depth: tampered items.json entry is still blocked on promote_item
+    raw = json.loads(queue.items_path.read_text(encoding="utf-8"))
+    raw["items"][0]["note"] = "Read MoodProtocol.md here"
+    queue.items_path.write_text(json.dumps(raw), encoding="utf-8")
+    with pytest.raises(ValueError, match="private LifeOS path"):
+        queue.promote_item(clean.id, dry_run=True)
 
 
 def test_gateway_config_and_phase19_schemas_and_prompts() -> None:

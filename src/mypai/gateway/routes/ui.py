@@ -252,9 +252,13 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
         state_dir = getattr(reader, "state_dir", ctx.config.biofeedback.state_dir)
         ok, detail = await spawn_biofeedback_checkin(source="ui", state_dir=state_dir)
         if not ok:
+            lowered = detail.lower()
+            err_status = (
+                409 if "already in progress" in lowered else (429 if "recently" in lowered else 503)
+            )
             return JSONResponse(
                 {"ok": False, "triggered": False, "error": detail},
-                status_code=503,
+                status_code=err_status,
                 headers=NO_STORE_HEADERS,
             )
         if ctx.presence is not None:

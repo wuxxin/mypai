@@ -1027,7 +1027,10 @@ class BaseRpcSession:
         if self._db is None or not hasattr(self._db, "upsert_turn_telemetry"):
             return call_id
         try:
-            svc = TurnTelemetryService(self._db, event_bus=self._event_bus)
+            retention_days = getattr(getattr(self._cfg, "telemetry", None), "retention_days", 30)
+            svc = TurnTelemetryService(
+                self._db, event_bus=self._event_bus, retention_days=retention_days
+            )
             await svc.upsert_turn(
                 TurnTelemetryUpsertRequest(
                     call_id=call_id,
@@ -1118,7 +1121,10 @@ class BaseRpcSession:
         if self._db is None or not hasattr(self._db, "upsert_turn_telemetry"):
             return duration_ms
         try:
-            svc = TurnTelemetryService(self._db, event_bus=self._event_bus)
+            retention_days = getattr(getattr(self._cfg, "telemetry", None), "retention_days", 30)
+            svc = TurnTelemetryService(
+                self._db, event_bus=self._event_bus, retention_days=retention_days
+            )
             await svc.upsert_turn(
                 TurnTelemetryUpsertRequest(
                     call_id=call_id,

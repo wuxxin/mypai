@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from mypai.gateway.board import build_decision_request
 from mypai.gateway.config import GatewayConfig
+from mypai.gateway.decisions import derive_presence_state
 from mypai.http_clients import (
     DAGU_STATUS_ABORTED,
     DAGU_STATUS_FAILED,
@@ -301,19 +302,7 @@ class HitlBridge:
                 raise
 
     def _current_presence_state(self) -> str:
-        if self._presence is not None:
-            snap_fn = getattr(self._presence, "snapshot", None)
-            if callable(snap_fn):
-                try:
-                    snap = snap_fn()
-                    if isinstance(snap, dict):
-                        if snap.get("manual_dnd") or snap.get("burst_dnd"):
-                            return "dnd"
-                        if snap.get("desktop_afk") or snap.get("state") == "afk":
-                            return "afk"
-                except Exception:
-                    pass
-        return "active"
+        return derive_presence_state(self._presence)
 
     async def tick(self) -> dict[str, Any]:
         """Poll Dagu for waiting runs, route new HITL steps, and reconcile external UI decisions."""

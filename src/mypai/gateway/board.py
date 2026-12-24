@@ -56,6 +56,7 @@ from mypai.gateway.board_schemas import (
     serialize_evidence_pack,
 )
 from mypai.gateway.config import GatewayConfig
+from mypai.gateway.decisions import derive_presence_state
 from mypai.gateway.ids import (
     PREFIX_EVIDENCE_PACK,
     PREFIX_WORK_CARD,
@@ -498,19 +499,7 @@ class BoardService:
         self._bg_tasks: set[asyncio.Task[Any]] = set()
 
     def _current_presence_state(self) -> str:
-        if self._presence is not None:
-            snap_fn = getattr(self._presence, "snapshot", None)
-            if callable(snap_fn):
-                try:
-                    snap = snap_fn()
-                    if isinstance(snap, dict):
-                        if snap.get("manual_dnd") or snap.get("burst_dnd"):
-                            return "dnd"
-                        if snap.get("desktop_afk") or snap.get("state") == "afk":
-                            return "afk"
-                except Exception:
-                    pass
-        return "active"
+        return derive_presence_state(self._presence)
 
     def set_wake_dispatcher(self, callback: Callable[[], Any] | None) -> None:
         """Register the JIT BoardDispatcher wake hook."""

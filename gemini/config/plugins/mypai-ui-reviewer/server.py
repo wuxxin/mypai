@@ -681,6 +681,15 @@ def create_reviewer_server(
             if item.id in seen:
                 continue
             seen.add(item.id)
+            if (
+                contains_private_path_cue(item.title)
+                or contains_private_path_cue(item.note)
+                or contains_private_path_cue(item.route)
+                or any(contains_private_path_cue(ann.label) for ann in item.annotations)
+            ):
+                raise ToolError(
+                    f"Refusing to flush wish {item.id} containing private LifeOS path cues"
+                )
             if render_annotated and item.image_path:
                 ann_path = render_annotated_png(store, item)
                 if ann_path is not None:

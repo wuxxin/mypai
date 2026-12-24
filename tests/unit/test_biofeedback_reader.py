@@ -389,3 +389,75 @@ def test_biofeedback_http_routes_cookie_only_and_bearer_summary(
     assert r_checkin.json()["ok"] is True
     assert r_checkin.json()["triggered"] is True
     assert spawned == [{"source": "ui", "state_dir": state_dir}]
+
+
+@pytest.mark.asyncio
+async def test_spawn_biofeedback_checkin_single_flight_and_reaping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1 regression: concurrent check-in spawn is bounded (single-flight) and child is reaped."""
+    from mypai.gateway.biofeedback import (
+        reset_biofeedback_checkin_state,
+        spawn_biofeedback_checkin,
+    )
+
+    reset_biofeedback_checkin_state()
+    tools_dir = tmp_path / "lifeos" / "TOOLS"
+    tools_dir.mkdir(parents=True)
+    (tools_dir / "BioFeedback.ts").write_text("// stub\n", encoding="utf-8")
+
+    release = asyncio.Event()
+    waited = asyncio.Event()
+
+    class _FakeProc:
+        def __init__(self, pid: int) -> None:
+            self.pid = pid
+            self.returncode: int | None = None
+
+        async def wait(self) -> int:
+            await release.wait()
+            self.returncode = 0
+            waited.set()
+            return 0
+
+    spawned_pids: list[int] = []
+
+    async def _fake_exec(*_args: Any, **_kwargs: Any) -> Any:
+        proc = _FakeProc(9000 + len(spawned_pids))
+        spawned_pids.append(proc.pid)
+        return proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+    try:
+        ok1, msg1 = await spawn_biofeedback_checkin(
+            source="ui",
+            lifeos_dir=tmp_path / "lifeos",
+            bun_bin="/usr/bin/bun",
+            cooldown_seconds=0.0,
+        )
+        assert ok1 is True and "pid=9000" in msg1
+
+        # Second call while first is still running MUST be rejected single-flight
+        ok2, msg2 = await spawn_biofeedback_checkin(
+            source="ui",
+            lifeos_dir=tmp_path / "lifeos",
+            bun_bin="/usr/bin/bun",
+            cooldown_seconds=0.0,
+        )
+        assert ok2 is False and "already in progress" in msg2.lower()
+        assert len(spawned_pids) == 1
+
+        # Finish first child -> background reaper awaits proc.wait() and unlocks next spawn
+        release.set()
+        await asyncio.wait_for(waited.wait(), timeout=2.0)
+        await asyncio.sleep(0.02)
+
+        ok3, msg3 = await spawn_biofeedback_checkin(
+            source="ui",
+            lifeos_dir=tmp_path / "lifeos",
+            bun_bin="/usr/bin/bun",
+            cooldown_seconds=0.0,
+        )
+        assert ok3 is True and "pid=9001" in msg3
+    finally:
+        reset_biofeedback_checkin_state()

@@ -420,19 +420,26 @@ def voice_routes(
                     status_code=422,
                     headers=NO_STORE_HEADERS,
                 )
-            audio_bytes = await upload.read()
+            max_bytes = ctx.config.max_attachment_bytes
+            chunks: list[bytes] = []
+            total_read = 0
+            while True:
+                chunk = await upload.read(65536)
+                if not chunk:
+                    break
+                total_read += len(chunk)
+                if total_read > max_bytes:
+                    return JSONResponse(
+                        {"error": f"Audio file exceeds max size ({max_bytes} bytes)"},
+                        status_code=413,
+                        headers=NO_STORE_HEADERS,
+                    )
+                chunks.append(chunk)
+            audio_bytes = b"".join(chunks)
             if not audio_bytes:
                 return JSONResponse(
                     {"error": "Uploaded audio file is empty"},
                     status_code=422,
-                    headers=NO_STORE_HEADERS,
-                )
-            if len(audio_bytes) > ctx.config.max_attachment_bytes:
-                return JSONResponse(
-                    {
-                        "error": f"Audio file exceeds max size ({ctx.config.max_attachment_bytes} bytes)"
-                    },
-                    status_code=413,
                     headers=NO_STORE_HEADERS,
                 )
             raw_source = str(form.get("source") or default_source).strip().lower()
@@ -476,6 +483,18 @@ def voice_routes(
             raw_body = await read_json_dict(request)
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400, headers=NO_STORE_HEADERS)
+
+        if "audio_path" in raw_body and raw_body.get("audio_path"):
+            return JSONResponse(
+                {
+                    "error": (
+                        "audio_path is not accepted over HTTP; send transcript, attachment_id, "
+                        "or multipart audio upload"
+                    )
+                },
+                status_code=400,
+                headers=NO_STORE_HEADERS,
+            )
 
         if "source" not in raw_body:
             raw_body = {**raw_body, "source": default_source}

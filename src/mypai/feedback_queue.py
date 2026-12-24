@@ -50,7 +50,11 @@ _IMAGE_REL_RE = re.compile(
 _PRIVATE_PATH_MARKERS: tuple[str, ...] = (
     "agent-private",
     "LIFEOS_CWD",
+    "LIFEOS_DIR",
     "MoodProtocol.md",
+    "USER/",
+    "MEMORY/",
+    "PIM/",
     "USER/STATE",
     "USER/MEMORY",
     "PIM/state",
@@ -72,6 +76,24 @@ def contains_private_path_cue(text: str | None) -> bool:
         return False
     lowered = text.lower()
     return any(marker.lower() in lowered for marker in _PRIVATE_PATH_MARKERS)
+
+
+def assert_no_private_path_cues(
+    *,
+    title: str | None = None,
+    note: str | None = None,
+    route: str | None = None,
+    annotations: list[FeedbackAnnotation] | None = None,
+    action: str = "store",
+) -> None:
+    """Raise ``ValueError`` if any wish field references private LifeOS paths."""
+    fields: list[str | None] = [title, note, route]
+    if annotations:
+        fields.extend(ann.label for ann in annotations)
+    if any(contains_private_path_cue(val) for val in fields):
+        raise ValueError(
+            f"Refusing to {action} wish containing private LifeOS path cues in shared wish queue"
+        )
 
 
 def _utc_now_iso() -> str:
@@ -308,6 +330,13 @@ class FeedbackQueue:
     ) -> FeedbackItem:
         if image_bytes is not None and image_file is not None:
             raise ValueError("Provide either image_bytes or image_file, not both")
+        assert_no_private_path_cues(
+            title=title,
+            note=note,
+            route=route,
+            annotations=annotations,
+            action="add",
+        )
         if image_file is not None:
             src_path = Path(image_file).expanduser()
             if not src_path.is_file():
@@ -378,6 +407,13 @@ class FeedbackQueue:
             updated = current.model_copy(update=updates)
             # Re-validate updated model invariants (e.g. non-empty title)
             validated = FeedbackItem.model_validate(updated.model_dump())
+            assert_no_private_path_cues(
+                title=validated.title,
+                note=validated.note,
+                route=validated.route,
+                annotations=validated.annotations,
+                action="update",
+            )
             store.items[idx] = validated
             self._write_store_unlocked(store)
             return validated
@@ -435,10 +471,13 @@ class FeedbackQueue:
     ) -> tuple[FeedbackItem, dict[str, Any]]:
         """Promote a wish item into a ``non_private`` Work Board idea and stamp ``board_card_id``."""
         item = self.get_item(handle)
-        if contains_private_path_cue(item.title) or contains_private_path_cue(item.note):
-            raise ValueError(
-                "Refusing to promote wish containing private LifeOS path cues to a non_private board card"
-            )
+        assert_no_private_path_cues(
+            title=item.title,
+            note=item.note,
+            route=item.route,
+            annotations=item.annotations,
+            action="promote",
+        )
 
         body_parts: list[str] = []
         if item.note:

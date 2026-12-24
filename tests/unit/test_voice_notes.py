@@ -633,3 +633,61 @@ async def test_inbound_syncthing_processes_all_voice_attachments_and_signal_cue_
 
         await router.stop()
         await vn.stop()
+
+
+def test_http_voice_notes_rejects_audio_path_and_restricts_runtime_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1 regression: HTTP POST /v1/voice-notes refuses audio_path and never exposes desktop-bridge or /tmp."""
+    from starlette.testclient import TestClient
+
+    from mypai.gateway.api import create_http_app
+
+    xdg_dir = tmp_path / "xdg"
+    bridge_dir = xdg_dir / "mypai" / "desktop-bridge"
+    bridge_dir.mkdir(parents=True)
+    secret_tok = bridge_dir / "callback.token"
+    secret_tok.write_text("bridge-secret-token", encoding="utf-8")
+
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(xdg_dir))
+    cfg = GatewayConfig(
+        bearer_token="vn-bearer-tok",
+        inbox_dir=tmp_path / "sig-inbox",
+        attachments_dir=tmp_path / "attachments",
+    )
+    cfg.syncthing.inbox_dir = tmp_path / "sync-inbox"
+    vn = VoiceNoteRouter(
+        cfg,
+        feedback_queue=FeedbackQueue(tmp_path / "fb"),
+        prompts_dir=Path(__file__).resolve().parents[2] / "omp" / "agent" / "prompts",
+    )
+    # desktop-bridge/callback.token MUST NOT be inside allowed audio roots
+    roots = vn._effective_audio_roots()
+    assert not any(secret_tok.resolve().is_relative_to(r) for r in roots)
+    with pytest.raises(PermissionError):
+        vn._resolve_safe_audio_path(str(secret_tok))
+
+    # When XDG_RUNTIME_DIR is unset, /tmp/mypai MUST NOT be added
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    roots_unset = vn._effective_audio_roots()
+    assert Path("/tmp/mypai") not in roots_unset
+    assert Path("/tmp/mypai/dictation") not in roots_unset
+
+    # HTTP POST /v1/voice-notes MUST reject audio_path with 400
+    app = create_http_app(
+        config=cfg,
+        db=cast(Any, _StubDb()),
+        channel=cast(Any, _StubChannel()),
+        approvals=cast(Any, _StubApprovals()),
+        informs=cast(Any, _StubInforms()),
+        probe_external_overview=False,
+    )
+    app.state.voice_notes = vn
+    client = TestClient(app)
+    resp = client.post(
+        "/v1/voice-notes",
+        json={"audio_path": str(secret_tok), "source": "api"},
+        headers={"Authorization": "Bearer vn-bearer-tok"},
+    )
+    assert resp.status_code == 400
+    assert "audio_path" in resp.json()["error"]

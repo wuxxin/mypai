@@ -205,13 +205,14 @@ class VoiceNoteRouter:
         if self._allowed_audio_roots is not None:
             raw_roots = list(self._allowed_audio_roots)
         else:
-            xdg_runtime = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "mypai"
             raw_roots = [
                 self._cfg.inbox_dir,
                 self._cfg.syncthing.inbox_dir,
                 self._cfg.attachments_dir,
-                xdg_runtime,
             ]
+            xdg_runtime_raw = (os.environ.get("XDG_RUNTIME_DIR") or "").strip()
+            if xdg_runtime_raw:
+                raw_roots.append(Path(xdg_runtime_raw) / "mypai" / "dictation")
         resolved: list[Path] = []
         seen: set[Path] = set()
         for root in raw_roots:
@@ -595,10 +596,12 @@ class VoiceNoteRouter:
             )
 
         if classification.route == "wish":
+            raw_route = str(meta["route"]) if isinstance(meta.get("route"), str) else None
             if (
                 contains_private_path_cue(classification.title)
                 or contains_private_path_cue(classification.cleaned_body)
                 or contains_private_path_cue(classification.project_hint)
+                or contains_private_path_cue(raw_route)
             ):
                 await self._log_audit_event(
                     "voice_note_wish_refused",
@@ -629,7 +632,7 @@ class VoiceNoteRouter:
                 note=classification.cleaned_body,
                 source="voice",
                 surface=eff_surface,
-                route=str(meta["route"]) if isinstance(meta.get("route"), str) else None,
+                route=raw_route,
             )
             item_short = short_handle(item.id)
             inform_id = await self._send_quiet_inform(

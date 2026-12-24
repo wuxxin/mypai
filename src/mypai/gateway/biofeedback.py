@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import shutil
+import time
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone, tzinfo
 from pathlib import Path
@@ -800,6 +801,37 @@ def resolve_biofeedback_tool_path(
     return None
 
 
+_CHECKIN_COOLDOWN_SECONDS = 5.0
+_ACTIVE_CHECKIN_PROC: asyncio.subprocess.Process | None = None
+_LAST_CHECKIN_SPAWN_MONO: float = 0.0
+_CHECKIN_REAPER_TASKS: set[asyncio.Task[None]] = set()
+
+
+def reset_biofeedback_checkin_state() -> None:
+    """Reset module-level single-flight check-in tracker (for hermetic unit tests)."""
+    global _ACTIVE_CHECKIN_PROC, _LAST_CHECKIN_SPAWN_MONO
+    _ACTIVE_CHECKIN_PROC = None
+    _LAST_CHECKIN_SPAWN_MONO = 0.0
+    for task in list(_CHECKIN_REAPER_TASKS):
+        if not task.done():
+            task.cancel()
+    _CHECKIN_REAPER_TASKS.clear()
+
+
+async def _reap_checkin_process(proc: asyncio.subprocess.Process) -> None:
+    global _ACTIVE_CHECKIN_PROC
+    try:
+        rc = await proc.wait()
+        log.debug("BioFeedback check-in process exited (pid=%s, rc=%s)", proc.pid, rc)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        log.debug("BioFeedback check-in reaper failed (pid=%s)", proc.pid, exc_info=True)
+    finally:
+        if _ACTIVE_CHECKIN_PROC is proc:
+            _ACTIVE_CHECKIN_PROC = None
+
+
 async def spawn_biofeedback_checkin(
     *,
     source: str = "ui",
@@ -807,8 +839,22 @@ async def spawn_biofeedback_checkin(
     lifeos_cwd: Path | None = None,
     state_dir: Path | None = None,
     bun_bin: str | None = None,
+    cooldown_seconds: float = _CHECKIN_COOLDOWN_SECONDS,
 ) -> tuple[bool, str]:
-    """Trigger local ``BioFeedback.ts checkin`` asynchronously without blocking the HTTP request."""
+    """Trigger local ``BioFeedback.ts checkin`` asynchronously (single-flight + reaped)."""
+    global _ACTIVE_CHECKIN_PROC, _LAST_CHECKIN_SPAWN_MONO
+
+    if _ACTIVE_CHECKIN_PROC is not None and _ACTIVE_CHECKIN_PROC.returncode is None:
+        return False, "Bio-Feedback check-in already in progress"
+
+    now_mono = time.monotonic()
+    if (
+        cooldown_seconds > 0.0
+        and _LAST_CHECKIN_SPAWN_MONO > 0.0
+        and (now_mono - _LAST_CHECKIN_SPAWN_MONO) < cooldown_seconds
+    ):
+        return False, "Bio-Feedback check-in already triggered recently; please wait a moment"
+
     tool_path = resolve_biofeedback_tool_path(lifeos_dir=lifeos_dir, lifeos_cwd=lifeos_cwd)
     if tool_path is None:
         return False, "BioFeedback.ts not found under LIFEOS_DIR or LIFEOS_CWD"
@@ -832,6 +878,14 @@ async def spawn_biofeedback_checkin(
             stderr=asyncio.subprocess.DEVNULL,
             start_new_session=True,
         )
+        _ACTIVE_CHECKIN_PROC = proc
+        _LAST_CHECKIN_SPAWN_MONO = now_mono
+        reaper = asyncio.create_task(
+            _reap_checkin_process(proc),
+            name=f"biofeedback-checkin-reap-{proc.pid}",
+        )
+        _CHECKIN_REAPER_TASKS.add(reaper)
+        reaper.add_done_callback(_CHECKIN_REAPER_TASKS.discard)
         log.info(
             "Spawned async BioFeedback check-in (pid=%s, source=%s)",
             proc.pid,
@@ -852,6 +906,7 @@ __all__ = [
     "compute_welltrack_day",
     "format_pain_level",
     "pain_level_label",
+    "reset_biofeedback_checkin_state",
     "resolve_biofeedback_tool_path",
     "spawn_biofeedback_checkin",
 ]

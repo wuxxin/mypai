@@ -308,8 +308,8 @@ export function parseBoardDedupMeta(item: AttentionItem): BoardDedupAskMetadata 
     confidence: nonEmptyString(meta.confidence),
     source_title: nonEmptyString(meta.source_title),
     target_title: nonEmptyString(meta.target_title),
-    source_scope: parsePrivacyScope(meta.source_scope),
-    target_scope: parsePrivacyScope(meta.target_scope),
+    source_scope: parsePrivacyScope(meta.source_privacy_scope ?? meta.source_scope),
+    target_scope: parsePrivacyScope(meta.target_privacy_scope ?? meta.target_scope),
   };
 }
 
