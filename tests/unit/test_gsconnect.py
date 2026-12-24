@@ -1312,3 +1312,152 @@ async def test_gsconnect_allowlisted_quick_actions_and_path_confinement(tmp_path
     with pytest.raises(GSConnectActionError) as offline_dev:
         await activate_gsconnect_action("tablet_02", action="ping", bus=bus)
     assert offline_dev.value.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_gsconnect_connected_idle_never_false_in_call_vs_real_telephony() -> None:
+    """Phase 18 regression: connected/active idle phone payloads never trigger false IN CALL."""
+    # 1. _TALKING_STATES strictly excludes generic device 'connected' and 'active' tokens
+    assert "connected" not in gs_mod._TALKING_STATES
+    assert "active" not in gs_mod._TALKING_STATES
+    assert gs_mod._TALKING_STATES == frozenset(
+        {"talking", "answered", "in_call", "in-call", "incall", "offhook"}
+    )
+
+    # 2. Connected-idle payloads, bare booleans, and generic active/connected dicts stay 'idle'
+    idle_payloads: list[Any] = [
+        True,
+        False,
+        "connected",
+        "active",
+        "Connected",
+        "ACTIVE",
+        "idle",
+        "missedCall",
+        {"connected": True, "active": True},
+        {"Connected": Variant("b", True), "Active": Variant("b", True)},
+        {"active": True, "call_id": "stale"},
+        {"state": "connected", "enabled": True},
+        {"State": Variant("s", "active")},
+        {"call_state": "connected"},
+        {"telephony_event": "active"},
+        (True, "b", [Variant("b", True)]),
+        (True, "(ss)", [Variant("(ss)", ["connected", "phone"])]),
+        (True, "(ss)", [Variant("(ss)", ["active", "phone"])]),
+        (True,),
+        (True, "connected", "c-1"),
+        (True, "idle", "c-2"),
+    ]
+    for payload in idle_payloads:
+        assert parse_telephony_state(payload) == ("idle", None), f"False IN CALL for {payload!r}"
+
+    # 3. Device interface properties with Connected/Active/Reachable stay idle
+    assert parse_telephony_from_interfaces(
+        {
+            GSCONNECT_DEVICE_INTERFACE: {
+                "Connected": Variant("b", True),
+                "Active": Variant("b", True),
+                "Reachable": Variant("b", True),
+                "Paired": Variant("b", True),
+            }
+        }
+    ) == ("idle", None)
+
+    # 4. Explicit call-event keys & tokens still detect ringing and talking accurately
+    assert parse_telephony_state("ringing") == ("ringing", None)
+    assert parse_telephony_state("incoming") == ("ringing", None)
+    assert parse_telephony_state("talking") == ("talking", None)
+    assert parse_telephony_state("answered") == ("talking", None)
+    assert parse_telephony_state("in_call") == ("talking", None)
+    assert parse_telephony_state("in-call") == ("talking", None)
+    assert parse_telephony_state("offhook") == ("talking", None)
+    assert parse_telephony_state({"call_state": "ringing", "call_id": "c-1"}) == ("ringing", "c-1")
+    assert parse_telephony_state({"telephony_event": "talking", "number": "+49123"}) == (
+        "talking",
+        "+49123",
+    )
+    assert parse_telephony_state({"talking": True, "call_id": "c-2"}) == ("talking", "c-2")
+    assert parse_telephony_state({"ringing": True, "call_id": "c-3"}) == ("ringing", "c-3")
+    assert parse_telephony_state({"in_call": True}) == ("talking", None)
+    assert parse_telephony_state({"phone_call_active": True, "call_id": "c-4"}) == (
+        "talking",
+        "c-4",
+    )
+    assert parse_telephony_state((True, "talking", "c-5")) == ("talking", "c-5")
+
+    # 5. End-to-end GSConnectMonitor with a connected idle phone returning bare bool Describe('telephony')
+    path_phone = f"{GSCONNECT_OBJECT_PATH}/Device/phone_idle"
+    bus = _EventFakeSessionBus(
+        managed_objects={
+            path_phone: _device_entry(
+                dev_id="phone_idle", name="Pixel 9", dev_type="phone", connected=True
+            )
+        },
+        battery_by_path={path_phone: _battery_action(charging=False, level=88)},
+        telephony_by_path={
+            path_phone: (True, "b", [Variant("b", True)]),
+        },
+    )
+    monitor = GSConnectMonitor()
+    await monitor.start(bus=bus)
+    assert monitor.snapshot.available is True
+    assert monitor.snapshot.lan_reachable is True
+    assert monitor.snapshot.phone_call_active is False
+    assert monitor.snapshot.call_state == "idle"
+    assert monitor.snapshot.call_id is None
+
+    # Generic Active/Connected signal on Telephony interface stays idle
+    bus.emit_signal(
+        SimpleNamespace(
+            message_type=MessageType.SIGNAL,
+            interface=PROPERTIES_INTERFACE,
+            member="PropertiesChanged",
+            path=path_phone,
+            body=[
+                GSCONNECT_TELEPHONY_INTERFACE,
+                {"Active": Variant("b", True), "Connected": Variant("b", True)},
+                [],
+            ],
+        )
+    )
+    await asyncio.sleep(0.02)
+    assert monitor.snapshot.phone_call_active is False
+    assert monitor.snapshot.call_state == "idle"
+
+    # Real ringing -> talking -> idle transitions work cleanly
+    bus.emit_signal(
+        SimpleNamespace(
+            message_type=MessageType.SIGNAL,
+            interface=PROPERTIES_INTERFACE,
+            member="PropertiesChanged",
+            path=path_phone,
+            body=[
+                GSCONNECT_TELEPHONY_INTERFACE,
+                {"CallState": Variant("s", "ringing"), "CallId": Variant("s", "real-call-1")},
+                [],
+            ],
+        )
+    )
+    await asyncio.sleep(0.02)
+    assert monitor.snapshot.phone_call_active is True
+    assert monitor.snapshot.call_state == "ringing"
+    assert monitor.snapshot.call_id == "real-call-1"
+
+    bus.emit_signal(
+        SimpleNamespace(
+            message_type=MessageType.SIGNAL,
+            interface=PROPERTIES_INTERFACE,
+            member="PropertiesChanged",
+            path=path_phone,
+            body=[
+                GSCONNECT_TELEPHONY_INTERFACE,
+                {"CallState": Variant("s", "talking"), "CallId": Variant("s", "real-call-1")},
+                [],
+            ],
+        )
+    )
+    await asyncio.sleep(0.02)
+    assert monitor.snapshot.phone_call_active is True
+    assert monitor.snapshot.call_state == "talking"
+
+    await monitor.stop()

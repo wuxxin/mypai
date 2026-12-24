@@ -72,7 +72,26 @@ _SERVICE_ABSENT_ERRORS: frozenset[str] = frozenset(
 
 _RINGING_STATES: frozenset[str] = frozenset({"ringing", "incoming", "incoming_call"})
 _TALKING_STATES: frozenset[str] = frozenset(
-    {"talking", "answered", "active", "in_call", "in-call", "incall", "offhook", "connected"}
+    {"talking", "answered", "in_call", "in-call", "incall", "offhook"}
+)
+_EXPLICIT_DEVICE_TELEPHONY_KEYS: frozenset[str] = frozenset(
+    {
+        "CallState",
+        "call_state",
+        "callState",
+        "TelephonyEvent",
+        "telephony_event",
+        "PhoneCallActive",
+        "phone_call_active",
+        "InCall",
+        "in_call",
+        "Talking",
+        "talking",
+        "Ringing",
+        "ringing",
+        "CallId",
+        "call_id",
+    }
 )
 
 __all__ = [
@@ -577,13 +596,12 @@ def parse_telephony_state(raw: Any) -> tuple[CallState, str | None]:
     """Normalize GSConnect telephony state from D-Bus properties or ``org.gtk.Actions`` variants.
 
     Returns ``(call_state, call_id)`` where ``call_state`` is ``idle | ringing | talking``.
+    Requires explicit call-event tokens/keys rather than generic device ``active``/``connected``
+    booleans so idle connected phones never trigger false ``IN CALL`` status.
     """
     unwrapped = _unwrap_variant(raw)
-    if unwrapped is None:
+    if unwrapped is None or isinstance(unwrapped, bool):
         return "idle", None
-
-    if isinstance(unwrapped, bool):
-        return ("talking", None) if unwrapped else ("idle", None)
 
     if isinstance(unwrapped, str):
         norm = unwrapped.strip().lower()
@@ -616,12 +634,10 @@ def parse_telephony_state(raw: Any) -> tuple[CallState, str | None]:
             "call_state",
             "CallState",
             "callState",
-            "event",
-            "Event",
             "telephony_event",
             "TelephonyEvent",
-            "state",
-            "State",
+            "event",
+            "Event",
         ):
             if key in unwrapped:
                 state, nested_id = parse_telephony_state(unwrapped[key])
@@ -629,7 +645,7 @@ def parse_telephony_state(raw: Any) -> tuple[CallState, str | None]:
                     return "idle", None
                 return state, call_id or nested_id
 
-        # Boolean fallback keys
+        # Explicit call boolean keys only (never generic device active/connected/enabled flags)
         if bool(_unwrap_variant(unwrapped.get("talking") or unwrapped.get("Talking"))):
             return "talking", call_id
         if bool(_unwrap_variant(unwrapped.get("ringing") or unwrapped.get("Ringing"))):
@@ -639,8 +655,6 @@ def parse_telephony_state(raw: Any) -> tuple[CallState, str | None]:
             "PhoneCallActive",
             "in_call",
             "InCall",
-            "active",
-            "Active",
         ):
             if key in unwrapped:
                 if bool(_unwrap_variant(unwrapped[key])):
@@ -666,7 +680,7 @@ def parse_telephony_state(raw: Any) -> tuple[CallState, str | None]:
                 return "idle", None
             return parse_telephony_state(raw_states[0])
 
-        # Direct tuple such as (event, call_id) or (active, event, call_id)
+        # Direct tuple such as (event, call_id) or (enabled_flag, event, call_id)
         first = _unwrap_variant(unwrapped[0])
         if isinstance(first, str):
             state, nested_id = parse_telephony_state(first)
@@ -675,14 +689,13 @@ def parse_telephony_state(raw: Any) -> tuple[CallState, str | None]:
             second_id = _clean_optional_str(unwrapped[1]) if len(unwrapped) >= 2 else None
             return state, second_id or nested_id
         if isinstance(first, bool):
-            if not first:
+            if not first or len(unwrapped) < 2:
                 return "idle", None
-            if len(unwrapped) >= 2:
-                state, nested_id = parse_telephony_state(unwrapped[1])
-                eff_state: CallState = state if state != "idle" else "talking"
-                third_id = _clean_optional_str(unwrapped[2]) if len(unwrapped) >= 3 else None
-                return eff_state, third_id or nested_id
-            return "talking", None
+            state, nested_id = parse_telephony_state(unwrapped[1])
+            if state == "idle":
+                return "idle", None
+            third_id = _clean_optional_str(unwrapped[2]) if len(unwrapped) >= 3 else None
+            return state, third_id or nested_id
 
     return "idle", None
 
@@ -707,18 +720,7 @@ def parse_telephony_from_interfaces(interfaces: dict[str, Any]) -> tuple[CallSta
     dev_props = interfaces.get(GSCONNECT_DEVICE_INTERFACE)
     if isinstance(dev_props, dict):
         telephony_keys = {
-            k: v
-            for k, v in dev_props.items()
-            if k
-            in (
-                "CallState",
-                "call_state",
-                "TelephonyEvent",
-                "PhoneCallActive",
-                "phone_call_active",
-                "CallId",
-                "call_id",
-            )
+            k: v for k, v in dev_props.items() if k in _EXPLICIT_DEVICE_TELEPHONY_KEYS
         }
         if telephony_keys:
             return parse_telephony_state(telephony_keys)
@@ -1501,20 +1503,9 @@ class GSConnectMonitor:
             if "Paired" in changed_props:
                 dev["paired"] = bool(_unwrap_variant(changed_props["Paired"]))
 
-            # Also check inline telephony properties if exposed on Device interface
+            # Also check explicit inline telephony properties if exposed on Device interface
             tel_subset = {
-                k: v
-                for k, v in changed_props.items()
-                if k
-                in (
-                    "CallState",
-                    "call_state",
-                    "TelephonyEvent",
-                    "PhoneCallActive",
-                    "phone_call_active",
-                    "CallId",
-                    "call_id",
-                )
+                k: v for k, v in changed_props.items() if k in _EXPLICIT_DEVICE_TELEPHONY_KEYS
             }
             if tel_subset:
                 st, cid = parse_telephony_state(tel_subset)
