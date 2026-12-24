@@ -5,13 +5,18 @@ from __future__ import annotations
 import json
 import logging
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
 from mypai.gateway.ids import new_call_id, short_handle
-from mypai.gateway.schemas import CallerType
+from mypai.gateway.schemas import (
+    CallerType,
+    TelemetrySummaryRange,
+    TelemetrySummaryResponse,
+    TelemetryUsageBucket,
+)
 from mypai.rpc.process import iso_utc
 
 if TYPE_CHECKING:
@@ -23,7 +28,13 @@ log = logging.getLogger(__name__)
 TurnTelemetryLane = Literal["local", "cloud"]
 TurnTelemetryStatus = Literal["running", "done", "error", "cancelled"]
 
+DEFAULT_TURN_TELEMETRY_RETENTION_DAYS: int = 30
 DEFAULT_STALE_RUNNING_TELEMETRY_SECONDS: int = 900
+TELEMETRY_SUMMARY_RANGES: dict[TelemetrySummaryRange, timedelta] = {
+    "24h": timedelta(hours=24),
+    "7d": timedelta(days=7),
+    "30d": timedelta(days=30),
+}
 STALE_RUNNING_TELEMETRY_ERROR_SUMMARY = (
     "Reaped stale running turn (process exited without finishing)"
 )
@@ -104,7 +115,7 @@ class TurnTelemetryUpsertRequest(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
     started_at: datetime | None = None
     finished_at: datetime | None = None
-    ttl_days: int = Field(default=7, ge=1, le=90)
+    ttl_days: int | None = Field(default=None, ge=1, le=365)
 
     @field_validator(
         "call_id",
@@ -308,6 +319,305 @@ def compute_finished_agents(
     return finished
 
 
+def _normalize_harness(
+    harness_call: Any,
+    runner: Any,
+    caller_type: Any,
+) -> tuple[str, str]:
+    raw = (
+        _clean_optional_str(harness_call)
+        or _clean_optional_str(runner)
+        or _clean_optional_str(caller_type)
+        or "unknown"
+    )
+    first_tok = raw.split()[0]
+    prefix = first_tok.split(":", 1)[0].strip().lower() or "unknown"
+    if prefix in ("agy", "antigravity", "agy-call"):
+        return "agy", "Antigravity (agy)"
+    if prefix == "lifeos":
+        return "lifeos", "LifeOS (omp)"
+    if prefix in ("omp", "omp-call", "omp-rpc"):
+        return "omp", "Oh-My-Pi (omp)"
+    if prefix == "llm-call":
+        return "llm-call", "llm-call"
+    return prefix, prefix
+
+
+def _merge_lane(
+    existing: Literal["local", "cloud", "mixed"] | None,
+    raw_lane: Any,
+) -> Literal["local", "cloud", "mixed"] | None:
+    cleaned = (_clean_optional_str(raw_lane) or "").lower()
+    if cleaned not in ("local", "cloud"):
+        return existing
+    if existing is None:
+        return cleaned
+    if existing == cleaned or existing == "mixed":
+        return existing
+    return "mixed"
+
+
+def _nonneg_int(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0
+    return max(0, int(value))
+
+
+def _nonneg_float(value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0.0
+    return max(0.0, float(value))
+
+
+def _new_acc(key: str, label: str) -> dict[str, Any]:
+    return {
+        "key": key,
+        "label": label,
+        "lane": None,
+        "turns": 0,
+        "input_tokens": 0,
+        "cached_input_tokens": 0,
+        "output_tokens": 0,
+        "cost_usd": 0.0,
+        "duration_ms_sum": 0,
+        "duration_count": 0,
+    }
+
+
+def _add_to_acc(
+    acc: dict[str, Any],
+    *,
+    lane: Any,
+    turns: int,
+    in_tok: int,
+    cached_tok: int,
+    out_tok: int,
+    cost_usd: float,
+    dur_sum: int,
+    dur_count: int,
+) -> None:
+    acc["lane"] = _merge_lane(acc["lane"], lane)
+    acc["turns"] += turns
+    acc["input_tokens"] += in_tok
+    acc["cached_input_tokens"] += cached_tok
+    acc["output_tokens"] += out_tok
+    acc["cost_usd"] += cost_usd
+    acc["duration_ms_sum"] += dur_sum
+    acc["duration_count"] += dur_count
+
+
+def _bucket_from_acc(
+    acc: dict[str, Any],
+    *,
+    level: Literal["harness", "model", "agent"],
+    children: list[TelemetryUsageBucket] | None = None,
+) -> TelemetryUsageBucket:
+    total_tokens = int(acc["input_tokens"]) + int(acc["output_tokens"])
+    avg_dur = (
+        round(float(acc["duration_ms_sum"]) / float(acc["duration_count"]), 2)
+        if acc["duration_count"] > 0
+        else None
+    )
+    return TelemetryUsageBucket(
+        key=str(acc["key"]),
+        label=str(acc["label"]),
+        level=level,
+        lane=acc["lane"],
+        turns=int(acc["turns"]),
+        input_tokens=int(acc["input_tokens"]),
+        cached_input_tokens=int(acc["cached_input_tokens"]),
+        output_tokens=int(acc["output_tokens"]),
+        total_tokens=total_tokens,
+        cost_usd=round(float(acc["cost_usd"]), 6),
+        avg_duration_ms=avg_dur,
+        children=list(children or []),
+    )
+
+
+def aggregate_telemetry_summary(
+    rows: list[dict[str, Any]],
+    *,
+    range_key: TelemetrySummaryRange,
+    retention_days: int,
+    since: datetime,
+    is_pre_aggregated: bool = False,
+) -> TelemetrySummaryResponse:
+    """Aggregate raw or SQL-grouped telemetry rows into a hierarchical ``TelemetrySummaryResponse``."""
+    total_turns = 0
+    success_turns = 0
+    local_turns = 0
+    total_in = 0
+    total_cached = 0
+    total_out = 0
+    total_cost = 0.0
+    total_dur_sum = 0
+    total_dur_count = 0
+
+    harnesses: dict[str, dict[str, Any]] = {}
+    models_by_harness: dict[str, dict[str, dict[str, Any]]] = {}
+    agents_by_hm: dict[tuple[str, str], dict[str, dict[str, Any]]] = {}
+
+    for row in rows:
+        if is_pre_aggregated:
+            h_key, h_label = _normalize_harness(
+                row.get("harness"),
+                row.get("runner"),
+                row.get("caller_type"),
+            )
+            model_name = _clean_optional_str(row.get("model")) or "unknown"
+            agent_name = _clean_optional_str(row.get("agent")) or "unknown"
+            lane_raw = _clean_optional_str(row.get("lane"))
+            turns = _nonneg_int(row.get("turns"))
+            succ = _nonneg_int(row.get("success_turns"))
+            in_tok = _nonneg_int(row.get("input_tokens"))
+            cached_tok = _nonneg_int(row.get("cached_input_tokens"))
+            out_tok = _nonneg_int(row.get("output_tokens"))
+            cost = _nonneg_float(row.get("cost_usd"))
+            dur_sum = _nonneg_int(row.get("duration_ms_sum"))
+            dur_count = _nonneg_int(row.get("duration_count"))
+        else:
+            h_key, h_label = _normalize_harness(
+                row.get("harness_call"),
+                row.get("runner"),
+                row.get("caller_type"),
+            )
+            model_name = (
+                _clean_optional_str(row.get("resolved_model"))
+                or _clean_optional_str(row.get("model"))
+                or "unknown"
+            )
+            agent_name = _clean_optional_str(row.get("source")) or "unknown"
+            lane_raw = _clean_optional_str(row.get("lane"))
+            turns = 1
+            st_lower = str(row.get("status") or "").strip().lower()
+            succ = 1 if st_lower in ("done", "completed") else 0
+            in_tok = _nonneg_int(row.get("input_tokens"))
+            cached_tok = _nonneg_int(row.get("cached_input_tokens"))
+            out_tok = _nonneg_int(row.get("output_tokens"))
+            cost = _nonneg_float(row.get("cost_usd"))
+            raw_dur = row.get("duration_ms")
+            if raw_dur is not None and not isinstance(raw_dur, bool):
+                dur_sum = _nonneg_int(raw_dur)
+                dur_count = 1
+            else:
+                dur_sum = 0
+                dur_count = 0
+
+        if turns <= 0:
+            continue
+
+        total_turns += turns
+        success_turns += succ
+        if (lane_raw or "").lower() == "local":
+            local_turns += turns
+        total_in += in_tok
+        total_cached += cached_tok
+        total_out += out_tok
+        total_cost += cost
+        total_dur_sum += dur_sum
+        total_dur_count += dur_count
+
+        h_acc = harnesses.setdefault(h_key, _new_acc(h_key, h_label))
+        _add_to_acc(
+            h_acc,
+            lane=lane_raw,
+            turns=turns,
+            in_tok=in_tok,
+            cached_tok=cached_tok,
+            out_tok=out_tok,
+            cost_usd=cost,
+            dur_sum=dur_sum,
+            dur_count=dur_count,
+        )
+
+        m_map = models_by_harness.setdefault(h_key, {})
+        m_acc = m_map.setdefault(model_name, _new_acc(model_name, model_name))
+        _add_to_acc(
+            m_acc,
+            lane=lane_raw,
+            turns=turns,
+            in_tok=in_tok,
+            cached_tok=cached_tok,
+            out_tok=out_tok,
+            cost_usd=cost,
+            dur_sum=dur_sum,
+            dur_count=dur_count,
+        )
+
+        a_map = agents_by_hm.setdefault((h_key, model_name), {})
+        a_acc = a_map.setdefault(agent_name, _new_acc(agent_name, agent_name))
+        _add_to_acc(
+            a_acc,
+            lane=lane_raw,
+            turns=turns,
+            in_tok=in_tok,
+            cached_tok=cached_tok,
+            out_tok=out_tok,
+            cost_usd=cost,
+            dur_sum=dur_sum,
+            dur_count=dur_count,
+        )
+
+    def _sort_key(bucket: TelemetryUsageBucket) -> tuple[int, int, str]:
+        return (-bucket.total_tokens, -bucket.turns, bucket.key)
+
+    harness_buckets: list[TelemetryUsageBucket] = []
+    for h_key, h_acc in harnesses.items():
+        model_buckets: list[TelemetryUsageBucket] = []
+        for m_key, m_acc in models_by_harness.get(h_key, {}).items():
+            agent_buckets = [
+                _bucket_from_acc(a_acc, level="agent")
+                for a_acc in agents_by_hm.get((h_key, m_key), {}).values()
+            ]
+            agent_buckets.sort(key=_sort_key)
+            model_buckets.append(_bucket_from_acc(m_acc, level="model", children=agent_buckets))
+        model_buckets.sort(key=_sort_key)
+        harness_buckets.append(_bucket_from_acc(h_acc, level="harness", children=model_buckets))
+    harness_buckets.sort(key=_sort_key)
+
+    avg_duration_ms = (
+        round(float(total_dur_sum) / float(total_dur_count), 2) if total_dur_count > 0 else None
+    )
+    local_ratio = round(float(local_turns) / float(total_turns), 4) if total_turns > 0 else 0.0
+
+    return TelemetrySummaryResponse(
+        range=range_key,
+        retention_days=max(1, min(int(retention_days), 365)),
+        since=iso_utc(since),
+        turns=total_turns,
+        success_turns=success_turns,
+        input_tokens=total_in,
+        cached_input_tokens=total_cached,
+        output_tokens=total_out,
+        total_tokens=total_in + total_out,
+        cost_usd=round(total_cost, 6),
+        avg_duration_ms=avg_duration_ms,
+        local_turn_ratio=local_ratio,
+        buckets=harness_buckets,
+    )
+
+
+_TELEMETRY_SUMMARY_SQL = """
+SELECT
+    COALESCE(NULLIF(TRIM(harness_call), ''), NULLIF(TRIM(runner), ''), NULLIF(TRIM(caller_type), ''), 'unknown') AS harness,
+    COALESCE(NULLIF(TRIM(resolved_model), ''), NULLIF(TRIM(model), ''), 'unknown') AS model,
+    COALESCE(NULLIF(TRIM(source), ''), 'unknown') AS agent,
+    COALESCE(NULLIF(TRIM(lane), ''), 'unknown') AS lane,
+    COUNT(*)::bigint AS turns,
+    COUNT(*) FILTER (WHERE status IN ('done', 'completed'))::bigint AS success_turns,
+    COALESCE(SUM(GREATEST(COALESCE(input_tokens, 0), 0)), 0)::bigint AS input_tokens,
+    COALESCE(SUM(GREATEST(COALESCE(cached_input_tokens, 0), 0)), 0)::bigint AS cached_input_tokens,
+    COALESCE(SUM(GREATEST(COALESCE(output_tokens, 0), 0)), 0)::bigint AS output_tokens,
+    COALESCE(SUM(GREATEST(COALESCE(cost_usd, 0), 0)), 0)::double precision AS cost_usd,
+    COALESCE(SUM(GREATEST(COALESCE(duration_ms, 0), 0)) FILTER (WHERE duration_ms IS NOT NULL), 0)::bigint AS duration_ms_sum,
+    COUNT(*) FILTER (WHERE duration_ms IS NOT NULL)::bigint AS duration_count
+FROM principal_turn_telemetry
+WHERE expires_at > now()
+  AND started_at >= $1::timestamptz
+GROUP BY 1, 2, 3, 4
+"""
+
+
 class TurnTelemetryService:
     """Service wrapper over ``principal_turn_telemetry`` DB queries and SSE publishing."""
 
@@ -316,15 +626,22 @@ class TurnTelemetryService:
         db: GatewayDatabase | None,
         *,
         event_bus: UiEventBus | None = None,
+        retention_days: int = DEFAULT_TURN_TELEMETRY_RETENTION_DAYS,
     ) -> None:
         self._db = db
         self._event_bus = event_bus
+        self._retention_days = max(1, min(int(retention_days), 365))
+
+    @property
+    def retention_days(self) -> int:
+        return self._retention_days
 
     async def upsert_turn(self, req: TurnTelemetryUpsertRequest) -> dict[str, Any]:
         if self._db is None or not hasattr(self._db, "upsert_turn_telemetry"):
             raise RuntimeError("Telemetry database not configured")
 
         call_id = req.call_id or new_call_id()
+        eff_ttl_days = req.ttl_days if req.ttl_days is not None else self._retention_days
         row = await self._db.upsert_turn_telemetry(
             call_id=call_id,
             parent_call_id=req.parent_call_id,
@@ -349,7 +666,7 @@ class TurnTelemetryService:
             metadata=req.metadata,
             started_at=req.started_at,
             finished_at=req.finished_at,
-            ttl_days=req.ttl_days,
+            ttl_days=eff_ttl_days,
         )
         serialized = serialize_turn_telemetry(row)
         if self._event_bus is not None:
@@ -384,6 +701,63 @@ class TurnTelemetryService:
             since=_ensure_utc(since),
         )
         return [serialize_turn_telemetry(r) for r in rows]
+
+    async def summarize_turns(
+        self,
+        *,
+        range_key: str = "7d",
+        now: datetime | None = None,
+    ) -> TelemetrySummaryResponse:
+        """Aggregate turn telemetry into ``harness -> model -> agent`` buckets for an allowlisted range."""
+        cleaned_range = range_key.strip().lower()
+        if cleaned_range not in TELEMETRY_SUMMARY_RANGES:
+            raise ValueError(
+                f"Invalid telemetry summary range {range_key!r}; expected one of: 24h, 7d, 30d"
+            )
+        typed_range: TelemetrySummaryRange = (
+            "24h" if cleaned_range == "24h" else ("30d" if cleaned_range == "30d" else "7d")
+        )
+        cur = _ensure_utc(now) or datetime.now(timezone.utc)
+        since = cur - TELEMETRY_SUMMARY_RANGES[typed_range]
+
+        if self._db is None:
+            return aggregate_telemetry_summary(
+                [],
+                range_key=typed_range,
+                retention_days=self._retention_days,
+                since=since,
+            )
+
+        # Prefer parameterized SQL aggregation directly over Postgres pool when available
+        pool = getattr(self._db, "pool", None)
+        fetch_fn = getattr(pool, "fetch", None)
+        if callable(fetch_fn):
+            sql_rows = await fetch_fn(_TELEMETRY_SUMMARY_SQL, since)
+            return aggregate_telemetry_summary(
+                [dict(r) for r in sql_rows],
+                range_key=typed_range,
+                retention_days=self._retention_days,
+                since=since,
+                is_pre_aggregated=True,
+            )
+
+        # Fallback for in-memory stub DBs in unit tests implementing list_turn_telemetry
+        if hasattr(self._db, "list_turn_telemetry"):
+            raw_rows = await self._db.list_turn_telemetry(limit=500, since=since)
+            return aggregate_telemetry_summary(
+                [dict(r) for r in raw_rows],
+                range_key=typed_range,
+                retention_days=self._retention_days,
+                since=since,
+                is_pre_aggregated=False,
+            )
+
+        return aggregate_telemetry_summary(
+            [],
+            range_key=typed_range,
+            retention_days=self._retention_days,
+            since=since,
+        )
 
     async def reap_stale_running(
         self,

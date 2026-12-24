@@ -28,6 +28,7 @@ from mypai.gateway.schemas import (
     AttentionItemResponse,
     AttentionQueueResponse,
     AttentionUrgency,
+    BioFeedbackSummaryResponse,
     DesktopDismissedRequest,
     DesktopPresenceUpdateRequest,
     InformCreateRequest,
@@ -1053,6 +1054,27 @@ def build_principal_io_routes(ctx: GatewayContext) -> list[Route]:
             headers={"Cache-Control": "no-store"},
         )
 
+    async def get_biofeedback_summary(request: Request) -> JSONResponse:
+        """Strictly non-PII (Bio)-Feedback availability/timestamps/staleness for Bearer clients."""
+        reader = (
+            ctx.biofeedback
+            or getattr(request.app.state, "biofeedback", None)
+            or ctx.get_biofeedback_reader()
+        )
+        if reader is None or not hasattr(reader, "summary"):
+            payload = BioFeedbackSummaryResponse()
+        else:
+            raw = reader.summary()
+            payload = (
+                raw
+                if isinstance(raw, BioFeedbackSummaryResponse)
+                else BioFeedbackSummaryResponse.model_validate(raw)
+            )
+        return JSONResponse(
+            payload.model_dump(mode="json"),
+            headers={"Cache-Control": "no-store"},
+        )
+
     async def get_presence(_request: Request) -> JSONResponse:
         if ctx.presence is None:
             return JSONResponse({"error": "Presence state not configured"}, status_code=503)
@@ -1157,6 +1179,7 @@ def build_principal_io_routes(ctx: GatewayContext) -> list[Route]:
         Route("/v1/asks/{ask_id}", cancel_ask, methods=["DELETE"]),
         Route("/v1/desktop/dismissed", desktop_dismissed, methods=["POST"]),
         Route("/v1/pim/summary", get_pim_summary, methods=["GET"]),
+        Route("/v1/biofeedback/summary", get_biofeedback_summary, methods=["GET"]),
         Route("/v1/presence", get_presence, methods=["GET"]),
         Route("/v1/presence/desktop", update_desktop_presence, methods=["POST"]),
         Route("/v1/presence/mobile", update_mobile_presence, methods=["POST"]),

@@ -17,7 +17,7 @@ import os
 import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import httpx
 from pydantic import BaseModel, Field
@@ -85,6 +85,9 @@ DECISION_VERDICT_JSON_SCHEMA: dict[str, Any] = {
 ToolAgentRunner = Callable[[list[str], float], Awaitable[str]]
 
 
+DecisionPresenceValue = DecisionPresenceState | Literal["unknown"]
+
+
 class DecisionRequest(BaseModel):
     """Normalized escalation or review gate request evaluated by ``DecisionEngine``."""
 
@@ -92,7 +95,8 @@ class DecisionRequest(BaseModel):
     source: str
     origin_type: DecisionOriginType
     risk_level: DecisionRiskLevel = "normal"
-    presence_state: DecisionPresenceState = "active"
+    presence_state: DecisionPresenceValue | None = "unknown"
+    presence_stale: bool = False
     title: str = ""
     summary: str = ""
     dag_name: str | None = None
@@ -132,15 +136,51 @@ class DecisionEvaluation(BaseModel):
     audit_id: str | None = None
 
 
-def derive_presence_state(presence: Any | None) -> DecisionPresenceState:
-    """Map ``PrincipalPresenceState`` to ``'active' | 'afk' | 'dnd'``."""
+def derive_presence_state(presence: Any | None) -> DecisionPresenceValue:
+    """Map ``PrincipalPresenceState`` or snapshot dict to ``'active' | 'afk' | 'dnd' | 'mobile' | 'unknown'``.
+
+    Fails closed to ``'unknown'`` whenever presence is missing, marked stale, or when the
+    desktop bridge is disconnected with no explicit DND/mobile mode — ensuring ``when_presence``
+    policy rules never match stale or unknown presence.
+    """
     if presence is None:
-        return "active"
+        return "unknown"
     try:
+        if isinstance(presence, dict):
+            if presence.get("stale") is True:
+                return "unknown"
+            if (
+                presence.get("manual_dnd")
+                or presence.get("burst_dnd")
+                or presence.get("desktop_dnd")
+                or presence.get("in_silent_hours")
+                or presence.get("routing_mode") == "dnd"
+            ):
+                return "dnd"
+            if presence.get("routing_mode") == "mobile":
+                return "mobile"
+            if presence.get("desktop_bridge_connected") is False:
+                return "unknown"
+            if "desktop_available" in presence:
+                return "active" if bool(presence["desktop_available"]) else "afk"
+            if "desktop_active" in presence:
+                return (
+                    "active"
+                    if (
+                        bool(presence.get("desktop_active"))
+                        and not bool(presence.get("desktop_locked", False))
+                    )
+                    else "afk"
+                )
+            return "unknown"
+
+        if bool(getattr(presence, "stale", False)):
+            return "unknown"
         is_dnd = bool(
             getattr(presence, "manual_dnd", False)
             or getattr(presence, "burst_dnd", False)
             or getattr(presence, "desktop_dnd", False)
+            or getattr(presence, "routing_mode", None) == "dnd"
             or (
                 callable(getattr(presence, "is_in_silent_hours", None))
                 and presence.is_in_silent_hours()
@@ -148,6 +188,10 @@ def derive_presence_state(presence: Any | None) -> DecisionPresenceState:
         )
         if is_dnd:
             return "dnd"
+        if getattr(presence, "routing_mode", None) == "mobile":
+            return "mobile"
+        if not bool(getattr(presence, "desktop_bridge_connected", False)):
+            return "unknown"
         desktop_avail_fn = getattr(presence, "is_desktop_available", None)
         if callable(desktop_avail_fn):
             return "active" if desktop_avail_fn() else "afk"
@@ -157,7 +201,7 @@ def derive_presence_state(presence: Any | None) -> DecisionPresenceState:
             return "active"
         return "afk"
     except Exception:
-        return "active"
+        return "unknown"
 
 
 def _fail_closed_verdict(
@@ -437,11 +481,17 @@ class DecisionEngine:
     def match_policy(
         self,
         req: DecisionRequest,
+        *,
+        presence: Any | None = None,
     ) -> tuple[DecisionPolicyMode, DecisionPolicyRule | None]:
         """Return first-matching ``(effective_mode, rule)`` with hard high-risk safety floor."""
         decisions_cfg = self._cfg.decisions
         if not decisions_cfg.enabled:
             return "human_only", None
+
+        eff_presence: DecisionPresenceValue | None = (
+            derive_presence_state(presence) if presence is not None else req.presence_state
+        )
 
         for rule in decisions_cfg.policies:
             if rule.kind != "*" and rule.kind != req.kind:
@@ -457,8 +507,15 @@ class DecisionEngine:
                 continue
             if req.risk_level not in rule.risk_levels:
                 continue
-            if rule.presence is not None and req.presence_state not in rule.presence:
-                continue
+            if rule.when_presence is not None:
+                # Fail closed: unknown, missing, or stale presence NEVER matches when_presence.
+                if (
+                    req.presence_stale
+                    or eff_presence is None
+                    or eff_presence == "unknown"
+                    or eff_presence not in rule.when_presence
+                ):
+                    continue
 
             mode: DecisionPolicyMode = rule.mode
             # Hard non-overridable Python safety floor: high-risk NEVER runs in delegate mode.
@@ -786,9 +843,14 @@ class DecisionEngine:
             log.warning("Failed to persist decision_audit row %s", audit_id, exc_info=True)
             return None
 
-    async def evaluate(self, req: DecisionRequest) -> DecisionEvaluation:
+    async def evaluate(
+        self,
+        req: DecisionRequest,
+        *,
+        presence: Any | None = None,
+    ) -> DecisionEvaluation:
         """Evaluate *req* against policy, invoke configured judge if applicable, and audit."""
-        policy_mode, rule = self.match_policy(req)
+        policy_mode, rule = self.match_policy(req, presence=presence)
 
         # Defense-in-depth hard Python safety floor
         if req.risk_level == "high" and policy_mode == "delegate":

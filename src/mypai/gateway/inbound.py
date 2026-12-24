@@ -12,6 +12,7 @@ if TYPE_CHECKING:
     from mypai.gateway.presence import PrincipalPresenceState
     from mypai.gateway.routing import PrincipalRoutingEngine
     from mypai.gateway.sessions import NamedSessionManager
+    from mypai.gateway.voice_notes import VoiceNoteRouter
 
 from mypai.gateway.approvals import ApprovalService, format_approval_outcome
 from mypai.gateway.asks import AskService
@@ -76,6 +77,7 @@ class InboundRouter:
         sessions: NamedSessionManager | None = None,
         presence: PrincipalPresenceState | None = None,
         routing: PrincipalRoutingEngine | None = None,
+        voice_notes: VoiceNoteRouter | None = None,
     ) -> None:
         self._cfg = config
         self._db = db
@@ -89,6 +91,7 @@ class InboundRouter:
         self._sessions = sessions
         self._presence = presence
         self._routing = routing
+        self._voice_notes = voice_notes
 
         # 5s attachment-only grace state
         self._grace_task: asyncio.Task[None] | None = None
@@ -215,10 +218,21 @@ class InboundRouter:
             await self._handle_syncthing_files(event)
             return
 
-        # Priority 5: Voice note (audio/*) -> Whisper -> re-enter router
+        # Priority 5: Voice note(s) (audio/*) -> Dictation -> VoiceNoteRouter -> re-enter router on chat
         voice_atts = [a for a in event.attachments if _is_voice_attachment(a)]
         if voice_atts:
-            await self._handle_voice_note(event, voice_atts[0])
+            non_voice_atts = [a for a in event.attachments if not _is_voice_attachment(a)]
+            if event.channel in ("signal", "messenger"):
+                await self._channel.send_reaction("🎵", event.envelope_ts)
+            for idx, voice_att in enumerate(voice_atts):
+                is_last = idx == len(voice_atts) - 1
+                await self._handle_voice_note(
+                    event,
+                    voice_att,
+                    remaining_atts=non_voice_atts if is_last else [],
+                    signal_explicit_cue_only=self._cfg.voice_notes.signal_explicit_cue_only,
+                    send_reaction=False,
+                )
             return
 
         # Priority 6: Non-voice attachment-only (no text) -> 5s grace
@@ -514,7 +528,14 @@ class InboundRouter:
         other_atts = [a for a in event.attachments if not _is_voice_attachment(a)]
 
         if voice_atts:
-            await self._handle_voice_note(event, voice_atts[0])
+            for voice_att in voice_atts:
+                await self._handle_voice_note(
+                    event,
+                    voice_att,
+                    remaining_atts=[],
+                    signal_explicit_cue_only=False,
+                    send_reaction=False,
+                )
             if not other_atts:
                 return
 
@@ -639,8 +660,12 @@ class InboundRouter:
         self,
         event: InboundEvent,
         voice_att: InboundAttachment,
+        *,
+        remaining_atts: list[InboundAttachment] | None = None,
+        signal_explicit_cue_only: bool | None = None,
+        send_reaction: bool = True,
     ) -> None:
-        if event.channel in ("signal", "messenger"):
+        if send_reaction and event.channel in ("signal", "messenger"):
             await self._channel.send_reaction("🎵", event.envelope_ts)
         result = await self._media.transcribe_voice_note(
             self._channel,
@@ -653,8 +678,62 @@ class InboundRouter:
             )
             return
 
+        effective_remaining = (
+            list(remaining_atts)
+            if remaining_atts is not None
+            else [a for a in event.attachments if a is not voice_att]
+        )
+
+        # Route through contextual VoiceNoteRouter when enabled & configured.
+        # Signal voice notes enforce signal_explicit_cue_only=True; Syncthing allows full routing.
+        if (
+            self._voice_notes is not None
+            and self._cfg.voice_notes.enabled
+            and result.raw_text.strip()
+        ):
+            vn_source = "syncthing" if event.channel == "syncthing" else "signal"
+            eff_cue_only = (
+                bool(signal_explicit_cue_only)
+                if signal_explicit_cue_only is not None
+                else (vn_source == "signal" and self._cfg.voice_notes.signal_explicit_cue_only)
+            )
+            try:
+                outcome = await self._voice_notes.route_transcript(
+                    result.raw_text,
+                    source=vn_source,
+                    signal_explicit_cue_only=eff_cue_only,
+                    forward_chat=False,
+                    metadata={
+                        "filename": voice_att.filename,
+                        "local_path": str(voice_att.local_path) if voice_att.local_path else None,
+                    },
+                )
+                if outcome.auto_filed:
+                    await self._log_system_event(
+                        f"[voice-note:{vn_source}] Auto-filed to {outcome.route} "
+                        f"({outcome.target_entity_id or 'ok'}): {outcome.title}"
+                    )
+                    if effective_remaining:
+                        remainder = InboundEvent(
+                            channel=event.channel,
+                            sender_id=event.sender_id,
+                            envelope_ts=event.envelope_ts,
+                            event_kind="message",
+                            text=event.text,
+                            quote_target_ts=event.quote_target_ts,
+                            quote_text=event.quote_text,
+                            attachments=effective_remaining,
+                        )
+                        await self.handle_event(remainder)
+                    return
+            except Exception:
+                log.warning(
+                    "VoiceNoteRouter failed for %s; falling back safely to chat",
+                    voice_att.filename,
+                    exc_info=True,
+                )
+
         # Re-enter router with dictated text (preserving quote context & remaining attachments)
-        remaining_atts = [a for a in event.attachments if a is not voice_att]
         combined_text = (
             f"{result.formatted_text}\n{event.text}".strip()
             if event.text.strip()
@@ -668,7 +747,7 @@ class InboundRouter:
             text=combined_text,
             quote_target_ts=event.quote_target_ts,
             quote_text=event.quote_text,
-            attachments=remaining_atts,
+            attachments=effective_remaining,
         )
         await self.handle_event(reentered)
 

@@ -15,6 +15,7 @@ from mypai.gateway.api import create_http_app
 from mypai.gateway.approvals import ApprovalService
 from mypai.gateway.asks import AskService
 from mypai.gateway.attachments import AttachmentStore
+from mypai.gateway.biofeedback import BioFeedbackSnapshotReader
 from mypai.gateway.board import BoardService
 from mypai.gateway.board_dispatcher import BoardDispatcher
 from mypai.gateway.call_hold import PulseCallHoldWriter
@@ -43,6 +44,7 @@ from mypai.gateway.routing import PrincipalRoutingEngine
 from mypai.gateway.schemas import MobilePresenceUpdateRequest
 from mypai.gateway.sessions import NamedSessionManager
 from mypai.gateway.telemetry import DEFAULT_STALE_RUNNING_TELEMETRY_SECONDS
+from mypai.gateway.voice_notes import VoiceNoteRouter
 from mypai.gateway.workflow import DaguWorkflowTrigger
 
 log = logging.getLogger(__name__)
@@ -80,6 +82,7 @@ def build_app(
         call_hold_writer=call_hold_writer,
     )
     pim = PimSnapshotReader(cfg.pim)
+    biofeedback = BioFeedbackSnapshotReader(cfg.biofeedback)
     desktop_bridge = DesktopBridgeClient(cfg.presence.desktop_bridge_socket)
 
     router_holder: list[InboundRouter] = []
@@ -245,6 +248,17 @@ def build_app(
 
     event_bus.add_listener(_on_gateway_bus_event)
 
+    voice_notes = VoiceNoteRouter(
+        cfg,
+        board=board,
+        informs=informs,
+        sessions=session_mgr,
+        chat=chat,
+        attachments=attachments,
+        db=db,
+        event_bus=event_bus,
+    )
+
     router = InboundRouter(
         cfg,
         db,
@@ -258,6 +272,7 @@ def build_app(
         sessions=session_mgr,
         presence=presence,
         routing=routing,
+        voice_notes=voice_notes,
     )
     setattr(router, "_board", board)
     router_holder.append(router)
@@ -325,6 +340,7 @@ def build_app(
                 ("board_dispatcher", board_dispatcher.stop),
                 ("board", board.stop),
                 ("syncthing", syncthing_watcher.stop),
+                ("voice_notes", voice_notes.stop),
                 ("router", router.stop),
                 ("lifecycle", lifecycle.stop),
                 ("presence", presence.stop),
@@ -341,7 +357,7 @@ def build_app(
                 except Exception:
                     log.warning("Error stopping gateway component %s", name, exc_info=True)
 
-    return create_http_app(
+    app = create_http_app(
         config=cfg,
         db=db,
         channel=channel,
@@ -365,6 +381,9 @@ def build_app(
         pim=pim,
         lifespan=lifespan,
     )
+    app.state.biofeedback = biofeedback
+    app.state.voice_notes = voice_notes
+    return app
 
 
 def main(argv: list[str] | None = None) -> None:

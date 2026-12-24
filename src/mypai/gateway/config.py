@@ -341,7 +341,6 @@ class DecisionPolicyRule(BaseModel):
     dag_name: str | None = None
     step_name: str | None = None
     risk_levels: list[DecisionRiskLevel] = Field(default_factory=_all_risk_levels)
-    presence: list[DecisionPresenceState] | None = None
     when_presence: list[DecisionPresenceState] | None = None
     mode: DecisionPolicyMode = "human_only"
     judge: str | None = None

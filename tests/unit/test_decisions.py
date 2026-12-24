@@ -477,38 +477,6 @@ async def test_tool_agent_policy_judge_approvals_and_ask_cited_rule_guard() -> N
 async def test_terminal_escalate_presence_matching_and_human_only_audit() -> None:
     cfg = _gateway_config_from_repo()
     audit_db = _StubAuditDb()
-    engine = DecisionEngine(cfg, db=cast(Any, audit_db), prompts_dir=PROMPTS_ROOT)
-
-    # Default config routes terminal_escalate to human_only
-    ev_default = await engine.evaluate(
-        DecisionRequest(
-            kind="approval",
-            source="1234/omp",
-            origin_type="terminal_escalate",
-            risk_level="normal",
-            presence_state="afk",
-            title="Run pytest",
-        )
-    )
-    assert ev_default.policy_mode == "human_only"
-    assert ev_default.verdict is None
-    assert ev_default.auto_resolved is False
-    assert ev_default.audit_id is not None
-    assert audit_db.rows[-1]["policy_mode"] == "human_only"
-    assert audit_db.rows[-1]["decision"] == "escalate_human"
-
-    # Opt-in policy for terminal_escalate ONLY when presence == afk
-    cfg.decisions.policies.insert(
-        0,
-        DecisionPolicyRule(
-            kind="approval",
-            origin_type="terminal_escalate",
-            risk_levels=["low", "normal"],
-            presence=["afk"],
-            mode="delegate",
-            judge="policy-judge",
-        ),
-    )
 
     async def _approve_tool(_cmd: list[str], _sla: float) -> str:
         return json.dumps(
@@ -516,11 +484,20 @@ async def test_terminal_escalate_presence_matching_and_human_only_audit() -> Non
                 "decision": "approve",
                 "confidence": "high",
                 "reason": "Safe read-only command while AFK",
+                "cited_rule": "USER/CONFIG/PREFERENCES.md#safe-commands",
+                "answer": "Proceed with read-only pytest run",
             }
         )
 
-    opt_engine = DecisionEngine(cfg, tool_runner=_approve_tool, prompts_dir=PROMPTS_ROOT)
-    ev_active = await opt_engine.evaluate(
+    engine = DecisionEngine(
+        cfg,
+        db=cast(Any, audit_db),
+        tool_runner=_approve_tool,
+        prompts_dir=PROMPTS_ROOT,
+    )
+
+    # 1. Active at keyboard -> falls through when_presence=[afk, dnd] to human_only
+    ev_active = await engine.evaluate(
         DecisionRequest(
             kind="approval",
             source="1234/omp",
@@ -531,30 +508,140 @@ async def test_terminal_escalate_presence_matching_and_human_only_audit() -> Non
         )
     )
     assert ev_active.policy_mode == "human_only"
+    assert ev_active.verdict is None
     assert ev_active.auto_resolved is False
+    assert ev_active.audit_id is not None
+    assert audit_db.rows[-1]["policy_mode"] == "human_only"
+    assert audit_db.rows[-1]["decision"] == "escalate_human"
 
-    ev_afk = await opt_engine.evaluate(
+    # 2. Unknown / None / stale presence -> MUST fail closed to human_only
+    for req_fail_closed in (
+        DecisionRequest(
+            kind="approval",
+            source="1234/omp",
+            origin_type="terminal_escalate",
+            risk_level="normal",
+            presence_state="unknown",
+            title="Run pytest",
+        ),
+        DecisionRequest(
+            kind="approval",
+            source="1234/omp",
+            origin_type="terminal_escalate",
+            risk_level="normal",
+            presence_state=None,
+            title="Run pytest",
+        ),
         DecisionRequest(
             kind="approval",
             source="1234/omp",
             origin_type="terminal_escalate",
             risk_level="normal",
             presence_state="afk",
+            presence_stale=True,
             title="Run pytest",
+        ),
+        DecisionRequest(
+            kind="approval",
+            source="1234/omp",
+            origin_type="terminal_escalate",
+            risk_level="normal",
+            presence_state="mobile",
+            title="Run pytest",
+        ),
+    ):
+        ev_fc = await engine.evaluate(req_fail_closed)
+        assert ev_fc.policy_mode == "human_only"
+        assert ev_fc.auto_resolved is False
+
+    # 3. AFK & DND match when_presence=[afk, dnd] -> delegate to policy-judge
+    for presence_val in ("afk", "dnd"):
+        ev_ok = await engine.evaluate(
+            DecisionRequest(
+                kind="approval",
+                source="1234/omp",
+                origin_type="terminal_escalate",
+                risk_level="normal",
+                presence_state=cast(Any, presence_val),
+                title="Run pytest",
+            )
+        )
+        assert ev_ok.policy_mode == "delegate"
+        assert ev_ok.judge_name == "policy-judge"
+        assert ev_ok.auto_resolved is True
+        assert ev_ok.verdict is not None and ev_ok.verdict.decision == "approve"
+
+    # 4. Ask while AFK delegates with require_cited_rule_for_ask=True
+    ev_ask_afk = await engine.evaluate(
+        DecisionRequest(
+            kind="ask",
+            source="1234/omp",
+            origin_type="terminal_escalate",
+            risk_level="low",
+            presence_state="afk",
+            title="Which runner?",
         )
     )
-    assert ev_afk.policy_mode == "delegate"
-    assert ev_afk.auto_resolved is True
-    assert ev_afk.verdict is not None and ev_afk.verdict.decision == "approve"
+    assert ev_ask_afk.policy_mode == "delegate"
+    assert ev_ask_afk.auto_resolved is True
+
+    # 5. High risk while AFK/DND -> ALWAYS human_only (hard floor unaffected by when_presence)
+    ev_high_afk = await engine.evaluate(
+        DecisionRequest(
+            kind="approval",
+            source="1234/omp",
+            origin_type="terminal_escalate",
+            risk_level="high",
+            presence_state="afk",
+            title="Delete database",
+        )
+    )
+    assert ev_high_afk.policy_mode == "human_only"
+    assert ev_high_afk.auto_resolved is False
+
+    # 6. dagu_hitl (low/normal) -> advisory mode with policy-judge (never auto-resolves)
+    ev_hitl = await engine.evaluate(
+        DecisionRequest(
+            kind="dagu_hitl",
+            source="workflow:hitl-smoke",
+            origin_type="workflow",
+            dag_name="hitl-smoke",
+            risk_level="normal",
+            presence_state="active",
+            title="Confirm release step",
+        )
+    )
+    assert ev_hitl.policy_mode == "advisory"
+    assert ev_hitl.judge_name == "policy-judge"
+    assert ev_hitl.auto_resolved is False
+    assert ev_hitl.verdict is not None and ev_hitl.verdict.decision == "approve"
+
+    # 7. Legacy DecisionPolicyRule.presence field is removed
+    assert not hasattr(DecisionPolicyRule(), "presence")
 
 
 def test_derive_presence_state_and_parse_verdict_and_format_via() -> None:
+    # Disconnected desktop bridge with no explicit DND/mobile -> fail-closed 'unknown'
     pres = PrincipalPresenceState(PresenceConfig())
-    assert derive_presence_state(pres) == "afk"
+    assert derive_presence_state(pres) == "unknown"
+    assert derive_presence_state(None) == "unknown"
+    assert derive_presence_state({"stale": True, "desktop_available": False}) == "unknown"
 
+    # Connected & active -> 'active'
     pres.update_desktop_state(active=True, idle_ms=0, locked=False, dnd=False, connected=True)
     assert derive_presence_state(pres) == "active"
+    assert derive_presence_state(pres.snapshot()) == "active"
 
+    # Connected & locked/idle -> 'afk'
+    pres.update_desktop_state(active=False, idle_ms=600_000, locked=True, dnd=False, connected=True)
+    assert derive_presence_state(pres) == "afk"
+    assert derive_presence_state(pres.snapshot()) == "afk"
+
+    # Mobile routing mode -> 'mobile'
+    pres.set_routing_mode("mobile")
+    assert derive_presence_state(pres) == "mobile"
+
+    # Manual DND -> 'dnd'
     pres.set_manual_dnd(True)
     assert derive_presence_state(pres) == "dnd"
 

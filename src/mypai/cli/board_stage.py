@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import shutil
@@ -25,15 +26,17 @@ import time
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import httpx
 
 from mypai.defaults import (
     DEFAULT_BUILD_PRINT_TIMEOUT,
+    DEFAULT_EMBED_MODEL,
     default_cloud_work_root,
     default_lifeos_cwd,
     default_local_work_root,
+    normalize_router_base_url,
     resolve_gateway_url,
 )
 from mypai.gateway.board_schemas import (
@@ -55,7 +58,10 @@ from mypai.gateway.board_schemas import (
     resolve_card_work_root_for_scope,
     validate_lane_runner,
 )
+from mypai.gateway.config import DecisionConfidence
 from mypai.gateway.ids import new_plan_id, short_handle
+from mypai.gateway.schemas import BoardDedupProposal
+from mypai.http_clients import extract_openai_choice_text, strip_code_fence
 from mypai.prompts import load_prompt_asset
 
 AUTHORIZE_TIMEOUT_SECONDS = 5.0
@@ -115,6 +121,19 @@ PLAN_JSON_SCHEMA: dict[str, Any] = {
         },
     },
     "required": ["goal", "acceptance_criteria", "test_commands", "risk_level", "files_to_touch"],
+    "additionalProperties": False,
+}
+
+DEDUP_DEFAULT_THRESHOLD = 0.84
+DEDUP_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "is_duplicate": {"type": "boolean"},
+        "confidence": {"type": "string", "enum": ["high", "medium", "low"]},
+        "recommended_target_id": {"type": "string", "minLength": 1},
+        "reason": {"type": "string", "minLength": 1},
+    },
+    "required": ["is_duplicate", "confidence", "recommended_target_id", "reason"],
     "additionalProperties": False,
 }
 
@@ -1669,6 +1688,354 @@ def cmd_ship(args: argparse.Namespace, *, env: Mapping[str, str]) -> dict[str, A
     return payload
 
 
+def _cosine_similarity(vec_a: Sequence[float], vec_b: Sequence[float]) -> float:
+    if not vec_a or not vec_b or len(vec_a) != len(vec_b):
+        return 0.0
+    dot = sum(float(a) * float(b) for a, b in zip(vec_a, vec_b, strict=True))
+    norm_a = math.sqrt(sum(float(a) * float(a) for a in vec_a))
+    norm_b = math.sqrt(sum(float(b) * float(b) for b in vec_b))
+    if norm_a <= 0.0 or norm_b <= 0.0:
+        return 0.0
+    return max(0.0, min(1.0, dot / (norm_a * norm_b)))
+
+
+def _fetch_card_embeddings(
+    texts: Sequence[str],
+    *,
+    router_base_url: str,
+    http_client: httpx.Client,
+    model: str = DEFAULT_EMBED_MODEL,
+) -> list[list[float]]:
+    if not texts:
+        return []
+    resp = http_client.post(
+        f"{router_base_url.rstrip('/')}/embeddings",
+        json={"model": model, "input": list(texts)},
+        headers={"X-Client-Id": "mypai"},
+        timeout=30.0,
+    )
+    resp.raise_for_status()
+    payload = resp.json()
+    raw_data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(raw_data, list) or len(raw_data) != len(texts):
+        raise BoardStageError("local-router /v1/embeddings returned unexpected vector count")
+    indexed: dict[int, list[float]] = {}
+    for pos, item in enumerate(raw_data):
+        if not isinstance(item, dict) or not isinstance(item.get("embedding"), list):
+            raise BoardStageError("local-router /v1/embeddings returned malformed embedding item")
+        idx = int(item.get("index", pos))
+        indexed[idx] = [float(x) for x in item["embedding"]]
+    return [indexed[i] for i in range(len(texts))]
+
+
+def _verify_dedup_pair_with_tiny(
+    card_a: Mapping[str, Any],
+    card_b: Mapping[str, Any],
+    *,
+    similarity: float,
+    router_base_url: str,
+    http_client: httpx.Client,
+    system_prompt: str,
+) -> dict[str, Any] | None:
+    """Confirm whether two candidate cards are duplicates via local-router ``tiny`` strict JSON."""
+    id_a = str(card_a.get("id") or "")
+    id_b = str(card_b.get("id") or "")
+    user_prompt = (
+        f"Embedding cosine similarity: {similarity:.4f}\n\n"
+        f"card_a:\n"
+        f"- id: {id_a}\n"
+        f"- short_id: {short_handle(id_a)}\n"
+        f"- priority: {card_a.get('priority', 100)}\n"
+        f"- title: {str(card_a.get('title') or '').strip()}\n"
+        f"- description: {str(card_a.get('description') or '').strip()[:1500]}\n\n"
+        f"card_b:\n"
+        f"- id: {id_b}\n"
+        f"- short_id: {short_handle(id_b)}\n"
+        f"- priority: {card_b.get('priority', 100)}\n"
+        f"- title: {str(card_b.get('title') or '').strip()}\n"
+        f"- description: {str(card_b.get('description') or '').strip()[:1500]}\n"
+    )
+    body: dict[str, Any] = {
+        "model": "tiny",
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        "temperature": 0.0,
+        "max_tokens": 512,
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "BoardDedupVerdict",
+                "strict": False,
+                "schema": DEDUP_JSON_SCHEMA,
+            },
+        },
+    }
+    resp = http_client.post(
+        f"{router_base_url.rstrip('/')}/chat/completions",
+        json=body,
+        headers={"X-Client-Id": "mypai"},
+        timeout=30.0,
+    )
+    resp.raise_for_status()
+    payload = resp.json()
+    raw_text = extract_openai_choice_text(payload) if isinstance(payload, dict) else ""
+    cleaned = strip_code_fence(raw_text)
+    if not cleaned:
+        return None
+    try:
+        parsed = json.loads(cleaned)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    return parsed
+
+
+def _resolve_recommended_target(
+    raw_rec: Any,
+    card_a: Mapping[str, Any],
+    card_b: Mapping[str, Any],
+) -> tuple[Mapping[str, Any], Mapping[str, Any]]:
+    """Resolve ``(source_card, target_card)`` from ``recommended_target_id``."""
+    id_a = str(card_a.get("id") or "")
+    id_b = str(card_b.get("id") or "")
+    short_a = short_handle(id_a)
+    short_b = short_handle(id_b)
+    rec = str(raw_rec or "").strip()
+    if rec in (id_b, short_b):
+        return card_a, card_b
+    if rec in (id_a, short_a):
+        return card_b, card_a
+    # Fallback: prefer higher priority card as target
+    prio_a = int(card_a.get("priority", 100))
+    prio_b = int(card_b.get("priority", 100))
+    if prio_b > prio_a:
+        return card_a, card_b
+    return card_b, card_a
+
+
+def cmd_dedup_ideas(
+    args: argparse.Namespace,
+    *,
+    env: Mapping[str, str],
+    client: httpx.Client | None = None,
+    router_client: httpx.Client | None = None,
+) -> dict[str, Any]:
+    """Advisory duplicate-idea detector using ``embedding`` cosine similarity + ``tiny`` verifier.
+
+    Posts ``principal-ask`` (``source="board:dedup"``) proposals for Principal 1-click approval in
+    ``#/attention``. NEVER executes ``board_merge`` automatically.
+    """
+    gateway_url = _resolve_gateway_url(args.gateway_url, env)
+    token = _require_gateway_token(env)
+    router_base_url = normalize_router_base_url(getattr(args, "router_url", None), env=env)
+    threshold = float(getattr(args, "threshold", DEDUP_DEFAULT_THRESHOLD))
+    max_proposals = max(1, int(getattr(args, "max_proposals", 5)))
+    dry_run = bool(getattr(args, "dry_run", False))
+    scope_filter = (getattr(args, "privacy_scope", None) or "").strip().lower() or None
+    if scope_filter and scope_filter not in ("private_required", "non_private"):
+        raise BoardStageError(
+            f"Invalid --privacy-scope {scope_filter!r}; expected private_required or non_private"
+        )
+
+    params: dict[str, str] = {"status": "ideas", "limit": str(int(args.limit))}
+    if scope_filter:
+        params["privacy_scope"] = scope_filter
+
+    owned_gw = client is None
+    gw_client = client or httpx.Client(timeout=30.0)
+    owned_rt = router_client is None
+    rt_client = router_client or (gw_client if not owned_gw else httpx.Client(timeout=30.0))
+
+    try:
+        try:
+            resp = gw_client.get(
+                f"{gateway_url}/v1/board/cards",
+                params=params,
+                headers={"Authorization": f"Bearer {token}"},
+                timeout=15.0,
+            )
+            resp.raise_for_status()
+            body = resp.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            raise BoardStageError(f"Failed to list open ideas for dedup: {exc}") from exc
+
+        raw_cards = body.get("cards") if isinstance(body, dict) else body
+        cards = [
+            c
+            for c in (raw_cards if isinstance(raw_cards, list) else [])
+            if isinstance(c, dict)
+            and str(c.get("status") or "").strip().lower() == "ideas"
+            and c.get("active_dagu_run_id") is None
+            and str(c.get("id") or "").strip()
+        ]
+
+        # Group strictly by privacy_scope so proposals stay same-lane & privacy-safe
+        groups: dict[str, list[dict[str, Any]]] = {}
+        for card in cards:
+            scope = _card_privacy_scope(card)
+            groups.setdefault(scope, []).append(card)
+
+        system_prompt: str | None = None
+        proposals: list[BoardDedupProposal] = []
+        proposed_sources: set[str] = set()
+        candidate_pairs_checked = 0
+
+        for scope, group_cards in groups.items():
+            if len(group_cards) < 2 or len(proposals) >= max_proposals:
+                continue
+            lane: Literal["local", "cloud"] = "local" if scope == "private_required" else "cloud"
+            texts = [
+                f"{str(c.get('title') or '').strip()}\n{str(c.get('description') or '').strip()}"[
+                    :2000
+                ]
+                for c in group_cards
+            ]
+            try:
+                vectors = _fetch_card_embeddings(
+                    texts,
+                    router_base_url=router_base_url,
+                    http_client=rt_client,
+                )
+            except (httpx.HTTPError, ValueError, BoardStageError) as exc:
+                raise BoardStageError(f"Embedding request failed for {scope} ideas: {exc}") from exc
+
+            candidates: list[tuple[float, int, int]] = []
+            for i in range(len(group_cards)):
+                for j in range(i + 1, len(group_cards)):
+                    sim = _cosine_similarity(vectors[i], vectors[j])
+                    if sim >= threshold:
+                        candidates.append((sim, i, j))
+            candidates.sort(key=lambda item: item[0], reverse=True)
+
+            if candidates and system_prompt is None:
+                system_prompt = load_prompt_asset("board-dedup.md")
+
+            for sim, idx_a, idx_b in candidates:
+                if len(proposals) >= max_proposals:
+                    break
+                card_a = group_cards[idx_a]
+                card_b = group_cards[idx_b]
+                id_a = str(card_a["id"])
+                id_b = str(card_b["id"])
+                if id_a in proposed_sources or id_b in proposed_sources:
+                    continue
+
+                candidate_pairs_checked += 1
+                assert system_prompt is not None
+                try:
+                    verdict = _verify_dedup_pair_with_tiny(
+                        card_a,
+                        card_b,
+                        similarity=sim,
+                        router_base_url=router_base_url,
+                        http_client=rt_client,
+                        system_prompt=system_prompt,
+                    )
+                except (httpx.HTTPError, ValueError):
+                    continue
+                if not isinstance(verdict, dict):
+                    continue
+                if verdict.get("is_duplicate") is not True:
+                    continue
+                raw_conf = str(verdict.get("confidence") or "").strip().lower()
+                if raw_conf not in ("high", "medium", "low"):
+                    continue
+                if raw_conf != "high":
+                    continue
+                reason = str(verdict.get("reason") or "").strip()
+                if not reason:
+                    continue
+
+                source_card, target_card = _resolve_recommended_target(
+                    verdict.get("recommended_target_id"),
+                    card_a,
+                    card_b,
+                )
+                source_id = str(source_card["id"])
+                target_id = str(target_card["id"])
+                source_short = short_handle(source_id)
+                target_short = short_handle(target_id)
+                typed_conf = cast(DecisionConfidence, raw_conf)
+
+                proposal = BoardDedupProposal(
+                    source_id=source_id,
+                    target_id=target_id,
+                    similarity=round(sim, 4),
+                    is_duplicate=True,
+                    confidence=typed_conf,
+                    recommended_target_id=target_id,
+                    reason=reason[:500],
+                    lane=lane,
+                )
+
+                if not dry_run:
+                    pair_lo, pair_hi = sorted((source_id, target_id))
+                    ask_payload: dict[str, Any] = {
+                        "source": "board:dedup",
+                        "question": (
+                            f"Merge duplicate idea {source_short} into {target_short}? "
+                            f"({int(round(sim * 100))}% match)"
+                        ),
+                        "options": ["Approve Merge", "Dismiss / Keep Both"],
+                        "urgency": "low",
+                        "mode": "async",
+                        "idempotency_key": f"board:dedup:{pair_lo}:{pair_hi}",
+                        "metadata": {
+                            "source_id": proposal.source_id,
+                            "target_id": proposal.target_id,
+                            "source_short_id": source_short,
+                            "target_short_id": target_short,
+                            "source_title": str(source_card.get("title") or "").strip(),
+                            "target_title": str(target_card.get("title") or "").strip(),
+                            "source_privacy_scope": _card_privacy_scope(source_card),
+                            "target_privacy_scope": _card_privacy_scope(target_card),
+                            "similarity": proposal.similarity,
+                            "reason": proposal.reason,
+                            "lane": proposal.lane,
+                            "confidence": proposal.confidence,
+                            "recommended_target_id": proposal.recommended_target_id,
+                        },
+                    }
+                    try:
+                        ask_resp = gw_client.post(
+                            f"{gateway_url}/v1/asks",
+                            headers={
+                                "Authorization": f"Bearer {token}",
+                                "Content-Type": "application/json",
+                            },
+                            json=ask_payload,
+                            timeout=15.0,
+                        )
+                        ask_resp.raise_for_status()
+                        ask_data = ask_resp.json()
+                        if isinstance(ask_data, dict) and ask_data.get("id"):
+                            proposal.ask_id = str(ask_data["id"])
+                    except (httpx.HTTPError, ValueError) as exc:
+                        raise BoardStageError(
+                            f"Failed to post advisory board:dedup ask for {source_short}->{target_short}: {exc}"
+                        ) from exc
+
+                proposed_sources.add(source_id)
+                proposals.append(proposal)
+
+        return {
+            "ok": True,
+            "checked_ideas": len(cards),
+            "candidate_pairs_checked": candidate_pairs_checked,
+            "dry_run": dry_run,
+            "proposals": [p.model_dump(mode="json") for p in proposals],
+            "count": len(proposals),
+        }
+    finally:
+        if owned_rt and rt_client is not gw_client:
+            rt_client.close()
+        if owned_gw:
+            gw_client.close()
+
+
 def cmd_list_ideas(
     args: argparse.Namespace,
     *,
@@ -1861,6 +2228,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_ideas.add_argument("--limit", type=int, default=10)
     p_ideas.add_argument("--gateway-url", default=None)
 
+    p_dedup = sub.add_parser(
+        "dedup-ideas",
+        help="Advisory duplicate-idea detection (embedding cosine + tiny verifier -> principal-ask)",
+    )
+    p_dedup.add_argument(
+        "--privacy-scope",
+        default=None,
+        choices=["private_required", "non_private"],
+    )
+    p_dedup.add_argument("--threshold", type=float, default=DEDUP_DEFAULT_THRESHOLD)
+    p_dedup.add_argument("--limit", type=int, default=100)
+    p_dedup.add_argument("--max-proposals", type=int, default=5)
+    p_dedup.add_argument("--dry-run", action="store_true")
+    p_dedup.add_argument("--gateway-url", default=None)
+    p_dedup.add_argument("--router-url", default=None)
+    p_dedup.add_argument("--json", action="store_true")
+
     return parser
 
 
@@ -1912,6 +2296,9 @@ def main(
             text = cmd_list_ideas(args, env=effective_env, client=client)
             if text:
                 print(text)
+        elif args.subcommand == "dedup-ideas":
+            res = cmd_dedup_ideas(args, env=effective_env, client=client)
+            print(json.dumps(res, ensure_ascii=False))
         else:
             raise BoardStageError(f"Unknown subcommand: {args.subcommand}")
     except BoardStageError as exc:

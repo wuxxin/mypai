@@ -54,7 +54,11 @@ def build_telemetry_routes(ctx: GatewayContext) -> list[Route]:
         except (ValidationError, ValueError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=422)
 
-        service = TurnTelemetryService(ctx.db, event_bus=ctx.event_bus)
+        service = TurnTelemetryService(
+            ctx.db,
+            event_bus=ctx.event_bus,
+            retention_days=ctx.config.telemetry.retention_days,
+        )
         try:
             turn = await service.upsert_turn(body)
         except RuntimeError as exc:
@@ -75,7 +79,11 @@ def build_telemetry_routes(ctx: GatewayContext) -> list[Route]:
         source = request.query_params.get("source", "").strip() or None
         parent_call_id = request.query_params.get("parent_call_id", "").strip() or None
 
-        service = TurnTelemetryService(ctx.db, event_bus=ctx.event_bus)
+        service = TurnTelemetryService(
+            ctx.db,
+            event_bus=ctx.event_bus,
+            retention_days=ctx.config.telemetry.retention_days,
+        )
         turns = await service.list_turns(
             limit=limit,
             source=source,

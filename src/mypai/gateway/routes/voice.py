@@ -22,11 +22,17 @@ from contextlib import suppress
 from typing import Any, cast
 from urllib.parse import urlparse
 
+from pydantic import ValidationError
+from starlette.datastructures import UploadFile
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
 from starlette.routing import Route, WebSocketRoute
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from mypai.defaults import DEFAULT_ROUTER_BASE_URL, normalize_router_base_url
 from mypai.gateway.context import GatewayContext
+from mypai.gateway.routes.common import NO_STORE_HEADERS, read_json_dict
+from mypai.gateway.schemas import VoiceNoteIngestRequest, VoiceNoteSource
 from mypai.prompts import load_prompt_asset
 
 log = logging.getLogger(__name__)
@@ -372,8 +378,152 @@ def voice_routes(
                 with suppress(Exception):
                     await websocket.close(code=_safe_ws_close_code(upstream_close_code))
 
+    _VALID_VN_SOURCES: frozenset[str] = frozenset({"syncthing", "desktop", "signal", "ui", "api"})
+
+    def _resolve_voice_note_router(request: Request) -> Any:
+        if ctx.voice_notes is not None:
+            return ctx.voice_notes
+        state_router = getattr(request.app.state, "voice_notes", None)
+        if state_router is not None:
+            return state_router
+        return ctx.get_voice_note_router()
+
+    async def _handle_voice_note_ingest(
+        request: Request,
+        *,
+        default_source: VoiceNoteSource,
+    ) -> Response:
+        vn_router = _resolve_voice_note_router(request)
+        content_type = request.headers.get("content-type", "").lower()
+
+        if content_type.startswith("multipart/form-data"):
+            try:
+                form = await request.form()
+            except Exception as exc:
+                return JSONResponse(
+                    {"error": f"Invalid multipart upload: {exc}"},
+                    status_code=422,
+                    headers=NO_STORE_HEADERS,
+                )
+            upload: UploadFile | None = None
+            candidate = form.get("file")
+            if isinstance(candidate, UploadFile):
+                upload = candidate
+            else:
+                for val in form.values():
+                    if isinstance(val, UploadFile):
+                        upload = val
+                        break
+            if upload is None:
+                return JSONResponse(
+                    {"error": "Multipart form field 'file' is required"},
+                    status_code=422,
+                    headers=NO_STORE_HEADERS,
+                )
+            audio_bytes = await upload.read()
+            if not audio_bytes:
+                return JSONResponse(
+                    {"error": "Uploaded audio file is empty"},
+                    status_code=422,
+                    headers=NO_STORE_HEADERS,
+                )
+            if len(audio_bytes) > ctx.config.max_attachment_bytes:
+                return JSONResponse(
+                    {
+                        "error": f"Audio file exceeds max size ({ctx.config.max_attachment_bytes} bytes)"
+                    },
+                    status_code=413,
+                    headers=NO_STORE_HEADERS,
+                )
+            raw_source = str(form.get("source") or default_source).strip().lower()
+            eff_source: VoiceNoteSource = (
+                cast(VoiceNoteSource, raw_source)
+                if raw_source in _VALID_VN_SOURCES
+                else default_source
+            )
+            raw_lang = str(form.get("language") or "").strip() or None
+            raw_cue = str(form.get("signal_explicit_cue_only") or "").strip().lower()
+            cue_override: bool | None = (
+                True
+                if raw_cue in ("1", "true", "yes")
+                else (False if raw_cue in ("0", "false", "no") else None)
+            )
+            try:
+                outcome = await vn_router.ingest_audio_bytes(
+                    audio_bytes,
+                    filename=upload.filename or "voice-note.wav",
+                    mime_type=upload.content_type or "audio/wav",
+                    source=eff_source,
+                    language=raw_lang,
+                    signal_explicit_cue_only=cue_override,
+                )
+            except ValueError as exc:
+                return JSONResponse({"error": str(exc)}, status_code=422, headers=NO_STORE_HEADERS)
+            except Exception as exc:
+                log.warning("Voice note audio ingestion failed: %s", exc, exc_info=True)
+                return JSONResponse(
+                    {"error": f"Voice note ingestion failed: {exc}"},
+                    status_code=502,
+                    headers=NO_STORE_HEADERS,
+                )
+            return JSONResponse(
+                outcome.model_dump(mode="json"),
+                status_code=201 if outcome.auto_filed else 200,
+                headers=NO_STORE_HEADERS,
+            )
+
+        try:
+            raw_body = await read_json_dict(request)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400, headers=NO_STORE_HEADERS)
+
+        if "source" not in raw_body:
+            raw_body = {**raw_body, "source": default_source}
+        try:
+            req = VoiceNoteIngestRequest.model_validate(raw_body)
+        except (ValidationError, ValueError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=422, headers=NO_STORE_HEADERS)
+
+        try:
+            outcome = await vn_router.ingest(req)
+        except PermissionError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=403, headers=NO_STORE_HEADERS)
+        except FileNotFoundError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404, headers=NO_STORE_HEADERS)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=422, headers=NO_STORE_HEADERS)
+        except RuntimeError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=503, headers=NO_STORE_HEADERS)
+        except Exception as exc:
+            log.warning("Voice note ingestion failed: %s", exc, exc_info=True)
+            return JSONResponse(
+                {"error": f"Voice note ingestion failed: {exc}"},
+                status_code=502,
+                headers=NO_STORE_HEADERS,
+            )
+
+        return JSONResponse(
+            outcome.model_dump(mode="json"),
+            status_code=201 if outcome.auto_filed else 200,
+            headers=NO_STORE_HEADERS,
+        )
+
+    async def v1_voice_notes(request: Request) -> Response:
+        return await _handle_voice_note_ingest(request, default_source="api")
+
+    async def ui_voice_notes(request: Request) -> Response:
+        _session, err = await ctx.require_ui_mutation(request)
+        if err is not None:
+            return err
+        resp = await _handle_voice_note_ingest(request, default_source="ui")
+        if ctx.presence is not None and resp.status_code < 400:
+            ctx.presence.record_interaction("desktop")
+        return resp
+
     return [
         WebSocketRoute("/ui/voice/realtime", ui_voice_realtime),
+        Route("/v1/voice-notes", v1_voice_notes, methods=["POST"]),
+        Route("/ui/voice-notes", ui_voice_notes, methods=["POST"]),
     ]
 
 

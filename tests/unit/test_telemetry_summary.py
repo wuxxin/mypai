@@ -1,0 +1,281 @@
+"""Hermetic unit tests for Phase 19 telemetry 30d retention & cookie-only GET /ui/telemetry/summary."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timedelta, timezone
+from typing import Any, cast
+
+import pytest
+from starlette.testclient import TestClient
+
+from mypai.gateway.api import create_http_app
+from mypai.gateway.config import GatewayConfig, TelemetryConfig
+from mypai.gateway.telemetry import (
+    DEFAULT_TURN_TELEMETRY_RETENTION_DAYS,
+    TurnTelemetryService,
+    TurnTelemetryUpsertRequest,
+)
+from mypai.gateway.ui_auth import UiAuthManager
+
+
+class _StubChannel:
+    name = "signal"
+
+
+class _StubApprovals:
+    async def list_open_approvals(self) -> list[dict[str, Any]]:
+        return []
+
+
+class _RecordingSqlPool:
+    """Fake asyncpg pool recording parameterized SQL calls for telemetry summary."""
+
+    def __init__(self, rows: list[dict[str, Any]]) -> None:
+        self.rows = rows
+        self.calls: list[tuple[str, tuple[Any, ...]]] = []
+
+    async def fetch(self, sql: str, *args: Any) -> list[dict[str, Any]]:
+        self.calls.append((sql, args))
+        return list(self.rows)
+
+
+class _StubTelemetrySummaryDb:
+    def __init__(self, *, sql_rows: list[dict[str, Any]] | None = None) -> None:
+        self.seen_ttl_days: list[int] = []
+        self.ui_sessions: dict[str, dict[str, Any]] = {}
+        self._pool = _RecordingSqlPool(sql_rows) if sql_rows is not None else None
+        self.raw_rows: list[dict[str, Any]] = []
+
+    @property
+    def pool(self) -> Any:
+        return self._pool
+
+    async def upsert_turn_telemetry(self, **kwargs: Any) -> dict[str, Any]:
+        self.seen_ttl_days.append(int(kwargs["ttl_days"]))
+        row = {
+            "call_id": kwargs["call_id"],
+            "source": kwargs["source"],
+            "status": kwargs["status"],
+            "started_at": datetime(2026, 12, 24, 12, 0, tzinfo=timezone.utc),
+            "finished_at": datetime(2026, 12, 24, 12, 1, tzinfo=timezone.utc),
+            "metadata": kwargs.get("metadata") or {},
+        }
+        return row
+
+    async def list_turn_telemetry(
+        self,
+        *,
+        limit: int = 50,
+        source: str | None = None,
+        parent_call_id: str | None = None,
+        since: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        del source, parent_call_id
+        items = list(self.raw_rows)
+        if since is not None:
+            items = [r for r in items if r["started_at"] >= since]
+        return items[:limit]
+
+    async def create_ui_session(
+        self,
+        *,
+        session_hash: str,
+        csrf_token: str,
+        pw_fingerprint: str,
+        auth_method: str,
+        expires_at: Any,
+    ) -> None:
+        self.ui_sessions[session_hash] = {
+            "session_hash": session_hash,
+            "csrf_token": csrf_token,
+            "pw_fingerprint": pw_fingerprint,
+            "auth_method": auth_method,
+            "expires_at": expires_at,
+        }
+
+    async def get_ui_session(self, session_hash: str) -> dict[str, Any] | None:
+        return self.ui_sessions.get(session_hash)
+
+    async def delete_ui_session(self, session_hash: str) -> None:
+        self.ui_sessions.pop(session_hash, None)
+
+
+@pytest.mark.asyncio
+async def test_turn_telemetry_uses_configured_30d_retention_by_default() -> None:
+    assert DEFAULT_TURN_TELEMETRY_RETENTION_DAYS == 30
+    req_default = TurnTelemetryUpsertRequest(source="agy:interactive", status="done")
+    assert req_default.ttl_days is None
+
+    db = _StubTelemetrySummaryDb()
+    svc_default = TurnTelemetryService(cast(Any, db))
+    await svc_default.upsert_turn(req_default)
+    assert db.seen_ttl_days[-1] == 30
+
+    svc_custom = TurnTelemetryService(cast(Any, db), retention_days=45)
+    await svc_custom.upsert_turn(req_default)
+    assert db.seen_ttl_days[-1] == 45
+
+    # Explicit ttl_days on request overrides default retention
+    req_explicit = TurnTelemetryUpsertRequest(source="agy:interactive", status="done", ttl_days=14)
+    await svc_custom.upsert_turn(req_explicit)
+    assert db.seen_ttl_days[-1] == 14
+
+
+@pytest.mark.asyncio
+async def test_telemetry_summary_parameterized_sql_and_hierarchical_sorting() -> None:
+    sql_rows = [
+        {
+            "harness": "lifeos --rpc --name principal-chat",
+            "model": "qwen3.8-flash-next",
+            "agent": "session:principal-chat",
+            "lane": "local",
+            "turns": 4,
+            "success_turns": 4,
+            "input_tokens": 8000,
+            "cached_input_tokens": 5000,
+            "output_tokens": 1000,
+            "cost_usd": 0.0,
+            "duration_ms_sum": 4000,
+            "duration_count": 4,
+        },
+        {
+            "harness": "lifeos --rpc --name lifeos-ops",
+            "model": "qwen3.8-flash-next",
+            "agent": "session:lifeos-ops",
+            "lane": "local",
+            "turns": 2,
+            "success_turns": 2,
+            "input_tokens": 2000,
+            "cached_input_tokens": 1000,
+            "output_tokens": 500,
+            "cost_usd": 0.0,
+            "duration_ms_sum": 1000,
+            "duration_count": 2,
+        },
+        {
+            "harness": "agy:interactive",
+            "model": "gemini-pro",
+            "agent": "antigravity-bridge",
+            "lane": "cloud",
+            "turns": 3,
+            "success_turns": 2,
+            "input_tokens": 20000,
+            "cached_input_tokens": 12000,
+            "output_tokens": 4000,
+            "cost_usd": 0.42,
+            "duration_ms_sum": 9000,
+            "duration_count": 3,
+        },
+    ]
+    db = _StubTelemetrySummaryDb(sql_rows=sql_rows)
+    now = datetime(2026, 12, 24, 15, 0, tzinfo=timezone.utc)
+    svc = TurnTelemetryService(cast(Any, db), retention_days=30)
+
+    summary = await svc.summarize_turns(range_key="24h", now=now)
+    assert summary.range == "24h"
+    assert summary.retention_days == 30
+    assert summary.turns == 9
+    assert summary.success_turns == 8
+    assert summary.input_tokens == 30000
+    assert summary.cached_input_tokens == 18000
+    assert summary.output_tokens == 5500
+    assert summary.total_tokens == 35500
+    assert summary.cost_usd == pytest.approx(0.42)
+    assert summary.avg_duration_ms == pytest.approx(14000.0 / 9.0, rel=1e-3)
+    assert summary.local_turn_ratio == pytest.approx(6.0 / 9.0, rel=1e-3)
+
+    # Parameterized SQL check: cutoff timestamp passed as $1 parameter
+    assert db._pool is not None
+    assert len(db._pool.calls) == 1
+    sql_text, sql_args = db._pool.calls[0]
+    assert "$1::timestamptz" in sql_text
+    assert sql_args == (now - timedelta(hours=24),)
+
+    # Sorted descending by total_tokens: agy (24000) > lifeos (11500)
+    assert [b.key for b in summary.buckets] == ["agy", "lifeos"]
+    assert summary.buckets[0].level == "harness"
+    assert summary.buckets[0].lane == "cloud"
+    assert summary.buckets[0].total_tokens == 24000
+    assert summary.buckets[0].children[0].key == "gemini-pro"
+    assert summary.buckets[0].children[0].level == "model"
+    assert summary.buckets[0].children[0].children[0].key == "antigravity-bridge"
+    assert summary.buckets[0].children[0].children[0].level == "agent"
+
+    # Both lifeos RPC sessions merge under one 'lifeos' harness -> 'qwen3.8-flash-next' model
+    lifeos_bucket = summary.buckets[1]
+    assert lifeos_bucket.turns == 6
+    assert lifeos_bucket.total_tokens == 11500
+    assert lifeos_bucket.lane == "local"
+    assert len(lifeos_bucket.children) == 1
+    agents = lifeos_bucket.children[0].children
+    assert [a.key for a in agents] == ["session:principal-chat", "session:lifeos-ops"]
+    assert agents[0].total_tokens == 9000
+    assert agents[1].total_tokens == 2500
+
+
+def test_http_ui_telemetry_summary_cookie_only_and_allowlisted_ranges() -> None:
+    cfg = GatewayConfig(bearer_token="tel-secret", ui_password="ui-secret-password")
+    cfg.telemetry = TelemetryConfig(retention_days=30)
+
+    db = _StubTelemetrySummaryDb(sql_rows=[])
+    ui_auth = UiAuthManager(db=cast(Any, db), ui_password=cfg.ui_password)
+    app = create_http_app(
+        config=cfg,
+        db=cast(Any, db),
+        channel=cast(Any, _StubChannel()),
+        approvals=cast(Any, _StubApprovals()),
+        ui_auth=ui_auth,
+        probe_external_overview=False,
+    )
+    client = TestClient(app)
+
+    # POST /v1/telemetry/turns hydrates config.telemetry.retention_days (30)
+    r_post = client.post(
+        "/v1/telemetry/turns",
+        headers={"Authorization": "Bearer tel-secret"},
+        json={"source": "agy:interactive", "status": "done"},
+    )
+    assert r_post.status_code == 200
+    assert db.seen_ttl_days[-1] == 30
+
+    # GET /ui/telemetry/summary MUST reject Bearer token with 401
+    assert (
+        client.get(
+            "/ui/telemetry/summary?range=7d",
+            headers={"Authorization": "Bearer tel-secret"},
+        ).status_code
+        == 401
+    )
+
+    cookie_val, _session = asyncio.run(ui_auth.create_session(auth_method="password"))
+    client.cookies.set(cfg.ui.cookie_name, cookie_val)
+
+    # Cross-origin rejected with 403
+    assert (
+        client.get(
+            "/ui/telemetry/summary?range=7d",
+            headers={"Origin": "https://evil.example", "Sec-Fetch-Site": "cross-site"},
+        ).status_code
+        == 403
+    )
+
+    # Invalid / injection ranges rejected with 422
+    for bad_range in ("90d", "1h", "7d; DROP TABLE principal_turn_telemetry", "all"):
+        r_bad = client.get(
+            f"/ui/telemetry/summary?range={bad_range}",
+            headers={"Origin": "http://testserver", "Sec-Fetch-Site": "same-origin"},
+        )
+        assert r_bad.status_code == 422
+
+    # Allowlisted ranges succeed
+    for good_range in ("24h", "7d", "30d"):
+        r_ok = client.get(
+            f"/ui/telemetry/summary?range={good_range}",
+            headers={"Origin": "http://testserver", "Sec-Fetch-Site": "same-origin"},
+        )
+        assert r_ok.status_code == 200
+        body = r_ok.json()
+        assert body["range"] == good_range
+        assert body["retention_days"] == 30
+        assert body["buckets"] == []

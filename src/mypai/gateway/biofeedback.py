@@ -1,0 +1,857 @@
+"""Zero-LLM, strictly read-only mtime-cached (Bio)-Feedback snapshot reader for Principal Gateway.
+
+Reads ``$LIFEOS_CWD/USER/STATE/{current.json,log.jsonl,body-current.json,body.jsonl}``
+directly via per-file ``(st_mtime_ns, st_size)`` caching with zero LLM calls and
+zero write/mutate capabilities on state files.
+
+Enforces a strict privacy split mirroring ``PimSnapshotReader``:
+- ``summary()`` returns ``BioFeedbackSummaryResponse`` (strictly non-PII availability,
+  timestamps, and stale-dimension counts — safe for Bearer ``GET /v1/biofeedback/summary``).
+- ``ui_snapshot()`` returns ``BioFeedbackUiSnapshotResponse`` (full Mind/Mood +
+  WellTrack Body/Pain projection — strictly for UI-cookie ``GET /ui/biofeedback``).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import shutil
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone, tzinfo
+from pathlib import Path
+from typing import Any, Literal
+
+from mypai.defaults import default_lifeos_cwd
+from mypai.gateway.config import BioFeedbackConfig
+from mypai.gateway.schemas import (
+    BioFeedbackBodyEntry,
+    BioFeedbackHistoryEntry,
+    BioFeedbackMindDimension,
+    BioFeedbackSummaryResponse,
+    BioFeedbackUiSnapshotResponse,
+)
+
+log = logging.getLogger(__name__)
+
+# Pure English display labels for WellTrack's 0..5 pain intensity scale.
+PAIN_LEVEL_LABELS: dict[int, str] = {
+    0: "Pain-Free",
+    1: "Mild",
+    2: "Uncomfortable",
+    3: "Severe",
+    4: "Horrible",
+    5: "Excruciating",
+}
+
+# Canonical 43 front/back WellTrack body_part IDs mapped to pure English region titles.
+# Front: 23 regions; Back: 20 regions (total = 43).
+WELLTRACK_BODY_PARTS: dict[str, str] = {
+    # Front (23)
+    "front_head": "Head (Front)",
+    "front_face": "Face",
+    "front_neck": "Neck (Front)",
+    "front_left_shoulder": "Left Shoulder (Front)",
+    "front_right_shoulder": "Right Shoulder (Front)",
+    "front_chest": "Chest",
+    "front_upper_abdomen": "Upper Abdomen",
+    "front_lower_abdomen": "Lower Abdomen",
+    "front_pelvis": "Pelvis / Groin",
+    "front_left_upper_arm": "Left Upper Arm (Front)",
+    "front_right_upper_arm": "Right Upper Arm (Front)",
+    "front_left_forearm": "Left Forearm (Front)",
+    "front_right_forearm": "Right Forearm (Front)",
+    "front_left_hand": "Left Hand (Front)",
+    "front_right_hand": "Right Hand (Front)",
+    "front_left_thigh": "Left Thigh (Front)",
+    "front_right_thigh": "Right Thigh (Front)",
+    "front_left_knee": "Left Knee",
+    "front_right_knee": "Right Knee",
+    "front_left_shin": "Left Shin",
+    "front_right_shin": "Right Shin",
+    "front_left_foot": "Left Foot (Front)",
+    "front_right_foot": "Right Foot (Front)",
+    # Back (20)
+    "back_head": "Head (Back)",
+    "back_neck": "Neck (Back / Cervical Spine)",
+    "back_left_shoulder": "Left Shoulder (Back)",
+    "back_right_shoulder": "Right Shoulder (Back)",
+    "back_upper_back_left": "Upper Back (Left)",
+    "back_upper_back_middle": "Upper Back (Middle / Thoracic Spine)",
+    "back_upper_back_right": "Upper Back (Right)",
+    "back_lower_back_left": "Lower Back (Left)",
+    "back_lower_back_middle": "Lower Back (Middle / Lumbar Spine)",
+    "back_lower_back_right": "Lower Back (Right)",
+    "back_left_glute": "Left Glute / Hip",
+    "back_right_glute": "Right Glute / Hip",
+    "back_left_upper_arm": "Left Upper Arm (Back)",
+    "back_right_upper_arm": "Right Upper Arm (Back)",
+    "back_left_forearm": "Left Forearm (Back)",
+    "back_right_forearm": "Right Forearm (Back)",
+    "back_left_thigh": "Left Thigh (Back / Hamstring)",
+    "back_right_thigh": "Right Thigh (Back / Hamstring)",
+    "back_left_calf": "Left Calf",
+    "back_right_calf": "Right Calf",
+}
+
+# Pure English display titles and default staleness windows (hours) for State.ts Mind dimensions.
+# Mirrors State.ts builtInDimensions while guaranteeing pure English UI labels.
+MIND_DIMENSION_SPECS: dict[str, tuple[str, float]] = {
+    "H": ("Overall", 72.0),
+    "E": ("Energy", 36.0),
+    "MT": ("Motivation", 72.0),
+    "UR": ("Inner Calm", 72.0),
+    "TP": ("Temperament", 72.0),
+    "AN": ("Fearlessness", 72.0),
+    "FK": ("Focus", 72.0),
+    "M": ("Mood", 36.0),
+    "AU": ("Outlook", 72.0),
+    "SE": ("Self-Worth", 72.0),
+    "ST": ("Stability", 72.0),
+    "SZ": ("Social Drive", 72.0),
+    "PR": ("Productivity", 72.0),
+    "S": ("Sleep", 36.0),
+    "SC": ("Sleep Quality", 36.0),
+    "R": ("Relationships", 168.0),
+    "F": ("Financial", 168.0),
+    "C": ("Creativity", 72.0),
+    "CF": ("Creative Freedom", 72.0),
+}
+
+_FRESHNESS_ONLY_DIMS: frozenset[str] = frozenset({"W", "K", "A"})
+_HISTORY_WINDOW_DAYS = 14
+_MAX_HISTORY_ENTRIES = 200
+
+
+def pain_level_label(level: int) -> str:
+    """Return the canonical pure-English label for WellTrack intensity ``0..5``."""
+    clamped = max(0, min(5, int(level)))
+    return PAIN_LEVEL_LABELS[clamped]
+
+
+def format_pain_level(level: int) -> str:
+    """Return ``'<level> <English Label>'`` (e.g. ``'0 Pain-Free'``, ``'3 Severe'``)."""
+    clamped = max(0, min(5, int(level)))
+    return f"{clamped} {PAIN_LEVEL_LABELS[clamped]}"
+
+
+def body_part_label(body_part: str, fallback: str | None = None) -> str:
+    """Resolve pure-English anatomical region title for a canonical WellTrack ``body_part`` ID."""
+    clean = body_part.strip().lower()
+    if clean in WELLTRACK_BODY_PARTS:
+        return WELLTRACK_BODY_PARTS[clean]
+    if fallback and fallback.strip():
+        return fallback.strip()
+    return clean.replace("_", " ").title() if clean else "Unknown Region"
+
+
+def _default_local_tz() -> tzinfo:
+    return datetime.now().astimezone().tzinfo or timezone.utc
+
+
+def _normalize_now(now: datetime | None) -> datetime:
+    if now is None:
+        return datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        return now.replace(tzinfo=timezone.utc)
+    return now.astimezone(timezone.utc)
+
+
+def _parse_iso_datetime(raw: Any, *, default_tz: tzinfo = timezone.utc) -> datetime | None:
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    candidate = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+    try:
+        dt = datetime.fromisoformat(candidate)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=default_tz)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def _parse_day_start_minutes(day_start: str) -> int:
+    try:
+        hours_s, mins_s = day_start.strip().split(":", 1)
+        hours = int(hours_s)
+        mins = int(mins_s)
+        if 0 <= hours <= 23 and 0 <= mins <= 59:
+            return hours * 60 + mins
+    except (ValueError, AttributeError):
+        pass
+    return 5 * 60  # WellTrack canonical 05:00 boundary
+
+
+def compute_welltrack_day(
+    dt: datetime,
+    *,
+    day_start: str = "05:00",
+    tz: tzinfo | None = None,
+) -> str:
+    """Compute the WellTrack journal day (``YYYY-MM-DD``) respecting the ``05:00`` day boundary."""
+    eff_tz = tz if tz is not None else _default_local_tz()
+    local_dt = dt.astimezone(eff_tz)
+    boundary_mins = _parse_day_start_minutes(day_start)
+    cur_mins = local_dt.hour * 60 + local_dt.minute
+    journal_date: date = local_dt.date()
+    if cur_mins < boundary_mins:
+        journal_date = journal_date - timedelta(days=1)
+    return journal_date.isoformat()
+
+
+def _parse_date_iso(raw: Any) -> date | None:
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if len(text) < 10:
+        return None
+    try:
+        return date.fromisoformat(text[:10])
+    except ValueError:
+        return None
+
+
+def _safe_signed_value(raw: Any) -> int | None:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    val = int(raw)
+    if val == 0 or val < -3 or val > 3:
+        return None
+    return val
+
+
+def _safe_pain_level(raw: Any) -> int | None:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    val = int(raw)
+    if val < 0 or val > 5:
+        return None
+    return val
+
+
+@dataclass(slots=True)
+class _CachedFile:
+    sig: tuple[int, int]
+    data: Any
+
+
+class BioFeedbackSnapshotReader:
+    """Mtime-cached, strictly read-only reader for ``$LIFEOS_CWD/USER/STATE/`` Mind & Body files."""
+
+    def __init__(
+        self,
+        config: BioFeedbackConfig | None = None,
+        *,
+        tz: tzinfo | None = None,
+    ) -> None:
+        self._cfg = config or BioFeedbackConfig()
+        self._state_dir = self._cfg.state_dir
+        self._tz = tz
+        self._file_cache: dict[str, _CachedFile] = {}
+        self._load_count: int = 0
+
+    @property
+    def config(self) -> BioFeedbackConfig:
+        return self._cfg
+
+    @property
+    def state_dir(self) -> Path:
+        return self._state_dir
+
+    @property
+    def load_count(self) -> int:
+        """Total disk reads across cached state files (useful for verifying mtime cache hits)."""
+        return self._load_count
+
+    def _effective_tz(self) -> tzinfo:
+        return self._tz if self._tz is not None else _default_local_tz()
+
+    def _resolve_safe_file(self, filename: str) -> Path | None:
+        """Return *filename* strictly inside non-symlinked ``state_dir``, or None."""
+        root = self._state_dir
+        try:
+            if root.is_symlink() or not root.is_dir():
+                return None
+            resolved_root = root.resolve()
+            candidate = root / filename
+            if candidate.is_symlink():
+                return None
+            if not candidate.is_file():
+                return None
+            resolved = candidate.resolve()
+            if not resolved.is_relative_to(resolved_root):
+                return None
+            return resolved
+        except OSError:
+            return None
+
+    def _read_cached_json(
+        self, filename: str, errors: dict[str, str]
+    ) -> tuple[dict[str, Any] | None, bool]:
+        """Load a JSON object file using ``(st_mtime_ns, st_size)`` caching.
+
+        Returns ``(parsed_dict_or_none, file_exists)``.
+        """
+        path = self._resolve_safe_file(filename)
+        if path is None:
+            self._file_cache.pop(filename, None)
+            return None, False
+        try:
+            st = path.stat()
+        except OSError:
+            self._file_cache.pop(filename, None)
+            return None, False
+
+        sig = (st.st_mtime_ns, st.st_size)
+        cached = self._file_cache.get(filename)
+        if cached is not None and cached.sig == sig:
+            return cached.data, True
+
+        try:
+            parsed = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            log.warning("Could not read biofeedback JSON %s: %s", path, exc)
+            errors[filename] = f"invalid_json: {exc}"
+            self._file_cache.pop(filename, None)
+            return None, True
+
+        if not isinstance(parsed, dict):
+            errors[filename] = "expected JSON object"
+            self._file_cache.pop(filename, None)
+            return None, True
+
+        self._file_cache[filename] = _CachedFile(sig=sig, data=parsed)
+        self._load_count += 1
+        return parsed, True
+
+    def _read_cached_jsonl(
+        self, filename: str, errors: dict[str, str]
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Load a JSONL file using ``(st_mtime_ns, st_size)`` caching.
+
+        Returns ``(rows, file_exists)``.
+        """
+        path = self._resolve_safe_file(filename)
+        if path is None:
+            self._file_cache.pop(filename, None)
+            return [], False
+        try:
+            st = path.stat()
+        except OSError:
+            self._file_cache.pop(filename, None)
+            return [], False
+
+        sig = (st.st_mtime_ns, st.st_size)
+        cached = self._file_cache.get(filename)
+        if cached is not None and cached.sig == sig:
+            return cached.data, True
+
+        rows: list[dict[str, Any]] = []
+        bad_lines = 0
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError as exc:
+            log.warning("Could not read biofeedback JSONL %s: %s", path, exc)
+            errors[filename] = f"read_error: {exc}"
+            self._file_cache.pop(filename, None)
+            return [], True
+
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                item = json.loads(line)
+            except ValueError:
+                bad_lines += 1
+                continue
+            if isinstance(item, dict):
+                rows.append(item)
+            else:
+                bad_lines += 1
+
+        if bad_lines:
+            errors[filename] = f"skipped {bad_lines} malformed line(s)"
+
+        self._file_cache[filename] = _CachedFile(sig=sig, data=rows)
+        self._load_count += 1
+        return rows, True
+
+    def _compute_snapshot(self, *, now: datetime | None = None) -> BioFeedbackUiSnapshotResponse:
+        cur = _normalize_now(now)
+        eff_tz = self._effective_tz()
+        day_start = self._cfg.day_start
+        current_day = compute_welltrack_day(cur, day_start=day_start, tz=eff_tz)
+        cutoff_date = date.fromisoformat(current_day) - timedelta(days=_HISTORY_WINDOW_DAYS - 1)
+
+        if not self._cfg.enabled:
+            return BioFeedbackUiSnapshotResponse(
+                configured=False,
+                available=False,
+                day_start=day_start,
+                current_day=current_day,
+            )
+
+        dir_exists = not self._state_dir.is_symlink() and self._state_dir.is_dir()
+        if not dir_exists:
+            self._file_cache.clear()
+            return BioFeedbackUiSnapshotResponse(
+                configured=True,
+                available=False,
+                day_start=day_start,
+                current_day=current_day,
+            )
+
+        errors: dict[str, str] = {}
+        mind_current, has_mind_current = self._read_cached_json("current.json", errors)
+        mind_log, has_mind_log = self._read_cached_jsonl("log.jsonl", errors)
+        body_current, has_body_current = self._read_cached_json("body-current.json", errors)
+        body_log, has_body_log = self._read_cached_jsonl("body.jsonl", errors)
+
+        any_file = has_mind_current or has_mind_log or has_body_current or has_body_log
+        if not any_file:
+            return BioFeedbackUiSnapshotResponse(
+                configured=True,
+                available=False,
+                day_start=day_start,
+                current_day=current_day,
+                errors=errors,
+            )
+
+        # 1. Mind/Mood dimensions from current.json (with fallback derivation from log.jsonl)
+        mind_dims_raw: dict[str, dict[str, Any]] = {}
+        windows_raw: dict[str, Any] = {}
+        if isinstance(mind_current, dict):
+            raw_dims = mind_current.get("dims")
+            if isinstance(raw_dims, dict):
+                for code, entry in raw_dims.items():
+                    if isinstance(code, str) and isinstance(entry, dict):
+                        mind_dims_raw[code.upper()] = entry
+            raw_win = mind_current.get("windows")
+            if isinstance(raw_win, dict):
+                windows_raw = raw_win
+
+        if not mind_dims_raw and mind_log:
+            for row in mind_log:
+                dim = str(row.get("dim") or "").strip().upper()
+                if not dim or dim in _FRESHNESS_ONLY_DIMS:
+                    continue
+                mind_dims_raw[dim] = row
+
+        mind_dimensions: list[BioFeedbackMindDimension] = []
+        last_mind_dt: datetime | None = None
+        last_mind_at: str | None = None
+        latest_mind_note: str | None = None
+        latest_note_dt: datetime | None = None
+        stale_dimensions_count = 0
+
+        # Order known Mind dimensions first, then any custom rating dims from current.json
+        ordered_codes: list[str] = list(MIND_DIMENSION_SPECS.keys())
+        for code in mind_dims_raw:
+            if code not in MIND_DIMENSION_SPECS and code not in _FRESHNESS_ONLY_DIMS:
+                ordered_codes.append(code)
+
+        for code in ordered_codes:
+            entry = mind_dims_raw.get(code)
+            if entry is None:
+                continue
+            val = _safe_signed_value(entry.get("value"))
+            if val is None and code not in MIND_DIMENSION_SPECS:
+                continue
+
+            ts_raw = entry.get("ts")
+            ts_str = str(ts_raw).strip() if isinstance(ts_raw, str) and ts_raw.strip() else None
+            ts_dt = _parse_iso_datetime(ts_str, default_tz=eff_tz) if ts_str else None
+
+            default_label, default_stale_h = MIND_DIMENSION_SPECS.get(code, (code, 72.0))
+            stale_h = default_stale_h
+            win_obj = windows_raw.get(code)
+            if isinstance(win_obj, dict):
+                raw_stale = win_obj.get("stale")
+                if isinstance(raw_stale, (int, float)) and raw_stale > 0:
+                    stale_h = float(raw_stale)
+
+            if ts_dt is None:
+                is_stale = True
+            else:
+                age_hours = (cur - ts_dt).total_seconds() / 3600.0
+                is_stale = age_hours > stale_h
+                if last_mind_dt is None or ts_dt > last_mind_dt:
+                    last_mind_dt = ts_dt
+                    last_mind_at = ts_str
+
+            note_raw = entry.get("note")
+            if isinstance(note_raw, str) and note_raw.strip():
+                if latest_note_dt is None or (ts_dt is not None and ts_dt >= latest_note_dt):
+                    latest_note_dt = ts_dt or cur
+                    latest_mind_note = note_raw.strip()
+
+            if is_stale:
+                stale_dimensions_count += 1
+
+            mind_dimensions.append(
+                BioFeedbackMindDimension(
+                    key=code.lower(),
+                    label=default_label,
+                    code=code,
+                    value=val,
+                    updated_at=ts_str,
+                    stale=is_stale,
+                )
+            )
+
+        # Also check log.jsonl for newer mind timestamp / note
+        for row in mind_log:
+            ts_raw = row.get("ts")
+            ts_str = str(ts_raw).strip() if isinstance(ts_raw, str) and ts_raw.strip() else None
+            ts_dt = _parse_iso_datetime(ts_str, default_tz=eff_tz) if ts_str else None
+            if ts_dt is not None and (last_mind_dt is None or ts_dt > last_mind_dt):
+                last_mind_dt = ts_dt
+                last_mind_at = ts_str
+            note_raw = row.get("note")
+            if isinstance(note_raw, str) and note_raw.strip():
+                if latest_note_dt is None or (ts_dt is not None and ts_dt >= latest_note_dt):
+                    latest_note_dt = ts_dt or cur
+                    latest_mind_note = note_raw.strip()
+
+        # 2. Body/Pain from body.jsonl & body-current.json (WellTrack 0..5 + 05:00 day boundary)
+        last_body_dt: datetime | None = None
+        last_body_at: str | None = None
+        body_history_14d: list[BioFeedbackHistoryEntry] = []
+
+        # Track per-day body status for 14-day stats and current-day derivation
+        day_has_pain: dict[str, bool] = {}
+        day_has_pain_free: dict[str, bool] = {}
+        latest_today_record: tuple[datetime, str, list[BioFeedbackBodyEntry]] | None = None
+
+        for row in body_log:
+            ts_raw = row.get("ts")
+            ts_str = str(ts_raw).strip() if isinstance(ts_raw, str) and ts_raw.strip() else None
+            ts_dt = _parse_iso_datetime(ts_str, default_tz=eff_tz) if ts_str else None
+            if ts_dt is None or ts_str is None:
+                continue
+
+            if last_body_dt is None or ts_dt > last_body_dt:
+                last_body_dt = ts_dt
+                last_body_at = ts_str
+
+            raw_day = row.get("day")
+            parsed_day = _parse_date_iso(raw_day)
+            row_day = (
+                parsed_day.isoformat()
+                if parsed_day is not None
+                else compute_welltrack_day(ts_dt, day_start=day_start, tz=eff_tz)
+            )
+            row_date = date.fromisoformat(row_day)
+
+            raw_kind = str(row.get("kind") or "").strip().lower()
+            raw_entries = row.get("entries")
+            parsed_entries: list[BioFeedbackBodyEntry] = []
+            if isinstance(raw_entries, list):
+                for item in raw_entries:
+                    if not isinstance(item, dict):
+                        continue
+                    bp = str(item.get("body_part") or "").strip()
+                    lvl = _safe_pain_level(item.get("level"))
+                    if not bp or lvl is None:
+                        continue
+                    parsed_entries.append(
+                        BioFeedbackBodyEntry(
+                            body_part=bp,
+                            label=body_part_label(
+                                bp,
+                                fallback=str(item.get("label") or "").strip() or None,
+                            ),
+                            level=lvl,
+                            level_label=pain_level_label(lvl),
+                            updated_at=ts_str,
+                        )
+                    )
+
+            if raw_kind == "pain_free":
+                kind: Literal["pain_free", "pain"] = "pain_free"
+            elif raw_kind == "pain":
+                kind = "pain"
+            elif any(e.level > 0 for e in parsed_entries):
+                kind = "pain"
+            else:
+                kind = "pain_free"
+
+            if row_date >= cutoff_date:
+                if kind == "pain" or any(e.level > 0 for e in parsed_entries):
+                    day_has_pain[row_day] = True
+                else:
+                    day_has_pain_free[row_day] = True
+
+                note_str = str(row.get("note") or "").strip()
+                source_str = str(row.get("source") or "").strip()
+                max_lvl = max((e.level for e in parsed_entries), default=0)
+                body_history_14d.append(
+                    BioFeedbackHistoryEntry(
+                        ts=ts_str,
+                        day=row_day,
+                        kind=kind,
+                        summary={
+                            "max_level": max_lvl,
+                            "max_level_label": pain_level_label(max_lvl),
+                            "region_count": len([e for e in parsed_entries if e.level > 0]),
+                        },
+                        entries=parsed_entries,
+                        note=note_str,
+                        source=source_str,
+                    )
+                )
+
+            if row_day == current_day:
+                if latest_today_record is None or ts_dt >= latest_today_record[0]:
+                    latest_today_record = (ts_dt, kind, parsed_entries)
+
+        # Merge body-current.json if present (and newer/authoritative when body.jsonl is absent)
+        body_active_regions: list[BioFeedbackBodyEntry] = []
+        body_pain_free_today: bool | None = None
+
+        if latest_today_record is not None:
+            _ts_today, today_kind, today_entries = latest_today_record
+            if today_kind == "pain_free" and not any(e.level > 0 for e in today_entries):
+                body_pain_free_today = True
+                body_active_regions = []
+            else:
+                body_pain_free_today = False
+                body_active_regions = [e for e in today_entries if e.level > 0]
+        elif isinstance(body_current, dict):
+            bc_day = str(body_current.get("current_day") or "").strip()
+            bc_last = body_current.get("last_body_at") or body_current.get("updated")
+            if isinstance(bc_last, str) and bc_last.strip():
+                bc_dt = _parse_iso_datetime(bc_last, default_tz=eff_tz)
+                if bc_dt is not None and (last_body_dt is None or bc_dt > last_body_dt):
+                    last_body_dt = bc_dt
+                    last_body_at = bc_last.strip()
+            if not bc_day or bc_day == current_day:
+                raw_pf = body_current.get("pain_free_today")
+                if isinstance(raw_pf, bool):
+                    body_pain_free_today = raw_pf
+                raw_regions = body_current.get("active_regions")
+                if isinstance(raw_regions, list):
+                    for item in raw_regions:
+                        if not isinstance(item, dict):
+                            continue
+                        bp = str(item.get("body_part") or "").strip()
+                        lvl = _safe_pain_level(item.get("level"))
+                        if not bp or lvl is None or lvl == 0:
+                            continue
+                        body_active_regions.append(
+                            BioFeedbackBodyEntry(
+                                body_part=bp,
+                                label=body_part_label(
+                                    bp,
+                                    fallback=str(item.get("label") or "").strip() or None,
+                                ),
+                                level=lvl,
+                                level_label=pain_level_label(lvl),
+                                updated_at=(
+                                    str(item["updated_at"]).strip()
+                                    if isinstance(item.get("updated_at"), str)
+                                    and item["updated_at"].strip()
+                                    else last_body_at
+                                ),
+                            )
+                        )
+
+        all_logged_days = set(day_has_pain.keys()) | set(day_has_pain_free.keys())
+        pain_free_days = {d for d in day_has_pain_free if d not in day_has_pain}
+        body_logged_days_14d = len(all_logged_days)
+        body_pain_free_days_14d = len(pain_free_days)
+        if not body_log and isinstance(body_current, dict):
+            raw_logged = body_current.get("logged_days_14d")
+            raw_pf_days = body_current.get("pain_free_days_14d")
+            if isinstance(raw_logged, int) and not isinstance(raw_logged, bool):
+                body_logged_days_14d = max(0, raw_logged)
+            if isinstance(raw_pf_days, int) and not isinstance(raw_pf_days, bool):
+                body_pain_free_days_14d = max(0, raw_pf_days)
+
+        # 3. Mind 14-day history from log.jsonl (group ratings sharing exact ts + source + note)
+        mind_history_groups: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+        for row in mind_log:
+            ts_raw = row.get("ts")
+            ts_str = str(ts_raw).strip() if isinstance(ts_raw, str) and ts_raw.strip() else None
+            ts_dt = _parse_iso_datetime(ts_str, default_tz=eff_tz) if ts_str else None
+            if ts_dt is None or ts_str is None:
+                continue
+            dim = str(row.get("dim") or "").strip().upper()
+            val = _safe_signed_value(row.get("value"))
+            if not dim or dim in _FRESHNESS_ONLY_DIMS or val is None:
+                continue
+            parsed_day = _parse_date_iso(row.get("day"))
+            row_day = (
+                parsed_day.isoformat()
+                if parsed_day is not None
+                else compute_welltrack_day(ts_dt, day_start=day_start, tz=eff_tz)
+            )
+            if date.fromisoformat(row_day) < cutoff_date:
+                continue
+            note_str = str(row.get("note") or "").strip()
+            source_str = str(row.get("source") or "").strip()
+            gkey = (ts_str, row_day, source_str, note_str)
+            group = mind_history_groups.setdefault(gkey, {})
+            group[dim] = val
+
+        mind_history_14d: list[BioFeedbackHistoryEntry] = [
+            BioFeedbackHistoryEntry(
+                ts=ts_str,
+                day=row_day,
+                kind="mind",
+                summary=ratings,
+                entries=[],
+                note=note_str,
+                source=source_str,
+            )
+            for (ts_str, row_day, source_str, note_str), ratings in mind_history_groups.items()
+        ]
+
+        combined_history = [*mind_history_14d, *body_history_14d]
+        combined_history.sort(key=lambda item: item.ts, reverse=True)
+        combined_history = combined_history[:_MAX_HISTORY_ENTRIES]
+
+        generated_at: str | None = None
+        for cand in (
+            body_current.get("updated") if isinstance(body_current, dict) else None,
+            mind_current.get("updated") if isinstance(mind_current, dict) else None,
+            last_body_at,
+            last_mind_at,
+        ):
+            if isinstance(cand, str) and cand.strip():
+                generated_at = cand.strip()
+                break
+
+        return BioFeedbackUiSnapshotResponse(
+            configured=True,
+            available=True,
+            day_start=day_start,
+            current_day=current_day,
+            generated_at=generated_at,
+            last_mind_at=last_mind_at,
+            last_body_at=last_body_at,
+            stale_dimensions_count=stale_dimensions_count,
+            mind_dimensions=mind_dimensions,
+            latest_mind_note=latest_mind_note,
+            body_active_regions=body_active_regions,
+            body_pain_free_today=body_pain_free_today,
+            body_pain_free_days_14d=body_pain_free_days_14d,
+            body_logged_days_14d=body_logged_days_14d,
+            history_14d=combined_history,
+            errors=errors,
+        )
+
+    def summary(self, *, now: datetime | None = None) -> BioFeedbackSummaryResponse:
+        """Return strictly non-PII availability, timestamps, and stale count (Bearer-safe)."""
+        snap = self._compute_snapshot(now=now)
+        return BioFeedbackSummaryResponse(
+            configured=snap.configured,
+            available=snap.available,
+            last_mind_at=snap.last_mind_at,
+            last_body_at=snap.last_body_at,
+            stale_dimensions_count=snap.stale_dimensions_count,
+        )
+
+    def ui_snapshot(self, *, now: datetime | None = None) -> BioFeedbackUiSnapshotResponse:
+        """Return full read-only (Bio)-Feedback projection (strictly for UI-cookie ``/ui/biofeedback``)."""
+        return self._compute_snapshot(now=now)
+
+
+def resolve_biofeedback_tool_path(
+    *,
+    lifeos_dir: Path | None = None,
+    lifeos_cwd: Path | None = None,
+) -> Path | None:
+    """Locate local ``BioFeedback.ts`` (``$LIFEOS_DIR/TOOLS/BioFeedback.ts``, fallback ``~/.claude/LIFEOS/TOOLS``)."""
+    candidates: list[Path] = []
+    if lifeos_dir is not None:
+        base_dir = lifeos_dir.expanduser()
+        candidates.extend(
+            [
+                base_dir / "TOOLS" / "BioFeedback.ts",
+                base_dir / "LIFEOS" / "TOOLS" / "BioFeedback.ts",
+            ]
+        )
+    else:
+        env_dir = (os.environ.get("LIFEOS_DIR") or "").strip()
+        if env_dir:
+            base_dir = Path(os.path.expandvars(env_dir)).expanduser()
+            candidates.extend(
+                [
+                    base_dir / "TOOLS" / "BioFeedback.ts",
+                    base_dir / "LIFEOS" / "TOOLS" / "BioFeedback.ts",
+                ]
+            )
+        candidates.append(Path.home() / ".claude" / "LIFEOS" / "TOOLS" / "BioFeedback.ts")
+
+    cwd_base = (lifeos_cwd or default_lifeos_cwd()).expanduser()
+    candidates.extend(
+        [cwd_base / "TOOLS" / "BioFeedback.ts", cwd_base / "LIFEOS" / "TOOLS" / "BioFeedback.ts"]
+    )
+
+    for candidate in candidates:
+        if candidate.is_file() and not candidate.is_symlink():
+            return candidate
+    return None
+
+
+async def spawn_biofeedback_checkin(
+    *,
+    source: str = "ui",
+    lifeos_dir: Path | None = None,
+    lifeos_cwd: Path | None = None,
+    state_dir: Path | None = None,
+    bun_bin: str | None = None,
+) -> tuple[bool, str]:
+    """Trigger local ``BioFeedback.ts checkin`` asynchronously without blocking the HTTP request."""
+    tool_path = resolve_biofeedback_tool_path(lifeos_dir=lifeos_dir, lifeos_cwd=lifeos_cwd)
+    if tool_path is None:
+        return False, "BioFeedback.ts not found under LIFEOS_DIR or LIFEOS_CWD"
+
+    bun_exe = bun_bin or shutil.which("bun")
+    if not bun_exe:
+        return False, "bun executable not found on PATH"
+
+    cmd = [bun_exe, str(tool_path), "checkin", "--source", source]
+    cwd_path = (lifeos_cwd or default_lifeos_cwd()).expanduser()
+    cwd_str = str(cwd_path) if cwd_path.is_dir() else None
+    child_env = dict(os.environ)
+    if state_dir is not None:
+        child_env["LIFEOS_STATE_DIR"] = str(state_dir)
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            cwd=cwd_str,
+            env=child_env,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        log.info(
+            "Spawned async BioFeedback check-in (pid=%s, source=%s)",
+            proc.pid,
+            source,
+        )
+        return True, f"Check-in triggered (pid={proc.pid})"
+    except OSError as exc:
+        log.warning("Failed to spawn BioFeedback.ts checkin: %s", exc)
+        return False, f"Failed to start BioFeedback check-in: {exc}"
+
+
+__all__ = [
+    "MIND_DIMENSION_SPECS",
+    "PAIN_LEVEL_LABELS",
+    "WELLTRACK_BODY_PARTS",
+    "BioFeedbackSnapshotReader",
+    "body_part_label",
+    "compute_welltrack_day",
+    "format_pain_level",
+    "pain_level_label",
+    "resolve_biofeedback_tool_path",
+    "spawn_biofeedback_checkin",
+]

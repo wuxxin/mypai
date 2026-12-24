@@ -123,7 +123,15 @@ decisions:
       judge: policy-judge
       require_high_confidence: true
       require_cited_rule_for_ask: true
-    # Terminal AFK escalations and general DAG human.task steps default to human_only (opt-in via policy).
+    # Terminal escalations delegate low/normal approvals & rule-cited asks ONLY while AFK/DND;
+    # active, mobile, or unknown/stale presence falls through to human_only.
+    - kind: approval
+      origin_type: terminal_escalate
+      risk_levels: [low, normal]
+      when_presence: [afk, dnd]
+      mode: delegate
+      judge: policy-judge
+      require_high_confidence: true
     - kind: approval
       origin_type: terminal_escalate
       risk_levels: [low, normal]
@@ -131,11 +139,21 @@ decisions:
     - kind: ask
       origin_type: terminal_escalate
       risk_levels: [low, normal]
+      when_presence: [afk, dnd]
+      mode: delegate
+      judge: policy-judge
+      require_high_confidence: true
+      require_cited_rule_for_ask: true
+    - kind: ask
+      origin_type: terminal_escalate
+      risk_levels: [low, normal]
       mode: human_only
+    # General Dagu HITL steps attach local policy-judge advisory notes without auto-completing.
     - kind: dagu_hitl
       dag_name: "*"
       risk_levels: [low, normal]
-      mode: human_only
+      mode: advisory
+      judge: policy-judge
 
 notifications:
   workflows:

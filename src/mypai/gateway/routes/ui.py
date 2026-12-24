@@ -19,6 +19,7 @@ from starlette.routing import Route
 
 from mypai.defaults import default_web_dist_dir
 from mypai.gateway.attachments import is_inline_safe_mime
+from mypai.gateway.biofeedback import spawn_biofeedback_checkin
 from mypai.gateway.board_schemas import (
     BoardCardCreateRequest,
     BoardCardPatchRequest,
@@ -35,6 +36,7 @@ from mypai.gateway.routes.common import NO_STORE_HEADERS, read_json_dict
 from mypai.gateway.routes.principal_io import build_attention_queue, read_approval_plan
 from mypai.gateway.rpc_session_base import redact_trace_preview
 from mypai.gateway.schemas import (
+    BioFeedbackUiSnapshotResponse,
     DeviceActionRequest,
     DeviceActionResponse,
     ManualDndRequest,
@@ -42,7 +44,11 @@ from mypai.gateway.schemas import (
     RoutingModeUpdateRequest,
     UiCaptureResponse,
 )
-from mypai.gateway.telemetry import sanitize_call_id
+from mypai.gateway.telemetry import (
+    TELEMETRY_SUMMARY_RANGES,
+    TurnTelemetryService,
+    sanitize_call_id,
+)
 from mypai.gateway.ui_auth import UiAuthManager
 from mypai.gateway.ui_surface import (
     ChoiceGroupComponent,
@@ -201,6 +207,67 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
         return JSONResponse(
             payload.model_dump(mode="json"),
             headers={"Cache-Control": "no-store"},
+        )
+
+    def _resolve_biofeedback_reader(request: Request) -> Any:
+        if ctx.biofeedback is not None:
+            return ctx.biofeedback
+        state_reader = getattr(request.app.state, "biofeedback", None)
+        if state_reader is not None:
+            return state_reader
+        return ctx.get_biofeedback_reader()
+
+    async def ui_biofeedback(request: Request) -> Response:
+        """Strictly cookie-only read-only (Bio)-Feedback Mind + Body snapshot (401 on Bearer)."""
+        err = await _require_cookie_same_origin(request)
+        if err is not None:
+            return err
+        reader = _resolve_biofeedback_reader(request)
+        if reader is None or not hasattr(reader, "ui_snapshot"):
+            payload = BioFeedbackUiSnapshotResponse()
+        else:
+            raw_snap = reader.ui_snapshot()
+            payload = (
+                raw_snap
+                if isinstance(raw_snap, BioFeedbackUiSnapshotResponse)
+                else BioFeedbackUiSnapshotResponse.model_validate(raw_snap)
+            )
+        return JSONResponse(
+            payload.model_dump(mode="json"),
+            headers=NO_STORE_HEADERS,
+        )
+
+    async def ui_biofeedback_checkin(request: Request) -> Response:
+        """Cookie + CSRF-protected async trigger for local ``BioFeedback.ts checkin``."""
+        _session, err = await ctx.require_ui_mutation(request)
+        if err is not None:
+            return err
+        if not ctx.config.biofeedback.enabled:
+            return JSONResponse(
+                {"ok": False, "error": "Bio-Feedback is disabled in gateway config"},
+                status_code=503,
+                headers=NO_STORE_HEADERS,
+            )
+        reader = _resolve_biofeedback_reader(request)
+        state_dir = getattr(reader, "state_dir", ctx.config.biofeedback.state_dir)
+        ok, detail = await spawn_biofeedback_checkin(source="ui", state_dir=state_dir)
+        if not ok:
+            return JSONResponse(
+                {"ok": False, "triggered": False, "error": detail},
+                status_code=503,
+                headers=NO_STORE_HEADERS,
+            )
+        if ctx.presence is not None:
+            ctx.presence.record_interaction("desktop")
+        await ctx.log_ui_mutation(
+            "biofeedback_checkin",
+            "triggered local BioFeedback.ts A2UI check-in",
+            {"detail": detail},
+        )
+        return JSONResponse(
+            {"ok": True, "triggered": True, "detail": detail},
+            status_code=202,
+            headers=NO_STORE_HEADERS,
         )
 
     async def ui_capture(request: Request) -> Response:
@@ -964,6 +1031,29 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
             return JSONResponse({"error": reason}, status_code=403, headers=NO_STORE_HEADERS)
         return None
 
+    async def ui_telemetry_summary(request: Request) -> Response:
+        """Strictly cookie-only Total MyPAI Usage summary (24h | 7d | 30d; 401 on Bearer)."""
+        err = await _require_cookie_same_origin(request)
+        if err is not None:
+            return err
+        range_key = (request.query_params.get("range") or "7d").strip().lower()
+        if range_key not in TELEMETRY_SUMMARY_RANGES:
+            return JSONResponse(
+                {"error": "Query parameter 'range' must be one of: 24h, 7d, 30d"},
+                status_code=422,
+                headers=NO_STORE_HEADERS,
+            )
+        service = TurnTelemetryService(
+            ctx.db,
+            event_bus=ctx.event_bus,
+            retention_days=ctx.config.telemetry.retention_days,
+        )
+        summary = await service.summarize_turns(range_key=range_key)
+        return JSONResponse(
+            summary.model_dump(mode="json"),
+            headers=NO_STORE_HEADERS,
+        )
+
     async def ui_telemetry_turn_requests(request: Request) -> Response:
         err = await _require_cookie_same_origin(request)
         if err is not None:
@@ -1694,6 +1784,8 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
         Route("/ui/overview", ui_overview, methods=["GET"]),
         Route("/ui/attention", ui_attention, methods=["GET"]),
         Route("/ui/pim", ui_pim, methods=["GET"]),
+        Route("/ui/biofeedback", ui_biofeedback, methods=["GET"]),
+        Route("/ui/biofeedback/checkin", ui_biofeedback_checkin, methods=["POST"]),
         Route("/ui/capture", ui_capture, methods=["POST"]),
         Route("/ui/devices/{device_id}/action", ui_device_action, methods=["POST"]),
         Route("/ui/approvals/{approval_id}/plan", ui_approval_plan, methods=["GET"]),
@@ -1702,6 +1794,11 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
         Route("/ui/presence", ui_presence, methods=["POST"]),
         Route("/ui/presence/dnd", ui_presence_dnd, methods=["POST"]),
         Route("/ui/presence/routing", ui_presence_routing, methods=["POST"]),
+        Route(
+            "/ui/telemetry/summary",
+            ui_telemetry_summary,
+            methods=["GET"],
+        ),
         Route(
             "/ui/telemetry/turns/{call_id}/requests",
             ui_telemetry_turn_requests,

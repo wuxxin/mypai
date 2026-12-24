@@ -30,10 +30,12 @@ from mypai.gateway.sessions import NamedSessionManager
 from mypai.gateway.ui_auth import UiAuthManager, UiSession, sanitize_next_path
 
 if TYPE_CHECKING:
+    from mypai.gateway.biofeedback import BioFeedbackSnapshotReader
     from mypai.gateway.board import BoardService
     from mypai.gateway.board_dispatcher import BoardDispatcher
     from mypai.gateway.decisions import DecisionEngine
     from mypai.gateway.inference_bridge import InferenceEventBridge
+    from mypai.gateway.voice_notes import VoiceNoteRouter
 
 log = logging.getLogger(__name__)
 
@@ -92,8 +94,35 @@ class GatewayContext:
     board_dispatcher: BoardDispatcher | None = None
     inference_bridge: InferenceEventBridge | None = None
     pim: Any = None
+    biofeedback: BioFeedbackSnapshotReader | Any | None = None
+    voice_notes: VoiceNoteRouter | Any | None = None
     probe_external_overview: bool = True
     ui_sec_headers: dict[str, str] = field(default_factory=lambda: dict(UI_SECURITY_HEADERS))
+
+    def get_biofeedback_reader(self) -> Any:
+        """Return configured BioFeedbackSnapshotReader, instantiating lazily from config if unset."""
+        if self.biofeedback is None:
+            from mypai.gateway.biofeedback import BioFeedbackSnapshotReader
+
+            self.biofeedback = BioFeedbackSnapshotReader(self.config.biofeedback)
+        return self.biofeedback
+
+    def get_voice_note_router(self) -> Any:
+        """Return configured VoiceNoteRouter, instantiating lazily from context if unset."""
+        if self.voice_notes is None:
+            from mypai.gateway.voice_notes import VoiceNoteRouter
+
+            self.voice_notes = VoiceNoteRouter(
+                self.config,
+                board=self.board,
+                informs=self.informs,
+                sessions=self.sessions,
+                chat=self.chat,
+                attachments=self.attachments,
+                db=self.db,
+                event_bus=self.event_bus,
+            )
+        return self.voice_notes
 
     async def require_ui_session(
         self,
