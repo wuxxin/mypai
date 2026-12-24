@@ -1,10 +1,10 @@
 # Full Interactive E2E Testing (Antigravity GUI + Principal)
 
-Repeatable live test that proves the whole stack from the principal's point of view (**Cumulative Phases 0–16 Live E2E & Regression Gate**). Antigravity-GUI (`agy`, cloud) drives the MCP spine, while the human principal answers on **Signal**, **GNOME Desktop**, and **`:22085/ui`**. Run it before signing off any change that touches the gateway, MCP servers, sandbox manifests, local inference, Work Board, or Dagu.
+Repeatable live test that proves the whole stack from the principal's point of view (**Cumulative Phases 0–18 Live E2E & Regression Gate**). Antigravity-GUI (`agy`, cloud) drives the MCP spine, while the human principal answers on **Signal**, **GNOME Desktop**, and **`:22085/ui`**. Run it before signing off any change that touches the gateway, MCP servers, sandbox manifests, local inference, Work Board, or Dagu.
 
 Offline gates run first (`make all`, `make docs`); this page covers what only a live system can verify.
 
-> **Important — Cumulative regression gate:** always run the whole battery (Parts 0 → 16), not just the area you changed. Ask the principal to start a `lifeos` terminal if none is running (Part 3 needs one), and to be at the phone and desktop for Parts 4–16.
+> **Important — Cumulative regression gate:** always run the whole battery (Parts 0 → 18), not just the area you changed. Ask the principal to start a `lifeos` terminal if none is running (Part 3 needs one), and to be at the phone and desktop for Parts 4–18.
 
 ## Test Flow
 
@@ -28,12 +28,12 @@ sequenceDiagram
     GW-->>AG: decision (wait or callback)
     P->>GW: Part 5 - Signal chat, voice note, image, /status, /system upgrade, /close
     GW->>LO: principal-chat (omp --rpc-ui)
-    AG->>DA: Part 6 & 9 - Dagu 2.31.1 (7 queues, 23 DAGs) + llm-call / local-media / codex-shim
+    AG->>DA: Part 6 & 9 - Dagu 2.31.1 (7 queues, 21 DAGs) + llm-call / local-media / codex-shim
     P->>GW: Part 9 - Work Items E2E (private_required + non_private cards + harvest)
     GW->>DA: JIT Dispatcher -> plan/build/verify/ship-serial
     P-->>GW: /board promote|ok|ship + Diff2HtmlUI iframe review
     AG->>GW: Part 10–14 - Confined inference, Attention, Validity Gate, PIM, Voice WS, Live Trace & AUR mypai-git
-    P->>GW: Part 15–16 - Persona isolation, HTTP hooks, Hybrid Mood Review (/mood · #/mood · --mood) & agy Stop telemetry
+    P->>GW: Part 15–18 - Persona isolation, HTTP hooks, agy Stop telemetry, DecisionEngine, redesigned UI, SNI tray & dictation
 ```
 
 ## Prerequisites
@@ -50,7 +50,7 @@ sequenceDiagram
 | Unit + bridge + typecheck | `make all` | green |
 | Docs | `make docs` | strict build, 0 warnings |
 | Sandbox & confinement tests | `pytest tests/unit/test_sandbox_ctl.py tests/unit/test_sandbox_confinement.py tests/unit/test_local_router.py` | green |
-| Dagu DAGs | `dagu validate workflows/dagu/dags/*.yaml` | all 23 valid |
+| Dagu DAGs | `dagu validate workflows/dagu/dags/*.yaml` | all 21 valid |
 | LifeOS overlay | `bun src/omp-lifeos-overlay/tools/lifeos-diff.ts --check` and `lifeos-overlay.ts --privacy-scan` | `issues=0`, `0 hits` |
 | Shell | `shellcheck bin/*` | clean |
 
@@ -61,7 +61,7 @@ Ask the Antigravity agent to run, and report raw results:
 1. `local-tools:list_media_models` returns the router models including `qwen3.8-flash-next`, `nanbeige4.3-3b`, `qwen3-embedding`, `whisper-1`, and `kokoro` (6 tools total in `local-tools-mcp`).
 2. `local-tools:extract_document` extracts clean text/metadata from a local PDF, Office, or HTML sample under `~/agent-shared/` without cloud calls.
 3. `principal:principal_gateway_health` returns `ok: true`, `db: true`, `sse_connected: true`.
-4. `workflow:dagu_read {"target": "dags"}` lists all 23 canonical DAGs (15 scheduled/on-demand/HITL including `daily-digest`, `multimodal-ingest`, `pim-sync-local`, `morning-review`, `evening-review`, `hitl-smoke`, and the six `lifeos-*`, plus the 8 Work Board stage DAGs); scheduled runs show `succeeded`.
+4. `workflow:dagu_read {"target": "dags"}` lists all 21 canonical DAGs (13 scheduled/on-demand/HITL including `daily-digest`, `multimodal-ingest`, `pim-sync-local`, `hitl-smoke`, and the six `lifeos-*`, plus the 8 Work Board stage DAGs); scheduled runs show `succeeded`.
 5. `peers:peers_policy` shows `role="admin"` (`can_talk_to_lifeos: true`, `can_manage_gateway_sessions: true`, `can_signal_external: true`).
 
 ## Part 2: Mesh Visibility, Unified CLIs & Mount Isolation
@@ -128,10 +128,10 @@ Three sub-tests, each must report `outcome: "woken"` or an equivalent delivered 
 
 ## Part 9: Phase 9 E2E Battery (Dagu `2.31.1`, Wrappers, Telemetry & Work Items)
 
-### 9A. Dagu `2.31.1`, Two Local Workers & 23 DAGs
+### 9A. Dagu `2.31.1`, Two Local Workers & 21 DAGs
 
 1. Verify `dagu version` reports **`2.31.1`**, `experimental_connections: false` is active in `~/.config/dagu/config.yaml`, and both `mypai-dagu-local` (`tier=exec`, `max-active-runs=1`) and `mypai-dagu-cron` (`tier=cron`, `max-active-runs=2`) are connected over `127.0.0.1:50055`.
-2. Call `workflow:dagu_read {"target": "dags"}` and confirm all **23 canonical DAGs** are registered across the **7 queues** (`cron-local`, `intake-local`, `exec-local`, `plan-cloud`, `build-cloud`, `verify-cloud`, `ship-serial`) with zero legacy `local` or `cloud` single-lane queue entries.
+2. Call `workflow:dagu_read {"target": "dags"}` and confirm all **21 canonical DAGs** are registered across the **7 queues** (`cron-local`, `intake-local`, `exec-local`, `plan-cloud`, `build-cloud`, `verify-cloud`, `ship-serial`) with zero legacy `local` or `cloud` single-lane queue entries.
 
 ### 9B. Unified Wrappers, `X-Client-Id` Attribution & Turn Telemetry Call-Tree
 
@@ -163,7 +163,7 @@ Use two disposable git repositories under `scratch/` (e.g., `scratch/e2e-board-l
 2. **Strata `v0.2.36.1` + S3 sleep hook:** Verify `strata --version` (`0.2.36.1`), `strata-sleep-hook status` green, `GET /v1/inference-host` returns pure-`sysfs` dGPU + iGPU VRAM/temps and S3 hook metadata, and host suspend/resume reclaims Strata VRAM cleanly via `/run/user/<uid>/local-inference/strata-reclaimed`.
 3. **iGPU logical `tiny` (`:20081`) & `llm-call --json-schema`:** Run `llm-call --local --role tiny --json-schema '{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}' -p '{"ok":true}'`, verify deterministic JSON output via logical alias `tiny` (`X-MyPAI-Resolved-Model` header populated) without touching dGPU Strata `:20080`. *(Phase 17 retired `bin/llm-judge`.)*
 4. **DE/EN Voice routing (`sherpa-stt-ctl` + `kokoro-onnx`):** Transcribe short DE and EN clips via `:21080/v1/audio/transcriptions` (`CPU` `sherpa-stt-ctl`) and synthesize DE (`df_victoria`) and EN (`af_heart`) `wav`/`mp3`/`opus` via `:21080/v1/audio/speech`.
-5. **Zero-polling SSE & UI polish:** Open `:21080/ui` (verify default `Off (Manual)` and live in-place Chart.js update on `/v1/events`), open `:22085/ui` (`Processes` `All | MyPAI | Inference` and `Inference` tab with `include_host=1` active-tab guard, `#badge-board` active+awaiting count, `Review` button on board-gate Information cards, `/ui#triage` deep link from GNOME Status Pad `Attention`, and automatic SSE reconnect / `visibilitychange` resync).
+5. **Zero-polling SSE & UI polish:** Open `:21080/ui` (verify SSE push with periodic timers paused while connected/hidden), open `:22085/ui` (`HostDrawer` → `Processes` `All | MyPAI | Inference` and `Inference` tab with `include_host=1` active-tab guard, `#badge-board` active+awaiting count, `Review` button on board-gate Information cards, `/ui#/attention` deep link from SNI tray `Attention Queue`, and automatic SSE reconnect / `visibilitychange` resync).
 6. **`/system upgrade local-inference` & `all`:** Trigger `/system upgrade local-inference` (or `all`) via Gateway (`X-MyPAI-Peers-Role: admin`), approve `HIGH-RISK`, and verify detached `sandbox-ctl scriptcopy` → `install` → restart completes cleanly.
 
 ## Part 12: Phase 12 E2E Battery (Attention Contract, Hybrid Work-Board, Local PIM, `session:lifeos-ops` & LifeOS Hygiene)
@@ -177,7 +177,7 @@ Use two disposable git repositories under `scratch/` (e.g., `scratch/e2e-board-l
 
 2. **GNOME `mypai-attention`, symbolic indicators & `mypai-capture`:**
 
-   - Open `mypai-attention` (from GNOME Status Pad **`Attention`** button and via CLI) and verify `<200 ms` launch with 1-click inline **Approve / Deny / Answer / Preview Plan / Open WebUI** actions.
+   - Open `mypai-attention` (from GNOME SNI tray **`Attention Queue`** item, `Super+Shift+A`, or CLI) and verify `<200 ms` launch with 1-click inline **Approve / Deny / Answer / Preview Plan / Open WebUI** actions.
    - Trigger Desktop notifications (`normal` ask + `high` approval) and verify GNOME renders Freedesktop symbolic icons and clean text tags (`[HIGH]`, `[ACTION]`) with zero auto-magnified `🔴` / `🟡` / `🅿️` emojis in titles or bodies.
    - Run `mypai-capture --out scratch/capture-test.png` (and `--upload`) and confirm GNOME presents the interactive `org.freedesktop.portal.Screenshot` (`interactive=true`) picker requiring explicit Principal confirmation.
 
@@ -213,7 +213,7 @@ Use two disposable git repositories under `scratch/` (e.g., `scratch/e2e-board-l
 1. **Svelte 5 SPA, strict CSP & Validity Gate Calibration (`:22085/ui`):**
 
    - Verify `GET /ui` redirects unauthenticated browsers (`303` → `/ui/login`), serves static `ui_login.py` with `script-src 'none'`, and after login serves the Svelte 5 SPA with strict `Content-Security-Policy` (`script-src 'self'`, zero inline scripts/meta CSRF) and `GET /ui/session` returning `csrf_token` (`Cache-Control: no-store`).
-   - Confirm all 6 views (`Attention`, `Board` + Validity Gate Calibration matrix, `Chat` + 1-click **Capture Screen** + **Voice Mode**, read-only `PIM`, `Activity`, `Mood`) and the **Slide-Over System Drawer** (`Sessions`, `Inference`, `Processes`, `Devices` Quick Actions, `System Ops`) update live over `/ui/events` SSE.
+   - Confirm all core surfaces (`#/attention` unified Inbox, `#/board` + Validity Gate Calibration, `#/chat` + 1-click **Capture Screen** + **Voice Mode**, read-only `#/pim`, and full-width `#/sessions`) plus the 4-tab **`HostDrawer`** (`Inference`, `Processes`, `Devices` Quick Actions, `System Ops`) update live over `/ui/events` SSE.
    - Verify `GET /v1/board/validity-calibration` and `GET /ui/board/validity-calibration` return structured calibration totals, confusion matrix, and low-risk `approve` precision.
 
 2. **Zero-LLM PIM privacy split, reminders & `in_meeting` presence:**
@@ -240,8 +240,8 @@ Use two disposable git repositories under `scratch/` (e.g., `scratch/e2e-board-l
 1. **WebUI `System | Light | Dark` Theme, HeaderBar Telemetry & Chat `Live Trace` (`:22085/ui`):**
 
    - Verify `localStorage['mypai-color-scheme']` defaults to `'system'`, switching `System | Light | Dark` in `HeaderBar` updates both themes cleanly with crisp Light/Dark contrast, reloading produces zero FOUC, and `Content-Security-Policy` keeps `script-src 'self'` unchanged.
-   - Click the HeaderBar `Sessions · N running` (`active_runs`) pill and confirm `SystemDrawer` opens directly on `Sessions` (`Call Tree` / `One-Offs`), while actively running turns/cards/services render vivid emerald/green running indicators across all views.
-   - Toggle **Live Trace** (`Tools & Thinking`, `localStorage['mypai-chat-trace']`) inside `ChatView`, send a multi-tool `principal-chat` prompt, and confirm live `chat_thinking_delta` streaming and secret-scrubbed `chat_tool_status` (`args_preview`, `partial_output`, `result_preview`, `duration_ms`) appear in real time (and clicking **Open Call Tree ↗** opens `SystemDrawer` → `Sessions`).
+   - Click the HeaderBar `Sessions · N active` (`active_runs`) pill and confirm navigation opens full-width `#/sessions` (`Call Tree` / `One-Offs`), while actively running turns/cards/services render vivid emerald/green running indicators across all views.
+   - Toggle **Live Trace** (`Tools & Thinking`) inside `ChatView`, send a multi-tool `principal-chat` prompt, and confirm live `chat_thinking_delta` streaming and secret-scrubbed `chat_tool_status` (`args_preview`, `partial_output`, `result_preview`, `duration_ms`) appear in real time across both `Split` and `Merged` modes (and clicking **Open Call Tree ↗** navigates to `#/sessions`).
 
 2. **`artifact_dir` Root Containment & Dictation Cleanup Purge:**
 
@@ -302,25 +302,15 @@ Use two disposable git repositories under `scratch/` (e.g., `scratch/e2e-board-l
    - Verify `make ci` passes inside a clean isolated venv (`uv venv scratch/ci-venv`, `include-system-site-packages = false`, `ty check` `0` diagnostics).
    - Verify annotated SemVer tag `vX.Y.Z` on `main`, `vercmp <new_pkgver> <prev_pkgver> > 0`, and `namcap -i` clean on `submodules/aur-packages/mypai-git/`.
 
-## Part 16: Phase 16 E2E Battery (Hybrid Zero-LLM Mood Review, `agy` Stop Telemetry & 0-Churn Chat)
+## Part 16: Phase 16 E2E Battery (`agy` Stop Telemetry & 0-Churn Chat)
 
-1. **Hybrid 3-Surface Mood Review (`Signal /mood` ↔ `WebUI #/mood` ↔ `GTK4 mypai-attention --mood`):**
+*(Obsolete Phase 16 bespoke Mood checks retired in Phase 18 — see Part 18 for `/v1/mood*` `404` verification.)*
 
-   - Trigger `evening-review.yaml` (`workflow:dagu_execute` `start` or `POST /v1/mood/reviews/trigger`), verify strictly non-PII `MoodTriggerResponse` (`ok`, `id: MR-...`, `kind`, `status`, `journal_day`, `created`, `signal_sent`), and verify `GET /v1/overview` exposes only non-PII `mood: {enabled, active_count, active_kinds}`.
-   - On Signal: run `/mood status`, swipe-reply a note onto the active poll (`📝` reaction, never routed to `principal-chat`), vote on a dimension poll (confirming immediate `remoteDelete` / `terminate_poll` cleanup and advancement to the next unanswered dim), send pure signed shorthand (`E+2 MT-1`, `✅` reaction), and send unquoted normal prose (confirming normal routing to `principal-chat` with zero hijacking).
-   - Open `:22085/ui#/mood` (and the `Attention` active-mood banner): verify Signal answers sync live over SSE `"mood"`, click rating pills (`-3..-1, +1..+3`; confirm `0` is absent/rejected `422`), and watch Signal advance/clean up automatically.
-   - Launch `mypai-attention --mood` (`Adw.ViewStack`: `Queue` | `Mood`): confirm live parity via bridge-only `/v1/mood`, toggle a habit (`K`/`W`/`A`), click **Save Review**, and verify atomic `State.ts` commit (generated `mood-md` row returned + open Signal poll cleaned up via `remoteDelete` + recent `mood-md` history refreshed across WebUI and GTK4).
-   - Confirm concurrent `evening` and `morning` (`SC`, `E`, `A`) drafts work cleanly (including `< 06:00` local previous-day `journal_day` attribution on `evening`), `morning-review.yaml` (`07:30`) validates cleanly (`23` DAGs total with Phase 17 `hitl-smoke.yaml`), `bin/mypai-hotkey-setup --install` binds both `Super+Shift+A` and `Super+Shift+M` (`mypai-attention --mood`), and the GNOME Status Pad displays the non-PII active Mood indicator + `Mood Check-In` action when a review is active.
+1. **Interactive `agy` `Stop`-Hook Telemetry (`bin/agy-telemetry-hook`):**
 
-2. **Fail-Closed `403` Auth Isolation on `/v1/mood*`:**
+   - Complete an interactive `agy` turn (non-ephemeral) and confirm `gemini/config/hooks.json` fires `agy-telemetry-hook`, idempotently upserting `CL-<conversation_id>` (`source="agy:interactive"`, `caller_type="interactive-gui"`, numeric `PLANNER_RESPONSE` token sums only) in `GET /v1/telemetry/turns` and `:22085/ui#/sessions` → `One-Offs`, while `AGY_EPHEMERAL=1` skips the hook so `agy-call --workflow` turns never double-count.
 
-   - Send `GET /v1/mood`, `POST /v1/mood/reviews`, `PATCH /v1/mood/reviews/<id>`, and `POST /v1/mood/reviews/<id>/submit` with `Authorization: Bearer $PRINCIPAL_GATEWAY_TOKEN` and confirm **HTTP `403`** (`401` unauthenticated), while host `callback.token` succeeds and `/ui/mood*` rejects Bearer tokens (`401`).
-
-3. **Interactive `agy` `Stop`-Hook Telemetry (`bin/agy-telemetry-hook`):**
-
-   - Complete an interactive `agy` turn (non-ephemeral) and confirm `gemini/config/hooks.json` fires `agy-telemetry-hook`, idempotently upserting `CL-<conversation_id>` (`source="agy:interactive"`, `caller_type="interactive-gui"`, numeric `PLANNER_RESPONSE` token sums only) in `GET /v1/telemetry/turns` and `:22085/ui` → `Sessions` → `One-Offs`, while `AGY_EPHEMERAL=1` skips the hook so `agy-call --workflow` turns never double-count.
-
-4. **Local-Model 0-Churn Standard Conversational Efficiency Check:**
+2. **Local-Model 0-Churn Standard Conversational Efficiency Check:**
 
    - Send a standard conversational prompt on `principal-chat` (`principal-chat --once "..."` or Signal) and `omp-call --local --ephemeral -p "..."` and confirm a clean single-turn completion with **zero unnecessary tool calls, zero retries, and zero redundant `:21080` backend requests** (verified via `:21080/v1/usage` and `/v1/telemetry/turns`).
 
@@ -331,11 +321,11 @@ Use two disposable git repositories under `scratch/` (e.g., `scratch/e2e-board-l
     - Call `local-router` (`:21080/v1/models` and `/v1/chat/completions`, `/v1/embeddings`, `/v1/completions`, `/v1/audio/transcriptions`, `/v1/audio/speech`) with logical aliases (`chat`, `tiny`, `embedding`, `fim`, `stt`, `tts`).
     - Confirm every response sets `X-MyPAI-Resolved-Model` to the configured `physical_model` from `config/inference/router.yml` and stale physical aliases are rejected.
 
-2. **Consolidated CLIs (`agy-call --probe`, `principal-mood trigger`, `local-pim recap`, `principal-* --from-dagu`):**
+2. **Consolidated CLIs (`agy-call --probe`, `local-pim recap`, `principal-* --from-dagu`):**
 
     - Run `agy-call --probe` and confirm fast `<15 s` liveness check (`exit 0` healthy; simulates `infra_unavailable` when unreachable).
-    - Run `principal-mood trigger` (via `morning-review.yaml` / `evening-review.yaml`) and `local-pim recap --style compact --mail-limit 10` (0 LLM).
-    - Run `principal-inform --from-dagu --step smoke` and confirm `workflow:*` provenance; verify retired binaries (`mypai-principal-gateway`, `workflow-inform`, `workflow-approval`, `llm-judge`) are absent from `~/.local/bin/`.
+    - Run `local-pim recap --style compact --mail-limit 10` (0 LLM).
+    - Run `principal-inform --from-dagu --step smoke` and confirm `workflow:*` provenance; verify retired binaries (`mypai-principal-gateway`, `workflow-inform`, `workflow-approval`, `llm-judge`, `principal-mood`) are absent from `~/.local/bin/`.
 
 3. **Unified `DecisionEngine` Safety Floor & Policy Modes (`decisions:` + `decision_audit`):**
 
@@ -357,6 +347,35 @@ Use two disposable git repositories under `scratch/` (e.g., `scratch/e2e-board-l
 
     - Merge two `ideas` cards via `POST /{v1,ui}/board/cards/{target_id}/merge` (`board_merge` / `/board merge <source> <target>`), confirming source hard-delete and `merged_from_ids` update; attempt `private_required → non_private` merge and confirm HTTP `409 Conflict`.
     - Confirm simulated `verify_error` rewinds to `building` with `lifeos-review-prove.txt` + stderr excerpt and emits **zero** alert informs; confirm terminal `blocked` emits a single `normal` inform and repeated general DAG failures honor `notifications.workflows.failure_cooldown_seconds`.
+
+## Part 18: Phase 18 E2E Battery (WebUI Redesign, Unified Telemetry, Cookie-Only Live Views, Native GNOME/Wayland UX & `figcraft` Confinement)
+
+1. **WebUI Visual & Interactive Surfaces (`:22085/ui`):**
+
+    - Confirm consolidated `HeaderBar` (`Sessions` pill, `Attention [N]` · `News [M]`, `Work Board`, `Chat`, `PIM`, conditional `In Call` / `In Meeting`, 4-mode `Auto | Desktop | Mobile | DND` popover, `Auto | Light | Dark`, and single `Host` green-dot / red-count pill replacing separate `GW / LLM / Sig / Mob` pills).
+    - Confirm Unified Inbox (`#/attention`) pins Urgent decisions above Normal, groups correlated informs inside `Related context (N)` strips, renders standalone `New Information` below, and houses Audit & Decision Log inside the bottom collapsible drawer (with `#/activity` standalone component gone).
+    - Confirm full-width `#/sessions` renders Active Agents + **Last 5 Finished Agents**, aligned `Flat | Call Tree` turn columns (`All | Sessions | One-Offs`), on-demand `local-router` sub-request drill-down (`GET /ui/telemetry/turns/{call_id}/requests`), and strictly read-only live modals for running Dagu jobs and active `lifeos-ops` RPC traces.
+    - Confirm `HostDrawer` renders 4 tabs (`Inference` with compact `Model → Agent` mirror, `Processes`, `Devices`, `System Ops`), `ChatView` renders dockable `Split | Merged` live trace, and all modals use `Modal.svelte` with uniform dismiss/status banners.
+
+2. **Fail-Closed Auth, Purge & `figcraft` Root Confinement:**
+
+    - Call `GET /ui/sessions/live/rpc/lifeos-ops` with `Authorization: Bearer $PRINCIPAL_GATEWAY_TOKEN` and confirm **HTTP `401`**; repeat with an authenticated UI session cookie (same-origin) and confirm **HTTP `200`** with `read_only: true` and redacted previews.
+    - Confirm retired `/v1/mood*` routes return **HTTP `404`** (and `mood_reviews` table is absent after migration `016`).
+    - Probe dev-only `figcraft` MCP (`gemini/config/mcp_config.json`) against a path outside `/home/wuxxin/agent-shared/code/mypai` and confirm it refuses access cleanly (and is absent from `omp/agent/mcp.json`).
+
+3. **`local-router` Live Audit, `X-MyPAI-Call-Id` & Hierarchical UI (`:21080`):**
+
+    - Confirm `local-router /healthz` reports 6/6 backends ok and `GET /v1/usage/audit` reports clean attribution/error breakdowns.
+    - Issue a tagged request with `X-MyPAI-Call-Id` and confirm the row populates in SQLite and returns from `GET /v1/usage/requests?call_id=<id>`.
+    - Open `:21080/ui`: verify hierarchical `model → |_ agent` grouping, parent-then-child column sorting, absence of `#searchInput`, and near-zero idle CPU usage when no requests are active.
+
+4. **Native GNOME UX, 4-Mode Routing Sync, QWERTZ Shortcuts & `Ctrl+Alt+Space` Dictation:**
+
+    - Verify GSConnect shows a connected-idle phone without any false `IN CALL` pill/flag, while real `ringing` / `talking` events still activate `In Call`.
+    - Switch `Auto | Desktop | Mobile | DND` in WebUI and confirm live radio-item sync in the GNOME Freedesktop SNI symbolic tray icon (and vice versa, plus `mypai-attention` HeaderBar pill).
+    - Trigger a GNOME notification and confirm **zero** `Inference: <model>` model label appears in title, body, or footer.
+    - Press left-hand German QWERTZ shortcuts (`Super+Shift+{A,S,W,D,X}`) to open `mypai-attention`, `mypai-capture`, `#/board`, `#/chat`, and `#/sessions` (`Super+Shift+Y` unregistered for Phase 19).
+    - Press `Ctrl+Alt+Space` while desktop media is playing: confirm MPRIS pauses and PipeWire sink mutes during recording (tray icon `recording`), press again to stop, verify media/mute restore cleanly, `/v1/audio/dictations` transcribes & cleans up, and text auto-pastes (or falls back to clipboard notification).
 
 ## Recording Results
 

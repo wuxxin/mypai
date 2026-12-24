@@ -113,7 +113,7 @@ Reaches the principal, Work Board, and Gateway host ops through `mypai-gateway` 
 | `gateway_system_upgrade` | Request `POST /v1/system/upgrade` (`target`: `mypai` \| `signal` \| `syncthing` \| `local-inference` \| `all`). Requires `PEERS_ROLE=admin`; always triggers host preflight + `HIGH-RISK` Principal approval. |
 | `gateway_system_restart` | Request `POST /v1/system/restart`. Requires `PEERS_ROLE=admin`; always triggers host preflight + `HIGH-RISK` Principal approval. |
 
-Full parameters: [Gateway Reference](gateway-reference.md). CLI equivalents: `principal-inform`, `principal-approval`, `principal-ask`, `principal-chat`, `principal-mood` (with `--from-dagu --step NAME` for Dagu workflow callbacks).
+Full parameters: [Gateway Reference](gateway-reference.md). CLI equivalents: `principal-inform`, `principal-approval`, `principal-ask`, `principal-chat` (with `--from-dagu --step NAME` for Dagu workflow callbacks). *(Phase 18 retired `bin/principal-mood`.)*
 
 ## `workflow` (`workflow-mcp`, 4 Tools)
 
@@ -121,7 +121,7 @@ Stdio proxy for Dagu's built-in Streamable HTTP MCP (`:22080/dagu/mcp`, Dagu `>=
 
 | Tool | Example |
 | :--- | :--- |
-| `dagu_read` | `{"target": "dags"}` / `{"target": "runs", "name": "morning-review"}` |
+| `dagu_read` | `{"target": "dags"}` / `{"target": "runs", "name": "daily-digest"}` |
 | `dagu_change` | `{"type": "upsert_dag", "mode": "preview", "name": "...", "spec": "..."}` (preview before apply) |
 | `dagu_execute` | `{"action": "start", "name": "hitl-smoke", "wait": false}` or `{"action": "enqueue", "targetType": "inline_spec", "spec": "...", "queue": "..."}` |
 | `dagu_watch` | `{"target": "run", "name": "daily-digest", "dagRunId": "<run_id>", "waitTimeoutSeconds": 60}` (wait for run/DAG/spec state changes instead of polling; pass returned `version` as `since`) |
@@ -137,6 +137,30 @@ Stdio proxy for Dagu's built-in Streamable HTTP MCP (`:22080/dagu/mcp`, Dagu `>=
 
 - **Cloud privacy-boundary guard:** On cloud harnesses (where `~/agent-private/lifeos` is unmounted), `workflow-mcp` blocks `inline_spec` and `dagu_change` payloads targeting `lifeos=true` workers or referencing private paths (`agent-private`, `LIFEOS_CWD`, `USER/`, `MEMORY/`, `PIM/`). Private LifeOS/PIM work from cloud harnesses must delegate to `session:lifeos-ops` via `peers-mcp` (`send_peer`).
 - **Ephemeral lock:** Hard-disabled when `AGY_EPHEMERAL=1` (exits immediately).
+
+## Optional Dev-Only Design MCP (`figcraft`)
+
+Outside the 4 core runtime MyPAI MCP servers, `gemini/config/mcp_config.json` registers an optional dev-only **`figcraft`** MCP server for interactive Antigravity UI wireframing and headless PNG rendering:
+
+```json
+"figcraft": {
+  "command": "figcraft-cli",
+  "args": [
+    "mcp",
+    "--headless",
+    "--when-closed", "headless",
+    "--automation-read-root", "/home/wuxxin/agent-shared/code/mypai",
+    "--automation-write-root", "/home/wuxxin/agent-shared/code/mypai"
+  ]
+}
+```
+
+- **Confinement:** Strictly repo-confined via `--automation-read-root` and `--automation-write-root` to `/home/wuxxin/agent-shared/code/mypai`; `~/agent-private/lifeos` stays kernel-unmounted in `antigravity-gui`.
+- **Harness scope:** Antigravity dev/cloud harness only — never registered in `omp/agent/mcp.json` and never exposed to ephemeral workers.
+
+## MCP-First Skills (`skills/mypai/`)
+
+`skills/mypai/SKILL.md` leads immediately with the 4-server MCP spine (`principal`, `peers`, `workflow`, `local-tools`) and concrete tool-first recipes (Work Board ops via `board_*`, host upgrades/restarts via `gateway_system_*`, Dagu workflows via `dagu_*`, local media/docs via `local-tools`, private LifeOS delegation via `peers` → `session:lifeos-ops`). Extended raw `/v1/*` HTTP `curl` payloads and endpoint inventories live on demand in `skills/mypai/references/http-api.md` so always-loaded skill prompts stay compact.
 
 ## Recursion Guard and Per-Harness Exposure
 

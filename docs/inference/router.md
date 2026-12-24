@@ -20,11 +20,13 @@ All MyPAI harnesses (`omp`, `lifeos`, `claude-shim`, `codex-shim`), Dagu workflo
 
 | Route | Target / Behavior | Notes |
 | :--- | :--- | :--- |
-| `GET /` · `GET /ui` · `GET /routing/ui` | Non-polling dashboard (`router_ui.html`) | Root redirects `302` to `/ui`; defaults to `Off (Manual)` refresh and updates charts in place via `/v1/events` SSE |
+| `GET /` · `GET /ui` · `GET /routing/ui` | Non-polling dashboard (`router_ui.html`) | Root redirects `302` to `/ui`; defaults to SSE push (`/v1/events`) with periodic timers paused while SSE is connected or tab is hidden; displays grouped `model → |_ agent` hierarchy (`#searchInput` removed) |
 | `GET /v1/events` | Localhost-only SSE stream | Emits `request_done` (coalesced `<= 1 / 500 ms`), immediate `health_change`, and `25 s` keepalives; rejects non-loopback hosts (`403`); bridged into Gateway `"inference"` SSE |
 | `GET /health` · `GET /healthz` | Health aggregator | Probes backends and returns `{status: "ok"\|"degraded", backends, services: {expected, online, missing, degraded}}` |
 | `GET /v1/models` · `GET /v1/status` | Model & alias inventory | Returns active models with pricing metadata (`prompt`, `completion`, `input_cache_read`, `input_cache_write`) |
-| `GET /v1/usage` · `GET /usage` | SQLite WAL usage API | `?range=today\|all\|7d\|30d\|90d`, `?day=YYYY-MM-DD`, `?format=json\|text`; backed by `${XDG_STATE_HOME:-$HOME/.local/state}/local-router/local-router-usage.db` |
+| `GET /v1/usage` · `GET /usage` | SQLite WAL usage API | `?range=today\|all\|7d\|30d\|90d`, `?day=YYYY-MM-DD`, `?format=json\|text`; includes `models_hierarchy` (`model` parent totals + `|_ agent` children); backed by `${XDG_STATE_HOME:-$HOME/.local/state}/local-router/local-router-usage.db` |
+| `GET /v1/usage/requests` · `GET /usage/requests` | Call-ID correlation drill-down | `?call_id=<id>&parent_call_id=<id>&include_children=false&limit=50`; returns sanitized `request_events` sub-calls (latency, tok/s, HTTP status, `resolved_model`, `endpoint`, `error`; `400` on invalid `call_id` format) |
+| `GET /v1/usage/audit` · `GET /usage/audit` | Unknown-client & error audit | `?day=YYYY-MM-DD&range=today\|all\|7d\|30d\|90d&limit=50`; returns `unknown_client_calls`, `total_errors`, `errors_by_{status,model,agent}`, and `recent_errors` |
 | `GET /v1/metrics` · `GET /metrics` | Prometheus metrics | `local_router_{calls_total,calls_active,client_cancel_total,tokens_total,cost_total,errors_total,service_online,degraded}` |
 | `GET /v1/props` · `POST /v1/{tokenize,detokenize}` | Engine inspection & tokenization | Excluded from usage billing metrics on `/props`; routes tokenize/detokenize by `model` |
 | `POST /v1/chat/completions` | `chat` (`:20080`) or `tiny` (`:20081`) | Supports `*-thinking` alias forcing `chat_template_kwargs.enable_thinking: true`, plus `tiny` per-request `reasoning_budget` passthrough |
@@ -40,7 +42,7 @@ All MyPAI harnesses (`omp`, `lifeos`, `claude-shim`, `codex-shim`), Dagu workflo
 
 ---
 
-## 3. `X-Client-Id` Attribution & `tiny` `reasoning_budget` Passthrough
+## 3. `X-Client-Id`, `X-MyPAI-Call-Id` Linkage, SQLite Schema & Hierarchical UI
 
 ### Client Identification (`extract_request_agent`)
 
@@ -51,6 +53,21 @@ All MyPAI harnesses (`omp`, `lifeos`, `claude-shim`, `codex-shim`), Dagu workflo
 3. **User-Agent Fallback:** Normalizes `zed/`, `omp/` / `oh-my-pi`, `hindsight`, `hermes`.
 
 Standard MyPAI callers (`omp`, `lifeos`, `dagu`, `mypai`, `pulse`, `voice-realtime`) export `MYPAI_ROUTER_CLIENT_ID` or set `X-Client-Id` explicitly (see [Execution Tiers — `X-Client-Id` Attribution](../execution-tiers.md#full-21080-x-client-id-attribution)).
+
+### `X-MyPAI-Call-Id` Correlation & SQLite `request_events` Columns
+
+`extract_request_call_ids()` extracts `X-MyPAI-Call-Id` and `X-MyPAI-Parent-Call-Id` (propagated by `RouterClient`, `llm-call`, `omp-call`, `agy-call`, and `agy-telemetry-hook`) and validates them with `sanitize_call_id()` (**strict ASCII `^[A-Za-z0-9._:-]{1,128}$`**, `<= 128` chars; invalid values are dropped/rejected with HTTP `400` on `/v1/usage/requests`).
+
+Idempotent schema migration `_migrate_request_events_schema()` adds five Phase 18 correlation/audit columns to SQLite `request_events` plus partial indexes:
+
+- **Columns:** `call_id TEXT`, `parent_call_id TEXT`, `resolved_model TEXT`, `endpoint TEXT`, `error TEXT` (short non-secret label for HTTP `>= 400`, never raw prompt or response text)
+- **Partial Indexes:** `idx_requests_call_id` (`WHERE call_id IS NOT NULL`), `idx_requests_parent_call_id` (`WHERE parent_call_id IS NOT NULL`), `idx_requests_errors_ts` (accelerating `GET /v1/usage/audit`)
+- **Parameterization:** All correlation and audit queries bind parameters exclusively via SQLite `?` placeholders.
+
+### Hierarchical `model → |_ agent` Models Table & Idle Polling Fixes
+
+- **`models_hierarchy` (`router_ui.html` `:21080/ui`):** Replaces the flat models table with a column-aligned hierarchy (`#modelsTable`) showing each parent `model` row with aggregated totals and indented `|_ <agent>` child rows sharing identical numeric columns (`CALLS`, `STREAM`, `IN`, `CACHED`, `OUT`, `AVG TOK/S`, `DUR`, `ERR`). Clicking any sortable column sorts **parent model groups first** by the parent's total, then sorts **child agent rows within each parent** by that same column. The redundant `#searchInput` free-text filter box is removed. Gateway's `HostDrawer → Inference` tab mirrors a compact read-only `Model → Agent` summary.
+- **Idle polling & `_db_dirty` CPU fixes:** `router_ui.html` drives live refreshes strictly via `/v1/events` SSE (`request_done` / `health_change`, debounced `150 ms`), clears periodic `setInterval` timers whenever SSE is connected or `document.hidden` is true, and triggers a single resync on `visibilitychange` when returning visible. On the backend, `check_and_save_usage()` gates periodic SQLite flush writes on `_db_dirty` so idle periods perform zero redundant disk writes or CPU wakeups.
 
 ### Per-Request `tiny` `reasoning_budget` Passthrough
 

@@ -1,6 +1,6 @@
 # Naming & Contracts SSOT
 
-> **Status:** Authoritative post-Phase-17 contract table matching merged implementation ([Phase 17 Design Spec](archive/phase17-design-spec.md)). Every subsystem doc links back here as the single source of truth.
+> **Status:** Authoritative post-Phase-18 contract table matching merged implementation ([Phase 18 Design Spec](phase18-design-spec.md)). Every subsystem doc links back here as the single source of truth.
 
 This document defines the canonical MyPAI systemd units, binaries, MCP servers and tools, HTTP routes, Dagu HITL endpoints, entity ID prefixes, logical model-class aliases, environment variables, prompt SSOT paths, and unified `DecisionEngine` schemas.
 
@@ -11,7 +11,7 @@ This document defines the canonical MyPAI systemd units, binaries, MCP servers a
 | Service Unit | Binary (`bin/*`) | Purpose |
 | :--- | :--- | :--- |
 | `mypai-gateway.service` | `bin/mypai-gateway` | Unified Principal Gateway, Work Board engine, `DecisionEngine`, Dagu `HitlBridge`, WebUI host *(replaces retired `bin/mypai-principal-gateway`)* |
-| `mypai-desktop-bridge.service` | `bin/mypai-desktop-bridge` | Host GNOME desktop notification & presence bridge |
+| `mypai-desktop-bridge.service` | `bin/mypai-desktop-bridge` | Host GNOME desktop notification, SNI symbolic tray (`tray.py`), XDG `GlobalShortcuts` (`shortcuts.py`), local dictation (`dictation.py`) & presence bridge |
 | `mypai-dbus-secrets-proxy.service` | `bin/mypai-dbus-secrets-proxy` | Filtered D-Bus secrets proxy |
 | `mypai-dagu.service` | `dagu` | Durable workflow server (`v2.31.1`) and `/dagu/mcp` endpoint |
 | `mypai-dagu-local.service` | `dagu` | Local-queue worker (`cron-local`, `intake-local`, `exec-local`, `ship-serial`) |
@@ -24,10 +24,11 @@ See [Services & Workflows](services.md) and [Host Topology](host-topology.md) fo
 
 ### Consolidated Daily & Adapter CLIs
 
-- **Principal I/O (incl. Dagu callbacks via `--from-dagu --step NAME`):** `bin/principal-inform`, `bin/principal-approval`, `bin/principal-ask`, `bin/principal-chat`, `bin/principal-mood` (`trigger`)
+- **Principal I/O (incl. Dagu callbacks via `--from-dagu --step NAME`):** `bin/principal-inform`, `bin/principal-approval`, `bin/principal-ask`, `bin/principal-chat`
 - **LLM, Media, PIM & Board:** `bin/llm-call` (`--json-schema` is canonical), `bin/omp-call`, `bin/agy-call` (`--probe` / `--probe-timeout SEC` fast liveness check), `bin/agy-telemetry-hook`, `bin/local-media`, `bin/local-pim` (`recap`), `bin/board-stage`, `bin/render-diff-html`, `bin/lifeos-signal-harvest`
+- **Desktop Helpers:** `bin/mypai-attention` (single-purpose GTK4/Libadwaita Quick-Attention Queue), `bin/mypai-capture`, `bin/mypai-hotkey-setup` (left-hand QWERTZ `gsettings` fallback), `bin/mypai-ui-open`
 - **External-CLI Adapters (active):** `bin/claude-shim`, `bin/codex-shim`
-- **Retired & Deleted in Phase 17:** `bin/mypai-principal-gateway`, `bin/workflow-inform`, `bin/workflow-approval`, `bin/llm-judge` (and `src/mypai/cli/llm_judge.py`)
+- **Retired & Deleted:** `bin/mypai-principal-gateway`, `bin/workflow-inform`, `bin/workflow-approval`, `bin/llm-judge` (Phase 17); `bin/principal-mood` (Phase 18)
 
 ---
 
@@ -40,13 +41,22 @@ See [Services & Workflows](services.md) and [Host Topology](host-topology.md) fo
 | `workflow` | `bin/workflow-mcp` | `mypai-dagu` (`/dagu/mcp` proxy) | 4 | `dagu_read`, `dagu_change`, `dagu_execute`, `dagu_watch` | Enforces `PEERS_ROLE` (`limited` \| `peer` \| `coordinator` \| `admin`) and fail-closed cloud privacy guard (parses YAML; blocks non-empty `worker_selector`, local queues, private named DAGs, and `lifeos=true` / private paths). Disabled when `AGY_EPHEMERAL=1`. |
 | `local-tools` | `bin/local-tools-mcp` | `local-router` + `xberg` | 6 | `list_media_models`, `transcribe_audio`, `speak_text`, `embed_text`, `generate_image`, `extract_document` | Uses `RouterClient` and canonical logical model aliases (`stt`, `tts`, `embedding`, `image`). |
 
+> **Optional dev-only MCP (outside the 4 core runtime servers):** `gemini/config/mcp_config.json` registers `figcraft` (`figcraft-cli mcp --headless --when-closed headless`) strictly confined via `--automation-read-root` and `--automation-write-root` to `/home/wuxxin/agent-shared/code/mypai`. It is never added to `omp/agent/mcp.json` or ephemeral workers.
+
 See [MCP Servers](mcp-servers.md) for `mcp_config.json` / `mcp.json` role wiring and execution boundaries.
 
 ---
 
 ## 3. Canonical HTTP Routes & `/v1` ↔ `/ui` Parity
 
-- **Principal I/O:** `/v1/{informs,approvals,asks}`, `/v1/attention`, `/ui/*` cookie-gated equivalents
+- **Principal I/O & Presence Routing:** `/v1/{informs,approvals,asks}`, `/v1/attention`, `/ui/*` cookie-gated equivalents, and `POST /{v1,ui}/presence/routing` (`mode`: `auto | desktop | mobile | dnd`; `POST /{v1,ui}/presence/dnd` delegates to `routing_mode = "dnd" | "auto"`)
+- **Unified Telemetry & Drill-Down:** `/ui/overview` returns one unified `turns` array (durable `principal_turn_telemetry` for both RPC sessions and one-offs) plus `finished_agents` (5 most recent distinct completed/errored agents); `GET /ui/telemetry/turns/{call_id}/requests` (cookie-only) proxies `local-router` sub-requests
+- **Cookie-Only Strictly Read-Only Live Session Views (`401` on Bearer, `403` cross-origin):**
+
+    - `GET /ui/sessions/live/dagu/{dag_name}/{run_id}` — live Dagu run status and step stdout/stderr tail (`read_only: true`)
+    - `GET /ui/sessions/live/rpc/{session_name}` — bounded `redact_trace_preview()`-scrubbed in-memory live RPC trace paired with SSE topic `"session_live"` (`read_only: true`; zero send/abort/mutate controls)
+
+- **Local Inference Router (`:21080`):** `GET /v1/usage/requests` (`?call_id=&parent_call_id=&include_children=&limit=`) and `GET /v1/usage/audit` (`?day=&range=&limit=`), correlated via ASCII-sanitized headers `X-MyPAI-Call-Id` and `X-MyPAI-Parent-Call-Id` (`<= 128` chars, `^[A-Za-z0-9._:-]+$`)
 - **System Ops (`admin` + `HIGH-RISK` approval):** `POST /v1/system/{upgrade,restart}`
 - **Work Board (Phase 17 additions with `/v1` ↔ `/ui` parity):**
 
@@ -56,7 +66,7 @@ See [MCP Servers](mcp-servers.md) for `mcp_config.json` / `mcp.json` role wiring
     - `GET /{v1,ui}/board/cards/{card_id}/run` — strictly read-only live run viewer (zero mutate actions)
     - `POST /{v1,ui}/board/cards/{card_id}/merge` — atomic same-lane merge (`source_id` → target `card_id`; `409` on `private_required → non_private` or active/cross-lane)
     - `POST /{v1,ui}/board/cards/{card_id}/request-changes` — enabled on `needs_plan_approval`, `planned`, and `review`
-    - **Retired alias (deleted):** `POST /{v1,ui}/board/cards/{card_id}/routing` (canonical: `/privacy-scope`)
+    - **Retired & Deleted:** `POST /{v1,ui}/board/cards/{card_id}/routing` (canonical: `/privacy-scope`), all `/v1/mood*` & `/ui/mood*` bespoke Mood routes (Phase 18), standalone `#/activity` WebUI tab (merged into unified `#/attention`), and resident PNG status pad (`status_pad.py`)
 
 See [Principal Gateway](principal-gateway.md) and [Gateway Reference](gateway-reference.md) for complete schemas and Signal command parity (`/board merge <source_id> <target_id>`, `/board changes <id> <feedback...>`).
 
@@ -76,10 +86,10 @@ Loopback Basic-Auth REST calls in `DaguClient` (`src/mypai/http_clients.py`):
 | `POST /api/v1/dag-runs/{name}/{dagRunId}/steps/{stepName}/push-back` | Push back a legacy `approval` step |
 | `GET /api/v1/dag-runs/{name}/{dagRunId}/steps/{stepName}/log` | Fetch step stdout/stderr log for the strictly read-only run viewer |
 
-**Path A Orchestration Split (23 DAGs total under `workflows/dagu/dags/`):**
+**Path A Orchestration Split (21 DAGs total under `workflows/dagu/dags/`):**
 
 - **Work Board (`BoardDispatcher` + `BoardService`):** Single Work Board orchestrator managing WIP caps, 6-class error router, null-`runId`/staleness reconciler, `DecisionEngine` `plan_review` & `ship_review` gates (`kind: approval`, `origin_type: board`, `step_name: plan_review|ship_review`), atomic same-lane merge, read-only plan/artifact/run viewer, and per-stage dispatch across the 8 Work Board stage DAGs (`intake-local`, `{plan,build,verify}-{local,cloud}`, `ship-serial`).
-- **General Dagu HITL (`HitlBridge` + `hitl-smoke.yaml`):** Bridges general Dagu `v2.31.1` `action: human.task` & `approval` steps (`complete`/`push-back` with optimistic `expectedIteration`) through `DecisionEngine` and Principal Gateway. *(Path A deleted the split-brain `work-board-pipeline.yaml`, `wb-` root run ID, `dispatch_pipeline()`, and `board-stage stage-hitl`.)*
+- **General Dagu HITL (`HitlBridge` + `hitl-smoke.yaml`):** Bridges general Dagu `v2.31.1` `action: human.task` & `approval` steps (`complete`/`push-back` with optimistic `expectedIteration`) through `DecisionEngine` and Principal Gateway. *(Path A deleted the split-brain `work-board-pipeline.yaml`, `wb-` root run ID, `dispatch_pipeline()`, and `board-stage stage-hitl`. Phase 18 retired `morning-review.yaml` and `evening-review.yaml`.)*
 
 ---
 
@@ -96,7 +106,8 @@ Loopback Basic-Auth REST calls in `DaguClient` (`src/mypai/http_clients.py`):
 | `EP-` | Work Board evidence pack |
 | `PL-` | Work Board plan artifact |
 | `TN-` | Managed session turn |
-| `MR-` | Mood review |
+
+*(Phase 18 retired and deleted `MR-` Mood review IDs along with `mood_reviews`.)*
 
 ---
 
