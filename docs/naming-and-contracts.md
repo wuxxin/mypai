@@ -1,6 +1,6 @@
 # Naming & Contracts SSOT
 
-> **Status:** Authoritative post-Phase-19 contract table matching merged implementation ([Phase 19 Design Spec](phase19-design-spec.md)). Every subsystem doc links back here as the single source of truth.
+> **Status:** Authoritative post-Phase-19 contract table matching merged implementation ([Phase 19 Design Spec](archive/phase19-design-spec.md)). Every subsystem doc links back here as the single source of truth.
 
 This document defines the canonical MyPAI systemd units, binaries, MCP servers and tools, HTTP routes, Dagu HITL endpoints, entity ID prefixes, logical model-class aliases, environment variables, prompt SSOT paths, and unified `DecisionEngine` schemas.
 

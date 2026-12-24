@@ -1,6 +1,6 @@
 # TODO & Research Backlog
 
-Completed Phases 0–19 (Wave 1 + live deployment; remaining Wave 2 interactive sign-offs tracked below) are archived in [History](history.md).
+Completed Phases 0–19 are archived in [History](history.md).
 
 ## Standing Contracts & Decisions from Completed Phases
 
@@ -28,7 +28,7 @@ When working through Phases in Antigravity, **proactively remind the Principal b
 
 ## Completed Recently
 
-- **Phase 19 (Unified Feedback/Voice Loops, Generalized `(Bio)-Feedback`, Conversational Rituals, Harness Parity & Ops Hygiene):** Wave 0 FigCraft visual wireframe gate (6 Dark/Light renders, pure-English UI copy) + `M0` shared `FeedbackQueue` (`FB-<uuidv7>`, `bin/mypai-feedback`) + Wave 1 6 disjoint `/swarm` tracks (`T1`–`T6`): `VoiceNoteRouter` (`POST /{v1,ui}/voice-notes`, multi-audio Syncthing, explicit-cue Signal, host-only desktop capture), cookie-only `BioFeedbackSnapshotReader` + WellTrack-compatible `BioFeedback.ts` (`0 Pain-Free`..`5 Excruciating`, 43 canonical `body_part` IDs, `05:00` boundary) + `Super+Shift+Y` hotkey + `PIM | Bio-Feedback` (`#/bio`), conversational `morning-brief.yaml` & `evening-review.yaml` (`@PsychToonsHQ` prompts, deleting `daily-digest.yaml` → 22 DAGs), dev-only `mypai-ui-reviewer` `aux_pane` plugin (native `browserView`, zero CSP weakening), unified `bin/agy-hook` (deleting `agy-telemetry-hook` & `ps` `antigravity-gui` scraper), 30d telemetry + `#/sessions` Total MyPAI Usage strip, `SkillCatalogExtension.ts` (`hotSkills` + `<2 ms` `find_skills`), presence-gated `DecisionEngine` (`when_presence: [afk, dnd]`), advisory `board-stage dedup-ideas` + `#/attention` 1-click merge UX, persistent collapsible `#/board` Kanban columns, quiet-default `INFO` log hygiene, and live German TTS A/B benchmark locking **`kokoro-onnx`** (`df_victoria`, WER `0.109` vs. Thorsten High `0.215`) — Tier 2 `security-arch-auditor` `PASS` (all 7 P1/P2/P3 findings hardened), deployed live via `gateway_system_upgrade`, and recorded in [History](history.md) and [Phase 19 Design Spec](phase19-design-spec.md).
+- **Phase 19 (Unified Feedback/Voice Loops, Generalized `(Bio)-Feedback`, Conversational Rituals, Harness Parity & Ops Hygiene):** Wave 0 FigCraft visual wireframe gate (6 Dark/Light renders, pure-English UI copy) + `M0` shared `FeedbackQueue` (`FB-<uuidv7>`, `bin/mypai-feedback`) + Wave 1 6 disjoint `/swarm` tracks (`T1`–`T6`): `VoiceNoteRouter` (`POST /{v1,ui}/voice-notes`, multi-audio Syncthing, explicit-cue Signal, host-only desktop capture), cookie-only `BioFeedbackSnapshotReader` + WellTrack-compatible `BioFeedback.ts` (`0 Pain-Free`..`5 Excruciating`, 43 canonical `body_part` IDs, `05:00` boundary) + `Super+Shift+Y` hotkey + `PIM | Bio-Feedback` (`#/bio`), conversational `morning-brief.yaml` & `evening-review.yaml` (`@PsychToonsHQ` prompts, deleting `daily-digest.yaml` → 22 DAGs), dev-only `mypai-ui-reviewer` `aux_pane` plugin (native `browserView`, zero CSP weakening), unified `bin/agy-hook` (deleting `agy-telemetry-hook` & `ps` `antigravity-gui` scraper), 30d telemetry + `#/sessions` Total MyPAI Usage strip, `SkillCatalogExtension.ts` (`hotSkills` + `<2 ms` `find_skills`), presence-gated `DecisionEngine` (`when_presence: [afk, dnd]`), advisory `board-stage dedup-ideas` + `#/attention` 1-click merge UX, persistent collapsible `#/board` Kanban columns, quiet-default `INFO` log hygiene, and live German TTS A/B benchmark locking **`kokoro-onnx`** (`df_victoria`, WER `0.109` vs. Thorsten High `0.215`) — Tier 2 `security-arch-auditor` `PASS` (all 7 P1/P2/P3 findings hardened), deployed live via `gateway_system_upgrade`, and recorded in [History](history.md) and [Phase 19 Design Spec](archive/phase19-design-spec.md).
 - **Phase 18 (`Track 3` + `Track 4` MCP-First Skills):** Wave 0 FigCraft wireframe gate + dev-only repo-confined `figcraft` MCP, clean-slate `M0` purge of bespoke Phase 16 Mood & `status_pad.py`, consolidated HeaderBar + unified `#/attention` inbox + full-width `#/sessions` + 4-tab `HostDrawer`, shared `Modal.svelte` & visibility-aware clock, Chat dockable `Split | Merged` live trace, unified Gateway PG + `local-router` SQLite `call_id` telemetry, strictly cookie-only read-only Dagu & `lifeos-ops` live viewers, `local-router` DB/idle audit & hierarchical `model → |_ agent` UI, GSConnect `IN CALL` fix, 4-mode `Auto | Desktop | Mobile | DND` routing switcher, native GNOME SNI symbolic tray, polished GTK4 `mypai-attention`, XDG `GlobalShortcuts` + left-hand QWERTZ shortcuts + `Ctrl+Alt+Space` media-muting dictation, and MCP-first `skills/mypai/SKILL.md` + `references/http-api.md` — Tier 2 `security-arch-auditor` `PASS`, live-verified, and archived in [History](history.md) and [Phase 18 Design Spec](archive/phase18-design-spec.md).
 - **Phase 17 (`Track 1` + `Track 2`):** Architecture, naming & execution-path consolidation ([Naming & Contracts SSOT](naming-and-contracts.md)), logical model aliases, 4 service-aligned MCP servers, unified fail-closed `DecisionEngine`, Work Board reliability (`Path A`), general Dagu `v2.31.1` `HitlBridge`, and Work Board WebUI — live-verified and archived in [History](history.md) and [Phase 17 Design Spec](archive/phase17-design-spec.md).
 
@@ -57,16 +57,17 @@ When working through Phases in Antigravity, **proactively remind the Principal b
 
 ---
 
-## Active Phase — Phase 19 Wave 2 Live Sign-Off Remaining
+## Ready for Phase 20 Planning (`/grill-me`)
 
-- **Design Spec:** [Phase 19 Design Spec](phase19-design-spec.md) — Wave 1 (`T1`–`T6`), Tier 2 `security-arch-auditor` `PASS`, live `mypai` upgrade, `local-router` restart, `BioFeedback.ts` LifeOS install, `SkillCatalogExtension` live verification, German TTS A/B decision (**Keep Kokoro**), and `$LIFEOS_CWD` `.gitignore` / orphan cleanup + `USER/MEMORY/{HARVEST,WORK}` relocation are complete.
-- **Remaining Interactive Principal Wave 2 Sign-Offs:**
-
-    1. Live dogfood GUI polish pass (`mypai-attention` "Wish" + `mypai-ui-reviewer` `aux_pane`), interactive `Super+Shift+Y` Bio-Feedback check-in, manual `morning-brief` / `evening-review` trial, live Realtime Audio (`WS /ui/voice/realtime`) check, and gated `antigravity-gui` sandbox trial.
+- **Phase 19 Archived:** [Phase 19 Design Spec](archive/phase19-design-spec.md) — Wave 1 (`T1`–`T6`), Tier 2 `security-arch-auditor` `PASS`, live upgrades, `BioFeedback.ts` + `SkillCatalogExtension.ts` live install, German TTS A/B (**Keep Kokoro**), `$LIFEOS_CWD` hygiene + `USER/MEMORY/{HARVEST,WORK}` relocation, live `evening-review` conversational smoke (`session:principal-chat`), live `#/sessions` polish, and quiet-default gateway `httpx` logging are complete and verified.
+- **Optional Interactive Sanity Tries (anytime during daily use):** `Super+Shift+Y` Bio-Feedback A2UI check-in, GTK4 `mypai-attention` "Wish" / `mypai-ui-reviewer`, Realtime Audio mic barge-in, and gated `antigravity-gui` sandbox trial (rolled into Phase 20 dogfooding).
 
 ---
 
 ## Next Phase Candidates (Phase 20+)
+
+- **PIM Live Activation, Observation & Repair (Activate First → Repair Next):**
+    - Activate live PIM sync (CalDAV/CardDAV/IMAP mail, calendar agenda, meeting presence) first, observe how `#/pim`, meeting-aware routing/DND, morning/evening rituals, and `local-pim` behave with real data, and then repair any parsing, sync, presence, or UI friction uncovered.
 
 - **Telemetry Attribution, Hook Call-Tree Parentage & Caller-Type Hygiene (`#/sessions`):**
     - **Standard logical LLM routing & hook tagging in `OmpHooksBridge.ts`:** Route LifeOS hook LLM calls through our standard logical model-class aliases and call paths best fitted to each hook's workload (e.g., `tiny` via direct `local-router` / `llm-call` for lightweight `PromptProcessing.hook.ts` title/intent extraction instead of `sonnet` → `chat`, reserving `chat` only for heavier synthesis hooks) and tag every hook invocation explicitly (`LIFEOS_HOOK_NAME`, `caller_type: "hook"`, stable `title`/`source` such as `hook:PromptProcessing`).

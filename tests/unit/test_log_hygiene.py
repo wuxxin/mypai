@@ -308,3 +308,17 @@ def test_bench_tts_de_dry_run_and_tokens_helper(tmp_path: Path) -> None:
     count = mod.generate_sherpa_tokens_from_piper_config(cfg_path, tokens_path)
     assert count == 3
     assert tokens_path.read_text(encoding="utf-8").splitlines() == ["_ 0", "^ 1", "a 14"]
+
+
+def test_gateway_logging_quiets_httpx_at_info_and_restores_at_debug() -> None:
+    from mypai.gateway.app import configure_gateway_logging
+
+    configure_gateway_logging("info")
+    assert logging.getLogger("httpx").level == logging.WARNING
+    assert logging.getLogger("httpcore").level == logging.WARNING
+
+    configure_gateway_logging("debug")
+    assert logging.getLogger("httpx").level == logging.DEBUG
+    assert logging.getLogger("httpcore").level == logging.DEBUG
+
+    configure_gateway_logging("info")

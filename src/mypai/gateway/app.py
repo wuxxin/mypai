@@ -386,6 +386,22 @@ def build_app(
     return app
 
 
+def configure_gateway_logging(log_level_name: str = "info") -> int:
+    """Configure gateway root logging and silence noisy idle HTTP client loggers at INFO."""
+    level = getattr(logging, log_level_name.upper(), logging.INFO)
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    if level >= logging.INFO:
+        logging.getLogger("httpx").setLevel(logging.WARNING)
+        logging.getLogger("httpcore").setLevel(logging.WARNING)
+    else:
+        logging.getLogger("httpx").setLevel(level)
+        logging.getLogger("httpcore").setLevel(level)
+    return level
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Run mypai-gateway")
     parser.add_argument("--host", default=None)
@@ -398,10 +414,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--log-level", default="info")
     args = parser.parse_args(argv)
 
-    logging.basicConfig(
-        level=getattr(logging, args.log_level.upper(), logging.INFO),
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    )
+    configure_gateway_logging(args.log_level)
     cfg = GatewayConfig()
     if args.host:
         cfg.host = args.host
