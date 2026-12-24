@@ -7,11 +7,14 @@ auto-exports `MYPAI_CALLER_{SOURCE,TYPE,LLM}`.
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from mypai.cli.common import (
     build_caller_env,
@@ -27,6 +30,8 @@ from mypai.cli.telemetry import PARENT_CALL_ID_ENV, ROUTER_CLIENT_ID_ENV, TurnTe
 _USAGE = """Usage: agy-call [options] [-- <agy-args...>]
 
 Options:
+  --probe                         Fast liveness check (headless-agy sandbox + agy binary + backend/auth)
+  --probe-timeout SEC             Timeout in seconds for --probe (default: 15)
   --ephemeral                     Stateless worker (AGY_EPHEMERAL=1, --disable-slash-commands, MYPAI_PRINCIPAL_ROUTING=0)
   --silent, --quiet               Disable voice & principal routing (MYPAI_PRINCIPAL_ROUTING=0, OMP_VOICE=0)
   --workflow                      Workflow mode (implies --ephemeral --silent, --output-format stream-json, extracts result)
@@ -40,9 +45,13 @@ Options:
   -h, --help                      Show this help
 """
 
+DEFAULT_PROBE_TIMEOUT_SECONDS = 15.0
+
 
 @dataclass
 class AgyCallOptions:
+    probe: bool = False
+    probe_timeout: float = DEFAULT_PROBE_TIMEOUT_SECONDS
     ephemeral: bool = False
     silent: bool = False
     workflow: bool = False
@@ -77,7 +86,31 @@ def parse_args(argv: list[str]) -> AgyCallOptions:
         if arg in ("-h", "--help"):
             opts.show_help = True
             return opts
-        if arg == "--ephemeral":
+        if arg == "--probe":
+            opts.probe = True
+        elif arg == "--probe-timeout":
+            raw_pt = _need_val(arg)
+            try:
+                pt = float(raw_pt)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid --probe-timeout {raw_pt!r}: expected positive number"
+                ) from exc
+            if pt <= 0:
+                raise ValueError("--probe-timeout must be > 0")
+            opts.probe_timeout = pt
+        elif arg.startswith("--probe-timeout="):
+            raw_pt = arg.split("=", 1)[1]
+            try:
+                pt = float(raw_pt)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid --probe-timeout {raw_pt!r}: expected positive number"
+                ) from exc
+            if pt <= 0:
+                raise ValueError("--probe-timeout must be > 0")
+            opts.probe_timeout = pt
+        elif arg == "--ephemeral":
             opts.ephemeral = True
         elif arg in ("--silent", "--quiet"):
             opts.silent = True
@@ -183,6 +216,127 @@ def _resolve_workflow_prompt(opts: AgyCallOptions) -> tuple[str, list[str]]:
     raise ValueError("agy-call --workflow requires a prompt (positional argument or stdin)")
 
 
+def _run_probe(env: dict[str, str], *, timeout_seconds: float) -> int:
+    """Fast headless-agy liveness check: verifies binary + backend/auth reachability without a turn."""
+    t0 = time.monotonic()
+    sandbox_name = (env.get("SANDBOX_NAME") or env.get("SANDBOX") or "").strip()
+
+    def _emit(payload: dict[str, Any]) -> None:
+        print(json.dumps(payload, ensure_ascii=False))
+
+    try:
+        agy_bin = find_real_binary(
+            "agy", env_override="PI_AGY_PATH", default_path="/usr/bin/agy", env=env
+        )
+    except FileNotFoundError as exc:
+        duration_ms = max(0, int(round((time.monotonic() - t0) * 1000.0)))
+        _emit(
+            {
+                "ok": False,
+                "sandbox": sandbox_name,
+                "binary": None,
+                "duration_ms": duration_ms,
+                "error": str(exc),
+            }
+        )
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    probe_env = dict(env)
+    probe_env["HISTFILE"] = "/dev/null"
+    probe_env["AGY_EPHEMERAL"] = "1"
+    probe_env["MYPAI_PRINCIPAL_ROUTING"] = "0"
+    probe_env["OMP_VOICE"] = "0"
+
+    try:
+        proc = subprocess.run(
+            [agy_bin, "models"],
+            env=probe_env,
+            capture_output=True,
+            text=True,
+            timeout=timeout_seconds,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        duration_ms = max(0, int(round((time.monotonic() - t0) * 1000.0)))
+        err = f"agy models probe timed out after {timeout_seconds:g}s"
+        _emit(
+            {
+                "ok": False,
+                "sandbox": sandbox_name,
+                "binary": agy_bin,
+                "duration_ms": duration_ms,
+                "error": err,
+            }
+        )
+        print(f"ERROR: {err}", file=sys.stderr)
+        return 124
+    except OSError as exc:
+        duration_ms = max(0, int(round((time.monotonic() - t0) * 1000.0)))
+        err = f"failed to execute {agy_bin}: {exc}"
+        _emit(
+            {
+                "ok": False,
+                "sandbox": sandbox_name,
+                "binary": agy_bin,
+                "duration_ms": duration_ms,
+                "error": err,
+            }
+        )
+        print(f"ERROR: {err}", file=sys.stderr)
+        return 1
+
+    duration_ms = max(0, int(round((time.monotonic() - t0) * 1000.0)))
+    if proc.returncode != 0:
+        detail = (
+            proc.stderr.strip()
+            or proc.stdout.strip()
+            or f"agy models exited with code {proc.returncode}"
+        )[:400]
+        _emit(
+            {
+                "ok": False,
+                "sandbox": sandbox_name,
+                "binary": agy_bin,
+                "returncode": proc.returncode,
+                "duration_ms": duration_ms,
+                "error": detail,
+            }
+        )
+        print(f"ERROR: {detail}", file=sys.stderr)
+        return proc.returncode
+
+    model_lines = [
+        line.strip()
+        for line in proc.stdout.splitlines()
+        if line.strip() and not line.strip().lower().startswith("fetching available models")
+    ]
+    if not model_lines:
+        err = "agy models returned no models"
+        _emit(
+            {
+                "ok": False,
+                "sandbox": sandbox_name,
+                "binary": agy_bin,
+                "duration_ms": duration_ms,
+                "error": err,
+            }
+        )
+        print(f"ERROR: {err}", file=sys.stderr)
+        return 1
+
+    _emit(
+        {
+            "ok": True,
+            "sandbox": sandbox_name,
+            "binary": agy_bin,
+            "models_count": len(model_lines),
+            "duration_ms": duration_ms,
+        }
+    )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     try:
@@ -209,6 +363,9 @@ def main(argv: list[str] | None = None) -> int:
             return 127
 
     env = dict(os.environ)
+    if opts.probe:
+        return _run_probe(env, timeout_seconds=opts.probe_timeout)
+
     try:
         agy_bin = find_real_binary(
             "agy", env_override="PI_AGY_PATH", default_path="/usr/bin/agy", env=env

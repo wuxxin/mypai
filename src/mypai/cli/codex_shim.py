@@ -13,6 +13,7 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from mypai.cli.common import find_real_binary, parse_omp_events
 from mypai.cli.shim_common import (
     DEFAULT_EFFORT,
     DEFAULT_MODEL,
@@ -20,8 +21,6 @@ from mypai.cli.shim_common import (
     ROUTER_CLIENT_ID_ENV,
     ShimError,
     build_isolated_omp_command,
-    find_omp_binary,
-    parse_omp_events,
     resolve_effort,
     resolve_model,
     run_omp,
@@ -282,8 +281,9 @@ def main(argv: list[str] | None = None, *, stdin_text: str | None = None) -> int
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
-    omp_bin = find_omp_binary()
-    if not omp_bin:
+    try:
+        omp_bin = find_real_binary("omp", env_override="PI_OMP_PATH", default_path="/usr/bin/omp")
+    except FileNotFoundError:
         print("ERROR: omp executable not found on PATH", file=sys.stderr)
         return 1
 

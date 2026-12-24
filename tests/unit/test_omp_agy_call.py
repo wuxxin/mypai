@@ -19,8 +19,7 @@ import yaml
 from mypai.cli import agy_call, omp_call
 from mypai.gateway.channels.base import InboundAttachment, OutboundResult
 from mypai.gateway.chat_memory import embed_text, summarize_transcript_via_router
-from mypai.gateway.config import GatewayConfig, NamedSessionConfig, StatelessControllerConfig
-from mypai.gateway.delegation import run_stateless_controller
+from mypai.gateway.config import GatewayConfig, NamedSessionConfig
 from mypai.gateway.media import MediaPipeline
 from mypai.gateway.sessions import NamedSessionManager
 
@@ -253,67 +252,189 @@ def test_agy_call_source_parent_call_id_and_telemetry(
         server.server_close()
 
 
-def test_workflow_inform_and_approval_clean_workflow_provenance(tmp_path: Path) -> None:
-    capture = tmp_path / "capture.json"
-    fake_bin = tmp_path / "fake-principal"
-    fake_bin.write_text(
-        "#!/usr/bin/env python3\n"
-        "import json, os, pathlib, sys\n"
-        f"pathlib.Path({str(capture)!r}).write_text(json.dumps({{\n"
-        "    'argv': sys.argv[1:],\n"
-        "    'source_env': os.environ.get('MYPAI_CALLER_SOURCE'),\n"
-        "    'type_env': os.environ.get('MYPAI_CALLER_TYPE'),\n"
-        "    'session_env': os.environ.get('MYPAI_SESSION_ID'),\n"
-        "}))\n",
-        encoding="utf-8",
-    )
-    fake_bin.chmod(0o755)
+def test_agy_call_probe_healthy_failure_timeout_and_host_reexec(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # 1. Host-side --probe dispatches into headless-agy sandbox
+    reexec_calls: list[dict[str, Any]] = []
 
-    base_env = os.environ.copy()
-    base_env["DAG_NAME"] = "weekly-review"
-    base_env["DAG_RUN_ID"] = "run-99"
-    base_env.pop("MYPAI_SESSION_ID", None)
+    def _fake_reexec(**kwargs: Any) -> None:
+        reexec_calls.append(kwargs)
+        raise _ExecIntercepted
 
-    env_inf = dict(base_env, WORKFLOW_INFORM_BIN=str(fake_bin))
-    r_inf = subprocess.run(
-        [str(REPO_ROOT / "bin" / "workflow-inform"), "--step", "notify", "--title", "Done"],
-        env=env_inf,
-        capture_output=True,
-        text=True,
-    )
-    assert r_inf.returncode == 0, r_inf.stderr
-    inf_data = json.loads(capture.read_text(encoding="utf-8"))
-    assert inf_data["source_env"].endswith("/workflow")
-    assert inf_data["type_env"] == "workflow"
-    assert inf_data["session_env"] == "workflow:weekly-review:run-99"
-    assert "workflow:weekly-review" in inf_data["argv"]
-    assert "workflow:weekly-review:run-99:notify" in inf_data["argv"]
-    assert not any(a.startswith("dagu:") for a in inf_data["argv"])
+    monkeypatch.setattr(agy_call, "is_inside_sandbox", lambda: False)
+    monkeypatch.setattr(agy_call, "reexec_in_sandbox", _fake_reexec)
+    with pytest.raises(_ExecIntercepted):
+        agy_call.main(["--probe"])
+    assert reexec_calls == [
+        {
+            "sandbox_name": "mypai",
+            "profile": "headless-agy",
+            "command": "agy-call",
+            "argv": ["--probe"],
+        }
+    ]
 
-    env_ap = dict(base_env, WORKFLOW_APPROVAL_BIN=str(fake_bin))
-    r_ap = subprocess.run(
-        [
-            str(REPO_ROOT / "bin" / "workflow-approval"),
-            "--step",
-            "gate1",
-            "--title",
-            "Ship",
-            "--summary",
-            "Approve ship",
-        ],
-        env=env_ap,
-        capture_output=True,
-        text=True,
-    )
-    assert r_ap.returncode == 0, r_ap.stderr
-    ap_data = json.loads(capture.read_text(encoding="utf-8"))
-    assert ap_data["source_env"].endswith("/workflow")
-    assert ap_data["type_env"] == "workflow"
-    assert ap_data["session_env"] == "workflow:weekly-review:run-99"
-    assert "workflow:weekly-review" in ap_data["argv"]
-    assert "workflow:weekly-review:run-99:gate1" in ap_data["argv"]
-    assert "dagu://weekly-review/run-99/gate1" in ap_data["argv"]
-    assert not any(a.startswith("dagu:") and not a.startswith("dagu://") for a in ap_data["argv"])
+    # 2. Inside sandbox: healthy `agy models` returns exit 0 with concise JSON
+    fake_agy = _make_fake_bin(tmp_path, "agy")
+    monkeypatch.setattr(agy_call, "is_inside_sandbox", lambda: True)
+    monkeypatch.setenv("SANDBOX_NAME", "mypai")
+    monkeypatch.setenv("PI_AGY_PATH", str(fake_agy))
+
+    seen_calls: list[tuple[list[str], float | None, dict[str, str]]] = []
+
+    def _healthy_run(
+        cmd: list[str],
+        *,
+        env: dict[str, str],
+        capture_output: bool = False,
+        text: bool = False,
+        timeout: float | None = None,
+        check: bool = False,
+    ) -> subprocess.CompletedProcess[str]:
+        seen_calls.append((list(cmd), timeout, dict(env)))
+        return subprocess.CompletedProcess(
+            args=cmd,
+            returncode=0,
+            stdout=(
+                "Fetching available models...\n"
+                "gemini-4-neon-high\tGemini Neon (High)\n"
+                "gemini-helium-high\tGemini Helium (High)\n"
+            ),
+            stderr="",
+        )
+
+    monkeypatch.setattr(subprocess, "run", _healthy_run)
+    rc_ok = agy_call.main(["--probe", "--probe-timeout", "12"])
+    assert rc_ok == 0
+    ok_payload = json.loads(capsys.readouterr().out)
+    assert ok_payload["ok"] is True
+    assert ok_payload["models_count"] == 2
+    assert ok_payload["sandbox"] == "mypai"
+    assert seen_calls[-1][0] == [str(fake_agy), "models"]
+    assert seen_calls[-1][1] == 12.0
+    assert seen_calls[-1][2]["AGY_EPHEMERAL"] == "1"
+
+    # 3. Auth/backend error -> non-zero exit with clear JSON detail
+    def _fail_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            args=cmd, returncode=3, stdout="", stderr="DEADLINE_EXCEEDED: auth proxy down"
+        )
+
+    monkeypatch.setattr(subprocess, "run", _fail_run)
+    rc_fail = agy_call.main(["--probe"])
+    assert rc_fail == 3
+    captured_fail = capsys.readouterr()
+    fail_payload = json.loads(captured_fail.out)
+    assert fail_payload["ok"] is False
+    assert "DEADLINE_EXCEEDED" in fail_payload["error"]
+
+    # 4. Timeout -> exit 124 with timeout detail
+    def _timeout_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=10.0)
+
+    monkeypatch.setattr(subprocess, "run", _timeout_run)
+    rc_to = agy_call.main(["--probe", "--probe-timeout=10"])
+    assert rc_to == 124
+    to_payload = json.loads(capsys.readouterr().out)
+    assert to_payload["ok"] is False
+    assert "timed out" in to_payload["error"]
+
+
+def test_principal_from_dagu_provenance_replaces_retired_workflow_wrappers(
+    tmp_path: Path,
+) -> None:
+    assert not (REPO_ROOT / "bin" / "workflow-inform").exists()
+    assert not (REPO_ROOT / "bin" / "workflow-approval").exists()
+
+    received: list[tuple[str, dict[str, str], dict[str, Any]]] = []
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            received.append((self.path, dict(self.headers.items()), body))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"id":"OK-1","status":"pending"}')
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        base_env = os.environ.copy()
+        base_env["DAG_NAME"] = "weekly-review"
+        base_env["DAG_RUN_ID"] = "run-99"
+        base_env["PRINCIPAL_GATEWAY_TOKEN"] = "tok-dagu"
+        base_env["XDG_DATA_HOME"] = str(tmp_path / "xdg-empty")
+        base_env["PYTHONPATH"] = str(REPO_ROOT / "src")
+        base_env.pop("MYPAI_SESSION_ID", None)
+        base_env.pop("MYPAI_SESSION_TITLE", None)
+
+        r_inf = subprocess.run(
+            [
+                sys.executable,
+                str(REPO_ROOT / "bin" / "principal-inform"),
+                "--from-dagu",
+                "--gateway-url",
+                f"http://127.0.0.1:{port}",
+                "--step",
+                "notify",
+                "--title",
+                "Done",
+                "--body",
+                "All good",
+            ],
+            env=base_env,
+            capture_output=True,
+            text=True,
+        )
+        assert r_inf.returncode == 0, r_inf.stderr
+        inf_path, _, inf_body = received[-1]
+        assert inf_path == "/v1/informs"
+        assert inf_body["caller_type"] == "workflow"
+        assert inf_body["source"] == "workflow:weekly-review"
+        assert inf_body["idempotency_key"] == "workflow:weekly-review:run-99:notify"
+        assert inf_body["session_id"] == "workflow:weekly-review:run-99"
+        assert inf_body["fields"] == [["Run", "run-99"]]
+
+        r_ap = subprocess.run(
+            [
+                sys.executable,
+                str(REPO_ROOT / "bin" / "principal-approval"),
+                "--from-dagu",
+                "--gateway-url",
+                f"http://127.0.0.1:{port}",
+                "--step",
+                "gate1",
+                "--title",
+                "Ship",
+                "--summary",
+                "Approve ship",
+            ],
+            env=base_env,
+            capture_output=True,
+            text=True,
+        )
+        assert r_ap.returncode == 0, r_ap.stderr
+        ap_path, _, ap_body = received[-1]
+        assert ap_path == "/v1/approvals"
+        assert ap_body["caller_type"] == "workflow"
+        assert ap_body["mode"] == "async"
+        assert ap_body["ttl_seconds"] == 3600
+        assert ap_body["source"] == "workflow:weekly-review"
+        assert ap_body["idempotency_key"] == "workflow:weekly-review:run-99:gate1"
+        assert ap_body["callback_url"] == "dagu://weekly-review/run-99/gate1"
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 @pytest.mark.asyncio
@@ -373,25 +494,6 @@ async def test_gateway_x_client_id_and_child_env_attribution(
     assert len(seen) == 4
     assert all(cid == "mypai" for _, cid in seen), seen
     await http_client.aclose()
-
-    # delegation.run_stateless_controller exports MYPAI_ROUTER_CLIENT_ID=mypai
-    monkeypatch.setenv("MYPAI_ROUTER_CLIENT_ID", "omp")
-    env_printer = tmp_path / "print_env.py"
-    env_printer.write_text(
-        "#!/usr/bin/env python3\nimport os\nprint(os.environ.get('MYPAI_ROUTER_CLIENT_ID', ''))\n",
-        encoding="utf-8",
-    )
-    env_printer.chmod(0o755)
-    ctrl = StatelessControllerConfig(
-        name="peer-controller",
-        enabled=True,
-        command=[sys.executable, str(env_printer)],
-        preamble_file=None,
-        extra_args=[],
-        cwd=tmp_path,
-    )
-    ctrl_out = await run_stateless_controller(ctrl, prompt="test", sla=5.0)
-    assert ctrl_out.strip() == "mypai"
 
     # NamedSessionManager exports MYPAI_ROUTER_CLIENT_ID=mypai to child RPC sessions
     rpc_echo = tmp_path / "rpc_env.py"

@@ -11,8 +11,8 @@ import pytest
 import yaml
 
 from mypai.cli import agy_call, common, omp_call
-from mypai.gateway.chat_memory import load_prompt_asset as _load_prompt_asset
 from mypai.gateway.config import NamedSessionConfig, load_gateway_file, resolve_config_file
+from mypai.prompts import load_prompt_asset as _load_prompt_asset
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 

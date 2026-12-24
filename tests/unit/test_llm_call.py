@@ -408,3 +408,19 @@ def test_turn_telemetry_http_roundtrip_and_fail_open(monkeypatch: pytest.MonkeyP
     fail_open.start()
     fail_open.finish(status="error", error_summary="boom")
     fail_open.flush(timeout=0.5)
+
+
+def test_llm_call_logical_model_alias_defaults_and_code_fence_parsing() -> None:
+    assert llm_call.resolve_local_model(None, "chat", environ={}) == "chat"
+    assert llm_call.resolve_local_model(None, "tiny", environ={}) == "tiny"
+    assert llm_call.resolve_local_model(None, "fast", environ={}) == "tiny"
+    assert llm_call.resolve_local_model("llama.cpp/chat", "chat", environ={}) == "chat"
+    assert (
+        llm_call.resolve_local_model(None, "tiny", environ={"MYPAI_LLM_MODEL_TINY": "tiny"})
+        == "tiny"
+    )
+    # Fence stripping comes from shared mypai.http_clients.strip_code_fence
+    schema = {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]}
+    assert llm_call.parse_and_validate_json_response('```json\n{"ok": true}\n```', schema) == {
+        "ok": True
+    }

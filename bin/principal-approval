@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""CLI helper to request explicit approval from the principal via mypai-principal-gateway (:22085).
+"""CLI helper to request explicit approval from the principal via mypai-gateway (/v1/approvals).
 
 In ``--mode wait`` (default), blocks until approved/denied/expired/cancelled and exits 0 only on
 ``approved`` (exits 3 on denied/expired/cancelled). In ``--mode async``, returns immediately
-with ``id`` and ``status: "pending"``.
+with ``id`` and ``status: "pending"``. Pass ``--from-dagu --step NAME`` in Dagu workflows to
+auto-attach workflow provenance, idempotency key, and ``dagu://`` callback metadata.
 """
 
 from __future__ import annotations
@@ -38,16 +39,20 @@ def _bootstrap_src() -> None:
 
 _bootstrap_src()
 
+from mypai.cli.common import resolve_dagu_cli_context  # noqa: E402
 from mypai.defaults import (  # noqa: E402
     DEFAULT_APPROVAL_TTL_SECONDS,
-    DEFAULT_GATEWAY_URL,
     DEFAULT_HTTP_TIMEOUT_SECONDS,
     resolve_gateway_token,
+    resolve_gateway_url,
 )
+from mypai.http_clients import build_gateway_headers  # noqa: E402
+
+DEFAULT_DAGU_APPROVAL_TTL_SECONDS = 3600
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Request principal approval via :22085")
+    parser = argparse.ArgumentParser(description="Request principal approval via mypai-gateway")
     parser.add_argument("--title", required=True, help="Short approval title")
     parser.add_argument(
         "--summary",
@@ -69,14 +74,22 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional attention urgency (risk=high always enforces urgent)",
     )
-    parser.add_argument("--mode", choices=("wait", "async"), default="wait")
+    parser.add_argument(
+        "--mode",
+        choices=("wait", "async"),
+        default=None,
+        help="Approval mode (default: wait; defaults to async when --from-dagu is set)",
+    )
     parser.add_argument(
         "--ttl-seconds",
         "--ttl",
         dest="ttl_seconds",
         type=int,
-        default=DEFAULT_APPROVAL_TTL_SECONDS,
-        help=f"TTL in seconds (default: {DEFAULT_APPROVAL_TTL_SECONDS})",
+        default=None,
+        help=(
+            f"TTL in seconds (default: {DEFAULT_APPROVAL_TTL_SECONDS}; "
+            f"{DEFAULT_DAGU_APPROVAL_TTL_SECONDS} with --from-dagu)"
+        ),
     )
     parser.add_argument(
         "--target-channel",
@@ -94,30 +107,52 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ui-surface", default=None, help="JSON UiSurface payload")
     parser.add_argument("--callback-url", default=None, help="Async callback URL (e.g. dagu://...)")
     parser.add_argument("--action-hash", default=None, help="Optional action integrity hash")
+    parser.add_argument(
+        "--from-dagu",
+        action="store_true",
+        help="Attach Dagu workflow provenance, dagu:// callback URL, and async defaults",
+    )
+    parser.add_argument(
+        "--step",
+        default=None,
+        help="Dagu step name for --from-dagu (default: $DAG_RUN_STEP_NAME or 'request_approval')",
+    )
+    parser.add_argument(
+        "--dag",
+        default=None,
+        help="Dagu DAG name override for --from-dagu (default: $DAG_NAME or 'workflow')",
+    )
+    parser.add_argument(
+        "--run-id",
+        dest="run_id",
+        default=None,
+        help="Dagu run ID override for --from-dagu (default: $DAG_RUN_ID or 'manual')",
+    )
     parser.add_argument("-k", "--idempotency-key", default=None, help="Idempotency key")
     parser.add_argument(
         "--source",
-        default=(os.environ.get("MYPAI_CALLER_SOURCE") or "").strip() or "principal-approval",
-        help="Origin tag (defaults to $MYPAI_CALLER_SOURCE or 'principal-approval')",
+        default=None,
+        help="Origin tag (defaults to workflow:<dag> with --from-dagu, $MYPAI_CALLER_SOURCE, or 'principal-approval')",
     )
     parser.add_argument(
         "--session-id",
-        default=os.environ.get("MYPAI_SESSION_ID", ""),
+        default=None,
         help="Session ID for attribution (defaults to $MYPAI_SESSION_ID)",
     )
     parser.add_argument(
         "--session-title",
-        default=os.environ.get("MYPAI_SESSION_TITLE", ""),
+        default=None,
         help="Human-readable session title for attribution (defaults to $MYPAI_SESSION_TITLE)",
     )
     parser.add_argument(
         "--session-name",
-        default=os.environ.get("MYPAI_SESSION_NAME", ""),
+        default=None,
         help="Named session key for attribution (defaults to $MYPAI_SESSION_NAME)",
     )
     parser.add_argument(
         "--gateway-url",
-        default=os.environ.get("PRINCIPAL_GATEWAY_URL", DEFAULT_GATEWAY_URL),
+        default=None,
+        help="Gateway base URL (default: $PRINCIPAL_GATEWAY_URL or canonical default)",
     )
     args = parser.parse_args(argv)
 
@@ -143,24 +178,77 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Error: invalid JSON for --ui-surface: {exc}", file=sys.stderr)
             return 2
 
-    token = resolve_gateway_token()
-    headers = {"Content-Type": "application/json"}
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    if args.idempotency_key:
-        headers["Idempotency-Key"] = args.idempotency_key
+    dagu_ctx = (
+        resolve_dagu_cli_context(
+            default_step="request_approval",
+            step=args.step,
+            dag=args.dag,
+            run_id=args.run_id,
+            env=os.environ,
+        )
+        if args.from_dagu
+        else None
+    )
 
-    url = f"{args.gateway_url.rstrip('/')}/v1/approvals"
+    mode = args.mode or ("async" if dagu_ctx is not None else "wait")
+    ttl_seconds = (
+        args.ttl_seconds
+        if args.ttl_seconds is not None
+        else (
+            DEFAULT_DAGU_APPROVAL_TTL_SECONDS
+            if dagu_ctx is not None
+            else DEFAULT_APPROVAL_TTL_SECONDS
+        )
+    )
+    callback_url = (
+        args.callback_url
+        if args.callback_url is not None
+        else (dagu_ctx.callback_url if dagu_ctx is not None else None)
+    )
+    source = (
+        (args.source or "").strip()
+        or (dagu_ctx.source if dagu_ctx is not None else "")
+        or (os.environ.get("MYPAI_CALLER_SOURCE") or "").strip()
+        or "principal-approval"
+    )
+    idempotency_key = (args.idempotency_key or "").strip() or (
+        dagu_ctx.idempotency_key if dagu_ctx is not None else None
+    )
+    session_id = (
+        (args.session_id or "").strip()
+        or (dagu_ctx.session_id if dagu_ctx is not None else "")
+        or (os.environ.get("MYPAI_SESSION_ID") or "").strip()
+    )
+    session_title = (
+        (args.session_title or "").strip()
+        or (dagu_ctx.session_title if dagu_ctx is not None else "")
+        or (os.environ.get("MYPAI_SESSION_TITLE") or "").strip()
+    )
+    session_name = (args.session_name or "").strip() or (
+        os.environ.get("MYPAI_SESSION_NAME") or ""
+    ).strip()
+
+    token = resolve_gateway_token()
+    headers = build_gateway_headers(
+        bearer_token=token,
+        idempotency_key=idempotency_key,
+        session_id=" ".join(session_id.splitlines()).strip() if session_id else None,
+        session_title=" ".join(session_title.splitlines()).strip() if session_title else None,
+        session_name=" ".join(session_name.splitlines()).strip() if session_name else None,
+    )
+
+    gateway_url = resolve_gateway_url(args.gateway_url)
+    url = f"{gateway_url}/v1/approvals"
     payload: dict[str, Any] = {
-        "source": args.source,
+        "source": source,
         "title": args.title,
         "summary": summary,
         "risk": args.risk,
-        "mode": args.mode,
-        "ttl_seconds": args.ttl_seconds,
+        "mode": mode,
+        "ttl_seconds": ttl_seconds,
         "target_channel": args.target_channel,
-        "callback_url": args.callback_url,
-        "idempotency_key": args.idempotency_key,
+        "callback_url": callback_url,
+        "idempotency_key": idempotency_key,
     }
     if args.urgency is not None:
         payload["urgency"] = args.urgency
@@ -174,33 +262,22 @@ def main(argv: list[str] | None = None) -> int:
         payload["action_hash"] = args.action_hash
     if ui_surface is not None:
         payload["ui_surface"] = ui_surface
-    caller_type = os.environ.get("MYPAI_CALLER_TYPE", "").strip()
+    caller_type = (
+        "workflow" if dagu_ctx is not None else os.environ.get("MYPAI_CALLER_TYPE", "").strip()
+    )
     if caller_type in ("workflow", "interactive-terminal", "headless-harness", "interactive-gui"):
         payload["caller_type"] = caller_type
     caller_llm = os.environ.get("MYPAI_CALLER_LLM", "").strip()
     if caller_llm in ("cloud", "local"):
         payload["llm"] = caller_llm
-    session_id = (args.session_id or "").strip()
     if session_id:
         payload["session_id"] = session_id
-        headers["X-MyPAI-Session-Id"] = (
-            " ".join(session_id.splitlines()).strip().encode("ascii", "replace").decode("ascii")
-        )
-    session_title = (args.session_title or "").strip()
     if session_title:
         payload["session_title"] = session_title
-        headers["X-MyPAI-Session-Title"] = (
-            " ".join(session_title.splitlines()).strip().encode("ascii", "replace").decode("ascii")
-        )
-    session_name = (args.session_name or "").strip()
     if session_name:
         payload["session_name"] = session_name
-        headers["X-MyPAI-Session-Name"] = (
-            " ".join(session_name.splitlines()).strip().encode("ascii", "replace").decode("ascii")
-        )
-    timeout = (
-        float(args.ttl_seconds) + 15.0 if args.mode == "wait" else DEFAULT_HTTP_TIMEOUT_SECONDS
-    )
+
+    timeout = float(ttl_seconds) + 15.0 if mode == "wait" else DEFAULT_HTTP_TIMEOUT_SECONDS
     try:
         resp = httpx.post(url, json=payload, headers=headers, timeout=timeout)
         resp.raise_for_status()
@@ -210,7 +287,7 @@ def main(argv: list[str] | None = None) -> int:
 
     data = resp.json() if resp.content else {}
     print(json.dumps(data))
-    if args.mode == "wait" and data.get("status") != "approved":
+    if mode == "wait" and data.get("status") != "approved":
         return 3
     return 0
 

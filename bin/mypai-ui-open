@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Open the MyPAI Principal Gateway Control Plane (:22085/ui) via a 30s one-time
+# Open the MyPAI Gateway Control Plane (/ui) via a 30s one-time
 # launch ticket issued by mypai-desktop-bridge (zero password prompt on desktop).
 set -euo pipefail
 
 NEXT_PATH="${1:-/ui}"
 RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 BRIDGE_SOCK="${RUNTIME_DIR}/mypai/desktop-bridge/desktop-bridge.sock"
-FALLBACK_URL="http://127.0.0.1:22085/ui/login"
+GATEWAY_BASE="${PRINCIPAL_GATEWAY_URL:-http://127.0.0.1:22085}"
+FALLBACK_URL="${GATEWAY_BASE%/}/ui/login"
 
 if [[ -S "${BRIDGE_SOCK}" ]]; then
     PAYLOAD="$(python3 -c 'import json, sys; print(json.dumps({"next": sys.argv[1]}))' "${NEXT_PATH}")"

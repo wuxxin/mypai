@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""CLI helper to send unified informs via mypai-principal-gateway (:22085/v1/informs).
+"""CLI helper to send unified informs via mypai-gateway (/v1/informs).
 
 Supports plain or Markdown ``body`` (positional, ``--body``, ``-f/--file``, or stdin),
 optional ``--title`` and repeatable ``--field KEY=VALUE`` pairs, ``--tier``,
 ``--target-channel``, attachments, interactive reactions/follow-ups, conversation seeds,
-and gateway-native TTS ``--voice-text`` / ``--voice``.
+Dagu workflow provenance (``--from-dagu --step NAME``), and gateway-native TTS
+``--voice-text`` / ``--voice``.
 """
 
 from __future__ import annotations
@@ -39,11 +40,13 @@ def _bootstrap_src() -> None:
 
 _bootstrap_src()
 
+from mypai.cli.common import resolve_dagu_cli_context  # noqa: E402
 from mypai.defaults import (  # noqa: E402
-    DEFAULT_GATEWAY_URL,
     DEFAULT_HTTP_TIMEOUT_SECONDS,
     resolve_gateway_token,
+    resolve_gateway_url,
 )
+from mypai.http_clients import build_gateway_headers  # noqa: E402
 
 
 def _parse_fields(raw_fields: list[str]) -> list[list[str]]:
@@ -66,9 +69,7 @@ def _parse_json_arg(raw: str | None, flag: str) -> Any:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
-        description="Send a unified inform via mypai-principal-gateway"
-    )
+    parser = argparse.ArgumentParser(description="Send a unified inform via mypai-gateway")
     parser.add_argument(
         "message",
         nargs="*",
@@ -142,7 +143,7 @@ def main(argv: list[str] | None = None) -> int:
         "--voice-text",
         dest="voice_text",
         default="",
-        help="Synthesize spoken audio via gateway TTS (:21080/v1/audio/speech)",
+        help="Synthesize spoken audio via gateway TTS (/v1/audio/speech)",
     )
     parser.add_argument("--voice", default=None, help="Optional TTS voice name override")
     parser.add_argument("--voice-model", default=None, help="Optional TTS model override")
@@ -172,30 +173,52 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="JSON InformAction dispatched when on_unread_timeout=callback",
     )
+    parser.add_argument(
+        "--from-dagu",
+        action="store_true",
+        help="Attach Dagu workflow provenance (DAG_NAME, DAG_RUN_ID, DAG_RUN_STEP_NAME)",
+    )
+    parser.add_argument(
+        "--step",
+        default=None,
+        help="Dagu step name for --from-dagu (default: $DAG_RUN_STEP_NAME or 'inform')",
+    )
+    parser.add_argument(
+        "--dag",
+        default=None,
+        help="Dagu DAG name override for --from-dagu (default: $DAG_NAME or 'workflow')",
+    )
+    parser.add_argument(
+        "--run-id",
+        dest="run_id",
+        default=None,
+        help="Dagu run ID override for --from-dagu (default: $DAG_RUN_ID or 'manual')",
+    )
     parser.add_argument("-k", "--idempotency-key", default=None, help="Idempotency key (10m dedup)")
     parser.add_argument(
         "--source",
-        default=(os.environ.get("MYPAI_CALLER_SOURCE") or "").strip() or "principal-inform",
-        help="Origin tag (defaults to $MYPAI_CALLER_SOURCE or 'principal-inform')",
+        default=None,
+        help="Origin tag (defaults to workflow:<dag> with --from-dagu, $MYPAI_CALLER_SOURCE, or 'principal-inform')",
     )
     parser.add_argument(
         "--session-id",
-        default=os.environ.get("MYPAI_SESSION_ID", ""),
+        default=None,
         help="Session ID for attribution (defaults to $MYPAI_SESSION_ID)",
     )
     parser.add_argument(
         "--session-title",
-        default=os.environ.get("MYPAI_SESSION_TITLE", ""),
+        default=None,
         help="Human-readable session title for attribution (defaults to $MYPAI_SESSION_TITLE)",
     )
     parser.add_argument(
         "--session-name",
-        default=os.environ.get("MYPAI_SESSION_NAME", ""),
+        default=None,
         help="Named session key for attribution (defaults to $MYPAI_SESSION_NAME)",
     )
     parser.add_argument(
         "--gateway-url",
-        default=os.environ.get("PRINCIPAL_GATEWAY_URL", DEFAULT_GATEWAY_URL),
+        default=None,
+        help="Gateway base URL (default: $PRINCIPAL_GATEWAY_URL or canonical default)",
     )
     parser.add_argument(
         "--json", action="store_true", dest="as_json", help="Print raw JSON response"
@@ -234,14 +257,56 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
-    token = resolve_gateway_token()
-    headers = {"Content-Type": "application/json"}
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    if args.idempotency_key:
-        headers["Idempotency-Key"] = args.idempotency_key
+    dagu_ctx = (
+        resolve_dagu_cli_context(
+            default_step="inform",
+            step=args.step,
+            dag=args.dag,
+            run_id=args.run_id,
+            env=os.environ,
+        )
+        if args.from_dagu
+        else None
+    )
 
-    url = f"{args.gateway_url.rstrip('/')}/v1/informs"
+    source = (
+        (args.source or "").strip()
+        or (dagu_ctx.source if dagu_ctx is not None else "")
+        or (os.environ.get("MYPAI_CALLER_SOURCE") or "").strip()
+        or "principal-inform"
+    )
+    idempotency_key = (args.idempotency_key or "").strip() or (
+        dagu_ctx.idempotency_key if dagu_ctx is not None else None
+    )
+    session_id = (
+        (args.session_id or "").strip()
+        or (dagu_ctx.session_id if dagu_ctx is not None else "")
+        or (os.environ.get("MYPAI_SESSION_ID") or "").strip()
+    )
+    session_title = (
+        (args.session_title or "").strip()
+        or (dagu_ctx.session_title if dagu_ctx is not None else "")
+        or (os.environ.get("MYPAI_SESSION_TITLE") or "").strip()
+    )
+    session_name = (args.session_name or "").strip() or (
+        os.environ.get("MYPAI_SESSION_NAME") or ""
+    ).strip()
+
+    if dagu_ctx is not None and args.title is not None and dagu_ctx.run_id:
+        if not any(k.lower() == "run" for k, _ in fields):
+            fields = [["Run", dagu_ctx.run_id], *fields]
+
+    token = resolve_gateway_token()
+    headers = build_gateway_headers(
+        bearer_token=token,
+        idempotency_key=idempotency_key,
+        session_id=" ".join(session_id.splitlines()).strip() if session_id else None,
+        session_title=" ".join(session_title.splitlines()).strip() if session_title else None,
+        session_name=" ".join(session_name.splitlines()).strip() if session_name else None,
+    )
+
+    gateway_url = resolve_gateway_url(args.gateway_url)
+    url = f"{gateway_url}/v1/informs"
     payload: dict[str, Any] = {
         "body": body,
         "tier": args.tier,
@@ -249,7 +314,7 @@ def main(argv: list[str] | None = None) -> int:
         "target_channel": args.target_channel,
         "on_unread_timeout": args.on_unread_timeout,
         "attachments": args.attachment,
-        "source": args.source,
+        "source": source,
     }
     if args.urgency is not None:
         payload["urgency"] = args.urgency
@@ -285,34 +350,24 @@ def main(argv: list[str] | None = None) -> int:
         payload["unread_timeout_seconds"] = args.ttl_seconds
     if unread_timeout_action is not None:
         payload["unread_timeout_action"] = unread_timeout_action
-    if args.idempotency_key:
-        payload["idempotency_key"] = args.idempotency_key
+    if idempotency_key:
+        payload["idempotency_key"] = idempotency_key
 
-    caller_type = os.environ.get("MYPAI_CALLER_TYPE", "").strip()
+    caller_type = (
+        "workflow" if dagu_ctx is not None else os.environ.get("MYPAI_CALLER_TYPE", "").strip()
+    )
     if caller_type in ("workflow", "interactive-terminal", "headless-harness", "interactive-gui"):
         payload["caller_type"] = caller_type
     caller_llm = os.environ.get("MYPAI_CALLER_LLM", "").strip()
     if caller_llm in ("cloud", "local"):
         payload["llm"] = caller_llm
 
-    session_id = (args.session_id or "").strip()
     if session_id:
         payload["session_id"] = session_id
-        headers["X-MyPAI-Session-Id"] = (
-            " ".join(session_id.splitlines()).strip().encode("ascii", "replace").decode("ascii")
-        )
-    session_title = (args.session_title or "").strip()
     if session_title:
         payload["session_title"] = session_title
-        headers["X-MyPAI-Session-Title"] = (
-            " ".join(session_title.splitlines()).strip().encode("ascii", "replace").decode("ascii")
-        )
-    session_name = (args.session_name or "").strip()
     if session_name:
         payload["session_name"] = session_name
-        headers["X-MyPAI-Session-Name"] = (
-            " ".join(session_name.splitlines()).strip().encode("ascii", "replace").decode("ascii")
-        )
 
     try:
         resp = httpx.post(url, json=payload, headers=headers, timeout=DEFAULT_HTTP_TIMEOUT_SECONDS)
