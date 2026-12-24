@@ -16,7 +16,7 @@ All gateway CLIs read `PRINCIPAL_GATEWAY_URL` (default `http://127.0.0.1:22085`)
 | `bin/principal-chat` | Multi-surface terminal `principal-chat` REPL (`GET/POST /v1/chat/turns`, `GET /v1/chat/stream`) | Interactive REPL or `--once "msg"`, `--inform-id`, `--attach`, `--mode prompt/steer/follow_up`, `--history N` |
 | `bin/principal-mood` | Zero-LLM Mood Review trigger (`POST /v1/mood/reviews/trigger`) | `trigger` subcommand used by `morning-review.yaml` and `evening-review.yaml` (reads optional recap markdown from stdin) |
 | `bin/local-pim` | Strictly read-only local PIM CLI | `status`, `snapshot`, `cal`, `mail`, `contacts`, `sync`, and `recap --style compact\|detailed --mail-limit N` (0 LLM) |
-| `bin/board-stage` | Typed CLI for Work Board root & stage DAGs + `daily-digest` | Subcommands: `authorize`, `complete` (`--error-class`, `--error-file`), `stage-hitl`, `intake`, `plan`, `build`, `verify-deterministic`, `verify-audit`, `ship`, `list-ideas` |
+| `bin/board-stage` | Typed CLI for Work Board stage DAGs + `daily-digest` | Subcommands: `authorize`, `complete` (`--error-class`, `--error-file`), `intake`, `plan`, `build`, `verify-deterministic`, `verify-audit`, `ship`, `list-ideas` |
 | `bin/render-diff-html` | Offline `Diff2HtmlUI` renderer (`tools/diff-renderer/`) | Renders unified `changes.patch` into self-contained `diff.html` (`--title`, `--output`) |
 | `bin/lifeos-signal-harvest` | Nightly Gateway signal harvester | Queries bounded 24h non-ephemeral events/done cards, writes `$LIFEOS_CWD/MEMORY/HARVEST/YYYY-MM-DD.md`, proposes `<= 3` `LOCAL` `Ideas` cards (`--dry-run` supported) |
 
@@ -137,7 +137,7 @@ principal-chat --once "Summarize unread informs from this morning"
 | `POST /v1/board/cards/{card_id}/promote` | Bearer | Promotes `ideas -> backlog` with optional `privacy_scope`/priority (`private_required -> non_private` requires `actor="principal"` + `confirm_downgrade=true`; `200` / `403` / `409`) |
 | `POST /v1/board/cards/{card_id}/approve-plan` | Bearer | Sets `plan_approved=TRUE` on `planned` card and wakes dispatcher (`200` / `404` / `409`) |
 | `POST /v1/board/cards/{card_id}/ship` | Bearer | Mints `AP-<uuidv7>` `approval_id`, transitions `review -> approved_to_ship`, wakes `ship-serial` (`200` / `404` / `409`) |
-| `POST /v1/board/cards/{card_id}/request-changes` | Bearer | Enabled on `needs_plan_approval`, `planned`, and `review`; records revision feedback (`adjust/extend/replan`) and drives Dagu `human.task` `push_back` when waiting (`200` / `409`) |
+| `POST /v1/board/cards/{card_id}/request-changes` | Bearer | Enabled on `needs_plan_approval`, `planned`, and `review`; records revision feedback (`adjust/extend/replan`) and routes rewind through `BoardService` (`200` / `409`) |
 | `POST /v1/board/cards/{card_id}/privacy-scope` | Bearer | Canonical privacy-scope update route *(retired alias `/routing` deleted)* (`200` / `403` / `409`) |
 | `POST /v1/board/cards/{card_id}/merge` | Bearer | Atomic same-lane merge (`{"source_id": "WK-..."}` → target `card_id`; `409` on `private_required → non_private` or active/cross-lane; `200` / `404` / `409`) |
 | `GET /v1/board/cards/{card_id}/plan` | Bearer | Read-only structured `PL-*` plan artifact JSON & summary (`200` / `404`) |
@@ -220,7 +220,7 @@ principal-chat --once "Summarize unread informs from this morning"
 | `/board promote <id> [private_required/non_private]` | Promotes `ideas -> backlog` (passing `non_private` confirms `private_required -> non_private` downgrade as principal) |
 | `/board ok <id>` | Approves a high-risk plan (`plan_approved=TRUE`) and wakes the dispatcher |
 | `/board ship <id>` | Approves `review -> approved_to_ship` (`AP-<uuidv7>`) and wakes `ship-serial` |
-| `/board changes <id> <feedback...>` | Records revision feedback and drives `human.task` `push_back` (on `needs_plan_approval`, `planned`, or `review`) |
+| `/board changes <id> <feedback...>` | Records revision feedback and rewinds the card via `BoardService` (on `needs_plan_approval`, `planned`, or `review`) |
 | `/board merge <source_id> <target_id>` | Atomically merges `source_id` (`WK-y`) into `target_id` (`WK-x`) in the same non-active lane (`409` on `private_required → non_private`) |
 | `/board park <id> [someday/blocked/paused-in-review]` | Moves Work-Board card to `parked` status and immediately frees its WIP slot |
 | `/board resume <id>` | Resumes Work-Board card from `parked` status to `resume_status` (or `backlog`) |
@@ -301,7 +301,7 @@ systemctl --user stop mypai-gateway.service
 psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -c "DROP DATABASE IF EXISTS mypai_gateway;"
 psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -c "CREATE DATABASE mypai_gateway;"
 psql -h 127.0.0.1 -p 5432 -U postgres -d mypai_gateway -c "CREATE EXTENSION IF NOT EXISTS vector; CREATE EXTENSION IF NOT EXISTS pgroonga;"
-systemctl --user start mypai-gateway.service   # auto-applies 001..014 migrations
+systemctl --user start mypai-gateway.service   # auto-applies 001..015 migrations
 ```
 
 ---

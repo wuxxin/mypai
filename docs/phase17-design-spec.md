@@ -2,6 +2,13 @@
 
 > **Status:** Locked via `/grill-me` (2026-12-24, baseline HEAD `26e6001`, `v0.5.0`) · **Execution Profile:** High-Throughput Swarm (`M0` clean baseline + shared contracts/migrations/clients/prompts → Wave 1 seven strictly disjoint parallel `workspace: "share"` tracks `T1`, `T2`, `T3`, `T4A`, `T4B`, `T5`, `T6` → Coordinator integration (`mypai.yml`, `src/omp-extensions/`, `make web-build`) → Wave 2 `T7` Central Naming & subsystem docs sync → Tier 2 read-only `security-arch-auditor` gate → Principal-approved live upgrade via `gateway_system_upgrade` → Real-ticket Work Board E2E [unattended + interactive] + cumulative `Phases 0 → 17` live regression gate).
 
+> [!IMPORTANT]
+> **Path A Architecture Decision (2026-12-24 · Tier 2 Audit Resolution):** Following the pre-cutover `security-arch-auditor` review (`P1-3`), the Principal locked **Path A** to eliminate split-brain Work Board orchestration:
+>
+> - **`BoardDispatcher` + `BoardService` is the single Work Board orchestrator** (WIP caps, 6-class error router, null-`runId`/staleness reconciler, `DecisionEngine` `plan_review` & `ship_review` gates via `kind: approval`, `origin_type: board`, `step_name: plan_review|ship_review`, atomic same-lane merge, read-only plan/artifact/run viewer, and per-stage dispatch across the 8 Work Board stage DAGs).
+> - **`HitlBridge` + `hitl-smoke.yaml` bridges general Dagu `v2.31.1` `action: human.task` & `approval` steps** (`complete`/`push-back` with optimistic `expectedIteration`) through `DecisionEngine` and Principal Gateway.
+> - **Deleted as incompatible/redundant:** `work-board-pipeline.yaml` (DAG count `24 → 23`), `wb-` root pipeline run ID contract, `BoardDispatcher.dispatch_pipeline()`, and `board-stage stage-hitl`. References below in the original design plan are updated to reflect Path A.
+
 ---
 
 ## 1. Objective & Architectural Principles
@@ -13,7 +20,7 @@ Phase 17 delivers both P1 tracks from [Backlog & TODO](todo.md) plus a full arch
 - **4 Strictly Bounded Service-Aligned MCPs (100% MCP-First):** Every control-plane daemon maps 1-to-1 to one MCP server with zero overlap: `principal` (`mypai-gateway`: human I/O + Work Board `board_*` + admin `gateway_system_*`), `peers` (live conversational peers only: `pid:*` + `session:*`; strip `dagu:*`, `run_once`, and `spawn_peer`), `workflow` (`mypai-dagu`: durable DAGs, `inline_spec` one-shots, and HITL with `PEERS_ROLE` + privacy-boundary gating), and `local-tools` (`local-router` + `xberg`).
 - **One Unified Human-Escalation & Decision Engine (`src/mypai/gateway/decisions.py`):** Retire the fragmented split between `delegation.py` (`peer-controller`), `validity_gate.py`, unconfigurable `omp` terminal timeout escalations, and ad-hoc Dagu gates. Route **all** human decisions (`approval`, `ask`, `omp` 90s AFK terminal escalations, and Dagu `human.task` / Work Board `plan_review` & `ship_review`) through one configurable, fail-closed `DecisionEngine` with 1 policy table in `config/gateway.yml`, 1 verdict schema, 3 explicit modes (`human_only` | `advisory` | `delegate`), 2 runner profiles (`direct_llm` + `tool_agent`), and externalized prompt SSOT (`omp/agent/prompts/judges/*.md`).
 - **Deep Architectural Fragmentation Sweep:** Eliminate all remaining codebase split-brains in the same cutover — externalize all 7 inline Python LLM prompts into `omp/agent/prompts/` (fixing the `voice_realtime.py` vs. `routes/voice.py` voice-prompt divergence), unify router/gateway/XDG env resolution in `src/mypai/defaults.py`, unify internal HTTP clients & JSON/code-fence/NDJSON helpers, fix `agy_telemetry.py` `"caller_type": "interactive-gui"` + strict `CallerType` validation, merge `PrincipalChatController` & `ManagedAgentSession` RPC supervision boilerplate, unify `informs.py` vs. `routing.py` delivery & callback retry state machines, and eliminate duplicated `base.yaml` `handler_on: failure:` / `LIFEOS_*` / inline `python3 -c` mood & PIM blocks across all 22 Dagu DAGs.
-- **Deep Dagu `v2.31.1` HITL Migration & Work Board Reliability:** Orchestrate promoted Work Board cards through a root `work-board-pipeline` DAG calling the existing stage sub-DAGs (`action: dag.run` across the 7 existing queues) and using **processless `action: human.task`** gates (`plan_review`, `ship_review`) with `push_back` rewind-with-feedback, bidirectionally bridged to `mypai-gateway`. Fix `WK-d350` via fast pre-dispatch `agy-call --probe` + Doctor check + aligned `--print-timeout` + null-runId/staleness reconciler; capture real stderr and `lifeos-review-prove.txt` into a 6-class `error_class` deterministic error router (`verify_error` → rewind to `building`, `infra_unavailable` → backoff); silence routine stage-failure spam; ship full Board UI/API parity (`plan`/`artifacts`/`run` strictly read-only viewer, inline card editing, plan-stage `request_changes`, badges, compact timelines); and add atomic same-lane ticket merge (`y → x`).
+- **Dagu `v2.31.1` HITL Bridge & Work Board Reliability (Path A):** Keep `BoardDispatcher` + `BoardService` as the **single** Work Board orchestrator dispatching the 8 stage DAGs across the 7 existing queues, with `DecisionEngine` gates (`kind: approval`, `origin_type: board`, `step_name: plan_review|ship_review`). Keep `HitlBridge` + `hitl-smoke.yaml` strictly for general Dagu **processless `action: human.task`** & `approval` workflows (`complete`/`push-back` with optimistic `expectedIteration`). Fix `WK-d350` via fast pre-dispatch `agy-call --probe` + Doctor check + aligned `--print-timeout` + null-runId/staleness reconciler; capture real stderr and `lifeos-review-prove.txt` into a 6-class `error_class` deterministic error router (`verify_error` → rewind to `building`, `infra_unavailable` → backoff); silence routine stage-failure spam; ship full Board UI/API parity (`plan`/`artifacts`/`run` strictly read-only viewer, inline card editing, plan-stage `request_changes`, badges, compact timelines); and add atomic same-lane ticket merge (`y → x`).
 
 ---
 
@@ -29,7 +36,7 @@ Phase 17 adds **zero** new network listeners, systemd units, or sandbox capabili
 | **Peers MCP Attack Surface Reduction (`T3`)** | Deletes `peers:run_once`, `peers:spawn_peer`, `src/mypai/mcp/peers/workers.py`, and `dagu:*` peer controls. | Eliminates unqueued, unlogged subprocess spawning (`omp-rpc`, `lifeos-rpc`, `agy-acp`) from `peers-mcp`, removing an unprompted alternate entry into `lifeos` and preventing VRAM contention outside Dagu queues. |
 | **Same-Lane Ticket Merge (`T4B`, `T6`)** | Adds `POST /{v1,ui}/board/cards/{target_id}/merge`, `board_merge`, `/board merge <y> <x>`. | Enforces `source.status == target.status`, both in non-active lanes (`ideas`, `blocked`, `someday`), both `active_dagu_run_id IS NULL`, and **hard-refuses `private_required → non_private` with HTTP `409 Conflict`**. |
 | **Read-Only Live Run & Artifact Viewer (`T4B`, `T6`)** | Adds `GET /{v1,ui}/board/cards/{id}/{plan,artifacts,artifacts/{name},run}` and `GET /v1/board/cards/{id}/evidence/{pack_id}/diff.html`. | Artifact reads validate symlink-free containment strictly within the card's `work_root` / `plans/` / `evidence/` directory. `GET /{v1,ui}/board/cards/{id}/run` is strictly read-only (`GET` only, zero Dagu mutate controls). `/ui/*` stays gated by UI cookie; `/v1/*` by Bearer token. |
-| **Dagu HITL Bridge (`T4B`, `T5`)** | `mypai-gateway` polls Dagu `waiting` steps (`human.task`/`approval`) and resolves them via Dagu REST API upon decision. | Loopback Basic-Auth only (`DAGU_AUTH_BASIC_*`), optimistic concurrency via `attemptId`, routed through `DecisionEngine` + Principal Attention Queue / Board UI / Signal owner allowlist (`SIGNAL_OWNER_UUID`). |
+| **Dagu HITL Bridge (`T4B`, `T5`, Path A)** | `mypai-gateway` polls Dagu `waiting` steps (`human.task`/`approval`) on general DAGs (verified with `hitl-smoke.yaml`) and resolves them via Dagu REST API upon decision. | Loopback Basic-Auth only (`DAGU_AUTH_BASIC_*`), optimistic concurrency via `expectedIteration`, routed through `DecisionEngine` + Principal Attention Queue / Board UI / Signal owner allowlist (`SIGNAL_OWNER_UUID`). |
 | **Manifest & Binary Roster (`Coordinator`)** | Renames `bin/mypai-principal-gateway` → `bin/mypai-gateway`; adds thin `bin/principal-mood`; deletes `bin/llm-judge`, `bin/workflow-{inform,approval}`. | Zero new sandbox capabilities, mounts, sockets, or network listeners in `mypai.yml`, `local-inference.yml`, `signal.yml`, or `syncthing.yml`. |
 
 ---
@@ -40,7 +47,7 @@ Phase 17 adds **zero** new network listeners, systemd units, or sandbox capabili
 
 1. **SSOT Document (`docs/naming-and-contracts.md`):**
 
-    - Canonical single reference linked from `AGENTS.md` and `mkdocs.yml`, defining systemd units & 1:1 binary names (`mypai-gateway.service` ↔ `bin/mypai-gateway`), all 4 MCP servers & exact tool rosters, canonical HTTP routes & `/v1` ↔ `/ui` parity, entity ID prefixes (`IN-`, `AK-`, `AP-`, `AT-`, `CL-`, `WK-`, `EP-`, `PL-`, `TN-`, `MR-`, `wb-`), logical model-class IDs, canonical environment variables, and active external-CLI adapters (`bin/claude-shim`, `bin/codex-shim`).
+    - Canonical single reference linked from `AGENTS.md` and `mkdocs.yml`, defining systemd units & 1:1 binary names (`mypai-gateway.service` ↔ `bin/mypai-gateway`), all 4 MCP servers & exact tool rosters, canonical HTTP routes & `/v1` ↔ `/ui` parity, entity ID prefixes (`IN-`, `AK-`, `AP-`, `AT-`, `CL-`, `WK-`, `EP-`, `PL-`, `TN-`, `MR-`), logical model-class IDs, canonical environment variables, and active external-CLI adapters (`bin/claude-shim`, `bin/codex-shim`).
 
 2. **Capability-Aligned Logical Model-Class IDs (`T1`):**
 
@@ -106,10 +113,10 @@ Phase 17 adds **zero** new network listeners, systemd units, or sandbox capabili
         | :--- | :--- | :--- | :--- | :--- |
         | Any request (`*`) | `high` | `human_only` *(or `advisory` on Work Board)* | *(none / `review-judge` advisory)* | **Hard floor:** never auto-approved |
         | `approval` / `ask` · `source: session:lifeos-ops` | `low`, `normal` | `delegate` | `policy-judge` (`tool_agent`) | `ask` requires `cited_rule` + `answer` |
-        | `dagu_hitl` · `work-board-pipeline` · `plan_review` | `low` | `delegate` | `review-judge` (`direct_llm`) | Replaces blind `risk_level == "low"` auto-approve; `require_high_confidence: true` |
-        | `dagu_hitl` · `work-board-pipeline` · `plan_review` | `normal`, `high` | `advisory` | `review-judge` (`direct_llm`) | Attaches verdict/checks to human review |
-        | `dagu_hitl` · `work-board-pipeline` · `ship_review` | `low` | `delegate` | `review-judge` (`direct_llm`) | 6-condition invariant (`test_status in (pass, none)`, `goal_status == pass`, `confidence == high`) |
-        | `dagu_hitl` · `work-board-pipeline` · `ship_review` | `normal`, `high` | `advisory` | `review-judge` (`direct_llm`) | Attaches verdict/checks to human review |
+        | `approval` · `origin_type: board` · `step_name: plan_review` | `low` | `delegate` | `review-judge` (`direct_llm`) | Replaces blind `risk_level == "low"` auto-approve; `require_high_confidence: true` |
+        | `approval` · `origin_type: board` · `step_name: plan_review` | `normal`, `high` | `advisory` | `review-judge` (`direct_llm`) | Attaches verdict/checks to human review |
+        | `approval` · `origin_type: board` · `step_name: ship_review` | `low` | `delegate` | `review-judge` (`direct_llm`) | 6-condition invariant (`test_status in (pass, none)`, `goal_status == pass`, `confidence == high`) |
+        | `approval` · `origin_type: board` · `step_name: ship_review` | `normal`, `high` | `advisory` | `review-judge` (`direct_llm`) | Attaches verdict/checks to human review |
         | `approval` / `ask` · `origin: terminal_escalate` (`omp` 90s AFK) | `low`, `normal` | `human_only` | *(opt-in `policy-judge`)* | Configurable in `gateway.yml` (supports `presence: [afk, dnd]`) |
         | `dagu_hitl` · any other DAG (`*`) | `low`, `normal` | `human_only` | *(opt-in `policy-judge` / `review-judge`)* | Configurable per DAG/step in `gateway.yml` |
 
@@ -139,30 +146,16 @@ Phase 17 adds **zero** new network listeners, systemd units, or sandbox capabili
 
 ---
 
-### 3.4 Deep Dagu `v2.31.1` HITL Migration & Bidirectional Gateway Bridge (`M0`, `T4B`, `T5`)
+### 3.4 Work Board Orchestration (`BoardDispatcher` + `BoardService`) & Dagu `v2.31.1` HITL Bridge (`M0`, `T4B`, `T5` — Path A)
 
-1. **Root `work-board-pipeline` DAG (`workflows/dagu/dags/work-board-pipeline.yaml`):**
+1. **Single Work Board Orchestrator (`BoardDispatcher` + `BoardService`, 8 stage DAGs) & General `HitlBridge` (`hitl-smoke.yaml`):**
 
-    - Promoted Work Board cards execute a single root `work-board-pipeline` run (`dagRunId = wb-<uuidv7>`) that orchestrates stage sub-DAGs via **`action: dag.run`** onto the existing 7 queues (`exec-local`, `plan-cloud`, `build-cloud`, `verify-cloud`, `ship-serial`) based on the card's `privacy_scope` and `stage_routes`:
-
-    ```mermaid
-    flowchart LR
-        P["plan\naction: dag.run\n(plan-local / plan-cloud)"] --> PR{"plan_review\naction: human.task\n(DecisionEngine + human)"}
-        PR -->|"push_back (feedback)"| P
-        PR -->|"complete"| B["build\naction: dag.run\n(build-local / build-cloud)"]
-        B --> V["verify\naction: dag.run\n(verify-local / verify-cloud)"]
-        V -->|"verify_error (rewind w/ logs)"| B
-        V --> SR{"ship_review\naction: human.task\n(DecisionEngine + human)"}
-        SR -->|"push_back (feedback)"| B
-        SR -->|"complete"| S["ship\naction: dag.run\n(ship-serial)"]
-    ```
-
-    - **`plan_review` & `ship_review` (`action: human.task`, processless):** Pause with zero worker slots, exposing `artifacts`, typed completion `form`, and `push_back` rewind-with-feedback (`PLAN_FEEDBACK` / `REVIEW_FEEDBACK`).
-    - **Bidirectional Gateway HITL Bridge (`src/mypai/gateway/hitl_bridge.py`):**
-      - Polls Dagu for `waiting` runs (`human.task` and `approval` steps) across `work-board-pipeline` and all general Dagu DAGs (verified with `hitl-smoke.yaml`).
+    - **Work Board (Gateway-driven):** `BoardDispatcher` + `BoardService` is the single orchestrator across the 8 stage DAGs (`intake-local`, `{plan,build,verify}-{local,cloud}`, `ship-serial`) on the existing 7 queues (`exec-local`, `intake-local`, `plan-cloud`, `build-cloud`, `verify-cloud`, `ship-serial`), enforcing WIP caps, 6-class error routing, null-`runId`/staleness reconciliation, `DecisionEngine` gates (`kind: approval`, `origin_type: board`, `step_name: plan_review|ship_review`), atomic same-lane merge, and read-only plan/artifact/run inspection.
+    - **General Dagu HITL (`src/mypai/gateway/hitl_bridge.py`):**
+      - Polls Dagu for `waiting` runs (`human.task` and `approval` steps) across general Dagu DAGs (verified with `hitl-smoke.yaml`; 23 canonical DAGs total after removing `work-board-pipeline.yaml`, `dispatch_pipeline()`, and `board-stage stage-hitl`).
       - Routes every newly detected waiting step through the unified **`DecisionEngine`** first:
-        - If policy is `delegate` and verdict is `approve` / `revise` / `deny` (passing guards): resolves the Dagu step directly via `approve` (complete) / `push_back` / `reject` with `attemptId` and records audit trail!
-        - If policy is `human_only`, `advisory`, or `escalate_human`: surfaces it in the unified Principal Attention Queue & Board UI (with advisory notes attached if `advisory`), and Principal resolution from Board UI, Signal (`/board approve`, `/board changes <id> <feedback>`, `/board ship`), Attention Queue, or `principal-mcp` (`board_action`) forwards back to Dagu with optimistic `attemptId` checking. Direct Dagu UI decisions reconcile cleanly back into `board_cards`.
+        - If policy is `delegate` and verdict is `approve` / `revise` / `deny` (passing guards): resolves the Dagu step directly via `complete` / `push-back` / `reject` with optimistic `expectedIteration` and records audit trail.
+        - If policy is `human_only`, `advisory`, or `escalate_human`: surfaces it in the unified Principal Attention Queue (with advisory notes attached if `advisory`), and Principal resolution forwards back to Dagu with optimistic `expectedIteration` checking.
     - **DAG Boilerplate Elimination (`T5`):**
       - `workflows/dagu/base.yaml` becomes the true SSOT for `handler_on: failure:` (calling `principal-inform --from-dagu`) and shared `LIFEOS_DIR` / `LIFEOS_CWD` env vars.
       - Strip redundant per-DAG `handler_on: failure:` and `LIFEOS_*` env copies across general DAGs; override `handler_on: failure:` ONLY where semantically different (Work Board stage DAGs → programmatic `board-stage complete --outcome fail`; `lifeos-security-hygiene` → urgent override).
@@ -247,7 +240,7 @@ Executed under the **High-Throughput Swarm Profile** ([Phase Design Playbook](ph
 | **Wave 1 · `T3` MCP Spine Consolidation & Agent Prompts** | **Neon High** | `src/mypai/mcp/peers/` *(delete `workers.py`)*, `src/mypai/mcp/{workflow,principal,local_tools}.py`, `omp/agent/prompts/{principal-chat,lifeos-ops}.md`, `omp/agent/LIFEOS_OMP_APPEND_SYSTEM.md`, `omp/agent/agents/orchestrator.md`, `gemini/GEMINI.md`, `tests/test_peers*.py`, `tests/test_workflow_mcp*.py`, `tests/test_principal_mcp*.py`, `tests/test_local_tools*.py` | `src/mypai/{gateway,cli,inference}/`, `bin/`, `workflows/`, `web/`, `mypai.yml`, `docs/` |
 | **Wave 1 · `T4A` Gateway `DecisionEngine`, Delivery/RPC Unification & Core Routes** | **Neon High** | `src/mypai/gateway/decisions.py` *(new; delete `delegation.py`, `validity_gate.py`)*, `src/mypai/gateway/delivery.py` *(new)*, `src/mypai/gateway/rpc_session_base.py` *(new)*, `src/mypai/gateway/{routing,informs,approvals,asks,chat,chat_memory,sessions,ids,telemetry,overview,app,api}.py`, `src/mypai/gateway/routes/{principal_io,voice,system,auth,chat,mood,sessions,telemetry}.py`, `tests/test_decisions*.py`, `tests/test_gateway*.py`, `tests/test_informs*.py`, `tests/test_routing*.py`, `tests/test_chat*.py`, `tests/test_sessions*.py`, `tests/test_telemetry*.py`, `tests/test_ids*.py` *(delete superseded `test_delegation*.py`, `test_validity_gate*.py`)* | `src/mypai/gateway/{board*,workflow,hitl_bridge,inbound_commands}.py`, `src/mypai/gateway/routes/{board,ui}.py`, `M0`-frozen files, `cli/`, `mcp/`, `inference/`, `bin/`, `workflows/`, `web/`, `mypai.yml`, `docs/` |
 | **Wave 1 · `T4B` Gateway Work Board Engine, Error Routing, Merge, HITL Bridge & Board/UI Routes** | **Neon High** | `src/mypai/gateway/{board,board_db,board_dispatcher,workflow,hitl_bridge,inbound_commands}.py`, `src/mypai/gateway/routes/{board,ui}.py`, `tests/test_board*.py`, `tests/test_hitl*.py`, `tests/test_workflow*.py`, `tests/test_inbound_commands*.py` | `T4A` files, `M0`-frozen files, `cli/`, `mcp/`, `inference/`, `bin/`, `workflows/`, `web/`, `mypai.yml`, `docs/` |
-| **Wave 1 · `T5` Dagu Workflows (Root HITL Pipeline, Quiet DAGs & Boilerplate Purge)** | **Neon High** | `workflows/dagu/config.yaml`, `workflows/dagu/base.yaml`, `workflows/dagu/dags/*.yaml` *(incl. new `work-board-pipeline.yaml` & `hitl-smoke.yaml`)*, `tests/test_dagu*.py`, `tests/test_workflows*.py` | `src/`, `bin/`, `config/`, `web/`, `mypai.yml`, `docs/` |
+| **Wave 1 · `T5` Dagu Workflows (Quiet DAGs, `hitl-smoke` & Boilerplate Purge)** | **Neon High** | `workflows/dagu/config.yaml`, `workflows/dagu/base.yaml`, `workflows/dagu/dags/*.yaml` *(23 canonical DAGs incl. `hitl-smoke.yaml`; `work-board-pipeline.yaml` removed under Path A)*, `tests/test_dagu*.py`, `tests/test_workflows*.py` | `src/`, `bin/`, `config/`, `web/`, `mypai.yml`, `docs/` |
 | **Wave 1 · `T6` Work Board WebUI** | **Helium High** | `web/src/components/{BoardView,BoardCardDetailModal,BoardRunLogModal,PlanPreviewModal}.svelte`, `web/src/lib/{board,api,types}.ts`, `web/tests/*board*` | `src/`, `bin/`, `workflows/`, `config/`, `mypai.yml`, `docs/` |
 | **Coordinator Wave 1 → 2 Integration** | **Neon High** | Merges `T1`–`T6`; updates `mypai.yml` *(binary roster: `mypai-gateway`, `principal-mood`, remove deleted scripts)*, `src/omp-extensions/{OmpHooksBridge,PrincipalIoExtension}.ts` *(port hygiene)*, `src/omp-lifeos-overlay/` `Doctor.ts` `headless-agy` probe *(if needed)*; runs `make web-build && make all && make docs` | — |
 | **Wave 2 · `T7` Central Naming & Subsystem Docs Sync** | **Flash** / **Helium High** | `docs/naming-and-contracts.md`, `docs/{mcp-servers,services,execution-tiers,principal-gateway,gateway-reference,host-topology,omp-runtime,e2e-testing}.md`, `docs/inference/*.md`, `README.md`, `AGENTS.md` | `src/`, `bin/`, `web/`, `workflows/`, `config/`, `mypai.yml` |
@@ -288,7 +281,7 @@ Every replacing track MUST delete its superseded artifacts in the same track; th
       - `board_dispatcher.py` null-`active_dagu_run_id` reconciliation, wall-clock staleness timeout, and `agy-call --probe` fast-fail (`infra_unavailable`).
       - Deterministic failure routing for all 6 `error_class` values (`verify_error` → `building` rewind with `lifeos-review-prove.txt` + stderr context; `infra_unavailable` backoff without burning `attempt_count`; `policy_violation` immediate `blocked`).
       - Quiet notifications (0 informs on retries/rewinds; 1 `normal` inform on terminal `blocked`; cooldown dedup on repeated general DAG failures).
-      - Bidirectional Dagu `human.task` HITL bridge (`complete`, `push_back`, `DecisionEngine` pre-screening, optimistic `attemptId` conflict handling).
+      - Bidirectional Dagu `human.task` HITL bridge for general DAGs (`complete`, `push_back`, `DecisionEngine` pre-screening, optimistic `expectedIteration` conflict handling).
       - Same-lane ticket merge (`y → x` atomic append + hard-delete `y`; `409 Conflict` on `private_required → non_private` or active/cross-lane cards).
       - Board UI Vitest suite covering plan/artifact preview, inline `PATCH` edit, plan-stage `request_changes`, badges, compact timeline, read-only run viewer, and merge picker.
 
@@ -303,6 +296,6 @@ Every replacing track MUST delete its superseded artifacts in the same track; th
 
 4. **Real-Ticket Work Board E2E & Cumulative `Phases 0 → 17` Live Regression Gate:**
 
-    - **Unattended real-ticket E2E (Antigravity acting as principal):** Exercise idea creation, same-lane merge (`y → x` + `409` privacy guard check), promotion into `work-board-pipeline`, `DecisionEngine` `plan_review` & `ship_review` evaluation, plan preview (`GET /v1/board/cards/{id}/plan`), plan `request_changes` (`push_back` rewind), simulated `headless-agy` unavailable fast-fail (`WK-d350`), simulated `verify_error` auto-rewind to `building` with zero alert spam, quiet notification check, general Dagu `hitl-smoke.yaml` HITL bridge test, and full `ship`.
+    - **Unattended real-ticket E2E (Antigravity acting as principal):** Exercise idea creation, same-lane merge (`y → x` + `409` privacy guard check), promotion via `BoardDispatcher` + `BoardService`, `DecisionEngine` `plan_review` & `ship_review` evaluation (`kind: approval`, `origin_type: board`), plan preview (`GET /v1/board/cards/{id}/plan`), plan `request_changes`, simulated `headless-agy` unavailable fast-fail (`WK-d350`), simulated `verify_error` auto-rewind to `building` with zero alert spam, quiet notification check, general Dagu `hitl-smoke.yaml` HITL bridge test, and full `ship`.
     - **Interactive real-ticket E2E with the Principal:** Exercise Board UI plan/artifact preview, inline card editing, plan `request_changes` via UI & Signal `/board changes`, strictly read-only live run drawer during active build, Dagu `human.task` approval (with `advisory` notes) from Attention Queue/Board UI/Signal, and final ship.
     - **Cumulative `Phases 0 → 17` Battery:** Re-run every prior phase check in [Live E2E Testing](e2e-testing.md), append permanent Phase 17 checks, update [History & Decisions](history.md) and [Backlog & TODO](todo.md), archive `docs/phase17-design-spec.md`, and verify `make all && make docs` green on clean `HEAD`.

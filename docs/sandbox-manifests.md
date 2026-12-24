@@ -29,7 +29,7 @@ Top-level keys used by `mypai.yml`:
 | `services` | Sandboxed daemons (`mypai-gateway`, `mypai-pulse`, `mypai-dagu`, `mypai-dagu-local`, `mypai-dagu-cron`). |
 | `profiles` | Named run profiles (`antigravity-gui`, `headless-agy`, `local-lifeos` — where `local-lifeos` explicitly adds `mounts.private: [lifeos]`). |
 | `hooks` | Host-side (`host_install` / `host_uninstall`) and sandboxed (`install` / `uninstall`) deployment hooks supporting both dev-repo (`~/.local/share/mypai/src/mypai`, `~/.local/bin/*` incl. `agy-telemetry-hook`, `~/.gemini/config/hooks.json`, fail-fast `bun` `web-dist` build) and system-package (`/usr/share/mypai`, user-scoped `~/.local/bin/{omp,agy,claude,codex}` wrappers only) modes. |
-| `wrapper` | Binaries replaced by `~/.local/bin/<name>` symlinks to `sandbox-ctl` (`antigravity`; while `omp-call`, `agy-call`, `llm-call`, `local-media`, thin outer wrappers `omp` / `agy` / `lifeos`, and `workflow-{approval,inform}` are deployed to `~/.local/bin/` via hooks). |
+| `wrapper` | Binaries replaced by `~/.local/bin/<name>` symlinks to `sandbox-ctl` (`antigravity`; while `omp-call`, `agy-call`, `llm-call`, `local-media`, thin outer wrappers `omp` / `agy` / `lifeos`, and `principal-{inform,approval,ask,chat,mood}` are deployed to `~/.local/bin/` via hooks). |
 | `desktop` | Generated `.desktop` entries. |
 
 Uniform keys: `capabilities`, `mounts`, `env`, `env_files`, and `secrets` have identical names in `general`, `services.*`, `helpers.*`, and `profiles.*` (no `additional_*` prefixes). All four manifests follow the same v2 schema.
@@ -72,7 +72,7 @@ All four manifests explicitly declare every `sandbox-ctl` capability under `gene
 It is mounted **explicitly and exclusively** on five entries:
 
 1. `profiles.local-lifeos` — selected on the host by `omp-call --local --lifeos` / `lifeos` (inside the sandbox, `omp-call` verifies `$LIFEOS_CONFIG_DIR` exists and fails closed otherwise, and hard-rejects `--cloud --lifeos`).
-2. `services.mypai-gateway` — mounts `private: [lifeos]` and `~/device:device`, plus `mypai-desktop-bridge` (`desktop-bridge.sock`) for `principal-chat` / `peer-controller` RPC sessions.
+2. `services.mypai-gateway` — mounts `private: [lifeos]` and `~/device:device`, plus `mypai-desktop-bridge` (`desktop-bridge.sock`) for `principal-chat` / `lifeos-ops` RPC sessions and unified `DecisionEngine` policy evaluation.
 3. `services.mypai-pulse` — mounts `private: [lifeos]` for LifeOS hooks and `:31337` observability.
 4. `services.mypai-dagu-local` — dedicated local/LifeOS Dagu exec worker (`tier=exec`, `max-active-runs=1`) in `mypai-workflows.slice` with `workdir: $LIFEOS_CWD`, `mounts.private: [lifeos]`, and **no** `helpers:` (`mypai-dbus-secrets-proxy` absent).
 5. `services.mypai-dagu-cron` — dedicated local/LifeOS Dagu cron & serial ship worker (`tier=cron`, `max-active-runs=2`) in `mypai-workflows.slice` with `workdir: $LIFEOS_CWD`, `mounts.private: [lifeos]`, and **no** `helpers:`.

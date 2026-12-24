@@ -25,7 +25,7 @@ See [Services & Workflows](services.md) and [Host Topology](host-topology.md) fo
 ### Consolidated Daily & Adapter CLIs
 
 - **Principal I/O (incl. Dagu callbacks via `--from-dagu --step NAME`):** `bin/principal-inform`, `bin/principal-approval`, `bin/principal-ask`, `bin/principal-chat`, `bin/principal-mood` (`trigger`)
-- **LLM, Media, PIM & Board:** `bin/llm-call` (`--json-schema` is canonical), `bin/omp-call`, `bin/agy-call` (`--probe` / `--probe-timeout SEC` fast liveness check), `bin/agy-telemetry-hook`, `bin/local-media`, `bin/local-pim` (`recap`), `bin/board-stage` (`stage-hitl` artifact/field helper), `bin/render-diff-html`, `bin/lifeos-signal-harvest`
+- **LLM, Media, PIM & Board:** `bin/llm-call` (`--json-schema` is canonical), `bin/omp-call`, `bin/agy-call` (`--probe` / `--probe-timeout SEC` fast liveness check), `bin/agy-telemetry-hook`, `bin/local-media`, `bin/local-pim` (`recap`), `bin/board-stage`, `bin/render-diff-html`, `bin/lifeos-signal-harvest`
 - **External-CLI Adapters (active):** `bin/claude-shim`, `bin/codex-shim`
 - **Retired & Deleted in Phase 17:** `bin/mypai-principal-gateway`, `bin/workflow-inform`, `bin/workflow-approval`, `bin/llm-judge` (and `src/mypai/cli/llm_judge.py`)
 
@@ -37,7 +37,7 @@ See [Services & Workflows](services.md) and [Host Topology](host-topology.md) fo
 | :--- | :--- | :--- | :---: | :--- | :--- |
 | `principal` | `bin/principal-mcp` | `mypai-gateway` | 15 | `principal_inform`, `principal_ask_question`, `principal_request_approval`, `principal_list_approvals`, `principal_react`, `principal_gateway_health`, `board_list`, `board_get`, `board_create`, `board_update`, `board_action`, `board_merge`, `board_plan`, `gateway_system_upgrade`, `gateway_system_restart` | `gateway_system_*` requires `PEERS_ROLE=admin` (`X-MyPAI-Peers-Role`) and triggers Gateway host preflight + `HIGH-RISK` Principal approval. |
 | `peers` | `bin/peers-mcp` | Live agent mesh (`daemon.sock` + Gateway `/v1/sessions`) | 7 | `peers_policy`, `list_peers`, `send_peer`, `read_inbox`, `start_peer`, `abort_peer`, `stop_peer` | Strictly live `pid:*` and `session:*` peers *(retired & deleted: `spawn_peer`, `run_once`, `dagu:*`, `src/mypai/mcp/peers/workers.py`, `meta.legacy_type`)*. |
-| `workflow` | `bin/workflow-mcp` | `mypai-dagu` (`/dagu/mcp` proxy) | 4 | `dagu_read`, `dagu_change`, `dagu_execute`, `dagu_watch` | Enforces `PEERS_ROLE` (`limited` \| `peer` \| `coordinator` \| `admin`) and cloud privacy guard blocking `lifeos=true` or private paths. Disabled when `AGY_EPHEMERAL=1`. |
+| `workflow` | `bin/workflow-mcp` | `mypai-dagu` (`/dagu/mcp` proxy) | 4 | `dagu_read`, `dagu_change`, `dagu_execute`, `dagu_watch` | Enforces `PEERS_ROLE` (`limited` \| `peer` \| `coordinator` \| `admin`) and fail-closed cloud privacy guard (parses YAML; blocks non-empty `worker_selector`, local queues, private named DAGs, and `lifeos=true` / private paths). Disabled when `AGY_EPHEMERAL=1`. |
 | `local-tools` | `bin/local-tools-mcp` | `local-router` + `xberg` | 6 | `list_media_models`, `transcribe_audio`, `speak_text`, `embed_text`, `generate_image`, `extract_document` | Uses `RouterClient` and canonical logical model aliases (`stt`, `tts`, `embedding`, `image`). |
 
 See [MCP Servers](mcp-servers.md) for `mcp_config.json` / `mcp.json` role wiring and execution boundaries.
@@ -62,24 +62,24 @@ See [Principal Gateway](principal-gateway.md) and [Gateway Reference](gateway-re
 
 ---
 
-## 4. Verified Dagu `v2.31.1` HITL Endpoints & Root Pipelines
+## 4. Verified Dagu `v2.31.1` HITL Endpoints & Orchestration Split (Path A)
 
 Loopback Basic-Auth REST calls in `DaguClient` (`src/mypai/http_clients.py`):
 
 | Method & Path | Purpose |
 | :--- | :--- |
-| `POST /api/v1/dag-runs/{name}/{dagRunId}/human-tasks/{stepId}/complete` | Complete a waiting `action: human.task` step with typed form `inputs` |
-| `POST /api/v1/dag-runs/{name}/{dagRunId}/human-tasks/{stepId}/push-back` | Rewind a `human.task` step to its configured `rewind_to` step with feedback |
+| `POST /api/v1/dag-runs/{name}/{dagRunId}/human-tasks/{stepId}/complete` | Complete a waiting `action: human.task` step with typed form `inputs` (optimistic `expectedIteration`) |
+| `POST /api/v1/dag-runs/{name}/{dagRunId}/human-tasks/{stepId}/push-back` | Rewind a `human.task` step to its configured `rewind_to` step with feedback (optimistic `expectedIteration`) |
 | `POST /api/v1/dag-runs/{name}/{dagRunId}/human-tasks/resume` | Resume a paused DAG run after human task resolution |
 | `POST /api/v1/dag-runs/{name}/{dagRunId}/steps/{stepName}/approve` | Approve a legacy `approval` step |
 | `POST /api/v1/dag-runs/{name}/{dagRunId}/steps/{stepName}/reject` | Reject a legacy `approval` step |
 | `POST /api/v1/dag-runs/{name}/{dagRunId}/steps/{stepName}/push-back` | Push back a legacy `approval` step |
 | `GET /api/v1/dag-runs/{name}/{dagRunId}/steps/{stepName}/log` | Fetch step stdout/stderr log for the strictly read-only run viewer |
 
-**Root HITL Workflows (24 DAGs total under `workflows/dagu/dags/`):**
+**Path A Orchestration Split (23 DAGs total under `workflows/dagu/dags/`):**
 
-- `work-board-pipeline.yaml` — root Work Board orchestrator (`dagRunId = wb-<uuidv7>`) chaining `action: dag.run` stage sub-DAGs (`plan`, `build`, `verify`, `ship`) with processless `action: human.task` gates (`plan_review`, `ship_review`).
-- `hitl-smoke.yaml` — general-purpose `human.task` + `push_back` smoke DAG verifying `HitlBridge` round-trips outside Work Board.
+- **Work Board (`BoardDispatcher` + `BoardService`):** Single Work Board orchestrator managing WIP caps, 6-class error router, null-`runId`/staleness reconciler, `DecisionEngine` `plan_review` & `ship_review` gates (`kind: approval`, `origin_type: board`, `step_name: plan_review|ship_review`), atomic same-lane merge, read-only plan/artifact/run viewer, and per-stage dispatch across the 8 Work Board stage DAGs (`intake-local`, `{plan,build,verify}-{local,cloud}`, `ship-serial`).
+- **General Dagu HITL (`HitlBridge` + `hitl-smoke.yaml`):** Bridges general Dagu `v2.31.1` `action: human.task` & `approval` steps (`complete`/`push-back` with optimistic `expectedIteration`) through `DecisionEngine` and Principal Gateway. *(Path A deleted the split-brain `work-board-pipeline.yaml`, `wb-` root run ID, `dispatch_pipeline()`, and `board-stage stage-hitl`.)*
 
 ---
 
@@ -97,7 +97,6 @@ Loopback Basic-Auth REST calls in `DaguClient` (`src/mypai/http_clients.py`):
 | `PL-` | Work Board plan artifact |
 | `TN-` | Managed session turn |
 | `MR-` | Mood review |
-| `wb-` | Root `work-board-pipeline` Dagu `dagRunId` |
 
 ---
 
@@ -162,7 +161,7 @@ Loaded fail-closed via `mypai.prompts.load_prompt_asset()` / `render_prompt_asse
 
 Configured under `decisions:` in `config/gateway.yml` (implemented in `src/mypai/gateway/decisions.py`, audited in `decision_audit`; replaces retired `delegation.py` and `validity_gate.py`):
 
-- **Kinds:** `approval` | `ask` | `dagu_hitl` | `board_triage`
+- **Kinds:** `approval` | `ask` | `dagu_hitl` | `board_triage` *(Work Board `plan_review` & `ship_review` use `kind: approval`, `origin_type: board`, `step_name: plan_review|ship_review` under Path A)*
 - **Origin types:** `session` | `terminal_escalate` | `mcp` | `workflow` | `board`
 - **Risk levels:** `low` | `normal` | `high` *(hard Python floor: `high` can never run in `delegate` mode)*
 - **Policy modes:** `human_only` | `advisory` | `delegate`
