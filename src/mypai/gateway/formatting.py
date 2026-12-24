@@ -255,6 +255,13 @@ def _split_punchline(
 
 
 _DESKTOP_STRIP_EMOJI_RE = re.compile(r"(?:🔴|🟡|🟢|🅿️|🅿)\ufe0f?\s*")
+_DESKTOP_INFERENCE_LINE_RE = re.compile(
+    r"^\s*(?:[•*-]\s*)?inference(?:\s+model)?\s*:", re.IGNORECASE
+)
+_DESKTOP_INFERENCE_SEGMENT_SPLIT_RE = re.compile(r"\s*(?:·|•|\|)\s*")
+_DESKTOP_INFERENCE_FIELD_KEYS: frozenset[str] = frozenset(
+    {"inference", "inference model", "inference_model"}
+)
 
 _EMOJI_TO_DESKTOP_ICON: dict[str, str] = {
     "✅": "emblem-ok-symbolic",
@@ -277,6 +284,34 @@ def strip_desktop_indicator_emojis(text: str) -> str:
         return ""
     cleaned = _DESKTOP_STRIP_EMOJI_RE.sub("", text)
     return re.sub(r"[ \t]{2,}", " ", cleaned).strip()
+
+
+def _is_desktop_inference_line(text: str) -> bool:
+    """Return True if *text* is a noisy ``Inference: <model>`` metadata line."""
+    return bool(_DESKTOP_INFERENCE_LINE_RE.match(text.strip()))
+
+
+def strip_desktop_inference_lines(text: str) -> str:
+    """Strip ``Inference: <model>`` lines or inline footer segments from GNOME notification text."""
+    if not text:
+        return ""
+    kept_lines: list[str] = []
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or _is_desktop_inference_line(stripped):
+            continue
+        if any(sep in stripped for sep in ("·", "•", "|")):
+            segments = _DESKTOP_INFERENCE_SEGMENT_SPLIT_RE.split(stripped)
+            filtered = [
+                seg.strip()
+                for seg in segments
+                if seg.strip() and not _is_desktop_inference_line(seg)
+            ]
+            if filtered:
+                kept_lines.append(" · ".join(filtered))
+            continue
+        kept_lines.append(stripped)
+    return "\n".join(kept_lines)
 
 
 def resolve_desktop_icon(
@@ -357,11 +392,11 @@ def format_for_desktop(
 
     desktop_title = _truncate_clean(clean_title, DESKTOP_TITLE_MAX_CHARS)
 
-    plain_body = strip_markdown_for_plain(body)
+    plain_body = strip_desktop_inference_lines(strip_markdown_for_plain(body))
     body_lines = [
         strip_desktop_indicator_emojis(ln.strip()) for ln in plain_body.splitlines() if ln.strip()
     ]
-    body_lines = [ln for ln in body_lines if ln]
+    body_lines = [ln for ln in body_lines if ln and not _is_desktop_inference_line(ln)]
 
     # Drop a duplicate leading header line if it merely repeats the title
     norm_title = re.sub(r"^\W+", "", clean_title).lower()
@@ -384,6 +419,8 @@ def format_for_desktop(
             ks = strip_desktop_indicator_emojis(
                 strip_markdown_for_plain(str(k)).replace("\n", " ").strip()
             )
+            if ks.lower() in _DESKTOP_INFERENCE_FIELD_KEYS:
+                continue
             vs = strip_desktop_indicator_emojis(
                 strip_markdown_for_plain(str(v)).replace("\n", " ").strip()
             )
@@ -391,9 +428,9 @@ def format_for_desktop(
                 detail_lines.append(f"{ks}: {vs}")
 
     clean_footer = strip_desktop_indicator_emojis(
-        strip_markdown_for_plain(footer).replace("\n", " ").strip()
+        strip_desktop_inference_lines(strip_markdown_for_plain(footer)).replace("\n", " ").strip()
     )
-    if clean_footer:
+    if clean_footer and not _is_desktop_inference_line(clean_footer):
         detail_lines.append(clean_footer)
 
     if not punchline and detail_lines:

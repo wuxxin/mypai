@@ -39,9 +39,19 @@ from mypai.defaults import (
     DEFAULT_ATTACHMENT_UPLOAD_TTL_SECONDS,
     DEFAULT_DESKTOP_IDLE_AFK_SECONDS,
     DEFAULT_GATEWAY_URL,
+    DEFAULT_ROUTER_BASE_URL,
     default_desktop_bridge_socket,
+    normalize_router_base_url,
 )
 from mypai.desktop.dbus_backend import DesktopDbusBackend, DesktopPresenceSnapshot
+from mypai.desktop.dictation import (
+    DictationController,
+    DictationResult,
+    DictationTranscriptionClient,
+    MediaMuteController,
+    PipeWireAudioRecorder,
+    WaylandPasteController,
+)
 from mypai.desktop.gsconnect import (
     GSConnectActionError,
     GSConnectMonitor,
@@ -57,7 +67,17 @@ from mypai.desktop.inspector import (
     collect_mypai_procs,
     collect_mypai_units,
 )
+from mypai.desktop.shortcuts import (
+    SHORTCUT_ID_ATTENTION,
+    SHORTCUT_ID_BOARD,
+    SHORTCUT_ID_CAPTURE,
+    SHORTCUT_ID_CHAT,
+    SHORTCUT_ID_DICTATION,
+    SHORTCUT_ID_SESSIONS,
+    GlobalShortcutsManager,
+)
 from mypai.desktop.system_ops import SystemOpsManager
+from mypai.desktop.tray import RoutingMode, StatusNotifierTray, TrayCallbacks
 
 log = logging.getLogger("mypai.desktop.bridge")
 
@@ -173,8 +193,17 @@ class DesktopBridgeService:
         callback_token_path: Path | None = None,
         max_attachment_bytes: int = DEFAULT_MAX_DESKTOP_ATTACHMENT_BYTES,
         attachment_ttl_seconds: float = float(DEFAULT_ATTACHMENT_UPLOAD_TTL_SECONDS),
+        router_base_url: str | None = None,
+        tray: StatusNotifierTray | None = None,
+        shortcuts: GlobalShortcutsManager | None = None,
+        dictation: DictationController | None = None,
+        enable_tray: bool = True,
+        enable_shortcuts: bool = True,
     ) -> None:
         self._gateway_url = gateway_url.rstrip("/")
+        self._router_base_url = normalize_router_base_url(
+            router_base_url or DEFAULT_ROUTER_BASE_URL
+        )
         self._gateway_token = gateway_token
         self._callback_token = callback_token or gateway_token
         self._callback_token_path = callback_token_path
@@ -194,6 +223,40 @@ class DesktopBridgeService:
             on_changed=self._on_mobile_presence_changed,
         )
         self._gsconnect.set_callback(self._on_mobile_presence_changed)
+        self._enable_tray = bool(enable_tray)
+        self._enable_shortcuts = bool(enable_shortcuts)
+        self._tray = tray or StatusNotifierTray()
+        self._tray.set_callbacks(
+            TrayCallbacks(
+                on_open_attention=self.open_attention_gui,
+                on_open_webui=self.open_control_plane_ui,
+                on_capture_screen=self.capture_screen,
+                on_set_routing_mode=self.set_routing_mode,
+                on_toggle_dictation=self.toggle_dictation,
+                on_refresh_state=self.refresh_tray_from_gateway,
+            )
+        )
+        self._shortcuts = shortcuts or GlobalShortcutsManager()
+        self._shortcuts.set_callback(self.handle_shortcut_activated)
+        if dictation is not None:
+            self._dictation = dictation
+        else:
+            self._dictation = DictationController(
+                media_mute=MediaMuteController(
+                    bus_getter=lambda: getattr(self._dbus, "bus", None),
+                ),
+                recorder=PipeWireAudioRecorder(),
+                transcriber=DictationTranscriptionClient(
+                    router_base_url=self._router_base_url,
+                ),
+                paster=WaylandPasteController(
+                    bus_getter=lambda: getattr(self._dbus, "bus", None),
+                    match_adder=self._dbus_add_match,
+                    match_remover=self._dbus_remove_match,
+                ),
+                on_state_changed=self._on_dictation_recording_changed,
+                on_notify=self._send_local_dictation_notice,
+            )
         self._dialog_launcher = dialog_launcher
         self._attention_launcher = attention_launcher
         self._capture_runner = capture_runner
@@ -232,12 +295,116 @@ class DesktopBridgeService:
         return self._gsconnect
 
     @property
+    def tray(self) -> StatusNotifierTray:
+        return self._tray
+
+    @property
+    def shortcuts(self) -> GlobalShortcutsManager:
+        return self._shortcuts
+
+    @property
+    def dictation(self) -> DictationController:
+        return self._dictation
+
+    @property
     def active_notifications(self) -> dict[int, TrackedNotification]:
         return self._notifications
 
     @property
     def attachments_dir(self) -> Path:
         return self._attachments_dir
+
+    async def _dbus_add_match(self, rule: str) -> bool:
+        add_match = getattr(self._dbus, "add_match", None)
+        if callable(add_match):
+            return bool(await add_match(rule))
+        return False
+
+    async def _dbus_remove_match(self, rule: str) -> None:
+        remove_match = getattr(self._dbus, "remove_match", None)
+        if callable(remove_match):
+            await remove_match(rule)
+
+    def _on_dictation_recording_changed(self, recording: bool) -> None:
+        self._tray.update_state(recording=recording)
+
+    async def _send_local_dictation_notice(self, title: str, body: str) -> None:
+        """Send a subtle host-local desktop notice for dictation clipboard fallback/errors."""
+        with contextlib.suppress(Exception):
+            await self._dbus.notify(
+                title=title,
+                body=body,
+                urgency="low",
+                app_icon="edit-copy-symbolic",
+                expire_timeout=3500,
+            )
+
+    async def toggle_dictation(self) -> DictationResult:
+        """Strictly host-local dictation toggle (Ctrl+Alt+Space or SNI tray only)."""
+        return await self._dictation.toggle()
+
+    async def set_routing_mode(self, mode: RoutingMode) -> dict[str, Any] | None:
+        """Update Gateway routing mode via host-only callback.token ``POST /v1/presence/routing``."""
+        res = await self._gateway_post("/v1/presence/routing", {"mode": mode})
+        if isinstance(res, dict):
+            eff_mode = str(res.get("routing_mode") or mode).strip().lower()
+            norm_mode: RoutingMode = (
+                eff_mode if eff_mode in ("auto", "desktop", "mobile", "dnd") else mode
+            )  # type: ignore[assignment]
+            pref_chan = str(res.get("preferred_channel") or self._tray.state.preferred_channel)
+            self._tray.update_state(routing_mode=norm_mode, preferred_channel=pref_chan)
+        return res
+
+    async def refresh_tray_from_gateway(self) -> None:
+        """Fetch non-PII attention counts and routing mode from Gateway to refresh SNI tray."""
+        att = await self._gateway_get("/v1/attention")
+        pres = await self._gateway_get("/v1/presence")
+        att_count: int | None = None
+        urg_count: int | None = None
+        if isinstance(att, dict):
+            if isinstance(att.get("count"), int):
+                att_count = int(att["count"])
+            if isinstance(att.get("urgent_count"), int):
+                urg_count = int(att["urgent_count"])
+        r_mode: RoutingMode | None = None
+        pref_chan: str | None = None
+        if isinstance(pres, dict):
+            raw_mode = str(pres.get("routing_mode") or "").strip().lower()
+            if raw_mode in ("auto", "desktop", "mobile", "dnd"):
+                r_mode = raw_mode  # type: ignore[assignment]
+            elif pres.get("manual_dnd") is True:
+                r_mode = "dnd"
+            if isinstance(pres.get("preferred_channel"), str) and pres["preferred_channel"].strip():
+                pref_chan = pres["preferred_channel"].strip()
+        self._tray.update_state(
+            attention_count=att_count,
+            urgent_count=urg_count,
+            routing_mode=r_mode,
+            preferred_channel=pref_chan,
+            desktop_dnd=self._presence.dnd,
+        )
+
+    async def handle_shortcut_activated(self, shortcut_id: str) -> None:
+        """Dispatch a Wayland XDG GlobalShortcuts activation to its locked desktop surface."""
+        if shortcut_id == SHORTCUT_ID_ATTENTION:
+            await self.open_attention_gui()
+            return
+        if shortcut_id == SHORTCUT_ID_CAPTURE:
+            await self.capture_screen()
+            return
+        if shortcut_id == SHORTCUT_ID_BOARD:
+            await self.open_control_plane_ui("/ui#/board")
+            return
+        if shortcut_id == SHORTCUT_ID_CHAT:
+            await self.open_control_plane_ui("/ui#/chat")
+            return
+        if shortcut_id == SHORTCUT_ID_SESSIONS:
+            await self.open_control_plane_ui("/ui#/sessions")
+            return
+        if shortcut_id == SHORTCUT_ID_DICTATION:
+            await self.toggle_dictation()
+            return
+        log.debug("Ignoring unknown GlobalShortcuts action_id: %r", shortcut_id)
 
     async def start(self) -> None:
         if self._http_client is None:
@@ -250,15 +417,34 @@ class DesktopBridgeService:
         dbus_iface = getattr(self._dbus, "dbus_iface", None)
         add_match = getattr(self._dbus, "add_match", None)
         remove_match = getattr(self._dbus, "remove_match", None)
+        match_adder = add_match if callable(add_match) else None
+        match_remover = remove_match if callable(remove_match) else None
         if dbus_bus is not None or self._gsconnect._bus_factory is not None:
             await self._gsconnect.start(
                 bus=dbus_bus,
                 dbus_iface=dbus_iface,
-                match_adder=add_match if callable(add_match) else None,
-                match_remover=remove_match if callable(remove_match) else None,
+                match_adder=match_adder,
+                match_remover=match_remover,
             )
             self._mobile_presence = self._gsconnect.snapshot
             await self._push_mobile_presence(force=True)
+        if dbus_bus is not None and self._enable_tray:
+            with contextlib.suppress(Exception):
+                await self._tray.start(
+                    bus=dbus_bus,
+                    match_adder=match_adder,
+                    match_remover=match_remover,
+                )
+            self._tray.update_state(desktop_dnd=self._presence.dnd)
+            with contextlib.suppress(Exception):
+                await self.refresh_tray_from_gateway()
+        if dbus_bus is not None and self._enable_shortcuts:
+            with contextlib.suppress(Exception):
+                await self._shortcuts.start(
+                    bus=dbus_bus,
+                    match_adder=match_adder,
+                    match_remover=match_remover,
+                )
         if self._last_pushed is None:
             self._startup_sync_task = asyncio.create_task(
                 self._retry_initial_presence_push(),
@@ -280,6 +466,8 @@ class DesktopBridgeService:
                 return
 
     async def stop(self) -> None:
+        with contextlib.suppress(Exception):
+            await self._dictation.shutdown()
         if self._startup_sync_task is not None:
             self._startup_sync_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -294,6 +482,10 @@ class DesktopBridgeService:
                 self._prune_tracked_attachments(tracked)
         self._req_to_nid.clear()
 
+        with contextlib.suppress(Exception):
+            await self._shortcuts.stop()
+        with contextlib.suppress(Exception):
+            await self._tray.stop()
         with contextlib.suppress(Exception):
             await self._gsconnect.stop()
 
@@ -339,6 +531,7 @@ class DesktopBridgeService:
 
     async def _on_presence_changed(self, snapshot: DesktopPresenceSnapshot) -> None:
         self._presence = snapshot
+        self._tray.update_state(desktop_dnd=snapshot.dnd)
         await self._push_presence()
 
     async def _on_mobile_presence_changed(self, snapshot: MobilePresenceSnapshot) -> None:
@@ -895,6 +1088,8 @@ class DesktopBridgeService:
         clean_next = (
             next_path.strip() if isinstance(next_path, str) and next_path.strip() else "/ui"
         )
+        if clean_next.startswith("#"):
+            clean_next = f"/ui{clean_next}"
         res = await self._gateway_post("/v1/ui/tickets", {"next": clean_next})
         if not isinstance(res, dict) or not res.get("url"):
             return {"ok": False, "error": "Failed to mint UI launch ticket from gateway"}

@@ -17,7 +17,10 @@ from mypai.desktop.attention_gui import (
     AttentionController,
     AttentionError,
     copy_to_clipboard,
+    extract_item_ui_surface,
+    format_routing_pill_label,
     group_items_by_urgency,
+    item_symbolic_icon,
     resolve_attention_token,
     run_attention_gui,
 )
@@ -774,7 +777,11 @@ def test_run_attention_gui_capture_button_toast_and_clipboard(
         rc, out, err = outcomes.pop(0)
         return SimpleNamespace(returncode=rc, stdout=out, stderr=err)
 
-    def _queue_handler(_req: httpx.Request) -> httpx.Response:
+    def _queue_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/v1/presence":
+            return httpx.Response(
+                200, json={"routing_mode": "auto", "preferred_channel": "desktop"}
+            )
         return httpx.Response(
             200,
             json={"count": 0, "urgent_count": 0, "normal_count": 0, "low_count": 0, "items": []},
@@ -812,4 +819,105 @@ def test_run_attention_gui_capture_button_toast_and_clipboard(
     cap_btn.emit("clicked")
     assert cap_btn.sensitive is True
     assert any("Capture failed: portal crashed" in t for t in ui.toasts)
+    client.close()
+
+
+def test_run_attention_gui_routing_pill_and_inline_a2ui_surface(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify HeaderBar 4-mode routing pill, symbolic cards, and inline A2UI submission."""
+    ui = _install_fake_gtk(monkeypatch)
+    recorded: list[tuple[str, str, dict[str, Any] | None]] = []
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8")) if req.content else None
+        recorded.append((req.method, req.url.path, body))
+        if req.url.path == "/v1/presence":
+            return httpx.Response(
+                200, json={"routing_mode": "auto", "preferred_channel": "desktop"}
+            )
+        if req.url.path == "/v1/presence/routing":
+            return httpx.Response(
+                200,
+                json={
+                    "routing_mode": (body or {}).get("mode", "auto"),
+                    "preferred_channel": "desktop",
+                },
+            )
+        if req.url.path == "/v1/attention":
+            return httpx.Response(
+                200,
+                json={
+                    "count": 1,
+                    "urgent_count": 0,
+                    "normal_count": 1,
+                    "low_count": 0,
+                    "items": [
+                        {
+                            "id": "AK-ui1",
+                            "short_id": "AK-ui1",
+                            "kind": "ask",
+                            "urgency": "normal",
+                            "title": "Bio Check-In",
+                            "summary": "Quick energy check",
+                            "source": "lifeos",
+                            "metadata": {
+                                "ui_surface": {
+                                    "version": "a2ui/0.8",
+                                    "surface_id": "surf-bio-1",
+                                    "components": [
+                                        {
+                                            "type": "choice_group",
+                                            "id": "energy",
+                                            "label": "Energy",
+                                            "options": ["low", "high"],
+                                            "default": "high",
+                                        },
+                                        {
+                                            "type": "toggle",
+                                            "id": "rested",
+                                            "label": "Rested",
+                                            "default": True,
+                                        },
+                                    ],
+                                    "actions": [
+                                        {
+                                            "id": "submit",
+                                            "label": "Save Check-In",
+                                            "style": "primary",
+                                        }
+                                    ],
+                                }
+                            },
+                        }
+                    ],
+                },
+            )
+        return httpx.Response(200, json={"ok": True})
+
+    client = httpx.Client(transport=httpx.MockTransport(_handler), base_url="http://gateway")
+    ctrl = AttentionController(gateway_url="http://gateway", token="cb-tok", http_client=client)
+
+    assert format_routing_pill_label("auto", "desktop") == "Auto · Desktop"
+    queue = ctrl.fetch_queue()
+    assert item_symbolic_icon(queue.items[0]) == "dialog-question-symbolic"
+    assert extract_item_ui_surface(queue.items[0]) is not None
+
+    assert run_attention_gui(ctrl) == 0
+
+    # HeaderBar routing pill exists and clicking cycles routing mode via POST /v1/presence/routing
+    routing_btns = [b for b in ui.buttons if "Auto · Desktop" in b.label]
+    assert len(routing_btns) == 1
+    routing_btns[0].emit("clicked")
+    assert ("POST", "/v1/presence/routing", {"mode": "desktop"}) in recorded
+    assert routing_btns[0].label == "Desktop"
+
+    # Inline A2UI surface rendered and submits validated form_answers to POST /v1/asks/{id}/answer
+    save_btns = [b for b in ui.buttons if b.label == "Save Check-In"]
+    assert len(save_btns) == 1
+    save_btns[0].emit("clicked")
+    ask_posts = [b for m, p, b in recorded if m == "POST" and p == "/v1/asks/AK-ui1/answer"]
+    assert len(ask_posts) == 1
+    assert ask_posts[0] is not None
+    assert ask_posts[0]["form_answers"] == {"energy": "high", "rested": True}
     client.close()

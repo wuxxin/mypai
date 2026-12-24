@@ -1,10 +1,20 @@
-"""Explicit opt-in GNOME global hotkey helper for ``mypai-attention``.
+"""Explicit opt-in GNOME global hotkey helper for MyPAI left-hand QWERTZ shortcuts.
 
 Idempotently registers MyPAI GNOME custom shortcuts inside
 ``org.gnome.settings-daemon.plugins.media-keys`` ``custom-keybindings``
-using ``gsettings``, without clobbering existing user shortcuts:
+using ``gsettings`` as a scripted fallback when XDG ``GlobalShortcuts`` portal
+binding is unavailable or declined, without clobbering existing user shortcuts:
 
 - ``Super+Shift+A`` (``<Super><Shift>a``) -> ``~/.local/bin/mypai-attention``
+- ``Super+Shift+S`` (``<Super><Shift>s``) -> ``~/.local/bin/mypai-capture``
+- ``Super+Shift+W`` (``<Super><Shift>w``) -> ``~/.local/bin/mypai-ui-open /ui#/board``
+- ``Super+Shift+D`` (``<Super><Shift>d``) -> ``~/.local/bin/mypai-ui-open /ui#/chat``
+- ``Super+Shift+X`` (``<Super><Shift>x``) -> ``~/.local/bin/mypai-ui-open /ui#/sessions``
+
+Note: ``Ctrl+Alt+Space`` voice dictation is bound exclusively inside
+``mypai-desktop-bridge`` via XDG ``GlobalShortcuts`` (never exposed as a shell
+CLI or over ``desktop-bridge.sock``). ``Super+Shift+Y`` is reserved unregistered
+for Phase 19 ``(Bio)-Feedback``, and ``Q`` is never bound (zero close risk).
 """
 
 from __future__ import annotations
@@ -32,7 +42,35 @@ DEFAULT_ENTRY_PATH = (
 DEFAULT_NAME = "MyPAI Quick Attention"
 DEFAULT_BINDING = "<Super><Shift>a"
 
+DEFAULT_CAPTURE_ENTRY_PATH = (
+    "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/mypai-capture/"
+)
+DEFAULT_CAPTURE_NAME = "MyPAI Screen Capture"
+DEFAULT_CAPTURE_BINDING = "<Super><Shift>s"
+
+DEFAULT_BOARD_ENTRY_PATH = (
+    "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/mypai-board/"
+)
+DEFAULT_BOARD_NAME = "MyPAI Work Board"
+DEFAULT_BOARD_BINDING = "<Super><Shift>w"
+
+DEFAULT_CHAT_ENTRY_PATH = (
+    "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/mypai-chat/"
+)
+DEFAULT_CHAT_NAME = "MyPAI Principal Chat"
+DEFAULT_CHAT_BINDING = "<Super><Shift>d"
+
+DEFAULT_SESSIONS_ENTRY_PATH = (
+    "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/mypai-sessions/"
+)
+DEFAULT_SESSIONS_NAME = "MyPAI Sessions & Telemetry"
+DEFAULT_SESSIONS_BINDING = "<Super><Shift>x"
+
 ENV_ATTENTION_HOTKEY = "MYPAI_ATTENTION_HOTKEY"
+ENV_CAPTURE_HOTKEY = "MYPAI_CAPTURE_HOTKEY"
+ENV_BOARD_HOTKEY = "MYPAI_BOARD_HOTKEY"
+ENV_CHAT_HOTKEY = "MYPAI_CHAT_HOTKEY"
+ENV_SESSIONS_HOTKEY = "MYPAI_SESSIONS_HOTKEY"
 
 EXIT_OK = 0
 EXIT_NOT_CONFIGURED_OR_CONFLICT = 1
@@ -42,9 +80,25 @@ __all__ = [
     "CUSTOM_KEYBINDINGS_KEY",
     "CUSTOM_KEYBINDING_SCHEMA",
     "DEFAULT_BINDING",
+    "DEFAULT_BOARD_BINDING",
+    "DEFAULT_BOARD_ENTRY_PATH",
+    "DEFAULT_BOARD_NAME",
+    "DEFAULT_CAPTURE_BINDING",
+    "DEFAULT_CAPTURE_ENTRY_PATH",
+    "DEFAULT_CAPTURE_NAME",
+    "DEFAULT_CHAT_BINDING",
+    "DEFAULT_CHAT_ENTRY_PATH",
+    "DEFAULT_CHAT_NAME",
     "DEFAULT_ENTRY_PATH",
     "DEFAULT_NAME",
+    "DEFAULT_SESSIONS_BINDING",
+    "DEFAULT_SESSIONS_ENTRY_PATH",
+    "DEFAULT_SESSIONS_NAME",
     "ENV_ATTENTION_HOTKEY",
+    "ENV_BOARD_HOTKEY",
+    "ENV_CAPTURE_HOTKEY",
+    "ENV_CHAT_HOTKEY",
+    "ENV_SESSIONS_HOTKEY",
     "EXIT_ENV_ERROR",
     "EXIT_NOT_CONFIGURED_OR_CONFLICT",
     "EXIT_OK",
@@ -56,7 +110,9 @@ __all__ = [
     "check_hotkey",
     "check_hotkeys",
     "default_attention_command",
+    "default_capture_command",
     "default_hotkey_specs",
+    "default_ui_open_command",
     "format_gvariant_str",
     "format_gvariant_str_list",
     "install_hotkey",
@@ -109,6 +165,22 @@ def default_attention_command() -> str:
     return str(Path.home() / ".local" / "bin" / "mypai-attention")
 
 
+def default_capture_command() -> str:
+    """Return the canonical host path for ``mypai-capture``."""
+    return str(Path.home() / ".local" / "bin" / "mypai-capture")
+
+
+def default_ui_open_command(hash_route: str = "") -> str:
+    """Return the canonical host command for ``mypai-ui-open`` targeting a WebUI hash route."""
+    base = str(Path.home() / ".local" / "bin" / "mypai-ui-open")
+    clean = hash_route.strip()
+    if not clean:
+        return base
+    if clean.startswith("#"):
+        clean = f"/ui{clean}"
+    return f"{base} {clean}"
+
+
 def _command_executable_exists(command: str) -> bool:
     """Check whether the executable referenced by a shortcut command exists."""
     cleaned = command.strip()
@@ -132,19 +204,69 @@ def default_hotkey_specs(
     attention_command: str | None = None,
     attention_name: str = DEFAULT_NAME,
     attention_path: str = DEFAULT_ENTRY_PATH,
+    capture_binding: str | None = None,
+    capture_command: str | None = None,
+    board_binding: str | None = None,
+    board_command: str | None = None,
+    chat_binding: str | None = None,
+    chat_command: str | None = None,
+    sessions_binding: str | None = None,
+    sessions_command: str | None = None,
 ) -> list[HotkeySpec]:
-    """Build the canonical MyPAI GNOME custom shortcut specs."""
+    """Build the canonical locked left-hand German QWERTZ MyPAI GNOME custom shortcut specs."""
     eff_att_binding = (
         attention_binding or os.environ.get(ENV_ATTENTION_HOTKEY, "").strip() or DEFAULT_BINDING
     ).strip()
-    eff_att_cmd = (attention_command or default_attention_command()).strip()
+    eff_cap_binding = (
+        capture_binding or os.environ.get(ENV_CAPTURE_HOTKEY, "").strip() or DEFAULT_CAPTURE_BINDING
+    ).strip()
+    eff_board_binding = (
+        board_binding or os.environ.get(ENV_BOARD_HOTKEY, "").strip() or DEFAULT_BOARD_BINDING
+    ).strip()
+    eff_chat_binding = (
+        chat_binding or os.environ.get(ENV_CHAT_HOTKEY, "").strip() or DEFAULT_CHAT_BINDING
+    ).strip()
+    eff_sessions_binding = (
+        sessions_binding
+        or os.environ.get(ENV_SESSIONS_HOTKEY, "").strip()
+        or DEFAULT_SESSIONS_BINDING
+    ).strip()
+
     return [
         HotkeySpec(
             slot="attention",
             entry_path=attention_path,
             name=attention_name,
             binding=eff_att_binding,
-            command=eff_att_cmd,
+            command=(attention_command or default_attention_command()).strip(),
+        ),
+        HotkeySpec(
+            slot="capture",
+            entry_path=DEFAULT_CAPTURE_ENTRY_PATH,
+            name=DEFAULT_CAPTURE_NAME,
+            binding=eff_cap_binding,
+            command=(capture_command or default_capture_command()).strip(),
+        ),
+        HotkeySpec(
+            slot="board",
+            entry_path=DEFAULT_BOARD_ENTRY_PATH,
+            name=DEFAULT_BOARD_NAME,
+            binding=eff_board_binding,
+            command=(board_command or default_ui_open_command("/ui#/board")).strip(),
+        ),
+        HotkeySpec(
+            slot="chat",
+            entry_path=DEFAULT_CHAT_ENTRY_PATH,
+            name=DEFAULT_CHAT_NAME,
+            binding=eff_chat_binding,
+            command=(chat_command or default_ui_open_command("/ui#/chat")).strip(),
+        ),
+        HotkeySpec(
+            slot="sessions",
+            entry_path=DEFAULT_SESSIONS_ENTRY_PATH,
+            name=DEFAULT_SESSIONS_NAME,
+            binding=eff_sessions_binding,
+            command=(sessions_command or default_ui_open_command("/ui#/sessions")).strip(),
         ),
     ]
 
@@ -666,8 +788,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     parser = argparse.ArgumentParser(
         description=(
-            "Explicit opt-in GNOME custom shortcut helper for mypai-attention "
-            "(Super+Shift+A); defaults to --install"
+            "Explicit opt-in GNOME custom shortcut helper for MyPAI left-hand QWERTZ "
+            "shortcuts (Super+Shift+A/S/W/D/X; Ctrl+Alt+Space dictation is bound via "
+            "XDG GlobalShortcuts in mypai-desktop-bridge); defaults to --install"
         )
     )
     mode = parser.add_mutually_exclusive_group()
@@ -690,7 +813,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--only",
-        choices=("all", "attention"),
+        choices=("all", "attention", "capture", "board", "chat", "sessions"),
         default=None,
         help="Limit operation to a single hotkey slot (default: all)",
     )
@@ -738,8 +861,8 @@ def _select_specs(args: argparse.Namespace) -> list[HotkeySpec]:
         attention_name=args.name,
         attention_path=args.path,
     )
-    if args.only == "attention":
-        return [all_specs[0]]
+    if args.only and args.only != "all":
+        return [spec for spec in all_specs if spec.slot == args.only]
     return all_specs
 
 

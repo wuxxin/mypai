@@ -37,19 +37,69 @@ from mypai.gateway.schemas import (
     AttentionItemResponse,
     AttentionQueueResponse,
     AttentionUrgency,
+    RoutingMode,
+)
+from mypai.gateway.ui_surface import (
+    ActionBarComponent,
+    BadgeComponent,
+    CardComponent,
+    ChoiceGroupComponent,
+    DividerComponent,
+    KvTableComponent,
+    ListComponent,
+    SectionComponent,
+    TextComponent,
+    TextInputComponent,
+    ToggleComponent,
+    UiSurface,
+    parse_ui_surface,
+    validate_surface_submission,
 )
 
 log = logging.getLogger("mypai.desktop.attention_gui")
 
 URGENCY_ORDER: tuple[AttentionUrgency, ...] = ("urgent", "normal", "low")
+VALID_ROUTING_MODES: tuple[RoutingMode, ...] = ("auto", "desktop", "mobile", "dnd")
 _URGENCY_RANK: dict[str, int] = {"urgent": 3, "normal": 2, "low": 1}
+
+_ATTENTION_CSS = """
+.mypai-urgent-card {
+    border: 1px solid alpha(@error_color, 0.55);
+    border-radius: 12px;
+}
+.mypai-badge-pill {
+    padding: 2px 8px;
+    border-radius: 6px;
+    font-weight: 700;
+    font-size: 0.85em;
+}
+.mypai-badge-urgent {
+    background-color: alpha(@error_color, 0.16);
+    color: @error_color;
+}
+.mypai-badge-ask {
+    background-color: alpha(@accent_color, 0.16);
+    color: @accent_color;
+}
+.mypai-badge-neutral {
+    background-color: alpha(@window_fg_color, 0.10);
+}
+.mypai-routing-pill {
+    border-radius: 999px;
+    padding: 2px 10px;
+}
+"""
 
 __all__ = [
     "AttentionController",
     "AttentionError",
     "URGENCY_ORDER",
+    "VALID_ROUTING_MODES",
     "copy_to_clipboard",
+    "extract_item_ui_surface",
+    "format_routing_pill_label",
     "group_items_by_urgency",
+    "item_symbolic_icon",
     "main",
     "resolve_attention_token",
     "run_attention_gui",
@@ -263,6 +313,25 @@ class AttentionController:
             items=sorted_items,
         )
 
+    def fetch_presence(self) -> dict[str, Any]:
+        """Fetch current routing/presence state via ``GET /v1/presence``."""
+        return self._request_json("GET", "/v1/presence")
+
+    def set_routing_mode(
+        self,
+        mode: RoutingMode,
+        *,
+        duration_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        """Update explicit 4-mode routing override via ``POST /v1/presence/routing``."""
+        clean_mode = str(mode).strip().lower()
+        if clean_mode not in VALID_ROUTING_MODES:
+            raise AttentionError(f"Unsupported routing mode: {mode!r}")
+        payload: dict[str, Any] = {"mode": clean_mode}
+        if duration_seconds is not None:
+            payload["duration_seconds"] = float(duration_seconds)
+        return self._request_json("POST", "/v1/presence/routing", json_body=payload)
+
     def resolve_approval(
         self,
         approval_id: str,
@@ -290,8 +359,9 @@ class AttentionController:
         *,
         selected_options: list[str] | None = None,
         answer: str | None = None,
+        form_answers: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Submit an answer to an open ask via ``POST /v1/asks/{id}/answer``."""
+        """Submit an answer (or inline A2UI surface submission) via ``POST /v1/asks/{id}/answer``."""
         opts = [str(o).strip() for o in (selected_options or []) if str(o).strip()]
         clean_answer = answer.strip() if isinstance(answer, str) and answer.strip() else None
         if clean_answer is None and opts:
@@ -301,6 +371,8 @@ class AttentionController:
             "answer": clean_answer,
             "resolved_by": "desktop",
         }
+        if form_answers is not None:
+            payload["form_answers"] = dict(form_answers)
         return self._request_json("POST", f"/v1/asks/{ask_id}/answer", json_body=payload)
 
     def approve_board_plan(self, card_id: str) -> dict[str, Any]:
@@ -441,6 +513,50 @@ def _kind_label(kind: str) -> str:
     }.get(kind, kind.upper())
 
 
+def item_symbolic_icon(item: AttentionItemResponse) -> str:
+    """Return a clean Freedesktop ``-symbolic`` icon name for an attention card."""
+    if item.risk == "high" or item.urgency == "urgent":
+        return "dialog-warning-symbolic"
+    return {
+        "approval": "dialog-warning-symbolic",
+        "ask": "dialog-question-symbolic",
+        "board_plan": "document-properties-symbolic",
+        "board_review": "emblem-ok-symbolic",
+        "inform": "dialog-information-symbolic",
+    }.get(item.kind, "dialog-information-symbolic")
+
+
+def format_routing_pill_label(
+    mode: RoutingMode,
+    preferred_channel: str = "desktop",
+) -> str:
+    """Format the compact HeaderBar 4-mode routing pill label matching wireframe 06."""
+    eff_chan = (
+        "Mobile"
+        if str(preferred_channel).strip().lower() in ("messenger", "mobile", "signal")
+        else "Desktop"
+    )
+    if mode == "auto":
+        return f"Auto · {eff_chan}"
+    if mode == "desktop":
+        return "Desktop"
+    if mode == "mobile":
+        return "Mobile"
+    return "DND"
+
+
+def extract_item_ui_surface(item: AttentionItemResponse) -> UiSurface | None:
+    """Parse an optional A2UI v0.8 ``ui_surface`` attached inside ``item.metadata``."""
+    raw = item.metadata.get("ui_surface") if isinstance(item.metadata, dict) else None
+    if not isinstance(raw, dict) or not raw:
+        return None
+    try:
+        return parse_ui_surface(raw)
+    except Exception:
+        log.debug("Ignoring invalid inline ui_surface on %s", item.id, exc_info=True)
+        return None
+
+
 def _urgency_section_title(urgency: AttentionUrgency, count: int) -> str:
     label = {"urgent": "Urgent", "normal": "Normal", "low": "Low"}[urgency]
     return f"{label} ({count})"
@@ -515,10 +631,134 @@ def run_attention_gui(
             self._content_box: Any = None
             self._spinner: Any = None
             self._capture_btn: Any = None
+            self._routing_btn: Any = None
+            self._routing_popover: Any = None
+            self._routing_mode: RoutingMode = "auto"
+            self._preferred_channel: str = "desktop"
             self._pending_loads: int = 0
 
             self._last_queue: AttentionQueueResponse | None = None
             self._queue_error: str | None = None
+
+        def _install_css(self) -> None:
+            with contextlib.suppress(Exception):
+                display = Gdk.Display.get_default()
+                if display is None or not hasattr(Gtk, "CssProvider"):
+                    return
+                provider = Gtk.CssProvider()
+                provider.load_from_string(_ATTENTION_CSS)
+                Gtk.StyleContext.add_provider_for_display(
+                    display,
+                    provider,
+                    Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+                )
+
+        def _build_routing_pill(self) -> Any:
+            if not (hasattr(Gtk, "MenuButton") and hasattr(Gtk, "Popover")):
+                btn = Gtk.Button(
+                    label=format_routing_pill_label(self._routing_mode, self._preferred_channel)
+                )
+                btn.add_css_class("mypai-routing-pill")
+                btn.set_tooltip_text(
+                    "Switch notification routing mode (Auto / Desktop / Mobile / DND)"
+                )
+                btn.connect("clicked", lambda _b: self._cycle_routing_mode())
+                self._routing_btn = btn
+                return btn
+
+            menu_btn = Gtk.MenuButton()
+            menu_btn.set_label(
+                format_routing_pill_label(self._routing_mode, self._preferred_channel)
+            )
+            menu_btn.add_css_class("mypai-routing-pill")
+            menu_btn.set_tooltip_text(
+                "Switch notification routing mode (Auto / Desktop / Mobile / DND)"
+            )
+
+            popover = Gtk.Popover()
+            pop_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            pop_box.set_margin_top(6)
+            pop_box.set_margin_bottom(6)
+            pop_box.set_margin_start(6)
+            pop_box.set_margin_end(6)
+
+            mode_labels: tuple[tuple[RoutingMode, str], ...] = (
+                ("auto", "Auto (Presence)"),
+                ("desktop", "Desktop Only"),
+                ("mobile", "Mobile (Signal)"),
+                ("dnd", "Do Not Disturb"),
+            )
+            for mode_key, mode_label in mode_labels:
+                opt_btn = Gtk.Button(label=mode_label)
+                opt_btn.add_css_class("flat")
+                opt_btn.connect("clicked", lambda _b, m=mode_key: self._select_routing_mode(m))
+                pop_box.append(opt_btn)
+
+            popover.set_child(pop_box)
+            menu_btn.set_popover(popover)
+            self._routing_btn = menu_btn
+            self._routing_popover = popover
+            return menu_btn
+
+        def _update_routing_pill_ui(self) -> None:
+            if self._routing_btn is None:
+                return
+            self._routing_btn.set_label(
+                format_routing_pill_label(self._routing_mode, self._preferred_channel)
+            )
+
+        def _cycle_routing_mode(self) -> None:
+            idx = VALID_ROUTING_MODES.index(self._routing_mode)
+            nxt = VALID_ROUTING_MODES[(idx + 1) % len(VALID_ROUTING_MODES)]
+            self._select_routing_mode(nxt)
+
+        def _select_routing_mode(self, mode: RoutingMode) -> None:
+            if self._routing_popover is not None and hasattr(self._routing_popover, "popdown"):
+                with contextlib.suppress(Exception):
+                    self._routing_popover.popdown()
+            if self._routing_btn is not None:
+                self._routing_btn.set_sensitive(False)
+
+            def _ok(res: dict[str, Any]) -> None:
+                if self._routing_btn is not None:
+                    self._routing_btn.set_sensitive(True)
+                raw_mode = str(res.get("routing_mode") or mode).strip().lower()
+                if raw_mode in VALID_ROUTING_MODES:
+                    self._routing_mode = raw_mode  # type: ignore[assignment]
+                else:
+                    self._routing_mode = mode
+                if (
+                    isinstance(res.get("preferred_channel"), str)
+                    and res["preferred_channel"].strip()
+                ):
+                    self._preferred_channel = res["preferred_channel"].strip()
+                self._update_routing_pill_ui()
+                self._toast(
+                    f"Routing: {format_routing_pill_label(self._routing_mode, self._preferred_channel)}"
+                )
+
+            def _err(exc: Exception) -> None:
+                if self._routing_btn is not None:
+                    self._routing_btn.set_sensitive(True)
+                self._toast(f"Routing update failed: {exc}")
+
+            self._run_bg(lambda: controller.set_routing_mode(mode), _ok, _err)
+
+        def _refresh_presence_async(self) -> None:
+            def _ok(pres: dict[str, Any]) -> None:
+                raw_mode = str(pres.get("routing_mode") or "").strip().lower()
+                if raw_mode in VALID_ROUTING_MODES:
+                    self._routing_mode = raw_mode  # type: ignore[assignment]
+                elif pres.get("manual_dnd") is True:
+                    self._routing_mode = "dnd"
+                if (
+                    isinstance(pres.get("preferred_channel"), str)
+                    and pres["preferred_channel"].strip()
+                ):
+                    self._preferred_channel = pres["preferred_channel"].strip()
+                self._update_routing_pill_ui()
+
+            self._run_bg(controller.fetch_presence, _ok, lambda _exc: None)
 
         def do_activate(self) -> None:
             if self._win is not None:
@@ -526,6 +766,7 @@ def run_attention_gui(
                 self._refresh_async()
                 return
 
+            self._install_css()
             win = Adw.ApplicationWindow(application=self)
             self._win = win
             win.set_title("MyPAI Attention")
@@ -546,6 +787,8 @@ def run_attention_gui(
             refresh_btn.set_tooltip_text("Refresh Attention Queue")
             refresh_btn.connect("clicked", lambda _b: self._refresh_async())
             header.pack_start(refresh_btn)
+
+            header.pack_start(self._build_routing_pill())
 
             spinner = Gtk.Spinner()
             self._spinner = spinner
@@ -608,7 +851,7 @@ def run_attention_gui(
             parts = [f"{self._last_queue.count} open"]
             if self._last_queue.urgent_count:
                 parts.append(f"{self._last_queue.urgent_count} urgent")
-            self._title_widget.set_subtitle(" • ".join(parts))
+            self._title_widget.set_subtitle(" · ".join(parts))
 
         def _run_bg(
             self,
@@ -685,6 +928,7 @@ def run_attention_gui(
 
         def _refresh_async(self) -> None:
             self._refresh_queue_async()
+            self._refresh_presence_async()
 
         def _refresh_queue_async(self) -> None:
             self._begin_load()
@@ -738,15 +982,25 @@ def run_attention_gui(
                 items = grouped[urgency]
                 if not items:
                     continue
-                sec_lbl = Gtk.Label(label=_urgency_section_title(urgency, len(items)))
-                sec_lbl.set_xalign(0.0)
-                sec_lbl.add_css_class("title-3")
-                if urgency == "urgent":
-                    sec_lbl.add_css_class("error")
-                self._content_box.append(sec_lbl)
-
-                for item in items:
-                    self._content_box.append(self._build_item_card(item))
+                if hasattr(Adw, "PreferencesGroup"):
+                    group = Adw.PreferencesGroup()
+                    group.set_title(_urgency_section_title(urgency, len(items)))
+                    if urgency == "urgent":
+                        group.add_css_class("error")
+                    stack_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+                    for item in items:
+                        stack_box.append(self._build_item_card(item))
+                    group.add(stack_box)
+                    self._content_box.append(group)
+                else:
+                    sec_lbl = Gtk.Label(label=_urgency_section_title(urgency, len(items)))
+                    sec_lbl.set_xalign(0.0)
+                    sec_lbl.add_css_class("title-3")
+                    if urgency == "urgent":
+                        sec_lbl.add_css_class("error")
+                    self._content_box.append(sec_lbl)
+                    for item in items:
+                        self._content_box.append(self._build_item_card(item))
 
         def _open_plan_preview_dialog(self, approval_id: str, title: str) -> None:
             def _show(plan: ApprovalPlanResponse) -> None:
@@ -796,9 +1050,203 @@ def run_attention_gui(
                 lambda exc: self._toast(f"Plan preview failed: {exc}"),
             )
 
+        def _build_inline_surface_widget(
+            self,
+            item: AttentionItemResponse,
+            surface: UiSurface,
+        ) -> Any:
+            """Render declarative A2UI v0.8 components inline inside an attention card (Phase 19 ready)."""
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            readers: dict[str, Callable[[], Any]] = {}
+
+            def _render_components(comps: list[Any], parent: Any) -> None:
+                for comp in comps:
+                    if isinstance(comp, TextComponent):
+                        lbl = Gtk.Label(label=comp.text)
+                        lbl.set_xalign(0.0)
+                        lbl.set_wrap(True)
+                        if comp.tone == "muted":
+                            lbl.add_css_class("dim-label")
+                        if comp.monospace:
+                            lbl.add_css_class("monospace")
+                        parent.append(lbl)
+                    elif isinstance(comp, BadgeComponent):
+                        b_lbl = Gtk.Label(label=comp.label)
+                        b_lbl.set_xalign(0.0)
+                        b_lbl.add_css_class("caption")
+                        b_lbl.add_css_class("mypai-badge-pill")
+                        parent.append(b_lbl)
+                    elif isinstance(comp, DividerComponent):
+                        parent.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+                    elif isinstance(comp, KvTableComponent):
+                        for row in comp.rows:
+                            kv_lbl = Gtk.Label(label=f"{row.key}: {row.value}")
+                            kv_lbl.set_xalign(0.0)
+                            kv_lbl.set_wrap(True)
+                            kv_lbl.add_css_class("caption")
+                            parent.append(kv_lbl)
+                    elif isinstance(comp, ListComponent):
+                        for idx, entry_text in enumerate(comp.items, start=1):
+                            prefix = f"{idx}. " if comp.ordered else "• "
+                            li_lbl = Gtk.Label(label=f"{prefix}{entry_text}")
+                            li_lbl.set_xalign(0.0)
+                            li_lbl.set_wrap(True)
+                            parent.append(li_lbl)
+                    elif isinstance(comp, (CardComponent, SectionComponent)):
+                        if comp.title:
+                            h_lbl = Gtk.Label(label=comp.title)
+                            h_lbl.set_xalign(0.0)
+                            h_lbl.add_css_class("heading")
+                            parent.append(h_lbl)
+                        _render_components(list(comp.children), parent)
+                    elif isinstance(comp, ToggleComponent):
+                        cb = Gtk.CheckButton(label=comp.label)
+                        cb.set_active(bool(comp.default))
+                        parent.append(cb)
+                        readers[comp.id] = lambda c=cb: bool(c.get_active())
+                    elif isinstance(comp, TextInputComponent):
+                        if comp.label:
+                            ti_lbl = Gtk.Label(label=comp.label)
+                            ti_lbl.set_xalign(0.0)
+                            ti_lbl.add_css_class("caption")
+                            parent.append(ti_lbl)
+                        ent = Gtk.Entry()
+                        ent.set_hexpand(True)
+                        if comp.placeholder:
+                            ent.set_placeholder_text(comp.placeholder)
+                        if comp.default:
+                            ent.set_text(comp.default)
+                        parent.append(ent)
+                        readers[comp.id] = lambda e=ent: e.get_text()
+                    elif isinstance(comp, ChoiceGroupComponent):
+                        if comp.label:
+                            cg_lbl = Gtk.Label(label=comp.label)
+                            cg_lbl.set_xalign(0.0)
+                            cg_lbl.add_css_class("caption")
+                            parent.append(cg_lbl)
+                        if comp.multiple:
+                            defaults = (
+                                set(comp.default) if isinstance(comp.default, list) else set()
+                            )
+                            checks: list[tuple[str, Any]] = []
+                            for opt in comp.options:
+                                cb = Gtk.CheckButton(label=opt.label)
+                                if opt.value in defaults:
+                                    cb.set_active(True)
+                                parent.append(cb)
+                                checks.append((opt.value, cb))
+                            readers[comp.id] = lambda ch=checks: [
+                                v for v, c in ch if c.get_active()
+                            ]
+                        else:
+                            selected: dict[str, str] = {
+                                "value": str(comp.default)
+                                if isinstance(comp.default, str) and comp.default
+                                else (comp.options[0].value if comp.options else "")
+                            }
+                            row_box = Gtk.FlowBox()
+                            row_box.set_selection_mode(Gtk.SelectionMode.NONE)
+                            row_box.set_row_spacing(6)
+                            row_box.set_column_spacing(6)
+                            toggles: list[tuple[str, Any]] = []
+                            for opt in comp.options:
+                                tb = Gtk.ToggleButton(label=opt.label)
+                                if opt.value == selected["value"]:
+                                    tb.set_active(True)
+                                toggles.append((opt.value, tb))
+                                row_box.append(tb)
+
+                            def _on_toggle(
+                                btn: Any, val: str, all_toggles: list[tuple[str, Any]] = toggles
+                            ) -> None:
+                                if btn.get_active():
+                                    selected["value"] = val
+                                    for ov, ob in all_toggles:
+                                        if ov != val and ob.get_active():
+                                            ob.set_active(False)
+
+                            for ov, ob in toggles:
+                                ob.connect("toggled", lambda b, v=ov: _on_toggle(b, v))
+                            parent.append(row_box)
+                            readers[comp.id] = lambda sel=selected: sel["value"]
+                    elif isinstance(comp, ActionBarComponent):
+                        bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                        for act in comp.actions:
+                            bar.append(
+                                self._build_surface_action_button(item, surface, act, readers)
+                            )
+                        parent.append(bar)
+
+            _render_components(list(surface.components), box)
+
+            if surface.actions:
+                act_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                for act in surface.actions:
+                    act_row.append(self._build_surface_action_button(item, surface, act, readers))
+                box.append(act_row)
+            return box
+
+        def _build_surface_action_button(
+            self,
+            item: AttentionItemResponse,
+            surface: UiSurface,
+            act: Any,
+            readers: dict[str, Callable[[], Any]],
+        ) -> Any:
+            btn = Gtk.Button(label=act.label)
+            if act.style in ("primary", "ok"):
+                btn.add_css_class("suggested-action")
+            elif act.style == "danger":
+                btn.add_css_class("destructive-action")
+
+            def _submit(_b: Any) -> None:
+                raw_vals = {cid: fn() for cid, fn in readers.items()}
+                try:
+                    validated = validate_surface_submission(
+                        surface,
+                        action_id=act.id,
+                        values=raw_vals,
+                    )
+                except ValueError as exc:
+                    self._toast(str(exc))
+                    return
+                btn.set_sensitive(False)
+                if item.kind == "approval":
+                    decision: Literal["approved", "denied"] = (
+                        "denied" if act.id in ("deny", "cancel", "reject") else "approved"
+                    )
+                    note_val = str(validated.get("note") or "").strip() or None
+                    self._run_bg(
+                        lambda: controller.resolve_approval(item.id, decision, note=note_val),
+                        lambda _r: (
+                            self._toast(f"{item.short_id}: {decision}"),
+                            self._refresh_async(),
+                        ),
+                        lambda exc: (btn.set_sensitive(True), self._toast(str(exc))),
+                    )
+                else:
+                    summary_ans = json.dumps(validated, ensure_ascii=False)
+                    self._run_bg(
+                        lambda: controller.answer_ask(
+                            item.id,
+                            answer=summary_ans,
+                            form_answers=validated,
+                        ),
+                        lambda _r: (
+                            self._toast(f"{item.short_id}: submitted"),
+                            self._refresh_async(),
+                        ),
+                        lambda exc: (btn.set_sensitive(True), self._toast(str(exc))),
+                    )
+
+            btn.connect("clicked", _submit)
+            return btn
+
         def _build_item_card(self, item: AttentionItemResponse) -> Any:
             card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
             card.add_css_class("card")
+            if item.risk == "high" or item.urgency == "urgent":
+                card.add_css_class("mypai-urgent-card")
             card.set_margin_bottom(4)
             inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
             inner.set_margin_top(14)
@@ -807,18 +1255,38 @@ def run_attention_gui(
             inner.set_margin_end(16)
             card.append(inner)
 
-            meta_parts = [_kind_label(item.kind), item.short_id]
+            meta_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            if hasattr(Gtk, "Image") and hasattr(Gtk.Image, "new_from_icon_name"):
+                ico = Gtk.Image.new_from_icon_name(item_symbolic_icon(item))
+                if item.risk == "high" or item.urgency == "urgent":
+                    ico.add_css_class("error")
+                meta_row.append(ico)
+
+            badge_text = "HIGH RISK" if item.risk == "high" else _kind_label(item.kind)
+            badge_lbl = Gtk.Label(label=badge_text)
+            badge_lbl.add_css_class("caption")
+            badge_lbl.add_css_class("mypai-badge-pill")
+            if item.risk == "high" or item.urgency == "urgent":
+                badge_lbl.add_css_class("mypai-badge-urgent")
+                badge_lbl.add_css_class("error")
+            elif item.kind == "ask":
+                badge_lbl.add_css_class("mypai-badge-ask")
+            else:
+                badge_lbl.add_css_class("mypai-badge-neutral")
+            meta_row.append(badge_lbl)
+
+            meta_parts: list[str] = []
             if item.risk == "high":
-                meta_parts.insert(0, "HIGH RISK")
+                meta_parts.append(_kind_label(item.kind))
+            meta_parts.append(item.short_id)
             if item.source:
                 meta_parts.append(item.source)
-            meta_lbl = Gtk.Label(label=" • ".join(meta_parts))
+            meta_lbl = Gtk.Label(label=" · ".join(meta_parts))
             meta_lbl.set_xalign(0.0)
             meta_lbl.add_css_class("caption")
             meta_lbl.add_css_class("dim-label")
-            if item.risk == "high" or item.urgency == "urgent":
-                meta_lbl.add_css_class("error")
-            inner.append(meta_lbl)
+            meta_row.append(meta_lbl)
+            inner.append(meta_row)
 
             title_lbl = Gtk.Label(label=item.title)
             title_lbl.set_xalign(0.0)
@@ -832,7 +1300,13 @@ def run_attention_gui(
                 sum_lbl.set_xalign(0.0)
                 sum_lbl.set_wrap(True)
                 sum_lbl.set_selectable(True)
+                sum_lbl.add_css_class("dim-label")
                 inner.append(sum_lbl)
+
+            inline_surface = extract_item_ui_surface(item)
+            if inline_surface is not None and item.kind in ("ask", "approval"):
+                inner.append(self._build_inline_surface_widget(item, inline_surface))
+                return card
 
             action_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
             action_box.set_margin_top(4)
@@ -881,8 +1355,10 @@ def run_attention_gui(
                     opt_row.set_selection_mode(Gtk.SelectionMode.NONE)
                     opt_row.set_row_spacing(6)
                     opt_row.set_column_spacing(6)
-                    for opt in item.options:
+                    for idx, opt in enumerate(item.options):
                         btn = Gtk.Button(label=opt)
+                        if idx == 0:
+                            btn.add_css_class("suggested-action")
                         btn.connect(
                             "clicked",
                             lambda _b, o=opt, aid=item.id, sid=item.short_id: self._run_bg(
@@ -955,8 +1431,8 @@ def run_attention_gui(
                     ),
                 )
                 action_box.append(approve_btn)
-                open_btn = Gtk.Button(label="Open WebUI")
-                open_btn.connect("clicked", lambda _b: self._open_webui_async("/ui#board"))
+                open_btn = Gtk.Button(label="Open in WebUI")
+                open_btn.connect("clicked", lambda _b: self._open_webui_async("/ui#/board"))
                 action_box.append(open_btn)
                 inner.append(action_box)
 
@@ -971,8 +1447,8 @@ def run_attention_gui(
                     ),
                 )
                 action_box.append(ship_btn)
-                open_btn = Gtk.Button(label="Open WebUI")
-                open_btn.connect("clicked", lambda _b: self._open_webui_async("/ui#board"))
+                open_btn = Gtk.Button(label="Open in WebUI")
+                open_btn.connect("clicked", lambda _b: self._open_webui_async("/ui#/board"))
                 action_box.append(open_btn)
                 inner.append(action_box)
 
@@ -986,7 +1462,7 @@ def run_attention_gui(
                     ),
                 )
                 action_box.append(read_btn)
-                open_btn = Gtk.Button(label="Open WebUI")
+                open_btn = Gtk.Button(label="Open in WebUI")
                 open_btn.connect("clicked", lambda _b: self._open_webui_async("/ui"))
                 action_box.append(open_btn)
                 inner.append(action_box)

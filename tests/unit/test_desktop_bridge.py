@@ -10,7 +10,7 @@ import os
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -1705,4 +1705,71 @@ async def test_desktop_bridge_capture_and_device_action_rpcs(tmp_path: Path) -> 
     rc_miss, _ = await client.capture_screen()
     assert rc_miss == 503
 
+    await gw_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_desktop_bridge_phase18_security_no_socket_dictation_and_local_wiring(
+    tmp_path: Path,
+) -> None:
+    """Phase 18 §2 invariant: zero dictation/paste routes on desktop-bridge.sock; local tray/shortcut wiring works."""
+    recorded: list[tuple[str, dict[str, Any], str]] = []
+    opened_urls: list[str] = []
+    gw_client = _mock_gateway_client(recorded)
+    dbus = FakeDbusBackend()
+
+    shutdown_called = False
+    toggle_calls = 0
+
+    class _StubDictation:
+        async def toggle(self) -> Any:
+            nonlocal toggle_calls
+            toggle_calls += 1
+            return SimpleNamespace(ok=True)
+
+        async def shutdown(self) -> None:
+            nonlocal shutdown_called
+            shutdown_called = True
+
+    svc = DesktopBridgeService(
+        gateway_url="http://gateway",
+        callback_token="host-cb-tok",
+        dbus_backend=dbus,
+        dictation=cast(Any, _StubDictation()),
+        http_client=gw_client,
+        attachments_dir=tmp_path / "att",
+    )
+    svc._url_opener = opened_urls.append
+
+    app = create_bridge_app(svc)
+    route_paths = [str(getattr(r, "path", "")) for r in app.routes]
+    for forbidden in ("dictat", "paste", "clipboard", "remote-desktop", "keystroke"):
+        assert not any(forbidden in p.lower() for p in route_paths), (
+            f"Forbidden route matching {forbidden!r} exposed on desktop-bridge.sock: {route_paths}"
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://bridge"
+    ) as api:
+        assert (await api.post("/v1/dictation")).status_code == 404
+        assert (await api.post("/v1/dictation/toggle")).status_code == 404
+        assert (await api.post("/v1/paste")).status_code == 404
+
+    # Hash-only next_path normalizes cleanly to /ui#/board for /v1/ui/tickets
+    res_ui = await svc.open_control_plane_ui("#/board")
+    assert res_ui["ok"] is True
+    assert ("/v1/ui/tickets", {"next": "/ui#/board"}, "Bearer host-cb-tok") in recorded
+
+    # Routing mode switch uses host-only callback.token and updates tray state
+    await svc.set_routing_mode("mobile")
+    assert ("/v1/presence/routing", {"mode": "mobile"}, "Bearer host-cb-tok") in recorded
+    assert svc.tray.state.routing_mode == "mobile"
+
+    # Local shortcut activation toggles dictation directly (never via HTTP socket)
+    await svc.handle_shortcut_activated("mypai-dictation")
+    assert toggle_calls == 1
+
+    # Bridge stop guarantees dictation shutdown (media restore + temp WAV cleanup)
+    await svc.stop()
+    assert shutdown_called is True
     await gw_client.aclose()
