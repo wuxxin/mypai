@@ -35,8 +35,11 @@ mock.module("../LIFEOS/TOOLS/LifeosUpgrade", () => ({
   hookCommandScript: () => null,
 }));
 
-const { CAPS, isLocalVoiceConfigured, probeLocalVoice } = await import(
+const { CAPS, isLocalVoiceConfigured, probeHeadlessAgy, probeLocalVoice } = await import(
   "../LIFEOS/TOOLS/Doctor.ts"
+);
+const { DEFAULT_SPEECH_MODEL, resolveLocalSpeechOptions } = await import(
+  "../LIFEOS/PULSE/VoiceServer/local-speech.ts"
 );
 
 describe("Doctor.ts local :21080 voice probe", () => {
@@ -133,12 +136,60 @@ describe("Doctor.ts local :21080 voice probe", () => {
     expect(down.fixCmd).toContain("local-router.service");
   });
 
+  test("resolveLocalSpeechOptions prefers LOCAL_ROUTER_BASE_URL over OPENAI_BASE_URL and defaults model to tts", () => {
+    expect(DEFAULT_SPEECH_MODEL).toBe("tts");
+    expect(
+      resolveLocalSpeechOptions({}, {
+        LOCAL_ROUTER_BASE_URL: "http://127.0.0.1:21080/v1/",
+        OPENAI_BASE_URL: "http://127.0.0.1:29999/v1",
+      }),
+    ).toMatchObject({
+      baseUrl: "http://127.0.0.1:21080/v1",
+      model: "tts",
+    });
+    expect(
+      resolveLocalSpeechOptions({}, {
+        OPENAI_BASE_URL: "http://127.0.0.1:21081/v1",
+      }),
+    ).toMatchObject({
+      baseUrl: "http://127.0.0.1:21081/v1",
+      model: "tts",
+    });
+  });
+
+  test("probeLocalVoice strips trailing /v1 from LOCAL_ROUTER_BASE_URL and OPENAI_BASE_URL", async () => {
+    const requestedUrls: string[] = [];
+    const res = await probeLocalVoice({
+      env: { LOCAL_ROUTER_BASE_URL: "http://127.0.0.1:21080/v1/" },
+      fetchImpl: (async (url: string | URL | Request) => {
+        requestedUrls.push(String(url));
+        return Response.json({ backends: { tts: "online" } });
+      }) as unknown as typeof fetch,
+    });
+    expect(requestedUrls).toEqual(["http://127.0.0.1:21080/healthz"]);
+    expect(res).toEqual({
+      ok: true,
+      detail: "Local TTS ready via :21080 (tts)",
+    });
+
+    requestedUrls.length = 0;
+    const resFallback = await probeLocalVoice({
+      env: { OPENAI_BASE_URL: "http://127.0.0.1:21080/v1" },
+      fetchImpl: (async (url: string | URL | Request) => {
+        requestedUrls.push(String(url));
+        return Response.json({ backends: { tts: "online" } });
+      }) as unknown as typeof fetch,
+    });
+    expect(requestedUrls).toEqual(["http://127.0.0.1:21080/healthz"]);
+    expect(resFallback.ok).toBe(true);
+  });
+
   test("CAPS voice entry probes local :21080 when ELEVENLABS_API_KEY is unset and preserves ElevenLabs when set", async () => {
     const voiceCap = CAPS.find((c) => c.id === "voice");
     expect(voiceCap).toBeDefined();
 
     const prevKey = process.env.ELEVENLABS_API_KEY;
-    const prevRouter = process.env.LOCAL_ROUTER_URL;
+    const prevRouter = process.env.LOCAL_ROUTER_BASE_URL;
     const server = Bun.serve({
       port: 0,
       fetch(req) {
@@ -146,7 +197,7 @@ describe("Doctor.ts local :21080 voice probe", () => {
           return Response.json({
             status: "ok",
             backends: { tts: "online" },
-            backend_details: { tts: { online: true, status: "online", alias: "kokoro" } },
+            backend_details: { tts: { online: true, status: "online", alias: "tts" } },
           });
         }
         return new Response("not found", { status: 404 });
@@ -156,16 +207,16 @@ describe("Doctor.ts local :21080 voice probe", () => {
     try {
       // Without ELEVENLABS_API_KEY -> configured() is true, offline & network probes check local router.
       delete process.env.ELEVENLABS_API_KEY;
-      process.env.LOCAL_ROUTER_URL = `http://127.0.0.1:${server.port}`;
+      process.env.LOCAL_ROUTER_BASE_URL = `http://127.0.0.1:${server.port}/v1`;
 
       expect(voiceCap!.configured()).toBe(true);
       const offline = await voiceCap!.probeOffline();
       expect(offline.ok).toBe(true);
-      expect(offline.detail).toContain(`:${server.port} (kokoro)`);
+      expect(offline.detail).toContain(`:${server.port} (tts)`);
 
       const network = await voiceCap!.probeNetwork!();
       expect(network.ok).toBe(true);
-      expect(network.detail).toContain(`:${server.port} (kokoro)`);
+      expect(network.detail).toContain(`:${server.port} (tts)`);
 
       // With ELEVENLABS_API_KEY set -> preserves stock ElevenLabs offline behavior.
       process.env.ELEVENLABS_API_KEY = "test-eleven-key";
@@ -176,9 +227,66 @@ describe("Doctor.ts local :21080 voice probe", () => {
       server.stop(true);
       if (prevKey === undefined) delete process.env.ELEVENLABS_API_KEY;
       else process.env.ELEVENLABS_API_KEY = prevKey;
-      if (prevRouter === undefined) delete process.env.LOCAL_ROUTER_URL;
-      else process.env.LOCAL_ROUTER_URL = prevRouter;
+      if (prevRouter === undefined) delete process.env.LOCAL_ROUTER_BASE_URL;
+      else process.env.LOCAL_ROUTER_BASE_URL = prevRouter;
       rmSync(mockRoot, { recursive: true, force: true });
     }
+  });
+});
+
+describe("Doctor.ts headless-agy probe", () => {
+  test("probeHeadlessAgy succeeds when agy-call --probe returns ok JSON", async () => {
+    const calls: Array<{ cmd: string[]; timeoutMs: number }> = [];
+    const res = await probeHeadlessAgy({
+      timeoutMs: 12_000,
+      whichImpl: () => true,
+      runImpl: async (cmd, timeoutMs) => {
+        calls.push({ cmd, timeoutMs });
+        return {
+          code: 0,
+          out: JSON.stringify({ ok: true, sandbox: "mypai", models_count: 5, duration_ms: 210 }),
+        };
+      },
+    });
+    expect(calls).toEqual([{ cmd: ["agy-call", "--probe", "--probe-timeout", "12"], timeoutMs: 12_000 }]);
+    expect(res).toEqual({
+      ok: true,
+      detail: "headless-agy ready in mypai (5 models, 210ms)",
+    });
+  });
+
+  test("probeHeadlessAgy fails fast with actionable fixCmd on missing binary, error, or timeout", async () => {
+    const missing = await probeHeadlessAgy({
+      whichImpl: () => false,
+      runImpl: async () => {
+        throw new Error("should not run when binary is absent");
+      },
+    });
+    expect(missing.ok).toBe(false);
+    expect(missing.detail).toContain("not on PATH");
+    expect(missing.fixCmd).toContain("agy-call --probe");
+
+    const failed = await probeHeadlessAgy({
+      whichImpl: () => true,
+      runImpl: async () => ({
+        code: 1,
+        out: JSON.stringify({ ok: false, error: "sandbox socket unreachable" }),
+      }),
+    });
+    expect(failed.ok).toBe(false);
+    expect(failed.detail).toContain("sandbox socket unreachable");
+    expect(failed.fixCmd).toContain("mypai-dbus-secrets-proxy.service");
+
+    const timedOut = await probeHeadlessAgy({
+      timeoutMs: 10_000,
+      whichImpl: () => true,
+      runImpl: async () => ({ code: 124, out: "" }),
+    });
+    expect(timedOut.ok).toBe(false);
+    expect(timedOut.detail).toContain("timed out after 10s");
+
+    const cap = CAPS.find((c) => c.id === "headless-agy");
+    expect(cap).toBeDefined();
+    expect(cap!.fixCmd).toContain("agy-call --probe");
   });
 });

@@ -574,6 +574,87 @@ describe('Phase 17 Svelte 5 SSR component verification', () => {
     expect(body).toContain('stage_failed');
   });
 
+  test('BoardCardDetailModal routes diff.html artifacts to boardEvidenceDiffUrl iframe and falls back to pre text when unmatched', async () => {
+    ensureSvelteTestPlugin();
+    const { default: BoardCardDetailModal } = await import(
+      '../src/components/BoardCardDetailModal.svelte'
+    );
+
+    const card = makeCard({ id: 'WK-DIFF', short_id: 'WK-0010', title: 'Diff artifact check' });
+    const pack2 = {
+      id: 'EP-2',
+      short_id: 'EP-0002',
+      card_id: card.id,
+      card_short_id: card.short_id,
+      attempt_no: 2,
+      dagu_run_id: 'run-2',
+      plan_id: 'PL-1',
+      plan_short_id: 'PL-0001',
+      build_commit_sha: 'abc1234',
+      goal_status: 'pass' as const,
+      test_status: 'pass' as const,
+      artifact_dir: '/work/WK-DIFF/evidence/2',
+      summary_json: {},
+      ui_surface: null,
+      validity_json: null,
+      principal_outcome: null,
+      principal_decided_at: null,
+      created_at: '2026-12-24T12:00:00Z',
+    };
+
+    // Matched evidence/2/diff.html -> iframe uses boardEvidenceDiffUrl (NOT boardCardArtifactUrl)
+    const matched = render(BoardCardDetailModal, {
+      props: {
+        initialDetail: { card, evidence_packs: [pack2], events: [] },
+        initialCards: [card],
+        initialArtifacts: [{ name: 'evidence/2/diff.html', kind: 'diff', size_bytes: 2048 }],
+        initialSelectedArtifactName: 'evidence/2/diff.html',
+      },
+    });
+    expect(matched.body).toContain('sandbox="allow-scripts"');
+    expect(matched.body).toContain('src="/ui/board/cards/WK-DIFF/evidence/EP-2/diff.html"');
+    expect(matched.body).toContain('href="/ui/board/cards/WK-DIFF/evidence/EP-2/diff.html"');
+    expect(matched.body).not.toContain('/artifacts/evidence%2F2%2Fdiff.html');
+
+    // Bare diff.html matches latest evidence pack -> iframe uses boardEvidenceDiffUrl
+    const bareMatched = render(BoardCardDetailModal, {
+      props: {
+        initialDetail: { card, evidence_packs: [pack2], events: [] },
+        initialCards: [card],
+        initialArtifacts: [{ name: 'diff.html', kind: 'diff', size_bytes: 2048 }],
+        initialSelectedArtifactName: 'diff.html',
+      },
+    });
+    expect(bareMatched.body).toContain('src="/ui/board/cards/WK-DIFF/evidence/EP-2/diff.html"');
+    expect(bareMatched.body).not.toContain('src="/ui/board/cards/WK-DIFF/artifacts/diff.html"');
+
+    // Unmatched evidence/99/diff.html -> NO iframe, safely renders fetched text in <pre>
+    const unmatched = render(BoardCardDetailModal, {
+      props: {
+        initialDetail: { card, evidence_packs: [pack2], events: [] },
+        initialCards: [card],
+        initialArtifacts: [{ name: 'evidence/99/diff.html', kind: 'diff', size_bytes: 512 }],
+        initialSelectedArtifactName: 'evidence/99/diff.html',
+        initialArtifactContent: {
+          name: 'evidence/99/diff.html',
+          kind: 'diff',
+          content: '<html>unmatched diff preview</html>',
+          content_type: 'text/html',
+        },
+      },
+    });
+    expect(unmatched.body).not.toContain('<iframe');
+    expect(unmatched.body).toContain('<pre');
+    expect(unmatched.body).toContain('&lt;html>unmatched diff preview&lt;/html>');
+
+    // Guardrail: source must never pass boardCardArtifactUrl into an iframe src
+    const modalSrc = readFileSync(
+      join(import.meta.dir, '..', 'src', 'components', 'BoardCardDetailModal.svelte'),
+      'utf8',
+    );
+    expect(modalSrc).not.toMatch(/<iframe[^>]*boardCardArtifactUrl/);
+  });
+
   test('BoardCardDetailModal exposes plan-stage request_changes without skip_replan checkbox', async () => {
     ensureSvelteTestPlugin();
     const { default: BoardCardDetailModal } = await import(

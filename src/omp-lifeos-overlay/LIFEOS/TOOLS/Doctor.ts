@@ -660,11 +660,13 @@ export async function probeLocalVoice(opts: {
   const env = opts.env ?? process.env;
   const userCfg = loadUserVoiceConfig(env);
   const speechOpts = resolveLocalSpeechOptions(userCfg, env);
-  const routerBase = (
+  const rawRouterBase = (
     opts.routerUrl ||
-    env.LOCAL_ROUTER_URL?.trim() ||
-    (userCfg.speech_base_url ? speechOpts.baseUrl.replace(/\/v1\/?$/, '') : 'http://127.0.0.1:21080')
+    env.LOCAL_ROUTER_BASE_URL?.trim() ||
+    env.OPENAI_BASE_URL?.trim() ||
+    (userCfg.speech_base_url ? speechOpts.baseUrl : 'http://127.0.0.1:21080')
   ).replace(/\/+$/, '');
+  const routerBase = rawRouterBase.replace(/\/v1$/, '');
   const isLoopback = (() => {
     try {
       const u = new URL(routerBase);
@@ -675,7 +677,7 @@ export async function probeLocalVoice(opts: {
     return {
       ok: false,
       detail: `Refusing non-loopback local speech router URL: ${routerBase}`,
-      fixCmd: 'Configure LOCAL_ROUTER_URL / [voice].speech_base_url to http://127.0.0.1:21080',
+      fixCmd: 'Configure LOCAL_ROUTER_BASE_URL / [voice].speech_base_url to http://127.0.0.1:21080/v1',
     };
   }
   const fetchFn = opts.fetchImpl ?? fetch;
@@ -705,7 +707,7 @@ export async function probeLocalVoice(opts: {
       ttsDetails?.status === 'online' ||
       ttsDetails?.status === 'ok';
     const port = (() => { try { return new URL(routerBase).port || '21080'; } catch { return '21080'; } })();
-    const model = (typeof ttsDetails?.alias === 'string' && ttsDetails.alias.trim()) || speechOpts.model || 'kokoro';
+    const model = (typeof ttsDetails?.alias === 'string' && ttsDetails.alias.trim()) || speechOpts.model || 'tts';
     if (healthy) {
       return { ok: true, detail: `Local TTS ready via :${port} (${model})` };
     }
@@ -723,6 +725,75 @@ export async function probeLocalVoice(opts: {
       fixCmd: 'systemctl --user status local-router.service local-tts.service',
     };
   }
+}
+
+export async function probeHeadlessAgy(opts: {
+  env?: Record<string, string | undefined>;
+  timeoutMs?: number;
+  bin?: string;
+  whichImpl?: (bin: string) => boolean;
+  runImpl?: (cmd: string[], timeoutMs: number, input?: string, env?: Record<string, string>) => Promise<{ code: number; out: string }>;
+} = {}): Promise<ProbeResult> {
+  const bin = opts.bin ?? 'agy-call';
+  const timeoutMs = opts.timeoutMs ?? PROBE_TIMEOUT_MS;
+  const checkBin = opts.whichImpl ?? which;
+  const runFn = opts.runImpl ?? run;
+  const fixCmd = 'Check `agy-call --probe` and `systemctl --user status mypai-dbus-secrets-proxy.service` (ensure headless-agy auth & sandbox socket are reachable)';
+
+  if (!checkBin(bin)) {
+    return {
+      ok: false,
+      detail: `runner unavailable: ${bin} not on PATH`,
+      fixCmd,
+    };
+  }
+
+  const probeTimeoutSec = Math.max(1, Math.ceil(timeoutMs / 1000));
+  const extraEnv = opts.env
+    ? Object.fromEntries(Object.entries(opts.env).filter((entry): entry is [string, string] => typeof entry[1] === 'string'))
+    : undefined;
+  const { code, out } = await runFn(
+    [bin, '--probe', '--probe-timeout', String(probeTimeoutSec)],
+    timeoutMs,
+    undefined,
+    extraEnv,
+  );
+
+  let parsed: Record<string, unknown> | null = null;
+  if (out) {
+    try {
+      const candidate = JSON.parse(out.split('\n').pop() ?? out);
+      if (candidate && typeof candidate === 'object') parsed = candidate as Record<string, unknown>;
+    } catch { /* non-JSON output falls back to raw text */ }
+  }
+
+  if (code === 0 && (!parsed || parsed.ok !== false)) {
+    const models = typeof parsed?.models_count === 'number' ? `${parsed.models_count} models` : 'auth/backend reachable';
+    const dur = typeof parsed?.duration_ms === 'number' ? `, ${parsed.duration_ms}ms` : '';
+    const sandbox = typeof parsed?.sandbox === 'string' && parsed.sandbox ? ` in ${parsed.sandbox}` : '';
+    return {
+      ok: true,
+      detail: `headless-agy ready${sandbox} (${models}${dur})`,
+    };
+  }
+
+  if (code === 124) {
+    return {
+      ok: false,
+      detail: `runner unavailable: headless-agy probe timed out after ${probeTimeoutSec}s`,
+      fixCmd,
+    };
+  }
+
+  const rawErr =
+    (typeof parsed?.error === 'string' && parsed.error.trim()) ||
+    out.split('\n').find(Boolean)?.trim() ||
+    `exit ${code}`;
+  return {
+    ok: false,
+    detail: `runner unavailable: headless-agy probe failed (${rawErr.slice(0, 140)})`,
+    fixCmd,
+  };
 }
 
 export const CAPS: CapSpec[] = [
@@ -1167,6 +1238,16 @@ export const CAPS: CapSpec[] = [
       }
     },
     fixCmd: 'set ELEVENLABS_API_KEY in <configRoot>/.env',
+  },
+  {
+    id: 'headless-agy',
+    title: 'Headless cloud runner (headless-agy)',
+    powers: 'cloud Work Board builds and ephemeral agy-call workflows',
+    ttlHours: 24,
+    configured: () => which('agy-call'),
+    offWhenUnconfigured: 'off — agy-call not on PATH (optional cloud headless runner)',
+    probeOffline: async () => probeHeadlessAgy(),
+    fixCmd: 'Check `agy-call --probe` and `systemctl --user status mypai-dbus-secrets-proxy.service` (ensure headless-agy auth & sandbox socket are reachable)',
   },
 
   // ── external binaries shipped code shells out to ───────────────────────────

@@ -33,6 +33,7 @@
     BoardArtifactItem,
     BoardCard,
     BoardCardDetailResponse,
+    BoardEvidencePack,
     BoardPlanResponse,
     BoardPrivacyScope,
     BoardRiskLevel,
@@ -50,6 +51,7 @@
     initialPlan?: BoardPlanResponse | null;
     initialArtifacts?: BoardArtifactItem[] | null;
     initialArtifactContent?: BoardArtifactContentResponse | null;
+    initialSelectedArtifactName?: string | null;
     initialRun?: BoardRunResponse | null;
     initialEditingCard?: boolean;
     initialMergeError?: string | null;
@@ -62,6 +64,7 @@
     initialPlan = null,
     initialArtifacts = null,
     initialArtifactContent = null,
+    initialSelectedArtifactName = null,
     initialRun = null,
     initialEditingCard = false,
     initialMergeError = null,
@@ -126,7 +129,15 @@
 
   const effectivePlan = $derived(planData ?? initialPlan);
   const effectiveArtifacts = $derived(initialArtifacts !== null && artifacts.length === 0 ? initialArtifacts : artifacts);
+  const effectiveSelectedArtifactName = $derived(
+    selectedArtifactName ?? initialSelectedArtifactName,
+  );
   const effectiveArtifactContent = $derived(artifactContent ?? initialArtifactContent);
+  const selectedDiffPack = $derived(
+    effectiveSelectedArtifactName && isDiffHtmlArtifact(effectiveSelectedArtifactName)
+      ? findEvidencePackForDiffArtifact(effectiveSelectedArtifactName, packs)
+      : null,
+  );
   const effectiveEditingCard = $derived(editingCard || initialEditingCard);
   const effectiveMergeError = $derived(mergeError ?? initialMergeError);
   const effectiveRunModalOpen = $derived(runModalOpen || initialRunModalOpen);
@@ -235,9 +246,47 @@
     await Promise.all(tasks);
   }
 
+  function findEvidencePackForDiffArtifact(
+    artifactName: string,
+    evidencePacks: BoardEvidencePack[],
+  ): BoardEvidencePack | null {
+    const clean = artifactName.trim().replace(/^\/+/, '').replace(/\\/g, '/');
+    if (!isDiffHtmlArtifact(clean) || evidencePacks.length === 0) return null;
+
+    const slashIdx = clean.lastIndexOf('/');
+    if (slashIdx > 0) {
+      const relDir = clean.slice(0, slashIdx).replace(/\/+$/, '');
+      const dirMatch = evidencePacks.find((p) => {
+        const packDir = String(p.artifact_dir ?? '').replace(/\\/g, '/').replace(/\/+$/, '');
+        return packDir.length > 0 && (packDir === relDir || packDir.endsWith(`/${relDir}`));
+      });
+      if (dirMatch) return dirMatch;
+
+      const evMatch = relDir.match(/(?:^|\/)evidence\/(\d+)$/i);
+      if (evMatch) {
+        const attemptNo = Number(evMatch[1]);
+        const byAttempt = evidencePacks.find((p) => p.attempt_no === attemptNo);
+        if (byAttempt) return byAttempt;
+      }
+      return null;
+    }
+
+    if (clean.toLowerCase() === 'diff.html') {
+      const sorted = [...evidencePacks].sort((a, b) => b.attempt_no - a.attempt_no);
+      return sorted[0] ?? null;
+    }
+    return null;
+  }
+
   async function selectArtifact(name: string): Promise<void> {
     if (!card) return;
-    if (selectedArtifactName === name && artifactContent) {
+    const matchedPack = isDiffHtmlArtifact(name)
+      ? findEvidencePackForDiffArtifact(name, packs)
+      : null;
+    if (
+      selectedArtifactName === name &&
+      (artifactContent || artifactContentError || matchedPack)
+    ) {
       selectedArtifactName = null;
       artifactContent = null;
       artifactContentError = null;
@@ -246,7 +295,7 @@
     selectedArtifactName = name;
     artifactContent = null;
     artifactContentError = null;
-    if (isDiffHtmlArtifact(name)) {
+    if (matchedPack) {
       return;
     }
     artifactContentLoading = true;
@@ -933,7 +982,7 @@
                     <button
                       type="button"
                       onclick={() => void selectArtifact(art.name)}
-                      class="inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] transition {selectedArtifactName ===
+                      class="inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] transition {effectiveSelectedArtifactName ===
                       art.name
                         ? 'border-sky-500 bg-sky-500/15 font-semibold text-sky-800 dark:border-sky-400 dark:bg-sky-500/20 dark:text-sky-100'
                         : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800'}"
@@ -951,22 +1000,22 @@
                   {/each}
                 </div>
 
-                {#if selectedArtifactName && isDiffHtmlArtifact(selectedArtifactName)}
+                {#if effectiveSelectedArtifactName && selectedDiffPack}
                   <div class="overflow-hidden rounded-lg border border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-950">
                     <div class="flex items-center justify-between border-b border-slate-200 bg-slate-50 px-3 py-1.5 text-[11px] dark:border-slate-700 dark:bg-slate-900">
-                      <code class="font-mono">{selectedArtifactName}</code>
+                      <code class="font-mono">{effectiveSelectedArtifactName}</code>
                       <a
-                        href={boardCardArtifactUrl(card.id, selectedArtifactName)}
+                        href={boardEvidenceDiffUrl(card.id, selectedDiffPack.id)}
                         target="_blank"
                         rel="noopener noreferrer"
                         class="font-medium text-sky-700 hover:underline dark:text-sky-300"
                       >
-                        Open artifact ↗
+                        Open diff ↗
                       </a>
                     </div>
                     <iframe
-                      title={`Artifact ${selectedArtifactName}`}
-                      src={boardCardArtifactUrl(card.id, selectedArtifactName)}
+                      title={`Artifact ${effectiveSelectedArtifactName}`}
+                      src={boardEvidenceDiffUrl(card.id, selectedDiffPack.id)}
                       sandbox="allow-scripts"
                       referrerpolicy="no-referrer"
                       class="h-[460px] max-h-[60vh] w-full border-0 bg-white dark:bg-slate-950"
