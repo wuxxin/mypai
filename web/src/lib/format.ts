@@ -69,9 +69,30 @@ export function fmtBytes(bytes: number | null | undefined): string {
   return `${Math.round(b)} B`;
 }
 
-export function fmtCostUsd(cost: number | null | undefined, model?: string | null): string {
+const CLOUD_MODEL_RE =
+  /^(?:gemini|claude|gpt-|o[134](?:-|$)|agy\b|antigravity|.*(?:neon|helium|hydrogen|carbon))/i;
+
+export function isCloudModelName(model: string | null | undefined): boolean {
+  const cleaned = String(model ?? '').trim();
+  if (!cleaned) return false;
+  if (cleaned.toLowerCase().startsWith('llama.cpp/')) return false;
+  return CLOUD_MODEL_RE.test(cleaned);
+}
+
+export function fmtCostUsd(
+  cost: number | null | undefined,
+  model?: string | null,
+  lane?: string | null,
+): string {
   if (cost === null || cost === undefined || !Number.isFinite(Number(cost)) || Number(cost) <= 0) {
-    return model ? 'local' : '—';
+    const normLane = String(lane ?? '').trim().toLowerCase();
+    if (normLane === 'cloud' || (!normLane && isCloudModelName(model))) {
+      return 'plan';
+    }
+    if (normLane === 'local' || model) {
+      return 'local';
+    }
+    return '—';
   }
   const n = Number(cost);
   if (n < 0.001) return '<$0.001';

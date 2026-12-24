@@ -1,5 +1,6 @@
 <script lang="ts">
   import { appStore } from '../lib/store.svelte';
+  import { deriveSessionsPillState } from '../lib/telemetry';
   import { themeStore, type ColorSchemePreference } from '../lib/theme.svelte';
   import type { RoutingMode } from '../lib/types';
 
@@ -36,7 +37,7 @@
   let routingWrapEl = $state<HTMLDivElement | null>(null);
 
   const activeRuns = $derived(appStore.activeRuns);
-  const hasRunningTelemetry = $derived(activeRuns.total_running > 0);
+  const sessionsPill = $derived(deriveSessionsPillState(appStore.overview));
   const hostHealth = $derived(appStore.hostHealth);
   const routingMode = $derived(appStore.routingMode);
 
@@ -51,10 +52,33 @@
     return 'DND';
   });
 
-  const sessionsPillLabel = $derived.by(() => {
-    if (hasRunningTelemetry) return `${activeRuns.total_running} active · Sessions`;
-    if (activeRuns.active_sessions > 0) return `${activeRuns.active_sessions} active · Sessions`;
-    return 'Sessions';
+  const sessionsBallClass = $derived.by(() => {
+    if (sessionsPill.tone === 'green') {
+      return 'animate-pulse bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.75)]';
+    }
+    if (sessionsPill.tone === 'orange') {
+      return 'animate-pulse bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.75)]';
+    }
+    if (sessionsPill.tone === 'red') {
+      return 'animate-pulse bg-rose-500 shadow-[0_0_8px_rgba(244,63,94,0.75)]';
+    }
+    return 'bg-slate-400 dark:bg-slate-500';
+  });
+
+  const sessionsPillToneClass = $derived.by(() => {
+    if (appStore.activeView === 'sessions') {
+      return 'border-sky-500/60 bg-sky-500/15 text-sky-700 ring-1 ring-sky-400/40 dark:bg-sky-500/20 dark:text-sky-200';
+    }
+    if (sessionsPill.tone === 'green') {
+      return 'border-emerald-500/60 bg-emerald-500/15 text-emerald-700 ring-1 ring-emerald-400/40 shadow-[0_0_12px_rgba(16,185,129,0.28)] hover:bg-emerald-500/25 dark:bg-emerald-500/20 dark:text-emerald-300';
+    }
+    if (sessionsPill.tone === 'orange') {
+      return 'border-amber-500/60 bg-amber-500/15 text-amber-800 ring-1 ring-amber-400/40 hover:bg-amber-500/25 dark:bg-amber-500/20 dark:text-amber-200';
+    }
+    if (sessionsPill.tone === 'red') {
+      return 'border-rose-500/60 bg-rose-500/15 text-rose-700 ring-1 ring-rose-400/40 hover:bg-rose-500/25 dark:bg-rose-500/20 dark:text-rose-200';
+    }
+    return 'border-slate-300 bg-white text-slate-700 hover:border-slate-400 hover:bg-slate-100 dark:border-slate-700/80 dark:bg-slate-900 dark:text-slate-300 dark:hover:border-slate-600 dark:hover:text-white';
   });
 
   const isInboxActive = $derived(appStore.activeView === 'attention');
@@ -128,22 +152,13 @@
           e.preventDefault();
           appStore.navigate('sessions');
         }}
-        title={`Active sessions: ${activeRuns.active_sessions} · Busy: ${activeRuns.busy_sessions} · Running turns: ${activeRuns.running_turns} · Board in-flight: ${activeRuns.active_board_cards}`}
-        class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold transition {appStore.activeView ===
-        'sessions'
-          ? 'border-sky-500/60 bg-sky-500/15 text-sky-700 ring-1 ring-sky-400/40 dark:bg-sky-500/20 dark:text-sky-200'
-          : hasRunningTelemetry
-            ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-700 ring-1 ring-emerald-400/40 shadow-[0_0_12px_rgba(16,185,129,0.28)] hover:bg-emerald-500/25 dark:bg-emerald-500/20 dark:text-emerald-300'
-            : 'border-slate-300 bg-white text-slate-700 hover:border-slate-400 hover:bg-slate-100 dark:border-slate-700/80 dark:bg-slate-900 dark:text-slate-300 dark:hover:border-slate-600 dark:hover:text-white'}"
+        title={`Sessions: ${sessionsPill.total} · Running: ${sessionsPill.running} · Waiting on input: ${sessionsPill.waiting} · Board in-flight: ${activeRuns.active_board_cards}`}
+        class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold transition {sessionsPillToneClass}"
       >
-        <span
-          class="h-2 w-2 rounded-full {hasRunningTelemetry
-            ? 'animate-pulse bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.75)]'
-            : activeRuns.active_sessions > 0
-              ? 'bg-emerald-400'
-              : 'bg-slate-400 dark:bg-slate-500'}"
-        ></span>
-        <span>{sessionsPillLabel}</span>
+        <span>Sessions: {sessionsPill.total}</span>
+        <span class="opacity-45" aria-hidden="true">|</span>
+        <span class="h-2 w-2 shrink-0 rounded-full {sessionsBallClass}"></span>
+        <span class="font-medium opacity-90">{sessionsPill.detail}</span>
       </a>
     </div>
 

@@ -558,6 +558,60 @@ export function deriveActiveRunsSummary(
   };
 }
 
+export type SessionsPillTone = 'green' | 'orange' | 'red' | 'grey';
+
+export interface SessionsPillState {
+  total: number;
+  running: number;
+  waiting: number;
+  tone: SessionsPillTone;
+  detail: string;
+}
+
+/**
+ * Derive compact HeaderBar Sessions pill state:
+ * - green:  running > 0 && waiting === 0 (some working)
+ * - orange: running > 0 && waiting > 0  (some working, some needing info)
+ * - red:    running === 0 && waiting > 0 (none working, some needing info)
+ * - grey:   running === 0 && waiting === 0 (all idle)
+ */
+export function deriveSessionsPillState(
+  overview: OverviewResponse | null | undefined,
+): SessionsPillState {
+  const agents = Array.isArray(overview?.agents) ? overview.agents : [];
+  const total = agents.length;
+  const activeRuns = deriveActiveRunsSummary(overview);
+  const runningAgents = agents.filter((ag) => classifySessionStatus(ag) === 'running').length;
+  const running = Math.max(activeRuns.total_running, runningAgents);
+  const waiting =
+    clampNonNegInt(overview?.status_summary?.open_approvals) +
+    clampNonNegInt(overview?.status_summary?.open_asks);
+
+  let tone: SessionsPillTone;
+  if (running > 0 && waiting > 0) {
+    tone = 'orange';
+  } else if (running > 0) {
+    tone = 'green';
+  } else if (waiting > 0) {
+    tone = 'red';
+  } else {
+    tone = 'grey';
+  }
+
+  let detail: string;
+  if (running > 0 && waiting > 0) {
+    detail = `(${running} running, ${waiting} waiting)`;
+  } else if (running > 0) {
+    detail = `(${running} running)`;
+  } else if (waiting > 0) {
+    detail = `(${waiting} waiting)`;
+  } else {
+    detail = 'idle';
+  }
+
+  return { total, running, waiting, tone, detail };
+}
+
 export const TELEMETRY_SUMMARY_RANGES: readonly TelemetrySummaryRange[] = [
   '24h',
   '7d',
@@ -565,10 +619,14 @@ export const TELEMETRY_SUMMARY_RANGES: readonly TelemetrySummaryRange[] = [
 ] as const;
 
 export function formatCacheHitRate(inputTokens: number, cachedInputTokens: number): string {
-  const denom = Math.max(0, inputTokens);
+  const inp = Math.max(0, inputTokens);
   const cached = Math.max(0, cachedInputTokens);
-  if (denom <= 0) return '0%';
-  const pct = Math.min(100, (cached / Math.max(denom, cached)) * 100);
+  if (cached <= 0) return '0%';
+  if (inp <= 0) return '—';
+  // Harnesses like Antigravity report uncached input_tokens separately from cached_input_tokens
+  // (so cached > inputTokens); inclusive runners (omp-rpc) include cached inside input_tokens.
+  const totalInput = cached > inp ? inp + cached : inp;
+  const pct = Math.min(99.9, (cached / totalInput) * 100);
   return `${pct.toFixed(1).replace(/\.0$/, '')}%`;
 }
 

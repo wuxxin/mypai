@@ -151,7 +151,7 @@
       ? 'text-amber-700 dark:text-amber-300'
       : 'text-emerald-700 dark:text-emerald-400'}"
   >
-    {fmtCostUsd(node.turn.cost_usd, node.turn.resolved_model || node.turn.model)}
+    {fmtCostUsd(node.turn.cost_usd, node.turn.resolved_model || node.turn.model, node.turn.lane)}
   </div>
 </div>
 

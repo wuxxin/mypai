@@ -30,9 +30,11 @@ import {
   toggleCollapsedBoardColumn,
   writeCollapsedBoardColumns,
 } from '../src/lib/board';
+import { fmtCostUsd } from '../src/lib/format';
 import { formatSimilarityPct, parseBoardDedupMeta } from '../src/lib/inbox';
 import { ROUTE_VIEWS, buildPimTabHash, parseHashRoute } from '../src/lib/router';
 import {
+  deriveSessionsPillState,
   flattenTelemetryBuckets,
   formatCacheHitRate,
   formatLocalRatioPct,
@@ -595,10 +597,16 @@ describe('Phase 19 Bio-Feedback helpers & pure-English SSR rendering', () => {
 });
 
 describe('Phase 19 Sessions Total MyPAI Usage strip', () => {
-  test('computes KPI percentages and flattens collapsible Harness -> Model -> Agent hierarchy', () => {
+  test('computes KPI percentages (incl. separate uncached+cached hit rate) and flattens collapsible hierarchy', () => {
     expect(formatCacheHitRate(3_120_000, 1_290_000)).toBe('41.3%');
+    // Antigravity reports uncached input separately from cached_input_tokens -> never bogus 100%
+    expect(formatCacheHitRate(23_638_030, 460_732_066)).toBe('95.1%');
+    expect(formatCacheHitRate(0, 0)).toBe('0%');
     expect(formatSuccessRatePct(614, 609)).toBe('99.2%');
     expect(formatLocalRatioPct(0.84)).toBe('84%');
+    expect(fmtCostUsd(0, 'gemini-4-neon-high', 'cloud')).toBe('plan');
+    expect(fmtCostUsd(0, 'gemini-4-neon-high')).toBe('plan');
+    expect(fmtCostUsd(0, 'llama.cpp/chat', 'local')).toBe('local');
 
     const summary = makeTelemetrySummary();
     const expanded = flattenTelemetryBuckets(summary.buckets, new Set());
@@ -620,35 +628,76 @@ describe('Phase 19 Sessions Total MyPAI Usage strip', () => {
     ]);
   });
 
-  test('SessionsUsageStrip SSR renders 24h/7d/30d switch, 4 KPI cards, and hierarchy table', async () => {
+  test('deriveSessionsPillState maps 4-state status ball (green, orange, red, grey)', () => {
+    const mk = (running: number, waiting: number) =>
+      deriveSessionsPillState({
+        agents: [
+          { id: 'session:principal-chat', status: running > 0 ? 'running' : 'idle', busy: running > 0 },
+          { id: 'session:lifeos-ops', status: 'idle', busy: false },
+          { id: 'agy:2bfbcc6a', status: 'idle', busy: false },
+          { id: 'pid:123', status: 'idle', busy: false },
+        ],
+        active_runs: {
+          active_sessions: 4,
+          busy_sessions: running,
+          running_turns: running,
+          active_board_cards: 0,
+          total_running: running,
+        },
+        status_summary: {
+          open_approvals: waiting,
+          open_asks: 0,
+        },
+      } as unknown as Parameters<typeof deriveSessionsPillState>[0]);
+
+    expect(mk(1, 0)).toEqual({ total: 4, running: 1, waiting: 0, tone: 'green', detail: '(1 running)' });
+    expect(mk(1, 2)).toEqual({
+      total: 4,
+      running: 1,
+      waiting: 2,
+      tone: 'orange',
+      detail: '(1 running, 2 waiting)',
+    });
+    expect(mk(0, 2)).toEqual({ total: 4, running: 0, waiting: 2, tone: 'red', detail: '(2 waiting)' });
+    expect(mk(0, 0)).toEqual({ total: 4, running: 0, waiting: 0, tone: 'grey', detail: 'idle' });
+  });
+
+  test('SessionsUsageStrip defaults to closed and supports tri-state closed / top / all modes with cloud plan label', async () => {
     ensureSvelteTestPlugin();
     const { default: SessionsUsageStrip } = await import(
       '../src/components/SessionsUsageStrip.svelte'
     );
-    const { body } = render(SessionsUsageStrip, {
-      props: {
-        summary: makeTelemetrySummary(),
-        range: '7d',
-      },
-    });
+    const summary = makeTelemetrySummary();
+    // Simulate cloud $0 Abo quota bucket -> must render 'plan', never 'local'
+    summary.buckets[0] = { ...summary.buckets[0], cost_usd: 0 };
 
-    expect(body).toContain('Total MyPAI Usage');
-    expect(body).toContain('30d PG retention');
-    expect(body).toContain('>24h<');
-    expect(body).toContain('>7d<');
-    expect(body).toContain('>30d<');
-    expect(body).toContain('4.82M');
-    expect(body).toContain('1.29M');
-    expect(body).toContain('41.3% cache hit rate');
-    expect(body).toContain('614');
-    expect(body).toContain('99.2% success');
-    expect(body).toContain('$1.42');
-    expect(body).toContain('84% local turns ($0.00)');
-    expect(body).toContain('agy (Antigravity Cloud)');
-    expect(body).toContain('agy:interactive (bin/agy-hook)');
-    expect(body).toContain('omp (Local Inference)');
-    expect(body).toContain('session:principal-chat');
-    expect(body).toContain('local');
+    // 1. Default mode = closed (table omitted, tri-state toggle visible)
+    const closed = render(SessionsUsageStrip, {
+      props: { summary, range: '7d' },
+    }).body;
+    expect(closed).toContain('Total MyPAI Usage');
+    expect(closed).toContain('Breakdown: Closed ▸');
+    expect(closed).not.toContain('agy:interactive (bin/agy-hook)');
+    expect(closed).toContain('41.3% cache hit rate');
+
+    // 2. Top mode = harnesses open, subgroups closed
+    const top = render(SessionsUsageStrip, {
+      props: { summary, range: '7d', initialBreakdownMode: 'top' },
+    }).body;
+    expect(top).toContain('Breakdown: Harnesses Only ▾');
+    expect(top).toContain('agy (Antigravity Cloud)');
+    expect(top).toContain('omp (Local Inference)');
+    expect(top).toContain('>plan<');
+    expect(top).not.toContain('agy:interactive (bin/agy-hook)');
+
+    // 3. All mode = all subgroups expanded
+    const all = render(SessionsUsageStrip, {
+      props: { summary, range: '7d', initialBreakdownMode: 'all' },
+    }).body;
+    expect(all).toContain('Breakdown: All Expanded ▾');
+    expect(all).toContain('agy:interactive (bin/agy-hook)');
+    expect(all).toContain('session:principal-chat');
+    expect(all).toContain('>local<');
   });
 
   test('getUnifiedTurns deduplicates colliding call_ids so SessionsView never throws each_key_duplicate', () => {

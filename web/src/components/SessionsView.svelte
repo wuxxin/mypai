@@ -283,7 +283,9 @@
               <span
                 class="text-right font-mono tabular-nums {fa.cost_usd && fa.cost_usd > 0
                   ? 'text-amber-700 dark:text-amber-300'
-                  : 'text-emerald-700 dark:text-emerald-400'}"
+                  : fmtCostUsd(fa.cost_usd, fa.resolved_model || fa.model) === 'plan'
+                    ? 'text-sky-700 dark:text-sky-300'
+                    : 'text-emerald-700 dark:text-emerald-400'}"
               >
                 {fmtCostUsd(fa.cost_usd, fa.resolved_model || fa.model)}
               </span>
@@ -473,9 +475,11 @@
             <div
               class="text-right font-mono text-[11px] tabular-nums {r.cost_usd && r.cost_usd > 0
                 ? 'text-amber-700 dark:text-amber-300'
-                : 'text-emerald-700 dark:text-emerald-400'}"
+                : r.lane === 'cloud'
+                  ? 'text-sky-700 dark:text-sky-300'
+                  : 'text-emerald-700 dark:text-emerald-400'}"
             >
-              {fmtCostUsd(r.cost_usd, r.resolved_model || r.model)}
+              {fmtCostUsd(r.cost_usd, r.resolved_model || r.model, r.lane)}
             </div>
           </div>
 

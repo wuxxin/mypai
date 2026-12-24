@@ -14,11 +14,14 @@
     TelemetryUsageBucket,
   } from '../lib/types';
 
+  export type UsageBreakdownMode = 'closed' | 'top' | 'all';
+
   interface Props {
     summary?: TelemetrySummaryResponse | null;
     range?: TelemetrySummaryRange;
     loading?: boolean;
     error?: string | null;
+    initialBreakdownMode?: UsageBreakdownMode;
     initialBreakdownOpen?: boolean;
     initialCollapsedKeys?: string[];
     onRangeChange?: (range: TelemetrySummaryRange) => void;
@@ -29,13 +32,40 @@
     range = '7d',
     loading = false,
     error = null,
-    initialBreakdownOpen = true,
+    initialBreakdownMode,
+    initialBreakdownOpen,
     initialCollapsedKeys = [],
     onRangeChange,
   }: Props = $props();
 
-  let breakdownOpen = $state<boolean>(untrack(() => initialBreakdownOpen));
-  let collapsedKeys = $state<Set<string>>(new Set(untrack(() => initialCollapsedKeys)));
+  function resolveInitialMode(): UsageBreakdownMode {
+    if (initialBreakdownMode) return initialBreakdownMode;
+    if (initialBreakdownOpen === true) return 'all';
+    return 'closed';
+  }
+
+  function collectParentKeys(buckets: readonly TelemetryUsageBucket[]): string[] {
+    const keys: string[] = [];
+    for (const h of buckets) {
+      keys.push(h.key);
+      for (const m of h.children ?? []) {
+        keys.push(`${h.key}::${m.key}`);
+      }
+    }
+    return keys;
+  }
+
+  let breakdownMode = $state<UsageBreakdownMode>(untrack(() => resolveInitialMode()));
+  let collapsedKeys = $state<Set<string>>(
+    untrack(() => {
+      const initMode = resolveInitialMode();
+      if (initialCollapsedKeys.length > 0) return new Set(initialCollapsedKeys);
+      if (initMode === 'top') return new Set(collectParentKeys(summary?.buckets ?? []));
+      return new Set();
+    }),
+  );
+
+  const breakdownOpen = $derived(breakdownMode !== 'closed');
 
   const activeRange = $derived(summary?.range ?? range);
   const retentionDays = $derived(summary?.retention_days ?? 30);
@@ -57,8 +87,28 @@
     flattenTelemetryBuckets(summary?.buckets ?? [], collapsedKeys).map((row) => ({
       ...row,
       isLocal: isLocalBucket(row.bucket),
+      costLabel: formatBucketCost(row.bucket),
+      costClass: bucketCostClass(row.bucket),
     })),
   );
+
+  const breakdownButtonLabel = $derived.by(() => {
+    if (breakdownMode === 'closed') return 'Breakdown: Closed ▸';
+    if (breakdownMode === 'top') return 'Breakdown: Harnesses Only ▾';
+    return 'Breakdown: All Expanded ▾';
+  });
+
+  function cycleBreakdownMode(): void {
+    if (breakdownMode === 'closed') {
+      breakdownMode = 'top';
+      collapsedKeys = new Set(collectParentKeys(summary?.buckets ?? []));
+    } else if (breakdownMode === 'top') {
+      breakdownMode = 'all';
+      collapsedKeys = new Set();
+    } else {
+      breakdownMode = 'closed';
+    }
+  }
 
   function toggleRow(rowKey: string): void {
     const next = new Set(collapsedKeys);
@@ -71,7 +121,23 @@
   }
 
   function isLocalBucket(bucket: TelemetryUsageBucket): boolean {
-    return bucket.lane === 'local' || bucket.cost_usd <= 0;
+    return bucket.lane === 'local';
+  }
+
+  function formatBucketCost(bucket: TelemetryUsageBucket): string {
+    if (bucket.lane === 'local') return 'local';
+    if (bucket.cost_usd > 0) return fmtCostUsd(bucket.cost_usd);
+    if (bucket.lane === 'cloud' || bucket.lane === 'mixed') return 'plan';
+    return '—';
+  }
+
+  function bucketCostClass(bucket: TelemetryUsageBucket): string {
+    if (bucket.lane === 'local') return 'text-emerald-700 dark:text-emerald-400';
+    if (bucket.cost_usd > 0) return 'text-amber-700 dark:text-amber-300';
+    if (bucket.lane === 'cloud' || bucket.lane === 'mixed') {
+      return 'text-sky-700 dark:text-sky-300';
+    }
+    return 'text-slate-500 dark:text-slate-400';
   }
 
   function laneBadgeClass(lane: TelemetryUsageBucket['lane']): string {
@@ -120,15 +186,6 @@
           </button>
         {/each}
       </div>
-
-      <button
-        type="button"
-        onclick={() => (breakdownOpen = !breakdownOpen)}
-        aria-expanded={breakdownOpen}
-        class="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:bg-slate-800"
-      >
-        {breakdownOpen ? 'Hide Breakdown ▲' : 'Show Breakdown ▾'}
-      </button>
     </div>
   </div>
 
@@ -186,6 +243,22 @@
           {localPct} local turns ($0.00)
         </div>
       </div>
+    </div>
+
+    <!-- Tri-State Breakdown Bar (directly adjacent to the breakdown table) -->
+    <div class="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 bg-slate-50/70 px-4 py-2 dark:border-slate-800 dark:bg-slate-950/50">
+      <button
+        type="button"
+        onclick={cycleBreakdownMode}
+        aria-expanded={breakdownOpen}
+        title="Click to cycle: Closed → Harnesses Only → All Expanded"
+        class="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+      >
+        <span>{breakdownButtonLabel}</span>
+      </button>
+      <span class="text-[11px] text-slate-500 dark:text-slate-400">
+        {(summary?.buckets ?? []).length} harnesses · click to cycle (closed → top level → all)
+      </span>
     </div>
 
     <!-- Collapsible Hierarchical Harness -> Model -> Agent Table -->
@@ -285,11 +358,12 @@
                   {row.bucket.avg_duration_ms !== null ? fmtDuration(row.bucket.avg_duration_ms / 1000) : '—'}
                 </div>
                 <div
-                  class="text-right font-mono tabular-nums {row.isLocal
-                    ? 'text-emerald-700 dark:text-emerald-400'
-                    : 'text-amber-700 dark:text-amber-300'}"
+                  class="text-right font-mono tabular-nums {row.costClass}"
+                  title={row.costLabel === 'plan'
+                    ? 'Cloud subscription / quota (no metered API bill)'
+                    : undefined}
                 >
-                  {row.isLocal ? 'local' : fmtCostUsd(row.bucket.cost_usd)}
+                  {row.costLabel}
                 </div>
               </div>
             {/each}
