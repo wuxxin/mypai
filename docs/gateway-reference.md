@@ -1,36 +1,35 @@
 # Principal Gateway Reference (`:22085`)
 
-Pure reference tables and formatting contracts for `mypai-principal-gateway` (`127.0.0.1:22085`). For architecture, Track 2 routing, `NamedSessionManager`, Turn Telemetry, Work Board orchestration, Desktop Bridge, and Control Plane UI design, see [Principal Gateway](principal-gateway.md).
+Pure reference tables and formatting contracts for `mypai-gateway` (`127.0.0.1:22085`, `bin/mypai-gateway` — replaces retired `bin/mypai-principal-gateway`). For architecture, `DecisionEngine`, `HitlBridge`, `NamedSessionManager`, Turn Telemetry, Work Board orchestration, Desktop Bridge, and Control Plane UI design, see [Principal Gateway](principal-gateway.md) and [Naming & Contracts SSOT](naming-and-contracts.md).
 
 ---
 
-## 1. CLI Helpers (`bin/principal-*`, `bin/workflow-*`, `bin/board-stage`, `bin/lifeos-signal-harvest`)
+## 1. CLI Helpers (`bin/principal-*`, `bin/local-pim`, `bin/board-stage`, `bin/lifeos-signal-harvest`)
 
-All gateway CLIs read `PRINCIPAL_GATEWAY_URL` (default `http://127.0.0.1:22085`) and `PRINCIPAL_GATEWAY_TOKEN` from the environment, default `--source` to `$MYPAI_CALLER_SOURCE`, and forward first-class session attribution (`--session-id` / `--session-title` / `--session-name` or `MYPAI_SESSION_ID` / `MYPAI_SESSION_TITLE`) via top-level JSON fields and headers:
+All gateway CLIs read `PRINCIPAL_GATEWAY_URL` (default `http://127.0.0.1:22085`) and `PRINCIPAL_GATEWAY_TOKEN` from the environment, default `--source` to `$MYPAI_CALLER_SOURCE`, and forward first-class session attribution (`--session-id` / `--session-title` / `--session-name` or `MYPAI_SESSION_ID` / `MYPAI_SESSION_TITLE`) via top-level JSON fields and headers. *(Retired & deleted in Phase 17: `bin/workflow-inform`, `bin/workflow-approval`, `bin/llm-judge`.)*
 
 | Binary | Role | Key Flags & Behavior |
 | :--- | :--- | :--- |
-| `bin/principal-inform` | Unified inform (`POST /v1/informs`) | Positional body / `--body` / `-f`/`--file` / stdin, `--title`, `--tier work_complete/alert/info`, `--urgency low/normal/urgent`, `--field K=V`, `--target-channel auto/messenger/desktop`, `--unread-timeout-seconds`, `--attachment`, `--voice-text` + `--voice`, `--session-id`/`--session-title`/`--session-name`, `-k`/`--idempotency-key` |
-| `bin/principal-approval` | Approval request (`POST /v1/approvals`) | `--title` (required), `--summary` / `-f`/`--file`, `--risk normal/high`, `--urgency low/normal/urgent`, `--mode wait/async`, `--target-channel`, `--ttl-seconds`/`--ttl`, `--callback-url`, `--tool-call-id`, `--parent-tool-call-id`, `--plan-file-path`, `--session-id`/`--session-title`/`--session-name`, `-k`/`--idempotency-key`; exits `0` on `approved`, `3` on non-approved `wait` |
-| `bin/principal-ask` | Structured or free-text ask (`POST /v1/asks`) | `-q`/`--question` / `-f`/`--file`, repeatable `-o`/`--option`, `--multi`, `--free-text`, `--default`, `--urgency low/normal/urgent`, `--mode wait/async`, `--target-channel`, `--ttl-seconds`/`--ttl`, `--session-id`/`--session-title`/`--session-name`, `-k`/`--idempotency-key` |
+| `bin/principal-inform` | Unified inform (`POST /v1/informs`) | Positional body / `--body` / `-f`/`--file` / stdin, `--title`, `--tier work_complete/alert/info`, `--urgency low/normal/urgent`, `--field K=V`, `--target-channel auto/messenger/desktop`, `--unread-timeout-seconds`, `--attachment`, `--voice-text` + `--voice`, `--from-dagu --step NAME [--dag DAG] [--run-id ID]`, `--session-id`/`--session-title`/`--session-name`, `-k`/`--idempotency-key` |
+| `bin/principal-approval` | Approval request (`POST /v1/approvals`) | `--title` (required), `--summary` / `-f`/`--file`, `--risk normal/high`, `--urgency low/normal/urgent`, `--mode wait/async` (defaults to `async` with `--from-dagu`), `--target-channel`, `--ttl-seconds`/`--ttl`, `--callback-url`, `--from-dagu --step NAME [--dag DAG] [--run-id ID]`, `--tool-call-id`, `--parent-tool-call-id`, `--plan-file-path`, `--session-id`/`--session-title`/`--session-name`, `-k`/`--idempotency-key`; exits `0` on `approved`, `3` on non-approved `wait` |
+| `bin/principal-ask` | Structured or free-text ask (`POST /v1/asks`) | `-q`/`--question` / `-f`/`--file`, repeatable `-o`/`--option`, `--multi`, `--free-text`, `--default`, `--urgency low/normal/urgent`, `--mode wait/async`, `--target-channel`, `--ttl-seconds`/`--ttl`, `--from-dagu --step NAME [--dag DAG] [--run-id ID]`, `--session-id`/`--session-title`/`--session-name`, `-k`/`--idempotency-key` |
 | `bin/principal-chat` | Multi-surface terminal `principal-chat` REPL (`GET/POST /v1/chat/turns`, `GET /v1/chat/stream`) | Interactive REPL or `--once "msg"`, `--inform-id`, `--attach`, `--mode prompt/steer/follow_up`, `--history N` |
-| `bin/workflow-inform` | Engine-neutral workflow wrapper over `principal-inform` | Sets `MYPAI_CALLER_SOURCE="$$/workflow"`, `MYPAI_CALLER_TYPE=workflow`, `MYPAI_SESSION_ID=workflow:${DAG_NAME}:${DAG_RUN_ID}`, `MYPAI_SESSION_TITLE=${DAG_NAME} (${step})`, `--source workflow:${DAG_NAME}`, `--idempotency-key workflow:${DAG_NAME}:${DAG_RUN_ID}:${step}`, and `--field Run=${DAG_RUN_ID}` when `--title` is set (`--step`, `--dag`, `--run-id`) |
-| `bin/workflow-approval` | Engine-neutral workflow wrapper over `principal-approval` | Sets `MYPAI_CALLER_SOURCE="$$/workflow"`, `MYPAI_CALLER_TYPE=workflow`, `MYPAI_SESSION_ID=workflow:${DAG_NAME}:${DAG_RUN_ID}`, `MYPAI_SESSION_TITLE=${DAG_NAME} (${step_name})`, `--mode async`, `--ttl 3600`, `--source workflow:${DAG_NAME}`, `--idempotency-key workflow:${DAG_NAME}:${DAG_RUN_ID}:${step}`, and preserves `--callback-url dagu://${DAG_NAME}/${DAG_RUN_ID}/${step}` (`--step`, `--risk`, `--ttl`) |
-| `bin/board-stage` | Typed CLI for all 8 Work Board stage DAGs + `daily-digest` | Subcommands: `authorize`, `complete`, `intake`, `plan`, `build`, `verify-deterministic`, `verify-audit`, `ship`, `list-ideas` (eliminates raw `curl`/`jq` glue in stage YAML) |
+| `bin/principal-mood` | Zero-LLM Mood Review trigger (`POST /v1/mood/reviews/trigger`) | `trigger` subcommand used by `morning-review.yaml` and `evening-review.yaml` (reads optional recap markdown from stdin) |
+| `bin/local-pim` | Strictly read-only local PIM CLI | `status`, `snapshot`, `cal`, `mail`, `contacts`, `sync`, and `recap --style compact\|detailed --mail-limit N` (0 LLM) |
+| `bin/board-stage` | Typed CLI for Work Board root & stage DAGs + `daily-digest` | Subcommands: `authorize`, `complete` (`--error-class`, `--error-file`), `stage-hitl`, `intake`, `plan`, `build`, `verify-deterministic`, `verify-audit`, `ship`, `list-ideas` |
 | `bin/render-diff-html` | Offline `Diff2HtmlUI` renderer (`tools/diff-renderer/`) | Renders unified `changes.patch` into self-contained `diff.html` (`--title`, `--output`) |
 | `bin/lifeos-signal-harvest` | Nightly Gateway signal harvester | Queries bounded 24h non-ephemeral events/done cards, writes `$LIFEOS_CWD/MEMORY/HARVEST/YYYY-MM-DD.md`, proposes `<= 3` `LOCAL` `Ideas` cards (`--dry-run` supported) |
 
 ```bash
-# Unified informs (tiers, structured fields, attachments, TTS voice notes)
+# Unified informs (tiers, structured fields, attachments, TTS voice notes, Dagu provenance)
 principal-inform "Index job finished cleanly."
 principal-inform --title "Nightly Backup" --tier work_complete --body "Completed in 14s" \
   --field "Host=workstation" --field "Snapshot=2026-12-17"
-principal-inform --voice-text "Build finished cleanly with all tests passing."
-workflow-inform --step summary --voice-text "Nightly pipeline completed."
+principal-inform --from-dagu --step summary --voice-text "Nightly pipeline completed."
 
 # Blocking or async principal approval
 principal-approval --title "Deploy config" --summary "Apply updated nginx rules" --risk high --ttl-seconds 300
-workflow-approval --step approve-impl --title "Implement plan" --summary "Review spec before cloud run"
+principal-approval --from-dagu --step approve-impl --title "Implement plan" --summary "Review spec before cloud run"
 
 # Structured choice or free-text question
 principal-ask -q "Target branch?" -o "main" -o "staging" --default "staging" --ttl-seconds 180
@@ -42,9 +41,9 @@ principal-chat --once "Summarize unread informs from this morning"
 
 ---
 
-## 2. `principal-mcp` (6 Stdio Tools)
+## 2. `principal-mcp` (15 Stdio Tools)
 
-`bin/principal-mcp` (`src/mypai/mcp/principal.py`) exposes 6 tools to `omp` and `agy`, defaulting `source` to `MYPAI_CALLER_SOURCE`, resolving top-level `session_id` / `session_title` / `session_name`, and failing fast (`exit 1`) when `AGY_EPHEMERAL=1` to prevent recursion in ephemeral/workflow workers:
+`bin/principal-mcp` (`src/mypai/mcp/principal.py`) exposes 15 tools to `omp` and `agy` (6 Human I/O + 7 Work Board + 2 `admin`-only System Ops), defaulting `source` to `MYPAI_CALLER_SOURCE`, resolving top-level `session_id` / `session_title` / `session_name`, and failing fast (`exit 1`) when `AGY_EPHEMERAL=1`. See [MCP Servers](mcp-servers.md#principal-principal-mcp-15-tools) for the complete Work Board & System Ops tool table.
 
 | Tool | Role | Key Parameters |
 | :--- | :--- | :--- |
@@ -109,8 +108,12 @@ principal-chat --once "Summarize unread informs from this morning"
 | `GET/POST /ui/board/cards` | UI Cookie (+ CSRF/Origin on POST) | Lists board cards (`?status=&privacy_scope=&limit=`) or creates new Work Board card (`200` / `201` / `401` / `403` / `422`) |
 | `GET/PATCH/DELETE /ui/board/cards/{card_id}` | UI Cookie (+ CSRF/Origin on write) | Reads, edits, or deletes a Work Board card (`WK-<uuidv7>` or `WK-xxxx` handle) |
 | `POST /ui/board/reorder` | UI Cookie + CSRF + Origin | Re-assigns backlog priority (`{ordered_ids: [...]}`) |
-| `POST /ui/board/cards/{card_id}/{action}` | UI Cookie + CSRF + Origin | Dispatches principal board transitions: `promote`, `approve-plan`, `ship`, `request-changes` (`adjust/extend/replan`), `replan`, `park` (Work-Board card status), `resume` |
-| `GET /ui/board/cards/{card_id}/evidence/{pack_id}/diff.html` | UI Cookie | `validate_board_artifact_dir()` root-containment-guarded (`403` on traversal/out-of-root/symlink escape) offline `Diff2HtmlUI` bundle served with `X-Frame-Options: SAMEORIGIN` and opaque-origin `Content-Security-Policy: sandbox allow-scripts; default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; frame-ancestors 'self';` (`200` / `401` / `403` / `404`) |
+| `POST /ui/board/cards/{card_id}/{action}` | UI Cookie + CSRF + Origin | Dispatches principal board transitions: `promote`, `approve-plan`, `ship`, `request-changes` (`needs_plan_approval`, `planned`, `review`; `adjust/extend/replan`), `replan`, `park`, `resume`, `privacy-scope` *(retired `/routing` deleted)* |
+| `POST /ui/board/cards/{card_id}/merge` | UI Cookie + CSRF + Origin | Atomic same-lane merge (`{"source_id": "WK-..."}` → target `card_id`; `409` on `private_required → non_private` or active/cross-lane) |
+| `GET /ui/board/cards/{card_id}/plan` | UI Cookie | Read-only structured `PL-*` plan artifact JSON & summary (`200` / `401` / `404`) |
+| `GET /ui/board/cards/{card_id}/artifacts` & `/{name:path}` | UI Cookie | Symlink-contained stage artifact listing and read (`plan`, `evidence`, `lifeos-review-prove.txt`, `diff.html`; `403` on escape) |
+| `GET /ui/board/cards/{card_id}/run` | UI Cookie | Strictly read-only live Dagu run status, step list, and step log tail (zero mutate controls) |
+| `GET /ui/board/cards/{card_id}/evidence/{pack_id}/diff.html` | UI Cookie | `validate_board_artifact_dir()` root-containment-guarded (`403` on traversal/out-of-root/symlink escape) offline `Diff2HtmlUI` bundle served with `X-Frame-Options: SAMEORIGIN` and opaque-origin CSP (`200` / `401` / `403` / `404`) |
 | `GET /dagu` | UI Cookie | `307` redirect to `/dagu/` (`303` → `/ui/login?next=/dagu/` for browser HTML, `401` otherwise) |
 | `ANY /dagu/{path:path}` | UI Cookie (+ Origin on writes) | Authenticated pass-through reverse proxy to `127.0.0.1:22080/dagu/*` injecting `Authorization: Basic` server-side, stripping gateway `Cookie` and upstream `WWW-Authenticate`, and streaming SSE cleanly |
 | `POST /v1/ui/tickets` | **Bridge `callback.token`** | Mints 30 s single-use launch URL (`http://127.0.0.1:22085/ui/auth?ticket=...`); rejects `PRINCIPAL_GATEWAY_TOKEN` with `403` (`200` / `400` / `403` / `404` / `503`) |
@@ -134,15 +137,21 @@ principal-chat --once "Summarize unread informs from this morning"
 | `POST /v1/board/cards/{card_id}/promote` | Bearer | Promotes `ideas -> backlog` with optional `privacy_scope`/priority (`private_required -> non_private` requires `actor="principal"` + `confirm_downgrade=true`; `200` / `403` / `409`) |
 | `POST /v1/board/cards/{card_id}/approve-plan` | Bearer | Sets `plan_approved=TRUE` on `planned` card and wakes dispatcher (`200` / `404` / `409`) |
 | `POST /v1/board/cards/{card_id}/ship` | Bearer | Mints `AP-<uuidv7>` `approval_id`, transitions `review -> approved_to_ship`, wakes `ship-serial` (`200` / `404` / `409`) |
-| `POST /v1/board/cards/{card_id}/request-changes` | Bearer | Records structured revision (`kind: adjust/extend/replan`, `feedback`, `skip_replan`) in `revisions_json`, increments `revision_count`, and routes `review -> planned/backlog` (`200` / `409`) |
+| `POST /v1/board/cards/{card_id}/request-changes` | Bearer | Enabled on `needs_plan_approval`, `planned`, and `review`; records revision feedback (`adjust/extend/replan`) and drives Dagu `human.task` `push_back` when waiting (`200` / `409`) |
+| `POST /v1/board/cards/{card_id}/privacy-scope` | Bearer | Canonical privacy-scope update route *(retired alias `/routing` deleted)* (`200` / `403` / `409`) |
+| `POST /v1/board/cards/{card_id}/merge` | Bearer | Atomic same-lane merge (`{"source_id": "WK-..."}` → target `card_id`; `409` on `private_required → non_private` or active/cross-lane; `200` / `404` / `409`) |
+| `GET /v1/board/cards/{card_id}/plan` | Bearer | Read-only structured `PL-*` plan artifact JSON & summary (`200` / `404`) |
+| `GET /v1/board/cards/{card_id}/artifacts` & `/{name:path}` | Bearer | Symlink-contained stage artifact listing and read (`403` on traversal/symlink escape; `200` / `403` / `404`) |
+| `GET /v1/board/cards/{card_id}/run` | Bearer | Strictly read-only live Dagu run status, step list, and step log tail (zero mutate controls; `200` / `404`) |
+| `GET /v1/board/cards/{card_id}/evidence/{pack_id}/diff.html` | Bearer | `/v1` parity with `/ui` root-containment-guarded offline `Diff2HtmlUI` bundle (`200` / `403` / `404`) |
 | `POST /v1/board/cards/{card_id}/replan` | Bearer | Clears `plan_approved` and returns `review/planned -> backlog` (`200` / `409`) |
 | `POST /v1/board/cards/{card_id}/park` | Bearer | Sets Work-Board card `parked` status (`reason: someday/blocked/paused-in-review`), stores `resume_status`, frees WIP slot (`200` / `409`) |
 | `POST /v1/board/cards/{card_id}/resume` | Bearer | Restores Work-Board card from `parked` status to `resume_status` (or `backlog`) and wakes dispatcher (`200` / `409`) |
 | `GET /v1/board/cards/{card_id}/evidence` | Bearer | Lists Evidence Packs (`EP-<uuidv7>`, including `validity_json`) for card (`200` / `404`) |
 | `GET /v1/board/cards/{card_id}/evidence/{pack_id}` | Bearer | Fetches single Evidence Pack (`200` / `404`) |
-| `GET /v1/board/cards/{card_id}/events` | Bearer | Lists append-only `board_events` audit entries for card (`200` / `404`) |
+| `GET /v1/board/cards/{card_id}/events` | Bearer | Lists append-only `board_events` audit entries (`error_class`, `stage`, `actor`) for card (`200` / `404`) |
 | `POST /internal/board/cards/{card_id}/authorize-stage` | Bearer + Proof-of-Dispatch | Verifies `stage_routes[stage].lane`, `active_dagu_run_id`, stage status, and stage token inside Postgres; returns `{ok: true, card, work_root}` (`200` / `403` / `409` / `422`) |
-| `POST /internal/board/cards/{card_id}/stage-complete` | Bearer + Proof-of-Dispatch | Atomically advances stage state, clears `active_dagu_run_id`, records `board_evidence_packs`/`board_events`, runs synchronous Local LifeOS Validity Gate on `verify`, sends gate inform, wakes dispatcher (`200` / `403` / `409` / `422`) |
+| `POST /internal/board/cards/{card_id}/stage-complete` | Bearer + Proof-of-Dispatch | Atomically advances stage state, runs the 6-class error router on failures, clears `active_dagu_run_id`, records `board_evidence_packs`/`board_events`, wakes dispatcher (`200` / `403` / `409` / `422`) |
 | `GET /v1/mypai` | Bearer | Proxies `mypai-desktop-bridge` `GET /v1/mypai` (`?target=mypai/local-inference/all`; units, slices, timers; `200` / `503`) |
 | `GET /v1/proc` | Bearer | Proxies `mypai-desktop-bridge` `GET /v1/proc` (`?slice=mypai/local-inference/all`; cgroup process trees; `200` / `503`) |
 | `GET /v1/inference-host` | Bearer | Proxies `mypai-desktop-bridge` `GET /v1/inference-host` (pure-`sysfs` GPU VRAM/temp/busy + S3 sleep hook status; `200` / `503`) |
@@ -211,7 +220,8 @@ principal-chat --once "Summarize unread informs from this morning"
 | `/board promote <id> [private_required/non_private]` | Promotes `ideas -> backlog` (passing `non_private` confirms `private_required -> non_private` downgrade as principal) |
 | `/board ok <id>` | Approves a high-risk plan (`plan_approved=TRUE`) and wakes the dispatcher |
 | `/board ship <id>` | Approves `review -> approved_to_ship` (`AP-<uuidv7>`) and wakes `ship-serial` |
-| `/board changes <id> <feedback...>` | Records `adjust` review feedback and returns `review -> planned` reusing the existing worktree/branch |
+| `/board changes <id> <feedback...>` | Records revision feedback and drives `human.task` `push_back` (on `needs_plan_approval`, `planned`, or `review`) |
+| `/board merge <source_id> <target_id>` | Atomically merges `source_id` (`WK-y`) into `target_id` (`WK-x`) in the same non-active lane (`409` on `private_required → non_private`) |
 | `/board park <id> [someday/blocked/paused-in-review]` | Moves Work-Board card to `parked` status and immediately frees its WIP slot |
 | `/board resume <id>` | Resumes Work-Board card from `parked` status to `resume_status` (or `backlog`) |
 | `/approve <handle/AP-ID> [note]` | Resolves pending approval (shorthand `/approve 75` or `/approve AP-75`) with optional trailing `note`; prints status + Dagu URL if already finalized |
@@ -246,7 +256,7 @@ principal-chat --once "Summarize unread informs from this morning"
 
 ## 5. PostgreSQL Schema (`:5432`, `mypai_gateway`) & `config/gateway.yml` `mood:` Block
 
-`GatewayDatabase` (`src/mypai/gateway/db.py`) manages an `asyncpg` pool (`min_size=2`, `max_size=10`), applies migrations `001`–`014` idempotently (`schema_migrations`), and listens on `LISTEN request_resolved`:
+`GatewayDatabase` (`src/mypai/gateway/db.py`) manages an `asyncpg` pool (`min_size=2`, `max_size=10`), applies migrations `001`–`015` idempotently (`schema_migrations`), and listens on `LISTEN request_resolved`:
 
 | Migration / Table | Role & Key Columns |
 | :--- | :--- |
@@ -264,6 +274,7 @@ principal-chat --once "Summarize unread informs from this morning"
 | `012_phase12_legacy_drops.sql` | Idempotently drops remaining Phase 7–11 legacy columns and constraints |
 | `013_phase13_validity_calibration.sql` | Adds `principal_outcome` (`shipped/adjusted/extended/replanned/parked`) and `principal_decided_at` on `board_evidence_packs` with partial calibration index for Validity Gate shadow precision tracking |
 | `014_phase16_mood_reviews.sql` → `mood_reviews` | Zero-LLM Mood Review drafts (`MR-<uuidv7>`, `kind`: `evening/morning`, `status`: `active/completed/cancelled/expired`, `journal_day`, `answers_json`, `notes_json`, `session_note`, `habits_json`, `signal_poll_ts`, `signal_header_ts`, `signal_step`, `recap_markdown`, `mood_md_row`, `source`, `expires_at` 12h TTL); partial unique index `uq_mood_reviews_active_kind` allows concurrent active `evening` + `morning` reviews |
+| `015_phase17_board_reliability_and_hitl.sql` | Adds `board_cards` reliability/HITL/merge columns (`error_class`, `error_detail`, `infra_retry_count`, `backoff_until`, `stage_started_at`, `dagu_pipeline_run_id`, `dagu_hitl_step`, `dagu_hitl_attempt_id`, `merged_from_ids`), `board_events` (`error_class`, `stage`, `actor`), `workflow_failure_cooldowns`, and `decision_audit` |
 
 `config/gateway.yml` configures Mood Review under `mood:`:
 

@@ -66,7 +66,7 @@ Ask the Antigravity agent to run, and report raw results:
 
 ## Part 2: Mesh Visibility, Unified CLIs & Mount Isolation
 
-1. `peers:list_peers` shows the `antigravity-bridge` caller, the terminal `lifeos`, `session:principal-chat` (state `idle`), and any running Dagu step with `actable: false`. (`peer-controller` is stateless one-shot and does **not** appear as a persistent `session:peer-controller` entry.)
+1. `peers:list_peers` shows the `antigravity-bridge` caller, the terminal `lifeos`, and `session:principal-chat` / `session:lifeos-ops` (state `idle`). *(Phase 17 deleted `dagu:*`, `spawn_peer`, and `run_once` from `peers-mcp`; inspect Dagu runs via `workflow:dagu_read`.)*
 2. **`omp-call` / `agy-call` & `--cloud --lifeos` rejection:**
 
    - `omp-call --cloud --lifeos -p "test"` fails closed immediately with a clear error (never mounts `lifeos` on a cloud backend).
@@ -112,12 +112,12 @@ Three sub-tests, each must report `outcome: "woken"` or an equivalent delivered 
 
 ## Part 6: Scheduled & On-Demand Dagu Workflows
 
-1. Run `multimodal-ingest` via `workflow:dagu_execute` (`start`) against a sample document/audio under `~/agent-shared/` (`local-media extract|transcribe` → `llm-call --local` → `workflow-inform`) and confirm `succeeded` with clickable `http://127.0.0.1:22080/dagu/...` link and `peers:list_peers` showing the active step as `actable: false` while running.
+1. Run `multimodal-ingest` via `workflow:dagu_execute` (`start`) against a sample document/audio under `~/agent-shared/` (`local-media extract|transcribe` → `llm-call --local` → `principal-inform --from-dagu`) and confirm `succeeded` with clickable `http://127.0.0.1:22080/dagu/...` link and live visibility via `workflow:dagu_watch`.
 2. Verify `daily-digest` and `lifeos-*` crons execute on their assigned queues (`cron-local` on `mypai-dagu-cron` vs `exec-local` on `mypai-dagu-local`) without cron starvation behind heavy local LLM runs.
 
 ## Part 7: Peer Controller and Routing
 
-1. `peer-controller` (stateless one-shot `omp-call --local --lifeos --ephemeral`, `timeout_seconds: 30`) returns strict JSON verdicts: auto-approve, rule-backed `ask` (`cited_rule` + `answer`), `escalate_high_risk`.
+1. `DecisionEngine` `policy-judge` (stateless one-shot `omp-call --local --lifeos --ephemeral`, `timeout_seconds: 30`) returns strict JSON verdicts: `approve`, rule-backed `ask` (`cited_rule` + `answer`), `escalate_human`, `escalate_high_risk`.
 2. `HIGH-RISK` bypasses the controller and goes straight to the principal.
 3. Controller unavailable → 30 s fail-safe escalates to the principal.
 
@@ -161,7 +161,7 @@ Use two disposable git repositories under `scratch/` (e.g., `scratch/e2e-board-l
 
 1. **4-manifest confinement & `syncthing` `persistent_home`:** Run `sandbox-ctl render <manifest>` for all 4 manifests (`mypai`, `signal`, `syncthing`, `local-inference`), verify zero real-`$HOME` config/state bind mounts (`syncthing` uses `~/.local/sandbox/syncthing/.config/syncthing` and `.local/state/syncthing`), verify `ROCR_VISIBLE_DEVICES=""` / `HIP_VISIBLE_DEVICES=""` keep `local-tiny` at `0 MiB` dGPU VRAM (`local-stt` runs on CPU via `sherpa-stt-ctl`), and confirm zero `submodules/agents-shared` references remain.
 2. **Strata `v0.2.36.1` + S3 sleep hook:** Verify `strata --version` (`0.2.36.1`), `strata-sleep-hook status` green, `GET /v1/inference-host` returns pure-`sysfs` dGPU + iGPU VRAM/temps and S3 hook metadata, and host suspend/resume reclaims Strata VRAM cleanly via `/run/user/<uid>/local-inference/strata-reclaimed`.
-3. **iGPU `Nanbeige4.3-3B` (`:20081`) & `bin/llm-judge`:** Run `llm-judge --criterion "Reply is valid JSON" --input '{"ok":true}'`, verify deterministic `{verdict, confidence, reason, details}` output via `nanbeige4.3-3b` without touching dGPU Strata `:20080`.
+3. **iGPU logical `tiny` (`:20081`) & `llm-call --json-schema`:** Run `llm-call --local --role tiny --json-schema '{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}' -p '{"ok":true}'`, verify deterministic JSON output via logical alias `tiny` (`X-MyPAI-Resolved-Model` header populated) without touching dGPU Strata `:20080`. *(Phase 17 retired `bin/llm-judge`.)*
 4. **DE/EN Voice routing (`sherpa-stt-ctl` + `kokoro-onnx`):** Transcribe short DE and EN clips via `:21080/v1/audio/transcriptions` (`CPU` `sherpa-stt-ctl`) and synthesize DE (`df_victoria`) and EN (`af_heart`) `wav`/`mp3`/`opus` via `:21080/v1/audio/speech`.
 5. **Zero-polling SSE & UI polish:** Open `:21080/ui` (verify default `Off (Manual)` and live in-place Chart.js update on `/v1/events`), open `:22085/ui` (`Processes` `All | MyPAI | Inference` and `Inference` tab with `include_host=1` active-tab guard, `#badge-board` active+awaiting count, `Review` button on board-gate Information cards, `/ui#triage` deep link from GNOME Status Pad `Attention`, and automatic SSE reconnect / `visibilitychange` resync).
 6. **`/system upgrade local-inference` & `all`:** Trigger `/system upgrade local-inference` (or `all`) via Gateway (`X-MyPAI-Peers-Role: admin`), approve `HIGH-RISK`, and verify detached `sandbox-ctl scriptcopy` → `install` → restart completes cleanly.
@@ -201,7 +201,7 @@ Use two disposable git repositories under `scratch/` (e.g., `scratch/e2e-board-l
 6. **`peers-mcp` `session:lifeos-ops`, `[peer:<caller>]`, async `202` `turn_id` & `local-tiny` `--jinja` fix:**
 
    - Call `peers:send_peer` to `session:lifeos-ops` (e.g., querying `LIFEOS_CONFIG.toml` or `local-pim status`) and verify Gateway prepends `[peer:<caller>]` server-side; on a turn exceeding `timeout_seconds`, verify `POST /v1/sessions/{name}/send` returns HTTP **`202 Accepted`** + `turn_id` (`TN-<uuidv7>`) without HTTP `502` or wedging RPC, and `read_inbox` / `GET /v1/sessions/lifeos-ops/turns/{turn_id}` retrieves the completed reply.
-   - Query `local-tiny` (`:20081`, `--jinja --reasoning-format deepseek --reasoning auto --reasoning-budget 0`) directly and via `chat.summary_model: nanbeige4.3-3b`: confirm zero `<think>` leakage in plain-text summaries (`<5–10 s` latency) and optional per-request bounded `reasoning_budget` via `llm-judge` / `local-router`.
+   - Query `local-tiny` (`:20081`, `--jinja --reasoning-format deepseek --reasoning auto --reasoning-budget 0`) directly and via `chat.summary_model: tiny`: confirm zero `<think>` leakage in plain-text summaries (`<5–10 s` latency) and optional per-request bounded `reasoning_budget` via `local-router`.
 
 7. **LifeOS v10 hygiene, security & PIM DAG runs:**
 
@@ -294,7 +294,7 @@ Use two disposable git repositories under `scratch/` (e.g., `scratch/e2e-board-l
 5. **Closed-Loop Ideas Rejection Feedback, Zed FIM & Working-Spec Envelope:**
 
    - Run `lifeos-signal-harvest --dry-run` (local) and verify `## Open Ideas Backlog (Active)`, `## Recently Dismissed / Rejected Ideas (Negative Signal)`, and advisory stale ideas render cleanly with zero mutations to existing Board cards.
-   - Replay Zed's FIM payload (`POST http://127.0.0.1:21080/v1/completions`, `model: qwen2.5-coder-fim`) and verify `HTTP 200` on `:20083` (`0 MiB` dGPU).
+   - Replay Zed's FIM payload (`POST http://127.0.0.1:21080/v1/completions`, `model: fim`) and verify `HTTP 200` on `:20083` (`0 MiB` dGPU) with `X-MyPAI-Resolved-Model`.
    - Run `python3 tools/benchmarks/bench_working_spec.py --mode live` and confirm context tiers, parallel contention (`0.0 MiB` dGPU delta, iGPU UMA within `8,192 MiB`), and queue envelope stay within the baseline in [Host Topology](host-topology.md#working-specification-performance-envelope).
 
 6. **Clean Isolated CI Parity & Monotonic SemVer `mypai-git` Release:**
@@ -318,11 +318,45 @@ Use two disposable git repositories under `scratch/` (e.g., `scratch/e2e-board-l
 
 3. **Interactive `agy` `Stop`-Hook Telemetry (`bin/agy-telemetry-hook`):**
 
-   - Complete an interactive `agy` turn (non-ephemeral) and confirm `gemini/config/hooks.json` fires `agy-telemetry-hook`, idempotently upserting `CL-<conversation_id>` (`source="agy:interactive"`, `caller_type="interactive"`, numeric `PLANNER_RESPONSE` token sums only) in `GET /v1/telemetry/turns` and `:22085/ui` → `Sessions` → `One-Offs`, while `AGY_EPHEMERAL=1` skips the hook so `agy-call --workflow` turns never double-count.
+   - Complete an interactive `agy` turn (non-ephemeral) and confirm `gemini/config/hooks.json` fires `agy-telemetry-hook`, idempotently upserting `CL-<conversation_id>` (`source="agy:interactive"`, `caller_type="interactive-gui"`, numeric `PLANNER_RESPONSE` token sums only) in `GET /v1/telemetry/turns` and `:22085/ui` → `Sessions` → `One-Offs`, while `AGY_EPHEMERAL=1` skips the hook so `agy-call --workflow` turns never double-count.
 
 4. **Local-Model 0-Churn Standard Conversational Efficiency Check:**
 
    - Send a standard conversational prompt on `principal-chat` (`principal-chat --once "..."` or Signal) and `omp-call --local --ephemeral -p "..."` and confirm a clean single-turn completion with **zero unnecessary tool calls, zero retries, and zero redundant `:21080` backend requests** (verified via `:21080/v1/usage` and `/v1/telemetry/turns`).
+
+## Part 17: Phase 17 E2E Battery (Logical Aliases, `DecisionEngine`, MCP Guards, Root HITL Pipeline & Work Board Reliability)
+
+1. **Logical Model-Class Aliases & `X-MyPAI-Resolved-Model`:**
+
+    - Call `local-router` (`:21080/v1/models` and `/v1/chat/completions`, `/v1/embeddings`, `/v1/completions`, `/v1/audio/transcriptions`, `/v1/audio/speech`) with logical aliases (`chat`, `tiny`, `embedding`, `fim`, `stt`, `tts`).
+    - Confirm every response sets `X-MyPAI-Resolved-Model` to the configured `physical_model` from `config/inference/router.yml` and stale physical aliases are rejected.
+
+2. **Consolidated CLIs (`agy-call --probe`, `principal-mood trigger`, `local-pim recap`, `principal-* --from-dagu`):**
+
+    - Run `agy-call --probe` and confirm fast `<15 s` liveness check (`exit 0` healthy; simulates `infra_unavailable` when unreachable).
+    - Run `principal-mood trigger` (via `morning-review.yaml` / `evening-review.yaml`) and `local-pim recap --style compact --mail-limit 10` (0 LLM).
+    - Run `principal-inform --from-dagu --step smoke` and confirm `workflow:*` provenance; verify retired binaries (`mypai-principal-gateway`, `workflow-inform`, `workflow-approval`, `llm-judge`) are absent from `~/.local/bin/`.
+
+3. **Unified `DecisionEngine` Safety Floor & Policy Modes (`decisions:` + `decision_audit`):**
+
+    - Submit a `risk_level="high"` request (e.g., `gateway_system_restart` / `gateway_system_upgrade`) and confirm the hard Python floor **never** auto-approves it (`human_only` or `advisory` only).
+    - Verify `session:lifeos-ops` `low`/`normal` requests route to `policy-judge` (`tool_agent`, read-only tools), `work-board-pipeline` `plan_review`/`ship_review` route to `review-judge` (`direct_llm`), and all verdicts persist in `decision_audit`.
+
+4. **`workflow-mcp` Role Gating & Cloud Privacy Guard:**
+
+    - Under `PEERS_ROLE=limited`, confirm `dagu_read`/`dagu_watch` succeed while `dagu_execute`/`dagu_change` are blocked; under `peer`, confirm `inline_spec` and `dagu_change` are blocked.
+    - From a cloud harness, confirm `inline_spec` / `dagu_change` payloads referencing `lifeos=true` or private paths (`agent-private`, `LIFEOS_CWD`, `USER/`, `MEMORY/`, `PIM/`) are rejected fail-closed.
+    - Confirm `AGY_EPHEMERAL=1` hard-disables `workflow-mcp`, `peers-mcp`, and `principal-mcp`.
+
+5. **Root `work-board-pipeline` `human.task` Gates, `hitl-smoke` & Bidirectional `HitlBridge`:**
+
+    - Trigger `hitl-smoke.yaml`, verify Gateway `HitlBridge` surfaces `review_gate`, push back with feedback (confirming rewind to `prepare_draft` with `DAG_PUSHBACK`), then approve to complete.
+    - Promote a real Work Board card into `work-board-pipeline` (`dagRunId = wb-<uuidv7>`), inspect `GET /{v1,ui}/board/cards/{id}/plan`, `GET /{v1,ui}/board/cards/{id}/artifacts`, and strictly read-only `GET /{v1,ui}/board/cards/{id}/run`, exercise plan-stage `request-changes` (via UI & Signal `/board changes <id> <feedback>` → `push_back` rewind to `plan`), and approve `ship_review` (with `advisory` notes) through `ship-serial`.
+
+6. **Same-Lane Merge (`y → x`), `409` Privacy Guard & Quiet Failure Notifications:**
+
+    - Merge two `ideas` cards via `POST /{v1,ui}/board/cards/{target_id}/merge` (`board_merge` / `/board merge <source> <target>`), confirming source hard-delete and `merged_from_ids` update; attempt `private_required → non_private` merge and confirm HTTP `409 Conflict`.
+    - Confirm simulated `verify_error` rewinds to `building` with `lifeos-review-prove.txt` + stderr excerpt and emits **zero** alert informs; confirm terminal `blocked` emits a single `normal` inform and repeated general DAG failures honor `notifications.workflows.failure_cooldown_seconds`.
 
 ## Recording Results
 

@@ -12,18 +12,18 @@ Utility, classification, summarization, and structured-JSON evaluation model for
 
 | Setting | Value |
 | :--- | :--- |
-| **Model & Alias** | `/data/public/machine-learning/models/text/Nanbeige4.3-3B-Q4_K_M.gguf` (`nanbeige4.3-3b`) |
+| **Model & Alias** | `/data/public/machine-learning/models/text/Nanbeige4.3-3B-Q4_K_M.gguf` (`physical_model` in `router.yml`) |
 | **Context & Slots** | `--ctx-size 16384 --parallel 2 --kv-unified --flash-attn on --cache-type-k q4_0 --cache-type-v q4_0` |
 | **Reasoning Control** | `--jinja --reasoning-format deepseek --reasoning auto --reasoning-budget 0` |
-| **Router Aliases** | `nanbeige4.3-3b`, `tiny`, `fast`, `nanbeige` (`config/inference/router.yml`) |
+| **Router Logical Alias** | `tiny` (`config/inference/router.yml`, returns `X-MyPAI-Resolved-Model`) |
 
 ### MyPAI Integrations & Why `--jinja` Is Mandatory
 
-- **`omp` utility roles:** `omp/agent/config.yml` assigns `tiny`, `commit`, `widget`, and `judge` to `llama.cpp/nanbeige4.3-3b`, offloading session titles, commit drafts, widgets, and `toolInterceptor` checks off Strata.
-- **Gateway & Work Board:** Powers `chat.summary_model` (`config/gateway.yml` warm idle summaries via `omp/agent/prompts/session-summary.md`), `intake-local` privacy classification (`private_required` vs `non_private` — 4/4 on edge cases), and `POST /v1/audio/dictations` transcript cleanup.
-- **CLI verdict helper:** `bin/llm-judge` (`src/mypai/cli/llm_judge.py`) runs structured JSON evaluations against `:20081` with optional bounded `--reasoning-budget`.
+- **`omp` utility roles:** `omp/agent/config.yml` assigns `tiny`, `commit`, `widget`, and `judge` to `llama.cpp/tiny`, offloading session titles, commit drafts, widgets, and `toolInterceptor` checks off Strata.
+- **Gateway & Work Board:** Powers `chat.summary_model: tiny` (`config/gateway.yml` warm idle summaries via `omp/agent/prompts/session-summary.md`), `intake-local` privacy classification (`private_required` vs `non_private` — 4/4 on edge cases), and `POST /v1/audio/dictations` transcript cleanup (`omp/agent/prompts/dictation-cleanup.md`).
+- **CLI structured JSON helper:** `bin/llm-call --local --role tiny --json-schema` runs structured JSON evaluations against `:21080` → `:20081` *(retired & deleted in Phase 17: `bin/llm-judge`)*.
 - **Zero-`<think>` fix (`--jinja` vs `--no-jinja`):** `--no-jinja` in `llama-server` forces `reasoning_format: "none"`, silently ignoring `--reasoning-budget 0` and leaking raw `<think>` blocks into `message.content`. Using `--jinja --reasoning-format deepseek --reasoning auto --reasoning-budget 0` yields clean zero-thinking completions by default while preserving `local-router` per-request `reasoning_budget` overrides.
-- **Security boundary:** On the 10-trap adversarial battery (`tools/benchmarks/bench_validity_traps.py`), `nanbeige4.3-3b` scores `3/10`, so `peer-controller` and the Work-Board Validity Gate remain pinned strictly to Strata `qwen3.8-flash-next` (`medium`). See [Validity Gate & Controller Evals](validity-gate-evals.md).
+- **Security boundary:** On the 10-trap adversarial battery (`tools/benchmarks/bench_validity_traps.py`), the 3B tiny model scores `3/10`, so `DecisionEngine` (`review-judge` and `policy-judge`) remains pinned strictly to logical alias `chat` (`medium` reasoning). See [DecisionEngine & Review Judge Evals](validity-gate-evals.md).
 
 ---
 
@@ -53,9 +53,9 @@ Dedicated Fill-in-the-Middle (FIM) code-completion server (`~1,475 MiB` total iG
 
 | Setting | Value |
 | :--- | :--- |
-| **Model & Alias** | `/data/public/machine-learning/models/completion/qwen2.5-coder-1.5b-instruct-q4_k_m.gguf` (`qwen2.5-coder-fim`) |
+| **Model & Alias** | `/data/public/machine-learning/models/completion/qwen2.5-coder-1.5b-instruct-q4_k_m.gguf` (`physical_model` in `router.yml`) |
 | **Context & Slots** | `--ctx-size 8192 --parallel 2 --kv-unified --flash-attn on --cache-type-k f16 --cache-type-v f16` |
-| **Router Endpoints** | `POST /v1/completions`, `POST /completion`, `POST /infill` on `:21080` (`fim`, `autocomplete`, `qwen2.5-coder-fim`, `qwen2.5-coder-1.5b`) |
+| **Router Endpoints** | `POST /v1/completions`, `POST /completion`, `POST /infill` on `:21080` (logical alias `fim`, returns `X-MyPAI-Resolved-Model`) |
 
 ### `f16` KV Cache Invariant (Why `q4_0` Is Disabled on `local-fim`)
 
@@ -70,10 +70,10 @@ python3 tools/benchmarks/bench_fim.py --models qwen2.5-coder-1.5b-q4_k_m
 # Smoke-check native /infill and OpenAI /v1/completions
 curl -sf http://127.0.0.1:21080/v1/completions \
   -H "Content-Type: application/json" -H "X-Client-Id: zed" \
-  -d '{"model":"qwen2.5-coder-fim","prompt":"<|fim_prefix|>def add(a, b):\n    return <|fim_suffix|>\n<|fim_middle|>","max_tokens":16}' | jq
+  -d '{"model":"fim","prompt":"<|fim_prefix|>def add(a, b):\n    return <|fim_suffix|>\n<|fim_middle|>","max_tokens":16}' | jq
 ```
 
-Merge `config/zed/settings.fim.json` into your host Zed `settings.json` (`"provider": "open_ai_compatible_api"`, `"api_url": "http://127.0.0.1:21080/v1/completions"`, `"model": "qwen2.5-coder-fim"`, `"prompt_format": "qwen"`, `"max_output_tokens": 128`) to drive eager FIM edit predictions locally through `local-router`.
+Merge `config/zed/settings.fim.json` into your host Zed `settings.json` (`"provider": "open_ai_compatible_api"`, `"api_url": "http://127.0.0.1:21080/v1/completions"`, `"model": "fim"`, `"prompt_format": "qwen"`, `"max_output_tokens": 128`) to drive eager FIM edit predictions locally through `local-router`.
 
 Zed `open_ai_compatible_api` notes:
 

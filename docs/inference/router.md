@@ -2,7 +2,7 @@
 
 `local-router` (`bin/local-router` → `src/mypai/inference/router.py`) is the single OpenAI-compatible inference gateway on `127.0.0.1:21080`, running inside the confined `local-inference` sandbox (`local-inference.yml`, `capabilities.hardware: false`, read-only `/data/public/machine-learning`).
 
-All MyPAI harnesses (`omp`, `lifeos`, `claude-shim`, `codex-shim`), Dagu workflows, `local-tools-mcp`, `local-media`, Zed (`config/zed/settings.fim.json`), and `mypai-principal-gateway` route local model, embedding, FIM, and voice requests through `:21080`.
+All MyPAI harnesses (`omp`, `lifeos`, `claude-shim`, `codex-shim`), Dagu workflows, `local-tools-mcp`, `local-media`, Zed (`config/zed/settings.fim.json`), and `mypai-gateway` route local model, embedding, FIM, and voice requests through `LOCAL_ROUTER_BASE_URL` (default `http://127.0.0.1:21080/v1`, falling back to `OPENAI_BASE_URL`; retired `LOCAL_ROUTER_URL` and `LLAMA_CPP_BASE_URL` are deleted).
 
 ---
 
@@ -10,8 +10,8 @@ All MyPAI harnesses (`omp`, `lifeos`, `claude-shim`, `codex-shim`), Dagu workflo
 
 `local-router` reads `~/.config/mypai/inference/router.yml` (deployed from `config/inference/router.yml` via `local-inference.yml` or `/usr/share/mypai/config/inference/router.yml` in system-package mode):
 
-- **Backends registry:** Declares `chat` (`:20080`), `tiny` (`:20081`), `embedding` (`:20082`), `fim` (`:20083`), `rerank` (`:20086`, `enabled: false`), `stt` (`:20090`), `tts` (`:20095`), and `image` (`:20100`, `enabled: false`) with primary/secondary aliases and per-backend timeouts.
-- **Voice defaults (`voice:`):** `default_language: en`, `auto_detect: true`, `de_voice: df_victoria`, `en_voice: af_heart`, `supported_formats: [wav, mp3, opus]`, `dictation_cleanup` (`nanbeige4.3-3b`, `15.0 s`), and `realtime` (`silero_vad.onnx`, `vad_threshold: 0.5`, `silence_ms: 600`, `16 kHz` in / `24 kHz` out).
+- **Logical model-class registry:** Every backend exposes strictly its capability-aligned logical alias (`chat` `:20080`, `tiny` `:20081`, `embedding` `:20082`, `fim` `:20083`, `rerank` `:20086` disabled, `stt` `:20090`, `tts` `:20095`, `image` `:20100` disabled) and keeps `physical_model:` solely for backend dispatch, telemetry DB logging, `/v1/status`, and response header **`X-MyPAI-Resolved-Model`**. *(Phase 17 deleted all stale physical aliases: `qwen3.6-35B-A3B`, `qwen3`, `qwen3.6-moe`, `qwen3.6`, `qwen2.5-coder-fim`, `qwen2.5-coder-1.5b`, `nanbeige`, `kokoro-tts`.)*
+- **Voice defaults (`voice:`):** `default_language: en`, `auto_detect: true`, `de_voice: df_victoria`, `en_voice: af_heart`, `supported_formats: [wav, mp3, opus]`, `dictation_cleanup` (`model: tiny`, `15.0 s`, prompt SSOT `omp/agent/prompts/dictation-cleanup.md`), and `realtime` (`silero_vad.onnx`, `vad_threshold: 0.5`, `silence_ms: 600`, `16 kHz` in / `24 kHz` out, prompt SSOT `omp/agent/prompts/voice-assistant.md`).
 - **Degraded resilience:** Missing expected backends never abort startup — `/health` reports `"status": "degraded"` with `expected`, `online`, and `missing` lists while a background poller probes every `60 s` and merges models automatically once available.
 
 ---
@@ -28,7 +28,7 @@ All MyPAI harnesses (`omp`, `lifeos`, `claude-shim`, `codex-shim`), Dagu workflo
 | `GET /v1/metrics` · `GET /metrics` | Prometheus metrics | `local_router_{calls_total,calls_active,client_cancel_total,tokens_total,cost_total,errors_total,service_online,degraded}` |
 | `GET /v1/props` · `POST /v1/{tokenize,detokenize}` | Engine inspection & tokenization | Excluded from usage billing metrics on `/props`; routes tokenize/detokenize by `model` |
 | `POST /v1/chat/completions` | `chat` (`:20080`) or `tiny` (`:20081`) | Supports `*-thinking` alias forcing `chat_template_kwargs.enable_thinking: true`, plus `tiny` per-request `reasoning_budget` passthrough |
-| `POST /v1/completions` · `POST /completion` | `fim` (`:20083`), `tiny` (`:20081`), or `chat` (`:20080`) | Resolves target backend by `model` (`qwen2.5-coder-fim` / `fim` → `:20083`) |
+| `POST /v1/completions` · `POST /completion` | `fim` (`:20083`), `tiny` (`:20081`), or `chat` (`:20080`) | Resolves target backend by logical alias (`fim` → `:20083`) and returns `X-MyPAI-Resolved-Model` |
 | `POST /infill` | `fim` (`:20083`) | Proxies native `llama.cpp` `/infill` payload directly to `local-fim` |
 | `POST /v1/embeddings` · `POST /embedding` | `embedding` (`:20082`) | Proxies OpenAI `/v1/embeddings` and native `llama.cpp` `/embedding` |
 | `POST /v1/audio/transcriptions` | `stt` (`:20090`) | Proxies multipart audio to `sherpa-stt-ctl`; supports optional form field `cleanup=true` to run dictation cleanup |
@@ -54,13 +54,13 @@ Standard MyPAI callers (`omp`, `lifeos`, `dagu`, `mypai`, `pulse`, `voice-realti
 
 ### Per-Request `tiny` `reasoning_budget` Passthrough
 
-`local-tiny` (`:20081`) runs with `--jinja --reasoning-format deepseek --reasoning auto --reasoning-budget 0` so routine summaries and dictations pay zero thinking latency and leak zero `<think>` blocks. When callers such as `bin/llm-judge --reasoning-budget <N>` request explicit bounded reasoning (`reasoning_budget` or `extra_body.reasoning_budget`), `local-router` forwards the bounded `chat_template_kwargs` / `reasoning_budget` parameters to `local-tiny` for that request alone.
+`local-tiny` (`:20081`) runs with `--jinja --reasoning-format deepseek --reasoning auto --reasoning-budget 0` so routine summaries and dictations pay zero thinking latency and leak zero `<think>` blocks. When callers request explicit bounded reasoning (`reasoning_budget` or `extra_body.reasoning_budget`), `local-router` forwards the bounded `chat_template_kwargs` / `reasoning_budget` parameters to `local-tiny` for that request alone. *(Phase 17 retired `bin/llm-judge`; use `bin/llm-call --local --role tiny --json-schema`.)*
 
 ---
 
 ## 4. `WS /v1/realtime` & `/v1/audio/dictations` Contracts
 
-- **`POST /v1/audio/dictations`:** Accepts multipart `file` plus `language` (`en|de|auto`), `style` (`clean|verbatim|notes`), and optional `vocabulary` hints. Runs CPU `sherpa-onnx` (`:20090`) followed by `nanbeige4.3-3b` (`:20081`, `reasoning_budget=0`, `15 s` timeout) and returns `{raw_text, text, language, duration_s, stt_ms, cleanup_ms, model_stt, model_cleanup}` (setting `cleanup_fallback: true` if `local-tiny` fails or is offline).
+- **`POST /v1/audio/dictations`:** Accepts multipart `file` plus `language` (`en|de|auto`), `style` (`clean|verbatim|notes`), and optional `vocabulary` hints. Runs CPU `sherpa-onnx` (`stt`, `:20090`) followed by logical alias `tiny` (`:20081`, `reasoning_budget=0`, `15 s` timeout, prompt `omp/agent/prompts/dictation-cleanup.md`) and returns `{raw_text, text, language, duration_s, stt_ms, cleanup_ms, model_stt, model_cleanup}` (setting `cleanup_fallback: true` if `local-tiny` fails or is offline).
 - **`WS /v1/realtime` (`src/mypai/inference/voice_realtime.py`):** Validates **both** loopback peer IP (`127.0.0.1`, `::1`, `localhost`) and loopback `Origin` header **before `websocket.accept()`** (CSWSH protection). Caps buffered turn audio (`MAX_INPUT_AUDIO_BYTES`, 60 s at 16 kHz PCM16) and conversation history (`MAX_HISTORY_MESSAGES = 20`), detects speech endpoints via Silero VAD (`silero_vad.onnx`, falling back cleanly to RMS energy VAD when the ONNX file is absent), streams clauses from Strata directly into Kokoro 24 kHz PCM16, and cancels active Strata/Kokoro tasks immediately on barge-in or `response.cancel`. See [Voice & Audio](voice-audio.md#3-integrated-voice-pipelines-dictations-briefings-realtime-voice) for the end-to-end Gateway proxy flow (`WS /ui/voice/realtime`).
 
 ---
