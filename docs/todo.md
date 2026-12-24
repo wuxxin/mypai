@@ -66,6 +66,9 @@ When working through Phases in Antigravity, **proactively remind the Principal b
 
 ## Next Phase Candidates (Phase 20+)
 
+- **Execution Friction, Retry & Tool-Call Miss Audit (High Priority):**
+    - Analyze recent real runs across local and cloud harnesses (`principal_turn_telemetry`, `PostToolUseFailure` logs, `session:lifeos-ops` / `session:principal-chat` traces, and Dagu runs) to pinpoint recurring execution friction — wasted retries, tool-call argument/schema misses caused by missing concrete examples, slow multi-step loops, unnecessary hook calls, and unclear failure messages — and fix the highest-impact tool descriptions, examples, and defaults.
+
 - **PIM Live Activation, Observation & Repair (Activate First → Repair Next):**
     - Activate live PIM sync (CalDAV/CardDAV/IMAP mail, calendar agenda, meeting presence) first, observe how `#/pim`, meeting-aware routing/DND, morning/evening rituals, and `local-pim` behave with real data, and then repair any parsing, sync, presence, or UI friction uncovered.
 
