@@ -1,8 +1,11 @@
-"""principal-mcp: stdio MCP server for mypai-principal-gateway (:22085) I/O.
+"""principal-mcp: stdio MCP server for mypai-gateway (Human I/O, Work Board, admin Host Ops).
 
-Routes informs, approvals, questions, and reactions through mypai-principal-gateway
-(which dispatches to GNOME Desktop, Signal, or both based on principal presence,
-DND state, sticky channel, and risk).
+Exposes 15 gateway-backed tools across three strictly scoped planes:
+- Human I/O (6): principal_inform, principal_ask_question, principal_request_approval,
+  principal_list_approvals, principal_react, principal_gateway_health
+- Work Board (7): board_list, board_get, board_create, board_update, board_action,
+  board_merge, board_plan
+- Host Ops (2, admin-only): gateway_system_upgrade, gateway_system_restart
 """
 
 from __future__ import annotations
@@ -10,6 +13,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
+import urllib.parse
 from typing import Any, Literal
 
 import httpx
@@ -18,9 +23,32 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from mypai.defaults import (
     DEFAULT_APPROVAL_TTL_SECONDS,
-    DEFAULT_GATEWAY_URL,
     DEFAULT_HTTP_TIMEOUT_SECONDS,
+    resolve_gateway_token,
+    resolve_gateway_url,
 )
+from mypai.http_clients import GatewayClient
+from mypai.mcp.peers.policy import VALID_ROLES, Role
+
+_SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+
+BoardActionName = Literal[
+    "promote",
+    "approve_plan",
+    "request_changes",
+    "replan",
+    "ship",
+    "park",
+    "resume",
+    "privacy_scope",
+]
+
+
+def _validate_path_segment(value: str, label: str) -> str:
+    cleaned = value.strip()
+    if not cleaned or not _SAFE_SEGMENT_RE.match(cleaned) or cleaned in (".", ".."):
+        raise ToolError(f"Invalid {label}: {value!r}")
+    return urllib.parse.quote(cleaned, safe="")
 
 
 def _default_principal_source() -> str:
@@ -58,16 +86,6 @@ def _resolve_session_fields(
     return eff_sid, eff_title, eff_name
 
 
-def _ascii_header_value(value: str) -> str:
-    return (
-        value.replace("\r", " ")
-        .replace("\n", " ")
-        .encode("ascii", "ignore")
-        .decode("ascii")
-        .strip()
-    )
-
-
 def _normalize_fields(
     fields: list[tuple[str, str]] | list[list[str]] | dict[str, str] | None,
 ) -> list[list[str]]:
@@ -98,52 +116,31 @@ def _attach_session_payload(
         payload["session_name"] = session_name
 
 
+def _resolve_role(explicit: str | None = None) -> Role:
+    raw = (explicit if explicit is not None else os.environ.get("PEERS_ROLE", "")).strip().lower()
+    if raw in VALID_ROLES:
+        return raw  # type: ignore[return-value]
+    return "limited"
+
+
 class PrincipalGatewayClient:
-    """Thin async HTTP client for mypai-principal-gateway (:22085)."""
+    """Async MCP client facade over shared ``mypai.http_clients.GatewayClient``."""
 
     def __init__(
         self,
         *,
         base_url: str | None = None,
         bearer_token: str | None = None,
+        peers_role: Role | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
-        self.base_url = (
-            base_url or os.environ.get("PRINCIPAL_GATEWAY_URL") or DEFAULT_GATEWAY_URL
-        ).rstrip("/")
-        self.bearer_token = (
-            bearer_token
-            if bearer_token is not None
-            else os.environ.get("PRINCIPAL_GATEWAY_TOKEN", "")
-        )
+        self.base_url = resolve_gateway_url(base_url)
+        self.bearer_token = bearer_token if bearer_token is not None else resolve_gateway_token()
+        self.peers_role = peers_role
         self._transport = transport
 
-    def _headers(
-        self,
-        idempotency_key: str | None = None,
-        *,
-        session_id: str | None = None,
-        session_title: str | None = None,
-        session_name: str | None = None,
-    ) -> dict[str, str]:
-        headers = {"Content-Type": "application/json"}
-        if self.bearer_token:
-            headers["Authorization"] = f"Bearer {self.bearer_token}"
-        if idempotency_key:
-            headers["Idempotency-Key"] = idempotency_key
-        if session_id:
-            ascii_sid = _ascii_header_value(session_id)
-            if ascii_sid:
-                headers["X-MyPAI-Session-Id"] = ascii_sid
-        if session_title:
-            ascii_title = _ascii_header_value(session_title)
-            if ascii_title:
-                headers["X-MyPAI-Session-Title"] = ascii_title
-        if session_name:
-            ascii_name = _ascii_header_value(session_name)
-            if ascii_name:
-                headers["X-MyPAI-Session-Name"] = ascii_name
-        return headers
+    def effective_role(self) -> Role:
+        return _resolve_role(self.peers_role)
 
     async def _request(
         self,
@@ -151,35 +148,40 @@ class PrincipalGatewayClient:
         path: str,
         *,
         json_body: dict[str, Any] | None = None,
-        params: dict[str, str] | None = None,
+        params: dict[str, Any] | None = None,
         idempotency_key: str | None = None,
+        peers_role: str | None = None,
         session_id: str | None = None,
         session_title: str | None = None,
         session_name: str | None = None,
         timeout: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
     ) -> dict[str, Any]:
-        url = f"{self.base_url}{path}"
-        async with httpx.AsyncClient(transport=self._transport, timeout=timeout) as client:
-            try:
-                resp = await client.request(
+        try:
+            async with GatewayClient(
+                base_url=self.base_url,
+                bearer_token=self.bearer_token,
+                peers_role=peers_role,
+                timeout=timeout,
+                transport=self._transport,
+            ) as client:
+                return await client.request(
                     method,
-                    url,
-                    json=json_body,
+                    path,
+                    json_body=json_body,
                     params=params,
-                    headers=self._headers(
-                        idempotency_key,
-                        session_id=session_id,
-                        session_title=session_title,
-                        session_name=session_name,
-                    ),
+                    idempotency_key=idempotency_key,
+                    peers_role=peers_role,
+                    session_id=session_id,
+                    session_title=session_title,
+                    session_name=session_name,
+                    timeout=timeout,
                 )
-            except httpx.HTTPError as exc:
-                raise ToolError(f"Principal gateway unreachable at {url}: {exc}") from exc
-
-        if resp.status_code >= 400:
-            detail = resp.text[:400]
-            raise ToolError(f"Principal gateway HTTP {resp.status_code}: {detail}")
-        return resp.json() if resp.content else {"ok": True}
+        except httpx.HTTPStatusError as exc:
+            detail = exc.response.text[:400]
+            raise ToolError(f"mypai-gateway HTTP {exc.response.status_code}: {detail}") from exc
+        except httpx.HTTPError as exc:
+            url = f"{self.base_url}/{path.lstrip('/')}"
+            raise ToolError(f"mypai-gateway unreachable at {url}: {exc}") from exc
 
     async def health(self) -> dict[str, Any]:
         return await self._request("GET", "/health", timeout=5.0)
@@ -434,9 +436,276 @@ class PrincipalGatewayClient:
         params = {"status": status} if status else None
         return await self._request("GET", "/v1/approvals", params=params, timeout=10.0)
 
+    # Work Board operations (/v1/board/*)
+
+    async def board_list(
+        self,
+        *,
+        status: str | None = None,
+        privacy_scope: Literal["private_required", "non_private"] | None = None,
+        since: str | None = None,
+        limit: int = 200,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"limit": max(1, min(int(limit), 500))}
+        if status and status.strip():
+            params["status"] = status.strip()
+        if privacy_scope:
+            params["privacy_scope"] = privacy_scope
+        if since and since.strip():
+            params["since"] = since.strip()
+        return await self._request("GET", "/v1/board/cards", params=params, timeout=15.0)
+
+    async def board_get(self, card_id: str) -> dict[str, Any]:
+        encoded = _validate_path_segment(card_id, "card_id")
+        return await self._request("GET", f"/v1/board/cards/{encoded}", timeout=15.0)
+
+    async def board_create(
+        self,
+        *,
+        title: str,
+        description: str,
+        source: Literal["lifeos", "principal"] = "principal",
+        privacy_scope: Literal["non_private", "private_required"] = "private_required",
+        stage_routes: dict[str, Any] | None = None,
+        status: Literal["ideas", "backlog"] = "ideas",
+        priority: int = 100,
+        risk_level: Literal["low", "high"] = "low",
+        repo_path: str | None = None,
+        idempotency_key: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "title": title,
+            "description": description,
+            "source": source,
+            "privacy_scope": privacy_scope,
+            "status": status,
+            "priority": priority,
+            "risk_level": risk_level,
+        }
+        if stage_routes is not None:
+            payload["stage_routes"] = stage_routes
+        if repo_path is not None:
+            payload["repo_path"] = repo_path
+        if idempotency_key is not None:
+            payload["idempotency_key"] = idempotency_key
+        if metadata is not None:
+            payload["metadata"] = metadata
+        return await self._request(
+            "POST",
+            "/v1/board/cards",
+            json_body=payload,
+            idempotency_key=idempotency_key,
+            timeout=15.0,
+        )
+
+    async def board_update(
+        self,
+        card_id: str,
+        *,
+        title: str | None = None,
+        description: str | None = None,
+        priority: int | None = None,
+        risk_level: Literal["low", "high"] | None = None,
+        repo_path: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        encoded = _validate_path_segment(card_id, "card_id")
+        payload: dict[str, Any] = {}
+        if title is not None:
+            payload["title"] = title
+        if description is not None:
+            payload["description"] = description
+        if priority is not None:
+            payload["priority"] = priority
+        if risk_level is not None:
+            payload["risk_level"] = risk_level
+        if repo_path is not None:
+            payload["repo_path"] = repo_path
+        if metadata is not None:
+            payload["metadata"] = metadata
+        if not payload:
+            raise ToolError("board_update requires at least one field to update")
+        return await self._request(
+            "PATCH", f"/v1/board/cards/{encoded}", json_body=payload, timeout=15.0
+        )
+
+    async def board_action(
+        self,
+        card_id: str,
+        action: BoardActionName,
+        *,
+        feedback: str | None = None,
+        kind: Literal["adjust", "extend", "replan"] = "adjust",
+        skip_replan: bool = False,
+        reason: Literal["someday", "blocked", "paused-in-review"] = "someday",
+        note: str | None = None,
+        privacy_scope: Literal["non_private", "private_required"] | None = None,
+        stage_routes: dict[str, Any] | None = None,
+        priority: int | None = None,
+        confirm_downgrade: bool = False,
+    ) -> dict[str, Any]:
+        encoded = _validate_path_segment(card_id, "card_id")
+        if action == "promote":
+            body: dict[str, Any] = {"confirm_downgrade": confirm_downgrade}
+            if privacy_scope is not None:
+                body["privacy_scope"] = privacy_scope
+            if stage_routes is not None:
+                body["stage_routes"] = stage_routes
+            if priority is not None:
+                body["priority"] = priority
+            return await self._request(
+                "POST", f"/v1/board/cards/{encoded}/promote", json_body=body, timeout=15.0
+            )
+        if action == "approve_plan":
+            return await self._request(
+                "POST", f"/v1/board/cards/{encoded}/approve-plan", timeout=15.0
+            )
+        if action == "request_changes":
+            cleaned_fb = (feedback or "").strip()
+            if not cleaned_fb:
+                raise ToolError(
+                    "board_action(action='request_changes') requires non-empty feedback"
+                )
+            return await self._request(
+                "POST",
+                f"/v1/board/cards/{encoded}/request-changes",
+                json_body={"kind": kind, "feedback": cleaned_fb, "skip_replan": skip_replan},
+                timeout=15.0,
+            )
+        if action == "replan":
+            return await self._request("POST", f"/v1/board/cards/{encoded}/replan", timeout=15.0)
+        if action == "ship":
+            return await self._request("POST", f"/v1/board/cards/{encoded}/ship", timeout=15.0)
+        if action == "park":
+            body = {"reason": reason}
+            if note is not None:
+                body["note"] = note
+            return await self._request(
+                "POST", f"/v1/board/cards/{encoded}/park", json_body=body, timeout=15.0
+            )
+        if action == "resume":
+            return await self._request("POST", f"/v1/board/cards/{encoded}/resume", timeout=15.0)
+        if action == "privacy_scope":
+            if privacy_scope is None:
+                raise ToolError(
+                    "board_action(action='privacy_scope') requires privacy_scope "
+                    "('private_required' or 'non_private')"
+                )
+            body = {
+                "privacy_scope": privacy_scope,
+                "confirm_downgrade": confirm_downgrade,
+            }
+            if stage_routes is not None:
+                body["stage_routes"] = stage_routes
+            return await self._request(
+                "POST",
+                f"/v1/board/cards/{encoded}/privacy-scope",
+                json_body=body,
+                timeout=15.0,
+            )
+        raise ToolError(f"Unsupported board_action: {action!r}")
+
+    async def board_merge(self, *, source_id: str, target_id: str) -> dict[str, Any]:
+        clean_src = source_id.strip()
+        clean_tgt = target_id.strip()
+        if not clean_src or not clean_tgt:
+            raise ToolError("board_merge requires non-empty source_id and target_id")
+        if clean_src == clean_tgt:
+            raise ToolError("board_merge requires distinct source_id and target_id")
+        encoded_target = _validate_path_segment(clean_tgt, "target_id")
+        _validate_path_segment(clean_src, "source_id")
+        return await self._request(
+            "POST",
+            f"/v1/board/cards/{encoded_target}/merge",
+            json_body={"source_id": clean_src},
+            timeout=15.0,
+        )
+
+    async def board_plan(self, card_id: str) -> dict[str, Any]:
+        encoded = _validate_path_segment(card_id, "card_id")
+        return await self._request("GET", f"/v1/board/cards/{encoded}/plan", timeout=15.0)
+
+    # Admin Host Ops (/v1/system/*)
+
+    def _require_admin_role(self, op_name: str) -> Role:
+        role = self.effective_role()
+        if role != "admin":
+            raise ToolError(
+                f"{op_name} requires PEERS_ROLE=admin (active role: '{role}'). "
+                "Host system operations are restricted to admin callers."
+            )
+        return role
+
+    async def system_upgrade(
+        self,
+        *,
+        target: str = "mypai",
+        source: str | None = None,
+    ) -> dict[str, Any]:
+        role = self._require_admin_role("gateway_system_upgrade")
+        clean_target = target.strip()
+        if not clean_target:
+            raise ToolError("gateway_system_upgrade requires non-empty target")
+        eff_sid, eff_title, eff_name = _resolve_session_fields()
+        payload: dict[str, Any] = {
+            "target": clean_target,
+            "source": source or _default_principal_source(),
+            **_caller_meta_fields(),
+        }
+        _attach_session_payload(
+            payload,
+            session_id=eff_sid,
+            session_title=eff_title,
+            session_name=eff_name,
+        )
+        return await self._request(
+            "POST",
+            "/v1/system/upgrade",
+            json_body=payload,
+            peers_role=role,
+            session_id=eff_sid,
+            session_title=eff_title,
+            session_name=eff_name,
+            timeout=30.0,
+        )
+
+    async def system_restart(
+        self,
+        *,
+        target: str,
+        source: str | None = None,
+    ) -> dict[str, Any]:
+        role = self._require_admin_role("gateway_system_restart")
+        clean_target = target.strip()
+        if not clean_target:
+            raise ToolError("gateway_system_restart requires non-empty target")
+        eff_sid, eff_title, eff_name = _resolve_session_fields()
+        payload: dict[str, Any] = {
+            "unit": clean_target,
+            "source": source or _default_principal_source(),
+            **_caller_meta_fields(),
+        }
+        _attach_session_payload(
+            payload,
+            session_id=eff_sid,
+            session_title=eff_title,
+            session_name=eff_name,
+        )
+        return await self._request(
+            "POST",
+            "/v1/system/restart",
+            json_body=payload,
+            peers_role=role,
+            session_id=eff_sid,
+            session_title=eff_title,
+            session_name=eff_name,
+            timeout=30.0,
+        )
+
 
 def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
-    """Create the principal-mcp MCPServer instance."""
+    """Create the principal-mcp MCPServer instance exposing exact 15 gateway tools."""
     gw = client or PrincipalGatewayClient()
     mcp = MCPServer("principal-mcp")
 
@@ -472,7 +741,7 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
         session_name: str | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Send a unified principal inform via mypai-principal-gateway (:22085/v1/informs).
+        """Send a unified principal inform via mypai-gateway (/v1/informs).
 
         Supports plain/Markdown `body`, optional `title` and `fields` (`[["Key", "Value"], ...]`
         or flat `{"Key": "Value"}`), `tier` (`work_complete`, `alert`, `info`), `urgency`
@@ -533,12 +802,11 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
         session_title: str | None = None,
         session_name: str | None = None,
     ) -> dict[str, Any]:
-        """Ask the principal a structured or free-text question via mypai-principal-gateway (:22085).
+        """Ask the principal a structured or free-text question via mypai-gateway (/v1/asks).
 
-        The gateway routes to GNOME Desktop, Signal, or Attention Queue based on `urgency`,
-        `target_channel`, and principal presence. Pass `options` as 2+ strings for multiple-choice,
-        or omit `options` for free-text. Prefer `mode='async'` from `principal-chat` so the answer
-        arrives as the next turn.
+        Routes to GNOME Desktop, Signal, or Attention Queue based on `urgency`, `target_channel`,
+        and principal presence. Pass `options` as 2+ strings for multiple-choice, or omit `options`
+        for free-text. Prefer `mode='async'` from `principal-chat` so the answer arrives as the next turn.
         Example: {"question": "Deploy now?", "options": ["Deploy", "Wait"], "urgency": "normal", "mode": "async", "ttl_seconds": 300}
         """
         normalized_options = list(options or [])
@@ -587,8 +855,9 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
         session_title: str | None = None,
         session_name: str | None = None,
     ) -> dict[str, Any]:
-        """Request explicit principal approval via gateway; supports blocking wait or async webhook.
+        """Request explicit principal approval via mypai-gateway (/v1/approvals).
 
+        Supports blocking wait or async webhook delivery.
         Example: {"title": "Push branch", "summary": "git push origin feature/m1", "risk": "normal", "urgency": "normal", "mode": "wait", "ttl_seconds": 300}
         """
         return await gw.request_approval(
@@ -628,19 +897,173 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
         """Add or silently remove an emoji reaction on a principal Signal message (defaults to latest inbound message).
 
         Use sparsely when adding: adding a reaction triggers the same notification sound as a new
-        message on Signal Mobile. Pass `remove=True` to silently remove a previously sent reaction
-        (e.g. removing `👀` or `⏳` once analysis finishes).
+        message on Signal Mobile. Pass `remove=True` to silently remove a previously sent reaction.
         Example: {"emoji": "👀", "remove": true}
         """
         return await gw.react(emoji, target_ts=target_ts, remove=remove)
 
     @mcp.tool()
     async def principal_gateway_health() -> dict[str, Any]:
-        """Check health of mypai-principal-gateway (:22085), Postgres, and Signal SSE connection.
+        """Check health of mypai-gateway, Postgres, and Signal SSE connection.
 
         Example: {}
         """
         return await gw.health()
+
+    @mcp.tool()
+    async def board_list(
+        status: str | None = None,
+        privacy_scope: Literal["private_required", "non_private"] | None = None,
+        since: str | None = None,
+        limit: int = 200,
+    ) -> dict[str, Any]:
+        """List Work Board cards via mypai-gateway (GET /v1/board/cards).
+
+        Example: {"status": "review", "limit": 20}
+        """
+        return await gw.board_list(
+            status=status,
+            privacy_scope=privacy_scope,
+            since=since,
+            limit=limit,
+        )
+
+    @mcp.tool()
+    async def board_get(card_id: str) -> dict[str, Any]:
+        """Fetch full details for a Work Board card (GET /v1/board/cards/{card_id}).
+
+        Example: {"card_id": "WK-0196..."}
+        """
+        return await gw.board_get(card_id)
+
+    @mcp.tool()
+    async def board_create(
+        title: str,
+        description: str,
+        source: Literal["lifeos", "principal"] = "principal",
+        privacy_scope: Literal["non_private", "private_required"] = "private_required",
+        stage_routes: dict[str, Any] | None = None,
+        status: Literal["ideas", "backlog"] = "ideas",
+        priority: int = 100,
+        risk_level: Literal["low", "high"] = "low",
+        repo_path: str | None = None,
+        idempotency_key: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Create a new Work Board card via mypai-gateway (POST /v1/board/cards).
+
+        Example: {"title": "Add health badge", "description": "Show runner probe state on overview", "privacy_scope": "non_private", "status": "ideas"}
+        """
+        return await gw.board_create(
+            title=title,
+            description=description,
+            source=source,
+            privacy_scope=privacy_scope,
+            stage_routes=stage_routes,
+            status=status,
+            priority=priority,
+            risk_level=risk_level,
+            repo_path=repo_path,
+            idempotency_key=idempotency_key,
+            metadata=metadata,
+        )
+
+    @mcp.tool()
+    async def board_update(
+        card_id: str,
+        title: str | None = None,
+        description: str | None = None,
+        priority: int | None = None,
+        risk_level: Literal["low", "high"] | None = None,
+        repo_path: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Update editable fields on a Work Board card (PATCH /v1/board/cards/{card_id}).
+
+        Example: {"card_id": "WK-0196...", "priority": 200, "risk_level": "low"}
+        """
+        return await gw.board_update(
+            card_id,
+            title=title,
+            description=description,
+            priority=priority,
+            risk_level=risk_level,
+            repo_path=repo_path,
+            metadata=metadata,
+        )
+
+    @mcp.tool()
+    async def board_action(
+        card_id: str,
+        action: BoardActionName,
+        feedback: str | None = None,
+        kind: Literal["adjust", "extend", "replan"] = "adjust",
+        skip_replan: bool = False,
+        reason: Literal["someday", "blocked", "paused-in-review"] = "someday",
+        note: str | None = None,
+        privacy_scope: Literal["non_private", "private_required"] | None = None,
+        stage_routes: dict[str, Any] | None = None,
+        priority: int | None = None,
+        confirm_downgrade: bool = False,
+    ) -> dict[str, Any]:
+        """Perform a canonical lifecycle action on a Work Board card.
+
+        Supported actions: promote, approve_plan, request_changes, replan, ship, park, resume, privacy_scope.
+        Example: {"card_id": "WK-0196...", "action": "promote"}
+        """
+        return await gw.board_action(
+            card_id,
+            action,
+            feedback=feedback,
+            kind=kind,
+            skip_replan=skip_replan,
+            reason=reason,
+            note=note,
+            privacy_scope=privacy_scope,
+            stage_routes=stage_routes,
+            priority=priority,
+            confirm_downgrade=confirm_downgrade,
+        )
+
+    @mcp.tool()
+    async def board_merge(source_id: str, target_id: str) -> dict[str, Any]:
+        """Atomically merge source_id into target_id in the same non-active lane (POST /v1/board/cards/{target_id}/merge).
+
+        Example: {"source_id": "WK-source", "target_id": "WK-target"}
+        """
+        return await gw.board_merge(source_id=source_id, target_id=target_id)
+
+    @mcp.tool()
+    async def board_plan(card_id: str) -> dict[str, Any]:
+        """Fetch read-only structured plan artifact content for a Work Board card (GET /v1/board/cards/{card_id}/plan).
+
+        Example: {"card_id": "WK-0196..."}
+        """
+        return await gw.board_plan(card_id)
+
+    @mcp.tool()
+    async def gateway_system_upgrade(
+        target: str = "mypai",
+        source: str | None = None,
+    ) -> dict[str, Any]:
+        """Request a host sandbox-ctl manifest upgrade via mypai-gateway (POST /v1/system/upgrade).
+
+        Requires PEERS_ROLE=admin and triggers host preflight + HIGH-RISK Principal approval.
+        Example: {"target": "mypai"}
+        """
+        return await gw.system_upgrade(target=target, source=source)
+
+    @mcp.tool()
+    async def gateway_system_restart(
+        target: str,
+        source: str | None = None,
+    ) -> dict[str, Any]:
+        """Request a host systemd unit restart via mypai-gateway (POST /v1/system/restart).
+
+        Requires PEERS_ROLE=admin and triggers host preflight + HIGH-RISK Principal approval.
+        Example: {"target": "mypai-gateway.service"}
+        """
+        return await gw.system_restart(target=target, source=source)
 
     return mcp
 
@@ -648,8 +1071,14 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="principal-mcp stdio MCP server")
     parser.add_argument("--gateway-url", default=None)
+    parser.add_argument(
+        "--role",
+        choices=VALID_ROLES,
+        default=None,
+        help="Monotonic PEERS_ROLE tier (default: PEERS_ROLE env, else limited).",
+    )
     args = parser.parse_args(argv)
-    client = PrincipalGatewayClient(base_url=args.gateway_url)
+    client = PrincipalGatewayClient(base_url=args.gateway_url, peers_role=args.role)
     server = build_server(client)
     server.run(transport="stdio")
 

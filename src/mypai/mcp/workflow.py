@@ -1,7 +1,8 @@
-"""Stdio-to-Streamable-HTTP MCP bridge for Dagu's built-in /mcp endpoint (:22080).
+"""Stdio-to-Streamable-HTTP MCP bridge for mypai-dagu's built-in /mcp endpoint.
 
 Keeps omp/agent/mcp.json and gemini/config/mcp_config.json uniform (all stdio) and
-zero-secret (reads DAGU_AUTH_BASIC_USERNAME / DAGU_AUTH_BASIC_PASSWORD from env).
+zero-secret (reads DAGU_AUTH_BASIC_USERNAME / DAGU_AUTH_BASIC_PASSWORD from env), while
+enforcing the 4-tier PEERS_ROLE policy ladder and the cloud privacy-boundary guard.
 """
 
 from __future__ import annotations
@@ -9,12 +10,40 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
+from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 import httpx
 
-from mypai.defaults import DEFAULT_DAGU_AUTH_USER, DEFAULT_DAGU_MCP_URL
+from mypai.defaults import (
+    DEFAULT_DAGU_AUTH_USER,
+    DEFAULT_DAGU_MCP_URL,
+    default_lifeos_cwd,
+    resolve_dagu_auth,
+    resolve_dagu_base_url,
+)
+from mypai.mcp.peers.policy import VALID_ROLES, Role
+
+ALLOWED_WORKFLOW_TOOLS: frozenset[str] = frozenset(
+    {"dagu_read", "dagu_watch", "dagu_execute", "dagu_change"}
+)
+
+ADMIN_ONLY_WORKFLOW_OPS: frozenset[str] = frozenset(
+    {
+        "add_worker",
+        "remove_worker",
+        "delete_worker",
+        "upgrade",
+        "server_upgrade",
+        "system_upgrade",
+        "update_config",
+        "update_server_config",
+        "reload_config",
+    }
+)
 
 TOOL_EXAMPLES: dict[str, str] = {
     "dagu_read": 'Example: {"target": "dags"} or {"target": "runs", "name": "morning-brief"}',
@@ -22,6 +51,258 @@ TOOL_EXAMPLES: dict[str, str] = {
     "dagu_execute": 'Example: {"action": "start", "name": "morning-brief", "wait": false}',
     "dagu_watch": 'Example: {"target": "run", "name": "daily-digest", "dagRunId": "<run_id>", "waitTimeoutSeconds": 60}',
 }
+
+_CLOUD_PRIVACY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "targets lifeos=true worker",
+        re.compile(r"""(?i)["']?lifeos["']?\s*[:=]\s*["']?(?:true|1|yes)["']?"""),
+    ),
+    (
+        "invokes private omp-call --lifeos runner",
+        re.compile(r"(?i)\bomp-call\b[^\n]*--lifeos\b"),
+    ),
+    (
+        "invokes private lifeos runner",
+        re.compile(
+            r"(?m)(?:(?:^|[;&|:(\"'=\n])\s*(?:[\w./~$-]*/)?lifeos(?:\s|$)|\blifeos\s+(?:--[a-z]|-[a-z]|run\b|rpc\b))"
+        ),
+    ),
+    (
+        "invokes private lifeos helper CLI",
+        re.compile(
+            r"(?i)\b(?:local-pim|principal-mood|lifeos-(?:signal-harvest|state-prune|overlay|diff|rpc))\b"
+        ),
+    ),
+    (
+        "references private agent-private path",
+        re.compile(r"(?i)agent-private"),
+    ),
+    (
+        "references private LIFEOS_* environment path",
+        re.compile(r"\bLIFEOS_(?:CWD|CONFIG_DIR|DIR)\b"),
+    ),
+    (
+        "references private USER/ path",
+        re.compile(r"(?:^|[\s\"'$~:/])USER/"),
+    ),
+    (
+        "references private MEMORY/ path",
+        re.compile(r"(?:^|[\s\"'$~:/])MEMORY/"),
+    ),
+    (
+        "references private PIM/ path",
+        re.compile(r"(?:^|[\s\"'$~:/])PIM/"),
+    ),
+    (
+        "references private MoodProtocol.md",
+        re.compile(r"(?i)MoodProtocol\.md"),
+    ),
+)
+
+_CLOUD_PRIVACY_REDIRECT = (
+    "Delegate local-only LifeOS/PIM tasks to `session:lifeos-ops` via `peers-mcp` (`send_peer`)."
+)
+
+
+def is_ephemeral_disabled(*, env: Mapping[str, str] | None = None) -> bool:
+    """Return True when AGY_EPHEMERAL=1 hard-disables workflow-mcp."""
+    source = os.environ if env is None else env
+    return (source.get("AGY_EPHEMERAL") or "").strip() == "1"
+
+
+def resolve_workflow_role(
+    role: str | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> Role:
+    """Resolve monotonic 4-tier PEERS_ROLE (explicit arg -> PEERS_ROLE env -> limited)."""
+    source = os.environ if env is None else env
+    raw = (role if role is not None else source.get("PEERS_ROLE", "")).strip().lower()
+    if raw in VALID_ROLES:
+        return raw  # type: ignore[return-value]
+    return "limited"
+
+
+def is_cloud_harness(
+    *,
+    env: Mapping[str, str] | None = None,
+    lifeos_cwd: Path | None = None,
+) -> bool:
+    """Detect whether workflow-mcp is running inside a cloud harness without private LifeOS mounts."""
+    source = os.environ if env is None else env
+    explicit = (source.get("MYPAI_CLOUD_HARNESS") or "").strip().lower()
+    if explicit in ("1", "true", "yes"):
+        return True
+    if explicit in ("0", "false", "no"):
+        return False
+    if (source.get("MYPAI_CALLER_LLM") or "").strip().lower() == "cloud":
+        return True
+    sandbox = (source.get("SANDBOX") or source.get("SANDBOX_NAME") or "").strip().lower()
+    if sandbox:
+        if any(marker in sandbox for marker in ("antigravity", "agy", "cloud")):
+            return True
+        target_lifeos = lifeos_cwd if lifeos_cwd is not None else default_lifeos_cwd(env=source)
+        if not target_lifeos.is_dir():
+            return True
+    return False
+
+
+def _is_truthy_lifeos_value(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value == 1
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "1", "yes")
+    return False
+
+
+def find_cloud_privacy_violation(payload: Any) -> str | None:
+    """Recursively scan tool arguments for lifeos=true selectors, private runners, or private paths."""
+    if isinstance(payload, Mapping):
+        for key, value in payload.items():
+            key_str = str(key).strip().lower()
+            if key_str == "lifeos" and _is_truthy_lifeos_value(value):
+                return "targets lifeos=true worker"
+            key_hit = find_cloud_privacy_violation(str(key))
+            if key_hit:
+                return key_hit
+            val_hit = find_cloud_privacy_violation(value)
+            if val_hit:
+                return val_hit
+        return None
+    if isinstance(payload, (list, tuple, set)):
+        for item in payload:
+            hit = find_cloud_privacy_violation(item)
+            if hit:
+                return hit
+        return None
+    if isinstance(payload, str):
+        for reason, pattern in _CLOUD_PRIVACY_PATTERNS:
+            if pattern.search(payload):
+                return reason
+    return None
+
+
+def _is_inline_spec_execute(arguments: Mapping[str, Any]) -> bool:
+    target_type = (
+        str(arguments.get("targetType") or arguments.get("target_type") or "").strip().lower()
+    )
+    if target_type == "inline_spec":
+        return True
+    for key in ("spec", "yaml", "dagSpec", "dag_spec", "inlineSpec", "inline_spec"):
+        val = arguments.get(key)
+        if isinstance(val, str) and val.strip():
+            return True
+        if isinstance(val, Mapping) and val:
+            return True
+    return False
+
+
+def _extract_admin_op(arguments: Mapping[str, Any]) -> str | None:
+    for key in ("action", "type", "operation", "op", "target"):
+        raw = arguments.get(key)
+        if isinstance(raw, str):
+            norm = raw.strip().lower()
+            if norm in ADMIN_ONLY_WORKFLOW_OPS:
+                return norm
+    return None
+
+
+def _is_admin_dag_name(arguments: Mapping[str, Any]) -> bool:
+    for key in ("name", "dagName", "dag_name", "dag"):
+        raw = arguments.get(key)
+        if isinstance(raw, str):
+            norm = raw.strip().lower()
+            if norm.startswith(("admin-", "admin_", "system-", "system_")) or norm in (
+                "upgrade",
+                "add-worker",
+                "add_worker",
+            ):
+                return True
+    return False
+
+
+def evaluate_workflow_tool_call(
+    tool_name: str,
+    arguments: Mapping[str, Any] | None,
+    *,
+    role: Role,
+    cloud_harness: bool,
+) -> str | None:
+    """Enforce PEERS_ROLE and cloud privacy-boundary rules; return denial text or None if allowed."""
+    args: Mapping[str, Any] = arguments if isinstance(arguments, Mapping) else {}
+    clean_tool = tool_name.strip()
+    if clean_tool not in ALLOWED_WORKFLOW_TOOLS:
+        return f"Tool '{clean_tool}' is not permitted by workflow-mcp."
+
+    if clean_tool in ("dagu_read", "dagu_watch"):
+        return None
+
+    admin_op = _extract_admin_op(args)
+    if admin_op is not None and role != "admin":
+        return (
+            f"workflow-mcp admin operation '{admin_op}' on '{clean_tool}' is blocked for "
+            f"role '{role}'. Requires PEERS_ROLE=admin."
+        )
+
+    if clean_tool == "dagu_execute":
+        if role == "limited":
+            return (
+                "workflow-mcp 'dagu_execute' is blocked for role 'limited' "
+                "(read/watch only). Requires PEERS_ROLE=peer, coordinator, or admin."
+            )
+        is_inline = _is_inline_spec_execute(args)
+        if is_inline and role == "peer":
+            return (
+                "workflow-mcp 'dagu_execute' with inline_spec is blocked for role 'peer'. "
+                "Requires PEERS_ROLE=coordinator or admin."
+            )
+        if role != "admin" and _is_admin_dag_name(args):
+            return (
+                "workflow-mcp execution of admin DAGs is blocked for "
+                f"role '{role}'. Requires PEERS_ROLE=admin."
+            )
+        if cloud_harness:
+            fields_to_scan: dict[str, Any] = {}
+            if is_inline:
+                fields_to_scan = dict(args)
+            else:
+                for key in (
+                    "params",
+                    "parameters",
+                    "workerSelector",
+                    "worker_selector",
+                    "labels",
+                    "spec",
+                    "yaml",
+                    "dagSpec",
+                    "dag_spec",
+                ):
+                    if key in args:
+                        fields_to_scan[key] = args[key]
+            violation = find_cloud_privacy_violation(fields_to_scan)
+            if violation:
+                return (
+                    f"Blocked by cloud privacy boundary on 'dagu_execute': payload {violation}. "
+                    f"{_CLOUD_PRIVACY_REDIRECT}"
+                )
+        return None
+
+    # clean_tool == "dagu_change"
+    if role in ("limited", "peer"):
+        return (
+            f"workflow-mcp 'dagu_change' is blocked for role '{role}'. "
+            "Requires PEERS_ROLE=coordinator or admin."
+        )
+    if cloud_harness:
+        violation = find_cloud_privacy_violation(args)
+        if violation:
+            return (
+                f"Blocked by cloud privacy boundary on 'dagu_change': payload {violation}. "
+                f"{_CLOUD_PRIVACY_REDIRECT}"
+            )
+    return None
 
 
 def _enrich_tools_list_message(raw_message: str) -> str:
@@ -81,6 +362,19 @@ def _jsonrpc_error(req_id: Any, code: int, message: str) -> str:
     )
 
 
+def _mcp_tool_error(req_id: Any, message: str) -> str:
+    return json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "isError": True,
+                "content": [{"type": "text", "text": message}],
+            },
+        }
+    )
+
+
 class DaguMcpProxy:
     """Forwards newline-delimited JSON-RPC from stdin to Dagu's Streamable HTTP /mcp."""
 
@@ -90,11 +384,22 @@ class DaguMcpProxy:
         *,
         username: str = DEFAULT_DAGU_AUTH_USER,
         password: str = "",
+        role: Role | None = None,
+        cloud_harness: bool | None = None,
+        env: Mapping[str, str] | None = None,
+        lifeos_cwd: Path | None = None,
         client: httpx.Client | None = None,
     ) -> None:
         self._url = url
         self._session_id: str | None = None
         self._last_initialize_payload: bytes | None = None
+        self.role: Role = resolve_workflow_role(role, env=env)
+        self.cloud_harness: bool = (
+            cloud_harness
+            if cloud_harness is not None
+            else is_cloud_harness(env=env, lifeos_cwd=lifeos_cwd)
+        )
+        self._ephemeral_disabled: bool = is_ephemeral_disabled(env=env)
         auth = httpx.BasicAuth(username, password) if password else None
         self._owns_client = client is None
         self._client = client or httpx.Client(
@@ -119,6 +424,36 @@ class DaguMcpProxy:
         req_id = parsed.get("id") if isinstance(parsed, dict) else None
         is_notification = isinstance(parsed, dict) and "id" not in parsed
         method = parsed.get("method") if isinstance(parsed, dict) else None
+
+        if self._ephemeral_disabled:
+            if is_notification:
+                return []
+            return [
+                _jsonrpc_error(
+                    req_id,
+                    -32003,
+                    "workflow-mcp disabled inside AGY_EPHEMERAL=1 headless worker",
+                )
+            ]
+
+        if method == "tools/call" and isinstance(parsed, dict):
+            params = parsed.get("params")
+            if not isinstance(params, dict):
+                return [_mcp_tool_error(req_id, "Invalid tools/call params: expected object")]
+            tool_name = str(params.get("name") or "")
+            raw_args = params.get("arguments")
+            arguments = raw_args if isinstance(raw_args, Mapping) else {}
+            denial = evaluate_workflow_tool_call(
+                tool_name,
+                arguments,
+                role=self.role,
+                cloud_harness=self.cloud_harness,
+            )
+            if denial is not None:
+                if is_notification:
+                    return []
+                return [_mcp_tool_error(req_id, denial)]
+
         payload_bytes = line.encode("utf-8")
         if method == "initialize":
             self._last_initialize_payload = payload_bytes
@@ -183,17 +518,41 @@ class DaguMcpProxy:
             self.close()
 
 
+def _resolve_dagu_mcp_url(raw: str | None = None, *, env: Mapping[str, str] | None = None) -> str:
+    source = os.environ if env is None else env
+    if raw and raw.strip():
+        return raw.strip()
+    env_mcp = (source.get("DAGU_MCP_URL") or "").strip()
+    if env_mcp:
+        return env_mcp
+    if (source.get("DAGU_BASE_URL") or "").strip():
+        return f"{resolve_dagu_base_url(env=source)}/mcp"
+    return DEFAULT_DAGU_MCP_URL
+
+
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="Stdio MCP bridge for Dagu (:22080/dagu/mcp)")
+    if is_ephemeral_disabled():
+        print("workflow-mcp disabled inside AGY_EPHEMERAL=1 headless worker", file=sys.stderr)
+        sys.exit(1)
+    parser = argparse.ArgumentParser(description="Stdio MCP bridge for mypai-dagu (/dagu/mcp)")
     parser.add_argument(
         "--url",
-        default=os.environ.get("DAGU_MCP_URL", DEFAULT_DAGU_MCP_URL),
+        default=None,
+        help="Dagu MCP endpoint URL (default: $DAGU_MCP_URL or configured mypai-dagu /mcp).",
+    )
+    parser.add_argument(
+        "--role",
+        choices=VALID_ROLES,
+        default=None,
+        help="Monotonic PEERS_ROLE tier (default: PEERS_ROLE env, else limited).",
     )
     args = parser.parse_args(argv)
+    username, password = resolve_dagu_auth()
     proxy = DaguMcpProxy(
-        args.url,
-        username=os.environ.get("DAGU_AUTH_BASIC_USERNAME", DEFAULT_DAGU_AUTH_USER),
-        password=os.environ.get("DAGU_AUTH_BASIC_PASSWORD", ""),
+        _resolve_dagu_mcp_url(args.url),
+        username=username,
+        password=password,
+        role=args.role,
     )
     proxy.run_stdio()
 

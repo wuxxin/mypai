@@ -1,10 +1,11 @@
-"""Unit and contract tests for local-tools."""
+"""Unit and contract tests for local-tools-mcp (RouterClient + logical model aliases + xberg)."""
 
 from __future__ import annotations
 
 import asyncio
 import base64
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -37,19 +38,46 @@ async def test_list_tools_contract() -> None:
     }
 
 
+def test_router_url_normalization_ignores_obsolete_env_vars(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Router base URL uses normalize_router_base_url (ignores LOCAL_ROUTER_URL / LLAMA_CPP_BASE_URL)."""
+    monkeypatch.delenv("LOCAL_ROUTER_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.setenv("LOCAL_ROUTER_URL", "http://legacy:9999")
+    monkeypatch.setenv("LLAMA_CPP_BASE_URL", "http://legacy:8888")
+
+    client = LocalMediaClient(base_url="http://mock:21080")
+    assert client.base_url == "http://mock:21080/v1"
+
+    monkeypatch.setenv("LOCAL_ROUTER_BASE_URL", "http://custom:21080")
+    client_env = LocalMediaClient()
+    assert client_env.base_url == "http://custom:21080/v1"
+
+
 @pytest.mark.asyncio
 async def test_list_media_models() -> None:
+    seen_headers: dict[str, str] = {}
+
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.method == "GET"
         assert str(request.url) == "http://mock:21080/v1/models"
+        seen_headers.update(dict(request.headers))
         return httpx.Response(
             200,
-            json={"data": [{"id": "whisper-1"}, {"id": "kokoro"}, {"id": "qwen3-embedding"}]},
+            json={"data": [{"id": "stt"}, {"id": "tts"}, {"id": "embedding"}, {"id": "image"}]},
         )
 
-    client = LocalMediaClient(base_url="http://mock:21080/v1", http_client=_mock_client(handler))
+    client = LocalMediaClient(
+        base_url="http://mock:21080/v1",
+        http_client=_mock_client(handler),
+        client_id="test-client",
+        call_id="CL-01",
+    )
     res = await client.list_models()
-    assert res["models"] == ["whisper-1", "kokoro", "qwen3-embedding"]
+    assert res["models"] == ["stt", "tts", "embedding", "image"]
+    assert seen_headers.get("x-client-id") == "test-client"
+    assert seen_headers.get("x-mypai-call-id") == "CL-01"
 
 
 @pytest.mark.asyncio
@@ -62,14 +90,17 @@ async def test_transcribe_audio_success_and_validation(tmp_path: Path) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         captured["url"] = str(request.url)
         captured["content_type"] = request.headers.get("content-type", "")
+        captured["body"] = request.content.decode("latin1")
         return httpx.Response(200, json={"text": "hello world", "language": "en", "duration": 1.2})
 
     client = LocalMediaClient(base_url="http://mock:21080/v1", http_client=_mock_client(handler))
     res = await client.transcribe_audio(str(sample), language="en")
     assert res["text"] == "hello world"
+    assert res["model"] == "stt"
     assert res["language"] == "en"
     assert captured["url"] == "http://mock:21080/v1/audio/transcriptions"
     assert "multipart/form-data" in captured["content_type"]
+    assert 'name="model"\r\n\r\nstt' in captured["body"]
 
     with pytest.raises(ValueError, match="not found"):
         await client.transcribe_audio(str(tmp_path / "missing.wav"))
@@ -84,7 +115,7 @@ async def test_transcribe_audio_success_and_validation(tmp_path: Path) -> None:
 async def test_speak_text_writes_file(tmp_path: Path) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
-        assert body["model"] == "kokoro"
+        assert body["model"] == "tts"
         assert body["voice"] == "df_victoria"
         assert body["input"] == "Hallo Welt"
         return httpx.Response(200, content=b"FAKE_WAV_BYTES")
@@ -99,6 +130,7 @@ async def test_speak_text_writes_file(tmp_path: Path) -> None:
     assert out.exists()
     assert out.read_bytes() == b"FAKE_WAV_BYTES"
     assert res["bytes"] == len(b"FAKE_WAV_BYTES")
+    assert res["model"] == "tts"
 
     with pytest.raises(ValueError, match="Unsupported response_format"):
         await client.speak_text("test", response_format="exe")
@@ -107,14 +139,16 @@ async def test_speak_text_writes_file(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 async def test_embed_text_with_query_prefix() -> None:
     seen_input: list[str] = []
+    seen_model: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
+        seen_model.append(body["model"])
         seen_input.extend(body["input"])
         return httpx.Response(
             200,
             json={
-                "model": "qwen3-embedding",
+                "model": "embedding",
                 "data": [
                     {"index": 1, "embedding": [0.3, 0.4]},
                     {"index": 0, "embedding": [0.1, 0.2]},
@@ -125,6 +159,8 @@ async def test_embed_text_with_query_prefix() -> None:
 
     client = LocalMediaClient(base_url="http://mock:21080/v1", http_client=_mock_client(handler))
     res = await client.embed_text(["first", "second"], query_prefix=True)
+    assert seen_model == ["embedding"]
+    assert res["model"] == "embedding"
     assert res["count"] == 2
     assert res["dimensions"] == 2
     assert res["embeddings"] == [[0.1, 0.2], [0.3, 0.4]]
@@ -138,7 +174,7 @@ async def test_generate_image_decodes_b64_and_saves(tmp_path: Path) -> None:
 
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
-        assert body["model"] == "z-image-turbo"
+        assert body["model"] == "image"
         assert body["response_format"] == "b64_json"
         return httpx.Response(200, json={"data": [{"b64_json": encoded}]})
 
@@ -149,6 +185,7 @@ async def test_generate_image_decodes_b64_and_saves(tmp_path: Path) -> None:
     )
     explicit = tmp_path / "out" / "hero.png"
     res = await client.generate_image("minimalist diagram", output_path=str(explicit))
+    assert res["model"] == "image"
     assert res["files"] == [str(explicit.resolve())]
     assert explicit.read_bytes() == png_bytes
 
@@ -156,9 +193,11 @@ async def test_generate_image_decodes_b64_and_saves(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 async def test_server_call_tool_roundtrip(tmp_path: Path) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        assert body["model"] == "embedding"
         return httpx.Response(
             200,
-            json={"model": "qwen3-embedding", "data": [{"index": 0, "embedding": [1.0, 2.0, 3.0]}]},
+            json={"model": "embedding", "data": [{"index": 0, "embedding": [1.0, 2.0, 3.0]}]},
         )
 
     server = create_server(
@@ -199,7 +238,6 @@ async def test_extract_document_success_ocr_and_spill(
 
     client = LocalMediaClient(base_url="http://mock:21080/v1", output_dir=tmp_path / "out")
 
-    # 1. Standard extraction (no OCR, no truncation)
     res = await client.extract_document(str(doc), pdf_page_limit=5)
     assert res["mime_type"] == "application/pdf"
     assert res["text"] == "A" * 100
@@ -213,7 +251,6 @@ async def test_extract_document_success_ocr_and_spill(
     assert "--pdf-page-limit" in cli_args and "5" in cli_args
     assert "--no-config-discovery" in cli_args
 
-    # 2. OCR enabled + truncation spills full text to output_dir
     res_ocr = await client.extract_document(
         str(doc),
         ocr=True,
@@ -258,7 +295,6 @@ async def test_extract_document_validation_and_missing_binary(
     with pytest.raises(FileNotFoundError, match="XBERG_BIN"):
         await client.extract_document(str(doc))
 
-    # D3-9: ocr_language validation & dead _client() removed
     assert not hasattr(LocalMediaClient, "_client")
     with pytest.raises(ValueError, match="Invalid ocr_language"):
         await client.extract_document(str(doc), ocr=True, ocr_language="eng;rm -rf /")
@@ -270,11 +306,10 @@ async def test_extract_document_validation_and_missing_binary(
 async def test_extract_document_error_paths_and_cancellation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """D3-5 & D3-8: extract_document handles timeout, non-zero exit, invalid JSON, and cancellation."""
+    """extract_document handles timeout, non-zero exit, invalid JSON, and cancellation."""
     doc = tmp_path / "sample.pdf"
     doc.write_bytes(b"%PDF-1.4\nbody")
 
-    # 1. Non-zero exit code
     fail_xberg = tmp_path / "xberg-fail"
     fail_xberg.write_text(
         "#!/usr/bin/env python3\nimport sys\nsys.stderr.write('boom\\n')\nsys.exit(2)\n",
@@ -286,7 +321,6 @@ async def test_extract_document_error_paths_and_cancellation(
     with pytest.raises(RuntimeError, match="exited with code 2: boom"):
         await client.extract_document(str(doc))
 
-    # 2. Invalid JSON
     bad_json_xberg = tmp_path / "xberg-bad-json"
     bad_json_xberg.write_text(
         "#!/usr/bin/env python3\nprint('not-json')\n",
@@ -297,7 +331,6 @@ async def test_extract_document_error_paths_and_cancellation(
     with pytest.raises(RuntimeError, match="invalid JSON"):
         await client.extract_document(str(doc))
 
-    # 3. Timeout kills and reaps subprocess
     slow_xberg = tmp_path / "xberg-slow"
     slow_xberg.write_text(
         "#!/usr/bin/env python3\nimport time\ntime.sleep(30)\n",
@@ -311,7 +344,6 @@ async def test_extract_document_error_paths_and_cancellation(
     with pytest.raises(RuntimeError, match="timed out"):
         await fast_timeout_client.extract_document(str(doc))
 
-    # 4. Task cancellation kills and reaps subprocess cleanly
     pid_file = tmp_path / "slow.pid"
     cancel_xberg = tmp_path / "xberg-cancel"
     cancel_xberg.write_text(
@@ -332,8 +364,5 @@ async def test_extract_document_error_paths_and_cancellation(
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    # Child process must be dead/reaped
-    import os
-
     with pytest.raises(ProcessLookupError):
         os.kill(child_pid, 0)

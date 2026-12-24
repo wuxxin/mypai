@@ -1,4 +1,4 @@
-"""Contract tests for principal-mcp and bin/principal-*."""
+"""Contract tests for principal-mcp (exact 15 tools: Human I/O, Work Board, admin Host Ops) and bin/principal-*."""
 
 from __future__ import annotations
 
@@ -13,6 +13,12 @@ import httpx
 import pytest
 
 from mypai.mcp.principal import PrincipalGatewayClient, build_server
+
+
+def _tool_data(result: Any) -> dict[str, Any]:
+    if getattr(result, "structured_content", None) is not None:
+        return dict(result.structured_content)
+    return dict(json.loads(result.content[0].text))
 
 
 @pytest.mark.asyncio
@@ -49,13 +55,26 @@ async def test_principal_mcp_tools_contract() -> None:
     tools = await server.list_tools()
     tool_names = {t.name for t in tools}
     assert tool_names == {
+        # Human I/O (6)
         "principal_inform",
         "principal_react",
         "principal_request_approval",
         "principal_list_approvals",
         "principal_ask_question",
         "principal_gateway_health",
+        # Work Board (7)
+        "board_list",
+        "board_get",
+        "board_create",
+        "board_update",
+        "board_action",
+        "board_merge",
+        "board_plan",
+        # Host Ops (2)
+        "gateway_system_upgrade",
+        "gateway_system_restart",
     }
+    assert len(tool_names) == 15
 
     assert (await client.health())["ok"] is True
     inform_res = await client.inform(
@@ -94,6 +113,187 @@ async def test_principal_mcp_tools_contract() -> None:
 
     for _, _, _, auth in seen:
         assert auth == "Bearer tok-123"
+
+
+@pytest.mark.asyncio
+async def test_principal_mcp_board_tools_canonical_routes() -> None:
+    """All 7 Work Board tools hit canonical /v1/board/cards/* routes and NEVER /routing."""
+    calls: list[tuple[str, str, dict[str, str], dict[str, Any] | None]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode()) if req.content else None
+        calls.append((req.method, req.url.path, dict(req.url.params), body))
+        assert not req.url.path.endswith("/routing"), (
+            "Deprecated /routing route must never be called"
+        )
+        return httpx.Response(200, json={"ok": True, "path": req.url.path})
+
+    client = PrincipalGatewayClient(
+        base_url="http://127.0.0.1:22085",
+        bearer_token="tok-board",
+        transport=httpx.MockTransport(handler),
+    )
+    server = build_server(client)
+
+    res_list = _tool_data(
+        await server.call_tool(
+            "board_list",
+            {"status": "review", "privacy_scope": "non_private", "limit": 25},
+        )
+    )
+    assert res_list["path"] == "/v1/board/cards"
+    assert calls[-1][0] == "GET"
+    assert calls[-1][2] == {"status": "review", "privacy_scope": "non_private", "limit": "25"}
+
+    res_get = _tool_data(await server.call_tool("board_get", {"card_id": "WK-1"}))
+    assert res_get["path"] == "/v1/board/cards/WK-1"
+
+    res_plan = _tool_data(await server.call_tool("board_plan", {"card_id": "WK-1"}))
+    assert res_plan["path"] == "/v1/board/cards/WK-1/plan"
+
+    res_create = _tool_data(
+        await server.call_tool(
+            "board_create",
+            {
+                "title": "Fix probe",
+                "description": "Add runner probe",
+                "privacy_scope": "non_private",
+                "status": "ideas",
+                "priority": 150,
+            },
+        )
+    )
+    assert res_create["path"] == "/v1/board/cards"
+    assert calls[-1][0] == "POST"
+    assert calls[-1][3] is not None and calls[-1][3]["title"] == "Fix probe"
+
+    res_update = _tool_data(
+        await server.call_tool("board_update", {"card_id": "WK-1", "priority": 200})
+    )
+    assert res_update["path"] == "/v1/board/cards/WK-1"
+    assert calls[-1][0] == "PATCH"
+    assert calls[-1][3] == {"priority": 200}
+
+    with pytest.raises(Exception, match="at least one field"):
+        await server.call_tool("board_update", {"card_id": "WK-1"})
+
+    # All 8 canonical board_action operations
+    action_cases: list[tuple[dict[str, Any], str]] = [
+        ({"card_id": "WK-1", "action": "promote", "priority": 50}, "/v1/board/cards/WK-1/promote"),
+        ({"card_id": "WK-1", "action": "approve_plan"}, "/v1/board/cards/WK-1/approve-plan"),
+        (
+            {
+                "card_id": "WK-1",
+                "action": "request_changes",
+                "feedback": "Tighten tests",
+                "kind": "adjust",
+            },
+            "/v1/board/cards/WK-1/request-changes",
+        ),
+        ({"card_id": "WK-1", "action": "replan"}, "/v1/board/cards/WK-1/replan"),
+        ({"card_id": "WK-1", "action": "ship"}, "/v1/board/cards/WK-1/ship"),
+        (
+            {"card_id": "WK-1", "action": "park", "reason": "someday", "note": "later"},
+            "/v1/board/cards/WK-1/park",
+        ),
+        ({"card_id": "WK-1", "action": "resume"}, "/v1/board/cards/WK-1/resume"),
+        (
+            {
+                "card_id": "WK-1",
+                "action": "privacy_scope",
+                "privacy_scope": "private_required",
+            },
+            "/v1/board/cards/WK-1/privacy-scope",
+        ),
+    ]
+    for args, expected_path in action_cases:
+        res = _tool_data(await server.call_tool("board_action", args))
+        assert res["path"] == expected_path
+        assert calls[-1][0] == "POST"
+
+    # Validation guards on board_action
+    with pytest.raises(Exception, match="requires non-empty feedback"):
+        await server.call_tool("board_action", {"card_id": "WK-1", "action": "request_changes"})
+    with pytest.raises(Exception, match="requires privacy_scope"):
+        await server.call_tool("board_action", {"card_id": "WK-1", "action": "privacy_scope"})
+
+    # board_merge
+    res_merge = _tool_data(
+        await server.call_tool("board_merge", {"source_id": "WK-2", "target_id": "WK-1"})
+    )
+    assert res_merge["path"] == "/v1/board/cards/WK-1/merge"
+    assert calls[-1][0] == "POST"
+    assert calls[-1][3] == {"source_id": "WK-2"}
+
+    # Merge self and traversal guards reject before HTTP dispatch
+    before = len(calls)
+    with pytest.raises(Exception, match="distinct"):
+        await server.call_tool("board_merge", {"source_id": "WK-1", "target_id": "WK-1"})
+    with pytest.raises(Exception, match="Invalid card_id"):
+        await server.call_tool("board_get", {"card_id": "../secret"})
+    with pytest.raises(Exception, match="Invalid target_id"):
+        await server.call_tool("board_merge", {"source_id": "WK-2", "target_id": "../WK-1"})
+    assert len(calls) == before
+
+
+@pytest.mark.asyncio
+async def test_principal_mcp_gateway_system_ops_admin_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """gateway_system_upgrade & gateway_system_restart enforce PEERS_ROLE=admin locally and send header."""
+    calls: list[tuple[str, str, dict[str, str], dict[str, Any] | None]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode()) if req.content else None
+        calls.append((req.method, req.url.path, dict(req.headers), body))
+        return httpx.Response(202, json={"ok": True, "approval_id": "AP-99"})
+
+    # Non-admin roles fail closed BEFORE any HTTP request
+    for non_admin in ("", "limited", "peer", "coordinator"):
+        if non_admin:
+            monkeypatch.setenv("PEERS_ROLE", non_admin)
+        else:
+            monkeypatch.delenv("PEERS_ROLE", raising=False)
+        server = build_server(
+            PrincipalGatewayClient(
+                base_url="http://127.0.0.1:22085",
+                bearer_token="tok-sys",
+                transport=httpx.MockTransport(handler),
+            )
+        )
+        with pytest.raises(Exception, match="requires PEERS_ROLE=admin"):
+            await server.call_tool("gateway_system_upgrade", {"target": "mypai"})
+        with pytest.raises(Exception, match="requires PEERS_ROLE=admin"):
+            await server.call_tool("gateway_system_restart", {"target": "mypai-gateway.service"})
+    assert calls == []
+
+    # Admin role succeeds and sends X-MyPAI-Peers-Role: admin
+    monkeypatch.setenv("PEERS_ROLE", "admin")
+    monkeypatch.setenv("MYPAI_CALLER_SOURCE", "antigravity-bridge")
+    admin_server = build_server(
+        PrincipalGatewayClient(
+            base_url="http://127.0.0.1:22085",
+            bearer_token="tok-sys",
+            transport=httpx.MockTransport(handler),
+        )
+    )
+    up_res = _tool_data(await admin_server.call_tool("gateway_system_upgrade", {"target": "all"}))
+    assert up_res["approval_id"] == "AP-99"
+    assert calls[-1][0] == "POST"
+    assert calls[-1][1] == "/v1/system/upgrade"
+    assert calls[-1][2]["x-mypai-peers-role"] == "admin"
+    assert calls[-1][2]["authorization"] == "Bearer tok-sys"
+    assert calls[-1][3] is not None and calls[-1][3]["target"] == "all"
+    assert calls[-1][3]["source"] == "antigravity-bridge"
+
+    rs_res = _tool_data(
+        await admin_server.call_tool("gateway_system_restart", {"target": "mypai-gateway.service"})
+    )
+    assert rs_res["approval_id"] == "AP-99"
+    assert calls[-1][0] == "POST"
+    assert calls[-1][1] == "/v1/system/restart"
+    assert calls[-1][2]["x-mypai-peers-role"] == "admin"
+    assert calls[-1][3] is not None and calls[-1][3]["unit"] == "mypai-gateway.service"
 
 
 @pytest.mark.asyncio
@@ -171,7 +371,6 @@ def test_principal_cli_stdin_file_uniform_flags_and_source_env(
     monkeypatch.setenv("MYPAI_SESSION_NAME", "principal-chat")
     monkeypatch.setattr(httpx, "post", _fake_post)
 
-    # 1. principal-inform: '-' stdin sentinel preserves backticks verbatim
     inform_mod = _load_cli("principal-inform")
     monkeypatch.setattr("sys.stdin", io.StringIO("Checked `mypai.yml` ok"))
     assert inform_mod.main(["--tier", "work_complete", "--target-channel", "desktop", "-"]) == 0
@@ -186,7 +385,6 @@ def test_principal_cli_stdin_file_uniform_flags_and_source_env(
     assert body["session_name"] == "principal-chat"
     assert hdrs["X-MyPAI-Session-Name"] == "principal-chat"
 
-    # 2. principal-inform: --file, --field, --urgency, --voice-text, --voice, --ttl-seconds, --on-unread-timeout
     body_file = tmp_path / "msg.md"
     body_file.write_text("From file `docs/todo.md`", encoding="utf-8")
     assert (
@@ -222,7 +420,6 @@ def test_principal_cli_stdin_file_uniform_flags_and_source_env(
     assert body["on_unread_timeout"] == "escalate_messenger"
     assert body["source"] == "principal-chat"
 
-    # 3. principal-approval: '-' stdin sentinel, -f/--file, --urgency, --target-channel, --ttl-seconds
     approval_mod = _load_cli("principal-approval")
     monkeypatch.setattr("sys.stdin", io.StringIO("Approve `deploy.sh`"))
     assert (
@@ -261,7 +458,6 @@ def test_principal_cli_stdin_file_uniform_flags_and_source_env(
     assert captured[-1][1]["summary"] == "Summary from -f"
     assert captured[-1][1]["ttl_seconds"] == 90
 
-    # 4. principal-ask: '-' stdin sentinel, -f/--file, --urgency, uniform flags
     ask_mod = _load_cli("principal-ask")
     monkeypatch.setattr("sys.stdin", io.StringIO("Pick `mode`?"))
     assert (
@@ -310,7 +506,7 @@ def test_principal_cli_stdin_file_uniform_flags_and_source_env(
 async def test_principal_mcp_unified_fields_and_caller_metadata(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """principal-mcp forwards inform/ask/approval Phase 8 fields and top-level session attribution."""
+    """principal-mcp forwards inform/ask/approval fields and top-level session attribution."""
     monkeypatch.setenv("MYPAI_CALLER_SOURCE", "4242/omp")
     monkeypatch.setenv("MYPAI_CALLER_TYPE", "workflow")
     monkeypatch.setenv("MYPAI_CALLER_LLM", "local")
@@ -345,7 +541,7 @@ async def test_principal_mcp_unified_fields_and_caller_metadata(
             "reaction_actions": {"🚀": {"type": "workflow", "workflow": "deploy", "params": {}}},
             "voice_text": "  Build is green.  ",
             "voice": "af_heart",
-            "voice_model": "kokoro",
+            "voice_model": "tts",
             "target_channel": "messenger",
             "unread_timeout_seconds": 600,
             "on_unread_timeout": "escalate_messenger",
@@ -392,7 +588,7 @@ async def test_principal_mcp_unified_fields_and_caller_metadata(
     assert inf["interaction_mode"] == "reactions"
     assert inf["voice_text"] == "Build is green."
     assert inf["voice"] == "af_heart"
-    assert inf["voice_model"] == "kokoro"
+    assert inf["voice_model"] == "tts"
     assert inf["target_channel"] == "messenger"
     assert inf["unread_timeout_seconds"] == 600
     assert inf["on_unread_timeout"] == "escalate_messenger"
@@ -407,8 +603,6 @@ async def test_principal_mcp_unified_fields_and_caller_metadata(
     assert ask["llm"] == "local"
     assert ask["urgency"] == "urgent"
     assert ask["target_channel"] == "desktop"
-    assert "on_timeout" not in ask
-    assert "max_parked_seconds" not in ask
     assert ask["ui_surface"] == surface
     assert ask["session_id"] == "sid-top"
     assert ask["session_name"] == "principal-chat"
@@ -424,8 +618,6 @@ async def test_principal_mcp_unified_fields_and_caller_metadata(
     assert ap["tool_call_id"] == "tc-9"
     assert ap["parent_tool_call_id"] == "tc-0"
     assert ap["plan_file_path"] == "/tmp/omp-9/plan.md"
-    assert "on_timeout" not in ap
-    assert "max_parked_seconds" not in ap
     assert ap["ui_surface"] == surface
     assert ap["session_id"] == "sid-top"
     assert ap["session_name"] == "principal-chat"
