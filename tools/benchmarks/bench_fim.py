@@ -468,7 +468,13 @@ def run_benchmark(
 
     owns_client = client is None and not dry_run
     http_client = (
-        client if client is not None else (httpx.Client(timeout=timeout_s) if not dry_run else None)
+        client
+        if client is not None
+        else (
+            httpx.Client(timeout=timeout_s, headers={"X-Client-Id": "mypai-bench"})
+            if not dry_run
+            else None
+        )
     )
     vram_before = None if dry_run else read_gpu_vram_used_gib()
 

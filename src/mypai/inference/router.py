@@ -509,7 +509,7 @@ DEFAULT_SERVICE_PHYSICAL_MODELS: dict[str, str] = {
     "chat": "qwen3.8-flash-next",
     "tiny": "nanbeige4.3-3b",
     "embedding": "qwen3-embedding",
-    "fim": "sweep-next-edit-1.5B",
+    "fim": "qwen2.5-coder-fim",
     "rerank": "qwen3-reranker",
     "stt": "parakeet-tdt-0.6b-v3",
     "tts": "kokoro",

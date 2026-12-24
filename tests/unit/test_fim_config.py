@@ -83,7 +83,7 @@ def test_local_fim_confinement_and_router_backend() -> None:
     assert fim_backend["host"] == "127.0.0.1"
     assert fim_backend["port"] == 20083
     assert fim_backend["alias"] == "fim"
-    assert fim_backend["physical_model"] == "sweep-next-edit-1.5B"
+    assert fim_backend["physical_model"] == "qwen2.5-coder-fim"
     assert fim_backend["engine"] == "llama.cpp"
     assert fim_backend["aliases"] == []
 

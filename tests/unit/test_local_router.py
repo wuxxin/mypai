@@ -84,7 +84,7 @@ def test_canonical_router_yml_loads_all_backends(monkeypatch: pytest.MonkeyPatch
     assert router_mod.resolve_service_physical_model("chat") == "qwen3.8-flash-next"
     assert router_mod.resolve_service_physical_model("tiny") == "nanbeige4.3-3b"
     assert router_mod.resolve_service_physical_model("embedding") == "qwen3-embedding"
-    assert router_mod.resolve_service_physical_model("fim") == "sweep-next-edit-1.5B"
+    assert router_mod.resolve_service_physical_model("fim") == "qwen2.5-coder-fim"
     assert router_mod.resolve_service_physical_model("stt") == "parakeet-tdt-0.6b-v3"
     assert router_mod.resolve_service_physical_model("tts") == "kokoro"
     assert router_mod.resolve_service_physical_model("image") == "z-image-turbo"

@@ -46,7 +46,7 @@ backends:
     enabled: true
     timeout_seconds: 30.0
     alias: fim
-    physical_model: sweep-next-edit-1.5B
+    physical_model: qwen2.5-coder-fim
     aliases: []
     engine: llama.cpp
 
