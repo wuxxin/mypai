@@ -9,6 +9,7 @@ offline without X11/Wayland.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import contextlib
 import importlib
 import json
@@ -19,7 +20,8 @@ import signal
 import subprocess
 import sys
 import threading
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable, Coroutine
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
@@ -28,9 +30,28 @@ import httpx
 from mypai.defaults import (
     DEFAULT_GATEWAY_URL,
     DEFAULT_HTTP_TIMEOUT_SECONDS,
+    DEFAULT_ROUTER_BASE_URL,
     default_desktop_bridge_socket,
+    default_lifeos_cwd,
+    default_lifeos_dir,
     default_xdg_state_home,
+    normalize_router_base_url,
     resolve_gateway_token,
+)
+from mypai.desktop.dictation import (
+    DEFAULT_MAX_DICTATION_SECONDS,
+    DictationTranscriptionClient,
+    MediaMuteController,
+    PipeWireAudioRecorder,
+    ensure_host_dictation_environment,
+)
+from mypai.feedback_queue import (
+    FeedbackItem,
+    FeedbackQueue,
+    FeedbackSource,
+    FeedbackSurface,
+    FeedbackTheme,
+    contains_private_path_cue,
 )
 from mypai.gateway.schemas import (
     ApprovalPlanResponse,
@@ -55,11 +76,21 @@ from mypai.gateway.ui_surface import (
     parse_ui_surface,
     validate_surface_submission,
 )
+from mypai.ids import short_handle
 
 log = logging.getLogger("mypai.desktop.attention_gui")
 
 URGENCY_ORDER: tuple[AttentionUrgency, ...] = ("urgent", "normal", "low")
 VALID_ROUTING_MODES: tuple[RoutingMode, ...] = ("auto", "desktop", "mobile", "dnd")
+VALID_WISH_SURFACES: tuple[FeedbackSurface, ...] = (
+    "webui",
+    "router-ui",
+    "gtk4",
+    "tray",
+    "desktop",
+    "other",
+)
+VALID_WISH_THEMES: tuple[FeedbackTheme, ...] = ("unknown", "dark", "light")
 _URGENCY_RANK: dict[str, int] = {"urgent": 3, "normal": 2, "low": 1}
 
 _ATTENTION_CSS = """
@@ -93,11 +124,17 @@ _ATTENTION_CSS = """
 __all__ = [
     "AttentionController",
     "AttentionError",
+    "DesktopVoiceNoteController",
     "URGENCY_ORDER",
     "VALID_ROUTING_MODES",
+    "VALID_WISH_SURFACES",
+    "VALID_WISH_THEMES",
+    "VoiceNoteCaptureResult",
     "copy_to_clipboard",
+    "derive_wish_title",
     "extract_item_ui_surface",
     "format_routing_pill_label",
+    "format_voice_note_receipt",
     "group_items_by_urgency",
     "item_symbolic_icon",
     "main",
@@ -109,6 +146,324 @@ __all__ = [
 
 class AttentionError(RuntimeError):
     """Raised when a Principal Gateway attention API call fails."""
+
+
+@dataclass(frozen=True)
+class VoiceNoteCaptureResult:
+    """Result of one host-local voice-note start/stop & Gateway routing cycle."""
+
+    ok: bool
+    recording: bool = False
+    transcript: str = ""
+    raw_text: str = ""
+    route: str = ""
+    target_entity_id: str | None = None
+    auto_filed: bool = False
+    detail: str = ""
+    error: str | None = None
+
+
+def derive_wish_title(title: str, note: str, *, has_image: bool = False) -> str:
+    """Derive a clean wish title from explicit title or first line of note."""
+    cleaned_title = " ".join((title or "").split())
+    if cleaned_title:
+        return cleaned_title[:240]
+    first_line = next((ln.strip() for ln in (note or "").splitlines() if ln.strip()), "")
+    if first_line:
+        cleaned_line = " ".join(first_line.split())
+        if len(cleaned_line) > 96:
+            return cleaned_line[:93].rstrip() + "..."
+        return cleaned_line
+    return "UI screenshot wish" if has_image else "UI wish"
+
+
+def format_voice_note_receipt(result: VoiceNoteCaptureResult) -> str:
+    """Format a concise non-noisy confirmation string for a routed desktop voice note."""
+    if not result.ok:
+        return f"Voice note failed: {result.error or 'unknown error'}"
+    if result.recording:
+        return "Recording voice note… click again to stop"
+    if not result.transcript:
+        return "Voice note empty — nothing sent"
+    route_labels = {
+        "board": "Work Board",
+        "wish": "UI Wish Queue",
+        "note": "LifeOS Note",
+        "chat": "Principal Chat",
+    }
+    label = route_labels.get(result.route, result.route or "Gateway")
+    if result.target_entity_id:
+        return f"Voice note -> {label} ({result.target_entity_id})"
+    return f"Voice note -> {label}"
+
+
+class DesktopVoiceNoteController:
+    """Host-only voice-note recorder reusing PipeWire + MPRIS mute + ``/v1/audio/dictations``.
+
+    SECURITY INVARIANT:
+    - Microphone capture MUST ONLY be initiated locally from host SNI tray or GTK4
+      ``mypai-attention`` — NEVER exposed over ``desktop-bridge.sock`` or ``/v1/*``.
+    - Temporary WAVs live strictly in ``0700`` ``$XDG_RUNTIME_DIR/mypai/dictation/``
+      and are unlinked in ``finally:`` immediately after transcription returns.
+    """
+
+    def __init__(
+        self,
+        *,
+        media_mute: MediaMuteController | None = None,
+        recorder: PipeWireAudioRecorder | None = None,
+        transcriber: DictationTranscriptionClient | None = None,
+        on_submit: Callable[[dict[str, Any]], Awaitable[dict[str, Any] | None]] | None = None,
+        max_duration_seconds: float = DEFAULT_MAX_DICTATION_SECONDS,
+        on_state_changed: Callable[[bool], Any] | None = None,
+        on_notify: Callable[[str, str], Awaitable[Any]] | None = None,
+    ) -> None:
+        self._media_mute = media_mute or MediaMuteController()
+        self._recorder = recorder or PipeWireAudioRecorder()
+        self._transcriber = transcriber or DictationTranscriptionClient()
+        self._on_submit = on_submit
+        self._max_duration_seconds = max(1.0, float(max_duration_seconds))
+        self._on_state_changed = on_state_changed
+        self._on_notify = on_notify
+
+        self._lock = asyncio.Lock()
+        self._recording = False
+        self._cap_task: asyncio.Task[None] | None = None
+
+    @property
+    def recording(self) -> bool:
+        return self._recording
+
+    @property
+    def max_duration_seconds(self) -> float:
+        return self._max_duration_seconds
+
+    def _emit_recording_state(self, active: bool) -> None:
+        self._recording = active
+        if self._on_state_changed is not None:
+            with contextlib.suppress(Exception):
+                self._on_state_changed(active)
+
+    def _cancel_cap_timer(self) -> None:
+        task = self._cap_task
+        self._cap_task = None
+        if task is not None and not task.done():
+            current = asyncio.current_task()
+            if task is not current:
+                task.cancel()
+
+    async def _cap_timer_runner(self) -> None:
+        try:
+            await asyncio.sleep(self._max_duration_seconds)
+            if self._recording:
+                log.info(
+                    "Voice note reached safety cap (%.0fs); stopping automatically",
+                    self._max_duration_seconds,
+                )
+                await self.stop()
+        except asyncio.CancelledError:
+            return
+
+    async def toggle(self) -> VoiceNoteCaptureResult:
+        """Toggle voice-note recording: click 1 starts, click 2 stops, transcribes & routes."""
+        if not self._recording:
+            return await self.start()
+        return await self.stop()
+
+    async def start(self) -> VoiceNoteCaptureResult:
+        """Start host-local media-muting PipeWire voice-note capture."""
+        async with self._lock:
+            if self._recording:
+                return VoiceNoteCaptureResult(ok=True, recording=True)
+            ensure_host_dictation_environment()
+            try:
+                await self._media_mute.mute_and_pause()
+                await self._recorder.start()
+            except Exception as exc:
+                await self._media_mute.restore()
+                self._emit_recording_state(False)
+                if self._on_notify is not None:
+                    with contextlib.suppress(Exception):
+                        await self._on_notify("Voice note unavailable", str(exc))
+                return VoiceNoteCaptureResult(ok=False, error=str(exc))
+            except BaseException:
+                await self._media_mute.restore()
+                self._emit_recording_state(False)
+                raise
+
+            self._emit_recording_state(True)
+            self._cap_task = asyncio.create_task(
+                self._cap_timer_runner(),
+                name="mypai-voice-note-safety-cap",
+            )
+            return VoiceNoteCaptureResult(ok=True, recording=True)
+
+    async def stop(self) -> VoiceNoteCaptureResult:
+        """Stop capture, restore media, transcribe, unlink temp WAV, and post to ``/v1/voice-notes``."""
+        wav_path: Path | None = None
+        async with self._lock:
+            if not self._recording and not self._recorder.recording:
+                return VoiceNoteCaptureResult(ok=True, recording=False)
+            self._cancel_cap_timer()
+            wav_hint = self._recorder.wav_path
+            try:
+                wav_path = await self._recorder.stop()
+            except BaseException:
+                if wav_hint is not None:
+                    with contextlib.suppress(OSError):
+                        wav_hint.unlink(missing_ok=True)
+                raise
+            finally:
+                await self._media_mute.restore()
+                self._emit_recording_state(False)
+
+        if wav_path is None or not wav_path.is_file():
+            return VoiceNoteCaptureResult(ok=False, error="No recorded voice-note audio found")
+
+        try:
+            transcript = await self._transcriber.transcribe_wav(wav_path)
+        except Exception as exc:
+            log.warning("Voice-note transcription failed: %s", exc)
+            if self._on_notify is not None:
+                with contextlib.suppress(Exception):
+                    await self._on_notify("Voice note failed", str(exc))
+            return VoiceNoteCaptureResult(ok=False, error=str(exc))
+        finally:
+            # Security invariant: unlink temp WAV immediately after transcription returns
+            with contextlib.suppress(OSError):
+                wav_path.unlink(missing_ok=True)
+
+        cleaned = transcript.text.strip()
+        if not cleaned:
+            return VoiceNoteCaptureResult(ok=True, transcript="", raw_text=transcript.raw_text)
+
+        payload: dict[str, Any] = {
+            "transcript": cleaned,
+            "source": "desktop",
+            "metadata": {
+                "raw_text": transcript.raw_text,
+                "cleanup_fallback": transcript.cleanup_fallback,
+                "duration_s": transcript.duration_s,
+            },
+        }
+        if self._on_submit is None:
+            return VoiceNoteCaptureResult(
+                ok=False,
+                transcript=cleaned,
+                raw_text=transcript.raw_text,
+                error="Voice note submission handler is not configured",
+            )
+
+        try:
+            resp = await self._on_submit(payload)
+        except Exception as exc:
+            log.warning("Voice-note Gateway submission failed: %s", exc)
+            if self._on_notify is not None:
+                with contextlib.suppress(Exception):
+                    await self._on_notify("Voice note failed", str(exc))
+            return VoiceNoteCaptureResult(
+                ok=False,
+                transcript=cleaned,
+                raw_text=transcript.raw_text,
+                error=str(exc),
+            )
+
+        if not isinstance(resp, dict):
+            msg = "Gateway POST /v1/voice-notes failed"
+            if self._on_notify is not None:
+                with contextlib.suppress(Exception):
+                    await self._on_notify("Voice note failed", msg)
+            return VoiceNoteCaptureResult(
+                ok=False,
+                transcript=cleaned,
+                raw_text=transcript.raw_text,
+                error=msg,
+            )
+
+        result = VoiceNoteCaptureResult(
+            ok=bool(resp.get("ok", True)),
+            recording=False,
+            transcript=cleaned,
+            raw_text=transcript.raw_text,
+            route=str(resp.get("route") or ""),
+            target_entity_id=(
+                str(resp["target_entity_id"]) if resp.get("target_entity_id") else None
+            ),
+            auto_filed=bool(resp.get("auto_filed", False)),
+            detail=str(resp.get("detail") or ""),
+            error=str(resp["error"]) if resp.get("error") else None,
+        )
+        if self._on_notify is not None:
+            with contextlib.suppress(Exception):
+                await self._on_notify("Voice note", format_voice_note_receipt(result))
+        return result
+
+    async def shutdown(self) -> None:
+        """Abort any active voice-note recording, restoring media and unlinking WAV."""
+        async with self._lock:
+            self._cancel_cap_timer()
+            wav_path: Path | None = self._recorder.wav_path
+            try:
+                if self._recording or self._recorder.recording:
+                    stopped_path = await self._recorder.stop()
+                    if stopped_path is not None:
+                        wav_path = stopped_path
+            finally:
+                await self._media_mute.restore()
+                self._emit_recording_state(False)
+                if wav_path is not None:
+                    with contextlib.suppress(OSError):
+                        wav_path.unlink(missing_ok=True)
+
+
+_REAL_THREAD = threading.Thread
+
+
+class _BackgroundAsyncLoop:
+    """Single-thread asyncio runner keeping host PipeWire voice-note subprocesses on one loop."""
+
+    def __init__(self) -> None:
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+
+    def _ensure_started(self) -> asyncio.AbstractEventLoop:
+        with self._lock:
+            if self._loop is not None and self._thread is not None and self._thread.is_alive():
+                return self._loop
+            ready = threading.Event()
+            holder: dict[str, asyncio.AbstractEventLoop] = {}
+
+            def _run() -> None:
+                loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
+                holder["loop"] = loop
+                ready.set()
+                loop.run_forever()
+                loop.close()
+
+            t = _REAL_THREAD(target=_run, name="mypai-attention-async", daemon=True)
+            t.start()
+            ready.wait(timeout=5.0)
+            self._loop = holder["loop"]
+            self._thread = t
+            return self._loop
+
+    def run(self, coro: Coroutine[Any, Any, Any], *, timeout: float = 90.0) -> Any:
+        loop = self._ensure_started()
+        fut = asyncio.run_coroutine_threadsafe(coro, loop)
+        return fut.result(timeout=timeout)
+
+    def close(self) -> None:
+        with self._lock:
+            loop = self._loop
+            thread = self._thread
+            self._loop = None
+            self._thread = None
+        if loop is not None and not loop.is_closed():
+            loop.call_soon_threadsafe(loop.stop)
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=2.0)
 
 
 def _candidate_callback_token_paths() -> list[Path]:
@@ -238,9 +593,16 @@ class AttentionController:
         url_opener: Callable[[str], Any] | None = None,
         capture_runner: Callable[..., Any] | None = None,
         clipboard_copier: Callable[[str], tuple[bool, str]] | None = None,
+        feedback_queue: FeedbackQueue | None = None,
+        router_base_url: str | None = None,
+        voice_note_controller: DesktopVoiceNoteController | None = None,
+        biofeedback_runner: Callable[..., Any] | None = None,
         timeout: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
     ) -> None:
         self._gateway_url = gateway_url.rstrip("/")
+        self._router_base_url = normalize_router_base_url(
+            router_base_url or DEFAULT_ROUTER_BASE_URL
+        )
         self._token = token.strip()
         self._timeout = max(1.0, float(timeout))
         self._owns_client = http_client is None
@@ -251,12 +613,57 @@ class AttentionController:
         self._url_opener = url_opener
         self._capture_runner = capture_runner
         self._clipboard_copier = clipboard_copier
+        self._feedback_queue = feedback_queue
+        self._voice_note_controller = voice_note_controller
+        self._biofeedback_runner = biofeedback_runner
+        self._async_runner: _BackgroundAsyncLoop | None = None
 
     @property
     def gateway_url(self) -> str:
         return self._gateway_url
 
+    @property
+    def voice_note_recording(self) -> bool:
+        return bool(self._voice_note_controller and self._voice_note_controller.recording)
+
+    def _get_feedback_queue(self) -> FeedbackQueue:
+        if self._feedback_queue is None:
+            self._feedback_queue = FeedbackQueue()
+        return self._feedback_queue
+
+    def _get_voice_note_controller(self) -> DesktopVoiceNoteController:
+        if self._voice_note_controller is None:
+
+            async def _submit(payload: dict[str, Any]) -> dict[str, Any] | None:
+                return await asyncio.to_thread(
+                    self.submit_voice_note,
+                    str(payload.get("transcript") or ""),
+                    source=str(payload.get("source") or "desktop"),
+                    metadata=(
+                        dict(payload["metadata"])
+                        if isinstance(payload.get("metadata"), dict)
+                        else None
+                    ),
+                )
+
+            self._voice_note_controller = DesktopVoiceNoteController(
+                media_mute=MediaMuteController(),
+                recorder=PipeWireAudioRecorder(),
+                transcriber=DictationTranscriptionClient(
+                    router_base_url=self._router_base_url,
+                    client_id="mypai-attention",
+                ),
+                on_submit=_submit,
+            )
+        return self._voice_note_controller
+
     def close(self) -> None:
+        if self._voice_note_controller is not None and self._async_runner is not None:
+            with contextlib.suppress(Exception):
+                self._async_runner.run(self._voice_note_controller.shutdown(), timeout=5.0)
+        if self._async_runner is not None:
+            self._async_runner.close()
+            self._async_runner = None
         if self._owns_client:
             self._client.close()
 
@@ -419,14 +826,26 @@ class AttentionController:
         except Exception as exc:
             return {"ok": False, "url": url, "error": str(exc)}
 
-    def _resolve_capture_command(self) -> list[str]:
+    def _resolve_capture_command(self, *, upload: bool = True) -> list[str]:
         bin_path = shutil.which("mypai-capture")
         if not bin_path:
             candidate = Path.home() / ".local" / "bin" / "mypai-capture"
             if candidate.is_file() and os.access(candidate, os.X_OK):
                 bin_path = str(candidate)
         base = [bin_path] if bin_path else [sys.executable, "-m", "mypai.desktop.capture"]
-        return [*base, "--upload", "--gateway-url", self._gateway_url]
+        if upload:
+            return [*base, "--upload", "--gateway-url", self._gateway_url]
+        return base
+
+    def _capture_env(self) -> dict[str, str]:
+        env = dict(os.environ)
+        if self._token:
+            env["PRINCIPAL_GATEWAY_TOKEN"] = self._token
+        src_dir = str(Path(__file__).resolve().parent.parent.parent)
+        existing_py = env.get("PYTHONPATH", "")
+        if src_dir not in existing_py.split(os.pathsep):
+            env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{existing_py}" if existing_py else src_dir
+        return env
 
     def capture_screen(
         self,
@@ -436,14 +855,8 @@ class AttentionController:
         gdk_clipboard_setter: Callable[[str], bool] | None = None,
     ) -> dict[str, Any]:
         """Invoke ``mypai-capture --upload`` and copy the returned ``AT-*`` ID to clipboard."""
-        cmd = self._resolve_capture_command()
-        env = dict(os.environ)
-        if self._token:
-            env["PRINCIPAL_GATEWAY_TOKEN"] = self._token
-        src_dir = str(Path(__file__).resolve().parent.parent.parent)
-        existing_py = env.get("PYTHONPATH", "")
-        if src_dir not in existing_py.split(os.pathsep):
-            env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{existing_py}" if existing_py else src_dir
+        cmd = self._resolve_capture_command(upload=True)
+        env = self._capture_env()
 
         run_fn = self._capture_runner or subprocess.run
         try:
@@ -501,6 +914,166 @@ class AttentionController:
             "copied": copied,
             "clipboard_backend": clipboard_backend,
         }
+
+    def capture_wish_screenshot(self, *, timeout: float = 120.0) -> dict[str, Any]:
+        """Invoke host ``mypai-capture`` (interactive portal, no upload) for a UI Wish."""
+        cmd = [
+            *self._resolve_capture_command(upload=False),
+            "--timeout",
+            str(max(5.0, float(timeout))),
+        ]
+        env = self._capture_env()
+        run_fn = self._capture_runner or subprocess.run
+        try:
+            proc = run_fn(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=max(5.0, float(timeout)) + 5.0,
+                env=env,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise AttentionError("Wish screenshot capture timed out") from exc
+        except Exception as exc:
+            raise AttentionError(f"Failed to invoke mypai-capture: {exc}") from exc
+
+        if proc.returncode == 2:
+            return {"ok": False, "cancelled": True, "error": "Wish capture cancelled"}
+
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip()
+            for prefix in ("error:", "forbidden:"):
+                if detail.lower().startswith(prefix):
+                    detail = detail[len(prefix) :].strip()
+                    break
+            raise AttentionError(detail or f"mypai-capture exited with code {proc.returncode}")
+
+        try:
+            payload = json.loads(proc.stdout or "{}")
+        except json.JSONDecodeError as exc:
+            raise AttentionError(f"Invalid JSON from mypai-capture: {exc}") from exc
+
+        if not isinstance(payload, dict):
+            raise AttentionError("Unexpected non-object JSON from mypai-capture")
+
+        path_str = str(payload.get("path") or "").strip()
+        if not path_str:
+            raise AttentionError("mypai-capture returned no screenshot path")
+        return {
+            "ok": True,
+            "cancelled": False,
+            "path": path_str,
+            "uri": str(payload.get("uri") or ""),
+        }
+
+    def save_wish(
+        self,
+        *,
+        title: str = "",
+        note: str = "",
+        source: FeedbackSource = "gtk4",
+        surface: FeedbackSurface = "webui",
+        route: str | None = None,
+        theme: FeedbackTheme = "unknown",
+        image_file: Path | None = None,
+        image_bytes: bytes | None = None,
+    ) -> FeedbackItem:
+        """Atomically persist a UI Wish (``FB-<uuidv7>`` + optional PNG) to the shared queue."""
+        clean_note = (note or "").strip()
+        clean_route = (route or "").strip() or None
+        eff_title = derive_wish_title(
+            title,
+            clean_note,
+            has_image=image_file is not None or image_bytes is not None,
+        )
+        if (
+            contains_private_path_cue(eff_title)
+            or contains_private_path_cue(clean_note)
+            or contains_private_path_cue(clean_route)
+        ):
+            raise AttentionError(
+                "Refusing to save private LifeOS path cues into the shared UI wish queue"
+            )
+        if surface not in VALID_WISH_SURFACES:
+            raise AttentionError(f"Unsupported wish surface: {surface!r}")
+        if theme not in VALID_WISH_THEMES:
+            raise AttentionError(f"Unsupported wish theme: {theme!r}")
+        queue = self._get_feedback_queue()
+        try:
+            return queue.add_item(
+                title=eff_title,
+                note=clean_note,
+                source=source,
+                surface=surface,
+                route=clean_route,
+                theme=theme,
+                image_file=image_file,
+                image_bytes=image_bytes,
+            )
+        except (ValueError, FileNotFoundError, OSError) as exc:
+            raise AttentionError(f"Failed to save UI wish: {exc}") from exc
+
+    def submit_voice_note(
+        self,
+        transcript: str,
+        *,
+        source: str = "desktop",
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Submit a cleaned host-recorded voice-note transcript to ``POST /v1/voice-notes``."""
+        cleaned = transcript.strip()
+        if not cleaned:
+            raise AttentionError("Voice-note transcript must not be empty")
+        payload: dict[str, Any] = {
+            "transcript": cleaned,
+            "source": source,
+            "metadata": dict(metadata or {}),
+        }
+        return self._request_json("POST", "/v1/voice-notes", json_body=payload)
+
+    def toggle_voice_note(self) -> VoiceNoteCaptureResult:
+        """Toggle host-local PipeWire voice-note recording on the controller's background loop."""
+        if self._async_runner is None:
+            self._async_runner = _BackgroundAsyncLoop()
+        ctrl = self._get_voice_note_controller()
+        return self._async_runner.run(ctrl.toggle())
+
+    def trigger_biofeedback_checkin(self) -> dict[str, Any]:
+        """Spawn host ``BioFeedback.ts checkin`` to post an instant A2UI check-in into Attention."""
+        if self._biofeedback_runner is not None:
+            res = self._biofeedback_runner()
+            return res if isinstance(res, dict) else {"ok": True}
+
+        lifeos_dir = default_lifeos_dir()
+        bio_script = lifeos_dir / "TOOLS" / "BioFeedback.ts"
+        if not bio_script.is_file():
+            raise AttentionError(f"BioFeedback tool not found at {bio_script}")
+        bun_bin = shutil.which("bun")
+        if not bun_bin:
+            raise AttentionError("'bun' executable not found on PATH for BioFeedback check-in")
+
+        env = dict(os.environ)
+        env["PRINCIPAL_GATEWAY_URL"] = self._gateway_url
+        env.setdefault("LIFEOS_DIR", str(lifeos_dir))
+        env.setdefault("LIFEOS_CWD", str(default_lifeos_cwd()))
+        if not env.get("PRINCIPAL_GATEWAY_TOKEN"):
+            tok = resolve_gateway_token()
+            if tok:
+                env["PRINCIPAL_GATEWAY_TOKEN"] = tok
+
+        try:
+            subprocess.Popen(
+                [bun_bin, str(bio_script), "checkin", "--source", "desktop"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=env,
+                start_new_session=True,
+            )
+            return {"ok": True, "script": str(bio_script)}
+        except Exception as exc:
+            raise AttentionError(f"Failed to start Bio-Feedback check-in: {exc}") from exc
 
 
 def _kind_label(kind: str) -> str:
@@ -594,8 +1167,12 @@ def run_attention_gui(
     controller: AttentionController,
     *,
     include_informs: bool = False,
+    open_biofeedback: bool = False,
+    wish_dialog_only: bool = False,
+    wish_image: Path | None = None,
+    wish_source: FeedbackSource = "gtk4",
 ) -> int:
-    """Launch the native GTK4/Libadwaita Quick-Attention window."""
+    """Launch the native GTK4/Libadwaita Quick-Attention window (or standalone Wish dialog)."""
     gi: Any = importlib.import_module("gi")
     gi.require_version("Gdk", "4.0")
     gi.require_version("Gtk", "4.0")
@@ -619,11 +1196,18 @@ def run_attention_gui(
         except Exception:
             return False
 
+    app_id = "dev.mypai.WishDialog" if wish_dialog_only else "dev.mypai.Attention"
+    app_flags = (
+        getattr(Gio.ApplicationFlags, "NON_UNIQUE", Gio.ApplicationFlags.FLAGS_NONE)
+        if wish_dialog_only
+        else Gio.ApplicationFlags.FLAGS_NONE
+    )
+
     class _AttentionApp(Adw.Application):
         def __init__(self) -> None:
             super().__init__(
-                application_id="dev.mypai.Attention",
-                flags=Gio.ApplicationFlags.FLAGS_NONE,
+                application_id=app_id,
+                flags=app_flags,
             )
             self._win: Any = None
             self._title_widget: Any = None
@@ -631,11 +1215,14 @@ def run_attention_gui(
             self._content_box: Any = None
             self._spinner: Any = None
             self._capture_btn: Any = None
+            self._wish_btn: Any = None
+            self._voice_btn: Any = None
             self._routing_btn: Any = None
             self._routing_popover: Any = None
             self._routing_mode: RoutingMode = "auto"
             self._preferred_channel: str = "desktop"
             self._pending_loads: int = 0
+            self._biofeedback_triggered: bool = False
 
             self._last_queue: AttentionQueueResponse | None = None
             self._queue_error: str | None = None
@@ -761,6 +1348,11 @@ def run_attention_gui(
             self._run_bg(controller.fetch_presence, _ok, lambda _exc: None)
 
         def do_activate(self) -> None:
+            if wish_dialog_only:
+                self._install_css()
+                self._open_wish_dialog(wish_image, source=wish_source, standalone=True)
+                return
+
             if self._win is not None:
                 self._win.present()
                 self._refresh_async()
@@ -807,6 +1399,22 @@ def run_attention_gui(
             self._capture_btn = capture_btn
             header.pack_end(capture_btn)
 
+            wish_btn = Gtk.Button(label="Wish")
+            wish_btn.set_tooltip_text(
+                "Capture UI Wish screenshot into shared ~/agent-shared/ui-feedback/ queue"
+            )
+            wish_btn.connect("clicked", lambda _b: self._capture_wish_async())
+            self._wish_btn = wish_btn
+            header.pack_end(wish_btn)
+
+            voice_btn = Gtk.Button(icon_name="audio-input-microphone-symbolic")
+            voice_btn.set_tooltip_text(
+                "Record Voice Note (host-only mic -> /v1/voice-notes router)"
+            )
+            voice_btn.connect("clicked", lambda _b: self._toggle_voice_note_async())
+            self._voice_btn = voice_btn
+            header.pack_end(voice_btn)
+
             root.append(header)
 
             toast_overlay = Adw.ToastOverlay()
@@ -818,6 +1426,9 @@ def run_attention_gui(
             win.set_content(root)
             win.present()
             self._refresh_async()
+            if open_biofeedback and not self._biofeedback_triggered:
+                self._biofeedback_triggered = True
+                self._trigger_biofeedback_async()
 
         def _toast(self, message: str) -> None:
             if self._toast_overlay is not None:
@@ -925,6 +1536,247 @@ def run_attention_gui(
                 _ok,
                 _err,
             )
+
+        def _capture_wish_async(self) -> None:
+            if self._wish_btn is not None:
+                self._wish_btn.set_sensitive(False)
+            if self._spinner is not None:
+                self._spinner.start()
+
+            def _finish_ui() -> None:
+                if self._wish_btn is not None:
+                    self._wish_btn.set_sensitive(True)
+                if self._spinner is not None and self._pending_loads == 0:
+                    self._spinner.stop()
+
+            def _ok(res: dict[str, Any]) -> None:
+                _finish_ui()
+                if res.get("cancelled"):
+                    self._toast("UI Wish capture cancelled")
+                    return
+                raw_path = str(res.get("path") or "").strip()
+                img_path = Path(raw_path) if raw_path else None
+                self._open_wish_dialog(img_path, source="gtk4", standalone=False)
+
+            def _err(exc: Exception) -> None:
+                _finish_ui()
+                self._toast(f"UI Wish capture failed: {exc}")
+
+            self._run_bg(controller.capture_wish_screenshot, _ok, _err)
+
+        def _open_wish_dialog(
+            self,
+            image_path: Path | None,
+            *,
+            source: FeedbackSource = "gtk4",
+            standalone: bool = False,
+        ) -> None:
+            if standalone:
+                dlg = Adw.ApplicationWindow(application=self)
+                self._win = dlg
+            else:
+                dlg = Adw.Window()
+                if self._win is not None:
+                    dlg.set_transient_for(self._win)
+                    dlg.set_modal(True)
+            dlg.set_title("Capture UI Wish")
+            dlg.set_default_size(520, 440)
+
+            root_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+            hdr = Adw.HeaderBar()
+            root_box.append(hdr)
+
+            body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+            body.set_margin_top(14)
+            body.set_margin_bottom(16)
+            body.set_margin_start(16)
+            body.set_margin_end(16)
+
+            if image_path is not None and image_path.is_file():
+                if hasattr(Gtk, "Picture") and hasattr(Gtk.Picture, "new_for_filename"):
+                    pic = Gtk.Picture.new_for_filename(str(image_path))
+                    if hasattr(pic, "set_size_request"):
+                        pic.set_size_request(-1, 170)
+                    body.append(pic)
+                img_lbl = Gtk.Label(label=f"Screenshot: {image_path.name}")
+                img_lbl.set_xalign(0.0)
+                img_lbl.add_css_class("caption")
+                img_lbl.add_css_class("dim-label")
+                body.append(img_lbl)
+
+            surface_state: dict[str, FeedbackSurface] = {"value": "webui"}
+            theme_state: dict[str, FeedbackTheme] = {"value": "unknown"}
+
+            surf_lbl = Gtk.Label(label="Surface")
+            surf_lbl.set_xalign(0.0)
+            surf_lbl.add_css_class("caption")
+            body.append(surf_lbl)
+
+            surf_row = Gtk.FlowBox()
+            surf_row.set_selection_mode(Gtk.SelectionMode.NONE)
+            surf_row.set_row_spacing(6)
+            surf_row.set_column_spacing(6)
+            surf_toggles: list[tuple[FeedbackSurface, Any]] = []
+            for surf_name in VALID_WISH_SURFACES:
+                tb = Gtk.ToggleButton(label=surf_name)
+                if surf_name == surface_state["value"]:
+                    tb.set_active(True)
+                surf_toggles.append((surf_name, tb))
+                surf_row.append(tb)
+
+            def _on_surf_toggle(btn: Any, val: FeedbackSurface) -> None:
+                if btn.get_active():
+                    surface_state["value"] = val
+                    for other_v, other_b in surf_toggles:
+                        if other_v != val and other_b.get_active():
+                            other_b.set_active(False)
+
+            for s_val, s_btn in surf_toggles:
+                s_btn.connect("toggled", lambda b, v=s_val: _on_surf_toggle(b, v))
+            body.append(surf_row)
+
+            meta_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            route_entry = Gtk.Entry()
+            route_entry.set_hexpand(True)
+            route_entry.set_placeholder_text("Optional route (e.g. #/sessions, #/bio)")
+            meta_row.append(route_entry)
+
+            theme_toggles: list[tuple[FeedbackTheme, Any]] = []
+            for th_name in ("dark", "light"):
+                th_btn = Gtk.ToggleButton(label=th_name.title())
+                theme_toggles.append((th_name, th_btn))
+                meta_row.append(th_btn)
+
+            def _on_theme_toggle(btn: Any, val: FeedbackTheme) -> None:
+                if btn.get_active():
+                    theme_state["value"] = val
+                    for other_v, other_b in theme_toggles:
+                        if other_v != val and other_b.get_active():
+                            other_b.set_active(False)
+                elif theme_state["value"] == val:
+                    theme_state["value"] = "unknown"
+
+            for t_val, t_btn in theme_toggles:
+                t_btn.connect("toggled", lambda b, v=t_val: _on_theme_toggle(b, v))
+            body.append(meta_row)
+
+            note_lbl = Gtk.Label(label="Wish Note (type or dictate with Ctrl+Alt+Space)")
+            note_lbl.set_xalign(0.0)
+            note_lbl.add_css_class("caption")
+            body.append(note_lbl)
+
+            note_entry = Gtk.Entry()
+            note_entry.set_hexpand(True)
+            note_entry.set_placeholder_text("Describe the UI polish or fix...")
+            body.append(note_entry)
+
+            actions_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            dict_hint = Gtk.Label(label="Dictate: Ctrl+Alt+Space")
+            dict_hint.set_xalign(0.0)
+            dict_hint.set_hexpand(True)
+            dict_hint.add_css_class("caption")
+            dict_hint.add_css_class("dim-label")
+            actions_row.append(dict_hint)
+
+            cancel_btn = Gtk.Button(label="Cancel")
+            cancel_btn.connect("clicked", lambda _b: dlg.close())
+            actions_row.append(cancel_btn)
+
+            save_btn = Gtk.Button(label="Save to Wish Queue")
+            save_btn.add_css_class("suggested-action")
+
+            def _save(_w: Any) -> None:
+                note_text = note_entry.get_text().strip()
+                route_text = route_entry.get_text().strip() or None
+                if not note_text and image_path is None:
+                    self._toast("Enter a wish note before saving")
+                    return
+                save_btn.set_sensitive(False)
+
+                def _on_saved(item: FeedbackItem) -> None:
+                    msg = f"Saved UI Wish {short_handle(item.id)}"
+                    self._toast(msg)
+                    dlg.close()
+
+                def _on_err(exc: Exception) -> None:
+                    save_btn.set_sensitive(True)
+                    self._toast(str(exc))
+
+                self._run_bg(
+                    lambda: controller.save_wish(
+                        note=note_text,
+                        source=source,
+                        surface=surface_state["value"],
+                        route=route_text,
+                        theme=theme_state["value"],
+                        image_file=image_path,
+                    ),
+                    _on_saved,
+                    _on_err,
+                )
+
+            note_entry.connect("activate", _save)
+            save_btn.connect("clicked", _save)
+            actions_row.append(save_btn)
+            body.append(actions_row)
+
+            if standalone:
+                toast_overlay = Adw.ToastOverlay()
+                self._toast_overlay = toast_overlay
+                toast_overlay.set_vexpand(True)
+                toast_overlay.set_child(body)
+                root_box.append(toast_overlay)
+            else:
+                root_box.append(body)
+
+            dlg.set_content(root_box)
+            dlg.present()
+
+        def _update_voice_button_ui(self, recording: bool) -> None:
+            if self._voice_btn is None:
+                return
+            if hasattr(self._voice_btn, "set_icon_name"):
+                self._voice_btn.set_icon_name(
+                    "media-record-symbolic" if recording else "audio-input-microphone-symbolic"
+                )
+            if recording:
+                self._voice_btn.add_css_class("destructive-action")
+                self._voice_btn.set_tooltip_text("Stop Voice Note recording and send to router")
+            else:
+                if hasattr(self._voice_btn, "remove_css_class"):
+                    self._voice_btn.remove_css_class("destructive-action")
+                self._voice_btn.set_tooltip_text(
+                    "Record Voice Note (host-only mic -> /v1/voice-notes router)"
+                )
+
+        def _toggle_voice_note_async(self) -> None:
+            if self._voice_btn is not None:
+                self._voice_btn.set_sensitive(False)
+
+            def _ok(res: VoiceNoteCaptureResult) -> None:
+                if self._voice_btn is not None:
+                    self._voice_btn.set_sensitive(True)
+                self._update_voice_button_ui(res.recording)
+                self._toast(format_voice_note_receipt(res))
+
+            def _err(exc: Exception) -> None:
+                if self._voice_btn is not None:
+                    self._voice_btn.set_sensitive(True)
+                self._update_voice_button_ui(False)
+                self._toast(f"Voice note failed: {exc}")
+
+            self._run_bg(controller.toggle_voice_note, _ok, _err)
+
+        def _trigger_biofeedback_async(self) -> None:
+            def _ok(_res: dict[str, Any]) -> None:
+                self._toast("(Bio)-Feedback check-in triggered")
+                with contextlib.suppress(Exception):
+                    GLib.timeout_add(800, lambda: (self._refresh_queue_async(), False)[1])
+
+            def _err(exc: Exception) -> None:
+                self._toast(f"(Bio)-Feedback check-in failed: {exc}")
+
+            self._run_bg(controller.trigger_biofeedback_checkin, _ok, _err)
 
         def _refresh_async(self) -> None:
             self._refresh_queue_async()
@@ -1503,6 +2355,27 @@ def main(argv: list[str] | None = None) -> int:
         dest="as_json",
         help="Headless mode: fetch GET /v1/attention and print JSON",
     )
+    parser.add_argument(
+        "--biofeedback",
+        action="store_true",
+        help="Trigger an instant on-demand (Bio)-Feedback A2UI check-in and focus Attention",
+    )
+    parser.add_argument(
+        "--wish-dialog",
+        action="store_true",
+        help="Open the lightweight standalone GTK4 UI Wish capture dialog",
+    )
+    parser.add_argument(
+        "--wish-image",
+        default="",
+        help="Optional pre-captured screenshot PNG path for --wish-dialog",
+    )
+    parser.add_argument(
+        "--wish-source",
+        choices=("gtk4", "tray"),
+        default="gtk4",
+        help="Source tag recorded when saving from --wish-dialog (default: gtk4)",
+    )
     args = parser.parse_args(argv)
 
     token = resolve_attention_token(args.token)
@@ -1512,9 +2385,14 @@ def main(argv: list[str] | None = None) -> int:
             queue = controller.fetch_queue(include_informs=bool(args.include_informs))
             print(json.dumps(queue.model_dump(), indent=2))
             return 0
+        wish_img = Path(args.wish_image).expanduser() if args.wish_image.strip() else None
         return run_attention_gui(
             controller,
             include_informs=bool(args.include_informs),
+            open_biofeedback=bool(args.biofeedback),
+            wish_dialog_only=bool(args.wish_dialog),
+            wish_image=wish_img,
+            wish_source=args.wish_source,
         )
     except AttentionError as exc:
         print(f"error: {exc}", file=sys.stderr)

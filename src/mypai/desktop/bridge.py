@@ -41,8 +41,12 @@ from mypai.defaults import (
     DEFAULT_GATEWAY_URL,
     DEFAULT_ROUTER_BASE_URL,
     default_desktop_bridge_socket,
+    default_lifeos_cwd,
+    default_lifeos_dir,
     normalize_router_base_url,
+    resolve_gateway_token,
 )
+from mypai.desktop.attention_gui import DesktopVoiceNoteController, VoiceNoteCaptureResult
 from mypai.desktop.dbus_backend import DesktopDbusBackend, DesktopPresenceSnapshot
 from mypai.desktop.dictation import (
     DictationController,
@@ -69,6 +73,7 @@ from mypai.desktop.inspector import (
 )
 from mypai.desktop.shortcuts import (
     SHORTCUT_ID_ATTENTION,
+    SHORTCUT_ID_BIOFEEDBACK,
     SHORTCUT_ID_BOARD,
     SHORTCUT_ID_CAPTURE,
     SHORTCUT_ID_CHAT,
@@ -186,6 +191,9 @@ class DesktopBridgeService:
         dialog_launcher: Callable[[dict[str, Any]], Awaitable[dict[str, Any] | None]] | None = None,
         attention_launcher: Callable[[], Any] | None = None,
         capture_runner: Callable[[], Awaitable[tuple[int, dict[str, Any]]]] | None = None,
+        wish_capture_runner: Callable[[], Awaitable[tuple[int, dict[str, Any]]]] | None = None,
+        wish_dialog_launcher: Callable[[Path | None, str], Any] | None = None,
+        biofeedback_launcher: Callable[[], Any] | None = None,
         device_action_runner: Callable[..., Awaitable[dict[str, Any]]] | None = None,
         http_client: httpx.AsyncClient | None = None,
         system_ops: SystemOpsManager | None = None,
@@ -197,6 +205,7 @@ class DesktopBridgeService:
         tray: StatusNotifierTray | None = None,
         shortcuts: GlobalShortcutsManager | None = None,
         dictation: DictationController | None = None,
+        voice_note: DesktopVoiceNoteController | None = None,
         enable_tray: bool = True,
         enable_shortcuts: bool = True,
     ) -> None:
@@ -231,8 +240,10 @@ class DesktopBridgeService:
                 on_open_attention=self.open_attention_gui,
                 on_open_webui=self.open_control_plane_ui,
                 on_capture_screen=self.capture_screen,
+                on_capture_wish=self.capture_ui_wish,
                 on_set_routing_mode=self.set_routing_mode,
                 on_toggle_dictation=self.toggle_dictation,
+                on_toggle_voice_note=self.toggle_voice_note,
                 on_refresh_state=self.refresh_tray_from_gateway,
             )
         )
@@ -257,9 +268,27 @@ class DesktopBridgeService:
                 on_state_changed=self._on_dictation_recording_changed,
                 on_notify=self._send_local_dictation_notice,
             )
+        if voice_note is not None:
+            self._voice_note = voice_note
+        else:
+            self._voice_note = DesktopVoiceNoteController(
+                media_mute=MediaMuteController(
+                    bus_getter=lambda: getattr(self._dbus, "bus", None),
+                ),
+                recorder=PipeWireAudioRecorder(),
+                transcriber=DictationTranscriptionClient(
+                    router_base_url=self._router_base_url,
+                ),
+                on_submit=lambda payload: self._gateway_post("/v1/voice-notes", payload),
+                on_state_changed=self._on_voice_note_recording_changed,
+                on_notify=self._send_local_dictation_notice,
+            )
         self._dialog_launcher = dialog_launcher
         self._attention_launcher = attention_launcher
         self._capture_runner = capture_runner
+        self._wish_capture_runner = wish_capture_runner
+        self._wish_dialog_launcher = wish_dialog_launcher
+        self._biofeedback_launcher = biofeedback_launcher
         self._device_action_runner = device_action_runner
         self._url_opener: Callable[[str], Any] | None = None
         self._file_opener: Callable[[Path], Any] | None = None
@@ -307,6 +336,10 @@ class DesktopBridgeService:
         return self._dictation
 
     @property
+    def voice_note(self) -> DesktopVoiceNoteController:
+        return self._voice_note
+
+    @property
     def active_notifications(self) -> dict[int, TrackedNotification]:
         return self._notifications
 
@@ -328,8 +361,11 @@ class DesktopBridgeService:
     def _on_dictation_recording_changed(self, recording: bool) -> None:
         self._tray.update_state(recording=recording)
 
+    def _on_voice_note_recording_changed(self, recording: bool) -> None:
+        self._tray.update_state(voice_note_recording=recording)
+
     async def _send_local_dictation_notice(self, title: str, body: str) -> None:
-        """Send a subtle host-local desktop notice for dictation clipboard fallback/errors."""
+        """Send a subtle host-local desktop notice for dictation/voice-note status or errors."""
         with contextlib.suppress(Exception):
             await self._dbus.notify(
                 title=title,
@@ -341,7 +377,15 @@ class DesktopBridgeService:
 
     async def toggle_dictation(self) -> DictationResult:
         """Strictly host-local dictation toggle (Ctrl+Alt+Space or SNI tray only)."""
+        if getattr(self._voice_note, "recording", False):
+            return DictationResult(ok=False, error="Voice note recording already in progress")
         return await self._dictation.toggle()
+
+    async def toggle_voice_note(self) -> VoiceNoteCaptureResult:
+        """Strictly host-local voice-note capture toggle (SNI tray only; never over bridge sock)."""
+        if getattr(self._dictation, "recording", False):
+            return VoiceNoteCaptureResult(ok=False, error="Dictation recording already in progress")
+        return await self._voice_note.toggle()
 
     async def set_routing_mode(self, mode: RoutingMode) -> dict[str, Any] | None:
         """Update Gateway routing mode via host-only callback.token ``POST /v1/presence/routing``."""
@@ -400,6 +444,9 @@ class DesktopBridgeService:
             return
         if shortcut_id == SHORTCUT_ID_SESSIONS:
             await self.open_control_plane_ui("/ui#/sessions")
+            return
+        if shortcut_id == SHORTCUT_ID_BIOFEEDBACK:
+            await self.trigger_biofeedback_checkin()
             return
         if shortcut_id == SHORTCUT_ID_DICTATION:
             await self.toggle_dictation()
@@ -468,6 +515,8 @@ class DesktopBridgeService:
     async def stop(self) -> None:
         with contextlib.suppress(Exception):
             await self._dictation.shutdown()
+        with contextlib.suppress(Exception):
+            await self._voice_note.shutdown()
         if self._startup_sync_task is not None:
             self._startup_sync_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -1202,6 +1251,172 @@ class DesktopBridgeService:
             or Path(str(parsed.get("path") or "capture.png")).name,
             "mime_type": str(att_obj.get("mime_type") or "image/png"),
             "size_bytes": att_obj.get("size_bytes"),
+        }
+
+    async def capture_ui_wish(self, *, timeout: float = 120.0) -> dict[str, Any]:
+        """Host-local SNI tray flow: capture via ``mypai-capture`` then open GTK4 Wish dialog."""
+        if self._wish_capture_runner is not None:
+            rc, res = await self._wish_capture_runner()
+            if rc != 200 or not res.get("ok"):
+                return res
+            raw_path = str(res.get("path") or "").strip()
+            img_path = Path(raw_path) if raw_path else None
+            launch_res = await self.open_wish_dialog(img_path, source="tray")
+            return {"ok": bool(launch_res.get("ok")), "path": raw_path, **launch_res}
+
+        env = dict(os.environ)
+        env["PRINCIPAL_GATEWAY_URL"] = self._gateway_url
+        if self._callback_token_path is not None:
+            env["MYPAI_BRIDGE_CALLBACK_TOKEN_PATH"] = str(self._callback_token_path)
+        src_dir = str(Path(__file__).resolve().parent.parent.parent)
+        existing_py = env.get("PYTHONPATH", "")
+        if src_dir not in existing_py.split(":"):
+            env["PYTHONPATH"] = f"{src_dir}:{existing_py}" if existing_py else src_dir
+
+        bin_path = shutil.which("mypai-capture")
+        eff_timeout = max(5.0, float(timeout))
+        base = [bin_path] if bin_path else [sys.executable, "-m", "mypai.desktop.capture"]
+        cmd = [*base, "--timeout", str(eff_timeout)]
+
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=env,
+            )
+            stdout_b, stderr_b = await asyncio.wait_for(
+                proc.communicate(),
+                timeout=eff_timeout + 10.0,
+            )
+        except TimeoutError:
+            return {"ok": False, "error": "Interactive wish capture timed out"}
+        except Exception as exc:
+            log.warning("Failed to invoke mypai-capture for UI wish: %s", exc)
+            return {"ok": False, "error": f"Failed to invoke mypai-capture: {exc}"}
+
+        rc = proc.returncode if proc.returncode is not None else 1
+        stderr_text = stderr_b.decode("utf-8", errors="replace").strip()
+        stdout_text = stdout_b.decode("utf-8", errors="replace").strip()
+        if rc == 2:
+            return {
+                "ok": False,
+                "cancelled": True,
+                "error": stderr_text or "Wish capture cancelled",
+            }
+        if rc != 0:
+            return {
+                "ok": False,
+                "error": stderr_text or f"mypai-capture exited with status {rc}",
+            }
+        try:
+            parsed = json.loads(stdout_text)
+        except ValueError:
+            return {"ok": False, "error": "mypai-capture returned invalid JSON"}
+        raw_path = str(parsed.get("path") or "").strip() if isinstance(parsed, dict) else ""
+        if not raw_path:
+            return {"ok": False, "error": "mypai-capture response missing path"}
+
+        launch_res = await self.open_wish_dialog(Path(raw_path), source="tray")
+        return {"ok": bool(launch_res.get("ok")), "path": raw_path, **launch_res}
+
+    async def open_wish_dialog(
+        self,
+        image_path: Path | None = None,
+        *,
+        source: str = "tray",
+    ) -> dict[str, Any]:
+        """Launch standalone lightweight GTK4 Wish dialog for a captured screenshot."""
+        try:
+            launcher = self._wish_dialog_launcher
+            if callable(launcher):
+                res = launcher(image_path, source)
+                if asyncio.iscoroutine(res):
+                    await res
+                return {"ok": True, "launched": True}
+
+            env = dict(os.environ)
+            env["PRINCIPAL_GATEWAY_URL"] = self._gateway_url
+            if self._callback_token_path is not None:
+                env["MYPAI_BRIDGE_CALLBACK_TOKEN_PATH"] = str(self._callback_token_path)
+            src_dir = str(Path(__file__).resolve().parent.parent.parent)
+            existing_py = env.get("PYTHONPATH", "")
+            if src_dir not in existing_py.split(":"):
+                env["PYTHONPATH"] = f"{src_dir}:{existing_py}" if existing_py else src_dir
+
+            bin_path = shutil.which("mypai-attention")
+            base = [bin_path] if bin_path else [sys.executable, "-m", "mypai.desktop.attention_gui"]
+            cmd = [*base, "--wish-dialog", "--wish-source", source]
+            if image_path is not None:
+                cmd.extend(["--wish-image", str(image_path)])
+
+            await asyncio.create_subprocess_exec(
+                *cmd,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+                env=env,
+                start_new_session=True,
+            )
+            return {"ok": True, "launched": True}
+        except Exception as exc:
+            log.warning("Failed to launch GTK4 Wish dialog: %s", exc)
+            return {"ok": False, "launched": False, "error": str(exc)}
+
+    async def trigger_biofeedback_checkin(self) -> dict[str, Any]:
+        """Trigger instant on-demand ``(Bio)-Feedback`` A2UI check-in and focus ``mypai-attention``."""
+        triggered = False
+        trigger_error: str | None = None
+        try:
+            launcher = self._biofeedback_launcher
+            if callable(launcher):
+                res = launcher()
+                if asyncio.iscoroutine(res):
+                    await res
+                triggered = True
+            else:
+                lifeos_dir = default_lifeos_dir()
+                bio_script = lifeos_dir / "TOOLS" / "BioFeedback.ts"
+                bun_bin = shutil.which("bun")
+                if not bio_script.is_file():
+                    trigger_error = f"BioFeedback tool not found at {bio_script}"
+                elif not bun_bin:
+                    trigger_error = "'bun' executable not found on PATH"
+                else:
+                    env = dict(os.environ)
+                    env["PRINCIPAL_GATEWAY_URL"] = self._gateway_url
+                    env.setdefault("LIFEOS_DIR", str(lifeos_dir))
+                    env.setdefault("LIFEOS_CWD", str(default_lifeos_cwd()))
+                    tok = self._gateway_token or resolve_gateway_token()
+                    if tok:
+                        env["PRINCIPAL_GATEWAY_TOKEN"] = tok
+                    await asyncio.create_subprocess_exec(
+                        bun_bin,
+                        str(bio_script),
+                        "checkin",
+                        "--source",
+                        "desktop",
+                        stdin=asyncio.subprocess.DEVNULL,
+                        stdout=asyncio.subprocess.DEVNULL,
+                        stderr=asyncio.subprocess.DEVNULL,
+                        env=env,
+                        start_new_session=True,
+                    )
+                    triggered = True
+        except Exception as exc:
+            trigger_error = str(exc)
+            log.warning("Failed to trigger Bio-Feedback check-in: %s", exc)
+
+        if trigger_error:
+            await self._send_local_dictation_notice("(Bio)-Feedback check-in", trigger_error)
+
+        att_res = await self.open_attention_gui()
+        return {
+            "ok": triggered and bool(att_res.get("ok")),
+            "triggered": triggered,
+            "attention_opened": bool(att_res.get("ok")),
+            "error": trigger_error or att_res.get("error"),
         }
 
     async def execute_device_action(

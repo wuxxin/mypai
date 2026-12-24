@@ -1,0 +1,12 @@
+{
+  "name": "mypai-ui-reviewer-ui",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "bun run build.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^2.2.0",
+    "zod": "^3.24.2"
+  }
+}

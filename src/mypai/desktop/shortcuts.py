@@ -9,11 +9,10 @@ Registers MyPAI's locked left-hand German QWERTZ global shortcuts via
 - ``Left Super + Left Shift + W`` (``mypai-board``) -> ``mypai-ui-open /ui#/board``
 - ``Left Super + Left Shift + D`` (``mypai-chat``) -> ``mypai-ui-open /ui#/chat``
 - ``Left Super + Left Shift + X`` (``mypai-sessions``) -> ``mypai-ui-open /ui#/sessions``
+- ``Left Super + Left Shift + Y`` (``mypai-biofeedback``) -> on-demand ``(Bio)-Feedback`` A2UI check-in + focus ``mypai-attention``
 - ``Ctrl + Alt + Space`` (``mypai-dictation``) -> toggle voice dictation
 
-``Left Super + Left Shift + Y`` is intentionally reserved (unregistered) for
-Phase 19 generalized ``(Bio)-Feedback``, and ``Q`` is never bound (zero
-accidental window-close risk).
+``Q`` is never bound (zero accidental window-close risk).
 """
 
 from __future__ import annotations
@@ -58,10 +57,8 @@ SHORTCUT_ID_CAPTURE = "mypai-capture"
 SHORTCUT_ID_BOARD = "mypai-board"
 SHORTCUT_ID_CHAT = "mypai-chat"
 SHORTCUT_ID_SESSIONS = "mypai-sessions"
+SHORTCUT_ID_BIOFEEDBACK = "mypai-biofeedback"
 SHORTCUT_ID_DICTATION = "mypai-dictation"
-
-# Reserved unregistered for Phase 19 generalized (Bio)-Feedback
-RESERVED_PHASE19_TRIGGER = "LOGO+SHIFT+y"
 
 
 @dataclass(frozen=True)
@@ -112,6 +109,13 @@ LOCKED_SHORTCUTS: tuple[PortalShortcutSpec, ...] = (
         human_label="Super+Shift+X",
     ),
     PortalShortcutSpec(
+        shortcut_id=SHORTCUT_ID_BIOFEEDBACK,
+        description="MyPAI (Bio)-Feedback Check-In",
+        preferred_trigger="LOGO+SHIFT+y",
+        gsettings_binding="<Super><Shift>y",
+        human_label="Super+Shift+Y",
+    ),
+    PortalShortcutSpec(
         shortcut_id=SHORTCUT_ID_DICTATION,
         description="MyPAI Voice Dictation",
         preferred_trigger="CTRL+ALT+space",
@@ -129,8 +133,8 @@ __all__ = [
     "PORTAL_REQUEST_INTERFACE",
     "PORTAL_SESSION_INTERFACE",
     "PortalShortcutSpec",
-    "RESERVED_PHASE19_TRIGGER",
     "SHORTCUT_ID_ATTENTION",
+    "SHORTCUT_ID_BIOFEEDBACK",
     "SHORTCUT_ID_BOARD",
     "SHORTCUT_ID_CAPTURE",
     "SHORTCUT_ID_CHAT",

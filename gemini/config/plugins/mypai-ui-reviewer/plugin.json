@@ -1,0 +1,5 @@
+{
+  "name": "mypai-ui-reviewer",
+  "description": "Dev-only Antigravity aux_pane MCP App for reviewing, annotating, and flushing MyPAI UI wishes (FB-<uuidv7>) alongside native browserView tabs.",
+  "version": "1.0.0"
+}

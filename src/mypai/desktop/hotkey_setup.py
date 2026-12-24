@@ -10,11 +10,11 @@ binding is unavailable or declined, without clobbering existing user shortcuts:
 - ``Super+Shift+W`` (``<Super><Shift>w``) -> ``~/.local/bin/mypai-ui-open /ui#/board``
 - ``Super+Shift+D`` (``<Super><Shift>d``) -> ``~/.local/bin/mypai-ui-open /ui#/chat``
 - ``Super+Shift+X`` (``<Super><Shift>x``) -> ``~/.local/bin/mypai-ui-open /ui#/sessions``
+- ``Super+Shift+Y`` (``<Super><Shift>y``) -> ``~/.local/bin/mypai-attention --biofeedback``
 
 Note: ``Ctrl+Alt+Space`` voice dictation is bound exclusively inside
 ``mypai-desktop-bridge`` via XDG ``GlobalShortcuts`` (never exposed as a shell
-CLI or over ``desktop-bridge.sock``). ``Super+Shift+Y`` is reserved unregistered
-for Phase 19 ``(Bio)-Feedback``, and ``Q`` is never bound (zero close risk).
+CLI or over ``desktop-bridge.sock``), and ``Q`` is never bound (zero close risk).
 """
 
 from __future__ import annotations
@@ -66,11 +66,18 @@ DEFAULT_SESSIONS_ENTRY_PATH = (
 DEFAULT_SESSIONS_NAME = "MyPAI Sessions & Telemetry"
 DEFAULT_SESSIONS_BINDING = "<Super><Shift>x"
 
+DEFAULT_BIOFEEDBACK_ENTRY_PATH = (
+    "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/mypai-biofeedback/"
+)
+DEFAULT_BIOFEEDBACK_NAME = "MyPAI (Bio)-Feedback Check-In"
+DEFAULT_BIOFEEDBACK_BINDING = "<Super><Shift>y"
+
 ENV_ATTENTION_HOTKEY = "MYPAI_ATTENTION_HOTKEY"
 ENV_CAPTURE_HOTKEY = "MYPAI_CAPTURE_HOTKEY"
 ENV_BOARD_HOTKEY = "MYPAI_BOARD_HOTKEY"
 ENV_CHAT_HOTKEY = "MYPAI_CHAT_HOTKEY"
 ENV_SESSIONS_HOTKEY = "MYPAI_SESSIONS_HOTKEY"
+ENV_BIOFEEDBACK_HOTKEY = "MYPAI_BIOFEEDBACK_HOTKEY"
 
 EXIT_OK = 0
 EXIT_NOT_CONFIGURED_OR_CONFLICT = 1
@@ -80,6 +87,9 @@ __all__ = [
     "CUSTOM_KEYBINDINGS_KEY",
     "CUSTOM_KEYBINDING_SCHEMA",
     "DEFAULT_BINDING",
+    "DEFAULT_BIOFEEDBACK_BINDING",
+    "DEFAULT_BIOFEEDBACK_ENTRY_PATH",
+    "DEFAULT_BIOFEEDBACK_NAME",
     "DEFAULT_BOARD_BINDING",
     "DEFAULT_BOARD_ENTRY_PATH",
     "DEFAULT_BOARD_NAME",
@@ -95,6 +105,7 @@ __all__ = [
     "DEFAULT_SESSIONS_ENTRY_PATH",
     "DEFAULT_SESSIONS_NAME",
     "ENV_ATTENTION_HOTKEY",
+    "ENV_BIOFEEDBACK_HOTKEY",
     "ENV_BOARD_HOTKEY",
     "ENV_CAPTURE_HOTKEY",
     "ENV_CHAT_HOTKEY",
@@ -110,6 +121,7 @@ __all__ = [
     "check_hotkey",
     "check_hotkeys",
     "default_attention_command",
+    "default_biofeedback_command",
     "default_capture_command",
     "default_hotkey_specs",
     "default_ui_open_command",
@@ -170,6 +182,11 @@ def default_capture_command() -> str:
     return str(Path.home() / ".local" / "bin" / "mypai-capture")
 
 
+def default_biofeedback_command() -> str:
+    """Return the canonical host command triggering on-demand (Bio)-Feedback check-in."""
+    return f"{default_attention_command()} --biofeedback"
+
+
 def default_ui_open_command(hash_route: str = "") -> str:
     """Return the canonical host command for ``mypai-ui-open`` targeting a WebUI hash route."""
     base = str(Path.home() / ".local" / "bin" / "mypai-ui-open")
@@ -212,6 +229,8 @@ def default_hotkey_specs(
     chat_command: str | None = None,
     sessions_binding: str | None = None,
     sessions_command: str | None = None,
+    biofeedback_binding: str | None = None,
+    biofeedback_command: str | None = None,
 ) -> list[HotkeySpec]:
     """Build the canonical locked left-hand German QWERTZ MyPAI GNOME custom shortcut specs."""
     eff_att_binding = (
@@ -230,6 +249,11 @@ def default_hotkey_specs(
         sessions_binding
         or os.environ.get(ENV_SESSIONS_HOTKEY, "").strip()
         or DEFAULT_SESSIONS_BINDING
+    ).strip()
+    eff_bio_binding = (
+        biofeedback_binding
+        or os.environ.get(ENV_BIOFEEDBACK_HOTKEY, "").strip()
+        or DEFAULT_BIOFEEDBACK_BINDING
     ).strip()
 
     return [
@@ -267,6 +291,13 @@ def default_hotkey_specs(
             name=DEFAULT_SESSIONS_NAME,
             binding=eff_sessions_binding,
             command=(sessions_command or default_ui_open_command("/ui#/sessions")).strip(),
+        ),
+        HotkeySpec(
+            slot="biofeedback",
+            entry_path=DEFAULT_BIOFEEDBACK_ENTRY_PATH,
+            name=DEFAULT_BIOFEEDBACK_NAME,
+            binding=eff_bio_binding,
+            command=(biofeedback_command or default_biofeedback_command()).strip(),
         ),
     ]
 
@@ -789,7 +820,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "Explicit opt-in GNOME custom shortcut helper for MyPAI left-hand QWERTZ "
-            "shortcuts (Super+Shift+A/S/W/D/X; Ctrl+Alt+Space dictation is bound via "
+            "shortcuts (Super+Shift+A/S/W/D/X/Y; Ctrl+Alt+Space dictation is bound via "
             "XDG GlobalShortcuts in mypai-desktop-bridge); defaults to --install"
         )
     )
@@ -813,7 +844,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--only",
-        choices=("all", "attention", "capture", "board", "chat", "sessions"),
+        choices=("all", "attention", "capture", "board", "chat", "sessions", "biofeedback"),
         default=None,
         help="Limit operation to a single hotkey slot (default: all)",
     )

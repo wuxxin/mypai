@@ -1,0 +1,38 @@
+#!/usr/bin/env python3
+"""Executable stdio launcher for the dev-only mypai-ui-reviewer Antigravity MCP App plugin."""
+
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+
+
+def _bootstrap_paths() -> None:
+    plugin_root = Path(__file__).resolve().parent.parent
+    if str(plugin_root) not in sys.path:
+        sys.path.insert(0, str(plugin_root))
+
+    # Prefer a surrounding repo checkout when launched directly from source
+    for parent in plugin_root.parents:
+        cand = parent / "src"
+        if (cand / "mypai" / "feedback_queue.py").is_file():
+            if str(cand) not in sys.path:
+                sys.path.insert(0, str(cand))
+            return
+
+    xdg_data = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
+    local_src = xdg_data / "mypai" / "src"
+    if (local_src / "mypai").is_dir():
+        if str(local_src) not in sys.path:
+            sys.path.insert(0, str(local_src))
+        return
+
+
+if __name__ == "__main__":
+    if os.environ.get("AGY_EPHEMERAL") == "1":
+        sys.exit(1)
+    _bootstrap_paths()
+    from server import main
+
+    raise SystemExit(main())

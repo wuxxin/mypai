@@ -1743,7 +1743,16 @@ async def test_desktop_bridge_phase18_security_no_socket_dictation_and_local_wir
 
     app = create_bridge_app(svc)
     route_paths = [str(getattr(r, "path", "")) for r in app.routes]
-    for forbidden in ("dictat", "paste", "clipboard", "remote-desktop", "keystroke"):
+    for forbidden in (
+        "dictat",
+        "paste",
+        "clipboard",
+        "remote-desktop",
+        "keystroke",
+        "voice",
+        "mic",
+        "record",
+    ):
         assert not any(forbidden in p.lower() for p in route_paths), (
             f"Forbidden route matching {forbidden!r} exposed on desktop-bridge.sock: {route_paths}"
         )
@@ -1754,6 +1763,8 @@ async def test_desktop_bridge_phase18_security_no_socket_dictation_and_local_wir
         assert (await api.post("/v1/dictation")).status_code == 404
         assert (await api.post("/v1/dictation/toggle")).status_code == 404
         assert (await api.post("/v1/paste")).status_code == 404
+        assert (await api.post("/v1/voice-notes")).status_code == 404
+        assert (await api.post("/v1/voice/record")).status_code == 404
 
     # Hash-only next_path normalizes cleanly to /ui#/board for /v1/ui/tickets
     res_ui = await svc.open_control_plane_ui("#/board")

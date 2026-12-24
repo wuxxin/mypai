@@ -50,6 +50,7 @@ from mypai.desktop.dictation import (
 )
 from mypai.desktop.hotkey_setup import (
     DEFAULT_BINDING,
+    DEFAULT_BIOFEEDBACK_BINDING,
     DEFAULT_BOARD_BINDING,
     DEFAULT_CAPTURE_BINDING,
     DEFAULT_CHAT_BINDING,
@@ -62,8 +63,8 @@ from mypai.desktop.hotkey_setup import (
 from mypai.desktop.shortcuts import (
     LOCKED_SHORTCUTS,
     PORTAL_GLOBAL_SHORTCUTS_INTERFACE,
-    RESERVED_PHASE19_TRIGGER,
     SHORTCUT_ID_ATTENTION,
+    SHORTCUT_ID_BIOFEEDBACK,
     SHORTCUT_ID_BOARD,
     SHORTCUT_ID_CAPTURE,
     SHORTCUT_ID_CHAT,
@@ -471,7 +472,7 @@ class _FakePortalBus:
 
 @pytest.mark.asyncio
 async def test_global_shortcuts_locked_qwertz_map_bind_dispatch_and_teardown() -> None:
-    # 1. Verify exact locked QWERTZ shortcut map (zero Q risk, Y reserved unregistered)
+    # 1. Verify exact locked QWERTZ shortcut map (zero Q risk; Super+Shift+Y promoted for Bio-Feedback)
     by_id = {s.shortcut_id: s for s in LOCKED_SHORTCUTS}
     assert set(by_id.keys()) == {
         SHORTCUT_ID_ATTENTION,
@@ -479,6 +480,7 @@ async def test_global_shortcuts_locked_qwertz_map_bind_dispatch_and_teardown() -
         SHORTCUT_ID_BOARD,
         SHORTCUT_ID_CHAT,
         SHORTCUT_ID_SESSIONS,
+        SHORTCUT_ID_BIOFEEDBACK,
         SHORTCUT_ID_DICTATION,
     }
     assert by_id[SHORTCUT_ID_ATTENTION].preferred_trigger == "LOGO+SHIFT+a"
@@ -486,10 +488,10 @@ async def test_global_shortcuts_locked_qwertz_map_bind_dispatch_and_teardown() -
     assert by_id[SHORTCUT_ID_BOARD].preferred_trigger == "LOGO+SHIFT+w"
     assert by_id[SHORTCUT_ID_CHAT].preferred_trigger == "LOGO+SHIFT+d"
     assert by_id[SHORTCUT_ID_SESSIONS].preferred_trigger == "LOGO+SHIFT+x"
+    assert by_id[SHORTCUT_ID_BIOFEEDBACK].preferred_trigger == "LOGO+SHIFT+y"
     assert by_id[SHORTCUT_ID_DICTATION].preferred_trigger == "CTRL+ALT+space"
 
     triggers_lower = {s.preferred_trigger.lower() for s in LOCKED_SHORTCUTS}
-    assert RESERVED_PHASE19_TRIGGER.lower() not in triggers_lower
     assert not any(t.endswith("+q") for t in triggers_lower)
 
     # 2. Bind + Activated signal dispatch + clean Session.Close()
@@ -544,10 +546,10 @@ def test_hotkey_setup_left_hand_qwertz_specs_and_no_mood_remnants(
         ("board", DEFAULT_BOARD_BINDING),
         ("chat", DEFAULT_CHAT_BINDING),
         ("sessions", DEFAULT_SESSIONS_BINDING),
+        ("biofeedback", DEFAULT_BIOFEEDBACK_BINDING),
     ]
     assert not any("mood" in s.slot.lower() or "mood" in s.entry_path.lower() for s in specs)
     assert not any(s.binding.lower().endswith("q") for s in specs)
-    assert not any(s.binding.lower().endswith("y") for s in specs)
     assert not hasattr(hs_mod, "DEFAULT_MOOD_BINDING")
     assert not hasattr(hs_mod, "DEFAULT_MOOD_ENTRY_PATH")
 
@@ -585,7 +587,7 @@ def test_hotkey_setup_left_hand_qwertz_specs_and_no_mood_remnants(
     which_fn = lambda n: "/usr/bin/gsettings" if n == "gsettings" else None  # noqa: E731
     res_inst = install_hotkeys(specs, runner=_fake_gsettings, which=which_fn)
     assert all(r.ok and r.installed for r in res_inst)
-    assert len(paths) == 5
+    assert len(paths) == 6
 
     res_chk = check_hotkeys(specs, runner=_fake_gsettings, which=which_fn)
     assert all(r.ok and r.installed for r in res_chk)

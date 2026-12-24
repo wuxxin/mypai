@@ -1,0 +1,7 @@
+{
+  "mcpServers": {
+    "reviewer": {
+      "command": "${PLUGIN_ROOT}/bin/mypai-ui-reviewer"
+    }
+  }
+}

@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -920,4 +920,119 @@ def test_run_attention_gui_routing_pill_and_inline_a2ui_surface(
     assert len(ask_posts) == 1
     assert ask_posts[0] is not None
     assert ask_posts[0]["form_answers"] == {"energy": "high", "rested": True}
+    client.close()
+
+
+def test_attention_gui_wish_button_dialog_and_voice_note_toggle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify GTK4 Wish header button -> Wish dialog -> atomic FeedbackQueue save & host mic toggle."""
+    from mypai.desktop.attention_gui import VoiceNoteCaptureResult
+    from mypai.feedback_queue import FeedbackQueue
+
+    ui = _install_fake_gtk(monkeypatch)
+    shot = tmp_path / "portal-shot.png"
+    shot.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+    queue = FeedbackQueue(tmp_path / "ui-feedback")
+
+    voice_calls = 0
+
+    class _FakeVoiceCtrl:
+        def __init__(self) -> None:
+            self.recording = False
+
+        async def toggle(self) -> VoiceNoteCaptureResult:
+            nonlocal voice_calls
+            voice_calls += 1
+            if not self.recording:
+                self.recording = True
+                return VoiceNoteCaptureResult(ok=True, recording=True)
+            self.recording = False
+            return VoiceNoteCaptureResult(
+                ok=True,
+                recording=False,
+                transcript="Add dark mode contrast tweak to wish queue",
+                route="wish",
+                target_entity_id="FB-0199test",
+                auto_filed=True,
+            )
+
+        async def shutdown(self) -> None:
+            self.recording = False
+
+    def _capture_runner(cmd: list[str], **_kw: Any) -> SimpleNamespace:
+        assert "--upload" not in cmd
+        return SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({"ok": True, "path": str(shot), "uri": shot.as_uri()}),
+            stderr="",
+        )
+
+    def _gw_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/v1/presence":
+            return httpx.Response(
+                200, json={"routing_mode": "auto", "preferred_channel": "desktop"}
+            )
+        return httpx.Response(
+            200,
+            json={"count": 0, "urgent_count": 0, "normal_count": 0, "low_count": 0, "items": []},
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(_gw_handler), base_url="http://gateway")
+    bio_calls: list[str] = []
+    ctrl = AttentionController(
+        gateway_url="http://gateway",
+        token="cb-tok",
+        http_client=client,
+        capture_runner=_capture_runner,
+        feedback_queue=queue,
+        voice_note_controller=cast(Any, _FakeVoiceCtrl()),
+        biofeedback_runner=lambda: (bio_calls.append("bio"), {"ok": True})[1],
+    )
+
+    assert run_attention_gui(ctrl, open_biofeedback=True) == 0
+    assert bio_calls == ["bio"]
+
+    # 1. Click "Wish" header button -> opens dialog -> fill note & route -> click Save to Wish Queue
+    wish_btns = [b for b in ui.buttons if b.label == "Wish"]
+    assert len(wish_btns) == 1
+    wish_btns[0].emit("clicked")
+
+    route_entries = [e for e in ui.entries if "route" in e.placeholder_text.lower()]
+    note_entries = [e for e in ui.entries if "polish" in e.placeholder_text.lower()]
+    assert len(route_entries) == 1
+    assert len(note_entries) == 1
+    route_entries[0].set_text("#/sessions")
+    note_entries[0].set_text("Tighten KPI card horizontal gap")
+
+    save_btns = [b for b in ui.buttons if b.label == "Save to Wish Queue"]
+    assert len(save_btns) == 1
+    save_btns[0].emit("clicked")
+
+    saved = queue.list_items()
+    assert len(saved) == 1
+    assert saved[0].source == "gtk4"
+    assert saved[0].surface == "webui"
+    assert saved[0].route == "#/sessions"
+    assert saved[0].title == "Tighten KPI card horizontal gap"
+    assert saved[0].image_path is not None
+    assert any("Saved UI Wish FB-" in t for t in ui.toasts)
+
+    # 2. Private LifeOS cues are rejected cleanly from wish queue
+    with pytest.raises(AttentionError, match="private LifeOS"):
+        ctrl.save_wish(note="Check ~/agent-private/lifeos/USER/STATE/current.json")
+
+    # 3. Click compact mic button twice -> starts then stops and shows routing receipt toast
+    mic_btns = [
+        b for b in ui.buttons if b.kwargs.get("icon_name") == "audio-input-microphone-symbolic"
+    ]
+    assert len(mic_btns) == 1
+    mic_btns[0].emit("clicked")
+    assert any("Recording voice note" in t for t in ui.toasts)
+    mic_btns[0].emit("clicked")
+    assert voice_calls == 2
+    assert any("UI Wish Queue (FB-0199test)" in t for t in ui.toasts)
+
+    ctrl.close()
     client.close()
