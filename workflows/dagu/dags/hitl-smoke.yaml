@@ -1,0 +1,68 @@
+description: "General-purpose Dagu v2.31.1 processless human.task HITL smoke DAG for Gateway bidirectional bridge verification"
+type: graph
+params:
+  - SUBJECT: "HITL Bridge Smoke Check"
+
+steps:
+  - id: prepare_draft
+    description: "Prepare a small reviewable draft artifact (supports push_back feedback)"
+    timeout_sec: 30
+    run: |
+      set -euo pipefail
+      ITER="${DAG_PUSHBACK_ITERATION:-0}"
+      FEEDBACK="${DAG_PUSHBACK:-none}"
+      SUMMARY="Subject: ${SUBJECT} | Iteration: ${ITER} | Prior feedback: ${FEEDBACK}"
+      if [[ -n "${DAG_RUN_ARTIFACTS_DIR:-}" ]]; then
+        mkdir -p "${DAG_RUN_ARTIFACTS_DIR}"
+        printf '# HITL Smoke Draft\n\n- **Subject:** %s\n- **Iteration:** %s\n- **Prior Feedback:** %s\n' \
+          "${SUBJECT}" "${ITER}" "${FEEDBACK}" > "${DAG_RUN_ARTIFACTS_DIR}/draft.md"
+      fi
+      printf '%s\n' "${SUMMARY}"
+    output: DRAFT_SUMMARY
+
+  - id: review_gate
+    depends:
+      - prepare_draft
+    description: "Processless human.task gate supporting completion and push_back rewind"
+    action: human.task
+    with:
+      prompt: |
+        Review the HITL smoke draft (`${DRAFT_SUMMARY}`).
+
+        Approve to finish the smoke run, or push back with `feedback` to rewind to `prepare_draft`.
+      artifacts:
+        - draft.md
+      form:
+        type: object
+        properties:
+          approved:
+            type: boolean
+            title: Approved
+            default: true
+          note:
+            type: string
+            title: Optional Note
+        required:
+          - approved
+        additionalProperties: false
+      push_back:
+        rewind_to: prepare_draft
+        form:
+          type: object
+          properties:
+            feedback:
+              type: string
+              title: Revision Feedback
+              minLength: 1
+          required:
+            - feedback
+          additionalProperties: false
+
+  - id: finalize
+    depends:
+      - review_gate
+    description: "Record completion after human.task approval"
+    timeout_sec: 30
+    run: |
+      set -euo pipefail
+      printf 'HITL smoke completed for %s\n' "${SUBJECT}"

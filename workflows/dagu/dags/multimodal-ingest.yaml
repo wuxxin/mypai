@@ -1,4 +1,4 @@
-description: "Multimodal local pipeline: local-media extract/transcribe -> llm-call --local -> optional local-media briefing + workflow-inform"
+description: "Multimodal local pipeline: local-media extract/transcribe -> llm-call --local -> optional local-media briefing + principal-inform --from-dagu"
 queue: exec-local
 worker_selector:
   lane: local
@@ -51,7 +51,7 @@ steps:
   - name: deliver
     depends:
       - summarize
-    description: "Optional local-media briefing audio (MODE=briefing or SPEAK=true) and Principal Gateway workflow-inform"
+    description: "Optional local-media briefing audio (MODE=briefing or SPEAK=true) and Principal Gateway principal-inform --from-dagu"
     run: |
       set -euo pipefail
       audio_out=""
@@ -71,7 +71,7 @@ steps:
           --source "workflow:multimodal-ingest"
         attach_args+=(--attachment "${audio_out}")
       fi
-      printf '%s\n' "${SUMMARY}" | workflow-inform \
+      printf '%s\n' "${SUMMARY}" | principal-inform --from-dagu \
         --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
         --step deliver \
         --tier info \

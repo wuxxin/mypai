@@ -8,42 +8,25 @@ worker_selector:
   lifeos: "true"
   tier: exec
 
-env:
-  - LIFEOS_DIR: "${HOME}/.claude/LIFEOS"
-  - LIFEOS_CWD: "${HOME}/agent-private/lifeos"
-  - LIFEOS_CONFIG_DIR: "${HOME}/agent-private/lifeos"
-  - LIFEOS_NOTIFICATION_CHANNEL: headless
-
-handler_on:
-  failure:
-    run: |
-      set -euo pipefail
-      workflow-inform \
-        --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
-        --step failure \
-        --tier alert \
-        --title "⚠️ Workflow Failed: ${DAG_NAME:-weekly-review}" \
-        --body "Scheduled DAG \`${DAG_NAME:-weekly-review}\` run \`${DAG_RUN_ID:-unknown}\` failed (steps: \`${DAG_FAILED_STEPS:-unknown}\`)."
-
 steps:
   - name: run_weekly_review
     description: "Run LifeOS Review.ts weekly and list open recommendations"
     timeout_sec: 300
     run: |
       set -euo pipefail
-      SUMMARY=$(bun run "${LIFEOS_DIR:-$HOME/.claude/LIFEOS}/REVIEW/Review.ts" weekly)
-      OPEN=$(bun run "${LIFEOS_DIR:-$HOME/.claude/LIFEOS}/REVIEW/Review.ts" list || true)
+      SUMMARY=$(bun run "${LIFEOS_DIR}/REVIEW/Review.ts" weekly)
+      OPEN=$(bun run "${LIFEOS_DIR}/REVIEW/Review.ts" list || true)
       printf '📊 **Weekly LifeOS Review**\n\n%s\n\n**Open recommendations:**\n%s\n\nReply to inspect or decide on any recommendation (`Review.ts decide`).\n' "${SUMMARY}" "${OPEN:-None}"
     output: WEEKLY_REPORT
 
   - name: seed_conversation
     depends:
       - run_weekly_review
-    description: "Post proactive Weekly Review inform with conversation seed via workflow-inform"
+    description: "Post proactive Weekly Review inform with conversation seed via principal-inform --from-dagu"
     run: |
       set -euo pipefail
       SEED_JSON=$(python3 -c 'import json, os; print(json.dumps({"topic": "Weekly LifeOS Review", "context_ref": {"dag": "weekly-review", "run_id": os.environ.get("DAG_RUN_ID", "")}}))')
-      printf '%s\n' "${WEEKLY_REPORT}" | workflow-inform \
+      printf '%s\n' "${WEEKLY_REPORT}" | principal-inform --from-dagu \
         --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
         --step seed_conversation \
         --tier info \

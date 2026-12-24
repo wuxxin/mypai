@@ -9,21 +9,18 @@ worker_selector:
   tier: cron
 
 env:
-  - LIFEOS_DIR: "${HOME}/.claude/LIFEOS"
-  - LIFEOS_CWD: "${HOME}/agent-private/lifeos"
-  - LIFEOS_CONFIG_DIR: "${HOME}/agent-private/lifeos"
-  - LIFEOS_NOTIFICATION_CHANNEL: headless
-  # Serialize SecretCanary cases against single-slot Strata (:20080) so tail cases never starve past per-case timeout.
+  # Serialize SecretCanary cases against single-slot Strata so tail cases never starve past per-case timeout.
   - EVAL_CONCURRENCY: "1"
 
 handler_on:
   failure:
     run: |
       set -euo pipefail
-      workflow-inform \
+      principal-inform --from-dagu \
         --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
         --step failure \
         --tier alert \
+        --urgency urgent \
         --title "⚠️ Workflow Failed: ${DAG_NAME:-lifeos-security-hygiene}" \
         --body "Scheduled DAG \`${DAG_NAME:-lifeos-security-hygiene}\` run \`${DAG_RUN_ID:-unknown}\` failed (steps: \`${DAG_FAILED_STEPS:-unknown}\`)."
 
@@ -34,4 +31,4 @@ steps:
     timeout_sec: 1200
     run: |
       set -euo pipefail
-      bun run "${LIFEOS_DIR:-$HOME/.claude/LIFEOS}/TOOLS/SecretCanary.ts"
+      bun run "${LIFEOS_DIR}/TOOLS/SecretCanary.ts"

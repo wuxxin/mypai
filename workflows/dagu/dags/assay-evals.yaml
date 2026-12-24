@@ -9,25 +9,10 @@ worker_selector:
   tier: exec
 
 env:
-  - LIFEOS_DIR: "${HOME}/.claude/LIFEOS"
-  - LIFEOS_CWD: "${HOME}/agent-private/lifeos"
-  - LIFEOS_CONFIG_DIR: "${HOME}/agent-private/lifeos"
-  - LIFEOS_NOTIFICATION_CHANNEL: headless
   # Local inference on one GPU queues behind subject trials; serialize cases against single-slot Strata and size timeouts for local lanes.
   - EVAL_CONCURRENCY: "1"
   - ASSAY_SUBJECT_TIMEOUT_MS: "300000"
   - ASSAY_JUDGE_TIMEOUT_MS: "180000"
-
-handler_on:
-  failure:
-    run: |
-      set -euo pipefail
-      workflow-inform \
-        --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
-        --step failure \
-        --tier alert \
-        --title "⚠️ Workflow Failed: ${DAG_NAME:-assay-evals}" \
-        --body "Scheduled DAG \`${DAG_NAME:-assay-evals}\` run \`${DAG_RUN_ID:-unknown}\` failed (steps: \`${DAG_FAILED_STEPS:-unknown}\`). A suite ended with no verdict after 3 attempts or missing latest.json — check local-router and per-suite logs under LIFEOS/MEMORY/STATE/Evals-Results/_assay-evals/."
 
 steps:
   - name: assay_evals

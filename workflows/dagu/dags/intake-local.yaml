@@ -13,16 +13,30 @@ params:
 preconditions:
   - condition: 'test -n "${CARD_ID}"'
 
-env:
-  - LIFEOS_DIR: "${HOME}/.claude/LIFEOS"
-  - LIFEOS_CWD: "${HOME}/agent-private/lifeos"
-  - LIFEOS_CONFIG_DIR: "${HOME}/agent-private/lifeos"
-  - LIFEOS_NOTIFICATION_CHANNEL: headless
-
 handler_on:
   failure:
     run: |
       set -euo pipefail
+      ERR_FILE=""
+      if [[ -n "${WORK_ROOT:-}" && -s "${WORK_ROOT}/.runs/${DAG_RUN_ID}/stage-error.log" ]]; then
+        ERR_FILE="${WORK_ROOT}/.runs/${DAG_RUN_ID}/stage-error.log"
+      elif [[ -s "/tmp/board-stage-err-${DAG_RUN_ID}.log" ]]; then
+        ERR_FILE="/tmp/board-stage-err-${DAG_RUN_ID}.log"
+      fi
+      ERROR_CLASS="unknown"
+      if [[ -n "${ERR_FILE}" ]]; then
+        if grep -Eqi 'infra_unavailable|runner unavailable|connection refused|service unavailable' "${ERR_FILE}"; then
+          ERROR_CLASS="infra_unavailable"
+        elif grep -Eqi 'DEADLINE_EXCEEDED|timed out|timeout' "${ERR_FILE}"; then
+          ERROR_CLASS="timeout"
+        elif grep -Eqi 'policy_violation|Refusing|Hard lane refusal|privacy_scope|not authorized' "${ERR_FILE}"; then
+          ERROR_CLASS="policy_violation"
+        fi
+      fi
+      ERR_ARGS=()
+      if [[ -n "${ERR_FILE}" ]]; then
+        ERR_ARGS+=(--error-file "${ERR_FILE}")
+      fi
       board-stage complete \
         --card-id "${CARD_ID}" \
         --stage intake \
@@ -30,14 +44,11 @@ handler_on:
         --run-id "${DAG_RUN_ID}" \
         --outcome fail \
         --failed-steps "${DAG_FAILED_STEPS:-}" \
-        --error "Work Board intake-local failed in run ${DAG_RUN_ID} (steps: ${DAG_FAILED_STEPS:-unknown})" \
+        --error-class "${ERROR_CLASS}" \
+        --error "Work Board intake-local failed in run ${DAG_RUN_ID} (steps: ${DAG_FAILED_STEPS:-unknown}, class: ${ERROR_CLASS})" \
+        "${ERR_ARGS[@]}" \
         --gateway-url "${consts.PRINCIPAL_GATEWAY}" || true
-      workflow-inform \
-        --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
-        --step failure \
-        --tier alert \
-        --title "⚠️ Work Board Stage Failed: ${DAG_NAME:-intake-local}" \
-        --body "Card \`${CARD_ID}\` failed in \`intake-local\` (run \`${DAG_RUN_ID:-unknown}\`, steps: \`${DAG_FAILED_STEPS:-unknown}\`)."
+      rm -f "/tmp/board-stage-err-${DAG_RUN_ID}.log" || true
 
 steps:
   - name: guard_ready
@@ -48,28 +59,35 @@ steps:
       interval_sec: 1
     run: |
       set -euo pipefail
-      board-stage authorize \
+      TMP_ERR="/tmp/board-stage-err-${DAG_RUN_ID}.log"
+      if ! board-stage authorize \
         --card-id "${CARD_ID}" \
         --stage intake \
         --stage-lane LOCAL \
         --run-id "${DAG_RUN_ID}" \
         --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
         --write-run-card \
-        --print-work-root
+        --print-work-root 2>"${TMP_ERR}"; then
+        cat "${TMP_ERR}" >&2
+        exit 1
+      fi
+      rm -f "${TMP_ERR}"
     output: WORK_ROOT
 
   - name: classify_idea
     depends:
       - guard_ready
-    description: "Fail-closed privacy pre-classification via local-tiny (nanbeige4.3-3b) and sanitized spec staging"
+    description: "Fail-closed privacy pre-classification via logical tiny model and sanitized spec staging"
     timeout_sec: 300
     run: |
       set -euo pipefail
+      ERR_FILE="${WORK_ROOT}/.runs/${DAG_RUN_ID}/stage-error.log"
       board-stage intake \
         --card-id "${CARD_ID}" \
         --work-root "${WORK_ROOT}" \
         --card-json "${WORK_ROOT}/.runs/${DAG_RUN_ID}/card.json" \
-        --output-payload "${WORK_ROOT}/.runs/${DAG_RUN_ID}/payload.json"
+        --output-payload "${WORK_ROOT}/.runs/${DAG_RUN_ID}/payload.json" \
+        2>&1 | tee "${ERR_FILE}"
 
   - name: report_complete
     depends:
@@ -78,6 +96,7 @@ steps:
     timeout_sec: 60
     run: |
       set -euo pipefail
+      ERR_FILE="${WORK_ROOT}/.runs/${DAG_RUN_ID}/stage-error.log"
       board-stage complete \
         --card-id "${CARD_ID}" \
         --stage intake \
@@ -85,4 +104,5 @@ steps:
         --run-id "${DAG_RUN_ID}" \
         --outcome ok \
         --payload-file "${WORK_ROOT}/.runs/${DAG_RUN_ID}/payload.json" \
-        --gateway-url "${consts.PRINCIPAL_GATEWAY}"
+        --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
+        2>&1 | tee "${ERR_FILE}"

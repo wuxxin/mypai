@@ -8,30 +8,13 @@ worker_selector:
   lifeos: "true"
   tier: exec
 
-env:
-  - LIFEOS_DIR: "${HOME}/.claude/LIFEOS"
-  - LIFEOS_CWD: "${HOME}/agent-private/lifeos"
-  - LIFEOS_CONFIG_DIR: "${HOME}/agent-private/lifeos"
-  - LIFEOS_NOTIFICATION_CHANNEL: headless
-
-handler_on:
-  failure:
-    run: |
-      set -euo pipefail
-      workflow-inform \
-        --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
-        --step failure \
-        --tier alert \
-        --title "⚠️ Workflow Failed: ${DAG_NAME:-lifeos-memory-consolidation}" \
-        --body "Scheduled DAG \`${DAG_NAME:-lifeos-memory-consolidation}\` run \`${DAG_RUN_ID:-unknown}\` failed (steps: \`${DAG_FAILED_STEPS:-unknown}\`)."
-
 steps:
   - name: harvest_sessions
     description: "Harvest recent sessions into LifeOS memory"
     timeout_sec: 300
     run: |
       set -euo pipefail
-      bun run "${LIFEOS_DIR:-$HOME/.claude/LIFEOS}/TOOLS/SessionHarvester.ts" --recent 20
+      bun run "${LIFEOS_DIR}/TOOLS/SessionHarvester.ts" --recent 20
 
   - name: harvest_gateway_signals
     depends:
@@ -49,7 +32,7 @@ steps:
     timeout_sec: 300
     run: |
       set -euo pipefail
-      bun run "${LIFEOS_DIR:-$HOME/.claude/LIFEOS}/TOOLS/LearningPatternSynthesis.ts" --week
+      bun run "${LIFEOS_DIR}/TOOLS/LearningPatternSynthesis.ts" --week
 
   - name: memory_verify
     depends:
@@ -58,4 +41,4 @@ steps:
     timeout_sec: 300
     run: |
       set -euo pipefail
-      bun run "${LIFEOS_DIR:-$HOME/.claude/LIFEOS}/TOOLS/MemoryVerify.ts" run
+      bun run "${LIFEOS_DIR}/TOOLS/MemoryVerify.ts" run

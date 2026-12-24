@@ -6,27 +6,10 @@ worker_selector:
   lifeos: "true"
   tier: cron
 
-env:
-  - LIFEOS_DIR: "${HOME}/.claude/LIFEOS"
-  - LIFEOS_CWD: "${HOME}/agent-private/lifeos"
-  - LIFEOS_CONFIG_DIR: "${HOME}/agent-private/lifeos"
-  - LIFEOS_NOTIFICATION_CHANNEL: headless
-
-handler_on:
-  failure:
-    run: |
-      set -euo pipefail
-      workflow-inform \
-        --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
-        --step failure \
-        --tier alert \
-        --title "⚠️ Workflow Failed: ${DAG_NAME:-lifeos-cost-aggregation}" \
-        --body "Scheduled DAG \`${DAG_NAME:-lifeos-cost-aggregation}\` run \`${DAG_RUN_ID:-unknown}\` failed (steps: \`${DAG_FAILED_STEPS:-unknown}\`)."
-
 steps:
   - name: cost_aggregation
     description: "Aggregate session cost telemetry into OBSERVABILITY/session-costs.jsonl"
     timeout_sec: 120
     run: |
       set -euo pipefail
-      bun run "${LIFEOS_DIR:-$HOME/.claude/LIFEOS}/PULSE/Performance/cost-aggregator.ts"
+      bun run "${LIFEOS_DIR}/PULSE/Performance/cost-aggregator.ts"

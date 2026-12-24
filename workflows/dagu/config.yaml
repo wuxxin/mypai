@@ -46,8 +46,8 @@ queues:
       max_concurrency: 1
 
 env_passthrough:
+  - LOCAL_ROUTER_BASE_URL
   - OPENAI_BASE_URL
-  - LLAMA_CPP_BASE_URL
   - PI_AGY_PATH
   - OMP_PYTHON_VENV
   - DBUS_SESSION_BUS_ADDRESS
