@@ -41,19 +41,14 @@ from mypai.gateway.config import GatewayConfig, NamedSessionConfig
 from mypai.gateway.db import GatewayDatabase
 from mypai.gateway.formatting import format_markdown_for_signal
 from mypai.gateway.media import StagedAttachment
-from mypai.gateway.sessions import (
+from mypai.gateway.rpc_session_base import (
+    BaseRpcSession,
     SessionTurnRecord,
-    SessionTurnTracker,
     TurnStatus,
     format_peer_envelope,
     sanitize_peer_sender,
 )
-from mypai.rpc.process import (
-    OmpRpcProcess,
-    extract_assistant_text,
-    extract_text_delta,
-    iso_utc,
-)
+from mypai.rpc.process import iso_utc
 
 if TYPE_CHECKING:
     from mypai.gateway.events import UiEventBus
@@ -407,7 +402,7 @@ class ChatTurnExecutionResult:
     attachments: list[dict[str, Any]] = field(default_factory=list)
 
 
-class PrincipalChatController:
+class PrincipalChatController(BaseRpcSession):
     """On-demand multi-surface RPC chat controller with Postgres RRF recall and SSE live-sync."""
 
     def __init__(
@@ -424,32 +419,28 @@ class PrincipalChatController:
         informs: InformService | None = None,
         presence: PrincipalPresenceState | None = None,
     ) -> None:
-        self._cfg = config
-        self._spec = session_config
-        self._db = db
-        self._channel = channel
-        self._owns_client = http_client is None
-        self._client = http_client or httpx.AsyncClient(timeout=DEFAULT_HTTP_TIMEOUT_SECONDS)
-        self._event_bus: UiEventBus | None = event_bus
-        self._attachments: AttachmentStore | None = attachments
-        self._informs: InformService | None = informs
-        self._presence: PrincipalPresenceState | None = presence
-        self._routing: PrincipalRoutingEngine | None = None
-        self._lock = asyncio.Lock()
-
         default_preamble = (
             load_prompt_asset("principal-chat.md")
             if session_config.preamble is None and session_config.preamble_file is None
             else ""
         )
-        self._rpc = OmpRpcProcess(
+        super().__init__(
+            config,
             session_config,
             default_preamble=default_preamble,
             cmd_override=lifeos_cmd_override,
-            on_frame=self._handle_rpc_frame,
-            on_unexpected_exit=self._on_unexpected_exit,
-            on_idle=lambda: self.close_session(reason="idle"),
+            event_bus=event_bus,
+            bind_client_id=False,
         )
+        self._db = db
+        self._channel = channel
+        self._owns_client = http_client is None
+        self._client = http_client or httpx.AsyncClient(timeout=DEFAULT_HTTP_TIMEOUT_SECONDS)
+        self._attachments: AttachmentStore | None = attachments
+        self._informs: InformService | None = informs
+        self._presence: PrincipalPresenceState | None = presence
+        self._routing: PrincipalRoutingEngine | None = None
+
         self._forms = ChatRpcFormBridge(
             config=config,
             session_config=session_config,
@@ -467,45 +458,16 @@ class PrincipalChatController:
         self._typing_task: asyncio.Task[None] | None = None
         self._typing_active: bool = False
         self._typing_sent: bool = False
-        self._bg_tasks: set[asyncio.Task[Any]] = set()
 
-        self._rpc_seq: int = 0
-        self._turn_done: asyncio.Future[dict[str, Any]] | None = None
-        self._turn_req_id: str | None = None
         self._turn_assistant_text: str = ""
-        self._turn_stream_chunks: list[str] = []
         self._turn_thinking_chars: int = 0
         self._tool_start_times: dict[str, float] = {}
         self._tool_names_by_id: dict[str, str] = {}
         self._turn_notified: bool = False
         self._turn_notified_texts: list[str] = []
-        self._turn_aborted: bool = False
         self._active_source_channel: ChatChannelName = "messenger"
         self._is_maintenance_turn: bool = False
-        self._turns = SessionTurnTracker()
         self._active_tracked_turn_id: str | None = None
-        self._linked_turn_ids: list[str] = []
-        self._last_published_session_state: tuple[str, bool, bool] | None = None
-
-    @property
-    def name(self) -> str:
-        return self._spec.name
-
-    @property
-    def session_config(self) -> NamedSessionConfig:
-        return self._spec
-
-    @property
-    def state(self) -> str:
-        return self._rpc.state
-
-    @property
-    def is_active(self) -> bool:
-        return self._rpc.is_active
-
-    @property
-    def is_busy(self) -> bool:
-        return self._rpc.busy
 
     @property
     def last_inbound_envelope_ts(self) -> int | None:
@@ -524,10 +486,6 @@ class PrincipalChatController:
         return self._previous_session_file
 
     @property
-    def _proc(self) -> asyncio.subprocess.Process | None:
-        return self._rpc.proc
-
-    @property
     def _active_ui_tasks(self) -> dict[str, asyncio.Task[None]]:
         return self._forms._active_ui_tasks
 
@@ -536,25 +494,10 @@ class PrincipalChatController:
         st["previous_session_id"] = self._previous_session_id
         return st
 
-    def telemetry(self, *, limit: int = 20) -> list[dict[str, Any]]:
-        return self._rpc.telemetry_snapshot(limit=limit)
-
-    def list_turns(self, *, limit: int = 20) -> list[dict[str, Any]]:
-        return self._turns.list_turns(limit=limit)
-
-    def get_turn(self, turn_id: str) -> dict[str, Any] | None:
-        return self._turns.get(turn_id)
-
-    def record_restart(self) -> None:
-        self._rpc.record_restart()
-
     def set_routing_engine(self, routing: PrincipalRoutingEngine | None) -> None:
         """Attach PrincipalRoutingEngine for omp formDialog/approval RPC UI requests."""
         self._routing = routing
         self._forms.set_routing_engine(routing)
-
-    def set_event_bus(self, event_bus: UiEventBus | None) -> None:
-        self._event_bus = event_bus
 
     def set_informs(self, informs: InformService | None) -> None:
         self._informs = informs
@@ -588,28 +531,6 @@ class PrincipalChatController:
         except Exception:
             log.debug("Failed to publish chat SSE event", exc_info=True)
 
-    def _publish_session_state(self, *, reason: str | None = None) -> None:
-        if self._event_bus is None:
-            return
-        key = (self._rpc.state, self._rpc.is_active, self._rpc.busy)
-        if key == self._last_published_session_state:
-            return
-        self._last_published_session_state = key
-        payload: dict[str, Any] = {
-            "name": self._spec.name,
-            "kind": self._spec.kind,
-            "state": self._rpc.state,
-            "active": self._rpc.is_active,
-            "busy": self._rpc.busy,
-            "session_id": self._rpc.session_id,
-        }
-        if reason:
-            payload["reason"] = reason
-        try:
-            self._event_bus.publish("sessions", payload)
-        except Exception:
-            log.debug("Failed to publish sessions SSE event", exc_info=True)
-
     def _cancel_typing_keepalive(self) -> None:
         """Stop periodic typing refreshes after a reply has already been sent."""
         if self._typing_task is not None and not self._typing_task.done():
@@ -628,19 +549,6 @@ class PrincipalChatController:
                 self._turn_notified_texts.append(text.strip())
             return True
         return False
-
-    def _spawn_bg(self, coro: Any) -> None:
-        task = asyncio.create_task(coro)
-        self._bg_tasks.add(task)
-
-        def _done(t: asyncio.Task[Any]) -> None:
-            self._bg_tasks.discard(t)
-            if not t.cancelled():
-                exc = t.exception()
-                if exc is not None:
-                    log.warning("%s background task failed: %s", self._spec.name, exc)
-
-        task.add_done_callback(_done)
 
     async def start(self) -> None:
         """Startup hook: recover any orphaned unsummarized sessions and prune expired events."""
@@ -664,22 +572,9 @@ class PrincipalChatController:
         if self._rpc.proc is not None:
             await self.close_session(reason="shutdown")
         await self._forms.stop()
-        for task in list(self._bg_tasks):
-            task.cancel()
-        if self._bg_tasks:
-            await asyncio.gather(*self._bg_tasks, return_exceptions=True)
-        self._bg_tasks.clear()
+        await self._cancel_bg_tasks()
         if self._owns_client:
             await self._client.aclose()
-
-    async def ensure_running(self) -> dict[str, Any]:
-        """Wake the session if idle (used by start: always supervisor and POST /v1/sessions/{name}/start)."""
-        async with self._lock:
-            woke = await self._rpc.ensure_awake()
-            if woke:
-                self._rpc.reset_idle_timer()
-                self._publish_session_state(reason="wake")
-            return self.status()
 
     async def _run_tracked_send_turn(
         self,
@@ -702,14 +597,11 @@ class PrincipalChatController:
                 text=self._turn_assistant_text,
                 error=err_msg,
             )
-            for linked_id in self._linked_turn_ids:
-                self._turns.finish(
-                    linked_id,
-                    status="error",
-                    text=self._turn_assistant_text,
-                    error=err_msg,
-                )
-            self._linked_turn_ids = []
+            self._finish_linked_turns(
+                status="error",
+                text=self._turn_assistant_text,
+                error=err_msg,
+            )
             raise
 
         status: TurnStatus
@@ -729,14 +621,7 @@ class PrincipalChatController:
             text=final_text,
             error=res.error,
         )
-        for linked_id in self._linked_turn_ids:
-            self._turns.finish(
-                linked_id,
-                status=status,
-                text=final_text,
-                error=res.error,
-            )
-        self._linked_turn_ids = []
+        self._finish_linked_turns(status=status, text=final_text, error=res.error)
         return rec.to_dict(dispatched="prompt")
 
     async def send_message(
@@ -767,33 +652,13 @@ class PrincipalChatController:
             rec = self._turns.create(self.name, mode=mode, sender=clean_sender)
 
         turn = ChatTurnInput(text=message, source_channel="terminal")
-        task = asyncio.create_task(
-            self._run_tracked_send_turn(rec, turn, clean_sender),
-            name=f"{self.name}-send-{rec.turn_id}",
+        return await self._await_tracked_send(
+            rec,
+            lambda: self._run_tracked_send_turn(rec, turn, clean_sender),
+            wait_reply=wait_reply,
+            timeout_s=timeout_s,
+            task_name=f"{self.name}-send-{rec.turn_id}",
         )
-        self._bg_tasks.add(task)
-
-        def _done(t: asyncio.Task[Any]) -> None:
-            self._bg_tasks.discard(t)
-            if not t.cancelled():
-                exc = t.exception()
-                if exc is not None:
-                    log.debug("%s send_message task ended with error: %s", self.name, exc)
-
-        task.add_done_callback(_done)
-
-        if not wait_reply:
-            return rec.to_dict(dispatched="prompt", include_partial=True)
-
-        try:
-            return await asyncio.wait_for(asyncio.shield(task), timeout=timeout_s)
-        except TimeoutError:
-            cur = self._turns.get(rec.turn_id)
-            if cur is not None:
-                cur["dispatched"] = "prompt"
-                cur.setdefault("partial_text", cur.get("text", ""))
-                return cur
-            return rec.to_dict(dispatched="prompt", include_partial=True)
 
     def _on_unexpected_exit(self, rc: int | None, prev_state: str) -> None:
         self._forms.cancel_all()
@@ -838,7 +703,7 @@ class PrincipalChatController:
 
         if ftype == "message_update":
             if not self._is_maintenance_turn:
-                delta = extract_text_delta(frame)
+                delta = self._extract_frame_text_delta(frame)
                 if delta:
                     self._turn_stream_chunks.append(delta)
                     self._turns.update_partial(
@@ -952,12 +817,10 @@ class PrincipalChatController:
             return
 
         if ftype == "message_end":
-            msg = frame.get("message")
-            if isinstance(msg, dict) and msg.get("role") == "assistant":
-                text = extract_assistant_text(msg.get("content"))
-                if text:
-                    self._turn_assistant_text = text
-                    self._turns.update_partial(self._active_tracked_turn_id, text)
+            text = self._extract_frame_assistant_text(frame)
+            if text:
+                self._turn_assistant_text = text
+                self._turns.update_partial(self._active_tracked_turn_id, text)
             return
 
         if ftype == "prompt_result":
@@ -967,39 +830,36 @@ class PrincipalChatController:
             status = str(frame.get("status") or "completed")
             raw_err = frame.get("error")
             err = str(raw_err.get("message") or raw_err) if isinstance(raw_err, dict) else raw_err
-            if self._turn_done is not None and not self._turn_done.done():
-                self._turn_done.set_result(
-                    {
-                        "status": status,
-                        "text": self._turn_assistant_text,
-                        "error": err,
-                    }
-                )
+            self._settle_turn_future(
+                {
+                    "status": status,
+                    "text": self._turn_assistant_text,
+                    "error": err,
+                }
+            )
             return
 
         if ftype == "agent_end":
             if frame.get("isTerminal") is False:
                 return
-            if self._turn_done is not None and not self._turn_done.done():
-                self._turn_done.set_result(
-                    {
-                        "status": "aborted" if self._turn_aborted else "completed",
-                        "text": self._turn_assistant_text,
-                    }
-                )
+            self._settle_turn_future(
+                {
+                    "status": "aborted" if self._turn_aborted else "completed",
+                    "text": self._turn_assistant_text,
+                }
+            )
             return
 
         if ftype == "response" and frame.get("success") is False:
             req_id = frame.get("id")
             if self._turn_req_id and req_id == self._turn_req_id:
-                if self._turn_done is not None and not self._turn_done.done():
-                    self._turn_done.set_result(
-                        {
-                            "status": "error",
-                            "text": self._turn_assistant_text,
-                            "error": frame.get("error") or "RPC error",
-                        }
-                    )
+                self._settle_turn_future(
+                    {
+                        "status": "error",
+                        "text": self._turn_assistant_text,
+                        "error": frame.get("error") or "RPC error",
+                    }
+                )
 
     async def _start_typing_loop(self) -> None:
         await self._stop_typing_loop()
@@ -1386,8 +1246,8 @@ class PrincipalChatController:
     ) -> dict[str, Any]:
         """Multi-surface HTTP entrypoint (``POST /v1/chat/turns`` and ``POST /ui/chat/turns``).
 
-        Cross-surface reply routing (spec §3G):
-        - Always live-syncs to ``:22085/ui`` and ``bin/principal-chat`` via ``event_bus`` ``"chat"``.
+        Cross-surface reply routing:
+        - Always live-syncs to WebUI (``/ui``) and ``bin/principal-chat`` via ``event_bus`` ``"chat"``.
         - Sends reply over Signal ONLY when ``source_channel == "messenger"``.
           ``ui`` and ``terminal`` turns NEVER buzz Signal.
         """
@@ -1517,7 +1377,14 @@ class PrincipalChatController:
                     if self._rpc.session_file:
                         self._previous_session_file = self._rpc.session_file
                     await self._rpc.shutdown_eof(reason="timeout")
-            return {"status": "error", "error": f"Timed out after {int(limit)}s"}
+            return {
+                "status": "error",
+                "error": (
+                    f"Timed out after {int(limit)}s (interactive chat turn cap). "
+                    "For long-running or multi-step work, delegate via a Dagu workflow "
+                    "(workflow-mcp dagu_execute) or create a Work Board card (board_create)."
+                ),
+            }
         finally:
             self._turn_done = None
             self._turn_req_id = None
@@ -1620,33 +1487,11 @@ class PrincipalChatController:
         )
         return True
 
-    async def abort(self) -> bool:
-        """Abort an in-flight RPC turn immediately."""
-        if not self.is_active or not self._rpc.busy:
-            return False
-        self._turn_aborted = True
-        self._rpc.last_outcome = "aborted"
-        try:
-            await self._rpc.send_rpc({"type": "abort"})
-        except Exception:
-            log.debug("Failed to send RPC abort", exc_info=True)
-        return True
-
     async def close_session(self, reason: str = "manual") -> dict[str, Any]:
         """Retain unpolluted summary, cleanly close stdin (SessionEnd), and return to IDLE (0 MiB)."""
-        if self._rpc.busy and self._turn_done is not None and not self._turn_done.done():
-            await self.abort()
-            try:
-                await asyncio.wait_for(asyncio.shield(self._turn_done), timeout=2.0)
-            except TimeoutError:
-                if self._turn_done is not None and not self._turn_done.done():
-                    self._turn_done.set_result(
-                        {
-                            "status": "aborted",
-                            "text": self._turn_assistant_text,
-                            "error": f"Closed ({reason})",
-                        }
-                    )
+        await self._abort_active_turn_before_close(
+            reason=reason, current_text=self._turn_assistant_text
+        )
         async with self._lock:
             self._rpc.cancel_idle_timer()
             if self._rpc.proc is None or self._rpc.proc.returncode is not None:

@@ -1,10 +1,12 @@
-"""Interactive control-plane overview collector (:22085/v1/overview and /ui/overview)."""
+"""Interactive control-plane overview collector (/v1/overview and /ui/overview)."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import shutil
 import time
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -35,6 +37,124 @@ if TYPE_CHECKING:
     from mypai.gateway.sessions import NamedSessionManager
 
 log = logging.getLogger(__name__)
+
+_AGY_PROBE_CACHE_TTL_SECONDS = 60.0
+_AGY_PROBE_TIMEOUT_SECONDS = 8.0
+_agy_probe_cache: tuple[float, dict[str, Any]] | None = None
+
+AgyProbeFn = Callable[[], Awaitable[dict[str, Any]]]
+
+
+async def _run_agy_call_probe(
+    *, timeout_seconds: float = _AGY_PROBE_TIMEOUT_SECONDS
+) -> dict[str, Any]:
+    """Run bounded ``agy-call --probe`` liveness check (never stalls caller)."""
+    agy_bin = shutil.which("agy-call")
+    checked_at = iso_utc(datetime.now(timezone.utc))
+    if not agy_bin:
+        return {
+            "ok": False,
+            "skipped": False,
+            "detail": "agy-call binary not found on PATH",
+            "checked_at": checked_at,
+        }
+    t0 = time.monotonic()
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            agy_bin,
+            "--probe",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout_seconds)
+        except TimeoutError:
+            proc.kill()
+            try:
+                await proc.wait()
+            except Exception:
+                pass
+            ms = int(round((time.monotonic() - t0) * 1000.0))
+            return {
+                "ok": False,
+                "skipped": False,
+                "latency_ms": ms,
+                "detail": f"agy-call --probe timed out after {timeout_seconds:.1f}s",
+                "checked_at": checked_at,
+            }
+        ms = int(round((time.monotonic() - t0) * 1000.0))
+        out_text = stdout.decode("utf-8", errors="replace").strip()
+        err_text = stderr.decode("utf-8", errors="replace").strip()
+        detail = (out_text or err_text or f"rc={proc.returncode}")[:240]
+        return {
+            "ok": proc.returncode == 0,
+            "skipped": False,
+            "latency_ms": ms,
+            "detail": detail,
+            "checked_at": checked_at,
+        }
+    except Exception as exc:
+        ms = int(round((time.monotonic() - t0) * 1000.0))
+        return {
+            "ok": False,
+            "skipped": False,
+            "latency_ms": ms,
+            "detail": f"probe error: {exc}"[:240],
+            "checked_at": checked_at,
+        }
+
+
+def get_cached_headless_agy_probe(
+    *, max_age_seconds: float = _AGY_PROBE_CACHE_TTL_SECONDS
+) -> dict[str, Any]:
+    """Return the latest cached ``headless-agy`` probe result without blocking (for /health)."""
+    global _agy_probe_cache
+    if _agy_probe_cache is None:
+        return {"ok": None, "cached": False, "skipped": True, "detail": "not probed yet"}
+    ts, data = _agy_probe_cache
+    age = max(0.0, time.monotonic() - ts)
+    return {
+        **data,
+        "cached": True,
+        "stale": age > max_age_seconds,
+        "age_s": round(age, 1),
+    }
+
+
+def reset_headless_agy_probe_cache() -> None:
+    """Clear the module-level ``headless-agy`` probe cache (used in tests)."""
+    global _agy_probe_cache
+    _agy_probe_cache = None
+
+
+async def probe_headless_agy_cached(
+    *,
+    ttl_seconds: float = _AGY_PROBE_CACHE_TTL_SECONDS,
+    probe_fn: AgyProbeFn | None = None,
+) -> dict[str, Any]:
+    """Return a cached or freshly bounded ``agy-call --probe`` summary."""
+    global _agy_probe_cache
+    now_mono = time.monotonic()
+    if probe_fn is None and _agy_probe_cache is not None:
+        cached_at, cached_data = _agy_probe_cache
+        if (now_mono - cached_at) < ttl_seconds:
+            return {**cached_data, "cached": True}
+
+    runner = probe_fn or _run_agy_call_probe
+    try:
+        fresh = await asyncio.wait_for(runner(), timeout=_AGY_PROBE_TIMEOUT_SECONDS + 1.0)
+        if not isinstance(fresh, dict):
+            fresh = {"ok": False, "skipped": False, "detail": "invalid probe payload"}
+    except Exception as exc:
+        fresh = {
+            "ok": False,
+            "skipped": False,
+            "detail": f"probe error: {exc}"[:240],
+            "checked_at": iso_utc(datetime.now(timezone.utc)),
+        }
+    result = {**fresh, "cached": False}
+    _agy_probe_cache = (time.monotonic(), dict(fresh))
+    return result
 
 
 async def _probe_http_placeholder() -> dict[str, Any]:
@@ -108,7 +228,7 @@ def compute_status_summary(
     open_approvals: int = 0,
     open_asks: int = 0,
 ) -> dict[str, int]:
-    """Compute canonical status counts shared across /v1/overview, :22085/ui, and Signal /status."""
+    """Compute canonical status counts shared across /v1/overview, WebUI (/ui), and Signal /status."""
     running = 0
     idle = 0
     for agent in agents:
@@ -460,6 +580,7 @@ async def build_overview(
     probe_external: bool = True,
     include_host: bool = True,
     last_event_ts: str | None = None,
+    agy_probe_fn: AgyProbeFn | None = None,
 ) -> dict[str, Any]:
     """Assemble the unified control-plane snapshot for GET /v1/overview and GET /ui/overview."""
     now = datetime.now(timezone.utc)
@@ -475,6 +596,7 @@ async def build_overview(
     pulse_probe: dict[str, Any] = {"ok": False, "skipped": True}
     dagu_probe: dict[str, Any] = {"ok": False, "skipped": True}
     syncthing_probe: dict[str, Any] = {"ok": False, "skipped": True}
+    headless_agy_probe: dict[str, Any] = {"ok": None, "skipped": True, "cached": False}
     mesh_peers: list[dict[str, Any]] = []
     active_workflow_runs: list[dict[str, Any]] = []
     mypai_units: dict[str, Any] | None = None
@@ -556,6 +678,9 @@ async def build_overview(
                 if include_host
                 else _probe_http_placeholder(),
                 devices_coro,
+                probe_headless_agy_cached(probe_fn=agy_probe_fn)
+                if include_host
+                else _probe_http_placeholder(),
                 return_exceptions=True,
             )
         if isinstance(probes[0], dict):
@@ -588,6 +713,8 @@ async def build_overview(
             router_status_probe = probes[13]
         if isinstance(probes[14], dict):
             mobile_devices = probes[14]
+        if isinstance(probes[15], dict):
+            headless_agy_probe = probes[15]
 
     # Collect open approvals, asks, informs, and recent gateway events
     open_approvals: list[dict[str, Any]] = []
@@ -982,6 +1109,7 @@ async def build_overview(
             "latency_ms": syncthing_probe.get("latency_ms"),
             "url": f"{config.ui.syncthing_url.rstrip('/')}/",
         },
+        "headless_agy": headless_agy_probe,
     }
 
     status_summary = compute_status_summary(

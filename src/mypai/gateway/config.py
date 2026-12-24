@@ -1,4 +1,4 @@
-"""Configuration for mypai-principal-gateway (config/gateway.yml) and its managed named sessions."""
+"""Configuration for mypai-gateway (config/gateway.yml) and its managed named sessions."""
 
 from __future__ import annotations
 
@@ -36,7 +36,6 @@ from mypai.defaults import (
     DEFAULT_OUTBOUND_CHUNK_CHARS,
     DEFAULT_POSTGRES_DSN,
     DEFAULT_PULSE_BASE_URL,
-    DEFAULT_ROUTER_BASE_URL,
     DEFAULT_SESSION_TURN_TIMEOUT_SECONDS,
     DEFAULT_SESSION_UNLOAD_IDLE_SECONDS,
     DEFAULT_SIGNAL_RPC_URL,
@@ -59,12 +58,12 @@ from mypai.defaults import (
     default_mood_state_tool_path,
     default_omp_daemon_dir,
     default_pim_snapshot_path,
-    default_prompts_dir,
     default_signal_inbox_dir,
     default_syncthing_inbox_dir,
     default_web_dist_dir,
     env_optional_path,
     expand_env_path,
+    normalize_router_base_url,
 )
 
 # Shared Phase 17 DecisionEngine contract literals (SSOT for config.py & decisions.py)
@@ -207,60 +206,12 @@ class PresenceConfig(BaseModel):
         return _expand_path(v)
 
 
-class StatelessControllerConfig(BaseModel):
-    """Stateless one-shot policy controller (0 MiB retained RAM)."""
-
-    name: str = Field(default="peer-controller", min_length=1)
-    enabled: bool = True
-    command: list[str] = Field(
-        default_factory=lambda: [
-            "omp-call",
-            "--local",
-            "--lifeos",
-            "--ephemeral",
-            "--silent",
-            "--no-lifeos-prompt",
-            "--tools",
-            "read,grep,glob",
-        ]
-    )
-    preamble_file: Path | None = Field(
-        default_factory=lambda: default_prompts_dir() / "judges" / "policy-judge.md"
-    )
-    cwd: Path = Field(default_factory=default_lifeos_cwd)
-    extra_args: list[str] = Field(
-        default_factory=lambda: [
-            "--no-lsp",
-            "--no-skills",
-            "--no-context-files",
-            "--no-rules",
-        ]
-    )
-    output_schema: dict[str, Any] | str | None = None
-    timeout_seconds: float | None = Field(default=None, ge=1.0, le=300.0)
-
-    @field_validator("cwd", mode="before")
-    @classmethod
-    def _validate_cwd(cls, v: Any) -> Path:
-        if v is None or (isinstance(v, str) and not v.strip()):
-            return default_lifeos_cwd()
-        return _expand_path(v)
-
-    @field_validator("preamble_file", mode="before")
-    @classmethod
-    def _validate_preamble_file(cls, v: Any) -> Path | None:
-        if v is None or (isinstance(v, str) and not v.strip()):
-            return None
-        return _expand_path(v)
-
-
 class RoutingConfig(BaseModel):
     """Unified inform/ask/approval routing and lifecycle knobs."""
 
     controller_sla_seconds: float = Field(default=DEFAULT_CONTROLLER_SLA_SECONDS, ge=1.0, le=300.0)
     default_approval_ttl_seconds: int = Field(default=DEFAULT_APPROVAL_TTL_SECONDS, ge=5, le=86400)
     work_complete_enabled: bool = True
-    controller: StatelessControllerConfig | None = None
 
 
 class SignalSectionConfig(BaseModel):
@@ -319,7 +270,7 @@ class ChatSectionConfig(BaseModel):
     """Multi-surface principal-chat restart continuity and summary model knobs."""
 
     restart_context_hours: int = Field(default=DEFAULT_CHAT_RESTART_CONTEXT_HOURS, ge=1, le=168)
-    summary_model: str = Field(default="nanbeige4.3-3b", min_length=1)
+    summary_model: str = Field(default="tiny", min_length=1)
 
 
 class SyncthingConfig(BaseModel):
@@ -453,7 +404,7 @@ def _default_pim_snapshot_path() -> Path:
 
 
 class UiConfig(BaseModel):
-    """Interactive control-plane Web UI settings (:22085/ui)."""
+    """Interactive control-plane Web UI settings (/ui)."""
 
     enabled: bool = True
     dist_dir: Path = Field(default_factory=default_web_dist_dir)
@@ -626,19 +577,8 @@ def _default_cloud_work_root() -> Path:
     return default_cloud_work_root()
 
 
-class ValidityGateConfig(BaseModel):
-    """Synchronous Local LifeOS Validity Gate evaluator settings for Work-Board review."""
-
-    enabled: bool = True
-    auto_approve_low_risk: bool = False
-    model: str = Field(default="qwen3.8-flash-next", min_length=1)
-    reasoning_effort: Literal["minimal", "low", "medium", "high"] = "medium"
-    max_tokens: int = Field(default=2048, ge=512, le=8192)
-    timeout_seconds: float = Field(default=30.0, ge=5.0, le=120.0)
-
-
 class BoardConfig(BaseModel):
-    """Principal Work Board storage roots, WIP caps, Validity Gate, and JIT Dispatcher knobs."""
+    """Principal Work Board storage roots, WIP caps, stage timeouts, and JIT Dispatcher knobs."""
 
     enabled: bool = True
     local_work_root: Path = Field(default_factory=_default_local_work_root)
@@ -658,7 +598,6 @@ class BoardConfig(BaseModel):
     stage_timeouts: BoardStageTimeoutsConfig = Field(default_factory=BoardStageTimeoutsConfig)
     stage_grace_seconds: int = Field(default=DEFAULT_STAGE_GRACE_SECONDS, ge=10, le=1800)
     build_print_timeout: str = Field(default=DEFAULT_BUILD_PRINT_TIMEOUT, min_length=2)
-    validity_gate: ValidityGateConfig = Field(default_factory=ValidityGateConfig)
 
     @field_validator("local_work_root", mode="before")
     @classmethod
@@ -710,17 +649,11 @@ class GatewayFileConfig(BaseModel):
                 f"Multiple enabled kind='chat' sessions configured ({enabled_chats}); "
                 "only one primary chat session is supported."
             )
-        stateless_ctrl = self.routing.controller
-        stateless_name = (
-            stateless_ctrl.name if (stateless_ctrl is not None and stateless_ctrl.enabled) else None
-        )
         for spec in self.sessions:
             if spec.approver is None:
                 continue
             if spec.approver == spec.name:
                 raise ValueError(f"Session {spec.name!r} cannot designate itself as approver")
-            if stateless_name is not None and spec.approver == stateless_name:
-                continue
             target = by_name.get(spec.approver)
             if target is None:
                 raise ValueError(
@@ -735,7 +668,7 @@ class GatewayFileConfig(BaseModel):
 
 
 class GatewayConfig(BaseSettings):
-    """Runtime settings for mypai-principal-gateway (:22085)."""
+    """Runtime settings for mypai-gateway."""
 
     model_config = SettingsConfigDict(
         env_prefix="MYPAI_GATEWAY_",
@@ -773,7 +706,7 @@ class GatewayConfig(BaseSettings):
     signal_sse_url: str = f"{DEFAULT_SIGNAL_RPC_URL}/api/v1/events"
     signal_rpc_url: str = f"{DEFAULT_SIGNAL_RPC_URL}/api/v1/rpc"
     router_base_url: str = Field(
-        default_factory=lambda: os.environ.get("OPENAI_BASE_URL", DEFAULT_ROUTER_BASE_URL),
+        default_factory=lambda: normalize_router_base_url(),
     )
     dagu_base_url: str = DEFAULT_DAGU_BASE_URL
     dagu_auth_user: str = Field(

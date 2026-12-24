@@ -1,6 +1,6 @@
-# Canonical runtime configuration for mypai-principal-gateway (:22085).
+# Canonical runtime configuration for mypai-gateway.
 # Deployed to ~/.config/mypai/gateway.yml by mypai.yml install hooks.
-# Passed via: mypai-principal-gateway --config ~/.config/mypai/gateway.yml
+# Passed via: mypai-gateway --config ~/.config/mypai/gateway.yml
 
 schema_version: 1
 
@@ -45,56 +45,9 @@ routing:
   controller_sla_seconds: 30.0
   default_approval_ttl_seconds: 300
   work_complete_enabled: true
-  controller:
-    name: peer-controller
-    enabled: true
-    command:
-      - omp-call
-      - "--local"
-      - "--lifeos"
-      - "--ephemeral"
-      - "--silent"
-      - "--no-lifeos-prompt"
-      - "--tools"
-      - "read,grep,glob"
-    preamble_file: ~/.omp/agent/prompts/judges/policy-judge.md
-    cwd: $LIFEOS_CWD
-    extra_args:
-      - "--no-lsp"
-      - "--no-skills"
-      - "--no-context-files"
-      - "--no-rules"
-    output_schema:
-      type: object
-      properties:
-        decision:
-          type: string
-          enum:
-            - approve
-            - deny_adjust
-            - deny_violation
-            - escalate_principal
-            - escalate_high_risk
-        reason:
-          type: string
-        cited_rule:
-          type:
-            - string
-            - "null"
-        answer:
-          type:
-            - string
-            - "null"
-      required:
-        - decision
-        - reason
-      additionalProperties: false
-    timeout_seconds: 30.0
 
 # Unified Phase 17 DecisionEngine configuration (judges + first-match policy rules).
 # Hard safety floor (enforced in Python): risk_level == "high" can NEVER run in delegate mode.
-# Note: routing.controller and board.validity_gate remain temporarily during M0->Wave 1 and are
-# deleted by Track T4A alongside delegation.py and validity_gate.py.
 decisions:
   enabled: true
   judges:
@@ -197,7 +150,7 @@ signal:
 
 chat:
   restart_context_hours: 24
-  summary_model: nanbeige4.3-3b
+  summary_model: tiny
 
 syncthing:
   enabled: true
@@ -261,18 +214,11 @@ board:
     ship: 300
   stage_grace_seconds: 120
   build_print_timeout: "20m"
-  validity_gate:
-    enabled: true
-    auto_approve_low_risk: true
-    model: qwen3.8-flash-next
-    reasoning_effort: medium
-    max_tokens: 2048
-    timeout_seconds: 90.0
 
 # Generic gateway-managed named RPC sessions.
 # start:          on_demand | always
 # unload_on_idle: never (or null / 0) | duration in seconds (e.g. 3600, "60m", "1h")
-# approver:       null (principal handles directly) | routing.controller.name (stateless one-shot) or another enabled session whose approver is null
+# approver:       null (principal / DecisionEngine handles policy) or another enabled session whose approver is null
 sessions:
   - name: principal-chat
     kind: chat
@@ -303,6 +249,6 @@ sessions:
       - "--no-lsp"
     cwd: $LIFEOS_CWD
     peers_role: peer
-    approver: peer-controller
+    approver: null
     quiet: true
     restart_on_crash: false

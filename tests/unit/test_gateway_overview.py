@@ -380,3 +380,46 @@ for raw in sys.stdin:
             assert prev != curr
     finally:
         await mgr.stop()
+
+
+@pytest.mark.asyncio
+async def test_headless_agy_probe_cache_and_health_surface(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mypai.gateway import overview as ov_mod
+
+    ov_mod.reset_headless_agy_probe_cache()
+    calls = {"count": 0}
+
+    class _FakeProc:
+        returncode = 0
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            return (b'{"ok": true, "mode": "headless-agy"}', b"")
+
+        def kill(self) -> None:
+            return None
+
+    async def _fake_exec(*args: Any, **kwargs: Any) -> _FakeProc:
+        calls["count"] += 1
+        return _FakeProc()
+
+    monkeypatch.setattr(ov_mod.shutil, "which", lambda name: "/usr/bin/agy-call")
+    monkeypatch.setattr(ov_mod.asyncio, "create_subprocess_exec", _fake_exec)
+
+    first = await ov_mod.probe_headless_agy_cached(ttl_seconds=60.0)
+    second = await ov_mod.probe_headless_agy_cached(ttl_seconds=60.0)
+    assert first["ok"] is True
+    assert first["cached"] is False
+    assert "headless-agy" in first["detail"]
+    assert second["ok"] is True
+    assert second["cached"] is True
+    assert calls["count"] == 1
+    cached = ov_mod.get_cached_headless_agy_probe()
+    assert cached["ok"] is True
+    assert cached["cached"] is True
+
+    ov_mod.reset_headless_agy_probe_cache()
+    empty = ov_mod.get_cached_headless_agy_probe()
+    assert empty["ok"] is None
+    assert empty["skipped"] is True

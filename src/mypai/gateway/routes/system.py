@@ -12,6 +12,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from mypai.gateway.context import GatewayContext
+from mypai.gateway.overview import get_cached_headless_agy_probe
 from mypai.gateway.schemas import (
     CallerType,
     DeviceActionRequest,
@@ -38,6 +39,7 @@ def build_system_routes(ctx: GatewayContext) -> list[Route]:
                 "channel": ctx.channel.name,
                 "sse_connected": sse_ok,
                 "chat_state": ctx.chat.state.lower() if ctx.chat is not None else "unconfigured",
+                "headless_agy": get_cached_headless_agy_probe(),
             },
             status_code=200 if db_ok else 503,
         )

@@ -8,6 +8,8 @@ from urllib.parse import urlparse
 from pydantic import BaseModel, Field, field_validator, model_validator
 from starlette.requests import Request
 
+from mypai.gateway.config import DecisionOriginType
+
 CallerType = Literal["workflow", "interactive-terminal", "headless-harness", "interactive-gui"]
 LlmOrigin = Literal["cloud", "local"]
 TargetChannel = Literal["auto", "messenger", "desktop"]
@@ -34,7 +36,9 @@ RoutingReason = Literal[
     "low_urgency_quiet",
     "alert_bypass",
     "work_complete_suppressed",
+    "workflow_cooldown_suppressed",
     "controller_delegated",
+    "decision_delegated",
 ]
 
 _RESERVED_METADATA_KEYS: frozenset[str] = frozenset(
@@ -254,6 +258,7 @@ class AskCreateRequest(BaseModel):
     idempotency_key: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
     ui_surface: dict[str, Any] | None = None
+    origin_type: DecisionOriginType | None = None
     caller_type: CallerType | None = None
     llm: LlmOrigin | None = None
     session_id: str | None = None
@@ -278,6 +283,7 @@ class ApprovalCreateRequest(BaseModel):
     plan_file_path: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
     ui_surface: dict[str, Any] | None = None
+    origin_type: DecisionOriginType | None = None
     caller_type: CallerType | None = None
     llm: LlmOrigin | None = None
     session_id: str | None = None

@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-import json
-from typing import Any
-
 from pydantic import ValidationError
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
@@ -17,23 +14,7 @@ from mypai.gateway.mood_schemas import (
     MoodStartRequest,
     MoodTriggerRequest,
 )
-
-_NO_STORE = {"Cache-Control": "no-store"}
-
-
-async def _read_json_dict(request: Request, *, allow_empty: bool = False) -> dict[str, Any]:
-    raw = await request.body()
-    if not raw.strip():
-        if allow_empty:
-            return {}
-        raise ValueError("Request body is required")
-    try:
-        parsed = json.loads(raw.decode("utf-8"))
-    except Exception as exc:
-        raise ValueError("Invalid JSON body") from exc
-    if not isinstance(parsed, dict):
-        raise ValueError("Request body must be a JSON object")
-    return parsed
+from mypai.gateway.routes.common import NO_STORE_HEADERS, read_json_dict
 
 
 def _error_response(exc: Exception) -> JSONResponse:
@@ -41,18 +22,18 @@ def _error_response(exc: Exception) -> JSONResponse:
         return JSONResponse(
             {"ok": False, "error": str(exc)},
             status_code=exc.status_code,
-            headers=_NO_STORE,
+            headers=NO_STORE_HEADERS,
         )
     if isinstance(exc, (ValidationError, ValueError)):
         return JSONResponse(
             {"ok": False, "error": str(exc)},
             status_code=422,
-            headers=_NO_STORE,
+            headers=NO_STORE_HEADERS,
         )
     return JSONResponse(
         {"ok": False, "error": "Unexpected mood review error"},
         status_code=500,
-        headers=_NO_STORE,
+        headers=NO_STORE_HEADERS,
     )
 
 
@@ -64,7 +45,7 @@ def build_mood_routes(ctx: GatewayContext) -> list[Route]:
             return JSONResponse(
                 {"ok": False, "error": "Mood review service is not configured"},
                 status_code=503,
-                headers=_NO_STORE,
+                headers=NO_STORE_HEADERS,
             )
         return None
 
@@ -77,7 +58,7 @@ def build_mood_routes(ctx: GatewayContext) -> list[Route]:
             state = await ctx.mood.get_state()
         except Exception as exc:
             return _error_response(exc)
-        return JSONResponse(state.model_dump(mode="json"), headers=_NO_STORE)
+        return JSONResponse(state.model_dump(mode="json"), headers=NO_STORE_HEADERS)
 
     async def _handle_start_review(
         request: Request,
@@ -89,7 +70,7 @@ def build_mood_routes(ctx: GatewayContext) -> list[Route]:
             return err
         assert ctx.mood is not None
         try:
-            raw = await _read_json_dict(request, allow_empty=True)
+            raw = await read_json_dict(request, allow_empty=True)
             if "source" not in raw or not str(raw.get("source") or "").strip():
                 raw["source"] = default_source
             req = MoodStartRequest.model_validate(raw)
@@ -107,7 +88,7 @@ def build_mood_routes(ctx: GatewayContext) -> list[Route]:
         return JSONResponse(
             review.model_dump(mode="json"),
             status_code=201 if created else 200,
-            headers=_NO_STORE,
+            headers=NO_STORE_HEADERS,
         )
 
     async def _handle_patch_review(request: Request) -> JSONResponse:
@@ -117,7 +98,7 @@ def build_mood_routes(ctx: GatewayContext) -> list[Route]:
         assert ctx.mood is not None
         review_id = str(request.path_params["review_id"])
         try:
-            raw = await _read_json_dict(request)
+            raw = await read_json_dict(request)
             patch = MoodPatchRequest.model_validate(raw)
         except (ValidationError, ValueError) as exc:
             return _error_response(exc)
@@ -125,7 +106,7 @@ def build_mood_routes(ctx: GatewayContext) -> list[Route]:
             review = await ctx.mood.patch_review(review_id, patch, from_signal=False)
         except Exception as exc:
             return _error_response(exc)
-        return JSONResponse(review.model_dump(mode="json"), headers=_NO_STORE)
+        return JSONResponse(review.model_dump(mode="json"), headers=NO_STORE_HEADERS)
 
     async def _handle_submit_review(request: Request) -> JSONResponse:
         err = _require_mood()
@@ -137,7 +118,7 @@ def build_mood_routes(ctx: GatewayContext) -> list[Route]:
             result = await ctx.mood.submit_review(review_id, from_signal=False)
         except Exception as exc:
             return _error_response(exc)
-        return JSONResponse(result.model_dump(mode="json"), headers=_NO_STORE)
+        return JSONResponse(result.model_dump(mode="json"), headers=NO_STORE_HEADERS)
 
     async def _handle_cancel_review(request: Request) -> JSONResponse:
         err = _require_mood()
@@ -149,7 +130,7 @@ def build_mood_routes(ctx: GatewayContext) -> list[Route]:
             result = await ctx.mood.cancel_review(review_id, from_signal=False)
         except Exception as exc:
             return _error_response(exc)
-        return JSONResponse(result.model_dump(mode="json"), headers=_NO_STORE)
+        return JSONResponse(result.model_dump(mode="json"), headers=NO_STORE_HEADERS)
 
     # UI routes (cookie session + CSRF/Same-Origin guards)
     async def ui_mood_state(request: Request) -> Response:
@@ -229,7 +210,7 @@ def build_mood_routes(ctx: GatewayContext) -> list[Route]:
             return err
         assert ctx.mood is not None
         try:
-            raw = await _read_json_dict(request, allow_empty=True)
+            raw = await read_json_dict(request, allow_empty=True)
             req = MoodTriggerRequest.model_validate(raw)
         except (ValidationError, ValueError) as exc:
             return _error_response(exc)
@@ -237,7 +218,7 @@ def build_mood_routes(ctx: GatewayContext) -> list[Route]:
             receipt = await ctx.mood.trigger_review(req)
         except Exception as exc:
             return _error_response(exc)
-        return JSONResponse(receipt.model_dump(mode="json"), headers=_NO_STORE)
+        return JSONResponse(receipt.model_dump(mode="json"), headers=NO_STORE_HEADERS)
 
     return [
         Route("/ui/mood", ui_mood_state, methods=["GET"]),

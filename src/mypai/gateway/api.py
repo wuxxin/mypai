@@ -1,4 +1,4 @@
-"""Starlette HTTP API assembler for mypai-principal-gateway (127.0.0.1:22085)."""
+"""Starlette HTTP API assembler for mypai-gateway."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import hmac
 import re
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
@@ -18,13 +18,12 @@ from mypai.gateway.approvals import ApprovalService
 from mypai.gateway.asks import AskService
 from mypai.gateway.attachments import AttachmentStore
 from mypai.gateway.backends import ChatController, WorkflowTrigger
-from mypai.gateway.board import BoardService
-from mypai.gateway.board_dispatcher import BoardDispatcher
 from mypai.gateway.channels.base import ChannelAdapter
 from mypai.gateway.config import GatewayConfig
 from mypai.gateway.context import GatewayContext
 from mypai.gateway.dagu_proxy import DaguReverseProxy
 from mypai.gateway.db import GatewayDatabase
+from mypai.gateway.decisions import DecisionEngine
 from mypai.gateway.events import UiEventBus
 from mypai.gateway.inference_bridge import InferenceEventBridge
 from mypai.gateway.informs import InformService
@@ -49,6 +48,10 @@ from mypai.gateway.schemas import resolve_session_meta as _resolve_session_meta
 from mypai.gateway.sessions import NamedSessionManager
 from mypai.gateway.status_pad import StatusPadController
 from mypai.gateway.ui_auth import UiAuthManager
+
+if TYPE_CHECKING:
+    from mypai.gateway.board import BoardService
+    from mypai.gateway.board_dispatcher import BoardDispatcher
 
 __all__ = ["BearerAuthMiddleware", "_resolve_session_meta", "create_http_app"]
 
@@ -192,6 +195,8 @@ def create_http_app(
     media: MediaPipeline | None = None,
     event_bus: UiEventBus | None = None,
     status_pad: StatusPadController | None = None,
+    decision_engine: DecisionEngine | None = None,
+    hitl_bridge: Any | None = None,
     board: BoardService | None = None,
     board_dispatcher: BoardDispatcher | None = None,
     inference_bridge: InferenceEventBridge | None = None,
@@ -218,9 +223,17 @@ def create_http_app(
     dagu_proxy = DaguReverseProxy(config, auth_mgr, transport=dagu_proxy_transport)
     if db is not None and hasattr(db, "set_on_gateway_event"):
         db.set_on_gateway_event(lambda topic, data: bus.publish(topic, data))
+    if isinstance(approvals, ApprovalService) and getattr(approvals, "_event_bus", None) is None:
+        approvals._event_bus = bus
+    if isinstance(asks, AskService) and getattr(asks, "_event_bus", None) is None:
+        asks._event_bus = bus
     if isinstance(informs, InformService) and getattr(informs, "_event_bus", None) is None:
         informs._event_bus = bus
-    if isinstance(board, BoardService) and getattr(board, "_event_bus", None) is None:
+    if (
+        board is not None
+        and hasattr(board, "_event_bus")
+        and getattr(board, "_event_bus", None) is None
+    ):
         board._event_bus = bus
     if isinstance(mood, MoodReviewEngine) and getattr(mood, "_event_bus", None) is None:
         mood.set_event_bus(bus)
@@ -228,6 +241,12 @@ def create_http_app(
         setter = getattr(chat, "set_event_bus", None)
         if callable(setter):
             setter(bus)
+
+    eff_decision_engine = decision_engine or (
+        routing.decision_engine
+        if routing is not None and hasattr(routing, "decision_engine")
+        else None
+    )
 
     ctx = GatewayContext(
         config=config,
@@ -249,6 +268,8 @@ def create_http_app(
         dagu_proxy=dagu_proxy,
         started_at=datetime.now(timezone.utc),
         status_pad=status_pad,
+        decision_engine=eff_decision_engine,
+        hitl_bridge=hitl_bridge,
         board=board,
         board_dispatcher=board_dispatcher,
         inference_bridge=inference_bridge,
@@ -286,4 +307,6 @@ def create_http_app(
     app.state.ui_auth = auth_mgr
     app.state.inference_bridge = inference_bridge
     app.state.mood = mood
+    app.state.decision_engine = eff_decision_engine
+    app.state.hitl_bridge = hitl_bridge
     return app

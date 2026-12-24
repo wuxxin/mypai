@@ -5,14 +5,18 @@ from __future__ import annotations
 import asyncio
 import logging
 from datetime import datetime
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from mypai.gateway.channels.base import ChannelAdapter
 from mypai.gateway.config import GatewayConfig
 from mypai.gateway.db import GatewayDatabase
+from mypai.gateway.delivery import format_resolved_via, publish_event_safe
 from mypai.gateway.ids import new_ask_id, short_handle
 from mypai.gateway.schemas import AttentionUrgency, TargetChannel, resolve_ask_urgency
 from mypai.rpc.process import iso_utc
+
+if TYPE_CHECKING:
+    from mypai.gateway.events import UiEventBus
 
 log = logging.getLogger(__name__)
 
@@ -34,29 +38,10 @@ def _is_native_poll(ask: dict[str, Any]) -> bool:
     return len(opts) >= 2 and not bool(meta.get("free_text"))
 
 
-def _format_ask_via(resolved_by: str | None) -> str:
-    raw = str(resolved_by or "").strip()
-    if not raw:
-        return ""
-    lower = raw.lower()
-    if lower == "ui" or lower.startswith("ui:"):
-        return "via UI"
-    if lower == "desktop" or lower.startswith("desktop:"):
-        return "via Desktop"
-    if lower.startswith("controller:"):
-        ctrl_name = raw.split(":", 1)[1].strip() or "controller"
-        return f"via {ctrl_name}"
-    if lower == "terminal" or lower.startswith("terminal:"):
-        return "via Terminal"
-    if lower == "api" or lower.startswith("api:"):
-        return "via API"
-    return ""
-
-
 def format_ask_edit_text(ask: dict[str, Any]) -> str:
     """Format in-place Signal edit text when a text ask is answered, cancelled, or expired."""
     status = str(ask.get("status") or "").strip().lower()
-    via = _format_ask_via(ask.get("resolved_by"))
+    via = format_resolved_via(ask.get("resolved_by"))
     via_suffix = f" {via}" if via else ""
     badge = short_handle(str(ask["id"]))
 
@@ -85,10 +70,13 @@ class AskService:
         config: GatewayConfig,
         db: GatewayDatabase,
         channel: ChannelAdapter,
+        *,
+        event_bus: UiEventBus | None = None,
     ) -> None:
         self._cfg = config
         self._db = db
         self._channel = channel
+        self._event_bus = event_bus
         self._on_resolved: Any = None
 
     def set_on_resolved(self, callback: Any) -> None:
@@ -273,7 +261,13 @@ class AskService:
             await self._save_ref("messenger", str(sent_ts), eff_id)
         if desktop_notification_id is not None:
             await self._save_ref("desktop", str(desktop_notification_id), eff_id)
-        return _row_to_dict(row)
+        created = _row_to_dict(row)
+        publish_event_safe(
+            self._event_bus,
+            "asks",
+            {"request_id": created.get("id"), "status": created.get("status")},
+        )
+        return created
 
     async def set_desktop_notification_id(self, ask_id: str, notification_id: int) -> None:
         await self._db.pool.execute(
@@ -484,6 +478,11 @@ class AskService:
         result = _row_to_dict(row)
         await self._sync_signal_resolution(result)
         await self._notify_waiters(ask_id)
+        publish_event_safe(
+            self._event_bus,
+            "asks",
+            {"request_id": ask_id, "status": result.get("status")},
+        )
         if self._on_resolved is not None:
             await self._on_resolved(result)
         return result
@@ -516,6 +515,11 @@ class AskService:
         result = _row_to_dict(row)
         await self._sync_signal_resolution(result)
         await self._notify_waiters(ask_id)
+        publish_event_safe(
+            self._event_bus,
+            "asks",
+            {"request_id": ask_id, "status": result.get("status")},
+        )
         if self._on_resolved is not None:
             await self._on_resolved(result)
         return result

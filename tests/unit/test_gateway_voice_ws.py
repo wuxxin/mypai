@@ -6,6 +6,7 @@ import asyncio
 import json
 from collections.abc import AsyncIterator
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, cast
 
 import pytest
@@ -315,3 +316,32 @@ def test_gateway_voice_ws_respects_auto_pause_false() -> None:
 
     assert desktop.calls == []
     assert upstream.closed is True
+
+
+def test_gateway_voice_ws_loads_prompt_from_ssot_asset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """routes/voice.py loads voice-assistant.md via mypai.prompts.load_prompt_asset (no inline copy)."""
+    custom_prompt = "CUSTOM_VOICE_SSOT_PROMPT_SENTINEL"
+    (tmp_path / "voice-assistant.md").write_text(custom_prompt, encoding="utf-8")
+    monkeypatch.setenv("MYPAI_PROMPTS_DIR", str(tmp_path))
+
+    upstream = _FakeUpstreamWs(server_messages=[json.dumps({"type": "session.created"})])
+    app, auth_mgr, _urls = _build_voice_test_app(
+        auto_pause_mobile_media=False,
+        upstream=upstream,
+        include_pim=False,
+    )
+    raw_cookie, _session = asyncio.run(auth_mgr.create_session(auth_method="password"))
+    with TestClient(app) as client:
+        with client.websocket_connect(
+            "/ui/voice/realtime",
+            headers={
+                "Origin": "http://testserver",
+                "Cookie": f"{auth_mgr.cookie_name}={raw_cookie}",
+            },
+        ) as ws:
+            assert ws.receive_json()["type"] == "session.created"
+
+    init_msg = json.loads(str(upstream.sent[0]))
+    assert custom_prompt in init_msg["session"]["instructions"]

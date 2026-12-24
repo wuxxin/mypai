@@ -703,6 +703,7 @@ def build_principal_io_routes(ctx: GatewayContext) -> list[Route]:
                     plan_file_path=body.plan_file_path,
                     metadata=clean_metadata,
                     ui_surface=body.ui_surface,
+                    origin_type=body.origin_type,
                     caller_type=eff_type,
                     llm=eff_llm,
                     session_id=eff_sid,
@@ -758,9 +759,10 @@ def build_principal_io_routes(ctx: GatewayContext) -> list[Route]:
             except Exception:
                 log.debug("Failed to record approval gateway event", exc_info=True)
 
-        ctx.event_bus.publish(
-            "approvals", {"request_id": approval.get("id"), "status": approval.get("status")}
-        )
+        if getattr(ctx.approvals, "_event_bus", None) is not ctx.event_bus:
+            ctx.event_bus.publish(
+                "approvals", {"request_id": approval.get("id"), "status": approval.get("status")}
+            )
         if approval.get("status") != "pending":
             return JSONResponse(approval, status_code=200)
 
@@ -821,9 +823,10 @@ def build_principal_io_routes(ctx: GatewayContext) -> list[Route]:
             )
         if ctx.presence is not None and body.resolved_by.startswith(("desktop", "ui", "terminal")):
             ctx.presence.record_interaction("desktop")
-        ctx.event_bus.publish(
-            "approvals", {"request_id": approval_id, "status": resolved.get("status")}
-        )
+        if getattr(ctx.approvals, "_event_bus", None) is not ctx.event_bus:
+            ctx.event_bus.publish(
+                "approvals", {"request_id": approval_id, "status": resolved.get("status")}
+            )
         return JSONResponse(resolved)
 
     async def cancel_approval(request: Request) -> JSONResponse:
@@ -841,7 +844,8 @@ def build_principal_io_routes(ctx: GatewayContext) -> list[Route]:
                 {"error": "Approval already finalized", "approval": existing},
                 status_code=409,
             )
-        ctx.event_bus.publish("approvals", {"request_id": approval_id, "status": "cancelled"})
+        if getattr(ctx.approvals, "_event_bus", None) is not ctx.event_bus:
+            ctx.event_bus.publish("approvals", {"request_id": approval_id, "status": "cancelled"})
         return JSONResponse(resolved)
 
     async def create_ask(request: Request) -> JSONResponse:
@@ -884,6 +888,7 @@ def build_principal_io_routes(ctx: GatewayContext) -> list[Route]:
                     idempotency_key=idem,
                     metadata=meta,
                     ui_surface=ui_surface,
+                    origin_type=body.origin_type,
                     caller_type=eff_type,
                     llm=eff_llm,
                     session_id=eff_sid,
@@ -893,9 +898,10 @@ def build_principal_io_routes(ctx: GatewayContext) -> list[Route]:
                 return JSONResponse({"error": str(exc)}, status_code=422)
             if ctx.chat is not None and ctx.chat.is_busy:
                 ctx.chat.note_outbound_reply(f"[Question] {body.question}", source=eff_source)
-            ctx.event_bus.publish(
-                "asks", {"request_id": res.get("id"), "status": res.get("status")}
-            )
+            if ctx.asks is None or getattr(ctx.asks, "_event_bus", None) is not ctx.event_bus:
+                ctx.event_bus.publish(
+                    "asks", {"request_id": res.get("id"), "status": res.get("status")}
+                )
             code = 202 if res.get("status") == "pending" else 200
             return JSONResponse(res, status_code=code)
 
@@ -943,7 +949,10 @@ def build_principal_io_routes(ctx: GatewayContext) -> list[Route]:
             except Exception:
                 log.debug("Failed to record ask gateway event", exc_info=True)
 
-        ctx.event_bus.publish("asks", {"request_id": ask.get("id"), "status": ask.get("status")})
+        if getattr(ctx.asks, "_event_bus", None) is not ctx.event_bus:
+            ctx.event_bus.publish(
+                "asks", {"request_id": ask.get("id"), "status": ask.get("status")}
+            )
         if body.mode == "wait":
             ttl = (
                 body.ttl_seconds
@@ -994,7 +1003,8 @@ def build_principal_io_routes(ctx: GatewayContext) -> list[Route]:
             )
         if ctx.presence is not None and body.resolved_by.startswith(("desktop", "ui", "terminal")):
             ctx.presence.record_interaction("desktop")
-        ctx.event_bus.publish("asks", {"request_id": ask_id, "status": res.get("status")})
+        if getattr(ctx.asks, "_event_bus", None) is not ctx.event_bus:
+            ctx.event_bus.publish("asks", {"request_id": ask_id, "status": res.get("status")})
         return JSONResponse(res)
 
     async def cancel_ask(request: Request) -> JSONResponse:
@@ -1010,7 +1020,8 @@ def build_principal_io_routes(ctx: GatewayContext) -> list[Route]:
                 {"error": "Ask already finalized", "ask": existing},
                 status_code=409,
             )
-        ctx.event_bus.publish("asks", {"request_id": ask_id, "status": "cancelled"})
+        if getattr(ctx.asks, "_event_bus", None) is not ctx.event_bus:
+            ctx.event_bus.publish("asks", {"request_id": ask_id, "status": "cancelled"})
         return JSONResponse(closed)
 
     async def get_attention(request: Request) -> JSONResponse:

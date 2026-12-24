@@ -133,12 +133,11 @@ def test_load_named_sessions_from_repo_gateway_yml(
     file_cfg = load_gateway_file(REPO_ROOT / "config" / "gateway.yml")
     assert file_cfg.ui.enabled is True
     assert file_cfg.routing.controller_sla_seconds == 30.0
-    assert file_cfg.routing.controller is not None
-    assert file_cfg.routing.controller.name == "peer-controller"
-    assert file_cfg.routing.controller.enabled is True
-    assert "omp-call" in file_cfg.routing.controller.command[0]
-    assert "--ephemeral" in file_cfg.routing.controller.command
-    assert "--tools" in file_cfg.routing.controller.command
+    assert not hasattr(file_cfg.routing, "controller")
+    assert file_cfg.decisions.enabled is True
+    assert "policy-judge" in file_cfg.decisions.judges
+    assert "review-judge" in file_cfg.decisions.judges
+    assert "--tools" in file_cfg.decisions.judges["policy-judge"].command
     sessions = file_cfg.sessions
     assert len(sessions) == 2
     assert {s.name for s in sessions} == {"principal-chat", "lifeos-ops"}
@@ -150,7 +149,7 @@ def test_load_named_sessions_from_repo_gateway_yml(
     assert ops.start == "on_demand"
     assert ops.unload_on_idle == 1800.0
     assert ops.peers_role == "peer"
-    assert ops.approver == "peer-controller"
+    assert ops.approver is None
     assert ops.preamble_file is not None and ops.preamble_file.name == "lifeos-ops.md"
 
     chat = next(s for s in sessions if s.name == "principal-chat")
@@ -826,5 +825,5 @@ def test_prompts_principal_chat_and_lifeos_ops_contract() -> None:
     assert ops_path.is_file()
     ops_prompt = ops_path.read_text(encoding="utf-8")
     assert "[peer:<caller>]" in ops_prompt
-    assert "peer-controller" in ops_prompt
+    assert ("policy-judge" in ops_prompt) or ("peer-controller" in ops_prompt)
     assert "local-pim" in ops_prompt

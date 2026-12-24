@@ -1101,3 +1101,150 @@ class GatewayDatabase(BoardDatabaseMixin, MoodDatabaseMixin):
             return int(res.split()[-1])
         except Exception:
             return 0
+
+    async def insert_decision_audit(
+        self,
+        *,
+        audit_id: str,
+        kind: str,
+        origin_type: str,
+        source: str,
+        risk_level: str,
+        policy_mode: str,
+        judge_name: str | None,
+        decision: str,
+        confidence: str | None,
+        reason: str,
+        cited_rule: str | None = None,
+        checks: list[str] | None = None,
+        auto_resolved: bool = False,
+        target_entity_id: str | None = None,
+        duration_ms: int | None = None,
+    ) -> str:
+        """Persist a DecisionEngine evaluation row in ``decision_audit``."""
+        await self.pool.execute(
+            """
+            INSERT INTO decision_audit (
+                id, kind, origin_type, source, risk_level, policy_mode, judge_name,
+                decision, confidence, reason, cited_rule, checks_json,
+                auto_resolved, target_entity_id, duration_ms
+            )
+            VALUES (
+                $1, $2, $3, $4, $5, $6, $7,
+                $8, $9, $10, $11, $12::jsonb,
+                $13, $14, $15
+            )
+            """,
+            audit_id,
+            kind,
+            origin_type,
+            source,
+            risk_level,
+            policy_mode,
+            judge_name,
+            decision,
+            confidence,
+            reason[:2000],
+            cited_rule,
+            list(checks or []),
+            bool(auto_resolved),
+            target_entity_id,
+            int(duration_ms) if duration_ms is not None else None,
+        )
+        return audit_id
+
+    async def list_decision_audit(
+        self,
+        *,
+        limit: int = 50,
+        target_entity_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """List recent ``decision_audit`` rows newest-first."""
+        capped = max(1, min(int(limit), 500))
+        if target_entity_id:
+            rows = await self.pool.fetch(
+                """
+                SELECT id, kind, origin_type, source, risk_level, policy_mode, judge_name,
+                       decision, confidence, reason, cited_rule, checks_json,
+                       auto_resolved, target_entity_id, duration_ms, created_at
+                FROM decision_audit
+                WHERE target_entity_id = $1
+                ORDER BY created_at DESC
+                LIMIT $2
+                """,
+                target_entity_id,
+                capped,
+            )
+        else:
+            rows = await self.pool.fetch(
+                """
+                SELECT id, kind, origin_type, source, risk_level, policy_mode, judge_name,
+                       decision, confidence, reason, cited_rule, checks_json,
+                       auto_resolved, target_entity_id, duration_ms, created_at
+                FROM decision_audit
+                ORDER BY created_at DESC
+                LIMIT $1
+                """,
+                capped,
+            )
+        return [dict(r) for r in rows]
+
+    async def check_and_record_workflow_failure_cooldown(
+        self,
+        *,
+        dag_name: str,
+        error_hash: str,
+        cooldown_seconds: int,
+    ) -> tuple[bool, int]:
+        """Deduplicate identical workflow failure alerts within ``cooldown_seconds``.
+
+        Returns ``(suppressed, suppressed_count)``:
+        - ``(True, count)`` when the same ``(dag_name, error_hash)`` was notified within cooldown.
+        - ``(False, 0)`` when allowed (and records/refreshes the notification timestamp).
+        """
+        if cooldown_seconds <= 0:
+            await self.pool.execute(
+                """
+                INSERT INTO workflow_failure_cooldowns
+                    (dag_name, last_error_hash, last_notified_at, suppressed_count)
+                VALUES ($1, $2, now(), 0)
+                ON CONFLICT (dag_name) DO UPDATE
+                    SET last_error_hash = EXCLUDED.last_error_hash,
+                        last_notified_at = now(),
+                        suppressed_count = 0
+                """,
+                dag_name,
+                error_hash,
+            )
+            return False, 0
+
+        suppressed_row = await self.pool.fetchrow(
+            """
+            UPDATE workflow_failure_cooldowns
+            SET suppressed_count = suppressed_count + 1
+            WHERE dag_name = $1
+              AND last_error_hash = $2
+              AND last_notified_at > now() - make_interval(secs => $3::double precision)
+            RETURNING suppressed_count
+            """,
+            dag_name,
+            error_hash,
+            float(cooldown_seconds),
+        )
+        if suppressed_row is not None:
+            return True, int(suppressed_row["suppressed_count"])
+
+        await self.pool.execute(
+            """
+            INSERT INTO workflow_failure_cooldowns
+                (dag_name, last_error_hash, last_notified_at, suppressed_count)
+            VALUES ($1, $2, now(), 0)
+            ON CONFLICT (dag_name) DO UPDATE
+                SET last_error_hash = EXCLUDED.last_error_hash,
+                    last_notified_at = now(),
+                    suppressed_count = 0
+            """,
+            dag_name,
+            error_hash,
+        )
+        return False, 0

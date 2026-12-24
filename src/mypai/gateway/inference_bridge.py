@@ -1,4 +1,4 @@
-"""Passive asyncio SSE bridge forwarding :21080/v1/events onto Gateway UiEventBus."""
+"""Passive asyncio SSE bridge forwarding local-router /v1/events onto Gateway UiEventBus."""
 
 from __future__ import annotations
 
@@ -43,7 +43,7 @@ _SAFE_META_KEYS = frozenset(
 
 
 def router_events_url(router_base_url: str) -> str:
-    """Derive `http://127.0.0.1:21080/v1/events` from `config.router_base_url`."""
+    """Derive ``<router_root>/v1/events`` from ``config.router_base_url``."""
     root = router_base_url.rstrip("/").removesuffix("/v1")
     return f"{root}/v1/events"
 
@@ -58,7 +58,7 @@ def _sanitize_router_event(event_type: str, raw_data: dict[str, Any]) -> dict[st
 
 
 class InferenceEventBridge:
-    """Single passive asyncio SSE subscriber for local-router (:21080/v1/events).
+    """Single passive asyncio SSE subscriber for local-router (/v1/events).
 
     Sleeps directly on the persistent HTTP SSE stream (zero polling timers when idle)
     and reconnects with bounded exponential backoff on disconnect or router restart.

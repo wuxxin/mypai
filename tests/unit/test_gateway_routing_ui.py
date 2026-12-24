@@ -1,4 +1,4 @@
-"""Unit tests for Phase 5 M3 Track 2 presence, routing engine, controller delegation, PARKED, and :22085/ui."""
+"""Unit tests for presence, routing engine, DecisionEngine delegation, and WebUI auth."""
 
 from __future__ import annotations
 
@@ -6,7 +6,6 @@ import asyncio
 import json
 from datetime import datetime, timezone
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
@@ -15,17 +14,20 @@ from starlette.testclient import TestClient
 from mypai.gateway.api import create_http_app
 from mypai.gateway.channels.base import OutboundResult
 from mypai.gateway.config import (
+    DecisionJudgeConfig,
+    DecisionPolicyRule,
+    DecisionsConfig,
     GatewayConfig,
     NamedSessionConfig,
     PresenceConfig,
     RoutingConfig,
     SilentHoursConfig,
 )
+from mypai.gateway.decisions import parse_decision_verdict
 from mypai.gateway.presence import PrincipalPresenceState
 from mypai.gateway.routing import (
     DesktopBridgeClient,
     PrincipalRoutingEngine,
-    parse_controller_verdict,
 )
 from tests.unit.gateway_stubs import StubChatController
 
@@ -334,25 +336,27 @@ def test_presence_silent_hours_and_desktop_messenger_resolution() -> None:
     assert pres.resolve_interactive_target(high_risk=True, now=later) == "cc_both"
 
 
-def test_parse_controller_verdict_strict_and_ask_rule_bar() -> None:
-    v_ok = parse_controller_verdict(
-        '{"decision": "approve", "reason": "Reversible local lint run", "cited_rule": "workspace.lint"}'
+def test_parse_decision_verdict_strict_and_ask_rule_bar() -> None:
+    v_ok = parse_decision_verdict(
+        '{"decision": "approve", "confidence": "high", "reason": "Reversible local lint run", "cited_rule": "workspace.lint"}'
     )
     assert v_ok.decision == "approve"
+    assert v_ok.confidence == "high"
 
-    # Non-JSON fails safe to escalate_principal
-    v_bad = parse_controller_verdict("Sure, go ahead!")
-    assert v_bad.decision == "escalate_principal"
+    # Non-JSON fails closed to escalate_human
+    v_bad = parse_decision_verdict("Sure, go ahead!")
+    assert v_bad.decision == "escalate_human"
+    assert v_bad.confidence == "low"
 
     # Stricter rule/TELOS-cited bar for `ask`: approving without cited_rule downgrades!
-    v_ask_uncited = parse_controller_verdict(
-        '{"decision": "approve", "reason": "Looks fine", "answer": "Option A"}',
+    v_ask_uncited = parse_decision_verdict(
+        '{"decision": "approve", "confidence": "high", "reason": "Looks fine", "answer": "Option A"}',
         is_ask=True,
     )
-    assert v_ask_uncited.decision == "escalate_principal"
+    assert v_ask_uncited.decision == "escalate_human"
 
-    v_ask_cited = parse_controller_verdict(
-        '{"decision": "approve", "reason": "Matches preference", "cited_rule": "USER/TELOS/PREFS.md#style", "answer": "Option A"}',
+    v_ask_cited = parse_decision_verdict(
+        '{"decision": "approve", "confidence": "high", "reason": "Matches preference", "cited_rule": "USER/TELOS/PREFS.md#style", "answer": "Option A"}',
         is_ask=True,
     )
     assert v_ask_cited.decision == "approve"
@@ -361,10 +365,36 @@ def test_parse_controller_verdict_strict_and_ask_rule_bar() -> None:
 
 
 @pytest.mark.asyncio
-async def test_routing_engine_delegation_high_risk_and_timeout_failsafe() -> None:
+async def test_routing_engine_delegation_high_risk_and_timeout_failsafe(tmp_path: Path) -> None:
+    prompt_file = tmp_path / "policy-judge.md"
+    prompt_file.write_text("# policy-judge test prompt\n", encoding="utf-8")
+    decisions_cfg = DecisionsConfig(
+        enabled=True,
+        judges={
+            "policy-judge": DecisionJudgeConfig(
+                runner="tool_agent",
+                command=["omp-call", "--local", "--ephemeral", "--tools", "read,grep,glob"],
+                cwd=tmp_path,
+                timeout_seconds=1.0,
+                prompt_file=prompt_file,
+            )
+        },
+        policies=[
+            DecisionPolicyRule(kind="*", risk_levels=["high"], mode="human_only"),
+            DecisionPolicyRule(
+                kind="approval",
+                source="session:lifeos-ops",
+                risk_levels=["low", "normal"],
+                mode="delegate",
+                judge="policy-judge",
+                require_high_confidence=True,
+            ),
+        ],
+    )
     cfg = GatewayConfig(
         bearer_token="tok",
         routing=RoutingConfig(controller_sla_seconds=1.0),
+        decisions=decisions_cfg,
     )
     ch = _MemChannel()
     approvals = _FakeApprovals()
@@ -372,8 +402,13 @@ async def test_routing_engine_delegation_high_risk_and_timeout_failsafe() -> Non
     pres = PrincipalPresenceState(cfg.presence)
     pres.update_desktop_state(active=True, idle_ms=1000)
 
+    calls: list[list[str]] = []
+
+    async def _approve_runner(cmd: list[str], _sla: float) -> str:
+        calls.append(cmd)
+        return json.dumps({"decision": "approve", "confidence": "high", "reason": "ok"})
+
     # 1. HIGH-RISK NEVER delegates -> CC BOTH (desktop CRITICAL + Signal)
-    sessions = _FakeSessions('{"decision": "approve", "reason": "ok"}')
     engine = PrincipalRoutingEngine(
         cfg,
         None,
@@ -381,27 +416,27 @@ async def test_routing_engine_delegation_high_risk_and_timeout_failsafe() -> Non
         cast(Any, approvals),
         None,
         pres,
-        sessions=cast(Any, sessions),
         desktop_bridge=desktop,
+        tool_runner=_approve_runner,
     )
     ap_high = await engine.route_approval(
-        source="worker", title="Force push", summary="git push -f", risk="high"
+        source="session:lifeos-ops", title="Force push", summary="git push -f", risk="high"
     )
     assert ap_high["status"] == "pending"
     assert ap_high["routing_target"] == "cc_both"
-    assert len(sessions.calls) == 0
+    assert len(calls) == 0
     assert len(desktop.notifications) == 1
     assert desktop.notifications[0]["critical"] is True
 
-    # 2. Normal-risk with approver=peer-controller auto-approves on valid JSON verdict
+    # 2. Normal-risk matching session:lifeos-ops auto-approves on valid high-confidence JSON verdict
     ap_norm = await engine.route_approval(
-        source="worker", title="Run ruff", summary="ruff check", risk="normal"
+        source="session:lifeos-ops", title="Run ruff", summary="ruff check", risk="normal"
     )
     assert ap_norm["status"] == "approved"
-    assert ap_norm["resolved_by"] == "controller:peer-controller"
-    assert len(sessions.calls) == 1
+    assert ap_norm["resolved_by"] == "decision:policy-judge"
+    assert len(calls) == 1
 
-    # 3. Controller deny_adjust denies AND informs principal on active desktop
+    # 3. Judge revise/deny denies AND informs principal on active desktop
     from mypai.gateway.attachments import AttachmentStore
     from mypai.gateway.informs import InformService
 
@@ -413,7 +448,12 @@ async def test_routing_engine_delegation_high_risk_and_timeout_failsafe() -> Non
         pres,
         desktop_bridge=desktop,
     )
-    sessions_deny = _FakeSessions('{"decision": "deny_adjust", "reason": "Use --check only"}')
+
+    async def _deny_runner(_cmd: list[str], _sla: float) -> str:
+        return json.dumps(
+            {"decision": "revise", "confidence": "high", "reason": "Use --check only"}
+        )
+
     engine_deny = PrincipalRoutingEngine(
         cfg,
         None,
@@ -422,18 +462,21 @@ async def test_routing_engine_delegation_high_risk_and_timeout_failsafe() -> Non
         None,
         pres,
         informs=informs,
-        sessions=cast(Any, sessions_deny),
         desktop_bridge=desktop,
+        tool_runner=_deny_runner,
     )
     ap_denied = await engine_deny.route_approval(
-        source="worker", title="Format repo", summary="ruff format", risk="normal"
+        source="session:lifeos-ops", title="Format repo", summary="ruff format", risk="normal"
     )
     assert ap_denied["status"] == "denied"
-    assert "deny_adjust" in (ap_denied.get("note") or "")
-    assert any("Controller denied" in n["title"] for n in desktop.notifications)
+    assert "revise" in (ap_denied.get("note") or "")
+    assert any("Judge denied" in n["title"] for n in desktop.notifications)
 
-    # 4. Controller timeout fails safe to interactive escalation (never fail-open)
-    sessions_slow = _FakeSessions('{"decision": "approve", "reason": "late"}', sleep_s=2.0)
+    # 4. Judge timeout fails closed to interactive escalation (never fail-open)
+    async def _slow_runner(_cmd: list[str], _sla: float) -> str:
+        await asyncio.sleep(2.5)
+        return json.dumps({"decision": "approve", "confidence": "high", "reason": "late"})
+
     engine_slow = PrincipalRoutingEngine(
         cfg,
         None,
@@ -441,11 +484,11 @@ async def test_routing_engine_delegation_high_risk_and_timeout_failsafe() -> Non
         cast(Any, approvals),
         None,
         pres,
-        sessions=cast(Any, sessions_slow),
         desktop_bridge=desktop,
+        tool_runner=_slow_runner,
     )
     ap_esc = await engine_slow.route_approval(
-        source="worker", title="Slow review", summary="check", risk="normal"
+        source="session:lifeos-ops", title="Slow review", summary="check", risk="normal"
     )
     assert ap_esc["status"] == "pending"
 
@@ -596,32 +639,54 @@ def test_retired_park_and_unpark_endpoints_return_404() -> None:
 
 
 @pytest.mark.asyncio
-async def test_stateless_oneshot_peer_controller_and_sla_failsafe(tmp_path: Path) -> None:
-    """Stateless routing.controller runs one-shot omp-call with 0 persistent sessions and fail-safe SLA."""
-    from mypai.gateway.config import RoutingConfig, StatelessControllerConfig
+async def test_stateless_oneshot_policy_judge_and_sla_failsafe(tmp_path: Path) -> None:
+    """DecisionEngine tool_agent policy-judge runs one-shot omp-call with fail-closed SLA."""
+    preamble = tmp_path / "policy-judge.md"
+    preamble.write_text("# policy-judge rules\n", encoding="utf-8")
 
-    preamble = tmp_path / "peer-controller.md"
-    preamble.write_text("# peer-controller rules\n", encoding="utf-8")
-
-    ctrl_cfg = StatelessControllerConfig(
-        name="peer-controller",
+    decisions_cfg = DecisionsConfig(
         enabled=True,
-        command=[
-            "omp-call",
-            "--local",
-            "--lifeos",
-            "--ephemeral",
-            "--silent",
-            "--tools",
-            "read,grep,glob",
+        judges={
+            "policy-judge": DecisionJudgeConfig(
+                runner="tool_agent",
+                command=[
+                    "omp-call",
+                    "--local",
+                    "--lifeos",
+                    "--ephemeral",
+                    "--silent",
+                    "--tools",
+                    "read,grep,glob",
+                ],
+                prompt_file=preamble,
+                cwd=tmp_path,
+                timeout_seconds=1.0,
+            )
+        },
+        policies=[
+            DecisionPolicyRule(
+                kind="approval",
+                source="session:lifeos-ops",
+                risk_levels=["low", "normal"],
+                mode="delegate",
+                judge="policy-judge",
+                require_high_confidence=True,
+            ),
+            DecisionPolicyRule(
+                kind="ask",
+                source="session:lifeos-ops",
+                risk_levels=["low", "normal"],
+                mode="delegate",
+                judge="policy-judge",
+                require_high_confidence=True,
+                require_cited_rule_for_ask=True,
+            ),
         ],
-        preamble_file=preamble,
-        cwd=tmp_path,
-        timeout_seconds=1.0,
     )
     cfg = GatewayConfig(
         bearer_token="tok",
-        routing=RoutingConfig(controller_sla_seconds=1.0, controller=ctrl_cfg),
+        routing=RoutingConfig(controller_sla_seconds=1.0),
+        decisions=decisions_cfg,
     )
     ch = _MemChannel()
     approvals = _FakeApprovals()
@@ -637,6 +702,7 @@ async def test_stateless_oneshot_peer_controller_and_sla_failsafe(tmp_path: Path
             return json.dumps(
                 {
                     "decision": "approve",
+                    "confidence": "high",
                     "reason": "Low-risk local read/edit allowed by policy",
                     "cited_rule": "USER/TELOS/rules.md#local-safe",
                     "answer": "Proceed with Option A",
@@ -647,12 +713,6 @@ async def test_stateless_oneshot_peer_controller_and_sla_failsafe(tmp_path: Path
             return "{}"
         return "not-json"
 
-    class _FakeSessions:
-        def get(self, name: str) -> Any:
-            if name == "worker":
-                return SimpleNamespace(session_config=SimpleNamespace(approver="peer-controller"))
-            return None
-
     routing = PrincipalRoutingEngine(
         cfg,
         None,
@@ -660,58 +720,56 @@ async def test_stateless_oneshot_peer_controller_and_sla_failsafe(tmp_path: Path
         cast(Any, approvals),
         None,
         pres,
-        sessions=cast(
-            Any, _FakeSessions()
-        ),  # Server-side session config delegates to stateless controller
-        controller_runner=fake_runner,
+        tool_runner=fake_runner,
     )
 
-    # Caller metadata.approver alone is ignored for unconfigured sources (D1-6)
-    assert (
-        routing.resolve_session_approver(
-            source="untrusted", metadata={"approver": "peer-controller"}
-        )
-        is None
-    )
-    assert routing.resolve_session_approver(source="worker", metadata={}) == "peer-controller"
-
-    # 1. Non-high-risk approval delegated to stateless controller -> auto-approved
-    ap = await routing.route_approval(
-        source="worker",
+    # Unmatched source stays human_only (metadata.approver is never trusted)
+    ap_untrusted = await routing.route_approval(
+        source="untrusted",
         title="Run unit tests",
         summary="pytest -q",
         risk="normal",
         mode="async",
-        metadata={"approver": "peer-controller"},
+        metadata={"approver": "policy-judge"},
+    )
+    assert ap_untrusted["status"] == "pending"
+    assert len(invocations) == 0
+
+    # 1. Non-high-risk approval from session:lifeos-ops -> auto-approved by policy-judge
+    ap = await routing.route_approval(
+        source="lifeos-ops",
+        title="Run unit tests",
+        summary="pytest -q",
+        risk="normal",
+        mode="async",
+        metadata={"session": "lifeos-ops"},
     )
     assert ap["status"] == "approved"
-    assert ap["resolved_by"] == "controller:peer-controller"
+    assert ap["resolved_by"] == "decision:policy-judge"
     assert len(invocations) == 1
     assert "--ephemeral" in invocations[0]
     assert "--append-prompt-file" in invocations[0]
     assert str(preamble) in invocations[0]
 
-    # 2. Ask with explicit cited_rule + answer -> resolved by stateless controller
+    # 2. Ask with explicit cited_rule + answer -> resolved by policy-judge
     ask_res = await routing.route_ask(
-        source="worker",
+        source="session:lifeos-ops",
         question="Which option?",
         options=["Option A", "Option B"],
         mode="async",
-        metadata={"approver": "peer-controller"},
     )
     assert ask_res["status"] == "answered"
     assert ask_res["answer"] == "Proceed with Option A"
     assert ask_res["cited_rule"] == "USER/TELOS/rules.md#local-safe"
 
-    # 3. Timeout -> fail-safe escalation to principal (pending on Signal)
+    # 3. Timeout -> fail-closed escalation to principal (pending on Signal)
     mode_state["behavior"] = "timeout"
     ap_timeout = await routing.route_approval(
-        source="worker",
+        source="session:lifeos-ops",
         title="Slow check",
         summary="times out",
         risk="normal",
         mode="async",
-        metadata={"approver": "peer-controller"},
     )
     assert ap_timeout["status"] == "pending"
 

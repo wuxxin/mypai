@@ -1,4 +1,4 @@
-"""Lifespan supervisor and uvicorn entrypoint for mypai-principal-gateway."""
+"""Lifespan supervisor and uvicorn entrypoint for mypai-gateway."""
 
 from __future__ import annotations
 
@@ -28,6 +28,7 @@ from mypai.gateway.config import (
     resolve_config_file,
 )
 from mypai.gateway.db import GatewayDatabase
+from mypai.gateway.decisions import DecisionEngine
 from mypai.gateway.desktop_client import DesktopBridgeClient
 from mypai.gateway.events import UiEventBus
 from mypai.gateway.inbound import InboundRouter
@@ -44,7 +45,6 @@ from mypai.gateway.schemas import MobilePresenceUpdateRequest
 from mypai.gateway.sessions import NamedSessionManager
 from mypai.gateway.status_pad import StatusPadController
 from mypai.gateway.telemetry import DEFAULT_STALE_RUNNING_TELEMETRY_SECONDS
-from mypai.gateway.validity_gate import ValidityGateEvaluator
 from mypai.gateway.workflow import DaguWorkflowTrigger
 
 log = logging.getLogger(__name__)
@@ -126,8 +126,8 @@ def build_app(
         presence=presence,
     )
     chat = session_mgr.primary_chat
-    approvals = ApprovalService(cfg, db, channel, workflows=workflows)
-    asks = AskService(cfg, db, channel)
+    approvals = ApprovalService(cfg, db, channel, workflows=workflows, event_bus=event_bus)
+    asks = AskService(cfg, db, channel, event_bus=event_bus)
     informs = InformService(
         cfg,
         db,
@@ -140,7 +140,7 @@ def build_app(
         media=media,
         event_bus=event_bus,
     )
-    validity_gate = ValidityGateEvaluator(cfg)
+    decision_engine = DecisionEngine(cfg, db=db)
     board = BoardService(
         cfg,
         db,
@@ -148,7 +148,7 @@ def build_app(
         channel=channel,
         workflows=workflows,
         event_bus=event_bus,
-        validity_gate=validity_gate,
+        decision_engine=decision_engine,
     )
     board_dispatcher = BoardDispatcher(
         cfg,
@@ -168,6 +168,7 @@ def build_app(
         informs=informs,
         sessions=session_mgr,
         desktop_bridge=desktop_bridge,
+        decision_engine=decision_engine,
     )
     lifecycle = LifecycleEngine(
         cfg,
@@ -276,7 +277,7 @@ def build_app(
     @asynccontextmanager
     async def lifespan(_app: Starlette) -> AsyncGenerator[None]:
         log.info(
-            "Starting mypai-principal-gateway on %s:%d (%d named session(s): %s)",
+            "Starting mypai-gateway on %s:%d (%d named session(s): %s)",
             cfg.host,
             cfg.port,
             len(session_mgr.names),
@@ -331,7 +332,7 @@ def build_app(
         try:
             yield
         finally:
-            log.info("Stopping mypai-principal-gateway")
+            log.info("Stopping mypai-gateway")
             for name, fn in (
                 ("inference_bridge", inference_bridge.stop),
                 ("board_dispatcher", board_dispatcher.stop),
@@ -372,6 +373,7 @@ def build_app(
         media=media,
         event_bus=event_bus,
         status_pad=status_pad,
+        decision_engine=decision_engine,
         board=board,
         board_dispatcher=board_dispatcher,
         inference_bridge=inference_bridge,
@@ -382,7 +384,7 @@ def build_app(
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="Run mypai-principal-gateway (:22085)")
+    parser = argparse.ArgumentParser(description="Run mypai-gateway")
     parser.add_argument("--host", default=None)
     parser.add_argument("--port", type=int, default=None)
     parser.add_argument(
