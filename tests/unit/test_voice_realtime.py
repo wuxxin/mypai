@@ -1,4 +1,4 @@
-"""Hermetic unit tests for local-router OpenAI-Realtime WebSocket (:21080/v1/realtime)."""
+"""Hermetic unit tests for local-router OpenAI-Realtime WebSocket."""
 
 from __future__ import annotations
 
@@ -23,8 +23,31 @@ from mypai.inference.voice_realtime import (
     RealtimeVoiceConfig,
     VoiceActivityDetector,
     handle_realtime_websocket,
+    load_default_voice_instructions,
     validate_realtime_ws_connection,
 )
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+PROMPTS_ROOT = REPO_ROOT / "omp" / "agent" / "prompts"
+
+
+@pytest.fixture(autouse=True)
+def _use_canonical_prompts_dir(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MYPAI_PROMPTS_DIR", str(PROMPTS_ROOT))
+
+
+def test_voice_realtime_loads_prompt_ssot_and_uses_logical_defaults() -> None:
+    expected_prompt = (PROMPTS_ROOT / "voice-assistant.md").read_text(encoding="utf-8").strip()
+    assert load_default_voice_instructions() == expected_prompt
+    cfg = RealtimeVoiceConfig()
+    assert cfg.chat_model == "chat"
+    assert cfg.stt_model == "stt"
+    assert cfg.tts_model == "tts"
+    # Verify no inline voice assistant prompt remains in module source
+    src = (REPO_ROOT / "src" / "mypai" / "inference" / "voice_realtime.py").read_text(
+        encoding="utf-8"
+    )
+    assert "Respond in natural spoken sentences" not in src
 
 
 def _pcm16_tone(duration_ms: int, amplitude: int = 12000, sample_rate: int = 16000) -> bytes:

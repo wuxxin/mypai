@@ -1,4 +1,4 @@
-"""Hermetic regression tests for Zed FIM routing through local-router (:21080 -> :20083)."""
+"""Hermetic regression tests for Zed FIM routing through local-router."""
 
 from __future__ import annotations
 
@@ -40,7 +40,7 @@ def test_zed_settings_fim_matches_openai_compatible_contract() -> None:
     assert ep["provider"] == "open_ai_compatible_api"
     oai = ep["open_ai_compatible_api"]
     assert oai["api_url"] == "http://127.0.0.1:21080/v1/completions"
-    assert oai["model"] == "qwen2.5-coder-fim"
+    assert oai["model"] == "fim"
     assert oai["prompt_format"] == "qwen"
     assert oai["max_output_tokens"] == 128
 
@@ -65,9 +65,9 @@ def test_router_zed_fim_non_stream_and_sse_replay(
         )
         if payload.get("stream"):
             sse_body = (
-                'data: {"id":"cmpl-1","object":"text_completion","model":"qwen2.5-coder-fim",'
+                'data: {"id":"cmpl-1","object":"text_completion","model":"sweep-next-edit-1.5B",'
                 '"choices":[{"text":"a + ","index":0,"finish_reason":null}]}\n\n'
-                'data: {"id":"cmpl-1","object":"text_completion","model":"qwen2.5-coder-fim",'
+                'data: {"id":"cmpl-1","object":"text_completion","model":"sweep-next-edit-1.5B",'
                 '"choices":[{"text":"b","index":0,"finish_reason":"stop"}]}\n\n'
                 "data: [DONE]\n\n"
             ).encode("utf-8")
@@ -81,14 +81,14 @@ def test_router_zed_fim_non_stream_and_sse_replay(
             json={
                 "id": "cmpl-1",
                 "object": "text_completion",
-                "model": "qwen2.5-coder-fim",
+                "model": "sweep-next-edit-1.5B",
                 "choices": [{"text": "a + b", "index": 0, "finish_reason": "stop"}],
                 "usage": {"prompt_tokens": 20, "completion_tokens": 3, "total_tokens": 23},
             },
         )
 
     zed_payload = {
-        "model": "qwen2.5-coder-fim",
+        "model": "fim",
         "prompt": "<|fim_prefix|>def add(a: int, b: int) -> int:\n    return <|fim_suffix|>\n<|fim_middle|>",
         "max_tokens": 128,
         "temperature": 0.0,
@@ -109,20 +109,23 @@ def test_router_zed_fim_non_stream_and_sse_replay(
         )
         router_mod.available_services.add("fim")
 
-        # 1. Non-streaming Zed FIM request -> mocked :20083/v1/completions
+        # 1. Non-streaming Zed FIM request dispatches physical_model and emits X-MyPAI-Resolved-Model
         r_sync = client.post("/v1/completions", json=zed_payload, headers=zed_headers)
         assert r_sync.status_code == 200
+        assert r_sync.headers["X-MyPAI-Resolved-Model"] == "sweep-next-edit-1.5B"
         body = r_sync.json()
-        assert body["model"] == "qwen2.5-coder-fim"
+        assert body["model"] == "sweep-next-edit-1.5B"
         assert body["choices"][0]["text"] == "a + b"
         assert seen_requests[-1]["url"] == "http://127.0.0.1:20083/v1/completions"
         assert seen_requests[-1]["auth"] == "Bearer local-router"
-        assert seen_requests[-1]["payload"] == zed_payload
+        expected_dispatch = dict(zed_payload, model="sweep-next-edit-1.5B")
+        assert seen_requests[-1]["payload"] == expected_dispatch
 
         # 2. Streaming SSE Zed FIM request (including usage fallback without final usage block)
         stream_payload = dict(zed_payload, stream=True)
         r_sse = client.post("/v1/completions", json=stream_payload, headers=zed_headers)
         assert r_sse.status_code == 200
+        assert r_sse.headers["X-MyPAI-Resolved-Model"] == "sweep-next-edit-1.5B"
         assert r_sse.headers["content-type"].startswith("text/event-stream")
         assert '"text":"a + "' in r_sse.text
         assert "data: [DONE]" in r_sse.text
@@ -130,7 +133,7 @@ def test_router_zed_fim_non_stream_and_sse_replay(
 
         # 3. Payload with optional suffix field passes through cleanly
         suffix_payload = {
-            "model": "qwen2.5-coder-fim",
+            "model": "fim",
             "prompt": "def add(a: int, b: int) -> int:\n    return ",
             "suffix": "\n",
             "max_tokens": 64,
@@ -140,46 +143,28 @@ def test_router_zed_fim_non_stream_and_sse_replay(
         r_suffix = client.post("/v1/completions", json=suffix_payload, headers=zed_headers)
         assert r_suffix.status_code == 200
         assert seen_requests[-1]["payload"]["suffix"] == "\n"
+        assert seen_requests[-1]["payload"]["model"] == "sweep-next-edit-1.5B"
 
 
 @pytest.mark.parametrize(
-    "model_alias",
-    ["qwen2.5-coder-fim", "fim", "autocomplete", "qwen2.5-coder-1.5b"],
+    "stale_alias",
+    ["qwen2.5-coder-fim", "qwen2.5-coder-1.5b"],
 )
-def test_router_fim_aliases_route_exclusively_to_igpu_backend(
-    model_alias: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_router_fim_rejects_stale_aliases(
+    stale_alias: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _reset_router_state(monkeypatch, tmp_path)
     monkeypatch.setattr(router_mod, "LROUT_MOCK_BACKENDS", False)
 
-    seen_urls: list[str] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        seen_urls.append(str(request.url))
-        return httpx.Response(
-            200,
-            json={
-                "id": "cmpl-alias",
-                "object": "text_completion",
-                "model": model_alias,
-                "choices": [{"text": "ok", "index": 0, "finish_reason": "stop"}],
-            },
-        )
-
     with TestClient(router_mod.app) as client:
-        monkeypatch.setattr(
-            router_mod,
-            "client",
-            httpx.AsyncClient(transport=httpx.MockTransport(handler)),
-        )
         router_mod.available_services.add("fim")
         resp = client.post(
             "/v1/completions",
-            json={"model": model_alias, "prompt": "<|fim_prefix|>x = <|fim_middle|>"},
+            json={"model": stale_alias, "prompt": "<|fim_prefix|>x = <|fim_middle|>"},
             headers={"User-Agent": "Zed/0.232.0"},
         )
-        assert resp.status_code == 200
-        assert seen_urls == ["http://127.0.0.1:20083/v1/completions"]
+        assert resp.status_code == 400
+        assert resp.json()["error"]["code"] == "model_not_found"
 
 
 def test_router_fim_disabled_returns_503_and_mock_mode_works(
@@ -192,7 +177,7 @@ def test_router_fim_disabled_returns_503_and_mock_mode_works(
     with TestClient(router_mod.app) as client:
         r_disabled = client.post(
             "/v1/completions",
-            json={"model": "qwen2.5-coder-fim", "prompt": "x = "},
+            json={"model": "fim", "prompt": "x = "},
         )
         assert r_disabled.status_code == 503
         assert "fim" in r_disabled.json()["error"]["message"]
@@ -202,27 +187,30 @@ def test_router_fim_disabled_returns_503_and_mock_mode_works(
     with TestClient(router_mod.app) as client:
         r_mock = client.post(
             "/v1/completions",
-            json={"model": "qwen2.5-coder-fim", "prompt": "def f(): return ", "stream": False},
+            json={"model": "fim", "prompt": "def f(): return ", "stream": False},
             headers={"User-Agent": "Zed/0.232.0"},
         )
         assert r_mock.status_code == 200
+        assert r_mock.headers["X-MyPAI-Resolved-Model"] == "sweep-next-edit-1.5B"
         assert r_mock.json()["choices"][0]["text"] == "a + b"
 
         r_mock_sse = client.post(
             "/v1/completions",
-            json={"model": "qwen2.5-coder-fim", "prompt": "def f(): return ", "stream": True},
+            json={"model": "fim", "prompt": "def f(): return ", "stream": True},
         )
         assert r_mock_sse.status_code == 200
+        assert r_mock_sse.headers["X-MyPAI-Resolved-Model"] == "sweep-next-edit-1.5B"
         assert r_mock_sse.headers["content-type"].startswith("text/event-stream")
         assert "data: [DONE]" in r_mock_sse.text
 
         r_infill = client.post(
             "/infill",
             json={
-                "model": "qwen2.5-coder-fim",
+                "model": "fim",
                 "input_prefix": "def f(): return ",
                 "input_suffix": "\n",
             },
         )
         assert r_infill.status_code == 200
+        assert r_infill.headers["X-MyPAI-Resolved-Model"] == "sweep-next-edit-1.5B"
         assert r_infill.json()["content"] == "a + b"

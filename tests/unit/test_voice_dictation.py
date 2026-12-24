@@ -1,4 +1,4 @@
-"""Hermetic unit tests for unified dictation cleanup (:21080/v1/audio/dictations, cleanup=true, media.py)."""
+"""Hermetic unit tests for unified dictation cleanup."""
 
 from __future__ import annotations
 
@@ -24,6 +24,14 @@ from mypai.inference.dictation import (
     strip_thinking_tags,
 )
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
+PROMPTS_ROOT = REPO_ROOT / "omp" / "agent" / "prompts"
+
+
+@pytest.fixture(autouse=True)
+def _use_canonical_prompts_dir(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MYPAI_PROMPTS_DIR", str(PROMPTS_ROOT))
+
 
 def _make_wav_bytes(duration_s: float = 0.2, sample_rate: int = 16000) -> bytes:
     n_frames = max(1, int(round(duration_s * sample_rate)))
@@ -44,29 +52,33 @@ listen:
   host: 127.0.0.1
   port: 21080
 defaults:
-  model: qwen3.8-flash-next
+  model: chat
 backends:
   chat:
     host: 127.0.0.1
     port: 20080
     enabled: true
-    alias: qwen3.8-flash-next
+    alias: chat
+    physical_model: qwen3.8-flash-next
   tiny:
     host: 127.0.0.1
     port: 20081
     enabled: {"true" if tiny_enabled else "false"}
-    alias: nanbeige4.3-3b
+    alias: tiny
+    physical_model: nanbeige4.3-3b
   stt:
     host: 127.0.0.1
     port: 20090
     enabled: true
-    alias: whisper-1
+    alias: stt
+    physical_model: parakeet-tdt-0.6b-v3
     api_path: /v1/audio/transcriptions
   tts:
     host: 127.0.0.1
     port: 20095
     enabled: true
-    alias: kokoro
+    alias: tts
+    physical_model: kokoro
 voice:
   default_language: en
   auto_detect: true
@@ -74,7 +86,7 @@ voice:
   en_voice: af_heart
   dictation_cleanup:
     enabled: true
-    model: nanbeige4.3-3b
+    model: tiny
     timeout_seconds: 10.0
 """,
         encoding="utf-8",
@@ -123,6 +135,10 @@ def test_dictation_helpers() -> None:
     assert "bullet-point notes" in msgs[0]["content"]
     assert "MyPAI" in msgs[0]["content"]
     assert msgs[1] == {"role": "user", "content": "äh ich wollte sagen my pai läuft"}
+
+    # Verify no inline dictation-cleanup system prompt remains in module source
+    src = (REPO_ROOT / "src" / "mypai" / "inference" / "dictation.py").read_text(encoding="utf-8")
+    assert "You are a fast, deterministic speech-to-text dictation cleaner." not in src
 
 
 def test_router_dictations_happy_path_and_vocabulary(
@@ -185,6 +201,7 @@ def test_router_dictations_happy_path_and_vocabulary(
             headers={"X-Client-Id": "test-dictation"},
         )
         assert resp.status_code == 200
+        assert resp.headers["X-MyPAI-Resolved-Model"] == "parakeet-tdt-0.6b-v3"
         body = resp.json()
         assert body["raw_text"] == "um hello uh please check my pai and sherpa onx"
         assert body["text"] == "Hello, please check MyPAI and sherpa-onnx."
@@ -248,6 +265,7 @@ def test_router_dictations_fail_safe_fallback(
             files={"file": ("de.wav", _make_wav_bytes(), "audio/wav")},
         )
         assert resp.status_code == 200
+        assert resp.headers["X-MyPAI-Resolved-Model"] == "parakeet-tdt-0.6b-v3"
         body = resp.json()
         assert body["raw_text"] == "ähm guten morgen das ist ein test"
         assert body["text"] == "ähm guten morgen das ist ein test"
@@ -289,20 +307,22 @@ def test_router_transcriptions_opt_in_cleanup_flag(
         # Default (no cleanup flag): pure passthrough, zero calls to local-tiny
         r_plain = client.post(
             "/v1/audio/transcriptions",
-            data={"model": "whisper-1"},
+            data={"model": "stt"},
             files={"file": ("a.wav", _make_wav_bytes(), "audio/wav")},
         )
         assert r_plain.status_code == 200
+        assert r_plain.headers["X-MyPAI-Resolved-Model"] == "parakeet-tdt-0.6b-v3"
         assert r_plain.json()["text"] == "uh raw stt output"
         assert tiny_calls == 0
 
         # Opt-in cleanup=true: cleans transcript via local-tiny
         r_clean = client.post(
             "/v1/audio/transcriptions",
-            data={"model": "whisper-1", "cleanup": "true", "style": "clean"},
+            data={"model": "stt", "cleanup": "true", "style": "clean"},
             files={"file": ("a.wav", _make_wav_bytes(), "audio/wav")},
         )
         assert r_clean.status_code == 200
+        assert r_clean.headers["X-MyPAI-Resolved-Model"] == "parakeet-tdt-0.6b-v3"
         cleaned = r_clean.json()
         assert cleaned["text"] == "Raw STT output."
         assert cleaned["raw_text"] == "uh raw stt output"
@@ -311,10 +331,11 @@ def test_router_transcriptions_opt_in_cleanup_flag(
         # Opt-in cleanup=true with response_format=text
         r_text = client.post(
             "/v1/audio/transcriptions",
-            data={"model": "whisper-1", "cleanup": "true", "response_format": "text"},
+            data={"model": "stt", "cleanup": "true", "response_format": "text"},
             files={"file": ("a.wav", _make_wav_bytes(), "audio/wav")},
         )
         assert r_text.status_code == 200
+        assert r_text.headers["X-MyPAI-Resolved-Model"] == "parakeet-tdt-0.6b-v3"
         assert r_text.text == "Raw STT output."
 
 

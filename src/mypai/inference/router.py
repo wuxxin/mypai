@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-# scripts/local-router.py - Combined Local Inference Router (OpenAI Proxy)
+# local-router - Combined Local Inference Router (OpenAI Proxy)
 #
-# Listens on port 21080 and routes incoming requests dynamically to
-# local chat, embedding, rerank, speech-to-text, text-to-speech, and image services.
+# Listens on loopback and routes incoming logical model-class requests dynamically to
+# local chat, tiny, embedding, fim, rerank, speech-to-text, text-to-speech, and image services.
 
 import asyncio
 import atexit
@@ -21,6 +21,7 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Mapping
+from urllib.parse import urlparse
 
 import httpx
 import tiktoken
@@ -41,6 +42,13 @@ from prometheus_client import (
 )
 from starlette.datastructures import UploadFile
 
+from mypai.defaults import (
+    DEFAULT_ROUTER_BASE_URL,
+    LOGICAL_MODEL_ALIASES,
+    default_xdg_config_home,
+    default_xdg_state_home,
+)
+from mypai.http_clients import RESOLVED_MODEL_HEADER
 from mypai.inference.dictation import (
     DEFAULT_DICTATION_CLEANUP_MODEL,
     DEFAULT_DICTATION_CLEANUP_TIMEOUT,
@@ -67,7 +75,7 @@ model_to_service: dict[str, str] = {}
 # Backend availability tracking — services confirmed online by background discovery
 available_services: set[str] = set()
 
-# Localhost-only SSE event bus (:21080/v1/events)
+# Localhost-only SSE event bus (/v1/events)
 SSE_COALESCE_SECONDS = 0.5
 SSE_KEEPALIVE_SECONDS = 25.0
 _ALLOWED_SSE_HOSTS = frozenset({"127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost", "testclient"})
@@ -453,23 +461,34 @@ DEFAULT_SERVICE_ENABLED: dict[str, bool] = {
     "fim": False,
 }
 
-DEFAULT_SERVICE_ALIASES: dict[str, str] = {
+DEFAULT_SERVICE_ALIASES: dict[str, str] = {name: name for name in LOGICAL_MODEL_ALIASES}
+
+DEFAULT_SERVICE_PHYSICAL_MODELS: dict[str, str] = {
     "chat": "qwen3.8-flash-next",
     "tiny": "nanbeige4.3-3b",
     "embedding": "qwen3-embedding",
-    "fim": "qwen2.5-coder-fim",
+    "fim": "sweep-next-edit-1.5B",
     "rerank": "qwen3-reranker",
-    "stt": "whisper-1",
+    "stt": "parakeet-tdt-0.6b-v3",
     "tts": "kokoro",
     "image": "z-image-turbo",
 }
 
-DEFAULT_SERVICE_SECONDARY_ALIASES: dict[str, list[str]] = {
-    "chat": ["qwen3.6-moe", "qwen3.6", "qwen3"],
-    "tiny": ["tiny", "fast", "nanbeige4.3-3b", "nanbeige"],
-    "fim": ["fim", "autocomplete", "qwen2.5-coder-1.5b"],
-    "tts": ["kokoro-tts"],
-}
+DEFAULT_SERVICE_SECONDARY_ALIASES: dict[str, list[str]] = {}
+
+STALE_MODEL_ALIASES: frozenset[str] = frozenset(
+    {
+        "qwen3.6-35b-a3b",
+        "qwen3",
+        "qwen3-thinking",
+        "qwen3.6-moe",
+        "qwen3.6",
+        "qwen2.5-coder-fim",
+        "qwen2.5-coder-1.5b",
+        "nanbeige",
+        "kokoro-tts",
+    }
+)
 
 SERVICE_ENV_PREFIXES: dict[str, list[str]] = {
     "chat": ["LROUT_CHAT", "LCHAT"],
@@ -624,8 +643,7 @@ def resolve_router_config_path() -> Path | None:
         if p.is_file():
             return p
         return None
-    xdg_cfg = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
-    candidate = xdg_cfg / "mypai" / "inference" / "router.yml"
+    candidate = default_xdg_config_home() / "mypai" / "inference" / "router.yml"
     return candidate if candidate.is_file() else None
 
 
@@ -670,12 +688,14 @@ def _configured_backends() -> dict[str, dict[str, Any]]:
 
     for name in all_names:
         def_host, def_port = DEFAULT_SERVICE_PORTS.get(name, ("127.0.0.1", 20080))
+        default_alias = DEFAULT_SERVICE_ALIASES.get(name, name)
         spec: dict[str, Any] = {
             "host": def_host,
             "port": def_port,
             "enabled": DEFAULT_SERVICE_ENABLED.get(name, True),
             "timeout_seconds": SERVICE_TIMEOUT_DEFAULTS.get(name, 120.0),
-            "alias": DEFAULT_SERVICE_ALIASES.get(name, ""),
+            "alias": default_alias,
+            "physical_model": DEFAULT_SERVICE_PHYSICAL_MODELS.get(name, default_alias),
             "aliases": list(DEFAULT_SERVICE_SECONDARY_ALIASES.get(name, [])),
         }
         entry = yaml_backends.get(name)
@@ -690,8 +710,15 @@ def _configured_backends() -> dict[str, dict[str, Any]]:
                 entry.get("timeout_seconds"), bool
             ):
                 spec["timeout_seconds"] = float(entry["timeout_seconds"])
+            has_custom_alias = False
             if isinstance(entry.get("alias"), str) and entry["alias"].strip():
                 spec["alias"] = entry["alias"].strip()
+                has_custom_alias = spec["alias"] != default_alias
+            if isinstance(entry.get("physical_model"), str) and entry["physical_model"].strip():
+                spec["physical_model"] = entry["physical_model"].strip()
+            elif has_custom_alias:
+                # Custom test configs that override alias without physical_model dispatch alias as-is.
+                spec["physical_model"] = spec["alias"]
             if isinstance(entry.get("aliases"), list):
                 spec["aliases"] = [str(a).strip() for a in entry["aliases"] if str(a).strip()]
             if isinstance(entry.get("api_path"), str) and entry["api_path"].strip():
@@ -703,7 +730,7 @@ def _configured_backends() -> dict[str, dict[str, Any]]:
 
 
 def resolve_default_model() -> str:
-    """Resolve default model from env override, router.yml defaults.model, or chat alias."""
+    """Resolve default logical model alias from env override, router.yml defaults.model, or chat alias."""
     env_model = os.environ.get("LROUT_DEFAULT_MODEL", "").strip()
     if env_model:
         return env_model
@@ -712,7 +739,7 @@ def resolve_default_model() -> str:
         val = defaults["model"].strip()
         if val:
             return val
-    return resolve_service_alias("chat") or "qwen3.8-flash-next"
+    return resolve_service_alias("chat") or "chat"
 
 
 def resolve_service_timeout(service: str | None) -> float:
@@ -749,13 +776,13 @@ def resolve_connect_timeout() -> float:
 
 
 def resolve_service_alias(name: str) -> str:
-    """Resolve the primary model alias for a service from env overrides, router.yml, or defaults."""
+    """Resolve the canonical logical model alias for a service from env overrides, router.yml, or defaults."""
     backends = _configured_backends()
-    yaml_alias = str(backends.get(name, {}).get("alias") or DEFAULT_SERVICE_ALIASES.get(name, ""))
+    yaml_alias = str(backends.get(name, {}).get("alias") or DEFAULT_SERVICE_ALIASES.get(name, name))
     if name == "chat":
         strata_val = os.environ.get("LCHAT_STRATA_ENABLED", "0")
         if strata_val.lower() not in ("0", "false", "no"):
-            return os.environ.get("LCHAT_STRATA_ALIAS") or yaml_alias or "qwen3.8-flash-next"
+            return os.environ.get("LCHAT_STRATA_ALIAS") or yaml_alias or "chat"
         return (
             os.environ.get("LROUT_CHAT_ALIAS")
             or os.environ.get("LCHAT_ALIAS")
@@ -769,6 +796,59 @@ def resolve_service_alias(name: str) -> str:
         if val:
             return val
     return yaml_alias
+
+
+def resolve_service_physical_model(name: str) -> str:
+    """Resolve the physical backend model ID used for dispatch, telemetry, /status, and response headers."""
+    env_key = f"LROUT_{name.upper()}_PHYSICAL_MODEL"
+    env_val = os.environ.get(env_key, "").strip()
+    if env_val:
+        return env_val
+    backends = _configured_backends()
+    spec = backends.get(name, {})
+    physical = str(spec.get("physical_model") or "").strip()
+    if physical:
+        return physical
+    return DEFAULT_SERVICE_PHYSICAL_MODELS.get(name) or resolve_service_alias(name)
+
+
+def is_stale_model_alias(model_name: str | None) -> bool:
+    """Return True when *model_name* is a retired legacy alias not explicitly configured."""
+    if not isinstance(model_name, str):
+        return False
+    low = model_name.strip().lower()
+    if not low or low not in STALE_MODEL_ALIASES:
+        return False
+    for svc_name, spec in _configured_backends().items():
+        alias = str(spec.get("alias") or "").strip().lower()
+        if low == alias or (svc_name == "chat" and low == f"{alias}-thinking"):
+            return False
+        if any(low == str(a).strip().lower() for a in (spec.get("aliases") or [])):
+            return False
+    return True
+
+
+def _stale_model_error_response(model_name: str) -> JSONResponse:
+    allowed = ", ".join(LOGICAL_MODEL_ALIASES)
+    return JSONResponse(
+        status_code=400,
+        content={
+            "error": {
+                "message": (
+                    f"Model alias '{model_name}' has been retired. "
+                    f"Use canonical logical aliases: {allowed}."
+                ),
+                "type": "invalid_request_error",
+                "code": "model_not_found",
+            }
+        },
+    )
+
+
+def _reject_if_stale_model(model_name: str | None) -> JSONResponse | None:
+    if isinstance(model_name, str) and is_stale_model_alias(model_name):
+        return _stale_model_error_response(model_name.strip())
+    return None
 
 
 def resolve_service_secondary_aliases(name: str) -> list[str]:
@@ -1089,7 +1169,7 @@ def get_enabled_services() -> dict[str, bool]:
         env_keys = [f"{pfx}_ENABLED" for pfx in prefixes]
         enabled[name] = resolve(env_keys, bool(spec.get("enabled", True)))
 
-    # Strata replaces local-chat on port 20080, so enabling it means chat is expected.
+    # Strata serves the local chat backend, so enabling it means chat is expected.
     if (
         truthy(os.environ.get("LCHAT_STRATA_ENABLED"))
         and truthy(os.environ.get("LROUT_CHAT_ENABLED")) is None
@@ -1218,7 +1298,7 @@ async def check_service(name: str, url: str) -> list[dict] | None:
 
 
 def _init_fallback_inventory():
-    """Seed inventory with alias-based entries so the router responds immediately at startup."""
+    """Seed inventory with canonical logical aliases so the router responds immediately at startup."""
     global model_inventory_list, model_to_service
     model_inventory_list = []
     model_to_service = {}
@@ -1237,7 +1317,6 @@ def _init_fallback_inventory():
             if pricing:
                 entry["pricing"] = pricing
             model_inventory_list.append(entry)
-            # Chat service thinking variants and secondary aliases
             if name == "chat":
                 thinking_id = f"{alias}-thinking"
                 model_to_service[thinking_id] = name
@@ -1249,19 +1328,6 @@ def _init_fallback_inventory():
                 if pricing:
                     thinking_entry["pricing"] = pricing
                 model_inventory_list.append(thinking_entry)
-
-                # Legacy compatibility aliases
-                if alias != "qwen3":
-                    model_to_service["qwen3"] = name
-                    model_to_service["qwen3-thinking"] = name
-                    legacy_entry: dict[str, Any] = {
-                        "id": "qwen3",
-                        "object": "model",
-                        "owned_by": "local-inference",
-                    }
-                    if pricing:
-                        legacy_entry["pricing"] = pricing
-                    model_inventory_list.append(legacy_entry)
 
             for sa in resolve_service_secondary_aliases(name):
                 model_to_service[sa] = name
@@ -1319,106 +1385,8 @@ async def discover_services_background():
     global model_inventory_list, model_to_service, available_services
 
     if LROUT_MOCK_BACKENDS:
-        chat_alias = resolve_service_alias("chat") or "qwen3"
-        tiny_alias = resolve_service_alias("tiny") or "nanbeige4.3-3b"
-        model_inventory_list = [
-            {
-                "id": chat_alias,
-                "object": "model",
-                "owned_by": "local-inference",
-                "pricing": PRICING_REGISTRY["chat"],
-            },
-            {
-                "id": f"{chat_alias}-thinking",
-                "object": "model",
-                "owned_by": "local-inference",
-                "pricing": PRICING_REGISTRY["chat"],
-            },
-            {
-                "id": tiny_alias,
-                "object": "model",
-                "owned_by": "local-inference",
-                "pricing": PRICING_REGISTRY["tiny"],
-            },
-            {
-                "id": resolve_service_alias("fim") or "qwen2.5-coder-fim",
-                "object": "model",
-                "owned_by": "local-inference",
-                "pricing": PRICING_REGISTRY["fim"],
-            },
-            {
-                "id": "qwen3",
-                "object": "model",
-                "owned_by": "local-inference",
-                "pricing": PRICING_REGISTRY["chat"],
-            },
-            {
-                "id": "qwen3-thinking",
-                "object": "model",
-                "owned_by": "local-inference",
-                "pricing": PRICING_REGISTRY["chat"],
-            },
-            {
-                "id": "qwen3-embedding",
-                "object": "model",
-                "owned_by": "local-inference",
-                "pricing": PRICING_REGISTRY["embedding"],
-            },
-            {
-                "id": "qwen3-reranker",
-                "object": "model",
-                "owned_by": "local-inference",
-                "pricing": PRICING_REGISTRY["rerank"],
-            },
-            {
-                "id": "whisper-1",
-                "object": "model",
-                "owned_by": "local-inference",
-                "pricing": PRICING_REGISTRY["stt"],
-            },
-            {
-                "id": "kokoro",
-                "object": "model",
-                "owned_by": "local-inference",
-                "pricing": PRICING_REGISTRY["tts"],
-            },
-            {
-                "id": "kokoro-tts",
-                "object": "model",
-                "owned_by": "local-inference",
-                "pricing": PRICING_REGISTRY["tts"],
-            },
-            {
-                "id": "qwen3-tts",
-                "object": "model",
-                "owned_by": "local-inference",
-                "pricing": PRICING_REGISTRY["tts"],
-            },
-            {
-                "id": "z-image-turbo",
-                "object": "model",
-                "owned_by": "local-inference",
-                "pricing": PRICING_REGISTRY["image"],
-            },
-        ]
-        model_to_service = {
-            chat_alias: "chat",
-            f"{chat_alias}-thinking": "chat",
-            tiny_alias: "tiny",
-            "tiny": "tiny",
-            "fast": "tiny",
-            "nanbeige": "tiny",
-            "qwen3": "chat",
-            "qwen3-thinking": "chat",
-            "qwen3-embedding": "embedding",
-            "qwen3-reranker": "rerank",
-            "whisper-1": "stt",
-            "kokoro": "tts",
-            "kokoro-tts": "tts",
-            "qwen3-tts": "tts",
-            "z-image-turbo": "image",
-        }
-        for s in ["chat", "tiny", "embedding", "rerank", "stt", "tts", "image"]:
+        _init_fallback_inventory()
+        for s in LOGICAL_MODEL_ALIASES:
             available_services.add(s)
         return
 
@@ -1493,27 +1461,46 @@ async def discover_services_background():
 def _is_tiny_model_name(model_name: str) -> bool:
     """Return True when *model_name* targets the configured ``tiny`` backend/aliases."""
     low = model_name.strip().lower()
-    if not low:
+    if not low or is_stale_model_alias(low):
         return False
     tiny_alias = resolve_service_alias("tiny").strip().lower()
+    tiny_physical = resolve_service_physical_model("tiny").strip().lower()
     tiny_aliases = {a.strip().lower() for a in resolve_service_secondary_aliases("tiny")}
+    tiny_aliases.add("tiny")
     if tiny_alias:
         tiny_aliases.add(tiny_alias)
-    tiny_aliases.update({"tiny", "fast", "nanbeige"})
-    return low in tiny_aliases or "nanbeige" in low
+    if tiny_physical:
+        tiny_aliases.add(tiny_physical)
+    return low in tiny_aliases
 
 
 def _is_fim_model_name(model_name: str) -> bool:
     """Return True when *model_name* targets the configured ``fim`` backend/aliases."""
     low = model_name.strip().lower()
-    if not low:
+    if not low or is_stale_model_alias(low):
         return False
     fim_alias = resolve_service_alias("fim").strip().lower()
+    fim_physical = resolve_service_physical_model("fim").strip().lower()
     fim_aliases = {a.strip().lower() for a in resolve_service_secondary_aliases("fim")}
+    fim_aliases.add("fim")
     if fim_alias:
         fim_aliases.add(fim_alias)
-    fim_aliases.update({"fim", "autocomplete", "qwen2.5-coder-1.5b", "qwen2.5-coder-fim"})
-    return low in fim_aliases or "fim" in low or "sweep-next-edit" in low or "mellum" in low
+    if fim_physical:
+        fim_aliases.add(fim_physical)
+    return low in fim_aliases
+
+
+def _is_service_alias_or_thinking(service: str, model_name: str) -> bool:
+    low = model_name.strip().lower()
+    if not low:
+        return True
+    alias = resolve_service_alias(service).strip().lower()
+    if low == alias or (service == "chat" and low == f"{alias}-thinking"):
+        return True
+    sec = {a.strip().lower() for a in resolve_service_secondary_aliases(service)}
+    if low in sec or (service == "chat" and any(low == f"{a}-thinking" for a in sec)):
+        return True
+    return False
 
 
 def resolve_target_service(model_name: str) -> str:
@@ -1533,6 +1520,13 @@ def resolve_target_service(model_name: str) -> str:
     if _is_tiny_model_name(model_name):
         return "tiny"
 
+    low = model_name.strip().lower()
+    for svc_name in _configured_backends():
+        if _is_service_alias_or_thinking(svc_name, low):
+            return svc_name
+        if low == resolve_service_physical_model(svc_name).strip().lower():
+            return svc_name
+
     # Exact match in inventory
     if model_name in model_to_service:
         return model_to_service[model_name]
@@ -1544,9 +1538,9 @@ def resolve_target_service(model_name: str) -> str:
             return model_to_service[base_name]
 
     # Fallback substring matching rules
-    if "embedding" in model_name.lower():
+    if "embedding" in low:
         return "embedding"
-    elif "rerank" in model_name.lower():
+    elif "rerank" in low:
         return "rerank"
     return "chat"
 
@@ -1555,7 +1549,7 @@ def resolve_target_service_and_model(model_name: str) -> tuple[str, str]:
     """Resolve both the target service name and normalized model name."""
     clean = model_name.strip() if isinstance(model_name, str) else ""
     if not clean:
-        resolved_model = resolve_default_model() or resolve_service_alias("chat") or "qwen3"
+        resolved_model = resolve_default_model() or resolve_service_alias("chat") or "chat"
     else:
         resolved_model = clean
     return resolve_target_service(resolved_model), resolved_model
@@ -1580,10 +1574,9 @@ _db_lock = threading.Lock()
 
 
 def get_usage_db_path() -> str:
-    state_dir = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
-    target_dir = os.path.join(state_dir, "local-router")
-    os.makedirs(target_dir, exist_ok=True)
-    return os.path.join(target_dir, "local-router-usage.db")
+    target_dir = default_xdg_state_home() / "local-router"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    return str(target_dir / "local-router-usage.db")
 
 
 def get_usage_file_path() -> str:
@@ -2539,7 +2532,7 @@ async def handle_mock_backend(
             pass
 
     service = service or "chat"
-    model = model or "qwen3"
+    model = model or resolve_service_physical_model(service)
 
     if "error-" in model:
         try:
@@ -2562,11 +2555,19 @@ async def handle_mock_backend(
     if request.url.path in ("/props", "/v1/props"):
         # Mock only: the live path proxies the engine's /v1/models, whose chat
         # entry carries the real value under meta.n_ctx (240384 on strata).
-        # 120192 was a llama.cpp two-slot leftover.
         return JSONResponse(
             {
                 "default_generation_settings": {"n_ctx": mock_n_ctx()},
-                "model_alias": resolve_service_alias("chat") or "qwen3",
+                "model_alias": resolve_service_alias("chat") or "chat",
+                "physical_model": resolve_service_physical_model("chat"),
+            }
+        )
+    if request.url.path in ("/status", "/v1/status"):
+        return JSONResponse(
+            {
+                "status": "ok",
+                "alias": resolve_service_alias("chat") or "chat",
+                "physical_model": resolve_service_physical_model("chat"),
             }
         )
     if request.url.path in ("/tokenize", "/v1/tokenize"):
@@ -2935,6 +2936,7 @@ async def proxy_request(
     model: str | None = None,
     agent: str | None = None,
     track_usage: bool = True,
+    resolved_model: str | None = None,
 ) -> Response:
     """Asynchronously streams request to target and forwards the response back."""
     body = content if content is not None else await request.body()
@@ -2943,6 +2945,9 @@ async def proxy_request(
     agent_id = agent or "unknown"
     service_id = service or "unknown"
     model_id = model or "unknown"
+    header_model = (
+        resolved_model or (model if model and model not in ("props", "status") else "") or ""
+    ).strip()
 
     is_streaming = False
     if body:
@@ -3057,12 +3062,17 @@ async def proxy_request(
                             active_decremented = True
 
                 stream_response_returned = True
+                mock_headers = dict(mock_resp.headers)
+                if header_model:
+                    mock_headers[RESOLVED_MODEL_HEADER] = header_model
                 return StreamingResponse(
                     mock_generator(),
                     status_code=mock_resp.status_code,
-                    headers=dict(mock_resp.headers),
+                    headers=mock_headers,
                     media_type=mock_resp.media_type,
                 )
+            if header_model:
+                mock_resp.headers[RESOLVED_MODEL_HEADER] = header_model
             return mock_resp
 
         headers = {
@@ -3129,6 +3139,8 @@ async def proxy_request(
                 for k, v in response.headers.items()
                 if k.lower() not in ("transfer-encoding", "content-length")
             }
+            if header_model:
+                resp_headers[RESOLVED_MODEL_HEADER] = header_model
 
             stream_response_returned = True
             return StreamingResponse(
@@ -3461,8 +3473,7 @@ def _apply_chat_thinking_defaults(
     )
 
     explicit_enable = (
-        model == "qwen3-thinking"
-        or (isinstance(model, str) and model.endswith("-thinking"))
+        (isinstance(model, str) and model.endswith("-thinking"))
         or (
             isinstance(reasoning_effort, str)
             and reasoning_effort.lower()
@@ -3497,13 +3508,12 @@ def _apply_chat_thinking_defaults(
             # Default to True for chat service routes so reasoning models retain CoT scratchpad.
             chat_template_kwargs["enable_thinking"] = True
 
-    if target_svc == "tiny" and model.strip().lower() in ("tiny", "fast", "nanbeige"):
-        data["model"] = resolve_service_alias("tiny") or "nanbeige4.3-3b"
-    elif model == "qwen3-thinking" or (isinstance(model, str) and model.endswith("-thinking")):
-        if model == "qwen3-thinking":
-            data["model"] = "qwen3"
-        else:
-            data["model"] = model[:-9]
+    if target_svc == "tiny" and _is_service_alias_or_thinking("tiny", model):
+        data["model"] = resolve_service_physical_model("tiny")
+    elif target_svc == "chat" and _is_service_alias_or_thinking("chat", model):
+        data["model"] = resolve_service_physical_model("chat")
+    elif isinstance(model, str) and model.endswith("-thinking"):
+        data["model"] = model[:-9]
 
     data["chat_template_kwargs"] = chat_template_kwargs
 
@@ -3513,7 +3523,7 @@ async def route_chat(request: Request):
     config = resolve_config()
     body = await request.body()
     data: dict[str, Any] | None = None
-    chat_alias = resolve_service_alias("chat") or "qwen3"
+    chat_alias = resolve_service_alias("chat") or "chat"
     model = chat_alias
     target_svc = "chat"
     try:
@@ -3521,6 +3531,9 @@ async def route_chat(request: Request):
         if isinstance(parsed, dict):
             data = parsed
             model = str(data.get("model") or chat_alias)
+            stale_err = _reject_if_stale_model(model)
+            if stale_err is not None:
+                return stale_err
             resolved_svc, _ = resolve_target_service_and_model(model)
             target_svc = resolved_svc if resolved_svc in ("chat", "tiny") else "chat"
 
@@ -3540,27 +3553,39 @@ async def route_chat(request: Request):
             body = json.dumps(data).encode("utf-8")
     except Exception:
         pass
+    resolved_physical = resolve_service_physical_model(target_svc)
     agent = extract_request_agent(request, data)
     return await proxy_request(
         f"{config[target_svc]}/v1/chat/completions",
         request,
         content=body,
         service=target_svc,
-        model=model,
+        model=resolved_physical,
         agent=agent,
+        resolved_model=resolved_physical,
     )
 
 
 @app.post("/v1/embeddings")
 async def route_embedding(request: Request):
     config = resolve_config()
-    model = "qwen3-embedding"
+    default_alias = resolve_service_alias("embedding") or "embedding"
+    resolved_physical = resolve_service_physical_model("embedding")
+    model = default_alias
     body = None
     data: dict[str, Any] | None = None
     try:
         body = await request.body()
-        data = json.loads(body)
-        model = data.get("model", "qwen3-embedding")
+        parsed = json.loads(body)
+        if isinstance(parsed, dict):
+            data = parsed
+            model = str(data.get("model") or default_alias)
+            stale_err = _reject_if_stale_model(model)
+            if stale_err is not None:
+                return stale_err
+            if _is_service_alias_or_thinking("embedding", model):
+                data["model"] = resolved_physical
+                body = json.dumps(data).encode("utf-8")
     except Exception:
         pass
     agent = extract_request_agent(request, data)
@@ -3569,8 +3594,9 @@ async def route_embedding(request: Request):
         request,
         content=body,
         service="embedding",
-        model=model,
+        model=resolved_physical,
         agent=agent,
+        resolved_model=resolved_physical,
     )
 
 
@@ -3578,13 +3604,23 @@ async def route_embedding(request: Request):
 @app.post("/rerank")
 async def route_rerank(request: Request):
     config = resolve_config()
-    model = "qwen3-reranker"
+    default_alias = resolve_service_alias("rerank") or "rerank"
+    resolved_physical = resolve_service_physical_model("rerank")
+    model = default_alias
     body = None
     data: dict[str, Any] | None = None
     try:
         body = await request.body()
-        data = json.loads(body)
-        model = data.get("model", "qwen3-reranker")
+        parsed = json.loads(body)
+        if isinstance(parsed, dict):
+            data = parsed
+            model = str(data.get("model") or default_alias)
+            stale_err = _reject_if_stale_model(model)
+            if stale_err is not None:
+                return stale_err
+            if _is_service_alias_or_thinking("rerank", model):
+                data["model"] = resolved_physical
+                body = json.dumps(data).encode("utf-8")
     except Exception:
         pass
     agent = extract_request_agent(request, data)
@@ -3593,8 +3629,9 @@ async def route_rerank(request: Request):
         request,
         content=body,
         service="rerank",
-        model=model,
+        model=resolved_physical,
         agent=agent,
+        resolved_model=resolved_physical,
     )
 
 
@@ -3638,12 +3675,25 @@ async def _execute_dictation_from_form(
     stt_model = (
         raw_model.strip() if isinstance(raw_model, str) and raw_model.strip() else model_default
     )
+    stale_err = _reject_if_stale_model(stt_model)
+    if stale_err is not None:
+        return None, stale_err
+    stt_physical = resolve_service_physical_model("stt")
     raw_lang = form.get("language")
     language = raw_lang.strip() if isinstance(raw_lang, str) and raw_lang.strip() else "auto"
     raw_vocab = form.get("vocabulary")
     vocabulary = raw_vocab if isinstance(raw_vocab, str) else None
     raw_style = form.get("style")
     style = raw_style.strip() if isinstance(raw_style, str) and raw_style.strip() else "clean"
+
+    cleanup_cfg_model = str(
+        cleanup_cfg.get("model") or resolve_service_alias("tiny") or DEFAULT_DICTATION_CLEANUP_MODEL
+    )
+    cleanup_physical = (
+        resolve_service_physical_model("tiny")
+        if _is_service_alias_or_thinking("tiny", cleanup_cfg_model)
+        else cleanup_cfg_model
+    )
 
     if LROUT_MOCK_BACKENDS:
         mock_payload: dict[str, Any] = {
@@ -3653,8 +3703,8 @@ async def _execute_dictation_from_form(
             "duration_s": 1.0,
             "stt_ms": 5,
             "cleanup_ms": 5,
-            "model_stt": DEFAULT_REPORTED_STT_MODEL,
-            "model_cleanup": str(cleanup_cfg.get("model") or DEFAULT_DICTATION_CLEANUP_MODEL),
+            "model_stt": stt_physical or DEFAULT_REPORTED_STT_MODEL,
+            "model_cleanup": cleanup_physical,
         }
         return mock_payload, None
 
@@ -3687,13 +3737,10 @@ async def _execute_dictation_from_form(
     tiny_url = config.get("tiny", "http://127.0.0.1:20081")
     tiny_enabled = bool(get_enabled_services().get("tiny", False))
     cleanup_enabled = bool(cleanup_cfg.get("enabled", True)) and tiny_enabled
-    cleanup_model = str(
-        cleanup_cfg.get("model") or resolve_service_alias("tiny") or DEFAULT_DICTATION_CLEANUP_MODEL
-    )
     cleanup_timeout = float(cleanup_cfg.get("timeout_seconds") or DEFAULT_DICTATION_CLEANUP_TIMEOUT)
 
     start_time = time.perf_counter()
-    _increment_active_call(agent, "stt", stt_model, False)
+    _increment_active_call(agent, "stt", stt_physical, False)
     try:
         result = await run_dictation_pipeline(
             client,
@@ -3706,7 +3753,8 @@ async def _execute_dictation_from_form(
             vocabulary=vocabulary,
             style=style,
             stt_model=stt_model,
-            cleanup_model=cleanup_model,
+            reported_stt_model=stt_physical or DEFAULT_REPORTED_STT_MODEL,
+            cleanup_model=cleanup_physical,
             cleanup_enabled=cleanup_enabled,
             cleanup_timeout_seconds=cleanup_timeout,
             stt_timeout_seconds=resolve_service_timeout("stt"),
@@ -3718,7 +3766,7 @@ async def _execute_dictation_from_form(
         await process_response_usage(
             agent=agent,
             service="stt",
-            model=stt_model,
+            model=stt_physical,
             is_sse=False,
             response_body=json.dumps(payload).encode("utf-8"),
             request_body=None,
@@ -3737,7 +3785,7 @@ async def _execute_dictation_from_form(
         await process_response_usage(
             agent=agent,
             service="stt",
-            model=stt_model,
+            model=stt_physical,
             is_sse=False,
             response_body=exc.response.content,
             request_body=None,
@@ -3755,7 +3803,7 @@ async def _execute_dictation_from_form(
         await process_response_usage(
             agent=agent,
             service="stt",
-            model=stt_model,
+            model=stt_physical,
             is_sse=False,
             response_body=b"",
             request_body=None,
@@ -3773,14 +3821,15 @@ async def _execute_dictation_from_form(
             },
         )
     finally:
-        _decrement_active_call(agent, "stt", stt_model, False)
+        _decrement_active_call(agent, "stt", stt_physical, False)
 
 
 @app.post("/v1/audio/dictations")
 async def route_dictations(request: Request):
     """Unified dictation & transcript cleanup (CPU sherpa-onnx -> iGPU local-tiny)."""
     agent = extract_request_agent(request)
-    model_default = resolve_service_alias("stt") or "whisper-1"
+    model_default = resolve_service_alias("stt") or "stt"
+    stt_physical = resolve_service_physical_model("stt")
     try:
         form = await request.form()
     except Exception as exc:
@@ -3804,7 +3853,7 @@ async def route_dictations(request: Request):
             status_code=500,
             content={"error": {"message": "Dictation failed", "type": "server_error"}},
         )
-    return JSONResponse(payload)
+    return JSONResponse(payload, headers={RESOLVED_MODEL_HEADER: stt_physical})
 
 
 @app.post("/v1/audio/transcriptions")
@@ -3812,7 +3861,8 @@ async def route_stt(request: Request):
     config = resolve_config()
     inf_path = config.get("stt_api_path", "/v1/audio/transcriptions")
     agent = extract_request_agent(request)
-    model = resolve_service_alias("stt") or "whisper-1"
+    model = resolve_service_alias("stt") or "stt"
+    stt_physical = resolve_service_physical_model("stt")
     body_bytes = b""
     form: Any = None
     cleanup_requested = False
@@ -3832,6 +3882,10 @@ async def route_stt(request: Request):
     except Exception:
         pass
 
+    stale_err = _reject_if_stale_model(model)
+    if stale_err is not None:
+        return stale_err
+
     if cleanup_requested and form is not None:
         payload, err = await _execute_dictation_from_form(
             request,
@@ -3846,25 +3900,30 @@ async def route_stt(request: Request):
                     "error": {"message": "Transcription cleanup failed", "type": "server_error"}
                 },
             )
+        hdrs = {RESOLVED_MODEL_HEADER: stt_physical}
         if response_format == "text":
-            return PlainTextResponse(str(payload.get("text") or ""))
+            return PlainTextResponse(str(payload.get("text") or ""), headers=hdrs)
         if response_format == "verbose_json":
-            return JSONResponse({**payload, "duration": payload.get("duration_s", 0.0)})
-        return JSONResponse(payload)
+            return JSONResponse(
+                {**payload, "duration": payload.get("duration_s", 0.0)},
+                headers=hdrs,
+            )
+        return JSONResponse(payload, headers=hdrs)
 
     return await proxy_request(
         f"{config['stt']}{inf_path}",
         request,
         content=body_bytes,
         service="stt",
-        model=model,
+        model=stt_physical,
         agent=agent,
+        resolved_model=stt_physical,
     )
 
 
 @app.websocket("/v1/realtime")
 async def route_voice_realtime(websocket: WebSocket):
-    """Loopback-only OpenAI-Realtime bidirectional voice WebSocket (:21080/v1/realtime)."""
+    """Loopback-only OpenAI-Realtime bidirectional voice WebSocket (/v1/realtime)."""
     config = resolve_config()
     voice_cfg = resolve_voice_config()
     rt_cfg = voice_cfg.get("realtime") or {}
@@ -3874,9 +3933,9 @@ async def route_voice_realtime(websocket: WebSocket):
         stt_url=f"{config['stt']}{inf_path}",
         chat_url=f"{config['chat']}/v1/chat/completions",
         tts_url=f"{config['tts']}/v1/audio/speech",
-        chat_model=resolve_default_model() or resolve_service_alias("chat") or "qwen3.8-flash-next",
-        stt_model=resolve_service_alias("stt") or "whisper-1",
-        tts_model=resolve_service_alias("tts") or "kokoro",
+        chat_model=resolve_service_physical_model("chat"),
+        stt_model=resolve_service_physical_model("stt"),
+        tts_model=resolve_service_physical_model("tts"),
         default_voice=str(voice_cfg.get("en_voice") or "af_heart"),
         en_voice=str(voice_cfg.get("en_voice") or "af_heart"),
         de_voice=str(voice_cfg.get("de_voice") or "df_victoria"),
@@ -3895,7 +3954,8 @@ async def route_voice_realtime(websocket: WebSocket):
 async def route_tts(request: Request):
     config = resolve_config()
     voice_cfg = resolve_voice_config()
-    default_model = resolve_service_alias("tts") or "kokoro"
+    default_model = resolve_service_alias("tts") or "tts"
+    tts_physical = resolve_service_physical_model("tts")
     model = default_model
     body = await request.body()
     data: dict[str, Any] | None = None
@@ -3906,6 +3966,10 @@ async def route_tts(request: Request):
             model = str(data.get("model") or default_model)
     except Exception:
         pass
+
+    stale_err = _reject_if_stale_model(model)
+    if stale_err is not None:
+        return stale_err
 
     agent = extract_request_agent(request, data)
     if not get_enabled_services().get("tts", True):
@@ -3926,8 +3990,9 @@ async def route_tts(request: Request):
             request,
             content=body,
             service="tts",
-            model=model,
+            model=tts_physical,
             agent=agent,
+            resolved_model=tts_physical,
         )
 
     raw_fmt = data.get("response_format")
@@ -3952,6 +4017,8 @@ async def route_tts(request: Request):
 
     resolved_voice, _lang = resolve_speech_voice(data, voice_cfg)
     data["voice"] = resolved_voice
+    if _is_service_alias_or_thinking("tts", model):
+        data["model"] = tts_physical
 
     if LROUT_MOCK_BACKENDS:
         data["response_format"] = target_fmt
@@ -3961,8 +4028,9 @@ async def route_tts(request: Request):
             request,
             content=mock_body,
             service="tts",
-            model=model,
+            model=tts_physical,
             agent=agent,
+            resolved_model=tts_physical,
         )
 
     if "tts" not in available_services:
@@ -3989,7 +4057,7 @@ async def route_tts(request: Request):
     target_url = f"{config['tts']}/v1/audio/speech"
 
     start_time = time.perf_counter()
-    _increment_active_call(agent, "tts", model, False)
+    _increment_active_call(agent, "tts", tts_physical, False)
     try:
         read_timeout_val = resolve_service_timeout("tts")
         connect_timeout_val = resolve_connect_timeout()
@@ -4018,7 +4086,7 @@ async def route_tts(request: Request):
             await process_response_usage(
                 agent=agent,
                 service="tts",
-                model=model,
+                model=tts_physical,
                 is_sse=False,
                 response_body=resp.content,
                 request_body=forward_body,
@@ -4030,6 +4098,7 @@ async def route_tts(request: Request):
                 content=resp.content,
                 status_code=resp.status_code,
                 media_type=resp.headers.get("content-type"),
+                headers={RESOLVED_MODEL_HEADER: tts_physical},
             )
 
         out_bytes, out_media = await transcode_wav_audio(resp.content, target_fmt)
@@ -4037,7 +4106,7 @@ async def route_tts(request: Request):
         await process_response_usage(
             agent=agent,
             service="tts",
-            model=model,
+            model=tts_physical,
             is_sse=False,
             response_body=out_bytes,
             request_body=forward_body,
@@ -4049,13 +4118,14 @@ async def route_tts(request: Request):
             content=out_bytes,
             status_code=resp.status_code,
             media_type=out_media,
+            headers={RESOLVED_MODEL_HEADER: tts_physical},
         )
     except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
         elapsed = time.perf_counter() - start_time
         await process_response_usage(
             agent=agent,
             service="tts",
-            model=model,
+            model=tts_physical,
             is_sse=False,
             response_body=b"",
             request_body=forward_body,
@@ -4078,7 +4148,7 @@ async def route_tts(request: Request):
         await process_response_usage(
             agent=agent,
             service="tts",
-            model=model,
+            model=tts_physical,
             is_sse=False,
             response_body=b"",
             request_body=forward_body,
@@ -4096,17 +4166,19 @@ async def route_tts(request: Request):
             },
         )
     finally:
-        _decrement_active_call(agent, "tts", model, False)
+        _decrement_active_call(agent, "tts", tts_physical, False)
 
 
 @app.get("/v1/audio/voices")
 async def route_voices(request: Request):
     config = resolve_config()
+    tts_physical = resolve_service_physical_model("tts")
     return await proxy_request(
         f"{config['tts']}/v1/audio/voices",
         request,
         service="tts",
-        model=resolve_service_alias("tts") or "kokoro",
+        model=tts_physical,
+        resolved_model=tts_physical,
     )
 
 
@@ -4114,25 +4186,37 @@ async def route_voices(request: Request):
 async def route_voices_combine(request: Request):
     config = resolve_config()
     body = await request.body()
+    tts_physical = resolve_service_physical_model("tts")
     return await proxy_request(
         f"{config['tts']}/v1/audio/voices/combine",
         request,
         content=body,
         service="tts",
-        model=resolve_service_alias("tts") or "kokoro",
+        model=tts_physical,
+        resolved_model=tts_physical,
     )
 
 
 @app.post("/v1/images/generations")
 async def route_image(request: Request):
     config = resolve_config()
-    model = "z-image-turbo"
+    default_alias = resolve_service_alias("image") or "image"
+    resolved_physical = resolve_service_physical_model("image")
+    model = default_alias
     body = None
     data: dict[str, Any] | None = None
     try:
         body = await request.body()
-        data = json.loads(body)
-        model = data.get("model", "z-image-turbo")
+        parsed = json.loads(body)
+        if isinstance(parsed, dict):
+            data = parsed
+            model = str(data.get("model") or default_alias)
+            stale_err = _reject_if_stale_model(model)
+            if stale_err is not None:
+                return stale_err
+            if _is_service_alias_or_thinking("image", model):
+                data["model"] = resolved_physical
+                body = json.dumps(data).encode("utf-8")
     except Exception:
         pass
     agent = extract_request_agent(request, data)
@@ -4141,8 +4225,9 @@ async def route_image(request: Request):
         request,
         content=body,
         service="image",
-        model=model,
+        model=resolved_physical,
         agent=agent,
+        resolved_model=resolved_physical,
     )
 
 
@@ -4152,7 +4237,7 @@ async def route_completions(request: Request):
     """Routes completions / completion requests to the chat, tiny, or fim service."""
     config = resolve_config()
     path = request.url.path
-    chat_alias = resolve_service_alias("chat") or "qwen3"
+    chat_alias = resolve_service_alias("chat") or "chat"
     model = chat_alias
     target_svc = "chat"
     body = None
@@ -4163,6 +4248,9 @@ async def route_completions(request: Request):
         if isinstance(parsed, dict):
             data = parsed
             model = str(data.get("model") or chat_alias)
+            stale_err = _reject_if_stale_model(model)
+            if stale_err is not None:
+                return stale_err
             resolved_svc, _ = resolve_target_service_and_model(model)
             target_svc = resolved_svc if resolved_svc in ("chat", "tiny", "fim") else "chat"
             if target_svc in ("tiny", "fim") and not get_enabled_services().get(target_svc, False):
@@ -4176,16 +4264,21 @@ async def route_completions(request: Request):
                     },
                     headers={"Retry-After": "5"},
                 )
+            if _is_service_alias_or_thinking(target_svc, model):
+                data["model"] = resolve_service_physical_model(target_svc)
+                body = json.dumps(data).encode("utf-8")
     except Exception:
         pass
+    resolved_physical = resolve_service_physical_model(target_svc)
     agent = extract_request_agent(request, data)
     return await proxy_request(
         f"{config[target_svc]}{path}",
         request,
         content=body,
         service=target_svc,
-        model=model,
+        model=resolved_physical,
         agent=agent,
+        resolved_model=resolved_physical,
     )
 
 
@@ -4204,7 +4297,8 @@ async def route_infill(request: Request):
             },
             headers={"Retry-After": "5"},
         )
-    fim_alias = resolve_service_alias("fim") or "qwen2.5-coder-fim"
+    fim_alias = resolve_service_alias("fim") or "fim"
+    resolved_physical = resolve_service_physical_model("fim")
     model = fim_alias
     body = None
     data: dict[str, Any] | None = None
@@ -4214,6 +4308,12 @@ async def route_infill(request: Request):
         if isinstance(parsed, dict):
             data = parsed
             model = str(data.get("model") or fim_alias)
+            stale_err = _reject_if_stale_model(model)
+            if stale_err is not None:
+                return stale_err
+            if _is_service_alias_or_thinking("fim", model):
+                data["model"] = resolved_physical
+                body = json.dumps(data).encode("utf-8")
     except Exception:
         pass
     agent = extract_request_agent(request, data)
@@ -4222,8 +4322,9 @@ async def route_infill(request: Request):
         request,
         content=body,
         service="fim",
-        model=model,
+        model=resolved_physical,
         agent=agent,
+        resolved_model=resolved_physical,
     )
 
 
@@ -4232,6 +4333,7 @@ async def route_native_embedding(request: Request):
     """Routes native llama.cpp /embedding requests to the embedding service."""
     config = resolve_config()
     agent = extract_request_agent(request)
+    resolved_physical = resolve_service_physical_model("embedding")
     body = None
     try:
         body = await request.body()
@@ -4242,8 +4344,9 @@ async def route_native_embedding(request: Request):
         request,
         content=body,
         service="embedding",
-        model="qwen3-embedding",
+        model=resolved_physical,
         agent=agent,
+        resolved_model=resolved_physical,
     )
 
 
@@ -4261,6 +4364,7 @@ async def route_props(request: Request):
         model="props",
         agent=agent,
         track_usage=False,
+        resolved_model=resolve_service_physical_model("chat"),
     )
 
 
@@ -4279,6 +4383,7 @@ async def route_status(request: Request):
         model="status",
         agent=agent,
         track_usage=False,
+        resolved_model=resolve_service_physical_model("chat"),
     )
 
 
@@ -4298,9 +4403,13 @@ async def route_tokenize(request: Request):
     agent = extract_request_agent(request, data)
     raw_model = data.get("model") if isinstance(data, dict) else None
     model_name = raw_model.strip() if isinstance(raw_model, str) else ""
+    stale_err = _reject_if_stale_model(model_name)
+    if stale_err is not None:
+        return stale_err
 
     config = resolve_config()
-    target_svc, resolved_model = resolve_target_service_and_model(model_name)
+    target_svc, _resolved_model = resolve_target_service_and_model(model_name)
+    resolved_physical = resolve_service_physical_model(target_svc)
     target_url = config.get(target_svc, config["chat"])
 
     path = request.url.path
@@ -4309,8 +4418,9 @@ async def route_tokenize(request: Request):
         request,
         content=body_bytes,
         service=target_svc,
-        model=resolved_model,
+        model=resolved_physical,
         agent=agent,
+        resolved_model=resolved_physical,
     )
 
 
@@ -4330,9 +4440,13 @@ async def route_detokenize(request: Request):
     agent = extract_request_agent(request, data)
     raw_model = data.get("model") if isinstance(data, dict) else None
     model_name = raw_model.strip() if isinstance(raw_model, str) else ""
+    stale_err = _reject_if_stale_model(model_name)
+    if stale_err is not None:
+        return stale_err
 
     config = resolve_config()
-    target_svc, resolved_model = resolve_target_service_and_model(model_name)
+    target_svc, _resolved_model = resolve_target_service_and_model(model_name)
+    resolved_physical = resolve_service_physical_model(target_svc)
     target_url = config.get(target_svc, config["chat"])
 
     path = request.url.path
@@ -4341,8 +4455,9 @@ async def route_detokenize(request: Request):
         request,
         content=body_bytes,
         service=target_svc,
-        model=resolved_model,
+        model=resolved_physical,
         agent=agent,
+        resolved_model=resolved_physical,
     )
 
 
@@ -4359,6 +4474,7 @@ async def route_health():
         url = config.get(key, "")
         enabled = bool(enabled_map.get(key, True))
         alias = resolve_service_alias(key)
+        physical_model = resolve_service_physical_model(key)
         match = re.search(r"//([^/:]+):(\d+)", url)
         host = match.group(1) if match else str(configured[key].get("host", "127.0.0.1"))
         port = int(match.group(2)) if match else int(configured[key].get("port", 0))
@@ -4385,6 +4501,7 @@ async def route_health():
             "online": online,
             "status": state,
             "alias": alias,
+            "physical_model": physical_model,
         }
 
     status = get_service_status()
@@ -4421,6 +4538,9 @@ if __name__ == "__main__":
 
     yaml_listen = load_router_config().get("listen")
     listen_cfg = yaml_listen if isinstance(yaml_listen, dict) else {}
-    host = os.environ.get("LROUT_HOST") or str(listen_cfg.get("host") or "127.0.0.1")
-    port = int(os.environ.get("LROUT_PORT") or listen_cfg.get("port") or 21080)
+    default_listen = urlparse(DEFAULT_ROUTER_BASE_URL)
+    host = os.environ.get("LROUT_HOST") or str(
+        listen_cfg.get("host") or default_listen.hostname or "127.0.0.1"
+    )
+    port = int(os.environ.get("LROUT_PORT") or listen_cfg.get("port") or default_listen.port or 0)
     uvicorn.run(app, host=host, port=port)

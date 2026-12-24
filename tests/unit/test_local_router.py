@@ -52,18 +52,31 @@ def test_canonical_router_yml_loads_all_backends(monkeypatch: pytest.MonkeyPatch
         "tts": True,
         "image": False,
     }
-    assert router_mod.resolve_service_alias("chat") == "qwen3.8-flash-next"
-    assert router_mod.resolve_service_alias("tiny") == "nanbeige4.3-3b"
-    assert router_mod.resolve_service_alias("embedding") == "qwen3-embedding"
-    assert router_mod.resolve_service_alias("tts") == "kokoro"
+    assert router_mod.resolve_service_alias("chat") == "chat"
+    assert router_mod.resolve_service_alias("tiny") == "tiny"
+    assert router_mod.resolve_service_alias("embedding") == "embedding"
+    assert router_mod.resolve_service_alias("fim") == "fim"
+    assert router_mod.resolve_service_alias("stt") == "stt"
+    assert router_mod.resolve_service_alias("tts") == "tts"
+    assert router_mod.resolve_service_alias("image") == "image"
+    assert router_mod.resolve_service_alias("rerank") == "rerank"
+    assert router_mod.resolve_service_physical_model("chat") == "qwen3.8-flash-next"
+    assert router_mod.resolve_service_physical_model("tiny") == "nanbeige4.3-3b"
+    assert router_mod.resolve_service_physical_model("embedding") == "qwen3-embedding"
+    assert router_mod.resolve_service_physical_model("fim") == "sweep-next-edit-1.5B"
+    assert router_mod.resolve_service_physical_model("stt") == "parakeet-tdt-0.6b-v3"
+    assert router_mod.resolve_service_physical_model("tts") == "kokoro"
+    assert router_mod.resolve_service_physical_model("image") == "z-image-turbo"
+    assert router_mod.resolve_service_physical_model("rerank") == "qwen3-reranker"
     assert router_mod.resolve_service_timeout("image") == 900.0
     assert router_mod.resolve_service_timeout("chat") == 600.0
     assert router_mod.resolve_service_timeout("tiny") == 120.0
-    assert router_mod.resolve_default_model() == "qwen3.8-flash-next"
+    assert router_mod.resolve_default_model() == "chat"
 
     voice_cfg = router_mod.resolve_voice_config()
     assert voice_cfg["default_language"] == "en"
     assert voice_cfg["auto_detect"] is True
+    assert voice_cfg["dictation_cleanup"]["model"] == "tiny"
     assert set(voice_cfg["supported_formats"]) >= {"wav", "mp3", "opus"}
 
 
@@ -173,15 +186,87 @@ def test_router_health_exposes_backend_details_without_api_paths(
         details = body["backend_details"]
         assert details["chat"]["port"] == 20080
         assert details["chat"]["enabled"] is True
-        assert details["chat"]["alias"] == "qwen3.8-flash-next"
+        assert details["chat"]["alias"] == "chat"
+        assert details["chat"]["physical_model"] == "qwen3.8-flash-next"
         assert details["tiny"]["port"] == 20081
         assert details["tiny"]["enabled"] is True
         assert details["tiny"]["status"] in ("online", "offline")
-        assert details["tiny"]["alias"] == "nanbeige4.3-3b"
+        assert details["tiny"]["alias"] == "tiny"
+        assert details["tiny"]["physical_model"] == "nanbeige4.3-3b"
         assert details["rerank"]["enabled"] is False
         assert details["rerank"]["status"] == "disabled"
         assert details["image"]["enabled"] is False
         assert details["image"]["status"] == "disabled"
+
+
+def test_router_models_inventory_and_stale_alias_rejection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LOCAL_ROUTER_CONFIG", str(CANONICAL_ROUTER_YML))
+    monkeypatch.setattr(router_mod, "LROUT_MOCK_BACKENDS", True)
+
+    with TestClient(router_mod.app) as client:
+        models_resp = client.get("/v1/models")
+        assert models_resp.status_code == 200
+        model_ids = {m["id"] for m in models_resp.json()["data"]}
+        assert model_ids == {
+            "chat",
+            "chat-thinking",
+            "tiny",
+            "embedding",
+            "fim",
+            "rerank",
+            "stt",
+            "tts",
+            "image",
+        }
+
+        for stale in (
+            "qwen3.6-35B-A3B",
+            "qwen3",
+            "qwen3-thinking",
+            "qwen3.6-moe",
+            "qwen3.6",
+            "qwen2.5-coder-fim",
+            "qwen2.5-coder-1.5b",
+            "nanbeige",
+            "kokoro-tts",
+        ):
+            r = client.post(
+                "/v1/chat/completions",
+                json={"model": stale, "messages": [{"role": "user", "content": "hi"}]},
+            )
+            assert r.status_code == 400, (
+                f"Expected 400 for stale alias {stale!r}, got {r.status_code}"
+            )
+            assert r.json()["error"]["code"] == "model_not_found"
+
+        # /v1/status exposes X-MyPAI-Resolved-Model header and physical_model metadata
+        r_status = client.get("/v1/status")
+        assert r_status.status_code == 200
+        assert r_status.headers["X-MyPAI-Resolved-Model"] == "qwen3.8-flash-next"
+        assert r_status.json()["physical_model"] == "qwen3.8-flash-next"
+        assert r_status.json()["alias"] == "chat"
+
+        # Logical chat request returns X-MyPAI-Resolved-Model header
+        r_chat = client.post(
+            "/v1/chat/completions",
+            json={"model": "chat", "messages": [{"role": "user", "content": "ping"}]},
+        )
+        assert r_chat.status_code == 200
+        assert r_chat.headers["X-MyPAI-Resolved-Model"] == "qwen3.8-flash-next"
+
+
+def test_defaults_module_uses_logical_model_aliases() -> None:
+    from mypai import defaults
+
+    assert defaults.DEFAULT_LOCAL_CHAT_MODEL == "llama.cpp/chat"
+    assert defaults.DEFAULT_TINY_MODEL == "tiny"
+    assert defaults.DEFAULT_STT_MODEL == "stt"
+    assert defaults.DEFAULT_TTS_MODEL == "tts"
+    assert defaults.DEFAULT_EMBED_MODEL == "embedding"
+    assert defaults.DEFAULT_FIM_MODEL == "fim"
+    assert defaults.DEFAULT_IMAGE_MODEL == "image"
 
 
 @pytest.mark.asyncio
@@ -429,11 +514,13 @@ def test_tiny_reasoning_budget_defaults_zero_and_supports_bounded_override(
     assert d_dis["chat_template_kwargs"]["enable_thinking"] is False
     assert d_dis["reasoning_budget"] == 0
 
-    # 6. Chat (Strata) requests keep enable_thinking=True and do NOT inject tiny reasoning_budget
+    # 6. Chat requests keep enable_thinking=True, rewrite logical alias to physical_model,
+    #    and do NOT inject tiny reasoning_budget.
     d_chat: dict[str, Any] = {
-        "model": "qwen3.8-flash-next",
+        "model": "chat",
         "messages": [{"role": "user", "content": "design"}],
     }
-    router_mod._apply_chat_thinking_defaults(d_chat, target_svc="chat", model="qwen3.8-flash-next")
+    router_mod._apply_chat_thinking_defaults(d_chat, target_svc="chat", model="chat")
+    assert d_chat["model"] == "qwen3.8-flash-next"
     assert d_chat["chat_template_kwargs"]["enable_thinking"] is True
     assert "reasoning_budget" not in d_chat

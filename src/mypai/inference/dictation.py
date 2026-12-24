@@ -1,9 +1,9 @@
-"""Unified dictation & transcript cleanup pipeline for local-router (:21080).
+"""Unified dictation & transcript cleanup pipeline for local-router.
 
-Forwards uploaded audio to CPU ``sherpa-onnx`` (:20090), then passes the raw
-transcript to iGPU ``local-tiny`` (:20081, ``nanbeige4.3-3b`` with
-``reasoning_budget=0`` / ``enable_thinking=False``) for fast filler removal,
-punctuation/capitalization cleanup, and custom vocabulary normalization.
+Forwards uploaded audio to CPU ``sherpa-onnx`` STT, then passes the raw
+transcript to iGPU ``local-tiny`` (with ``reasoning_budget=0`` /
+``enable_thinking=False``) for fast filler removal, punctuation/capitalization
+cleanup, and custom vocabulary normalization.
 
 Fail-safe guarantee: if ``local-tiny`` fails, times out, is disabled, or returns
 an empty response, the pipeline returns ``raw_text`` as ``text`` with
@@ -20,6 +20,10 @@ from typing import Any, Literal
 
 import httpx
 
+from mypai.defaults import DEFAULT_STT_MODEL, DEFAULT_TINY_MODEL
+from mypai.http_clients import build_router_headers, extract_openai_choice_text
+from mypai.prompts import render_prompt_asset
+
 log = logging.getLogger(__name__)
 
 DictationLanguage = Literal["en", "de", "auto"]
@@ -28,9 +32,10 @@ DictationStyle = Literal["clean", "verbatim", "notes"]
 ALLOWED_DICTATION_LANGUAGES: frozenset[str] = frozenset({"en", "de", "auto"})
 ALLOWED_DICTATION_STYLES: frozenset[str] = frozenset({"clean", "verbatim", "notes"})
 
-DEFAULT_DICTATION_STT_MODEL = "whisper-1"
+DICTATION_CLEANUP_PROMPT_ASSET = "dictation-cleanup.md"
+DEFAULT_DICTATION_STT_MODEL = DEFAULT_STT_MODEL
 DEFAULT_REPORTED_STT_MODEL = "parakeet-tdt-0.6b-v3"
-DEFAULT_DICTATION_CLEANUP_MODEL = "nanbeige4.3-3b"
+DEFAULT_DICTATION_CLEANUP_MODEL = DEFAULT_TINY_MODEL
 DEFAULT_DICTATION_CLEANUP_TIMEOUT = 15.0
 
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
@@ -221,21 +226,21 @@ def build_cleanup_messages(
         else "Preserve the speaker's original language (German or English); never translate."
     )
 
-    vocab_line = ""
+    vocabulary_section = ""
     if vocabulary:
-        vocab_line = (
+        vocabulary_section = (
             "\nPreferred spellings for names, acronyms, and domain terms: "
             + ", ".join(vocabulary)
             + "."
         )
 
-    system_prompt = (
-        "You are a fast, deterministic speech-to-text dictation cleaner.\n"
-        f"{style_rules}\n"
-        f"{lang_hint}\n"
-        "Never invent facts, never answer questions in the transcript, and never add explanations "
-        "or surrounding quotation marks. Output ONLY the cleaned transcript text."
-        f"{vocab_line}"
+    system_prompt = render_prompt_asset(
+        DICTATION_CLEANUP_PROMPT_ASSET,
+        {
+            "style_rules": style_rules,
+            "language_hint": lang_hint,
+            "vocabulary_section": vocabulary_section,
+        },
     )
 
     return [
@@ -257,7 +262,7 @@ async def cleanup_transcript(
     agent: str = "dictation",
     enabled: bool = True,
 ) -> tuple[str, int, bool]:
-    """Clean *raw_text* via ``local-tiny`` (:20081).
+    """Clean *raw_text* via the configured ``local-tiny`` backend.
 
     Returns ``(cleaned_text, cleanup_ms, used_fallback)``.
     Never raises on LLM/network failures — falls back to ``raw_text`` safely.
@@ -290,7 +295,7 @@ async def cleanup_transcript(
         resp = await http_client.post(
             target,
             json=payload,
-            headers={"X-Client-Id": agent or "dictation"},
+            headers=build_router_headers(client_id=agent or "dictation"),
             timeout=max(0.5, float(timeout_seconds)),
         )
         cleanup_ms = max(0, int(round((time.perf_counter() - t0) * 1000.0)))
@@ -303,13 +308,8 @@ async def cleanup_transcript(
             return stripped, cleanup_ms, True
 
         data = resp.json()
-        choices = data.get("choices") if isinstance(data, dict) else None
-        if not isinstance(choices, list) or not choices:
-            return stripped, cleanup_ms, True
-        first = choices[0]
-        msg = first.get("message") if isinstance(first, dict) else None
-        content = msg.get("content") if isinstance(msg, dict) else None
-        if not isinstance(content, str):
+        content = extract_openai_choice_text(data) if isinstance(data, dict) else ""
+        if not content:
             return stripped, cleanup_ms, True
 
         cleaned = strip_thinking_tags(content)
@@ -334,6 +334,7 @@ async def run_dictation_pipeline(
     vocabulary: str | list[str] | None = None,
     style: str | None = "clean",
     stt_model: str = DEFAULT_DICTATION_STT_MODEL,
+    reported_stt_model: str = DEFAULT_REPORTED_STT_MODEL,
     cleanup_model: str = DEFAULT_DICTATION_CLEANUP_MODEL,
     cleanup_enabled: bool = True,
     cleanup_timeout_seconds: float = DEFAULT_DICTATION_CLEANUP_TIMEOUT,
@@ -341,7 +342,7 @@ async def run_dictation_pipeline(
     agent: str = "dictation",
     default_language: str = "en",
 ) -> DictationResult:
-    """Run full STT (:20090) -> local-tiny cleanup (:20081) dictation pipeline."""
+    """Run full STT -> local-tiny cleanup dictation pipeline."""
     if not audio_bytes:
         raise ValueError("Uploaded audio file is empty")
 
@@ -366,7 +367,7 @@ async def run_dictation_pipeline(
         stt_url,
         data=form_data,
         files=files,
-        headers={"X-Client-Id": agent or "dictation"},
+        headers=build_router_headers(client_id=agent or "dictation"),
         timeout=max(1.0, float(stt_timeout_seconds)),
     )
     stt_ms = max(0, int(round((time.perf_counter() - t_stt) * 1000.0)))
@@ -391,10 +392,10 @@ async def run_dictation_pipeline(
     else:
         resolved_lang = detect_transcript_language(raw_text, default=default_language)
 
-    reported_stt_model = str(stt_body.get("model") or "").strip()
-    if not reported_stt_model:
-        reported_stt_model = (
-            DEFAULT_REPORTED_STT_MODEL
+    resolved_stt_model = str(stt_body.get("model") or "").strip()
+    if not resolved_stt_model:
+        resolved_stt_model = (
+            reported_stt_model
             if req_stt_model.lower() == DEFAULT_DICTATION_STT_MODEL
             else req_stt_model
         )
@@ -419,7 +420,7 @@ async def run_dictation_pipeline(
         duration_s=duration_s,
         stt_ms=stt_ms,
         cleanup_ms=cleanup_ms,
-        model_stt=reported_stt_model,
+        model_stt=resolved_stt_model,
         model_cleanup=cleanup_model,
         cleanup_fallback=used_fallback,
     )

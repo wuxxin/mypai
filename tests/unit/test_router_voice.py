@@ -20,6 +20,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 CANONICAL_ROUTER_YML = REPO_ROOT / "config" / "inference" / "router.yml"
 CANONICAL_MODELS_YML = REPO_ROOT / "omp" / "agent" / "models.yml"
 CANONICAL_OMP_CONFIG_YML = REPO_ROOT / "omp" / "agent" / "config.yml"
+CANONICAL_LIFEOS_CONFIG_YML = REPO_ROOT / "omp" / "agent" / "lifeos-config.yml"
 
 
 def _make_tone_wav_bytes(duration_s: float = 0.15, sample_rate: int = 16000) -> bytes:
@@ -42,7 +43,7 @@ listen:
   host: 127.0.0.1
   port: 21080
 defaults:
-  model: qwen3.8-flash-next
+  model: chat
   connect_timeout_seconds: 2.0
 backends:
   chat:
@@ -50,33 +51,32 @@ backends:
     port: 20080
     enabled: true
     timeout_seconds: 120.0
-    alias: qwen3.8-flash-next
-    aliases:
-      - qwen3
+    alias: chat
+    physical_model: qwen3.8-flash-next
+    aliases: []
   tiny:
     host: 127.0.0.1
     port: 20081
     enabled: {"true" if tiny_enabled else "false"}
     timeout_seconds: 60.0
-    alias: nanbeige4.3-3b
-    aliases:
-      - tiny
-      - fast
-      - nanbeige4.3-3b
-      - nanbeige
+    alias: tiny
+    physical_model: nanbeige4.3-3b
+    aliases: []
   stt:
     host: 127.0.0.1
     port: 20090
     enabled: true
     timeout_seconds: 60.0
-    alias: whisper-1
+    alias: stt
+    physical_model: parakeet-tdt-0.6b-v3
     api_path: /v1/audio/transcriptions
   tts:
     host: 127.0.0.1
     port: 20095
     enabled: true
     timeout_seconds: 60.0
-    alias: kokoro
+    alias: tts
+    physical_model: kokoro
 voice:
   default_language: en
   auto_detect: true
@@ -92,24 +92,88 @@ voice:
     return cfg
 
 
-def test_omp_models_and_role_split_contracts() -> None:
+def test_omp_models_and_router_alignment_contracts() -> None:
+    router_cfg = yaml.safe_load(CANONICAL_ROUTER_YML.read_text(encoding="utf-8"))
+    router_aliases = {spec["alias"] for spec in router_cfg["backends"].values()}
+    assert router_aliases == {
+        "chat",
+        "tiny",
+        "embedding",
+        "fim",
+        "rerank",
+        "stt",
+        "tts",
+        "image",
+    }
+
+    stale_ids = {
+        "qwen3.6-35B-A3B",
+        "qwen3",
+        "qwen3.6-moe",
+        "qwen3.6",
+        "qwen2.5-coder-fim",
+        "qwen2.5-coder-1.5b",
+        "nanbeige",
+        "kokoro-tts",
+    }
+    router_exposed_ids = {
+        router_cfg["defaults"]["model"],
+        router_cfg["voice"]["dictation_cleanup"]["model"],
+        *(spec["alias"] for spec in router_cfg["backends"].values()),
+        *(a for spec in router_cfg["backends"].values() for a in spec.get("aliases", [])),
+    }
+    assert router_exposed_ids.isdisjoint(stale_ids)
+    assert all(spec.get("aliases", []) == [] for spec in router_cfg["backends"].values())
+
+    omp_forbidden = stale_ids | {
+        "qwen3.8-flash-next",
+        "nanbeige4.3-3b",
+        "qwen3-embedding",
+        "z-image-turbo",
+        "kokoro",
+        "whisper-1",
+    }
+    for path in (CANONICAL_MODELS_YML, CANONICAL_OMP_CONFIG_YML, CANONICAL_LIFEOS_CONFIG_YML):
+        raw = path.read_text(encoding="utf-8")
+        for forbidden in omp_forbidden:
+            assert forbidden not in raw, (
+                f"Stale/physical model id {forbidden!r} still present in {path.name}"
+            )
+
     models_cfg = yaml.safe_load(CANONICAL_MODELS_YML.read_text(encoding="utf-8"))
     llama_models = models_cfg["providers"]["llama.cpp"]["models"]
-    nanbeige = next((m for m in llama_models if m["id"] == "nanbeige4.3-3b"), None)
-    assert nanbeige is not None
-    assert nanbeige["reasoning"] is False
-    assert nanbeige["input"] == ["text"]
-    assert nanbeige["contextWindow"] == 16384
-    assert nanbeige["maxTokens"] == 4096
+    model_ids = {m["id"] for m in llama_models}
+    assert model_ids == {"chat", "tiny", "image", "tts", "stt"}
+    assert model_ids <= router_aliases
+
+    chat_entry = next(m for m in llama_models if m["id"] == "chat")
+    assert chat_entry["thinking"]["efforts"] == ["low", "medium", "xhigh"]
+
+    tiny_entry = next(m for m in llama_models if m["id"] == "tiny")
+    assert tiny_entry["reasoning"] is False
+    assert tiny_entry["input"] == ["text"]
+    assert tiny_entry["contextWindow"] == 16384
+    assert tiny_entry["maxTokens"] == 4096
 
     omp_cfg = yaml.safe_load(CANONICAL_OMP_CONFIG_YML.read_text(encoding="utf-8"))
     roles = omp_cfg["modelRoles"]
-    assert roles["tiny"] == "llama.cpp/nanbeige4.3-3b"
-    assert roles["commit"] == "llama.cpp/nanbeige4.3-3b"
-    assert roles["widget"] == "llama.cpp/nanbeige4.3-3b"
-    assert roles["judge"] == "llama.cpp/nanbeige4.3-3b"
-    # dGPU coding quality for scout/patcher/librarian must remain on qwen3.8-flash-next:low
-    assert roles["smol"] == "llama.cpp/qwen3.8-flash-next:low"
+    assert roles["default"] == "llama.cpp/chat:medium"
+    assert roles["smol"] == "llama.cpp/chat:low"
+    assert roles["slow"] == "llama.cpp/chat:xhigh"
+    assert roles["tiny"] == "llama.cpp/tiny"
+    assert roles["commit"] == "llama.cpp/tiny"
+    assert roles["widget"] == "llama.cpp/tiny"
+    assert roles["judge"] == "llama.cpp/tiny"
+    assert roles["image"] == "llama.cpp/image"
+    assert roles["speech"] == "llama.cpp/tts"
+    assert roles["dictation"] == "llama.cpp/stt"
+    assert omp_cfg["mnemopi"]["embeddingModel"] == "embedding"
+
+    lifeos_cfg = yaml.safe_load(CANONICAL_LIFEOS_CONFIG_YML.read_text(encoding="utf-8"))
+    assert lifeos_cfg["modelRoles"]["default"] == "llama.cpp/chat:medium"
+    assert lifeos_cfg["modelRoles"]["image"] == "llama.cpp/image"
+    assert lifeos_cfg["modelRoles"]["speech"] == "llama.cpp/tts"
+    assert lifeos_cfg["modelRoles"]["dictation"] == "llama.cpp/stt"
 
 
 def test_detect_speech_language_and_voice_resolution(
@@ -203,16 +267,18 @@ def test_router_audio_speech_formats_and_auto_voice_with_ffmpeg(
         r_wav = client.post(
             "/v1/audio/speech",
             json={
-                "model": "kokoro",
+                "model": "tts",
                 "input": "Bitte prüfen Sie die Größe der Datei.",
                 "voice": "auto",
                 "response_format": "wav",
             },
         )
         assert r_wav.status_code == 200
+        assert r_wav.headers["X-MyPAI-Resolved-Model"] == "kokoro"
         assert r_wav.headers["content-type"].startswith("audio/wav")
         assert r_wav.content.startswith(b"RIFF")
         assert captured[-1]["url"] == "http://127.0.0.1:20095/v1/audio/speech"
+        assert captured[-1]["body"]["model"] == "kokoro"
         assert captured[-1]["body"]["voice"] == "df_victoria"
         assert captured[-1]["body"]["response_format"] == "wav"
 
@@ -220,7 +286,7 @@ def test_router_audio_speech_formats_and_auto_voice_with_ffmpeg(
         r_mp3 = client.post(
             "/v1/audio/speech",
             json={
-                "model": "kokoro",
+                "model": "tts",
                 "input": "The build completed cleanly and all tests pass.",
                 "response_format": "mp3",
             },
@@ -240,7 +306,7 @@ def test_router_audio_speech_formats_and_auto_voice_with_ffmpeg(
         r_opus = client.post(
             "/v1/audio/speech",
             json={
-                "model": "pocket-tts",
+                "model": "tts",
                 "input": "Status OK",
                 "language": "de",
                 "voice": "auto",
@@ -256,9 +322,17 @@ def test_router_audio_speech_formats_and_auto_voice_with_ffmpeg(
         # 4. Unsupported response_format -> 400
         r_bad = client.post(
             "/v1/audio/speech",
-            json={"model": "kokoro", "input": "hello", "response_format": "exe"},
+            json={"model": "tts", "input": "hello", "response_format": "exe"},
         )
         assert r_bad.status_code == 400
+
+        # 5. Stale TTS alias rejected with 400
+        r_stale = client.post(
+            "/v1/audio/speech",
+            json={"model": "kokoro-tts", "input": "hello", "response_format": "wav"},
+        )
+        assert r_stale.status_code == 400
+        assert r_stale.json()["error"]["code"] == "model_not_found"
 
 
 def test_router_stt_transcriptions_passthrough_for_whisper_and_parakeet(
@@ -312,14 +386,14 @@ def test_router_stt_transcriptions_passthrough_for_whisper_and_parakeet(
 def test_router_tiny_backend_routing_and_disabled_503(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # 1. When tiny is disabled (canonical default), requesting tiny/fast/nanbeige returns clean 503 (no silent fallback)
+    # 1. When tiny is disabled, requesting tiny returns clean 503 (no silent fallback)
     cfg_disabled = _write_router_cfg(tmp_path, tiny_enabled=False)
     monkeypatch.setenv("LOCAL_ROUTER_CONFIG", str(cfg_disabled))
     monkeypatch.setattr(router_mod, "LROUT_MOCK_BACKENDS", False)
     monkeypatch.setattr(router_mod, "discover_services_background", _noop_discover())
 
     with TestClient(router_mod.app) as client:
-        for alias in ("tiny", "fast", "nanbeige4.3-3b"):
+        for alias in ("tiny", "nanbeige4.3-3b"):
             r_dis = client.post(
                 "/v1/chat/completions",
                 json={"model": alias, "messages": [{"role": "user", "content": "hi"}]},
@@ -327,7 +401,14 @@ def test_router_tiny_backend_routing_and_disabled_503(
             assert r_dis.status_code == 503
             assert "disabled" in r_dis.json()["error"]["message"].lower()
 
-    # 2. When tiny is enabled, tiny/fast/nanbeige4.3-3b route to :20081 with enable_thinking=False
+        r_stale = client.post(
+            "/v1/chat/completions",
+            json={"model": "nanbeige", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert r_stale.status_code == 400
+        assert r_stale.json()["error"]["code"] == "model_not_found"
+
+    # 2. When tiny is enabled, tiny routes to tiny backend with physical_model & enable_thinking=False
     cfg_enabled = _write_router_cfg(tmp_path, tiny_enabled=True)
     monkeypatch.setenv("LOCAL_ROUTER_CONFIG", str(cfg_enabled))
 
@@ -353,21 +434,24 @@ def test_router_tiny_backend_routing_and_disabled_503(
         )
         router_mod.available_services.update({"chat", "tiny"})
 
-        for alias in ("tiny", "fast", "nanbeige4.3-3b"):
+        for alias in ("tiny", "nanbeige4.3-3b"):
             r_tiny = client.post(
                 "/v1/chat/completions",
                 json={"model": alias, "messages": [{"role": "user", "content": "ping"}]},
             )
             assert r_tiny.status_code == 200
+            assert r_tiny.headers["X-MyPAI-Resolved-Model"] == "nanbeige4.3-3b"
             assert routed[-1]["url"] == "http://127.0.0.1:20081/v1/chat/completions"
             assert routed[-1]["body"]["model"] == "nanbeige4.3-3b"
             assert routed[-1]["body"]["chat_template_kwargs"]["enable_thinking"] is False
 
-        # Standard dGPU chat route still goes to :20080 with enable_thinking=True
+        # Standard chat logical alias dispatches physical_model with enable_thinking=True
         r_chat = client.post(
             "/v1/chat/completions",
-            json={"model": "qwen3.8-flash-next", "messages": [{"role": "user", "content": "hi"}]},
+            json={"model": "chat", "messages": [{"role": "user", "content": "hi"}]},
         )
         assert r_chat.status_code == 200
+        assert r_chat.headers["X-MyPAI-Resolved-Model"] == "qwen3.8-flash-next"
         assert routed[-1]["url"] == "http://127.0.0.1:20080/v1/chat/completions"
+        assert routed[-1]["body"]["model"] == "qwen3.8-flash-next"
         assert routed[-1]["body"]["chat_template_kwargs"]["enable_thinking"] is True

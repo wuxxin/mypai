@@ -35,7 +35,7 @@ def test_zed_fim_settings_valid_and_matches_router() -> None:
     assert ep["provider"] == "open_ai_compatible_api"
     oai = ep["open_ai_compatible_api"]
     assert oai["api_url"] == "http://127.0.0.1:21080/v1/completions"
-    assert oai["model"] == "qwen2.5-coder-fim"
+    assert oai["model"] == "fim"
     assert oai["prompt_format"] in ("qwen", "infer")
     assert isinstance(oai["max_output_tokens"], int) and oai["max_output_tokens"] > 0
 
@@ -82,9 +82,10 @@ def test_local_fim_confinement_and_router_backend() -> None:
     assert fim_backend["enabled"] is True
     assert fim_backend["host"] == "127.0.0.1"
     assert fim_backend["port"] == 20083
-    assert fim_backend["alias"] == "qwen2.5-coder-fim"
+    assert fim_backend["alias"] == "fim"
+    assert fim_backend["physical_model"] == "sweep-next-edit-1.5B"
     assert fim_backend["engine"] == "llama.cpp"
-    assert set(fim_backend["aliases"]) >= {"fim", "autocomplete", "qwen2.5-coder-1.5b"}
+    assert fim_backend["aliases"] == []
 
 
 def test_bench_fim_percentile_and_scoring_math() -> None:
