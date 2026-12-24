@@ -59,6 +59,26 @@ export function fmtMiB(mib: number | null | undefined): string {
   return `${Math.round(n)} MiB`;
 }
 
+export function fmtBytes(bytes: number | null | undefined): string {
+  if (bytes === null || bytes === undefined || !Number.isFinite(Number(bytes)) || Number(bytes) <= 0) {
+    return '—';
+  }
+  const b = Number(bytes);
+  if (b >= 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1).replace(/\.0$/, '')} MB`;
+  if (b >= 1024) return `${Math.round(b / 1024)} KB`;
+  return `${Math.round(b)} B`;
+}
+
+export function fmtCostUsd(cost: number | null | undefined, model?: string | null): string {
+  if (cost === null || cost === undefined || !Number.isFinite(Number(cost)) || Number(cost) <= 0) {
+    return model ? 'local' : '—';
+  }
+  const n = Number(cost);
+  if (n < 0.001) return '<$0.001';
+  if (n < 1) return `$${n.toFixed(3)}`;
+  return `$${n.toFixed(2)}`;
+}
+
 export function fmtTempC(val: number | null | undefined): string {
   if (val === null || val === undefined || Number.isNaN(Number(val))) return '—';
   return `${Math.round(Number(val) * 10) / 10}°C`;

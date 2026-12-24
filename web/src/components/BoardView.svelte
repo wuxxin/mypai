@@ -8,6 +8,7 @@
     groupCardsByColumn,
     shouldCompactBoardColumn,
   } from '../lib/board';
+  import { clockStore } from '../lib/clock.svelte';
   import { fmtRelativeTime } from '../lib/format';
   import { appStore } from '../lib/store.svelte';
   import type { BoardPrivacyScope, BoardRiskLevel } from '../lib/types';
@@ -19,14 +20,7 @@
   let showNewCardModal = $state<boolean>(false);
   let showEmptyColumns = $state<boolean>(false);
   let expandedEmptyCols = $state<Record<string, boolean>>({});
-  let nowMs = $state<number>(Date.now());
-
-  $effect(() => {
-    const timer = setInterval(() => {
-      nowMs = Date.now();
-    }, 30_000);
-    return () => clearInterval(timer);
-  });
+  const nowMs = $derived(clockStore.nowMs);
 
   // New card form state
   let newTitle = $state<string>('');

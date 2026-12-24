@@ -20,6 +20,10 @@ import type {
   DeviceActionResponse,
   OverviewResponse,
   PimUiSnapshotResponse,
+  RoutingMode,
+  SessionLiveDaguResponse,
+  SessionLiveRpcResponse,
+  TurnRouterRequestsResponse,
   UiCaptureResponse,
   UiSessionResponse,
   ValidityCalibrationResponse,
@@ -164,18 +168,72 @@ export function postUiAction(payload: Record<string, unknown>): Promise<Record<s
   });
 }
 
+export function setRoutingMode(
+  mode: RoutingMode,
+  durationSeconds?: number | null,
+  opts?: Pick<ApiFetchOptions, 'fetchImpl' | 'redirectOn401'>,
+): Promise<Record<string, unknown>> {
+  const body: Record<string, unknown> = { mode };
+  if (durationSeconds !== undefined) {
+    body.duration_seconds = durationSeconds;
+  }
+  return apiFetch<Record<string, unknown>>('/ui/presence/routing', {
+    method: 'POST',
+    body,
+    fetchImpl: opts?.fetchImpl,
+    redirectOn401: opts?.redirectOn401,
+  });
+}
+
 export function setManualDnd(
   enabled: boolean,
   durationSeconds?: number,
 ): Promise<Record<string, unknown>> {
-  const body: Record<string, unknown> = { enabled };
-  if (durationSeconds !== undefined) {
-    body.duration_seconds = durationSeconds;
-  }
-  return apiFetch<Record<string, unknown>>('/ui/presence', {
-    method: 'POST',
-    body,
-  });
+  return setRoutingMode(enabled ? 'dnd' : 'auto', durationSeconds);
+}
+
+export function fetchTurnRouterRequests(
+  callId: string,
+  limit = 50,
+  opts?: Pick<ApiFetchOptions, 'fetchImpl' | 'redirectOn401'>,
+): Promise<TurnRouterRequestsResponse> {
+  return apiFetch<TurnRouterRequestsResponse>(
+    `/ui/telemetry/turns/${encodeURIComponent(callId)}/requests?limit=${encodeURIComponent(String(limit))}`,
+    {
+      method: 'GET',
+      fetchImpl: opts?.fetchImpl,
+      redirectOn401: opts?.redirectOn401,
+    },
+  );
+}
+
+export function fetchSessionLiveDagu(
+  dagName: string,
+  runId: string,
+  opts?: Pick<ApiFetchOptions, 'fetchImpl' | 'redirectOn401'>,
+): Promise<SessionLiveDaguResponse> {
+  return apiFetch<SessionLiveDaguResponse>(
+    `/ui/sessions/live/dagu/${encodeURIComponent(dagName)}/${encodeURIComponent(runId)}`,
+    {
+      method: 'GET',
+      fetchImpl: opts?.fetchImpl,
+      redirectOn401: opts?.redirectOn401,
+    },
+  );
+}
+
+export function fetchSessionLiveRpc(
+  sessionName: string,
+  opts?: Pick<ApiFetchOptions, 'fetchImpl' | 'redirectOn401'>,
+): Promise<SessionLiveRpcResponse> {
+  return apiFetch<SessionLiveRpcResponse>(
+    `/ui/sessions/live/rpc/${encodeURIComponent(sessionName)}`,
+    {
+      method: 'GET',
+      fetchImpl: opts?.fetchImpl,
+      redirectOn401: opts?.redirectOn401,
+    },
+  );
 }
 
 export function fetchBoardCards(): Promise<{ cards: BoardCard[] }> {

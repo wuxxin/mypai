@@ -1,21 +1,27 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
-  import ActivityView from './components/ActivityView.svelte';
   import AttentionView from './components/AttentionView.svelte';
   import BoardView from './components/BoardView.svelte';
   import ChatView from './components/ChatView.svelte';
   import HeaderBar from './components/HeaderBar.svelte';
+  import HostDrawer from './components/HostDrawer.svelte';
   import PimView from './components/PimView.svelte';
   import PlanPreviewModal from './components/PlanPreviewModal.svelte';
-  import SystemDrawer from './components/SystemDrawer.svelte';
+  import SessionsView from './components/SessionsView.svelte';
   import ToastContainer from './components/ToastContainer.svelte';
+  import { clockStore } from './lib/clock.svelte';
   import { appStore } from './lib/store.svelte';
 
+  let stopClock: (() => void) | null = null;
+
   onMount(() => {
+    stopClock = clockStore.start();
     void appStore.bootstrap();
   });
 
   onDestroy(() => {
+    stopClock?.();
+    stopClock = null;
     appStore.dispose();
   });
 </script>
@@ -66,12 +72,12 @@
         <ChatView />
       {:else if appStore.activeView === 'pim'}
         <PimView />
-      {:else if appStore.activeView === 'activity'}
-        <ActivityView />
+      {:else if appStore.activeView === 'sessions'}
+        <SessionsView />
       {/if}
     </main>
 
-    <SystemDrawer />
+    <HostDrawer />
     <PlanPreviewModal />
     <ToastContainer />
   </div>

@@ -259,10 +259,8 @@
     {/if}
   </div>
 
-  <!-- Live Trace (Tools & Thinking) Sub-Overlay above composer -->
-  {#if appStore.liveTraceOpen}
-    <ChatLiveTraceOverlay />
-  {/if}
+  <!-- Dockable Live Trace (Tools & Thinking): slim status bar when idle, Split|Merged when open -->
+  <ChatLiveTraceOverlay />
 
   <!-- Reply-to-Inform Banner -->
   {#if appStore.replyInform}
@@ -319,7 +317,7 @@
       rows="2"
       bind:value={draft}
       onkeydown={handleKeydown}
-      placeholder="Message principal-chat… (Enter to send, Shift+Enter for newline)"
+      placeholder="Message principal-chat… (Enter to send, Shift+Enter newline · Ctrl+Alt+Space dictate)"
       class="w-full resize-none bg-transparent px-2 py-1 text-sm text-slate-900 placeholder-slate-400 focus:outline-none dark:text-slate-100 dark:placeholder-slate-500"
     ></textarea>
 

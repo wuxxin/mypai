@@ -76,7 +76,10 @@ describe('hash router', () => {
 
     expect(parseHashRoute('#/chat').view).toBe('chat');
     expect(parseHashRoute('#/pim').view).toBe('pim');
-    expect(parseHashRoute('#/activity').view).toBe('activity');
+    expect(parseHashRoute('#/sessions').view).toBe('sessions');
+    const redirected = parseHashRoute('#/activity');
+    expect(redirected.view).toBe('attention');
+    expect(redirected.params.get('section')).toBe('news');
   });
 
   test('builds canonical hash routes and safe login redirect URLs', () => {

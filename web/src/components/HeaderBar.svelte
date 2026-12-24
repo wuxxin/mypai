@@ -1,15 +1,7 @@
 <script lang="ts">
   import { appStore } from '../lib/store.svelte';
   import { themeStore, type ColorSchemePreference } from '../lib/theme.svelte';
-  import type { RouteView } from '../lib/types';
-
-  const navItems: Array<{ key: RouteView; label: string }> = [
-    { key: 'attention', label: 'Attention' },
-    { key: 'board', label: 'Board' },
-    { key: 'chat', label: 'Chat' },
-    { key: 'pim', label: 'PIM' },
-    { key: 'activity', label: 'Activity' },
-  ];
+  import type { RoutingMode } from '../lib/types';
 
   const themeOptions: Array<{ key: ColorSchemePreference; label: string }> = [
     { key: 'system', label: 'Auto' },
@@ -17,62 +9,55 @@
     { key: 'dark', label: 'Dark' },
   ];
 
-  const gatewayOk = $derived(Boolean(appStore.overview?.daemons?.gateway?.ok));
-  const routerOk = $derived(
-    Boolean(
-      appStore.overview?.daemons?.local_router?.ok ||
-        appStore.overview?.inference?.ok ||
-        appStore.overview?.host?.inference_router?.ok,
-    ),
-  );
-  const routerDegraded = $derived(Boolean(appStore.overview?.host?.inference_router?.degraded));
-  const signalOk = $derived(Boolean(appStore.overview?.daemons?.gateway?.sse_connected));
-  const mobileAvail = $derived(
-    Boolean(
-      appStore.overview?.mobile_presence?.available ||
-        appStore.overview?.presence?.mobile_available ||
-        appStore.overview?.host?.mobile_devices?.available,
-    ),
-  );
-  const mobileConnected = $derived(
-    Number(
-      appStore.overview?.host?.mobile_devices?.connected_count ??
-        appStore.overview?.mobile_presence?.connected_count ??
-        appStore.overview?.mobile_presence?.mobile_connected_count ??
-        appStore.overview?.presence?.mobile_connected_count ??
-        0,
-    ),
-  );
-  const mobileBattery = $derived(
-    appStore.overview?.mobile_presence?.battery_level ??
-      appStore.overview?.presence?.battery_level ??
-      null,
-  );
+  const routingOptions: Array<{ key: RoutingMode; label: string; desc: string }> = [
+    {
+      key: 'auto',
+      label: 'Auto',
+      desc: 'Sticky desktop/Signal presence & silent hours',
+    },
+    {
+      key: 'desktop',
+      label: 'Desktop',
+      desc: 'Force GNOME notifications & GTK4 Attention',
+    },
+    {
+      key: 'mobile',
+      label: 'Mobile',
+      desc: 'Force normal alerts directly to Signal',
+    },
+    {
+      key: 'dnd',
+      label: 'DND',
+      desc: 'Suppress normal alerts; urgent rules preserved',
+    },
+  ];
+
+  let routingOpen = $state<boolean>(false);
+  let routingWrapEl = $state<HTMLDivElement | null>(null);
+
   const activeRuns = $derived(appStore.activeRuns);
   const hasRunningTelemetry = $derived(activeRuns.total_running > 0);
+  const hostHealth = $derived(appStore.hostHealth);
+  const routingMode = $derived(appStore.routingMode);
 
-  function badgeForView(view: RouteView): { count: number; urgent: boolean } {
-    if (view === 'attention') {
-      return { count: appStore.attentionCount, urgent: appStore.urgentAttentionCount > 0 };
-    }
-    if (view === 'board') {
-      return { count: appStore.boardAttentionCount, urgent: false };
-    }
-    if (view === 'chat') {
-      return { count: appStore.chatUnreadCount, urgent: false };
-    }
-    if (view === 'pim') {
-      return { count: appStore.pimUnreadCount, urgent: false };
-    }
-    return { count: appStore.unreadInformsCount, urgent: false };
-  }
+  const effectiveAutoChannel = $derived(
+    appStore.overview?.presence?.preferred_channel === 'messenger' ? 'Mobile' : 'Desktop',
+  );
 
-  function dotColor(ok: boolean, warn = false): string {
-    if (warn) return 'bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.6)]';
-    return ok
-      ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.55)]'
-      : 'bg-rose-500 shadow-[0_0_8px_rgba(244,63,94,0.55)]';
-  }
+  const routingPillLabel = $derived.by(() => {
+    if (routingMode === 'auto') return `Auto · ${effectiveAutoChannel}`;
+    if (routingMode === 'desktop') return 'Desktop';
+    if (routingMode === 'mobile') return 'Mobile';
+    return 'DND';
+  });
+
+  const sessionsPillLabel = $derived.by(() => {
+    if (hasRunningTelemetry) return `${activeRuns.total_running} active · Sessions`;
+    if (activeRuns.active_sessions > 0) return `${activeRuns.active_sessions} active · Sessions`;
+    return 'Sessions';
+  });
+
+  const isInboxActive = $derived(appStore.activeView === 'attention');
 
   function themeTooltip(key: ColorSchemePreference): string {
     if (key === 'system') {
@@ -80,13 +65,33 @@
     }
     return key === 'light' ? 'Light theme' : 'Dark theme';
   }
+
+  function selectRouting(mode: RoutingMode): void {
+    routingOpen = false;
+    void appStore.updateRoutingMode(mode);
+  }
+
+  function handleWindowClick(ev: MouseEvent): void {
+    if (!routingOpen || !routingWrapEl) return;
+    if (!routingWrapEl.contains(ev.target as Node)) {
+      routingOpen = false;
+    }
+  }
+
+  function handleWindowKeydown(ev: KeyboardEvent): void {
+    if (ev.key === 'Escape' && routingOpen) {
+      routingOpen = false;
+    }
+  }
 </script>
+
+<svelte:window onclick={handleWindowClick} onkeydown={handleWindowKeydown} />
 
 <header
   class="sticky top-0 z-30 border-b border-slate-200/90 bg-white/90 backdrop-blur-md dark:border-slate-800/90 dark:bg-slate-950/90"
 >
-  <div class="mx-auto flex max-w-[1600px] flex-wrap lg:flex-nowrap items-center justify-between gap-1.5 px-3 py-2 sm:px-4">
-    <!-- Left: Brand + SSE live dot -->
+  <div class="mx-auto flex max-w-[1600px] flex-wrap items-center justify-between gap-2 px-3 py-2 sm:px-4 lg:flex-nowrap">
+    <!-- Left: Logo + MyPAI + SSE dot + 1-click Sessions pill -->
     <div class="flex shrink-0 items-center gap-2">
       <a
         href="#/attention"
@@ -105,70 +110,31 @@
       </a>
 
       <span
-        class="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-slate-100/90 px-2 py-0.5 text-[11px] font-medium text-slate-700 dark:border-slate-800 dark:bg-slate-900/90 dark:text-slate-300"
-        title={appStore.lastEventTs ? `Last SSE event: ${appStore.lastEventTs}` : 'SSE event stream'}
-      >
-        <span
-          class="h-1.5 w-1.5 rounded-full {appStore.sseStatus === 'live'
-            ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.7)]'
-            : appStore.sseStatus === 'reconnecting'
-              ? 'bg-amber-400 animate-pulse'
-              : 'bg-slate-400 dark:bg-slate-500'}"
-        ></span>
-        <span>
-          {appStore.sseStatus === 'live'
-            ? 'Live'
-            : appStore.sseStatus === 'reconnecting'
-              ? 'Reconnecting'
-              : 'Connecting'}
-        </span>
-      </span>
-    </div>
+        class="inline-flex h-2 w-2 rounded-full {appStore.sseStatus === 'live'
+          ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.75)]'
+          : appStore.sseStatus === 'reconnecting'
+            ? 'animate-pulse bg-amber-400'
+            : 'bg-slate-400 dark:bg-slate-500'}"
+        title={appStore.lastEventTs
+          ? `SSE ${appStore.sseStatus} · last event: ${appStore.lastEventTs}`
+          : `SSE ${appStore.sseStatus}`}
+        aria-label={`SSE status: ${appStore.sseStatus}`}
+      ></span>
 
-    <!-- Center: 6-view switcher -->
-    <nav
-      aria-label="Primary views"
-      class="order-3 flex w-full items-center gap-0.5 overflow-x-auto pb-0.5 sm:order-2 sm:w-auto sm:pb-0"
-    >
-      {#each navItems as item (item.key)}
-        <a
-          href={`#/${item.key}`}
-          aria-current={appStore.activeView === item.key ? 'page' : undefined}
-          onclick={(e) => {
-            e.preventDefault();
-            appStore.navigate(item.key);
-          }}
-          class="inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium transition {appStore.activeView ===
-          item.key
-            ? 'bg-sky-500/15 text-sky-700 ring-1 ring-inset ring-sky-500/40 dark:bg-sky-500/20 dark:text-sky-200 dark:ring-sky-400/40'
-            : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800/70 dark:hover:text-slate-200'}"
-        >
-          <span>{item.label}</span>
-          {#if badgeForView(item.key).count > 0}
-            <span
-              class="rounded-full px-1.5 py-0.2 text-[10px] font-semibold {badgeForView(item.key).urgent
-                ? 'bg-rose-500/20 text-rose-700 ring-1 ring-rose-500/40 dark:bg-rose-500/25 dark:text-rose-200'
-                : appStore.activeView === item.key
-                  ? 'bg-sky-500/20 text-sky-800 dark:bg-sky-400/25 dark:text-sky-100'
-                  : 'bg-slate-200 text-slate-700 dark:bg-slate-800 dark:text-slate-300'}"
-            >
-              {badgeForView(item.key).count}
-            </span>
-          {/if}
-        </a>
-      {/each}
-    </nav>
-
-    <!-- Right: Sessions Telemetry Pill, Presence/DND, Health dots, Theme Switcher, System Drawer -->
-    <div class="order-2 flex shrink-0 items-center gap-1 sm:order-3">
-      <!-- 1-click Sessions / Running Telemetry Pill -->
-      <button
-        type="button"
-        onclick={() => appStore.openDrawer('sessions')}
+      <a
+        href="#/sessions"
+        aria-current={appStore.activeView === 'sessions' ? 'page' : undefined}
+        onclick={(e) => {
+          e.preventDefault();
+          appStore.navigate('sessions');
+        }}
         title={`Active sessions: ${activeRuns.active_sessions} · Busy: ${activeRuns.busy_sessions} · Running turns: ${activeRuns.running_turns} · Board in-flight: ${activeRuns.active_board_cards}`}
-        class="inline-flex items-center gap-1.5 rounded-full border px-2 py-1 text-[11px] font-semibold transition {hasRunningTelemetry
-          ? 'border-emerald-500/60 bg-emerald-500/20 text-emerald-700 ring-1 ring-emerald-400/40 shadow-[0_0_12px_rgba(16,185,129,0.28)] hover:bg-emerald-500/30 dark:text-emerald-300'
-          : 'border-slate-300 bg-white text-slate-700 hover:border-slate-400 hover:bg-slate-100 dark:border-slate-700/80 dark:bg-slate-900 dark:text-slate-300 dark:hover:border-slate-600 dark:hover:text-white'}"
+        class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold transition {appStore.activeView ===
+        'sessions'
+          ? 'border-sky-500/60 bg-sky-500/15 text-sky-700 ring-1 ring-sky-400/40 dark:bg-sky-500/20 dark:text-sky-200'
+          : hasRunningTelemetry
+            ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-700 ring-1 ring-emerald-400/40 shadow-[0_0_12px_rgba(16,185,129,0.28)] hover:bg-emerald-500/25 dark:bg-emerald-500/20 dark:text-emerald-300'
+            : 'border-slate-300 bg-white text-slate-700 hover:border-slate-400 hover:bg-slate-100 dark:border-slate-700/80 dark:bg-slate-900 dark:text-slate-300 dark:hover:border-slate-600 dark:hover:text-white'}"
       >
         <span
           class="h-2 w-2 rounded-full {hasRunningTelemetry
@@ -177,21 +143,143 @@
               ? 'bg-emerald-400'
               : 'bg-slate-400 dark:bg-slate-500'}"
         ></span>
-        <span>
-          {#if hasRunningTelemetry}
-            Sessions · {activeRuns.total_running} running
-          {:else if activeRuns.active_sessions > 0}
-            Sessions · {activeRuns.active_sessions}
-          {:else}
-            Sessions
-          {/if}
-        </span>
-      </button>
+        <span>{sessionsPillLabel}</span>
+      </a>
+    </div>
 
-      <!-- Presence / DND / Meeting / Call pills -->
+    <!-- Center: 4 core views with split Inbox counters -->
+    <nav
+      aria-label="Primary views"
+      class="order-3 flex w-full items-center justify-center gap-1 overflow-x-auto pb-0.5 lg:order-2 lg:w-auto lg:pb-0"
+    >
+      <!-- Unified Inbox split counters: Attention [N] · News [M] -->
+      <div
+        class="inline-flex shrink-0 items-center rounded-lg border px-1 py-0.5 transition {isInboxActive
+          ? 'border-sky-500/50 bg-sky-500/10 ring-1 ring-inset ring-sky-500/30 dark:border-sky-400/50 dark:bg-sky-500/15 dark:ring-sky-400/30'
+          : 'border-slate-200 bg-slate-50/70 dark:border-slate-800 dark:bg-slate-900/70'}"
+      >
+        <button
+          type="button"
+          onclick={() => appStore.navigateToInboxSection('actionable')}
+          aria-current={isInboxActive ? 'page' : undefined}
+          class="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium transition {isInboxActive
+            ? 'text-sky-700 hover:bg-sky-500/10 dark:text-sky-200 dark:hover:bg-sky-400/10'
+            : 'text-slate-600 hover:bg-slate-200/60 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white'}"
+        >
+          <span>Attention</span>
+          {#if appStore.attentionCount > 0}
+            <span
+              class="rounded-full px-1.5 py-0.2 text-[10px] font-semibold {appStore.urgentAttentionCount >
+              0
+                ? 'bg-rose-500/20 text-rose-700 ring-1 ring-rose-500/40 dark:bg-rose-500/25 dark:text-rose-200'
+                : 'bg-sky-500/15 text-sky-700 dark:bg-sky-500/25 dark:text-sky-200'}"
+            >
+              {appStore.attentionCount}
+            </span>
+          {/if}
+        </button>
+
+        <span class="px-0.5 text-[10px] text-slate-300 dark:text-slate-700" aria-hidden="true">·</span>
+
+        <button
+          type="button"
+          onclick={() => appStore.navigateToInboxSection('news')}
+          class="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium transition {isInboxActive
+            ? 'text-sky-700 hover:bg-sky-500/10 dark:text-sky-200 dark:hover:bg-sky-400/10'
+            : 'text-slate-600 hover:bg-slate-200/60 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white'}"
+        >
+          <span>News</span>
+          {#if appStore.unreadInformsCount > 0}
+            <span
+              class="rounded-full bg-sky-500/15 px-1.5 py-0.2 text-[10px] font-semibold text-sky-700 dark:bg-sky-500/25 dark:text-sky-200"
+            >
+              {appStore.unreadInformsCount}
+            </span>
+          {/if}
+        </button>
+      </div>
+
+      <a
+        href="#/board"
+        aria-current={appStore.activeView === 'board' ? 'page' : undefined}
+        onclick={(e) => {
+          e.preventDefault();
+          appStore.navigate('board');
+        }}
+        class="inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition {appStore.activeView ===
+        'board'
+          ? 'bg-sky-500/15 text-sky-700 ring-1 ring-inset ring-sky-500/40 dark:bg-sky-500/20 dark:text-sky-200 dark:ring-sky-400/40'
+          : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800/70 dark:hover:text-slate-200'}"
+      >
+        <span>Work Board</span>
+        {#if appStore.boardAttentionCount > 0}
+          <span
+            class="rounded-full px-1.5 py-0.2 text-[10px] font-semibold {appStore.activeView ===
+            'board'
+              ? 'bg-sky-500/20 text-sky-800 dark:bg-sky-400/25 dark:text-sky-100'
+              : 'bg-slate-200 text-slate-700 dark:bg-slate-800 dark:text-slate-300'}"
+          >
+            {appStore.boardAttentionCount}
+          </span>
+        {/if}
+      </a>
+
+      <a
+        href="#/chat"
+        aria-current={appStore.activeView === 'chat' ? 'page' : undefined}
+        onclick={(e) => {
+          e.preventDefault();
+          appStore.navigate('chat');
+        }}
+        class="inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition {appStore.activeView ===
+        'chat'
+          ? 'bg-sky-500/15 text-sky-700 ring-1 ring-inset ring-sky-500/40 dark:bg-sky-500/20 dark:text-sky-200 dark:ring-sky-400/40'
+          : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800/70 dark:hover:text-slate-200'}"
+      >
+        <span>Chat</span>
+        {#if appStore.chatUnreadCount > 0}
+          <span
+            class="rounded-full px-1.5 py-0.2 text-[10px] font-semibold {appStore.activeView ===
+            'chat'
+              ? 'bg-sky-500/20 text-sky-800 dark:bg-sky-400/25 dark:text-sky-100'
+              : 'bg-slate-200 text-slate-700 dark:bg-slate-800 dark:text-slate-300'}"
+          >
+            {appStore.chatUnreadCount}
+          </span>
+        {/if}
+      </a>
+
+      <a
+        href="#/pim"
+        aria-current={appStore.activeView === 'pim' ? 'page' : undefined}
+        onclick={(e) => {
+          e.preventDefault();
+          appStore.navigate('pim');
+        }}
+        class="inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition {appStore.activeView ===
+        'pim'
+          ? 'bg-sky-500/15 text-sky-700 ring-1 ring-inset ring-sky-500/40 dark:bg-sky-500/20 dark:text-sky-200 dark:ring-sky-400/40'
+          : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800/70 dark:hover:text-slate-200'}"
+      >
+        <span>PIM</span>
+        {#if appStore.pimUnreadCount > 0}
+          <span
+            class="rounded-full px-1.5 py-0.2 text-[10px] font-semibold {appStore.activeView ===
+            'pim'
+              ? 'bg-sky-500/20 text-sky-800 dark:bg-sky-400/25 dark:text-sky-100'
+              : 'bg-slate-200 text-slate-700 dark:bg-slate-800 dark:text-slate-300'}"
+          >
+            {appStore.pimUnreadCount}
+          </span>
+        {/if}
+      </a>
+    </nav>
+
+    <!-- Right: Conditional Call/Meeting pills, 4-mode routing popover, theme icons, single Host pill -->
+    <div class="order-2 flex shrink-0 items-center gap-1.5 lg:order-3">
       {#if appStore.isInCall}
         <span
-          class="inline-flex items-center gap-1 rounded-full border border-rose-500/40 bg-rose-500/15 px-2 py-1 text-[11px] font-medium text-rose-700 dark:text-rose-200"
+          class="inline-flex items-center gap-1 rounded-full border border-rose-500/45 bg-rose-500/15 px-2.5 py-1 text-[11px] font-semibold text-rose-700 dark:text-rose-200"
           title="Active phone call detected via GSConnect"
         >
           <span class="h-1.5 w-1.5 animate-pulse rounded-full bg-rose-500 dark:bg-rose-400"></span>
@@ -201,7 +289,7 @@
 
       {#if appStore.isInMeeting}
         <span
-          class="inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/15 px-2 py-1 text-[11px] font-medium text-amber-800 dark:text-amber-200"
+          class="inline-flex items-center gap-1 rounded-full border border-amber-500/45 bg-amber-500/15 px-2.5 py-1 text-[11px] font-semibold text-amber-800 dark:text-amber-200"
           title="Active calendar meeting (soft quiet presence)"
         >
           <span class="h-1.5 w-1.5 rounded-full bg-amber-500 dark:bg-amber-400"></span>
@@ -209,73 +297,78 @@
         </span>
       {/if}
 
-      <button
-        type="button"
-        onclick={() => void appStore.toggleManualDnd()}
-        aria-pressed={appStore.isManualDnd}
-        title={appStore.isManualDnd ? 'Disable Do Not Disturb' : 'Enable Do Not Disturb'}
-        class="inline-flex items-center gap-1.5 rounded-full border px-2 py-1 text-[11px] font-medium transition {appStore.isManualDnd
-          ? 'border-amber-500/50 bg-amber-500/20 text-amber-900 hover:bg-amber-500/30 dark:text-amber-100'
-          : 'border-slate-300 bg-white text-slate-700 hover:border-slate-400 hover:text-slate-950 dark:border-slate-700/80 dark:bg-slate-900 dark:text-slate-300 dark:hover:border-slate-600 dark:hover:text-white'}"
-      >
-        <span
-          class="h-1.5 w-1.5 rounded-full {appStore.isManualDnd
-            ? 'bg-amber-500 dark:bg-amber-400'
-            : appStore.overview?.presence?.desktop_available
-              ? 'bg-emerald-400'
-              : 'bg-sky-500 dark:bg-sky-400'}"
-        ></span>
-        <span>
-          {appStore.isManualDnd
-            ? 'DND On'
-            : appStore.overview?.presence?.preferred_channel === 'messenger'
-              ? 'Mobile'
-              : 'Desktop'}
-        </span>
-      </button>
+      <!-- 4-Mode Routing Switcher Pill + Popover -->
+      <div class="relative" bind:this={routingWrapEl}>
+        <button
+          type="button"
+          onclick={() => (routingOpen = !routingOpen)}
+          aria-expanded={routingOpen}
+          aria-haspopup="menu"
+          title="Notification routing mode (Auto / Desktop / Mobile / DND)"
+          class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium transition {routingMode ===
+          'dnd'
+            ? 'border-amber-500/50 bg-amber-500/15 text-amber-900 hover:bg-amber-500/25 dark:text-amber-200'
+            : routingMode === 'mobile'
+              ? 'border-sky-500/50 bg-sky-500/15 text-sky-800 hover:bg-sky-500/25 dark:text-sky-200'
+              : 'border-slate-300 bg-white text-slate-700 hover:border-slate-400 hover:text-slate-950 dark:border-slate-700/80 dark:bg-slate-900 dark:text-slate-200 dark:hover:border-slate-600 dark:hover:text-white'}"
+        >
+          <span
+            class="h-1.5 w-1.5 rounded-full {routingMode === 'dnd'
+              ? 'bg-amber-500 dark:bg-amber-400'
+              : routingMode === 'mobile'
+                ? 'bg-sky-500 dark:bg-sky-400'
+                : 'bg-emerald-400'}"
+          ></span>
+          <span>{routingPillLabel}</span>
+          <span class="text-[9px] opacity-70" aria-hidden="true">▾</span>
+        </button>
 
-      <!-- Health dot pills (desktop & tablet) -->
-      <div
-        class="hidden items-center gap-1 rounded-full border border-slate-200 bg-slate-100/90 px-2 py-1 lg:flex dark:border-slate-800 dark:bg-slate-900/80"
-      >
-        <button
-          type="button"
-          onclick={() => appStore.openDrawer('ops')}
-          class="inline-flex items-center gap-1 rounded px-1 text-[11px] text-slate-700 hover:text-slate-950 dark:text-slate-300 dark:hover:text-white"
-          title="Principal Gateway status"
-        >
-          <span class="h-2 w-2 rounded-full {dotColor(gatewayOk)}"></span>
-          <span>GW</span>
-        </button>
-        <button
-          type="button"
-          onclick={() => appStore.openDrawer('inference')}
-          class="inline-flex items-center gap-1 rounded px-1 text-[11px] text-slate-700 hover:text-slate-950 dark:text-slate-300 dark:hover:text-white"
-          title="Local Inference Router (:21080)"
-        >
-          <span class="h-2 w-2 rounded-full {dotColor(routerOk, routerOk && routerDegraded)}"></span>
-          <span>LLM</span>
-        </button>
-        <button
-          type="button"
-          onclick={() => appStore.openDrawer('ops')}
-          class="inline-flex items-center gap-1 rounded px-1 text-[11px] text-slate-700 hover:text-slate-950 dark:text-slate-300 dark:hover:text-white"
-          title="Signal messenger channel"
-        >
-          <span class="h-2 w-2 rounded-full {dotColor(signalOk)}"></span>
-          <span>Sig</span>
-        </button>
-        <button
-          type="button"
-          onclick={() => appStore.openDrawer('devices')}
-          class="inline-flex items-center gap-1 rounded px-1 text-[11px] text-slate-700 hover:text-slate-950 dark:text-slate-300 dark:hover:text-white"
-          title={mobileAvail
-            ? `GSConnect: ${mobileConnected} connected${mobileBattery !== null ? ` · ${mobileBattery}%` : ''}`
-            : 'GSConnect unavailable'}
-        >
-          <span class="h-2 w-2 rounded-full {dotColor(mobileAvail && mobileConnected > 0, mobileAvail && mobileConnected === 0)}"></span>
-          <span>Mob</span>
-        </button>
+        {#if routingOpen}
+          <div
+            role="menu"
+            aria-label="Routing mode options"
+            class="absolute right-0 z-50 mt-1.5 w-72 overflow-hidden rounded-xl border border-slate-200 bg-white p-1.5 shadow-xl dark:border-slate-700/90 dark:bg-slate-900"
+          >
+            <div class="px-2.5 py-1 text-[10px] font-semibold tracking-wider text-slate-500 uppercase dark:text-slate-400">
+              Routing Mode
+            </div>
+            {#each routingOptions as opt (opt.key)}
+              <button
+                type="button"
+                role="menuitemradio"
+                aria-checked={routingMode === opt.key}
+                onclick={() => selectRouting(opt.key)}
+                class="flex w-full items-start justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition {routingMode ===
+                opt.key
+                  ? opt.key === 'dnd'
+                    ? 'bg-amber-500/15 ring-1 ring-inset ring-amber-500/40 dark:bg-amber-500/20'
+                    : 'bg-sky-500/15 ring-1 ring-inset ring-sky-500/40 dark:bg-sky-500/20'
+                  : 'hover:bg-slate-100 dark:hover:bg-slate-800/70'}"
+              >
+                <div class="flex min-w-0 items-start gap-2">
+                  <span
+                    class="mt-1.5 h-2 w-2 shrink-0 rounded-full {routingMode === opt.key
+                      ? opt.key === 'dnd'
+                        ? 'bg-amber-500 dark:bg-amber-400'
+                        : opt.key === 'mobile'
+                          ? 'bg-sky-500 dark:bg-sky-400'
+                          : 'bg-emerald-400'
+                      : 'bg-slate-300 dark:bg-slate-600'}"
+                  ></span>
+                  <div class="min-w-0">
+                    <div class="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                      {opt.key === 'auto' ? `Auto (currently ${effectiveAutoChannel})` : opt.label}
+                    </div>
+                    <div class="text-[11px] text-slate-600 dark:text-slate-400">{opt.desc}</div>
+                  </div>
+                </div>
+                {#if routingMode === opt.key}
+                  <span class="mt-0.5 text-xs font-bold text-sky-700 dark:text-sky-300">✓</span>
+                {/if}
+              </button>
+            {/each}
+          </div>
+        {/if}
       </div>
 
       <!-- Compact 3-State Color-Scheme Switcher: Auto | Light | Dark -->
@@ -291,17 +384,13 @@
             aria-pressed={themeStore.preference === opt.key}
             aria-label={themeTooltip(opt.key)}
             title={themeTooltip(opt.key)}
-            class="inline-flex h-6 w-6 items-center justify-center rounded-md transition {themeStore.preference ===
+            class="inline-flex h-6 w-6 items-center justify-center rounded-md text-[11px] font-semibold transition {themeStore.preference ===
             opt.key
               ? 'bg-white text-sky-700 shadow-xs ring-1 ring-slate-200 dark:bg-slate-800 dark:text-sky-200 dark:ring-slate-700'
               : 'text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'}"
           >
             {#if opt.key === 'system'}
-              <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <rect width="20" height="14" x="2" y="3" rx="2" />
-                <line x1="8" x2="16" y1="21" y2="21" />
-                <line x1="12" x2="12" y1="17" y2="21" />
-              </svg>
+              <span>A</span>
             {:else if opt.key === 'light'}
               <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <circle cx="12" cy="12" r="4" />
@@ -323,33 +412,30 @@
         {/each}
       </div>
 
-      <!-- Host & System Diagnostics Drawer Toggle -->
+      <!-- Consolidated Host Status Button (retires 4 separate GW / LLM / Sig / Mob pills) -->
       <button
         type="button"
-        onclick={() => (appStore.drawerOpen ? appStore.closeDrawer() : appStore.openDrawer())}
+        onclick={() => (appStore.drawerOpen ? appStore.closeDrawer() : appStore.openDrawer('inference'))}
         aria-expanded={appStore.drawerOpen}
-        aria-controls="system-drawer"
-        title="Open Host & System Diagnostics Drawer"
-        class="inline-flex min-h-[28px] items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition {appStore.drawerOpen
-          ? 'border-sky-500/60 bg-sky-500/15 text-sky-700 dark:bg-sky-500/20 dark:text-sky-100'
-          : 'border-slate-300 bg-white text-slate-700 hover:border-slate-400 hover:bg-slate-100 dark:border-slate-700/90 dark:bg-slate-900 dark:text-slate-200 dark:hover:border-slate-600 dark:hover:bg-slate-800'}"
+        aria-controls="host-drawer"
+        title={hostHealth.summaryTooltip}
+        class="inline-flex min-h-[28px] items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-semibold transition {hostHealth.healthy
+          ? appStore.drawerOpen
+            ? 'border-sky-500/60 bg-sky-500/15 text-sky-700 dark:bg-sky-500/20 dark:text-sky-100'
+            : 'border-emerald-500/40 bg-emerald-500/10 text-emerald-800 hover:bg-emerald-500/20 dark:border-emerald-500/40 dark:bg-emerald-500/15 dark:text-emerald-200'
+          : 'border-rose-500/60 bg-rose-500/15 text-rose-700 ring-1 ring-rose-500/30 hover:bg-rose-500/25 dark:border-rose-400/60 dark:bg-rose-500/20 dark:text-rose-200'}"
       >
-        <svg
-          class="h-3.5 w-3.5"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="2"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-          aria-hidden="true"
-        >
-          <rect width="20" height="8" x="2" y="2" rx="2" ry="2" />
-          <rect width="20" height="8" x="2" y="14" rx="2" ry="2" />
-          <line x1="6" x2="6.01" y1="6" y2="6" />
-          <line x1="6" x2="6.01" y1="18" y2="18" />
-        </svg>
-        <span class="hidden sm:inline">Host</span>
+        {#if hostHealth.healthy}
+          <span class="h-2 w-2 rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.65)]"></span>
+        {/if}
+        <span>Host</span>
+        {#if !hostHealth.healthy}
+          <span
+            class="rounded-full bg-rose-600 px-1.5 py-0.2 text-[10px] font-bold text-white dark:bg-rose-500"
+          >
+            {hostHealth.failingCount}
+          </span>
+        {/if}
       </button>
     </div>
   </div>

@@ -24,7 +24,7 @@ import {
   resumeBoardCard,
   sendChatTurn,
   sendDeviceAction,
-  setManualDnd,
+  setRoutingMode,
   shipBoardCard,
   updateBoardPrivacyScope,
   uploadChatAttachment,
@@ -38,13 +38,19 @@ import {
   isLiveTraceStreaming,
   patchPresenceFromSse,
   planRefreshForTopic,
+  readChatTraceModePreference,
   readChatTracePreference,
+  writeChatTraceModePreference,
   writeChatTracePreference,
   type ChatScrollMemory,
 } from './reconcile';
 import { buildHashRoute, parseHashRoute } from './router';
 import { createSseClient, type EventSourceLike, type SseClientHandle, type SseStatus } from './sse';
-import { deriveActiveRunsSummary } from './telemetry';
+import {
+  computeHostHealth,
+  deriveActiveRunsSummary,
+  type HostHealthSummary,
+} from './telemetry';
 import type {
   ActiveRunsSummary,
   ApprovalPlanResponse,
@@ -58,6 +64,7 @@ import type {
   BoardStageRoutes,
   ChatLiveTraceState,
   ChatSseEvent,
+  ChatTraceMode,
   ChatTurn,
   DeviceActionRequest,
   DrawerTab,
@@ -65,6 +72,8 @@ import type {
   PimUiSnapshotResponse,
   ReplyInformContext,
   RouteView,
+  RoutingMode,
+  SessionLiveRpcResponse,
   ToastItem,
   UiSessionResponse,
   ValidityCalibrationResponse,
@@ -106,15 +115,23 @@ class AppStore {
   chatScrollMemory: ChatScrollMemory = { ...DEFAULT_CHAT_SCROLL_MEMORY };
   chatLiveTrace = $state<ChatLiveTraceState>(createInitialLiveTraceState());
   liveTraceOpen = $state<boolean>(readChatTracePreference());
+  liveTraceMode = $state<ChatTraceMode>(readChatTraceModePreference());
+
+  // Inbox section scroll focus trigger
+  inboxFocusSection = $state<'actionable' | 'news' | null>(null);
+  inboxFocusSeq = $state<number>(0);
+
+  // Live RPC trace snapshots pushed via `session_live` SSE
+  sessionLiveMap = $state<Record<string, SessionLiveRpcResponse>>({});
 
   // SSE status
   sseStatus = $state<SseStatus>('connecting');
   lastEventTs = $state<string | null>(null);
 
-  // System Drawer & Modals
+  // Host Drawer, Sessions view & Modals
   drawerOpen = $state<boolean>(false);
-  drawerTab = $state<DrawerTab>('sessions');
-  drawerTelemetryView = $state<'flat' | 'tree'>('flat');
+  drawerTab = $state<DrawerTab>('inference');
+  sessionsTelemetryView = $state<'flat' | 'tree'>('flat');
   highlightCallId = $state<string | null>(null);
 
   planModalOpen = $state<boolean>(false);
@@ -152,7 +169,19 @@ class AppStore {
         this.overview?.mobile_presence?.phone_call_active,
     ),
   );
-  isManualDnd = $derived<boolean>(Boolean(this.overview?.presence?.manual_dnd));
+  isManualDnd = $derived<boolean>(
+    Boolean(
+      this.overview?.presence?.manual_dnd || this.overview?.presence?.routing_mode === 'dnd',
+    ),
+  );
+  routingMode = $derived<RoutingMode>(
+    ((): RoutingMode => {
+      const m = String(this.overview?.presence?.routing_mode ?? '').toLowerCase();
+      if (m === 'auto' || m === 'desktop' || m === 'mobile' || m === 'dnd') return m;
+      return this.overview?.presence?.manual_dnd ? 'dnd' : 'auto';
+    })(),
+  );
+  hostHealth = $derived<HostHealthSummary>(computeHostHealth(this.overview));
   activeRuns = $derived<ActiveRunsSummary>(deriveActiveRunsSummary(this.overview));
   liveTraceStreaming = $derived<boolean>(isLiveTraceStreaming(this.chatLiveTrace));
 
@@ -206,7 +235,7 @@ class AppStore {
   private async onViewActivated(view: RouteView): Promise<void> {
     if (!this.session) return;
     if (view === 'attention') {
-      await this.refreshAttention();
+      await Promise.all([this.refreshAttention(), this.refreshOverview(false)]);
     } else if (view === 'board') {
       await Promise.all([this.refreshOverview(false), this.refreshCalibration()]);
     } else if (view === 'chat') {
@@ -216,8 +245,8 @@ class AppStore {
       }
     } else if (view === 'pim') {
       await this.refreshPim();
-    } else if (view === 'activity') {
-      await this.refreshOverview(false);
+    } else if (view === 'sessions') {
+      await this.refreshOverview(true);
     }
   }
 
@@ -303,6 +332,33 @@ class AppStore {
         }
         if (topic === 'presence') {
           this.overview = patchPresenceFromSse(this.overview, payload);
+        }
+        if (topic === 'session_live') {
+          const name =
+            typeof payload.session_name === 'string' ? payload.session_name.trim() : '';
+          if (name) {
+            const snap: SessionLiveRpcResponse = {
+              session_name: name,
+              status: typeof payload.status === 'string' ? payload.status : 'running',
+              active_turn_id:
+                typeof payload.active_turn_id === 'string' ||
+                typeof payload.active_turn_id === 'number'
+                  ? payload.active_turn_id
+                  : null,
+              started_at: typeof payload.started_at === 'string' ? payload.started_at : null,
+              thinking_preview:
+                typeof payload.thinking_preview === 'string' ? payload.thinking_preview : null,
+              tools: Array.isArray(payload.tools)
+                ? (payload.tools as SessionLiveRpcResponse['tools'])
+                : [],
+              events: Array.isArray(payload.events)
+                ? (payload.events as SessionLiveRpcResponse['events'])
+                : [],
+              read_only: true,
+            };
+            this.sessionLiveMap = { ...this.sessionLiveMap, [name]: snap };
+          }
+          return;
         }
         this.scheduleReconcile(topic);
       },
@@ -422,7 +478,7 @@ class AppStore {
     }
   }
 
-  // System Drawer controls
+  // Host Drawer & Sessions navigation controls
   openDrawer(tab?: DrawerTab, highlightCallId?: string | null): void {
     if (tab) this.drawerTab = tab;
     if (highlightCallId !== undefined) {
@@ -438,15 +494,25 @@ class AppStore {
 
   openCallTreeForId(callId: string): void {
     this.highlightCallId = callId || null;
-    this.drawerTab = 'sessions';
-    this.drawerTelemetryView = 'tree';
-    this.drawerOpen = true;
-    void this.refreshOverview(true);
+    this.sessionsTelemetryView = 'tree';
+    this.drawerOpen = false;
+    this.navigate('sessions', callId ? { call: callId } : undefined);
+  }
+
+  navigateToInboxSection(section: 'actionable' | 'news'): void {
+    this.inboxFocusSection = section;
+    this.inboxFocusSeq += 1;
+    this.navigate('attention', { section });
   }
 
   setLiveTraceOpen(open: boolean): void {
     this.liveTraceOpen = open;
     writeChatTracePreference(open);
+  }
+
+  setLiveTraceMode(mode: ChatTraceMode): void {
+    this.liveTraceMode = mode;
+    writeChatTraceModePreference(mode);
   }
 
   toggleLiveTrace(): void {
@@ -476,22 +542,44 @@ class AppStore {
     this.planModalOpen = false;
   }
 
-  // Presence & DND
-  async toggleManualDnd(): Promise<void> {
-    const desired = !this.isManualDnd;
+  // Presence & 4-mode routing switcher
+  async updateRoutingMode(mode: RoutingMode, durationSeconds?: number | null): Promise<void> {
     try {
-      await setManualDnd(desired);
+      await setRoutingMode(mode, durationSeconds);
       if (this.overview) {
+        const nextPreferred =
+          mode === 'desktop'
+            ? 'desktop'
+            : mode === 'mobile'
+              ? 'messenger'
+              : this.overview.presence.preferred_channel;
         this.overview = {
           ...this.overview,
-          presence: { ...this.overview.presence, manual_dnd: desired },
+          presence: {
+            ...this.overview.presence,
+            routing_mode: mode,
+            manual_dnd: mode === 'dnd',
+            preferred_channel: nextPreferred,
+          },
         };
       }
-      this.pushToast(desired ? 'Do Not Disturb enabled' : 'Do Not Disturb disabled', 'ok');
+      const label =
+        mode === 'auto'
+          ? 'Auto'
+          : mode === 'desktop'
+            ? 'Desktop'
+            : mode === 'mobile'
+              ? 'Mobile'
+              : 'DND';
+      this.pushToast(`Routing mode set to ${label}`, 'ok');
       void this.refreshOverview(false);
     } catch (err) {
-      this.pushToast(this.formatError(err, 'Failed to update DND state'), 'bad');
+      this.pushToast(this.formatError(err, 'Failed to update routing mode'), 'bad');
     }
+  }
+
+  async toggleManualDnd(): Promise<void> {
+    await this.updateRoutingMode(this.isManualDnd ? 'auto' : 'dnd');
   }
 
   // Attention & Inform actions
@@ -565,6 +653,26 @@ class AppStore {
       await Promise.all([this.refreshOverview(false), this.refreshAttention()]);
     } catch (err) {
       this.pushToast(this.formatError(err, 'Failed to mark inform read'), 'bad');
+    }
+  }
+
+  async markAllInformsRead(informIds: string[]): Promise<void> {
+    const unique = [...new Set(informIds.filter((id) => Boolean(id)))];
+    if (unique.length === 0) return;
+    try {
+      const results = await Promise.allSettled(
+        unique.map((informId) => postUiAction({ action: 'mark_inform_read', inform_id: informId })),
+      );
+      const okCount = results.filter((r) => r.status === 'fulfilled').length;
+      const failCount = results.length - okCount;
+      if (failCount > 0) {
+        this.pushToast(`Marked ${okCount}/${results.length} informs read (${failCount} failed)`, 'warn');
+      } else {
+        this.pushToast(`Marked ${okCount} informs read`, 'ok');
+      }
+      await Promise.all([this.refreshOverview(false), this.refreshAttention()]);
+    } catch (err) {
+      this.pushToast(this.formatError(err, 'Failed to mark informs read'), 'bad');
     }
   }
 

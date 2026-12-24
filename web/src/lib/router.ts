@@ -5,7 +5,7 @@ export const ROUTE_VIEWS: readonly RouteView[] = [
   'board',
   'chat',
   'pim',
-  'activity',
+  'sessions',
 ] as const;
 
 export const DEFAULT_VIEW: RouteView = 'attention';
@@ -33,6 +33,14 @@ export function parseHashRoute(hash: string): ParsedHashRoute {
   const pathPart = (qIdx >= 0 ? stripped.slice(0, qIdx) : stripped).replace(/^\/+|\/+$/g, '');
   const queryPart = qIdx >= 0 ? stripped.slice(qIdx + 1) : '';
   const firstSegment = pathPart.split('/')[0]?.toLowerCase() ?? '';
+  // Clean hash alias redirect for retired #/activity bookmarks -> Unified Inbox (#/attention)
+  if (firstSegment === 'activity') {
+    const params = new URLSearchParams(queryPart);
+    if (!params.has('section')) {
+      params.set('section', 'news');
+    }
+    return { view: 'attention', params };
+  }
   const view: RouteView = isRouteView(firstSegment) ? firstSegment : DEFAULT_VIEW;
   return { view, params: new URLSearchParams(queryPart) };
 }

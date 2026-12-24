@@ -3,7 +3,9 @@ import type { StorageLike } from './theme';
 import type {
   ChatLiveTraceState,
   ChatSseEvent,
+  ChatTraceMode,
   ChatTurn,
+  LiveTraceTimelineEntry,
   LiveTraceToolEntry,
   LiveTraceToolStatus,
   OverviewResponse,
@@ -64,6 +66,9 @@ export function planRefreshForTopic(
     case 'sessions':
     case 'events':
       plan.refreshOverview = true;
+      break;
+    case 'session_live':
+      // Live session traces are patched in-place without triggering overview reloads.
       break;
     case 'connected':
       plan.refreshOverview = true;
@@ -262,6 +267,7 @@ export function applyChatSseEvent(
 }
 
 export const CHAT_TRACE_STORAGE_KEY = 'mypai-chat-trace';
+export const CHAT_TRACE_MODE_STORAGE_KEY = 'mypai-chat-trace-mode';
 const MAX_THINKING_TRACE_CHARS = 32_768;
 
 export const INITIAL_LIVE_TRACE_STATE: ChatLiveTraceState = {
@@ -271,6 +277,7 @@ export const INITIAL_LIVE_TRACE_STATE: ChatLiveTraceState = {
   sourceChannel: null,
   thinkingText: '',
   tools: [],
+  timeline: [],
   startedAt: null,
   finishedAt: null,
   lastError: null,
@@ -280,7 +287,41 @@ export function createInitialLiveTraceState(): ChatLiveTraceState {
   return {
     ...INITIAL_LIVE_TRACE_STATE,
     tools: [],
+    timeline: [],
   };
+}
+
+export function readChatTraceModePreference(storage?: StorageLike | null): ChatTraceMode {
+  const target =
+    storage !== undefined
+      ? storage
+      : typeof window !== 'undefined'
+        ? window.localStorage
+        : null;
+  if (!target) return 'split';
+  try {
+    return target.getItem(CHAT_TRACE_MODE_STORAGE_KEY) === 'merged' ? 'merged' : 'split';
+  } catch {
+    return 'split';
+  }
+}
+
+export function writeChatTraceModePreference(
+  mode: ChatTraceMode,
+  storage?: StorageLike | null,
+): void {
+  const target =
+    storage !== undefined
+      ? storage
+      : typeof window !== 'undefined'
+        ? window.localStorage
+        : null;
+  if (!target) return;
+  try {
+    target.setItem(CHAT_TRACE_MODE_STORAGE_KEY, mode === 'merged' ? 'merged' : 'split');
+  } catch {
+    // Ignore storage errors in restricted contexts.
+  }
 }
 
 export function readChatTracePreference(storage?: StorageLike | null): boolean {
@@ -348,6 +389,7 @@ export function applyLiveTraceSseEvent(
       sourceChannel: payload.source_channel ?? null,
       thinkingText: '',
       tools: [],
+      timeline: [],
       startedAt: nowIso,
       finishedAt: null,
       lastError: null,
@@ -356,12 +398,31 @@ export function applyLiveTraceSseEvent(
 
   if (evType === 'chat_thinking_delta') {
     const delta = typeof payload.delta === 'string' ? payload.delta : '';
+    const nextTimeline: LiveTraceTimelineEntry[] = (state.timeline ?? []).slice();
+    if (delta) {
+      const last = nextTimeline[nextTimeline.length - 1];
+      if (last && last.kind === 'thinking') {
+        nextTimeline[nextTimeline.length - 1] = {
+          ...last,
+          text: trimTraceThinking((last.text ?? '') + delta),
+          ts: nowIso,
+        };
+      } else {
+        nextTimeline.push({
+          id: `think-${nextTimeline.length + 1}`,
+          kind: 'thinking',
+          ts: nowIso,
+          text: delta,
+        });
+      }
+    }
     return {
       ...state,
       active: true,
       sessionId: payload.session_id ?? state.sessionId,
       sourceChannel: payload.source_channel ?? state.sourceChannel,
       thinkingText: delta ? trimTraceThinking(state.thinkingText + delta) : state.thinkingText,
+      timeline: nextTimeline,
       finishedAt: null,
       lastError: null,
     };
@@ -414,8 +475,16 @@ export function applyLiveTraceSseEvent(
       }
     }
 
+    const nextTimeline: LiveTraceTimelineEntry[] = (state.timeline ?? []).slice();
+    let updatedToolId: string;
+    let updatedDurationMs: number | null;
+    let updatedPreview: string | null;
+
     if (matchIdx >= 0) {
       const prev = nextTools[matchIdx];
+      updatedToolId = prev.id;
+      updatedDurationMs = durationMs ?? prev.durationMs;
+      updatedPreview = resultPreview ?? partialOutput ?? prev.resultPreview ?? prev.partialOutput;
       nextTools[matchIdx] = {
         ...prev,
         tool,
@@ -423,12 +492,15 @@ export function applyLiveTraceSseEvent(
         argsPreview: argsPreview ?? prev.argsPreview,
         partialOutput: partialOutput ?? prev.partialOutput,
         resultPreview: resultPreview ?? prev.resultPreview,
-        durationMs: durationMs ?? prev.durationMs,
+        durationMs: updatedDurationMs,
         updatedAt: nowIso,
       };
     } else {
+      updatedToolId = toolCallId ?? `tool-${nextTools.length + 1}-${tool}`;
+      updatedDurationMs = durationMs;
+      updatedPreview = resultPreview ?? partialOutput;
       const created: LiveTraceToolEntry = {
-        id: toolCallId ?? `tool-${nextTools.length + 1}-${tool}`,
+        id: updatedToolId,
         toolCallId,
         tool,
         status,
@@ -442,12 +514,38 @@ export function applyLiveTraceSseEvent(
       nextTools.push(created);
     }
 
+    const timelineIdx = nextTimeline.findIndex(
+      (entry) => entry.kind === 'tool' && entry.toolId === updatedToolId,
+    );
+    if (timelineIdx >= 0) {
+      nextTimeline[timelineIdx] = {
+        ...nextTimeline[timelineIdx],
+        tool,
+        status,
+        durationMs: updatedDurationMs,
+        preview: updatedPreview,
+        ts: nowIso,
+      };
+    } else {
+      nextTimeline.push({
+        id: `tl-${updatedToolId}`,
+        kind: 'tool',
+        ts: nowIso,
+        toolId: updatedToolId,
+        tool,
+        status,
+        durationMs: updatedDurationMs,
+        preview: updatedPreview,
+      });
+    }
+
     return {
       ...state,
       active: true,
       sessionId: payload.session_id ?? state.sessionId,
       sourceChannel: payload.source_channel ?? state.sourceChannel,
       tools: nextTools,
+      timeline: nextTimeline,
       finishedAt: null,
       lastError: null,
     };
@@ -457,6 +555,11 @@ export function applyLiveTraceSseEvent(
     const finalizedTools = state.tools.map((t) =>
       t.status === 'running' ? { ...t, status: 'done' as const, updatedAt: nowIso } : t,
     );
+    const finalizedTimeline = (state.timeline ?? []).map((entry) =>
+      entry.kind === 'tool' && entry.status === 'running'
+        ? { ...entry, status: 'done' as const, ts: nowIso }
+        : entry,
+    );
     return {
       ...state,
       active: false,
@@ -464,6 +567,7 @@ export function applyLiveTraceSseEvent(
       turnId: typeof payload.turn_id === 'number' ? payload.turn_id : state.turnId,
       sourceChannel: payload.source_channel ?? state.sourceChannel,
       tools: finalizedTools,
+      timeline: finalizedTimeline,
       finishedAt: nowIso,
     };
   }
@@ -472,10 +576,16 @@ export function applyLiveTraceSseEvent(
     const finalizedTools = state.tools.map((t) =>
       t.status === 'running' ? { ...t, status: 'error' as const, updatedAt: nowIso } : t,
     );
+    const finalizedTimeline = (state.timeline ?? []).map((entry) =>
+      entry.kind === 'tool' && entry.status === 'running'
+        ? { ...entry, status: 'error' as const, ts: nowIso }
+        : entry,
+    );
     return {
       ...state,
       active: false,
       tools: finalizedTools,
+      timeline: finalizedTimeline,
       finishedAt: nowIso,
       lastError: payload.error ? String(payload.error) : 'Turn error',
     };
