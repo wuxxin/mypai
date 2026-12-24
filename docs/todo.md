@@ -90,6 +90,9 @@ When working through Phases in Antigravity, **proactively remind the Principal b
     - Clean-slate rewrite of the entire documentation set to eliminate accumulated phase-by-phase drift and produce concise, operator- and user-first guides, architecture overview, and SSOT references.
     - **Mermaid readability budget:** Keep every Mermaid diagram focused and immediately readable — strive for **at most 9 logic blocks** visible per diagram (splitting complex flows into linked sub-diagrams where appropriate rather than dense all-in-one graphs).
 
+- **Retire `claude-shim` (Optional / Low-Priority Entrypoint-Slimming Idea):**
+    - Once `OmpHooksBridge.ts` routes hook calls onto standard logical LLM aliases (`llm-call` / `local-router`), evaluate whether a slim LifeOS `Inference.ts` overlay removes the last remaining dependency on `bin/claude-shim` (`src/mypai/cli/claude_shim.py`) — not strictly required, but slims down the entrypoint surface and retires the Claude CLI compatibility shim layer cleanly.
+
 ---
 
 ## Parked / Revisit When Triggered
