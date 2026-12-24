@@ -2,7 +2,7 @@
  * local-speech.ts — MyPAI modular local OpenAI-compatible TTS helper for Pulse VoiceServer.
  *
  * Zero-dependency (uses Bun.TOML + native fetch): isolates host-specific local TTS
- * (local-router :21080 / kokoro, WAV-only), user-tier PULSE.user.toml [voice] overrides,
+ * (local-router :21080 / tts, WAV-only), user-tier PULSE.user.toml [voice] overrides,
  * and PipeWire-verified Linux audio player ordering (pw-play -> paplay -> ffplay)
  * from stock LIFEOS/PULSE/VoiceServer/voice.ts and pulse.ts.
  */
@@ -13,7 +13,7 @@ import { join } from "node:path";
 
 export const SPEECH_TIMEOUT_MS = 15_000;
 export const DEFAULT_SPEECH_BASE = "http://localhost:21080/v1";
-export const DEFAULT_SPEECH_MODEL = "kokoro";
+export const DEFAULT_SPEECH_MODEL = "tts";
 export const DEFAULT_SPEECH_VOICE = "af_heart";
 
 export interface LocalSpeechUserConfig {
@@ -117,8 +117,8 @@ export function resolveLocalSpeechOptions(
 ): LocalSpeechOptions {
   const rawBase =
     config.speech_base_url ||
+    env.LOCAL_ROUTER_BASE_URL ||
     env.OPENAI_BASE_URL ||
-    env.LLAMA_CPP_BASE_URL ||
     DEFAULT_SPEECH_BASE;
   const baseUrl = rawBase.replace(/\/+$/, "");
   const model = config.speech_model || DEFAULT_SPEECH_MODEL;
