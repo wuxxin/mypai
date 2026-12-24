@@ -49,13 +49,20 @@ Remaining post-Phase 17 follow-on tracks (`P2` / `P3`) are tracked below.
     - Include the **last 5 finished agents** alongside active agents/sessions, adding richer metadata (harness call, short title when available, session size).
     - Consolidate the 3 disconnected telemetry stores (`local-router` SQLite usage DB, Gateway PostgreSQL `principal_turn_telemetry`, and in-memory `OmpRpcProcess.recent_turns` / `SessionTurnTracker`) into one unified telemetry view with `call_id`/`parent_call_id` + cost linkage.
     - *Open `/grill-me` decision:* Whether the sessions/telemetry view should move from a small overlay to a dedicated subpage.
-- **WebUI component hygiene:** Extract a shared `Modal.svelte` dialog wrapper and shared reactive clock store across `BoardView` / `AttentionView` / `ActivityView`.
+- **WebUI component hygiene & modal UX:**
+    - Extract a shared `Modal.svelte` dialog wrapper and shared reactive clock store across `BoardView` / `AttentionView` / `ActivityView`.
+    - Deploy and refine the `BoardCardDetailModal` in-flight status banner & dismissible action-feedback UX (landed in `2ceda8f` after `AP-ac02`, replacing abrupt `Park` takeover on active/queued stages with a calm in-flight status strip + collapsible `Park / Pause` drawer — evaluate unified modal/toast feedback & click-anywhere dismiss across all WebUI modals).
+- **Attention & Activity tab consolidation:**
+    - *Open `/grill-me` decision:* Evaluate whether and how to merge the `Attention` and `Activity` tabs in `:22085/ui` into one unified Principal inbox/timeline — since informs routinely precede or accompany related approvals, asks, and Work Board gates, grouping related informs alongside their actionable decisions may reduce tab-switching while keeping urgent items cleanly pinned above passive news/audit history.
 - **Local-Router DB & hierarchical Models breakdown:**
     - Audit the router database for unknown clients and recorded errors, and check whether the `local-router` GUI polling loop causes unnecessary idle CPU usage.
     - Redesign the Models breakdown as a grouped, column-aligned hierarchy (`model` parent row + `|_ agent` child subrows), sorting parent groups by total column value first and sorting children within each group; re-evaluate whether the filter control is still needed.
-- **Desktop/Mobile presence & native GNOME UX:**
+- **Desktop/Mobile presence, native GNOME UX & `handy.computer` replacement (Wayland Global Shortcuts):**
     - Fix the GSConnect false `"IN CALL"` indicator when the phone is merely connected, and design a clear, intuitive **Desktop / Mobile / DND** routing switcher.
     - Remove the inference model label from base GNOME notifications and rethink the tray/applet icon and GTK attention GUI for a cleaner, more native desktop feel.
+    - **Replace `handy.computer` via `mypai-desktop-bridge` + `mypai-gateway` (GNOME Wayland Global Shortcuts):** Design a cohesive, ergonomic shortcut map controlled by `mypai-desktop-bridge` (Wayland `GlobalShortcuts` portal / GNOME custom keybindings) and acted on through `mypai-gateway`:
+        - **Left-hand one-handed cluster (`Left Super + Left Shift + <key>` on QWERTZ: e.g. `A`, `Y`, `S`, `W`, `Q`, `D`, `X`):** Fast desktop triggers for opening native GTK/WebUI surfaces (Attention Queue, Mood/Bio-Feedback, Chat, Work Board, Quick Capture, DND toggle, etc.).
+        - **Voice dictation & cleanup (`Ctrl + Alt + Space`):** Push-to-talk / toggle audio capture that temporarily mutes/pauses desktop media output while recording, runs local STT + `local-tiny` cleanup (`/v1/audio/dictations`), and inserts/copies the cleaned transcript into the active Wayland window — retiring `handy.computer` completely.
 
 ### Track 4 (`P2`) — Agent Skills, Skill Discovery, LifeOS Hygiene & Antigravity Parity
 
