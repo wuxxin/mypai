@@ -562,8 +562,10 @@ def test_local_pim_secret_skill_and_mount_confinement() -> None:
         "local-pim skill/config must NEVER live in gemini/"
     )
 
-    # 5. daily-digest.yaml has zero legacy static --lane assumptions
-    digest_text = (REPO_ROOT / "workflows" / "dagu" / "dags" / "daily-digest.yaml").read_text(
-        encoding="utf-8"
-    )
-    assert "--lane" not in digest_text, "Legacy --lane flag must be purged from daily-digest.yaml"
+    # 5. morning-brief.yaml & evening-review.yaml replace daily-digest.yaml with zero legacy --lane
+    assert not (REPO_ROOT / "workflows" / "dagu" / "dags" / "daily-digest.yaml").exists()
+    for ritual in ("morning-brief.yaml", "evening-review.yaml"):
+        ritual_text = (REPO_ROOT / "workflows" / "dagu" / "dags" / ritual).read_text(
+            encoding="utf-8"
+        )
+        assert "--lane" not in ritual_text, f"Legacy --lane flag must be purged from {ritual}"

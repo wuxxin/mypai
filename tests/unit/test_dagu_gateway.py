@@ -359,7 +359,7 @@ def test_dagu_dags_use_unified_informs_and_wrappers(tmp_path: Path) -> None:
     assert not (dags_dir / "hybrid-coding.yaml").exists()
     assert not (dags_dir / "work-board-pipeline.yaml").exists()
     dag_files = sorted(dags_dir.glob("*.yaml"))
-    assert len(dag_files) == 21
+    assert len(dag_files) == 22
 
     retired = (
         "/v1/notifications",
@@ -392,7 +392,6 @@ def test_dagu_dags_use_unified_informs_and_wrappers(tmp_path: Path) -> None:
     )
 
     for seed_dag in (
-        "daily-digest.yaml",
         "weekly-review.yaml",
         "monthly-review.yaml",
     ):
@@ -400,14 +399,13 @@ def test_dagu_dags_use_unified_informs_and_wrappers(tmp_path: Path) -> None:
         assert "principal-inform --from-dagu" in text
         assert "--conversation-seed" in text
 
-    # Retired bespoke Mood review DAGs are purged in Phase 18 M0
-    assert not (dags_dir / "evening-review.yaml").exists()
+    # Phase 19 replaces retired static daily-digest with conversational morning-brief & evening-review
+    assert not (dags_dir / "daily-digest.yaml").exists()
     assert not (dags_dir / "morning-review.yaml").exists()
-
-    # daily-digest surfaces pending batched LOCAL ideas fail-open via board-stage list-ideas
-    dd_text = (dags_dir / "daily-digest.yaml").read_text(encoding="utf-8")
-    assert "board-stage list-ideas" in dd_text
-    assert "local-pim recap" in dd_text
+    mb_text = (dags_dir / "morning-brief.yaml").read_text(encoding="utf-8")
+    assert "board-stage list-ideas" in mb_text
+    assert "local-pim recap" in mb_text
+    assert (dags_dir / "evening-review.yaml").is_file()
 
     # lifeos-memory-consolidation harvests 24h gateway signals BEFORE synthesize_learning_patterns
     mc_doc = yaml.safe_load(

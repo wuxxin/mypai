@@ -942,7 +942,7 @@ class GatewayDatabase(BoardDatabaseMixin):
         metadata: dict[str, Any] | None = None,
         started_at: Any | None = None,
         finished_at: Any | None = None,
-        ttl_days: int = 7,
+        ttl_days: int = 30,
     ) -> dict[str, Any]:
         """Insert or merge a turn telemetry record monotonically (never regress terminal status)."""
         row = await self.pool.fetchrow(

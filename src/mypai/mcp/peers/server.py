@@ -142,8 +142,9 @@ def create_server(
         name="list_peers",
         description=(
             "Unified ps-like operational visibility across live conversational peers: "
-            "live omp/lifeos terminals (`pid:<N>` on daemon.sock), mypai-gateway named sessions "
-            "(`session:<name>`), Pulse, and antigravity-gui. Each entry includes role-computed `actions[]`.\n"
+            "live omp/lifeos/antigravity-bridge terminals (`pid:<N>` on daemon.sock), "
+            "mypai-gateway named sessions (`session:<name>`), and Pulse. Each entry includes "
+            "role-computed `actions[]`.\n"
             "Example: {}"
         ),
     )

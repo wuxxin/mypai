@@ -254,7 +254,7 @@ def test_mypai_skill_operational_contracts() -> None:
         "/v1/audio/dictations",
         "/ui/sessions/live/dagu/",
         "/ui/sessions/live/rpc/",
-        "agy-telemetry-hook",
+        "agy-hook",
         "references/http-api.md",
         "skill://sandbox-ctl",
     )
@@ -431,7 +431,7 @@ def test_agent_prompts_and_gemini_contract_alignment() -> None:
         "retired",
         "/ui/sessions/live/*",
         "401",
-        "agy-telemetry-hook",
+        "agy-hook",
         "/v1/system/",
         "skill://mypai",
         "skill://sandbox-ctl",

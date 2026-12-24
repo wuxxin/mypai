@@ -10,6 +10,7 @@ from typing import Any
 
 from mypai.desktop.hotkey_setup import (
     DEFAULT_BINDING,
+    DEFAULT_BIOFEEDBACK_ENTRY_PATH,
     DEFAULT_BOARD_ENTRY_PATH,
     DEFAULT_CAPTURE_ENTRY_PATH,
     DEFAULT_CHAT_ENTRY_PATH,
@@ -226,6 +227,7 @@ def test_hotkey_setup_install_dry_run_status_idempotent_remove(tmp_path: Path) -
         DEFAULT_BOARD_ENTRY_PATH,
         DEFAULT_CHAT_ENTRY_PATH,
         DEFAULT_SESSIONS_ENTRY_PATH,
+        DEFAULT_BIOFEEDBACK_ENTRY_PATH,
     ]
     assert state["custom_keybindings"] == [unrelated_path, *expected_mypai_paths]
     assert state["entries"][unrelated_path] == unrelated_entry

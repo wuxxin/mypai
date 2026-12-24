@@ -25,7 +25,7 @@ def test_phase18_m0_legacy_mood_and_status_pad_artifacts_deleted() -> None:
         REPO_ROOT / "src" / "mypai" / "gateway" / "status_pad.py",
         REPO_ROOT / "bin" / "principal-mood",
         REPO_ROOT / "workflows" / "dagu" / "dags" / "morning-review.yaml",
-        REPO_ROOT / "workflows" / "dagu" / "dags" / "evening-review.yaml",
+        REPO_ROOT / "workflows" / "dagu" / "dags" / "daily-digest.yaml",
         REPO_ROOT / "web" / "src" / "components" / "MoodView.svelte",
         REPO_ROOT / "web" / "tests" / "mood.test.ts",
         REPO_ROOT / "tests" / "test_mood_engine.py",

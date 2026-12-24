@@ -9,7 +9,7 @@ Eliminates raw HTTP/curl/jq glue in Dagu YAML by providing typed subcommands:
 - ``verify-deterministic``: Step 1 tests (with empty-suite guard) + ``git diff`` -> ``changes.patch`` + ``diff.html``
 - ``verify-audit``: Step 2 fresh-context criterion audit -> ``goal-evidence.{json,md}``
 - ``ship``: 0-LLM deterministic merge, worktree cleanup, and LOCAL LifeOS memory note
-- ``list-ideas``: fail-open formatter for pending batched Ideas (used by daily-digest)
+- ``list-ideas``: fail-open formatter for pending batched Ideas (used by morning-brief)
 """
 
 from __future__ import annotations
@@ -2042,7 +2042,7 @@ def cmd_list_ideas(
     env: Mapping[str, str],
     client: httpx.Client | None = None,
 ) -> str:
-    """Fail-open helper for daily-digest to surface pending batched Ideas."""
+    """Fail-open helper for morning-brief to surface pending batched Ideas."""
     gateway_url = _resolve_gateway_url(args.gateway_url, env)
     token = (env.get("PRINCIPAL_GATEWAY_TOKEN") or "").strip()
     if not token:
@@ -2219,7 +2219,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ship.add_argument("--build-sha", default=None)
     p_ship.add_argument("--output-payload", default=None)
 
-    p_ideas = sub.add_parser("list-ideas", help="List pending batched Ideas for daily-digest")
+    p_ideas = sub.add_parser("list-ideas", help="List pending batched Ideas for morning-brief")
     p_ideas.add_argument(
         "--privacy-scope",
         default=None,

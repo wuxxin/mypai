@@ -15,27 +15,18 @@ steps:
     run: |
       set -euo pipefail
       MIND_JSON="{}"
-      if [[ -f "${LIFEOS_DIR}/TOOLS/State.ts" ]]; then
-          MIND_JSON=$(bun run "${LIFEOS_DIR}/TOOLS/State.ts" current --json 2>/dev/null || echo "{}")
-      fi
+      [[ -f "${LIFEOS_DIR}/TOOLS/State.ts" ]] && MIND_JSON=$(bun run "${LIFEOS_DIR}/TOOLS/State.ts" current --json 2>/dev/null || echo "{}")
       BODY_JSON="{}"
-      if [[ -f "${LIFEOS_DIR}/TOOLS/BioFeedback.ts" ]]; then
-          BODY_JSON=$(bun run "${LIFEOS_DIR}/TOOLS/BioFeedback.ts" current --json 2>/dev/null || echo "{}")
-      fi
+      [[ -f "${LIFEOS_DIR}/TOOLS/BioFeedback.ts" ]] && BODY_JSON=$(bun run "${LIFEOS_DIR}/TOOLS/BioFeedback.ts" current --json 2>/dev/null || echo "{}")
       BOARD_JSON="{}"
-      if [[ -n "${PRINCIPAL_GATEWAY_TOKEN:-}" ]] && command -v curl >/dev/null 2>&1; then
-          BOARD_JSON=$(curl -fsS --max-time 10 \
-            -H "Authorization: Bearer ${PRINCIPAL_GATEWAY_TOKEN}" \
-            "${consts.PRINCIPAL_GATEWAY}/v1/board/summary" 2>/dev/null || echo "{}")
+      if [[ -n "${PRINCIPAL_GATEWAY_TOKEN:-}" ]]; then
+          BOARD_JSON=$(GATEWAY_URL="${consts.PRINCIPAL_GATEWAY}" python3 -c 'import os,urllib.request as u; r=u.Request(os.environ["GATEWAY_URL"].rstrip("/")+"/v1/board/summary",headers={"Authorization":"Bearer "+os.environ["PRINCIPAL_GATEWAY_TOKEN"]}); print(u.urlopen(r,timeout=10).read().decode("utf-8","replace"))' 2>/dev/null || echo "{}")
       fi
       PIM_RECAP=""
-      if command -v local-pim >/dev/null 2>&1; then
-          PIM_RECAP=$(local-pim recap --style compact || true)
-      fi
+      command -v local-pim >/dev/null 2>&1 && PIM_RECAP=$(local-pim recap --style compact || true)
       printf '### Mind State (State.ts)\n```json\n%s\n```\n\n### Body State (BioFeedback.ts)\n```json\n%s\n```\n\n### Work Board & Gateway Summary\n```json\n%s\n```\n' "${MIND_JSON}" "${BODY_JSON}" "${BOARD_JSON}"
-      if [[ -n "${PIM_RECAP}" ]]; then
-          printf '\n### PIM Look-Ahead\n%s\n' "${PIM_RECAP}"
-      fi
+      [[ -n "${PIM_RECAP}" ]] && printf '\n### PIM Look-Ahead\n%s\n' "${PIM_RECAP}"
+      true
     output: DAY_CONTEXT
 
   - name: open_evening_conversation

@@ -132,7 +132,7 @@ For full `/v1/*` and `/ui/*` curl recipes, endpoint inventories, allowlisted res
   - `mypai-hotkey-setup` — `gsettings` fallback registrar for the left-hand QWERTZ shortcut map.
   - `mypai-ui-open` — opens `:22085/ui` via 30s single-use desktop ticket.
   - `signal-ctl {test,status,logs,accounts,link}` — Signal daemon helper.
-- **Interactive `agy` telemetry:** `agy-telemetry-hook` (`gemini/config/hooks.json` `Stop` hook) sums numeric `PLANNER_RESPONSE` token counters from local `transcript.jsonl` and upserts `CL-<conversation_id>` to `:22085/v1/telemetry/turns` (zero prompt/text reads; skips `AGY_EPHEMERAL=1`; fail-silent).
+- **Interactive `agy` lifecycle & telemetry:** `agy-hook` (`gemini/config/hooks.json` `SessionStart` / `PreInvocation` / `Stop` hooks) tracks active interactive runs and sums numeric `PLANNER_RESPONSE` token counters from local `transcript.jsonl`, upserting `CL-<conversation_id>` to `:22085/v1/telemetry/turns` (zero prompt/text reads; skips `AGY_EPHEMERAL=1`; fail-silent).
 
 ### Skill Placement & Related Skills
 

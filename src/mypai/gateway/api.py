@@ -72,6 +72,7 @@ _DUAL_TOKEN_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("POST", re.compile(r"^/v1/presence/routing$")),
     ("POST", re.compile(r"^/v1/informs/[^/]+/read$")),
     ("POST", re.compile(r"^/v1/informs/[^/]+/react$")),
+    ("POST", re.compile(r"^/v1/voice-notes$")),
 )
 
 

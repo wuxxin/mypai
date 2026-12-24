@@ -16,7 +16,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from mypai.cli import agy_call, agy_telemetry, llm_call, omp_call
+from mypai.cli import agy_call, agy_hook, llm_call, omp_call
 from mypai.gateway.telemetry import TurnTelemetryUpsertRequest
 from mypai.http_clients import (
     CALL_ID_HEADER,
@@ -532,7 +532,7 @@ def test_cli_wrappers_propagate_headers_and_rich_telemetry_fields(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """llm_call, omp_call, agy_call, and agy_telemetry propagate headers & Phase 18 telemetry columns."""
+    """llm_call, omp_call, agy_call, and agy_hook propagate headers & Phase 18/19 telemetry columns."""
     posts: list[dict[str, Any]] = []
 
     class _Handler(http.server.BaseHTTPRequestHandler):
@@ -684,7 +684,7 @@ def test_cli_wrappers_propagate_headers_and_rich_telemetry_fields(
         assert v_agy.resolved_model == "gemini-pro"
         assert v_agy.session_size_bytes is not None and v_agy.session_size_bytes > 0
 
-        # 4. agy_telemetry populates resolved_model, harness_call, session_size_bytes, cost_usd, title
+        # 4. agy_hook populates resolved_model, harness_call, session_size_bytes, cost_usd, title
         tx_path = (
             tmp_path
             / "agy-data"
@@ -713,14 +713,14 @@ def test_cli_wrappers_propagate_headers_and_rich_telemetry_fields(
         tx_path.write_text(tx_content, encoding="utf-8")
 
         captured_hook: list[dict[str, Any]] = []
-        rc_hook = agy_telemetry.run_hook(
+        rc_hook = agy_hook.run_hook(
             environ={
                 "PRINCIPAL_GATEWAY_TOKEN": "tok-hook",
                 "ANTIGRAVITY_CONVERSATION_ID": SAMPLE_UUID,
                 "ANTIGRAVITY_APP_DATA_DIR": str(tmp_path / "agy-data"),
                 "ANTIGRAVITY_CONVERSATION_TITLE": "Phase 18 T2",
             },
-            stdin=io.StringIO(""),
+            stdin=io.StringIO(json.dumps({"hook_event_name": "Stop"})),
             post_fn=lambda _u, payload, _t, _to: captured_hook.append(dict(payload)) or True,
         )
         assert rc_hook == 0
@@ -729,7 +729,7 @@ def test_cli_wrappers_propagate_headers_and_rich_telemetry_fields(
         assert "PRIVATE_TEXT_MUST_NEVER_LEAK" not in json.dumps(hook_payload)
         v_hook = TurnTelemetryUpsertRequest.model_validate(hook_payload)
         assert v_hook.resolved_model == "gemini-4-neon-high"
-        assert v_hook.harness_call == "agy"
+        assert v_hook.harness_call == "agy:interactive"
         assert v_hook.title == "Phase 18 T2"
         assert v_hook.session_size_bytes == len(tx_content.encode("utf-8"))
         assert v_hook.cost_usd == pytest.approx(0.0125)
