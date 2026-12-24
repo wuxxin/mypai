@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 from typing import Any
@@ -20,6 +21,7 @@ SHARED_MYPAI_SKILLS: tuple[str, ...] = ("mypai", "sandbox-ctl")
 
 MYPAI_OWNED_DOCS: tuple[Path, ...] = (
     SHARED_SKILLS_DIR / "mypai" / "SKILL.md",
+    SHARED_SKILLS_DIR / "mypai" / "references" / "http-api.md",
     SHARED_SKILLS_DIR / "sandbox-ctl" / "SKILL.md",
     OMP_SKILLS_DIR / "local-pim" / "SKILL.md",
     OMP_SKILLS_DIR / "chat-history-recall" / "SKILL.md",
@@ -164,9 +166,62 @@ def test_skill_uri_references_resolve(doc_path: Path) -> None:
         )
 
 
+PHASE18_OWNED_SKILLS: tuple[Path, ...] = (
+    SHARED_SKILLS_DIR / "mypai" / "SKILL.md",
+    SHARED_SKILLS_DIR / "mypai" / "references" / "http-api.md",
+    SHARED_SKILLS_DIR / "sandbox-ctl" / "SKILL.md",
+    OMP_SKILLS_DIR / "local-pim" / "SKILL.md",
+)
+
+PHASE18_RETIRED_SKILL_TOKENS: tuple[str, ...] = (
+    "principal-mood",
+    "/v1/mood",
+    "MR-",
+    "status_pad",
+    "#/activity",
+    "--mood",
+    "mood review",
+)
+
+
+@pytest.mark.parametrize(
+    "skill_doc",
+    PHASE18_OWNED_SKILLS,
+    ids=lambda p: str(p.relative_to(REPO_ROOT)),
+)
+def test_owned_skills_have_zero_retired_phase18_references(skill_doc: Path) -> None:
+    """Phase 18 owned skills must purge retired Mood, StatusPad, and #/activity references."""
+    assert skill_doc.is_file(), f"Missing skill doc: {skill_doc}"
+    text = skill_doc.read_text(encoding="utf-8")
+    lower = text.lower()
+    for token in PHASE18_RETIRED_SKILL_TOKENS:
+        assert token.lower() not in lower, (
+            f"{skill_doc.relative_to(REPO_ROOT)} contains retired Phase 18 reference '{token}'"
+        )
+
+
 def test_mypai_skill_operational_contracts() -> None:
-    """skills/mypai/SKILL.md covers ports, Gateway ops, MCP spine, CLIs, Mood Review, and privacy."""
-    text = (SHARED_SKILLS_DIR / "mypai" / "SKILL.md").read_text(encoding="utf-8")
+    """skills/mypai/SKILL.md leads with the 4-server MCP spine and links references/http-api.md."""
+    skill_path = SHARED_SKILLS_DIR / "mypai" / "SKILL.md"
+    http_ref_path = SHARED_SKILLS_DIR / "mypai" / "references" / "http-api.md"
+    text = skill_path.read_text(encoding="utf-8")
+
+    # MCP-first ordering: Section 1 MCP Spine must precede Architecture/Ports and Daily CLIs
+    mcp_heading_pos = text.find("## 1. 4-Server MCP Spine")
+    arch_heading_pos = text.find("## 2. Architecture, Ports, UX & Daily CLIs")
+    cli_heading_pos = text.find("### Daily & Workflow CLIs")
+    assert mcp_heading_pos != -1, "skills/mypai/SKILL.md missing Section 1 MCP Spine heading"
+    assert arch_heading_pos != -1, "skills/mypai/SKILL.md missing Section 2 Architecture heading"
+    assert cli_heading_pos != -1, "skills/mypai/SKILL.md missing Daily & Workflow CLIs section"
+    assert mcp_heading_pos < arch_heading_pos < cli_heading_pos, (
+        "skills/mypai/SKILL.md must present the 4-server MCP spine before Architecture and CLIs"
+    )
+    for mcp_bin in ("principal-mcp", "peers-mcp", "workflow-mcp", "local-tools-mcp"):
+        pos = text.find(mcp_bin)
+        assert pos != -1 and pos < arch_heading_pos, (
+            f"skills/mypai/SKILL.md must list '{mcp_bin}' inside Section 1 before Architecture"
+        )
+
     required_snippets = (
         "22085",
         "21080",
@@ -179,31 +234,90 @@ def test_mypai_skill_operational_contracts() -> None:
         "22080",
         "31337",
         "20888",
+        "gateway_system_upgrade",
+        "gateway_system_restart",
+        "board_action",
+        "dagu_watch",
+        "extract_document",
+        "session:lifeos-ops",
+        "figcraft",
+        "dev-only",
+        "callback.token",
+        "403",
+        "#/attention",
+        "#/sessions",
+        "auto | desktop | mobile | dnd",
+        "/v1/presence/routing",
+        "/ui/presence/routing",
+        "StatusNotifierItem",
+        "Ctrl + Alt + Space",
+        "/v1/audio/dictations",
+        "/ui/sessions/live/dagu/",
+        "/ui/sessions/live/rpc/",
+        "agy-telemetry-hook",
+        "references/http-api.md",
+        "skill://sandbox-ctl",
+    )
+    for snippet in required_snippets:
+        assert snippet in text, f"skills/mypai/SKILL.md missing required contract '{snippet}'"
+
+    # On-demand HTTP API reference must exist and carry raw /v1/* curl & payload details
+    assert http_ref_path.is_file(), "Missing skills/mypai/references/http-api.md"
+    http_text = http_ref_path.read_text(encoding="utf-8")
+    for snippet in (
+        "../SKILL.md",
         "/v1/system/upgrade",
         "/v1/system/restart",
         "X-MyPAI-Peers-Role: admin",
         "/v1/overview",
         "/v1/attention",
         "/v1/devices",
-        "/v1/board",
-        "/v1/mood/reviews/trigger",
-        "callback.token",
-        "403",
-        "/mood",
-        "#/mood",
-        "mypai-attention --mood",
-        "agy-telemetry-hook",
-        "principal-mcp",
-        "peers-mcp",
-        "workflow-mcp",
-        "local-tools-mcp",
-        "dagu_watch",
-        "extract_document",
-        "session:lifeos-ops",
-        "skill://sandbox-ctl",
+        "/v1/board/cards",
+        "/v1/presence/routing",
+        "/ui/presence/routing",
+        "/v1/telemetry/turns",
+        "/ui/telemetry/turns/{call_id}/requests",
+        "/ui/sessions/live/dagu/{dag_name}/{run_id}",
+        "/ui/sessions/live/rpc/{session_name}",
+        "/v1/usage/requests",
+        "/v1/usage/audit",
+        "/v1/audio/dictations",
+    ):
+        assert snippet in http_text, (
+            f"skills/mypai/references/http-api.md missing required endpoint '{snippet}'"
+        )
+
+
+def test_figcraft_mcp_dev_only_confinement() -> None:
+    """figcraft MCP must be registered strictly in gemini/config/mcp_config.json with repo roots."""
+    repo_root_str = "/home/wuxxin/agent-shared/code/mypai"
+    gemini_mcp = json.loads(
+        (REPO_ROOT / "gemini" / "config" / "mcp_config.json").read_text(encoding="utf-8")
     )
-    for snippet in required_snippets:
-        assert snippet in text, f"skills/mypai/SKILL.md missing required contract '{snippet}'"
+    servers = gemini_mcp["mcpServers"]
+    assert "figcraft" in servers, "Missing dev-only 'figcraft' MCP in gemini/config/mcp_config.json"
+    fig = servers["figcraft"]
+    assert fig["command"] == "figcraft-cli"
+    args = fig["args"]
+    assert isinstance(args, list)
+    for flag in ("mcp", "--headless"):
+        assert flag in args, f"figcraft MCP missing required flag '{flag}'"
+
+    def _flag_value(name: str) -> str:
+        assert name in args, f"figcraft MCP missing required flag '{name}'"
+        idx = args.index(name)
+        assert idx + 1 < len(args), f"figcraft MCP flag '{name}' missing value"
+        return str(args[idx + 1])
+
+    assert _flag_value("--when-closed") == "headless"
+    assert _flag_value("--automation-read-root") == repo_root_str
+    assert _flag_value("--automation-write-root") == repo_root_str
+
+    # Must NEVER leak into omp runtime MCP config
+    omp_mcp = json.loads((REPO_ROOT / "omp" / "agent" / "mcp.json").read_text(encoding="utf-8"))
+    assert "figcraft" not in omp_mcp["mcpServers"], (
+        "Security violation: dev-only 'figcraft' MCP MUST NOT be registered in omp/agent/mcp.json"
+    )
 
 
 def test_sandbox_ctl_skill_v2_and_gateway_contracts() -> None:

@@ -18,8 +18,9 @@ RFC 2119 applies to MUST, REQUIRED, SHOULD, RECOMMENDED, MAY, OPTIONAL. `NEVER` 
 ## Zero-LLM Ingestion & Gateway Split
 
 - **Deterministic background sync:** `pim-sync-local.yaml` runs every 30 minutes on `mypai-dagu-cron` (`cron-local` queue, zero LLM calls): `local-pim sync --json` → `local-pim snapshot --json` atomically writing `$LIFEOS_CWD/PIM/state/latest.json` (`0600`).
-- **Gateway `PimSnapshotReader` privacy split:** Principal Gateway reads `latest.json` read-only with `(mtime_ns, size)` caching, serving full Agenda/Inbox strictly on UI-cookie `GET /ui/pim` while Bearer routes (`GET /v1/pim/summary`, `/v1/overview`) expose ONLY non-PII counts/status (`configured`, `stale`, `today_event_count`, `unread_count`, `in_meeting`, `next_event_in_minutes`).
+- **Gateway `PimSnapshotReader` privacy split:** Principal Gateway reads `latest.json` read-only with `(mtime_ns, size)` caching, serving full Agenda/Inbox strictly on UI-cookie `GET /ui/pim` (`#/pim`) while Bearer routes (`GET /v1/pim/summary`, `/v1/overview`) expose ONLY non-PII counts/status (`configured`, `stale`, `today_event_count`, `unread_count`, `in_meeting`, `next_event_in_minutes`).
 - **On-demand lookup:** Read `$LIFEOS_CWD/PIM/state/latest.json` first; call `local-pim` on demand ONLY for deeper search, custom date ranges, or a specific message body (`mail read <id>`).
+- **Cloud-peer boundary:** Cloud harnesses (`antigravity-gui`, `headless-agy`) have `~/agent-private/lifeos` kernel-unmounted and delegate scoped PIM queries to `session:lifeos-ops` via `peers-mcp`; `session:lifeos-ops` live traces on `/ui/sessions/live/rpc/lifeos-ops` remain cookie-only and strictly read-only.
 
 ## Privacy & Confinement Rules
 
