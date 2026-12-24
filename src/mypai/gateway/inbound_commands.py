@@ -560,7 +560,7 @@ async def _cmd_board(router: InboundRouter, *, text: str, arg1: str, rest: str) 
             for c in active[:6]:
                 scope_tag = c.get("privacy_scope", "private_required")
                 lines.append(f"  • `{c['short_id']}` [{scope_tag}] `{c['status']}` — {c['title']}")
-        lines.append("*Commands: `/board promote|ok|ship|changes|park|resume <WK-xxxx>`*")
+        lines.append("*Commands: `/board promote|ok|ship|changes|merge|park|resume <WK-xxxx>`*")
         msg = "\n".join(lines)
         await router._channel.send_message(msg, text_mode="styled")
         await router._log_system_event(
@@ -642,10 +642,22 @@ async def _cmd_board(router: InboundRouter, *, text: str, arg1: str, rest: str) 
                 BoardRequestChangesRequest(feedback=tail),
                 actor="principal",
             )
+            dest = "plan" if card.get("status") == "backlog" else "build"
             msg = (
                 f"🔁 **Changes requested** · `{card['short_id']}` {card['title']} "
-                "→ re-queued for build."
+                f"→ re-queued for {dest}."
             )
+
+        elif sub == "merge":
+            merge_target = tail.split()[0].strip() if tail else ""
+            if not target_id or not merge_target:
+                await router._channel.send_message(
+                    "⚠️ **Usage** · `/board merge <source_id> <target_id>`",
+                    text_mode="styled",
+                )
+                return
+            card = await board.merge_cards(target_id, merge_target, actor="principal")
+            msg = f"🔀 **Merged** · `{target_id}` → `{card['short_id']}` {card['title']}"
 
         elif sub == "park":
             if not target_id:
@@ -679,7 +691,7 @@ async def _cmd_board(router: InboundRouter, *, text: str, arg1: str, rest: str) 
 
         else:
             await router._channel.send_message(
-                "⚠️ **Usage** · `/board [promote|ok|ship|changes|park|resume] ...`",
+                "⚠️ **Usage** · `/board [promote|ok|ship|changes|merge|park|resume] ...`",
                 text_mode="styled",
             )
             return

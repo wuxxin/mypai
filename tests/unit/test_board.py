@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, cast
 
+import httpx
 import pytest
 
 from mypai.gateway.board import (
     BoardAmbiguousHandleError,
     BoardConflictError,
+    BoardForbiddenError,
     BoardNotFoundError,
     BoardService,
 )
@@ -25,12 +28,12 @@ from mypai.gateway.board_schemas import (
     BoardStageCompleteRequest,
     BoardStageRoutes,
     StageRouteSpec,
-    ValidityGateResult,
     default_stage_routes,
     parse_stage_routes,
 )
-from mypai.gateway.config import BoardConfig, GatewayConfig, ValidityGateConfig
+from mypai.gateway.config import BoardConfig, GatewayConfig
 from mypai.gateway.events import UiEventBus
+from mypai.gateway.inbound_commands import handle_slash_command
 
 
 class InMemoryBoardDb:
@@ -96,15 +99,55 @@ class InMemoryBoardDb:
             "active_dagu_run_id": None,
             "active_dagu_dag": None,
             "attempt_count": 0,
+            "infra_retry_count": 0,
+            "backoff_until": None,
+            "stage_started_at": None,
+            "dagu_pipeline_run_id": None,
+            "dagu_hitl_step": None,
+            "dagu_hitl_attempt_id": None,
+            "merged_from_ids": [],
             "revision_count": 0,
             "revisions_json": [],
             "last_error": None,
+            "error_class": None,
+            "error_detail": "",
             "metadata": dict(metadata or {}),
             "created_at": now,
             "updated_at": now,
         }
         self.cards[card_id] = row
         return dict(row)
+
+    async def get_board_card_by_pipeline_run_id(
+        self, pipeline_run_id: str
+    ) -> dict[str, Any] | None:
+        for row in self.cards.values():
+            if row.get("dagu_pipeline_run_id") == pipeline_run_id:
+                return dict(row)
+        return None
+
+    async def merge_board_cards_atomic(
+        self,
+        *,
+        source_id: str,
+        target_id: str,
+        target_updates: dict[str, Any],
+        actor: str,
+        event_payload: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        target = self.cards.get(target_id)
+        if target is None or source_id not in self.cards:
+            return None
+        target.update(target_updates)
+        target["updated_at"] = datetime.now(timezone.utc)
+        await self.insert_board_event(
+            card_id=target_id,
+            actor=actor,
+            event_type="card_merged",
+            payload=event_payload,
+        )
+        self.cards.pop(source_id, None)
+        return dict(target)
 
     async def get_board_card(self, card_id: str) -> dict[str, Any] | None:
         row = self.cards.get(card_id)
@@ -175,9 +218,13 @@ class InMemoryBoardDb:
         dagu_run_id: str,
         require_plan_approved: bool = False,
     ) -> dict[str, Any] | None:
+        now = datetime.now(timezone.utc)
         candidates: list[dict[str, Any]] = []
         for r in self.cards.values():
             if r["status"] != from_status or r["active_dagu_run_id"] is not None:
+                continue
+            backoff = r.get("backoff_until")
+            if isinstance(backoff, datetime) and backoff > now:
                 continue
             if require_plan_approved and not bool(r.get("plan_approved")):
                 continue
@@ -197,12 +244,19 @@ class InMemoryBoardDb:
         chosen["status"] = to_status
         chosen["active_dagu_dag"] = dagu_dag
         chosen["active_dagu_run_id"] = dagu_run_id
+        chosen["stage_started_at"] = now
+        chosen["backoff_until"] = None
         chosen["last_error"] = None
-        chosen["updated_at"] = datetime.now(timezone.utc)
+        chosen["updated_at"] = now
         return dict(chosen)
 
     async def list_active_board_cards(self) -> list[dict[str, Any]]:
-        rows = [r for r in self.cards.values() if r["active_dagu_run_id"] is not None]
+        rows = [
+            r
+            for r in self.cards.values()
+            if r["active_dagu_run_id"] is not None
+            or r["status"] in ("planning", "building", "verifying", "shipping")
+        ]
         rows.sort(key=lambda r: r["updated_at"])
         return [dict(r) for r in rows]
 
@@ -298,6 +352,8 @@ class InMemoryBoardDb:
         actor: str,
         event_type: str,
         payload: dict[str, Any] | None = None,
+        stage: str | None = None,
+        error_class: str | None = None,
     ) -> dict[str, Any]:
         self._event_seq += 1
         ev = {
@@ -305,6 +361,8 @@ class InMemoryBoardDb:
             "card_id": card_id,
             "actor": actor,
             "event_type": event_type,
+            "stage": stage,
+            "error_class": error_class,
             "payload": dict(payload or {}),
             "created_at": datetime.now(timezone.utc),
         }
@@ -333,41 +391,85 @@ class _FakeInforms:
         return None
 
 
-class _StubValidityGate:
-    def __init__(self, result: ValidityGateResult) -> None:
-        self.result = result
-        self.calls: list[dict[str, Any]] = []
+@dataclass
+class _FakeVerdict:
+    decision: str = "approve"
+    confidence: str = "high"
+    reason: str = "Clean low-risk change."
+    cited_rule: str | None = None
+    answer: str | None = None
+    inputs: dict[str, Any] | None = None
+    checks: list[str] = field(default_factory=lambda: ["tests", "confinement"])
+    model: str = "chat"
+    duration_ms: int = 420
 
-    async def evaluate(
+
+@dataclass
+class _FakeEvaluation:
+    policy_mode: str = "advisory"
+    judge_name: str | None = "review-judge"
+    verdict: _FakeVerdict | None = field(default_factory=_FakeVerdict)
+    auto_resolved: bool = False
+    audit_id: str | None = "DA-1"
+
+
+class _StubDecisionEngine:
+    def __init__(
         self,
         *,
-        card: dict[str, Any],
-        evidence_pack: dict[str, Any],
-        work_root: Path | None = None,
-    ) -> ValidityGateResult:
-        self.calls.append(
-            {"card_id": card["id"], "pack_id": evidence_pack["id"], "work_root": work_root}
+        ship_eval: _FakeEvaluation | None = None,
+        plan_eval: _FakeEvaluation | None = None,
+        triage_eval: _FakeEvaluation | None = None,
+    ) -> None:
+        self.ship_eval = ship_eval or _FakeEvaluation()
+        self.plan_eval = plan_eval or _FakeEvaluation(policy_mode="delegate", auto_resolved=True)
+        self.triage_eval = triage_eval
+        self.calls: list[Any] = []
+
+    async def evaluate(self, req: Any) -> _FakeEvaluation:
+        self.calls.append(req)
+        if getattr(req, "kind", "") == "board_triage" and self.triage_eval is not None:
+            return self.triage_eval
+        if getattr(req, "step_name", "") == "plan_review":
+            if getattr(req, "risk_level", "low") == "high":
+                return _FakeEvaluation(policy_mode="advisory", auto_resolved=False)
+            return self.plan_eval
+        return self.ship_eval
+
+    def to_validity_dict(self, evaluation: _FakeEvaluation) -> dict[str, Any]:
+        v = evaluation.verdict
+        raw = v.decision if v else "escalate_human"
+        mapped = (
+            "approve" if raw == "approve" else ("revise" if raw == "revise" else "needs_principal")
         )
-        return self.result
+        return {
+            "verdict": mapped,
+            "confidence": v.confidence if v else "low",
+            "reasoning": v.reason if v else "",
+            "checks": list(v.checks) if v else [],
+            "model": v.model if v else "",
+            "duration_ms": v.duration_ms if v else 0,
+            "shadow_mode": evaluation.policy_mode != "delegate",
+            "auto_approved": evaluation.auto_resolved,
+        }
 
 
 def _make_board(
     tmp_path: Path,
     *,
-    validity_gate_enabled: bool = True,
-    auto_approve_low_risk: bool = False,
-    validity_result: ValidityGateResult | None = None,
+    decision_engine: Any = None,
+    use_default_engine: bool = True,
+    workflows: Any = None,
+    max_attempts: int = 3,
+    infra_retry_max: int = 3,
 ) -> tuple[BoardService, InMemoryBoardDb, _FakeInforms, list[str]]:
     cfg = GatewayConfig(
         board=BoardConfig(
             local_work_root=tmp_path / "local-work",
             cloud_work_root=tmp_path / "cloud-work",
             high_priority_threshold=200,
-            max_attempts=3,
-            validity_gate=ValidityGateConfig(
-                enabled=validity_gate_enabled,
-                auto_approve_low_risk=auto_approve_low_risk,
-            ),
+            max_attempts=max_attempts,
+            infra_retry_max=infra_retry_max,
         )
     )
     db = InMemoryBoardDb()
@@ -375,25 +477,19 @@ def _make_board(
     informs = _FakeInforms()
     bus = UiEventBus()
     wakes: list[str] = []
-    vg = _StubValidityGate(
-        validity_result
-        or ValidityGateResult(
-            verdict="approve",
-            confidence="high",
-            reasoning="Clean low-risk change.",
-            checks=["tests", "confinement"],
-            model="qwen3.8-flash-next",
-            duration_ms=420,
-            shadow_mode=not auto_approve_low_risk,
-        )
+    engine = (
+        decision_engine
+        if decision_engine is not None
+        else (_StubDecisionEngine() if use_default_engine else None)
     )
     board = BoardService(
         cfg,
         db,
         informs=cast(Any, informs),
+        workflows=workflows,
         event_bus=bus,
         on_wake_dispatcher=lambda: wakes.append("wake"),
-        validity_gate=cast(Any, vg),
+        decision_engine=engine,
     )
     return board, db, informs, wakes
 
@@ -855,6 +951,15 @@ async def test_board_database_mixin_sql_has_zero_legacy_lane_runner_columns() ->
     assert "stage_routes" in _BOARD_CARD_COLS
     assert "revision_count" in _BOARD_CARD_COLS
     assert "revisions_json" in _BOARD_CARD_COLS
+    assert "error_class" in _BOARD_CARD_COLS
+    assert "error_detail" in _BOARD_CARD_COLS
+    assert "infra_retry_count" in _BOARD_CARD_COLS
+    assert "backoff_until" in _BOARD_CARD_COLS
+    assert "stage_started_at" in _BOARD_CARD_COLS
+    assert "dagu_pipeline_run_id" in _BOARD_CARD_COLS
+    assert "dagu_hitl_step" in _BOARD_CARD_COLS
+    assert "dagu_hitl_attempt_id" in _BOARD_CARD_COLS
+    assert "merged_from_ids" in _BOARD_CARD_COLS
     assert " lane," not in _BOARD_CARD_COLS and " runner," not in _BOARD_CARD_COLS
     assert "lane" not in _BOARD_CARD_UPDATABLE_COLS
     assert "runner" not in _BOARD_CARD_UPDATABLE_COLS
@@ -941,3 +1046,464 @@ async def test_board_database_mixin_sql_has_zero_legacy_lane_runner_columns() ->
     assert "revisions_json = $" in joined
     with pytest.raises(ValueError, match="not updatable"):
         await mixin.update_board_card("WK-1", {"lane": "CLOUD"})
+
+
+@pytest.mark.asyncio
+async def test_six_class_error_routing_and_quiet_notifications(tmp_path: Path) -> None:
+    board, db, informs, _wakes = _make_board(
+        tmp_path, use_default_engine=False, max_attempts=3, infra_retry_max=3
+    )
+
+    # 1. infra_unavailable: exponential backoff [60, 180, 600] without burning attempt_count,
+    #    ZERO informs until terminal blocked on 4th failure.
+    c_infra = await board.create_card(
+        BoardCardCreateRequest(
+            title="Infra flake",
+            description="d",
+            privacy_scope="non_private",
+            status="backlog",
+        )
+    )
+    for expected_retry, expected_min_s in ((1, 50), (2, 170), (3, 590)):
+        await db.update_board_card(
+            c_infra["id"], {"status": "building", "active_dagu_run_id": f"r-inf-{expected_retry}"}
+        )
+        res = await board.complete_stage(
+            c_infra["id"],
+            BoardStageCompleteRequest(
+                stage="build",
+                lane="CLOUD",
+                dagu_run_id=f"r-inf-{expected_retry}",
+                outcome="fail",
+                error="headless-agy probe failed",
+                error_class="infra_unavailable",
+                error_detail="runner unavailable: socket refused",
+            ),
+        )
+        card_out = res["card"]
+        assert card_out["status"] == "planned"
+        assert card_out["attempt_count"] == 0  # code attempts untouched!
+        assert card_out["infra_retry_count"] == expected_retry
+        assert card_out["error_class"] == "infra_unavailable"
+        assert card_out["backoff_until"] is not None
+        delta_s = (
+            datetime.fromisoformat(card_out["backoff_until"]) - datetime.now(timezone.utc)
+        ).total_seconds()
+        assert delta_s >= expected_min_s
+        assert len(informs.created) == 0  # quiet!
+
+    # 4th infra_unavailable failure -> terminal blocked + single info/normal inform
+    await db.update_board_card(
+        c_infra["id"], {"status": "building", "active_dagu_run_id": "r-inf-4"}
+    )
+    res4 = await board.complete_stage(
+        c_infra["id"],
+        BoardStageCompleteRequest(
+            stage="build",
+            lane="CLOUD",
+            dagu_run_id="r-inf-4",
+            outcome="fail",
+            error="probe still down",
+            error_class="infra_unavailable",
+        ),
+    )
+    assert res4["card"]["status"] == "parked"
+    assert res4["card"]["park_reason"] == "blocked"
+    assert len(informs.created) == 1
+    assert informs.created[0]["tier"] == "info"
+    assert informs.created[0]["urgency"] == "normal"
+
+    # 2. verify_error: rewinds back to build (planned + plan_approved=True) with prove excerpt,
+    #    ZERO informs, and refuses re-running verify on unchanged build_commit_sha!
+    informs.created.clear()
+    c_ver = await board.create_card(
+        BoardCardCreateRequest(
+            title="Verify fail card",
+            description="d",
+            privacy_scope="non_private",
+            status="backlog",
+        )
+    )
+    prove_dir = tmp_path / "cloud-work" / c_ver["id"] / "evidence" / "1"
+    prove_dir.mkdir(parents=True)
+    (prove_dir / "lifeos-review-prove.txt").write_text(
+        "FAILED tests/unit/test_x.py::test_edge - AssertionError: expected 2",
+        encoding="utf-8",
+    )
+    await db.update_board_card(
+        c_ver["id"],
+        {
+            "status": "verifying",
+            "plan_id": "PL-v1",
+            "plan_approved": True,
+            "build_commit_sha": "sha-broken-1",
+            "active_dagu_run_id": "r-ver-1",
+        },
+    )
+    res_ver = await board.complete_stage(
+        c_ver["id"],
+        BoardStageCompleteRequest(
+            stage="verify",
+            lane="CLOUD",
+            dagu_run_id="r-ver-1",
+            outcome="fail",
+            error="pytest failed",
+            error_class="verify_error",
+        ),
+    )
+    assert res_ver["card"]["status"] == "planned"
+    assert res_ver["card"]["plan_approved"] is True
+    assert res_ver["card"]["attempt_count"] == 1
+    assert "AssertionError: expected 2" in res_ver["card"]["error_detail"]
+    assert res_ver["card"]["metadata"]["verify_fix_context"]["failed_commit_sha"] == "sha-broken-1"
+    assert len(informs.created) == 0
+
+    # Refuses verify authorization on unchanged build_commit_sha
+    await db.update_board_card(
+        c_ver["id"], {"status": "verifying", "active_dagu_run_id": "r-ver-2"}
+    )
+    with pytest.raises(BoardConflictError, match="unchanged build_commit_sha"):
+        await board.authorize_stage(
+            c_ver["id"],
+            BoardAuthorizeStageRequest(
+                stage="verify", lane="CLOUD", dagu_run_id="r-ver-2", token="sha-broken-1"
+            ),
+        )
+
+    # 3. policy_violation: immediate terminal blocked with 0 retries + 1 info/normal inform
+    c_pol = await board.create_card(
+        BoardCardCreateRequest(
+            title="Policy break",
+            description="d",
+            privacy_scope="private_required",
+            status="backlog",
+        )
+    )
+    await db.update_board_card(c_pol["id"], {"status": "building", "active_dagu_run_id": "r-pol-1"})
+    res_pol = await board.complete_stage(
+        c_pol["id"],
+        BoardStageCompleteRequest(
+            stage="build",
+            lane="LOCAL",
+            dagu_run_id="r-pol-1",
+            outcome="fail",
+            error="attempted secret access",
+            error_class="policy_violation",
+        ),
+    )
+    assert res_pol["card"]["status"] == "parked"
+    assert res_pol["card"]["park_reason"] == "blocked"
+    assert res_pol["card"]["attempt_count"] == 0
+    assert len(informs.created) == 1
+    assert informs.created[0]["tier"] == "info"
+    assert informs.created[0]["urgency"] == "normal"
+
+    # 4. unknown with optional DecisionEngine board_triage classifying as policy_violation
+    informs.created.clear()
+    triage_engine = _StubDecisionEngine(
+        triage_eval=_FakeEvaluation(
+            policy_mode="advisory",
+            verdict=_FakeVerdict(
+                decision="escalate_human",
+                confidence="high",
+                reason="Classified as policy_violation",
+                inputs={"error_class": "policy_violation"},
+            ),
+        )
+    )
+    board_t, db_t, informs_t, _ = _make_board(tmp_path, decision_engine=triage_engine)
+    c_unk = await board_t.create_card(
+        BoardCardCreateRequest(title="Unknown fail", description="d", status="backlog")
+    )
+    await db_t.update_board_card(
+        c_unk["id"], {"status": "planning", "active_dagu_run_id": "r-unk-1"}
+    )
+    res_unk = await board_t.complete_stage(
+        c_unk["id"],
+        BoardStageCompleteRequest(
+            stage="plan",
+            lane="LOCAL",
+            dagu_run_id="r-unk-1",
+            outcome="fail",
+            error="ambiguous failure",
+            error_class="unknown",
+        ),
+    )
+    assert res_unk["card"]["status"] == "parked"
+    assert res_unk["card"]["error_class"] == "policy_violation"
+    assert len(informs_t.created) == 1
+
+
+@pytest.mark.asyncio
+async def test_atomic_same_lane_merge_and_409_privacy_guard(tmp_path: Path) -> None:
+    board, db, _informs, _wakes = _make_board(tmp_path, use_default_engine=False)
+
+    src = await board.create_card(
+        BoardCardCreateRequest(
+            title="Source Idea",
+            description="Extra requirement details",
+            privacy_scope="non_private",
+            status="ideas",
+            priority=220,
+            risk_level="high",
+        )
+    )
+    tgt = await board.create_card(
+        BoardCardCreateRequest(
+            title="Target Idea",
+            description="Primary description",
+            privacy_scope="private_required",
+            status="ideas",
+            priority=100,
+            risk_level="low",
+        )
+    )
+
+    # Hard-refuse private_required -> non_private with 409 Conflict!
+    with pytest.raises(BoardConflictError, match="privacy boundary") as exc_priv:
+        await board.merge_cards(tgt["id"], src["id"])
+    assert exc_priv.value.status_code == 409
+
+    # Self-merge refused (409)
+    with pytest.raises(BoardConflictError):
+        await board.merge_cards(tgt["id"], tgt["id"])
+
+    # non_private -> private_required in same lane ('ideas') succeeds atomically
+    merged = await board.merge_cards(src["short_id"], tgt["short_id"])
+    assert merged["id"] == tgt["id"]
+    assert merged["priority"] == 220
+    assert merged["risk_level"] == "high"
+    assert f"## Merged from {src['short_id']}: Source Idea" in merged["description"]
+    assert "Extra requirement details" in merged["description"]
+    assert merged["merged_from_ids"] == [src["id"]]
+
+    # Source hard-deleted
+    with pytest.raises(BoardNotFoundError):
+        await board.get_card(src["id"])
+
+    # card_merged event recorded
+    events = await board.list_events(tgt["id"])
+    assert any(e["event_type"] == "card_merged" for e in events)
+
+    # Cross-lane merge (blocked vs someday) and active run merge refused with 409
+    c_blk = await board.create_card(
+        BoardCardCreateRequest(title="B", description="d", status="ideas")
+    )
+    c_som = await board.create_card(
+        BoardCardCreateRequest(title="S", description="d", status="ideas")
+    )
+    await board.park_card(c_blk["id"], BoardParkRequest(reason="blocked"))
+    await board.park_card(c_som["id"], BoardParkRequest(reason="someday"))
+    with pytest.raises(BoardConflictError, match="Same-lane"):
+        await board.merge_cards(c_blk["id"], c_som["id"])
+
+    # Same-lane blocked -> blocked succeeds
+    c_blk2 = await board.create_card(
+        BoardCardCreateRequest(title="B2", description="d2", status="ideas")
+    )
+    await board.park_card(c_blk2["id"], BoardParkRequest(reason="blocked"))
+    merged_blk = await board.merge_cards(c_blk2["id"], c_blk["id"])
+    assert c_blk2["id"] in merged_blk["merged_from_ids"]
+
+    # Active run refuses merge (409)
+    c_act = await board.create_card(
+        BoardCardCreateRequest(title="A", description="d", status="ideas")
+    )
+    await db.update_board_card(c_act["id"], {"active_dagu_run_id": "wb-live"})
+    with pytest.raises(BoardConflictError, match="active"):
+        await board.merge_cards(c_act["id"], tgt["id"])
+
+
+@pytest.mark.asyncio
+async def test_plan_artifact_symlink_containment_and_readonly_run_viewer(tmp_path: Path) -> None:
+    class _FakeRunWf:
+        async def get_dag_run(self, name: str, run_id: str) -> dict[str, Any]:
+            assert name == "build-cloud"
+            assert run_id == "wb-live-run"
+            return {
+                "statusLabel": "running",
+                "startedAt": "2026-12-24T12:00:00Z",
+                "nodes": [
+                    {
+                        "step": {"name": "build_code"},
+                        "statusLabel": "running",
+                        "startedAt": "2026-12-24T12:00:05Z",
+                    }
+                ],
+            }
+
+        async def get_step_log(
+            self,
+            name: str,
+            run_id: str,
+            step_name: str,
+            *,
+            tail: int | None = None,
+            stream: str | None = None,
+        ) -> dict[str, Any]:
+            if stream == "stderr":
+                return {"content": "warn: deprecation"}
+            return {"content": f"tail={tail} building ok"}
+
+    board, db, _informs, _wakes = _make_board(
+        tmp_path, use_default_engine=False, workflows=_FakeRunWf()
+    )
+    card = await board.create_card(
+        BoardCardCreateRequest(
+            title="Inspect artifacts",
+            description="d",
+            privacy_scope="non_private",
+            status="backlog",
+        )
+    )
+    cid = card["id"]
+    work_root = tmp_path / "cloud-work" / cid
+    (work_root / "plans").mkdir(parents=True)
+    (work_root / "evidence" / "1").mkdir(parents=True)
+    plan_file = work_root / "plans" / "PL-1234.json"
+    plan_file.write_text('{"goal": "Ship feature", "steps": ["a", "b"]}', encoding="utf-8")
+    (work_root / "evidence" / "1" / "lifeos-review-prove.txt").write_text(
+        "ALL PASS\n", encoding="utf-8"
+    )
+
+    outside = tmp_path / "secret.txt"
+    outside.write_text("TOP SECRET", encoding="utf-8")
+    (work_root / "evidence" / "1" / "leak.txt").symlink_to(outside)
+
+    await db.update_board_card(
+        cid,
+        {
+            "status": "building",
+            "plan_id": "PL-1234",
+            "active_dagu_dag": "build-cloud",
+            "active_dagu_run_id": "wb-live-run",
+            "metadata": {"plan_path": str(plan_file)},
+        },
+    )
+
+    plan_res = await board.get_card_plan(cid)
+    assert plan_res["plan_id"] == "PL-1234"
+    assert plan_res["plan"]["goal"] == "Ship feature"
+
+    artifacts = await board.list_card_artifacts(cid)
+    names = [a["name"] for a in artifacts]
+    assert "plans/PL-1234.json" in names
+    assert "evidence/1/lifeos-review-prove.txt" in names
+    assert "evidence/1/leak.txt" not in names  # symlinks excluded from listing!
+
+    read_ok = await board.read_card_artifact(cid, "evidence/1/lifeos-review-prove.txt")
+    assert read_ok["content"] == "ALL PASS\n"
+
+    # Symlink & traversal reads fail closed with 403
+    with pytest.raises(BoardForbiddenError):
+        await board.read_card_artifact(cid, "evidence/1/leak.txt")
+    with pytest.raises(BoardForbiddenError):
+        await board.read_card_artifact(cid, "../../secret.txt")
+
+    # Strictly read-only run viewer
+    run_view = await board.get_card_run(cid, tail=40)
+    assert run_view["dag_name"] == "build-cloud"
+    assert run_view["run_id"] == "wb-live-run"
+    assert run_view["status"] == "running"
+    assert "build-cloud/wb-live-run" in run_view["dagu_url"]
+    assert run_view["steps"][0]["stdout_tail"] == "tail=40 building ok"
+    assert run_view["steps"][0]["stderr_tail"] == "warn: deprecation"
+
+
+@pytest.mark.asyncio
+async def test_plan_stage_request_changes_and_signal_board_commands(tmp_path: Path) -> None:
+    pushed: list[dict[str, Any]] = []
+
+    class _HitlWf:
+        async def push_back_human_task(
+            self,
+            name: str,
+            run_id: str,
+            step_id: str,
+            *,
+            inputs: dict[str, Any] | None = None,
+            expected_iteration: int | None = None,
+        ) -> httpx.Response:
+            pushed.append(
+                {
+                    "name": name,
+                    "run_id": run_id,
+                    "step_id": step_id,
+                    "inputs": inputs,
+                    "expected_iteration": expected_iteration,
+                }
+            )
+            return httpx.Response(200, text="ok")
+
+    board, db, _informs, _wakes = _make_board(
+        tmp_path, use_default_engine=False, workflows=_HitlWf()
+    )
+    c1 = await board.create_card(
+        BoardCardCreateRequest(
+            title="Plan review card", description="d", risk_level="high", status="backlog"
+        )
+    )
+    await db.update_board_card(
+        c1["id"],
+        {
+            "status": "planned",
+            "plan_id": "PL-pr-1",
+            "plan_approved": False,
+            "dagu_pipeline_run_id": "wb-pipe-9",
+            "dagu_hitl_step": "plan_review",
+            "dagu_hitl_attempt_id": "att-9",
+            "metadata": {"dagu_hitl_iteration": 2},
+        },
+    )
+
+    # Plan-stage request_changes pushes back to Dagu and rewinds to backlog
+    updated = await board.request_changes(
+        c1["id"],
+        BoardRequestChangesRequest(feedback="Split migration into two steps"),
+    )
+    assert updated["status"] == "backlog"
+    assert updated["plan_approved"] is False
+    assert updated["dagu_hitl_step"] is None
+    assert len(pushed) == 1
+    assert pushed[0]["step_id"] == "plan_review"
+    assert pushed[0]["expected_iteration"] == 2
+    assert pushed[0]["inputs"]["PLAN_FEEDBACK"] == "Split migration into two steps"
+
+    # Signal slash commands: /board merge & /board changes (plan stage)
+    sent_msgs: list[str] = []
+
+    class _FakeChan:
+        async def send_message(self, text: str, **_kwargs: Any) -> None:
+            sent_msgs.append(text)
+
+    class _FakeRouter:
+        def __init__(self, b: BoardService) -> None:
+            self._board = b
+            self._channel = _FakeChan()
+
+        async def _log_system_event(self, _msg: str) -> None:
+            return None
+
+    router = _FakeRouter(board)
+    s_src = await board.create_card(
+        BoardCardCreateRequest(title="Dup", description="dup", status="ideas")
+    )
+    s_tgt = await board.create_card(
+        BoardCardCreateRequest(title="Main", description="main", status="ideas")
+    )
+    await handle_slash_command(
+        cast(Any, router),
+        f"/board merge {s_src['short_id']} {s_tgt['short_id']}",
+        [],
+    )
+    assert any("Merged" in m for m in sent_msgs)
+    assert s_src["id"] in (await board.get_card(s_tgt["id"]))["merged_from_ids"]
+
+    await db.update_board_card(c1["id"], {"status": "planned", "plan_approved": False})
+    await handle_slash_command(
+        cast(Any, router),
+        f"/board changes {c1['short_id']} Tighten scope",
+        [],
+    )
+    assert any("re-queued for plan" in m for m in sent_msgs)
+    assert (await board.get_card(c1["id"]))["status"] == "backlog"

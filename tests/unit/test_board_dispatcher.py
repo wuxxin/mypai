@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -10,16 +11,21 @@ import httpx
 import pytest
 
 from mypai.gateway.board import BoardService
-from mypai.gateway.board_dispatcher import BoardDispatcher
+from mypai.gateway.board_dispatcher import BoardDispatcher, _classify_dagu_run_state
 from mypai.gateway.board_schemas import (
     BoardCardCreateRequest,
     BoardParkRequest,
     BoardStageRoutes,
     StageRouteSpec,
 )
-from mypai.gateway.config import BoardConfig, GatewayConfig, ValidityGateConfig
+from mypai.gateway.config import BoardConfig, BoardStageTimeoutsConfig, GatewayConfig
 from mypai.gateway.events import UiEventBus
 from mypai.gateway.workflow import DaguWorkflowTrigger
+from mypai.http_clients import (
+    DAGU_STATUS_PARTIAL_SUCCESS,
+    DAGU_STATUS_REJECTED,
+    DAGU_STATUS_WAITING,
+)
 from tests.unit.test_board import InMemoryBoardDb
 
 
@@ -88,6 +94,7 @@ def _make_stack(
     tmp_path: Path,
     *,
     max_attempts: int = 3,
+    stage_grace_seconds: int = 120,
 ) -> tuple[BoardDispatcher, BoardService, InMemoryBoardDb, _FakeWorkflows]:
     cfg = GatewayConfig(
         board=BoardConfig(
@@ -99,7 +106,8 @@ def _make_stack(
             wip_cloud_building=3,
             wip_cloud_verifying=3,
             max_attempts=max_attempts,
-            validity_gate=ValidityGateConfig(enabled=False),
+            stage_timeouts=BoardStageTimeoutsConfig(plan=60, build=120, verify=60, ship=60),
+            stage_grace_seconds=stage_grace_seconds,
         )
     )
     db = InMemoryBoardDb()
@@ -617,3 +625,148 @@ async def test_manual_dagu_abort_reconciles_to_parked_without_auto_restart(tmp_p
     assert after2["park_reason"] == "someday"
     assert after2["resume_status"] == "planned"
     assert after2["attempt_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_null_run_id_stuck_card_and_wall_clock_staleness_reconciler(tmp_path: Path) -> None:
+    # Verified Dagu v2.31.1 numeric status codes
+    assert _classify_dagu_run_state({"status": DAGU_STATUS_WAITING})[0] == "active"
+    assert _classify_dagu_run_state({"status": DAGU_STATUS_REJECTED})[0] == "failed"
+    assert _classify_dagu_run_state({"status": DAGU_STATUS_PARTIAL_SUCCESS})[0] == "failed"
+
+    dispatcher, board, db, wf = _make_stack(tmp_path, max_attempts=3, stage_grace_seconds=30)
+    # Pause cloud queues so reconciled cards stay observable before immediate re-dispatch
+    wf.queues["plan-cloud"] = {"running": 3, "queued": 0, "total": 3, "max_concurrency": 3}
+    wf.queues["build-cloud"] = {"running": 3, "queued": 0, "total": 3, "max_concurrency": 3}
+
+    # 1. Card stuck in 'building' with active_dagu_run_id IS NULL -> reconciled back to 'planned'
+    c_orphan = await board.create_card(
+        BoardCardCreateRequest(
+            title="Orphaned build",
+            description="d",
+            privacy_scope="non_private",
+            status="backlog",
+        )
+    )
+    await db.update_board_card(
+        c_orphan["id"],
+        {
+            "status": "building",
+            "plan_id": "PL-1",
+            "plan_approved": True,
+            "active_dagu_run_id": None,
+            "active_dagu_dag": None,
+        },
+    )
+
+    # 2. Card in 'planning' with NULL run_id BUT future backoff_until -> skipped while in backoff
+    c_backoff = await board.create_card(
+        BoardCardCreateRequest(
+            title="Backoff card",
+            description="d",
+            privacy_scope="non_private",
+            status="backlog",
+        )
+    )
+    await db.update_board_card(
+        c_backoff["id"],
+        {
+            "status": "planning",
+            "active_dagu_run_id": None,
+            "backoff_until": datetime.now(timezone.utc) + timedelta(seconds=300),
+        },
+    )
+
+    # 3. Active Dagu run exceeding wall-clock timeout (build=120s + grace=30s = 150s) -> stopped & failed as timeout
+    c_stale = await board.create_card(
+        BoardCardCreateRequest(
+            title="Stale zombie build",
+            description="d",
+            privacy_scope="non_private",
+            status="backlog",
+        )
+    )
+    stale_started = (datetime.now(timezone.utc) - timedelta(seconds=400)).isoformat()
+    await db.update_board_card(
+        c_stale["id"],
+        {
+            "status": "building",
+            "plan_id": "PL-2",
+            "plan_approved": True,
+            "active_dagu_dag": "build-cloud",
+            "active_dagu_run_id": "wb-zombie-1",
+            "stage_started_at": datetime.now(timezone.utc) - timedelta(seconds=400),
+        },
+    )
+    wf.dag_runs[("build-cloud", "wb-zombie-1")] = {
+        "statusLabel": "running",
+        "status": 1,
+        "startedAt": stale_started,
+    }
+
+    # 4. Waiting human.task run (status=7) older than stage timeout MUST NOT be killed!
+    c_wait = await board.create_card(
+        BoardCardCreateRequest(
+            title="Waiting HITL card",
+            description="d",
+            privacy_scope="non_private",
+            status="backlog",
+        )
+    )
+    await db.update_board_card(
+        c_wait["id"],
+        {
+            "status": "planning",
+            "active_dagu_dag": "work-board-pipeline",
+            "active_dagu_run_id": "wb-wait-hitl",
+            "stage_started_at": datetime.now(timezone.utc) - timedelta(hours=2),
+        },
+    )
+    wf.dag_runs[("work-board-pipeline", "wb-wait-hitl")] = {
+        "statusLabel": "waiting",
+        "status": DAGU_STATUS_WAITING,
+        "startedAt": (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat(),
+    }
+
+    out = await dispatcher.tick()
+    assert out["reconciled"] == 2  # orphan + stale zombie (NOT backoff, NOT waiting HITL)
+
+    after_orphan = await board.get_card(c_orphan["id"])
+    assert after_orphan["status"] == "planned"
+    assert after_orphan["attempt_count"] == 1
+
+    after_backoff = await board.get_card(c_backoff["id"])
+    assert after_backoff["status"] == "planning"  # untouched during backoff!
+
+    after_stale = await board.get_card(c_stale["id"])
+    assert after_stale["status"] == "planned"
+    assert after_stale["error_class"] == "timeout"
+    assert ("build-cloud", "wb-zombie-1") in wf.stopped
+
+    after_wait = await board.get_card(c_wait["id"])
+    assert after_wait["status"] == "planning"
+    assert ("work-board-pipeline", "wb-wait-hitl") not in wf.stopped
+
+
+@pytest.mark.asyncio
+async def test_dispatch_pipeline_enqueues_root_work_board_pipeline(tmp_path: Path) -> None:
+    dispatcher, board, _db, wf = _make_stack(tmp_path)
+    card = await board.create_card(
+        BoardCardCreateRequest(
+            title="Pipeline card",
+            description="d",
+            privacy_scope="non_private",
+            status="backlog",
+        )
+    )
+    dispatched = await dispatcher.dispatch_pipeline(card)
+    assert dispatched is not None
+    assert dispatched["dag"] == "work-board-pipeline"
+    assert dispatched["dagu_pipeline_run_id"].startswith("wb-")
+    assert dispatched["params"]["CARD_ID"] == card["id"]
+    assert dispatched["params"]["PRIVACY_SCOPE"] == "non_private"
+    assert dispatched["params"]["PLAN_LANE"] == "CLOUD"
+    assert dispatched["params"]["BUILD_RUNNER"] == "agy"
+    assert wf.enqueued[-1]["name"] == "work-board-pipeline"
+    updated = await board.get_card(card["id"])
+    assert updated["dagu_pipeline_run_id"] == dispatched["dagu_pipeline_run_id"]

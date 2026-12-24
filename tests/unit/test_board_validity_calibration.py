@@ -17,7 +17,7 @@ from mypai.gateway.board_schemas import (
     BoardRequestChangesRequest,
     ValidityCalibrationResponse,
 )
-from mypai.gateway.config import BoardConfig, GatewayConfig, ValidityGateConfig
+from mypai.gateway.config import BoardConfig, GatewayConfig
 from mypai.gateway.ids import new_evidence_pack_id, new_plan_id
 from tests.unit.gateway_stubs import StubChatController
 from tests.unit.test_board import InMemoryBoardDb
@@ -82,7 +82,6 @@ def _make_board(tmp_path: Path) -> tuple[BoardService, CalibrationBoardDb, Gatew
         board=BoardConfig(
             local_work_root=tmp_path / "local-work",
             cloud_work_root=tmp_path / "cloud-work",
-            validity_gate=ValidityGateConfig(enabled=True, auto_approve_low_risk=False),
         ),
     )
     db = CalibrationBoardDb()

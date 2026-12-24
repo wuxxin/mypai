@@ -1,19 +1,25 @@
-"""Principal Work Board SoT engine: hybrid privacy_scope routing, revision loops & Validity Gate."""
+"""Principal Work Board SoT engine: hybrid privacy_scope routing, error routing, merge & DecisionEngine."""
 
 from __future__ import annotations
 
 import asyncio
-import inspect
+import importlib
 import json
 import logging
+import mimetypes
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
+from urllib.parse import quote
+
+from pydantic import BaseModel, Field
 
 from mypai.gateway.board_db import BoardDbProtocol
 from mypai.gateway.board_schemas import (
     DEFAULT_RUNNER_BY_LANE,
+    ERROR_CLASSES,
+    MERGEABLE_LANES,
     STAGE_EXPECTED_STATUS,
     BoardAuthorizeStageRequest,
     BoardCardCreateRequest,
@@ -30,6 +36,7 @@ from mypai.gateway.board_schemas import (
     BoardStage,
     BoardStageCompleteRequest,
     BoardStageRoutes,
+    ErrorClass,
     ValidityCalibrationEntry,
     ValidityCalibrationLowRiskStats,
     ValidityCalibrationResponse,
@@ -40,6 +47,7 @@ from mypai.gateway.board_schemas import (
     default_stage_routes,
     parse_revisions_json,
     parse_stage_routes,
+    parse_string_list_json,
     resolve_card_work_root_for_scope,
     serialize_board_card,
     serialize_board_event,
@@ -62,7 +70,6 @@ from mypai.gateway.ui_surface import (
     build_evidence_pack_surface,
     parse_ui_surface,
 )
-from mypai.gateway.validity_gate import ValidityGateEvaluator, can_auto_approve
 
 if TYPE_CHECKING:
     from mypai.gateway.channels.base import ChannelAdapter
@@ -70,6 +77,149 @@ if TYPE_CHECKING:
     from mypai.gateway.informs import InformService
 
 log = logging.getLogger(__name__)
+
+_MAX_ARTIFACT_READ_BYTES = 512 * 1024
+_MAX_PROVE_EXCERPT_CHARS = 3000
+_ALLOWED_ARTIFACT_SUBDIRS = frozenset({"plans", "evidence"})
+_ALLOWED_TOP_LEVEL_ARTIFACT_EXTS = frozenset({".json", ".txt", ".log", ".err", ".md"})
+
+
+class _FallbackDecisionRequest(BaseModel):
+    """Schema-identical fallback for DecisionRequest when decisions.py is not yet imported."""
+
+    kind: str
+    source: str
+    origin_type: str
+    risk_level: str = "normal"
+    presence_state: str = "active"
+    title: str = ""
+    summary: str = ""
+    dag_name: str | None = None
+    step_name: str | None = None
+    options: list[str] = Field(default_factory=list)
+    form_schema: dict[str, Any] | None = None
+    context_artifacts: dict[str, Any] = Field(default_factory=dict)
+    deterministic_checks: dict[str, Any] = Field(default_factory=dict)
+    target_entity_id: str | None = None
+
+
+def build_decision_request(**kwargs: Any) -> Any:
+    """Build ``mypai.gateway.decisions.DecisionRequest`` when available, else fallback model."""
+    try:
+        mod = importlib.import_module("mypai.gateway.decisions")
+        req_cls = getattr(mod, "DecisionRequest", None)
+        if req_cls is not None:
+            return req_cls(**kwargs)
+    except ImportError:
+        pass
+    return _FallbackDecisionRequest(**kwargs)
+
+
+def evaluation_to_validity_dict(
+    decision_engine: Any,
+    evaluation: Any,
+    *,
+    auto_approved_override: bool | None = None,
+) -> dict[str, Any]:
+    """Convert a ``DecisionEvaluation`` to a ``ValidityGateResult``-compatible dict."""
+    to_validity = getattr(decision_engine, "to_validity_dict", None)
+    if callable(to_validity):
+        raw = to_validity(evaluation)
+        if isinstance(raw, dict):
+            out = dict(raw)
+            if auto_approved_override is not None:
+                out["auto_approved"] = bool(auto_approved_override)
+            return out
+
+    verdict_obj = getattr(evaluation, "verdict", None)
+    raw_dec = str(getattr(verdict_obj, "decision", "escalate_human") or "escalate_human").lower()
+    if raw_dec == "approve":
+        mapped_verdict = "approve"
+    elif raw_dec == "revise":
+        mapped_verdict = "revise"
+    else:
+        mapped_verdict = "needs_principal"
+
+    raw_conf = str(getattr(verdict_obj, "confidence", "low") or "low").lower()
+    conf = raw_conf if raw_conf in ("high", "medium", "low") else "low"
+    policy_mode = str(getattr(evaluation, "policy_mode", "human_only") or "human_only").lower()
+    auto_resolved = (
+        bool(auto_approved_override)
+        if auto_approved_override is not None
+        else bool(getattr(evaluation, "auto_resolved", False))
+    )
+    return {
+        "verdict": mapped_verdict,
+        "confidence": conf,
+        "reasoning": str(getattr(verdict_obj, "reason", "") or ""),
+        "checks": [str(c) for c in (getattr(verdict_obj, "checks", None) or [])],
+        "model": str(getattr(verdict_obj, "model", "") or ""),
+        "duration_ms": max(0, int(getattr(verdict_obj, "duration_ms", 0) or 0)),
+        "shadow_mode": policy_mode != "delegate",
+        "auto_approved": auto_resolved,
+    }
+
+
+def _effective_merge_lane(card: dict[str, Any]) -> str:
+    """Resolve a card's merge lane ('ideas' | 'blocked' | 'someday' | other)."""
+    status = str(card.get("status") or "").strip().lower()
+    if status == "parked":
+        reason = str(card.get("park_reason") or "").strip().lower()
+        return reason or "parked"
+    return status
+
+
+def _validate_no_symlinks_under(base_dir: Path, target: Path) -> Path:
+    """Verify neither ``base_dir`` nor any path component down to ``target`` is a symlink."""
+    if base_dir.is_symlink():
+        raise BoardForbiddenError(f"Symlinked work root rejected: {base_dir}")
+    resolved_base = base_dir.resolve()
+    rel = target.relative_to(base_dir)
+    cursor = base_dir
+    for part in rel.parts:
+        if part in ("", ".", ".."):
+            raise BoardForbiddenError("Path traversal rejected")
+        cursor = cursor / part
+        if cursor.is_symlink():
+            raise BoardForbiddenError(f"Symlinked artifact path rejected: {rel.as_posix()}")
+    resolved_target = target.resolve()
+    if resolved_target == resolved_base or not resolved_target.is_relative_to(resolved_base):
+        raise BoardForbiddenError("Artifact path escapes work root")
+    return resolved_target
+
+
+def _resolve_contained_relpath(base_dir: Path, rel_path: str) -> Path:
+    """Resolve a relative artifact path strictly inside ``base_dir`` with zero symlink hops."""
+    if "\x00" in rel_path or "\\" in rel_path:
+        raise BoardForbiddenError("Invalid artifact path")
+    cleaned = rel_path.strip().lstrip("/")
+    if not cleaned:
+        raise BoardForbiddenError("Artifact name is required")
+    parts = Path(cleaned).parts
+    if not parts or any(p in ("", ".", "..") for p in parts):
+        raise BoardForbiddenError("Path traversal rejected")
+    if parts[0] not in _ALLOWED_ARTIFACT_SUBDIRS:
+        if len(parts) != 1 or Path(parts[0]).suffix.lower() not in _ALLOWED_TOP_LEVEL_ARTIFACT_EXTS:
+            raise BoardForbiddenError(f"Artifact path {cleaned!r} is outside allowed directories")
+    candidate = base_dir / Path(*parts)
+    return _validate_no_symlinks_under(base_dir, candidate)
+
+
+def _artifact_kind_for(rel_posix: str) -> str:
+    lower = rel_posix.lower()
+    name = Path(lower).name
+    if lower.startswith("plans/"):
+        return "plan"
+    if name == "diff.html":
+        return "diff"
+    if name == "lifeos-review-prove.txt":
+        return "prove_log"
+    if lower.startswith("evidence/"):
+        return "evidence"
+    if name == "card-spec.json":
+        return "spec"
+    return "log"
+
 
 _APPROVE_REACTIONS = frozenset({"👍", "👍🏻", "👍🏼", "👍🏽", "👍🏾", "👍🏿", "✅"})
 _REJECT_REACTIONS = frozenset({"👎", "👎🏻", "👎🏼", "👎🏽", "👎🏾", "👎🏿", "❌"})
@@ -247,9 +397,9 @@ def _build_plan_approval_surface_dict(card: dict[str, Any]) -> dict[str, Any]:
         ("Build Route", f"{routes.build.lane}/{routes.build.runner}"),
         ("Priority", str(card.get("priority", 100))),
     ]
-    plan_file_path = str(meta.get("plan_file_path") or meta.get("plan_path") or "").strip()
-    if plan_file_path:
-        metadata_rows.append(("Plan File", plan_file_path))
+    plan_path = str(meta.get("plan_path") or "").strip()
+    if plan_path:
+        metadata_rows.append(("Plan File", plan_path))
 
     surface = build_evidence_pack_surface(
         surface_id=f"board-plan-{card_short}",
@@ -268,7 +418,7 @@ def _build_plan_approval_surface_dict(card: dict[str, Any]) -> dict[str, Any]:
 
 
 class BoardService:
-    """Principal Work Board state engine, internal stage guardrails, revision loops & Validity Gate."""
+    """Principal Work Board state engine, error router, merge, artifact/run readers & DecisionEngine."""
 
     def __init__(
         self,
@@ -280,7 +430,8 @@ class BoardService:
         workflows: Any = None,
         event_bus: UiEventBus | None = None,
         on_wake_dispatcher: Callable[[], Any] | None = None,
-        validity_gate: ValidityGateEvaluator | None = None,
+        decision_engine: Any | None = None,
+        presence: Any | None = None,
     ) -> None:
         self._cfg = config
         self._db: BoardDbProtocol = db
@@ -289,10 +440,24 @@ class BoardService:
         self._workflows = workflows
         self._event_bus = event_bus
         self._on_wake_dispatcher = on_wake_dispatcher
-        self._validity_gate = validity_gate
-        if self._validity_gate is None and config.board.validity_gate.enabled:
-            self._validity_gate = ValidityGateEvaluator(config)
+        self._decision_engine = decision_engine
+        self._presence = presence
         self._bg_tasks: set[asyncio.Task[Any]] = set()
+
+    def _current_presence_state(self) -> str:
+        if self._presence is not None:
+            snap_fn = getattr(self._presence, "snapshot", None)
+            if callable(snap_fn):
+                try:
+                    snap = snap_fn()
+                    if isinstance(snap, dict):
+                        if snap.get("manual_dnd") or snap.get("burst_dnd"):
+                            return "dnd"
+                        if snap.get("desktop_afk") or snap.get("state") == "afk":
+                            return "afk"
+                except Exception:
+                    pass
+        return "active"
 
     def set_wake_dispatcher(self, callback: Callable[[], Any] | None) -> None:
         """Register the JIT BoardDispatcher wake hook."""
@@ -360,6 +525,8 @@ class BoardService:
         actor: str,
         event_type: str,
         payload: dict[str, Any] | None = None,
+        stage: str | None = None,
+        error_class: str | None = None,
     ) -> None:
         try:
             await self._db.insert_board_event(
@@ -367,7 +534,21 @@ class BoardService:
                 actor=actor,
                 event_type=event_type,
                 payload=payload or {},
+                stage=stage,
+                error_class=error_class,
             )
+        except TypeError:
+            try:
+                await self._db.insert_board_event(
+                    card_id=card_id,
+                    actor=actor,
+                    event_type=event_type,
+                    payload=payload or {},
+                )
+            except Exception:
+                log.debug(
+                    "Could not insert board event %s for %s", event_type, card_id, exc_info=True
+                )
         except Exception:
             log.debug("Could not insert board event %s for %s", event_type, card_id, exc_info=True)
 
@@ -426,27 +607,6 @@ class BoardService:
                 exc,
             )
 
-    async def _call_create_inform(
-        self,
-        *,
-        urgency: Literal["low", "normal", "urgent"] | None = None,
-        **kwargs: Any,
-    ) -> dict[str, Any] | None:
-        if self._informs is None:
-            return None
-        fn = self._informs.create_inform
-        if urgency is not None:
-            try:
-                sig = inspect.signature(fn)
-                has_varkw = any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-                )
-                if "urgency" in sig.parameters or has_varkw:
-                    kwargs["urgency"] = urgency
-            except (TypeError, ValueError):
-                pass
-        return await fn(**kwargs)
-
     async def _send_board_gate_inform(
         self,
         card: dict[str, Any],
@@ -455,6 +615,9 @@ class BoardService:
         ui_surface: dict[str, Any] | None = None,
         extra_fields: list[tuple[str, str]] | None = None,
         validity_result: ValidityGateResult | None = None,
+        error_class: str | None = None,
+        error_detail: str | None = None,
+        stage: str | None = None,
     ) -> dict[str, Any] | None:
         if self._informs is None:
             return None
@@ -464,7 +627,7 @@ class BoardService:
         scope = _card_privacy_scope(card)
         title_text = str(card.get("title") or "").strip()
         meta = dict(card.get("metadata") or {})
-        plan_file_path = str(meta.get("plan_file_path") or meta.get("plan_path") or "").strip()
+        plan_path = str(meta.get("plan_path") or "").strip()
 
         inform_tier: Literal["info", "work_complete", "alert"] = "info"
         inform_urgency: Literal["low", "normal", "urgent"] = "normal"
@@ -474,15 +637,22 @@ class BoardService:
             "board_gate": gate,
             "privacy_scope": scope,
         }
-        if plan_file_path:
-            inform_meta["plan_file_path"] = plan_file_path
+        if plan_path:
+            inform_meta["plan_file_path"] = plan_path
 
         if gate == "plan_approval":
             inform_title = f"Needs Plan OK · {card_short}"
+            advisory = meta.get("plan_review_advisory")
+            advisory_line = ""
+            if isinstance(advisory, dict) and advisory.get("reason"):
+                advisory_line = (
+                    f"\nReview Judge ({advisory.get('decision', 'escalate_human')}): "
+                    f"{str(advisory.get('reason'))[:220]}"
+                )
             body = (
                 f"**{title_text}**\n"
-                f"High-risk plan `{short_handle(str(card.get('plan_id') or ''))}` is ready.\n"
-                f"React 👍 to approve build, 👎 to park, or run `/board ok {card_short}`."
+                f"Plan `{short_handle(str(card.get('plan_id') or ''))}` is ready for review.\n"
+                f"React 👍 to approve build, 👎 to park, or run `/board ok {card_short}`.{advisory_line}"
             )
             surface = ui_surface or _build_plan_approval_surface_dict(card)
             fields = [
@@ -491,17 +661,17 @@ class BoardService:
                 ("Risk", str(card.get("risk_level") or "high")),
                 *(extra_fields or []),
             ]
-            if plan_file_path:
-                fields.append(("Plan File", plan_file_path))
+            if plan_path:
+                fields.append(("Plan File", plan_path))
             render_preview = True
             idem_key = f"board:plan_approval:{card_id}:{card.get('plan_id') or 'plan'}"
         elif gate == "review_ship":
             inform_title = f"Review Ready · {card_short}"
             validity_line = ""
             if validity_result is not None:
-                mode_tag = "shadow" if validity_result.shadow_mode else "active"
+                mode_tag = "advisory" if validity_result.shadow_mode else "delegate"
                 validity_line = (
-                    f"\nValidity Gate ({mode_tag}): `{validity_result.verdict}` "
+                    f"\nReview Judge ({mode_tag}): `{validity_result.verdict}` "
                     f"({validity_result.confidence}) — {validity_result.reasoning[:200]}"
                 )
             body = (
@@ -529,7 +699,7 @@ class BoardService:
             )
             body = (
                 f"**{title_text}**\n"
-                f"Local LifeOS Validity Gate auto-approved low-risk card (`{card_short}`) "
+                f"DecisionEngine auto-approved low-risk card (`{card_short}`) "
                 f"for `ship-serial`.\n{reason}"
             )
             surface = ui_surface
@@ -545,6 +715,35 @@ class BoardService:
             interaction_mode = "none"
             idem_key = (
                 f"board:validity_auto_approved:{card_id}:{card.get('latest_evidence_id') or 'rev'}"
+            )
+        elif gate == "card_blocked":
+            inform_title = f"Blocked · {card_short}"
+            err_cls = str(error_class or card.get("error_class") or "unknown")
+            detail_snippet = str(
+                error_detail or card.get("error_detail") or card.get("last_error") or ""
+            ).strip()[:400]
+            stage_lbl = stage or "stage"
+            body = (
+                f"**{title_text}**\n"
+                f"Card parked `blocked` during `{stage_lbl}` (`{err_cls}`).\n"
+                f"{detail_snippet or 'Inspect run logs and resume when resolved.'}"
+            )
+            surface = None
+            fields = [
+                ("Card", card_short),
+                ("Stage", stage_lbl),
+                ("Error Class", err_cls),
+                ("Attempts", str(card.get("attempt_count", 0))),
+                *(extra_fields or []),
+            ]
+            render_preview = False
+            inform_tier = "info"
+            inform_urgency = "normal"
+            interaction_mode = "none"
+            inform_meta["error_class"] = err_cls
+            idem_key = (
+                f"board:blocked:{card_id}:{stage_lbl}:{card.get('attempt_count', 0)}:"
+                f"{card.get('infra_retry_count', 0)}:{err_cls}"
             )
         elif gate == "idea_promote":
             inform_title = f"High-Priority Idea · {card_short}"
@@ -566,12 +765,12 @@ class BoardService:
             return None
 
         try:
-            return await self._call_create_inform(
-                urgency=inform_urgency,
+            return await self._informs.create_inform(
                 title=inform_title,
                 body=body,
                 fields=fields,
                 tier=inform_tier,
+                urgency=inform_urgency,
                 interaction_mode=interaction_mode,
                 ui_surface=surface,
                 render_preview_card=render_preview,
@@ -581,7 +780,7 @@ class BoardService:
             )
         except Exception:
             log.warning(
-                "Failed to send interactive board inform (%s) for %s",
+                "Failed to send board inform (%s) for %s",
                 gate,
                 card_id,
                 exc_info=True,
@@ -831,11 +1030,77 @@ class BoardService:
         self._wake_dispatcher()
         return serialize_board_card(updated)
 
+    async def _forward_hitl_complete(
+        self,
+        row: dict[str, Any],
+        *,
+        inputs: dict[str, Any],
+    ) -> bool:
+        """Forward a human decision to Dagu ``human.task`` complete when linked to a pipeline run."""
+        pipeline_run_id = str(row.get("dagu_pipeline_run_id") or "").strip()
+        hitl_step = str(row.get("dagu_hitl_step") or "").strip()
+        if not pipeline_run_id or not hitl_step or self._workflows is None:
+            return False
+        complete_fn = getattr(self._workflows, "complete_human_task", None)
+        if not callable(complete_fn):
+            return False
+        resp = await complete_fn("work-board-pipeline", pipeline_run_id, hitl_step, inputs=inputs)
+        status_code = int(getattr(resp, "status_code", 200))
+        if status_code == 409:
+            raise BoardConflictError(
+                f"Dagu HITL step {hitl_step!r} on {pipeline_run_id} was already resolved (HTTP 409)"
+            )
+        if status_code >= 400:
+            detail = str(getattr(resp, "text", "") or "").strip()[:240]
+            raise BoardConflictError(
+                f"Dagu HITL complete failed for {hitl_step!r} (HTTP {status_code}): {detail}"
+            )
+        return True
+
+    async def _forward_hitl_push_back(
+        self,
+        row: dict[str, Any],
+        *,
+        inputs: dict[str, Any],
+    ) -> bool:
+        """Forward a push-back rewind to Dagu ``human.task`` push-back with optimistic iteration check."""
+        pipeline_run_id = str(row.get("dagu_pipeline_run_id") or "").strip()
+        hitl_step = str(row.get("dagu_hitl_step") or "").strip()
+        if not pipeline_run_id or not hitl_step or self._workflows is None:
+            return False
+        push_back_fn = getattr(self._workflows, "push_back_human_task", None)
+        if not callable(push_back_fn):
+            return False
+        meta = dict(row.get("metadata") or {})
+        raw_iter = meta.get("dagu_hitl_iteration")
+        expected_iteration = (
+            int(raw_iter) if isinstance(raw_iter, int) and not isinstance(raw_iter, bool) else None
+        )
+        resp = await push_back_fn(
+            "work-board-pipeline",
+            pipeline_run_id,
+            hitl_step,
+            inputs=inputs,
+            expected_iteration=expected_iteration,
+        )
+        status_code = int(getattr(resp, "status_code", 200))
+        if status_code == 409:
+            raise BoardConflictError(
+                f"Dagu HITL step {hitl_step!r} on {pipeline_run_id} has stale iteration or was already resolved (HTTP 409)"
+            )
+        if status_code >= 400:
+            detail = str(getattr(resp, "text", "") or "").strip()[:240]
+            raise BoardConflictError(
+                f"Dagu HITL push-back failed for {hitl_step!r} (HTTP {status_code}): {detail}"
+            )
+        return True
+
     async def approve_plan(
         self,
         handle_or_id: str,
         *,
         actor: str = "principal",
+        skip_dagu_callback: bool = False,
     ) -> dict[str, Any]:
         row = await self._resolve_card_row(handle_or_id)
         card_id = str(row["id"])
@@ -850,9 +1115,20 @@ class BoardService:
         if bool(row.get("plan_approved")):
             return serialize_board_card(row)
 
+        if not skip_dagu_callback:
+            await self._forward_hitl_complete(
+                row,
+                inputs={"approved": True, "note": f"Plan approved by {actor}"},
+            )
+
         updated = await self._db.update_board_card(
             card_id,
-            {"plan_approved": True, "last_error": None},
+            {
+                "plan_approved": True,
+                "last_error": None,
+                "dagu_hitl_step": None,
+                "dagu_hitl_attempt_id": None,
+            },
         )
         if updated is None:
             raise BoardNotFoundError(f"Work Board card not found: {card_id}")
@@ -861,6 +1137,7 @@ class BoardService:
             card_id,
             actor=actor,
             event_type="plan_approved",
+            stage="plan",
             payload={"plan_id": updated.get("plan_id")},
         )
         self._publish(
@@ -902,6 +1179,7 @@ class BoardService:
         handle_or_id: str,
         *,
         actor: str = "principal",
+        skip_dagu_callback: bool = False,
     ) -> dict[str, Any]:
         row = await self._resolve_card_row(handle_or_id)
         card_id = str(row["id"])
@@ -912,12 +1190,24 @@ class BoardService:
             )
 
         approval_id = new_approval_id()
+        if not skip_dagu_callback:
+            await self._forward_hitl_complete(
+                row,
+                inputs={
+                    "approved": True,
+                    "approval_id": approval_id,
+                    "note": f"Ship approved by {actor}",
+                },
+            )
+
         updated = await self._db.update_board_card(
             card_id,
             {
                 "status": "approved_to_ship",
                 "approval_id": approval_id,
                 "last_error": None,
+                "dagu_hitl_step": None,
+                "dagu_hitl_attempt_id": None,
             },
         )
         if updated is None:
@@ -929,6 +1219,7 @@ class BoardService:
             card_id,
             actor=actor,
             event_type="approved_to_ship",
+            stage="ship",
             payload={
                 "approval_id": approval_id,
                 "build_commit_sha": updated.get("build_commit_sha"),
@@ -952,14 +1243,17 @@ class BoardService:
         req: BoardRequestChangesRequest,
         *,
         actor: str = "principal",
+        skip_dagu_callback: bool = False,
     ) -> dict[str, Any]:
-        """Structured Principal revision/extension loop (adjust | extend | replan)."""
+        """Structured Principal revision/extension loop on ``planned`` or ``review`` cards."""
         row = await self._resolve_card_row(handle_or_id)
         card_id = str(row["id"])
         card_short = short_handle(card_id)
-        if row["status"] != "review":
+        current_status = str(row["status"])
+        if current_status not in ("review", "planned"):
             raise BoardConflictError(
-                f"Card {card_short} must be in 'review' to request changes (currently {row['status']!r})"
+                f"Card {card_short} must be in 'planned' or 'review' to request changes "
+                f"(currently {current_status!r})"
             )
 
         revisions = parse_revisions_json(row.get("revisions_json"))
@@ -969,10 +1263,22 @@ class BoardService:
         next_status: str
         next_plan_approved: bool
 
-        if req.kind == "adjust":
+        if current_status == "planned":
+            target_stage = "plan"
+            next_status = "backlog"
+            next_plan_approved = False
+            hitl_inputs: dict[str, Any] = {
+                "feedback": req.feedback,
+                "PLAN_FEEDBACK": req.feedback,
+            }
+        elif req.kind == "adjust":
             target_stage = "build"
             next_status = "planned"
             next_plan_approved = True
+            hitl_inputs = {
+                "feedback": req.feedback,
+                "REVIEW_FEEDBACK": req.feedback,
+            }
         elif req.kind == "extend":
             if req.skip_replan:
                 target_stage = "build"
@@ -982,11 +1288,22 @@ class BoardService:
                 target_stage = "plan"
                 next_status = "backlog"
                 next_plan_approved = False
+            hitl_inputs = {
+                "feedback": req.feedback,
+                "REVIEW_FEEDBACK": req.feedback,
+            }
         else:
             # req.kind == "replan"
             target_stage = "plan"
             next_status = "backlog"
             next_plan_approved = False
+            hitl_inputs = {
+                "feedback": req.feedback,
+                "REVIEW_FEEDBACK": req.feedback,
+            }
+
+        if not skip_dagu_callback:
+            await self._forward_hitl_push_back(row, inputs=hitl_inputs)
 
         entry = BoardRevisionEntry(
             revision_no=next_revision_no,
@@ -1008,20 +1325,28 @@ class BoardService:
                 "kind": req.kind,
                 "revision_no": next_revision_no,
                 "feedback": req.feedback,
+                "from_status": current_status,
             }
         )
         meta["latest_feedback"] = req.feedback
         meta["latest_revision"] = entry_dict
         meta["feedback_history"] = history[-20:]
+        meta.pop("dagu_hitl_iteration", None)
 
         updates: dict[str, Any] = {
             "status": next_status,
             "plan_approved": next_plan_approved,
             "approval_id": None,
             "attempt_count": 0,
+            "infra_retry_count": 0,
+            "backoff_until": None,
+            "dagu_hitl_step": None,
+            "dagu_hitl_attempt_id": None,
             "revision_count": next_revision_no,
             "revisions_json": revisions,
             "last_error": None,
+            "error_class": None,
+            "error_detail": "",
             "metadata": meta,
         }
 
@@ -1029,19 +1354,22 @@ class BoardService:
         if updated is None:
             raise BoardNotFoundError(f"Work Board card not found: {card_id}")
 
-        outcome_map: dict[str, BoardPrincipalOutcome] = {
-            "adjust": "adjusted",
-            "extend": "extended",
-            "replan": "replanned",
-        }
-        await self._stamp_review_outcome(row, outcome_map[req.kind])
+        if current_status == "review":
+            outcome_map: dict[str, BoardPrincipalOutcome] = {
+                "adjust": "adjusted",
+                "extend": "extended",
+                "replan": "replanned",
+            }
+            await self._stamp_review_outcome(row, outcome_map[req.kind])
 
         await self._record_event(
             card_id,
             actor=actor,
             event_type="changes_requested",
+            stage=target_stage,
             payload={
                 "kind": req.kind,
+                "from_status": current_status,
                 "revision_no": next_revision_no,
                 "target_stage": target_stage,
                 "skip_replan": bool(req.skip_replan),
@@ -1213,7 +1541,12 @@ class BoardService:
                 "park_reason": None,
                 "resume_status": None,
                 "last_error": None,
+                "error_class": None,
+                "error_detail": "",
                 "attempt_count": 0,
+                "infra_retry_count": 0,
+                "backoff_until": None,
+                "stage_started_at": None,
             },
         )
         if updated is None:
@@ -1318,6 +1651,440 @@ class BoardService:
         )
         self._wake_dispatcher()
         return serialize_board_card(updated)
+
+    async def merge_cards(
+        self,
+        source_handle_or_id: str,
+        target_handle_or_id: str,
+        *,
+        actor: str = "principal",
+    ) -> dict[str, Any]:
+        """Atomically merge ``source`` into ``target`` within the same non-active lane.
+
+        Hard-refuses ``private_required -> non_private`` merges, cross-lane merges,
+        non-mergeable statuses, self-merges, and active Dagu runs with HTTP 409 Conflict.
+        """
+        source = await self._resolve_card_row(source_handle_or_id)
+        target = await self._resolve_card_row(target_handle_or_id)
+        source_id = str(source["id"])
+        target_id = str(target["id"])
+        source_short = short_handle(source_id)
+        target_short = short_handle(target_id)
+
+        if source_id == target_id:
+            raise BoardConflictError(f"Cannot merge card {source_short} into itself")
+
+        if source.get("active_dagu_run_id") is not None:
+            raise BoardConflictError(
+                f"Cannot merge {source_short} while run {source['active_dagu_run_id']} is active"
+            )
+        if target.get("active_dagu_run_id") is not None:
+            raise BoardConflictError(
+                f"Cannot merge into {target_short} while run {target['active_dagu_run_id']} is active"
+            )
+
+        source_lane = _effective_merge_lane(source)
+        target_lane = _effective_merge_lane(target)
+        if source_lane not in MERGEABLE_LANES or target_lane not in MERGEABLE_LANES:
+            allowed = ", ".join(sorted(MERGEABLE_LANES))
+            raise BoardConflictError(
+                f"Cards must be in a mergeable lane ({allowed}); "
+                f"got {source_short}={source_lane!r}, {target_short}={target_lane!r}"
+            )
+        if source_lane != target_lane:
+            raise BoardConflictError(
+                f"Same-lane merge required: {source_short} is in {source_lane!r}, "
+                f"{target_short} is in {target_lane!r}"
+            )
+
+        source_scope = _card_privacy_scope(source)
+        target_scope = _card_privacy_scope(target)
+        if source_scope == "private_required" and target_scope == "non_private":
+            raise BoardConflictError(
+                f"Refused to merge private_required card {source_short} into "
+                f"non_private card {target_short} (privacy boundary violation)"
+            )
+
+        merged_description = (
+            f"{str(target.get('description') or '').rstrip()}\n\n"
+            f"## Merged from {source_short}: {source['title']}\n\n"
+            f"{str(source.get('description') or '').strip()}"
+        )
+        merged_priority = max(int(target.get("priority", 100)), int(source.get("priority", 100)))
+        merged_risk: BoardRiskLevel = (
+            "high"
+            if (target.get("risk_level") == "high" or source.get("risk_level") == "high")
+            else "low"
+        )
+        existing_merged = parse_string_list_json(target.get("merged_from_ids"))
+        if source_id not in existing_merged:
+            existing_merged.append(source_id)
+
+        target_updates: dict[str, Any] = {
+            "description": merged_description,
+            "priority": merged_priority,
+            "risk_level": merged_risk,
+            "merged_from_ids": existing_merged,
+        }
+        event_payload = {
+            "source_id": source_id,
+            "source_short_id": source_short,
+            "source_title": source["title"],
+            "lane": target_lane,
+            "merged_priority": merged_priority,
+            "merged_risk_level": merged_risk,
+        }
+
+        atomic_fn = getattr(self._db, "merge_board_cards_atomic", None)
+        if callable(atomic_fn):
+            updated = await atomic_fn(
+                source_id=source_id,
+                target_id=target_id,
+                target_updates=target_updates,
+                actor=actor,
+                event_payload=event_payload,
+            )
+            if updated is None:
+                raise BoardNotFoundError(f"Work Board card not found: {target_id}")
+        else:
+            updated = await self._db.update_board_card(target_id, target_updates)
+            if updated is None:
+                raise BoardNotFoundError(f"Work Board card not found: {target_id}")
+            await self._record_event(
+                target_id,
+                actor=actor,
+                event_type="card_merged",
+                payload=event_payload,
+            )
+            await self._db.delete_board_card(source_id)
+
+        self._publish(
+            {
+                "action": "merged",
+                "card_id": target_id,
+                "source_id": source_id,
+                "status": updated["status"],
+                "privacy_scope": updated["privacy_scope"],
+            }
+        )
+        return serialize_board_card(updated)
+
+    async def get_card_plan(self, handle_or_id: str) -> dict[str, Any]:
+        """Read the structured ``PL-*.json`` plan artifact with strict symlink-free containment."""
+        row = await self._resolve_card_row(handle_or_id)
+        card_id = str(row["id"])
+        scope = _card_privacy_scope(row)
+        work_root = self.resolve_work_root(scope, card_id)
+        meta = dict(row.get("metadata") or {})
+        plan_id = str(row.get("plan_id") or "").strip() or None
+        plan_summary = str(meta.get("plan_summary") or "").strip()
+        raw_plan_path = str(meta.get("plan_path") or "").strip() or None
+
+        candidate: Path | None = None
+        if raw_plan_path:
+            raw_p = Path(raw_plan_path)
+            if raw_p.is_absolute():
+                if not raw_p.is_relative_to(work_root):
+                    raise BoardForbiddenError("Registered plan_path escapes card work_root")
+                candidate = _validate_no_symlinks_under(work_root, raw_p)
+            else:
+                candidate = _resolve_contained_relpath(work_root, raw_plan_path)
+        elif plan_id:
+            candidate = _resolve_contained_relpath(work_root, f"plans/{plan_id}.json")
+
+        plan_doc: dict[str, Any] | None = None
+        resolved_path_str: str | None = raw_plan_path
+        if candidate is not None and candidate.is_file():
+            resolved_path_str = str(candidate)
+            try:
+                parsed = json.loads(candidate.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict):
+                    plan_doc = parsed
+                    if not plan_summary:
+                        plan_summary = str(
+                            parsed.get("summary") or parsed.get("goal") or ""
+                        ).strip()
+            except (OSError, json.JSONDecodeError) as exc:
+                raise BoardError(f"Unable to read plan JSON: {exc}", status_code=500) from exc
+
+        return {
+            "card_id": card_id,
+            "plan_id": plan_id,
+            "plan_path": resolved_path_str,
+            "plan_summary": plan_summary,
+            "plan": plan_doc,
+        }
+
+    async def list_card_artifacts(self, handle_or_id: str) -> list[dict[str, Any]]:
+        """List validated, symlink-free artifacts under the card's work_root."""
+        row = await self._resolve_card_row(handle_or_id)
+        card_id = str(row["id"])
+        scope = _card_privacy_scope(row)
+        work_root = self.resolve_work_root(scope, card_id)
+        if not work_root.exists() or work_root.is_symlink() or not work_root.is_dir():
+            return []
+
+        resolved_root = work_root.resolve()
+        items: list[dict[str, Any]] = []
+
+        def _collect_file(path: Path) -> None:
+            if path.is_symlink() or not path.is_file():
+                return
+            try:
+                resolved = path.resolve()
+                if not resolved.is_relative_to(resolved_root):
+                    return
+                rel_posix = path.relative_to(work_root).as_posix()
+                st = path.stat()
+            except OSError:
+                return
+            mime, _ = mimetypes.guess_type(path.name)
+            items.append(
+                {
+                    "name": rel_posix,
+                    "kind": _artifact_kind_for(rel_posix),
+                    "size_bytes": int(st.st_size),
+                    "content_type": mime or "text/plain; charset=utf-8",
+                    "modified_at": datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat(),
+                }
+            )
+
+        for entry in sorted(work_root.iterdir(), key=lambda p: p.name):
+            if entry.is_symlink():
+                continue
+            if entry.is_file() and entry.suffix.lower() in _ALLOWED_TOP_LEVEL_ARTIFACT_EXTS:
+                _collect_file(entry)
+            elif entry.is_dir() and entry.name in _ALLOWED_ARTIFACT_SUBDIRS:
+                stack = [entry]
+                while stack:
+                    cur = stack.pop()
+                    for child in sorted(cur.iterdir(), key=lambda p: p.name):
+                        if child.is_symlink():
+                            continue
+                        if child.is_dir():
+                            stack.append(child)
+                        elif child.is_file():
+                            _collect_file(child)
+
+        items.sort(key=lambda item: (str(item["kind"]), str(item["name"])))
+        return items
+
+    async def read_card_artifact(self, handle_or_id: str, name: str) -> dict[str, Any]:
+        """Read a single artifact strictly contained inside the card's work_root (no symlinks)."""
+        row = await self._resolve_card_row(handle_or_id)
+        card_id = str(row["id"])
+        scope = _card_privacy_scope(row)
+        work_root = self.resolve_work_root(scope, card_id)
+        clean_name = name.strip().lstrip("/")
+        if not clean_name or "\x00" in clean_name or "\\" in clean_name:
+            raise BoardForbiddenError("Invalid artifact name")
+
+        if "/" in clean_name or Path(clean_name).suffix.lower() in _ALLOWED_TOP_LEVEL_ARTIFACT_EXTS:
+            target = _resolve_contained_relpath(work_root, clean_name)
+            rel_name = clean_name
+            if not target.is_file() and "/" not in clean_name:
+                # Allow bare filename lookup inside plans/ or latest evidence/<n>/
+                fallback: Path | None = None
+                for candidate_rel in self._bare_artifact_candidates(work_root, clean_name):
+                    cand_path = _resolve_contained_relpath(work_root, candidate_rel)
+                    if cand_path.is_file():
+                        fallback = cand_path
+                        rel_name = candidate_rel
+                        break
+                if fallback is not None:
+                    target = fallback
+        else:
+            raise BoardForbiddenError(f"Artifact path {clean_name!r} is not allowed")
+
+        if not target.is_file():
+            raise BoardNotFoundError(f"Artifact not found: {clean_name}")
+
+        try:
+            st = target.stat()
+            with target.open("rb") as fh:
+                raw_bytes = fh.read(_MAX_ARTIFACT_READ_BYTES + 1)
+        except OSError as exc:
+            raise BoardNotFoundError(f"Unable to read artifact {clean_name}: {exc}") from exc
+
+        truncated = len(raw_bytes) > _MAX_ARTIFACT_READ_BYTES
+        content_bytes = raw_bytes[:_MAX_ARTIFACT_READ_BYTES]
+        content = content_bytes.decode("utf-8", errors="replace")
+        mime, _ = mimetypes.guess_type(target.name)
+        return {
+            "card_id": card_id,
+            "name": rel_name,
+            "kind": _artifact_kind_for(rel_name),
+            "content_type": mime or "text/plain; charset=utf-8",
+            "size_bytes": int(st.st_size),
+            "truncated": truncated,
+            "content": content,
+        }
+
+    def _bare_artifact_candidates(self, work_root: Path, filename: str) -> list[str]:
+        candidates = [f"plans/{filename}"]
+        ev_root = work_root / "evidence"
+        if ev_root.is_dir() and not ev_root.is_symlink():
+            subdirs = [
+                d
+                for d in ev_root.iterdir()
+                if not d.is_symlink() and d.is_dir() and d.name.isdigit()
+            ]
+            subdirs.sort(key=lambda d: int(d.name), reverse=True)
+            for d in subdirs:
+                candidates.append(f"evidence/{d.name}/{filename}")
+        return candidates
+
+    async def get_card_run(
+        self,
+        handle_or_id: str,
+        *,
+        tail: int = 80,
+    ) -> dict[str, Any]:
+        """Strictly read-only live Dagu run status, step list, and bounded stdout/stderr tails."""
+        row = await self._resolve_card_row(handle_or_id)
+        card_id = str(row["id"])
+        dag_name = str(row.get("active_dagu_dag") or "").strip()
+        run_id = str(row.get("active_dagu_run_id") or "").strip()
+        if not run_id:
+            pipeline_run_id = str(row.get("dagu_pipeline_run_id") or "").strip()
+            if pipeline_run_id:
+                dag_name = "work-board-pipeline"
+                run_id = pipeline_run_id
+
+        if not dag_name or not run_id:
+            return {
+                "card_id": card_id,
+                "active": False,
+                "dag_name": None,
+                "run_id": None,
+                "status": "idle",
+                "started_at": None,
+                "finished_at": None,
+                "dagu_url": None,
+                "steps": [],
+            }
+
+        base_url = self._cfg.dagu_base_url.rstrip("/")
+        dagu_url = f"{base_url}/dag-runs/{quote(dag_name, safe='')}/{quote(run_id, safe='')}"
+        bounded_tail = max(1, min(int(tail), 500))
+
+        if self._workflows is None or not callable(getattr(self._workflows, "get_dag_run", None)):
+            return {
+                "card_id": card_id,
+                "active": bool(row.get("active_dagu_run_id")),
+                "dag_name": dag_name,
+                "run_id": run_id,
+                "status": "unknown",
+                "started_at": row.get("stage_started_at"),
+                "finished_at": None,
+                "dagu_url": dagu_url,
+                "steps": [],
+            }
+
+        try:
+            run_info = await self._workflows.get_dag_run(dag_name, run_id)
+        except Exception as exc:
+            log.debug("get_card_run failed for %s (%s/%s): %s", card_id, dag_name, run_id, exc)
+            return {
+                "card_id": card_id,
+                "active": bool(row.get("active_dagu_run_id")),
+                "dag_name": dag_name,
+                "run_id": run_id,
+                "status": "unreachable",
+                "started_at": None,
+                "finished_at": None,
+                "dagu_url": dagu_url,
+                "steps": [],
+            }
+
+        if not isinstance(run_info, dict):
+            return {
+                "card_id": card_id,
+                "active": False,
+                "dag_name": dag_name,
+                "run_id": run_id,
+                "status": "not_found",
+                "started_at": None,
+                "finished_at": None,
+                "dagu_url": dagu_url,
+                "steps": [],
+            }
+
+        raw_nodes = run_info.get("nodes")
+        nodes = raw_nodes if isinstance(raw_nodes, list) else []
+        get_step_log = getattr(self._workflows, "get_step_log", None)
+        steps: list[dict[str, Any]] = []
+        for node in nodes[:20]:
+            if not isinstance(node, dict):
+                continue
+            step_meta = node.get("step") if isinstance(node.get("step"), dict) else {}
+            step_name = str(step_meta.get("name") or node.get("name") or "").strip()
+            if not step_name:
+                continue
+            step_status = str(
+                node.get("statusLabel") or node.get("status_label") or node.get("status") or ""
+            ).lower()
+            stdout_tail = ""
+            stderr_tail = ""
+            if callable(get_step_log):
+                try:
+                    out_doc = await get_step_log(
+                        dag_name, run_id, step_name, tail=bounded_tail, stream="stdout"
+                    )
+                    if isinstance(out_doc, dict):
+                        stdout_tail = str(out_doc.get("content") or out_doc.get("log") or "")
+                except Exception:
+                    pass
+                try:
+                    err_doc = await get_step_log(
+                        dag_name, run_id, step_name, tail=bounded_tail, stream="stderr"
+                    )
+                    if isinstance(err_doc, dict):
+                        stderr_tail = str(err_doc.get("content") or err_doc.get("log") or "")
+                except Exception:
+                    pass
+            steps.append(
+                {
+                    "name": step_name,
+                    "status": step_status,
+                    "started_at": node.get("startedAt") or node.get("started_at"),
+                    "finished_at": node.get("finishedAt") or node.get("finished_at"),
+                    "stdout_tail": stdout_tail,
+                    "stderr_tail": stderr_tail,
+                }
+            )
+
+        status_label = str(
+            run_info.get("statusLabel")
+            or run_info.get("status_label")
+            or run_info.get("status")
+            or "unknown"
+        ).lower()
+        return {
+            "card_id": card_id,
+            "active": status_label in ("running", "queued", "waiting", "not_started"),
+            "dag_name": dag_name,
+            "run_id": run_id,
+            "status": status_label,
+            "started_at": run_info.get("startedAt") or run_info.get("started_at"),
+            "finished_at": run_info.get("finishedAt") or run_info.get("finished_at"),
+            "dagu_url": dagu_url,
+            "steps": steps,
+        }
+
+    def _decisions_ship_delegate_enabled(self) -> bool:
+        """Return True if DecisionEngine delegates low-risk work-board ship_review."""
+        dec_cfg = getattr(self._cfg, "decisions", None)
+        if dec_cfg is not None and getattr(dec_cfg, "enabled", False):
+            for rule in getattr(dec_cfg, "policies", None) or []:
+                if (
+                    getattr(rule, "kind", None) == "dagu_hitl"
+                    and getattr(rule, "dag_name", None) in ("work-board-pipeline", "*")
+                    and getattr(rule, "step_name", None) in ("ship_review", None, "*")
+                    and "low" in (getattr(rule, "risk_levels", None) or [])
+                ):
+                    return getattr(rule, "mode", "human_only") == "delegate"
+        return False
 
     async def reorder_backlog(
         self,
@@ -1515,7 +2282,7 @@ class BoardService:
         precision = round(low_shipped / low_total, 4) if low_total > 0 else None
 
         return ValidityCalibrationResponse(
-            auto_approve_low_risk=bool(self._cfg.board.validity_gate.auto_approve_low_risk),
+            auto_approve_low_risk=self._decisions_ship_delegate_enabled(),
             totals=ValidityCalibrationTotals(
                 evaluated=evaluated,
                 decided=decided,
@@ -1704,10 +2471,31 @@ class BoardService:
                     card_id,
                     actor="dagu:verify",
                     event_type="stage_auth_denied",
+                    stage="verify",
                     payload={"reason": "verify_token_mismatch", "dagu_run_id": req.dagu_run_id},
                 )
                 raise BoardConflictError(
                     f"Verify stage token mismatch for {card_short}: expected build_commit_sha or plan_id"
+                )
+            card_meta = dict(row.get("metadata") or {})
+            failed_sha = str(card_meta.get("last_failed_verify_commit_sha") or "").strip()
+            current_sha = str(row.get("build_commit_sha") or "").strip()
+            if failed_sha and current_sha and failed_sha == current_sha:
+                await self._record_event(
+                    card_id,
+                    actor="dagu:verify",
+                    event_type="stage_auth_denied",
+                    stage="verify",
+                    error_class="verify_error",
+                    payload={
+                        "reason": "unchanged_build_commit_sha",
+                        "build_commit_sha": current_sha,
+                        "dagu_run_id": req.dagu_run_id,
+                    },
+                )
+                raise BoardConflictError(
+                    f"Refusing to re-run verify on unchanged build_commit_sha {current_sha[:12]} "
+                    f"for {card_short}; rebuild required first"
                 )
         elif req.stage == "ship":
             expected_approval = str(row.get("approval_id") or "").strip()
@@ -1743,6 +2531,33 @@ class BoardService:
             "stage_route": stage_route.model_dump(mode="json"),
         }
 
+    def _read_latest_prove_excerpt(
+        self,
+        scope: BoardPrivacyScope,
+        card_id: str,
+    ) -> str:
+        """Best-effort symlink-free read of the latest ``lifeos-review-prove.txt`` excerpt."""
+        work_root = self.resolve_work_root(scope, card_id)
+        ev_root = work_root / "evidence"
+        if not ev_root.is_dir() or ev_root.is_symlink():
+            return ""
+        subdirs = [
+            d for d in ev_root.iterdir() if not d.is_symlink() and d.is_dir() and d.name.isdigit()
+        ]
+        subdirs.sort(key=lambda d: int(d.name), reverse=True)
+        for sub in subdirs:
+            prove_file = sub / "lifeos-review-prove.txt"
+            if prove_file.is_symlink() or not prove_file.is_file():
+                continue
+            try:
+                resolved = _validate_no_symlinks_under(work_root, prove_file)
+                text = resolved.read_text(encoding="utf-8", errors="replace").strip()
+                if text:
+                    return text[-_MAX_PROVE_EXCERPT_CHARS:]
+            except (BoardError, OSError):
+                continue
+        return ""
+
     async def fail_active_stage(
         self,
         card: dict[str, Any],
@@ -1752,12 +2567,118 @@ class BoardService:
         error: str | None,
         actor: str,
         event_type: str = "stage_failed",
+        error_class: ErrorClass | str | None = None,
+        error_detail: str | None = None,
     ) -> dict[str, Any]:
-        """Record a stage failure or reconciled crash, parking as blocked at max_attempts."""
+        """6-class deterministic error router on stage failure with quiet-by-default notifications."""
         card_id = str(card["id"])
-        attempts = int(card.get("attempt_count") or 0) + 1
+        scope = _card_privacy_scope(card)
         err_msg = (error or f"Stage {stage} failed").strip()[:4000]
-        parked_blocked = attempts >= self._cfg.board.max_attempts
+        raw_cls = str(error_class or "").strip().lower()
+        resolved_cls: ErrorClass = (
+            cast(ErrorClass, raw_cls) if raw_cls in ERROR_CLASSES else "unknown"
+        )
+        detail_text = (error_detail or err_msg).strip()[:8000]
+        meta = dict(card.get("metadata") or {})
+
+        attempts = int(card.get("attempt_count") or 0)
+        infra_retries = int(card.get("infra_retry_count") or 0)
+        backoff_until: datetime | None = None
+        parked_blocked = False
+        rewind_to_stage: str | None = None
+        next_status: str = _RETRY_STATUS_BY_STAGE[stage]
+        next_plan_approved: bool | None = None
+        triage_summary: str | None = None
+
+        # Optional bounded DecisionEngine triage for error_class == "unknown"
+        if resolved_cls == "unknown" and self._decision_engine is not None:
+            try:
+                triage_req = build_decision_request(
+                    kind="board_triage",
+                    source=f"board:{stage}",
+                    origin_type="board",
+                    risk_level=str(card.get("risk_level") or "low"),
+                    presence_state=self._current_presence_state(),
+                    title=str(card.get("title") or card_id),
+                    summary=err_msg,
+                    dag_name="work-board-pipeline",
+                    step_name=stage,
+                    context_artifacts={
+                        "card_id": card_id,
+                        "stage": stage,
+                        "error": err_msg,
+                        "error_detail": detail_text[:2000],
+                    },
+                    target_entity_id=card_id,
+                )
+                triage_eval = await self._decision_engine.evaluate(triage_req)
+                verdict_obj = getattr(triage_eval, "verdict", None)
+                if verdict_obj is not None:
+                    triage_summary = str(getattr(verdict_obj, "reason", "") or "").strip()[:500]
+                    v_inputs = getattr(verdict_obj, "inputs", None)
+                    if isinstance(v_inputs, dict):
+                        suggested = str(v_inputs.get("error_class") or "").strip().lower()
+                        if suggested in ERROR_CLASSES and suggested != "unknown":
+                            resolved_cls = cast(ErrorClass, suggested)
+                    meta["last_triage"] = {
+                        "decision": str(getattr(verdict_obj, "decision", "")),
+                        "reason": triage_summary,
+                        "classified_as": resolved_cls,
+                        "recorded_at": _iso_utc_now(),
+                    }
+                    if triage_summary and triage_summary not in detail_text:
+                        detail_text = f"{detail_text}\n[triage] {triage_summary}"[:8000]
+            except Exception:
+                log.debug("Optional board_triage evaluation failed for %s", card_id, exc_info=True)
+
+        if resolved_cls == "infra_unavailable":
+            infra_max = int(self._cfg.board.infra_retry_max)
+            schedule = list(self._cfg.board.infra_backoff_seconds or [60, 180, 600])
+            if infra_retries >= infra_max:
+                parked_blocked = True
+            else:
+                backoff_idx = min(infra_retries, len(schedule) - 1)
+                backoff_secs = max(1, int(schedule[backoff_idx]))
+                infra_retries += 1
+                backoff_until = datetime.now(timezone.utc) + timedelta(seconds=backoff_secs)
+                next_status = _RETRY_STATUS_BY_STAGE[stage]
+
+        elif resolved_cls == "verify_error":
+            attempts += 1
+            prove_excerpt = self._read_latest_prove_excerpt(scope, card_id)
+            if prove_excerpt and prove_excerpt not in detail_text:
+                detail_text = f"{detail_text}\n\n[lifeos-review-prove.txt]\n{prove_excerpt}"[:8000]
+            failed_sha = str(card.get("build_commit_sha") or "").strip()
+            if failed_sha:
+                meta["last_failed_verify_commit_sha"] = failed_sha
+            meta["verify_fix_context"] = {
+                "error_class": "verify_error",
+                "failed_commit_sha": failed_sha or None,
+                "error": err_msg,
+                "error_detail": detail_text[:4000],
+                "prove_excerpt": prove_excerpt,
+                "attempt_count": attempts,
+                "recorded_at": _iso_utc_now(),
+            }
+            if attempts >= self._cfg.board.max_attempts:
+                parked_blocked = True
+            else:
+                # Rewind back to build (queued via planned + plan_approved=True), NEVER re-running verify on unchanged SHA
+                rewind_to_stage = "build"
+                next_status = "planned"
+                next_plan_approved = True
+
+        elif resolved_cls == "policy_violation":
+            # Immediate terminal block with zero retries
+            parked_blocked = True
+
+        else:
+            # build_error, timeout, unknown -> retry up to max_attempts then block
+            attempts += 1
+            if attempts >= self._cfg.board.max_attempts:
+                parked_blocked = True
+            else:
+                next_status = _RETRY_STATUS_BY_STAGE[stage]
 
         if parked_blocked:
             resume_st = _resume_status_for(str(card["status"]), card.get("resume_status"))
@@ -1767,35 +2688,60 @@ class BoardService:
                 "resume_status": resume_st,
                 "active_dagu_run_id": None,
                 "active_dagu_dag": None,
+                "stage_started_at": None,
+                "backoff_until": None,
                 "attempt_count": attempts,
+                "infra_retry_count": infra_retries,
                 "last_error": err_msg,
+                "error_class": resolved_cls,
+                "error_detail": detail_text,
+                "metadata": meta,
             }
         else:
-            retry_st = _RETRY_STATUS_BY_STAGE[stage]
             updates = {
-                "status": retry_st,
+                "status": next_status,
                 "active_dagu_run_id": None,
                 "active_dagu_dag": None,
+                "stage_started_at": None,
+                "backoff_until": backoff_until,
                 "attempt_count": attempts,
+                "infra_retry_count": infra_retries,
                 "last_error": err_msg,
+                "error_class": resolved_cls,
+                "error_detail": detail_text,
+                "metadata": meta,
             }
+            if next_plan_approved is not None:
+                updates["plan_approved"] = next_plan_approved
 
         updated = await self._db.update_board_card(card_id, updates)
         if updated is None:
             raise BoardNotFoundError(f"Work Board card not found: {card_id}")
 
+        event_payload: dict[str, Any] = {
+            "stage": stage,
+            "error_class": resolved_cls,
+            "dagu_run_id": dagu_run_id,
+            "attempt_count": attempts,
+            "infra_retry_count": infra_retries,
+            "parked_blocked": parked_blocked,
+            "to_status": updated["status"],
+            "error": err_msg,
+        }
+        if backoff_until is not None:
+            event_payload["backoff_until"] = backoff_until.isoformat()
+        if rewind_to_stage is not None:
+            event_payload["rewind_to_stage"] = rewind_to_stage
+        if triage_summary:
+            event_payload["triage_summary"] = triage_summary
+
         await self._record_event(
             card_id,
             actor=actor,
             event_type=event_type,
-            payload={
-                "stage": stage,
-                "dagu_run_id": dagu_run_id,
-                "attempt_count": attempts,
-                "parked_blocked": parked_blocked,
-                "to_status": updated["status"],
-                "error": err_msg,
-            },
+            stage=stage,
+            error_class=resolved_cls,
+            payload=event_payload,
         )
         self._publish(
             {
@@ -1803,9 +2749,21 @@ class BoardService:
                 "card_id": card_id,
                 "status": updated["status"],
                 "privacy_scope": updated["privacy_scope"],
+                "error_class": resolved_cls,
                 "parked_blocked": parked_blocked,
             }
         )
+
+        # Quiet-by-default: ZERO informs on retries/rewinds/backoffs; ONE info/normal inform ONLY on terminal blocked
+        if parked_blocked:
+            await self._send_board_gate_inform(
+                updated,
+                gate="card_blocked",
+                error_class=resolved_cls,
+                error_detail=detail_text,
+                stage=stage,
+            )
+
         self._wake_dispatcher()
         return updated
 
@@ -1814,7 +2772,7 @@ class BoardService:
         handle_or_id: str,
         req: BoardStageCompleteRequest,
     ) -> dict[str, Any]:
-        """Atomically advance or fail a card upon stage DAG completion (with Validity Gate on verify)."""
+        """Atomically advance or fail a card upon stage DAG completion (with DecisionEngine gates)."""
         row = await self._resolve_card_row(handle_or_id)
         card_id = str(row["id"])
         card_short = short_handle(card_id)
@@ -1854,6 +2812,8 @@ class BoardService:
                 error=req.error,
                 actor=f"dagu:{req.stage}",
                 event_type="stage_failed",
+                error_class=req.error_class,
+                error_detail=req.error_detail,
             )
             return {
                 "ok": True,
@@ -1866,7 +2826,12 @@ class BoardService:
         updates: dict[str, Any] = {
             "active_dagu_run_id": None,
             "active_dagu_dag": None,
+            "stage_started_at": None,
+            "backoff_until": None,
+            "infra_retry_count": 0,
             "last_error": None,
+            "error_class": None,
+            "error_detail": "",
         }
         created_pack: dict[str, Any] | None = None
         review_surface: dict[str, Any] | None = None
@@ -1912,18 +2877,57 @@ class BoardService:
             risk_level = (
                 raw_risk if raw_risk in ("low", "high") else str(row.get("risk_level") or "low")
             )
-            auto_approve = risk_level == "low"
+            if artifacts.get("plan_path"):
+                meta["plan_path"] = str(artifacts["plan_path"])
+            plan_summary = artifacts.get("summary") or artifacts.get("goal")
+            if plan_summary:
+                meta["plan_summary"] = str(plan_summary)
+
+            if self._decision_engine is not None:
+                plan_req = build_decision_request(
+                    kind="dagu_hitl",
+                    source="board:plan",
+                    origin_type="board",
+                    risk_level=risk_level,
+                    presence_state=self._current_presence_state(),
+                    title=str(row.get("title") or card_short),
+                    summary=str(meta.get("plan_summary") or row.get("description") or "")[:2000],
+                    dag_name="work-board-pipeline",
+                    step_name="plan_review",
+                    context_artifacts={
+                        "card_id": card_id,
+                        "plan_id": plan_id,
+                        "plan_path": meta.get("plan_path"),
+                        "privacy_scope": scope,
+                    },
+                    target_entity_id=card_id,
+                )
+                plan_eval = await self._decision_engine.evaluate(plan_req)
+                plan_verdict = getattr(plan_eval, "verdict", None)
+                # Hard safety floor: high risk NEVER auto-approves
+                auto_approve = (
+                    risk_level != "high"
+                    and bool(getattr(plan_eval, "auto_resolved", False))
+                    and str(getattr(plan_eval, "policy_mode", "")) == "delegate"
+                    and plan_verdict is not None
+                    and str(getattr(plan_verdict, "decision", "")) == "approve"
+                )
+                if plan_verdict is not None:
+                    meta["plan_review_advisory"] = {
+                        "policy_mode": str(getattr(plan_eval, "policy_mode", "human_only")),
+                        "decision": str(getattr(plan_verdict, "decision", "escalate_human")),
+                        "confidence": str(getattr(plan_verdict, "confidence", "low")),
+                        "reason": str(getattr(plan_verdict, "reason", ""))[:500],
+                        "checks": [str(c) for c in (getattr(plan_verdict, "checks", None) or [])],
+                        "auto_resolved": auto_approve,
+                    }
+            else:
+                auto_approve = risk_level == "low"
+
             updates["status"] = "planned"
             updates["plan_id"] = plan_id
             updates["risk_level"] = risk_level
             updates["plan_approved"] = auto_approve
-            if artifacts.get("plan_path"):
-                plan_path_str = str(artifacts["plan_path"])
-                meta["plan_path"] = plan_path_str
-                meta["plan_file_path"] = plan_path_str
-            plan_summary = artifacts.get("summary") or artifacts.get("goal")
-            if plan_summary:
-                meta["plan_summary"] = str(plan_summary)
             updates["metadata"] = meta
 
         elif req.stage == "build":
@@ -1937,6 +2941,12 @@ class BoardService:
                 if field_name in artifacts and artifacts[field_name] is not None:
                     val = str(artifacts[field_name]).strip()
                     updates[field_name] = val or None
+            # Clear stale verify_error fix context once a fresh build commit is produced
+            new_sha = updates.get("build_commit_sha")
+            if new_sha and new_sha != meta.get("last_failed_verify_commit_sha"):
+                meta.pop("last_failed_verify_commit_sha", None)
+                meta.pop("verify_fix_context", None)
+                updates["metadata"] = meta
 
         elif req.stage == "verify":
             pack_id = new_evidence_pack_id()
@@ -2002,7 +3012,7 @@ class BoardService:
                     row, pack_preview_row
                 ).model_dump(mode="json")
 
-            # 1. Persist board_evidence_packs FIRST before running Validity Gate
+            # 1. Persist board_evidence_packs FIRST before running DecisionEngine ship_review
             created_pack = await self._db.create_board_evidence_pack(
                 pack_id=pack_id,
                 card_id=card_id,
@@ -2018,25 +3028,50 @@ class BoardService:
                 validity_json=None,
             )
 
-            # 2. Run synchronous bounded Local LifeOS Validity Gate (fail-closed)
-            vg_cfg = self._cfg.board.validity_gate
-            if vg_cfg.enabled and self._validity_gate is not None:
-                validity_result = await self._validity_gate.evaluate(
-                    card=row,
-                    evidence_pack=created_pack,
-                    work_root=work_root,
+            # 2. Evaluate via unified DecisionEngine (kind="dagu_hitl", step_name="ship_review")
+            if self._decision_engine is not None:
+                risk_lvl = str(row.get("risk_level") or "low").strip().lower()
+                ship_req = build_decision_request(
+                    kind="dagu_hitl",
+                    source="board:verify",
+                    origin_type="board",
+                    risk_level="high" if risk_lvl == "high" else "low",
+                    presence_state=self._current_presence_state(),
+                    title=str(row.get("title") or card_short),
+                    summary=str(row.get("description") or "")[:2000],
+                    dag_name="work-board-pipeline",
+                    step_name="ship_review",
+                    context_artifacts={
+                        "card": dict(row),
+                        "evidence_pack": dict(created_pack),
+                        "work_root": str(work_root),
+                    },
+                    deterministic_checks={
+                        "goal_status": goal_status,
+                        "test_status": test_status,
+                    },
+                    target_entity_id=card_id,
                 )
-                auto_approved_by_gate = can_auto_approve(
-                    config=vg_cfg,
-                    risk_level=str(row.get("risk_level") or "low"),
-                    goal_status=goal_status,
-                    test_status=test_status,
-                    result=validity_result,
+                evaluation = await self._decision_engine.evaluate(ship_req)
+                verdict_obj = getattr(evaluation, "verdict", None)
+                # Enforce the strict 6-condition auto-approve safety floor
+                auto_approved_by_gate = (
+                    bool(getattr(evaluation, "auto_resolved", False))
+                    and str(getattr(evaluation, "policy_mode", "")) == "delegate"
+                    and risk_lvl == "low"
+                    and goal_status == "pass"
+                    and test_status in ("pass", "none")
+                    and verdict_obj is not None
+                    and str(getattr(verdict_obj, "decision", "")) == "approve"
+                    and str(getattr(verdict_obj, "confidence", "")) == "high"
                 )
-                if auto_approved_by_gate:
-                    validity_result = validity_result.model_copy(update={"auto_approved": True})
+                validity_dict = evaluation_to_validity_dict(
+                    self._decision_engine,
+                    evaluation,
+                    auto_approved_override=auto_approved_by_gate,
+                )
+                validity_result = ValidityGateResult.model_validate(validity_dict)
 
-                validity_dict = validity_result.model_dump(mode="json")
                 if not custom_surface_provided:
                     pack_with_validity = {**created_pack, "validity_json": validity_dict}
                     review_surface = build_board_card_evidence_surface(
@@ -2059,10 +3094,13 @@ class BoardService:
 
                 await self._record_event(
                     card_id,
-                    actor="gateway:validity-gate",
-                    event_type="validity_gate_evaluated",
+                    actor="gateway:decision-engine",
+                    event_type="decision_evaluated",
+                    stage="verify",
                     payload={
                         "evidence_pack_id": pack_id,
+                        "policy_mode": str(getattr(evaluation, "policy_mode", "human_only")),
+                        "judge_name": getattr(evaluation, "judge_name", None),
                         "verdict": validity_result.verdict,
                         "confidence": validity_result.confidence,
                         "shadow_mode": validity_result.shadow_mode,
@@ -2105,6 +3143,7 @@ class BoardService:
             card_id,
             actor=f"dagu:{req.stage}",
             event_type="stage_completed",
+            stage=req.stage,
             payload={
                 "stage": req.stage,
                 "privacy_scope": updated["privacy_scope"],
@@ -2117,8 +3156,9 @@ class BoardService:
         if auto_approved_by_gate and created_pack is not None and validity_result is not None:
             await self._record_event(
                 card_id,
-                actor="gateway:validity-gate",
-                event_type="validity_gate_auto_approved",
+                actor="gateway:decision-engine",
+                event_type="decision_auto_approved",
+                stage="verify",
                 payload={
                     "evidence_pack_id": created_pack["id"],
                     "approval_id": updated.get("approval_id"),
@@ -2309,4 +3349,7 @@ __all__ = [
     "BoardNotFoundError",
     "BoardService",
     "DEFAULT_RUNNER_BY_LANE",
+    "build_decision_request",
+    "evaluation_to_validity_dict",
+    "validate_board_artifact_dir",
 ]
