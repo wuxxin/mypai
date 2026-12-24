@@ -18,6 +18,8 @@ export default defineConfig({
     port: 5173,
     proxy: {
       '/ui/session': GATEWAY_TARGET,
+      '/ui/sessions': GATEWAY_TARGET,
+      '/ui/telemetry': GATEWAY_TARGET,
       '/ui/overview': GATEWAY_TARGET,
       '/ui/attention': GATEWAY_TARGET,
       '/ui/events': GATEWAY_TARGET,

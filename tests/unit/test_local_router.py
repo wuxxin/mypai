@@ -28,7 +28,7 @@ def _isolate_router_sqlite_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
             router_mod._db_conn.close()
         except Exception:
             pass
-    monkeypatch.setattr(router_mod, "_db_conn", None)
+        router_mod._db_conn = None
     monkeypatch.setattr(router_mod, "_db_dirty", False)
     monkeypatch.setattr(router_mod, "usage_data_memory", {})
     yield

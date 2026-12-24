@@ -44,7 +44,7 @@ def _isolated_router_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> A
             router_mod._db_conn.close()
         except Exception:
             pass
-    monkeypatch.setattr(router_mod, "_db_conn", None)
+        router_mod._db_conn = None
     monkeypatch.setattr(router_mod, "_db_dirty", False)
     monkeypatch.setattr(router_mod, "usage_data_memory", {})
     yield
