@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Strata Service Launcher — runtime wrapper for local-chat-strata (:20080).
+"""Strata Service Launcher — runtime wrapper for local-chat-strata.
 
 Responsibilities:
 - Applies RX 7900 XTX (gfx1100) ROCm/HIP engine tuning environment defaults
@@ -221,10 +221,6 @@ def reclaim_marker_path() -> str:
         return os.path.expanduser(os.path.expandvars(override))
     runtime_dir = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
     return os.path.join(runtime_dir, "local-inference", "strata-reclaimed")
-
-
-# Backward-compatible internal alias
-_reclaim_marker_path = reclaim_marker_path
 
 
 def _write_reclaim_marker() -> None:

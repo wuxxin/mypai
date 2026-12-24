@@ -1,12 +1,12 @@
 # Canonical local inference router configuration (~/.config/mypai/inference/router.yml).
-# Single declarative backend & role registry for local-router (:21080).
+# Single declarative backend & logical model-class registry for local-router.
 
 listen:
   host: 127.0.0.1
   port: 21080
 
 defaults:
-  model: qwen3.8-flash-next
+  model: chat
   connect_timeout_seconds: 5.0
   log_level: info
 
@@ -16,11 +16,9 @@ backends:
     port: 20080
     enabled: true
     timeout_seconds: 600.0
-    alias: qwen3.8-flash-next
-    aliases:
-      - qwen3.6-moe
-      - qwen3.6
-      - qwen3
+    alias: chat
+    physical_model: qwen3.8-flash-next
+    aliases: []
     engine: strata
 
   tiny:
@@ -28,12 +26,9 @@ backends:
     port: 20081
     enabled: true
     timeout_seconds: 120.0
-    alias: nanbeige4.3-3b
-    aliases:
-      - tiny
-      - fast
-      - nanbeige4.3-3b
-      - nanbeige
+    alias: tiny
+    physical_model: nanbeige4.3-3b
+    aliases: []
     engine: llama.cpp
 
   embedding:
@@ -41,7 +36,8 @@ backends:
     port: 20082
     enabled: true
     timeout_seconds: 120.0
-    alias: qwen3-embedding
+    alias: embedding
+    physical_model: qwen3-embedding
     aliases: []
 
   fim:
@@ -49,11 +45,9 @@ backends:
     port: 20083
     enabled: true
     timeout_seconds: 30.0
-    alias: qwen2.5-coder-fim
-    aliases:
-      - fim
-      - autocomplete
-      - qwen2.5-coder-1.5b
+    alias: fim
+    physical_model: sweep-next-edit-1.5B
+    aliases: []
     engine: llama.cpp
 
   rerank:
@@ -61,7 +55,8 @@ backends:
     port: 20086
     enabled: false
     timeout_seconds: 120.0
-    alias: qwen3-reranker
+    alias: rerank
+    physical_model: qwen3-reranker
     aliases: []
     api_path: /v1/rerank
 
@@ -70,7 +65,8 @@ backends:
     port: 20090
     enabled: true
     timeout_seconds: 300.0
-    alias: whisper-1
+    alias: stt
+    physical_model: parakeet-tdt-0.6b-v3
     aliases: []
     api_path: /v1/audio/transcriptions
 
@@ -79,9 +75,9 @@ backends:
     port: 20095
     enabled: true
     timeout_seconds: 300.0
-    alias: kokoro
-    aliases:
-      - kokoro-tts
+    alias: tts
+    physical_model: kokoro
+    aliases: []
     engine: kokoro
 
   image:
@@ -89,7 +85,8 @@ backends:
     port: 20100
     enabled: false
     timeout_seconds: 900.0
-    alias: z-image-turbo
+    alias: image
+    physical_model: z-image-turbo
     aliases: []
 
 voice:
@@ -103,7 +100,7 @@ voice:
     - opus
   dictation_cleanup:
     enabled: true
-    model: nanbeige4.3-3b
+    model: tiny
     timeout_seconds: 15.0
   realtime:
     vad_model_path: /data/public/machine-learning/models/speech-to-text/silero-vad/silero_vad.onnx

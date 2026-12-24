@@ -7,8 +7,8 @@ providers:
     headers:
       x-client-id: MYPAI_ROUTER_CLIENT_ID
     models:
-      - id: qwen3.8-flash-next
-        name: qw3.8fn
+      - id: chat
+        name: chat
         reasoning: true
         input: ["text", "image"]
         cost:
@@ -21,36 +21,8 @@ providers:
         thinking:
           mode: effort
           efforts: ["low", "medium", "xhigh"]
-      - id: qwen3.6-35B-A3B
-        name: qw3.6moe
-        reasoning: true
-        input: ["text", "image"]
-        cost:
-          input: 0.30
-          output: 1.20
-          cacheRead: 0.006
-          cacheWrite: 0
-        contextWindow: 120192
-        maxTokens: 16384
-        thinking:
-          mode: effort
-          efforts: ["minimal", "low", "medium", "high"]
-      - id: qwen3
-        name: qwen3
-        reasoning: true
-        input: ["text", "image"]
-        cost:
-          input: 0.30
-          output: 1.20
-          cacheRead: 0.006
-          cacheWrite: 0
-        contextWindow: 120192
-        maxTokens: 16384
-        thinking:
-          mode: effort
-          efforts: ["minimal", "low", "medium", "high"]
-      - id: nanbeige4.3-3b
-        name: nanbeige4.3-3b
+      - id: tiny
+        name: tiny
         reasoning: false
         input: ["text"]
         cost:
@@ -60,15 +32,15 @@ providers:
           cacheWrite: 0
         contextWindow: 16384
         maxTokens: 4096
-      - id: z-image-turbo
-        name: z-image-turbo
+      - id: image
+        name: image
         api: openai-images
         kind: image
-      - id: kokoro
-        name: kokoro
+      - id: tts
+        name: tts
         api: openai-speech
         kind: tts
-      - id: whisper-1
-        name: whisper-1
+      - id: stt
+        name: stt
         api: openai-transcriptions
         kind: stt

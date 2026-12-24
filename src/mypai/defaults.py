@@ -48,14 +48,15 @@ LOGICAL_MODEL_ALIASES: tuple[str, ...] = (
     "rerank",
 )
 
-# Default local models (transitional until T1 flips consumers to logical aliases)
-DEFAULT_LOCAL_CHAT_MODEL = "llama.cpp/qwen3.8-flash-next"
-DEFAULT_STT_MODEL = "whisper-1"
-DEFAULT_TTS_MODEL = "kokoro"
+# Default local models (logical model-class aliases; physical bindings live in config/inference/router.yml)
+DEFAULT_LOCAL_CHAT_MODEL = "llama.cpp/chat"
+DEFAULT_TINY_MODEL = "tiny"
+DEFAULT_STT_MODEL = "stt"
+DEFAULT_TTS_MODEL = "tts"
 DEFAULT_TTS_VOICE = "af_heart"
-DEFAULT_EMBED_MODEL = "qwen3-embedding"
-DEFAULT_FIM_MODEL = "qwen2.5-coder-fim"
-DEFAULT_IMAGE_MODEL = "z-image-turbo"
+DEFAULT_EMBED_MODEL = "embedding"
+DEFAULT_FIM_MODEL = "fim"
+DEFAULT_IMAGE_MODEL = "image"
 
 # Work Board stage defaults
 DEFAULT_BUILD_PRINT_TIMEOUT = "20m"

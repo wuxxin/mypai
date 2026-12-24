@@ -1,4 +1,4 @@
-"""OpenAI-Realtime-compatible WebSocket voice session handler for local-router (:21080/v1/realtime).
+"""OpenAI-Realtime-compatible WebSocket voice session handler for local-router.
 
 Security invariants:
 - Enforces loopback peer IP (``127.0.0.1``, ``::1``, ``::ffff:127.0.0.1``, ``localhost``,
@@ -7,8 +7,8 @@ Security invariants:
 
 Streaming pipeline:
   PCM16 16 kHz mono -> Silero VAD (ONNX Runtime, with energy-VAD fallback when ONNX
-  model file is absent) -> sherpa-onnx CPU STT (:20090) -> Strata streaming chat (:20080)
-  -> sentence/clause chunker -> kokoro-ctl streaming PCM16 24 kHz (:20095).
+  model file is absent) -> sherpa-onnx CPU STT -> Strata streaming chat
+  -> sentence/clause chunker -> kokoro-ctl streaming PCM16 24 kHz.
 
 Instant barge-in:
   New user speech detected by VAD (or client ``response.cancel``) immediately cancels
@@ -39,7 +39,16 @@ import httpx
 import numpy as np
 from fastapi import WebSocket, WebSocketDisconnect
 
+from mypai.defaults import (
+    DEFAULT_LOCAL_CHAT_MODEL,
+    DEFAULT_STT_MODEL,
+    DEFAULT_TTS_MODEL,
+    DEFAULT_TTS_VOICE,
+    normalize_router_base_url,
+)
+from mypai.http_clients import build_router_headers
 from mypai.inference.dictation import detect_transcript_language, strip_thinking_tags
+from mypai.prompts import load_prompt_asset
 
 log = logging.getLogger(__name__)
 
@@ -59,11 +68,13 @@ VAD_WINDOW_SAMPLES = 512  # 32 ms at 16 kHz (required by Silero VAD)
 MAX_INPUT_AUDIO_BYTES = DEFAULT_SAMPLE_RATE_IN * 2 * 60  # 60s PCM16 cap
 MAX_HISTORY_MESSAGES = 20
 
-DEFAULT_VOICE_INSTRUCTIONS = (
-    "You are MyPAI, a concise, helpful local voice assistant. "
-    "Respond in natural spoken sentences without markdown formatting, code blocks, "
-    "or bullet lists unless explicitly asked. Keep replies brief and conversational."
-)
+VOICE_ASSISTANT_PROMPT_ASSET = "voice-assistant.md"
+
+
+def load_default_voice_instructions() -> str:
+    """Load the canonical voice-assistant system prompt from ``omp/agent/prompts/``."""
+    return load_prompt_asset(VOICE_ASSISTANT_PROMPT_ASSET)
+
 
 _SENTENCE_SPLIT_RE = re.compile(r"^(.*?[.!?](?:[\"'”’)]+)?)(?:\s+|$)", re.DOTALL)
 _CLAUSE_SPLIT_RE = re.compile(r"^(.*?[,;:—–])(?:\s+|$)", re.DOTALL)
@@ -333,18 +344,22 @@ class VoiceActivityDetector:
         return events
 
 
+def _default_router_endpoint(path: str) -> str:
+    return f"{normalize_router_base_url().rstrip('/')}/{path.lstrip('/')}"
+
+
 @dataclass(slots=True)
 class RealtimeVoiceConfig:
-    """Backend URLs and defaults for a ``/v1/realtime`` session."""
+    """Backend URLs and logical defaults for a ``/v1/realtime`` session."""
 
-    stt_url: str = "http://127.0.0.1:20090/v1/audio/transcriptions"
-    chat_url: str = "http://127.0.0.1:20080/v1/chat/completions"
-    tts_url: str = "http://127.0.0.1:20095/v1/audio/speech"
-    chat_model: str = "qwen3.8-flash-next"
-    stt_model: str = "whisper-1"
-    tts_model: str = "kokoro"
-    default_voice: str = "af_heart"
-    en_voice: str = "af_heart"
+    stt_url: str = _default_router_endpoint("audio/transcriptions")
+    chat_url: str = _default_router_endpoint("chat/completions")
+    tts_url: str = _default_router_endpoint("audio/speech")
+    chat_model: str = DEFAULT_LOCAL_CHAT_MODEL.removeprefix("llama.cpp/")
+    stt_model: str = DEFAULT_STT_MODEL
+    tts_model: str = DEFAULT_TTS_MODEL
+    default_voice: str = DEFAULT_TTS_VOICE
+    en_voice: str = DEFAULT_TTS_VOICE
     de_voice: str = "df_victoria"
     default_language: str = "auto"
     vad_model_path: str = DEFAULT_VAD_MODEL_PATH
@@ -378,7 +393,7 @@ class RealtimeVoiceSession:
         self.model = config.chat_model
         self.voice = config.default_voice
         self.language = config.default_language
-        self.instructions = DEFAULT_VOICE_INSTRUCTIONS
+        self.instructions = load_default_voice_instructions()
         self.server_vad_enabled = True
 
         factory = vad_factory or VoiceActivityDetector
@@ -481,7 +496,7 @@ class RealtimeVoiceSession:
             return True
 
     async def _transcribe_pcm16(self, pcm_bytes: bytes) -> str:
-        """Send buffered PCM16 audio as WAV to CPU sherpa-onnx (:20090)."""
+        """Send buffered PCM16 audio as WAV to the configured STT endpoint."""
         if not pcm_bytes:
             return ""
         wav_bytes = pcm16_to_wav_bytes(pcm_bytes, sample_rate=self._cfg.sample_rate_in)
@@ -496,7 +511,7 @@ class RealtimeVoiceSession:
             self._cfg.stt_url,
             data=form_data,
             files=files,
-            headers={"X-Client-Id": self._cfg.client_id},
+            headers=build_router_headers(client_id=self._cfg.client_id),
             timeout=60.0,
         )
         resp.raise_for_status()
@@ -511,7 +526,7 @@ class RealtimeVoiceSession:
         response_id: str,
         cancel_event: asyncio.Event,
     ) -> None:
-        """Stream one clause through kokoro-ctl (:20095) and emit ``response.audio.delta`` frames."""
+        """Stream one clause through the configured TTS endpoint and emit ``response.audio.delta`` frames."""
         clean_clause = strip_thinking_tags(clause)
         if not clean_clause or cancel_event.is_set():
             return
@@ -532,7 +547,7 @@ class RealtimeVoiceSession:
             "POST",
             self._cfg.tts_url,
             json=payload,
-            headers={"X-Client-Id": self._cfg.client_id},
+            headers=build_router_headers(client_id=self._cfg.client_id),
             timeout=60.0,
         ) as tts_resp:
             tts_resp.raise_for_status()
@@ -602,7 +617,7 @@ class RealtimeVoiceSession:
                 "POST",
                 self._cfg.chat_url,
                 json=chat_payload,
-                headers={"X-Client-Id": self._cfg.client_id},
+                headers=build_router_headers(client_id=self._cfg.client_id),
                 timeout=120.0,
             ) as chat_resp:
                 chat_resp.raise_for_status()
@@ -736,7 +751,7 @@ class RealtimeVoiceSession:
                 self.language = low
         raw_instr = sess.get("instructions")
         if isinstance(raw_instr, str):
-            self.instructions = raw_instr.strip() or DEFAULT_VOICE_INSTRUCTIONS
+            self.instructions = raw_instr.strip() or load_default_voice_instructions()
         raw_model = sess.get("model")
         if isinstance(raw_model, str) and raw_model.strip():
             self.model = raw_model.strip()

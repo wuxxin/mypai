@@ -8,32 +8,32 @@ providers:
   imageOrder:
     []
 
-# Model ids live in omp/agent/models.yml (strata-engine routed via http://localhost:21080/v1); qwen3.8-flash-next efforts: low|medium|xhigh.
+# Logical model aliases live in omp/agent/models.yml (routed via local-router); chat efforts: low|medium|xhigh.
 # Scope /models role edits & preset switches to the active session so derived ~/.omp/agent/config.yml never drifts from repo SSOT (omp >=19.8.6/#23675).
 modelRoleStorage: session
 modelRoles:
-  default: llama.cpp/qwen3.8-flash-next:medium
-  smol: llama.cpp/qwen3.8-flash-next:low
-  task: llama.cpp/qwen3.8-flash-next:medium
-  slow: llama.cpp/qwen3.8-flash-next:xhigh
-  plan: llama.cpp/qwen3.8-flash-next:xhigh
-  review: llama.cpp/qwen3.8-flash-next:xhigh
-  scout: llama.cpp/qwen3.8-flash-next:low
-  patcher: llama.cpp/qwen3.8-flash-next:low
-  debugger: llama.cpp/qwen3.8-flash-next:xhigh
-  security-reviewer: llama.cpp/qwen3.8-flash-next:xhigh
-  orchestrator: llama.cpp/qwen3.8-flash-next:xhigh
-  advisor: llama.cpp/qwen3.8-flash-next:medium
-  vision: llama.cpp/qwen3.8-flash-next
-  judge: llama.cpp/nanbeige4.3-3b
-  tiny: llama.cpp/nanbeige4.3-3b
-  memory: llama.cpp/qwen3.8-flash-next:low
-  commit: llama.cpp/nanbeige4.3-3b
-  widget: llama.cpp/nanbeige4.3-3b
+  default: llama.cpp/chat:medium
+  smol: llama.cpp/chat:low
+  task: llama.cpp/chat:medium
+  slow: llama.cpp/chat:xhigh
+  plan: llama.cpp/chat:xhigh
+  review: llama.cpp/chat:xhigh
+  scout: llama.cpp/chat:low
+  patcher: llama.cpp/chat:low
+  debugger: llama.cpp/chat:xhigh
+  security-reviewer: llama.cpp/chat:xhigh
+  orchestrator: llama.cpp/chat:xhigh
+  advisor: llama.cpp/chat:medium
+  vision: llama.cpp/chat
+  judge: llama.cpp/tiny
+  tiny: llama.cpp/tiny
+  memory: llama.cpp/chat:low
+  commit: llama.cpp/tiny
+  widget: llama.cpp/tiny
 
-  image: llama.cpp/z-image-turbo
-  speech: llama.cpp/kokoro
-  dictation: llama.cpp/whisper-1
+  image: llama.cpp/image
+  speech: llama.cpp/tts
+  dictation: llama.cpp/stt
 
 retry:
   enabled: true
@@ -41,17 +41,17 @@ retry:
   usageReservePolicy: confirm   # explicit intent: ask at reserve, then fall back (upstream default)
   fallbackChains:
     default:
-      - llama.cpp/qwen3.8-flash-next:medium
+      - llama.cpp/chat:medium
     task:
-      - llama.cpp/qwen3.8-flash-next:medium
+      - llama.cpp/chat:medium
     slow:
-      - llama.cpp/qwen3.8-flash-next:xhigh
+      - llama.cpp/chat:xhigh
     plan:
-      - llama.cpp/qwen3.8-flash-next:xhigh
+      - llama.cpp/chat:xhigh
     review:
-      - llama.cpp/qwen3.8-flash-next:medium
+      - llama.cpp/chat:medium
     scout:
-      - llama.cpp/qwen3.8-flash-next:low
+      - llama.cpp/chat:low
 
 task:
   eager: default
@@ -133,10 +133,10 @@ mnemopi:
 
   # Local OpenAI-compatible embedding service (no local ONNX daemon spawned)
   embeddingApiUrl: http://127.0.0.1:21080/v1
-  embeddingModel: qwen3-embedding
-  denseMinCosine: 0.5   # matches omp >=19.5.1 Qwen3/Harrier default for qwen3-embedding
+  embeddingModel: embedding
+  denseMinCosine: 0.5   # matches omp >=19.5.1 Qwen3/Harrier default for the configured embedding model
 
-  # Qwen3-Embedding is instruction-tuned: recall queries embed with an instruct prefix,
+  # Instruction-tuned embeddings use an instruct prefix for recall queries;
   # stored memories stay unchanged (omp >=18.20.3). Keep inputType off — llama.cpp's
   # OpenAI endpoint ignores it; it exists for NVIDIA NIM-style APIs.
   embeddingQueryPrefix: "Instruct: Given a personal-memory recall query, retrieve stored facts relevant to answering it\nQuery: "
@@ -144,10 +144,10 @@ mnemopi:
   # Local LLM for fact/entity extraction & sleep consolidation
   # Option A: use your configured `memory`/`tiny`/`smol` model role:
   llmMode: smol
-  # Option B: or pin explicitly to :21080 instead of role resolution:
+  # Option B: or pin explicitly to local-router instead of role resolution:
   # llmMode: remote
   # llmBaseUrl: http://127.0.0.1:21080/v1
-  # llmModel: qwen3.8-flash-next
+  # llmModel: chat
 
 # Agent Plugins packages (root plugin.json + skills/) wired into discovery by the
 # omp-plugins provider: skills/, commands/, prompts/, hooks/, tools/, mcp. Relative paths
