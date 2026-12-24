@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+from collections.abc import Mapping
 from pathlib import Path
 
 # Service hosts, ports, and URLs
@@ -35,7 +36,19 @@ DEFAULT_SIGNAL_RPC_URL = "http://127.0.0.1:20888"
 
 DEFAULT_POSTGRES_DSN = "postgresql://mypai@127.0.0.1:5432/mypai_gateway"
 
-# Default local models
+# Default logical model-class aliases (physical bindings live in config/inference/router.yml)
+LOGICAL_MODEL_ALIASES: tuple[str, ...] = (
+    "chat",
+    "tiny",
+    "embedding",
+    "fim",
+    "stt",
+    "tts",
+    "image",
+    "rerank",
+)
+
+# Default local models (transitional until T1 flips consumers to logical aliases)
 DEFAULT_LOCAL_CHAT_MODEL = "llama.cpp/qwen3.8-flash-next"
 DEFAULT_STT_MODEL = "whisper-1"
 DEFAULT_TTS_MODEL = "kokoro"
@@ -43,6 +56,10 @@ DEFAULT_TTS_VOICE = "af_heart"
 DEFAULT_EMBED_MODEL = "qwen3-embedding"
 DEFAULT_FIM_MODEL = "qwen2.5-coder-fim"
 DEFAULT_IMAGE_MODEL = "z-image-turbo"
+
+# Work Board stage defaults
+DEFAULT_BUILD_PRINT_TIMEOUT = "20m"
+DEFAULT_STAGE_GRACE_SECONDS = 120
 
 # Default cloud models
 DEFAULT_OMP_CLOUD_MODEL = "deepseek/deepseek-flash"
@@ -85,31 +102,121 @@ DEFAULT_PRUNE_MAX_JSONL_LINES = 500
 SYSTEM_MYPAI_SHARE_DIR = Path("/usr/share/mypai")
 
 
-def default_xdg_config_home() -> Path:
-    return Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+def expand_env_path(value: str | Path, *, env: Mapping[str, str] | None = None) -> Path:
+    """Expand ``$XDG_RUNTIME_DIR`` (with UID fallback), environment variables, and ``~``."""
+    source = os.environ if env is None else env
+    text = str(value)
+    if "XDG_RUNTIME_DIR" in text and not (source.get("XDG_RUNTIME_DIR") or "").strip():
+        fallback_xdg = f"/run/user/{os.getuid()}"
+        text = text.replace("${XDG_RUNTIME_DIR}", fallback_xdg).replace(
+            "$XDG_RUNTIME_DIR", fallback_xdg
+        )
+    if env is not None:
+        # Honor caller-supplied mapping deterministically without mutating os.environ.
+        for key, val in env.items():
+            text = text.replace(f"${{{key}}}", val).replace(f"${key}", val)
+        return Path(os.path.expandvars(text)).expanduser()
+    return Path(os.path.expandvars(text)).expanduser()
 
 
-def default_xdg_data_home() -> Path:
-    return Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
+def env_optional_path(name: str, *, env: Mapping[str, str] | None = None) -> Path | None:
+    """Return an expanded Path from env var *name*, or None when unset or blank."""
+    source = os.environ if env is None else env
+    raw = (source.get(name) or "").strip()
+    return expand_env_path(raw, env=source) if raw else None
 
 
-def default_xdg_state_home() -> Path:
-    return Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local" / "state"))
+def normalize_router_base_url(
+    raw: str | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Resolve and normalize the local-router base URL so it always ends with ``/v1``.
+
+    Precedence: explicit *raw* -> ``LOCAL_ROUTER_BASE_URL`` -> ``OPENAI_BASE_URL`` ->
+    ``DEFAULT_ROUTER_BASE_URL``.
+    """
+    source = os.environ if env is None else env
+    candidate = (
+        (raw or "").strip()
+        or (source.get("LOCAL_ROUTER_BASE_URL") or "").strip()
+        or (source.get("OPENAI_BASE_URL") or "").strip()
+        or DEFAULT_ROUTER_BASE_URL
+    ).rstrip("/")
+    if not candidate.endswith("/v1"):
+        candidate = f"{candidate}/v1"
+    return candidate
 
 
-def default_gateway_config_path() -> Path:
-    return default_xdg_config_home() / "mypai" / "gateway.yml"
+def resolve_gateway_url(
+    raw: str | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Resolve the Principal Gateway base URL (no trailing slash)."""
+    source = os.environ if env is None else env
+    return (
+        (raw or "").strip()
+        or (source.get("PRINCIPAL_GATEWAY_URL") or "").strip()
+        or DEFAULT_GATEWAY_URL
+    ).rstrip("/")
 
 
-def default_attachments_dir() -> Path:
-    return default_xdg_state_home() / "mypai" / "attachments"
+def resolve_dagu_base_url(
+    raw: str | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Resolve the Dagu HTTP base URL (no trailing slash)."""
+    source = os.environ if env is None else env
+    return (
+        (raw or "").strip() or (source.get("DAGU_BASE_URL") or "").strip() or DEFAULT_DAGU_BASE_URL
+    ).rstrip("/")
 
 
-def default_mypai_src_dir() -> Path:
-    return default_xdg_data_home() / "mypai" / "src"
+def resolve_dagu_auth(*, env: Mapping[str, str] | None = None) -> tuple[str, str]:
+    """Return ``(username, password)`` for Dagu loopback HTTP Basic Auth."""
+    source = os.environ if env is None else env
+    username = (source.get("DAGU_AUTH_BASIC_USERNAME") or "").strip() or DEFAULT_DAGU_AUTH_USER
+    password = source.get("DAGU_AUTH_BASIC_PASSWORD") or ""
+    return username, password
 
 
-def default_web_dist_dir(configured: Path | str | None = None) -> Path:
+def default_xdg_config_home(*, env: Mapping[str, str] | None = None) -> Path:
+    source = os.environ if env is None else env
+    raw = (source.get("XDG_CONFIG_HOME") or "").strip()
+    return expand_env_path(raw, env=source) if raw else Path.home() / ".config"
+
+
+def default_xdg_data_home(*, env: Mapping[str, str] | None = None) -> Path:
+    source = os.environ if env is None else env
+    raw = (source.get("XDG_DATA_HOME") or "").strip()
+    return expand_env_path(raw, env=source) if raw else Path.home() / ".local" / "share"
+
+
+def default_xdg_state_home(*, env: Mapping[str, str] | None = None) -> Path:
+    source = os.environ if env is None else env
+    raw = (source.get("XDG_STATE_HOME") or "").strip()
+    return expand_env_path(raw, env=source) if raw else Path.home() / ".local" / "state"
+
+
+def default_gateway_config_path(*, env: Mapping[str, str] | None = None) -> Path:
+    return default_xdg_config_home(env=env) / "mypai" / "gateway.yml"
+
+
+def default_attachments_dir(*, env: Mapping[str, str] | None = None) -> Path:
+    return default_xdg_state_home(env=env) / "mypai" / "attachments"
+
+
+def default_mypai_src_dir(*, env: Mapping[str, str] | None = None) -> Path:
+    return default_xdg_data_home(env=env) / "mypai" / "src"
+
+
+def default_web_dist_dir(
+    configured: Path | str | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> Path:
     """Resolve the WebUI ``web-dist`` directory deterministically.
 
     Precedence:
@@ -119,14 +226,15 @@ def default_web_dist_dir(configured: Path | str | None = None) -> Path:
     4. ``/usr/share/mypai/web-dist`` if ``index.html`` exists (system-package mode)
     5. Fallback ``${XDG_DATA_HOME:-~/.local/share}/mypai/web-dist`` (causes ``/ui`` to return HTTP 503)
     """
-    override = os.environ.get("MYPAI_UI_DIST_DIR", "").strip()
+    source = os.environ if env is None else env
+    override = (source.get("MYPAI_UI_DIST_DIR") or "").strip()
     if override:
-        return Path(os.path.expandvars(override)).expanduser()
+        return expand_env_path(override, env=source)
     if configured is not None:
         text = str(configured).strip()
         if text:
-            return Path(os.path.expandvars(text)).expanduser()
-    local_dist = default_xdg_data_home() / "mypai" / "web-dist"
+            return expand_env_path(text, env=source)
+    local_dist = default_xdg_data_home(env=source) / "mypai" / "web-dist"
     if (local_dist / "index.html").is_file():
         return local_dist
     system_dist = SYSTEM_MYPAI_SHARE_DIR / "web-dist"
@@ -135,15 +243,17 @@ def default_web_dist_dir(configured: Path | str | None = None) -> Path:
     return local_dist
 
 
-def default_prompts_dir() -> Path:
-    override = os.environ.get("MYPAI_PROMPTS_DIR", "").strip()
+def default_prompts_dir(*, env: Mapping[str, str] | None = None) -> Path:
+    source = os.environ if env is None else env
+    override = (source.get("MYPAI_PROMPTS_DIR") or "").strip()
     if override:
-        return Path(override).expanduser()
+        return expand_env_path(override, env=source)
     return Path.home() / ".omp" / "agent" / "prompts"
 
 
-def default_desktop_bridge_socket() -> Path:
-    xdg = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+def default_desktop_bridge_socket(*, env: Mapping[str, str] | None = None) -> Path:
+    source = os.environ if env is None else env
+    xdg = (source.get("XDG_RUNTIME_DIR") or "").strip() or f"/run/user/{os.getuid()}"
     return Path(xdg) / "mypai" / "desktop-bridge" / "desktop-bridge.sock"
 
 
@@ -151,14 +261,43 @@ def default_omp_daemon_dir() -> Path:
     return Path.home() / ".omp" / "run" / "daemon"
 
 
-def default_lifeos_dir() -> Path:
-    return Path(os.environ.get("LIFEOS_DIR") or (Path.home() / ".claude" / "LIFEOS")).expanduser()
+def default_lifeos_dir(*, env: Mapping[str, str] | None = None) -> Path:
+    source = os.environ if env is None else env
+    raw = (source.get("LIFEOS_DIR") or "").strip()
+    return expand_env_path(raw, env=source) if raw else Path.home() / ".claude" / "LIFEOS"
 
 
-def default_lifeos_cwd() -> Path:
-    return Path(
-        os.environ.get("LIFEOS_CWD") or (Path.home() / "agent-private" / "lifeos")
-    ).expanduser()
+def default_lifeos_cwd(*, env: Mapping[str, str] | None = None) -> Path:
+    source = os.environ if env is None else env
+    raw = (source.get("LIFEOS_CWD") or "").strip()
+    return expand_env_path(raw, env=source) if raw else Path.home() / "agent-private" / "lifeos"
+
+
+def default_local_work_root(*, env: Mapping[str, str] | None = None) -> Path:
+    return default_lifeos_cwd(env=env) / "WORK"
+
+
+def default_cloud_work_root(*, env: Mapping[str, str] | None = None) -> Path:
+    return default_xdg_state_home(env=env) / "mypai" / "work"
+
+
+def default_pim_snapshot_path(*, env: Mapping[str, str] | None = None) -> Path:
+    return default_lifeos_cwd(env=env) / "PIM" / "state" / "latest.json"
+
+
+def default_mood_protocol_path(*, env: Mapping[str, str] | None = None) -> Path:
+    return (
+        default_lifeos_cwd(env=env)
+        / "USER"
+        / "CUSTOMIZATIONS"
+        / "SKILLS"
+        / "Interview"
+        / "MoodProtocol.md"
+    )
+
+
+def default_mood_state_tool_path(*, env: Mapping[str, str] | None = None) -> Path:
+    return default_lifeos_dir(env=env) / "TOOLS" / "State.ts"
 
 
 def default_signal_inbox_dir() -> Path:
@@ -172,12 +311,13 @@ def default_syncthing_inbox_dir() -> Path:
 DEFAULT_GATEWAY_TOKEN_KPXC_URI = "kpxc://mypai/mypai@principal-gateway.localhost"
 
 
-def resolve_gateway_token() -> str:
+def resolve_gateway_token(*, env: Mapping[str, str] | None = None) -> str:
     """Return PRINCIPAL_GATEWAY_TOKEN from env, or fetch via host `sandbox-ctl secret get` when outside a sandbox."""
-    env_tok = os.environ.get("PRINCIPAL_GATEWAY_TOKEN", "").strip()
+    source = os.environ if env is None else env
+    env_tok = (source.get("PRINCIPAL_GATEWAY_TOKEN") or "").strip()
     if env_tok:
         return env_tok
-    if os.environ.get("SANDBOX") or os.environ.get("SANDBOX_NAME"):
+    if source.get("SANDBOX") or source.get("SANDBOX_NAME"):
         return ""
     sctl = shutil.which("sandbox-ctl")
     if not sctl:

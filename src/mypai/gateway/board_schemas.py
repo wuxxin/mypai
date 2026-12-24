@@ -20,6 +20,25 @@ ValidityConfidence = Literal["high", "medium", "low"]
 BoardPrincipalOutcome = Literal["shipped", "adjusted", "extended", "replanned", "parked"]
 BoardSource = Literal["lifeos", "principal"]
 BoardRiskLevel = Literal["low", "high"]
+ErrorClass = Literal[
+    "infra_unavailable",
+    "timeout",
+    "build_error",
+    "verify_error",
+    "policy_violation",
+    "unknown",
+]
+ERROR_CLASSES: frozenset[str] = frozenset(
+    {
+        "infra_unavailable",
+        "timeout",
+        "build_error",
+        "verify_error",
+        "policy_violation",
+        "unknown",
+    }
+)
+MERGEABLE_LANES: frozenset[str] = frozenset({"ideas", "blocked", "someday"})
 BoardStatus = Literal[
     "ideas",
     "backlog",
@@ -229,6 +248,18 @@ def parse_revisions_json(raw: Any) -> list[dict[str, Any]]:
     return [dict(item) for item in raw if isinstance(item, dict)]
 
 
+def parse_string_list_json(raw: Any) -> list[str]:
+    """Normalize a JSON array column (e.g. merged_from_ids) into a list of strings."""
+    if isinstance(raw, str) and raw.strip():
+        try:
+            raw = json.loads(raw)
+        except json.JSONDecodeError:
+            return []
+    if not isinstance(raw, list):
+        return []
+    return [str(item).strip() for item in raw if str(item).strip()]
+
+
 class BoardRevisionEntry(BaseModel):
     """Structured Principal revision/extension record stored in board_cards.revisions_json."""
 
@@ -375,7 +406,7 @@ class BoardPrivacyScopeUpdateRequest(BaseModel):
 
 
 class BoardRequestChangesRequest(BaseModel):
-    """Payload for POST /v1/board/cards/{id}/request-changes."""
+    """Payload for POST /v1/board/cards/{id}/request-changes (needs_plan_approval, planned, review)."""
 
     kind: BoardRevisionKind = "adjust"
     feedback: str = Field(min_length=1, max_length=10000)
@@ -387,6 +418,20 @@ class BoardRequestChangesRequest(BaseModel):
         cleaned = value.strip()
         if not cleaned:
             raise ValueError("feedback must not be blank")
+        return cleaned
+
+
+class BoardMergeRequest(BaseModel):
+    """Payload for POST /{v1,ui}/board/cards/{target_id}/merge (same-lane y -> x)."""
+
+    source_id: str = Field(min_length=1, max_length=128)
+
+    @field_validator("source_id")
+    @classmethod
+    def _strip_source_id(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("source_id must not be blank")
         return cleaned
 
 
@@ -459,6 +504,8 @@ class BoardStageCompleteRequest(BaseModel):
     outcome: Literal["ok", "fail"]
     artifacts: dict[str, Any] = Field(default_factory=dict)
     error: str | None = Field(default=None, max_length=4000)
+    error_class: ErrorClass | None = None
+    error_detail: str | None = Field(default=None, max_length=8000)
 
 
 def _iso(value: Any) -> str | None:
@@ -526,9 +573,18 @@ def serialize_board_card(row: dict[str, Any]) -> dict[str, Any]:
         "active_dagu_run_id": row.get("active_dagu_run_id"),
         "active_dagu_dag": row.get("active_dagu_dag"),
         "attempt_count": int(row.get("attempt_count", 0)),
+        "infra_retry_count": int(row.get("infra_retry_count") or 0),
+        "backoff_until": _iso(row.get("backoff_until")),
+        "stage_started_at": _iso(row.get("stage_started_at")),
+        "dagu_pipeline_run_id": row.get("dagu_pipeline_run_id"),
+        "dagu_hitl_step": row.get("dagu_hitl_step"),
+        "dagu_hitl_attempt_id": row.get("dagu_hitl_attempt_id"),
+        "merged_from_ids": parse_string_list_json(row.get("merged_from_ids")),
         "revision_count": int(row.get("revision_count", len(revisions))),
         "revisions_json": revisions,
         "last_error": row.get("last_error"),
+        "error_class": row.get("error_class"),
+        "error_detail": str(row.get("error_detail") or ""),
         "metadata": dict(row.get("metadata") or {}),
         "created_at": _iso(row.get("created_at")),
         "updated_at": _iso(row.get("updated_at")),
@@ -567,6 +623,8 @@ def serialize_board_event(row: dict[str, Any]) -> dict[str, Any]:
         "card_id": str(row["card_id"]),
         "actor": str(row["actor"]),
         "event_type": str(row["event_type"]),
+        "stage": row.get("stage"),
+        "error_class": row.get("error_class"),
         "payload": dict(row.get("payload") or {}),
         "created_at": _iso(row.get("created_at")),
     }

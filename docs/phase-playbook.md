@@ -114,7 +114,7 @@ Optimized for 5-hour rolling quota conservation and disciplined token spend acro
 
 - **Planning (`/grill-me`):** Frontier model in a fresh session until the phase spec is locked.
 - **`M0` single-threaded prep:** **Orchestrator** (or lightweight planner) for mechanical migrations, file moves, and baseline commits.
-- **Parallel `/swarm` waves:** Keep concurrency lean (2–3 workers, or smaller sequential waves). Reserve the frontier model for architecture/backend tracks and route docs, UI, or mechanical edits to `flash` / `flash_lite` (or Hydrogen High).
+- **Parallel `/swarm` waves:** Keep concurrency lean (2–3 workers, or smaller sequential waves). Reserve the frontier model for architecture/backend tracks and route docs, UI, or mechanical edits to `flash` / `flash_lite` (or Helium High).
 - **Context hygiene:** Watch active context growth during heavy reads/tool loops and open a fresh session between milestones (`M0` → Wave 1 → Closing Gate).
 
 ### High-Throughput Swarm Profile
@@ -122,8 +122,8 @@ Optimized for 5-hour rolling quota conservation and disciplined token spend acro
 Optimized for multi-day sprint headroom without 5-hour throttling, maximizing wall-clock throughput.
 
 - **Planning & Coordinator:** Frontier model (`pro` / Neon High) throughout `/grill-me`, wave coordination, merges, and closing gates.
-- **Parallel `/swarm` waves:** Fan out **4–6 disjoint `workspace: "share"` workers** simultaneously after `M0`.
-- **Worker model pinning:** Pin core architecture, security, inference, and backend tracks to the frontier model; pin documentation, UI, and cleanly bounded mechanical slices to Hydrogen High or `flash` / `flash_lite`.
+- **Parallel `/swarm` waves:** Fan out **4–9 disjoint `workspace: "share"` workers** simultaneously after `M0`.
+- **Worker model pinning:** Pin core architecture, security, inference, and backend tracks to the frontier model; pin documentation, UI, and cleanly bounded mechanical slices to Helium High or `flash` / `flash_lite`.
 
 ### Stage-by-Stage Cadence Guardrails
 
@@ -131,8 +131,10 @@ Optimized for multi-day sprint headroom without 5-hour throttling, maximizing wa
 | :--- | :--- | :--- | :--- |
 | **1. Phase Planning (`/grill-me`)** | Frontier model (fresh session) | Frontier model (fresh session) | Keep full reasoning until schemas, APIs, naming, and disjoint track boundaries are locked in `docs/phaseN-design-spec.md`. |
 | **2. Single-Threaded Prep (`M0`)** | **Orchestrator** | Frontier model (`pro` / Neon High) | Verify `make all && make docs` green and commit cleanly before starting any `/swarm` workers. |
-| **3. Parallel Waves (`/swarm`)** | Frontier Coordinator + lean 2–3 workers (`flash` / Hydrogen High on mechanical slices) | Frontier Coordinator + 4–9 parallel `workspace: "share"` workers (frontier on core, Hydrogen High / `flash` on docs/UI) | **Never launch `/swarm` while on `Orchestrator`** (workers inherit the coordinator's model by default). Open a fresh Coordinator session after `M0`. |
+| **3. Parallel Waves (`/swarm`)** | Frontier Coordinator + lean 2–3 workers (`flash` / Helium High on mechanical slices) | Frontier Coordinator + 4–9 parallel `workspace: "share"` workers (frontier on core, Helium High / `flash` on docs/UI) | **Never launch `/swarm` while on `Orchestrator`** (workers inherit the coordinator's model by default). Open a fresh Coordinator session after `M0`. |
 | **4. Merge, Live Upgrade & Gate** | Frontier Coordinator only | Frontier Coordinator only | Only the Coordinator merges worktrees, runs `make all && make docs`, triggers `POST /v1/system/upgrade`, verifies `Phases 0 → N`, and updates `history.md` / `todo.md`. |
+
+- **Verified programmatic milestone handoff:** When transitioning between milestones (`/grill-me` → `M0` → fresh `/swarm` Coordinator), the current agent can launch the next fresh session directly on the Principal's behalf (via the harness's conversation API — e.g., Antigravity's `conversations` skill `ConversationService/CreateConversation` with `"projectId": "$ANTIGRAVITY_PROJECT_ID"`, `"model": "pro"`, and the scoped handoff prompt) and return a clickable `conversation://<id>` link, avoiding manual copy-paste and keeping context lean without `/compact` bloat.
 
 ---
 
@@ -152,8 +154,7 @@ Embedded directly into every phase's normal workflow with minimal overhead:
 
 Scheduled exclusively at major architectural inflection points — **after Step 3 merge and *before* Step 4 live cutover** — so newly introduced trust boundaries and surfaces are audited before the next layer cements on top.
 
-- **Dedicated read-only `security-arch-auditor` worker:** Inspects the merged tree read-only across trust boundaries, privilege separation, auth/CSP/XSS/iframe/WS surfaces, architectural uniformity, and full legacy/dead-code residue.
-- **High-ROI Roadmap Checkpoints:** Tracked explicitly in [Backlog & TODO](todo.md) at the **End of Phase 12** (pre-Phase 13 API freeze), **End of Phase 13** (post-Svelte 5 SPA, PIM Gateway & Realtime Voice WS cutover), and **Phase 14 Pre-Packaging Gate** (pre-AUR `mypai` PKGBUILD).
+- **Dedicated `security-arch-auditor` worker:** Inspects the merged tree read-only across trust boundaries, privilege separation, auth/CSP/XSS/iframe/WS surfaces, architectural uniformity, and full legacy/dead-code residue.
 
 ---
 

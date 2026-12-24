@@ -17,6 +17,7 @@ from mypai.defaults import (
     DEFAULT_APPROVAL_TTL_SECONDS,
     DEFAULT_ATTACHMENT_RETENTION_SECONDS,
     DEFAULT_ATTACHMENT_UPLOAD_TTL_SECONDS,
+    DEFAULT_BUILD_PRINT_TIMEOUT,
     DEFAULT_CHAT_RECALL_SUMMARY_LIMIT,
     DEFAULT_CHAT_RECALL_TURN_LIMIT,
     DEFAULT_CHAT_RECENT_TURN_LIMIT,
@@ -39,6 +40,7 @@ from mypai.defaults import (
     DEFAULT_SESSION_TURN_TIMEOUT_SECONDS,
     DEFAULT_SESSION_UNLOAD_IDLE_SECONDS,
     DEFAULT_SIGNAL_RPC_URL,
+    DEFAULT_STAGE_GRACE_SECONDS,
     DEFAULT_STT_MODEL,
     DEFAULT_SYNCTHING_DEBOUNCE_SECONDS,
     DEFAULT_SYNCTHING_STORM_THRESHOLD_FILES,
@@ -48,16 +50,37 @@ from mypai.defaults import (
     DEFAULT_UI_TICKET_TTL_SECONDS,
     DEFAULT_UI_USERNAME,
     default_attachments_dir,
+    default_cloud_work_root,
     default_desktop_bridge_socket,
     default_gateway_config_path,
     default_lifeos_cwd,
-    default_lifeos_dir,
+    default_local_work_root,
+    default_mood_protocol_path,
+    default_mood_state_tool_path,
     default_omp_daemon_dir,
+    default_pim_snapshot_path,
     default_prompts_dir,
     default_signal_inbox_dir,
     default_syncthing_inbox_dir,
     default_web_dist_dir,
+    env_optional_path,
+    expand_env_path,
 )
+
+# Shared Phase 17 DecisionEngine contract literals (SSOT for config.py & decisions.py)
+DecisionKind = Literal["approval", "ask", "dagu_hitl", "board_triage"]
+DecisionOriginType = Literal["session", "terminal_escalate", "mcp", "workflow", "board"]
+DecisionRiskLevel = Literal["low", "normal", "high"]
+DecisionPolicyMode = Literal["human_only", "advisory", "delegate"]
+DecisionAction = Literal["approve", "revise", "deny", "escalate_human", "escalate_high_risk"]
+DecisionConfidence = Literal["high", "medium", "low"]
+DecisionPresenceState = Literal["active", "afk", "dnd"]
+DecisionRunnerKind = Literal["direct_llm", "tool_agent"]
+
+DECISION_ACTIONS: frozenset[str] = frozenset(
+    {"approve", "revise", "deny", "escalate_human", "escalate_high_risk"}
+)
+DECISION_CONFIDENCES: frozenset[str] = frozenset({"high", "medium", "low"})
 
 log = logging.getLogger(__name__)
 
@@ -83,18 +106,11 @@ def _default_attachments_dir() -> Path:
 
 
 def _expand_path(value: str | Path) -> Path:
-    text = str(value)
-    if "XDG_RUNTIME_DIR" in text and not os.environ.get("XDG_RUNTIME_DIR"):
-        fallback_xdg = f"/run/user/{os.getuid()}"
-        text = text.replace("${XDG_RUNTIME_DIR}", fallback_xdg).replace(
-            "$XDG_RUNTIME_DIR", fallback_xdg
-        )
-    return Path(os.path.expandvars(text)).expanduser()
+    return expand_env_path(value)
 
 
 def _env_optional_path(name: str) -> Path | None:
-    raw = os.environ.get(name, "").strip()
-    return _expand_path(raw) if raw else None
+    return env_optional_path(name)
 
 
 def parse_idle_duration(value: Any) -> float | None:
@@ -209,7 +225,7 @@ class StatelessControllerConfig(BaseModel):
         ]
     )
     preamble_file: Path | None = Field(
-        default_factory=lambda: default_prompts_dir() / "peer-controller.md"
+        default_factory=lambda: default_prompts_dir() / "judges" / "policy-judge.md"
     )
     cwd: Path = Field(default_factory=default_lifeos_cwd)
     extra_args: list[str] = Field(
@@ -324,8 +340,116 @@ class SyncthingConfig(BaseModel):
         return _expand_path(v)
 
 
+class DecisionJudgeConfig(BaseModel):
+    """Unified DecisionEngine judge runner profile (direct_llm or read-only tool_agent)."""
+
+    runner: DecisionRunnerKind
+    prompt_file: Path
+    timeout_seconds: float = Field(default=30.0, ge=1.0, le=300.0)
+    model: str | None = None
+    reasoning_effort: Literal["minimal", "low", "medium", "high"] | None = None
+    max_tokens: int = Field(default=2048, ge=256, le=8192)
+    command: list[str] = Field(default_factory=list)
+    cwd: Path | None = None
+    extra_args: list[str] = Field(default_factory=list)
+
+    @field_validator("prompt_file", mode="before")
+    @classmethod
+    def _validate_prompt_file(cls, v: Any) -> Path:
+        if v is None or (isinstance(v, str) and not v.strip()):
+            raise ValueError("DecisionJudgeConfig.prompt_file is required")
+        return _expand_path(v)
+
+    @field_validator("cwd", mode="before")
+    @classmethod
+    def _validate_cwd(cls, v: Any) -> Path | None:
+        if v is None or (isinstance(v, str) and not v.strip()):
+            return None
+        return _expand_path(v)
+
+    @model_validator(mode="after")
+    def _validate_runner_fields(self) -> DecisionJudgeConfig:
+        if self.runner == "direct_llm":
+            if not (self.model and self.model.strip()):
+                raise ValueError("direct_llm judge requires a non-empty 'model'")
+            self.model = self.model.strip()
+        elif not self.command:
+            raise ValueError("tool_agent judge requires a non-empty 'command' list")
+        return self
+
+
+def _all_risk_levels() -> list[DecisionRiskLevel]:
+    return ["low", "normal", "high"]
+
+
+class DecisionPolicyRule(BaseModel):
+    """One first-match rule in ``decisions.policies`` governing human escalation & delegation."""
+
+    kind: DecisionKind | Literal["*"] = "*"
+    origin_type: DecisionOriginType | Literal["*"] | None = None
+    source: str | None = None
+    dag_name: str | None = None
+    step_name: str | None = None
+    risk_levels: list[DecisionRiskLevel] = Field(default_factory=_all_risk_levels)
+    presence: list[DecisionPresenceState] | None = None
+    mode: DecisionPolicyMode = "human_only"
+    judge: str | None = None
+    require_high_confidence: bool = True
+    require_cited_rule_for_ask: bool = True
+
+    @model_validator(mode="after")
+    def _validate_judge_requirement(self) -> DecisionPolicyRule:
+        if self.mode in ("advisory", "delegate") and not (self.judge and self.judge.strip()):
+            raise ValueError(f"Policy rule with mode={self.mode!r} requires a 'judge' name")
+        return self
+
+
+class DecisionsConfig(BaseModel):
+    """Unified DecisionEngine configuration (judges + first-match policy rules)."""
+
+    enabled: bool = True
+    judges: dict[str, DecisionJudgeConfig] = Field(default_factory=dict)
+    policies: list[DecisionPolicyRule] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _validate_judge_refs(self) -> DecisionsConfig:
+        for idx, rule in enumerate(self.policies):
+            if rule.judge is not None and rule.judge not in self.judges:
+                raise ValueError(
+                    f"decisions.policies[{idx}] references unknown judge {rule.judge!r}"
+                )
+        return self
+
+
+class WorkflowNotificationsConfig(BaseModel):
+    """Quiet-by-default failure notification policy for general Dagu DAGs."""
+
+    default_failure_urgency: Literal["low", "normal", "urgent"] = "normal"
+    urgent_dags: list[str] = Field(default_factory=lambda: ["lifeos-security-hygiene"])
+    failure_cooldown_seconds: int = Field(default=3600, ge=0, le=86400)
+
+
+class NotificationsConfig(BaseModel):
+    """Top-level notification policies loaded from config/gateway.yml."""
+
+    workflows: WorkflowNotificationsConfig = Field(default_factory=WorkflowNotificationsConfig)
+
+
+class BoardStageTimeoutsConfig(BaseModel):
+    """Per-stage wall-clock execution timeouts (seconds) for stuck-run reconciliation."""
+
+    intake: int = Field(default=180, ge=30, le=7200)
+    plan: int = Field(default=360, ge=30, le=7200)
+    build: int = Field(default=1200, ge=60, le=14400)
+    verify: int = Field(default=480, ge=30, le=7200)
+    ship: int = Field(default=300, ge=30, le=7200)
+
+    def for_stage(self, stage: str) -> int:
+        return int(getattr(self, stage, self.build))
+
+
 def _default_pim_snapshot_path() -> Path:
-    return default_lifeos_cwd() / "PIM" / "state" / "latest.json"
+    return default_pim_snapshot_path()
 
 
 class UiConfig(BaseModel):
@@ -367,18 +491,11 @@ class PimConfig(BaseModel):
 
 
 def _default_mood_protocol_path() -> Path:
-    return (
-        default_lifeos_cwd()
-        / "USER"
-        / "CUSTOMIZATIONS"
-        / "SKILLS"
-        / "Interview"
-        / "MoodProtocol.md"
-    )
+    return default_mood_protocol_path()
 
 
 def _default_mood_state_tool_path() -> Path:
-    return default_lifeos_dir() / "TOOLS" / "State.ts"
+    return default_mood_state_tool_path()
 
 
 class MoodConfig(BaseModel):
@@ -502,13 +619,11 @@ class SystemOpsConfig(BaseModel):
 
 
 def _default_local_work_root() -> Path:
-    return default_lifeos_cwd() / "WORK"
+    return default_local_work_root()
 
 
 def _default_cloud_work_root() -> Path:
-    state_home = os.environ.get("XDG_STATE_HOME", "").strip()
-    base = _expand_path(state_home) if state_home else Path.home() / ".local" / "state"
-    return base / "mypai" / "work"
+    return default_cloud_work_root()
 
 
 class ValidityGateConfig(BaseModel):
@@ -537,6 +652,12 @@ class BoardConfig(BaseModel):
     high_priority_threshold: int = Field(default=200, ge=1, le=10000)
     default_cloud_runner: Literal["agy", "omp-cloud"] = "agy"
     max_attempts: int = Field(default=3, ge=1, le=20)
+    hitl_poll_seconds: float = Field(default=10.0, ge=1.0, le=300.0)
+    infra_retry_max: int = Field(default=3, ge=0, le=10)
+    infra_backoff_seconds: list[int] = Field(default_factory=lambda: [60, 180, 600])
+    stage_timeouts: BoardStageTimeoutsConfig = Field(default_factory=BoardStageTimeoutsConfig)
+    stage_grace_seconds: int = Field(default=DEFAULT_STAGE_GRACE_SECONDS, ge=10, le=1800)
+    build_print_timeout: str = Field(default=DEFAULT_BUILD_PRINT_TIMEOUT, min_length=2)
     validity_gate: ValidityGateConfig = Field(default_factory=ValidityGateConfig)
 
     @field_validator("local_work_root", mode="before")
@@ -561,6 +682,8 @@ class GatewayFileConfig(BaseModel):
     presence: PresenceConfig = Field(default_factory=PresenceConfig)
     attention: AttentionPolicyConfig = Field(default_factory=AttentionPolicyConfig)
     routing: RoutingConfig = Field(default_factory=RoutingConfig)
+    decisions: DecisionsConfig = Field(default_factory=DecisionsConfig)
+    notifications: NotificationsConfig = Field(default_factory=NotificationsConfig)
     signal: SignalSectionConfig = Field(default_factory=SignalSectionConfig)
     chat: ChatSectionConfig = Field(default_factory=ChatSectionConfig)
     syncthing: SyncthingConfig = Field(default_factory=SyncthingConfig)
@@ -709,6 +832,8 @@ class GatewayConfig(BaseSettings):
     presence: PresenceConfig = Field(default_factory=PresenceConfig)
     attention: AttentionPolicyConfig = Field(default_factory=AttentionPolicyConfig)
     routing: RoutingConfig = Field(default_factory=RoutingConfig)
+    decisions: DecisionsConfig = Field(default_factory=DecisionsConfig)
+    notifications: NotificationsConfig = Field(default_factory=NotificationsConfig)
     signal: SignalSectionConfig = Field(default_factory=SignalSectionConfig)
     chat: ChatSectionConfig = Field(default_factory=ChatSectionConfig)
     syncthing: SyncthingConfig = Field(default_factory=SyncthingConfig)
@@ -724,6 +849,8 @@ class GatewayConfig(BaseSettings):
         self.presence = file_cfg.presence
         self.attention = file_cfg.attention
         self.routing = file_cfg.routing
+        self.decisions = file_cfg.decisions
+        self.notifications = file_cfg.notifications
         self.signal = file_cfg.signal
         self.chat = file_cfg.chat
         if file_cfg.chat.summary_model:

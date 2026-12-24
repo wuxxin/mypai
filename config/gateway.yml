@@ -57,7 +57,7 @@ routing:
       - "--no-lifeos-prompt"
       - "--tools"
       - "read,grep,glob"
-    preamble_file: ~/.omp/agent/prompts/peer-controller.md
+    preamble_file: ~/.omp/agent/prompts/judges/policy-judge.md
     cwd: $LIFEOS_CWD
     extra_args:
       - "--no-lsp"
@@ -90,6 +90,106 @@ routing:
         - reason
       additionalProperties: false
     timeout_seconds: 30.0
+
+# Unified Phase 17 DecisionEngine configuration (judges + first-match policy rules).
+# Hard safety floor (enforced in Python): risk_level == "high" can NEVER run in delegate mode.
+# Note: routing.controller and board.validity_gate remain temporarily during M0->Wave 1 and are
+# deleted by Track T4A alongside delegation.py and validity_gate.py.
+decisions:
+  enabled: true
+  judges:
+    review-judge:
+      runner: direct_llm
+      model: chat
+      reasoning_effort: medium
+      max_tokens: 2048
+      timeout_seconds: 90.0
+      prompt_file: ~/.omp/agent/prompts/judges/review-judge.md
+    policy-judge:
+      runner: tool_agent
+      command:
+        - omp-call
+        - "--local"
+        - "--lifeos"
+        - "--ephemeral"
+        - "--silent"
+        - "--no-lifeos-prompt"
+        - "--tools"
+        - "read,grep,glob"
+      cwd: $LIFEOS_CWD
+      extra_args:
+        - "--no-lsp"
+        - "--no-skills"
+        - "--no-context-files"
+        - "--no-rules"
+      timeout_seconds: 30.0
+      prompt_file: ~/.omp/agent/prompts/judges/policy-judge.md
+  policies:
+    # Work Board human.task reviews attach advisory notes even on normal/high risk (never auto-approve high).
+    - kind: dagu_hitl
+      dag_name: work-board-pipeline
+      step_name: plan_review
+      risk_levels: [low]
+      mode: delegate
+      judge: review-judge
+      require_high_confidence: true
+    - kind: dagu_hitl
+      dag_name: work-board-pipeline
+      step_name: plan_review
+      risk_levels: [normal, high]
+      mode: advisory
+      judge: review-judge
+    - kind: dagu_hitl
+      dag_name: work-board-pipeline
+      step_name: ship_review
+      risk_levels: [low]
+      mode: delegate
+      judge: review-judge
+      require_high_confidence: true
+    - kind: dagu_hitl
+      dag_name: work-board-pipeline
+      step_name: ship_review
+      risk_levels: [normal, high]
+      mode: advisory
+      judge: review-judge
+    # Catch-all hard floor: any other high-risk request goes strictly to the human principal.
+    - kind: "*"
+      risk_levels: [high]
+      mode: human_only
+    # Local LifeOS operations airlock delegates low/normal approvals & rule-cited asks to policy-judge.
+    - kind: approval
+      source: session:lifeos-ops
+      risk_levels: [low, normal]
+      mode: delegate
+      judge: policy-judge
+      require_high_confidence: true
+    - kind: ask
+      source: session:lifeos-ops
+      risk_levels: [low, normal]
+      mode: delegate
+      judge: policy-judge
+      require_high_confidence: true
+      require_cited_rule_for_ask: true
+    # Terminal AFK escalations and general DAG human.task steps default to human_only (opt-in via policy).
+    - kind: approval
+      origin_type: terminal_escalate
+      risk_levels: [low, normal]
+      mode: human_only
+    - kind: ask
+      origin_type: terminal_escalate
+      risk_levels: [low, normal]
+      mode: human_only
+    - kind: dagu_hitl
+      dag_name: "*"
+      risk_levels: [low, normal]
+      mode: human_only
+
+notifications:
+  workflows:
+    default_failure_urgency: normal
+    urgent_dags:
+      - lifeos-security-hygiene
+    failure_cooldown_seconds: 3600
 
 signal:
   ask_cleanup: remote_delete
@@ -150,6 +250,17 @@ board:
   high_priority_threshold: 200
   default_cloud_runner: agy
   max_attempts: 3
+  hitl_poll_seconds: 10.0
+  infra_retry_max: 3
+  infra_backoff_seconds: [60, 180, 600]
+  stage_timeouts:
+    intake: 180
+    plan: 360
+    build: 1200
+    verify: 480
+    ship: 300
+  stage_grace_seconds: 120
+  build_print_timeout: "20m"
   validity_gate:
     enabled: true
     auto_approve_low_risk: true

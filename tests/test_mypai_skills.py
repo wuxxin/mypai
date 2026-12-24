@@ -25,8 +25,16 @@ MYPAI_OWNED_DOCS: tuple[Path, ...] = (
     OMP_SKILLS_DIR / "chat-history-recall" / "SKILL.md",
     REPO_ROOT / "omp" / "agent" / "prompts" / "principal-chat.md",
     REPO_ROOT / "omp" / "agent" / "prompts" / "lifeos-ops.md",
-    REPO_ROOT / "omp" / "agent" / "prompts" / "peer-controller.md",
+    REPO_ROOT / "omp" / "agent" / "prompts" / "judges" / "policy-judge.md",
+    REPO_ROOT / "omp" / "agent" / "prompts" / "judges" / "review-judge.md",
     REPO_ROOT / "omp" / "agent" / "prompts" / "session-summary.md",
+    REPO_ROOT / "omp" / "agent" / "prompts" / "voice-assistant.md",
+    REPO_ROOT / "omp" / "agent" / "prompts" / "dictation-cleanup.md",
+    REPO_ROOT / "omp" / "agent" / "prompts" / "board-privacy-classifier.md",
+    REPO_ROOT / "omp" / "agent" / "prompts" / "board-planner.md",
+    REPO_ROOT / "omp" / "agent" / "prompts" / "board-verifier.md",
+    REPO_ROOT / "omp" / "agent" / "prompts" / "signal-harvester.md",
+    REPO_ROOT / "omp" / "agent" / "prompts" / "media-briefing.md",
     REPO_ROOT / "omp" / "agent" / "LIFEOS_OMP_APPEND_SYSTEM.md",
     REPO_ROOT / "omp" / "agent" / "WATCHDOG.md",
     REPO_ROOT / "gemini" / "GEMINI.md",
@@ -272,17 +280,27 @@ def test_agent_prompts_and_gemini_contract_alignment() -> None:
     ):
         assert snippet in ops_text, f"lifeos-ops.md missing '{snippet}'"
 
-    # peer-controller.md decision values must stay in lockstep with config/gateway.yml output_schema
-    gw_cfg = yaml.safe_load((REPO_ROOT / "config" / "gateway.yml").read_text(encoding="utf-8"))
-    expected_decisions = gw_cfg["routing"]["controller"]["output_schema"]["properties"]["decision"][
-        "enum"
-    ]
-    ctrl_text = (REPO_ROOT / "omp" / "agent" / "prompts" / "peer-controller.md").read_text(
-        encoding="utf-8"
+    # Unified Phase 17 judge prompts must stay in lockstep with DecisionAction literals
+    expected_decisions = (
+        "approve",
+        "revise",
+        "deny",
+        "escalate_human",
+        "escalate_high_risk",
     )
-    for decision in expected_decisions:
-        assert decision in ctrl_text, (
-            f"peer-controller.md missing gateway.yml decision enum '{decision}'"
+    for judge_name in ("policy-judge.md", "review-judge.md"):
+        judge_text = (REPO_ROOT / "omp" / "agent" / "prompts" / "judges" / judge_name).read_text(
+            encoding="utf-8"
+        )
+        for decision in expected_decisions:
+            assert decision in judge_text, f"{judge_name} missing DecisionAction '{decision}'"
+
+    # config/gateway.yml decisions.judges must point to existing judge prompts
+    gw_cfg = yaml.safe_load((REPO_ROOT / "config" / "gateway.yml").read_text(encoding="utf-8"))
+    for judge_id, spec in gw_cfg["decisions"]["judges"].items():
+        rel_name = Path(spec["prompt_file"]).name
+        assert (REPO_ROOT / "omp" / "agent" / "prompts" / "judges" / rel_name).is_file(), (
+            f"decisions.judges.{judge_id} references missing prompt {rel_name}"
         )
 
     gemini_text = (REPO_ROOT / "gemini" / "GEMINI.md").read_text(encoding="utf-8")
