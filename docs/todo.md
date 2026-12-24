@@ -74,6 +74,11 @@ When working through Phases in Antigravity, **proactively remind the Principal b
     - **`caller_type` detection in `claude_shim.py`:** Fix inherited GUI env vars (`DISPLAY` / `WAYLAND_DISPLAY`) causing headless hook/subshell `claude-shim` calls to be mislabeled `interactive-gui` (534+ rows in 7d) instead of `headless-harness` / `hook`.
     - **Harness, model & agent grouping in `telemetry.py`:** Normalize `llama.cpp/<model>` vs `<model>` (`chat` vs `llama.cpp/chat`), group ephemeral `<pid>/omp` / `<pid>/claude-shim` hook leaves under their stable role/hook name instead of 600+ per-PID buckets in `SessionsUsageStrip`, and distinguish cloud Abo-quota (`agy`, `$0` API bill) from metered API costs cleanly.
 
+- **Unified Slash Commands (Signal + WebUI Chat) & Normal Fullscreen / Terminal Chat UX:**
+    - **Signal slash-command refresh & WebUI parity:** Streamline the Signal `/` command set for fast typing with clear, memorable names, add a concise `/help` overview, and share the same slash-command handler (with `/` command discovery/autocomplete) inside WebUI `#/chat` (`ChatView.svelte`).
+    - **Fullscreen WebUI chat mode:** Add a clean fullscreen/focus mode toggle on `#/chat` that feels like a normal dedicated chat app (full viewport height, streamlined message stream, live trace/chrome tucked away until requested).
+    - **Interactive Terminal (`TTY`) Principal Chat:** Extend `bin/principal-chat` with an interactive streaming terminal chat mode (attaching to the same durable `session:principal-chat` via Gateway HTTP/SSE) so you can chat naturally from a terminal with full shared history, Signal/WebUI continuity, and unified `/` commands.
+
 ---
 
 ## Parked / Revisit When Triggered
