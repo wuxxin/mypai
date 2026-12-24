@@ -178,6 +178,20 @@ voice:
   default_voice: af_heart
   default_language: en
 
+telemetry:
+  retention_days: 30
+
+biofeedback:
+  enabled: true
+  state_dir: $LIFEOS_CWD/USER/STATE
+  day_start: "05:00"
+
+voice_notes:
+  enabled: true
+  auto_file_min_confidence: high
+  signal_explicit_cue_only: true
+  default_board_privacy: private_required
+
 system_ops:
   # Opt-in: allow admin-role agents to submit /v1/system/{restart,upgrade} requests
   # (always HIGH-RISK cc_both Desktop + Signal gated; never auto-executed).

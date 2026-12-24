@@ -52,6 +52,7 @@ nav:
       - Core Upgrade & Packaging Flow: core-upgrade-flow.md
       - LifeOS Fresh Install & Upgrade Runbook: lifeos-upgrade-runbook.md
       - Phase Design Playbook: phase-playbook.md
+      - Phase 19 Design Spec: phase19-design-spec.md
       - Naming & Contracts SSOT: naming-and-contracts.md
       - History & Decisions: history.md
       - Backlog & TODO: todo.md

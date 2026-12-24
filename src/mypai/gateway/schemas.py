@@ -8,7 +8,7 @@ from urllib.parse import urlparse
 from pydantic import BaseModel, Field, field_validator, model_validator
 from starlette.requests import Request
 
-from mypai.gateway.config import DecisionOriginType, RoutingMode
+from mypai.gateway.config import DecisionConfidence, DecisionOriginType, RoutingMode
 
 CallerType = Literal[
     "workflow", "interactive-terminal", "headless-harness", "interactive-gui", "session"
@@ -574,6 +574,168 @@ class ChatTurnCreateRequest(BaseModel):
         if not self.text.strip() and not self.attachment_ids and not self.inform_id:
             raise ValueError("Chat turn requires text, attachment_ids, or inform_id")
         return self
+
+
+VoiceNoteRoute = Literal["board", "wish", "note", "chat"]
+VoiceNoteSource = Literal["syncthing", "desktop", "signal", "ui", "api"]
+TelemetrySummaryRange = Literal["24h", "7d", "30d"]
+TelemetryBucketLevel = Literal["harness", "model", "agent"]
+
+
+class VoiceNoteIngestRequest(BaseModel):
+    """Payload accepted by ``POST /{v1,ui}/voice-notes`` for contextual voice-note routing."""
+
+    transcript: str | None = Field(default=None, max_length=16000)
+    attachment_id: str | None = Field(default=None, max_length=128)
+    audio_path: str | None = Field(default=None, max_length=1024)
+    source: VoiceNoteSource = "api"
+    language: str | None = Field(default=None, max_length=16)
+    signal_explicit_cue_only: bool | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _require_voice_input(self) -> VoiceNoteIngestRequest:
+        has_transcript = bool(self.transcript and self.transcript.strip())
+        has_attachment = bool(self.attachment_id and self.attachment_id.strip())
+        has_audio = bool(self.audio_path and self.audio_path.strip())
+        if not (has_transcript or has_attachment or has_audio):
+            raise ValueError("Voice note requires transcript, attachment_id, or audio_path")
+        return self
+
+
+class VoiceNoteIngestResponse(BaseModel):
+    """Structured routing outcome returned by ``POST /{v1,ui}/voice-notes``."""
+
+    ok: bool = True
+    route: VoiceNoteRoute
+    confidence: DecisionConfidence
+    auto_filed: bool = False
+    title: str = ""
+    cleaned_body: str = ""
+    project_hint: str | None = None
+    target_entity_id: str | None = None
+    inform_id: str | None = None
+    detail: str = ""
+
+
+class BioFeedbackMindDimension(BaseModel):
+    """One Mind/Mood dimension entry from ``State.ts`` (``-3..+3``, zero excluded)."""
+
+    key: str
+    label: str
+    code: str
+    value: int | None = Field(default=None, ge=-3, le=3)
+    updated_at: str | None = None
+    stale: bool = False
+
+    @field_validator("value")
+    @classmethod
+    def _reject_zero(cls, v: int | None) -> int | None:
+        if v == 0:
+            raise ValueError("Mind/Mood dimension value uses -3..+3 with zero excluded")
+        return v
+
+
+class BioFeedbackBodyEntry(BaseModel):
+    """One WellTrack-compatible Body/Pain reading (``0 = Pain-Free``, ``1..5`` pain levels)."""
+
+    body_part: str
+    label: str
+    level: int = Field(ge=0, le=5)
+    level_label: str = ""
+    updated_at: str | None = None
+
+
+class BioFeedbackHistoryEntry(BaseModel):
+    """Unified chronological history item spanning Mind (``log.jsonl``) and Body (``body.jsonl``)."""
+
+    ts: str
+    day: str
+    kind: Literal["mind", "pain_free", "pain"]
+    summary: dict[str, Any] = Field(default_factory=dict)
+    entries: list[BioFeedbackBodyEntry] = Field(default_factory=list)
+    note: str = ""
+    source: str = ""
+
+
+class BioFeedbackSummaryResponse(BaseModel):
+    """Strictly non-PII staleness/timestamp summary returned by Bearer ``GET /v1/biofeedback/summary``."""
+
+    configured: bool = False
+    available: bool = False
+    last_mind_at: str | None = None
+    last_body_at: str | None = None
+    stale_dimensions_count: int = 0
+
+
+class BioFeedbackUiSnapshotResponse(BaseModel):
+    """Full read-only (Bio)-Feedback projection served strictly via UI-cookie ``GET /ui/biofeedback``."""
+
+    configured: bool = False
+    available: bool = False
+    day_start: str = "05:00"
+    current_day: str | None = None
+    generated_at: str | None = None
+    last_mind_at: str | None = None
+    last_body_at: str | None = None
+    stale_dimensions_count: int = 0
+    mind_dimensions: list[BioFeedbackMindDimension] = Field(default_factory=list)
+    latest_mind_note: str | None = None
+    body_active_regions: list[BioFeedbackBodyEntry] = Field(default_factory=list)
+    body_pain_free_today: bool | None = None
+    body_pain_free_days_14d: int = 0
+    body_logged_days_14d: int = 0
+    history_14d: list[BioFeedbackHistoryEntry] = Field(default_factory=list)
+    errors: dict[str, str] = Field(default_factory=dict)
+
+
+class TelemetryUsageBucket(BaseModel):
+    """Hierarchical usage aggregation node (``harness -> model -> agent``)."""
+
+    key: str
+    label: str
+    level: TelemetryBucketLevel
+    lane: Literal["local", "cloud", "mixed"] | None = None
+    turns: int = Field(default=0, ge=0)
+    input_tokens: int = Field(default=0, ge=0)
+    cached_input_tokens: int = Field(default=0, ge=0)
+    output_tokens: int = Field(default=0, ge=0)
+    total_tokens: int = Field(default=0, ge=0)
+    cost_usd: float = Field(default=0.0, ge=0.0)
+    avg_duration_ms: float | None = Field(default=None, ge=0.0)
+    children: list[TelemetryUsageBucket] = Field(default_factory=list)
+
+
+class TelemetrySummaryResponse(BaseModel):
+    """Cookie-only Total MyPAI Usage summary returned by ``GET /ui/telemetry/summary``."""
+
+    range: TelemetrySummaryRange = "7d"
+    retention_days: int = Field(default=30, ge=1, le=365)
+    since: str | None = None
+    turns: int = Field(default=0, ge=0)
+    success_turns: int = Field(default=0, ge=0)
+    input_tokens: int = Field(default=0, ge=0)
+    cached_input_tokens: int = Field(default=0, ge=0)
+    output_tokens: int = Field(default=0, ge=0)
+    total_tokens: int = Field(default=0, ge=0)
+    cost_usd: float = Field(default=0.0, ge=0.0)
+    avg_duration_ms: float | None = Field(default=None, ge=0.0)
+    local_turn_ratio: float = Field(default=0.0, ge=0.0, le=1.0)
+    buckets: list[TelemetryUsageBucket] = Field(default_factory=list)
+
+
+class BoardDedupProposal(BaseModel):
+    """Advisory duplicate-idea merge proposal emitted by ``board-stage dedup-ideas``."""
+
+    source_id: str = Field(min_length=1)
+    target_id: str = Field(min_length=1)
+    similarity: float = Field(ge=0.0, le=1.0)
+    is_duplicate: bool = True
+    confidence: DecisionConfidence = "medium"
+    recommended_target_id: str = Field(min_length=1)
+    reason: str = Field(min_length=1)
+    lane: Literal["local", "cloud"] | None = None
+    ask_id: str | None = None
 
 
 def resolve_caller_meta(

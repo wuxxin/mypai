@@ -71,7 +71,7 @@ DecisionRiskLevel = Literal["low", "normal", "high"]
 DecisionPolicyMode = Literal["human_only", "advisory", "delegate"]
 DecisionAction = Literal["approve", "revise", "deny", "escalate_human", "escalate_high_risk"]
 DecisionConfidence = Literal["high", "medium", "low"]
-DecisionPresenceState = Literal["active", "afk", "dnd"]
+DecisionPresenceState = Literal["active", "afk", "dnd", "mobile"]
 DecisionRunnerKind = Literal["direct_llm", "tool_agent"]
 RoutingMode = Literal["auto", "desktop", "mobile", "dnd"]
 
@@ -342,6 +342,7 @@ class DecisionPolicyRule(BaseModel):
     step_name: str | None = None
     risk_levels: list[DecisionRiskLevel] = Field(default_factory=_all_risk_levels)
     presence: list[DecisionPresenceState] | None = None
+    when_presence: list[DecisionPresenceState] | None = None
     mode: DecisionPolicyMode = "human_only"
     judge: str | None = None
     require_high_confidence: bool = True
@@ -447,6 +448,48 @@ class VoiceConfig(BaseModel):
     auto_pause_mobile_media: bool = True
     default_voice: str = Field(default="af_heart", min_length=1)
     default_language: Literal["en", "de", "auto"] = "en"
+
+
+class TelemetryConfig(BaseModel):
+    """Durable principal_turn_telemetry retention and summary window settings."""
+
+    retention_days: int = Field(default=30, ge=1, le=365)
+
+
+def _default_biofeedback_state_dir() -> Path:
+    return default_lifeos_cwd() / "USER" / "STATE"
+
+
+class BioFeedbackConfig(BaseModel):
+    """Read-only cookie-gated (Bio)-Feedback Mind/Mood + WellTrack Body/Pain settings."""
+
+    enabled: bool = True
+    state_dir: Path = Field(default_factory=_default_biofeedback_state_dir)
+    day_start: str = "05:00"
+
+    @field_validator("state_dir", mode="before")
+    @classmethod
+    def _validate_state_dir(cls, v: Any) -> Path:
+        if v is None or (isinstance(v, str) and not v.strip()):
+            return _default_biofeedback_state_dir()
+        return _expand_path(v)
+
+    @field_validator("day_start")
+    @classmethod
+    def _validate_day_start(cls, v: str) -> str:
+        text = v.strip()
+        if not _HHMM_RE.match(text):
+            raise ValueError(f"biofeedback.day_start must be HH:MM (24h), got {v!r}")
+        return text
+
+
+class VoiceNotesConfig(BaseModel):
+    """Contextual VoiceNoteRouter auto-filing and Signal cue-gating settings."""
+
+    enabled: bool = True
+    auto_file_min_confidence: DecisionConfidence = "high"
+    signal_explicit_cue_only: bool = True
+    default_board_privacy: Literal["private_required", "non_private"] = "private_required"
 
 
 class NamedSessionConfig(BaseModel):
@@ -596,6 +639,9 @@ class GatewayFileConfig(BaseModel):
     ui: UiConfig = Field(default_factory=UiConfig)
     pim: PimConfig = Field(default_factory=PimConfig)
     voice: VoiceConfig = Field(default_factory=VoiceConfig)
+    telemetry: TelemetryConfig = Field(default_factory=TelemetryConfig)
+    biofeedback: BioFeedbackConfig = Field(default_factory=BioFeedbackConfig)
+    voice_notes: VoiceNotesConfig = Field(default_factory=VoiceNotesConfig)
     system_ops: SystemOpsConfig = Field(default_factory=SystemOpsConfig)
     board: BoardConfig = Field(default_factory=BoardConfig)
     sessions: list[NamedSessionConfig] = Field(default_factory=list)
@@ -739,6 +785,9 @@ class GatewayConfig(BaseSettings):
     ui: UiConfig = Field(default_factory=UiConfig)
     pim: PimConfig = Field(default_factory=PimConfig)
     voice: VoiceConfig = Field(default_factory=VoiceConfig)
+    telemetry: TelemetryConfig = Field(default_factory=TelemetryConfig)
+    biofeedback: BioFeedbackConfig = Field(default_factory=BioFeedbackConfig)
+    voice_notes: VoiceNotesConfig = Field(default_factory=VoiceNotesConfig)
     system_ops: SystemOpsConfig = Field(default_factory=SystemOpsConfig)
     board: BoardConfig = Field(default_factory=BoardConfig)
 
@@ -757,6 +806,9 @@ class GatewayConfig(BaseSettings):
         self.ui = file_cfg.ui
         self.pim = file_cfg.pim
         self.voice = file_cfg.voice
+        self.telemetry = file_cfg.telemetry
+        self.biofeedback = file_cfg.biofeedback
+        self.voice_notes = file_cfg.voice_notes
         self.system_ops = file_cfg.system_ops
         self.board = file_cfg.board
 
