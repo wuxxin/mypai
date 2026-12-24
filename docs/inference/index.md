@@ -8,15 +8,15 @@ MyPAI's local inference plane runs inside a dedicated, deny-by-default `sandbox-
 
 | Service | Port | State | Engine & Model | Device / Isolation | Role in MyPAI |
 | :--- | :---: | :---: | :--- | :--- | :--- |
-| **`local-router`** | `21080` | Active | FastAPI / `uvicorn` (`src/mypai/inference/router.py`) | CPU only (`hardware: false`, RO `/data/public/machine-learning`) | Unified OpenAI API, `X-Client-Id` SQLite telemetry, `/v1/events` SSE, `/ui`, `/v1/audio/dictations`, `WS /v1/realtime` |
-| **`local-chat-strata`** | `20080` | Active | `strata` `v0.2.36.1` (`bin/strata-launcher`) | dGPU `gfx1100` (`hip0`, `concurrency=1`, S3 `SIGUSR1` marker) | Primary chat & vision MoE (`qwen3.8-flash-next`, 240K ctx), `peer-controller`, Validity Gate |
-| **`local-tiny`** | `20081` | Active | `llama-server` (`Nanbeige4.3-3B-Q4_K_M`) | iGPU `Vulkan0` (ROCm/KFD hidden, `0 MiB` dGPU) | `omp` `tiny`/`commit`/`widget`/`judge`, `llm-judge`, `chat.summary_model`, `intake-local`, dictation cleanup |
-| **`local-embedding`** | `20082` | Active | `llama-server` (`Qwen3-Embedding-0.6B-Q8_0`) | iGPU `Vulkan0` (ROCm/KFD hidden, `0 MiB` dGPU) | 1024-dim normalized vectors for PostgreSQL `pgvector` RRF recall, Mnemopi, `local-tools-mcp` |
-| **`local-fim`** | `20083` | Active | `llama-server` (`Qwen2.5-Coder-1.5B-Q4_K_M`) | iGPU `Vulkan0` (ROCm/KFD hidden, `0 MiB` dGPU, `f16` KV) | Low-latency Fill-in-the-Middle autocomplete (`/v1/completions`, `/infill`) for Zed (`config/zed/settings.fim.json`) |
-| **`local-stt`** | `20090` | Active | `bin/sherpa-stt-ctl` (`parakeet-tdt-0.6b-v3-int8`) | CPU only (`OMP_NUM_THREADS=6`, `OMP_WAIT_POLICY=PASSIVE`) | 25-language DE/EN speech-to-text for `local-tools-mcp`, Signal voice notes, dictations, Realtime Voice |
-| **`local-tts`** | `20095` | Active | `bin/kokoro-ctl` (`kokoro-onnx` 82M) | CPU only (`OMP_NUM_THREADS=8`, `OMP_WAIT_POLICY=PASSIVE`) | DE (`df_victoria`, `dm_martin`) & EN (`af_heart`) synthesis, Gateway voice notes, briefings, Realtime Voice |
-| **`local-rerank`** | `20086` | Disabled | `llama-server` (`Qwen3-Reranker-0.6B`) | iGPU `Vulkan0` (on-demand) | Document reranking (`POST /v1/rerank`); disabled by default |
-| **`local-image`** | `20100` | Disabled | `sd-server` (`z_image_turbo-Q8_0`) | `vulkan0,te=cpu` (on-demand) | Image generation (`POST /v1/images/generations`); disabled by default |
+| **`local-router`** | `21080` | Active | FastAPI / `uvicorn` (`src/mypai/inference/router.py`) | CPU only (`hardware: false`, RO `/data/public/machine-learning`) | Unified OpenAI API (logical aliases `chat`, `tiny`, `embedding`, `fim`, `stt`, `tts`, `image`, `rerank`), `X-MyPAI-Resolved-Model` header, `X-Client-Id` SQLite telemetry, `/v1/events` SSE, `/ui`, `/v1/audio/dictations`, `WS /v1/realtime` |
+| **`local-chat-strata`** | `20080` | Active | `strata` `v0.2.36.1` (`bin/strata-launcher`) | dGPU `gfx1100` (`hip0`, `concurrency=1`, S3 `SIGUSR1` marker) | Logical alias `chat` (primary chat & vision MoE, 240K ctx), `DecisionEngine` `review-judge` & `policy-judge` |
+| **`local-tiny`** | `20081` | Active | `llama-server` | iGPU `Vulkan0` (ROCm/KFD hidden, `0 MiB` dGPU) | Logical alias `tiny` (`omp` `tiny`/`commit`/`widget`/`judge`, `llm-call --role tiny`, `chat.summary_model: tiny`, `intake-local`, dictation cleanup) |
+| **`local-embedding`** | `20082` | Active | `llama-server` | iGPU `Vulkan0` (ROCm/KFD hidden, `0 MiB` dGPU) | Logical alias `embedding` (1024-dim normalized vectors for PostgreSQL `pgvector` RRF recall, Mnemopi, `local-tools-mcp`) |
+| **`local-fim`** | `20083` | Active | `llama-server` | iGPU `Vulkan0` (ROCm/KFD hidden, `0 MiB` dGPU, `f16` KV) | Logical alias `fim` (low-latency Fill-in-the-Middle autocomplete `/v1/completions`, `/infill` for Zed `config/zed/settings.fim.json`) |
+| **`local-stt`** | `20090` | Active | `bin/sherpa-stt-ctl` | CPU only (`OMP_NUM_THREADS=6`, `OMP_WAIT_POLICY=PASSIVE`) | Logical alias `stt` (25-language DE/EN speech-to-text for `local-tools-mcp`, Signal voice notes, dictations, Realtime Voice) |
+| **`local-tts`** | `20095` | Active | `bin/kokoro-ctl` | CPU only (`OMP_NUM_THREADS=8`, `OMP_WAIT_POLICY=PASSIVE`) | Logical alias `tts` (DE `df_victoria`/`dm_martin` & EN `af_heart` synthesis, Gateway voice notes, briefings, Realtime Voice) |
+| **`local-rerank`** | `20086` | Disabled | `llama-server` | iGPU `Vulkan0` (on-demand) | Logical alias `rerank` (`POST /v1/rerank`; disabled by default) |
+| **`local-image`** | `20100` | Disabled | `sd-server` | `vulkan0,te=cpu` (on-demand) | Logical alias `image` (`POST /v1/images/generations`; disabled by default) |
 
 Deep dives per subsystem:
 
