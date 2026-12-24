@@ -48,7 +48,7 @@ def _normalize_status(raw: Any, *, default: str = "idle") -> str:
 
 
 async def _scan_host_processes_async() -> list[dict[str, Any]]:
-    """Asynchronously scan non-mesh host processes (antigravity-gui, lifeos-pulse)."""
+    """Asynchronously scan non-mesh host service processes (lifeos-pulse)."""
     try:
         proc = await asyncio.create_subprocess_exec(
             "ps",
@@ -71,12 +71,7 @@ async def _scan_host_processes_async() -> list[dict[str, Any]]:
         pid_s, rss_s, etime, comm, args = parts
         if "systemd-run" in args or "peers-mcp" in args:
             continue
-        kind: str | None = None
-        if "pulse.ts" in args and comm != "bash":
-            kind = "pulse"
-        elif "/opt/Antigravity/antigravity" in args and "--type=" not in args:
-            kind = "antigravity-gui"
-        if not kind:
+        if "pulse.ts" not in args or comm == "bash":
             continue
         try:
             pid = int(pid_s)
@@ -87,7 +82,7 @@ async def _scan_host_processes_async() -> list[dict[str, Any]]:
             cwd: str | None = os.readlink(f"/proc/{pid}/cwd")
         except OSError:
             cwd = None
-        found.append({"pid": pid, "kind": kind, "rss_mib": rss_mib, "uptime": etime, "cwd": cwd})
+        found.append({"pid": pid, "kind": "pulse", "rss_mib": rss_mib, "uptime": etime, "cwd": cwd})
     return found
 
 
@@ -282,7 +277,7 @@ def _build_unified_agents(
             }
         )
 
-    # 3. Host processes: merge lifeos-pulse with /healthz; list antigravity-gui
+    # 3. Host service processes: merge lifeos-pulse with /healthz (Antigravity registers natively via daemon.sock)
     pulse_proc = next((p for p in host_processes if p.get("kind") == "pulse"), None)
     pulse_pid = pulse_proc["pid"] if pulse_proc is not None else None
     pulse_reachable = bool(pulse_health.get("reachable", False))
@@ -313,32 +308,6 @@ def _build_unified_agents(
                     "uptime": pulse_proc.get("uptime") if pulse_proc else None,
                     "rss_mib": pulse_proc.get("rss_mib") if pulse_proc else None,
                     "error": pulse_health.get("error"),
-                },
-            }
-        )
-
-    for proc in host_processes:
-        if proc.get("kind") != "antigravity-gui":
-            continue
-        pid = int(proc["pid"])
-        gui_actions = policy.actions_for_external_process(has_pid=True)
-        agents.append(
-            {
-                "id": f"pid:{pid}",
-                "pid": pid,
-                "source": f"{pid}/antigravity",
-                "type": "interactive-gui",
-                "llm": "cloud",
-                "created_at": None,
-                "title": "antigravity-gui",
-                "status": "active",
-                "cwd": proc.get("cwd"),
-                "owner": "external",
-                "started_at": None,
-                "actions": gui_actions,
-                "meta": {
-                    "rss_mib": proc.get("rss_mib"),
-                    "uptime": proc.get("uptime"),
                 },
             }
         )

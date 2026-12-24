@@ -1057,3 +1057,69 @@ async def test_send_peer_correlates_child_omp_peers_reply(tmp_path: Path) -> Non
         await mesh.close()
         unix_srv.close()
         await asyncio.wait_for(unix_srv.wait_closed(), timeout=2.0)
+
+
+@pytest.mark.asyncio
+async def test_list_peers_no_duplicate_synthetic_antigravity_gui_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """list_peers surfaces only native daemon.sock antigravity-bridge (never ps-scraped antigravity-gui)."""
+    import mypai.mcp.peers as peers_mod
+
+    home = tmp_path / "home"
+    shared_dir = home / "agent-shared" / "code" / "mypai"
+    shared_dir.mkdir(parents=True)
+    daemon_dir = tmp_path / "daemon"
+
+    unix_srv, _ = await _start_mock_daemon_sock(
+        daemon_dir,
+        initial_peers=[
+            {
+                "pid": 81001,
+                "project": str(shared_dir),
+                "cwd": str(shared_dir),
+                "status": "idle",
+                "title": "antigravity-bridge",
+                "agents": [],
+            }
+        ],
+    )
+
+    async def _fake_scan() -> list[dict[str, Any]]:
+        return [
+            {"pid": 81002, "kind": "pulse", "rss_mib": 25.0, "uptime": "02:00", "cwd": None},
+            {
+                "pid": 81999,
+                "kind": "antigravity-gui",
+                "rss_mib": 400.0,
+                "uptime": "01:00",
+                "cwd": None,
+            },
+        ]
+
+    monkeypatch.setattr(peers_mod, "_scan_host_processes_async", _fake_scan)
+
+    mesh = OmpMeshClient(daemon_dir=daemon_dir, title="omp-tester", my_pid=81000)
+    srv = create_server(
+        policy=PeersPolicy.load(role="admin", home_dir=home, environ={}),
+        mesh=mesh,
+        pulse_transport=httpx.MockTransport(
+            lambda _r: httpx.Response(200, json={"status": "ok", "uptime": 60})
+        ),
+        gateway_transport=httpx.MockTransport(
+            lambda _r: httpx.Response(200, json={"sessions": []})
+        ),
+    )
+    try:
+        listed = _tool_data(await srv.call_tool("list_peers", {}))
+        agents = listed["agents"]
+        gui_agents = [a for a in agents if a.get("type") == "interactive-gui"]
+        assert len(gui_agents) == 1
+        assert gui_agents[0]["id"] == "pid:81001"
+        assert gui_agents[0]["title"] == "antigravity-bridge"
+        assert not any(a.get("title") == "antigravity-gui" for a in agents)
+        assert any(a.get("id") == "pulse" and a.get("status") == "active" for a in agents)
+    finally:
+        await mesh.close()
+        unix_srv.close()
+        await asyncio.wait_for(unix_srv.wait_closed(), timeout=2.0)

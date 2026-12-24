@@ -1,9 +1,23 @@
 {
-  "mypai-telemetry": {
+  "mypai-hook": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "agy-hook --event SessionStart",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "agy-hook --event PreInvocation",
+        "timeout": 5
+      }
+    ],
     "Stop": [
       {
         "type": "command",
-        "command": "agy-telemetry-hook",
+        "command": "agy-hook --event Stop",
         "timeout": 5
       }
     ]

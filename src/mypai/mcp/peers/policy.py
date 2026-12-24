@@ -100,7 +100,7 @@ class PeersPolicy:
         return actions
 
     def actions_for_external_process(self, *, has_pid: bool = True) -> list[str]:
-        """Compute permitted actions[] for a non-mesh host process (pulse, antigravity-gui)."""
+        """Compute permitted actions[] for a non-mesh host service process (lifeos-pulse)."""
         return ["stop"] if (has_pid and self.can_signal_external()) else []
 
     @classmethod

@@ -6,9 +6,22 @@
 # Note: providers.webKeyless is intentionally NOT overridden here so web search stays available.
 
 # Always discover LifeOS skills (~/.omp/skills -> ~/.claude/skills) regardless of caller CWD.
+# Declarative hot-skills allowlist consumed by SkillCatalogExtension.ts; newly added LifeOS
+# skills default to cold automatically and remain discoverable in-process via find_skills.
 skills:
   customDirectories:
     - ~/.omp/skills
+  hotSkills:
+    - mypai
+    - sandbox-ctl
+    - local-pim
+    - StateLog
+    - BioFeedback
+    - chat-history-recall
+    - German
+    - review-work
+    - systematic-debugging
+    - system-prompts
 
 # Cap local router concurrency to 2 in-flight requests so LifeOS turns do not saturate local-router.
 providers:

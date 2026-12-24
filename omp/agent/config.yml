@@ -149,6 +149,22 @@ mnemopi:
   # llmBaseUrl: http://127.0.0.1:21080/v1
   # llmModel: chat
 
+# Declarative hot-skills allowlist consumed by SkillCatalogExtension.ts.
+# Any discovered skill not listed here is hidden on session_start via ctx.hideSkill()
+# (still directly loadable via skill://<name> and discoverable in <2 ms via find_skills).
+skills:
+  hotSkills:
+    - mypai
+    - sandbox-ctl
+    - local-pim
+    - StateLog
+    - BioFeedback
+    - chat-history-recall
+    - German
+    - review-work
+    - systematic-debugging
+    - system-prompts
+
 # Agent Plugins packages (root plugin.json + skills/) wired into discovery by the
 # omp-plugins provider: skills/, commands/, prompts/, hooks/, tools/, mcp. Relative paths
 # resolve against each session's cwd, so these are absolute (~ expanded). The tree lives in
