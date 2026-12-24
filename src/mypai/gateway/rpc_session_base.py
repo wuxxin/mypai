@@ -454,6 +454,7 @@ class SessionLiveTraceBuffer:
             "ts": iso_utc(datetime.now(timezone.utc)) or "",
             "kind": "tool_start",
             "text": preview,
+            "tool_id": tool_id,
             "tool_name": tool_name,
             "status": "running",
             "duration_ms": None,
@@ -487,6 +488,7 @@ class SessionLiveTraceBuffer:
             "ts": iso_utc(datetime.now(timezone.utc)) or "",
             "kind": "tool_update",
             "text": preview,
+            "tool_id": tool_id,
             "tool_name": tool_name,
             "status": "running",
             "duration_ms": None,
@@ -526,6 +528,7 @@ class SessionLiveTraceBuffer:
             "ts": iso_utc(datetime.now(timezone.utc)) or "",
             "kind": "tool_end",
             "text": preview,
+            "tool_id": tool_id,
             "tool_name": tool_name,
             "status": status,
             "duration_ms": duration_ms,
@@ -862,9 +865,11 @@ class BaseRpcSession:
             "active_turn_id": self._live_trace.active_turn_id,
             "kind": str(event.get("kind") or ""),
             "text": safe_text,
+            "tool_id": event.get("tool_id"),
             "tool_name": event.get("tool_name"),
             "status": event.get("status"),
             "duration_ms": event.get("duration_ms"),
+            "ts": event.get("ts"),
         }
         try:
             self._event_bus.publish("session_live", payload)

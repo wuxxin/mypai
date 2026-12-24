@@ -33,6 +33,7 @@ import {
   DEFAULT_CHAT_SCROLL_MEMORY,
   applyChatSseEvent,
   applyLiveTraceSseEvent,
+  applySessionLiveSseEvent,
   captureChatScroll,
   createInitialLiveTraceState,
   isLiveTraceStreaming,
@@ -334,30 +335,7 @@ class AppStore {
           this.overview = patchPresenceFromSse(this.overview, payload);
         }
         if (topic === 'session_live') {
-          const name =
-            typeof payload.session_name === 'string' ? payload.session_name.trim() : '';
-          if (name) {
-            const snap: SessionLiveRpcResponse = {
-              session_name: name,
-              status: typeof payload.status === 'string' ? payload.status : 'running',
-              active_turn_id:
-                typeof payload.active_turn_id === 'string' ||
-                typeof payload.active_turn_id === 'number'
-                  ? payload.active_turn_id
-                  : null,
-              started_at: typeof payload.started_at === 'string' ? payload.started_at : null,
-              thinking_preview:
-                typeof payload.thinking_preview === 'string' ? payload.thinking_preview : null,
-              tools: Array.isArray(payload.tools)
-                ? (payload.tools as SessionLiveRpcResponse['tools'])
-                : [],
-              events: Array.isArray(payload.events)
-                ? (payload.events as SessionLiveRpcResponse['events'])
-                : [],
-              read_only: true,
-            };
-            this.sessionLiveMap = { ...this.sessionLiveMap, [name]: snap };
-          }
+          this.applySessionLiveEvent(payload);
           return;
         }
         this.scheduleReconcile(topic);
@@ -475,6 +453,24 @@ class AppStore {
       }
     } finally {
       this.calibrationLoading = false;
+    }
+  }
+
+  setSessionLiveSnapshot(sessionName: string, snap: SessionLiveRpcResponse): void {
+    const name = sessionName.trim();
+    if (!name) return;
+    this.sessionLiveMap = {
+      ...this.sessionLiveMap,
+      [name]: { ...snap, session_name: name, read_only: true },
+    };
+  }
+
+  applySessionLiveEvent(payload: Record<string, unknown>): void {
+    const name = typeof payload.session_name === 'string' ? payload.session_name.trim() : '';
+    if (!name) return;
+    const merged = applySessionLiveSseEvent(this.sessionLiveMap[name], payload);
+    if (merged) {
+      this.sessionLiveMap = { ...this.sessionLiveMap, [name]: merged };
     }
   }
 

@@ -1,9 +1,11 @@
 import { shortHandle } from './format';
 import type {
   ActiveRunsSummary,
+  AgentSession,
   NormalizedTurn,
   OverviewResponse,
   RouterHierarchyModel,
+  SessionLiveTarget,
   SystemdUnit,
   UnitsGroup,
 } from './types';
@@ -349,6 +351,96 @@ export function classifySessionStatus(ag: {
   if (Boolean(ag.busy) || BUSY_AGENT_STATUSES.has(st)) return 'running';
   if (ACTIVE_AGENT_STATUSES.has(st)) return 'active';
   return 'idle';
+}
+
+function parseDaguTarget(raw: string): SessionLiveTarget | null {
+  const cleaned = raw.trim().replace(/^dagu:/, '');
+  if (!cleaned) return null;
+  // Prefer `dagu:{dagName}:{full_run_id}` (session_id format), then `dagu:{dagName}/{run_id}`
+  const colonIdx = cleaned.indexOf(':');
+  if (colonIdx > 0) {
+    const dagName = cleaned.slice(0, colonIdx).trim();
+    const runId = cleaned.slice(colonIdx + 1).trim();
+    if (dagName && runId) {
+      return { kind: 'dagu', dagName, runId, title: `dagu:${dagName}/${runId}` };
+    }
+  }
+  const slashIdx = cleaned.indexOf('/');
+  if (slashIdx > 0) {
+    const dagName = cleaned.slice(0, slashIdx).trim();
+    const runId = cleaned.slice(slashIdx + 1).trim();
+    if (dagName && runId) {
+      return { kind: 'dagu', dagName, runId, title: `dagu:${dagName}/${runId}` };
+    }
+  }
+  return null;
+}
+
+/**
+ * Resolve the cookie-only read-only live target for an active agent/run row.
+ * - RPC sessions (`session:<name>`): always parse session name from `ag.id` first
+ *   (never preferring `ag.session_id` UUID over `ag.id`).
+ * - Dagu runs: always parse `dag_name` and full `run_id` from `ag.session_id`
+ *   (`dagu:{wf}:{full_run_id}`) first (never preferring truncated 8-char `ag.id`).
+ */
+export function resolveLiveTarget(ag: AgentSession): SessionLiveTarget | null {
+  const st = classifySessionStatus(ag);
+  const rawId = typeof ag.id === 'string' ? ag.id.trim() : '';
+  const rawSource = typeof ag.source === 'string' ? ag.source.trim() : '';
+  const rawSid = typeof ag.session_id === 'string' ? ag.session_id.trim() : '';
+
+  if (
+    rawId.startsWith('session:') ||
+    ag.type === 'rpc' ||
+    rawSource.startsWith('session:') ||
+    rawSource.startsWith('session/')
+  ) {
+    let name = '';
+    if (rawId.startsWith('session:')) {
+      name = rawId.slice('session:'.length).trim();
+    } else if (rawSource.startsWith('session:')) {
+      name = rawSource.slice('session:'.length).trim();
+    } else if (rawSource.startsWith('session/')) {
+      name = rawSource.slice('session/'.length).trim();
+    } else if (rawId) {
+      name = rawId.replace(/^session:/, '').trim();
+    } else if (rawSid) {
+      name = rawSid.replace(/^session:/, '').trim();
+    }
+    if (name === 'lifeos-ops' || name === 'principal-chat') {
+      return { kind: 'rpc', sessionName: name, title: `session:${name}` };
+    }
+    if (st === 'running' && name) {
+      return { kind: 'rpc', sessionName: name, title: `session:${name}` };
+    }
+  }
+
+  if (
+    ag.type === 'workflow' ||
+    rawSid.startsWith('dagu:') ||
+    rawId.startsWith('dagu:') ||
+    rawSource.startsWith('dagu:') ||
+    rawSource.endsWith('/dagu')
+  ) {
+    if (rawSid.startsWith('dagu:')) {
+      const fromSid = parseDaguTarget(rawSid);
+      if (fromSid) return fromSid;
+    }
+    if (rawId.startsWith('dagu:')) {
+      const fromId = parseDaguTarget(rawId);
+      if (fromId) return fromId;
+    }
+    if (rawSid) {
+      const fromSidFallback = parseDaguTarget(rawSid);
+      if (fromSidFallback) return fromSidFallback;
+    }
+    if (rawId) {
+      const fromIdFallback = parseDaguTarget(rawId);
+      if (fromIdFallback) return fromIdFallback;
+    }
+  }
+
+  return null;
 }
 
 function clampNonNegInt(val: unknown): number {

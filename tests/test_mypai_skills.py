@@ -376,8 +376,10 @@ def test_agent_prompts_and_gemini_contract_alignment() -> None:
     pc_text = (REPO_ROOT / "omp" / "agent" / "prompts" / "principal-chat.md").read_text(
         encoding="utf-8"
     )
-    for snippet in ("/mood", "#/mood", "dagu_watch", "extract_document", "[peer:<caller>]", "120s"):
+    for snippet in ("/ui#/sessions", "dagu_watch", "extract_document", "[peer:<caller>]", "120s"):
         assert snippet in pc_text, f"principal-chat.md missing '{snippet}'"
+    for retired in ("/mood", "#/mood", "--mood", "Zero-LLM Hybrid Mood Review"):
+        assert retired not in pc_text, f"principal-chat.md still mentions retired '{retired}'"
 
     ops_text = (REPO_ROOT / "omp" / "agent" / "prompts" / "lifeos-ops.md").read_text(
         encoding="utf-8"
@@ -425,11 +427,14 @@ def test_agent_prompts_and_gemini_contract_alignment() -> None:
         "exec-local",
         "plan-cloud",
         "session:lifeos-ops",
-        "/v1/mood",
-        "403",
+        "/v1/mood*",
+        "retired",
+        "/ui/sessions/live/*",
+        "401",
         "agy-telemetry-hook",
         "/v1/system/",
         "skill://mypai",
         "skill://sandbox-ctl",
     ):
         assert snippet in gemini_text, f"gemini/GEMINI.md missing '{snippet}'"
+    assert "reject `PRINCIPAL_GATEWAY_TOKEN` with HTTP `403`" not in gemini_text

@@ -909,6 +909,154 @@ async def _append_notice(bucket: list[tuple[str, str]], title: str, body: str) -
     bucket.append((title, body))
 
 
+@pytest.mark.asyncio
+async def test_dictation_cancellation_cleanup_during_stop_wait_and_start_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cancellation during pw-record wait() or start()/mute_and_pause() never leaks WAV or mute state."""
+    monkeypatch.delenv("SANDBOX", raising=False)
+    monkeypatch.delenv("SANDBOX_NAME", raising=False)
+
+    runtime_dir = tmp_path / "runtime-cancel"
+
+    # 1. Cancellation during PipeWireAudioRecorder.stop() await proc.wait() unlinks WAV & kills proc
+    wait_started = asyncio.Event()
+    killed = False
+
+    class _HangingProc:
+        def __init__(self, wav_path: Path) -> None:
+            self.returncode: int | None = None
+            self._wav_path = wav_path
+
+        def send_signal(self, _sig: int) -> None:
+            self._wav_path.write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt ")
+
+        def terminate(self) -> None:
+            return None
+
+        def kill(self) -> None:
+            nonlocal killed
+            killed = True
+            self.returncode = -9
+
+        async def wait(self) -> int:
+            wait_started.set()
+            await asyncio.sleep(30.0)
+            return 0
+
+    async def _spawn_hanging(*cmd: str, **_kw: Any) -> _HangingProc:
+        return _HangingProc(Path(cmd[-1]))
+
+    mute_events: list[str] = []
+
+    class _TrackMute(MediaMuteController):
+        async def mute_and_pause(self) -> Any:
+            mute_events.append("mute")
+            return await super().mute_and_pause()
+
+        async def restore(self) -> Any:
+            mute_events.append("restore")
+            return await super().restore()
+
+    rec = PipeWireAudioRecorder(
+        runtime_dir=runtime_dir,
+        which=lambda n: "/usr/bin/pw-record" if n == "pw-record" else None,
+        process_spawner=_spawn_hanging,
+    )
+    ctrl = DictationController(
+        media_mute=_TrackMute(which=lambda _n: None),
+        recorder=rec,
+    )
+    res = await ctrl.start()
+    assert res.ok is True
+    wav_path = rec.wav_path
+    assert wav_path is not None and wav_path.exists()
+
+    stop_task = asyncio.create_task(ctrl.stop())
+    await wait_started.wait()
+    stop_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await stop_task
+
+    assert killed is True
+    assert not wav_path.exists(), "Temp WAV must be unlinked on cancellation during proc.wait()"
+    assert rec.wav_path is None
+    assert ctrl.recording is False
+    assert mute_events == ["mute", "restore"]
+
+    # 2. Cancellation during mute_and_pause() in start() rolls back media mute cleanly
+    mute_started = asyncio.Event()
+    rollback_events: list[str] = []
+
+    class _CancelDuringMute(MediaMuteController):
+        async def mute_and_pause(self) -> Any:
+            rollback_events.append("mute_begin")
+            self._snapshot = dict_mod.MediaMuteSnapshot(
+                sink_was_muted=False,
+                sink_muted_by_us=True,
+                paused_players=["org.mpris.MediaPlayer2.spotify"],
+            )
+            mute_started.set()
+            await asyncio.sleep(30.0)
+            return self._snapshot
+
+        async def restore(self) -> Any:
+            rollback_events.append("restore")
+            return await super().restore()
+
+    ctrl_cancel_mute = DictationController(
+        media_mute=_CancelDuringMute(which=lambda _n: None),
+        recorder=PipeWireAudioRecorder(
+            runtime_dir=runtime_dir,
+            which=lambda n: "/usr/bin/pw-record" if n == "pw-record" else None,
+            process_spawner=_spawn_hanging,
+        ),
+    )
+    t_mute = asyncio.create_task(ctrl_cancel_mute.start())
+    await mute_started.wait()
+    t_mute.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t_mute
+
+    assert ctrl_cancel_mute.recording is False
+    assert rollback_events == ["mute_begin", "restore"]
+
+    # 3. Cancellation during recorder.start() in start() rolls back media mute & unlinks WAV
+    spawn_started = asyncio.Event()
+    spawn_rollback_events: list[str] = []
+
+    class _TrackMute2(MediaMuteController):
+        async def mute_and_pause(self) -> Any:
+            spawn_rollback_events.append("mute")
+            return await super().mute_and_pause()
+
+        async def restore(self) -> Any:
+            spawn_rollback_events.append("restore")
+            return await super().restore()
+
+    async def _hanging_spawn(*_cmd: str, **_kw: Any) -> Any:
+        spawn_started.set()
+        await asyncio.sleep(30.0)
+
+    ctrl_cancel_spawn = DictationController(
+        media_mute=_TrackMute2(which=lambda _n: None),
+        recorder=PipeWireAudioRecorder(
+            runtime_dir=runtime_dir,
+            which=lambda n: "/usr/bin/pw-record" if n == "pw-record" else None,
+            process_spawner=_hanging_spawn,
+        ),
+    )
+    t_spawn = asyncio.create_task(ctrl_cancel_spawn.start())
+    await spawn_started.wait()
+    t_spawn.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t_spawn
+
+    assert ctrl_cancel_spawn.recording is False
+    assert spawn_rollback_events == ["mute", "restore"]
+    assert list(runtime_dir.glob("*.wav")) == []
+
+
 def test_attention_gui_routing_pill_inline_a2ui_and_zero_mood_artifacts() -> None:
     """Verify GTK4 AttentionController 4-mode routing, symbolic icons, inline A2UI, and zero Mood code."""
     recorded: list[tuple[str, str, dict[str, Any] | None]] = []

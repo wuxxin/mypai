@@ -1143,11 +1143,36 @@ async def test_cookie_only_telemetry_requests_proxy_and_fail_soft(
             )
         ).status_code == 401
 
+        # Same-origin enforced: missing origin, cross-site, or foreign Origin -> 403
+        assert (
+            await client.get(
+                "/ui/telemetry/turns/CL-abc/requests",
+                cookies={cfg.ui.cookie_name: raw_cookie},
+            )
+        ).status_code == 403
+        assert (
+            await client.get(
+                "/ui/telemetry/turns/CL-abc/requests",
+                cookies={cfg.ui.cookie_name: raw_cookie},
+                headers={"Sec-Fetch-Site": "cross-site"},
+            )
+        ).status_code == 403
+        assert (
+            await client.get(
+                "/ui/telemetry/turns/CL-abc/requests",
+                cookies={cfg.ui.cookie_name: raw_cookie},
+                headers={"Origin": "https://evil.example"},
+            )
+        ).status_code == 403
+
+        same_origin = {"Sec-Fetch-Site": "same-origin"}
+
         # Invalid call_id -> 422
         assert (
             await client.get(
                 "/ui/telemetry/turns/bad$id!/requests",
                 cookies={cfg.ui.cookie_name: raw_cookie},
+                headers=same_origin,
             )
         ).status_code == 422
 
@@ -1169,6 +1194,7 @@ async def test_cookie_only_telemetry_requests_proxy_and_fail_soft(
         r_ok = await client.get(
             "/ui/telemetry/turns/CL-abc-123/requests?limit=25",
             cookies={cfg.ui.cookie_name: raw_cookie},
+            headers=same_origin,
         )
         assert r_ok.status_code == 200
         assert r_ok.json()["call_id"] == "CL-abc-123"
@@ -1187,6 +1213,7 @@ async def test_cookie_only_telemetry_requests_proxy_and_fail_soft(
         r_down = await client.get(
             "/ui/telemetry/turns/CL-abc-123/requests",
             cookies={cfg.ui.cookie_name: raw_cookie},
+            headers=same_origin,
         )
         assert r_down.status_code == 200
         assert r_down.json()["call_id"] == "CL-abc-123"

@@ -8,8 +8,7 @@ Verifies:
   obsolete env vars (``LOCAL_ROUTER_URL``, ``LLAMA_CPP_BASE_URL``), or physical local model names.
 - Zero redundant ``LIFEOS_*`` env copies or redundant general-DAG ``handler_on.failure`` blocks
   (only ``lifeos-security-hygiene.yaml`` keeps ``--urgency urgent``, and Work Board DAGs stay quiet).
-- Zero 30+ line inline ``python3 -c`` blocks; mood & PIM DAGs use ``principal-mood trigger`` and
-  ``local-pim recap``.
+- Zero 30+ line inline ``python3 -c`` blocks; PIM DAGs use ``local-pim recap``.
 - Work Board stage DAGs capture real error tails (``--error-class``, ``--error-file``), align build
   timeouts (``1800s`` / ``20m`` ``--print-timeout``), and capture ``lifeos-review-prove.txt`` stdout+stderr.
 - ``hitl-smoke.yaml`` satisfies Dagu v2.31.1 ``human.task`` contracts, validated via

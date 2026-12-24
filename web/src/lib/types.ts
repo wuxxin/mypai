@@ -700,6 +700,7 @@ export interface SessionLiveRpcEvent {
   ts?: string | null;
   kind: string;
   text?: string | null;
+  tool_id?: string | null;
   tool_name?: string | null;
   status?: string | null;
   duration_ms?: number | null;
@@ -716,6 +717,10 @@ export interface SessionLiveRpcResponse {
   read_only: boolean;
   error?: string | null;
 }
+
+export type SessionLiveTarget =
+  | { kind: 'dagu'; dagName: string; runId: string; title?: string }
+  | { kind: 'rpc'; sessionName: string; title?: string };
 
 export interface RouterHierarchyAgent {
   agent: string;

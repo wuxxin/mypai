@@ -1167,7 +1167,7 @@
         const short = SERVICE_SHORT[name] || name;
         const off = missing.includes(name);
         const state = off ? 'expected, not online' : 'online';
-        return `<span class="${off ? 'svc-missing' : ''}" title="${name}: ${state}">${short}</span>`;
+        return `<span class="${off ? 'svc-missing' : ''}" title="${escapeHtml(name)}: ${state}">${escapeHtml(short)}</span>`;
       }).join(' ');
     }
 
@@ -1438,7 +1438,7 @@
 
         const tr = document.createElement('tr');
         tr.innerHTML = `
-          <td class="text-cell" style="color: var(--text-main);">${agent.toUpperCase()}</td>
+          <td class="text-cell" style="color: var(--text-main);">${escapeHtml(String(agent ?? '').toUpperCase())}</td>
           <td class="num-col">${actPost}</td>
           <td class="num-col">${actStream}</td>
           <td class="num-col">${fmtNum(postCalls)}</td>
@@ -1493,7 +1493,7 @@
 
         const tr = document.createElement('tr');
         tr.innerHTML = `
-          <td class="text-cell" style="color: var(--accent-purple);">${service.toUpperCase()}</td>
+          <td class="text-cell" style="color: var(--accent-purple);">${escapeHtml(String(service ?? '').toUpperCase())}</td>
           <td class="num-col">${actPost}</td>
           <td class="num-col">${actStream}</td>
           <td class="num-col">${fmtNum(postCalls)}</td>

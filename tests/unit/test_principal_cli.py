@@ -1,4 +1,4 @@
-"""Unit tests for consolidated Principal CLIs (--from-dagu, principal-mood, binary rename, hygiene)."""
+"""Unit tests for consolidated Principal CLIs (--from-dagu, binary rename, hygiene)."""
 
 from __future__ import annotations
 

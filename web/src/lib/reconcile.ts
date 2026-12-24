@@ -10,6 +10,9 @@ import type {
   LiveTraceToolStatus,
   OverviewResponse,
   PresenceSnapshot,
+  SessionLiveRpcEvent,
+  SessionLiveRpcResponse,
+  SessionLiveRpcTool,
 } from './types';
 
 export interface SseRefreshPlan {
@@ -592,6 +595,208 @@ export function applyLiveTraceSseEvent(
   }
 
   return state;
+}
+
+const MAX_SESSION_LIVE_THINKING_CHARS = 16_384;
+const MAX_SESSION_LIVE_TOOLS = 50;
+const MAX_SESSION_LIVE_EVENTS = 120;
+
+function trimSessionLiveThinking(text: string): string {
+  if (text.length <= MAX_SESSION_LIVE_THINKING_CHARS) return text;
+  return text.slice(text.length - MAX_SESSION_LIVE_THINKING_CHARS);
+}
+
+/**
+ * Pure reducer merging a Gateway `session_live` SSE event (either a full snapshot
+ * or an incremental backend delta) into existing `SessionLiveRpcResponse` state.
+ */
+export function applySessionLiveSseEvent(
+  prev: SessionLiveRpcResponse | undefined,
+  payload: Record<string, unknown>,
+): SessionLiveRpcResponse | null {
+  const name = typeof payload.session_name === 'string' ? payload.session_name.trim() : '';
+  if (!name) return null;
+
+  const isSnapshotPayload =
+    Array.isArray(payload.tools) ||
+    Array.isArray(payload.events) ||
+    typeof payload.thinking_preview === 'string';
+
+  if (isSnapshotPayload) {
+    return {
+      session_name: name,
+      status:
+        typeof payload.status === 'string' && payload.status
+          ? payload.status
+          : (prev?.status ?? 'running'),
+      active_turn_id:
+        typeof payload.active_turn_id === 'string' || typeof payload.active_turn_id === 'number'
+          ? payload.active_turn_id
+          : payload.active_turn_id === null
+            ? null
+            : (prev?.active_turn_id ?? null),
+      started_at:
+        typeof payload.started_at === 'string' ? payload.started_at : (prev?.started_at ?? null),
+      thinking_preview:
+        typeof payload.thinking_preview === 'string'
+          ? trimSessionLiveThinking(payload.thinking_preview)
+          : (prev?.thinking_preview ?? ''),
+      tools: Array.isArray(payload.tools)
+        ? (payload.tools as SessionLiveRpcTool[]).slice(-MAX_SESSION_LIVE_TOOLS)
+        : (prev?.tools ?? []).slice(),
+      events: Array.isArray(payload.events)
+        ? (payload.events as SessionLiveRpcEvent[]).slice(-MAX_SESSION_LIVE_EVENTS)
+        : (prev?.events ?? []).slice(),
+      read_only: true,
+      error: typeof payload.error === 'string' ? payload.error : (prev?.error ?? null),
+    };
+  }
+
+  const kind = typeof payload.kind === 'string' ? payload.kind.trim().toLowerCase() : '';
+  const ts = typeof payload.ts === 'string' && payload.ts ? payload.ts : new Date().toISOString();
+  const text = typeof payload.text === 'string' ? payload.text : '';
+  const toolName =
+    typeof payload.tool_name === 'string' && payload.tool_name.trim()
+      ? payload.tool_name.trim()
+      : null;
+  const toolId =
+    typeof payload.tool_id === 'string' && payload.tool_id.trim() ? payload.tool_id.trim() : null;
+  const statusStr =
+    typeof payload.status === 'string' && payload.status.trim() ? payload.status.trim() : null;
+  const durationMs =
+    typeof payload.duration_ms === 'number' && Number.isFinite(payload.duration_ms)
+      ? Math.max(0, Math.round(payload.duration_ms))
+      : null;
+  const activeTurnId =
+    typeof payload.active_turn_id === 'string' || typeof payload.active_turn_id === 'number'
+      ? payload.active_turn_id
+      : (prev?.active_turn_id ?? null);
+
+  const eventEntry: SessionLiveRpcEvent | null = kind
+    ? {
+        ts,
+        kind,
+        text,
+        tool_id: toolId,
+        tool_name: toolName,
+        status: statusStr,
+        duration_ms: durationMs,
+      }
+    : null;
+
+  if (kind === 'turn_start') {
+    return {
+      session_name: name,
+      status: statusStr ?? 'running',
+      active_turn_id: activeTurnId,
+      started_at: ts,
+      thinking_preview: '',
+      tools: [],
+      events: eventEntry ? [eventEntry] : [],
+      read_only: true,
+      error: null,
+    };
+  }
+
+  let nextThinking = prev?.thinking_preview ?? '';
+  let nextTools = (prev?.tools ?? []).slice();
+  const nextEvents = (prev?.events ?? []).slice();
+  let nextStatus = statusStr ?? prev?.status ?? 'running';
+  let nextActiveTurnId: string | number | null = activeTurnId;
+
+  if (kind === 'thinking') {
+    if (text) {
+      nextThinking = trimSessionLiveThinking(nextThinking + text);
+    }
+    nextStatus = statusStr ?? 'running';
+  } else if (kind === 'tool_start' && toolName) {
+    const resolvedId = toolId ?? `tool-${nextTools.length + 1}-${toolName}`;
+    const existingIdx = nextTools.findIndex((t) => t.id === resolvedId);
+    const entry: SessionLiveRpcTool = {
+      id: resolvedId,
+      name: toolName,
+      status: statusStr ?? 'running',
+      duration_ms: durationMs,
+      preview: text || null,
+    };
+    if (existingIdx >= 0) {
+      nextTools[existingIdx] = entry;
+    } else {
+      nextTools.push(entry);
+      if (nextTools.length > MAX_SESSION_LIVE_TOOLS) {
+        nextTools = nextTools.slice(nextTools.length - MAX_SESSION_LIVE_TOOLS);
+      }
+    }
+    nextStatus = 'running';
+  } else if ((kind === 'tool_update' || kind === 'tool_end') && toolName) {
+    let matchIdx = -1;
+    if (toolId) {
+      matchIdx = nextTools.findIndex((t) => t.id === toolId);
+    }
+    if (matchIdx < 0) {
+      for (let i = nextTools.length - 1; i >= 0; i -= 1) {
+        if (nextTools[i].name === toolName && nextTools[i].status.toLowerCase() === 'running') {
+          matchIdx = i;
+          break;
+        }
+      }
+    }
+    if (matchIdx < 0 && kind === 'tool_end') {
+      for (let i = nextTools.length - 1; i >= 0; i -= 1) {
+        if (nextTools[i].name === toolName) {
+          matchIdx = i;
+          break;
+        }
+      }
+    }
+    const toolStatus =
+      kind === 'tool_update' ? (statusStr ?? 'running') : (statusStr ?? 'done');
+    if (matchIdx >= 0) {
+      const existing = nextTools[matchIdx];
+      nextTools[matchIdx] = {
+        ...existing,
+        status: toolStatus,
+        duration_ms: durationMs ?? existing.duration_ms ?? null,
+        preview: text ? text : (existing.preview ?? null),
+      };
+    } else {
+      nextTools.push({
+        id: toolId ?? `tool-${nextTools.length + 1}-${toolName}`,
+        name: toolName,
+        status: toolStatus,
+        duration_ms: durationMs,
+        preview: text || null,
+      });
+      if (nextTools.length > MAX_SESSION_LIVE_TOOLS) {
+        nextTools = nextTools.slice(nextTools.length - MAX_SESSION_LIVE_TOOLS);
+      }
+    }
+    nextStatus = 'running';
+  } else if (kind === 'turn_end') {
+    nextStatus = statusStr ?? 'done';
+    if (nextStatus.toLowerCase() !== 'running') {
+      nextActiveTurnId = null;
+    }
+  }
+
+  if (eventEntry) {
+    nextEvents.push(eventEntry);
+    if (nextEvents.length > MAX_SESSION_LIVE_EVENTS) {
+      nextEvents.splice(0, nextEvents.length - MAX_SESSION_LIVE_EVENTS);
+    }
+  }
+
+  return {
+    session_name: name,
+    status: nextStatus,
+    active_turn_id: nextActiveTurnId,
+    started_at: prev?.started_at ?? (typeof payload.started_at === 'string' ? payload.started_at : ts),
+    thinking_preview: nextThinking,
+    tools: nextTools,
+    events: nextEvents,
+    read_only: true,
+    error: prev?.error ?? null,
+  };
 }
 
 export interface ChatScrollMemory {

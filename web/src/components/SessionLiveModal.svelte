@@ -7,12 +7,11 @@
   import type {
     SessionLiveDaguResponse,
     SessionLiveRpcResponse,
+    SessionLiveTarget,
   } from '../lib/types';
   import Modal, { type ModalBanner } from './Modal.svelte';
 
-  export type SessionLiveTarget =
-    | { kind: 'dagu'; dagName: string; runId: string; title?: string }
-    | { kind: 'rpc'; sessionName: string; title?: string };
+  export type { SessionLiveTarget };
 
   interface Props {
     open: boolean;
@@ -81,7 +80,9 @@
       if (t.kind === 'dagu') {
         daguData = await fetchSessionLiveDagu(t.dagName, t.runId);
       } else {
-        rpcData = await fetchSessionLiveRpc(t.sessionName);
+        const snap = await fetchSessionLiveRpc(t.sessionName);
+        rpcData = snap;
+        appStore.setSessionLiveSnapshot(t.sessionName, snap);
       }
     } catch (err) {
       error =
@@ -119,6 +120,7 @@
     }
     if (target.kind === 'rpc' && initialRpc) {
       rpcData = initialRpc;
+      appStore.setSessionLiveSnapshot(target.sessionName, initialRpc);
       return;
     }
     void loadTarget(target);

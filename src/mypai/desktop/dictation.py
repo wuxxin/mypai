@@ -426,6 +426,10 @@ class PipeWireAudioRecorder:
             with contextlib.suppress(OSError):
                 wav_path.unlink(missing_ok=True)
             raise DictationError(f"Failed to start pw-record: {exc}") from exc
+        except BaseException:
+            with contextlib.suppress(OSError):
+                wav_path.unlink(missing_ok=True)
+            raise
 
         self._proc = proc
         self._wav_path = wav_path
@@ -435,26 +439,39 @@ class PipeWireAudioRecorder:
         """Cleanly terminate ``pw-record`` (SIGINT -> SIGTERM -> SIGKILL) and return WAV path."""
         proc = self._proc
         wav_path = self._wav_path
-        self._proc = None
-        self._wav_path = None
         if proc is None:
+            self._wav_path = None
             return wav_path
 
-        if getattr(proc, "returncode", None) is None:
-            with contextlib.suppress(ProcessLookupError, AttributeError):
-                proc.send_signal(signal.SIGINT)
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=2.0)
-            except TimeoutError:
+        try:
+            if getattr(proc, "returncode", None) is None:
                 with contextlib.suppress(ProcessLookupError, AttributeError):
-                    proc.terminate()
+                    proc.send_signal(signal.SIGINT)
                 try:
                     await asyncio.wait_for(proc.wait(), timeout=2.0)
                 except TimeoutError:
                     with contextlib.suppress(ProcessLookupError, AttributeError):
-                        proc.kill()
-                    with contextlib.suppress(Exception):
-                        await proc.wait()
+                        proc.terminate()
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=2.0)
+                    except TimeoutError:
+                        with contextlib.suppress(ProcessLookupError, AttributeError):
+                            proc.kill()
+                        with contextlib.suppress(Exception):
+                            await proc.wait()
+        except BaseException:
+            if getattr(proc, "returncode", None) is None:
+                with contextlib.suppress(ProcessLookupError, AttributeError):
+                    proc.kill()
+            if wav_path is not None:
+                with contextlib.suppress(OSError):
+                    wav_path.unlink(missing_ok=True)
+            self._proc = None
+            self._wav_path = None
+            raise
+
+        self._proc = None
+        self._wav_path = None
         return wav_path
 
 
@@ -878,8 +895,8 @@ class DictationController:
             if self._recording:
                 return DictationResult(ok=True)
             ensure_host_dictation_environment()
-            await self._media_mute.mute_and_pause()
             try:
+                await self._media_mute.mute_and_pause()
                 await self._recorder.start()
             except Exception as exc:
                 await self._media_mute.restore()
@@ -888,6 +905,10 @@ class DictationController:
                     with contextlib.suppress(Exception):
                         await self._on_notify("Dictation unavailable", str(exc))
                 return DictationResult(ok=False, error=str(exc))
+            except BaseException:
+                await self._media_mute.restore()
+                self._emit_recording_state(False)
+                raise
 
             self._emit_recording_state(True)
             self._cap_task = asyncio.create_task(
@@ -903,8 +924,14 @@ class DictationController:
             if not self._recording and not self._recorder.recording:
                 return DictationResult(ok=True)
             self._cancel_cap_timer()
+            wav_hint = self._recorder.wav_path
             try:
                 wav_path = await self._recorder.stop()
+            except BaseException:
+                if wav_hint is not None:
+                    with contextlib.suppress(OSError):
+                        wav_hint.unlink(missing_ok=True)
+                raise
             finally:
                 # Guaranteed immediate media & tray state restoration on stop or error
                 await self._media_mute.restore()
@@ -954,10 +981,12 @@ class DictationController:
         """Abort any active recording during bridge shutdown, restoring media and unlinking WAV."""
         async with self._lock:
             self._cancel_cap_timer()
-            wav_path: Path | None = None
+            wav_path: Path | None = self._recorder.wav_path
             try:
                 if self._recording or self._recorder.recording:
-                    wav_path = await self._recorder.stop()
+                    stopped_path = await self._recorder.stop()
+                    if stopped_path is not None:
+                        wav_path = stopped_path
             finally:
                 await self._media_mute.restore()
                 self._emit_recording_state(False)

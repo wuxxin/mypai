@@ -955,8 +955,17 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
             headers=NO_STORE_HEADERS,
         )
 
-    async def ui_telemetry_turn_requests(request: Request) -> Response:
+    async def _require_cookie_same_origin(request: Request) -> Response | None:
         _session, err = await ctx.require_ui_session(request, allow_html_redirect=False)
+        if err is not None:
+            return err
+        origin_ok, reason = UiAuthManager.verify_same_origin(request)
+        if not origin_ok:
+            return JSONResponse({"error": reason}, status_code=403, headers=NO_STORE_HEADERS)
+        return None
+
+    async def ui_telemetry_turn_requests(request: Request) -> Response:
+        err = await _require_cookie_same_origin(request)
         if err is not None:
             return err
         raw_call_id = str(request.path_params.get("call_id") or "")
@@ -984,15 +993,6 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
             limit=limit,
         )
         return JSONResponse(payload, headers=NO_STORE_HEADERS)
-
-    async def _require_cookie_same_origin(request: Request) -> Response | None:
-        _session, err = await ctx.require_ui_session(request, allow_html_redirect=False)
-        if err is not None:
-            return err
-        origin_ok, reason = UiAuthManager.verify_same_origin(request)
-        if not origin_ok:
-            return JSONResponse({"error": reason}, status_code=403, headers=NO_STORE_HEADERS)
-        return None
 
     async def ui_session_live_dagu(request: Request) -> Response:
         err = await _require_cookie_same_origin(request)

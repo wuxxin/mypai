@@ -26,6 +26,7 @@ import {
 import {
   CHAT_TRACE_MODE_STORAGE_KEY,
   applyLiveTraceSseEvent,
+  applySessionLiveSseEvent,
   createInitialLiveTraceState,
   planRefreshForTopic,
   readChatTraceModePreference,
@@ -38,14 +39,17 @@ import {
   deriveActiveRunsSummary,
   extractRouterHierarchy,
   getUnifiedTurns,
+  resolveLiveTarget,
 } from '../src/lib/telemetry';
 import type { StorageLike } from '../src/lib/theme';
 import type {
+  AgentSession,
   AttentionItem,
   DecisionAuditEntry,
   GatewayAuditEvent,
   InformItem,
   OverviewResponse,
+  SessionLiveRpcResponse,
 } from '../src/lib/types';
 
 let sveltePluginRegistered = false;
@@ -672,5 +676,273 @@ describe('Phase 18 Svelte 5 SSR verification', () => {
     expect(src).toContain("{ key: 'ops', label: 'System Ops' }");
     expect(src).not.toContain("{ key: 'sessions'");
     expect(src).toContain('24h Model → Agent Summary');
+  });
+});
+
+describe('Phase 18 audit regressions: session_live delta merge & resolveLiveTarget', () => {
+  function makeAgent(overrides: Partial<AgentSession>): AgentSession {
+    return {
+      id: 'session:lifeos-ops',
+      pid: 4242,
+      source: '4242/omp',
+      type: 'headless-harness',
+      llm: 'local',
+      created_at: '2026-12-24T12:00:00Z',
+      title: 'lifeos-ops',
+      session_id: null,
+      session_title: null,
+      status: 'running',
+      busy: true,
+      cwd: '/tmp',
+      owner: 'gateway',
+      peers_role: 'peer',
+      approver: null,
+      turn_count: 1,
+      idle_remaining_s: null,
+      start: 'on_demand',
+      ...overrides,
+    };
+  }
+
+  test('resolveLiveTarget parses RPC session name from ag.id first (never UUID session_id) and Dagu full run_id from ag.session_id first', () => {
+    // RPC session with live omp UUID in session_id -> MUST resolve sessionName from ag.id
+    const rpcTarget = resolveLiveTarget(
+      makeAgent({
+        id: 'session:lifeos-ops',
+        session_id: '01945a2b-1111-7222-8333-444455556666',
+        type: 'headless-harness',
+        source: '4242/omp',
+        status: 'running',
+        busy: true,
+      }),
+    );
+    expect(rpcTarget).toEqual({
+      kind: 'rpc',
+      sessionName: 'lifeos-ops',
+      title: 'session:lifeos-ops',
+    });
+
+    // Idle principal-chat with UUID session_id still resolves cleanly from ag.id
+    const chatTarget = resolveLiveTarget(
+      makeAgent({
+        id: 'session:principal-chat',
+        session_id: '99999999-aaaa-7bbb-8ccc-dddddddddddd',
+        status: 'idle',
+        busy: false,
+      }),
+    );
+    expect(chatTarget).toEqual({
+      kind: 'rpc',
+      sessionName: 'principal-chat',
+      title: 'session:principal-chat',
+    });
+
+    // Dagu run with truncated 8-char ag.id and full UUID in ag.session_id -> MUST use full run_id
+    const daguTarget = resolveLiveTarget(
+      makeAgent({
+        id: 'dagu:build-cloud/abcd1234',
+        session_id: 'dagu:build-cloud:abcd1234-full-uuid',
+        type: 'workflow',
+        source: 'abcd1234/dagu',
+        owner: 'dagu',
+        status: 'running',
+        busy: true,
+      }),
+    );
+    expect(daguTarget).toEqual({
+      kind: 'dagu',
+      dagName: 'build-cloud',
+      runId: 'abcd1234-full-uuid',
+      title: 'dagu:build-cloud/abcd1234-full-uuid',
+    });
+
+    // Dagu fallback when session_id is null
+    const daguFallback = resolveLiveTarget(
+      makeAgent({
+        id: 'dagu:pim-sync-local/run-42',
+        session_id: null,
+        type: 'workflow',
+        source: 'run-42/dagu',
+      }),
+    );
+    expect(daguFallback).toEqual({
+      kind: 'dagu',
+      dagName: 'pim-sync-local',
+      runId: 'run-42',
+      title: 'dagu:pim-sync-local/run-42',
+    });
+
+    // Interactive terminal pid:* has no live modal target
+    expect(
+      resolveLiveTarget(
+        makeAgent({
+          id: 'pid:9999',
+          source: '9999/omp',
+          type: 'interactive-terminal',
+          session_id: 'some-uuid',
+        }),
+      ),
+    ).toBeNull();
+  });
+
+  test('applySessionLiveSseEvent merges incremental backend deltas into seeded snapshot without blanking state', () => {
+    const seeded: SessionLiveRpcResponse = {
+      session_name: 'lifeos-ops',
+      status: 'running',
+      active_turn_id: 'TN-1',
+      started_at: '2026-12-24T12:00:00Z',
+      thinking_preview: 'Initial thought. ',
+      tools: [
+        {
+          id: 'tc-1',
+          name: 'read_pim',
+          status: 'running',
+          duration_ms: null,
+          preview: 'scope=agenda',
+        },
+      ],
+      events: [
+        {
+          ts: '2026-12-24T12:00:01Z',
+          kind: 'thinking',
+          text: 'Initial thought. ',
+          tool_name: null,
+          status: 'running',
+          duration_ms: null,
+        },
+      ],
+      read_only: true,
+    };
+
+    // 1. Thinking delta appends to thinking_preview and preserves existing tools & events
+    const afterThink = applySessionLiveSseEvent(seeded, {
+      session_name: 'lifeos-ops',
+      active_turn_id: 'TN-1',
+      kind: 'thinking',
+      text: 'More thinking.',
+      tool_name: null,
+      status: 'running',
+      duration_ms: null,
+      ts: '2026-12-24T12:00:02Z',
+    });
+    expect(afterThink).not.toBeNull();
+    expect(afterThink?.thinking_preview).toBe('Initial thought. More thinking.');
+    expect(afterThink?.tools).toHaveLength(1);
+    expect(afterThink?.tools[0].name).toBe('read_pim');
+    expect(afterThink?.events).toHaveLength(2);
+
+    // 2. tool_update without tool_id still matches running tool by tool_name and preserves thinking
+    const afterUpdate = applySessionLiveSseEvent(afterThink ?? undefined, {
+      session_name: 'lifeos-ops',
+      active_turn_id: 'TN-1',
+      kind: 'tool_update',
+      text: 'Loaded 3 events',
+      tool_name: 'read_pim',
+      status: 'running',
+      duration_ms: null,
+      ts: '2026-12-24T12:00:03Z',
+    });
+    expect(afterUpdate?.thinking_preview).toBe('Initial thought. More thinking.');
+    expect(afterUpdate?.tools).toHaveLength(1);
+    expect(afterUpdate?.tools[0].preview).toBe('Loaded 3 events');
+
+    // 3. tool_end updates matching tool status + duration_ms and preserves thinking
+    const afterEnd = applySessionLiveSseEvent(afterUpdate ?? undefined, {
+      session_name: 'lifeos-ops',
+      active_turn_id: 'TN-1',
+      kind: 'tool_end',
+      text: 'Agenda ready',
+      tool_id: 'tc-1',
+      tool_name: 'read_pim',
+      status: 'done',
+      duration_ms: 84,
+      ts: '2026-12-24T12:00:04Z',
+    });
+    expect(afterEnd?.thinking_preview).toBe('Initial thought. More thinking.');
+    expect(afterEnd?.tools).toHaveLength(1);
+    expect(afterEnd?.tools[0]).toMatchObject({
+      id: 'tc-1',
+      name: 'read_pim',
+      status: 'done',
+      duration_ms: 84,
+      preview: 'Agenda ready',
+    });
+
+    // 4. Second tool_start adds new tool while keeping first
+    const afterTool2 = applySessionLiveSseEvent(afterEnd ?? undefined, {
+      session_name: 'lifeos-ops',
+      active_turn_id: 'TN-1',
+      kind: 'tool_start',
+      text: 'query=inbox',
+      tool_id: 'tc-2',
+      tool_name: 'read_mail',
+      status: 'running',
+      duration_ms: null,
+      ts: '2026-12-24T12:00:05Z',
+    });
+    expect(afterTool2?.tools).toHaveLength(2);
+    expect(afterTool2?.tools[1]).toMatchObject({
+      id: 'tc-2',
+      name: 'read_mail',
+      status: 'running',
+      preview: 'query=inbox',
+    });
+
+    // 5. turn_end finalizes status and clears active_turn_id while preserving thinking & tools
+    const afterDone = applySessionLiveSseEvent(afterTool2 ?? undefined, {
+      session_name: 'lifeos-ops',
+      active_turn_id: 'TN-1',
+      kind: 'turn_end',
+      text: '',
+      tool_name: null,
+      status: 'completed',
+      duration_ms: 320,
+      ts: '2026-12-24T12:00:06Z',
+    });
+    expect(afterDone?.status).toBe('completed');
+    expect(afterDone?.active_turn_id).toBeNull();
+    expect(afterDone?.thinking_preview).toBe('Initial thought. More thinking.');
+    expect(afterDone?.tools).toHaveLength(2);
+    expect(afterDone?.events).toHaveLength(6);
+
+    // 6. turn_start resets per-turn buffers cleanly for the next turn
+    const nextTurn = applySessionLiveSseEvent(afterDone ?? undefined, {
+      session_name: 'lifeos-ops',
+      active_turn_id: 'TN-2',
+      kind: 'turn_start',
+      text: '',
+      tool_name: null,
+      status: 'running',
+      duration_ms: null,
+      ts: '2026-12-24T12:01:00Z',
+    });
+    expect(nextTurn?.status).toBe('running');
+    expect(nextTurn?.active_turn_id).toBe('TN-2');
+    expect(nextTurn?.thinking_preview).toBe('');
+    expect(nextTurn?.tools).toEqual([]);
+    expect(nextTurn?.events).toHaveLength(1);
+
+    // 7. Bounded event ring buffer (cap 120)
+    let bounded = nextTurn ?? undefined;
+    for (let i = 0; i < 140; i += 1) {
+      bounded =
+        applySessionLiveSseEvent(bounded, {
+          session_name: 'lifeos-ops',
+          active_turn_id: 'TN-2',
+          kind: 'thinking',
+          text: `d${i} `,
+          status: 'running',
+          ts: '2026-12-24T12:01:01Z',
+        }) ?? undefined;
+    }
+    expect(bounded?.events.length).toBeLessThanOrEqual(120);
+
+    // 8. SessionLiveModal seeds appStore.sessionLiveMap on REST load/refresh
+    const modalSrc = readFileSync(
+      join(import.meta.dir, '..', 'src', 'components', 'SessionLiveModal.svelte'),
+      'utf8',
+    );
+    expect(modalSrc).toContain('appStore.setSessionLiveSnapshot(t.sessionName, snap)');
+    expect(modalSrc).toContain('appStore.setSessionLiveSnapshot(target.sessionName, initialRpc)');
   });
 });

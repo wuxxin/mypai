@@ -14,11 +14,12 @@
     classifySessionStatus,
     getUnifiedTurns,
     matchesSessionFilter,
+    resolveLiveTarget,
     turnElapsedSeconds,
   } from '../lib/telemetry';
-  import type { AgentSession, RouterSubRequest } from '../lib/types';
+  import type { RouterSubRequest, SessionLiveTarget } from '../lib/types';
   import CallTreeBranch from './CallTreeBranch.svelte';
-  import SessionLiveModal, { type SessionLiveTarget } from './SessionLiveModal.svelte';
+  import SessionLiveModal from './SessionLiveModal.svelte';
 
   let selectedSessionFilter = $state<string | null>(null);
   let kindFilter = $state<'all' | 'sessions' | 'oneoffs'>('all');
@@ -72,32 +73,6 @@
       appStore.sessionsTelemetryView = 'tree';
     }
   });
-
-  function resolveLiveTarget(ag: AgentSession): SessionLiveTarget | null {
-    const st = classifySessionStatus(ag);
-    if (ag.type === 'rpc' || ag.source?.startsWith('session:') || ag.id.startsWith('session:')) {
-      const name = String(ag.session_id || ag.id).replace(/^session:/, '');
-      if (name === 'lifeos-ops' || name === 'principal-chat') {
-        return { kind: 'rpc', sessionName: name, title: `session:${name}` };
-      }
-      if (st === 'running' && name) {
-        return { kind: 'rpc', sessionName: name, title: `session:${name}` };
-      }
-    }
-    if (ag.type === 'workflow' || ag.source?.startsWith('dagu:') || ag.id.startsWith('dagu:')) {
-      const raw = String(ag.id || ag.session_id || '').replace(/^dagu:/, '');
-      const parts = raw.split('/');
-      if (parts.length >= 2 && parts[0] && parts[1]) {
-        return {
-          kind: 'dagu',
-          dagName: parts[0],
-          runId: parts.slice(1).join('/'),
-          title: `dagu:${parts[0]}/${parts[1]}`,
-        };
-      }
-    }
-    return null;
-  }
 
   function openLiveModal(target: SessionLiveTarget): void {
     liveModalTarget = target;
