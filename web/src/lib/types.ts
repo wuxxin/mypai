@@ -751,6 +751,25 @@ export interface OpenRequestItem {
   expires_at?: string | null;
 }
 
+export interface DecisionAuditEntry {
+  id: string;
+  kind: string;
+  origin_type: string;
+  source: string;
+  risk_level: string;
+  policy_mode: string;
+  judge_name?: string | null;
+  decision: string;
+  confidence?: string | null;
+  reason: string;
+  cited_rule?: string | null;
+  checks?: string[];
+  auto_resolved: boolean;
+  target_entity_id?: string | null;
+  duration_ms?: number | null;
+  created_at?: string | null;
+}
+
 export interface HistoryItem {
   id: string;
   kind: string;
@@ -761,6 +780,8 @@ export interface HistoryItem {
   resolved_by?: string | null;
   resolved_at?: string | null;
   note?: string | null;
+  delegated_to?: string | null;
+  delegation_verdict?: Record<string, unknown> | null;
 }
 
 export interface ActiveRunsSummary {
@@ -856,6 +877,7 @@ export interface OverviewResponse {
   approvals: Array<Record<string, unknown>>;
   open_requests: OpenRequestItem[];
   recent_history: HistoryItem[];
+  decision_audit?: DecisionAuditEntry[];
   events: GatewayAuditEvent[];
   telemetry: Array<Record<string, unknown>>;
   rpc_turns?: Array<Record<string, unknown>>;

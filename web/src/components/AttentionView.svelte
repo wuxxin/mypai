@@ -22,9 +22,57 @@
   let boardRevKind = $state<Record<string, BoardRevisionKind>>({});
   let expandedSummaries = $state<Record<string, boolean>>({});
   let showHistory = $state<boolean>(false);
+  let expandedHistoryIds = $state<Record<string, boolean>>({});
+
+  function llmJudgeLabel(h: { resolved_by?: string | null; delegated_to?: string | null }): string | null {
+    const rb = String(h.resolved_by ?? '').trim();
+    if (rb.startsWith('decision:') || rb.startsWith('controller:')) {
+      return rb.split(':', 2)[1] || 'judge';
+    }
+    if (h.delegated_to) return String(h.delegated_to);
+    return null;
+  }
+
+  function itemAdvisory(item: AttentionItem): {
+    decision: string;
+    confidence: string;
+    reason: string;
+    checks: string[];
+  } | null {
+    const raw = (item.metadata as Record<string, unknown> | undefined)?.advisory;
+    if (!raw || typeof raw !== 'object') return null;
+    const obj = raw as Record<string, unknown>;
+    return {
+      decision: String(obj.decision ?? ''),
+      confidence: String(obj.confidence ?? ''),
+      reason: String(obj.reason ?? ''),
+      checks: Array.isArray(obj.checks) ? obj.checks.map((c) => String(c)) : [],
+    };
+  }
 
   const items = $derived(appStore.attention?.items ?? []);
   const recentHistory = $derived(appStore.overview?.recent_history ?? []);
+  const itemAdvisoryMap = $derived.by(() => {
+    const out: Record<
+      string,
+      { decision: string; confidence: string; reason: string; checks: string[] }
+    > = {};
+    for (const item of items) {
+      const adv = itemAdvisory(item);
+      if (adv) out[item.id] = adv;
+    }
+    return out;
+  });
+  const enrichedHistory = $derived(
+    recentHistory.map((h) => ({
+      item: h,
+      judge: llmJudgeLabel(h),
+      verdictObj:
+        h.delegation_verdict && typeof h.delegation_verdict === 'object'
+          ? h.delegation_verdict
+          : null,
+    })),
+  );
   const activeMoodBanners = $derived.by(() => {
     const detailed = Object.values(appStore.moodState?.active_reviews ?? {}).filter(
       (r): r is MoodReviewResponse => r.status === 'active',
@@ -331,6 +379,22 @@
             </div>
           {/if}
 
+          {#if itemAdvisoryMap[item.id]}
+            <div class="mt-2.5 rounded-lg border border-violet-500/35 bg-violet-500/5 p-2.5 text-xs dark:border-violet-400/30 dark:bg-violet-500/10">
+              <div class="flex flex-wrap items-center gap-1.5">
+                <span class="font-semibold text-violet-800 dark:text-violet-200">AI Advisory</span>
+                {#if itemAdvisoryMap[item.id].decision}
+                  <span class="rounded-full border border-violet-500/40 bg-violet-500/15 px-1.5 py-0.2 font-mono text-[10px] text-violet-800 dark:text-violet-200">
+                    {itemAdvisoryMap[item.id].decision}{itemAdvisoryMap[item.id].confidence ? ` (${itemAdvisoryMap[item.id].confidence})` : ''}
+                  </span>
+                {/if}
+              </div>
+              {#if itemAdvisoryMap[item.id].reason}
+                <p class="mt-1 text-slate-700 dark:text-slate-300">{itemAdvisoryMap[item.id].reason}</p>
+              {/if}
+            </div>
+          {/if}
+
           <!-- A2UI Surface (if attached) -->
           {#if getSurface(item)}
             <UiSurfaceRenderer
@@ -570,33 +634,74 @@
 
       {#if showHistory}
         <div class="divide-y divide-slate-200 border-t border-slate-200 dark:divide-slate-800/80 dark:border-slate-800/80">
-          {#each recentHistory as h (h.id)}
-            <div class="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-xs">
-              <div class="min-w-0 flex-1">
-                <span class="font-medium text-slate-800 dark:text-slate-200">{h.title}</span>
-                <code class="ml-2 text-[11px] text-slate-500 dark:text-slate-400">{shortHandle(h.id)}</code>
-                {#if h.note}
-                  <p class="mt-0.5 truncate text-[11px] text-slate-600 dark:text-slate-400">{h.note}</p>
-                {/if}
+          {#each enrichedHistory as { item: h, judge, verdictObj } (h.id)}
+            <div class="px-4 py-2.5 text-xs">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="min-w-0 flex-1">
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <span class="font-medium text-slate-800 dark:text-slate-200">{h.title}</span>
+                    <code class="text-[11px] text-slate-500 dark:text-slate-400">{shortHandle(h.id)}</code>
+                    {#if judge}
+                      <span class="rounded-full border border-violet-500/40 bg-violet-500/15 px-2 py-0.2 text-[10px] font-semibold text-violet-800 dark:text-violet-200">
+                        AI · {judge}
+                      </span>
+                    {/if}
+                  </div>
+                  {#if h.note}
+                    <p class="mt-0.5 truncate text-[11px] text-slate-600 dark:text-slate-400">{h.note}</p>
+                  {/if}
+                </div>
+                <div class="flex items-center gap-2 text-[11px]">
+                  {#if verdictObj || h.note}
+                    <button
+                      type="button"
+                      onclick={() =>
+                        (expandedHistoryIds = {
+                          ...expandedHistoryIds,
+                          [h.id]: !expandedHistoryIds[h.id],
+                        })}
+                      class="text-[11px] font-medium text-sky-700 hover:underline dark:text-sky-300"
+                    >
+                      {expandedHistoryIds[h.id] ? 'Hide' : 'Details'}
+                    </button>
+                  {/if}
+                  <span
+                    class="rounded-full border px-2 py-0.5 font-medium {h.status === 'approved' ||
+                    h.status === 'answered'
+                      ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-200'
+                      : h.status === 'denied'
+                        ? 'border-rose-500/40 bg-rose-500/15 text-rose-700 dark:text-rose-200'
+                        : 'border-slate-300 bg-slate-100 text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'}"
+                  >
+                    {h.status}
+                  </span>
+                  {#if h.resolved_by}
+                    <span class="text-slate-600 dark:text-slate-400">by {h.resolved_by}</span>
+                  {/if}
+                  {#if h.resolved_at}
+                    <span class="text-slate-500">{fmtRelativeTime(h.resolved_at)}</span>
+                  {/if}
+                </div>
               </div>
-              <div class="flex items-center gap-2 text-[11px]">
-                <span
-                  class="rounded-full border px-2 py-0.5 font-medium {h.status === 'approved' ||
-                  h.status === 'answered'
-                    ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-200'
-                    : h.status === 'denied'
-                      ? 'border-rose-500/40 bg-rose-500/15 text-rose-700 dark:text-rose-200'
-                      : 'border-slate-300 bg-slate-100 text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'}"
-                >
-                  {h.status}
-                </span>
-                {#if h.resolved_by}
-                  <span class="text-slate-600 dark:text-slate-400">by {h.resolved_by}</span>
-                {/if}
-                {#if h.resolved_at}
-                  <span class="text-slate-500">{fmtRelativeTime(h.resolved_at)}</span>
-                {/if}
-              </div>
+              {#if expandedHistoryIds[h.id]}
+                <div class="mt-2 space-y-1 rounded-lg border border-slate-200 bg-slate-50 p-2.5 text-[11px] text-slate-700 dark:border-slate-800 dark:bg-slate-950/70 dark:text-slate-300">
+                  {#if h.note}
+                    <div><span class="font-semibold">Note / Answer:</span> {h.note}</div>
+                  {/if}
+                  {#if verdictObj?.reason}
+                    <div><span class="font-semibold">Judge Reason:</span> {String(verdictObj.reason)}</div>
+                  {/if}
+                  {#if verdictObj?.cited_rule}
+                    <div>
+                      <span class="font-semibold">Cited Rule:</span>
+                      <code class="ml-1 font-mono text-violet-700 dark:text-violet-300">{String(verdictObj.cited_rule)}</code>
+                    </div>
+                  {/if}
+                  {#if verdictObj?.confidence}
+                    <div><span class="font-semibold">Confidence:</span> {String(verdictObj.confidence)}</div>
+                  {/if}
+                </div>
+              {/if}
             </div>
           {/each}
         </div>

@@ -495,3 +495,30 @@ async def test_hitl_bridge_reconciles_external_dagu_ui_decisions_into_approvals(
     decisions = [r["decision"] for r in approvals.resolutions]
     assert decisions == ["approved", "denied", "cancelled"]
     assert all(r["resolved_by"] == "dagu:ui" for r in approvals.resolutions)
+
+
+@pytest.mark.asyncio
+async def test_deliver_callback_skips_dagu_echo_on_external_dagu_resolution() -> None:
+    """Reconciled Dagu UI/push_back resolutions (resolved_by='dagu:*') never echo stop/reject back."""
+    from typing import cast
+
+    from mypai.gateway.delivery import deliver_callback_with_retry
+
+    wf = _FakeHitlWorkflows()
+    delivered, err = await deliver_callback_with_retry(
+        url="dagu://hitl-smoke/run-1/review_gate",
+        payload={
+            "id": "AP-1",
+            "status": "cancelled",
+            "resolved_by": "dagu:ui",
+            "metadata": {"dagu_step_kind": "human_task"},
+        },
+        http_client=cast(Any, None),
+        workflows=cast(Any, wf),
+        dagu_decision="cancelled",
+        dagu_note="Pushed back or rewound in Dagu UI",
+        backoffs=(),
+    )
+    assert delivered is True
+    assert err is None
+    assert wf.calls == []

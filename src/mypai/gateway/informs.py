@@ -1065,6 +1065,7 @@ class InformService:
         *,
         read_channel: ReadChannel = "ui",
         actor: str | None = None,
+        record_presence: bool = True,
     ) -> dict[str, Any] | None:
         """Mark an inform read, close GNOME notifications, and sync Signal read state."""
         if self._db is None:
@@ -1086,7 +1087,10 @@ class InformService:
         await self._close_desktop_notifications(inform_id)
         if read_channel != "messenger":
             await self._sync_messenger_read(updated)
-        self._presence.record_interaction("messenger" if read_channel == "messenger" else "desktop")
+        if record_presence:
+            self._presence.record_interaction(
+                "messenger" if read_channel == "messenger" else "desktop"
+            )
         if hasattr(self._db, "notify_request_resolved"):
             try:
                 await self._db.notify_request_resolved("inform", inform_id)
@@ -1097,6 +1101,51 @@ class InformService:
             {"inform_id": inform_id, "read_channel": read_channel, "actor": actor},
         )
         return updated
+
+    async def mark_read_for_board_card(
+        self,
+        card_id: str,
+        *,
+        gates: tuple[str, ...] | None = None,
+        read_channel: ReadChannel = "ui",
+        actor: str | None = None,
+    ) -> int:
+        """Mark unread Work Board gate informs for *card_id* settled/read."""
+        if self._db is None or not card_id:
+            return 0
+        if gates:
+            rows = await self._db.pool.fetch(
+                """
+                SELECT id FROM principal_informs
+                WHERE source = 'board'
+                  AND read_at IS NULL
+                  AND metadata->>'board_card_id' = $1
+                  AND metadata->>'board_gate' = ANY($2::text[])
+                """,
+                card_id,
+                list(gates),
+            )
+        else:
+            rows = await self._db.pool.fetch(
+                """
+                SELECT id FROM principal_informs
+                WHERE source = 'board'
+                  AND read_at IS NULL
+                  AND metadata->>'board_card_id' = $1
+                """,
+                card_id,
+            )
+        settled = 0
+        for row in rows:
+            res = await self.mark_read(
+                str(row["id"]),
+                read_channel=read_channel,
+                actor=actor,
+                record_presence=False,
+            )
+            if res is not None:
+                settled += 1
+        return settled
 
     async def react(
         self,

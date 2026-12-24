@@ -13,7 +13,7 @@
 
 ## 1. Objective & Architectural Principles
 
-Phase 17 delivers both P1 tracks from [Backlog & TODO](todo.md) plus a full architectural consolidation sweep in one cohesive cutover so every subsystem obeys **one clear entrypoint per feature**, **strict separation of concerns**, and **zero legacy shims or split-brain implementations**:
+Phase 17 delivers both P1 tracks from [Backlog & TODO](../todo.md) plus a full architectural consolidation sweep in one cohesive cutover so every subsystem obeys **one clear entrypoint per feature**, **strict separation of concerns**, and **zero legacy shims or split-brain implementations**:
 
 - **Central Naming & Architecture SSOT (`docs/naming-and-contracts.md`):** Establish one authoritative contract table covering systemd units, binaries, MCP servers/tools, HTTP routes, entity ID prefixes, logical model-class aliases, environment variables, and config keys — paired with immediate legacy deletion (`bin/mypai-principal-gateway` → `bin/mypai-gateway`, `bin/workflow-{inform,approval}` collapsed into `bin/principal-{inform,approval,ask} --from-dagu`, `bin/llm-judge` deleted, duplicate `/routing` route alias deleted, compat shims purged, and informal port literals swept out of source comments/docstrings/strings).
 - **Capability-Aligned Logical Model Aliases:** Replace concrete physical local model names (`qwen3.8-flash-next`, `nanbeige4.3-3b`, `qwen3-embedding`, `kokoro`, `whisper-1`) across `router.yml`, `omp/agent/{models,config,lifeos-config}.yml`, `gateway.yml`, CLIs, and DAGs with stable capability IDs (`chat`, `tiny`, `embedding`, `fim`, `stt`, `tts`, `image`, `rerank`). Physical model names live strictly in `config/inference/router.yml`, `config/inference/strata.json`, `local-inference.yml`, and router telemetry metadata (`X-MyPAI-Resolved-Model`), making future model swaps a single-file change.
@@ -230,7 +230,7 @@ Phase 17 adds **zero** new network listeners, systemd units, or sandbox capabili
 
 ## 4. Execution Plan & Strictly Disjoint File-Ownership Table
 
-Executed under the **High-Throughput Swarm Profile** ([Phase Design Playbook](phase-playbook.md)):
+Executed under the **High-Throughput Swarm Profile** ([Phase Design Playbook](../phase-playbook.md)):
 
 | Milestone / Track | Model Pin | `You own` (Strictly Disjoint Editable Files) | `Do NOT touch` |
 | :--- | :--- | :--- | :--- |
@@ -298,4 +298,4 @@ Every replacing track MUST delete its superseded artifacts in the same track; th
 
     - **Unattended real-ticket E2E (Antigravity acting as principal):** Exercise idea creation, same-lane merge (`y → x` + `409` privacy guard check), promotion via `BoardDispatcher` + `BoardService`, `DecisionEngine` `plan_review` & `ship_review` evaluation (`kind: approval`, `origin_type: board`), plan preview (`GET /v1/board/cards/{id}/plan`), plan `request_changes`, simulated `headless-agy` unavailable fast-fail (`WK-d350`), simulated `verify_error` auto-rewind to `building` with zero alert spam, quiet notification check, general Dagu `hitl-smoke.yaml` HITL bridge test, and full `ship`.
     - **Interactive real-ticket E2E with the Principal:** Exercise Board UI plan/artifact preview, inline card editing, plan `request_changes` via UI & Signal `/board changes`, strictly read-only live run drawer during active build, Dagu `human.task` approval (with `advisory` notes) from Attention Queue/Board UI/Signal, and final ship.
-    - **Cumulative `Phases 0 → 17` Battery:** Re-run every prior phase check in [Live E2E Testing](e2e-testing.md), append permanent Phase 17 checks, update [History & Decisions](history.md) and [Backlog & TODO](todo.md), archive `docs/phase17-design-spec.md`, and verify `make all && make docs` green on clean `HEAD`.
+    - **Cumulative `Phases 0 → 17` Battery:** Re-run every prior phase check in [Live E2E Testing](../e2e-testing.md), append permanent Phase 17 checks, update [History & Decisions](../history.md) and [Backlog & TODO](../todo.md), archive `docs/phase17-design-spec.md`, and verify `make all && make docs` green on clean `HEAD`.

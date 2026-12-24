@@ -528,7 +528,11 @@ class ApprovalService:
         if self._on_resolved is not None:
             self._spawn_bg(self._on_resolved(resolved))
 
-        if resolved.get("mode") == "async" and resolved.get("callback_url"):
+        cb_url = str(resolved.get("callback_url") or "")
+        is_dagu_echo = cb_url.startswith("dagu://") and str(
+            resolved.get("resolved_by") or ""
+        ).startswith("dagu:")
+        if resolved.get("mode") == "async" and cb_url and not is_dagu_echo:
             self._spawn_bg(self._deliver_callback(resolved))
 
         return resolved
@@ -582,7 +586,11 @@ class ApprovalService:
         await self._sync_signal_resolution(resolved, idempotency_key=f"expired:{approval_id}")
         if self._on_resolved is not None:
             self._spawn_bg(self._on_resolved(resolved))
-        if resolved.get("mode") == "async" and resolved.get("callback_url"):
+        cb_url = str(resolved.get("callback_url") or "")
+        is_dagu_echo = cb_url.startswith("dagu://") and str(
+            resolved.get("resolved_by") or ""
+        ).startswith("dagu:")
+        if resolved.get("mode") == "async" and cb_url and not is_dagu_echo:
             self._spawn_bg(self._deliver_callback(resolved))
         return resolved
 

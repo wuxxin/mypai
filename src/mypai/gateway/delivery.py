@@ -119,6 +119,13 @@ async def deliver_callback_with_retry(
             await asyncio.sleep(delay)
         try:
             if dagu_target is not None:
+                if str(payload.get("resolved_by") or "").startswith("dagu:"):
+                    log.debug(
+                        "%s skipped dagu:// echo for external Dagu resolution (%s)",
+                        log_label,
+                        payload.get("resolved_by"),
+                    )
+                    return True, None
                 if workflows is None:
                     raise RuntimeError("Dagu workflow backend not configured for dagu:// callback")
                 dag_name, dag_run_id, step_name = dagu_target

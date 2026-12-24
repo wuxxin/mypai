@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import shutil
 import time
@@ -954,6 +955,8 @@ async def build_overview(
                             "resolved_by": ap.get("resolved_by"),
                             "resolved_at": ap.get("resolved_at") or ap.get("created_at"),
                             "note": ap.get("note"),
+                            "delegated_to": ap.get("delegated_to"),
+                            "delegation_verdict": ap.get("delegation_verdict"),
                             "session_id": ap.get("session_id"),
                             "session_title": ap.get("session_title"),
                         }
@@ -979,6 +982,8 @@ async def build_overview(
                             "resolved_by": ak.get("resolved_by"),
                             "resolved_at": ak.get("resolved_at") or ak.get("created_at"),
                             "note": ans,
+                            "delegated_to": ak.get("delegated_to"),
+                            "delegation_verdict": ak.get("delegation_verdict"),
                             "session_id": ak.get("session_id"),
                             "session_title": ak.get("session_title"),
                         }
@@ -1000,6 +1005,57 @@ async def build_overview(
             oneoffs = await TurnTelemetryService(db).list_turns(limit=50)
         except Exception:
             oneoffs = []
+
+    decision_audit: list[dict[str, Any]] = []
+    if db is not None and hasattr(db, "list_decision_audit"):
+        try:
+            raw_audits = await db.list_decision_audit(limit=30)
+            for row in raw_audits:
+                if not isinstance(row, dict):
+                    continue
+                created = row.get("created_at")
+                created_iso = (
+                    iso_utc(created)
+                    if isinstance(created, datetime)
+                    else (str(created) if created else None)
+                )
+                raw_checks = row.get("checks_json")
+                if isinstance(raw_checks, str):
+                    try:
+                        parsed_checks = json.loads(raw_checks)
+                        checks = (
+                            [str(c) for c in parsed_checks]
+                            if isinstance(parsed_checks, list)
+                            else []
+                        )
+                    except Exception:
+                        checks = []
+                elif isinstance(raw_checks, list):
+                    checks = [str(c) for c in raw_checks]
+                else:
+                    checks = []
+                decision_audit.append(
+                    {
+                        "id": str(row.get("id") or ""),
+                        "kind": str(row.get("kind") or ""),
+                        "origin_type": str(row.get("origin_type") or ""),
+                        "source": str(row.get("source") or ""),
+                        "risk_level": str(row.get("risk_level") or "normal"),
+                        "policy_mode": str(row.get("policy_mode") or "human_only"),
+                        "judge_name": row.get("judge_name"),
+                        "decision": str(row.get("decision") or ""),
+                        "confidence": row.get("confidence"),
+                        "reason": str(row.get("reason") or ""),
+                        "cited_rule": row.get("cited_rule"),
+                        "checks": checks,
+                        "auto_resolved": bool(row.get("auto_resolved")),
+                        "target_entity_id": row.get("target_entity_id"),
+                        "duration_ms": row.get("duration_ms"),
+                        "created_at": created_iso,
+                    }
+                )
+        except Exception:
+            decision_audit = []
 
     chat_turns_count: int | None = None
     if db is not None:
@@ -1240,6 +1296,7 @@ async def build_overview(
         "approvals": open_approvals,
         "open_requests": open_requests,
         "recent_history": recent_history,
+        "decision_audit": decision_audit,
         "events": recent_events,
         "telemetry": telemetry,
         "oneoffs": oneoffs,

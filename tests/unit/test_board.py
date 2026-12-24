@@ -1677,3 +1677,102 @@ async def test_plan_stage_request_changes_and_signal_board_commands(tmp_path: Pa
     )
     assert any("re-queued for plan" in m for m in sent_msgs)
     assert (await board.get_card(c1["id"]))["status"] == "backlog"
+
+
+@pytest.mark.asyncio
+async def test_board_actions_automatically_settle_open_gate_informs(tmp_path: Path) -> None:
+    """Acting on a card via any route marks open Work Board gate informs read/settled."""
+    settled_calls: list[dict[str, Any]] = []
+
+    class _SettlingInforms:
+        async def create_inform(self, **kwargs: Any) -> dict[str, Any]:
+            return {"id": "IN-test", **kwargs}
+
+        async def mark_read_for_board_card(
+            self,
+            card_id: str,
+            *,
+            gates: tuple[str, ...] | None = None,
+            read_channel: str = "ui",
+            actor: str | None = None,
+        ) -> int:
+            settled_calls.append(
+                {
+                    "card_id": card_id,
+                    "gates": gates,
+                    "read_channel": read_channel,
+                    "actor": actor,
+                }
+            )
+            return 1
+
+    board, db, _informs, _wakes = _make_board(tmp_path, use_default_engine=False)
+    board._informs = cast(Any, _SettlingInforms())
+
+    c1 = await board.create_card(
+        BoardCardCreateRequest(
+            title="Settle test",
+            description="verify gate informs settle automatically",
+            status="ideas",
+            privacy_scope="non_private",
+            risk_level="high",
+            priority=250,
+            source="lifeos",
+        )
+    )
+    await board.promote_card(c1["id"], BoardPromoteRequest(), actor="signal:owner")
+    assert settled_calls[-1] == {
+        "card_id": c1["id"],
+        "gates": ("idea_promote",),
+        "read_channel": "messenger",
+        "actor": "signal:owner",
+    }
+
+    await db.update_board_card(
+        c1["id"], {"status": "planned", "plan_id": "PL-1", "plan_approved": False}
+    )
+    await board.request_changes(
+        c1["id"],
+        BoardRequestChangesRequest(feedback="Tighten plan"),
+        actor="api",
+    )
+    assert settled_calls[-1] == {
+        "card_id": c1["id"],
+        "gates": ("plan_approval", "review_ship"),
+        "read_channel": "ui",
+        "actor": "api",
+    }
+
+    await db.update_board_card(
+        c1["id"], {"status": "planned", "plan_id": "PL-2", "plan_approved": False}
+    )
+    await board.approve_plan(c1["id"], actor="desktop")
+    assert settled_calls[-1] == {
+        "card_id": c1["id"],
+        "gates": ("plan_approval",),
+        "read_channel": "desktop",
+        "actor": "desktop",
+    }
+
+    await db.update_board_card(c1["id"], {"status": "review"})
+    await board.ship_card(c1["id"], actor="principal")
+    assert settled_calls[-1] == {
+        "card_id": c1["id"],
+        "gates": ("review_ship", "plan_approval"),
+        "read_channel": "ui",
+        "actor": "principal",
+    }
+
+    s_src = await board.create_card(
+        BoardCardCreateRequest(title="Merge src", description="src", status="ideas")
+    )
+    s_tgt = await board.create_card(
+        BoardCardCreateRequest(title="Merge tgt", description="tgt", status="ideas")
+    )
+    await board.merge_cards(s_src["id"], s_tgt["id"], actor="principal")
+    assert settled_calls[-1] == {
+        "card_id": s_src["id"],
+        "gates": None,
+        "read_channel": "ui",
+        "actor": "principal",
+    }

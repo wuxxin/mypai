@@ -1,14 +1,15 @@
 <script lang="ts">
-  import { fmtCompactNumber, fmtDuration } from '../lib/format';
+  import { fmtCompactNumber, fmtDuration, fmtRelativeTime } from '../lib/format';
   import { turnElapsedSeconds, type CallTreeNode } from '../lib/telemetry';
   import CallTreeBranch from './CallTreeBranch.svelte';
 
   interface Props {
     node: CallTreeNode;
     highlightCallId?: string | null;
+    nowMs?: number;
   }
 
-  let { node, highlightCallId = null }: Props = $props();
+  let { node, highlightCallId = null, nowMs = Date.now() }: Props = $props();
   let collapsed = $state<boolean>(false);
 
   const isHighlighted = $derived(
@@ -79,6 +80,14 @@
       </span>
     {/if}
     <span class="text-slate-500">{fmtDuration(turnElapsedSeconds(node.turn))}</span>
+    {#if node.turn.started_at}
+      <span
+        class="whitespace-nowrap text-slate-500 dark:text-slate-400"
+        title={node.turn.started_at}
+      >
+        {fmtRelativeTime(node.turn.started_at, nowMs)}
+      </span>
+    {/if}
     <span
       class="ml-auto inline-flex items-center gap-1 rounded-full border px-1.5 py-0.2 text-[10px] font-medium {statusClass(
         node.turn.status,
@@ -99,7 +108,7 @@
   {#if !collapsed && node.children.length > 0}
     <div class="mt-1 space-y-1">
       {#each node.children as child (child.turn.call_id)}
-        <CallTreeBranch node={child} {highlightCallId} />
+        <CallTreeBranch node={child} {highlightCallId} {nowMs} />
       {/each}
     </div>
   {/if}

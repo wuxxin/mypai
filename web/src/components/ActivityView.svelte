@@ -1,11 +1,14 @@
 <script lang="ts">
-  import { fmtRelativeTime, renderSafeMarkdown, shortHandle } from '../lib/format';
+  import { fmtDuration, fmtRelativeTime, renderSafeMarkdown, shortHandle } from '../lib/format';
   import { appStore } from '../lib/store.svelte';
   import type { InformItem } from '../lib/types';
   import AttachmentGallery from './AttachmentGallery.svelte';
   import UiSurfaceRenderer from './UiSurfaceRenderer.svelte';
 
   let filter = $state<'unread' | 'all'>('unread');
+  let showDecisions = $state<boolean>(false);
+  let decisionFilter = $state<'all' | 'auto' | 'advisory'>('all');
+  let expandedDecisionIds = $state<Record<string, boolean>>({});
   let showAuditLog = $state<boolean>(false);
 
   const allInforms = $derived(appStore.overview?.informs ?? []);
@@ -13,6 +16,14 @@
     allInforms.filter((inf) => !inf.read_at && inf.delivery_status !== 'suppressed'),
   );
   const visibleInforms = $derived(filter === 'unread' ? unreadInforms : allInforms);
+  const allDecisions = $derived(appStore.overview?.decision_audit ?? []);
+  const visibleDecisions = $derived.by(() => {
+    if (decisionFilter === 'auto') return allDecisions.filter((d) => d.auto_resolved);
+    if (decisionFilter === 'advisory') {
+      return allDecisions.filter((d) => !d.auto_resolved && Boolean(d.judge_name));
+    }
+    return allDecisions;
+  });
   const auditEvents = $derived(appStore.overview?.events ?? []);
 
   const DEFAULT_EMOJIS = ['👍', '👎', '👀', '✅'];
@@ -244,6 +255,124 @@
       {/each}
     </div>
   {/if}
+
+  <!-- Collapsible Decision Engine Audit Drawer -->
+  <div class="rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900/60">
+    <button
+      type="button"
+      onclick={() => (showDecisions = !showDecisions)}
+      aria-expanded={showDecisions}
+      class="flex w-full items-center justify-between px-4 py-3 text-left text-xs font-semibold text-slate-800 hover:text-slate-950 dark:text-slate-200 dark:hover:text-white"
+    >
+      <span>Decision Engine Audit ({allDecisions.length})</span>
+      <span>{showDecisions ? '▾' : '▸'}</span>
+    </button>
+
+    {#if showDecisions}
+      <div class="border-t border-slate-200 dark:border-slate-800">
+        <div class="flex flex-wrap items-center gap-1.5 border-b border-slate-200 px-4 py-2 text-[11px] dark:border-slate-800/80">
+          {#each [
+            { id: 'all', label: `All (${allDecisions.length})` },
+            { id: 'auto', label: `AI Auto-Resolved (${allDecisions.filter((d) => d.auto_resolved).length})` },
+            { id: 'advisory', label: `AI Advisory (${allDecisions.filter((d) => !d.auto_resolved && Boolean(d.judge_name)).length})` },
+          ] as const as tab (tab.id)}
+            <button
+              type="button"
+              onclick={() => (decisionFilter = tab.id)}
+              class="rounded-md px-2 py-0.5 font-medium transition {decisionFilter === tab.id
+                ? 'bg-violet-500/15 text-violet-800 dark:bg-violet-500/25 dark:text-violet-200'
+                : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'}"
+            >
+              {tab.label}
+            </button>
+          {/each}
+        </div>
+
+        {#if visibleDecisions.length === 0}
+          <div class="p-4 text-center text-xs text-slate-500">No Decision Engine evaluations recorded.</div>
+        {:else}
+          <div class="divide-y divide-slate-200 dark:divide-slate-800/70">
+            {#each visibleDecisions as d (d.id)}
+              <div class="px-4 py-2.5 text-xs">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+                    <span
+                      class="rounded-full border px-2 py-0.2 text-[10px] font-semibold {d.auto_resolved
+                        ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-200'
+                        : d.judge_name
+                          ? 'border-violet-500/40 bg-violet-500/15 text-violet-800 dark:text-violet-200'
+                          : 'border-slate-300 bg-slate-100 text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'}"
+                    >
+                      {d.auto_resolved ? 'AI Auto' : d.policy_mode}
+                    </span>
+                    {#if d.judge_name}
+                      <code class="rounded bg-violet-500/10 px-1.5 py-0.2 text-[10px] text-violet-700 dark:text-violet-300">
+                        {d.judge_name}
+                      </code>
+                    {/if}
+                    <span class="font-medium text-slate-800 dark:text-slate-200">
+                      {d.decision}{d.confidence ? ` (${d.confidence})` : ''}
+                    </span>
+                    <code class="text-[11px] text-slate-600 dark:text-slate-400">{d.source}</code>
+                    {#if d.target_entity_id && d.target_entity_id.startsWith('WK-')}
+                      <button
+                        type="button"
+                        onclick={() => void appStore.openBoardCard(d.target_entity_id!)}
+                        class="rounded bg-sky-500/10 px-1.5 py-0.2 font-mono text-[10px] font-semibold text-sky-700 hover:bg-sky-500/20 dark:text-sky-300"
+                      >
+                        {shortHandle(d.target_entity_id)}
+                      </button>
+                    {:else if d.target_entity_id}
+                      <code class="text-[10px] text-slate-500">{d.target_entity_id}</code>
+                    {/if}
+                  </div>
+                  <div class="flex items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+                    {#if d.duration_ms}
+                      <span>{fmtDuration(d.duration_ms / 1000)}</span>
+                    {/if}
+                    <span>{fmtRelativeTime(d.created_at)}</span>
+                    {#if d.reason || d.cited_rule || (d.checks?.length ?? 0) > 0}
+                      <button
+                        type="button"
+                        onclick={() =>
+                          (expandedDecisionIds = {
+                            ...expandedDecisionIds,
+                            [d.id]: !expandedDecisionIds[d.id],
+                          })}
+                        class="font-medium text-sky-700 hover:underline dark:text-sky-300"
+                      >
+                        {expandedDecisionIds[d.id] ? 'Hide' : 'Details'}
+                      </button>
+                    {/if}
+                  </div>
+                </div>
+                {#if expandedDecisionIds[d.id]}
+                  <div class="mt-2 space-y-1.5 rounded-lg border border-slate-200 bg-slate-50 p-2.5 text-[11px] text-slate-700 dark:border-slate-800 dark:bg-slate-950/70 dark:text-slate-300">
+                    {#if d.reason}
+                      <p class="leading-relaxed">{d.reason}</p>
+                    {/if}
+                    {#if d.cited_rule}
+                      <div>
+                        <span class="font-semibold">Cited Rule:</span>
+                        <code class="ml-1 font-mono text-violet-700 dark:text-violet-300">{d.cited_rule}</code>
+                      </div>
+                    {/if}
+                    {#if d.checks && d.checks.length > 0}
+                      <ul class="list-disc space-y-0.5 pl-4">
+                        {#each d.checks as chk, idx (idx)}
+                          <li>{chk}</li>
+                        {/each}
+                      </ul>
+                    {/if}
+                  </div>
+                {/if}
+              </div>
+            {/each}
+          </div>
+        {/if}
+      </div>
+    {/if}
+  </div>
 
   <!-- Collapsible Gateway Audit Log Drawer -->
   <div class="rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900/60">

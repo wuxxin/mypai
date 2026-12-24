@@ -524,3 +524,37 @@ def test_tiny_reasoning_budget_defaults_zero_and_supports_bounded_override(
     assert d_chat["model"] == "qwen3.8-flash-next"
     assert d_chat["chat_template_kwargs"]["enable_thinking"] is True
     assert "reasoning_budget" not in d_chat
+
+
+def test_merge_discovered_models_keeps_inventory_strictly_canonical(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LOCAL_ROUTER_CONFIG", str(CANONICAL_ROUTER_YML))
+    router_mod._init_fallback_inventory()
+
+    # Upstream backends advertise physical/retired model IDs during live discovery.
+    router_mod._merge_discovered_models(
+        "chat",
+        [{"id": "qwen3.8-flash-next"}, {"id": "qwen3"}, {"id": "swift-1.5"}],
+    )
+    router_mod._merge_discovered_models("fim", [{"id": "qwen2.5-coder-fim"}])
+    router_mod._merge_discovered_models("tts", [{"id": "kokoro"}, {"id": "kokoro-tts"}])
+
+    model_ids = {m["id"] for m in router_mod.model_inventory_list}
+    assert model_ids == {
+        "chat",
+        "chat-thinking",
+        "tiny",
+        "embedding",
+        "fim",
+        "rerank",
+        "stt",
+        "tts",
+        "image",
+    }
+    assert "qwen3" not in router_mod.model_to_service
+    assert "qwen2.5-coder-fim" not in router_mod.model_to_service
+    assert "kokoro-tts" not in router_mod.model_to_service
+    assert "chat" in router_mod.available_services
+    assert "fim" in router_mod.available_services
+    assert "tts" in router_mod.available_services

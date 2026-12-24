@@ -817,6 +817,9 @@ class BoardService:
         else:
             return None
 
+        if gate in ("plan_approval", "review_ship"):
+            await self._settle_board_gate_informs(card_id, gates=(gate,), actor="board")
+
         try:
             return await self._informs.create_inform(
                 title=inform_title,
@@ -839,6 +842,45 @@ class BoardService:
                 exc_info=True,
             )
             return None
+
+    async def _settle_board_gate_informs(
+        self,
+        card_id: str,
+        *,
+        gates: tuple[str, ...] | None = None,
+        actor: str = "principal",
+    ) -> int:
+        """Mark unread gate informs for *card_id* settled/read once acted upon via any route."""
+        if self._informs is None or not card_id:
+            return 0
+        mark_fn = getattr(self._informs, "mark_read_for_board_card", None)
+        if not callable(mark_fn):
+            return 0
+        lower_actor = str(actor or "").strip().lower()
+        read_channel: Literal["desktop", "messenger", "ui", "terminal"] = "ui"
+        if lower_actor.startswith(("signal", "messenger")):
+            read_channel = "messenger"
+        elif lower_actor.startswith("desktop"):
+            read_channel = "desktop"
+        elif lower_actor.startswith("terminal"):
+            read_channel = "terminal"
+        try:
+            return int(
+                await mark_fn(
+                    card_id,
+                    gates=gates,
+                    read_channel=read_channel,
+                    actor=actor,
+                )
+            )
+        except Exception:
+            log.warning(
+                "Failed to settle board gate informs for %s (gates=%s)",
+                card_id,
+                gates,
+                exc_info=True,
+            )
+            return 0
 
     async def list_cards(
         self,
@@ -996,6 +1038,7 @@ class BoardService:
             )
         deleted = await self._db.delete_board_card(card_id)
         if deleted:
+            await self._settle_board_gate_informs(card_id, actor=actor)
             self._publish({"action": "deleted", "card_id": card_id, "actor": actor})
         return deleted
 
@@ -1072,6 +1115,7 @@ class BoardService:
                 "priority": updated["priority"],
             },
         )
+        await self._settle_board_gate_informs(card_id, gates=("idea_promote",), actor=actor)
         self._publish(
             {
                 "action": "promoted",
@@ -1119,6 +1163,7 @@ class BoardService:
             stage="plan",
             payload={"plan_id": updated.get("plan_id")},
         )
+        await self._settle_board_gate_informs(card_id, gates=("plan_approval",), actor=actor)
         self._publish(
             {
                 "action": "plan_approved",
@@ -1190,6 +1235,9 @@ class BoardService:
                 "approval_id": approval_id,
                 "build_commit_sha": updated.get("build_commit_sha"),
             },
+        )
+        await self._settle_board_gate_informs(
+            card_id, gates=("review_ship", "plan_approval"), actor=actor
         )
         self._publish(
             {
@@ -1320,6 +1368,9 @@ class BoardService:
                 "feedback": req.feedback,
             },
         )
+        await self._settle_board_gate_informs(
+            card_id, gates=("plan_approval", "review_ship"), actor=actor
+        )
         self._publish(
             {
                 "action": "changes_requested",
@@ -1368,6 +1419,9 @@ class BoardService:
             actor=actor,
             event_type="replan_requested",
             payload={"from_status": row["status"]},
+        )
+        await self._settle_board_gate_informs(
+            card_id, gates=("plan_approval", "review_ship", "blocked"), actor=actor
         )
         self._publish(
             {
@@ -1450,6 +1504,7 @@ class BoardService:
             event_type="card_parked",
             payload=event_payload,
         )
+        await self._settle_board_gate_informs(card_id, actor=actor)
         self._publish(
             {
                 "action": "parked",
@@ -1501,6 +1556,7 @@ class BoardService:
             event_type="card_resumed",
             payload={"to_status": target_status},
         )
+        await self._settle_board_gate_informs(card_id, gates=("blocked",), actor=actor)
         self._publish(
             {
                 "action": "resumed",
@@ -1641,6 +1697,7 @@ class BoardService:
             )
             await self._db.delete_board_card(source_id)
 
+        await self._settle_board_gate_informs(source_id, actor=actor)
         self._publish(
             {
                 "action": "merged",

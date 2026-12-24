@@ -78,6 +78,8 @@
   let lastDecisionKey = $state<string>('');
   let selectedPackId = $state<string | null>(null);
   let showDiffFrame = $state<boolean>(false);
+  let showInFlightParkControls = $state<boolean>(false);
+  let lastActionFeedback = $state<string | null>(null);
   let reasoningExpanded = $state<boolean>(false);
   let editingRouting = $state<boolean>(false);
   let routingSectionEl = $state<HTMLDivElement | null>(null);
@@ -156,6 +158,27 @@
   const failureBadge = $derived(card ? getCardFailureBadge(card) : null);
   const decisionOptions = $derived(card ? getBoardDecisionOptions(card) : []);
   const activeDecision = $derived(resolveBoardDecisionOption(decisionOptions, selectedDecisionId));
+  const isParkOnlyInFlight = $derived(
+    decisionOptions.length > 0 && decisionOptions.every((opt) => opt.id.startsWith('park_')),
+  );
+  const inFlightStatusMessage = $derived.by(() => {
+    const st = String(card?.status ?? '').toLowerCase();
+    switch (st) {
+      case 'backlog':
+        return 'Queued in Backlog — waiting for planner dispatch.';
+      case 'planning':
+        return 'Planning in progress — you can watch the live run or click outside to close.';
+      case 'building':
+        return 'Plan approved · Build in progress — you can watch the live run or click outside to close.';
+      case 'verifying':
+        return 'Build complete · Verification in progress — evidence pack and diff are being generated.';
+      case 'approved_to_ship':
+      case 'shipping':
+        return 'Ship approved · Merging commit and cleaning up worktree.';
+      default:
+        return 'Stage in progress — click outside to close or open the live run viewer.';
+    }
+  });
   const showSkipReplanControl = $derived(
     Boolean(card && activeDecision?.showSkipReplan && !isPlanStageStatus(card.status)),
   );
@@ -167,6 +190,20 @@
       ? truncateAtWordBoundary(activePack.validity_json.reasoning, 260)
       : null,
   );
+  const planReviewAdvisory = $derived.by(() => {
+    const raw = card?.metadata?.plan_review_advisory;
+    if (!raw || typeof raw !== 'object') return null;
+    const obj = raw as Record<string, unknown>;
+    return {
+      decision: String(obj.decision ?? ''),
+      confidence: String(obj.confidence ?? ''),
+      policy_mode: String(obj.policy_mode ?? 'advisory'),
+      auto_resolved: Boolean(obj.auto_resolved),
+      reason: String(obj.reason ?? ''),
+      checks: Array.isArray(obj.checks) ? obj.checks.map((c) => String(c)) : [],
+    };
+  });
+  let planAdvisoryExpanded = $state<boolean>(false);
   const mergeLane = $derived(card ? resolveMergeLane(card) : null);
   const mergeCandidates = $derived(
     card ? getEligibleMergeTargets(card, allBoardCards) : [],
@@ -327,6 +364,7 @@
         selectedDecisionId = opts[0]?.id ?? 'ship';
         decisionNote = '';
         skipReplan = false;
+        showInFlightParkControls = false;
         mergeError = null;
       }
 
@@ -350,6 +388,8 @@
       mergeError = null;
       runModalOpen = false;
       planModalOpen = false;
+      lastActionFeedback = null;
+      showInFlightParkControls = false;
     }
   });
 
@@ -512,18 +552,22 @@
       switch (activeDecision.id) {
         case 'promote':
           await appStore.promoteCard(card.id);
+          lastActionFeedback = 'Promoted to Backlog — planning queued.';
           decisionNote = '';
           break;
         case 'approve_plan':
           await appStore.approveCardPlan(card.id);
+          lastActionFeedback = 'Plan approved — build queued.';
           decisionNote = '';
           break;
         case 'replan':
           await appStore.replanCard(card.id);
+          lastActionFeedback = 'Replan requested — returning to planner.';
           decisionNote = '';
           break;
         case 'ship':
           await appStore.shipCard(card.id);
+          lastActionFeedback = 'Ship approved — merge queued.';
           decisionNote = '';
           break;
         case 'request_adjust':
@@ -535,6 +579,7 @@
             skip_replan: showSkipReplanControl ? skipReplan : false,
           });
           if (ok) {
+            lastActionFeedback = `Revision (${activeDecision.revisionKind}) requested.`;
             decisionNote = '';
             skipReplan = false;
           }
@@ -542,13 +587,16 @@
         }
         case 'resume':
           await appStore.resumeCard(card.id);
+          lastActionFeedback = 'Card resumed.';
           decisionNote = '';
           break;
         case 'park_paused_in_review':
         case 'park_blocked':
         case 'park_someday':
           await appStore.parkCard(card.id, activeDecision.parkReason!, note || undefined);
+          lastActionFeedback = `Card parked (${activeDecision.parkReason}).`;
           decisionNote = '';
+          showInFlightParkControls = false;
           break;
       }
     } finally {
@@ -706,8 +754,88 @@
             </div>
           {/if}
 
-          <!-- Unified Decision -->
-          {#if activeDecision}
+          <!-- Unified Decision / In-Flight Status -->
+          {#if lastActionFeedback}
+            <button
+              type="button"
+              onclick={() => (lastActionFeedback = null)}
+              class="flex w-full items-center justify-between gap-2 rounded-xl border border-emerald-500/45 bg-emerald-500/10 px-3.5 py-2.5 text-left text-xs font-medium text-emerald-800 hover:bg-emerald-500/15 dark:border-emerald-400/40 dark:bg-emerald-500/15 dark:text-emerald-200"
+            >
+              <span>✓ {lastActionFeedback}</span>
+              <span class="text-[11px] opacity-75">Dismiss</span>
+            </button>
+          {/if}
+
+          {#if activeDecision && isParkOnlyInFlight}
+            <div class="space-y-2.5 rounded-xl border border-emerald-500/40 bg-emerald-500/5 p-3.5 text-xs dark:border-emerald-500/35 dark:bg-emerald-500/10">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="flex items-center gap-2 font-semibold text-emerald-800 dark:text-emerald-200">
+                  <span class="h-2 w-2 animate-pulse rounded-full bg-emerald-500 dark:bg-emerald-400"></span>
+                  <span class="capitalize">{card.status.replace(/_/g, ' ')}</span>
+                </div>
+                <div class="flex flex-wrap items-center gap-2">
+                  {#if hasRunHandle}
+                    <button
+                      type="button"
+                      onclick={() => (runModalOpen = true)}
+                      class="rounded-lg border border-sky-500/45 bg-sky-500/10 px-2.5 py-1 text-[11px] font-medium text-sky-700 hover:bg-sky-500/20 dark:bg-sky-500/15 dark:text-sky-200"
+                    >
+                      View Live Run
+                    </button>
+                  {/if}
+                  <button
+                    type="button"
+                    onclick={() => (showInFlightParkControls = !showInFlightParkControls)}
+                    aria-expanded={showInFlightParkControls}
+                    class="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
+                  >
+                    {showInFlightParkControls ? 'Hide Park Options ▾' : 'Park / Pause ▸'}
+                  </button>
+                </div>
+              </div>
+              <p class="text-[11px] text-slate-700 dark:text-slate-300">
+                {inFlightStatusMessage}
+              </p>
+
+              {#if showInFlightParkControls}
+                <div class="space-y-2.5 border-t border-emerald-500/20 pt-2.5">
+                  <select
+                    id="board-decision-action"
+                    aria-label="Decision action"
+                    value={activeDecision.id}
+                    onchange={(e) =>
+                      handleDecisionChange(
+                        (e.currentTarget as HTMLSelectElement).value as BoardDecisionActionId,
+                      )}
+                    class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-900 focus:border-sky-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                  >
+                    {#each decisionOptions as opt (opt.id)}
+                      <option value={opt.id}>{opt.label}</option>
+                    {/each}
+                  </select>
+                  <textarea
+                    id="board-decision-note"
+                    rows="2"
+                    bind:value={decisionNote}
+                    placeholder={activeDecision.notePlaceholder}
+                    class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 placeholder-slate-400 focus:border-sky-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:placeholder-slate-500"
+                  ></textarea>
+                  <div class="flex justify-end">
+                    <button
+                      type="button"
+                      disabled={!canSubmit}
+                      onclick={() => void submitDecision()}
+                      class="rounded-lg px-3.5 py-1.5 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-45 {decisionSubmitButtonClasses(
+                        activeDecision.tone,
+                      )}"
+                    >
+                      {submittingDecision ? 'Submitting…' : `Submit: ${activeDecision.submitLabel}`}
+                    </button>
+                  </div>
+                </div>
+              {/if}
+            </div>
+          {:else if activeDecision}
             <div class="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-3.5 dark:border-slate-800 dark:bg-slate-950/60">
               <div class="flex items-center justify-between gap-2">
                 <div class="text-xs font-semibold text-slate-800 dark:text-slate-200">Decision</div>
@@ -966,6 +1094,51 @@
               </div>
             {/if}
 
+            {#if planReviewAdvisory}
+              <div class="mb-3 space-y-2 rounded-lg border border-violet-500/35 bg-violet-500/5 p-3 text-xs dark:border-violet-400/30 dark:bg-violet-500/10">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <span class="font-semibold text-violet-800 dark:text-violet-200">
+                      Plan Review Judge
+                    </span>
+                    <span class="rounded-full border border-violet-500/40 bg-violet-500/15 px-2 py-0.5 text-[10px] font-semibold text-violet-800 dark:text-violet-200">
+                      {planReviewAdvisory.auto_resolved
+                        ? 'AI Auto-Approved (delegate)'
+                        : `AI ${planReviewAdvisory.policy_mode}`}
+                    </span>
+                    {#if planReviewAdvisory.decision}
+                      <span class="rounded-full border border-slate-300 bg-white px-2 py-0.5 font-mono text-[10px] text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200">
+                        {planReviewAdvisory.decision}{planReviewAdvisory.confidence ? ` (${planReviewAdvisory.confidence})` : ''}
+                      </span>
+                    {/if}
+                  </div>
+                  {#if planReviewAdvisory.checks.length > 0}
+                    <button
+                      type="button"
+                      onclick={() => (planAdvisoryExpanded = !planAdvisoryExpanded)}
+                      class="text-[11px] font-medium text-violet-700 hover:underline dark:text-violet-300"
+                    >
+                      {planAdvisoryExpanded
+                        ? 'Hide checks'
+                        : `Show ${planReviewAdvisory.checks.length} checks`}
+                    </button>
+                  {/if}
+                </div>
+                {#if planReviewAdvisory.reason}
+                  <p class="leading-relaxed text-slate-700 dark:text-slate-300">
+                    {planReviewAdvisory.reason}
+                  </p>
+                {/if}
+                {#if planAdvisoryExpanded && planReviewAdvisory.checks.length > 0}
+                  <ul class="list-disc space-y-1 pl-4 text-[11px] text-slate-700 dark:text-slate-300">
+                    {#each planReviewAdvisory.checks as chk, idx (idx)}
+                      <li>{chk}</li>
+                    {/each}
+                  </ul>
+                {/if}
+              </div>
+            {/if}
+
             <!-- Artifact list -->
             {#if artifactsLoading}
               <p class="text-xs text-slate-600 dark:text-slate-400">Loading stage artifacts…</p>
@@ -1066,8 +1239,17 @@
             bind:this={routingSectionEl}
             class="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 dark:border-slate-800 dark:bg-slate-950/50"
           >
-            <div class="mb-2 text-xs font-semibold text-slate-700 dark:text-slate-300">
-              Per-Stage Hybrid Routing
+            <div class="mb-2 flex items-center justify-between gap-2">
+              <div class="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                Per-Stage Hybrid Routing
+              </div>
+              <button
+                type="button"
+                onclick={toggleRoutingEditor}
+                class="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+              >
+                {editingRouting ? 'Cancel Routing Edit' : 'Edit Privacy / Routes'}
+              </button>
             </div>
             {#if !editingRouting}
               <div class="grid grid-cols-2 gap-2 sm:grid-cols-5">
@@ -1465,20 +1647,6 @@
                 View Run
               </button>
             {/if}
-            <button
-              type="button"
-              onclick={() => (effectiveEditingCard ? cancelCardEdit() : startCardEdit())}
-              class="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
-            >
-              {effectiveEditingCard ? 'Cancel Edit' : 'Edit Card'}
-            </button>
-            <button
-              type="button"
-              onclick={toggleRoutingEditor}
-              class="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
-            >
-              {editingRouting ? 'Cancel Routing Edit' : 'Edit Privacy / Routes'}
-            </button>
             <button
               type="button"
               onclick={() => void appStore.deleteCard(card.id)}

@@ -1345,32 +1345,28 @@ def _init_fallback_inventory():
 
 
 def _merge_discovered_models(svc_name: str, models: list[dict]):
-    """Merge dynamically discovered models into the global inventory."""
+    """Mark a discovered backend online while keeping /v1/models strictly canonical.
+
+    Logical model-class aliases (and any explicitly configured ``aliases:`` in
+    ``router.yml``) are seeded by ``_init_fallback_inventory()``. Raw physical or
+    retired model IDs reported by upstream backends (e.g. ``qwen3``,
+    ``qwen2.5-coder-fim``, ``kokoro-tts``) must not be leaked into
+    ``/v1/models`` or ``model_to_service`` because physical names live strictly
+    in ``physical_model`` and ``X-MyPAI-Resolved-Model``.
+    """
     global model_inventory_list, model_to_service, available_services
 
     _set_service_availability(svc_name, True)
 
+    configured_ids = {str(m.get("id") or "").strip().lower() for m in model_inventory_list}
     for model_data in models:
-        m_id = model_data.get("id")
+        m_id = str(model_data.get("id") or "").strip()
         if not m_id:
+            continue
+        if is_stale_model_alias(m_id) or m_id.lower() not in configured_ids:
             continue
         true_svc = resolve_service_from_model_id(m_id, svc_name)
         model_to_service[m_id] = true_svc
-
-        if not any(m.get("id") == m_id for m in model_inventory_list):
-            entry: dict[str, Any] = {
-                "id": m_id,
-                "object": "model",
-                "owned_by": "local-inference",
-            }
-            pricing = PRICING_REGISTRY.get(true_svc)
-            if pricing:
-                entry["pricing"] = pricing
-            model_inventory_list.append(entry)
-            print(
-                f"[DISCOVERY] Service '{svc_name}' available — added model: {m_id}",
-                file=sys.stderr,
-            )
 
 
 async def discover_services_background():

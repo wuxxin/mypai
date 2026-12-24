@@ -38,6 +38,16 @@
   // Sessions & Telemetry state
   let selectedSessionFilter = $state<string | null>(null);
   let telemetryFilter = $state<'all' | 'rpc' | 'oneoffs'>('all');
+  let nowMs = $state<number>(Date.now());
+
+  $effect(() => {
+    if (!appStore.drawerOpen || appStore.drawerTab !== 'sessions') return;
+    nowMs = Date.now();
+    const timer = setInterval(() => {
+      nowMs = Date.now();
+    }, 30_000);
+    return () => clearInterval(timer);
+  });
 
   // Processes filter
   let procsFilter = $state<'all' | 'mypai' | 'inference'>('all');
@@ -408,7 +418,7 @@
               {:else if appStore.drawerTelemetryView === 'tree'}
                 <div class="mt-3 space-y-1.5">
                   {#each callTreeRoots as root (root.turn.call_id)}
-                    <CallTreeBranch node={root} highlightCallId={appStore.highlightCallId} />
+                    <CallTreeBranch node={root} highlightCallId={appStore.highlightCallId} {nowMs} />
                   {/each}
                 </div>
               {:else}
@@ -422,6 +432,7 @@
                         <th class="px-2.5 py-1.5">Model</th>
                         <th class="px-2.5 py-1.5">Tokens</th>
                         <th class="px-2.5 py-1.5">Dur</th>
+                        <th class="px-2.5 py-1.5">When</th>
                         <th class="px-2.5 py-1.5">Status</th>
                       </tr>
                     </thead>
@@ -439,8 +450,14 @@
                               ? `${fmtCompactNumber(r.input_tokens ?? 0)}/${fmtCompactNumber(r.output_tokens ?? 0)}`
                               : '—'}
                           </td>
-                          <td class="px-2.5 py-1.5 text-slate-600 dark:text-slate-400">
+                          <td class="px-2.5 py-1.5 whitespace-nowrap text-slate-600 dark:text-slate-400">
                             {fmtDuration(turnElapsedSeconds(r))}
+                          </td>
+                          <td
+                            class="px-2.5 py-1.5 whitespace-nowrap text-[11px] text-slate-500 dark:text-slate-400"
+                            title={r.started_at ?? ''}
+                          >
+                            {fmtRelativeTime(r.started_at, nowMs)}
                           </td>
                           <td class="px-2.5 py-1.5">
                             {#if r.status === 'running'}
