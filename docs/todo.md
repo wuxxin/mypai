@@ -57,10 +57,10 @@ When working through Phases in Antigravity, **proactively remind the Principal b
 
 ---
 
-## Ready for Phase 20 Planning (`/grill-me`)
+## Active Phase 20 Plan (Locked via `/grill-me`)
 
+- **Spec Locked:** [Phase 20 Design Spec](phase20-design-spec.md) (`e43cb1f`, High-Throughput Swarm profile) — `Wave 0` FigCraft wireframes (`#/chat` fullscreen + `#/board` toolbar + `#/sessions` steer/pricing) → `M0` clean baseline (`local-pim doctor`/templates, `config/pricing.yml`, shared slash-command schemas) + **Pre-Wave-1 Live PIM Activation & Observation** → `Wave 1` 5 disjoint tracks (`T1` Friction/DAGs/MCP, `T2` Telemetry/Hooks/Pricing, `T3a` Unified Slash/Steer/TTY, `T3b` WebUI `#/chat`+`#/sessions`+`#/board`, `T4` Live PIM Repair) → `Wave 2` Aggressive Clean-Slate Docs Consolidation (`~10` pages + automated `<= 9`-block Mermaid CI gate) → Tier 2 `security-arch-auditor` → Live Upgrade + Work Board Dogfooding Gate (`1–2` real small `non_private` cards) + gated `antigravity-gui` sandbox trial.
 - **Phase 19 Archived:** [Phase 19 Design Spec](archive/phase19-design-spec.md) — Wave 1 (`T1`–`T6`), Tier 2 `security-arch-auditor` `PASS`, live upgrades, `BioFeedback.ts` + `SkillCatalogExtension.ts` live install, German TTS A/B (**Keep Kokoro**), `$LIFEOS_CWD` hygiene + `USER/MEMORY/{HARVEST,WORK}` relocation, live `evening-review` conversational smoke (`session:principal-chat`), live `#/sessions` polish, and quiet-default gateway `httpx` logging are complete and verified.
-- **Optional Interactive Sanity Tries (anytime during daily use):** `Super+Shift+Y` Bio-Feedback A2UI check-in, GTK4 `mypai-attention` "Wish" / `mypai-ui-reviewer`, Realtime Audio mic barge-in, and gated `antigravity-gui` sandbox trial (rolled into Phase 20 dogfooding).
 
 ---
 
