@@ -58,14 +58,29 @@ def create_server(
 
     @asynccontextmanager
     async def _lifespan(_server: MCPServer) -> AsyncGenerator[None]:
-        # Eagerly join daemon.sock on startup so peers (e.g. antigravity-bridge) appear immediately.
+        # Eagerly join daemon.sock on startup and keep reconnecting if daemon.sock restarts.
         try:
             await mesh.ensure_connected()
         except Exception:
             pass
+
+        async def _mesh_keepalive() -> None:
+            while True:
+                await asyncio.sleep(15.0)
+                try:
+                    await mesh.ensure_connected()
+                except Exception:
+                    pass
+
+        keepalive_task = asyncio.create_task(_mesh_keepalive(), name="peers-mcp-mesh-keepalive")
         try:
             yield
         finally:
+            keepalive_task.cancel()
+            try:
+                await keepalive_task
+            except asyncio.CancelledError:
+                pass
             await mesh.close()
 
     server = MCPServer(

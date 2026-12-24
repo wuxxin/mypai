@@ -1162,15 +1162,26 @@ async def build_overview(
         except Exception:
             db_turns = []
 
-    # Surface active multi-turn interactive-gui conversations (e.g., Antigravity GUI) in agents[]
+    # Surface running or recently-active (<= 30m idle) interactive-gui conversations
+    # (e.g., Antigravity GUI between turns) in agents[] right alongside idle gateway sessions.
+    now_epoch = now.timestamp()
+    gui_idle_window_s = 1800.0
     seen_gui_ids: set[str] = set()
     for t in db_turns:
-        if str(t.get("status") or "").lower() != "running":
-            continue
         ctype = str(t.get("caller_type") or "").lower()
         src = str(t.get("source") or "").strip()
         if ctype != "interactive-gui" and src != "agy:interactive":
             continue
+        raw_st = str(t.get("status") or "").lower()
+        is_running = raw_st == "running"
+        if not is_running:
+            if raw_st not in ("done", "completed"):
+                continue
+            ref_epoch = _parse_iso_epoch(t.get("finished_at")) or _parse_iso_epoch(
+                t.get("started_at")
+            )
+            if ref_epoch is None or (now_epoch - ref_epoch) > gui_idle_window_s:
+                continue
         sid = str(t.get("session_id") or "").strip()
         cid = str(t.get("call_id") or "").strip()
         short_id = (sid[:8] if sid else cid[-8:]) or "agy"
@@ -1199,8 +1210,8 @@ async def build_overview(
                 "title": display_title,
                 "session_id": sid or cid or None,
                 "session_title": display_title,
-                "status": "running",
-                "busy": True,
+                "status": "running" if is_running else "idle",
+                "busy": is_running,
                 "cwd": None,
                 "owner": "external",
                 "peers_role": None,

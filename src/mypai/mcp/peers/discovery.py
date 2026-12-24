@@ -140,13 +140,39 @@ async def _query_gateway_sessions_async(
     return True, [item for item in raw_sessions if isinstance(item, dict)], None
 
 
+_GUI_IDLE_WINDOW_SECONDS = 1800.0
+
+
+def _parse_iso_ts(raw: Any) -> float | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def _is_recent_gui_turn(turn: dict[str, Any], *, now_epoch: float) -> bool:
+    raw_st = str(turn.get("status") or "").lower()
+    if raw_st == "running":
+        return True
+    if raw_st not in ("done", "completed"):
+        return False
+    ref_epoch = _parse_iso_ts(turn.get("finished_at")) or _parse_iso_ts(turn.get("started_at"))
+    return ref_epoch is not None and (now_epoch - ref_epoch) <= _GUI_IDLE_WINDOW_SECONDS
+
+
 async def _query_gateway_active_gui_turns_async(
     gateway_url: str,
     *,
     gateway_token: str = "",
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> list[dict[str, Any]]:
-    """Query active ``agy:interactive`` GUI sessions from ``GET /v1/telemetry/turns`` (fail-soft)."""
+    """Query running or recently-active (<= 30m idle) ``agy:interactive`` GUI sessions (fail-soft)."""
     try:
         async with GatewayClient(
             base_url=gateway_url,
@@ -164,10 +190,11 @@ async def _query_gateway_active_gui_turns_async(
     raw_turns = payload.get("turns") if isinstance(payload, dict) else None
     if not isinstance(raw_turns, list):
         return []
+    now_epoch = datetime.now(timezone.utc).timestamp()
     return [
         item
         for item in raw_turns
-        if isinstance(item, dict) and str(item.get("status") or "").lower() == "running"
+        if isinstance(item, dict) and _is_recent_gui_turn(item, now_epoch=now_epoch)
     ]
 
 
@@ -309,11 +336,13 @@ def _build_unified_agents(
             }
         )
 
-    # 2b. Active Antigravity GUI conversations tracked via agy-hook in Gateway telemetry
+    # 2b. Running or recently-active (<= 30m idle) Antigravity GUI conversations via Gateway telemetry
+    now_epoch = datetime.now(timezone.utc).timestamp()
     seen_gui_ids: set[str] = set()
     for turn in active_gui_turns or []:
-        if str(turn.get("status") or "").lower() != "running":
+        if not _is_recent_gui_turn(turn, now_epoch=now_epoch):
             continue
+        is_running = str(turn.get("status") or "").lower() == "running"
         sid = str(turn.get("session_id") or "").strip()
         cid = str(turn.get("call_id") or "").strip()
         short_id = (sid[:8] if sid else cid[-8:]) or "agy"
@@ -339,7 +368,7 @@ def _build_unified_agents(
                 "llm": "cloud",
                 "created_at": turn.get("started_at"),
                 "title": display_title,
-                "status": "running",
+                "status": "running" if is_running else "idle",
                 "cwd": None,
                 "owner": "external",
                 "started_at": turn.get("started_at"),

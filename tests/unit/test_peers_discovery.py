@@ -138,6 +138,12 @@ def test_policy_actions_for_external_process_by_role(tmp_path: Path) -> None:
 
 
 def test_build_unified_agents_surfaces_active_agy_gui_turns(tmp_path: Path) -> None:
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime.now(timezone.utc)
+    recent_iso = (now - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    stale_iso = (now - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
     policy = PeersPolicy.load(role="coordinator", home_dir=tmp_path, environ={})
     agents = discovery._build_unified_agents(
         policy=policy,
@@ -157,8 +163,18 @@ def test_build_unified_agents_surfaces_active_agy_gui_turns(tmp_path: Path) -> N
                 "resolved_model": "gemini-4-neon-high",
                 "title": "Phase 19 Wave 1",
                 "status": "running",
-                "started_at": "2026-12-24T20:02:50Z",
+                "started_at": recent_iso,
                 "metadata": {"hook": "PreInvocation", "planner_turns": 42},
+            },
+            {
+                "call_id": "CL-11111111-1111-1111-1111-111111111111",
+                "source": "agy:interactive",
+                "caller_type": "interactive-gui",
+                "session_id": "11111111-1111-1111-1111-111111111111",
+                "model": "gemini-4-neon-high",
+                "status": "done",
+                "started_at": recent_iso,
+                "finished_at": recent_iso,
             },
             {
                 "call_id": "CL-00000000-0000-0000-0000-000000000000",
@@ -166,15 +182,18 @@ def test_build_unified_agents_surfaces_active_agy_gui_turns(tmp_path: Path) -> N
                 "caller_type": "interactive-gui",
                 "session_id": "00000000-0000-0000-0000-000000000000",
                 "status": "done",
+                "started_at": stale_iso,
+                "finished_at": stale_iso,
             },
         ],
     )
-    assert len(agents) == 1
-    ag = agents[0]
-    assert ag["id"] == "agy:2bfbcc6a"
+    by_id = {a["id"]: a for a in agents}
+    assert set(by_id.keys()) == {"agy:2bfbcc6a", "agy:11111111"}
+    ag = by_id["agy:2bfbcc6a"]
     assert ag["type"] == "interactive-gui"
     assert ag["llm"] == "cloud"
     assert ag["status"] == "running"
     assert ag["title"] == "Phase 19 Wave 1"
     assert ag["meta"]["model"] == "gemini-4-neon-high"
     assert ag["meta"]["planner_turns"] == 42
+    assert by_id["agy:11111111"]["status"] == "idle"
