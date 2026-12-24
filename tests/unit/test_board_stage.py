@@ -686,7 +686,7 @@ def test_build_verify_and_ship_full_git_lifecycle(
     assert not Path(build_payload["worktree_path"]).exists()
     assert "line2" in (repo_dir / "app.txt").read_text(encoding="utf-8")
     note_path = Path(ship_payload["memory_note_path"])
-    assert note_path == lifeos_cwd / "MEMORY" / "WORK" / f"{card_id}.md"
+    assert note_path == lifeos_cwd / "USER" / "MEMORY" / "WORK" / f"{card_id}.md"
     assert "private_required" in note_path.read_text(encoding="utf-8")
 
 

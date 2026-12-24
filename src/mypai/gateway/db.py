@@ -987,6 +987,8 @@ class GatewayDatabase(BoardDatabaseMixin):
                 status = CASE
                     WHEN principal_turn_telemetry.status IN ('done', 'error', 'cancelled')
                          AND EXCLUDED.status = 'running'
+                         AND COALESCE(EXCLUDED.caller_type, principal_turn_telemetry.caller_type, '')
+                             <> 'interactive-gui'
                     THEN principal_turn_telemetry.status
                     ELSE EXCLUDED.status
                 END,
@@ -998,9 +1000,30 @@ class GatewayDatabase(BoardDatabaseMixin):
                 cost_usd = COALESCE(EXCLUDED.cost_usd, principal_turn_telemetry.cost_usd),
                 duration_ms = COALESCE(EXCLUDED.duration_ms, principal_turn_telemetry.duration_ms),
                 error_summary = COALESCE(EXCLUDED.error_summary, principal_turn_telemetry.error_summary),
-                metadata = principal_turn_telemetry.metadata || EXCLUDED.metadata,
+                metadata = principal_turn_telemetry.metadata
+                    || EXCLUDED.metadata
+                    || CASE
+                        WHEN EXCLUDED.status = 'running'
+                             AND COALESCE(EXCLUDED.caller_type, principal_turn_telemetry.caller_type, '')
+                                 = 'interactive-gui'
+                        THEN jsonb_build_object(
+                            'last_heartbeat_at',
+                            to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
+                        )
+                        ELSE '{}'::jsonb
+                    END,
                 started_at = LEAST(principal_turn_telemetry.started_at, EXCLUDED.started_at),
-                finished_at = COALESCE(principal_turn_telemetry.finished_at, EXCLUDED.finished_at),
+                finished_at = CASE
+                    WHEN EXCLUDED.status = 'running'
+                         AND COALESCE(EXCLUDED.caller_type, principal_turn_telemetry.caller_type, '')
+                             = 'interactive-gui'
+                    THEN NULL
+                    WHEN COALESCE(EXCLUDED.caller_type, principal_turn_telemetry.caller_type, '')
+                         = 'interactive-gui'
+                         AND EXCLUDED.status IN ('done', 'error', 'cancelled')
+                    THEN COALESCE(EXCLUDED.finished_at, now())
+                    ELSE COALESCE(principal_turn_telemetry.finished_at, EXCLUDED.finished_at)
+                END,
                 expires_at = GREATEST(principal_turn_telemetry.expires_at, EXCLUDED.expires_at)
             RETURNING call_id, parent_call_id, source, caller_type, client_id, lane, runner,
                       model, resolved_model, session_id, title, harness_call, session_size_bytes,
@@ -1080,7 +1103,7 @@ class GatewayDatabase(BoardDatabaseMixin):
                    duration_ms, error_summary, metadata, started_at, finished_at, expires_at
             FROM principal_turn_telemetry
             WHERE {where}
-            ORDER BY started_at DESC
+            ORDER BY (status = 'running') DESC, COALESCE(finished_at, started_at) DESC, started_at DESC
             LIMIT {limit_param}
             """,
             *params,
@@ -1105,7 +1128,11 @@ class GatewayDatabase(BoardDatabaseMixin):
                     'Reaped stale running turn (process exited without finishing)'
                 )
             WHERE status = 'running'
-              AND started_at <= now() - ($1 * interval '1 second')
+              AND CASE
+                  WHEN (metadata->>'last_heartbeat_at') ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T'
+                  THEN GREATEST(started_at, (metadata->>'last_heartbeat_at')::timestamptz)
+                  ELSE started_at
+              END <= now() - ($1 * interval '1 second')
             """,
             bounded_age,
         )

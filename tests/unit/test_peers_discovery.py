@@ -135,3 +135,46 @@ def test_policy_actions_for_external_process_by_role(tmp_path: Path) -> None:
         pol = PeersPolicy.load(role=role, home_dir=tmp_path, environ={})
         assert pol.actions_for_external_process(has_pid=True) == expected
         assert pol.actions_for_external_process(has_pid=False) == []
+
+
+def test_build_unified_agents_surfaces_active_agy_gui_turns(tmp_path: Path) -> None:
+    policy = PeersPolicy.load(role="coordinator", home_dir=tmp_path, environ={})
+    agents = discovery._build_unified_agents(
+        policy=policy,
+        mesh_peers=[],
+        gateway_reachable=True,
+        gateway_sessions=[],
+        gateway_auth_error=None,
+        host_processes=[],
+        pulse_health={"reachable": False, "status": "unreachable"},
+        active_gui_turns=[
+            {
+                "call_id": "CL-2bfbcc6a-30f2-44b5-8426-48035901d027",
+                "source": "agy:interactive",
+                "caller_type": "interactive-gui",
+                "session_id": "2bfbcc6a-30f2-44b5-8426-48035901d027",
+                "model": "gemini-4-neon-high",
+                "resolved_model": "gemini-4-neon-high",
+                "title": "Phase 19 Wave 1",
+                "status": "running",
+                "started_at": "2026-12-24T20:02:50Z",
+                "metadata": {"hook": "PreInvocation", "planner_turns": 42},
+            },
+            {
+                "call_id": "CL-00000000-0000-0000-0000-000000000000",
+                "source": "agy:interactive",
+                "caller_type": "interactive-gui",
+                "session_id": "00000000-0000-0000-0000-000000000000",
+                "status": "done",
+            },
+        ],
+    )
+    assert len(agents) == 1
+    ag = agents[0]
+    assert ag["id"] == "agy:2bfbcc6a"
+    assert ag["type"] == "interactive-gui"
+    assert ag["llm"] == "cloud"
+    assert ag["status"] == "running"
+    assert ag["title"] == "Phase 19 Wave 1"
+    assert ag["meta"]["model"] == "gemini-4-neon-high"
+    assert ag["meta"]["planner_turns"] == 42

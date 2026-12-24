@@ -150,9 +150,14 @@ def create_server(
     )
     async def list_peers() -> dict[str, Any]:
         scanner = _get_host_process_scanner()
-        mesh_ok, gateway_res, host_processes, pulse_health = await asyncio.gather(
+        mesh_ok, gateway_res, active_gui_turns, host_processes, pulse_health = await asyncio.gather(
             mesh.ensure_connected(),
             discovery._query_gateway_sessions_async(
+                resolved_gateway_url,
+                gateway_token=resolved_gateway_token,
+                transport=gateway_transport,
+            ),
+            discovery._query_gateway_active_gui_turns_async(
                 resolved_gateway_url,
                 gateway_token=resolved_gateway_token,
                 transport=gateway_transport,
@@ -170,6 +175,7 @@ def create_server(
             gateway_auth_error=gw_auth_err,
             host_processes=host_processes,
             pulse_health=pulse_health,
+            active_gui_turns=active_gui_turns,
         )
         return {
             "caller": {

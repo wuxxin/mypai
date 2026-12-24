@@ -1653,7 +1653,7 @@ def cmd_ship(args: argparse.Namespace, *, env: Mapping[str, str]) -> dict[str, A
     lifeos_raw = (env.get("LIFEOS_CWD") or "").strip()
     if privacy_scope == "private_required" or lifeos_raw:
         lifeos_cwd = Path(lifeos_raw).expanduser() if lifeos_raw else default_lifeos_cwd()
-        note_path = lifeos_cwd / "MEMORY" / "WORK" / f"{args.card_id}.md"
+        note_path = lifeos_cwd / "USER" / "MEMORY" / "WORK" / f"{args.card_id}.md"
         note_path.parent.mkdir(parents=True, exist_ok=True)
         result_excerpt = ""
         result_md = work_root / "worktree" / "result.md"

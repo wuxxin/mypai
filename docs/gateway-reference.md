@@ -17,7 +17,7 @@ All gateway CLIs read `PRINCIPAL_GATEWAY_URL` (default `http://127.0.0.1:22085`)
 | `bin/local-pim` | Strictly read-only local PIM CLI | `status`, `snapshot`, `cal`, `mail`, `contacts`, `sync`, and `recap --style compact\|detailed --mail-limit N` (0 LLM) |
 | `bin/board-stage` | Typed CLI for Work Board stage DAGs + `daily-digest` | Subcommands: `authorize`, `complete` (`--error-class`, `--error-file`), `intake`, `plan`, `build`, `verify-deterministic`, `verify-audit`, `ship`, `list-ideas` |
 | `bin/render-diff-html` | Offline `Diff2HtmlUI` renderer (`tools/diff-renderer/`) | Renders unified `changes.patch` into self-contained `diff.html` (`--title`, `--output`) |
-| `bin/lifeos-signal-harvest` | Nightly Gateway signal harvester | Queries bounded 24h non-ephemeral events/done cards, writes `$LIFEOS_CWD/MEMORY/HARVEST/YYYY-MM-DD.md`, proposes `<= 3` `LOCAL` `Ideas` cards (`--dry-run` supported) |
+| `bin/lifeos-signal-harvest` | Nightly Gateway signal harvester | Queries bounded 24h non-ephemeral events/done cards, writes `$LIFEOS_CWD/USER/MEMORY/HARVEST/YYYY-MM-DD.md`, proposes `<= 3` `LOCAL` `Ideas` cards (`--dry-run` supported) |
 
 ```bash
 # Unified informs (tiers, structured fields, attachments, TTS voice notes, Dagu provenance)

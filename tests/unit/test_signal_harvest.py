@@ -120,7 +120,7 @@ def test_signal_harvest_filters_telemetry_caps_at_3_and_posts_cards(
     finally:
         client.close()
 
-    digest_path = lifeos_cwd / "MEMORY" / "HARVEST" / "2026-12-17.md"
+    digest_path = lifeos_cwd / "USER" / "MEMORY" / "HARVEST" / "2026-12-17.md"
     assert digest_path.is_file()
     digest_text = digest_path.read_text(encoding="utf-8")
     assert "Principal approved nightly backup" in digest_text

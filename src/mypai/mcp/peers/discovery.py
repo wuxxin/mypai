@@ -140,6 +140,37 @@ async def _query_gateway_sessions_async(
     return True, [item for item in raw_sessions if isinstance(item, dict)], None
 
 
+async def _query_gateway_active_gui_turns_async(
+    gateway_url: str,
+    *,
+    gateway_token: str = "",
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> list[dict[str, Any]]:
+    """Query active ``agy:interactive`` GUI sessions from ``GET /v1/telemetry/turns`` (fail-soft)."""
+    try:
+        async with GatewayClient(
+            base_url=gateway_url,
+            bearer_token=gateway_token,
+            timeout=2.0,
+            transport=transport,
+        ) as client:
+            payload = await client.get_json(
+                "/v1/telemetry/turns",
+                params={"source": "agy:interactive", "limit": "20"},
+            )
+    except Exception:
+        return []
+
+    raw_turns = payload.get("turns") if isinstance(payload, dict) else None
+    if not isinstance(raw_turns, list):
+        return []
+    return [
+        item
+        for item in raw_turns
+        if isinstance(item, dict) and str(item.get("status") or "").lower() == "running"
+    ]
+
+
 def _build_unified_agents(
     *,
     policy: PeersPolicy,
@@ -149,6 +180,7 @@ def _build_unified_agents(
     gateway_auth_error: int | None,
     host_processes: list[dict[str, Any]],
     pulse_health: dict[str, Any],
+    active_gui_turns: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Assemble the flat `ps`-like `agents[]` list of live conversational peers and host services."""
     agents: list[dict[str, Any]] = []
@@ -273,6 +305,51 @@ def _build_unified_agents(
                     "session_title": db_title or (raw_title if raw_title else None),
                     "session_file": peer.get("sessionFile"),
                     "subagents": peer.get("agents") or [],
+                },
+            }
+        )
+
+    # 2b. Active Antigravity GUI conversations tracked via agy-hook in Gateway telemetry
+    seen_gui_ids: set[str] = set()
+    for turn in active_gui_turns or []:
+        if str(turn.get("status") or "").lower() != "running":
+            continue
+        sid = str(turn.get("session_id") or "").strip()
+        cid = str(turn.get("call_id") or "").strip()
+        short_id = (sid[:8] if sid else cid[-8:]) or "agy"
+        agent_id = f"agy:{short_id}"
+        if agent_id in seen_gui_ids:
+            continue
+        seen_gui_ids.add(agent_id)
+        model_name = str(turn.get("resolved_model") or turn.get("model") or "").strip() or None
+        raw_meta = turn.get("metadata")
+        meta_dict = raw_meta if isinstance(raw_meta, dict) else {}
+        raw_pt = meta_dict.get("planner_turns")
+        planner_turns = (
+            int(raw_pt) if isinstance(raw_pt, int) and not isinstance(raw_pt, bool) else None
+        )
+        raw_title = str(turn.get("title") or "").strip()
+        display_title = raw_title or f"Antigravity ({short_id})"
+        agents.append(
+            {
+                "id": agent_id,
+                "pid": None,
+                "source": str(turn.get("source") or "agy:interactive"),
+                "type": "interactive-gui",
+                "llm": "cloud",
+                "created_at": turn.get("started_at"),
+                "title": display_title,
+                "status": "running",
+                "cwd": None,
+                "owner": "external",
+                "started_at": turn.get("started_at"),
+                "actions": [],
+                "meta": {
+                    "session_id": sid or None,
+                    "call_id": cid or None,
+                    "model": model_name,
+                    "planner_turns": planner_turns,
+                    "harness_call": turn.get("harness_call") or "agy:interactive",
                 },
             }
         )

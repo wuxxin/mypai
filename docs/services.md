@@ -190,7 +190,7 @@ Installed into `~/.local/bin/` (dev-repo) or `/usr/bin/` (AUR `mypai-git`):
 | `bin/codex-shim` (`~/.local/bin/codex`) | `src/mypai/cli/codex_shim.py` + `shim_common.py` | Implements LifeOS `codex exec` surface over isolated fail-local `omp -p` (`$LIFEOS_TOOLS_MODEL_NAME`, `MYPAI_ROUTER_CLIENT_ID=lifeos`) paired with synthetic `~/.codex/auth.json` (`0600`) |
 | `bin/board-stage` | `src/mypai/cli/board_stage.py` | Uniform typed CLI for Work Board DAGs (`authorize`, `complete`, `intake`, `plan`, `build`, `verify-deterministic`, `verify-audit`, `ship`) plus `list-ideas` for `daily-digest` |
 | `bin/render-diff-html` | `tools/diff-renderer/render.ts` (`~/.local/share/mypai/diff-renderer` or `/usr/share/mypai/diff-renderer`) | Renders unified `changes.patch` into an offline self-contained `Diff2HtmlUI` `diff.html` bundle |
-| `bin/lifeos-signal-harvest` | `src/mypai/cli/signal_harvest.py` | Queries last 24h non-ephemeral Gateway events/done cards, writes `$LIFEOS_CWD/MEMORY/HARVEST/YYYY-MM-DD.md`, and proposes `<= 3` deduplicated `LOCAL` `Ideas` cards via `llm-call --local` |
+| `bin/lifeos-signal-harvest` | `src/mypai/cli/signal_harvest.py` | Queries last 24h non-ephemeral Gateway events/done cards, writes `$LIFEOS_CWD/USER/MEMORY/HARVEST/YYYY-MM-DD.md`, and proposes `<= 3` deduplicated `LOCAL` `Ideas` cards via `llm-call --local` |
 | `bin/principal-{inform,approval,ask}` `--from-dagu` | `bin/principal-{inform,approval,ask}` | Unified Dagu workflow wrappers *(replacing retired `bin/workflow-{approval,inform}`)* exporting `workflow:${dag_name}` provenance, `dagu://` callback URLs, `--step NAME`, and idempotency keys |
 
 Details on host ports, inference co-running, and single-source-of-truth install paths live in [Host Topology](host-topology.md).

@@ -91,7 +91,8 @@ async def test_db_reap_stale_running_turn_telemetry_sql_shape_and_params() -> No
         in sql
     )
     assert "WHERE status = 'running'" in sql
-    assert "AND started_at <= now() - ($1 * interval '1 second')" in sql
+    assert "last_heartbeat_at" in sql
+    assert "ELSE started_at END <= now() - ($1 * interval '1 second')" in sql
 
 
 @pytest.mark.asyncio

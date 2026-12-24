@@ -5,7 +5,7 @@ Runs strictly locally on `mypai-dagu-local` (mounts `private: [lifeos]`):
    (`GET /v1/overview?include_host=false` events + `GET /v1/board/cards?status=done&since=<24h>`),
    explicitly excluding ephemeral `principal_turn_telemetry` / `oneoffs` noise.
 2. Writes a compact local Markdown digest to
-   `${LIFEOS_CWD:-$HOME/agent-private/lifeos}/MEMORY/HARVEST/YYYY-MM-DD.md`.
+   `${LIFEOS_CWD:-$HOME/agent-private/lifeos}/USER/MEMORY/HARVEST/YYYY-MM-DD.md`.
 3. Runs `llm-call --local --json-schema` over the digest to propose at most 3
    deduplicated candidate `Ideas` cards (`source="lifeos"`,
    `privacy_scope="private_required"`,
@@ -657,7 +657,7 @@ def run_harvest(
             dismissed_cards=signals.dismissed_cards,
             now_utc=now,
         )
-        digest_path = lifeos_cwd / "MEMORY" / "HARVEST" / f"{date_str}.md"
+        digest_path = lifeos_cwd / "USER" / "MEMORY" / "HARVEST" / f"{date_str}.md"
         digest_path.parent.mkdir(parents=True, exist_ok=True)
         digest_path.write_text(digest_text, encoding="utf-8")
 
@@ -741,7 +741,7 @@ def run_harvest(
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="lifeos-signal-harvest",
-        description="Harvest last-24h Gateway signals into LifeOS MEMORY/HARVEST and propose up to 3 LOCAL Ideas.",
+        description="Harvest last-24h Gateway signals into LifeOS USER/MEMORY/HARVEST and propose up to 3 LOCAL Ideas.",
     )
     parser.add_argument("--gateway-url", default=None)
     parser.add_argument("--lifeos-cwd", default=None)

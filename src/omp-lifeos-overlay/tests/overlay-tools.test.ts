@@ -193,10 +193,10 @@ describe("modular host-owned overlay helpers", () => {
     expect(combined).toContain("ERRATA/*.jsonl");
 
     const rendered = renderDataHomeGitignore(combined);
-    expect(rendered).toContain(".omp/");
-    expect(rendered).toContain(".lifeos-migration-backups/");
-    expect(rendered).toContain("WORK/");
-    expect(rendered).toContain("RELAY/bridge/");
+    expect(rendered).toContain("/.omp/");
+    expect(rendered).toContain("/.lifeos-migration-backups/");
+    expect(rendered).toContain("/WORK/");
+    expect(rendered).toContain("/RELAY/bridge/");
     expect(rendered).toContain("USER/MEMORY/STATVS/");
     expect(rendered).toContain("!USER/MEMORY/STATE/work.json");
     expect(rendered).toContain("*.env\n");

@@ -1161,6 +1161,56 @@ async def build_overview(
             db_turns = await TurnTelemetryService(db).list_turns(limit=100)
         except Exception:
             db_turns = []
+
+    # Surface active multi-turn interactive-gui conversations (e.g., Antigravity GUI) in agents[]
+    seen_gui_ids: set[str] = set()
+    for t in db_turns:
+        if str(t.get("status") or "").lower() != "running":
+            continue
+        ctype = str(t.get("caller_type") or "").lower()
+        src = str(t.get("source") or "").strip()
+        if ctype != "interactive-gui" and src != "agy:interactive":
+            continue
+        sid = str(t.get("session_id") or "").strip()
+        cid = str(t.get("call_id") or "").strip()
+        short_id = (sid[:8] if sid else cid[-8:]) or "agy"
+        agent_id = f"agy:{short_id}"
+        if agent_id in seen_gui_ids:
+            continue
+        seen_gui_ids.add(agent_id)
+        model_name = str(t.get("resolved_model") or t.get("model") or "").strip() or None
+        raw_meta = t.get("metadata")
+        meta_dict = raw_meta if isinstance(raw_meta, dict) else {}
+        raw_pt = meta_dict.get("planner_turns")
+        planner_turns = (
+            int(raw_pt) if isinstance(raw_pt, int) and not isinstance(raw_pt, bool) else None
+        )
+        raw_title = str(t.get("title") or "").strip()
+        display_title = raw_title or f"Antigravity ({short_id})"
+        agents.append(
+            {
+                "id": agent_id,
+                "pid": None,
+                "source": src or "agy:interactive",
+                "type": "interactive-gui",
+                "llm": model_name or "cloud",
+                "created_at": t.get("started_at"),
+                "kind": "interactive-gui",
+                "title": display_title,
+                "session_id": sid or cid or None,
+                "session_title": display_title,
+                "status": "running",
+                "busy": True,
+                "cwd": None,
+                "owner": "external",
+                "peers_role": None,
+                "approver": None,
+                "turn_count": planner_turns,
+                "idle_remaining_s": None,
+                "start": "interactive",
+            }
+        )
+
     unified_turns = _merge_unified_turns(db_turns, rpc_telemetry)
     finished_agents = compute_finished_agents(db_turns, active_agents=agents, limit=5)
     oneoffs = [

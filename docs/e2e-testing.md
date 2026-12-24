@@ -155,7 +155,7 @@ Use two disposable git repositories under `scratch/` (e.g., `scratch/e2e-board-l
    - Approve ship via Signal `/board ship WK-xxxx` (or 👍 on the `Review` interactive `inform`), confirm `ship-serial` runs on `mypai-dagu-cron`, merges the commit cleanly, removes `worktree/`, and marks the card `done`.
 
 4. **`non_private` hybrid card full lifecycle:** Repeat with a `non_private` card targeting `scratch/e2e-board-cloud`, verifying artifacts live under `$XDG_STATE_HOME/mypai/work/<card_id>/`, stages dispatch across `plan-cloud` → `build-cloud` → `verify-cloud` → `ship-serial`, and `done` merges cleanly.
-5. **Nightly signal harvesting:** Trigger `lifeos-memory-consolidation` (or run `lifeos-signal-harvest --dry-run` on `mypai-dagu-local`) and verify `$LIFEOS_CWD/MEMORY/HARVEST/YYYY-MM-DD.md` is written from non-ephemeral 24h Gateway events/`done` cards (excluding `principal_turn_telemetry` noise) and proposes at most 3 deduplicated `private_required` `Ideas`.
+5. **Nightly signal harvesting:** Trigger `lifeos-memory-consolidation` (or run `lifeos-signal-harvest --dry-run` on `mypai-dagu-local`) and verify `$LIFEOS_CWD/USER/MEMORY/HARVEST/YYYY-MM-DD.md` is written from non-ephemeral 24h Gateway events/`done` cards (excluding `principal_turn_telemetry` noise) and proposes at most 3 deduplicated `private_required` `Ideas`.
 
 ## Part 10: Phase 10 E2E Battery (4-Manifest Confinement, Confined Inference, `Nanbeige4.3-3B` & 7-Tab Telemetry)
 
