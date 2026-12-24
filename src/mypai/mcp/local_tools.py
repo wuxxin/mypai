@@ -1,10 +1,10 @@
-"""local-tools-mcp: stdio MCP server wrapping local-router (:21080/v1) media & local xberg extraction.
+"""local-tools-mcp: stdio MCP server wrapping local-router media & local xberg extraction.
 
 Exposes:
-- transcribe_audio (Whisper STT :20090)
-- speak_text (Kokoro TTS :20095)
-- embed_text (Qwen3-Embedding :20082)
-- generate_image (sd-server / z-image-turbo :20100)
+- transcribe_audio (local-router logical model `stt`)
+- speak_text (local-router logical model `tts`)
+- embed_text (local-router logical model `embedding`)
+- generate_image (local-router logical model `image`)
 - extract_document (local xberg CLI: PDF/Office/HTML/email/OCR)
 - list_media_models (local-router /v1/models)
 """
@@ -29,13 +29,15 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
 from mypai.defaults import (
-    DEFAULT_EMBED_MODEL,
-    DEFAULT_IMAGE_MODEL,
-    DEFAULT_ROUTER_BASE_URL,
-    DEFAULT_STT_MODEL,
-    DEFAULT_TTS_MODEL,
     DEFAULT_TTS_VOICE,
+    normalize_router_base_url,
 )
+from mypai.http_clients import RouterClient
+
+DEFAULT_LOCAL_STT_MODEL = "stt"
+DEFAULT_LOCAL_TTS_MODEL = "tts"
+DEFAULT_LOCAL_EMBED_MODEL = "embedding"
+DEFAULT_LOCAL_IMAGE_MODEL = "image"
 
 MAX_AUDIO_BYTES = 100 * 1024 * 1024  # 100 MiB
 MAX_DOCUMENT_BYTES = 100 * 1024 * 1024  # 100 MiB
@@ -106,7 +108,7 @@ def _format_http_error(action: str, exc: Exception) -> str:
 
 
 class LocalMediaClient:
-    """Async HTTP client wrapping local-router media endpoints."""
+    """Async HTTP client wrapping local-router media endpoints via ``RouterClient``."""
 
     def __init__(
         self,
@@ -117,12 +119,7 @@ class LocalMediaClient:
         client_id: str | None = None,
         call_id: str | None = None,
     ) -> None:
-        raw_base = (
-            base_url
-            or os.environ.get("LOCAL_ROUTER_BASE_URL")
-            or os.environ.get("OPENAI_BASE_URL", DEFAULT_ROUTER_BASE_URL)
-        )
-        self.base_url = raw_base.rstrip("/")
+        self.base_url = normalize_router_base_url(base_url)
         self.output_dir = output_dir or _default_output_dir()
         self._external_client = http_client
         self._timeout = timeout_seconds
@@ -134,20 +131,28 @@ class LocalMediaClient:
         self.call_id = (call_id or "").strip() or None
 
     async def _request(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
-        url = f"{self.base_url}/{path.lstrip('/')}"
-        headers = dict(kwargs.pop("headers", None) or {})
-        if not any(k.lower() == "x-client-id" for k in headers):
-            headers["X-Client-Id"] = self.client_id
-        if self.call_id and not any(k.lower() == "x-mypai-call-id" for k in headers):
-            headers["X-MyPAI-Call-Id"] = self.call_id
+        clean_path = path.lstrip("/")
         if self._external_client is not None:
-            resp = await self._external_client.request(method, url, headers=headers, **kwargs)
-            resp.raise_for_status()
-            return resp
-        async with httpx.AsyncClient(timeout=self._timeout) as client:
-            resp = await client.request(method, url, headers=headers, **kwargs)
-            resp.raise_for_status()
-            return resp
+            target = (
+                clean_path
+                if str(self._external_client.base_url)
+                else f"{self.base_url}/{clean_path}"
+            )
+            router = RouterClient(
+                base_url=self.base_url,
+                client_id=self.client_id,
+                call_id=self.call_id,
+                timeout=self._timeout,
+                client=self._external_client,
+            )
+            return await router.request(method, target, **kwargs)
+        async with RouterClient(
+            base_url=self.base_url,
+            client_id=self.client_id,
+            call_id=self.call_id,
+            timeout=self._timeout,
+        ) as router:
+            return await router.request(method, clean_path, **kwargs)
 
     async def list_models(self) -> dict[str, Any]:
         resp = await self._request("GET", "/models")
@@ -166,7 +171,7 @@ class LocalMediaClient:
         self,
         audio_path: str,
         language: str | None = None,
-        model: str = DEFAULT_STT_MODEL,
+        model: str = DEFAULT_LOCAL_STT_MODEL,
         prompt: str | None = None,
     ) -> dict[str, Any]:
         path = Path(audio_path).expanduser().resolve()
@@ -204,7 +209,7 @@ class LocalMediaClient:
         self,
         text: str,
         voice: str = DEFAULT_TTS_VOICE,
-        model: str = DEFAULT_TTS_MODEL,
+        model: str = DEFAULT_LOCAL_TTS_MODEL,
         response_format: str = "wav",
         speed: float = 1.0,
         output_path: str | None = None,
@@ -240,7 +245,7 @@ class LocalMediaClient:
     async def embed_text(
         self,
         texts: list[str] | str,
-        model: str = DEFAULT_EMBED_MODEL,
+        model: str = DEFAULT_LOCAL_EMBED_MODEL,
         query_prefix: bool = False,
     ) -> dict[str, Any]:
         items = [texts] if isinstance(texts, str) else list(texts)
@@ -267,7 +272,7 @@ class LocalMediaClient:
     async def generate_image(
         self,
         prompt: str,
-        model: str = DEFAULT_IMAGE_MODEL,
+        model: str = DEFAULT_LOCAL_IMAGE_MODEL,
         size: str = "1024x1024",
         n: int = 1,
         output_path: str | None = None,
@@ -456,14 +461,14 @@ def create_server(
         name="local-tools",
         instructions=(
             "Local media and document capability server backed by local-router "
-            "(http://127.0.0.1:21080/v1) and local xberg: Whisper STT, Kokoro TTS, "
-            "Qwen3 embeddings, local image generation, and PDF/Office/OCR document extraction."
+            "(logical model aliases: stt, tts, embedding, image) and local xberg "
+            "PDF/Office/OCR document extraction."
         ),
     )
 
     @server.tool()
     async def list_media_models() -> dict[str, Any]:
-        """List models currently exposed by local-router (:21080/v1/models).
+        """List logical models currently exposed by local-router (/v1/models).
 
         Example: {}
         """
@@ -476,10 +481,10 @@ def create_server(
     async def transcribe_audio(
         audio_path: str,
         language: str | None = None,
-        model: str = DEFAULT_STT_MODEL,
+        model: str = DEFAULT_LOCAL_STT_MODEL,
         prompt: str | None = None,
     ) -> dict[str, Any]:
-        """Transcribe a local audio file via Whisper STT (:21080 -> :20090).
+        """Transcribe a local audio file via local-router STT backend (default model: `stt`).
 
         Example: {"audio_path": "/tmp/voice.ogg", "language": "de"}
         """
@@ -497,12 +502,12 @@ def create_server(
     async def speak_text(
         text: str,
         voice: str = DEFAULT_TTS_VOICE,
-        model: str = DEFAULT_TTS_MODEL,
+        model: str = DEFAULT_LOCAL_TTS_MODEL,
         response_format: str = "wav",
         speed: float = 1.0,
         output_path: str | None = None,
     ) -> dict[str, Any]:
-        """Synthesize text to an audio file via Kokoro TTS (:21080 -> :20095).
+        """Synthesize text to an audio file via local-router TTS backend (default model: `tts`).
 
         Common voices: af_heart (English), df_victoria (German).
         Example: {"text": "Build complete.", "voice": "af_heart", "response_format": "wav"}
@@ -522,10 +527,10 @@ def create_server(
     @server.tool()
     async def embed_text(
         texts: list[str] | str,
-        model: str = DEFAULT_EMBED_MODEL,
+        model: str = DEFAULT_LOCAL_EMBED_MODEL,
         query_prefix: bool = False,
     ) -> dict[str, Any]:
-        """Generate dense vector embeddings via Qwen3-Embedding (:21080 -> :20082).
+        """Generate dense vector embeddings via local-router (default model: `embedding`).
 
         Example: {"texts": ["Find recent meeting notes"], "query_prefix": true}
         """
@@ -541,12 +546,12 @@ def create_server(
     @server.tool()
     async def generate_image(
         prompt: str,
-        model: str = DEFAULT_IMAGE_MODEL,
+        model: str = DEFAULT_LOCAL_IMAGE_MODEL,
         size: str = "1024x1024",
         n: int = 1,
         output_path: str | None = None,
     ) -> dict[str, Any]:
-        """Generate image(s) via local sd-server (:21080 -> :20100) and save to disk.
+        """Generate image(s) via local-router image backend (default model: `image`) and save to disk.
 
         Example: {"prompt": "Minimalist isometric server rack diagram", "size": "1024x1024", "n": 1}
         """
@@ -600,7 +605,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--base-url",
         default=None,
-        help=f"local-router base URL (default: $LOCAL_ROUTER_BASE_URL or {DEFAULT_ROUTER_BASE_URL})",
+        help="local-router base URL (default: $LOCAL_ROUTER_BASE_URL, $OPENAI_BASE_URL, or loopback default)",
     )
     parser.add_argument(
         "--output-dir",

@@ -1,20 +1,18 @@
-"""Multi-perspective pipeline unit tests for peers-mcp.
+"""Multi-perspective pipeline unit tests for peers-mcp (live conversational peers only).
 
-Covers every cross-harness pipeline (excluding interactive Antigravity GUI):
-1. 4-tier monotonic role policy (limited | peer | coordinator | admin, ~/agent-shared vs ~/agent-private).
-2. Live daemon.sock mesh visibility, steering, receipts, wait_reply, and async inbox
-   (both limited and peer/admin perspectives).
-3. Persistent spawned `omp-rpc` worker pipeline (`spawn_peer` -> `send_peer` -> `abort_peer` -> `stop_peer`).
-4. Persistent spawned `agy-acp` JSON-RPC 2.0 worker pipeline (`initialize` -> `session/new` -> `session/prompt` + `session/update` -> `session/cancel`).
-5. Single-shot `run_once` for both `omp -p --mode=json` and `agy -p --output-format stream-json`.
-6. Strict ownership gating: `abort_peer` and `stop_peer` refuse external terminal PIDs.
+Covers:
+1. Attack-surface reduction: exact 7 tools, zero spawn_peer/run_once/dagu:*/workers.py/legacy_type.
+2. 4-tier monotonic role policy (limited | peer | coordinator | admin, ~/agent-shared vs ~/agent-private).
+3. Live daemon.sock mesh visibility, steering, receipts, wait_reply, child reply correlation, and disconnect recovery.
+4. Gateway named sessions (`session:*`): list_peers dedup, start/send/202/read_inbox/abort/stop, path-traversal guard.
+5. Host process visibility & admin-only external PID signaling guard.
+6. Inline JSON Example coverage across all 4 MCP servers.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
-import stat
 from pathlib import Path
 from typing import Any
 
@@ -23,20 +21,17 @@ import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 
 from mypai.mcp.peers import (
-    ManagedPeerManager,
     OmpMeshClient,
     PeersPolicy,
     create_server,
-    parse_agy_stream_json_stdout,
     parse_args,
-    parse_omp_json_stdout,
 )
 
 
-def _write_exec(path: Path, body: str) -> Path:
-    path.write_text(body, encoding="utf-8")
-    path.chmod(path.stat().st_mode | stat.S_IXUSR)
-    return path
+def _tool_data(result: Any) -> dict[str, Any]:
+    if getattr(result, "structured_content", None) is not None:
+        return dict(result.structured_content)
+    return dict(json.loads(result.content[0].text))
 
 
 async def _start_mock_daemon_sock(
@@ -72,7 +67,6 @@ async def _start_mock_daemon_sock(
                 "result": {"unit": {"kind": "agents", "key": "room"}},
             }
             writer.write((json.dumps(ack) + "\n").encode("utf-8"))
-            # Immediately push initial roster
             writer.write(
                 (json.dumps({"t": "roster", "peers": initial_peers}) + "\n").encode("utf-8")
             )
@@ -85,7 +79,6 @@ async def _start_mock_daemon_sock(
                 msg = json.loads(raw.decode("utf-8"))
                 received.append(msg)
                 if msg.get("t") == "send":
-                    # Confirm delivery receipt
                     receipt = {
                         "t": "receipt",
                         "id": msg["id"],
@@ -93,7 +86,6 @@ async def _start_mock_daemon_sock(
                     }
                     writer.write((json.dumps(receipt) + "\n").encode("utf-8"))
                     await writer.drain()
-                    # Optionally send a peer reply back
                     if auto_reply is not None:
                         deliver = {
                             "t": "deliver",
@@ -116,12 +108,53 @@ async def _start_mock_daemon_sock(
     return server, received
 
 
+@pytest.mark.asyncio
+async def test_peers_attack_surface_exact_seven_tools_and_deletions(tmp_path: Path) -> None:
+    """Verify workers.py, spawn_peer, run_once, dagu:*, and legacy_type are deleted."""
+    import mypai.mcp.peers as peers_pkg
+
+    peers_dir = Path(peers_pkg.__file__).resolve().parent
+    assert not (peers_dir / "workers.py").exists()
+    for removed in (
+        "ManagedPeerManager",
+        "ManagedWorker",
+        "DAGU_ADDR_RE",
+        "_query_running_dagu_llm_calls_async",
+        "_detect_llm_harness",
+        "parse_omp_json_stdout",
+        "parse_agy_stream_json_stdout",
+    ):
+        assert not hasattr(peers_pkg, removed), f"peers package still exposes deleted {removed}"
+
+    srv = create_server(
+        policy=PeersPolicy.load(role="admin", home_dir=tmp_path, environ={}),
+        mesh=OmpMeshClient(daemon_dir=tmp_path / "no-daemon"),
+    )
+    tool_names = {t.name for t in await srv.list_tools()}
+    assert tool_names == {
+        "peers_policy",
+        "list_peers",
+        "send_peer",
+        "read_inbox",
+        "start_peer",
+        "abort_peer",
+        "stop_peer",
+    }
+    assert "spawn_peer" not in tool_names
+    assert "run_once" not in tool_names
+
+    # dagu:* targets must be rejected on stop_peer and send_peer
+    with pytest.raises(Exception, match="Cannot signal 'dagu:brief/run-1'"):
+        await srv.call_tool("stop_peer", {"peer_id": "dagu:brief/run-1"})
+    with pytest.raises(Exception, match="Unknown peer target"):
+        await srv.call_tool("send_peer", {"target": "dagu:brief/run-1", "message": "hi"})
+
+
 def test_policy_monotonic_role_ladder_and_parse_args(tmp_path: Path) -> None:
     home = tmp_path / "home"
     shared_dir = home / "agent-shared" / "research"
     private_dir = home / "agent-private" / "lifeos"
-    other_dir = home / "outside"
-    for d in (shared_dir, private_dir, other_dir):
+    for d in (shared_dir, private_dir):
         d.mkdir(parents=True)
 
     # Default (no role, empty env) and invalid/legacy PEERS_ROLE values default to limited
@@ -138,32 +171,24 @@ def test_policy_monotonic_role_ladder_and_parse_args(tmp_path: Path) -> None:
         assert p_default.can_message_cwd(str(shared_dir)) is True
         assert p_default.can_message_cwd(str(private_dir)) is False
         assert p_default.can_message_cwd(None) is True
-        assert p_default.check_cwd(str(shared_dir)) == shared_dir.resolve()
-        with pytest.raises(ToolError, match="Requires --role=peer, coordinator, or admin"):
-            p_default.check_cwd(str(private_dir))
         with pytest.raises(ToolError, match="blocked for role 'limited'"):
             p_default.check_peer_target_cwd(str(private_dir))
-        with pytest.raises(ToolError, match="outside allowed_cwds"):
-            p_default.check_cwd(str(other_dir))
 
-    # Peer role: allows ~/agent-private & arbitrary mounted cwds, cannot manage gateway sessions or signal external peers
+    # Peer role: allows ~/agent-private messaging, cannot manage gateway sessions or signal external peers
     p_peer = PeersPolicy.load(role="peer", home_dir=home, environ={})
     assert p_peer.role == "peer"
     assert p_peer.is_lifeos_allowed() is True
     assert p_peer.can_manage_gateway_sessions() is False
     assert p_peer.can_signal_external() is False
     assert p_peer.can_message_cwd(str(private_dir)) is True
-    assert p_peer.check_cwd(str(private_dir)) == private_dir.resolve()
-    assert p_peer.check_cwd(str(other_dir)) == other_dir.resolve()
     p_peer.check_peer_target_cwd(str(private_dir))
 
-    # Coordinator role: allows ~/agent-private + gateway sessions & Dagu runs, no raw os.kill on terminals
+    # Coordinator role: allows ~/agent-private + gateway sessions, no raw os.kill on terminals
     p_coord = PeersPolicy.load(role="coordinator", home_dir=home, environ={})
     assert p_coord.role == "coordinator"
     assert p_coord.is_lifeos_allowed() is True
     assert p_coord.can_manage_gateway_sessions() is True
     assert p_coord.can_signal_external() is False
-    assert p_coord.check_cwd(str(private_dir)) == private_dir.resolve()
     p_coord.check_peer_target_cwd(str(private_dir))
 
     # Admin role: full access including external peer signaling
@@ -172,7 +197,6 @@ def test_policy_monotonic_role_ladder_and_parse_args(tmp_path: Path) -> None:
     assert p_admin.is_lifeos_allowed() is True
     assert p_admin.can_manage_gateway_sessions() is True
     assert p_admin.can_signal_external() is True
-    assert p_admin.check_cwd(str(private_dir)) == private_dir.resolve()
     p_admin.check_peer_target_cwd(str(private_dir))
 
     # PEERS_ROLE env var & explicit role precedence
@@ -186,7 +210,7 @@ def test_policy_monotonic_role_ladder_and_parse_args(tmp_path: Path) -> None:
         == "limited"
     )
 
-    # CLI argument parsing: 4 valid tiers, default None (-> limited), rejects removed flags & 'normal'
+    # CLI argument parsing: 4 valid tiers, default None (-> limited), rejects removed flags
     assert parse_args([]).role is None
     for valid_role in ("limited", "peer", "coordinator", "admin"):
         assert parse_args(["--role", valid_role]).role == valid_role
@@ -195,6 +219,7 @@ def test_policy_monotonic_role_ladder_and_parse_args(tmp_path: Path) -> None:
         ["--scope", "local"],
         ["--scope", "sanitized"],
         ["--allow-lifeos-delegate"],
+        ["--dagu-url", "http://127.0.0.1:22080/dagu"],
     ):
         with pytest.raises(SystemExit):
             parse_args(bad_argv)
@@ -235,15 +260,14 @@ async def test_pipeline_daemon_mesh_sanitized_and_local_perspectives(tmp_path: P
 
     try:
         # Perspective 1: Default limited role
-        # Sees both peers in roster, can steer shared coding peer, blocked from lifeos peer
         policy_lim = PeersPolicy.load(home_dir=home, environ={})
         mesh_san = OmpMeshClient(daemon_dir=daemon_dir, title="antigravity-bridge", my_pid=50001)
-        mgr_san = ManagedPeerManager()
-        srv_san = create_server(policy=policy_lim, mesh=mesh_san, manager=mgr_san)
+        srv_san = create_server(policy=policy_lim, mesh=mesh_san)
 
-        listed = await srv_san.call_tool("list_peers", {})
-        assert listed is not None
+        listed = _tool_data(await srv_san.call_tool("list_peers", {}))
         assert 42001 in mesh_san.peers and 42002 in mesh_san.peers
+        for agent in listed["agents"]:
+            assert "legacy_type" not in agent.get("meta", {})
 
         # Messaging lifeos peer is blocked for limited role
         with pytest.raises(Exception, match="blocked for role 'limited'"):
@@ -258,21 +282,17 @@ async def test_pipeline_daemon_mesh_sanitized_and_local_perspectives(tmp_path: P
         await asyncio.sleep(0.02)
         assert any(m.get("t") == "receipt" and m.get("id") == "reply-1" for m in received)
 
-        # Ownership gate: external terminal PID cannot be aborted or stopped
-        with pytest.raises(ToolError, match="external terminal sessions are protected"):
-            await mgr_san.abort("42001")
-        with pytest.raises(ToolError, match="external terminal sessions are protected"):
-            await mgr_san.stop("42001")
+        # Limited role cannot abort or stop external terminal PIDs
+        with pytest.raises(Exception, match="cannot signal external"):
+            await srv_san.call_tool("abort_peer", {"peer_id": "pid:42001"})
+        with pytest.raises(Exception, match="cannot signal external"):
+            await srv_san.call_tool("stop_peer", {"peer_id": "pid:42001"})
 
         await mesh_san.close()
         mesh_san = None
 
         # Perspective 2: Peer role -> lifeos peer
-        policy_loc = PeersPolicy.load(
-            role="peer",
-            home_dir=home,
-            environ={},
-        )
+        policy_loc = PeersPolicy.load(role="peer", home_dir=home, environ={})
         mesh_loc = OmpMeshClient(daemon_dir=daemon_dir, title="omp-peers", my_pid=50002)
         await mesh_loc.ensure_connected()
         policy_loc.check_peer_target_cwd(mesh_loc.peers[42001]["cwd"])
@@ -290,460 +310,6 @@ async def test_pipeline_daemon_mesh_sanitized_and_local_perspectives(tmp_path: P
             await mesh_loc.close()
         unix_srv.close()
         await asyncio.wait_for(unix_srv.wait_closed(), timeout=2.0)
-
-
-@pytest.mark.asyncio
-async def test_pipeline_spawned_omp_rpc_worker(tmp_path: Path) -> None:
-    work_dir = tmp_path / "agent-shared" / "proj"
-    work_dir.mkdir(parents=True)
-    args_log = tmp_path / "omp_rpc_args.json"
-
-    fake_omp = _write_exec(
-        tmp_path / "fake-omp",
-        f"""#!/usr/bin/env python3
-import json, pathlib, sys
-pathlib.Path({str(args_log)!r}).write_text(json.dumps(sys.argv[1:]))
-for line in sys.stdin:
-    line = line.strip()
-    if not line:
-        continue
-    cmd = json.loads(line)
-    t = cmd.get("type")
-    if t in ("prompt", "steer", "follow_up"):
-        msg = cmd.get("message", "")
-        print(json.dumps({{
-            "type": "message_end",
-            "message": {{"role": "assistant", "content": [{{"type": "text", "text": f"omp-rpc({{t}}): {{msg}}"}}]}}
-        }}), flush=True)
-        print(json.dumps({{"type": "agent_end"}}), flush=True)
-    elif t == "abort":
-        print(json.dumps({{"type": "aborted"}}), flush=True)
-""",
-    )
-
-    mgr = ManagedPeerManager(omp_bin=str(fake_omp))
-    worker = await mgr.spawn(
-        harness="omp-rpc",
-        cwd=work_dir,
-        model="llama.cpp/qwen3.8-flash-next",
-        thinking="medium",
-        session_id="rpc-sid-001",
-    )
-    assert worker.peer_id.startswith("omp-rpc-")
-
-    reply = await mgr.send(
-        peer_id=worker.peer_id, message="run check", mode="prompt", wait_reply=True
-    )
-    assert reply["target"] == worker.peer_id
-    assert reply["text"] == "omp-rpc(prompt): run check"
-
-    # Verify recursion guard & session id propagation
-    recorded_args = json.loads(args_log.read_text(encoding="utf-8"))
-    assert "--mode" in recorded_args and "rpc" in recorded_args
-    assert "--only-mcp=local-tools" in recorded_args
-    assert "--session-id=rpc-sid-001" in recorded_args
-
-    aborted = await mgr.abort(worker.peer_id)
-    assert aborted["aborted"] is True
-
-    stopped = await mgr.stop(worker.peer_id)
-    assert stopped["stopped"] is True
-    assert worker.peer_id not in mgr.workers
-
-
-@pytest.mark.asyncio
-async def test_pipeline_spawned_agy_acp_worker(tmp_path: Path) -> None:
-    work_dir = tmp_path / "agent-shared" / "proj"
-    work_dir.mkdir(parents=True)
-
-    fake_agy = _write_exec(
-        tmp_path / "fake-agy",
-        """#!/usr/bin/env python3
-import json, sys
-for line in sys.stdin:
-    line = line.strip()
-    if not line:
-        continue
-    req = json.loads(line)
-    method = req.get("method")
-    req_id = req.get("id")
-    if method == "initialize":
-        print(json.dumps({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 1}}), flush=True)
-    elif method == "session/new":
-        print(json.dumps({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": "acp-sess-42"}}), flush=True)
-    elif method == "session/prompt":
-        txt = req["params"]["prompt"][0]["text"]
-        print(json.dumps({
-            "jsonrpc": "2.0",
-            "method": "session/update",
-            "params": {"sessionId": "acp-sess-42", "update": {"content": {"type": "text", "text": "ACP: "}}}
-        }), flush=True)
-        print(json.dumps({
-            "jsonrpc": "2.0",
-            "method": "session/update",
-            "params": {"sessionId": "acp-sess-42", "update": {"content": {"type": "text", "text": txt}}}
-        }), flush=True)
-        print(json.dumps({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}}), flush=True)
-    elif method == "session/cancel":
-        pass
-""",
-    )
-
-    mgr = ManagedPeerManager(agy_bin=str(fake_agy))
-    worker = await mgr.spawn(harness="agy-acp", cwd=work_dir)
-    assert worker.acp_session_id == "acp-sess-42"
-
-    reply = await mgr.send(peer_id=worker.peer_id, message="refactor module", wait_reply=True)
-    assert reply["target"] == worker.peer_id
-    assert reply["text"] == "ACP: refactor module"
-    assert reply["stop_reason"] == "end_turn"
-
-    aborted = await mgr.abort(worker.peer_id)
-    assert aborted["aborted"] is True
-    stopped = await mgr.stop(worker.peer_id)
-    assert stopped["stopped"] is True
-
-
-def test_parsers_uniform_omp_and_agy() -> None:
-    omp_raw = json.dumps(
-        {
-            "type": "message_end",
-            "message": {
-                "role": "assistant",
-                "provider": "llama.cpp",
-                "model": "qwen3.8-flash-next",
-                "content": [{"type": "text", "text": "local answer"}],
-                "stopReason": "stop",
-                "usage": {"input": 100, "output": 20, "cacheRead": 50},
-            },
-        }
-    )
-    p_omp = parse_omp_json_stdout(omp_raw)
-    assert p_omp["text"] == "local answer"
-    assert p_omp["model"] == "llama.cpp/qwen3.8-flash-next"
-    assert p_omp["usage"] == {"input": 100, "output": 20, "cache_read": 50}
-
-    agy_raw = "\n".join(
-        [
-            json.dumps(
-                {
-                    "type": "system",
-                    "subtype": "init",
-                    "session_id": "agy-1",
-                    "model": "gemini-4-neon",
-                }
-            ),
-            json.dumps(
-                {
-                    "type": "assistant",
-                    "message": {
-                        "role": "assistant",
-                        "content": [{"type": "text", "text": "cloud answer"}],
-                    },
-                }
-            ),
-            json.dumps(
-                {
-                    "type": "result",
-                    "is_error": False,
-                    "result": "cloud answer",
-                    "stop_reason": "end_turn",
-                    "usage": {
-                        "input_tokens": 80,
-                        "output_tokens": 15,
-                        "cache_read_input_tokens": 30,
-                    },
-                }
-            ),
-        ]
-    )
-    p_agy = parse_agy_stream_json_stdout(agy_raw)
-    assert p_agy["text"] == "cloud answer"
-    assert p_agy["model"] == "gemini-4-neon"
-    assert p_agy["session_id"] == "agy-1"
-    assert p_agy["usage"] == {"input": 80, "output": 15, "cache_read": 30}
-
-
-@pytest.mark.asyncio
-async def test_pipeline_run_once_omp_and_agy(tmp_path: Path) -> None:
-    home = tmp_path / "home"
-    shared = home / "agent-shared" / "code"
-    shared.mkdir(parents=True)
-
-    fake_omp = _write_exec(
-        tmp_path / "fake-omp-once",
-        """#!/usr/bin/env python3
-import json, sys
-prompt = sys.stdin.read().strip()
-print(json.dumps({
-    "type": "message_end",
-    "message": {
-        "role": "assistant",
-        "provider": "llama.cpp",
-        "model": "qwen3.8-flash-next",
-        "content": [{"type": "text", "text": f"omp-once: {prompt}"}],
-        "stopReason": "stop",
-        "usage": {"input": 10, "output": 5, "cacheRead": 0},
-    },
-}), flush=True)
-""",
-    )
-    fake_agy = _write_exec(
-        tmp_path / "fake-agy-once",
-        """#!/usr/bin/env python3
-import json, sys
-idx = sys.argv.index("-p")
-prompt = sys.argv[idx + 1]
-print(json.dumps({"type": "system", "subtype": "init", "session_id": "s-1", "model": "gemini-4-neon"}))
-print(json.dumps({"type": "result", "is_error": False, "result": f"agy-once: {prompt}", "stop_reason": "end_turn"}))
-""",
-    )
-
-    policy = PeersPolicy.load(home_dir=home, environ={})
-    mesh = OmpMeshClient(daemon_dir=tmp_path / "no-daemon")
-    mgr = ManagedPeerManager(omp_bin=str(fake_omp), agy_bin=str(fake_agy))
-    srv = create_server(policy=policy, mesh=mesh, manager=mgr)
-
-    # Call both single-shot pipelines through MCPServer
-    omp_res = await srv.call_tool(
-        "run_once", {"harness": "omp", "prompt": "ping local", "cwd": str(shared)}
-    )
-    agy_res = await srv.call_tool(
-        "run_once", {"harness": "agy", "prompt": "ping cloud", "cwd": str(shared)}
-    )
-    assert "omp-once: ping local" in str(omp_res)
-    assert "agy-once: ping cloud" in str(agy_res)
-
-
-def _tool_data(result: Any) -> dict[str, Any]:
-    if getattr(result, "structured_content", None) is not None:
-        return dict(result.structured_content)
-    return dict(json.loads(result.content[0].text))
-
-
-@pytest.mark.asyncio
-async def test_omp_rpc_large_frame_over_64kib(tmp_path: Path) -> None:
-    home = tmp_path / "home"
-    work_dir = home / "agent-shared" / "proj"
-    work_dir.mkdir(parents=True)
-
-    fake_omp = _write_exec(
-        tmp_path / "fake-omp-large",
-        """#!/usr/bin/env python3
-import json, sys
-big_commands = [{"name": f"cmd-{i}", "description": "x" * 200} for i in range(450)]
-big_frame = json.dumps({"type": "available_commands_update", "commands": big_commands})
-assert len(big_frame.encode("utf-8")) > 100 * 1024
-print(big_frame, flush=True)
-for line in sys.stdin:
-    line = line.strip()
-    if not line:
-        continue
-    cmd = json.loads(line)
-    if cmd.get("type") in ("prompt", "steer", "follow_up"):
-        print(json.dumps({
-            "type": "message_end",
-            "message": {"role": "assistant", "content": [{"type": "text", "text": "large-ok"}]},
-        }), flush=True)
-        print(json.dumps({"type": "prompt_result", "id": cmd.get("id"), "status": "completed"}), flush=True)
-""",
-    )
-
-    policy = PeersPolicy.load(home_dir=home, environ={})
-    mesh = OmpMeshClient(daemon_dir=tmp_path / "no-daemon")
-    mgr = ManagedPeerManager(omp_bin=str(fake_omp))
-    srv = create_server(policy=policy, mesh=mesh, manager=mgr)
-
-    spawned = _tool_data(
-        await srv.call_tool("spawn_peer", {"harness": "omp-rpc", "cwd": str(work_dir)})
-    )
-    peer_id = spawned["peer_id"]
-
-    reply = _tool_data(
-        await srv.call_tool(
-            "send_peer",
-            {"target": peer_id, "message": "hello", "mode": "prompt", "wait_reply": True},
-        )
-    )
-    assert reply["target"] == peer_id
-    assert reply["text"] == "large-ok"
-
-    stopped = _tool_data(await srv.call_tool("stop_peer", {"peer_id": peer_id}))
-    assert stopped["stopped"] is True
-
-
-@pytest.mark.asyncio
-async def test_spawn_peer_lifeos_rpc_flags_env_and_turn(tmp_path: Path) -> None:
-    home = tmp_path / "home"
-    lifeos_dir = home / "agent-private" / "lifeos"
-    lifeos_dir.mkdir(parents=True)
-    record_path = tmp_path / "lifeos_invocation.json"
-
-    fake_lifeos = _write_exec(
-        tmp_path / "fake-lifeos",
-        f"""#!/usr/bin/env python3
-import json, os, pathlib, sys
-frames = []
-record_path = pathlib.Path({str(record_path)!r})
-record_path.write_text(json.dumps({{
-    "argv": sys.argv[1:],
-    "LIFEOS_NOTIFICATION_CHANNEL": os.environ.get("LIFEOS_NOTIFICATION_CHANNEL"),
-    "OMP_VOICE": os.environ.get("OMP_VOICE"),
-    "frames": frames,
-}}))
-for line in sys.stdin:
-    line = line.strip()
-    if not line:
-        continue
-    cmd = json.loads(line)
-    frames.append(cmd)
-    record_path.write_text(json.dumps({{
-        "argv": sys.argv[1:],
-        "LIFEOS_NOTIFICATION_CHANNEL": os.environ.get("LIFEOS_NOTIFICATION_CHANNEL"),
-        "OMP_VOICE": os.environ.get("OMP_VOICE"),
-        "frames": frames,
-    }}))
-    if cmd.get("type") in ("prompt", "steer", "follow_up"):
-        print(json.dumps({{
-            "type": "message_end",
-            "message": {{"role": "assistant", "content": [{{"type": "text", "text": f"lifeos-reply: {{cmd.get('message')}}" }}]}},
-        }}), flush=True)
-        print(json.dumps({{"type": "prompt_result", "id": cmd.get("id"), "status": "completed"}}), flush=True)
-""",
-    )
-
-    policy = PeersPolicy.load(role="admin", home_dir=home, environ={})
-    mesh = OmpMeshClient(daemon_dir=tmp_path / "no-daemon")
-    mgr = ManagedPeerManager(lifeos_bin=str(fake_lifeos))
-    srv = create_server(policy=policy, mesh=mesh, manager=mgr)
-
-    spawned = _tool_data(
-        await srv.call_tool(
-            "spawn_peer",
-            {
-                "harness": "lifeos-rpc",
-                "cwd": str(lifeos_dir),
-                "model": "claude-opus-4-6",
-                "thinking": "high",
-                "session_id": "lifeos-sid-001",
-                "title": "lifeos-worker",
-            },
-        )
-    )
-    peer_id = spawned["peer_id"]
-    assert peer_id.startswith("lifeos-rpc-")
-
-    reply = _tool_data(
-        await srv.call_tool(
-            "send_peer",
-            {"target": peer_id, "message": "daily brief", "mode": "prompt", "wait_reply": True},
-        )
-    )
-    assert reply["target"] == peer_id
-    assert reply["text"] == "lifeos-reply: daily brief"
-
-    recorded = json.loads(record_path.read_text(encoding="utf-8"))
-    argv = recorded["argv"]
-    assert argv[:12] == [
-        "--rpc",
-        "--quiet",
-        "--cwd",
-        str(lifeos_dir.resolve()),
-        "--session-id",
-        "lifeos-sid-001",
-        "--peers-role",
-        "peer",
-        "--no-session",
-        "--no-title",
-        "--no-judge",
-        "--no-spotlight",
-    ]
-    assert "--only-mcp=local-tools" in argv
-    assert "--name" in argv and argv[argv.index("--name") + 1] == "lifeos-worker"
-    assert "--model=claude-opus-4-6" in argv
-    assert "--thinking=high" in argv
-    assert recorded["LIFEOS_NOTIFICATION_CHANNEL"] == "headless"
-    assert recorded["OMP_VOICE"] == "0"
-    assert recorded["frames"][0]["id"].startswith("req-")
-    assert recorded["frames"][0]["type"] == "prompt"
-
-    stopped = _tool_data(await srv.call_tool("stop_peer", {"peer_id": peer_id}))
-    assert stopped["stopped"] is True
-
-
-@pytest.mark.asyncio
-async def test_omp_rpc_non_terminal_agent_end_and_stop_after_reader_failure(
-    tmp_path: Path,
-) -> None:
-    home = tmp_path / "home"
-    work_dir = home / "agent-shared" / "proj"
-    work_dir.mkdir(parents=True)
-
-    fake_omp = _write_exec(
-        tmp_path / "fake-omp-nonterminal",
-        """#!/usr/bin/env python3
-import json, sys, time
-for line in sys.stdin:
-    line = line.strip()
-    if not line:
-        continue
-    cmd = json.loads(line)
-    if cmd.get("type") in ("prompt", "steer", "follow_up"):
-        print(json.dumps({
-            "type": "message_end",
-            "message": {"role": "assistant", "content": [{"type": "text", "text": "intermediate"}]},
-        }), flush=True)
-        print(json.dumps({"type": "agent_end", "isTerminal": False}), flush=True)
-        time.sleep(0.05)
-        print(json.dumps({
-            "type": "message_end",
-            "message": {"role": "assistant", "content": [{"type": "text", "text": "final-answer"}]},
-        }), flush=True)
-        print(json.dumps({"type": "prompt_result", "id": cmd.get("id"), "status": "completed"}), flush=True)
-""",
-    )
-
-    policy = PeersPolicy.load(home_dir=home, environ={})
-    mesh = OmpMeshClient(daemon_dir=tmp_path / "no-daemon")
-    mgr = ManagedPeerManager(omp_bin=str(fake_omp))
-    srv = create_server(policy=policy, mesh=mesh, manager=mgr)
-
-    spawned = _tool_data(
-        await srv.call_tool("spawn_peer", {"harness": "omp-rpc", "cwd": str(work_dir)})
-    )
-    peer_id = spawned["peer_id"]
-
-    reply = _tool_data(
-        await srv.call_tool(
-            "send_peer",
-            {"target": peer_id, "message": "go", "mode": "prompt", "wait_reply": True},
-        )
-    )
-    assert reply["text"] == "final-answer"
-
-    # Simulate a failed transport stdout reader task while the child process is still alive
-    worker = mgr.workers[peer_id]
-    worker.transport._closing_expected = True
-    if worker.transport._stdout_task is not None:
-        worker.transport._stdout_task.cancel()
-        try:
-            await worker.transport._stdout_task
-        except asyncio.CancelledError:
-            pass
-    worker.transport._closing_expected = False
-
-    async def _failing_reader() -> None:
-        raise RuntimeError("simulated reader failure")
-
-    worker.transport._stdout_task = asyncio.create_task(_failing_reader())
-    await asyncio.sleep(0.02)
-    assert worker.transport._stdout_task.done()
-    assert worker.proc is not None and worker.proc.returncode is None
-
-    stopped = _tool_data(await srv.call_tool("stop_peer", {"peer_id": peer_id}))
-    assert stopped["stopped"] is True
-    assert stopped["returncode"] is not None
-    assert worker.transport.is_running is False
 
 
 @pytest.mark.asyncio
@@ -775,7 +341,7 @@ async def test_list_peers_unified_schema_roles_and_session_routing(tmp_path: Pat
             "title": "coding-terminal",
         },
         {
-            # Duplicate PID already owned by gateway session principal-chat -> must be deduplicated
+            # Duplicate PID already owned by gateway session principal-chat -> deduplicated
             "pid": 60003,
             "project": str(lifeos_dir),
             "cwd": str(lifeos_dir),
@@ -786,11 +352,8 @@ async def test_list_peers_unified_schema_roles_and_session_routing(tmp_path: Pat
         },
     ]
     unix_srv, _ = await _start_mock_daemon_sock(daemon_dir, initial_peers=initial_peers)
-    gw_calls: list[tuple[str, str]] = []
-    dagu_calls: list[tuple[str, str]] = []
 
     def gw_handler(req: httpx.Request) -> httpx.Response:
-        gw_calls.append((req.method, req.url.path))
         assert req.headers.get("authorization") == "Bearer gw-tok"
         if req.method == "GET" and req.url.path == "/v1/sessions":
             return httpx.Response(
@@ -828,55 +391,21 @@ async def test_list_peers_unified_schema_roles_and_session_routing(tmp_path: Pat
             )
         return httpx.Response(404)
 
-    def dagu_handler(req: httpx.Request) -> httpx.Response:
-        dagu_calls.append((req.method, req.url.path))
-        if req.method == "GET" and req.url.path == "/dagu/api/v1/dag-runs":
-            return httpx.Response(
-                200,
-                json={
-                    "dagRuns": [
-                        {"name": "brief", "dagRunId": "run-1", "startedAt": "2026-12-07T18:00:00Z"}
-                    ]
-                },
-            )
-        if req.method == "GET" and req.url.path == "/dagu/api/v1/dag-runs/brief/run-1":
-            return httpx.Response(
-                200,
-                json={
-                    "dagRunDetails": {
-                        "nodes": [
-                            {
-                                "statusLabel": "running",
-                                "startedAt": "2026-12-07T18:00:01Z",
-                                "step": {"name": "summarize", "script": "ephemeral-omp -p hi"},
-                            }
-                        ]
-                    }
-                },
-            )
-        if req.method == "POST" and req.url.path == "/dagu/api/v1/dag-runs/brief/run-1/stop":
-            return httpx.Response(200, json={"ok": True})
-        return httpx.Response(404)
-
     def pulse_handler(_req: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={"status": "ok", "uptime": 120})
 
     try:
-        # 1. Limited (default): sees ALL agents, can only send to shared coding terminal
+        # 1. Limited (default): sees live peers + gateway sessions, can only send to shared coding terminal
         mesh_lim = OmpMeshClient(daemon_dir=daemon_dir, title="lim", my_pid=61001)
         srv_lim = create_server(
             policy=PeersPolicy.load(home_dir=home, environ={}),
             mesh=mesh_lim,
-            manager=ManagedPeerManager(),
             gateway_token="gw-tok",
             gateway_transport=httpx.MockTransport(gw_handler),
-            dagu_transport=httpx.MockTransport(dagu_handler),
             pulse_transport=httpx.MockTransport(pulse_handler),
         )
         pol = _tool_data(await srv_lim.call_tool("peers_policy", {}))
-        assert "scope" not in pol
-        assert "allow_lifeos_delegate" not in pol
-        assert "can_control_external" not in pol
+        assert "managed_workers" not in pol
         assert pol["role"] == "limited"
         assert pol["can_talk_to_lifeos"] is False
         assert pol["can_manage_gateway_sessions"] is False
@@ -886,6 +415,9 @@ async def test_list_peers_unified_schema_roles_and_session_routing(tmp_path: Pat
         assert listed_lim["caller"]["role"] == "limited"
         assert listed_lim["caller"]["can_talk_to_lifeos"] is False
         by_id = {a["id"]: a for a in listed_lim["agents"]}
+        assert not any(k.startswith("dagu:") for k in by_id)
+        for agent in listed_lim["agents"]:
+            assert "legacy_type" not in agent.get("meta", {})
         assert "pid:60003" not in by_id  # deduplicated into session:principal-chat
         assert by_id["session:principal-chat"]["type"] == "headless-harness"
         assert by_id["session:principal-chat"]["llm"] == "local"
@@ -895,16 +427,9 @@ async def test_list_peers_unified_schema_roles_and_session_routing(tmp_path: Pat
         assert by_id["pid:60001"]["type"] == "interactive-terminal"
         assert by_id["pid:60001"]["source"] == "60001/omp"
         assert by_id["pid:60001"]["llm"] == "local"
-        assert by_id["pid:60001"]["meta"]["legacy_type"] == "lifeos-terminal"
+        assert by_id["pid:60001"]["meta"]["is_lifeos"] is True
         assert by_id["pid:60001"]["actions"] == []
-        assert by_id["pid:60002"]["type"] == "interactive-terminal"
-        assert by_id["pid:60002"]["source"] == "60002/omp"
-        assert by_id["pid:60002"]["meta"]["legacy_type"] == "omp-terminal"
         assert by_id["pid:60002"]["actions"] == ["send"]
-        assert by_id["dagu:brief/run-1/summarize"]["type"] == "workflow"
-        assert by_id["dagu:brief/run-1/summarize"]["source"] == "run-1/dagu"
-        assert by_id["dagu:brief/run-1/summarize"]["llm"] == "local"
-        assert by_id["dagu:brief/run-1/summarize"]["actions"] == []
         assert by_id["pulse"]["status"] == "active"
         with pytest.raises(Exception, match="Requires --role=peer, coordinator, or admin"):
             await srv_lim.call_tool(
@@ -921,26 +446,15 @@ async def test_list_peers_unified_schema_roles_and_session_routing(tmp_path: Pat
         srv_peer = create_server(
             policy=PeersPolicy.load(role="peer", home_dir=home, environ={}),
             mesh=mesh_peer,
-            manager=ManagedPeerManager(),
             gateway_token="gw-tok",
             gateway_transport=httpx.MockTransport(gw_handler),
-            dagu_transport=httpx.MockTransport(dagu_handler),
             pulse_transport=httpx.MockTransport(pulse_handler),
         )
-        pol_peer = _tool_data(await srv_peer.call_tool("peers_policy", {}))
-        assert pol_peer["role"] == "peer"
-        assert pol_peer["can_talk_to_lifeos"] is True
-        assert pol_peer["can_manage_gateway_sessions"] is False
-        assert pol_peer["can_signal_external"] is False
-
         listed_peer = _tool_data(await srv_peer.call_tool("list_peers", {}))
-        assert listed_peer["caller"]["role"] == "peer"
-        assert listed_peer["caller"]["can_talk_to_lifeos"] is True
         by_id_p = {a["id"]: a for a in listed_peer["agents"]}
         assert by_id_p["session:principal-chat"]["actions"] == ["send"]
         assert by_id_p["pid:60001"]["actions"] == ["send"]
         assert by_id_p["pid:60002"]["actions"] == ["send"]
-        assert by_id_p["dagu:brief/run-1/summarize"]["actions"] == []
 
         sent_peer = _tool_data(
             await srv_peer.call_tool(
@@ -952,29 +466,19 @@ async def test_list_peers_unified_schema_roles_and_session_routing(tmp_path: Pat
             await srv_peer.call_tool("start_peer", {"peer_id": "session:principal-chat"})
         with pytest.raises(Exception, match="requires --role=coordinator or --role=admin"):
             await srv_peer.call_tool("stop_peer", {"peer_id": "session:principal-chat"})
-        with pytest.raises(Exception, match="requires --role=coordinator or --role=admin"):
-            await srv_peer.call_tool("stop_peer", {"peer_id": "dagu:brief/run-1/summarize"})
         with pytest.raises(Exception, match="cannot signal external"):
             await srv_peer.call_tool("stop_peer", {"peer_id": "pid:60001"})
         await mesh_peer.close()
 
-        # 3. Coordinator: manages gateway sessions & Dagu runs, cannot os.kill terminals
+        # 3. Coordinator: manages gateway sessions, cannot os.kill terminals
         mesh_coord = OmpMeshClient(daemon_dir=daemon_dir, title="coord", my_pid=61002)
         srv_coord = create_server(
             policy=PeersPolicy.load(role="coordinator", home_dir=home, environ={}),
             mesh=mesh_coord,
-            manager=ManagedPeerManager(),
             gateway_token="gw-tok",
             gateway_transport=httpx.MockTransport(gw_handler),
-            dagu_transport=httpx.MockTransport(dagu_handler),
             pulse_transport=httpx.MockTransport(pulse_handler),
         )
-        pol_coord = _tool_data(await srv_coord.call_tool("peers_policy", {}))
-        assert pol_coord["role"] == "coordinator"
-        assert pol_coord["can_talk_to_lifeos"] is True
-        assert pol_coord["can_manage_gateway_sessions"] is True
-        assert pol_coord["can_signal_external"] is False
-
         listed_coord = _tool_data(await srv_coord.call_tool("list_peers", {}))
         by_id_c = {a["id"]: a for a in listed_coord["agents"]}
         assert set(by_id_c["session:principal-chat"]["actions"]) == {
@@ -983,34 +487,34 @@ async def test_list_peers_unified_schema_roles_and_session_routing(tmp_path: Pat
             "abort",
             "send",
         }
-        assert by_id_c["dagu:brief/run-1/summarize"]["actions"] == ["stop"]
-        assert by_id_c["pid:60001"]["actions"] == ["send"]  # no abort/stop on interactive terminal
+        assert by_id_c["pid:60001"]["actions"] == ["send"]
 
-        started = _tool_data(
-            await srv_coord.call_tool("start_peer", {"peer_id": "session:principal-chat"})
+        assert (
+            _tool_data(
+                await srv_coord.call_tool("start_peer", {"peer_id": "session:principal-chat"})
+            )["active"]
+            is True
         )
-        assert started["active"] is True
-        sent = _tool_data(
-            await srv_coord.call_tool(
-                "send_peer",
-                {"target": "session:principal-chat", "message": "hello"},
-            )
+        assert (
+            _tool_data(
+                await srv_coord.call_tool(
+                    "send_peer", {"target": "session:principal-chat", "message": "hello"}
+                )
+            )["text"]
+            == "gw-ok"
         )
-        assert sent["text"] == "gw-ok"
-        aborted = _tool_data(
-            await srv_coord.call_tool("abort_peer", {"peer_id": "session:principal-chat"})
+        assert (
+            _tool_data(
+                await srv_coord.call_tool("abort_peer", {"peer_id": "session:principal-chat"})
+            )["aborted"]
+            is True
         )
-        assert aborted["aborted"] is True
-        stopped = _tool_data(
-            await srv_coord.call_tool("stop_peer", {"peer_id": "session:principal-chat"})
+        assert (
+            _tool_data(
+                await srv_coord.call_tool("stop_peer", {"peer_id": "session:principal-chat"})
+            )["closed"]
+            is True
         )
-        assert stopped["closed"] is True
-        dagu_stopped = _tool_data(
-            await srv_coord.call_tool("stop_peer", {"peer_id": "dagu:brief/run-1/summarize"})
-        )
-        assert dagu_stopped["stopped"] is True
-        assert ("POST", "/dagu/api/v1/dag-runs/brief/run-1/stop") in dagu_calls
-
         with pytest.raises(Exception, match="cannot signal external"):
             await srv_coord.call_tool("stop_peer", {"peer_id": "pid:60001"})
         await mesh_coord.close()
@@ -1020,18 +524,10 @@ async def test_list_peers_unified_schema_roles_and_session_routing(tmp_path: Pat
         srv_admin = create_server(
             policy=PeersPolicy.load(role="admin", home_dir=home, environ={}),
             mesh=mesh_admin,
-            manager=ManagedPeerManager(),
             gateway_token="gw-tok",
             gateway_transport=httpx.MockTransport(gw_handler),
-            dagu_transport=httpx.MockTransport(dagu_handler),
             pulse_transport=httpx.MockTransport(pulse_handler),
         )
-        pol_admin = _tool_data(await srv_admin.call_tool("peers_policy", {}))
-        assert pol_admin["role"] == "admin"
-        assert pol_admin["can_talk_to_lifeos"] is True
-        assert pol_admin["can_manage_gateway_sessions"] is True
-        assert pol_admin["can_signal_external"] is True
-
         listed_admin = _tool_data(await srv_admin.call_tool("list_peers", {}))
         by_id_a = {a["id"]: a for a in listed_admin["agents"]}
         assert by_id_a["pid:60001"]["actions"] == ["send", "abort", "stop"]
@@ -1042,7 +538,6 @@ async def test_list_peers_unified_schema_roles_and_session_routing(tmp_path: Pat
             "abort",
             "send",
         }
-        assert by_id_a["dagu:brief/run-1/summarize"]["actions"] == ["stop"]
         await mesh_admin.close()
     finally:
         unix_srv.close()
@@ -1065,7 +560,6 @@ async def test_all_mcp_servers_expose_inline_json_examples(tmp_path: Path) -> No
     p_srv = create_server(
         policy=PeersPolicy.load(role="peer"),
         mesh=OmpMeshClient(daemon_dir=tmp_path / "no-daemon"),
-        manager=ManagedPeerManager(),
     )
     for tool in await p_srv.list_tools():
         assert "Example:" in (tool.description or ""), f"Missing example on peers:{tool.name}"
@@ -1087,6 +581,7 @@ async def test_all_mcp_servers_expose_inline_json_examples(tmp_path: Path) -> No
                         {"name": "dagu_read", "description": "Read Dagu state."},
                         {"name": "dagu_change", "description": "Change Dagu DAG."},
                         {"name": "dagu_execute", "description": "Execute Dagu DAG."},
+                        {"name": "dagu_watch", "description": "Watch Dagu run."},
                     ]
                 },
             },
@@ -1104,8 +599,8 @@ async def test_all_mcp_servers_expose_inline_json_examples(tmp_path: Path) -> No
 
 
 @pytest.mark.asyncio
-async def test_limited_blocks_spawn_lifeos_rpc_and_fail_closed_send_peer(tmp_path: Path) -> None:
-    """D3-1 & D3-2: limited role cannot spawn lifeos-rpc or message lifeos/outside/unknown peers."""
+async def test_limited_fail_closed_send_peer(tmp_path: Path) -> None:
+    """limited role cannot message lifeos/outside/unknown peers."""
     home = tmp_path / "home"
     shared_dir = home / "agent-shared" / "proj"
     outside_dir = home / "outside"
@@ -1115,7 +610,6 @@ async def test_limited_blocks_spawn_lifeos_rpc_and_fail_closed_send_peer(tmp_pat
     daemon_dir = tmp_path / "daemon"
     initial_peers = [
         {
-            # Arbitrary-CWD lifeos peer (cwd is under agent-shared, but title contains 'lifeos')
             "pid": 71001,
             "project": str(shared_dir),
             "cwd": str(shared_dir),
@@ -1123,7 +617,6 @@ async def test_limited_blocks_spawn_lifeos_rpc_and_fail_closed_send_peer(tmp_pat
             "title": "lifeos-arbitrary",
         },
         {
-            # Peer working outside allowed_cwds
             "pid": 71002,
             "project": str(outside_dir),
             "cwd": str(outside_dir),
@@ -1131,7 +624,6 @@ async def test_limited_blocks_spawn_lifeos_rpc_and_fail_closed_send_peer(tmp_pat
             "title": "outside-omp",
         },
         {
-            # Peer with empty cwd
             "pid": 71003,
             "project": "",
             "cwd": "",
@@ -1139,7 +631,6 @@ async def test_limited_blocks_spawn_lifeos_rpc_and_fail_closed_send_peer(tmp_pat
             "title": "no-cwd-omp",
         },
         {
-            # Legitimate shared coding peer
             "pid": 71004,
             "project": str(shared_dir),
             "cwd": str(shared_dir),
@@ -1151,13 +642,8 @@ async def test_limited_blocks_spawn_lifeos_rpc_and_fail_closed_send_peer(tmp_pat
     mesh = OmpMeshClient(daemon_dir=daemon_dir, title="lim-test", my_pid=71999)
     try:
         policy = PeersPolicy.load(role="limited", home_dir=home, environ={})
-        srv = create_server(policy=policy, mesh=mesh, manager=ManagedPeerManager())
+        srv = create_server(policy=policy, mesh=mesh)
 
-        # D3-1: limited cannot spawn lifeos-rpc even with cwd under ~/agent-shared
-        with pytest.raises(Exception, match="Spawning 'lifeos-rpc' is blocked for role 'limited'"):
-            await srv.call_tool("spawn_peer", {"harness": "lifeos-rpc", "cwd": str(shared_dir)})
-
-        # D3-2: list_peers actions[] fail closed for lifeos title, outside cwd, and missing cwd
         listed = _tool_data(await srv.call_tool("list_peers", {}))
         by_id = {a["id"]: a for a in listed["agents"]}
         assert by_id["pid:71001"]["actions"] == []
@@ -1165,7 +651,6 @@ async def test_limited_blocks_spawn_lifeos_rpc_and_fail_closed_send_peer(tmp_pat
         assert by_id["pid:71003"]["actions"] == []
         assert by_id["pid:71004"]["actions"] == ["send"]
 
-        # D3-2: send_peer rejects arbitrary-CWD lifeos, outside cwd, missing cwd, and unknown PID
         for target in ("pid:71001", "pid:71002", "pid:71003", "pid:99999"):
             with pytest.raises(Exception, match="blocked for role 'limited'"):
                 await srv.call_tool("send_peer", {"target": target, "message": "hello"})
@@ -1179,7 +664,7 @@ async def test_limited_blocks_spawn_lifeos_rpc_and_fail_closed_send_peer(tmp_pat
 async def test_stop_peer_pulse_and_unlisted_pid_guard(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """D3-4 & D3-9: stop_peer('pulse') resolves live PID and admin cannot signal unlisted PIDs."""
+    """stop_peer('pulse') resolves live PID and admin cannot signal unlisted PIDs."""
     import mypai.mcp.peers as peers_mod
 
     async def _fake_scan() -> list[dict[str, Any]]:
@@ -1193,7 +678,6 @@ async def test_stop_peer_pulse_and_unlisted_pid_guard(
     srv_admin = create_server(
         policy=PeersPolicy.load(role="admin", home_dir=tmp_path, environ={}),
         mesh=mesh_admin,
-        manager=ManagedPeerManager(),
     )
     res = _tool_data(await srv_admin.call_tool("stop_peer", {"peer_id": "pulse"}))
     assert res["peer_id"] == "pulse"
@@ -1210,15 +694,14 @@ async def test_stop_peer_pulse_and_unlisted_pid_guard(
     srv_coord = create_server(
         policy=PeersPolicy.load(role="coordinator", home_dir=tmp_path, environ={}),
         mesh=OmpMeshClient(daemon_dir=tmp_path / "no-daemon"),
-        manager=ManagedPeerManager(),
     )
     with pytest.raises(Exception, match="requires --role=admin"):
         await srv_coord.call_tool("stop_peer", {"peer_id": "pulse"})
 
 
 @pytest.mark.asyncio
-async def test_malformed_session_and_dagu_ids_rejected(tmp_path: Path) -> None:
-    """D3-3: path traversal and malformed session:/dagu: IDs are rejected before HTTP dispatch."""
+async def test_malformed_session_ids_rejected(tmp_path: Path) -> None:
+    """Path traversal and malformed session: IDs are rejected before HTTP dispatch."""
     http_calls: list[str] = []
 
     def _fail_handler(req: httpx.Request) -> httpx.Response:
@@ -1228,9 +711,7 @@ async def test_malformed_session_and_dagu_ids_rejected(tmp_path: Path) -> None:
     srv = create_server(
         policy=PeersPolicy.load(role="coordinator", home_dir=tmp_path, environ={}),
         mesh=OmpMeshClient(daemon_dir=tmp_path / "no-daemon"),
-        manager=ManagedPeerManager(),
         gateway_transport=httpx.MockTransport(_fail_handler),
-        dagu_transport=httpx.MockTransport(_fail_handler),
     )
 
     for bad_session in ("session:.", "session:..", "session:foo/bar", "session:foo%2fbar"):
@@ -1241,16 +722,12 @@ async def test_malformed_session_and_dagu_ids_rejected(tmp_path: Path) -> None:
         with pytest.raises(Exception):
             await srv.call_tool("send_peer", {"target": bad_session, "message": "hi"})
 
-    for bad_dagu in ("dagu:../run-1", "dagu:./run-1", "dagu:dag/..", "dagu:dag%2f1/run-1"):
-        with pytest.raises(Exception):
-            await srv.call_tool("stop_peer", {"peer_id": bad_dagu})
-
     assert http_calls == []
 
 
 @pytest.mark.asyncio
 async def test_mesh_disconnect_unblocks_reply_waiters(tmp_path: Path) -> None:
-    """D3-5: dropping daemon.sock connection fails pending _reply_waiters immediately."""
+    """Dropping daemon.sock connection fails pending _reply_waiters immediately."""
     daemon_dir = tmp_path / "daemon"
     daemon_dir.mkdir(parents=True)
     (daemon_dir / "token").write_text("tok\n", encoding="utf-8")
@@ -1279,7 +756,6 @@ async def test_mesh_disconnect_unblocks_reply_waiters(tmp_path: Path) -> None:
                     }
                     writer.write((json.dumps(receipt) + "\n").encode("utf-8"))
                     await writer.drain()
-                    # Disconnect immediately without sending a reply
                     break
         finally:
             writer.close()
@@ -1303,49 +779,10 @@ async def test_mesh_disconnect_unblocks_reply_waiters(tmp_path: Path) -> None:
         await asyncio.wait_for(unix_srv.wait_closed(), timeout=2.0)
 
 
-@pytest.mark.asyncio
-async def test_managed_worker_send_serializes_concurrent_turns(tmp_path: Path) -> None:
-    """D3-5: per-worker lock serializes concurrent send() calls without clobbering state."""
-    work_dir = tmp_path / "agent-shared" / "proj"
-    work_dir.mkdir(parents=True)
-
-    fake_omp = _write_exec(
-        tmp_path / "fake-omp-serial",
-        """#!/usr/bin/env python3
-import json, sys, time
-for line in sys.stdin:
-    line = line.strip()
-    if not line:
-        continue
-    cmd = json.loads(line)
-    if cmd.get("type") in ("prompt", "steer", "follow_up"):
-        time.sleep(0.05)
-        msg = cmd.get("message", "")
-        print(json.dumps({
-            "type": "message_end",
-            "message": {"role": "assistant", "content": [{"type": "text", "text": f"reply:{msg}"}]},
-        }), flush=True)
-        print(json.dumps({"type": "prompt_result", "id": cmd.get("id"), "status": "completed"}), flush=True)
-""",
-    )
-
-    mgr = ManagedPeerManager(omp_bin=str(fake_omp))
-    worker = await mgr.spawn(harness="omp-rpc", cwd=work_dir)
-    try:
-        r1, r2 = await asyncio.gather(
-            mgr.send(peer_id=worker.peer_id, message="first", mode="prompt", wait_reply=True),
-            mgr.send(peer_id=worker.peer_id, message="second", mode="prompt", wait_reply=True),
-        )
-        assert r1["text"] == "reply:first"
-        assert r2["text"] == "reply:second"
-    finally:
-        await mgr.stop(worker.peer_id)
-
-
 def test_peers_package_split_and_shared_omp_mesh() -> None:
-    """Verify peers-mcp is a modular package delegating daemon.sock transport to mypai.omp_mesh."""
+    """Verify peers-mcp delegates daemon.sock transport to mypai.omp_mesh with no workers module."""
     import mypai.mcp.peers as peers_pkg
-    from mypai.mcp.peers import discovery, mesh, policy, server, workers
+    from mypai.mcp.peers import discovery, mesh, policy, server
     from mypai.omp_mesh import OmpMeshClient as SharedOmpMeshClient
 
     assert peers_pkg.__file__ is not None
@@ -1353,7 +790,6 @@ def test_peers_package_split_and_shared_omp_mesh() -> None:
     assert issubclass(mesh.OmpMeshClient, SharedOmpMeshClient)
     assert peers_pkg.PeersPolicy is policy.PeersPolicy
     assert peers_pkg.OmpMeshClient is mesh.OmpMeshClient
-    assert peers_pkg.ManagedPeerManager is workers.ManagedPeerManager
     assert peers_pkg._build_unified_agents is discovery._build_unified_agents
     assert peers_pkg.create_server is server.create_server
     assert peers_pkg.main is server.main
@@ -1361,7 +797,7 @@ def test_peers_package_split_and_shared_omp_mesh() -> None:
 
 @pytest.mark.asyncio
 async def test_send_peer_session_timeout_seconds_sender_202_and_read_inbox(tmp_path: Path) -> None:
-    """Phase 12 T5: timeout_seconds key, X-MyPAI-Peer-Sender + sender, 202 Accepted, read_inbox turns."""
+    """timeout_seconds key, X-MyPAI-Peer-Sender + sender, 202 Accepted, read_inbox turns."""
     captured: list[tuple[str, str, dict[str, str], dict[str, Any] | None]] = []
     turn_id = "TN-01960000-0000-7000-8000-000000001234"
 
@@ -1426,12 +862,10 @@ async def test_send_peer_session_timeout_seconds_sender_202_and_read_inbox(tmp_p
     srv = create_server(
         policy=PeersPolicy.load(role="admin", home_dir=tmp_path, environ={}),
         mesh=mesh,
-        manager=ManagedPeerManager(),
         gateway_token="gw-tok",
         gateway_transport=httpx.MockTransport(gw_handler),
     )
 
-    # HTTP 202 Accepted returns structured non-error payload with turn_id & partial_text
     accepted = _tool_data(
         await srv.call_tool(
             "send_peer",
@@ -1449,7 +883,6 @@ async def test_send_peer_session_timeout_seconds_sender_202_and_read_inbox(tmp_p
     assert accepted["session"] == "lifeos-ops"
     assert accepted["partial_text"] == "working..."
 
-    # read_inbox(peer_id="session:lifeos-ops", turn_id=...) fetches single tracked turn
     one = _tool_data(
         await srv.call_tool(
             "read_inbox",
@@ -1461,7 +894,6 @@ async def test_send_peer_session_timeout_seconds_sender_202_and_read_inbox(tmp_p
     assert one["turn"]["text"] == "Updated LIFEOS_CONFIG.toml cleanly."
     assert len(one["messages"]) == 1
 
-    # read_inbox(peer_id="session:lifeos-ops") fetches recent turns list
     listed = _tool_data(
         await srv.call_tool(
             "read_inbox",
@@ -1472,7 +904,11 @@ async def test_send_peer_session_timeout_seconds_sender_202_and_read_inbox(tmp_p
     assert len(listed["turns"]) == 1
     assert listed["turns"][0]["turn_id"] == turn_id
 
-    # Path traversal in turn_id is rejected before HTTP dispatch
+    # Non-session peer_id rejected on read_inbox
+    with pytest.raises(Exception, match="read_inbox only supports"):
+        await srv.call_tool("read_inbox", {"peer_id": "omp-rpc-1234"})
+
+    # Path traversal in turn_id rejected before HTTP dispatch
     before_count = len(captured)
     with pytest.raises(Exception):
         await srv.call_tool(
@@ -1485,66 +921,11 @@ async def test_send_peer_session_timeout_seconds_sender_202_and_read_inbox(tmp_p
     srv_lim = create_server(
         policy=PeersPolicy.load(role="limited", home_dir=tmp_path, environ={}),
         mesh=OmpMeshClient(daemon_dir=tmp_path / "no-daemon", title="lim", my_pid=77702),
-        manager=ManagedPeerManager(),
         gateway_token="gw-tok",
         gateway_transport=httpx.MockTransport(gw_handler),
     )
     with pytest.raises(Exception, match="blocked for role 'limited'"):
         await srv_lim.call_tool("read_inbox", {"peer_id": "session:lifeos-ops"})
-
-
-@pytest.mark.asyncio
-async def test_managed_worker_timeout_does_not_wedge_and_delivers_to_inbox(tmp_path: Path) -> None:
-    """Managed omp-rpc worker timeout returns status=running and delivers final text to inbox."""
-    work_dir = tmp_path / "agent-shared" / "proj"
-    work_dir.mkdir(parents=True)
-
-    slow_omp = _write_exec(
-        tmp_path / "fake-omp-slow",
-        """#!/usr/bin/env python3
-import json, sys, time
-for line in sys.stdin:
-    line = line.strip()
-    if not line:
-        continue
-    cmd = json.loads(line)
-    if cmd.get("type") in ("prompt", "steer", "follow_up"):
-        msg = cmd.get("message", "")
-        print(json.dumps({
-            "type": "message_end",
-            "message": {"role": "assistant", "content": [{"type": "text", "text": "partial"}]},
-        }), flush=True)
-        time.sleep(0.25)
-        print(json.dumps({
-            "type": "message_end",
-            "message": {"role": "assistant", "content": [{"type": "text", "text": f"done:{msg}"}]},
-        }), flush=True)
-        print(json.dumps({"type": "prompt_result", "id": cmd.get("id"), "status": "completed"}), flush=True)
-""",
-    )
-
-    mgr = ManagedPeerManager(omp_bin=str(slow_omp))
-    worker = await mgr.spawn(harness="omp-rpc", cwd=work_dir)
-    try:
-        res = await mgr.send(
-            peer_id=worker.peer_id,
-            message="slow-job",
-            mode="prompt",
-            wait_reply=True,
-            timeout_s=0.08,
-        )
-        assert res["status"] == "running"
-        assert worker.status == "running"
-
-        for _ in range(30):
-            if worker.status == "idle":
-                break
-            await asyncio.sleep(0.03)
-        assert worker.status == "idle"
-        msgs = mgr.read_worker_messages(worker.peer_id, clear=True)
-        assert msgs and msgs[-1]["text"] == "done:slow-job"
-    finally:
-        await mgr.stop(worker.peer_id)
 
 
 @pytest.mark.asyncio
@@ -1650,9 +1031,8 @@ async def test_send_peer_correlates_child_omp_peers_reply(tmp_path: Path) -> Non
         my_pid=62000,
         ancestor_pids_fn=lambda pid: {parent_pid} if pid == child_pid else set(),
     )
-    mgr = ManagedPeerManager()
     policy = PeersPolicy.load(role="admin", home_dir=home, environ={})
-    srv = create_server(policy=policy, mesh=mesh, manager=mgr)
+    srv = create_server(policy=policy, mesh=mesh)
     try:
         res = _tool_data(
             await srv.call_tool(

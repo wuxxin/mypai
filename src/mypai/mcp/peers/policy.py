@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import urllib.parse
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -17,7 +18,6 @@ VALID_ROLES: tuple[Role, ...] = ("limited", "peer", "coordinator", "admin")
 _SAFE_PATH_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 PEER_ADDR_RE = re.compile(r"^(?:pid:)?(\d+)(?:/([A-Za-z0-9_.-]+))?$")
 SESSION_ADDR_RE = re.compile(r"^session:([A-Za-z0-9_.-]+)$")
-DAGU_ADDR_RE = re.compile(r"^dagu:([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)(?:/(.+))?$")
 
 
 def _is_relative_to(path: Path, root: Path) -> bool:
@@ -49,7 +49,7 @@ class PeersPolicy:
         return self.role in ("peer", "coordinator", "admin")
 
     def can_manage_gateway_sessions(self) -> bool:
-        """Return whether this caller may gracefully start/stop/abort gateway sessions & Dagu runs."""
+        """Return whether this caller may gracefully start/stop/abort gateway named sessions."""
         return self.role in ("coordinator", "admin")
 
     def can_signal_external(self) -> bool:
@@ -90,14 +90,6 @@ class PeersPolicy:
             actions.append("send")
         return actions
 
-    def actions_for_managed_worker(self, *, status: str) -> list[str]:
-        """Compute permitted actions[] for a managed worker owned by this peers-mcp."""
-        return (
-            ["send", "read_inbox", "abort", "stop"]
-            if status != "exited"
-            else ["read_inbox", "stop"]
-        )
-
     def actions_for_mesh_peer(self, peer_info: dict[str, Any]) -> list[str]:
         """Compute permitted actions[] for an external live daemon.sock mesh peer."""
         actions: list[str] = []
@@ -106,10 +98,6 @@ class PeersPolicy:
         if self.can_signal_external():
             actions.extend(["abort", "stop"])
         return actions
-
-    def actions_for_workflow(self) -> list[str]:
-        """Compute permitted actions[] for a running Dagu workflow LLM step."""
-        return ["stop"] if self.can_manage_gateway_sessions() else []
 
     def actions_for_external_process(self, *, has_pid: bool = True) -> list[str]:
         """Compute permitted actions[] for a non-mesh host process (pulse, antigravity-gui)."""
@@ -121,7 +109,7 @@ class PeersPolicy:
         *,
         role: Role | None = None,
         home_dir: Path | None = None,
-        environ: dict[str, str] | os._Environ[str] | None = None,
+        environ: Mapping[str, str] | None = None,
     ) -> PeersPolicy:
         env = os.environ if environ is None else environ
         home = (home_dir or Path.home()).resolve()
@@ -140,31 +128,6 @@ class PeersPolicy:
             private_root=private_root,
             home_dir=home,
             role=resolved_role,
-        )
-
-    def check_cwd(self, raw_cwd: str, *, require_exists: bool = True) -> Path:
-        """Validate target cwd against the monotonic role ladder."""
-        if not raw_cwd or not raw_cwd.strip():
-            raise ToolError("cwd is required")
-        resolved = Path(raw_cwd).expanduser().resolve()
-        if require_exists and not resolved.is_dir():
-            raise ToolError(f"Target cwd does not exist or is not a directory: {resolved}")
-
-        if self.is_lifeos_allowed():
-            return resolved
-
-        if _is_relative_to(resolved, self.private_root):
-            raise ToolError(
-                f"Access denied for role '{self.role}': {resolved} is under {self.private_root}. "
-                "Requires --role=peer, coordinator, or admin."
-            )
-
-        if any(_is_relative_to(resolved, root) for root in self.allowed_cwds):
-            return resolved
-
-        allowed_str = ", ".join(str(r) for r in self.allowed_cwds)
-        raise ToolError(
-            f"Access denied for role '{self.role}': {resolved} is outside allowed_cwds ({allowed_str})."
         )
 
     def check_peer_target_cwd(self, peer_cwd: str | None) -> None:

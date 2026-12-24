@@ -1,4 +1,4 @@
-"""MCP tool handlers and CLI entrypoint for peers-mcp."""
+"""MCP tool handlers and CLI entrypoint for peers-mcp (live conversational peers only)."""
 
 from __future__ import annotations
 
@@ -7,7 +7,6 @@ import asyncio
 import os
 import signal
 import sys
-import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -18,26 +17,19 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
 from mypai.defaults import (
-    DEFAULT_DAGU_BASE_URL,
     DEFAULT_PULSE_BASE_URL,
+    resolve_gateway_token,
+    resolve_gateway_url,
 )
-from mypai.defaults import (
-    DEFAULT_GATEWAY_URL as DEFAULT_GATEWAY_BASE_URL,
-)
+from mypai.http_clients import GatewayClient
 from mypai.mcp.peers import discovery
 from mypai.mcp.peers.mesh import DEFAULT_OMP_DAEMON_DIR, OmpMeshClient
 from mypai.mcp.peers.policy import (
-    DAGU_ADDR_RE,
     PEER_ADDR_RE,
     SESSION_ADDR_RE,
     VALID_ROLES,
     PeersPolicy,
     _validate_path_segment,
-)
-from mypai.mcp.peers.workers import (
-    ManagedPeerManager,
-    parse_agy_stream_json_stdout,
-    parse_omp_json_stdout,
 )
 
 
@@ -55,17 +47,15 @@ def create_server(
     *,
     policy: PeersPolicy,
     mesh: OmpMeshClient,
-    manager: ManagedPeerManager,
     pulse_url: str = DEFAULT_PULSE_BASE_URL,
     pulse_transport: httpx.AsyncBaseTransport | None = None,
-    dagu_url: str = DEFAULT_DAGU_BASE_URL,
-    dagu_username: str = "",
-    dagu_password: str = "",
-    dagu_transport: httpx.AsyncBaseTransport | None = None,
-    gateway_url: str = DEFAULT_GATEWAY_BASE_URL,
-    gateway_token: str = "",
+    gateway_url: str | None = None,
+    gateway_token: str | None = None,
     gateway_transport: httpx.AsyncBaseTransport | None = None,
 ) -> MCPServer:
+    resolved_gateway_url = resolve_gateway_url(gateway_url)
+    resolved_gateway_token = gateway_token if gateway_token is not None else resolve_gateway_token()
+
     @asynccontextmanager
     async def _lifespan(_server: MCPServer) -> AsyncGenerator[None]:
         # Eagerly join daemon.sock on startup so peers (e.g. antigravity-bridge) appear immediately.
@@ -76,15 +66,15 @@ def create_server(
         try:
             yield
         finally:
-            await manager.stop_all()
             await mesh.close()
 
     server = MCPServer(
         name="peers-mcp",
         instructions=(
-            "Unified cross-harness peer visibility (`list_peers` returns a flat ps-like `agents[]` "
-            "list with role-computed `actions[]`), live steering (omp daemon.sock mesh, gateway "
-            "named sessions, omp-rpc/lifeos-rpc/agy-acp workers), and single-shot delegation."
+            "Live cross-harness conversational peer visibility (`list_peers` returns a flat "
+            "ps-like `agents[]` list with role-computed `actions[]`) and steering across live "
+            "omp/lifeos terminals (`pid:<N>` via daemon.sock) and mypai-gateway named sessions "
+            "(`session:<name>`). Durable/background one-shots belong on workflow-mcp."
         ),
         lifespan=_lifespan,
     )
@@ -94,70 +84,37 @@ def create_server(
         title = (getattr(mesh, "title", "") or "peers-mcp").strip() or "peers-mcp"
         return f"{pid}/{title}"
 
-    async def _gateway_request_raw(
-        method: str,
-        path: str,
-        *,
-        json_body: dict[str, Any] | None = None,
-        extra_headers: dict[str, str] | None = None,
-        timeout: float = 30.0,
-    ) -> tuple[int, dict[str, Any]]:
-        url = f"{gateway_url.rstrip('/')}{path}"
-        headers: dict[str, str] = {"Content-Type": "application/json"}
-        if gateway_token:
-            headers["Authorization"] = f"Bearer {gateway_token}"
-        if extra_headers:
-            headers.update(extra_headers)
-        async with httpx.AsyncClient(timeout=timeout, transport=gateway_transport) as client:
-            try:
-                resp = await client.request(method, url, json=json_body, headers=headers)
-            except httpx.HTTPError as exc:
-                raise ToolError(f"Principal gateway unreachable at {url}: {exc}") from exc
-        if resp.status_code >= 400:
-            detail = resp.text.strip()[:400]
-            raise ToolError(f"Principal gateway HTTP {resp.status_code}: {detail}")
-        payload = resp.json() if resp.content else {"ok": True}
-        return resp.status_code, payload if isinstance(payload, dict) else {"result": payload}
-
     async def _gateway_request(
         method: str,
         path: str,
         *,
         json_body: dict[str, Any] | None = None,
+        params: dict[str, Any] | None = None,
         extra_headers: dict[str, str] | None = None,
         timeout: float = 30.0,
     ) -> dict[str, Any]:
-        _, payload = await _gateway_request_raw(
-            method,
-            path,
-            json_body=json_body,
-            extra_headers=extra_headers,
-            timeout=timeout,
-        )
-        return payload
-
-    async def _dagu_stop_run(dag_name: str, run_id: str) -> dict[str, Any]:
-        encoded_dag = _validate_path_segment(dag_name, "dag name")
-        encoded_run = _validate_path_segment(run_id, "run id")
-        url = f"{dagu_url.rstrip('/')}/api/v1/dag-runs/{encoded_dag}/{encoded_run}/stop"
-        auth = (
-            httpx.BasicAuth(dagu_username, dagu_password)
-            if dagu_username and dagu_password
-            else None
-        )
-        async with httpx.AsyncClient(timeout=15.0, auth=auth, transport=dagu_transport) as client:
-            try:
-                resp = await client.post(url)
-            except httpx.HTTPError as exc:
-                raise ToolError(f"Dagu unreachable at {url}: {exc}") from exc
-        if resp.status_code >= 400:
-            raise ToolError(f"Dagu stop failed HTTP {resp.status_code}: {resp.text.strip()[:300]}")
-        return {
-            "peer_id": f"dagu:{dag_name}/{run_id}",
-            "stopped": True,
-            "dag": dag_name,
-            "run_id": run_id,
-        }
+        try:
+            async with GatewayClient(
+                base_url=resolved_gateway_url,
+                bearer_token=resolved_gateway_token,
+                peers_role=policy.role,
+                timeout=timeout,
+                transport=gateway_transport,
+            ) as client:
+                return await client.request(
+                    method,
+                    path,
+                    json_body=json_body,
+                    params=params,
+                    headers=extra_headers,
+                    timeout=timeout,
+                )
+        except httpx.HTTPStatusError as exc:
+            detail = exc.response.text.strip()[:400]
+            raise ToolError(f"mypai-gateway HTTP {exc.response.status_code}: {detail}") from exc
+        except httpx.HTTPError as exc:
+            url = f"{resolved_gateway_url}/{path.lstrip('/')}"
+            raise ToolError(f"mypai-gateway unreachable at {url}: {exc}") from exc
 
     @server.tool(
         name="peers_policy",
@@ -179,38 +136,24 @@ def create_server(
             "mesh_pid": mesh.my_pid,
             "mesh_name": mesh.title,
             "mesh_error": mesh.last_error,
-            "managed_workers": len(manager.workers),
         }
 
     @server.tool(
         name="list_peers",
         description=(
-            "Unified ps-like operational visibility across ALL agents: live omp/lifeos terminals, "
-            "managed omp-rpc/lifeos-rpc/agy-acp workers, gateway named sessions (`session:<name>`), "
-            "running Dagu workflow LLM steps (`dagu:<dag>/<run>/<step>`), Pulse, and antigravity-gui. "
-            "Each entry includes role-computed `actions[]`.\n"
+            "Unified ps-like operational visibility across live conversational peers: "
+            "live omp/lifeos terminals (`pid:<N>` on daemon.sock), mypai-gateway named sessions "
+            "(`session:<name>`), Pulse, and antigravity-gui. Each entry includes role-computed `actions[]`.\n"
             "Example: {}"
         ),
     )
     async def list_peers() -> dict[str, Any]:
         scanner = _get_host_process_scanner()
-        (
-            mesh_ok,
-            workflow_llm_calls,
-            gateway_res,
-            host_processes,
-            pulse_health,
-        ) = await asyncio.gather(
+        mesh_ok, gateway_res, host_processes, pulse_health = await asyncio.gather(
             mesh.ensure_connected(),
-            discovery._query_running_dagu_llm_calls_async(
-                dagu_url,
-                username=dagu_username,
-                password=dagu_password,
-                transport=dagu_transport,
-            ),
             discovery._query_gateway_sessions_async(
-                gateway_url,
-                gateway_token=gateway_token,
+                resolved_gateway_url,
+                gateway_token=resolved_gateway_token,
                 transport=gateway_transport,
             ),
             scanner(),
@@ -221,11 +164,9 @@ def create_server(
         agents = discovery._build_unified_agents(
             policy=policy,
             mesh_peers=mesh_peers,
-            managed_workers=list(manager.workers.values()),
             gateway_reachable=gw_reachable,
             gateway_sessions=gw_sessions,
             gateway_auth_error=gw_auth_err,
-            workflow_llm_calls=workflow_llm_calls,
             host_processes=host_processes,
             pulse_health=pulse_health,
         )
@@ -244,9 +185,9 @@ def create_server(
     @server.tool(
         name="send_peer",
         description=(
-            "Send a live message/steer to a peer: a live terminal (`pid:<N>` or `<N>/<subagent>`), "
-            "a managed worker (`<peer_id>`), or a gateway named session (`session:<name>`).\n"
-            'Example: {"target": "pid:165036", "message": "Summarize test status", "mode": "steer", "wait_reply": true}'
+            "Send a live message/steer to a live peer: an omp/lifeos terminal (`pid:<N>` or "
+            "`<N>/<subagent>`) or a mypai-gateway named session (`session:<name>`).\n"
+            'Example: {"target": "session:lifeos-ops", "message": "Summarize PIM status", "mode": "prompt", "wait_reply": true}'
         ),
     )
     async def send_peer(
@@ -261,15 +202,6 @@ def create_server(
         target = target.strip()
         bounded_timeout = float(max(5, min(timeout_s, 1800)))
 
-        if target in manager.workers:
-            return await manager.send(
-                peer_id=target,
-                message=message,
-                mode=mode,
-                wait_reply=wait_reply,
-                timeout_s=bounded_timeout,
-            )
-
         sess_match = SESSION_ADDR_RE.match(target)
         if sess_match:
             if not policy.is_lifeos_allowed():
@@ -279,7 +211,7 @@ def create_server(
                 )
             sess_name = _validate_path_segment(sess_match.group(1), "session name")
             sender_id = _peer_sender_identity()
-            status_code, data = await _gateway_request_raw(
+            data = await _gateway_request(
                 "POST",
                 f"/v1/sessions/{sess_name}/send",
                 json_body={
@@ -292,7 +224,7 @@ def create_server(
                 extra_headers={"X-MyPAI-Peer-Sender": sender_id},
                 timeout=bounded_timeout + 15.0 if wait_reply else 30.0,
             )
-            if status_code == 202 or data.get("status") == "running":
+            if data.get("status") == "running":
                 result = dict(data)
                 result["status"] = "running"
                 result.setdefault("session", result.get("name") or sess_name)
@@ -309,8 +241,8 @@ def create_server(
         m = PEER_ADDR_RE.match(target)
         if not m:
             raise ToolError(
-                f"Unknown peer target '{target}'. Pass a managed peer_id, gateway session "
-                "('session:<name>'), or live omp PID ('pid:<N>' / '<N>')."
+                f"Unknown peer target '{target}'. Pass a gateway named session "
+                "('session:<name>') or live omp PID ('pid:<N>' / '<N>')."
             )
         to_pid = int(m.group(1))
         subagent = m.group(2)
@@ -330,8 +262,8 @@ def create_server(
     @server.tool(
         name="read_inbox",
         description=(
-            "Read incoming mesh replies (default), buffered messages from a managed worker, "
-            "or tracked turn results from a gateway named session (`session:<name>`, optional `turn_id`).\n"
+            "Read incoming daemon.sock mesh replies (default) or tracked turn results from a "
+            "mypai-gateway named session (`session:<name>`, optional `turn_id`).\n"
             'Example: {"peer_id": "session:lifeos-ops", "turn_id": "TN-019..."}'
         ),
     )
@@ -345,80 +277,51 @@ def create_server(
         tid = turn_id.strip()
         if target:
             sess_match = SESSION_ADDR_RE.match(target)
-            if sess_match:
-                if not policy.is_lifeos_allowed():
-                    raise ToolError(
-                        f"Reading turns for gateway session '{target}' is blocked for role '{policy.role}'. "
-                        "Requires --role=peer, coordinator, or admin."
-                    )
-                sess_name = _validate_path_segment(sess_match.group(1), "session name")
-                if tid:
-                    encoded_tid = _validate_path_segment(tid, "turn id")
-                    turn = await _gateway_request(
-                        "GET",
-                        f"/v1/sessions/{sess_name}/turns/{encoded_tid}",
-                        timeout=15.0,
-                    )
-                    return {
-                        "source": target,
-                        "session": sess_name,
-                        "turn": turn,
-                        "messages": [turn],
-                    }
-                bounded_limit = max(1, min(int(limit), 100))
-                data = await _gateway_request(
+            if not sess_match:
+                raise ToolError(
+                    f"read_inbox only supports daemon.sock mesh (empty peer_id) or gateway "
+                    f"sessions ('session:<name>'), got '{target}'."
+                )
+            if not policy.is_lifeos_allowed():
+                raise ToolError(
+                    f"Reading turns for gateway session '{target}' is blocked for role '{policy.role}'. "
+                    "Requires --role=peer, coordinator, or admin."
+                )
+            sess_name = _validate_path_segment(sess_match.group(1), "session name")
+            if tid:
+                encoded_tid = _validate_path_segment(tid, "turn id")
+                turn = await _gateway_request(
                     "GET",
-                    f"/v1/sessions/{sess_name}/turns?limit={bounded_limit}",
+                    f"/v1/sessions/{sess_name}/turns/{encoded_tid}",
                     timeout=15.0,
                 )
-                turns = data.get("turns", []) if isinstance(data, dict) else []
                 return {
                     "source": target,
                     "session": sess_name,
-                    "turns": turns,
-                    "messages": turns,
+                    "turn": turn,
+                    "messages": [turn],
                 }
-            msgs = manager.read_worker_messages(target, clear=clear)
-            return {"source": target, "messages": msgs}
-        return {"source": "omp-daemon-mesh", "messages": mesh.read_inbox(clear=clear)}
-
-    @server.tool(
-        name="spawn_peer",
-        description=(
-            "Spawn a persistent steerable worker: `omp-rpc` (`omp --mode rpc`), "
-            "`lifeos-rpc` (`lifeos --rpc`), or `agy-acp` (`agy acp`).\n"
-            'Example: {"harness": "lifeos-rpc", "cwd": "/home/wuxxin/agent-private/lifeos", "title": "lifeos-audit"}'
-        ),
-    )
-    async def spawn_peer(
-        harness: Literal["omp-rpc", "agy-acp", "lifeos-rpc"],
-        cwd: str,
-        model: str = "",
-        thinking: str = "",
-        session_id: str = "",
-        title: str = "",
-    ) -> dict[str, Any]:
-        if harness == "lifeos-rpc" and not policy.is_lifeos_allowed():
-            raise ToolError(
-                f"Spawning 'lifeos-rpc' is blocked for role '{policy.role}'. "
-                "Requires --role=peer, coordinator, or admin."
+            bounded_limit = max(1, min(int(limit), 100))
+            data = await _gateway_request(
+                "GET",
+                f"/v1/sessions/{sess_name}/turns",
+                params={"limit": bounded_limit},
+                timeout=15.0,
             )
-        target_cwd = policy.check_cwd(cwd)
-        worker = await manager.spawn(
-            harness=harness,
-            cwd=target_cwd,
-            model=model,
-            thinking=thinking,
-            session_id=session_id,
-            title=title,
-        )
-        return worker.snapshot()
+            turns = data.get("turns", []) if isinstance(data, dict) else []
+            return {
+                "source": target,
+                "session": sess_name,
+                "turns": turns,
+                "messages": turns,
+            }
+        return {"source": "omp-daemon-mesh", "messages": mesh.read_inbox(clear=clear)}
 
     @server.tool(
         name="start_peer",
         description=(
-            "Start a configured gateway named session (`session:<name>`) via authenticated "
-            "POST :22085/v1/sessions/{name}/start (requires role `coordinator` or `admin`).\n"
+            "Start a configured mypai-gateway named session (`session:<name>`) via authenticated "
+            "POST /v1/sessions/{name}/start (requires role `coordinator` or `admin`).\n"
             'Example: {"peer_id": "session:principal-chat"}'
         ),
     )
@@ -427,8 +330,7 @@ def create_server(
         sess_match = SESSION_ADDR_RE.match(target)
         if not sess_match:
             raise ToolError(
-                f"start_peer only supports gateway sessions ('session:<name>'), got '{target}'. "
-                "Use spawn_peer to launch a new managed worker."
+                f"start_peer only supports gateway named sessions ('session:<name>'), got '{target}'."
             )
         if not policy.can_manage_gateway_sessions():
             raise ToolError(
@@ -457,14 +359,14 @@ def create_server(
     ) -> dict[str, Any]:
         if not policy.can_signal_external():
             raise ToolError(
-                f"Unknown managed peer_id '{target}'. Role '{policy.role}' cannot signal external "
-                "OS processes; use --role=admin to abort/stop external peers."
+                f"Role '{policy.role}' cannot signal external OS processes ('{target}'); "
+                "use --role=admin to abort/stop external peers."
             )
         m = PEER_ADDR_RE.match(target)
         if not m:
             raise ToolError(
-                f"Cannot signal '{target}': pass a managed peer_id, gateway session "
-                "('session:<name>'), or external PID ('pid:<N>' / '<N>')."
+                f"Cannot signal '{target}': pass a gateway session ('session:<name>') "
+                "or external PID ('pid:<N>' / '<N>')."
             )
         pid = int(m.group(1))
         if pid <= 1 or pid == os.getpid():
@@ -491,16 +393,13 @@ def create_server(
     @server.tool(
         name="abort_peer",
         description=(
-            "Cancel an in-flight turn on an owned managed worker, a gateway named session "
-            "(`session:<name>`, role `coordinator`/`admin`), or send SIGINT to an external "
-            "PID (`pid:<N>`, role `admin`).\n"
+            "Cancel an in-flight turn on a mypai-gateway named session (`session:<name>`, "
+            "role `coordinator`/`admin`), or send SIGINT to an external PID (`pid:<N>`, role `admin`).\n"
             'Example: {"peer_id": "session:principal-chat"}'
         ),
     )
     async def abort_peer(peer_id: str) -> dict[str, Any]:
         target = peer_id.strip()
-        if target in manager.workers:
-            return await manager.abort(target)
         sess_match = SESSION_ADDR_RE.match(target)
         if sess_match:
             if not policy.can_manage_gateway_sessions():
@@ -516,16 +415,13 @@ def create_server(
     @server.tool(
         name="stop_peer",
         description=(
-            "Gracefully stop an owned managed worker, a gateway named session (`session:<name>`, "
-            "role `coordinator`/`admin`), a running Dagu workflow (`dagu:<dag>/<run>`, role "
+            "Gracefully stop a mypai-gateway named session (`session:<name>`, role "
             "`coordinator`/`admin`), `pulse`, or send SIGTERM to an external PID (`pid:<N>`, role `admin`).\n"
             'Example: {"peer_id": "session:principal-chat"}'
         ),
     )
     async def stop_peer(peer_id: str) -> dict[str, Any]:
         target = peer_id.strip()
-        if target in manager.workers:
-            return await manager.stop(target)
         sess_match = SESSION_ADDR_RE.match(target)
         if sess_match:
             if not policy.can_manage_gateway_sessions():
@@ -535,14 +431,6 @@ def create_server(
                 )
             sess_name = _validate_path_segment(sess_match.group(1), "session name")
             return await _gateway_request("POST", f"/v1/sessions/{sess_name}/stop", timeout=30.0)
-        dagu_match = DAGU_ADDR_RE.match(target)
-        if dagu_match:
-            if not policy.can_manage_gateway_sessions():
-                raise ToolError(
-                    f"Role '{policy.role}' cannot stop Dagu workflow '{target}'; "
-                    "requires --role=coordinator or --role=admin."
-                )
-            return await _dagu_stop_run(dagu_match.group(1), dagu_match.group(2))
         if target == "pulse":
             if not policy.can_signal_external():
                 raise ToolError(
@@ -563,114 +451,6 @@ def create_server(
             )
         known = await _known_external_pids() if policy.can_signal_external() else None
         return _signal_external_peer(target, signal.SIGTERM, known_pids=known)
-
-    @server.tool(
-        name="run_once",
-        description=(
-            "Run a clean single-shot structured JSON task on `omp` (`omp-call --local --ephemeral -p --mode=json`) "
-            "or `agy` (`agy-call --ephemeral --output-format stream-json`).\n"
-            'Example: {"harness": "omp", "cwd": "/path/to/repo", "prompt": "Summarize git log -n 5"}'
-        ),
-    )
-    async def run_once(
-        harness: Literal["omp", "agy"],
-        prompt: str,
-        cwd: str,
-        model: str = "",
-        thinking: str = "",
-        session_id: str = "",
-        timeout_s: int = 300,
-    ) -> dict[str, Any]:
-        if not prompt.strip():
-            raise ToolError("prompt must not be empty")
-        target_cwd = policy.check_cwd(cwd)
-        sid = session_id.strip() or str(uuid.uuid4())
-        bounded_timeout = float(max(10, min(timeout_s, 1800)))
-
-        if harness == "omp":
-            cmd = [
-                *manager._resolve_ephemeral_omp_cmd(),
-                "-p",
-                "--mode=json",
-                f"--session-id={sid}",
-                "--cwd",
-                str(target_cwd),
-            ]
-            if model.strip():
-                cmd.append(f"--model={model.strip()}")
-            if thinking.strip():
-                cmd.append(f"--thinking={thinking.strip()}")
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            try:
-                out_b, err_b = await asyncio.wait_for(
-                    proc.communicate(prompt.encode("utf-8")),
-                    timeout=bounded_timeout,
-                )
-            except TimeoutError as exc:
-                proc.kill()
-                await proc.wait()
-                raise ToolError(f"run_once(omp) timed out after {timeout_s}s") from exc
-            except BaseException:
-                if proc.returncode is None:
-                    proc.kill()
-                    await proc.wait()
-                raise
-
-            parsed = parse_omp_json_stdout(out_b.decode("utf-8", errors="replace"))
-            if proc.returncode != 0 and not parsed["text"]:
-                raise ToolError(
-                    parsed["error"]
-                    or err_b.decode("utf-8", errors="replace").strip()
-                    or f"omp exited {proc.returncode}"
-                )
-            return {
-                "harness": "omp",
-                "session_id": sid,
-                "cwd": str(target_cwd),
-                "returncode": proc.returncode,
-                **parsed,
-            }
-
-        cmd = [*manager._resolve_ephemeral_agy_cmd(), "--output-format", "stream-json"]
-        if model.strip():
-            cmd += ["--model", model.strip()]
-        cmd += ["-p", prompt]
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            cwd=str(target_cwd),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        try:
-            out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=bounded_timeout)
-        except TimeoutError as exc:
-            proc.kill()
-            await proc.wait()
-            raise ToolError(f"run_once(agy) timed out after {timeout_s}s") from exc
-        except BaseException:
-            if proc.returncode is None:
-                proc.kill()
-                await proc.wait()
-            raise
-
-        parsed = parse_agy_stream_json_stdout(out_b.decode("utf-8", errors="replace"))
-        if proc.returncode != 0 and not parsed["text"]:
-            raise ToolError(
-                parsed["error"]
-                or err_b.decode("utf-8", errors="replace").strip()
-                or f"agy exited {proc.returncode}"
-            )
-        return {
-            "harness": "agy",
-            "cwd": str(target_cwd),
-            "returncode": proc.returncode,
-            **parsed,
-        }
 
     return server
 
@@ -699,17 +479,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--pulse-url",
         default=os.environ.get("LIFEOS_PULSE_URL", DEFAULT_PULSE_BASE_URL),
-        help="LifeOS Pulse base URL (default: http://127.0.0.1:31337).",
-    )
-    parser.add_argument(
-        "--dagu-url",
-        default=os.environ.get("DAGU_BASE_URL", DEFAULT_DAGU_BASE_URL),
-        help="Dagu REST API base URL for running workflow LLM visibility (default: http://127.0.0.1:22080/dagu).",
+        help="LifeOS Pulse base URL (default: $LIFEOS_PULSE_URL or configured loopback default).",
     )
     parser.add_argument(
         "--gateway-url",
-        default=os.environ.get("PRINCIPAL_GATEWAY_URL", DEFAULT_GATEWAY_BASE_URL),
-        help="Principal gateway base URL for named session visibility & control (default: http://127.0.0.1:22085).",
+        default=None,
+        help="mypai-gateway base URL (default: $PRINCIPAL_GATEWAY_URL or configured loopback default).",
     )
     return parser.parse_args(argv)
 
@@ -721,16 +496,10 @@ def main(argv: list[str] | None = None) -> None:
         daemon_dir=Path(args.daemon_dir).expanduser(),
         title=args.title,
     )
-    manager = ManagedPeerManager()
     server = create_server(
         policy=policy,
         mesh=mesh,
-        manager=manager,
         pulse_url=args.pulse_url,
-        dagu_url=args.dagu_url,
-        dagu_username=os.environ.get("DAGU_AUTH_BASIC_USERNAME", "mypai"),
-        dagu_password=os.environ.get("DAGU_AUTH_BASIC_PASSWORD", ""),
         gateway_url=args.gateway_url,
-        gateway_token=os.environ.get("PRINCIPAL_GATEWAY_TOKEN", ""),
     )
     server.run(transport="stdio")
