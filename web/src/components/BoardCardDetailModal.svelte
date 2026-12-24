@@ -1,22 +1,72 @@
 <script lang="ts">
-  import { boardEvidenceDiffUrl } from '../lib/api';
+  import {
+    ApiError,
+    boardCardArtifactUrl,
+    boardEvidenceDiffUrl,
+    fetchBoardCardArtifact,
+    fetchBoardCardArtifacts,
+    fetchBoardCardPlan,
+    mergeBoardCard,
+    patchBoardCard,
+  } from '../lib/api';
   import {
     BOARD_STAGES,
     canSubmitBoardDecision,
     defaultStageRoutesForScope,
+    formatArtifactSize,
+    formatPlanJson,
+    formatTimelineRow,
     getBoardDecisionOptions,
+    getCardFailureBadge,
+    getEligibleMergeTargets,
+    isDiffHtmlArtifact,
+    isPlanStageStatus,
     resolveBoardDecisionOption,
+    resolveMergeLane,
     type BoardDecisionActionId,
     type BoardDecisionTone,
   } from '../lib/board';
   import { fmtRelativeTime, renderSafeMarkdown, truncateAtWordBoundary } from '../lib/format';
   import { appStore } from '../lib/store.svelte';
   import type {
+    BoardArtifactContentResponse,
+    BoardArtifactItem,
+    BoardCard,
+    BoardCardDetailResponse,
+    BoardPlanResponse,
     BoardPrivacyScope,
+    BoardRiskLevel,
+    BoardRunResponse,
     BoardStage,
     BoardStageRoutes,
   } from '../lib/types';
+  import BoardRunLogModal from './BoardRunLogModal.svelte';
+  import PlanPreviewModal from './PlanPreviewModal.svelte';
   import UiSurfaceRenderer from './UiSurfaceRenderer.svelte';
+
+  interface Props {
+    initialDetail?: BoardCardDetailResponse | null;
+    initialCards?: BoardCard[] | null;
+    initialPlan?: BoardPlanResponse | null;
+    initialArtifacts?: BoardArtifactItem[] | null;
+    initialArtifactContent?: BoardArtifactContentResponse | null;
+    initialRun?: BoardRunResponse | null;
+    initialEditingCard?: boolean;
+    initialMergeError?: string | null;
+    initialRunModalOpen?: boolean;
+  }
+
+  let {
+    initialDetail = null,
+    initialCards = null,
+    initialPlan = null,
+    initialArtifacts = null,
+    initialArtifactContent = null,
+    initialRun = null,
+    initialEditingCard = false,
+    initialMergeError = null,
+    initialRunModalOpen = false,
+  }: Props = $props();
 
   let selectedDecisionId = $state<BoardDecisionActionId>('ship');
   let decisionNote = $state<string>('');
@@ -32,10 +82,55 @@
   let draftRoutes = $state<BoardStageRoutes>(defaultStageRoutesForScope('private_required'));
   let confirmDowngrade = $state<boolean>(false);
 
-  const detail = $derived(appStore.boardCardDetail);
+  // Inline card edit state
+  let editingCard = $state<boolean>(false);
+  let editTitle = $state<string>('');
+  let editDescription = $state<string>('');
+  let editRepoPath = $state<string>('');
+  let editPriority = $state<number>(100);
+  let editRiskLevel = $state<BoardRiskLevel>('low');
+  let savingCardEdit = $state<boolean>(false);
+  let cardEditError = $state<string | null>(null);
+
+  // Read-only plan & artifact state
+  let lastAssetsCardId = $state<string>('');
+  let planData = $state<BoardPlanResponse | null>(null);
+  let planLoading = $state<boolean>(false);
+  let planError = $state<string | null>(null);
+  let planModalOpen = $state<boolean>(false);
+  let showInlinePlanJson = $state<boolean>(false);
+
+  let artifacts = $state<BoardArtifactItem[]>([]);
+  let artifactsLoading = $state<boolean>(false);
+  let artifactsError = $state<string | null>(null);
+  let selectedArtifactName = $state<string | null>(null);
+  let artifactContent = $state<BoardArtifactContentResponse | null>(null);
+  let artifactContentLoading = $state<boolean>(false);
+  let artifactContentError = $state<string | null>(null);
+
+  // Read-only live run viewer state
+  let runModalOpen = $state<boolean>(false);
+
+  // Same-lane merge picker state
+  let selectedMergeTargetId = $state<string>('');
+  let mergingCard = $state<boolean>(false);
+  let mergeError = $state<string | null>(null);
+
+  const isPreviewMode = $derived(initialDetail !== null);
+  const modalVisible = $derived(isPreviewMode || Boolean(appStore.selectedBoardCardId));
+  const detail = $derived(initialDetail ?? appStore.boardCardDetail);
   const card = $derived(detail?.card ?? null);
   const packs = $derived(detail?.evidence_packs ?? []);
   const events = $derived(detail?.events ?? []);
+  const allBoardCards = $derived(initialCards ?? appStore.overview?.board?.cards ?? []);
+
+  const effectivePlan = $derived(planData ?? initialPlan);
+  const effectiveArtifacts = $derived(initialArtifacts !== null && artifacts.length === 0 ? initialArtifacts : artifacts);
+  const effectiveArtifactContent = $derived(artifactContent ?? initialArtifactContent);
+  const effectiveEditingCard = $derived(editingCard || initialEditingCard);
+  const effectiveMergeError = $derived(mergeError ?? initialMergeError);
+  const effectiveRunModalOpen = $derived(runModalOpen || initialRunModalOpen);
+
   const activePack = $derived(
     packs.find((p) => p.id === selectedPackId) ?? packs[0] ?? null,
   );
@@ -47,8 +142,12 @@
         ),
     ),
   );
+  const failureBadge = $derived(card ? getCardFailureBadge(card) : null);
   const decisionOptions = $derived(card ? getBoardDecisionOptions(card) : []);
   const activeDecision = $derived(resolveBoardDecisionOption(decisionOptions, selectedDecisionId));
+  const showSkipReplanControl = $derived(
+    Boolean(card && activeDecision?.showSkipReplan && !isPlanStageStatus(card.status)),
+  );
   const canSubmit = $derived(
     canSubmitBoardDecision(activeDecision, decisionNote) && !submittingDecision,
   );
@@ -57,6 +156,108 @@
       ? truncateAtWordBoundary(activePack.validity_json.reasoning, 260)
       : null,
   );
+  const mergeLane = $derived(card ? resolveMergeLane(card) : null);
+  const mergeCandidates = $derived(
+    card ? getEligibleMergeTargets(card, allBoardCards) : [],
+  );
+  const selectedMergeCandidate = $derived(
+    mergeCandidates.find((c) => c.card.id === selectedMergeTargetId) ??
+      mergeCandidates.find((c) => !c.privacyConflict) ??
+      mergeCandidates[0] ??
+      null,
+  );
+  const canShowMergeSection = $derived(
+    Boolean(card && mergeLane && !card.active_dagu_run_id),
+  );
+  const hasRunHandle = $derived(
+    Boolean(
+      card &&
+        (card.active_dagu_run_id || card.dagu_pipeline_run_id || cardRunning),
+    ),
+  );
+  const formattedPlanJson = $derived(
+    effectivePlan?.plan ? formatPlanJson(effectivePlan.plan) : '',
+  );
+  const compactTimelineRows = $derived(
+    events.slice(0, 25).map((ev) => formatTimelineRow(ev)),
+  );
+
+  function syncEditDraftFromCard(target: BoardCard): void {
+    editTitle = target.title;
+    editDescription = target.description;
+    editRepoPath = target.repo_path ?? '';
+    editPriority = Number(target.priority ?? 100);
+    editRiskLevel = target.risk_level;
+    cardEditError = null;
+  }
+
+  async function loadCardAssets(cardId: string, hasPlanId: boolean): Promise<void> {
+    planError = null;
+    artifactsError = null;
+    artifactsLoading = true;
+    if (hasPlanId) {
+      planLoading = true;
+    }
+
+    const tasks: Promise<void>[] = [];
+    if (hasPlanId) {
+      tasks.push(
+        fetchBoardCardPlan(cardId)
+          .then((res) => {
+            planData = res;
+          })
+          .catch((err) => {
+            planError = err instanceof Error ? err.message : 'Unable to load plan';
+          })
+          .finally(() => {
+            planLoading = false;
+          }),
+      );
+    } else {
+      planData = null;
+      planLoading = false;
+    }
+
+    tasks.push(
+      fetchBoardCardArtifacts(cardId)
+        .then((res) => {
+          artifacts = Array.isArray(res.artifacts) ? res.artifacts : [];
+        })
+        .catch((err) => {
+          artifacts = [];
+          artifactsError = err instanceof Error ? err.message : 'Unable to list artifacts';
+        })
+        .finally(() => {
+          artifactsLoading = false;
+        }),
+    );
+
+    await Promise.all(tasks);
+  }
+
+  async function selectArtifact(name: string): Promise<void> {
+    if (!card) return;
+    if (selectedArtifactName === name && artifactContent) {
+      selectedArtifactName = null;
+      artifactContent = null;
+      artifactContentError = null;
+      return;
+    }
+    selectedArtifactName = name;
+    artifactContent = null;
+    artifactContentError = null;
+    if (isDiffHtmlArtifact(name)) {
+      return;
+    }
+    artifactContentLoading = true;
+    try {
+      artifactContent = await fetchBoardCardArtifact(card.id, name);
+    } catch (err) {
+      artifactContentError = err instanceof Error ? err.message : 'Failed to load artifact';
+    } finally {
+      artifactContentLoading = false;
+    }
+  }
 
   $effect(() => {
     if (card) {
@@ -66,6 +267,10 @@
       selectedPackId = packs[0]?.id ?? null;
       showDiffFrame = false;
       reasoningExpanded = false;
+      if (!editingCard) {
+        syncEditDraftFromCard(card);
+      }
+
       const nextKey = `${card.id}:${card.status}:${card.plan_approved}:${card.needs_plan_approval}`;
       if (nextKey !== lastDecisionKey) {
         lastDecisionKey = nextKey;
@@ -73,9 +278,29 @@
         selectedDecisionId = opts[0]?.id ?? 'ship';
         decisionNote = '';
         skipReplan = false;
+        mergeError = null;
+      }
+
+      const assetsKey = `${card.id}:${card.plan_id ?? ''}`;
+      if (!isPreviewMode && assetsKey !== lastAssetsCardId) {
+        lastAssetsCardId = assetsKey;
+        selectedArtifactName = null;
+        artifactContent = null;
+        artifactContentError = null;
+        showInlinePlanJson = false;
+        void loadCardAssets(card.id, Boolean(card.plan_id));
       }
     } else {
       lastDecisionKey = '';
+      lastAssetsCardId = '';
+      planData = null;
+      artifacts = [];
+      selectedArtifactName = null;
+      artifactContent = null;
+      editingCard = false;
+      mergeError = null;
+      runModalOpen = false;
+      planModalOpen = false;
     }
   });
 
@@ -89,6 +314,17 @@
         return 'bg-sky-600 text-white hover:bg-sky-500';
       case 'slate':
         return 'bg-slate-700 text-white hover:bg-slate-600 dark:bg-slate-600 dark:hover:bg-slate-500';
+    }
+  }
+
+  function failureBannerClasses(tone: 'rose' | 'amber' | 'violet'): string {
+    switch (tone) {
+      case 'violet':
+        return 'border-violet-500/45 bg-violet-500/10 text-violet-800 dark:text-violet-200';
+      case 'amber':
+        return 'border-amber-500/45 bg-amber-500/10 text-amber-800 dark:text-amber-200';
+      case 'rose':
+        return 'border-rose-500/45 bg-rose-500/10 text-rose-800 dark:text-rose-200';
     }
   }
 
@@ -112,11 +348,66 @@
     };
   }
 
-  function handleStageRunnerChange(stage: BoardStage, runner: 'lifeos-local' | 'agy' | 'omp-cloud'): void {
+  function handleStageRunnerChange(
+    stage: BoardStage,
+    runner: 'lifeos-local' | 'agy' | 'omp-cloud',
+  ): void {
     draftRoutes = {
       ...draftRoutes,
       [stage]: { ...draftRoutes[stage], runner },
     };
+  }
+
+  function startCardEdit(): void {
+    if (!card) return;
+    syncEditDraftFromCard(card);
+    editingCard = true;
+  }
+
+  function cancelCardEdit(): void {
+    if (card) {
+      syncEditDraftFromCard(card);
+    }
+    editingCard = false;
+    cardEditError = null;
+  }
+
+  async function saveCardEdit(ev: Event): Promise<void> {
+    ev.preventDefault();
+    if (!card || savingCardEdit) return;
+    const cleanTitle = editTitle.trim();
+    const cleanDescription = editDescription.trim();
+    if (!cleanTitle || !cleanDescription) {
+      cardEditError = 'Title and description are required.';
+      return;
+    }
+    const parsedPriority = Number(editPriority);
+    if (!Number.isFinite(parsedPriority) || parsedPriority < 0 || parsedPriority > 10000) {
+      cardEditError = 'Priority must be between 0 and 10000.';
+      return;
+    }
+
+    savingCardEdit = true;
+    cardEditError = null;
+    try {
+      await patchBoardCard(card.id, {
+        title: cleanTitle,
+        description: cleanDescription,
+        repo_path: editRepoPath.trim() || null,
+        priority: Math.round(parsedPriority),
+        risk_level: editRiskLevel,
+      });
+      editingCard = false;
+      appStore.pushToast('Card updated', 'ok');
+      await Promise.all([
+        appStore.refreshOverview(false),
+        appStore.refreshBoardCardDetail(card.id),
+      ]);
+    } catch (err) {
+      cardEditError = err instanceof Error ? err.message : 'Failed to update card';
+    } finally {
+      savingCardEdit = false;
+    }
   }
 
   async function saveRouting(): Promise<void> {
@@ -127,6 +418,37 @@
       confirm_downgrade: confirmDowngrade,
     });
     editingRouting = false;
+  }
+
+  async function submitMerge(): Promise<void> {
+    if (!card || !selectedMergeCandidate || mergingCard) return;
+    if (selectedMergeCandidate.privacyConflict) {
+      mergeError =
+        selectedMergeCandidate.conflictReason ??
+        'Cannot merge private_required card into non_private target.';
+      return;
+    }
+    mergingCard = true;
+    mergeError = null;
+    try {
+      const targetId = selectedMergeCandidate.card.id;
+      const res = await mergeBoardCard(targetId, card.id);
+      appStore.pushToast(`Merged ${card.short_id} into ${res.card.short_id}`, 'ok');
+      await Promise.all([
+        appStore.refreshOverview(false),
+        appStore.refreshAttention(),
+      ]);
+      await appStore.openBoardCard(targetId);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        mergeError = `Merge conflict (HTTP 409): ${err.message}`;
+      } else {
+        mergeError = err instanceof Error ? err.message : 'Failed to merge card';
+      }
+      appStore.pushToast(mergeError, 'bad');
+    } finally {
+      mergingCard = false;
+    }
   }
 
   async function submitDecision(): Promise<void> {
@@ -161,7 +483,7 @@
           const ok = await appStore.requestCardChanges(card.id, {
             kind: activeDecision.revisionKind!,
             feedback: note,
-            skip_replan: activeDecision.showSkipReplan ? skipReplan : false,
+            skip_replan: showSkipReplanControl ? skipReplan : false,
           });
           if (ok) {
             decisionNote = '';
@@ -193,7 +515,13 @@
   }
 
   function handleKeydown(ev: KeyboardEvent): void {
-    if (ev.key === 'Escape' && appStore.selectedBoardCardId && !appStore.planModalOpen) {
+    if (
+      ev.key === 'Escape' &&
+      modalVisible &&
+      !appStore.planModalOpen &&
+      !planModalOpen &&
+      !runModalOpen
+    ) {
       appStore.closeBoardCard();
     }
   }
@@ -207,7 +535,7 @@
 
 <svelte:window onkeydown={handleKeydown} />
 
-{#if appStore.selectedBoardCardId}
+{#if modalVisible}
   <div
     role="dialog"
     aria-modal="true"
@@ -261,21 +589,37 @@
                 risk: {card.risk_level}
               </span>
               <span class="text-slate-600 dark:text-slate-400">
-                attempt #{card.attempt_count} · {card.revision_count} rev
+                p{card.priority} · attempt #{card.attempt_count} · {card.revision_count} rev
               </span>
+              {#if (card.merged_from_ids?.length ?? 0) > 0}
+                <span class="rounded-full border border-sky-500/40 bg-sky-500/10 px-2 py-0.5 text-sky-700 dark:text-sky-200">
+                  merged from: {card.merged_from_ids?.join(', ')}
+                </span>
+              {/if}
             </div>
           </div>
         {:else}
           <div class="text-sm font-medium text-slate-700 dark:text-slate-300">Loading card…</div>
         {/if}
 
-        <button
-          type="button"
-          onclick={() => appStore.closeBoardCard()}
-          class="rounded-lg border border-slate-300 px-2.5 py-1 text-xs text-slate-700 hover:bg-slate-100 hover:text-slate-950 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white"
-        >
-          Close
-        </button>
+        <div class="flex shrink-0 items-center gap-2">
+          {#if card && hasRunHandle}
+            <button
+              type="button"
+              onclick={() => (runModalOpen = true)}
+              class="rounded-lg border border-sky-500/45 bg-sky-500/10 px-2.5 py-1 text-xs font-medium text-sky-700 hover:bg-sky-500/20 dark:bg-sky-500/15 dark:text-sky-200"
+            >
+              View Run
+            </button>
+          {/if}
+          <button
+            type="button"
+            onclick={() => appStore.closeBoardCard()}
+            class="rounded-lg border border-slate-300 px-2.5 py-1 text-xs text-slate-700 hover:bg-slate-100 hover:text-slate-950 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white"
+          >
+            Close
+          </button>
+        </div>
       </div>
 
       <!-- Body -->
@@ -283,10 +627,47 @@
         {#if appStore.boardCardDetailLoading && !card}
           <p class="text-sm text-slate-600 dark:text-slate-400">Loading card details…</p>
         {:else if card}
+          <!-- Failure / Retry Banner -->
+          {#if failureBadge}
+            <div class="space-y-1.5 rounded-xl border p-3.5 text-xs {failureBannerClasses(failureBadge.tone)}">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="flex flex-wrap items-center gap-2 font-semibold">
+                  <code class="rounded bg-black/10 px-1.5 py-0.5 font-mono text-[11px] dark:bg-white/10">
+                    {failureBadge.label}
+                  </code>
+                  <span class="font-mono text-[11px]">attempt {failureBadge.attemptText}</span>
+                  {#if failureBadge.retryText}
+                    <span class="font-mono text-[11px]">· {failureBadge.retryText}</span>
+                  {/if}
+                  {#if failureBadge.backoffText}
+                    <span class="rounded border border-current/25 px-1.5 py-0.5 font-mono text-[10px]">
+                      {failureBadge.backoffText}
+                    </span>
+                  {/if}
+                </div>
+                {#if card.stage_started_at}
+                  <span class="text-[11px] opacity-80">
+                    stage started {fmtRelativeTime(card.stage_started_at)}
+                  </span>
+                {/if}
+              </div>
+              {#if card.error_detail?.trim() || card.last_error}
+                <pre class="thin-scroll max-h-40 overflow-auto whitespace-pre-wrap rounded-md bg-black/5 p-2 font-mono text-[11px] dark:bg-black/30">{card.error_detail?.trim() || card.last_error}</pre>
+              {/if}
+            </div>
+          {/if}
+
           <!-- Unified Decision -->
           {#if activeDecision}
             <div class="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-3.5 dark:border-slate-800 dark:bg-slate-950/60">
-              <div class="text-xs font-semibold text-slate-800 dark:text-slate-200">Decision</div>
+              <div class="flex items-center justify-between gap-2">
+                <div class="text-xs font-semibold text-slate-800 dark:text-slate-200">Decision</div>
+                {#if card.dagu_hitl_step}
+                  <span class="rounded-full border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-amber-800 dark:text-amber-200">
+                    HITL: {card.dagu_hitl_step}
+                  </span>
+                {/if}
+              </div>
               <div class="space-y-2.5">
                 <div>
                   <label
@@ -338,7 +719,7 @@
 
                 <div class="flex flex-wrap items-center justify-between gap-2">
                   <div>
-                    {#if activeDecision.showSkipReplan}
+                    {#if showSkipReplanControl}
                       <label class="flex items-center gap-1.5 text-xs text-slate-700 dark:text-slate-300">
                         <input
                           type="checkbox"
@@ -363,6 +744,273 @@
               </div>
             </div>
           {/if}
+
+          <!-- Description / Inline Card Edit -->
+          <div class="rounded-xl border border-slate-200 bg-slate-50/70 p-4 dark:border-slate-800 dark:bg-slate-950/50">
+            <div class="mb-2 flex items-center justify-between gap-2">
+              <div class="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                {effectiveEditingCard ? 'Edit Card Fields' : 'Description'}
+              </div>
+              <button
+                type="button"
+                onclick={() => (effectiveEditingCard ? cancelCardEdit() : startCardEdit())}
+                class="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+              >
+                {effectiveEditingCard ? 'Cancel Edit' : 'Edit Card'}
+              </button>
+            </div>
+
+            {#if effectiveEditingCard}
+              <form onsubmit={saveCardEdit} class="space-y-3 text-xs">
+                <label class="block space-y-1">
+                  <span class="font-medium text-slate-700 dark:text-slate-300">Title</span>
+                  <input
+                    type="text"
+                    required
+                    aria-label="Edit card title"
+                    bind:value={editTitle}
+                    placeholder={card.title}
+                    class="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-slate-900 focus:border-sky-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                  />
+                </label>
+
+                <label class="block space-y-1">
+                  <span class="font-medium text-slate-700 dark:text-slate-300">Description (Markdown)</span>
+                  <textarea
+                    rows="5"
+                    required
+                    aria-label="Edit card description"
+                    bind:value={editDescription}
+                    placeholder={card.description}
+                    class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-slate-900 focus:border-sky-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                  ></textarea>
+                </label>
+
+                <div class="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                  <label class="space-y-1">
+                    <span class="font-medium text-slate-700 dark:text-slate-300">Repo Path</span>
+                    <input
+                      type="text"
+                      aria-label="Edit repo path"
+                      bind:value={editRepoPath}
+                      placeholder="/path/to/repo"
+                      class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-slate-900 focus:border-sky-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                    />
+                  </label>
+                  <label class="space-y-1">
+                    <span class="font-medium text-slate-700 dark:text-slate-300">Priority</span>
+                    <input
+                      type="number"
+                      min="0"
+                      max="10000"
+                      aria-label="Edit priority"
+                      bind:value={editPriority}
+                      class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-slate-900 focus:border-sky-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                    />
+                  </label>
+                  <label class="space-y-1">
+                    <span class="font-medium text-slate-700 dark:text-slate-300">Risk Level</span>
+                    <select
+                      aria-label="Edit risk level"
+                      bind:value={editRiskLevel}
+                      class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-slate-900 focus:border-sky-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                    >
+                      <option value="low">low</option>
+                      <option value="high">high</option>
+                    </select>
+                  </label>
+                </div>
+
+                {#if cardEditError}
+                  <div class="rounded-lg border border-rose-500/40 bg-rose-500/10 p-2 text-xs text-rose-700 dark:text-rose-200">
+                    {cardEditError}
+                  </div>
+                {/if}
+
+                <div class="flex justify-end gap-2">
+                  <button
+                    type="button"
+                    onclick={cancelCardEdit}
+                    class="rounded-lg border border-slate-300 px-3 py-1.5 text-xs text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={savingCardEdit}
+                    class="rounded-lg bg-sky-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
+                  >
+                    {savingCardEdit ? 'Saving…' : 'Save Changes'}
+                  </button>
+                </div>
+              </form>
+            {:else}
+              <div class="md-prose">
+                {@html renderSafeMarkdown(card.description)}
+              </div>
+              {#if card.repo_path}
+                <div class="mt-2 text-[11px] text-slate-500 dark:text-slate-400">
+                  repo: <code class="font-mono text-slate-700 dark:text-slate-300">{card.repo_path}</code>
+                </div>
+              {/if}
+            {/if}
+          </div>
+
+          <!-- Read-Only Plan & Stage Artifact Viewer -->
+          <div class="rounded-xl border border-slate-200 bg-slate-50/70 p-4 dark:border-slate-800 dark:bg-slate-950/50">
+            <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <div class="flex items-center gap-2">
+                <div class="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                  Plan &amp; Stage Artifacts
+                </div>
+                <span class="rounded border border-slate-300 bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                  Read-only
+                </span>
+              </div>
+              {#if effectivePlan?.plan_short_id || effectivePlan?.plan_id || card.plan_short_id}
+                <div class="flex items-center gap-2">
+                  <code class="rounded bg-sky-500/15 px-1.5 py-0.5 text-[11px] font-semibold text-sky-700 dark:bg-sky-500/20 dark:text-sky-200">
+                    {effectivePlan?.plan_short_id ?? effectivePlan?.plan_id ?? card.plan_short_id}
+                  </code>
+                  {#if effectivePlan?.plan}
+                    <button
+                      type="button"
+                      onclick={() => (planModalOpen = true)}
+                      class="rounded-lg border border-sky-500/40 bg-sky-500/10 px-2.5 py-1 text-[11px] font-medium text-sky-700 hover:bg-sky-500/20 dark:bg-sky-500/15 dark:text-sky-200"
+                    >
+                      Open Plan Modal
+                    </button>
+                  {/if}
+                </div>
+              {/if}
+            </div>
+
+            <!-- Plan summary block -->
+            {#if planLoading}
+              <p class="text-xs text-slate-600 dark:text-slate-400">Loading structured plan…</p>
+            {:else if planError}
+              <div class="mb-3 rounded-lg border border-rose-500/40 bg-rose-500/10 p-2 text-xs text-rose-700 dark:text-rose-200">
+                {planError}
+              </div>
+            {:else if effectivePlan}
+              <div class="mb-3 space-y-2 rounded-lg border border-slate-200 bg-white p-3 text-xs dark:border-slate-800 dark:bg-slate-900/70">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <span class="truncate font-mono text-[11px] text-slate-600 dark:text-slate-400">
+                    {effectivePlan.plan_path ?? effectivePlan.plan_id ?? 'PL-*'}
+                  </span>
+                  {#if formattedPlanJson}
+                    <button
+                      type="button"
+                      onclick={() => (showInlinePlanJson = !showInlinePlanJson)}
+                      class="text-[11px] font-medium text-sky-700 hover:underline dark:text-sky-300"
+                    >
+                      {showInlinePlanJson ? 'Hide Plan JSON' : 'Show Plan JSON'}
+                    </button>
+                  {/if}
+                </div>
+                {#if effectivePlan.plan_summary}
+                  <p class="text-slate-800 dark:text-slate-200">{effectivePlan.plan_summary}</p>
+                {/if}
+                {#if showInlinePlanJson && formattedPlanJson}
+                  <pre class="thin-scroll max-h-64 overflow-auto rounded-md border border-slate-200 bg-slate-50 p-2.5 font-mono text-[11px] text-slate-800 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-200">{formattedPlanJson}</pre>
+                {/if}
+              </div>
+            {/if}
+
+            <!-- Artifact list -->
+            {#if artifactsLoading}
+              <p class="text-xs text-slate-600 dark:text-slate-400">Loading stage artifacts…</p>
+            {:else if artifactsError}
+              <div class="rounded-lg border border-rose-500/40 bg-rose-500/10 p-2 text-xs text-rose-700 dark:text-rose-200">
+                {artifactsError}
+              </div>
+            {:else if effectiveArtifacts.length === 0}
+              <p class="text-xs text-slate-500 dark:text-slate-400">No stage artifacts recorded yet.</p>
+            {:else}
+              <div class="space-y-2">
+                <div class="flex flex-wrap gap-1.5">
+                  {#each effectiveArtifacts as art (art.name)}
+                    <button
+                      type="button"
+                      onclick={() => void selectArtifact(art.name)}
+                      class="inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] transition {selectedArtifactName ===
+                      art.name
+                        ? 'border-sky-500 bg-sky-500/15 font-semibold text-sky-800 dark:border-sky-400 dark:bg-sky-500/20 dark:text-sky-100'
+                        : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800'}"
+                    >
+                      <span class="font-mono">{art.name}</span>
+                      {#if art.kind}
+                        <span class="rounded bg-slate-200/70 px-1 text-[10px] text-slate-600 dark:bg-slate-800 dark:text-slate-400">
+                          {art.kind}
+                        </span>
+                      {/if}
+                      <span class="font-mono text-[10px] opacity-70">
+                        {formatArtifactSize(art.size_bytes)}
+                      </span>
+                    </button>
+                  {/each}
+                </div>
+
+                {#if selectedArtifactName && isDiffHtmlArtifact(selectedArtifactName)}
+                  <div class="overflow-hidden rounded-lg border border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-950">
+                    <div class="flex items-center justify-between border-b border-slate-200 bg-slate-50 px-3 py-1.5 text-[11px] dark:border-slate-700 dark:bg-slate-900">
+                      <code class="font-mono">{selectedArtifactName}</code>
+                      <a
+                        href={boardCardArtifactUrl(card.id, selectedArtifactName)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        class="font-medium text-sky-700 hover:underline dark:text-sky-300"
+                      >
+                        Open artifact ↗
+                      </a>
+                    </div>
+                    <iframe
+                      title={`Artifact ${selectedArtifactName}`}
+                      src={boardCardArtifactUrl(card.id, selectedArtifactName)}
+                      sandbox="allow-scripts"
+                      referrerpolicy="no-referrer"
+                      class="h-[460px] max-h-[60vh] w-full border-0 bg-white dark:bg-slate-950"
+                    ></iframe>
+                  </div>
+                {:else if artifactContentLoading}
+                  <p class="text-xs text-slate-600 dark:text-slate-400">Loading artifact content…</p>
+                {:else if artifactContentError}
+                  <div class="rounded-lg border border-rose-500/40 bg-rose-500/10 p-2 text-xs text-rose-700 dark:text-rose-200">
+                    {artifactContentError}
+                  </div>
+                {:else if effectiveArtifactContent}
+                  <div class="overflow-hidden rounded-lg border border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-950">
+                    <div class="flex items-center justify-between border-b border-slate-200 bg-slate-50 px-3 py-1.5 text-[11px] dark:border-slate-700 dark:bg-slate-900">
+                      <div class="flex items-center gap-2">
+                        <code class="font-mono font-semibold text-slate-800 dark:text-slate-200">
+                          {effectiveArtifactContent.name}
+                        </code>
+                        {#if effectiveArtifactContent.content_type}
+                          <span class="text-slate-500 dark:text-slate-400">
+                            {effectiveArtifactContent.content_type}
+                          </span>
+                        {/if}
+                        {#if effectiveArtifactContent.truncated}
+                          <span class="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800 dark:text-amber-200">
+                            Truncated
+                          </span>
+                        {/if}
+                      </div>
+                      <a
+                        href={boardCardArtifactUrl(card.id, effectiveArtifactContent.name)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        class="font-medium text-sky-700 hover:underline dark:text-sky-300"
+                      >
+                        Raw ↗
+                      </a>
+                    </div>
+                    <pre class="thin-scroll max-h-72 overflow-auto p-3 font-mono text-[11px] leading-relaxed text-slate-800 dark:text-slate-200">{effectiveArtifactContent.content}</pre>
+                  </div>
+                {/if}
+              </div>
+            {/if}
+          </div>
 
           <!-- Per-Stage Route Summary / Editor -->
           <div
@@ -472,21 +1120,8 @@
                   onclick={() => void saveRouting()}
                   class="rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-500"
                 >
-                  Save Privacy & Stage Routes
+                  Save Privacy &amp; Stage Routes
                 </button>
-              </div>
-            {/if}
-          </div>
-
-          <!-- Description -->
-          <div class="rounded-xl border border-slate-200 bg-slate-50/70 p-4 dark:border-slate-800 dark:bg-slate-950/50">
-            <div class="mb-2 text-xs font-semibold text-slate-700 dark:text-slate-300">Description</div>
-            <div class="md-prose">
-              {@html renderSafeMarkdown(card.description)}
-            </div>
-            {#if card.last_error}
-              <div class="mt-3 rounded-lg border border-rose-500/40 bg-rose-500/10 p-2.5 text-xs text-rose-700 dark:text-rose-200">
-                <strong>Last error:</strong> {card.last_error}
               </div>
             {/if}
           </div>
@@ -596,14 +1231,24 @@
                         diff.html
                       </code>
                     </div>
-                    <button
-                      type="button"
-                      onclick={() => (showDiffFrame = !showDiffFrame)}
-                      aria-expanded={showDiffFrame}
-                      class="rounded-lg border border-sky-500/50 bg-sky-500/10 px-2.5 py-1 text-xs font-medium text-sky-700 hover:bg-sky-500/20 dark:bg-sky-500/15 dark:text-sky-200 dark:hover:bg-sky-500/25"
-                    >
-                      {showDiffFrame ? 'Hide Diff' : 'Show Diff'}
-                    </button>
+                    <div class="flex items-center gap-2">
+                      <a
+                        href={boardEvidenceDiffUrl(card.id, activePack.id)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        class="text-[11px] font-medium text-sky-700 hover:underline dark:text-sky-300"
+                      >
+                        Open ↗
+                      </a>
+                      <button
+                        type="button"
+                        onclick={() => (showDiffFrame = !showDiffFrame)}
+                        aria-expanded={showDiffFrame}
+                        class="rounded-lg border border-sky-500/50 bg-sky-500/10 px-2.5 py-1 text-xs font-medium text-sky-700 hover:bg-sky-500/20 dark:bg-sky-500/15 dark:text-sky-200 dark:hover:bg-sky-500/25"
+                      >
+                        {showDiffFrame ? 'Hide Diff' : 'Show Diff'}
+                      </button>
+                    </div>
                   </div>
 
                   {#if showDiffFrame}
@@ -620,7 +1265,81 @@
             {/if}
           </div>
 
-          <!-- Revisions & Timeline -->
+          <!-- Same-Lane Merge Picker -->
+          {#if canShowMergeSection}
+            <div class="rounded-xl border border-slate-200 bg-slate-50/70 p-4 dark:border-slate-800 dark:bg-slate-950/50">
+              <div class="mb-2 flex items-center justify-between gap-2">
+                <div class="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                  Merge into…
+                </div>
+                <span class="rounded border border-slate-300 bg-white px-1.5 py-0.5 font-mono text-[10px] text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-400">
+                  lane: {mergeLane}
+                </span>
+              </div>
+
+              {#if mergeCandidates.length === 0}
+                <p class="text-xs text-slate-500 dark:text-slate-400">
+                  No eligible target cards in the <code>{mergeLane}</code> lane (cards must have no active run).
+                </p>
+              {:else}
+                <div class="space-y-2.5">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <select
+                      aria-label="Merge target card"
+                      value={selectedMergeCandidate?.card.id ?? ''}
+                      onchange={(e) => {
+                        selectedMergeTargetId = (e.currentTarget as HTMLSelectElement).value;
+                        mergeError = null;
+                      }}
+                      class="min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-sky-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                    >
+                      {#each mergeCandidates as candidate (candidate.card.id)}
+                        <option
+                          value={candidate.card.id}
+                          disabled={candidate.privacyConflict}
+                        >
+                          {candidate.card.short_id} — {candidate.card.title} ({candidate.card.privacy_scope}){candidate.privacyConflict ? ' [409 privacy conflict]' : ''}
+                        </option>
+                      {/each}
+                    </select>
+                    <button
+                      type="button"
+                      disabled={mergingCard ||
+                        !selectedMergeCandidate ||
+                        selectedMergeCandidate.privacyConflict}
+                      onclick={() => void submitMerge()}
+                      class="rounded-lg border border-amber-500/50 bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-500 disabled:cursor-not-allowed disabled:opacity-45"
+                    >
+                      {mergingCard ? 'Merging…' : 'Merge into Target'}
+                    </button>
+                  </div>
+
+                  {#if selectedMergeCandidate?.privacyConflict}
+                    <div class="rounded-lg border border-amber-500/45 bg-amber-500/10 p-2 text-[11px] text-amber-800 dark:text-amber-200">
+                      {selectedMergeCandidate.conflictReason}
+                    </div>
+                  {/if}
+
+                  {#if mergeCandidates.some((c) => c.privacyConflict) && !selectedMergeCandidate?.privacyConflict}
+                    <p class="text-[11px] text-slate-500 dark:text-slate-400">
+                      Non-private targets are disabled for <code>private_required</code> cards (HTTP 409 conflict guard).
+                    </p>
+                  {/if}
+
+                  {#if effectiveMergeError}
+                    <div
+                      role="alert"
+                      class="rounded-lg border border-rose-500/45 bg-rose-500/10 p-2.5 text-xs text-rose-700 dark:text-rose-200"
+                    >
+                      {effectiveMergeError}
+                    </div>
+                  {/if}
+                </div>
+              {/if}
+            </div>
+          {/if}
+
+          <!-- Revisions -->
           {#if card.revisions_json.length > 0}
             <div class="rounded-xl border border-slate-200 bg-slate-50/70 p-4 dark:border-slate-800 dark:bg-slate-950/50">
               <div class="mb-2 text-xs font-semibold text-slate-800 dark:text-slate-200">
@@ -642,20 +1361,35 @@
             </div>
           {/if}
 
-          {#if events.length > 0}
+          <!-- Enriched Compact Single-Line Timeline -->
+          {#if compactTimelineRows.length > 0}
             <div class="rounded-xl border border-slate-200 bg-slate-50/70 p-4 dark:border-slate-800 dark:bg-slate-950/50">
               <div class="mb-2 text-xs font-semibold text-slate-800 dark:text-slate-200">
                 Card Timeline ({events.length})
               </div>
-              <div class="space-y-1.5 text-xs">
-                {#each events.slice(0, 20) as ev (ev.id)}
-                  <div class="flex items-center justify-between gap-2 text-slate-700 dark:text-slate-300">
-                    <span>
-                      <code class="text-[11px] text-sky-700 dark:text-sky-300">{ev.event_type}</code>
-                      <span class="ml-1.5 text-slate-500 dark:text-slate-400">by {ev.actor}</span>
-                    </span>
-                    <span class="text-[11px] text-slate-500 dark:text-slate-400">
-                      {fmtRelativeTime(ev.created_at)}
+              <div class="divide-y divide-slate-200/70 text-[11px] dark:divide-slate-800/80">
+                {#each compactTimelineRows as row (row.id)}
+                  <div class="flex items-center justify-between gap-2 py-1.5 text-slate-700 dark:text-slate-300">
+                    <div class="flex min-w-0 items-center gap-1.5 overflow-hidden">
+                      <span class="shrink-0 font-medium text-slate-600 dark:text-slate-400">
+                        {row.actor}
+                      </span>
+                      {#if row.stage}
+                        <span class="shrink-0 rounded bg-slate-200/80 px-1.5 py-0.5 font-mono text-[10px] text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                          {row.stage}
+                        </span>
+                      {/if}
+                      <code class="truncate font-mono text-[11px] text-sky-700 dark:text-sky-300">
+                        {row.eventType}
+                      </code>
+                      {#if row.errorClass}
+                        <code class="shrink-0 rounded border border-rose-500/40 bg-rose-500/10 px-1.5 py-0.5 font-mono text-[10px] text-rose-700 dark:text-rose-200">
+                          {row.errorClass}
+                        </code>
+                      {/if}
+                    </div>
+                    <span class="shrink-0 text-[11px] text-slate-500 dark:text-slate-400">
+                      {row.relativeTime}
                     </span>
                   </div>
                 {/each}
@@ -672,7 +1406,23 @@
             <code class="font-mono">{card.id}</code>
             <span>· updated {fmtRelativeTime(card.updated_at)}</span>
           </div>
-          <div class="flex items-center gap-2">
+          <div class="flex flex-wrap items-center gap-2">
+            {#if hasRunHandle}
+              <button
+                type="button"
+                onclick={() => (runModalOpen = true)}
+                class="rounded-lg border border-sky-500/40 bg-sky-500/10 px-2.5 py-1 text-xs font-medium text-sky-700 hover:bg-sky-500/20 dark:bg-sky-500/15 dark:text-sky-200"
+              >
+                View Run
+              </button>
+            {/if}
+            <button
+              type="button"
+              onclick={() => (effectiveEditingCard ? cancelCardEdit() : startCardEdit())}
+              class="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+            >
+              {effectiveEditingCard ? 'Cancel Edit' : 'Edit Card'}
+            </button>
             <button
               type="button"
               onclick={toggleRoutingEditor}
@@ -693,3 +1443,20 @@
     </div>
   </div>
 {/if}
+
+<BoardRunLogModal
+  open={effectiveRunModalOpen && Boolean(card)}
+  cardId={card?.id ?? null}
+  cardShortId={card?.short_id ?? null}
+  cardTitle={card?.title ?? null}
+  {initialRun}
+  onClose={() => (runModalOpen = false)}
+/>
+
+<PlanPreviewModal
+  open={planModalOpen && Boolean(effectivePlan)}
+  boardPlan={effectivePlan}
+  boardPlanLoading={planLoading}
+  boardPlanError={planError}
+  onClose={() => (planModalOpen = false)}
+/>

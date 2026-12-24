@@ -1,5 +1,9 @@
+import { fmtRelativeTime, truncateAtWordBoundary } from './format';
 import type {
   BoardCard,
+  BoardErrorClass,
+  BoardEvent,
+  BoardMergeLane,
   BoardParkReason,
   BoardPrivacyScope,
   BoardRevisionKind,
@@ -287,6 +291,9 @@ export function getBoardDecisionOptions(
   if (st === 'needs_plan_approval' || (st === 'planned' && (card.needs_plan_approval || !card.plan_approved))) {
     return [
       DECISION_CATALOG.approve_plan,
+      DECISION_CATALOG.request_adjust,
+      DECISION_CATALOG.request_extend,
+      DECISION_CATALOG.request_replan,
       DECISION_CATALOG.replan,
       DECISION_CATALOG.park_blocked,
       DECISION_CATALOG.park_someday,
@@ -294,6 +301,9 @@ export function getBoardDecisionOptions(
   }
   if (st === 'planned') {
     return [
+      DECISION_CATALOG.request_adjust,
+      DECISION_CATALOG.request_extend,
+      DECISION_CATALOG.request_replan,
       DECISION_CATALOG.replan,
       DECISION_CATALOG.park_someday,
       DECISION_CATALOG.park_blocked,
@@ -448,4 +458,208 @@ export function shouldCompactBoardColumn(
     return !(expanded as Record<string, boolean>)[colKey];
   }
   return true;
+}
+
+export function isPlanStageStatus(status: string | null | undefined): boolean {
+  const st = String(status ?? '').toLowerCase();
+  return st === 'needs_plan_approval' || st === 'planned';
+}
+
+export const BOARD_DEFAULT_MAX_ATTEMPTS = 3;
+export const BOARD_DEFAULT_MAX_INFRA_RETRIES = 3;
+
+export const BOARD_ERROR_CLASS_META: Record<
+  BoardErrorClass,
+  { label: string; tone: 'rose' | 'amber' | 'violet' }
+> = {
+  infra_unavailable: { label: 'infra_unavailable', tone: 'amber' },
+  timeout: { label: 'timeout', tone: 'amber' },
+  build_error: { label: 'build_error', tone: 'rose' },
+  verify_error: { label: 'verify_error', tone: 'violet' },
+  policy_violation: { label: 'policy_violation', tone: 'rose' },
+  unknown: { label: 'unknown', tone: 'rose' },
+};
+
+export interface BoardFailureBadge {
+  errorClass: BoardErrorClass | null;
+  label: string;
+  tone: 'rose' | 'amber' | 'violet';
+  attemptText: string;
+  infraRetryCount: number;
+  retryText: string | null;
+  backoffText: string | null;
+  snippet: string | null;
+}
+
+export function getCardFailureBadge(
+  card: Pick<
+    BoardCard,
+    | 'error_class'
+    | 'error_detail'
+    | 'last_error'
+    | 'attempt_count'
+    | 'infra_retry_count'
+    | 'backoff_until'
+  >,
+  opts?: { maxAttempts?: number; maxInfraRetries?: number; nowMs?: number; snippetChars?: number },
+): BoardFailureBadge | null {
+  const errorClass = card.error_class ?? null;
+  const rawDetail = String(card.error_detail ?? '').trim() || String(card.last_error ?? '').trim();
+  const infraRetryCount = Number(card.infra_retry_count ?? 0);
+  const backoffUntil = card.backoff_until ?? null;
+  const hasFailureSignal = Boolean(errorClass || rawDetail || infraRetryCount > 0 || backoffUntil);
+  if (!hasFailureSignal) return null;
+
+  const maxAttempts = opts?.maxAttempts ?? BOARD_DEFAULT_MAX_ATTEMPTS;
+  const maxInfraRetries = opts?.maxInfraRetries ?? BOARD_DEFAULT_MAX_INFRA_RETRIES;
+  const nowMs = opts?.nowMs ?? Date.now();
+  const snippetChars = opts?.snippetChars ?? 96;
+
+  const meta = errorClass ? BOARD_ERROR_CLASS_META[errorClass] : null;
+  const label = meta ? meta.label : rawDetail ? 'error' : 'retrying';
+  const tone = meta ? meta.tone : infraRetryCount > 0 || backoffUntil ? 'amber' : 'rose';
+  const attemptText = `${Number(card.attempt_count ?? 0)}/${maxAttempts}`;
+  const retryText = infraRetryCount > 0 ? `infra ${infraRetryCount}/${maxInfraRetries}` : null;
+
+  let backoffText: string | null = null;
+  if (backoffUntil) {
+    const ts = Date.parse(backoffUntil);
+    backoffText = Number.isNaN(ts)
+      ? `backoff ${backoffUntil}`
+      : `backoff ${fmtRelativeTime(backoffUntil, nowMs)}`;
+  }
+
+  const singleLine = rawDetail.replace(/\s+/g, ' ').trim();
+  const snippet = singleLine ? truncateAtWordBoundary(singleLine, snippetChars).text : null;
+
+  return {
+    errorClass,
+    label,
+    tone,
+    attemptText,
+    infraRetryCount,
+    retryText,
+    backoffText,
+    snippet,
+  };
+}
+
+export interface BoardMergeCandidate {
+  card: BoardCard;
+  lane: BoardMergeLane;
+  privacyConflict: boolean;
+  conflictReason: string | null;
+}
+
+export function resolveMergeLane(
+  card: Pick<BoardCard, 'status' | 'park_reason'>,
+): BoardMergeLane | null {
+  const st = String(card.status ?? '').toLowerCase();
+  if (st === 'ideas') return 'ideas';
+  if (st === 'blocked') return 'blocked';
+  if (st === 'someday') return 'someday';
+  if (st === 'parked') {
+    const reason = String(card.park_reason ?? '').toLowerCase();
+    if (reason === 'blocked') return 'blocked';
+    if (reason === 'someday') return 'someday';
+  }
+  return null;
+}
+
+export function getEligibleMergeTargets(
+  source: Pick<BoardCard, 'id' | 'status' | 'park_reason' | 'active_dagu_run_id' | 'privacy_scope'>,
+  allCards: readonly BoardCard[],
+): BoardMergeCandidate[] {
+  const sourceLane = resolveMergeLane(source);
+  if (!sourceLane || source.active_dagu_run_id) {
+    return [];
+  }
+
+  const candidates: BoardMergeCandidate[] = [];
+  for (const target of allCards) {
+    if (target.id === source.id) continue;
+    if (target.active_dagu_run_id) continue;
+    const targetLane = resolveMergeLane(target);
+    if (targetLane !== sourceLane) continue;
+
+    const privacyConflict =
+      source.privacy_scope === 'private_required' && target.privacy_scope === 'non_private';
+    candidates.push({
+      card: target,
+      lane: targetLane,
+      privacyConflict,
+      conflictReason: privacyConflict
+        ? 'Cannot merge private_required card into non_private target (HTTP 409)'
+        : null,
+    });
+  }
+
+  candidates.sort((a, b) => {
+    if (a.privacyConflict !== b.privacyConflict) {
+      return a.privacyConflict ? 1 : -1;
+    }
+    if (a.card.priority !== b.card.priority) {
+      return a.card.priority - b.card.priority;
+    }
+    return a.card.short_id.localeCompare(b.card.short_id);
+  });
+
+  return candidates;
+}
+
+export interface CompactTimelineRow {
+  id: number;
+  actor: string;
+  stage: string | null;
+  eventType: string;
+  errorClass: BoardErrorClass | null;
+  relativeTime: string;
+}
+
+export function formatTimelineRow(
+  ev: Pick<BoardEvent, 'id' | 'actor' | 'stage' | 'event_type' | 'error_class' | 'created_at'>,
+  nowMs: number = Date.now(),
+): CompactTimelineRow {
+  return {
+    id: ev.id,
+    actor: String(ev.actor ?? '').trim() || 'system',
+    stage: ev.stage ? String(ev.stage).trim() : null,
+    eventType: String(ev.event_type ?? '').trim() || 'event',
+    errorClass: ev.error_class ?? null,
+    relativeTime: fmtRelativeTime(ev.created_at, nowMs),
+  };
+}
+
+export function formatArtifactSize(bytes: number | null | undefined): string {
+  if (bytes === null || bytes === undefined || Number.isNaN(Number(bytes))) return '—';
+  const n = Math.max(0, Number(bytes));
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1).replace(/\.0$/, '')} KiB`;
+  return `${(n / (1024 * 1024)).toFixed(1).replace(/\.0$/, '')} MiB`;
+}
+
+export function isDiffHtmlArtifact(name: string | null | undefined): boolean {
+  const clean = String(name ?? '').trim().toLowerCase();
+  return clean === 'diff.html' || clean.endsWith('/diff.html');
+}
+
+export function formatPlanJson(plan: Record<string, unknown> | null | undefined): string {
+  if (!plan || typeof plan !== 'object') return '';
+  try {
+    return JSON.stringify(plan, null, 2);
+  } catch {
+    return String(plan);
+  }
+}
+
+export function isSafeExternalUrl(url: string | null | undefined): boolean {
+  const raw = String(url ?? '').trim();
+  if (!raw) return false;
+  if (raw.startsWith('/') && !raw.startsWith('//')) return true;
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
 }
