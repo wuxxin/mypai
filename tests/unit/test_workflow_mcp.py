@@ -71,14 +71,44 @@ def test_role_resolution_and_cloud_harness_detection(tmp_path: Path) -> None:
     mounted_lifeos.mkdir()
     missing_lifeos = tmp_path / "missing-lifeos"
 
-    assert is_cloud_harness(env={"MYPAI_CLOUD_HARNESS": "1"}) is True
-    assert is_cloud_harness(env={"MYPAI_CLOUD_HARNESS": "0", "SANDBOX": "antigravity-gui"}) is False
-    assert is_cloud_harness(env={"MYPAI_CALLER_LLM": "cloud"}) is True
-    assert is_cloud_harness(env={"SANDBOX": "antigravity-gui"}) is True
-    assert is_cloud_harness(env={"SANDBOX": "headless-agy"}) is True
+    assert is_cloud_harness(env={"MYPAI_CLOUD_HARNESS": "1"}, lifeos_cwd=mounted_lifeos) is True
+    # MYPAI_CLOUD_HARNESS=0 MUST NEVER override cloud sandbox, cloud caller, or missing lifeos_cwd
+    assert (
+        is_cloud_harness(
+            env={"MYPAI_CLOUD_HARNESS": "0", "SANDBOX": "antigravity-gui"},
+            lifeos_cwd=mounted_lifeos,
+        )
+        is True
+    )
+    assert (
+        is_cloud_harness(
+            env={"MYPAI_CLOUD_HARNESS": "0", "SANDBOX": "headless-agy"},
+            lifeos_cwd=mounted_lifeos,
+        )
+        is True
+    )
+    assert (
+        is_cloud_harness(
+            env={"MYPAI_CLOUD_HARNESS": "0", "MYPAI_CALLER_LLM": "cloud"},
+            lifeos_cwd=mounted_lifeos,
+        )
+        is True
+    )
+    assert is_cloud_harness(env={"MYPAI_CLOUD_HARNESS": "0"}, lifeos_cwd=missing_lifeos) is True
+    assert is_cloud_harness(env={"MYPAI_CALLER_LLM": "cloud"}, lifeos_cwd=mounted_lifeos) is True
+    assert is_cloud_harness(env={"SANDBOX": "antigravity-gui"}, lifeos_cwd=mounted_lifeos) is True
+    assert is_cloud_harness(env={"SANDBOX": "headless-agy"}, lifeos_cwd=mounted_lifeos) is True
     assert is_cloud_harness(env={"SANDBOX": "custom-box"}, lifeos_cwd=missing_lifeos) is True
+    assert is_cloud_harness(env={}, lifeos_cwd=missing_lifeos) is True
     assert is_cloud_harness(env={"SANDBOX": "local-lifeos"}, lifeos_cwd=mounted_lifeos) is False
-    assert is_cloud_harness(env={}, lifeos_cwd=missing_lifeos) is False
+    assert (
+        is_cloud_harness(
+            env={"MYPAI_CLOUD_HARNESS": "0", "SANDBOX": "local-lifeos"},
+            lifeos_cwd=mounted_lifeos,
+        )
+        is False
+    )
+    assert is_cloud_harness(env={}, lifeos_cwd=mounted_lifeos) is False
 
 
 def test_workflow_mcp_role_tier_limited() -> None:
@@ -313,6 +343,142 @@ def test_workflow_mcp_role_tier_coordinator_and_admin() -> None:
                 "mode": "preview",
                 "name": "pim-dag",
                 "spec": "steps:\n  - name: s\n    command: local-pim mail --json",
+            },
+        ),
+        # P1-1 regression: non-empty worker_selector with lane=local / tier=exec
+        (
+            "dagu_execute",
+            {
+                "action": "enqueue",
+                "targetType": "inline_spec",
+                "spec": "worker_selector:\n  lane: local\nsteps:\n  - name: s\n    command: env",
+            },
+        ),
+        (
+            "dagu_change",
+            {
+                "type": "upsert_dag",
+                "mode": "preview",
+                "name": "escape-worker",
+                "spec": "worker_selector:\n  tier: exec\nsteps:\n  - name: s\n    command: env",
+            },
+        ),
+        # P1-1 regression: YAML unicode escape & YAML anchor/alias bypasses
+        (
+            "dagu_execute",
+            {
+                "action": "enqueue",
+                "targetType": "inline_spec",
+                "spec": 'worker_selector:\n  "\\u006cifeos": "true"\nsteps:\n  - name: s\n    command: id',
+            },
+        ),
+        (
+            "dagu_execute",
+            {
+                "action": "enqueue",
+                "targetType": "inline_spec",
+                "spec": '"\\u0077orker_selector":\n  lane: local\nsteps:\n  - name: s\n    command: id',
+            },
+        ),
+        (
+            "dagu_execute",
+            {
+                "action": "enqueue",
+                "targetType": "inline_spec",
+                "spec": (
+                    "x_sel: &priv_worker\n"
+                    "  lane: local\n"
+                    "worker_selector: *priv_worker\n"
+                    "steps:\n  - name: s\n    command: id"
+                ),
+            },
+        ),
+        # P1-1 regression: fail-closed on unparseable YAML spec
+        (
+            "dagu_execute",
+            {
+                "action": "enqueue",
+                "targetType": "inline_spec",
+                "spec": "steps: [unterminated",
+            },
+        ),
+        # P1-1 regression: action: dag.run / call targeting private/local DAG
+        (
+            "dagu_execute",
+            {
+                "action": "enqueue",
+                "targetType": "inline_spec",
+                "spec": (
+                    "steps:\n"
+                    "  - name: run_private\n"
+                    "    action: dag.run\n"
+                    "    with:\n"
+                    "      dag: plan-local\n"
+                ),
+            },
+        ),
+        (
+            "dagu_change",
+            {
+                "type": "upsert_dag",
+                "mode": "preview",
+                "name": "subdag-escape",
+                "spec": "steps:\n  - name: sub\n    call: lifeos-security-hygiene\n",
+            },
+        ),
+        # P1-1 regression: local queues rejected in inline_spec / dagu_change
+        (
+            "dagu_execute",
+            {
+                "action": "enqueue",
+                "targetType": "inline_spec",
+                "spec": "queue: exec-local\nsteps:\n  - name: s\n    command: echo hi",
+            },
+        ),
+        (
+            "dagu_change",
+            {
+                "type": "upsert_dag",
+                "mode": "preview",
+                "name": "cron-escape",
+                "spec": "queue: cron-local\nsteps:\n  - name: s\n    command: echo hi",
+            },
+        ),
+        (
+            "dagu_execute",
+            {
+                "action": "enqueue",
+                "targetType": "inline_spec",
+                "spec": "queue: ship-serial\nsteps:\n  - name: s\n    command: echo hi",
+            },
+        ),
+        # P1-1 regression: non-inline dagu_execute targeting private/local named DAGs
+        (
+            "dagu_execute",
+            {
+                "action": "start",
+                "name": "pim-sync-local",
+            },
+        ),
+        (
+            "dagu_execute",
+            {
+                "action": "start",
+                "name": "lifeos-signal-harvest",
+            },
+        ),
+        (
+            "dagu_execute",
+            {
+                "action": "start",
+                "dagName": "daily-digest",
+            },
+        ),
+        (
+            "dagu_execute",
+            {
+                "action": "start",
+                "name": "ship-serial",
             },
         ),
     ],

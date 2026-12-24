@@ -12,8 +12,8 @@ Verifies:
   ``local-pim recap``.
 - Work Board stage DAGs capture real error tails (``--error-class``, ``--error-file``), align build
   timeouts (``1800s`` / ``20m`` ``--print-timeout``), and capture ``lifeos-review-prove.txt`` stdout+stderr.
-- ``work-board-pipeline.yaml`` and ``hitl-smoke.yaml`` satisfy Dagu v2.31.1 ``human.task`` and
-  ``dag.run`` contracts, validated via ``dagu validate`` and ``dagu dry`` when ``dagu`` is installed.
+- ``hitl-smoke.yaml`` satisfies Dagu v2.31.1 ``human.task`` contracts, validated via
+  ``dagu validate`` and ``dagu dry`` when ``dagu`` is installed.
 """
 
 from __future__ import annotations
@@ -44,7 +44,7 @@ WORK_BOARD_STAGE_DAGS: frozenset[str] = frozenset(
         "ship-serial.yaml",
     }
 )
-WORK_BOARD_ALL_DAGS: frozenset[str] = WORK_BOARD_STAGE_DAGS | {"work-board-pipeline.yaml"}
+WORK_BOARD_ALL_DAGS: frozenset[str] = WORK_BOARD_STAGE_DAGS
 
 SHARED_LIFEOS_ENV_KEYS: frozenset[str] = frozenset(
     {
@@ -128,7 +128,8 @@ def _steps_by_key(doc: dict[str, Any]) -> dict[str, dict[str, Any]]:
 
 def test_all_dagu_yaml_files_valid_and_free_of_retired_refs() -> None:
     yaml_paths = _all_yaml_paths()
-    assert len(yaml_paths) >= 26, "Expected config.yaml, base.yaml, and 24 DAG definitions"
+    assert len(yaml_paths) >= 25, "Expected config.yaml, base.yaml, and 23 DAG definitions"
+    assert not (DAGS_DIR / "work-board-pipeline.yaml").exists()
 
     for path in yaml_paths:
         text = path.read_text(encoding="utf-8")
@@ -261,66 +262,6 @@ def test_work_board_stage_dags_quiet_failure_and_error_capture() -> None:
     assert "verify_error" in str(verify_cloud["handler_on"]["failure"]["run"])
 
 
-def test_work_board_pipeline_root_hitl_structure() -> None:
-    doc = _load_yaml(DAGS_DIR / "work-board-pipeline.yaml")
-    assert doc.get("type") == "graph"
-
-    param_names: set[str] = set()
-    for item in doc.get("params") or []:
-        if isinstance(item, dict):
-            param_names.update(str(k) for k in item)
-    expected_params = {
-        "CARD_ID",
-        "PRIVACY_SCOPE",
-        "PLAN_LANE",
-        "PLAN_RUNNER",
-        "BUILD_LANE",
-        "BUILD_RUNNER",
-        "VERIFY_LANE",
-        "VERIFY_RUNNER",
-        "PLAN_ID",
-        "BUILD_COMMIT_SHA",
-        "APPROVAL_ID",
-    }
-    assert expected_params.issubset(param_names)
-
-    steps = _steps_by_key(doc)
-    for dag_step in ("plan", "build", "verify", "ship"):
-        assert dag_step in steps, f"Missing {dag_step} step in work-board-pipeline.yaml"
-        assert steps[dag_step].get("action") == "dag.run"
-        assert "dag" in (steps[dag_step].get("with") or {})
-
-    # plan_review human.task contract
-    plan_review = steps["plan_review"]
-    assert plan_review.get("id") == "plan_review"
-    assert VALID_STEP_ID_RE.match(plan_review["id"])
-    assert plan_review.get("action") == "human.task"
-    pr_with = plan_review["with"]
-    assert pr_with.get("artifacts")
-    assert pr_with["form"]["additionalProperties"] is False
-    assert "approved" in pr_with["form"]["properties"]
-    assert pr_with["push_back"]["rewind_to"] == "plan"
-    pr_pb_props = pr_with["push_back"]["form"]["properties"]
-    assert "PLAN_FEEDBACK" in pr_pb_props
-    assert "feedback" in pr_pb_props
-    assert pr_with["push_back"]["form"]["additionalProperties"] is False
-
-    # ship_review human.task contract
-    ship_review = steps["ship_review"]
-    assert ship_review.get("id") == "ship_review"
-    assert VALID_STEP_ID_RE.match(ship_review["id"])
-    assert ship_review.get("action") == "human.task"
-    sr_with = ship_review["with"]
-    assert sr_with.get("artifacts")
-    assert sr_with["form"]["additionalProperties"] is False
-    assert {"approved", "note", "approval_id"}.issubset(sr_with["form"]["properties"])
-    assert sr_with["push_back"]["rewind_to"] == "build"
-    sr_pb_props = sr_with["push_back"]["form"]["properties"]
-    assert "REVIEW_FEEDBACK" in sr_pb_props
-    assert "feedback" in sr_pb_props
-    assert sr_with["push_back"]["form"]["additionalProperties"] is False
-
-
 def test_hitl_smoke_dag_structure() -> None:
     doc = _load_yaml(DAGS_DIR / "hitl-smoke.yaml")
     assert doc.get("type") == "graph"
@@ -392,7 +333,6 @@ def test_dagu_cli_validate_and_dry_run_all_workflows(tmp_path: Path) -> None:
     )
 
     dry_cases: list[tuple[str, list[str]]] = [
-        ("work-board-pipeline.yaml", ["--", "CARD_ID=WK-test"]),
         ("hitl-smoke.yaml", []),
         ("build-cloud.yaml", ["--", "CARD_ID=WK-test", "PLAN_ID=PL-test"]),
         ("build-local.yaml", ["--", "CARD_ID=WK-test", "PLAN_ID=PL-test"]),

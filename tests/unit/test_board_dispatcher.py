@@ -717,12 +717,12 @@ async def test_null_run_id_stuck_card_and_wall_clock_staleness_reconciler(tmp_pa
         c_wait["id"],
         {
             "status": "planning",
-            "active_dagu_dag": "work-board-pipeline",
+            "active_dagu_dag": "plan-cloud",
             "active_dagu_run_id": "wb-wait-hitl",
             "stage_started_at": datetime.now(timezone.utc) - timedelta(hours=2),
         },
     )
-    wf.dag_runs[("work-board-pipeline", "wb-wait-hitl")] = {
+    wf.dag_runs[("plan-cloud", "wb-wait-hitl")] = {
         "statusLabel": "waiting",
         "status": DAGU_STATUS_WAITING,
         "startedAt": (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat(),
@@ -745,28 +745,5 @@ async def test_null_run_id_stuck_card_and_wall_clock_staleness_reconciler(tmp_pa
 
     after_wait = await board.get_card(c_wait["id"])
     assert after_wait["status"] == "planning"
-    assert ("work-board-pipeline", "wb-wait-hitl") not in wf.stopped
-
-
-@pytest.mark.asyncio
-async def test_dispatch_pipeline_enqueues_root_work_board_pipeline(tmp_path: Path) -> None:
-    dispatcher, board, _db, wf = _make_stack(tmp_path)
-    card = await board.create_card(
-        BoardCardCreateRequest(
-            title="Pipeline card",
-            description="d",
-            privacy_scope="non_private",
-            status="backlog",
-        )
-    )
-    dispatched = await dispatcher.dispatch_pipeline(card)
-    assert dispatched is not None
-    assert dispatched["dag"] == "work-board-pipeline"
-    assert dispatched["dagu_pipeline_run_id"].startswith("wb-")
-    assert dispatched["params"]["CARD_ID"] == card["id"]
-    assert dispatched["params"]["PRIVACY_SCOPE"] == "non_private"
-    assert dispatched["params"]["PLAN_LANE"] == "CLOUD"
-    assert dispatched["params"]["BUILD_RUNNER"] == "agy"
-    assert wf.enqueued[-1]["name"] == "work-board-pipeline"
-    updated = await board.get_card(card["id"])
-    assert updated["dagu_pipeline_run_id"] == dispatched["dagu_pipeline_run_id"]
+    assert ("plan-cloud", "wb-wait-hitl") not in wf.stopped
+    assert not hasattr(dispatcher, "dispatch_pipeline")

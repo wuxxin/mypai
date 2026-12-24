@@ -1728,86 +1728,6 @@ def cmd_list_ideas(
             http_client.close()
 
 
-def cmd_stage_hitl(
-    args: argparse.Namespace,
-    *,
-    env: Mapping[str, str],
-    client: httpx.Client | None = None,
-) -> str:
-    """Fetch a card field and/or stage plan/evidence artifacts for Dagu human.task steps (fail-open)."""
-    gateway_url = resolve_gateway_url(args.gateway_url, env=env)
-    token = (env.get("PRINCIPAL_GATEWAY_TOKEN") or "").strip()
-    resolved = str(args.default or "").strip()
-    card_id = str(args.card_id).strip()
-    headers = {"Authorization": f"Bearer {token}"} if token else {}
-
-    owned_client = client is None
-    http_client = client or httpx.Client(timeout=AUTHORIZE_TIMEOUT_SECONDS)
-    try:
-        if token and args.field:
-            try:
-                resp = http_client.get(
-                    f"{gateway_url}/v1/board/cards/{card_id}",
-                    headers=headers,
-                    timeout=AUTHORIZE_TIMEOUT_SECONDS,
-                )
-                if resp.status_code == 200:
-                    data = resp.json()
-                    card_obj = data.get("card") if isinstance(data, dict) else None
-                    source_obj = card_obj if isinstance(card_obj, dict) else data
-                    if isinstance(source_obj, dict):
-                        val = source_obj.get(args.field)
-                        if isinstance(val, str) and val.strip():
-                            resolved = val.strip()
-            except Exception:
-                pass
-
-        if args.stage_plan_dir:
-            plan_dir = Path(args.stage_plan_dir)
-            plan_dir.mkdir(parents=True, exist_ok=True)
-            plan_out = plan_dir / "plan.json"
-            staged = False
-            if token:
-                try:
-                    resp = http_client.get(
-                        f"{gateway_url}/v1/board/cards/{card_id}/plan",
-                        headers=headers,
-                        timeout=AUTHORIZE_TIMEOUT_SECONDS,
-                    )
-                    if resp.status_code == 200 and resp.content:
-                        plan_out.write_bytes(resp.content)
-                        staged = True
-                except Exception:
-                    pass
-            if not staged and not plan_out.exists():
-                plan_out.write_text("{}\n", encoding="utf-8")
-
-        if args.stage_evidence_dir and token:
-            ev_dir = Path(args.stage_evidence_dir) / "evidence"
-            ev_dir.mkdir(parents=True, exist_ok=True)
-            for art_name in ("goal-evidence.md", "diff.html"):
-                try:
-                    resp = http_client.get(
-                        f"{gateway_url}/v1/board/cards/{card_id}/artifacts/{art_name}",
-                        headers=headers,
-                        timeout=AUTHORIZE_TIMEOUT_SECONDS,
-                    )
-                    if resp.status_code == 200:
-                        if "application/json" in (resp.headers.get("content-type") or "").lower():
-                            body = resp.json()
-                            content = body.get("content") if isinstance(body, dict) else None
-                            if isinstance(content, str):
-                                (ev_dir / art_name).write_text(content, encoding="utf-8")
-                        elif resp.content:
-                            (ev_dir / art_name).write_bytes(resp.content)
-                except Exception:
-                    pass
-        return resolved
-    finally:
-        if owned_client:
-            http_client.close()
-
-
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="board-stage",
@@ -1941,21 +1861,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_ideas.add_argument("--limit", type=int, default=10)
     p_ideas.add_argument("--gateway-url", default=None)
 
-    p_hitl = sub.add_parser(
-        "stage-hitl",
-        help="Fetch a card field and/or stage plan/evidence artifacts for Dagu human.task steps",
-    )
-    p_hitl.add_argument("--card-id", required=True)
-    p_hitl.add_argument(
-        "--field",
-        default=None,
-        choices=["plan_id", "build_commit_sha", "approval_id"],
-    )
-    p_hitl.add_argument("--default", default="")
-    p_hitl.add_argument("--stage-plan-dir", default=None)
-    p_hitl.add_argument("--stage-evidence-dir", default=None)
-    p_hitl.add_argument("--gateway-url", default=None)
-
     return parser
 
 
@@ -2007,10 +1912,6 @@ def main(
             text = cmd_list_ideas(args, env=effective_env, client=client)
             if text:
                 print(text)
-        elif args.subcommand == "stage-hitl":
-            val = cmd_stage_hitl(args, env=effective_env, client=client)
-            if args.field:
-                print(val)
         else:
             raise BoardStageError(f"Unknown subcommand: {args.subcommand}")
     except BoardStageError as exc:

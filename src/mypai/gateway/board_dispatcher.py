@@ -1,4 +1,4 @@
-"""JIT Work Board Dispatcher: stuck-card/staleness reconciliation + per-stage & pipeline dispatch."""
+"""JIT Work Board Dispatcher: stuck-card/staleness reconciliation + per-stage dispatch."""
 
 from __future__ import annotations
 
@@ -187,30 +187,6 @@ def _build_stage_params(
     if stage == "ship":
         if card.get("approval_id"):
             params["APPROVAL_ID"] = str(card["approval_id"])
-    return params
-
-
-def build_pipeline_params(card: dict[str, Any]) -> dict[str, str]:
-    """Build parameters for enqueuing root ``work-board-pipeline`` DAG."""
-    raw_scope = str(card.get("privacy_scope") or "private_required").strip()
-    scope: BoardPrivacyScope = "non_private" if raw_scope == "non_private" else "private_required"
-    routes = parse_stage_routes(card.get("stage_routes"), scope)
-    params: dict[str, str] = {
-        "CARD_ID": str(card["id"]),
-        "PRIVACY_SCOPE": scope,
-        "PLAN_LANE": routes.plan.lane,
-        "PLAN_RUNNER": routes.plan.runner,
-        "BUILD_LANE": routes.build.lane,
-        "BUILD_RUNNER": routes.build.runner,
-        "VERIFY_LANE": routes.verify.lane,
-        "VERIFY_RUNNER": routes.verify.runner,
-    }
-    if card.get("plan_id"):
-        params["PLAN_ID"] = str(card["plan_id"])
-    if card.get("build_commit_sha"):
-        params["BUILD_COMMIT_SHA"] = str(card["build_commit_sha"])
-    if card.get("approval_id"):
-        params["APPROVAL_ID"] = str(card["approval_id"])
     return params
 
 
@@ -419,73 +395,6 @@ class BoardDispatcher:
                 )
                 reconciled += 1
         return reconciled
-
-    async def dispatch_pipeline(self, card: dict[str, Any]) -> dict[str, Any] | None:
-        """Enqueue root ``work-board-pipeline`` (``dagRunId = wb-<uuidv7>``) for a promoted card."""
-        enqueue_dag = getattr(self._workflows, "enqueue_dag", None)
-        if not callable(enqueue_dag):
-            return None
-
-        card_id = str(card["id"])
-        raw_scope = str(card.get("privacy_scope") or "private_required").strip()
-        scope: BoardPrivacyScope = (
-            "non_private" if raw_scope == "non_private" else "private_required"
-        )
-        params = build_pipeline_params(card)
-        pre_run_id = f"wb-{generate_uuidv7()}"
-        labels = [
-            f"card_id={card_id}",
-            f"privacy_scope={scope}",
-            "pipeline=work-board-pipeline",
-        ]
-
-        enqueued = await enqueue_dag(
-            "work-board-pipeline",
-            params=params,
-            labels=labels,
-            dag_run_id=pre_run_id,
-        )
-        actual_run_id = (
-            str(enqueued.get("dagRunId") or pre_run_id)
-            if isinstance(enqueued, dict)
-            else pre_run_id
-        )
-        await self._db.update_board_card(
-            card_id,
-            {
-                "dagu_pipeline_run_id": actual_run_id,
-                "stage_started_at": datetime.now(timezone.utc),
-            },
-        )
-        await self._db.insert_board_event(
-            card_id=card_id,
-            actor="dispatcher",
-            event_type="pipeline_dispatched",
-            stage="plan",
-            payload={
-                "dag": "work-board-pipeline",
-                "dagu_pipeline_run_id": actual_run_id,
-                "privacy_scope": scope,
-            },
-        )
-        if self._event_bus is not None:
-            self._event_bus.publish(
-                "board",
-                {
-                    "action": "pipeline_dispatched",
-                    "card_id": card_id,
-                    "dag": "work-board-pipeline",
-                    "dagu_pipeline_run_id": actual_run_id,
-                    "privacy_scope": scope,
-                },
-            )
-        return {
-            "card_id": card_id,
-            "dag": "work-board-pipeline",
-            "dagu_pipeline_run_id": actual_run_id,
-            "privacy_scope": scope,
-            "params": params,
-        }
 
     async def _fetch_queue_totals(self) -> dict[str, int] | None:
         list_queues = getattr(self._workflows, "list_queues", None)

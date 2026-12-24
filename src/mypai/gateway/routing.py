@@ -117,6 +117,8 @@ def _resolve_decision_risk(
     if risk == "high":
         return "high"
     raw_meta_risk = str(metadata.get("risk_level") or "").strip().lower()
+    if raw_meta_risk == "high":
+        return "high"
     if raw_meta_risk == "low":
         return "low"
     return "normal"
@@ -408,11 +410,12 @@ class PrincipalRoutingEngine:
             origin_type=origin_type,
             caller_type=caller_type,
         )
+        decision_risk = _resolve_decision_risk(effective_risk, meta)
         decision_req = DecisionRequest(
             kind="approval",
             source=_normalize_decision_source(source, meta),
             origin_type=eff_origin,
-            risk_level=_resolve_decision_risk(effective_risk, meta),
+            risk_level=decision_risk,
             presence_state=derive_presence_state(self._presence),
             title=title,
             summary=summary,
@@ -428,7 +431,12 @@ class PrincipalRoutingEngine:
             if evaluation.policy_mode == "advisory":
                 meta["decision_advisory"] = verdict_dict
 
-            if evaluation.auto_resolved and delegated_to and effective_risk != "high":
+            if (
+                evaluation.auto_resolved
+                and delegated_to
+                and effective_risk != "high"
+                and decision_risk != "high"
+            ):
                 eff_urgency = resolve_approval_urgency(effective_risk, urgency)
                 if verdict.decision == "approve":
                     approval = await self._approvals.create_approval(
@@ -805,9 +813,13 @@ class PrincipalRoutingEngine:
                     "async_follow_up": False,
                 }
 
+        escalated_high_risk = verdict is not None and verdict.decision == "escalate_high_risk"
+        if escalated_high_risk:
+            eff_urgency = "urgent"
+
         target, reason = self._presence.resolve_interactive_target_with_reason(
             target_channel=target_channel,
-            high_risk=False,
+            high_risk=escalated_high_risk,
             urgency=eff_urgency,
             attention=self._cfg.attention,
         )

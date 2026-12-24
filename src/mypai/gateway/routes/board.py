@@ -186,12 +186,14 @@ async def serve_evidence_diff_html(
             )
         privacy_scope = str(card_rec["privacy_scope"])
 
+    resolved_card_id = str(pack.get("card_id") or card_id).strip()
     try:
         artifact_dir = validate_board_artifact_dir(
             pack.get("artifact_dir") or "",
             local_work_root=ctx.config.board.local_work_root,
             cloud_work_root=ctx.config.board.cloud_work_root,
             privacy_scope=privacy_scope,
+            card_id=resolved_card_id,
         )
         raw_diff_path = artifact_dir / "diff.html"
         if raw_diff_path.is_symlink():

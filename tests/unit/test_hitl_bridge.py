@@ -1,4 +1,4 @@
-"""Unit tests for the bidirectional Dagu v2.31.1 HITL Bridge (``HitlBridge``)."""
+"""Unit tests for the bidirectional Dagu v2.31.1 HITL Bridge (general workflows)."""
 
 from __future__ import annotations
 
@@ -9,8 +9,6 @@ from typing import Any
 import httpx
 import pytest
 
-from mypai.gateway.board import BoardService
-from mypai.gateway.board_schemas import BoardCardCreateRequest
 from mypai.gateway.config import BoardConfig, GatewayConfig
 from mypai.gateway.events import UiEventBus
 from mypai.gateway.hitl_bridge import HitlBridge
@@ -20,7 +18,6 @@ from mypai.http_clients import (
     DAGU_STATUS_SUCCESS,
     DAGU_STATUS_WAITING,
 )
-from tests.unit.test_board import InMemoryBoardDb
 
 
 @dataclass
@@ -53,23 +50,6 @@ class _StubDecisionEngine:
     async def evaluate(self, req: Any) -> _StubEval:
         self.requests.append(req)
         return self.evaluation
-
-    def to_validity_dict(self, evaluation: _StubEval) -> dict[str, Any]:
-        v = evaluation.verdict
-        raw = v.decision if v else "escalate_human"
-        mapped = (
-            "approve" if raw == "approve" else ("revise" if raw == "revise" else "needs_principal")
-        )
-        return {
-            "verdict": mapped,
-            "confidence": v.confidence if v else "low",
-            "reasoning": v.reason if v else "",
-            "checks": list(v.checks) if v else [],
-            "model": v.model if v else "",
-            "duration_ms": v.duration_ms if v else 0,
-            "shadow_mode": evaluation.policy_mode != "delegate",
-            "auto_approved": evaluation.auto_resolved,
-        }
 
 
 class _FakeHitlWorkflows:
@@ -179,77 +159,125 @@ class _FakeHitlWorkflows:
 class _FakeApprovals:
     def __init__(self) -> None:
         self.created: list[dict[str, Any]] = []
+        self.by_id: dict[str, dict[str, Any]] = {}
+        self.resolutions: list[dict[str, Any]] = []
 
     async def create_approval(self, **kwargs: Any) -> dict[str, Any]:
-        entry = {"id": f"AP-{len(self.created) + 1:04d}", **kwargs}
+        entry = {"id": f"AP-{len(self.created) + 1:04d}", "status": "pending", **kwargs}
         self.created.append(entry)
+        self.by_id[entry["id"]] = entry
         return entry
+
+    async def get_approval(self, approval_id: str) -> dict[str, Any] | None:
+        item = self.by_id.get(approval_id)
+        return dict(item) if item is not None else None
+
+    async def resolve_approval(
+        self,
+        approval_id: str,
+        *,
+        decision: str,
+        resolved_by: str,
+        note: str | None = None,
+    ) -> dict[str, Any] | None:
+        item = self.by_id.get(approval_id)
+        if item is None or item.get("status") != "pending":
+            return None
+        item["status"] = decision
+        item["resolved_by"] = resolved_by
+        item["note"] = note
+        rec = {
+            "approval_id": approval_id,
+            "decision": decision,
+            "resolved_by": resolved_by,
+            "note": note,
+        }
+        self.resolutions.append(rec)
+        return dict(item)
+
+
+class _FakeRouting:
+    def __init__(self, approvals: _FakeApprovals) -> None:
+        self.routed: list[dict[str, Any]] = []
+        self._approvals = approvals
+
+    async def route_approval(self, **kwargs: Any) -> dict[str, Any]:
+        self.routed.append(dict(kwargs))
+        return await self._approvals.create_approval(**kwargs)
 
 
 def _make_bridge(
     tmp_path: Path,
     *,
     decision_engine: Any = None,
-) -> tuple[HitlBridge, BoardService, InMemoryBoardDb, _FakeHitlWorkflows, _FakeApprovals]:
+    with_routing: bool = True,
+) -> tuple[HitlBridge, _FakeHitlWorkflows, _FakeApprovals, _FakeRouting | None]:
     cfg = GatewayConfig(
         board=BoardConfig(
             local_work_root=tmp_path / "local-work",
             cloud_work_root=tmp_path / "cloud-work",
         )
     )
-    db = InMemoryBoardDb()
     wf = _FakeHitlWorkflows()
     approvals = _FakeApprovals()
+    routing = _FakeRouting(approvals) if with_routing else None
     bus = UiEventBus()
-    board = BoardService(cfg, db, workflows=wf, event_bus=bus, decision_engine=decision_engine)
     bridge = HitlBridge(
         cfg,
         workflows=wf,
-        db=db,
-        board=board,
         approvals=approvals,
+        routing=routing,
         decision_engine=decision_engine,
         event_bus=bus,
     )
-    return bridge, board, db, wf, approvals
+    return bridge, wf, approvals, routing
 
 
 @pytest.mark.asyncio
-async def test_hitl_bridge_delegate_auto_completes_low_risk_plan_review(tmp_path: Path) -> None:
+async def test_hitl_bridge_ignores_work_board_stage_dags(tmp_path: Path) -> None:
+    """Path A: Work Board stage DAGs belong strictly to BoardDispatcher + BoardService."""
+    bridge, wf, approvals, routing = _make_bridge(tmp_path)
+    wf.waiting_runs = [
+        {"name": "plan-local", "dagRunId": "wb-plan-1", "status": DAGU_STATUS_WAITING},
+        {"name": "build-cloud", "dagRunId": "wb-build-1", "status": DAGU_STATUS_WAITING},
+    ]
+    wf.run_details[("plan-local", "wb-plan-1")] = {
+        "nodes": [
+            {
+                "step": {"id": "plan", "action": "human.task"},
+                "status": DAGU_STATUS_WAITING,
+            }
+        ]
+    }
+    res = await bridge.tick()
+    assert res == {"processed": 0, "auto_resolved": 0, "surfaced": 0, "reconciled": 0}
+    assert approvals.created == []
+    assert routing is not None and routing.routed == []
+
+
+@pytest.mark.asyncio
+async def test_hitl_bridge_delegate_auto_completes_and_pushes_back_general_dag(
+    tmp_path: Path,
+) -> None:
     engine = _StubDecisionEngine(
         _StubEval(
             policy_mode="delegate",
-            verdict=_StubVerdict(decision="approve", confidence="high", reason="Plan clean"),
+            verdict=_StubVerdict(decision="approve", confidence="high", reason="Smoke approved"),
             auto_resolved=True,
         )
     )
-    bridge, board, db, wf, _approvals = _make_bridge(tmp_path, decision_engine=engine)
-    card = await board.create_card(
-        BoardCardCreateRequest(
-            title="Low risk task", description="desc", risk_level="low", status="backlog"
-        )
-    )
-    await db.update_board_card(
-        card["id"],
-        {
-            "status": "planned",
-            "plan_id": "PL-1",
-            "plan_approved": False,
-            "dagu_pipeline_run_id": "wb-pipe-1",
-        },
-    )
+    bridge, wf, _approvals, _routing = _make_bridge(tmp_path, decision_engine=engine)
     wf.waiting_runs = [
-        {"name": "work-board-pipeline", "dagRunId": "wb-pipe-1", "status": DAGU_STATUS_WAITING}
+        {"name": "hitl-smoke", "dagRunId": "smoke-ok", "status": DAGU_STATUS_WAITING}
     ]
-    wf.run_details[("work-board-pipeline", "wb-pipe-1")] = {
-        "dagRunId": "wb-pipe-1",
-        "params": f"CARD_ID={card['id']}",
+    wf.run_details[("hitl-smoke", "smoke-ok")] = {
+        "dagRunId": "smoke-ok",
         "nodes": [
             {
-                "step": {"id": "plan_review", "name": "plan_review", "action": "human.task"},
+                "step": {"id": "review_draft", "name": "review_draft", "action": "human.task"},
                 "status": DAGU_STATUS_WAITING,
                 "statusLabel": "waiting",
-                "humanTask": {"iteration": 1, "prompt": "Review plan"},
+                "humanTask": {"iteration": 1, "prompt": "Review draft"},
             }
         ],
     }
@@ -257,62 +285,50 @@ async def test_hitl_bridge_delegate_auto_completes_low_risk_plan_review(tmp_path
     res = await bridge.tick()
     assert res["auto_resolved"] == 1
     assert wf.calls[0][0] == "complete_human_task"
-    assert wf.calls[0][1]["step_id"] == "plan_review"
+    assert wf.calls[0][1]["name"] == "hitl-smoke"
+    assert wf.calls[0][1]["step_id"] == "review_draft"
     assert wf.calls[0][1]["inputs"]["approved"] is True
-    updated = await board.get_card(card["id"])
-    assert updated["plan_approved"] is True
+    assert engine.requests[0].kind == "dagu_hitl"
+    assert engine.requests[0].origin_type == "workflow"
 
-
-@pytest.mark.asyncio
-async def test_hitl_bridge_delegate_revise_pushes_back_with_expected_iteration(
-    tmp_path: Path,
-) -> None:
-    engine = _StubDecisionEngine(
-        _StubEval(
-            policy_mode="delegate",
-            verdict=_StubVerdict(
-                decision="revise",
-                confidence="high",
-                reason="Missing rollback step",
-                inputs={"feedback": "Add rollback step"},
-            ),
-            auto_resolved=True,
-        )
+    # Delegate revise pushes back with optimistic expected_iteration
+    engine.evaluation = _StubEval(
+        policy_mode="delegate",
+        verdict=_StubVerdict(
+            decision="revise",
+            confidence="high",
+            reason="Missing section",
+            inputs={"feedback": "Add summary"},
+        ),
+        auto_resolved=True,
     )
-    bridge, board, db, wf, _approvals = _make_bridge(tmp_path, decision_engine=engine)
-    card = await board.create_card(
-        BoardCardCreateRequest(
-            title="Revise plan", description="desc", risk_level="low", status="backlog"
-        )
-    )
-    await db.update_board_card(card["id"], {"dagu_pipeline_run_id": "wb-pipe-rev"})
+    wf.calls.clear()
     wf.waiting_runs = [
-        {"name": "work-board-pipeline", "dagRunId": "wb-pipe-rev", "status": DAGU_STATUS_WAITING}
+        {"name": "hitl-smoke", "dagRunId": "smoke-rev", "status": DAGU_STATUS_WAITING}
     ]
-    wf.run_details[("work-board-pipeline", "wb-pipe-rev")] = {
-        "dagRunId": "wb-pipe-rev",
+    wf.run_details[("hitl-smoke", "smoke-rev")] = {
+        "dagRunId": "smoke-rev",
         "nodes": [
             {
-                "step": {"id": "plan_review", "name": "plan_review", "action": "human.task"},
+                "step": {"id": "review_draft", "name": "review_draft", "action": "human.task"},
                 "status": DAGU_STATUS_WAITING,
-                "humanTask": {"iteration": 3, "prompt": "Review plan"},
+                "humanTask": {"iteration": 3, "prompt": "Review draft"},
             }
         ],
     }
 
-    res = await bridge.tick()
-    assert res["auto_resolved"] == 1
+    res2 = await bridge.tick()
+    assert res2["auto_resolved"] == 1
     assert wf.calls[0][0] == "push_back_human_task"
     assert wf.calls[0][1]["expected_iteration"] == 3
-    assert wf.calls[0][1]["inputs"]["PLAN_FEEDBACK"] == "Add rollback step"
+    assert wf.calls[0][1]["inputs"]["feedback"] == "Add summary"
 
 
 @pytest.mark.asyncio
-async def test_hitl_bridge_high_risk_floor_never_auto_resolves_and_attaches_advisory(
+async def test_hitl_bridge_high_risk_floor_routes_through_routing_engine(
     tmp_path: Path,
 ) -> None:
-    # Even if a misconfigured engine returns policy_mode="delegate" + auto_resolved=True on high risk,
-    # HitlBridge MUST enforce the hard safety floor and surface to human!
+    """High-risk general DAG step NEVER auto-resolves and routes via PrincipalRoutingEngine (P3-1)."""
     engine = _StubDecisionEngine(
         _StubEval(
             policy_mode="delegate",
@@ -320,26 +336,20 @@ async def test_hitl_bridge_high_risk_floor_never_auto_resolves_and_attaches_advi
             auto_resolved=True,
         )
     )
-    bridge, board, db, wf, _approvals = _make_bridge(tmp_path, decision_engine=engine)
-    card = await board.create_card(
-        BoardCardCreateRequest(
-            title="High risk card", description="desc", risk_level="high", status="backlog"
-        )
+    bridge, wf, approvals, routing = _make_bridge(
+        tmp_path, decision_engine=engine, with_routing=True
     )
-    await db.update_board_card(
-        card["id"], {"status": "planned", "plan_id": "PL-hi", "dagu_pipeline_run_id": "wb-hi-1"}
-    )
-    wf.waiting_runs = [
-        {"name": "work-board-pipeline", "dagRunId": "wb-hi-1", "status": DAGU_STATUS_WAITING}
-    ]
-    wf.run_details[("work-board-pipeline", "wb-hi-1")] = {
-        "dagRunId": "wb-hi-1",
+    assert routing is not None
+    wf.waiting_runs = [{"name": "release-dag", "dagRunId": "rel-1", "status": DAGU_STATUS_WAITING}]
+    wf.run_details[("release-dag", "rel-1")] = {
+        "dagRunId": "rel-1",
+        "params": "RISK_LEVEL=high",
         "nodes": [
             {
-                "step": {"id": "plan_review", "name": "plan_review", "action": "human.task"},
+                "step": {"id": "deploy_gate", "name": "deploy_gate", "action": "human.task"},
                 "status": DAGU_STATUS_WAITING,
                 "attemptId": "att-hi-1",
-                "humanTask": {"iteration": 0, "prompt": "High risk plan"},
+                "humanTask": {"iteration": 0, "prompt": "Deploy to prod?"},
             }
         ],
     }
@@ -348,11 +358,12 @@ async def test_hitl_bridge_high_risk_floor_never_auto_resolves_and_attaches_advi
     assert res["auto_resolved"] == 0
     assert res["surfaced"] == 1
     assert wf.calls == []
-
-    updated = await board.get_card(card["id"])
-    assert updated["dagu_hitl_step"] == "plan_review"
-    assert updated["dagu_hitl_attempt_id"] == "att-hi-1"
-    assert updated["metadata"]["hitl_advisory"]["reason"] == "Advisory ok"
+    assert len(routing.routed) == 1
+    assert routing.routed[0]["risk"] == "high"
+    assert routing.routed[0]["origin_type"] == "workflow"
+    assert routing.routed[0]["callback_url"] == "dagu://release-dag/rel-1/deploy_gate"
+    assert routing.routed[0]["metadata"]["advisory"]["reason"] == "Advisory ok"
+    assert len(approvals.created) == 1
 
     # Re-polling the same waiting attempt does NOT duplicate processing
     res2 = await bridge.tick()
@@ -360,10 +371,12 @@ async def test_hitl_bridge_high_risk_floor_never_auto_resolves_and_attaches_advi
 
 
 @pytest.mark.asyncio
-async def test_hitl_bridge_general_dag_surfaces_in_attention_and_handles_409_conflict(
-    tmp_path: Path,
-) -> None:
-    bridge, _board, _db, wf, approvals = _make_bridge(tmp_path, decision_engine=None)
+async def test_hitl_bridge_fallback_to_approvals_and_409_conflict(tmp_path: Path) -> None:
+    """When routing is None, falls back to approvals.create_approval and handles 409 conflict."""
+    bridge, wf, approvals, routing = _make_bridge(
+        tmp_path, decision_engine=None, with_routing=False
+    )
+    assert routing is None
     wf.waiting_runs = [{"name": "hitl-smoke", "dagRunId": "smoke-1", "status": DAGU_STATUS_WAITING}]
     wf.run_details[("hitl-smoke", "smoke-1")] = {
         "dagRunId": "smoke-1",
@@ -419,100 +432,66 @@ async def test_hitl_bridge_general_dag_surfaces_in_attention_and_handles_409_con
 
 
 @pytest.mark.asyncio
-async def test_hitl_bridge_reconciles_direct_dagu_ui_decisions_into_board_cards(
+async def test_hitl_bridge_reconciles_external_dagu_ui_decisions_into_approvals(
     tmp_path: Path,
 ) -> None:
-    bridge, board, db, wf, _approvals = _make_bridge(tmp_path, decision_engine=None)
+    """Direct Dagu UI approve/reject/push-back reconciles pending Gateway approvals cleanly."""
+    bridge, wf, approvals, _routing = _make_bridge(tmp_path, decision_engine=None)
 
-    # Card 1: plan_review approved directly in Dagu UI
-    c1 = await board.create_card(
-        BoardCardCreateRequest(
-            title="Direct UI approve", description="d", risk_level="high", status="backlog"
-        )
-    )
-    await db.update_board_card(
-        c1["id"],
-        {
-            "status": "planned",
-            "plan_id": "PL-ui-1",
-            "plan_approved": False,
-            "dagu_pipeline_run_id": "wb-ui-1",
-            "dagu_hitl_step": "plan_review",
-            "dagu_hitl_attempt_id": "att-1",
-        },
-    )
-    # Card 2: ship_review rejected directly in Dagu UI
-    c2 = await board.create_card(
-        BoardCardCreateRequest(
-            title="Direct UI reject", description="d", risk_level="low", status="backlog"
-        )
-    )
-    await db.update_board_card(
-        c2["id"],
-        {
-            "status": "review",
-            "dagu_pipeline_run_id": "wb-ui-2",
-            "dagu_hitl_step": "ship_review",
-            "dagu_hitl_attempt_id": "att-2",
-        },
-    )
-    # Card 3: plan_review pushed back directly in Dagu UI
-    c3 = await board.create_card(
-        BoardCardCreateRequest(
-            title="Direct UI pushback", description="d", risk_level="high", status="backlog"
-        )
-    )
-    await db.update_board_card(
-        c3["id"],
-        {
-            "status": "planned",
-            "plan_id": "PL-ui-3",
-            "plan_approved": False,
-            "dagu_pipeline_run_id": "wb-ui-3",
-            "dagu_hitl_step": "plan_review",
-            "dagu_hitl_attempt_id": "att-3",
-        },
-    )
+    wf.waiting_runs = [
+        {"name": "hitl-smoke", "dagRunId": "ui-1", "status": DAGU_STATUS_WAITING},
+        {"name": "hitl-smoke", "dagRunId": "ui-2", "status": DAGU_STATUS_WAITING},
+        {"name": "hitl-smoke", "dagRunId": "ui-3", "status": DAGU_STATUS_WAITING},
+    ]
+    for run_id in ("ui-1", "ui-2", "ui-3"):
+        wf.run_details[("hitl-smoke", run_id)] = {
+            "dagRunId": run_id,
+            "nodes": [
+                {
+                    "step": {"id": "review_draft", "action": "human.task"},
+                    "status": DAGU_STATUS_WAITING,
+                    "attemptId": f"att-{run_id}",
+                }
+            ],
+        }
 
-    wf.waiting_runs = []  # None are waiting anymore!
-    wf.run_details[("work-board-pipeline", "wb-ui-1")] = {
+    first = await bridge.tick()
+    assert first["surfaced"] == 3
+    assert len(approvals.created) == 3
+
+    # All 3 resolved directly in Dagu Web UI: succeeded, rejected, rewound/running
+    wf.waiting_runs = []
+    wf.run_details[("hitl-smoke", "ui-1")] = {
         "nodes": [
             {
-                "step": {"id": "plan_review"},
+                "step": {"id": "review_draft"},
                 "status": DAGU_STATUS_SUCCESS,
                 "statusLabel": "succeeded",
             }
         ]
     }
-    wf.run_details[("work-board-pipeline", "wb-ui-2")] = {
+    wf.run_details[("hitl-smoke", "ui-2")] = {
         "nodes": [
             {
-                "step": {"id": "ship_review"},
+                "step": {"id": "review_draft"},
                 "status": DAGU_STATUS_REJECTED,
                 "statusLabel": "rejected",
             }
         ]
     }
-    wf.run_details[("work-board-pipeline", "wb-ui-3")] = {
+    wf.run_details[("hitl-smoke", "ui-3")] = {
         "nodes": [
-            {"step": {"id": "plan_review"}, "status": DAGU_STATUS_RUNNING, "statusLabel": "running"}
+            {
+                "step": {"id": "review_draft"},
+                "status": DAGU_STATUS_RUNNING,
+                "statusLabel": "running",
+            }
         ]
     }
 
-    res = await bridge.tick()
-    assert res["reconciled"] == 3
-    assert wf.calls == []  # Never double-posts back to Dagu!
-
-    after1 = await board.get_card(c1["id"])
-    assert after1["plan_approved"] is True
-    assert after1["dagu_hitl_step"] is None
-
-    after2 = await board.get_card(c2["id"])
-    assert after2["status"] == "parked"
-    assert after2["park_reason"] == "paused-in-review"
-    assert after2["dagu_hitl_step"] is None
-
-    after3 = await board.get_card(c3["id"])
-    assert after3["status"] == "backlog"
-    assert after3["dagu_hitl_step"] is None
-    assert (await board.list_events(c3["id"]))[0]["event_type"] == "hitl_pushed_back_external"
+    second = await bridge.tick()
+    assert second["reconciled"] == 3
+    assert wf.calls == []  # Never double-posts back to Dagu
+    decisions = [r["decision"] for r in approvals.resolutions]
+    assert decisions == ["approved", "denied", "cancelled"]
+    assert all(r["resolved_by"] == "dagu:ui" for r in approvals.resolutions)

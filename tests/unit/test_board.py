@@ -2,22 +2,28 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, cast
 
-import httpx
 import pytest
 
 from mypai.gateway.board import (
     BoardAmbiguousHandleError,
     BoardConflictError,
+    BoardError,
     BoardForbiddenError,
     BoardNotFoundError,
     BoardService,
+    validate_board_artifact_dir,
 )
-from mypai.gateway.board_db import BoardDbProtocol
+from mypai.gateway.board_db import (
+    BoardDbProtocol,
+    BoardMergeConflictError,
+    validate_and_compute_board_merge,
+)
 from mypai.gateway.board_schemas import (
     BoardAuthorizeStageRequest,
     BoardCardCreateRequest,
@@ -45,6 +51,8 @@ class InMemoryBoardDb:
         self.events: list[dict[str, Any]] = []
         self._event_seq = 0
         self.gateway_events: list[dict[str, Any]] = []
+        self._merge_lock = asyncio.Lock()
+        self.before_merge_hook: Any = None
 
     async def ping(self) -> bool:
         return True
@@ -131,23 +139,36 @@ class InMemoryBoardDb:
         *,
         source_id: str,
         target_id: str,
-        target_updates: dict[str, Any],
         actor: str,
-        event_payload: dict[str, Any],
-    ) -> dict[str, Any] | None:
-        target = self.cards.get(target_id)
-        if target is None or source_id not in self.cards:
-            return None
-        target.update(target_updates)
-        target["updated_at"] = datetime.now(timezone.utc)
-        await self.insert_board_event(
-            card_id=target_id,
-            actor=actor,
-            event_type="card_merged",
-            payload=event_payload,
-        )
-        self.cards.pop(source_id, None)
-        return dict(target)
+    ) -> dict[str, Any]:
+        if callable(self.before_merge_hook):
+            await self.before_merge_hook(source_id, target_id)
+        async with self._merge_lock:
+            if source_id == target_id:
+                raise BoardMergeConflictError(f"Cannot merge card {source_id} into itself")
+            source = self.cards.get(source_id)
+            target = self.cards.get(target_id)
+            if source is None:
+                raise BoardMergeConflictError(
+                    f"Source card {source_id} no longer exists (concurrently merged or deleted)"
+                )
+            if target is None:
+                raise BoardMergeConflictError(
+                    f"Target card {target_id} no longer exists (concurrently merged or deleted)"
+                )
+            target_updates, event_payload = validate_and_compute_board_merge(source, target)
+            removed = self.cards.pop(source_id, None)
+            if removed is None:
+                raise BoardMergeConflictError(f"Source card {source_id} already removed")
+            target.update(target_updates)
+            target["updated_at"] = datetime.now(timezone.utc)
+            await self.insert_board_event(
+                card_id=target_id,
+                actor=actor,
+                event_type="card_merged",
+                payload=event_payload,
+            )
+            return dict(target)
 
     async def get_board_card(self, card_id: str) -> dict[str, Any] | None:
         row = self.cards.get(card_id)
@@ -1315,6 +1336,186 @@ async def test_atomic_same_lane_merge_and_409_privacy_guard(tmp_path: Path) -> N
 
 
 @pytest.mark.asyncio
+async def test_merge_cards_toctou_concurrent_privacy_downgrade_and_double_merge(
+    tmp_path: Path,
+) -> None:
+    """P1-2 regression: in-lock validation blocks concurrent privacy downgrade & double-merge."""
+    board, db, _informs, _wakes = _make_board(tmp_path, use_default_engine=False)
+
+    # 1. Concurrent privacy downgrade between unlocked handle resolution and atomic lock acquisition
+    priv_src = await board.create_card(
+        BoardCardCreateRequest(
+            title="Private Source",
+            description="SECRET_CONTENT",
+            privacy_scope="private_required",
+            status="ideas",
+        )
+    )
+    priv_tgt = await board.create_card(
+        BoardCardCreateRequest(
+            title="Private Target",
+            description="Original target desc",
+            privacy_scope="private_required",
+            status="ideas",
+        )
+    )
+
+    async def _downgrade_target(_src_id: str, tgt_id: str) -> None:
+        db.cards[tgt_id]["privacy_scope"] = "non_private"
+
+    db.before_merge_hook = _downgrade_target
+    with pytest.raises(BoardConflictError, match="privacy boundary") as exc:
+        await board.merge_cards(priv_src["id"], priv_tgt["id"])
+    assert exc.value.status_code == 409
+
+    # Neither card was corrupted or deleted!
+    assert (await board.get_card(priv_src["id"]))["description"] == "SECRET_CONTENT"
+    tgt_after = await board.get_card(priv_tgt["id"])
+    assert tgt_after["description"] == "Original target desc"
+    assert tgt_after["merged_from_ids"] == []
+
+    # 2. Concurrent double-merge of the same source A into two targets (A -> B and A -> C)
+    db.before_merge_hook = None
+    card_a = await board.create_card(
+        BoardCardCreateRequest(
+            title="Shared Source A",
+            description="Payload A",
+            privacy_scope="non_private",
+            status="ideas",
+        )
+    )
+    card_b = await board.create_card(
+        BoardCardCreateRequest(
+            title="Target B",
+            description="Desc B",
+            privacy_scope="non_private",
+            status="ideas",
+        )
+    )
+    card_c = await board.create_card(
+        BoardCardCreateRequest(
+            title="Target C",
+            description="Desc C",
+            privacy_scope="non_private",
+            status="ideas",
+        )
+    )
+
+    async def _yield_hook(_src_id: str, _tgt_id: str) -> None:
+        await asyncio.sleep(0)
+
+    db.before_merge_hook = _yield_hook
+    results = await asyncio.gather(
+        board.merge_cards(card_a["id"], card_b["id"]),
+        board.merge_cards(card_a["id"], card_c["id"]),
+        return_exceptions=True,
+    )
+    successes = [r for r in results if isinstance(r, dict)]
+    conflicts = [r for r in results if isinstance(r, BoardConflictError)]
+    assert len(successes) == 1
+    assert len(conflicts) == 1
+    assert conflicts[0].status_code == 409
+
+    # Source A deleted; exactly one target absorbed A
+    with pytest.raises(BoardNotFoundError):
+        await board.get_card(card_a["id"])
+    b_after = await board.get_card(card_b["id"])
+    c_after = await board.get_card(card_c["id"])
+    assert (card_a["id"] in b_after["merged_from_ids"]) ^ (
+        card_a["id"] in c_after["merged_from_ids"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_validate_board_artifact_dir_rejects_cross_card_and_intermediate_symlink(
+    tmp_path: Path,
+) -> None:
+    """P2-1 regression: artifact_dir must stay inside the specific card work_root with zero symlinks."""
+    local_root = tmp_path / "local-work"
+    cloud_root = tmp_path / "cloud-work"
+    card_a_root = cloud_root / "WK-CARD-A"
+    card_b_ev = cloud_root / "WK-CARD-B" / "evidence" / "1"
+    card_b_ev.mkdir(parents=True)
+    (card_a_root / "evidence" / "1").mkdir(parents=True)
+
+    # Valid path inside card A's own work_root succeeds
+    ok = validate_board_artifact_dir(
+        card_a_root / "evidence" / "1",
+        local_work_root=local_root,
+        cloud_work_root=cloud_root,
+        privacy_scope="non_private",
+        card_work_root=card_a_root,
+    )
+    assert ok == (card_a_root / "evidence" / "1").resolve()
+
+    # Cross-card artifact_dir (card A referencing card B's evidence dir) rejected
+    with pytest.raises(ValueError, match="escapes"):
+        validate_board_artifact_dir(
+            card_b_ev,
+            local_work_root=local_root,
+            cloud_work_root=cloud_root,
+            privacy_scope="non_private",
+            card_work_root=card_a_root,
+        )
+    with pytest.raises(ValueError, match="escapes"):
+        validate_board_artifact_dir(
+            card_b_ev,
+            local_work_root=local_root,
+            cloud_work_root=cloud_root,
+            privacy_scope="non_private",
+            card_id="WK-CARD-A",
+        )
+
+    # Intermediate directory symlink (card_c/evidence -> card_b/evidence, leaf '1' is NOT a symlink)
+    card_c_root = cloud_root / "WK-CARD-C"
+    card_c_root.mkdir(parents=True)
+    (card_c_root / "evidence").symlink_to(cloud_root / "WK-CARD-B" / "evidence")
+    with pytest.raises(ValueError, match="symlink"):
+        validate_board_artifact_dir(
+            card_c_root / "evidence" / "1",
+            local_work_root=local_root,
+            cloud_work_root=cloud_root,
+            privacy_scope="non_private",
+            card_work_root=card_c_root,
+        )
+
+    # Verify complete_stage("verify") enforces per-card containment with HTTP 400
+    board, db, _informs, _wakes = _make_board(tmp_path, use_default_engine=False)
+    c1 = await board.create_card(
+        BoardCardCreateRequest(
+            title="Card 1", description="d", privacy_scope="non_private", status="backlog"
+        )
+    )
+    c2 = await board.create_card(
+        BoardCardCreateRequest(
+            title="Card 2", description="d", privacy_scope="non_private", status="backlog"
+        )
+    )
+    c2_ev = tmp_path / "cloud-work" / c2["id"] / "evidence" / "1"
+    c2_ev.mkdir(parents=True)
+    await db.update_board_card(
+        c1["id"],
+        {"status": "verifying", "active_dagu_run_id": "wb-v-cross", "plan_id": "PL-1"},
+    )
+    with pytest.raises(BoardError) as exc_cross:
+        await board.complete_stage(
+            c1["id"],
+            BoardStageCompleteRequest(
+                stage="verify",
+                lane="CLOUD",
+                dagu_run_id="wb-v-cross",
+                outcome="ok",
+                artifacts={
+                    "artifact_dir": str(c2_ev),
+                    "goal_status": "pass",
+                    "test_status": "pass",
+                },
+            ),
+        )
+    assert exc_cross.value.status_code == 400
+
+
+@pytest.mark.asyncio
 async def test_plan_artifact_symlink_containment_and_readonly_run_viewer(tmp_path: Path) -> None:
     class _FakeRunWf:
         async def get_dag_run(self, name: str, run_id: str) -> dict[str, Any]:
@@ -1412,32 +1613,7 @@ async def test_plan_artifact_symlink_containment_and_readonly_run_viewer(tmp_pat
 
 @pytest.mark.asyncio
 async def test_plan_stage_request_changes_and_signal_board_commands(tmp_path: Path) -> None:
-    pushed: list[dict[str, Any]] = []
-
-    class _HitlWf:
-        async def push_back_human_task(
-            self,
-            name: str,
-            run_id: str,
-            step_id: str,
-            *,
-            inputs: dict[str, Any] | None = None,
-            expected_iteration: int | None = None,
-        ) -> httpx.Response:
-            pushed.append(
-                {
-                    "name": name,
-                    "run_id": run_id,
-                    "step_id": step_id,
-                    "inputs": inputs,
-                    "expected_iteration": expected_iteration,
-                }
-            )
-            return httpx.Response(200, text="ok")
-
-    board, db, _informs, _wakes = _make_board(
-        tmp_path, use_default_engine=False, workflows=_HitlWf()
-    )
+    board, db, _informs, _wakes = _make_board(tmp_path, use_default_engine=False)
     c1 = await board.create_card(
         BoardCardCreateRequest(
             title="Plan review card", description="d", risk_level="high", status="backlog"
@@ -1449,25 +1625,19 @@ async def test_plan_stage_request_changes_and_signal_board_commands(tmp_path: Pa
             "status": "planned",
             "plan_id": "PL-pr-1",
             "plan_approved": False,
-            "dagu_pipeline_run_id": "wb-pipe-9",
-            "dagu_hitl_step": "plan_review",
-            "dagu_hitl_attempt_id": "att-9",
-            "metadata": {"dagu_hitl_iteration": 2},
         },
     )
 
-    # Plan-stage request_changes pushes back to Dagu and rewinds to backlog
+    # Plan-stage request_changes records structured revision and rewinds to backlog
     updated = await board.request_changes(
         c1["id"],
         BoardRequestChangesRequest(feedback="Split migration into two steps"),
     )
     assert updated["status"] == "backlog"
     assert updated["plan_approved"] is False
-    assert updated["dagu_hitl_step"] is None
-    assert len(pushed) == 1
-    assert pushed[0]["step_id"] == "plan_review"
-    assert pushed[0]["expected_iteration"] == 2
-    assert pushed[0]["inputs"]["PLAN_FEEDBACK"] == "Split migration into two steps"
+    assert updated["revision_count"] == 1
+    assert updated["revisions_json"][0]["target_stage"] == "plan"
+    assert updated["revisions_json"][0]["feedback"] == "Split migration into two steps"
 
     # Signal slash commands: /board merge & /board changes (plan stage)
     sent_msgs: list[str] = []

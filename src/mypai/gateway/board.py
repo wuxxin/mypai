@@ -15,11 +15,14 @@ from urllib.parse import quote
 
 from pydantic import BaseModel, Field
 
-from mypai.gateway.board_db import BoardDbProtocol
+from mypai.gateway.board_db import (
+    BoardDbProtocol,
+    BoardMergeConflictError,
+    validate_and_compute_board_merge,
+)
 from mypai.gateway.board_schemas import (
     DEFAULT_RUNNER_BY_LANE,
     ERROR_CLASSES,
-    MERGEABLE_LANES,
     STAGE_EXPECTED_STATUS,
     BoardAuthorizeStageRequest,
     BoardCardCreateRequest,
@@ -47,7 +50,6 @@ from mypai.gateway.board_schemas import (
     default_stage_routes,
     parse_revisions_json,
     parse_stage_routes,
-    parse_string_list_json,
     resolve_card_work_root_for_scope,
     serialize_board_card,
     serialize_board_event,
@@ -158,15 +160,6 @@ def evaluation_to_validity_dict(
         "shadow_mode": policy_mode != "delegate",
         "auto_approved": auto_resolved,
     }
-
-
-def _effective_merge_lane(card: dict[str, Any]) -> str:
-    """Resolve a card's merge lane ('ideas' | 'blocked' | 'someday' | other)."""
-    status = str(card.get("status") or "").strip().lower()
-    if status == "parked":
-        reason = str(card.get("park_reason") or "").strip().lower()
-        return reason or "parked"
-    return status
 
 
 def _validate_no_symlinks_under(base_dir: Path, target: Path) -> Path:
@@ -302,18 +295,39 @@ def _iso_utc_now() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+def _walk_no_symlinks(base_dir: Path, raw_path: Path, *, label: str) -> Path:
+    """Verify *base_dir* and every path component down to *raw_path* are symlink-free."""
+    if base_dir.is_symlink():
+        raise ValueError(f"Symlinked work root rejected: {base_dir}")
+    resolved_base = base_dir.resolve()
+    rel = raw_path.relative_to(base_dir)
+    cursor = base_dir
+    for part in rel.parts:
+        if part in ("", ".", ".."):
+            raise ValueError(f"artifact_dir contains forbidden path segment: {label!r}")
+        cursor = cursor / part
+        if cursor.is_symlink():
+            raise ValueError(f"artifact_dir contains symlink component {part!r}: {label!r}")
+    resolved = raw_path.resolve()
+    if resolved == resolved_base or not resolved.is_relative_to(resolved_base):
+        raise ValueError(f"artifact_dir {str(resolved)!r} escapes allowed work root")
+    return resolved
+
+
 def validate_board_artifact_dir(
     artifact_dir: str | Path,
     *,
     local_work_root: Path,
     cloud_work_root: Path,
     privacy_scope: str | None = None,
+    card_id: str | None = None,
+    card_work_root: Path | None = None,
 ) -> Path:
-    """Validate that *artifact_dir* is strictly contained inside the allowed Work Board root(s).
+    """Validate that *artifact_dir* is symlink-free and strictly inside the card's work root.
 
-    Rejects empty strings, NUL bytes, relative paths, symlinks, traversal outside
-    ``local_work_root.resolve()`` (for ``private_required``) or ``cloud_work_root.resolve()``
-    (for ``non_private``), or either configured root when ``privacy_scope`` is unspecified.
+    Rejects empty strings, NUL bytes, relative paths, ``..`` segments, any symlink on the root
+    or any intermediate/leaf directory component, and traversal outside ``card_work_root`` (or
+    the scoped card root derived from ``card_id``, or the scoped work root when unspecified).
     """
     raw_str = str(artifact_dir)
     if "\x00" in raw_str:
@@ -325,32 +339,71 @@ def validate_board_artifact_dir(
     raw_path = Path(cleaned)
     if not raw_path.is_absolute():
         raise ValueError(f"artifact_dir must be an absolute path: {cleaned!r}")
+    if ".." in raw_path.parts:
+        raise ValueError(f"artifact_dir must not contain '..' segments: {cleaned!r}")
     if raw_path.is_symlink():
         raise ValueError(f"artifact_dir must not be a symlink: {cleaned!r}")
 
     try:
-        resolved = raw_path.resolve()
-        local_root = local_work_root.expanduser().resolve()
-        cloud_root = cloud_work_root.expanduser().resolve()
+        local_base = local_work_root.expanduser()
+        cloud_base = cloud_work_root.expanduser()
+        local_root = local_base.resolve()
+        cloud_root = cloud_base.resolve()
     except OSError as exc:
         raise ValueError(f"Invalid artifact_dir {cleaned!r}: {exc}") from exc
 
     if privacy_scope == "private_required":
-        allowed_roots: tuple[Path, ...] = (local_root,)
+        scope_bases: tuple[tuple[Path, Path], ...] = ((local_base, local_root),)
     elif privacy_scope == "non_private":
-        allowed_roots = (cloud_root,)
+        scope_bases = ((cloud_base, cloud_root),)
     elif privacy_scope is None or privacy_scope == "":
-        allowed_roots = (local_root, cloud_root)
+        scope_bases = ((local_base, local_root), (cloud_base, cloud_root))
     else:
         raise ValueError(f"Unsupported privacy_scope: {privacy_scope!r}")
 
-    for root in allowed_roots:
-        if resolved != root and resolved.is_relative_to(root):
-            return resolved
+    allowed_roots: list[tuple[Path, Path]] = []
+    if card_work_root is not None:
+        cwr_exp = card_work_root.expanduser()
+        if cwr_exp.is_symlink():
+            raise ValueError(f"Symlinked card_work_root rejected: {cwr_exp}")
+        try:
+            cwr_resolved = cwr_exp.resolve()
+        except OSError as exc:
+            raise ValueError(f"Invalid card_work_root {cwr_exp}: {exc}") from exc
+        if not any(
+            cwr_resolved != s_res and cwr_resolved.is_relative_to(s_res) for _, s_res in scope_bases
+        ):
+            raise ValueError(
+                f"card_work_root {str(cwr_resolved)!r} escapes allowed work root for scope "
+                f"{privacy_scope or 'local/cloud'!r}"
+            )
+        allowed_roots.append((cwr_exp, cwr_resolved))
+    elif card_id is not None and card_id.strip():
+        clean_card = card_id.strip()
+        if (
+            "\x00" in clean_card
+            or "/" in clean_card
+            or "\\" in clean_card
+            or clean_card in (".", "..")
+        ):
+            raise ValueError(f"Invalid card_id for artifact containment: {card_id!r}")
+        for s_base, s_res in scope_bases:
+            card_base = s_base / clean_card
+            if card_base.is_symlink():
+                raise ValueError(f"Symlinked card work root rejected: {card_base}")
+            allowed_roots.append((card_base, s_res / clean_card))
+    else:
+        allowed_roots.extend(scope_bases)
+
+    for root_raw, root_resolved in allowed_roots:
+        if raw_path.is_relative_to(root_raw):
+            return _walk_no_symlinks(root_raw, raw_path, label=cleaned)
+        if raw_path.is_relative_to(root_resolved):
+            return _walk_no_symlinks(root_resolved, raw_path, label=cleaned)
 
     scope_label = privacy_scope or "local/cloud"
     raise ValueError(
-        f"artifact_dir {str(resolved)!r} escapes allowed work root for scope {scope_label!r}"
+        f"artifact_dir {cleaned!r} escapes allowed work root for scope {scope_label!r}"
     )
 
 
@@ -1030,77 +1083,11 @@ class BoardService:
         self._wake_dispatcher()
         return serialize_board_card(updated)
 
-    async def _forward_hitl_complete(
-        self,
-        row: dict[str, Any],
-        *,
-        inputs: dict[str, Any],
-    ) -> bool:
-        """Forward a human decision to Dagu ``human.task`` complete when linked to a pipeline run."""
-        pipeline_run_id = str(row.get("dagu_pipeline_run_id") or "").strip()
-        hitl_step = str(row.get("dagu_hitl_step") or "").strip()
-        if not pipeline_run_id or not hitl_step or self._workflows is None:
-            return False
-        complete_fn = getattr(self._workflows, "complete_human_task", None)
-        if not callable(complete_fn):
-            return False
-        resp = await complete_fn("work-board-pipeline", pipeline_run_id, hitl_step, inputs=inputs)
-        status_code = int(getattr(resp, "status_code", 200))
-        if status_code == 409:
-            raise BoardConflictError(
-                f"Dagu HITL step {hitl_step!r} on {pipeline_run_id} was already resolved (HTTP 409)"
-            )
-        if status_code >= 400:
-            detail = str(getattr(resp, "text", "") or "").strip()[:240]
-            raise BoardConflictError(
-                f"Dagu HITL complete failed for {hitl_step!r} (HTTP {status_code}): {detail}"
-            )
-        return True
-
-    async def _forward_hitl_push_back(
-        self,
-        row: dict[str, Any],
-        *,
-        inputs: dict[str, Any],
-    ) -> bool:
-        """Forward a push-back rewind to Dagu ``human.task`` push-back with optimistic iteration check."""
-        pipeline_run_id = str(row.get("dagu_pipeline_run_id") or "").strip()
-        hitl_step = str(row.get("dagu_hitl_step") or "").strip()
-        if not pipeline_run_id or not hitl_step or self._workflows is None:
-            return False
-        push_back_fn = getattr(self._workflows, "push_back_human_task", None)
-        if not callable(push_back_fn):
-            return False
-        meta = dict(row.get("metadata") or {})
-        raw_iter = meta.get("dagu_hitl_iteration")
-        expected_iteration = (
-            int(raw_iter) if isinstance(raw_iter, int) and not isinstance(raw_iter, bool) else None
-        )
-        resp = await push_back_fn(
-            "work-board-pipeline",
-            pipeline_run_id,
-            hitl_step,
-            inputs=inputs,
-            expected_iteration=expected_iteration,
-        )
-        status_code = int(getattr(resp, "status_code", 200))
-        if status_code == 409:
-            raise BoardConflictError(
-                f"Dagu HITL step {hitl_step!r} on {pipeline_run_id} has stale iteration or was already resolved (HTTP 409)"
-            )
-        if status_code >= 400:
-            detail = str(getattr(resp, "text", "") or "").strip()[:240]
-            raise BoardConflictError(
-                f"Dagu HITL push-back failed for {hitl_step!r} (HTTP {status_code}): {detail}"
-            )
-        return True
-
     async def approve_plan(
         self,
         handle_or_id: str,
         *,
         actor: str = "principal",
-        skip_dagu_callback: bool = False,
     ) -> dict[str, Any]:
         row = await self._resolve_card_row(handle_or_id)
         card_id = str(row["id"])
@@ -1115,19 +1102,11 @@ class BoardService:
         if bool(row.get("plan_approved")):
             return serialize_board_card(row)
 
-        if not skip_dagu_callback:
-            await self._forward_hitl_complete(
-                row,
-                inputs={"approved": True, "note": f"Plan approved by {actor}"},
-            )
-
         updated = await self._db.update_board_card(
             card_id,
             {
                 "plan_approved": True,
                 "last_error": None,
-                "dagu_hitl_step": None,
-                "dagu_hitl_attempt_id": None,
             },
         )
         if updated is None:
@@ -1179,7 +1158,6 @@ class BoardService:
         handle_or_id: str,
         *,
         actor: str = "principal",
-        skip_dagu_callback: bool = False,
     ) -> dict[str, Any]:
         row = await self._resolve_card_row(handle_or_id)
         card_id = str(row["id"])
@@ -1190,24 +1168,12 @@ class BoardService:
             )
 
         approval_id = new_approval_id()
-        if not skip_dagu_callback:
-            await self._forward_hitl_complete(
-                row,
-                inputs={
-                    "approved": True,
-                    "approval_id": approval_id,
-                    "note": f"Ship approved by {actor}",
-                },
-            )
-
         updated = await self._db.update_board_card(
             card_id,
             {
                 "status": "approved_to_ship",
                 "approval_id": approval_id,
                 "last_error": None,
-                "dagu_hitl_step": None,
-                "dagu_hitl_attempt_id": None,
             },
         )
         if updated is None:
@@ -1243,7 +1209,6 @@ class BoardService:
         req: BoardRequestChangesRequest,
         *,
         actor: str = "principal",
-        skip_dagu_callback: bool = False,
     ) -> dict[str, Any]:
         """Structured Principal revision/extension loop on ``planned`` or ``review`` cards."""
         row = await self._resolve_card_row(handle_or_id)
@@ -1267,18 +1232,10 @@ class BoardService:
             target_stage = "plan"
             next_status = "backlog"
             next_plan_approved = False
-            hitl_inputs: dict[str, Any] = {
-                "feedback": req.feedback,
-                "PLAN_FEEDBACK": req.feedback,
-            }
         elif req.kind == "adjust":
             target_stage = "build"
             next_status = "planned"
             next_plan_approved = True
-            hitl_inputs = {
-                "feedback": req.feedback,
-                "REVIEW_FEEDBACK": req.feedback,
-            }
         elif req.kind == "extend":
             if req.skip_replan:
                 target_stage = "build"
@@ -1288,22 +1245,11 @@ class BoardService:
                 target_stage = "plan"
                 next_status = "backlog"
                 next_plan_approved = False
-            hitl_inputs = {
-                "feedback": req.feedback,
-                "REVIEW_FEEDBACK": req.feedback,
-            }
         else:
             # req.kind == "replan"
             target_stage = "plan"
             next_status = "backlog"
             next_plan_approved = False
-            hitl_inputs = {
-                "feedback": req.feedback,
-                "REVIEW_FEEDBACK": req.feedback,
-            }
-
-        if not skip_dagu_callback:
-            await self._forward_hitl_push_back(row, inputs=hitl_inputs)
 
         entry = BoardRevisionEntry(
             revision_no=next_revision_no,
@@ -1331,7 +1277,6 @@ class BoardService:
         meta["latest_feedback"] = req.feedback
         meta["latest_revision"] = entry_dict
         meta["feedback_history"] = history[-20:]
-        meta.pop("dagu_hitl_iteration", None)
 
         updates: dict[str, Any] = {
             "status": next_status,
@@ -1340,8 +1285,6 @@ class BoardService:
             "attempt_count": 0,
             "infra_retry_count": 0,
             "backoff_until": None,
-            "dagu_hitl_step": None,
-            "dagu_hitl_attempt_id": None,
             "revision_count": next_revision_no,
             "revisions_json": revisions,
             "last_error": None,
@@ -1663,90 +1606,30 @@ class BoardService:
 
         Hard-refuses ``private_required -> non_private`` merges, cross-lane merges,
         non-mergeable statuses, self-merges, and active Dagu runs with HTTP 409 Conflict.
+        All invariants are re-validated under deterministic ``FOR UPDATE`` row locks.
         """
         source = await self._resolve_card_row(source_handle_or_id)
         target = await self._resolve_card_row(target_handle_or_id)
         source_id = str(source["id"])
         target_id = str(target["id"])
-        source_short = short_handle(source_id)
-        target_short = short_handle(target_id)
-
-        if source_id == target_id:
-            raise BoardConflictError(f"Cannot merge card {source_short} into itself")
-
-        if source.get("active_dagu_run_id") is not None:
-            raise BoardConflictError(
-                f"Cannot merge {source_short} while run {source['active_dagu_run_id']} is active"
-            )
-        if target.get("active_dagu_run_id") is not None:
-            raise BoardConflictError(
-                f"Cannot merge into {target_short} while run {target['active_dagu_run_id']} is active"
-            )
-
-        source_lane = _effective_merge_lane(source)
-        target_lane = _effective_merge_lane(target)
-        if source_lane not in MERGEABLE_LANES or target_lane not in MERGEABLE_LANES:
-            allowed = ", ".join(sorted(MERGEABLE_LANES))
-            raise BoardConflictError(
-                f"Cards must be in a mergeable lane ({allowed}); "
-                f"got {source_short}={source_lane!r}, {target_short}={target_lane!r}"
-            )
-        if source_lane != target_lane:
-            raise BoardConflictError(
-                f"Same-lane merge required: {source_short} is in {source_lane!r}, "
-                f"{target_short} is in {target_lane!r}"
-            )
-
-        source_scope = _card_privacy_scope(source)
-        target_scope = _card_privacy_scope(target)
-        if source_scope == "private_required" and target_scope == "non_private":
-            raise BoardConflictError(
-                f"Refused to merge private_required card {source_short} into "
-                f"non_private card {target_short} (privacy boundary violation)"
-            )
-
-        merged_description = (
-            f"{str(target.get('description') or '').rstrip()}\n\n"
-            f"## Merged from {source_short}: {source['title']}\n\n"
-            f"{str(source.get('description') or '').strip()}"
-        )
-        merged_priority = max(int(target.get("priority", 100)), int(source.get("priority", 100)))
-        merged_risk: BoardRiskLevel = (
-            "high"
-            if (target.get("risk_level") == "high" or source.get("risk_level") == "high")
-            else "low"
-        )
-        existing_merged = parse_string_list_json(target.get("merged_from_ids"))
-        if source_id not in existing_merged:
-            existing_merged.append(source_id)
-
-        target_updates: dict[str, Any] = {
-            "description": merged_description,
-            "priority": merged_priority,
-            "risk_level": merged_risk,
-            "merged_from_ids": existing_merged,
-        }
-        event_payload = {
-            "source_id": source_id,
-            "source_short_id": source_short,
-            "source_title": source["title"],
-            "lane": target_lane,
-            "merged_priority": merged_priority,
-            "merged_risk_level": merged_risk,
-        }
 
         atomic_fn = getattr(self._db, "merge_board_cards_atomic", None)
         if callable(atomic_fn):
-            updated = await atomic_fn(
-                source_id=source_id,
-                target_id=target_id,
-                target_updates=target_updates,
-                actor=actor,
-                event_payload=event_payload,
-            )
+            try:
+                updated = await atomic_fn(
+                    source_id=source_id,
+                    target_id=target_id,
+                    actor=actor,
+                )
+            except BoardMergeConflictError as exc:
+                raise BoardConflictError(str(exc)) from exc
             if updated is None:
                 raise BoardNotFoundError(f"Work Board card not found: {target_id}")
         else:
+            try:
+                target_updates, event_payload = validate_and_compute_board_merge(source, target)
+            except BoardMergeConflictError as exc:
+                raise BoardConflictError(str(exc)) from exc
             updated = await self._db.update_board_card(target_id, target_updates)
             if updated is None:
                 raise BoardNotFoundError(f"Work Board card not found: {target_id}")
@@ -1945,11 +1828,6 @@ class BoardService:
         card_id = str(row["id"])
         dag_name = str(row.get("active_dagu_dag") or "").strip()
         run_id = str(row.get("active_dagu_run_id") or "").strip()
-        if not run_id:
-            pipeline_run_id = str(row.get("dagu_pipeline_run_id") or "").strip()
-            if pipeline_run_id:
-                dag_name = "work-board-pipeline"
-                run_id = pipeline_run_id
 
         if not dag_name or not run_id:
             return {
@@ -2078,8 +1956,8 @@ class BoardService:
         if dec_cfg is not None and getattr(dec_cfg, "enabled", False):
             for rule in getattr(dec_cfg, "policies", None) or []:
                 if (
-                    getattr(rule, "kind", None) == "dagu_hitl"
-                    and getattr(rule, "dag_name", None) in ("work-board-pipeline", "*")
+                    getattr(rule, "kind", None) == "approval"
+                    and getattr(rule, "origin_type", None) in ("board", None, "*")
                     and getattr(rule, "step_name", None) in ("ship_review", None, "*")
                     and "low" in (getattr(rule, "risk_levels", None) or [])
                 ):
@@ -2601,7 +2479,7 @@ class BoardService:
                     presence_state=self._current_presence_state(),
                     title=str(card.get("title") or card_id),
                     summary=err_msg,
-                    dag_name="work-board-pipeline",
+                    dag_name=str(card.get("active_dagu_dag") or "").strip() or None,
                     step_name=stage,
                     context_artifacts={
                         "card_id": card_id,
@@ -2885,14 +2763,13 @@ class BoardService:
 
             if self._decision_engine is not None:
                 plan_req = build_decision_request(
-                    kind="dagu_hitl",
+                    kind="approval",
                     source="board:plan",
                     origin_type="board",
                     risk_level=risk_level,
                     presence_state=self._current_presence_state(),
                     title=str(row.get("title") or card_short),
                     summary=str(meta.get("plan_summary") or row.get("description") or "")[:2000],
-                    dag_name="work-board-pipeline",
                     step_name="plan_review",
                     context_artifacts={
                         "card_id": card_id,
@@ -2979,6 +2856,7 @@ class BoardService:
                     local_work_root=self._cfg.board.local_work_root,
                     cloud_work_root=self._cfg.board.cloud_work_root,
                     privacy_scope=scope,
+                    card_work_root=work_root,
                 )
             except ValueError as exc:
                 raise BoardError(str(exc), status_code=400) from exc
@@ -3028,18 +2906,17 @@ class BoardService:
                 validity_json=None,
             )
 
-            # 2. Evaluate via unified DecisionEngine (kind="dagu_hitl", step_name="ship_review")
+            # 2. Evaluate via unified DecisionEngine (kind="approval", origin_type="board", step_name="ship_review")
             if self._decision_engine is not None:
                 risk_lvl = str(row.get("risk_level") or "low").strip().lower()
                 ship_req = build_decision_request(
-                    kind="dagu_hitl",
+                    kind="approval",
                     source="board:verify",
                     origin_type="board",
                     risk_level="high" if risk_lvl == "high" else "low",
                     presence_state=self._current_presence_state(),
                     title=str(row.get("title") or card_short),
                     summary=str(row.get("description") or "")[:2000],
-                    dag_name="work-board-pipeline",
                     step_name="ship_review",
                     context_artifacts={
                         "card": dict(row),

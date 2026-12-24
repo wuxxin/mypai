@@ -295,11 +295,25 @@ def parse_decision_verdict(
     )
 
 
-def _read_bounded_text(path: Path, max_chars: int) -> str:
+def _read_bounded_text(root: Path, rel_parts: tuple[str, ...], max_chars: int) -> str:
+    """Read a text file under *root* rejecting symlinks on *root*, every parent dir, and leaf."""
     try:
-        if path.is_symlink() or not path.is_file():
+        if root.is_symlink() or not root.is_dir():
             return ""
-        return path.read_text(encoding="utf-8", errors="replace").strip()[:max_chars]
+        resolved_root = root.resolve()
+        cursor = root
+        for part in rel_parts:
+            if part in ("", ".", ".."):
+                return ""
+            cursor = cursor / part
+            if cursor.is_symlink():
+                return ""
+        if not cursor.is_file():
+            return ""
+        resolved = cursor.resolve()
+        if not resolved.is_relative_to(resolved_root):
+            return ""
+        return resolved.read_text(encoding="utf-8", errors="replace").strip()[:max_chars]
     except OSError:
         return ""
 
@@ -307,16 +321,17 @@ def _read_bounded_text(path: Path, max_chars: int) -> str:
 def _read_lifeos_context(lifeos_cwd: Path) -> tuple[str, str]:
     """Best-effort symlink-safe read of local LifeOS PREFERENCES.md and active GOALS.md."""
     prefs = _read_bounded_text(
-        lifeos_cwd / "USER" / "CONFIG" / "PREFERENCES.md",
+        lifeos_cwd,
+        ("USER", "CONFIG", "PREFERENCES.md"),
         MAX_PREFERENCES_CHARS,
     )
     goals = ""
-    for candidate in (
-        lifeos_cwd / "USER" / "GOALS.md",
-        lifeos_cwd / "USER" / "TELOS" / "GOALS.md",
-        lifeos_cwd / "USER" / "CONFIG" / "GOALS.md",
+    for rel_parts in (
+        ("USER", "GOALS.md"),
+        ("USER", "TELOS", "GOALS.md"),
+        ("USER", "CONFIG", "GOALS.md"),
     ):
-        goals = _read_bounded_text(candidate, MAX_GOALS_CHARS)
+        goals = _read_bounded_text(lifeos_cwd, rel_parts, MAX_GOALS_CHARS)
         if goals:
             break
     return prefs, goals
@@ -550,7 +565,9 @@ class DecisionEngine:
 
         user_prompt = self.build_user_prompt(
             req,
-            include_lifeos_context=(req.kind in ("dagu_hitl", "board_triage")),
+            include_lifeos_context=(
+                req.kind in ("dagu_hitl", "board_triage") or req.origin_type == "board"
+            ),
         )
         body: dict[str, Any] = {
             "model": model_name,
@@ -863,7 +880,7 @@ class DecisionEngine:
                         }
                     )
                 elif (
-                    req.kind == "dagu_hitl"
+                    req.kind in ("dagu_hitl", "approval")
                     and req.step_name == "ship_review"
                     and verdict.decision == "approve"
                     and not _passes_ship_review_invariant(

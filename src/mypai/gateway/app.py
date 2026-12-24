@@ -159,16 +159,6 @@ def build_app(
         event_bus=event_bus,
     )
     board.set_wake_dispatcher(board_dispatcher.wake)
-    hitl_bridge = HitlBridge(
-        cfg,
-        workflows=workflows,
-        db=db,
-        board=board,
-        approvals=approvals,
-        decision_engine=decision_engine,
-        presence=presence,
-        event_bus=event_bus,
-    )
     routing = PrincipalRoutingEngine(
         cfg,
         db,
@@ -180,6 +170,15 @@ def build_app(
         sessions=session_mgr,
         desktop_bridge=desktop_bridge,
         decision_engine=decision_engine,
+    )
+    hitl_bridge = HitlBridge(
+        cfg,
+        workflows=workflows,
+        approvals=approvals,
+        routing=routing,
+        decision_engine=decision_engine,
+        presence=presence,
+        event_bus=event_bus,
     )
     lifecycle = LifecycleEngine(
         cfg,
