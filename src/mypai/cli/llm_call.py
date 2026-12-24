@@ -30,6 +30,7 @@ from mypai.cli.shim_common import is_cloud_provider_prefix
 from mypai.cli.telemetry import TurnTelemetry, resolve_telemetry_source
 from mypai.defaults import normalize_router_base_url
 from mypai.http_clients import (
+    RESOLVED_MODEL_HEADER,
     build_router_headers,
     extract_openai_choice_text,
     extract_openai_usage,
@@ -69,6 +70,41 @@ Options:
 
 class LlmCallError(Exception):
     """Operational error during an ``llm-call`` invocation."""
+
+
+class _RichTurnTelemetry(TurnTelemetry):
+    """TurnTelemetry subclass adding Phase 18 top-level metadata columns without altering base API."""
+
+    def __init__(
+        self,
+        *,
+        title: str | None = None,
+        harness_call: str | None = None,
+        session_size_bytes: int | None = None,
+        cost_usd: float | None = None,
+        resolved_model: str | None = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(**kwargs)
+        self.title: str | None = title
+        self.harness_call: str | None = harness_call
+        self.session_size_bytes: int | None = session_size_bytes
+        self.cost_usd: float | None = cost_usd
+        self.resolved_model: str | None = resolved_model
+
+    def _build_payload(self, **kwargs: Any) -> dict[str, Any]:
+        payload = super()._build_payload(**kwargs)
+        if self.title is not None:
+            payload["title"] = self.title
+        if self.harness_call is not None:
+            payload["harness_call"] = self.harness_call
+        if self.session_size_bytes is not None:
+            payload["session_size_bytes"] = self.session_size_bytes
+        if self.cost_usd is not None:
+            payload["cost_usd"] = self.cost_usd
+        if self.resolved_model is not None:
+            payload["resolved_model"] = self.resolved_model
+        return payload
 
 
 @dataclass
@@ -414,6 +450,7 @@ def _run_local(
     schema: dict[str, Any] | None,
     client_id: str,
     call_id: str,
+    parent_call_id: str | None = None,
     env: dict[str, str],
     http_client: httpx.Client | None = None,
 ) -> tuple[str, str, dict[str, int]]:
@@ -460,6 +497,7 @@ def _run_local(
     headers = build_router_headers(
         client_id=client_id,
         call_id=call_id,
+        parent_call_id=parent_call_id,
         extra={"Content-Type": "application/json"},
         env=env,
     )
@@ -486,7 +524,10 @@ def _run_local(
         raise LlmCallError("Local router returned unexpected non-object response")
 
     text = extract_openai_choice_text(payload)
-    resolved_model = str(payload.get("model") or target_model).strip() or target_model
+    resolved_header = (resp.headers.get(RESOLVED_MODEL_HEADER) or "").strip()
+    resolved_model = (
+        resolved_header or str(payload.get("model") or target_model).strip() or target_model
+    )
     usage = extract_openai_usage(payload)
     return text, resolved_model, usage
 
@@ -502,6 +543,9 @@ def _run_cloud(
     env: dict[str, str],
 ) -> tuple[str, str, dict[str, int]]:
     child_env = telemetry.child_env(env)
+    child_env["MYPAI_CALL_ID"] = telemetry.call_id
+    if telemetry.client_id:
+        child_env.setdefault("MYPAI_ROUTER_CLIENT_ID", telemetry.client_id)
     # Never hold or expose raw cloud API keys from llm-call; delegation handles cloud auth.
     prompt_input = user_prompt
 
@@ -627,13 +671,19 @@ def main(
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
-    telemetry = TurnTelemetry(
+    harness_parts = ["llm-call", f"--{opts.lane}", "--role", opts.role]
+    if opts.lane == "cloud":
+        harness_parts.extend(["--runner", opts.runner])
+    telemetry_title = (env.get("MYPAI_SESSION_TITLE") or "").strip() or None
+    telemetry = _RichTurnTelemetry(
         runner="llm-call",
         lane="local" if opts.lane == "local" else "cloud",
         source=source,
         parent_call_id=opts.parent_call_id,
         client_id=client_id,
         model=initial_model,
+        title=telemetry_title,
+        harness_call=" ".join(harness_parts),
         metadata={
             "role": opts.role,
             **({"cloud_runner": opts.runner} if opts.lane == "cloud" else {}),
@@ -652,6 +702,7 @@ def main(
                 schema=schema_obj,
                 client_id=client_id,
                 call_id=telemetry.call_id,
+                parent_call_id=telemetry.parent_call_id,
                 env=env,
                 http_client=http_client,
             )
@@ -681,6 +732,8 @@ def main(
         return 1
 
     duration_ms = max(0, int(round((time.monotonic() - t0) * 1000.0)))
+    telemetry.resolved_model = resolved_model
+    telemetry.session_size_bytes = len(text.encode("utf-8"))
     telemetry.finish(
         status="done",
         model=resolved_model,

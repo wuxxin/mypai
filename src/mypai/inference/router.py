@@ -12,7 +12,6 @@ import json
 import os
 import re
 import signal
-import socket
 import sqlite3
 import sys
 import threading
@@ -48,7 +47,12 @@ from mypai.defaults import (
     default_xdg_config_home,
     default_xdg_state_home,
 )
-from mypai.http_clients import RESOLVED_MODEL_HEADER
+from mypai.http_clients import (
+    CALL_ID_HEADER,
+    PARENT_CALL_ID_HEADER,
+    RESOLVED_MODEL_HEADER,
+    sanitize_call_id,
+)
 from mypai.inference.dictation import (
     DEFAULT_DICTATION_CLEANUP_MODEL,
     DEFAULT_DICTATION_CLEANUP_TIMEOUT,
@@ -278,6 +282,44 @@ def resolve_client_id(custom_identifier: str | None = None) -> str:
     """Resolve client identifier strictly from custom HTTP header or body parameter."""
     clean_custom = sanitize_client_identifier(custom_identifier)
     return clean_custom if clean_custom else "unknown"
+
+
+def extract_request_call_ids(request: Request) -> tuple[str | None, str | None]:
+    """Extract and strictly sanitize ``X-MyPAI-Call-Id`` and ``X-MyPAI-Parent-Call-Id``."""
+    call_id = sanitize_call_id(request.headers.get(CALL_ID_HEADER))
+    parent_call_id = sanitize_call_id(request.headers.get(PARENT_CALL_ID_HEADER))
+    return call_id, parent_call_id
+
+
+def _summarize_error_for_telemetry(
+    status_code: int,
+    response_body: bytes | None = None,
+    fallback: str | None = None,
+) -> str | None:
+    """Return a short non-secret error label for HTTP >= 400 without storing raw prompt/response text."""
+    if status_code < 400:
+        return None
+    if fallback:
+        clean = " ".join(str(fallback).split())[:160]
+        if clean:
+            return clean
+    if response_body:
+        try:
+            parsed = json.loads(response_body)
+            if isinstance(parsed, dict):
+                err_obj = parsed.get("error")
+                if isinstance(err_obj, dict):
+                    err_type = str(err_obj.get("type") or "").strip()
+                    err_code = str(err_obj.get("code") or "").strip()
+                    tag = err_type or err_code
+                    if tag:
+                        safe_tag = re.sub(r"[^A-Za-z0-9._:-]", "_", tag)[:64]
+                        return f"HTTP {status_code} ({safe_tag})"
+        except Exception:
+            pass
+    if status_code == 499:
+        return "HTTP 499 (client_canceled)"
+    return f"HTTP {status_code}"
 
 
 # --- Usage tracking state ---
@@ -1436,8 +1478,12 @@ async def discover_services_background():
             print(f"[DISCOVERY] Startup probe error: {exc}", file=sys.stderr)
             await asyncio.sleep(poll_interval)
 
-    # Phase 2: Ongoing background polling loop (60s)
-    print("[DISCOVERY] Transitioning to periodic background polling every 60s...")
+    # Phase 2: Ongoing background polling loop (default 60s; configurable via LROUT_DISCOVERY_INTERVAL)
+    try:
+        steady_interval = max(5.0, float(os.environ.get("LROUT_DISCOVERY_INTERVAL", "60.0")))
+    except ValueError:
+        steady_interval = 60.0
+    print(f"[DISCOVERY] Transitioning to periodic background polling every {steady_interval:g}s...")
     while True:
         try:
             config = resolve_config()
@@ -1451,7 +1497,7 @@ async def discover_services_background():
             break
         except Exception as exc:
             print(f"[DISCOVERY] Error: {exc}", file=sys.stderr)
-        await asyncio.sleep(60.0)
+        await asyncio.sleep(steady_interval)
 
 
 def _is_tiny_model_name(model_name: str) -> bool:
@@ -1567,6 +1613,7 @@ def get_token_count(text: str) -> int:
 
 _db_conn: sqlite3.Connection | None = None
 _db_lock = threading.Lock()
+_db_dirty: bool = False
 
 
 def get_usage_db_path() -> str:
@@ -1578,6 +1625,34 @@ def get_usage_db_path() -> str:
 def get_usage_file_path() -> str:
     """Backward compatibility alias pointing to SQLite usage DB."""
     return get_usage_db_path()
+
+
+def _migrate_request_events_schema(conn: sqlite3.Connection) -> None:
+    """Idempotently add Phase 18 correlation/audit columns and partial indexes to ``request_events``."""
+    existing_cols = {
+        str(row[1]).lower() for row in conn.execute("PRAGMA table_info(request_events)").fetchall()
+    }
+    for col_name, col_type in (
+        ("call_id", "TEXT"),
+        ("parent_call_id", "TEXT"),
+        ("resolved_model", "TEXT"),
+        ("endpoint", "TEXT"),
+        ("error", "TEXT"),
+    ):
+        if col_name not in existing_cols:
+            conn.execute(f"ALTER TABLE request_events ADD COLUMN {col_name} {col_type};")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_requests_call_id "
+        "ON request_events (call_id) WHERE call_id IS NOT NULL;"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_requests_parent_call_id "
+        "ON request_events (parent_call_id) WHERE parent_call_id IS NOT NULL;"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_requests_errors_ts "
+        "ON request_events (status_code, timestamp DESC) WHERE status_code >= 400;"
+    )
 
 
 def get_db_connection() -> sqlite3.Connection:
@@ -1602,13 +1677,19 @@ def get_db_connection() -> sqlite3.Connection:
                     output INTEGER,
                     is_streaming INTEGER,
                     status_code INTEGER,
-                    duration REAL
+                    duration REAL,
+                    call_id TEXT,
+                    parent_call_id TEXT,
+                    resolved_model TEXT,
+                    endpoint TEXT,
+                    error TEXT
                 );
             """)
             conn.execute("CREATE INDEX IF NOT EXISTS idx_requests_date ON request_events(date);")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_requests_agent_model ON request_events(agent, model);"
             )
+            _migrate_request_events_schema(conn)
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS daily_aggregates (
                     date TEXT,
@@ -1645,10 +1726,26 @@ def add_usage_record(
     is_streaming: bool,
     status_code: int = 200,
     duration: float = 0.0,
+    *,
+    call_id: str | None = None,
+    parent_call_id: str | None = None,
+    resolved_model: str | None = None,
+    endpoint: str | None = None,
+    error: str | None = None,
 ):
+    global _db_dirty
     agent = agent or "unknown"
     service = service or "unknown"
     model = model or "unknown"
+    clean_call_id = sanitize_call_id(call_id)
+    clean_parent_call_id = sanitize_call_id(parent_call_id)
+    clean_resolved_model = (resolved_model or model).strip() or model
+    clean_endpoint = (endpoint or "").strip()[:128] or None
+    clean_error = (
+        " ".join(str(error).split())[:160]
+        if error and status_code >= 400
+        else (_summarize_error_for_telemetry(status_code) if status_code >= 400 else None)
+    )
     today = datetime.date.today().isoformat()
     timestamp = time.time()
 
@@ -1737,8 +1834,9 @@ def add_usage_record(
                 INSERT INTO request_events (
                     timestamp, date, agent, service, model,
                     uncached_input, cached_input, cached_write, output,
-                    is_streaming, status_code, duration
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    is_streaming, status_code, duration,
+                    call_id, parent_call_id, resolved_model, endpoint, error
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
             """,
                 (
                     timestamp,
@@ -1753,6 +1851,11 @@ def add_usage_record(
                     1 if is_streaming else 0,
                     status_code,
                     duration,
+                    clean_call_id,
+                    clean_parent_call_id,
+                    clean_resolved_model,
+                    clean_endpoint,
+                    clean_error,
                 ),
             )
             conn.execute(
@@ -1801,6 +1904,7 @@ def add_usage_record(
                 ),
             )
             conn.commit()
+            _db_dirty = True
         except Exception as exc:
             print(f"Error persisting usage to SQLite: {exc}", file=sys.stderr)
 
@@ -1879,7 +1983,9 @@ def get_total_tokens_for_day(day: str) -> int:
 
 
 def check_and_save_usage(force=False):
-    global last_written_total_tokens
+    global last_written_total_tokens, _db_dirty
+    if not force and not _db_dirty:
+        return
     today = datetime.date.today().isoformat()
     last_written_total_tokens = get_total_tokens_for_day(today)
     conn = get_db_connection()
@@ -1887,6 +1993,7 @@ def check_and_save_usage(force=False):
         try:
             conn.commit()
             conn.execute("PRAGMA wal_checkpoint(PASSIVE);")
+            _db_dirty = False
         except Exception as e:
             print(f"Error checking usage db: {e}")
 
@@ -2222,12 +2329,340 @@ def get_cumulative_metrics(
         totals_acc["calls_active_stream"] = global_active_calls_stream
         totals_acc["calls_active"] = global_active_calls_post + global_active_calls_stream
 
+    # Build hierarchical model -> |_ agent breakdown for /v1/usage and :21080/ui
+    model_groups: dict[str, dict[str, Any]] = {}
+    for m_key, item in models_acc.items():
+        parts = m_key.split(":", 2)
+        if len(parts) == 3:
+            ag_name, md_name, svc_name = parts
+        else:
+            ag_name, md_name, svc_name = "unknown", m_key, "unknown"
+
+        calls_val = int(item.get("calls", 0))
+        stream_val = int(item.get("streaming_calls", 0))
+        in_val = int(item.get("input", 0)) + int(item.get("cached_input", 0))
+        cached_val = int(item.get("cached_input", 0))
+        out_val = int(item.get("output", 0))
+        dur_val = float(item.get("total_duration", 0.0))
+        err_val = int(sum(item.get("errors_streaming", {}).values())) + int(
+            sum(item.get("errors_post", {}).values())
+        )
+
+        grp: dict[str, Any] | None = model_groups.get(md_name)
+        if grp is None:
+            service_counts: dict[str, int] = {}
+            agents_map: dict[str, dict[str, Any]] = {}
+            grp = {
+                "model": md_name,
+                "service_counts": service_counts,
+                "calls": 0,
+                "stream_calls": 0,
+                "input_tokens": 0,
+                "cached_tokens": 0,
+                "output_tokens": 0,
+                "total_duration": 0.0,
+                "error_calls": 0,
+                "agents": agents_map,
+            }
+            model_groups[md_name] = grp
+
+        svc_counts_map: dict[str, int] = grp["service_counts"]
+        svc_counts_map[svc_name] = svc_counts_map.get(svc_name, 0) + calls_val
+        grp["calls"] = int(grp["calls"]) + calls_val
+        grp["stream_calls"] = int(grp["stream_calls"]) + stream_val
+        grp["input_tokens"] = int(grp["input_tokens"]) + in_val
+        grp["cached_tokens"] = int(grp["cached_tokens"]) + cached_val
+        grp["output_tokens"] = int(grp["output_tokens"]) + out_val
+        grp["total_duration"] = float(grp["total_duration"]) + dur_val
+        grp["error_calls"] = int(grp["error_calls"]) + err_val
+
+        grp_agents: dict[str, dict[str, Any]] = grp["agents"]
+        ag_acc: dict[str, Any] | None = grp_agents.get(ag_name)
+        if ag_acc is None:
+            ag_acc = {
+                "agent": ag_name,
+                "calls": 0,
+                "stream_calls": 0,
+                "input_tokens": 0,
+                "cached_tokens": 0,
+                "output_tokens": 0,
+                "total_duration": 0.0,
+                "error_calls": 0,
+            }
+            grp_agents[ag_name] = ag_acc
+
+        ag_acc["calls"] = int(ag_acc["calls"]) + calls_val
+        ag_acc["stream_calls"] = int(ag_acc["stream_calls"]) + stream_val
+        ag_acc["input_tokens"] = int(ag_acc["input_tokens"]) + in_val
+        ag_acc["cached_tokens"] = int(ag_acc["cached_tokens"]) + cached_val
+        ag_acc["output_tokens"] = int(ag_acc["output_tokens"]) + out_val
+        ag_acc["total_duration"] = float(ag_acc["total_duration"]) + dur_val
+        ag_acc["error_calls"] = int(ag_acc["error_calls"]) + err_val
+
+    def _finalize_hierarchy_stats(bucket: dict[str, Any]) -> dict[str, Any]:
+        c = int(bucket["calls"])
+        dur = float(bucket["total_duration"])
+        out_tok = int(bucket["output_tokens"])
+        avg_tps = round(out_tok / dur, 2) if dur > 0.0 and out_tok > 0 else 0.0
+        avg_dur_ms = int(round((dur * 1000.0) / c)) if c > 0 else 0
+        return {
+            "calls": c,
+            "stream_calls": int(bucket["stream_calls"]),
+            "input_tokens": int(bucket["input_tokens"]),
+            "cached_tokens": int(bucket["cached_tokens"]),
+            "output_tokens": out_tok,
+            "avg_tok_per_sec": avg_tps,
+            "avg_duration_ms": avg_dur_ms,
+            "error_calls": int(bucket["error_calls"]),
+        }
+
+    models_hierarchy: list[dict[str, Any]] = []
+    for grp in sorted(model_groups.values(), key=lambda g: (-g["calls"], g["model"])):
+        primary_service = (
+            max(grp["service_counts"].items(), key=lambda kv: (kv[1], kv[0]))[0]
+            if grp["service_counts"]
+            else "unknown"
+        )
+        child_agents = [
+            {"agent": ag["agent"], **_finalize_hierarchy_stats(ag)}
+            for ag in sorted(grp["agents"].values(), key=lambda a: (-a["calls"], a["agent"]))
+        ]
+        models_hierarchy.append(
+            {
+                "model": grp["model"],
+                "service": primary_service,
+                **_finalize_hierarchy_stats(grp),
+                "agents": child_agents,
+            }
+        )
+
+    unknown_client_calls = int(agents_acc.get("unknown", {}).get("calls", 0))
+
     return {
         "models": models_acc,
+        "models_hierarchy": models_hierarchy,
         "agents": agents_acc,
         "services": services_acc,
         "totals": totals_acc,
         "daily": daily_acc,
+        "unknown_client_calls": unknown_client_calls,
+    }
+
+
+def _iso_utc_from_epoch(ts: float | None) -> str:
+    if ts is None:
+        return ""
+    try:
+        return (
+            datetime.datetime.fromtimestamp(float(ts), tz=datetime.timezone.utc)
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+    except (OverflowError, OSError, ValueError):
+        return ""
+
+
+def _resolve_range_dates(day_filter: str | None, range_filter: str | None) -> list[str] | None:
+    if day_filter:
+        return [day_filter.strip()]
+    if not range_filter:
+        return None
+    rf = range_filter.strip().lower()
+    if rf in ("all", "*"):
+        return None
+    today = datetime.date.today()
+    if rf in ("today", "1d", "24h"):
+        return [today.isoformat()]
+    if rf == "7d":
+        return [(today - datetime.timedelta(days=i)).isoformat() for i in range(7)]
+    if rf == "30d":
+        return [(today - datetime.timedelta(days=i)).isoformat() for i in range(30)]
+    if rf == "90d":
+        return [(today - datetime.timedelta(days=i)).isoformat() for i in range(90)]
+    return None
+
+
+def _row_to_request_event_dict(row: tuple[Any, ...]) -> dict[str, Any]:
+    (
+        row_id,
+        ts_val,
+        agent,
+        service,
+        model,
+        uncached_input,
+        cached_input,
+        output,
+        is_streaming,
+        status_code,
+        duration,
+        call_id,
+        parent_call_id,
+        resolved_model,
+        endpoint,
+        error,
+    ) = row
+    dur_s = float(duration or 0.0)
+    in_uncached = int(uncached_input or 0)
+    in_cached = int(cached_input or 0)
+    out_tok = int(output or 0)
+    status_i = int(status_code or 0)
+    tok_per_sec = round(out_tok / dur_s, 2) if dur_s > 0.0 and out_tok > 0 else 0.0
+    return {
+        "id": int(row_id),
+        "ts": _iso_utc_from_epoch(ts_val),
+        "client_id": str(agent or "unknown"),
+        "service": str(service or "unknown"),
+        "model": str(model or "unknown"),
+        "resolved_model": str(resolved_model or model or "unknown"),
+        "endpoint": str(endpoint or ""),
+        "stream": bool(is_streaming),
+        "status_code": status_i,
+        "duration_ms": int(round(dur_s * 1000.0)),
+        "prompt_tokens": in_uncached + in_cached,
+        "cached_tokens": in_cached,
+        "completion_tokens": out_tok,
+        "tok_per_sec": tok_per_sec,
+        "call_id": call_id,
+        "parent_call_id": parent_call_id,
+        "error": error if error else (f"HTTP {status_i}" if status_i >= 400 else None),
+    }
+
+
+def get_usage_requests(
+    *,
+    call_id: str | None = None,
+    parent_call_id: str | None = None,
+    include_children: bool = False,
+    limit: int = 50,
+) -> dict[str, Any]:
+    """Query linked ``request_events`` rows from SQLite via strictly parameterized SQL."""
+    bounded_limit = max(1, min(200, int(limit)))
+    clean_call_id = sanitize_call_id(call_id)
+    clean_parent_id = sanitize_call_id(parent_call_id)
+
+    select_cols = """
+        SELECT id, timestamp, agent, service, model,
+               uncached_input, cached_input, output,
+               is_streaming, status_code, duration,
+               call_id, parent_call_id, resolved_model, endpoint, error
+        FROM request_events
+    """
+    conn = get_db_connection()
+    with _db_lock:
+        if clean_call_id and include_children:
+            cursor = conn.execute(
+                f"{select_cols} WHERE call_id = ? OR parent_call_id = ? "
+                "ORDER BY timestamp DESC, id DESC LIMIT ?;",
+                (clean_call_id, clean_call_id, bounded_limit),
+            )
+        elif clean_call_id:
+            cursor = conn.execute(
+                f"{select_cols} WHERE call_id = ? ORDER BY timestamp DESC, id DESC LIMIT ?;",
+                (clean_call_id, bounded_limit),
+            )
+        elif clean_parent_id:
+            cursor = conn.execute(
+                f"{select_cols} WHERE parent_call_id = ? ORDER BY timestamp DESC, id DESC LIMIT ?;",
+                (clean_parent_id, bounded_limit),
+            )
+        else:
+            cursor = conn.execute(
+                f"{select_cols} ORDER BY timestamp DESC, id DESC LIMIT ?;",
+                (bounded_limit,),
+            )
+        rows = cursor.fetchall()
+
+    return {
+        "call_id": clean_call_id,
+        "requests": [_row_to_request_event_dict(r) for r in rows],
+    }
+
+
+def get_usage_audit(
+    *,
+    day_filter: str | None = None,
+    range_filter: str | None = None,
+    limit: int = 50,
+) -> dict[str, Any]:
+    """Audit unknown-client requests and recorded HTTP >= 400 errors from SQLite ``request_events``."""
+    bounded_limit = max(1, min(200, int(limit)))
+    dates = _resolve_range_dates(day_filter, range_filter)
+    date_where = ""
+    date_params: tuple[Any, ...] = ()
+    if dates is not None:
+        placeholders = ",".join("?" for _ in dates)
+        date_where = f"date IN ({placeholders})"
+        date_params = tuple(dates)
+
+    def _and_where(cond: str) -> str:
+        return f"WHERE {date_where} AND ({cond})" if date_where else f"WHERE ({cond})"
+
+    base_where = f"WHERE {date_where}" if date_where else ""
+    conn = get_db_connection()
+    with _db_lock:
+        total_calls = int(
+            conn.execute(
+                f"SELECT COUNT(*) FROM request_events {base_where};", date_params
+            ).fetchone()[0]
+        )
+        unknown_client_calls = int(
+            conn.execute(
+                f"SELECT COUNT(*) FROM request_events {_and_where('agent IS NULL OR agent = ? OR LOWER(agent) = ?')};",
+                (*date_params, "", "unknown"),
+            ).fetchone()[0]
+        )
+        unknown_by_model_rows = conn.execute(
+            f"SELECT COALESCE(model, 'unknown'), COUNT(*) FROM request_events "
+            f"{_and_where('agent IS NULL OR agent = ? OR LOWER(agent) = ?')} "
+            "GROUP BY COALESCE(model, 'unknown') ORDER BY COUNT(*) DESC;",
+            (*date_params, "", "unknown"),
+        ).fetchall()
+        err_status_rows = conn.execute(
+            f"SELECT status_code, COUNT(*) FROM request_events {_and_where('status_code >= 400')} "
+            "GROUP BY status_code ORDER BY COUNT(*) DESC;",
+            date_params,
+        ).fetchall()
+        err_model_rows = conn.execute(
+            f"SELECT COALESCE(model, 'unknown'), COUNT(*) FROM request_events "
+            f"{_and_where('status_code >= 400')} "
+            "GROUP BY COALESCE(model, 'unknown') ORDER BY COUNT(*) DESC;",
+            date_params,
+        ).fetchall()
+        err_agent_rows = conn.execute(
+            f"SELECT COALESCE(agent, 'unknown'), COUNT(*) FROM request_events "
+            f"{_and_where('status_code >= 400')} "
+            "GROUP BY COALESCE(agent, 'unknown') ORDER BY COUNT(*) DESC;",
+            date_params,
+        ).fetchall()
+        recent_err_rows = conn.execute(
+            f"""
+            SELECT id, timestamp, agent, service, model,
+                   uncached_input, cached_input, output,
+                   is_streaming, status_code, duration,
+                   call_id, parent_call_id, resolved_model, endpoint, error
+            FROM request_events
+            {_and_where("status_code >= 400")}
+            ORDER BY timestamp DESC, id DESC
+            LIMIT ?;
+            """,
+            (*date_params, bounded_limit),
+        ).fetchall()
+
+    errors_by_status = {str(int(code)): int(cnt) for code, cnt in err_status_rows}
+    errors_by_model = {str(md): int(cnt) for md, cnt in err_model_rows}
+    errors_by_agent = {str(ag): int(cnt) for ag, cnt in err_agent_rows}
+    unknown_by_model = {str(md): int(cnt) for md, cnt in unknown_by_model_rows}
+    total_errors = sum(errors_by_status.values())
+
+    return {
+        "total_calls": total_calls,
+        "unknown_client_calls": unknown_client_calls,
+        "unknown_by_model": unknown_by_model,
+        "total_errors": total_errors,
+        "errors_by_status": errors_by_status,
+        "errors_by_model": errors_by_model,
+        "errors_by_agent": errors_by_agent,
+        "recent_errors": [_row_to_request_event_dict(r) for r in recent_err_rows],
     }
 
 
@@ -2682,6 +3117,12 @@ async def process_response_usage(
     is_streaming: bool,
     status_code: int = 200,
     duration: float = 0.0,
+    *,
+    call_id: str | None = None,
+    parent_call_id: str | None = None,
+    resolved_model: str | None = None,
+    endpoint: str | None = None,
+    error: str | None = None,
 ):
     estimated_input_tokens = 0
     request_prompt = ""
@@ -2820,6 +3261,9 @@ async def process_response_usage(
             completion_tokens = 0
 
     uncached_input = max(0, prompt_tokens - cached_input)
+    error_label = _summarize_error_for_telemetry(
+        status_code, response_body=response_body, fallback=error
+    )
 
     add_usage_record(
         agent=agent or "unknown",
@@ -2832,6 +3276,11 @@ async def process_response_usage(
         is_streaming=is_streaming,
         status_code=status_code,
         duration=duration,
+        call_id=call_id,
+        parent_call_id=parent_call_id,
+        resolved_model=resolved_model or model or "unknown",
+        endpoint=endpoint,
+        error=error_label,
     )
     with active_calls_lock:
         active_now = global_active_calls_post + global_active_calls_stream
@@ -2941,6 +3390,8 @@ async def proxy_request(
     agent_id = agent or "unknown"
     service_id = service or "unknown"
     model_id = model or "unknown"
+    req_call_id, req_parent_call_id = extract_request_call_ids(request)
+    req_endpoint = request.url.path
     header_model = (
         resolved_model or (model if model and model not in ("props", "status") else "") or ""
     ).strip()
@@ -3007,6 +3458,10 @@ async def proxy_request(
                         is_streaming,
                         status_code=mock_resp.status_code,
                         duration=elapsed,
+                        call_id=req_call_id,
+                        parent_call_id=req_parent_call_id,
+                        resolved_model=header_model or model_id,
+                        endpoint=req_endpoint,
                     )
             elif isinstance(mock_resp, Response) and not isinstance(mock_resp, StreamingResponse):
                 if track_usage:
@@ -3026,6 +3481,10 @@ async def proxy_request(
                         is_streaming,
                         status_code=mock_resp.status_code,
                         duration=elapsed,
+                        call_id=req_call_id,
+                        parent_call_id=req_parent_call_id,
+                        resolved_model=header_model or model_id,
+                        endpoint=req_endpoint,
                     )
             elif isinstance(mock_resp, StreamingResponse):
                 original_chunks = []
@@ -3049,6 +3508,10 @@ async def proxy_request(
                                 is_streaming,
                                 status_code=mock_resp.status_code,
                                 duration=elapsed,
+                                call_id=req_call_id,
+                                parent_call_id=req_parent_call_id,
+                                resolved_model=header_model or model_id,
+                                endpoint=req_endpoint,
                             )
                     except Exception as e:
                         print(f"Error processing mock usage: {e}", file=sys.stderr)
@@ -3125,6 +3588,10 @@ async def proxy_request(
                                 is_streaming,
                                 status_code=response.status_code,
                                 duration=elapsed,
+                                call_id=req_call_id,
+                                parent_call_id=req_parent_call_id,
+                                resolved_model=header_model or model_id,
+                                endpoint=req_endpoint,
                             )
                         except Exception as e:
                             print(f"Error processing usage: {e}", file=sys.stderr)
@@ -3161,6 +3628,11 @@ async def proxy_request(
                         is_streaming=is_streaming,
                         status_code=exc.response.status_code,
                         duration=elapsed,
+                        call_id=req_call_id,
+                        parent_call_id=req_parent_call_id,
+                        resolved_model=header_model or model_id,
+                        endpoint=req_endpoint,
+                        error=f"HTTP {exc.response.status_code} (backend_error)",
                     )
                 except Exception:
                     pass
@@ -3189,6 +3661,11 @@ async def proxy_request(
                         is_streaming=is_streaming,
                         status_code=502,
                         duration=elapsed,
+                        call_id=req_call_id,
+                        parent_call_id=req_parent_call_id,
+                        resolved_model=header_model or model_id,
+                        endpoint=req_endpoint,
+                        error="HTTP 502 (backend_unreachable)",
                     )
                 except Exception:
                     pass
@@ -3220,6 +3697,11 @@ async def proxy_request(
                         is_streaming=is_streaming,
                         status_code=500,
                         duration=elapsed,
+                        call_id=req_call_id,
+                        parent_call_id=req_parent_call_id,
+                        resolved_model=header_model or model_id,
+                        endpoint=req_endpoint,
+                        error="HTTP 500 (proxy_error)",
                     )
                 except Exception:
                     pass
@@ -3252,6 +3734,11 @@ async def proxy_request(
                     is_streaming=is_streaming,
                     status_code=499,
                     duration=elapsed,
+                    call_id=req_call_id,
+                    parent_call_id=req_parent_call_id,
+                    resolved_model=header_model or model_id,
+                    endpoint=req_endpoint,
+                    error="HTTP 499 (client_canceled)",
                 )
             except Exception:
                 pass
@@ -3278,6 +3765,54 @@ async def route_usage(day: str | None = None, range: str | None = None, format: 
         print(f"Error in route_usage: {e}", file=sys.stderr)
         if format == "text":
             return PlainTextResponse(f"Error: {e}", status_code=500)
+        return JSONResponse(status_code=500, content={"error": str(e)})
+
+
+@app.get("/usage/requests")
+@app.get("/v1/usage/requests")
+async def route_usage_requests(
+    call_id: str | None = None,
+    parent_call_id: str | None = None,
+    include_children: bool = False,
+    limit: int = 50,
+):
+    if call_id is not None and call_id.strip() and sanitize_call_id(call_id) is None:
+        return JSONResponse(
+            status_code=400,
+            content={"error": "Invalid call_id format", "call_id": None, "requests": []},
+        )
+    if (
+        parent_call_id is not None
+        and parent_call_id.strip()
+        and sanitize_call_id(parent_call_id) is None
+    ):
+        return JSONResponse(
+            status_code=400,
+            content={"error": "Invalid parent_call_id format", "call_id": None, "requests": []},
+        )
+    try:
+        return get_usage_requests(
+            call_id=call_id,
+            parent_call_id=parent_call_id,
+            include_children=include_children,
+            limit=limit,
+        )
+    except Exception as e:
+        print(f"Error in route_usage_requests: {e}", file=sys.stderr)
+        return JSONResponse(status_code=500, content={"error": str(e)})
+
+
+@app.get("/usage/audit")
+@app.get("/v1/usage/audit")
+async def route_usage_audit(
+    day: str | None = None,
+    range: str | None = None,
+    limit: int = 50,
+):
+    try:
+        return get_usage_audit(day_filter=day, range_filter=range, limit=limit)
+    except Exception as e:
+        print(f"Error in route_usage_audit: {e}", file=sys.stderr)
         return JSONResponse(status_code=500, content={"error": str(e)})
 
 
@@ -3393,11 +3928,16 @@ def extract_request_agent(request: Request, body_data: Mapping[str, Any] | None 
             if isinstance(eb_val, str):
                 custom = eb_val
 
-    # Fallback: check User-Agent header if no custom header/body identifier provided
+    # Fallback: check explicit MyPAI caller source header or well-known User-Agent prefixes
+    if not custom:
+        caller_src = (request.headers.get("x-mypai-caller-source") or "").strip()
+        if caller_src:
+            custom = caller_src.split(":", 1)[0].split("/", 1)[-1]
+
     if not custom:
         ua_raw = request.headers.get("user-agent", "")
         ua_lower = ua_raw.lower()
-        if "zed/" in ua_lower:
+        if "zed/" in ua_lower or "zed-" in ua_lower:
             custom = "zed"
         elif "hindsight" in ua_lower:
             custom = "hindsight"
@@ -3405,6 +3945,14 @@ def extract_request_agent(request: Request, body_data: Mapping[str, Any] | None 
             custom = "hermes"
         elif "omp/" in ua_lower or "oh-my-pi" in ua_lower:
             custom = "oh-my-pi"
+        elif "mypai" in ua_lower:
+            custom = "mypai"
+        elif "antigravity" in ua_lower or "agy/" in ua_lower:
+            custom = "agy"
+        elif "dagu" in ua_lower:
+            custom = "dagu"
+        elif "pulse" in ua_lower:
+            custom = "pulse"
     agent = resolve_client_id(custom)
     if agent == "unknown":
         client_host = request.client.host if request.client else "unknown"
@@ -3735,6 +4283,8 @@ async def _execute_dictation_from_form(
     cleanup_enabled = bool(cleanup_cfg.get("enabled", True)) and tiny_enabled
     cleanup_timeout = float(cleanup_cfg.get("timeout_seconds") or DEFAULT_DICTATION_CLEANUP_TIMEOUT)
 
+    req_call_id, req_parent_call_id = extract_request_call_ids(request)
+    req_endpoint = request.url.path
     start_time = time.perf_counter()
     _increment_active_call(agent, "stt", stt_physical, False)
     try:
@@ -3769,6 +4319,10 @@ async def _execute_dictation_from_form(
             is_streaming=False,
             status_code=200,
             duration=elapsed,
+            call_id=req_call_id,
+            parent_call_id=req_parent_call_id,
+            resolved_model=stt_physical,
+            endpoint=req_endpoint,
         )
         return payload, None
     except ValueError as exc:
@@ -3788,6 +4342,10 @@ async def _execute_dictation_from_form(
             is_streaming=False,
             status_code=exc.response.status_code,
             duration=elapsed,
+            call_id=req_call_id,
+            parent_call_id=req_parent_call_id,
+            resolved_model=stt_physical,
+            endpoint=req_endpoint,
         )
         return None, Response(
             content=exc.response.content,
@@ -3806,6 +4364,11 @@ async def _execute_dictation_from_form(
             is_streaming=False,
             status_code=502,
             duration=elapsed,
+            call_id=req_call_id,
+            parent_call_id=req_parent_call_id,
+            resolved_model=stt_physical,
+            endpoint=req_endpoint,
+            error="HTTP 502 (dictation_failed)",
         )
         return None, JSONResponse(
             status_code=502,
@@ -4052,6 +4615,8 @@ async def route_tts(request: Request):
     forward_body = json.dumps(forward_payload).encode("utf-8")
     target_url = f"{config['tts']}/v1/audio/speech"
 
+    req_call_id, req_parent_call_id = extract_request_call_ids(request)
+    req_endpoint = request.url.path
     start_time = time.perf_counter()
     _increment_active_call(agent, "tts", tts_physical, False)
     try:
@@ -4089,6 +4654,10 @@ async def route_tts(request: Request):
                 is_streaming=False,
                 status_code=resp.status_code,
                 duration=elapsed,
+                call_id=req_call_id,
+                parent_call_id=req_parent_call_id,
+                resolved_model=tts_physical,
+                endpoint=req_endpoint,
             )
             return Response(
                 content=resp.content,
@@ -4109,6 +4678,10 @@ async def route_tts(request: Request):
             is_streaming=False,
             status_code=resp.status_code,
             duration=elapsed,
+            call_id=req_call_id,
+            parent_call_id=req_parent_call_id,
+            resolved_model=tts_physical,
+            endpoint=req_endpoint,
         )
         return Response(
             content=out_bytes,
@@ -4128,6 +4701,11 @@ async def route_tts(request: Request):
             is_streaming=False,
             status_code=502,
             duration=elapsed,
+            call_id=req_call_id,
+            parent_call_id=req_parent_call_id,
+            resolved_model=tts_physical,
+            endpoint=req_endpoint,
+            error="HTTP 502 (backend_unreachable)",
         )
         return JSONResponse(
             status_code=502,
@@ -4151,6 +4729,11 @@ async def route_tts(request: Request):
             is_streaming=False,
             status_code=502,
             duration=elapsed,
+            call_id=req_call_id,
+            parent_call_id=req_parent_call_id,
+            resolved_model=tts_physical,
+            endpoint=req_endpoint,
+            error="HTTP 502 (tts_error)",
         )
         return JSONResponse(
             status_code=502,
@@ -4169,11 +4752,13 @@ async def route_tts(request: Request):
 async def route_voices(request: Request):
     config = resolve_config()
     tts_physical = resolve_service_physical_model("tts")
+    agent = extract_request_agent(request)
     return await proxy_request(
         f"{config['tts']}/v1/audio/voices",
         request,
         service="tts",
         model=tts_physical,
+        agent=agent,
         resolved_model=tts_physical,
     )
 
@@ -4183,12 +4768,14 @@ async def route_voices_combine(request: Request):
     config = resolve_config()
     body = await request.body()
     tts_physical = resolve_service_physical_model("tts")
+    agent = extract_request_agent(request)
     return await proxy_request(
         f"{config['tts']}/v1/audio/voices/combine",
         request,
         content=body,
         service="tts",
         model=tts_physical,
+        agent=agent,
         resolved_model=tts_physical,
     )
 
@@ -4479,9 +5066,13 @@ async def route_health():
             online = False
         elif port > 0:
             try:
-                with socket.create_connection((host, port), timeout=0.5):
-                    state = "online"
-                    online = True
+                _reader, writer = await asyncio.wait_for(
+                    asyncio.open_connection(host, port), timeout=0.5
+                )
+                writer.close()
+                await writer.wait_closed()
+                state = "online"
+                online = True
             except Exception:
                 state = "offline"
                 online = False

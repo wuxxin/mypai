@@ -19,6 +19,27 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 CANONICAL_ROUTER_YML = REPO_ROOT / "config" / "inference" / "router.yml"
 
 
+@pytest.fixture(autouse=True)
+def _isolate_router_sqlite_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """Keep router unit tests isolated from ~/.local/state/local-router/local-router-usage.db."""
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    if router_mod._db_conn is not None:
+        try:
+            router_mod._db_conn.close()
+        except Exception:
+            pass
+    monkeypatch.setattr(router_mod, "_db_conn", None)
+    monkeypatch.setattr(router_mod, "_db_dirty", False)
+    monkeypatch.setattr(router_mod, "usage_data_memory", {})
+    yield
+    if router_mod._db_conn is not None:
+        try:
+            router_mod._db_conn.close()
+        except Exception:
+            pass
+        router_mod._db_conn = None
+
+
 def test_canonical_router_yml_loads_all_backends(monkeypatch: pytest.MonkeyPatch) -> None:
     assert CANONICAL_ROUTER_YML.is_file()
     monkeypatch.setenv("LOCAL_ROUTER_CONFIG", str(CANONICAL_ROUTER_YML))
@@ -169,6 +190,13 @@ def test_router_ui_and_non_polling_defaults(monkeypatch: pytest.MonkeyPatch) -> 
         assert re.search(
             r"if\s*\(\s*chartInstance\s*&&\s*chartInstanceMetric\s*===\s*chartMetric\s*\)", html
         )
+        # Phase 18: redundant #searchInput removed; hierarchical model -> |_ agent table present
+        assert "searchInput" not in html
+        assert "filterTable" not in html
+        assert "models_hierarchy" in html
+        assert "sortModelsHierarchy" in html
+        assert "MODEL / |_ AGENT" in html
+        assert "if (document.hidden || sseConnected)" in html
 
 
 def test_router_health_exposes_backend_details_without_api_paths(
