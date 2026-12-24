@@ -100,7 +100,8 @@ Close the phase with full live verification and SSOT cleanup before starting the
 3. Deploy config/manifest/script changes through Principal Gateway `POST /v1/system/upgrade` (and execute any Principal-approved host steps such as local `lifeos` peer cutovers via `peers-mcp` or live hardware recalibrations).
 4. Run live checks for every new Phase `N` capability, plus any required A/B quality or latency gates requiring Principal sign-off.
 5. Execute the **cumulative `Phases 0 → N` regression gate** ([Live E2E Testing](e2e-testing.md)) and add permanent Phase `N` live checks to `docs/e2e-testing.md` where applicable.
-6. Update [History & Decisions](history.md) (condensing delivered milestones and linking `docs/phaseN-design-spec.md`), update [Backlog & TODO](todo.md), verify `make all && make docs` one final time, and commit cleanly.
+6. **Capture Phase Unlocks in [Backlog & TODO](todo.md):** Record newly unlocked possibilities, architectural seams, and follow-on capabilities enabled by Phase `N` into `docs/todo.md` so the Principal can evaluate and integrate them in Phase `N+1`.
+7. Update [History & Decisions](history.md) (condensing delivered milestones and linking `docs/phaseN-design-spec.md`), update [Backlog & TODO](todo.md), verify `make all && make docs` one final time, and commit cleanly.
 
 ---
 
@@ -175,4 +176,5 @@ Scheduled exclusively at major architectural inflection points — **after Step 
 - [ ] *(Milestone phases only)* Deep `security-arch-auditor` Tier 2 gate passed prior to live cutover.
 - [ ] Live cutover applied via Principal Gateway `POST /v1/system/upgrade` (and any Principal-approved host/LifeOS steps completed).
 - [ ] Cumulative `Phases 0 → N` live regression gate passed ([Live E2E Testing](e2e-testing.md)).
+- [ ] Phase `N` newly unlocked possibilities recorded in [Backlog & TODO](todo.md) for Phase `N+1` consideration.
 - [ ] [History & Decisions](history.md) and [Backlog & TODO](todo.md) updated and committed cleanly.

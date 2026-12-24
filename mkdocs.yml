@@ -53,6 +53,7 @@ nav:
       - LifeOS Fresh Install & Upgrade Runbook: lifeos-upgrade-runbook.md
       - Phase Design Playbook: phase-playbook.md
       - Naming & Contracts SSOT: naming-and-contracts.md
+      - Phase 18 Design Spec (Active): phase18-design-spec.md
       - History & Decisions: history.md
       - Backlog & TODO: todo.md
   - Archive:
