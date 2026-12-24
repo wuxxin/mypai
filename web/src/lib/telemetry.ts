@@ -1,5 +1,12 @@
 import { shortHandle } from './format';
-import type { ActiveRunsSummary, NormalizedTurn, OverviewResponse } from './types';
+import type {
+  ActiveRunsSummary,
+  NormalizedTurn,
+  OverviewResponse,
+  RouterHierarchyModel,
+  SystemdUnit,
+  UnitsGroup,
+} from './types';
 
 export interface CallTreeNode {
   turn: NormalizedTurn;
@@ -31,9 +38,14 @@ export function normalizeRpcTurn(raw: Record<string, unknown>): NormalizedTurn {
     runner: String(raw.runner ?? 'omp-rpc'),
     lane: raw.lane ? String(raw.lane) : null,
     source: String(raw.source ?? sessionName),
-    caller_type: raw.caller_type ? String(raw.caller_type) : null,
+    caller_type: raw.caller_type ? String(raw.caller_type) : 'session',
     client_id: raw.client_id ? String(raw.client_id) : null,
     model: String(raw.model ?? '—'),
+    resolved_model: raw.resolved_model ? String(raw.resolved_model) : null,
+    title: raw.title ? String(raw.title) : raw.session_title ? String(raw.session_title) : null,
+    harness_call: raw.harness_call ? String(raw.harness_call) : null,
+    session_size_bytes:
+      typeof raw.session_size_bytes === 'number' ? raw.session_size_bytes : null,
     session_id: raw.session_id ? String(raw.session_id) : null,
     session_name: sessionName,
     status,
@@ -42,8 +54,10 @@ export function normalizeRpcTurn(raw: Record<string, unknown>): NormalizedTurn {
     output_tokens: typeof raw.output_tokens === 'number' ? raw.output_tokens : null,
     tool_calls: typeof raw.tool_calls === 'number' ? raw.tool_calls : null,
     duration_ms: typeof raw.duration_ms === 'number' ? raw.duration_ms : null,
+    cost_usd: typeof raw.cost_usd === 'number' ? raw.cost_usd : null,
     error_summary: raw.error_summary ? String(raw.error_summary) : null,
     started_at: raw.started_at ? String(raw.started_at) : null,
+    finished_at: raw.finished_at ? String(raw.finished_at) : null,
   };
 }
 
@@ -60,6 +74,11 @@ export function normalizeOneOffTurn(raw: Record<string, unknown>): NormalizedTur
     caller_type: raw.caller_type ? String(raw.caller_type) : null,
     client_id: raw.client_id ? String(raw.client_id) : null,
     model: String(raw.model ?? '—'),
+    resolved_model: raw.resolved_model ? String(raw.resolved_model) : null,
+    title: raw.title ? String(raw.title) : null,
+    harness_call: raw.harness_call ? String(raw.harness_call) : null,
+    session_size_bytes:
+      typeof raw.session_size_bytes === 'number' ? raw.session_size_bytes : null,
     session_id: raw.session_id ? String(raw.session_id) : null,
     session_name: null,
     status: String(raw.status ?? 'running').toLowerCase(),
@@ -69,8 +88,157 @@ export function normalizeOneOffTurn(raw: Record<string, unknown>): NormalizedTur
     output_tokens: typeof raw.output_tokens === 'number' ? raw.output_tokens : null,
     tool_calls: null,
     duration_ms: typeof raw.duration_ms === 'number' ? raw.duration_ms : null,
+    cost_usd: typeof raw.cost_usd === 'number' ? raw.cost_usd : null,
     error_summary: raw.error_summary ? String(raw.error_summary) : null,
     started_at: raw.started_at ? String(raw.started_at) : null,
+    finished_at: raw.finished_at ? String(raw.finished_at) : null,
+  };
+}
+
+export function normalizeUnifiedTurn(raw: Record<string, unknown>): NormalizedTurn {
+  const callerType = String(raw.caller_type ?? '').toLowerCase();
+  const kind = String(raw.kind ?? '').toLowerCase();
+  if (kind === 'rpc' || callerType === 'session' || (raw.session && !raw.runner)) {
+    return normalizeRpcTurn({
+      ...raw,
+      session: raw.session ?? raw.session_name ?? raw.session_id ?? raw.source,
+    });
+  }
+  return normalizeOneOffTurn(raw);
+}
+
+/**
+ * Consume unified `overview.turns` when provided by Phase 18 Gateway, falling back gracefully
+ * to legacy `rpc_turns` + `oneoffs` payloads if older fixtures are passed.
+ */
+export function getUnifiedTurns(overview: OverviewResponse | null | undefined): NormalizedTurn[] {
+  if (!overview) return [];
+  if (Array.isArray(overview.turns)) {
+    return overview.turns
+      .filter((r): r is Record<string, unknown> => Boolean(r) && typeof r === 'object')
+      .map(normalizeUnifiedTurn);
+  }
+  const list: NormalizedTurn[] = [];
+  const rpcRaw = Array.isArray(overview.rpc_turns) ? overview.rpc_turns : overview.telemetry ?? [];
+  for (const r of rpcRaw) {
+    if (r && typeof r === 'object') list.push(normalizeRpcTurn(r));
+  }
+  const oneOffRaw = Array.isArray(overview.oneoffs) ? overview.oneoffs : [];
+  for (const r of oneOffRaw) {
+    if (r && typeof r === 'object') list.push(normalizeOneOffTurn(r));
+  }
+  return list;
+}
+
+export function extractRouterHierarchy(
+  overview: OverviewResponse | null | undefined,
+): RouterHierarchyModel[] {
+  if (!overview) return [];
+  const candidates = [
+    overview.router_usage?.models_hierarchy,
+    overview.host?.inference_router?.models_hierarchy,
+    overview.host?.inference_router?.router_usage?.models_hierarchy,
+  ];
+  for (const list of candidates) {
+    if (Array.isArray(list) && list.length > 0) {
+      return list;
+    }
+  }
+  return [];
+}
+
+export interface HostHealthSummary {
+  healthy: boolean;
+  failingCount: number;
+  issues: string[];
+  summaryTooltip: string;
+}
+
+function collectFailedUnits(grp: UnitsGroup | null | undefined): SystemdUnit[] {
+  if (!grp) return [];
+  const all = [
+    ...(grp.targets ?? []),
+    ...(grp.services ?? []),
+    ...(grp.timers ?? []),
+    ...(grp.slices ?? []),
+  ];
+  return all.filter(
+    (u) =>
+      String(u.active_state ?? '').toLowerCase() === 'failed' ||
+      String(u.sub_state ?? '').toLowerCase() === 'failed',
+  );
+}
+
+/**
+ * Compute consolidated `Host` header pill state (retiring separate GW/LLM/Sig/Mob pills).
+ * Returns green healthy state when failingCount === 0, or crisp red failing count badge otherwise.
+ */
+export function computeHostHealth(overview: OverviewResponse | null | undefined): HostHealthSummary {
+  if (!overview) {
+    return {
+      healthy: true,
+      failingCount: 0,
+      issues: [],
+      summaryTooltip: 'Host telemetry loading…',
+    };
+  }
+
+  const issues: string[] = [];
+  const daemons = overview.daemons;
+
+  if (daemons?.gateway && !daemons.gateway.ok) {
+    issues.push('Gateway offline');
+  }
+  if (daemons?.gateway && !daemons.gateway.sse_connected) {
+    issues.push('Signal SSE disconnected');
+  }
+
+  const router = overview.host?.inference_router;
+  const routerOk = Boolean(daemons?.local_router?.ok || overview.inference?.ok || router?.ok);
+  const routerSkipped = Boolean(daemons?.local_router?.skipped || overview.inference?.skipped);
+  if (!routerSkipped) {
+    if (!routerOk) {
+      issues.push('local-router offline');
+    } else if (router?.degraded) {
+      issues.push('local-router degraded');
+    }
+  }
+
+  if (daemons?.dagu && !daemons.dagu.skipped && !daemons.dagu.ok) {
+    issues.push('Dagu offline');
+  }
+  if (daemons?.pulse && !daemons.pulse.skipped && !daemons.pulse.ok) {
+    issues.push('Pulse offline');
+  }
+  if (daemons?.syncthing && !daemons.syncthing.skipped && !daemons.syncthing.ok) {
+    issues.push('Syncthing offline');
+  }
+
+  const mobileAvailExplicit =
+    overview.host?.mobile_devices?.available ?? overview.mobile_presence?.available;
+  if (mobileAvailExplicit === false) {
+    issues.push('GSConnect unavailable');
+  }
+
+  const failedUnits = [
+    ...collectFailedUnits(overview.host?.mypai),
+    ...collectFailedUnits(overview.host?.local_inference),
+  ];
+  for (const unit of failedUnits) {
+    issues.push(`${unit.id || unit.name || 'unit'} failed`);
+  }
+
+  const failingCount = issues.length;
+  const summaryTooltip =
+    failingCount === 0
+      ? 'All services healthy (GW, local-router, Signal SSE, GSConnect)'
+      : `${failingCount} degraded/failed: ${issues.join(' · ')}`;
+
+  return {
+    healthy: failingCount === 0,
+    failingCount,
+    issues,
+    summaryTooltip,
   };
 }
 
@@ -241,14 +409,18 @@ export function deriveActiveRunsSummary(
     }
   }
 
-  const rpcRows = Array.isArray(overview.rpc_turns)
-    ? overview.rpc_turns
-    : Array.isArray(overview.telemetry)
-      ? overview.telemetry
-      : [];
-  const oneOffRows = Array.isArray(overview.oneoffs) ? overview.oneoffs : [];
+  const turnRows = Array.isArray(overview.turns)
+    ? overview.turns
+    : [
+        ...(Array.isArray(overview.rpc_turns)
+          ? overview.rpc_turns
+          : Array.isArray(overview.telemetry)
+            ? overview.telemetry
+            : []),
+        ...(Array.isArray(overview.oneoffs) ? overview.oneoffs : []),
+      ];
   let runningTurns = 0;
-  for (const row of [...rpcRows, ...oneOffRows]) {
+  for (const row of turnRows) {
     if (!row || typeof row !== 'object') continue;
     const st = String((row as Record<string, unknown>).status ?? '').toLowerCase();
     const activeFlag = Boolean((row as Record<string, unknown>).active);

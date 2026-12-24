@@ -26,6 +26,7 @@
     type BoardDecisionActionId,
     type BoardDecisionTone,
   } from '../lib/board';
+  import { clockStore } from '../lib/clock.svelte';
   import { fmtRelativeTime, renderSafeMarkdown, truncateAtWordBoundary } from '../lib/format';
   import { appStore } from '../lib/store.svelte';
   import type {
@@ -42,6 +43,7 @@
     BoardStageRoutes,
   } from '../lib/types';
   import BoardRunLogModal from './BoardRunLogModal.svelte';
+  import Modal, { type ModalBanner } from './Modal.svelte';
   import PlanPreviewModal from './PlanPreviewModal.svelte';
   import UiSurfaceRenderer from './UiSurfaceRenderer.svelte';
 
@@ -604,123 +606,113 @@
     }
   }
 
+  const statusBanner = $derived.by<ModalBanner | null>(() => {
+    if (lastActionFeedback) {
+      return { tone: 'success', message: lastActionFeedback, dismissible: true };
+    }
+    if (submittingDecision) {
+      return { tone: 'running', message: 'Submitting decision…', dismissible: false };
+    }
+    if (cardRunning && isParkOnlyInFlight) {
+      return { tone: 'running', message: inFlightStatusMessage, dismissible: false };
+    }
+    return null;
+  });
+
   function toggleRoutingEditor(): void {
     editingRouting = !editingRouting;
     if (editingRouting) {
       routingSectionEl?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     }
   }
-
-  function handleKeydown(ev: KeyboardEvent): void {
-    if (
-      ev.key === 'Escape' &&
-      modalVisible &&
-      !appStore.planModalOpen &&
-      !planModalOpen &&
-      !runModalOpen
-    ) {
-      appStore.closeBoardCard();
-    }
-  }
-
-  function handleBackdropClick(ev: MouseEvent): void {
-    if (ev.target === ev.currentTarget) {
-      appStore.closeBoardCard();
-    }
-  }
 </script>
 
-<svelte:window onkeydown={handleKeydown} />
-
-{#if modalVisible}
-  <div
-    role="dialog"
-    aria-modal="true"
-    aria-label="Work Board card detail"
-    tabindex="-1"
-    onclick={handleBackdropClick}
-    onkeydown={handleKeydown}
-    class="fixed inset-0 z-50 flex justify-end bg-slate-900/40 backdrop-blur-sm dark:bg-slate-950/75"
-  >
-    <div
-      class="flex h-full w-full max-w-5xl flex-col border-l border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-slate-900"
-    >
-      <!-- Modal Header -->
-      <div class="flex items-start justify-between gap-3 border-b border-slate-200 px-5 py-3.5 dark:border-slate-800">
-        {#if card}
-          <div class="min-w-0">
-            <div class="flex flex-wrap items-center gap-2">
-              <code class="rounded bg-sky-500/15 px-1.5 py-0.5 text-xs font-semibold text-sky-700 dark:bg-sky-500/20 dark:text-sky-200">
-                {card.short_id}
-              </code>
-              <h2 class="truncate text-base font-semibold text-slate-900 dark:text-slate-100">
-                {card.title}
-              </h2>
-            </div>
-            <div class="mt-1 flex flex-wrap items-center gap-1.5 text-[11px]">
-              <span
-                class="rounded-full border px-2 py-0.5 font-semibold {card.privacy_scope ===
-                'private_required'
-                  ? 'border-sky-500/50 bg-sky-500/10 text-sky-700 dark:bg-sky-500/15 dark:text-sky-200'
-                  : 'border-violet-500/40 bg-violet-500/10 text-violet-700 dark:bg-violet-500/15 dark:text-violet-200'}"
-              >
-                {card.privacy_scope === 'private_required'
-                  ? 'PRIVATE (LOCAL ONLY)'
-                  : 'NON-PRIVATE (HYBRID)'}
-              </span>
-              <span
-                class="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 {cardRunning
-                  ? 'border-emerald-500/60 bg-emerald-500/20 font-semibold text-emerald-700 ring-1 ring-emerald-400/40 shadow-[0_0_12px_rgba(16,185,129,0.28)] dark:text-emerald-300'
-                  : 'border-slate-300 bg-slate-100 text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200'}"
-              >
-                {#if cardRunning}
-                  <span class="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400"></span>
-                {/if}
-                <span>{card.status}</span>
-              </span>
-              <span
-                class="rounded-full border px-2 py-0.5 {card.risk_level === 'high'
-                  ? 'border-rose-500/50 bg-rose-500/15 text-rose-700 dark:text-rose-200'
-                  : 'border-slate-300 bg-slate-100 text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'}"
-              >
-                risk: {card.risk_level}
-              </span>
-              <span class="text-slate-600 dark:text-slate-400">
-                p{card.priority} · attempt #{card.attempt_count} · {card.revision_count} rev
-              </span>
-              {#if (card.merged_from_ids?.length ?? 0) > 0}
-                <span class="rounded-full border border-sky-500/40 bg-sky-500/10 px-2 py-0.5 text-sky-700 dark:text-sky-200">
-                  merged from: {card.merged_from_ids?.join(', ')}
-                </span>
-              {/if}
-            </div>
+<Modal
+  open={modalVisible}
+  onClose={() => appStore.closeBoardCard()}
+  variant="drawer"
+  maxWidthClass="max-w-5xl"
+  zIndexClass="z-50"
+  ariaLabel="Work Board card detail"
+  banner={statusBanner}
+  onDismissBanner={() => (lastActionFeedback = null)}
+  bodyClass="space-y-5 p-5"
+>
+  {#snippet header()}
+    <div class="flex items-start justify-between gap-3">
+      {#if card}
+        <div class="min-w-0">
+          <div class="flex flex-wrap items-center gap-2">
+            <code class="rounded bg-sky-500/15 px-1.5 py-0.5 text-xs font-semibold text-sky-700 dark:bg-sky-500/20 dark:text-sky-200">
+              {card.short_id}
+            </code>
+            <h2 class="truncate text-base font-semibold text-slate-900 dark:text-slate-100">
+              {card.title}
+            </h2>
           </div>
-        {:else}
-          <div class="text-sm font-medium text-slate-700 dark:text-slate-300">Loading card…</div>
-        {/if}
-
-        <div class="flex shrink-0 items-center gap-2">
-          {#if card && hasRunHandle}
-            <button
-              type="button"
-              onclick={() => (runModalOpen = true)}
-              class="rounded-lg border border-sky-500/45 bg-sky-500/10 px-2.5 py-1 text-xs font-medium text-sky-700 hover:bg-sky-500/20 dark:bg-sky-500/15 dark:text-sky-200"
+          <div class="mt-1 flex flex-wrap items-center gap-1.5 text-[11px]">
+            <span
+              class="rounded-full border px-2 py-0.5 font-semibold {card.privacy_scope ===
+              'private_required'
+                ? 'border-sky-500/50 bg-sky-500/10 text-sky-700 dark:bg-sky-500/15 dark:text-sky-200'
+                : 'border-violet-500/40 bg-violet-500/10 text-violet-700 dark:bg-violet-500/15 dark:text-violet-200'}"
             >
-              View Run
-            </button>
-          {/if}
+              {card.privacy_scope === 'private_required'
+                ? 'PRIVATE (LOCAL ONLY)'
+                : 'NON-PRIVATE (HYBRID)'}
+            </span>
+            <span
+              class="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 {cardRunning
+                ? 'border-emerald-500/60 bg-emerald-500/20 font-semibold text-emerald-700 ring-1 ring-emerald-400/40 shadow-[0_0_12px_rgba(16,185,129,0.28)] dark:text-emerald-300'
+                : 'border-slate-300 bg-slate-100 text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200'}"
+            >
+              {#if cardRunning}
+                <span class="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400"></span>
+              {/if}
+              <span>{card.status}</span>
+            </span>
+            <span
+              class="rounded-full border px-2 py-0.5 {card.risk_level === 'high'
+                ? 'border-rose-500/50 bg-rose-500/15 text-rose-700 dark:text-rose-200'
+                : 'border-slate-300 bg-slate-100 text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'}"
+            >
+              risk: {card.risk_level}
+            </span>
+            <span class="text-slate-600 dark:text-slate-400">
+              p{card.priority} · attempt #{card.attempt_count} · {card.revision_count} rev
+            </span>
+            {#if (card.merged_from_ids?.length ?? 0) > 0}
+              <span class="rounded-full border border-sky-500/40 bg-sky-500/10 px-2 py-0.5 text-sky-700 dark:text-sky-200">
+                merged from: {card.merged_from_ids?.join(', ')}
+              </span>
+            {/if}
+          </div>
+        </div>
+      {:else}
+        <div class="text-sm font-medium text-slate-700 dark:text-slate-300">Loading card…</div>
+      {/if}
+
+      <div class="flex shrink-0 items-center gap-2">
+        {#if card && hasRunHandle}
           <button
             type="button"
-            onclick={() => appStore.closeBoardCard()}
-            class="rounded-lg border border-slate-300 px-2.5 py-1 text-xs text-slate-700 hover:bg-slate-100 hover:text-slate-950 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white"
+            onclick={() => (runModalOpen = true)}
+            class="rounded-lg border border-sky-500/45 bg-sky-500/10 px-2.5 py-1 text-xs font-medium text-sky-700 hover:bg-sky-500/20 dark:bg-sky-500/15 dark:text-sky-200"
           >
-            Close
+            View Run
           </button>
-        </div>
+        {/if}
+        <button
+          type="button"
+          onclick={() => appStore.closeBoardCard()}
+          class="rounded-lg border border-slate-300 px-2.5 py-1 text-xs text-slate-700 hover:bg-slate-100 hover:text-slate-950 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white"
+        >
+          Close
+        </button>
       </div>
+    </div>
+  {/snippet}
 
-      <!-- Body -->
-      <div class="thin-scroll flex-1 space-y-5 overflow-y-auto p-5">
         {#if appStore.boardCardDetailLoading && !card}
           <p class="text-sm text-slate-600 dark:text-slate-400">Loading card details…</p>
         {:else if card}
@@ -744,7 +736,7 @@
                 </div>
                 {#if card.stage_started_at}
                   <span class="text-[11px] opacity-80">
-                    stage started {fmtRelativeTime(card.stage_started_at)}
+                    stage started {fmtRelativeTime(card.stage_started_at, clockStore.nowMs)}
                   </span>
                 {/if}
               </div>
@@ -755,17 +747,6 @@
           {/if}
 
           <!-- Unified Decision / In-Flight Status -->
-          {#if lastActionFeedback}
-            <button
-              type="button"
-              onclick={() => (lastActionFeedback = null)}
-              class="flex w-full items-center justify-between gap-2 rounded-xl border border-emerald-500/45 bg-emerald-500/10 px-3.5 py-2.5 text-left text-xs font-medium text-emerald-800 hover:bg-emerald-500/15 dark:border-emerald-400/40 dark:bg-emerald-500/15 dark:text-emerald-200"
-            >
-              <span>✓ {lastActionFeedback}</span>
-              <span class="text-[11px] opacity-75">Dismiss</span>
-            </button>
-          {/if}
-
           {#if activeDecision && isParkOnlyInFlight}
             <div class="space-y-2.5 rounded-xl border border-emerald-500/40 bg-emerald-500/5 p-3.5 text-xs dark:border-emerald-500/35 dark:bg-emerald-500/10">
               <div class="flex flex-wrap items-center justify-between gap-2">
@@ -1628,38 +1609,36 @@
             </div>
           {/if}
         {/if}
-      </div>
 
-      <!-- Dedicated Card Management Footer -->
-      {#if card}
-        <div class="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 bg-slate-50/90 px-5 py-2.5 dark:border-slate-800 dark:bg-slate-950/80">
-          <div class="flex flex-wrap items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400">
-            <code class="font-mono">{card.id}</code>
-            <span>· updated {fmtRelativeTime(card.updated_at)}</span>
-          </div>
-          <div class="flex flex-wrap items-center gap-2">
-            {#if hasRunHandle}
-              <button
-                type="button"
-                onclick={() => (runModalOpen = true)}
-                class="rounded-lg border border-sky-500/40 bg-sky-500/10 px-2.5 py-1 text-xs font-medium text-sky-700 hover:bg-sky-500/20 dark:bg-sky-500/15 dark:text-sky-200"
-              >
-                View Run
-              </button>
-            {/if}
+  {#snippet footer()}
+    {#if card}
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex flex-wrap items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+          <code class="font-mono">{card.id}</code>
+          <span>· updated {fmtRelativeTime(card.updated_at, clockStore.nowMs)}</span>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          {#if hasRunHandle}
             <button
               type="button"
-              onclick={() => void appStore.deleteCard(card.id)}
-              class="rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1 text-xs font-medium text-rose-700 hover:bg-rose-500/20 dark:text-rose-200"
+              onclick={() => (runModalOpen = true)}
+              class="rounded-lg border border-sky-500/40 bg-sky-500/10 px-2.5 py-1 text-xs font-medium text-sky-700 hover:bg-sky-500/20 dark:bg-sky-500/15 dark:text-sky-200"
             >
-              Delete
+              View Run
             </button>
-          </div>
+          {/if}
+          <button
+            type="button"
+            onclick={() => void appStore.deleteCard(card.id)}
+            class="rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1 text-xs font-medium text-rose-700 hover:bg-rose-500/20 dark:text-rose-200"
+          >
+            Delete
+          </button>
         </div>
-      {/if}
-    </div>
-  </div>
-{/if}
+      </div>
+    {/if}
+  {/snippet}
+</Modal>
 
 <BoardRunLogModal
   open={effectiveRunModalOpen && Boolean(card)}

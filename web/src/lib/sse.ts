@@ -8,6 +8,7 @@ export const SSE_TOPICS = [
   'events',
   'telemetry',
   'sessions',
+  'session_live',
   'board',
   'inference',
   'pim',

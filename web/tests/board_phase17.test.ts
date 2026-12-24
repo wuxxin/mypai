@@ -226,13 +226,14 @@ describe('Phase 17 board API client & route contracts', () => {
     }
   });
 
-  test('no deprecated /routing endpoint alias remains in web/src', () => {
+  test('no deprecated board /routing endpoint alias remains in web/src', () => {
     const srcRoot = join(import.meta.dir, '..', 'src');
     const apiSrc = readFileSync(join(srcRoot, 'lib', 'api.ts'), 'utf8');
     const modalSrc = readFileSync(join(srcRoot, 'components', 'BoardCardDetailModal.svelte'), 'utf8');
-    expect(apiSrc).not.toContain('/routing');
+    expect(apiSrc).not.toMatch(/\/board\/cards\/[^'"`]*\/routing/);
     expect(modalSrc).not.toContain('/routing');
     expect(apiSrc).toContain('/privacy-scope');
+    expect(apiSrc).toContain('/ui/presence/routing');
   });
 });
 

@@ -1,8 +1,10 @@
-export type RouteView = 'attention' | 'board' | 'chat' | 'pim' | 'activity';
+export type RouteView = 'attention' | 'board' | 'chat' | 'pim' | 'sessions';
 
 export type RoutingMode = 'auto' | 'desktop' | 'mobile' | 'dnd';
 
-export type DrawerTab = 'sessions' | 'inference' | 'processes' | 'devices' | 'ops';
+export type DrawerTab = 'inference' | 'processes' | 'devices' | 'ops';
+
+export type ChatTraceMode = 'split' | 'merged';
 
 export type AttentionUrgency = 'low' | 'normal' | 'urgent';
 export type AttentionItemKind = 'approval' | 'ask' | 'board_plan' | 'board_review' | 'inform';
@@ -608,6 +610,10 @@ export interface NormalizedTurn {
   caller_type: string | null;
   client_id: string | null;
   model: string;
+  resolved_model?: string | null;
+  title?: string | null;
+  harness_call?: string | null;
+  session_size_bytes?: number | null;
   session_id: string | null;
   session_name: string | null;
   status: string;
@@ -616,8 +622,124 @@ export interface NormalizedTurn {
   output_tokens: number | null;
   tool_calls: number | null;
   duration_ms: number | null;
+  cost_usd?: number | null;
   error_summary: string | null;
   started_at: string | null;
+  finished_at?: string | null;
+}
+
+export interface FinishedAgentSummary {
+  agent_id: string;
+  source: string;
+  harness_call: string | null;
+  title: string | null;
+  session_size_bytes: number | null;
+  model: string | null;
+  resolved_model: string | null;
+  status: string;
+  duration_ms: number | null;
+  finished_at: string | null;
+  total_tokens: number | null;
+  cost_usd: number | null;
+  call_id: string | null;
+}
+
+export interface RouterSubRequest {
+  id?: number | string;
+  ts?: string | null;
+  client_id?: string | null;
+  model?: string | null;
+  resolved_model?: string | null;
+  endpoint?: string | null;
+  stream?: boolean | number | null;
+  status_code?: number | null;
+  duration_ms?: number | null;
+  prompt_tokens?: number | null;
+  cached_tokens?: number | null;
+  completion_tokens?: number | null;
+  tok_per_sec?: number | null;
+  call_id?: string | null;
+  parent_call_id?: string | null;
+  error?: string | null;
+}
+
+export interface TurnRouterRequestsResponse {
+  call_id: string;
+  requests: RouterSubRequest[];
+  error?: string | null;
+}
+
+export interface SessionLiveDaguStep {
+  name: string;
+  status: string;
+  started_at?: string | null;
+  finished_at?: string | null;
+  log_tail?: string | null;
+}
+
+export interface SessionLiveDaguResponse {
+  dag_name: string;
+  run_id: string;
+  status: string;
+  started_at?: string | null;
+  finished_at?: string | null;
+  steps: SessionLiveDaguStep[];
+  read_only: boolean;
+  error?: string | null;
+}
+
+export interface SessionLiveRpcTool {
+  id: string;
+  name: string;
+  status: string;
+  duration_ms?: number | null;
+  preview?: string | null;
+}
+
+export interface SessionLiveRpcEvent {
+  ts?: string | null;
+  kind: string;
+  text?: string | null;
+  tool_name?: string | null;
+  status?: string | null;
+  duration_ms?: number | null;
+}
+
+export interface SessionLiveRpcResponse {
+  session_name: string;
+  status: string;
+  active_turn_id?: string | number | null;
+  started_at?: string | null;
+  thinking_preview?: string | null;
+  tools: SessionLiveRpcTool[];
+  events: SessionLiveRpcEvent[];
+  read_only: boolean;
+  error?: string | null;
+}
+
+export interface RouterHierarchyAgent {
+  agent: string;
+  calls: number;
+  stream_calls: number;
+  input_tokens: number;
+  cached_tokens: number;
+  output_tokens: number;
+  avg_tok_per_sec: number | null;
+  avg_duration_ms: number | null;
+  error_calls: number;
+}
+
+export interface RouterHierarchyModel {
+  model: string;
+  calls: number;
+  stream_calls: number;
+  input_tokens: number;
+  cached_tokens: number;
+  output_tokens: number;
+  avg_tok_per_sec: number | null;
+  avg_duration_ms: number | null;
+  error_calls: number;
+  agents: RouterHierarchyAgent[];
 }
 
 export interface GpuTelemetry {
@@ -658,6 +780,8 @@ export interface InferenceRouterSnapshot {
   backends: InferenceBackendInfo[];
   slots: { available: boolean; active: number; total: number } | null;
   models: Array<{ id: string; owned_by?: string; object?: string }>;
+  models_hierarchy?: RouterHierarchyModel[];
+  router_usage?: { models_hierarchy?: RouterHierarchyModel[] } | null;
   usage_24h: {
     calls: number;
     calls_active: number;
@@ -881,6 +1005,9 @@ export interface OverviewResponse {
   decision_audit?: DecisionAuditEntry[];
   events: GatewayAuditEvent[];
   telemetry: Array<Record<string, unknown>>;
+  turns?: Array<Record<string, unknown>>;
+  finished_agents?: FinishedAgentSummary[];
+  router_usage?: { models_hierarchy?: RouterHierarchyModel[] } | null;
   rpc_turns?: Array<Record<string, unknown>>;
   oneoffs: Array<Record<string, unknown>>;
 }
@@ -921,6 +1048,18 @@ export interface LiveTraceToolEntry {
   updatedAt: string | null;
 }
 
+export interface LiveTraceTimelineEntry {
+  id: string;
+  kind: 'thinking' | 'tool';
+  ts: string | null;
+  text?: string;
+  toolId?: string;
+  tool?: string;
+  status?: LiveTraceToolStatus;
+  durationMs?: number | null;
+  preview?: string | null;
+}
+
 export interface ChatLiveTraceState {
   active: boolean;
   sessionId: string | null;
@@ -928,6 +1067,7 @@ export interface ChatLiveTraceState {
   sourceChannel: string | null;
   thinkingText: string;
   tools: LiveTraceToolEntry[];
+  timeline?: LiveTraceTimelineEntry[];
   startedAt: string | null;
   finishedAt: string | null;
   lastError: string | null;
