@@ -232,7 +232,7 @@ Scheduled LifeOS clocks, maintenance pipelines, and Work Board stage DAGs run in
 - **Per-minute `statusline-refresh`:** Retired; the compiled Rust `statusline-fast` binary (`LIFEOS/STATUSLINE/fast/`) is built and `.proven` for low-overhead statusline rendering.
 - **Linux `SchedulerWatch` / `CloudPager` pagers:** Retired in `LIFEOS/PULSE/pulse.ts` on Linux (macOS `launchd` freeze/cloud pagers run only on `darwin` or when `LIFEOS_PULSE_PAGER=1` is explicitly set).
 
-The canonical 21-DAG roster (13 scheduled/on-demand/HITL DAGs incl. `hitl-smoke` + 8 Work Board stage DAGs orchestrated by `BoardDispatcher` + `BoardService`) and workflow helpers (`omp-call --workflow`, `agy-call --probe|--workflow`, `llm-call`, `local-media`, `local-pim recap`, `principal-{inform,approval,ask} --from-dagu`, `codex-shim`, `board-stage`, `render-diff-html`, `lifeos-signal-harvest`) are documented in [Services — Dagu Worker Routing & DAGs](services.md#dagu-v2311-worker-routing-7-queue-topology-23-canonical-dags). *(Phase 18 retired `morning-review.yaml`, `evening-review.yaml`, and `bin/principal-mood`.)*
+The canonical 21-DAG roster (13 scheduled/on-demand/HITL DAGs incl. `hitl-smoke` + 8 Work Board stage DAGs orchestrated by `BoardDispatcher` + `BoardService`) and workflow helpers (`omp-call --workflow`, `agy-call --probe|--workflow`, `llm-call`, `local-media`, `local-pim recap`, `principal-{inform,approval,ask} --from-dagu`, `codex-shim`, `board-stage`, `render-diff-html`, `lifeos-signal-harvest`) are documented in [Services — Dagu Worker Routing & DAGs](services.md#dagu-v2311-worker-routing-7-queue-topology-21-canonical-dags). *(Phase 18 retired `morning-review.yaml`, `evening-review.yaml`, and `bin/principal-mood`.)*
 
 ---
 
