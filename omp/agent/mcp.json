@@ -25,6 +25,7 @@
       "command": "principal-mcp",
       "args": [],
       "env": {
+        "PEERS_ROLE": "${PEERS_ROLE:-limited}",
         "MYPAI_CALLER_SOURCE": "${MYPAI_CALLER_SOURCE:-}",
         "MYPAI_CALLER_TYPE": "${MYPAI_CALLER_TYPE:-}",
         "MYPAI_CALLER_LLM": "${MYPAI_CALLER_LLM:-}",
@@ -36,7 +37,10 @@
     "workflow": {
       "type": "stdio",
       "command": "workflow-mcp",
-      "args": []
+      "args": [],
+      "env": {
+        "PEERS_ROLE": "${PEERS_ROLE:-limited}"
+      }
     }
   }
 }

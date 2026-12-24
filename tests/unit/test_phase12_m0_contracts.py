@@ -80,21 +80,20 @@ def test_canonical_gateway_yml_phase12_sections() -> None:
     assert file_cfg.attention.urgent.cc_both is True
     assert file_cfg.attention.urgent.bypass_dnd_and_silent is True
 
-    assert file_cfg.chat.summary_model == "nanbeige4.3-3b"
+    assert file_cfg.chat.summary_model == "tiny"
 
-    vg = file_cfg.board.validity_gate
-    assert vg.enabled is True
-    assert vg.auto_approve_low_risk is True
-    assert vg.model == "qwen3.8-flash-next"
-    assert vg.reasoning_effort == "medium"
-    assert vg.max_tokens >= 1536
+    review_judge = file_cfg.decisions.judges["review-judge"]
+    assert review_judge.runner == "direct_llm"
+    assert review_judge.model == "chat"
+    assert review_judge.reasoning_effort == "medium"
+    assert review_judge.max_tokens >= 1536
 
     cfg = GatewayConfig()
     cfg.apply_file_config(file_cfg)
-    assert cfg.chat_summary_model == "nanbeige4.3-3b"
+    assert cfg.chat_summary_model == "tiny"
     assert cfg.attention.rule_for("low").interrupt_desktop is False
     assert cfg.attention.rule_for("urgent").cc_both is True
-    assert cfg.board.validity_gate.auto_approve_low_risk is True
+    assert cfg.decisions.enabled is True
 
 
 def test_hybrid_stage_routes_privacy_invariant_and_roots(tmp_path: Path) -> None:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import httpx
 import pytest
@@ -515,7 +515,4 @@ async def test_hitl_bridge_reconciles_direct_dagu_ui_decisions_into_board_cards(
     after3 = await board.get_card(c3["id"])
     assert after3["status"] == "backlog"
     assert after3["dagu_hitl_step"] is None
-    assert (
-        cast(list[dict[str, Any]], await board.list_events(c3["id"]))[0]["event_type"]
-        == "hitl_pushed_back_external"
-    )
+    assert (await board.list_events(c3["id"]))[0]["event_type"] == "hitl_pushed_back_external"

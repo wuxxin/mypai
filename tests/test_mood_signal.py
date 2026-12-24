@@ -1050,29 +1050,29 @@ async def test_slash_mood_when_wizard_unconfigured(tmp_path: Path) -> None:
         await router.stop()
 
 
-def test_evening_review_dag_cutover_and_json_escaping() -> None:
+def test_evening_review_dag_cutover_and_json_escaping(tmp_path: Path) -> None:
     dag_path = REPO_ROOT / "workflows" / "dagu" / "dags" / "evening-review.yaml"
     raw = dag_path.read_text(encoding="utf-8")
     doc = yaml.safe_load(raw)
 
     assert doc["schedule"] == "0 22 * * *"
     assert doc["queue"] == "exec-local"
-    assert "DAG_FAILED_STEPS" in doc["handler_on"]["failure"]["run"]
+    assert "handler_on" not in doc  # inherits base.yaml failure handler (Phase 17 SSOT)
 
     # Legacy deletion assertions
     assert "seed_evening_review" not in raw
     assert "--conversation-seed" not in raw
-    for retired in ("curl ", "http ", "jq ", ":22085", ":21080"):
+    for retired in ("curl ", "http ", "jq ", ":22085", ":21080", "python3 -c"):
         assert retired not in raw, f"Retired pattern {retired!r} found in evening-review.yaml"
 
     steps = {s["name"]: s for s in doc["steps"]}
     assert list(steps.keys()) == ["fetch_pim_snapshot", "trigger_mood_review"]
+    assert "local-pim recap" in steps["fetch_pim_snapshot"]["run"]
     trig = steps["trigger_mood_review"]
     assert trig["depends"] == ["fetch_pim_snapshot"]
     run_script = trig["run"]
-    assert "${consts.PRINCIPAL_GATEWAY}" in run_script
-    assert "/v1/mood/reviews/trigger" in run_script
-    assert "PRINCIPAL_GATEWAY_TOKEN" in run_script
+    assert "principal-mood trigger" in run_script
+    assert "--period evening" in run_script
     assert "dagu:evening-review" in run_script
 
     # Execute the actual trigger_mood_review shell snippet against a local HTTP server
@@ -1105,6 +1105,9 @@ def test_evening_review_dag_cutover_and_json_escaping() -> None:
         tricky_snapshot = "**Today calendar recap:**\n- 10:00 \"Sync\" & café — note with \\backslash and 'quotes'"
         env = {
             **os.environ,
+            "PATH": f"{REPO_ROOT / 'bin'}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+            "XDG_DATA_HOME": str(tmp_path / "xdg-empty"),
+            "PYTHONPATH": str(REPO_ROOT / "src"),
             "PRINCIPAL_GATEWAY_TOKEN": "test-gw-token-123",
             "PIM_SNAPSHOT": tricky_snapshot,
         }

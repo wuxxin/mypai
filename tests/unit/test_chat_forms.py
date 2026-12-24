@@ -104,8 +104,9 @@ def test_omp_agent_config_and_shared_mcp_env_keying() -> None:
     assert servers["peers"]["env"]["PEERS_ROLE"] == "${PEERS_ROLE:-limited}"
     assert servers["peers"]["env"]["MYPAI_CALLER_SOURCE"] == "${MYPAI_CALLER_SOURCE:-}"
     assert servers["peers"]["env"]["MYPAI_SESSION_ID"] == "${MYPAI_SESSION_ID:-}"
+    assert servers["principal"]["env"]["PEERS_ROLE"] == "${PEERS_ROLE:-limited}"
     assert servers["principal"]["env"]["MYPAI_CALLER_SOURCE"] == "${MYPAI_CALLER_SOURCE:-}"
     assert servers["principal"]["env"]["MYPAI_SESSION_ID"] == "${MYPAI_SESSION_ID:-}"
-    # Stateless servers stay un-keyed per session so they remain shared across concurrent sessions
+    assert servers["workflow"]["env"]["PEERS_ROLE"] == "${PEERS_ROLE:-limited}"
+    # Stateless media server stays un-keyed per session so it remains shared across concurrent sessions
     assert "env" not in servers["local-tools"]
-    assert "env" not in servers["workflow"]

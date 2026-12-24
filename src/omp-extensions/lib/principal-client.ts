@@ -1,5 +1,5 @@
 /**
- * Thin HTTP client for mypai-principal-gateway (:22085) shared by PrincipalIoExtension.ts
+ * Thin HTTP client for mypai-gateway shared by PrincipalIoExtension.ts
  * and OmpHooksBridge.ts (headless PreToolUse fail-closed fallback).
  */
 
@@ -100,8 +100,8 @@ export function isPrincipalRoutingEnabled(): boolean {
 
 /**
  * Detect whether the current omp session is an interactive TTY session.
- * Interactive TTY sessions route informs only to :22085 and keep approvals/ask in TUI.
- * Non-interactive / RPC / background sessions route informs, approvals, AND ask to :22085.
+ * Interactive TTY sessions route informs to mypai-gateway and keep approvals/ask in TUI.
+ * Non-interactive / RPC / background sessions route informs, approvals, AND ask to mypai-gateway.
  */
 export function isInteractiveSession(ctx: unknown): boolean {
   const forcedMode = (process.env.MYPAI_PRINCIPAL_MODE ?? "").trim().toLowerCase();

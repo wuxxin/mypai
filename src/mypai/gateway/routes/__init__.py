@@ -1,4 +1,4 @@
-"""Modular HTTP route builders for mypai-principal-gateway."""
+"""Modular HTTP route builders for mypai-gateway."""
 
 from __future__ import annotations
 

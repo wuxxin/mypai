@@ -98,23 +98,11 @@ steps:
     timeout_sec: 30
     run: |
       set -euo pipefail
-      RESOLVED="${PLAN_ID:-}"
-      if [[ -n "${PRINCIPAL_GATEWAY_TOKEN:-}" ]]; then
-        CARD_JSON="$(curl -fsS -H "Authorization: Bearer ${PRINCIPAL_GATEWAY_TOKEN}" "${consts.PRINCIPAL_GATEWAY}/v1/board/cards/${CARD_ID}" 2>/dev/null || true)"
-        if [[ -n "${CARD_JSON}" ]]; then
-          FETCHED_ID="$(printf '%s' "${CARD_JSON}" | jq -r '.card.plan_id // .plan_id // empty')"
-          if [[ -n "${FETCHED_ID}" ]]; then
-            RESOLVED="${FETCHED_ID}"
-          fi
-        fi
-        if [[ -n "${DAG_RUN_ARTIFACTS_DIR:-}" ]]; then
-          mkdir -p "${DAG_RUN_ARTIFACTS_DIR}"
-          curl -fsS -H "Authorization: Bearer ${PRINCIPAL_GATEWAY_TOKEN}" \
-            "${consts.PRINCIPAL_GATEWAY}/v1/board/cards/${CARD_ID}/plan" \
-            -o "${DAG_RUN_ARTIFACTS_DIR}/plan.json" 2>/dev/null || printf '{}\n' > "${DAG_RUN_ARTIFACTS_DIR}/plan.json"
-        fi
+      STAGE_ARGS=(--card-id "${CARD_ID}" --field plan_id --default "${PLAN_ID:-}" --gateway-url "${consts.PRINCIPAL_GATEWAY}")
+      if [[ -n "${DAG_RUN_ARTIFACTS_DIR:-}" ]]; then
+        STAGE_ARGS+=(--stage-plan-dir "${DAG_RUN_ARTIFACTS_DIR}")
       fi
-      printf '%s\n' "${RESOLVED}"
+      board-stage stage-hitl "${STAGE_ARGS[@]}"
     output: RESOLVED_PLAN_ID
 
   - id: plan_review
@@ -184,17 +172,7 @@ steps:
     timeout_sec: 30
     run: |
       set -euo pipefail
-      RESOLVED="${BUILD_COMMIT_SHA:-}"
-      if [[ -n "${PRINCIPAL_GATEWAY_TOKEN:-}" ]]; then
-        CARD_JSON="$(curl -fsS -H "Authorization: Bearer ${PRINCIPAL_GATEWAY_TOKEN}" "${consts.PRINCIPAL_GATEWAY}/v1/board/cards/${CARD_ID}" 2>/dev/null || true)"
-        if [[ -n "${CARD_JSON}" ]]; then
-          FETCHED_SHA="$(printf '%s' "${CARD_JSON}" | jq -r '.card.build_commit_sha // .build_commit_sha // empty')"
-          if [[ -n "${FETCHED_SHA}" ]]; then
-            RESOLVED="${FETCHED_SHA}"
-          fi
-        fi
-      fi
-      printf '%s\n' "${RESOLVED}"
+      board-stage stage-hitl --card-id "${CARD_ID}" --field build_commit_sha --default "${BUILD_COMMIT_SHA:-}" --gateway-url "${consts.PRINCIPAL_GATEWAY}"
     output: RESOLVED_BUILD_SHA
 
   - id: verify
@@ -220,14 +198,8 @@ steps:
     timeout_sec: 30
     run: |
       set -euo pipefail
-      if [[ -n "${DAG_RUN_ARTIFACTS_DIR:-}" && -n "${PRINCIPAL_GATEWAY_TOKEN:-}" ]]; then
-        mkdir -p "${DAG_RUN_ARTIFACTS_DIR}/evidence"
-        curl -fsS -H "Authorization: Bearer ${PRINCIPAL_GATEWAY_TOKEN}" \
-          "${consts.PRINCIPAL_GATEWAY}/v1/board/cards/${CARD_ID}/artifacts/goal-evidence.md" \
-          -o "${DAG_RUN_ARTIFACTS_DIR}/evidence/goal-evidence.md" 2>/dev/null || true
-        curl -fsS -H "Authorization: Bearer ${PRINCIPAL_GATEWAY_TOKEN}" \
-          "${consts.PRINCIPAL_GATEWAY}/v1/board/cards/${CARD_ID}/artifacts/diff.html" \
-          -o "${DAG_RUN_ARTIFACTS_DIR}/evidence/diff.html" 2>/dev/null || true
+      if [[ -n "${DAG_RUN_ARTIFACTS_DIR:-}" ]]; then
+        board-stage stage-hitl --card-id "${CARD_ID}" --stage-evidence-dir "${DAG_RUN_ARTIFACTS_DIR}" --gateway-url "${consts.PRINCIPAL_GATEWAY}"
       fi
 
   - id: ship_review
@@ -282,17 +254,7 @@ steps:
     timeout_sec: 30
     run: |
       set -euo pipefail
-      RESOLVED="${APPROVAL_ID:-}"
-      if [[ -n "${PRINCIPAL_GATEWAY_TOKEN:-}" ]]; then
-        CARD_JSON="$(curl -fsS -H "Authorization: Bearer ${PRINCIPAL_GATEWAY_TOKEN}" "${consts.PRINCIPAL_GATEWAY}/v1/board/cards/${CARD_ID}" 2>/dev/null || true)"
-        if [[ -n "${CARD_JSON}" ]]; then
-          FETCHED_APPROVAL="$(printf '%s' "${CARD_JSON}" | jq -r '.card.approval_id // .approval_id // empty')"
-          if [[ -n "${FETCHED_APPROVAL}" ]]; then
-            RESOLVED="${FETCHED_APPROVAL}"
-          fi
-        fi
-      fi
-      printf '%s\n' "${RESOLVED}"
+      board-stage stage-hitl --card-id "${CARD_ID}" --field approval_id --default "${APPROVAL_ID:-}" --gateway-url "${consts.PRINCIPAL_GATEWAY}"
     output: RESOLVED_APPROVAL_ID
 
   - id: ship

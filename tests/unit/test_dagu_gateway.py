@@ -339,67 +339,15 @@ def test_dagu_shell_helpers(tmp_path: Any) -> None:
     )
     assert res_agy.stdout.strip() == "Cloud OK"
 
-    # 3. Mock principal-approval & principal-inform -> verify workflow-approval & workflow-inform flags
-    fake_echo = tmp / "fake-echo"
-    fake_echo.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$@"\n', encoding="utf-8")
-    fake_echo.chmod(0o755)
-    wf_env = {
-        **os.environ,
-        "DAG_NAME": "daily-digest",
-        "DAG_RUN_ID": "run123",
-        "WORKFLOW_APPROVAL_BIN": str(fake_echo),
-        "WORKFLOW_INFORM_BIN": str(fake_echo),
-    }
-    res_ap = subprocess.run(
-        [
-            str(bin_dir / "workflow-approval"),
-            "--step",
-            "gate1",
-            "--ttl-seconds",
-            "1800",
-            "--title",
-            "T",
-            "--summary",
-            "S",
-        ],
-        capture_output=True,
-        text=True,
-        env=wf_env,
-        check=True,
-    )
-    ap_lines = res_ap.stdout.splitlines()
-    assert "--ttl-seconds" in ap_lines
-    assert "1800" in ap_lines
-    assert "dagu://daily-digest/run123/gate1" in ap_lines
-    assert "workflow:daily-digest" in ap_lines
-    assert "workflow:daily-digest:run123:gate1" in ap_lines
-
-    res_inf = subprocess.run(
-        [
-            str(bin_dir / "workflow-inform"),
-            "--step",
-            "done",
-            "--tier",
-            "work_complete",
-            "--title",
-            "Done",
-            "--body",
-            "All good",
-        ],
-        capture_output=True,
-        text=True,
-        env=wf_env,
-        check=True,
-    )
-    inf_lines = res_inf.stdout.splitlines()
-    assert "workflow:daily-digest" in inf_lines
-    assert "Run=run123" in inf_lines
-    assert "workflow:daily-digest:run123:done" in inf_lines
-    assert "work_complete" in inf_lines
+    # 3. Retired workflow-{approval,inform} deleted; principal-{approval,inform} --from-dagu replace them
+    assert not (bin_dir / "workflow-approval").exists()
+    assert not (bin_dir / "workflow-inform").exists()
+    assert (bin_dir / "principal-approval").is_file()
+    assert (bin_dir / "principal-inform").is_file()
 
 
 def test_dagu_dags_use_unified_informs_and_wrappers(tmp_path: Path) -> None:
-    """All 22 Dagu DAGs use unified wrappers with zero raw :21080/:22085 HTTP calls and pass dagu validate."""
+    """All 24 Dagu DAGs use unified wrappers with zero raw HTTP/port literals and pass dagu validate."""
     import shutil
     import subprocess
 
@@ -410,13 +358,16 @@ def test_dagu_dags_use_unified_informs_and_wrappers(tmp_path: Path) -> None:
     dags_dir = dagu_dir / "dags"
     assert not (dags_dir / "hybrid-coding.yaml").exists()
     dag_files = sorted(dags_dir.glob("*.yaml"))
-    assert len(dag_files) == 22
+    assert len(dag_files) == 24
 
     retired = (
         "/v1/notifications",
         "/v1/conversations/start",
         "workflow-notify",
         "principal-notify",
+        "workflow-inform",
+        "workflow-approval",
+        "llm-judge",
         "curl ",
         "http ",
         "jq ",
@@ -431,14 +382,9 @@ def test_dagu_dags_use_unified_informs_and_wrappers(tmp_path: Path) -> None:
         assert "harness.run" not in text, f"Competing harness.run found in {dag.name}"
         # Clean for upcoming Dagu v2.32.0 projects -> namespaces rename
         assert "/api/v2/projects" not in text, f"Legacy projects API found in {dag.name}"
-        doc = yaml.safe_load(text)
-        if doc.get("schedule"):
-            sched_fail = ((doc.get("handler_on") or {}).get("failure") or {}).get("run") or ""
-            assert "DAG_FAILED_STEPS" in sched_fail, f"{dag.name} missing DAG_FAILED_STEPS"
 
     assay_doc = yaml.safe_load((dags_dir / "assay-evals.yaml").read_text(encoding="utf-8"))
-    assay_fail_run = ((assay_doc.get("handler_on") or {}).get("failure") or {}).get("run") or ""
-    assert "DAG_FAILED_STEPS" in assay_fail_run
+    assert "handler_on" not in assay_doc  # inherits base.yaml failure handler
     assay_steps = {s["name"]: s for s in assay_doc.get("steps") or []}
     assert '"no_latest":true' in (
         (assay_steps["assay_evals"].get("fail_on") or {}).get("output") or []
@@ -450,12 +396,13 @@ def test_dagu_dags_use_unified_informs_and_wrappers(tmp_path: Path) -> None:
         "monthly-review.yaml",
     ):
         text = (dags_dir / seed_dag).read_text(encoding="utf-8")
-        assert "workflow-inform" in text
+        assert "principal-inform --from-dagu" in text
         assert "--conversation-seed" in text
 
-    # evening-review.yaml uses zero-LLM Mood Review trigger (Phase 16 cutover; legacy seed deleted)
+    # evening-review.yaml uses zero-LLM Mood Review trigger via principal-mood + local-pim recap
     er_text = (dags_dir / "evening-review.yaml").read_text(encoding="utf-8")
-    assert "/v1/mood/reviews/trigger" in er_text
+    assert "principal-mood trigger" in er_text
+    assert "local-pim recap" in er_text
     assert "--conversation-seed" not in er_text
     assert "seed_evening_review" not in er_text
 
@@ -464,9 +411,8 @@ def test_dagu_dags_use_unified_informs_and_wrappers(tmp_path: Path) -> None:
     mr_doc = yaml.safe_load(mr_text)
     assert mr_doc.get("schedule") == "30 7 * * *"
     assert mr_doc.get("queue") == "cron-local"
-    assert "/v1/mood/reviews/trigger" in mr_text
-    assert '"kind": "morning"' in mr_text
-    assert '"source": "dagu:morning-review"' in mr_text
+    assert "principal-mood trigger" in mr_text
+    assert "--period morning" in mr_text
     assert "--conversation-seed" not in mr_text
     assert "omp-call" not in mr_text
     assert "llm-call" not in mr_text
@@ -474,6 +420,7 @@ def test_dagu_dags_use_unified_informs_and_wrappers(tmp_path: Path) -> None:
     # daily-digest surfaces pending batched LOCAL ideas fail-open via board-stage list-ideas
     dd_text = (dags_dir / "daily-digest.yaml").read_text(encoding="utf-8")
     assert "board-stage list-ideas" in dd_text
+    assert "local-pim recap" in dd_text
 
     # lifeos-memory-consolidation harvests 24h gateway signals BEFORE synthesize_learning_patterns
     mc_doc = yaml.safe_load(
@@ -486,7 +433,7 @@ def test_dagu_dags_use_unified_informs_and_wrappers(tmp_path: Path) -> None:
         mc_steps["synthesize_learning_patterns"].get("depends") or []
     )
 
-    # All 8 Work Board stage DAGs enforce preconditions, guard_ready, board-stage complete, and failure alerts
+    # All 8 Work Board stage DAGs enforce preconditions, guard_ready, quiet board-stage complete (no alert spam)
     stage_dags = {
         "intake-local.yaml": ("intake-local", True),
         "plan-local.yaml": ("exec-local", True),
@@ -514,11 +461,12 @@ def test_dagu_dags_use_unified_informs_and_wrappers(tmp_path: Path) -> None:
         assert "--outcome ok" in (steps[-1].get("run") or "")
         failure_run = ((doc.get("handler_on") or {}).get("failure") or {}).get("run") or ""
         assert "board-stage complete" in failure_run and "--outcome fail" in failure_run
-        assert "workflow-inform" in failure_run and "--tier alert" in failure_run
+        assert "--tier alert" not in failure_run
+        assert "principal-inform" not in failure_run
         assert "DAG_FAILED_STEPS" in failure_run
 
     mm_text = (dags_dir / "multimodal-ingest.yaml").read_text(encoding="utf-8")
-    assert "workflow-inform" in mm_text
+    assert "principal-inform --from-dagu" in mm_text
     assert "local-media transcribe" in mm_text
     assert "local-media extract" in mm_text
     assert "llm-call --local" in mm_text
@@ -542,7 +490,7 @@ def test_dagu_dags_use_unified_informs_and_wrappers(tmp_path: Path) -> None:
     assert "defaults" in base
     assert {"MYPAI_ROUTER_CLIENT_ID": "dagu"} in (base.get("env") or [])
     base_fail_run = ((base.get("handler_on") or {}).get("failure") or {}).get("run") or ""
-    assert "workflow-inform" in base_fail_run
+    assert "principal-inform --from-dagu" in base_fail_run
     assert "DAG_FAILED_STEPS" in base_fail_run
 
     dagu_bin = shutil.which("dagu")

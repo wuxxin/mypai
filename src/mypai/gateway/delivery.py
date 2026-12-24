@@ -122,13 +122,49 @@ async def deliver_callback_with_retry(
                 if workflows is None:
                     raise RuntimeError("Dagu workflow backend not configured for dagu:// callback")
                 dag_name, dag_run_id, step_name = dagu_target
-                await workflows.resolve_step(
-                    dag_name,
-                    dag_run_id,
-                    step_name,
-                    decision=dagu_decision,
-                    note=dagu_note,
-                )
+                raw_meta = payload.get("metadata")
+                meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
+                step_kind = str(meta.get("dagu_step_kind") or "").strip().lower()
+                complete_fn = getattr(workflows, "complete_human_task", None)
+                push_back_fn = getattr(workflows, "push_back_human_task", None)
+                stop_fn = getattr(workflows, "stop_dag_run", None)
+                if step_kind == "human_task" and callable(complete_fn):
+                    if dagu_decision == "approved":
+                        inputs: dict[str, Any] = {"approved": True}
+                        if dagu_note:
+                            inputs["note"] = dagu_note
+                        resp = await complete_fn(
+                            dag_name,
+                            dag_run_id,
+                            step_name,
+                            inputs=inputs,
+                        )
+                        if resp.status_code not in (400, 409):
+                            resp.raise_for_status()
+                    elif dagu_decision == "denied" and dagu_note and callable(push_back_fn):
+                        raw_iter = meta.get("dagu_iteration")
+                        expected_iter = int(raw_iter) if isinstance(raw_iter, int) else None
+                        resp = await push_back_fn(
+                            dag_name,
+                            dag_run_id,
+                            step_name,
+                            inputs={"feedback": dagu_note},
+                            expected_iteration=expected_iter,
+                        )
+                        if resp.status_code == 400 and callable(stop_fn):
+                            await stop_fn(dag_name, dag_run_id)
+                        elif resp.status_code not in (400, 409):
+                            resp.raise_for_status()
+                    elif callable(stop_fn):
+                        await stop_fn(dag_name, dag_run_id)
+                else:
+                    await workflows.resolve_step(
+                        dag_name,
+                        dag_run_id,
+                        step_name,
+                        decision=dagu_decision,
+                        note=dagu_note,
+                    )
             else:
                 resp = await http_client.post(url, json=payload)
                 resp.raise_for_status()

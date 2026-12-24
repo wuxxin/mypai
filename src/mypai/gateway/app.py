@@ -31,6 +31,7 @@ from mypai.gateway.db import GatewayDatabase
 from mypai.gateway.decisions import DecisionEngine
 from mypai.gateway.desktop_client import DesktopBridgeClient
 from mypai.gateway.events import UiEventBus
+from mypai.gateway.hitl_bridge import HitlBridge
 from mypai.gateway.inbound import InboundRouter
 from mypai.gateway.inference_bridge import InferenceEventBridge
 from mypai.gateway.informs import InformService
@@ -158,6 +159,16 @@ def build_app(
         event_bus=event_bus,
     )
     board.set_wake_dispatcher(board_dispatcher.wake)
+    hitl_bridge = HitlBridge(
+        cfg,
+        workflows=workflows,
+        db=db,
+        board=board,
+        approvals=approvals,
+        decision_engine=decision_engine,
+        presence=presence,
+        event_bus=event_bus,
+    )
     routing = PrincipalRoutingEngine(
         cfg,
         db,
@@ -327,6 +338,7 @@ def build_app(
         await mood.start()
         await session_mgr.start()
         await board_dispatcher.start()
+        await hitl_bridge.start()
         await inference_bridge.start()
         status_pad.schedule_refresh()
         try:
@@ -335,6 +347,7 @@ def build_app(
             log.info("Stopping mypai-gateway")
             for name, fn in (
                 ("inference_bridge", inference_bridge.stop),
+                ("hitl_bridge", hitl_bridge.stop),
                 ("board_dispatcher", board_dispatcher.stop),
                 ("board", board.stop),
                 ("status_pad", status_pad.stop),
@@ -374,6 +387,7 @@ def build_app(
         event_bus=event_bus,
         status_pad=status_pad,
         decision_engine=decision_engine,
+        hitl_bridge=hitl_bridge,
         board=board,
         board_dispatcher=board_dispatcher,
         inference_bridge=inference_bridge,

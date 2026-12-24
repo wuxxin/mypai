@@ -23,11 +23,11 @@ from mypai.gateway.api import create_http_app
 from mypai.gateway.attachments import AttachmentStore
 from mypai.gateway.channels.base import OutboundResult
 from mypai.gateway.config import GatewayConfig
+from mypai.gateway.decisions import DecisionVerdict
 from mypai.gateway.formatting import format_for_desktop
 from mypai.gateway.informs import InformService
 from mypai.gateway.presence import PrincipalPresenceState
 from mypai.gateway.routing import (
-    ControllerVerdict,
     DesktopBridgeClient,
     PrincipalRoutingEngine,
 )
@@ -348,11 +348,11 @@ async def test_d1_3_d1_6_d1_7_unpark_asks_only_public_verdict_and_idempotency(
     # Phase 12: unpark_all is purged (single-TTL pending lifecycle only)
     assert not hasattr(routing, "unpark_all")
 
-    # D1-6: to_public_dict() strips raw
-    v = ControllerVerdict(
-        decision="approve", reason="ok", cited_rule="r1", answer="A", raw="secret"
+    # D1-6: DecisionVerdict serializes cleanly without leaking raw payloads
+    v = DecisionVerdict(
+        decision="approve", confidence="high", reason="ok", cited_rule="r1", answer="A"
     )
-    assert "raw" not in v.to_public_dict()
+    assert "raw" not in v.model_dump()
 
     # D1-7: route_ask returns existing row on duplicate idempotency_key without resending
     desktop.send_notification.reset_mock()

@@ -13,11 +13,15 @@
     },
     "principal": {
       "command": "principal-mcp",
-      "args": []
+      "args": [
+        "--role=admin"
+      ]
     },
     "workflow": {
       "command": "workflow-mcp",
-      "args": []
+      "args": [
+        "--role=admin"
+      ]
     }
   }
 }

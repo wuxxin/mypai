@@ -389,7 +389,7 @@ def test_mypai_and_local_inference_render_dual_mode_paths(
     ).read_text(encoding="utf-8")
     assert "ExecStart=/usr/bin/mypai-desktop-bridge" in bridge_sys
     assert "--upgrade-source /usr/share/mypai" in bridge_sys
-    assert "ExecStart=/usr/bin/mypai-principal-gateway" in gw_sys
+    assert "ExecStart=/usr/bin/mypai-gateway" in gw_sys
     assert (
         "ExecStart=/usr/bin/sandbox-ctl secret-export mypai --service mypai-gateway" in gw_sec_sys
     )
@@ -420,7 +420,7 @@ def test_mypai_and_local_inference_render_dual_mode_paths(
     gw_dev = (u_dir / "mypai-gateway.service").read_text(encoding="utf-8")
     assert f"ExecStart={home}/.local/bin/mypai-desktop-bridge" in bridge_dev
     assert f"--upgrade-source {REPO_ROOT}" in bridge_dev
-    assert f"ExecStart={home}/.local/bin/mypai-principal-gateway" in gw_dev
+    assert f"ExecStart={home}/.local/bin/mypai-gateway" in gw_dev
 
 
 def test_mypai_hooks_system_package_mode_and_dev_missing_bun_fail_fast(tmp_path: Path) -> None:

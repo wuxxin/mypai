@@ -374,6 +374,7 @@ def test_dagu_dags_worker_selector_and_no_retired_wrappers() -> None:
         "build-cloud.yaml": "build-cloud",
         "verify-cloud.yaml": "verify-cloud",
     }
+    orchestrator_dags = {"work-board-pipeline.yaml", "hitl-smoke.yaml"}
 
     for dag_path in dag_files:
         raw_text = dag_path.read_text(encoding="utf-8")
@@ -409,13 +410,20 @@ def test_dagu_dags_worker_selector_and_no_retired_wrappers() -> None:
         elif dag_path.name in cloud_stage_dags:
             assert queue == cloud_stage_dags[dag_path.name]
             assert ws == {}, f"Cloud DAG {dag_path.name} must not select lifeos local workers"
+        elif dag_path.name in orchestrator_dags:
+            assert ws == {}, (
+                f"Coordinator HITL DAG {dag_path.name} must not select lifeos local workers"
+            )
         else:
             pytest.fail(f"Unclassified DAG file: {dag_path.name}")
 
-        if doc.get("schedule"):
+        if doc.get("schedule") and dag_path.name == "lifeos-security-hygiene.yaml":
             failure_run = ((doc.get("handler_on") or {}).get("failure") or {}).get("run") or ""
-            assert "workflow-inform" in failure_run and "--tier alert" in failure_run, (
-                f"Scheduled DAG {dag_path.name} must define handler_on.failure with workflow-inform --tier alert"
+            assert "principal-inform" in failure_run and "--urgency urgent" in failure_run
+        elif doc.get("schedule"):
+            # General scheduled DAGs inherit handler_on.failure from base.yaml (Phase 17 SSOT)
+            assert "handler_on" not in doc, (
+                f"Scheduled DAG {dag_path.name} duplicates base.yaml handler_on"
             )
 
     # D4-9 & Phase 9 M1: multimodal-ingest.yaml validates INPUT_FILE preconditions and cleans up TTS audio via EXIT trap
@@ -483,7 +491,20 @@ def test_mypai_install_hooks_binary_parity_with_bin_dir() -> None:
             f"Retired {retired} still in hooks.host_uninstall"
         )
     assert "principal-inform" in install_blob and "principal-inform" in host_install_blob
-    assert "workflow-inform" in install_blob
+    assert "principal-mood" in install_blob and "principal-mood" in host_install_blob
+    assert "mypai-gateway" in install_blob
+    for phase17_retired in (
+        "workflow-inform",
+        "workflow-approval",
+        "llm-judge",
+        "mypai-principal-gateway",
+    ):
+        assert phase17_retired not in install_blob, (
+            f"Retired {phase17_retired} still in hooks.install"
+        )
+        assert phase17_retired not in host_install_blob, (
+            f"Retired {phase17_retired} still in hooks.host_install"
+        )
 
     # Phase 9 M1 & M2/M3: wrappers, diff-renderer, board-stage, lifeos-signal-harvest, and uninstall cleanup
     for bin_name in (

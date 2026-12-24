@@ -20,13 +20,15 @@ from mypai.gateway.api import _resolve_session_meta
 from mypai.gateway.channels.base import OutboundResult
 from mypai.gateway.chat import PrincipalChatController
 from mypai.gateway.config import (
+    DecisionJudgeConfig,
+    DecisionPolicyRule,
+    DecisionsConfig,
     GatewayConfig,
     NamedSessionConfig,
     PresenceConfig,
-    StatelessControllerConfig,
     load_gateway_file,
 )
-from mypai.gateway.delegation import run_stateless_controller
+from mypai.gateway.decisions import DecisionEngine, DecisionRequest
 from mypai.gateway.presence import PrincipalPresenceState
 from mypai.mcp.principal import PrincipalGatewayClient
 from mypai.rpc.process import (
@@ -363,55 +365,74 @@ async def test_chat_dispatch_extension_ui_search_select_cancels_cleanly(
 # ---------------------------------------------------------------------------
 
 
-def test_gateway_yml_loads_stateless_controller_output_schema() -> None:
+def test_gateway_yml_loads_decision_engine_judges() -> None:
     file_cfg = load_gateway_file(REPO_ROOT / "config" / "gateway.yml")
-    ctrl = file_cfg.routing.controller
-    assert ctrl is not None
-    assert ctrl.enabled is True
-    assert isinstance(ctrl.output_schema, dict)
-    assert ctrl.output_schema["type"] == "object"
-    assert set(ctrl.output_schema["required"]) == {"decision", "reason"}
-    assert "approve" in ctrl.output_schema["properties"]["decision"]["enum"]
+    assert file_cfg.decisions.enabled is True
+    policy_judge = file_cfg.decisions.judges["policy-judge"]
+    assert policy_judge.runner == "tool_agent"
+    assert "--tools" in policy_judge.command
+    assert "read,grep,glob" in policy_judge.command
+    review_judge = file_cfg.decisions.judges["review-judge"]
+    assert review_judge.runner == "direct_llm"
+    assert review_judge.model == "chat"
 
 
 @pytest.mark.asyncio
-async def test_run_stateless_controller_passes_compact_output_schema(tmp_path: Path) -> None:
-    preamble = tmp_path / "peer-controller.md"
-    preamble.write_text("Return JSON verdict.", encoding="utf-8")
+async def test_decision_engine_tool_agent_runner_invokes_prompt_and_parses_verdict(
+    tmp_path: Path,
+) -> None:
+    prompt_file = tmp_path / "policy-judge.md"
+    prompt_file.write_text("Return JSON verdict.", encoding="utf-8")
 
-    schema = {
-        "type": "object",
-        "properties": {"decision": {"type": "string"}, "reason": {"type": "string"}},
-        "required": ["decision", "reason"],
-        "additionalProperties": False,
-    }
-    ctrl = StatelessControllerConfig(
-        command=["omp-call", "--local", "--ephemeral"],
-        preamble_file=preamble,
-        cwd=tmp_path,
-        extra_args=["--no-lsp"],
-        output_schema=schema,
+    cfg = GatewayConfig()
+    cfg.decisions = DecisionsConfig(
+        enabled=True,
+        judges={
+            "policy-judge": DecisionJudgeConfig(
+                runner="tool_agent",
+                command=["omp-call", "--local", "--ephemeral"],
+                prompt_file=prompt_file,
+                cwd=tmp_path,
+                extra_args=["--no-lsp"],
+                timeout_seconds=12.0,
+            )
+        },
+        policies=[
+            DecisionPolicyRule(
+                kind="approval",
+                source="session:lifeos-ops",
+                risk_levels=["low", "normal"],
+                mode="delegate",
+                judge="policy-judge",
+            )
+        ],
     )
 
     seen_cmds: list[tuple[list[str], float]] = []
 
-    async def _fake_runner(cmd: list[str], sla: float) -> str:
-        seen_cmds.append((cmd, sla))
-        return json.dumps({"decision": "approve", "reason": "ok"})
+    async def _fake_runner(cmd: list[str], timeout: float) -> str:
+        seen_cmds.append((cmd, timeout))
+        return json.dumps({"decision": "approve", "confidence": "high", "reason": "ok"})
 
-    out = await run_stateless_controller(
-        ctrl,
-        prompt="Check request",
-        sla=12.0,
-        controller_runner=_fake_runner,
+    engine = DecisionEngine(cfg, tool_runner=_fake_runner)
+    evaluation = await engine.evaluate(
+        DecisionRequest(
+            kind="approval",
+            source="session:lifeos-ops",
+            origin_type="session",
+            risk_level="normal",
+            title="Check request",
+            summary="Safe read",
+        )
     )
-    assert json.loads(out)["decision"] == "approve"
+    assert evaluation.auto_resolved is True
+    assert evaluation.verdict is not None
+    assert evaluation.verdict.decision == "approve"
     assert len(seen_cmds) == 1
-    cmd, sla = seen_cmds[0]
-    assert sla == 12.0
-    idx = cmd.index("--output-schema")
-    assert cmd[idx + 1] == json.dumps(schema, separators=(",", ":"))
-    assert cmd[-2:] == ["-p", "Check request"]
+    cmd, timeout = seen_cmds[0]
+    assert timeout == 12.0
+    assert cmd[0] == "omp-call"
+    assert "-p" in cmd
 
 
 # ---------------------------------------------------------------------------

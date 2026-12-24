@@ -165,7 +165,7 @@ def extract_text_delta(frame: dict[str, Any]) -> str | None:
 class OmpRpcTransport:
     """Low-level NDJSON subprocess transport with 16 MiB frames, async stderr drain, and EOF cleanup.
 
-    Shared by both `mypai-principal-gateway` (`OmpRpcProcess`) and `peers-mcp` (`ManagedPeerManager`).
+    Used by ``mypai-gateway`` (``OmpRpcProcess``) for persistent named RPC sessions.
     """
 
     def __init__(

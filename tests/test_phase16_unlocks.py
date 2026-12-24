@@ -416,10 +416,8 @@ def test_unlock2_morning_review_dag_schema_schedule_and_validate(tmp_path: Path)
     assert doc["schedule"] != digest_doc["schedule"]
     assert doc["schedule"] != evening_doc["schedule"]
 
-    # Failure handler carries DAG_FAILED_STEPS and workflow-inform.
-    fail_run = ((doc.get("handler_on") or {}).get("failure") or {}).get("run") or ""
-    assert "workflow-inform" in fail_run
-    assert "DAG_FAILED_STEPS" in fail_run
+    # Failure handling inherits from workflows/dagu/base.yaml (Phase 17 SSOT boilerplate purge).
+    assert "handler_on" not in doc
 
     # Single zero-LLM trigger step with zero retired patterns.
     steps = doc.get("steps") or []
@@ -434,10 +432,12 @@ def test_unlock2_morning_review_dag_schema_schedule_and_validate(tmp_path: Path)
         "llm-call",
         "agy-call",
         "--conversation-seed",
+        "workflow-inform",
+        "python3 -c",
     ):
         assert forbidden not in text, f"Forbidden token {forbidden!r} found in morning-review.yaml"
-    assert "${consts.PRINCIPAL_GATEWAY}" in text
-    assert "/v1/mood/reviews/trigger" in text
+    assert "principal-mood trigger" in text
+    assert "--period morning" in text
 
     dagu_bin = shutil.which("dagu")
     if dagu_bin:
@@ -459,7 +459,7 @@ def test_unlock2_morning_review_dag_schema_schedule_and_validate(tmp_path: Path)
         assert res.returncode == 0, f"dagu validate failed:\n{res.stdout}\n{res.stderr}"
 
 
-def test_unlock2_morning_review_step_executes_against_loopback_http() -> None:
+def test_unlock2_morning_review_step_executes_against_loopback_http(tmp_path: Path) -> None:
     doc = yaml.safe_load(MORNING_DAG.read_text(encoding="utf-8"))
     step_script = str(doc["steps"][0]["run"])
 
@@ -511,11 +511,17 @@ def test_unlock2_morning_review_step_executes_against_loopback_http() -> None:
         gateway_url = f"http://127.0.0.1:{port}"
         rendered = step_script.replace("${consts.PRINCIPAL_GATEWAY}", gateway_url)
 
+        bin_path = f"{REPO_ROOT / 'bin'}:{os.environ.get('PATH', '/usr/bin:/bin')}"
+        src_py = str(REPO_ROOT / "src")
+        xdg_empty = str(tmp_path / "xdg-empty")
+
         # 1. Success path
         res = subprocess.run(
             ["bash", "-c", rendered],
             env={
-                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "PATH": bin_path,
+                "XDG_DATA_HOME": xdg_empty,
+                "PYTHONPATH": src_py,
                 "PRINCIPAL_GATEWAY_TOKEN": "tok-morning-1",
             },
             capture_output=True,
@@ -540,7 +546,12 @@ def test_unlock2_morning_review_step_executes_against_loopback_http() -> None:
         # 2. Missing token fails clearly
         res_missing = subprocess.run(
             ["bash", "-c", rendered],
-            env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+            env={
+                "PATH": bin_path,
+                "XDG_DATA_HOME": xdg_empty,
+                "PYTHONPATH": src_py,
+                "SANDBOX": "test",
+            },
             capture_output=True,
             text=True,
             check=False,
@@ -553,7 +564,9 @@ def test_unlock2_morning_review_step_executes_against_loopback_http() -> None:
         res_err = subprocess.run(
             ["bash", "-c", rendered],
             env={
-                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "PATH": bin_path,
+                "XDG_DATA_HOME": xdg_empty,
+                "PYTHONPATH": src_py,
                 "PRINCIPAL_GATEWAY_TOKEN": "tok-morning-1",
             },
             capture_output=True,

@@ -10,8 +10,8 @@
  *   default 90 s, 0 disables) -> escalates unanswered approvals/asks to Principal Gateway
  *   and programmatically resolves the dialog (`first answer wins`).
  * - Non-interactive / RPC / background sessions: routes notifications, tool approvals,
- *   AND `ask` tool prompts directly through :22085 (single-TTL pending lifecycle with
- *   Urgency x Channel attention policy and delegated peer-controller review).
+ *   AND `ask` tool prompts directly through mypai-gateway (single-TTL pending lifecycle with
+ *   Urgency x Channel attention policy and unified DecisionEngine review).
  */
 
 import {
@@ -703,7 +703,7 @@ export default function (pi: ExtensionAPI): void {
     interactiveAskInputs.clear();
   }
 
-  // Tool approval routing to :22085:
+  // Tool approval routing to mypai-gateway:
   // - Headless / RPC / background: routes immediately.
   // - Interactive TTY: waits `MYPAI_TERMINAL_IDLE_ESCALATE_SECONDS` (default 90s; 0 disables)
   //   before escalating to Principal Gateway and resolving the TUI dialog (`first answer wins`).
@@ -788,7 +788,9 @@ export default function (pi: ExtensionAPI): void {
           tool: toolName,
           approval_id: approvalId,
           mode: interactive ? "interactive_escalate" : "headless",
-          ...(interactive ? { idle_escalate_seconds: idleSeconds } : {}),
+          ...(interactive
+            ? { terminal_escalate: true, idle_escalate_seconds: idleSeconds }
+            : {}),
         },
         signal: ac.signal,
       }).then((finalRes) => {
@@ -828,7 +830,7 @@ export default function (pi: ExtensionAPI): void {
   // `ask` tool handling:
   // - Interactive TTY: records input by toolCallId (leaves native TUI `ask` untouched);
   //   if `ask` times out unanswered (`ask.timeout`), `tool_result` escalates asynchronously.
-  // - Non-interactive / RPC / background: intercepts `ask` -> :22085/v1/asks
+  // - Non-interactive / RPC / background: intercepts `ask` -> mypai-gateway /v1/asks
   //   (unless MYPAI_RPC_FORM_BRIDGE=1, where AskTool emits native form frames to form_bridge.py).
   pi.on("tool_call", async (event: unknown, ctx?: unknown) => {
     if (!isPrincipalRoutingEnabled()) return;
@@ -948,6 +950,7 @@ export default function (pi: ExtensionAPI): void {
         tool: rawName,
         tool_call_id: escalationId,
         mode: "interactive_escalate",
+        terminal_escalate: true,
         idle_escalate_seconds: idleSeconds,
       },
       signal: ac.signal,

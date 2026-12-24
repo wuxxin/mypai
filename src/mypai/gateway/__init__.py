@@ -1,4 +1,4 @@
-"""mypai-principal-gateway: deterministic I/O router between principal and MyPAI."""
+"""mypai-gateway: deterministic I/O router between principal and MyPAI."""
 
 from __future__ import annotations
 
