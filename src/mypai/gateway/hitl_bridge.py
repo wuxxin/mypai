@@ -1,12 +1,14 @@
-"""Bidirectional Dagu v2.31.1 HITL Bridge (``action: human.task`` & approval steps).
+"""Bidirectional Dagu v2.31.1 HITL Bridge for general ``human.task`` & approval workflows.
 
-Polls Dagu for runs in numeric status ``7`` (``Waiting``) across both
-``work-board-pipeline`` and general DAGs (e.g. ``hitl-smoke``), routes each newly
-detected waiting step through the unified ``DecisionEngine``, auto-resolves eligible
-``delegate`` verdicts directly via Dagu REST API with optimistic concurrency, surfaces
-``human_only`` / ``advisory`` / ``escalate_human`` steps in the Board UI & Principal
-Attention Queue, forwards Principal resolutions back to Dagu with HTTP 409 handling,
-and reconciles direct Dagu UI resolutions back into ``board_cards``.
+Polls Dagu for general workflow runs in numeric status ``7`` (``Waiting``) (e.g.
+``hitl-smoke``; Work Board stage DAGs are managed solely by ``BoardDispatcher`` +
+``BoardService``), routes each newly detected waiting step through the unified
+``DecisionEngine`` (``kind="dagu_hitl"``), auto-resolves eligible ``delegate`` verdicts
+directly via Dagu REST API with optimistic concurrency, surfaces ``human_only`` /
+``advisory`` / ``escalate_human`` steps via ``PrincipalRoutingEngine.route_approval(...)``
+(with fallback to ``ApprovalService.create_approval``), forwards Principal resolutions
+back to Dagu with HTTP 409 handling, and reconciles direct Dagu UI resolutions back into
+pending Gateway approvals.
 """
 
 from __future__ import annotations
@@ -17,16 +19,8 @@ import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
-from mypai.gateway.board import (
-    BoardError,
-    BoardService,
-    build_decision_request,
-    evaluation_to_validity_dict,
-)
-from mypai.gateway.board_db import BoardDbProtocol
-from mypai.gateway.board_schemas import BoardParkRequest
+from mypai.gateway.board import build_decision_request
 from mypai.gateway.config import GatewayConfig
-from mypai.gateway.ids import short_handle
 from mypai.http_clients import (
     DAGU_STATUS_ABORTED,
     DAGU_STATUS_FAILED,
@@ -47,6 +41,20 @@ HitlResolveAction = Literal["complete", "approve", "push_back", "reject"]
 _SUCCESS_CODES = frozenset({DAGU_STATUS_SUCCESS, DAGU_STATUS_PARTIAL_SUCCESS})
 _FAIL_OR_ABORT_CODES = frozenset({DAGU_STATUS_FAILED, DAGU_STATUS_ABORTED, DAGU_STATUS_REJECTED})
 
+# Work Board stage DAGs are orchestrated exclusively by BoardDispatcher + BoardService.
+_WORK_BOARD_STAGE_DAGS: frozenset[str] = frozenset(
+    {
+        "intake-local",
+        "plan-local",
+        "plan-cloud",
+        "build-local",
+        "build-cloud",
+        "verify-local",
+        "verify-cloud",
+        "ship-serial",
+    }
+)
+
 
 @dataclass(slots=True)
 class WaitingHitlStep:
@@ -60,6 +68,7 @@ class WaitingHitlStep:
     attempt_id: str
     iteration: int | None = None
     prompt: str = ""
+    risk_level: Literal["low", "normal", "high"] = "normal"
     form_schema: dict[str, Any] | None = None
     artifacts: list[dict[str, Any]] = field(default_factory=list)
     params: dict[str, str] = field(default_factory=dict)
@@ -107,6 +116,29 @@ def _detect_step_kind(node: dict[str, Any], step_meta: dict[str, Any]) -> HitlSt
     ):
         return "human_task"
     return "approval"
+
+
+def _detect_step_risk(
+    human_meta: dict[str, Any],
+    step_meta: dict[str, Any],
+    run_params: dict[str, str],
+) -> Literal["low", "normal", "high"]:
+    for raw in (
+        human_meta.get("risk_level"),
+        human_meta.get("risk"),
+        step_meta.get("risk_level"),
+        step_meta.get("risk"),
+        run_params.get("RISK_LEVEL"),
+        run_params.get("risk_level"),
+    ):
+        val = str(raw or "").strip().lower()
+        if val == "high":
+            return "high"
+        if val == "low":
+            return "low"
+        if val == "normal":
+            return "normal"
+    return "normal"
 
 
 def _extract_waiting_steps(
@@ -164,6 +196,7 @@ def _extract_waiting_steps(
             or step_meta.get("prompt")
             or f"Waiting on {dag_name}/{step_name}"
         ).strip()
+        risk_level = _detect_step_risk(human_meta, step_meta, run_params)
         raw_form = human_meta.get("form") or step_meta.get("form")
         form_schema = (
             dict(raw_form)
@@ -187,6 +220,7 @@ def _extract_waiting_steps(
                 attempt_id=attempt_id,
                 iteration=iteration,
                 prompt=prompt,
+                risk_level=risk_level,
                 form_schema=form_schema,
                 artifacts=artifacts,
                 params=run_params,
@@ -203,18 +237,16 @@ class HitlBridge:
         config: GatewayConfig,
         *,
         workflows: Any,
-        db: BoardDbProtocol | None = None,
-        board: BoardService | None = None,
         approvals: Any | None = None,
+        routing: Any | None = None,
         decision_engine: Any | None = None,
         presence: Any | None = None,
         event_bus: UiEventBus | None = None,
     ) -> None:
         self._cfg = config
         self._workflows = workflows
-        self._db = db
-        self._board = board
         self._approvals = approvals
+        self._routing = routing
         self._decision_engine = decision_engine
         self._presence = presence
         self._event_bus = event_bus
@@ -284,7 +316,7 @@ class HitlBridge:
         return "active"
 
     async def tick(self) -> dict[str, Any]:
-        """Poll Dagu for waiting runs, route new HITL steps, and reconcile external Dagu UI resolutions."""
+        """Poll Dagu for waiting runs, route new HITL steps, and reconcile external UI decisions."""
         if self._workflows is None:
             return {"processed": 0, "auto_resolved": 0, "surfaced": 0, "reconciled": 0}
 
@@ -310,7 +342,7 @@ class HitlBridge:
                     continue
                 dag_name = str(run_summary.get("name") or "").strip()
                 dag_run_id = str(run_summary.get("dagRunId") or "").strip()
-                if not dag_name or not dag_run_id:
+                if not dag_name or not dag_run_id or dag_name in _WORK_BOARD_STAGE_DAGS:
                     continue
 
                 try:
@@ -334,13 +366,15 @@ class HitlBridge:
                     elif outcome == "surfaced":
                         surfaced += 1
 
-            # Drop resolved entries from seen cache
+            # Reconcile surfaced steps that disappeared (resolved directly in Dagu Web UI)
+            gone_entries: list[dict[str, Any]] = []
             for old_key in list(self._seen_steps.keys()):
                 if old_key not in active_keys:
-                    self._seen_steps.pop(old_key, None)
+                    entry = self._seen_steps.pop(old_key, None)
+                    if entry is not None:
+                        gone_entries.append(entry)
 
-            # Reconcile board cards whose HITL step disappeared (resolved directly in Dagu UI)
-            reconciled = await self._reconcile_external_board_resolutions(active_keys)
+            reconciled = await self._reconcile_external_resolutions(gone_entries)
             return {
                 "processed": processed,
                 "auto_resolved": auto_resolved,
@@ -348,49 +382,15 @@ class HitlBridge:
                 "reconciled": reconciled,
             }
 
-    async def _find_board_card(self, step: WaitingHitlStep) -> dict[str, Any] | None:
-        if self._db is None:
-            return None
-        lookup_pipeline = getattr(self._db, "get_board_card_by_pipeline_run_id", None)
-        if callable(lookup_pipeline):
-            card = await lookup_pipeline(step.dag_run_id)
-            if card is not None:
-                return card
-        card_id = step.params.get("CARD_ID", "").strip()
-        if card_id:
-            return await self._db.get_board_card(card_id)
-        return None
-
     async def _handle_waiting_step(self, step: WaitingHitlStep) -> str:
-        card = await self._find_board_card(step)
-        is_board = card is not None or step.dag_name == "work-board-pipeline"
-        risk_level = (
-            str(card.get("risk_level") or "low").strip().lower() if card is not None else "normal"
-        )
-        if risk_level not in ("low", "normal", "high"):
-            risk_level = "normal"
-
-        deterministic_checks: dict[str, Any] = {}
-        latest_pack: dict[str, Any] | None = None
-        if card is not None and self._db is not None and step.step_id == "ship_review":
-            latest_ev_id = str(card.get("latest_evidence_id") or "").strip()
-            if latest_ev_id:
-                latest_pack = await self._db.get_board_evidence_pack(latest_ev_id)
-                if latest_pack is not None:
-                    deterministic_checks = {
-                        "goal_status": latest_pack.get("goal_status"),
-                        "test_status": latest_pack.get("test_status"),
-                    }
-
+        risk_level = step.risk_level
         req = build_decision_request(
             kind="dagu_hitl",
             source=f"dagu:{step.dag_name}",
-            origin_type="board" if is_board else "workflow",
+            origin_type="workflow",
             risk_level=risk_level,
             presence_state=self._current_presence_state(),
-            title=str(card.get("title") or step.step_name)
-            if card
-            else f"{step.dag_name}: {step.step_name}",
+            title=f"{step.dag_name}: {step.step_name}",
             summary=step.prompt,
             dag_name=step.dag_name,
             step_name=step.step_id,
@@ -399,15 +399,8 @@ class HitlBridge:
                 "dag_run_id": step.dag_run_id,
                 "step_kind": step.step_kind,
                 "artifacts": step.artifacts,
-                **({"card": dict(card)} if card is not None else {}),
-                **({"evidence_pack": dict(latest_pack)} if latest_pack is not None else {}),
             },
-            deterministic_checks=deterministic_checks,
-            target_entity_id=(
-                str(card["id"])
-                if card is not None
-                else f"{step.dag_name}:{step.dag_run_id}:{step.step_id}"
-            ),
+            target_entity_id=f"{step.dag_name}:{step.dag_run_id}:{step.step_id}",
         )
 
         evaluation: Any = None
@@ -440,44 +433,22 @@ class HitlBridge:
             and auto_resolved_flag
             and decision_str in ("approve", "revise", "deny")
         )
-        # Additional 6-condition invariant for work-board ship_review auto-approval
-        if (
-            can_auto
-            and step.dag_name == "work-board-pipeline"
-            and step.step_id == "ship_review"
-            and decision_str == "approve"
-        ):
-            conf_str = str(getattr(verdict, "confidence", "low") or "low").lower()
-            goal_st = str(deterministic_checks.get("goal_status") or "").lower()
-            test_st = str(deterministic_checks.get("test_status") or "").lower()
-            if not (
-                risk_level == "low"
-                and conf_str == "high"
-                and goal_st == "pass"
-                and test_st in ("pass", "none")
-            ):
-                can_auto = False
 
         if can_auto:
-            res = await self._auto_resolve_step(
-                step, card=card, verdict=verdict, evaluation=evaluation
-            )
+            res = await self._auto_resolve_step(step, verdict=verdict)
             if res.get("ok"):
                 return "auto_resolved"
-            # On 409 conflict (already resolved externally) skip surfacing
             if res.get("conflict"):
                 return "conflict"
 
-        await self._surface_to_human(step, card=card, evaluation=evaluation)
+        await self._surface_to_human(step, evaluation=evaluation)
         return "surfaced"
 
     async def _auto_resolve_step(
         self,
         step: WaitingHitlStep,
         *,
-        card: dict[str, Any] | None,
         verdict: Any,
-        evaluation: Any,
     ) -> dict[str, Any]:
         decision = str(getattr(verdict, "decision", "")).lower()
         reason = str(getattr(verdict, "reason", "") or "").strip()
@@ -488,7 +459,7 @@ class HitlBridge:
             inputs = {"approved": True, **base_inputs}
             if reason and "note" not in inputs:
                 inputs["note"] = reason[:500]
-            res = await self.resolve_hitl_step(
+            return await self.resolve_hitl_step(
                 dag_name=step.dag_name,
                 dag_run_id=step.dag_run_id,
                 step_id=step.step_id,
@@ -498,17 +469,10 @@ class HitlBridge:
                 expected_iteration=step.iteration,
                 actor="gateway:decision-engine",
             )
-            if res.get("ok") and card is not None and self._board is not None:
-                await self._sync_board_card_after_auto_approve(card, step, evaluation)
-            return res
 
         if decision == "revise":
             feedback = str(base_inputs.get("feedback") or reason or "Revision requested by judge")
             inputs = {**base_inputs, "feedback": feedback}
-            if step.step_id == "plan_review":
-                inputs.setdefault("PLAN_FEEDBACK", feedback)
-            elif step.step_id == "ship_review":
-                inputs.setdefault("REVIEW_FEEDBACK", feedback)
             return await self.resolve_hitl_step(
                 dag_name=step.dag_name,
                 dag_run_id=step.dag_run_id,
@@ -523,7 +487,7 @@ class HitlBridge:
 
         # decision == "deny"
         if step.step_kind == "approval":
-            res = await self.resolve_hitl_step(
+            return await self.resolve_hitl_step(
                 dag_name=step.dag_name,
                 dag_run_id=step.dag_run_id,
                 step_id=step.step_id,
@@ -532,178 +496,105 @@ class HitlBridge:
                 step_kind="approval",
                 actor="gateway:decision-engine",
             )
-        else:
-            feedback = reason or "Denied by DecisionEngine"
-            inputs = {**base_inputs, "feedback": feedback}
-            if step.step_id == "plan_review":
-                inputs.setdefault("PLAN_FEEDBACK", feedback)
-            elif step.step_id == "ship_review":
-                inputs.setdefault("REVIEW_FEEDBACK", feedback)
-            res = await self.resolve_hitl_step(
-                dag_name=step.dag_name,
-                dag_run_id=step.dag_run_id,
-                step_id=step.step_id,
-                action="push_back",
-                inputs=inputs,
-                feedback=feedback,
-                step_kind="human_task",
-                expected_iteration=step.iteration,
-                actor="gateway:decision-engine",
-            )
-        if res.get("ok") and card is not None and self._board is not None:
-            try:
-                await self._board.park_card(
-                    str(card["id"]),
-                    BoardParkRequest(
-                        reason="paused-in-review", note=reason[:500] or "Judge denied"
-                    ),
-                    actor="gateway:decision-engine",
-                    stop_active_run=False,
-                )
-            except BoardError:
-                pass
-        return res
 
-    async def _sync_board_card_after_auto_approve(
-        self,
-        card: dict[str, Any],
-        step: WaitingHitlStep,
-        evaluation: Any,
-    ) -> None:
-        assert self._board is not None
-        card_id = str(card["id"])
-        if step.step_id == "plan_review" and card.get("status") == "planned":
-            try:
-                await self._board.approve_plan(
-                    card_id, actor="gateway:decision-engine", skip_dagu_callback=True
-                )
-            except BoardError:
-                pass
-        elif step.step_id == "ship_review" and card.get("status") == "review":
-            latest_ev = str(card.get("latest_evidence_id") or "").strip()
-            if latest_ev and self._db is not None:
-                val_dict = evaluation_to_validity_dict(
-                    self._decision_engine, evaluation, auto_approved_override=True
-                )
-                await self._db.update_board_evidence_pack_validity(
-                    latest_ev, validity_json=val_dict
-                )
-            try:
-                await self._board.ship_card(
-                    card_id, actor="gateway:decision-engine", skip_dagu_callback=True
-                )
-            except BoardError:
-                pass
+        feedback = reason or "Denied by DecisionEngine"
+        inputs = {**base_inputs, "feedback": feedback}
+        return await self.resolve_hitl_step(
+            dag_name=step.dag_name,
+            dag_run_id=step.dag_run_id,
+            step_id=step.step_id,
+            action="push_back",
+            inputs=inputs,
+            feedback=feedback,
+            step_kind="human_task",
+            expected_iteration=step.iteration,
+            actor="gateway:decision-engine",
+        )
 
     async def _surface_to_human(
         self,
         step: WaitingHitlStep,
         *,
-        card: dict[str, Any] | None,
         evaluation: Any,
     ) -> None:
         verdict = getattr(evaluation, "verdict", None) if evaluation is not None else None
         advisory_note: dict[str, Any] | None = None
+        decision_str = ""
         if verdict is not None:
+            decision_str = str(getattr(verdict, "decision", "escalate_human")).lower()
             advisory_note = {
                 "policy_mode": str(getattr(evaluation, "policy_mode", "advisory")),
                 "judge_name": getattr(evaluation, "judge_name", None),
-                "decision": str(getattr(verdict, "decision", "escalate_human")),
+                "decision": decision_str,
                 "confidence": str(getattr(verdict, "confidence", "low")),
                 "reason": str(getattr(verdict, "reason", ""))[:500],
                 "checks": [str(c) for c in (getattr(verdict, "checks", None) or [])],
             }
 
-        self._seen_steps[step.key] = {
-            "dag_name": step.dag_name,
-            "dag_run_id": step.dag_run_id,
-            "step_id": step.step_id,
-            "step_name": step.step_name,
-            "step_kind": step.step_kind,
-            "attempt_id": step.attempt_id,
-            "iteration": step.iteration,
-            "card_id": str(card["id"]) if card is not None else None,
-            "advisory": advisory_note,
+        approval_risk: Literal["normal", "high"] = (
+            "high"
+            if (step.risk_level == "high" or decision_str == "escalate_high_risk")
+            else "normal"
+        )
+        summary_lines = [step.prompt]
+        if advisory_note is not None and advisory_note.get("reason"):
+            summary_lines.append(
+                f"Advisory ({advisory_note['decision']}, {advisory_note['confidence']}): "
+                f"{advisory_note['reason']}"
+            )
+
+        callback_url = f"dagu://{step.dag_name}/{step.dag_run_id}/{step.step_id}"
+        idem_key = f"dagu-hitl:{step.dag_name}:{step.dag_run_id}:{step.step_id}:{step.attempt_id}"
+        meta: dict[str, Any] = {
+            "dagu_dag": step.dag_name,
+            "dagu_run_id": step.dag_run_id,
+            "dagu_step_id": step.step_id,
+            "dagu_step_kind": step.step_kind,
+            "dagu_attempt_id": step.attempt_id,
+            "dagu_iteration": step.iteration,
+            "form_schema": step.form_schema,
+            **({"advisory": advisory_note} if advisory_note else {}),
         }
 
-        if card is not None and self._db is not None:
-            card_id = str(card["id"])
-            meta = dict(card.get("metadata") or {})
-            meta["dagu_hitl_kind"] = step.step_kind
-            if step.iteration is not None:
-                meta["dagu_hitl_iteration"] = step.iteration
-            if advisory_note is not None:
-                meta["hitl_advisory"] = advisory_note
-            updates: dict[str, Any] = {
-                "dagu_pipeline_run_id": step.dag_run_id,
-                "dagu_hitl_step": step.step_id,
-                "dagu_hitl_attempt_id": step.attempt_id,
-                "metadata": meta,
-            }
-            if step.step_id == "plan_review" and card.get("status") not in ("planned", "parked"):
-                updates["status"] = "planned"
-                updates["plan_approved"] = False
-            elif step.step_id == "ship_review" and card.get("status") not in ("review", "parked"):
-                updates["status"] = "review"
-            await self._db.update_board_card(card_id, updates)
-            await self._db.insert_board_event(
-                card_id=card_id,
-                actor="gateway:hitl-bridge",
-                event_type="hitl_waiting",
-                stage="plan" if step.step_id == "plan_review" else "ship",
-                payload={
-                    "dag_name": step.dag_name,
-                    "dag_run_id": step.dag_run_id,
-                    "step_id": step.step_id,
-                    "attempt_id": step.attempt_id,
-                    "iteration": step.iteration,
-                    **({"advisory": advisory_note} if advisory_note else {}),
-                },
-            )
-            if self._event_bus is not None:
-                self._event_bus.publish(
-                    "board",
-                    {
-                        "action": "hitl_waiting",
-                        "card_id": card_id,
-                        "step_id": step.step_id,
-                        "dagu_pipeline_run_id": step.dag_run_id,
-                    },
-                )
-            return
-
-        # General DAG (e.g. hitl-smoke) -> surface in Principal Attention Queue via ApprovalService
-        if self._approvals is not None and callable(
-            getattr(self._approvals, "create_approval", None)
-        ):
-            summary_lines = [step.prompt]
-            if advisory_note is not None and advisory_note.get("reason"):
-                summary_lines.append(
-                    f"Advisory ({advisory_note['decision']}, {advisory_note['confidence']}): "
-                    f"{advisory_note['reason']}"
-                )
-            callback_url = f"dagu://{step.dag_name}/{step.dag_run_id}/{step.step_id}"
-            idem_key = (
-                f"dagu-hitl:{step.dag_name}:{step.dag_run_id}:{step.step_id}:{step.attempt_id}"
-            )
+        created_approval: dict[str, Any] | None = None
+        route_fn = (
+            getattr(self._routing, "route_approval", None) if self._routing is not None else None
+        )
+        if callable(route_fn):
             try:
-                await self._approvals.create_approval(
+                created_approval = await route_fn(
+                    source=f"workflow:{step.dag_name}",
                     title=f"Workflow HITL · {step.dag_name} / {step.step_name}",
                     summary="\n".join(summary_lines),
-                    risk="normal",
+                    risk=approval_risk,
+                    mode="async",
+                    callback_url=callback_url,
+                    idempotency_key=idem_key,
+                    metadata=meta,
+                    origin_type="workflow",
+                    caller_type="workflow",
+                )
+            except Exception:
+                log.warning(
+                    "HitlBridge failed to route approval for %s/%s/%s",
+                    step.dag_name,
+                    step.dag_run_id,
+                    step.step_id,
+                    exc_info=True,
+                )
+        elif self._approvals is not None and callable(
+            getattr(self._approvals, "create_approval", None)
+        ):
+            try:
+                created_approval = await self._approvals.create_approval(
+                    title=f"Workflow HITL · {step.dag_name} / {step.step_name}",
+                    summary="\n".join(summary_lines),
+                    risk=approval_risk,
+                    mode="async",
                     source=f"workflow:{step.dag_name}",
                     callback_url=callback_url,
                     idempotency_key=idem_key,
-                    metadata={
-                        "dagu_dag": step.dag_name,
-                        "dagu_run_id": step.dag_run_id,
-                        "dagu_step_id": step.step_id,
-                        "dagu_step_kind": step.step_kind,
-                        "dagu_attempt_id": step.attempt_id,
-                        "dagu_iteration": step.iteration,
-                        "form_schema": step.form_schema,
-                        **({"advisory": advisory_note} if advisory_note else {}),
-                    },
+                    metadata=meta,
                 )
             except Exception:
                 log.warning(
@@ -713,6 +604,24 @@ class HitlBridge:
                     step.step_id,
                     exc_info=True,
                 )
+
+        approval_id = (
+            str(created_approval.get("id") or "").strip() or None
+            if isinstance(created_approval, dict)
+            else None
+        )
+        self._seen_steps[step.key] = {
+            "dag_name": step.dag_name,
+            "dag_run_id": step.dag_run_id,
+            "step_id": step.step_id,
+            "step_name": step.step_name,
+            "step_kind": step.step_kind,
+            "attempt_id": step.attempt_id,
+            "iteration": step.iteration,
+            "approval_id": approval_id,
+            "advisory": advisory_note,
+        }
+
         if self._event_bus is not None:
             self._event_bus.publish(
                 "approvals",
@@ -721,6 +630,7 @@ class HitlBridge:
                     "dag_name": step.dag_name,
                     "dag_run_id": step.dag_run_id,
                     "step_id": step.step_id,
+                    "approval_id": approval_id,
                 },
             )
 
@@ -768,7 +678,6 @@ class HitlBridge:
                     expected_iteration=expected_iteration,
                 )
             else:
-                # reject on human_task -> stop run or reject_step fallback
                 stop_fn = getattr(self._workflows, "stop_dag_run", None)
                 if callable(stop_fn):
                     stopped = bool(await stop_fn(dag_name, dag_run_id))
@@ -843,46 +752,45 @@ class HitlBridge:
             if key[0] == dag_name and key[1] == dag_run_id and key[2] == step_id:
                 self._seen_steps.pop(key, None)
 
-    async def _reconcile_external_board_resolutions(
-        self,
-        active_keys: set[tuple[str, str, str, str]],
-    ) -> int:
-        """Reconcile direct Dagu UI completions back into ``board_cards``."""
-        if self._db is None or self._board is None:
+    async def _reconcile_external_resolutions(self, gone_entries: list[dict[str, Any]]) -> int:
+        """Reconcile general DAG HITL steps resolved directly in Dagu UI into Gateway approvals."""
+        if not gone_entries or self._approvals is None:
             return 0
         get_run = getattr(self._workflows, "get_dag_run", None)
-        if not callable(get_run):
+        resolve_approval = getattr(self._approvals, "resolve_approval", None)
+        get_approval = getattr(self._approvals, "get_approval", None)
+        if not callable(get_run) or not callable(resolve_approval):
             return 0
 
-        cards = await self._db.list_board_cards(limit=200)
         reconciled = 0
-        for card in cards:
-            pipeline_run_id = str(card.get("dagu_pipeline_run_id") or "").strip()
-            hitl_step = str(card.get("dagu_hitl_step") or "").strip()
-            if not pipeline_run_id or not hitl_step:
+        for entry in gone_entries:
+            approval_id = str(entry.get("approval_id") or "").strip()
+            dag_name = str(entry.get("dag_name") or "").strip()
+            dag_run_id = str(entry.get("dag_run_id") or "").strip()
+            step_id = str(entry.get("step_id") or "").strip()
+            if not approval_id or not dag_name or not dag_run_id or not step_id:
                 continue
 
-            # Still waiting in Dagu? Keep waiting.
-            still_waiting = any(
-                k[0] == "work-board-pipeline" and k[1] == pipeline_run_id and k[2] == hitl_step
-                for k in active_keys
-            )
-            if still_waiting:
-                continue
+            if callable(get_approval):
+                try:
+                    existing = await get_approval(approval_id)
+                except Exception:
+                    continue
+                if isinstance(existing, dict) and existing.get("status") != "pending":
+                    continue
 
             try:
-                run_info = await get_run("work-board-pipeline", pipeline_run_id)
+                run_info = await get_run(dag_name, dag_run_id)
             except Exception:
                 continue
             if not isinstance(run_info, dict):
                 continue
 
-            node = self._find_node(run_info, hitl_step)
+            node = self._find_node(run_info, step_id)
             if node is None:
                 continue
             code = node.get("status")
             label = str(node.get("statusLabel") or node.get("status_label") or "").strip().lower()
-            card_id = str(card["id"])
 
             if (isinstance(code, int) and code in _SUCCESS_CODES) or label in (
                 "succeeded",
@@ -890,70 +798,34 @@ class HitlBridge:
                 "finished",
                 "partial_success",
             ):
-                if (
-                    hitl_step == "plan_review"
-                    and card.get("status") == "planned"
-                    and not card.get("plan_approved")
-                ):
-                    await self._board.approve_plan(
-                        card_id, actor="dagu:ui", skip_dagu_callback=True
-                    )
-                elif hitl_step == "ship_review" and card.get("status") == "review":
-                    await self._board.ship_card(card_id, actor="dagu:ui", skip_dagu_callback=True)
-                else:
-                    await self._db.update_board_card(
-                        card_id,
-                        {"dagu_hitl_step": None, "dagu_hitl_attempt_id": None},
-                    )
-                reconciled += 1
+                decision = "approved"
+                note = f"Resolved in Dagu UI ({dag_name}/{step_id}: {label or code})"
             elif (isinstance(code, int) and code in _FAIL_OR_ABORT_CODES) or label in (
                 "failed",
                 "aborted",
                 "rejected",
             ):
-                await self._db.update_board_card(
-                    card_id,
-                    {"dagu_hitl_step": None, "dagu_hitl_attempt_id": None},
-                )
-                if card.get("status") in ("planned", "review"):
-                    try:
-                        await self._board.park_card(
-                            card_id,
-                            BoardParkRequest(
-                                reason="paused-in-review",
-                                note=f"Dagu UI resolved {hitl_step} with status {label or code}",
-                            ),
-                            actor="dagu:ui",
-                            stop_active_run=False,
-                        )
-                    except BoardError:
-                        pass
-                reconciled += 1
+                decision = "denied"
+                note = f"Rejected/failed in Dagu UI ({dag_name}/{step_id}: {label or code})"
             else:
-                # Step rewound / pushed back in Dagu UI (e.g. status reset to not_started/running earlier step)
-                next_status = "backlog" if hitl_step == "plan_review" else "planned"
-                await self._db.update_board_card(
-                    card_id,
-                    {
-                        "status": next_status,
-                        "plan_approved": False if hitl_step == "plan_review" else True,
-                        "dagu_hitl_step": None,
-                        "dagu_hitl_attempt_id": None,
-                    },
+                decision = "cancelled"
+                note = f"Pushed back or rewound in Dagu UI ({dag_name}/{step_id}: {label or code})"
+
+            try:
+                res = await resolve_approval(
+                    approval_id,
+                    decision=decision,
+                    resolved_by="dagu:ui",
+                    note=note,
                 )
-                await self._db.insert_board_event(
-                    card_id=card_id,
-                    actor="dagu:ui",
-                    event_type="hitl_pushed_back_external",
-                    stage="plan" if hitl_step == "plan_review" else "build",
-                    payload={
-                        "step_id": hitl_step,
-                        "dagu_pipeline_run_id": pipeline_run_id,
-                        "to_status": next_status,
-                        "card_short_id": short_handle(card_id),
-                    },
+                if res is not None:
+                    reconciled += 1
+            except Exception:
+                log.debug(
+                    "HitlBridge failed to reconcile external approval %s",
+                    approval_id,
+                    exc_info=True,
                 )
-                reconciled += 1
         return reconciled
 
     @staticmethod

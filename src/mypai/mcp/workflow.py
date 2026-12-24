@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import yaml
 
 from mypai.defaults import (
     DEFAULT_DAGU_AUTH_USER,
@@ -103,6 +104,25 @@ _CLOUD_PRIVACY_REDIRECT = (
     "Delegate local-only LifeOS/PIM tasks to `session:lifeos-ops` via `peers-mcp` (`send_peer`)."
 )
 
+_YAML_SPEC_KEYS: frozenset[str] = frozenset(
+    {"spec", "yaml", "dagspec", "dag_spec", "inlinespec", "inline_spec"}
+)
+_WORKER_SELECTOR_KEYS: frozenset[str] = frozenset({"worker_selector", "workerselector"})
+_DAG_TARGET_KEYS: frozenset[str] = frozenset({"call", "dag", "dagname", "dag_name"})
+_CLOUD_BLOCKED_QUEUES: frozenset[str] = frozenset(
+    {"cron-local", "intake-local", "exec-local", "ship-serial"}
+)
+_CLOUD_BLOCKED_EXACT_DAGS: frozenset[str] = frozenset(
+    {
+        "morning-review",
+        "evening-review",
+        "daily-digest",
+        "weekly-review",
+        "monthly-review",
+        "ship-serial",
+    }
+)
+
 
 def is_ephemeral_disabled(*, env: Mapping[str, str] | None = None) -> bool:
     """Return True when AGY_EPHEMERAL=1 hard-disables workflow-mcp."""
@@ -128,22 +148,24 @@ def is_cloud_harness(
     env: Mapping[str, str] | None = None,
     lifeos_cwd: Path | None = None,
 ) -> bool:
-    """Detect whether workflow-mcp is running inside a cloud harness without private LifeOS mounts."""
+    """Detect whether workflow-mcp is running inside a cloud harness without private LifeOS mounts.
+
+    Fail-closed: ``MYPAI_CLOUD_HARNESS=1`` forces cloud mode, while ``MYPAI_CLOUD_HARNESS=0``
+    can never override cloud sandbox markers, ``MYPAI_CALLER_LLM=cloud``, or an absent/unmounted
+    ``lifeos_cwd``.
+    """
     source = os.environ if env is None else env
     explicit = (source.get("MYPAI_CLOUD_HARNESS") or "").strip().lower()
     if explicit in ("1", "true", "yes"):
         return True
-    if explicit in ("0", "false", "no"):
-        return False
     if (source.get("MYPAI_CALLER_LLM") or "").strip().lower() == "cloud":
         return True
     sandbox = (source.get("SANDBOX") or source.get("SANDBOX_NAME") or "").strip().lower()
-    if sandbox:
-        if any(marker in sandbox for marker in ("antigravity", "agy", "cloud")):
-            return True
-        target_lifeos = lifeos_cwd if lifeos_cwd is not None else default_lifeos_cwd(env=source)
-        if not target_lifeos.is_dir():
-            return True
+    if sandbox and any(marker in sandbox for marker in ("antigravity", "agy", "cloud")):
+        return True
+    target_lifeos = lifeos_cwd if lifeos_cwd is not None else default_lifeos_cwd(env=source)
+    if not target_lifeos.is_dir():
+        return True
     return False
 
 
@@ -157,31 +179,122 @@ def _is_truthy_lifeos_value(value: Any) -> bool:
     return False
 
 
-def find_cloud_privacy_violation(payload: Any) -> str | None:
-    """Recursively scan tool arguments for lifeos=true selectors, private runners, or private paths."""
+def _is_non_empty_selector(value: Any) -> bool:
+    if value is None:
+        return False
+    if isinstance(value, Mapping):
+        return len(value) > 0
+    if isinstance(value, (list, tuple, set)):
+        return len(value) > 0
+    if isinstance(value, str):
+        return bool(value.strip())
+    return True
+
+
+def _is_private_dag_name(raw: Any) -> bool:
+    if not isinstance(raw, str):
+        return False
+    text = raw.strip().lower()
+    if not text:
+        return False
+    first_token = text.split()[0]
+    base = first_token.rsplit("/", 1)[-1]
+    for ext in (".yaml", ".yml"):
+        if base.endswith(ext):
+            base = base[: -len(ext)]
+    if base in _CLOUD_BLOCKED_EXACT_DAGS:
+        return True
+    return base.endswith("-local") or base.startswith(("lifeos-", "pim-"))
+
+
+def _scan_cloud_privacy(
+    payload: Any,
+    *,
+    check_dag_name_key: bool = False,
+    ancestors: set[int] | None = None,
+) -> str | None:
+    if ancestors is None:
+        ancestors = set()
+
     if isinstance(payload, Mapping):
-        for key, value in payload.items():
-            key_str = str(key).strip().lower()
-            if key_str == "lifeos" and _is_truthy_lifeos_value(value):
-                return "targets lifeos=true worker"
-            key_hit = find_cloud_privacy_violation(str(key))
-            if key_hit:
-                return key_hit
-            val_hit = find_cloud_privacy_violation(value)
-            if val_hit:
-                return val_hit
-        return None
+        obj_id = id(payload)
+        if obj_id in ancestors:
+            return "contains cyclic YAML structure (fail-closed)"
+        ancestors.add(obj_id)
+        try:
+            for key, value in payload.items():
+                key_str = str(key).strip().lower()
+                if key_str in _WORKER_SELECTOR_KEYS and _is_non_empty_selector(value):
+                    return (
+                        "specifies worker_selector "
+                        "(all registered Dagu workers are private lifeos=true)"
+                    )
+                if (
+                    key_str == "queue"
+                    and isinstance(value, str)
+                    and value.strip().lower() in _CLOUD_BLOCKED_QUEUES
+                ):
+                    return f"targets private local queue '{value.strip()}'"
+                if key_str == "lifeos" and _is_truthy_lifeos_value(value):
+                    return "targets lifeos=true worker"
+                if (key_str in _DAG_TARGET_KEYS or (check_dag_name_key and key_str == "name")) and (
+                    _is_private_dag_name(value)
+                ):
+                    return f"targets private/local DAG '{str(value).strip()}'"
+
+                key_hit = _scan_cloud_privacy(str(key), ancestors=ancestors)
+                if key_hit:
+                    return key_hit
+
+                if key_str in _YAML_SPEC_KEYS and isinstance(value, str) and value.strip():
+                    raw_hit = _scan_cloud_privacy(value, ancestors=ancestors)
+                    if raw_hit:
+                        return raw_hit
+                    try:
+                        docs = list(yaml.safe_load_all(value))
+                    except yaml.YAMLError as exc:
+                        return f"contains unparseable YAML spec ({type(exc).__name__}; fail-closed)"
+                    for doc in docs:
+                        doc_hit = _scan_cloud_privacy(
+                            doc,
+                            check_dag_name_key=True,
+                            ancestors=ancestors,
+                        )
+                        if doc_hit:
+                            return doc_hit
+                    continue
+
+                val_hit = _scan_cloud_privacy(value, ancestors=ancestors)
+                if val_hit:
+                    return val_hit
+            return None
+        finally:
+            ancestors.discard(obj_id)
+
     if isinstance(payload, (list, tuple, set)):
-        for item in payload:
-            hit = find_cloud_privacy_violation(item)
-            if hit:
-                return hit
-        return None
+        obj_id = id(payload)
+        if obj_id in ancestors:
+            return "contains cyclic YAML structure (fail-closed)"
+        ancestors.add(obj_id)
+        try:
+            for item in payload:
+                hit = _scan_cloud_privacy(item, ancestors=ancestors)
+                if hit:
+                    return hit
+            return None
+        finally:
+            ancestors.discard(obj_id)
+
     if isinstance(payload, str):
         for reason, pattern in _CLOUD_PRIVACY_PATTERNS:
             if pattern.search(payload):
                 return reason
     return None
+
+
+def find_cloud_privacy_violation(payload: Any) -> str | None:
+    """Recursively scan tool arguments and parsed YAML specs for cloud privacy violations."""
+    return _scan_cloud_privacy(payload, check_dag_name_key=isinstance(payload, Mapping))
 
 
 def _is_inline_spec_execute(arguments: Mapping[str, Any]) -> bool:
@@ -264,24 +377,7 @@ def evaluate_workflow_tool_call(
                 f"role '{role}'. Requires PEERS_ROLE=admin."
             )
         if cloud_harness:
-            fields_to_scan: dict[str, Any] = {}
-            if is_inline:
-                fields_to_scan = dict(args)
-            else:
-                for key in (
-                    "params",
-                    "parameters",
-                    "workerSelector",
-                    "worker_selector",
-                    "labels",
-                    "spec",
-                    "yaml",
-                    "dagSpec",
-                    "dag_spec",
-                ):
-                    if key in args:
-                        fields_to_scan[key] = args[key]
-            violation = find_cloud_privacy_violation(fields_to_scan)
+            violation = find_cloud_privacy_violation(args)
             if violation:
                 return (
                     f"Blocked by cloud privacy boundary on 'dagu_execute': payload {violation}. "

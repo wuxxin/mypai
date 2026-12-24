@@ -9,6 +9,103 @@ from __future__ import annotations
 
 from typing import Any, Protocol, runtime_checkable
 
+from mypai.gateway.board_schemas import MERGEABLE_LANES, parse_string_list_json
+from mypai.gateway.ids import short_handle
+
+
+class BoardMergeConflictError(Exception):
+    """Raised when an atomic board card merge fails an in-lock invariant (HTTP 409)."""
+
+
+def _effective_merge_lane_row(card: dict[str, Any]) -> str:
+    status = str(card.get("status") or "").strip().lower()
+    if status == "parked":
+        reason = str(card.get("park_reason") or "").strip().lower()
+        return reason or "parked"
+    return status
+
+
+def _privacy_scope_row(card: dict[str, Any]) -> str:
+    raw = str(card.get("privacy_scope") or "private_required").strip()
+    return "non_private" if raw == "non_private" else "private_required"
+
+
+def validate_and_compute_board_merge(
+    source: dict[str, Any],
+    target: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Validate locked source/target merge invariants and compute target updates + event payload."""
+    source_id = str(source["id"])
+    target_id = str(target["id"])
+    source_short = short_handle(source_id)
+    target_short = short_handle(target_id)
+
+    if source_id == target_id:
+        raise BoardMergeConflictError(f"Cannot merge card {source_short} into itself")
+
+    if source.get("active_dagu_run_id") is not None:
+        raise BoardMergeConflictError(
+            f"Cannot merge {source_short} while run {source['active_dagu_run_id']} is active"
+        )
+    if target.get("active_dagu_run_id") is not None:
+        raise BoardMergeConflictError(
+            f"Cannot merge into {target_short} while run {target['active_dagu_run_id']} is active"
+        )
+
+    source_lane = _effective_merge_lane_row(source)
+    target_lane = _effective_merge_lane_row(target)
+    if source_lane not in MERGEABLE_LANES or target_lane not in MERGEABLE_LANES:
+        allowed = ", ".join(sorted(MERGEABLE_LANES))
+        raise BoardMergeConflictError(
+            f"Cards must be in a mergeable lane ({allowed}); "
+            f"got {source_short}={source_lane!r}, {target_short}={target_lane!r}"
+        )
+    if source_lane != target_lane:
+        raise BoardMergeConflictError(
+            f"Same-lane merge required: {source_short} is in {source_lane!r}, "
+            f"{target_short} is in {target_lane!r}"
+        )
+
+    source_scope = _privacy_scope_row(source)
+    target_scope = _privacy_scope_row(target)
+    if source_scope == "private_required" and target_scope == "non_private":
+        raise BoardMergeConflictError(
+            f"Refused to merge private_required card {source_short} into "
+            f"non_private card {target_short} (privacy boundary violation)"
+        )
+
+    merged_description = (
+        f"{str(target.get('description') or '').rstrip()}\n\n"
+        f"## Merged from {source_short}: {source['title']}\n\n"
+        f"{str(source.get('description') or '').strip()}"
+    )
+    merged_priority = max(int(target.get("priority", 100)), int(source.get("priority", 100)))
+    merged_risk = (
+        "high"
+        if (target.get("risk_level") == "high" or source.get("risk_level") == "high")
+        else "low"
+    )
+    existing_merged = parse_string_list_json(target.get("merged_from_ids"))
+    if source_id not in existing_merged:
+        existing_merged.append(source_id)
+
+    target_updates: dict[str, Any] = {
+        "description": merged_description,
+        "priority": merged_priority,
+        "risk_level": merged_risk,
+        "merged_from_ids": existing_merged,
+    }
+    event_payload: dict[str, Any] = {
+        "source_id": source_id,
+        "source_short_id": source_short,
+        "source_title": source["title"],
+        "lane": target_lane,
+        "merged_priority": merged_priority,
+        "merged_risk_level": merged_risk,
+    }
+    return target_updates, event_payload
+
+
 _BOARD_CARD_COLS = (
     "id, idempotency_key, title, description, source, privacy_scope, stage_routes, status, "
     "park_reason, resume_status, priority, risk_level, repo_path, plan_id, "
@@ -362,22 +459,52 @@ class BoardDatabaseMixin:
         *,
         source_id: str,
         target_id: str,
-        target_updates: dict[str, Any],
         actor: str,
-        event_payload: dict[str, Any],
-    ) -> dict[str, Any] | None:
-        """Atomically update target card, insert card_merged event, and hard-delete source card."""
-        sets: list[str] = []
-        params: list[Any] = [target_id]
-        for key, value in target_updates.items():
-            if key not in _BOARD_CARD_UPDATABLE_COLS:
-                raise ValueError(f"Column {key!r} is not updatable on board_cards")
-            params.append(value)
-            cast = "::jsonb" if key in _BOARD_CARD_JSONB_COLS else ""
-            sets.append(f"{key} = ${len(params)}{cast}")
-        sets.append("updated_at = now()")
+    ) -> dict[str, Any]:
+        """Lock both cards (FOR UPDATE ORDER BY id), re-validate invariants, merge, and delete source."""
+        if source_id == target_id:
+            raise BoardMergeConflictError(
+                f"Cannot merge card {short_handle(source_id)} into itself"
+            )
         async with self.pool.acquire() as conn:
             async with conn.transaction():
+                locked_rows = await conn.fetch(
+                    f"""
+                    SELECT {_BOARD_CARD_COLS}
+                    FROM board_cards
+                    WHERE id IN ($1, $2)
+                    ORDER BY id
+                    FOR UPDATE
+                    """,
+                    source_id,
+                    target_id,
+                )
+                by_id = {str(r["id"]): dict(r) for r in locked_rows}
+                source = by_id.get(source_id)
+                target = by_id.get(target_id)
+                if source is None:
+                    raise BoardMergeConflictError(
+                        f"Source card {short_handle(source_id)} no longer exists "
+                        "(concurrently merged or deleted)"
+                    )
+                if target is None:
+                    raise BoardMergeConflictError(
+                        f"Target card {short_handle(target_id)} no longer exists "
+                        "(concurrently merged or deleted)"
+                    )
+
+                target_updates, event_payload = validate_and_compute_board_merge(source, target)
+
+                sets: list[str] = []
+                params: list[Any] = [target_id]
+                for key, value in target_updates.items():
+                    if key not in _BOARD_CARD_UPDATABLE_COLS:
+                        raise ValueError(f"Column {key!r} is not updatable on board_cards")
+                    params.append(value)
+                    cast = "::jsonb" if key in _BOARD_CARD_JSONB_COLS else ""
+                    sets.append(f"{key} = ${len(params)}{cast}")
+                sets.append("updated_at = now()")
+
                 row = await conn.fetchrow(
                     f"""
                     UPDATE board_cards
@@ -388,7 +515,9 @@ class BoardDatabaseMixin:
                     *params,
                 )
                 if row is None:
-                    return None
+                    raise BoardMergeConflictError(
+                        f"Target card {short_handle(target_id)} vanished during merge"
+                    )
                 await conn.fetchrow(
                     """
                     INSERT INTO board_events (card_id, actor, event_type, stage, error_class, payload)
@@ -399,7 +528,15 @@ class BoardDatabaseMixin:
                     actor,
                     event_payload,
                 )
-                await conn.execute("DELETE FROM board_cards WHERE id = $1", source_id)
+                deleted = await conn.fetchrow(
+                    "DELETE FROM board_cards WHERE id = $1 RETURNING id",
+                    source_id,
+                )
+                if deleted is None:
+                    raise BoardMergeConflictError(
+                        f"Source card {short_handle(source_id)} was already removed "
+                        "(concurrent merge conflict)"
+                    )
                 return dict(row)
 
     async def claim_next_dispatchable_card(
@@ -719,7 +856,9 @@ class BoardDatabaseMixin:
 __all__ = [
     "BoardDatabaseMixin",
     "BoardDbProtocol",
+    "BoardMergeConflictError",
     "_BOARD_CARD_COLS",
     "_BOARD_CARD_UPDATABLE_COLS",
     "_BOARD_EVIDENCE_COLS",
+    "validate_and_compute_board_merge",
 ]

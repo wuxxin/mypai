@@ -174,10 +174,9 @@ async def test_direct_llm_review_judge_packs_lifeos_context_and_strips_fences(
             prompts_dir=PROMPTS_ROOT,
         )
         req = DecisionRequest(
-            kind="dagu_hitl",
-            source="workflow:work-board-pipeline",
-            origin_type="workflow",
-            dag_name="work-board-pipeline",
+            kind="approval",
+            source="board:plan",
+            origin_type="board",
             step_name="plan_review",
             risk_level="low",
             title="Refactor widget",
@@ -261,10 +260,9 @@ async def test_direct_llm_fail_closed_on_errors_and_sub_high_confidence(
     async with _make_mock_router_client(_handler) as client:
         engine = DecisionEngine(cfg, http_client=client, prompts_dir=PROMPTS_ROOT)
         req = DecisionRequest(
-            kind="dagu_hitl",
-            source="workflow:work-board-pipeline",
-            origin_type="workflow",
-            dag_name="work-board-pipeline",
+            kind="approval",
+            source="board:plan",
+            origin_type="board",
             step_name="plan_review",
             risk_level="low",
             title="Plan",
@@ -329,10 +327,9 @@ async def test_ship_review_six_condition_invariant(
     async with _make_mock_router_client(_handler) as client:
         engine = DecisionEngine(cfg, http_client=client, prompts_dir=PROMPTS_ROOT)
         req = DecisionRequest(
-            kind="dagu_hitl",
-            source="workflow:work-board-pipeline",
-            origin_type="workflow",
-            dag_name="work-board-pipeline",
+            kind="approval",
+            source="board:verify",
+            origin_type="board",
             step_name="ship_review",
             risk_level=cast(Any, risk_level),
             deterministic_checks={"test_status": test_status, "goal_status": goal_status},
@@ -570,3 +567,41 @@ def test_derive_presence_state_and_parse_verdict_and_format_via() -> None:
     assert format_resolved_via("ui:mypai") == "via UI"
     assert format_resolved_via("desktop") == "via Desktop"
     assert format_resolved_via("dagu:ui") == "via Dagu"
+
+
+def test_read_lifeos_context_rejects_symlinked_intermediate_directories(tmp_path: Path) -> None:
+    """P2-4 regression: _read_lifeos_context must reject symlinked parent/intermediate dirs."""
+    from mypai.gateway.decisions import _read_lifeos_context
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "PREFERENCES.md").write_text("SECRET_PREFS", encoding="utf-8")
+    (outside / "GOALS.md").write_text("SECRET_GOALS", encoding="utf-8")
+
+    # Case 1: USER/CONFIG is a symlink to outside (leaf PREFERENCES.md is a regular file)
+    lifeos_a = tmp_path / "lifeos-a"
+    (lifeos_a / "USER").mkdir(parents=True)
+    (lifeos_a / "USER" / "CONFIG").symlink_to(outside)
+    prefs_a, goals_a = _read_lifeos_context(lifeos_a)
+    assert prefs_a == ""
+    assert goals_a == ""
+
+    # Case 2: USER itself is a symlink to outside
+    lifeos_b = tmp_path / "lifeos-b"
+    lifeos_b.mkdir()
+    (lifeos_b / "USER").symlink_to(outside)
+    prefs_b, goals_b = _read_lifeos_context(lifeos_b)
+    assert prefs_b == ""
+    assert goals_b == ""
+
+    # Case 3: lifeos_cwd itself is a symlink
+    real_lifeos = tmp_path / "real-lifeos"
+    (real_lifeos / "USER" / "CONFIG").mkdir(parents=True)
+    (real_lifeos / "USER" / "CONFIG" / "PREFERENCES.md").write_text("REAL_PREFS", encoding="utf-8")
+    (real_lifeos / "USER" / "GOALS.md").write_text("REAL_GOALS", encoding="utf-8")
+    link_lifeos = tmp_path / "link-lifeos"
+    link_lifeos.symlink_to(real_lifeos)
+    assert _read_lifeos_context(link_lifeos) == ("", "")
+
+    # Control: real non-symlink tree reads cleanly
+    assert _read_lifeos_context(real_lifeos) == ("REAL_PREFS", "REAL_GOALS")

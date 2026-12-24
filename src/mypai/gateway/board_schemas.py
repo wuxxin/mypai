@@ -392,7 +392,7 @@ class BoardPromoteRequest(BaseModel):
 
 
 class BoardPrivacyScopeUpdateRequest(BaseModel):
-    """Payload for POST /v1/board/cards/{id}/privacy-scope and /routing."""
+    """Payload for POST /v1/board/cards/{id}/privacy-scope."""
 
     privacy_scope: BoardPrivacyScope
     stage_routes: BoardStageRoutes | None = None

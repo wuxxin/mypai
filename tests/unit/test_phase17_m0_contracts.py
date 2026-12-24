@@ -323,40 +323,38 @@ async def test_shared_router_gateway_and_dagu_clients() -> None:
         runs = await dagu.list_dag_runs(status=1)
         assert runs == [{"dagRunId": "wb-1"}]
         await dagu.approve_step(
-            "work-board-pipeline",
+            "hitl-smoke",
             "wb-1",
             "plan_review",
             inputs={"approved": "true"},
         )
         await dagu.push_back_step(
-            "work-board-pipeline",
+            "hitl-smoke",
             "wb-1",
             "plan_review",
             feedback="tighten tests",
         )
         await dagu.reject_step(
-            "work-board-pipeline",
+            "hitl-smoke",
             "wb-1",
             "ship_review",
             reason="unsafe",
         )
         await dagu.complete_human_task(
-            "work-board-pipeline",
+            "hitl-smoke",
             "wb-1",
             "plan_review",
             inputs={"approved": True},
         )
         await dagu.push_back_human_task(
-            "work-board-pipeline",
+            "hitl-smoke",
             "wb-1",
             "plan_review",
             inputs={"feedback": "add edge test"},
             expected_iteration=2,
         )
-        await dagu.resume_human_tasks("work-board-pipeline", "wb-1")
-        step_log = await dagu.get_step_log(
-            "work-board-pipeline", "wb-1", "build", tail=50, stream="stderr"
-        )
+        await dagu.resume_human_tasks("hitl-smoke", "wb-1")
+        step_log = await dagu.get_step_log("hitl-smoke", "wb-1", "build", tail=50, stream="stderr")
     assert step_log == {"content": "line 1"}
     assert dagu_seen[0].url.params["status"] == "1"
     assert dagu_seen[0].headers["authorization"].startswith("Basic ")
@@ -469,7 +467,8 @@ def test_gateway_config_and_yml_phase17_decisions_and_notifications() -> None:
     plan_high_idx = next(
         i
         for i, r in enumerate(policies)
-        if r.dag_name == "work-board-pipeline"
+        if r.kind == "approval"
+        and r.origin_type == "board"
         and r.step_name == "plan_review"
         and "high" in r.risk_levels
     )

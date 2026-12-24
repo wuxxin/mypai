@@ -374,7 +374,7 @@ def test_dagu_dags_worker_selector_and_no_retired_wrappers() -> None:
         "build-cloud.yaml": "build-cloud",
         "verify-cloud.yaml": "verify-cloud",
     }
-    orchestrator_dags = {"work-board-pipeline.yaml", "hitl-smoke.yaml"}
+    orchestrator_dags = {"hitl-smoke.yaml"}
 
     for dag_path in dag_files:
         raw_text = dag_path.read_text(encoding="utf-8")

@@ -358,3 +358,81 @@ async def test_ask_service_uuidv7_message_refs_form_answers_and_wait_expiry() ->
     waited_exp = await svc.wait_for_resolution(text_ask_exp["id"], timeout_seconds=0.1)
     assert waited_exp["status"] == "expired"
     assert any(m.get("edit_timestamp") == exp_ts and "⏱ Expired" in m["text"] for m in ch.sent)
+
+
+@pytest.mark.asyncio
+async def test_route_ask_escalate_high_risk_and_resolve_decision_risk() -> None:
+    """P2-4 regression: _resolve_decision_risk honors high/low; route_ask elevates escalate_high_risk."""
+    from mypai.gateway.decisions import DecisionEvaluation, DecisionVerdict
+    from mypai.gateway.presence import PrincipalPresenceState
+    from mypai.gateway.routing import PrincipalRoutingEngine, _resolve_decision_risk
+
+    assert _resolve_decision_risk("normal", {}) == "normal"
+    assert _resolve_decision_risk("normal", {"risk_level": "low"}) == "low"
+    assert _resolve_decision_risk("normal", {"risk_level": "high"}) == "high"
+    assert _resolve_decision_risk("high", {"risk_level": "low"}) == "high"
+
+    class _EscalatingDecisionEngine:
+        def __init__(self) -> None:
+            self.seen_requests: list[Any] = []
+
+        async def evaluate(self, req: Any) -> DecisionEvaluation:
+            self.seen_requests.append(req)
+            return DecisionEvaluation(
+                policy_mode="delegate",
+                judge_name="policy-judge",
+                verdict=DecisionVerdict(
+                    decision="escalate_high_risk",
+                    confidence="high",
+                    reason="Destructive operation requires urgent principal sign-off",
+                ),
+                auto_resolved=False,
+            )
+
+    class _FakeDesktopBridge:
+        def __init__(self) -> None:
+            self.notifications: list[dict[str, Any]] = []
+
+        async def send_notification(self, **kwargs: Any) -> int:
+            self.notifications.append(dict(kwargs))
+            return 77
+
+    class _DummyApprovals:
+        def set_on_resolved(self, _cb: Any) -> None:
+            return None
+
+    cfg = GatewayConfig(bearer_token="tok")
+    ch = _FakeChannel()
+    db = _InMemoryAskDb()
+    asks = AskService(cfg, cast(Any, db), ch)
+    pres = PrincipalPresenceState(cfg.presence, attention=cfg.attention)
+    # Desktop active + manual DND: normal asks queue quietly, urgent/high_risk bypass DND -> cc_both
+    pres.update_desktop_state(active=True, idle_ms=0, locked=False, dnd=False, connected=True)
+    pres.set_manual_dnd(True)
+
+    engine = _EscalatingDecisionEngine()
+    desktop = _FakeDesktopBridge()
+    routing = PrincipalRoutingEngine(
+        cfg,
+        cast(Any, db),
+        ch,
+        cast(Any, _DummyApprovals()),
+        asks,
+        pres,
+        desktop_bridge=cast(Any, desktop),
+        decision_engine=cast(Any, engine),
+    )
+
+    out = await routing.route_ask(
+        source="session:lifeos-ops",
+        question="Proceed with database drop?",
+        options=["Yes", "No"],
+        urgency="normal",
+        mode="async",
+        metadata={"risk_level": "high"},
+    )
+    assert engine.seen_requests[0].risk_level == "high"
+    assert out["urgency"] == "urgent"
+    assert out["routing_target"] == "cc_both"
+    assert len(desktop.notifications) == 1
+    assert desktop.notifications[0]["critical"] is True

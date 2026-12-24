@@ -475,3 +475,64 @@ async def test_v1_board_parity_routes_diff_html_readonly_run_and_merge_409(tmp_p
     assert r_diff.status_code == 200
     assert "v1 diff" in r_diff.text
     assert "sandbox allow-scripts" in r_diff.headers["content-security-policy"]
+
+    # P2-1 regression: cross-card artifact_dir and intermediate symlinked dir rejected with 403
+    other_pub = await board.create_card(
+        BoardCardCreateRequest(
+            title="Other pub card",
+            description="d",
+            privacy_scope="non_private",
+            status="ideas",
+        )
+    )
+    other_ev = tmp_path / "cloud-state" / "work" / other_pub["id"] / "evidence" / "1"
+    other_ev.mkdir(parents=True)
+    (other_ev / "diff.html").write_text(
+        "<html><body>other card diff</body></html>", encoding="utf-8"
+    )
+    await db.create_board_evidence_pack(
+        pack_id="EP-v1-cross-card",
+        card_id=pub["id"],
+        attempt_no=2,
+        dagu_run_id="r-2",
+        plan_id="PL-1",
+        build_commit_sha="abc",
+        goal_status="pass",
+        test_status="pass",
+        artifact_dir=str(other_ev),
+        summary_json={},
+    )
+    r_cross = client.get(
+        f"/v1/board/cards/{pub['id']}/evidence/EP-v1-cross-card/diff.html",
+        headers=hdr,
+    )
+    assert r_cross.status_code == 403
+
+    sym_card = await board.create_card(
+        BoardCardCreateRequest(
+            title="Symlink dir card",
+            description="d",
+            privacy_scope="non_private",
+            status="ideas",
+        )
+    )
+    sym_root = tmp_path / "cloud-state" / "work" / sym_card["id"]
+    sym_root.mkdir(parents=True)
+    (sym_root / "evidence").symlink_to(other_ev.parent)
+    await db.create_board_evidence_pack(
+        pack_id="EP-v1-sym-parent",
+        card_id=sym_card["id"],
+        attempt_no=1,
+        dagu_run_id="r-3",
+        plan_id="PL-1",
+        build_commit_sha="abc",
+        goal_status="pass",
+        test_status="pass",
+        artifact_dir=str(sym_root / "evidence" / "1"),
+        summary_json={},
+    )
+    r_sym = client.get(
+        f"/v1/board/cards/{sym_card['id']}/evidence/EP-v1-sym-parent/diff.html",
+        headers=hdr,
+    )
+    assert r_sym.status_code == 403

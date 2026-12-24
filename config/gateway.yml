@@ -78,29 +78,29 @@ decisions:
       timeout_seconds: 30.0
       prompt_file: ~/.omp/agent/prompts/judges/policy-judge.md
   policies:
-    # Work Board human.task reviews attach advisory notes even on normal/high risk (never auto-approve high).
-    - kind: dagu_hitl
-      dag_name: work-board-pipeline
+    # Work Board plan_review and ship_review gates attach advisory notes even on normal/high risk (never auto-approve high).
+    - kind: approval
+      origin_type: board
       step_name: plan_review
       risk_levels: [low]
       mode: delegate
       judge: review-judge
       require_high_confidence: true
-    - kind: dagu_hitl
-      dag_name: work-board-pipeline
+    - kind: approval
+      origin_type: board
       step_name: plan_review
       risk_levels: [normal, high]
       mode: advisory
       judge: review-judge
-    - kind: dagu_hitl
-      dag_name: work-board-pipeline
+    - kind: approval
+      origin_type: board
       step_name: ship_review
       risk_levels: [low]
       mode: delegate
       judge: review-judge
       require_high_confidence: true
-    - kind: dagu_hitl
-      dag_name: work-board-pipeline
+    - kind: approval
+      origin_type: board
       step_name: ship_review
       risk_levels: [normal, high]
       mode: advisory
