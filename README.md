@@ -8,7 +8,7 @@
 - confined **local GPU/iGPU/CPU inference** (`:21080` router, Strata `:20080`, `Vulkan0` tiny/embed/FIM `:20081–:20083`, CPU `sherpa-onnx` STT `:20090` & `kokoro-onnx` TTS `:20095`)
 - declarative sandboxing (`sandbox-ctl` v2 across 4 deny-by-default manifests)
 - a deterministic **Principal Gateway** (`:22085`, PostgreSQL `:5432`, 6-view Svelte 5 Control Plane `:22085/ui`, zero-LLM Hybrid Mood Review, GNOME Desktop + GSConnect, Signal JSON-RPC `:20888`)
-- **Dagu `v2.31.1`** workflows (`:22080`, 7 queues, 24 DAGs incl. root `work-board-pipeline` & `hitl-smoke`)
+- **Dagu `v2.31.1`** workflows (`:22080`, 7 queues, 23 DAGs incl. `hitl-smoke` + 8 Work Board stage DAGs orchestrated by `BoardDispatcher` + `BoardService`)
 
 **Status:** Phases 0–16 implemented (Phase 16 `v0.5.0` Hybrid Zero-LLM Mood Review, interactive `agy` telemetry & consolidated skills) — see [`docs/history.md`](docs/history.md) and [`docs/todo.md`](docs/todo.md).
 
@@ -85,7 +85,7 @@ For ongoing upgrades after repo edits, use the gateway-triggered `/system upgrad
 | `~/.omp/agent/` & `~/.omp/LIFEOS` | `/usr/share/mypai/{omp/agent,omp-extensions}` | `omp/agent/`, `src/omp-extensions/`, `skills/`, `plugins/` | `omp` config, agents, commands, extensions, prompts, local-only skills (`local-pim`, `chat-history-recall`), shared skills (`mypai`, `sandbox-ctl`), LifeOS overlay, `~/.claude -> .omp` symlink |
 | `~/.gemini/config/` & `~/.gemini/antigravity/` | `/usr/share/mypai/gemini/` | `gemini/`, `skills/`, `plugins/` | Antigravity/Gemini config, `GEMINI.md`, `hooks.json` (`Stop` telemetry hook), shared skills (`mypai`, `sandbox-ctl`) & plugins, `mcp_config.json` symlink |
 | `~/.config/mypai/` | `/usr/share/mypai/config/` | `config/` (`gateway.yml`, `inference/`, `zed/`) | Principal Gateway runtime config, local-inference configs (`router.yml`, `strata.json`, `strata-hipblaslt.txt`), and `zed/settings.fim.json` |
-| `~/.config/dagu/` | `/usr/share/mypai/workflows/dagu/` | `workflows/dagu/` | Dagu server config (`config.yaml`, `base.yaml`, 24 `dags/*.yaml`) |
+| `~/.config/dagu/` | `/usr/share/mypai/workflows/dagu/` | `workflows/dagu/` | Dagu server config (`config.yaml`, `base.yaml`, 23 `dags/*.yaml`) |
 | `~/.config/systemd/user/` & `~/.local/share/applications/` | `/usr/share/mypai/manifests/` | `mypai.yml`, `signal.yml`, `syncthing.yml`, `local-inference.yml` | Layered `mypai.{slice,target,timer}`, confined `local-inference.{slice,target}`, services, helpers & `.desktop` entries |
 
 ---
@@ -103,7 +103,7 @@ For ongoing upgrades after repo edits, use the gateway-triggered `/system upgrad
 | `llm-call --local\|--cloud [--json-schema]` / `local-media` | Stateless single-turn LLM wrapper (canonical `--json-schema` structured-JSON mode using logical aliases like `tiny` / `chat`) and CLI counterpart to `local-tools-mcp` (`transcribe`, `dictate`, `briefing`, `speak`, `embed`, `image`, `extract`), emitting `CL-<uuidv7>` turn telemetry |
 | `local-pim [status\|snapshot\|cal\|mail\|contacts\|sync\|recap]` | Strictly read-only local PIM CLI inside `$LIFEOS_CWD/PIM/`; `recap` emits deterministic 0-LLM Markdown/text recaps |
 | `codex` (`codex-shim`) / `claude` (`claude-shim`) | Fail-local compatibility shims backed by isolated `omp -p` (`MYPAI_ROUTER_CLIENT_ID=lifeos`; `claude-shim` maps `haiku` + no tools to logical alias `tiny`) |
-| `board-stage` / `lifeos-signal-harvest` | Work Board stage CLI (stage DAGs, `stage-hitl` artifact/field staging, and `daily-digest` `list-ideas`) and nightly Gateway signal harvester (`lifeos-memory-consolidation`) |
+| `board-stage` / `lifeos-signal-harvest` | Work Board stage CLI (stage DAGs and `daily-digest` `list-ideas`) and nightly Gateway signal harvester (`lifeos-memory-consolidation`) |
 | `mypai-attention [--mood [evening\|morning]]` | Native host `<200 ms` GTK4/Libadwaita Quick-Attention Queue & grouped Mood Review form (`Adw.ViewStack`: `Queue` \| `Mood`) |
 | `principal-inform` / `principal-approval` / `principal-ask` / `principal-chat` / `principal-mood` | Unified Gateway I/O CLIs (pass `--from-dagu --step NAME` for Dagu workflow provenance & callbacks), terminal `principal-chat` REPL, and `principal-mood trigger` for zero-LLM Mood Reviews |
 
@@ -183,7 +183,7 @@ Build strictly with `make docs` (`mkdocs build --strict`, [`mkdocs.yml`](mkdocs.
 - [`docs/principal-gateway.md`](docs/principal-gateway.md) — `mypai-gateway` (`:22085`), unified `DecisionEngine`, `HitlBridge`, Attention Contract, 6-view Svelte 5 SPA (`#/mood`), Hybrid Zero-LLM Mood Review, Hybrid Work-Board, PIM split, Realtime Voice, and `/system` ops.
 - [`docs/gateway-reference.md`](docs/gateway-reference.md) — Gateway HTTP/SSE/WS API reference (incl. `/v1` ↔ `/ui` Board `plan`/`artifacts`/`run`/`merge`/`diff.html`, `/ui/mood*`, bridge-only `/v1/mood*`, trigger-only `/v1/mood/reviews/trigger`, `chat_thinking_delta`, `chat_tool_status`, `active_runs`, `artifact_dir` containment), Signal `/mood` & `/board` commands, Postgres `001`–`015` schema, and GNOME/Signal formatting.
 - [`docs/mcp-servers.md`](docs/mcp-servers.md) — `local-tools` (6), `peers` (7), `principal` (15), and `workflow` (4) MCP servers, 4-tier `PEERS_ROLE` ladder, and cloud privacy guard.
-- [`docs/services.md`](docs/services.md) — Layered systemd units, host bridges, KeePassXC secrets, and Dagu `v2.31.1` 7-queue / 24-DAG workflows.
+- [`docs/services.md`](docs/services.md) — Layered systemd units, host bridges, KeePassXC secrets, and Dagu `v2.31.1` 7-queue / 23-DAG workflows.
 - [`docs/execution-tiers.md`](docs/execution-tiers.md) — Tier A/B/C calling contract (`omp-call`, `agy-call`, `agy-telemetry-hook`, `llm-call`, `local-media`, `board-stage`, `principal-* --from-dagu`) and `X-Client-Id` telemetry.
 - [`docs/sandbox-ctl.md`](docs/sandbox-ctl.md) — `sandbox-ctl` v2 engine reference, dual-mode `LAUNCHER_INSTALL_SOURCE` / `${LAUNCHER_BIN_DIR}` resolution, and KeePassXC BrowserServer secrets.
 - [`docs/lifeos-omp-architecture.md`](docs/lifeos-omp-architecture.md) — `OmpHooksBridge.ts` (incl. loopback HTTP hooks), `PrincipalIoExtension.ts`, `claude-shim`, and 3-layer guards.

@@ -10,7 +10,7 @@ RFC 2119 applies to MUST, REQUIRED, SHOULD, RECOMMENDED, MAY, OPTIONAL. `NEVER` 
 </system-conventions>
 
 <critical>
-- **Deploy via Principal Gateway, not manual host commands:** NEVER ask the principal to run manual host `sandbox-ctl install` or `systemctl --user restart` when `mypai-principal-gateway` (`:22085`) is available. Submit `POST http://127.0.0.1:22085/v1/system/upgrade` or `/v1/system/restart` with `X-MyPAI-Peers-Role: admin` instead.
+- **Deploy via Principal Gateway, not manual host commands:** NEVER ask the principal to run manual host `sandbox-ctl install` or `systemctl --user restart` when `mypai-gateway` (`:22085`) is available. Submit `POST http://127.0.0.1:22085/v1/system/upgrade` or `/v1/system/restart` with `X-MyPAI-Peers-Role: admin` instead.
 - **Canonical repo manifests:** Edit `./{mypai,local-inference,signal,syncthing}.yml` in the `mypai` repo — NEVER edit only `~/.config/systemd/user/*.yml`.
 - **Fail-closed escalation:** When `sudo` is absent from `SANDBOX_CAPS`, `sudo`/`pkexec` exit `1` — NEVER retry in a loop.
 </critical>

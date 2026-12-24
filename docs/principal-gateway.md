@@ -20,7 +20,7 @@ Deterministic, fail-closed, channel-agnostic I/O hub between the principal (huma
 flowchart LR
     subgraph Callers["Local Callers (:22085 + Bearer Token)"]
         MCP["principal-mcp\n(omp / agy)"]
-        CLI["principal-{inform,approval,ask,chat}\nworkflow-{inform,approval}"]
+        CLI["principal-{inform,approval,ask,chat,mood}\n(--from-dagu)"]
         Wrappers["llm-call · local-media · omp-call\nagy-call · shims · board-stage"]
         Hooks["OmpHooksBridge / PrincipalIoExtension\n& Dagu (:22080)"]
     end
@@ -30,7 +30,7 @@ flowchart LR
         Router["InboundRouter\n(7-level ladder · 5s grace · 2.5s/8s coalescer)"]
         Engine["PrincipalRoutingEngine + DecisionEngine\n(Urgency x Channel · decisions.py · delivery.py · Call-Hold)"]
         Mood["MoodReviewEngine + MoodSignalWizard\n(0-LLM · MR-uuidv7 · State.ts · /ui/mood* · /v1/mood*)"]
-        Board["BoardService + BoardDispatcher + HitlBridge\n(work-board-pipeline · 6-class error router · WIP)"]
+        Board["BoardService + BoardDispatcher\n(6-class error router · WIP · DecisionEngine)"]
         Sessions["NamedSessionManager\n(principal-chat · lifeos-ops · TN- turns · form_bridge)"]
         InfBridge["InferenceEventBridge\n(:21080/v1/events -> UiEventBus 'inference')"]
     end
@@ -41,7 +41,7 @@ flowchart LR
         Sig["signal-cli (:20888 JSON-RPC + SSE)"]
         Sync["SyncthingInboxWatcher\n(~/device/inbox)"]
         Media["local-router (:21080)\nSherpa STT · Kokoro TTS · Embeddings · /v1/events SSE"]
-        Dagu["Dagu v2.31.1 (:22080)\n7 queues · 20 DAGs · dagu:// callbacks"]
+        Dagu["Dagu v2.31.1 (:22080)\n7 queues · 23 DAGs · hitl-smoke · dagu:// callbacks"]
     end
 
     MCP & CLI & Wrappers & Hooks --> API
@@ -110,7 +110,7 @@ All three primitives (`inform`, `ask`, `approval`) accept `urgency: low | normal
     - **Hard non-overridable Python floor:** `risk_level == "high"` (including `/v1/system/{upgrade,restart}`, secret-touching ops, destructive mutations, privacy downgrades) can **NEVER** run in `delegate` mode — downgraded to `advisory` (on Work Board reviews) or `human_only`.
     - **Fail-closed guarantees:** Every LLM error, timeout, malformed JSON, low/medium confidence (when `require_high_confidence: true`), or `ask` lacking both `cited_rule` and concrete `answer` fails closed to `escalate_human`.
     - **2 runner profiles:** `review-judge` (`runner: direct_llm`, logical model `chat`, `reasoning_effort: medium`, `max_tokens: 2048`, `timeout_seconds: 90.0`, 0 tools, prompt `omp/agent/prompts/judges/review-judge.md`) and `policy-judge` (`runner: tool_agent`, `omp-call --local --lifeos --ephemeral --silent --no-lifeos-prompt --tools read,grep,glob`, `timeout_seconds: 30.0`, prompt `omp/agent/prompts/judges/policy-judge.md`).
-    - **3 policy modes (first-match wins, fallback `human_only`):** `human_only`, `advisory` (attaches checks/verdict to human review), and `delegate` (auto-resolves `low`/`normal` when all guards pass). Defaults delegate `session:lifeos-ops` `low`/`normal` requests to `policy-judge`, delegate `low`-risk `work-board-pipeline` `plan_review`/`ship_review` to `review-judge` (with `advisory` on `normal`/`high`), and default `terminal_escalate` (`omp` 90s AFK) and general `dagu_hitl` DAGs to `human_only`.
+    - **3 policy modes (first-match wins, fallback `human_only`):** `human_only`, `advisory` (attaches checks/verdict to human review), and `delegate` (auto-resolves `low`/`normal` when all guards pass). Defaults delegate `session:lifeos-ops` `low`/`normal` requests to `policy-judge`, delegate `low`-risk Work Board `plan_review`/`ship_review` (`kind: approval`, `origin_type: board`, `step_name: plan_review|ship_review`) to `review-judge` (with `advisory` on `normal`/`high`), and default `terminal_escalate` (`omp` 90s AFK) and general `dagu_hitl` DAGs to `human_only`.
 - **Quiet workflow failure cooldowns (`notifications.workflows`):** General Dagu DAG failures inherit `base.yaml`'s `principal-inform --from-dagu` (`default_failure_urgency: normal`, `urgent_dags: ["lifeos-security-hygiene"]`, `failure_cooldown_seconds: 3600` backed by `workflow_failure_cooldowns`). Work Board stage DAGs emit **zero** alerts on retries, `verify_error` rewinds, or transient `infra_unavailable` backoffs, emitting a single `normal` inform only on terminal `blocked` or `human.task` escalation.
 
 ---
@@ -181,7 +181,7 @@ Stateless wrappers (`llm-call`, `local-media`, `omp-call`, `agy-call`, `claude-s
 
 ## 8. Principal Work Board, JIT Dispatcher & Evidence Packs
 
-Postgres + Principal Gateway (`010_phase9_work_board.sql`, `011_phase12_attention_and_hybrid_board.sql`, `013_phase13_validity_calibration.sql`, and `015_phase17_board_reliability_and_hitl.sql` under `src/mypai/gateway/migrations/`) is the **single source of truth** for Work Board state (`WK-<uuidv7>` cards, `EP-<uuidv7>` Evidence Packs, `PL-<uuidv7>` plan tokens, `AP-<uuidv7>` approval tokens, `wb-<uuidv7>` root pipeline runs, and `BIGSERIAL` `board_events` log), while Dagu (`:22080`) executes the root `work-board-pipeline` DAG and its 8 stage sub-DAGs.
+Postgres + Principal Gateway (`010_phase9_work_board.sql`, `011_phase12_attention_and_hybrid_board.sql`, `013_phase13_validity_calibration.sql`, and `015_phase17_board_reliability_and_hitl.sql` under `src/mypai/gateway/migrations/`) is the **single source of truth** for Work Board state (`WK-<uuidv7>` cards, `EP-<uuidv7>` Evidence Packs, `PL-<uuidv7>` plan tokens, `AP-<uuidv7>` approval tokens, and `BIGSERIAL` `board_events` log). **`BoardDispatcher` + `BoardService` is the single Work Board orchestrator** (Path A), dispatching individual stage runs across the 8 Work Board stage DAGs on Dagu (`:22080`). *(General Dagu `action: human.task` / `approval` workflows such as `hitl-smoke.yaml` are bridged separately by `HitlBridge`.)*
 
 ### Hybrid `privacy_scope`, `stage_routes` & Kernel-Isolated Dual Storage Roots
 
@@ -196,16 +196,17 @@ Each card directory contains `plans/<plan_id>.json`, `worktree/` (isolated git w
 
 - **Privacy escalation vs. downgrade:** Escalating `non_private -> private_required` is always allowed (moves artifacts into `$LIFEOS_CWD/WORK/<card_id>/` and locks all `stage_routes` to `LOCAL/lifeos-local`). Downgrading `private_required -> non_private` requires explicit `actor="principal"` via `:22085/ui` or Signal with `confirm_downgrade=true` and copies only approved card spec/plan metadata to the non-private root (never symlinking into `~/agent-private/lifeos`).
 
-### Lifecycle, Root `work-board-pipeline`, `HitlBridge`, 6-Class Failure Router & Reconciler
+### Lifecycle, `BoardDispatcher`, General `HitlBridge`, 6-Class Failure Router & Reconciler
 
 ```text
 ideas ─▶ backlog ─▶ planning ─▶ planned / needs_plan_approval ─▶ building ─▶ verifying ─▶ review ─▶ approved_to_ship ─▶ shipping ─▶ done
   ▲                                      │                                                   │
-  └──────────────── (parked: someday | blocked | paused-in-review; push_back rewind) ────────┘
+  └──────────────── (parked: someday | blocked | paused-in-review; request-changes) ─────────┘
 ```
 
-- **Bidirectional Dagu `HitlBridge` (`src/mypai/gateway/hitl_bridge.py`):** Polls Dagu (`board.hitl_poll_seconds: 10.0`) for `waiting` `action: human.task` and `approval` steps across `work-board-pipeline` (`plan_review`, `ship_review`) and general DAGs (verified with `hitl-smoke.yaml`). Routes every newly waiting step through **`DecisionEngine`** first: `delegate` decisions passing all guards resolve directly via Dagu REST (`complete`, `push-back`, `reject`) with optimistic `attemptId` checks and `decision_audit` logging; `human_only`, `advisory`, and `escalate_human` steps surface in the Attention Queue, Board UI, and Signal (with advisory notes attached). Principal actions from Board UI, Signal (`/board approve`, `/board changes <id> <feedback>`, `/board ship`), or `principal-mcp` (`board_action`) forward cleanly back to Dagu.
-- **Structured Principal revision / extension loops (`POST /{v1,ui}/board/cards/{id}/request-changes`):** Enabled on **`needs_plan_approval`**, **`planned`**, and **`review`**. Accepts `{kind: "adjust" | "extend" | "replan", feedback, skip_replan?}`, increments `revision_count`, drives Dagu `human.task` `push_back` when waiting (`PLAN_FEEDBACK` / `REVIEW_FEEDBACK`), appends to `revisions_json`, and resets `attempt_count = 0`:
+- **Single Work Board Orchestrator (`BoardDispatcher` + `BoardService`, Path A):** Owns WIP caps, 6-class error routing, null-`runId`/staleness reconciliation, atomic same-lane merge, read-only plan/artifact/run viewer, and `DecisionEngine` gates (`kind: approval`, `origin_type: board`, `step_name: plan_review|ship_review`). Per-stage dispatch invokes the 8 Work Board stage DAGs (`intake-local`, `{plan,build,verify}-{local,cloud}`, `ship-serial`). *(Path A deleted `work-board-pipeline.yaml`, `dispatch_pipeline()`, and `board-stage stage-hitl`.)*
+- **General Dagu `HitlBridge` (`src/mypai/gateway/hitl_bridge.py`):** Polls Dagu (`board.hitl_poll_seconds: 10.0`) for `waiting` `action: human.task` and `approval` steps on general Dagu workflows (verified with `hitl-smoke.yaml`). Routes every newly waiting step through **`DecisionEngine`** first: `delegate` decisions passing all guards resolve directly via Dagu REST (`complete`, `push-back`, `reject`) with optimistic `expectedIteration` checks and `decision_audit` logging; `human_only`, `advisory`, and `escalate_human` steps surface in the Attention Queue and Signal (with advisory notes attached).
+- **Structured Principal revision / extension loops (`POST /{v1,ui}/board/cards/{id}/request-changes`):** Enabled on **`needs_plan_approval`**, **`planned`**, and **`review`**. Accepts `{kind: "adjust" | "extend" | "replan", feedback, skip_replan?}`, increments `revision_count`, appends to `revisions_json`, and resets `attempt_count = 0`:
 
     - **`adjust`:** Preserves `plan_id`, `plan_approved`, `branch_name`, `worktree_path`, and `build_commit_sha`; transitions `review -> planned` for incremental `build` dispatch.
     - **`extend`:** Preserves the existing branch/worktree/commits as the new baseline; routes `review -> backlog` unless `skip_replan = true` (routes directly to `planned` → `build`).

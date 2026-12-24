@@ -9,7 +9,7 @@ description: Local-only skill to look up prior principal-chat conversation turns
 RFC 2119 applies to MUST, REQUIRED, SHOULD, RECOMMENDED, MAY, OPTIONAL. `NEVER` and `AVOID` MUST be interpreted as aliases for `MUST NOT` and `SHOULD NOT` respectively.
 </system-conventions>
 
-On idle restart, `mypai-principal-gateway` (`:22085`) injects an ephemeral `<gateway-context>` block with a compact summary, recent informs/events, the last turn pair, and `previous_session_id` (plus `previous_session_file` when available). Use this local-only skill when you need earlier details beyond that compact window.
+On idle restart, `mypai-gateway` (`:22085`) injects an ephemeral `<gateway-context>` block with a compact summary, recent informs/events, the last turn pair, and `previous_session_id` (plus `previous_session_file` when available). Use this local-only skill when you need earlier details beyond that compact window.
 
 ## Primary Lookup: Gateway Chat History API
 

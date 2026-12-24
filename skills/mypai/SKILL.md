@@ -30,7 +30,7 @@ All local services bind loopback `127.0.0.1`. For Signal/Desktop links, ALWAYS u
 | `20083` | `local-fim.service` | iGPU `Vulkan0` `qwen2.5-coder-fim` (Zed FIM) |
 | `20090` | `local-stt.service` | CPU `sherpa-onnx` `parakeet-tdt-0.6b-v3-int8` (`whisper-1`) |
 | `20095` | `local-tts.service` | CPU `kokoro-onnx` (`kokoro`: DE `df_victoria`, EN `af_heart`) |
-| `22080` | `mypai-dagu.service` + `-local` / `-cron` | Dagu `v2.31.1` (`/dagu`, `/dagu/mcp`, gRPC `:50055`), 7 queues (`cron-local`, `intake-local`, `exec-local`, `plan-cloud`, `build-cloud`, `verify-cloud`, `ship-serial`) |
+| `22080` | `mypai-dagu.service` + `-local` / `-cron` | Dagu `v2.31.1` (`/dagu`, `/dagu/mcp`, gRPC `:50055`), 7 queues (`cron-local`, `intake-local`, `exec-local`, `plan-cloud`, `build-cloud`, `verify-cloud`, `ship-serial`), 23 DAGs (incl. `hitl-smoke` + 8 Work Board stage DAGs) |
 | `31337` | `mypai-pulse.service` (`mypai-core.slice`) | LifeOS hooks & observability HTTP server only (all cron clocks run in Dagu) |
 | `20888` | `mypai-signal-cli.service` (`signal.yml`) | Pure Signal JSON-RPC + SSE daemon |
 | `8384` / `22000` | `syncthing.service` (`syncthing.yml`) | P2P sync (`~/device/inbox` watched by Gateway) |
@@ -76,7 +76,7 @@ Allowlisted restart units: `mypai.target`, `mypai-{io,core,workflows}.target`, `
 - `GET /v1/attention`: Unified Attention Queue (`approvals`, `asks`, Work-Board gates, unread `normal`/`urgent` informs).
 - `GET /v1/devices` & `POST /v1/devices/{id}/action` (`admin|coordinator`: `ping|ring|share_url|share_text|share_file|media_pause`): GSConnect mobile telemetry and Quick Actions.
 - `GET /v1/mypai`, `GET /v1/proc`, `GET /v1/inference-host`: Host systemd units, slice cgroup trees, and pure-`sysfs` GPU VRAM/temp/S3 status.
-- `GET/POST /v1/board/*`: Work Board lifecycle (`cards`, `summary`, `reorder`, `promote`, `approve-plan`, `ship`, `request-changes`, `replan`, `park`, `resume`, `evidence`, `events`, `validity-calibration`).
+- `GET/POST /v1/board/*`: Work Board lifecycle orchestrated by `BoardDispatcher` + `BoardService` (`cards`, `summary`, `reorder`, `promote`, `approve-plan`, `ship`, `request-changes`, `replan`, `park`, `resume`, `merge`, `plan`, `artifacts`, `run`, `evidence`, `events`, `validity-calibration`).
 - `GET/POST /v1/telemetry/turns`: Turn telemetry (`CL-<uuidv7>`).
 - `GET/POST /v1/sessions/{name}/{start,stop,send,abort,turns}`: Gateway named sessions (`principal-chat`, `lifeos-ops`) with async non-wedging `TN-<uuidv7>` turns (`202 Accepted` on timeout without aborting).
 
@@ -91,24 +91,26 @@ Allowlisted restart units: `mypai.target`, `mypai-{io,core,workflows}.target`, `
 
 | Key | Binary | Tools | Key Rules |
 | :--- | :--- | :--- | :--- |
-| `principal` | `principal-mcp` | `principal_inform`, `principal_request_approval`, `principal_list_approvals`, `principal_ask_question`, `principal_react`, `principal_gateway_health` | Use `principal_react` SPARSELY (triggers Signal notification sound). Prefer `mode: "async"` on questions when non-blocking. |
-| `peers` | `peers-mcp` | `peers_policy`, `list_peers`, `send_peer`, `read_inbox`, `spawn_peer`, `start_peer`, `abort_peer`, `stop_peer`, `run_once` | Monotonic `PEERS_ROLE` ladder: `limited < peer < coordinator < admin`. Delegate private local LifeOS/PIM tasks to `session:lifeos-ops` (keeps `session:principal-chat` clean). `send_peer` returns `TN-` `turn_id` (`202` on active timeout; retrieve via `read_inbox`). |
-| `workflow` | `workflow-mcp` | `dagu_read`, `dagu_change`, `dagu_execute`, `dagu_watch` | ALWAYS pass `mode: "preview"` before applying `dagu_change`. Use `dagu_watch` to wait for run state changes instead of polling `dagu_read`. Dagu REST uses numeric `status=1` for running. |
-| `local-tools` | `local-tools-mcp` | `list_media_models`, `transcribe_audio`, `speak_text`, `embed_text`, `generate_image`, `extract_document` | `:21080` media + local `xberg` PDF/Office/archive/OCR extraction. ONLY MCP server allowed for ephemeral/workflow workers (`--only-mcp=local-tools`; `AGY_EPHEMERAL=1` fails fast on the other three). |
+| `principal` | `principal-mcp` | `principal_inform`, `principal_request_approval`, `principal_list_approvals`, `principal_ask_question`, `principal_react`, `principal_gateway_health`, `board_list`, `board_get`, `board_create`, `board_update`, `board_action`, `board_merge`, `board_plan`, `gateway_system_upgrade`, `gateway_system_restart` | 15 tools. Use `principal_react` SPARSELY (triggers Signal notification sound). Prefer `mode: "async"` on questions when non-blocking. `gateway_system_*` requires `PEERS_ROLE=admin`. |
+| `peers` | `peers-mcp` | `peers_policy`, `list_peers`, `send_peer`, `read_inbox`, `start_peer`, `abort_peer`, `stop_peer` | 7 live-peer tools (`pid:*` + `session:*` only; monotonic `PEERS_ROLE` ladder: `limited < peer < coordinator < admin`). Delegate private local LifeOS/PIM tasks to `session:lifeos-ops` (keeps `session:principal-chat` clean). `send_peer` returns `TN-` `turn_id` (`202` on active timeout; retrieve via `read_inbox`). |
+| `workflow` | `workflow-mcp` | `dagu_read`, `dagu_change`, `dagu_execute`, `dagu_watch` | 4 tools. Enforces `PEERS_ROLE` (`limited`: read/watch; `peer`: + non-admin named DAGs; `coordinator`/`admin`: + `inline_spec`/`dagu_change`; `add_worker`/`upgrade`: `admin`) and cloud privacy guard (blocks `lifeos=true`, local workers/queues, and private paths from cloud harnesses; disabled when `AGY_EPHEMERAL=1`). ALWAYS pass `mode: "preview"` before applying `dagu_change`. Use `dagu_watch` instead of polling `dagu_read`. Dagu REST uses numeric `status=1` for running. |
+| `local-tools` | `local-tools-mcp` | `list_media_models`, `transcribe_audio`, `speak_text`, `embed_text`, `generate_image`, `extract_document` | 6 tools. `:21080` media + local `xberg` PDF/Office/archive/OCR extraction. ONLY MCP server allowed for ephemeral/workflow workers (`--only-mcp=local-tools`; `AGY_EPHEMERAL=1` fails fast on the other three). |
 
 ## Daily & Workflow CLIs
 
 - **LLM & agent runners:**
-  - `llm-call --local|--cloud [--role chat|fast|tiny] [--json-schema ...] [--image ...]` — stateless single-turn (`--local` calls `:21080` directly, zero `omp` startup).
-  - `llm-judge` — structured-JSON verdict on `:20081` (`nanbeige4.3-3b`, optional `--reasoning-budget`).
+  - `llm-call --local|--cloud [--role chat|fast|tiny] [--json-schema ...] [--image ...]` — stateless single-turn (`--local` calls `:21080` directly, zero `omp` startup; `--json-schema` is canonical for structured-JSON verdicts).
   - `omp-call --local|--cloud [--lifeos] [--ephemeral|--workflow|--rpc|--rpc-ui]` — `--cloud --lifeos` is hard-rejected; `--only-mcp=` (empty) loads ALL MCPs, so use `--only-mcp=local-tools` or `--no-tools`.
-  - `agy-call [--ephemeral|--workflow]` — sets `AGY_EPHEMERAL=1` and `--disable-slash-commands`; ALWAYS place options BEFORE `-p "<prompt>"`.
-- **Media & models:**
+  - `agy-call [--probe] [--probe-timeout SEC] [--ephemeral|--workflow]` — `--probe` runs a fast liveness check without invoking an agent turn; sets `AGY_EPHEMERAL=1` and `--disable-slash-commands`; ALWAYS place options BEFORE `-p "<prompt>"`.
+- **Media, models & local PIM:**
   - `local-media {transcribe,dictate,briefing,speak,embed,image,extract,models}` — CLI counterpart to `local-tools-mcp`.
+  - `local-pim {status,snapshot,cal,mail,contacts,sync,recap}` — strictly read-only local PIM CLI (`recap` emits deterministic 0-LLM recaps).
   - `local-download active-models [--dry-run]` — SSOT fetcher for active models from `local-inference.yml`.
 - **Principal & workflow I/O:**
-  - `principal-inform`, `principal-ask`, `principal-approval`, `principal-chat [--once "..." | --history N]`.
-  - `workflow-inform`, `workflow-approval` (Dagu wrappers adding provenance, idempotency keys, `dagu://` callbacks).
+  - `mypai-gateway --config ~/.config/mypai/gateway.yml` — unified Principal Gateway service binary.
+  - `principal-{inform,approval,ask} [--from-dagu --step NAME]` — unified I/O CLIs (`--from-dagu` attaches Dagu provenance, idempotency keys, and `dagu://` callbacks).
+  - `principal-chat [--once "..." | --history N]` — terminal REPL.
+  - `principal-mood trigger` — zero-LLM Mood Review trigger (`morning-review` / `evening-review`).
   - `board-stage {authorize,complete,intake,plan,build,verify-deterministic,verify-audit,ship,list-ideas}` (Work Board stage CLI).
 - **Host desktop & ops utilities:**
   - `mypai-attention [--mood [evening|morning]]` — native GTK4 Quick-Attention Queue & Mood form.

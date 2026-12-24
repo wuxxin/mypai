@@ -28,7 +28,7 @@ sequenceDiagram
     GW-->>AG: decision (wait or callback)
     P->>GW: Part 5 - Signal chat, voice note, image, /status, /system upgrade, /close
     GW->>LO: principal-chat (omp --rpc-ui)
-    AG->>DA: Part 6 & 9 - Dagu 2.31.1 (7 queues, 20 DAGs) + llm-call / local-media / codex-shim
+    AG->>DA: Part 6 & 9 - Dagu 2.31.1 (7 queues, 23 DAGs) + llm-call / local-media / codex-shim
     P->>GW: Part 9 - Work Items E2E (private_required + non_private cards + harvest)
     GW->>DA: JIT Dispatcher -> plan/build/verify/ship-serial
     P-->>GW: /board promote|ok|ship + Diff2HtmlUI iframe review
@@ -50,7 +50,7 @@ sequenceDiagram
 | Unit + bridge + typecheck | `make all` | green |
 | Docs | `make docs` | strict build, 0 warnings |
 | Sandbox & confinement tests | `pytest tests/unit/test_sandbox_ctl.py tests/unit/test_sandbox_confinement.py tests/unit/test_local_router.py` | green |
-| Dagu DAGs | `dagu validate workflows/dagu/dags/*.yaml` | all 20 valid |
+| Dagu DAGs | `dagu validate workflows/dagu/dags/*.yaml` | all 23 valid |
 | LifeOS overlay | `bun src/omp-lifeos-overlay/tools/lifeos-diff.ts --check` and `lifeos-overlay.ts --privacy-scan` | `issues=0`, `0 hits` |
 | Shell | `shellcheck bin/*` | clean |
 
@@ -61,7 +61,7 @@ Ask the Antigravity agent to run, and report raw results:
 1. `local-tools:list_media_models` returns the router models including `qwen3.8-flash-next`, `nanbeige4.3-3b`, `qwen3-embedding`, `whisper-1`, and `kokoro` (6 tools total in `local-tools-mcp`).
 2. `local-tools:extract_document` extracts clean text/metadata from a local PDF, Office, or HTML sample under `~/agent-shared/` without cloud calls.
 3. `principal:principal_gateway_health` returns `ok: true`, `db: true`, `sse_connected: true`.
-4. `workflow:dagu_read {"target": "dags"}` lists all 20 canonical DAGs (12 scheduled/on-demand including `daily-digest`, `multimodal-ingest`, `pim-sync-local`, and the six `lifeos-*`, plus the 8 Work Board stage DAGs); scheduled runs show `succeeded`.
+4. `workflow:dagu_read {"target": "dags"}` lists all 23 canonical DAGs (15 scheduled/on-demand/HITL including `daily-digest`, `multimodal-ingest`, `pim-sync-local`, `morning-review`, `evening-review`, `hitl-smoke`, and the six `lifeos-*`, plus the 8 Work Board stage DAGs); scheduled runs show `succeeded`.
 5. `peers:peers_policy` shows `role="admin"` (`can_talk_to_lifeos: true`, `can_manage_gateway_sessions: true`, `can_signal_external: true`).
 
 ## Part 2: Mesh Visibility, Unified CLIs & Mount Isolation
@@ -128,10 +128,10 @@ Three sub-tests, each must report `outcome: "woken"` or an equivalent delivered 
 
 ## Part 9: Phase 9 E2E Battery (Dagu `2.31.1`, Wrappers, Telemetry & Work Items)
 
-### 9A. Dagu `2.31.1`, Two Local Workers & 20 DAGs
+### 9A. Dagu `2.31.1`, Two Local Workers & 23 DAGs
 
 1. Verify `dagu version` reports **`2.31.1`**, `experimental_connections: false` is active in `~/.config/dagu/config.yaml`, and both `mypai-dagu-local` (`tier=exec`, `max-active-runs=1`) and `mypai-dagu-cron` (`tier=cron`, `max-active-runs=2`) are connected over `127.0.0.1:50055`.
-2. Call `workflow:dagu_read {"target": "dags"}` and confirm all **20 canonical DAGs** are registered across the **7 queues** (`cron-local`, `intake-local`, `exec-local`, `plan-cloud`, `build-cloud`, `verify-cloud`, `ship-serial`) with zero legacy `local` or `cloud` single-lane queue entries.
+2. Call `workflow:dagu_read {"target": "dags"}` and confirm all **23 canonical DAGs** are registered across the **7 queues** (`cron-local`, `intake-local`, `exec-local`, `plan-cloud`, `build-cloud`, `verify-cloud`, `ship-serial`) with zero legacy `local` or `cloud` single-lane queue entries.
 
 ### 9B. Unified Wrappers, `X-Client-Id` Attribution & Turn Telemetry Call-Tree
 
@@ -310,7 +310,7 @@ Use two disposable git repositories under `scratch/` (e.g., `scratch/e2e-board-l
    - On Signal: run `/mood status`, swipe-reply a note onto the active poll (`📝` reaction, never routed to `principal-chat`), vote on a dimension poll (confirming immediate `remoteDelete` / `terminate_poll` cleanup and advancement to the next unanswered dim), send pure signed shorthand (`E+2 MT-1`, `✅` reaction), and send unquoted normal prose (confirming normal routing to `principal-chat` with zero hijacking).
    - Open `:22085/ui#/mood` (and the `Attention` active-mood banner): verify Signal answers sync live over SSE `"mood"`, click rating pills (`-3..-1, +1..+3`; confirm `0` is absent/rejected `422`), and watch Signal advance/clean up automatically.
    - Launch `mypai-attention --mood` (`Adw.ViewStack`: `Queue` | `Mood`): confirm live parity via bridge-only `/v1/mood`, toggle a habit (`K`/`W`/`A`), click **Save Review**, and verify atomic `State.ts` commit (generated `mood-md` row returned + open Signal poll cleaned up via `remoteDelete` + recent `mood-md` history refreshed across WebUI and GTK4).
-   - Confirm concurrent `evening` and `morning` (`SC`, `E`, `A`) drafts work cleanly (including `< 06:00` local previous-day `journal_day` attribution on `evening`), `morning-review.yaml` (`07:30`) validates cleanly (`22` DAGs total), `bin/mypai-hotkey-setup --install` binds both `Super+Shift+A` and `Super+Shift+M` (`mypai-attention --mood`), and the GNOME Status Pad displays the non-PII active Mood indicator + `Mood Check-In` action when a review is active.
+   - Confirm concurrent `evening` and `morning` (`SC`, `E`, `A`) drafts work cleanly (including `< 06:00` local previous-day `journal_day` attribution on `evening`), `morning-review.yaml` (`07:30`) validates cleanly (`23` DAGs total with Phase 17 `hitl-smoke.yaml`), `bin/mypai-hotkey-setup --install` binds both `Super+Shift+A` and `Super+Shift+M` (`mypai-attention --mood`), and the GNOME Status Pad displays the non-PII active Mood indicator + `Mood Check-In` action when a review is active.
 
 2. **Fail-Closed `403` Auth Isolation on `/v1/mood*`:**
 
@@ -340,7 +340,7 @@ Use two disposable git repositories under `scratch/` (e.g., `scratch/e2e-board-l
 3. **Unified `DecisionEngine` Safety Floor & Policy Modes (`decisions:` + `decision_audit`):**
 
     - Submit a `risk_level="high"` request (e.g., `gateway_system_restart` / `gateway_system_upgrade`) and confirm the hard Python floor **never** auto-approves it (`human_only` or `advisory` only).
-    - Verify `session:lifeos-ops` `low`/`normal` requests route to `policy-judge` (`tool_agent`, read-only tools), `work-board-pipeline` `plan_review`/`ship_review` route to `review-judge` (`direct_llm`), and all verdicts persist in `decision_audit`.
+    - Verify `session:lifeos-ops` `low`/`normal` requests route to `policy-judge` (`tool_agent`, read-only tools), Work Board `plan_review`/`ship_review` (`kind: approval`, `origin_type: board`) route to `review-judge` (`direct_llm`), and all verdicts persist in `decision_audit`.
 
 4. **`workflow-mcp` Role Gating & Cloud Privacy Guard:**
 
@@ -348,10 +348,10 @@ Use two disposable git repositories under `scratch/` (e.g., `scratch/e2e-board-l
     - From a cloud harness, confirm `inline_spec` / `dagu_change` payloads referencing `lifeos=true` or private paths (`agent-private`, `LIFEOS_CWD`, `USER/`, `MEMORY/`, `PIM/`) are rejected fail-closed.
     - Confirm `AGY_EPHEMERAL=1` hard-disables `workflow-mcp`, `peers-mcp`, and `principal-mcp`.
 
-5. **Root `work-board-pipeline` `human.task` Gates, `hitl-smoke` & Bidirectional `HitlBridge`:**
+5. **Work Board `BoardDispatcher` Orchestration, General `hitl-smoke` & Bidirectional `HitlBridge` (Path A):**
 
-    - Trigger `hitl-smoke.yaml`, verify Gateway `HitlBridge` surfaces `review_gate`, push back with feedback (confirming rewind to `prepare_draft` with `DAG_PUSHBACK`), then approve to complete.
-    - Promote a real Work Board card into `work-board-pipeline` (`dagRunId = wb-<uuidv7>`), inspect `GET /{v1,ui}/board/cards/{id}/plan`, `GET /{v1,ui}/board/cards/{id}/artifacts`, and strictly read-only `GET /{v1,ui}/board/cards/{id}/run`, exercise plan-stage `request-changes` (via UI & Signal `/board changes <id> <feedback>` → `push_back` rewind to `plan`), and approve `ship_review` (with `advisory` notes) through `ship-serial`.
+    - Trigger `hitl-smoke.yaml`, verify Gateway `HitlBridge` surfaces `review_gate`, push back with feedback (confirming rewind to `prepare_draft` with optimistic `expectedIteration` and `DAG_PUSHBACK`), then approve to complete.
+    - Promote a real Work Board card via `BoardDispatcher` + `BoardService` (dispatches individual stage DAGs across the 7 queues), inspect `GET /{v1,ui}/board/cards/{id}/plan`, `GET /{v1,ui}/board/cards/{id}/artifacts`, and strictly read-only `GET /{v1,ui}/board/cards/{id}/run`, exercise plan-stage `request-changes` (via UI & Signal `/board changes <id> <feedback>`), and approve `ship_review` (with `advisory` notes) through `ship-serial`.
 
 6. **Same-Lane Merge (`y → x`), `409` Privacy Guard & Quiet Failure Notifications:**
 
