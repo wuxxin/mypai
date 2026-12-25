@@ -235,3 +235,42 @@ Editable `.figcraft` and `.json` sources live in `scratch/phase21-wireframes/` (
   - `mypai-dropdown` runs on the host (same trust plane as `mypai-desktop-bridge`), uses **ephemeral** WebKitGTK storage, authenticates strictly via host-only `desktop-bridge` token → one-time `/v1/ui/tickets` → `HttpOnly` cookie, blocks non-loopback navigations, and auto-grants microphone permission strictly for `http://127.0.0.1:22085`.
   - GNOME Shell extension `mypai-dropdown@mypai` receives **strictly non-PII counts and LED enum states** over session D-Bus — zero message text, titles, or tokens ever cross into GNOME Shell JS.
   - Zero changes to cloud sandbox confinement (`~/agent-private/lifeos` remains kernel-unmounted in `antigravity-gui` and `headless-agy`).
+
+---
+
+## 8. Signal Companion UX Contract & Simulated Mobile Flows
+
+Because Signal provides **neutral chat bubbles**, **at most one emoji reaction per user per message** (a second reaction replaces the first), **styled text (`**bold**`, `||spoiler||`)**, **swipe-quote replies**, **typing indicators**, **editable messages**, and **attachments/voice notes**, the Signal parity surface is explicitly designed around zero-clutter native Signal mechanics:
+
+- **Zero-Typing Triage Steppers (`0` LLM):**
+  - `/update` sends one compact digest card (`Approvals`, `Board Gates`, `Questions`, `Unread Notices`).
+  - `/approve` (with `0` args) steps through pending `AP-` and Work Board gates one card at a time: `👍` Approve/Ship, `👎` Deny/Request Changes, `⏭️` Skip, `🔍` Attach full plan or zoomable `diff.png` + `diff.html`, `⏸️` Park (Board cards).
+  - `/askme` steps through waiting `AK-` questions (and splits multi-field A2UI forms into 1 focused prompt per message).
+  - **Reaction-Ack Confirmation:** Instead of spamming extra `"✓ Approved"` text bubbles on simple approvals/single-selects, Gateway reacts `✅` back onto the resolved card and advances immediately to the next card.
+- **Deterministic Single-Select, Multi-Select & Optional Note Grammar (`0` LLM):**
+  - **Single-select (no note):** 1-tap emoji reaction `1️⃣`–`4️⃣`.
+  - **Single-select + note or Multi-select (`allow_multiple: true`) + optional note:** Text swipe-reply with leading comma/space option numbers followed by optional free-text note (e.g. `1,2,4 keep backhatch strictly loopback-only`). Gateway reacts `✅` and replies with a 2-line parsed confirmation (`React ↩️ within 2m to edit`).
+  - **Voice notes stay strictly for free-text chat, swipe-reply discussion, and free-text/deny feedback notes** — never used to guess structured multi-select option numbers.
+  - **`👎` Deny / Request Changes Note Prompt:** Reacting `👎` on an `AP-` or Board card sends a 1-line prompt (`"✏️ Note for Deny/Revision? Reply with text or voice, or react ⏭️ to skip"`). Direct swipe-reply (`"adjust: also assert local-inference health"`) skips the extra prompt and files `request-changes` in 1 step.
+- **Live Working State & Actionable Chat Reactions:**
+  - Native Signal typing indicator for turns `< 5s`, and at most **one editable `⏳ Working` progress message** for longer tool turns (zero progress spam), with live steering on any inbound text.
+  - Normal chat reactions act intentionally (`❓` elaborate, `📌` save to Work Board `ideas`, `👀` silent mark-read on `IN-` notices, `👍` confirm).
+
+### 8.1 Signal Board 1 — `/update` Digest, `/approve` Stepper, `/askme` & Standalone `IN-` (Dark & Light)
+
+![Signal Board 1 Triage & Inbound Media — Dark](images/phase21/09-signal-triage-and-reviews-dark.png)
+
+![Signal Board 1 Triage & Inbound Media — Light](images/phase21/10-signal-triage-and-reviews-light.png)
+
+### 8.2 Signal Board 2 — Starters (`>2h` Fallback), Actionable Reactions, Live Steer & Private Guide (Dark & Light)
+
+![Signal Board 2 Starters & Continuity — Dark](images/phase21/11-signal-starters-and-continuity-dark.png)
+
+![Signal Board 2 Starters & Continuity — Light](images/phase21/12-signal-starters-and-continuity-light.png)
+
+### 8.3 Signal Board 3 — Honest Signal Rendering: Work Board Plan/Verify, Multi-Select + Notes & Voice Feedback (Dark & Light)
+
+![Signal Board 3 Board Approvals & Multi-Select — Dark](images/phase21/13-signal-board-and-selections-dark.png)
+
+![Signal Board 3 Board Approvals & Multi-Select — Light](images/phase21/14-signal-board-and-selections-light.png)
+
