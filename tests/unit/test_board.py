@@ -39,7 +39,7 @@ from mypai.gateway.board_schemas import (
 )
 from mypai.gateway.config import BoardConfig, GatewayConfig
 from mypai.gateway.events import UiEventBus
-from mypai.gateway.inbound_commands import handle_slash_command
+from mypai.gateway.slash_commands import handle_slash_command
 
 
 class InMemoryBoardDb:

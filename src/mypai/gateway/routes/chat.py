@@ -16,8 +16,16 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 from mypai.gateway.chat import PrincipalChatController
+from mypai.gateway.chat_memory import normalize_source_channel, persist_chat_turn
 from mypai.gateway.context import GatewayContext
+from mypai.gateway.media import StagedAttachment
 from mypai.gateway.schemas import ChatSourceChannel, ChatTurnCreateRequest
+from mypai.gateway.slash_commands import (
+    SlashCommandEnv,
+    execute_slash_command,
+    match_slash_command,
+    serialize_slash_commands,
+)
 from mypai.rpc.process import iso_utc
 
 log = logging.getLogger(__name__)
@@ -42,8 +50,58 @@ def _parse_int_param(raw: str | None, *, name: str) -> int | None:
         raise ValueError(f"Query parameter {name!r} must be an integer") from exc
 
 
+def _annotate_slash_history(turns: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Annotate persisted gateway slash-command turn pairs with structured metadata on reload."""
+    prev_spec_meta: dict[str, Any] | None = None
+    prev_channel: str | None = None
+    for row in turns:
+        role = str(row.get("role") or "")
+        sid = str(row.get("session_id") or "")
+        ch = str(row.get("source_channel") or "")
+        if sid == "gateway" and role == "principal":
+            content = str(row.get("content") or "").strip()
+            spec = match_slash_command(content)
+            if spec is not None:
+                parts = content.split(maxsplit=1)
+                invoked = parts[0].lower()
+                args = parts[1].strip() if len(parts) > 1 else ""
+                prev_spec_meta = {
+                    "command": spec.name,
+                    "invoked_as": invoked,
+                    "args": args,
+                    "category": spec.category,
+                    "ok": True,
+                }
+                prev_channel = ch
+                row["kind"] = "slash_command"
+                row["slash_command"] = dict(prev_spec_meta)
+                row["meta"] = {"kind": "slash_command", "slash_command": dict(prev_spec_meta)}
+                continue
+        if (
+            sid == "gateway"
+            and role == "assistant"
+            and prev_spec_meta is not None
+            and ch == prev_channel
+        ):
+            content = str(row.get("content") or "")
+            is_ok = not content.lstrip().startswith(("❌", "⚠️"))
+            meta_copy = {**prev_spec_meta, "ok": is_ok}
+            row["kind"] = "slash_command"
+            row["slash_command"] = meta_copy
+            row["meta"] = {"kind": "slash_command", "slash_command": meta_copy}
+        prev_spec_meta = None
+        prev_channel = None
+    return turns
+
+
 def build_chat_routes(ctx: GatewayContext) -> list[Route]:
-    """Build Bearer (/v1/chat/*) and WebUI (/ui/chat/*) chat history, turn, upload, and SSE routes."""
+    """Build Bearer (/v1/chat/*) and WebUI (/ui/chat/*) chat history, commands, turn, upload, and SSE routes."""
+
+    def _commands_payload() -> JSONResponse:
+        return JSONResponse(
+            {"commands": serialize_slash_commands()},
+            headers={"Cache-Control": "no-store"},
+        )
 
     async def _list_turns_payload(request: Request) -> JSONResponse:
         try:
@@ -72,7 +130,7 @@ def build_chat_routes(ctx: GatewayContext) -> list[Route]:
         has_more = len(rows) > limit
         if has_more:
             rows = rows[1:]
-        serialized = [_serialize_turn_row(r) for r in rows]
+        serialized = _annotate_slash_history([_serialize_turn_row(r) for r in rows])
         next_before_id = int(serialized[0]["id"]) if (has_more and serialized) else None
         return JSONResponse(
             {
@@ -88,11 +146,6 @@ def build_chat_routes(ctx: GatewayContext) -> list[Route]:
         *,
         force_source_channel: ChatSourceChannel | None = None,
     ) -> JSONResponse:
-        if ctx.chat is None:
-            return JSONResponse(
-                {"error": "Primary chat session is not configured"},
-                status_code=503,
-            )
         try:
             raw_body = await request.json()
         except Exception:
@@ -107,6 +160,134 @@ def build_chat_routes(ctx: GatewayContext) -> list[Route]:
             body = ChatTurnCreateRequest.model_validate(raw_body)
         except (ValidationError, ValueError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=422)
+
+        # Deterministic 0-LLM execution for known leading `/` commands
+        if (
+            body.mode == "prompt"
+            and not body.inform_id
+            and match_slash_command(body.text) is not None
+        ):
+            norm_src = normalize_source_channel(body.source_channel)
+            surface = "ui" if force_source_channel == "ui" else "tty"
+            staged_atts: list[StagedAttachment] = []
+            if body.attachment_ids and ctx.attachments is not None:
+                try:
+                    recs = await ctx.attachments.resolve_attachments(
+                        list(body.attachment_ids),
+                        owner_kind="chat_turn",
+                        owner_id=None,
+                        source_channel=norm_src,
+                    )
+                    staged_atts = [
+                        StagedAttachment(
+                            id=rec.id,
+                            channel=norm_src,
+                            envelope_ts=0,
+                            file_path=ctx.attachments.file_path(rec),
+                            mime_type=rec.mime_type,
+                            size_bytes=rec.size_bytes,
+                        )
+                        for rec in recs
+                    ]
+                except ValueError as exc:
+                    return JSONResponse({"error": str(exc)}, status_code=422)
+
+            env = SlashCommandEnv.from_gateway_context(
+                ctx,
+                surface=surface,
+                source_channel=norm_src,
+            )
+            slash_res = await execute_slash_command(
+                env,
+                body.text,
+                attachments=staged_atts,
+                allow_unknown=False,
+            )
+            if slash_res is not None:
+                if slash_res.deferred_to_chat:
+                    body = body.model_copy(update={"text": slash_res.deferred_text or ""})
+                else:
+                    if ctx.presence is not None and surface in ("ui", "tty"):
+                        ctx.presence.record_interaction("desktop")
+                    clean_cmd_text = body.text.strip()
+                    principal_turn_id: int | None = None
+                    assistant_turn_id: int | None = None
+                    if ctx.db is not None and hasattr(ctx.db, "insert_chat_turn"):
+                        try:
+                            principal_turn_id = await persist_chat_turn(
+                                ctx.db,
+                                session_id="gateway",
+                                source_channel=norm_src,
+                                role="principal",
+                                content=clean_cmd_text,
+                                attachments=[],
+                            )
+                            assistant_turn_id = await persist_chat_turn(
+                                ctx.db,
+                                session_id="gateway",
+                                source_channel=norm_src,
+                                role="assistant",
+                                content=slash_res.reply,
+                                attachments=[],
+                            )
+                        except Exception:
+                            log.debug("Could not persist slash-command turn", exc_info=True)
+
+                    slash_meta = slash_res.to_meta_dict()
+                    meta_envelope = {"kind": "slash_command", "slash_command": slash_meta}
+                    now_iso = iso_utc(datetime.now(timezone.utc))
+                    ctx.event_bus.publish(
+                        "chat",
+                        {
+                            "type": "chat_turn_start",
+                            "turn_id": principal_turn_id,
+                            "session_id": "gateway",
+                            "source_channel": norm_src,
+                            "text": clean_cmd_text,
+                            "attachments": [],
+                            "inform_id": None,
+                            "kind": "slash_command",
+                            "slash_command": slash_meta,
+                            "meta": meta_envelope,
+                            "ts": now_iso,
+                        },
+                    )
+                    ctx.event_bus.publish(
+                        "chat",
+                        {
+                            "type": "chat_turn_done",
+                            "turn_id": assistant_turn_id,
+                            "session_id": "gateway",
+                            "source_channel": norm_src,
+                            "reply": slash_res.reply,
+                            "attachments": [],
+                            "kind": "slash_command",
+                            "slash_command": slash_meta,
+                            "meta": meta_envelope,
+                            "ts": now_iso,
+                        },
+                    )
+                    return JSONResponse(
+                        {
+                            "ok": slash_res.ok,
+                            "kind": "slash_command",
+                            "slash_command": slash_meta,
+                            "meta": meta_envelope,
+                            "turn_id": principal_turn_id,
+                            "assistant_turn_id": assistant_turn_id,
+                            "reply": slash_res.reply,
+                            "session_id": "gateway",
+                            "source_channel": norm_src,
+                            "attachments": [],
+                        },
+                        headers={"Cache-Control": "no-store"},
+                    )
+
+        if ctx.chat is None:
+            return JSONResponse(
+                {"error": "Primary chat session is not configured"},
+                status_code=503,
+            )
 
         try:
             if isinstance(ctx.chat, PrincipalChatController) or hasattr(
@@ -161,6 +342,9 @@ def build_chat_routes(ctx: GatewayContext) -> list[Route]:
         except (RuntimeError, TimeoutError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=502)
 
+    async def v1_list_commands(_request: Request) -> Response:
+        return _commands_payload()
+
     async def v1_list_turns(request: Request) -> Response:
         return await _list_turns_payload(request)
 
@@ -197,6 +381,12 @@ def build_chat_routes(ctx: GatewayContext) -> list[Route]:
                 "X-Accel-Buffering": "no",
             },
         )
+
+    async def ui_list_commands(request: Request) -> Response:
+        _session, err = await ctx.require_ui_session(request, allow_html_redirect=False)
+        if err is not None:
+            return err
+        return _commands_payload()
 
     async def ui_list_turns(request: Request) -> Response:
         _session, err = await ctx.require_ui_session(request, allow_html_redirect=False)
@@ -270,9 +460,11 @@ def build_chat_routes(ctx: GatewayContext) -> list[Route]:
         )
 
     return [
+        Route("/v1/chat/commands", v1_list_commands, methods=["GET"]),
         Route("/v1/chat/turns", v1_list_turns, methods=["GET"]),
         Route("/v1/chat/turns", v1_create_turn, methods=["POST"]),
         Route("/v1/chat/stream", v1_chat_stream, methods=["GET"]),
+        Route("/ui/chat/commands", ui_list_commands, methods=["GET"]),
         Route("/ui/chat/turns", ui_list_turns, methods=["GET"]),
         Route("/ui/chat/turns", ui_create_turn, methods=["POST"]),
         Route("/ui/chat/attachments", ui_upload_attachment, methods=["POST"]),

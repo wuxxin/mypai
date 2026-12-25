@@ -42,8 +42,10 @@ from mypai.gateway.schemas import (
     ManualDndRequest,
     PimUiSnapshotResponse,
     RoutingModeUpdateRequest,
+    SessionSteerRequest,
     UiCaptureResponse,
 )
+from mypai.gateway.slash_commands import SlashCommandEnv, dispatch_session_steer
 from mypai.gateway.telemetry import (
     TELEMETRY_SUMMARY_RANGES,
     TurnTelemetryService,
@@ -1268,6 +1270,59 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
         snapshot = {**snapshot, "read_only": True}
         return JSONResponse(snapshot, headers=NO_STORE_HEADERS)
 
+    async def ui_session_steer(request: Request) -> Response:
+        """Explicit CSRF + Same-Origin + UI-cookie gated one-shot steering into live session:* / omp pid:*."""
+        _session, err = await ctx.require_ui_mutation(request)
+        if err is not None:
+            return err
+        try:
+            body = await read_json_dict(request)
+        except ValueError as exc:
+            return JSONResponse(
+                {"ok": False, "error": str(exc)}, status_code=400, headers=NO_STORE_HEADERS
+            )
+        try:
+            req = SessionSteerRequest.model_validate(body)
+        except (ValidationError, ValueError) as exc:
+            return JSONResponse(
+                {"ok": False, "error": str(exc)}, status_code=422, headers=NO_STORE_HEADERS
+            )
+
+        env = SlashCommandEnv.from_gateway_context(
+            ctx,
+            surface="ui",
+            source_channel="ui",
+        )
+        outcome = await dispatch_session_steer(
+            env,
+            target=req.target,
+            message=req.message,
+            mode=req.mode,
+            allow_self_alias=False,
+        )
+        if not outcome.ok:
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "target": outcome.target,
+                    "mode": outcome.mode,
+                    "error": outcome.error or "Steer failed",
+                },
+                status_code=outcome.status_code,
+                headers=NO_STORE_HEADERS,
+            )
+        if ctx.presence is not None:
+            ctx.presence.record_interaction("desktop")
+        return JSONResponse(
+            {
+                "ok": True,
+                "target": outcome.target,
+                "mode": outcome.mode,
+                "detail": outcome.detail,
+            },
+            headers=NO_STORE_HEADERS,
+        )
+
     async def dagu_proxy_handler(request: Request) -> Response:
         return await ctx.dagu_proxy.handle(request)
 
@@ -1817,6 +1872,11 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
             "/ui/sessions/live/rpc/{session_name}",
             ui_session_live_rpc,
             methods=["GET"],
+        ),
+        Route(
+            "/ui/sessions/steer",
+            ui_session_steer,
+            methods=["POST"],
         ),
         Route("/ui/board/cards", ui_board_list_cards, methods=["GET"]),
         Route("/ui/board/cards", ui_board_create_card, methods=["POST"]),

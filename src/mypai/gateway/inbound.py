@@ -21,9 +21,9 @@ from mypai.gateway.channels.base import ChannelAdapter, InboundAttachment, Inbou
 from mypai.gateway.config import GatewayConfig
 from mypai.gateway.db import GatewayDatabase
 from mypai.gateway.ids import short_handle
-from mypai.gateway.inbound_commands import handle_slash_command
 from mypai.gateway.informs import InformService
 from mypai.gateway.media import MediaPipeline, StagedAttachment
+from mypai.gateway.slash_commands import handle_slash_command
 
 log = logging.getLogger(__name__)
 

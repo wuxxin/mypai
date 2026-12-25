@@ -1,10 +1,12 @@
-"""Thin terminal CLI & interactive REPL for multi-surface principal-chat (/v1/chat/*)."""
+"""Interactive streaming TTY client & --once CLI for multi-surface principal-chat (/v1/chat/*)."""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
 import json
+import os
+import signal
 import sys
 from contextlib import suppress
 from pathlib import Path
@@ -22,11 +24,133 @@ _CHANNEL_LABELS: dict[str, str] = {
     "terminal": "terminal",
 }
 
+_PROVENANCE_BADGES: dict[str, str] = {
+    "messenger": "Signal",
+    "signal": "Signal",
+    "ui": "WebUI",
+    "terminal": "Terminal",
+}
+
+LOCAL_CLIENT_COMMANDS: tuple[str, ...] = (
+    "/exit",
+    "/quit",
+    "/history",
+    "/attach",
+    "/clear",
+)
+
+_SUBCOMMAND_COMPLETIONS: dict[str, tuple[str, ...]] = {
+    "/mode": ("auto", "desktop", "mobile", "dnd"),
+    "/dnd": ("on", "off", "status", "30m", "2h"),
+    "/board": ("list", "add", "promote", "ok", "ship", "changes", "merge", "park", "resume"),
+    "/system": ("upgrade", "restart"),
+}
+
+
+def _supports_ansi(stream: TextIO) -> bool:
+    if os.environ.get("NO_COLOR"):
+        return False
+    return bool(getattr(stream, "isatty", lambda: False)())
+
+
+def _style(text: str, code: str, *, ansi: bool) -> str:
+    if not ansi:
+        return text
+    return f"\033[{code}m{text}\033[0m"
+
+
+def channel_provenance_badge(source_channel: str | None) -> str:
+    """Return human-readable provenance badge for live turn headers."""
+    key = str(source_channel or "terminal").strip().lower()
+    return _PROVENANCE_BADGES.get(key, key or "Terminal")
+
+
+class SlashCommandCompleter:
+    """Zero-dependency readline completer backed by GET /v1/chat/commands + local TTY controls."""
+
+    def __init__(self, commands: list[dict[str, Any]] | None = None) -> None:
+        self._specs: list[dict[str, Any]] = [c for c in (commands or []) if isinstance(c, dict)]
+        names: set[str] = set(LOCAL_CLIENT_COMMANDS)
+        for spec in self._specs:
+            raw_name = str(spec.get("name") or "").strip()
+            if raw_name.startswith("/"):
+                names.add(raw_name)
+            raw_aliases = spec.get("aliases")
+            if isinstance(raw_aliases, list):
+                for alias in raw_aliases:
+                    a = str(alias).strip()
+                    if a.startswith("/"):
+                        names.add(a)
+        self._all_commands: list[str] = sorted(names)
+        self._last_matches: list[str] = []
+
+    @property
+    def all_commands(self) -> list[str]:
+        return list(self._all_commands)
+
+    def matches_for_line(self, line_buffer: str, text: str) -> list[str]:
+        """Compute completion candidates for *text* given the full current *line_buffer*."""
+        stripped_left = line_buffer.lstrip()
+        if not stripped_left.startswith("/"):
+            return []
+
+        parts = stripped_left.split()
+        completing_first_token = len(parts) <= 1 and not stripped_left.endswith(" ")
+        if completing_first_token:
+            prefix = text.lower()
+            return [cmd for cmd in self._all_commands if cmd.lower().startswith(prefix)]
+
+        cmd = parts[0].lower()
+        if len(parts) == 1 or (len(parts) == 2 and not stripped_left.endswith(" ")):
+            prefix = text.lower()
+            if cmd == "/help":
+                help_names = sorted(
+                    {
+                        str(spec.get("name") or "").lstrip("/")
+                        for spec in self._specs
+                        if str(spec.get("name") or "").startswith("/")
+                    }
+                )
+                return [name for name in help_names if name.lower().startswith(prefix.lstrip("/"))]
+            sub_opts = _SUBCOMMAND_COMPLETIONS.get(cmd)
+            if sub_opts:
+                return sorted(opt for opt in sub_opts if opt.startswith(prefix))
+        return []
+
+    def complete(self, text: str, state: int) -> str | None:
+        if state == 0:
+            line_buffer = text
+            try:
+                import readline
+
+                line_buffer = readline.get_line_buffer()
+            except Exception:
+                pass
+            self._last_matches = self.matches_for_line(line_buffer, text)
+        if 0 <= state < len(self._last_matches):
+            return self._last_matches[state]
+        return None
+
+
+def _configure_readline(completer: SlashCommandCompleter, *, enabled: bool) -> bool:
+    """Attach SlashCommandCompleter to stdlib readline when running in an interactive TTY."""
+    if not enabled:
+        return False
+    try:
+        import readline
+
+        readline.set_completer_delims(" \t\n")
+        readline.set_completer(completer.complete)
+        readline.parse_and_bind("tab: complete")
+        return True
+    except Exception:
+        return False
+
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="principal-chat",
-        description="Terminal chat client (interactive REPL & --once) for mypai-gateway.",
+        description="Interactive streaming TTY chat client & --once CLI for mypai-gateway.",
     )
     parser.add_argument(
         "--once",
@@ -102,7 +226,16 @@ def format_turn_line(turn: dict[str, Any]) -> str:
     )
     raw_ts = str(turn.get("created_at") or "")
     ts_short = raw_ts[11:16] + "Z" if len(raw_ts) >= 16 else raw_ts
-    who = "you" if role == "principal" else "assistant"
+    slash_meta = turn.get("slash_command")
+    if role == "assistant" and (
+        turn.get("kind") == "slash_command" or isinstance(slash_meta, dict)
+    ):
+        cmd_name = (
+            str(slash_meta.get("command") or "cmd") if isinstance(slash_meta, dict) else "cmd"
+        )
+        who = f"cmd:{cmd_name}"
+    else:
+        who = "you" if role == "principal" else "assistant"
     prefix_bits = [b for b in (ts_short, ch, who) if b]
     content = str(turn.get("content") or "")
     atts = turn.get("attachments") or []
@@ -114,6 +247,21 @@ def format_turn_line(turn: dict[str, Any]) -> str:
         if names:
             att_suffix = f" [attachments: {', '.join(names)}]"
     return f"[{' | '.join(prefix_bits)}] {content}{att_suffix}"
+
+
+async def fetch_commands(client: httpx.AsyncClient) -> list[dict[str, Any]]:
+    """Fetch unified Gateway slash-command specs from GET /v1/chat/commands (fail-soft)."""
+    try:
+        resp = await client.get("/v1/chat/commands")
+        if resp.status_code != 200:
+            return []
+        data = resp.json()
+        raw = data.get("commands") if isinstance(data, dict) else None
+        if isinstance(raw, list):
+            return [item for item in raw if isinstance(item, dict)]
+    except Exception:
+        return []
+    return []
 
 
 async def fetch_history(
@@ -156,12 +304,39 @@ async def send_turn(
     return dict(resp.json())
 
 
+async def abort_active_turn(client: httpx.AsyncClient) -> bool:
+    """Best-effort abort of the active principal-chat turn on Ctrl+C."""
+    try:
+        resp = await client.post("/v1/sessions/principal-chat/abort", timeout=5.0)
+        if resp.status_code == 200:
+            data = resp.json()
+            return bool(data.get("aborted", True)) if isinstance(data, dict) else True
+    except Exception:
+        pass
+    try:
+        resp = await client.post(
+            "/v1/chat/turns",
+            json={
+                "text": "/abort",
+                "source_channel": "terminal",
+                "attachment_ids": [],
+                "inform_id": None,
+                "mode": "prompt",
+            },
+            timeout=5.0,
+        )
+        return resp.status_code == 200
+    except Exception:
+        return False
+
+
 class _ChatStreamState:
-    """Tracks live SSE delta rendering across a turn or REPL session."""
+    """Tracks live SSE delta rendering, turn headers, and provenance badges across a turn or REPL."""
 
     def __init__(self, stdout: TextIO, stderr: TextIO) -> None:
         self.stdout = stdout
         self.stderr = stderr
+        self.ansi = _supports_ansi(stdout)
         self.connected = asyncio.Event()
         self.done_event = asyncio.Event()
         self.streamed_deltas: bool = False
@@ -173,6 +348,19 @@ class _ChatStreamState:
         self.streamed_deltas = False
         self.seen_done = False
         self.last_error = None
+
+    def _write_assistant_header(self, source_channel: str) -> None:
+        badge = channel_provenance_badge(source_channel)
+        hdr = _style(f"[{badge} | assistant]", "36;1", ansi=self.ansi)
+        self.stdout.write(f"{hdr}\n")
+        self.stdout.flush()
+
+    def _write_slash_reply(self, cmd_name: str, reply: str, *, repl_mode: bool) -> None:
+        if repl_mode:
+            hdr = _style(f"[cmd {cmd_name}]", "33;1", ansi=self.ansi)
+            self.stdout.write(f"{hdr}\n")
+        self.stdout.write(reply + ("\n" if not reply.endswith("\n") else ""))
+        self.stdout.flush()
 
     def handle_sse_event(self, event_name: str, raw_data: str, *, repl_mode: bool = False) -> None:
         if event_name == "connected":
@@ -191,15 +379,19 @@ class _ChatStreamState:
         src = str(payload.get("source_channel") or "")
 
         if etype == "chat_turn_start":
-            if repl_mode and src != "terminal":
+            if repl_mode and src and src != "terminal":
                 txt = str(payload.get("text") or "")
-                self.stdout.write(f"\n[{src} | you] {txt}\n")
+                badge = channel_provenance_badge(src)
+                hdr = _style(f"[{badge} | you]", "35;1", ansi=self.ansi)
+                self.stdout.write(f"\n{hdr} {txt}\n")
                 self.stdout.flush()
             return
 
         if etype == "chat_delta":
             delta = payload.get("delta")
             if isinstance(delta, str) and delta:
+                if repl_mode and not self.streamed_deltas:
+                    self._write_assistant_header(src or "terminal")
                 self.streamed_deltas = True
                 self.stdout.write(delta)
                 self.stdout.flush()
@@ -216,12 +408,25 @@ class _ChatStreamState:
         if etype == "chat_turn_done":
             self.seen_done = True
             reply = str(payload.get("reply") or "")
+            is_slash = payload.get("kind") == "slash_command" or isinstance(
+                payload.get("slash_command"), dict
+            )
             if self.streamed_deltas:
                 self.stdout.write("\n")
                 self.stdout.flush()
             elif repl_mode and reply:
-                self.stdout.write(f"[{src or 'assistant'} | assistant] {reply}\n")
-                self.stdout.flush()
+                if is_slash:
+                    raw_slash = payload.get("slash_command")
+                    cmd_name = (
+                        str(raw_slash.get("command") or "/cmd")
+                        if isinstance(raw_slash, dict)
+                        else "/cmd"
+                    )
+                    self._write_slash_reply(cmd_name, reply, repl_mode=True)
+                else:
+                    self._write_assistant_header(src or "terminal")
+                    self.stdout.write(reply + ("\n" if not reply.endswith("\n") else ""))
+                    self.stdout.flush()
             self.done_event.set()
             return
 
@@ -293,13 +498,78 @@ async def run_once(
         stdout.write("\n")
         stdout.flush()
 
-    if res.get("ok") is False:
+    if res.get("ok") is False and res.get("kind") != "slash_command":
         err = str(res.get("error") or "Chat turn failed")
         if state.last_error != err:
             stderr.write(f"Error: {err}\n")
             stderr.flush()
         return 1
     return 0
+
+
+def _read_prompt_line(stdin: TextIO, stdout: TextIO, *, prompt: str, is_tty: bool) -> str | None:
+    """Read one REPL input line (uses input() on real TTYs for readline tab-completion)."""
+    if is_tty and stdin is sys.stdin and stdout is sys.stdout:
+        try:
+            return input(prompt)
+        except EOFError:
+            return None
+    if is_tty:
+        stdout.write(prompt)
+        stdout.flush()
+    raw = stdin.readline()
+    if not raw:
+        return None
+    return raw.rstrip("\r\n")
+
+
+async def _dispatch_turn_interruptible(
+    client: httpx.AsyncClient,
+    *,
+    text: str,
+    attachment_ids: list[str],
+    inform_id: str | None,
+    mode: str,
+    is_tty: bool,
+) -> tuple[dict[str, Any] | None, bool]:
+    """Run send_turn so Ctrl+C cancels the wait and aborts the active Gateway turn cleanly."""
+    turn_task = asyncio.create_task(
+        send_turn(
+            client,
+            text=text,
+            attachment_ids=attachment_ids,
+            inform_id=inform_id,
+            mode=mode,
+        )
+    )
+    interrupted = False
+    loop = asyncio.get_running_loop()
+    installed_sigint = False
+
+    def _on_sigint() -> None:
+        nonlocal interrupted
+        interrupted = True
+        if not turn_task.done():
+            turn_task.cancel()
+
+    if is_tty:
+        with suppress(NotImplementedError, RuntimeError, ValueError):
+            loop.add_signal_handler(signal.SIGINT, _on_sigint)
+            installed_sigint = True
+
+    try:
+        res = await turn_task
+        return res, False
+    except (asyncio.CancelledError, KeyboardInterrupt):
+        if interrupted or not turn_task.done():
+            turn_task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await turn_task
+        return None, True
+    finally:
+        if installed_sigint:
+            with suppress(NotImplementedError, RuntimeError, ValueError):
+                loop.remove_signal_handler(signal.SIGINT)
 
 
 async def run_repl(
@@ -314,6 +584,24 @@ async def run_repl(
     stdout: TextIO,
     stderr: TextIO,
 ) -> int:
+    is_tty = bool(getattr(stdin, "isatty", lambda: False)())
+    ansi = _supports_ansi(stdout)
+
+    # Fetch live Gateway slash commands for tab-completion (fail-soft)
+    gateway_commands = await fetch_commands(client)
+    completer = SlashCommandCompleter(gateway_commands)
+    _configure_readline(completer, enabled=is_tty and stdin is sys.stdin)
+
+    if is_tty:
+        cmd_count = len(gateway_commands)
+        banner = _style(
+            f"Connected to session:principal-chat ({cmd_count} slash commands · /help, /exit, Ctrl+C to abort)",
+            "2",
+            ansi=ansi,
+        )
+        stdout.write(banner + "\n")
+        stdout.flush()
+
     if history_limit > 0:
         hist = await fetch_history(client, limit=history_limit)
         for turn in hist.get("turns") or []:
@@ -329,60 +617,131 @@ async def run_repl(
 
     pending_inform_id = initial_inform_id
     pending_attachments = list(initial_attachments)
-    is_tty = bool(getattr(stdin, "isatty", lambda: False)())
+    prompt_str = _style("you> ", "32;1", ansi=ansi)
 
     try:
         while True:
-            if is_tty:
-                stdout.write("you> ")
+            try:
+                raw_line = await asyncio.to_thread(
+                    _read_prompt_line,
+                    stdin,
+                    stdout,
+                    prompt=prompt_str,
+                    is_tty=is_tty,
+                )
+            except KeyboardInterrupt:
+                stdout.write("\n^C (type /exit or Ctrl+D to quit)\n")
                 stdout.flush()
-            line = await asyncio.to_thread(stdin.readline)
-            if not line:
+                continue
+
+            if raw_line is None:
                 break
-            text = line.strip()
+            text = raw_line.strip()
             if not text:
                 continue
-            if text in ("/exit", "/quit"):
+
+            # Client-local terminal control commands ONLY
+            lower_text = text.lower()
+            if lower_text in ("/exit", "/quit"):
                 break
-            if text.startswith("/history"):
+
+            if lower_text == "/clear":
+                if is_tty:
+                    stdout.write("\033[2J\033[H")
+                else:
+                    stdout.write("---\n")
+                stdout.flush()
+                continue
+
+            if lower_text == "/history" or lower_text.startswith("/history "):
                 parts = text.split(maxsplit=1)
-                n = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 20
+                n = int(parts[1]) if len(parts) > 1 and parts[1].strip().isdigit() else 20
                 hist = await fetch_history(client, limit=n)
                 for turn in hist.get("turns") or []:
                     stdout.write(format_turn_line(turn) + "\n")
                 stdout.flush()
                 continue
 
+            if lower_text == "/attach" or lower_text.startswith("/attach "):
+                parts = text.split(maxsplit=1)
+                arg = parts[1].strip() if len(parts) > 1 else ""
+                if not arg:
+                    if pending_attachments:
+                        stdout.write(f"Staged attachments: {', '.join(pending_attachments)}\n")
+                    else:
+                        stdout.write("No staged attachments. Usage: /attach <path|AT-ID>\n")
+                    stdout.flush()
+                    continue
+                if arg.lower() == "clear":
+                    pending_attachments.clear()
+                    stdout.write("Cleared staged attachments.\n")
+                    stdout.flush()
+                    continue
+                try:
+                    resolved_atts = resolve_attachment_refs([arg])
+                except FileNotFoundError as exc:
+                    stderr.write(f"Error: {exc}\n")
+                    stderr.flush()
+                    continue
+                pending_attachments.extend(resolved_atts)
+                stdout.write(f"Attached: {', '.join(resolved_atts)}\n")
+                stdout.flush()
+                continue
+
             mode = default_mode
             inform_id = pending_inform_id
-            if text.startswith("/steer "):
-                mode = "steer"
-                text = text[len("/steer ") :].strip()
-            elif text.startswith("/follow "):
-                mode = "follow_up"
-                text = text[len("/follow ") :].strip()
-            elif text.startswith("/inform "):
+            # Map legacy /follow <msg> -> canonical Gateway /queue <msg>
+            if lower_text.startswith("/follow "):
+                text = "/queue " + text[len("/follow ") :].strip()
+                mode = "prompt"
+            elif lower_text == "/follow":
+                text = "/queue"
+                mode = "prompt"
+            elif lower_text.startswith("/inform "):
                 parts = text.split(maxsplit=2)
                 if len(parts) >= 2:
                     inform_id = parts[1].strip()
                     text = parts[2].strip() if len(parts) > 2 else ""
 
             state.reset_for_turn()
-            res = await send_turn(
+            res, was_interrupted = await _dispatch_turn_interruptible(
                 client,
                 text=text,
                 attachment_ids=pending_attachments,
                 inform_id=inform_id,
                 mode=mode,
+                is_tty=is_tty,
             )
+            if was_interrupted:
+                await abort_active_turn(client)
+                stderr.write("\n[aborted active turn]\n")
+                stderr.flush()
+                continue
+
             pending_inform_id = None
             pending_attachments = []
 
-            if not state.streamed_deltas and not state.seen_done:
+            if sse_task is not None and not state.seen_done:
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(state.done_event.wait(), timeout=0.1)
+
+            if res is not None and not state.streamed_deltas and not state.seen_done:
                 reply = str(res.get("reply") or "")
                 if reply:
-                    stdout.write(reply + ("\n" if not reply.endswith("\n") else ""))
-                    stdout.flush()
+                    is_slash = res.get("kind") == "slash_command" or isinstance(
+                        res.get("slash_command"), dict
+                    )
+                    if is_slash:
+                        raw_slash = res.get("slash_command")
+                        cmd_name = (
+                            str(raw_slash.get("command") or "/cmd")
+                            if isinstance(raw_slash, dict)
+                            else "/cmd"
+                        )
+                        state._write_slash_reply(cmd_name, reply, repl_mode=True)
+                    else:
+                        stdout.write(reply + ("\n" if not reply.endswith("\n") else ""))
+                        stdout.flush()
     finally:
         if sse_task is not None:
             sse_task.cancel()
