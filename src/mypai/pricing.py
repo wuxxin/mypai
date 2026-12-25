@@ -18,9 +18,12 @@ import argparse
 import difflib
 import fnmatch
 import hashlib
+import ipaddress
 import json
+import math
 import os
 import re
+import socket
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -28,7 +31,7 @@ from datetime import date
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import ParseResult, urljoin, urlparse
 
 import httpx
 import yaml
@@ -43,6 +46,8 @@ from mypai.defaults import (
 MIN_RATE_PER_MILLION = 0.0
 MAX_RATE_PER_MILLION = 1000.0
 DEFAULT_STALE_AFTER_DAYS = 90
+MAX_HTTP_RESPONSE_BYTES = 2 * 1024 * 1024
+MAX_HTTP_REDIRECTS = 3
 _ONE_MILLION = Decimal("1000000")
 
 # Common physical local model prefixes mapped cleanly to logical local_services keys
@@ -150,12 +155,84 @@ def _parse_bounded_rate(raw: Any, *, field_name: str, context: str) -> float:
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
         raise ValueError(f"{context}.{field_name} must be numeric")
     val = float(raw)
-    if val < MIN_RATE_PER_MILLION or val > MAX_RATE_PER_MILLION:
+    if not math.isfinite(val) or not (MIN_RATE_PER_MILLION <= val <= MAX_RATE_PER_MILLION):
         raise ValueError(
             f"{context}.{field_name} ({val}) outside allowed bounds "
             f"[{MIN_RATE_PER_MILLION}, {MAX_RATE_PER_MILLION}]"
         )
     return val
+
+
+def _is_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return bool(
+        ip.is_global
+        and not (
+            ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_reserved
+            or ip.is_unspecified
+        )
+    )
+
+
+def _validate_source_url_static(url: str, *, label: str = "URL") -> ParseResult:
+    """Validate that *url* is a public ``https://`` URL with no embedded credentials or private IP literal."""
+    cleaned = url.strip()
+    if not cleaned or any(ord(c) <= 0x20 or ord(c) == 0x7F for c in cleaned):
+        raise ValueError(f"{label} must be a valid https:// URL")
+    parsed = urlparse(cleaned)
+    if parsed.scheme != "https" or not parsed.netloc or not parsed.hostname:
+        raise ValueError(f"{label} must be a valid https:// URL")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError(f"{label} must not contain embedded credentials")
+    host = parsed.hostname.rstrip(".").lower()
+    if not host or host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
+        raise ValueError(f"{label} host {host!r} is not a public host")
+    try:
+        literal_ip = ipaddress.ip_address(host)
+    except ValueError:
+        literal_ip = None
+    if literal_ip is not None and not _is_public_ip(literal_ip):
+        raise ValueError(f"{label} host {host!r} is a non-public IP address")
+    return parsed
+
+
+def _validate_public_https_url(url: str, *, label: str = "URL", resolve_dns: bool = True) -> str:
+    """Validate *url* statically and (when *resolve_dns* is True) fail closed on non-public DNS targets."""
+    parsed = _validate_source_url_static(url, label=label)
+    if not resolve_dns:
+        return url.strip()
+    host = (parsed.hostname or "").rstrip(".").lower()
+    port = parsed.port or 443
+    try:
+        literal_ip = ipaddress.ip_address(host)
+    except ValueError:
+        literal_ip = None
+    if literal_ip is not None:
+        if not _is_public_ip(literal_ip):
+            raise ValueError(f"{label} host {host!r} is a non-public IP address")
+        return url.strip()
+    try:
+        addr_infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError(f"{label} DNS resolution failed for {host!r}: {exc}") from exc
+    if not addr_infos:
+        raise ValueError(f"{label} DNS resolution returned no addresses for {host!r}")
+    for info in addr_infos:
+        raw_ip = str(info[4][0]).split("%", 1)[0]
+        try:
+            resolved_ip = ipaddress.ip_address(raw_ip)
+        except ValueError as exc:
+            raise ValueError(
+                f"{label} DNS returned unparseable IP {raw_ip!r} for {host!r}"
+            ) from exc
+        if not _is_public_ip(resolved_ip):
+            raise ValueError(f"{label} host {host!r} resolved to non-public IP {resolved_ip}")
+    return url.strip()
 
 
 def _parse_rate_entry(raw: Any, *, context: str) -> ModelRate:
@@ -250,9 +327,7 @@ def load_pricing(
         source_urls: dict[str, str] = {}
         for key, url_val in raw_urls.items():
             url_str = str(url_val).strip()
-            parsed_url = urlparse(url_str)
-            if parsed_url.scheme != "https" or not parsed_url.netloc:
-                raise ValueError(f"source_urls.{key} must be a valid https:// URL")
+            _validate_source_url_static(url_str, label=f"source_urls.{key}")
             source_urls[str(key).strip()] = url_str
 
         raw_local = data.get("local_services") or {}
@@ -452,10 +527,44 @@ def router_pricing_dict(
     return rate.to_router_pricing_dict()
 
 
-def _default_http_get(url: str, timeout_s: float) -> tuple[int, str]:
-    with httpx.Client(timeout=timeout_s, follow_redirects=True) as client:
-        resp = client.get(url)
-    return int(resp.status_code), resp.text
+def _default_http_get(
+    url: str,
+    timeout_s: float,
+    *,
+    transport: httpx.BaseTransport | None = None,
+) -> tuple[int, str]:
+    current_url = url.strip()
+    with httpx.Client(timeout=timeout_s, follow_redirects=False, transport=transport) as client:
+        for hop in range(MAX_HTTP_REDIRECTS + 1):
+            _validate_public_https_url(current_url, resolve_dns=True)
+            with client.stream("GET", current_url) as resp:
+                status = int(resp.status_code)
+                if status in (301, 302, 303, 307, 308):
+                    location = (resp.headers.get("location") or "").strip()
+                    if not location:
+                        return status, ""
+                    if hop >= MAX_HTTP_REDIRECTS:
+                        raise ValueError(f"exceeded max redirects ({MAX_HTTP_REDIRECTS})")
+                    current_url = urljoin(current_url, location)
+                    continue
+                content_length = (resp.headers.get("content-length") or "").strip()
+                if content_length.isdigit() and int(content_length) > MAX_HTTP_RESPONSE_BYTES:
+                    raise ValueError(
+                        f"response Content-Length exceeds max size ({MAX_HTTP_RESPONSE_BYTES} bytes)"
+                    )
+                chunks: list[bytes] = []
+                total_bytes = 0
+                for chunk in resp.iter_bytes():
+                    total_bytes += len(chunk)
+                    if total_bytes > MAX_HTTP_RESPONSE_BYTES:
+                        raise ValueError(
+                            f"response body exceeds max size ({MAX_HTTP_RESPONSE_BYTES} bytes)"
+                        )
+                    chunks.append(chunk)
+                encoding = resp.encoding or "utf-8"
+                body = b"".join(chunks).decode(encoding, errors="replace")
+                return status, body
+    raise ValueError(f"exceeded max redirects ({MAX_HTTP_REDIRECTS})")
 
 
 def _default_http_post(
@@ -474,7 +583,7 @@ def _strip_html_text(raw: str) -> str:
 
 
 def _is_valid_bounded_rate(val: float) -> bool:
-    return MIN_RATE_PER_MILLION <= val <= MAX_RATE_PER_MILLION
+    return math.isfinite(val) and MIN_RATE_PER_MILLION <= val <= MAX_RATE_PER_MILLION
 
 
 def extract_vendor_candidate_rates(source_name: str, body: str) -> dict[str, dict[str, float]]:
@@ -615,9 +724,10 @@ def check_pricing(
 
     if fetch and cfg.load_error is None:
         for name, url in cfg.urls_map().items():
-            parsed = urlparse(url)
-            if parsed.scheme != "https" or not parsed.netloc:
-                fetch_errors.append(f"{name}: non-https URL rejected")
+            try:
+                _validate_source_url_static(url, label=f"source_urls.{name}")
+            except ValueError as exc:
+                fetch_errors.append(f"{name}: {exc}")
                 continue
             try:
                 status_code, body = http_get(url, 15.0)

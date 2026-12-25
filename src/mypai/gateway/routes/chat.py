@@ -145,6 +145,7 @@ def build_chat_routes(ctx: GatewayContext) -> list[Route]:
         request: Request,
         *,
         force_source_channel: ChatSourceChannel | None = None,
+        principal_verified: bool = False,
     ) -> JSONResponse:
         try:
             raw_body = await request.json()
@@ -196,6 +197,7 @@ def build_chat_routes(ctx: GatewayContext) -> list[Route]:
                 ctx,
                 surface=surface,
                 source_channel=norm_src,
+                principal_verified=principal_verified,
             )
             slash_res = await execute_slash_command(
                 env,
@@ -204,6 +206,24 @@ def build_chat_routes(ctx: GatewayContext) -> list[Route]:
                 allow_unknown=False,
             )
             if slash_res is not None:
+                if slash_res.forbidden:
+                    log.warning(
+                        "Rejected unverified slash command %s on %s (principal_verified=False)",
+                        slash_res.command,
+                        surface,
+                    )
+                    slash_meta = slash_res.to_meta_dict()
+                    return JSONResponse(
+                        {
+                            "ok": False,
+                            "error": slash_res.reply,
+                            "kind": "slash_command",
+                            "slash_command": slash_meta,
+                            "meta": {"kind": "slash_command", "slash_command": slash_meta},
+                        },
+                        status_code=403,
+                        headers={"Cache-Control": "no-store"},
+                    )
                 if slash_res.deferred_to_chat:
                     body = body.model_copy(update={"text": slash_res.deferred_text or ""})
                 else:
@@ -349,7 +369,8 @@ def build_chat_routes(ctx: GatewayContext) -> list[Route]:
         return await _list_turns_payload(request)
 
     async def v1_create_turn(request: Request) -> Response:
-        return await _dispatch_turn(request)
+        principal_verified = bool(getattr(request.state, "principal_verified", False))
+        return await _dispatch_turn(request, principal_verified=principal_verified)
 
     async def v1_chat_stream(request: Request) -> Response:
         async def _stream() -> AsyncIterator[str]:
@@ -398,7 +419,7 @@ def build_chat_routes(ctx: GatewayContext) -> list[Route]:
         _session, err = await ctx.require_ui_mutation(request)
         if err is not None:
             return err
-        return await _dispatch_turn(request, force_source_channel="ui")
+        return await _dispatch_turn(request, force_source_channel="ui", principal_verified=True)
 
     async def ui_upload_attachment(request: Request) -> Response:
         _session, err = await ctx.require_ui_mutation(request)

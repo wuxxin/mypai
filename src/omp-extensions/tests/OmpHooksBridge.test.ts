@@ -666,6 +666,26 @@ appendFileSync(${JSON.stringify(eventsPath)}, JSON.stringify({ ...d, _hook: "Oth
     expect(evs[1]!.hook_event_name).toBe("PostToolUse");
     expect(evs[1]!._hook).toBe("BlockerText");
     expect(evs[1]!.tool_use_id).toBe("c2");
+
+    // P3-1: secret-bearing denial reason must be redacted & bounded in tool_response_error
+    await fire(
+      pi,
+      "tool_approval_resolved",
+      {
+        toolName: "bash",
+        toolCallId: "c3",
+        approved: false,
+        reason: "denied: Authorization: Bearer super-secret-jwt-999 api_key=sk-ant-1234567890abcdef123456",
+      },
+      ctx,
+    );
+    const evsAfter = s.events();
+    expect(evsAfter).toHaveLength(4);
+    expect(evsAfter[2]!.hook_event_name).toBe("PostToolUseFailure");
+    expect(String(evsAfter[2]!.tool_response_error)).toContain("[REDACTED]");
+    expect(String(evsAfter[2]!.tool_response_error)).not.toContain("super-secret-jwt-999");
+    expect(String(evsAfter[2]!.tool_response_error)).not.toContain("sk-ant-1234567890abcdef123456");
+    expect(String(evsAfter[2]!.error)).not.toContain("super-secret-jwt-999");
   });
 
   test("parallel tool_call / tool_result batch (omp >= 19.4.2): all hooks dispatch cleanly and mirror stays valid JSONL", async () => {

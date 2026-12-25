@@ -54,6 +54,24 @@ _SESSION_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _MAX_STEER_MESSAGE_CHARS = 4000
 _VALID_ROUTING_MODES: frozenset[str] = frozenset({"auto", "desktop", "mobile", "dnd"})
 
+# Commands requiring a verified Principal surface (Signal, WebUI cookie+CSRF, or host callback.token TTY).
+# Unverified shared agent Bearer tokens (PRINCIPAL_GATEWAY_TOKEN) fail closed with HTTP 403.
+_PRINCIPAL_PRIVILEGED_COMMANDS: frozenset[str] = frozenset(
+    {
+        "/ok",
+        "/no",
+        "/system",
+        "/steer",
+        "/run",
+        "/mode",
+        "/new",
+        "/close",
+        "/abort",
+        "/queue",
+    }
+)
+_BOARD_READONLY_SUBCOMMANDS: frozenset[str] = frozenset({"", "list", "status"})
+
 SLASH_COMMANDS: list[SlashCommandSpec] = [
     SlashCommandSpec(
         name="/help",
@@ -226,6 +244,7 @@ class SlashCommandResult:
     deferred_to_chat: bool = False
     deferred_text: str | None = None
     suppress_signal_reply: bool = False
+    forbidden: bool = False
     background_action: Callable[[], Awaitable[str]] | None = None
 
     def to_meta_dict(self) -> dict[str, Any]:
@@ -268,6 +287,7 @@ class SlashCommandEnv:
     event_bus: Any = None
     surface: SlashCommandSurface = "ui"
     source_channel: str = "ui"
+    principal_verified: bool = False
     mesh_peers_reader: Callable[[], Awaitable[list[dict[str, Any]]]] | None = None
     mesh_pusher: Callable[[int, str], Awaitable[dict[str, Any] | None]] | None = None
     event_logger: Callable[[str], Awaitable[None]] | None = None
@@ -279,6 +299,7 @@ class SlashCommandEnv:
         *,
         surface: SlashCommandSurface,
         source_channel: str,
+        principal_verified: bool = False,
         mesh_peers_reader: Callable[[], Awaitable[list[dict[str, Any]]]] | None = None,
         mesh_pusher: Callable[[int, str], Awaitable[dict[str, Any] | None]] | None = None,
     ) -> SlashCommandEnv:
@@ -297,6 +318,7 @@ class SlashCommandEnv:
             event_bus=ctx.event_bus,
             surface=surface,
             source_channel=source_channel,
+            principal_verified=principal_verified,
             mesh_peers_reader=mesh_peers_reader,
             mesh_pusher=mesh_pusher,
         )
@@ -321,6 +343,7 @@ class SlashCommandEnv:
             event_bus=getattr(router, "_event_bus", None),
             surface="signal",
             source_channel="messenger",
+            principal_verified=True,
             mesh_peers_reader=raw_reader if callable(raw_reader) else None,
             event_logger=raw_logger if callable(raw_logger) else None,
         )
@@ -440,6 +463,14 @@ async def dispatch_session_steer(
 ) -> SessionSteerOutcome:
     """Validate target against live steerable peers ONLY, dispatch steer/follow-up, and audit-log."""
     raw_target = target.strip()
+    if not env.principal_verified:
+        return SessionSteerOutcome(
+            ok=False,
+            status_code=403,
+            target=raw_target,
+            mode=mode,
+            error="Session steering requires Principal verification",
+        )
     clean_msg = message.strip()
     if not raw_target:
         return SessionSteerOutcome(
@@ -941,7 +972,8 @@ async def _cmd_status(env: SlashCommandEnv, *, invoked_as: str) -> SlashCommandR
     sections.append("\n".join(bullets))
     status_msg = "\n\n".join(sections)
 
-    await env.log_event(f"Principal ran `/status` -> {ribbon}")
+    actor_label = "Principal" if env.principal_verified else "API caller"
+    await env.log_event(f"{actor_label} ran `/status` -> {ribbon}")
     return SlashCommandResult(
         ok=True,
         command="/status",
@@ -1819,8 +1851,9 @@ async def _cmd_board(
                 lines.append(f"  • `{c['short_id']}` [{scope_tag}] `{c['status']}` — {c['title']}")
         lines.append("*Commands: `/board add|promote|ok|ship|changes|merge|park|resume ...`*")
         msg = "\n".join(lines)
+        actor_label = "Principal" if env.principal_verified else "API caller"
         await env.log_event(
-            f"Principal ran `/board` -> attention={summary.get('attention_count', 0)}"
+            f"{actor_label} ran `/board` -> attention={summary.get('attention_count', 0)}"
         )
         return SlashCommandResult(
             ok=True,
@@ -1832,6 +1865,16 @@ async def _cmd_board(
             reply=msg,
         )
 
+    if not env.principal_verified:
+        return _forbidden_slash_result(
+            env,
+            command="/board",
+            invoked_as=invoked_as,
+            args=raw_args,
+            category="board",
+        )
+
+    board_actor = "principal" if env.principal_verified else "api"
     rest_tokens = rest.split(maxsplit=1)
     target_id = rest_tokens[0].strip() if rest_tokens else ""
     tail = rest_tokens[1].strip() if len(rest_tokens) > 1 else ""
@@ -1853,11 +1896,11 @@ async def _cmd_board(
                 BoardCardCreateRequest(
                     title=title,
                     description=description,
-                    source="principal",
+                    source="principal" if env.principal_verified else "api",
                     privacy_scope=scope_val,
                     status=status_val,
                 ),
-                actor="principal",
+                actor=board_actor,
             )
             msg = (
                 f"🆕 **Created** · `{card['short_id']}` {card['title']} "
@@ -1883,7 +1926,7 @@ async def _cmd_board(
                     scope_arg = "private_required"
                 elif raw_scope in ("non_private", "hybrid", "cloud"):
                     scope_arg = "non_private"
-                    confirm_downgrade = True
+                    confirm_downgrade = bool(env.principal_verified)
                 else:
                     return SlashCommandResult(
                         ok=False,
@@ -1900,7 +1943,7 @@ async def _cmd_board(
                     privacy_scope=scope_arg,
                     confirm_downgrade=confirm_downgrade,
                 ),
-                actor="principal",
+                actor=board_actor,
             )
             msg = (
                 f"⬆️ **Promoted** · `{card['short_id']}` {card['title']} "
@@ -1918,7 +1961,7 @@ async def _cmd_board(
                     surface=env.surface,
                     reply="⚠️ **Usage** · `/board ok <id>`",
                 )
-            card = await board.approve_plan(target_id, actor="principal")
+            card = await board.approve_plan(target_id, actor=board_actor)
             msg = f"✅ **Plan approved** · `{card['short_id']}` {card['title']} — queued for build."
 
         elif sub == "ship":
@@ -1932,7 +1975,7 @@ async def _cmd_board(
                     surface=env.surface,
                     reply="⚠️ **Usage** · `/board ship <id>`",
                 )
-            card = await board.ship_card(target_id, actor="principal")
+            card = await board.ship_card(target_id, actor=board_actor)
             ap_short = card.get("approval_short_id") or "AP"
             msg = (
                 f"🚀 **Approved to ship** · `{card['short_id']}` {card['title']} "
@@ -1953,7 +1996,7 @@ async def _cmd_board(
             card = await board.request_changes(
                 target_id,
                 BoardRequestChangesRequest(feedback=tail),
-                actor="principal",
+                actor=board_actor,
             )
             dest = "plan" if card.get("status") == "backlog" else "build"
             msg = (
@@ -1973,7 +2016,7 @@ async def _cmd_board(
                     surface=env.surface,
                     reply="⚠️ **Usage** · `/board merge <source_id> <target_id>`",
                 )
-            card = await board.merge_cards(target_id, merge_target, actor="principal")
+            card = await board.merge_cards(target_id, merge_target, actor=board_actor)
             msg = f"🔀 **Merged** · `{target_id}` → `{card['short_id']}` {card['title']}"
 
         elif sub == "park":
@@ -2001,7 +2044,7 @@ async def _cmd_board(
             card = await board.park_card(
                 target_id,
                 BoardParkRequest(reason=reason_raw),
-                actor="principal",
+                actor=board_actor,
             )
             msg = f"🅿️ **Parked** · `{card['short_id']}` {card['title']} (`{reason_raw}`)"
 
@@ -2016,7 +2059,7 @@ async def _cmd_board(
                     surface=env.surface,
                     reply="⚠️ **Usage** · `/board resume <id>`",
                 )
-            card = await board.resume_card(target_id, actor="principal")
+            card = await board.resume_card(target_id, actor=board_actor)
             msg = f"▶️ **Resumed** · `{card['short_id']}` {card['title']} → `{card['status']}`"
 
         else:
@@ -2052,6 +2095,29 @@ async def _cmd_board(
         surface=env.surface,
         reply=msg,
         data={"card_id": card.get("id"), "short_id": card.get("short_id")},
+    )
+
+
+def _forbidden_slash_result(
+    env: SlashCommandEnv,
+    *,
+    command: str,
+    invoked_as: str,
+    args: str,
+    category: str,
+) -> SlashCommandResult:
+    return SlashCommandResult(
+        ok=False,
+        command=command,
+        invoked_as=invoked_as,
+        args=args,
+        category=category,
+        surface=env.surface,
+        forbidden=True,
+        reply=(
+            f"🔒 **Forbidden** · `{invoked_as}` requires Principal verification "
+            "(Signal, WebUI session, or host desktop-bridge callback token)."
+        ),
     )
 
 
@@ -2094,6 +2160,23 @@ async def execute_slash_command(
         )
 
     cmd = spec.name
+    if not env.principal_verified:
+        if cmd in _PRINCIPAL_PRIVILEGED_COMMANDS:
+            return _forbidden_slash_result(
+                env,
+                command=cmd,
+                invoked_as=invoked,
+                args=raw_args,
+                category=spec.category,
+            )
+        if cmd == "/board" and arg1.strip().lower() not in _BOARD_READONLY_SUBCOMMANDS:
+            return _forbidden_slash_result(
+                env,
+                command=cmd,
+                invoked_as=invoked,
+                args=raw_args,
+                category=spec.category,
+            )
     if cmd == "/help":
         return _cmd_help(env, invoked_as=invoked, arg1=arg1)
     if cmd == "/status":

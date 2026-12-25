@@ -130,3 +130,58 @@ async def test_base_rpc_session_propagates_parent_call_id_and_title_across_turns
         await session._rpc.shutdown_eof()
 
     assert not Path(getattr(session._rpc, "turn_context_file")).exists()
+
+
+@pytest.mark.asyncio
+async def test_unexpected_exit_removes_turn_context_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P3-3: Unexpected RPC subprocess exit must clean up the turn context file immediately."""
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+
+    crash_script = tmp_path / "crash_rpc.py"
+    crash_script.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        "print(json.dumps({'type': 'ready'}), flush=True)\n"
+        "for line in sys.stdin:\n"
+        "    req = json.loads(line)\n"
+        "    if req.get('type') == 'crash':\n"
+        "        os._exit(2)\n",
+        encoding="utf-8",
+    )
+    crash_script.chmod(0o755)
+
+    exited_ev = asyncio.Event()
+
+    class _CrashRpcSession(_DummyRpcSession):
+        def _on_unexpected_exit(self, rc: int | None, prev_state: str) -> None:
+            del rc, prev_state
+            exited_ev.set()
+
+    cfg = GatewayConfig()
+    spec = NamedSessionConfig(
+        name="crash-test",
+        kind="agent",
+        enabled=True,
+        start="on_demand",
+        unload_on_idle=None,
+        cwd=tmp_path,
+    )
+    session = _CrashRpcSession(
+        cfg,
+        spec,
+        cmd_override=[sys.executable, "-u", str(crash_script)],
+    )
+    try:
+        await session.ensure_running()
+        await session._begin_durable_turn_telemetry(turn_id="TN-CRASH")
+        ctx_file = Path(getattr(session._rpc, "turn_context_file"))
+        assert ctx_file.is_file()
+
+        await session._rpc.send_rpc({"type": "crash"})
+        await asyncio.wait_for(exited_ev.wait(), timeout=5.0)
+        assert not ctx_file.exists()
+    finally:
+        await session._rpc.shutdown_eof()

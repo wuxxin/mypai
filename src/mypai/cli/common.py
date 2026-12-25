@@ -511,24 +511,35 @@ def resolve_agy_transcript_path(
     transcript_path: str | Path | None = None,
     env: Mapping[str, str] | None = None,
 ) -> Path | None:
-    """Resolve an Antigravity ``transcript.jsonl`` path from an explicit path or conversation ID."""
-    if transcript_path is not None:
-        cand = Path(transcript_path).expanduser()
-        if cand.is_file():
-            return cand
-    cid = (conversation_id or "").strip()
-    if not cid:
-        return None
+    """Resolve an Antigravity ``transcript.jsonl`` path confined inside ``<app_data_dir>/brain``."""
     source_env = os.environ if env is None else env
     app_data_dir = Path(
         (source_env.get("ANTIGRAVITY_APP_DATA_DIR") or "").strip() or _AGY_DEFAULT_APP_DATA_DIR
     ).expanduser()
+    try:
+        brain_root = (app_data_dir / "brain").resolve()
+    except OSError:
+        return None
+
+    if transcript_path is not None:
+        try:
+            cand = Path(transcript_path).expanduser().resolve()
+        except OSError:
+            cand = None
+        if cand is not None and cand.is_relative_to(brain_root) and cand.is_file():
+            return cand
+
+    cid = (conversation_id or "").strip()
+    if not cid or not _AGY_UUID_RE.match(cid):
+        return None
     for variant in (cid, cid.lower()):
-        candidate = (
-            app_data_dir / "brain" / variant / ".system_generated" / "logs" / "transcript.jsonl"
-        )
-        if candidate.is_file():
-            return candidate
+        candidate = brain_root / variant / ".system_generated" / "logs" / "transcript.jsonl"
+        try:
+            resolved_cand = candidate.resolve()
+        except OSError:
+            continue
+        if resolved_cand.is_relative_to(brain_root) and resolved_cand.is_file():
+            return resolved_cand
     return None
 
 

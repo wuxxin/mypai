@@ -263,3 +263,35 @@ def test_agy_call_workflow_detects_single_newly_created_brain_transcript(
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_resolve_agy_transcript_path_enforces_uuid_and_brain_confinement(tmp_path: Path) -> None:
+    """P3-2: resolve_agy_transcript_path validates UUID conversation_id and confines paths under brain/."""
+    app_data_dir = tmp_path / "antigravity"
+    brain_dir = app_data_dir / "brain"
+    conv_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    valid_tx = brain_dir / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
+    valid_tx.parent.mkdir(parents=True, exist_ok=True)
+    valid_tx.write_text('{"type": "PLANNER_RESPONSE"}\n', encoding="utf-8")
+
+    outside_file = tmp_path / "outside.jsonl"
+    outside_file.write_text('{"type": "PLANNER_RESPONSE"}\n', encoding="utf-8")
+
+    env = {"ANTIGRAVITY_APP_DATA_DIR": str(app_data_dir)}
+
+    # Valid UUID and valid in-brain explicit path succeed
+    assert resolve_agy_transcript_path(conversation_id=conv_id, env=env) == valid_tx.resolve()
+    assert resolve_agy_transcript_path(transcript_path=valid_tx, env=env) == valid_tx.resolve()
+
+    # Path traversal or non-UUID conversation_id rejected
+    assert resolve_agy_transcript_path(conversation_id="../outside", env=env) is None
+    assert resolve_agy_transcript_path(conversation_id="not-a-valid-uuid", env=env) is None
+    assert resolve_agy_transcript_path(conversation_id=f"{conv_id}/../../outside", env=env) is None
+
+    # Explicit transcript_path outside <app_data_dir>/brain rejected
+    assert resolve_agy_transcript_path(transcript_path=outside_file, env=env) is None
+
+    # Symlink inside brain/ escaping to outside file rejected
+    escape_link = brain_dir / "escape.jsonl"
+    escape_link.symlink_to(outside_file)
+    assert resolve_agy_transcript_path(transcript_path=escape_link, env=env) is None

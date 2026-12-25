@@ -8,6 +8,7 @@ import json
 import os
 import signal
 import sys
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import Any, TextIO
@@ -15,7 +16,11 @@ from typing import Any, TextIO
 import httpx
 from httpx_sse import aconnect_sse
 
-from mypai.defaults import resolve_gateway_token, resolve_gateway_url
+from mypai.defaults import (
+    resolve_bridge_callback_token,
+    resolve_gateway_token,
+    resolve_gateway_url,
+)
 from mypai.gateway.ids import PREFIX_ATTACHMENT, is_valid_entity_id
 
 _CHANNEL_LABELS: dict[str, str] = {
@@ -191,7 +196,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--token",
         default=None,
-        help="Gateway Bearer token (default: PRINCIPAL_GATEWAY_TOKEN).",
+        help="Gateway Bearer token (default: host desktop-bridge callback.token, then PRINCIPAL_GATEWAY_TOKEN).",
     )
     parser.add_argument(
         "--no-stream",
@@ -750,6 +755,26 @@ async def run_repl(
     return 0
 
 
+def resolve_principal_chat_token(
+    explicit_token: str | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+    callback_token_paths: Sequence[Path] | None = None,
+) -> str:
+    """Resolve auth token for principal-chat: explicit --token > host callback.token > PRINCIPAL_GATEWAY_TOKEN.
+
+    Prefers the host-only ``0600`` desktop-bridge ``callback.token`` when readable on the host so
+    Principal slash commands on ``POST /v1/chat/turns`` authenticate with ``principal_verified=True``.
+    Falls back to ``PRINCIPAL_GATEWAY_TOKEN`` when ``callback.token`` is unavailable.
+    """
+    if explicit_token is not None:
+        return explicit_token.strip()
+    bridge_tok = resolve_bridge_callback_token(env=env, callback_token_paths=callback_token_paths)
+    if bridge_tok:
+        return bridge_tok
+    return resolve_gateway_token(env=env)
+
+
 async def run_cli(
     argv: list[str] | None = None,
     *,
@@ -764,7 +789,7 @@ async def run_cli(
     out_stream = stdout if stdout is not None else sys.stdout
     err_stream = stderr if stderr is not None else sys.stderr
 
-    token = args.token if args.token is not None else resolve_gateway_token()
+    token = resolve_principal_chat_token(args.token)
     if not token:
         err_stream.write(
             "Error: gateway bearer token missing (set PRINCIPAL_GATEWAY_TOKEN or pass --token)\n"

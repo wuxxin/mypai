@@ -1520,7 +1520,8 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
     if (approved) return;
 
     if (toolUseId) consumePolicyBlocked(toolUseId);
-    const classified = classifyToolFailure(reason, true);
+    const safeReason = redactAndTruncateToolError(reason);
+    const classified = classifyToolFailure(safeReason, true);
     const sid = resolveSessionId(ctx);
     const mirror = transcriptPathFor(ctx);
     await dispatch("PostToolUseFailure", forTool("PostToolUseFailure", toolName), {
@@ -1528,7 +1529,7 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
       tool_input: {},
       error: classified.error,
       failure_kind: classified.failureKind,
-      tool_response_error: reason,
+      tool_response_error: safeReason,
       session_id: sid,
       transcript_path: mirror,
       cwd: process.cwd(),

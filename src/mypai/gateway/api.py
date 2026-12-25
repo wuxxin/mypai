@@ -67,11 +67,16 @@ _DUAL_TOKEN_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("GET", re.compile(r"^/v1/attention$")),
     ("GET", re.compile(r"^/v1/approvals/[^/]+/plan$")),
     ("POST", re.compile(r"^/v1/board/cards/[^/]+/(?:approve-plan|ship)$")),
+    ("GET", re.compile(r"^/v1/chat/commands$")),
+    ("GET", re.compile(r"^/v1/chat/turns$")),
+    ("POST", re.compile(r"^/v1/chat/turns$")),
+    ("GET", re.compile(r"^/v1/chat/stream$")),
     ("GET", re.compile(r"^/v1/presence$")),
     ("POST", re.compile(r"^/v1/presence/dnd$")),
     ("POST", re.compile(r"^/v1/presence/routing$")),
     ("POST", re.compile(r"^/v1/informs/[^/]+/read$")),
     ("POST", re.compile(r"^/v1/informs/[^/]+/react$")),
+    ("POST", re.compile(r"^/v1/sessions/principal-chat/abort$")),
     ("POST", re.compile(r"^/v1/voice-notes$")),
 )
 
@@ -114,6 +119,7 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
             return ""
 
     async def dispatch(self, request: Request, call_next: Any) -> Response:
+        request.state.principal_verified = False
         path = request.url.path
         if (
             path == "/health"
@@ -148,6 +154,7 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
                     {"error": "Bridge callback route requires desktop-bridge token"},
                     status_code=403,
                 )
+            request.state.principal_verified = True
             return await call_next(request)
 
         is_dual = any(
@@ -165,8 +172,10 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
             return JSONResponse({"error": "Missing Bearer token"}, status_code=401)
         supplied = auth[len(prefix) :].strip()
         if self._token and hmac.compare_digest(supplied, self._token):
+            request.state.principal_verified = False
             return await call_next(request)
         if is_dual and bridge_tok and hmac.compare_digest(supplied, bridge_tok):
+            request.state.principal_verified = True
             return await call_next(request)
         return JSONResponse({"error": "Invalid Bearer token"}, status_code=403)
 

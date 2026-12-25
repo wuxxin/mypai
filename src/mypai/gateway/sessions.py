@@ -227,6 +227,7 @@ class ManagedAgentSession(BaseRpcSession):
 
     def _on_unexpected_exit(self, rc: int | None, prev_state: str) -> None:
         del prev_state
+        self._remove_turn_context_file()
         self._publish_session_state(reason="crash")
         self._settle_turn_future(
             {

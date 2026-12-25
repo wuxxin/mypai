@@ -436,6 +436,7 @@ def _build_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str,
         board=board,
         event_bus=bus,
         probe_external_overview=False,
+        bridge_callback_token="bridge-tok-phase20",
     )
     client = TestClient(app)
     r_login = client.post(
@@ -449,6 +450,7 @@ def _build_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str,
         "Sec-Fetch-Site": "same-origin",
     }
     v1_hdrs = {"Authorization": "Bearer tok-phase20"}
+    tty_hdrs = {"Authorization": "Bearer bridge-tok-phase20"}
 
     router = InboundRouter(
         cfg,
@@ -480,6 +482,7 @@ def _build_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str,
         "client": client,
         "ui_hdrs": ui_hdrs,
         "v1_hdrs": v1_hdrs,
+        "tty_hdrs": tty_hdrs,
         "router": router,
         "pushed_mesh": pushed_mesh,
     }
@@ -548,10 +551,12 @@ def test_commands_metadata_endpoints_auth_and_parity(
     assert anon.get("/ui/chat/commands", headers=fx["v1_hdrs"]).status_code == 401
 
     r_v1 = client.get("/v1/chat/commands", headers=fx["v1_hdrs"])
+    r_tty = client.get("/v1/chat/commands", headers=fx["tty_hdrs"])
     r_ui = client.get("/ui/chat/commands")
     assert r_v1.status_code == 200
+    assert r_tty.status_code == 200
     assert r_ui.status_code == 200
-    assert r_v1.json() == r_ui.json()
+    assert r_v1.json() == r_ui.json() == r_tty.json()
     cmds = r_ui.json()["commands"]
     assert any(c["name"] == "/steer" for c in cmds)
     assert any(c["name"] == "/mode" and "/dnd" in c["aliases"] for c in cmds)
@@ -565,7 +570,7 @@ async def test_all_slash_commands_parity_across_signal_ui_and_v1(
     fx = _build_fixture(tmp_path, monkeypatch)
     client: TestClient = fx["client"]
     ui_hdrs = fx["ui_hdrs"]
-    v1_hdrs = fx["v1_hdrs"]
+    tty_hdrs = fx["tty_hdrs"]
     router: InboundRouter = fx["router"]
     ch: _FakeChannel = fx["ch"]
     chat: _FakeChat = fx["chat"]
@@ -584,7 +589,7 @@ async def test_all_slash_commands_parity_across_signal_ui_and_v1(
         r = client.post(
             "/v1/chat/turns",
             json={"text": text, "source_channel": "terminal"},
-            headers=v1_hdrs,
+            headers=tty_hdrs,
         )
         assert r.status_code == 200, r.text
         return r.json()
@@ -750,3 +755,162 @@ async def test_all_slash_commands_parity_across_signal_ui_and_v1(
     assert len(chat.handle_turn_calls) == 2
 
     await router.stop()
+
+
+@pytest.mark.asyncio
+async def test_v1_chat_turns_rejects_privileged_slash_commands_for_shared_agent_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P0-1 & P0-2: Shared agent token gets HTTP 403 on all Principal slash commands; callback.token & UI succeed."""
+    fx = _build_fixture(tmp_path, monkeypatch)
+    client: TestClient = fx["client"]
+    agent_hdrs = fx["v1_hdrs"]
+    tty_hdrs = fx["tty_hdrs"]
+    ui_hdrs = fx["ui_hdrs"]
+    board: BoardService = fx["board"]
+    chat: _FakeChat = fx["chat"]
+    chat._active = True
+    chat._busy = True
+
+    ap1 = fx["approvals"].add("AP-01960000-0000-7000-8000-00000000aaaa", title="Upgrade host")
+    # Seed two private cards via verified UI surface
+    r_add1 = client.post(
+        "/ui/chat/turns",
+        json={"text": "/board add Private card 1 | Sensitive local task"},
+        headers=ui_hdrs,
+    )
+    assert r_add1.status_code == 200
+    card1_short = r_add1.json()["reply"].split("`")[1]
+    r_add2 = client.post(
+        "/ui/chat/turns",
+        json={"text": "/board add Private card 2 | Another local task"},
+        headers=ui_hdrs,
+    )
+    assert r_add2.status_code == 200
+    card2_short = r_add2.json()["reply"].split("`")[1]
+
+    # 1. Read-only slash commands MUST still work cleanly with shared agent token
+    for readonly_cmd in (
+        "/help",
+        "/help mode",
+        "/status",
+        "/ps",
+        "/approvals",
+        "/board",
+        "/board list",
+    ):
+        r = client.post(
+            "/v1/chat/turns",
+            json={"text": readonly_cmd, "source_channel": "terminal"},
+            headers=agent_hdrs,
+        )
+        assert r.status_code == 200, f"{readonly_cmd} failed: {r.status_code} {r.text}"
+        assert r.json()["ok"] is True
+
+    # 2. EVERY Principal-privileged command MUST fail closed with HTTP 403 for shared agent token
+    privileged_cmds = [
+        "/ok aaaa",
+        "/approve aaaa",
+        "/no aaaa",
+        "/deny aaaa",
+        "/system upgrade mypai",
+        "/system restart mypai-gateway.service",
+        "/steer session:lifeos-ops hijack",
+        "/steer pid:4242 hijack",
+        "/steer self hijack",
+        "/run",
+        "/run morning-brief",
+        "/workflow morning-brief",
+        "/workflows",
+        "/mode desktop",
+        "/mode mobile",
+        "/dnd on",
+        "/dnd 30m",
+        "/new",
+        "/close",
+        "/abort",
+        "/stop",
+        "/queue inject follow-up",
+        "/board add Agent forged card --non-private",
+        f"/board promote {card1_short} non_private",
+        f"/board promote {card1_short}",
+        f"/board ok {card1_short}",
+        f"/board ship {card1_short}",
+        f"/board changes {card1_short} spoofed feedback",
+        f"/board merge {card1_short} {card2_short}",
+        f"/board park {card1_short} blocked",
+        f"/board resume {card1_short}",
+        "/board bogus-mutation",
+    ]
+    for cmd in privileged_cmds:
+        r = client.post(
+            "/v1/chat/turns",
+            json={"text": cmd, "source_channel": "terminal"},
+            headers=agent_hdrs,
+        )
+        assert r.status_code == 403, f"Expected 403 for {cmd!r}, got {r.status_code}: {r.text}"
+        body = r.json()
+        assert body["ok"] is False
+        assert "Principal verification" in body["error"]
+
+    # Verify ZERO side effects occurred from any rejected agent-token request
+    assert ap1["status"] == "pending"
+    assert fx["routing"].system_ops == []
+    assert fx["sessions"].sent == []
+    assert fx["pushed_mesh"] == []
+    assert fx["workflows"].triggered == []
+    assert fx["presence"].routing_mode == "auto"
+    assert chat.aborts == 0
+    assert chat.closes == 0
+    assert chat.resets == 0
+    assert chat.steers == []
+    assert chat.follow_ups == []
+    summary = await board.board_summary()
+    cards_by_short = {c["short_id"]: c for c in summary["cards"]}
+    assert len(cards_by_short) == 2
+    assert cards_by_short[card1_short]["privacy_scope"] == "private_required"
+    assert cards_by_short[card1_short]["status"] == "ideas"
+
+    # 3. Host-only callback.token on POST /v1/chat/turns HAS principal_verified=True and executes cleanly
+    r_ok_tty = client.post(
+        "/v1/chat/turns",
+        json={"text": "/ok aaaa verified-tty", "source_channel": "terminal"},
+        headers=tty_hdrs,
+    )
+    assert r_ok_tty.status_code == 200, r_ok_tty.text
+    assert ap1["status"] == "approved"
+
+    r_prom_tty = client.post(
+        "/v1/chat/turns",
+        json={"text": f"/board promote {card1_short} non_private", "source_channel": "terminal"},
+        headers=tty_hdrs,
+    )
+    assert r_prom_tty.status_code == 200, r_prom_tty.text
+    assert r_prom_tty.json()["ok"] is True
+
+    # 4. WebUI cookie+CSRF on POST /ui/chat/turns ALSO has principal_verified=True
+    r_prom_ui = client.post(
+        "/ui/chat/turns",
+        json={"text": f"/board promote {card2_short} non_private"},
+        headers=ui_hdrs,
+    )
+    assert r_prom_ui.status_code == 200, r_prom_ui.text
+    assert r_prom_ui.json()["ok"] is True
+
+    # 5. Direct SlashCommandEnv fails closed by default (principal_verified=False)
+    default_env = slash_mod.SlashCommandEnv(
+        config=fx["cfg"],
+        db=fx["db"],
+        approvals=fx["approvals"],
+        board=board,
+        sessions=fx["sessions"],
+        surface="tty",
+        source_channel="terminal",
+    )
+    assert default_env.principal_verified is False
+    steer_denied = await slash_mod.dispatch_session_steer(
+        default_env, target="session:lifeos-ops", message="should fail"
+    )
+    assert steer_denied.ok is False and steer_denied.status_code == 403
+
+    await fx["router"].stop()

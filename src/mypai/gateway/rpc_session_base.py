@@ -870,7 +870,7 @@ class BaseRpcSession:
             default_preamble=default_preamble,
             cmd_override=cmd_override,
             on_frame=self._handle_rpc_frame,
-            on_unexpected_exit=self._on_unexpected_exit,
+            on_unexpected_exit=self._handle_unexpected_exit,
             on_idle=lambda: self.close_session(reason="idle"),
         )
         if bind_client_id:
@@ -1441,7 +1441,12 @@ class BaseRpcSession:
     def _handle_rpc_frame(self, frame: dict[str, Any]) -> None:
         raise NotImplementedError
 
+    def _handle_unexpected_exit(self, rc: int | None, prev_state: str) -> None:
+        self._remove_turn_context_file()
+        self._on_unexpected_exit(rc, prev_state)
+
     def _on_unexpected_exit(self, rc: int | None, prev_state: str) -> None:
+        self._remove_turn_context_file()
         raise NotImplementedError
 
     async def close_session(self, reason: str = "manual") -> dict[str, Any]:

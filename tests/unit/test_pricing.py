@@ -368,3 +368,192 @@ def test_pricing_check_dag_contract() -> None:
     run_cmd = doc["steps"][0]["run"]
     assert "python3 -m mypai.pricing check --fetch" in run_cmd
     assert "--report-gateway" in run_cmd
+
+
+def test_pricing_rejects_nan_and_inf_rates(tmp_path: Path) -> None:
+    """P2-2: YAML .nan / .inf / -.inf rates must fail closed in _parse_bounded_rate and _is_valid_bounded_rate."""
+    assert pricing._is_valid_bounded_rate(float("nan")) is False
+    assert pricing._is_valid_bounded_rate(float("inf")) is False
+    assert pricing._is_valid_bounded_rate(float("-inf")) is False
+    assert pricing._is_valid_bounded_rate(0.0) is True
+    assert pricing._is_valid_bounded_rate(1000.0) is True
+
+    for bad_scalar in (".nan", ".inf", "-.inf"):
+        bad_file = tmp_path / f"bad_{bad_scalar.replace('.', '').replace('-', 'neg')}.yml"
+        bad_file.write_text(
+            f"""
+schema_version: 1
+updated_at: "2026-12-24"
+local_services:
+  chat: {{ reference: "bad", input: {bad_scalar}, output: 1.0 }}
+""",
+            encoding="utf-8",
+        )
+        cfg = pricing.load_pricing(bad_file)
+        assert cfg.load_error is not None, f"Expected load_error for {bad_scalar}"
+        assert "outside allowed bounds" in cfg.load_error
+
+    bad_cloud = tmp_path / "bad_cloud_nan.yml"
+    bad_cloud.write_text(
+        """
+schema_version: 1
+updated_at: "2026-12-24"
+cloud_models:
+  - match: "gemini-*"
+    reference: "bad-cloud"
+    input: 1.0
+    output: .nan
+""",
+        encoding="utf-8",
+    )
+    cfg_cloud = pricing.load_pricing(bad_cloud)
+    assert cfg_cloud.load_error is not None
+    assert "outside allowed bounds" in cfg_cloud.load_error
+
+
+def test_pricing_url_ssrf_redirects_credentials_and_body_cap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P2-1: Reject credentials, non-https, private/loopback/link-local hosts & redirects, and cap response bodies."""
+    import socket
+
+    import httpx
+
+    # 1. Static source_urls validation in load_pricing rejects bad URLs
+    bad_urls = [
+        "http://example.com/pricing",
+        "https://user:pass@example.com/pricing",
+        "https://localhost/pricing",
+        "https://sub.localhost/pricing",
+        "https://127.0.0.1/pricing",
+        "https://169.254.169.254/latest/meta-data",
+        "https://10.0.0.1/internal",
+        "https://[::1]/pricing",
+        "https://[fe80::1]/pricing",
+    ]
+    for idx, url in enumerate(bad_urls):
+        yml = tmp_path / f"ssrf_{idx}.yml"
+        yml.write_text(
+            f'schema_version: 1\nupdated_at: "2026-12-24"\nsource_urls:\n  bad: "{url}"\n',
+            encoding="utf-8",
+        )
+        cfg = pricing.load_pricing(yml)
+        assert cfg.load_error is not None, f"Expected load_error for {url}"
+
+    # 2. DNS-resolved private/loopback/link-local/failed lookups fail closed in _default_http_get
+    dns_map: dict[str, list[str] | OSError] = {
+        "public.example": ["93.184.216.34"],
+        "public2.example": ["93.184.216.35"],
+        "rebinding-loopback.example": ["127.0.0.1"],
+        "rebinding-private.example": ["10.10.0.5"],
+        "rebinding-metadata.example": ["169.254.169.254"],
+        "rebinding-v6.example": ["::1"],
+        "nxdomain.example": socket.gaierror("Name or service not known"),
+    }
+
+    def _fake_getaddrinfo(
+        host: str, port: int, *_args: object, **_kwargs: object
+    ) -> list[tuple[int, int, int, str, tuple[str, int]]]:
+        entry = dns_map.get(host)
+        if entry is None:
+            raise socket.gaierror(f"unmapped host {host}")
+        if isinstance(entry, OSError):
+            raise entry
+        return [
+            (
+                socket.AF_INET6 if ":" in ip else socket.AF_INET,
+                socket.SOCK_STREAM,
+                0,
+                "",
+                (ip, int(port)),
+            )
+            for ip in entry
+        ]
+
+    monkeypatch.setattr(pricing.socket, "getaddrinfo", _fake_getaddrinfo)
+
+    requested_urls: list[str] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        requested_urls.append(str(request.url))
+        u = str(request.url)
+        if u == "https://public.example/ok":
+            return httpx.Response(200, text="<html>pricing ok</html>")
+        if u == "https://public.example/redir-good":
+            return httpx.Response(302, headers={"Location": "https://public2.example/final"})
+        if u == "https://public2.example/final":
+            return httpx.Response(200, text="final body")
+        if u == "https://public.example/redir-http":
+            return httpx.Response(302, headers={"Location": "http://public2.example/downgrade"})
+        if u == "https://public.example/redir-loopback":
+            return httpx.Response(302, headers={"Location": "https://127.0.0.1/admin"})
+        if u == "https://public.example/redir-private-dns":
+            return httpx.Response(
+                302, headers={"Location": "https://rebinding-private.example/secret"}
+            )
+        if u == "https://public.example/redir-creds":
+            return httpx.Response(
+                302, headers={"Location": "https://alice:secret@public2.example/pricing"}
+            )
+        if u.startswith("https://public.example/loop-"):
+            n = int(u.rsplit("-", 1)[1])
+            return httpx.Response(302, headers={"Location": f"https://public.example/loop-{n + 1}"})
+        if u == "https://public.example/huge-header":
+            return httpx.Response(
+                200,
+                headers={"Content-Length": str(pricing.MAX_HTTP_RESPONSE_BYTES + 10)},
+                content=b"small",
+            )
+        if u == "https://public.example/huge-stream":
+            chunk = b"x" * (512 * 1024)
+            return httpx.Response(200, content=chunk * 5)
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(_handler)
+
+    # Initial DNS-private / NXDOMAIN rejected BEFORE any HTTP request is issued
+    for blocked in (
+        "https://rebinding-loopback.example/a",
+        "https://rebinding-private.example/a",
+        "https://rebinding-metadata.example/a",
+        "https://rebinding-v6.example/a",
+        "https://nxdomain.example/a",
+    ):
+        with pytest.raises(ValueError):
+            pricing._default_http_get(blocked, 5.0, transport=transport)
+    assert requested_urls == []
+
+    # Valid public HTTPS and valid public HTTPS redirect succeed
+    code, body = pricing._default_http_get("https://public.example/ok", 5.0, transport=transport)
+    assert code == 200 and body == "<html>pricing ok</html>"
+
+    code_r, body_r = pricing._default_http_get(
+        "https://public.example/redir-good", 5.0, transport=transport
+    )
+    assert code_r == 200 and body_r == "final body"
+
+    # Malicious redirects fail closed BEFORE fetching redirect target
+    for redir_start, forbidden_target_fragment in (
+        ("https://public.example/redir-http", "downgrade"),
+        ("https://public.example/redir-loopback", "127.0.0.1"),
+        ("https://public.example/redir-private-dns", "rebinding-private"),
+        ("https://public.example/redir-creds", "alice"),
+    ):
+        requested_urls.clear()
+        with pytest.raises(ValueError):
+            pricing._default_http_get(redir_start, 5.0, transport=transport)
+        assert requested_urls == [redir_start]
+        assert not any(forbidden_target_fragment in u for u in requested_urls)
+
+    # Exceeding max redirects (>3 hops) fails closed
+    requested_urls.clear()
+    with pytest.raises(ValueError, match="max redirects"):
+        pricing._default_http_get("https://public.example/loop-0", 5.0, transport=transport)
+    assert len(requested_urls) == pricing.MAX_HTTP_REDIRECTS + 1
+
+    # Oversized responses (> 2 MiB) fail closed (Content-Length and streaming body)
+    with pytest.raises(ValueError, match="max size"):
+        pricing._default_http_get("https://public.example/huge-header", 5.0, transport=transport)
+    with pytest.raises(ValueError, match="max size"):
+        pricing._default_http_get("https://public.example/huge-stream", 5.0, transport=transport)

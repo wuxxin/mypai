@@ -1292,6 +1292,7 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
             ctx,
             surface="ui",
             source_channel="ui",
+            principal_verified=True,
         )
         outcome = await dispatch_session_steer(
             env,

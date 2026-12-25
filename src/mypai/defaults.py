@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 # Service hosts, ports, and URLs
@@ -263,6 +263,40 @@ def default_desktop_bridge_socket(*, env: Mapping[str, str] | None = None) -> Pa
     source = os.environ if env is None else env
     xdg = (source.get("XDG_RUNTIME_DIR") or "").strip() or f"/run/user/{os.getuid()}"
     return Path(xdg) / "mypai" / "desktop-bridge" / "desktop-bridge.sock"
+
+
+def default_bridge_callback_token_paths(*, env: Mapping[str, str] | None = None) -> list[Path]:
+    """Return ordered candidate paths for the host-only 0600 desktop-bridge ``callback.token``."""
+    source = os.environ if env is None else env
+    paths: list[Path] = []
+    env_path = (source.get("MYPAI_BRIDGE_CALLBACK_TOKEN_PATH") or "").strip()
+    if env_path:
+        paths.append(expand_env_path(env_path, env=source))
+    paths.append(default_desktop_bridge_socket(env=source).parent / "callback.token")
+    paths.append(default_xdg_state_home(env=source) / "mypai" / "desktop-bridge" / "callback.token")
+    return paths
+
+
+def resolve_bridge_callback_token(
+    *,
+    env: Mapping[str, str] | None = None,
+    callback_token_paths: Sequence[Path] | None = None,
+) -> str:
+    """Return the host-only desktop-bridge ``callback.token`` if readable, else empty string."""
+    candidates = (
+        list(callback_token_paths)
+        if callback_token_paths is not None
+        else default_bridge_callback_token_paths(env=env)
+    )
+    for path in candidates:
+        try:
+            if path.is_file():
+                tok = path.read_text(encoding="utf-8").strip()
+                if tok:
+                    return tok
+        except OSError:
+            continue
+    return ""
 
 
 def default_omp_daemon_dir() -> Path:

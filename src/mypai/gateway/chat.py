@@ -363,6 +363,7 @@ class PrincipalChatController(BaseRpcSession):
         )
 
     def _on_unexpected_exit(self, rc: int | None, prev_state: str) -> None:
+        self._remove_turn_context_file()
         self._forms.cancel_all()
         self._tool_start_times.clear()
         self._tool_names_by_id.clear()

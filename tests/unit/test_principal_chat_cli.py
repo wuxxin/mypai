@@ -464,3 +464,39 @@ async def test_principal_chat_repl_streaming_headers_provenance_and_ctrl_c_abort
     assert "^C" in out_text
     assert aborts == ["principal-chat"]
     assert "[aborted active turn]" in err.getvalue()
+
+
+def test_resolve_principal_chat_token_prefers_host_callback_token_then_falls_back(
+    tmp_path: Path,
+) -> None:
+    """Host principal-chat prefers host-only desktop-bridge callback.token over shared PRINCIPAL_GATEWAY_TOKEN."""
+    cb_dir = tmp_path / "mypai" / "desktop-bridge"
+    cb_dir.mkdir(parents=True)
+    cb_file = cb_dir / "callback.token"
+    cb_file.write_text("host-bridge-secret\n", encoding="utf-8")
+
+    env_with_both = {
+        "XDG_RUNTIME_DIR": str(tmp_path),
+        "XDG_STATE_HOME": str(tmp_path / "state"),
+        "PRINCIPAL_GATEWAY_TOKEN": "shared-agent-token",
+    }
+    assert pc_mod.resolve_principal_chat_token(None, env=env_with_both) == "host-bridge-secret"
+
+    # Explicit --token overrides callback.token (including explicit empty string)
+    assert pc_mod.resolve_principal_chat_token("explicit-tok", env=env_with_both) == "explicit-tok"
+    assert pc_mod.resolve_principal_chat_token("", env=env_with_both) == ""
+
+    # Explicit MYPAI_BRIDGE_CALLBACK_TOKEN_PATH override works
+    alt_cb = tmp_path / "alt.token"
+    alt_cb.write_text("alt-bridge-secret\n", encoding="utf-8")
+    assert (
+        pc_mod.resolve_principal_chat_token(
+            None,
+            env={**env_with_both, "MYPAI_BRIDGE_CALLBACK_TOKEN_PATH": str(alt_cb)},
+        )
+        == "alt-bridge-secret"
+    )
+
+    # When callback.token is absent/unreadable, falls back cleanly to PRINCIPAL_GATEWAY_TOKEN
+    cb_file.unlink()
+    assert pc_mod.resolve_principal_chat_token(None, env=env_with_both) == "shared-agent-token"
