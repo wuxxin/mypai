@@ -455,6 +455,8 @@ class PimSummaryResponse(BaseModel):
 
     configured: bool = False
     stale: bool = False
+    degraded: bool = False
+    error_sources: list[str] = Field(default_factory=list)
     generated_at: str | None = None
     today_event_count: int = 0
     upcoming_event_count: int = 0
@@ -469,6 +471,7 @@ class PimUiSnapshotResponse(BaseModel):
 
     configured: bool = False
     stale: bool = False
+    degraded: bool = False
     generated_at: str | None = None
     in_meeting: bool = False
     active_event: dict[str, Any] | None = None

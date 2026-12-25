@@ -23,7 +23,7 @@ steps:
           BOARD_JSON=$(GATEWAY_URL="${consts.PRINCIPAL_GATEWAY}" python3 -c 'import os,urllib.request as u; r=u.Request(os.environ["GATEWAY_URL"].rstrip("/")+"/v1/board/summary",headers={"Authorization":"Bearer "+os.environ["PRINCIPAL_GATEWAY_TOKEN"]}); print(u.urlopen(r,timeout=10).read().decode("utf-8","replace"))' 2>/dev/null || echo "{}")
       fi
       PIM_RECAP=""
-      command -v local-pim >/dev/null 2>&1 && PIM_RECAP=$(local-pim recap --style compact || true)
+      command -v local-pim >/dev/null 2>&1 && PIM_RECAP=$(local-pim recap --style compact --no-refresh || true)
       printf '### Mind State (State.ts)\n```json\n%s\n```\n\n### Body State (BioFeedback.ts)\n```json\n%s\n```\n\n### Work Board & Gateway Summary\n```json\n%s\n```\n' "${MIND_JSON}" "${BODY_JSON}" "${BOARD_JSON}"
       [[ -n "${PIM_RECAP}" ]] && printf '\n### PIM Look-Ahead\n%s\n' "${PIM_RECAP}"
       true

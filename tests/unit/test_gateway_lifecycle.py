@@ -206,3 +206,50 @@ async def test_lifecycle_engine_unified_tick_sweeps_all_primitives_and_publishes
     assert set(topics) == {"approvals", "asks", "informs", "presence"}
     assert db.pruned_events == 1
     assert db.pruned_sessions == 1
+
+
+@pytest.mark.asyncio
+async def test_lifecycle_pim_quiet_presence_toggle_and_degraded_clear() -> None:
+    """Verify LifecycleEngine propagates in_meeting_quiet_presence and clears on snapshot errors."""
+    from types import SimpleNamespace
+
+    from mypai.gateway.config import PimConfig
+
+    t0 = datetime(2026, 12, 25, 11, 0, tzinfo=timezone.utc)
+    cfg = GatewayConfig(pim=PimConfig(enabled=True, in_meeting_quiet_presence=False))
+    presence = PrincipalPresenceState(cfg.presence, in_meeting_quiet_presence=True, now=t0)
+    presence.update_desktop_state(
+        active=True, idle_ms=0, locked=False, dnd=False, connected=True, now=t0
+    )
+
+    class _StubPim:
+        def __init__(self, summary_obj: Any) -> None:
+            self.summary_obj = summary_obj
+
+        def summary(self, *, now: datetime | None = None) -> Any:
+            return self.summary_obj
+
+        def due_reminders(self, **_kwargs: Any) -> list[Any]:
+            return []
+
+    stub_pim = _StubPim(
+        SimpleNamespace(
+            configured=True, stale=False, degraded=False, error_sources=[], in_meeting=True
+        )
+    )
+    engine = LifecycleEngine(cfg, None, presence=presence, pim=stub_pim)
+
+    await engine.tick(now=t0)
+    assert presence.in_meeting is True
+    # Because in_meeting_quiet_presence=False, normal desktop notifications are NOT deferred
+    assert presence.resolve_inform_target(target_channel="desktop", urgency="normal", now=t0) == (
+        "desktop",
+        "channel_requested",
+    )
+
+    # Snapshot error clears in_meeting cleanly
+    stub_pim.summary_obj = SimpleNamespace(
+        configured=True, stale=True, degraded=True, error_sources=["snapshot"], in_meeting=True
+    )
+    await engine.tick(now=t0 + timedelta(minutes=1))
+    assert presence.in_meeting is False

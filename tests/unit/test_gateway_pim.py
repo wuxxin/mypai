@@ -355,3 +355,169 @@ async def test_lifecycle_pim_reminders_dedup_pruning_and_in_meeting_sync(tmp_pat
     res2 = await engine.tick(now=now + timedelta(minutes=1))
     assert res2["pim_reminders_sent"] == 0
     assert len(emitted_informs) == 1
+
+
+def test_pim_reader_surfaces_degraded_errors_without_leaking_pii_on_summary(
+    tmp_path: Path,
+) -> None:
+    """Phase 20 T4-d: degraded/corrupt PIM never disguises itself as healthy 0 unread / 0 events."""
+    snap_path = tmp_path / "PIM" / "state" / "latest.json"
+    now = datetime(2026, 12, 25, 10, 0, tzinfo=timezone.utc)
+    reader = PimSnapshotReader(
+        PimConfig(enabled=True, snapshot_path=snap_path, stale_after_minutes=90),
+        tz=timezone.utc,
+    )
+
+    # 1. Partial error snapshot (mail + untrusted custom key with PII in value)
+    broken = _sample_snapshot(now)
+    broken["mail"]["envelopes"] = []
+    broken["mail"]["unread_count"] = 0
+    broken["errors"] = {
+        "mail": "IMAP auth failed for alice@private.example (secret-host.internal)",
+        "sync": "Missing credential(s): PIM_CALDAV_PASSWORD",
+        "alice@private.example": "Should never leak as error_sources token",
+    }
+    _write_snapshot(snap_path, broken)
+
+    summary = reader.summary(now=now)
+    assert summary.configured is True
+    assert summary.degraded is True
+    assert summary.error_sources == ["mail", "other", "sync"]
+    summary_json = summary.model_dump_json()
+    for sensitive in (
+        "alice@private.example",
+        "secret-host.internal",
+        "IMAP auth failed",
+        "PIM_CALDAV_PASSWORD",
+    ):
+        assert sensitive not in summary_json
+
+    ui_snap = reader.ui_snapshot(now=now)
+    assert ui_snap.degraded is True
+    assert "IMAP auth failed" in ui_snap.errors["mail"]
+    assert "PIM_CALDAV_PASSWORD" in ui_snap.errors["sync"]
+
+    # 2. Corrupt JSON snapshot file -> configured=True, stale=True, degraded=True, error_sources=["snapshot"]
+    snap_path.write_text("{not valid json", encoding="utf-8")
+    st = snap_path.stat()
+    os.utime(snap_path, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000))
+
+    corrupt_summary = reader.summary(now=now)
+    assert corrupt_summary.configured is True
+    assert corrupt_summary.stale is True
+    assert corrupt_summary.degraded is True
+    assert corrupt_summary.error_sources == ["snapshot"]
+    assert corrupt_summary.in_meeting is False
+
+    corrupt_ui = reader.ui_snapshot(now=now)
+    assert corrupt_ui.degraded is True
+    assert "snapshot" in corrupt_ui.errors
+    assert reader.due_reminders(now=now) == []
+
+
+@pytest.mark.asyncio
+async def test_lifecycle_pim_handles_stale_calendar_error_and_mail_only_degraded_cleanly(
+    tmp_path: Path,
+) -> None:
+    """Phase 20 T4-e: stale/calendar errors clear in_meeting & pause reminders; mail-only errors do not."""
+    snap_path = tmp_path / "latest.json"
+    now = datetime(2026, 12, 25, 10, 0, tzinfo=timezone.utc)
+
+    cfg = GatewayConfig(
+        pim=PimConfig(
+            enabled=True,
+            snapshot_path=snap_path,
+            reminder_enabled=True,
+            reminder_lead_minutes=15,
+            in_meeting_quiet_presence=True,
+            stale_after_minutes=90,
+        )
+    )
+    pim = PimSnapshotReader(cfg.pim, tz=timezone.utc)
+    presence = PrincipalPresenceState(cfg.presence, in_meeting_quiet_presence=True)
+    presence.update_desktop_state(
+        active=True, idle_ms=0, locked=False, dnd=False, connected=True, now=now
+    )
+
+    emitted_informs: list[dict[str, Any]] = []
+
+    class _FakeInforms:
+        async def reap_unread_timeouts(self) -> list[Any]:
+            return []
+
+        async def create_inform(self, **kwargs: Any) -> dict[str, Any]:
+            emitted_informs.append(kwargs)
+            return {"id": f"IN-{len(emitted_informs)}", **kwargs}
+
+    published: list[tuple[str, dict[str, Any]]] = []
+
+    class _FakeBus:
+        def publish(self, topic: str, data: dict[str, Any]) -> None:
+            published.append((topic, data))
+
+    engine = LifecycleEngine(
+        cfg,
+        None,
+        informs=cast(Any, _FakeInforms()),
+        presence=presence,
+        event_bus=cast(Any, _FakeBus()),
+        pim=pim,
+    )
+
+    # 1. Mail-only degraded snapshot -> calendar is still fresh & healthy, so in_meeting + reminders still work
+    mail_degraded = _sample_snapshot(now)
+    mail_degraded["errors"] = {"mail": "IMAP auth failed"}
+    _write_snapshot(snap_path, mail_degraded)
+
+    res_mail_err = await engine.tick(now=now)
+    assert res_mail_err["pim_reminders_sent"] == 1
+    assert presence.in_meeting is True
+    # Soft quiet presence defers normal desktop notifications while in_meeting=True
+    assert presence.resolve_inform_target(target_channel="desktop", urgency="normal", now=now) == (
+        "attention_queue",
+        "in_meeting_deferred",
+    )
+
+    # 2. Stale snapshot (>90m old) -> clears in_meeting=False cleanly and fires zero reminders
+    res_stale = await engine.tick(now=now + timedelta(minutes=120))
+    assert res_stale["pim_reminders_sent"] == 0
+    assert presence.in_meeting is False
+    assert published[-1][0] == "presence"
+    assert published[-1][1]["in_meeting"] is False
+
+    # 3. Re-enter meeting, then calendar error -> clears in_meeting=False and fires zero reminders
+    _write_snapshot(snap_path, _sample_snapshot(now))
+    st = snap_path.stat()
+    os.utime(snap_path, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000))
+    await engine.tick(now=now)
+    assert presence.in_meeting is True
+
+    cal_broken = _sample_snapshot(now)
+    cal_broken["errors"] = {"calendar": "khal today failed"}
+    _write_snapshot(snap_path, cal_broken)
+    st2 = snap_path.stat()
+    os.utime(snap_path, ns=(st2.st_atime_ns, st2.st_mtime_ns + 4_000_000))
+    res_cal_err = await engine.tick(now=now)
+    assert res_cal_err["pim_reminders_sent"] == 0
+    assert presence.in_meeting is False
+
+    # 4. Midnight rollover: event only in upcoming starting right now (0m) -> "Starting now:" title
+    rollover = _sample_snapshot(now)
+    rollover["calendar"]["today"] = []
+    rollover["calendar"]["upcoming"] = [
+        {
+            "title": "Midnight Deploy",
+            "start-long": now.isoformat(),
+            "end-long": (now + timedelta(minutes=30)).isoformat(),
+            "calendar": "ops",
+            "location": "",
+            "all-day": False,
+        }
+    ]
+    _write_snapshot(snap_path, rollover)
+    st3 = snap_path.stat()
+    os.utime(snap_path, ns=(st3.st_atime_ns, st3.st_mtime_ns + 6_000_000))
+    res_rollover = await engine.tick(now=now)
+    assert res_rollover["pim_reminders_sent"] == 1
+    assert presence.in_meeting is True
+    assert emitted_informs[-1]["title"] == "Starting now: Midnight Deploy"

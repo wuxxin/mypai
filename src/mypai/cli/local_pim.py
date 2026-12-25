@@ -181,6 +181,47 @@ def _config_file_configured(path: Path) -> bool:
     return False
 
 
+def _referenced_secret_vars(config_path: Path) -> list[str]:
+    """Return ``PIM_*`` secret env var names referenced in active (non-comment) lines."""
+    if not config_path.is_file():
+        return []
+    try:
+        text = config_path.read_text(encoding="utf-8")
+    except OSError:
+        return []
+    active_text = "\n".join(_strip_hash_comment(line) for line in text.splitlines())
+    return [
+        var_name
+        for var_name in PIM_SECRET_ENV_VARS
+        if re.search(rf"\b{re.escape(var_name)}\b", active_text)
+    ]
+
+
+def _missing_secret_vars(config_path: Path, env: Mapping[str, str]) -> list[str]:
+    """Return referenced ``PIM_*`` secret env vars that are unset or empty in *env*."""
+    return [
+        var_name
+        for var_name in _referenced_secret_vars(config_path)
+        if not (env.get(var_name) or "").strip()
+    ]
+
+
+def _command_configured(paths: PimPaths, command: str) -> bool:
+    """Return actual ``$LIFEOS_CWD/PIM/config/*`` configured state for *command*."""
+    if command == "sync":
+        return _config_file_configured(paths.pimsync_conf)
+    if command == "mail":
+        return _config_file_configured(paths.himalaya_conf)
+    if command == "cal":
+        return _config_file_configured(paths.khal_conf)
+    if command == "contacts":
+        return _config_file_configured(paths.khard_conf)
+    return any(
+        _config_file_configured(p)
+        for p in (paths.himalaya_conf, paths.pimsync_conf, paths.khal_conf, paths.khard_conf)
+    )
+
+
 def _strip_hash_comment(line: str) -> str:
     """Strip unquoted ``#`` comments from a single ``pimsync.conf`` line."""
     in_quotes = False
@@ -605,6 +646,7 @@ def cmd_sync(
     *,
     paths: PimPaths,
     dry_run: bool = False,
+    skip_missing_secrets: bool = False,
     env: Mapping[str, str],
     runner: SubprocessRunner = subprocess.run,
     which: WhichFn = shutil.which,
@@ -626,6 +668,20 @@ def cmd_sync(
             "Refusing to run pimsync sync without remote read_only safeguard: "
             + "; ".join(ro_errors)
         )
+
+    if skip_missing_secrets:
+        missing = _missing_secret_vars(paths.pimsync_conf, env)
+        if missing:
+            return {
+                "configured": True,
+                "synced": False,
+                "skipped": True,
+                "degraded": True,
+                "missing_secrets": missing,
+                "dry_run": dry_run,
+                "config_path": str(paths.pimsync_conf),
+                "reason": f"Missing credential(s): {', '.join(missing)}",
+            }
 
     pimsync_bin = which("pimsync")
     if not pimsync_bin:
@@ -1022,6 +1078,7 @@ def cmd_snapshot(
     out_path: Path | None = None,
     days: int = DEFAULT_CAL_LIST_DAYS,
     mail_limit: int = DEFAULT_MAIL_LIMIT,
+    sync_error: str | None = None,
     env: Mapping[str, str],
     runner: SubprocessRunner = subprocess.run,
     which: WhichFn = shutil.which,
@@ -1069,6 +1126,8 @@ def cmd_snapshot(
         }
 
     errors: dict[str, str] = {}
+    if sync_error and sync_error.strip():
+        errors["sync"] = sync_error.strip()
 
     # 1. Calendar (today + upcoming N days)
     cal_configured = bool(status["domains"]["calendar"]["configured"])
@@ -1146,9 +1205,36 @@ def format_pim_recap(
     mail_limit: int | None = None,
 ) -> dict[str, Any]:
     """Render a deterministic Markdown/text PIM recap from a snapshot dict (0 LLM)."""
-    if not isinstance(snapshot, Mapping) or not snapshot.get("configured"):
+    if not isinstance(snapshot, Mapping):
         return {
             "configured": False,
+            "degraded": False,
+            "error_sources": [],
+            "style": style,
+            "markdown": "",
+            "calendar_count": 0,
+            "mail_count": 0,
+            "unread_count": 0,
+        }
+
+    raw_errors = snapshot.get("errors")
+    errors: dict[str, str] = (
+        {
+            str(k).strip().lower(): str(v).strip()
+            for k, v in raw_errors.items()
+            if str(k).strip() and str(v).strip()
+        }
+        if isinstance(raw_errors, Mapping)
+        else {}
+    )
+    error_sources = sorted(errors.keys())
+    degraded = bool(error_sources)
+
+    if not snapshot.get("configured") and not degraded:
+        return {
+            "configured": False,
+            "degraded": False,
+            "error_sources": [],
             "style": style,
             "markdown": "",
             "calendar_count": 0,
@@ -1165,14 +1251,30 @@ def format_pim_recap(
     today_events = cal.get("today") if isinstance(cal, Mapping) else []
     if not isinstance(today_events, list):
         today_events = []
+    upcoming_events = cal.get("upcoming") if isinstance(cal, Mapping) else []
+    if not isinstance(upcoming_events, list):
+        upcoming_events = []
 
     shown_events = [ev for ev in today_events[: max(0, cal_cap)] if isinstance(ev, Mapping)]
+    today_keys = {
+        (str(ev.get("start-long") or ev.get("start") or ""), str(ev.get("title") or ""))
+        for ev in today_events
+        if isinstance(ev, Mapping)
+    }
+    extra_upcoming = [
+        ev
+        for ev in upcoming_events
+        if isinstance(ev, Mapping)
+        and (str(ev.get("start-long") or ev.get("start") or ""), str(ev.get("title") or ""))
+        not in today_keys
+    ][: max(0, cal_cap)]
+
     if shown_events:
         if detailed:
             lines = ["Today calendar events:"]
             for ev in shown_events:
-                start = str(ev.get("start-long") or "")
-                end = str(ev.get("end-long") or "")
+                start = str(ev.get("start-long") or ev.get("start") or "")
+                end = str(ev.get("end-long") or ev.get("end") or "")
                 title = str(ev.get("title") or "(untitled)")
                 location = str(ev.get("location") or "")
                 loc = f" @ {location}" if location else ""
@@ -1180,7 +1282,25 @@ def format_pim_recap(
         else:
             lines = ["**Today calendar recap:**"]
             for ev in shown_events:
-                start = str(ev.get("start-long") or "")
+                start = str(ev.get("start-long") or ev.get("start") or "")
+                title = str(ev.get("title") or "(untitled)")
+                lines.append(f"- {start}: {title}")
+        sections.append("\n".join(lines))
+
+    if extra_upcoming:
+        if detailed:
+            lines = ["Upcoming calendar events:"]
+            for ev in extra_upcoming:
+                start = str(ev.get("start-long") or ev.get("start") or "")
+                end = str(ev.get("end-long") or ev.get("end") or "")
+                title = str(ev.get("title") or "(untitled)")
+                location = str(ev.get("location") or "")
+                loc = f" @ {location}" if location else ""
+                lines.append(f"- {start} - {end}: {title}{loc}")
+        else:
+            lines = ["**Upcoming calendar:**"]
+            for ev in extra_upcoming:
+                start = str(ev.get("start-long") or ev.get("start") or "")
                 title = str(ev.get("title") or "(untitled)")
                 lines.append(f"- {start}: {title}")
         sections.append("\n".join(lines))
@@ -1213,8 +1333,22 @@ def format_pim_recap(
                 lines.append(f"- {subj}")
         sections.append("\n".join(lines))
 
+    if degraded:
+        sources_csv = ", ".join(error_sources)
+        if detailed:
+            err_lines = [f"PIM degraded (affected sources: {sources_csv}):"]
+            for src in error_sources:
+                err_lines.append(f"- {src}: {errors[src]}")
+            sections.append("\n".join(err_lines))
+        else:
+            sections.append(
+                f"**PIM status:** degraded ({sources_csv}) — run `local-pim doctor` for details"
+            )
+
     return {
-        "configured": True,
+        "configured": bool(snapshot.get("configured")),
+        "degraded": degraded,
+        "error_sources": error_sources,
         "style": style,
         "markdown": "\n\n".join(sections),
         "calendar_count": len(shown_events),
@@ -1267,9 +1401,19 @@ def cmd_recap(
             snapshot = None
 
     if snapshot is None or not snapshot.get("configured"):
-        cached = _load_cached_snapshot(paths.latest_snapshot)
-        if cached is not None and cached.get("configured"):
-            snapshot = cached
+        if paths.latest_snapshot.is_file():
+            cached = _load_cached_snapshot(paths.latest_snapshot)
+            if cached is None:
+                snapshot = {
+                    "configured": True,
+                    "errors": {
+                        "snapshot": "PIM snapshot latest.json is unreadable or invalid JSON.",
+                    },
+                }
+            elif cached.get("configured") or (
+                isinstance(cached.get("errors"), Mapping) and bool(cached.get("errors"))
+            ):
+                snapshot = cached
 
     return format_pim_recap(
         snapshot,
@@ -1286,22 +1430,22 @@ def _render_starter_templates(paths: PimPaths) -> dict[Path, str]:
     stay cleanly unconfigured until the Principal fills in provider details.
     """
     himalaya_tpl = (
-        "# MyPAI read-only Himalaya v2 configuration ($LIFEOS_CWD/PIM/config/himalaya.toml)\n"
+        "# MyPAI read-only Himalaya v2.2.1 configuration ($LIFEOS_CWD/PIM/config/himalaya.toml)\n"
         "# Fill in your IMAP server/email and uncomment the lines below.\n"
         "# Secrets stay in KeePassXC (kpxc://mypai/mypai@pim-imap.localhost -> PIM_IMAP_PASSWORD).\n"
-        "# local-pim never passes --seen or write verbs.\n"
+        "# Strictly read-only: IMAP only (no SMTP/send backend); local-pim never passes --seen or write verbs.\n"
         "#\n"
         "# [accounts.primary]\n"
         "# default = true\n"
         '# email = "you@example.com"\n'
         '# display-name = "Your Name"\n'
-        '# backend.type = "imap"\n'
-        '# backend.host = "imap.example.com"\n'
-        "# backend.port = 993\n"
-        '# backend.encryption.type = "tls"\n'
-        '# backend.login = "you@example.com"\n'
-        '# backend.auth.type = "password"\n'
-        '# backend.auth.cmd = "printenv PIM_IMAP_PASSWORD"\n'
+        "#\n"
+        "# [accounts.primary.imap]\n"
+        '# server = "imap.example.com:993"\n'
+        "#\n"
+        "# [accounts.primary.imap.sasl.plain]\n"
+        '# username = "you@example.com"\n'
+        '# password = { cmd = "printenv PIM_IMAP_PASSWORD" }\n'
     )
     pimsync_tpl = (
         "# MyPAI strictly read-only pimsync v0.5 configuration ($LIFEOS_CWD/PIM/config/pimsync.conf)\n"
@@ -1629,16 +1773,31 @@ def cmd_doctor(
                 "unread_mail": int(mail.get("unread_count") or 0),
                 "contacts": int(contacts.get("count") or 0),
             }
+            snap_errors_raw = snap.get("errors")
+            snap_error_sources = (
+                sorted(
+                    str(k).strip().lower()
+                    for k, v in snap_errors_raw.items()
+                    if str(k).strip() and str(v).strip()
+                )
+                if isinstance(snap_errors_raw, dict)
+                else []
+            )
             snap_info["age_seconds"] = age_s
             snap_info["counts"] = counts
+            snap_info["degraded"] = bool(snap_error_sources)
+            snap_info["error_sources"] = snap_error_sources
+            snap_detail = (
+                f"age={age_s}s events={counts['today_events']}/{counts['upcoming_events']} "
+                f"mail={counts['mail_envelopes']} (unread={counts['unread_mail']})"
+            )
+            if snap_error_sources:
+                snap_detail += f" degraded=[{','.join(snap_error_sources)}]"
             checks.append(
                 {
                     "name": "snapshot:latest",
-                    "status": "ok",
-                    "detail": (
-                        f"age={age_s}s events={counts['today_events']}/{counts['upcoming_events']} "
-                        f"mail={counts['mail_envelopes']} (unread={counts['unread_mail']})"
-                    ),
+                    "status": "warn" if snap_error_sources else "ok",
+                    "detail": snap_detail,
                 }
             )
 
@@ -1661,11 +1820,20 @@ def cmd_doctor(
         if code == 200 and isinstance(payload, dict):
             gateway_info["reachable"] = True
             gateway_info["configured"] = bool(payload.get("configured", False))
+            gw_degraded = bool(payload.get("degraded", False))
+            gw_err_sources = [
+                str(s) for s in (payload.get("error_sources") or []) if str(s).strip()
+            ]
+            gateway_info["degraded"] = gw_degraded
+            gateway_info["error_sources"] = gw_err_sources
+            gw_detail = f"HTTP 200 (configured={gateway_info['configured']})"
+            if gw_degraded:
+                gw_detail += f" degraded=[{','.join(gw_err_sources)}]"
             checks.append(
                 {
                     "name": "gateway:pim_summary",
-                    "status": "ok",
-                    "detail": f"HTTP 200 (configured={gateway_info['configured']})",
+                    "status": "warn" if gw_degraded else "ok",
+                    "detail": gw_detail,
                 }
             )
         elif code in (401, 403):
@@ -1867,6 +2035,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_sync = sub.add_parser("sync", help="Run read-only pimsync pull sync")
     p_sync.add_argument("--dry-run", action="store_true", help="Pass -n to pimsync sync")
+    p_sync.add_argument(
+        "--skip-missing-secrets",
+        action="store_true",
+        help="Return clean degraded skip (exit 0) when credentials referenced by pimsync.conf are unset",
+    )
     p_sync.add_argument("--json", action="store_true", help="Emit JSON output")
 
     p_snap = sub.add_parser(
@@ -1889,6 +2062,11 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=DEFAULT_MAIL_LIMIT,
         help="Recent mail envelope header limit (default: 20)",
+    )
+    p_snap.add_argument(
+        "--sync-error",
+        default=None,
+        help="Record an upstream sync error/degraded reason in snapshot errors['sync']",
     )
     p_snap.add_argument("--json", action="store_true", help="Emit JSON output")
 
@@ -2026,6 +2204,7 @@ def main(
             res = cmd_sync(
                 paths=paths,
                 dry_run=bool(args.dry_run),
+                skip_missing_secrets=bool(args.skip_missing_secrets),
                 env=effective_env,
                 runner=runner,
                 which=which,
@@ -2046,6 +2225,7 @@ def main(
                 out_path=out_path,
                 days=args.days,
                 mail_limit=args.mail_limit,
+                sync_error=args.sync_error,
                 env=effective_env,
                 runner=runner,
                 which=which,
@@ -2163,7 +2343,15 @@ def main(
         return 2
     except PimError as exc:
         if use_json:
-            print(json.dumps({"error": str(exc), "configured": False}, ensure_ascii=False))
+            print(
+                json.dumps(
+                    {
+                        "error": str(exc),
+                        "configured": _command_configured(paths, str(args.command)),
+                    },
+                    ensure_ascii=False,
+                )
+            )
         else:
             print(f"local-pim error: {exc}", file=sys.stderr)
         return 1

@@ -139,26 +139,48 @@ class LifecycleEngine:
         else:
             cur = cur.astimezone(timezone.utc)
 
-        # 1. Update soft in_meeting presence (excluding all-day events; never touches Pulse call-hold)
-        if self._presence is not None and hasattr(self._pim, "summary"):
+        # 1. Read PIM summary once and sync soft in_meeting presence (never touches Pulse call-hold)
+        calendar_untrusted = False
+        pim_summary: Any = None
+        if hasattr(self._pim, "summary"):
             try:
                 try:
                     pim_summary = self._pim.summary(now=cur)
                 except TypeError:
                     pim_summary = self._pim.summary()
-                in_meeting = bool(getattr(pim_summary, "in_meeting", False))
-                changed = self._presence.update_meeting_state(
-                    in_meeting,
-                    quiet_presence=self._cfg.pim.in_meeting_quiet_presence,
+                is_configured = bool(getattr(pim_summary, "configured", True))
+                is_stale = bool(getattr(pim_summary, "stale", False))
+                err_sources = {
+                    str(s).strip().lower()
+                    for s in (getattr(pim_summary, "error_sources", None) or ())
+                    if str(s).strip()
+                }
+                calendar_untrusted = (
+                    (not is_configured)
+                    or is_stale
+                    or ("calendar" in err_sources)
+                    or ("snapshot" in err_sources)
                 )
-                if changed:
-                    self._publish("presence", self._presence.snapshot(cur))
+                if self._presence is not None:
+                    in_meeting = (
+                        False
+                        if calendar_untrusted
+                        else bool(getattr(pim_summary, "in_meeting", False))
+                    )
+                    changed = self._presence.update_meeting_state(
+                        in_meeting,
+                        quiet_presence=self._cfg.pim.in_meeting_quiet_presence,
+                    )
+                    if changed:
+                        self._publish("presence", self._presence.snapshot(cur))
             except Exception:
                 log.warning("Lifecycle PIM presence sync failed", exc_info=True)
+                calendar_untrusted = True
 
         # 2. Deterministic calendar reminders (concise title + time + calendar/location only)
         if (
-            not self._cfg.pim.reminder_enabled
+            calendar_untrusted
+            or not self._cfg.pim.reminder_enabled
             or self._informs is None
             or not hasattr(self._pim, "due_reminders")
         ):
@@ -206,7 +228,12 @@ class LifecycleEngine:
                 body_lines.append(f"Location: {cand.location}")
                 fields.append(("Location", cand.location))
 
-            title = f"Upcoming in {int(cand.minutes_until)}m: {cand.title}"
+            mins_until = int(cand.minutes_until)
+            title = (
+                f"Starting now: {cand.title}"
+                if mins_until <= 0
+                else f"Upcoming in {mins_until}m: {cand.title}"
+            )
             try:
                 await self._informs.create_inform(
                     body="\n".join(body_lines),

@@ -1,4 +1,4 @@
-description: "Periodic deterministic read-only local PIM sync and snapshot ingestion (0 LLM; graceful no-op when unconfigured)"
+description: "Periodic deterministic read-only local PIM sync and snapshot ingestion (0 LLM; graceful no-op/degraded skip when unconfigured or credentials unset)"
 schedule: "*/30 * * * *"
 overlap_policy: "latest"
 queue: cron-local
@@ -7,19 +7,52 @@ worker_selector:
   lifeos: "true"
   tier: cron
 
+# Least-privilege PIM credentials scoped strictly to this DAG (never globally in base.yaml).
+# env placeholders allow optional PIM_* vars to remain unset on the worker without crashing Dagu init;
+# steps strip unexpanded literal "${PIM_*}" placeholders back to unset before invoking local-pim.
+env:
+  - PIM_IMAP_PASSWORD: "${PIM_IMAP_PASSWORD}"
+  - PIM_CALDAV_PASSWORD: "${PIM_CALDAV_PASSWORD}"
+  - PIM_CARDDAV_PASSWORD: "${PIM_CARDDAV_PASSWORD}"
+
+secrets:
+  - name: PRINCIPAL_GATEWAY_TOKEN
+    provider: env
+    key: PRINCIPAL_GATEWAY_TOKEN
+  - name: PIM_IMAP_PASSWORD
+    provider: env
+    key: PIM_IMAP_PASSWORD
+  - name: PIM_CALDAV_PASSWORD
+    provider: env
+    key: PIM_CALDAV_PASSWORD
+  - name: PIM_CARDDAV_PASSWORD
+    provider: env
+    key: PIM_CARDDAV_PASSWORD
+
 steps:
   - name: sync_pim_local
-    description: "Run deterministic local-pim sync when pimsync.conf is configured, no-op exit 0 otherwise"
+    description: "Run deterministic local-pim sync when pimsync.conf is configured; clean degraded skip when credentials are unset (no 30m alert spam)"
     timeout_sec: 150
     run: |
       set -euo pipefail
+      for _v in PIM_IMAP_PASSWORD PIM_CALDAV_PASSWORD PIM_CARDDAV_PASSWORD; do
+          if [[ "${!_v:-}" == "\${${_v}}" ]]; then unset "${_v}"; fi
+      done
       STATUS_JSON="$(local-pim status --json)"
       SYNC_CONFIGURED="$(printf '%s' "${STATUS_JSON}" | python3 -c 'import json, sys; d = json.load(sys.stdin); print("1" if d.get("configured") and (d.get("domains") or {}).get("sync", {}).get("configured") else "0")')"
       if [[ "${SYNC_CONFIGURED}" != "1" ]]; then
-          echo "local-pim sync unconfigured; no-op."
+          echo "local-pim sync unconfigured; no-op." >&2
           exit 0
       fi
-      local-pim sync --json
+      SYNC_JSON="$(local-pim sync --skip-missing-secrets --json)"
+      DEGRADED_REASON="$(printf '%s' "${SYNC_JSON}" | python3 -c 'import json, sys; d = json.load(sys.stdin); print(d.get("reason", "") if d.get("degraded") else "")')"
+      if [[ -n "${DEGRADED_REASON}" ]]; then
+          echo "local-pim sync degraded skip: ${DEGRADED_REASON}" >&2
+          printf '%s\n' "${DEGRADED_REASON}"
+          exit 0
+      fi
+      printf '%s\n' "${SYNC_JSON}" >&2
+    output: SYNC_DEGRADED_REASON
 
   - name: snapshot_pim_local
     depends:
@@ -28,10 +61,17 @@ steps:
     timeout_sec: 90
     run: |
       set -euo pipefail
+      for _v in PIM_IMAP_PASSWORD PIM_CALDAV_PASSWORD PIM_CARDDAV_PASSWORD; do
+          if [[ "${!_v:-}" == "\${${_v}}" ]]; then unset "${_v}"; fi
+      done
       STATUS_JSON="$(local-pim status --json)"
       ANY_CONFIGURED="$(printf '%s' "${STATUS_JSON}" | python3 -c 'import json, sys; d = json.load(sys.stdin); print("1" if d.get("configured") else "0")')"
       if [[ "${ANY_CONFIGURED}" != "1" ]]; then
           echo "local-pim unconfigured; snapshot no-op."
           exit 0
       fi
-      local-pim snapshot --json
+      if [[ -n "${SYNC_DEGRADED_REASON:-}" ]]; then
+          local-pim snapshot --sync-error "${SYNC_DEGRADED_REASON}" --json
+      else
+          local-pim snapshot --json
+      fi

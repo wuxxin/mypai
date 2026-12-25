@@ -36,6 +36,20 @@ _EU_DATETIME_FORMATS: tuple[str, ...] = (
     "%Y-%m-%d %H:%M:%S",
     "%Y-%m-%d %H:%M",
 )
+KNOWN_PIM_ERROR_SOURCES: frozenset[str] = frozenset(
+    {"calendar", "contacts", "mail", "snapshot", "sync"}
+)
+
+
+def _sanitize_error_sources(errors: dict[str, str]) -> list[str]:
+    """Return strictly non-PII canonical source tokens for Bearer ``/v1/pim/summary``."""
+    tokens: set[str] = set()
+    for raw_key, raw_val in errors.items():
+        if not str(raw_val).strip():
+            continue
+        norm = str(raw_key).strip().lower()
+        tokens.add(norm if norm in KNOWN_PIM_ERROR_SOURCES else "other")
+    return sorted(tokens)
 
 
 def event_fingerprint(calendar: str, start: str, title: str) -> str:
@@ -200,6 +214,8 @@ def _normalize_envelope(raw: Any) -> dict[str, Any] | None:
 class _ComputedPimState:
     configured: bool
     stale: bool
+    degraded: bool
+    error_sources: list[str]
     generated_at: str | None
     cal_configured: bool
     today: list[ParsedPimEvent]
@@ -252,18 +268,22 @@ class PimSnapshotReader:
         self._cache_sig = None
         self._cache_data = None
 
-    def _load_raw(self) -> dict[str, Any] | None:
+    def _load_raw(self) -> tuple[dict[str, Any] | None, str | None]:
         if not self._cfg.enabled:
-            return None
+            return None, None
         try:
             st = self._path.stat()
-        except OSError:
+        except FileNotFoundError:
             self._clear_cache()
-            return None
+            return None, None
+        except OSError as exc:
+            log.warning("Could not stat PIM snapshot %s: %s", self._path, exc)
+            self._clear_cache()
+            return None, "PIM snapshot is unreadable."
 
         sig = (st.st_mtime_ns, st.st_size)
         if sig == self._cache_sig and self._cache_data is not None:
-            return self._cache_data
+            return self._cache_data, None
 
         try:
             text = self._path.read_text(encoding="utf-8")
@@ -271,26 +291,49 @@ class PimSnapshotReader:
         except (OSError, ValueError) as exc:
             log.warning("Could not read PIM snapshot %s: %s", self._path, exc)
             self._clear_cache()
-            return None
+            return None, "Failed to parse PIM snapshot (invalid or unreadable JSON)."
 
         if not isinstance(parsed, dict):
             self._clear_cache()
-            return None
+            return None, "Malformed PIM snapshot (expected JSON object)."
 
         self._cache_sig = sig
         self._cache_data = parsed
         self._load_count += 1
-        return parsed
+        return parsed, None
 
     def _compute_state(self, *, now: datetime | None = None) -> _ComputedPimState:
-        raw = self._load_raw()
-        if raw is None or not bool(raw.get("configured")):
+        raw, load_error = self._load_raw()
+        if load_error is not None:
+            errors = {"snapshot": load_error}
+            return _ComputedPimState(
+                configured=True,
+                stale=True,
+                degraded=True,
+                error_sources=_sanitize_error_sources(errors),
+                generated_at=None,
+                cal_configured=False,
+                today=[],
+                upcoming=[],
+                in_meeting=False,
+                active_event=None,
+                next_event=None,
+                next_event_in_minutes=None,
+                mail_configured=False,
+                unread_count=0,
+                envelopes=[],
+                contacts_configured=False,
+                contacts_count=0,
+                errors=errors,
+            )
+
+        if raw is None:
             return _ComputedPimState(
                 configured=False,
                 stale=False,
-                generated_at=raw.get("generated_at")
-                if isinstance(raw, dict) and isinstance(raw.get("generated_at"), str)
-                else None,
+                degraded=False,
+                error_sources=[],
+                generated_at=None,
                 cal_configured=False,
                 today=[],
                 upcoming=[],
@@ -304,6 +347,39 @@ class PimSnapshotReader:
                 contacts_configured=False,
                 contacts_count=0,
                 errors={},
+            )
+
+        raw_errors_val = raw.get("errors")
+        raw_errors: dict[str, Any] = raw_errors_val if isinstance(raw_errors_val, dict) else {}
+        errors: dict[str, str] = {
+            str(k).strip().lower(): str(v).strip()
+            for k, v in raw_errors.items()
+            if str(k).strip() and str(v).strip()
+        }
+
+        if not bool(raw.get("configured")):
+            error_sources = _sanitize_error_sources(errors)
+            return _ComputedPimState(
+                configured=False,
+                stale=False,
+                degraded=bool(errors),
+                error_sources=error_sources,
+                generated_at=raw.get("generated_at")
+                if isinstance(raw.get("generated_at"), str)
+                else None,
+                cal_configured=False,
+                today=[],
+                upcoming=[],
+                in_meeting=False,
+                active_event=None,
+                next_event=None,
+                next_event_in_minutes=None,
+                mail_configured=False,
+                unread_count=0,
+                envelopes=[],
+                contacts_configured=False,
+                contacts_count=0,
+                errors=errors,
             )
 
         cur = _normalize_now(now)
@@ -322,8 +398,16 @@ class PimSnapshotReader:
         cal_obj: dict[str, Any] = raw_cal if isinstance(raw_cal, dict) else {}
         cal_configured = bool(cal_obj.get("configured", False))
         raw_today_val = cal_obj.get("today")
+        if cal_configured and raw_today_val is not None and not isinstance(raw_today_val, list):
+            errors.setdefault("calendar", "Malformed calendar.today payload in snapshot.")
         raw_today: list[Any] = raw_today_val if isinstance(raw_today_val, list) else []
         raw_upcoming_val = cal_obj.get("upcoming")
+        if (
+            cal_configured
+            and raw_upcoming_val is not None
+            and not isinstance(raw_upcoming_val, list)
+        ):
+            errors.setdefault("calendar", "Malformed calendar.upcoming payload in snapshot.")
         raw_upcoming: list[Any] = raw_upcoming_val if isinstance(raw_upcoming_val, list) else []
 
         today_events = [
@@ -333,16 +417,18 @@ class PimSnapshotReader:
             ev for item in raw_upcoming if (ev := _parse_event(item, default_tz=eff_tz)) is not None
         ]
 
-        # Active meeting: non-all-day events in calendar.today satisfying start <= now < end
-        active_candidates = [
-            ev
-            for ev in today_events
-            if not ev.all_day
-            and ev.start_dt is not None
-            and ev.end_dt is not None
-            and ev.start_dt <= cur < ev.end_dt
-        ]
-        active_candidates.sort(key=lambda e: e.start_dt or cur)
+        # Active meeting: non-all-day events satisfying start <= now < end (dedup across today + upcoming)
+        active_by_fp: dict[str, ParsedPimEvent] = {}
+        for ev in (*today_events, *upcoming_events):
+            if (
+                not ev.all_day
+                and ev.start_dt is not None
+                and ev.end_dt is not None
+                and ev.start_dt <= cur < ev.end_dt
+                and ev.fingerprint not in active_by_fp
+            ):
+                active_by_fp[ev.fingerprint] = ev
+        active_candidates = sorted(active_by_fp.values(), key=lambda e: e.start_dt or cur)
         active_event = active_candidates[0] if active_candidates else None
         in_meeting = active_event is not None
 
@@ -364,6 +450,8 @@ class PimSnapshotReader:
         mail_obj: dict[str, Any] = raw_mail if isinstance(raw_mail, dict) else {}
         mail_configured = bool(mail_obj.get("configured", False))
         raw_env_val = mail_obj.get("envelopes")
+        if mail_configured and raw_env_val is not None and not isinstance(raw_env_val, list):
+            errors.setdefault("mail", "Malformed mail.envelopes payload in snapshot.")
         raw_envelopes: list[Any] = raw_env_val if isinstance(raw_env_val, list) else []
         envelopes = [env for item in raw_envelopes if (env := _normalize_envelope(item))]
         raw_unread = mail_obj.get("unread_count")
@@ -382,13 +470,14 @@ class PimSnapshotReader:
             else 0
         )
 
-        raw_errors_val = raw.get("errors")
-        raw_errors: dict[str, Any] = raw_errors_val if isinstance(raw_errors_val, dict) else {}
-        errors = {str(k): str(v) for k, v in raw_errors.items() if v}
+        error_sources = _sanitize_error_sources(errors)
+        degraded = bool(errors)
 
         return _ComputedPimState(
             configured=True,
             stale=stale,
+            degraded=degraded,
+            error_sources=error_sources,
             generated_at=generated_at,
             cal_configured=cal_configured,
             today=today_events,
@@ -411,6 +500,8 @@ class PimSnapshotReader:
         return PimSummaryResponse(
             configured=st.configured,
             stale=st.stale,
+            degraded=st.degraded,
+            error_sources=st.error_sources,
             generated_at=st.generated_at,
             today_event_count=len(st.today),
             upcoming_event_count=len(st.upcoming),
@@ -426,6 +517,7 @@ class PimSnapshotReader:
         return PimUiSnapshotResponse(
             configured=st.configured,
             stale=st.stale,
+            degraded=st.degraded,
             generated_at=st.generated_at,
             in_meeting=st.in_meeting,
             active_event=st.active_event.to_ui_dict() if st.active_event is not None else None,
@@ -458,7 +550,9 @@ class PimSnapshotReader:
         if not self._cfg.enabled or not self._cfg.reminder_enabled:
             return []
         st = self._compute_state(now=now)
-        if not st.configured or not st.today:
+        if not st.configured or st.stale or "calendar" in st.errors or "snapshot" in st.errors:
+            return []
+        if not st.today and not st.upcoming:
             return []
 
         cur = _normalize_now(now)
@@ -468,7 +562,7 @@ class PimSnapshotReader:
 
         candidates: list[PimReminderCandidate] = []
         seen_fps: set[str] = set()
-        for ev in st.today:
+        for ev in (*st.today, *st.upcoming):
             if ev.all_day or ev.start_dt is None:
                 continue
             if ev.end_dt is not None and ev.end_dt > ev.start_dt and cur >= ev.end_dt:

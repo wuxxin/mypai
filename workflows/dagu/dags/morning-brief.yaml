@@ -10,12 +10,12 @@ worker_selector:
 
 steps:
   - name: fetch_pim_context
-    description: "Deterministically render detailed PIM recap via local-pim recap (0 LLM)"
+    description: "Deterministically render detailed PIM recap from cached snapshot via local-pim recap (0 LLM; zero PIM secrets needed)"
     timeout_sec: 45
     run: |
       set -euo pipefail
       if command -v local-pim >/dev/null 2>&1; then
-          local-pim recap --style detailed --mail-limit 10 || true
+          local-pim recap --style detailed --no-refresh --mail-limit 10 || true
       fi
     output: PIM_CONTEXT
 

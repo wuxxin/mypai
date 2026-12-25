@@ -689,6 +689,8 @@ def test_recap_unconfigured_compact_detailed_and_cached_fallback(
     assert rc_empty_json == 0
     assert json.loads(capsys.readouterr().out) == {
         "configured": False,
+        "degraded": False,
+        "error_sources": [],
         "style": "compact",
         "markdown": "",
         "calendar_count": 0,
@@ -905,3 +907,367 @@ def test_doctor_zero_secret_health_check_and_failure_modes(
     assert fail_payload["ok"] is False
     assert fail_payload["fail_count"] >= 1
     assert fail_payload["configs"]["sync"]["read_only_valid"] is False
+
+
+def test_himalaya_v221_starter_template_parses_as_valid_toml_and_read_only(
+    tmp_path: Path,
+) -> None:
+    """Regression test (Phase 20 T4-b): starter himalaya.toml matches verified Himalaya v2.2.1."""
+    import tomllib
+
+    env, lifeos = _make_fake_env(tmp_path)
+    paths = local_pim.resolve_pim_paths(env)
+    tpl = local_pim._render_starter_templates(paths)[paths.himalaya_conf]
+
+    # Commented by default so unconfigured detection stays clean
+    assert all(line.startswith("#") for line in tpl.splitlines() if line.strip())
+
+    # Strip leading `# ` from TOML body lines and parse strictly via tomllib
+    uncommented_lines: list[str] = []
+    in_body = False
+    for line in tpl.splitlines():
+        if line.startswith("# [accounts."):
+            in_body = True
+        if in_body:
+            if line == "#":
+                uncommented_lines.append("")
+            elif line.startswith("# "):
+                uncommented_lines.append(line[2:])
+    uncommented = "\n".join(uncommented_lines) + "\n"
+
+    parsed = tomllib.loads(uncommented)
+    primary = parsed["accounts"]["primary"]
+    assert primary["default"] is True
+    assert primary["email"] == "you@example.com"
+    assert primary["display-name"] == "Your Name"
+    assert "backend" not in primary, "Legacy Himalaya v1 backend.* keys must not be emitted"
+    assert "smtp" not in primary, "Starter template must be strictly read-only (no SMTP backend)"
+    assert "sendmail" not in primary
+
+    imap = primary["imap"]
+    assert imap["server"] == "imap.example.com:993"
+    plain = imap["sasl"]["plain"]
+    assert plain["username"] == "you@example.com"
+    assert plain["password"] == {"cmd": "printenv PIM_IMAP_PASSWORD"}
+
+    # Verify against real installed himalaya v2.2.1 binary when present
+    himalaya_bin = shutil.which("himalaya")
+    if himalaya_bin:
+        cfg_file = lifeos / "PIM" / "config" / "himalaya.toml"
+        cfg_file.write_text(uncommented, encoding="utf-8")
+        proc = subprocess.run(
+            [himalaya_bin, "-c", str(cfg_file), "--json", "account", "list"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, (
+            f"himalaya v2.2.1 rejected template: {proc.stdout} {proc.stderr}"
+        )
+        listed = json.loads(proc.stdout)
+        assert listed["accounts"] == [{"name": "primary", "default": True, "backends": ["imap"]}]
+
+
+def test_sync_json_error_path_preserves_actual_configured_state(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Regression test (Phase 20 T4-c): sync --json failure reports configured=True when configured."""
+    env, lifeos = _make_fake_env(tmp_path)
+    (lifeos / "PIM" / "config" / "pimsync.conf").write_text(
+        "storage remote_cal { type caldav; read_only; url https://cal.example.org }\n"
+        "storage local_cal { type vdir/icalendar; path /tmp/cal }\n",
+        encoding="utf-8",
+    )
+
+    def _failing_runner(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return _ok_proc(stderr="401 Unauthorized", returncode=1)
+
+    rc = local_pim.main(
+        ["sync", "--json"],
+        env=env,
+        runner=_failing_runner,
+        which=_fake_which({"pimsync": "/usr/bin/pimsync"}),
+    )
+    assert rc == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["configured"] is True
+    assert "401 Unauthorized" in payload["error"]
+
+    # Mail error when himalaya.toml IS configured also reports configured=True
+    (lifeos / "PIM" / "config" / "himalaya.toml").write_text(
+        "[accounts.primary]\ndefault = true\n", encoding="utf-8"
+    )
+    rc_mail = local_pim.main(
+        ["mail", "list", "--json"],
+        env=env,
+        runner=_failing_runner,
+        which=_fake_which({"himalaya": "/usr/bin/himalaya"}),
+    )
+    assert rc_mail == 1
+    mail_payload = json.loads(capsys.readouterr().out)
+    assert mail_payload["configured"] is True
+
+
+def test_sync_skip_missing_secrets_and_snapshot_sync_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Phase 20 T4-a: --skip-missing-secrets avoids 30m alert spam while preserving read_only enforcement."""
+    env, lifeos = _make_fake_env(tmp_path)
+    conf = lifeos / "PIM" / "config" / "pimsync.conf"
+    conf.write_text(
+        """
+        storage local_cal {
+            type vdir/icalendar
+            path /tmp/cal
+        }
+        storage remote_cal {
+            type caldav
+            read_only
+            url https://cal.example.org
+            password {
+                cmd printenv PIM_CALDAV_PASSWORD
+            }
+        }
+        # commented PIM_CARDDAV_PASSWORD must be ignored
+        """,
+        encoding="utf-8",
+    )
+
+    called: list[list[str]] = []
+
+    def _runner(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        called.append(cmd)
+        return _ok_proc(stdout="synced\n")
+
+    which = _fake_which({"pimsync": "/usr/bin/pimsync", "khal": "/usr/bin/khal"})
+
+    # 1. Missing PIM_CALDAV_PASSWORD with --skip-missing-secrets -> clean degraded skip (exit 0)
+    rc_skip = local_pim.main(
+        ["sync", "--skip-missing-secrets", "--json"],
+        env=env,
+        runner=_runner,
+        which=which,
+    )
+    assert rc_skip == 0
+    assert called == []
+    skip_payload = json.loads(capsys.readouterr().out)
+    assert skip_payload["configured"] is True
+    assert skip_payload["skipped"] is True
+    assert skip_payload["degraded"] is True
+    assert skip_payload["missing_secrets"] == ["PIM_CALDAV_PASSWORD"]
+    assert "PIM_CALDAV_PASSWORD" in skip_payload["reason"]
+
+    # 2. Propagating --sync-error to snapshot records errors['sync'] in latest.json
+    rc_snap = local_pim.main(
+        ["snapshot", "--sync-error", skip_payload["reason"], "--json"],
+        env=env,
+        runner=_runner,
+        which=which,
+    )
+    assert rc_snap == 0
+    snap_payload = json.loads(capsys.readouterr().out)
+    assert snap_payload["errors"]["sync"] == skip_payload["reason"]
+
+    # 3. With PIM_CALDAV_PASSWORD set (even starting with '$'), sync proceeds normally
+    env_with_secret = {**env, "PIM_CALDAV_PASSWORD": "$uperSecretCal"}
+    rc_ok = local_pim.main(
+        ["sync", "--skip-missing-secrets", "--json"],
+        env=env_with_secret,
+        runner=_runner,
+        which=which,
+    )
+    assert rc_ok == 0
+    assert len(called) == 1
+    ok_payload = json.loads(capsys.readouterr().out)
+    assert ok_payload["synced"] is True
+    assert ok_payload["skipped"] is False
+
+    # 4. Read-only policy violation MUST still exit 2 even when --skip-missing-secrets is passed
+    conf.write_text(
+        "storage remote_cal { type caldav; url https://cal.example.org; password { cmd printenv PIM_CALDAV_PASSWORD } }\n",
+        encoding="utf-8",
+    )
+    rc_policy = local_pim.main(
+        ["sync", "--skip-missing-secrets", "--json"],
+        env=env,
+        runner=_runner,
+        which=which,
+    )
+    assert rc_policy == 2
+    assert json.loads(capsys.readouterr().out)["policy_violation"] is True
+
+
+def test_recap_surfaces_degraded_errors_upcoming_lookahead_and_corrupt_snapshot(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Phase 20 T4-e: morning/evening recaps surface upcoming events and degraded PIM cleanly."""
+    env, lifeos = _make_fake_env(tmp_path)
+    snap_path = lifeos / "PIM" / "state" / "latest.json"
+    snap_path.parent.mkdir(parents=True, exist_ok=True)
+    snap_path.write_text(
+        json.dumps(
+            {
+                "configured": True,
+                "calendar": {
+                    "configured": True,
+                    "today": [
+                        {
+                            "start-long": "2026-12-25 09:00",
+                            "end-long": "2026-12-25 09:30",
+                            "title": "Standup",
+                        }
+                    ],
+                    "upcoming": [
+                        {
+                            "start-long": "2026-12-25 09:00",
+                            "end-long": "2026-12-25 09:30",
+                            "title": "Standup",
+                        },
+                        {
+                            "start-long": "2026-12-26 10:00",
+                            "end-long": "2026-12-26 11:00",
+                            "title": "Tomorrow Review",
+                            "location": "Studio",
+                        },
+                    ],
+                },
+                "mail": {"configured": True, "envelopes": [], "unread_count": 0},
+                "errors": {
+                    "mail": "himalaya envelope list failed: IMAP auth failed",
+                    "sync": "Missing credential(s): PIM_CALDAV_PASSWORD",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    rc_det = local_pim.main(
+        ["recap", "--style", "detailed", "--no-refresh", "--json"],
+        env=env,
+        which=_fake_which({}),
+    )
+    assert rc_det == 0
+    det = json.loads(capsys.readouterr().out)
+    assert det["degraded"] is True
+    assert det["error_sources"] == ["mail", "sync"]
+    assert "Today calendar events:" in det["markdown"]
+    assert "Upcoming calendar events:" in det["markdown"]
+    assert "Tomorrow Review @ Studio" in det["markdown"]
+    assert "PIM degraded (affected sources: mail, sync):" in det["markdown"]
+    assert "IMAP auth failed" in det["markdown"]
+
+    rc_cmp = local_pim.main(
+        ["recap", "--style", "compact", "--no-refresh", "--json"],
+        env=env,
+        which=_fake_which({}),
+    )
+    assert rc_cmp == 0
+    cmp = json.loads(capsys.readouterr().out)
+    assert cmp["degraded"] is True
+    assert cmp["error_sources"] == ["mail", "sync"]
+    assert "**Upcoming calendar:**" in cmp["markdown"]
+    assert "Tomorrow Review" in cmp["markdown"]
+    assert "**PIM status:** degraded (mail, sync)" in cmp["markdown"]
+
+    # Corrupt latest.json on --no-refresh -> degraded snapshot recap rather than silent empty
+    snap_path.write_text("{corrupt-json", encoding="utf-8")
+    rc_corrupt = local_pim.main(
+        ["recap", "--style", "compact", "--no-refresh", "--json"],
+        env=env,
+        which=_fake_which({}),
+    )
+    assert rc_corrupt == 0
+    corrupt = json.loads(capsys.readouterr().out)
+    assert corrupt["degraded"] is True
+    assert corrupt["error_sources"] == ["snapshot"]
+    assert "degraded (snapshot)" in corrupt["markdown"]
+
+
+def test_pim_dagu_dags_least_privilege_secrets_and_no_refresh_rituals() -> None:
+    """Phase 20 T4-a & T4-e: PIM secrets scoped strictly to pim-sync-local.yaml; rituals read cached snapshot."""
+    import yaml
+
+    repo_root = Path(__file__).resolve().parents[2]
+    dagu_root = repo_root / "workflows" / "dagu"
+
+    base_doc = yaml.safe_load((dagu_root / "base.yaml").read_text(encoding="utf-8"))
+    base_secret_names = {s["name"] for s in (base_doc.get("secrets") or []) if isinstance(s, dict)}
+    assert base_secret_names.isdisjoint(local_pim.PIM_SECRET_ENV_VARS), (
+        "PIM secrets must NEVER be placed globally in base.yaml"
+    )
+
+    pim_sync_doc = yaml.safe_load(
+        (dagu_root / "dags" / "pim-sync-local.yaml").read_text(encoding="utf-8")
+    )
+    pim_secret_names = {
+        s["name"] for s in (pim_sync_doc.get("secrets") or []) if isinstance(s, dict)
+    }
+    assert set(local_pim.PIM_SECRET_ENV_VARS).issubset(pim_secret_names)
+    assert "PRINCIPAL_GATEWAY_TOKEN" in pim_secret_names
+    pim_sync_text = (dagu_root / "dags" / "pim-sync-local.yaml").read_text(encoding="utf-8")
+    assert "--skip-missing-secrets" in pim_sync_text
+    assert "--sync-error" in pim_sync_text
+
+    for ritual in ("morning-brief.yaml", "evening-review.yaml"):
+        ritual_text = (dagu_root / "dags" / ritual).read_text(encoding="utf-8")
+        ritual_doc = yaml.safe_load(ritual_text)
+        ritual_secrets = {
+            s["name"] for s in (ritual_doc.get("secrets") or []) if isinstance(s, dict)
+        }
+        assert ritual_secrets.isdisjoint(local_pim.PIM_SECRET_ENV_VARS)
+        assert "--no-refresh" in ritual_text
+
+
+def test_doctor_warns_on_degraded_snapshot_and_gateway_without_leaking_secrets(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env, lifeos = _make_fake_env(tmp_path)
+    secret_val = "TOP_SECRET_DOCTOR_CHECK_XYZ"
+    env["PIM_IMAP_PASSWORD"] = secret_val
+    snap_path = lifeos / "PIM" / "state" / "latest.json"
+    snap_path.parent.mkdir(parents=True, exist_ok=True)
+    snap_path.write_text(
+        json.dumps(
+            {
+                "configured": True,
+                "generated_at": "2026-12-25T00:00:00Z",
+                "calendar": {"today": [], "upcoming": []},
+                "mail": {"envelopes": [], "unread_count": 0},
+                "contacts": {"count": 0},
+                "errors": {"mail": "IMAP auth failed"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def fake_gw_degraded(
+        url: str, headers: Any, timeout_s: float
+    ) -> tuple[int, dict[str, Any] | None]:
+        return 200, {"configured": True, "degraded": True, "error_sources": ["mail"]}
+
+    rc = local_pim.main(
+        ["doctor", "--json"],
+        env=env,
+        which=_fake_which(
+            {
+                "himalaya": "/usr/bin/himalaya",
+                "pimsync": "/usr/bin/pimsync",
+                "khal": "/usr/bin/khal",
+                "khard": "/usr/bin/khard",
+            }
+        ),
+        http_get=fake_gw_degraded,
+    )
+    assert rc == 0
+    raw = capsys.readouterr().out
+    assert secret_val not in raw
+    payload = json.loads(raw)
+    assert payload["snapshot"]["degraded"] is True
+    assert payload["snapshot"]["error_sources"] == ["mail"]
+    assert payload["gateway"]["degraded"] is True
+    assert payload["gateway"]["error_sources"] == ["mail"]
+    checks_by_name = {c["name"]: c for c in payload["checks"]}
+    assert checks_by_name["snapshot:latest"]["status"] == "warn"
+    assert "degraded=[mail]" in checks_by_name["snapshot:latest"]["detail"]
+    assert checks_by_name["gateway:pim_summary"]["status"] == "warn"
+    assert "degraded=[mail]" in checks_by_name["gateway:pim_summary"]["detail"]
