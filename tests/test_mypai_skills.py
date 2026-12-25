@@ -240,8 +240,6 @@ def test_mypai_skill_operational_contracts() -> None:
         "dagu_watch",
         "extract_document",
         "session:lifeos-ops",
-        "figcraft",
-        "dev-only",
         "callback.token",
         "403",
         "#/attention",
@@ -288,36 +286,15 @@ def test_mypai_skill_operational_contracts() -> None:
         )
 
 
-def test_figcraft_mcp_dev_only_confinement() -> None:
-    """figcraft MCP must be registered strictly in gemini/config/mcp_config.json with repo roots."""
-    repo_root_str = "/home/wuxxin/agent-shared/code/mypai"
+def test_mcp_configs_stay_on_canonical_four_server_spine() -> None:
+    """Both Antigravity and omp MCP configs stay strictly on the 4-server spine (no figcraft MCP)."""
     gemini_mcp = json.loads(
         (REPO_ROOT / "gemini" / "config" / "mcp_config.json").read_text(encoding="utf-8")
     )
-    servers = gemini_mcp["mcpServers"]
-    assert "figcraft" in servers, "Missing dev-only 'figcraft' MCP in gemini/config/mcp_config.json"
-    fig = servers["figcraft"]
-    assert fig["command"] == "figcraft-cli"
-    args = fig["args"]
-    assert isinstance(args, list)
-    for flag in ("mcp", "--headless"):
-        assert flag in args, f"figcraft MCP missing required flag '{flag}'"
-
-    def _flag_value(name: str) -> str:
-        assert name in args, f"figcraft MCP missing required flag '{name}'"
-        idx = args.index(name)
-        assert idx + 1 < len(args), f"figcraft MCP flag '{name}' missing value"
-        return str(args[idx + 1])
-
-    assert _flag_value("--when-closed") == "headless"
-    assert _flag_value("--automation-read-root") == repo_root_str
-    assert _flag_value("--automation-write-root") == repo_root_str
-
-    # Must NEVER leak into omp runtime MCP config
     omp_mcp = json.loads((REPO_ROOT / "omp" / "agent" / "mcp.json").read_text(encoding="utf-8"))
-    assert "figcraft" not in omp_mcp["mcpServers"], (
-        "Security violation: dev-only 'figcraft' MCP MUST NOT be registered in omp/agent/mcp.json"
-    )
+    expected = {"local-tools", "peers", "principal", "workflow"}
+    assert set(gemini_mcp["mcpServers"].keys()) == expected
+    assert "figcraft" not in omp_mcp["mcpServers"]
 
 
 def test_sandbox_ctl_skill_v2_and_gateway_contracts() -> None:

@@ -22,19 +22,6 @@
       "args": [
         "--role=admin"
       ]
-    },
-    "figcraft": {
-      "command": "figcraft-cli",
-      "args": [
-        "mcp",
-        "--headless",
-        "--when-closed",
-        "headless",
-        "--automation-read-root",
-        "/home/wuxxin/agent-shared/code/mypai",
-        "--automation-write-root",
-        "/home/wuxxin/agent-shared/code/mypai"
-      ]
     }
   }
 }
