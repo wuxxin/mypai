@@ -367,10 +367,9 @@ def _build_unified_agents(
                 or proc_env.get("MYPAI_PRINCIPAL_MODE") == "headless"
             )
             if is_headless_child:
-                for key in ("MYPAI_SESSION_NAME", "MYPAI_PRINCIPAL_SOURCE"):
-                    env_name = proc_env.get(key, "").strip()
-                    if env_name and env_name in session_agent_by_name:
-                        return session_agent_by_name[env_name]
+                env_name = proc_env.get("MYPAI_SESSION_NAME", "").strip()
+                if env_name and env_name in session_agent_by_name:
+                    return session_agent_by_name[env_name]
         # Cross-sandbox fallback: an `omp-peers` MCP stdio sidecar (no sessionFile/sessionId)
         # running in the exact CWD of an active gateway session is that session's child bridge,
         # not an interactive terminal.

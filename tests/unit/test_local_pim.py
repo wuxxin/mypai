@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -913,6 +914,8 @@ def test_himalaya_v221_starter_template_parses_as_valid_toml_and_read_only(
     tmp_path: Path,
 ) -> None:
     """Regression test (Phase 20 T4-b): starter himalaya.toml matches verified Himalaya v2.2.1."""
+    if sys.version_info < (3, 11):  # pragma: no cover - repo runs Python 3.11+
+        pytest.skip("tomllib requires Python 3.11+")
     import tomllib
 
     env, lifeos = _make_fake_env(tmp_path)

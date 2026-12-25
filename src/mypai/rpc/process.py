@@ -786,6 +786,7 @@ class OmpRpcProcess:
         env["MYPAI_CALLER_TYPE"] = "headless-harness"
         env["MYPAI_CALLER_LLM"] = "local"
         env["MYPAI_SESSION_ID"] = sid
+        env["MYPAI_SESSION_NAME"] = self.spec.name
         env["PI_RPC_EMIT_TITLE"] = "1"
 
         cwd = str(self.spec.cwd) if self.spec.cwd.is_dir() else None

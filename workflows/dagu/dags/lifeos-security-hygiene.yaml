@@ -36,8 +36,8 @@ steps:
       interval_sec: 15
     run: |
       set -euo pipefail
-      ROUTER_BASE="${LOCAL_ROUTER_BASE_URL:-http://127.0.0.1:21080/v1}"
-      if ! curl -fsS --max-time 5 "${ROUTER_BASE%/}/models" >/dev/null; then
+      ROUTER_BASE="${LOCAL_ROUTER_BASE_URL:-${consts.LOCAL_ROUTER}/v1}"
+      if ! ROUTER_BASE="${ROUTER_BASE}" bun -e 'const u = (process.env.ROUTER_BASE || "").replace(/\/$/, "") + "/models"; const r = await fetch(u, { signal: AbortSignal.timeout(5000) }); if (!r.ok) process.exit(1);'; then
         echo "secret_canary preflight failed: local-router unreachable at ${ROUTER_BASE%/}/models" >&2
         exit 1
       fi

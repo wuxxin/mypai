@@ -299,7 +299,7 @@ def test_build_unified_agents_deduplicates_gateway_session_child_omp_peers(
         if pid == 50103:
             return {
                 "MYPAI_CALLER_TYPE": "headless-harness",
-                "MYPAI_PRINCIPAL_SOURCE": "lifeos-ops",
+                "MYPAI_SESSION_NAME": "lifeos-ops",
             }
         return {}
 
