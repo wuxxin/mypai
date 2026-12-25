@@ -10,8 +10,8 @@ presence:
   messenger_silent_hours:
     enabled: false
     timezone: Europe/Berlin
-    start: "23:00"
-    end: "07:30"
+    start: "01:00"
+    end: "09:30"
   # Optional outbound messenger flood guard: engage messenger DND for dnd_minutes (z)
   # if > max_messages (x) outbound messages are sent within window_minutes (y).
   # Inactive unless all three values are set.
