@@ -14,4 +14,5 @@ steps:
     timeout_sec: 120
     run: |
       set -euo pipefail
-      python3 -m mypai.pricing check --fetch --report-gateway --gateway-url "${consts.PRINCIPAL_GATEWAY}" --json
+      PYTHONPATH="${XDG_DATA_HOME:-$HOME/.local/share}/mypai/src${PYTHONPATH:+:$PYTHONPATH}" \
+        python3 -m mypai.pricing check --fetch --report-gateway --gateway-url "${consts.PRINCIPAL_GATEWAY}" --json

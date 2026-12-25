@@ -279,6 +279,15 @@ def test_build_unified_agents_deduplicates_gateway_session_child_omp_peers(
             "title": "omp-peers",
             "sessionFile": None,
         },
+        # 5b. Reparented omp-peers sidecar (non-empty systemd --user ancestors, unreadable /proc environ)
+        {
+            "pid": 50105,
+            "project": str(lifeos_dir),
+            "cwd": str(lifeos_dir),
+            "status": "idle",
+            "title": "omp-peers",
+            "sessionFile": None,
+        },
         # 6. Genuine separate interactive terminal in the same CWD MUST remain visible!
         {
             "pid": 50999,
@@ -293,6 +302,8 @@ def test_build_unified_agents_deduplicates_gateway_session_child_omp_peers(
     def _fake_ancestors(pid: int) -> set[int]:
         if pid == 50201:
             return {50200, 1}
+        if pid == 50105:
+            return {4006, 1}
         return set()
 
     def _fake_proc_env(pid: int) -> dict[str, str]:

@@ -370,16 +370,15 @@ def _build_unified_agents(
                 env_name = proc_env.get("MYPAI_SESSION_NAME", "").strip()
                 if env_name and env_name in session_agent_by_name:
                     return session_agent_by_name[env_name]
-        # Cross-sandbox fallback: an `omp-peers` MCP stdio sidecar (no sessionFile/sessionId)
-        # running in the exact CWD of an active gateway session is that session's child bridge,
-        # not an interactive terminal.
+        # Cross-sandbox / reparented-MCP fallback: an `omp-peers` MCP stdio sidecar
+        # (no sessionFile/sessionId) running in the exact CWD of an active gateway session
+        # is that session's child bridge, not an interactive terminal — even when reparented
+        # under `systemd --user` (non-empty `ancestors`) or unable to read `/proc/<pid>/environ`.
         if (
             raw_title.lower() == "omp-peers"
             and not peer_sid
             and not peer.get("sessionFile")
             and owner_pid is None
-            and not ancestors
-            and not proc_env
         ):
             norm_cwd = _normalize_cwd(cwd)
             if norm_cwd and norm_cwd in active_session_agents_by_cwd:
