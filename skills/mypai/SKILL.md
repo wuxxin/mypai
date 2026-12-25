@@ -1,6 +1,6 @@
 ---
 name: mypai
-description: Authoritative MCP-first operational guide to manage and use MyPAI across local omp, LifeOS, and cloud Antigravity harnesses — 4-server MCP spine (principal, peers, workflow, local-tools), tool-first recipes, architecture and ports, #/sessions live views, 4-mode routing, SNI tray, Ctrl+Alt+Space dictation, daily CLIs, privacy boundaries, and Single-Source-of-Truth deployment. Use when administering MyPAI services, invoking MyPAI MCP tools or CLIs, or verifying privacy and deployment rules.
+description: Authoritative MCP-first operational guide to manage and use MyPAI across local omp, LifeOS, and cloud Antigravity harnesses — 4-server MCP spine (principal, peers, workflow, local-tools), tool-first recipes, architecture and ports, unified slash commands, #/sessions pricing & steering, #/board quick-actions, 4-mode routing, SNI tray, Ctrl+Alt+Space dictation, daily CLIs, PIM doctor/degraded UX, privacy boundaries, and SSOT deployment. Use when administering MyPAI services, invoking MyPAI MCP tools or CLIs, or verifying privacy and deployment rules.
 ---
 
 # MyPAI Operational Guide (`mypai`)
@@ -22,35 +22,33 @@ MyPAI exposes **4 core runtime stdio MCP servers**. Prefer these tools for every
 
 | Key | Binary | Count | Tools | Key Rules |
 | :--- | :--- | ---: | :--- | :--- |
-| `principal` | `principal-mcp` | 15 | `principal_inform`, `principal_request_approval`, `principal_list_approvals`, `principal_ask_question`, `principal_react`, `principal_gateway_health`, `board_list`, `board_get`, `board_create`, `board_update`, `board_action`, `board_merge`, `board_plan`, `gateway_system_upgrade`, `gateway_system_restart` | Use `principal_react` SPARSELY (triggers Signal sound). Prefer `mode: "async"` on non-blocking questions. `gateway_system_*` requires `PEERS_ROLE=admin`. |
-| `peers` | `peers-mcp` | 7 | `peers_policy`, `list_peers`, `send_peer`, `read_inbox`, `start_peer`, `abort_peer`, `stop_peer` | Live peers (`pid:*` + `session:*`) only; monotonic `PEERS_ROLE` ladder: `limited < peer < coordinator < admin`. Delegate private LifeOS/PIM work to `session:lifeos-ops` (keeps `session:principal-chat` clean). `send_peer` returns `TN-` `turn_id` (`202` on active timeout → poll `read_inbox`). |
-| `workflow` | `workflow-mcp` | 4 | `dagu_read`, `dagu_change`, `dagu_execute`, `dagu_watch` | `PEERS_ROLE` gated (`limited`: read/watch; `peer`: + non-admin named DAGs; `coordinator`/`admin`: + `inline_spec`/`dagu_change`; `add_worker`/`upgrade`: `admin`). Cloud privacy guard blocks `lifeos=true`, local workers/queues, and private paths. Disabled when `AGY_EPHEMERAL=1`. ALWAYS preview `dagu_change` first (`mode: "preview"`). Use `dagu_watch` instead of polling `dagu_read`. |
-| `local-tools` | `local-tools-mcp` | 6 | `list_media_models`, `transcribe_audio`, `speak_text`, `embed_text`, `generate_image`, `extract_document` | `:21080` media aliases (`stt`, `tts`, `embedding`, `image`) + local `xberg` PDF/Office/archive/OCR extraction. ONLY MCP server allowed for ephemeral/workflow workers (`--only-mcp=local-tools`). |
-
-> **Optional dev-only MCP (`figcraft`):** Registered strictly in `gemini/config/mcp_config.json` (Antigravity dev/cloud harness ONLY — NEVER in `omp/agent/mcp.json` or ephemeral workers). Runs `figcraft-cli mcp --headless --when-closed headless` confined via `--automation-read-root` and `--automation-write-root` to `/home/wuxxin/agent-shared/code/mypai`. It is outside the 4 core runtime MyPAI MCP servers.
+| `principal` | `principal-mcp` | 15 | `principal_inform`, `principal_request_approval`, `principal_list_approvals`, `principal_ask_question`, `principal_react`, `principal_gateway_health`, `board_list`, `board_get`, `board_create`, `board_update`, `board_action`, `board_merge`, `board_plan`, `gateway_system_upgrade`, `gateway_system_restart` | `metadata` & `action_hash` supported on ask/approval; `Literal` enums on `board_list.status`, `board_action.action`, and `gateway_system_*.target`; `ToolError` on invalid `principal_inform`. Use `principal_react` SPARSELY (Signal sound). `gateway_system_*` requires `PEERS_ROLE=admin`. |
+| `peers` | `peers-mcp` | 7 | `peers_policy`, `list_peers`, `send_peer`, `read_inbox`, `start_peer`, `abort_peer`, `stop_peer` | Live peers (`pid:*` + `session:*`) only; `list_peers` deduplicates gateway-managed `session:*` child `omp` rows; `send_peer` defaults to `mode="prompt"`. Delegate private LifeOS/PIM work to `session:lifeos-ops` (keeps `session:principal-chat` clean). |
+| `workflow` | `workflow-mcp` | 4 | `dagu_read`, `dagu_change`, `dagu_execute`, `dagu_watch` | `PEERS_ROLE` gated. `dagu_read(target="runs")` forbids top-level `name` and rejects `perPage`. Canonical spec field: `spec` / `inline_spec`. Cloud privacy guard blocks `lifeos=true`, local workers/queues, and private paths. Disabled when `AGY_EPHEMERAL=1`. ALWAYS preview `dagu_change` first (`mode: "preview"`). |
+| `local-tools` | `local-tools-mcp` | 6 | `list_media_models`, `transcribe_audio`, `speak_text`, `embed_text`, `generate_image`, `extract_document` | `:21080` media aliases (`stt`, `tts`, `embedding`, `image`) + local `xberg` extraction (clean non-HTTP error formatting). Numeric/Literal schema constraints on `speak_text`, `generate_image`, `extract_document`. ONLY MCP server allowed for ephemeral/workflow workers (`--only-mcp=local-tools`). |
 
 ### Tool-First Recipes
 
-- **Work Board (`principal` → `board_*`):**
-  - Inspect & triage: `board_list(column=...)`, `board_get(card_id="WK-...")`, `board_plan(card_id="WK-...")`.
+- **Work Board (`principal` -> `board_*`):**
+  - Inspect & triage: `board_list(status=...)`, `board_get(card_id="WK-...")`, `board_plan(card_id="WK-...")`.
   - Create & refine: `board_create(title=..., summary=...)`, `board_update(card_id=..., ...)`, `board_merge(source_id=..., target_id=...)`.
   - Lifecycle transitions: `board_action(card_id="WK-...", action="promote"|"approve_plan"|"request_changes"|"replan"|"ship"|"park"|"resume"|"privacy_scope", ...)`.
-- **Host Upgrades & Restarts (`principal` → `gateway_system_*`, `PEERS_ROLE=admin`):**
-  - Deploy repo/manifest changes: `gateway_system_upgrade(target="mypai")` (`mypai | signal | syncthing | local-inference | all`). Triggers host preflight + SHA-256 `preflight_digest` + `HIGH-RISK` principal approval → detached `scriptcopy` → `sandbox-ctl install` → restart.
+- **Host Upgrades & Restarts (`principal` -> `gateway_system_*`, `PEERS_ROLE=admin`):**
+  - Deploy repo/manifest changes: `gateway_system_upgrade(target="mypai")` (`mypai | signal | syncthing | local-inference | all`). Triggers host preflight + SHA-256 `preflight_digest` + `HIGH-RISK` principal approval -> detached `scriptcopy` -> `sandbox-ctl install` -> restart.
   - Restart an allowlisted unit: `gateway_system_restart(target="mypai-gateway.service")`.
-- **Human I/O (`principal` → `principal_*`):**
+- **Human I/O (`principal` -> `principal_*`):**
   - Health probe: `principal_gateway_health()`.
   - Inform / Ask / Approve: `principal_inform(...)`, `principal_ask_question(..., mode="async")`, `principal_request_approval(...)`, `principal_list_approvals(status="pending")`.
-- **Dagu Workflows (`workflow` → `dagu_*`):**
-  - Inspect DAGs or runs: `dagu_read(target="dags")` or `dagu_read(target="runs", name="<dag>")`.
-  - Modify safely: `dagu_change(type="upsert_dag", mode="preview", name="...", spec="...")` → inspect diff → re-run with `mode: "apply"`.
-  - Run & await: `dagu_execute(action="start", name="<dag>", wait=false)` → `dagu_watch(target="run", name="<dag>", dagRunId="<id>", waitTimeoutSeconds=60)`.
+- **Dagu Workflows (`workflow` -> `dagu_*`):**
+  - Inspect DAGs or runs: `dagu_read(target="dags")` or `dagu_read(target="runs")` (do NOT pass `name` or `perPage` on `target="runs"`).
+  - Modify safely: `dagu_change(type="upsert_dag", mode="preview", name="...", spec="...")` -> inspect diff -> re-run with `mode: "apply"`.
+  - Run & await: `dagu_execute(action="start", name="<dag>", wait=false)` -> `dagu_watch(target="run", name="<dag>", dagRunId="<id>", waitTimeoutSeconds=60)`.
 - **Local Media & Documents (`local-tools`):**
   - Discover models: `list_media_models()`.
   - Audio / embeddings / image / docs: `transcribe_audio(...)`, `speak_text(...)`, `embed_text(...)`, `generate_image(...)`, `extract_document(...)`.
-- **Private LifeOS/PIM Delegation (`peers` → `session:lifeos-ops`):**
+- **Private LifeOS/PIM Delegation (`peers` -> `session:lifeos-ops`):**
   - Discover live peers: `list_peers()`.
-  - Send scoped request: `send_peer(target="session:lifeos-ops", message="...")` → if `202` timeout returns `TN-...`, fetch result later via `read_inbox(...)`. Keep `session:principal-chat` reserved for human conversation.
+  - Send scoped request: `send_peer(target="session:lifeos-ops", message="...", mode="prompt")` -> if `202` timeout returns `TN-...`, fetch result later via `read_inbox(...)`. Keep `session:principal-chat` reserved for human conversation.
 
 ---
 
@@ -62,50 +60,37 @@ All local services bind loopback `127.0.0.1`. For Signal/Desktop links, ALWAYS u
 
 | Port | Service / Unit | Role |
 | ---: | :--- | :--- |
-| `22085` | `mypai-gateway.service` (`mypai-io.slice`) | Principal Gateway: GNOME/Signal/WebUI I/O, `/ui` SPA (`#/attention` unified inbox, `#/sessions` full-width Sessions & Telemetry, `#/board`, `#/chat`, `#/pim`), `/dagu/` proxy, `HostDrawer`, Work Board, unified Turn Telemetry, named sessions (`principal-chat`, `lifeos-ops`) |
-| `21080` | `local-router.service` (`local-inference.slice`) | Unified OpenAI-compatible router: chat/vision, embeddings, FIM, STT/TTS, `/v1/audio/dictations`, `X-MyPAI-Call-Id` linkage, `/v1/usage/{requests,audit}`, `/v1/events` SSE, `WS /v1/realtime`, hierarchical `model → |_ agent` `/ui` |
-| `20080` | `local-chat-strata.service` | Resident dGPU MoE (`qwen3.8-flash-next`, `concurrency=1`, S3 sleep `SIGUSR1`) |
-| `20081` | `local-tiny.service` | iGPU `Vulkan0` utility/judge (`nanbeige4.3-3b`, `reasoning_budget=0` default, `chat.summary_model`, `intake-local`) |
-| `20082` | `local-embedding.service` | iGPU `Vulkan0` `qwen3-embedding` (1024-dim) |
-| `20083` | `local-fim.service` | iGPU `Vulkan0` `qwen2.5-coder-fim` (Zed FIM) |
-| `20090` | `local-stt.service` | CPU `sherpa-onnx` `parakeet-tdt-0.6b-v3-int8` (`whisper-1`) |
-| `20095` | `local-tts.service` | CPU `kokoro-onnx` (`kokoro`: DE `df_victoria`, EN `af_heart`) |
-| `22080` | `mypai-dagu.service` + `-local` / `-cron` | Dagu `v2.31.1` (`/dagu`, `/dagu/mcp`, gRPC `:50055`), 7 queues (`cron-local`, `intake-local`, `exec-local`, `plan-cloud`, `build-cloud`, `verify-cloud`, `ship-serial`), 21 DAGs (incl. `hitl-smoke` + 8 Work Board stage DAGs) |
-| `31337` | `mypai-pulse.service` (`mypai-core.slice`) | LifeOS hooks & observability HTTP server only (all cron clocks run in Dagu) |
-| `20888` | `mypai-signal-cli.service` (`signal.yml`) | Pure Signal JSON-RPC + SSE daemon |
-| `8384` / `22000` | `syncthing.service` (`syncthing.yml`) | P2P sync (`~/device/inbox` watched by Gateway) |
-| `5432` | PostgreSQL 18 (`mypai_gateway`) | Durable Gateway DB (`pgvector` + `pgroonga`; `principal_turn_telemetry` single turn store) |
+| `22085` | `mypai-gateway.service` (`mypai-io.slice`) | Principal Gateway: GNOME/Signal/WebUI I/O, `/ui` SPA (`#/attention`, `#/sessions` with `Estimated API Price` + `"Steer…"`, `#/board` search/quick-actions/reorder, fullscreen `#/chat` + `/` autocomplete, `#/pim` degraded banners), unified `slash_commands.py` (`GET /{v1,ui}/chat/commands`), `/dagu/` proxy, `HostDrawer`, Work Board, Turn Telemetry + `config/pricing.yml` |
+| `21080` | `local-router.service` (`local-inference.slice`) | OpenAI-compatible router: chat/vision, embeddings, FIM, STT/TTS, `/v1/audio/dictations`, `X-MyPAI-Call-Id` / `X-MyPAI-Parent-Call-Id`, SSOT `config/pricing.yml`, `/v1/usage/{requests,audit}`, `/v1/events` SSE, `WS /v1/realtime` |
+| `20080` | `local-chat-strata.service` | Resident dGPU MoE (`chat`, Strata `v0.2.36.1`, `concurrency=1`, S3 sleep `SIGUSR1`) |
+| `20081` | `local-tiny.service` | iGPU `Vulkan0` `tiny` (`reasoning_budget=0`, lightweight hooks `PromptProcessing`/`MicroIntegrity`, `chat.summary_model`, `intake-local`) |
+| `20082` | `local-embedding.service` | iGPU `Vulkan0` `embedding` (1024-dim) |
+| `20083` | `local-fim.service` | iGPU `Vulkan0` `fim` (Zed FIM) |
+| `20090` | `local-stt.service` | CPU `sherpa-onnx` `stt` (`parakeet-tdt-0.6b-v3-int8`) |
+| `20095` | `local-tts.service` | CPU `kokoro-onnx` `tts` (DE `df_victoria`, EN `af_heart`) |
+| `22080` | `mypai-dagu.service` + `-local` / `-cron` | Dagu `v2.31.1` (`/dagu`, `/dagu/mcp`, gRPC `:50055`), 7 queues (`cron-local`, `intake-local`, `exec-local`, `plan-cloud`, `build-cloud`, `verify-cloud`, `ship-serial`), **23 canonical DAGs** (incl. `pricing-check`, `morning-brief`, `evening-review`, `pim-sync-local`, `hitl-smoke`, 8 Work Board stage DAGs) |
+| `31337` | `mypai-pulse.service` (`mypai-core.slice`) | LifeOS HTTP guard hooks (`/hooks/*`) & observability server only |
+| `20888` | `mypai-signal-cli.service` (`signal.yml`) | Signal JSON-RPC + SSE daemon |
+| `8384` / `22000` | `syncthing.service` (`syncthing.yml`) | P2P sync (`~/device/inbox`) |
+| `5432` | PostgreSQL 18 (`mypai_gateway`) | Durable Gateway DB (`pgvector` + `pgroonga`; `principal_turn_telemetry`) |
 
-Host helpers (unsandboxed, zero keyring access): `mypai-desktop-bridge` (`desktop-bridge.sock` + `0600` `callback.token` → `mypai-gateway` only; hosts SNI symbolic tray, XDG `GlobalShortcuts`, and `Ctrl + Alt + Space` dictation) and `mypai-dbus-secrets-proxy` (`dbus-secrets.sock` → `mypai-dagu` & `headless-agy` only).
+Host helpers (unsandboxed, zero keyring access): `mypai-desktop-bridge` (`desktop-bridge.sock` + `0600` `callback.token` -> `mypai-gateway` only; SNI tray, XDG `GlobalShortcuts`, `Ctrl+Alt+Space` dictation) and `mypai-dbus-secrets-proxy` (`dbus-secrets.sock` -> `mypai-dagu` & `headless-agy` only).
 
 ### Auth & Privacy Boundaries (Fail-Closed)
 
 - **Public:** `GET /health`.
-- **Bearer (`Authorization: Bearer $PRINCIPAL_GATEWAY_TOKEN`):** Standard `/v1/*` and `/internal/board/*` routes.
-- **UI Session Cookie + `X-CSRF-Token` + Same-Origin:** `/ui/*` and `/dagu/*` (Bearer receives `401`).
-- **Cookie-only strictly read-only live views:** `GET /ui/sessions/live/dagu/{dag_name}/{run_id}`, `GET /ui/sessions/live/rpc/{session_name}` (SSE `"session_live"`, `redact_trace_preview()` scrubbed, zero mutate/abort controls), and `GET /ui/telemetry/turns/{call_id}/requests`. Bearer tokens receive `401`/`403` — `session:lifeos-ops` live traces NEVER cross `/v1/*`.
+- **Bearer (`Authorization: Bearer $PRINCIPAL_GATEWAY_TOKEN`):** Standard `/v1/*` routes (`GET /v1/chat/commands`, `GET /v1/pim/summary` non-PII incl. `degraded`/`error_sources`, `GET /v1/biofeedback/summary`).
+- **UI Session Cookie + `X-CSRF-Token` + Same-Origin:** `/ui/*` (`POST /ui/sessions/steer`, `POST /ui/board/reorder`, `GET /ui/chat/commands`) and `/dagu/*`. Bearer receives `401`.
+- **Cookie-only strictly read-only live views:** `GET /ui/sessions/live/dagu/{dag_name}/{run_id}`, `GET /ui/sessions/live/rpc/{session_name}` (`read_only: true`, zero mutate controls), `GET /ui/telemetry/turns/{call_id}/requests`, and `GET /ui/telemetry/summary` (returns `cost_usd`, `api_equiv_usd`, `pricing_meta`).
 - **Bridge-only (`callback.token`):** Host bridge callbacks (`/v1/approvals/{id}/resolve`, `/v1/asks/{id}/answer`, `/v1/presence/{desktop,mobile}`, `/v1/desktop/dismissed`, `/v1/ui/tickets`).
 - **Kernel mount boundary:** `~/agent-private/lifeos` (`USER/`, `MEMORY/`, `PIM/`, `private_required` `WORK/<id>/`) is mounted ONLY in `local-lifeos`, `mypai-gateway`, `mypai-pulse`, `mypai-dagu-local`, and `mypai-dagu-cron` — NEVER in `antigravity-gui`, `headless-agy`, or `mypai-dagu`.
 
-### WebUI Surfaces, 4-Mode Routing, SNI Tray & Wayland Shortcuts
+### Unified Slash Commands, WebUI, 4-Mode Routing & Shortcuts
 
-- **WebUI (`http://127.0.0.1:22085/ui`):**
-  - `#/attention` — Unified Principal Inbox (pinned urgent/actionable decisions with grouped correlated informs, `New Information` feed, collapsed bottom Audit & Decision Log drawer).
-  - `#/sessions` — Full-width Sessions & Telemetry (active agents, **last 5 finished agents**, aligned Flat/Call-Tree turn table backed by `principal_turn_telemetry`, `local-router` drill-down, cookie-only read-only live viewers).
-  - `#/board`, `#/chat` (dockable `Split | Merged` live trace + A2UI widgets), `#/pim`, and slide-over `HostDrawer` (`Inference` compact `Model → Agent` mirror, `Processes`, `Devices`, `System Ops`).
-- **4-Mode Routing (`auto | desktop | mobile | dnd`):** Persisted in Gateway state via `POST /v1/presence/routing` and `POST /ui/presence/routing` (`POST /{v1,ui}/presence/dnd` delegates cleanly).
-  - `auto`: sticky desktop/messenger presence, AFK/lock & silent hours.
-  - `desktop`: force desktop channel (urgent fallback if bridge offline).
-  - `mobile`: force Signal even when seated at desktop.
-  - `dnd`: suppress normal alerts across both channels (urgent-only rules preserved).
-- **Native SNI Symbolic Tray (`mypai-desktop-bridge`):** Freedesktop `org.kde.StatusNotifierItem` + `com.canonical.dbusmenu` monochrome symbolic icon (`idle`, `attention_pending`, `urgent`, `dnd`, `recording`) with radio routing switcher and quick launchers. GNOME notifications omit inference model labels.
-- **Left-Hand German QWERTZ Shortcuts (XDG `GlobalShortcuts` + `mypai-hotkey-setup` fallback):**
-  - `Left Super + Left Shift + A` → `mypai-attention` (native GTK4 Quick-Attention Queue)
-  - `Left Super + Left Shift + S` → `mypai-capture` (interactive portal screenshot)
-  - `Left Super + Left Shift + W` → `#/board`
-  - `Left Super + Left Shift + D` → `#/chat`
-  - `Left Super + Left Shift + X` → `#/sessions`
-  - `Ctrl + Alt + Space` → Toggle dictation: pauses playing MPRIS media & mutes PipeWire sink (restored in `finally:`), records `16kHz` WAV in `0700` `$XDG_RUNTIME_DIR/mypai/dictation/` (unlinked in `finally:`), posts to `/v1/audio/dictations`, runs `wl-copy` + XDG `RemoteDesktop` single `Ctrl+V` (clipboard fallback if ungranted).
+- **Unified Slash Commands (`GET /{v1,ui}/chat/commands`, shared across Signal, `#/chat`, and streaming TTY `bin/principal-chat`):** `/help`, `/status`, `/mode` (`/dnd`), `/new`, `/close`, `/abort` (`/stop`), `/queue`, `/approvals`, `/ok` (`/approve`), `/no` (`/deny`), `/board`, `/ps`, `/steer`, `/run` (`/workflow`, `/workflows`), `/system` (`HIGH-RISK` approval-gated).
+- **WebUI (`http://127.0.0.1:22085/ui`):** `#/attention`, `#/sessions` (`Estimated API Price` KPI + `hook:*` Call Tree + `"Steer…"` popover), `#/board` (search/sort/collapse/inline quick actions/`↑`/`↓` reorder), `#/chat` (fullscreen focus mode + `/` autocomplete + dockable live trace), `#/pim` (degraded banners & read-only agenda/mail), `#/bio`, and `HostDrawer`.
+- **4-Mode Routing (`auto | desktop | mobile | dnd`):** Persisted via `POST /{v1,ui}/presence/routing` and synced live with the native SNI symbolic tray icon.
+- **Left-Hand German QWERTZ Shortcuts:** `Super+Shift+{A,S,W,D,X,Y}` -> `mypai-attention`, `mypai-capture`, `#/board`, `#/chat`, `#/sessions`, `(Bio)-Feedback`; `Ctrl+Alt+Space` -> toggle dictation.
 
 ### Raw HTTP API Reference (On-Demand)
 
@@ -113,34 +98,31 @@ For full `/v1/*` and `/ui/*` curl recipes, endpoint inventories, allowlisted res
 
 ### Daily & Workflow CLIs
 
-- **LLM & agent runners:**
-  - `llm-call --local|--cloud [--role chat|fast|tiny] [--json-schema ...] [--image ...]` — stateless single-turn (`--local` calls `:21080` directly, zero `omp` startup).
-  - `omp-call --local|--cloud [--lifeos] [--ephemeral|--workflow|--rpc|--rpc-ui]` — `--cloud --lifeos` is hard-rejected; `--only-mcp=` (empty) loads ALL MCPs, so pass `--only-mcp=local-tools` or `--no-tools`.
-  - `agy-call [--probe] [--probe-timeout SEC] [--ephemeral|--workflow]` — sets `AGY_EPHEMERAL=1` and `--disable-slash-commands`; place options BEFORE `-p "<prompt>"`.
-- **Media, models & local PIM:**
-  - `local-media {transcribe,dictate,briefing,speak,embed,image,extract,models}` — CLI counterpart to `local-tools-mcp`.
-  - `local-pim {status,snapshot,cal,mail,contacts,sync,recap}` — strictly read-only local PIM CLI (`recap` emits deterministic 0-LLM recaps).
-  - `local-download active-models [--dry-run]` — SSOT fetcher for active models from `local-inference.yml`.
-- **Principal & workflow I/O:**
-  - `mypai-gateway --config ~/.config/mypai/gateway.yml` — Principal Gateway daemon.
-  - `principal-{inform,approval,ask} [--from-dagu --step NAME]` — unified I/O CLIs (`--from-dagu` attaches Dagu provenance and `dagu://` callbacks).
-  - `principal-chat [--once "..." | --history N]` — terminal REPL.
-  - `board-stage {authorize,complete,intake,plan,build,verify-deterministic,verify-audit,ship,list-ideas}` — Work Board stage CLI.
-- **Host desktop & ops utilities:**
-  - `mypai-attention` — native GTK4/Libadwaita Quick-Attention Queue.
-  - `mypai-capture [--out <path> | --upload]` — host-only GNOME Portal screenshot (exits `3` inside sandboxes).
-  - `mypai-hotkey-setup` — `gsettings` fallback registrar for the left-hand QWERTZ shortcut map.
-  - `mypai-ui-open` — opens `:22085/ui` via 30s single-use desktop ticket.
-  - `signal-ctl {test,status,logs,accounts,link}` — Signal daemon helper.
-- **Interactive `agy` lifecycle & telemetry:** `agy-hook` (`gemini/config/hooks.json` `SessionStart` / `PreInvocation` / `Stop` hooks) tracks active interactive runs and sums numeric `PLANNER_RESPONSE` token counters from local `transcript.jsonl`, upserting `CL-<conversation_id>` to `:22085/v1/telemetry/turns` (zero prompt/text reads; skips `AGY_EPHEMERAL=1`; fail-silent).
+- **LLM & agent runners:** `llm-call --local|--cloud [--role chat|tiny] [--json-schema ...]`, `omp-call --local|--cloud [--lifeos] [--ephemeral|--workflow|--rpc|--rpc-ui]` (`--cloud --lifeos` hard-rejected), `agy-call [--probe] [--ephemeral|--workflow]` (`stream-json` + `transcript.jsonl` model/token backfill).
+- **Media, models, pricing & local PIM:** `local-media {transcribe,dictate,briefing,speak,embed,image,extract,models}`, `python3 -m mypai.pricing check [--fetch] [--report-gateway]`, `local-pim {init-templates,doctor,status,sync [--skip-missing-secrets],snapshot [--sync-error],recap [--no-refresh],cal,mail,contacts}`, `local-download active-models [--dry-run]`.
+- **Principal & workflow I/O:** `mypai-gateway`, `principal-{inform,approval,ask} [--from-dagu --step NAME]`, `principal-chat` (streaming SSE TTY client with `readline` `/` completion), `board-stage {authorize,complete,intake,plan,build,verify-deterministic,verify-audit,ship,list-ideas,dedup-ideas}`.
+- **Host desktop & ops:** `mypai-attention`, `mypai-capture`, `mypai-feedback`, `mypai-hotkey-setup`, `mypai-ui-open`, `signal-ctl {test,status,logs,accounts,link}`.
+- **Interactive `agy` telemetry (`agy-hook`):** `SessionStart` / `PreInvocation` / `Stop` numeric-only `PLANNER_RESPONSE` token counters to `:22085/v1/telemetry/turns` (skips `AGY_EPHEMERAL=1`).
+
+### Consolidated Documentation Map
+
+- `docs/user-guide.md` — Daily user-first guide
+- `docs/architecture.md` — System pillars & trust boundaries
+- `docs/gateway-and-board.md` — Principal Gateway, Work Board, slash commands & HTTP API
+- `docs/mcp-and-tiers.md` — 4-server MCP spine & execution tiers
+- `docs/inference.md` — Local inference stack & SSOT `config/pricing.yml`
+- `docs/runtime-and-lifeos.md` — `omp` runtime, extensions (`OmpHooksBridge`, `SkillCatalogExtension`, `PrincipalIoExtension`) & LifeOS runbook
+- `docs/sandbox-and-topology.md` — `sandbox-ctl` v2, 4 manifests, Dagu 23 DAGs, ports, upgrade flow & Installed-Files SSOT map
+- `docs/operations.md` — Cumulative Phases 0–20 E2E battery, PIM activation/`doctor` guide & troubleshooting
+- `docs/naming-and-contracts.md` — Authoritative SSOT contract tables
 
 ### Skill Placement & Related Skills
 
 - **Skill placement:** Shared harness-neutral skills live in `skills/` (deployed to both `~/.omp/agent/skills/` and `~/.gemini/config/skills/`). Private/local-only skills (`local-pim`, `chat-history-recall`) MUST stay strictly in `omp/agent/skills/`.
-- **Related skills:** Load `skill://sandbox-ctl` for `SANDBOX_CAPS`, v2 manifest structure, resource limits, and KeePassXC `kpxc://` / `?kpxc://` secrets.
+- **Related skills:** Load `skill://sandbox-ctl` for `SANDBOX_CAPS`, v2 manifest structure, resource limits, and KeePassXC `kpxc://` secrets.
 
 <critical>
-- Prefer the 4 core runtime MCP servers (`principal`, `peers`, `workflow`, `local-tools`) before shell/HTTP; `figcraft` is strictly Antigravity dev-only.
+- Prefer the 4 core runtime MCP servers (`principal`, `peers`, `workflow`, `local-tools`) before shell/HTTP.
 - Edit repo files as SSOT; deploy via `gateway_system_upgrade` (`PEERS_ROLE=admin`), NEVER manual host commands when Gateway is reachable.
 - NEVER pull raw secrets, `MoodProtocol.md`, or bulk `~/agent-private/lifeos` / `PIM/` contents into cloud harnesses or tracked files; delegate local-only work to `session:lifeos-ops` via `peers-mcp`.
 </critical>
