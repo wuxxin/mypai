@@ -16,6 +16,7 @@ import type {
   BoardRiskLevel,
   BoardRunResponse,
   BoardStageRoutes,
+  ChatCommandsResponse,
   ChatTurnPostResponse,
   ChatTurnsResponse,
   DeviceActionRequest,
@@ -25,6 +26,8 @@ import type {
   RoutingMode,
   SessionLiveDaguResponse,
   SessionLiveRpcResponse,
+  SessionSteerRequest,
+  SessionSteerResponse,
   TelemetrySummaryRange,
   TelemetrySummaryResponse,
   TurnRouterRequestsResponse,
@@ -359,6 +362,18 @@ export function updateBoardPrivacyScope(
   );
 }
 
+export function reorderBoardCards(
+  orderedIds: string[],
+  opts?: Pick<ApiFetchOptions, 'fetchImpl' | 'redirectOn401'>,
+): Promise<{ ok: boolean; cards: BoardCard[] }> {
+  return apiFetch<{ ok: boolean; cards: BoardCard[] }>('/ui/board/reorder', {
+    method: 'POST',
+    body: { ordered_ids: orderedIds },
+    fetchImpl: opts?.fetchImpl,
+    redirectOn401: opts?.redirectOn401,
+  });
+}
+
 export function fetchValidityCalibration(): Promise<ValidityCalibrationResponse> {
   return apiFetch<ValidityCalibrationResponse>('/ui/board/validity-calibration');
 }
@@ -436,6 +451,32 @@ export function mergeBoardCard(
       redirectOn401: opts?.redirectOn401,
     },
   );
+}
+
+export function fetchChatCommands(
+  opts?: Pick<ApiFetchOptions, 'fetchImpl' | 'redirectOn401'>,
+): Promise<ChatCommandsResponse> {
+  return apiFetch<ChatCommandsResponse>('/ui/chat/commands', {
+    method: 'GET',
+    fetchImpl: opts?.fetchImpl,
+    redirectOn401: opts?.redirectOn401,
+  });
+}
+
+export function steerSession(
+  req: SessionSteerRequest,
+  opts?: Pick<ApiFetchOptions, 'fetchImpl' | 'redirectOn401'>,
+): Promise<SessionSteerResponse> {
+  return apiFetch<SessionSteerResponse>('/ui/sessions/steer', {
+    method: 'POST',
+    body: {
+      target: req.target,
+      message: req.message,
+      mode: req.mode,
+    },
+    fetchImpl: opts?.fetchImpl,
+    redirectOn401: opts?.redirectOn401,
+  });
 }
 
 export function fetchChatTurns(opts?: {

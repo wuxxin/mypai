@@ -418,6 +418,9 @@ export interface ChatTurn {
   content: string;
   created_at: string | null;
   attachments: Array<AttachmentRecord | string>;
+  kind?: string | null;
+  slash_command?: string | null;
+  metadata?: Record<string, unknown> | null;
   optimistic?: boolean;
   streaming?: boolean;
 }
@@ -435,7 +438,38 @@ export interface ChatTurnPostResponse {
   reply?: string;
   session_id?: string | null;
   source_channel?: string;
+  kind?: string | null;
+  slash_command?: string | null;
+  metadata?: Record<string, unknown> | null;
   attachments?: Array<AttachmentRecord | string>;
+}
+
+export interface SlashCommandSpec {
+  name: string;
+  aliases: string[];
+  usage: string;
+  summary: string;
+  category: string;
+  surfaces: string[];
+}
+
+export interface ChatCommandsResponse {
+  commands: SlashCommandSpec[];
+}
+
+export type SessionSteerMode = 'steer' | 'follow_up';
+
+export interface SessionSteerRequest {
+  target: string;
+  message: string;
+  mode: SessionSteerMode;
+}
+
+export interface SessionSteerResponse {
+  ok: boolean;
+  target: string;
+  mode: string;
+  detail: string;
 }
 
 export interface PimCalendarEvent {
@@ -465,6 +499,7 @@ export interface PimMailEnvelope {
 export interface PimUiSnapshotResponse {
   configured: boolean;
   stale: boolean;
+  degraded?: boolean;
   generated_at: string | null;
   in_meeting: boolean;
   active_event: PimCalendarEvent | null;
@@ -623,6 +658,7 @@ export interface NormalizedTurn {
   tool_calls: number | null;
   duration_ms: number | null;
   cost_usd?: number | null;
+  api_equiv_usd?: number | null;
   error_summary: string | null;
   started_at: string | null;
   finished_at?: string | null;
@@ -641,6 +677,7 @@ export interface FinishedAgentSummary {
   finished_at: string | null;
   total_tokens: number | null;
   cost_usd: number | null;
+  api_equiv_usd?: number | null;
   call_id: string | null;
 }
 
@@ -1147,6 +1184,13 @@ export interface BioFeedbackCheckinResponse {
 export type TelemetrySummaryRange = '24h' | '7d' | '30d';
 export type TelemetryBucketLevel = 'harness' | 'model' | 'agent';
 
+export interface TelemetryPricingMeta {
+  updated_at: string | null;
+  stale: boolean;
+  stale_after_days: number;
+  unmapped_models: string[];
+}
+
 export interface TelemetryUsageBucket {
   key: string;
   label: string;
@@ -1158,8 +1202,19 @@ export interface TelemetryUsageBucket {
   output_tokens: number;
   total_tokens: number;
   cost_usd: number;
+  api_equiv_usd?: number;
   avg_duration_ms: number | null;
   children: TelemetryUsageBucket[];
+}
+
+export interface TelemetryTotalsSummary {
+  cost_usd?: number;
+  api_equiv_usd?: number;
+  turns?: number;
+  input_tokens?: number;
+  cached_input_tokens?: number;
+  output_tokens?: number;
+  total_tokens?: number;
 }
 
 export interface TelemetrySummaryResponse {
@@ -1173,9 +1228,16 @@ export interface TelemetrySummaryResponse {
   output_tokens: number;
   total_tokens: number;
   cost_usd: number;
+  api_equiv_usd?: number;
   avg_duration_ms: number | null;
   local_turn_ratio: number;
   buckets: TelemetryUsageBucket[];
+  totals?: TelemetryTotalsSummary;
+  by_lane?: TelemetryUsageBucket[];
+  by_harness?: TelemetryUsageBucket[];
+  by_model?: TelemetryUsageBucket[];
+  by_agent?: TelemetryUsageBucket[];
+  pricing_meta?: TelemetryPricingMeta;
 }
 
 export interface BoardDedupAskMetadata {

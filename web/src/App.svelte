@@ -13,6 +13,7 @@
   import { appStore } from './lib/store.svelte';
 
   let stopClock: (() => void) | null = null;
+  const isChatFullscreen = $derived(appStore.activeView === 'chat' && appStore.chatFullscreen);
 
   onMount(() => {
     stopClock = clockStore.start();
@@ -60,10 +61,20 @@
     </div>
   </main>
 {:else}
-  <div class="min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
-    <HeaderBar />
+  <div
+    class="bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100 {isChatFullscreen
+      ? 'h-[100dvh] overflow-hidden'
+      : 'min-h-screen'}"
+  >
+    {#if !isChatFullscreen}
+      <HeaderBar />
+    {/if}
 
-    <main class="mx-auto max-w-[1600px] px-3 py-4 sm:px-5 sm:py-5">
+    <main
+      class={isChatFullscreen
+        ? 'h-[100dvh] w-full overflow-hidden p-0'
+        : 'mx-auto max-w-[1600px] px-3 py-4 sm:px-5 sm:py-5'}
+    >
       {#if appStore.activeView === 'attention'}
         <AttentionView />
       {:else if appStore.activeView === 'board'}
@@ -77,8 +88,10 @@
       {/if}
     </main>
 
-    <HostDrawer />
-    <PlanPreviewModal />
+    {#if !isChatFullscreen}
+      <HostDrawer />
+      <PlanPreviewModal />
+    {/if}
     <ToastContainer />
   </div>
 {/if}

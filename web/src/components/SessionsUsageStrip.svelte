@@ -5,7 +5,6 @@
     TELEMETRY_SUMMARY_RANGES,
     flattenTelemetryBuckets,
     formatCacheHitRate,
-    formatLocalRatioPct,
     formatSuccessRatePct,
   } from '../lib/telemetry';
   import type {
@@ -69,26 +68,68 @@
 
   const activeRange = $derived(summary?.range ?? range);
   const retentionDays = $derived(summary?.retention_days ?? 30);
-  const totalTokens = $derived(summary?.total_tokens ?? 0);
-  const inputTokens = $derived(summary?.input_tokens ?? 0);
-  const cachedTokens = $derived(summary?.cached_input_tokens ?? 0);
-  const outputTokens = $derived(summary?.output_tokens ?? 0);
-  const turns = $derived(summary?.turns ?? 0);
+  const totalTokens = $derived(summary?.total_tokens ?? summary?.totals?.total_tokens ?? 0);
+  const inputTokens = $derived(summary?.input_tokens ?? summary?.totals?.input_tokens ?? 0);
+  const cachedTokens = $derived(summary?.cached_input_tokens ?? summary?.totals?.cached_input_tokens ?? 0);
+  const outputTokens = $derived(summary?.output_tokens ?? summary?.totals?.output_tokens ?? 0);
+  const turns = $derived(summary?.turns ?? summary?.totals?.turns ?? 0);
   const successTurns = $derived(summary?.success_turns ?? 0);
-  const costUsd = $derived(summary?.cost_usd ?? 0);
+  const costUsd = $derived(summary?.cost_usd ?? summary?.totals?.cost_usd ?? 0);
+  const apiEquivUsd = $derived(summary?.api_equiv_usd ?? summary?.totals?.api_equiv_usd ?? null);
+  const pricingMeta = $derived(summary?.pricing_meta ?? null);
+  const unmappedModels = $derived(pricingMeta?.unmapped_models ?? []);
+  const showPricingWarning = $derived(
+    Boolean(pricingMeta && (pricingMeta.stale || unmappedModels.length > 0)),
+  );
   const avgDurationMs = $derived(summary?.avg_duration_ms ?? null);
-  const localRatio = $derived(summary?.local_turn_ratio ?? 0);
+
+  const cloudApiEquiv = $derived.by(() => {
+    const laneList = summary?.by_lane;
+    if (Array.isArray(laneList) && laneList.length > 0) {
+      const cloud = laneList.find((b) => String(b.lane ?? b.key).toLowerCase() === 'cloud');
+      if (typeof cloud?.api_equiv_usd === 'number') return cloud.api_equiv_usd;
+    }
+    let sum = 0;
+    let found = false;
+    for (const b of summary?.buckets ?? []) {
+      if (b.lane === 'cloud' && typeof b.api_equiv_usd === 'number') {
+        sum += b.api_equiv_usd;
+        found = true;
+      }
+    }
+    return found ? sum : null;
+  });
+
+  const localApiEquiv = $derived.by(() => {
+    const laneList = summary?.by_lane;
+    if (Array.isArray(laneList) && laneList.length > 0) {
+      const local = laneList.find((b) => String(b.lane ?? b.key).toLowerCase() === 'local');
+      if (typeof local?.api_equiv_usd === 'number') return local.api_equiv_usd;
+    }
+    let sum = 0;
+    let found = false;
+    for (const b of summary?.buckets ?? []) {
+      if (b.lane === 'local' && typeof b.api_equiv_usd === 'number') {
+        sum += b.api_equiv_usd;
+        found = true;
+      }
+    }
+    return found ? sum : null;
+  });
 
   const cacheHitRate = $derived(formatCacheHitRate(inputTokens, cachedTokens));
   const successRate = $derived(formatSuccessRatePct(turns, successTurns));
-  const localPct = $derived(formatLocalRatioPct(localRatio));
 
   const flatRows = $derived(
     flattenTelemetryBuckets(summary?.buckets ?? [], collapsedKeys).map((row) => ({
       ...row,
-      isLocal: isLocalBucket(row.bucket),
-      costLabel: formatBucketCost(row.bucket),
+      isLocal: row.bucket.lane === 'local',
+      isUnreported: isUnreportedLabel(row.bucket.label),
+      isHook: isHookLabel(row.bucket.label),
+      actualKind: resolveActualCostKind(row.bucket),
+      actualCostFormatted: formatActualCost(row.bucket),
       costClass: bucketCostClass(row.bucket),
+      estApiLabel: formatEstApiUsd(row.bucket.api_equiv_usd),
     })),
   );
 
@@ -120,14 +161,39 @@
     collapsedKeys = next;
   }
 
-  function isLocalBucket(bucket: TelemetryUsageBucket): boolean {
-    return bucket.lane === 'local';
+  function isUnreportedLabel(label: string): boolean {
+    const norm = String(label ?? '').trim().toLowerCase();
+    return norm === '(unreported)' || norm === 'unreported';
   }
 
-  function formatBucketCost(bucket: TelemetryUsageBucket): string {
+  function isHookLabel(label: string): boolean {
+    return String(label ?? '').trim().toLowerCase().startsWith('hook:');
+  }
+
+  function formatUsdFixed(val: number): string {
+    if (!Number.isFinite(val) || val <= 0) return '$0.00';
+    if (val < 0.01) return `$${val.toFixed(4)}`;
+    return `$${val.toFixed(2)}`;
+  }
+
+  function formatEstApiUsd(val: number | null | undefined): string {
+    if (val === null || val === undefined || !Number.isFinite(val)) return '—';
+    if (val <= 0) return '$0.00';
+    if (val < 0.01) return `$${val.toFixed(4)}`;
+    return `$${val.toFixed(2)}`;
+  }
+
+  function resolveActualCostKind(bucket: TelemetryUsageBucket): 'local' | 'metered' | 'plan' | 'none' {
     if (bucket.lane === 'local') return 'local';
-    if (bucket.cost_usd > 0) return fmtCostUsd(bucket.cost_usd);
+    if (bucket.cost_usd > 0) return 'metered';
     if (bucket.lane === 'cloud' || bucket.lane === 'mixed') return 'plan';
+    return 'none';
+  }
+
+  function formatActualCost(bucket: TelemetryUsageBucket): string {
+    if (bucket.cost_usd > 0) return fmtCostUsd(bucket.cost_usd);
+    if (bucket.lane === 'local') return '$0.00';
+    if (bucket.lane === 'cloud' || bucket.lane === 'mixed') return '$0';
     return '—';
   }
 
@@ -149,6 +215,22 @@
     }
     return 'border-violet-500/45 bg-violet-500/15 text-violet-700 dark:text-violet-300';
   }
+
+  const warningPillLabel = $derived.by(() => {
+    if (!pricingMeta) return '';
+    const parts: string[] = [];
+    if (pricingMeta.stale) {
+      parts.push(`pricing stale (>${pricingMeta.stale_after_days}d)`);
+    }
+    if (unmappedModels.length > 0) {
+      const shown = unmappedModels.slice(0, 2).join(', ');
+      const more = unmappedModels.length > 2 ? ` +${unmappedModels.length - 2}` : '';
+      parts.push(
+        `${unmappedModels.length} unmapped model${unmappedModels.length === 1 ? '' : 's'}: ${shown}${more}`,
+      );
+    }
+    return parts.join(' · ');
+  });
 </script>
 
 <div class="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xs dark:border-slate-800 dark:bg-slate-900/80">
@@ -161,6 +243,21 @@
       <span class="rounded-md border border-slate-200 bg-slate-100 px-2 py-0.5 font-mono text-[10px] text-slate-600 dark:border-slate-700/80 dark:bg-slate-800/80 dark:text-slate-400">
         GET /ui/telemetry/summary · {retentionDays}d PG retention
       </span>
+      {#if pricingMeta}
+        <span class="rounded-md border border-slate-200 bg-slate-100 px-2 py-0.5 font-mono text-[10px] text-slate-600 dark:border-slate-700/80 dark:bg-slate-800/80 dark:text-slate-400">
+          SSOT pricing.yml{pricingMeta.updated_at ? ` · ${pricingMeta.updated_at}` : ''}
+        </span>
+      {/if}
+      {#if showPricingWarning}
+        <span
+          role="status"
+          title={unmappedModels.length > 0 ? `Unmapped models: ${unmappedModels.join(', ')}` : 'Pricing table is past its staleness threshold'}
+          class="inline-flex items-center gap-1 rounded-full border border-amber-500/50 bg-amber-500/15 px-2.5 py-0.5 text-[10px] font-semibold text-amber-800 dark:border-amber-400/50 dark:bg-amber-500/15 dark:text-amber-200"
+        >
+          <span aria-hidden="true">⚠</span>
+          <span>{warningPillLabel}</span>
+        </span>
+      {/if}
       {#if loading}
         <span class="text-[11px] text-slate-500 dark:text-slate-400">Updating…</span>
       {/if}
@@ -234,13 +331,13 @@
 
       <div class="rounded-xl border border-amber-500/50 bg-amber-500/10 p-3.5 dark:border-amber-400/45 dark:bg-amber-950/30">
         <div class="text-[10px] font-semibold tracking-wider text-amber-800 uppercase dark:text-amber-300">
-          Est. Cloud Cost
+          Estimated API Price
         </div>
         <div class="mt-1 font-mono text-xl font-semibold tabular-nums text-amber-800 dark:text-amber-300">
-          {costUsd > 0 ? fmtCostUsd(costUsd) : '$0.00'}
+          {apiEquivUsd !== null ? formatUsdFixed(apiEquivUsd) : formatUsdFixed(costUsd)}
         </div>
-        <div class="mt-0.5 text-[11px] text-amber-900/80 dark:text-amber-200/85">
-          {localPct} local turns ($0.00)
+        <div class="mt-0.5 text-[11px] text-amber-900/85 dark:text-amber-200/85">
+          {formatUsdFixed(costUsd)} actual spend{#if cloudApiEquiv !== null || localApiEquiv !== null}{' '}· {formatUsdFixed(cloudApiEquiv ?? 0)} cloud + {formatUsdFixed(localApiEquiv ?? 0)} local ref{/if}
         </div>
       </div>
     </div>
@@ -264,7 +361,7 @@
     <!-- Collapsible Hierarchical Harness -> Model -> Agent Table -->
     {#if breakdownOpen}
       <div class="thin-scroll max-h-[380px] overflow-auto border-t border-slate-200 dark:border-slate-800">
-        <div class="sticky top-0 z-10 grid min-w-[780px] grid-cols-[minmax(250px,1.9fr)_72px_84px_84px_84px_84px_76px_88px] items-center gap-x-2 border-b border-slate-200 bg-slate-50 px-4 py-2 text-[10px] font-semibold tracking-wider text-slate-500 uppercase dark:border-slate-800 dark:bg-slate-950/95 dark:text-slate-400">
+        <div class="sticky top-0 z-10 grid min-w-[880px] grid-cols-[minmax(250px,1.9fr)_68px_78px_78px_78px_78px_72px_96px_88px] items-center gap-x-2 border-b border-slate-200 bg-slate-50 px-4 py-2 text-[10px] font-semibold tracking-wider text-slate-500 uppercase dark:border-slate-800 dark:bg-slate-950/95 dark:text-slate-400">
           <div>Harness / Model / Agent</div>
           <div class="text-right">Turns</div>
           <div class="text-right">In</div>
@@ -272,7 +369,8 @@
           <div class="text-right">Out</div>
           <div class="text-right">Total</div>
           <div class="text-right">Avg Dur</div>
-          <div class="text-right">Est. Cost</div>
+          <div class="text-right">Actual</div>
+          <div class="text-right">Est. API</div>
         </div>
 
         {#if flatRows.length === 0}
@@ -283,7 +381,7 @@
           <div class="divide-y divide-slate-200/70 dark:divide-slate-800/60">
             {#each flatRows as row (row.rowKey)}
               <div
-                class="grid min-w-[780px] grid-cols-[minmax(250px,1.9fr)_72px_84px_84px_84px_84px_76px_88px] items-center gap-x-2 px-4 py-2 text-xs transition {row.depth === 0
+                class="grid min-w-[880px] grid-cols-[minmax(250px,1.9fr)_68px_78px_78px_78px_78px_72px_96px_88px] items-center gap-x-2 px-4 py-2 text-xs transition {row.depth === 0
                   ? 'bg-slate-100/70 font-semibold dark:bg-slate-900/90'
                   : row.depth === 1
                     ? 'bg-white dark:bg-slate-950/40'
@@ -319,11 +417,26 @@
                         type="button"
                         onclick={() => toggleRow(row.rowKey)}
                         aria-expanded={row.isExpanded}
-                        class="inline-flex min-w-0 items-center gap-1 text-left font-mono font-medium text-slate-800 hover:text-sky-700 dark:text-slate-200 dark:hover:text-sky-300"
+                        class="inline-flex min-w-0 items-center gap-1 text-left font-mono font-medium {row.isUnreported
+                          ? 'text-slate-500 dark:text-slate-400'
+                          : 'text-slate-800 hover:text-sky-700 dark:text-slate-200 dark:hover:text-sky-300'}"
                       >
-                        <span class="truncate">{row.bucket.label}</span>
+                        {#if row.isUnreported}
+                          <span class="rounded border border-slate-300/80 bg-slate-200/70 px-1.5 py-0.2 text-[10px] italic text-slate-500 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-400">
+                            (unreported)
+                          </span>
+                        {:else}
+                          <span class="truncate">{row.bucket.label}</span>
+                        {/if}
                         <span class="text-[10px] text-slate-400">{row.isExpanded ? '▾' : '▸'}</span>
                       </button>
+                    {:else if row.isUnreported}
+                      <span
+                        title="Historical turn recorded without a reported model ID"
+                        class="rounded border border-slate-300/80 bg-slate-200/70 px-1.5 py-0.2 font-mono text-[10px] italic text-slate-500 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-400"
+                      >
+                        (unreported)
+                      </span>
                     {:else}
                       <span class="truncate font-mono font-medium text-slate-800 dark:text-slate-200">
                         {row.bucket.label}
@@ -333,9 +446,22 @@
                     <span class="pl-6 font-mono text-slate-400" aria-hidden="true">
                       {row.isLastChild ? '└─' : '├─'}
                     </span>
-                    <span class="truncate font-mono text-slate-700 dark:text-slate-300" title={row.bucket.label}>
-                      {row.bucket.label}
-                    </span>
+                    {#if row.isUnreported}
+                      <span
+                        class="rounded border border-slate-300/80 bg-slate-200/70 px-1.5 py-0.2 font-mono text-[10px] italic text-slate-500 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-400"
+                      >
+                        (unreported)
+                      </span>
+                    {:else}
+                      <span
+                        class="truncate font-mono {row.isHook
+                          ? 'text-emerald-700 dark:text-emerald-300'
+                          : 'text-slate-700 dark:text-slate-300'}"
+                        title={row.bucket.label}
+                      >
+                        {row.bucket.label}
+                      </span>
+                    {/if}
                   {/if}
                 </div>
 
@@ -359,11 +485,28 @@
                 </div>
                 <div
                   class="text-right font-mono tabular-nums {row.costClass}"
-                  title={row.costLabel === 'plan'
+                  title={row.actualKind === 'plan'
                     ? 'Cloud subscription / quota (no metered API bill)'
-                    : undefined}
+                    : row.actualKind === 'local'
+                      ? 'Local inference ($0.00 actual spend)'
+                      : undefined}
                 >
-                  {row.costLabel}
+                  {#if row.actualKind === 'plan'}
+                    <span>plan</span>
+                    <span class="ml-0.5 text-[10px] opacity-75">({row.actualCostFormatted})</span>
+                  {:else if row.actualKind === 'local'}
+                    <span>local</span>
+                    <span class="ml-0.5 text-[10px] opacity-75">({row.actualCostFormatted})</span>
+                  {:else}
+                    {row.actualCostFormatted}
+                  {/if}
+                </div>
+                <div
+                  class="text-right font-mono tabular-nums {row.bucket.api_equiv_usd !== undefined && row.bucket.api_equiv_usd > 0
+                    ? 'text-amber-700 dark:text-amber-300'
+                    : 'text-slate-500 dark:text-slate-400'}"
+                >
+                  {row.estApiLabel}
                 </div>
               </div>
             {/each}

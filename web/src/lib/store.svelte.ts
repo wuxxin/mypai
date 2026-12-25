@@ -9,6 +9,7 @@ import {
   fetchAttention,
   fetchBioFeedback,
   fetchBoardCardDetail,
+  fetchChatCommands,
   fetchChatTurns,
   fetchOverview,
   fetchPim,
@@ -22,6 +23,7 @@ import {
   postUiAction,
   promoteBoardCard,
   redirectToLogin,
+  reorderBoardCards,
   replanBoardCard,
   requestBoardChanges,
   resumeBoardCard,
@@ -29,6 +31,7 @@ import {
   sendDeviceAction,
   setRoutingMode,
   shipBoardCard,
+  steerSession,
   triggerBioFeedbackCheckin,
   updateBoardPrivacyScope,
   uploadChatAttachment,
@@ -81,6 +84,8 @@ import type {
   RouteView,
   RoutingMode,
   SessionLiveRpcResponse,
+  SessionSteerMode,
+  SlashCommandSpec,
   TelemetrySummaryRange,
   TelemetrySummaryResponse,
   ToastItem,
@@ -133,6 +138,10 @@ class AppStore {
   chatLiveTrace = $state<ChatLiveTraceState>(createInitialLiveTraceState());
   liveTraceOpen = $state<boolean>(readChatTracePreference());
   liveTraceMode = $state<ChatTraceMode>(readChatTraceModePreference());
+  chatFullscreen = $state<boolean>(false);
+  chatCommands = $state<SlashCommandSpec[]>([]);
+  chatCommandsLoaded = $state<boolean>(false);
+  chatCommandsLoading = $state<boolean>(false);
 
   // Inbox section scroll focus trigger
   inboxFocusSection = $state<'actionable' | 'news' | null>(null);
@@ -229,6 +238,8 @@ class AppStore {
     this.routeParams = parsed.params;
     if (parsed.view === 'chat') {
       this.chatUnreadCount = 0;
+    } else if (this.chatFullscreen) {
+      this.chatFullscreen = false;
     }
     const cardParam = parsed.params.get('card');
     if (parsed.view === 'board' && cardParam && cardParam !== this.selectedBoardCardId) {
@@ -243,6 +254,8 @@ class AppStore {
     this.routeParams = parseHashRoute(targetHash).params;
     if (view === 'chat') {
       this.chatUnreadCount = 0;
+    } else if (this.chatFullscreen) {
+      this.chatFullscreen = false;
     }
     if (typeof window !== 'undefined' && window.location.hash !== targetHash) {
       window.location.hash = targetHash;
@@ -258,9 +271,14 @@ class AppStore {
       await Promise.all([this.refreshOverview(false), this.refreshCalibration()]);
     } else if (view === 'chat') {
       this.chatUnreadCount = 0;
+      const tasks: Promise<unknown>[] = [];
       if (!this.chatLoaded) {
-        await this.loadChatTurns();
+        tasks.push(this.loadChatTurns());
       }
+      if (!this.chatCommandsLoaded) {
+        tasks.push(this.loadChatCommands());
+      }
+      await Promise.all(tasks);
     } else if (view === 'pim') {
       if (this.routeParams.get('tab') === 'bio') {
         await this.refreshBioFeedback();
@@ -307,6 +325,7 @@ class AppStore {
         void this.refreshCalibration();
       } else if (this.activeView === 'chat') {
         void this.loadChatTurns();
+        void this.loadChatCommands();
       }
 
       this.startSse();
@@ -605,6 +624,67 @@ class AppStore {
 
   clearLiveTrace(): void {
     this.chatLiveTrace = createInitialLiveTraceState();
+  }
+
+  setChatFullscreen(open: boolean): void {
+    this.chatFullscreen = open;
+    if (open) {
+      // Tuck live trace drawer away when entering focus mode
+      this.liveTraceOpen = false;
+    }
+  }
+
+  toggleChatFullscreen(): void {
+    this.setChatFullscreen(!this.chatFullscreen);
+  }
+
+  async loadChatCommands(force = false): Promise<SlashCommandSpec[]> {
+    if (this.chatCommandsLoading) return this.chatCommands;
+    if (this.chatCommandsLoaded && !force) return this.chatCommands;
+    this.chatCommandsLoading = true;
+    try {
+      const res = await fetchChatCommands();
+      this.chatCommands = Array.isArray(res.commands) ? res.commands : [];
+      this.chatCommandsLoaded = true;
+      return this.chatCommands;
+    } catch {
+      this.chatCommandsLoaded = false;
+      return this.chatCommands;
+    } finally {
+      this.chatCommandsLoading = false;
+    }
+  }
+
+  async steerLiveSession(
+    target: string,
+    message: string,
+    mode: SessionSteerMode = 'steer',
+  ): Promise<{ ok: boolean; detail?: string; error?: string }> {
+    const cleanTarget = target.trim();
+    const cleanMessage = message.trim();
+    if (!cleanTarget || !cleanMessage) {
+      return { ok: false, error: 'Target and message are required.' };
+    }
+    try {
+      const res = await steerSession({
+        target: cleanTarget,
+        message: cleanMessage,
+        mode,
+      });
+      if (!res.ok) {
+        const msg = res.detail || `Failed to steer ${cleanTarget}`;
+        this.pushToast(msg, 'bad');
+        return { ok: false, error: msg };
+      }
+      const detail = res.detail || `Delivered ${mode} to ${cleanTarget}`;
+      this.pushToast(detail, 'ok');
+      void this.refreshOverview(false);
+      return { ok: true, detail };
+    } catch (err) {
+      const msg = this.formatError(err, `Failed to steer ${cleanTarget}`);
+      this.pushToast(msg, 'bad');
+      return { ok: false, error: msg };
+    }
   }
 
   // Plan preview modal
@@ -974,6 +1054,20 @@ class AppStore {
     }
   }
 
+  async reorderBacklog(orderedIds: string[]): Promise<boolean> {
+    const clean = orderedIds.map((id) => id.trim()).filter(Boolean);
+    if (clean.length === 0) return false;
+    try {
+      await reorderBoardCards(clean);
+      this.pushToast('Backlog order saved', 'ok');
+      await this.refreshOverview(false);
+      return true;
+    } catch (err) {
+      this.pushToast(this.formatError(err, 'Failed to reorder backlog'), 'bad');
+      return false;
+    }
+  }
+
   async updateCardPrivacyAndRoutes(
     cardId: string,
     req: {
@@ -1135,6 +1229,11 @@ class AppStore {
       }
 
       // If SSE didn't already append assistant turn, append it now
+      const isSlashReply =
+        res.kind === 'slash_command' ||
+        Boolean(res.slash_command) ||
+        res.metadata?.kind === 'slash_command' ||
+        Boolean(res.metadata?.slash_command);
       if (
         typeof res.assistant_turn_id === 'number' &&
         !this.chatTurns.some((t) => t.id === res.assistant_turn_id)
@@ -1143,11 +1242,30 @@ class AppStore {
           ...this.chatTurns,
           {
             id: res.assistant_turn_id,
-            role: 'assistant',
+            role: isSlashReply ? 'system' : 'assistant',
             source_channel: res.source_channel ?? 'ui',
             content: res.reply ?? this.chatStreamingText,
             created_at: new Date().toISOString(),
             attachments: res.attachments ?? [],
+            kind: res.kind ?? (isSlashReply ? 'slash_command' : null),
+            slash_command: res.slash_command ?? null,
+            metadata: res.metadata ?? null,
+          },
+        ];
+        this.chatStreamingText = '';
+      } else if (isSlashReply && res.reply) {
+        this.chatTurns = [
+          ...this.chatTurns,
+          {
+            id: res.assistant_turn_id ?? null,
+            role: 'system',
+            source_channel: res.source_channel ?? 'ui',
+            content: res.reply,
+            created_at: new Date().toISOString(),
+            attachments: res.attachments ?? [],
+            kind: res.kind ?? 'slash_command',
+            slash_command: res.slash_command ?? null,
+            metadata: res.metadata ?? null,
           },
         ];
         this.chatStreamingText = '';

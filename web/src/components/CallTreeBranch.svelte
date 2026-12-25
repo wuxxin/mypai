@@ -13,6 +13,7 @@
     requestsByCallId?: Record<string, RouterSubRequest[]>;
     loadingCallId?: string | null;
     requestErrorByCallId?: Record<string, string>;
+    isLastChild?: boolean;
     onToggleExpand?: (callId: string) => void;
   }
 
@@ -24,6 +25,7 @@
     requestsByCallId = {},
     loadingCallId = null,
     requestErrorByCallId = {},
+    isLastChild = false,
     onToggleExpand,
   }: Props = $props();
 
@@ -41,6 +43,26 @@
   const subRequests = $derived(requestsByCallId[node.turn.call_id] ?? []);
   const reqError = $derived(requestErrorByCallId[node.turn.call_id] ?? null);
   const reqLoading = $derived(loadingCallId === node.turn.call_id);
+
+  const displaySource = $derived(node.turn.source || node.turn.session_name || node.turn.runner);
+  const isHookTurn = $derived(
+    displaySource.toLowerCase().startsWith('hook:') ||
+      String(node.turn.caller_type ?? '').toLowerCase() === 'hook' ||
+      String(node.turn.harness_call ?? '').toLowerCase().startsWith('hook:'),
+  );
+  const displayModel = $derived(node.turn.resolved_model || node.turn.model || '');
+  const isUnreportedModel = $derived.by(() => {
+    const m = displayModel.trim().toLowerCase();
+    return m === '(unreported)' || m === 'unreported';
+  });
+  const apiEquivLabel = $derived.by(() => {
+    const val = node.turn.api_equiv_usd;
+    if (typeof val !== 'number' || !Number.isFinite(val) || val <= 0) return null;
+    if (val < 0.0001) return 'eq <$0.0001';
+    if (val < 0.01) return `eq $${val.toFixed(4)}`;
+    if (val < 1) return `eq $${val.toFixed(3)}`;
+    return `eq $${val.toFixed(2)}`;
+  });
 
   function statusClass(status: string): string {
     if (status === 'running') {
@@ -60,11 +82,14 @@
 </script>
 
 <div
-  class="grid min-w-[920px] grid-cols-[minmax(190px,1.4fr)_minmax(180px,1.5fr)_minmax(110px,0.9fr)_72px_74px_60px_68px_68px_68px_72px] items-center gap-x-2 border-b border-slate-200/80 px-3 py-2 text-xs transition dark:border-slate-800/70 {isHighlighted
+  data-hook-child={isHookTurn && node.depth > 0 ? 'true' : 'false'}
+  class="grid min-w-[960px] grid-cols-[minmax(210px,1.5fr)_minmax(170px,1.4fr)_minmax(115px,0.9fr)_68px_72px_58px_64px_64px_64px_92px] items-center gap-x-2 border-b border-slate-200/80 px-3 py-2 text-xs transition dark:border-slate-800/70 {isHighlighted
     ? 'bg-sky-500/12 ring-1 ring-inset ring-sky-500/40 dark:bg-sky-500/15'
     : node.turn.status === 'running'
       ? 'bg-emerald-500/5 dark:bg-emerald-500/10'
-      : 'hover:bg-slate-100/80 dark:hover:bg-slate-800/40'}"
+      : isHookTurn && node.depth > 0
+        ? 'bg-emerald-500/[0.03] hover:bg-emerald-500/[0.07] dark:bg-emerald-950/15 dark:hover:bg-emerald-950/30'
+        : 'hover:bg-slate-100/80 dark:hover:bg-slate-800/40'}"
 >
   <!-- Agent / Source (with tree indentation) -->
   <div class="flex min-w-0 items-center gap-1.5" style={`padding-left: ${node.depth * 16}px`}>
@@ -82,7 +107,9 @@
         {collapsed ? '▸' : '▾'}
       </button>
     {:else if node.depth > 0}
-      <span class="shrink-0 font-mono text-[10px] text-slate-400 dark:text-slate-600">|_</span>
+      <span class="shrink-0 font-mono text-[10px] text-slate-400 dark:text-slate-600" aria-hidden="true">
+        {isLastChild ? '└─' : '├─'}
+      </span>
     {:else}
       <span class="w-4 shrink-0"></span>
     {/if}
@@ -90,10 +117,17 @@
       type="button"
       onclick={() => onToggleExpand?.(node.turn.call_id)}
       title={node.turn.call_id}
-      class="truncate text-left font-mono text-[11px] font-semibold text-sky-700 hover:underline dark:text-sky-300"
+      class="truncate text-left font-mono text-[11px] font-semibold hover:underline {isHookTurn
+        ? 'text-emerald-700 dark:text-emerald-300'
+        : 'text-sky-700 dark:text-sky-300'}"
     >
-      {node.turn.source || node.turn.session_name || node.turn.runner}
+      {displaySource}
     </button>
+    {#if isHookTurn}
+      <span class="shrink-0 rounded border border-emerald-500/40 bg-emerald-500/10 px-1 py-0 text-[9px] font-semibold tracking-wide text-emerald-700 uppercase dark:text-emerald-300">
+        hook
+      </span>
+    {/if}
   </div>
 
   <!-- Title / Harness -->
@@ -117,8 +151,16 @@
   </button>
 
   <!-- Model -->
-  <div class="truncate font-mono text-[11px] text-sky-700 dark:text-sky-300" title={node.turn.resolved_model || node.turn.model}>
-    {node.turn.resolved_model || node.turn.model}
+  <div class="truncate font-mono text-[11px]" title={displayModel}>
+    {#if isUnreportedModel}
+      <span class="rounded border border-slate-300/80 bg-slate-200/70 px-1.5 py-0.2 text-[10px] italic text-slate-500 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-400">
+        (unreported)
+      </span>
+    {:else}
+      <span class={isHookTurn ? 'text-emerald-700 dark:text-emerald-300' : 'text-sky-700 dark:text-sky-300'}>
+        {displayModel}
+      </span>
+    {/if}
   </div>
 
   <!-- Status -->
@@ -146,17 +188,22 @@
   <div class="text-right font-mono text-[11px] tabular-nums text-slate-700 dark:text-slate-200">
     {node.turn.output_tokens !== null ? fmtCompactNumber(node.turn.output_tokens) : '—'}
   </div>
-  <div
-    class="text-right font-mono text-[11px] tabular-nums {node.turn.cost_usd && node.turn.cost_usd > 0
-      ? 'text-amber-700 dark:text-amber-300'
-      : 'text-emerald-700 dark:text-emerald-400'}"
-  >
-    {fmtCostUsd(node.turn.cost_usd, node.turn.resolved_model || node.turn.model, node.turn.lane)}
+  <div class="text-right font-mono text-[11px] tabular-nums leading-tight">
+    <div
+      class={node.turn.cost_usd && node.turn.cost_usd > 0
+        ? 'text-amber-700 dark:text-amber-300'
+        : 'text-emerald-700 dark:text-emerald-400'}
+    >
+      {fmtCostUsd(node.turn.cost_usd, displayModel, node.turn.lane)}
+    </div>
+    {#if apiEquivLabel}
+      <div class="text-[9px] text-amber-700/85 dark:text-amber-300/85">{apiEquivLabel}</div>
+    {/if}
   </div>
 </div>
 
 {#if isExpanded}
-  <div class="min-w-[920px] border-b border-sky-500/30 bg-sky-500/5 px-6 py-2.5 text-[11px] dark:bg-sky-950/30">
+  <div class="min-w-[960px] border-b border-sky-500/30 bg-sky-500/5 px-6 py-2.5 text-[11px] dark:bg-sky-950/30">
     <div class="mb-1.5 flex items-center justify-between gap-2 text-sky-800 dark:text-sky-200">
       <span class="font-medium">
         ↳ Linked local-router HTTP sub-requests (<code>GET /ui/telemetry/turns/{node.turn.call_id}/requests</code>)
@@ -202,7 +249,7 @@
 {/if}
 
 {#if !collapsed && node.children.length > 0}
-  {#each node.children as child (child.turn.call_id)}
+  {#each node.children as child, idx (child.turn.call_id)}
     <CallTreeBranch
       node={child}
       {highlightCallId}
@@ -211,6 +258,7 @@
       {requestsByCallId}
       {loadingCallId}
       {requestErrorByCallId}
+      isLastChild={idx === node.children.length - 1}
       {onToggleExpand}
     />
   {/each}
