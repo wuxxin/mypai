@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import sys
 from collections.abc import Iterator, Mapping
@@ -12,6 +13,15 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 from mypai.defaults import normalize_router_base_url
+
+_AGY_DEFAULT_APP_DATA_DIR = "~/.gemini/antigravity"
+_AGY_UUID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    re.IGNORECASE,
+)
+_UNREPORTED_MODELS: frozenset[str] = frozenset(
+    {"", "unknown", "none", "null", "n/a", "(unreported)"}
+)
 
 STOP_REASON_MAP: dict[str, str] = {
     "stop": "end_turn",
@@ -334,60 +344,309 @@ def extract_agy_stream_json_text(raw_output: str) -> str:
     return last_text
 
 
+def _clean_reported_model(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned or cleaned.lower() in _UNREPORTED_MODELS:
+        return None
+    return cleaned
+
+
+def _as_nonneg_int(val: Any) -> int | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, (int, float)):
+        return max(0, int(val))
+    if isinstance(val, str) and val.strip().isdigit():
+        return int(val.strip())
+    return None
+
+
+def _as_nonneg_float(val: Any) -> float | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, (int, float)) and float(val) >= 0.0:
+        return float(val)
+    return None
+
+
+def _extract_usage_triplet(item: Mapping[str, Any]) -> tuple[int | None, int | None, int | None]:
+    inp: int | None = None
+    for key in ("input_tokens", "prompt_tokens", "inputTokens", "promptTokenCount", "input"):
+        if key in item:
+            inp = _as_nonneg_int(item.get(key))
+            if inp is not None:
+                break
+    cached: int | None = None
+    for key in (
+        "cached_input_tokens",
+        "cache_read_input_tokens",
+        "cache_read_tokens",
+        "cacheReadInputTokens",
+        "cacheReadTokens",
+        "cachedTokens",
+        "cachedContentTokenCount",
+        "cached",
+    ):
+        if key in item:
+            cached = _as_nonneg_int(item.get(key))
+            if cached is not None:
+                break
+    out: int | None = None
+    for key in (
+        "output_tokens",
+        "completion_tokens",
+        "outputTokens",
+        "candidates_tokens",
+        "candidatesTokenCount",
+        "candidates",
+        "output",
+    ):
+        if key in item:
+            out = _as_nonneg_int(item.get(key))
+            if out is not None:
+                break
+    return inp, cached, out
+
+
 def extract_agy_stream_json_meta(raw_output: str) -> dict[str, Any]:
-    """Best-effort extraction of model and token usage from ``agy --output-format stream-json``."""
+    """Extract resolved model, token usage, cost, and conversation/transcript pointers from ``agy --output-format stream-json``."""
     model: str | None = None
     input_tokens: int | None = None
     cached_input_tokens: int | None = None
     output_tokens: int | None = None
+    cost_usd: float | None = None
+    conversation_id: str | None = None
+    transcript_path: str | None = None
 
-    def _as_int(val: Any) -> int | None:
-        if isinstance(val, bool) or not isinstance(val, (int, float)):
-            return None
-        return max(0, int(val))
+    # Accumulate per-model token maps when top-level cumulative counters are omitted.
+    model_map_in = 0
+    model_map_cached = 0
+    model_map_out = 0
+    saw_model_map_tokens = False
 
     for obj in _iter_ndjson_dicts(raw_output):
         containers: list[dict[str, Any]] = [obj]
-        for key in ("result", "stats", "usage", "message"):
+        for key in ("result", "stats", "usage", "message", "metadata", "data", "response"):
             sub = obj.get(key)
             if isinstance(sub, dict):
                 containers.append(sub)
-                for nested in ("usage", "stats", "tokens"):
+                for nested in ("usage", "stats", "tokens", "metadata", "response"):
                     sub2 = sub.get(nested)
                     if isinstance(sub2, dict):
                         containers.append(sub2)
+
         for item in containers:
-            m = item.get("model")
-            if isinstance(m, str) and m.strip():
-                model = m.strip()
-            inp = _as_int(
-                item.get("input_tokens")
-                if "input_tokens" in item
-                else item.get("prompt_tokens", item.get("inputTokens"))
-            )
+            for cid_key in ("conversation_id", "conversationId", "session_id", "sessionId"):
+                raw_cid = item.get(cid_key)
+                if isinstance(raw_cid, str) and raw_cid.strip():
+                    conversation_id = raw_cid.strip()
+                    break
+
+            for tx_key in ("transcript_path", "transcriptPath"):
+                raw_tx = item.get(tx_key)
+                if isinstance(raw_tx, str) and raw_tx.strip():
+                    transcript_path = raw_tx.strip()
+                    break
+
+            for m_key in ("resolved_model", "resolvedModel", "modelName", "model_name", "model"):
+                cand_model = _clean_reported_model(item.get(m_key))
+                if cand_model:
+                    model = cand_model
+                    break
+
+            for cost_key in ("cost_usd", "total_cost_usd", "costUsd"):
+                cand_cost = _as_nonneg_float(item.get(cost_key))
+                if cand_cost is not None:
+                    cost_usd = cand_cost
+                    break
+
+            inp, cached, out = _extract_usage_triplet(item)
             if inp is not None:
                 input_tokens = inp
-            cached = _as_int(
-                item.get("cached_input_tokens")
-                if "cached_input_tokens" in item
-                else item.get("cache_read_input_tokens", item.get("cachedTokens"))
-            )
             if cached is not None:
                 cached_input_tokens = cached
-            out = _as_int(
-                item.get("output_tokens")
-                if "output_tokens" in item
-                else item.get("completion_tokens", item.get("outputTokens"))
-            )
             if out is not None:
                 output_tokens = out
+
+            # Support Gemini/Antigravity stats.models and Claude-style modelUsage maps.
+            for map_key in ("models", "modelUsage", "model_usage"):
+                raw_map = item.get(map_key)
+                if not isinstance(raw_map, dict):
+                    continue
+                for mk, mv in raw_map.items():
+                    cand = _clean_reported_model(mk)
+                    if cand:
+                        model = cand
+                    if isinstance(mv, dict):
+                        tok_src = mv.get("tokens") if isinstance(mv.get("tokens"), dict) else mv
+                        if isinstance(tok_src, dict):
+                            mi, mc, mo = _extract_usage_triplet(tok_src)
+                            if mi is not None or mc is not None or mo is not None:
+                                saw_model_map_tokens = True
+                                model_map_in += mi or 0
+                                model_map_cached += mc or 0
+                                model_map_out += mo or 0
+
+    if input_tokens is None and output_tokens is None and saw_model_map_tokens:
+        input_tokens = model_map_in
+        cached_input_tokens = model_map_cached
+        output_tokens = model_map_out
 
     return {
         "model": model,
         "input_tokens": input_tokens,
         "cached_input_tokens": cached_input_tokens,
         "output_tokens": output_tokens,
+        "cost_usd": cost_usd,
+        "conversation_id": conversation_id,
+        "transcript_path": transcript_path,
     }
+
+
+def resolve_agy_transcript_path(
+    *,
+    conversation_id: str | None = None,
+    transcript_path: str | Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> Path | None:
+    """Resolve an Antigravity ``transcript.jsonl`` path from an explicit path or conversation ID."""
+    if transcript_path is not None:
+        cand = Path(transcript_path).expanduser()
+        if cand.is_file():
+            return cand
+    cid = (conversation_id or "").strip()
+    if not cid:
+        return None
+    source_env = os.environ if env is None else env
+    app_data_dir = Path(
+        (source_env.get("ANTIGRAVITY_APP_DATA_DIR") or "").strip() or _AGY_DEFAULT_APP_DATA_DIR
+    ).expanduser()
+    for variant in (cid, cid.lower()):
+        candidate = (
+            app_data_dir / "brain" / variant / ".system_generated" / "logs" / "transcript.jsonl"
+        )
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def read_agy_transcript_meta(transcript_path: Path) -> dict[str, Any] | None:
+    """Read strictly numeric/model ``PLANNER_RESPONSE`` counters from an Antigravity ``transcript.jsonl``."""
+    if not transcript_path.is_file():
+        return None
+
+    planner_turns = 0
+    input_tokens = 0
+    cached_input_tokens = 0
+    output_tokens = 0
+    last_model: str | None = None
+    total_cost: float | None = None
+    session_size_bytes: int | None = None
+
+    try:
+        session_size_bytes = max(0, int(transcript_path.stat().st_size))
+        with transcript_path.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    row = json.loads(stripped)
+                except (ValueError, TypeError):
+                    continue
+                if not isinstance(row, dict) or row.get("type") != "PLANNER_RESPONSE":
+                    continue
+                planner_turns += 1
+                raw_resp = row.get("response")
+                resp: dict[str, Any] = raw_resp if isinstance(raw_resp, dict) else {}
+                raw_usage = row.get("usage")
+                if isinstance(raw_usage, dict):
+                    usage: dict[str, Any] = raw_usage
+                else:
+                    nested_usage = resp.get("usage")
+                    usage = nested_usage if isinstance(nested_usage, dict) else {}
+
+                cand_model = (
+                    _clean_reported_model(row.get("model"))
+                    or _clean_reported_model(resp.get("model"))
+                    or _clean_reported_model(usage.get("model"))
+                )
+                if cand_model:
+                    last_model = cand_model
+
+                ri, rc, ro = _extract_usage_triplet(row)
+                ui, uc, uo = _extract_usage_triplet(usage)
+                input_tokens += ri if ri is not None else (ui or 0)
+                cached_input_tokens += rc if rc is not None else (uc or 0)
+                output_tokens += ro if ro is not None else (uo or 0)
+
+                row_cost = (
+                    _as_nonneg_float(row.get("cost_usd"))
+                    or _as_nonneg_float(usage.get("cost_usd"))
+                    or _as_nonneg_float(resp.get("cost_usd"))
+                )
+                if row_cost is not None:
+                    total_cost = (total_cost or 0.0) + row_cost
+    except OSError:
+        return None
+
+    if planner_turns == 0:
+        return None
+
+    return {
+        "planner_turns": planner_turns,
+        "model": last_model,
+        "input_tokens": input_tokens,
+        "cached_input_tokens": cached_input_tokens,
+        "output_tokens": output_tokens,
+        "cost_usd": round(total_cost, 6) if total_cost is not None else None,
+        "session_size_bytes": session_size_bytes,
+    }
+
+
+def snapshot_agy_brain_transcripts(env: Mapping[str, str] | None = None) -> dict[Path, float]:
+    """Snapshot existing ``brain/<uuid>/.system_generated/logs/transcript.jsonl`` mtimes before a run."""
+    source_env = os.environ if env is None else env
+    app_data_dir = Path(
+        (source_env.get("ANTIGRAVITY_APP_DATA_DIR") or "").strip() or _AGY_DEFAULT_APP_DATA_DIR
+    ).expanduser()
+    brain_dir = app_data_dir / "brain"
+    if not brain_dir.is_dir():
+        return {}
+    snap: dict[Path, float] = {}
+    try:
+        for entry in brain_dir.iterdir():
+            if not entry.is_dir() or not _AGY_UUID_RE.match(entry.name):
+                continue
+            tx = entry / ".system_generated" / "logs" / "transcript.jsonl"
+            if tx.is_file():
+                try:
+                    snap[tx] = tx.stat().st_mtime
+                except OSError:
+                    continue
+    except OSError:
+        return {}
+    return snap
+
+
+def find_single_updated_agy_transcript(
+    before: Mapping[Path, float],
+    *,
+    env: Mapping[str, str] | None = None,
+) -> tuple[str, Path] | None:
+    """Return ``(conversation_id, transcript_path)`` if exactly one brain transcript changed."""
+    after = snapshot_agy_brain_transcripts(env=env)
+    changed: list[tuple[str, Path]] = []
+    for tx_path, mtime in after.items():
+        prev = before.get(tx_path)
+        if prev is None or mtime > prev:
+            cid = tx_path.parents[2].name
+            changed.append((cid, tx_path))
+    if len(changed) == 1:
+        return changed[0]
+    return None
 
 
 __all__ = [
@@ -401,10 +660,14 @@ __all__ = [
     "extract_omp_json_text",
     "find_real_binary",
     "find_sandbox_ctl",
+    "find_single_updated_agy_transcript",
     "infer_caller_type",
     "is_inside_sandbox",
     "normalize_router_base_url",
     "parse_omp_events",
+    "read_agy_transcript_meta",
     "reexec_in_sandbox",
+    "resolve_agy_transcript_path",
     "resolve_dagu_cli_context",
+    "snapshot_agy_brain_transcripts",
 ]

@@ -27,7 +27,14 @@ import httpx
 
 from mypai.cli.omp_call import resolve_omp_cloud_model
 from mypai.cli.shim_common import is_cloud_provider_prefix
-from mypai.cli.telemetry import TurnTelemetry, resolve_telemetry_source
+from mypai.cli.telemetry import (
+    CALL_TITLE_ENV,
+    LIFEOS_HOOK_NAME_ENV,
+    TurnTelemetry,
+    normalize_hook_name,
+    resolve_caller_type,
+    resolve_telemetry_source,
+)
 from mypai.defaults import normalize_router_base_url
 from mypai.http_clients import (
     RESOLVED_MODEL_HEADER,
@@ -252,6 +259,15 @@ def resolve_local_model(
             if prov.lower() == "llama.cpp":
                 return bare.strip()
         return cleaned
+
+    hook_override = (env.get("LIFEOS_HOOK_MODEL") or "").strip()
+    if hook_override:
+        if "/" in hook_override:
+            prov, bare = hook_override.split("/", 1)
+            if not is_cloud_provider_prefix(prov) and bare.strip():
+                return bare.strip() if prov.lower() == "llama.cpp" else hook_override
+        elif not is_cloud_provider_prefix(hook_override):
+            return hook_override
 
     role_env_key = f"MYPAI_LLM_MODEL_{role.upper()}"
     role_override = env.get(role_env_key, "").strip()
@@ -674,12 +690,20 @@ def main(
     harness_parts = ["llm-call", f"--{opts.lane}", "--role", opts.role]
     if opts.lane == "cloud":
         harness_parts.extend(["--runner", opts.runner])
-    telemetry_title = (env.get("MYPAI_SESSION_TITLE") or "").strip() or None
+    telemetry_title = (
+        (env.get(CALL_TITLE_ENV) or "").strip()
+        or (env.get("MYPAI_SESSION_TITLE") or "").strip()
+        or None
+    )
+    caller_type = resolve_caller_type(environ=env, allow_gui=False)
+    hook_label = normalize_hook_name(env.get(LIFEOS_HOOK_NAME_ENV))
     telemetry = _RichTurnTelemetry(
         runner="llm-call",
         lane="local" if opts.lane == "local" else "cloud",
         source=source,
         parent_call_id=opts.parent_call_id,
+        caller_type=caller_type,
+        allow_gui_caller_type=False,
         client_id=client_id,
         model=initial_model,
         title=telemetry_title,
@@ -687,6 +711,7 @@ def main(
         metadata={
             "role": opts.role,
             **({"cloud_runner": opts.runner} if opts.lane == "cloud" else {}),
+            **({"hook_name": hook_label} if hook_label else {}),
         },
         environ=env,
     )

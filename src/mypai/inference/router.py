@@ -69,6 +69,7 @@ from mypai.inference.voice_realtime import (
     RealtimeVoiceConfig,
     handle_realtime_websocket,
 )
+from mypai.pricing import PricingConfig, load_pricing, router_pricing_dict
 
 # Global client for connection pooling
 log = logging.getLogger("mypai.inference.router")
@@ -437,56 +438,17 @@ def print_debug_raw(label: str, raw_bytes: bytes | None):
         )
 
 
-PRICING_REGISTRY: dict[str, dict[str, str]] = {
-    "chat": {
-        "prompt": "0.00000030",  # $0.30 per 1M tokens (DeepSeek Flash uncached input)
-        "completion": "0.00000120",  # $1.20 per 1M tokens (DeepSeek Flash output)
-        "input_cache_read": "0.000000006",  # $0.006 per 1M tokens (DeepSeek Flash cache hit)
-        "input_cache_write": "0.00000000",  # $0.00 per 1M tokens (no cache write fee)
-    },
-    "tiny": {
-        "prompt": "0.00000005",  # $0.05 per 1M tokens (iGPU tiny utility model)
-        "completion": "0.00000015",  # $0.15 per 1M tokens
-        "input_cache_read": "0.000000001",
-        "input_cache_write": "0.00000000",
-    },
-    "fim": {
-        "prompt": "0.00000003",  # $0.03 per 1M tokens (iGPU fast FIM autocomplete)
-        "completion": "0.00000010",  # $0.10 per 1M tokens
-        "input_cache_read": "0.000000001",
-        "input_cache_write": "0.00000000",
-    },
-    "embedding": {
-        "prompt": "0.00000015",  # $0.15 per 1M tokens (Gemini Embedding 001)
-        "completion": "0.00000000",
-        "input_cache_read": "0.00000000",
-        "input_cache_write": "0.00000000",
-    },
-    "rerank": {
-        "prompt": "0.00000015",  # $0.15 per 1M tokens (reasonable equivalent to embedding)
-        "completion": "0.00000000",
-        "input_cache_read": "0.00000000",
-        "input_cache_write": "0.00000000",
-    },
-    "image": {
-        "prompt": "0.00000050",  # $0.50 per 1M tokens (Gemini 3.1 Flash Image)
-        "completion": "0.00006000",  # $60.00 per 1M tokens (images, $0.067 per 1K image)
-        "input_cache_read": "0.00000000",
-        "input_cache_write": "0.00000000",
-    },
-    "tts": {
-        "prompt": "0.00000100",  # $1.00 per 1M tokens (Gemini 3.1 Flash TTS text input)
-        "completion": "0.00002000",  # $20.00 per 1M tokens (Gemini 3.1 Flash TTS audio output)
-        "input_cache_read": "0.00000000",
-        "input_cache_write": "0.00000000",
-    },
-    "stt": {
-        "prompt": "0.00000000",
-        "completion": "0.00003000",  # OpenAI Whisper ($0.006/min; ~200 tokens/min => $0.00003/token)
-        "input_cache_read": "0.00000000",
-        "input_cache_write": "0.00000000",
-    },
-}
+def _get_service_pricing(
+    service: str,
+    *,
+    config: PricingConfig | None = None,
+) -> dict[str, str] | None:
+    """Resolve OpenRouter-compatible per-token rates for *service* from SSOT ``pricing.yml``."""
+    cfg = config if config is not None else load_pricing()
+    svc_key = service.strip().lower()
+    if svc_key not in cfg.services_map():
+        return None
+    return router_pricing_dict(svc_key, config=cfg)
 
 
 DEFAULT_SERVICE_PORTS: dict[str, tuple[str, int]] = {
@@ -1347,6 +1309,7 @@ def _init_fallback_inventory():
     model_inventory_list = []
     model_to_service = {}
 
+    pricing_cfg = load_pricing()
     for name in _configured_backends():
         alias = resolve_service_alias(name)
         if alias:
@@ -1357,7 +1320,7 @@ def _init_fallback_inventory():
                 "object": "model",
                 "owned_by": "local-inference",
             }
-            pricing = PRICING_REGISTRY.get(true_svc)
+            pricing = _get_service_pricing(true_svc, config=pricing_cfg)
             if pricing:
                 entry["pricing"] = pricing
             model_inventory_list.append(entry)
@@ -2096,6 +2059,7 @@ def get_cumulative_metrics(
         else:
             days_to_process = list(usage_data_memory.keys())
 
+        usage_pricing_cfg = load_pricing()
         for day in sorted(days_to_process):
             day_data = usage_data_memory.get(day, {})
             if day not in daily_acc:
@@ -2113,7 +2077,7 @@ def get_cumulative_metrics(
                     if service not in services_acc:
                         services_acc[service] = _new_acc_dict()
 
-                    pricing = PRICING_REGISTRY.get(service, {})
+                    pricing = _get_service_pricing(service, config=usage_pricing_cfg) or {}
                     cost_prompt = float(pricing.get("prompt", "0.0"))
                     cost_completion = float(pricing.get("completion", "0.0"))
                     cost_cache_read = float(pricing.get("input_cache_read", "0.0"))

@@ -1,0 +1,17 @@
+description: "Monthly SSOT config/pricing.yml freshness & vendor rate drift check (read-only; files non_private ideas card on drift/staleness)"
+schedule: "0 9 1 * *"
+catchup_window: "24h"
+overlap_policy: "latest"
+queue: cron-local
+worker_selector:
+  lane: local
+  lifeos: "true"
+  tier: cron
+
+steps:
+  - name: check_pricing
+    description: "Validate config/pricing.yml bounds (0..1000), freshness (>90d), and public vendor URLs without overwriting"
+    timeout_sec: 120
+    run: |
+      set -euo pipefail
+      python3 -m mypai.pricing check --fetch --report-gateway --gateway-url "${consts.PRINCIPAL_GATEWAY}" --json

@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import re
+import tempfile
 import time
 from collections import OrderedDict, deque
 from collections.abc import Callable, Coroutine
@@ -21,6 +22,7 @@ from mypai.gateway.telemetry import (
     TurnTelemetryService,
     TurnTelemetryStatus,
     TurnTelemetryUpsertRequest,
+    sanitize_call_id,
 )
 from mypai.rpc.process import (
     OmpRpcProcess,
@@ -40,6 +42,9 @@ GATEWAY_ROUTER_CLIENT_ID = "mypai"
 DEFAULT_MAX_TRACKED_TURNS = 100
 _MAX_PEER_SENDER_LEN = 120
 _SENDER_ALLOWED_RE = re.compile(r"[^A-Za-z0-9_./:@ -]+")
+MAX_CALL_TITLE_LEN = 128
+MYPAI_TURN_CONTEXT_FILE_ENV = "MYPAI_TURN_CONTEXT_FILE"
+_CALL_TITLE_SAFE_RE = re.compile(r"[^\x20-\x7e]+")
 
 TurnStatus = Literal["running", "completed", "error", "aborted", "exited"]
 TurnMode = Literal["prompt", "steer", "follow_up"]
@@ -723,6 +728,61 @@ class SessionTurnTracker:
         return [rec.to_dict() for rec in items[:capped]]
 
 
+def sanitize_call_title(raw: Any) -> str | None:
+    """Sanitize a telemetry call title to strict printable ASCII (<= 128 chars)."""
+    if raw is None or not isinstance(raw, str):
+        return None
+    ascii_only = _CALL_TITLE_SAFE_RE.sub(" ", raw)
+    collapsed = " ".join(ascii_only.split()).strip()
+    if not collapsed:
+        return None
+    return collapsed[:MAX_CALL_TITLE_LEN]
+
+
+def _default_turn_context_file(session_name: str, instance_id: int) -> Path:
+    runtime_base = (os.environ.get("XDG_RUNTIME_DIR") or "").strip()
+    if runtime_base and Path(runtime_base).is_dir():
+        root = Path(runtime_base) / "mypai-rpc-turns"
+    else:
+        root = Path(tempfile.gettempdir()) / f"mypai-rpc-turns-{os.getuid()}"
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "-", session_name).strip("-") or "session"
+    return root / f"{safe_name}-{os.getpid()}-{instance_id}.json"
+
+
+def _write_turn_context_file(
+    path: Path,
+    *,
+    session_name: str,
+    parent_call_id: str | None,
+    call_title: str | None,
+) -> None:
+    """Atomically write strict non-secret per-turn attribution metadata (0600)."""
+    clean_id = sanitize_call_id(parent_call_id)
+    clean_title = sanitize_call_title(call_title)
+    payload = {
+        "session": sanitize_call_title(session_name) or "session",
+        "parent_call_id": clean_id,
+        "call_title": clean_title,
+    }
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            path.parent.chmod(0o700)
+        except OSError:
+            pass
+        tmp = path.with_suffix(".json.tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(
+                fd, json.dumps(payload, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+            )
+        finally:
+            os.close(fd)
+        os.replace(tmp, path)
+    except OSError:
+        log.debug("Failed to update RPC turn context file %s", path, exc_info=True)
+
+
 def bind_router_client_id(
     rpc: OmpRpcProcess,
     client_id: str = GATEWAY_ROUTER_CLIENT_ID,
@@ -748,6 +808,40 @@ def bind_router_client_id(
         )
 
     setattr(transport, "start", _start_with_client_id)
+
+
+def bind_turn_context_env(
+    rpc: OmpRpcProcess,
+    *,
+    context_file: Path,
+    get_turn_env: Callable[[], dict[str, str]],
+) -> None:
+    """Ensure child RPC processes inherit per-turn attribution env and context file path."""
+    transport = rpc._transport
+    orig_start = transport.start
+
+    async def _start_with_turn_context(
+        cmd: list[str],
+        *,
+        cwd: str | Path | None = None,
+        env: dict[str, str] | None = None,
+        headless_notifications: bool = True,
+    ) -> asyncio.subprocess.Process:
+        child_env = dict(os.environ) if env is None else dict(env)
+        child_env[MYPAI_TURN_CONTEXT_FILE_ENV] = str(context_file)
+        child_env.pop("MYPAI_PARENT_CALL_ID", None)
+        child_env.pop("MYPAI_CALL_TITLE", None)
+        for key, val in get_turn_env().items():
+            if val:
+                child_env[key] = val
+        return await orig_start(
+            cmd,
+            cwd=cwd,
+            env=child_env,
+            headless_notifications=headless_notifications,
+        )
+
+    setattr(transport, "start", _start_with_turn_context)
 
 
 class BaseRpcSession:
@@ -781,6 +875,16 @@ class BaseRpcSession:
         )
         if bind_client_id:
             bind_router_client_id(self._rpc)
+
+        self._turn_context_file: Path = _default_turn_context_file(self._spec.name, id(self))
+        self._active_turn_env: dict[str, str] = {}
+        setattr(self._rpc, "active_turn_env", self._active_turn_env)
+        setattr(self._rpc, "turn_context_file", str(self._turn_context_file))
+        bind_turn_context_env(
+            self._rpc,
+            context_file=self._turn_context_file,
+            get_turn_env=self._current_turn_propagation_env,
+        )
 
         self._rpc_seq: int = 0
         self._turn_done: asyncio.Future[dict[str, Any]] | None = None
@@ -988,6 +1092,47 @@ class BaseRpcSession:
                 pass
         return self._spec.name
 
+    def _current_turn_propagation_env(self) -> dict[str, str]:
+        """Return sanitized per-turn attribution env vars for ``OmpRpcProcess`` and child hooks."""
+        env: dict[str, str] = {}
+        clean_id = sanitize_call_id(self._durable_call_id)
+        if clean_id:
+            env["MYPAI_PARENT_CALL_ID"] = clean_id
+        clean_title = sanitize_call_title(self._session_title())
+        if clean_title:
+            env["MYPAI_CALL_TITLE"] = clean_title
+        return env
+
+    def _sync_rpc_turn_propagation(
+        self,
+        *,
+        parent_call_id: str | None,
+        call_title: str | None,
+    ) -> None:
+        clean_id = sanitize_call_id(parent_call_id)
+        clean_title = sanitize_call_title(call_title)
+        self._active_turn_env.clear()
+        if clean_id:
+            self._active_turn_env["MYPAI_PARENT_CALL_ID"] = clean_id
+        if clean_title:
+            self._active_turn_env["MYPAI_CALL_TITLE"] = clean_title
+        active_turn = getattr(self._rpc, "_active_turn", None)
+        if isinstance(active_turn, dict):
+            active_turn["parent_call_id"] = clean_id
+            active_turn["call_title"] = clean_title
+        _write_turn_context_file(
+            self._turn_context_file,
+            session_name=self.name,
+            parent_call_id=clean_id,
+            call_title=clean_title,
+        )
+
+    def _remove_turn_context_file(self) -> None:
+        try:
+            self._turn_context_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+
     def _reset_durable_telemetry_state(self) -> None:
         self._durable_call_id = None
         self._durable_started_at = None
@@ -999,6 +1144,7 @@ class BaseRpcSession:
         self._durable_model = None
         self._durable_resolved_model = None
         self._durable_metadata = {}
+        self._sync_rpc_turn_propagation(parent_call_id=None, call_title=self._session_title())
 
     async def _begin_durable_turn_telemetry(
         self,
@@ -1022,7 +1168,11 @@ class BaseRpcSession:
         meta.setdefault("session", self.name)
         if turn_id:
             meta["turn_id"] = turn_id
+        call_title = sanitize_call_title(self._session_title())
+        if call_title:
+            meta.setdefault("call_title", call_title)
         self._durable_metadata = meta
+        self._sync_rpc_turn_propagation(parent_call_id=call_id, call_title=call_title)
 
         if self._db is None or not hasattr(self._db, "upsert_turn_telemetry"):
             return call_id
@@ -1260,6 +1410,7 @@ class BaseRpcSession:
                             "error": f"Closed ({reason})",
                         }
                     )
+        self._remove_turn_context_file()
 
     def _settle_turn_future(self, payload: dict[str, Any]) -> None:
         if self._turn_done is not None and not self._turn_done.done():
@@ -1300,12 +1451,14 @@ class BaseRpcSession:
 __all__ = [
     "DEFAULT_MAX_TRACKED_TURNS",
     "GATEWAY_ROUTER_CLIENT_ID",
+    "MAX_CALL_TITLE_LEN",
     "MAX_LIVE_TRACE_EVENTS",
     "MAX_LIVE_TRACE_TOOLS",
     "MAX_THINKING_CHUNK_CHARS",
     "MAX_THINKING_TURN_CHARS",
     "MAX_TOOL_ARGS_PREVIEW_CHARS",
     "MAX_TOOL_OUTPUT_PREVIEW_CHARS",
+    "MYPAI_TURN_CONTEXT_FILE_ENV",
     "BaseRpcSession",
     "SessionLiveTraceBuffer",
     "SessionTurnRecord",
@@ -1313,11 +1466,13 @@ __all__ = [
     "TurnMode",
     "TurnStatus",
     "bind_router_client_id",
+    "bind_turn_context_env",
     "extract_thinking_delta",
     "format_peer_envelope",
     "format_tool_args_preview",
     "format_tool_output_preview",
     "normalize_turn_status",
     "redact_trace_preview",
+    "sanitize_call_title",
     "sanitize_peer_sender",
 ]

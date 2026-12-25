@@ -193,7 +193,6 @@ skills:
         "mypai",
         "sandbox-ctl",
         "local-pim",
-        "statelog",
         "biofeedback",
         "chat-history-recall",
         "german",

@@ -43,13 +43,31 @@ from mypai.cli.shim_common import (
     ShimError,
     _is_haiku_tier,
     build_isolated_omp_command,
+    is_cloud_provider_prefix,
     resolve_effort,
     resolve_model,
     run_omp,
     stage_base64_image,
 )
-from mypai.cli.telemetry import PARENT_CALL_ID_ENV, TurnTelemetry
+from mypai.cli.telemetry import (
+    CALLER_TYPE_ENV,
+    LIFEOS_HOOK_NAME_ENV,
+    PARENT_CALL_ID_ENV,
+    TurnTelemetry,
+    normalize_hook_name,
+    resolve_caller_type,
+    resolve_parent_call_id,
+    resolve_telemetry_source,
+)
 from mypai.defaults import DEFAULT_ROUTER_BASE_URL
+from mypai.http_clients import (
+    CALL_ID_HEADER,
+    CLIENT_ID_HEADER,
+    PARENT_CALL_ID_HEADER,
+    sanitize_call_id,
+)
+
+HOOK_MODEL_ENV = "LIFEOS_HOOK_MODEL"
 
 VERSION = "1.0.0"
 VERSION_BANNER = f"{VERSION} (claude-shim omp backend)"
@@ -393,6 +411,24 @@ def new_session_id() -> str:
     return str(uuid.uuid4())
 
 
+def resolve_hook_model_override(
+    environ: Mapping[str, str] | None = None,
+) -> str | None:
+    """Resolve optional fail-local ``LIFEOS_HOOK_MODEL`` override (e.g. ``tiny`` -> ``llama.cpp/tiny``)."""
+    env = os.environ if environ is None else environ
+    raw = (env.get(HOOK_MODEL_ENV) or "").strip()
+    if not raw:
+        return None
+    if "/" in raw:
+        prov, leaf = raw.split("/", 1)
+        if not prov.strip() or not leaf.strip() or is_cloud_provider_prefix(prov):
+            return None
+        return f"{prov.strip()}/{leaf.strip()}"
+    if is_cloud_provider_prefix(raw):
+        return None
+    return f"llama.cpp/{raw}"
+
+
 def child_environment(
     session_id: str,
     environ: dict[str, str] | os._Environ[str] | None = None,
@@ -410,11 +446,13 @@ def child_environment(
     env = dict(os.environ if environ is None else environ)
     env.pop(BRIDGE_REQUEST_ENV, None)
     env.pop(BRIDGE_PATH_ENV, None)
+    env.pop(CALLER_TYPE_ENV, None)
     env[SESSION_ID_ENV] = session_id
     env["OMP_EPHEMERAL"] = "1"
     env[ROUTER_CLIENT_ID_ENV] = LIFEOS_ROUTER_CLIENT_ID
-    if call_id:
-        env[PARENT_CALL_ID_ENV] = call_id
+    clean_call_id = sanitize_call_id(call_id)
+    if clean_call_id:
+        env[PARENT_CALL_ID_ENV] = clean_call_id
     return env
 
 
@@ -1025,6 +1063,7 @@ def run_direct_router(
     temperature: float | None = None,
     timeout_seconds: float | None = None,
     call_id: str | None = None,
+    parent_call_id: str | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> DirectRunResult:
     """Invoke local-router ``/v1/chat/completions`` directly via stdlib urllib (no proxy, loopback-only)."""
@@ -1052,10 +1091,14 @@ def run_direct_router(
     headers: dict[str, str] = {
         "Content-Type": "application/json",
         "Accept": "application/json",
-        "X-Client-Id": LIFEOS_ROUTER_CLIENT_ID,
+        CLIENT_ID_HEADER: LIFEOS_ROUTER_CLIENT_ID,
     }
-    if call_id:
-        headers["X-MyPAI-Call-Id"] = call_id
+    clean_call_id = sanitize_call_id(call_id)
+    if clean_call_id:
+        headers[CALL_ID_HEADER] = clean_call_id
+    resolved_parent = resolve_parent_call_id(parent_call_id, environ=environ)
+    if resolved_parent:
+        headers[PARENT_CALL_ID_HEADER] = resolved_parent
 
     raw_body = json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(endpoint, data=raw_body, method="POST", headers=headers)
@@ -1223,18 +1266,30 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     tools_disabled = config.tools_flag is not None and _is_disabled_tool_spec(config.tools_flag)
-    target_model = resolve_model(config.cli_model, tools_disabled=tools_disabled)
+    hook_model_override = resolve_hook_model_override(os.environ)
+    target_model = hook_model_override or resolve_model(
+        config.cli_model, tools_disabled=tools_disabled
+    )
     target_effort = resolve_effort(config.cli_effort, model=target_model)
     tool_args = resolve_tool_args(config.tools_flag, config.allowed_tools, config.disallowed_tools)
     bridge_extension = resolve_bridge_extension()
 
     stdin_text = "" if stdin_is_tty else sys.stdin.read()
     sid = config.session_id or new_session_id()
+    caller_type = resolve_caller_type(
+        environ=os.environ,
+        allow_gui=False,
+        stdin_is_tty=stdin_is_tty,
+    )
+    source = resolve_telemetry_source(config.source, runner="claude-shim", environ=os.environ)
+    hook_label = normalize_hook_name(os.environ.get(LIFEOS_HOOK_NAME_ENV))
     telemetry = TurnTelemetry(
         runner="claude-shim",
         lane="local",
-        source=config.source,
+        source=source,
         parent_call_id=config.parent_call_id,
+        caller_type=caller_type,
+        allow_gui_caller_type=False,
         client_id=LIFEOS_ROUTER_CLIENT_ID,
         model=target_model,
         session_id=sid,
@@ -1242,6 +1297,7 @@ def main(argv: list[str] | None = None) -> int:
             "requested_model": config.cli_model or None,
             "effort": target_effort,
             "agent_name": config.agent_name or None,
+            **({"hook_name": hook_label} if hook_label else {}),
         },
     )
 
@@ -1271,6 +1327,7 @@ def main(argv: list[str] | None = None) -> int:
                     temperature=config.temperature,
                     timeout_seconds=config.timeout_seconds,
                     call_id=telemetry.call_id,
+                    parent_call_id=telemetry.parent_call_id,
                 )
                 parsed = direct_res.parsed
                 failed = (

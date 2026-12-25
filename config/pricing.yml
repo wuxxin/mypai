@@ -51,3 +51,9 @@ cloud_models:
     cache_read: 0.075
     cache_write: 0.0
     output: 2.50
+  - match: "deepseek-*"
+    reference: "deepseek-api"
+    input: 0.30
+    cache_read: 0.006
+    cache_write: 0.0
+    output: 1.20

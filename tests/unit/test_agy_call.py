@@ -1,0 +1,265 @@
+"""Unit tests for Phase 20 ``agy-call --workflow`` model & token extraction + transcript fallback."""
+
+from __future__ import annotations
+
+import http.server
+import json
+import subprocess
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from mypai.cli import agy_call
+from mypai.cli.common import (
+    extract_agy_stream_json_meta,
+    read_agy_transcript_meta,
+    resolve_agy_transcript_path,
+)
+
+
+def _make_fake_agy(tmp_path: Path) -> Path:
+    p = tmp_path / "fake-bin" / "agy"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    p.chmod(0o755)
+    return p
+
+
+def test_extract_agy_stream_json_meta_handles_stats_models_aliases_and_ignores_unknown() -> None:
+    ndjson = "\n".join(
+        [
+            json.dumps(
+                {
+                    "event": "init",
+                    "conversationId": "ba576d94-58e8-4dcf-83dd-808dcc700ddb",
+                    "model": "unknown",
+                }
+            ),
+            json.dumps(
+                {
+                    "event": "result",
+                    "result": {
+                        "response": "planned",
+                        "stats": {
+                            "models": {
+                                "gemini-4-neon-high": {
+                                    "tokens": {
+                                        "input": 4200,
+                                        "cached": 1800,
+                                        "candidates": 640,
+                                    }
+                                }
+                            }
+                        },
+                    },
+                }
+            ),
+        ]
+    )
+    meta = extract_agy_stream_json_meta(ndjson)
+    assert meta["conversation_id"] == "ba576d94-58e8-4dcf-83dd-808dcc700ddb"
+    assert meta["model"] == "gemini-4-neon-high"
+    assert meta["input_tokens"] == 4200
+    assert meta["cached_input_tokens"] == 1800
+    assert meta["output_tokens"] == 640
+
+
+def test_agy_call_workflow_backfills_model_and_tokens_from_transcript_planner_response(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fake_agy = _make_fake_agy(tmp_path)
+    app_data_dir = tmp_path / "antigravity"
+    conv_id = "11112222-3333-4444-5555-666677778888"
+    tx_path = app_data_dir / "brain" / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
+    tx_path.parent.mkdir(parents=True, exist_ok=True)
+    tx_path.write_text(
+        "\n".join(
+            [
+                json.dumps({"type": "USER_INPUT", "text": "secret prompt never read"}),
+                json.dumps(
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "model": "gemini-4-neon-high",
+                        "input_tokens": 12000,
+                        "cache_read_tokens": 8000,
+                        "output_tokens": 500,
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "model": "gemini-4-neon-high",
+                        "input_tokens": 3000,
+                        "cache_read_tokens": 2500,
+                        "output_tokens": 350,
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    assert (
+        resolve_agy_transcript_path(
+            conversation_id=conv_id, env={"ANTIGRAVITY_APP_DATA_DIR": str(app_data_dir)}
+        )
+        == tx_path
+    )
+    tx_meta = read_agy_transcript_meta(tx_path)
+    assert tx_meta is not None
+    assert tx_meta["model"] == "gemini-4-neon-high"
+    assert tx_meta["input_tokens"] == 15000
+    assert tx_meta["cached_input_tokens"] == 10500
+    assert tx_meta["output_tokens"] == 850
+
+    posts: list[dict[str, Any]] = []
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            posts.append(json.loads(self.rfile.read(length).decode("utf-8")))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    # Simulate real `agy --output-format stream-json` omitting model and usage
+    def _fake_run(
+        cmd: list[str],
+        *,
+        env: dict[str, str],
+        capture_output: bool = False,
+        text: bool = False,
+        check: bool = False,
+    ) -> subprocess.CompletedProcess[str]:
+        del env, capture_output, text, check
+        stdout = "\n".join(
+            [
+                json.dumps({"event": "init", "conversation_id": conv_id}),
+                json.dumps({"event": "result", "result": {"response": "build ok"}}),
+            ]
+        )
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=stdout + "\n", stderr="")
+
+    monkeypatch.setenv("SANDBOX_NAME", "mypai")
+    monkeypatch.setenv("PI_AGY_PATH", str(fake_agy))
+    monkeypatch.setenv("ANTIGRAVITY_APP_DATA_DIR", str(app_data_dir))
+    monkeypatch.setenv("PRINCIPAL_GATEWAY_URL", f"http://127.0.0.1:{port}")
+    monkeypatch.setenv("PRINCIPAL_GATEWAY_TOKEN", "tok-agy-tx")
+    monkeypatch.delenv("MYPAI_TELEMETRY_DISABLE", raising=False)
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    try:
+        rc = agy_call.main(["--workflow", "--source", "workflow:build-cloud", "Implement feature"])
+        assert rc == 0, capsys.readouterr().err
+        assert capsys.readouterr().out.strip() == "build ok"
+
+        done = [p for p in posts if p.get("status") == "done"]
+        assert len(done) == 1
+        assert done[0]["source"] == "workflow:build-cloud"
+        assert done[0]["model"] == "gemini-4-neon-high"
+        assert done[0]["resolved_model"] == "gemini-4-neon-high"
+        assert done[0]["session_id"] == conv_id
+        assert done[0]["input_tokens"] == 15000
+        assert done[0]["cached_input_tokens"] == 10500
+        assert done[0]["output_tokens"] == 850
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_agy_call_workflow_detects_single_newly_created_brain_transcript(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fake_agy = _make_fake_agy(tmp_path)
+    app_data_dir = tmp_path / "antigravity"
+    new_conv_id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+
+    posts: list[dict[str, Any]] = []
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            posts.append(json.loads(self.rfile.read(length).decode("utf-8")))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    def _fake_run(
+        cmd: list[str],
+        *,
+        env: dict[str, str],
+        capture_output: bool = False,
+        text: bool = False,
+        check: bool = False,
+    ) -> subprocess.CompletedProcess[str]:
+        del env, capture_output, text, check
+        tx = (
+            app_data_dir / "brain" / new_conv_id / ".system_generated" / "logs" / "transcript.jsonl"
+        )
+        tx.parent.mkdir(parents=True, exist_ok=True)
+        time.sleep(0.01)
+        tx.write_text(
+            json.dumps(
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "model": "gemini-helium-high",
+                    "input_tokens": 5500,
+                    "cache_read_tokens": 2000,
+                    "output_tokens": 410,
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        # No conversation_id, no model, no usage in stream-json output at all!
+        stdout = json.dumps({"event": "result", "result": {"response": "verified"}})
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=stdout + "\n", stderr="")
+
+    monkeypatch.setenv("SANDBOX_NAME", "mypai")
+    monkeypatch.setenv("PI_AGY_PATH", str(fake_agy))
+    monkeypatch.setenv("ANTIGRAVITY_APP_DATA_DIR", str(app_data_dir))
+    monkeypatch.setenv("PRINCIPAL_GATEWAY_URL", f"http://127.0.0.1:{port}")
+    monkeypatch.setenv("PRINCIPAL_GATEWAY_TOKEN", "tok-agy-scan")
+    monkeypatch.delenv("MYPAI_TELEMETRY_DISABLE", raising=False)
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    try:
+        rc = agy_call.main(["--workflow", "--source", "workflow:verify-cloud", "Verify diff"])
+        assert rc == 0, capsys.readouterr().err
+        assert capsys.readouterr().out.strip() == "verified"
+
+        done = [p for p in posts if p.get("status") == "done"]
+        assert len(done) == 1
+        assert done[0]["model"] == "gemini-helium-high"
+        assert done[0]["resolved_model"] == "gemini-helium-high"
+        assert done[0]["session_id"] == new_conv_id
+        assert done[0]["input_tokens"] == 5500
+        assert done[0]["cached_input_tokens"] == 2000
+        assert done[0]["output_tokens"] == 410
+    finally:
+        server.shutdown()
+        server.server_close()

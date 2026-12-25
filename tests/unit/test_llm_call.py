@@ -424,3 +424,69 @@ def test_llm_call_logical_model_alias_defaults_and_code_fence_parsing() -> None:
     assert llm_call.parse_and_validate_json_response('```json\n{"ok": true}\n```', schema) == {
         "ok": True
     }
+
+
+def test_llm_call_prevents_gui_caller_type_leak_and_forwards_parent_call_id_and_hook_source(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("LOCAL_ROUTER_BASE_URL", "http://mock-router:21080/v1")
+    monkeypatch.setenv("MYPAI_CALLER_TYPE", "interactive-gui")
+    monkeypatch.setenv("LIFEOS_HOOK_NAME", "MicroIntegrity.hook.ts")
+    monkeypatch.setenv("LIFEOS_HOOK_MODEL", "tiny")
+    monkeypatch.setenv("MYPAI_PARENT_CALL_ID", "CL-parent-llm-7")
+    monkeypatch.delenv("MYPAI_TELEMETRY_DISABLE", raising=False)
+
+    posted: list[dict[str, Any]] = []
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            posted.append(json.loads(self.rfile.read(length).decode("utf-8")))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    gw = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=gw.serve_forever, daemon=True).start()
+    monkeypatch.setenv("PRINCIPAL_GATEWAY_URL", f"http://127.0.0.1:{gw.server_address[1]}")
+    monkeypatch.setenv("PRINCIPAL_GATEWAY_TOKEN", "tok-llm-hook")
+
+    seen_headers: dict[str, str | None] = {}
+    seen_model: list[str] = []
+
+    def router_handler(request: httpx.Request) -> httpx.Response:
+        seen_headers["call_id"] = request.headers.get("x-mypai-call-id")
+        seen_headers["parent_call_id"] = request.headers.get("x-mypai-parent-call-id")
+        body = json.loads(request.content.decode("utf-8"))
+        seen_model.append(str(body.get("model")))
+        return httpx.Response(
+            200,
+            json={
+                "model": "tiny",
+                "choices": [{"message": {"role": "assistant", "content": "clean"}}],
+                "usage": {"prompt_tokens": 12, "completion_tokens": 3},
+            },
+        )
+
+    try:
+        rc = llm_call.main(
+            ["--local", "check integrity"], http_client=_mock_sync_client(router_handler)
+        )
+        assert rc == 0, capsys.readouterr().err
+        assert capsys.readouterr().out.strip() == "clean"
+        assert seen_model == ["tiny"]
+        assert seen_headers["call_id"] and seen_headers["call_id"].startswith("CL-")
+        assert seen_headers["parent_call_id"] == "CL-parent-llm-7"
+
+        done = [p for p in posted if p.get("status") == "done"]
+        assert len(done) == 1
+        assert done[0]["caller_type"] == "hook"
+        assert done[0]["source"] == "hook:MicroIntegrity"
+        assert done[0]["parent_call_id"] == "CL-parent-llm-7"
+    finally:
+        gw.shutdown()
+        gw.server_close()

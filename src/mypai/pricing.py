@@ -15,8 +15,12 @@ degrades gracefully with ``load_error`` / ``unmapped=True`` warnings instead.
 from __future__ import annotations
 
 import argparse
+import difflib
 import fnmatch
+import hashlib
 import json
+import os
+import re
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -29,7 +33,12 @@ from urllib.parse import urlparse
 import httpx
 import yaml
 
-from mypai.defaults import SYSTEM_MYPAI_SHARE_DIR, default_pricing_config_path
+from mypai.defaults import (
+    SYSTEM_MYPAI_SHARE_DIR,
+    default_pricing_config_path,
+    resolve_gateway_token,
+    resolve_gateway_url,
+)
 
 MIN_RATE_PER_MILLION = 0.0
 MAX_RATE_PER_MILLION = 1000.0
@@ -56,6 +65,11 @@ _LOCAL_MODEL_SERVICE_HINTS: tuple[tuple[str, str], ...] = (
 )
 
 HttpGetFn = Callable[[str, float], tuple[int, str]]
+HttpPostFn = Callable[[str, dict[str, Any], dict[str, str], float], tuple[int, str]]
+
+_DRIFT_REL_TOLERANCE = 0.05
+_USD_PER_M_RE = re.compile(r"\$\s*([0-9]+(?:\.[0-9]+)?)\s*(?:/|per\s+)?\s*(?:1\s*[mM]|million)\b")
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
 
 
 @dataclass(frozen=True)
@@ -307,7 +321,15 @@ def normalize_pricing_model(model: str | None) -> str:
     raw = (model or "").strip().lower()
     if not raw:
         return ""
-    for prefix in ("llama.cpp/", "local-router/", "google/", "gemini/", "openai/"):
+    for prefix in (
+        "llama.cpp/",
+        "local-router/",
+        "google/",
+        "gemini/",
+        "openai/",
+        "deepseek/",
+        "anthropic/",
+    ):
         if raw.startswith(prefix):
             raw = raw[len(prefix) :]
             break
@@ -436,6 +458,146 @@ def _default_http_get(url: str, timeout_s: float) -> tuple[int, str]:
     return int(resp.status_code), resp.text
 
 
+def _default_http_post(
+    url: str,
+    payload: dict[str, Any],
+    headers: dict[str, str],
+    timeout_s: float,
+) -> tuple[int, str]:
+    with httpx.Client(timeout=timeout_s) as client:
+        resp = client.post(url, json=payload, headers=headers)
+    return int(resp.status_code), resp.text
+
+
+def _strip_html_text(raw: str) -> str:
+    return " ".join(_HTML_TAG_RE.sub(" ", raw).split())
+
+
+def _is_valid_bounded_rate(val: float) -> bool:
+    return MIN_RATE_PER_MILLION <= val <= MAX_RATE_PER_MILLION
+
+
+def extract_vendor_candidate_rates(source_name: str, body: str) -> dict[str, dict[str, float]]:
+    """Conservatively parse bounded USD-per-1M-token rates from public vendor docs.
+
+    Validates every extracted rate against ``[0, 1000]`` and returns an empty dict
+    when the page structure does not clearly match expected pricing tables.
+    """
+    text = _strip_html_text(body)
+    if not text:
+        return {}
+    found: dict[str, dict[str, float]] = {}
+
+    def _capture_pair(section_re: str, target_key: str) -> None:
+        match = re.search(section_re, text, flags=re.IGNORECASE)
+        if not match:
+            return
+        window = text[match.start() : match.start() + 400]
+        rates = [float(m.group(1)) for m in _USD_PER_M_RE.finditer(window)]
+        bounded = [r for r in rates if _is_valid_bounded_rate(r)]
+        if len(bounded) >= 2:
+            found[target_key] = {"input": bounded[0], "output": bounded[1]}
+
+    low_name = source_name.strip().lower()
+    if "gemini" in low_name:
+        _capture_pair(r"gemini[- ]?(?:2\.5|3|4)?[- ]?pro\b", "gemini-pro-api")
+        _capture_pair(r"gemini[- ]?(?:2\.5|3|4)?[- ]?flash[- ]?lite\b", "gemini-flash-lite-api")
+        _capture_pair(r"gemini[- ]?(?:2\.5|3|4)?[- ]?flash\b(?!\s*[- ]?lite)", "gemini-flash-api")
+    elif "deepseek" in low_name:
+        _capture_pair(r"deepseek[- ]?(?:chat|flash|v[34])\b", "deepseek-flash")
+    return found
+
+
+def detect_pricing_drift(
+    config: PricingConfig,
+    extracted_by_reference: Mapping[str, Mapping[str, float]],
+    *,
+    rel_tolerance: float = _DRIFT_REL_TOLERANCE,
+) -> list[dict[str, Any]]:
+    """Compare validated vendor candidate rates against *config* and return material drifts."""
+    drifts: list[dict[str, Any]] = []
+    seen_refs: set[tuple[str, str]] = set()
+
+    def _compare(scope: str, key: str, rate: ModelRate) -> None:
+        cand = extracted_by_reference.get(rate.reference)
+        if not cand or (scope, key) in seen_refs:
+            return
+        seen_refs.add((scope, key))
+        for field_name in ("input", "output"):
+            if field_name not in cand:
+                continue
+            new_val = float(cand[field_name])
+            if not _is_valid_bounded_rate(new_val):
+                continue
+            old_val = float(getattr(rate, field_name))
+            denom = max(old_val, 0.01)
+            rel_diff = abs(new_val - old_val) / denom
+            if rel_diff > rel_tolerance:
+                drifts.append(
+                    {
+                        "scope": scope,
+                        "key": key,
+                        "reference": rate.reference,
+                        "field": field_name,
+                        "current": old_val,
+                        "observed": new_val,
+                    }
+                )
+
+    for svc_key, svc_rate in config.services_map().items():
+        _compare("local_services", svc_key, svc_rate)
+    for rule in config.cloud_models:
+        _compare("cloud_models", rule.match, rule.rate)
+    return drifts
+
+
+def build_proposed_pricing_diff(
+    config: PricingConfig,
+    *,
+    drifts: Sequence[Mapping[str, Any]],
+    stale: bool,
+    today: date | None = None,
+) -> str:
+    """Render a read-only unified YAML diff proposal (never writes to ``pricing.yml``)."""
+    if not drifts and not stale:
+        return ""
+    if not config.source_path:
+        return ""
+    src_path = Path(config.source_path)
+    if not src_path.is_file():
+        return ""
+    try:
+        original_text = src_path.read_text(encoding="utf-8")
+    except OSError:
+        return ""
+
+    ref_day = (today or date.today()).isoformat()
+    proposed_lines = original_text.splitlines()
+    updated_lines: list[str] = []
+    for line in proposed_lines:
+        if line.strip().startswith("updated_at:"):
+            updated_lines.append(f'updated_at: "{ref_day}"')
+        else:
+            updated_lines.append(line)
+
+    if drifts:
+        updated_lines.append("# Proposed rate updates detected from public vendor pricing pages:")
+        for item in drifts:
+            updated_lines.append(
+                f"# - {item['scope']}.{item['key']}.{item['field']} "
+                f"({item['reference']}): {item['current']} -> {item['observed']}"
+            )
+
+    diff = difflib.unified_diff(
+        proposed_lines,
+        updated_lines,
+        fromfile="config/pricing.yml",
+        tofile="config/pricing.yml (proposed)",
+        lineterm="",
+    )
+    return "\n".join(diff)
+
+
 def check_pricing(
     *,
     path: Path | str | None = None,
@@ -449,6 +611,7 @@ def check_pricing(
     stale, age_days = is_pricing_stale(cfg, today=today)
     fetch_results: dict[str, dict[str, Any]] = {}
     fetch_errors: list[str] = []
+    extracted_rates: dict[str, dict[str, float]] = {}
 
     if fetch and cfg.load_error is None:
         for name, url in cfg.urls_map().items():
@@ -467,6 +630,8 @@ def check_pricing(
                 }
                 if not reachable:
                     fetch_errors.append(f"{name}: HTTP {status_code}")
+                else:
+                    extracted_rates.update(extract_vendor_candidate_rates(name, body))
             except Exception as exc:
                 fetch_results[name] = {
                     "url": url,
@@ -476,9 +641,13 @@ def check_pricing(
                 }
                 fetch_errors.append(f"{name}: {str(exc)[:200]}")
 
-    ok = cfg.load_error is None and not stale and not fetch_errors
+    drifts = detect_pricing_drift(cfg, extracted_rates) if cfg.load_error is None else []
+    proposed_diff = build_proposed_pricing_diff(cfg, drifts=drifts, stale=stale, today=today)
+    ok = cfg.load_error is None and not stale and not fetch_errors and not drifts
+    needs_review = bool(stale or drifts or fetch_errors or cfg.load_error is not None)
     return {
         "ok": ok,
+        "needs_review": needs_review,
         "source_path": cfg.source_path,
         "load_error": cfg.load_error,
         "schema_version": cfg.schema_version,
@@ -490,8 +659,122 @@ def check_pricing(
         "cloud_models_count": len(cfg.cloud_models),
         "fetched": fetch,
         "sources": fetch_results,
+        "drift": drifts,
+        "proposed_diff": proposed_diff,
         "errors": [*([] if cfg.load_error is None else [cfg.load_error]), *fetch_errors],
     }
+
+
+def report_pricing_check_to_gateway(
+    result: Mapping[str, Any],
+    *,
+    gateway_url: str | None = None,
+    gateway_token: str | None = None,
+    env: Mapping[str, str] | None = None,
+    http_post: HttpPostFn = _default_http_post,
+) -> dict[str, Any]:
+    """Idempotently file a ``non_private`` Work Board ``ideas`` card (or inform fallback) on drift/staleness."""
+    if not result.get("needs_review"):
+        return {"reported": False, "action": "noop"}
+
+    source_env = os.environ if env is None else env
+    base_url = resolve_gateway_url(gateway_url, env=source_env).rstrip("/")
+    token = (
+        gateway_token.strip()
+        if gateway_token is not None
+        else resolve_gateway_token(env=source_env)
+    )
+    if not token:
+        return {"reported": False, "action": "skipped_no_token"}
+
+    reasons: list[str] = []
+    if result.get("load_error"):
+        reasons.append(f"load error: {result['load_error']}")
+    if result.get("stale"):
+        reasons.append(
+            f"pricing.yml stale (updated_at={result.get('updated_at')}, "
+            f"age_days={result.get('age_days')} > {result.get('stale_after_days')}d)"
+        )
+    drifts = list(result.get("drift") or [])
+    if drifts:
+        reasons.append(f"{len(drifts)} vendor rate drift(s) detected")
+    fetch_errs = [e for e in (result.get("errors") or []) if e != result.get("load_error")]
+    if fetch_errs:
+        reasons.append(f"source fetch issue(s): {', '.join(str(e) for e in fetch_errs)}")
+
+    digest_input = json.dumps(
+        {
+            "updated_at": result.get("updated_at"),
+            "stale": bool(result.get("stale")),
+            "drift": drifts,
+            "errors": list(result.get("errors") or []),
+        },
+        sort_keys=True,
+    ).encode("utf-8")
+    fingerprint = hashlib.sha256(digest_input).hexdigest()[:12]
+    idempotency_key = f"pricing-check:{result.get('updated_at') or 'missing'}:{fingerprint}"
+
+    desc_lines = [
+        "Monthly SSOT `config/pricing.yml` check flagged updates for Principal review "
+        "(read-only check; `config/pricing.yml` was NOT auto-modified).",
+        "",
+        "Findings:",
+        *[f"- {reason}" for reason in reasons],
+    ]
+    proposed_diff = str(result.get("proposed_diff") or "").strip()
+    if proposed_diff:
+        desc_lines.extend(["", "Proposed diff:", "```diff", proposed_diff[:6000], "```"])
+    description = "\n".join(desc_lines)
+
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {token}",
+    }
+    card_payload: dict[str, Any] = {
+        "title": "Review SSOT config/pricing.yml rate drift / staleness",
+        "description": description,
+        "source": "lifeos",
+        "privacy_scope": "non_private",
+        "status": "ideas",
+        "risk_level": "low",
+        "idempotency_key": idempotency_key,
+        "metadata": {
+            "workflow": "pricing-check",
+            "updated_at": result.get("updated_at"),
+            "stale": bool(result.get("stale")),
+            "drift_count": len(drifts),
+        },
+    }
+    try:
+        status_code, body = http_post(f"{base_url}/v1/board/cards", card_payload, headers, 10.0)
+        if 200 <= status_code < 300:
+            return {"reported": True, "action": "board_card", "status_code": status_code}
+    except Exception:
+        body = ""
+        status_code = 0
+
+    inform_payload: dict[str, Any] = {
+        "source": "workflow:pricing-check",
+        "caller_type": "workflow",
+        "tier": "info",
+        "urgency": "low",
+        "title": "SSOT pricing.yml check needs review",
+        "body": description[:4000],
+        "idempotency_key": idempotency_key,
+    }
+    try:
+        inf_code, _inf_body = http_post(f"{base_url}/v1/informs", inform_payload, headers, 10.0)
+        if 200 <= inf_code < 300:
+            return {"reported": True, "action": "principal_inform", "status_code": inf_code}
+        return {
+            "reported": False,
+            "action": "failed",
+            "board_status": status_code,
+            "inform_status": inf_code,
+            "detail": body[:200],
+        }
+    except Exception as exc:
+        return {"reported": False, "action": "failed", "detail": str(exc)[:200]}
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -505,7 +788,17 @@ def _build_parser() -> argparse.ArgumentParser:
     p_check.add_argument(
         "--fetch",
         action="store_true",
-        help="Perform read-only HTTPS reachability checks against declared source_urls",
+        help="Perform read-only HTTPS reachability & rate drift checks against declared source_urls",
+    )
+    p_check.add_argument(
+        "--report-gateway",
+        action="store_true",
+        help="Idempotently file a non_private Work Board ideas card (or inform) on drift/staleness",
+    )
+    p_check.add_argument(
+        "--gateway-url",
+        default=None,
+        help="Explicit Principal Gateway base URL for --report-gateway",
     )
     p_check.add_argument("--json", action="store_true", help="Emit JSON output")
     return parser
@@ -516,6 +809,7 @@ def main(
     *,
     env: Mapping[str, str] | None = None,
     http_get: HttpGetFn = _default_http_get,
+    http_post: HttpPostFn = _default_http_post,
 ) -> int:
     parser = _build_parser()
     args = parser.parse_args(list(sys.argv[1:] if argv is None else argv))
@@ -526,6 +820,13 @@ def main(
             env=env,
             http_get=http_get,
         )
+        if args.report_gateway and res.get("needs_review"):
+            res["report"] = report_pricing_check_to_gateway(
+                res,
+                gateway_url=args.gateway_url,
+                env=env,
+                http_post=http_post,
+            )
         if args.json:
             print(json.dumps(res, ensure_ascii=False))
         else:
@@ -533,11 +834,15 @@ def main(
             print(
                 f"pricing check [{status}] path={res['source_path']} "
                 f"updated_at={res['updated_at']} age_days={res['age_days']} "
-                f"stale={res['stale']} local={res['local_services_count']} "
-                f"cloud={res['cloud_models_count']}"
+                f"stale={res['stale']} drift={len(res['drift'])} "
+                f"local={res['local_services_count']} cloud={res['cloud_models_count']}"
             )
             for err in res["errors"]:
                 print(f"  - {err}")
+        if args.report_gateway and res.get("load_error") is None:
+            report = res.get("report")
+            if res["ok"] or (isinstance(report, dict) and report.get("reported")):
+                return 0
         return 0 if res["ok"] else 1
     return 2
 

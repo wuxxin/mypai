@@ -21,11 +21,20 @@ from mypai.cli.common import (
     extract_agy_stream_json_meta,
     extract_agy_stream_json_text,
     find_real_binary,
+    find_single_updated_agy_transcript,
     infer_caller_type,
     is_inside_sandbox,
+    read_agy_transcript_meta,
     reexec_in_sandbox,
+    resolve_agy_transcript_path,
+    snapshot_agy_brain_transcripts,
 )
-from mypai.cli.telemetry import PARENT_CALL_ID_ENV, ROUTER_CLIENT_ID_ENV, TurnTelemetry
+from mypai.cli.telemetry import (
+    CALL_TITLE_ENV,
+    PARENT_CALL_ID_ENV,
+    ROUTER_CLIENT_ID_ENV,
+    TurnTelemetry,
+)
 
 _USAGE = """Usage: agy-call [options] [-- <agy-args...>]
 
@@ -444,7 +453,12 @@ def main(argv: list[str] | None = None) -> int:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 2
         req_model = _extract_flag_value(extra_flags, ("-m", "--model"))
-        telemetry_title = (env.get("MYPAI_SESSION_TITLE") or "").strip() or None
+        req_conv = _extract_flag_value(extra_flags, ("--conversation", "-r", "--resume"))
+        telemetry_title = (
+            (env.get(CALL_TITLE_ENV) or "").strip()
+            or (env.get("MYPAI_SESSION_TITLE") or "").strip()
+            or None
+        )
         telemetry = _RichTurnTelemetry(
             runner="agy-call",
             lane="cloud",
@@ -453,6 +467,7 @@ def main(argv: list[str] | None = None) -> int:
             caller_type=caller_type,
             client_id=env.get(ROUTER_CLIENT_ID_ENV),
             model=req_model,
+            session_id=req_conv,
             title=telemetry_title,
             harness_call="agy-call --workflow",
             resolved_model=req_model,
@@ -471,6 +486,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"-p={workflow_prompt}",
             ]
         )
+        before_transcripts = snapshot_agy_brain_transcripts(env=env)
         telemetry.start()
         proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
         if opts.trace_file:
@@ -480,17 +496,57 @@ def main(argv: list[str] | None = None) -> int:
         if proc.stderr:
             sys.stderr.write(proc.stderr)
         meta = extract_agy_stream_json_meta(proc.stdout)
-        telemetry.resolved_model = meta["model"] or req_model
-        telemetry.session_size_bytes = len(proc.stdout.encode("utf-8"))
+        resolved_conv_id = meta.get("conversation_id") or req_conv
+        resolved_model = meta.get("model")
+        in_tok = meta.get("input_tokens")
+        cached_tok = meta.get("cached_input_tokens")
+        out_tok = meta.get("output_tokens")
+        session_size_bytes = len(proc.stdout.encode("utf-8"))
+
+        # Backfill model and PLANNER_RESPONSE token usage from transcript.jsonl when
+        # stream-json omits model or token counters.
+        tokens_missing = (in_tok is None and out_tok is None) or (
+            (in_tok or 0) == 0 and (out_tok or 0) == 0
+        )
+        if not resolved_model or tokens_missing:
+            tx_path = resolve_agy_transcript_path(
+                conversation_id=resolved_conv_id or env.get("ANTIGRAVITY_CONVERSATION_ID"),
+                transcript_path=meta.get("transcript_path"),
+                env=env,
+            )
+            if tx_path is None:
+                detected = find_single_updated_agy_transcript(before_transcripts, env=env)
+                if detected is not None:
+                    detected_cid, tx_path = detected
+                    resolved_conv_id = resolved_conv_id or detected_cid
+            if tx_path is not None:
+                tx_meta = read_agy_transcript_meta(tx_path)
+                if tx_meta is not None:
+                    if not resolved_model and tx_meta.get("model"):
+                        resolved_model = tx_meta["model"]
+                    if tokens_missing and (
+                        (tx_meta.get("input_tokens") or 0) > 0
+                        or (tx_meta.get("output_tokens") or 0) > 0
+                    ):
+                        in_tok = tx_meta["input_tokens"]
+                        cached_tok = tx_meta["cached_input_tokens"]
+                        out_tok = tx_meta["output_tokens"]
+                    if tx_meta.get("session_size_bytes") is not None:
+                        session_size_bytes = int(tx_meta["session_size_bytes"])
+
+        final_model = resolved_model or req_model
+        telemetry.resolved_model = final_model
+        telemetry.session_size_bytes = session_size_bytes
         raw_cost = meta.get("cost_usd")
         if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool) and raw_cost >= 0:
             telemetry.cost_usd = float(raw_cost)
         telemetry.finish(
             status="done" if proc.returncode == 0 else "error",
-            model=meta["model"] or req_model,
-            input_tokens=meta["input_tokens"],
-            cached_input_tokens=meta["cached_input_tokens"],
-            output_tokens=meta["output_tokens"],
+            model=final_model,
+            session_id=resolved_conv_id,
+            input_tokens=in_tok,
+            cached_input_tokens=cached_tok,
+            output_tokens=out_tok,
             error_summary=(proc.stderr.strip() or f"agy exited with code {proc.returncode}")
             if proc.returncode != 0
             else None,

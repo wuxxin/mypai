@@ -122,10 +122,27 @@ const LOG_PATH = process.env.OMP_BRIDGE_LOG;
 // (VoiceCompletion.hook.ts reads the transcript mirror this bridge dispatches); OMP_VOICE=0 keeps
 // its per-launch meaning by dropping this hook from the session's Stop set. (2026-11-20)
 const VOICE_HOOK = "VoiceCompletion.hook.ts";
-// PromptProcessing runs on every UserPromptSubmit + Stop to generate a 40-token JSON tab title /
-// session name. Disabling reasoning keeps it at ~2.3 s via claude-shim's direct router fast-path
-// instead of burning 300-700 thinking tokens on single-slot Strata.
+// PromptProcessing and MicroIntegrity run lightweight classification / naming / integrity
+// checks that belong on logical alias `tiny` (iGPU Vulkan0) with reasoning disabled,
+// reserving `chat` (dGPU Strata) for synthesis hooks.
 const PROMPT_PROCESSING_HOOK = "PromptProcessing.hook.ts";
+const MICRO_INTEGRITY_HOOK = "MicroIntegrity.hook.ts";
+const LIGHTWEIGHT_TINY_HOOKS = new Set([
+  PROMPT_PROCESSING_HOOK,
+  MICRO_INTEGRITY_HOOK,
+  "PromptProcessing",
+  "MicroIntegrity",
+]);
+const LIGHTWEIGHT_HOOK_MODEL = "tiny";
+const LIGHTWEIGHT_TOOLS_MODEL_NAME = "llama.cpp/tiny";
+const CALL_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+const MAX_CALL_TITLE_LEN = 128;
+const MAX_HOOK_NAME_LEN = 96;
+const MAX_TOOL_FAILURE_ERROR_CHARS = 500;
+const HOOK_SUFFIX_RE = /(?:\.hook)?\.(?:ts|tsx|js|mjs|cjs|sh|py)$/i;
+const FAST_SCAN_REFUSAL_RE = /refused:\s*a\s+recursive\s+grep\s+or\s+a\s+find\s+that\s+walks\s+a\s+tree/i;
+const FAST_SCAN_TOOL_HINT =
+  "Use native grep(pattern=..., path=...) or glob(pattern=..., path=...) instead of recursive grep/find.";
 // Fallback cap for hooks with no settings.json `timeout` field; registered hooks carry their own.
 const HOOK_TIMEOUT_MS = 30_000;
 // Claude Code gives every run a session id, and LifeOS hooks key their state files on it
@@ -183,9 +200,152 @@ export interface ClassifiedToolFailure {
   failureKind: ToolFailureKind;
 }
 
+const REDACTED = "[REDACTED]";
+const SECRET_PATTERNS: ReadonlyArray<{ re: RegExp; repl: string }> = [
+  { re: /-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----|$)/g, repl: REDACTED },
+  { re: /(\??)kpxc:\/\/(?!\[REDACTED\])[^\s'"`,;)}\]]+/gi, repl: `$1kpxc://${REDACTED}` },
+  { re: /([A-Za-z][A-Za-z0-9+.-]{0,31}:\/\/[^:\s/@'"`]{1,128}):([^@\s/'"`]{1,512})@/g, repl: `$1:${REDACTED}@` },
+  { re: /\b(Authorization)(\s*[:=]\s*)(Bearer|Basic|Token|Digest|Bot|ApiKey)\s+(?!\[REDACTED\])([^\s'"`,;)}\]]+)/gi, repl: `$1$2$3 ${REDACTED}` },
+  { re: /\b(Bearer|Basic)\s+(?!\[REDACTED\])([A-Za-z0-9._~+/=-]{6,})/gi, repl: `$1 ${REDACTED}` },
+  { re: /\beyJ[A-Za-z0-9_-]{4,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b/g, repl: REDACTED },
+  { re: /\b(?:sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{12,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{16,}|hf_[A-Za-z0-9]{10,}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[0-9A-Za-z-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|(?:glpat|gldt)-[A-Za-z0-9_-]{10,}|npm_[A-Za-z0-9]{10,}|pypi-[A-Za-z0-9_-]{10,})\b/g, repl: REDACTED },
+  { re: /\b([A-Za-z0-9_.-]{0,48}(?:password|passwd|secret|api[_-]?key|access[_-]?key|private[_-]?key|token|credential|cookie))(\s*[:=]\s*)(?!\[REDACTED\])(?:"[^"\\]{0,256}"|'[^'\\]{0,256}'|[^\s,;&)}\]"']+)/gi, repl: `$1$2${REDACTED}` },
+  { re: /(--(?:[A-Za-z0-9_-]{0,48}-)?(?:password|passwd|secret|token|api-key|api_key|authorization))(\s+)(?!\[REDACTED\])(?:"[^"\\]{0,256}"|'[^'\\]{0,256}'|[^\s"'-][^\s"']*)/gi, repl: `$1$2${REDACTED}` },
+];
+
+/** Scrub secrets/credentials and bound length before logging tool failure text. */
+export function redactAndTruncateToolError(raw: string, maxChars = MAX_TOOL_FAILURE_ERROR_CHARS): string {
+  let out = raw.replace(/\r\n/g, "\n").trim();
+  if (!out) return "";
+  for (const { re, repl } of SECRET_PATTERNS) {
+    out = out.replace(re, repl);
+  }
+  if (out.length <= maxChars) return out;
+  if (maxChars <= 1) return "…";
+  return `${out.slice(0, maxChars - 1).trimEnd()}…`;
+}
+
+/** Validate an ASCII call/parent call ID (<= 128 chars, `^[A-Za-z0-9._:-]+$`). */
+export function sanitizeCallId(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || !CALL_ID_RE.test(trimmed)) return undefined;
+  return trimmed;
+}
+
+/** Sanitize a call title to printable ASCII (<= 128 chars). */
+export function sanitizeCallTitle(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const ascii = raw.replace(/[^\x20-\x7e]+/g, " ").replace(/\s+/g, " ").trim();
+  if (!ascii) return undefined;
+  return ascii.slice(0, MAX_CALL_TITLE_LEN);
+}
+
+/** Normalize a hook filename or URL leaf into a stable non-secret ASCII hook label. */
+export function normalizeHookLabel(raw: string): string {
+  const leaf = raw.trim().split("/").pop() ?? raw.trim();
+  const stripped = leaf.replace(HOOK_SUFFIX_RE, "").trim();
+  const safe = stripped.replace(/[^A-Za-z0-9._:-]+/g, "-").replace(/^-+|-+$/g, "");
+  return (safe || "hook").slice(0, MAX_HOOK_NAME_LEN);
+}
+
+export interface TurnAttribution {
+  parentCallId?: string;
+  callTitle?: string;
+}
+
+/** Resolve active turn attribution from `MYPAI_TURN_CONTEXT_FILE` (RPC turns) or process env. */
+export function resolveTurnAttribution(env: Record<string, string | undefined> = process.env): TurnAttribution {
+  let parentCallId: string | undefined;
+  let callTitle: string | undefined;
+
+  const ctxFile = env.MYPAI_TURN_CONTEXT_FILE?.trim();
+  if (ctxFile) {
+    try {
+      const parsed = JSON.parse(readFileSync(ctxFile, "utf8")) as Record<string, unknown>;
+      if (parsed && typeof parsed === "object") {
+        parentCallId = sanitizeCallId(parsed.parent_call_id);
+        callTitle = sanitizeCallTitle(parsed.call_title);
+      }
+    } catch {
+      /* fail open when context file is missing or mid-rotation */
+    }
+  }
+
+  parentCallId ??= sanitizeCallId(env.MYPAI_PARENT_CALL_ID) ?? sanitizeCallId(env.MYPAI_CALL_ID);
+  callTitle ??= sanitizeCallTitle(env.MYPAI_CALL_TITLE) ?? sanitizeCallTitle(env.MYPAI_SESSION_TITLE);
+  return { parentCallId, callTitle };
+}
+
+/** Build sanitized hook subprocess env with parentage, hook source, and lightweight tiny routing. */
+export function buildHookSubprocessEnv(
+  reg: HookReg,
+  baseEnv: Record<string, string | undefined> = process.env,
+): Record<string, string | undefined> {
+  const hookEnv: Record<string, string | undefined> = { ...baseEnv };
+  delete hookEnv.LIFEOS_BRIDGE;
+  delete hookEnv.LIFEOS_BRIDGE_EXTENSION;
+  delete hookEnv.MYPAI_CALLER_TYPE;
+  hookEnv.OMP_BRIDGE_DISABLE = "1";
+
+  const rawHook = hookName(reg);
+  const label = normalizeHookLabel(rawHook);
+  const attr = resolveTurnAttribution(baseEnv);
+
+  hookEnv.LIFEOS_HOOK_NAME = label;
+  hookEnv.MYPAI_CALLER_TYPE = "hook";
+  hookEnv.MYPAI_CALL_SOURCE = `hook:${label}`;
+  hookEnv.MYPAI_CALLER_SOURCE = `hook:${label}`;
+  if (attr.parentCallId) {
+    hookEnv.MYPAI_PARENT_CALL_ID = attr.parentCallId;
+  } else {
+    delete hookEnv.MYPAI_PARENT_CALL_ID;
+  }
+  if (attr.callTitle) {
+    hookEnv.MYPAI_CALL_TITLE = attr.callTitle;
+  } else {
+    delete hookEnv.MYPAI_CALL_TITLE;
+  }
+
+  if (LIGHTWEIGHT_TINY_HOOKS.has(rawHook) || LIGHTWEIGHT_TINY_HOOKS.has(label)) {
+    hookEnv.LIFEOS_HOOK_MODEL = LIGHTWEIGHT_HOOK_MODEL;
+    hookEnv.LIFEOS_TOOLS_MODEL_NAME = LIGHTWEIGHT_TOOLS_MODEL_NAME;
+    hookEnv.LIFEOS_TOOLS_MODEL_EFFORT = "off";
+  }
+  return hookEnv;
+}
+
+/** Build sanitized loopback HTTP hook headers carrying hook parentage and identity. */
+export function buildHttpHookHeaders(
+  reg: Extract<HookReg, { type: "http" }>,
+  baseEnv: Record<string, string | undefined> = process.env,
+): Record<string, string> {
+  const label = normalizeHookLabel(hookName(reg));
+  const attr = resolveTurnAttribution(baseEnv);
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    "X-MyPAI-Hook-Name": label,
+    "X-MyPAI-Caller-Type": "hook",
+    "X-MyPAI-Call-Source": `hook:${label}`,
+  };
+  if (attr.parentCallId) {
+    headers["X-MyPAI-Parent-Call-Id"] = attr.parentCallId;
+  }
+  if (attr.callTitle) {
+    headers["X-MyPAI-Call-Title"] = attr.callTitle;
+  }
+  if (isPulseHookUrl(reg.url)) {
+    const token = resolvePulseHttpAuthToken();
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+  }
+  return headers;
+}
+
 /** Classify a failed tool result as either a policy/interceptor refusal or a real tool error. */
 export function classifyToolFailure(rawContent: string, wasPolicyBlocked: boolean): ClassifiedToolFailure {
-  const trimmed = rawContent.trim();
+  const trimmed = redactAndTruncateToolError(rawContent);
   const isPolicyRefusal = wasPolicyBlocked || POLICY_REFUSAL_PATTERNS.some((re) => re.test(trimmed));
   if (isPolicyRefusal) {
     const stripped = trimmed.replace(/^(?:\[policy-refusal\]\s*)+/i, "").trim();
@@ -398,13 +558,7 @@ async function runHttpHook(reg: Extract<HookReg, { type: "http" }>, payload: Rec
   if (!isAllowedLoopbackHookUrl(reg.url)) {
     return { ok: false, out: "", err: "rejected non-loopback url", ms: 0, exit: null };
   }
-  const headers: Record<string, string> = { "Content-Type": "application/json" };
-  if (isPulseHookUrl(reg.url)) {
-    const token = resolvePulseHttpAuthToken();
-    if (token) {
-      headers.Authorization = `Bearer ${token}`;
-    }
-  }
+  const headers = buildHttpHookHeaders(reg);
   try {
     const resp = await fetch(reg.url, {
       method: "POST",
@@ -435,13 +589,7 @@ async function runHook(reg: HookReg, payload: Record<string, unknown>): Promise<
   if (reg.type === "http") return runHttpHook(reg, payload);
   const t0 = Date.now();
   try {
-    const hookEnv: Record<string, string | undefined> = { ...process.env };
-    delete hookEnv.LIFEOS_BRIDGE;
-    delete hookEnv.LIFEOS_BRIDGE_EXTENSION;
-    hookEnv.OMP_BRIDGE_DISABLE = "1";
-    if (hookName(reg) === PROMPT_PROCESSING_HOOK) {
-      hookEnv.LIFEOS_TOOLS_MODEL_EFFORT = "off";
-    }
+    const hookEnv = buildHookSubprocessEnv(reg);
     const proc = Bun.spawn(["sh", "-c", reg.command], {
       cwd: CONFIG_ROOT,
       env: hookEnv,
@@ -560,6 +708,102 @@ interface ToolResultInfo {
   content: string;
 }
 
+function extractTextFromContent(raw: unknown): string {
+  if (Array.isArray(raw)) {
+    return raw
+      .map((c: unknown) => {
+        if (typeof c === "string") return c;
+        if (c && typeof c === "object" && "text" in c && typeof (c as Record<string, unknown>).text === "string") {
+          return (c as Record<string, unknown>).text as string;
+        }
+        return JSON.stringify(c);
+      })
+      .filter((s) => s.length > 0)
+      .join("\n");
+  }
+  if (typeof raw === "string") return raw;
+  if (raw == null) return "";
+  if (typeof raw === "object") {
+    const rec = raw as Record<string, unknown>;
+    if (typeof rec.text === "string") return rec.text;
+    if (typeof rec.message === "string") return rec.message;
+  }
+  return JSON.stringify(raw);
+}
+
+const GENERIC_ERROR_SENTINELS = new Set(["unknown error", "error", "tool failed", "failed"]);
+
+/** Extract the real tool error message/code from an omp `tool_result` event before fallback. */
+export function extractToolFailureDetail(v: unknown, contentText: string): string {
+  const base = contentText.trim();
+  const baseIsGeneric = !base || GENERIC_ERROR_SENTINELS.has(base.toLowerCase());
+  if (!v || typeof v !== "object") return redactAndTruncateToolError(base);
+
+  const rec = v as Record<string, unknown>;
+  const candidates: string[] = [];
+  let exitCode: number | null = null;
+  let errorCode: string | null = null;
+
+  const inspectObj = (obj: unknown): void => {
+    if (!obj || typeof obj !== "object") return;
+    const m = obj as Record<string, unknown>;
+    if (exitCode === null && typeof m.exitCode === "number" && Number.isFinite(m.exitCode)) {
+      exitCode = m.exitCode;
+    } else if (exitCode === null && typeof m.exit_code === "number" && Number.isFinite(m.exit_code)) {
+      exitCode = m.exit_code;
+    }
+    if (!errorCode && typeof m.code === "string" && m.code.trim()) {
+      errorCode = m.code.trim();
+    }
+    if (typeof m.error === "string" && m.error.trim()) {
+      candidates.push(m.error.trim());
+    } else if (m.error && typeof m.error === "object") {
+      const eObj = m.error as Record<string, unknown>;
+      if (!errorCode && typeof eObj.code === "string" && eObj.code.trim()) {
+        errorCode = eObj.code.trim();
+      }
+      if (typeof eObj.message === "string" && eObj.message.trim()) {
+        candidates.push(eObj.message.trim());
+      }
+    }
+    for (const key of ["errorMessage", "error_message", "stderr", "reason", "message", "output", "stdout"]) {
+      const val = m[key];
+      if (typeof val === "string" && val.trim()) {
+        candidates.push(val.trim());
+      }
+    }
+    if ("content" in m && m.content !== undefined) {
+      const nested = extractTextFromContent(m.content).trim();
+      if (nested) candidates.push(nested);
+    }
+  };
+
+  if (!baseIsGeneric) {
+    candidates.push(base);
+  }
+  inspectObj(rec);
+  inspectObj(rec.details);
+  inspectObj(rec.result);
+
+  let chosen =
+    candidates.find((c) => c && !GENERIC_ERROR_SENTINELS.has(c.toLowerCase())) ??
+    (base || candidates[0] || "");
+
+  if (errorCode && chosen && !chosen.includes(errorCode)) {
+    chosen = `${errorCode}: ${chosen}`;
+  } else if (errorCode && !chosen) {
+    chosen = errorCode;
+  }
+  if (exitCode !== null && exitCode !== 0) {
+    if (!chosen) {
+      chosen = `exit code ${exitCode}`;
+    } else if (!new RegExp(`\\bexit(?:\\s+code)?\\s*[:=]?\\s*${exitCode}\\b`, "i").test(chosen)) {
+      chosen = `exit ${exitCode}: ${chosen}`;
+    }
+  }
+  return redactAndTruncateToolError(chosen);
+}
+
 function readToolResult(v: unknown): ToolResultInfo | null {
   if (!v || typeof v !== "object") return null;
   const name = "tool_name" in v && typeof v.tool_name === "string"
@@ -567,21 +811,7 @@ function readToolResult(v: unknown): ToolResultInfo | null {
     : "toolName" in v && typeof v.toolName === "string" ? v.toolName : "";
   const isErr = "isError" in v ? v.isError === true : false;
   const contentRaw = "content" in v ? v.content : undefined;
-  let contentText: string;
-  if (Array.isArray(contentRaw)) {
-    contentText = contentRaw
-      .map((c: unknown) => {
-        if (c && typeof c === "object" && "text" in c && typeof c.text === "string") return c.text;
-        return JSON.stringify(c);
-      })
-      .join("\n");
-  } else if (typeof contentRaw === "string") {
-    contentText = contentRaw;
-  } else if (contentRaw == null) {
-    contentText = "";
-  } else {
-    contentText = JSON.stringify(contentRaw);
-  }
+  const contentText = extractTextFromContent(contentRaw);
   return {
     name,
     input: "input" in v ? v.input : undefined,
@@ -1003,7 +1233,11 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
     if (denied) {
       tBlocked += 1;
       markPolicyBlocked(info.toolCallId);
-      return { block: true, reason: denied.parsed.reason || `blocked by LifeOS hook ${hookName(denied.reg)}` };
+      let denyReason = denied.parsed.reason || `blocked by LifeOS hook ${hookName(denied.reg)}`;
+      if (FAST_SCAN_REFUSAL_RE.test(denyReason) && !denyReason.includes("grep(pattern=")) {
+        denyReason = `${denyReason.trimEnd()} ${FAST_SCAN_TOOL_HINT}`;
+      }
+      return { block: true, reason: denyReason };
     }
     const ask = results.find((d) => d.parsed.decision === "ask");
     if (!ask) return;
@@ -1054,7 +1288,8 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
     if (!info) return;
     const wasPolicyBlocked = consumePolicyBlocked(info.toolCallId);
     const ccEvent = info.isError ? "PostToolUseFailure" : "PostToolUse";
-    const classified = info.isError ? classifyToolFailure(info.content, wasPolicyBlocked) : null;
+    const failureDetail = info.isError ? extractToolFailureDetail(event, info.content) : "";
+    const classified = info.isError ? classifyToolFailure(failureDetail, wasPolicyBlocked) : null;
     log(
       classified
         ? { event: "tool_result", tool: info.name, isError: true, failure_kind: classified.failureKind }
@@ -1068,7 +1303,7 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
           tool_input: info.input ?? {},
           error: classified.error,
           failure_kind: classified.failureKind,
-          tool_response_error: info.content,
+          tool_response_error: failureDetail,
           session_id: sid,
           transcript_path: mirror,
           cwd: process.cwd(),

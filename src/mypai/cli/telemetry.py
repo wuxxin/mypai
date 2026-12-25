@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import sys
 import threading
 import time
 import urllib.request
@@ -18,13 +20,21 @@ from typing import Any, Literal
 
 from mypai.defaults import resolve_gateway_url
 from mypai.gateway.ids import new_call_id
+from mypai.http_clients import sanitize_call_id
 
 PARENT_CALL_ID_ENV = "MYPAI_PARENT_CALL_ID"
 CALLER_SOURCE_ENV = "MYPAI_CALLER_SOURCE"
+CALL_SOURCE_ENV = "MYPAI_CALL_SOURCE"
 CALLER_TYPE_ENV = "MYPAI_CALLER_TYPE"
+CALL_TITLE_ENV = "MYPAI_CALL_TITLE"
+LIFEOS_HOOK_NAME_ENV = "LIFEOS_HOOK_NAME"
 ROUTER_CLIENT_ID_ENV = "MYPAI_ROUTER_CLIENT_ID"
 TELEMETRY_DISABLE_ENV = "MYPAI_TELEMETRY_DISABLE"
 _TRUTHY_DISABLE_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
+_HOOK_SUFFIX_RE = re.compile(r"(?:\.hook)?\.(?:ts|tsx|js|mjs|cjs|sh|py)$", re.IGNORECASE)
+_VALID_CALLER_TYPES: frozenset[str] = frozenset(
+    {"hook", "workflow", "interactive-terminal", "headless-harness", "interactive-gui", "session"}
+)
 
 DEFAULT_TELEMETRY_TIMEOUT_SECONDS = 0.8
 MAX_TELEMETRY_TIMEOUT_SECONDS = 1.0
@@ -46,17 +56,71 @@ def is_telemetry_disabled(environ: Mapping[str, str] | None = None) -> bool:
     return (env.get(TELEMETRY_DISABLE_ENV) or "").strip().lower() in _TRUTHY_DISABLE_VALUES
 
 
+def normalize_hook_name(raw: str | None) -> str | None:
+    """Normalize a LifeOS hook filename/label to a safe ASCII stem (e.g. ``PromptProcessing``)."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    leaf = cleaned.rsplit("/", 1)[-1].strip()
+    stem = _HOOK_SUFFIX_RE.sub("", leaf).strip()
+    safe = re.sub(r"[^A-Za-z0-9._:-]+", "-", stem).strip("-")
+    return safe[:96] or None
+
+
+def resolve_caller_type(
+    *,
+    explicit: str | None = None,
+    environ: Mapping[str, str] | None = None,
+    allow_gui: bool = False,
+    stdin_is_tty: bool | None = None,
+) -> str:
+    """Resolve explicit telemetry ``caller_type`` without inheriting leaked ``interactive-gui``.
+
+    Precedence:
+    1. Valid explicit *explicit* value (rejecting ``interactive-gui`` when ``allow_gui=False``)
+    2. ``"hook"`` when ``LIFEOS_HOOK_NAME`` is set
+    3. ``"workflow"`` when ``DAG_RUN_ID`` is set
+    4. Non-leaked ``MYPAI_CALLER_TYPE`` (``hook`` / ``workflow`` / ``session``; ``interactive-gui``
+       only when ``allow_gui=True``)
+    5. ``"interactive-terminal"`` when stdin is a TTY (and not hook/workflow)
+    6. ``"headless-harness"``
+    """
+    env = os.environ if environ is None else environ
+    if explicit:
+        cleaned = explicit.strip()
+        if cleaned in _VALID_CALLER_TYPES and (allow_gui or cleaned != "interactive-gui"):
+            return cleaned
+
+    if normalize_hook_name(env.get(LIFEOS_HOOK_NAME_ENV)):
+        return "hook"
+    if (env.get("DAG_RUN_ID") or "").strip():
+        return "workflow"
+
+    env_ctype = (env.get(CALLER_TYPE_ENV) or "").strip()
+    if env_ctype in ("hook", "workflow", "session"):
+        return env_ctype
+    if allow_gui and env_ctype == "interactive-gui":
+        return "interactive-gui"
+
+    try:
+        is_tty = sys.stdin.isatty() if stdin_is_tty is None else stdin_is_tty
+    except Exception:
+        is_tty = False
+    return "interactive-terminal" if is_tty else "headless-harness"
+
+
 def resolve_parent_call_id(
     explicit: str | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> str | None:
-    """Resolve parent call ID from explicit CLI flag or ``$MYPAI_PARENT_CALL_ID``."""
-    cleaned = (explicit or "").strip()
+    """Resolve ASCII-sanitized parent call ID from explicit CLI flag or ``$MYPAI_PARENT_CALL_ID``."""
+    cleaned = sanitize_call_id(explicit)
     if cleaned:
         return cleaned
     env = os.environ if environ is None else environ
-    from_env = (env.get(PARENT_CALL_ID_ENV) or "").strip()
-    return from_env or None
+    return sanitize_call_id(env.get(PARENT_CALL_ID_ENV))
 
 
 def resolve_telemetry_source(
@@ -65,25 +129,40 @@ def resolve_telemetry_source(
     runner: str,
     environ: Mapping[str, str] | None = None,
 ) -> str:
-    """Resolve provenance source from explicit flag, ``$MYPAI_CALLER_SOURCE``, or PID/runner."""
+    """Resolve provenance source, normalizing hook invocations to ``hook:<HookName>``."""
+    env = os.environ if environ is None else environ
+    hook_label = normalize_hook_name(env.get(LIFEOS_HOOK_NAME_ENV))
     cleaned = (explicit or "").strip()
     if cleaned:
+        if cleaned.lower().startswith("hook:"):
+            norm = normalize_hook_name(cleaned[5:])
+            return f"hook:{norm or 'hook'}"
         return cleaned
-    env = os.environ if environ is None else environ
-    from_env = (env.get(CALLER_SOURCE_ENV) or "").strip()
-    if from_env:
-        return from_env
+    if hook_label:
+        return f"hook:{hook_label}"
+    for key in (CALL_SOURCE_ENV, CALLER_SOURCE_ENV):
+        from_env = (env.get(key) or "").strip()
+        if from_env:
+            if from_env.lower().startswith("hook:"):
+                norm = normalize_hook_name(from_env[5:])
+                return f"hook:{norm or 'hook'}"
+            return from_env
     return f"{os.getpid()}/{runner}"
 
 
 def build_telemetry_child_env(
     call_id: str,
     base_env: Mapping[str, str] | None = None,
+    *,
+    scrub_gui_caller_type: bool = True,
 ) -> dict[str, str]:
     """Return a child environment dict exporting ``MYPAI_PARENT_CALL_ID=<call_id>``."""
     env = dict(os.environ if base_env is None else base_env)
-    if call_id.strip():
-        env[PARENT_CALL_ID_ENV] = call_id.strip()
+    clean_id = sanitize_call_id(call_id)
+    if clean_id:
+        env[PARENT_CALL_ID_ENV] = clean_id
+    if scrub_gui_caller_type and (env.get(CALLER_TYPE_ENV) or "").strip() == "interactive-gui":
+        env.pop(CALLER_TYPE_ENV, None)
     return env
 
 
@@ -113,6 +192,7 @@ class TurnTelemetry:
         source: str | None = None,
         parent_call_id: str | None = None,
         caller_type: str | None = None,
+        allow_gui_caller_type: bool = False,
         client_id: str | None = None,
         model: str | None = None,
         session_id: str | None = None,
@@ -125,11 +205,14 @@ class TurnTelemetry:
         post_fn: PostFn | None = None,
     ) -> None:
         env = os.environ if environ is None else environ
-        self.call_id: str = (call_id or "").strip() or new_call_id()
+        self.call_id: str = sanitize_call_id(call_id) or new_call_id()
         self.parent_call_id: str | None = resolve_parent_call_id(parent_call_id, environ=env)
         self.source: str = resolve_telemetry_source(source, runner=runner, environ=env)
-        raw_caller_type = (caller_type or env.get(CALLER_TYPE_ENV) or "").strip()
-        self.caller_type: str | None = raw_caller_type or None
+        self.caller_type: str | None = resolve_caller_type(
+            explicit=caller_type,
+            environ=env,
+            allow_gui=allow_gui_caller_type,
+        )
         raw_client_id = (client_id or env.get(ROUTER_CLIENT_ID_ENV) or "").strip()
         self.client_id: str | None = raw_client_id or None
         self.lane: TelemetryLane = lane

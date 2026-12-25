@@ -1550,3 +1550,161 @@ def test_direct_fast_path_sigterm_and_try_finally_telemetry_cancellation(
         shim.main(["-p", "--tools", "none", "interrupt me"])
     assert len(finish_calls) == 1
     assert finish_calls[0]["status"] == "cancelled"
+
+
+def test_phase20_caller_type_leak_prevention_hook_source_parent_headers_and_hook_model(
+    tmp_path: Path,
+) -> None:
+    import http.server
+    import threading
+    from typing import Any
+
+    from mypai.cli.telemetry import resolve_caller_type, resolve_telemetry_source
+
+    # 1. Never inherit MYPAI_CALLER_TYPE=interactive-gui into headless claude-shim
+    assert (
+        resolve_caller_type(
+            environ={"MYPAI_CALLER_TYPE": "interactive-gui"},
+            allow_gui=False,
+            stdin_is_tty=False,
+        )
+        == "headless-harness"
+    )
+    assert (
+        resolve_caller_type(
+            environ={
+                "MYPAI_CALLER_TYPE": "interactive-gui",
+                "LIFEOS_HOOK_NAME": "PromptProcessing.hook.ts",
+            },
+            allow_gui=False,
+            stdin_is_tty=True,
+        )
+        == "hook"
+    )
+    assert (
+        resolve_caller_type(
+            environ={"MYPAI_CALLER_TYPE": "interactive-gui", "DAG_RUN_ID": "run-7"},
+            allow_gui=False,
+            stdin_is_tty=True,
+        )
+        == "workflow"
+    )
+    assert (
+        resolve_caller_type(
+            environ={"MYPAI_CALLER_TYPE": "interactive-gui"},
+            allow_gui=False,
+            stdin_is_tty=True,
+        )
+        == "interactive-terminal"
+    )
+
+    # 2. Hook source normalizes to hook:<HookName>
+    assert (
+        resolve_telemetry_source(
+            None,
+            runner="claude-shim",
+            environ={
+                "LIFEOS_HOOK_NAME": "PromptProcessing.hook.ts",
+                "MYPAI_CALLER_SOURCE": "999/omp",
+            },
+        )
+        == "hook:PromptProcessing"
+    )
+
+    # 3. child_environment scrubs stale MYPAI_CALLER_TYPE
+    scrubbed = shim.child_environment(
+        "sid-scrub",
+        {"PATH": "/usr/bin", "MYPAI_CALLER_TYPE": "interactive-gui"},
+        call_id="CL-parent-99",
+    )
+    assert "MYPAI_CALLER_TYPE" not in scrubbed
+    assert scrubbed["MYPAI_PARENT_CALL_ID"] == "CL-parent-99"
+
+    # 4. LIFEOS_HOOK_MODEL routes fail-local and rejects cloud prefixes fail-closed
+    assert shim.resolve_hook_model_override({"LIFEOS_HOOK_MODEL": "tiny"}) == "llama.cpp/tiny"
+    assert (
+        shim.resolve_hook_model_override({"LIFEOS_HOOK_MODEL": "llama.cpp/tiny"})
+        == "llama.cpp/tiny"
+    )
+    assert shim.resolve_hook_model_override({"LIFEOS_HOOK_MODEL": "openai/gpt-5"}) is None
+    assert shim.resolve_hook_model_override({"LIFEOS_HOOK_MODEL": "google/gemini-pro"}) is None
+
+    # 5. End-to-end direct router call sends BOTH X-MyPAI-Call-Id and X-MyPAI-Parent-Call-Id,
+    #    records caller_type=hook + source=hook:PromptProcessing, and uses tiny model with effort=off
+    router_headers: list[dict[str, str]] = []
+    router_bodies: list[dict[str, Any]] = []
+    telemetry_posts: list[dict[str, Any]] = []
+
+    class _Router(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            router_headers.append({k.lower(): v for k, v in self.headers.items()})
+            router_bodies.append(json.loads(self.rfile.read(length).decode("utf-8")))
+            resp = json.dumps(
+                {
+                    "model": "tiny",
+                    "choices": [
+                        {"message": {"role": "assistant", "content": "OK"}, "finish_reason": "stop"}
+                    ],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 2},
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    class _Gw(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            telemetry_posts.append(json.loads(self.rfile.read(length).decode("utf-8")))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    r_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Router)
+    g_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Gw)
+    threading.Thread(target=r_srv.serve_forever, daemon=True).start()
+    threading.Thread(target=g_srv.serve_forever, daemon=True).start()
+    try:
+        env = _hermetic_shim_env(tmp_path)
+        env.pop("MYPAI_TELEMETRY_DISABLE", None)
+        env["LOCAL_ROUTER_BASE_URL"] = f"http://127.0.0.1:{r_srv.server_address[1]}/v1"
+        env["PRINCIPAL_GATEWAY_URL"] = f"http://127.0.0.1:{g_srv.server_address[1]}"
+        env["PRINCIPAL_GATEWAY_TOKEN"] = "tok-hook"
+        env["MYPAI_CALLER_TYPE"] = "interactive-gui"  # leaked GUI env must NOT leak
+        env["LIFEOS_HOOK_NAME"] = "PromptProcessing.hook.ts"
+        env["LIFEOS_HOOK_MODEL"] = "tiny"
+        env["MYPAI_PARENT_CALL_ID"] = "CL-parent-rpc-turn"
+
+        res = subprocess.run(
+            [sys.executable, str(SHIM_PATH), "-p", "--tools", "none", "Name this prompt"],
+            input="",
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        assert res.returncode == 0, res.stderr
+        assert router_headers[0]["x-mypai-call-id"].startswith("CL-")
+        assert router_headers[0]["x-mypai-parent-call-id"] == "CL-parent-rpc-turn"
+        assert router_bodies[0]["model"] == "tiny"
+        assert router_bodies[0]["reasoning_budget"] == 0
+
+        done = [p for p in telemetry_posts if p.get("status") == "done"]
+        assert len(done) == 1
+        assert done[0]["caller_type"] == "hook"
+        assert done[0]["source"] == "hook:PromptProcessing"
+        assert done[0]["parent_call_id"] == "CL-parent-rpc-turn"
+        assert done[0]["model"] == "llama.cpp/tiny"
+    finally:
+        r_srv.shutdown()
+        r_srv.server_close()
+        g_srv.shutdown()
+        g_srv.server_close()

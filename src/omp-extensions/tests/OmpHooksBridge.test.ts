@@ -1414,4 +1414,236 @@ describe("PostToolUseFailure error field and policy-refusal classification", () 
       failureKind: "policy_refusal",
     });
   });
+
+  test("extractToolFailureDetail captures real error/stderr/exitCode, redacts secrets, and truncates", async () => {
+    const mod = (await import(`${EXT}?instance=${++instance}`)) as unknown as {
+      extractToolFailureDetail(v: unknown, contentText: string): string;
+      redactAndTruncateToolError(raw: string, maxChars?: number): string;
+    };
+
+    // Replaces empty or generic "unknown error" with structured details.stderr + exitCode
+    expect(
+      mod.extractToolFailureDetail(
+        { details: { exitCode: 2, stderr: "fatal: worktree already exists at /tmp/wt" } },
+        "unknown error",
+      ),
+    ).toBe("exit 2: fatal: worktree already exists at /tmp/wt");
+
+    expect(
+      mod.extractToolFailureDetail(
+        { error: { code: "ENOENT", message: "missing file /srv/data" } },
+        "",
+      ),
+    ).toBe("ENOENT: missing file /srv/data");
+
+    // Secret redaction
+    const leaked =
+      "Authorization: Bearer super-secret-jwt-value api_key=sk-proj-1234567890abcdef kpxc://Entry/Pass https://user:pw123@example.com/api";
+    const redacted = mod.redactAndTruncateToolError(leaked);
+    expect(redacted).not.toContain("super-secret-jwt-value");
+    expect(redacted).not.toContain("sk-proj-1234567890abcdef");
+    expect(redacted).not.toContain("Entry/Pass");
+    expect(redacted).not.toContain("pw123");
+    expect(redacted).toContain("[REDACTED]");
+
+    // Truncation bound
+    const huge = "x".repeat(900);
+    const truncated = mod.redactAndTruncateToolError(huge, 500);
+    expect(truncated.length).toBeLessThanOrEqual(500);
+    expect(truncated.endsWith("…")).toBe(true);
+  });
+});
+
+describe("Phase 20 hook parentage, tiny routing, HTTP headers, and fast-scan hint", () => {
+  test("forwards MYPAI_PARENT_CALL_ID, MYPAI_CALL_TITLE, LIFEOS_HOOK_NAME, MYPAI_CALLER_TYPE=hook, MYPAI_CALL_SOURCE, and routes lightweight hooks to tiny", async () => {
+    const s = scenarioIn(mkdtempSync(join(tmpdir(), "bridge-test-")));
+    const ppDump = join(s.dir, "pp-env.json");
+    const miDump = join(s.dir, "mi-env.json");
+    const synthDump = join(s.dir, "synth-env.json");
+    const ppScript = join(s.dir, "PromptProcessing.hook.ts");
+    const miScript = join(s.dir, "MicroIntegrity.hook.ts");
+    const synthScript = join(s.dir, "Synthesis.hook.ts");
+    const dumpCmd = (out: string) =>
+      `#!/bin/sh\nprintf '{"parent":"%s","title":"%s","hook":"%s","ctype":"%s","csource":"%s","hmodel":"%s","tmodel":"%s","effort":"%s"}' ` +
+      `"$MYPAI_PARENT_CALL_ID" "$MYPAI_CALL_TITLE" "$LIFEOS_HOOK_NAME" "$MYPAI_CALLER_TYPE" "$MYPAI_CALL_SOURCE" "$LIFEOS_HOOK_MODEL" "$LIFEOS_TOOLS_MODEL_NAME" "$LIFEOS_TOOLS_MODEL_EFFORT" > "${out}"\n`;
+
+    writeFileSync(ppScript, dumpCmd(ppDump), { mode: 0o755 });
+    writeFileSync(miScript, dumpCmd(miDump), { mode: 0o755 });
+    writeFileSync(synthScript, dumpCmd(synthDump), { mode: 0o755 });
+
+    const ctxFile = join(s.dir, "turn-context.json");
+    writeFileSync(
+      ctxFile,
+      JSON.stringify({ parent_call_id: "CL-019b-turn-1", call_title: "Principal Chat Turn 1" }),
+      "utf8",
+    );
+
+    writeFileSync(
+      join(s.dir, "settings.json"),
+      JSON.stringify({
+        hooks: {
+          UserPromptSubmit: [
+            {
+              matcher: "",
+              hooks: [
+                { type: "command", command: ppScript },
+                { type: "command", command: miScript },
+                { type: "command", command: synthScript },
+              ],
+            },
+          ],
+        },
+      }),
+    );
+
+    const saved = {
+      MYPAI_TURN_CONTEXT_FILE: process.env.MYPAI_TURN_CONTEXT_FILE,
+      MYPAI_CALLER_TYPE: process.env.MYPAI_CALLER_TYPE,
+      LIFEOS_TOOLS_MODEL_NAME: process.env.LIFEOS_TOOLS_MODEL_NAME,
+      LIFEOS_TOOLS_MODEL_EFFORT: process.env.LIFEOS_TOOLS_MODEL_EFFORT,
+      LIFEOS_HOOK_MODEL: process.env.LIFEOS_HOOK_MODEL,
+    };
+    process.env.MYPAI_TURN_CONTEXT_FILE = ctxFile;
+    process.env.MYPAI_CALLER_TYPE = "interactive-gui"; // must be scrubbed & replaced with "hook"
+    process.env.LIFEOS_TOOLS_MODEL_NAME = "llama.cpp/chat";
+    process.env.LIFEOS_TOOLS_MODEL_EFFORT = "medium";
+    delete process.env.LIFEOS_HOOK_MODEL;
+
+    try {
+      const pi = await bootAndLoad(s);
+      await fire(pi, "message_start", { message: { role: "user", content: [{ type: "text", text: "parentage probe" }] } });
+
+      const pp = JSON.parse(readFileSync(ppDump, "utf8")) as Record<string, string>;
+      const mi = JSON.parse(readFileSync(miDump, "utf8")) as Record<string, string>;
+      const sy = JSON.parse(readFileSync(synthDump, "utf8")) as Record<string, string>;
+
+      expect(pp).toEqual({
+        parent: "CL-019b-turn-1",
+        title: "Principal Chat Turn 1",
+        hook: "PromptProcessing",
+        ctype: "hook",
+        csource: "hook:PromptProcessing",
+        hmodel: "tiny",
+        tmodel: "llama.cpp/tiny",
+        effort: "off",
+      });
+      expect(mi).toEqual({
+        parent: "CL-019b-turn-1",
+        title: "Principal Chat Turn 1",
+        hook: "MicroIntegrity",
+        ctype: "hook",
+        csource: "hook:MicroIntegrity",
+        hmodel: "tiny",
+        tmodel: "llama.cpp/tiny",
+        effort: "off",
+      });
+      // Synthesis hook preserves inherited chat model & medium effort while still receiving hook parentage
+      expect(sy).toEqual({
+        parent: "CL-019b-turn-1",
+        title: "Principal Chat Turn 1",
+        hook: "Synthesis",
+        ctype: "hook",
+        csource: "hook:Synthesis",
+        hmodel: "",
+        tmodel: "llama.cpp/chat",
+        effort: "medium",
+      });
+
+      // Rotating the context file for Turn 2 immediately propagates new CL-* ID to the next turn
+      writeFileSync(
+        ctxFile,
+        JSON.stringify({ parent_call_id: "CL-019b-turn-2", call_title: "Principal Chat Turn 2" }),
+        "utf8",
+      );
+      await fire(pi, "message_start", { message: { role: "user", content: [{ type: "text", text: "second prompt" }] } });
+      const pp2 = JSON.parse(readFileSync(ppDump, "utf8")) as Record<string, string>;
+      expect(pp2.parent).toBe("CL-019b-turn-2");
+      expect(pp2.title).toBe("Principal Chat Turn 2");
+    } finally {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
+
+  test("loopback HTTP hooks carry X-MyPAI-Parent-Call-Id, X-MyPAI-Call-Title, X-MyPAI-Hook-Name, X-MyPAI-Caller-Type, X-MyPAI-Call-Source", async () => {
+    const seenHeaders: Array<Record<string, string | null>> = [];
+    const srv = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        seenHeaders.push({
+          parent: req.headers.get("x-mypai-parent-call-id"),
+          title: req.headers.get("x-mypai-call-title"),
+          hook: req.headers.get("x-mypai-hook-name"),
+          ctype: req.headers.get("x-mypai-caller-type"),
+          csource: req.headers.get("x-mypai-call-source"),
+        });
+        return new Response("{}", { status: 200 });
+      },
+    });
+    const prevParent = process.env.MYPAI_PARENT_CALL_ID;
+    const prevTitle = process.env.MYPAI_CALL_TITLE;
+    try {
+      process.env.MYPAI_PARENT_CALL_ID = "CL-http-parent-9";
+      process.env.MYPAI_CALL_TITLE = "HTTP Hook Title";
+      const s = scenario({
+        hooks: {
+          PreToolUse: [
+            {
+              matcher: "Bash",
+              hooks: [{ type: "http", url: `http://127.0.0.1:${srv.port}/hooks/audit-guard` }],
+            },
+          ],
+        },
+      });
+      const pi = await bootAndLoad(s);
+      await fire(pi, "tool_call", { toolName: "bash", input: { command: "ls" }, toolCallId: "h-1" }, {});
+      expect(seenHeaders).toEqual([
+        {
+          parent: "CL-http-parent-9",
+          title: "HTTP Hook Title",
+          hook: "audit-guard",
+          ctype: "hook",
+          csource: "hook:audit-guard",
+        },
+      ]);
+    } finally {
+      srv.stop(true);
+      if (prevParent === undefined) delete process.env.MYPAI_PARENT_CALL_ID;
+      else process.env.MYPAI_PARENT_CALL_ID = prevParent;
+      if (prevTitle === undefined) delete process.env.MYPAI_CALL_TITLE;
+      else process.env.MYPAI_CALL_TITLE = prevTitle;
+    }
+  });
+
+  test("PreToolUse fast-scan recursive grep/find refusal appends native grep/glob tool hint", async () => {
+    const s = fixture(() => ({
+      PreToolUse: [
+        {
+          matcher: "Bash",
+          hooks: [
+            {
+              type: "command",
+              command: echo({
+                permissionDecision: "deny",
+                permissionDecisionReason: "Refused: a recursive grep or a find that walks a tree.",
+              }),
+            },
+          ],
+        },
+      ],
+    }));
+    const pi = await bootAndLoad(s);
+    const res = await fire(
+      pi,
+      "tool_call",
+      { toolName: "bash", input: { command: "grep -rn foo ." }, toolCallId: "fs-1" },
+      {},
+    );
+    expect(res).toMatchObject({ block: true });
+    expect((res as { reason: string }).reason).toContain("grep(pattern=..., path=...)");
+    expect((res as { reason: string }).reason).toContain("glob(pattern=..., path=...)");
+  });
 });

@@ -5,17 +5,24 @@ from __future__ import annotations
 import json
 import logging
 import re
-from datetime import datetime, timedelta, timezone
+from collections.abc import Mapping
+from datetime import date, datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
 from mypai.gateway.ids import new_call_id, short_handle
 from mypai.gateway.schemas import (
-    CallerType,
     TelemetrySummaryRange,
     TelemetrySummaryResponse,
     TelemetryUsageBucket,
+)
+from mypai.pricing import (
+    DEFAULT_STALE_AFTER_DAYS,
+    PricingConfig,
+    is_pricing_stale,
+    load_pricing,
+    price_tokens,
 )
 from mypai.rpc.process import iso_utc
 
@@ -27,6 +34,16 @@ log = logging.getLogger(__name__)
 
 TurnTelemetryLane = Literal["local", "cloud"]
 TurnTelemetryStatus = Literal["running", "done", "error", "cancelled"]
+TelemetryCallerType = Literal[
+    "workflow", "interactive-terminal", "headless-harness", "interactive-gui", "session", "hook"
+]
+
+UNREPORTED_MODEL_LABEL = "(unreported)"
+_UNREPORTED_MODEL_SENTINELS: frozenset[str] = frozenset(
+    {"", "unknown", "none", "null", "n/a", "(unreported)"}
+)
+_PID_AGENT_RE = re.compile(r"^\d+/(.+)$")
+_HOOK_SUFFIX_RE = re.compile(r"(?:\.hook)?\.(?:ts|tsx|js|mjs|cjs|sh|py)$", re.IGNORECASE)
 
 DEFAULT_TURN_TELEMETRY_RETENTION_DAYS: int = 30
 DEFAULT_STALE_RUNNING_TELEMETRY_SECONDS: int = 900
@@ -95,7 +112,7 @@ class TurnTelemetryUpsertRequest(BaseModel):
     call_id: str | None = None
     parent_call_id: str | None = None
     source: str = Field(min_length=1)
-    caller_type: CallerType | None = None
+    caller_type: TelemetryCallerType | None = None
     client_id: str | None = None
     lane: TurnTelemetryLane | None = None
     runner: str | None = None
@@ -319,6 +336,131 @@ def compute_finished_agents(
     return finished
 
 
+class TelemetryPricingMeta(BaseModel):
+    """SSOT pricing freshness and unmapped-model diagnostics for ``GET /ui/telemetry/summary``."""
+
+    updated_at: str | None = None
+    stale: bool = False
+    stale_after_days: int = DEFAULT_STALE_AFTER_DAYS
+    unmapped_models: list[str] = Field(default_factory=list)
+
+
+class TelemetryTotals(BaseModel):
+    """Top-level aggregate totals with both actual metered spend and read-time API-equivalent USD."""
+
+    turns: int = Field(default=0, ge=0)
+    success_turns: int = Field(default=0, ge=0)
+    input_tokens: int = Field(default=0, ge=0)
+    cached_input_tokens: int = Field(default=0, ge=0)
+    output_tokens: int = Field(default=0, ge=0)
+    total_tokens: int = Field(default=0, ge=0)
+    cost_usd: float = Field(default=0.0, ge=0.0)
+    api_equiv_usd: float = Field(default=0.0, ge=0.0)
+    avg_duration_ms: float | None = Field(default=None, ge=0.0)
+    local_turn_ratio: float = Field(default=0.0, ge=0.0, le=1.0)
+
+
+class TelemetryBreakdownBucket(BaseModel):
+    """Flat usage breakdown bucket (``by_lane``, ``by_harness``, ``by_model``, ``by_agent``)."""
+
+    key: str
+    label: str
+    lane: Literal["local", "cloud", "mixed"] | None = None
+    turns: int = Field(default=0, ge=0)
+    input_tokens: int = Field(default=0, ge=0)
+    cached_input_tokens: int = Field(default=0, ge=0)
+    output_tokens: int = Field(default=0, ge=0)
+    total_tokens: int = Field(default=0, ge=0)
+    cost_usd: float = Field(default=0.0, ge=0.0)
+    api_equiv_usd: float = Field(default=0.0, ge=0.0)
+    avg_duration_ms: float | None = Field(default=None, ge=0.0)
+
+
+class PricedTelemetryUsageBucket(TelemetryUsageBucket):
+    """Hierarchical usage bucket enriched with read-time ``api_equiv_usd``."""
+
+    api_equiv_usd: float = Field(default=0.0, ge=0.0)
+    children: list[PricedTelemetryUsageBucket] = Field(default_factory=list)  # type: ignore[assignment]  # ty: ignore[incompatible-attribute-override]
+
+
+class PricedTelemetrySummaryResponse(TelemetrySummaryResponse):
+    """Telemetry summary enriched with ``api_equiv_usd``, flat breakdowns, and ``pricing_meta``."""
+
+    api_equiv_usd: float = Field(default=0.0, ge=0.0)
+    buckets: list[PricedTelemetryUsageBucket] = Field(default_factory=list)  # type: ignore[assignment]  # ty: ignore[incompatible-attribute-override]
+    totals: TelemetryTotals = Field(default_factory=TelemetryTotals)
+    by_lane: list[TelemetryBreakdownBucket] = Field(default_factory=list)
+    by_harness: list[TelemetryBreakdownBucket] = Field(default_factory=list)
+    by_model: list[TelemetryBreakdownBucket] = Field(default_factory=list)
+    by_agent: list[TelemetryBreakdownBucket] = Field(default_factory=list)
+    pricing_meta: TelemetryPricingMeta = Field(default_factory=TelemetryPricingMeta)
+
+
+def normalize_telemetry_model(raw: Any) -> str:
+    """Normalize provider prefixes (``llama.cpp/<m>`` -> ``<m>``) and unreported placeholders."""
+    cleaned = _clean_optional_str(raw)
+    if cleaned is None:
+        return UNREPORTED_MODEL_LABEL
+    low = cleaned.lower()
+    if low in _UNREPORTED_MODEL_SENTINELS:
+        return UNREPORTED_MODEL_LABEL
+    if low.startswith("llama.cpp/"):
+        leaf = cleaned[len("llama.cpp/") :].strip()
+        if not leaf or leaf.lower() in _UNREPORTED_MODEL_SENTINELS:
+            return UNREPORTED_MODEL_LABEL
+        return leaf
+    return cleaned
+
+
+def _normalize_hook_label(raw: str) -> str:
+    leaf = raw.strip().rsplit("/", 1)[-1].strip()
+    leaf = _HOOK_SUFFIX_RE.sub("", leaf).strip()
+    leaf = re.sub(r"[^A-Za-z0-9._:-]+", "-", leaf).strip("-")
+    return leaf or "hook"
+
+
+def normalize_telemetry_agent(
+    raw_agent: Any,
+    *,
+    caller_type: Any = None,
+    runner: Any = None,
+    metadata: Mapping[str, Any] | None = None,
+) -> str:
+    """Collapse ephemeral ``<pid>/omp`` / ``<pid>/claude-shim`` leaves into stable role/hook buckets."""
+    cleaned = _clean_optional_str(raw_agent)
+    ctype = (_clean_optional_str(caller_type) or "").lower()
+    runner_clean = _clean_optional_str(runner)
+
+    meta_hook = None
+    if isinstance(metadata, Mapping):
+        raw_mh = metadata.get("hook_name") or metadata.get("hook")
+        if isinstance(raw_mh, str) and raw_mh.strip():
+            meta_hook = _normalize_hook_label(raw_mh)
+
+    if cleaned:
+        low = cleaned.lower()
+        if low.startswith("hook:"):
+            label = _normalize_hook_label(cleaned[5:])
+            return f"hook:{label}"
+        pid_match = _PID_AGENT_RE.match(cleaned)
+        if pid_match:
+            role = pid_match.group(1).strip()
+            if ctype == "hook":
+                return f"hook:{meta_hook or _normalize_hook_label(role)}"
+            return role or runner_clean or UNREPORTED_MODEL_LABEL
+        if low in _UNREPORTED_MODEL_SENTINELS:
+            if ctype == "hook":
+                return f"hook:{meta_hook or _normalize_hook_label(runner_clean or 'hook')}"
+            return runner_clean or UNREPORTED_MODEL_LABEL
+        if ctype == "hook" and not cleaned.startswith(("session:", "workflow:")):
+            return f"hook:{meta_hook or _normalize_hook_label(cleaned)}"
+        return cleaned
+
+    if ctype == "hook":
+        return f"hook:{meta_hook or _normalize_hook_label(runner_clean or 'hook')}"
+    return runner_clean or UNREPORTED_MODEL_LABEL
+
+
 def _normalize_harness(
     harness_call: Any,
     runner: Any,
@@ -328,18 +470,22 @@ def _normalize_harness(
         _clean_optional_str(harness_call)
         or _clean_optional_str(runner)
         or _clean_optional_str(caller_type)
-        or "unknown"
+        or UNREPORTED_MODEL_LABEL
     )
     first_tok = raw.split()[0]
-    prefix = first_tok.split(":", 1)[0].strip().lower() or "unknown"
+    prefix = first_tok.split(":", 1)[0].strip().lower() or UNREPORTED_MODEL_LABEL
     if prefix in ("agy", "antigravity", "agy-call"):
         return "agy", "Antigravity (agy)"
     if prefix == "lifeos":
         return "lifeos", "LifeOS (omp)"
     if prefix in ("omp", "omp-call", "omp-rpc"):
         return "omp", "Oh-My-Pi (omp)"
+    if prefix == "claude-shim":
+        return "claude-shim", "claude-shim"
     if prefix == "llm-call":
         return "llm-call", "llm-call"
+    if prefix in _UNREPORTED_MODEL_SENTINELS:
+        return UNREPORTED_MODEL_LABEL, UNREPORTED_MODEL_LABEL
     return prefix, prefix
 
 
@@ -379,6 +525,7 @@ def _new_acc(key: str, label: str) -> dict[str, Any]:
         "cached_input_tokens": 0,
         "output_tokens": 0,
         "cost_usd": 0.0,
+        "api_equiv_usd": 0.0,
         "duration_ms_sum": 0,
         "duration_count": 0,
     }
@@ -393,6 +540,7 @@ def _add_to_acc(
     cached_tok: int,
     out_tok: int,
     cost_usd: float,
+    api_equiv_usd: float,
     dur_sum: int,
     dur_count: int,
 ) -> None:
@@ -402,6 +550,7 @@ def _add_to_acc(
     acc["cached_input_tokens"] += cached_tok
     acc["output_tokens"] += out_tok
     acc["cost_usd"] += cost_usd
+    acc["api_equiv_usd"] += api_equiv_usd
     acc["duration_ms_sum"] += dur_sum
     acc["duration_count"] += dur_count
 
@@ -410,15 +559,15 @@ def _bucket_from_acc(
     acc: dict[str, Any],
     *,
     level: Literal["harness", "model", "agent"],
-    children: list[TelemetryUsageBucket] | None = None,
-) -> TelemetryUsageBucket:
+    children: list[PricedTelemetryUsageBucket] | None = None,
+) -> PricedTelemetryUsageBucket:
     total_tokens = int(acc["input_tokens"]) + int(acc["output_tokens"])
     avg_dur = (
         round(float(acc["duration_ms_sum"]) / float(acc["duration_count"]), 2)
         if acc["duration_count"] > 0
         else None
     )
-    return TelemetryUsageBucket(
+    return PricedTelemetryUsageBucket(
         key=str(acc["key"]),
         label=str(acc["label"]),
         level=level,
@@ -429,8 +578,31 @@ def _bucket_from_acc(
         output_tokens=int(acc["output_tokens"]),
         total_tokens=total_tokens,
         cost_usd=round(float(acc["cost_usd"]), 6),
+        api_equiv_usd=round(float(acc["api_equiv_usd"]), 6),
         avg_duration_ms=avg_dur,
         children=list(children or []),
+    )
+
+
+def _breakdown_from_acc(acc: dict[str, Any]) -> TelemetryBreakdownBucket:
+    total_tokens = int(acc["input_tokens"]) + int(acc["output_tokens"])
+    avg_dur = (
+        round(float(acc["duration_ms_sum"]) / float(acc["duration_count"]), 2)
+        if acc["duration_count"] > 0
+        else None
+    )
+    return TelemetryBreakdownBucket(
+        key=str(acc["key"]),
+        label=str(acc["label"]),
+        lane=acc["lane"],
+        turns=int(acc["turns"]),
+        input_tokens=int(acc["input_tokens"]),
+        cached_input_tokens=int(acc["cached_input_tokens"]),
+        output_tokens=int(acc["output_tokens"]),
+        total_tokens=total_tokens,
+        cost_usd=round(float(acc["cost_usd"]), 6),
+        api_equiv_usd=round(float(acc["api_equiv_usd"]), 6),
+        avg_duration_ms=avg_dur,
     )
 
 
@@ -441,8 +613,14 @@ def aggregate_telemetry_summary(
     retention_days: int,
     since: datetime,
     is_pre_aggregated: bool = False,
-) -> TelemetrySummaryResponse:
-    """Aggregate raw or SQL-grouped telemetry rows into a hierarchical ``TelemetrySummaryResponse``."""
+    pricing_config: PricingConfig | None = None,
+    today: date | None = None,
+) -> PricedTelemetrySummaryResponse:
+    """Aggregate raw or SQL-grouped telemetry rows into a priced ``TelemetrySummaryResponse``."""
+    cfg = pricing_config if pricing_config is not None else load_pricing()
+    stale, _age_days = is_pricing_stale(cfg, today=today)
+    unmapped_models_set: set[str] = set()
+
     total_turns = 0
     success_turns = 0
     local_turns = 0
@@ -450,12 +628,16 @@ def aggregate_telemetry_summary(
     total_cached = 0
     total_out = 0
     total_cost = 0.0
+    total_api_equiv = 0.0
     total_dur_sum = 0
     total_dur_count = 0
 
     harnesses: dict[str, dict[str, Any]] = {}
     models_by_harness: dict[str, dict[str, dict[str, Any]]] = {}
     agents_by_hm: dict[tuple[str, str], dict[str, dict[str, Any]]] = {}
+    lanes_flat: dict[str, dict[str, Any]] = {}
+    models_flat: dict[str, dict[str, Any]] = {}
+    agents_flat: dict[str, dict[str, Any]] = {}
 
     for row in rows:
         if is_pre_aggregated:
@@ -464,8 +646,12 @@ def aggregate_telemetry_summary(
                 row.get("runner"),
                 row.get("caller_type"),
             )
-            model_name = _clean_optional_str(row.get("model")) or "unknown"
-            agent_name = _clean_optional_str(row.get("agent")) or "unknown"
+            model_name = normalize_telemetry_model(row.get("model"))
+            agent_name = normalize_telemetry_agent(
+                row.get("agent"),
+                caller_type=row.get("caller_type"),
+                runner=row.get("runner"),
+            )
             lane_raw = _clean_optional_str(row.get("lane"))
             turns = _nonneg_int(row.get("turns"))
             succ = _nonneg_int(row.get("success_turns"))
@@ -481,12 +667,17 @@ def aggregate_telemetry_summary(
                 row.get("runner"),
                 row.get("caller_type"),
             )
-            model_name = (
-                _clean_optional_str(row.get("resolved_model"))
-                or _clean_optional_str(row.get("model"))
-                or "unknown"
+            raw_model = _clean_optional_str(row.get("resolved_model")) or _clean_optional_str(
+                row.get("model")
             )
-            agent_name = _clean_optional_str(row.get("source")) or "unknown"
+            model_name = normalize_telemetry_model(raw_model)
+            row_meta = row.get("metadata") if isinstance(row.get("metadata"), Mapping) else None
+            agent_name = normalize_telemetry_agent(
+                row.get("source"),
+                caller_type=row.get("caller_type"),
+                runner=row.get("runner"),
+                metadata=row_meta,
+            )
             lane_raw = _clean_optional_str(row.get("lane"))
             turns = 1
             st_lower = str(row.get("status") or "").strip().lower()
@@ -506,67 +697,78 @@ def aggregate_telemetry_summary(
         if turns <= 0:
             continue
 
-        if (lane_raw or "").lower() == "local":
+        lane_low = (lane_raw or "").lower()
+        # Local hardware & Antigravity Abo subscription plan have $0.00 actual metered spend;
+        # their estimated API equivalent is computed read-time from SSOT config/pricing.yml.
+        if lane_low == "local" or h_key == "agy":
             cost = 0.0
+
+        if model_name == UNREPORTED_MODEL_LABEL:
+            api_equiv = 0.0
+        else:
+            valuation = price_tokens(
+                lane=lane_low if lane_low in ("local", "cloud") else None,
+                model=model_name,
+                input_tokens=in_tok,
+                cached_input_tokens=cached_tok,
+                output_tokens=out_tok,
+                config=cfg,
+            )
+            api_equiv = valuation.api_equiv_usd
+            if valuation.unmapped:
+                unmapped_models_set.add(model_name)
 
         total_turns += turns
         success_turns += succ
-        if (lane_raw or "").lower() == "local":
+        if lane_low == "local":
             local_turns += turns
         total_in += in_tok
         total_cached += cached_tok
         total_out += out_tok
         total_cost += cost
+        total_api_equiv += api_equiv
         total_dur_sum += dur_sum
         total_dur_count += dur_count
 
+        acc_kwargs = {
+            "lane": lane_raw,
+            "turns": turns,
+            "in_tok": in_tok,
+            "cached_tok": cached_tok,
+            "out_tok": out_tok,
+            "cost_usd": cost,
+            "api_equiv_usd": api_equiv,
+            "dur_sum": dur_sum,
+            "dur_count": dur_count,
+        }
+
         h_acc = harnesses.setdefault(h_key, _new_acc(h_key, h_label))
-        _add_to_acc(
-            h_acc,
-            lane=lane_raw,
-            turns=turns,
-            in_tok=in_tok,
-            cached_tok=cached_tok,
-            out_tok=out_tok,
-            cost_usd=cost,
-            dur_sum=dur_sum,
-            dur_count=dur_count,
-        )
+        _add_to_acc(h_acc, **acc_kwargs)
 
         m_map = models_by_harness.setdefault(h_key, {})
         m_acc = m_map.setdefault(model_name, _new_acc(model_name, model_name))
-        _add_to_acc(
-            m_acc,
-            lane=lane_raw,
-            turns=turns,
-            in_tok=in_tok,
-            cached_tok=cached_tok,
-            out_tok=out_tok,
-            cost_usd=cost,
-            dur_sum=dur_sum,
-            dur_count=dur_count,
-        )
+        _add_to_acc(m_acc, **acc_kwargs)
 
         a_map = agents_by_hm.setdefault((h_key, model_name), {})
         a_acc = a_map.setdefault(agent_name, _new_acc(agent_name, agent_name))
-        _add_to_acc(
-            a_acc,
-            lane=lane_raw,
-            turns=turns,
-            in_tok=in_tok,
-            cached_tok=cached_tok,
-            out_tok=out_tok,
-            cost_usd=cost,
-            dur_sum=dur_sum,
-            dur_count=dur_count,
-        )
+        _add_to_acc(a_acc, **acc_kwargs)
 
-    def _sort_key(bucket: TelemetryUsageBucket) -> tuple[int, int, str]:
+        lane_bucket_key = lane_low if lane_low in ("local", "cloud") else UNREPORTED_MODEL_LABEL
+        l_acc = lanes_flat.setdefault(lane_bucket_key, _new_acc(lane_bucket_key, lane_bucket_key))
+        _add_to_acc(l_acc, **acc_kwargs)
+
+        mf_acc = models_flat.setdefault(model_name, _new_acc(model_name, model_name))
+        _add_to_acc(mf_acc, **acc_kwargs)
+
+        af_acc = agents_flat.setdefault(agent_name, _new_acc(agent_name, agent_name))
+        _add_to_acc(af_acc, **acc_kwargs)
+
+    def _sort_key(bucket: TelemetryUsageBucket | TelemetryBreakdownBucket) -> tuple[int, int, str]:
         return (-bucket.total_tokens, -bucket.turns, bucket.key)
 
-    harness_buckets: list[TelemetryUsageBucket] = []
+    harness_buckets: list[PricedTelemetryUsageBucket] = []
     for h_key, h_acc in harnesses.items():
-        model_buckets: list[TelemetryUsageBucket] = []
+        model_buckets: list[PricedTelemetryUsageBucket] = []
         for m_key, m_acc in models_by_harness.get(h_key, {}).items():
             agent_buckets = [
                 _bucket_from_acc(a_acc, level="agent")
@@ -578,12 +780,38 @@ def aggregate_telemetry_summary(
         harness_buckets.append(_bucket_from_acc(h_acc, level="harness", children=model_buckets))
     harness_buckets.sort(key=_sort_key)
 
+    by_lane = sorted((_breakdown_from_acc(acc) for acc in lanes_flat.values()), key=_sort_key)
+    by_harness = sorted((_breakdown_from_acc(acc) for acc in harnesses.values()), key=_sort_key)
+    by_model = sorted((_breakdown_from_acc(acc) for acc in models_flat.values()), key=_sort_key)
+    by_agent = sorted((_breakdown_from_acc(acc) for acc in agents_flat.values()), key=_sort_key)
+
     avg_duration_ms = (
         round(float(total_dur_sum) / float(total_dur_count), 2) if total_dur_count > 0 else None
     )
     local_ratio = round(float(local_turns) / float(total_turns), 4) if total_turns > 0 else 0.0
+    rounded_cost = round(total_cost, 6)
+    rounded_api_equiv = round(total_api_equiv, 6)
 
-    return TelemetrySummaryResponse(
+    totals = TelemetryTotals(
+        turns=total_turns,
+        success_turns=success_turns,
+        input_tokens=total_in,
+        cached_input_tokens=total_cached,
+        output_tokens=total_out,
+        total_tokens=total_in + total_out,
+        cost_usd=rounded_cost,
+        api_equiv_usd=rounded_api_equiv,
+        avg_duration_ms=avg_duration_ms,
+        local_turn_ratio=local_ratio,
+    )
+    pricing_meta = TelemetryPricingMeta(
+        updated_at=cfg.updated_at,
+        stale=stale,
+        stale_after_days=cfg.stale_after_days,
+        unmapped_models=sorted(unmapped_models_set),
+    )
+
+    return PricedTelemetrySummaryResponse(
         range=range_key,
         retention_days=max(1, min(int(retention_days), 365)),
         since=iso_utc(since),
@@ -593,19 +821,27 @@ def aggregate_telemetry_summary(
         cached_input_tokens=total_cached,
         output_tokens=total_out,
         total_tokens=total_in + total_out,
-        cost_usd=round(total_cost, 6),
+        cost_usd=rounded_cost,
+        api_equiv_usd=rounded_api_equiv,
         avg_duration_ms=avg_duration_ms,
         local_turn_ratio=local_ratio,
         buckets=harness_buckets,
+        totals=totals,
+        by_lane=by_lane,
+        by_harness=by_harness,
+        by_model=by_model,
+        by_agent=by_agent,
+        pricing_meta=pricing_meta,
     )
 
 
 _TELEMETRY_SUMMARY_SQL = """
 SELECT
-    COALESCE(NULLIF(TRIM(harness_call), ''), NULLIF(TRIM(runner), ''), NULLIF(TRIM(caller_type), ''), 'unknown') AS harness,
-    COALESCE(NULLIF(TRIM(resolved_model), ''), NULLIF(TRIM(model), ''), 'unknown') AS model,
-    COALESCE(NULLIF(TRIM(source), ''), 'unknown') AS agent,
-    COALESCE(NULLIF(TRIM(lane), ''), 'unknown') AS lane,
+    COALESCE(NULLIF(TRIM(harness_call), ''), NULLIF(TRIM(runner), ''), NULLIF(TRIM(caller_type), ''), '(unreported)') AS harness,
+    COALESCE(NULLIF(TRIM(resolved_model), ''), NULLIF(TRIM(model), ''), '(unreported)') AS model,
+    COALESCE(NULLIF(TRIM(source), ''), '(unreported)') AS agent,
+    COALESCE(NULLIF(TRIM(lane), ''), '(unreported)') AS lane,
+    COALESCE(NULLIF(TRIM(caller_type), ''), '') AS caller_type,
     COUNT(*)::bigint AS turns,
     COUNT(*) FILTER (WHERE status IN ('done', 'completed'))::bigint AS success_turns,
     COALESCE(SUM(GREATEST(COALESCE(input_tokens, 0), 0)), 0)::bigint AS input_tokens,
@@ -617,7 +853,7 @@ SELECT
 FROM principal_turn_telemetry
 WHERE expires_at > now()
   AND started_at >= $1::timestamptz
-GROUP BY 1, 2, 3, 4
+GROUP BY 1, 2, 3, 4, 5
 """
 
 
@@ -630,10 +866,12 @@ class TurnTelemetryService:
         *,
         event_bus: UiEventBus | None = None,
         retention_days: int = DEFAULT_TURN_TELEMETRY_RETENTION_DAYS,
+        pricing_config: PricingConfig | None = None,
     ) -> None:
         self._db = db
         self._event_bus = event_bus
         self._retention_days = max(1, min(int(retention_days), 365))
+        self._pricing_config = pricing_config
 
     @property
     def retention_days(self) -> int:
@@ -710,8 +948,9 @@ class TurnTelemetryService:
         *,
         range_key: str = "7d",
         now: datetime | None = None,
-    ) -> TelemetrySummaryResponse:
-        """Aggregate turn telemetry into ``harness -> model -> agent`` buckets for an allowlisted range."""
+        pricing_config: PricingConfig | None = None,
+    ) -> PricedTelemetrySummaryResponse:
+        """Aggregate turn telemetry into priced buckets & breakdowns for an allowlisted range."""
         cleaned_range = range_key.strip().lower()
         if cleaned_range not in TELEMETRY_SUMMARY_RANGES:
             raise ValueError(
@@ -722,6 +961,8 @@ class TurnTelemetryService:
         )
         cur = _ensure_utc(now) or datetime.now(timezone.utc)
         since = cur - TELEMETRY_SUMMARY_RANGES[typed_range]
+        eff_pricing = pricing_config if pricing_config is not None else self._pricing_config
+        today_ref = cur.date()
 
         if self._db is None:
             return aggregate_telemetry_summary(
@@ -729,6 +970,8 @@ class TurnTelemetryService:
                 range_key=typed_range,
                 retention_days=self._retention_days,
                 since=since,
+                pricing_config=eff_pricing,
+                today=today_ref,
             )
 
         # Prefer parameterized SQL aggregation directly over Postgres pool when available
@@ -742,6 +985,8 @@ class TurnTelemetryService:
                 retention_days=self._retention_days,
                 since=since,
                 is_pre_aggregated=True,
+                pricing_config=eff_pricing,
+                today=today_ref,
             )
 
         # Fallback for in-memory stub DBs in unit tests implementing list_turn_telemetry
@@ -753,6 +998,8 @@ class TurnTelemetryService:
                 retention_days=self._retention_days,
                 since=since,
                 is_pre_aggregated=False,
+                pricing_config=eff_pricing,
+                today=today_ref,
             )
 
         return aggregate_telemetry_summary(
@@ -760,6 +1007,8 @@ class TurnTelemetryService:
             range_key=typed_range,
             retention_days=self._retention_days,
             since=since,
+            pricing_config=eff_pricing,
+            today=today_ref,
         )
 
     async def reap_stale_running(

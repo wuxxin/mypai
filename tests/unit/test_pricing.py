@@ -11,26 +11,104 @@ from pydantic import ValidationError
 
 from mypai import pricing
 from mypai.gateway.schemas import SessionSteerRequest, SlashCommandSpec
-from mypai.inference.router import PRICING_REGISTRY
+from mypai.inference import router as local_router
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 CANONICAL_PRICING_YML = REPO_ROOT / "config" / "pricing.yml"
+PRICING_CHECK_DAG = REPO_ROOT / "workflows" / "dagu" / "dags" / "pricing-check.yaml"
+
+EXPECTED_LOCAL_ROUTER_RATES: dict[str, dict[str, str]] = {
+    "chat": {
+        "prompt": "0.00000030",
+        "completion": "0.00000120",
+        "input_cache_read": "0.000000006",
+        "input_cache_write": "0.00000000",
+    },
+    "tiny": {
+        "prompt": "0.00000005",
+        "completion": "0.00000015",
+        "input_cache_read": "0.000000001",
+        "input_cache_write": "0.00000000",
+    },
+    "fim": {
+        "prompt": "0.00000003",
+        "completion": "0.00000010",
+        "input_cache_read": "0.000000001",
+        "input_cache_write": "0.00000000",
+    },
+    "embedding": {
+        "prompt": "0.00000015",
+        "completion": "0.00000000",
+        "input_cache_read": "0.00000000",
+        "input_cache_write": "0.00000000",
+    },
+    "rerank": {
+        "prompt": "0.00000015",
+        "completion": "0.00000000",
+        "input_cache_read": "0.00000000",
+        "input_cache_write": "0.00000000",
+    },
+    "image": {
+        "prompt": "0.00000050",
+        "completion": "0.00006000",
+        "input_cache_read": "0.00000000",
+        "input_cache_write": "0.00000000",
+    },
+    "tts": {
+        "prompt": "0.00000100",
+        "completion": "0.00002000",
+        "input_cache_read": "0.00000000",
+        "input_cache_write": "0.00000000",
+    },
+    "stt": {
+        "prompt": "0.00000000",
+        "completion": "0.00003000",
+        "input_cache_read": "0.00000000",
+        "input_cache_write": "0.00000000",
+    },
+}
 
 
-def test_canonical_pricing_yml_loads_and_matches_router_registry_1_to_1() -> None:
+def test_canonical_pricing_yml_loads_and_router_reads_ssot_without_hardcoded_registry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Phase 20 §6 purge gate: hardcoded PRICING_REGISTRY must be deleted from router.py
+    assert not hasattr(local_router, "PRICING_REGISTRY")
+
     cfg = pricing.load_pricing(CANONICAL_PRICING_YML)
     assert cfg.load_error is None
     assert cfg.schema_version == 1
     assert cfg.updated_at == "2026-12-24"
     assert cfg.stale_after_days == 90
-    assert set(cfg.services_map().keys()) == set(PRICING_REGISTRY.keys())
+    assert set(cfg.services_map().keys()) == set(EXPECTED_LOCAL_ROUTER_RATES.keys())
 
-    for service, expected_dict in PRICING_REGISTRY.items():
-        actual = pricing.router_pricing_dict(service, config=cfg)
+    monkeypatch.setenv("MYPAI_PRICING_CONFIG", str(CANONICAL_PRICING_YML))
+    for service, expected_dict in EXPECTED_LOCAL_ROUTER_RATES.items():
+        actual = local_router._get_service_pricing(service)
+        assert actual is not None
         for field_name, exp_str in expected_dict.items():
             assert float(actual[field_name]) == pytest.approx(float(exp_str)), (
                 f"mismatch on {service}.{field_name}: {actual[field_name]} != {exp_str}"
             )
+
+    # Custom pricing.yml via MYPAI_PRICING_CONFIG takes effect dynamically in router.py
+    custom_yml = tmp_path / "custom-pricing.yml"
+    custom_yml.write_text(
+        """
+schema_version: 1
+updated_at: "2026-12-24"
+local_services:
+  chat: { reference: "custom-ref", input: 2.50, cache_read: 0.25, cache_write: 0.0, output: 8.00 }
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("MYPAI_PRICING_CONFIG", str(custom_yml))
+    custom_rate = local_router._get_service_pricing("chat")
+    assert custom_rate is not None
+    assert float(custom_rate["prompt"]) == pytest.approx(2.50 / 1_000_000)
+    assert float(custom_rate["completion"]) == pytest.approx(8.00 / 1_000_000)
+    assert local_router._get_service_pricing("tiny") is None
 
 
 def test_price_tokens_local_and_cloud_and_prefix_normalization() -> None:
@@ -191,3 +269,102 @@ def test_shared_slash_command_and_steer_schemas() -> None:
         SessionSteerRequest(target="   ", message="hello")
     with pytest.raises(ValidationError):
         SessionSteerRequest(target="session:lifeos-ops", message="   ")
+
+
+def test_pricing_drift_detection_never_overwrites_and_reports_idempotent_board_card(
+    tmp_path: Path,
+) -> None:
+    copy_yml = tmp_path / "pricing.yml"
+    original_text = CANONICAL_PRICING_YML.read_text(encoding="utf-8")
+    copy_yml.write_text(original_text, encoding="utf-8")
+
+    def fake_drifted_get(url: str, _timeout_s: float) -> tuple[int, str]:
+        if "gemini" in url:
+            return (
+                200,
+                "<p>Gemini 4 Pro pricing: $2.00 / 1M input tokens, $15.00 / 1M output tokens. "
+                "Bogus out-of-bounds $99999 / 1M ignored.</p>",
+            )
+        return 200, "<p>DeepSeek Flash: $0.30 / 1M input, $1.20 / 1M output.</p>"
+
+    res = pricing.check_pricing(
+        path=copy_yml,
+        fetch=True,
+        today=date(2027, 1, 10),
+        http_get=fake_drifted_get,
+    )
+    # Must NEVER auto-overwrite pricing.yml
+    assert copy_yml.read_text(encoding="utf-8") == original_text
+    assert res["ok"] is False
+    assert res["needs_review"] is True
+    assert any(d["reference"] == "gemini-pro-api" and d["observed"] == 2.0 for d in res["drift"])
+    assert "--- config/pricing.yml" in res["proposed_diff"]
+    assert "gemini-pro-api" in res["proposed_diff"]
+
+    posted: list[tuple[str, dict[str, object], dict[str, str]]] = []
+
+    def fake_post(
+        url: str,
+        payload: dict[str, object],
+        headers: dict[str, str],
+        _timeout_s: float,
+    ) -> tuple[int, str]:
+        posted.append((url, dict(payload), dict(headers)))
+        return 200, '{"ok": true}'
+
+    rep1 = pricing.report_pricing_check_to_gateway(
+        res,
+        gateway_url="http://127.0.0.1:22085",
+        gateway_token="tok-pricing",
+        http_post=fake_post,
+    )
+    rep2 = pricing.report_pricing_check_to_gateway(
+        res,
+        gateway_url="http://127.0.0.1:22085",
+        gateway_token="tok-pricing",
+        http_post=fake_post,
+    )
+    assert rep1["reported"] is True and rep1["action"] == "board_card"
+    assert rep2["reported"] is True and rep2["action"] == "board_card"
+    assert posted[0][0] == "http://127.0.0.1:22085/v1/board/cards"
+    assert posted[0][1]["privacy_scope"] == "non_private"
+    assert posted[0][1]["status"] == "ideas"
+    assert posted[0][1]["source"] == "lifeos"
+    assert posted[0][1]["idempotency_key"] == posted[1][1]["idempotency_key"]
+
+    # When board endpoint fails, falls back to /v1/informs
+    fallback_posts: list[str] = []
+
+    def fake_fallback_post(
+        url: str,
+        _payload: dict[str, object],
+        _headers: dict[str, str],
+        _timeout_s: float,
+    ) -> tuple[int, str]:
+        fallback_posts.append(url)
+        return (503, "down") if url.endswith("/v1/board/cards") else (200, '{"ok": true}')
+
+    rep_fb = pricing.report_pricing_check_to_gateway(
+        res,
+        gateway_url="http://127.0.0.1:22085",
+        gateway_token="tok-pricing",
+        http_post=fake_fallback_post,
+    )
+    assert rep_fb["reported"] is True and rep_fb["action"] == "principal_inform"
+    assert fallback_posts == [
+        "http://127.0.0.1:22085/v1/board/cards",
+        "http://127.0.0.1:22085/v1/informs",
+    ]
+
+
+def test_pricing_check_dag_contract() -> None:
+    import yaml
+
+    assert PRICING_CHECK_DAG.is_file()
+    doc = yaml.safe_load(PRICING_CHECK_DAG.read_text(encoding="utf-8"))
+    assert doc["queue"] == "cron-local"
+    assert doc["schedule"] == "0 9 1 * *"
+    assert len(doc["steps"]) == 1
+    run_cmd = doc["steps"][0]["run"]
+    assert "python3 -m mypai.pricing check --fetch" in run_cmd
+    assert "--report-gateway" in run_cmd

@@ -3,20 +3,27 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, cast
 
 import pytest
 from starlette.testclient import TestClient
 
+from mypai import pricing
 from mypai.gateway.api import create_http_app
 from mypai.gateway.config import GatewayConfig, TelemetryConfig
 from mypai.gateway.telemetry import (
     DEFAULT_TURN_TELEMETRY_RETENTION_DAYS,
+    UNREPORTED_MODEL_LABEL,
     TurnTelemetryService,
     TurnTelemetryUpsertRequest,
+    aggregate_telemetry_summary,
 )
 from mypai.gateway.ui_auth import UiAuthManager
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+CANONICAL_PRICING_YML = REPO_ROOT / "config" / "pricing.yml"
 
 
 class _StubChannel:
@@ -170,7 +177,8 @@ async def test_telemetry_summary_parameterized_sql_and_hierarchical_sorting() ->
     ]
     db = _StubTelemetrySummaryDb(sql_rows=sql_rows)
     now = datetime(2026, 12, 24, 15, 0, tzinfo=timezone.utc)
-    svc = TurnTelemetryService(cast(Any, db), retention_days=30)
+    cfg_pricing = pricing.load_pricing(CANONICAL_PRICING_YML)
+    svc = TurnTelemetryService(cast(Any, db), retention_days=30, pricing_config=cfg_pricing)
 
     summary = await svc.summarize_turns(range_key="24h", now=now)
     assert summary.range == "24h"
@@ -181,7 +189,16 @@ async def test_telemetry_summary_parameterized_sql_and_hierarchical_sorting() ->
     assert summary.cached_input_tokens == 18000
     assert summary.output_tokens == 5500
     assert summary.total_tokens == 35500
-    assert summary.cost_usd == pytest.approx(0.42)
+    # Local inference & agy Abo subscription plan both report $0.00 actual metered spend;
+    # their estimated API equivalent is computed read-time from SSOT config/pricing.yml.
+    assert summary.cost_usd == pytest.approx(0.0)
+    assert summary.api_equiv_usd > 0.0
+    assert summary.totals.cost_usd == pytest.approx(0.0)
+    assert summary.totals.api_equiv_usd == pytest.approx(summary.api_equiv_usd)
+    assert summary.pricing_meta.updated_at == "2026-12-24"
+    assert summary.pricing_meta.stale is False
+    assert summary.pricing_meta.stale_after_days == 90
+    assert summary.pricing_meta.unmapped_models == []
     assert summary.avg_duration_ms == pytest.approx(14000.0 / 9.0, rel=1e-3)
     assert summary.local_turn_ratio == pytest.approx(6.0 / 9.0, rel=1e-3)
 
@@ -348,18 +365,19 @@ def test_merge_unified_turns_never_emits_duplicate_call_ids_across_session_resta
     ]
 
 
-def test_aggregate_telemetry_summary_zeroes_local_lane_costs() -> None:
-    """Local GPU turns must never pollute Est. Cloud Cost even if legacy rows had synthetic cost_usd."""
-    from mypai.gateway.telemetry import aggregate_telemetry_summary
-
+def test_aggregate_telemetry_summary_zeroes_local_and_agy_plan_costs_and_computes_api_equiv() -> (
+    None
+):
+    """Local GPU & agy Abo plan have $0.00 actual cost_usd; metered cloud preserves cost_usd; all compute api_equiv_usd."""
     since = datetime(2026, 12, 17, 0, 0, tzinfo=timezone.utc)
+    cfg_pricing = pricing.load_pricing(CANONICAL_PRICING_YML)
     summary = aggregate_telemetry_summary(
         [
             {
                 "harness_call": "lifeos --rpc --name principal-chat",
                 "runner": "omp-rpc",
                 "caller_type": "session",
-                "model": "chat",
+                "model": "llama.cpp/chat",
                 "source": "session:principal-chat",
                 "lane": "local",
                 "status": "done",
@@ -379,12 +397,156 @@ def test_aggregate_telemetry_summary_zeroes_local_lane_costs() -> None:
                 "output_tokens": 1000,
                 "cost_usd": 0.42,
             },
+            {
+                "harness_call": "omp --cloud",
+                "runner": "omp-call",
+                "caller_type": "workflow",
+                "model": "deepseek/deepseek-flash",
+                "source": "workflow:plan-cloud",
+                "lane": "cloud",
+                "status": "done",
+                "input_tokens": 100000,
+                "output_tokens": 2000,
+                "cost_usd": 0.19,
+            },
         ],
         range_key="7d",
         retention_days=30,
         since=since,
+        pricing_config=cfg_pricing,
+        today=date(2026, 12, 24),
     )
-    assert summary.cost_usd == 0.42
+    assert summary.cost_usd == pytest.approx(0.19)
+    assert summary.totals.cost_usd == pytest.approx(0.19)
+    assert summary.api_equiv_usd > 0.0
+    assert summary.totals.api_equiv_usd == pytest.approx(summary.api_equiv_usd)
     by_key = {b.key: b for b in summary.buckets}
     assert by_key["lifeos"].cost_usd == 0.0
-    assert by_key["agy"].cost_usd == 0.42
+    assert by_key["lifeos"].api_equiv_usd > 0.0
+    assert by_key["lifeos"].children[0].key == "chat"  # llama.cpp/ stripped
+    assert by_key["agy"].cost_usd == 0.0  # Abo plan -> $0 actual spend
+    assert by_key["agy"].api_equiv_usd > 0.0
+    assert by_key["omp"].cost_usd == pytest.approx(0.19)
+    assert by_key["omp"].api_equiv_usd > 0.0
+    assert summary.pricing_meta.unmapped_models == []
+    assert {b.key for b in summary.by_lane} == {"local", "cloud"}
+    assert {b.key for b in summary.by_harness} == {"lifeos", "agy", "omp"}
+
+
+def test_aggregate_telemetry_summary_normalizes_hooks_unreported_and_unmapped() -> None:
+    """Ephemeral <pid>/ leaves collapse, missing/'unknown' models become '(unreported)', and real unmapped models warn."""
+    since = datetime(2026, 12, 17, 0, 0, tzinfo=timezone.utc)
+    cfg_pricing = pricing.load_pricing(CANONICAL_PRICING_YML)
+    summary = aggregate_telemetry_summary(
+        [
+            {
+                "harness_call": "claude-shim",
+                "runner": "claude-shim",
+                "caller_type": "hook",
+                "model": "llama.cpp/nanbeige4.3-3b",
+                "source": "12345/claude-shim",
+                "metadata": {"hook_name": "PromptProcessing.hook.ts"},
+                "lane": "local",
+                "status": "done",
+                "input_tokens": 1000,
+                "output_tokens": 50,
+            },
+            {
+                "harness_call": "claude-shim",
+                "runner": "claude-shim",
+                "caller_type": "hook",
+                "model": "nanbeige4.3-3b",
+                "source": "hook:PromptProcessing.hook.ts",
+                "lane": "local",
+                "status": "done",
+                "input_tokens": 2000,
+                "output_tokens": 100,
+            },
+            {
+                "harness_call": "omp",
+                "runner": "omp",
+                "caller_type": "headless-harness",
+                "model": None,
+                "source": "99881/omp",
+                "lane": "local",
+                "status": "done",
+                "input_tokens": 500,
+                "output_tokens": 50,
+            },
+            {
+                "harness_call": "agy-call --workflow",
+                "runner": "agy-call",
+                "caller_type": "workflow",
+                "model": "unknown",
+                "source": "workflow:plan-cloud",
+                "lane": "cloud",
+                "status": "done",
+                "input_tokens": 400,
+                "output_tokens": 40,
+            },
+            {
+                "harness_call": "agy-call --workflow",
+                "runner": "agy-call",
+                "caller_type": "workflow",
+                "model": "mystery-cloud-model-9",
+                "source": "workflow:build-cloud",
+                "lane": "cloud",
+                "status": "done",
+                "input_tokens": 3000,
+                "output_tokens": 500,
+            },
+        ],
+        range_key="7d",
+        retention_days=30,
+        since=since,
+        pricing_config=cfg_pricing,
+        today=date(2027, 5, 1),  # >90d -> stale
+    )
+
+    # Both PromptProcessing hook rows merge into nanbeige4.3-3b -> hook:PromptProcessing
+    by_harness = {b.key: b for b in summary.buckets}
+    shim_models = {m.key: m for m in by_harness["claude-shim"].children}
+    assert list(shim_models.keys()) == ["nanbeige4.3-3b"]
+    shim_agents = {a.key: a for a in shim_models["nanbeige4.3-3b"].children}
+    assert list(shim_agents.keys()) == ["hook:PromptProcessing"]
+    assert shim_agents["hook:PromptProcessing"].turns == 2
+    assert shim_agents["hook:PromptProcessing"].api_equiv_usd > 0.0
+
+    # Ephemeral 99881/omp collapses to 'omp' and missing model renders as '(unreported)'
+    omp_models = {m.key: m for m in by_harness["omp"].children}
+    assert list(omp_models.keys()) == [UNREPORTED_MODEL_LABEL]
+    assert [a.key for a in omp_models[UNREPORTED_MODEL_LABEL].children] == ["omp"]
+
+    # 'unknown' renders as '(unreported)' and is NEVER reported in unmapped_models[]
+    agy_models = {m.key: m for m in by_harness["agy"].children}
+    assert UNREPORTED_MODEL_LABEL in agy_models
+    assert "unknown" not in agy_models
+    assert summary.pricing_meta.unmapped_models == ["mystery-cloud-model-9"]
+    assert summary.pricing_meta.stale is True
+
+    # Serialized JSON includes locked T2/T3b contract keys
+    dumped = summary.model_dump(mode="json")
+    for key in (
+        "api_equiv_usd",
+        "totals",
+        "by_lane",
+        "by_harness",
+        "by_model",
+        "by_agent",
+        "pricing_meta",
+    ):
+        assert key in dumped
+    assert dumped["pricing_meta"]["unmapped_models"] == ["mystery-cloud-model-9"]
+    assert dumped["pricing_meta"]["stale"] is True
+
+
+def test_turn_telemetry_accepts_hook_caller_type() -> None:
+    req = TurnTelemetryUpsertRequest(
+        source="hook:PromptProcessing",
+        caller_type="hook",
+        lane="local",
+        runner="claude-shim",
+        model="tiny",
+        status="done",
+    )
+    assert req.caller_type == "hook"
