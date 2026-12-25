@@ -25,32 +25,7 @@
     "enableSoundsForSpecialEvents": true,
     "enableTerminalSandbox": false,
     "globalPermissionGrants": {
-      "allow": [
-        "command(mkdir)",
-        "command(cat)",
-        "command(ps)",
-        "command(grep)",
-        "command(lspci)",
-        "command(free)",
-        "command(dmesg)",
-        "command(zpool)",
-        "command(zfs)",
-        "command(lscpu)",
-        "command(ls)",
-        "command(echo)",
-        "command(makepkg)",
-        "command(make)",
-        "read_url(ai.google.dev)",
-        "read_url(antigravity.google)",
-        "read_url(aur.archlinux.org)",
-        "read_url(google.com)",
-        "read_url(github.com)",
-        "read_url(huggingface.co)",
-        "read_url(pypi.org)",
-        "read_url(raw.githubusercontent.com)",
-        "read_url(wikipedia.org)",
-        "read_url(ourlifeos.ai)"
-      ]
+      "allow": []
     },
     "nonWorkspaceFileAccessPolicy": "AGENT_SETTING_POLICY_ALLOW",
     "permissionGrantsV2Migrated": true,
