@@ -46,7 +46,6 @@ nav:
       - Operations, PIM & E2E Testing: operations.md
       - Naming & Contracts SSOT: naming-and-contracts.md
       - Phase Design Playbook: phase-playbook.md
-      - Phase 20 Design Spec (Active): phase20-design-spec.md
       - History & Decisions: history.md
       - Backlog & TODO: todo.md
   - NotebookLM Intro Pack:
@@ -56,6 +55,7 @@ nav:
       - "02 · Architecture & Security": notebooklm/02-architecture-local-vs-cloud-and-security.md
       - "03 · Inference, Workflows & Arc": notebooklm/03-local-inference-workflows-and-story-arc.md
   - Archive:
+      - Phase 20 Design Spec: archive/phase20-design-spec.md
       - Phase 19 Design Spec: archive/phase19-design-spec.md
       - Phase 18 Design Spec: archive/phase18-design-spec.md
       - Phase 17 Design Spec: archive/phase17-design-spec.md
