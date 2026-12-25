@@ -122,6 +122,18 @@ Consolidate all Principal interaction into **one primary conversation surface** 
     - Evaluate retiring **`bin/claude-shim`** once a slim LifeOS `Inference.ts` overlay routes hooks directly onto logical aliases.
     - Record a clean gated `antigravity-gui` confinement verification note (post-Phase 20 fresh restart confirmed clean `list_peers` and Local Turbo sync).
 
+### Pillar 7 — Real-Time Audio Conversations, Signal Voice Calls & Coaching/Listening Sessions
+
+Build on the existing local-only voice stack (`Silero VAD` + barge-in `:21080/v1/realtime`, CPU `sherpa-onnx` STT, iGPU `local-tiny`, CPU `kokoro-onnx` TTS) to explore live spoken workflows:
+
+- **Signal Audio Calls vs. Desktop Live Conversation (Feasibility Research):**
+    - Research what `signal-cli` currently supports (or cannot support) for live Signal audio/WebRTC calls and evaluate practical alternatives if call media isn't exposed.
+    - Design a clean **Desktop Live Conversation** flow (integrating into Unified Chat / GNOME dropdown WebView using `WS /ui/voice/realtime`).
+- **Composable Real-Time Audio Pipeline (`STT → [tiny] → running-talk-session → [tiny] → TTS`):**
+    - Route live VAD-segmented audio through `sherpa-onnx` STT → optional `local-tiny` cleanup/turn-gating → a live **running talk session** (persistent context, low-latency streaming) → optional `local-tiny` spoken-cadence compression → `kokoro-onnx` TTS playback with barge-in.
+- **Coaching & Listening Audio Session Mode:**
+    - Explore an opt-in continuous **listening & coaching** session (e.g., thinking out loud, rehearsal, deep-work body-doubling, or live conversation coaching — 100% local audio): continuous STT listens passively while a lightweight `local-tiny` gate decides when to stay silent vs. when to inject a brief spoken coaching prompt via TTS or drop a discreet cue into Unified Chat.
+
 ---
 
 ## Parked / Revisit When Triggered
