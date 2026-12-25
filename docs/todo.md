@@ -63,7 +63,7 @@ Consolidate all Principal interaction into **one primary conversation surface** 
 - **Single-Surface Consolidation (Retire GTK4 & TTY Chat):**
     - Retire `bin/principal-chat` interactive terminal view and GTK4 `mypai-attention` views once feature-replaced.
     - Simplify top WebUI navigation (evolving `Attention · News | Work Board | Chat | PIM` so **Unified Chat** is the primary landing surface with minimal chrome and maximum vertical space — both fullscreen and half-screen layouts).
-    - **GNOME Quake-Style Embedded WebView Dropdown:** Expose the exact same WebUI Unified Chat via a preloaded, borderless embedded browser window that drops down from the GNOME top bar/applet via hotkey (console-style), engineered for fast keyboard-first navigation alongside mouse use.
+    - **GNOME Quake-Style Embedded WebView Dropdown (Applet + Shortcut Unified Entry):** Expose the exact same WebUI Unified Chat via a preloaded, borderless embedded browser window that drops down from the GNOME top bar/applet (console-style), engineered for fast keyboard-first navigation alongside mouse use. **Both the GNOME SNI tray applet and the global shortcut must open/toggle this exact same Unified Chat dropdown at any point** from anywhere on the desktop.
 - **Core Unified Chat Workspace Anatomy:**
     - Main conversation stream (autoscroll) + tools & thinking stream (autoscroll).
     - Compact actionable boxes for **Unread Structured Information**, **Waiting Approvals**, and **Structured Questions** — acting on an entry (e.g., Approve / Answer / Dismiss) removes it from its box and appends the resolved outcome inline into the main conversation stream.
