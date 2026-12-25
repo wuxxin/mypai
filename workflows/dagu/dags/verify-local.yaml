@@ -114,7 +114,7 @@ steps:
   - name: lifeos_review_prove
     depends:
       - verify_deterministic
-    description: "Run LifeOS Review.ts prove evidence check and capture stdout+stderr into lifeos-review-prove.txt"
+    description: "Run read-only LifeOS Review.ts proofs check and capture stdout+stderr into lifeos-review-prove.txt"
     timeout_sec: 180
     run: |
       set -euo pipefail
@@ -123,7 +123,7 @@ steps:
       ERR_FILE="${WORK_ROOT}/.runs/${DAG_RUN_ID}/stage-error.log"
       if [[ -f "${REVIEW_TS}" ]] && command -v bun >/dev/null 2>&1; then
         set +e
-        bun run "${REVIEW_TS}" prove > "${PROVE_LOG}" 2>&1
+        bun run "${REVIEW_TS}" proofs > "${PROVE_LOG}" 2>&1
         RC=$?
         set -e
         cat "${PROVE_LOG}"

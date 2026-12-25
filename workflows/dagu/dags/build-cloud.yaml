@@ -7,6 +7,7 @@ params:
   - STAGE_LANE: "CLOUD"
   - RUNNER: "agy"
   - BUILD_PRINT_TIMEOUT: "20m"
+  - BUILD_HEARTBEAT_SECONDS: "60"
   - REVIEW_FEEDBACK: ""
 
 preconditions:
@@ -25,11 +26,11 @@ handler_on:
       fi
       ERROR_CLASS="build_error"
       if [[ -n "${ERR_FILE}" ]]; then
-        if grep -Eqi 'infra_unavailable|runner unavailable|headless-agy probe failed|connection refused|service unavailable' "${ERR_FILE}"; then
+        if grep -Eqi 'board-stage error \(infra_unavailable\)|infra_unavailable|runner unavailable|headless-agy probe failed|connection refused|service unavailable' "${ERR_FILE}"; then
           ERROR_CLASS="infra_unavailable"
-        elif grep -Eqi 'DEADLINE_EXCEEDED|timed out|timeout' "${ERR_FILE}"; then
+        elif grep -Eqi 'board-stage error \(timeout\)|DEADLINE_EXCEEDED|timed out|timeout|context deadline exceeded' "${ERR_FILE}"; then
           ERROR_CLASS="timeout"
-        elif grep -Eqi 'policy_violation|Refusing|Hard lane refusal|privacy_scope|not authorized' "${ERR_FILE}"; then
+        elif grep -Eqi 'board-stage error \(policy_violation\)|policy_violation|Refusing|Hard lane refusal|privacy_scope|not authorized' "${ERR_FILE}"; then
           ERROR_CLASS="policy_violation"
         fi
       fi
@@ -88,6 +89,7 @@ steps:
         --stage-lane CLOUD \
         --runner "${RUNNER:-agy}" \
         --print-timeout "${BUILD_PRINT_TIMEOUT:-20m}" \
+        --heartbeat-seconds "${BUILD_HEARTBEAT_SECONDS:-60}" \
         --work-root "${WORK_ROOT}" \
         --card-json "${WORK_ROOT}/.runs/${DAG_RUN_ID}/card.json" \
         --plan-id "${PLAN_ID}" \

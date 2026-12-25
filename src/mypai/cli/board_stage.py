@@ -22,6 +22,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
@@ -67,6 +68,7 @@ from mypai.prompts import load_prompt_asset
 AUTHORIZE_TIMEOUT_SECONDS = 5.0
 COMPLETE_TIMEOUT_SECONDS = 45.0
 DEFAULT_TEST_CMD_TIMEOUT_SECONDS = 300.0
+DEFAULT_BUILD_HEARTBEAT_SECONDS = 60.0
 AGY_PROBE_TIMEOUT_SECONDS = 20.0
 MAX_PATCH_AUDIT_CHARS = 24_000
 MAX_RESULT_AUDIT_CHARS = 16_000
@@ -429,6 +431,13 @@ def _registered_worktree_for_branch(
     return None
 
 
+def _is_within_work_board_roots(path: Path, env: Mapping[str, str]) -> bool:
+    local_base, cloud_base = _default_work_roots(env)
+    allowed = tuple(root.expanduser().resolve() for root in (local_base, cloud_base))
+    resolved = path.expanduser().resolve()
+    return any(resolved == root or resolved.is_relative_to(root) for root in allowed)
+
+
 def _adopt_existing_worktree(
     repo_dir: Path, branch_name: str, target: Path, env: Mapping[str, str]
 ) -> Path | None:
@@ -439,23 +448,108 @@ def _adopt_existing_worktree(
     ``build`` at a second base directory; creating a worktree there for the branch an earlier
     lane already checked out fails with rc=128, and every re-trigger stalls identically. The
     card's own checkout is adopted instead — same card, same branch, prior verified commits kept.
-    A registration whose directory is gone is pruned so a fresh worktree can be created.
+    A registration whose directory is gone or corrupted is pruned/cleaned so a fresh worktree
+    can be created cleanly on retry.
     """
+    _run_git(repo_dir, ["worktree", "prune"], env=env, check=False)
     registered = _registered_worktree_for_branch(repo_dir, branch_name, env)
     if registered is None or registered.resolve() == target.resolve():
         return None
     if not _is_git_dir(registered, env):
+        if registered.exists() and _is_within_work_board_roots(registered, env):
+            shutil.rmtree(registered, ignore_errors=True)
         _run_git(repo_dir, ["worktree", "prune"], env=env, check=False)
         return None
-    local_base, cloud_base = _default_work_roots(env)
-    allowed = tuple(root.expanduser().resolve() for root in (local_base, cloud_base))
-    resolved = registered.resolve()
-    if not any(resolved == root or resolved.is_relative_to(root) for root in allowed):
+    if not _is_within_work_board_roots(registered, env):
+        local_base, cloud_base = _default_work_roots(env)
+        allowed = tuple(root.expanduser().resolve() for root in (local_base, cloud_base))
         raise BoardStageError(
-            f"branch {branch_name!r} is checked out at {resolved}, which sits outside the "
+            f"branch {branch_name!r} is checked out at {registered.resolve()}, which sits outside the "
             f"Work Board roots ({', '.join(str(root) for root in allowed)})"
         )
-    return resolved
+    return registered.resolve()
+
+
+def _ensure_build_worktree(
+    *,
+    repo_dir: Path,
+    work_root: Path,
+    worktree_dir: Path,
+    branch_name: str,
+    base_commit_sha: str,
+    env: Mapping[str, str],
+) -> tuple[Path, str, bool]:
+    """Idempotently prepare or reuse the card's build worktree without retry collisions.
+
+    Returns ``(effective_worktree_dir, effective_base_commit_sha, adopted)``.
+    """
+    _run_git(repo_dir, ["worktree", "prune"], env=env, check=False)
+
+    adopted_worktree = _adopt_existing_worktree(repo_dir, branch_name, worktree_dir, env)
+    if adopted_worktree is not None:
+        worktree_dir = adopted_worktree
+
+    resolved_work_root = work_root.expanduser().resolve()
+    if _is_git_dir(worktree_dir, env):
+        current_branch = _run_git(
+            worktree_dir, ["rev-parse", "--abbrev-ref", "HEAD"], env=env, check=False
+        ).stdout.strip()
+        if current_branch and current_branch != branch_name:
+            branch_exists = (
+                _run_git(
+                    repo_dir,
+                    ["show-ref", "--verify", "--quiet", f"refs/heads/{branch_name}"],
+                    env=env,
+                    check=False,
+                ).returncode
+                == 0
+            )
+            if branch_exists:
+                _run_git(worktree_dir, ["checkout", branch_name], env=env)
+            else:
+                target_sha = (
+                    base_commit_sha
+                    or _run_git(worktree_dir, ["rev-parse", "HEAD"], env=env).stdout.strip()
+                )
+                _run_git(worktree_dir, ["checkout", "-b", branch_name, target_sha], env=env)
+        if not base_commit_sha:
+            base_commit_sha = _run_git(worktree_dir, ["rev-parse", "HEAD"], env=env).stdout.strip()
+        return worktree_dir, base_commit_sha, adopted_worktree is not None
+
+    # Clean up stale/partial non-git directory at worktree_dir left behind by an interrupted attempt
+    if worktree_dir.exists() or worktree_dir.is_symlink():
+        resolved_wt = worktree_dir.expanduser().resolve()
+        if resolved_wt == resolved_work_root or not resolved_wt.is_relative_to(resolved_work_root):
+            raise BoardStageError(
+                f"Refusing to clean stale worktree path outside work_root: {worktree_dir}"
+            )
+        _run_git(
+            repo_dir, ["worktree", "remove", "--force", str(worktree_dir)], env=env, check=False
+        )
+        if worktree_dir.is_symlink() or worktree_dir.is_file():
+            worktree_dir.unlink(missing_ok=True)
+        elif worktree_dir.is_dir():
+            shutil.rmtree(worktree_dir)
+        _run_git(repo_dir, ["worktree", "prune"], env=env, check=False)
+
+    if not base_commit_sha:
+        base_commit_sha = _run_git(repo_dir, ["rev-parse", "HEAD"], env=env).stdout.strip()
+    worktree_dir.parent.mkdir(parents=True, exist_ok=True)
+    branch_check = _run_git(
+        repo_dir,
+        ["show-ref", "--verify", "--quiet", f"refs/heads/{branch_name}"],
+        env=env,
+        check=False,
+    )
+    if branch_check.returncode == 0:
+        _run_git(repo_dir, ["worktree", "add", str(worktree_dir), branch_name], env=env)
+    else:
+        _run_git(
+            repo_dir,
+            ["worktree", "add", "-b", branch_name, str(worktree_dir), base_commit_sha],
+            env=env,
+        )
+    return worktree_dir, base_commit_sha, False
 
 
 def cmd_authorize(
@@ -970,6 +1064,61 @@ def _probe_agy_runner(agy_bin: str, *, env: Mapping[str, str]) -> None:
         )
 
 
+def _resolve_heartbeat_seconds(
+    explicit: float | None,
+    env: Mapping[str, str],
+) -> float:
+    if explicit is not None:
+        return max(0.0, float(explicit))
+    raw = (env.get("MYPAI_BOARD_BUILD_HEARTBEAT_SECONDS") or "").strip()
+    if raw:
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            return DEFAULT_BUILD_HEARTBEAT_SECONDS
+    return DEFAULT_BUILD_HEARTBEAT_SECONDS
+
+
+def _classify_build_runner_error(returncode: int, detail: str) -> ErrorClass:
+    low = detail.lower()
+    if any(
+        tok in low
+        for tok in (
+            "infra_unavailable",
+            "runner unavailable",
+            "headless-agy probe failed",
+            "connection refused",
+            "econnrefused",
+            "service unavailable",
+            "auth expired",
+        )
+    ):
+        return "infra_unavailable"
+    if returncode == 124 or any(
+        tok in low
+        for tok in (
+            "deadline_exceeded",
+            "timed out",
+            "timeout",
+            "print-timeout",
+            "context deadline exceeded",
+        )
+    ):
+        return "timeout"
+    if any(
+        tok in low
+        for tok in (
+            "policy_violation",
+            "refusing",
+            "hard lane refusal",
+            "privacy_scope",
+            "not authorized",
+        )
+    ):
+        return "policy_violation"
+    return "build_error"
+
+
 def _invoke_build_runner(
     *,
     stage_lane: BoardLane,
@@ -978,6 +1127,7 @@ def _invoke_build_runner(
     prompt: str,
     env: Mapping[str, str],
     print_timeout: str | None = None,
+    heartbeat_seconds: float | None = None,
 ) -> str:
     source = f"workflow:build-{'local' if stage_lane == 'LOCAL' else 'cloud'}"
     resolved_print_timeout = (
@@ -985,7 +1135,9 @@ def _invoke_build_runner(
         or (env.get("MYPAI_BOARD_BUILD_PRINT_TIMEOUT") or "").strip()
         or DEFAULT_BUILD_PRINT_TIMEOUT
     )
-    proc_timeout = max(1800.0, _parse_duration_seconds(resolved_print_timeout) + 120.0)
+    print_timeout_sec = _parse_duration_seconds(resolved_print_timeout)
+    proc_timeout = max(1800.0, print_timeout_sec + 120.0)
+    hb_interval = _resolve_heartbeat_seconds(heartbeat_seconds, env)
 
     if stage_lane == "LOCAL":
         omp_bin = _resolve_bin("omp-call", env, env_override="MYPAI_OMP_CALL_BIN")
@@ -1027,26 +1179,99 @@ def _invoke_build_runner(
         ]
 
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             cmd,
             cwd=str(worktree_dir),
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
             env=dict(env),
-            timeout=proc_timeout,
         )
-    except subprocess.TimeoutExpired as exc:
+    except OSError as exc:
         raise BoardStageError(
-            f"Build runner ({runner}) timed out after {proc_timeout:g}s",
-            error_class="timeout",
+            f"Build runner ({runner}) failed to start: {exc}",
+            error_class="infra_unavailable",
         ) from exc
-    if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout).strip()[:600]
+
+    stdout_chunks: list[str] = []
+    stderr_chunks: list[str] = []
+
+    def _drain(stream: Any, sink: list[str]) -> None:
+        if stream is None:
+            return
+        try:
+            for chunk in iter(lambda: stream.read(4096), ""):
+                sink.append(chunk)
+        finally:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+    t_out = threading.Thread(target=_drain, args=(proc.stdout, stdout_chunks), daemon=True)
+    t_err = threading.Thread(target=_drain, args=(proc.stderr, stderr_chunks), daemon=True)
+    t_out.start()
+    t_err.start()
+
+    started = time.monotonic()
+    deadline = started + proc_timeout
+    next_heartbeat = started + hb_interval if hb_interval > 0 else float("inf")
+    timed_out = False
+
+    while True:
+        now = time.monotonic()
+        remaining = deadline - now
+        if remaining <= 0:
+            timed_out = True
+            proc.terminate()
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            break
+
+        wait_slice = remaining
+        if hb_interval > 0:
+            wait_slice = min(wait_slice, max(0.01, next_heartbeat - now))
+        try:
+            proc.wait(timeout=wait_slice)
+            break
+        except subprocess.TimeoutExpired:
+            now_after = time.monotonic()
+            if hb_interval > 0 and now_after >= next_heartbeat and now_after < deadline:
+                elapsed = int(round(now_after - started))
+                print(
+                    f"[board-stage] build runner ({runner}) heartbeat: "
+                    f"elapsed={elapsed}s print_timeout={resolved_print_timeout} pid={proc.pid}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                next_heartbeat = now_after + hb_interval
+
+    t_out.join(timeout=5.0)
+    t_err.join(timeout=5.0)
+    stdout_text = "".join(stdout_chunks)
+    stderr_text = "".join(stderr_chunks)
+
+    if timed_out:
+        tail = (stderr_text or stdout_text).strip()[-400:]
+        suffix = f" (tail: {tail})" if tail else ""
         raise BoardStageError(
-            f"Build runner ({runner}) failed (rc={proc.returncode}): {detail}",
-            error_class="build_error",
+            f"Build runner ({runner}) timed out after {proc_timeout:g}s "
+            f"(print_timeout={resolved_print_timeout}){suffix}",
+            error_class="timeout",
         )
-    return proc.stdout
+
+    rc = proc.returncode if proc.returncode is not None else 1
+    if rc != 0:
+        detail = (stderr_text or stdout_text).strip()[:600]
+        err_cls = _classify_build_runner_error(rc, detail)
+        raise BoardStageError(
+            f"Build runner ({runner}) failed (rc={rc}): {detail}",
+            error_class=err_cls,
+        )
+    return stdout_text
 
 
 def cmd_build(args: argparse.Namespace, *, env: Mapping[str, str]) -> dict[str, Any]:
@@ -1078,30 +1303,14 @@ def cmd_build(args: argparse.Namespace, *, env: Mapping[str, str]) -> dict[str, 
         branch_name = str(card.get("branch_name") or f"mypai/board/{short_id}")
         base_commit_sha = str(card.get("base_commit_sha") or "").strip()
 
-        adopted_worktree = _adopt_existing_worktree(repo_dir, branch_name, worktree_dir, env)
-        if adopted_worktree is not None:
-            worktree_dir = adopted_worktree
-
-        if not _is_git_dir(worktree_dir, env):
-            if not base_commit_sha:
-                base_commit_sha = _run_git(repo_dir, ["rev-parse", "HEAD"], env=env).stdout.strip()
-            worktree_dir.parent.mkdir(parents=True, exist_ok=True)
-            branch_check = _run_git(
-                repo_dir,
-                ["show-ref", "--verify", "--quiet", f"refs/heads/{branch_name}"],
-                env=env,
-                check=False,
-            )
-            if branch_check.returncode == 0:
-                _run_git(repo_dir, ["worktree", "add", str(worktree_dir), branch_name], env=env)
-            else:
-                _run_git(
-                    repo_dir,
-                    ["worktree", "add", "-b", branch_name, str(worktree_dir), base_commit_sha],
-                    env=env,
-                )
-        elif not base_commit_sha:
-            base_commit_sha = _run_git(worktree_dir, ["rev-parse", "HEAD"], env=env).stdout.strip()
+        worktree_dir, base_commit_sha, worktree_adopted = _ensure_build_worktree(
+            repo_dir=repo_dir,
+            work_root=work_root,
+            worktree_dir=worktree_dir,
+            branch_name=branch_name,
+            base_commit_sha=base_commit_sha,
+            env=env,
+        )
 
         prompt = (
             f"Implement the approved plan for Work Board card {short_id} ({args.card_id}) in {worktree_dir}.\n\n"
@@ -1120,6 +1329,7 @@ def cmd_build(args: argparse.Namespace, *, env: Mapping[str, str]) -> dict[str, 
             prompt=prompt,
             env=env,
             print_timeout=getattr(args, "print_timeout", None),
+            heartbeat_seconds=getattr(args, "heartbeat_seconds", None),
         )
 
         status_out = _run_git(worktree_dir, ["status", "--porcelain"], env=env).stdout.strip()
@@ -1146,7 +1356,7 @@ def cmd_build(args: argparse.Namespace, *, env: Mapping[str, str]) -> dict[str, 
             "branch_name": branch_name,
             "base_commit_sha": base_commit_sha,
             "build_commit_sha": build_commit_sha,
-            "worktree_adopted": adopted_worktree is not None,
+            "worktree_adopted": worktree_adopted,
         }
     else:
         worktree_dir.mkdir(parents=True, exist_ok=True)
@@ -1166,6 +1376,7 @@ def cmd_build(args: argparse.Namespace, *, env: Mapping[str, str]) -> dict[str, 
             prompt=prompt,
             env=env,
             print_timeout=getattr(args, "print_timeout", None),
+            heartbeat_seconds=getattr(args, "heartbeat_seconds", None),
         )
         result_file = worktree_dir / "result.md"
         if not result_file.is_file() or not result_file.read_text(encoding="utf-8").strip():
@@ -2179,6 +2390,15 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             f"Explicit --print-timeout passed to agy-call during build "
             f"(default: $MYPAI_BOARD_BUILD_PRINT_TIMEOUT or {DEFAULT_BUILD_PRINT_TIMEOUT})"
+        ),
+    )
+    p_build.add_argument(
+        "--heartbeat-seconds",
+        type=float,
+        default=None,
+        help=(
+            f"Emit periodic stderr heartbeat every N seconds while build runner runs "
+            f"(0 disables; default: $MYPAI_BOARD_BUILD_HEARTBEAT_SECONDS or {DEFAULT_BUILD_HEARTBEAT_SECONDS:g})"
         ),
     )
     p_build.add_argument("--output-payload", default=None)

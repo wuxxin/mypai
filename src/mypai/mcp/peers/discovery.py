@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,7 @@ import httpx
 
 from mypai.http_clients import GatewayClient
 from mypai.mcp.peers.policy import PeersPolicy, _is_relative_to
+from mypai.omp_mesh import _ancestor_pids, _peer_owner_pid
 from mypai.rpc.process import (
     extract_session_id_from_file,
     iso_utc,
@@ -198,6 +200,34 @@ async def _query_gateway_active_gui_turns_async(
     ]
 
 
+def _read_proc_environ_map(pid: int, *, proc_root: Path = Path("/proc")) -> dict[str, str]:
+    """Read key=value environment entries from ``/proc/<pid>/environ`` (fail-soft to empty dict)."""
+    if pid <= 0:
+        return {}
+    try:
+        raw = (proc_root / str(pid) / "environ").read_bytes()
+    except OSError:
+        return {}
+    env_map: dict[str, str] = {}
+    for entry in raw.split(b"\x00"):
+        if not entry or b"=" not in entry:
+            continue
+        key_b, val_b = entry.split(b"=", 1)
+        key = key_b.decode("utf-8", errors="ignore").strip()
+        if key:
+            env_map[key] = val_b.decode("utf-8", errors="ignore").strip()
+    return env_map
+
+
+def _normalize_cwd(raw: Any) -> str | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        return str(Path(raw).expanduser().resolve())
+    except OSError:
+        return raw.strip().rstrip("/") or None
+
+
 def _build_unified_agents(
     *,
     policy: PeersPolicy,
@@ -208,6 +238,8 @@ def _build_unified_agents(
     host_processes: list[dict[str, Any]],
     pulse_health: dict[str, Any],
     active_gui_turns: list[dict[str, Any]] | None = None,
+    ancestor_pids_fn: Callable[[int], set[int]] | None = None,
+    proc_env_fn: Callable[[int], dict[str, str]] | None = None,
 ) -> list[dict[str, Any]]:
     """Assemble the flat `ps`-like `agents[]` list of live conversational peers and host services."""
     agents: list[dict[str, Any]] = []
@@ -217,6 +249,10 @@ def _build_unified_agents(
         if isinstance(pid, int):
             mesh_by_pid[pid] = p
     claimed_pids: set[int] = set()
+    session_agent_by_pid: dict[int, dict[str, Any]] = {}
+    session_agent_by_sid: dict[str, dict[str, Any]] = {}
+    session_agent_by_name: dict[str, dict[str, Any]] = {}
+    active_session_agents_by_cwd: dict[str, list[dict[str, Any]]] = {}
 
     # 1. Gateway named sessions (`session:<name>`)
     for sess in gateway_sessions:
@@ -237,34 +273,42 @@ def _build_unified_agents(
             mesh_registered = pid in mesh_by_pid
 
         actions = policy.actions_for_gateway_session(enabled=enabled)
+        sess_sid = str(sess.get("session_id") or "").strip() or None
 
-        agents.append(
-            {
-                "id": f"session:{name}",
-                "pid": pid,
-                "source": f"{pid}/omp" if pid is not None else f"session/{name}",
-                "type": "headless-harness",
-                "llm": "local",
-                "created_at": sess.get("started_at"),
-                "title": name,
-                "status": status,
-                "cwd": sess.get("cwd"),
-                "owner": "gateway",
-                "started_at": sess.get("started_at"),
-                "actions": actions,
-                "meta": {
-                    "kind": str(sess.get("kind") or "agent"),
-                    "enabled": enabled,
-                    "start": str(sess.get("start") or "on_demand"),
-                    "peers_role": str(sess.get("peers_role") or "peer"),
-                    "session_id": sess.get("session_id"),
-                    "turn_count": int(sess.get("turn_count") or 0),
-                    "idle_remaining_s": sess.get("idle_remaining_s"),
-                    "mesh_registered": mesh_registered,
-                    "gateway_reachable": gateway_reachable,
-                },
-            }
-        )
+        agent_entry: dict[str, Any] = {
+            "id": f"session:{name}",
+            "pid": pid,
+            "source": f"{pid}/omp" if pid is not None else f"session/{name}",
+            "type": "headless-harness",
+            "llm": "local",
+            "created_at": sess.get("started_at"),
+            "title": name,
+            "status": status,
+            "cwd": sess.get("cwd"),
+            "owner": "gateway",
+            "started_at": sess.get("started_at"),
+            "actions": actions,
+            "meta": {
+                "kind": str(sess.get("kind") or "agent"),
+                "enabled": enabled,
+                "start": str(sess.get("start") or "on_demand"),
+                "peers_role": str(sess.get("peers_role") or "peer"),
+                "session_id": sess_sid,
+                "turn_count": int(sess.get("turn_count") or 0),
+                "idle_remaining_s": sess.get("idle_remaining_s"),
+                "mesh_registered": mesh_registered,
+                "gateway_reachable": gateway_reachable,
+            },
+        }
+        agents.append(agent_entry)
+        session_agent_by_name[name] = agent_entry
+        if pid is not None:
+            session_agent_by_pid[pid] = agent_entry
+            norm_cwd = _normalize_cwd(sess.get("cwd"))
+            if norm_cwd:
+                active_session_agents_by_cwd.setdefault(norm_cwd, []).append(agent_entry)
+        if sess_sid:
+            session_agent_by_sid[sess_sid] = agent_entry
 
     if not gateway_reachable or gateway_auth_error is not None:
         agents.append(
@@ -288,18 +332,75 @@ def _build_unified_agents(
             }
         )
 
-    # 2. Live external omp / lifeos terminals on daemon.sock mesh (deduped against gateway PIDs)
+    # 2. Live external omp / lifeos terminals on daemon.sock mesh
+    #    Deduplicate direct gateway session PIDs AND child omp / omp-peers MCP processes
+    #    belonging to gateway-managed `session:*` instances.
+    resolve_ancestors = ancestor_pids_fn or _ancestor_pids
+    resolve_proc_env = proc_env_fn or _read_proc_environ_map
     omp_session_titles = read_omp_session_titles()
+
+    def _matched_gateway_session(
+        pid: int,
+        peer: dict[str, Any],
+        peer_sid: str | None,
+        raw_title: str,
+        cwd: Any,
+    ) -> dict[str, Any] | None:
+        if pid in session_agent_by_pid:
+            return session_agent_by_pid[pid]
+        if peer_sid and peer_sid in session_agent_by_sid:
+            return session_agent_by_sid[peer_sid]
+        owner_pid = _peer_owner_pid(peer)
+        if owner_pid is not None and owner_pid in session_agent_by_pid:
+            return session_agent_by_pid[owner_pid]
+        ancestors = resolve_ancestors(pid)
+        for anc in ancestors:
+            if anc in session_agent_by_pid:
+                return session_agent_by_pid[anc]
+        proc_env = resolve_proc_env(pid)
+        if proc_env:
+            env_sid = proc_env.get("MYPAI_SESSION_ID", "").strip()
+            if env_sid and env_sid in session_agent_by_sid:
+                return session_agent_by_sid[env_sid]
+            is_headless_child = (
+                proc_env.get("MYPAI_CALLER_TYPE") == "headless-harness"
+                or proc_env.get("MYPAI_PRINCIPAL_MODE") == "headless"
+            )
+            if is_headless_child:
+                for key in ("MYPAI_SESSION_NAME", "MYPAI_PRINCIPAL_SOURCE"):
+                    env_name = proc_env.get(key, "").strip()
+                    if env_name and env_name in session_agent_by_name:
+                        return session_agent_by_name[env_name]
+        # Cross-sandbox fallback: an `omp-peers` MCP stdio sidecar (no sessionFile/sessionId)
+        # running in the exact CWD of an active gateway session is that session's child bridge,
+        # not an interactive terminal.
+        if (
+            raw_title.lower() == "omp-peers"
+            and not peer_sid
+            and not peer.get("sessionFile")
+            and owner_pid is None
+            and not ancestors
+            and not proc_env
+        ):
+            norm_cwd = _normalize_cwd(cwd)
+            if norm_cwd and norm_cwd in active_session_agents_by_cwd:
+                return active_session_agents_by_cwd[norm_cwd][0]
+        return None
+
     for peer in mesh_peers:
         pid = peer.get("pid")
-        if not isinstance(pid, int) or pid in claimed_pids:
+        if not isinstance(pid, int):
             continue
         cwd = peer.get("cwd") or peer.get("project")
         peer_sid = str(peer.get("sessionId") or "").strip() or extract_session_id_from_file(
             peer.get("sessionFile")
         )
-        db_title = omp_session_titles.get(peer_sid) if peer_sid else None
         raw_title = str(peer.get("title") or peer.get("name") or "").strip()
+        matched_session = _matched_gateway_session(pid, peer, peer_sid, raw_title, cwd)
+        if matched_session is not None:
+            matched_session["meta"]["mesh_registered"] = True
+            continue
+        db_title = omp_session_titles.get(peer_sid) if peer_sid else None
         title = db_title or raw_title or f"pid:{pid}"
         is_gui = "antigravity" in raw_title.lower()
         is_lifeos = (

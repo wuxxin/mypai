@@ -621,3 +621,105 @@ async def test_principal_mcp_unified_fields_and_caller_metadata(
     assert ap["ui_surface"] == surface
     assert ap["session_id"] == "sid-top"
     assert ap["session_name"] == "principal-chat"
+
+
+@pytest.mark.asyncio
+async def test_principal_mcp_schema_enums_metadata_action_hash_and_tool_error() -> None:
+    """Phase 20 schema hygiene: Literal enums, metadata/action_hash exposure, and ToolError on invalid fields."""
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    from mypai.desktop.system_ops import ALLOWED_RESTART_UNITS, ALLOWED_UPGRADE_TARGETS
+
+    captured: list[tuple[str, dict[str, Any]]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode()) if req.content else {}
+        captured.append((req.url.path, body))
+        return httpx.Response(200, json={"ok": True})
+
+    client = PrincipalGatewayClient(
+        base_url="http://127.0.0.1:22085",
+        bearer_token="tok-schema",
+        peers_role="admin",
+        transport=httpx.MockTransport(handler),
+    )
+    server = build_server(client)
+    tools_by_name = {t.name: t for t in await server.list_tools()}
+
+    def _prop_enum(tool_name: str, prop_name: str) -> set[str]:
+        prop = tools_by_name[tool_name].input_schema["properties"][prop_name]
+        if "enum" in prop:
+            return set(prop["enum"])
+        for branch in prop.get("anyOf", []):
+            if "enum" in branch:
+                return set(branch["enum"])
+        return set()
+
+    assert _prop_enum("board_list", "status") == {
+        "ideas",
+        "backlog",
+        "planning",
+        "planned",
+        "building",
+        "verifying",
+        "review",
+        "approved_to_ship",
+        "shipping",
+        "done",
+        "parked",
+    }
+    assert _prop_enum("board_action", "action") == {
+        "promote",
+        "approve_plan",
+        "request_changes",
+        "replan",
+        "ship",
+        "park",
+        "resume",
+        "privacy_scope",
+    }
+    assert _prop_enum("gateway_system_upgrade", "target") == set(ALLOWED_UPGRADE_TARGETS)
+    assert _prop_enum("gateway_system_restart", "target") == set(ALLOWED_RESTART_UNITS)
+
+    # metadata & action_hash exposed on both ask and approval tools
+    ask_props = tools_by_name["principal_ask_question"].input_schema["properties"]
+    assert "metadata" in ask_props and "action_hash" in ask_props
+    app_props = tools_by_name["principal_request_approval"].input_schema["properties"]
+    assert "metadata" in app_props and "action_hash" in app_props
+
+    # Rich concrete examples on principal_inform and board_action
+    assert "reaction_actions" in (tools_by_name["principal_inform"].description or "")
+    assert "request_changes" in (tools_by_name["board_action"].description or "")
+    assert "privacy_scope" in (tools_by_name["board_action"].description or "")
+
+    # Round-trip forwarding of metadata + action_hash through MCP tools
+    await server.call_tool(
+        "principal_ask_question",
+        {
+            "question": "Approve merge?",
+            "options": ["Yes", "No"],
+            "mode": "async",
+            "action_hash": "sha256:ask123",
+            "metadata": {"card_id": "WK-42"},
+        },
+    )
+    await server.call_tool(
+        "principal_request_approval",
+        {
+            "title": "Ship release",
+            "summary": "Merge branch",
+            "mode": "async",
+            "action_hash": "sha256:app456",
+            "metadata": {"card_id": "WK-42", "stage": "ship"},
+        },
+    )
+    by_path = dict(captured)
+    assert by_path["/v1/asks"]["metadata"] == {"card_id": "WK-42", "action_hash": "sha256:ask123"}
+    assert by_path["/v1/approvals"]["action_hash"] == "sha256:app456"
+    assert by_path["/v1/approvals"]["metadata"] == {"card_id": "WK-42", "stage": "ship"}
+
+    # Malformed fields raises ToolError (never raw ValueError) in both client and MCP tool
+    with pytest.raises(ToolError, match="\\[key, value\\] pair"):
+        await client.inform("bad fields", fields=[["only-key"]])
+    with pytest.raises(ToolError, match="\\[key, value\\] pair"):
+        await server.call_tool("principal_inform", {"body": "bad", "fields": [["only-key"]]})

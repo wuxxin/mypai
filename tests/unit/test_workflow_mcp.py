@@ -564,3 +564,80 @@ def test_agy_ephemeral_hard_disables_workflow_mcp(
         main([])
     assert excinfo.value.code == 1
     assert "AGY_EPHEMERAL=1" in capsys.readouterr().err
+
+
+def test_workflow_mcp_tools_list_enriches_query_keys_and_canonical_spec() -> None:
+    """tools/list documents exact query keys per target, warns against runs name/perPage, and names spec."""
+
+    def handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "application/json"},
+            json={
+                "jsonrpc": "2.0",
+                "id": 9,
+                "result": {
+                    "tools": [
+                        {
+                            "name": "dagu_read",
+                            "description": "Read Dagu state.",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "query": {"type": "string", "description": "URL query string."}
+                                },
+                            },
+                        },
+                        {
+                            "name": "dagu_change",
+                            "description": "Change Dagu DAG.",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "spec": {"type": "string", "description": "DAG YAML."}
+                                },
+                            },
+                        },
+                        {
+                            "name": "dagu_execute",
+                            "description": "Execute Dagu DAG.",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "spec": {"type": "string", "description": "Inline YAML."}
+                                },
+                            },
+                        },
+                        {"name": "dagu_watch", "description": "Watch Dagu run."},
+                    ]
+                },
+            },
+        )
+
+    proxy = DaguMcpProxy(
+        "http://127.0.0.1:22080/dagu/mcp",
+        role="admin",
+        cloud_harness=False,
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    out = proxy.forward_line(json.dumps({"jsonrpc": "2.0", "id": 9, "method": "tools/list"}))
+    parsed = json.loads(out[0])
+    by_name = {t["name"]: t for t in parsed["result"]["tools"]}
+
+    read_desc = by_name["dagu_read"]["description"]
+    assert 'target="runs" forbids top-level `name` and rejects `perPage`' in read_desc
+    assert 'query="name=<dag>&limit=<N>"' in read_desc
+    assert '{"target": "runs", "name":' not in read_desc
+    assert "foreach_items" in read_desc and "step_log" in read_desc and "nodes" in read_desc
+    assert "perPage" in by_name["dagu_read"]["inputSchema"]["properties"]["query"]["description"]
+
+    change_desc = by_name["dagu_change"]["description"]
+    assert "Canonical DAG YAML field is `spec`" in change_desc
+    assert 'mode="apply"' in change_desc
+
+    exec_desc = by_name["dagu_execute"]["description"]
+    assert 'targetType="inline_spec"' in exec_desc
+    assert "`spec`" in exec_desc
+    assert (
+        "inline_spec" in by_name["dagu_execute"]["inputSchema"]["properties"]["spec"]["description"]
+    )

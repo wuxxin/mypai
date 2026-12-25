@@ -157,7 +157,6 @@ skills:
     - mypai
     - sandbox-ctl
     - local-pim
-    - StateLog
     - BioFeedback
     - chat-history-recall
     - German
@@ -188,6 +187,12 @@ bashInterceptor:
     - pattern: '^\s*awk\s+.*-i\s+inplace'
       tool: edit
       message: "Use the `edit` tool instead of awk -i inplace. It provides diff preview and fuzzy matching."
+    - pattern: '^\s*grep\s+(?:[^\n]*\s)?(?:-[A-Za-z]*[rR][A-Za-z]*|--recursive\b)'
+      tool: grep
+      message: "Use the native `grep` tool (e.g. `grep(pattern=\"...\", path=\"dir/\", glob=\"*.py\")`) instead of recursive `grep -r` in bash (or use `rg -n` only inside a shell pipeline)."
+    - pattern: '^\s*find\s+'
+      tool: glob
+      message: "Use the native `glob` tool (e.g. `glob(pattern=\"**/*.py\", path=\"dir/\")`) instead of `find` in bash (or use `fd` only inside a shell pipeline)."
     # 4 service-channel patterns (echo/cat->/dev, nohup/&, dev/start/tail -f, --watch) removed by principal decision 2026-12-04:
     # they fired 31x in 48h and the services guidance + bash tool policy cover the intent without mid-command refusals.
 

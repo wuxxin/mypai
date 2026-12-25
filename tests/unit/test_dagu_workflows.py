@@ -385,3 +385,47 @@ def test_dagu_cli_validate_and_dry_run_all_workflows(tmp_path: Path) -> None:
         )
         parsed = json.loads(dry_proc.stdout)
         assert parsed == {"checks": []}, f"Unexpected dagu dry checks for {dag_name}: {parsed}"
+
+
+def test_phase20_dag_hygiene_strata_purge_and_omp_prompt_guards() -> None:
+    """Phase 20 T1 regression guard: broken DAG steps, stale model/skill refs, and bash policy prompts."""
+    # 1. verify-local uses read-only `Review.ts proofs`, never broken argless `Review.ts prove`
+    verify_local = _load_yaml(DAGS_DIR / "verify-local.yaml")
+    prove_run = str(_steps_by_key(verify_local)["lifeos_review_prove"]["run"])
+    assert 'bun run "${REVIEW_TS}" proofs' in prove_run
+    assert 'bun run "${REVIEW_TS}" prove ' not in prove_run
+    assert 'bun run "${REVIEW_TS}" prove\n' not in prove_run
+
+    # 2. build-cloud parameterizes print timeout & heartbeat cleanly
+    build_cloud = _load_yaml(DAGS_DIR / "build-cloud.yaml")
+    bc_run = str(_steps_by_key(build_cloud)["execute_build"]["run"])
+    assert "--heartbeat-seconds" in bc_run
+
+    # 3. lifeos-security-hygiene bounds per-case timeout below Assay's 260s wall + preflights local-router
+    sec_dag = _load_yaml(DAGS_DIR / "lifeos-security-hygiene.yaml")
+    sec_env = _extract_env_keys(sec_dag)
+    assert {"EVAL_CONCURRENCY", "SECRET_CANARY_CASE_TIMEOUT_MS"}.issubset(sec_env)
+    sec_step = _steps_by_key(sec_dag)["secret_canary"]
+    assert sec_step["timeout_sec"] == 1800
+    assert "models" in str(sec_step["run"])
+
+    # 4. config/inference/strata.json has zero stale `qwen3.8-moe` refs
+    strata = json.loads((REPO_ROOT / "config" / "inference" / "strata.json").read_text("utf-8"))
+    assert "qwen3.8-moe" not in strata.get("aliases", [])
+    assert "qwen3.8-moe" not in json.dumps(strata)
+
+    # 5. omp/agent/ has zero stale StateLog refs and enforces native grep/glob + no-bash on read-only agents
+    for cfg_name in ("config.yml", "lifeos-config.yml"):
+        cfg_text = (REPO_ROOT / "omp" / "agent" / cfg_name).read_text("utf-8")
+        assert "StateLog" not in cfg_text
+    base_cfg = yaml.safe_load((REPO_ROOT / "omp" / "agent" / "config.yml").read_text("utf-8"))
+    interceptor_tools = {p["tool"] for p in base_cfg["bashInterceptor"]["patterns"]}
+    assert {"grep", "glob"}.issubset(interceptor_tools)
+
+    policy_judge = (
+        REPO_ROOT / "omp" / "agent" / "prompts" / "judges" / "policy-judge.md"
+    ).read_text("utf-8")
+    assert "NEVER attempt to call `bash`" in policy_judge
+    for agent_name in ("scout.md", "security-reviewer.md", "writer.md"):
+        agent_text = (REPO_ROOT / "omp" / "agent" / "agents" / agent_name).read_text("utf-8")
+        assert "NEVER attempt to call `bash`" in agent_text

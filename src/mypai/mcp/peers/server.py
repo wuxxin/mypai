@@ -208,14 +208,18 @@ def create_server(
         name="send_peer",
         description=(
             "Send a live message/steer to a live peer: an omp/lifeos terminal (`pid:<N>` or "
-            "`<N>/<subagent>`) or a mypai-gateway named session (`session:<name>`).\n"
-            'Example: {"target": "session:lifeos-ops", "message": "Summarize PIM status", "mode": "prompt", "wait_reply": true}'
+            "`<N>/<subagent>`) or a mypai-gateway named session (`session:<name>`). "
+            '`mode` defaults to `"prompt"` (normal turn; use `"steer"` to interrupt an active turn '
+            'or `"follow_up"` to queue after the current turn). `timeout_s` is bounded to 5..1800s.\n'
+            'Example: {"target": "session:lifeos-ops", "message": "Summarize PIM status", "mode": "prompt", "wait_reply": true}\n'
+            'Steer example: {"target": "session:lifeos-ops", "message": "Focus only on unread mail", "mode": "steer", "wait_reply": false}\n'
+            'Terminal example: {"target": "pid:42002", "message": "Report test status", "wait_reply": true, "timeout_s": 60}'
         ),
     )
     async def send_peer(
         target: str,
         message: str,
-        mode: Literal["prompt", "steer", "follow_up"] = "steer",
+        mode: Literal["prompt", "steer", "follow_up"] = "prompt",
         wait_reply: bool = True,
         timeout_s: int = 60,
     ) -> dict[str, Any]:
@@ -284,9 +288,12 @@ def create_server(
     @server.tool(
         name="read_inbox",
         description=(
-            "Read incoming daemon.sock mesh replies (default) or tracked turn results from a "
-            "mypai-gateway named session (`session:<name>`, optional `turn_id`).\n"
-            'Example: {"peer_id": "session:lifeos-ops", "turn_id": "TN-019..."}'
+            "Read peer messages in one of three modes:\n"
+            '1. Mesh inbox (`peer_id=""`, default): read incoming daemon.sock replies (`clear=true` drains, `clear=false` peeks).\n'
+            '2. Session turn list (`peer_id="session:<name>"`, empty `turn_id`): list up to `limit` (1..100) recent tracked turns.\n'
+            '3. Single tracked turn (`peer_id="session:<name>"`, `turn_id="TN-..."`): fetch exact turn status and result.\n'
+            'Example: {"peer_id": "session:lifeos-ops", "turn_id": "TN-019..."}\n'
+            'Mesh example: {"clear": false}'
         ),
     )
     async def read_inbox(
@@ -437,9 +444,11 @@ def create_server(
     @server.tool(
         name="stop_peer",
         description=(
-            "Gracefully stop a mypai-gateway named session (`session:<name>`, role "
-            "`coordinator`/`admin`), `pulse`, or send SIGTERM to an external PID (`pid:<N>`, role `admin`).\n"
-            'Example: {"peer_id": "session:principal-chat"}'
+            "Gracefully stop a live peer or service. Supported `peer_id` targets:\n"
+            "- `session:<name>`: stop a mypai-gateway named session (requires role `coordinator` or `admin`).\n"
+            '- `"pulse"`: send SIGTERM to the running `lifeos-pulse` service process (requires role `admin`).\n'
+            "- `pid:<N>` (or `<N>`): send SIGTERM to an external peer PID listed in `list_peers` (requires role `admin`).\n"
+            'Example: {"peer_id": "session:principal-chat"} or {"peer_id": "pulse"}'
         ),
     )
     async def stop_peer(peer_id: str) -> dict[str, Any]:

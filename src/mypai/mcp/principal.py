@@ -27,6 +27,7 @@ from mypai.defaults import (
     resolve_gateway_token,
     resolve_gateway_url,
 )
+from mypai.gateway.board_schemas import BoardStatus
 from mypai.http_clients import GatewayClient
 from mypai.mcp.peers.policy import VALID_ROLES, Role
 
@@ -41,6 +42,40 @@ BoardActionName = Literal[
     "park",
     "resume",
     "privacy_scope",
+]
+
+SystemUpgradeTarget = Literal[
+    "mypai",
+    "signal",
+    "syncthing",
+    "local-inference",
+    "all",
+]
+
+SystemRestartTarget = Literal[
+    "mypai.target",
+    "mypai-io.target",
+    "mypai-core.target",
+    "mypai-workflows.target",
+    "mypai-gateway.service",
+    "mypai-pulse.service",
+    "mypai-dagu.service",
+    "mypai-dagu-local.service",
+    "mypai-dagu-cron.service",
+    "mypai-desktop-bridge.service",
+    "mypai-dbus-secrets-proxy.service",
+    "mypai-signal-cli.service",
+    "syncthing.service",
+    "local-inference.target",
+    "local-router.service",
+    "local-chat-strata.service",
+    "local-tiny.service",
+    "local-embedding.service",
+    "local-fim.service",
+    "local-stt.service",
+    "local-tts.service",
+    "local-rerank.service",
+    "local-image.service",
 ]
 
 
@@ -96,7 +131,7 @@ def _normalize_fields(
     out: list[list[str]] = []
     for item in fields:
         if len(item) != 2:
-            raise ValueError("Each fields entry must be a [key, value] pair")
+            raise ToolError("Each fields entry must be a [key, value] pair")
         out.append([str(item[0]), str(item[1])])
     return out
 
@@ -314,6 +349,7 @@ class PrincipalGatewayClient:
         mode: Literal["wait", "async"] = "wait",
         ttl_seconds: int = DEFAULT_APPROVAL_TTL_SECONDS,
         target_channel: Literal["auto", "messenger", "desktop"] = "auto",
+        action_hash: str | None = None,
         idempotency_key: str | None = None,
         source: str | None = None,
         ui_surface: dict[str, Any] | None = None,
@@ -343,8 +379,13 @@ class PrincipalGatewayClient:
         }
         if ui_surface is not None:
             payload["ui_surface"] = ui_surface
-        if metadata is not None:
-            payload["metadata"] = metadata
+        effective_meta: dict[str, Any] | None = dict(metadata) if metadata is not None else None
+        if action_hash is not None:
+            if effective_meta is None:
+                effective_meta = {}
+            effective_meta["action_hash"] = action_hash
+        if effective_meta is not None:
+            payload["metadata"] = effective_meta
         _attach_session_payload(
             payload,
             session_id=eff_sid,
@@ -441,7 +482,7 @@ class PrincipalGatewayClient:
     async def board_list(
         self,
         *,
-        status: str | None = None,
+        status: BoardStatus | None = None,
         privacy_scope: Literal["private_required", "non_private"] | None = None,
         since: str | None = None,
         limit: int = 200,
@@ -640,7 +681,7 @@ class PrincipalGatewayClient:
     async def system_upgrade(
         self,
         *,
-        target: str = "mypai",
+        target: SystemUpgradeTarget = "mypai",
         source: str | None = None,
     ) -> dict[str, Any]:
         role = self._require_admin_role("gateway_system_upgrade")
@@ -673,7 +714,7 @@ class PrincipalGatewayClient:
     async def system_restart(
         self,
         *,
-        target: str,
+        target: SystemRestartTarget,
         source: str | None = None,
     ) -> dict[str, Any]:
         role = self._require_admin_role("gateway_system_restart")
@@ -750,39 +791,45 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
         `link_preview`, `voice_text`/`voice` TTS synthesis, `target_channel` (`auto`, `messenger`,
         `desktop`), and unread timeouts.
         Leave `source` unset to inherit `$MYPAI_CALLER_SOURCE` cleanly.
+        Examples:
+        - Basic: {"title": "Nightly Backup", "body": "Snapshot completed.", "fields": [["Status", "OK"]], "tier": "info", "urgency": "low"}
+        - Interactive reactions + voice: {"title": "Build Ready", "body": "Commit abc123 passed tests.", "tier": "work_complete", "interaction_mode": "reactions", "reaction_actions": {"🚀": {"type": "workflow", "workflow": "deploy", "params": {}}}, "voice_text": "Build is green.", "voice": "af_heart", "target_channel": "auto"}
         Example: {"title": "Nightly Backup", "body": "Snapshot completed.", "fields": [["Status", "OK"]], "tier": "info", "urgency": "low"}
         """
-        return await gw.inform(
-            body,
-            title=title,
-            fields=fields,
-            tier=tier,
-            urgency=urgency,
-            interaction_mode=interaction_mode,
-            reaction_actions=reaction_actions,
-            follow_up=follow_up,
-            conversation_seed=conversation_seed,
-            attachments=attachments,
-            ui_surface=ui_surface,
-            link_preview=link_preview,
-            render_preview_card=render_preview_card,
-            voice_note=voice_note,
-            view_once=view_once,
-            no_urgent=no_urgent,
-            voice_text=voice_text,
-            voice=voice,
-            voice_model=voice_model,
-            target_channel=target_channel,
-            unread_timeout_seconds=unread_timeout_seconds,
-            on_unread_timeout=on_unread_timeout,
-            unread_timeout_action=unread_timeout_action,
-            source=source,
-            idempotency_key=idempotency_key,
-            session_id=session_id,
-            session_title=session_title,
-            session_name=session_name,
-            metadata=metadata,
-        )
+        try:
+            return await gw.inform(
+                body,
+                title=title,
+                fields=fields,
+                tier=tier,
+                urgency=urgency,
+                interaction_mode=interaction_mode,
+                reaction_actions=reaction_actions,
+                follow_up=follow_up,
+                conversation_seed=conversation_seed,
+                attachments=attachments,
+                ui_surface=ui_surface,
+                link_preview=link_preview,
+                render_preview_card=render_preview_card,
+                voice_note=voice_note,
+                view_once=view_once,
+                no_urgent=no_urgent,
+                voice_text=voice_text,
+                voice=voice,
+                voice_model=voice_model,
+                target_channel=target_channel,
+                unread_timeout_seconds=unread_timeout_seconds,
+                on_unread_timeout=on_unread_timeout,
+                unread_timeout_action=unread_timeout_action,
+                source=source,
+                idempotency_key=idempotency_key,
+                session_id=session_id,
+                session_title=session_title,
+                session_name=session_name,
+                metadata=metadata,
+            )
+        except ValueError as exc:
+            raise ToolError(str(exc)) from exc
 
     @mcp.tool()
     async def principal_ask_question(
@@ -795,19 +842,22 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
         mode: Literal["wait", "async"] = "wait",
         ttl_seconds: int = DEFAULT_APPROVAL_TTL_SECONDS,
         target_channel: Literal["auto", "messenger", "desktop"] = "auto",
+        action_hash: str | None = None,
         idempotency_key: str | None = None,
         source: str | None = None,
         ui_surface: dict[str, Any] | None = None,
         session_id: str | None = None,
         session_title: str | None = None,
         session_name: str | None = None,
+        metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Ask the principal a structured or free-text question via mypai-gateway (/v1/asks).
 
         Routes to GNOME Desktop, Signal, or Attention Queue based on `urgency`, `target_channel`,
         and principal presence. Pass `options` as 2+ strings for multiple-choice, or omit `options`
         for free-text. Prefer `mode='async'` from `principal-chat` so the answer arrives as the next turn.
-        Example: {"question": "Deploy now?", "options": ["Deploy", "Wait"], "urgency": "normal", "mode": "async", "ttl_seconds": 300}
+        Optional `metadata` and `action_hash` attach structured correlation context.
+        Example: {"question": "Deploy now?", "options": ["Deploy", "Wait"], "urgency": "normal", "mode": "async", "ttl_seconds": 300, "metadata": {"card_id": "WK-1"}}
         """
         normalized_options = list(options or [])
         if len(normalized_options) == 1 and normalized_options[0].strip().startswith("["):
@@ -827,12 +877,14 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
             mode=mode,
             ttl_seconds=ttl_seconds,
             target_channel=target_channel,
+            action_hash=action_hash,
             idempotency_key=idempotency_key,
             source=source,
             ui_surface=ui_surface,
             session_id=session_id,
             session_title=session_title,
             session_name=session_name,
+            metadata=metadata,
         )
 
     @mcp.tool()
@@ -845,6 +897,7 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
         ttl_seconds: int = DEFAULT_APPROVAL_TTL_SECONDS,
         target_channel: Literal["auto", "messenger", "desktop"] = "auto",
         callback_url: str | None = None,
+        action_hash: str | None = None,
         idempotency_key: str | None = None,
         tool_call_id: str | None = None,
         parent_tool_call_id: str | None = None,
@@ -854,11 +907,13 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
         session_id: str | None = None,
         session_title: str | None = None,
         session_name: str | None = None,
+        metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Request explicit principal approval via mypai-gateway (/v1/approvals).
 
-        Supports blocking wait or async webhook delivery.
-        Example: {"title": "Push branch", "summary": "git push origin feature/m1", "risk": "normal", "urgency": "normal", "mode": "wait", "ttl_seconds": 300}
+        Supports blocking wait or async webhook delivery, plus optional `action_hash` for
+        tamper-evident action binding and `metadata` for structured correlation context.
+        Example: {"title": "Push branch", "summary": "git push origin feature/m1", "risk": "normal", "urgency": "normal", "mode": "wait", "ttl_seconds": 300, "action_hash": "sha256:...", "metadata": {"repo": "mypai"}}
         """
         return await gw.request_approval(
             title=title,
@@ -869,6 +924,7 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
             ttl_seconds=ttl_seconds,
             target_channel=target_channel,
             callback_url=callback_url,
+            action_hash=action_hash,
             idempotency_key=idempotency_key,
             tool_call_id=tool_call_id,
             parent_tool_call_id=parent_tool_call_id,
@@ -878,6 +934,7 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
             session_id=session_id,
             session_title=session_title,
             session_name=session_name,
+            metadata=metadata,
         )
 
     @mcp.tool()
@@ -912,7 +969,7 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
 
     @mcp.tool()
     async def board_list(
-        status: str | None = None,
+        status: BoardStatus | None = None,
         privacy_scope: Literal["private_required", "non_private"] | None = None,
         since: str | None = None,
         limit: int = 200,
@@ -1008,7 +1065,17 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
     ) -> dict[str, Any]:
         """Perform a canonical lifecycle action on a Work Board card.
 
-        Supported actions: promote, approve_plan, request_changes, replan, ship, park, resume, privacy_scope.
+        Supported actions and required/optional fields:
+        - `promote`: optional `priority`, `privacy_scope`, `stage_routes`, `confirm_downgrade`
+        - `approve_plan` / `replan` / `ship` / `resume`: `card_id` + `action`
+        - `request_changes`: requires non-empty `feedback`; optional `kind` (`adjust`|`extend`|`replan`), `skip_replan`
+        - `park`: optional `reason` (`someday`|`blocked`|`paused-in-review`), `note`
+        - `privacy_scope`: requires `privacy_scope` (`private_required`|`non_private`), optional `confirm_downgrade`, `stage_routes`
+        Examples:
+        - Promote: {"card_id": "WK-0196...", "action": "promote", "priority": 150}
+        - Request changes: {"card_id": "WK-0196...", "action": "request_changes", "kind": "adjust", "feedback": "Add unit test for empty input"}
+        - Park: {"card_id": "WK-0196...", "action": "park", "reason": "blocked", "note": "Waiting on upstream release"}
+        - Privacy scope: {"card_id": "WK-0196...", "action": "privacy_scope", "privacy_scope": "non_private", "confirm_downgrade": true}
         Example: {"card_id": "WK-0196...", "action": "promote"}
         """
         return await gw.board_action(
@@ -1043,7 +1110,7 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
 
     @mcp.tool()
     async def gateway_system_upgrade(
-        target: str = "mypai",
+        target: SystemUpgradeTarget = "mypai",
         source: str | None = None,
     ) -> dict[str, Any]:
         """Request a host sandbox-ctl manifest upgrade via mypai-gateway (POST /v1/system/upgrade).
@@ -1055,7 +1122,7 @@ def build_server(client: PrincipalGatewayClient | None = None) -> MCPServer:
 
     @mcp.tool()
     async def gateway_system_restart(
-        target: str,
+        target: SystemRestartTarget,
         source: str | None = None,
     ) -> dict[str, Any]:
         """Request a host systemd unit restart via mypai-gateway (POST /v1/system/restart).

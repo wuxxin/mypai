@@ -22,11 +22,12 @@ import shutil
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any, Literal
 
 import httpx
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from pydantic import Field
 
 from mypai.defaults import (
     DEFAULT_TTS_VOICE,
@@ -50,6 +51,8 @@ QWEN3_EMBED_QUERY_PREFIX = (
 
 ALLOWED_AUDIO_FORMATS = {"wav", "mp3", "opus", "flac", "aac", "pcm"}
 ALLOWED_CONTENT_FORMATS = {"markdown", "plain", "html", "djot"}
+AudioFormat = Literal["wav", "mp3", "opus", "flac", "aac", "pcm"]
+DocumentContentFormat = Literal["markdown", "plain", "html", "djot"]
 _OCR_LANGUAGE_RE = re.compile(r"^[A-Za-z0-9_+-]+$")
 
 
@@ -105,6 +108,17 @@ def _format_http_error(action: str, exc: Exception) -> str:
     if isinstance(exc, httpx.RequestError):
         return f"{action} failed to reach local-router: {exc}"
     return f"{action} failed: {exc}"
+
+
+def _format_xberg_error(exc: Exception) -> str:
+    """Format local xberg CLI/file errors cleanly without HTTP/local-router phrasing."""
+    if isinstance(exc, FileNotFoundError):
+        return f"extract_document (xberg) file/binary error: {exc}"
+    if isinstance(exc, PermissionError):
+        return f"extract_document (xberg) permission denied: {exc}"
+    if isinstance(exc, ValueError):
+        return f"extract_document invalid input: {exc}"
+    return f"extract_document (xberg) failed: {exc}"
 
 
 class LocalMediaClient:
@@ -503,8 +517,11 @@ def create_server(
         text: str,
         voice: str = DEFAULT_TTS_VOICE,
         model: str = DEFAULT_LOCAL_TTS_MODEL,
-        response_format: str = "wav",
-        speed: float = 1.0,
+        response_format: AudioFormat = "wav",
+        speed: Annotated[
+            float,
+            Field(ge=0.25, le=4.0, description="Playback speed multiplier (0.25 to 4.0)."),
+        ] = 1.0,
         output_path: str | None = None,
     ) -> dict[str, Any]:
         """Synthesize text to an audio file via local-router TTS backend (default model: `tts`).
@@ -547,8 +564,17 @@ def create_server(
     async def generate_image(
         prompt: str,
         model: str = DEFAULT_LOCAL_IMAGE_MODEL,
-        size: str = "1024x1024",
-        n: int = 1,
+        size: Annotated[
+            str,
+            Field(
+                pattern=r"^\d{2,4}x\d{2,4}$",
+                description="Image dimensions in WxH format (e.g. '1024x1024').",
+            ),
+        ] = "1024x1024",
+        n: Annotated[
+            int,
+            Field(ge=1, le=4, description="Number of images to generate (1 to 4)."),
+        ] = 1,
         output_path: str | None = None,
     ) -> dict[str, Any]:
         """Generate image(s) via local-router image backend (default model: `image`) and save to disk.
@@ -569,12 +595,22 @@ def create_server(
     @server.tool()
     async def extract_document(
         document_path: str,
-        content_format: str = "markdown",
+        content_format: DocumentContentFormat = "markdown",
         ocr: bool = False,
         force_ocr: bool = False,
         ocr_language: str | None = None,
-        pdf_page_limit: int | None = None,
-        max_chars: int = DEFAULT_DOCUMENT_MAX_CHARS,
+        pdf_page_limit: Annotated[
+            int | None,
+            Field(ge=1, description="Optional maximum number of PDF pages to extract (>= 1)."),
+        ] = None,
+        max_chars: Annotated[
+            int,
+            Field(
+                ge=1,
+                le=1_000_000,
+                description="Maximum inline characters before spilling full text to output_path (1 to 1,000,000).",
+            ),
+        ] = DEFAULT_DOCUMENT_MAX_CHARS,
         output_path: str | None = None,
     ) -> dict[str, Any]:
         """Extract clean text, tables, and metadata from PDF/Office/HTML/scanned docs via local xberg.
@@ -595,7 +631,7 @@ def create_server(
                 output_path=output_path,
             )
         except Exception as exc:
-            raise ToolError(_format_http_error("extract_document", exc)) from exc
+            raise ToolError(_format_xberg_error(exc)) from exc
 
     return server
 

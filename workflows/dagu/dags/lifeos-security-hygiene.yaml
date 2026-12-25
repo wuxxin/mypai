@@ -11,6 +11,8 @@ worker_selector:
 env:
   # Serialize SecretCanary cases against single-slot Strata so tail cases never starve past per-case timeout.
   - EVAL_CONCURRENCY: "1"
+  # Bound each SecretCanary case below Assay's 260s subject_timeout_ms so armCaseTimeout cleanly releases Strata.
+  - SECRET_CANARY_CASE_TIMEOUT_MS: "180000"
 
 handler_on:
   failure:
@@ -27,8 +29,16 @@ handler_on:
 steps:
   - name: secret_canary
     description: "Scan LifeOS and shared workspace for leaked secrets via SecretCanary.ts"
-    # Sized for 9 serialized SecretCanary cases under EVAL_CONCURRENCY=1 on single-slot Strata.
-    timeout_sec: 1200
+    # Sized for 9 serialized SecretCanary cases (<=180s each) under EVAL_CONCURRENCY=1 on single-slot Strata.
+    timeout_sec: 1800
+    retry_policy:
+      limit: 1
+      interval_sec: 15
     run: |
       set -euo pipefail
+      ROUTER_BASE="${LOCAL_ROUTER_BASE_URL:-http://127.0.0.1:21080/v1}"
+      if ! curl -fsS --max-time 5 "${ROUTER_BASE%/}/models" >/dev/null; then
+        echo "secret_canary preflight failed: local-router unreachable at ${ROUTER_BASE%/}/models" >&2
+        exit 1
+      fi
       bun run "${LIFEOS_DIR}/TOOLS/SecretCanary.ts"

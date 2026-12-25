@@ -1123,3 +1123,43 @@ async def test_list_peers_no_duplicate_synthetic_antigravity_gui_entry(
         await mesh.close()
         unix_srv.close()
         await asyncio.wait_for(unix_srv.wait_closed(), timeout=2.0)
+
+
+@pytest.mark.asyncio
+async def test_peers_mcp_send_peer_default_mode_prompt_and_schema_docs(tmp_path: Path) -> None:
+    """send_peer defaults to mode='prompt' (matching docstring) and read_inbox/stop_peer document all modes."""
+    seen_bodies: list[dict[str, Any]] = []
+
+    def gw_handler(req: httpx.Request) -> httpx.Response:
+        if req.method == "POST" and req.url.path == "/v1/sessions/lifeos-ops/send":
+            body = json.loads(req.content.decode("utf-8"))
+            seen_bodies.append(body)
+            return httpx.Response(200, json={"status": "completed", "text": "ok"})
+        return httpx.Response(404)
+
+    srv = create_server(
+        policy=PeersPolicy.load(role="admin", home_dir=tmp_path, environ={}),
+        mesh=OmpMeshClient(daemon_dir=tmp_path / "no-daemon", title="test", my_pid=82000),
+        gateway_token="gw-tok",
+        gateway_transport=httpx.MockTransport(gw_handler),
+    )
+    tools = {t.name: t for t in await srv.list_tools()}
+
+    send_schema = tools["send_peer"].input_schema["properties"]["mode"]
+    assert send_schema["default"] == "prompt"
+    assert set(send_schema["enum"]) == {"prompt", "steer", "follow_up"}
+    assert '"mode": "prompt"' in (tools["send_peer"].description or "")
+    assert "daemon.sock" in (tools["read_inbox"].description or "")
+    assert "turn_id" in (tools["read_inbox"].description or "")
+    assert '"pulse"' in (tools["stop_peer"].description or "")
+
+    await srv.call_tool("send_peer", {"target": "session:lifeos-ops", "message": "Status check"})
+    assert seen_bodies == [
+        {
+            "message": "Status check",
+            "mode": "prompt",
+            "wait_reply": True,
+            "timeout_seconds": 60,
+            "sender": "82000/test",
+        }
+    ]

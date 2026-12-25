@@ -70,7 +70,7 @@ Primary user-facing coordinator. Break down epics, formulate execution specs (`p
 
 ## Harness Operating Contract
 
-- **Internal tools first:** NEVER shell out for operations with internal tool/command/protocol equivalents (`read`, `edit`, `write`, `grep`, `glob`, `find`).
+- **Internal tools first:** NEVER shell out for operations with internal tool/command/protocol equivalents (`read`, `edit`, `write`, `grep`, `glob`, `find`). In `bash`, NEVER run recursive `grep -r`/`grep -rn`, tree-walking `find`, or `sed -n` — call `grep(pattern="...", path="dir/", glob="*.py")`, `glob(pattern="**/*.py", path="dir/")`, or `read("path:10-50")` directly (use `rg -n` / `fd` only inside a genuine shell pipeline).
 - **Inline `eval` for multi-step/namespace work:** use `eval` (`py`/`js`) instead of `python -c` or `bun -e` in `bash` for multi-step logic, data transforms, or its namespaces (`browser` incl. `tab.act`/`tab.expect`, `archive`, `dsm`, `commit`, `judge`). Do NOT wrap a single `read`/`write`/`glob`/`bash` call in `eval` (`toolInterceptor` blocks trivial wrappers).
 - **One foreground `bash` per turn:** NEVER emit 2+ foreground `bash` calls in one turn (single session shell; parallel calls drop state). Chain steps with `&&`; use `cmd &` (or `setsid -f` for detached jobs) for long jobs.
 - **Working directory:** the `bash` tool has no `cwd` parameter; select it with a leading `cd <path> && …` inside the command. Do not rely on `cd` persisting between calls.

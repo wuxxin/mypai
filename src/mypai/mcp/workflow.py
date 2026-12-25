@@ -46,10 +46,36 @@ ADMIN_ONLY_WORKFLOW_OPS: frozenset[str] = frozenset(
     }
 )
 
+TOOL_CONTRACT_GUIDANCE: dict[str, str] = {
+    "dagu_read": (
+        "Allowed `query` keys per target: "
+        "`dags` (page, perPage 1-200, name, labels, active, sort, order); "
+        "`wiki` (page, perPage 1-200, flat, sort, order, prefix); "
+        "`runs` (name, dagRunId, status [repeatable], fromDate, toDate, limit, cursor, labels — "
+        'WARNING: target="runs" forbids top-level `name` and rejects `perPage` in `query`; '
+        'filter by DAG name via `query="name=<dag>&limit=<N>"`); '
+        "`run_logs` (tail 1-10000); "
+        "`step_log` (tail, head, offset, limit 1-10000, stream=stdout|stderr); "
+        "`foreach_items` (parent, status, page, perPage 1-500); "
+        "`nodes` (labels, inventory, name, page, perPage 1-200)."
+    ),
+    "dagu_change": (
+        'Canonical DAG YAML field is `spec` (string, required for `type="upsert_dag"`; '
+        "do not use `yaml`, `dagSpec`, or `inline_spec`). "
+        '`mode` defaults to `"preview"`; pass `mode="apply"` to write.'
+    ),
+    "dagu_execute": (
+        'Canonical inline YAML execution uses `targetType="inline_spec"` with `spec` (YAML string) '
+        'and required `name` for `action="start"` or `action="enqueue"` '
+        "(do not use `yaml`, `dagSpec`, or `inlineSpec`). "
+        'For stored DAGs use `targetType="dag"` with `name` (omit `spec`).'
+    ),
+}
+
 TOOL_EXAMPLES: dict[str, str] = {
-    "dagu_read": 'Example: {"target": "dags"} or {"target": "runs", "name": "morning-brief"}',
+    "dagu_read": 'Example: {"target": "dags", "query": "perPage=20"} or {"target": "runs", "query": "name=morning-brief&limit=10"}',
     "dagu_change": 'Example: {"type": "upsert_dag", "mode": "preview", "name": "daily-check", "spec": "steps:\\n  - name: ping\\n    command: echo ok"}',
-    "dagu_execute": 'Example: {"action": "start", "name": "morning-brief", "wait": false}',
+    "dagu_execute": 'Example: {"action": "start", "name": "morning-brief", "wait": false} or {"action": "enqueue", "targetType": "inline_spec", "name": "ad-hoc-check", "spec": "steps:\\n  - name: ping\\n    command: echo ok"}',
     "dagu_watch": 'Example: {"target": "run", "name": "morning-brief", "dagRunId": "<run_id>", "waitTimeoutSeconds": 60}',
 }
 
@@ -399,7 +425,7 @@ def evaluate_workflow_tool_call(
 
 
 def _enrich_tools_list_message(raw_message: str) -> str:
-    """Append concise inline JSON call examples to Dagu MCP tools/list descriptions."""
+    """Append concise contract guidance & inline JSON examples to Dagu MCP tools/list entries."""
     try:
         parsed = json.loads(raw_message)
     except json.JSONDecodeError:
@@ -416,13 +442,44 @@ def _enrich_tools_list_message(raw_message: str) -> str:
     for tool in tools:
         if not isinstance(tool, dict):
             continue
-        example = TOOL_EXAMPLES.get(str(tool.get("name", "")))
-        if not example:
-            continue
+        name = str(tool.get("name", ""))
         desc = str(tool.get("description", "") or "")
-        if "Example:" not in desc:
-            tool["description"] = f"{desc}\n{example}" if desc else example
+        guidance = TOOL_CONTRACT_GUIDANCE.get(name)
+        if guidance and guidance not in desc:
+            desc = f"{desc}\n{guidance}" if desc else guidance
+            tool["description"] = desc
             changed = True
+        example = TOOL_EXAMPLES.get(name)
+        if example and "Example:" not in desc:
+            desc = f"{desc}\n{example}" if desc else example
+            tool["description"] = desc
+            changed = True
+        schema = tool.get("inputSchema")
+        props = schema.get("properties") if isinstance(schema, dict) else None
+        if isinstance(props, dict):
+            if name == "dagu_read" and isinstance(props.get("query"), dict):
+                q_desc = str(props["query"].get("description") or "")
+                runs_note = (
+                    'WARNING: target="runs" rejects `perPage` and forbids top-level `name` '
+                    '(use query="name=<dag>&limit=<N>").'
+                )
+                if runs_note not in q_desc:
+                    props["query"]["description"] = (
+                        f"{q_desc} {runs_note}".strip() if q_desc else runs_note
+                    )
+                    changed = True
+            if name in ("dagu_change", "dagu_execute") and isinstance(props.get("spec"), dict):
+                s_desc = str(props["spec"].get("description") or "")
+                spec_note = (
+                    'Canonical YAML spec field is `spec` (with `targetType="inline_spec"` on `dagu_execute`).'
+                    if name == "dagu_execute"
+                    else 'Canonical YAML spec field is `spec` (for `type="upsert_dag"`).'
+                )
+                if spec_note not in s_desc:
+                    props["spec"]["description"] = (
+                        f"{s_desc} {spec_note}".strip() if s_desc else spec_note
+                    )
+                    changed = True
     return json.dumps(parsed) if changed else raw_message
 
 

@@ -366,3 +366,49 @@ async def test_extract_document_error_paths_and_cancellation(
         await task
     with pytest.raises(ProcessLookupError):
         os.kill(child_pid, 0)
+
+
+@pytest.mark.asyncio
+async def test_local_tools_schema_constraints_and_xberg_non_http_error(tmp_path: Path) -> None:
+    """MCP schemas enforce Literal/Field bounds and extract_document uses non-HTTP error formatting."""
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    server = create_server(base_url="http://mock:21080/v1", output_dir=tmp_path)
+    tools = {t.name: t for t in await server.list_tools()}
+
+    speak_props = tools["speak_text"].input_schema["properties"]
+    assert set(speak_props["response_format"]["enum"]) == {
+        "wav",
+        "mp3",
+        "opus",
+        "flac",
+        "aac",
+        "pcm",
+    }
+    assert speak_props["speed"]["minimum"] == 0.25
+    assert speak_props["speed"]["maximum"] == 4.0
+
+    img_props = tools["generate_image"].input_schema["properties"]
+    assert img_props["n"]["minimum"] == 1
+    assert img_props["n"]["maximum"] == 4
+    assert "pattern" in img_props["size"]
+
+    doc_props = tools["extract_document"].input_schema["properties"]
+    assert set(doc_props["content_format"]["enum"]) == {"markdown", "plain", "html", "djot"}
+    assert doc_props["max_chars"]["minimum"] == 1
+    page_limit_schema = doc_props["pdf_page_limit"]
+    page_min = page_limit_schema.get("minimum") or next(
+        (b.get("minimum") for b in page_limit_schema.get("anyOf", []) if "minimum" in b),
+        None,
+    )
+    assert page_min == 1
+
+    # Missing file error from extract_document uses clean non-HTTP xberg formatter
+    with pytest.raises(ToolError) as excinfo:
+        await server.call_tool(
+            "extract_document", {"document_path": str(tmp_path / "does-not-exist.pdf")}
+        )
+    msg = str(excinfo.value)
+    assert "extract_document (xberg)" in msg
+    assert "local-router" not in msg
+    assert "HTTP" not in msg

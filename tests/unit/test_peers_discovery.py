@@ -197,3 +197,127 @@ def test_build_unified_agents_surfaces_active_agy_gui_turns(tmp_path: Path) -> N
     assert ag["meta"]["model"] == "gemini-4-neon-high"
     assert ag["meta"]["planner_turns"] == 42
     assert by_id["agy:11111111"]["status"] == "idle"
+
+
+def test_build_unified_agents_deduplicates_gateway_session_child_omp_peers(
+    tmp_path: Path,
+) -> None:
+    """Gateway-managed session:* child omp/omp-peers processes never emit phantom pid:<N> duplicates."""
+    lifeos_dir = tmp_path / "agent-private" / "lifeos"
+    lifeos_dir.mkdir(parents=True)
+    policy = PeersPolicy.load(role="admin", home_dir=tmp_path, environ={})
+
+    gateway_sessions = [
+        {
+            "name": "lifeos-ops",
+            "kind": "agent",
+            "enabled": True,
+            "state": "active",
+            "busy": False,
+            "pid": 50100,
+            "session_id": "sid-lifeos-ops-1",
+            "cwd": str(lifeos_dir),
+            "peers_role": "coordinator",
+        },
+        {
+            "name": "principal-chat",
+            "kind": "chat",
+            "enabled": True,
+            "state": "active",
+            "busy": False,
+            "pid": 50200,
+            "session_id": "sid-principal-chat-1",
+            "cwd": str(lifeos_dir),
+            "peers_role": "coordinator",
+        },
+    ]
+
+    mesh_peers = [
+        # 1. Child omp-peers advertising ownerPid == lifeos-ops PID
+        {
+            "pid": 50101,
+            "ownerPid": 50100,
+            "project": str(lifeos_dir),
+            "cwd": str(lifeos_dir),
+            "status": "idle",
+            "title": "omp-peers",
+            "sessionFile": None,
+        },
+        # 2. Child process linked via /proc PPid / ancestor lineage to principal-chat PID
+        {
+            "pid": 50201,
+            "project": str(lifeos_dir),
+            "cwd": str(lifeos_dir),
+            "status": "idle",
+            "title": "omp-peers",
+            "sessionFile": None,
+        },
+        # 3. Child process linked via matching sessionId
+        {
+            "pid": 50102,
+            "project": str(lifeos_dir),
+            "cwd": str(lifeos_dir),
+            "sessionId": "sid-lifeos-ops-1",
+            "status": "idle",
+            "title": "lifeos-rpc-child",
+        },
+        # 4. Child process linked via /proc/<pid>/environ headless session env
+        {
+            "pid": 50103,
+            "project": str(lifeos_dir),
+            "cwd": str(lifeos_dir),
+            "status": "idle",
+            "title": "omp-peers",
+            "sessionFile": None,
+        },
+        # 5. Cross-sandbox fallback: omp-peers sidecar with no /proc access in active gateway session CWD
+        {
+            "pid": 50104,
+            "project": str(lifeos_dir),
+            "cwd": str(lifeos_dir),
+            "status": "idle",
+            "title": "omp-peers",
+            "sessionFile": None,
+        },
+        # 6. Genuine separate interactive terminal in the same CWD MUST remain visible!
+        {
+            "pid": 50999,
+            "project": str(lifeos_dir),
+            "cwd": str(lifeos_dir),
+            "status": "idle",
+            "title": "lifeos-interactive-terminal",
+            "sessionFile": "/tmp/sessions/2026-12-25_aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.jsonl",
+        },
+    ]
+
+    def _fake_ancestors(pid: int) -> set[int]:
+        if pid == 50201:
+            return {50200, 1}
+        return set()
+
+    def _fake_proc_env(pid: int) -> dict[str, str]:
+        if pid == 50103:
+            return {
+                "MYPAI_CALLER_TYPE": "headless-harness",
+                "MYPAI_PRINCIPAL_SOURCE": "lifeos-ops",
+            }
+        return {}
+
+    agents = discovery._build_unified_agents(
+        policy=policy,
+        mesh_peers=mesh_peers,
+        gateway_reachable=True,
+        gateway_sessions=gateway_sessions,
+        gateway_auth_error=None,
+        host_processes=[],
+        pulse_health={"reachable": False, "status": "unreachable"},
+        ancestor_pids_fn=_fake_ancestors,
+        proc_env_fn=_fake_proc_env,
+    )
+
+    by_id = {a["id"]: a for a in agents}
+    assert set(by_id.keys()) == {"session:lifeos-ops", "session:principal-chat", "pid:50999"}
+    assert by_id["session:lifeos-ops"]["meta"]["mesh_registered"] is True
+    assert by_id["session:principal-chat"]["meta"]["mesh_registered"] is True
+    assert by_id["pid:50999"]["type"] == "interactive-terminal"
+    assert by_id["pid:50999"]["title"] == "lifeos-interactive-terminal"

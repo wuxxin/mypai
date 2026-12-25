@@ -994,8 +994,11 @@ def test_all_eight_work_board_dags_phase12_contracts() -> None:
             assert "no tests ran" in fail_on_out
         if dag_name == "verify-local":
             assert "lifeos_review_prove" in steps
-            assert "Review.ts" in str(steps["lifeos_review_prove"].get("run") or "")
-            assert "prove" in str(steps["lifeos_review_prove"].get("run") or "")
+            prove_run = str(steps["lifeos_review_prove"].get("run") or "")
+            assert "Review.ts" in prove_run
+            assert "proofs" in prove_run
+            assert 'Review.ts" prove ' not in prove_run
+            assert 'Review.ts" prove\n' not in prove_run
 
 
 def test_build_agy_probe_failure_fails_fast_with_infra_unavailable_and_custom_print_timeout(
@@ -1261,3 +1264,220 @@ def test_verify_audit_reads_lifeos_review_prove_and_uses_external_prompt_assets(
         (ev_dir / "lifeos-review-prove.txt").resolve()
     )
     assert "ALL_PROOFS_GREEN" in payload["summary_json"]["lifeos_review_prove_excerpt"]
+
+
+def test_build_worktree_idempotency_stale_dir_and_pruned_registration(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """build recovers cleanly from stale non-git dirs and deleted registered worktrees on retry."""
+    repo_dir = tmp_path / "repo"
+    base_sha = _init_git_repo(repo_dir)
+    card_id = new_work_card_id()
+    plan_id = "PL-01945a2b-7777-7aaa-8bbb-00000011c0de"
+    cloud_root = tmp_path / "xdg-state" / "mypai" / "work" / card_id
+    (cloud_root / "plans").mkdir(parents=True, exist_ok=True)
+    (cloud_root / "plans" / f"{plan_id}.json").write_text(
+        json.dumps(
+            {
+                "plan_id": plan_id,
+                "goal": "Retry cleanly",
+                "acceptance_criteria": ["Worktree setup is idempotent"],
+                "test_commands": [],
+                "risk_level": "low",
+                "files_to_touch": ["app.txt"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    card_file = tmp_path / "card.json"
+    card_file.write_text(
+        json.dumps(
+            {
+                "id": card_id,
+                "title": "Retry card",
+                "description": "Test retry idempotency",
+                "privacy_scope": "non_private",
+                "stage_routes": default_stage_routes("non_private").model_dump(mode="json"),
+                "repo_path": str(repo_dir),
+                "base_commit_sha": base_sha,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. Pre-create a stale non-git leftover directory at worktree_dir
+    stale_wt = cloud_root / "worktree"
+    stale_wt.mkdir(parents=True, exist_ok=True)
+    (stale_wt / "partial.tmp").write_text("leftover", encoding="utf-8")
+
+    ok_agy = _make_executable(
+        tmp_path / "ok-agy",
+        "#!/usr/bin/env bash\n"
+        'if [[ "${1:-}" == "--probe" ]]; then printf \'{"ok":true}\\n\'; exit 0; fi\n'
+        'printf "retry-edit\\n" >> app.txt\n',
+    )
+    env = {
+        **os.environ,
+        "XDG_STATE_HOME": str(tmp_path / "xdg-state"),
+        "MYPAI_AGY_CALL_BIN": str(ok_agy),
+    }
+
+    payload_1 = tmp_path / "p1.json"
+    rc1 = board_stage.main(
+        [
+            "build",
+            "--card-id",
+            card_id,
+            "--stage-lane",
+            "CLOUD",
+            "--runner",
+            "agy",
+            "--work-root",
+            str(cloud_root),
+            "--card-json",
+            str(card_file),
+            "--plan-id",
+            plan_id,
+            "--output-payload",
+            str(payload_1),
+        ],
+        env=env,
+    )
+    assert rc1 == 0, capsys.readouterr().err
+    capsys.readouterr()
+    assert (stale_wt / "app.txt").is_file()
+    assert not (stale_wt / "partial.tmp").exists()
+
+    # 2. Simulate crashed run: delete worktree dir on disk while .git/worktrees still has stale registration
+    import shutil
+
+    shutil.rmtree(stale_wt)
+    payload_2 = tmp_path / "p2.json"
+    rc2 = board_stage.main(
+        [
+            "build",
+            "--card-id",
+            card_id,
+            "--stage-lane",
+            "CLOUD",
+            "--runner",
+            "agy",
+            "--work-root",
+            str(cloud_root),
+            "--card-json",
+            str(card_file),
+            "--plan-id",
+            plan_id,
+            "--output-payload",
+            str(payload_2),
+        ],
+        env=env,
+    )
+    assert rc2 == 0, capsys.readouterr().err
+    capsys.readouterr()
+    p2 = json.loads(payload_2.read_text(encoding="utf-8"))
+    assert Path(p2["worktree_path"]) == stale_wt
+    assert (stale_wt / "app.txt").read_text(encoding="utf-8").count("retry-edit") == 2
+
+
+def test_build_runner_heartbeat_and_timeout_error_classification(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """build emits stderr heartbeats while running and classifies timeout/infra errors cleanly."""
+    repo_dir = tmp_path / "repo"
+    _init_git_repo(repo_dir)
+    card_id = new_work_card_id()
+    plan_id = "PL-01945a2b-8888-7aaa-8bbb-00000011c0de"
+    work_root = tmp_path / "cloud" / card_id
+    (work_root / "plans").mkdir(parents=True, exist_ok=True)
+    (work_root / "plans" / f"{plan_id}.json").write_text(
+        json.dumps(
+            {
+                "plan_id": plan_id,
+                "goal": "Heartbeat test",
+                "acceptance_criteria": ["Heartbeat logged"],
+                "test_commands": [],
+                "risk_level": "low",
+                "files_to_touch": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    card_file = tmp_path / "card.json"
+    card_file.write_text(
+        json.dumps(
+            {
+                "id": card_id,
+                "title": "Heartbeat card",
+                "description": "Test heartbeat & error classification",
+                "privacy_scope": "non_private",
+                "stage_routes": default_stage_routes("non_private").model_dump(mode="json"),
+                "repo_path": str(repo_dir),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    slow_agy = _make_executable(
+        tmp_path / "slow-agy",
+        "#!/usr/bin/env bash\n"
+        'if [[ "${1:-}" == "--probe" ]]; then printf \'{"ok":true}\\n\'; exit 0; fi\n'
+        "sleep 0.25\n"
+        'printf "done\\n" >> app.txt\n',
+    )
+    rc_hb = board_stage.main(
+        [
+            "build",
+            "--card-id",
+            card_id,
+            "--stage-lane",
+            "CLOUD",
+            "--runner",
+            "agy",
+            "--print-timeout",
+            "25m",
+            "--heartbeat-seconds",
+            "0.05",
+            "--work-root",
+            str(work_root),
+            "--card-json",
+            str(card_file),
+            "--plan-id",
+            plan_id,
+        ],
+        env={**os.environ, "MYPAI_AGY_CALL_BIN": str(slow_agy)},
+    )
+    assert rc_hb == 0
+    hb_err = capsys.readouterr().err
+    assert "[board-stage] build runner (agy) heartbeat:" in hb_err
+    assert "print_timeout=25m" in hb_err
+
+    timeout_agy = _make_executable(
+        tmp_path / "timeout-agy",
+        "#!/usr/bin/env bash\n"
+        'if [[ "${1:-}" == "--probe" ]]; then printf \'{"ok":true}\\n\'; exit 0; fi\n'
+        'echo "DEADLINE_EXCEEDED: print timeout reached" >&2\n'
+        "exit 124\n",
+    )
+    rc_to = board_stage.main(
+        [
+            "build",
+            "--card-id",
+            card_id,
+            "--stage-lane",
+            "CLOUD",
+            "--runner",
+            "agy",
+            "--heartbeat-seconds",
+            "0",
+            "--work-root",
+            str(work_root),
+            "--card-json",
+            str(card_file),
+            "--plan-id",
+            plan_id,
+        ],
+        env={**os.environ, "MYPAI_AGY_CALL_BIN": str(timeout_agy)},
+    )
+    assert rc_to == 1
+    assert "board-stage error (timeout):" in capsys.readouterr().err

@@ -81,7 +81,6 @@
   "model_name": "qwen3.8-flash-next",
   "aliases": [
     "qwen3.8-flash-next-swift15",
-    "qwen3.8-moe",
     "swift-1.5",
     "qwen3.8",
     "qwen3"
