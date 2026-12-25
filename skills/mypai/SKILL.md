@@ -80,17 +80,17 @@ Host helpers (unsandboxed, zero keyring access): `mypai-desktop-bridge` (`deskto
 
 - **Public:** `GET /health`.
 - **Bearer (`Authorization: Bearer $PRINCIPAL_GATEWAY_TOKEN`):** Standard `/v1/*` routes (`GET /v1/chat/commands`, `GET /v1/pim/summary` non-PII incl. `degraded`/`error_sources`, `GET /v1/biofeedback/summary`).
-- **UI Session Cookie + `X-CSRF-Token` + Same-Origin:** `/ui/*` (`POST /ui/sessions/steer`, `POST /ui/board/reorder`, `GET /ui/chat/commands`) and `/dagu/*`. Bearer receives `401`.
+- **UI Session Cookie + `X-CSRF-Token` + Same-Origin:** `/ui/*` (`POST /ui/sessions/steer`, `POST /ui/board/reorder`, `GET /ui/chat/commands`) and `/dagu/*`. Bearer receives `401`; missing/invalid CSRF or cross-origin receives `403`.
 - **Cookie-only strictly read-only live views:** `GET /ui/sessions/live/dagu/{dag_name}/{run_id}`, `GET /ui/sessions/live/rpc/{session_name}` (`read_only: true`, zero mutate controls), `GET /ui/telemetry/turns/{call_id}/requests`, and `GET /ui/telemetry/summary` (returns `cost_usd`, `api_equiv_usd`, `pricing_meta`).
-- **Bridge-only (`callback.token`):** Host bridge callbacks (`/v1/approvals/{id}/resolve`, `/v1/asks/{id}/answer`, `/v1/presence/{desktop,mobile}`, `/v1/desktop/dismissed`, `/v1/ui/tickets`).
+- **Bridge-only (`callback.token`):** Host bridge callbacks (`/v1/approvals/{id}/resolve`, `/v1/asks/{id}/answer`, `/v1/presence/{desktop,mobile}`, `/v1/desktop/dismissed`, `/v1/ui/tickets`); `PRINCIPAL_GATEWAY_TOKEN` rejected (`403`).
 - **Kernel mount boundary:** `~/agent-private/lifeos` (`USER/`, `MEMORY/`, `PIM/`, `private_required` `WORK/<id>/`) is mounted ONLY in `local-lifeos`, `mypai-gateway`, `mypai-pulse`, `mypai-dagu-local`, and `mypai-dagu-cron` — NEVER in `antigravity-gui`, `headless-agy`, or `mypai-dagu`.
 
 ### Unified Slash Commands, WebUI, 4-Mode Routing & Shortcuts
 
 - **Unified Slash Commands (`GET /{v1,ui}/chat/commands`, shared across Signal, `#/chat`, and streaming TTY `bin/principal-chat`):** `/help`, `/status`, `/mode` (`/dnd`), `/new`, `/close`, `/abort` (`/stop`), `/queue`, `/approvals`, `/ok` (`/approve`), `/no` (`/deny`), `/board`, `/ps`, `/steer`, `/run` (`/workflow`, `/workflows`), `/system` (`HIGH-RISK` approval-gated).
 - **WebUI (`http://127.0.0.1:22085/ui`):** `#/attention`, `#/sessions` (`Estimated API Price` KPI + `hook:*` Call Tree + `"Steer…"` popover), `#/board` (search/sort/collapse/inline quick actions/`↑`/`↓` reorder), `#/chat` (fullscreen focus mode + `/` autocomplete + dockable live trace), `#/pim` (degraded banners & read-only agenda/mail), `#/bio`, and `HostDrawer`.
-- **4-Mode Routing (`auto | desktop | mobile | dnd`):** Persisted via `POST /{v1,ui}/presence/routing` and synced live with the native SNI symbolic tray icon.
-- **Left-Hand German QWERTZ Shortcuts:** `Super+Shift+{A,S,W,D,X,Y}` -> `mypai-attention`, `mypai-capture`, `#/board`, `#/chat`, `#/sessions`, `(Bio)-Feedback`; `Ctrl+Alt+Space` -> toggle dictation.
+- **4-Mode Routing (`auto | desktop | mobile | dnd`):** Persisted via `POST /v1/presence/routing` / `POST /ui/presence/routing` and synced live with the native Freedesktop `StatusNotifierItem` (SNI) symbolic tray icon.
+- **Left-Hand German QWERTZ Shortcuts:** `Super+Shift+{A,S,W,D,X,Y}` -> `mypai-attention`, `mypai-capture`, `#/board`, `#/chat`, `#/sessions`, `(Bio)-Feedback`; `Ctrl + Alt + Space` -> toggle dictation (`/v1/audio/dictations`).
 
 ### Raw HTTP API Reference (On-Demand)
 

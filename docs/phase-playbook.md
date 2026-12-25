@@ -19,7 +19,7 @@ Migrate live systems cleanly and delete superseded code, manifests, wrappers, en
 Every config, sandbox manifest, prompt, skill, Dagu DAG, and CLI must have **one** canonical home in the repository.
 
 - **No duplicated defaults:** Never duplicate prose prompts, model lists, or runtime config defaults inside Python or TypeScript code alongside external YAML/JSON files.
-- **Derived live copies only:** `~/.omp`, `~/.gemini`, `~/.config/{mypai,dagu,systemd/user}`, `~/.local/share/mypai/src`, and `~/.local/bin` are strictly derived copies (see [Host Topology & Installed Files](host-topology.md#installed-files-single-source-of-truth-map)). Never hand-edit live copies as a fix.
+- **Derived live copies only:** `~/.omp`, `~/.gemini`, `~/.config/{mypai,dagu,systemd/user}`, `~/.local/share/mypai/src`, and `~/.local/bin` are strictly derived copies (see [Sandbox, Topology & Installed Files](sandbox-and-topology.md#installed-files-single-source-of-truth-map)). Never hand-edit live copies as a fix.
 - **Principal-approved host deployment:** Always edit repository files first, then deploy live updates via Principal Gateway `POST /v1/system/upgrade` (or `/v1/system/restart` with `X-MyPAI-Peers-Role: admin` and Bearer `$PRINCIPAL_GATEWAY_TOKEN`) so host preflight and `HIGH-RISK` Principal approval execute `sandbox-ctl scriptcopy` → `sandbox-ctl install` → unit restart atomically.
 
 ### Clean Architectural Uniformity & Zero Implicit Magic
@@ -27,16 +27,16 @@ Every config, sandbox manifest, prompt, skill, Dagu DAG, and CLI must have **one
 Prefer clean, explicit, uniform architectural solutions over quick workarounds or hidden behavior.
 
 - **Confirm naming before building:** Align binaries, MCP keys, systemd units, API routes, entity IDs, and config keys with the Principal upfront (for example, uniform `IN-`/`AK-`/`AP-`/`AT-`/`CL-`/`WK-`/`EP-`/`PL-` prefixed UUIDv7 IDs and uniform CLI flags across `bin/principal-{inform,ask,approval}`).
-- **Check sibling consistency:** After modifying any manifest, KeePassXC entry, route, or service unit, verify sibling entries match (for example, deny-by-default `general.capabilities` across all four manifests in [Sandbox Manifests](sandbox-manifests.md)).
+- **Check sibling consistency:** After modifying any manifest, KeePassXC entry, route, or service unit, verify sibling entries match (for example, deny-by-default `general.capabilities` across all four manifests in [Sandbox & Topology](sandbox-and-topology.md)).
 - **No silent fallbacks or implicit magic:** Never synthesize hidden default sessions from environment variables when a config file is missing, or silently fall back between competing config mechanisms. Fail clearly or stay explicitly unconfigured instead.
-- **Preserve sandbox and privacy boundaries:** Keep `~/agent-private/lifeos` kernel-unmounted in cloud harnesses; coordinate private cutovers through a local `lifeos` peer (`peers-mcp`) gated by explicit Principal approval and dereferenced backups ([LifeOS Upgrade Runbook](lifeos-upgrade-runbook.md)).
+- **Preserve sandbox and privacy boundaries:** Keep `~/agent-private/lifeos` kernel-unmounted in cloud harnesses; coordinate private cutovers through a local `lifeos` peer (`peers-mcp`) gated by explicit Principal approval and dereferenced backups ([Runtime & LifeOS](runtime-and-lifeos.md)).
 
 ### Offline Test Coverage & Cumulative `0 → N` Live Regression Gates
 
 Every feature, edge case, and bug fix requires strong automated tests before merge and cumulative live verification before phase closeout.
 
 - **Offline first:** Write hermetic unit and regression tests (mocking `sysfs`, D-Bus, cgroups, RPC, or sandbox configs where live daemons or GPUs are absent) so `make all` (`format`, `lint`, `typecheck`, `ts-typecheck`, `test`, `bridge-test`) and `make docs` pass locally with zero warnings or errors.
-- **Cumulative live regression gate:** Before signing off any phase, never test only the newly changed slice — re-run the entire cumulative battery (`Phases 0 → N`) per [Live E2E Testing](e2e-testing.md), extending the battery with permanent checks for the new phase.
+- **Cumulative live regression gate:** Before signing off any phase, never test only the newly changed slice — re-run the entire cumulative battery (`Phases 0 → N`) per [Operations & E2E Testing](operations.md), extending the battery with permanent checks for the new phase.
 
 ### Docs Discipline During Rapid Churn
 
@@ -99,7 +99,7 @@ Close the phase with full live verification and SSOT cleanup before starting the
 2. **Milestone phases only — Deep Security, Architecture & Legacy-Sweep Gate:** Before live cutover on designated milestone phases (see [Section 4](#4-two-tier-security-architecture-legacy-sweep-cadence)), spawn a dedicated read-only `security-arch-auditor` worker over the merged tree and resolve any blocking findings before proceeding.
 3. Deploy config/manifest/script changes through Principal Gateway `POST /v1/system/upgrade` (and execute any Principal-approved host steps such as local `lifeos` peer cutovers via `peers-mcp` or live hardware recalibrations).
 4. Run live checks for every new Phase `N` capability, plus any required A/B quality or latency gates requiring Principal sign-off.
-5. Execute the **cumulative `Phases 0 → N` regression gate** ([Live E2E Testing](e2e-testing.md)) and add permanent Phase `N` live checks to `docs/e2e-testing.md` where applicable.
+5. Execute the **cumulative `Phases 0 → N` regression gate** ([Operations & E2E Testing](operations.md)) and add permanent Phase `N` live checks to `docs/operations.md` where applicable.
 6. **Capture Phase Unlocks in [Backlog & TODO](todo.md):** Record newly unlocked possibilities, architectural seams, and follow-on capabilities enabled by Phase `N` into `docs/todo.md` so the Principal can evaluate and integrate them in Phase `N+1`.
 7. Update [History & Decisions](history.md) (condensing delivered milestones and linking `docs/phaseN-design-spec.md`), update [Backlog & TODO](todo.md), verify `make all && make docs` one final time, and commit cleanly.
 
@@ -176,6 +176,6 @@ Scheduled exclusively at major architectural inflection points — **after Step 
 - [ ] `make all && make docs` passes with zero errors or MkDocs warnings.
 - [ ] *(Milestone phases only)* Deep `security-arch-auditor` Tier 2 gate passed prior to live cutover.
 - [ ] Live cutover applied via Principal Gateway `POST /v1/system/upgrade` (and any Principal-approved host/LifeOS steps completed).
-- [ ] Cumulative `Phases 0 → N` live regression gate passed ([Live E2E Testing](e2e-testing.md)).
+- [ ] Cumulative `Phases 0 → N` live regression gate passed ([Operations & E2E Testing](operations.md)).
 - [ ] Phase `N` newly unlocked possibilities recorded in [Backlog & TODO](todo.md) for Phase `N+1` consideration.
 - [ ] [History & Decisions](history.md) and [Backlog & TODO](todo.md) updated and committed cleanly.

@@ -109,13 +109,17 @@ typecheck: ## Run ty type checker across codebase
 	@$(TY) check $(if $(wildcard $(VENV_BIN)/python),--python $(VENV),) bin/ src/mypai/ tests/
 
 ## Documentation Targets (MkDocs)
-docs: buildenv ## Build docs strictly for local file:// browsing
+docs: buildenv ## Verify Mermaid <=9-block & link gate, then build docs strictly for local file:// browsing
+	@echo "==> Running Mermaid <=9-block & internal link gate..."
+	@$(PYTEST) tests/test_docs_mermaid.py -q
 	@echo "==> Building MkDocs site strictly for local usage..."
 	@mkdir -p build/docs
 	@$(VENV_BIN)/mkdocs build --strict --no-directory-urls -d build/docs -f mkdocs.yml
 	@echo "Finished. Browse at file://$(CURDIR)/build/docs/index.html"
 
-docs-online-build: buildenv ## Build docs strictly for HTTP serving
+docs-online-build: buildenv ## Verify Mermaid <=9-block & link gate, then build docs strictly for HTTP serving
+	@echo "==> Running Mermaid <=9-block & internal link gate..."
+	@$(PYTEST) tests/test_docs_mermaid.py -q
 	@echo "==> Building MkDocs site strictly for HTTP serving..."
 	@mkdir -p build/docs-online
 	@$(VENV_BIN)/mkdocs build --strict -d build/docs-online -f mkdocs.yml
