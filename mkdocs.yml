@@ -50,6 +50,7 @@ nav:
       - Backlog & TODO: todo.md
       - Target Architecture & Phase 21/22: target-architecture.md
       - "Phase 21 (Part 1): Unified Chat Spec": phase21-unified-chat-spec.md
+      - "Phase 21 (Part 2): Whole-WebUI 50/50 Spec": phase21-webui-spec.md
   - NotebookLM Intro Pack:
       - Pack Guide: notebooklm/README.md
       - Video Overview Prompt: notebooklm/VIDEO_PROMPT.md

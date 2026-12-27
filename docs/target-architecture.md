@@ -1,6 +1,6 @@
 # Target Architecture & Phase 21/22 Roadmap
 
-> **Status:** Locked via Target Architecture Reorientation `/grill-me` (baseline `7c6e194` on `main`, 2026-12-27). Complements the already-locked [Phase 21 (Part 1): Unified Chat & Signal UX Spec](phase21-unified-chat-spec.md) (`docs/images/phase21/01..14*.png`). Heavy Whole-WebUI 50/50 GUI design (`Work Board`, `PIM`, `Sessions`, `Host Debug`) runs in a dedicated follow-on GUI session before Phase 21 `M0`.
+> **Status:** Locked via Target Architecture Reorientation `/grill-me` (baseline `7c6e194` on `main`, 2026-12-27). Complements the locked [Phase 21 (Part 1): Unified Chat & Signal Spec](phase21-unified-chat-spec.md) (`docs/images/phase21/01..14*.png`) and [Phase 21 (Part 2): Whole-WebUI 50/50 Spec](phase21-webui-spec.md) (`docs/images/phase21-webui/01..10*.png`).
 
 ---
 
@@ -211,9 +211,9 @@ Empirical audit of `local-router`, `local-chat-strata`, `mypai-gateway` journals
 
 ### 10.2 Execution Sequencing (Dedicated GUI Session -> Phase 21 -> Phase 22)
 
-1. **Dedicated Whole-WebUI 50/50 GUI Design Session *(Next Fresh Session, before Phase 21 `M0`)*:**
-   - Extend the locked [Unified Chat](phase21-unified-chat-spec.md) grammar (zero bulky top chrome, fused bottom dock, 50/50 fullscreen / half-screen adaptation) across **`Work Board` (`#/board`)**, **`PIM` (`#/pim`)**, **`Sessions` (`#/sessions` — incl. 50/50 & fullscreen readonly Live View + optional Steer + 2-year weekly rollup charts)**, and the **Host Debug & Presence Overview Panel** (mobile connected & in-call, desktop DND, desktop music playing/paused, mic recording, last chat interaction `<surface>, X min ago`, active routing mode `Auto|Desktop|Mobile|DND`, silent hours `from–to` active/inactive).
-   - Perform before/after screenshot clutter audit of existing screens and persist approved FigCraft wireframes into `docs/phase21-webui-spec.md`.
+1. **Dedicated Whole-WebUI 50/50 GUI Design Session *(Completed — Locked in [Phase 21 Whole-WebUI 50/50 Spec](phase21-webui-spec.md))*:**
+   - Extended the locked [Unified Chat](phase21-unified-chat-spec.md) grammar (zero bulky top chrome, fused bottom dock, 50/50 fullscreen / half-screen adaptation) across **`Work Board` (`#/board`)**, **`PIM` (`#/pim`, `#/bio`)**, **`Sessions` (`#/sessions` — incl. 50/50 & fullscreen readonly Live View + optional Steer + 2-year weekly rollup charts)**, and the **Host Debug & Presence Overview Panel** (mobile connected & in-call, desktop DND, desktop music playing/paused, mic recording, last chat interaction `<surface>, X min ago`, active routing mode `Auto|Desktop|Mobile|DND`, silent hours `from–to` active/inactive).
+   - Completed before/after clutter audit and persisted 10 approved Dark & Light FigCraft wireframes under `docs/images/phase21-webui/`.
 2. **Phase 21 — Core Upgrades, Security & Unified Control Plane, Unified Chat + Whole-WebUI 50/50, Core Signal, LifeOS Cleanup & Live Bug Sweep:**
    - **`Wave 0 (M0)`:** Full Core Tech Upgrade Sweep (`omp v19.8.15`, `Dagu v2.32.1`, `Strata v0.2.44`, `Vite 6->8`, `signal-cli master` + `libsignal-client 0.110.0`) + shared Postgres migrations (role-bound token schema, `chat_turns` `surface_channel`/`kind`, weekly rollup tables).
    - **`Wave 1 (Control Plane, Security & Sessions)`:** 6 Role-Bound Tokens (drop `X-MyPAI-Peers-Role`), Gateway-fronted Dagu (`/dagu/`), single-origin `/pulse/*` proxy, host-brokered Privileged Ephemeral Workers (`sandbox-ctl run --secret`), single role-gated `bin/mypai-mcp` (+ Gateway-owned `daemon.sock` mesh, `local-tools`, desktop audio/MPRIS), formal Session Lifecycle + Two-Stage Stall Watchdog + `session:lifeos-ops` reset + `session:agy-ops`, and 2-year ISO-week (`Mo–So`) rollups in `mypai-gateway` & `local-router`.
