@@ -12,7 +12,7 @@ Direct audit of `web/src/App.svelte`, `HeaderBar.svelte`, `BoardView.svelte`, `B
 | :--- | :--- | :--- |
 | **Global Shell (`App.svelte`, `HeaderBar.svelte`)** | `HeaderBar` (`~48px`) + `<main py-5>` (`40px`) + per-view `H1`/subtitle banners (`~60–80px`) burn **~140–170px** vertically on every non-Chat screen; `HeaderBar` still carries retired `Attention · News` counters and bulky top pills. | **Delete `HeaderBar.svelte` globally.** Every view (`#/chat`, `#/board`, `#/pim`, `#/sessions`) uses the single **`~28–30px` fused bottom dock** (`MP · Chat | Board | PIM | Sess` · center live status pill · right `AP/AK/IN`, `Auto·Desk ▾`, `Host ●`) and zero top page banners. |
 | **Work Board (`BoardView.svelte`, `BoardCardDetailModal.svelte`)** | 11 horizontal scrolling Kanban columns (`w-72` each) break half-screen viewports (`<1180px`); clicking any card opens a **1,658-line full-overlay modal** hiding the board; WIP badges disappear below `xl`. | **50/50 Pipeline Queue + Live Card Inspector:** Left 50% vertical grouped queue (`Needs You → In Flight → Backlog → Ideas → collapsed Shipped/Parked`, zero horizontal scroll); Right 50% live tabbed Inspector (`Overview`, `Plan`, `Diff & Proofs`, `Run Log`, `Routing`) with sticky decision bar — **retiring `BoardCardDetailModal.svelte`**. |
-| **PIM & Bio (`PimView.svelte`, `BioFeedbackPanel.svelte`)** | Redundant `H1`, `"Read-Only · Cookie-Only"` / `"#/bio"` badges, internal filenames (`State.ts`, `body-current.json`, `log.jsonl`, `body.jsonl`) exposed in subtitles, duplicated Now/Today cards, stale `+ Start Check-In (Super+Shift+Y)` shortcut text, and vertical scroll overflow in Bio history. | **Dual-Mode Strict 50/50:** Slim `Agenda & Mail | Bio-Feedback` switch. `#/pim` = `Agenda` (Left 50%) + read-only `Mail Inbox` (Right 50%). `#/bio` = `Mind & Mood (-3..+3)` + `Body & Pain (0–5)` (Left 50%) + `14-Day History` (Right 50%). Zero filename noise; updated `+ Check-In (/bio)`. |
+| **PIM & Bio (`PimView.svelte`, `BioFeedbackPanel.svelte`)** | Redundant `H1`, `"Read-Only · Cookie-Only"` / `"#/bio"` badges, internal filenames (`State.ts`, `body-current.json`, `log.jsonl`, `body.jsonl`) exposed in subtitles, duplicated Now/Today cards, stale `+ Start Check-In (Super+Shift+Y)` shortcut text, and forced mode-switching between PIM and Bio. | **Single Unified `#/pim` 50/50 View (no sub-tab switch; `#/bio` deep-links/focuses Bio half):** Left 50% = **PIM** (Upper: Read-Only `Mail Inbox`; Lower: `Today & Upcoming Agenda` + refresh/discuss bar); Right 50% = **Bio-Feedback** (Upper: `14-Day History`; Lower: `Current Mind & Body State` + `[+ Start Check-In (/bio)]`). Strictly matches the global **Upper = Read/History, Lower = Interactive** rhythm. |
 | **Sessions & Usage (`SessionsView.svelte`, `SessionsUsageStrip.svelte`)** | Tall 4-card KPI strip + internal endpoint labels (`GET /ui/telemetry/summary · 30d PG retention`, `SSOT pricing.yml`, `Durable PG principal_turn_telemetry`, `Hook Parentage Linked (MYPAI_PARENT_CALL_ID)`) push active sessions below the fold; 10-column `min-w-[960px]` table overflows horizontally; row-expanding Steer popovers clutter the roster. | **Left 50% Roster + Right 50% Contextual Slot:** Ultra-compact 1-line KPI usage bar (`24h|7d|30d` + `Tokens`, `Cache %`, `Turns`, `Est. API`, expandable `Breakdown ▸`) + formal-state Active/Named Sessions (with Watchdog alerts) + Recent Finished on Left 50%; tabbed `Telemetry | Weekly (2y) | Live View` on Right 50%. |
 | **Live View (`SessionLiveModal.svelte`)** | Modal covers the session list and hardcodes `"Zero submit/abort controls"`, forcing separate row-expanding popovers to steer live sessions. | **Retire `SessionLiveModal.svelte`.** Live View opens natively in the Right 50% slot (or **`⤢ Fullscreen` (`Alt+F`)** splitting `Tools/Steps` Left 50% and `Thinking/Stream` Right 50%), strictly read-only on non-steerable targets and surfacing a slim **inline Steer + Abort bar** only when steering is permitted. |
 | **Host (`HostDrawer.svelte`)** | Internal code title `"HostDrawer (:22085/ui)"`; lacks any unified Presence & Routing debug view (no live visibility into mobile call state, desktop DND, desktop music MPRIS, mic recording, last chat interaction surface/age, routing resolution, or silent hours). | **Rename & redesign as `Host & Presence` (`HostPanel.svelte`)** opening in the exact **Right 50% slot** over any active view (full-width sheet on Half-Screen), defaulting to **Tab 1: `Presence`** with all 7 required live signals + daemon LEDs + Theme (`Auto | Light | Dark`) + single-origin `/dagu/` & `/pulse/` links. |
@@ -47,6 +47,13 @@ flowchart LR
 - **Half-Screen (`width < 1180px` or `aspect < 1.15`):** Renders a single full-width pane above the bottom dock. Pressing **`Alt+S`** (or clicking a card/session row / top pane toggle) swaps cleanly between Left and Right panes; **`Esc`** always steps back cleanly to the primary list or closes `Host & Presence`.
 - **`⤢ Fullscreen` Inspector Expand (`Alt+F`):** Available on right-half deep views — **Work Board Card Inspector** (wide `diff.html` / `plan.json`), **Sessions Live View** (splits `Tools/Steps` Left 50% + `Thinking/Stream` Right 50%), and **Sessions Weekly Trends** (side-by-side `mypai-gateway` Left 50% + `local-router` Right 50%). Pressing `Alt+F` or `Esc` returns immediately to 50/50 split.
 
+### 2.3 Consistent Vertical Interaction Grammar (`Upper = Passive/History`, `Lower = Active/Interactive`)
+
+Every WebUI view obeys one uniform vertical ergonomics rule so the principal's eyes and keyboard stay anchored near the bottom dock:
+
+- **Upper half of each pane:** Passive streams, logs, read-only lists, and historical context (`Chat` stream, `Board` diff/proofs/timeline, `PIM` read-only Mail Inbox, `Bio-Feedback` 14-day history, `Sessions` live tool/thinking output).
+- **Lower half of each pane:** Current actionable state and interactive controls (`Chat` Tools/Thinking + Fused Composer, `Board` sticky Decision Bar, `PIM` Today/Up-Next Agenda + Refresh/Discuss, `Bio-Feedback` Current Mind/Body + `[+ Start Check-In (/bio)]`, `Sessions` optional Inline Steer + Abort Bar) anchored directly above the global bottom dock.
+
 ---
 
 ## 3. View Specifications
@@ -68,16 +75,17 @@ flowchart LR
 - **`Calibration` sub-mode:** Left 50% shows validity calibration KPIs & agreement matrix; Right 50% shows per-card verdict audit rows.
 - **Half-Screen (`<1180px`):** Full-width Pipeline Queue; selecting a card (`click` or `Enter`) swaps to Card Inspector (`← Back` / `Esc` / `Alt+S` returns).
 
-### 3.2 PIM (`#/pim`) & Bio-Feedback (`#/bio`)
+### 3.2 Unified PIM & Bio-Feedback (`#/pim`, `#/bio` Deep-Link)
 
-- **Slim 1-row inline bar (`~34px`):** `Agenda & Mail | Bio-Feedback` segmented switch, conditional status pills **only when active** (`In Meeting`, `Up Next in Xm`, `Degraded`, `Snapshot Stale`), `Updated Xm ago` + contact count, `↻ Refresh`, and `+ Check-In (/bio)` (Bio mode only — fixes stale `Super+Shift+Y` label).
-- **Mode 1 — `Agenda & Mail` (`#/pim`):**
-  - **Left 50% (`Agenda`):** Active / Up-Next highlighted card (folded seamlessly into `Today`, avoiding duplicate cards) + `Today` events + `Next 7 Days` compact single-line rows.
-  - **Right 50% (`Mail Inbox`):** Strictly read-only envelope list (`N unread` pill, unread blue dot, subject, sender, timestamp, folder pill — **zero mutating buttons**).
-- **Mode 2 — `Bio-Feedback` (`#/bio`):**
-  - **Left 50% (`Mind & Body Current State`):** Compact `Mind & Mood (-3..+3)` horizontal ramp rows (explicitly excluding zero, stale `>24h` amber badge only when stale) stacked cleanly above `Body & Pain (0–5)` (`Today` card + `14-Day Positive State` card + active regions list + slim 1-line `0..5` scale legend). Zero internal filename subtitles.
-  - **Right 50% (`14-Day Chronological History`):** Filter pills (`All | Mind | Body | Pain-Free`) + scrollable compact cards showing timestamp, kind pill, color-coded rating/region chips, and note (zero horizontal scroll).
-- **Half-Screen (`<1180px`):** Swaps `Agenda ↔ Mail` (PIM mode) or `Current State ↔ 14d History` (Bio mode) via top toggle or `Alt+S`.
+No mode switching required on fullscreen — PIM and Bio-Feedback live side-by-side in one 50/50 view (`#/bio` deep-links/focuses the Right 50% Bio half, and swaps directly to Bio on Half-Screen):
+
+- **Left 50% — PIM (Upper Passive Mail → Lower Active Agenda & Actions):**
+  - **Upper (`Read-Only Mail Inbox`):** `N unread` pill, contact count, and clean scrollable envelope list (unread dot, subject, sender, timestamp, folder badge — **zero mutating buttons**).
+  - **Lower (`Today & Upcoming Agenda`):** Active / Up-Next highlighted card (folded directly into `Today`, zero duplicate cards) + `Today` events + compact `Next 7 Days` rows + slim bottom action bar (`Updated Xm ago` · `[Discuss in Chat]` · `[↻ Refresh PIM]`, plus conditional degraded/stale badges only when degraded/stale).
+- **Right 50% — Bio-Feedback (Upper 14-Day History → Lower Current State & Check-In):**
+  - **Upper (`14-Day Chronological History`):** Filter pills (`All | Mind | Body | Pain-Free`) + scrollable compact cards showing timestamp, kind pill, color-coded rating/region chips, and note (zero horizontal scroll).
+  - **Lower (`Current Mind & Body State`):** Compact `Mind & Mood (-3..+3)` horizontal ramp rows (excluding zero, stale `>24h` badge only when stale) stacked above `Body & Pain (0–5)` (`Today` card + `14-Day Positive State` card + active regions + slim 1-line `0..5` scale legend) + fused bottom interactive bar (`Day boundary 05:00` · `[↻ Refresh]` · `[+ Start Check-In (/bio)]`, fixing the stale `Super+Shift+Y` label). Zero internal filename noise.
+- **Half-Screen (`<1180px`):** Swaps cleanly between **`PIM`** (Left) ↔ **`Bio-Feedback`** (Right) via top toggle or `Alt+S` (`#/bio` opens directly on the Bio half).
 
 ### 3.3 Sessions & Telemetry (`#/sessions`) — Live View, Optional Steer & 2-Year Weekly Rollups
 
@@ -96,8 +104,8 @@ flowchart LR
   - **Tab 2 — `Weekly (2y)` (2-Year ISO-Week `Mo–So` Rollup Comparison — [Target Architecture §4.3](target-architecture.md#43-long-horizon-weekly-rollup-statistics-mypai-gateway-local-router)):**
     - Supports both **`mypai-gateway`** and **`local-router (:21080)`** 104-week (`Monday–Sunday`, `Europe/Berlin`) weekly rollups — toggled via a slim switch in 50/50 mode and displayed **side-by-side** in **`⤢ Fullscreen` (`Alt+F`)**.
     - **Controls:** Horizon pills (`12W` default | `26W` | `52W` | `104W (2y)`), clickable ISO-week bar chart (`Click` sets **Week A**, `Shift+Click` or dropdown sets **Week B**, default `W` vs `W-1`, plus 1-click **`YoY (W-52)`** button).
-    - **Gateway metrics:** `Tokens & Lane (Local vs Cloud)` | `Est. API / Actual ($)` | `Turns & Errors/Timeouts` | `Attention / Board / Signal Counts`, with WoW delta cards and `Harness / Model / Agent` diff table.
-    - **Local Router metrics:** `Calls & Tokens` | `Cache Hit %` | `Speed (med/p95 tok/s) & HTTP 5xx/504/499 Errors`, with WoW delta cards and `Backend / Service` diff table.
+    - **Gateway metrics (`principal_turn_telemetry` + `pricing.yml`):** `Tokens & Lane (Local vs Cloud)` | `Est. API / Actual ($)` | `Turns & Errors/Timeouts` | `Board & Signal Activity`. Breakdown diff table uses strictly real Gateway columns: **`Harness / Model` | `Turns` | `Tokens` | `Cache %` | `Est. API $` | `WoW Δ`** (keeping Work Board / Ask counts in dedicated KPI cards rather than mixing units inside the token table).
+    - **Local Router metrics (`request_events` / `daily_aggregates`):** Single-unit stacked bar charts (`Calls & HTTP 5xx/504/499 Errors` | `Tokens & Cache` | `Speed tok/s`). Breakdown diff table uses strictly real Router columns: **`Service / Model` | `Calls` | `Tokens` | `Cache %` | `Med/p95` | `5xx / 499` | `WoW Δ`**.
 - **Half-Screen (`<1180px`):** Top segmented switcher `Sessions | Telemetry | Weekly | Live` (or `Alt+S` swap); clicking `Live` enters full-width Live View (`Esc` returns to Sessions).
 
 ### 3.4 Host Debug & Presence Overview Panel (`HostPanel.svelte`, Retiring `HostDrawer.svelte`)
@@ -105,15 +113,11 @@ flowchart LR
 - **Presentation:** Clicking **`Host ●`** in the bottom dock (or pressing **`Alt+R`** from any view) opens **`Host & Presence`** occupying the exact **Right 50% slot** on wide screens — keeping Chat, Board, PIM, or Sessions live and unobstructed on the Left 50% — and as a **full-width sheet** on Half-Screen (`Esc` closes immediately).
 - **Header Controls:** Live daemon health pill (`5/5 Daemons OK` or failing count in rose), compact 3-state **Theme switcher** (`A` Auto | `☀` Light | `☾` Dark), `↻` force refresh, and `Esc ×`.
 - **5 Tabs (`Alt+1..5`):**
-  1. **`1 Presence` (Default Landing Tab — All 7 Required Debug Signals):**
-     - **Active Routing Mode:** Interactive 4-way selector (`Auto | Desktop | Mobile | DND`) + live effective delivery badge (`Normal → Desktop · Urgent → Desktop + Signal`).
-     - **Last Chat Interaction:** Exact surface & relative age (`<surface> · X min ago`, e.g., `gnome-webview · 3 min ago` or `signal · 14 min ago`) + `2h` ConversationStarter continuity countdown.
-     - **Mobile & Phone Call (GSConnect):** Device name, `Connected | Reachable | Offline`, battery % + charging bolt, and live call state (`Call: Idle` vs pulsing rose `IN CALL · talking` / `Ringing`).
-     - **Desktop DND & Session:** GNOME DND (`ON/OFF`), Manual DND (`ON/OFF`), Burst DND (`ON/OFF`), Screen state (`Active (Unlocked) | Locked`), `In Meeting` (`Yes/No`), and desktop-bridge D-Bus connection status.
-     - **Desktop Music (MPRIS):** Live playback state (`▶ Playing` | `⏸ Paused` | `⏹ Stopped`), player & track (`Spotify · Artist — Track`), auto-mute hint, and inline `[⏸ Pause / ▶ Play]` `[⏭ Next]` controls routed over `desktop-bridge.sock`.
-     - **Microphone Recording:** Live state (`● Idle` vs pulsing **Indigo** `● Recording: Dictation | Voice Note | Live Voice / Coach`), PipeWire readiness, and shortcut reference.
-     - **Silent Hours (`Europe/Berlin`):** Configured window (`from–to`, e.g., `22:00 – 07:00`), explicit **`Active`** (amber) / **`Inactive`** (neutral) badge + countdown to next transition, and `High-risk bypass: ON/OFF`.
-     - **Control Plane Daemons & Single-Origin Links:** 5 compact LED chips (`Gateway :22085`, `Router :21080 ↗`, `Dagu /dagu/ ↗`, `Pulse /pulse/ ↗`, `Syncthing ↗`) + footer with signed-in identity (`HttpOnly` cookie expiry) and `[Sign Out]`.
+  1. **`1 Presence` (Default Landing Tab — 4 Contextually Ordered Domains):**
+     - **Domain 1 — `Routing & Quiet Policy`:** Interactive 4-way selector (`Auto | Desktop | Mobile | DND`) + live effective delivery badge (`Normal → Desktop · Urgent → Both`), paired directly with **Last Chat Interaction** (`<surface> · X min ago` + `2h` starter continuity countdown) and **Silent Hours (`Europe/Berlin`)** (`from–to`, `Active` amber / `Inactive` neutral + countdown + `High-risk bypass: ON/OFF`).
+     - **Domain 2 — `Live Presence Sensors (Desktop & Mobile)`:** **Desktop DND & Session** (GNOME DND, Manual DND, Burst DND, `Active (Unlocked) | Locked`, `In Meeting`, D-Bus bridge health) side-by-side with **Mobile & Call (GSConnect)** (device name, `Connected | Reachable | Offline`, battery % + charging, `Call: Idle` vs pulsing rose `IN CALL · talking` / `Ringing`).
+     - **Domain 3 — `Audio & Media Devices (MPRIS & PipeWire)`:** **Desktop Music (MPRIS)** (`▶ Playing | ⏸ Paused | ⏹ Stopped`, player & track, auto-mute hint, inline `[⏸ Pause / ▶ Play]` `[⏭ Next]` over `desktop-bridge.sock`) side-by-side with **Microphone Recording** (`● Idle` vs pulsing **Indigo** `● Recording: Dictation | Voice Note | Live Voice / Coach`, PipeWire readiness, shortcuts).
+     - **Domain 4 — `Infrastructure & Control Plane`:** Compact GPU/Strata/Voice summary (`RX 7900 XTX VRAM · °C · Strata slots · STT/TTS`) + 5 compact Daemon LED chips (`Gateway :22085`, `Router :21080 ↗`, `Dagu /dagu/ ↗`, `Pulse /pulse/ ↗`, `Syncthing ↗`) + session footer (`HttpOnly` cookie expiry + `[Sign Out]`).
   2. **`2 Inference`:** GPU VRAM/temperature bars, Strata slot usage, S3 sleep-hook status, 24h `Model → |_ Agent` hierarchy, and backend health table.
   3. **`3 Procs`:** Filterable (`All | MyPAI | Inference`) systemd unit states and slice process trees (`mypai.slice`, `local-inference.slice`).
   4. **`4 Devices`:** Paired GSConnect devices with `Ping`, `Ring Phone`, `Pause Media`, `Share URL`, and `Share Text`.
@@ -131,7 +135,7 @@ Extends the locked Unified Chat keymap ([Phase 21 Part 1 §4](phase21-unified-ch
 | **Host Panel** | `Alt+R` | Toggle **`Host & Presence`** Right-50% panel over any view |
 | **Inspector Expand** | `Alt+F` | Toggle **`⤢ Fullscreen` ↔ `50/50 Split`** on Board Inspector, Sessions Live View, or Weekly Trends |
 | **Half-Screen Swap** | `Alt+S` | Swap Left ↔ Right pane on Half-Screen (`<1180px`) on **every** view (rotates lower dual-slot on Chat) |
-| **Context Tabs** | `Alt+1`–`Alt+5` | Switch active view's right-pane tabs (`Board`: Overview/Plan/Diff/Log/Routing · `PIM`: Agenda/Mail/Bio/History · `Sessions`: Telemetry/Weekly/Live · `Host`: Presence/Inference/Procs/Devices/System) |
+| **Context Tabs** | `Alt+1`–`Alt+5` | Switch active view's right-pane tabs/filters (`Board`: Overview/Plan/Diff/Log/Routing · `PIM/Bio`: History All/Mind/Body/Pain-Free · `Sessions`: Telemetry/Weekly/Live · `Host`: Presence/Inference/Procs/Devices/System) |
 | **List & Action** | `w` / `s` (or `↑` / `↓`), `Enter` / `e`, `a`, `Esc` | Navigate cards/sessions, inspect/open, approve focused review card, step back / exit `⤢ Fullscreen` / close `Host & Presence` |
 
 ---
@@ -146,11 +150,11 @@ Editable `.json` and `.figcraft` sources live in `scratch/phase21-webui-wirefram
 
 ![Work Board 50/50 Pipeline & Card Inspector — Light](images/phase21-webui/02-board-5050-light.png)
 
-### 5.2 PIM (`#/pim`) & Bio-Feedback (`#/bio`) Dual-Mode 50/50 Split (Dark & Light)
+### 5.2 Unified PIM (`#/pim` Left 50%) & Bio-Feedback (`#/bio` Right 50%) — Dark & Light
 
-![PIM Agenda/Mail & Bio-Feedback 50/50 — Dark](images/phase21-webui/03-pim-bio-5050-dark.png)
+![Unified PIM & Bio-Feedback 50/50 — Dark](images/phase21-webui/03-pim-bio-5050-dark.png)
 
-![PIM Agenda/Mail & Bio-Feedback 50/50 — Light](images/phase21-webui/04-pim-bio-5050-light.png)
+![Unified PIM & Bio-Feedback 50/50 — Light](images/phase21-webui/04-pim-bio-5050-light.png)
 
 ### 5.3 Sessions (`#/sessions`) 50/50 Roster, Watchdog & Live View with Optional Inline Steer (Dark & Light)
 
@@ -184,12 +188,34 @@ Editable `.json` and `.figcraft` sources live in `scratch/phase21-webui-wirefram
 
 ---
 
-## 7. Mandatory Legacy Deletion Checklist (WebUI Cutover)
+## 7. Complete WebUI Inventory & Mandatory Legacy Deletion Checklist
 
-Executed immediately on Phase 21 Wave 2 cutover (zero parallel shims or dead fallbacks):
+Every UI surface across the entire `mypai` ecosystem is now accounted for and specified with zero orphaned views:
 
-- **Delete `web/src/components/HeaderBar.svelte`** and its tests/imports (replaced globally by `BottomDock.svelte` + `HostPanel.svelte`).
-- **Delete `web/src/components/BoardCardDetailModal.svelte`** (replaced by docked 50/50 `BoardInspectorPane.svelte` with `⤢ Fullscreen` expand).
-- **Delete `web/src/components/SessionLiveModal.svelte`** and row-level Steer popovers inside `SessionsView.svelte` (replaced by `SessionLivePane.svelte` with `⤢ Fullscreen` expand and server-gated optional inline Steer bar).
-- **Delete `web/src/components/HostDrawer.svelte`** (replaced by `HostPanel.svelte` occupying the Right 50% slot with `Presence` as Tab 1).
-- **Combined with Part 1 deletions:** `AttentionView.svelte`, `bin/mypai-attention`, `src/mypai/desktop/attention_gui.py` (after extracting `DesktopVoiceNoteController`), and `bin/principal-chat`.
+### 7.1 Complete Ecosystem UI Completeness Matrix
+
+| UI Surface | Spec / Owner | Phase 21 Disposition |
+| :--- | :--- | :--- |
+| **Unified Chat (`#/chat`, Browser & `mypai-dropdown` Quake WebView)** | [Phase 21 Part 1](phase21-unified-chat-spec.md) (`01..08*.png`) | **Locked** — primary landing view + centered Plan/Diff/A2UI/Wish overlays + inline Audio Dock |
+| **Work Board (`#/board` + `Calibration`)** | This spec (§3.1, `01..02*.png`) | **Locked** — 50/50 Pipeline Queue + Live Card Inspector (`⤢ Fullscreen` expand) |
+| **Unified PIM & Bio-Feedback (`#/pim`, `#/bio`)** | This spec (§3.2, `03..04*.png`) | **Locked** — single 50/50 view (PIM Left, Bio-Feedback Right, Upper passive / Lower interactive) |
+| **Sessions, Telemetry, Live View/Steer & 2y Rollups (`#/sessions`)** | This spec (§3.3, `05..08*.png`) | **Locked** — 50/50 Roster + tabbed Telemetry / Weekly (2y) / Live View + optional CSRF Steer |
+| **Host & Presence Panel (`Alt+R` / `Host ●`)** | This spec (§3.4, `09..10*.png`) | **Locked** — Right 50% overlay panel over any view (4-domain `Presence` + `Inference`/`Procs`/`Devices`/`System`) |
+| **Auth Login (`/ui/login`) & Diff Renderer (`diff.html`)** | Existing Gateway server templates | **Keep minimal** — cookie sign-in gate and embedded syntax-highlighted diff viewer |
+| **Subsystem Debug Backhatches (`:21080/ui`, `/dagu/`, `/pulse/`, Syncthing)** | Upstream / low-level debug only | **Keep as debug backhatches** — linked from `Host`; Pulse overlapping board/sessions/telemetry UI deduplicated in Wave 3 |
+
+### 7.2 Mandatory Legacy Deletions (9 Svelte Components + 2 Desktop/TTY Clients)
+
+Executed immediately on Phase 21 Wave 2 cutover (zero parallel shims or dead fallbacks — removing ~242 KB of legacy cluttered modal/header/view code):
+
+- **Delete `web/src/components/AttentionView.svelte`** (folded into Unified Chat Right 50% Inbox + Decisions `Alt+4`).
+- **Delete `web/src/components/HeaderBar.svelte`** (replaced globally by `BottomDock.svelte` + `HostPanel.svelte`).
+- **Delete `web/src/components/BoardCardDetailModal.svelte`** (replaced by docked 50/50 `BoardInspectorPane.svelte`).
+- **Delete `web/src/components/BoardRunLogModal.svelte`** (folded into `BoardInspectorPane` Tab 4 `Run Log` + `SessionLivePane`).
+- **Delete `web/src/components/PlanPreviewModal.svelte`** (folded into `BoardInspectorPane` Tab 2 `Plan` + Unified Chat `Plan Overlay`).
+- **Delete `web/src/components/SessionLiveModal.svelte`** and row-level Steer popovers inside `SessionsView.svelte` (replaced by `SessionLivePane.svelte`).
+- **Delete `web/src/components/HostDrawer.svelte`** (replaced by `HostPanel.svelte`).
+- **Delete `web/src/components/ChatLiveTraceOverlay.svelte`** (replaced by auto-collapsing inline `Tools (4) | Thinking` dual-pane).
+- **Delete `web/src/components/VoiceModePanel.svelte`** (replaced by slim inline `Audio Dock` above Unified Chat composer).
+- **Desktop/TTY legacy:** `bin/mypai-attention`, `src/mypai/desktop/attention_gui.py` (after extracting `DesktopVoiceNoteController`), `mypai-attention.desktop`, and `bin/principal-chat`.
+- **Reusable primitives retained cleanly:** `Modal.svelte` (Chat review/form/wish overlays & `+ New Card`), `UiSurfaceRenderer.svelte`, `UiSurfaceNode.svelte`, `BoardDedupCard.svelte`, `AttachmentGallery.svelte`, `CallTreeBranch.svelte`, `ProcTreeBranch.svelte`, `ValidityCalibrationPanel.svelte`, and `ToastContainer.svelte`.
