@@ -48,6 +48,7 @@ nav:
       - Phase Design Playbook: phase-playbook.md
       - History & Decisions: history.md
       - Backlog & TODO: todo.md
+      - Target Architecture & Phase 21/22: target-architecture.md
       - "Phase 21 (Part 1): Unified Chat Spec": phase21-unified-chat-spec.md
   - NotebookLM Intro Pack:
       - Pack Guide: notebooklm/README.md
