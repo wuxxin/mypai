@@ -54,6 +54,18 @@ Every WebUI view obeys one uniform vertical ergonomics rule so the principal's e
 - **Upper half of each pane:** Passive streams, logs, read-only lists, and historical context (`Chat` stream, `Board` diff/proofs/timeline, `PIM` read-only Mail Inbox, `Bio-Feedback` 14-day history, `Sessions` live tool/thinking output).
 - **Lower half of each pane:** Current actionable state and interactive controls (`Chat` Tools/Thinking + Fused Composer, `Board` sticky Decision Bar, `PIM` Today/Up-Next Agenda + Refresh/Discuss, `Bio-Feedback` Current Mind/Body + `[+ Start Check-In (/bio)]`, `Sessions` optional Inline Steer + Abort Bar) anchored directly above the global bottom dock.
 
+### 2.4 "Every Pixel Earns Its Place" Display Justification Contract
+
+Every element rendered in production must justify its pixels by either **(a) changing a human decision right now**, **(b) showing abnormal/actionable state**, or **(c) triggering a primary workflow action**. Wireframe annotations (`Upper: passive read-only`, `Half-Screen: Alt+S swaps`, `On call → IN CALL`, `When active → Indigo LED`) are documentation-only and **never** render in live UI:
+
+| Rule | Stripped / Conditional in Production | Kept Only Because It Earns Its Pixels |
+| :--- | :--- | :--- |
+| **Zero-value suppression** | Hide `rev 0`, `shadow=off`, `0 stale`, `0 unread`, `0 errors`, `0 active`, and healthy `142 contacts` counts. | Render badges **strictly when non-zero or abnormal** (`rev 2`, `SHADOW`, `2 stale`, `4 unread`, `1 stalled`, `Contacts error`). |
+| **No permanent shortcut walls** | Strip permanent hotkey cheat-sheets (`Alt+Shift+1..4 · Alt+S · Alt+F · Alt+R`) from the global bottom dock center pill. | Keep the dock center pill strictly for live status (`● Thinking · 1 tool`, `● 1 stalled`); surface shortcuts via `?` overlay or tooltip. |
+| **No internal plumbing text** | Strip raw URLs/tables/flags (`GET /ui/...`, `POST /ui/sessions/steer · CSRF`, `State.ts`, `body-current.json`, `SSOT pricing.yml`, `Formal lifecycle · Watchdog v2`). | Show human outcomes (`Steer` bar presence implies steerability; `READ-ONLY` pill only when non-steerable). |
+| **Zero cross-tab duplication** | Keep GPU VRAM/temperature strictly in `Host → 2 Inference` (not repeated in `1 Presence`); keep Board Stage Timeline in `5 Routing & History` (giving `3 Diff & Proofs` maximum code height). | Keep `Host → 1 Presence` strictly focused on Routing, Last Interaction, Silent Hours, Desktop/Mobile Presence, MPRIS Music, Mic Recording, and 5 Daemon LEDs. |
+| **Conditional legends** | Hide the 0–5 WellTrack pain legend when `Today = 0 · Pain-Free` (reveal on hover or whenever any region has level `> 0`). | Keep every visible card scannable in `< 2 seconds` without explanatory prose. |
+
 ---
 
 ## 3. View Specifications
@@ -219,3 +231,19 @@ Executed immediately on Phase 21 Wave 2 cutover (zero parallel shims or dead fal
 - **Delete `web/src/components/VoiceModePanel.svelte`** (replaced by slim inline `Audio Dock` above Unified Chat composer).
 - **Desktop/TTY legacy:** `bin/mypai-attention`, `src/mypai/desktop/attention_gui.py` (after extracting `DesktopVoiceNoteController`), `mypai-attention.desktop`, and `bin/principal-chat`.
 - **Reusable primitives retained cleanly:** `Modal.svelte` (Chat review/form/wish overlays & `+ New Card`), `UiSurfaceRenderer.svelte`, `UiSurfaceNode.svelte`, `BoardDedupCard.svelte`, `AttachmentGallery.svelte`, `CallTreeBranch.svelte`, `ProcTreeBranch.svelte`, `ValidityCalibrationPanel.svelte`, and `ToastContainer.svelte`.
+
+---
+
+## 8. Frontend Stack Evaluation — Why Svelte 5 Remains Optimal
+
+Before committing to the Wave 2 whole-WebUI refactor, we audited whether **Svelte 5 + Tailwind v4 + Vite 8 (Rolldown)** is still the best technology for MyPAI against real alternatives:
+
+| Option | Fit for MyPAI (`WebKitGTK 6.0` `<30ms` Quake + Browser + 60 tok/s SSE + Strict CSP) | Verdict |
+| :--- | :--- | :--- |
+| **Svelte 5 (Runes) + Tailwind v4 + Vite 8 (Rolldown) + Native SVG** | Compiles away framework runtime (smallest RAM/CPU footprint inside permanently preloaded `mypai-dropdown` WebKitGTK alongside Strata's 24 GiB MoE); zero VDOM diffing during fast LLM token/tool streaming; static `web-dist/` under strict CSP (`0` extra daemons); preserves ~160 KB of tested pure-TS logic in `web/src/lib/` (`store`, `reconcile`, `sse`, `voice`, `board`, `telemetry`). | **Keep (Optimal)** |
+| **SolidJS** | Similar compiled fine-grained reactivity and small footprint, but offers no meaningful technical win over Svelte 5 to justify rewriting `web/src/` and Vitest suites mid-Phase 21. | Skip (unnecessary rewrite tax) |
+| **React 19 (+ Vite)** | Larger runtime + VDOM reconciliation overhead during high-frequency SSE streaming in WebKitGTK; third-party component library ecosystem is counterproductive for our bespoke zero-bloat 50/50 layout. | Skip (heavier runtime) |
+| **HTMX / Alpine / Vanilla TS** | Minimal for static CRUD, but poorly suited to live SSE token/tool stream reconciliation, optimistic board state, multi-pane keyboard focus, and WebSocket `AudioWorklet` voice streaming (forces re-inventing a reactive store). | Skip (underpowered for live streaming state) |
+| **Native GTK4 / Libadwaita** | Forces maintaining two separate UIs (desktop GTK4 + browser WebUI), contradicting single-surface consolidation. | Skip (violates single-surface rule) |
+
+**Decision:** Stay on **Svelte 5 (Runes) + Tailwind v4 + Vite 8 (Rolldown)**, use **lightweight native inline SVG** for the 2-year ISO-week bar charts (zero heavy charting library dependencies), keep `web/src/lib/*` intact, and delete ~242 KB of legacy modal/header components in Wave 2.
