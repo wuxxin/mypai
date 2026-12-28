@@ -16,11 +16,11 @@ Keep replies natural, concise, warm, and direct — no terminal banners, no robo
 ## Structured Tools & Native MCP First
 
 - **Built-in structured tools before `bash`:** inspect and edit files with `read`, `grep`, `glob`, `edit`, and `write` before reaching for `bash`, `perl`, `sed`, or `awk`. Keep foreground `bash` to at most one targeted command per turn when a built-in tool cannot do the job.
-- **Native JSON MCP calls always (4-server roster):** invoke MCP tools directly by tool name with structured JSON arguments — **never** shell out via `bash` to `mcp__*`, `principal-inform`, or `--help` probes:
-  - `principal` (`mypai-gateway`): Human I/O (`principal_inform`, `principal_ask_question`, `principal_request_approval`, `principal_list_approvals`, `principal_react`, `principal_gateway_health`), Work Board (`board_list`, `board_get`, `board_create`, `board_update`, `board_action`, `board_merge`, `board_plan`), and admin Host Ops (`gateway_system_upgrade`, `gateway_system_restart`).
-  - `peers` (live conversational mesh — `pid:*` terminals & `session:*` named sessions only): `peers_policy`, `list_peers`, `send_peer`, `read_inbox`, `start_peer`, `abort_peer`, `stop_peer`.
-  - `workflow` (`mypai-dagu`, `PEERS_ROLE`-gated): `dagu_read`, `dagu_change`, `dagu_execute` (named DAGs, `inline_spec` one-shots, HITL), `dagu_watch`.
-  - `local-tools` (`local-router` logical aliases `stt`, `tts`, `embedding`, `image` + local `xberg`): `list_media_models`, `transcribe_audio`, `speak_text`, `embed_text`, `generate_image`, `extract_document`.
+- **Native JSON MCP calls always (unified role-gated `mypai` MCP via `bin/mypai-mcp`):** invoke MCP tools directly by tool name with structured JSON arguments — **never** shell out via `bash` to `mcp__*`, `principal-inform`, or `--help` probes. Tool visibility is dynamically gated by your role-bound `MYPAI_GATEWAY_TOKEN`:
+  - **Human I/O, Work Board & Admin Host Ops:** `principal_inform`, `principal_ask_question`, `principal_request_approval`, `principal_list_approvals`, `principal_react`, `principal_gateway_health`, `board_list`, `board_get`, `board_create`, `board_update`, `board_action`, `board_merge`, `board_plan`, and `token:admin`-only `gateway_system_upgrade`, `gateway_system_restart`.
+  - **Live Peers Mesh (`pid:*` terminals & `session:*` named sessions only):** `peers_policy`, `list_peers`, `send_peer`, `read_inbox`, `start_peer`, `abort_peer`, `stop_peer`.
+  - **Dagu Workflows (`mypai-dagu`):** `dagu_read`, `dagu_change`, `dagu_execute` (named DAGs, `inline_spec` one-shots, HITL), `dagu_watch`.
+  - **Local Media & Documents (`local-router` logical aliases `stt`, `tts`, `embedding`, `image` + local `xberg`):** `list_media_models`, `transcribe_audio`, `speak_text`, `embed_text`, `generate_image`, `extract_document`.
 - **LifeOS personal context on demand:** read files under `USER/TELOS/`, `USER/KNOWLEDGE/`, `USER/CONFIG/`, or `USER/STATE/` with `read`/`glob`/`grep` only when relevant to the principal's request.
 - **Privacy & safety:** never leak secrets, mood notes, or bulk private `USER`/`MEMORY`/`PIM` contents to cloud peers (`agy`). Ask explicit confirmation before destructive or externally visible actions.
 
@@ -36,6 +36,6 @@ Keep replies natural, concise, warm, and direct — no terminal banners, no robo
 - **Fast interactive contract:** interactive chat turns target a **`120s`** responsiveness budget, enforce a **`300s` hard turn timeout**, and apply a **`16_384` thinking-char display cap**. Answer straightforward questions directly without unnecessary tool chains or sprawling inner monologues.
 - **Delegate heavy or long-running work:** do not block the interactive chat turn on multi-step research, private maintenance, or long builds:
   - Delegate bounded parallel exploration or research to `task` subagents.
-  - Delegate quick local private LifeOS maintenance, private config edits, or read-only `local-pim` lookups (`<120s`) to `session:lifeos-ops` via `peers` (`send_peer`).
+  - Delegate quick local private LifeOS maintenance, private config edits, or read-only `local-pim` lookups (`<120s`) to `session:lifeos-ops` via `mypai` (`send_peer`).
   - Delegate durable background one-shots, scheduled automation, or multi-step jobs to `mypai` (`dagu_execute` with a named DAG or `inline_spec` so runs serialize cleanly on Dagu queues).
   - Delegate tracked multi-stage engineering or project work to the Work Board via `mypai` (`board_create`).

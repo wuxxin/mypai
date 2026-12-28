@@ -488,15 +488,13 @@ def test_mypai_install_hooks_binary_parity_with_bin_dir() -> None:
     # D4-9: hooks.install cleans stale DAGs before copying workflows/dagu/dags
     assert 'rm -rf "$HOME/.config/dagu/dags"' in install_blob
 
-    # Phase 10 M2 & Phase 21: retired binaries purged from all hooks
+    # Phase 10 M2: long-retired binaries purged from all hooks
     uninstall_blob = "\n".join(hooks.get("uninstall") or [])
     host_uninstall_blob = "\n".join(hooks.get("host_uninstall") or [])
     for retired in (
         "principal-notify",
         "workflow-notify",
         "membank-ctl",
-        "mypai-attention",
-        "principal-chat",
         "claude-shim",
     ):
         assert retired not in install_blob, f"Retired {retired} still in hooks.install"
@@ -505,6 +503,40 @@ def test_mypai_install_hooks_binary_parity_with_bin_dir() -> None:
         assert retired not in host_uninstall_blob, (
             f"Retired {retired} still in hooks.host_uninstall"
         )
+    # Phase 21 retired binaries: NEVER installed, ALWAYS purged in both uninstall & host_uninstall
+    for retired_p21 in (
+        "mypai-attention",
+        "principal-chat",
+        "principal-mcp",
+        "peers-mcp",
+        "workflow-mcp",
+        "local-tools-mcp",
+    ):
+        assert retired_p21 not in install_blob, f"Retired {retired_p21} still in hooks.install"
+        assert retired_p21 not in host_install_blob, (
+            f"Retired {retired_p21} still in hooks.host_install"
+        )
+        assert retired_p21 in uninstall_blob, (
+            f"Retired {retired_p21} missing from hooks.uninstall cleanup"
+        )
+        assert retired_p21 in host_uninstall_blob, (
+            f"Retired {retired_p21} missing from hooks.host_uninstall cleanup"
+        )
+    assert ".local/bin/claude" not in install_blob
+    assert ".local/bin/claude" not in host_install_blob
+    assert "{claude," in uninstall_blob or ",claude," in uninstall_blob
+    assert "{claude," in host_uninstall_blob or ",claude," in host_uninstall_blob
+    # Helpers bind only MYPAI_GATEWAY_TOKEN (no redundant MYPAI_TOKEN_DESKTOP_BRIDGE),
+    # and Dagu gRPC workers omit HTTP Basic Auth credentials.
+    for helper_name in ("mypai-desktop-bridge", "mypai-dropdown"):
+        h_secrets = mypai_raw["helpers"][helper_name].get("secrets", {})
+        assert "MYPAI_GATEWAY_TOKEN" in h_secrets
+        assert "MYPAI_TOKEN_DESKTOP_BRIDGE" not in h_secrets
+    for worker_name in ("mypai-dagu-local", "mypai-dagu-cron"):
+        w_env = mypai_raw["services"][worker_name].get("env", {})
+        w_secrets = mypai_raw["services"][worker_name].get("secrets", {})
+        assert "DAGU_AUTH_BASIC_USERNAME" not in w_env
+        assert "DAGU_AUTH_BASIC_PASSWORD" not in w_secrets
     assert not (REPO_ROOT / "bin" / "claude-shim").exists()
     assert not (REPO_ROOT / "src" / "mypai" / "cli" / "claude_shim.py").exists()
     assert "principal-inform" in install_blob and "principal-inform" in host_install_blob

@@ -1,4 +1,4 @@
-"""Shared isolated `omp -p` helpers for `claude-shim`, `codex-shim`, and `omp-call`."""
+"""Shared isolated `omp -p` helpers for `codex-shim` and `omp-call`."""
 
 from __future__ import annotations
 
@@ -212,6 +212,9 @@ def run_omp(
     cwd: str | None = None,
 ) -> OmpRunResult:
     """Invoke ``omp`` with signal forwarding (SIGTERM/SIGINT) and clean child teardown."""
+    effective_env = dict(env) if env is not None else None
+    if effective_env is not None and effective_env.get("OMP_EPHEMERAL") == "1":
+        effective_env.setdefault("AGY_EPHEMERAL", "1")
     try:
         proc = subprocess.Popen(
             cmd,
@@ -221,7 +224,7 @@ def run_omp(
             text=True,
             encoding="utf-8",
             errors="replace",
-            env=env,
+            env=effective_env,
             cwd=cwd,
         )
     except OSError as exc:
@@ -294,7 +297,7 @@ def build_isolated_omp_command(
         "--no-title",
         "--no-judge",
         "--no-spotlight",
-        "--only-mcp=local-tools",
+        "--only-mcp=mypai",
         "--no-extensions",
         "--no-context-files",
         "--profile=isolated",

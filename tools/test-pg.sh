@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# scripts/test-pg.sh - Isolated Postgres live_db test runner for MyPAI.
+# tools/test-pg.sh - Isolated Postgres live_db test runner for MyPAI.
 # Hard-refuses any target database name that does not strictly end in '_test'.
 
 DB_NAME="${MYPAI_TEST_PG_DB:-mypai_gateway_test}"

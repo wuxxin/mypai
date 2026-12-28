@@ -200,27 +200,62 @@ def test_owned_skills_have_zero_retired_phase18_references(skill_doc: Path) -> N
         )
 
 
+PHASE21_OWNED_SKILLS_AND_PROMPTS: tuple[Path, ...] = (
+    SHARED_SKILLS_DIR / "mypai" / "SKILL.md",
+    SHARED_SKILLS_DIR / "mypai" / "references" / "http-api.md",
+    SHARED_SKILLS_DIR / "sandbox-ctl" / "SKILL.md",
+    REPO_ROOT / "omp" / "agent" / "prompts" / "principal-chat.md",
+    REPO_ROOT / "omp" / "agent" / "prompts" / "lifeos-ops.md",
+)
+
+PHASE21_RETIRED_TOKENS: tuple[str, ...] = (
+    "PRINCIPAL_GATEWAY_TOKEN",
+    "X-MyPAI-Peers-Role",
+    "callback.token",
+    "principal-mcp",
+    "peers-mcp",
+    "workflow-mcp",
+    "local-tools-mcp",
+    "mypai-attention",
+    "bin/principal-chat",
+)
+
+
+@pytest.mark.parametrize(
+    "doc_path",
+    PHASE21_OWNED_SKILLS_AND_PROMPTS,
+    ids=lambda p: str(p.relative_to(REPO_ROOT)),
+)
+def test_phase21_skills_and_prompts_purge_retired_auth_mcp_and_cli_tokens(doc_path: Path) -> None:
+    """Live-deployed Phase 21 skills & prompts must contain zero retired auth, 4-MCP, or CLI tokens."""
+    assert doc_path.is_file(), f"Missing doc: {doc_path}"
+    text = doc_path.read_text(encoding="utf-8")
+    for token in PHASE21_RETIRED_TOKENS:
+        assert token not in text, (
+            f"{doc_path.relative_to(REPO_ROOT)} still contains retired Phase 21 token '{token}'"
+        )
+
+
 def test_mypai_skill_operational_contracts() -> None:
-    """skills/mypai/SKILL.md leads with the 4-server MCP spine and links references/http-api.md."""
+    """skills/mypai/SKILL.md leads with the unified mypai MCP server and links references/http-api.md."""
     skill_path = SHARED_SKILLS_DIR / "mypai" / "SKILL.md"
     http_ref_path = SHARED_SKILLS_DIR / "mypai" / "references" / "http-api.md"
     text = skill_path.read_text(encoding="utf-8")
 
-    # MCP-first ordering: Section 1 MCP Spine must precede Architecture/Ports and Daily CLIs
-    mcp_heading_pos = text.find("## 1. 4-Server MCP Spine")
+    # MCP-first ordering: Section 1 unified MCP must precede Architecture/Ports and Daily CLIs
+    mcp_heading_pos = text.find("## 1. Unified Role-Gated MCP Server")
     arch_heading_pos = text.find("## 2. Architecture, Ports, UX & Daily CLIs")
     cli_heading_pos = text.find("### Daily & Workflow CLIs")
-    assert mcp_heading_pos != -1, "skills/mypai/SKILL.md missing Section 1 MCP Spine heading"
+    assert mcp_heading_pos != -1, "skills/mypai/SKILL.md missing Section 1 Unified MCP heading"
     assert arch_heading_pos != -1, "skills/mypai/SKILL.md missing Section 2 Architecture heading"
     assert cli_heading_pos != -1, "skills/mypai/SKILL.md missing Daily & Workflow CLIs section"
     assert mcp_heading_pos < arch_heading_pos < cli_heading_pos, (
-        "skills/mypai/SKILL.md must present the 4-server MCP spine before Architecture and CLIs"
+        "skills/mypai/SKILL.md must present the unified mypai MCP server before Architecture and CLIs"
     )
-    for mcp_bin in ("principal-mcp", "peers-mcp", "workflow-mcp", "local-tools-mcp"):
-        pos = text.find(mcp_bin)
-        assert pos != -1 and pos < arch_heading_pos, (
-            f"skills/mypai/SKILL.md must list '{mcp_bin}' inside Section 1 before Architecture"
-        )
+    mcp_bin_pos = text.find("bin/mypai-mcp")
+    assert mcp_bin_pos != -1 and mcp_bin_pos < arch_heading_pos, (
+        "skills/mypai/SKILL.md must list 'bin/mypai-mcp' inside Section 1 before Architecture"
+    )
 
     required_snippets = (
         "22085",
@@ -234,15 +269,21 @@ def test_mypai_skill_operational_contracts() -> None:
         "22080",
         "31337",
         "20888",
+        "MYPAI_GATEWAY_TOKEN",
+        "token:admin",
+        "token:desktop-bridge",
+        "--only-mcp=mypai",
+        "AGY_EPHEMERAL=1",
+        "mypai-dropdown",
+        "sandbox-ctl run --secret",
         "gateway_system_upgrade",
         "gateway_system_restart",
         "board_action",
         "dagu_watch",
         "extract_document",
         "session:lifeos-ops",
-        "callback.token",
         "403",
-        "#/attention",
+        "#/chat",
         "#/sessions",
         "auto | desktop | mobile | dnd",
         "/v1/presence/routing",
@@ -264,9 +305,12 @@ def test_mypai_skill_operational_contracts() -> None:
     http_text = http_ref_path.read_text(encoding="utf-8")
     for snippet in (
         "../SKILL.md",
+        "MYPAI_GATEWAY_TOKEN",
+        "token:admin",
+        "token:desktop-bridge",
+        "/v1/mcp/capabilities",
         "/v1/system/upgrade",
         "/v1/system/restart",
-        "X-MyPAI-Peers-Role: admin",
         "/v1/overview",
         "/v1/attention",
         "/v1/devices",
@@ -301,7 +345,7 @@ def test_mcp_configs_stay_on_canonical_single_mypai_server() -> None:
 
 
 def test_sandbox_ctl_skill_v2_and_gateway_contracts() -> None:
-    """skills/sandbox-ctl/SKILL.md covers v2 manifests, capabilities, ?kpxc://, and Gateway deploy."""
+    """skills/sandbox-ctl/SKILL.md covers v2 manifests, capabilities, ?kpxc://, run --secret, and Gateway deploy."""
     text = (SHARED_SKILLS_DIR / "sandbox-ctl" / "SKILL.md").read_text(encoding="utf-8")
     required_snippets = (
         "SANDBOX_CAPS",
@@ -317,8 +361,10 @@ def test_sandbox_ctl_skill_v2_and_gateway_contracts() -> None:
         "limit_memlock",
         "memory_max",
         "sandbox-ctl render",
+        "sandbox-ctl run --secret",
+        "MYPAI_GATEWAY_TOKEN",
+        "token:admin",
         "/v1/system/upgrade",
-        "X-MyPAI-Peers-Role: admin",
     )
     for snippet in required_snippets:
         assert snippet in text, f"skills/sandbox-ctl/SKILL.md missing required contract '{snippet}'"

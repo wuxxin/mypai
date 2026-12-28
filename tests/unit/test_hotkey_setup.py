@@ -1,4 +1,4 @@
-"""Offline unit tests for GNOME hotkey setup helper and scripts/test-pg.sh."""
+"""Offline unit tests for GNOME hotkey setup helper and tools/test-pg.sh."""
 
 from __future__ import annotations
 
@@ -279,7 +279,7 @@ def test_scripts_test_pg_hard_refuses_non_test_db_names(
     tmp_path: Path,
     bad_db: str,
 ) -> None:
-    script = REPO_ROOT / "scripts" / "test-pg.sh"
+    script = REPO_ROOT / "tools" / "test-pg.sh"
     assert script.is_file()
     assert os.access(script, os.X_OK)
 
@@ -306,7 +306,7 @@ def test_scripts_test_pg_hard_refuses_non_test_db_names(
 def test_scripts_test_pg_provisions_extensions_and_runs_pytest_with_dsn(
     tmp_path: Path,
 ) -> None:
-    script = REPO_ROOT / "scripts" / "test-pg.sh"
+    script = REPO_ROOT / "tools" / "test-pg.sh"
     log_file = tmp_path / "pg_calls.log"
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
@@ -356,7 +356,7 @@ echo "pytest dsn=${{MYPAI_TEST_POSTGRES_DSN:-}} args=$*" >> "{log_file}"
 
     env = {"PATH": f"{fake_bin}:/usr/bin:/bin"}
 
-    # 1. Invoke like `make test-pg`: `scripts/test-pg.sh /path/to/pytest --tb=short`
+    # 1. Invoke like `make test-pg`: `tools/test-pg.sh /path/to/pytest --tb=short`
     proc = subprocess.run(
         [str(script), str(fake_pytest), "--tb=short"],
         env=env,

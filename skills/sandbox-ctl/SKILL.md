@@ -1,6 +1,6 @@
 ---
 name: sandbox-ctl
-description: Inspect active sandbox capabilities via SANDBOX_CAPS / SANDBOX / SANDBOX_ENGINE and operate cleanly inside sandbox-ctl v2 containers across mypai, local-inference, signal, and syncthing. Use when checking permissions, systemd/sudo availability, mounts, resource limits, KeePassXC secrets, or deploying manifest changes.
+description: Inspect active sandbox capabilities via SANDBOX_CAPS / SANDBOX / SANDBOX_ENGINE and operate cleanly inside sandbox-ctl v2 containers across mypai, local-inference, signal, and syncthing. Use when checking permissions, systemd/sudo availability, mounts, resource limits, KeePassXC secrets, sandbox-ctl run --secret privileged ephemeral runner, or deploying manifest changes.
 ---
 
 # `sandbox-ctl` Agent Self-Check & Manifest Contract
@@ -10,7 +10,7 @@ RFC 2119 applies to MUST, REQUIRED, SHOULD, RECOMMENDED, MAY, OPTIONAL. `NEVER` 
 </system-conventions>
 
 <critical>
-- **Deploy via Principal Gateway, not manual host commands:** NEVER ask the principal to run manual host `sandbox-ctl install` or `systemctl --user restart` when `mypai-gateway` (`:22085`) is available. Prefer MCP `gateway_system_upgrade` / `gateway_system_restart` (or `POST http://127.0.0.1:22085/v1/system/{upgrade,restart}` with `X-MyPAI-Peers-Role: admin`).
+- **Deploy via Principal Gateway, not manual host commands:** NEVER ask the principal to run manual host `sandbox-ctl install` or `systemctl --user restart` when `mypai-gateway` (`:22085`) is available. Prefer `mypai` MCP `gateway_system_upgrade` / `gateway_system_restart` (or `POST http://127.0.0.1:22085/v1/system/{upgrade,restart}` with `token:admin` `MYPAI_GATEWAY_TOKEN`).
 - **Canonical repo manifests:** Edit `./{mypai,local-inference,signal,syncthing}.yml` in the `mypai` repo — NEVER edit only `~/.config/systemd/user/*.yml`.
 - **Fail-closed escalation:** When `sudo` is absent from `SANDBOX_CAPS`, `sudo`/`pkexec` exit `1` — NEVER retry in a loop.
 </critical>
@@ -32,7 +32,7 @@ echo "sandbox=${SANDBOX:-none} name=${SANDBOX_NAME:-} engine=${SANDBOX_ENGINE:-}
 
 ## Rules by `SANDBOX_CAPS`
 
-1. **`systemd` absent:** NEVER run `systemctl --user start|stop|restart`. Request restarts/upgrades via `gateway_system_restart` / `gateway_system_upgrade` MCP (or `POST http://127.0.0.1:22085/v1/system/{restart,upgrade}` with `X-MyPAI-Peers-Role: admin`). Inspect via `journalctl --user`, `ps`, `pgrep`, `/proc`, or Gateway `GET /v1/{mypai,proc}`.
+1. **`systemd` absent:** NEVER run `systemctl --user start|stop|restart`. Request restarts/upgrades via `gateway_system_restart` / `gateway_system_upgrade` MCP (or `POST http://127.0.0.1:22085/v1/system/{restart,upgrade}` authenticated with `token:admin` `MYPAI_GATEWAY_TOKEN`). Inspect via `journalctl --user`, `ps`, `pgrep`, `/proc`, or Gateway `GET /v1/{mypai,proc}`.
 2. **`sudo` absent:** `sudo` and `pkexec` fail closed (`exit 1`). NEVER retry in a loop.
 3. **`wayland` / `x11` absent:** No GUI display forwarding (host Polkit password dialogs still work when `sudo` is present).
 4. **`network` absent:** Network namespace is isolated (`PrivateNetwork=yes` / `--unshare-net`).
@@ -42,7 +42,7 @@ echo "sandbox=${SANDBOX:-none} name=${SANDBOX_NAME:-} engine=${SANDBOX_ENGINE:-}
 
 | Manifest | `persistent_home` | Layers / Scope |
 | :--- | :--- | :--- |
-| `mypai.yml` | `~/.local/sandbox/mypai` | `mypai.{slice,target}` (`60s` `mypai.timer`), `mypai-{io,core,workflows}`, host helpers (`mypai-desktop-bridge` incl. SNI tray, XDG `GlobalShortcuts` & `Ctrl+Alt+Space` dictation, `mypai-dbus-secrets-proxy`), services (`mypai-{gateway,pulse,dagu,dagu-local,dagu-cron}`), profiles (`antigravity-gui`, `headless-agy`, `local-lifeos`) |
+| `mypai.yml` | `~/.local/sandbox/mypai` | `mypai.{slice,target}` (`60s` `mypai.timer`), `mypai-{io,core,workflows}`, host helpers (`mypai-desktop-bridge` incl. SNI tray, XDG `GlobalShortcuts`, `Ctrl+Alt+Space` dictation & privileged ephemeral runner; `mypai-dropdown` GNOME Quake console; `mypai-dbus-secrets-proxy`), services (`mypai-{gateway,pulse,dagu,dagu-local,dagu-cron}`), profiles (`antigravity-gui`, `headless-agy`, `local-lifeos`) |
 | `local-inference.yml` | `~/.local/sandbox/local-inference` | `local-inference.{slice,target}` (`local-{router,chat-strata,tiny,embedding,fim,stt,tts}` + disabled `local-{rerank,image}`) |
 | `signal.yml` | `~/.local/sandbox/signal-cli` | `mypai-signal-cli.service` (`:20888` pure JSON-RPC + SSE, `mypai-io.slice`) |
 | `syncthing.yml` | `~/.local/sandbox/syncthing` | `syncthing.service` (`:8384` / `:22000`, `mypai-io.slice`, exact unit name preserved for GNOME applet) |
@@ -52,21 +52,25 @@ echo "sandbox=${SANDBOX:-none} name=${SANDBOX_NAME:-} engine=${SANDBOX_ENGINE:-}
 - **Offline dry-run validation:** Run `sandbox-ctl render <manifest.yml>` to parse, validate, and print generated `.slice`/`.target`/`.timer`/`.service` units without modifying disk.
 - **Host dictation boundary:** PipeWire mic capture, MPRIS/sink mute-restore, `wl-copy`, and XDG `RemoteDesktop` `Ctrl+V` stay strictly inside local keyboard-initiated `mypai-desktop-bridge` — NEVER exposed over HTTP or `desktop-bridge.sock` to sandboxed agents.
 
-## KeePassXC Secrets (`kpxc://` & `?kpxc://`)
+## KeePassXC Secrets (`kpxc://`, `?kpxc://`) & Privileged Ephemeral Runner
 
 - **Required URI:** `kpxc://[<group>/][<user>@]<target>[:<field>]` (default field `password`; optional `username`, `url`, `totp`, or `KPH: <attr>`).
 - **Optional URI (`?` prefix):** `?kpxc://...` (e.g. `PIM_*_PASSWORD` in `mypai.yml`) — silently omitted when absent in KeePassXC instead of failing unit startup.
-- **Runtime delivery:** Persistent units depend on `<unit>-secrets.service` (`Type=oneshot`, `RemainAfterExit=yes`, `secrets_wait_unlock: 120`) writing RAM-only `0600` `%t/sandbox-ctl/<unit>.env`; transient runs pass secrets via valueless `--setenv=KEY` + child env (never on cmdline).
-- **Secrets confinement:** Keep sensitive secrets scoped to the exact service/profile that needs them (e.g. `PRINCIPAL_GATEWAY_UI_PASSWORD` strictly on `mypai-gateway`; `PIM_*_PASSWORD` strictly on `local-lifeos`, `mypai-gateway`, `mypai-dagu-local`, `mypai-dagu-cron`).
+- **Runtime delivery:** Persistent units depend on `<unit>-secrets.service` (`Type=oneshot`, `RemainAfterExit=yes`, `secrets_wait_unlock: 120`) writing RAM-only `0600` `%t/sandbox-ctl/<unit>.env`.
+- **Privileged ephemeral runner (`sandbox-ctl run --secret`):** Ephemeral secret-bearing runs use valueless `systemd-run --user --setenv=KEY` (inheriting secret values from parent env — zero secrets on argv or disk), hardened with `ProtectProc=invisible`, `PrivateTmp=yes`, `NoNewPrivileges=yes`, `ProtectSystem=strict`, `KeyringMode=private`, `UMask=0077`, secret output scrubbing (raw + URL/base64), and strict profile/args/mount allowlisting rejecting `kpxc://` injection.
+- **Secrets confinement:** Keep sensitive secrets scoped to the exact service/profile that needs them:
+  - 6 role-bound Gateway tokens (`MYPAI_TOKEN_{ADMIN,COORDINATOR,PEER,LIMITED,DAGU_INTERNAL,DESKTOP_BRIDGE}`) strictly on `mypai-gateway`; clients/helpers/workers receive only their single scoped `MYPAI_GATEWAY_TOKEN`.
+  - `PRINCIPAL_GATEWAY_UI_PASSWORD` strictly on `mypai-gateway`.
+  - `DAGU_AUTH_BASIC_PASSWORD` strictly on `mypai-dagu` and `mypai-gateway` (never on Dagu workers or agent sandboxes).
+  - `PIM_*_PASSWORD` strictly on `local-lifeos`, `mypai-gateway`, `mypai-dagu-local`, and `mypai-dagu-cron`.
 
 ## Gateway Deployment & Host CLI Reference
 
-Prefer `gateway_system_upgrade(target="mypai")` MCP tool (`PEERS_ROLE=admin`), or raw HTTP:
+Prefer `gateway_system_upgrade(target="mypai")` via `mypai` MCP (`token:admin`), or raw HTTP:
 
 ```bash
 curl -sf -X POST http://127.0.0.1:22085/v1/system/upgrade \
-  -H "Authorization: Bearer ${PRINCIPAL_GATEWAY_TOKEN}" \
-  -H "X-MyPAI-Peers-Role: admin" \
+  -H "Authorization: Bearer ${MYPAI_GATEWAY_TOKEN}" \
   -H "Content-Type: application/json" \
   -d '{"target":"mypai"}'   # mypai | signal | syncthing | local-inference | all
 ```
@@ -84,5 +88,5 @@ sandbox-ctl hotrun|hotshell [--profile <name>] [--gui] [--sudo] [--all-access] [
 
 <critical>
 - Check `SANDBOX_CAPS` before assuming `systemd`, `sudo`, GUI, or network access.
-- Edit repo `*.yml` manifests, verify with `sandbox-ctl render`, and deploy via `gateway_system_upgrade` (`POST /v1/system/upgrade`).
+- Edit repo `*.yml` manifests, verify with `sandbox-ctl render`, and deploy via `gateway_system_upgrade` (`POST /v1/system/upgrade` with `token:admin`).
 </critical>

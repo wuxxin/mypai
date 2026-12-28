@@ -56,9 +56,9 @@
  * Billing + nesting contract (Inference.ts): ANTHROPIC_* and CLAUDECODE scrubbed, never --bare,
  * LIFEOS_NOTIFICATION_CHANNEL=headless so no scheduled job ever voice-notifies.
  */
-import { existsSync, mkdirSync, readFileSync, writeFileSync, appendFileSync, unlinkSync, chmodSync, realpathSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, appendFileSync, unlinkSync, chmodSync, realpathSync, rmSync } from "node:fs";
 import { startupPrompt } from "./StartupContext";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
@@ -76,7 +76,6 @@ import { inQuietHours } from "./QuietHours.ts";
 import { isMaterialChange, judgeAgainstTold, readSentTexts, wordOverlap, type ToldVerdict } from "./Told.ts";
 import { parentRunId } from "./Worker.ts";
 import { loadVigilEmit } from "./lib/VigilOptional.ts";
-import { parseClaudeEnvelope } from "./Inference.ts";
 import { withModelSlot } from "./ModelSlots.ts";
 
 const HOME = homedir();
@@ -294,9 +293,30 @@ export function jobTaskFrame(task: string): string {
  */
 export const DEFAULT_JOB_TOOLS = "Read Grep Glob Skill WebSearch";
 
-function resolveClaudeBin(): string {
-  const fallback = join(HOME, ".local", "bin", "claude");
-  return Bun.which("claude") ?? (existsSync(fallback) ? fallback : "claude");
+/** Resolve MyPAI's `omp-call` runner (replacing retired `~/.local/bin/claude`). */
+export function resolveOmpCallBin(env: Record<string, string | undefined> = process.env): string {
+  const override = env.MYPAI_OMP_CALL_BIN?.trim();
+  if (override) return override;
+  const fallback = join(HOME, ".local", "bin", "omp-call");
+  return Bun.which("omp-call") ?? (existsSync(fallback) ? fallback : "omp-call");
+}
+
+/** Resolve local fail-closed `omp` model alias for a scheduled job (`low` -> `tiny`, else `chat`). */
+export function ompModelFor(job: Pick<Job, "effort" | "lane">, env: Record<string, string | undefined> = process.env): string {
+  const rung = job.effort ?? job.lane ?? "low";
+  if (rung === "low") {
+    const haikuOverride = env.LIFEOS_TOOLS_HAIKU_MODEL?.trim();
+    return haikuOverride || "llama.cpp/tiny";
+  }
+  const defaultOverride = env.LIFEOS_TOOLS_MODEL_NAME?.trim();
+  return defaultOverride || "llama.cpp/chat";
+}
+
+/** Map an AgentJob contract to explicit `omp` built-in `--tools=` flags (never granting bare bash on default jobs). */
+export function ompToolFlags(job: Pick<Job, "allow" | "allowedTools">): string[] {
+  if (job.allow) return ["--tools=read,grep,glob,bash,write,edit"];
+  if (job.allowedTools) return [];
+  return ["--tools=read,grep,glob,web_search"];
 }
 
 /**
@@ -420,22 +440,67 @@ export function claudeToolFlags(job: Pick<Job, "allow" | "allowedTools">, root =
 }
 
 /**
- * Judge a finished `claude --print --output-format json` child. Success needs all three: exit 0, no termination
- * signal, and a result object that parses with a string `result` and `is_error` false. Success-shaped JSON on
- * stdout never outweighs a nonzero exit or a kill (exit 124 with is_error:false was accepted).
+ * Parse a finished `omp-call ... -- -p --mode=json` NDJSON transcript (or legacy JSON result envelope).
+ * Success needs exit 0, no termination signal, and a non-error assistant completion.
  */
 export function interpretClaudeRun(code: number | null, signal: NodeJS.Signals | null, out: string, err: string): { ok: boolean; result: string; sessionId?: string; error?: string } {
   const tail = (err.slice(0, 300) || out.slice(0, 300)).trim();
-  if (signal) return { ok: false, result: "", error: `claude terminated by ${signal}${tail ? `: ${tail}` : ""}` };
-  if (code !== 0) return { ok: false, result: "", error: `claude exited ${code ?? "without a code"}${tail ? `: ${tail}` : ""}` };
-  // Shape-tolerant like Inference.ts: a stray stdout line before the envelope, or a stream-event array, never fails a finished run.
-  const j = parseClaudeEnvelope(out);
-  if (!j) return { ok: false, result: "", error: `unparseable claude output: ${tail}` };
-  const o = j as { result?: unknown; is_error?: unknown; session_id?: unknown };
-  if (typeof o.result !== "string" || typeof o.is_error !== "boolean") return { ok: false, result: "", error: `claude result object is missing result or is_error: ${tail}` };
-  const result = o.result.trim();
-  const sessionId = typeof o.session_id === "string" ? o.session_id : undefined;
-  return { ok: !o.is_error, result, sessionId, error: o.is_error ? result.slice(0, 400) : undefined };
+  if (signal) return { ok: false, result: "", error: `omp-call terminated by ${signal}${tail ? `: ${tail}` : ""}` };
+  if (code !== 0) return { ok: false, result: "", error: `omp-call exited ${code ?? "without a code"}${tail ? `: ${tail}` : ""}` };
+
+  let sessionId: string | undefined;
+  let lastAssistantText = "";
+  let foundAssistant = false;
+  let errorMsg: string | undefined;
+  let legacyEnvelope: { result?: unknown; is_error?: unknown; session_id?: unknown } | null = null;
+
+  for (const rawLine of out.split("\n")) {
+    const line = rawLine.trim();
+    if (!line || !line.startsWith("{")) continue;
+    let obj: Record<string, unknown>;
+    try { obj = JSON.parse(line) as Record<string, unknown>; } catch { continue; }
+    if (typeof obj.result === "string" && typeof obj.is_error === "boolean") {
+      legacyEnvelope = obj as { result?: unknown; is_error?: unknown; session_id?: unknown };
+      continue;
+    }
+    const kind = obj.type;
+    if (kind === "session") {
+      const sid = typeof obj.id === "string" ? obj.id : typeof obj.sessionId === "string" ? obj.sessionId : undefined;
+      if (sid) sessionId = sid;
+    } else if (kind === "error") {
+      errorMsg = String(obj.error ?? obj.message ?? "omp error").slice(0, 400);
+    } else if (kind === "message_end" || kind === "turn_end") {
+      const msg = obj.message as Record<string, unknown> | undefined;
+      if (msg && msg.role === "assistant") {
+        const stopReason = typeof msg.stopReason === "string" ? msg.stopReason : "";
+        if (stopReason === "error" || stopReason === "aborted") {
+          errorMsg = String(msg.errorMessage ?? stopReason).slice(0, 400);
+        }
+        const content = msg.content;
+        if (Array.isArray(content)) {
+          const text = content
+            .map((b) => (b && typeof b === "object" && (b as { type?: unknown }).type === "text" ? String((b as { text?: unknown }).text ?? "") : ""))
+            .join("");
+          if (text) {
+            lastAssistantText = text;
+            foundAssistant = true;
+          }
+        } else if (typeof content === "string" && content) {
+          lastAssistantText = content;
+          foundAssistant = true;
+        }
+      }
+    }
+  }
+
+  if (legacyEnvelope) {
+    const result = String(legacyEnvelope.result).trim();
+    const sid = typeof legacyEnvelope.session_id === "string" ? legacyEnvelope.session_id : sessionId;
+    return { ok: !legacyEnvelope.is_error, result, sessionId: sid, error: legacyEnvelope.is_error ? result.slice(0, 400) : undefined };
+  }
+  if (errorMsg) return { ok: false, result: "", sessionId, error: errorMsg };
+  if (!foundAssistant) return { ok: false, result: "", sessionId, error: `unparseable omp-call output: ${tail}` };
+  return { ok: true, result: lastAssistantText.trim(), sessionId };
 }
 
 export async function runDa(job: Job, prompt: string, env: NodeJS.ProcessEnv, timeoutMs: number): Promise<{ ok: boolean; result: string; sessionId?: string; error?: string }> {
@@ -451,25 +516,61 @@ export async function runDa(job: Job, prompt: string, env: NodeJS.ProcessEnv, ti
   // Tell the job its deadline so it can finish or report progress before the runner stops it.
   input = `${deadlineLine(timeoutMs)}\n\n${input}`;
   input = jobTaskFrame(input);
+  const model = ompModelFor(job, env);
+  const promptDir = mkdtempSync(join(tmpdir(), "lifeos-agentjob-prompt-"));
+  const promptFile = join(promptDir, "job-system-prompt.md");
+  writeFileSync(promptFile, jobSystemPrompt(), { encoding: "utf8", mode: 0o600 });
+  chmodSync(promptFile, 0o600);
+  const cleanupPrompt = () => { try { rmSync(promptDir, { recursive: true, force: true }); } catch { /* best-effort */ } };
   const args = [
-    "--print",
-    "--model", claudeModelFor(job),
-    "--output-format", "json",
-    "--setting-sources", "user",
-    ...claudeToolFlags(job, LIFEOS_ROOT, stateDir),
-    "--append-system-prompt", jobSystemPrompt(),
+    "--local",
+    "--ephemeral",
+    "--silent",
+    "--no-lifeos-prompt",
+    "--cwd", ensureJobCwd(),
+    "--model", model,
+    "--append-prompt-file", promptFile,
+    "--",
+    "-p",
+    "--mode=json",
+    ...ompToolFlags(job),
   ];
-  log(job.id, "spawn_env_scrubbed", { scrubbed: ["CLAUDECODE", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"], channel: "headless", model: args[2] });
-  // One machine-wide model slot per claude child (ModelSlots.ts), like every other caller; the deadline starts once it is held.
-  return withModelSlot(`claude ${args[2]}`, () => new Promise((resolve) => {
-    const proc = spawn(resolveClaudeBin(), args, { cwd: ensureJobCwd(), env: modelSpawnEnv(job, env), stdio: ["pipe", "pipe", "pipe"] });
-    let out = "", err = "";
-    const timer = setTimeout(() => { proc.kill("SIGKILL"); log(job.id, "da_timeout", { timeoutMs }); resolve({ ok: false, result: "", error: `timeout after ${timeoutMs}ms` }); }, timeoutMs);
+  log(job.id, "spawn_env_scrubbed", { scrubbed: ["CLAUDECODE", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"], channel: "headless", model });
+  // One machine-wide model slot per omp-call child (ModelSlots.ts), like every other caller; the deadline starts once it is held.
+  return withModelSlot(`omp-call ${model}`, () => new Promise((resolve) => {
+    const spawnEnv = { ...modelSpawnEnv(job, env), OMP_BRIDGE_DISABLE: "0" };
+    const proc = spawn(resolveOmpCallBin(env), args, { cwd: ensureJobCwd(), env: spawnEnv, stdio: ["pipe", "pipe", "pipe"] });
+    let out = "", err = "", settled = false;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    const timer = setTimeout(() => {
+      try { proc.kill("SIGTERM"); } catch { /* already exited */ }
+      killTimer = setTimeout(() => { try { proc.kill("SIGKILL"); } catch { /* already exited */ } }, 3_000);
+      log(job.id, "da_timeout", { timeoutMs });
+      if (!settled) {
+        settled = true;
+        cleanupPrompt();
+        resolve({ ok: false, result: "", error: `timeout after ${timeoutMs}ms` });
+      }
+    }, timeoutMs);
     proc.stdout.on("data", (d) => (out += d));
     proc.stderr.on("data", (d) => (err += d));
+    proc.on("error", (e) => {
+      clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      if (!settled) {
+        settled = true;
+        cleanupPrompt();
+        resolve({ ok: false, result: "", error: `omp-call spawn failed: ${e.message}` });
+      }
+    });
     proc.on("close", (code, signal) => {
       clearTimeout(timer);
-      resolve(interpretClaudeRun(code, signal, out, err));
+      if (killTimer) clearTimeout(killTimer);
+      if (!settled) {
+        settled = true;
+        cleanupPrompt();
+        resolve(interpretClaudeRun(code, signal, out, err));
+      }
     });
     // SRC-6: a job without an allow list skips buildJobPrompt, so the clock rides in front of its prompt.
     proc.stdin.write(input);
