@@ -1,4 +1,4 @@
-"""Tests for desktop hotkey setup (Super+Shift+A -> mypai-attention)."""
+"""Tests for desktop hotkey setup (Super+Shift+Y -> mypai-dropdown --toggle)."""
 
 from __future__ import annotations
 
@@ -10,13 +10,14 @@ from typing import Any
 
 from mypai.desktop.hotkey_setup import (
     DEFAULT_BINDING,
-    DEFAULT_BIOFEEDBACK_ENTRY_PATH,
     DEFAULT_BOARD_ENTRY_PATH,
     DEFAULT_CAPTURE_ENTRY_PATH,
-    DEFAULT_CHAT_ENTRY_PATH,
+    DEFAULT_CHAT_BROWSER_ENTRY_PATH,
     DEFAULT_ENTRY_PATH,
+    DEFAULT_INBOX_DROPDOWN_ENTRY_PATH,
     DEFAULT_NAME,
     DEFAULT_SESSIONS_ENTRY_PATH,
+    DEFAULT_VOICE_LIVE_ENTRY_PATH,
     EXIT_NOT_CONFIGURED_OR_CONFLICT,
     EXIT_OK,
 )
@@ -106,8 +107,8 @@ def _setup_mock_gsettings_env(
     fake_home = tmp_path / "home"
     local_bin = fake_home / ".local" / "bin"
     local_bin.mkdir(parents=True, exist_ok=True)
-    attn_bin = local_bin / "mypai-attention"
-    for name in ("mypai-attention", "mypai-capture", "mypai-ui-open"):
+    dd_bin = local_bin / "mypai-dropdown"
+    for name in ("mypai-dropdown", "mypai-capture", "mypai-ui-open"):
         stub = local_bin / name
         stub.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
         stub.chmod(0o755)
@@ -140,10 +141,10 @@ def _setup_mock_gsettings_env(
     }
     if extra_env:
         env.update(extra_env)
-    return env, state_file, log_file, attn_bin
+    return env, state_file, log_file, dd_bin
 
 
-def test_hotkey_setup_help_mentions_attention_and_status(tmp_path: Path) -> None:
+def test_hotkey_setup_help_mentions_dropdown_and_status(tmp_path: Path) -> None:
     assert HOTKEY_WRAPPER.is_file()
     assert os.access(HOTKEY_WRAPPER, os.X_OK)
     env = {**os.environ, "XDG_DATA_HOME": str(tmp_path / "empty-xdg")}
@@ -160,7 +161,7 @@ def test_hotkey_setup_help_mentions_attention_and_status(tmp_path: Path) -> None
     assert "--status" in proc.stdout
     assert "--dry-run" in proc.stdout
     assert "--only" in proc.stdout
-    assert "Super+Shift+A" in proc.stdout
+    assert "Super+Shift+Y" in proc.stdout
 
 
 def test_hotkey_setup_install_dry_run_status_idempotent_remove(tmp_path: Path) -> None:
@@ -223,17 +224,18 @@ def test_hotkey_setup_install_dry_run_status_idempotent_remove(tmp_path: Path) -
     state = json.loads(state_file.read_text(encoding="utf-8"))
     expected_mypai_paths = [
         DEFAULT_ENTRY_PATH,
-        DEFAULT_CAPTURE_ENTRY_PATH,
+        DEFAULT_INBOX_DROPDOWN_ENTRY_PATH,
+        DEFAULT_CHAT_BROWSER_ENTRY_PATH,
         DEFAULT_BOARD_ENTRY_PATH,
-        DEFAULT_CHAT_ENTRY_PATH,
+        DEFAULT_CAPTURE_ENTRY_PATH,
         DEFAULT_SESSIONS_ENTRY_PATH,
-        DEFAULT_BIOFEEDBACK_ENTRY_PATH,
+        DEFAULT_VOICE_LIVE_ENTRY_PATH,
     ]
     assert state["custom_keybindings"] == [unrelated_path, *expected_mypai_paths]
     assert state["entries"][unrelated_path] == unrelated_entry
     assert state["entries"][DEFAULT_ENTRY_PATH] == {
         "name": DEFAULT_NAME,
-        "command": str(attn_bin),
+        "command": f"{attn_bin} --toggle",
         "binding": DEFAULT_BINDING,
     }
 

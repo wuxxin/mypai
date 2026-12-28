@@ -1832,3 +1832,143 @@ async def test_desktop_bridge_phase21_enriched_presence_and_route_surface(
         assert body["mic_recording"] == {"active": False, "mode": "idle"}
 
     await gw_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_desktop_bridge_dbus_indicator_export_non_pii_and_zero_attention_refs(
+    tmp_path: Path,
+) -> None:
+    """org.mypai.DesktopBridge exports strictly non-PII LED/badge properties & signals."""
+    from mypai.desktop.bridge import (
+        ALLOWED_DBUS_INDICATOR_KEYS,
+        BRIDGE_DBUS_NAME,
+        BRIDGE_DBUS_PATH,
+    )
+
+    # Zero retired mypai-attention / attention_gui module remnants in bridge.py
+    bridge_src = inspect.getsource(bridge_mod)
+    assert "mypai-attention" not in bridge_src
+    assert "mypai.desktop.attention_gui" not in bridge_src
+
+    class _FakeExportBus:
+        def __init__(self) -> None:
+            self.exported: dict[str, Any] = {}
+            self.requested_names: list[str] = []
+            self.released_names: list[str] = []
+
+        def export(self, path: str, iface: Any) -> None:
+            self.exported[path] = iface
+
+        def unexport(self, path: str, iface: Any = None) -> None:
+            del iface
+            self.exported.pop(path, None)
+
+        async def request_name(self, name: str) -> int:
+            self.requested_names.append(name)
+            return 1
+
+        async def release_name(self, name: str) -> int:
+            self.released_names.append(name)
+            return 1
+
+    def _gw_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/attention":
+            return httpx.Response(
+                200,
+                json={
+                    "count": 3,
+                    "urgent_count": 1,
+                    "items": [
+                        {"id": "AP-1", "kind": "approval", "title": "SECRET_APPROVAL_TITLE"},
+                        {"id": "WK-2", "kind": "board_plan", "title": "SECRET_BOARD_TITLE"},
+                        {"id": "AK-3", "kind": "ask", "title": "SECRET_ASK_TITLE"},
+                        {"id": "IN-4", "kind": "inform", "title": "SECRET_INFORM_TITLE"},
+                    ],
+                },
+            )
+        if request.url.path == "/v1/presence":
+            return httpx.Response(
+                200,
+                json={"routing_mode": "desktop", "preferred_channel": "desktop"},
+            )
+        return httpx.Response(200, json={"ok": True})
+
+    gw_client = httpx.AsyncClient(transport=httpx.MockTransport(_gw_handler), base_url="http://gw")
+    export_bus = _FakeExportBus()
+    dbus = FakeDbusBackend()
+    dbus._bus = export_bus
+
+    dropdown_calls: list[tuple[str, str]] = []
+
+    async def _fake_dd(method: str, target: str) -> dict[str, Any]:
+        dropdown_calls.append((method, target))
+        return {"ok": True}
+
+    svc = DesktopBridgeService(
+        gateway_url="http://gw",
+        desktop_bridge_token="tok-bridge-secret",
+        dbus_backend=dbus,
+        dropdown_caller=_fake_dd,
+        http_client=gw_client,
+        attachments_dir=tmp_path / "att",
+        enable_tray=False,
+        enable_shortcuts=False,
+        presence_refresh_interval_seconds=0.0,
+    )
+    await svc.start()
+
+    assert BRIDGE_DBUS_PATH in export_bus.exported
+    assert BRIDGE_DBUS_NAME in export_bus.requested_names
+    iface = export_bus.exported[BRIDGE_DBUS_PATH]
+
+    await svc.refresh_tray_from_gateway()
+    # Properties reflect exact non-PII counts & Rose urgent priority
+    assert iface.ApCount == 2
+    assert iface.AkCount == 1
+    assert iface.InCount == 1
+    assert iface.UrgentCount == 1
+    assert iface.LedColor == "rose"
+    assert iface.RoutingMode == "desktop"
+    assert iface.MicMode == "idle"
+
+    # Indigo overrides Rose when mic recording is active
+    svc.set_mic_recording_mode("live_voice")
+    assert iface.LedColor == "indigo"
+    assert iface.MicMode == "live_voice"
+
+    # Emerald when working and no pending/urgent/mic
+    svc.set_mic_recording_mode("idle")
+    svc.tray.update_state(attention_count=0, urgent_count=0, ap_count=0, ak_count=0, in_count=0)
+    svc.set_working_state(True)
+    assert iface.LedColor == "emerald"
+    assert iface.Working is True
+
+    # GetIndicatorState returns strictly allowlisted non-PII variants & marshals cleanly over D-Bus
+    from dbus_fast._private.marshaller import Marshaller
+    from dbus_fast.service import ServiceInterface
+
+    methods = {m.name: m for m in ServiceInterface._get_methods(iface)}
+    state_variants = methods["GetIndicatorState"].fn(iface)
+    assert len(Marshaller("a{sv}", [state_variants]).marshall()) > 0
+    assert set(state_variants.keys()).issubset(ALLOWED_DBUS_INDICATOR_KEYS)
+    serialized = json.dumps({k: v.value for k, v in state_variants.items()})
+    for secret in (
+        "SECRET_APPROVAL_TITLE",
+        "SECRET_BOARD_TITLE",
+        "SECRET_ASK_TITLE",
+        "SECRET_INFORM_TITLE",
+        "tok-bridge-secret",
+    ):
+        assert secret not in serialized
+
+    # D-Bus action dispatch calls dropdown controller cleanly
+    assert methods["ToggleDropdown"].fn(iface) is True
+    assert methods["ShowDropdown"].fn(iface, "inbox") is True
+    await asyncio.sleep(0.02)
+    assert ("Toggle", "") in dropdown_calls
+    assert ("Show", "inbox") in dropdown_calls
+
+    await svc.stop()
+    assert BRIDGE_DBUS_PATH not in export_bus.exported
+    assert BRIDGE_DBUS_NAME in export_bus.released_names
+    await gw_client.aclose()

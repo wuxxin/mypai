@@ -3,29 +3,19 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
-import json
 import os
 import stat
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any
 
 import httpx
 import pytest
 from dbus_fast import MessageFlag, MessageType, Variant
 from dbus_fast._private.marshaller import Marshaller
 
-from mypai.desktop import attention_gui as ag_mod
 from mypai.desktop import dictation as dict_mod
 from mypai.desktop import hotkey_setup as hs_mod
-from mypai.desktop.attention_gui import (
-    AttentionController,
-    AttentionError,
-    extract_item_ui_surface,
-    format_routing_pill_label,
-    item_symbolic_icon,
-)
 from mypai.desktop.dictation import (
     EVDEV_KEY_LEFTCTRL,
     EVDEV_KEY_V,
@@ -49,12 +39,13 @@ from mypai.desktop.dictation import (
     parse_wpctl_muted,
 )
 from mypai.desktop.hotkey_setup import (
-    DEFAULT_BINDING,
-    DEFAULT_BIOFEEDBACK_BINDING,
     DEFAULT_BOARD_BINDING,
     DEFAULT_CAPTURE_BINDING,
-    DEFAULT_CHAT_BINDING,
+    DEFAULT_CHAT_BROWSER_BINDING,
+    DEFAULT_CHAT_DROPDOWN_BINDING,
+    DEFAULT_INBOX_DROPDOWN_BINDING,
     DEFAULT_SESSIONS_BINDING,
+    DEFAULT_VOICE_LIVE_BINDING,
     check_hotkeys,
     default_hotkey_specs,
     install_hotkeys,
@@ -63,28 +54,31 @@ from mypai.desktop.hotkey_setup import (
 from mypai.desktop.shortcuts import (
     LOCKED_SHORTCUTS,
     PORTAL_GLOBAL_SHORTCUTS_INTERFACE,
-    SHORTCUT_ID_ATTENTION,
-    SHORTCUT_ID_BIOFEEDBACK,
     SHORTCUT_ID_BOARD,
     SHORTCUT_ID_CAPTURE,
-    SHORTCUT_ID_CHAT,
+    SHORTCUT_ID_CHAT_BROWSER,
+    SHORTCUT_ID_CHAT_DROPDOWN,
     SHORTCUT_ID_DICTATION,
+    SHORTCUT_ID_INBOX_DROPDOWN,
     SHORTCUT_ID_SESSIONS,
+    SHORTCUT_ID_VOICE_LIVE,
+    SHORTCUT_ID_VOICE_NOTE,
     GlobalShortcutsManager,
 )
 from mypai.desktop.tray import (
     DBUS_INTERFACE,
     DBUSMENU_OBJECT_PATH,
-    MENU_ID_ATTENTION,
     MENU_ID_BOARD,
     MENU_ID_CAPTURE,
-    MENU_ID_CHAT,
     MENU_ID_DICTATE,
+    MENU_ID_DROPDOWN,
+    MENU_ID_INBOX,
     MENU_ID_ROOT,
     MENU_ID_ROUTING_AUTO,
     MENU_ID_ROUTING_DESKTOP,
     MENU_ID_ROUTING_DND,
     MENU_ID_ROUTING_MOBILE,
+    MENU_ID_VOICE_LIVE,
     MENU_ID_WEBUI,
     SNI_OBJECT_PATH,
     SNI_WATCHER_BUS_NAME,
@@ -103,7 +97,6 @@ from mypai.gateway.formatting import (
     resolve_desktop_icon,
     strip_desktop_inference_lines,
 )
-from mypai.gateway.schemas import AttentionItemResponse
 
 
 def test_formatting_strips_inference_model_label_from_gnome_notifications() -> None:
@@ -225,7 +218,7 @@ async def test_sni_tray_states_menu_marshalling_actions_and_graceful_watcher_abs
         == "recording"
     )
 
-    # 2. Menu structure matches wireframe 06 with strictly non-PII counts
+    # 2. Menu structure points cleanly to mypai-dropdown / WebUI with strictly non-PII counts
     state = TrayState(
         attention_count=3,
         urgent_count=1,
@@ -235,23 +228,26 @@ async def test_sni_tray_states_menu_marshalling_actions_and_graceful_watcher_abs
     )
     items = build_menu_items(state)
     by_id = dict(items)
-    assert by_id[MENU_ID_ATTENTION]["label"] == "Attention Queue (3)"
+    assert by_id[MENU_ID_DROPDOWN]["label"] == "Unified Chat (Super+Shift+Y)"
+    assert by_id[MENU_ID_INBOX]["label"] == "Approvals & Inbox (3)"
     assert by_id[MENU_ID_BOARD]["label"] == "Work Board"
-    assert by_id[MENU_ID_CHAT]["label"] == "Principal Chat"
     assert by_id[MENU_ID_CAPTURE]["label"] == "Screen Capture"
     assert by_id[MENU_ID_ROUTING_AUTO]["toggle-type"] == "radio"
     assert by_id[MENU_ID_ROUTING_AUTO]["toggle-state"] == 1
     assert by_id[MENU_ID_ROUTING_DESKTOP]["toggle-state"] == 0
     assert by_id[MENU_ID_ROUTING_MOBILE]["toggle-state"] == 0
     assert by_id[MENU_ID_ROUTING_DND]["toggle-state"] == 0
-    assert by_id[MENU_ID_WEBUI]["label"] == "Open WebUI"
+    assert by_id[MENU_ID_WEBUI]["label"] == "Open Full Browser"
     assert by_id[MENU_ID_DICTATE]["label"] == "Dictate (Ctrl+Alt+Space)"
+    assert by_id[MENU_ID_VOICE_LIVE]["label"] == "Live Voice Chat (Super+Shift+C)"
     assert "3 open (1 urgent)" in format_tooltip_subtitle(state)
 
     # 3. Real dbus-fast ServiceInterface export, introspection, wire marshaling & menu dispatch
     events: list[tuple[str, Any]] = []
     callbacks = TrayCallbacks(
-        on_open_attention=lambda: _record(events, ("attention", None)),
+        on_toggle_dropdown=lambda: _record(events, ("dropdown", None)),
+        on_open_inbox_dropdown=lambda: _record(events, ("inbox", None)),
+        on_open_voice_live=lambda: _record(events, ("voice_live", None)),
         on_open_webui=lambda p: _record(events, ("webui", p)),
         on_capture_screen=lambda: _record(events, ("capture", None)),
         on_set_routing_mode=lambda m: _record(events, ("routing", m)),
@@ -275,26 +271,28 @@ async def test_sni_tray_states_menu_marshalling_actions_and_graceful_watcher_abs
 
     # Click every menu item
     for item_id in (
-        MENU_ID_ATTENTION,
+        MENU_ID_DROPDOWN,
+        MENU_ID_INBOX,
         MENU_ID_BOARD,
-        MENU_ID_CHAT,
         MENU_ID_CAPTURE,
         MENU_ID_ROUTING_MOBILE,
         MENU_ID_ROUTING_DND,
         MENU_ID_WEBUI,
         MENU_ID_DICTATE,
+        MENU_ID_VOICE_LIVE,
     ):
         assert await tray.handle_menu_click(item_id) is True
 
     assert events == [
-        ("attention", None),
+        ("dropdown", None),
+        ("inbox", None),
         ("webui", "/ui#/board"),
-        ("webui", "/ui#/chat"),
         ("capture", None),
         ("routing", "mobile"),
         ("routing", "dnd"),
-        ("webui", "/ui"),
+        ("webui", "/ui#/chat"),
         ("dictate", None),
+        ("voice_live", None),
     ]
     await tray.stop()
     assert SNI_OBJECT_PATH not in bus.exported
@@ -472,24 +470,28 @@ class _FakePortalBus:
 
 @pytest.mark.asyncio
 async def test_global_shortcuts_locked_qwertz_map_bind_dispatch_and_teardown() -> None:
-    # 1. Verify exact locked QWERTZ shortcut map (zero Q risk; Super+Shift+Y promoted for Bio-Feedback)
+    # 1. Verify exact locked Phase 21 QWERTZ shortcut map (zero Q risk)
     by_id = {s.shortcut_id: s for s in LOCKED_SHORTCUTS}
     assert set(by_id.keys()) == {
-        SHORTCUT_ID_ATTENTION,
-        SHORTCUT_ID_CAPTURE,
+        SHORTCUT_ID_CHAT_DROPDOWN,
+        SHORTCUT_ID_INBOX_DROPDOWN,
+        SHORTCUT_ID_CHAT_BROWSER,
         SHORTCUT_ID_BOARD,
-        SHORTCUT_ID_CHAT,
+        SHORTCUT_ID_CAPTURE,
         SHORTCUT_ID_SESSIONS,
-        SHORTCUT_ID_BIOFEEDBACK,
         SHORTCUT_ID_DICTATION,
+        SHORTCUT_ID_VOICE_NOTE,
+        SHORTCUT_ID_VOICE_LIVE,
     }
-    assert by_id[SHORTCUT_ID_ATTENTION].preferred_trigger == "LOGO+SHIFT+a"
-    assert by_id[SHORTCUT_ID_CAPTURE].preferred_trigger == "LOGO+SHIFT+s"
+    assert by_id[SHORTCUT_ID_CHAT_DROPDOWN].preferred_trigger == "LOGO+SHIFT+y"
+    assert by_id[SHORTCUT_ID_INBOX_DROPDOWN].preferred_trigger == "LOGO+SHIFT+a"
+    assert by_id[SHORTCUT_ID_CHAT_BROWSER].preferred_trigger == "LOGO+SHIFT+d"
     assert by_id[SHORTCUT_ID_BOARD].preferred_trigger == "LOGO+SHIFT+w"
-    assert by_id[SHORTCUT_ID_CHAT].preferred_trigger == "LOGO+SHIFT+d"
+    assert by_id[SHORTCUT_ID_CAPTURE].preferred_trigger == "LOGO+SHIFT+s"
     assert by_id[SHORTCUT_ID_SESSIONS].preferred_trigger == "LOGO+SHIFT+x"
-    assert by_id[SHORTCUT_ID_BIOFEEDBACK].preferred_trigger == "LOGO+SHIFT+y"
     assert by_id[SHORTCUT_ID_DICTATION].preferred_trigger == "CTRL+ALT+space"
+    assert by_id[SHORTCUT_ID_VOICE_NOTE].preferred_trigger == "LOGO+SHIFT+e"
+    assert by_id[SHORTCUT_ID_VOICE_LIVE].preferred_trigger == "LOGO+SHIFT+c"
 
     triggers_lower = {s.preferred_trigger.lower() for s in LOCKED_SHORTCUTS}
     assert not any(t.endswith("+q") for t in triggers_lower)
@@ -541,12 +543,13 @@ def test_hotkey_setup_left_hand_qwertz_specs_and_no_mood_remnants(
     monkeypatch.setenv("HOME", str(tmp_path))
     specs = default_hotkey_specs()
     assert [(s.slot, s.binding) for s in specs] == [
-        ("attention", DEFAULT_BINDING),
-        ("capture", DEFAULT_CAPTURE_BINDING),
+        ("chat-dropdown", DEFAULT_CHAT_DROPDOWN_BINDING),
+        ("inbox-dropdown", DEFAULT_INBOX_DROPDOWN_BINDING),
+        ("chat-browser", DEFAULT_CHAT_BROWSER_BINDING),
         ("board", DEFAULT_BOARD_BINDING),
-        ("chat", DEFAULT_CHAT_BINDING),
+        ("capture", DEFAULT_CAPTURE_BINDING),
         ("sessions", DEFAULT_SESSIONS_BINDING),
-        ("biofeedback", DEFAULT_BIOFEEDBACK_BINDING),
+        ("voice-live", DEFAULT_VOICE_LIVE_BINDING),
     ]
     assert not any("mood" in s.slot.lower() or "mood" in s.entry_path.lower() for s in specs)
     assert not any(s.binding.lower().endswith("q") for s in specs)
@@ -587,7 +590,7 @@ def test_hotkey_setup_left_hand_qwertz_specs_and_no_mood_remnants(
     which_fn = lambda n: "/usr/bin/gsettings" if n == "gsettings" else None  # noqa: E731
     res_inst = install_hotkeys(specs, runner=_fake_gsettings, which=which_fn)
     assert all(r.ok and r.installed for r in res_inst)
-    assert len(paths) == 6
+    assert len(paths) == 7
 
     res_chk = check_hotkeys(specs, runner=_fake_gsettings, which=which_fn)
     assert all(r.ok and r.installed for r in res_chk)
@@ -1057,94 +1060,3 @@ async def test_dictation_cancellation_cleanup_during_stop_wait_and_start_rollbac
     assert ctrl_cancel_spawn.recording is False
     assert spawn_rollback_events == ["mute", "restore"]
     assert list(runtime_dir.glob("*.wav")) == []
-
-
-def test_attention_gui_routing_pill_inline_a2ui_and_zero_mood_artifacts() -> None:
-    """Verify GTK4 AttentionController 4-mode routing, symbolic icons, inline A2UI, and zero Mood code."""
-    recorded: list[tuple[str, str, dict[str, Any] | None]] = []
-
-    def _handler(req: httpx.Request) -> httpx.Response:
-        body = json.loads(req.content.decode("utf-8")) if req.content else None
-        recorded.append((req.method, req.url.path, body))
-        if req.url.path == "/v1/presence":
-            return httpx.Response(
-                200, json={"routing_mode": "auto", "preferred_channel": "desktop"}
-            )
-        if req.url.path == "/v1/presence/routing":
-            return httpx.Response(
-                200,
-                json={
-                    "routing_mode": (body or {}).get("mode", "auto"),
-                    "preferred_channel": "messenger",
-                },
-            )
-        return httpx.Response(200, json={"ok": True})
-
-    client = httpx.Client(transport=httpx.MockTransport(_handler), base_url="http://gateway")
-    ctrl = AttentionController(gateway_url="http://gateway", token="cb-tok", http_client=client)
-
-    pres = ctrl.fetch_presence()
-    assert pres["routing_mode"] == "auto"
-
-    res = ctrl.set_routing_mode("mobile")
-    assert res["routing_mode"] == "mobile"
-    assert ("POST", "/v1/presence/routing", {"mode": "mobile"}) in recorded
-
-    with pytest.raises(AttentionError):
-        ctrl.set_routing_mode(cast(Any, "invalid"))
-
-    ctrl.answer_ask("AK-99", answer="ok", form_answers={"energy": "4", "slept_well": True})
-    assert (
-        "POST",
-        "/v1/asks/AK-99/answer",
-        {
-            "selected_options": [],
-            "answer": "ok",
-            "resolved_by": "desktop",
-            "form_answers": {"energy": "4", "slept_well": True},
-        },
-    ) in recorded
-
-    # Routing pill formatting matches wireframe 06
-    assert format_routing_pill_label("auto", "desktop") == "Auto · Desktop"
-    assert format_routing_pill_label("auto", "messenger") == "Auto · Mobile"
-    assert format_routing_pill_label("desktop") == "Desktop"
-    assert format_routing_pill_label("mobile") == "Mobile"
-    assert format_routing_pill_label("dnd") == "DND"
-
-    # Symbolic icons + inline A2UI extraction (Phase 19 Bio-Feedback ready)
-    item = AttentionItemResponse(
-        id="AK-bio1",
-        short_id="AK-bio1",
-        kind="ask",
-        urgency="normal",
-        title="Morning Check-In",
-        metadata={
-            "ui_surface": {
-                "version": "a2ui/0.8",
-                "surface_id": "bio-morning-1",
-                "components": [
-                    {
-                        "type": "choice_group",
-                        "id": "energy",
-                        "label": "Energy",
-                        "options": ["low", "medium", "high"],
-                        "default": "medium",
-                    },
-                    {"type": "toggle", "id": "rested", "label": "Well rested", "default": True},
-                ],
-                "actions": [{"id": "submit", "label": "Save", "style": "primary"}],
-            }
-        },
-    )
-    assert item_symbolic_icon(item) == "dialog-question-symbolic"
-    surf = extract_item_ui_surface(item)
-    assert surf is not None
-    assert surf.surface_id == "bio-morning-1"
-
-    # Zero leftover Mood tab or --mood CLI flag in attention_gui.py
-    src = inspect.getsource(ag_mod)
-    assert "--mood" not in src
-    assert "MoodView" not in src
-    assert "fetch_mood" not in src
-    client.close()

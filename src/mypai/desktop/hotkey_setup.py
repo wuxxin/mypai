@@ -5,16 +5,18 @@ Idempotently registers MyPAI GNOME custom shortcuts inside
 using ``gsettings`` as a scripted fallback when XDG ``GlobalShortcuts`` portal
 binding is unavailable or declined, without clobbering existing user shortcuts:
 
-- ``Super+Shift+A`` (``<Super><Shift>a``) -> ``~/.local/bin/mypai-attention``
-- ``Super+Shift+S`` (``<Super><Shift>s``) -> ``~/.local/bin/mypai-capture``
-- ``Super+Shift+W`` (``<Super><Shift>w``) -> ``~/.local/bin/mypai-ui-open /ui#/board``
+- ``Super+Shift+Y`` (``<Super><Shift>y``) -> ``~/.local/bin/mypai-dropdown --toggle``
+- ``Super+Shift+A`` (``<Super><Shift>a``) -> ``~/.local/bin/mypai-dropdown --show inbox``
 - ``Super+Shift+D`` (``<Super><Shift>d``) -> ``~/.local/bin/mypai-ui-open /ui#/chat``
+- ``Super+Shift+W`` (``<Super><Shift>w``) -> ``~/.local/bin/mypai-ui-open /ui#/board``
+- ``Super+Shift+S`` (``<Super><Shift>s``) -> ``~/.local/bin/mypai-capture``
 - ``Super+Shift+X`` (``<Super><Shift>x``) -> ``~/.local/bin/mypai-ui-open /ui#/sessions``
-- ``Super+Shift+Y`` (``<Super><Shift>y``) -> ``~/.local/bin/mypai-attention --biofeedback``
+- ``Super+Shift+C`` (``<Super><Shift>c``) -> ``~/.local/bin/mypai-dropdown --voice-live``
 
-Note: ``Ctrl+Alt+Space`` voice dictation is bound exclusively inside
-``mypai-desktop-bridge`` via XDG ``GlobalShortcuts`` (never exposed as a shell
-CLI or over ``desktop-bridge.sock``), and ``Q`` is never bound (zero close risk).
+Note: ``Ctrl+Alt+Space`` (dictation) and ``Super+Shift+E`` (inbound voice note)
+are bound exclusively inside ``mypai-desktop-bridge`` via XDG ``GlobalShortcuts``
+(never exposed as shell CLIs or over ``desktop-bridge.sock``), and ``Q`` is
+never bound (zero close risk).
 """
 
 from __future__ import annotations
@@ -36,17 +38,27 @@ MEDIA_KEYS_SCHEMA = "org.gnome.settings-daemon.plugins.media-keys"
 CUSTOM_KEYBINDING_SCHEMA = "org.gnome.settings-daemon.plugins.media-keys.custom-keybinding"
 CUSTOM_KEYBINDINGS_KEY = "custom-keybindings"
 
-DEFAULT_ENTRY_PATH = (
-    "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/mypai-attention/"
+DEFAULT_CHAT_DROPDOWN_ENTRY_PATH = (
+    "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/mypai-chat-dropdown/"
 )
-DEFAULT_NAME = "MyPAI Quick Attention"
-DEFAULT_BINDING = "<Super><Shift>a"
+DEFAULT_CHAT_DROPDOWN_NAME = "MyPAI Toggle Quake Unified Chat"
+DEFAULT_CHAT_DROPDOWN_BINDING = "<Super><Shift>y"
 
-DEFAULT_CAPTURE_ENTRY_PATH = (
-    "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/mypai-capture/"
+DEFAULT_ENTRY_PATH = DEFAULT_CHAT_DROPDOWN_ENTRY_PATH
+DEFAULT_NAME = DEFAULT_CHAT_DROPDOWN_NAME
+DEFAULT_BINDING = DEFAULT_CHAT_DROPDOWN_BINDING
+
+DEFAULT_INBOX_DROPDOWN_ENTRY_PATH = (
+    "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/mypai-inbox-dropdown/"
 )
-DEFAULT_CAPTURE_NAME = "MyPAI Screen Capture"
-DEFAULT_CAPTURE_BINDING = "<Super><Shift>s"
+DEFAULT_INBOX_DROPDOWN_NAME = "MyPAI Approvals & Actionable Inbox"
+DEFAULT_INBOX_DROPDOWN_BINDING = "<Super><Shift>a"
+
+DEFAULT_CHAT_BROWSER_ENTRY_PATH = (
+    "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/mypai-chat-browser/"
+)
+DEFAULT_CHAT_BROWSER_NAME = "MyPAI Unified Chat (Browser)"
+DEFAULT_CHAT_BROWSER_BINDING = "<Super><Shift>d"
 
 DEFAULT_BOARD_ENTRY_PATH = (
     "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/mypai-board/"
@@ -54,11 +66,11 @@ DEFAULT_BOARD_ENTRY_PATH = (
 DEFAULT_BOARD_NAME = "MyPAI Work Board"
 DEFAULT_BOARD_BINDING = "<Super><Shift>w"
 
-DEFAULT_CHAT_ENTRY_PATH = (
-    "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/mypai-chat/"
+DEFAULT_CAPTURE_ENTRY_PATH = (
+    "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/mypai-capture/"
 )
-DEFAULT_CHAT_NAME = "MyPAI Principal Chat"
-DEFAULT_CHAT_BINDING = "<Super><Shift>d"
+DEFAULT_CAPTURE_NAME = "MyPAI Screen Capture"
+DEFAULT_CAPTURE_BINDING = "<Super><Shift>s"
 
 DEFAULT_SESSIONS_ENTRY_PATH = (
     "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/mypai-sessions/"
@@ -66,18 +78,19 @@ DEFAULT_SESSIONS_ENTRY_PATH = (
 DEFAULT_SESSIONS_NAME = "MyPAI Sessions & Telemetry"
 DEFAULT_SESSIONS_BINDING = "<Super><Shift>x"
 
-DEFAULT_BIOFEEDBACK_ENTRY_PATH = (
-    "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/mypai-biofeedback/"
+DEFAULT_VOICE_LIVE_ENTRY_PATH = (
+    "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/mypai-voice-live/"
 )
-DEFAULT_BIOFEEDBACK_NAME = "MyPAI (Bio)-Feedback Check-In"
-DEFAULT_BIOFEEDBACK_BINDING = "<Super><Shift>y"
+DEFAULT_VOICE_LIVE_NAME = "MyPAI Live Voice Chat & Coaching"
+DEFAULT_VOICE_LIVE_BINDING = "<Super><Shift>c"
 
-ENV_ATTENTION_HOTKEY = "MYPAI_ATTENTION_HOTKEY"
-ENV_CAPTURE_HOTKEY = "MYPAI_CAPTURE_HOTKEY"
+ENV_CHAT_DROPDOWN_HOTKEY = "MYPAI_CHAT_DROPDOWN_HOTKEY"
+ENV_INBOX_DROPDOWN_HOTKEY = "MYPAI_INBOX_DROPDOWN_HOTKEY"
+ENV_CHAT_BROWSER_HOTKEY = "MYPAI_CHAT_BROWSER_HOTKEY"
 ENV_BOARD_HOTKEY = "MYPAI_BOARD_HOTKEY"
-ENV_CHAT_HOTKEY = "MYPAI_CHAT_HOTKEY"
+ENV_CAPTURE_HOTKEY = "MYPAI_CAPTURE_HOTKEY"
 ENV_SESSIONS_HOTKEY = "MYPAI_SESSIONS_HOTKEY"
-ENV_BIOFEEDBACK_HOTKEY = "MYPAI_BIOFEEDBACK_HOTKEY"
+ENV_VOICE_LIVE_HOTKEY = "MYPAI_VOICE_LIVE_HOTKEY"
 
 EXIT_OK = 0
 EXIT_NOT_CONFIGURED_OR_CONFLICT = 1
@@ -87,29 +100,36 @@ __all__ = [
     "CUSTOM_KEYBINDINGS_KEY",
     "CUSTOM_KEYBINDING_SCHEMA",
     "DEFAULT_BINDING",
-    "DEFAULT_BIOFEEDBACK_BINDING",
-    "DEFAULT_BIOFEEDBACK_ENTRY_PATH",
-    "DEFAULT_BIOFEEDBACK_NAME",
     "DEFAULT_BOARD_BINDING",
     "DEFAULT_BOARD_ENTRY_PATH",
     "DEFAULT_BOARD_NAME",
     "DEFAULT_CAPTURE_BINDING",
     "DEFAULT_CAPTURE_ENTRY_PATH",
     "DEFAULT_CAPTURE_NAME",
-    "DEFAULT_CHAT_BINDING",
-    "DEFAULT_CHAT_ENTRY_PATH",
-    "DEFAULT_CHAT_NAME",
+    "DEFAULT_CHAT_BROWSER_BINDING",
+    "DEFAULT_CHAT_BROWSER_ENTRY_PATH",
+    "DEFAULT_CHAT_BROWSER_NAME",
+    "DEFAULT_CHAT_DROPDOWN_BINDING",
+    "DEFAULT_CHAT_DROPDOWN_ENTRY_PATH",
+    "DEFAULT_CHAT_DROPDOWN_NAME",
     "DEFAULT_ENTRY_PATH",
+    "DEFAULT_INBOX_DROPDOWN_BINDING",
+    "DEFAULT_INBOX_DROPDOWN_ENTRY_PATH",
+    "DEFAULT_INBOX_DROPDOWN_NAME",
     "DEFAULT_NAME",
     "DEFAULT_SESSIONS_BINDING",
     "DEFAULT_SESSIONS_ENTRY_PATH",
     "DEFAULT_SESSIONS_NAME",
-    "ENV_ATTENTION_HOTKEY",
-    "ENV_BIOFEEDBACK_HOTKEY",
+    "DEFAULT_VOICE_LIVE_BINDING",
+    "DEFAULT_VOICE_LIVE_ENTRY_PATH",
+    "DEFAULT_VOICE_LIVE_NAME",
     "ENV_BOARD_HOTKEY",
     "ENV_CAPTURE_HOTKEY",
-    "ENV_CHAT_HOTKEY",
+    "ENV_CHAT_BROWSER_HOTKEY",
+    "ENV_CHAT_DROPDOWN_HOTKEY",
+    "ENV_INBOX_DROPDOWN_HOTKEY",
     "ENV_SESSIONS_HOTKEY",
+    "ENV_VOICE_LIVE_HOTKEY",
     "EXIT_ENV_ERROR",
     "EXIT_NOT_CONFIGURED_OR_CONFLICT",
     "EXIT_OK",
@@ -120,9 +140,8 @@ __all__ = [
     "build_arg_parser",
     "check_hotkey",
     "check_hotkeys",
-    "default_attention_command",
-    "default_biofeedback_command",
     "default_capture_command",
+    "default_dropdown_command",
     "default_hotkey_specs",
     "default_ui_open_command",
     "format_gvariant_str",
@@ -172,19 +191,16 @@ class HotkeyStatus:
     dry_run: bool = False
 
 
-def default_attention_command() -> str:
-    """Return the canonical host path for ``mypai-attention``."""
-    return str(Path.home() / ".local" / "bin" / "mypai-attention")
+def default_dropdown_command(action_args: str = "--toggle") -> str:
+    """Return the canonical host command for ``mypai-dropdown``."""
+    base = str(Path.home() / ".local" / "bin" / "mypai-dropdown")
+    clean = action_args.strip()
+    return f"{base} {clean}" if clean else base
 
 
 def default_capture_command() -> str:
     """Return the canonical host path for ``mypai-capture``."""
     return str(Path.home() / ".local" / "bin" / "mypai-capture")
-
-
-def default_biofeedback_command() -> str:
-    """Return the canonical host command triggering on-demand (Bio)-Feedback check-in."""
-    return f"{default_attention_command()} --biofeedback"
 
 
 def default_ui_open_command(hash_route: str = "") -> str:
@@ -217,87 +233,105 @@ def _command_executable_exists(command: str) -> bool:
 
 def default_hotkey_specs(
     *,
-    attention_binding: str | None = None,
-    attention_command: str | None = None,
-    attention_name: str = DEFAULT_NAME,
-    attention_path: str = DEFAULT_ENTRY_PATH,
-    capture_binding: str | None = None,
-    capture_command: str | None = None,
+    chat_dropdown_binding: str | None = None,
+    chat_dropdown_command: str | None = None,
+    chat_dropdown_name: str = DEFAULT_CHAT_DROPDOWN_NAME,
+    chat_dropdown_path: str = DEFAULT_CHAT_DROPDOWN_ENTRY_PATH,
+    inbox_dropdown_binding: str | None = None,
+    inbox_dropdown_command: str | None = None,
+    chat_browser_binding: str | None = None,
+    chat_browser_command: str | None = None,
     board_binding: str | None = None,
     board_command: str | None = None,
-    chat_binding: str | None = None,
-    chat_command: str | None = None,
+    capture_binding: str | None = None,
+    capture_command: str | None = None,
     sessions_binding: str | None = None,
     sessions_command: str | None = None,
-    biofeedback_binding: str | None = None,
-    biofeedback_command: str | None = None,
+    voice_live_binding: str | None = None,
+    voice_live_command: str | None = None,
 ) -> list[HotkeySpec]:
     """Build the canonical locked left-hand German QWERTZ MyPAI GNOME custom shortcut specs."""
-    eff_att_binding = (
-        attention_binding or os.environ.get(ENV_ATTENTION_HOTKEY, "").strip() or DEFAULT_BINDING
+    eff_chat_dd = (
+        chat_dropdown_binding
+        or os.environ.get(ENV_CHAT_DROPDOWN_HOTKEY, "").strip()
+        or DEFAULT_CHAT_DROPDOWN_BINDING
     ).strip()
-    eff_cap_binding = (
-        capture_binding or os.environ.get(ENV_CAPTURE_HOTKEY, "").strip() or DEFAULT_CAPTURE_BINDING
+    eff_inbox_dd = (
+        inbox_dropdown_binding
+        or os.environ.get(ENV_INBOX_DROPDOWN_HOTKEY, "").strip()
+        or DEFAULT_INBOX_DROPDOWN_BINDING
     ).strip()
-    eff_board_binding = (
+    eff_chat_br = (
+        chat_browser_binding
+        or os.environ.get(ENV_CHAT_BROWSER_HOTKEY, "").strip()
+        or DEFAULT_CHAT_BROWSER_BINDING
+    ).strip()
+    eff_board = (
         board_binding or os.environ.get(ENV_BOARD_HOTKEY, "").strip() or DEFAULT_BOARD_BINDING
     ).strip()
-    eff_chat_binding = (
-        chat_binding or os.environ.get(ENV_CHAT_HOTKEY, "").strip() or DEFAULT_CHAT_BINDING
+    eff_capture = (
+        capture_binding or os.environ.get(ENV_CAPTURE_HOTKEY, "").strip() or DEFAULT_CAPTURE_BINDING
     ).strip()
-    eff_sessions_binding = (
+    eff_sessions = (
         sessions_binding
         or os.environ.get(ENV_SESSIONS_HOTKEY, "").strip()
         or DEFAULT_SESSIONS_BINDING
     ).strip()
-    eff_bio_binding = (
-        biofeedback_binding
-        or os.environ.get(ENV_BIOFEEDBACK_HOTKEY, "").strip()
-        or DEFAULT_BIOFEEDBACK_BINDING
+    eff_voice_live = (
+        voice_live_binding
+        or os.environ.get(ENV_VOICE_LIVE_HOTKEY, "").strip()
+        or DEFAULT_VOICE_LIVE_BINDING
     ).strip()
 
     return [
         HotkeySpec(
-            slot="attention",
-            entry_path=attention_path,
-            name=attention_name,
-            binding=eff_att_binding,
-            command=(attention_command or default_attention_command()).strip(),
+            slot="chat-dropdown",
+            entry_path=chat_dropdown_path,
+            name=chat_dropdown_name,
+            binding=eff_chat_dd,
+            command=(chat_dropdown_command or default_dropdown_command("--toggle")).strip(),
         ),
         HotkeySpec(
-            slot="capture",
-            entry_path=DEFAULT_CAPTURE_ENTRY_PATH,
-            name=DEFAULT_CAPTURE_NAME,
-            binding=eff_cap_binding,
-            command=(capture_command or default_capture_command()).strip(),
+            slot="inbox-dropdown",
+            entry_path=DEFAULT_INBOX_DROPDOWN_ENTRY_PATH,
+            name=DEFAULT_INBOX_DROPDOWN_NAME,
+            binding=eff_inbox_dd,
+            command=(inbox_dropdown_command or default_dropdown_command("--show inbox")).strip(),
+        ),
+        HotkeySpec(
+            slot="chat-browser",
+            entry_path=DEFAULT_CHAT_BROWSER_ENTRY_PATH,
+            name=DEFAULT_CHAT_BROWSER_NAME,
+            binding=eff_chat_br,
+            command=(chat_browser_command or default_ui_open_command("/ui#/chat")).strip(),
         ),
         HotkeySpec(
             slot="board",
             entry_path=DEFAULT_BOARD_ENTRY_PATH,
             name=DEFAULT_BOARD_NAME,
-            binding=eff_board_binding,
+            binding=eff_board,
             command=(board_command or default_ui_open_command("/ui#/board")).strip(),
         ),
         HotkeySpec(
-            slot="chat",
-            entry_path=DEFAULT_CHAT_ENTRY_PATH,
-            name=DEFAULT_CHAT_NAME,
-            binding=eff_chat_binding,
-            command=(chat_command or default_ui_open_command("/ui#/chat")).strip(),
+            slot="capture",
+            entry_path=DEFAULT_CAPTURE_ENTRY_PATH,
+            name=DEFAULT_CAPTURE_NAME,
+            binding=eff_capture,
+            command=(capture_command or default_capture_command()).strip(),
         ),
         HotkeySpec(
             slot="sessions",
             entry_path=DEFAULT_SESSIONS_ENTRY_PATH,
             name=DEFAULT_SESSIONS_NAME,
-            binding=eff_sessions_binding,
+            binding=eff_sessions,
             command=(sessions_command or default_ui_open_command("/ui#/sessions")).strip(),
         ),
         HotkeySpec(
-            slot="biofeedback",
-            entry_path=DEFAULT_BIOFEEDBACK_ENTRY_PATH,
-            name=DEFAULT_BIOFEEDBACK_NAME,
-            binding=eff_bio_binding,
-            command=(biofeedback_command or default_biofeedback_command()).strip(),
+            slot="voice-live",
+            entry_path=DEFAULT_VOICE_LIVE_ENTRY_PATH,
+            name=DEFAULT_VOICE_LIVE_NAME,
+            binding=eff_voice_live,
+            command=(voice_live_command or default_dropdown_command("--voice-live")).strip(),
         ),
     ]
 
@@ -462,7 +496,7 @@ def check_hotkey(
 ) -> HotkeyStatus:
     """Check whether the GNOME custom shortcut is registered and matches expectations."""
     norm_path = _normalize_entry_path(entry_path)
-    target_cmd = (command or default_attention_command()).strip()
+    target_cmd = (command or default_dropdown_command("--toggle")).strip()
     cmd_exists = _command_executable_exists(target_cmd)
 
     client = _GSettingsClient(runner=runner, which=which)
@@ -513,7 +547,7 @@ def install_hotkey(
 ) -> HotkeyStatus:
     """Idempotently register a GNOME custom shortcut without clobbering user shortcuts."""
     norm_path = _normalize_entry_path(entry_path)
-    target_cmd = (command or default_attention_command()).strip()
+    target_cmd = (command or default_dropdown_command("--toggle")).strip()
     cmd_exists = _command_executable_exists(target_cmd)
 
     client = _GSettingsClient(runner=runner, which=which)
@@ -605,7 +639,7 @@ def remove_hotkey(
 ) -> HotkeyStatus:
     """Idempotently remove only the target MyPAI custom shortcut, preserving all others."""
     norm_path = _normalize_entry_path(entry_path)
-    target_cmd = (command or default_attention_command()).strip()
+    target_cmd = (command or default_dropdown_command("--toggle")).strip()
     cmd_exists = _command_executable_exists(target_cmd)
 
     client = _GSettingsClient(runner=runner, which=which)
@@ -815,13 +849,16 @@ def remove_hotkeys(
 
 def build_arg_parser() -> argparse.ArgumentParser:
     """Build CLI argument parser for ``mypai-hotkey-setup``."""
-    default_att_binding = os.environ.get(ENV_ATTENTION_HOTKEY, "").strip() or DEFAULT_BINDING
+    default_dd_binding = (
+        os.environ.get(ENV_CHAT_DROPDOWN_HOTKEY, "").strip() or DEFAULT_CHAT_DROPDOWN_BINDING
+    )
 
     parser = argparse.ArgumentParser(
         description=(
             "Explicit opt-in GNOME custom shortcut helper for MyPAI left-hand QWERTZ "
-            "shortcuts (Super+Shift+A/S/W/D/X/Y; Ctrl+Alt+Space dictation is bound via "
-            "XDG GlobalShortcuts in mypai-desktop-bridge); defaults to --install"
+            "shortcuts (Super+Shift+Y/A/D/W/S/X/C; Ctrl+Alt+Space dictation and "
+            "Super+Shift+E voice note are bound via XDG GlobalShortcuts in "
+            "mypai-desktop-bridge); defaults to --install"
         )
     )
     mode = parser.add_mutually_exclusive_group()
@@ -844,7 +881,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--only",
-        choices=("all", "attention", "capture", "board", "chat", "sessions", "biofeedback"),
+        choices=(
+            "all",
+            "chat-dropdown",
+            "inbox-dropdown",
+            "chat-browser",
+            "board",
+            "capture",
+            "sessions",
+            "voice-live",
+        ),
         default=None,
         help="Limit operation to a single hotkey slot (default: all)",
     )
@@ -855,26 +901,29 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--binding",
-        default=default_att_binding,
+        default=default_dd_binding,
         help=(
-            "GTK accelerator for Quick Attention "
-            f"(default: ${ENV_ATTENTION_HOTKEY} or {DEFAULT_BINDING})"
+            "GTK accelerator for Toggle Quake Unified Chat "
+            f"(default: ${ENV_CHAT_DROPDOWN_HOTKEY} or {DEFAULT_CHAT_DROPDOWN_BINDING})"
         ),
     )
     parser.add_argument(
         "--command",
         default="",
-        help="Command for Quick Attention (default: ~/.local/bin/mypai-attention)",
+        help="Command for Toggle Quake Unified Chat (default: ~/.local/bin/mypai-dropdown --toggle)",
     )
     parser.add_argument(
         "--name",
-        default=DEFAULT_NAME,
-        help=f"GNOME display name for Quick Attention (default: {DEFAULT_NAME!r})",
+        default=DEFAULT_CHAT_DROPDOWN_NAME,
+        help=f"GNOME display name for Toggle Quake Unified Chat (default: {DEFAULT_CHAT_DROPDOWN_NAME!r})",
     )
     parser.add_argument(
         "--path",
-        default=DEFAULT_ENTRY_PATH,
-        help=f"GNOME custom-keybinding dconf subpath for Quick Attention (default: {DEFAULT_ENTRY_PATH})",
+        default=DEFAULT_CHAT_DROPDOWN_ENTRY_PATH,
+        help=(
+            "GNOME custom-keybinding dconf subpath for Toggle Quake Unified Chat "
+            f"(default: {DEFAULT_CHAT_DROPDOWN_ENTRY_PATH})"
+        ),
     )
     parser.add_argument(
         "--json",
@@ -887,10 +936,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def _select_specs(args: argparse.Namespace) -> list[HotkeySpec]:
     all_specs = default_hotkey_specs(
-        attention_binding=args.binding,
-        attention_command=args.command.strip() or None,
-        attention_name=args.name,
-        attention_path=args.path,
+        chat_dropdown_binding=args.binding,
+        chat_dropdown_command=args.command.strip() or None,
+        chat_dropdown_name=args.name,
+        chat_dropdown_path=args.path,
     )
     if args.only and args.only != "all":
         return [spec for spec in all_specs if spec.slot == args.only]

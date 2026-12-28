@@ -1,0 +1,1130 @@
+"""Preloaded GNOME 51 Quake Dropdown WebView Daemon (GTK4 + WebKitGTK 6.0).
+
+Runs on the host alongside ``mypai-desktop-bridge``, keeping a single borderless,
+full-width, square-corner GTK4 + WebKitGTK 6.0 window permanently preloaded on
+``http://127.0.0.1:22085/ui#/chat?surface=dropdown`` for ``<30ms`` instant
+show/hide toggling via D-Bus (``org.mypai.Dropdown``).
+
+TRUST-BOUNDARY & AUTH INVARIANTS (Phase 21 §1.2, §1.3, §7):
+- Strictly host-only (refuses execution when ``SANDBOX`` / ``SANDBOX_NAME`` is set).
+- Uses ``WebKit.NetworkSession.new_ephemeral()`` — zero cookies/cache on disk,
+  zero Bearer tokens ever injected into WebView DOM, JS, or localStorage.
+- Authenticates strictly with role-bound host token (``MYPAI_TOKEN_DESKTOP_BRIDGE``
+  or ``MYPAI_GATEWAY_TOKEN``, never ``PRINCIPAL_GATEWAY_TOKEN``) via
+  ``POST /v1/ui/tickets`` -> ``GET /ui/auth?ticket=...`` -> ``HttpOnly`` cookie;
+  silently re-mints a fresh single-use ticket on HTTP ``401`` (with cooldown guard).
+- Strict loopback-only WebKit navigation policy: only ``http://127.0.0.1:22085/*``
+  (matching configured loopback gateway origin) may load inside the WebView;
+  external ``http(s)://`` links delegate to ``xdg-open``; all other schemes block.
+- Auto-grants WebKit microphone ``permission-request`` strictly for audio-only
+  requests originating from ``http://127.0.0.1:22085``; denies video/other origins.
+- All auth, routing, navigation policy, geometry, and D-Bus controller logic is
+  strictly GTK-free so it can be unit-tested offline without display/GTK4.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import contextlib
+import importlib
+import json
+import logging
+import os
+import subprocess
+import sys
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from typing import Any, Literal
+from urllib.parse import urlparse
+
+import httpx
+
+from mypai.defaults import DEFAULT_GATEWAY_URL, DEFAULT_HTTP_TIMEOUT_SECONDS
+
+log = logging.getLogger("mypai.desktop.dropdown")
+
+DROPDOWN_APP_ID = "org.mypai.Dropdown"
+DROPDOWN_DBUS_NAME = "org.mypai.Dropdown"
+DROPDOWN_DBUS_PATH = "/org/mypai/Dropdown"
+DROPDOWN_DBUS_INTERFACE = "org.mypai.Dropdown"
+
+DEFAULT_DROPDOWN_NEXT = "/ui#/chat?surface=dropdown"
+DEFAULT_DROPDOWN_HEIGHT_RATIO = 0.75
+MIN_DROPDOWN_HEIGHT_RATIO = 0.40
+MAX_DROPDOWN_HEIGHT_RATIO = 0.95
+DEFAULT_PANEL_HEIGHT_PX = 32
+DEFAULT_REMINT_COOLDOWN_SECONDS = 3.0
+DEFAULT_MAX_CONSECUTIVE_REMINTS = 3
+
+DROPDOWN_GTK_CSS = """
+window.mypai-dropdown-window {
+    border-radius: 0px;
+    border-top: none;
+    border-left: none;
+    border-right: none;
+    border-bottom: 1px solid alpha(@window_fg_color, 0.16);
+    box-shadow: none;
+    padding: 0px;
+    margin: 0px;
+}
+"""
+
+DROPDOWN_DBUS_XML = f"""
+<node>
+  <interface name="{DROPDOWN_DBUS_INTERFACE}">
+    <method name="Toggle">
+      <arg type="b" name="visible" direction="out"/>
+    </method>
+    <method name="Show">
+      <arg type="s" name="focus_target" direction="in"/>
+      <arg type="b" name="visible" direction="out"/>
+    </method>
+    <method name="Hide">
+      <arg type="b" name="visible" direction="out"/>
+    </method>
+    <method name="ShowWishModal">
+      <arg type="b" name="visible" direction="out"/>
+    </method>
+    <method name="ShowVoiceLive">
+      <arg type="b" name="visible" direction="out"/>
+    </method>
+    <property name="Visible" type="b" access="read"/>
+    <property name="HeightRatio" type="d" access="read"/>
+    <property name="FocusTarget" type="s" access="read"/>
+    <signal name="VisibilityChanged">
+      <arg type="b" name="visible"/>
+    </signal>
+  </interface>
+</node>
+"""
+
+NavigationDecision = Literal["allow", "open_external", "block"]
+
+FOCUS_TARGET_TO_NEXT: dict[str, str] = {
+    "": "/ui#/chat?surface=dropdown",
+    "chat": "/ui#/chat?surface=dropdown",
+    "inbox": "/ui#/chat?surface=dropdown&focus=inbox",
+    "approvals": "/ui#/chat?surface=dropdown&focus=inbox",
+    "questions": "/ui#/chat?surface=dropdown&focus=questions",
+    "notices": "/ui#/chat?surface=dropdown&focus=notices",
+    "wish": "/ui#/chat?surface=dropdown&modal=wish",
+    "voice_live": "/ui#/chat?surface=dropdown&audio=live",
+    "voice": "/ui#/chat?surface=dropdown&audio=live",
+}
+
+__all__ = [
+    "DEFAULT_DROPDOWN_HEIGHT_RATIO",
+    "DEFAULT_DROPDOWN_NEXT",
+    "DEFAULT_MAX_CONSECUTIVE_REMINTS",
+    "DEFAULT_PANEL_HEIGHT_PX",
+    "DEFAULT_REMINT_COOLDOWN_SECONDS",
+    "DROPDOWN_APP_ID",
+    "DROPDOWN_DBUS_INTERFACE",
+    "DROPDOWN_DBUS_NAME",
+    "DROPDOWN_DBUS_PATH",
+    "DROPDOWN_DBUS_XML",
+    "DROPDOWN_GTK_CSS",
+    "DropdownAuthError",
+    "DropdownController",
+    "DropdownError",
+    "DropdownGeometry",
+    "DropdownSandboxForbiddenError",
+    "FOCUS_TARGET_TO_NEXT",
+    "MAX_DROPDOWN_HEIGHT_RATIO",
+    "MIN_DROPDOWN_HEIGHT_RATIO",
+    "NavigationDecision",
+    "build_arg_parser",
+    "build_dropdown_next_path",
+    "build_focus_dispatch_js",
+    "clamp_height_ratio",
+    "compute_dropdown_geometry",
+    "decide_navigation_action",
+    "ensure_host_dropdown_environment",
+    "is_allowed_loopback_url",
+    "main",
+    "normalize_focus_target",
+    "resolve_dropdown_token",
+    "run_dropdown_daemon",
+    "send_dbus_command",
+    "should_grant_permission",
+]
+
+
+class DropdownError(RuntimeError):
+    """Base error for Quake dropdown daemon operations."""
+
+
+class DropdownAuthError(DropdownError):
+    """Raised when minting or validating a one-time UI ticket fails."""
+
+
+class DropdownSandboxForbiddenError(DropdownError):
+    """Raised when ``mypai-dropdown`` is invoked inside a sandboxed environment."""
+
+
+@dataclass(frozen=True)
+class DropdownGeometry:
+    """Computed monitor-anchored Quake dropdown geometry (full width, flush under panel)."""
+
+    x: int
+    y: int
+    width: int
+    height: int
+    height_ratio: float
+    corner_radius_px: int = 0
+    bottom_hairline_px: int = 1
+
+
+def ensure_host_dropdown_environment() -> None:
+    """Enforce that ``mypai-dropdown`` runs strictly on the host (never inside a sandbox)."""
+    sandbox = (os.environ.get("SANDBOX") or os.environ.get("SANDBOX_NAME") or "").strip()
+    if sandbox:
+        raise DropdownSandboxForbiddenError(
+            f"mypai-dropdown is host-only and cannot run inside sandbox '{sandbox}'"
+        )
+
+
+def resolve_dropdown_token(
+    explicit_token: str = "",
+    *,
+    env: Mapping[str, str] | None = None,
+    allow_kpxc_fallback: bool = False,
+) -> str:
+    """Resolve strictly host-only ``token:desktop-bridge`` (never ``PRINCIPAL_GATEWAY_TOKEN``).
+
+    Precedence: explicit arg -> ``MYPAI_TOKEN_DESKTOP_BRIDGE`` -> ``MYPAI_GATEWAY_TOKEN``
+    -> optional host KeePassXC lookup for ``gateway-token-desktop-bridge.localhost``.
+    """
+    cleaned = explicit_token.strip()
+    if cleaned:
+        return cleaned
+    source = os.environ if env is None else env
+    for key in ("MYPAI_TOKEN_DESKTOP_BRIDGE", "MYPAI_GATEWAY_TOKEN"):
+        val = (source.get(key) or "").strip()
+        if val:
+            return val
+    if allow_kpxc_fallback:
+        from mypai.defaults import resolve_desktop_bridge_host_token
+
+        return resolve_desktop_bridge_host_token(env=source)
+    return ""
+
+
+def clamp_height_ratio(value: float) -> float:
+    """Clamp configurable Quake height ratio to safe bounds (40%..95%)."""
+    return max(MIN_DROPDOWN_HEIGHT_RATIO, min(MAX_DROPDOWN_HEIGHT_RATIO, float(value)))
+
+
+def compute_dropdown_geometry(
+    monitor_x: int,
+    monitor_y: int,
+    monitor_width: int,
+    monitor_height: int,
+    *,
+    panel_height: int = DEFAULT_PANEL_HEIGHT_PX,
+    height_ratio: float = DEFAULT_DROPDOWN_HEIGHT_RATIO,
+) -> DropdownGeometry:
+    """Compute full-width, flush-under-panel, square-corner Quake geometry for a monitor."""
+    ratio = clamp_height_ratio(height_ratio)
+    eff_panel = max(0, int(panel_height))
+    eff_width = max(320, int(monitor_width))
+    usable_height = max(240, int(monitor_height) - eff_panel)
+    target_height = max(240, min(usable_height, int(round(usable_height * ratio))))
+    return DropdownGeometry(
+        x=int(monitor_x),
+        y=int(monitor_y) + eff_panel,
+        width=eff_width,
+        height=target_height,
+        height_ratio=ratio,
+        corner_radius_px=0,
+        bottom_hairline_px=1,
+    )
+
+
+def normalize_focus_target(focus_target: str | None) -> str:
+    """Normalize a D-Bus focus target into a known canonical key."""
+    norm = str(focus_target or "").strip().lower().replace("-", "_")
+    if norm in FOCUS_TARGET_TO_NEXT:
+        return norm or "chat"
+    return "chat"
+
+
+def build_dropdown_next_path(focus_target: str | None = None) -> str:
+    """Return canonical ``/ui#/chat?surface=dropdown...`` path for *focus_target*."""
+    key = normalize_focus_target(focus_target)
+    return FOCUS_TARGET_TO_NEXT.get(key, DEFAULT_DROPDOWN_NEXT)
+
+
+def build_focus_dispatch_js(focus_target: str | None = None) -> str:
+    """Return safe, zero-token JS snippet to focus an already-loaded Unified Chat SPA."""
+    target = normalize_focus_target(focus_target)
+    next_path = build_dropdown_next_path(target)
+    hash_part = next_path.split("#", 1)[1] if "#" in next_path else "/chat?surface=dropdown"
+    target_json = json.dumps(target)
+    hash_json = json.dumps(f"#{hash_part}")
+    return (
+        f"(() => {{"
+        f" if (window.location.hash !== {hash_json}) {{ window.location.hash = {hash_json}; }}"
+        f" window.dispatchEvent(new CustomEvent('mypai:dropdown-focus', "
+        f"{{ detail: {{ target: {target_json} }} }}));"
+        f"}})()"
+    )
+
+
+def _canonical_origin(url: str) -> tuple[str, str, int] | None:
+    """Return ``(scheme, hostname, port)`` for a validated URL without userinfo."""
+    try:
+        parsed = urlparse(url.strip())
+    except ValueError:
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if scheme not in ("http", "https") or not host:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return scheme, host, port
+
+
+def is_allowed_loopback_url(url: str, *, gateway_url: str = DEFAULT_GATEWAY_URL) -> bool:
+    """Return True iff *url* matches the exact loopback gateway origin (e.g. ``http://127.0.0.1:22085/*``)."""
+    gw_origin = _canonical_origin(gateway_url)
+    if gw_origin is None or gw_origin[1] not in ("127.0.0.1", "::1"):
+        return False
+    target_origin = _canonical_origin(url)
+    if target_origin is None:
+        return False
+    return target_origin == gw_origin
+
+
+def decide_navigation_action(
+    url: str,
+    *,
+    gateway_url: str = DEFAULT_GATEWAY_URL,
+) -> NavigationDecision:
+    """Enforce strict loopback-only WebView navigation policy.
+
+    - Matching loopback gateway origin (``http://127.0.0.1:22085/*``): ``"allow"``
+    - External ``http://`` or ``https://`` URLs: ``"open_external"`` (delegate to ``xdg-open``)
+    - Anything else (``file://``, ``javascript:``, ``data:``, etc.): ``"block"``
+    """
+    cleaned = str(url or "").strip()
+    if not cleaned:
+        return "block"
+    if is_allowed_loopback_url(cleaned, gateway_url=gateway_url):
+        return "allow"
+    origin = _canonical_origin(cleaned)
+    if origin is not None and origin[0] in ("http", "https"):
+        return "open_external"
+    return "block"
+
+
+def should_grant_permission(
+    origin_url: str,
+    permission_kind: str,
+    *,
+    is_audio: bool = False,
+    is_video: bool = False,
+    gateway_url: str = DEFAULT_GATEWAY_URL,
+) -> bool:
+    """Auto-grant microphone permission strictly for audio-only requests from loopback gateway."""
+    if not is_allowed_loopback_url(origin_url, gateway_url=gateway_url):
+        return False
+    norm_kind = str(permission_kind or "").strip().lower()
+    if norm_kind == "microphone":
+        return not is_video
+    if norm_kind == "user_media":
+        return bool(is_audio) and not bool(is_video)
+    return False
+
+
+def open_external_url(url: str) -> bool:
+    """Open an external ``http(s)://`` URL in the host browser via ``xdg-open``."""
+    origin = _canonical_origin(url)
+    if origin is None or origin[0] not in ("http", "https"):
+        return False
+    try:
+        subprocess.Popen(
+            ["xdg-open", url],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return True
+    except Exception as exc:
+        log.warning("Failed to delegate external URL via xdg-open: %s", exc)
+        return False
+
+
+class DropdownController:
+    """Headless, GTK-free controller for ``mypai-dropdown`` auth, policy, geometry, and D-Bus state."""
+
+    def __init__(
+        self,
+        *,
+        gateway_url: str = DEFAULT_GATEWAY_URL,
+        token: str = "",
+        height_ratio: float = DEFAULT_DROPDOWN_HEIGHT_RATIO,
+        http_client: httpx.Client | None = None,
+        external_opener: Callable[[str], Any] | None = None,
+        clock: Callable[[], float] | None = None,
+        remint_cooldown_seconds: float = DEFAULT_REMINT_COOLDOWN_SECONDS,
+        max_consecutive_remints: int = DEFAULT_MAX_CONSECUTIVE_REMINTS,
+        timeout: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
+        on_show: Callable[[str], None] | None = None,
+        on_hide: Callable[[], None] | None = None,
+        on_navigate: Callable[[str], None] | None = None,
+        on_visibility_changed: Callable[[bool], None] | None = None,
+    ) -> None:
+        self._gateway_url = gateway_url.rstrip("/")
+        self._token = token.strip()
+        self._height_ratio = clamp_height_ratio(height_ratio)
+        self._timeout = max(1.0, float(timeout))
+        self._owns_client = http_client is None
+        self._client = http_client or httpx.Client(
+            base_url=self._gateway_url,
+            timeout=self._timeout,
+        )
+        self._external_opener = external_opener or open_external_url
+        self._clock = clock or time.monotonic
+        self._remint_cooldown_seconds = max(0.0, float(remint_cooldown_seconds))
+        self._max_consecutive_remints = max(1, int(max_consecutive_remints))
+
+        self._on_show = on_show
+        self._on_hide = on_hide
+        self._on_navigate = on_navigate
+        self._on_visibility_changed = on_visibility_changed
+
+        self._visible: bool = False
+        self._focus_target: str = "chat"
+        self._authenticated: bool = False
+        self._last_remint_at: float = -1e9
+        self._consecutive_remints: int = 0
+
+    @property
+    def gateway_url(self) -> str:
+        return self._gateway_url
+
+    @property
+    def visible(self) -> bool:
+        return self._visible
+
+    @property
+    def height_ratio(self) -> float:
+        return self._height_ratio
+
+    @property
+    def focus_target(self) -> str:
+        return self._focus_target
+
+    @property
+    def authenticated(self) -> bool:
+        return self._authenticated
+
+    def close(self) -> None:
+        if self._owns_client:
+            self._client.close()
+
+    def set_ui_hooks(
+        self,
+        *,
+        on_show: Callable[[str], None] | None = None,
+        on_hide: Callable[[], None] | None = None,
+        on_navigate: Callable[[str], None] | None = None,
+        on_visibility_changed: Callable[[bool], None] | None = None,
+    ) -> None:
+        if on_show is not None:
+            self._on_show = on_show
+        if on_hide is not None:
+            self._on_hide = on_hide
+        if on_navigate is not None:
+            self._on_navigate = on_navigate
+        if on_visibility_changed is not None:
+            self._on_visibility_changed = on_visibility_changed
+
+    def mint_launch_url(self, focus_target: str | None = None) -> str:
+        """Request a single-use launch ticket from ``POST /v1/ui/tickets`` using ``token:desktop-bridge``.
+
+        Returns a validated loopback ``GET /ui/auth?ticket=...`` URL. Never embeds any Bearer
+        token into WebView JS/DOM or returns non-loopback URLs.
+        """
+        if not self._token:
+            raise DropdownAuthError(
+                "Missing MYPAI_TOKEN_DESKTOP_BRIDGE / MYPAI_GATEWAY_TOKEN for dropdown ticket mint"
+            )
+        next_path = build_dropdown_next_path(focus_target or self._focus_target)
+        try:
+            resp = self._client.post(
+                "/v1/ui/tickets",
+                json={"next": next_path},
+                headers={"Authorization": f"Bearer {self._token}"},
+            )
+        except Exception as exc:
+            raise DropdownAuthError(f"POST /v1/ui/tickets failed: {exc}") from exc
+
+        if resp.status_code >= 400:
+            detail = resp.text[:240].strip()
+            raise DropdownAuthError(
+                f"POST /v1/ui/tickets returned HTTP {resp.status_code}: {detail}"
+            )
+
+        data = resp.json()
+        if not isinstance(data, dict):
+            raise DropdownAuthError("POST /v1/ui/tickets returned non-object JSON")
+        raw_url = str(data.get("url") or "").strip()
+        if not raw_url:
+            ticket = str(data.get("ticket") or "").strip()
+            if ticket:
+                raw_url = f"{self._gateway_url}/ui/auth?ticket={ticket}"
+        if not raw_url or not is_allowed_loopback_url(raw_url, gateway_url=self._gateway_url):
+            raise DropdownAuthError(
+                f"Gateway ticket mint returned non-loopback or empty URL: {raw_url!r}"
+            )
+        return raw_url
+
+    def mark_auth_succeeded(self) -> None:
+        """Reset 401 re-mint backoff once an authenticated loopback UI response succeeds."""
+        self._authenticated = True
+        self._consecutive_remints = 0
+
+    def handle_http_status(self, url: str, status_code: int) -> str | None:
+        """Silently re-mint a fresh single-use ticket when the gateway returns HTTP 401.
+
+        Returns the new ``/ui/auth?ticket=...`` URL to load (and invokes ``on_navigate``)
+        or ``None`` if ignored / rate-limited.
+        """
+        if not is_allowed_loopback_url(url, gateway_url=self._gateway_url):
+            return None
+        if 200 <= int(status_code) < 300:
+            if "/ui/auth" not in url and "/ui/login" not in url:
+                self.mark_auth_succeeded()
+            return None
+        if int(status_code) != 401:
+            return None
+        return self.remint_after_unauthorized()
+
+    def handle_login_redirect(self, url: str) -> str | None:
+        """Handle a redirect to ``/ui/login`` (expired ephemeral cookie) by silent ticket re-mint."""
+        if not is_allowed_loopback_url(url, gateway_url=self._gateway_url):
+            return None
+        parsed = urlparse(url)
+        if parsed.path.rstrip("/") != "/ui/login":
+            return None
+        return self.remint_after_unauthorized()
+
+    def remint_after_unauthorized(self) -> str | None:
+        """Rate-limited single-use ticket re-mint on 401 / session expiry."""
+        now = self._clock()
+        if self._consecutive_remints >= self._max_consecutive_remints:
+            log.warning(
+                "Skipping silent ticket re-mint after %d consecutive 401 responses",
+                self._consecutive_remints,
+            )
+            return None
+        if (now - self._last_remint_at) < self._remint_cooldown_seconds:
+            return None
+        self._authenticated = False
+        self._last_remint_at = now
+        self._consecutive_remints += 1
+        try:
+            url = self.mint_launch_url(self._focus_target)
+        except DropdownAuthError as exc:
+            log.warning("Silent dropdown ticket re-mint failed: %s", exc)
+            return None
+        if self._on_navigate is not None:
+            self._on_navigate(url)
+        return url
+
+    def handle_navigation(self, url: str) -> NavigationDecision:
+        """Apply strict loopback navigation policy, opening external http(s) links via xdg-open."""
+        decision = decide_navigation_action(url, gateway_url=self._gateway_url)
+        if decision == "open_external":
+            self._external_opener(url)
+        return decision
+
+    def handle_permission_request(
+        self,
+        origin_url: str,
+        permission_kind: str,
+        *,
+        is_audio: bool = False,
+        is_video: bool = False,
+    ) -> bool:
+        """Apply strict loopback microphone-only permission auto-grant policy."""
+        return should_grant_permission(
+            origin_url,
+            permission_kind,
+            is_audio=is_audio,
+            is_video=is_video,
+            gateway_url=self._gateway_url,
+        )
+
+    def _emit_visibility(self, visible: bool) -> None:
+        if self._on_visibility_changed is not None:
+            with contextlib.suppress(Exception):
+                self._on_visibility_changed(visible)
+
+    def show(self, focus_target: str = "") -> bool:
+        """Show the preloaded dropdown window and focus *focus_target*."""
+        target = normalize_focus_target(focus_target)
+        self._focus_target = target
+        was_visible = self._visible
+        self._visible = True
+        if self._on_show is not None:
+            self._on_show(target)
+        if not was_visible:
+            self._emit_visibility(True)
+        return True
+
+    def hide(self) -> bool:
+        """Hide the preloaded dropdown window (never destroys WebView)."""
+        was_visible = self._visible
+        self._visible = False
+        if self._on_hide is not None:
+            self._on_hide()
+        if was_visible:
+            self._emit_visibility(False)
+        return False
+
+    def toggle(self) -> bool:
+        """Toggle dropdown visibility (<30ms show/hide)."""
+        if self._visible:
+            return self.hide()
+        return self.show("chat")
+
+    def show_wish_modal(self) -> bool:
+        """Open dropdown focused directly on the Capture UI Wish modal."""
+        return self.show("wish")
+
+    def show_voice_live(self) -> bool:
+        """Open dropdown focused directly on the inline Live Voice / Audio Dock."""
+        return self.show("voice_live")
+
+    def dispatch_dbus_method(self, method_name: str, params: tuple[Any, ...] = ()) -> bool:
+        """Dispatch an ``org.mypai.Dropdown`` D-Bus method call deterministically."""
+        if method_name == "Toggle":
+            return self.toggle()
+        if method_name == "Show":
+            target = str(params[0]) if params else ""
+            return self.show(target)
+        if method_name == "Hide":
+            return self.hide()
+        if method_name == "ShowWishModal":
+            return self.show_wish_modal()
+        if method_name == "ShowVoiceLive":
+            return self.show_voice_live()
+        raise DropdownError(f"Unknown D-Bus method: {method_name}")
+
+    def get_dbus_property(self, prop_name: str) -> Any:
+        """Read an ``org.mypai.Dropdown`` D-Bus property value."""
+        if prop_name == "Visible":
+            return self._visible
+        if prop_name == "HeightRatio":
+            return self._height_ratio
+        if prop_name == "FocusTarget":
+            return self._focus_target
+        raise DropdownError(f"Unknown D-Bus property: {prop_name}")
+
+
+async def send_dbus_command(
+    method: str,
+    *,
+    focus_target: str = "",
+    bus: Any | None = None,
+    timeout: float = 2.0,
+) -> tuple[bool, Any]:
+    """Send a D-Bus method call to a running ``org.mypai.Dropdown`` daemon."""
+    from dbus_fast import Message, MessageFlag, MessageType
+    from dbus_fast.aio import MessageBus
+
+    owns_bus = bus is None
+    active_bus = bus
+    try:
+        if active_bus is None:
+            active_bus = await asyncio.wait_for(MessageBus().connect(), timeout=timeout)
+        signature = "s" if method == "Show" else ""
+        body: list[Any] = [focus_target] if method == "Show" else []
+        msg = Message(
+            destination=DROPDOWN_DBUS_NAME,
+            path=DROPDOWN_DBUS_PATH,
+            interface=DROPDOWN_DBUS_INTERFACE,
+            member=method,
+            signature=signature,
+            body=body,
+            flags=MessageFlag.NO_AUTOSTART,
+        )
+        reply = await asyncio.wait_for(active_bus.call(msg), timeout=timeout)
+        if getattr(reply, "message_type", None) != MessageType.METHOD_RETURN:
+            err = str(getattr(reply, "error_name", "") or "D-Bus error")
+            return False, err
+        rep_body = getattr(reply, "body", None) or []
+        return True, (rep_body[0] if rep_body else True)
+    except Exception as exc:
+        return False, str(exc)
+    finally:
+        if owns_bus and active_bus is not None and hasattr(active_bus, "disconnect"):
+            with contextlib.suppress(Exception):
+                active_bus.disconnect()
+
+
+def run_dropdown_daemon(
+    controller: DropdownController,
+    *,
+    start_visible: bool = False,
+) -> int:
+    """Run the persistent host GTK4 + WebKitGTK 6.0 preloaded Quake dropdown daemon.
+
+    Lazily imports ``gi`` (GTK 4.0, WebKit 6.0, Gdk 4.0, Gio 2.0, GLib 2.0) so
+    headless imports and unit tests never require a display server.
+    """
+    ensure_host_dropdown_environment()
+
+    gi: Any = importlib.import_module("gi")
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Gdk", "4.0")
+    gi.require_version("Gio", "2.0")
+    gi.require_version("GLib", "2.0")
+    gi.require_version("WebKit", "6.0")
+
+    Gtk: Any = importlib.import_module("gi.repository.Gtk")
+    Gdk: Any = importlib.import_module("gi.repository.Gdk")
+    Gio: Any = importlib.import_module("gi.repository.Gio")
+    GLib: Any = importlib.import_module("gi.repository.GLib")
+    WebKit: Any = importlib.import_module("gi.repository.WebKit")
+
+    node_info = Gio.DBusNodeInfo.new_for_xml(DROPDOWN_DBUS_XML)
+    iface_info = node_info.interfaces[0]
+
+    class _DropdownApp(Gtk.Application):
+        def __init__(self) -> None:
+            super().__init__(
+                application_id=DROPDOWN_APP_ID,
+                flags=Gio.ApplicationFlags.FLAGS_NONE,
+            )
+            self._window: Any = None
+            self._webview: Any = None
+            self._dbus_conn: Any = None
+            self._dbus_reg_id: int = 0
+            self._bus_owner_id: int = 0
+            self._loaded_initial: bool = False
+
+        def _apply_css(self) -> None:
+            display = Gdk.Display.get_default()
+            if display is None:
+                return
+            provider = Gtk.CssProvider()
+            provider.load_from_string(DROPDOWN_GTK_CSS)
+            Gtk.StyleContext.add_provider_for_display(
+                display,
+                provider,
+                Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+            )
+
+        def _apply_monitor_size(self) -> None:
+            if self._window is None:
+                return
+            display = Gdk.Display.get_default()
+            if display is None:
+                return
+            monitors = display.get_monitors()
+            if monitors is None or monitors.get_n_items() == 0:
+                return
+            mon = monitors.get_item(0)
+            if mon is None:
+                return
+            rect = mon.get_geometry()
+            geom = compute_dropdown_geometry(
+                rect.x,
+                rect.y,
+                rect.width,
+                rect.height,
+                height_ratio=controller.height_ratio,
+            )
+            self._window.set_default_size(geom.width, geom.height)
+
+        def _load_authenticated_url(self, focus_target: str = "chat") -> None:
+            if self._webview is None:
+                return
+            try:
+                auth_url = controller.mint_launch_url(focus_target)
+            except DropdownAuthError as exc:
+                log.warning("Dropdown ticket mint failed: %s", exc)
+                fallback = f"{controller.gateway_url}{build_dropdown_next_path(focus_target)}"
+                self._webview.load_uri(fallback)
+                return
+            self._webview.load_uri(auth_url)
+
+        def _on_ui_show(self, focus_target: str) -> None:
+            if self._window is None:
+                return
+            self._apply_monitor_size()
+            if not self._loaded_initial:
+                self._loaded_initial = True
+                self._load_authenticated_url(focus_target)
+            elif self._webview is not None:
+                js = build_focus_dispatch_js(focus_target)
+                with contextlib.suppress(Exception):
+                    self._webview.evaluate_javascript(js, -1, None, None, None, None, None)
+            self._window.set_visible(True)
+            self._window.present()
+
+        def _on_ui_hide(self) -> None:
+            if self._window is not None:
+                self._window.set_visible(False)
+
+        def _on_ui_navigate(self, url: str) -> None:
+            if self._webview is not None:
+                self._webview.load_uri(url)
+
+        def _on_visibility_changed(self, visible: bool) -> None:
+            if self._dbus_conn is None:
+                return
+            with contextlib.suppress(Exception):
+                self._dbus_conn.emit_signal(
+                    None,
+                    DROPDOWN_DBUS_PATH,
+                    DROPDOWN_DBUS_INTERFACE,
+                    "VisibilityChanged",
+                    GLib.Variant("(b)", (bool(visible),)),
+                )
+
+        def _on_decide_policy(
+            self,
+            _webview: Any,
+            decision: Any,
+            decision_type: Any,
+        ) -> bool:
+            if decision_type in (
+                WebKit.PolicyDecisionType.NAVIGATION_ACTION,
+                WebKit.PolicyDecisionType.NEW_WINDOW_ACTION,
+            ):
+                action = decision.get_navigation_action()
+                req = action.get_request() if action is not None else None
+                uri = str(req.get_uri() or "") if req is not None else ""
+                if not uri or uri == "about:blank":
+                    decision.use()
+                    return True
+                policy = controller.handle_navigation(uri)
+                if policy == "allow":
+                    if controller.handle_login_redirect(uri) is not None:
+                        decision.ignore()
+                        return True
+                    decision.use()
+                else:
+                    decision.ignore()
+                return True
+
+            if decision_type == WebKit.PolicyDecisionType.RESPONSE:
+                resp = decision.get_response()
+                if resp is not None:
+                    uri = str(resp.get_uri() or "")
+                    status = int(resp.get_status_code())
+                    if controller.handle_http_status(uri, status) is not None:
+                        decision.ignore()
+                        return True
+                decision.use()
+                return True
+            return False
+
+        def _on_permission_request(self, webview: Any, request: Any) -> bool:
+            origin_url = str(webview.get_uri() or "")
+            is_user_media = isinstance(request, WebKit.UserMediaPermissionRequest)
+            if is_user_media:
+                is_audio = bool(request.is_for_audio_device())
+                is_video = bool(request.is_for_video_device())
+                if controller.handle_permission_request(
+                    origin_url,
+                    "user_media",
+                    is_audio=is_audio,
+                    is_video=is_video,
+                ):
+                    request.allow()
+                else:
+                    request.deny()
+                return True
+            request.deny()
+            return True
+
+        def _on_script_message(self, _manager: Any, js_value: Any) -> None:
+            raw = ""
+            with contextlib.suppress(Exception):
+                raw = str(js_value.to_json(0) or "")
+            try:
+                payload = json.loads(raw) if raw else {}
+            except ValueError:
+                payload = {}
+            action = str(payload.get("action") or "").strip().lower()
+            if action == "hide":
+                controller.hide()
+            elif action == "open_full":
+                route = str(payload.get("route") or "/ui#/chat").strip()
+                if route.startswith("#"):
+                    route = f"/ui{route}"
+                open_external_url(f"{controller.gateway_url}{route}")
+
+        def _on_dbus_method_call(
+            self,
+            _conn: Any,
+            _sender: str,
+            _path: str,
+            _iface: str,
+            method_name: str,
+            parameters: Any,
+            invocation: Any,
+        ) -> None:
+            try:
+                unpacked = parameters.unpack() if parameters is not None else ()
+                result = controller.dispatch_dbus_method(method_name, tuple(unpacked))
+                invocation.return_value(GLib.Variant("(b)", (bool(result),)))
+            except Exception as exc:
+                invocation.return_dbus_error(f"{DROPDOWN_DBUS_INTERFACE}.Error", str(exc))
+
+        def _on_dbus_get_property(
+            self,
+            _conn: Any,
+            _sender: str,
+            _path: str,
+            _iface: str,
+            prop_name: str,
+        ) -> Any:
+            val = controller.get_dbus_property(prop_name)
+            if prop_name == "Visible":
+                return GLib.Variant("b", bool(val))
+            if prop_name == "HeightRatio":
+                return GLib.Variant("d", float(val))
+            return GLib.Variant("s", str(val))
+
+        def _register_dbus(self) -> None:
+            def _on_bus_acquired(conn: Any, _name: str) -> None:
+                self._dbus_conn = conn
+                self._dbus_reg_id = conn.register_object(
+                    DROPDOWN_DBUS_PATH,
+                    iface_info,
+                    self._on_dbus_method_call,
+                    self._on_dbus_get_property,
+                    None,
+                )
+
+            self._bus_owner_id = Gio.bus_own_name(
+                Gio.BusType.SESSION,
+                DROPDOWN_DBUS_NAME,
+                Gio.BusNameOwnerFlags.REPLACE,
+                _on_bus_acquired,
+                None,
+                None,
+            )
+
+        def do_activate(self) -> None:
+            if self._window is not None:
+                controller.toggle()
+                return
+
+            self.hold()
+            self._apply_css()
+
+            # Strictly ephemeral network session: zero cookies or cache ever touch disk
+            network_session = WebKit.NetworkSession.new_ephemeral()
+            ucm = WebKit.UserContentManager()
+            with contextlib.suppress(Exception):
+                ucm.register_script_message_handler("mypaiDropdown")
+                ucm.connect("script-message-received::mypaiDropdown", self._on_script_message)
+
+            webview = WebKit.WebView(
+                network_session=network_session,
+                user_content_manager=ucm,
+            )
+            settings = webview.get_settings()
+            with contextlib.suppress(Exception):
+                settings.set_enable_media_stream(True)
+                settings.set_enable_webaudio(True)
+                settings.set_enable_developer_extras(False)
+                settings.set_enable_write_console_messages_to_stdout(False)
+
+            webview.connect("decide-policy", self._on_decide_policy)
+            webview.connect("permission-request", self._on_permission_request)
+
+            window = Gtk.ApplicationWindow(application=self)
+            window.set_title("MyPAI Unified Chat")
+            window.set_decorated(False)
+            window.add_css_class("mypai-dropdown-window")
+            window.set_child(webview)
+
+            def _on_close_request(_win: Any) -> bool:
+                controller.hide()
+                return True
+
+            window.connect("close-request", _on_close_request)
+
+            self._window = window
+            self._webview = webview
+            self._apply_monitor_size()
+
+            controller.set_ui_hooks(
+                on_show=self._on_ui_show,
+                on_hide=self._on_ui_hide,
+                on_navigate=self._on_ui_navigate,
+                on_visibility_changed=self._on_visibility_changed,
+            )
+            self._register_dbus()
+
+            # Preload Unified Chat immediately in background so first toggle is <30ms
+            self._loaded_initial = True
+            self._load_authenticated_url("chat")
+            if start_visible:
+                controller.show("chat")
+            else:
+                window.set_visible(False)
+
+        def do_shutdown(self) -> None:
+            if self._dbus_conn is not None and self._dbus_reg_id:
+                with contextlib.suppress(Exception):
+                    self._dbus_conn.unregister_object(self._dbus_reg_id)
+                self._dbus_reg_id = 0
+            if self._bus_owner_id:
+                with contextlib.suppress(Exception):
+                    Gio.bus_unown_name(self._bus_owner_id)
+                self._bus_owner_id = 0
+            controller.close()
+            Gtk.Application.do_shutdown(self)
+
+    app = _DropdownApp()
+    return int(app.run([]))
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    """Build CLI argument parser for ``mypai-dropdown``."""
+    raw_ratio = os.environ.get("MYPAI_DROPDOWN_HEIGHT_RATIO", "").strip()
+    try:
+        default_ratio = (
+            clamp_height_ratio(float(raw_ratio)) if raw_ratio else DEFAULT_DROPDOWN_HEIGHT_RATIO
+        )
+    except ValueError:
+        default_ratio = DEFAULT_DROPDOWN_HEIGHT_RATIO
+
+    parser = argparse.ArgumentParser(
+        description=(
+            "Preloaded GNOME 51 Quake Dropdown WebView daemon & D-Bus controller "
+            "(org.mypai.Dropdown)"
+        )
+    )
+    parser.add_argument(
+        "--gateway-url",
+        default=os.environ.get("PRINCIPAL_GATEWAY_URL", DEFAULT_GATEWAY_URL),
+        help=f"Loopback Principal Gateway base URL (default: {DEFAULT_GATEWAY_URL})",
+    )
+    parser.add_argument(
+        "--height-ratio",
+        type=float,
+        default=default_ratio,
+        help=f"Monitor height fraction 0.40..0.95 (default: {DEFAULT_DROPDOWN_HEIGHT_RATIO})",
+    )
+    parser.add_argument(
+        "--start-visible",
+        action="store_true",
+        default=False,
+        help="Show dropdown immediately when starting daemon (default: preloaded hidden)",
+    )
+    cmd_group = parser.add_mutually_exclusive_group()
+    cmd_group.add_argument(
+        "--daemon",
+        action="store_true",
+        help="Run persistent preloaded GTK4 + WebKitGTK 6.0 daemon (default when no action flag given)",
+    )
+    cmd_group.add_argument(
+        "--toggle",
+        action="store_true",
+        help="Send org.mypai.Dropdown.Toggle() over session D-Bus",
+    )
+    cmd_group.add_argument(
+        "--show",
+        nargs="?",
+        const="chat",
+        default=None,
+        metavar="TARGET",
+        help="Send org.mypai.Dropdown.Show(TARGET) over session D-Bus (chat|inbox|wish|voice_live)",
+    )
+    cmd_group.add_argument(
+        "--hide",
+        action="store_true",
+        help="Send org.mypai.Dropdown.Hide() over session D-Bus",
+    )
+    cmd_group.add_argument(
+        "--wish",
+        action="store_true",
+        help="Send org.mypai.Dropdown.ShowWishModal() over session D-Bus",
+    )
+    cmd_group.add_argument(
+        "--voice-live",
+        action="store_true",
+        help="Send org.mypai.Dropdown.ShowVoiceLive() over session D-Bus",
+    )
+    parser.add_argument("--log-level", default="INFO")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+
+    logging.basicConfig(
+        level=getattr(logging, str(args.log_level).upper(), logging.INFO),
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+
+    try:
+        ensure_host_dropdown_environment()
+    except DropdownSandboxForbiddenError as exc:
+        print(f"forbidden: {exc}", file=sys.stderr)
+        return 3
+
+    if args.toggle:
+        ok, detail = asyncio.run(send_dbus_command("Toggle"))
+        if not ok:
+            print(f"error: {detail}", file=sys.stderr)
+            return 1
+        return 0
+    if args.show is not None:
+        ok, detail = asyncio.run(send_dbus_command("Show", focus_target=str(args.show)))
+        if not ok:
+            print(f"error: {detail}", file=sys.stderr)
+            return 1
+        return 0
+    if args.hide:
+        ok, detail = asyncio.run(send_dbus_command("Hide"))
+        if not ok:
+            print(f"error: {detail}", file=sys.stderr)
+            return 1
+        return 0
+    if args.wish:
+        ok, detail = asyncio.run(send_dbus_command("ShowWishModal"))
+        if not ok:
+            print(f"error: {detail}", file=sys.stderr)
+            return 1
+        return 0
+    if args.voice_live:
+        ok, detail = asyncio.run(send_dbus_command("ShowVoiceLive"))
+        if not ok:
+            print(f"error: {detail}", file=sys.stderr)
+            return 1
+        return 0
+
+    token = resolve_dropdown_token(allow_kpxc_fallback=True)
+    controller = DropdownController(
+        gateway_url=str(args.gateway_url),
+        token=token,
+        height_ratio=float(args.height_ratio),
+    )
+    return run_dropdown_daemon(controller, start_visible=bool(args.start_visible))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

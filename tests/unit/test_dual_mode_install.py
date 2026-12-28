@@ -384,16 +384,17 @@ def test_mypai_and_local_inference_render_dual_mode_paths(
     bridge_sys = (u_dir / "mypai-desktop-bridge.service").read_text(encoding="utf-8")
     gw_sys = (u_dir / "mypai-gateway.service").read_text(encoding="utf-8")
     gw_sec_sys = (u_dir / "mypai-gateway-secrets.service").read_text(encoding="utf-8")
-    att_desk_sys = (
-        home / ".local" / "share" / "applications" / "mypai-attention.desktop"
-    ).read_text(encoding="utf-8")
+    dd_desk_sys = (home / ".local" / "share" / "applications" / "mypai-dropdown.desktop").read_text(
+        encoding="utf-8"
+    )
     assert "ExecStart=/usr/bin/mypai-desktop-bridge" in bridge_sys
     assert "--upgrade-source /usr/share/mypai" in bridge_sys
     assert "ExecStart=/usr/bin/mypai-gateway" in gw_sys
     assert (
         "ExecStart=/usr/bin/sandbox-ctl secret-export mypai --service mypai-gateway" in gw_sec_sys
     )
-    assert "Exec=/usr/bin/mypai-attention" in att_desk_sys
+    assert "Exec=/usr/bin/mypai-dropdown --toggle" in dd_desk_sys
+    assert not (home / ".local" / "share" / "applications" / "mypai-attention.desktop").exists()
 
     inf_raw = sctl._yaml_load((REPO_ROOT / "local-inference.yml").read_text(encoding="utf-8"))
     inf_raw["install_source"] = "/usr/share/mypai"
@@ -513,7 +514,6 @@ def test_mypai_hooks_system_package_mode_and_dev_missing_bun_fail_fast(tmp_path:
         "board-stage",
         "lifeos-signal-harvest",
         "local-pim",
-        "mypai-attention",
         "mypai-capture",
         "mypai-hotkey-setup",
     ):

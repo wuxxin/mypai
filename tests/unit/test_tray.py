@@ -12,10 +12,7 @@ import httpx
 import pytest
 from dbus_fast._private.marshaller import Marshaller
 
-from mypai.desktop.attention_gui import (
-    DesktopVoiceNoteController,
-    format_voice_note_receipt,
-)
+from mypai.desktop import tray as tray_mod
 from mypai.desktop.bridge import DesktopBridgeService, create_bridge_app
 from mypai.desktop.dictation import (
     DictationTranscriptionClient,
@@ -25,7 +22,10 @@ from mypai.desktop.dictation import (
 )
 from mypai.desktop.tray import (
     MENU_ID_CAPTURE_WISH,
+    MENU_ID_DROPDOWN,
+    MENU_ID_INBOX,
     MENU_ID_ROOT,
+    MENU_ID_VOICE_LIVE,
     MENU_ID_VOICE_NOTE,
     StatusNotifierTray,
     TrayCallbacks,
@@ -34,24 +34,38 @@ from mypai.desktop.tray import (
     format_tooltip_subtitle,
     resolve_visual_state,
 )
+from mypai.desktop.voice_note import (
+    DesktopVoiceNoteController,
+    format_voice_note_receipt,
+)
 
 
 @pytest.mark.asyncio
 async def test_tray_wish_and_voice_note_menu_items_and_visual_state() -> None:
     idle_items = dict(build_menu_items(TrayState()))
+    assert idle_items[MENU_ID_DROPDOWN]["label"] == "Unified Chat (Super+Shift+Y)"
+    assert idle_items[MENU_ID_INBOX]["label"] == "Approvals & Inbox"
     assert idle_items[MENU_ID_CAPTURE_WISH]["label"] == "Capture UI Wish"
     assert idle_items[MENU_ID_CAPTURE_WISH]["icon-name"].endswith("-symbolic")
-    assert idle_items[MENU_ID_VOICE_NOTE]["label"] == "Record Voice Note"
+    assert idle_items[MENU_ID_VOICE_NOTE]["label"] == "Record Voice Note (Super+Shift+E)"
     assert idle_items[MENU_ID_VOICE_NOTE]["icon-name"].endswith("-symbolic")
+    assert idle_items[MENU_ID_VOICE_LIVE]["label"] == "Live Voice Chat (Super+Shift+C)"
+    assert "mypai-attention" not in (Path(tray_mod.__file__).read_text(encoding="utf-8"))
 
     rec_state = TrayState(attention_count=2, voice_note_recording=True)
     assert resolve_visual_state(rec_state) == "recording"
     assert "Voice note recording" in format_tooltip_subtitle(rec_state)
     rec_items = dict(build_menu_items(rec_state))
-    assert rec_items[MENU_ID_VOICE_NOTE]["label"] == "Stop Voice Note"
+    assert rec_items[MENU_ID_VOICE_NOTE]["label"] == "Stop Voice Note (Super+Shift+E)"
     assert rec_items[MENU_ID_VOICE_NOTE]["icon-name"] == "media-record-symbolic"
 
     called: list[str] = []
+
+    async def _on_dd() -> None:
+        called.append("dropdown")
+
+    async def _on_inbox() -> None:
+        called.append("inbox")
 
     async def _on_wish() -> None:
         called.append("wish")
@@ -59,8 +73,17 @@ async def test_tray_wish_and_voice_note_menu_items_and_visual_state() -> None:
     async def _on_vn() -> None:
         called.append("voice_note")
 
+    async def _on_vl() -> None:
+        called.append("voice_live")
+
     tray = StatusNotifierTray(
-        callbacks=TrayCallbacks(on_capture_wish=_on_wish, on_toggle_voice_note=_on_vn),
+        callbacks=TrayCallbacks(
+            on_toggle_dropdown=_on_dd,
+            on_open_inbox_dropdown=_on_inbox,
+            on_capture_wish=_on_wish,
+            on_toggle_voice_note=_on_vn,
+            on_open_voice_live=_on_vl,
+        ),
         bus_name="org.kde.StatusNotifierItem-test-p19",
     )
     tray.update_state(voice_note_recording=True)
@@ -68,9 +91,12 @@ async def test_tray_wish_and_voice_note_menu_items_and_visual_state() -> None:
     layout = tray.get_menu_layout(parent_id=MENU_ID_ROOT, recursion_depth=-1, property_names=[])
     assert len(Marshaller("u(ia{sv}av)", layout).marshall()) > 0
 
+    assert await tray.handle_menu_click(MENU_ID_DROPDOWN) is True
+    assert await tray.handle_menu_click(MENU_ID_INBOX) is True
     assert await tray.handle_menu_click(MENU_ID_CAPTURE_WISH) is True
     assert await tray.handle_menu_click(MENU_ID_VOICE_NOTE) is True
-    assert called == ["wish", "voice_note"]
+    assert await tray.handle_menu_click(MENU_ID_VOICE_LIVE) is True
+    assert called == ["dropdown", "inbox", "wish", "voice_note", "voice_live"]
 
 
 @pytest.mark.asyncio

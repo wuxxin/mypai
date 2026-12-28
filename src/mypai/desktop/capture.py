@@ -25,8 +25,12 @@ from urllib.parse import unquote, urlparse
 
 import httpx
 
-from mypai.defaults import DEFAULT_GATEWAY_URL, DEFAULT_HTTP_TIMEOUT_SECONDS
-from mypai.desktop.attention_gui import resolve_attention_token
+from mypai.defaults import (
+    DEFAULT_GATEWAY_URL,
+    DEFAULT_HTTP_TIMEOUT_SECONDS,
+    resolve_desktop_bridge_host_token,
+    resolve_gateway_token,
+)
 
 PORTAL_BUS_NAME = "org.freedesktop.portal.Desktop"
 PORTAL_OBJECT_PATH = "/org/freedesktop/portal/desktop"
@@ -59,9 +63,28 @@ __all__ = [
     "main",
     "parse_file_uri",
     "request_interactive_screenshot",
+    "resolve_capture_token",
     "stage_capture_file",
     "upload_capture_to_gateway",
 ]
+
+
+def resolve_capture_token(
+    explicit_token: str = "",
+    *,
+    allow_kpxc_fallback: bool = True,
+) -> str:
+    """Resolve Gateway auth token: explicit arg > MYPAI_TOKEN_DESKTOP_BRIDGE > MYPAI_GATEWAY_TOKEN > host kpxc."""
+    cleaned = explicit_token.strip()
+    if cleaned:
+        return cleaned
+    for key in ("MYPAI_TOKEN_DESKTOP_BRIDGE", "MYPAI_GATEWAY_TOKEN"):
+        env_tok = os.environ.get(key, "").strip()
+        if env_tok:
+            return env_tok
+    if allow_kpxc_fallback:
+        return resolve_desktop_bridge_host_token() or resolve_gateway_token()
+    return ""
 
 
 class CaptureError(RuntimeError):
@@ -393,7 +416,7 @@ def main(argv: list[str] | None = None) -> int:
             result["out"] = str(staged_path)
 
         if args.upload:
-            token = resolve_attention_token(args.token)
+            token = resolve_capture_token(args.token)
             upload_res = upload_capture_to_gateway(
                 staged_path or captured_path,
                 gateway_url=args.gateway_url,
