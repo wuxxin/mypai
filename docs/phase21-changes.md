@@ -73,9 +73,33 @@ Record **only** system-facing deltas needed later to update canonical documentat
 
 ---
 
-## Wave 2 (Unified Chat, Desktop Console & Backend Fixes)
+## Wave 2 (Unified Chat, GNOME 51 Quake Dropdown, Whole-WebUI 50/50 & Core Signal)
 
-*(Coordinator appends merged Wave 2 doc-relevant deltas here.)*
+- **Unified Chat Backend, Conversation Starters, Friction Loop & Parity Slash Commands:**
+
+    - `principal_chat_turns` timeline fold-in (`append_timeline_fold`) persists `0`-LLM `action_resolution`, `inform_ack`, and `starter` rows (`kind`, `ref_entity_id`, canonical `source_channel` `webui | gnome-webview | signal`) with live SSE `chat` deltas; passive `<gateway-context>` injects recent outcomes and unread `IN-` handles/titles and auto-marks explicitly referenced `IN-` notices read.
+    - Added `POST /v1/chat/starters` (`ConversationStarter` with `2h` inactivity continuity, `preferred_if_unsure`, DND/silent-hours respect, desktop toast-only notification) and migrated `morning-brief.yaml` & `evening-review.yaml` to call it.
+    - Added cookie+CSRF `GET/POST /ui/chat/settings` (`friction_capture_enabled`, default `false`) + `chat_memory.py` Friction & Issue distillation filing deduplicated `ideas` onto Work Board.
+    - Added 6 unified slash commands across Signal and `GET /{v1,ui}/chat/commands`: `/update` (alias `/status`), `/approve` (0-arg interactive stepper + direct ID), `/askme`, `/wish <note>`, `/bio`, and `/friction [on|off]`.
+    - Retired & deleted `bin/principal-chat`, `src/mypai/cli/principal_chat.py`, and its tests/manifest entries.
+
+- **Core Signal Companion Upgrades (`src/mypai/gateway/channels/signal.py`, `inbound.py`, `chat.py`):**
+
+    - `✓✓` read receipts silently set `read_at`, auto-cancel unread-timeout escalations, and publish SSE `chat_read_receipt`.
+    - All-message actionable reactions (`👍` approve/ship + `✅` reaction-ack, `👎` 1-line note prompt, `🔍` attach plan/`diff.png`+`diff.html`, `⏸️` park, `⏭️` skip, `❓` elaborate, `📌` save to `ideas`, `👀` silent mark-read, `1️⃣`–`4️⃣` single-select, `↩️` 2m edit), deterministic `0`-LLM `1,2,4 <note>` & `adjust:` swipe-reply parsers, Priority-0 `xxx` / `/stop` instant queue-purge stop, and native typing indicator + single editable `⏳ Working…` long-turn banner.
+
+- **GNOME 51 Quake Dropdown, Shell Extension & Left-Hand German QWERTZ Shortcuts:**
+
+    - Added persistent host daemon `bin/mypai-dropdown` (`mypai-dropdown.service`, `src/mypai/desktop/dropdown.py`, `org.mypai.Dropdown`, GTK4 + ephemeral `WebKitGTK 6.0`, `token:desktop-bridge` -> `/v1/ui/tickets`, strict loopback navigation + loopback-only mic grant) and GNOME Shell 51 companion extension `desktop/gnome-extension/mypai-dropdown@mypai` installed via `mypai.yml` `host_install`.
+    - Exported strictly non-PII LED/badge indicator state over `org.mypai.DesktopBridge`; extracted `src/mypai/desktop/voice_note.py` (`DesktopVoiceNoteController`, auto-popping Quake dropdown on `chat` route).
+    - Locked all 9 left-hand German QWERTZ global shortcuts (`Super+Shift+{Y,A,D,W,S,X,E,C}`, `Ctrl+Alt+Space`) and retired/deleted `bin/mypai-attention`, `src/mypai/desktop/attention_gui.py`, and `mypai-attention.desktop`.
+
+- **Whole-WebUI 50/50 Consolidation (`web/`):**
+
+    - Eliminated global top chrome (`HeaderBar.svelte` deleted -> `BottomDock.svelte`), retired `HostDrawer.svelte` -> Right-50% `HostPanel.svelte` (`1 Presence` with all 7 live signals + inline MPRIS controls via `POST /ui/host/media`, `2 Inference`, `3 Procs`, `4 Devices`, `5 System`, 3-state theme switcher, `/dagu/` & `/pulse/` links).
+    - Default landing route is `#/chat` (`#/attention` & `#/activity` redirect to `#/chat`), featuring asymmetric bubbles, folded `action_resolution`/`inform_ack` pills, auto-collapsing `Tools (4) | Thinking`, fused Command Deck fixing `FB-01a2aad5` slash autocomplete, inline `ChatAudioDock` (`Alt+E`), Right-50% `ChatRightPane` (`Inbox|Media|Decisions`), and zero-nav `ChatOverlays`.
+    - Migrated Work Board (`#/board` + 5-tab `BoardInspectorPane`), unified PIM & Bio-Feedback (`#/pim`, `#/bio` Upper passive / Lower interactive + §2.4 zero-value/zero-filename hygiene), and Sessions (`#/sessions` + formal lifecycle/Watchdog + docked `SessionLivePane` with server-gated inline Steer/Abort + `WeeklyRollupsPanel` 2-year ISO-week SVG charts) to 50/50 + `⤢ Fullscreen` (`Alt+F`) + Half-Screen (`Alt+S`).
+    - Deleted all 9 retired Svelte components (`AttentionView`, `HeaderBar`, `BoardCardDetailModal`, `BoardRunLogModal`, `PlanPreviewModal`, `SessionLiveModal`, `HostDrawer`, `ChatLiveTraceOverlay`, `VoiceModePanel`).
 
 ---
 
