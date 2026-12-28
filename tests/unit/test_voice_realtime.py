@@ -319,6 +319,7 @@ def test_realtime_full_vad_turn_streaming_stt_chat_and_kokoro_pcm() -> None:
             assert all(
                 p["response_format"] == "pcm" and p["stream"] is True for p in seen_tts_payloads
             )
+            assert seen_chat_payloads[0]["max_tokens"] == 1024
             assert seen_chat_payloads[0]["chat_template_kwargs"]["enable_thinking"] is False
 
 

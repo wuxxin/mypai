@@ -839,11 +839,13 @@ async def test_friction_capture_settings_route_and_distillation_into_ideas_only(
     )
 
     router_calls: list[str] = []
+    router_payloads: list[dict[str, Any]] = []
 
     def _router_handler(req: httpx.Request) -> httpx.Response:
         if req.url.path.endswith("/embeddings"):
             return httpx.Response(200, json={"data": [{"embedding": [0.1, 0.2]}]})
         payload = json.loads(req.content.decode("utf-8"))
+        router_payloads.append(payload)
         sys_prompt = payload["messages"][0]["content"]
         router_calls.append(sys_prompt)
         if "FRICTION" in sys_prompt:
@@ -958,6 +960,7 @@ async def test_friction_capture_settings_route_and_distillation_into_ideas_only(
         assert filed[0]["status"] == "ideas"
         assert filed[0]["privacy_scope"] == "private_required"
         assert "Endpoint /v1/foo" in filed[0]["title"]
+        assert router_payloads[-1]["max_tokens"] == 2048
     finally:
         await client_http.aclose()
 

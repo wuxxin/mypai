@@ -350,6 +350,7 @@ def test_dagu_dags_worker_selector_and_no_retired_wrappers() -> None:
     )
 
     cron_dags = {
+        "board-dedup-triage.yaml",
         "lifeos-vigil-tick.yaml",
         "lifeos-cost-aggregation.yaml",
         "lifeos-proposal-gc.yaml",

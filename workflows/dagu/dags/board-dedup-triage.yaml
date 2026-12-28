@@ -26,7 +26,7 @@ steps:
         --limit "${LIMIT}"
         --max-proposals "${MAX_PROPOSALS}"
         --gateway-url "${consts.PRINCIPAL_GATEWAY}"
-        --router-url "${LOCAL_ROUTER_BASE_URL:-http://127.0.0.1:21080/v1}"
+        --router-url "${LOCAL_ROUTER_BASE_URL:-${consts.LOCAL_ROUTER}/v1}"
         --json
       )
       if [[ "${DRY_RUN}" == "true" ]]; then
