@@ -402,46 +402,47 @@ describe('Phase 20 API clients & locked types', () => {
   });
 });
 
-describe('Phase 20 #/chat fullscreen focus mode, / autocomplete & inline slash cards', () => {
-  test('renders fullscreen focus mode chrome, tucked Live Trace bar, and exit pill', async () => {
+describe('Phase 20/21 #/chat zero-top-chrome, / autocomplete & inline slash cards', () => {
+  test('renders unified zero-top-chrome chat with fused slash command shelf and active-descendant', async () => {
     ensureSvelteTestPlugin();
     const { default: ChatView } = await import('../src/components/ChatView.svelte');
     const { body } = render(ChatView, {
       props: {
-        initialFullscreen: true,
+        wide: true,
         initialCommands: makeCommands(),
         initialDraft: '/s',
       },
     });
-    expect(body).toContain('data-fullscreen="true"');
-    expect(body).toContain('100dvh Focus Mode');
-    expect(body).toContain('Exit Fullscreen · Esc');
-    expect(body).toContain('Live Trace tucked away in Focus Mode');
-    expect(body).toContain('Show Live Trace');
+    expect(body).toContain('data-unified-chat="true"');
+    expect(body).toContain('data-layout="wide-5050"');
+    // Zero top header chrome: no legacy Principal Chat H1 banner
+    expect(body).not.toContain('Principal Chat</h1>');
     // Autocomplete filtered by `/s` matches /status, /steer, /system (not /mode)
     expect(body).toContain('aria-label="Slash commands"');
+    expect(body).toContain('aria-activedescendant="slash-opt-0"');
     expect(body).toContain('/status');
     expect(body).toContain('/steer &lt;target> &lt;msg>');
     expect(body).toContain('HIGH-RISK');
     expect(body).not.toContain('/mode [auto|desktop|mobile|dnd]');
   });
 
-  test('renders styled inline slash-command response cards for explicit & structured replies', async () => {
+  test('renders styled inline slash-command response cards ONLY for system/slash replies (never principal prompts)', async () => {
     ensureSvelteTestPlugin();
     const { default: ChatView } = await import('../src/components/ChatView.svelte');
     const turns: ChatTurn[] = [
       {
         id: 1,
         role: 'principal',
-        source_channel: 'ui',
+        source_channel: 'webui',
         content: '/status',
         created_at: '2026-12-24T14:18:00Z',
         attachments: [],
+        kind: 'slash_command',
       },
       {
         id: 2,
         role: 'system',
-        source_channel: 'ui',
+        source_channel: 'webui',
         content: 'MyPAI Runtime Status — All Core Services Healthy',
         created_at: '2026-12-24T14:18:01Z',
         attachments: [],
@@ -455,7 +456,7 @@ describe('Phase 20 #/chat fullscreen focus mode, / autocomplete & inline slash c
       {
         id: 3,
         role: 'principal',
-        source_channel: 'ui',
+        source_channel: 'webui',
         content: '/ps',
         created_at: '2026-12-24T14:19:00Z',
         attachments: [],
@@ -463,7 +464,7 @@ describe('Phase 20 #/chat fullscreen focus mode, / autocomplete & inline slash c
       {
         id: 4,
         role: 'system',
-        source_channel: 'ui',
+        source_channel: 'webui',
         content: '2 live sessions',
         created_at: '2026-12-24T14:19:01Z',
         attachments: [],
@@ -472,16 +473,21 @@ describe('Phase 20 #/chat fullscreen focus mode, / autocomplete & inline slash c
     const { body } = render(ChatView, {
       props: {
         initialTurns: turns,
-        initialFullscreen: false,
+        wide: true,
       },
     });
     expect(body).toContain('data-slash-card="true"');
     expect(body).toContain('SLASH · /status');
-    expect(body).toContain('Deterministic · 0 LLM tokens');
+    expect(body).toContain('0 LLM');
     expect(body).toContain('healthy :22085');
     expect(body).toContain('Shared slash registry across Signal, WebUI, and TTY.');
     // Graceful detection for system reply right after `/ps`
     expect(body).toContain('SLASH · /ps');
+    // Principal prompts render as principal bubbles, never as slash response cards
+    const principalBubbles = body.match(/data-bubble-role="principal"/g) ?? [];
+    expect(principalBubbles).toHaveLength(2);
+    const slashCards = body.match(/data-slash-card="true"/g) ?? [];
+    expect(slashCards).toHaveLength(2);
   });
 });
 

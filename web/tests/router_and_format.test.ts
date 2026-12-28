@@ -62,10 +62,13 @@ function makeCard(overrides: Partial<BoardCard>): BoardCard {
 }
 
 describe('hash router', () => {
-  test('defaults empty or unknown routes to attention', () => {
-    expect(parseHashRoute('').view).toBe('attention');
-    expect(parseHashRoute('#/unknown').view).toBe('attention');
-    expect(parseHashRoute('#/').view).toBe('attention');
+  test('defaults empty or unknown routes to chat and redirects legacy #/attention and #/activity', () => {
+    expect(parseHashRoute('').view).toBe('chat');
+    expect(parseHashRoute('#/unknown').view).toBe('chat');
+    expect(parseHashRoute('#/').view).toBe('chat');
+    const attRedir = parseHashRoute('#/attention');
+    expect(attRedir.view).toBe('chat');
+    expect(attRedir.redirectedFrom).toBe('attention');
   });
 
   test('parses valid views and query parameters', () => {
@@ -78,7 +81,7 @@ describe('hash router', () => {
     expect(parseHashRoute('#/pim').view).toBe('pim');
     expect(parseHashRoute('#/sessions').view).toBe('sessions');
     const redirected = parseHashRoute('#/activity');
-    expect(redirected.view).toBe('attention');
+    expect(redirected.view).toBe('chat');
     expect(redirected.params.get('section')).toBe('news');
   });
 

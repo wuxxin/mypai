@@ -98,17 +98,23 @@ export function patchPresenceFromSse(
   const presenceKeys: Array<keyof PresenceSnapshot> = [
     'preferred_channel',
     'last_interaction_channel',
+    'last_interaction_at',
+    'last_interaction_surface',
     'desktop_bridge_connected',
     'desktop_active',
     'desktop_available',
+    'desktop_idle_ms',
     'desktop_locked',
     'desktop_dnd',
     'manual_dnd',
     'manual_dnd_until',
     'burst_dnd',
+    'burst_dnd_until',
     'in_silent_hours',
     'in_meeting',
     'messenger_silent',
+    'messenger_silent_hours',
+    'high_risk_bypass_silent_hours',
     'mobile_available',
     'mobile_connected_count',
     'lan_reachable',
@@ -119,6 +125,12 @@ export function patchPresenceFromSse(
     'phone_call_active',
     'call_state',
     'call_id',
+    'desktop_music',
+    'mic_recording',
+    'inform_target',
+    'inform_reason',
+    'interactive_target',
+    'interactive_reason',
     'routing_mode',
   ];
   let changed = false;
@@ -173,16 +185,19 @@ export function applyChatSseEvent(
     if (hasTurn(turnId)) {
       return { ...state, streamStatus: 'Thinking…', streamTone: 'active' };
     }
-    const ch = payload.source_channel ?? 'messenger';
+    const ch = payload.source_channel ?? 'signal';
     // Match an optimistic UI turn if present
-    if (ch === 'ui') {
+    if (ch === 'ui' || ch === 'webui' || ch === 'gnome-webview') {
       const optIdx = state.turns.findIndex((t) => t.optimistic && t.role === 'principal');
       if (optIdx >= 0) {
         const nextTurns = state.turns.slice();
         nextTurns[optIdx] = {
           ...nextTurns[optIdx],
           id: turnId ?? nextTurns[optIdx].id,
+          source_channel: ch,
           created_at: payload.ts ?? nextTurns[optIdx].created_at,
+          kind: payload.kind ?? nextTurns[optIdx].kind ?? 'chat',
+          ref_entity_id: payload.ref_entity_id ?? nextTurns[optIdx].ref_entity_id ?? null,
           optimistic: false,
         };
         return {
@@ -195,17 +210,57 @@ export function applyChatSseEvent(
     }
     const added: ChatTurn = {
       id: turnId,
-      role: 'principal',
+      role: payload.role ?? 'principal',
       source_channel: ch,
       content: payload.text ?? '',
       created_at: payload.ts ?? new Date().toISOString(),
       attachments: Array.isArray(payload.attachments) ? payload.attachments : [],
+      kind: payload.kind ?? 'chat',
+      ref_entity_id: payload.ref_entity_id ?? null,
+      slash_command: payload.slash_command ?? null,
+      metadata: payload.metadata ?? null,
     };
     return {
       ...state,
       turns: [...state.turns, added],
       streamStatus: 'Thinking…',
       streamTone: 'active',
+    };
+  }
+
+  if (
+    evType === 'chat_turn_added' ||
+    evType === 'chat_turn_fold' ||
+    evType === 'action_resolution' ||
+    evType === 'inform_ack' ||
+    evType === 'starter'
+  ) {
+    if (hasTurn(turnId)) return state;
+    const resolvedKind =
+      payload.kind ??
+      (evType === 'action_resolution' || evType === 'inform_ack' || evType === 'starter'
+        ? evType
+        : 'chat');
+    const added: ChatTurn = {
+      id: turnId,
+      role:
+        payload.role ??
+        (resolvedKind === 'action_resolution' || resolvedKind === 'inform_ack'
+          ? 'system'
+          : 'assistant'),
+      source_channel: payload.source_channel ?? 'webui',
+      content: String(payload.text ?? payload.reply ?? ''),
+      created_at: payload.ts ?? new Date().toISOString(),
+      attachments: Array.isArray(payload.attachments) ? payload.attachments : [],
+      kind: resolvedKind,
+      ref_entity_id: payload.ref_entity_id ?? null,
+      slash_command: payload.slash_command ?? null,
+      metadata: payload.metadata ?? null,
+    };
+    return {
+      ...state,
+      turns: [...state.turns, added],
+      unreadCount: opts.isChatActive ? 0 : state.unreadCount + 1,
     };
   }
 
@@ -240,11 +295,15 @@ export function applyChatSseEvent(
           ...state.turns,
           {
             id: turnId,
-            role: 'assistant',
-            source_channel: payload.source_channel ?? 'ui',
+            role: payload.role ?? 'assistant',
+            source_channel: payload.source_channel ?? 'webui',
             content: finalText,
             created_at: payload.ts ?? new Date().toISOString(),
             attachments: Array.isArray(payload.attachments) ? payload.attachments : [],
+            kind: payload.kind ?? 'chat',
+            ref_entity_id: payload.ref_entity_id ?? null,
+            slash_command: payload.slash_command ?? null,
+            metadata: payload.metadata ?? null,
           },
         ];
     return {
@@ -648,6 +707,20 @@ export function applySessionLiveSseEvent(
         ? (payload.events as SessionLiveRpcEvent[]).slice(-MAX_SESSION_LIVE_EVENTS)
         : (prev?.events ?? []).slice(),
       read_only: true,
+      steerable:
+        typeof payload.steerable === 'boolean' ? payload.steerable : prev?.steerable,
+      steer_target:
+        typeof payload.steer_target === 'string' || payload.steer_target === null
+          ? (payload.steer_target as string | null)
+          : prev?.steer_target,
+      lifecycle_state:
+        typeof payload.lifecycle_state === 'string'
+          ? payload.lifecycle_state
+          : prev?.lifecycle_state,
+      stall_reason:
+        typeof payload.stall_reason === 'string' || payload.stall_reason === null
+          ? (payload.stall_reason as string | null)
+          : prev?.stall_reason,
       error: typeof payload.error === 'string' ? payload.error : (prev?.error ?? null),
     };
   }
@@ -694,6 +767,10 @@ export function applySessionLiveSseEvent(
       tools: [],
       events: eventEntry ? [eventEntry] : [],
       read_only: true,
+      steerable: prev?.steerable,
+      steer_target: prev?.steer_target,
+      lifecycle_state: prev?.lifecycle_state,
+      stall_reason: prev?.stall_reason,
       error: null,
     };
   }
@@ -795,6 +872,10 @@ export function applySessionLiveSseEvent(
     tools: nextTools,
     events: nextEvents,
     read_only: true,
+    steerable: prev?.steerable,
+    steer_target: prev?.steer_target,
+    lifecycle_state: prev?.lifecycle_state,
+    stall_reason: prev?.stall_reason,
     error: prev?.error ?? null,
   };
 }
